@@ -85,11 +85,6 @@ impl Realm {
     pub fn raw_collect(&mut self, extra: &[Value]) -> RawCollected {
         self.api.freed = Some(RawCollected::default());
         self.collect(&mut [], |m| extra.iter().for_each(|v| m.value(*v)));
-        // Between tasks the free pages of sparse blocks go back to the OS (`heap.rs`); `BARE_HEAP_RELEASE=0` turns it off.
-        static RELEASE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_HEAP_RELEASE").is_none_or(|v| v != "0"));
-        if *RELEASE {
-            self.heap.release_free_pages();
-        }
         self.api.external_since = 0;
         self.api.freed.take().expect("explicit collection")
     }

@@ -9,7 +9,7 @@
 //!   blocks are swept lazily: a block is swept when the class next needs cells, and its unmarked cells join the free list. Large
 //!   objects are swept at once.
 //! - A block with no live cell after its sweep goes to a pool of [`POOL_KEEP`] blocks; the rest go back to the OS.
-//! - [`Heap::release_free_pages`], after a collection between tasks: each page ([`pages::PAGE`]) of a block that no live cell touches
+//! - [`Heap::release_free_pages`], after each collection: each page ([`pages::PAGE`]) of a block that no live cell touches
 //!   goes back to the OS, and a bit of the block header records it (`design-heap-fragmentation.md`, E2). No cell moves. The sweep links
 //!   no cell that touches a released page. When a class has no free cell, the allocator takes a released page back before it maps a
 //!   new block, and links the cells that it completes.
@@ -341,7 +341,7 @@ impl Heap {
         }
     }
 
-    /// Give back each page of a small block that no live cell touches. Call it right after a collection between tasks (before any
+    /// Give back each page of a small block that no live cell touches. Call it right after a collection (before any
     /// allocation), so that each block still has the marks of that collection. Returns the bytes given back.
     pub fn release_free_pages(&mut self) -> usize {
         let mut bytes = 0;
