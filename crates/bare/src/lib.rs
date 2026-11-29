@@ -287,6 +287,8 @@ mod browser_sw_tests;
 #[cfg(test)]
 mod browser_loader_queue_tests;
 #[cfg(test)]
+mod browser_loader_settle_gc_tests;
+#[cfg(test)]
 mod browser_loader_data_tests;
 #[cfg(test)]
 mod browser_link_sheet_tests;
