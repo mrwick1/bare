@@ -558,6 +558,10 @@ impl<E: Eng> Browser<E> {
     /// A worker page: dispatch the events of its version that wait, on the clock `now` of its host. Gives the events given.
     pub(crate) fn dispatch_events(&mut self, now: f64) -> usize {
         let dom = self.dom.clone();
+        // The first page turn gives the worker its fetch origin. An event before it (a navigation `fetch`) would run with no `fetch`.
+        if dom.fetch_base().is_none() {
+            return 0;
+        }
         let ver = dom.sw.version.get();
         let hub = hub_of(&dom);
         let evs = hub.borrow_mut().take_events(ver, now);
