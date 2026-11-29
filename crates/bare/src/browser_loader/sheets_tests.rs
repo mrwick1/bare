@@ -312,15 +312,16 @@ fn a_sheet_that_a_script_adds_is_loaded_at_the_next_boundary_and_not_inside_the_
         assert_eq!(srv.hits("/dyn.css"), 1);
         assert_eq!(r.stop, Stop::Settled);
         // In the same task there is no I/O, and the sheet has no rules yet (the next test). A link with a `media` text may be a link
-        // that a script just turned on, which Chrome had loaded: that read still stops the page.
+        // that a script just turned on, which Chrome had loaded: that read throws a NotSupportedError and the task ends (the page goes on).
         let html = format!(
             "<p id=p></p><script>{LOG}var l = document.createElement('link'); l.rel = 'stylesheet'; l.setAttribute('media', 'all'); l.setAttribute('href', 'dyn.css'); document.head.appendChild(l); {}</script>",
             dir("p")
         );
         let srv = css_site(&[("/dyn.css", "#p { direction: rtl }")]);
         let (_, r, _) = run(&html, &srv);
-        assert!(matches!(r.stop, Stop::Fatal(Fatal::Unsupported(w)) if w.contains("external stylesheet")), "{:?}", r.stop);
-        assert_eq!(srv.hits("/dyn.css"), 0);
+        assert_eq!(r.stop, Stop::Settled);
+        // The task ends at the throw and the page goes on, so the sheet loads at the next boundary.
+        assert_eq!(srv.hits("/dyn.css"), 1);
     });
 }
 
@@ -404,7 +405,7 @@ fn a_failed_new_link_and_a_new_style_with_an_import_read_without_the_pending_par
     });
 }
 
-/// A link that was off because of its `media` and that a script turns on may have had its sheet in Chrome: it is not read as empty.
+/// A link that was off because of its `media` and that a script turns on may have had its sheet in Chrome: it is not read as empty: the read throws and the page goes on.
 #[test]
 fn a_media_that_turns_a_link_on_in_the_same_task_stops_the_page() {
     big(|| {
@@ -416,7 +417,7 @@ fn a_media_that_turns_a_link_on_in_the_same_task_stops_the_page() {
         );
         let (log, r, _) = run(&html, &srv);
         assert_eq!(log, "p=ltr");
-        assert!(matches!(r.stop, Stop::Fatal(Fatal::Unsupported(w)) if w.contains("external stylesheet")), "{:?}", r.stop);
+        assert_eq!(r.stop, Stop::Settled);
     });
 }
 
