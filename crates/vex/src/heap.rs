@@ -9,6 +9,10 @@
 //!   blocks are swept lazily: a block is swept when the class next needs cells, and its unmarked cells join the free list. Large
 //!   objects are swept at once.
 //! - A block with no live cell after its sweep goes to a pool of [`POOL_KEEP`] blocks; the rest go back to the OS.
+//! - [`Heap::release_free_pages`], after a collection between tasks: each page ([`pages::PAGE`]) of a block that no live cell touches
+//!   goes back to the OS, and a bit of the block header records it (`design-heap-fragmentation.md`, E2). No cell moves. The sweep links
+//!   no cell that touches a released page. When a class has no free cell, the allocator takes a released page back before it maps a
+//!   new block, and links the cells that it completes.
 //!
 //! The trigger (design 6.11 item 1 and section 10 Q11, plan step S1.6) counts bytes of cells that the allocator took since the last
 //! collection ([`Heap::grown_bytes`]). The count grows only on the slow path, when a block (a new one or a swept one) puts its free
@@ -50,6 +54,8 @@ const TASK_RETAINED_HEADROOM: usize = 16 << 20;
 const TASK_SMALL_LIVE: usize = 64 << 10;
 const TASK_GROWTH_PER_LIVE_CELL: usize = 16 << 10;
 const ADDRESS_LIMIT: usize = 1 << 48;
+const PAGE: usize = pages::PAGE;
+const _: () = assert!(BLOCK / PAGE <= 16, "a u16 holds a bit for each page of a block");
 
 #[repr(C)]
 struct Header {
@@ -60,6 +66,8 @@ struct Header {
     live: u32,
     /// Cells in the prefix that has been linked at least once.
     linked: u32,
+    /// One bit for each page of a small block that [`Heap::release_free_pages`] gave back. Page 0 holds the header and is never given.
+    released: u16,
     /// The length of the mapping: [`BLOCK`] for a block of cells.
     len: usize,
     marks: [u64; MARK_WORDS],
@@ -108,6 +116,8 @@ pub struct Heap {
     swept: [Vec<Block>; NCLASS],
     /// Blocks that wait for their sweep.
     unswept: [Vec<Block>; NCLASS],
+    /// Swept blocks with released pages, for the allocator to take back before it maps a new block.
+    reusable: [Vec<Block>; NCLASS],
     large: Vec<Block>,
     pool: Vec<Block>,
     mapped: usize,
@@ -129,6 +139,7 @@ impl Default for Heap {
             free: [ptr::null_mut(); NCLASS],
             swept: Default::default(),
             unswept: Default::default(),
+            reusable: Default::default(),
             large: Vec::new(),
             pool: Vec::new(),
             mapped: 0,
@@ -206,6 +217,7 @@ impl Heap {
         while self.free[c].is_null() {
             match self.unswept[c].pop() {
                 Some(b) => self.sweep(b, c),
+                None if !self.reusable[c].is_empty() => self.reuse_page(c),
                 None => {
                     let b = self.new_block(c)?;
                     let cell = CLASSES[c] as usize;
@@ -255,19 +267,24 @@ impl Heap {
             self.release(b);
             return;
         }
-        let (cell, cells) = (h.cell as usize, h.cells as usize);
+        let (cell, cells, released) = (h.cell as usize, h.cells as usize, h.released);
         let marks = &mut h.marks[..cells.div_ceil(64)];
         if h.live == h.cells {
             marks.fill(0);
         } else {
             let base = b.as_ptr().cast::<u8>();
             let mut head = self.free[c];
+            let mut skipped = 0;
             for (word, marks) in marks.iter_mut().enumerate().rev() {
                 let first = word * 64;
                 let mut free = !std::mem::take(marks) & (u64::MAX >> (64 - (cells - first).min(64)));
                 while free != 0 {
                     let bit = 63 - free.leading_zeros();
                     free ^= 1u64 << bit;
+                    if released != 0 && cell_pages(cell, first + bit as usize) & released != 0 {
+                        skipped += 1;
+                        continue;
+                    }
                     let p = base.wrapping_add(FIRST + (first + bit as usize) * cell);
                     // SAFETY: Each set bit names an unmarked cell in this block. Its cells are on no free list.
                     unsafe { p.cast::<*mut u8>().write(head) };
@@ -276,9 +293,92 @@ impl Heap {
             }
             self.free[c] = head;
             h.linked = h.cells;
-            self.grown += (cells - h.live as usize) * cell;
+            self.grown += (cells - h.live as usize - skipped) * cell;
+            if released != 0 {
+                self.reusable[c].push(b);
+            }
         }
         self.swept[c].push(b);
+    }
+
+    /// Take back the lowest released page of a block of class `c` and link the free cells that need no other released page. The free
+    /// list of the class is empty.
+    #[cold]
+    fn reuse_page(&mut self, c: usize) {
+        let Some(mut b) = self.reusable[c].pop() else { return };
+        // SAFETY: a reusable block is a swept block of this heap, with no other reference to its header.
+        let h = unsafe { b.as_mut() };
+        let k = h.released.trailing_zeros() as usize;
+        let page = b.as_ptr().cast::<u8>().wrapping_add(k * PAGE);
+        // SAFETY: `release_free_pages` gave this page back, and no cell of it is in use.
+        if unsafe { pages::reuse(NonNull::new_unchecked(page), PAGE) }.is_err() {
+            // The page stays released; its cells stay off the free list until the block dies.
+            return;
+        }
+        h.released &= !(1 << k);
+        let (cell, cells) = (h.cell as usize, h.cells as usize);
+        let lo = (k * PAGE - FIRST) / cell;
+        let hi = (((k + 1) * PAGE - FIRST).div_ceil(cell)).min(cells);
+        let mut head = self.free[c];
+        for i in (lo..hi).rev() {
+            if cell_pages(cell, i) & h.released == 0 {
+                let p = b.as_ptr().cast::<u8>().wrapping_add(FIRST + i * cell);
+                // SAFETY: a cell that touches a released page was on no free list and holds no object; its pages are in use again.
+                unsafe { p.cast::<*mut u8>().write(head) };
+                head = p;
+                self.grown += cell;
+            }
+        }
+        self.free[c] = head;
+        if h.released != 0 {
+            self.reusable[c].push(b);
+        }
+        // `visit_dead` reads the free list in the order of `swept`: the list was empty, so this block's cells are the whole list now.
+        let list = &mut self.swept[c];
+        if let Some(i) = list.iter().position(|&x| x == b) {
+            let last = list.len() - 1;
+            list.swap(i, last);
+        }
+    }
+
+    /// Give back each page of a small block that no live cell touches. Call it right after a collection between tasks (before any
+    /// allocation), so that each block still has the marks of that collection. Returns the bytes given back.
+    pub fn release_free_pages(&mut self) -> usize {
+        let mut bytes = 0;
+        for c in 0..NCLASS {
+            for &b in &self.unswept[c] {
+                // SAFETY: `b` is a block of this heap, with no other reference to its header.
+                let h = unsafe { &mut *b.as_ptr() };
+                if h.live == 0 || h.live == h.cells {
+                    continue;
+                }
+                let (cell, cells) = (h.cell as usize, h.cells as usize);
+                let mut touched = 1u16;
+                for (word, &m) in h.marks[..cells.div_ceil(64)].iter().enumerate() {
+                    let mut m = m;
+                    while m != 0 {
+                        touched |= cell_pages(cell, word * 64 + m.trailing_zeros() as usize);
+                        m &= m - 1;
+                    }
+                }
+                let used = (FIRST + cells * cell).div_ceil(PAGE);
+                let mut free = !touched & !h.released & ((1u32 << used) - 1) as u16;
+                while free != 0 {
+                    let k = free.trailing_zeros() as usize;
+                    let n = (free >> k).trailing_ones() as usize;
+                    let run = (((1u32 << n) - 1) << k) as u16;
+                    free &= !run;
+                    let p = b.as_ptr().cast::<u8>().wrapping_add(k * PAGE);
+                    // SAFETY: the pages are inside the block, aligned to PAGE, and no marked cell touches them. The free list is empty
+                    // after the collection, so no free cell of them is on it, and the sweep links none of them.
+                    if unsafe { pages::release(NonNull::new_unchecked(p), n * PAGE) }.is_ok() {
+                        h.released |= run;
+                        bytes += n * PAGE;
+                    }
+                }
+            }
+        }
+        bytes
     }
 
     fn map(&mut self, len: usize) -> Option<NonNull<u8>> {
@@ -294,11 +394,16 @@ impl Heap {
 
     fn new_block(&mut self, c: usize) -> Option<Block> {
         let b = match self.pool.pop() {
+            // SAFETY: a pooled block keeps the header of its last class, and its released pages hold no cell.
+            Some(b) if unsafe { b.as_ref().released } != 0 && unsafe { pages::reuse(b.cast::<u8>().add(PAGE), BLOCK - PAGE) }.is_err() => {
+                self.unmap(b);
+                self.map(BLOCK)?.cast()
+            }
             Some(b) => b,
             None => self.map(BLOCK)?.cast(),
         };
         let cell = CLASSES[c];
-        let h = Header { cell, cells: ((BLOCK - FIRST) / cell as usize) as u32, live: 0, linked: 0, len: BLOCK, marks: [0; MARK_WORDS] };
+        let h = Header { cell, cells: ((BLOCK - FIRST) / cell as usize) as u32, live: 0, linked: 0, released: 0, len: BLOCK, marks: [0; MARK_WORDS] };
         // SAFETY: the block is ours and starts with room for a header.
         unsafe { b.as_ptr().write(h) };
         Some(b)
@@ -353,7 +458,7 @@ impl Heap {
         let b: Block = self.map(len)?.cast();
         self.grown += len;
         // SAFETY: a new mapping with room for the header.
-        unsafe { b.as_ptr().write(Header { cell: 0, cells: self.large.len() as u32, live: 0, linked: 0, len, marks: [0; MARK_WORDS] }) };
+        unsafe { b.as_ptr().write(Header { cell: 0, cells: self.large.len() as u32, live: 0, linked: 0, released: 0, len, marks: [0; MARK_WORDS] }) };
         self.large.push(b);
         Some(NonNull::new(b.as_ptr().cast::<u8>().wrapping_add(FIRST)).expect("not null"))
     }
@@ -422,7 +527,9 @@ impl Heap {
                             let i = first + unmarked.trailing_zeros() as usize;
                             unmarked &= unmarked - 1;
                             let p = base.add(i * h.cell as usize);
-                            if p == free {
+                            if h.released != 0 && cell_pages(h.cell as usize, i) & h.released != 0 {
+                                // A cell of a released page holds no object and is on no free list.
+                            } else if p == free {
                                 free = p.cast::<*mut u8>().read();
                             } else {
                                 visit(p.cast::<crate::cell::CellHeader>().read());
@@ -449,6 +556,7 @@ impl Heap {
         let mut marked_cells = 0;
         for c in 0..NCLASS {
             self.free[c] = ptr::null_mut();
+            self.reusable[c].clear();
             debug_assert!(self.unswept[c].is_empty());
             std::mem::swap(&mut self.swept[c], &mut self.unswept[c]);
             for &b in &self.unswept[c] {
@@ -562,6 +670,14 @@ impl Heap {
     }
 }
 
+/// The pages of a block that cell `i` of size `cell` touches, one bit each.
+#[inline]
+fn cell_pages(cell: usize, i: usize) -> u16 {
+    let start = FIRST + i * cell;
+    let (lo, hi) = (start / PAGE, (start + cell - 1) / PAGE);
+    ((1u32 << (hi + 1)) - (1u32 << lo)) as u16
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let all: Vec<Block> = self.swept.iter_mut().chain(self.unswept.iter_mut()).flat_map(std::mem::take).chain(std::mem::take(&mut self.large)).chain(std::mem::take(&mut self.pool)).collect();
@@ -586,3 +702,7 @@ mod sampling_tests;
 #[cfg(test)]
 #[path = "heap_startup_tests.rs"]
 mod startup_tests;
+
+#[cfg(test)]
+#[path = "heap_release_tests.rs"]
+mod release_tests;

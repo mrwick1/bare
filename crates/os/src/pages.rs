@@ -24,6 +24,33 @@ pub fn map(len: usize) -> io::Result<NonNull<u8>> {
     Ok(p)
 }
 
+/// The unit of [`release`]. A region of [`map`] is aligned to it.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const PAGE: usize = 16 * 1024;
+/// The unit of [`release`]. A region of [`map`] is aligned to it.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub const PAGE: usize = 4 * 1024;
+
+/// Give the memory of `len` bytes at `p` back to the OS and keep the address range. The bytes must not be read or written until
+/// [`reuse`]; after it they are zero or keep their old value. An error leaves the bytes as they were (for example on a system whose
+/// page is larger than [`PAGE`]).
+///
+/// # Safety
+/// `p..p + len` is inside one region of [`map`], `p` and `len` are multiples of [`PAGE`], and nothing uses the bytes until [`reuse`].
+pub unsafe fn release(p: NonNull<u8>, len: usize) -> io::Result<()> {
+    // SAFETY: as above.
+    unsafe { os::release(p, len) }
+}
+
+/// Make bytes of [`release`] usable again.
+///
+/// # Safety
+/// `p` and `len` are exactly a range that [`release`] gave back.
+pub unsafe fn reuse(p: NonNull<u8>, len: usize) -> io::Result<()> {
+    // SAFETY: as above.
+    unsafe { os::reuse(p, len) }
+}
+
 /// Give a region of [`map`] back to the OS.
 ///
 /// # Safety
@@ -49,6 +76,16 @@ mod os {
         unsafe { dealloc(p.as_ptr(), Layout::from_size_align_unchecked(len, GRANULE)) };
         Ok(())
     }
+
+    pub unsafe fn release(p: NonNull<u8>, len: usize) -> io::Result<()> {
+        // SAFETY: the caller owns the bytes. Writing them catches a read of released memory in a test.
+        unsafe { p.as_ptr().write_bytes(0xa5, len) };
+        Ok(())
+    }
+
+    pub unsafe fn reuse(_p: NonNull<u8>, _len: usize) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(all(unix, not(miri)))]
@@ -67,6 +104,35 @@ mod os {
     unsafe extern "C" {
         fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    }
+
+    /// Linux frees the pages at once; the next touch maps a zero page.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    const RELEASE: i32 = 4; // MADV_DONTNEED
+    /// Darwin takes the pages out of the footprint; `MADV_FREE_REUSE` puts them back in it.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const RELEASE: i32 = 7; // MADV_FREE_REUSABLE
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const REUSE: i32 = 8; // MADV_FREE_REUSE
+
+    fn advise(p: NonNull<u8>, len: usize, advice: i32) -> io::Result<()> {
+        // SAFETY: the caller owns the mapping, and advice changes no address.
+        if unsafe { madvise(p.as_ptr().cast(), len, advice) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    pub unsafe fn release(p: NonNull<u8>, len: usize) -> io::Result<()> {
+        advise(p, len, RELEASE)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub unsafe fn reuse(p: NonNull<u8>, len: usize) -> io::Result<()> {
+        advise(p, len, REUSE)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub unsafe fn reuse(_p: NonNull<u8>, _len: usize) -> io::Result<()> {
+        Ok(())
     }
 
     fn unmap_raw(a: usize, len: usize) -> io::Result<()> {
@@ -101,6 +167,7 @@ mod os {
 
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
+    const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
     const PAGE_READWRITE: u32 = 4;
 
@@ -120,6 +187,17 @@ mod os {
         // SAFETY: `p` is the base of a whole reservation of `map`.
         if unsafe { VirtualFree(p.as_ptr().cast(), 0, MEM_RELEASE) } != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
+
+    pub unsafe fn release(p: NonNull<u8>, len: usize) -> io::Result<()> {
+        // SAFETY: the pages are inside a reservation of `map`; the range stays reserved.
+        if unsafe { VirtualFree(p.as_ptr().cast(), len, MEM_DECOMMIT) } != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    pub unsafe fn reuse(p: NonNull<u8>, len: usize) -> io::Result<()> {
+        // SAFETY: the pages are reserved by `map` and were decommitted by `release`. The new commit is zeroed.
+        let q = unsafe { VirtualAlloc(p.as_ptr().cast(), len, MEM_COMMIT, PAGE_READWRITE) };
+        if q.is_null() { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
 }
 
 #[cfg(not(any(unix, windows, miri)))]
@@ -131,6 +209,14 @@ mod os {
     }
 
     pub unsafe fn unmap(_p: NonNull<u8>, _len: usize) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub unsafe fn release(_p: NonNull<u8>, _len: usize) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub unsafe fn reuse(_p: NonNull<u8>, _len: usize) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }
@@ -158,5 +244,21 @@ mod tests {
             unsafe { unmap(p, len) }.unwrap();
         }
         assert!(map(0).is_err() && map(GRANULE + 1).is_err());
+    }
+
+    #[test]
+    fn a_released_page_can_be_used_again() {
+        let p = map(GRANULE).unwrap();
+        // SAFETY: `map` gave GRANULE read-write bytes, and each range below is inside it and a multiple of PAGE.
+        unsafe {
+            p.as_ptr().write_bytes(7, GRANULE);
+            let q = NonNull::new_unchecked(p.as_ptr().add(PAGE));
+            release(q, 2 * PAGE).unwrap();
+            reuse(q, 2 * PAGE).unwrap();
+            q.as_ptr().write_bytes(9, 2 * PAGE);
+            let s = std::slice::from_raw_parts(p.as_ptr(), GRANULE);
+            assert!(s[..PAGE].iter().all(|&b| b == 7) && s[PAGE..3 * PAGE].iter().all(|&b| b == 9) && s[3 * PAGE..].iter().all(|&b| b == 7));
+            unmap(p, GRANULE).unwrap();
+        }
     }
 }
