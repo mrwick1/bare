@@ -58,13 +58,78 @@ Result: at idle, any Teams timer makes a turn with a task, and that turn ends wi
 
 Hypothesis: the 98% touch during the active phase comes from more collections plus the lazy sweep and the allocation over all 410 MiB of blocks. Not measured apart.
 
+## Memory cap test
+
+Question: if the cold part of the RAM goes to disk, does Teams still work? Swap stands in for a disk image here.
+
+Method:
+
+- Run `bare-drive` in a cgroup with `systemd-run --user --scope -p MemoryHigh=250M -p MemorySwapMax=infinity`. The kernel then keeps about 250 MiB in RAM and pages the rest out to swap (64 GiB NVMe, swappiness 10).
+- Journey: the Teams journey of the working-set test (21 steps).
+- A sampler reads RSS, swap, major faults and CPU of the process every 1 s.
+- `perf record -e major-faults -d` gives the code and the mapping of each major fault. Symbols come from `nm` of the profiling build.
+- Two switches exist only in a local experiment build of main 91817ffc. They are not in main and are not for merge:
+  - `BARE_X_NO_SETTLE_GC` skips the collect at `browser_loader.rs:1701`.
+  - `BARE_X_FREEZE_MS=N` freezes the JS heap after N ms. All blocks leave the allocator, so new cells go to fresh blocks. `gc::collect` returns at once. Nothing is freed after the freeze.
+
+Runs (1 run each):
+
+| Run | Binary                                  | Settle collect | Heap freeze | Result     |
+| --- | --------------------------------------- | -------------- | ----------- | ---------- |
+| mh1 | release, main 11550ab5                  | on             | no          | fail, L17  |
+| ns1 | release, experiment                     | off            | no          | 21/21 pass |
+| pf1 | profiling 8c09b352, idle steps, perf    | on             | no          | idle only  |
+| pf2 | profiling, experiment, GC line probes   | off            | no          | idle only  |
+| pf3 | profiling, experiment, perf             | off            | no          | idle only  |
+| fz1 | release, experiment                     | off            | at 180 s    | 21/21 pass |
+
+Idle under the cap:
+
+| Run | Major faults/s     | CPU (cores) | RSS         | Swap               |
+| --- | ------------------ | ----------- | ----------- | ------------------ |
+| mh1 | 7,964              | 0.34        | 178–232 MiB | 674 MiB            |
+| ns1 | 8,342 (6,103 last 60 s) | 0.33 (0.27 last 60 s) | 169–226 MiB | 847 MiB |
+| fz1 | 240 (last 60 s)    | 0.05        | about 210 MiB | +560 MiB from 180 to 240 s |
+
+Step times under the cap (uncapped base: chat list 13 s, first chat click 0.8 s, chat steps 0.4–3.2 s):
+
+- mh1: chat list 73 s, first chat click 10.8 s. The third chat did not show (L17).
+- ns1: chat list 62 s, chat clicks 6.9 s, 27 s and 9.5 s.
+- fz1: chat clicks 1.5 s, 4.8 s, 2.0 s and 0.9 s. Two chat views took 9.3 s and 6.8 s to show. Major faults during the 3 chat switches: 8,268/s.
+
+Where the idle major faults come from:
+
+| Run | Faults (140 s idle) | GC code | `Vm::exec` | libc  | JS heap blocks | malloc arenas | other anonymous |
+| --- | ------------------- | ------- | ---------- | ----- | -------------- | ------------- | --------------- |
+| pf1 | 211,603             | 65%     | 8%         | 20k   | 96k            | 67k           | 46k             |
+| pf3 | 194,572             | 51%     | 13%        | 24.9k | 102k           | 60k           | 30k             |
+
+- pf1, GC functions: `Heap::sweep` 31k, `Marker::drain` 25k, `Shapes::finish_marks` 21k, `Marker::cell` 20k, `Feedback::walk` 20k, `raw_collect` 12k, `Realm::collect` 8k.
+- pf3, GC functions: `Heap::sweep` 30.3k, `Marker::drain` 18.6k, `Feedback::walk` 15.9k, `Marker::cell` 15.2k, `Shapes::finish_marks` 13.2k, `Realm::collect` 6.5k.
+- pf2: without the settle collect, the page heap had only 4 collections in 140 s of idle. Each came after 80–101 MiB of growth, through a path without a probe (hypothesis: `alloc_in_task` in `roots.rs`). 40 collections of small heaps also ran.
+
+Result:
+
+- Under a cap, the idle cost comes from the collector, not from Teams. Without the settle collect, 4 full collections in 140 s still cause about half of the idle faults. The mark walks all live cells and all feedback. The lazy sweep and the allocation put new cells into free cells of cold blocks.
+- When no collection runs and new cells go to fresh blocks (fz1), idle major faults drop 25 times (6,103 → 240 per second) and CPU drops 5 times (0.27 → 0.05 core). RSS stays at 210 MiB.
+- fz1 does not free memory. A real design needs a collector that frees new garbage and does not walk old cells.
+- Chat switches under the cap are still slow (up to 9.3 s). Pages come back one at a time. A wake prefetch of the pages that the last use touched is a hypothesis for this.
+
 ## Not tested
 
 - The windowed browser. It uses the same turn path (`page.rs:1093` → `Session::resume`), but only `bare-drive` was measured. The polling of `expect js` in `bare-drive` may add turns.
 - Outlook and WhatsApp active phases, and the collector counts for them.
 - More than one run for g2 and g4.
 - Chrome on the same journeys.
+- More than one run of each memory cap case.
+- A memory cap on the windowed browser, Outlook or WhatsApp.
+- Reads from a real disk image instead of swap.
 
 ## Next
 
-A design document in `docs/internal/` for keeping cold data out of RAM. These findings set its first rule: a collection must start from real need and must not walk cold objects.
+A design document in `docs/internal/` for keeping cold data out of RAM. These findings set its rules:
+
+- A collection starts from real need and does not walk cold objects.
+- New cells go to fresh blocks, not into free cells of old blocks.
+- A collection does not walk all feedback.
+- A wake after idle prefetches the pages that the last use touched.
