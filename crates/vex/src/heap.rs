@@ -274,7 +274,6 @@ impl Heap {
         } else {
             let base = b.as_ptr().cast::<u8>();
             let mut head = self.free[c];
-            let mut skipped = 0;
             for (word, marks) in marks.iter_mut().enumerate().rev() {
                 let first = word * 64;
                 let mut free = !std::mem::take(marks) & (u64::MAX >> (64 - (cells - first).min(64)));
@@ -282,7 +281,6 @@ impl Heap {
                     let bit = 63 - free.leading_zeros();
                     free ^= 1u64 << bit;
                     if released != 0 && cell_pages(cell, first + bit as usize) & released != 0 {
-                        skipped += 1;
                         continue;
                     }
                     let p = base.wrapping_add(FIRST + (first + bit as usize) * cell);
@@ -293,7 +291,8 @@ impl Heap {
             }
             self.free[c] = head;
             h.linked = h.cells;
-            self.grown += (cells - h.live as usize - skipped) * cell;
+            // The cells of released pages count now, as before the release: the trigger does not depend on it.
+            self.grown += (cells - h.live as usize) * cell;
             if released != 0 {
                 self.reusable[c].push(b);
             }
@@ -326,7 +325,6 @@ impl Heap {
                 // SAFETY: a cell that touches a released page was on no free list and holds no object; its pages are in use again.
                 unsafe { p.cast::<*mut u8>().write(head) };
                 head = p;
-                self.grown += cell;
             }
         }
         self.free[c] = head;
