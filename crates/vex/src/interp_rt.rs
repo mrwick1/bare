@@ -738,6 +738,11 @@ impl Realm {
         };
         self.last_gc = stats;
         self.collections += 1;
+        // The free pages of sparse blocks go back to the OS (`heap.rs`); `BARE_HEAP_RELEASE=0` turns it off.
+        static RELEASE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_HEAP_RELEASE").is_none_or(|v| v != "0"));
+        if *RELEASE {
+            self.heap.release_free_pages();
+        }
         // A holder may be gone: every prototype entry is stale from now on (the module comment).
         self.shapes.bump_proto_epoch();
         fbs.iter_mut().flatten().for_each(|f| f.collected());

@@ -1,6 +1,6 @@
 # Design: give back the memory of sparse heap blocks (2026-11-29)
 
-Status: measured, not built. The owner reviews this document before any code is built. This document changes no product code.
+Status: E2 built (2026-11-29), with the release after each collection, not only between tasks. Result: `progress/2026-11-29-heap-page-release.md`.
 
 Owner request (2026-11-29): take the useful ideas of Ladybird's LibJS. Measure first, then write a design for each idea that passes the bar (5 MiB or 2% CPU). Measurements: `progress/2026-11-29-ladybird-ideas-measure.md`.
 
