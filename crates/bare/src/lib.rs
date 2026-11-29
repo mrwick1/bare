@@ -523,6 +523,8 @@ mod browser_sw_fetch_tests;
 #[cfg(test)]
 mod browser_sw_navigate_tests;
 #[cfg(test)]
+mod browser_sw_fetchnav_tests;
+#[cfg(test)]
 mod browser_caches_store_tests;
 #[cfg(test)]
 mod browser_background_tests;
