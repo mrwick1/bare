@@ -3,6 +3,7 @@
 //! The core crates call these functions and never the OS. Each module has one function per service,
 //! with one implementation per OS behind `cfg`.
 
+pub mod cold;
 pub mod dns;
 pub mod fs;
 pub mod metrics;

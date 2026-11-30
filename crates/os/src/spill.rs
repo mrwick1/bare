@@ -37,6 +37,9 @@ impl Drop for Mapped {
     }
 }
 
+#[cfg(all(unix, not(miri)))]
+pub(crate) use os::open;
+
 /// Write `text` (not empty) to the spill file and map it read-only.
 pub fn spill(text: &str) -> io::Result<Mapped> {
     if text.is_empty() {
@@ -73,7 +76,8 @@ mod os {
     /// The spill file and the end of its last text.
     static FILE: Mutex<Option<(File, u64)>> = Mutex::new(None);
 
-    fn open() -> io::Result<File> {
+    /// A new file in the cache root (else the temp dir), unlinked at once. `cold.rs` keeps the pages of cold heap blocks in one.
+    pub(crate) fn open() -> io::Result<File> {
         let dir = crate::cache_dir().filter(|d| std::fs::create_dir_all(d).is_ok()).unwrap_or_else(std::env::temp_dir);
         let mut seed = [0u8; 8];
         crate::random::fill(&mut seed)?;
