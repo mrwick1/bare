@@ -315,6 +315,8 @@ mod browser_idb_reread_tests;
 #[cfg(test)]
 mod browser_idb_log_tests;
 #[cfg(test)]
+mod browser_idb_log_rows_tests;
+#[cfg(test)]
 mod browser_idb_worker_tests;
 pub mod resources;
 mod browser_loader;
