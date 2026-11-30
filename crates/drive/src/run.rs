@@ -231,6 +231,8 @@ struct Memo {
     /// The code, the time and the failure of the last `expect js` check that ran. A retry within `JS_CHECK_EVERY` gives that failure
     /// again: the page runs its tasks, and the script does not compile again.
     js: Option<(String, Instant, Fail)>,
+    /// When the next `expect js` check may run, set when a try skipped it. An idle page does not fail the step before that time.
+    js_next: Option<Instant>,
 }
 
 const JS_CHECK_EVERY: Duration = Duration::from_millis(100);
@@ -801,9 +803,11 @@ impl Session {
                 } else if now >= *covered.get_or_insert(now) + COVER_WAIT {
                     break Err(Fail { message: format!("{} (still covered after {} ms)", f.message, COVER_WAIT.as_millis()), ..f });
                 }
+                let skipped = memo.js_next.take();
                 let next = match wait {
                     (true, _) => now,
                     (false, Some(at)) => at,
+                    (false, None) if skipped.is_some() => skipped.unwrap_or(now),
                     // A miss says what is near in its message: that is what the agent can act on, not the idle page.
                     (false, None) if f.kind == "not_found" => break Err(f),
                     (false, None) => {
@@ -1486,6 +1490,7 @@ fn check(p: &mut Page, m: &mut Memo, c: &Check) -> Result<(), Try> {
             let now = bare_net::vclock::instant();
             if let Some((c, at, f)) = &m.js {
                 if c == code && now < *at + JS_CHECK_EVERY {
+                    m.js_next = Some(*at + JS_CHECK_EVERY);
                     return Err(Try::Again(fail(f.kind, f.message.clone())));
                 }
             }
