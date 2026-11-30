@@ -385,7 +385,7 @@ impl<E: Eng> Dom<E> {
             if !same {
                 self.nav.s.borrow_mut().tasks.push_back(task);
             }
-            return Ok(());
+            return self.scroll_to_fragment(it);
         }
         if self.nav.s.borrow().requests.len() >= lim.max_requests {
             return Err(self.lim("nav-requests"));

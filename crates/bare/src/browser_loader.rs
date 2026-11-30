@@ -1827,6 +1827,9 @@ impl<E: Eng> Run<'_, E> {
             self.fire(EvTarget::Node(root), "DOMContentLoaded", true)?;
             self.dom.load_times.borrow_mut().dcl_end = self.dom.now_ms();
             self.after_js()?;
+            // The parser is done: show the target of the URL fragment. A failure (a layout limit) leaves the page at the top.
+            let dom = self.dom.clone();
+            let _ = self.b.it.host_scope_o(|it| dom.scroll_to_fragment(it));
             self.async_queue.extend(items.iter().filter(|p| p.timing == Timing::Async));
         }
         self.rounds()
