@@ -131,6 +131,14 @@ pub trait LazyCompile {
     fn module(&mut self, _codes: &Codes, _src: &str) -> Result<(usize, crate::compile::ModInfo), String> {
         Err("this compiler cannot add a module".into())
     }
+    /// Drop the parse facts of each text that compiled no function in `after` and has stubs. The next lazy compile of the text parses it
+    /// again (`script.rs`, `Unit::refacts`).
+    fn drop_cold(&mut self, _after: std::time::Duration) {}
+    /// The texts whose facts are dropped now.
+    #[cfg(test)]
+    fn cold_units(&self) -> usize {
+        0
+    }
 }
 
 /// Why `Vm::call` stopped.
