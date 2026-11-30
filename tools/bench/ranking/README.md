@@ -15,3 +15,14 @@ and nearest semantic context. Indexes use zero-based DOM order. A null label
 means the requested control is absent. The offline model sees the same
 ordered candidate text for every case, without the answer or features.
 Training feedback comes from synthetic sites outside the held-out set.
+
+```sh
+python3 tools/train-element-ranker.py tools/bench/ranking/feedback.jsonl \
+  tools/bench/ranking/held-out.jsonl /path/to/new-weights.json \
+  --llm-command "python3 tools/bench/ranking/llama_pick.py /path/to/qwen3-4b.gguf"
+```
+
+The adapter runs on CPU against a local GGUF. It uses four threads,
+temperature zero, and one model launch per fixture. It sends no network
+requests. Classify invalid output and timeouts as model errors. An error
+does not count as a correct abstention.
