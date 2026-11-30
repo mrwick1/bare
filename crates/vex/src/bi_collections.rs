@@ -182,6 +182,41 @@ impl Realm {
         }
     }
 
+    /// After [`Heap::evacuate`](crate::heap::Heap::evacuate): the hash of an object key is its address, so each entry whose key moved
+    /// leaves its chain and joins the chain of its new hash. A table that a copy replaced is only read by cursors, by index, and is left
+    /// as it is. Allocates nothing in the heap. `moved` says whether an object cell moved (`heap::moved`).
+    pub(crate) fn coll_rechain(&mut self, o: Obj, kind: u32, moved: impl Fn(std::ptr::NonNull<u8>) -> bool) {
+        let Some(c) = Realm::ctx(o.slot(&self.shapes, 0)) else { return };
+        let t = Tab { c, w: if kind == K_MAP { 3 } else { 2 } };
+        if t.n(STATE) != 0 {
+            return;
+        }
+        // Strings and bigints hash by content, and symbols never move.
+        let moved = |k: Value| k.as_pointer().is_some_and(|(kd, p)| kd == crate::value::Kind::Object && moved(p));
+        let mut out = Vec::new();
+        for b in HDR..HDR + t.cap() / 2 {
+            let mut link = b;
+            let mut e = t.c.get(b).as_int().expect("a link");
+            while e >= 0 {
+                let at = t.at(e as usize);
+                let next = t.c.get(at + t.w - 1);
+                if moved(t.c.get(at)) {
+                    t.c.set(link, next);
+                    out.push(e as usize);
+                } else {
+                    link = at + t.w - 1;
+                }
+                e = next.as_int().expect("a link");
+            }
+        }
+        for e in out {
+            let at = t.at(e);
+            let b = t.bucket(mix(t.c.get(at).bits()));
+            t.c.set(at + t.w - 1, t.c.get(b));
+            t.c.set(b, Value::int(e as i32));
+        }
+    }
+
     fn coll_eq(&mut self, a: Value, b: Value) -> bool {
         a == b || self.strict_eq(a, b)
     }

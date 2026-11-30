@@ -68,6 +68,8 @@ pub const POLY: u8 = 3;
 pub const MEGA: u8 = 4;
 /// Entries of a polymorphic site.
 const POLY_MAX: usize = 4;
+/// The default of `Realm::evac_min`: an evacuation gives back at least 4 MiB net.
+const EVAC_MIN: usize = 4 << 20;
 /// Bit of `to` in a pool entry of a read site: the entry is a prototype entry, and the other bits are its index in `Feedback::protos`.
 const PROTO: u32 = 1 << 31;
 /// The receiver keys of a prototype entry for a string, a number and a boolean. A shape id is below `SHAPE_CAP`, so none collides.
@@ -379,6 +381,11 @@ pub struct Realm {
     cold_tick: Option<std::time::Instant>,
     /// What the last collection counted.
     pub last_gc: crate::gc::Stats,
+    /// Evacuation of sparse blocks (`Heap::evacuate`) in the collections that the host runs between tasks: the least net bytes that an
+    /// evacuation must give back. `None`: off (the default; `BARE_EVAC=1` turns it on, `BARE_EVAC_MIN_KIB` sets the bytes).
+    pub evac_min: Option<usize>,
+    /// What the last evacuation found and did.
+    pub last_evac: crate::heap::EvacStats,
     /// `RegExp`: `None` until the first use (`regexp_rt.rs`).
     pub(crate) rx: Option<Box<crate::regexp_rt::Rx>>,
     /// `Map`, `Set`, `WeakMap` and `WeakSet` (`bi_collections.rs`).
@@ -679,6 +686,10 @@ impl Realm {
             collections: 0,
             cold_tick: None,
             last_gc: Default::default(),
+            evac_min: std::env::var_os("BARE_EVAC").is_some_and(|v| v == "1").then(|| {
+                std::env::var("BARE_EVAC_MIN_KIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(EVAC_MIN, |k| k << 10)
+            }),
+            last_evac: Default::default(),
             rx: None,
             coll: None,
             intl: None,
@@ -749,6 +760,9 @@ impl Realm {
         };
         self.last_gc = stats;
         self.collections += 1;
+        if self.heap.pinning {
+            self.evacuate(fbs);
+        }
         // The free pages of sparse blocks go back to the OS (`heap.rs`); `BARE_HEAP_RELEASE=0` turns it off.
         static RELEASE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_HEAP_RELEASE").is_none_or(|v| v != "0"));
         if *RELEASE {
@@ -775,6 +789,67 @@ impl Realm {
             self.ltab.array_iter_spot = None;
             fbs.iter_mut().flatten().for_each(|f| f.clear());
             self.pool.iter_mut().flat_map(|p| p.fbs.iter_mut().flatten()).for_each(|f| f.clear());
+        }
+    }
+
+    /// The step of [`Realm::collect`] after the marking of a collection with `Heap::pinning` set: pin the cells that Rust fields of
+    /// the realm hold, move the cells of the sparse blocks (`Heap::evacuate`), fix the hash chains of `Map` and `Set`, and drop the
+    /// inline caches, which hold addresses of slots.
+    fn evacuate(&mut self, fbs: &mut [Option<Box<Feedback>>]) {
+        let t0 = std::time::Instant::now();
+        let mut pin = |v: Value| {
+            if let Some((_, p)) = v.as_pointer() {
+                // SAFETY: each is a live cell that the realm keeps (a root, a built-in, a module record) or a shared atom.
+                unsafe { crate::heap::pin(p) };
+            }
+        };
+        let st = &self.state;
+        [st.global, st.object_proto, st.function_proto, st.array_proto, st.error_proto, st.string_proto, st.number_proto, st.boolean_proto, st.symbol_proto, st.date_proto]
+            .iter()
+            .chain(&st.error_protos)
+            .chain(st.bigint_intrinsics.iter().flat_map(|(a, b)| [a, b]))
+            .chain(&st.symbol_ctor)
+            .chain(&st.intl_locale_proto)
+            .chain(&self.registry)
+            .chain([&st.genr.proto].into_iter().chain(&st.genr.func_proto).chain(&st.genr.async_proto))
+            .for_each(|o| pin(o.value()));
+        [st.array_ctor, st.args_iter].into_iter().chain(st.pre).for_each(&mut pin);
+        st.ltab.each_value(&mut pin);
+        self.md.each_value(&mut pin);
+        let mut colls = Vec::new();
+        let s = self.heap.evacuate(&self.shapes, self.evac_min.unwrap_or(0), &mut colls);
+        if s.moved_blocks != 0 {
+            for p in colls {
+                // SAFETY: `Heap::evacuate` gives live `Map` and `Set` objects; a live cell starts with its header.
+                let h = unsafe { p.cast::<crate::cell::CellHeader>().read() };
+                let o = Realm::obj(Value::pointer(crate::value::Kind::Object, p)).expect("an object");
+                // SAFETY: the keys of a live table are live cells.
+                self.coll_rechain(o, (h.flags() & crate::object::F_KIND) >> crate::object::KIND_SHIFT, |c| unsafe { crate::heap::moved(c) });
+            }
+            self.heap.evac_done();
+            fbs.iter_mut().flatten().for_each(|f| f.clear());
+            self.pool.iter_mut().flat_map(|p| p.fbs.iter_mut().flatten()).for_each(|f| f.clear());
+            self.ltab.array_iter_spot = None;
+        }
+        self.last_evac = s;
+        static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_EVAC_LOG").is_some());
+        if *LOG {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            eprintln!(
+                "evac: t={t} heap={:p} us={} live_kib={} sparse={}/{}KiB pinned={}/{}KiB moved={}/{}KiB cells={} moved_kib={} new={}",
+                &self.heap,
+                t0.elapsed().as_micros(),
+                self.heap.marked_bytes() >> 10,
+                s.sparse,
+                s.sparse_bytes >> 10,
+                s.pinned,
+                s.pinned_bytes >> 10,
+                s.moved_blocks,
+                s.freed_bytes >> 10,
+                s.moved_cells,
+                s.moved_bytes >> 10,
+                s.new_blocks
+            );
         }
     }
 

@@ -74,6 +74,15 @@ enum Rx {
     Namespace(u32),
 }
 
+impl Modules {
+    /// Each cell that the module records keep, for `Realm::evacuate`: their addresses must not move.
+    pub(crate) fn each_value(&self, f: &mut impl FnMut(Value)) {
+        for r in &self.mods {
+            [r.func, r.env, r.ns, r.done, r.error.unwrap_or(Value::UNDEFINED)].into_iter().for_each(&mut *f);
+        }
+    }
+}
+
 impl Realm {
     // ---- the table ----
 

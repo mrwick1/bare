@@ -323,6 +323,19 @@ impl Str {
         }
     }
 
+    /// Rewrite the parts of a rope, or the flat string of an indirect one, to `fwd` of them (`Heap::evacuate`).
+    pub(crate) fn fix_children(self, fwd: impl Fn(NonNull<u8>) -> NonNull<u8>) {
+        let c = self.0.as_ptr().cast::<RopeCell>();
+        // SAFETY: only a rope or an indirect string calls this; its two words are string cells, or 0 (the second word of an indirect one).
+        unsafe {
+            for w in [ptr::addr_of_mut!((*c).left), ptr::addr_of_mut!((*c).right)] {
+                if let Some(p) = NonNull::new(w.read()) {
+                    w.write(fwd(p).as_ptr());
+                }
+            }
+        }
+    }
+
     /// The units of a flat string (or of the flat string of an indirect one). `None` for a rope that is not flattened yet.
     ///
     /// The slice is valid until the next collection that does not reach this string.
