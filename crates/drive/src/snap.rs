@@ -903,29 +903,65 @@ pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, of
 
 /// The elements that `loc` matches, as snapshot lines with refs.
 /// With `scope`, only the matches inside an element of that CSS selector.
-pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, scope: Option<&str>, max: usize) -> Result<String, String> {
+pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, scope: Option<&str>, max: usize, rank: Option<(&str, [f64; 3])>) -> Result<(String, Vec<(u32, [f64; 3])>), String> {
+    let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<HashSet<_>>();
+    let query = rank.map(|(query, _)| words(query));
+    let overlap = |text: &str| query.as_ref().map_or(0.0, |q| words(text).intersection(q).count() as f64 / q.len().max(1) as f64);
     settle(p);
     let doc = p.generation();
     refs.sync(doc);
     let mut found = crate::locate::find_in(p, loc, scope)?;
     // The matches with a box of a size first: a field that is in the tree but has no size is not what an agent looks for.
     let (seen, flat): (Vec<Handle>, Vec<Handle>) = found.shown.iter().partition(|&&h| p.visible_box(h).is_ok());
-    found.shown = seen.into_iter().chain(flat).collect();
+    found.shown = if rank.is_some() { seen } else { seen.into_iter().chain(flat).collect() };
     let clicks = p.browser().map(|b| b.listened(CLICKS)).unwrap_or_default();
-    let mut items = Vec::new();
+    let mut candidates = Vec::new();
     p.inspect(|d, frame| {
         let cx = Cx { doc: d, styles: &frame.styles };
+        let mut contexts = HashMap::new();
         for h in &found.shown {
             let role = role_of(&cx, h.node, &clicks).unwrap_or("generic");
             let name = match cx.name(h.node) {
                 n if n.is_empty() => norm(&cx.text(h.node)),
                 n => n,
             };
-            items.push(Item::El(Line { depth: 0, node: h.node, role, name: short(&name, 200), flags: flags(&cx, h.node, role, true), cells: Vec::new() }));
+            let mut flags = flags(&cx, h.node, role, true);
+            let mut features = [0.0; 3];
+            if rank.is_some() {
+                let context = std::iter::successors(d.flat_parent(h.node), |&node| d.flat_parent(node))
+                    .take(8)
+                    .find(|&node| matches!(cx.role(node), Some("row" | "listitem" | "group" | "region" | "form")))
+                    .map(|node| contexts.entry(node).or_insert_with(|| {
+                        let text = short(&norm(&cx.text(node)), 240);
+                        let matched = overlap(&text);
+                        (text, matched)
+                    }));
+                features = [overlap(role), overlap(&name), 0.0];
+                if let Some((text, matched)) = context {
+                    features[2] = *matched;
+                    if !text.is_empty() {
+                        flags.push(format!("context={text:?}"));
+                    }
+                }
+            }
+            let item = Item::El(Line { depth: 0, node: h.node, role, name: short(&name, 200), flags, cells: Vec::new() });
+            candidates.push((item, h.node, features));
         }
     });
-    let n = items.len();
-    let mut out = format!("{n} match(es) for {loc}");
+    let total = candidates.len();
+    let feedback = if let Some((_, weights)) = rank {
+        let score = |features: &[f64; 3]| features.iter().zip(weights).map(|(x, w)| x * w).sum::<f64>();
+        candidates.sort_by(|a, b| score(&b.2).total_cmp(&score(&a.2)));
+        candidates.truncate(5);
+        candidates.iter().map(|(_, node, features)| (refs.mint(p, *node), *features)).collect()
+    } else {
+        Vec::new()
+    };
+    let items: Vec<_> = candidates.into_iter().map(|(item, _, _)| item).collect();
+    let mut out = format!("{total} match(es) for {loc}");
+    if rank.is_some() && total > items.len() {
+        let _ = write!(out, ", showing top {}", items.len());
+    }
     if let Some(sel) = scope {
         let _ = write!(out, " in css={sel:?}");
     }
@@ -937,7 +973,7 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, scope: 
         out.push('\n');
         out.push_str(&budget(lines, max, None).0);
     }
-    Ok(out)
+    Ok((out, feedback))
 }
 
 /// The rendered text of the page or of one element, with a line break at each block. `offset` and `max` page through it.

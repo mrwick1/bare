@@ -120,3 +120,37 @@ A client can send `notifications/cancelled` with `params.requestId`. The cancell
 ## Task evaluation
 
 [Browser task evaluation](internal/agent-evaluation.md) supplies eight seeded local tasks, transcript collection and independent graders. Scripted smoke runs test the protocol and fixtures. They are not evidence of real-agent success.
+
+## Rank ambiguous targets
+
+Use `find` with a locator and an optional `query`. For example, pass
+`{"role":"button","name":"Edit","query":"Edit invoice 1042"}`.
+Bare ranks the matches by role, name and nearby row, list item, group, region
+or form text. It shows up to five candidates. Check the context and choose
+a ref. A call without `query` uses the normal locator order and result limit.
+
+To collect feedback, start `bare-mcp` with `BARE_RANK_FEEDBACK` set to a local
+JSONL file. An `act` on a ranked ref records feedback after its `expect` passes.
+If the correct choice replaces an explicitly rejected ref, pass that ref as
+`corrects`. Both refs must come from the latest ranked search. The file contains
+three numeric features for each labeled candidate. It does not contain refs,
+queries, page text or URLs. Train on explicit correction pairs.
+
+Run `python3 tools/train-element-ranker.py feedback.jsonl held-out.jsonl model.json`.
+Use a separate set of sites for the held-out file. Each JSONL record has this
+shape:
+
+```json
+{"query":"Edit invoice 1042","expected":1,"candidates":[{"text":"Edit in Invoice 1041","features":[0,0.3333,0.6667]},{"text":"Edit in Invoice 1042","features":[0,0.3333,1]}]}
+```
+
+Keep the fixture candidates in normal locator order. The script compares
+first-match selection, default weights, and trained weights. Set
+`BARE_RANK_MODEL` to the candidate model file only after reviewing the results.
+Use synthetic or sanitized text for fixtures.
+
+To evaluate a local LLM, add `--llm-command 'COMMAND ARGUMENTS'`. The command
+reads one JSON object with a query and a list of candidate strings on stdin.
+It returns one zero-based candidate index as JSON on stdout. The script counts
+errors and timeouts as misses and reports latency. Live browser calls use the
+linear ranker.
