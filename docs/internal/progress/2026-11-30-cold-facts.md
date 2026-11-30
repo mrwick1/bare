@@ -67,3 +67,7 @@ No row is over +0.5%. The loader rows grow by 0.03–0.18%: one clock read for e
 - Windows: `cargo check --target x86_64-pc-windows-msvc -p bare-vex` fails in the build script of `stacker` (no MSVC C compiler here). On Windows no text is mapped, so no unit drops its facts.
 - A parse again deep in the JS stack: the parser clamps its depth to the stack that is left. A text that nests deeply could fail there and not at load (hypothesis, not seen).
 - test262: not run. With the feature off, the engine only adds the clock read and the stub count.
+
+## Revert (2026-11-30)
+
+The owner session reverted the mechanism. Teams idle PSS was 19 MiB higher with it on, and 31-56% of the cold units came back during the chat switches. A unit is too coarse. This file keeps the result.
