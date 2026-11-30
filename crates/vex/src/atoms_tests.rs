@@ -40,23 +40,25 @@ fn the_table_grows_and_finds_every_atom() {
 }
 
 #[test]
-fn a_string_becomes_an_atom_in_place() {
+fn a_string_becomes_an_atom_in_a_fixed_cell() {
     let (mut h, mut a) = realm();
     let s = Str::from_str(&mut h, "key").unwrap();
     assert!(!s.is_atom());
+    // The atom is a copy in a block of fixed cells, which evacuation does not move (`heap.rs`).
     let at = a.atomize(&mut h, s).unwrap();
-    assert_eq!(at, s);
-    assert!(s.is_atom());
-    assert_eq!(a.atomize(&mut h, s).unwrap(), s);
+    assert_ne!(at, s);
+    assert!(at.is_atom() && !s.is_atom());
+    assert_eq!(a.intern(&mut h, Chars::One(b"key")).unwrap(), at);
+    assert_eq!(a.atomize(&mut h, at).unwrap(), at);
     // An equal string that is a different cell gives the atom.
     let t = Str::from_str(&mut h, "key").unwrap();
-    assert_eq!(a.atomize(&mut h, t).unwrap(), s);
+    assert_eq!(a.atomize(&mut h, t).unwrap(), at);
     assert!(!t.is_atom());
-    // A rope is flattened and its copy becomes the atom.
+    // A rope is flattened and the atom is a copy of its text.
     let (p, q) = (Str::from_str(&mut h, &"p".repeat(40)).unwrap(), Str::from_str(&mut h, "q").unwrap());
     let r = Str::concat(&mut h, p, q).unwrap();
     let ra = a.atomize(&mut h, r).unwrap();
-    assert!(ra.is_atom() && !ra.is_rope() && r.resolve() == ra);
+    assert!(ra.is_atom() && !ra.is_rope());
     assert_eq!(a.intern(&mut h, Chars::One(format!("{}q", "p".repeat(40)).as_bytes())).unwrap(), ra);
 }
 

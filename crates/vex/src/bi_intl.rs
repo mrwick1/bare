@@ -87,6 +87,20 @@ impl State {
     pub(crate) fn retain_live(&mut self, mut live: impl FnMut(Value) -> bool) {
         self.formats.retain(|_, (object, _)| live(*object));
     }
+
+    /// Rewrite the cells to their copies after an evacuation (`Realm::evacuate`): the formats are keyed by the address of their object.
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.formats = std::mem::take(&mut self.formats)
+            .into_values()
+            .map(|(mut o, f)| {
+                o.fix(m);
+                (o.bits(), (o, f))
+            })
+            .collect();
+        self.bound_key.fix(m);
+        self.containing.fix(m);
+    }
 }
 
 #[cold]

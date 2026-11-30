@@ -58,6 +58,12 @@ use std::rc::Rc;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(test)]
+thread_local! {
+    /// The calls of [`Realm::get_field_slow`]: a read that missed its inline cache (tests count the hits with it).
+    pub(crate) static SLOW_GETS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A thrown value (the result of a failed op).
 pub type R<T> = Result<T, Value>;
 
@@ -157,6 +163,14 @@ impl Feedback {
         self.caches.iter_mut().for_each(|c| *c = Cache::default());
         self.poly.clear();
         self.protos.clear();
+    }
+
+    /// Rewrite the atoms and the template objects to their copies after an evacuation. The entries hold shape ids and slot places, so
+    /// they stay.
+    fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.names.fix(m);
+        self.tmpl.iter_mut().for_each(|t| t.1.fix(m));
     }
 
     /// A collection bumped the epoch: every entry is stale, and a site may fill again.
@@ -384,6 +398,9 @@ pub struct Realm {
     /// Evacuation of sparse blocks (`Heap::evacuate`) in the collections that the host runs between tasks: the least net bytes that an
     /// evacuation must give back. `None`: off (the default; `BARE_EVAC=1` turns it on, `BARE_EVAC_MIN_KIB` sets the bytes).
     pub evac_min: Option<usize>,
+    /// Evacuation runs only at real idle: no script ran from the top for this long (input, navigation and tasks run script). The time
+    /// of the last run is `ApiState::ran`.
+    pub evac_idle: std::time::Duration,
     /// What the last evacuation found and did.
     pub last_evac: crate::heap::EvacStats,
     /// `RegExp`: `None` until the first use (`regexp_rt.rs`).
@@ -466,6 +483,33 @@ struct RealmBootstrap {
 }
 
 impl RealmState {
+    /// Rewrite the cells of the realm's own objects to their copies after an evacuation (`Realm::fix_roots`).
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        [&mut self.global, &mut self.object_proto, &mut self.function_proto, &mut self.array_proto, &mut self.error_proto, &mut self.string_proto, &mut self.number_proto, &mut self.boolean_proto, &mut self.symbol_proto, &mut self.date_proto]
+            .into_iter()
+            .for_each(|o| o.fix(m));
+        self.error_protos.fix(m);
+        self.array_ctor.fix(m);
+        self.args_iter.fix(m);
+        self.bigint_intrinsics.fix(m);
+        self.symbol_ctor.fix(m);
+        self.intl_locale_proto.fix(m);
+        self.ltab.fix(m);
+        let g = &mut self.genr;
+        g.proto.fix(m);
+        g.keys.fix(m);
+        g.func_proto.fix(m);
+        g.async_proto.fix(m);
+        [&mut g.ag.proto, &mut g.ag.func_proto, &mut g.ag.iter_proto, &mut g.ag.afs_proto].into_iter().for_each(|o| o.fix(m));
+        g.ag.afs_next.fix(m);
+        self.pre.fix(m);
+        for (k, c, _, _) in self.lex.values_mut() {
+            k.fix(m);
+            c.fix(m);
+        }
+    }
+
     fn mark_roots(&self, m: &mut Marker) {
         if let Some(proto) = self.intl_locale_proto {
             m.value(proto.value());
@@ -689,6 +733,7 @@ impl Realm {
             evac_min: std::env::var_os("BARE_EVAC").is_some_and(|v| v == "1").then(|| {
                 std::env::var("BARE_EVAC_MIN_KIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(EVAC_MIN, |k| k << 10)
             }),
+            evac_idle: std::time::Duration::from_secs(30),
             last_evac: Default::default(),
             rx: None,
             coll: None,
@@ -719,6 +764,7 @@ impl Realm {
             impl<F: FnMut(&mut Marker)> crate::gc::Roots for Rr<'_, F> {
                 fn walk(&mut self, m: &mut Marker) {
                     (self.0)(m);
+                    m.src = crate::heap::PIN_PROMISE;
                     self.1.walk(m);
                     self.2.mark(m);
                     if let Some(realms) = self.4 { realms.mark(m); }
@@ -729,7 +775,9 @@ impl Realm {
                 fn weak(&mut self, live: &crate::gc::Live) {
                     // SAFETY: the list holds cells of this heap that the last collection did not free: a dead one is dropped here.
                     self.1.weak_list().retain(|v| unsafe { live.value(*v) });
+                    live.set_src(crate::heap::PIN_OWNER);
                     self.2.prune_owners(live);
+                    live.set_src(crate::heap::PIN_WEAK_HOLDER);
                     if let Some(blocks) = &mut self.5 {
                         // SAFETY: the entries refer to wrapper objects from this heap.
                         blocks.retain(|_, (object, _)| unsafe { live.value(*object) });
@@ -798,33 +846,18 @@ impl Realm {
         }
     }
 
-    /// The step of [`Realm::collect`] after the marking of a collection with `Heap::pinning` set: pin the cells that Rust fields of
-    /// the realm hold, move the cells of the sparse blocks (`Heap::evacuate`), fix the hash chains of `Map` and `Set`, and drop the
-    /// inline caches, which hold addresses of slots.
+    /// The step of [`Realm::collect`] after the marking of a collection with `Heap::pinning` set: move the cells of the sparse blocks
+    /// (`Heap::evacuate`), rewrite each place outside the heap that names a moved cell (`Realm::fix_roots`), and fix the hash chains of
+    /// `Map` and `Set`. The inline caches stay: they hold shape ids, and a prototype entry dies at each collection (the module comment).
+    /// The global caches hold the address of a slot of the global object: they refill when that object or its slot record moved.
     fn evacuate(&mut self, fbs: &mut [Option<Box<Feedback>>]) {
         let t0 = std::time::Instant::now();
-        let mut pin = |v: Value| {
-            if let Some((_, p)) = v.as_pointer() {
-                // SAFETY: each is a live cell that the realm keeps (a root, a built-in, a module record) or a shared atom.
-                unsafe { crate::heap::pin(p) };
-            }
-        };
-        let st = &self.state;
-        [st.global, st.object_proto, st.function_proto, st.array_proto, st.error_proto, st.string_proto, st.number_proto, st.boolean_proto, st.symbol_proto, st.date_proto]
-            .iter()
-            .chain(&st.error_protos)
-            .chain(st.bigint_intrinsics.iter().flat_map(|(a, b)| [a, b]))
-            .chain(&st.symbol_ctor)
-            .chain(&st.intl_locale_proto)
-            .chain(&self.registry)
-            .chain([&st.genr.proto].into_iter().chain(&st.genr.func_proto).chain(&st.genr.async_proto))
-            .for_each(|o| pin(o.value()));
-        [st.array_ctor, st.args_iter].into_iter().chain(st.pre).for_each(&mut pin);
-        st.ltab.each_value(&mut pin);
-        self.md.each_value(&mut pin);
+        static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_EVAC_LOG").is_some());
         let mut colls = Vec::new();
-        let s = self.heap.evacuate(&self.shapes, self.evac_min.unwrap_or(0), &mut colls);
-        if s.moved_blocks != 0 {
+        self.heap.pin_log = *LOG;
+        let (s, moving) = self.heap.evacuate(&self.shapes, self.evac_min.unwrap_or(0), &mut colls);
+        if let Some(mv) = moving {
+            self.fix_roots(fbs, &mv);
             for p in colls {
                 // SAFETY: `Heap::evacuate` gives live `Map` and `Set` objects; a live cell starts with its header.
                 let h = unsafe { p.cast::<crate::cell::CellHeader>().read() };
@@ -832,17 +865,23 @@ impl Realm {
                 // SAFETY: the keys of a live table are live cells.
                 self.coll_rechain(o, (h.flags() & crate::object::F_KIND) >> crate::object::KIND_SHIFT, |c| unsafe { crate::heap::moved(c) });
             }
-            self.heap.evac_done();
-            fbs.iter_mut().flatten().for_each(|f| f.clear());
-            self.pool.iter_mut().flat_map(|p| p.fbs.iter_mut().flatten()).for_each(|f| f.clear());
-            self.ltab.array_iter_spot = None;
+            // A global cache holds the address of a slot: of the inline slots of the global object, or of its slot record.
+            let g = self.state.global;
+            // SAFETY: a live cell starts with its header.
+            let n = self.shapes.of(unsafe { g.cell().cast::<crate::cell::CellHeader>().read() }).slots;
+            // SAFETY: the global object and its slot record are live cells; `moved` reads the header of their block.
+            let moved = |a: *mut Value| unsafe { crate::heap::moved(std::ptr::NonNull::new(a.cast::<u8>()).expect("a slot")) };
+            if unsafe { crate::heap::moved(g.cell()) } || (n > 0 && (moved(g.slot_addr(&self.shapes, 0)) || moved(g.slot_addr(&self.shapes, n - 1)))) {
+                self.shapes.watch(g.cell().as_ptr() as usize);
+                self.shapes.changed(g.cell().as_ptr() as usize);
+            }
+            self.heap.evac_done(mv);
         }
         self.last_evac = s;
-        static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_EVAC_LOG").is_some());
         if *LOG {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
             eprintln!(
-                "evac: t={t} heap={:p} us={} live_kib={} sparse={}/{}KiB pinned={}/{}KiB moved={}/{}KiB cells={} moved_kib={} new={}",
+                "evac: t={t} heap={:p} us={} live_kib={} sparse={}/{}KiB pinned={}/{}KiB moved={}/{}KiB cells={} moved_kib={} new={} fixed={}/{}KiB fixed_live_kib={}",
                 &self.heap,
                 t0.elapsed().as_micros(),
                 self.heap.marked_bytes() >> 10,
@@ -854,9 +893,60 @@ impl Realm {
                 s.freed_bytes >> 10,
                 s.moved_cells,
                 s.moved_bytes >> 10,
-                s.new_blocks
+                s.new_blocks,
+                s.fixed,
+                s.fixed_bytes >> 10,
+                s.fixed_live >> 10
             );
+            let mut agg: Vec<(u16, usize)> = Vec::new();
+            for &(m, b) in &self.heap.pin_masks {
+                match agg.iter_mut().find(|e| e.0 == m) {
+                    Some(e) => e.1 += b,
+                    None => agg.push((m, b)),
+                }
+            }
+            let masks: Vec<String> = agg.iter().map(|(m, b)| format!("{m:x}:{}", b >> 10)).collect();
+            eprintln!("evacsrc: heap={:p} moved={} src_kib={:?} masks={}", &self.heap, s.moved_blocks, s.pin_src.map(|b| b >> 10), masks.join(","));
         }
+    }
+
+    /// Rewrite each place outside the heap that names a cell that the running evacuation moved: the roots of [`Realm::collect`] that
+    /// the marker does not pin (`heap::PIN_KEEP`), and the Rust fields of the realm that name the same cells. The scratch fields of a
+    /// call (`callee`, `nt`, `tail`, `tail_args`) and the stacks of idle machines are not roots: they may name dead cells, so they are
+    /// left alone, and no code reads them before it writes them.
+    fn fix_roots(&mut self, fbs: &mut [Option<Box<Feedback>>], m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.consts.fix(m);
+        self.state.fix(m);
+        [&mut self.k_constructor, &mut self.k_raw, &mut self.k_prototype, &mut self.k_prim, &mut self.k_length, &mut self.k_name, &mut self.k_message, &mut self.k_value_of, &mut self.k_to_string]
+            .into_iter()
+            .for_each(|s| s.fix(m));
+        self.unscopables.fix(m);
+        self.wk.fix(m);
+        self.tnames.fix(m);
+        self.fn_info.iter_mut().for_each(|f| f.0.fix(m));
+        self.registry.fix(m);
+        self.pr.fix(m);
+        self.md.fix(m);
+        self.es.fix(m);
+        self.api.fix(m);
+        if let Some(rx) = &mut self.rx {
+            rx.fix(m);
+        }
+        if let Some(c) = &mut self.coll {
+            c.fix(m);
+        }
+        if let Some(i) = &mut self.intl {
+            i.fix(m);
+        }
+        if let Some(r) = &mut self.realms {
+            r.fix(m);
+        }
+        if let Some(sm) = &mut self.shared_memory {
+            sm.fix(m);
+        }
+        fbs.iter_mut().flatten().for_each(|f| f.fix(m));
+        self.pool.iter_mut().flat_map(|p| p.fbs.iter_mut().flatten()).for_each(|f| f.fix(m));
     }
 
     // ---- values to cells ----
@@ -1732,6 +1822,8 @@ impl Realm {
 
     /// `recv.name` at a site, with the cache work of the module comment. The loop tried the hit already.
     pub fn get_field_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, recv: Value) -> R<Got> {
+        #[cfg(test)]
+        SLOW_GETS.with(|n| n.set(n.get() + 1));
         let Some(o) = Realm::obj(recv) else {
             // The `length` of a string is no property of the prototype chain.
             return if name == self.k_length { self.get_prop_g(recv, Key::Name(name)) } else { self.get_prim_field(fb, site, name, recv) };
@@ -2206,7 +2298,8 @@ impl Realm {
 
     // ---- function cells ----
 
-    /// A function cell for code `code` in context `ctx` (`undefined` for none).
+    /// A function cell for code `code` in context `ctx` (`undefined` for none). Inline: the loop makes each closure with it.
+    #[inline]
     pub fn new_function(&mut self, code: usize, ctx: Value) -> Value {
         let f = Obj::new(&mut self.heap, &self.shapes, self.state.s_func).expect("memory");
         f.set_slot(&self.shapes, 0, Value::int(code as i32));

@@ -230,7 +230,7 @@ impl Atoms {
         if let Some(s) = self.shared.lock().table.find(hash, &c) {
             return Ok(s);
         }
-        let s = Str::new(heap, c)?;
+        let s = Str::new_fixed(heap, c)?;
         s.set_hash(hash);
         s.add_flags(FLAG_ATOM);
         self.runtime.table.insert(s, hash);
@@ -245,8 +245,9 @@ impl Atoms {
         Some(self.intern(heap, Chars::One(bytes)))
     }
 
-    /// The atom of this realm for the units of `s`. A flat string that is not an atom yet becomes the atom in place, with no copy;
-    /// a rope is flattened first. A string that is an atom of this realm gives itself.
+    /// The atom of this realm for the units of `s`. For a flat string that is not an atom yet, the atom is a new copy in a block of
+    /// fixed cells (`Heap::alloc_fixed`), so an ordinary block never holds an atom; a rope is flattened first. A string that is an atom
+    /// of this realm gives itself.
     pub fn atomize(&mut self, heap: &mut Heap, s: Str) -> R<Str> {
         let s = s.flatten(heap)?;
         if s.is_shared() {
@@ -260,6 +261,8 @@ impl Atoms {
         if let Some(a) = self.runtime.table.find(hash, &c).or_else(|| self.shared.lock().table.find(hash, &c)) {
             return Ok(a);
         }
+        let s = Str::new_fixed(heap, c)?;
+        s.set_hash(hash);
         s.add_flags(FLAG_ATOM);
         self.runtime.table.insert(s, hash);
         Ok(s)

@@ -75,10 +75,12 @@ enum Rx {
 }
 
 impl Modules {
-    /// Each cell that the module records keep, for `Realm::evacuate`: their addresses must not move.
-    pub(crate) fn each_value(&self, f: &mut impl FnMut(Value)) {
-        for r in &self.mods {
-            [r.func, r.env, r.ns, r.done, r.error.unwrap_or(Value::UNDEFINED)].into_iter().for_each(&mut *f);
+    /// Rewrite each cell that the module records keep to its copy after an evacuation (`Realm::evacuate`).
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        for r in &mut self.mods {
+            [&mut r.func, &mut r.env, &mut r.ns, &mut r.done].into_iter().for_each(|v| v.fix(m));
+            r.error.fix(m);
         }
     }
 }

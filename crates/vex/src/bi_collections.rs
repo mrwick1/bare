@@ -63,6 +63,17 @@ pub(crate) struct Colls {
     iters: [Value; 2],
 }
 
+impl Colls {
+    /// Rewrite the cells to their copies after an evacuation (`Realm::evacuate`).
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.protos.fix(m);
+        self.keys.fix(m);
+        self.adders.fix(m);
+        self.iters.fix(m);
+    }
+}
+
 /// The key `v` as a `SameValueZero` key: equal keys have equal bits (strings and BigInts compare by value).
 fn norm(v: Value) -> Value {
     match v.as_f64() {

@@ -213,6 +213,22 @@ impl Promises {
         m.value(self.k_result.value());
     }
 
+    /// Rewrite the cells that the realm keeps for promises to their copies after an evacuation (`Realm::evacuate`). The weak list
+    /// holds live promises only: the collection dropped the dead ones.
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.proto.fix(m);
+        self.agg_proto.fix(m);
+        [&mut self.ctor, &mut self.then_fn, &mut self.head, &mut self.tail, &mut self.cur, &mut self.species_fn].into_iter().for_each(|v| v.fix(m));
+        [&mut self.k_then, &mut self.k_state, &mut self.k_result].into_iter().for_each(|s| s.fix(m));
+        self.rejected.fix(m);
+        self.reported.fix(m);
+        self.handled.fix(m);
+        if let Some(DrainStop::Throw(v)) = &mut self.failed {
+            v.fix(m);
+        }
+    }
+
     /// The weak list: `Realm::collect` drops the promises that died from it, after the marking.
     pub(crate) fn weak_list(&mut self) -> &mut Vec<Value> {
         &mut self.reported

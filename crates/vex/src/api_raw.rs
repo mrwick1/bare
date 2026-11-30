@@ -84,9 +84,14 @@ impl Realm {
     /// Collect now. The host is between tasks: no script runs and no host call is on the stack. `extra` are values that the caller still holds.
     pub fn raw_collect(&mut self, extra: &[Value]) -> RawCollected {
         self.api.freed = Some(RawCollected::default());
-        // No frame holds a cell now, so the sparse blocks may move (`Realm::evacuate`).
-        self.heap.pinning = self.evac_min.is_some();
-        self.collect(&mut [], |m| extra.iter().for_each(|v| m.value(*v)));
+        // No frame holds a cell now, so the sparse blocks may move (`Realm::evacuate`), at real idle only (`Realm::evac_idle`).
+        self.heap.pinning = self.evac_min.is_some() && self.api.ran.is_none_or(|t| t.elapsed() >= self.evac_idle);
+        self.collect(&mut [], |m| {
+            // The caller keeps copies of these values: they pin their blocks.
+            m.src = crate::heap::PIN_EXTRA;
+            extra.iter().for_each(|v| m.value(*v));
+            m.src = crate::heap::PIN_REALM;
+        });
         self.api.external_since = 0;
         self.api.freed.take().expect("explicit collection")
     }

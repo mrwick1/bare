@@ -353,7 +353,6 @@ impl Obj {
     }
 
     /// The object at a cell address that holds a live object cell of this module.
-    #[cfg(test)]
     pub(crate) fn from_cell(p: NonNull<u8>) -> Obj {
         Obj(p)
     }

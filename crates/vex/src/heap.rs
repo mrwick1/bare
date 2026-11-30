@@ -53,6 +53,10 @@ pub const MAX_SMALL: usize = 8192;
 pub const POOL_KEEP: usize = 4;
 const CLASSES: [u32; 16] = [16, 32, 48, 64, 80, 96, 128, 160, 192, 256, 384, 512, 1024, 2048, 4096, 8192];
 const NCLASS: usize = CLASSES.len();
+/// The free lists and block lists: one per class for ordinary cells, then one per class for fixed cells ([`Heap::alloc_fixed`]: atoms
+/// and symbols, whose addresses tables outside the heap hold). A fixed cell never shares a block with an ordinary cell, so it never
+/// keeps an ordinary block from [`Heap::evacuate`]. List `l` has cells of class `l % NCLASS`.
+const NLIST: usize = 2 * NCLASS;
 const MARK_WORDS: usize = 64;
 /// Link one 4 KiB prefix, or one cell if it does not fit.
 const FIRST_LINK_BYTES: usize = 4096;
@@ -77,6 +81,26 @@ const EV_PIN: u8 = 1;
 const EV_FROM: u8 = 2;
 /// The block holds copies that the last [`Heap::evacuate`] made, until [`Heap::evac_done`].
 const EV_TO: u8 = 4;
+/// The sources of a pin ([`pin`]): what holds the address of the cell outside the heap. [`EvacStats::pin_src`] counts bytes by source.
+pub(crate) const PIN_STACK: u8 = 0;
+pub(crate) const PIN_PERSIST: u8 = 1;
+pub(crate) const PIN_HOST_TRACE: u8 = 2;
+pub(crate) const PIN_OWNER: u8 = 3;
+pub(crate) const PIN_WEAK_HOLDER: u8 = 4;
+pub(crate) const PIN_REALM: u8 = 5;
+pub(crate) const PIN_WEAK_KEY: u8 = 6;
+pub(crate) const PIN_PROTO: u8 = 7;
+pub(crate) const PIN_COLD: u8 = 8;
+pub(crate) const PIN_PROMISE: u8 = 9;
+/// Not a pin: the block holds an atom or a symbol.
+pub(crate) const PIN_ATOM: u8 = 10;
+/// A value that the caller of a host collection still holds (`Realm::raw_collect`).
+pub(crate) const PIN_EXTRA: u8 = 11;
+pub const NPIN: usize = 12;
+/// The sources that pin a block. The others name places that the fix-up of `Realm::evacuate` rewrites ([`Fix`]); they are only
+/// counted. The host keeps copies of the addresses of persistent and traced values and of owners in its own state (`crates/bare`), a
+/// weak table and the shapes hash by address, and a cold summary is not rewritten.
+const PIN_KEEP: u16 = 1 << PIN_PERSIST | 1 << PIN_HOST_TRACE | 1 << PIN_OWNER | 1 << PIN_WEAK_KEY | 1 << PIN_PROTO | 1 << PIN_COLD | 1 << PIN_EXTRA;
 /// The byte that [`Heap::evacuate`] writes over an emptied block in poison mode.
 pub(crate) const POISON: u8 = 0xDB;
 
@@ -95,6 +119,8 @@ struct Header {
     cold: bool,
     /// Evacuation bits ([`EV_PIN`], [`EV_FROM`], [`EV_TO`]); 0 outside [`Heap::evacuate`].
     ev: u8,
+    /// The sources of the pins of this collection, one bit for each `PIN_*` (in the padding before `len`).
+    pins: u16,
     /// The length of the mapping: [`BLOCK`] for a block of cells.
     len: usize,
     marks: [u64; MARK_WORDS],
@@ -174,13 +200,13 @@ impl Default for Trigger {
 
 pub struct Heap {
     /// The head of the free list of each class; null when it is empty.
-    free: [*mut u8; NCLASS],
+    free: [*mut u8; NLIST],
     /// Blocks swept in this cycle, or made since it began.
-    swept: [Vec<Block>; NCLASS],
+    swept: [Vec<Block>; NLIST],
     /// Blocks that wait for their sweep.
-    unswept: [Vec<Block>; NCLASS],
+    unswept: [Vec<Block>; NLIST],
     /// Swept blocks with released pages, for the allocator to take back before it maps a new block.
-    reusable: [Vec<Block>; NCLASS],
+    reusable: [Vec<Block>; NLIST],
     large: Vec<Block>,
     pool: Vec<Block>,
     mapped: usize,
@@ -210,6 +236,11 @@ pub struct Heap {
     /// pointer that the fix-up missed reads poison.
     pub(crate) poison: bool,
     quarantine: Vec<Block>,
+    /// The blocks that the running evacuation emptied, until [`Heap::evac_done`].
+    emptied: Vec<Block>,
+    /// Probe: the source mask and bytes of each pinned sparse block of the last evacuation.
+    pub pin_log: bool,
+    pub pin_masks: Vec<(u16, usize)>,
     /// The blocks with [`EV_TO`].
     moved_to: Vec<Block>,
 }
@@ -229,13 +260,19 @@ pub struct EvacStats {
     pub moved_cells: usize,
     pub moved_bytes: usize,
     pub new_blocks: usize,
+    /// The bytes of the pinned sparse blocks by source (`PIN_*`). A block with two sources counts in both.
+    pub pin_src: [usize; NPIN],
+    /// The blocks of fixed cells (atoms and symbols), their resident bytes and the bytes of their live cells.
+    pub fixed: usize,
+    pub fixed_bytes: usize,
+    pub fixed_live: usize,
 }
 
 impl Default for Heap {
     fn default() -> Self {
         let trigger = Trigger::default();
         Heap {
-            free: [ptr::null_mut(); NCLASS],
+            free: [ptr::null_mut(); NLIST],
             swept: Default::default(),
             unswept: Default::default(),
             reusable: Default::default(),
@@ -257,6 +294,9 @@ impl Default for Heap {
             pinning: false,
             poison: cfg!(debug_assertions) || std::env::var_os("BARE_EVAC_POISON").is_some_and(|v| v == "1"),
             quarantine: Vec::new(),
+            emptied: Vec::new(),
+            pin_log: false,
+            pin_masks: Vec::new(),
             moved_to: Vec::new(),
         }
     }
@@ -275,6 +315,22 @@ impl Heap {
             return self.alloc_slow(c, false);
         }
         // SAFETY: a free cell holds the next free cell in its first 8 bytes (see `link`).
+        self.free[c] = unsafe { p.cast::<*mut u8>().read() };
+        // SAFETY: `p` is not null.
+        Some(unsafe { NonNull::new_unchecked(p) })
+    }
+
+    /// A cell of at least `size` bytes in a block of fixed cells (see [`NLIST`]): for an atom or a symbol. A large cell never moves anyway.
+    pub(crate) fn alloc_fixed(&mut self, size: usize) -> Option<NonNull<u8>> {
+        if size > MAX_SMALL {
+            return self.alloc_large(size, false);
+        }
+        let c = NCLASS + CLASS_OF[size.div_ceil(16)] as usize;
+        let p = self.free[c];
+        if p.is_null() {
+            return self.alloc_slow(c, false);
+        }
+        // SAFETY: as in `alloc`.
         self.free[c] = unsafe { p.cast::<*mut u8>().read() };
         // SAFETY: `p` is not null.
         Some(unsafe { NonNull::new_unchecked(p) })
@@ -329,7 +385,7 @@ impl Heap {
                 None if !self.reusable[c].is_empty() => self.reuse_page(c),
                 None => {
                     let b = self.new_block(c)?;
-                    let cell = CLASSES[c] as usize;
+                    let cell = CLASSES[c % NCLASS] as usize;
                     let cells = (BLOCK - FIRST) / cell;
                     let linked = if self.swept[c].is_empty() { ((FIRST_LINK_BYTES - FIRST) / cell).max(1) } else { cells };
                     // SAFETY: This is a new block. No cell in it has been linked.
@@ -452,7 +508,7 @@ impl Heap {
     /// allocation), so that each block still has the marks of that collection. Returns the bytes given back.
     pub fn release_free_pages(&mut self) -> usize {
         let mut bytes = 0;
-        for c in 0..NCLASS {
+        for c in 0..NLIST {
             for &b in &self.unswept[c] {
                 // SAFETY: `b` is a block of this heap, with no other reference to its header.
                 let h = unsafe { &mut *b.as_ptr() };
@@ -509,8 +565,8 @@ impl Heap {
             Some(b) => b,
             None => self.map(BLOCK)?.cast(),
         };
-        let cell = CLASSES[c];
-        let h = Header { cell, cells: ((BLOCK - FIRST) / cell as usize) as u32, live: 0, linked: 0, released: 0, cold: false, ev: 0, len: BLOCK, marks: [0; MARK_WORDS] };
+        let cell = CLASSES[c % NCLASS];
+        let h = Header { cell, cells: ((BLOCK - FIRST) / cell as usize) as u32, live: 0, linked: 0, released: 0, cold: false, ev: 0, pins: 0, len: BLOCK, marks: [0; MARK_WORDS] };
         // SAFETY: the block is ours and starts with room for a header.
         unsafe { b.as_ptr().write(h) };
         Some(b)
@@ -565,7 +621,7 @@ impl Heap {
         let b: Block = self.map(len)?.cast();
         self.grown += len;
         // SAFETY: a new mapping with room for the header.
-        unsafe { b.as_ptr().write(Header { cell: 0, cells: self.large.len() as u32, live: 0, linked: 0, released: 0, cold: false, ev: 0, len, marks: [0; MARK_WORDS] }) };
+        unsafe { b.as_ptr().write(Header { cell: 0, cells: self.large.len() as u32, live: 0, linked: 0, released: 0, cold: false, ev: 0, pins: 0, len, marks: [0; MARK_WORDS] }) };
         self.large.push(b);
         Some(NonNull::new(b.as_ptr().cast::<u8>().wrapping_add(FIRST)).expect("not null"))
     }
@@ -574,7 +630,7 @@ impl Heap {
     pub fn start_mark(&mut self) {
         self.rejoin_touched();
         let grown = self.grown;
-        for c in 0..NCLASS {
+        for c in 0..NLIST {
             while let Some(b) = self.unswept[c].pop() {
                 self.sweep(b, c);
             }
@@ -615,7 +671,7 @@ impl Heap {
 
     /// Visit allocated, unmarked cells after marking and before the lazy sweep.
     pub(crate) fn visit_dead(&self, mut visit: impl FnMut(crate::cell::CellHeader)) {
-        for c in 0..NCLASS {
+        for c in 0..NLIST {
             debug_assert!(self.unswept[c].is_empty(), "start_mark swept all blocks");
             let mut free = self.free[c];
             // A block joins swept when its free cells are prepended to the list. Within the block they follow address order.
@@ -660,7 +716,7 @@ impl Heap {
     pub fn finish_mark(&mut self) {
         let mut marked = 0;
         let mut marked_cells = 0;
-        for c in 0..NCLASS {
+        for c in 0..NLIST {
             self.free[c] = ptr::null_mut();
             self.reusable[c].clear();
             debug_assert!(self.unswept[c].is_empty());
@@ -931,19 +987,29 @@ impl Heap {
     /// their addresses). Nothing moves unless the candidates give back at least `min_gain` bytes net. `colls` gets each `Map` and `Set`
     /// object: the hash of an object key is its address, so the caller fixes their tables ([`moved`] says which keys moved). The caller
     /// fixes nothing else: every other place that holds an address is pinned. Call [`Heap::evac_done`] after that.
-    pub fn evacuate(&mut self, shapes: &crate::cell::Shapes, min_gain: usize, colls: &mut Vec<NonNull<u8>>) -> EvacStats {
+    pub(crate) fn evacuate(&mut self, shapes: &crate::cell::Shapes, min_gain: usize, colls: &mut Vec<NonNull<u8>>) -> (EvacStats, Option<Moving>) {
         self.pinning = false;
         for b in std::mem::take(&mut self.quarantine) {
             self.unmap(b);
         }
         let mut st = EvacStats::default();
+        self.pin_masks.clear();
         let (mut from, mut need) = (Vec::new(), [0usize; NCLASS]);
         let (mut freed, mut moved) = (0, 0);
+        for &b in self.unswept[NCLASS..].iter().flatten() {
+            // SAFETY: a block of this heap.
+            let h = unsafe { b.as_ref() };
+            let used = (FIRST + h.cells as usize * h.cell as usize).div_ceil(PAGE);
+            st.fixed += 1;
+            st.fixed_bytes += (used - (h.released as u32 & ((1u32 << used) - 1)).count_ones() as usize) * PAGE;
+            st.fixed_live += h.live as usize * h.cell as usize;
+        }
         for (c, need) in need.iter_mut().enumerate() {
             for &b in &self.unswept[c] {
                 // SAFETY: `b` is a block of this heap, with no other reference to its header.
                 let h = unsafe { &mut *b.as_ptr() };
                 let pinned = std::mem::take(&mut h.ev) & EV_PIN != 0;
+                let mut pins = std::mem::take(&mut h.pins);
                 let (cell, cells, live) = (h.cell as usize, h.cells as usize, h.live as usize);
                 if live == 0 || live * 2 >= cells {
                     continue;
@@ -953,9 +1019,17 @@ impl Heap {
                 st.sparse += 1;
                 st.sparse_bytes += res;
                 // SAFETY: the marks name live cells of this block.
-                if pinned || unsafe { holds_fixed(b) } {
+                if unsafe { holds_fixed(b) } {
+                    pins |= 1 << PIN_ATOM;
+                }
+                // The other sources are fixed by address: they only count when a kept block holds them too.
+                if pinned || pins & 1 << PIN_ATOM != 0 {
                     st.pinned += 1;
                     st.pinned_bytes += res;
+                    (0..NPIN).filter(|i| pins & (1 << i) != 0).for_each(|i| st.pin_src[i] += res);
+                    if self.pin_log {
+                        self.pin_masks.push((pins, res));
+                    }
                     continue;
                 }
                 from.push((b, c));
@@ -965,7 +1039,7 @@ impl Heap {
             }
         }
         if from.is_empty() || freed < moved + min_gain {
-            return st;
+            return (st, None);
         }
         // Map every new block first: a failure moves nothing.
         let mut to: Vec<(Block, usize)> = Vec::new();
@@ -976,7 +1050,7 @@ impl Heap {
                     Some(b) => to.push((b, c)),
                     None => {
                         to.into_iter().for_each(|(b, _)| self.release(b));
-                        return st;
+                        return (st, None);
                     }
                 }
             }
@@ -1031,7 +1105,7 @@ impl Heap {
             self.moved_to.push(b);
         }
         // Fix each pointer of each live cell. A cold block names no candidate: the cells of its summary are pinned.
-        for c in 0..NCLASS {
+        for c in 0..NLIST {
             for &b in &self.unswept[c] {
                 // SAFETY: a block of this heap; its marks name its live cells.
                 let (cell, cells) = unsafe { (b.as_ref().cell as usize, b.as_ref().cells as usize) };
@@ -1056,7 +1130,18 @@ impl Heap {
         st.freed_bytes = freed;
         st.moved_bytes = moved;
         st.new_blocks = to.len();
-        for (b, _) in from {
+        // The emptied blocks keep the forward addresses until the caller has fixed its places ([`Heap::evac_done`]).
+        self.emptied = from.into_iter().map(|(b, _)| b).collect();
+        (st, Some(Moving(())))
+    }
+
+    /// End an evacuation: [`moved`] is false again for every cell, and the emptied blocks go back (or into quarantine in poison mode).
+    pub(crate) fn evac_done(&mut self, _m: Moving) {
+        for b in std::mem::take(&mut self.moved_to) {
+            // SAFETY: a block of this heap (an evacuation runs before any sweep, so none was released).
+            unsafe { (*b.as_ptr()).ev = 0 };
+        }
+        for b in std::mem::take(&mut self.emptied) {
             if self.poison {
                 // SAFETY: an emptied block of this heap that no list holds; the pages after the header are written.
                 unsafe { b.as_ptr().cast::<u8>().add(FIRST).write_bytes(POISON, BLOCK - FIRST) };
@@ -1064,15 +1149,6 @@ impl Heap {
             } else {
                 self.release(b);
             }
-        }
-        st
-    }
-
-    /// End an evacuation: [`moved`] is false again for every cell.
-    pub fn evac_done(&mut self) {
-        for b in std::mem::take(&mut self.moved_to) {
-            // SAFETY: a block of this heap (an evacuation runs before any sweep, so none was released).
-            unsafe { (*b.as_ptr()).ev = 0 };
         }
     }
 }
@@ -1117,24 +1193,27 @@ unsafe fn holds_fixed(b: Block) -> bool {
     false
 }
 
-/// Pin the block of cell `p`: [`Heap::evacuate`] does not move it. A large cell, a cell of a cold block and a shared atom never move.
+/// Note that `src` names cell `p`. A source in `PIN_KEEP` pins the block: [`Heap::evacuate`] does not move it. A large cell, a cell of a cold block and a shared atom never move.
 ///
 /// # Safety
 /// `p` is a live cell of a heap, or a shared atom.
 #[inline]
-pub(crate) unsafe fn pin(p: NonNull<u8>) {
+pub(crate) unsafe fn pin(p: NonNull<u8>, src: u8) {
     let h = p.as_ptr().map_addr(|a| a & !(BLOCK - 1)).cast::<Header>();
     // SAFETY: a cell lies in the first block of its mapping, after the header; page 0 of a cold block is readable. A shared atom is in a
     // block of the shared table, whose header no realm writes: its header is read and the block is left alone.
     unsafe {
-        if (*h).cell == 0 || (*h).cold || (*h).ev & EV_PIN != 0 {
+        if (*h).cell == 0 || (*h).cold || (*h).pins & (1 << src) != 0 {
             return;
         }
         let c = p.cast::<crate::cell::CellHeader>().read();
         if matches!(c.layout(), crate::cell::Layout::OneByte | crate::cell::Layout::TwoByte) && c.flags() & crate::string::FLAG_SHARED == crate::string::FLAG_SHARED {
             return;
         }
-        (*h).ev |= EV_PIN;
+        if PIN_KEEP & 1 << src != 0 {
+            (*h).ev |= EV_PIN;
+        }
+        (*h).pins |= 1 << src;
     }
 }
 
@@ -1147,6 +1226,97 @@ pub(crate) unsafe fn forward(p: NonNull<u8>) -> NonNull<u8> {
     let h = p.as_ptr().map_addr(|a| a & !(BLOCK - 1)).cast::<Header>();
     // SAFETY: by the contract of this function: a moved cell holds the address of its copy in its first word.
     unsafe { if (*h).ev & EV_FROM == 0 { p } else { p.cast::<NonNull<u8>>().read() } }
+}
+
+/// Proof that a [`Heap::evacuate`] moved cells and [`Heap::evac_done`] has not run: the emptied blocks still hold the forward addresses.
+pub(crate) struct Moving(());
+
+/// A place outside the heap that holds the address of a cell: [`Fix::fix`] rewrites it to the copy when the running evacuation moved
+/// the cell. Call it only for places whose cells are live (marked by the collection of the evacuation) or are not pointers: the fix
+/// reads the header of the block of the cell. A place whose cell is not marked is left as it is.
+pub(crate) trait Fix {
+    fn fix(&mut self, m: &Moving);
+}
+
+impl Fix for crate::value::Value {
+    #[inline]
+    fn fix(&mut self, _: &Moving) {
+        if let Some((k, p)) = self.as_pointer() {
+            // SAFETY: by the contract of `Fix`: a live cell, a shared atom, or a cell of a block that is still mapped.
+            let n = unsafe { forward_live(p) };
+            if n != p {
+                *self = crate::value::Value::pointer(k, n);
+            }
+        }
+    }
+}
+
+impl Fix for crate::object::Obj {
+    #[inline]
+    fn fix(&mut self, m: &Moving) {
+        let mut v = self.value();
+        v.fix(m);
+        *self = crate::object::Obj::from_cell(v.as_pointer().expect("a cell").1);
+    }
+}
+
+impl Fix for crate::string::Str {
+    #[inline]
+    fn fix(&mut self, m: &Moving) {
+        let mut v = self.value();
+        v.fix(m);
+        *self = crate::string::Str::from_cell(v.as_pointer().expect("a cell").1);
+    }
+}
+
+impl<T: Fix> Fix for Option<T> {
+    #[inline]
+    fn fix(&mut self, m: &Moving) {
+        if let Some(x) = self {
+            x.fix(m);
+        }
+    }
+}
+
+impl<T: Fix> Fix for [T] {
+    fn fix(&mut self, m: &Moving) {
+        self.iter_mut().for_each(|x| x.fix(m));
+    }
+}
+
+impl<T: Fix, const N: usize> Fix for [T; N] {
+    fn fix(&mut self, m: &Moving) {
+        self.as_mut_slice().fix(m);
+    }
+}
+
+impl<T: Fix> Fix for Vec<T> {
+    fn fix(&mut self, m: &Moving) {
+        self.as_mut_slice().fix(m);
+    }
+}
+
+impl<A: Fix, B: Fix> Fix for (A, B) {
+    fn fix(&mut self, m: &Moving) {
+        self.0.fix(m);
+        self.1.fix(m);
+    }
+}
+
+/// [`forward`] for a cell that may be dead: a cell of an emptied block that the collection did not mark was not moved, so it stays.
+///
+/// # Safety
+/// The block of `p` is mapped: `p` is a live cell, a shared atom, or a cell of a block of this heap that the evacuation emptied.
+unsafe fn forward_live(p: NonNull<u8>) -> NonNull<u8> {
+    let h = p.as_ptr().map_addr(|a| a & !(BLOCK - 1)).cast::<Header>();
+    // SAFETY: by the contract of this function. The marks of an emptied block are those of the collection.
+    unsafe {
+        if (*h).ev & EV_FROM == 0 {
+            return p;
+        }
+        let (w, bit) = mark_word(p);
+        if *w & bit == 0 { p } else { p.cast::<NonNull<u8>>().read() }
+    }
 }
 
 /// True when the last [`Heap::evacuate`] moved cell `p` here, until [`Heap::evac_done`].
@@ -1231,3 +1401,7 @@ mod cold_tests;
 #[cfg(test)]
 #[path = "heap_evac_tests.rs"]
 mod evac_tests;
+
+#[cfg(test)]
+#[path = "heap_evac_roots_tests.rs"]
+mod evac_roots_tests;
