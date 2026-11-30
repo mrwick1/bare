@@ -116,3 +116,16 @@ fn ranked_find_prefers_the_matching_row() {
     assert_eq!(pair["rejected"], json!([0.0, 1.0 / 3.0, 2.0 / 3.0]));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn driver_event_assertions_are_rejected_before_live_input() {
+    let mut s = Server::start();
+    s.open();
+    let event = "expect request url~\"/save\" method=POST status=201";
+    let act = s.call("act", json!({"op":"click","loc":"role=button name=\"Save\"","expect":event}));
+    assert_eq!(act["structuredContent"]["failure"]["code"], "invalid_arguments", "{act}");
+    let step = s.call("step", json!({"steps":format!("click role=button name=\"Save\"\n{event}")}));
+    let count = s.call("eval", json!({"js":"window.count"}));
+    assert_eq!(count["content"][0]["text"], "0", "{step}");
+    assert_eq!(step["structuredContent"]["failure"]["code"], "invalid_arguments", "{step}");
+}

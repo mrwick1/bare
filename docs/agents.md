@@ -18,7 +18,7 @@ Step files and suites can assert these events:
 - `expect tab requested url~"/sign-in"` checks that the page requested a new tab. `expect tab ready url~"/sign-in"` loads the matching request as a headless tab and waits for its document to finish loading. The URL filter applies to the requested URL.
 - `expect request url~"/save" method=POST status=201` checks an HTTP response read through the end of its body. Use a separate assertion for the outcome shown by the page. The response can come from the server or an HTTP replay tape.
 
-These assertions use the existing step deadline. They match events initiated since the last action. Append `since=test` to match from the start of the current test. Each suite test has its own event history. The driver's tab assertions require headless mode. These event checks are available in step files and suites.
+These assertions use the existing step deadline. They match events initiated since the last action. Append `since=test` to match from the start of the current test. Each suite test has its own event history. The driver's tab assertions require headless mode. These event checks are available in step files and suites, including MCP `run_steps` and `run_suite`.
 
 Use `--failure-bundle DIR` to write a private manifest on failure. Choose a new directory. For a suite, each failed test gets a manifest in its own subdirectory. The manifest records the failed line, action and failure kind, the last usable page status, and up to 16 log levels with step lines. It omits step arguments, URLs, page text, log messages, state files and images. Normal `--out` artifacts follow their existing rules.
 
