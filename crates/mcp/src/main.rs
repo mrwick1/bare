@@ -848,6 +848,9 @@ impl Server {
     }
 
     fn run_live_steps(&mut self, args: &Value, mut list: Vec<steps::Step>, lines: usize) -> Result<(String, bool, Option<Failure>), Failure> {
+        if list.iter().any(|s| matches!(s.action, steps::Action::ExpectEvent { .. })) {
+            return Err(Failure::args("event assertions require run_steps, run_suite, or a bare-drive step file"));
+        }
         let live = self.live_mut(args)?;
         // A `timeout` line lasts only for this call: the next call starts from the default of the session, or from `timeout_ms`.
         let limit = args.get("timeout_ms").and_then(Value::as_u64).map_or(live.opt.timeout, Duration::from_millis);

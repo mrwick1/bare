@@ -376,7 +376,7 @@ impl Page {
             };
             let (shown, now) = (url.clone(), std::time::Instant::now());
             let doc = doc.clone();
-            let task = client.spawn(move |c| {
+            let task = client.spawn_at(Some(queued), move |c| {
                 bare_net::trace::wanted(queued);
                 load(c, &url, blob.as_deref(), &used, doc.as_deref().and_then(|d| Url::parse(d).ok()).as_ref())
             });

@@ -293,7 +293,7 @@ fn base_url<E: Eng>(d: &Dom<E>) -> String {
 fn start_load(cfg: &Cfg, url: String, from: String) -> Fetched {
     let lim = cfg.env.session.clone();
     let deadline = deadline_after(lim.max_time);
-    let grab = cfg.env.downloads.clone().map(|dl| Grab { dl, force: false, name: None, id: None, only: false });
+    let grab = cfg.env.downloads.clone().map(|dl| Grab { initiated: std::time::Instant::now(), dl, force: false, name: None, id: None, only: false });
     let mut c = cfg.client.fork();
     c.set_site(cfg.top_site.clone());
     c.spawn(move |c| load_document(c, &url, Some(&from), None, &lim, deadline, grab.as_ref(), false, None, true))

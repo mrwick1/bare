@@ -502,7 +502,7 @@ fn fetch_hop(client: &mut Client, req: &Request, max: usize, g: Option<&Grab>, o
         let url = req.url.to_string();
         let name = downloads::file_name(cd, g.name.as_deref(), &url);
         let mime = downloads::mime_of(ct);
-        let id = g.id.unwrap_or_else(|| g.dl.start(&url));
+        let id = g.id.unwrap_or_else(|| g.dl.start_at(&url, g.initiated));
         let from = match req.cookies.ctx {
             Ctx::Navigation(f) => f.map(str::to_string),
             Ctx::Embedded => None,
@@ -758,7 +758,7 @@ impl Session {
     fn start(&mut self, next: Next) -> SessionResult {
         let (url, body, from, lim) = (next.url.clone(), next.body.clone(), next.from.clone(), self.cfg.limits.clone());
         let deadline = deadline_after(lim.max_time.saturating_sub(self.used.time));
-        let grab = self.cfg.downloads.clone().map(|dl| Grab { dl, force: false, name: None, id: None, only: false });
+        let grab = self.cfg.downloads.clone().map(|dl| Grab { initiated: Instant::now(), dl, force: false, name: None, id: None, only: false });
         // A live session on the real clock takes the body of an HTML document in pieces (`Feed`). On the benchmark clock a document is one task with a
         // due time, so a run does the same work each time (see `vclock.rs`): there the text is never cut by the race of two threads.
         let feed = (self.cfg.live && !bare_net::vclock::on()).then(|| Arc::new(Feed::default()));
@@ -843,7 +843,7 @@ impl Session {
             if only {
                 let (lim, from) = (self.cfg.limits.clone(), initiator(&from));
                 let deadline = deadline_after(lim.max_time.saturating_sub(self.used.time));
-                let grab = Grab { dl: dl.clone(), force: false, name: None, id: None, only: true };
+                let grab = Grab { initiated: Instant::now(), dl: dl.clone(), force: false, name: None, id: None, only: true };
                 self.fork().spawn(move |c| {
                     let _ = load_document(c, &url, from.as_deref(), None, &lim, deadline, Some(&grab), false, None, false);
                 });
@@ -857,7 +857,7 @@ impl Session {
             }
             let (lim, from) = (self.cfg.limits.clone(), initiator(&from));
             let deadline = deadline_after(lim.max_time.saturating_sub(self.used.time));
-            let grab = Grab { dl: dl.clone(), force: true, name, id: Some(id), only: false };
+            let grab = Grab { initiated: Instant::now(), dl: dl.clone(), force: true, name, id: Some(id), only: false };
             self.fork().spawn(move |c| {
                 if let Err(why) = load_document(c, &url, from.as_deref(), None, &lim, deadline, Some(&grab), false, None, false) && why != SAVED {
                     grab.dl.fail(id, why);
