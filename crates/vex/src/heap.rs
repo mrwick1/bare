@@ -187,6 +187,8 @@ pub struct Heap {
     cold_on: bool,
     /// The touch count of `bare_os::cold` when [`Heap::start_mark`] last looked at `cold`.
     touches_seen: u64,
+    /// Blocks that a touch made hot since the last [`Heap::cold_tick`]; the next tick does not arm them.
+    touched: Vec<Block>,
 }
 
 impl Default for Heap {
@@ -211,6 +213,7 @@ impl Default for Heap {
             cold_bytes: 0,
             cold_on: false,
             touches_seen: 0,
+            touched: Vec::new(),
         }
     }
 }
@@ -738,6 +741,11 @@ impl Heap {
         self.cold_on
     }
 
+    /// True when [`Heap::enable_cold`] installed the fault handler.
+    pub fn cold_on(&self) -> bool {
+        self.cold_on
+    }
+
     /// True when a block of this heap is armed or cold (the collector then checks each cell, `gc.rs`).
     #[inline]
     pub fn has_cold(&self) -> bool {
@@ -822,7 +830,31 @@ impl Heap {
             self.cold_cells -= h.live as usize;
             self.cold_bytes -= h.live as usize * h.cell as usize;
             self.unswept[c.class as usize].push(b);
+            self.touched.push(b);
         }
+    }
+
+    /// One step of the cold policy, at the end of a collection: evict the blocks that the last tick armed and that no touch made hot,
+    /// then arm blocks that no touch made hot since the last tick, up to `max` bytes of blocks. Returns the evicted and armed counts.
+    pub fn cold_tick(&mut self, shapes: &crate::cell::Shapes, max: usize) -> (usize, usize) {
+        if !self.cold_on {
+            return (0, 0);
+        }
+        let evicted = self.evict_armed();
+        let mut touched = std::mem::take(&mut self.touched);
+        touched.sort_unstable();
+        let mut armed = 0;
+        for c in 0..NCLASS {
+            // From the end: `arm_at` moves the last block to `i`, and that block was seen.
+            let mut i = self.unswept[c].len();
+            while i > 0 && (armed + 1) * BLOCK <= max {
+                i -= 1;
+                if touched.binary_search(&self.unswept[c][i]).is_err() && self.arm_at(shapes, c, i).is_ok() {
+                    armed += 1;
+                }
+            }
+        }
+        (evicted, armed)
     }
 
     /// Take the cold blocks for the marker (`gc.rs`); [`Heap::has_cold`] does not change. Give them back with [`Heap::put_cold`].

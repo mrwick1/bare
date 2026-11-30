@@ -217,3 +217,36 @@ fn a_block_with_a_weak_table_or_an_atom_is_never_armed() {
     let fresh = r.make(s);
     assert_eq!(r.heap.arm(&r.shapes, fresh), Err(Refusal::NotReady));
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_tick_evicts_what_the_last_tick_armed_and_skips_touched_blocks() {
+    let mut r = Realm::new();
+    let s = r.shape(None);
+    let (all, _) = r.objects(s, 2000);
+    let roots: Vec<Value> = all.iter().copied().map(ov).collect();
+    let blocks: Vec<_> = all.iter().map(|&p| block(p)).fold(Vec::new(), |mut v, b| {
+        if !v.contains(&b) {
+            v.push(b);
+        }
+        v
+    });
+    assert!(blocks.len() >= 3);
+    r.collect(&roots);
+    // The byte cap holds: one block.
+    assert_eq!(r.heap.cold_tick(&r.shapes, BLOCK), (0, 1));
+    r.collect(&roots);
+    let (evicted, armed) = r.heap.cold_tick(&r.shapes, 64 << 20);
+    assert_eq!((evicted, armed), (1, blocks.len() - 1));
+    // A touch of an armed block (past page 0, which stays readable): the next tick evicts the others and does not arm it again.
+    let past_page0 = |p: NonNull<u8>| p.as_ptr() as usize - block(p).as_ptr() as usize >= PAGE;
+    let touched = all.iter().copied().find(|&p| past_page0(p) && bare_os::cold::state(block(p)) == Some(State::Armed)).unwrap();
+    assert_eq!(get(touched, 0), get(touched, 0));
+    r.collect(&roots);
+    assert_eq!(bare_os::cold::state(block(touched)), None);
+    assert_eq!(r.heap.cold_tick(&r.shapes, 64 << 20), (armed - 1, 0));
+    assert_eq!(bare_os::cold::state(block(touched)), None);
+    assert!(blocks.iter().filter(|&&b| b != block(touched)).all(|&b| bare_os::cold::state(b) == Some(State::Cold)));
+    // Every object still reads right.
+    assert!(all.iter().enumerate().all(|(i, &p)| get(p, 0) == Value::int(i as i32)));
+}

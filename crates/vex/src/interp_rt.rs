@@ -375,6 +375,8 @@ pub struct Realm {
     pub(crate) dynamic_fns: HashMap<usize, usize>,
     epoch: u32,
     pub collections: u32,
+    /// The time of the last step of the cold policy (`Heap::cold_tick`).
+    cold_tick: Option<std::time::Instant>,
     /// What the last collection counted.
     pub last_gc: crate::gc::Stats,
     /// `RegExp`: `None` until the first use (`regexp_rt.rs`).
@@ -675,6 +677,7 @@ impl Realm {
             dynamic_fns: HashMap::new(),
             epoch,
             collections: 0,
+            cold_tick: None,
             last_gc: Default::default(),
             rx: None,
             coll: None,
@@ -750,6 +753,16 @@ impl Realm {
         static RELEASE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_HEAP_RELEASE").is_none_or(|v| v != "0"));
         if *RELEASE {
             self.heap.release_free_pages();
+        }
+        // Cold blocks (`heap.rs`), when `BARE_COLD=1` turned them on: at most one policy step per 30 s, at most 64 MiB armed per step.
+        if self.heap.cold_on() && self.cold_tick.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30)) {
+            self.cold_tick = Some(std::time::Instant::now());
+            let (evicted, armed) = self.heap.cold_tick(&self.shapes, 64 << 20);
+            if std::env::var_os("BARE_COLD_LOG").is_some() {
+                let (s, (touches, restores)) = (self.heap.cold_stats(), bare_os::cold::counts());
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                eprintln!("cold: t={t} evicted={evicted} armed={armed} now_armed={} now_cold={} summary_bytes={} touches={touches} restores={restores}", s.armed, s.cold, s.summary_bytes);
+            }
         }
         // The pages of mapped source texts go back too (`source_map.rs`).
         crate::source_map::give_back_due();
