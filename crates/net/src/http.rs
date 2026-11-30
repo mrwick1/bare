@@ -344,10 +344,22 @@ const BODY_HEADERS: [&str; 4] = ["content-type", "content-encoding", "content-la
 /// A body up to this size is written together with the head: one write, one packet.
 const INLINE_BODY: usize = 16 * 1024;
 
+/// A response whose body was read through EOF. No headers or body data are retained.
+pub struct Completion {
+    pub initiated: Instant,
+    pub method: Method,
+    pub url: String,
+    pub status: u16,
+}
+
+pub type Completions = Arc<Mutex<std::collections::VecDeque<Completion>>>;
+
 /// Fetches pages. It keeps idle connections so that the next request can reuse one.
 #[derive(Default)]
 // Gives `Client::default()`: a client with an empty list. JS: the starting values of a class.
 pub struct Client {
+    pub(crate) completions: Option<Completions>,
+    pub(crate) queued_at: Option<Instant>,
     // JS: like a class with a private field.
     idle: Pool,
     // The HTTP/2 sessions, by server (see `h2.rs`). A fork shares them.
@@ -455,9 +467,20 @@ impl Client {
         client
     }
 
+    /// Observe HTTP completions of this client and its forks. Each driver session installs a fresh feed.
+    pub fn track_completions(&mut self) -> Completions {
+        let feed = Completions::default();
+        self.completions = Some(feed.clone());
+        feed
+    }
+
+    pub fn stop_tracking_completions(&mut self) {
+        self.completions = None;
+    }
+
     /// A second client that shares the connections, certificates, workers and reply cache.
     pub fn fork(&self) -> Client {
-        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), big: false }
+        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false }
     }
 
     /// Restrict the resources fetched for an isolated document and its descendants.
@@ -899,9 +922,9 @@ impl Client {
         body.start = Instant::now();
         body.rec = rec.take();
         body.observe = ObservedBody::new(head.status);
-        let mut live = self.tapped(url, plan, &response, Body(Source::H2(Box::new(body))));
+        let mut live = self.tapped(url, plan, &response, Body::new(Source::H2(Box::new(body))));
         if let Some(codings) = undo {
-            live = Body(Source::Decoded(Box::new(encoding::Decoded::new(live, codings))));
+            live = Body::new(Source::Decoded(Box::new(encoding::Decoded::new(live, codings))));
         }
         Ok((response, live))
     }
@@ -911,6 +934,7 @@ impl Client {
             return Err(Box::new(crate::blocklist::Blocked));
         }
         let begun = (bare_observe::process::tracing() && bare_observe::process::accepts("network")).then(Instant::now);
+        let initiated = self.completions.as_ref().map(|_| self.queued_at.unwrap_or_else(Instant::now));
         let mut retried = false;
         let with_cookies;
         let cookie = self.cookie_line(url, plan);
@@ -937,7 +961,7 @@ impl Client {
                 result => result,
             },
         };
-        let (response, body) = match result {
+        let (response, mut body) = match result {
             Ok(ok) => ok,
             Err(e) => {
                 if let Some(tape) = tape.as_ref().filter(|t| t.writes() && !replayed) {
@@ -954,6 +978,9 @@ impl Client {
             }
         };
         self.store_cookies(url, plan, &response);
+        if let (Some(feed), Some(initiated)) = (&self.completions, initiated) {
+            body.1 = Some(Box::new((feed.clone(), Completion { initiated, method: plan.method, url: url.to_string(), status: response.status })));
+        }
         Ok((response, body, anonymous))
     }
 
@@ -978,12 +1005,12 @@ impl Client {
         let response = Response { status: entry.status, headers: entry.headers, body: Vec::new(), close: entry.close };
         let undo = response.header("content-encoding").and_then(encoding::codings).filter(|c| !c.is_empty()).filter(|_| !entry.body.is_empty());
         let live = if entry.complete {
-            Body(Source::Memory(Arc::new(Response { body: entry.body, ..response.clone() }), 0))
+            Body::new(Source::Memory(Arc::new(Response { body: entry.body, ..response.clone() }), 0))
         } else {
-            Body(Source::Cut(io::Cursor::new(entry.body), entry.cut))
+            Body::new(Source::Cut(io::Cursor::new(entry.body), entry.cut))
         };
         Ok((response, match undo {
-            Some(codings) => Body(Source::Decoded(Box::new(encoding::Decoded::new(live, codings)))),
+            Some(codings) => Body::new(Source::Decoded(Box::new(encoding::Decoded::new(live, codings)))),
             None => live,
         }))
     }
@@ -993,7 +1020,7 @@ impl Client {
         match &self.tape {
             Some(tape) if tape.writes() => {
                 let entry = replay::Entry { status: response.status, headers: response.headers.clone(), close: response.close, ..replay::Entry::default() };
-                Body(Source::Tap(Box::new(Tap { inner: body, slot: Some(tape.slot(Self::label(url, plan))), entry })))
+                Body::new(Source::Tap(Box::new(Tap { inner: body, slot: Some(tape.slot(Self::label(url, plan))), entry })))
             }
             _ => body,
         }
@@ -1145,9 +1172,9 @@ impl Client {
         live.slot = Some(slot);
         live.rec = rec.take();
         live.observe = ObservedBody::new(head.response.status);
-        let live = self.tapped(url, plan, &head.response, Body(Source::Live(Box::new(live))));
+        let live = self.tapped(url, plan, &head.response, Body::new(Source::Live(Box::new(live))));
         Ok((head.response, match undo {
-            Some(codings) => Body(Source::Decoded(Box::new(encoding::Decoded::new(live, codings)))),
+            Some(codings) => Body::new(Source::Decoded(Box::new(encoding::Decoded::new(live, codings)))),
             None => live,
         }))
     }
@@ -1155,7 +1182,7 @@ impl Client {
     /// One hop of `send_stream`: a fresh copy from the cache, or a reply from the server whose body is still on the connection. A stale
     /// copy is asked about (`If-None-Match`, `If-Modified-Since`): on a 304 the stored body answers, with the headers of the 304.
     fn hop_stream(&mut self, url: &Url, plan: &Plan) -> Result<(Arc<Response>, Body, Option<bool>), Error> {
-        let memory = |response: Arc<Response>| (response.clone(), Body(Source::Memory(response, 0)), None);
+        let memory = |response: Arc<Response>| (response.clone(), Body::new(Source::Memory(response, 0)), None);
         let (key, found) = if plan.cacheable() { self.lookup(url, plan) } else { (None, Lookup::Miss) };
         let stale = match found {
             Lookup::Fresh(response) => return Ok(memory(response)),
@@ -1810,7 +1837,7 @@ fn framing(response: &Response) -> Result<Framing, String> {
 
 /// The body of a reply. It reads from the connection while the caller reads, so the body is never all in memory.
 /// `Read` is the trait of everything that gives bytes: a file, a socket. JS: like a `ReadableStream`.
-pub struct Body(Source);
+pub struct Body(Source, Option<Box<(Completions, Completion)>>);
 
 enum Source {
     /// A reply from the cache: the bytes are in memory. The number is how far we have read.
@@ -2162,6 +2189,14 @@ impl Live {
 impl Read for Body {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let r = self.read_body(out);
+        if !out.is_empty() && matches!(r, Ok(0))
+            && let Some(record) = self.1.take()
+        {
+            let (feed, record) = *record;
+            let mut feed = feed.lock().unwrap();
+            if feed.len() == 256 { feed.pop_front(); }
+            feed.push_back(record);
+        }
         if !out.is_empty() {
             let observation = match &mut self.0 {
                 Source::Live(live) => &mut live.observe,
@@ -2171,6 +2206,9 @@ impl Read for Body {
             if let Some(o) = observation { o.read(&r); }
         }
         if let Err(e) = &r {
+            if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+                self.1 = None;
+            }
             self.note(e);
         }
         r
@@ -2178,6 +2216,8 @@ impl Read for Body {
 }
 
 impl Body {
+    fn new(source: Source) -> Self { Self(source, None) }
+
     /// Keep the cause of a failed read in the timing record (only when tracing is on). A body that is decoded has its record inside, and its raw body notes the error.
     fn note(&mut self, e: &(dyn std::error::Error + 'static)) {
         let rec = match &mut self.0 {
@@ -2347,7 +2387,7 @@ mod tests {
             Err(e) => return Err(e.to_string()),
         };
         let mut response = head.response;
-        let mut body = Body(Source::Live(Box::new(Live::new(stream, leftover, head.framing, None, Instant::now()))));
+        let mut body = Body::new(Source::Live(Box::new(Live::new(stream, leftover, head.framing, None, Instant::now()))));
         let mut bytes = Vec::new();
         match body.read_to_end(&mut bytes) {
             Err(e) if e.to_string().contains("stopped answering") => return Ok(None),

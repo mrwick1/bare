@@ -36,6 +36,8 @@ pub enum DownloadState {
 pub struct Download {
     /// Empty until the file exists.
     pub path: PathBuf,
+    /// When the browser initiated the load, even if its headers arrived later.
+    pub initiated: std::time::Instant,
     /// The bytes written so far; the size when it is done.
     pub bytes: u64,
     /// The size that the server gave, if any.
@@ -104,8 +106,12 @@ impl Downloads {
 
     /// Record a download that starts now. Gives its number.
     pub fn start(&self, url: &str) -> usize {
+        self.start_at(url, std::time::Instant::now())
+    }
+
+    pub(crate) fn start_at(&self, url: &str, initiated: std::time::Instant) -> usize {
         let mut s = self.inner();
-        s.list.push(Download { path: PathBuf::new(), bytes: 0, total: None, mime: String::new(), url: url.to_string(), state: DownloadState::Running });
+        s.list.push(Download { initiated, path: PathBuf::new(), bytes: 0, total: None, mime: String::new(), url: url.to_string(), state: DownloadState::Running });
         s.list.len() - 1
     }
 
@@ -175,6 +181,7 @@ impl Downloads {
 /// What a worker needs to save a response: where, and whether the response is a download whatever its headers say.
 #[derive(Clone)]
 pub(crate) struct Grab {
+    pub initiated: std::time::Instant,
     pub dl: Downloads,
     /// A `download` link asked for it: save any reply.
     pub force: bool,
