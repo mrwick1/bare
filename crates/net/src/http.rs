@@ -325,8 +325,9 @@ impl Plan<'_> {
     /// Only a GET with no body and no header of the caller may use the cache. A cached reply to a request with an
     /// `Authorization` header must not answer a request without it (after a logout), so such a request bypasses the
     /// cache until the cache stores variants. A POST changes things on the server: never a cache.
+    /// The Fetch Metadata (`Sec-Fetch-*`) and the `Referer` of a subresource are not such headers: the browser sets them, and a reply does not depend on them.
     fn cacheable(&self) -> bool {
-        self.method == Method::Get && self.headers.is_empty()
+        self.method == Method::Get && self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || n.eq_ignore_ascii_case("referer"))
     }
 }
 
