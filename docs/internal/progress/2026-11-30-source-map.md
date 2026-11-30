@@ -47,9 +47,9 @@ With a fixed mmap threshold, the new tree holds 2,060 KiB less: the size of the 
 | Base b1 |              1,134 |          1,230 |    21/21 |
 | New m1  |                  – |            760 |     5/21 |
 | New m2  |              1,077 |          1,132 |    21/21 |
-| New m3  |            M3_IDLE |        M3_PEAK | M3_STEPS |
+| New m3  |              1,073 |          1,102 | 21/21 |
 
-m1 stopped at L6: a Teams dialog "Something went wrong" covered the chat list. The console has no SyntaxError and no engine error. The new errors were Teams errors in its worker (`Invalid id undefined at getConversation`). During m1 a release build ran, and two sibling agents ran Teams journeys on the same account. Steps L3 to L5 took 55 s (base 35 s). m2 and m3 ran with the same account in use by siblings and passed.
+m1 stopped at L6: a Teams dialog "Something went wrong" covered the chat list. The console has no SyntaxError and no engine error. The new errors were Teams errors in its worker (`Invalid id undefined at getConversation`). During m1 a release build ran, and two sibling agents ran Teams journeys on the same account. Steps L3 to L5 took 55 s (base 35 s). m2 and m3 ran with the same account in use by siblings and passed. Mean of m2 and m3 against b1: idle -59 MiB (-5.2%), peak -114 MiB. The base has 1 run, so its spread is not known.
 
 During m3, `/proc/<pid>/smaps` showed the spill at work: at load, 31 mapped texts, 40,284 KiB mapped, 10,924 KiB resident. At the start of the idle step (L9): 111 texts, 74,248 KiB mapped, 31,084 KiB resident. About 4 min into the idle step: 129 texts, 80,076 KiB mapped, 256 KiB resident. The give-back at the end of the collections took about 30 MiB out of the process.
 
