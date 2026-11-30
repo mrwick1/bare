@@ -928,20 +928,29 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, scope: 
             let mut flags = flags(&cx, h.node, role, true);
             let mut features = [0.0; 3];
             if rank.is_some() {
-                let context = std::iter::successors(d.flat_parent(h.node), |&node| d.flat_parent(node))
-                    .take(8)
-                    .find(|&node| matches!(cx.role(node), Some("row" | "listitem" | "group" | "region" | "form")))
-                    .map(|node| contexts.entry(node).or_insert_with(|| {
-                        let text = short(&norm(&cx.text(node)), 240);
-                        let matched = overlap(&text);
-                        (text, matched)
-                    }));
-                features = [overlap(role), overlap(&name), 0.0];
-                if let Some((text, matched)) = context {
-                    features[2] = *matched;
-                    if !text.is_empty() {
-                        flags.push(format!("context={text:?}"));
+                let ancestors = std::iter::successors(d.flat_parent(h.node), |&node| d.flat_parent(node)).take(8);
+                let mut context = None;
+                for node in ancestors {
+                    if !matches!(cx.role(node), Some("row" | "listitem" | "group" | "region" | "form")) && cx.tag(node) != "article" {
+                        continue;
                     }
+                    let text = contexts.entry(node).or_insert_with(|| short(&norm(&cx.text(node)), 240));
+                    if text.is_empty() || text == &name {
+                        continue;
+                    }
+                    context = Some(node);
+                    break;
+                }
+                let title = cx.attr(h.node, "title").map(norm).filter(|title| !title.is_empty() && title != &name);
+                let nearby = context.and_then(|node| contexts.get(&node)).map(String::as_str);
+                let context = match (title.as_deref(), nearby) {
+                    (Some(title), Some(nearby)) => short(&format!("{title} | {nearby}"), 240),
+                    (Some(text), None) | (None, Some(text)) => short(text, 240),
+                    (None, None) => String::new(),
+                };
+                features = [overlap(role), overlap(&name), overlap(&context)];
+                if !context.is_empty() {
+                    flags.push(format!("context={context:?}"));
                 }
             }
             let item = Item::El(Line { depth: 0, node: h.node, role, name: short(&name, 200), flags, cells: Vec::new() });
