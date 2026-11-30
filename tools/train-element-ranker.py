@@ -49,15 +49,19 @@ def evaluate(fixtures, weights, command):
     if command:
         hits["local_llm"] = 0
     latency_ms = []
+    absent = 0
+    false_picks = dict.fromkeys(hits, 0)
+    model_errors = 0
     for row in fixtures:
         candidates = row["candidates"]
         features = [vector(candidate["features"]) for candidate in candidates]
         expected = row["expected"]
-        if type(expected) is not int or not 0 <= expected < len(candidates):
+        if expected is not None and (type(expected) is not int or not 0 <= expected < len(candidates)):
             raise ValueError("expected candidate index is out of range")
-        hits["exact_order"] += expected == 0
+        absent += expected is None
+        picks = {"exact_order": 0 if candidates else None}
         for key, model in [("default_weights", BASELINE), ("trained_weights", weights)]:
-            hits[key] += expected == max(range(len(features)), key=lambda i: score(model, features[i]))
+            picks[key] = max(range(len(features)), key=lambda i: score(model, features[i]), default=None)
         if command:
             prompt = {"query": row["query"], "candidates": [c["text"] for c in candidates]}
             start = time.monotonic()
@@ -67,11 +71,20 @@ def evaluate(fixtures, weights, command):
                     capture_output=True, check=True, timeout=30,
                 )
                 prediction = json.loads(result.stdout)
-                hits["local_llm"] += type(prediction) is int and prediction == expected
+                if prediction is not None and (type(prediction) is not int or not 0 <= prediction < len(candidates)):
+                    raise ValueError("invalid local model prediction")
+                picks["local_llm"] = prediction
             except (subprocess.SubprocessError, ValueError):
-                pass
-            latency_ms.append(round((time.monotonic() - start) * 1000))
-    return {"cases": len(fixtures), "top1_hits": hits, "local_llm_latency_ms": latency_ms}
+                model_errors += 1
+            latency_ms.append((time.monotonic() - start) * 1000)
+        for key, pick in picks.items():
+            hits[key] += pick == expected
+            false_picks[key] += expected is None and pick is not None
+    return {
+        "cases": len(fixtures), "absent_cases": absent, "top1_hits": hits,
+        "absent_false_picks": false_picks, "local_llm_errors": model_errors,
+        "local_llm_latency_ms": latency_ms,
+    }
 
 
 def main():
@@ -82,10 +95,15 @@ def main():
     parser.add_argument("--llm-command", help="local executable and arguments for offline evaluation")
     args = parser.parse_args()
     try:
-        weights = train(records(args.feedback))
+        feedback = records(args.feedback)
+        weights = train(feedback)
         fixtures = records(args.held_out)
         if not fixtures:
             raise ValueError("held-out evaluation needs at least one fixture")
+        train_sites = {row["site"] for row in feedback if "site" in row}
+        test_sites = {row["site"] for row in fixtures if "site" in row}
+        if train_sites & test_sites:
+            raise ValueError("training and held-out sites overlap")
         metrics = evaluate(fixtures, weights, shlex.split(args.llm_command) if args.llm_command else None)
         with args.output.open("x", encoding="utf-8") as output:
             json.dump(weights, output)
