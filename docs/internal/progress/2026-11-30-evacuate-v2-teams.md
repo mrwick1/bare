@@ -92,6 +92,10 @@ The default stays off.
 - `heap_cold_tests.rs`: `a_block_with_a_weak_table_or_an_atom_is_never_armed` failed on main since #1197. `Heap::arm` looked for the block in the ordinary lists only, so an atom block gave `NotReady`, not `Excluded`. The `t` run of #1197 did not select this file. `Heap::arm` now looks in every list and refuses a block of fixed cells with `Excluded`.
 - `t`: the heap tests pass (35). The tests of the other files that #1197 changed pass too (15 files, 284 tests: roots, compile, gc, string, script, blob, promise, api, api_host, api_clone, interp_rt and interp).
 
+## Cost of the fixes
+
+The cost rows of `2026-11-30-evacuate-v2.md` (row minus its zero row, `tools/js/instr.sh` minimum of 3, both allocators), base c40535f4 against this branch: every `interp_load`, `gc_load`, `heap_load`, `string_load atom` and `js2_parse_load` row is within ±0.002%.
+
 ## Not tested
 
 - Windows and macOS: no run.
