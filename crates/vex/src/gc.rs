@@ -141,7 +141,15 @@ impl Live<'_> {
             None => true,
             // SAFETY: by the contract of this function. The mark bit first: the bytes of a marked cell, as of each live cell of a cold
             // block (`Heap::arm`), are not read.
-            Some((_, p)) => (unsafe { self.0.is_marked(p) }) || is_shared(p),
+            Some((_, p)) => {
+                let live = (unsafe { self.0.is_marked(p) }) || is_shared(p);
+                // A weak holder outside the heap keeps the address of a live cell: it must not move (`Heap::evacuate`).
+                if live && self.0.pinning {
+                    // SAFETY: a live cell or a shared atom.
+                    unsafe { crate::heap::pin(p) };
+                }
+                live
+            }
         }
     }
 }
@@ -254,11 +262,35 @@ impl Marker<'_> {
     ///
     /// The pointer of `v` is a cell of the heap, or a shared atom. This holds for each value that a cell or a root keeps (the type
     /// invariant of `Value` in a heap that the collector walks); a stale value is a bug of the owner of the root.
+    ///
+    /// A root holds the address of its cell outside the heap: when a [`Heap::evacuate`] follows, the cell's block is pinned.
     #[inline]
     pub fn value(&mut self, v: Value) {
         if let Some((_, p)) = v.as_pointer() {
+            if self.heap.pinning {
+                // SAFETY: as for `cell` below.
+                unsafe { crate::heap::pin(p) };
+            }
             self.cell(p);
         }
+    }
+
+    /// An edge of a cell: as [`Marker::value`], never pinned.
+    #[inline]
+    fn edge(&mut self, v: Value) {
+        if let Some((_, p)) = v.as_pointer() {
+            self.cell(p);
+        }
+    }
+
+    /// Mark the prototype of a shape. The table of shapes holds its address, so it is pinned when a [`Heap::evacuate`] follows.
+    #[inline]
+    fn proto(&mut self, proto: NonNull<u8>) {
+        if self.heap.pinning {
+            // SAFETY: a prototype of a live shape is a live cell.
+            unsafe { crate::heap::pin(proto) };
+        }
+        self.cell(proto);
     }
 
     /// A register can hold a for-in shape root in place of a script value.
@@ -275,7 +307,7 @@ impl Marker<'_> {
     pub fn shape(&mut self, id: ShapeId) {
         let h = self.shapes.header(id);
         if let Some(proto) = self.shapes.note_live(self.heap, h) {
-            self.cell(proto);
+            self.proto(proto);
         }
     }
 
@@ -341,7 +373,8 @@ impl Marker<'_> {
     fn cold_edges(&mut self) {
         let cold = self.heap.take_cold();
         for c in &cold {
-            c.cells.iter().for_each(|&p| self.cell(p));
+            // The summary holds the addresses of these cells, so `value` pins them for an evacuation.
+            c.cells.iter().for_each(|&p| self.value(Value::pointer(crate::value::Kind::Object, p)));
             c.shapes.iter().for_each(|&s| self.shape(s));
         }
         self.heap.put_cold(cold);
@@ -354,7 +387,7 @@ impl Marker<'_> {
         for i in from..stop {
             // SAFETY: the record has `end` values from `base`, and each is initialized.
             let v = unsafe { base.add(i).read() };
-            self.value(v);
+            self.edge(v);
         }
         if stop < end {
             self.big.push((base, stop, end));
@@ -372,7 +405,7 @@ impl Marker<'_> {
             let Some((_, key)) = k.as_pointer() else { continue };
             // SAFETY: a key is a cell of this heap that is not free.
             if unsafe { self.heap.is_marked(key) } {
-                self.value(v);
+                self.edge(v);
             } else if v.as_pointer().is_some() {
                 self.waiting.add(key, v);
                 self.waited += 1;
@@ -387,7 +420,7 @@ impl Marker<'_> {
         while i != NONE {
             let (v, next) = self.waiting.nodes[i as usize];
             self.released += 1;
-            self.value(v);
+            self.edge(v);
             i = next;
         }
     }
@@ -423,7 +456,7 @@ impl Edges for Marker<'_> {
     #[inline]
     fn uses_shape(&mut self, h: CellHeader) {
         if let Some(proto) = self.shapes.note_live(self.heap, h) {
-            Marker::cell(self, proto);
+            self.proto(proto);
         }
     }
 
@@ -494,6 +527,36 @@ fn saved_shapes<E: Edges>(e: &mut E, base: *mut Value, cap: usize) {
         if let Some(id) = v.as_for_in_shape() {
             e.shape(id);
         }
+    }
+}
+
+/// Rewrite each pointer of the live cell `p` with header `h` to `fwd` of it ([`Heap::evacuate`]). The layouts are those of
+/// [`trace_cell`]; the keys of a weak table are rewritten too.
+pub(crate) fn fix_cell(shapes: &Shapes, p: NonNull<u8>, h: CellHeader, fwd: impl Fn(NonNull<u8>) -> NonNull<u8>) {
+    let fix = |w: *mut Value| {
+        // SAFETY: `w` is a value word of the cell (below).
+        let v = unsafe { w.read() };
+        if let Some((k, c)) = v.as_pointer() {
+            let n = fwd(c);
+            if n != c {
+                // SAFETY: as above.
+                unsafe { w.write(Value::pointer(k, n)) };
+            }
+        }
+    };
+    let (base, n): (*mut Value, usize) = match h.layout() {
+        Layout::OneByte | Layout::TwoByte | Layout::Blob => return,
+        Layout::Rope | Layout::Indirect => return Str::from_cell(p).fix_children(fwd),
+        Layout::Object | Layout::Indexed => (p.as_ptr().wrapping_add(CellHeader::SIZE).cast(), object::words(h.layout(), shapes.of(h).inline())),
+        Layout::Elements => (p.as_ptr().wrapping_add(object::ELEMS_AT).cast(), h.cap() as usize),
+        Layout::Slots => (p.as_ptr().wrapping_add(object::SLOTS_AT).cast(), h.cap() as usize),
+        Layout::WeakTable => {
+            let (len, entries) = table(p);
+            (entries, 2 * len)
+        }
+    };
+    for i in 0..n {
+        fix(base.wrapping_add(i));
     }
 }
 
@@ -615,12 +678,15 @@ pub fn collect(heap: &mut Heap, shapes: &mut Shapes, atoms: &mut Atoms, roots: &
         for i in 0..len {
             // SAFETY: as in `weak_table`; the key of an entry that is a pointer is a cell that is not free yet.
             unsafe {
-                if let Some((_, key)) = entries.add(2 * i).read().as_pointer()
-                    && !m.heap.is_marked(key)
-                {
-                    entries.add(2 * i).write(Value::UNDEFINED);
-                    entries.add(2 * i + 1).write(Value::UNDEFINED);
-                    cleared += 1;
+                if let Some((_, key)) = entries.add(2 * i).read().as_pointer() {
+                    if !m.heap.is_marked(key) {
+                        entries.add(2 * i).write(Value::UNDEFINED);
+                        entries.add(2 * i + 1).write(Value::UNDEFINED);
+                        cleared += 1;
+                    } else if m.heap.pinning {
+                        // A weak table hashes its keys by address (`weaktab.rs`).
+                        crate::heap::pin(key);
+                    }
                 }
             }
         }

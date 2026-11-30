@@ -206,6 +206,26 @@ pub(crate) struct Lazy {
     pub(crate) typed_base: Option<Obj>,
 }
 
+impl Lazy {
+    /// Each cell that the tables keep, for `Realm::evacuate`: their addresses must not move.
+    pub(crate) fn each_value(&self, f: &mut impl FnMut(Value)) {
+        self.tabs.iter().for_each(|t| f(t.obj.value()));
+        self.syms.iter().for_each(|s| f(s.0.value()));
+        for s in &self.shared {
+            f(s.0.value());
+            f(s.2);
+        }
+        if let Some((o, s, v)) = self.array_iter_next {
+            [o.value(), s.value(), v].into_iter().for_each(&mut *f);
+        }
+        self.typed_base.iter().for_each(|o| f(o.value()));
+        self.buffer_keys.iter().flatten().for_each(|s| f(s.value()));
+        if let Some(si) = &self.str_iter {
+            f(si.proto.value());
+        }
+    }
+}
+
 impl Default for Lazy {
     fn default() -> Self {
         Lazy { tabs: Vec::new(), done: Vec::new(), bits: Vec::new(), shared: Vec::new(), str_iter: None, array_iter_spot: None, array_iter_next: None, syms: Vec::new(), buffer_keys: None, typed_base: None }
