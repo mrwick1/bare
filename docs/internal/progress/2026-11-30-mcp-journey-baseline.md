@@ -79,3 +79,23 @@ The three targeted Python tests passed with `t`.
 `cargo check --locked --release -p bare-mcp` passed.
 The loopback checks used headless Bare via MCP. Live staging, the full suite
 and the integrated-head release gate did not run here.
+
+## Integrated release smoke
+
+Built release binaries from `34b145b00c950338a4fb2ae42d98add117a26ee2`,
+which includes scoped discovery, structured action observations, event
+assertions and failure bundles. The MCP binary SHA-256 was
+`ee58830d9e8515b382259301704100cbfd88d7183b519b31ab64db3e156a98a9`.
+
+Ran three fresh processes at each session count with three journeys per
+session. All 117 journeys passed. The ranking probe reproduced the baseline
+scores and absent-target failures. The popup still opened without an opener.
+
+The controlled Deck and Offstage path passed the dropped-reply probe with
+the integrated binary. Deck sent one act and the fixture committed one
+approval. Offstage also preserved scoped find and the structured action
+changes after a delayed save. The host probe verified exact download bytes
+and separate page state in two named sessions. The driver staging fixture
+and MCP login and restore, upload, download and session isolation tests passed.
+These checks used synthetic loopback traffic. Live staging, deployed Deck,
+provider token usage and the full pilot release gate remain unverified.
