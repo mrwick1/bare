@@ -8,7 +8,15 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 struct Server { child: Child, input: ChildStdin, output: BufReader<ChildStdout>, id: u64 }
 impl Server {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_bare-mcp")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        Self::start_with_feedback(None)
+    }
+    fn start_with_feedback(path: Option<&std::path::Path>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bare-mcp"));
+        command.env_remove("BARE_RANK_MODEL").env_remove("BARE_RANK_FEEDBACK");
+        if let Some(path) = path {
+            command.env("BARE_RANK_FEEDBACK", path);
+        }
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
         Self { child, input, output, id: 0 }
@@ -78,4 +86,33 @@ fn predispatch_errors_keep_both_outcomes_and_recovery_at_transport_boundary() {
         assert_eq!(r["structuredContent"]["failure"]["input_dispatched"], "no", "{r}");
         assert_eq!(r["structuredContent"]["failure"]["code"], "invalid_arguments", "{r}");
     }
+}
+
+#[test]
+fn ranked_find_prefers_the_matching_row() {
+    let dir = std::env::temp_dir().join(format!("bare-rank-feedback-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("feedback.jsonl");
+    let mut s = Server::start_with_feedback(Some(&path));
+    let url = common::serve_route(|_, _, _, _| {
+        (200, "text/html", b"<!doctype html><table><tr><td>Invoice 1041</td><td><button>Edit</button></td></tr><tr><td>Invoice 1042</td><td><button onclick=\"setTimeout(() => document.title='Saved 1042', 20)\">Edit</button></td></tr></table>".to_vec())
+    });
+    s.call("open", json!({"url":url,"timeout_ms":1000}));
+    let plain = s.call("find", json!({"role":"button","name":"Edit"}));
+    let first = plain["content"][0]["text"].as_str().unwrap().lines().nth(1).unwrap();
+    let r = s.call("find", json!({"role":"button","name":"Edit","query":"Edit Invoice 1042"}));
+    let rows: Vec<_> = r["content"][0]["text"].as_str().unwrap().lines().filter(|line| line.starts_with("[e")).collect();
+    assert_eq!(rows.len(), 2, "{r}");
+    assert!(rows[1].starts_with(first), "{r}");
+    let refs: Vec<_> = rows.iter().map(|row| row.split(']').next().unwrap().trim_start_matches('[')).collect();
+    let failed = s.call("act", json!({"ref":refs[1],"op":"click","expect":"expect title=\"Saved 1042\""}));
+    assert_eq!(failed["structuredContent"]["verification"], "failed", "{failed}");
+    assert!(!path.exists());
+    let result = s.call("act", json!({"ref":refs[0],"op":"click","corrects":refs[1],"expect":"expect title=\"Saved 1042\""}));
+    assert_eq!(result["structuredContent"]["verification"], "passed", "{result}");
+    let data = std::fs::read_to_string(&path).unwrap();
+    let pair: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(pair["selected"], json!([0.0, 1.0 / 3.0, 1.0]));
+    assert_eq!(pair["rejected"], json!([0.0, 1.0 / 3.0, 2.0 / 3.0]));
+    std::fs::remove_dir_all(dir).unwrap();
 }
