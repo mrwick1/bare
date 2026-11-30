@@ -747,6 +747,8 @@ impl Realm {
         if *RELEASE {
             self.heap.release_free_pages();
         }
+        // The pages of mapped source texts go back too (`source_map.rs`).
+        crate::source_map::give_back_due();
         // A holder may be gone: every prototype entry is stale from now on (the module comment).
         self.shapes.bump_proto_epoch();
         fbs.iter_mut().flatten().for_each(|f| f.collected());

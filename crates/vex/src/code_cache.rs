@@ -7,6 +7,7 @@ use crate::compile::{Child, Exp, ExpSrc, Imp, Level, ModInfo, ScriptMode};
 use crate::facts::Facts;
 use crate::parse::Limits;
 use crate::parse_ahead::Identity;
+use crate::source_map::Src;
 use crate::string::{Chars, Str};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -56,13 +57,13 @@ impl AtomUnits {
 
 /// All indexes in `code` are local to this unit. There are no pointers into a realm.
 pub(crate) struct PortableUnit {
-    pub source: Rc<str>,
+    pub source: Src,
     pub atoms: Vec<AtomUnits>,
     pub code: UnitCode<u32>,
 }
 
 impl PortableUnit {
-    fn capture(source: Rc<str>, unit: &UnitCode) -> Self {
+    fn capture(source: Src, unit: &UnitCode) -> Self {
         let mut atoms = Vec::new();
         let mut table = HashMap::new();
         let codes = unit
@@ -213,7 +214,7 @@ impl Cache {
     }
 
     fn get(&mut self, key: Key, source: &str) -> Option<Rc<PortableUnit>> {
-        if !self.entries.get(&key).is_some_and(|e| e.unit.source.as_ref() == source) {
+        if !self.entries.get(&key).is_some_and(|e| &*e.unit.source == source) {
             self.counts.misses += 1;
             return None;
         }
@@ -286,22 +287,25 @@ pub(crate) fn get_or_compile(
     limits: Limits,
     atoms: &SharedAtoms,
     compile: impl FnOnce() -> Result<UnitCode, String>,
-) -> Result<(Rc<str>, UnitCode), String> {
+) -> Result<(Src, UnitCode), String> {
     if source.len() < MIN_SOURCE || limits != Limits::default() {
         let code = compile()?;
-        return Ok((Rc::from(source), code));
+        return Ok((Src::new(source), code));
     }
     let key = (Identity::of(source), mode);
     if let Some(unit) = CACHE.with_borrow_mut(|c| c.get(key, source)) {
+        // The compare of the texts read the mapped pages: give them back.
+        unit.source.give_back();
         return Ok((unit.source.clone(), unit.bind(atoms)?));
     }
     compile_on_miss(key, source, compile)
 }
 
 /// A disk cache can look here before compile, and store the same portable unit after compile.
-fn compile_on_miss(key: Key, source: &str, compile: impl FnOnce() -> Result<UnitCode, String>) -> Result<(Rc<str>, UnitCode), String> {
+fn compile_on_miss(key: Key, source: &str, compile: impl FnOnce() -> Result<UnitCode, String>) -> Result<(Src, UnitCode), String> {
     let code = compile()?;
-    let source: Rc<str> = source.into();
+    // The copy is made after the compile: the compile read the caller's text, so the pages of a mapped copy are not touched.
+    let source = Src::new(source);
     if !CACHE.with_borrow_mut(|c| c.admit(key)) {
         return Ok((source, code));
     }

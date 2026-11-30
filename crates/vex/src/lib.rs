@@ -33,6 +33,7 @@ pub mod object;
 #[allow(unsafe_code)]
 pub mod codes;
 pub mod code_cache;
+mod source_map;
 #[allow(unsafe_code)]
 pub mod weaktab;
 pub mod roots;
