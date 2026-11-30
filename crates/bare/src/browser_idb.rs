@@ -7,7 +7,8 @@
 //! set of (index key bytes, primary key bytes). A transaction keeps an undo list in the store; `abort` plays it backward.
 //!
 //! With a profile, the store of an origin is read from its log on disk at the first open in the process, and each commit appends
-//! the ops of its transaction to the log (`browser_idb_log.rs`).
+//! the ops of its transaction to the log (`browser_idb_log.rs`). A row whose record is in the log file keeps only the place of the
+//! record (`Value::Log`); a read decodes the record again each time, and keeps nothing.
 
 use crate::browser::Dom;
 use crate::browser_scoped::*;
@@ -42,6 +43,8 @@ pub(crate) struct IdbStore {
     txs: HashMap<u32, Vec<Undo>>,
     next_tx: u32,
     bytes: usize,
+    /// The number of the last put. A put names its `Value::Mem` with it, so the log knows the row when its frame is in the file.
+    seq: u64,
     /// The disk log of a profile (`browser_idb_log.rs`). `None`: memory only.
     log: Option<Box<log::Log>>,
 }
@@ -80,9 +83,27 @@ struct Index {
 }
 
 struct Row {
-    value: Cloned,
+    value: Value,
     /// The index entries of the row, by index id. An entry of a deleted index stays until the row changes: ids are not reused.
     ix: Vec<(u32, Key)>,
+}
+
+/// The record of a row.
+enum Value {
+    /// In memory: a store without a log, or a put whose frame is not in the log file yet. The number is `IdbStore::seq` of the put.
+    Mem(Box<Cloned>, u64),
+    /// In the log file: the byte range of the record (`profile_record`), and the length of its clone bytes (the quota count).
+    Log { off: u64, len: u32, size: u32 },
+}
+
+impl Value {
+    /// The bytes that the quota counts.
+    fn size(&self) -> usize {
+        match self {
+            Value::Mem(c, _) => c.bytes().len(),
+            Value::Log { size, .. } => *size as usize,
+        }
+    }
 }
 
 enum Undo {
@@ -106,7 +127,7 @@ impl IdbStore {
         let old = st.rows.remove(key);
         let mut freed = 0;
         if let Some(o) = &old {
-            freed = o.value.bytes().len();
+            freed = o.value.size();
             for (id, k) in &o.ix {
                 if let Some(ix) = st.indexes.values_mut().find(|i| i.id == *id) {
                     ix.entries.remove(&(k.clone(), key.into()));
@@ -115,7 +136,7 @@ impl IdbStore {
         }
         let mut added = 0;
         if let Some(r) = row {
-            added = r.value.bytes().len();
+            added = r.value.size();
             for (id, k) in &r.ix {
                 if let Some(ix) = st.indexes.values_mut().find(|i| i.id == *id) {
                     ix.entries.insert((k.clone(), key.into()));
@@ -139,15 +160,22 @@ impl IdbStore {
     /// Remove database `name`. Gives its version, 0 when it did not exist.
     fn drop_db(&mut self, name: &str) -> f64 {
         self.dbs.remove(name).map_or(0.0, |db| {
-            self.bytes = self.bytes.saturating_sub(db.stores.values().flat_map(|s| s.rows.values()).map(|r| r.value.bytes().len()).sum::<usize>());
+            self.bytes = self.bytes.saturating_sub(db.stores.values().flat_map(|s| s.rows.values()).map(|r| r.value.size()).sum::<usize>());
             db.version
         })
     }
 
     fn drop_store(&mut self, db: &str, store: &str) -> Option<Store> {
         let gone = self.dbs.get_mut(db)?.stores.remove(store)?;
-        self.bytes = self.bytes.saturating_sub(gone.rows.values().map(|r| r.value.bytes().len()).sum::<usize>());
+        self.bytes = self.bytes.saturating_sub(gone.rows.values().map(|r| r.value.size()).sum::<usize>());
         Some(gone)
+    }
+
+    /// The bytes of the values in memory, and the quota count (for tests).
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> (usize, usize) {
+        let rows = self.dbs.values().flat_map(|d| d.stores.values()).flat_map(|s| s.rows.values());
+        (rows.map(|r| if let Value::Mem(c, _) = &r.value { c.bytes().len() } else { 0 }).sum(), self.bytes)
     }
 
     /// Add the ops that `f` writes to the disk log of transaction `t` (a profile only).
@@ -160,7 +188,7 @@ impl IdbStore {
     /// Write the log of this origin (a profile only). `sync`: `fsync` too.
     pub(crate) fn flush(&mut self, sync: bool) {
         if let Some(l) = &mut self.log {
-            l.flush(&self.dbs, !self.txs.is_empty(), sync);
+            l.flush(&mut self.dbs, !self.txs.is_empty(), sync);
         }
     }
 
@@ -183,7 +211,7 @@ impl IdbStore {
             Undo::Version { db, old } => {
                 if old == 0.0 {
                     if let Some(gone) = self.dbs.remove(&db) {
-                        self.bytes = self.bytes.saturating_sub(gone.stores.values().flat_map(|s| s.rows.values()).map(|r| r.value.bytes().len()).sum::<usize>());
+                        self.bytes = self.bytes.saturating_sub(gone.stores.values().flat_map(|s| s.rows.values()).map(|r| r.value.size()).sum::<usize>());
                     }
                 } else if let Some(d) = self.dbs.get_mut(&db) {
                     d.version = old;
@@ -191,11 +219,11 @@ impl IdbStore {
             }
             Undo::StoreMade { db, store } => {
                 if let Some(st) = self.dbs.get_mut(&db).and_then(|d| d.stores.remove(&store)) {
-                    self.bytes = self.bytes.saturating_sub(st.rows.values().map(|r| r.value.bytes().len()).sum::<usize>());
+                    self.bytes = self.bytes.saturating_sub(st.rows.values().map(|r| r.value.size()).sum::<usize>());
                 }
             }
             Undo::StoreGone { db, store, st } => {
-                self.bytes += st.rows.values().map(|r| r.value.bytes().len()).sum::<usize>();
+                self.bytes += st.rows.values().map(|r| r.value.size()).sum::<usize>();
                 if let Some(d) = self.dbs.get_mut(&db) {
                     d.stores.insert(store, st);
                 }
@@ -637,10 +665,11 @@ pub(crate) fn idb_host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, 
         // values(db, store) -> [[primaryKey, value]] (to fill a new index)
         18 => {
             let (db, store) = (text(s, 1)?, text(s, 2)?);
-            let Some(so) = st.store(&db, &store) else { return Err(not_found(d, s)) };
+            let IdbStore { dbs, log, .. } = st;
+            let Some(so) = dbs.get_mut(&db).and_then(|x| x.stores.get_mut(&store)) else { return Err(not_found(d, s)) };
             let mut out = Vec::with_capacity(so.rows.len());
             for (k, row) in so.rows.iter_mut() {
-                let pair = [key_value::<E>(s, k)?, read(d, s, &mut row.value)?];
+                let pair = [key_value::<E>(s, k)?, read(d, s, log.as_deref(), &mut row.value)?];
                 out.push(s.new_array(&pair)?);
             }
             s.new_array(&out)
@@ -742,7 +771,7 @@ fn put<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, st: &mut IdbStore
             ix.push((index.id, ik));
         }
     }
-    let old_size = so.rows.get(&k).map_or(0, |r| r.value.bytes().len());
+    let old_size = so.rows.get(&k).map_or(0, |r| r.value.size());
     if st.bytes.saturating_sub(old_size) + value.bytes().len() > MAX_BYTES {
         return Err(d.dom_err_s(s, "QuotaExceededError", "The quota has been exceeded."));
     }
@@ -752,20 +781,24 @@ fn put<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, st: &mut IdbStore
         so.next = (kv_number(&k).expect("a number").floor() + 1.0).min(9007199254740992.0);
         st.log(t, Undo::Next { db: db.clone(), store: store.clone(), next });
     }
+    st.seq += 1;
     if let Some(l) = &mut st.log {
         // The index entries go by name: a replay gives new index ids.
         let so = &st.dbs[&db].stores[&store];
-        l.rec(st.txs.contains_key(&t).then_some(t), |w| {
+        l.put(st.txs.contains_key(&t).then_some(t), (&db, &store, &k, st.seq), |w| {
             w.op(log::PUT, &db, &store).bytes(&k);
+            let at = w.0.len();
             crate::profile_record::encode(&value, w.0);
+            let rec = at..w.0.len();
             w.u32(ix.len() as u32);
             for (id, ik) in &ix {
                 let name = so.indexes.iter().find(|(_, i)| i.id == *id).map_or("", |(n, _)| n);
                 w.str(name).bytes(ik);
             }
+            rec
         });
     }
-    let old = st.set_row(&db, &store, &k, Some(Row { value, ix }));
+    let old = st.set_row(&db, &store, &k, Some(Row { value: Value::Mem(Box::new(value), st.seq), ix }));
     st.log(t, Undo::Row { db, store, key: k, old });
     Ok(s.undefined())
 }
@@ -788,18 +821,28 @@ fn index<'s, 'a, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, i: usize, s
 }
 
 /// The value of the row at `pk`: a new copy in this realm.
-fn value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, so: &mut Store, pk: &[u8]) -> Res<'s, Local<'s>> {
+fn value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, log: Option<&log::Log>, so: &mut Store, pk: &[u8]) -> Res<'s, Local<'s>> {
     let row = so.rows.get_mut(pk).expect("a row of the index");
-    read(d, s, &mut row.value)
+    read(d, s, log, &mut row.value)
 }
 
 /// A new copy of a stored record. Reading a record takes its platform objects (a `Blob`, a `CryptoKey`) out of it, so a record
-/// that has them is written again from the copy, before any script runs. A record without them is read as it is.
-fn read<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, c: &mut Cloned) -> Res<'s, Local<'s>> {
+/// that has them is written again from the copy, before any script runs. A record without them is read as it is. A record in the
+/// log is decoded from the file for each read.
+fn read<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, log: Option<&log::Log>, v: &mut Value) -> Res<'s, Local<'s>> {
+    let c = match v {
+        Value::Mem(c, _) => c,
+        Value::Log { off, len, .. } => {
+            let Some(mut c) = log.and_then(|l| l.record(*off, *len)) else {
+                return Err(d.dom_err_s(s, "UnknownError", "The record cannot be read from disk."));
+            };
+            return crate::browser_navigation_state::materialize(d, s, &mut c);
+        }
+    };
     let objects = !c.moved().is_empty();
     let v = crate::browser_navigation_state::materialize(d, s, c)?;
     if objects {
-        *c = crate::browser_navigation_state::serialize_storage(d, s, v)?;
+        **c = crate::browser_navigation_state::serialize_storage(d, s, v)?;
     }
     Ok(v)
 }
@@ -813,7 +856,9 @@ fn query<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, st: &mut IdbSto
         _ => usize::MAX,
     };
     let max = if what < 2 { 1 } else { max };
-    let Some(so) = st.store(&db, &store) else { return Err(not_found(d, s)) };
+    let IdbStore { dbs, log, .. } = st;
+    let log = log.as_deref();
+    let Some(so) = dbs.get_mut(&db).and_then(|x| x.stores.get_mut(&store)) else { return Err(not_found(d, s)) };
     // The (key, primary key) of the hits, in order.
     let hits: Vec<Pair> = match index(d, s, a, 3, so)? {
         _ if empty(&r.lo, &r.up) => Vec::new(),
@@ -826,7 +871,7 @@ fn query<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, st: &mut IdbSto
         4 => Ok(s.number(0.0)),
         0 => match hits.first() {
             None => Ok(s.undefined()),
-            Some((_, pk)) => value(d, s, so, pk),
+            Some((_, pk)) => value(d, s, log, so, pk),
         },
         1 => match hits.first() {
             None => Ok(s.undefined()),
@@ -835,7 +880,7 @@ fn query<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, st: &mut IdbSto
         _ => {
             let mut out = Vec::with_capacity(hits.len());
             for (_, pk) in &hits {
-                out.push(if what == 2 { value(d, s, so, pk)? } else { key_value::<E>(s, pk)? });
+                out.push(if what == 2 { value(d, s, log, so, pk)? } else { key_value::<E>(s, pk)? });
             }
             s.new_array(&out)
         }
@@ -854,7 +899,9 @@ fn cursor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, st: &mut IdbSt
     let steps = (num::<E>(s, a, 11) as usize).max(1);
     let keys_v = arg_s::<E>(s, a, 12);
     let keys_only = s.as_bool(keys_v).unwrap_or(false);
-    let Some(so) = st.store(&db, &store) else { return Err(not_found(d, s)) };
+    let IdbStore { dbs, log, .. } = st;
+    let log = log.as_deref();
+    let Some(so) = dbs.get_mut(&db).and_then(|x| x.stores.get_mut(&store)) else { return Err(not_found(d, s)) };
     let ix = index(d, s, a, 3, so)?;
     for _ in 0..steps {
         let found = match (dir, at.take()) {
@@ -875,7 +922,7 @@ fn cursor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, st: &mut IdbSt
         at = Some(e);
     }
     let (k, p) = at.expect("one step");
-    let v = if keys_only { s.undefined() } else { value(d, s, so, &p)? };
+    let v = if keys_only { s.undefined() } else { value(d, s, log, so, &p)? };
     let out = [key_value::<E>(s, &k)?, key_value::<E>(s, &p)?, v, s.new_uint8_array(k.to_vec())?, s.new_uint8_array(p.to_vec())?];
     s.new_array(&out)
 }
