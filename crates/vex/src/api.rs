@@ -894,11 +894,14 @@ impl Engine for Realm {
         if self.api.tasks == 0 {
             self.fuel = self.api.budget;
         }
-        self.a_ran();
         // One clone of the host for the whole checkpoint: a hook that calls `set_host` cannot free it under the drain.
         let host = self.api.host.clone();
         let mut n = 0;
         let r = self.a_drain(host.as_deref(), &mut n);
+        // The host runs a checkpoint after each task: only one that ran a job is a script run.
+        if n > 0 {
+            self.a_ran();
+        }
         match r {
             Ok(()) => Ok(n as usize),
             Err(DrainStop::Limit) => Err(Error::Abort(Abort::Limit("the microtask drain"))),

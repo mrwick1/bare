@@ -860,7 +860,11 @@ impl Heap {
             return Err(Refusal::Off);
         }
         let b = p.as_ptr().map_addr(|a| a & !(BLOCK - 1)).cast::<Header>();
-        let (c, i) = (0..NCLASS).find_map(|c| self.unswept[c].iter().position(|x| x.as_ptr() == b).map(|i| (c, i))).ok_or(Refusal::NotReady)?;
+        let (c, i) = (0..NLIST).find_map(|c| self.unswept[c].iter().position(|x| x.as_ptr() == b).map(|i| (c, i))).ok_or(Refusal::NotReady)?;
+        // A block of fixed cells holds atoms and symbols: tables outside the heap name them.
+        if c >= NCLASS {
+            return Err(Refusal::Excluded);
+        }
         self.arm_at(shapes, c, i)
     }
 
@@ -1405,3 +1409,7 @@ mod evac_tests;
 #[cfg(test)]
 #[path = "heap_evac_roots_tests.rs"]
 mod evac_roots_tests;
+
+#[cfg(test)]
+#[path = "heap_evac_idle_tests.rs"]
+mod evac_idle_tests;
