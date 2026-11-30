@@ -99,3 +99,20 @@ and separate page state in two named sessions. The driver staging fixture
 and MCP login and restore, upload, download and session isolation tests passed.
 These checks used synthetic loopback traffic. Live staging, deployed Deck,
 provider token usage and the full pilot release gate remain unverified.
+
+## Popup callback follow-up
+
+Built release Bare MCP at `dec341f154790fb51519e38d94c78da1a7dde511`.
+The binary SHA-256 was
+`bd12f7ea54932db9761d153fa2dbadb4d7c45cb43839c433568ef94042211636`.
+
+The loopback popup probe passed over direct MCP and Offstage v0.11.0-beta.19.
+The same-origin callback reached the original document. The route rejected
+opener document access and cross-origin popups received no opener. Targeted
+MCP tests also checked policy exclusions, navigation and session close.
+The integrated host smoke passed scoped delayed save, file bytes and session
+isolation. The Deck probe still committed one approval after a dropped reply.
+
+This is evidence for a one-way same-origin callback between the opening
+documents. Real identity providers, deployed Deck, live staging and the
+full pilot release gate remain unverified.

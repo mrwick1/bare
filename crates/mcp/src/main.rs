@@ -455,6 +455,7 @@ impl Shared {
 /// The thread of one live session: it runs the calls of its queue in order, and the page between calls. It ends when its session is gone
 /// (`close`, or a failed open) or when the queue closes. A tab starts with `tab`: it opens its page first and reports to its opener.
 fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<SyncSender<Job>>, url: Arc<Mutex<String>>, busy: Arc<AtomicUsize>, tab: Option<Tab>) {
+    bare_drive::run::enable_popup_callbacks();
     let mut server = Server { shared: shared.clone(), live: HashMap::new(), queue };
     if let Some(t) = tab {
         server.begin_tab(&name, t);
@@ -496,6 +497,7 @@ struct Tab {
     vars: HashMap<String, String>,
     state: Option<StorageState>,
     url: String,
+    opener: Option<bare_drive::run::PopupOpener>,
     done: mpsc::Sender<Result<(), String>>,
 }
 
@@ -949,7 +951,7 @@ impl Server {
                     let answer = if accepted { "accepted" } else { "dismissed" };
                     out.push_str(&format!("\ndialog: {kind} {message:?} -> {answer}{}", text.map(|t| format!(" {t:?}")).unwrap_or_default()));
                 }
-                Event::Tab(url) => match self.open_tab(&session_name(args), &url) {
+                Event::Tab(url, opener) => match self.open_tab(&session_name(args), &url, opener) {
                     Ok(name) => out.push_str(&format!("\nopened tab: {name} {}", bare_drive::run::safe_url(&url))),
                     Err(e) => out.push_str(&format!("\ntab not opened: {e}")),
                 },
@@ -1483,14 +1485,14 @@ impl Server {
     /// A new live session `BASE~N` for a tab that the page of session `from` opened: the same size, secrets and variables, and a copy of
     /// its cookies and storage. The load starts at once, on the thread of the new session, and this call waits for its first result.
     /// Gives the name.
-    fn open_tab(&mut self, from: &str, url: &str) -> Result<String, String> {
+    fn open_tab(&mut self, from: &str, url: &str, opener: Option<bare_drive::run::PopupOpener>) -> Result<String, String> {
         let base = from.split('~').next().unwrap_or(from);
         let l = self.live.get_mut(from).ok_or("the opener is gone")?;
         let (size, timeout, window, red, vars, state) = (l.opt.size, l.opt.timeout, l.opt.window, l.red.clone(), l.vars.clone(), l.session.export_state());
         let (mut opt, _, _) = self.options(&json!({"width": size.0, "height": size.1, "timeout_ms": timeout.as_millis() as u64, "window": window}))?;
         opt.progress = false;
         let (done, wait) = mpsc::channel();
-        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, url: url.to_string(), done })?;
+        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, url: url.to_string(), opener, done })?;
         loop {
             if cancelled() {
                 return Err("cancelled".into());
@@ -1506,8 +1508,11 @@ impl Server {
 
     /// The first load of a tab, on its own thread. Reports the result to the opener. A failed load leaves no session.
     fn begin_tab(&mut self, name: &str, t: Tab) {
-        let Tab { opt, red, vars, state, url, done } = t;
+        let Tab { opt, red, vars, state, url, opener, done } = t;
         let mut session = Session::new(&opt);
+        if let Some(opener) = opener {
+            session.set_popup_opener(opener);
+        }
         if let Some(st) = state {
             session.preload(st);
         }

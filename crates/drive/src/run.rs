@@ -17,7 +17,7 @@
 use crate::locate::{self, Locator};
 use crate::steps::{Action, Check, CookieState, EventCheck, State, Step};
 use bare::control::{Handle, Log, Refusal, Remote, Ticks};
-pub use bare::agent::Event;
+pub use bare::agent::{Event, PopupOpener, enable_popup_callbacks};
 pub use bare::page::StorageState;
 use bare::page::Page;
 use bare::profile::Profile;
@@ -304,7 +304,7 @@ impl EventState {
     fn record_tabs(&mut self, requested: Instant, events: Vec<Event>) {
         let Some(tabs) = &mut self.tabs else { return };
         for event in events {
-            if let Event::Tab(url) = event {
+            if let Event::Tab(url, _) = event {
                 if tabs.len() == 32 { tabs.pop_front(); }
                 tabs.push_back(Tab { requested, url, load: TabLoad::Requested });
             }
@@ -383,6 +383,8 @@ pub struct Session {
     start: Instant,
     // A session for the next `open` that has no state file (see `preload`).
     preload: Option<StorageState>,
+    /// The opener of the next popup document, consumed by the first open.
+    popup_opener: Option<PopupOpener>,
     // The profile that each `open` starts from and saves to (`Session::use_profile`).
     profile: Option<Profile>,
     /// The last console entries and network records, kept after `drain` (the `console`, `network` and `diagnose` tools read it).
@@ -407,7 +409,11 @@ impl Session {
         bare_net::trace::enable();
         let _ = bare_net::trace::take();
         let rep = Report { ok: true, steps: Vec::new(), failure: None, logs: Vec::new(), net: Vec::new(), ms: 0.0, window: opt.window, ticks: Ticks::default(), cookies: Vec::new() };
-        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
+        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
+    }
+
+    pub fn set_popup_opener(&mut self, opener: PopupOpener) {
+        self.popup_opener = Some(opener);
     }
 
     /// Enable the feeds requested by a step file before its first step. A suite starts a fresh session for each test.
@@ -760,7 +766,7 @@ impl Session {
         let _context = bare_observe::process::enter(bare_observe::Ids { session: self.observe_id, step: Some(self.observe_step), ..Default::default() });
         let _observe = bare_observe::process::span("driver", "step");
         self.settle_pictures();
-        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, profile, hist, downloads, wake, ready_wait, events, bundle, .. } = self;
+        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, popup_opener, profile, hist, downloads, wake, ready_wait, events, bundle, .. } = self;
     let t0 = Instant::now();
     if let Some(events) = events
         && !matches!(step.action, Action::Expect(_) | Action::ExpectEvent { .. } | Action::Shot(_) | Action::Timeout(_) | Action::SaveState(_))
@@ -875,7 +881,15 @@ impl Session {
                     }
                     (st, _) => Ok(st),
                 });
-                let opened = from.and_then(|st| host.open(url, opt.size, opt.window, net, st, downloads.clone(), wake.clone(), profile.clone())).and_then(|_| host.run(|p| p.take_logs()));
+                let opened = from.and_then(|st| host.open(url, opt.size, opt.window, net, st, downloads.clone(), wake.clone(), profile.clone())).and_then(|_| {
+                    let opener = popup_opener.take();
+                    host.run(move |p| {
+                        if let Some(opener) = opener {
+                            p.set_popup_opener(opener);
+                        }
+                        p.take_logs()
+                    })
+                });
                 let d = t.elapsed();
                 busy += d;
                 if !opt.window {

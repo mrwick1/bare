@@ -562,6 +562,7 @@ mod browser_worker_gc_tests;
 #[cfg(test)]
 mod browser_worker_fetch_upload_tests;
 mod browser_remote_window;
+mod browser_popup;
 mod browser_port_hub;
 
 #[cfg(test)]

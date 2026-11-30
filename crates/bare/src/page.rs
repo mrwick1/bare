@@ -474,6 +474,13 @@ impl Page {
         Ok(page)
     }
 
+    /// Give the first loaded document a candidate opener, before any script runs.
+    pub fn set_popup_opener(&mut self, opener: crate::agent::PopupOpener) {
+        if let Source::Session(s) = &mut self.source {
+            s.popup_opener = Some(opener);
+        }
+    }
+
     fn config_in(url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>) -> Result<(SessionConfig, Option<crate::profile::Saver>), String> {
         let mut cfg = SessionConfig::new(url);
         cfg.downloads = downloads;
