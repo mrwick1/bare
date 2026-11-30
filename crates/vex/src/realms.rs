@@ -27,6 +27,28 @@ impl Realms {
         }
     }
 
+    /// Rewrite the cells of the inactive realms to their copies after an evacuation, and key the owners by their new addresses.
+    pub(super) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        for realm in self.states.iter_mut().flatten() {
+            realm.state.fix(m);
+            realm.pr.fix(m);
+            if let Some(rx) = &mut realm.rx {
+                rx.fix(m);
+            }
+            if let Some(c) = &mut realm.coll {
+                c.fix(m);
+            }
+        }
+        self.owners = std::mem::take(&mut self.owners)
+            .into_values()
+            .map(|(mut v, id)| {
+                v.fix(m);
+                (v.bits(), (v, id))
+            })
+            .collect();
+    }
+
     pub(super) fn prune(&mut self, live: &crate::gc::Live) {
         // SAFETY: entries contain objects allocated in the collected heap.
         self.owners.retain(|_, (value, _)| unsafe { live.value(*value) });

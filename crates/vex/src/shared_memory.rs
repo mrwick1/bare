@@ -202,6 +202,28 @@ impl AsyncWaits {
     pub(crate) fn mark(&self, marker: &mut crate::gc::Marker) {
         for entry in &self.pending { marker.value(entry.promise); }
     }
+
+    fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.pending.iter_mut().for_each(|e| e.promise.fix(m));
+    }
+}
+
+impl SharedMemory {
+    /// Rewrite the cells to their copies after an evacuation (`Realm::evacuate`): the blocks are keyed by the address of their object.
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.blocks = std::mem::take(&mut self.blocks)
+            .into_values()
+            .map(|(mut o, b)| {
+                o.fix(m);
+                (o.bits(), (o, b))
+            })
+            .collect();
+        if let Some(w) = &mut self.waits {
+            w.fix(m);
+        }
+    }
 }
 
 impl Realm {

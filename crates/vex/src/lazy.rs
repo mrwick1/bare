@@ -207,21 +207,24 @@ pub(crate) struct Lazy {
 }
 
 impl Lazy {
-    /// Each cell that the tables keep, for `Realm::evacuate`: their addresses must not move.
-    pub(crate) fn each_value(&self, f: &mut impl FnMut(Value)) {
-        self.tabs.iter().for_each(|t| f(t.obj.value()));
-        self.syms.iter().for_each(|s| f(s.0.value()));
-        for s in &self.shared {
-            f(s.0.value());
-            f(s.2);
+    /// Rewrite each cell that the tables keep to its copy after an evacuation (`Realm::evacuate`).
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.tabs.iter_mut().for_each(|t| t.obj.fix(m));
+        self.syms.iter_mut().for_each(|s| s.0.fix(m));
+        for s in &mut self.shared {
+            s.0.fix(m);
+            s.2.fix(m);
         }
-        if let Some((o, s, v)) = self.array_iter_next {
-            [o.value(), s.value(), v].into_iter().for_each(&mut *f);
+        if let Some((o, s, v)) = &mut self.array_iter_next {
+            o.fix(m);
+            s.fix(m);
+            v.fix(m);
         }
-        self.typed_base.iter().for_each(|o| f(o.value()));
-        self.buffer_keys.iter().flatten().for_each(|s| f(s.value()));
-        if let Some(si) = &self.str_iter {
-            f(si.proto.value());
+        self.typed_base.fix(m);
+        self.buffer_keys.fix(m);
+        if let Some(si) = &mut self.str_iter {
+            si.proto.fix(m);
         }
     }
 }

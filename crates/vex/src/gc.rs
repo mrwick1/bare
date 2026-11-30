@@ -125,9 +125,15 @@ impl<F: FnMut(&mut Marker)> Roots for F {
 }
 
 /// Whether a value survives this collection. Valid between the end of the marking and [`Heap::finish_mark`].
-pub struct Live<'a>(&'a Heap);
+/// The second field is the source of the pins that [`Live::value`] makes (`heap::PIN_*`).
+pub struct Live<'a>(&'a Heap, std::cell::Cell<u8>);
 
 impl Live<'_> {
+    /// The source of the pins that the next [`Live::value`] calls make.
+    pub(crate) fn set_src(&self, src: u8) {
+        self.1.set(src);
+    }
+
     pub(crate) fn visit_dead(&self, visit: impl FnMut(crate::cell::CellHeader)) {
         self.0.visit_dead(visit);
     }
@@ -146,7 +152,7 @@ impl Live<'_> {
                 // A weak holder outside the heap keeps the address of a live cell: it must not move (`Heap::evacuate`).
                 if live && self.0.pinning {
                     // SAFETY: a live cell or a shared atom.
-                    unsafe { crate::heap::pin(p) };
+                    unsafe { crate::heap::pin(p, self.1.get()) };
                 }
                 live
             }
@@ -255,6 +261,8 @@ pub struct Marker<'a> {
     waited: u64,
     released: u64,
     weak_peak: usize,
+    /// The source of the pins that [`Marker::value`] makes (`heap::PIN_*`).
+    pub(crate) src: u8,
 }
 
 impl Marker<'_> {
@@ -269,7 +277,7 @@ impl Marker<'_> {
         if let Some((_, p)) = v.as_pointer() {
             if self.heap.pinning {
                 // SAFETY: as for `cell` below.
-                unsafe { crate::heap::pin(p) };
+                unsafe { crate::heap::pin(p, self.src) };
             }
             self.cell(p);
         }
@@ -288,7 +296,7 @@ impl Marker<'_> {
     fn proto(&mut self, proto: NonNull<u8>) {
         if self.heap.pinning {
             // SAFETY: a prototype of a live shape is a live cell.
-            unsafe { crate::heap::pin(proto) };
+            unsafe { crate::heap::pin(proto, crate::heap::PIN_PROTO) };
         }
         self.cell(proto);
     }
@@ -374,6 +382,7 @@ impl Marker<'_> {
         let cold = self.heap.take_cold();
         for c in &cold {
             // The summary holds the addresses of these cells, so `value` pins them for an evacuation.
+            self.src = crate::heap::PIN_COLD;
             c.cells.iter().for_each(|&p| self.value(Value::pointer(crate::value::Kind::Object, p)));
             c.shapes.iter().for_each(|&s| self.shape(s));
         }
@@ -654,7 +663,7 @@ fn table(p: NonNull<u8>) -> (usize, *mut Value) {
 /// The caller keeps the invariant of the roots: each pointer in a root or a cell is a live cell of `heap` or a shared atom.
 pub fn collect(heap: &mut Heap, shapes: &mut Shapes, atoms: &mut Atoms, roots: &mut impl Roots) -> Stats {
     heap.start_mark();
-    let mut m = Marker { heap, shapes, work: Work::default(), waiting: Waiting::default(), tables: Vec::new(), big: Vec::new(), big_peak: 0, marked: 0, waited: 0, released: 0, weak_peak: 0 };
+    let mut m = Marker { heap, shapes, work: Work::default(), waiting: Waiting::default(), tables: Vec::new(), big: Vec::new(), big_peak: 0, marked: 0, waited: 0, released: 0, weak_peak: 0, src: crate::heap::PIN_REALM };
     roots.walk(&mut m);
     if m.heap.has_cold() {
         m.cold_edges();
@@ -662,11 +671,12 @@ pub fn collect(heap: &mut Heap, shapes: &mut Shapes, atoms: &mut Atoms, roots: &
     m.drain();
     let (mut traced, mut out) = (0, Vec::new());
     for round in 0.. {
-        let n = roots.owners(&Live(m.heap), round, &mut out);
+        let n = roots.owners(&Live(m.heap, crate::heap::PIN_OWNER.into()), round, &mut out);
         if n == 0 {
             break;
         }
         traced += n as u64;
+        m.src = crate::heap::PIN_HOST_TRACE;
         m.values(&out);
         out.clear();
         m.drain();
@@ -685,14 +695,14 @@ pub fn collect(heap: &mut Heap, shapes: &mut Shapes, atoms: &mut Atoms, roots: &
                         cleared += 1;
                     } else if m.heap.pinning {
                         // A weak table hashes its keys by address (`weaktab.rs`).
-                        crate::heap::pin(key);
+                        crate::heap::pin(key, crate::heap::PIN_WEAK_KEY);
                     }
                 }
             }
         }
     }
     let atoms_dropped = atoms.sweep(m.heap);
-    roots.weak(&Live(m.heap));
+    roots.weak(&Live(m.heap, crate::heap::PIN_WEAK_HOLDER.into()));
     let Marker { heap, work, big_peak, marked, waited, released, weak_peak, .. } = m;
     heap.finish_mark();
     Stats { marked, live_bytes: heap.marked_bytes(), work_bytes: work.peak * CHUNK * std::mem::size_of::<NonNull<u8>>() + big_peak * std::mem::size_of::<(*mut Value, usize, usize)>(), weak_bytes: weak_peak, waited, released, cleared, atoms_dropped, owners: traced }
