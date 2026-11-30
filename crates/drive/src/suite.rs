@@ -158,6 +158,7 @@ pub fn worker(dir: &Path, opt: &Options, vars: &HashMap<String, String>, red: &R
                         let _ = std::fs::create_dir_all(d);
                     }
                     let mut s = Session::with_client(&o, net.fork());
+                    s.track_step_events(&list, &o);
                     for step in &list {
                         if !s.step(step, &o, &mut red) {
                             break;

@@ -12,6 +12,14 @@
 - `--profile NAME` keeps the cookies and `localStorage` in a profile on disk, so the next run opens logged in. A value with a path separator is a path. The default is the profile `default` (`~/.local/share/bare/profiles/default` on Linux). When another process holds it, the run is in memory and says so on stderr. An empty `BARE_DATA_DIR` turns profiles off.
 - A **journey** is a step file that follows a real task, such as a login or a search. `tools/drive/public/` holds 48 journeys on public sites. `tools/drive/staging-journey.steps` is a login journey with create and delete steps.
 
+Step files and suites can assert these events:
+
+- `expect download bytes=5` checks that a download finished and that its file still has exactly five bytes. Use `--out DIR` so the driver can save the file in `DIR/downloads` or the suite test's output directory.
+- `expect tab requested url~"/sign-in"` checks that the page requested a new tab. `expect tab ready url~"/sign-in"` loads the matching request as a headless tab and waits for its document to finish loading. The URL filter applies to the requested URL.
+- `expect request url~"/save" method=POST status=201` checks an HTTP response read through the end of its body. Use a separate assertion for the outcome shown by the page. The response can come from the server or an HTTP replay tape.
+
+These assertions use the existing step deadline. They match events initiated since the last action. Append `since=test` to match from the start of the current test. Each suite test has its own event history. The driver's tab assertions require headless mode. These event checks are available in step files and suites.
+
 ## bare-mcp
 
 `bare-mcp` is an MCP server over stdio. It uses `bare-drive`, so an agent gets the same input path. Its tools:
