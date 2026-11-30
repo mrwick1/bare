@@ -87,6 +87,96 @@ struct Unit {
     /// The URL of this load of the text, for stack frames. The cached codes of a text are shared, so the name is on the unit, not in the
     /// cache. `None`: `<anonymous>` (eval code, `new Function`, a text that the host did not name).
     name: Option<Rc<str>>,
+    /// The parse that made `facts`: a cold unit runs it again ([`Unit::refacts`]).
+    parse: Parse,
+    /// The time of the load or of the last lazy compile of a function of the text.
+    used: std::time::Instant,
+    /// The stubs of the text that wait for their first call.
+    stubs: u32,
+    /// `Some(n)`: the facts were dropped ([`Lazy::drop_cold`]); they had `n` entries.
+    cold: Option<u32>,
+    /// The ranges of the dropped entries, to check that the parse again gives the same ids.
+    #[cfg(debug_assertions)]
+    cold_ranges: Vec<(u32, u32)>,
+}
+
+/// The pre-parse of a text: its kind, and for eval code the context of the caller.
+#[derive(Clone, Copy)]
+enum Parse {
+    Script,
+    Module,
+    Eval { strict: bool, new_target: bool },
+}
+
+/// `BARE_COLD_FACTS=1`: a collection drops the facts of the texts that compiled no function in [`COLD_AFTER`] ([`LazyCompile::drop_cold`]).
+pub(crate) static COLD_FACTS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_COLD_FACTS").is_some_and(|v| v == "1"));
+/// The time with no lazy compile after which a text drops its facts.
+pub(crate) const COLD_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+/// `BARE_COLD_FACTS_LOG`: print each drop pass and each parse again on stderr.
+static COLD_LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_COLD_FACTS_LOG").is_some());
+
+/// The heap bytes of `f`.
+fn facts_bytes(f: &Facts) -> usize {
+    f.fns.capacity() * size_of::<FnFacts>() + f.caps.capacity() * size_of::<crate::ast::Span>() + f.by_start.capacity() * size_of::<FnId>()
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Unit {
+    fn new(source: Option<crate::source_map::Src>, facts: Facts, scoped: bool, pre: bool, parse: Parse) -> Unit {
+        Unit {
+            source, facts, scoped, pre, lines: Default::default(), name: None, parse, used: std::time::Instant::now(), stubs: 0, cold: None,
+            #[cfg(debug_assertions)]
+            cold_ranges: Vec::new(),
+        }
+    }
+
+    /// Drop the facts. Only a text in the file mapping drops them: it is read again at low cost. The prelude keeps its facts.
+    fn drop_facts(&mut self) -> bool {
+        if self.pre || self.cold.is_some() || !self.source.as_ref().is_some_and(|s| s.is_mapped()) {
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        {
+            self.cold_ranges = self.facts.fns.iter().map(|f| (f.start, f.end)).collect();
+        }
+        self.cold = Some(self.facts.fns.len() as u32);
+        self.facts = Facts::new();
+        true
+    }
+
+    /// Make the dropped facts again: the same pre-parse of the same text gives the same entries in the same order (post-order ids).
+    fn refacts(&mut self, limits: Limits, id: FnId) -> Result<(), String> {
+        let Some(n) = self.cold else { return Ok(()) };
+        let t = std::time::Instant::now();
+        let src = self.source.as_deref().ok_or("a cold text has no source")?;
+        let mut facts = Facts::new();
+        let r = match self.parse {
+            Parse::Script => parse_script_lazy(src, limits, &mut facts).map(drop),
+            Parse::Module => parse_module_lazy(src, limits, &mut facts).map(drop),
+            Parse::Eval { strict, new_target } => parse_eval_lazy(src, limits, &mut facts, strict, new_target).map(drop),
+        };
+        r.map_err(|e| format!("parse again: {}", e.msg))?;
+        if facts.fns.len() != n as usize || id as usize >= facts.fns.len() {
+            return Err("the parse again gave other functions".into());
+        }
+        #[cfg(debug_assertions)]
+        {
+            debug_assert_eq!(facts.fns.len(), self.cold_ranges.len(), "the parse again gives the same count of entries");
+            let f = facts.get(id);
+            debug_assert_eq!((f.start, f.end), self.cold_ranges[id as usize], "the parse again gives the same range for the asked id");
+            debug_assert!(facts.fns.iter().map(|f| (f.start, f.end)).eq(self.cold_ranges.iter().copied()), "the parse again gives the same ids");
+            self.cold_ranges = Vec::new();
+        }
+        if *COLD_LOG {
+            eprintln!("cold-facts: refacts t={} src_bytes={} fns={} facts_bytes={} us={}", unix_secs(), src.len(), n, facts_bytes(&facts), t.elapsed().as_micros());
+        }
+        self.facts = facts;
+        self.cold = None;
+        Ok(())
+    }
 }
 
 /// The functions that wait for their first call: their stubs in `codes`, and what compiles them. The loader makes a stub for a function
@@ -143,7 +233,7 @@ impl Lazy {
         let u = self.units.len();
         // The text of a new program: its codes start at 0.
         self.spans.push((0, u));
-        self.units.push(Unit { source: Some(source), facts, scoped: false, pre: false, lines: Default::default(), name: None });
+        self.units.push(Unit::new(Some(source), facts, false, false, Parse::Script));
         self.wait(u, pending);
     }
 
@@ -156,7 +246,9 @@ impl Lazy {
     }
 
     fn wait(&mut self, unit: usize, pending: impl IntoIterator<Item = (usize, Child)>) {
+        let n = self.pending.len();
         self.pending.extend(pending.into_iter().map(|(ci, ch)| Wait::new(ci, unit, ch)));
+        self.units[unit].stubs += (self.pending.len() - n) as u32;
         debug_assert!(self.pending.windows(2).all(|w| w[0].ci < w[1].ci), "the stubs are added in the order of their indexes");
     }
 }
@@ -176,6 +268,9 @@ impl LazyCompile for Lazy {
         let u = w.unit as usize;
         let base = codes.len();
         let unit = &mut self.units[u];
+        unit.stubs -= 1;
+        unit.used = std::time::Instant::now();
+        unit.refacts(self.limits, ch.id)?;
         let source = unit.source.as_deref().unwrap_or(PRELUDE);
         let (p, fid) = parse_function(source, &mut unit.facts, ch.id, self.limits).map_err(|e| format!("parse fn {}: {}", ch.id, e.msg))?;
         let sub = compile_function(&p, fid, ch.id, &unit.facts, &self.atoms, &Input { chain: ch.chain.clone(), self_name: ch.self_name, name: ch.name.clone(), scoped: unit.scoped, pre: unit.pre })
@@ -236,7 +331,7 @@ impl LazyCompile for Lazy {
         let u = match self.pre {
             Some(u) => u,
             None => {
-                self.units.push(Unit { source: None, facts: crate::prelude_facts::facts(), scoped: false, pre: true, lines: Default::default(), name: None });
+                self.units.push(Unit::new(None, crate::prelude_facts::facts(), false, true, Parse::Script));
                 self.pre = Some(self.units.len() - 1);
                 self.units.len() - 1
             }
@@ -250,6 +345,7 @@ impl LazyCompile for Lazy {
         }
         let ci = codes.push_all(vec![code]);
         self.pending.push(Wait { ci: ci as u32, unit: u as u32, id, chain: None, self_name: false, done: false });
+        self.units[u].stubs += 1;
         Ok(ci)
     }
 
@@ -271,12 +367,46 @@ impl LazyCompile for Lazy {
         let (mut new, mut pending) = (Vec::new(), Vec::new());
         Loader { source: src, facts: &mut facts, atoms: &self.atoms, limits: self.limits, base: 0, codes: &mut new, lazy: Some(&mut pending), scoped: mode.scoped, pre: false }.add(top)?;
         let unit = UnitCode { codes: new, facts, pending, info: None };
-        bind_unit(self, codes, crate::source_map::Src::new(src), unit, mode.scoped).map(|(at, _)| at)
+        bind_unit(self, codes, crate::source_map::Src::new(src), unit, mode.scoped, Parse::Eval { strict, new_target }).map(|(at, _)| at)
     }
 
     fn module(&mut self, codes: &Codes, src: &str) -> Result<(usize, ModInfo), String> {
         let (at, info) = load_unit(self, codes, src, Mode::Module)?;
         Ok((at, info.expect("module metadata")))
+    }
+
+    fn drop_cold(&mut self, after: std::time::Duration) {
+        let now = std::time::Instant::now();
+        let (mut units, mut bytes) = (0, 0);
+        for u in &mut self.units {
+            if u.stubs > 0 && now.duration_since(u.used) >= after {
+                let b = facts_bytes(&u.facts);
+                if u.drop_facts() {
+                    (units, bytes) = (units + 1, bytes + b);
+                }
+            }
+        }
+        if *COLD_LOG && units > 0 {
+            // What stays: the facts of hot texts, of texts with no stub, of texts on the heap, and of the prelude.
+            let (mut hot, mut done, mut heap) = (0, 0, 0);
+            for u in &self.units {
+                let b = facts_bytes(&u.facts);
+                if u.pre || !u.source.as_ref().is_some_and(|s| s.is_mapped()) {
+                    heap += b;
+                } else if u.stubs == 0 {
+                    done += b;
+                } else {
+                    hot += b;
+                }
+            }
+            let cold = self.units.iter().filter(|u| u.cold.is_some()).count();
+            eprintln!("cold-facts: drop t={} units={units} bytes={bytes} cold_units={cold} all_units={} kept_hot={hot} kept_no_stub={done} kept_heap_or_prelude={heap}", unix_secs(), self.units.len());
+        }
+    }
+
+    #[cfg(test)]
+    fn cold_units(&self) -> usize {
+        self.units.iter().filter(|u| u.cold.is_some()).count()
     }
 }
 
@@ -285,10 +415,10 @@ fn load_unit(lazy: &mut Lazy, codes: &Codes, src: &str, mode: Mode) -> Result<(u
     let scoped = matches!(mode, Mode::Script(s) if s.scoped);
     let (source, unit) =
         code_cache::get_or_compile(src, mode, lazy.limits, &lazy.atoms, || compile_unit(src, mode, lazy.limits, &lazy.atoms))?;
-    bind_unit(lazy, codes, source, unit, scoped)
+    bind_unit(lazy, codes, source, unit, scoped, if mode == Mode::Module { Parse::Module } else { Parse::Script })
 }
 
-fn bind_unit(lazy: &mut Lazy, codes: &Codes, source: crate::source_map::Src, unit: UnitCode, scoped: bool) -> Result<(usize, Option<ModInfo>), String> {
+fn bind_unit(lazy: &mut Lazy, codes: &Codes, source: crate::source_map::Src, unit: UnitCode, scoped: bool, parse: Parse) -> Result<(usize, Option<ModInfo>), String> {
     let UnitCode { codes: mut new, facts, pending, info } = unit;
     let base = codes.len();
     if VERIFY_COMPILED {
@@ -305,7 +435,7 @@ fn bind_unit(lazy: &mut Lazy, codes: &Codes, source: crate::source_map::Src, uni
     codes.push_all(new);
     let u = lazy.units.len();
     lazy.spans.push((base, u));
-    lazy.units.push(Unit { source: Some(source), facts, scoped, pre: false, lines: Default::default(), name: None });
+    lazy.units.push(Unit::new(Some(source), facts, scoped, false, parse));
     lazy.wait(u, pending.into_iter().map(|(i, ch)| (base + i, ch)));
     Ok((base, info))
 }
@@ -634,3 +764,7 @@ mod lazy_entry_tests;
 #[cfg(test)]
 #[path = "script_source_map_tests.rs"]
 mod source_map_tests;
+
+#[cfg(test)]
+#[path = "script_cold_facts_tests.rs"]
+mod cold_facts_tests;
