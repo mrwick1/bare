@@ -598,6 +598,10 @@ impl Realm {
 
     pub fn new(shared: Arc<SharedAtoms>) -> Realm {
         let mut heap = Heap::default();
+        // Cold blocks (`heap.rs`) are off until a policy uses them; `BARE_COLD=1` turns the mechanism on.
+        if std::env::var_os("BARE_COLD").is_some_and(|v| v == "1") {
+            heap.enable_cold();
+        }
         let mut shapes = Shapes::default();
         // The names that `typeof` gives are shared atoms, as the string literals of the code are (`LoadAtom` loads the shared atom), so a
         // comparison with a literal is a pointer test whatever the order of compile and `Realm::new`.
