@@ -673,14 +673,14 @@ impl Server {
         };
         // The JSON step report only on request: on a large site it has tens of thousands of characters (#398).
         if args.get("report").and_then(Value::as_bool) == Some(true) {
-            let (rep, ok) = self.start(args, url, state)?;
+            let (rep, failure) = self.start(args, url, state)?;
             self.arm(args)?;
-            return if ok { Ok(rep) } else { Err(rep) };
+            return if failure.is_none() { Ok(rep) } else { Err(rep) };
         }
         let mut a = args.clone();
         a["compact"] = json!(true);
-        let (rep, ok) = self.start(&a, url, state)?;
-        if !ok {
+        let (rep, failure) = self.start(&a, url, state)?;
+        if failure.is_some() {
             return Err(rep);
         }
         let mark = self.arm(args)?;
@@ -693,8 +693,8 @@ impl Server {
     }
 
     /// Start a live session on URL, from a saved session or with an empty profile. One live session at a time: this ends the old one
-    /// (and closes its window). Gives the report of the open step and whether it passed.
-    fn start(&mut self, args: &Value, url: &str, state: Option<StorageState>) -> Result<(String, bool), String> {
+    /// (and closes its window). Gives the report of the open step and its typed failure, if any.
+    fn start(&mut self, args: &Value, url: &str, state: Option<StorageState>) -> Result<(String, Option<Failure>), String> {
         let name = session_name(args);
         let _ = self.close(args);
         let (opt, red, vars) = self.options(args)?;
@@ -716,7 +716,7 @@ impl Server {
             session.use_profile(p);
         }
         self.live.insert(name, Live { session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
-        let (mut rep, ok) = self.run_live(args, &format!("open {url}"))?;
+        let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {url}"))?;
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
         let bare = |u: &str| u.split('#').next().unwrap_or("").trim_end_matches('/').to_string();
@@ -735,7 +735,7 @@ impl Server {
                 rep.insert_str(rep.len() - 1, &format!(",\"profile\":{}", json!(note)));
             }
         }
-        Ok((rep, ok))
+        Ok((rep, failure))
     }
 
     /// Save the live session under a name, and in a file when asked. Gives counts only: the values never leave this process.
@@ -757,11 +757,23 @@ impl Server {
         Ok(reply)
     }
 
-    /// Like `cy.session`: restore the saved session and run `check`; when there is none or the check fails, log in again with an empty
-    /// profile, run `check` and save. The live session stays open on the checked page.
+    /// Restore the saved session and run `check`. With `expired`, a failed check needs a passing expiry assertion before login.
+    /// After login, run `check` again and save the session. The live session stays open on the checked page.
     fn ensure_session(&mut self, args: &Value) -> Result<String, Failure> {
         let get = |k: &str| args.get(k).and_then(Value::as_str).ok_or_else(|| Failure::args(format!("{k} is required")));
         let (name, url, login, check) = (get("name")?, get("url")?, get("login")?, get("check")?);
+        let expired = if args.get("expired").is_some() {
+            let src = get("expired")?;
+            let list = steps::parse(src, &HashMap::new()).map_err(Failure::args)?;
+            if list.is_empty() || list.iter().any(|s| {
+                !matches!(&s.action, steps::Action::Expect(steps::Check::El(..) | steps::Check::Url(_) | steps::Check::Title(_) | steps::Check::Cookie(..)))
+            }) {
+                return Err(Failure::args("expired needs one or more assertions on an element, URL, title or cookie"));
+            }
+            Some((list, src.lines().count()))
+        } else {
+            None
+        };
         let file = args.get("file").and_then(Value::as_str);
         let saved = lock(&self.shared.saved).get(name).cloned();
         let found = match saved {
@@ -772,16 +784,24 @@ impl Server {
             },
         };
         let had = found.is_some();
-        if found.is_some() {
-            self.start(args, url, found)?;
-            let (rep, ok, _) = self.run_live_typed(args, check)?;
-            if ok {
+        if had {
+            let (_, open_failure) = self.start(args, url, found)?;
+            if expired.is_some() && let Some(failure) = open_failure {
+                return Err(failure);
+            }
+            let (rep, _, failure) = self.run_live_typed(args, check)?;
+            let Some(failure) = failure else {
                 return Ok(with_session(rep, "restored"));
+            };
+            if let Some((list, lines)) = expired
+                && !self.run_live_steps(args, list, lines)?.1
+            {
+                return Err(failure);
             }
         }
         // The open of a profile with no state, then the login and the check; a failure gives the report of the failing step.
-        let (r, ok) = self.start(args, url, None)?;
-        if !ok {
+        let (r, failure) = self.start(args, url, None)?;
+        if failure.is_some() {
             return Err(r.into());
         }
         let mut rep = String::new();
@@ -817,14 +837,19 @@ impl Server {
     /// `run_live` with the failure of this run: the driver `kind` and message, taken from the report of these steps.
     fn run_live_typed(&mut self, args: &Value, src: &str) -> Result<(String, bool, Option<Failure>), Failure> {
         let live = self.live_mut(args)?;
+        let list = steps::parse(src, &live.vars).map_err(|e| Failure::args(live.red.clean(&e)))?;
+        self.run_live_steps(args, list, src.lines().count())
+    }
+
+    fn run_live_steps(&mut self, args: &Value, mut list: Vec<steps::Step>, lines: usize) -> Result<(String, bool, Option<Failure>), Failure> {
+        let live = self.live_mut(args)?;
         // A `timeout` line lasts only for this call: the next call starts from the default of the session, or from `timeout_ms`.
         let limit = args.get("timeout_ms").and_then(Value::as_u64).map_or(live.opt.timeout, Duration::from_millis);
         live.session.set_timeout(limit);
-        let mut list = steps::parse(src, &live.vars).map_err(|e| Failure::args(live.red.clean(&e)))?;
         for s in &mut list {
             s.line += live.lines;
         }
-        live.lines += src.lines().count();
+        live.lines += lines;
         for s in &list {
             if cancelled() {
                 live.session.drain();
@@ -1800,12 +1825,13 @@ fn tools() -> Value {
         },
         {
             "name": "ensure_session",
-            "description": "Get a logged-in live page, like cy.session. Restores the session saved under name (from memory, else from file), opens url and runs the check steps. If there is none or the check fails, opens url with an empty profile, runs the login steps, runs the check, and saves the session. The live page stays open: go on with step. Returns the report of the check with session: restored, created or recreated. login and check are step lines (see step); use ${NAME} with secrets_file for the credentials.",
+            "description": "Get a logged-in live page, like cy.session. Restores the session saved under name (from memory, else from file), opens url and runs the check steps. If there is no saved session or the check fails, opens url with an empty profile, runs login, runs check, and saves the session. Supply expired to require confirmation before logging in after a failed restored check. The live page stays open: go on with step. Returns the report of the check with session: restored, created or recreated. login and check are step lines (see step); use ${NAME} with secrets_file for the credentials.",
             "inputSchema": with(json!({
                 "name": {"type": "string"},
                 "url": {"type": "string", "description": "The page to open, where the check and the login steps start."},
                 "login": {"type": "string", "description": "Step lines that log in (without open)."},
                 "check": {"type": "string", "description": "Step lines that pass only when the session is valid, such as expect on a logged-in element."},
+                "expired": {"type": "string", "description": "Optional expiry predicate. Give one or more literal expect steps on an element, URL, title or cookie. After a failed restored check, all must pass before login runs. Otherwise the original check failure is returned."},
                 "file": {"type": "string", "description": "Also read the session from this file when it is not in memory, and write it there when saved. It holds live credentials."},
             }), &["name", "url", "login", "check"]),
         },
