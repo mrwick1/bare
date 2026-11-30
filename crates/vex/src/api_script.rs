@@ -35,6 +35,9 @@ const STRING: u64 = 2;
 /// The mode of the code of an event handler attribute.
 const HANDLER: ScriptMode = ScriptMode { value: true, eval: false, scoped: true };
 
+/// The most texts that `Realm::reuse` keeps.
+const REUSE_MAX: usize = 64;
+
 fn this_fn(_rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
     Ok(this)
 }
@@ -73,6 +76,45 @@ impl Realm {
         Ok(ci)
     }
 
+    /// The code of `src` for a classic script or an indirect eval, with the `name` of the text. A text that compiled to one code (no inner
+    /// function, so no stub) runs that code again the next time: a page that runs the same text many times does not grow the program.
+    /// A text with a tagged template compiles again: its template object belongs to the code (`Feedback::tmpl`), and each evaluation of
+    /// a text needs a new one. A code index is never removed: stack frames and functions keep it.
+    fn script_code_reused(&mut self, src: &str, mode: ScriptMode, name: Option<&str>) -> R<usize> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (src, mode, name).hash(&mut h);
+        let key = h.finish();
+        if let Some(l) = self.lazy.as_deref()
+            && let Some(&(.., ci)) =
+                self.reuse.iter().find(|&&(k, m, ci)| k == key && m == mode && l.source_of(ci) == Some(src) && l.name_of(ci) == name)
+        {
+            return Ok(ci);
+        }
+        let ci = self.script_code(src, mode)?;
+        if let (Some(n), Some(l)) = (name, self.lazy.as_mut()) {
+            l.set_name(ci, n);
+        }
+        let code = &self.prog[ci];
+        let mut pc = 0;
+        let mut one = self.prog.len() == ci + 1;
+        while one && pc < code.words.len() {
+            let Ok((i, len)) = crate::bytecode::decode(&code.words, pc) else {
+                one = false;
+                break;
+            };
+            one = i.op != crate::bytecode::Op::GetTemplate;
+            pc += len;
+        }
+        if one {
+            if self.reuse.len() == REUSE_MAX {
+                self.reuse.remove(0);
+            }
+            self.reuse.push((key, mode, ci));
+        }
+        Ok(ci)
+    }
+
     /// Run the top level code `ci` of a script with the global object as `this`. `native`: a native on the Rust stack calls this, with
     /// no host call or nested call around it (`nest` is 0), so the run is a nested call that holds the collector. A run on a pooled
     /// machine would collect with the stack of the caller out of the roots.
@@ -88,7 +130,7 @@ impl Realm {
     pub(crate) fn eval_code(&mut self, v: Value, native: bool) -> R<Value> {
         let Some(s) = Realm::str_of(v) else { return Ok(v) };
         let src = self.text(s);
-        let ci = self.script_code(&src, ScriptMode { value: true, eval: true, scoped: false })?;
+        let ci = self.script_code_reused(&src, ScriptMode { value: true, eval: true, scoped: false }, None)?;
         self.run_code(ci, native)
     }
 
@@ -97,12 +139,7 @@ impl Realm {
     /// `name`: the URL of the script, for its stack frames.
     pub(crate) fn a_run_script<'s>(&mut self, source: &str, name: Option<&str>) -> Result<Local<'s>, Error<'s>> {
         self.api.abort = None;
-        let r = self.script_code(source, ScriptMode { value: true, ..ScriptMode::default() }).and_then(|ci| {
-            if let (Some(n), Some(l)) = (name, self.lazy.as_mut()) {
-                l.set_name(ci, n);
-            }
-            self.run_code(ci, false)
-        });
+        let r = self.script_code_reused(source, ScriptMode { value: true, ..ScriptMode::default() }, name).and_then(|ci| self.run_code(ci, false));
         self.a_ret(r)
     }
 
@@ -363,3 +400,7 @@ impl Realm {
 #[cfg(test)]
 #[path = "api_script_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "api_script_reuse_tests.rs"]
+mod reuse_tests;

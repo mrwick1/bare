@@ -367,6 +367,9 @@ pub struct Realm {
     pub(crate) api: crate::api::ApiState,
     /// The compiler of the stubs of the program, if it has any (`Op::Lazy`, in any run: `Realm::compile_stub`).
     pub lazy: Option<Box<dyn LazyCompile>>,
+    /// The texts that a classic script or an indirect eval may run again with no new code: the hash of the text, the mode and the
+    /// name, the mode, and the code index of the top level, oldest first (`Realm::script_code_reused`).
+    pub(crate) reuse: Vec<(u64, crate::compile::ScriptMode, usize)>,
     /// The code indexes of the functions that `Function` and its kin made (`dynamic_function`), with the length of their keyword.
     /// `Function.prototype.toString` adds the name `anonymous` to their text, as the spec's source text has it.
     pub(crate) dynamic_fns: HashMap<usize, usize>,
@@ -664,6 +667,7 @@ impl Realm {
             grown: 0,
             api: Default::default(),
             lazy: None,
+            reuse: Vec::new(),
             dynamic_fns: HashMap::new(),
             epoch,
             collections: 0,
