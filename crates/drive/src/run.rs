@@ -228,7 +228,14 @@ struct Memo {
     /// The step of now clicked a link to another address (`link_target`). A page script can take that click and load the next page
     /// itself (a fetch, then `pushState`), so the step waits for the page as after a `goto`.
     link: bool,
+    /// The code, the time and the failure of the last `expect js` check that ran. A retry within `JS_CHECK_EVERY` gives that failure
+    /// again: the page runs its tasks, and the script does not compile again.
+    js: Option<(String, Instant, Fail)>,
+    /// When the next `expect js` check may run, set when a try skipped it. An idle page does not fail the step before that time.
+    js_next: Option<Instant>,
 }
+
+const JS_CHECK_EVERY: Duration = Duration::from_millis(100);
 
 pub struct StepOut {
     pub line: usize,
@@ -796,9 +803,11 @@ impl Session {
                 } else if now >= *covered.get_or_insert(now) + COVER_WAIT {
                     break Err(Fail { message: format!("{} (still covered after {} ms)", f.message, COVER_WAIT.as_millis()), ..f });
                 }
+                let skipped = memo.js_next.take();
                 let next = match wait {
                     (true, _) => now,
                     (false, Some(at)) => at,
+                    (false, None) if skipped.is_some() => skipped.unwrap_or(now),
                     // A miss says what is near in its message: that is what the agent can act on, not the idle page.
                     (false, None) if f.kind == "not_found" => break Err(f),
                     (false, None) => {
@@ -1478,17 +1487,29 @@ fn check(p: &mut Page, m: &mut Memo, c: &Check) -> Result<(), Try> {
             if p.browser().is_none() {
                 return Err(Try::Again(fail("page", p.no_document())));
             }
+            let now = bare_net::vclock::instant();
+            if let Some((c, at, f)) = &m.js {
+                if c == code && now < *at + JS_CHECK_EVERY {
+                    m.js_next = Some(*at + JS_CHECK_EVERY);
+                    return Err(Try::Again(fail(f.kind, f.message.clone())));
+                }
+            }
             let b = p.browser().expect("checked");
             let r = b.script_true(&format!("!!({code}\n)"));
             p.touched();
-            match r {
-                Ok(true) => {}
-                Ok(false) => return no(format!("the script gave false: {code}")),
-                Err(e) => {
-                    let m = p.browser().expect("checked").fault_text(&e);
-                    return no(format!("the script threw: {}", short(&m)));
+            let f = match r {
+                Ok(true) => {
+                    m.js = None;
+                    return Ok(());
                 }
-            }
+                Ok(false) => fail("expect", format!("the script gave false: {code}")),
+                Err(e) => {
+                    let t = p.browser().expect("checked").fault_text(&e);
+                    fail("expect", format!("the script threw: {}", short(&t)))
+                }
+            };
+            m.js = Some((code.clone(), now, fail(f.kind, f.message.clone())));
+            return Err(Try::Again(f));
         }
         Check::El(loc, State::Hidden) => {
             let found = found_in(p, m, loc)?;
