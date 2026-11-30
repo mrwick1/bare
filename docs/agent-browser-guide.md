@@ -91,6 +91,19 @@ Test: `a_named_second_session_runs_beside_main`. `the_tools_and_arguments_of_the
 
 If a step fails and the page looks fine in a real browser, call `diagnose`. It gives a verdict: site problem, bare gap, network or unclear. Report a bare gap by the route that your host gives (offstage: `report_issue`, area `bare`; else a GitHub issue on `mrwick1/bare` with the label `bare-mcp`). Give the tool call, the result and the expected result.
 
+## Scoped discovery
+
+Pass `scope` to search within one container. For example, use
+`find {"role":"button","name":"Save","scope":{"role":"form","name":"Billing"}}`.
+The scope name matches the entire accessible name, with whitespace collapsed
+and case preserved. The supported roles are `row`, `form`, `dialog` and
+`region`. You can also use a live ref with `"scope":{"ref":"e7"}`.
+Scope filters candidates before ranking and works with a CSS filter.
+
+If several rendered containers match, `failure.code` is `ambiguous_scope`.
+Inspect up to five refs from `failure.scope_refs` with `read`, then pass one
+as the scope. Refresh the observation if the scope ref is stale or detached.
+
 ## Action outcomes
 
 `act` returns `action_status`, `page_status` and `verification` in
@@ -102,6 +115,17 @@ Pass `expect` with one or more driver assertion lines to check the result.
 Checks are validated before dispatch. JavaScript assertions and action steps
 are rejected. A failed postcondition keeps `action_status: completed`.
 The `step` examples above remain valid.
+
+When the action produces a full-page observation, `page_changes` names its
+document and revision and summarizes changes since the baseline. Each ref
+list holds up to 20 entries. Counts can include outline rows without refs
+and changes beyond the receipt's text budget. After a reset, the summary
+names the reset reason and starts a fresh baseline. Use the text receipt
+for names, values and changed text. `snapshot: false` omits the summary.
+
+An uncertain outcome can include `next_action`. After a failed postcondition,
+`inspect_page` directs the agent to inspect the result before deciding whether
+to act again.
 
 ## Observation identity and recovery
 
