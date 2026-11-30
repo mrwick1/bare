@@ -55,7 +55,9 @@ One run (the owner asked for one run, 2026-11-30): main `c88f45f0` with a probe,
 - "Did not run in the last 5 min" is not "ran once". The probe did not count calls per code. Step 2 needs that count.
 - Code bytes are `Code::bytes`, the size of the `Code` record and its roots. A stub counts 56 B.
 - The probe reads every code and every row each 30 s. So the touched share of malloc in this run is too high. Use the read-set runs of section 2 for touched pages.
-- One run only. The spread is not known.
+- Two more runs (idle of 5 min, run in parallel, 2026-11-30) give the spread of the stable owners: source text 87.6–88.0 (cold 37.2–47.2), parse facts 66.4–66.6 (cold 34.9–39.8), IndexedDB rows 53.6 (never read 47.7–47.8), never-run codes 23.0.
+- Cold code depends on the window. In run 3 (last dump 299 s after idle start), code and feedback that did not run since idle start: 95.6 + 33.2 = 128.8 MiB. In run 1: 191 MiB did not run in the last 5 min of a 10 min idle.
+- With the low values, tier 2 is about 272 MiB. With tier 3 (112–178 MiB), the sum is about 384–520 MiB. The low end is under the 400 MiB bar. So step 1 and step 2 must measure their real cut before step 3 starts.
 
 ## 3. Where the bytes live today
 
