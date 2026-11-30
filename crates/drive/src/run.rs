@@ -369,6 +369,7 @@ impl EventState {
 /// one for a step file; a caller that gets its steps one at a time (the MCP server) keeps one and calls `step` for each.
 pub struct Session {
     events: Option<EventState>,
+    bundle: Option<serde_json::Value>,
     observe_id: Option<u64>,
     observe_step: u64,
     host: Host,
@@ -406,7 +407,7 @@ impl Session {
         bare_net::trace::enable();
         let _ = bare_net::trace::take();
         let rep = Report { ok: true, steps: Vec::new(), failure: None, logs: Vec::new(), net: Vec::new(), ms: 0.0, window: opt.window, ticks: Ticks::default(), cookies: Vec::new() };
-        Session { events: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
+        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
     }
 
     /// Enable the feeds requested by a step file before its first step. A suite starts a fresh session for each test.
@@ -433,6 +434,19 @@ impl Session {
             let now = Instant::now();
             self.events = Some(EventState { test: now, action: now, requests, tabs });
         }
+    }
+
+    pub fn enable_failure_bundle(&mut self) {
+        self.bundle = Some(serde_json::Value::Null);
+    }
+
+    pub fn finish_with_bundle(self, dir: &std::path::Path, exportable_tape: Option<&std::path::Path>) -> Report {
+        let observation = self.bundle.clone();
+        let report = self.finish();
+        if let Err(e) = crate::bundle::write(dir, &report, observation, exportable_tape) {
+            eprintln!("bare-drive: could not write failure bundle ({})", e.kind());
+        }
+        report
     }
 
     /// The caller's loop sleeps until `wake` is called (`Page::wake_on_done`): then `tick` asks for a call each second, not every 4 ms,
@@ -746,7 +760,7 @@ impl Session {
         let _context = bare_observe::process::enter(bare_observe::Ids { session: self.observe_id, step: Some(self.observe_step), ..Default::default() });
         let _observe = bare_observe::process::span("driver", "step");
         self.settle_pictures();
-        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, profile, hist, downloads, wake, ready_wait, events, .. } = self;
+        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, profile, hist, downloads, wake, ready_wait, events, bundle, .. } = self;
     let t0 = Instant::now();
     if let Some(events) = events
         && !matches!(step.action, Action::Expect(_) | Action::ExpectEvent { .. } | Action::Shot(_) | Action::Timeout(_) | Action::SaveState(_))
@@ -979,6 +993,14 @@ impl Session {
     });
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     let ok = result.is_ok();
+    if ok && bundle.is_some()
+        && let Ok(Some((status, ready))) = host.run(|p| {
+            let status = p.http_status();
+            (!p.loading() && p.browser().is_some()).then(|| (status, p.idle().is_ok()))
+        })
+    {
+        *bundle = Some(serde_json::json!({ "line": step.line, "http_status": status, "ready": ready }));
+    }
     let note = result.as_ref().ok().cloned().flatten();
     let cpu_ms = cpu_ns as f64 / 1e6;
     let net_ms = bare_net::trace::blocked_us().saturating_sub(net0) as f64 / 1000.0;
@@ -1063,8 +1085,19 @@ pub fn run(steps: &[Step], opt: &Options, red: &mut Redactor) -> Report {
 
 /// `run` that starts from `profile` and saves to it (`Session::use_profile`).
 pub fn run_in(steps: &[Step], opt: &Options, red: &mut Redactor, profile: Option<Profile>) -> Report {
+    run_in_with_bundle(steps, opt, red, profile, None)
+}
+
+pub fn run_in_with_bundle(
+    steps: &[Step],
+    opt: &Options,
+    red: &mut Redactor,
+    profile: Option<Profile>,
+    bundle: Option<(&std::path::Path, Option<&std::path::Path>)>,
+) -> Report {
     let mut s = Session::new(opt);
     s.track_step_events(steps, opt);
+    if bundle.is_some() { s.enable_failure_bundle(); }
     if let Some(p) = profile {
         s.use_profile(p);
     }
@@ -1073,7 +1106,10 @@ pub fn run_in(steps: &[Step], opt: &Options, red: &mut Redactor, profile: Option
             break;
         }
     }
-    s.finish()
+    match bundle {
+        Some((dir, tape)) => s.finish_with_bundle(dir, tape),
+        None => s.finish(),
+    }
 }
 
 /// The jar for the result: the names and the flags of each cookie. A value never goes in (a cookie is a credential).
@@ -1106,6 +1142,14 @@ pub(crate) fn private(o: &mut std::fs::OpenOptions) {
     std::os::unix::fs::OpenOptionsExt::mode(o, 0o600);
     #[cfg(not(unix))]
     let _ = o;
+}
+
+/// Create a new directory accessible to its owner only on Unix.
+pub fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    dir.create(path)
 }
 
 /// The CPU time of this thread in nanoseconds, from `/proc/thread-self/schedstat` (0 where it cannot be read).

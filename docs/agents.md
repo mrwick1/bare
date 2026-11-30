@@ -20,6 +20,10 @@ Step files and suites can assert these events:
 
 These assertions use the existing step deadline. They match events initiated since the last action. Append `since=test` to match from the start of the current test. Each suite test has its own event history. The driver's tab assertions require headless mode. These event checks are available in step files and suites.
 
+Use `--failure-bundle DIR` to write a private manifest on failure. Choose a new directory. For a suite, each failed test gets a manifest in its own subdirectory. The manifest records the failed line, action and failure kind, the last usable page status, and up to 16 log levels with step lines. It omits step arguments, URLs, page text, log messages, state files and images. Normal `--out` artifacts follow their existing rules.
+
+For an explicitly exportable controlled fixture, also pass `--export-fixture-tape` and set `BARE_NET_RECORD` to a new directory. This mode disables profiles and requires one run without `--secrets`. The tape can contain raw response bodies and headers. Use synthetic data in every request and response. The private failure bundle copies at most 128 tape files and 16 MiB in total. To replay the original step file offline, set `BARE_NET_REPLAY=DIR/replay` and unset `BARE_NET_RECORD` and `BARE_NET_FILL`.
+
 ## bare-mcp
 
 `bare-mcp` is an MCP server over stdio. It uses `bare-drive`, so an agent gets the same input path. Its tools:
