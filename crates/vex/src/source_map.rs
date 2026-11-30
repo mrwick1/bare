@@ -41,6 +41,7 @@ impl Src {
         Src::Heap(text.into())
     }
 
+    #[cfg(test)]
     pub(crate) fn is_mapped(&self) -> bool {
         matches!(self, Src::Mapped(_))
     }

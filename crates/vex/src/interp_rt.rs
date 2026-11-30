@@ -780,12 +780,6 @@ impl Realm {
         }
         // The pages of mapped source texts go back too (`source_map.rs`).
         crate::source_map::give_back_due();
-        // The parse facts of cold texts, when `BARE_COLD_FACTS=1` (`script.rs`).
-        if *crate::script::COLD_FACTS
-            && let Some(l) = self.lazy.as_mut()
-        {
-            l.drop_cold(crate::script::COLD_AFTER);
-        }
         // A holder may be gone: every prototype entry is stale from now on (the module comment).
         self.shapes.bump_proto_epoch();
         fbs.iter_mut().flatten().for_each(|f| f.collected());
