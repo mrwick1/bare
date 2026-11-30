@@ -26,28 +26,27 @@ that process. Scripted stdio runs have no provider token usage.
 
 ## Popup compatibility
 
-The probe exits with status 1 when the same-origin callback fails. The
-current blocker is one controlled journey, popup sign-in that depends on an
-opener message. The probe checks tab readiness, a wrong target origin, a
-cross-origin document read and reuse of the opener session name after close.
-With an absent opener, the negative checks are controls only. Repeat them
-with an active opener before accepting a fix.
+Headless MCP supports a one-way callback from the initial same-origin
+document of a new tab opened by `window.open(url)` or
+`window.open(url, "_blank")`. Both documents must have HTTP(S) origins and
+network responses without an opener-policy header or CSP sandbox. The requested and final
+popup URLs must match the opener origin. Named or special targets,
+`noopener` and `noreferrer` feature tokens, and links with `target="_blank"`
+are outside this callback route.
 
-`bare::agent::Event::Tab` carries the URL. MCP uses it to start a separate
-session on another thread. It copies opener storage and cookies but has no
-link back to the opener. The existing remote-window message route targets
-frames within a browsing context. Adding a new route affects the browser,
-agent events, the driver and MCP session lifecycle.
+The popup receives a capability with `postMessage` and `closed`.
+Other properties, including `document`, raise `SecurityError`.
+Callbacks use structured clone without transfer lists and enqueue a
+`message` event with the sender origin and a null `source`. The destination
+checks its current origin and `targetOrigin`, including for wildcard sends.
+Each opening document has an inbox capped at 32 messages and 1 MiB of clone
+data. A cross-document navigation or close ends the old document's endpoint.
+Same-document navigations retain it. A new session with a reused name gets
+a different endpoint.
 
-For the callback pilot, carry opener eligibility with the tab request and
-bind the endpoint to the originating browsing context using a stable
-identity for its lifetime. Honor explicit and implicit noopener rules and
-opener policy before exposing the endpoint. Reuse the engine's scoped
-message serialization and bounded queues. Capture sender origin when a
-message is posted. Validate the destination origin at delivery. Revoke the
-link when either endpoint closes or when browser policy severs it. Require
-the bridge to pass a successful callback as well as wrong target origin,
-cross-origin document, noopener, navigation and close/reopen checks.
+The loopback probe exits with status 1 if the callback fails. The MCP
+integration tests also cover document access, cross-origin isolation,
+noopener, navigation, opener policy, and session-name reuse.
 
 A separate acceptance check covers recovery after a dropped write reply.
 That check needs a Deck build with the recovery fix and proof that the

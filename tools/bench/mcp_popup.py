@@ -55,7 +55,9 @@ def probe(binary):
             call("open", url=base)
             assert f"opened tab: main~2 {base}/popup" in click("Same origin")
             same = read("main~2")
-            assert "opener present" in same or "opener unavailable" in same, same
+            click("Check document access", "main~2")
+            document_blocked = "opener document error: SecurityError" in read("main~2")
+            assert document_blocked or "opener unavailable" in same, same
             click("Wrong target", "main~2")
             assert "callback pending" in read(), "wrong targetOrigin delivered a message"
             click("Send callback", "main~2")
@@ -63,8 +65,7 @@ def probe(binary):
             assert f"opened tab: main~3 {cross}/popup" in click("Cross origin")
             click("Check document access", "main~3")
             cross_state = read("main~3")
-            cross_blocked = "opener document error: SecurityError" in cross_state
-            assert cross_blocked or "no opener" in cross_state, cross_state
+            assert "no opener" in cross_state, cross_state
             before = read()
             click("Send callback", "main~3")
             assert read() == before, "cross-origin request delivered despite targetOrigin mismatch"
@@ -77,8 +78,8 @@ def probe(binary):
             click("Send callback", "main~2")
             assert "callback pending" in read(), "old popup reached a new session with the same name"
             print(json.dumps({"callback_received": callback, "same_origin_opener_present": "opener present" in same,
-                              "cross_origin_document_blocked": cross_blocked}))
-            return callback
+                              "opener_document_blocked": document_blocked, "cross_origin_opener_absent": True}))
+            return callback and document_blocked
 
 
 if __name__ == "__main__":

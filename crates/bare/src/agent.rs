@@ -9,7 +9,9 @@
 //! `window.open` gives null, and a `_blank` link navigates in place. The state is per thread: a page and its driver call share one.
 //! `beforeunload` has no entry here: no navigation of this engine dispatches it, so it cannot block.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+
+pub use crate::browser_popup::PopupOpener;
 
 /// How many events wait for the driver. Later ones are dropped: a page that loops on `alert` costs no memory.
 const MAX_EVENTS: usize = 32;
@@ -21,7 +23,7 @@ pub enum Event {
     /// `kind` is `alert`, `confirm` or `prompt`. `text` is the answer of an accepted `prompt`.
     Dialog { kind: &'static str, message: String, accepted: bool, text: Option<String> },
     /// The absolute URL that a page asked to open in a new tab.
-    Tab(String),
+    Tab(String, Option<PopupOpener>),
 }
 
 #[derive(Clone)]
@@ -31,6 +33,7 @@ struct Policy {
 }
 
 thread_local! {
+    static POPUP_CALLBACKS: Cell<bool> = const { Cell::new(false) };
     static POLICY: RefCell<Option<Policy>> = const { RefCell::new(None) };
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
 }
@@ -67,11 +70,20 @@ pub(crate) fn dialog(kind: &'static str, message: &str, default: &str) -> Option
     Some((p.accept, text))
 }
 
+/// Enable popup callbacks on a headless MCP session thread.
+pub fn enable_popup_callbacks() {
+    POPUP_CALLBACKS.set(true);
+}
+
+pub(crate) fn popup_callbacks() -> bool {
+    POPUP_CALLBACKS.get() && POLICY.with(|p| p.borrow().is_some())
+}
+
 /// A new tab for `url`. False when there is no policy: the caller keeps its old behavior.
-pub(crate) fn tab(url: &str) -> bool {
+pub(crate) fn tab(url: &str, opener: Option<PopupOpener>) -> bool {
     if POLICY.with(|p| p.borrow().is_none()) {
         return false;
     }
-    push(Event::Tab(url.to_string()));
+    push(Event::Tab(url.to_string(), opener));
     true
 }
