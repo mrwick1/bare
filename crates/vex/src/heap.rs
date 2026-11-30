@@ -23,6 +23,16 @@
 //!   A custom trigger uses the between-task limit plus [`Trigger::slack`]. The caller collects with the roots of its frames
 //!   (`roots.rs`) and then calls [`Heap::alloc`], which does not check the limit.
 //!
+//! Cold blocks (`docs/internal/design-read-set-memory.md` 4.3, [`Heap::arm`]): right after a collection, a block that waits for its sweep
+//! can leave RAM. Its live cells stay at their addresses. [`Heap::arm`] records a summary of the block (each cell and shape that its
+//! live cells name outside it, from the trace of the marker), protects the pages after page 0 and makes page 0 (the header and the first
+//! cells) read-only (`bare_os::cold`). [`Heap::evict_armed`]
+//! writes the pages of armed blocks to a file and gives their memory back. A touch faults, and the handler of `bare_os::cold` reads the
+//! block back and makes it writable. The collector never reads such a block: its mark bits stay set from the collection before the arm
+//! (each of its live cells counts as live), and the marker marks through the summary. A write faults first, so a block that was written
+//! is hot again; [`Heap::start_mark`] puts it back with the blocks that wait for their sweep and drops its summary. Allocation never
+//! takes cells from an armed or cold block.
+//!
 //! Address invariant (design 6.1): a [`crate::value::Value`] holds 48 address bits, so a block that the OS maps above that is
 //! given back and the allocation fails.
 //!
@@ -68,6 +78,8 @@ struct Header {
     linked: u32,
     /// One bit for each page of a small block that [`Heap::release_free_pages`] gave back. Page 0 holds the header and is never given.
     released: u16,
+    /// The block is armed or cold, or a touch made it hot and [`Heap::start_mark`] has not taken it back yet (see the module comment).
+    cold: bool,
     /// The length of the mapping: [`BLOCK`] for a block of cells.
     len: usize,
     marks: [u64; MARK_WORDS],
@@ -92,6 +104,42 @@ const CLASS_OF: [u8; MAX_SMALL / 16 + 1] = {
 };
 
 type Block = NonNull<Header>;
+
+/// A block that left the lists of the heap for [`Heap::arm`], with its summary.
+pub(crate) struct Cold {
+    block: Block,
+    class: u8,
+    /// The cells that its live cells name outside it, sorted.
+    pub(crate) cells: Box<[NonNull<u8>]>,
+    /// The shapes of its objects, and the for-in shapes of its saved frames.
+    pub(crate) shapes: Box<[crate::shapes::ShapeId]>,
+}
+
+/// Why [`Heap::arm`] keeps a block in RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// [`Heap::enable_cold`] was not called, or this target has no fault handler.
+    Off,
+    /// The block does not wait for its sweep: it is not a small block, it is an allocation block, or it is armed already.
+    NotReady,
+    /// The block has no live cell after page 0.
+    Empty,
+    /// A live cell may not leave RAM: a weak table, an atom, a symbol, a `WeakRef` or a `FinalizationRegistry`.
+    Excluded,
+    /// The OS refused the protection.
+    Os,
+}
+
+/// The cold blocks of a heap ([`Heap::cold_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColdStats {
+    pub armed: usize,
+    pub cold: usize,
+    /// Blocks that a touch made hot, before [`Heap::start_mark`] takes them back.
+    pub hot: usize,
+    /// Bytes of the summaries.
+    pub summary_bytes: usize,
+}
 
 /// The sizes of the trigger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +178,17 @@ pub struct Heap {
     task_limit: usize,
     trigger: Trigger,
     adaptive_task: bool,
+    /// Blocks that left the lists for [`Heap::arm`].
+    cold: Vec<Cold>,
+    /// Live cells and their bytes in `cold`.
+    cold_cells: usize,
+    cold_bytes: usize,
+    /// [`Heap::arm`] may protect blocks.
+    cold_on: bool,
+    /// The touch count of `bare_os::cold` when [`Heap::start_mark`] last looked at `cold`.
+    touches_seen: u64,
+    /// Blocks that a touch made hot since the last [`Heap::cold_tick`]; the next tick does not arm them.
+    touched: Vec<Block>,
 }
 
 impl Default for Heap {
@@ -149,6 +208,12 @@ impl Default for Heap {
             task_limit: TASK_SAMPLE,
             trigger,
             adaptive_task: true,
+            cold: Vec::new(),
+            cold_cells: 0,
+            cold_bytes: 0,
+            cold_on: false,
+            touches_seen: 0,
+            touched: Vec::new(),
         }
     }
 }
@@ -401,7 +466,7 @@ impl Heap {
             None => self.map(BLOCK)?.cast(),
         };
         let cell = CLASSES[c];
-        let h = Header { cell, cells: ((BLOCK - FIRST) / cell as usize) as u32, live: 0, linked: 0, released: 0, len: BLOCK, marks: [0; MARK_WORDS] };
+        let h = Header { cell, cells: ((BLOCK - FIRST) / cell as usize) as u32, live: 0, linked: 0, released: 0, cold: false, len: BLOCK, marks: [0; MARK_WORDS] };
         // SAFETY: the block is ours and starts with room for a header.
         unsafe { b.as_ptr().write(h) };
         Some(b)
@@ -456,13 +521,14 @@ impl Heap {
         let b: Block = self.map(len)?.cast();
         self.grown += len;
         // SAFETY: a new mapping with room for the header.
-        unsafe { b.as_ptr().write(Header { cell: 0, cells: self.large.len() as u32, live: 0, linked: 0, released: 0, len, marks: [0; MARK_WORDS] }) };
+        unsafe { b.as_ptr().write(Header { cell: 0, cells: self.large.len() as u32, live: 0, linked: 0, released: 0, cold: false, len, marks: [0; MARK_WORDS] }) };
         self.large.push(b);
         Some(NonNull::new(b.as_ptr().cast::<u8>().wrapping_add(FIRST)).expect("not null"))
     }
 
     /// Begin a collection: finish the sweep of the last cycle, so every mark bit is clear.
     pub fn start_mark(&mut self) {
+        self.rejoin_touched();
         let grown = self.grown;
         for c in 0..NCLASS {
             while let Some(b) = self.unswept[c].pop() {
@@ -479,16 +545,14 @@ impl Heap {
     /// `p` is a cell that [`Heap::alloc`] of this heap gave, and it is not free.
     #[inline]
     pub unsafe fn mark(&mut self, p: NonNull<u8>) -> bool {
-        let h = p.as_ptr().map_addr(|a| a & !(BLOCK - 1)).cast::<Header>();
-        // SAFETY: a cell lies in the first block of its mapping, after the header.
-        let cell = unsafe { (*h).cell as usize };
-        let i = if cell == 0 { 0 } else { (p.as_ptr() as usize - h as usize - FIRST) / cell };
-        // SAFETY: as above; `i` is a cell of the block.
-        let w = unsafe { &mut (*h).marks[i / 64] };
-        let bit = 1u64 << (i % 64);
-        let new = *w & bit == 0;
-        *w |= bit;
-        new
+        // SAFETY: as for this function.
+        let (w, bit) = unsafe { mark_word(p) };
+        // SAFETY: the word is in the header of the block of `p`, and no reference to it lives.
+        unsafe {
+            let new = *w & bit == 0;
+            *w |= bit;
+            new
+        }
     }
 
     /// True when the cell at `p` is marked in this collection. A weak table calls it after the marking, before [`Heap::finish_mark`].
@@ -566,6 +630,8 @@ impl Heap {
                 marked += h.live as usize * h.cell as usize;
             }
         }
+        marked_cells += self.cold_cells;
+        marked += self.cold_bytes;
         let mut large = std::mem::take(&mut self.large);
         let mut live_index = 0;
         let mut live_bytes = marked;
@@ -668,6 +734,174 @@ impl Heap {
     }
 }
 
+impl Heap {
+    /// Let [`Heap::arm`] protect blocks: install the fault handler of `bare_os::cold`. False when this target has none.
+    pub fn enable_cold(&mut self) -> bool {
+        self.cold_on = bare_os::cold::install();
+        self.cold_on
+    }
+
+    /// True when [`Heap::enable_cold`] installed the fault handler.
+    pub fn cold_on(&self) -> bool {
+        self.cold_on
+    }
+
+    /// True when a block of this heap is armed or cold (the collector then checks each cell, `gc.rs`).
+    #[inline]
+    pub fn has_cold(&self) -> bool {
+        self.cold_cells != 0
+    }
+
+    /// Protect the block that holds cell `p` (see the module comment). The block waits for its sweep after a collection: its mark bits
+    /// name its live cells. Its summary comes from the trace of the marker (`gc::summarize`). The mark bits stay set while it is out of
+    /// the lists, so the collector counts each of its live cells as live and never reads them.
+    pub fn arm(&mut self, shapes: &crate::cell::Shapes, p: NonNull<u8>) -> Result<(), Refusal> {
+        if !self.cold_on {
+            return Err(Refusal::Off);
+        }
+        let b = p.as_ptr().map_addr(|a| a & !(BLOCK - 1)).cast::<Header>();
+        let (c, i) = (0..NCLASS).find_map(|c| self.unswept[c].iter().position(|x| x.as_ptr() == b).map(|i| (c, i))).ok_or(Refusal::NotReady)?;
+        self.arm_at(shapes, c, i)
+    }
+
+    /// Arm block `i` of `unswept[c]`.
+    fn arm_at(&mut self, shapes: &crate::cell::Shapes, c: usize, i: usize) -> Result<(), Refusal> {
+        let b = self.unswept[c][i];
+        // SAFETY: `b` is a block of this heap. The fields are copied, so no reference to the header lives during the trace.
+        let (cell, cells, live, released, marks) = unsafe {
+            let h = &*b.as_ptr();
+            (h.cell as usize, h.cells as usize, h.live as usize, h.released, h.marks)
+        };
+        let used = (FIRST + cells * cell).div_ceil(PAGE);
+        let mask = ((1u32 << used) - 2) as u16 & !released;
+        if live == 0 || mask == 0 {
+            return Err(Refusal::Empty);
+        }
+        let base = b.cast::<u8>();
+        // SAFETY: each marked cell is a live cell of this block.
+        let live_cells = (0..cells).filter(|&i| marks[i / 64] >> (i % 64) & 1 != 0).map(|i| unsafe { base.add(FIRST + i * cell) });
+        let summary = crate::gc::summarize(shapes, base, live_cells).ok_or(Refusal::Excluded)?;
+        // SAFETY: a block of this heap. The flag is set before page 0 becomes read-only.
+        unsafe { (*b.as_ptr()).cold = true };
+        // SAFETY: the pages of `mask` and page 0 hold the cells. No host path passes them to a system call untouched (`api.rs`), and
+        // the heap does not write the header of a block out of its lists.
+        if unsafe { bare_os::cold::arm(base, mask) }.is_err() {
+            // SAFETY: as above; the arm failed, so page 0 is writable.
+            unsafe { (*b.as_ptr()).cold = false };
+            return Err(Refusal::Os);
+        }
+        self.unswept[c].swap_remove(i);
+        self.cold_cells += live;
+        self.cold_bytes += live * cell;
+        self.cold.push(Cold { block: b, class: c as u8, cells: summary.cells.into_boxed_slice(), shapes: summary.shapes.into_boxed_slice() });
+        Ok(())
+    }
+
+    /// Write each armed block to the spill file and give its memory back. Returns how many went out.
+    pub fn evict_armed(&mut self) -> usize {
+        let armed = self.cold.iter().filter(|c| bare_os::cold::state(c.block.cast()) == Some(bare_os::cold::State::Armed));
+        // SAFETY: an armed block of this heap; the collector and the host never pass its pages to a system call.
+        armed.filter(|c| unsafe { bare_os::cold::evict(c.block.cast()) }.is_ok()).count()
+    }
+
+    /// Put each block that a touch made hot back with the blocks that wait for their sweep. Its mark bits are those of its arm, and
+    /// it holds no cell that was made since, so its sweep frees the right cells.
+    fn rejoin_touched(&mut self) {
+        if self.cold.is_empty() {
+            return;
+        }
+        let touches = bare_os::cold::counts().0;
+        if touches == self.touches_seen {
+            return;
+        }
+        self.touches_seen = touches;
+        let mut i = 0;
+        while i < self.cold.len() {
+            let b = self.cold[i].block;
+            if bare_os::cold::state(b.cast()) != Some(bare_os::cold::State::Hot) {
+                i += 1;
+                continue;
+            }
+            let c = self.cold.swap_remove(i);
+            bare_os::cold::forget(b.cast());
+            // SAFETY: a block of this heap; it is read-write again.
+            let h = unsafe { &mut *b.as_ptr() };
+            h.cold = false;
+            self.cold_cells -= h.live as usize;
+            self.cold_bytes -= h.live as usize * h.cell as usize;
+            self.unswept[c.class as usize].push(b);
+            self.touched.push(b);
+        }
+    }
+
+    /// One step of the cold policy, at the end of a collection: evict the blocks that the last tick armed and that no touch made hot,
+    /// then arm blocks that no touch made hot since the last tick, up to `max` bytes of blocks. Returns the evicted and armed counts.
+    pub fn cold_tick(&mut self, shapes: &crate::cell::Shapes, max: usize) -> (usize, usize) {
+        if !self.cold_on {
+            return (0, 0);
+        }
+        let evicted = self.evict_armed();
+        let mut touched = std::mem::take(&mut self.touched);
+        touched.sort_unstable();
+        let mut armed = 0;
+        for c in 0..NCLASS {
+            // From the end: `arm_at` moves the last block to `i`, and that block was seen.
+            let mut i = self.unswept[c].len();
+            while i > 0 && (armed + 1) * BLOCK <= max {
+                i -= 1;
+                if touched.binary_search(&self.unswept[c][i]).is_err() && self.arm_at(shapes, c, i).is_ok() {
+                    armed += 1;
+                }
+            }
+        }
+        (evicted, armed)
+    }
+
+    /// Take the cold blocks for the marker (`gc.rs`); [`Heap::has_cold`] does not change. Give them back with [`Heap::put_cold`].
+    pub(crate) fn take_cold(&mut self) -> Vec<Cold> {
+        std::mem::take(&mut self.cold)
+    }
+
+    pub(crate) fn put_cold(&mut self, cold: Vec<Cold>) {
+        self.cold = cold;
+    }
+
+    pub fn cold_stats(&self) -> ColdStats {
+        let mut s = ColdStats::default();
+        for c in &self.cold {
+            match bare_os::cold::state(c.block.cast()) {
+                Some(bare_os::cold::State::Armed) => s.armed += 1,
+                Some(bare_os::cold::State::Cold) => s.cold += 1,
+                _ => s.hot += 1,
+            }
+            s.summary_bytes += std::mem::size_of::<Cold>() + std::mem::size_of_val(&*c.cells) + std::mem::size_of_val(&*c.shapes);
+        }
+        s
+    }
+}
+
+/// The word of the header that holds the mark bit of cell `p`, and the bit. Page 0 holds it, so this reads no byte of a cold cell.
+///
+/// # Safety
+/// `p` is a cell that a [`Heap`] gave, and it is not free.
+#[inline]
+pub(crate) unsafe fn mark_word(p: NonNull<u8>) -> (*mut u64, u64) {
+    let h = p.as_ptr().map_addr(|a| a & !(BLOCK - 1)).cast::<Header>();
+    // SAFETY: a cell lies in the first block of its mapping, after the header.
+    let cell = unsafe { (*h).cell as usize };
+    let i = if cell == 0 { 0 } else { (p.as_ptr() as usize - h as usize - FIRST) / cell };
+    // SAFETY: as above; `i` is a cell of the block.
+    (unsafe { &raw mut (*h).marks[i / 64] }, 1u64 << (i % 64))
+}
+
+/// True when the block of cell `p` is out of the lists for [`Heap::arm`]. Reads page 0 only.
+#[inline]
+pub(crate) fn in_cold_block(p: NonNull<u8>) -> bool {
+    let h = p.as_ptr().map_addr(|a| a & !(BLOCK - 1)).cast::<Header>();
+    // SAFETY: a cell lies in the first block of its mapping, after the header (as in `Heap::mark`).
+    unsafe { (*h).cold }
+}
+
 /// The pages of a block that cell `i` of size `cell` touches, one bit each.
 #[inline]
 fn cell_pages(cell: usize, i: usize) -> u16 {
@@ -678,7 +912,12 @@ fn cell_pages(cell: usize, i: usize) -> u16 {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        let all: Vec<Block> = self.swept.iter_mut().chain(self.unswept.iter_mut()).flat_map(std::mem::take).chain(std::mem::take(&mut self.large)).chain(std::mem::take(&mut self.pool)).collect();
+        let cold = std::mem::take(&mut self.cold).into_iter().map(|c| {
+            // The table of `bare_os::cold` must not name the block after it is unmapped.
+            bare_os::cold::forget(c.block.cast());
+            c.block
+        });
+        let all: Vec<Block> = self.swept.iter_mut().chain(self.unswept.iter_mut()).flat_map(std::mem::take).chain(std::mem::take(&mut self.large)).chain(std::mem::take(&mut self.pool)).chain(cold).collect();
         for b in all {
             self.unmap(b);
         }
@@ -704,3 +943,7 @@ mod startup_tests;
 #[cfg(test)]
 #[path = "heap_release_tests.rs"]
 mod release_tests;
+
+#[cfg(test)]
+#[path = "heap_cold_tests.rs"]
+mod cold_tests;

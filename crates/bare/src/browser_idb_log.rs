@@ -1,5 +1,6 @@
-//! The IndexedDB log of a profile (`docs/internal/design-persistent-profile.md`, option A, step 3). The data stays in memory
-//! (`IdbStore`); the log is a copy of it on disk, so a new process opens the data of the last one.
+//! The IndexedDB log of a profile (`docs/internal/design-persistent-profile.md`, option A, step 3). The keys, the indexes and the
+//! schema stay in memory (`IdbStore`); the log is a copy of the data on disk, so a new process opens the data of the last one. A
+//! record that is in the file stays only there: its row keeps the byte range (`Value::Log`), and a read decodes the range again.
 //!
 //! ```text
 //! <profile>/idb/<FNV-1a 64 of the origin, hex>.log
@@ -34,12 +35,19 @@
 //! of the last commit) and cuts the file there. When the log has more than twice the bytes of the live data (and at least
 //! `FLOOR`), and no write transaction is live, a snapshot (the ops that make the store) goes to a temporary file, `fsync`, and a
 //! rename over the log. The files hold live credentials: mode 0600 in a 0700 directory, and no message holds a value.
+//!
+//! The places of the records. A replay gives each put row its range in the file. A put in this process stays `Value::Mem` until
+//! its frame is in the file; then the row becomes `Value::Log`, when it still holds the value of that put (the number of the put
+//! tells). A snapshot reads the records of the old file, and gives each row its range in the new file after the rename. A snapshot
+//! runs only when no write transaction is live, so no undo list holds a range of the old file. The process holds the profile lock,
+//! and only this log writes the file: no other writer moves a range. A read checks no CRC: the replay checked the frames.
 
-use super::{Db, IdbStore, Index, Key, Kp, Row, Store};
+use super::{Db, IdbStore, Index, Key, Kp, Row, Store, Value};
+use bare_js_api::clone::Cloned;
 use crate::profile::Profile;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -82,12 +90,15 @@ pub(super) struct Log {
     disk: Arc<Disk>,
     origin: String,
     path: PathBuf,
-    /// The ops of each live write transaction.
-    txs: HashMap<u32, Vec<u8>>,
+    /// The ops of each live write transaction, and its puts.
+    txs: HashMap<u32, (Vec<u8>, Vec<Put>)>,
     /// Frames that are not in the file yet.
     pending: Vec<u8>,
+    /// The puts of `pending`.
+    puts: Vec<Put>,
     /// The bytes in the file.
     len: u64,
+    /// The file, for reads and writes. The records of `Value::Log` rows are read from it.
     file: Option<File>,
     /// Bytes were written since the last `fsync`.
     unsynced: bool,
@@ -95,6 +106,16 @@ pub(super) struct Log {
     check: u64,
     /// A write failed: the message went to stderr once, and the log writes nothing more.
     failed: bool,
+}
+
+/// A put whose frame is not in the file yet: its row, the number of the put, and the range of its record in its buffer.
+struct Put {
+    db: String,
+    store: String,
+    key: Key,
+    seq: u64,
+    at: usize,
+    len: u32,
 }
 
 /// The ops of one change, written into a buffer.
@@ -154,7 +175,7 @@ impl Log {
     /// Add the ops that `f` writes to transaction `t` (`None`: a change outside a transaction, a frame of its own).
     pub(super) fn rec(&mut self, t: Option<u32>, f: impl FnOnce(&mut W)) {
         match t {
-            Some(t) => f(&mut W(self.txs.entry(t).or_default())),
+            Some(t) => f(&mut W(&mut self.txs.entry(t).or_default().0)),
             None => {
                 let mut b = Vec::new();
                 f(&mut W(&mut b));
@@ -163,10 +184,42 @@ impl Log {
         }
     }
 
+    /// Add the put op that `f` writes, as `rec` does. `f` gives the range of the record in the buffer; `row` is (db, store, key,
+    /// number of the put).
+    pub(super) fn put(&mut self, t: Option<u32>, row: (&str, &str, &[u8], u64), f: impl FnOnce(&mut W) -> std::ops::Range<usize>) {
+        let (db, store, key, seq) = row;
+        let p = |r: std::ops::Range<usize>, base: usize| Put { db: db.into(), store: store.into(), key: key.into(), seq, at: base + r.start, len: r.len() as u32 };
+        match t {
+            Some(t) => {
+                let (b, puts) = self.txs.entry(t).or_default();
+                let r = f(&mut W(b));
+                puts.push(p(r, 0));
+            }
+            None => {
+                let mut b = Vec::new();
+                let r = f(&mut W(&mut b));
+                self.puts.push(p(r, self.pending.len() + 8));
+                self.frame(&b);
+            }
+        }
+    }
+
     /// The end of transaction `t`: its ops become a frame (a commit), or go (an abort).
     pub(super) fn end(&mut self, t: u32, commit: bool) {
-        if let Some(b) = self.txs.remove(&t).filter(|b| commit && !b.is_empty()) {
+        if let Some((b, puts)) = self.txs.remove(&t).filter(|(b, _)| commit && !b.is_empty()) {
+            let base = self.pending.len() + 8;
+            self.puts.extend(puts.into_iter().map(|p| Put { at: p.at + base, ..p }));
             self.frame(&b);
+        }
+    }
+
+    /// The record at `off..off + len` of the file. `None`: it cannot be read.
+    pub(super) fn record(&self, off: u64, len: u32) -> Option<Cloned> {
+        let mut b = vec![0; len as usize];
+        read_at(self.file.as_ref()?, off, &mut b).ok()?;
+        match crate::profile_record::decode(&b)? {
+            (c, []) => Some(c),
+            _ => None,
         }
     }
 
@@ -177,7 +230,7 @@ impl Log {
 
     /// Write the pending frames, or a snapshot when the log is long and no write transaction is live (`dbs`, `busy`). `sync`:
     /// `fsync` the file too (a close).
-    pub(super) fn flush(&mut self, dbs: &HashMap<String, Db>, busy: bool, sync: bool) {
+    pub(super) fn flush(&mut self, dbs: &mut HashMap<String, Db>, busy: bool, sync: bool) {
         if self.failed || self.disk.closed.load(Relaxed) {
             return;
         }
@@ -191,7 +244,7 @@ impl Log {
             }
         }
         if done.is_ok() && !self.pending.is_empty() {
-            done = self.append();
+            done = self.append(dbs);
         }
         if done.is_ok() && sync && self.unsynced {
             done = self.file.as_ref().map_or(Ok(()), |f| f.sync_data());
@@ -203,30 +256,39 @@ impl Log {
         }
     }
 
-    fn append(&mut self) -> io::Result<()> {
-        let mut f = match self.file.take() {
-            Some(f) => f,
-            None => {
-                bare_os::fs::create_private_dir(self.path.parent().expect("a directory"))?;
-                bare_os::fs::open_private(&self.path)?
-            }
-        };
+    /// Write the pending frames. The rows of their puts that still hold the value of the put become `Value::Log`.
+    fn append(&mut self, dbs: &mut HashMap<String, Db>) -> io::Result<()> {
+        if self.file.is_none() {
+            bare_os::fs::create_private_dir(self.path.parent().expect("a directory"))?;
+            self.file = Some(bare_os::fs::open_private(&self.path)?);
+        }
+        let mut base = self.len;
         if self.len == 0 {
             let mut head = MAGIC.to_vec();
             W(&mut head).str(&self.origin);
+            base += head.len() as u64;
             self.pending.splice(0..0, head);
         }
+        let f = self.file.as_mut().expect("open");
         f.seek(SeekFrom::Start(self.len))?;
         f.write_all(&self.pending)?;
         self.len += self.pending.len() as u64;
         self.pending.clear();
         self.unsynced = true;
-        self.file = Some(f);
+        for p in self.puts.drain(..) {
+            let Some(row) = dbs.get_mut(&p.db).and_then(|d| d.stores.get_mut(&p.store)).and_then(|s| s.rows.get_mut(&p.key)) else { continue };
+            if let Value::Mem(c, seq) = &row.value
+                && *seq == p.seq
+            {
+                row.value = Value::Log { off: base + p.at as u64, len: p.len, size: c.bytes().len() as u32 };
+            }
+        }
         Ok(())
     }
 
     /// Write the ops that make `dbs` to a temporary file, `fsync`, and rename it over the log. The pending frames are in `dbs` already.
-    fn snapshot(&mut self, dbs: &HashMap<String, Db>) -> io::Result<()> {
+    /// Each row then has its record in the new file.
+    fn snapshot(&mut self, dbs: &mut HashMap<String, Db>) -> io::Result<()> {
         let tmp = self.path.with_extension("tmp");
         bare_os::fs::create_private_dir(self.path.parent().expect("a directory"))?;
         let _ = std::fs::remove_file(&tmp);
@@ -236,17 +298,21 @@ impl Log {
         out.write_all(&head)?;
         let mut len = head.len() as u64;
         let (mut b, mut fr) = (Vec::new(), Vec::new());
-        let mut emit = |b: &mut Vec<u8>, out: &mut io::BufWriter<File>, last: bool| -> io::Result<()> {
+        // The range of each record in the order of the walk: in `b` (`held`) until its frame is written, then in the file (`at`).
+        let (mut held, mut at): (Vec<(usize, u32)>, Vec<(u64, u32)>) = (Vec::new(), Vec::new());
+        let mut emit = |b: &mut Vec<u8>, out: &mut io::BufWriter<File>, held: &mut Vec<(usize, u32)>, last: bool| -> io::Result<()> {
             if b.len() >= CHUNK || (last && !b.is_empty()) {
                 fr.clear();
                 frame(&mut fr, b);
                 out.write_all(&fr)?;
+                at.extend(held.drain(..).map(|(i, n)| (len + 8 + i as u64, n)));
                 len += fr.len() as u64;
                 b.clear();
             }
             Ok(())
         };
-        for (name, db) in dbs {
+        let old = self.file.as_ref();
+        for (name, db) in dbs.iter() {
             W(&mut b).op(VERSION, name, "").f64(db.version);
             for (sn, so) in &db.stores {
                 W(&mut b).op(MAKE_STORE, name, sn).kp(&so.kp).u8(so.auto as u8);
@@ -256,34 +322,71 @@ impl Log {
                     W(&mut b).op(MAKE_INDEX, name, sn).str(iname).kp(&ix.kp).u8(ix.unique as u8).u8(ix.multi as u8);
                 }
                 for (k, row) in &so.rows {
-                    put(&mut b, name, sn, k, row, &names);
-                    emit(&mut b, &mut out, false)?;
+                    held.push(put(&mut b, name, sn, k, row, &names, old)?);
+                    emit(&mut b, &mut out, &mut held, false)?;
                 }
             }
         }
-        emit(&mut b, &mut out, true)?;
+        emit(&mut b, &mut out, &mut held, true)?;
         let f = out.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
         drop(f);
+        // The handle of the new file, opened before the rename: the records are read from it.
+        let new = std::fs::OpenOptions::new().read(true).write(true).open(&tmp)?;
         std::fs::rename(&tmp, &self.path)?;
-        // The pending frames are in the snapshot, and the old file handle is of the old file.
-        (self.len, self.file, self.unsynced) = (len, None, false);
+        // The pending frames are in the snapshot.
+        (self.len, self.file, self.unsynced) = (len, Some(new), false);
         self.pending.clear();
+        self.puts.clear();
         self.check = 2 * len.max(FLOOR);
+        let mut at = at.into_iter();
+        for row in dbs.values_mut().flat_map(|d| d.stores.values_mut()).flat_map(|s| s.rows.values_mut()) {
+            let (off, len) = at.next().expect("a range for each row");
+            row.value = Value::Log { off, len, size: row.value.size() as u32 };
+        }
         Ok(())
     }
 }
 
-/// A put of `row` in the snapshot. Each index entry names its index; an entry of a deleted index is left out.
-fn put(b: &mut Vec<u8>, db: &str, store: &str, k: &[u8], row: &Row, names: &HashMap<u32, &str>) {
+/// A put of `row` in the snapshot. Each index entry names its index; an entry of a deleted index is left out. A record in the log
+/// is copied from the `old` file. Gives the range of the record in `b`.
+fn put(b: &mut Vec<u8>, db: &str, store: &str, k: &[u8], row: &Row, names: &HashMap<u32, &str>, old: Option<&File>) -> io::Result<(usize, u32)> {
     let mut w = W(b);
     w.op(PUT, db, store).bytes(k);
-    let ok = crate::profile_record::encode(&row.value, w.0);
-    debug_assert!(ok, "a put checks that the record has a disk form");
+    let at = w.0.len();
+    match &row.value {
+        Value::Mem(c, _) => {
+            let ok = crate::profile_record::encode(c, w.0);
+            debug_assert!(ok, "a put checks that the record has a disk form");
+        }
+        Value::Log { off, len, .. } => {
+            w.0.resize(at + *len as usize, 0);
+            read_at(old.ok_or(io::ErrorKind::NotFound)?, *off, &mut w.0[at..])?;
+        }
+    }
+    let rec = (at, (w.0.len() - at) as u32);
     let ix: Vec<(&str, &Key)> = row.ix.iter().filter_map(|(id, k)| Some((*names.get(id)?, k))).collect();
     w.u32(ix.len() as u32);
     for (n, k) in ix {
         w.str(n).bytes(k);
+    }
+    Ok(rec)
+}
+
+/// Read `b.len()` bytes at `off` of `f`.
+fn read_at(f: &File, off: u64, b: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(f, b, off);
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < b.len() {
+            match std::os::windows::fs::FileExt::seek_read(f, &mut b[done..], off + done as u64)? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                n => done += n,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -298,8 +401,16 @@ fn live(dbs: &HashMap<String, Db>) -> u64 {
     let mut n = 0;
     for (dn, st) in dbs.iter().flat_map(|(dn, d)| d.stores.iter().map(move |(sn, st)| (dn.len() + sn.len(), st))) {
         for (k, r) in &st.rows {
-            n += 33 + dn + k.len() + r.value.bytes().len() + r.ix.iter().map(|(_, k)| 8 + k.len()).sum::<usize>();
-            for m in r.value.moved() {
+            n += 33 + dn + k.len() + r.ix.iter().map(|(_, k)| 8 + k.len()).sum::<usize>();
+            let c = match &r.value {
+                Value::Mem(c, _) => c,
+                Value::Log { len, .. } => {
+                    n += *len as usize;
+                    continue;
+                }
+            };
+            n += c.bytes().len();
+            for m in c.moved() {
                 if let bare_js_api::clone::Moved::Data(d) = m {
                     n += match d.downcast_ref::<crate::browser_web::WebClone>() {
                         Some(crate::browser_web::WebClone::Blob { bytes, .. }) => bytes.len(),
@@ -325,9 +436,11 @@ pub(crate) fn load(disk: &Arc<Disk>, origin: &str) -> IdbStore {
     let mut st = IdbStore::default();
     let mut head = MAGIC.to_vec();
     W(&mut head).str(origin);
-    let b = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+    // One handle reads the file here and the records later.
+    let mut b = Vec::new();
+    let file = match std::fs::OpenOptions::new().read(true).write(true).open(&path).and_then(|mut f| f.read_to_end(&mut b).map(|_| f)) {
+        Ok(f) => Some(f),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => {
             eprintln!("bare: {}: cannot read the IndexedDB log ({}); this origin is in memory", path.display(), e.kind());
             return st;
@@ -343,17 +456,16 @@ pub(crate) fn load(disk: &Arc<Disk>, origin: &str) -> IdbStore {
         let Some(h) = b.get(at..at + 8) else { break };
         let n = u32::from_le_bytes(h[..4].try_into().expect("4 bytes")) as usize;
         let Some(p) = b.get(at + 8..at + 8 + n) else { break };
-        if crc32fast::hash(p).to_le_bytes() != h[4..] || apply(&mut st, p).is_none() {
+        if crc32fast::hash(p).to_le_bytes() != h[4..] || apply(&mut st, p, (at + 8) as u64).is_none() {
             break;
         }
         at += 8 + n;
     }
-    let mut log = Log { disk: disk.clone(), origin: origin.into(), path, txs: HashMap::new(), pending: Vec::new(), len: at as u64, file: None, unsynced: false, check: 0, failed: false };
+    let mut log = Log { disk: disk.clone(), origin: origin.into(), path, txs: HashMap::new(), pending: Vec::new(), puts: Vec::new(), len: at as u64, file, unsynced: false, check: 0, failed: false };
     if at < b.len() {
         // A torn or damaged tail: cut it, so the next frame follows the last good one.
-        let cut = bare_os::fs::open_private(&log.path).and_then(|f| f.set_len(at as u64).map(|_| f));
-        match cut {
-            Ok(f) => log.file = Some(f),
+        match log.file.as_ref().expect("a file with bytes").set_len(at as u64) {
+            Ok(()) => {}
             Err(e) => {
                 eprintln!("bare: {}: cannot cut the damaged end of the IndexedDB log ({}); this origin is in memory", log.path.display(), e.kind());
                 return st;
@@ -409,8 +521,9 @@ impl<'b> Reader<'b> {
     }
 }
 
-/// Run the ops of one frame on `st`. `None`: the frame is damaged (the ops before the damage are done).
-fn apply(st: &mut IdbStore, p: &[u8]) -> Option<()> {
+/// Run the ops of one frame on `st`. `base` is the place of the frame payload `p` in the file. `None`: the frame is damaged (the
+/// ops before the damage are done).
+fn apply(st: &mut IdbStore, p: &[u8], base: u64) -> Option<()> {
     let mut r = Reader(p);
     while !r.0.is_empty() {
         let op = r.u8()?;
@@ -448,7 +561,9 @@ fn apply(st: &mut IdbStore, p: &[u8]) -> Option<()> {
             }
             PUT => {
                 let k = r.key()?;
+                let off = base + (p.len() - r.0.len()) as u64;
                 let (value, rest) = crate::profile_record::decode(r.0)?;
+                let value = Value::Log { off, len: (r.0.len() - rest.len()) as u32, size: value.bytes().len() as u32 };
                 r.0 = rest;
                 let so = st.store(&db, &store)?;
                 let mut ix = Vec::new();

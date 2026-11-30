@@ -35,7 +35,7 @@ fn a_hash_collision_cannot_return_the_wrong_source() {
     let source = "var name = 1;";
     let key = (Identity::of(source), mode);
     let code = crate::script::compile_unit(source, mode, limits, &atoms).unwrap();
-    let unit = Rc::new(PortableUnit::capture(Rc::from(source), &code));
+    let unit = Rc::new(PortableUnit::capture(crate::source_map::Src::new(source), &code));
     let mut cache = Cache::default();
     cache.insert(key, unit.clone(), unit.bytes(), MAX_BYTES);
     assert!(cache.get(key, "var name = 2;").is_none());
@@ -91,7 +91,7 @@ fn byte_and_age_eviction_keep_the_most_recent_entry() {
     let mode = Mode::Script(ScriptMode::default());
     let make = |source: &'static str| {
         let code = crate::script::compile_unit(source, mode, limits, &atoms).unwrap();
-        let unit = Rc::new(PortableUnit::capture(Rc::from(source), &code));
+        let unit = Rc::new(PortableUnit::capture(crate::source_map::Src::new(source), &code));
         ((Identity::of(source), mode), unit)
     };
     let (a, b, c) = ("var x = 1;", "var x = 2;", "var x = 3;");

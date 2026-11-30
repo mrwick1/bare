@@ -15,6 +15,14 @@ use crate::shapes::A_C;
 use crate::string::Str;
 use crate::value::Value;
 
+/// Bytes for the host. The host may pass them to a system call, which fails with `EFAULT` on a page of a cold block (`heap.rs`,
+/// `Heap::arm`), so a read of the first byte brings the block back first. The bytes of a heap buffer are one cell of at most
+/// `heap::MAX_SMALL` bytes in one block, or a large cell, which never goes cold.
+pub(crate) fn for_host(bytes: &[u8]) -> &[u8] {
+    std::hint::black_box(bytes.first().copied());
+    bytes
+}
+
 pub(crate) const ARRAY_BUFFER: i32 = -1;
 pub(crate) const DATA_VIEW: i32 = -2;
 const MAX_BYTES: usize = i32::MAX as usize;
@@ -447,7 +455,7 @@ impl Realm {
     /// value and for a shared buffer.
     pub fn value_bytes(&self, v: Value) -> Option<&[u8]> {
         let (b, span) = self.byte_range(Self::obj(v)?)?;
-        self.buffer_bytes(b)?.get(span)
+        self.buffer_bytes(b)?.get(span).map(for_host)
     }
 
     pub(crate) fn byte_range(&self, o: Obj) -> Option<(Obj, std::ops::Range<usize>)> {

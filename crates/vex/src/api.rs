@@ -1104,12 +1104,14 @@ impl Engine for Realm {
 
     fn bytes(&self, value: Local<'_>) -> Option<&[u8]> {
         let (b, span) = self.byte_range(Self::obj(self.a_at(value))?)?;
-        self.buffer_bytes(b)?.get(span)
+        self.buffer_bytes(b)?.get(span).map(crate::bi_buffer::for_host)
     }
 
     fn bytes_mut(&mut self, value: Local<'_>) -> Option<&mut [u8]> {
         let (b, span) = self.byte_range(Self::obj(self.a_at(value))?)?;
-        self.buffer_bytes_mut(b)?.get_mut(span)
+        let bytes = self.buffer_bytes_mut(b)?.get_mut(span)?;
+        crate::bi_buffer::for_host(bytes);
+        Some(bytes)
     }
 
     fn view<'s>(&mut self, value: Local<'_>) -> Option<bare_js_api::View<'s>> {
