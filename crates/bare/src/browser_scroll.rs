@@ -494,6 +494,44 @@ impl<E: Eng> Dom<E> {
         Ok(())
     }
 
+    /// Scroll to the fragment of the document URL (HTML "scroll to the fragment"): the element whose id is the fragment, then the
+    /// percent-decoded fragment, then the first `<a>` with that `name`, at the top of the view. `top` with no such element is the top
+    /// of the page. No fragment or no target does nothing.
+    pub(crate) fn scroll_to_fragment(&self, it: &mut E::Vm) -> R<E, ()> {
+        let Some(frag) = self.cur_rec().ok().and_then(|r| r.frag) else { return Ok(()) };
+        let decoded = String::from_utf8(crate::downloads::percent_decode(&frag)).unwrap_or_default();
+        let target = {
+            let doc = self.doc.borrow();
+            let root = doc.root();
+            let find = |hit: &dyn Fn(NodeId) -> bool| {
+                let (mut cur, mut depth) = (root, 0);
+                while let Some((n, d)) = crate::browser_dom::next_in(&doc, root, cur, depth) {
+                    (cur, depth) = (n, d);
+                    if hit(n) {
+                        return Some(n);
+                    }
+                }
+                None
+            };
+            let id = |want: &str| find(&|n| !want.is_empty() && doc.attr(n, bare_html::dom::Atom::ID) == Some(want));
+            id(&frag).or_else(|| id(&decoded)).or_else(|| {
+                find(&|n| !decoded.is_empty() && crate::browser_dom::is_named(&doc, n, &["a"]) && doc.attr(n, bare_html::dom::Atom::NAME) == Some(decoded.as_str()))
+            })
+        };
+        match target {
+            Some(n) => {
+                if self.with_geo(it, |g, s| g.box_of(n).is_some() && { g.reveal(s, n, Align::Nearest, Align::Start); true })? {
+                    return Ok(());
+                }
+                // An inline box that layout culled: its text rectangles, as `getBoundingClientRect` gives them. The page scrolls only.
+                let r = crate::browser_rects::element_bounding(self, it, n)?;
+                self.with_geo(it, |g, s| { s.y += r.y.round(); g.clamp(s); })
+            }
+            None if decoded.eq_ignore_ascii_case("top") => self.with_geo(it, |g, s| { (s.x, s.y) = (0.0, 0.0); g.clamp(s); }),
+            None => Ok(()),
+        }
+    }
+
     fn root_element(&self) -> Option<NodeId> {
         let doc = self.doc.borrow();
         doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }))
