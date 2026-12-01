@@ -2010,6 +2010,10 @@ pub struct Browser<E: Eng = New> {
     pub(crate) observe_document: Option<u64>,
     pub it: E::Vm,
     pub(crate) dom: Rc<Dom<E>>,
+    /// When the page last ran a task of its own or took an input (`Browser::idle_due`).
+    pub(crate) quiet: std::time::Instant,
+    /// The start of the idle period whose idle collection ran (`Browser::idle_collect`).
+    idle_done: Option<std::time::Instant>,
 }
 
 /// What a dispatch from the test driver did.
@@ -2142,7 +2146,7 @@ impl<E: Eng> Browser<E> {
                 dom.reclaim.set_always(true);
             }
         }
-        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id() })
+        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id(), quiet: std::time::Instant::now(), idle_done: None })
     }
 
     /// The native document. Do not hold a mutable borrow across a call into the browser.
@@ -2242,6 +2246,38 @@ impl<E: Eng> Browser<E> {
         drop(st);
         self.observe_stats();
         Ok(c)
+    }
+
+    /// Evacuation is on: the start of the idle period (the later of the last task or input and the last script run of the engine),
+    /// and the idle time that a collection waits for before it may move cells (`Realm::evac_idle`, 30 s).
+    fn idle_from(&self) -> Option<(std::time::Instant, std::time::Duration)> {
+        let (ran, idle) = self.it.evac_idle()?;
+        Some((ran.map_or(self.quiet, |r| r.max(self.quiet)), idle))
+    }
+
+    /// When the idle collection of this page or of a child page in its thread is due. `None`: evacuation is off, or each ran in
+    /// its idle period.
+    pub fn idle_due(&self) -> Option<std::time::Instant> {
+        let (from, idle) = self.idle_from()?;
+        let own = (self.idle_done != Some(from)).then(|| from + idle);
+        own.into_iter().chain(self.kids_idle_due()).min()
+    }
+
+    /// Collect once in each idle period, so the sparse blocks move (`Realm::raw_collect`): no task, input or script ran in this page
+    /// for the idle time. The caller is between tasks. The child pages in this thread collect by the same rule. Gives whether this page collected.
+    pub fn idle_collect(&mut self) -> R<E, bool> {
+        static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_EVAC_LOG").is_some());
+        let Some((from, idle)) = self.idle_from() else { return Ok(false) };
+        self.kids_idle_collect();
+        if self.idle_done == Some(from) || from.elapsed() < idle {
+            return Ok(false);
+        }
+        self.idle_done = Some(from);
+        if *LOG {
+            eprintln!("evacidle: idle_ms={}", from.elapsed().as_millis());
+        }
+        self.collect(&[])?;
+        Ok(true)
     }
 
     /// Listener exceptions so far, oldest first. Clears the list.

@@ -873,6 +873,22 @@ impl Page {
         }
         let (now, next) = self.work();
         let next = if now || finished { Some(bare_net::vclock::instant()) } else { next };
+        // Evacuation: a page that ran nothing collects once when it has been idle long enough, and the loop wakes for it.
+        // The idle time is wall time, so a page on the benchmark clock does not wait for it.
+        let next = match self.browser().filter(|_| !ran && !now && !bare_net::vclock::on()) {
+            Some(b) => {
+                let r = b.idle_collect();
+                let due = b.idle_due();
+                if let Err(e) = r {
+                    self.note(format!("idle collect: {e:?}"));
+                }
+                match (next, due) {
+                    (Some(n), Some(d)) => Some(n.min(d)),
+                    (n, d) => n.or(d),
+                }
+            }
+            None => next,
+        };
         // A change of the profile that waits for its second is due work too, so an idle loop calls again.
         let due = self.saver.as_mut().and_then(|s| s.tick(bare_net::vclock::instant()));
         (ran || finished, if let (Some(n), Some(d)) = (next, due) { Some(n.min(d)) } else { next.or(due) })
@@ -1117,6 +1133,10 @@ impl Page {
     }
 
     pub(crate) fn after(&mut self, r: Result<UiOutcome, AnyFault>) -> bool {
+        // An input ends the idle period of the page (`Browser::idle_due`).
+        if let Some(b) = self.browser() {
+            b.quiet = Instant::now();
+        }
         let out = match r {
             Ok(o) => o,
             Err(e) => {

@@ -186,11 +186,17 @@ fn run_worker<E: Eng>(
         let due = browser.next_scheduled_due();
         if !has_messages && !dom.kids.hub_busy() && browser.live_work_of(true) != Some(true) {
             if !script_ran && browser.loaded() { return false; }
-            match due {
-                Some(t) => thread::park_timeout(Duration::from_secs_f64(((t - browser.now()) / 1000.0).clamp(0.0, 60.0))),
-                None => thread::park(),
+            // The idle collection of the worker (`Browser::idle_due`) wakes it too.
+            let idle = browser.idle_due().map(|d| d.saturating_duration_since(std::time::Instant::now()));
+            match due.map(|t| Duration::from_secs_f64(((t - browser.now()) / 1000.0).clamp(0.0, 60.0))) {
+                Some(d) => thread::park_timeout(idle.map_or(d, |i| i.min(d))),
+                None => match idle {
+                    Some(i) => thread::park_timeout(i),
+                    None => thread::park(),
+                },
             }
             if control.is_stopped() { return true; }
+            let _ = browser.idle_collect();
         }
         result = browser.resume_page(cfg.client.fork(), cfg.page.clone(), &[]);
         script_ran |= result.scripts_run > 0;

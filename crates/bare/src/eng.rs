@@ -217,6 +217,8 @@ pub trait Ops<E: Eng>: Sized {
     fn set_external_live(&mut self, n: usize) -> ();
     fn add_external(&mut self, n: usize) -> ();
     fn gc_due(& self) -> bool;
+    /// Evacuation is on: the last script run (`None`: never) and the idle time that a moving collection waits for. `None`: off.
+    fn evac_idle(&self) -> Option<(Option<std::time::Instant>, std::time::Duration)>;
     fn api_err<'s>(&mut self, e: Fault<E>) -> bare_js_api::Error<'s>;
     fn api_unerr(&mut self, e: bare_js_api::Error<'_>) -> Fault<E>;
     /// A host call ended with `Abort::Unsupported`. True when it is a gate, not a heap error: then the saved fault is cleared.

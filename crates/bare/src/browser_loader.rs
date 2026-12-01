@@ -845,6 +845,7 @@ impl<E: Eng> Browser<E> {
             async_queue: VecDeque::new(),
             loaded: false,
             probed: false,
+            kid_tasks: 0,
             split: live && dom.scripts.split.get(),
             step: 0,
             waiting: false,
@@ -925,6 +926,7 @@ impl<E: Eng> Browser<E> {
             async_queue: p.async_queue,
             loaded: dom.scripts.ready.get() == 2,
             probed: false,
+            kid_tasks: 0,
             split,
             step: p.step,
             waiting: p.waiting,
@@ -1198,6 +1200,8 @@ struct Run<'a, E: Eng> {
     loaded: bool,
     /// `BARE_NET_TRACE` only: the probe of the trace gave true.
     probed: bool,
+    /// The tasks of `res.tasks` that child pages ran (`kids_round`): they do not end the idle period of this page (`Browser::quiet`).
+    kid_tasks: usize,
     /// Live, a document that a page navigation loaded (`Scripts::split`): its scripts stop at the end of a slice, or at a script that is
     /// not downloaded, and go on in a later turn. The page takes input between them.
     split: bool,
@@ -1581,6 +1585,7 @@ impl<E: Eng> Run<'_, E> {
         self.budget()?;
         let t = self.b.kids_turn(advance, wait);
         self.res.tasks += t.tasks;
+        self.kid_tasks += t.tasks;
         for line in t.diags {
             self.diag(line);
         }
@@ -1655,6 +1660,9 @@ impl<E: Eng> Run<'_, E> {
 
     /// The run ends: keep the downloads (live) and the place of a split document that has not loaded, and give the result.
     fn park(self) -> PageResult {
+        if self.res.tasks > self.kid_tasks || self.res.scripts_run > 0 {
+            self.b.quiet = Instant::now();
+        }
         let Run { dom, res, net, slice, split, loaded, disc, items, cache, refs, retained, cursor, async_queue, step, waiting, .. } = self;
         if slice.is_some() {
             *dom.scripts.net.borrow_mut() = Some(Box::new(net));

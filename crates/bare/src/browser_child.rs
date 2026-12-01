@@ -716,6 +716,28 @@ impl<E: Eng> Browser<E> {
     /// One turn for each child page, in slot order. The page calls it when it has no task of its own to run. `advance`: the virtual
     /// clock of the children moves to the clock of this page first. `wait`: a child that loads is waited for (this page has nothing else
     /// to do), else only when the page is not live.
+    /// The earliest idle collection that a child page in this thread waits for (`Browser::idle_due`).
+    pub(crate) fn kids_idle_due(&self) -> Option<std::time::Instant> {
+        self.dom.kids.kids.borrow().iter().flatten().filter_map(|c| match &c.state {
+            State::Run(b) => b.idle_due(),
+            _ => None,
+        }).min()
+    }
+
+    /// The idle collections of the child pages in this thread (`Browser::idle_collect`). A fault stays for the next turn of the child.
+    pub(crate) fn kids_idle_collect(&mut self) {
+        let n = self.dom.kids.kids.borrow().len();
+        for i in 0..n {
+            let Some(mut ch) = self.dom.kids.kids.borrow_mut().get_mut(i).and_then(|k| k.take()) else { continue };
+            if let State::Run(b) = &mut ch.state {
+                let _ = b.idle_collect();
+            }
+            if let Some(slot) = self.dom.kids.kids.borrow_mut().get_mut(i) {
+                *slot = Some(ch);
+            }
+        }
+    }
+
     pub(crate) fn kids_turn(&mut self, advance: bool, wait: bool) -> Turn {
         let mut t = Turn::default();
         let Some(cfg) = self.dom.kids.cfg() else { return t };
