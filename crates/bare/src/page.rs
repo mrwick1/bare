@@ -1031,7 +1031,7 @@ impl Page {
         let p = self.pointer;
         let to = self.hit(p.x, p.y);
         if let Some(r) = self.browser().map(|b| b.ui_pointer_settle(to, p)) {
-            self.after(r);
+            self.outcome(r);
         }
     }
 
@@ -1132,11 +1132,16 @@ impl Page {
         self.stale = true;
     }
 
+    /// The outcome of an input: the input ends the idle period of the page (`Browser::note_input`).
     pub(crate) fn after(&mut self, r: Result<UiOutcome, AnyFault>) -> bool {
-        // An input ends the idle period of the page (`Browser::idle_due`).
         if let Some(b) = self.browser() {
-            b.quiet = Instant::now();
+            b.note_input();
         }
+        self.outcome(r)
+    }
+
+    /// The outcome of a dispatch that the page made, not the user (a fake mouse move, `scroll` events): it keeps the idle period.
+    pub(crate) fn outcome(&mut self, r: Result<UiOutcome, AnyFault>) -> bool {
         let out = match r {
             Ok(o) => o,
             Err(e) => {
@@ -1392,7 +1397,10 @@ impl Page {
 
     /// Go back (`-1`) or forward (`1`) in the history: inside the document, or to the neighbor document of the session.
     pub(crate) fn history_go(&mut self, delta: i32) -> bool {
-        let r = self.browser().map(|b| b.history_go(delta));
+        let r = self.browser().map(|b| {
+            b.note_input();
+            b.history_go(delta)
+        });
         if let Some(Err(e)) = r {
             self.note(format!("history: {e:?}"));
             return false;
@@ -1406,7 +1414,7 @@ impl Page {
         if self.browser().is_some_and(|b| b.scroll_pending()) {
             let r = self.browser().map(|b| b.ui_scroll_events());
             if let Some(r) = r {
-                self.after(r);
+                self.outcome(r);
             }
         }
     }

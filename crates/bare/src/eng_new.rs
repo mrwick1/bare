@@ -447,8 +447,11 @@ impl Ops<New> for Realm {
     fn gc_due(&self) -> bool {
         self.raw_gc_due()
     }
-    fn evac_idle(&self) -> Option<(Option<std::time::Instant>, std::time::Duration)> {
+    fn evac_idle(&self) -> Option<(Option<std::time::Instant>, std::time::Duration, std::time::Duration)> {
         self.raw_evac_idle()
+    }
+    fn evac_open(&mut self) {
+        self.raw_evac_open()
     }
     fn api_err<'s>(&mut self, e: Fault<New>) -> bare_js_api::Error<'s> {
         error(self, e)

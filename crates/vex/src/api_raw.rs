@@ -84,8 +84,10 @@ impl Realm {
     /// Collect now. The host is between tasks: no script runs and no host call is on the stack. `extra` are values that the caller still holds.
     pub fn raw_collect(&mut self, extra: &[Value]) -> RawCollected {
         self.api.freed = Some(RawCollected::default());
-        // No frame holds a cell now, so the sparse blocks may move (`Realm::evacuate`), at real idle only (`Realm::evac_idle`).
-        self.heap.pinning = self.evac_min.is_some() && self.api.ran.is_none_or(|t| t.elapsed() >= self.evac_idle);
+        // No frame holds a cell now, so the sparse blocks may move (`Realm::evacuate`): only in the host's idle collection
+        // (`Realm::raw_evac_open`), and only when no script ran from the top for `Realm::evac_quiet`.
+        let open = std::mem::take(&mut self.api.evac_open);
+        self.heap.pinning = open && self.evac_min.is_some() && self.api.ran.is_none_or(|t| t.elapsed() >= self.evac_quiet);
         self.collect(&mut [], |m| {
             // The caller keeps copies of these values: they pin their blocks.
             m.src = crate::heap::PIN_EXTRA;
@@ -96,10 +98,17 @@ impl Realm {
         self.api.freed.take().expect("explicit collection")
     }
 
-    /// Evacuation is on: when script last ran from the top (`None`: never), and the idle time after which a host collection may move
-    /// cells (`Realm::evac_idle`). `None`: evacuation is off.
-    pub fn raw_evac_idle(&self) -> Option<(Option<std::time::Instant>, std::time::Duration)> {
-        self.evac_min.map(|_| (self.api.ran, self.evac_idle))
+    /// Evacuation is on: when script last ran from the top (`None`: never), the time with no script that a moving collection waits
+    /// for (`Realm::evac_quiet`), and the time with no input that the host's idle collection waits for (`Realm::evac_idle`).
+    /// `None`: evacuation is off.
+    pub fn raw_evac_idle(&self) -> Option<(Option<std::time::Instant>, std::time::Duration, std::time::Duration)> {
+        self.evac_min.map(|_| (self.api.ran, self.evac_quiet, self.evac_idle))
+    }
+
+    /// The next `raw_collect` is the host's idle collection: it may move cells (`Realm::evacuate`) when no script ran from the top for
+    /// `Realm::evac_quiet`. Other collections never move cells.
+    pub fn raw_evac_open(&mut self) {
+        self.api.evac_open = true;
     }
 
     pub fn raw_external_live(&self) -> usize {
