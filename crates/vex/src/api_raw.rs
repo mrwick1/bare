@@ -96,6 +96,12 @@ impl Realm {
         self.api.freed.take().expect("explicit collection")
     }
 
+    /// Evacuation is on: when script last ran from the top (`None`: never), and the idle time after which a host collection may move
+    /// cells (`Realm::evac_idle`). `None`: evacuation is off.
+    pub fn raw_evac_idle(&self) -> Option<(Option<std::time::Instant>, std::time::Duration)> {
+        self.evac_min.map(|_| (self.api.ran, self.evac_idle))
+    }
+
     pub fn raw_external_live(&self) -> usize {
         self.api.external_live
     }
