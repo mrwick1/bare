@@ -527,14 +527,24 @@ impl<'a> Cx<'a> {
         if let Some(l) = self.attr(n, "aria-label") {
             return Some(l.to_string());
         }
-        if !matches!(self.tag(n), "input" | "textarea" | "select") || self.input_type(n) == "hidden" {
+        if !self.labelable(n) {
             return None;
         }
         let labels = self.labels(n);
         (!labels.is_empty()).then(|| labels.iter().map(|&l| self.content(l, 1, Some(n))).collect::<Vec<_>>().join(" "))
     }
 
-    /// The `<label>` elements of a control: the ones with `for` = its id, and the one around it.
+    /// Can a `<label>` name this element (the labelable elements of HTML)?
+    fn labelable(&self, n: NodeId) -> bool {
+        match self.tag(n) {
+            "input" => self.input_type(n) != "hidden",
+            "button" | "meter" | "output" | "progress" | "select" | "textarea" => true,
+            _ => false,
+        }
+    }
+
+    /// The `<label>` elements of a control: the ones with `for` = its id, and the one around it when the control is the first labelable
+    /// element in it.
     fn labels(&self, n: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         if let Some(id) = self.attr(n, "id").filter(|id| !id.is_empty()) {
@@ -548,7 +558,15 @@ impl<'a> Cx<'a> {
         let mut up = self.doc.parent(n);
         while let Some(p) = up {
             if self.tag(p) == "label" {
-                if !out.contains(&p) && self.attr(p, "for").is_none_or(|f| Some(f) == self.attr(n, "id")) {
+                let mut first = None;
+                self.walk(p, &mut |c| {
+                    let hit = self.labelable(c);
+                    if hit {
+                        first = Some(c);
+                    }
+                    hit
+                });
+                if !out.contains(&p) && self.attr(p, "for").is_none_or(|f| Some(f) == self.attr(n, "id")) && first == Some(n) {
                     out.push(p);
                 }
                 break;
