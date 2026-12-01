@@ -13,8 +13,8 @@ fn route(_: &str, target: &str, _: &str, _: Option<&str>) -> (u16, &'static str,
             std::thread::sleep(Duration::from_secs(5));
             (200, "text/plain", b"late".to_vec())
         }
-        // The script starts the `fetch`, then stops the page on a gate (the default action of a checkbox).
-        _ => (200, "text/html", b"<!DOCTYPE html><title>t</title><input type=checkbox id=c><script>fetch('/slow'); document.getElementById('c').click()</script>".to_vec()),
+        // The script starts the `fetch`, then exceeds the observer target limit.
+        _ => (200, "text/html", b"<!DOCTYPE html><title>t</title><script>fetch('/slow'); var observer = new IntersectionObserver(function () {}); for (var i = 0; i < 20000; i++) observer.observe(document.createElement('div'));</script>".to_vec()),
     }
 }
 
