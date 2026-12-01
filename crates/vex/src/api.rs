@@ -105,8 +105,10 @@ pub(crate) struct ApiState {
     pub(crate) external_since: usize,
     pub(crate) freed: Option<crate::api_raw::RawCollected>,
     pub(crate) clock: Clock,
-    /// When script last ran from the top, while evacuation is on (`Realm::evac_idle`).
+    /// When script last ran from the top, while evacuation is on (`Realm::evac_quiet`).
     pub(crate) ran: Option<std::time::Instant>,
+    /// The host's idle collection asked to move cells (`Realm::raw_evac_open`). The next `raw_collect` takes it.
+    pub(crate) evac_open: bool,
     /// Owners, host-filled objects and lazy members (`api_host.rs`).
     pub(crate) hs: crate::api_host::HostState,
 }
@@ -139,6 +141,7 @@ impl Default for ApiState {
             freed: None,
             clock: Clock::System,
             ran: None,
+            evac_open: false,
             hs: Default::default(),
         }
     }
@@ -355,7 +358,7 @@ impl Realm {
 
     /// Is a native or a host call on the Rust stack? A call from there goes through `call_function`, which holds the collector.
     #[inline]
-    /// Note that script runs from the top: evacuation waits for idle (`Realm::evac_idle`).
+    /// Note that script runs from the top: evacuation waits for quiet (`Realm::evac_quiet`).
     fn a_ran(&mut self) {
         if self.evac_min.is_some() {
             self.api.ran = Some(std::time::Instant::now());

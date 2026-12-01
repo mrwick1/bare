@@ -398,9 +398,12 @@ pub struct Realm {
     /// Evacuation of sparse blocks (`Heap::evacuate`) in the collections that the host runs between tasks: the least net bytes that an
     /// evacuation must give back. `None`: off (the default; `BARE_EVAC=1` turns it on, `BARE_EVAC_MIN_KIB` sets the bytes).
     pub evac_min: Option<usize>,
-    /// Evacuation runs only at real idle: no script ran from the top for this long (input, navigation and tasks run script). The time
-    /// of the last run is `ApiState::ran`.
+    /// Evacuation runs only in the host's idle collection: the page took no input and no navigation for this long. The host reads it
+    /// (`Realm::raw_evac_idle`); timers, network and message tasks may run in that time.
     pub evac_idle: std::time::Duration,
+    /// The idle collection moves cells only when no script ran from the top for this long, so that it does not see the temporaries of
+    /// a task. The time of the last run is `ApiState::ran`.
+    pub evac_quiet: std::time::Duration,
     /// What the last evacuation found and did.
     pub last_evac: crate::heap::EvacStats,
     /// `RegExp`: `None` until the first use (`regexp_rt.rs`).
@@ -734,6 +737,7 @@ impl Realm {
                 std::env::var("BARE_EVAC_MIN_KIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(EVAC_MIN, |k| k << 10)
             }),
             evac_idle: std::time::Duration::from_secs(30),
+            evac_quiet: std::time::Duration::from_secs(2),
             last_evac: Default::default(),
             rx: None,
             coll: None,

@@ -209,6 +209,10 @@ impl Page {
         if !matches!(self.source, Source::Session(_)) {
             return Err("a page without a session cannot navigate".into());
         }
+        // A navigation ends the idle period (`Browser::note_input`); a new document starts its own.
+        if let Some(b) = self.browser() {
+            b.note_input();
+        }
         // Only the fragment differs: the same document goes on, as in Chrome.
         if let (Some(u), Some(b)) = (url, self.browser())
             && b.navigate_same_document(u).map_err(|e| format!("the page stopped: {e:?}"))?

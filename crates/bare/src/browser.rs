@@ -2010,8 +2010,8 @@ pub struct Browser<E: Eng = New> {
     pub(crate) observe_document: Option<u64>,
     pub it: E::Vm,
     pub(crate) dom: Rc<Dom<E>>,
-    /// When the page last ran a task of its own or took an input (`Browser::idle_due`).
-    pub(crate) quiet: std::time::Instant,
+    /// When the page last took an input or navigated, or was made (`Browser::idle_due`).
+    pub(crate) active: std::time::Instant,
     /// The start of the idle period whose idle collection ran (`Browser::idle_collect`).
     idle_done: Option<std::time::Instant>,
 }
@@ -2146,7 +2146,7 @@ impl<E: Eng> Browser<E> {
                 dom.reclaim.set_always(true);
             }
         }
-        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id(), quiet: std::time::Instant::now(), idle_done: None })
+        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id(), active: std::time::Instant::now(), idle_done: None })
     }
 
     /// The native document. Do not hold a mutable borrow across a call into the browser.
@@ -2248,34 +2248,46 @@ impl<E: Eng> Browser<E> {
         Ok(c)
     }
 
-    /// Evacuation is on: the start of the idle period (the later of the last task or input and the last script run of the engine),
-    /// and the idle time that a collection waits for before it may move cells (`Realm::evac_idle`, 30 s).
-    fn idle_from(&self) -> Option<(std::time::Instant, std::time::Duration)> {
-        let (ran, idle) = self.it.evac_idle()?;
-        Some((ran.map_or(self.quiet, |r| r.max(self.quiet)), idle))
+    /// The page took an input or navigated: a new idle period starts, in this page and in its children (`Browser::idle_due`).
+    pub fn note_input(&mut self) {
+        let now = std::time::Instant::now();
+        self.active = now;
+        self.dom.kids.note_input(now);
+    }
+
+    /// Evacuation is on: the start of the idle period (the last input or navigation of this page or of its top page), and when its
+    /// collection is due: no input for `Realm::evac_idle` (30 s) and no script for `Realm::evac_quiet` (2 s). Timer, network and
+    /// message tasks do not end the idle period.
+    fn idle_from(&self) -> Option<(std::time::Instant, std::time::Instant)> {
+        let (ran, quiet, idle) = self.it.evac_idle()?;
+        let from = self.dom.kids.input().map_or(self.active, |t| t.max(self.active));
+        Some((from, (from + idle).max(ran.map_or(from, |r| r + quiet))))
     }
 
     /// When the idle collection of this page or of a child page in its thread is due. `None`: evacuation is off, or each ran in
     /// its idle period.
     pub fn idle_due(&self) -> Option<std::time::Instant> {
-        let (from, idle) = self.idle_from()?;
-        let own = (self.idle_done != Some(from)).then(|| from + idle);
+        let (from, due) = self.idle_from()?;
+        let own = (self.idle_done != Some(from)).then_some(due);
         own.into_iter().chain(self.kids_idle_due()).min()
     }
 
-    /// Collect once in each idle period, so the sparse blocks move (`Realm::raw_collect`): no task, input or script ran in this page
-    /// for the idle time. The caller is between tasks. The child pages in this thread collect by the same rule. Gives whether this page collected.
+    /// Collect once in each idle period, and let that collection move the sparse blocks (`Realm::raw_evac_open`): no input or
+    /// navigation for the idle time, and no script for the quiet time. The caller is between tasks. The child pages in this thread
+    /// collect by the same rule. Gives whether this page collected.
     pub fn idle_collect(&mut self) -> R<E, bool> {
         static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_EVAC_LOG").is_some());
-        let Some((from, idle)) = self.idle_from() else { return Ok(false) };
+        let Some((from, due)) = self.idle_from() else { return Ok(false) };
         self.kids_idle_collect();
-        if self.idle_done == Some(from) || from.elapsed() < idle {
+        if self.idle_done == Some(from) || std::time::Instant::now() < due {
             return Ok(false);
         }
         self.idle_done = Some(from);
         if *LOG {
-            eprintln!("evacidle: idle_ms={}", from.elapsed().as_millis());
+            let ran = self.it.evac_idle().and_then(|(r, ..)| r).map_or(-1, |r| r.elapsed().as_millis() as i64);
+            eprintln!("evacidle: idle_ms={} quiet_ms={ran}", from.elapsed().as_millis());
         }
+        self.it.evac_open();
         self.collect(&[])?;
         Ok(true)
     }

@@ -95,7 +95,8 @@ use bare_url::Url;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
+use std::sync::{Arc, LazyLock, atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed}};
+use std::time::{Duration, Instant};
 
 /// The index of a child page in its parent.
 pub(crate) type FrameId = u32;
@@ -131,14 +132,20 @@ pub(crate) struct Cfg {
     top_site: Option<String>,
     /// The messages of the ports that are split across the pages of this top page (`browser_port_hub.rs`).
     hub: Arc<PortHub>,
+    /// The last input or navigation of the top page, for the idle collection of its children (`Kids::input`): 0 for none, else the
+    /// milliseconds after `EPOCH` plus 1.
+    input: Arc<AtomicU64>,
 }
+
+/// The start of the clock of `Cfg::input`.
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 impl Cfg {
     fn fork(&self) -> Self {
         Self {
             env: self.env.clone(), client: self.client.fork(), page: self.page.clone(),
             fetch: self.fetch, browser: self.browser, total: self.total.clone(),
-            depth: self.depth, top_site: self.top_site.clone(), hub: self.hub.clone(),
+            depth: self.depth, top_site: self.top_site.clone(), hub: self.hub.clone(), input: self.input.clone(),
         }
     }
 
@@ -322,6 +329,19 @@ impl<E: Eng> Kids<E> {
         self.cfg.borrow().is_some()
     }
 
+    /// The last input or navigation of the top page of this page and its children (`Kids::note_input`).
+    pub(crate) fn input(&self) -> Option<Instant> {
+        let v = self.cfg.borrow().as_ref()?.input.load(Relaxed);
+        (v > 0).then(|| *EPOCH + Duration::from_millis(v - 1))
+    }
+
+    /// The top page took an input or navigated at `at`: the idle period of its children starts again too (`Browser::idle_due`).
+    pub(crate) fn note_input(&self, at: Instant) {
+        if let Some(c) = self.cfg.borrow().as_ref() {
+            c.input.store(at.saturating_duration_since(*EPOCH).as_millis() as u64 + 1, Relaxed);
+        }
+    }
+
     fn cfg(&self) -> Option<Rc<Cfg>> {
         self.cfg.borrow().clone()
     }
@@ -472,7 +492,7 @@ impl<E: Eng> Kids<E> {
             return;
         }
         let env = self.env.borrow_mut().take().unwrap_or_default();
-        *self.cfg.borrow_mut() = Some(Rc::new(Cfg { env, client, page, fetch, browser: dom_lim, total: Arc::new(AtomicUsize::new(0)), depth: 0, top_site, hub: Arc::default() }));
+        *self.cfg.borrow_mut() = Some(Rc::new(Cfg { env, client, page, fetch, browser: dom_lim, total: Arc::new(AtomicUsize::new(0)), depth: 0, top_site, hub: Arc::default(), input: Arc::default() }));
     }
 
     pub(crate) fn set_env(&self, env: KidEnv) {

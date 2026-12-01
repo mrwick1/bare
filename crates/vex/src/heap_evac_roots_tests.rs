@@ -146,13 +146,17 @@ fn inline_caches_still_hit_after_a_move() {
 }
 
 #[test]
-fn a_host_collection_moves_cells_only_after_the_idle_time() {
+fn a_host_collection_moves_cells_only_when_idle_and_quiet() {
     let mut vm = vm_with("var list = []; for (var i = 0; i < NN; i++) { list.push({ n: i }); junk(i); }");
     vm.realm.evac_min = Some(0);
     run(&mut vm, "var n = list.length;");
+    vm.realm.raw_evac_open();
     vm.realm.raw_collect(&[]);
     assert_eq!(vm.realm.last_evac.moved_cells, 0, "script ran right before: no move");
-    vm.realm.evac_idle = std::time::Duration::ZERO;
+    vm.realm.evac_quiet = std::time::Duration::ZERO;
+    vm.realm.raw_collect(&[]);
+    assert_eq!(vm.realm.last_evac.moved_cells, 0, "not the idle collection: no move");
+    vm.realm.raw_evac_open();
     vm.realm.raw_collect(&[]);
     assert!(vm.realm.last_evac.moved_cells > 0, "{:?}", vm.realm.last_evac);
     run(&mut vm, "var bad = 0; for (var i = 0; i < NN; i++) if (list[i].n !== i) bad++;");
