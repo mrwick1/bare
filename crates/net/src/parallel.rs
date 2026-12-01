@@ -229,6 +229,11 @@ impl Client {
 
     /// Run `job` on a worker thread, with a client that shares the pool of this one. Jobs start in the order given.
     pub fn spawn<R: Send + 'static>(&self, job: impl FnOnce(&mut Client) -> R + Send + 'static) -> Task<R> {
+        self.spawn_at(None, job)
+    }
+
+    /// Preserve the initiation time of a request that waited in a caller's queue before it could be dispatched.
+    pub fn spawn_at<R: Send + 'static>(&self, initiated: Option<Instant>, job: impl FnOnce(&mut Client) -> R + Send + 'static) -> Task<R> {
         let task = Arc::new((Mutex::new(Slot::Waiting), Condvar::new()));
         let finish = Finish(task.clone());
         let due = crate::vclock::start(Arc::downgrade(&(task.clone() as Arc<dyn crate::vclock::Ended>)));
@@ -236,9 +241,13 @@ impl Client {
         // spawned it, or a new profile would send the cookies of an old one.
         let (jar, site) = (self.jar.clone(), self.site.clone());
         let (require_corp, worker_entry) = (self.require_corp.clone(), self.worker_entry.clone());
+        let completions = self.completions.clone();
+        let queued_at = completions.as_ref().map(|_| self.queued_at.or(initiated).unwrap_or_else(Instant::now));
         let observe_ids = bare_observe::process::context();
         let job: Job = Box::new(move |client| {
             let _context = bare_observe::process::enter(observe_ids);
+            client.completions = completions;
+            client.queued_at = queued_at;
             client.jar = jar;
             client.site = site;
             client.require_corp = require_corp;

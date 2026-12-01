@@ -788,7 +788,7 @@ impl<E: Eng> Dom<E> {
             return Ok(true);
         }
         // A driver that wants tabs (`agent.rs`) gets the URL; the page stays.
-        if blank && self.resolve_http(&h).is_some_and(|u| crate::agent::tab(&u)) {
+        if blank && self.resolve_http(&h).is_some_and(|u| crate::agent::tab(&u, None)) {
             return Ok(true);
         }
         self.navigate_href(it, &h)?;

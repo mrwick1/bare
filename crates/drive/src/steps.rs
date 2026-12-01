@@ -64,6 +64,13 @@ pub enum Check {
     Notification(NoteCheck),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventCheck {
+    Download(u64),
+    Tab { ready: bool, url: Text },
+    Request { url: Text, method: bare_net::http::Method, status: u16 },
+}
+
 /// `expect notification`: the filters of a live notification, or with `new` any event of the log that no agent read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NoteCheck {
@@ -103,6 +110,7 @@ pub enum Action {
     Press(Option<Locator>, String),
     Scroll(Option<Locator>, f64),
     Expect(Check),
+    ExpectEvent { check: EventCheck, since_test: bool },
     Shot(String),
     Timeout(u64),
     CookieSet { name: String, value: String, domain: Option<String>, path: Option<String> },
@@ -312,7 +320,10 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
                 _ => return Err("scroll LOC|page DY".into()),
             }
         }
-        "expect" | "wait" => Action::Expect(check(rest, vars)?),
+        "expect" | "wait" => match rest.first() {
+            Some(Word::Bare(k)) if matches!(k.as_str(), "download" | "tab" | "request") => event_check(rest, vars)?,
+            _ => Action::Expect(check(rest, vars)?),
+        },
         "cookie" => match rest {
             [Word::Bare(set), name, value, opts @ ..] if set == "set" => {
                 let (mut domain, mut path) = (None, None);
@@ -382,6 +393,38 @@ fn plain(w: &Word, vars: &HashMap<String, String>) -> Result<String, String> {
         Word::Bare(s) | Word::Quoted(s) => expand(s, vars),
         Word::Pair(k, ..) => Err(format!("quote a text that holds = or ~: {k}")),
     }
+}
+
+fn event_check(w: &[Word], vars: &HashMap<String, String>) -> Result<Action, String> {
+    let (w, since_test) = match w.split_last() {
+        Some((Word::Pair(k, false, v), rest)) if k == "since" && v == "test" => (rest, true),
+        _ => (w, false),
+    };
+    let check = match w {
+        [Word::Bare(kind), Word::Pair(b, false, bytes)] if kind == "download" && b == "bytes" => {
+            EventCheck::Download(expand(bytes, vars)?.parse().map_err(|_| "expect download bytes=N")?)
+        }
+        [Word::Bare(kind), Word::Bare(state), Word::Pair(u, op, url)]
+            if kind == "tab" && matches!(state.as_str(), "requested" | "ready") && u == "url" =>
+        {
+            EventCheck::Tab { ready: state == "ready", url: text_of(*op, expand(url, vars)?) }
+        }
+        [Word::Bare(kind), Word::Pair(u, op, url), Word::Pair(m, false, method), Word::Pair(s, false, status)]
+            if kind == "request" && u == "url" && m == "method" && s == "status" =>
+        {
+            use bare_net::http::Method::*;
+            let method = match expand(method, vars)?.as_str() {
+                "GET" => Get, "POST" => Post, "PUT" => Put, "PATCH" => Patch,
+                "DELETE" => Delete, "HEAD" => Head, "OPTIONS" => Options,
+                _ => return Err("expect request: unknown HTTP method".into()),
+            };
+            let status = expand(status, vars)?.parse().ok().filter(|n| (100..=599).contains(n))
+                .ok_or("expect request: status must be 100–599")?;
+            EventCheck::Request { url: text_of(*op, expand(url, vars)?), method, status }
+        }
+        _ => return Err("expect download bytes=N | expect tab requested|ready url=URL | expect request url=URL method=METHOD status=N [since=test]".into()),
+    };
+    Ok(Action::ExpectEvent { check, since_test })
 }
 
 fn check(w: &[Word], vars: &HashMap<String, String>) -> Result<Check, String> {

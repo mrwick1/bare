@@ -58,6 +58,7 @@ struct ActionOutcome {
     action_status: &'static str,
     page_status: &'static str,
     verification: &'static str,
+    changes: Option<snap::Changes>,
 }
 
 /// The tools that one worker thread runs for one live session, and also the one-shot calls (`run_steps`, `run_suite`, `sessions`), each on
@@ -288,6 +289,9 @@ impl Shared {
                 let status = &mut result["structuredContent"];
                 status["action_status"] = json!(if job.started { "unknown" } else { "not_started" });
                 status["page_status"] = json!("unknown");
+                if job.started {
+                    status["next_action"] = json!("inspect_page");
+                }
                 status["verification"] = json!(if job.params.pointer("/arguments/expect").is_none() { "not_requested" } else if job.started { "unknown" } else { "not_run" });
                 let text = status.to_string();
                 result["content"].as_array_mut().expect("tool content").push(json!({"type": "text", "text": text}));
@@ -451,6 +455,7 @@ impl Shared {
 /// The thread of one live session: it runs the calls of its queue in order, and the page between calls. It ends when its session is gone
 /// (`close`, or a failed open) or when the queue closes. A tab starts with `tab`: it opens its page first and reports to its opener.
 fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<SyncSender<Job>>, url: Arc<Mutex<String>>, busy: Arc<AtomicUsize>, tab: Option<Tab>) {
+    bare_drive::run::enable_popup_callbacks();
     let mut server = Server { shared: shared.clone(), live: HashMap::new(), queue };
     if let Some(t) = tab {
         server.begin_tab(&name, t);
@@ -492,6 +497,7 @@ struct Tab {
     vars: HashMap<String, String>,
     state: Option<StorageState>,
     url: String,
+    opener: Option<bare_drive::run::PopupOpener>,
     done: mpsc::Sender<Result<(), String>>,
 }
 
@@ -576,7 +582,7 @@ impl Server {
             "ensure_session" => self.ensure_session(&args),
             "close" => self.close(&args).map_err(Failure::from),
             "snapshot" => self.snapshot(&args).map_err(Failure::from),
-            "find" => self.find(&args).map_err(Failure::from),
+            "find" => self.find(&args),
             "read" => self.read(&args).map_err(Failure::from),
             "links" => self.links(&args).map_err(Failure::from),
             "downloads" => self.downloads(&args).map_err(Failure::from),
@@ -844,6 +850,9 @@ impl Server {
     }
 
     fn run_live_steps(&mut self, args: &Value, mut list: Vec<steps::Step>, lines: usize) -> Result<(String, bool, Option<Failure>), Failure> {
+        if list.iter().any(|s| matches!(s.action, steps::Action::ExpectEvent { .. })) {
+            return Err(Failure::args("event assertions require run_steps, run_suite, or a bare-drive step file"));
+        }
         let live = self.live_mut(args)?;
         // A `timeout` line lasts only for this call: the next call starts from the default of the session, or from `timeout_ms`.
         let limit = args.get("timeout_ms").and_then(Value::as_u64).map_or(live.opt.timeout, Duration::from_millis);
@@ -913,7 +922,7 @@ impl Server {
     }
 
     fn snapshot(&mut self, args: &Value) -> Result<String, String> {
-        let out = self.snapshot_diff(args, false)?;
+        let (out, _) = self.snapshot_diff(args, false, false)?;
         self.with_late(args, out)
     }
 
@@ -942,7 +951,7 @@ impl Server {
                     let answer = if accepted { "accepted" } else { "dismissed" };
                     out.push_str(&format!("\ndialog: {kind} {message:?} -> {answer}{}", text.map(|t| format!(" {t:?}")).unwrap_or_default()));
                 }
-                Event::Tab(url) => match self.open_tab(&session_name(args), &url) {
+                Event::Tab(url, opener) => match self.open_tab(&session_name(args), &url, opener) {
                     Ok(name) => out.push_str(&format!("\nopened tab: {name} {}", bare_drive::run::safe_url(&url))),
                     Err(e) => out.push_str(&format!("\ntab not opened: {e}")),
                 },
@@ -971,7 +980,7 @@ impl Server {
     }
 
     /// With `diff`: only what changed since the last snapshot, and its parents.
-    fn snapshot_diff(&mut self, args: &Value, diff: bool) -> Result<String, String> {
+    fn snapshot_diff(&mut self, args: &Value, diff: bool, summarize: bool) -> Result<(String, Option<snap::Changes>), String> {
         if cancelled() { return Err("cancelled".into()); }
         // A `mode` in the call wins; else BARE_MCP_SNAPSHOT_MODE (read once) sets the default for the run.
         static DEFAULT_MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -986,11 +995,17 @@ impl Server {
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let max = Self::max(args, 12_000);
         let live = self.live_mut(args)?;
-        let out = live.session.with_refs(move |p, refs| snap::snapshot(p, refs, mode, root, offset, max, diff))??;
-        Ok(live.red.clean(&out))
+        let (out, changes) = live.session.with_refs(move |p, refs| {
+            if summarize {
+                snap::snapshot_with_changes(p, refs, mode, root, offset, max, diff)
+            } else {
+                snap::snapshot(p, refs, mode, root, offset, max, diff).map(|out| (out, None))
+            }
+        })??;
+        Ok((live.red.clean(&out), changes))
     }
 
-    fn find(&mut self, args: &Value) -> Result<String, String> {
+    fn find(&mut self, args: &Value) -> Result<String, Failure> {
         let get = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
         let exact = args.get("exact").and_then(Value::as_bool) == Some(true);
         let t = |v: String| if exact { Text::Is(v) } else { Text::Has(v) };
@@ -1008,16 +1023,28 @@ impl Server {
             return Err("give one of role (with name), label, text, placeholder or css".into());
         };
         // With another locator, css is the part of the page to look in.
-        let scope = get("css").filter(|_| !matches!(loc, Locator::Css(_)));
+        let css_scope = get("css").filter(|_| !matches!(loc, Locator::Css(_)));
+        let scope = args.get("scope").map(|v| {
+            let invalid = || Failure::args("scope must contain either ref or role (row, form, dialog or region) and exact name");
+            let fields = v.as_object().ok_or_else(invalid)?;
+            if fields.len() == 1 && let Some(r) = v["ref"].as_str().and_then(|r| r.strip_prefix('e')).filter(|r| r.bytes().all(|b| b.is_ascii_digit())).and_then(|r| r.parse().ok()) {
+                return Ok(snap::FindScope::Ref(r));
+            }
+            if fields.len() == 2 && let (Some(role), Some(name)) = (v["role"].as_str(), v["name"].as_str())
+                && matches!(role, "row" | "form" | "dialog" | "region") {
+                return Ok(snap::FindScope::Semantic { role: role.to_string(), name: name.to_string() });
+            }
+            Err(invalid())
+        }).transpose()?;
         let max = Self::max(args, 6_000);
         let query = args.get("query").map(|v| v.as_str().filter(|q| q.len() <= 512 && q.chars().any(char::is_alphanumeric)).ok_or("query must contain letters or numbers and be at most 512 bytes")).transpose()?;
         let rank = query.map(|q| ranking::weights().map(|w| (q.to_owned(), w))).transpose()?;
         let live = self.live_mut(args)?;
         live.ranked.clear();
-        let (out, ranked) = live.session.with_refs(move |p, refs| snap::find(p, refs, &loc, scope.as_deref(), max, rank.as_ref().map(|(q, w)| (q.as_str(), *w))))??;
+        let (out, ranked) = live.session.with_refs(move |p, refs| snap::find(p, refs, &loc, css_scope.as_deref(), scope.as_ref(), max, rank.as_ref().map(|(q, w)| (q.as_str(), *w))))??;
         live.ranked.extend(ranked);
         let out = live.red.clean(&out);
-        self.with_late(args, out)
+        Ok(self.with_late(args, out)?)
     }
 
     fn read(&mut self, args: &Value) -> Result<String, String> {
@@ -1170,7 +1197,7 @@ impl Server {
 
     /// One action on an element or the page, as a step line; gives a short receipt and, unless `snapshot` is false, the new snapshot.
     fn act(&mut self, args: &Value) -> Value {
-        let mut outcome = ActionOutcome { action_status: "not_started", page_status: "unknown", verification: if args.get("expect").is_some() { "not_run" } else { "not_requested" } };
+        let mut outcome = ActionOutcome { action_status: "not_started", page_status: "unknown", verification: if args.get("expect").is_some() { "not_run" } else { "not_requested" }, changes: None };
         let result = known_args("act", args).map_err(Failure::args).and_then(|_| {
             if !self.live.contains_key(&session_name(args)) {
                 return Err(Failure::no_session(&session_name(args)));
@@ -1209,10 +1236,27 @@ impl Server {
         let error = result.is_err();
         let red = self.live_mut(args).map(|live| live.red.clone()).unwrap_or_default();
         let mut status = json!({"action_status": outcome.action_status, "page_status": outcome.page_status, "verification": outcome.verification});
+        if let Some(changes) = outcome.changes {
+            let refs = |ids: Vec<u32>| ids.into_iter().map(|r| format!("e{r}")).collect::<Vec<_>>();
+            status["page_changes"] = json!({
+                "document": format!("d{}", changes.doc), "revision": changes.revision, "reset": changes.reset,
+                "added_refs": refs(changes.added_refs), "changed_refs": refs(changes.changed_refs), "removed_refs": refs(changes.removed_refs),
+                "element_changes": changes.element_changes, "removed_count": changes.removed_count, "text_changes": changes.text_changes
+            });
+        }
+        if matches!(outcome.verification, "failed" | "unknown") {
+            status["next_action"] = json!("inspect_page");
+        } else if outcome.action_status == "completed" && (outcome.page_status != "ready"
+            || (status.get("page_changes").is_none() && args.get("snapshot").and_then(Value::as_bool) != Some(false))) {
+            status["next_action"] = json!("refresh_observation");
+        }
         let text = match result {
             Ok(text) => text,
             Err(f) => {
                 status["failure"] = recovery::structured(&f, &red)["failure"].clone();
+                if outcome.action_status == "unknown" {
+                    status["next_action"] = status["failure"]["next_action"].clone();
+                }
                 f.text
             }
         };
@@ -1322,7 +1366,13 @@ impl Server {
         }
         let snap = if ok && args.get("snapshot").and_then(Value::as_bool) != Some(false) {
             // The action ran: a page with no layout yet (a style sheet still on its way) does not make it a failure, or the agent acts twice.
-            Some(self.snapshot_diff(args, args.get("diff").and_then(Value::as_bool) != Some(false)).unwrap_or_else(|e| format!("no snapshot: {e}: take one later")))
+            Some(match self.snapshot_diff(args, args.get("diff").and_then(Value::as_bool) != Some(false), true) {
+                Ok((text, changes)) => {
+                    outcome.changes = changes;
+                    text
+                }
+                Err(e) => format!("no snapshot: {e}: take one later"),
+            })
         } else {
             // No snapshot waits for the page, so let a started navigation finish before the URL check (#382). One tick starts a
             // navigation that the action queued (a link), or a request (a form that a script sends). Without either, a busy page (a
@@ -1435,14 +1485,14 @@ impl Server {
     /// A new live session `BASE~N` for a tab that the page of session `from` opened: the same size, secrets and variables, and a copy of
     /// its cookies and storage. The load starts at once, on the thread of the new session, and this call waits for its first result.
     /// Gives the name.
-    fn open_tab(&mut self, from: &str, url: &str) -> Result<String, String> {
+    fn open_tab(&mut self, from: &str, url: &str, opener: Option<bare_drive::run::PopupOpener>) -> Result<String, String> {
         let base = from.split('~').next().unwrap_or(from);
         let l = self.live.get_mut(from).ok_or("the opener is gone")?;
         let (size, timeout, window, red, vars, state) = (l.opt.size, l.opt.timeout, l.opt.window, l.red.clone(), l.vars.clone(), l.session.export_state());
         let (mut opt, _, _) = self.options(&json!({"width": size.0, "height": size.1, "timeout_ms": timeout.as_millis() as u64, "window": window}))?;
         opt.progress = false;
         let (done, wait) = mpsc::channel();
-        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, url: url.to_string(), done })?;
+        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, url: url.to_string(), opener, done })?;
         loop {
             if cancelled() {
                 return Err("cancelled".into());
@@ -1458,8 +1508,11 @@ impl Server {
 
     /// The first load of a tab, on its own thread. Reports the result to the opener. A failed load leaves no session.
     fn begin_tab(&mut self, name: &str, t: Tab) {
-        let Tab { opt, red, vars, state, url, done } = t;
+        let Tab { opt, red, vars, state, url, opener, done } = t;
         let mut session = Session::new(&opt);
+        if let Some(opener) = opener {
+            session.set_popup_opener(opener);
+        }
         if let Some(st) = state {
             session.preload(st);
         }
@@ -1880,6 +1933,15 @@ fn tools() -> Value {
                 "action_status": {"type": "string", "enum": ["not_started", "completed", "unknown"], "description": "Completed means the operation succeeded, not that its business result is verified. Unknown may have dispatched input: inspect before retrying."},
                 "page_status": {"type": "string", "enum": ["ready", "pending", "unknown"], "description": "Ready means a layout exists and document loading ended; application data may still be pending."},
                 "verification": {"type": "string", "enum": ["not_requested", "passed", "failed", "not_run", "unknown"]},
+                "next_action": {"type": "string", "description": "A recovery step for an uncertain outcome."},
+                "page_changes": {"type": "object", "properties": {
+                    "document": {"type": "string"}, "revision": {"type": "integer"},
+                    "reset": {"enum": [null, "no_baseline", "document_changed", "mode_changed"]},
+                    "added_refs": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+                    "changed_refs": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+                    "removed_refs": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+                    "element_changes": {"type": "integer"}, "removed_count": {"type": "integer"}, "text_changes": {"type": "integer"}
+                }, "description": "Counts and refs from the full-page observation used for the receipt."},
                 "failure": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "next_action": {"type": "string"}, "input_dispatched": {"type": "string", "enum": ["no", "unknown"]}}, "required": ["code", "message", "next_action", "input_dispatched"]}
             }, "required": ["action_status", "page_status", "verification"]},
             "description": "Act on the live page like a user and get a short receipt (ok, or the failure with a hint, up to 3 script error lines for uncaught errors, new console errors and failed requests, navigation, dialogs and the answer given, tabs the page opened: \"opened tab: main~2 URL\" is a new session that you read with session=main~2 and end with close), then what changed on the page (only the lines marked *, with the lines that hold them; the whole outline after a navigation or with diff false). Ops: click, fill (clears the field, then inserts text as one edit with no key events, like Playwright fill: one render on a heavy React form; use it for plain fields; last_key true types the last character as a key, for autocomplete), type (clears the field, then types text one key at a time; \\n is Enter; for fields that need keys: autocomplete, masks; each key runs the page handlers, so on a heavy form a long text costs one render per character: use fill for long text), press (key: Enter, Escape, Tab, Control+a; with ref it acts on that element, and Enter in a form field submits the form), scroll (dy pixels, over ref or the page), goto (url), reload, back, forward (the history), wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = the option label or value; options = several for a multiple select; fires input and change), check and uncheck (a checkbox, a radio, or an ARIA role=switch, checkbox or radio with aria-checked; clicks only when the state differs), hover (pointer over the element: :hover and mouseenter), dblclick, upload (files = local paths for an <input type=file>, at most 100 MiB each; a hidden input needs loc css=\"input[type=file]\"). The action waits for the element up to the timeout_ms that open set (act takes no timeout_ms).",
@@ -1887,8 +1949,11 @@ fn tools() -> Value {
         },
         {
             "name": "find",
-            "description": "Elements that match, as snapshot lines with refs, without a full snapshot. Give role (with name), label, text, placeholder or css. Text matches a part, in any case, unless exact. css with one of the others: only the matches inside it.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "role": {"type": "string"}, "name": {"type": "string"}, "label": {"type": "string"}, "text": {"type": "string"}, "placeholder": {"type": "string"}, "css": {"type": "string"}, "exact": {"type": "boolean"}, "query": {"type": "string", "description": "Rank up to five visible locator matches using this task phrase."}, "max_chars": {"type": "integer"}}},
+            "description": "Elements that match, as snapshot lines with refs, without a full snapshot. Give role (with name), label, text, placeholder or css. Text matches a part, in any case, unless exact. css with one of the others: only the matches inside it. Scope further restricts the search to a container before ranking.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "role": {"type": "string"}, "name": {"type": "string"}, "label": {"type": "string"}, "text": {"type": "string"}, "placeholder": {"type": "string"}, "css": {"type": "string"}, "exact": {"type": "boolean"}, "scope": {"description": "A live ref or an exact accessible role and name. If several containers match, failure.scope_refs gives up to five choices to inspect.", "oneOf": [
+                {"type": "object", "properties": {"ref": {"type": "string", "pattern": "^e[0-9]+$"}}, "required": ["ref"], "additionalProperties": false},
+                {"type": "object", "properties": {"role": {"enum": ["row", "form", "dialog", "region"]}, "name": {"type": "string"}}, "required": ["role", "name"], "additionalProperties": false}
+            ]}, "query": {"type": "string", "description": "Rank up to five visible locator matches using this task phrase."}, "max_chars": {"type": "integer"}}},
         },
         {
             "name": "read",

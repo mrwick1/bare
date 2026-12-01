@@ -96,6 +96,10 @@ pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, key: &str) -> R<E, ()> 
         "screenX" | "screenY" => data(it, g, E::num(0.0)),
         "crossOriginIsolated" => getter(d, it, g, &[key], |d, s, _, _| Ok(s.boolean(d.agent_cluster.get().is_some())), false),
         "closed" => data(it, g, E::bool_raw(false)),
+        "opener" if d.popup.attached() => {
+            let opener = crate::browser_remote_window::make(d, it, crate::browser_remote_window::Side::Opener, None, None)?;
+            data(it, g, E::obj_raw(opener))
+        }
         "opener" | "frameElement" => data(it, g, E::null()),
         "postMessage" => d.def_method_s(it, g, "postMessage", 1, post_message).map(|_| ()),
         // `close`: a page that no script opened stays open (Chrome ignores the call). Teams binds it while it builds its window wrapper.
@@ -185,7 +189,23 @@ fn open<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) ->
     let u = text_arg(d, s, a, 0)?;
     // An empty URL is `about:blank`, not the URL of this page.
     if let Some(url) = d.resolve_http(&u).filter(|_| !u.is_empty()) {
-        crate::agent::tab(&url);
+        let opener = if crate::agent::popup_callbacks() {
+            let features = text_arg(d, s, a, 2)?;
+            // Only the default and _blank targets take the pilot route. Named windows have their own reuse rules.
+            let target = text_arg(d, s, a, 1)?;
+            // Treat any noopener or noreferrer token as disqualifying, including in a
+            // malformed feature list. The pilot never opts a tab back into an opener.
+            let disallowed = features.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == '=')
+                .any(|word| word.eq_ignore_ascii_case("noopener") || word.eq_ignore_ascii_case("noreferrer"));
+            if !disallowed && (target.is_empty() || target.eq_ignore_ascii_case("_blank")) {
+                crate::browser_popup::Popup::request(d, &url)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        crate::agent::tab(&url, opener);
     }
     Ok(s.null())
 }

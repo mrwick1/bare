@@ -293,7 +293,7 @@ fn base_url<E: Eng>(d: &Dom<E>) -> String {
 fn start_load(cfg: &Cfg, url: String, from: String) -> Fetched {
     let lim = cfg.env.session.clone();
     let deadline = deadline_after(lim.max_time);
-    let grab = cfg.env.downloads.clone().map(|dl| Grab { dl, force: false, name: None, id: None, only: false });
+    let grab = cfg.env.downloads.clone().map(|dl| Grab { initiated: std::time::Instant::now(), dl, force: false, name: None, id: None, only: false });
     let mut c = cfg.client.fork();
     c.set_site(cfg.top_site.clone());
     c.spawn(move |c| load_document(c, &url, Some(&from), None, &lim, deadline, grab.as_ref(), false, None, true))
@@ -719,6 +719,7 @@ impl<E: Eng> Browser<E> {
     pub(crate) fn kids_turn(&mut self, advance: bool, wait: bool) -> Turn {
         let mut t = Turn::default();
         let Some(cfg) = self.dom.kids.cfg() else { return t };
+        self.dom.popup.deliver(&self.dom, &mut self.it, &mut t);
         let block = wait || !self.live();
         // The service workers of this page first: its jobs, its inbox, and the workers that it starts (they get a slot).
         if self.dom.kids.sw_on.get() {

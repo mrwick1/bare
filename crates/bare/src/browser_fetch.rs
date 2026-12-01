@@ -743,7 +743,7 @@ impl<E: Eng> Dom<E> {
             }
             if p.started.is_none() {
                 let (wire, done) = (p.wire(), st.done.clone());
-                p.started = Some(client.spawn(move |client| {
+                p.started = Some(client.spawn_at(wire.queued, move |client| {
                     if done.load(Ordering::Relaxed) >= lim.max_retained {
                         return None;
                     }

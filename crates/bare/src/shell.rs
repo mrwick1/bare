@@ -236,7 +236,7 @@ impl Shell {
     fn tabs(&mut self) -> bool {
         let mut opened = false;
         for e in crate::agent::take() {
-            if let crate::agent::Event::Tab(url) = e {
+            if let crate::agent::Event::Tab(url, _) = e {
                 match self.open(&url, true) {
                     Ok(()) => opened = true,
                     Err(e) => self.pages[self.cur].page.errors.push(format!("tab {url}: {e}")),

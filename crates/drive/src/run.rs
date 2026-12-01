@@ -15,9 +15,9 @@
 //! dots, so it does not count).
 
 use crate::locate::{self, Locator};
-use crate::steps::{Action, Check, CookieState, State, Step};
+use crate::steps::{Action, Check, CookieState, EventCheck, State, Step};
 use bare::control::{Handle, Log, Refusal, Remote, Ticks};
-pub use bare::agent::Event;
+pub use bare::agent::{Event, PopupOpener, enable_popup_callbacks};
 pub use bare::page::StorageState;
 use bare::page::Page;
 use bare::profile::Profile;
@@ -280,9 +280,96 @@ pub struct CookieOut {
     pub session: bool,
 }
 
+struct EventState {
+    test: Instant,
+    action: Instant,
+    requests: Option<bare_net::http::Completions>,
+    tabs: Option<std::collections::VecDeque<Tab>>,
+}
+
+struct Tab {
+    requested: Instant,
+    url: String,
+    load: TabLoad,
+}
+
+enum TabLoad {
+    Requested,
+    Loading(Box<Page>),
+    Ready,
+    Failed,
+}
+
+impl EventState {
+    fn record_tabs(&mut self, requested: Instant, events: Vec<Event>) {
+        let Some(tabs) = &mut self.tabs else { return };
+        for event in events {
+            if let Event::Tab(url, _) = event {
+                if tabs.len() == 32 { tabs.pop_front(); }
+                tabs.push_back(Tab { requested, url, load: TabLoad::Requested });
+            }
+        }
+    }
+
+    fn check(&mut self, check: &EventCheck, since_test: bool, host: &mut Host, net: &bare_net::http::Client, downloads: Option<&bare::Downloads>, size: (u32, u32)) -> Try {
+        let since = if since_test { self.test } else { self.action };
+        let (matched, why) = match check {
+            EventCheck::Download(bytes) => {
+                let Some(downloads) = downloads else { return Try::Stop(fail("expect", "download assertions require a download directory (--out DIR)")); };
+                (downloads.list().iter().any(|d| {
+                    d.initiated >= since && d.state == bare::DownloadState::Done && d.bytes == *bytes
+                        && std::fs::metadata(&d.path).is_ok_and(|m| m.is_file() && m.len() == *bytes)
+                }), "no completed download with the expected file size")
+            }
+            EventCheck::Request { url, method, status } => {
+                let matched = self.requests.as_ref().is_some_and(|requests| requests.lock().unwrap().iter().any(|r| {
+                    r.initiated >= since && r.method == *method && r.status == *status && url.matches(&r.url)
+                }));
+                (matched, "no completed HTTP response with the expected URL, method and status")
+            }
+            EventCheck::Tab { ready, url } => {
+                let Some(tabs) = &mut self.tabs else { return Try::Stop(fail("expect", "tab assertions require headless mode")); };
+                let candidates = tabs.iter_mut().filter(|tab| tab.requested >= since && url.matches(&tab.url));
+                let mut matched = false;
+                for tab in candidates {
+                    if !ready || matches!(tab.load, TabLoad::Ready) {
+                        matched = true;
+                        break;
+                    }
+                    if matches!(tab.load, TabLoad::Requested) {
+                        let state = host.run(|p| p.storage().map(|s| s.export())).ok().flatten();
+                        // Tab requests become independent pages. The request itself is still recorded if this load fails.
+                        let mut client = net.fork();
+                        // Keep the tab's requests separate from the opener's completion assertions.
+                        client.stop_tracking_completions();
+                        tab.load = Page::open_in_with(&tab.url, size, &client, state.as_ref(), None, None).map(|mut p| {
+                            p.quiet = true;
+                            TabLoad::Loading(Box::new(p))
+                        }).unwrap_or(TabLoad::Failed);
+                    }
+                    if let TabLoad::Loading(page) = &mut tab.load {
+                        page.tick();
+                        if page.load_error().is_some() || page.http_status() >= 400 || page.stopped().is_some() {
+                            tab.load = TabLoad::Failed;
+                        } else if page.idle().is_ok() {
+                            tab.load = TabLoad::Ready;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                (matched, if *ready { "no matching tab reached readiness" } else { "no matching tab request" })
+            }
+        };
+        if matched { Try::Done(Some("event matched".into())) } else { Try::Again(fail("expect", why)) }
+    }
+}
+
 /// The state of a run between its steps: the page, the network client, what the locators found, and the report so far. `run` drives
 /// one for a step file; a caller that gets its steps one at a time (the MCP server) keeps one and calls `step` for each.
 pub struct Session {
+    events: Option<EventState>,
+    bundle: Option<serde_json::Value>,
     observe_id: Option<u64>,
     observe_step: u64,
     host: Host,
@@ -296,6 +383,8 @@ pub struct Session {
     start: Instant,
     // A session for the next `open` that has no state file (see `preload`).
     preload: Option<StorageState>,
+    /// The opener of the next popup document, consumed by the first open.
+    popup_opener: Option<PopupOpener>,
     // The profile that each `open` starts from and saves to (`Session::use_profile`).
     profile: Option<Profile>,
     /// The last console entries and network records, kept after `drain` (the `console`, `network` and `diagnose` tools read it).
@@ -320,7 +409,50 @@ impl Session {
         bare_net::trace::enable();
         let _ = bare_net::trace::take();
         let rep = Report { ok: true, steps: Vec::new(), failure: None, logs: Vec::new(), net: Vec::new(), ms: 0.0, window: opt.window, ticks: Ticks::default(), cookies: Vec::new() };
-        Session { observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
+        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
+    }
+
+    pub fn set_popup_opener(&mut self, opener: PopupOpener) {
+        self.popup_opener = Some(opener);
+    }
+
+    /// Enable the feeds requested by a step file before its first step. A suite starts a fresh session for each test.
+    pub fn track_step_events(&mut self, steps: &[Step], opt: &Options) {
+        let mut enabled = false;
+        let (mut requests, mut tabs) = (None, None);
+        for step in steps {
+            match &step.action {
+                Action::ExpectEvent { check, .. } => {
+                    enabled = true;
+                    match check {
+                        EventCheck::Request { .. } if requests.is_none() => requests = Some(self.net.track_completions()),
+                        EventCheck::Tab { .. } if !opt.window && tabs.is_none() => tabs = Some(Default::default()),
+                        EventCheck::Download(_) if self.downloads.is_none() => {
+                            self.downloads = opt.out.as_ref().map(|d| bare::Downloads::new(d.join("downloads")));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if enabled {
+            let now = Instant::now();
+            self.events = Some(EventState { test: now, action: now, requests, tabs });
+        }
+    }
+
+    pub fn enable_failure_bundle(&mut self) {
+        self.bundle = Some(serde_json::Value::Null);
+    }
+
+    pub fn finish_with_bundle(self, dir: &std::path::Path, exportable_tape: Option<&std::path::Path>) -> Report {
+        let observation = self.bundle.clone();
+        let report = self.finish();
+        if let Err(e) = crate::bundle::write(dir, &report, observation, exportable_tape) {
+            eprintln!("bare-drive: could not write failure bundle ({})", e.kind());
+        }
+        report
     }
 
     /// The caller's loop sleeps until `wake` is called (`Page::wake_on_done`): then `tick` asks for a call each second, not every 4 ms,
@@ -634,8 +766,14 @@ impl Session {
         let _context = bare_observe::process::enter(bare_observe::Ids { session: self.observe_id, step: Some(self.observe_step), ..Default::default() });
         let _observe = bare_observe::process::span("driver", "step");
         self.settle_pictures();
-        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, profile, hist, downloads, wake, ready_wait, .. } = self;
+        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, popup_opener, profile, hist, downloads, wake, ready_wait, events, bundle, .. } = self;
     let t0 = Instant::now();
+    if let Some(events) = events
+        && !matches!(step.action, Action::Expect(_) | Action::ExpectEvent { .. } | Action::Shot(_) | Action::Timeout(_) | Action::SaveState(_))
+    {
+        events.action = t0;
+    }
+    let capture_tabs = events.as_ref().is_some_and(|e| e.tabs.is_some());
     // The limits of the step are on the benchmark clock when it is on (`bare_net::vclock`): a step ends at the same point of the page in every run.
     let deadline = bare_net::vclock::instant() + *timeout;
     let (mut tries, mut busy, mut waited, mut ticks) = (0u32, Duration::ZERO, Duration::ZERO, Ticks::default());
@@ -676,6 +814,22 @@ impl Session {
             Action::Timeout(ms) => {
                 *timeout = Duration::from_millis(*ms);
                 break Ok(None);
+            }
+            Action::ExpectEvent { check, since_test } => {
+                let Some(events) = events else { break Err(fail("expect", "event tracking was not enabled")); };
+                let (wait, logs, tabs) = match host.run(move |p| {
+                    if capture_tabs { bare::agent::set_policy(false, None); }
+                    let wait = p.tick();
+                    (wait, p.take_logs(), if capture_tabs { bare::agent::take() } else { Vec::new() })
+                }) {
+                    Ok(r) => r,
+                    Err(e) => break Err(fail("page", e)),
+                };
+                events.record_tabs(t, tabs);
+                rep.logs.extend(logs.into_iter().map(|l| (step.line, l)));
+                let tried = events.check(check, *since_test, host, net, downloads.as_ref(), opt.size);
+                let soon = bare_net::vclock::instant() + Duration::from_millis(10);
+                (tried, (wait.0, Some(wait.1.map_or(soon, |next| next.min(soon)))))
             }
             _ if navigating => {
                 let at_end = bare_net::vclock::instant() >= deadline;
@@ -727,7 +881,15 @@ impl Session {
                     }
                     (st, _) => Ok(st),
                 });
-                let opened = from.and_then(|st| host.open(url, opt.size, opt.window, net, st, downloads.clone(), wake.clone(), profile.clone())).and_then(|_| host.run(|p| p.take_logs()));
+                let opened = from.and_then(|st| host.open(url, opt.size, opt.window, net, st, downloads.clone(), wake.clone(), profile.clone())).and_then(|_| {
+                    let opener = popup_opener.take();
+                    host.run(move |p| {
+                        if let Some(opener) = opener {
+                            p.set_popup_opener(opener);
+                        }
+                        p.take_logs()
+                    })
+                });
                 let d = t.elapsed();
                 busy += d;
                 if !opt.window {
@@ -749,6 +911,7 @@ impl Session {
                 let (a, mut m) = (a.clone(), std::mem::take(memo));
                 let (out, ws) = (opt.out.clone(), red.clone());
                 match host.run(move |p| {
+                    if capture_tabs { bare::agent::set_policy(false, None); }
                     let before = (p.generation(), p.url());
                     let mut tried = attempt(p, &mut m, &a, out.as_ref(), &ws);
                     // Did the action start a navigation? A document on its way, a new document, a new address (`pushState`), or a link.
@@ -763,9 +926,10 @@ impl Session {
                     if let (Try::Again(f), Some(why)) = (&mut tried, p.stopped()) {
                         f.message = format!("{} (the page stopped: {why})", f.message);
                     }
-                    (m, (tried, moved, before.0), wait, p.take_logs())
+                    (m, (tried, moved, before.0), wait, p.take_logs(), if capture_tabs { bare::agent::take() } else { Vec::new() })
                 }) {
-                    Ok((m, (tried, moved, doc), wait, logs)) => {
+                    Ok((m, (tried, moved, doc), wait, logs, tabs)) => {
+                        if let Some(events) = events { events.record_tabs(t, tabs); }
                         *memo = m;
                         for s in memo.typed.drain(..) {
                             red.add(&s);
@@ -843,6 +1007,14 @@ impl Session {
     });
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     let ok = result.is_ok();
+    if ok && bundle.is_some()
+        && let Ok(Some((status, ready))) = host.run(|p| {
+            let status = p.http_status();
+            (!p.loading() && p.browser().is_some()).then(|| (status, p.idle().is_ok()))
+        })
+    {
+        *bundle = Some(serde_json::json!({ "line": step.line, "http_status": status, "ready": ready }));
+    }
     let note = result.as_ref().ok().cloned().flatten();
     let cpu_ms = cpu_ns as f64 / 1e6;
     let net_ms = bare_net::trace::blocked_us().saturating_sub(net0) as f64 / 1000.0;
@@ -927,7 +1099,19 @@ pub fn run(steps: &[Step], opt: &Options, red: &mut Redactor) -> Report {
 
 /// `run` that starts from `profile` and saves to it (`Session::use_profile`).
 pub fn run_in(steps: &[Step], opt: &Options, red: &mut Redactor, profile: Option<Profile>) -> Report {
+    run_in_with_bundle(steps, opt, red, profile, None)
+}
+
+pub fn run_in_with_bundle(
+    steps: &[Step],
+    opt: &Options,
+    red: &mut Redactor,
+    profile: Option<Profile>,
+    bundle: Option<(&std::path::Path, Option<&std::path::Path>)>,
+) -> Report {
     let mut s = Session::new(opt);
+    s.track_step_events(steps, opt);
+    if bundle.is_some() { s.enable_failure_bundle(); }
     if let Some(p) = profile {
         s.use_profile(p);
     }
@@ -936,7 +1120,10 @@ pub fn run_in(steps: &[Step], opt: &Options, red: &mut Redactor, profile: Option
             break;
         }
     }
-    s.finish()
+    match bundle {
+        Some((dir, tape)) => s.finish_with_bundle(dir, tape),
+        None => s.finish(),
+    }
 }
 
 /// The jar for the result: the names and the flags of each cookie. A value never goes in (a cookie is a credential).
@@ -969,6 +1156,14 @@ pub(crate) fn private(o: &mut std::fs::OpenOptions) {
     std::os::unix::fs::OpenOptionsExt::mode(o, 0o600);
     #[cfg(not(unix))]
     let _ = o;
+}
+
+/// Create a new directory accessible to its owner only on Unix.
+pub fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    dir.create(path)
 }
 
 /// The CPU time of this thread in nanoseconds, from `/proc/thread-self/schedstat` (0 where it cannot be read).
@@ -1384,7 +1579,7 @@ fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &
                 let origins: std::collections::HashSet<&String> = st.local.iter().chain(&st.session).map(|(o, _)| o).collect();
                 return Ok(Some(format!("saved {} cookies, {} origins", st.cookies.len(), origins.len())));
             }
-            Action::Open(..) | Action::Timeout(_) => unreachable!("the driver runs these"),
+            Action::Open(..) | Action::Timeout(_) | Action::ExpectEvent { .. } => unreachable!("the driver runs these"),
         }
         Ok(None)
     })();

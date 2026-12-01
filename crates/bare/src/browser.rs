@@ -801,6 +801,7 @@ pub struct Dom<E: Eng = New> {
     pub(crate) screen_iface: std::cell::Cell<Option<crate::browser_geom::Iface<E>>>,
     /// The `mark` and `measure` entries of `performance` (`browser_perf.rs`).
     pub(crate) frames: crate::browser_frames::Frames<E>,
+    pub(crate) popup: crate::browser_popup::Popup,
     pub(crate) kids: crate::browser_child::Kids<E>,
     /// The service worker state of this page (`browser_sw.rs`).
     pub(crate) sw: crate::browser_sw::SwPage,
@@ -2090,6 +2091,7 @@ impl<E: Eng> Browser<E> {
             perf_ifaces: Default::default(),
             screen_iface: Default::default(),
             frames: Default::default(),
+            popup: Default::default(),
             kids: Default::default(),
             sw: Default::default(),
             perf_entries: Default::default(),
