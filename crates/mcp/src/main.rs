@@ -568,7 +568,7 @@ impl Server {
             return fail(Failure::args(e), &red);
         }
         // The tools that act on a live session: the lookup of the session is the source of `missing_session`, before any argument is used.
-        if matches!(name, "step" | "close" | "snapshot" | "find" | "read" | "links" | "act" | "downloads" | "eval" | "console" | "network" | "diagnose" | "screenshot" | "storage" | "save_state" | "notifications" | "emulate")
+        if matches!(name, "step" | "close" | "snapshot" | "find" | "read" | "links" | "act" | "downloads" | "eval" | "console" | "network" | "route" | "diagnose" | "screenshot" | "storage" | "save_state" | "notifications" | "emulate")
             && !self.live.contains_key(&session_name(&args))
         {
             return fail(Failure::no_session(&session_name(&args)), &red);
@@ -591,6 +591,7 @@ impl Server {
             "eval" => self.eval(&args).map_err(Failure::from),
             "console" => self.console(&args).map_err(Failure::from),
             "network" => self.network(&args).map_err(Failure::from),
+            "route" => self.route(&args).map_err(Failure::from),
             "notifications" => self.notifications(&args).map_err(Failure::from),
             "emulate" => self.emulate(&args).map_err(Failure::from),
             "diagnose" => self.diagnose(&args).map_err(Failure::from),
@@ -1127,6 +1128,49 @@ impl Server {
         let pending = live.session.pending()?;
         v.extend(pending.iter().filter(|w| !w.url.is_empty() && contains.as_deref().is_none_or(|c| w.url.contains(c))).take(max).map(|w| format!("pending {}", bare_drive::diag::waiting(w))));
         Ok(live.red.clean(&if v.is_empty() { "no requests".to_string() } else { v.join("\n") }))
+    }
+
+    /// Mock the requests of the live session (`docs/internal/design-network-control.md`). `add` (default): a rule; `list`; `remove` with
+    /// `id`; `clear`. The rules stay through navigations and go with the session.
+    fn route(&mut self, args: &Value) -> Result<String, String> {
+        let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+        let num = |k: &str| args.get(k).and_then(Value::as_u64);
+        let live = self.live_mut(args)?;
+        let routes = live.session.routes();
+        match args.get("op").and_then(Value::as_str).unwrap_or("add") {
+            "list" => {
+                let v = routes.list();
+                Ok(live.red.clean(&if v.is_empty() { "no routes".to_string() } else { v.join("\n") }))
+            }
+            "clear" => Ok(format!("removed {} routes", routes.clear())),
+            "remove" => {
+                let id = num("id").ok_or("op remove needs id (the number from add or list)")?;
+                if routes.remove(id) { Ok(format!("removed route #{id}")) } else { Err(format!("no route #{id}: op list shows them")) }
+            }
+            "add" => {
+                let mut headers = Vec::new();
+                if let Some(h) = args.get("headers") {
+                    for (n, v) in h.as_object().ok_or("headers is an object of names and values")? {
+                        headers.push((n.clone(), v.as_str().ok_or("a header value is text")?.to_string()));
+                    }
+                }
+                let parts = bare_net::routes::Parts {
+                    url: text("url").ok_or("route needs url (a glob)")?,
+                    method: text("method"),
+                    action: text("action"),
+                    status: num("status").map(|n| n.min(u16::MAX as u64) as u16),
+                    headers,
+                    body: text("body"),
+                    body_file: text("body_file"),
+                    content_type: text("content_type"),
+                    error: text("error"),
+                    delay_ms: num("delay_ms"),
+                    times: num("times").map(|n| n.min(u32::MAX as u64) as u32),
+                };
+                Ok(format!("route #{}", routes.add(parts.spec()?)?))
+            }
+            other => Err(format!("op is add, list, remove or clear, not {other:?}")),
+        }
     }
 
     /// Web notifications of the live page (`docs/internal/design-notifications.md`). `list` (default): the events that the agent did not
@@ -2061,6 +2105,11 @@ fn tools() -> Value {
             "name": "network",
             "description": "The requests of the live page, one line per request: failure or status, kind (by URL), URL, size, time. Then the requests still on their way, at each call until they end: pending, kind (fetch, xhr, stream, script, stylesheet, preload, image), method, URL, age. Defaults: failed requests only (an error or HTTP 400 and over), since the last network call. failed_only false: all requests. url_contains: keep URLs with this text. since_last false: the last 500 records. peek true: read without moving the position that the next since_last call reads from. max: the newest records to show, default 50. Each line ends with #N, the number of the request. To read bodies: capture=on before the action (off by default, so a page costs no memory) keeps the first max_bytes (default 1 MiB) of each request and reply body that starts later, at most 8 MiB in all, oldest dropped first; url_contains limits it to URLs with that text; capture=off drops them. Then body=N gives the head line (#N method URL status type size complete or cut) and the text of the reply (part=request: of the request), at most max_bytes (default 64 KiB, at most 1 MiB) from offset; a binary body gives its size and a hash. The bodies stay in memory across navigations, never go to disk, and are cleaned of secrets.",
             "inputSchema": {"type": "object", "properties": {"session": S, "failed_only": {"type": "boolean"}, "url_contains": {"type": "string"}, "since_last": {"type": "boolean"}, "peek": {"type": "boolean"}, "max": {"type": "integer"}, "capture": {"type": "string", "enum": ["on", "off"]}, "max_bytes": {"type": "integer"}, "body": {"type": "integer", "description": "The request number (#N) whose body to read."}, "part": {"type": "string", "enum": ["response", "request"]}, "offset": {"type": "integer"}}},
+        },
+        {
+            "name": "route",
+            "description": "Mock requests of the live session, with no backend: answer a URL with a status, headers and a body, fail it, or slow it. Test error states, empty states and slow APIs. op add (default): url (required, a glob: ** any characters, * any but /, ? one character but /; a pattern with :// matches the whole URL, one that starts with / the path and query, any other has **/ in front), method (default any), action fulfill (default), abort or delay. fulfill: status (default 200), headers (object), body (text, at most 1 MiB) or body_file (a path to a regular file, read when the route answers, at most 16 MiB), content_type. abort: error failed (default), refused, timeout, reset or dns; the page sees what a real failure gives (fetch rejects with TypeError, XHR fires error, a script or image fires error). delay: delay_ms (at most 30000), then the request goes to the network; at most 2 delayed requests wait at once. times: the route answers this many requests and then goes (default no limit). The last route added that matches wins. It covers every request of the session (fetch, XHR, document, script, style sheet, image, iframe, worker) and stays through navigations. A matching request does not use or fill the cache. A fulfilled cross-origin answer gets access-control-allow-origin unless your headers set it, and a CORS preflight is answered for you. WebSocket is not covered. Add returns route #N; the network tool shows a mocked request with mock #N after its size. op list: one line per route with its hits. op remove: id. op clear: all.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "op": {"type": "string", "enum": ["add", "list", "remove", "clear"]}, "url": {"type": "string"}, "method": {"type": "string"}, "action": {"type": "string", "enum": ["fulfill", "abort", "delay"]}, "status": {"type": "integer"}, "headers": {"type": "object", "additionalProperties": {"type": "string"}}, "body": {"type": "string"}, "body_file": {"type": "string"}, "content_type": {"type": "string"}, "error": {"type": "string", "enum": ["failed", "refused", "timeout", "reset", "dns"]}, "delay_ms": {"type": "integer"}, "times": {"type": "integer"}, "id": {"type": "integer"}}},
         },
         {
             "name": "diagnose",
