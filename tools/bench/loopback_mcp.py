@@ -41,12 +41,12 @@ def pages(routes):
 
 
 @contextmanager
-def session(binary):
+def session(binary, env=None):
     binary = binary.resolve(strict=True)
     with TemporaryDirectory(prefix="bare-mcp-probe-") as folder:
         recorder = Recorder(Path(folder) / "transcript.jsonl")
         client = McpClient([str(binary)], recorder, env={
-            "PATH": os.environ["PATH"], "HOME": folder, "BARE_DATA_DIR": "", "BARE_SEED": "1",
+            "PATH": os.environ["PATH"], "HOME": folder, "BARE_DATA_DIR": "", "BARE_SEED": "1", **(env or {}),
         })
 
         def call(tool, **args):

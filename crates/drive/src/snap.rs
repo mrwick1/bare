@@ -11,6 +11,7 @@
 //! no name (`links` has them all), a `diff` snapshot shows only the marked lines and their parents, and tracking parameters are cut from URLs.
 
 use crate::locate::{Cx, norm};
+use crate::ranktext::{self as query, Query};
 use bare::control::Handle;
 use bare::page::Page;
 use bare_css::values::{Keyword, Property, Value as Css};
@@ -1267,11 +1268,92 @@ impl From<String> for FindError {
     }
 }
 
+/// What a find with no locator but a query looks in: the controls of the page.
+pub const ANY_CONTROL: &str = "a[href],button,input:not([type=hidden]),select,textarea,summary,[role],[tabindex],[contenteditable],[onclick]";
+
+/// How sure a ranked find is of its first match. `status` is `supported`, `ambiguous` or `insufficient_evidence`.
+pub struct MatchInfo {
+    pub status: &'static str,
+    pub top_score: f64,
+    /// For `ambiguous`: ref, name and enclosing row, form, dialog or landmark of the leading matches.
+    pub candidates: Vec<(u32, String, String)>,
+    pub features: Features,
+}
+
+/// The inputs of a model that decides the same: kept for each ranked find, shown only on request.
+pub struct Features {
+    pub role_overlap: f64,
+    pub name_overlap: f64,
+    pub context_overlap: f64,
+    pub margin: f64,
+    pub tied_best: usize,
+    pub candidates: usize,
+    pub coverage: f64,
+    pub exact_name: bool,
+}
+
+struct Cand {
+    item: Item,
+    node: NodeId,
+    features: [f64; 3],
+    role: &'static str,
+    name: String,
+    context: String,
+    score: f64,
+    tie: f64,
+}
+
+/// The nearest row, form, dialog, landmark or group around a node, with its name.
+fn place(cx: &Cx, node: NodeId) -> String {
+    for a in std::iter::successors(cx.doc.flat_parent(node), |&n| cx.doc.flat_parent(n)).take(12) {
+        let role = cx.role(a).or((cx.tag(a) == "article").then_some("article"));
+        let Some(role) = role.filter(|r| matches!(*r, "row" | "form" | "dialog" | "alertdialog" | "region" | "group" | "listitem" | "navigation" | "main" | "banner" | "contentinfo" | "complementary" | "search" | "article")) else {
+            continue;
+        };
+        let name = match cx.name(a) {
+            n if n.is_empty() => short(&norm(&cx.text(a)), 60),
+            n => short(&n, 60),
+        };
+        if !name.is_empty() {
+            return format!("{role} {name:?}");
+        }
+    }
+    String::new()
+}
+
+/// The verdict on the sorted candidates: `best` is the top score, `total` the candidates before the cut to five.
+fn match_info(p: &mut Page, refs: &mut Refs, q: &Query, sorted: &[Cand], total: usize, best: f64) -> MatchInfo {
+    let any_name = sorted.iter().any(|c| c.features[1] > 0.0);
+    let margin = sorted.get(1).map(|c| best - c.score);
+    let status = query::status(any_name, sorted.first().is_some_and(|c| c.features[1] > 0.0), margin);
+    let mut features = Features { role_overlap: 0.0, name_overlap: 0.0, context_overlap: 0.0, margin: 0.0, tied_best: 0, candidates: total, coverage: 0.0, exact_name: false };
+    let mut candidates = Vec::new();
+    if let Some(top) = sorted.first() {
+        let button = top.role == "button";
+        features = Features {
+            role_overlap: top.features[0], name_overlap: top.features[1], context_overlap: top.features[2],
+            margin: margin.unwrap_or(best),
+            // `sorted` holds at most five: a tie beyond them is not counted.
+            tied_best: sorted.iter().filter(|c| best - c.score < 1e-9).count(),
+            candidates: total,
+            coverage: q.coverage(&[top.role, &top.name, &top.context], button),
+            exact_name: q.exact(&top.name, button),
+        };
+        if status == "ambiguous" {
+            let leading: Vec<(u32, &Cand)> = sorted.iter().enumerate().filter(|(i, c)| *i < 2 || best - c.score < query::EPSILON).map(|(_, c)| (refs.mint(p, c.node), c)).collect();
+            let places = p.inspect(|d, frame| {
+                let cx = Cx { doc: d, styles: &frame.styles };
+                leading.iter().map(|(_, c)| place(&cx, c.node)).collect::<Vec<_>>()
+            });
+            candidates = leading.iter().zip(places.unwrap_or_default().into_iter().chain(std::iter::repeat(String::new()))).map(|((r, c), place)| (*r, short(&c.name, 60), place)).collect();
+        }
+    }
+    MatchInfo { status, top_score: if sorted.is_empty() { 0.0 } else { best }, candidates, features }
+}
+
 /// The elements that `loc` matches, as snapshot lines with refs.
-pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_scope: Option<&str>, scope: Option<&FindScope>, max: usize, rank: Option<(&str, [f64; 3])>) -> Result<(String, Vec<(u32, [f64; 3])>), FindError> {
-    let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<HashSet<_>>();
-    let query = rank.map(|(query, _)| words(query));
-    let overlap = |text: &str| query.as_ref().map_or(0.0, |q| words(text).intersection(q).count() as f64 / q.len().max(1) as f64);
+pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_scope: Option<&str>, scope: Option<&FindScope>, max: usize, rank: Option<(&str, [f64; 3])>) -> Result<(String, Vec<(u32, [f64; 3])>, Option<MatchInfo>), FindError> {
+    let query = rank.map(|(query, _)| Query::new(query));
     settle(p);
     let doc = p.generation();
     refs.sync(doc);
@@ -1310,9 +1392,10 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
             };
             let mut flags = flags(&cx, h.node, role, true);
             let mut features = [0.0; 3];
-            if rank.is_some() {
+            let mut context = String::new();
+            if let Some(q) = &query {
                 let ancestors = std::iter::successors(d.flat_parent(h.node), |&node| d.flat_parent(node)).take(8);
-                let mut context = None;
+                let mut near = None;
                 for node in ancestors {
                     if !matches!(cx.role(node), Some("row" | "listitem" | "group" | "region" | "form")) && cx.tag(node) != "article" {
                         continue;
@@ -1321,36 +1404,49 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
                     if text.is_empty() || text == &name {
                         continue;
                     }
-                    context = Some(node);
+                    near = Some(node);
                     break;
                 }
                 let title = cx.attr(h.node, "title").map(norm).filter(|title| !title.is_empty() && title != &name);
-                let nearby = context.and_then(|node| contexts.get(&node)).map(String::as_str);
-                let context = match (title.as_deref(), nearby) {
+                let nearby = near.and_then(|node| contexts.get(&node)).map(String::as_str);
+                context = match (title.as_deref(), nearby) {
                     (Some(title), Some(nearby)) => short(&format!("{title} | {nearby}"), 240),
                     (Some(text), None) | (None, Some(text)) => short(text, 240),
                     (None, None) => String::new(),
                 };
-                features = [overlap(role), overlap(&name), overlap(&context)];
+                let button = role == "button";
+                features = [q.overlap(role, false), q.overlap(&name, button), q.overlap(&context, button)];
                 if !context.is_empty() {
                     flags.push(format!("context={context:?}"));
                 }
             }
             let item = Item::El(Line { depth: 0, node: h.node, role, name: short(&name, 200), flags, cells: Vec::new() });
-            candidates.push((item, h.node, features));
+            candidates.push(Cand { item, node: h.node, features, role, name, context, score: 0.0, tie: 0.0 });
         }
     });
     let total = candidates.len();
-    let feedback = if let Some((_, weights)) = rank {
-        let score = |features: &[f64; 3]| features.iter().zip(weights).map(|(x, w)| x * w).sum::<f64>();
-        candidates.sort_by(|a, b| score(&b.2).total_cmp(&score(&a.2)));
+    let mut info = None;
+    let feedback = if let (Some((_, weights)), Some(q)) = (rank, &query) {
+        const SAME: f64 = 1e-9;
+        for c in &mut candidates {
+            c.score = c.features.iter().zip(weights).map(|(x, w)| x * w).sum();
+        }
+        let best = candidates.iter().map(|c| c.score).fold(f64::NEG_INFINITY, f64::max);
+        // Among the best scores only, the character trigrams of the query break a tie.
+        for c in candidates.iter_mut().filter(|c| best - c.score < SAME) {
+            c.tie = q.similarity(&format!("{} {}", c.name, c.context));
+        }
+        let by = |a: f64, b: f64| if (a - b).abs() < SAME { std::cmp::Ordering::Equal } else { b.total_cmp(&a) };
+        candidates.sort_by(|a, b| by(a.score, b.score).then(by(a.tie, b.tie)));
         candidates.truncate(5);
-        candidates.iter().map(|(_, node, features)| (refs.mint(p, *node), *features)).collect()
+        info = Some(match_info(p, refs, q, &candidates, total, best));
+        candidates.iter().map(|c| (refs.mint(p, c.node), c.features)).collect()
     } else {
         Vec::new()
     };
-    let items: Vec<_> = candidates.into_iter().map(|(item, _, _)| item).collect();
-    let mut out = format!("{total} match(es) for {loc}");
+    let items: Vec<_> = candidates.into_iter().map(|c| c.item).collect();
+    let what = if matches!(loc, crate::locate::Locator::Css(s) if s == ANY_CONTROL) { "controls".to_string() } else { loc.to_string() };
+    let mut out = format!("{total} match(es) for {what}");
     if rank.is_some() && total > items.len() {
         let _ = write!(out, ", showing top {}", items.len());
     }
@@ -1363,12 +1459,19 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
     if found.hidden > 0 {
         let _ = write!(out, ", {} more not rendered", found.hidden);
     }
+    if let Some(m) = &info {
+        let _ = write!(out, ", match_status={} top_score={:.2}", m.status, m.top_score);
+    }
     let lines: Vec<String> = format(p, refs, items, None).iter().map(|r| r.render(false)).collect();
     if !lines.is_empty() {
         out.push('\n');
         out.push_str(&budget(lines, max, None).0);
     }
-    Ok((out, feedback))
+    if let Some(m) = info.as_ref().filter(|m| !m.candidates.is_empty()) {
+        let list: Vec<String> = m.candidates.iter().map(|(r, name, place)| format!("e{r} {name:?}{}", if place.is_empty() { String::new() } else { format!(" in {place}") })).collect();
+        let _ = write!(out, "\nambiguous between: {}", list.join("; "));
+    }
+    Ok((out, feedback, info))
 }
 
 /// The rendered text of the page or of one element, with a line break at each block. `offset` and `max` page through it.
