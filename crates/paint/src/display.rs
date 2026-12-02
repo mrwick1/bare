@@ -73,6 +73,10 @@ pub enum Item {
     /// Everything up to the matching `PopLayer` shows with `alpha` (0 to 255) of its strength, inside `IRect`.
     PushLayer { r: IRect, alpha: u8 },
     PopLayer,
+    /// The `len` items after this one, up to the matching `PopTransform`, are a box that `Layout::turns` turns or flips, and all that it holds.
+    /// They are drawn as usual into a bitmap of `r` (page pixels), and the bitmap goes back on the canvas under the matrix `DisplayList::mats[at]`.
+    PushTransform { r: IRect, at: u32, len: u32 },
+    PopTransform,
     /// The items until `PopScroll` are the content of the scroll container `node`: they move with its scroll offset.
     /// The offset is read when the list is drawn, so a scroll does not build the list again.
     PushScroll(NodeId),
@@ -106,6 +110,8 @@ pub struct DisplayList {
     pub images: Vec<bare_html::dom::Bitmap>,
     /// The layers of `Item::Layer`.
     pub layers: Vec<crate::layer::Layer>,
+    /// The matrices of `Item::PushTransform`.
+    pub mats: Vec<[f32; 6]>,
     /// Text fields that the host draws the text of: the field, and whether it has text now. Paint draws only the
     /// placeholder of an empty one, and nothing for the others. The host sets it before `build`.
     pub hosted: Vec<(NodeId, bool)>,
@@ -233,6 +239,7 @@ impl DisplayList {
         self.points.clear();
         self.images.clear();
         self.layers.clear();
+        self.mats.clear();
         self.background = 0xffff_ffff;
         let tree = Tree::new(doc, styles);
         let Some(root) = tree.root() else { return };
@@ -255,13 +262,13 @@ impl DisplayList {
             // A translucent canvas color mixes with white. With alpha 255 the mix is the color itself.
             self.background = crate::canvas::blend(argb(canvas), 0xffff_ffff, canvas.a as u32);
         }
-        let mut page = Page { controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
+        let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
         for style in styles.each() {
             page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || backdrop(style) > 0.0;
             page.layers |= style.picture_set() != 0;
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
-        let mut b = Builder { tree, doc, frags: &layout.fragments, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext };
+        let mut b = Builder { tree, doc, frags: &layout.fragments, lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext };
         b.context(0);
     }
 }
@@ -294,6 +301,10 @@ pub fn extents(styles: &Styles, layout: &Layout, out: &mut Vec<[f32; 4]>) {
                 c = frags[c].end as usize;
             }
         }
+        // A turned box: the bounds hold the corners of what it holds after the turn. What is inside has the bounds before it.
+        if !layout.turns.is_empty() && e != FREE && f.kind == FragmentKind::Box && let Some(t) = layout.turn_of(f.node).filter(|t| t.frag as usize == i) {
+            e = bare_css::transform::bounds(t.m, e);
+        }
         out[i] = e;
     }
 }
@@ -322,6 +333,14 @@ pub fn each_in_band(styles: &Styles, layout: &Layout, ext: &[[f32; 4]], band: IR
     }
 }
 
+/// The most pixels in the bitmap of a turned box (4 Mi, 16 MiB): over it the box draws with no turn, as it did before.
+const MAX_TURN: i64 = 4 << 20;
+
+/// The whole pixels that hold the box `[x0, y0, x1, y1]`.
+pub(crate) fn out_box(b: [f32; 4]) -> IRect {
+    IRect { x0: b[0].floor() as i32, y0: b[1].floor() as i32, x1: b[2].ceil() as i32, y1: b[3].ceil() as i32 }
+}
+
 /// A coordinate in CSS pixels as a whole pixel: the edge goes to the nearest pixel, as Chrome snaps boxes.
 fn snap(v: f32) -> i32 {
     // Saturating: a huge coordinate (`as` clamps) does not wrap.
@@ -332,6 +351,8 @@ struct Builder<'a> {
     tree: Tree<'a>,
     doc: &'a Document,
     frags: &'a [Fragment],
+    /// The boxes that a transform turns or flips (`Layout::turns`).
+    lay: &'a Layout,
     list: &'a mut DisplayList,
     view: IRect,
     /// The element whose background is the canvas.
@@ -459,6 +480,8 @@ impl Builder<'_> {
             Value::Number(o) if o < 1.0 => Some(z.unwrap_or(0)),
             // A backdrop filter makes a stacking context too: the box paints as one unit over what is behind it.
             _ if backdrop(style) > 0.0 => Some(z.unwrap_or(0)),
+            // So does a transform that turns or flips the box.
+            _ if self.lay.turn_of(f.node).is_some() => Some(z.unwrap_or(0)),
             _ => z,
         }
     }
@@ -565,7 +588,11 @@ impl Builder<'_> {
                 return;
             }
             if alpha < 255 {
-                let r = self.extent(i).intersect(self.view);
+                let mut r = self.extent(i);
+                if let Some(t) = self.lay.turn_of(f.node) {
+                    r = out_box(bare_css::transform::bounds(t.m, [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32]));
+                }
+                let r = r.intersect(self.view);
                 if r.is_empty() {
                     self.release(&mine);
                     return;
@@ -574,6 +601,10 @@ impl Builder<'_> {
                 layer = true;
             }
         }
+        // A box that is turned or flipped draws into a bitmap of its own that goes back under the matrix (`Item::PushTransform`). What is inside is
+        // built for the bitmap: the view is the bitmap, and the clips around do not count (the draw cuts the result with them).
+        let turn = if i > 0 { self.turn(i, &f) } else { None };
+        let outer = turn.map(|(_, r)| (std::mem::replace(&mut self.view, r), std::mem::take(&mut self.clips)));
         let clip = if i > 0 && clips(&self.tree, f.node) { Some(padding_box(&f, style)) } else { None };
         let sigma = if i > 0 { backdrop(style) } else { 0.0 };
         if sigma > 0.0 {
@@ -590,6 +621,9 @@ impl Builder<'_> {
         let outer_view = self.view;
         if let Some(c) = clip {
             if c.intersect(self.view).is_empty() {
+                if let Some((at, _)) = turn {
+                    self.end_turn(at, outer);
+                }
                 if layer {
                     self.list.items.push(Item::PopLayer);
                 }
@@ -734,10 +768,43 @@ impl Builder<'_> {
             self.list.items.push(Item::PopClip);
             self.clips.pop();
         }
+        if let Some((at, _)) = turn {
+            self.end_turn(at, outer);
+        }
         if layer {
             self.list.items.push(Item::PopLayer);
         }
         self.depth -= 1;
+    }
+
+    /// Open the bitmap of the turned box at the fragment `i`, if it has one that can be drawn: the place of `PushTransform` in the list, and the
+    /// part of the box that shows (page pixels). The box is drawn as it is, with no turn, when there is nothing to see, or the bitmap is over `MAX_TURN`.
+    fn turn(&mut self, i: usize, f: &Fragment) -> Option<(usize, IRect)> {
+        let t = self.lay.turn_of(f.node).filter(|t| t.frag as usize == i)?;
+        let inverse = bare_css::transform::invert(t.m)?;
+        let v = self.view;
+        // What the view shows of the box, found by taking the view back through the matrix.
+        let seen = out_box(bare_css::transform::bounds(inverse, [v.x0.max(-(1 << 24)) as f32, v.y0.max(-(1 << 24)) as f32, v.x1.min(1 << 24) as f32, v.y1.min(1 << 24) as f32]));
+        let r = self.extent(i).intersect(seen);
+        if r.is_empty() || (r.x1 - r.x0) as i64 * (r.y1 - r.y0) as i64 > MAX_TURN {
+            return None;
+        }
+        let at = self.list.items.len();
+        self.list.items.push(Item::PushTransform { r, at: self.list.mats.len() as u32, len: 0 });
+        self.list.mats.push(t.m);
+        Some((at, r))
+    }
+
+    /// Close the bitmap that `turn` opened at the item `at`, and give back the view and the clips.
+    fn end_turn(&mut self, at: usize, outer: Option<(IRect, Vec<IRect>)>) {
+        let len = (self.list.items.len() - at - 1) as u32;
+        if let Item::PushTransform { len: l, .. } = &mut self.list.items[at] {
+            *l = len;
+        }
+        self.list.items.push(Item::PopTransform);
+        if let Some((view, clips)) = outer {
+            (self.view, self.clips) = (view, clips);
+        }
     }
 
     /// The end of a stacking context: paint the boxes that came up to it from `hoist`. The ones with a negative `z-index`

@@ -47,6 +47,14 @@ pub use crate::browser_navigation_storage::StorageState;
 /// The fragments and the page bars of a frame made from nothing.
 type Fresh = (Vec<Fragment>, (bool, bool));
 
+/// The render of a page, for `diagnose` (`Page::render_state`).
+pub enum RenderState {
+    Ok,
+    NoFrame,
+    WaitingSheet(Duration),
+    Failed(String),
+}
+
 /// Where the page comes from. A session reloads on a link click; a bare browser (tests) does not.
 pub enum Source {
     Session(Box<Session>),
@@ -107,6 +115,9 @@ pub struct Page {
     /// The key at which the last render stopped for a style sheet that is not supplied yet: no frame, and no new try until the key moves
     /// (a supplied sheet, a changed document or window). A try with the same inputs gives the same answer.
     waiting_sheet: Option<(usize, [u64; 8])>,
+    /// When `waiting_sheet` was set, and when the last layout was made (`render_state`, `layout_age`): for `diagnose`.
+    waiting_since: Option<Instant>,
+    laid_at: Option<Instant>,
     /// The renders (cascade and layout) of the page so far, and the cascades that kept the layout. `kept`: the renders that
     /// styled and laid out only what changed (`Browser::refresh`); they are in `renders` too.
     pub renders: u64,
@@ -419,6 +430,8 @@ impl Page {
             key: (0, [0; 8]),
             stale: false,
             waiting_sheet: None,
+            waiting_since: None,
+            laid_at: None,
             renders: 0,
             restyles: 0,
             kept: 0,
@@ -822,6 +835,7 @@ impl Page {
                         (self.listed, self.ext.0, self.moved) = (false, false, true);
                         self.renders += 1;
                         self.kept += 1;
+                        self.laid_at = Some(Instant::now());
                     }
                     Err(e) => {
                         self.frame = None;
@@ -979,6 +993,7 @@ impl Page {
                         (self.listed, self.ext.0) = (false, false);
                         self.key = (doc, k);
                         self.renders += 1;
+                        self.laid_at = Some(Instant::now());
                         self.moved = true;
                     }
                     Some(Err(e)) => self.render_failed(&e, key),
@@ -997,6 +1012,9 @@ impl Page {
     /// and the key says when to try again. It is a line of the console only if the session has ended (the sheet will never come).
     fn render_failed(&mut self, e: &AnyFault, key: Option<(usize, [u64; 8])>) {
         if e.is_missing_sheet() {
+            if self.waiting_sheet != key || self.waiting_since.is_none() {
+                self.waiting_since = Some(Instant::now());
+            }
             self.waiting_sheet = key;
             if matches!(&self.source, Source::Session(s) if s.ended().is_none()) {
                 return;
@@ -1085,6 +1103,48 @@ impl Page {
         let to = (top + dy).clamp(0.0, max).round();
         area_top.insert(n, (to, seen));
         to != top
+    }
+
+    /// Is there a frame, does layout wait for a style sheet (and since when), or did the last render fail (its line)? Read-only.
+    pub fn render_state(&self) -> RenderState {
+        if self.frame.is_some() {
+            return RenderState::Ok;
+        }
+        if let Some(t) = self.waiting_since.filter(|_| self.waiting_sheet.is_some()) {
+            return RenderState::WaitingSheet(t.elapsed());
+        }
+        match self.errors.iter().rev().find(|e| e.starts_with("render:")) {
+            Some(e) => RenderState::Failed(e.clone()),
+            None => RenderState::NoFrame,
+        }
+    }
+
+    /// The time since the last layout was made, if there was one.
+    pub fn layout_age(&self) -> Option<Duration> {
+        self.laid_at.map(|t| t.elapsed())
+    }
+
+    /// The external style sheets that the document links and the page does not have yet (at most 16), and whether more are missing.
+    pub fn missing_sheets(&mut self) -> (Vec<String>, bool) {
+        match self.browser().map(|b| b.style_availability()) {
+            Some(Ok(crate::browser_computed::StyleAvailability::MissingExternal { hrefs, more })) => (hrefs, more),
+            _ => (Vec::new(), false),
+        }
+    }
+
+    /// The open WebSockets: the URL and the age of each.
+    pub fn sockets(&mut self) -> Vec<(String, Duration)> {
+        let Some(b) = self.browser() else { return Vec::new() };
+        let v = b.dom.fetch.sockets.borrow().iter().map(|k| (k.url.clone(), k.since.elapsed())).collect();
+        v
+    }
+
+    /// What asked for each document of the session, and how many it loaded (`Session::loads`). A page without a session: none.
+    pub fn loads(&self) -> (usize, Vec<&'static str>) {
+        match &self.source {
+            Source::Session(s) => (s.documents(), s.loads().to_vec()),
+            Source::Browser(_) => (0, Vec::new()),
+        }
     }
 
     /// Which document is the page now? A node of an old one means nothing after a navigation.

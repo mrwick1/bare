@@ -410,10 +410,16 @@ impl Session {
     pub fn with_client(opt: &Options, mut net: bare_net::http::Client) -> Session {
         // Each session has its own body capture (off until the agent turns it on): the forks of `net` share it.
         net.use_capture(Default::default());
+        net.use_routes(Default::default());
         bare_net::trace::enable();
         let _ = bare_net::trace::take();
         let rep = Report { ok: true, steps: Vec::new(), failure: None, logs: Vec::new(), net: Vec::new(), ms: 0.0, window: opt.window, ticks: Ticks::default(), cookies: Vec::new() };
         Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, emulation: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
+    }
+
+    /// The rules that mock requests of this session (`route`).
+    pub fn routes(&self) -> &std::sync::Arc<bare_net::routes::Routes> {
+        self.net.routes().expect("with_client sets it")
     }
 
     /// The body capture of this session (`network capture=on`).
@@ -665,7 +671,7 @@ impl Session {
             crate::snap::settle(p);
             let cpu = thread_cpu_ns();
             let (nodes, shown) = crate::snap::size(p).unwrap_or((0, 0));
-            crate::diag::Facts { url: p.url().unwrap_or_default(), load_error: p.load_error().map(str::to_string), stopped: p.stopped(), nodes, shown, cpu_ms: cpu as f64 / 1e6, pending: p.pending() }
+            crate::diag::Facts { url: p.url().unwrap_or_default(), load_error: p.load_error().map(str::to_string), stopped: p.stopped(), nodes, shown, cpu_ms: cpu as f64 / 1e6, pending: p.pending(), facts: crate::diag::facts(p) }
         })?;
         // The logs that the tick made are in the history after `with_refs`: read the report from it now.
         Ok(crate::diag::report(&self.hist, &f, &|s| red.clean(s)))
@@ -798,7 +804,7 @@ impl Session {
         let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, popup_opener, emulation, profile, hist, downloads, wake, ready_wait, events, bundle, .. } = self;
     let t0 = Instant::now();
     if let Some(events) = events
-        && !matches!(step.action, Action::Expect(_) | Action::ExpectEvent { .. } | Action::Shot(_) | Action::Timeout(_) | Action::SaveState(_))
+        && !matches!(step.action, Action::Expect(_) | Action::ExpectEvent { .. } | Action::Shot(_) | Action::Timeout(_) | Action::SaveState(_) | Action::Route(_) | Action::Unroute(_))
     {
         events.action = t0;
     }
@@ -843,6 +849,18 @@ impl Session {
             Action::Timeout(ms) => {
                 *timeout = Duration::from_millis(*ms);
                 break Ok(None);
+            }
+            Action::Route(spec) => match net.routes().expect("with_client sets it").add(spec.clone()) {
+                Ok(id) => break Ok(Some(format!("route #{id}"))),
+                Err(e) => break Err(fail("route", e)),
+            },
+            Action::Unroute(id) => {
+                let routes = net.routes().expect("with_client sets it");
+                break match id {
+                    None => Ok(Some(format!("removed {} routes", routes.clear()))),
+                    Some(id) if routes.remove(*id) => Ok(Some(format!("removed route #{id}"))),
+                    Some(id) => Err(fail("route", format!("no route #{id}: see the route tool, op list"))),
+                };
             }
             Action::ExpectEvent { check, since_test } => {
                 let Some(events) = events else { break Err(fail("expect", "event tracking was not enabled")); };
@@ -1608,7 +1626,7 @@ fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &
                 let origins: std::collections::HashSet<&String> = st.local.iter().chain(&st.session).map(|(o, _)| o).collect();
                 return Ok(Some(format!("saved {} cookies, {} origins", st.cookies.len(), origins.len())));
             }
-            Action::Open(..) | Action::Timeout(_) | Action::ExpectEvent { .. } => unreachable!("the driver runs these"),
+            Action::Open(..) | Action::Timeout(_) | Action::ExpectEvent { .. } | Action::Route(_) | Action::Unroute(_) => unreachable!("the driver runs these"),
         }
         Ok(None)
     })();

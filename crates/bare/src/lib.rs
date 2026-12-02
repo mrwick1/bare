@@ -337,6 +337,8 @@ mod browser_any_stats_tests;
 #[cfg(test)]
 mod browser_session_tests;
 #[cfg(test)]
+mod browser_routes_tests;
+#[cfg(test)]
 mod browser_stream_tests;
 #[cfg(test)]
 mod browser_loader_tests;
@@ -483,6 +485,10 @@ mod browser_computed_radius_tests;
 mod browser_computed_text_overflow_tests;
 #[cfg(test)]
 mod browser_computed_line_clamp_tests;
+#[cfg(test)]
+mod browser_rects_turn_tests;
+#[cfg(test)]
+mod browser_rects_warp_tests;
 #[cfg(test)]
 mod browser_computed_transform_origin_tests;
 #[cfg(test)]
