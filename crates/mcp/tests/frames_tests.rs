@@ -96,6 +96,10 @@ fn origins() -> (String, String) {
         "/nested" => Some("<!doctype html><title>top</title><body><h1>Shop</h1><iframe src=/mid title=Mid width=500 height=400></iframe></body>".into()),
         // The inner frame is made by a script: a child page whose markup holds an iframe does not load (see the PR, "noticed").
         "/mid" => Some("<!doctype html><title>mid</title><body><p>Middle</p><button>Mid button</button><script>var f=document.createElement('iframe');f.src='/form';f.setAttribute('title','Inner');f.width=400;f.height=300;document.body.appendChild(f)</script></body>".into()),
+        // The parent covers the frame with a fixed overlay, or puts it below the fold.
+        "/covered" => Some("<!doctype html><title>top</title><body><h1>Shop</h1><iframe src=/form title=Pay width=400 height=300></iframe><div id=veil style=\"position:fixed;left:0;top:0;width:100%;height:100%\"></div></body>".into()),
+        "/fold" => Some("<!doctype html><title>top</title><body><div style=\"height:3000px\">Long</div><iframe src=/form title=Pay width=400 height=300></iframe></body>".into()),
+        "/nested_covered" => Some("<!doctype html><title>top</title><body><iframe src=/mid title=Mid width=500 height=400></iframe><div id=veil style=\"position:fixed;left:0;top:0;width:100%;height:100%\"></div></body>".into()),
         "/broken" => Some("<!doctype html><title>top</title><body><iframe src=/missing title=Gone width=300 height=100></iframe></body>".into()),
         "/form" => Some(FORM.into()),
         "/next" => Some("<!doctype html><title>n</title><body><p>Moved on</p></body>".into()),
@@ -247,4 +251,50 @@ fn a_frame_that_failed_says_so_and_an_unknown_frame_is_an_error() {
     assert!(err && text.contains("frame f9"), "{text}");
     let (text, err) = s.call("snapshot", json!({"session": "t", "frame": "one"}));
     assert!(err && text.contains("not a frame"), "{text}");
+}
+
+/// The click on the Pay button of `frame`, and the failure it gives. The button is found in the frame, then clicked by ref.
+fn click_pay(s: &mut Server, frame: &str) -> (String, bool) {
+    let snap = s.tool("snapshot", json!({"session": "t", "frame": frame}));
+    let button = ref_of(&snap, "button \"Pay\"");
+    s.call("act", json!({"session": "t", "op": "click", "ref": button, "snapshot": false}))
+}
+
+#[test]
+fn a_click_in_a_frame_that_the_parent_covers_fails_as_covered_and_the_child_does_not_run() {
+    let (a, _) = origins();
+    let mut s = Server::start();
+    open(&mut s, &format!("{a}/covered"));
+    let (text, err) = click_pay(&mut s, "f1");
+    assert!(err && text.contains("covered"), "{text}");
+    let read = s.tool("read", json!({"session": "t", "frame": "f1"}));
+    assert!(read.contains("idle") && !read.contains("paid:"), "{read}");
+    // The same page with the overlay gone: the click goes through.
+    s.tool("eval", json!({"session": "t", "js": "document.getElementById('veil').remove()"}));
+    let (text, err) = click_pay(&mut s, "f1");
+    assert!(!err, "{text}");
+    let read = s.tool("read", json!({"session": "t", "frame": "f1"}));
+    assert!(read.contains("paid:"), "{read}");
+}
+
+#[test]
+fn a_frame_below_the_fold_is_scrolled_into_view_for_the_click() {
+    let (a, _) = origins();
+    let mut s = Server::start();
+    open(&mut s, &format!("{a}/fold"));
+    let (text, err) = click_pay(&mut s, "f1");
+    assert!(!err, "{text}");
+    let read = s.tool("read", json!({"session": "t", "frame": "f1"}));
+    assert!(read.contains("paid:"), "{read}");
+}
+
+#[test]
+fn a_click_in_a_frame_in_a_frame_that_the_top_page_covers_fails_as_covered() {
+    let (a, _) = origins();
+    let mut s = Server::start();
+    open_now(&mut s, &format!("{a}/nested_covered"));
+    let (text, err) = click_pay(&mut s, "f1>f1");
+    assert!(err && text.contains("covered"), "{text}");
+    let read = s.tool("read", json!({"session": "t", "frame": "f1>f1"}));
+    assert!(read.contains("idle") && !read.contains("paid:"), "{read}");
 }
