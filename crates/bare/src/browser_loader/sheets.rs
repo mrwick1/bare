@@ -162,7 +162,7 @@ impl<E: Eng> Run<'_, E> {
     pub(super) fn feed_styles(&mut self) -> Flow {
         self.budget()?;
         let doc_url = self.b.document_url();
-        let page = doc_url.as_deref().and_then(|u| Url::parse(u.split('#').next().unwrap_or("")).ok());
+        let page = doc_url.as_deref().and_then(|u| crate::browser_doc_url::doc_url(u).ok());
         let Some(page) = page else { return Ok(()) };
         let base = resources::document_base(&self.dom.doc.borrow(), &page).unwrap_or(page);
         // Live: each pass asks again for the downloads that it waits for, so a link that is gone is not waited for.

@@ -699,6 +699,8 @@ impl<E: Eng> Browser<E> {
         let box_size = if let Of::Frame(node) = of { self.dom.cached_box_size(node) } else { None };
         let (w, h) = box_size.unwrap_or((300.0, 150.0));
         b.set_viewport(w, h).map_err(|_| "the viewport is invalid".to_string())?;
+        let emu = self.dom.emu.borrow().clone();
+        b.set_emulation(emu.as_deref()).map_err(|_| "the emulation could not be set".to_string())?;
         if self.uses_virtual_clock() {
             b.use_virtual_clock();
         }

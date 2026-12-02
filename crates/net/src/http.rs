@@ -17,7 +17,7 @@
 //! Comments compare Rust with JavaScript, because you know JS.
 
 use crate::cookie::{self, Jar, Party, Via};
-use crate::{cause, dns, encoding, h2, parallel, replay, tcp, trace};
+use crate::{capture, cause, dns, encoding, h2, parallel, replay, routes, tcp, trace};
 // JS: like `import * as dns from "./dns"`: other files in this crate.
 use bare_tls::client::{self, ClientStream};
 use bare_tls::trust_store::{self, TrustStore};
@@ -304,7 +304,7 @@ impl<'a> Request<'a> {
 /// An https request gets each of `hints` (a header name and its value) that the caller did not set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
-    pub user_agent: &'static str,
+    pub user_agent: Cow<'static, str>,
     pub hints: Vec<(&'static str, String)>,
 }
 
@@ -391,6 +391,10 @@ pub struct Client {
     // The identity that every request of this client sends (see `set_identity`). A fork shares it.
     tape: Option<Arc<replay::Tape>>,
     // Record or replay of replies (see `replay.rs`). Off unless `BARE_NET_RECORD` or `BARE_NET_REPLAY` is set, or a test sets it. A fork shares it.
+    capture: Option<Arc<capture::Capture>>,
+    // The bodies that an agent reads back (see `capture.rs`). `None`, or off: a request costs one load. A fork shares it.
+    routes: Option<Arc<routes::Routes>>,
+    // The rules that mock requests for an agent (see `routes.rs`). `None`, or no rule: a request costs one load. A fork shares it.
 }
 
 /// Check a request before any DNS lookup or socket. The messages name no header value and no body byte.
@@ -480,7 +484,32 @@ impl Client {
 
     /// A second client that shares the connections, certificates, workers and reply cache.
     pub fn fork(&self) -> Client {
-        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false }
+        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), capture: self.capture.clone(), routes: self.routes.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false }
+    }
+
+    /// Give this client, and the forks that it makes from now on, a body capture (see `capture.rs`). It is off until `arm`.
+    pub fn use_capture(&mut self, capture: Arc<capture::Capture>) {
+        self.capture = Some(capture);
+    }
+
+    /// Give this client, and the forks that it makes from now on, the rules of a session (see `routes.rs`).
+    pub fn use_routes(&mut self, routes: Arc<routes::Routes>) {
+        self.routes = Some(routes);
+    }
+
+    /// The rules of this client, if it has any set.
+    pub fn routes(&self) -> Option<&Arc<routes::Routes>> {
+        self.routes.as_ref()
+    }
+
+    /// Does a rule match this request? Then the reply cache neither answers it nor stores its reply.
+    fn routed(&self, url: &Url, plan: &Plan) -> bool {
+        self.routes.as_ref().is_some_and(|r| r.any() && r.matches(plan.method.as_str(), url))
+    }
+
+    /// The body capture of this client, if it has one.
+    pub fn capture(&self) -> Option<&Arc<capture::Capture>> {
+        self.capture.as_ref()
     }
 
     /// Restrict the resources fetched for an isolated document and its descendants.
@@ -743,7 +772,7 @@ impl Client {
     /// Get one URL from the cache, or from the server. Do not follow redirects.
     fn load(&mut self, url: &Url, plan: &Plan) -> Result<Arc<Response>, Error> {
         // A plain copy of the same host, port and path must not answer an https URL: the scheme is in the cache key.
-        if !plan.cacheable() {
+        if !plan.cacheable() || self.routed(url, plan) {
             return Ok(Arc::new(self.fetch(url, plan, "")?.0));
         }
         let (key, found) = self.lookup(url, plan);
@@ -930,7 +959,9 @@ impl Client {
     }
 
     fn start(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<(Response, Body, bool), Error> {
-        if crate::blocklist::blocked(&url.host) {
+        // `OPAQUE_HOST` is the base of a document that has no http(s) URL: a relative reference of such a document goes nowhere. This test does
+        // not depend on the tracker list, which `BARE_TRACKERS=allow` turns off.
+        if url.host == bare_url::OPAQUE_HOST || crate::blocklist::blocked(&url.host) {
             return Err(Box::new(crate::blocklist::Blocked));
         }
         let begun = (bare_observe::process::tracing() && bare_observe::process::accepts("network")).then(Instant::now);
@@ -946,11 +977,18 @@ impl Client {
             }
             None => conditions,
         };
+        let mocked = self.mocked(url, plan);
         let tape = self.tape.clone();
+        trace::forget_last();
         let found = tape.as_ref().filter(|t| t.reads()).map(|t| t.find(&Self::label(url, plan)));
         let replayed = matches!(found, Some(Some(_)));
         let result = match found {
-            Some(Some(entry)) => self.replayed(entry, url, plan),
+            _ if mocked.is_some() => match mocked {
+                Some(routes::Answer::Fulfill { id, status, headers, body }) => self.replayed(replay::Entry { status, headers, body, complete: true, ..replay::Entry::default() }, url, plan, id),
+                Some(routes::Answer::Abort { id, fail }) => Err(Self::aborted(url, id, fail)),
+                _ => unreachable!("a delay is done in `mocked`"),
+            },
+            Some(Some(entry)) => self.replayed(entry, url, plan, 0),
             Some(None) if !tape.as_ref().is_some_and(|t| t.writes()) => Err(format!("replay: no recorded reply for {}", Self::label(url, plan)).into()),
             _ => match self.attempt(url, plan, conditions) {
                 // The server did not start the request (`GOAWAY`, a refused stream): any method may run again, once, on a new connection.
@@ -978,10 +1016,70 @@ impl Client {
             }
         };
         self.store_cookies(url, plan, &response);
+        if let Some(capture) = self.capture.as_ref().filter(|c| c.on()) {
+            body = Self::captured(capture, url, plan, &response, body);
+        }
         if let (Some(feed), Some(initiated)) = (&self.completions, initiated) {
             body.1 = Some(Box::new((feed.clone(), Completion { initiated, method: plan.method, url: url.to_string(), status: response.status })));
         }
         Ok((response, body, anonymous))
+    }
+
+    /// The answer of a rule to this request (see `routes.rs`). A `delay` sleeps here, and the request then goes on as if no rule matched.
+    fn mocked(&self, url: &Url, plan: &Plan) -> Option<routes::Answer> {
+        let routes = self.routes.as_ref().filter(|r| r.any())?;
+        let header = |name: &str| plan.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| *v);
+        let asked = routes::Asked {
+            method: plan.method.as_str(),
+            url,
+            origin: header("origin"),
+            credentials: plan.cookies.on,
+            preflight: header("access-control-request-method").map(|m| (m, header("access-control-request-headers"))),
+        };
+        match routes.answer(&asked)? {
+            routes::Answer::Delay { ms, .. } => {
+                routes.sleep(ms);
+                None
+            }
+            answer => Some(answer),
+        }
+    }
+
+    /// The failure that an `abort` rule gives, of the kind that `cause::kind` names. It leaves a timing record, as a failed try does.
+    fn aborted(url: &Url, id: u64, fail: routes::Fail) -> Error {
+        use routes::Fail::*;
+        let text = format!("route #{id} ended the request");
+        let io = |k| io::Error::new(k, text.clone());
+        let e: Error = match fail {
+            Failed => Box::new(cause::Phase("connect", Box::new(io(ErrorKind::Other)))),
+            Refused => Box::new(cause::Phase("connect", Box::new(io(ErrorKind::ConnectionRefused)))),
+            Timeout => Box::new(cause::Phase("connect", Box::new(io(ErrorKind::TimedOut)))),
+            Dns => Box::new(cause::Phase("dns", Box::new(io(ErrorKind::NotFound)))),
+            Reset => Box::new(io(ErrorKind::ConnectionReset)),
+        };
+        if let Some(mut rec) = trace::begin(|| format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path)) {
+            (rec.error, rec.mock) = (Some(cause::describe(&*e)), id);
+            trace::push(*rec);
+        }
+        e
+    }
+
+    /// While capture is on, keep the request body now and give the reply body a wrapper that keeps its first bytes (see `capture.rs`).
+    fn captured(capture: &Arc<capture::Capture>, url: &Url, plan: &Plan, response: &Response, body: Body) -> Body {
+        let shown = format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path);
+        let Some(max) = capture.wants(&shown) else { return body };
+        let id = match trace::last_id() {
+            0 => trace::alloc_id(),
+            id => id,
+        };
+        let method = plan.method.as_str();
+        if !plan.body.is_empty() {
+            let n = plan.body.len().min(max);
+            let req = capture::Part { bytes: plan.body[..n].to_vec(), total: plan.body.len() as u64, ended: true, content_type: plan.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map_or_else(String::new, |(_, v)| v.to_string()) };
+            capture.put(id, method, 0, capture::Side::Request, req);
+        }
+        let part = capture::Part { content_type: response.header("content-type").unwrap_or_default().to_string(), ..capture::Part::default() };
+        Body::new(Source::Capture(Box::new(Cap { inner: body, capture: capture.clone(), id, method: method.to_string(), status: response.status, max, part, sent: false })))
     }
 
     /// The label of a request on the tape (see `replay.rs`).
@@ -990,7 +1088,7 @@ impl Client {
     }
 
     /// Answer a request from the tape: no DNS, no socket. The reply is as `attempt` gives it, with its body in memory.
-    fn replayed(&mut self, entry: replay::Entry, url: &Url, plan: &Plan) -> Result<(Response, Body), Error> {
+    fn replayed(&mut self, entry: replay::Entry, url: &Url, plan: &Plan, mock: u64) -> Result<(Response, Body), Error> {
         if let Some(error) = entry.error {
             return Err(error.into());
         }
@@ -999,7 +1097,7 @@ impl Client {
         }
         // The reply shows in the timing records (`BARE_NET_TRACE`, the `network` list of a driver report) with no time: nothing was waited for.
         if let Some(mut rec) = trace::begin(|| format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path)) {
-            (rec.status, rec.bytes) = (entry.status, entry.body.len() as u64);
+            (rec.status, rec.bytes, rec.mock) = (entry.status, entry.body.len() as u64, mock);
             trace::push(*rec);
         }
         let response = Response { status: entry.status, headers: entry.headers, body: Vec::new(), close: entry.close };
@@ -1183,7 +1281,8 @@ impl Client {
     /// copy is asked about (`If-None-Match`, `If-Modified-Since`): on a 304 the stored body answers, with the headers of the 304.
     fn hop_stream(&mut self, url: &Url, plan: &Plan) -> Result<(Arc<Response>, Body, Option<bool>), Error> {
         let memory = |response: Arc<Response>| (response.clone(), Body::new(Source::Memory(response, 0)), None);
-        let (key, found) = if plan.cacheable() { self.lookup(url, plan) } else { (None, Lookup::Miss) };
+        let cacheable = plan.cacheable() && !self.routed(url, plan);
+        let (key, found) = if cacheable { self.lookup(url, plan) } else { (None, Lookup::Miss) };
         let stale = match found {
             Lookup::Fresh(response) => return Ok(memory(response)),
             Lookup::Stale(response) => Some((questions(&response), Arc::downgrade(&response))),
@@ -1204,7 +1303,7 @@ impl Client {
             }
             self.forget(key);
         }
-        Ok((Arc::new(response), body, plan.cacheable().then_some(anonymous)))
+        Ok((Arc::new(response), body, cacheable.then_some(anonymous)))
     }
 
     /// Fetch a URL, and give the body as a `Body` that reads from the connection while the caller reads. The caller can
@@ -1482,7 +1581,7 @@ fn accept_encoding(scheme: Scheme, host: &str) -> Option<&'static str> {
 fn h2_headers<'a>(url: &'a Url, plan: &'a Plan, conditions: &'a str, authority: &'a str, length: &'a str) -> Vec<(&'a str, &'a str)> {
     let mut headers = vec![(":method", plan.method.as_str()), (":scheme", "https"), (":authority", authority), (":path", url.path.as_str())];
     if !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
-        headers.push(("user-agent", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| i.user_agent)));
+        headers.push(("user-agent", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| &*i.user_agent)));
     }
     for (name, value) in hints(url, plan) {
         headers.push((name, value));
@@ -1513,7 +1612,7 @@ fn request_head(url: &Url, plan: &Plan, conditions: &str, extra: usize) -> Vec<u
     // `Host:` says which site we want. One server can host many sites.
     // There is no `Connection:` header. For HTTP/1.1 "keep the connection" is the default.
     if !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
-        let _ = write!(out, "User-Agent: {}\r\n", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| i.user_agent));
+        let _ = write!(out, "User-Agent: {}\r\n", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| &*i.user_agent));
     }
     for (name, value) in hints(url, plan) {
         let _ = write!(out, "{name}: {value}\r\n");
@@ -1852,6 +1951,8 @@ enum Source {
     Cut(io::Cursor<Vec<u8>>, String),
     /// A body that is being recorded (see `replay.rs`).
     Tap(Box<Tap>),
+    /// A body that an agent can read back (see `capture.rs`).
+    Capture(Box<Cap>),
 }
 
 /// Streaming wire-body accounting. No response data is retained.
@@ -1935,6 +2036,51 @@ impl Drop for Tap {
             self.entry.cut = "TimedOut".into();
         }
         self.save();
+    }
+}
+
+/// Reads the body below it, and keeps its first `max` bytes. At the end of the body, or an error, or when the body is dropped, they go
+/// to the ring of the capture.
+struct Cap {
+    inner: Body,
+    capture: Arc<capture::Capture>,
+    id: u64,
+    method: String,
+    status: u16,
+    max: usize,
+    part: capture::Part,
+    sent: bool,
+}
+
+impl Cap {
+    fn send(&mut self) {
+        if !std::mem::replace(&mut self.sent, true) {
+            self.capture.put(self.id, &self.method, self.status, capture::Side::Response, std::mem::take(&mut self.part));
+        }
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let r = self.inner.read(out);
+        match &r {
+            Ok(0) if !out.is_empty() => {
+                self.part.ended = true;
+                self.send();
+            }
+            Ok(n) => {
+                self.part.total += *n as u64;
+                let room = self.max.saturating_sub(self.part.bytes.len()).min(*n);
+                self.part.bytes.extend_from_slice(&out[..room]);
+            }
+            Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => self.send(),
+            Err(_) => {}
+        }
+        r
+    }
+}
+
+impl Drop for Cap {
+    fn drop(&mut self) {
+        self.send();
     }
 }
 
@@ -2224,6 +2370,7 @@ impl Body {
             Source::Live(live) => &mut live.rec,
             Source::H2(stream) => &mut stream.rec,
             Source::Tap(tap) => return tap.inner.note(e),
+            Source::Capture(cap) => return cap.inner.note(e),
             _ => return,
         };
         if let Some(r) = rec {
@@ -2243,6 +2390,7 @@ impl Body {
             Source::Decoded(decoded) => return decoded.read(out),
             Source::H2(stream) => return stream.read(out),
             Source::Tap(tap) => return tap.read(out),
+            Source::Capture(cap) => return cap.read(out),
             Source::Cut(bytes, kind) => {
                 return match bytes.read(out)? {
                     0 if !out.is_empty() => Err(io::Error::new(
@@ -2328,6 +2476,7 @@ impl Body {
             Source::Live(live) => live.limited = false,
             Source::H2(stream) => stream.unlimited(),
             Source::Tap(tap) => tap.inner.unlimited(),
+            Source::Capture(cap) => cap.inner.unlimited(),
             Source::Memory(..) | Source::Decoded(_) | Source::Cut(..) => {}
         }
     }
@@ -2344,6 +2493,7 @@ impl Body {
             // The length on the wire is not the length of the decoded body.
             Source::Decoded(_) | Source::Cut(..) => 0,
             Source::Tap(tap) => tap.inner.size_hint(),
+            Source::Capture(cap) => cap.inner.size_hint(),
         }
     }
 }
@@ -2472,7 +2622,7 @@ mod tests {
 
     #[test]
     fn a_browser_identity_gives_the_user_agent_and_the_hints_of_https_requests() {
-        let ident = Some(Arc::new(Identity { user_agent: "UA/1", hints: vec![("sec-ch-ua", "\"A\";v=\"1\"".into()), ("sec-ch-ua-mobile", "?0".into())] }));
+        let ident = Some(Arc::new(Identity { user_agent: "UA/1".into(), hints: vec![("sec-ch-ua", "\"A\";v=\"1\"".into()), ("sec-ch-ua-mobile", "?0".into())] }));
         let plan = |headers: &'static [(&'static str, &'static str)], ident: Option<Arc<Identity>>| Plan { method: Method::Get, headers: Cow::Borrowed(headers), body: b"", cookies: Default::default(), ident };
         let text = |url: &str, plan: &Plan| String::from_utf8(request_head(&Url::parse(url).unwrap(), plan, "", 0)).unwrap();
         // No identity: `bare/0.1` and no hints.

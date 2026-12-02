@@ -588,7 +588,7 @@ pub(crate) struct Fetch<E: Eng> {
 impl<E: Eng> Default for Fetch<E> {
     fn default() -> Fetch<E> {
         let mut client = Client::new();
-        client.set_identity(crate::browser_web::wire_identity());
+        client.set_identity(crate::browser_web::wire_identity(None));
         Fetch { st: RefCell::default(), lim: Cell::new(FetchLimits::default()), client: RefCell::new(client), protos: OnceCell::new(), fixed: RefCell::default(), json_parse: OnceCell::new(), json_stringify: OnceCell::new(), drain: OnceCell::new(), live: Cell::new(false), sockets: RefCell::default(), next_socket: Cell::new(0) }
     }
 }
@@ -691,6 +691,9 @@ fn dup(u: &Url) -> Url {
 
 /// `scheme://host:port`, no path and no query: safe for a diagnostic.
 pub(crate) fn origin(u: &Url) -> String {
+    if crate::browser_doc_url::is_opaque(u) {
+        return "null".into();
+    }
     let u = Url { scheme: u.scheme, host: u.host.clone(), port: u.port, path: String::new() };
     u.to_string()
 }
@@ -1018,7 +1021,8 @@ impl<E: Eng> Dom<E> {
     pub(crate) fn fetch_base(&self) -> Option<Url> {
         let configured = self.fetch.st.borrow().base.as_ref().map(dup)?;
         let nav = self.nav.s.borrow();
-        Some(nav.entries.get(nav.cur).map(|e| dup(&e.url.u)).unwrap_or(configured))
+        // The record of `about:blank` holds the whole URL as its path: the configured base (`doc_url`) is the one to join with.
+        Some(nav.entries.get(nav.cur).filter(|e| !e.url.is_alt()).map(|e| dup(&e.url.u)).unwrap_or(configured))
     }
 
     fn resolve_url(&self, it: &mut E::Vm, s: &str) -> R<E, Url> {
@@ -2817,11 +2821,11 @@ fn build_response<E: Eng>(d: &Dom<E>, it: &mut E::Vm, status: u16, url: Url, red
 impl<E: Eng> Browser<E> {
     /// Set the document origin and the HTTP client. Call it before scripts run. Without it, `fetch` is `Unsupported`.
     pub fn configure_fetch(&mut self, cfg: FetchConfig) -> Result<(), String> {
-        let base = cfg.base_url.as_deref().map(Url::parse).transpose()?;
+        let base = cfg.base_url.as_deref().map(crate::browser_doc_url::doc_url).transpose()?;
         let f = &self.dom.fetch;
         f.lim.set(cfg.limits);
         let mut client = cfg.client;
-        client.set_identity(crate::browser_web::wire_identity());
+        client.set_identity(crate::browser_web::wire_identity(self.dom.emu.borrow().as_deref()));
         client.set_site(base.as_ref().map(bare_net::cookie::site_of));
         // `document.cookie` uses the jar of the client that `fetch` uses (`run_page` makes all clients of a page share one).
         self.dom.nav.s.borrow_mut().store.use_jar(client.jar());

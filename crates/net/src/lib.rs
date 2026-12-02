@@ -1,6 +1,9 @@
 //! Networking: turn a URL into the bytes of a page.
 
 pub mod blocklist;
+pub mod capture;
+#[cfg(test)]
+mod capture_tests;
 pub mod cause;
 pub mod cookie;
 pub mod dns;
@@ -13,6 +16,9 @@ pub mod parallel;
 #[cfg(test)]
 mod parallel_wake_tests;
 pub mod replay;
+pub mod routes;
+#[cfg(test)]
+mod routes_tests;
 pub mod tcp;
 pub mod trace;
 pub mod vclock;

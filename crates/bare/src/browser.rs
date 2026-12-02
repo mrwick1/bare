@@ -782,6 +782,8 @@ pub struct Dom<E: Eng = New> {
     pub(crate) scripts: crate::browser_loader::Scripts<E>,
     /// `matchMedia`, `classList`, `getElementsBy*` (`browser_platform.rs`).
     pub(crate) plat: crate::browser_platform::Platform<E>,
+    /// What the session pretends to be (`emulation.rs`). `None` for the real browser.
+    pub(crate) emu: RefCell<Option<Rc<crate::emulation::Emulation>>>,
     /// `HTMLElement.style` / `CSSStyleDeclaration` (`browser_style.rs`).
     pub(crate) style: crate::browser_style::Style<E>,
     /// `getComputedStyle` and its sheet state (`browser_computed.rs`).
@@ -1321,18 +1323,25 @@ fn ensure_screen<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
 
 crate::browser_lazy::lazy_global!(lazy_screen, "Screen", ensure_screen, |d| d.screen_iface.get().expect("made").ctor);
 
-// The virtual display has the default headless dimensions. Viewport resizing does not resize it.
+// The virtual display has the default headless dimensions, or the size of the emulated device (`emulation.rs`). Viewport resizing does not resize it.
 #[cold]
 fn window_screen<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     let proto = screen_iface(d, it)?.proto;
     let o = d.obj(it, proto)?;
     crate::browser_lazy::tag(d, it, o, "Screen")?;
-    for (name, value) in [("width", 1280.0), ("height", 800.0), ("availWidth", 1280.0), ("availHeight", 800.0), ("availLeft", 0.0), ("availTop", 0.0), ("colorDepth", 24.0), ("pixelDepth", 24.0)] {
+    let (w, h) = d.emu.borrow().as_ref().and_then(|e| e.screen).unwrap_or((1280.0, 800.0));
+    let (w, h) = (f64::from(w), f64::from(h));
+    for (name, value) in [("width", w), ("height", h), ("availWidth", w), ("availHeight", h), ("availLeft", 0.0), ("availTop", 0.0), ("colorDepth", 24.0), ("pixelDepth", 24.0)] {
         let k = d.key(it, name)?;
         it.define_data(o, k, E::num(value), false, true, true)?;
     }
     let k = d.key(it, "screen")?;
     it.define_data(it.global_object(), k, E::obj_raw(o), true, false, true)
+}
+
+/// Make `window.screen` again, for the size of the emulated device.
+pub(crate) fn define_screen<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
+    window_screen(d, it)
 }
 
 impl<E: Eng> Dom<E> {
@@ -2084,6 +2093,7 @@ impl<E: Eng> Browser<E> {
             nav: Default::default(),
             scripts: Default::default(),
             plat: Default::default(),
+            emu: RefCell::new(None),
             style: Default::default(),
             computed: Default::default(),
             cssom: Default::default(),

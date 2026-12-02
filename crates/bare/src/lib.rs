@@ -6,6 +6,7 @@
 #![allow(type_alias_bounds)]
 
 pub mod browser;
+pub mod emulation;
 pub mod eng;
 pub mod browser_any;
 pub mod eng_new;
@@ -324,6 +325,7 @@ mod browser_idb_log_rows_tests;
 mod browser_idb_worker_tests;
 pub mod resources;
 mod browser_loader;
+pub mod browser_doc_url;
 mod browser_shims;
 mod browser_websocket;
 mod browser_gaps;
@@ -331,10 +333,13 @@ pub use browser_loader::{CssStats, Fatal, Input, Intercept, NavStop, PageConfig,
 pub mod browser_session;
 pub mod downloads;
 pub use downloads::{Download, DownloadState, Downloads};
+pub use emulation::Emulation;
 #[cfg(test)]
 mod browser_any_stats_tests;
 #[cfg(test)]
 mod browser_session_tests;
+#[cfg(test)]
+mod browser_routes_tests;
 #[cfg(test)]
 mod browser_stream_tests;
 #[cfg(test)]
@@ -355,6 +360,8 @@ mod browser_canvas_images_tests;
 mod browser_canvas_jpeg_tests;
 #[cfg(test)]
 mod browser_platform_tests;
+#[cfg(test)]
+mod emulation_media_tests;
 mod browser_style;
 mod browser_style_block;
 pub mod browser_computed;
@@ -475,6 +482,16 @@ mod browser_computed_chain_tests;
 #[cfg(test)]
 mod browser_computed_radius_tests;
 #[cfg(test)]
+mod browser_computed_text_overflow_tests;
+#[cfg(test)]
+mod browser_computed_line_clamp_tests;
+#[cfg(test)]
+mod browser_rects_turn_tests;
+#[cfg(test)]
+mod browser_rects_warp_tests;
+#[cfg(test)]
+mod browser_computed_transform_origin_tests;
+#[cfg(test)]
 mod browser_computed_pseudo_tests;
 #[cfg(test)]
 mod browser_computed_dash_tests;
@@ -549,6 +566,8 @@ mod browser_child_tests;
 mod browser_child_blob_tests;
 #[cfg(test)]
 mod agent_open_tests;
+#[cfg(test)]
+mod browser_doc_blank_tests;
 #[cfg(test)]
 mod browser_broadcast_pages_tests;
 #[cfg(test)]

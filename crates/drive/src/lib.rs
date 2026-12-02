@@ -12,9 +12,17 @@ pub mod state;
 pub mod steps;
 pub mod suite;
 pub use bare::browser_navigation::Permission;
-pub use bare::{DownloadState, Downloads};
+pub use bare::{DownloadState, Downloads, Emulation};
 pub use bare::profile;
 #[cfg(test)]
 mod state_permissions_tests;
 #[cfg(test)]
 mod steps_notification_tests;
+#[cfg(test)]
+mod diag_body_tests;
+#[cfg(test)]
+mod steps_route_tests;
+#[cfg(test)]
+mod diag_facts_tests;
+#[cfg(test)]
+mod diag_peek_tests;

@@ -133,22 +133,22 @@ impl Host {
     /// An `open` is a new tab of one browser, in a window too: empty storage, and the connections and the HTTP cache of `net`.
     /// `state`: the saved session to start from (`None`: empty storage). `profile`: the page saves its storage there.
     #[allow(clippy::too_many_arguments)]
-    fn open(&mut self, url: &str, size: (u32, u32), window: bool, net: &bare_net::http::Client, state: Option<StorageState>, downloads: Option<bare::Downloads>, wake: Option<Wake>, profile: Option<Profile>) -> Result<(), String> {
+    fn open(&mut self, url: &str, size: (u32, u32), window: bool, net: &bare_net::http::Client, state: Option<StorageState>, downloads: Option<bare::Downloads>, wake: Option<Wake>, profile: Option<Profile>, emulation: Option<bare::Emulation>) -> Result<(), String> {
         match self {
             // The new page takes the size of the window, not `size`: the compositor can have resized the window, and the window loop
             // calls `resize` only when the window size changes.
             Host::Window(r) => {
                 let (url, net) = (url.to_string(), net.fork());
-                r.call(move |p| p.reopen_in_with(&url, &net, state.as_ref(), downloads, profile))?
+                r.call(move |p| p.reopen_in_with(&url, &net, state.as_ref(), downloads, profile, emulation))?
             }
             _ if window => {
-                *self = Host::Window(Remote::open_with(url, size, net, state, downloads, profile)?);
+                *self = Host::Window(Remote::open_with(url, size, net, state, downloads, profile, emulation)?);
                 Ok(())
             }
             _ => {
                 // The old page ends first, so the two pages do not share the peak of memory. A failed open leaves no page.
                 *self = Host::None;
-                let mut p = Page::open_in_with(url, size, net, state.as_ref(), downloads, profile)?;
+                let mut p = Page::open_in_with(url, size, net, state.as_ref(), downloads, profile, emulation)?;
                 p.quiet = true;
                 if let Some(w) = wake {
                     p.wake_on_done(move || w());
@@ -342,7 +342,7 @@ impl EventState {
                         let mut client = net.fork();
                         // Keep the tab's requests separate from the opener's completion assertions.
                         client.stop_tracking_completions();
-                        tab.load = Page::open_in_with(&tab.url, size, &client, state.as_ref(), None, None).map(|mut p| {
+                        tab.load = Page::open_in_with(&tab.url, size, &client, state.as_ref(), None, None, None).map(|mut p| {
                             p.quiet = true;
                             TabLoad::Loading(Box::new(p))
                         }).unwrap_or(TabLoad::Failed);
@@ -385,6 +385,8 @@ pub struct Session {
     preload: Option<StorageState>,
     /// The opener of the next popup document, consumed by the first open.
     popup_opener: Option<PopupOpener>,
+    /// What each `open` pretends to be (`set_emulation`).
+    emulation: Option<bare::Emulation>,
     // The profile that each `open` starts from and saves to (`Session::use_profile`).
     profile: Option<Profile>,
     /// The last console entries and network records, kept after `drain` (the `console`, `network` and `diagnose` tools read it).
@@ -405,15 +407,48 @@ impl Session {
 
     /// A session that uses `net`: a caller that keeps one client for many sessions (the MCP server) shares its connections and its reply
     /// cache between them. Each document still has its own cookie jar and storage.
-    pub fn with_client(opt: &Options, net: bare_net::http::Client) -> Session {
+    pub fn with_client(opt: &Options, mut net: bare_net::http::Client) -> Session {
+        // Each session has its own body capture (off until the agent turns it on): the forks of `net` share it.
+        net.use_capture(Default::default());
+        net.use_routes(Default::default());
         bare_net::trace::enable();
         let _ = bare_net::trace::take();
         let rep = Report { ok: true, steps: Vec::new(), failure: None, logs: Vec::new(), net: Vec::new(), ms: 0.0, window: opt.window, ticks: Ticks::default(), cookies: Vec::new() };
-        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
+        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, emulation: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
+    }
+
+    /// The rules that mock requests of this session (`route`).
+    pub fn routes(&self) -> &std::sync::Arc<bare_net::routes::Routes> {
+        self.net.routes().expect("with_client sets it")
+    }
+
+    /// The body capture of this session (`network capture=on`).
+    pub fn capture(&self) -> &std::sync::Arc<bare_net::capture::Capture> {
+        self.net.capture().expect("with_client sets it")
     }
 
     pub fn set_popup_opener(&mut self, opener: PopupOpener) {
         self.popup_opener = Some(opener);
+    }
+
+    /// Pretend to be a device (`bare::Emulation`): the open page changes at once, and each later `open` starts with it (`None`: the real
+    /// browser). Gives the number of `change` events that fired at the page. Call it before the first `open` too: it applies to that page.
+    pub fn set_emulation(&mut self, e: Option<bare::Emulation>) -> Result<usize, String> {
+        self.emulation = e.clone();
+        match self.host {
+            Host::None => Ok(0),
+            _ => self.host.run(move |p| p.set_emulation(e))?,
+        }
+    }
+
+    /// Change the size of the open page. The next `open` starts at `opt.size`: the caller keeps that.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.host.run(move |p| p.set_size(width, height))
+    }
+
+    /// What `set_emulation` set.
+    pub fn emulation(&self) -> Option<&bare::Emulation> {
+        self.emulation.as_ref()
     }
 
     /// Enable the feeds requested by a step file before its first step. A suite starts a fresh session for each test.
@@ -636,7 +671,7 @@ impl Session {
             crate::snap::settle(p);
             let cpu = thread_cpu_ns();
             let (nodes, shown) = crate::snap::size(p).unwrap_or((0, 0));
-            crate::diag::Facts { url: p.url().unwrap_or_default(), load_error: p.load_error().map(str::to_string), stopped: p.stopped(), nodes, shown, cpu_ms: cpu as f64 / 1e6, pending: p.pending() }
+            crate::diag::Facts { url: p.url().unwrap_or_default(), load_error: p.load_error().map(str::to_string), stopped: p.stopped(), nodes, shown, cpu_ms: cpu as f64 / 1e6, pending: p.pending(), facts: crate::diag::facts(p) }
         })?;
         // The logs that the tick made are in the history after `with_refs`: read the report from it now.
         Ok(crate::diag::report(&self.hist, &f, &|s| red.clean(s)))
@@ -766,10 +801,10 @@ impl Session {
         let _context = bare_observe::process::enter(bare_observe::Ids { session: self.observe_id, step: Some(self.observe_step), ..Default::default() });
         let _observe = bare_observe::process::span("driver", "step");
         self.settle_pictures();
-        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, popup_opener, profile, hist, downloads, wake, ready_wait, events, bundle, .. } = self;
+        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, popup_opener, emulation, profile, hist, downloads, wake, ready_wait, events, bundle, .. } = self;
     let t0 = Instant::now();
     if let Some(events) = events
-        && !matches!(step.action, Action::Expect(_) | Action::ExpectEvent { .. } | Action::Shot(_) | Action::Timeout(_) | Action::SaveState(_))
+        && !matches!(step.action, Action::Expect(_) | Action::ExpectEvent { .. } | Action::Shot(_) | Action::Timeout(_) | Action::SaveState(_) | Action::Route(_) | Action::Unroute(_))
     {
         events.action = t0;
     }
@@ -814,6 +849,18 @@ impl Session {
             Action::Timeout(ms) => {
                 *timeout = Duration::from_millis(*ms);
                 break Ok(None);
+            }
+            Action::Route(spec) => match net.routes().expect("with_client sets it").add(spec.clone()) {
+                Ok(id) => break Ok(Some(format!("route #{id}"))),
+                Err(e) => break Err(fail("route", e)),
+            },
+            Action::Unroute(id) => {
+                let routes = net.routes().expect("with_client sets it");
+                break match id {
+                    None => Ok(Some(format!("removed {} routes", routes.clear()))),
+                    Some(id) if routes.remove(*id) => Ok(Some(format!("removed route #{id}"))),
+                    Some(id) => Err(fail("route", format!("no route #{id}: see the route tool, op list"))),
+                };
             }
             Action::ExpectEvent { check, since_test } => {
                 let Some(events) = events else { break Err(fail("expect", "event tracking was not enabled")); };
@@ -881,7 +928,7 @@ impl Session {
                     }
                     (st, _) => Ok(st),
                 });
-                let opened = from.and_then(|st| host.open(url, opt.size, opt.window, net, st, downloads.clone(), wake.clone(), profile.clone())).and_then(|_| {
+                let opened = from.and_then(|st| host.open(url, opt.size, opt.window, net, st, downloads.clone(), wake.clone(), profile.clone(), emulation.clone())).and_then(|_| {
                     let opener = popup_opener.take();
                     host.run(move |p| {
                         if let Some(opener) = opener {
@@ -1583,7 +1630,7 @@ fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &
                 let origins: std::collections::HashSet<&String> = st.local.iter().chain(&st.session).map(|(o, _)| o).collect();
                 return Ok(Some(format!("saved {} cookies, {} origins", st.cookies.len(), origins.len())));
             }
-            Action::Open(..) | Action::Timeout(_) | Action::ExpectEvent { .. } => unreachable!("the driver runs these"),
+            Action::Open(..) | Action::Timeout(_) | Action::ExpectEvent { .. } | Action::Route(_) | Action::Unroute(_) => unreachable!("the driver runs these"),
         }
         Ok(None)
     })();
