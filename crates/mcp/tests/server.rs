@@ -2587,7 +2587,7 @@ fn act_outcomes_keep_a_completed_navigation_when_layout_is_pending() {
         "op": "click", "loc": "role=link name=\"Stuck\""
     }}));
     assert_eq!(r["result"]["structuredContent"], json!({
-        "action_status": "completed", "page_status": "pending", "verification": "not_requested"
+        "action_status": "completed", "next_action": "refresh_observation", "page_status": "pending", "verification": "not_requested"
     }), "{r}");
     assert_eq!(r["result"]["isError"], false, "{r}");
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("no snapshot:"), "{r}");
