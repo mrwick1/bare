@@ -41,9 +41,9 @@ fn facts(url: String) -> String {
             let mut s = Session::new(&opt);
             let step = crate::steps::parse(&format!("open {url}"), &Default::default()).unwrap().remove(0);
             s.step(&step, &opt, &mut red);
-            let text = s.diagnose(&red).unwrap();
+            let text = s.diagnose(&red, &crate::diag::Sections { facts: true, ..Default::default() }).unwrap();
             let at = text.find("facts:").unwrap_or_else(|| panic!("no facts section:\n{text}"));
-            text[at..].lines().take_while(|l| !l.starts_with("verdict:")).collect::<Vec<_>>().join("\n")
+            text[at..].lines().take_while(|l| l.starts_with("facts:") || l.starts_with("  ")).collect::<Vec<_>>().join("\n")
         })
         .unwrap()
         .join()

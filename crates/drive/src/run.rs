@@ -666,15 +666,24 @@ impl Session {
     }
 
     /// The page facts for `diag::report`, after a tick that collects what arrived.
-    pub fn diagnose(&mut self, red: &Redactor) -> Result<String, String> {
+    pub fn diagnose(&mut self, red: &Redactor, sections: &crate::diag::Sections) -> Result<String, String> {
         let f = self.with_refs(|p, _| {
             crate::snap::settle(p);
             let cpu = thread_cpu_ns();
-            let (nodes, shown) = crate::snap::size(p).unwrap_or((0, 0));
-            crate::diag::Facts { url: p.url().unwrap_or_default(), load_error: p.load_error().map(str::to_string), stopped: p.stopped(), nodes, shown, cpu_ms: cpu as f64 / 1e6, pending: p.pending(), facts: crate::diag::facts(p) }
+            let (nodes, shown, challenge, password) = crate::diag::signals(p, true);
+            crate::diag::Facts { url: p.url().unwrap_or_default(), load_error: p.load_error().map(str::to_string), stopped: p.stopped(), nodes, shown, cpu_ms: cpu as f64 / 1e6, pending: p.pending(), facts: crate::diag::facts(p), loading: p.loading(), challenge, password }
         })?;
         // The logs that the tick made are in the history after `with_refs`: read the report from it now.
-        Ok(crate::diag::report(&self.hist, &f, &|s| red.clean(s)))
+        Ok(crate::diag::report(&self.hist, &f, sections, &|s| red.clean(s)))
+    }
+
+    /// The state of the page (`diag::state`), for a receipt: `ready`, `loading`, `empty`, `error(N)`, `blocked(captcha)`, `login` or `unknown`.
+    pub fn page_state(&mut self) -> String {
+        let f = self.with_refs(|p, _| {
+            let (nodes, shown, challenge, password) = crate::diag::signals(p, false);
+            crate::diag::Facts { url: p.url().unwrap_or_default(), load_error: p.load_error().map(str::to_string), stopped: None, nodes, shown, cpu_ms: 0.0, pending: Vec::new(), facts: Vec::new(), loading: p.loading(), challenge, password }
+        });
+        f.map_or_else(|_| "unknown".into(), |f| crate::diag::state(&self.hist, &f))
     }
 
     /// What the live page waits for (`Page::pending`), after a tick that collects what arrived.

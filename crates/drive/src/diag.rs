@@ -182,6 +182,67 @@ pub struct Facts {
     pub pending: Vec<bare::page::Waiting>,
     /// The lines of the `facts:` section (`facts`).
     pub facts: Vec<String>,
+    /// Is the document still loading?
+    pub loading: bool,
+    /// Does a known captcha or challenge frame or script sit in the DOM?
+    pub challenge: bool,
+    /// Does a password field sit in the DOM?
+    pub password: bool,
+}
+
+/// A page of more nodes than this is not a bare challenge or login page: a receipt does not look at it.
+const SMALL: usize = 300;
+/// A page that shows this many items or fewer has little else than a challenge frame or a password form.
+const LITTLE: usize = 8;
+
+/// The DOM size of the page, how much it shows and the challenge and password signals. `full`: count what it shows also for a big page
+/// (a receipt skips that and takes a big page as not empty).
+pub fn signals(p: &mut bare::page::Page, full: bool) -> (usize, usize, bool, bool) {
+    use bare_html::dom::NodeData;
+    let nodes = p.inspect(|d, _| d.len()).unwrap_or(0);
+    if !full && nodes > SMALL {
+        return (nodes, usize::MAX, false, false);
+    }
+    let shown = crate::snap::size(p).map_or(0, |s| s.1);
+    let (challenge, password) = if nodes > SMALL {
+        (false, false)
+    } else {
+        p.inspect(|d, frame| {
+            let cx = crate::locate::Cx { doc: d, styles: &frame.styles };
+            let (mut challenge, mut password) = (false, false);
+            let mut stack = vec![d.root()];
+            while let Some(n) = stack.pop() {
+                stack.extend(d.flat_children(n));
+                if !matches!(d.data(n), NodeData::Element { .. }) {
+                    continue;
+                }
+                match cx.tag(n) {
+                    "iframe" | "script" => challenge |= cx.attr(n, "src").is_some_and(|s| ["challenges.cloudflare.com", "hcaptcha.com", "recaptcha.net", "google.com/recaptcha"].iter().any(|k| s.contains(k))),
+                    "input" => password |= cx.input_type(n) == "password",
+                    _ => {}
+                }
+            }
+            (challenge, password)
+        })
+        .unwrap_or_default()
+    };
+    (nodes, shown, challenge, password)
+}
+
+/// What the `diagnose` tool shows: the sections and the most items in each list.
+pub struct Sections {
+    pub render: bool,
+    pub console: bool,
+    pub network: bool,
+    /// The full `facts:` lines under render: documents, the URL, readiness, stylesheets, frame age, sockets. Too long for the default.
+    pub facts: bool,
+    pub max: usize,
+}
+
+impl Default for Sections {
+    fn default() -> Self {
+        Sections { render: true, console: true, network: true, facts: false, max: 3 }
+    }
 }
 
 /// The URL without its query and fragment.
@@ -234,64 +295,90 @@ fn base(u: &str) -> &str {
     u.split('#').next().unwrap_or(u)
 }
 
-/// The report: one line for each finding, then the verdict. `clean` removes the secrets.
-pub fn report(h: &History, f: &Facts, clean: &dyn Fn(&str) -> String) -> String {
-    let mut out: Vec<String> = Vec::new();
-    // The document: the last request for the URL of the page.
-    let doc = if f.url.is_empty() { h.recs().next() } else { h.recs().rfind(|r| base(&r.url) == base(&f.url)) };
-    let mut load = format!("document: {}", crate::run::safe_url(if f.url.is_empty() { doc.map_or("", |r| &r.url) } else { &f.url }));
-    if let Some(r) = doc {
-        load += &match &r.error {
-            Some(e) => format!(", failed: {}", short(e, 120)),
-            None => format!(", HTTP {}", r.status),
-        };
+/// The request of the document: the last one for the URL of the page.
+fn doc_rec<'a>(h: &'a History, f: &Facts) -> Option<&'a Rec> {
+    if f.url.is_empty() { h.recs().next() } else { h.recs().rfind(|r| base(&r.url) == base(&f.url)) }
+}
+
+/// The host of a URL, with no port.
+fn host(u: &str) -> &str {
+    let r = u.split_once("://").map_or(u, |x| x.1).split(['/', '?', '#']).next().unwrap_or("");
+    let r = r.rsplit('@').next().unwrap_or(r);
+    r.split(':').next().unwrap_or(r)
+}
+
+/// Is `u` of another site than the document `doc`? The same host, or a subdomain of it (or the reverse), is the same site.
+fn third(u: &str, doc: &str) -> bool {
+    let (a, b) = (host(u), host(doc));
+    !doc.is_empty() && !(a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}")))
+}
+
+/// A URL for a list: the path for the site of the document, host and path for another; no query, at most 48 characters of path.
+fn short_url(u: &str, doc: &str) -> String {
+    let u = origin_path(u);
+    let rest = u.split_once("://").map_or(u, |x| x.1);
+    let (h, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+    let path = if path.chars().count() > 48 { path.chars().take(48).collect::<String>() + "…" } else { path.to_string() };
+    if third(u, doc) { format!("{h}{path}") } else if path.is_empty() { "/".into() } else { path }
+}
+
+/// The state of the page, by rules: the HTTP status of the document, a captcha frame or script on a page that shows little, a document
+/// that still loads, a password field on a page that shows little, a page that shows nothing. `unknown`: no page.
+pub fn state(h: &History, f: &Facts) -> String {
+    let doc = doc_rec(h, f);
+    let status = f.load_error.as_deref().and_then(|e| e.strip_prefix("status ")).and_then(|n| n.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u16>().ok()).or_else(|| doc.filter(|r| r.error.is_none() && r.status >= 400).map(|r| r.status));
+    if let Some(s) = status {
+        format!("error({s})")
+    } else if f.load_error.is_some() || doc.is_some_and(|r| r.error.is_some()) {
+        "error(network)".into()
+    } else if f.url.is_empty() && doc.is_none() {
+        "unknown".into()
+    } else if f.challenge && f.shown <= LITTLE {
+        "blocked(captcha)".into()
+    } else if f.loading {
+        "loading".into()
+    } else if f.password && f.shown <= LITTLE {
+        "login".into()
+    } else if f.shown == 0 {
+        "empty".into()
+    } else {
+        "ready".into()
     }
-    if let Some(e) = &f.load_error {
-        load += &format!(", load error: {}", short(e, 160));
+}
+
+/// Add at most `max` items as list lines, then `+N more`.
+fn list(out: &mut Vec<String>, items: &[String], max: usize) {
+    out.extend(items.iter().take(max).map(|i| format!("  {i}")));
+    if items.len() > max {
+        out.push(format!("  +{} more", items.len() - max));
     }
-    if let Some(e) = &f.stopped {
-        load += &format!(", the page stopped: {}", short(e, 160));
-    }
-    out.push(load);
-    let (mut thrown, mut gaps) = (Vec::new(), Vec::new());
+}
+
+/// The report: the state and the verdict, then the sections that `o` names (render, console, network), each with its own finding. The
+/// verdict reads the render first: a page that rendered is not a network failure for a failed subresource. `clean` removes the secrets.
+pub fn report(h: &History, f: &Facts, o: &Sections, clean: &dyn Fn(&str) -> String) -> String {
+    let doc = doc_rec(h, f);
+    let doc_url = if f.url.is_empty() { doc.map_or("", |r| &r.url) } else { &f.url };
+    let (mut thrown, mut gaps, mut errs) = (Vec::new(), Vec::new(), Vec::new());
     for l in h.logs() {
-        let t = short(&l.text, 240);
+        let t = short(&l.text, 120);
         if uncaught(l) && !thrown.contains(&t) && f.load_error.as_deref() != Some(t.as_str()) {
             thrown.push(t.clone());
         }
         if matches!(l.level, "exception" | "page" | "error" | "warn") && gap(&t) && !gaps.contains(&t) {
-            gaps.push(t);
+            gaps.push(t.clone());
         }
-    }
-    for t in thrown.iter().take(5) {
-        out.push(format!("uncaught: {t}"));
-    }
-    for t in gaps.iter().take(5) {
-        out.push(format!("missing feature: {t}"));
+        if l.level == "error" && !uncaught(l) && !gap(&t) && !errs.contains(&t) {
+            errs.push(t);
+        }
     }
     let bad: Vec<&Rec> = h.recs().filter(|r| failed(r) && base(&r.url) != base(&f.url)).collect();
-    for k in ["script", "stylesheet", "image", "font", "fetch"] {
-        let of: Vec<&&Rec> = bad.iter().filter(|r| kind(&r.url) == k).collect();
-        if !of.is_empty() {
-            let first = of[0];
-            out.push(format!("failed {k}: {} ({} in all, first {})", crate::run::safe_url(&first.url), of.len(), first.error.clone().unwrap_or_else(|| first.status.to_string())));
-        }
-    }
-    // A request that has not ended after 5 s: it can hold the page for good (a long poll, a reply that never comes).
-    for w in f.pending.iter().filter(|w| w.age.as_secs() >= 5).take(3) {
-        out.push(format!("pending {}{}", waiting(w), if w.holds { ", holds the page" } else { "" }));
-    }
-    let empty = f.shown == 0;
-    if empty {
-        out.push("render: no visible text and no control".into());
-    }
-    out.push(format!("size: {} DOM nodes, page thread CPU {:.0} ms", f.nodes, f.cpu_ms));
-    if !f.facts.is_empty() {
-        out.push(format!("facts:\n{}", f.facts.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")));
-    }
+    let n3 = bad.iter().filter(|r| third(&r.url, doc_url)).count();
     let net_only = !bad.is_empty() && bad.iter().all(|r| r.error.is_some());
+    let empty = f.shown == 0;
+    let st = state(h, f);
     let verdict = if let Some(n) = f.load_error.as_deref().and_then(|e| e.strip_prefix("status ")) {
-        format!("site problem: the document answered HTTP {n}")
+        format!("site problem: the document answered HTTP {}", n.split(|c: char| !c.is_ascii_digit()).next().unwrap_or(n))
     } else if f.load_error.is_some() || doc.is_some_and(|r| r.error.is_some()) {
         "network: the document did not load".to_string()
     } else if f.stopped.is_some() {
@@ -302,18 +389,51 @@ pub fn report(h: &History, f: &Facts, clean: &dyn Fn(&str) -> String) -> String 
         format!("site problem: the script threw: {t}")
     } else if doc.is_some_and(|r| r.status >= 400) {
         format!("site problem: the document answered HTTP {}", doc.map_or(0, |r| r.status))
-    } else if net_only && empty {
+    } else if st.starts_with("blocked") || st == "login" {
+        format!("site problem: the page shows {st}, not its content")
+    } else if empty && net_only {
         "network: subresources failed and the page shows nothing".to_string()
-    } else if let Some(r) = bad.iter().find(|r| r.status >= 400) {
-        format!("site problem: {} answered HTTP {}", crate::run::safe_url(&r.url), r.status)
-    } else if net_only {
-        "network: a request failed".to_string()
+    } else if empty && let Some(r) = bad.iter().find(|r| r.status >= 400 && !third(&r.url, doc_url)) {
+        format!("site problem: {} answered HTTP {}", short_url(&r.url, doc_url), r.status)
     } else if empty {
         "unclear: the page shows nothing and no error was logged".to_string()
+    } else if !bad.is_empty() {
+        format!("unclear: the page rendered; {} of its requests failed ({} third-party), see network", bad.len(), n3)
     } else {
         "unclear: no failure seen".to_string()
     };
-    out.push(format!("verdict: {verdict}"));
+    let mut out = vec![format!("state: {st}"), format!("verdict: {verdict}")];
+    if o.render {
+        let ready = f.facts.iter().find_map(|l| l.strip_prefix("render ").or_else(|| l.strip_prefix("render: "))).unwrap_or("?");
+        let shown = if empty { "nothing visible".to_string() } else if f.shown == usize::MAX { "visible".to_string() } else { format!("{} visible items", f.shown) };
+        out.push(format!("render: {}, {} DOM nodes, {shown}, CPU {:.0} ms, {ready}", if f.loading { "loading" } else { "loaded" }, f.nodes, f.cpu_ms));
+        let more: Vec<String> = f.facts.iter().filter(|l| l.starts_with("stylesheet") || l.starts_with("socket")).cloned().collect();
+        list(&mut out, &more, o.max);
+        if o.facts && !f.facts.is_empty() {
+            out.push(format!("facts:\n{}", f.facts.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")));
+        }
+    }
+    if o.console {
+        let items: Vec<String> = thrown.iter().map(|t| format!("uncaught: {t}")).chain(gaps.iter().map(|t| format!("missing feature: {t}"))).chain(errs.iter().map(|t| format!("error: {t}"))).collect();
+        out.push(if items.is_empty() { "console: no errors".to_string() } else { format!("console: {} error(s)", items.len()) });
+        list(&mut out, &items, o.max);
+    }
+    if o.network {
+        let head = match doc {
+            Some(r) => r.error.as_ref().map_or_else(|| format!("HTTP {}", r.status), |e| format!("failed: {}", short(e, 60))),
+            None => "none seen".into(),
+        };
+        out.push(format!("network: document {head}; {} failed ({} first-party, {n3} third-party)", bad.len(), bad.len() - n3));
+        let mut items: Vec<String> = f.pending.iter().filter(|w| w.age.as_secs() >= 5).map(|w| format!("pending {}{}", waiting(w), if w.holds { ", holds the page" } else { "" })).collect();
+        for r in &bad {
+            let what = r.error.as_ref().map_or_else(|| r.status.to_string(), |e| short(e.split(':').next().unwrap_or(e), 40));
+            let it = format!("{} {} {what} {}", if third(&r.url, doc_url) { "3p" } else { "1p" }, kind(&r.url), short_url(&r.url, doc_url));
+            if !items.contains(&it) {
+                items.push(it);
+            }
+        }
+        list(&mut out, &items, o.max);
+    }
     clean(&out.join("\n"))
 }
 
