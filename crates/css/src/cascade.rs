@@ -3242,6 +3242,7 @@ fn initial(p: Property) -> Value {
         Opacity => Value::Number(1.0),
         Appearance => Value::Keyword(K::None),
         PointerEvents | Cursor | UserSelect | ScrollbarWidth => Value::Keyword(K::Auto),
+        TextOverflow => Value::Keyword(K::Clip),
         BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius => px(0.0),
         BorderSpacingH | BorderSpacingV => px(0.0),
         TranslateX | TranslateY => px(0.0),

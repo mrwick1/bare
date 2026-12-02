@@ -224,6 +224,7 @@ properties! {
     Content => "content",
     BackdropFilter => "backdrop-filter",
     ScrollbarWidth => "scrollbar-width",
+    TextOverflow => "text-overflow",
 }
 
 impl Property {
@@ -331,7 +332,7 @@ keywords! {
     VisibleFill => "visiblefill", VisibleStroke => "visiblestroke",
     Contain => "contain", Cover => "cover", ScaleDown => "scale-down", Repeat => "repeat", NoRepeat => "no-repeat",
     RepeatX => "repeat-x", RepeatY => "repeat-y", Default => "default", Pointer => "pointer",
-    Monospace => "monospace", SansSerif => "sans-serif", Serif => "serif",
+    Ellipsis => "ellipsis", Monospace => "monospace", SansSerif => "sans-serif", Serif => "serif",
 }
 
 /// The value of one property. It does not say which property: a `Declared` has that.
@@ -1136,7 +1137,7 @@ fn logical(name: &str) -> Option<&'static [Property]> {
 #[inline(never)]
 fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Value)) -> Option<bool> {
     use Property::*;
-    if !matches!(name.as_bytes().first(), Some(b'b' | b'm' | b's')) {
+    if !matches!(name.as_bytes().first(), Some(b'b' | b'm' | b's' | b't')) {
         return None;
     }
     let slice = parts.first_layer();
@@ -1149,7 +1150,7 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
         "mask-position" => position(slice, [MaskPositionX, MaskPositionY], emit),
         "background-repeat" => repeat(slice, BackgroundRepeat, emit),
         "mask-repeat" => repeat(slice, MaskRepeat, emit),
-        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" => {
+        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" => {
             let ([one], Some(p)) = (slice, Property::from_name(name)) else { return Some(false) };
             return Some(longhand(p, *one).map(|v| emit(p, v)).is_some());
         }
@@ -1801,6 +1802,7 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         Cursor => one_of(part, &[K::Auto, K::Default, K::Pointer]),
         // `thin` draws as `auto` (a gap). `none`: the box still scrolls, with no bar.
         ScrollbarWidth => one_of(part, &[K::Auto, K::Thin, K::None]),
+        TextOverflow => one_of(part, &[K::Clip, K::Ellipsis]),
         // A list of functions is read by `filter_declaration`.
         BackdropFilter => one_of(part, &[K::None]),
         // A list, read by `family` from the text of the value. It is no one part.
@@ -2250,6 +2252,7 @@ mod tests {
         assert_eq!(one("clear", "both"), Some(Value::Keyword(K::Both)));
         assert_eq!(one("text-align", "center"), Some(Value::Keyword(K::Center)));
         assert_eq!(one("white-space", "pre-wrap"), Some(Value::Keyword(K::PreWrap)));
+        assert_eq!(one("text-overflow", "ellipsis"), Some(Value::Keyword(K::Ellipsis)));
         assert_eq!(one("visibility", "hidden"), Some(Value::Keyword(K::Hidden)));
         assert_eq!(one("text-transform", "uppercase"), Some(Value::Keyword(K::Uppercase)));
         assert_eq!(one("box-sizing", "border-box"), Some(Value::Keyword(K::BorderBox)));
