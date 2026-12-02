@@ -302,6 +302,9 @@ struct Breaker<'c, 'a, const WRAPS: bool> {
     y: f32,
     any: bool,
     baseline: Option<f32>,
+    /// `-webkit-line-clamp`: the lines still to count (0: none, or counted), and where the last of them ends.
+    clamp: u32,
+    clamp_y: Option<f32>,
     /// Where the first line starts in the BFC, for the floats.
     bfc: (f32, f32),
     /// The room for this line next to the floats: where it starts (from the left of the block), and how wide it is.
@@ -436,6 +439,8 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         y: 0.0,
         any: false,
         baseline: None,
+        clamp: if own.picture_set() != 0 { match own.picture(Property::LineClamp) { Value::Number(n) => n as u32, _ => 0 } } else { 0 },
+        clamp_y: None,
         bfc,
         left: 0.0,
         avail: width,
@@ -569,7 +574,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
     b.commit();
     b.finish();
     let any = b.any;
-    Lines { height: if any { b.y } else { 0.0 }, any, baseline: b.baseline }
+    Lines { height: if any { b.clamp_y.unwrap_or(b.y) } else { 0.0 }, any, baseline: b.baseline }
 }
 
 impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
@@ -1049,6 +1054,12 @@ impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
             }
         }
         self.y += above + below;
+        if self.clamp != 0 {
+            self.clamp -= 1;
+            if self.clamp == 0 {
+                self.clamp_y = Some(self.y);
+            }
+        }
         self.baseline = Some(y + baseline);
         self.any = true;
     }

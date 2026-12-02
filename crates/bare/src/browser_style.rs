@@ -698,6 +698,7 @@ pub(crate) fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     props.push("content");
     // `text-overflow` is a picture property too: pages read it from `getComputedStyle`.
     props.push("text-overflow");
+    props.push("-webkit-line-clamp");
     let mut nm = String::new();
     // One scope for the 500 functions: a scope for each of them cost more than the functions.
     bare_js_api::enter(it, |s| {
