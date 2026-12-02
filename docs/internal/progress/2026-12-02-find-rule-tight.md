@@ -68,7 +68,7 @@ Held-out errors went from 70 to 33 (47% fewer). Dev went from 209 to 100 (52% fe
 
 ## What is left
 
-- 33 held-out errors (100 dev) remain. They are `absent_superset` (one strong row with a qualifier: "Red Atlas Annex" for "Red Atlas"),
+- 33 held-out errors (100 dev, 133 in all 1,000 cases) remain. They are `absent_superset` (one strong row with a qualifier: "Red Atlas Annex" for "Red Atlas"),
   `many_absent` (79 of 80, same cause) and 14 `absent_partial` with a lead of 1.5 or more. All have coverage 1 or a large margin. The
   8 features cannot tell a qualifier row from a true match. Step B tries features for that.
 - All 160 close cases stay `ambiguous`. Recall of correct winners stays 73 percent.
