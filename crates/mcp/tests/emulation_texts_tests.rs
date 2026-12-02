@@ -28,6 +28,6 @@ fn open_and_emulate_list_every_emulation_field_and_the_texts_say_how_they_work()
         assert!(emulate["description"].as_str().unwrap().contains(f), "the text of emulate does not name {f}");
     }
     assert!(open["description"].as_str().unwrap().contains("A new open starts a new session"));
-    assert!(emulate["description"].as_str().unwrap().contains("a new open does not keep it"));
+    assert!(emulate["description"].as_str().unwrap().contains("A new open does not keep it"));
     assert!(act["description"].as_str().unwrap().contains("one tap"));
 }
