@@ -104,6 +104,8 @@ pub enum Action {
     Check(Locator, bool),
     Hover(Locator),
     DblClick(Locator),
+    /// Press on the first element, move the pointer to the second, release.
+    Drag(Locator, Locator),
     /// Set the files of an `<input type=file>` from local paths.
     Upload(Locator, Vec<String>),
     /// A key at the focused element, or at the element of the locator (focused first).
@@ -285,6 +287,16 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
             },
             _ => return Err(format!("{verb} LOC")),
         },
+        "drag" => {
+            let (from, used) = locator(rest, vars)?;
+            match rest.get(used) {
+                Some(Word::Bare(t)) if t == "to" => match locator(&rest[used + 1..], vars) {
+                    Ok((to, n)) if used + 1 + n == rest.len() => Action::Drag(from, to),
+                    _ => return Err("drag LOC to LOC".into()),
+                },
+                _ => return Err("drag LOC to LOC".into()),
+            }
+        }
         "select" | "upload" => {
             let (loc, used) = locator(rest, vars)?;
             let vals = rest[used..].iter().map(|w| match w {
@@ -555,6 +567,8 @@ mod tests {
         assert_eq!(p("uncheck ref=e3"), Ok(Action::Check(Locator::Ref(3), false)));
         assert_eq!(p("hover text=\"Menu\""), Ok(Action::Hover(Locator::Text(Text::Is("Menu".into())))));
         assert_eq!(p("dblclick ref=e1"), Ok(Action::DblClick(Locator::Ref(1))));
+        assert_eq!(p("drag ref=e1 to css=\"#z\""), Ok(Action::Drag(Locator::Ref(1), Locator::Css("#z".into()))));
+        assert!(p("drag ref=e1").is_err());
         assert_eq!(p("upload css=\"input\" \"/a b/c.txt\" \"d.txt\""), Ok(Action::Upload(Locator::Css("input".into()), vec!["/a b/c.txt".into(), "d.txt".into()])));
         assert!(p("select ref=e1").is_err() && p("upload ref=e1 bare").is_err() && p("check ref=e1 \"x\"").is_err());
         assert_eq!(p("expect css=\"li\" count 3"), Ok(Action::Expect(Check::El(Locator::Css("li".into()), State::Count(3)))));

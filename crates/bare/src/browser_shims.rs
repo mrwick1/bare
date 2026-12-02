@@ -33,7 +33,7 @@ const SHIMS: [(&[&str], &str, &str); 13] = [
     (&STREAM_NAMES, "WritableStream", include_str!("shims/streams.js")),
     (&["CompressionStream", "DecompressionStream"], "CompressionStream", include_str!("shims/compression.js")),
     (&["caches", "CacheStorage", "Cache"], "caches", include_str!("shims/caches.js")),
-    (&["DataTransfer", "DataTransferItem", "DataTransferItemList", "ClipboardEvent"], "DataTransfer", include_str!("shims/clipboard.js")),
+    (&["DataTransfer", "DataTransferItem", "DataTransferItemList", "ClipboardEvent", "DragEvent"], "DataTransfer", include_str!("shims/clipboard.js")),
     (&["Touch", "TouchEvent"], "TouchEvent", include_str!("shims/touch.js")),
 ];
 

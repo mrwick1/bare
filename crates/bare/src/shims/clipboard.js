@@ -1,6 +1,7 @@
 // `DataTransfer`, `DataTransferItem`, `DataTransferItemList` and `ClipboardEvent` (HTML Standard, "Drag and drop" data store; Clipboard API
 // and events). Made at the first read of one of the names (`browser_shims.rs`). The value of the file is the helper that the host calls
 // for the copy, cut and paste keys (`browser_clipboard.rs`): it makes the events and reads the data back.
+// `DragEvent` and the drag helpers (`store`, `drag`, `effect`, `op`, `done`) serve `browser_ui/drag.rs`.
 // Gaps: `files` is an array with `item()`, not a `FileList`. `effectAllowed` and `dropEffect` are only stored. There is no drag image.
 (function () {
   'use strict';
@@ -159,7 +160,20 @@
   }
   Object.defineProperty(ClipboardEvent.prototype, Symbol.toStringTag, { value: 'ClipboardEvent', configurable: true });
 
-  [['DataTransfer', DataTransfer], ['DataTransferItem', DataTransferItem], ['DataTransferItemList', DataTransferItemList], ['ClipboardEvent', ClipboardEvent]].forEach(function (p) {
+  var D = new WeakMap();
+  class DragEvent extends MouseEvent {
+    constructor(type, init) {
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'DragEvent': 1 argument required, but only 0 present.");
+      super(type, init);
+      var d = init == null ? null : init.dataTransfer;
+      if (d != null && !S.has(d)) throw new TypeError("Failed to construct 'DragEvent': Failed to read the 'dataTransfer' property from 'DragEventInit': Failed to convert value to 'DataTransfer'.");
+      D.set(this, d == null ? null : d);
+    }
+    get dataTransfer() { if (!D.has(this)) throw illegal(); return D.get(this); }
+  }
+  Object.defineProperty(DragEvent.prototype, Symbol.toStringTag, { value: 'DragEvent', configurable: true });
+
+  [['DataTransfer', DataTransfer], ['DataTransferItem', DataTransferItem], ['DataTransferItemList', DataTransferItemList], ['ClipboardEvent', ClipboardEvent], ['DragEvent', DragEvent]].forEach(function (p) {
     Object.defineProperty(globalThis, p[0], { value: p[1], writable: true, enumerable: false, configurable: true });
   });
 
@@ -182,6 +196,34 @@
       S.get(dt).mode = 'ro';
       return new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt });
     },
+    // A drag store (read/write, `uninitialized`), with the data that the browser puts for a link or an image (`src`: the dragged element).
+    store: function (src) {
+      var dt = new DataTransfer();
+      S.get(dt).allowed = 'uninitialized';
+      var a = src.closest ? src.closest('a[href]') : null;
+      if (a) { dt.setData('text/uri-list', a.href); dt.setData('text/plain', a.href); }
+      else if (src.tagName === 'IMG' && src.src) { dt.setData('text/uri-list', src.src); dt.setData('text/plain', src.src); }
+      return dt;
+    },
+    // A drag event. The store is read/write at `dragstart`, read-only at `drop` and protected (no data, the types show) at the others.
+    drag: function (type, dt, x, y, buttons) {
+      S.get(dt).mode = type === 'dragstart' ? 'rw' : type === 'drop' ? 'ro' : 'wo';
+      var cancel = type !== 'dragleave' && type !== 'dragend';
+      return new DragEvent(type, { bubbles: true, cancelable: cancel, composed: true, clientX: x, clientY: y, screenX: x, screenY: y, buttons: buttons, dataTransfer: dt });
+    },
+    // Before `dragover`: the drop effect that the allowed effects give.
+    effect: function (dt) {
+      var s = S.get(dt), a = s.allowed;
+      s.drop = a === 'none' ? 'none' : a === 'move' ? 'move' : a === 'link' || a === 'linkMove' ? 'link' : 'copy';
+    },
+    // After a canceled `dragover` or `drop`: the drop effect when the allowed effects permit it, else `none`.
+    op: function (dt) {
+      var s = S.get(dt), a = s.allowed.toLowerCase();
+      if (!(s.drop !== 'none' && (a === 'all' || a === 'uninitialized' || a.indexOf(s.drop) >= 0))) s.drop = 'none';
+      return s.drop;
+    },
+    // The drop effect at `dragend`.
+    done: function (dt, effect) { S.get(dt).drop = effect; },
     // The string items of the store of `e`, as `[type, data, type, data, ...]`.
     read: function (e) {
       var out = [];

@@ -980,7 +980,7 @@ impl<E: Eng> Browser<E> {
     /// This does not replace the realm. Create a new Browser for a new document.
     /// Pending navigation requests and tasks of the old document are dropped.
     pub fn set_document_url(&mut self, url: &str) -> Result<(), String> {
-        let parsed = if crate::browser_doc_url::is_blank(url) { nu::parse_any(url, None) } else { nu::parse(url, None) };
+        let parsed = if crate::browser_doc_url::is_opaque_href(url) { nu::parse_any(url, None) } else { nu::parse(url, None) };
         let rec = parsed.map_err(|e| match e {
             UErr::Invalid => format!("not an absolute URL: {url}"),
             UErr::Scheme => "only http and https URLs are supported".to_string(),

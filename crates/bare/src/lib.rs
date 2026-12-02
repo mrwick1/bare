@@ -54,6 +54,8 @@ mod images;
 pub mod control;
 pub mod force;
 #[cfg(test)]
+mod control_drag_tests;
+#[cfg(test)]
 mod control_tests;
 #[cfg(test)]
 mod page_tests;
@@ -570,6 +572,8 @@ mod browser_child_blob_tests;
 mod agent_open_tests;
 #[cfg(test)]
 mod browser_doc_blank_tests;
+#[cfg(test)]
+mod browser_doc_data_tests;
 #[cfg(test)]
 mod browser_broadcast_pages_tests;
 #[cfg(test)]
