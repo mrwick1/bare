@@ -5,6 +5,7 @@
 
 mod bundle;
 pub mod diag;
+pub mod findmodel;
 pub mod locate;
 mod ranktext;
 pub mod run;
