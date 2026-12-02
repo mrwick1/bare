@@ -1,4 +1,4 @@
-//! `bare-drive [--out DIR] [--secrets FILE] [--var NAME=VALUE]... [--size WxH] [--timeout MS] [--repeat N] [--window] [--quiet] [--profile NAME] [--failure-bundle DIR] [--export-fixture-tape] STEPS`
+//! `bare-drive [--out DIR] [--secrets FILE] [--var NAME=VALUE]... [--size WxH] [--timeout MS] [--repeat N] [--window] [--quiet] [--profile NAME] [--profile-mode disk|memory] [--failure-bundle DIR] [--export-fixture-tape] STEPS`
 //!
 //! Runs the steps of the file STEPS (`steps.rs`) and prints the result as JSON on stdout (also `DIR/result.json`). A line for each step
 //! goes to stderr unless `--quiet`. Exit code: 0 all the steps passed, 1 a step failed, 2 a bad argument or step file.
@@ -20,7 +20,8 @@
 //! `--profile NAME`: each `open` starts from the cookies and `localStorage` of the profile NAME (a value with a path separator is a
 //! path), and the run saves them there (`bare::profile`). With no `--profile` the run uses the profile `default`; when another
 //! process holds it, the run goes on in memory and says so on stderr. An empty `BARE_DATA_DIR` turns the default off. A suite does
-//! not use a profile: its tests share a login through its state file.
+//! not use a profile: its tests share a login through its state file. `--profile-mode memory` (with no `--profile`) gives a clean run that reads and
+//! saves no profile.
 
 use bare_drive::run::{Options, Redactor, private_dir, run_in_with_bundle};
 use bare_drive::suite;
@@ -37,7 +38,7 @@ fn main() {
 }
 
 fn usage(e: &str) -> i32 {
-    eprintln!("bare-drive: {e}\nusage: bare-drive [--out DIR] [--secrets FILE] [--var NAME=VALUE]... [--size WxH] [--timeout MS] [--repeat N] [--window] [--quiet] [--profile NAME] [--failure-bundle DIR] [--export-fixture-tape] STEPS\n       bare-drive --suite DIR [--workers K|auto] [--test-timeout MS] [--login-each] [--only TEXT] [--perf] [--list] [--cold OUTDIR] [same options]");
+    eprintln!("bare-drive: {e}\nusage: bare-drive [--out DIR] [--secrets FILE] [--var NAME=VALUE]... [--size WxH] [--timeout MS] [--repeat N] [--window] [--quiet] [--profile NAME] [--profile-mode disk|memory] [--failure-bundle DIR] [--export-fixture-tape] STEPS\n       bare-drive --suite DIR [--workers K|auto] [--test-timeout MS] [--login-each] [--only TEXT] [--perf] [--list] [--cold OUTDIR] [same options]");
     2
 }
 
@@ -49,6 +50,7 @@ fn drive() -> i32 {
     let (mut perf, mut login_each, mut list) = (false, false, false);
     let mut pass: Vec<String> = Vec::new();
     let mut profile = None::<String>;
+    let mut memory = false;
     let mut failure_bundle = None::<std::path::PathBuf>;
     let (mut export_fixture, mut has_secrets) = (false, false);
     let mut args = std::env::args().skip(1);
@@ -76,6 +78,13 @@ fn drive() -> i32 {
                 "--window" => opt.window = true,
                 "--quiet" => opt.progress = false,
                 "--profile" => profile = Some(val()?),
+                "--profile-mode" => {
+                    memory = match val()?.as_str() {
+                        "disk" => false,
+                        "memory" => true,
+                        _ => return Err("--profile-mode disk|memory".into()),
+                    }
+                }
                 "--repeat" => repeat = val()?.parse().ok().filter(|&n| n > 0).ok_or("--repeat N, N > 0")?,
                 "--timeout" => {
                     let v = val()?;
@@ -114,6 +123,9 @@ fn drive() -> i32 {
         if let Err(e) = r {
             return usage(&e);
         }
+    }
+    if memory && profile.is_some() {
+        return usage("--profile-mode memory takes no --profile");
     }
     let export_tape = if export_fixture {
         if failure_bundle.is_none() || suite_dir.is_some() || repeat != 1 || has_secrets || profile.is_some()
@@ -193,7 +205,7 @@ fn drive() -> i32 {
     {
         return usage(&format!("{}: {e}", dir.display()));
     }
-    let profile = if export_fixture {
+    let profile = if export_fixture || memory {
         None
     } else {
         match bare::profile::Profile::choose(profile.as_deref()) {

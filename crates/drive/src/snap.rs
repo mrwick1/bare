@@ -648,11 +648,12 @@ fn budget(lines: Vec<String>, max: usize, page: Option<usize>) -> (String, Vec<b
         return (lines.join("\n"), shown);
     }
     // The cut line counts too: room for its longest form (all lines cut, the widest refs) comes off `max`.
-    let how = |next: usize| match page {
-        Some(_) => format!("find or read an element, snapshot with root=REF, or snapshot with offset={next}"),
+    // `root`: the ref of the row that holds the first cut line, as `snapshot root=eN`, which gives that part with its own budget.
+    let how = |next: usize, root: Option<&str>| match page {
+        Some(_) => root.map_or(format!("snapshot offset={next}"), |r| format!("snapshot root=e{r}, or snapshot offset={next}")),
         None => "pass a larger max_chars".into(),
     };
-    let room = max.saturating_sub(format!("\n… {} lines cut{}; use {} …", lines.len(), ref_span(lines), how(off + lines.len())).len());
+    let room = max.saturating_sub(format!("\n… {} lines cut{}; use {} …", lines.len(), ref_span(lines), how(off + lines.len(), Some("4294967295"))).len());
     let keep = if off > 0 { room } else { room * 4 / 5 };
     let (mut head, mut used) = (Vec::new(), 0);
     for l in lines {
@@ -677,7 +678,10 @@ fn budget(lines: Vec<String>, max: usize, page: Option<usize>) -> (String, Vec<b
     let span = ref_span(&lines[head.len()..lines.len() - tail.len()]);
     shown[off..off + head.len()].fill(true);
     shown[all - tail.len()..].fill(true);
-    let mut out = format!("{}\n… {cut} lines cut{span}; use {} …", head.join("\n"), how(off + head.len()));
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let first = &lines[head.len()];
+    let holder = lines[..head.len()].iter().rev().find(|l| indent(l) < indent(first) && l.contains("[e")).and_then(|l| l.split_once("[e")).and_then(|(_, t)| t.split(']').next());
+    let mut out = format!("{}\n… {cut} lines cut{span}; use {} …", head.join("\n"), how(off + head.len(), holder));
     if !tail.is_empty() {
         out.push('\n');
         out.push_str(&tail.join("\n"));
@@ -869,7 +873,7 @@ fn open_frames(p: &mut Page, refs: &mut Refs, rows: &[Row], marks: bool, body: S
         let Some((id, state, path)) = r.node.and_then(|n| p.frame_of(n)).filter(|(_, _, path)| frames.wants(path)) else { continue };
         let pad = indent(r.depth + 1);
         let got = if state == "loaded" {
-            within(p, refs, id, |cp, crefs| snapshot_inner(cp, crefs, mode, None, 0, max, false, false, frames).map(|(t, _)| t))
+            within(p, refs, id, |cp, crefs| snapshot_inner(cp, crefs, mode, None, 0, max, false, false, None, frames).map(|(t, _)| t))
                 .and_then(|t| t)
                 // The first three lines name the document: the iframe line has its address.
                 .map(|t| t.splitn(4, '\n').nth(3).unwrap_or("").to_string())
@@ -903,7 +907,13 @@ fn open_frames(p: &mut Page, refs: &mut Refs, rows: &[Row], marks: bool, body: S
 /// (or none), so it shows as changed next time. A snapshot with `root` leaves the baseline alone. A diff with no baseline (a new document,
 /// another mode) gives the full outline and says `reset:` and why.
 pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool) -> Result<String, String> {
-    snapshot_inner(p, refs, mode, root, offset, max, diff_only, false, &Frames::default()).map(|(text, _)| text)
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only, false, None, &Frames::default()).map(|(text, _)| text)
+}
+
+/// A diff against the revision `since` (`d<doc>`, `rev`) that an earlier reply printed. Only the last revision of the current document
+/// is a baseline: any other `since` gives the full outline and a `reset:` line that says why.
+pub fn snapshot_since(p: &mut Page, refs: &mut Refs, mode: Mode, since: (u32, u32), max: usize) -> Result<String, String> {
+    snapshot_inner(p, refs, mode, None, 0, max, true, false, Some(since), &Frames::default()).map(|(text, _)| text)
 }
 
 /// Bounded evidence from the snapshot. Page strings and field values stay in the text receipt.
@@ -920,18 +930,27 @@ pub struct Changes {
 }
 
 pub fn snapshot_with_changes(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool) -> Result<(String, Option<Changes>), String> {
-    snapshot_inner(p, refs, mode, root, offset, max, diff_only, root.is_none(), &Frames::default())
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only, root.is_none(), None, &Frames::default())
 }
 
 /// `snapshot_with_changes` (`summarize`: give the changes) that opens the frames of `frames` under their iframe lines.
-pub fn snapshot_frames(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, summarize: bool, frames: &Frames) -> Result<(String, Option<Changes>), String> {
-    snapshot_inner(p, refs, mode, root, offset, max, diff_only, summarize && root.is_none(), frames)
+pub fn snapshot_frames(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, summarize: bool, since: Option<(u32, u32)>, frames: &Frames) -> Result<(String, Option<Changes>), String> {
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only, summarize && root.is_none(), None, frames)
 }
 
-fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, summarize: bool, frames: &Frames) -> Result<(String, Option<Changes>), String> {
+fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, summarize: bool, since: Option<(u32, u32)>, frames: &Frames) -> Result<(String, Option<Changes>), String> {
     settle(p);
     let doc = p.generation();
     refs.sync(doc);
+    // A `since` that is not the last revision of this document is no baseline: drop the baseline, so the outline is full.
+    let stale = since.and_then(|(d, r)| match () {
+        _ if d != refs.doc => Some(format!("since d{d}:{r} is from another document (this is d{})", refs.doc)),
+        _ if r != refs.rev || refs.last.is_none() => Some(format!("since d{d}:{r} is not the last revision (this is d{d} rev {})", refs.rev)),
+        _ => None,
+    });
+    if stale.is_some() {
+        refs.last = None;
+    }
     let start = root.map(|r| refs.get(r, doc)).transpose()?;
     let clicks = p.browser().map(|b| b.listened(CLICKS)).unwrap_or_default();
     let mut items = Vec::new();
@@ -952,6 +971,7 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
     let mut prev = if full { refs.last.take() } else { None };
     let reset = if full && (diff_only || summarize) {
         match &prev {
+            None if stale.is_some() => Some("since_stale"),
             None => Some(if refs.replaced.is_some() && refs.rev == 1 { "document_changed" } else { "no_baseline" }),
             Some(s) if s.mode != mode => Some("mode_changed"),
             _ => None,
@@ -991,7 +1011,10 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
         let summed: HashSet<&str> = groups.iter().filter(|g| g.len() > 1).flatten().filter_map(|&i| rows[i].text.split_once(" \"").map(|(_, n)| n.split('"').next().unwrap_or(""))).collect();
         new_text.retain(|t| !summed.contains(t.as_str()));
         if changed == 0 && new_text.is_empty() && removed.is_empty() {
-            format!("no change ({} lines)\n{}", rows.len(), refs.doc_line())
+            match since {
+                Some(_) => format!("no change (d{} rev {})", refs.doc, refs.rev),
+                None => format!("no change ({} lines)\n{}", rows.len(), refs.doc_line()),
+            }
         } else {
             let mut out = String::new();
             if changed > 0 {
@@ -1023,10 +1046,23 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
     } else {
         listed = 0;
         let lines: Vec<String> = rows.iter().map(|r| r.render(refs_had_prev)).collect();
+        let why = if diff_only {
+            match reset {
+                Some("document_changed") => format!("reset: new document d{} replaces d{}; this is the full outline\n", refs.doc, refs.replaced.unwrap()),
+                Some("no_baseline") => "reset: no earlier snapshot of this document; this is the full outline\n".into(),
+                Some("mode_changed") => "reset: mode changed since the last snapshot; this is the full outline\n".into(),
+                Some("since_stale") => format!("reset: {}; this is the full outline\n", stale.as_deref().unwrap_or_default()),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        // The header and the reset line count against `max`: the whole reply stays within it.
+        let head = header(p, refs) + &why;
         let body = if lines.is_empty() {
             "(no elements: the page is empty, or it has not rendered yet)".into()
         } else {
-            let (body, shown) = budget(lines, max, Some(offset));
+            let (body, shown) = budget(lines, max.saturating_sub(head.len()), Some(offset));
             // The rows that `offset` skipped or the cut hid were not delivered. Only a complete outline accounts for removals; a partial one retains them.
             delivered = shown;
             if frames.any() { open_frames(p, refs, &rows, refs_had_prev, body, mode, max, frames) } else { body }
@@ -1034,17 +1070,7 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
         if offset == 0 && delivered.iter().all(|shown| *shown) {
             listed = removed.len();
         }
-        let why = if diff_only {
-            match reset {
-                Some("document_changed") => format!("reset: new document d{} replaces d{}; this is the full outline\n", refs.doc, refs.replaced.unwrap()),
-                Some("no_baseline") => "reset: no earlier snapshot of this document; this is the full outline\n".into(),
-                Some("mode_changed") => "reset: mode changed since the last snapshot; this is the full outline\n".into(),
-                _ => String::new(),
-            }
-        } else {
-            String::new()
-        };
-        header(p, refs) + &why + &body
+        head + &body
     };
     let changes = summarize.then(|| {
         const MAX_REFS: usize = 20;
