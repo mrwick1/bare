@@ -8,17 +8,17 @@ use serde_json::{Map, Value, json};
 /// The fields of `open` and `emulate` (not of `common`: the other tools keep their schema size). A JSON `null` clears a field.
 pub(crate) fn schema() -> Value {
     json!({
-        "device": {"type": "string", "enum": devices::names(), "description": "A preset: size, scale factor, user agent, touch. The fields below override it."},
-        "color_scheme": {"type": "string", "enum": ["light", "dark", "no-preference"], "description": "prefers-color-scheme (no-preference: what the desktop says)."},
+        "device": {"type": "string", "enum": devices::names(), "description": "Preset; the fields below override it."},
+        "color_scheme": {"type": "string", "enum": ["light", "dark", "no-preference"], "description": "prefers-color-scheme."},
         "reduced_motion": {"type": "string", "enum": ["reduce", "no-preference"], "description": "prefers-reduced-motion."},
-        "user_agent": {"type": "string", "description": "User-Agent, navigator.userAgent and appVersion. A string with iPhone or iPad has no client hints (no userAgentData); Android sets the hint platform."},
-        "device_scale_factor": {"type": "number", "description": "devicePixelRatio and the resolution media feature, 0.5 to 8. Layout and screenshots stay at 1x."},
-        "is_mobile": {"type": "boolean", "description": "userAgentData.mobile, sec-ch-ua-mobile, window.screen is the page size, and (pointer: coarse) unless has_touch is false."},
-        "has_touch": {"type": "boolean", "description": "maxTouchPoints 5, ontouchstart, (pointer: coarse), (hover: none)."},
-        "locale": {"type": "string", "description": "A BCP 47 tag such as fr-CA: navigator.language and languages, Accept-Language on every request (also to localhost), and the default locale of Intl. Intl has data for English only, so other languages format as en-US. Date.toLocaleString, Number.toLocaleString and localeCompare do not follow it."},
-        "geolocation": {"type": "object", "properties": {"latitude": {"type": "number"}, "longitude": {"type": "number"}, "accuracy": {"type": "number", "description": "Metres, default 0."}}, "required": ["latitude", "longitude"], "description": "The position that navigator.geolocation gives. Without geolocation_permission, it grants the permission. A watcher of a live page gets the new position at once. null clears it (error code 2 when the permission is granted)."},
-        "geolocation_permission": {"type": "string", "enum": ["granted", "denied"], "description": "The permission geolocation, for every origin of the session (also navigator.permissions.query). Not saved in a profile. denied gives error code 1. With no value and no position, the permission of the origin applies, else denied."},
-        "timezone": {"type": "string", "description": "An IANA zone such as Asia/Kolkata: the local zone of Date and the default zone of Intl.DateTimeFormat. It applies at once; a page that read a value keeps it."},
+        "user_agent": {"type": "string", "description": "User-Agent and navigator.userAgent. iPhone or iPad: no client hints."},
+        "device_scale_factor": {"type": "number", "description": "devicePixelRatio, 0.5 to 8. Layout and screenshots stay 1x."},
+        "is_mobile": {"type": "boolean", "description": "userAgentData.mobile, screen = page size, coarse pointer."},
+        "has_touch": {"type": "boolean", "description": "maxTouchPoints 5, ontouchstart, (pointer: coarse)."},
+        "locale": {"type": "string", "description": "BCP 47 tag (fr-CA): navigator.language, Accept-Language, Intl default (Intl formats English only)."},
+        "geolocation": {"type": "object", "properties": {"latitude": {"type": "number"}, "longitude": {"type": "number"}, "accuracy": {"type": "number", "description": "Metres, default 0."}}, "required": ["latitude", "longitude"], "description": "Position for navigator.geolocation; grants permission unless geolocation_permission is set. null clears."},
+        "geolocation_permission": {"type": "string", "enum": ["granted", "denied"], "description": "denied gives error code 1. Not saved in a profile."},
+        "timezone": {"type": "string", "description": "IANA zone (Asia/Kolkata) for Date and Intl; applies at once."},
     })
 }
 
