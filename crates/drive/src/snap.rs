@@ -549,11 +549,12 @@ fn budget(lines: Vec<String>, max: usize, page: Option<usize>) -> (String, Vec<b
         return (lines.join("\n"), shown);
     }
     // The cut line counts too: room for its longest form (all lines cut, the widest refs) comes off `max`.
-    let how = |next: usize| match page {
-        Some(_) => format!("find or read an element, snapshot with root=REF, or snapshot with offset={next}"),
+    // `root`: the ref of the row that holds the first cut line, as `snapshot root=eN`, which gives that part with its own budget.
+    let how = |next: usize, root: Option<&str>| match page {
+        Some(_) => root.map_or(format!("snapshot offset={next}"), |r| format!("snapshot root=e{r}, or snapshot offset={next}")),
         None => "pass a larger max_chars".into(),
     };
-    let room = max.saturating_sub(format!("\n… {} lines cut{}; use {} …", lines.len(), ref_span(lines), how(off + lines.len())).len());
+    let room = max.saturating_sub(format!("\n… {} lines cut{}; use {} …", lines.len(), ref_span(lines), how(off + lines.len(), Some("4294967295"))).len());
     let keep = if off > 0 { room } else { room * 4 / 5 };
     let (mut head, mut used) = (Vec::new(), 0);
     for l in lines {
@@ -578,7 +579,10 @@ fn budget(lines: Vec<String>, max: usize, page: Option<usize>) -> (String, Vec<b
     let span = ref_span(&lines[head.len()..lines.len() - tail.len()]);
     shown[off..off + head.len()].fill(true);
     shown[all - tail.len()..].fill(true);
-    let mut out = format!("{}\n… {cut} lines cut{span}; use {} …", head.join("\n"), how(off + head.len()));
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let first = &lines[head.len()];
+    let holder = lines[..head.len()].iter().rev().find(|l| indent(l) < indent(first) && l.contains("[e")).and_then(|l| l.split_once("[e")).and_then(|(_, t)| t.split(']').next());
+    let mut out = format!("{}\n… {cut} lines cut{span}; use {} …", head.join("\n"), how(off + head.len(), holder));
     if !tail.is_empty() {
         out.push('\n');
         out.push_str(&tail.join("\n"));
@@ -897,17 +901,6 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
     } else {
         listed = 0;
         let lines: Vec<String> = rows.iter().map(|r| r.render(refs_had_prev)).collect();
-        let body = if lines.is_empty() {
-            "(no elements: the page is empty, or it has not rendered yet)".into()
-        } else {
-            let (body, shown) = budget(lines, max, Some(offset));
-            // The rows that `offset` skipped or the cut hid were not delivered. Only a complete outline accounts for removals; a partial one retains them.
-            delivered = shown;
-            body
-        };
-        if offset == 0 && delivered.iter().all(|shown| *shown) {
-            listed = removed.len();
-        }
         let why = if diff_only {
             match reset {
                 Some("document_changed") => format!("reset: new document d{} replaces d{}; this is the full outline\n", refs.doc, refs.replaced.unwrap()),
@@ -919,7 +912,20 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
         } else {
             String::new()
         };
-        header(p, refs) + &why + &body
+        // The header and the reset line count against `max`: the whole reply stays within it.
+        let head = header(p, refs) + &why;
+        let body = if lines.is_empty() {
+            "(no elements: the page is empty, or it has not rendered yet)".into()
+        } else {
+            let (body, shown) = budget(lines, max.saturating_sub(head.len()), Some(offset));
+            // The rows that `offset` skipped or the cut hid were not delivered. Only a complete outline accounts for removals; a partial one retains them.
+            delivered = shown;
+            body
+        };
+        if offset == 0 && delivered.iter().all(|shown| *shown) {
+            listed = removed.len();
+        }
+        head + &body
     };
     let changes = summarize.then(|| {
         const MAX_REFS: usize = 20;
