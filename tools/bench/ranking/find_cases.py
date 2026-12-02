@@ -39,8 +39,8 @@ def evaluate(call, base, rows, detail=None):
                 scores[arm]["present_supported"] += supported and row["expected"] is not None
                 if detail is not None:
                     debug = re.search(r'\{"(?:candidates|features)".*\}$', reply, re.DOTALL)
-                    detail.append({"case": i, "expected": row["expected"], "pick": pick, "status": status and status[1],
-                                   "features": json.loads(debug[0])["features"] if debug else None})
+                    detail.append({"case": i, "site": row.get("site"), "kind": row.get("kind"), "expected": row["expected"], "pick": pick,
+                                   "status": status and status[1], "features": json.loads(debug[0])["features"] if debug else None})
             scores[arm]["hits"] += pick == row["expected"]
             scores[arm]["absent_false_picks"] += row["expected"] is None and pick is not None
         call("close")
@@ -52,6 +52,7 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("fixtures", type=Path)
     parser.add_argument("--features-out", type=Path, help="run with BARE_FIND_DEBUG and write the feature vector of each ranked case here")
+    parser.add_argument("--cases-out", type=Path, help="write the status and pick of each ranked case here")
     args = parser.parse_args()
     rows = [json.loads(line) for line in args.fixtures.read_text().splitlines()]
     bodies = {}
@@ -60,11 +61,12 @@ def main():
             f'<div role="group">{escape(c["group"])} <button id="c{index}">{escape(c["name"])}</button></div>'
             for index, c in enumerate(row["candidates"])
         )
-    detail = [] if args.features_out else None
+    detail = [] if args.features_out or args.cases_out else None
     with pages(bodies) as base, session(args.binary, {"BARE_FIND_DEBUG": "1"} if args.features_out else None) as call:
         print(json.dumps({"cases": len(rows), "scores": evaluate(call, base, rows, detail)}))
-    if detail is not None:
-        args.features_out.write_text("".join(json.dumps(d) + "\n" for d in detail))
+    for path in (args.features_out, args.cases_out):
+        if path:
+            path.write_text("".join(json.dumps(d) + "\n" for d in detail))
 
 
 if __name__ == "__main__":
