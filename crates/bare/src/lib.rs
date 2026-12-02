@@ -477,6 +477,8 @@ mod browser_computed_text_overflow_tests;
 #[cfg(test)]
 mod browser_computed_pseudo_tests;
 #[cfg(test)]
+mod browser_computed_dash_tests;
+#[cfg(test)]
 mod browser_generated_tests;
 #[cfg(test)]
 mod browser_rule_share_tests;
