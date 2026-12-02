@@ -79,19 +79,28 @@ pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRec
         let (x, y) = (x + 0.5 - px, y + 0.5 - py);
         (inv[0] * x + inv[2] * y + inv[4] - r.x0 as f32 + 0.5, inv[1] * x + inv[3] * y + inv[5] - r.y0 as f32 + 0.5)
     };
+    // A point is `1 + u` pixels in from the left edge of the padded bitmap (`u` from -1). Only a point that is in the bitmap is drawn.
+    let (wf, hf) = (w as f32 - 1.0, h as f32 - 1.0);
     for y in reach.y0..reach.y1 {
         let (mut u, mut v) = at(reach.x0 as f32, y as f32);
-        let row = y as usize * cw;
-        for x in reach.x0..reach.x1 {
-            let (fu, fv) = (u.floor(), v.floor());
-            let (iu, iv) = (fu as i32, fv as i32);
-            if iu >= 0 && iu <= w as i32 - 2 && iv >= 0 && iv <= h as i32 - 2 {
-                let i = iv as usize * w + iu as usize;
-                let s = lerp(lerp(map[i], map[i + 1], ((u - fu) * 256.0) as u32), lerp(map[i + w], map[i + w + 1], ((u - fu) * 256.0) as u32), ((v - fv) * 256.0) as u32);
+        let row = &mut canvas.pixels[y as usize * cw..(y as usize + 1) * cw];
+        for d in &mut row[reach.x0 as usize..reach.x1 as usize] {
+            // `u` and `v` are 0 or more for a point that is inside, and the whole part is the pixel (no `floor`: it is a call).
+            if u >= 0.0 && u < wf && v >= 0.0 && v < hf {
+                let (iu, iv) = (u as usize, v as usize);
+                let i = iv * w + iu;
+                let (p, q, r, t) = (map[i], map[i + 1], map[i + w], map[i + w + 1]);
+                let s = if p == q && q == r && r == t {
+                    p
+                } else {
+                    let tu = ((u - iu as f32) * 256.0) as u32;
+                    lerp(lerp(p, q, tu), lerp(r, t, tu), ((v - iv as f32) * 256.0) as u32)
+                };
                 let a = s >> 24;
-                if a != 0 {
-                    let d = &mut canvas.pixels[row + x as usize];
-                    *d = if a == 255 { s } else { s + scale(*d, 255 - a) };
+                if a == 255 {
+                    *d = s;
+                } else if a != 0 {
+                    *d = s + scale(*d, 255 - a);
                 }
             }
             u += inv[0];
