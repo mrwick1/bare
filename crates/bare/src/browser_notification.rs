@@ -696,6 +696,13 @@ fn request_permission<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a
 
 /// The state of permission `name` for the document: "granted" or "denied" for "notifications" (see the header), "prompt" else.
 fn state<E: Eng>(d: &Dom<E>, name: &str) -> &'static str {
+    if name == "geolocation" {
+        return match crate::browser_geolocation::decision(d) {
+            Some(true) => "granted",
+            Some(false) => "denied",
+            None => "prompt",
+        };
+    }
     if name != "notifications" {
         return "prompt";
     }
@@ -918,6 +925,12 @@ impl<E: Eng> crate::browser::Browser<E> {
         if !dom.nav.s.borrow().store.set_permission(origin, name, to) {
             return Ok(0);
         }
+        self.fire_permission_changes()
+    }
+
+    /// A trusted `change` event at each live `PermissionStatus` of this page whose state moved, in creation order. Gives the number of events fired.
+    pub(crate) fn fire_permission_changes(&mut self) -> R<E, usize> {
+        let dom = self.dom.clone();
         let mut moved: Vec<(u64, E::Obj)> = Vec::new();
         for (&o, v) in dom.notification.statuses.borrow_mut().iter_mut() {
             let now = state(&dom, v.0);

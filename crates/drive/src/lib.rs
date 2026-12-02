@@ -12,7 +12,7 @@ pub mod state;
 pub mod steps;
 pub mod suite;
 pub use bare::browser_navigation::Permission;
-pub use bare::{DownloadState, Downloads, Emulation};
+pub use bare::{DownloadState, Downloads, Emulation, Geo};
 pub use bare::browser_doc_file::set_root as set_file_root;
 pub use bare::profile;
 #[cfg(test)]

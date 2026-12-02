@@ -258,11 +258,15 @@ Item 5 is the largest part. It is its own PR (PR a2), so a1 stays small. Without
   - granted and no position set: code 2 (`POSITION_UNAVAILABLE`);
   - granted and a position: the success callback, in a later task.
 - Permission lookup: `emulation.geolocation_permission` first (session-wide, any origin, not saved in the profile), else the
-  store (`WebStorage::permission`, per origin). `permissions.query({name: "geolocation"})` uses the same lookup.
+  store (`WebStorage::permission`, per origin). `permissions.query({name: "geolocation"})` uses the same lookup (built in c: `prompt` with no decision, as before; the position read still gives code 1).
   `Browser::set_permission(origin, "geolocation", ...)` already works, so a per-origin tool op is possible later.
 - `emulate {geolocation}` calls each watcher again with the new position. `timeout` and `maximumAge` are read and not used
   (`maximumAge` 0 is the default; the position is always at hand).
-- Without `geolocation` and without a decision: code 1, as for notifications. To verify: this is what Chrome headless gives with no grant.
+- Without `geolocation` and without a decision: code 1, as for notifications. Not checked against Chrome headless (no Chrome ran in c): it stays "to verify".
+- Built in c: `shims/geolocation.js` and `browser_geolocation.rs`. The shim runs at the first read of `navigator.geolocation` or of one of the four
+  globals. The result comes in a timer task of 0 ms. A page that is not a secure context gets code 1 with the Chrome text. A live change of the position
+  or of the permission calls each watcher and fires `change` at the `PermissionStatus` objects whose state moved (`fire_permission_changes`, shared
+  with `Browser::set_permission`). A worker has no `navigator.geolocation` yet.
 
 ## 9. Cost
 
