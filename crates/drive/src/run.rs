@@ -1442,7 +1442,53 @@ fn waits(all: &[bare::page::Waiting]) -> String {
 }
 
 /// One try of a step, on the page thread.
+/// The locator of an action that looks at an element, if it has one.
+fn locator_of(a: &mut Action) -> Option<&mut Locator> {
+    match a {
+        Action::Click(l) | Action::Type(l, _) | Action::Fill(l, ..) | Action::Select(l, _) | Action::Check(l, _) | Action::Hover(l) | Action::DblClick(l) | Action::Upload(l, _) => Some(l),
+        Action::Press(Some(l), _) | Action::Scroll(Some(l), _) => Some(l),
+        Action::Expect(Check::El(l, _)) => Some(l),
+        _ => None,
+    }
+}
+
+/// The frame that an action is for, and the action to run there: a `frame=f1` locator (with that part taken off), or a ref that a frame holds.
+/// `None`: the action is for the top page.
+fn frame_action(p: &mut Page, m: &Memo, a: &Action) -> Option<(Vec<u32>, Action)> {
+    let mut inner = a.clone();
+    let loc = locator_of(&mut inner)?;
+    match loc {
+        Locator::Frame(path, l) => {
+            let path = path.clone();
+            *loc = (**l).clone();
+            Some((path, inner))
+        }
+        Locator::Ref(r) => {
+            let path = crate::snap::frame_of(p, &m.refs, None, Some(*r)).ok().filter(|path| !path.is_empty())?;
+            Some((path, inner))
+        }
+        _ => None,
+    }
+}
+
+/// Run `f` on the page of a frame with the refs of that frame in the memo. A frame with no page that runs (it loads) is a miss that waits.
+fn in_frames(p: &mut Page, m: &mut Memo, path: &[u32], f: impl FnOnce(&mut Page, &mut Memo) -> Try) -> Try {
+    let mut top = std::mem::take(&mut m.refs);
+    let mut f = Some(f);
+    let r = crate::snap::within_path(p, &mut top, path, &mut |cp, kid| {
+        std::mem::swap(&mut m.refs, kid);
+        let t = f.take().expect("runs once")(cp, m);
+        std::mem::swap(&mut m.refs, kid);
+        t
+    });
+    m.refs = top;
+    r.unwrap_or_else(|e| Try::Again(fail("frame", e)))
+}
+
 fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &Redactor) -> Try {
+    if let Some((path, inner)) = frame_action(p, m, a) {
+        return in_frames(p, m, &path, |cp, m| attempt(cp, m, &inner, out, red));
+    }
     let r = (|| -> Result<Option<String>, Try> {
         match a {
             Action::Goto(url) => p.navigate(Some(url)).map_err(|e| Try::Stop(fail("page", e)))?,

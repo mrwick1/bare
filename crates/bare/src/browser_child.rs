@@ -207,7 +207,13 @@ struct Child<E: Eng> {
     /// For the diagnostics: `scheme://host:port/path` of the child, or the requested URL while it loads.
     label: String,
     site: Option<String>,
+    /// The number of the document that the running `Browser` holds. It is new for each document of the frame, and no two frames share one,
+    /// so a driver can tell that a frame navigated (`Kids::lend`). 0 while none runs.
+    doc_no: u64,
 }
+
+/// The source of `Child::doc_no`.
+static NEXT_DOC_NO: AtomicU64 = AtomicU64::new(1);
 
 /// A message that a script of this page posted to a window of another page, until the driver moves it (`Kids::outbox`).
 pub(crate) struct Out {
@@ -415,6 +421,41 @@ impl<E: Eng> Kids<E> {
         self.slots.borrow().get(id as usize).is_some_and(|s| s.is_some())
     }
 
+    /// The frame of the iframe element `n` for a driver: its id and its state (`loading`, `loaded`, or `failed`: the load failed, the
+    /// child stopped, or it was saved as a download). `None`: the iframe has no child page (blank, `srcdoc`, or over a limit).
+    pub(crate) fn frame_state(&self, n: NodeId) -> Option<(FrameId, &'static str)> {
+        let id = self.id_of(n)?;
+        let kids = self.kids.borrow();
+        let state = match kids.get(id as usize).and_then(|k| k.as_ref()).map(|k| &k.state) {
+            // A slot that the driver has not seen yet loads at its next turn.
+            None | Some(State::Loading(_) | State::Start) => "loading",
+            Some(State::Run(_)) => "loaded",
+            Some(State::Threaded(_) | State::Empty) => "failed",
+        };
+        Some((id, state))
+    }
+
+    /// Lend the running `Browser` of frame `id` to a driver, with the number of its document. The slot reads as empty until `repay`.
+    /// `None`: no page runs there (it loads, it failed, or it is already lent).
+    pub(crate) fn lend(&self, id: FrameId) -> Option<(Box<Browser<E>>, u64)> {
+        let mut kids = self.kids.borrow_mut();
+        let k = kids.get_mut(id as usize)?.as_mut()?;
+        match std::mem::replace(&mut k.state, State::Empty) {
+            State::Run(b) => Some((b, k.doc_no)),
+            other => {
+                k.state = other;
+                None
+            }
+        }
+    }
+
+    /// Give the `Browser` back that `lend` gave.
+    pub(crate) fn repay(&self, id: FrameId, b: Box<Browser<E>>) {
+        if let Some(Some(k)) = self.kids.borrow_mut().get_mut(id as usize) {
+            k.state = State::Run(b);
+        }
+    }
+
     /// The child page of the iframe element `n`.
     pub(crate) fn id_of(&self, n: NodeId) -> Option<FrameId> {
         self.slots.borrow().iter().position(|s| s.as_ref().is_some_and(|s| s.of == Of::Frame(n))).map(|i| i as FrameId)
@@ -576,7 +617,7 @@ impl<E: Eng> Kids<E> {
                 Of::Worker(..) | Of::Service(_) => (State::Start, true),
             };
             // A worker has no element that waits for a `load` event.
-            kids[i] = Some(Child { state, started: false, notified: worker, ran: false, delta: 0.0, label, site });
+            kids[i] = Some(Child { state, started: false, notified: worker, ran: false, delta: 0.0, label, site, doc_no: 0 });
         }
         while matches!(slots.last(), Some(None)) {
             slots.pop();
@@ -852,6 +893,7 @@ impl<E: Eng> Browser<E> {
                                 ch.site = Url::parse(url.split('#').next().unwrap_or("")).ok().map(|u| bare_net::cookie::site_of(&u));
                                 ch.label = Url::parse(url.split('#').next().unwrap_or("")).map_or_else(|_| ch.label.clone(), |u| label(&u));
                                 ch.started = false;
+                                ch.doc_no = NEXT_DOC_NO.fetch_add(1, Relaxed);
                                 State::Run(Box::new(b))
                             }
                             Err(why) => fail(&mut ch, &mut t, why),

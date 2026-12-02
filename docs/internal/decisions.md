@@ -1252,7 +1252,7 @@ Each session keeps the last 500 console entries and the last 500 network records
 - `cursor` is a CSS property with three values: `auto`, `default` and `pointer`. It is inherited. Other values are dropped.
 - An element with no role, with `cursor: pointer` and a parent without it, is `clickable`. This finds React-style controls that listen on the document root.
 - A control outside the window has the state `(offscreen)`. One pass over the layout finds them. It costs about 5 ms for 2,500 controls.
-- An iframe shows as one line, `iframe "title or src"`. Its content is not in the snapshot. bare does not load child documents (see "Named iframe windows"), so refs into frames need a child document with its own DOM and layout first.
+- An iframe shows as one line, `iframe "title or src"`. Its content is not in the snapshot. bare does not load child documents (see "Named iframe windows"), so refs into frames need a child document with its own DOM and layout first. (Out of date since 2026-11-18: an http(s) frame is a child page. Since 2026-12-02 the snapshot names it and an agent can read and act in it: see "An agent reads and acts on the content of an iframe".)
 - Timing on a page of about 5,000 elements, release build, warm snapshot: 2 ms before, 7 ms after. The first snapshot after open includes the layout: 33 ms before and about 40 ms after.
 
 ## Form actions in `act` and the step language (2026-11-12)
@@ -2478,3 +2478,13 @@ Phase 1 of `docs/design-agent-interface.md`. A standalone browser must not know 
 - A plain table row has no ref. Its cells' elements keep their refs. A diff that counts a run of new rows gives no ref range for them.
 - The text of a table cell has no quotes. Text that is empty, has `|`, `[`, `"` or `\`, or starts or ends with a space keeps them.
 - A `clickable` with no name, no state and no line below it does not show.
+
+## An agent reads and acts on the content of an iframe (2026-12-02)
+Design: `docs/internal/iframe-snapshot.md`, option C. Trigger: a same-origin frame with a label and a button that an agent could not reach (probe of 2026-12-02), and the beta ticket OFS-67 (Cloudflare Turnstile).
+- The iframe line names its page: `[e2] iframe "Pay" (frame=f1)`. A frame that loads or failed says so: `(frame=f1, loading)`, `(frame=f1, failed)`. A frame is `f1` for the first child page of a page. It is the slot number plus one. A frame in a frame is `f1>f2`. An iframe with no child page (blank, `srcdoc`, over the limit) has no `frame=`.
+- `snapshot`, `find`, `read`, `links` and `act` take `frame=f1`. `snapshot frames=f1` (or `all`) opens frames under their iframe lines, with their own refs and no `*` marks. In a step line, `frame=f1` goes before a locator: `fill frame=f1 label="Card name" "4242"`.
+- A ref has one number across all frames, so `act ref=e9` needs no `frame`. The top `Refs` keeps the refs of each child (`Refs::kids`) and which frame holds a ref (`Refs::owner`). A ref of a frame fails as "from an older page" after that frame navigates, and stays valid when only the parent renders again. Each document of a frame has a number of its own (`Child::doc_no`).
+- The engine part is `Page::in_frame`: it lends the running `Browser` of the child to a temporary `Page`, so every call of `Page` works on the child with its own layout and viewport. Nothing is kept between two calls. The wrapper does not run the child's tasks: the turns of the parent do, so a driver ticks the top page.
+- After an `act` on a ref of a frame, the reply holds the diff of that frame, not of the top page.
+- Choices that the design left open: refs and frame names as above; the full child outline (no diff) under an iframe line; one temporary `Page` for each call (no layout cache). A click goes to the child page in the coordinates of the child viewport. It does not check that the iframe is in view in the parent.
+- Not built: a `display:none` frame has no line (the walk skips it, as any hidden element), so it cannot be named; the line of a frame over the limit; the hit test through the parent and the scroll of the iframe into view; a note on the top diff when a frame changed.

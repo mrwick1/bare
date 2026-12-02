@@ -151,6 +151,8 @@ pub struct Page {
     pub ticks: crate::control::Ticks,
     /// The pictures of the document (`images.rs`).
     pub(crate) images: crate::images::Images,
+    /// A page that wraps a child page of another page (`in_frame`): the number of its document, and its frame path (`f1>f0`). A top page: `(0, "")`.
+    pub(crate) kid: (usize, String),
 }
 
 fn mods(m: bare_window::Mods) -> Mods {
@@ -441,6 +443,7 @@ impl Page {
             first_frame: None,
             ticks: Default::default(),
             images: Default::default(),
+            kid: (0, String::new()),
         }
     }
 
@@ -1072,7 +1075,7 @@ impl Page {
     pub(crate) fn doc_id(&mut self) -> usize {
         match &self.source {
             Source::Session(s) => s.documents(),
-            Source::Browser(_) => 0,
+            Source::Browser(_) => self.kid.0,
         }
     }
 
