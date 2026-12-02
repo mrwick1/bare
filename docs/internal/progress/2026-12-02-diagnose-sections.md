@@ -18,11 +18,11 @@ After a locator failed on a page that had rendered, `diagnose` said `network: a 
 | --- | --- | --- |
 | rendered page, failing third-party image | 411, `network: a request failed` | 332, `ready`, `unclear: the page rendered; ...` |
 | 403 document | not measured, `site problem: HTTP 403` | 219, `error(403)`, `site problem: HTTP 403` |
-| challenge iframe | 389, `unclear: no failure seen` | 242, `blocked(captcha)`, `site problem: the page shows blocked(captcha)` |
+| challenge iframe | not measured, `unclear: no failure seen` | 242, `blocked(captcha)`, `site problem: the page shows blocked(captcha)` |
 | empty body | 362, `unclear: nothing, no error` | 224, `empty`, `unclear: the page shows nothing ...` |
-| password-only form | not measured before | 220, `login` |
+| password-only form | not measured, `unclear: no failure seen` | 220, `login` |
 
-Default output stays at or under 1,500 characters (largest fixture: 419). The 403 and password rows: the before value for 403 is not measured; the old report has the same fixed shape (about 360 to 410 characters).
+Default output stays at or under 1,500 characters (largest fixture: 419). Rows with no before value were not measured on the old build. The old verdict of the captcha row is read from the old test run output. The 394-character before value of a page with six failed images is also from the old run.
 
 ## Windows
 No platform code. The DOM scan and the rules are the same on Windows.
