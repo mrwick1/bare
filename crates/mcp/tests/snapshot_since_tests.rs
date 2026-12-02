@@ -266,3 +266,103 @@ fn root_and_mode_all_do_not_fold() {
     let all = s.tool("snapshot", json!({"session": "t", "mode": "all", "max_chars": 1_000_000}));
     assert!(!all.contains("links x") && all.contains("Page 5-299 of the portal"), "{all}");
 }
+
+/// A news front page: a banner with a search form and a newsletter form, a main with 30 stories, a sidebar, a footer and a cookie dialog.
+fn news_page() -> String {
+    let nav: String = (0..8).map(|i| format!("<li><a href=\"/s{i}\">Section {i}</a></li>")).collect();
+    let stories: String = (0..30)
+        .map(|i| format!("<article><h2><a href=\"/story/{i}\">Story headline number {i} about something that happened today</a></h2><p>Summary {i}.</p><a href=\"/story/{i}/c\">{i} comments</a></article>"))
+        .collect();
+    let side: String = (0..10).map(|i| format!("<li><a href=\"/t{i}\">Trending topic {i}</a></li>")).collect();
+    let foot: String = (0..20).map(|i| format!("<a href=\"/f{i}\">Footer link {i}</a> ")).collect();
+    format!(
+        "<!doctype html><title>The Daily Wire: breaking news, politics and sport</title><body>\
+         <header><a href=\"/\">The Daily Wire</a><nav aria-label=Sections><ul>{nav}</ul></nav>\
+         <form action=\"/search\" aria-label=\"Site search\"><input type=search aria-label=\"Search the site\"><button>Search</button></form>\
+         <form action=\"/news\" aria-label=Newsletter><input type=email aria-label=\"Email address\"><button>Subscribe</button></form></header>\
+         <main><h1>Top stories</h1>{stories}<h2>More from World</h2><h2>Sport</h2><h2>Business</h2><h2>Culture</h2><h2>Opinion</h2><h2>Science</h2></main>\
+         <aside aria-label=Trending><h2>Trending</h2><ul>{side}</ul></aside><footer>{foot}</footer>\
+         <div role=dialog aria-label=\"Cookie consent\"><p>We use cookies.</p><button>Accept all</button><button>Reject</button></div></body>"
+    )
+}
+
+/// An open session on a small page, then a goto to the news page: gives the reply of that act.
+fn goto_news(s: &mut Server, base: &str, extra: Value) -> String {
+    s.tool("open", json!({"session": "t", "url": format!("{base}/two"), "snapshot": false, "timeout_ms": 30000}));
+    s.tool("snapshot", json!({"session": "t"}));
+    let mut args = json!({"session": "t", "op": "goto", "url": format!("{base}/")});
+    args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    s.tool("act", args)
+}
+
+fn news_site() -> String {
+    serve(vec![("/", news_page()), ("/two", "<!doctype html><title>Two</title><body><h1>Two</h1><button>Next</button></body>".into())])
+}
+
+#[test]
+fn a_navigating_act_returns_a_short_card() {
+    let base = news_site();
+    let mut s = Server::start();
+    let out = goto_news(&mut s, &base, json!({}));
+    assert!(out.len() <= 600, "{} chars:\n{out}", out.len());
+    for want in ["url: ", "title: The Daily Wire", "doc: d", "ready", "landmarks: ", "main", "headings: \"Top stories\"", "] form \"Site search\": [e", "] dialog \"Cookie consent\": [e", "snapshot for the full outline"] {
+        assert!(out.contains(want), "{want} missing:\n{out}");
+    }
+    assert!(!out.contains("reset:") && !out.contains("Story headline number 3"), "{out}");
+}
+
+#[test]
+fn the_refs_of_a_card_act_without_a_snapshot() {
+    let base = news_site();
+    let mut s = Server::start();
+    let card = goto_news(&mut s, &base, json!({}));
+    assert!(card.contains("snapshot for the full outline") && !card.contains("Story headline number 3"), "{card}");
+    // `[e16] searchbox "Search the site"`: the ref sits before the role.
+    let ref_of = |what: &str| {
+        let at = card.find(what).unwrap_or_else(|| panic!("no {what} in {card}"));
+        let start = card[..at].rfind("[e").unwrap() + 1;
+        card[start..].split(']').next().unwrap().to_string()
+    };
+    let fill = s.tool("act", json!({"session": "t", "op": "fill", "ref": ref_of("searchbox \"Search the site\""), "text": "rust", "snapshot": false}));
+    assert!(fill.starts_with("ok"), "{fill}");
+    let value = s.tool("eval", json!({"session": "t", "js": "document.querySelector('input[type=search]').value"}));
+    assert!(value.contains("rust"), "{value}");
+    let click = s.tool("act", json!({"session": "t", "op": "click", "ref": ref_of("button \"Reject\""), "snapshot": false}));
+    assert!(click.starts_with("ok"), "{click}");
+}
+
+#[test]
+fn on_nav_outline_gives_the_full_outline_and_the_card_leaves_a_baseline() {
+    let base = news_site();
+    let mut s = Server::start();
+    let out = goto_news(&mut s, &base, json!({"on_nav": "outline"}));
+    assert!(out.contains("reset: new document") && out.contains("link \"Story headline number 3 about something that happened today\"") && !out.contains("snapshot for the full outline"), "{out}");
+    let mut s = Server::start();
+    let card = goto_news(&mut s, &base, json!({}));
+    // The card counts as the baseline: nothing changed since it, and the full outline has no marks.
+    let same = s.tool("snapshot", json!({"session": "t", "since": since_of(&card)}));
+    assert!(same.starts_with("no change (d"), "{same}");
+    let full = s.tool("snapshot", json!({"session": "t"}));
+    assert!(full.contains("link \"Story headline number 3 about something that happened today\"") && !full.contains("*["), "{full}");
+}
+
+#[test]
+fn an_act_that_does_not_navigate_still_gives_a_diff() {
+    let page = "<!doctype html><title>t</title><body><button onclick=\"this.textContent='Done'\">Go</button><h1>Head</h1></body>".to_string();
+    let base = serve(vec![("/", page)]);
+    let mut s = Server::start();
+    open(&mut s, &base);
+    s.tool("snapshot", json!({"session": "t"}));
+    let out = s.tool("act", json!({"session": "t", "op": "click", "loc": "role=button name=\"Go\""}));
+    assert!(out.contains("button \"Done\"") && !out.contains("landmarks:"), "{out}");
+}
+
+#[test]
+fn open_with_a_snapshot_gives_a_card_unless_on_nav_is_outline() {
+    let base = news_site();
+    let mut s = Server::start();
+    let card = s.tool("open", json!({"session": "t", "url": format!("{base}/"), "snapshot": true, "timeout_ms": 30000}));
+    assert!(card.contains("landmarks: ") && card.contains("snapshot for the full outline") && !card.contains("Story headline number 3"), "{card}");
+    let outline = s.tool("open", json!({"session": "u", "url": format!("{base}/"), "snapshot": true, "on_nav": "outline", "timeout_ms": 30000}));
+    assert!(outline.contains("Story headline number 3") && !outline.contains("landmarks: "), "{outline}");
+}

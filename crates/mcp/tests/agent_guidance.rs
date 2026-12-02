@@ -120,7 +120,7 @@ fn the_tools_and_arguments_of_the_guide_exist() {
 fn open_find_act_read_and_an_overlay_is_closed_before_the_page_is_used() {
     let (mut s, _) = Server::start();
     let url = fixture();
-    let snap = s.text("open", json!({"url": url, "snapshot": true}));
+    let snap = s.text("open", json!({"url": url, "snapshot": true, "on_nav": "outline"}));
     assert!(snap.contains("Accept notice"), "{snap}");
     let found = s.text("find", json!({"role": "button", "name": "Accept notice"}));
     let accept = ref_of(&found, "Accept notice");

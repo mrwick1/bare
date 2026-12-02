@@ -42,7 +42,7 @@ fn one_line_per_call_without_page_text_or_query() {
     let file = d.join("m.jsonl");
     let mut s = Server::start(&file);
     let url = format!("{}?token=hunter2", common::serve_route(page));
-    let r = s.call("open", json!({"url": url, "timeout_ms": 1000, "snapshot": true}));
+    let r = s.call("open", json!({"url": url, "timeout_ms": 1000, "snapshot": true, "on_nav": "outline"}));
     assert_ne!(r["isError"], true, "{r}");
     let r = s.call("act", json!({"op": "click", "loc": "role=button name=\"Nope\""}));
     assert_eq!(r["isError"], true, "{r}");
