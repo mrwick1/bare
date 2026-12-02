@@ -13,15 +13,22 @@ Follows `2026-12-02-iframe-frames.md`. Before this change, `act` sent a click in
 - The point of the child page is added to the border-box origin of the iframe. The child viewport is the border box (`browser_child.rs`, `child_browser`), so border and padding are not modelled.
 - Each level hit-tests in its own page, so a cover inside a frame over a nested iframe also counts.
 
+## Iframe size hint
+
+The layout gave an iframe that had only `width` and `height` attributes a 0 by 0 box, so a pointer action in it failed as `hidden`. `crates/css/src/hints.rs` now maps `<iframe width height>` to CSS `width` and `height` (a number is px, `%` is kept) and defaults to 300 by 150 with no attribute (HTML, "Rendering"). Any rule of the page beats the hint.
+
+- Tests: `hints::tests::an_iframe_gives_its_size_and_defaults_to_300_by_150` (css). `a_frame_with_size_attributes_lays_out_at_that_size_and_takes_a_click` (mcp): `<iframe width=300 height=200>` lays out at 300x200, one with no attribute at 300x150, and a click in the first works. Both failed before the hint. The other test frames use attributes again.
+- Cost: the same base `885e095f`, 56 rows of `browser_load`, `navigation_load`, `cssom_load`, `style_load`, `sheets_load` and `geometry_load`. Mean +0.031%. Largest rise `navigation_load iterate 10` +0.363%, largest fall `navigation_load subclass 10` -0.414%. None over +0.5%.
+
 ## Tests
 
-`crates/mcp/tests/frames_tests.rs`: 10 tests, all pass. The 3 new ones failed before the change (the two covered cases) or passed (below the fold):
+`crates/mcp/tests/frames_tests.rs`: 11 tests, all pass. The 3 new ones failed before the change (the two covered cases) or passed (below the fold):
 
 - a frame covered by a parent `position:fixed` overlay: `covered`, the child marker stays `idle`; after the overlay goes, the click works.
 - a frame below the fold: the click scrolls and works.
 - a frame in a frame under a top overlay: `covered`.
 
-The test pages now size iframes with `style`, see "Noticed".
+The test frames use `width` and `height` attributes again (see "Iframe size hint").
 
 ## End-to-end check (release build)
 
@@ -47,6 +54,5 @@ Nothing goes to `cost-debt.md`.
 
 ## Noticed, not fixed
 
-- **An iframe with only `width` and `height` attributes has a 0 by 0 box** in the layout (`getBoundingClientRect` gives 0 by 0; an iframe with `style` gets its size). Chrome gives it that size, and 300 by 150 with no attribute. With this change, a pointer action on a target in such a frame fails as `hidden: its box has no size`. Before it, the click went through. The layout needs an iframe hint (as `img` has in `crates/css/src/hints.rs`). The tests use `style` for this reason. This needs the owner's decision.
 - The child viewport is the iframe border box; border and padding of the iframe are not modelled.
 - Out of scope, as asked: `display:none` frames, the nested-frame load bugs, the iframe `title` reflection, keyboard-only actions.
