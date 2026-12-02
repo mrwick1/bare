@@ -724,7 +724,7 @@ impl Server {
             session.use_profile(p);
         }
         self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
-        let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {url}"))?;
+        let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {}", step_url(url)))?;
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
         let bare = |u: &str| u.split('#').next().unwrap_or("").trim_end_matches('/').to_string();
@@ -1337,7 +1337,7 @@ impl Server {
                 let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(600.0);
                 if target.is_empty() { format!("scroll page {dy}") } else { format!("scroll {target} {dy}") }
             }
-            "goto" => format!("goto {}", args.get("url").and_then(Value::as_str).ok_or("op goto needs url")?),
+            "goto" => format!("goto {}", step_url(args.get("url").and_then(Value::as_str).ok_or("op goto needs url")?)),
             "reload" => "reload".into(),
             "back" => "back".into(),
             "forward" => "forward".into(),
@@ -1861,6 +1861,22 @@ fn base64(b: &[u8]) -> String {
     s
 }
 
+/// The URL as one step argument. A URL with a space (a `data:` page), a quote or a line break is quoted, so the step parser does not split it.
+fn step_url(url: &str) -> String {
+    if !url.contains(|c: char| c.is_whitespace() || c == '"') {
+        return url.to_string();
+    }
+    let mut q = String::from("\"");
+    for c in url.chars() {
+        match c {
+            '"' | '\\' => q.extend(['\\', c]),
+            '\n' => q.push_str("\\n"),
+            c => q.push(c),
+        }
+    }
+    q + "\""
+}
+
 /// Add the way the session was made to a report, as `with_out` adds `out`.
 fn with_session(mut json: String, how: &str) -> String {
     json.insert_str(json.len() - 1, &format!(",\"session\":\"{how}\""));
@@ -2050,6 +2066,9 @@ mod instructions_tests {
 
 #[cfg(test)]
 mod wake_tests;
+
+#[cfg(test)]
+mod step_url_tests;
 
 #[cfg(test)]
 mod dispatch_tests {
