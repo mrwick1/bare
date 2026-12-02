@@ -46,6 +46,7 @@ mod browser_uievent;
 mod browser_mouse_legacy;
 pub mod agent;
 pub mod page;
+mod page_frame;
 pub mod shell;
 pub mod shell_keys;
 mod shell_page;
