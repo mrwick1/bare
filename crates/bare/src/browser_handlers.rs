@@ -82,6 +82,11 @@ thread_local! {
     static TOUCH_ON: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Do the pages of this thread have touch?
+pub(crate) fn touch_on() -> bool {
+    TOUCH_ON.get()
+}
+
 /// Say that the pages of this thread have touch, or not. The next lookup of a handler name sees it.
 pub(crate) fn set_touch(on: bool) {
     TOUCH_ON.set(on);
