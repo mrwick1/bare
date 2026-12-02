@@ -117,7 +117,7 @@ fn the_opaque_base_is_found_by_its_host_and_the_other_urls_are_not() {
     assert!(is_opaque(&doc_url("about:blank").unwrap()));
     assert!(is_opaque(&doc_url("ABOUT:blank#x").unwrap()));
     assert!(!is_opaque(&doc_url("http://127.0.0.1:1/a#b").unwrap()));
-    assert!(doc_url("about:blank?x").is_err() && doc_url("about:srcdoc").is_err() && doc_url("data:text/html,x").is_err());
+    assert!(doc_url("about:blank?x").is_err() && doc_url("about:srcdoc").is_err() && doc_url("mailto:a@b.test").is_err());
 }
 
 #[test]
