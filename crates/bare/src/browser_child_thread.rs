@@ -80,6 +80,8 @@ impl ThreadWorker {
         let engine = crate::browser_wasm::engine(dom);
         // The worker uses the `indexedDB` stores of its page, so a write on either thread is seen on the other one.
         let idb = dom.nav.s.borrow().store.idb_share();
+        // The worker thread has its own media features and `navigator`: it takes the emulation of its page.
+        let emu = dom.emu.borrow().as_deref().cloned();
         let worker = thread::Builder::new().name("bare-worker".into()).stack_size(16 << 20).spawn(move || {
             struct Done(Arc<AtomicU8>, bool);
             impl Drop for Done {
@@ -89,7 +91,7 @@ impl ThreadWorker {
                 }
             }
             let mut done = Done(status, false);
-            done.1 = run_worker::<E>(cfg, url, html, inline, cluster, engine, idb, stop, input, output);
+            done.1 = run_worker::<E>(cfg, url, html, inline, cluster, engine, idb, emu, stop, input, output);
         }).map_err(|e| e.to_string())?;
         Ok(Self { control, thread: worker.thread().clone(), inbox, outbox, finished })
     }
@@ -136,13 +138,14 @@ fn run_worker<E: Eng>(
     cluster: AgentCluster,
     engine: wasmi::Engine,
     idb: crate::browser_navigation_storage::IdbShare,
+    emu: Option<crate::emulation::Emulation>,
     control: Test262AgentControl,
     inbox: std::sync::Weak<Mailbox>,
     output: Arc<Mailbox>,
 ) -> bool {
     let Ok(mut browser) = Browser::<E>::make(tree::parse(&html), cfg.browser, cfg.env.eval, cfg.env.heap) else { return false };
     browser.attach_storage(idb.storage());
-    if browser.set_document_url(&url).is_err() {
+    if browser.set_document_url(&url).is_err() || browser.set_emulation(emu.as_ref()).is_err() {
         return false;
     }
     if control.is_stopped() { return true; }
@@ -186,11 +189,17 @@ fn run_worker<E: Eng>(
         let due = browser.next_scheduled_due();
         if !has_messages && !dom.kids.hub_busy() && browser.live_work_of(true) != Some(true) {
             if !script_ran && browser.loaded() { return false; }
-            match due {
-                Some(t) => thread::park_timeout(Duration::from_secs_f64(((t - browser.now()) / 1000.0).clamp(0.0, 60.0))),
-                None => thread::park(),
+            // The idle collection of the worker (`Browser::idle_due`) wakes it too.
+            let idle = browser.idle_due().map(|d| d.saturating_duration_since(std::time::Instant::now()));
+            match due.map(|t| Duration::from_secs_f64(((t - browser.now()) / 1000.0).clamp(0.0, 60.0))) {
+                Some(d) => thread::park_timeout(idle.map_or(d, |i| i.min(d))),
+                None => match idle {
+                    Some(i) => thread::park_timeout(i),
+                    None => thread::park(),
+                },
             }
             if control.is_stopped() { return true; }
+            let _ = browser.idle_collect();
         }
         result = browser.resume_page(cfg.client.fork(), cfg.page.clone(), &[]);
         script_ran |= result.scripts_run > 0;

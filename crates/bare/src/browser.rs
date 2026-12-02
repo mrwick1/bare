@@ -782,6 +782,8 @@ pub struct Dom<E: Eng = New> {
     pub(crate) scripts: crate::browser_loader::Scripts<E>,
     /// `matchMedia`, `classList`, `getElementsBy*` (`browser_platform.rs`).
     pub(crate) plat: crate::browser_platform::Platform<E>,
+    /// What the session pretends to be (`emulation.rs`). `None` for the real browser.
+    pub(crate) emu: RefCell<Option<Rc<crate::emulation::Emulation>>>,
     /// `HTMLElement.style` / `CSSStyleDeclaration` (`browser_style.rs`).
     pub(crate) style: crate::browser_style::Style<E>,
     /// `getComputedStyle` and its sheet state (`browser_computed.rs`).
@@ -801,6 +803,7 @@ pub struct Dom<E: Eng = New> {
     pub(crate) screen_iface: std::cell::Cell<Option<crate::browser_geom::Iface<E>>>,
     /// The `mark` and `measure` entries of `performance` (`browser_perf.rs`).
     pub(crate) frames: crate::browser_frames::Frames<E>,
+    pub(crate) popup: crate::browser_popup::Popup,
     pub(crate) kids: crate::browser_child::Kids<E>,
     /// The service worker state of this page (`browser_sw.rs`).
     pub(crate) sw: crate::browser_sw::SwPage,
@@ -1320,18 +1323,25 @@ fn ensure_screen<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
 
 crate::browser_lazy::lazy_global!(lazy_screen, "Screen", ensure_screen, |d| d.screen_iface.get().expect("made").ctor);
 
-// The virtual display has the default headless dimensions. Viewport resizing does not resize it.
+// The virtual display has the default headless dimensions, or the size of the emulated device (`emulation.rs`). Viewport resizing does not resize it.
 #[cold]
 fn window_screen<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     let proto = screen_iface(d, it)?.proto;
     let o = d.obj(it, proto)?;
     crate::browser_lazy::tag(d, it, o, "Screen")?;
-    for (name, value) in [("width", 1280.0), ("height", 800.0), ("availWidth", 1280.0), ("availHeight", 800.0), ("availLeft", 0.0), ("availTop", 0.0), ("colorDepth", 24.0), ("pixelDepth", 24.0)] {
+    let (w, h) = d.emu.borrow().as_ref().and_then(|e| e.screen).unwrap_or((1280.0, 800.0));
+    let (w, h) = (f64::from(w), f64::from(h));
+    for (name, value) in [("width", w), ("height", h), ("availWidth", w), ("availHeight", h), ("availLeft", 0.0), ("availTop", 0.0), ("colorDepth", 24.0), ("pixelDepth", 24.0)] {
         let k = d.key(it, name)?;
         it.define_data(o, k, E::num(value), false, true, true)?;
     }
     let k = d.key(it, "screen")?;
     it.define_data(it.global_object(), k, E::obj_raw(o), true, false, true)
+}
+
+/// Make `window.screen` again, for the size of the emulated device.
+pub(crate) fn define_screen<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
+    window_screen(d, it)
 }
 
 impl<E: Eng> Dom<E> {
@@ -2009,6 +2019,10 @@ pub struct Browser<E: Eng = New> {
     pub(crate) observe_document: Option<u64>,
     pub it: E::Vm,
     pub(crate) dom: Rc<Dom<E>>,
+    /// When the page last took an input or navigated, or was made (`Browser::idle_due`).
+    pub(crate) active: std::time::Instant,
+    /// The start of the idle period whose idle collection ran (`Browser::idle_collect`).
+    idle_done: Option<std::time::Instant>,
 }
 
 /// What a dispatch from the test driver did.
@@ -2079,6 +2093,7 @@ impl<E: Eng> Browser<E> {
             nav: Default::default(),
             scripts: Default::default(),
             plat: Default::default(),
+            emu: RefCell::new(None),
             style: Default::default(),
             computed: Default::default(),
             cssom: Default::default(),
@@ -2090,6 +2105,7 @@ impl<E: Eng> Browser<E> {
             perf_ifaces: Default::default(),
             screen_iface: Default::default(),
             frames: Default::default(),
+            popup: Default::default(),
             kids: Default::default(),
             sw: Default::default(),
             perf_entries: Default::default(),
@@ -2140,7 +2156,7 @@ impl<E: Eng> Browser<E> {
                 dom.reclaim.set_always(true);
             }
         }
-        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id() })
+        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id(), active: std::time::Instant::now(), idle_done: None })
     }
 
     /// The native document. Do not hold a mutable borrow across a call into the browser.
@@ -2240,6 +2256,50 @@ impl<E: Eng> Browser<E> {
         drop(st);
         self.observe_stats();
         Ok(c)
+    }
+
+    /// The page took an input or navigated: a new idle period starts, in this page and in its children (`Browser::idle_due`).
+    pub fn note_input(&mut self) {
+        let now = std::time::Instant::now();
+        self.active = now;
+        self.dom.kids.note_input(now);
+    }
+
+    /// Evacuation is on: the start of the idle period (the last input or navigation of this page or of its top page), and when its
+    /// collection is due: no input for `Realm::evac_idle` (30 s) and no script for `Realm::evac_quiet` (2 s). Timer, network and
+    /// message tasks do not end the idle period.
+    fn idle_from(&self) -> Option<(std::time::Instant, std::time::Instant)> {
+        let (ran, quiet, idle) = self.it.evac_idle()?;
+        let from = self.dom.kids.input().map_or(self.active, |t| t.max(self.active));
+        Some((from, (from + idle).max(ran.map_or(from, |r| r + quiet))))
+    }
+
+    /// When the idle collection of this page or of a child page in its thread is due. `None`: evacuation is off, or each ran in
+    /// its idle period.
+    pub fn idle_due(&self) -> Option<std::time::Instant> {
+        let (from, due) = self.idle_from()?;
+        let own = (self.idle_done != Some(from)).then_some(due);
+        own.into_iter().chain(self.kids_idle_due()).min()
+    }
+
+    /// Collect once in each idle period, and let that collection move the sparse blocks (`Realm::raw_evac_open`): no input or
+    /// navigation for the idle time, and no script for the quiet time. The caller is between tasks. The child pages in this thread
+    /// collect by the same rule. Gives whether this page collected.
+    pub fn idle_collect(&mut self) -> R<E, bool> {
+        static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_EVAC_LOG").is_some());
+        let Some((from, due)) = self.idle_from() else { return Ok(false) };
+        self.kids_idle_collect();
+        if self.idle_done == Some(from) || std::time::Instant::now() < due {
+            return Ok(false);
+        }
+        self.idle_done = Some(from);
+        if *LOG {
+            let ran = self.it.evac_idle().and_then(|(r, ..)| r).map_or(-1, |r| r.elapsed().as_millis() as i64);
+            eprintln!("evacidle: idle_ms={} quiet_ms={ran}", from.elapsed().as_millis());
+        }
+        self.it.evac_open();
+        self.collect(&[])?;
+        Ok(true)
     }
 
     /// Listener exceptions so far, oldest first. Clears the list.

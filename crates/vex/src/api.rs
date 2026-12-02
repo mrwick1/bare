@@ -105,6 +105,10 @@ pub(crate) struct ApiState {
     pub(crate) external_since: usize,
     pub(crate) freed: Option<crate::api_raw::RawCollected>,
     pub(crate) clock: Clock,
+    /// When script last ran from the top, while evacuation is on (`Realm::evac_quiet`).
+    pub(crate) ran: Option<std::time::Instant>,
+    /// The host's idle collection asked to move cells (`Realm::raw_evac_open`). The next `raw_collect` takes it.
+    pub(crate) evac_open: bool,
     /// Owners, host-filled objects and lazy members (`api_host.rs`).
     pub(crate) hs: crate::api_host::HostState,
 }
@@ -136,6 +140,8 @@ impl Default for ApiState {
             external_since: 0,
             freed: None,
             clock: Clock::System,
+            ran: None,
+            evac_open: false,
             hs: Default::default(),
         }
     }
@@ -144,11 +150,14 @@ impl Default for ApiState {
 impl ApiState {
     /// Mark the roots of the interface: the handle stack, the live persistent slots and the windows of the running host calls.
     pub(crate) fn mark(&self, m: &mut Marker) {
+        m.src = crate::heap::PIN_STACK;
         m.values(&self.stack[SEEDS..]);
         m.value(self.iter_proto);
         for o in &self.scope {
             m.value(o.value());
         }
+        // The windows are slices of the host: pinned.
+        m.src = crate::heap::PIN_EXTRA;
         let mut w = self.win;
         // SAFETY: each `Win` is in the frame of a `host_call` that is still running, and its `args` slice is held by the caller of
         // that call (`host_call` links a window before the call and unlinks it after, also when the host panics).
@@ -157,8 +166,20 @@ impl ApiState {
             m.values(unsafe { std::slice::from_raw_parts(x.args, x.len as usize) });
             w = x.prev;
         }
+        m.src = crate::heap::PIN_PERSIST;
         self.slots.for_each(|id| m.value(self.persistent[id as usize]));
+        m.src = crate::heap::PIN_REALM;
         self.hs.mark(m);
+    }
+
+    /// Rewrite the handle stack, the scope and the realm's names to their copies after an evacuation (`Realm::evacuate`). The persistent
+    /// slots and the windows of host calls are pinned (`heap::PIN_PERSIST`, `heap::PIN_EXTRA`): the host keeps copies of them.
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.stack[SEEDS..].fix(m);
+        self.iter_proto.fix(m);
+        self.scope.fix(m);
+        self.hs.fix(m);
     }
 
     /// The address of the host (`api_host.rs` reads it without an `Rc` clone).
@@ -337,6 +358,13 @@ impl Realm {
 
     /// Is a native or a host call on the Rust stack? A call from there goes through `call_function`, which holds the collector.
     #[inline]
+    /// Note that script runs from the top: evacuation waits for quiet (`Realm::evac_quiet`).
+    fn a_ran(&mut self) {
+        if self.evac_min.is_some() {
+            self.api.ran = Some(std::time::Instant::now());
+        }
+    }
+
     fn a_nested(&self) -> bool {
         !self.api.win.is_null() || self.nest > 0
     }
@@ -349,6 +377,7 @@ impl Realm {
         if self.api.tasks == 0 {
             self.fuel = self.api.budget;
         }
+        self.a_ran();
         self.call_held(f, this, args)
     }
 
@@ -872,6 +901,10 @@ impl Engine for Realm {
         let host = self.api.host.clone();
         let mut n = 0;
         let r = self.a_drain(host.as_deref(), &mut n);
+        // The host runs a checkpoint after each task: only one that ran a job is a script run.
+        if n > 0 {
+            self.a_ran();
+        }
         match r {
             Ok(()) => Ok(n as usize),
             Err(DrainStop::Limit) => Err(Error::Abort(Abort::Limit("the microtask drain"))),
@@ -1104,12 +1137,14 @@ impl Engine for Realm {
 
     fn bytes(&self, value: Local<'_>) -> Option<&[u8]> {
         let (b, span) = self.byte_range(Self::obj(self.a_at(value))?)?;
-        self.buffer_bytes(b)?.get(span)
+        self.buffer_bytes(b)?.get(span).map(crate::bi_buffer::for_host)
     }
 
     fn bytes_mut(&mut self, value: Local<'_>) -> Option<&mut [u8]> {
         let (b, span) = self.byte_range(Self::obj(self.a_at(value))?)?;
-        self.buffer_bytes_mut(b)?.get_mut(span)
+        let bytes = self.buffer_bytes_mut(b)?.get_mut(span)?;
+        crate::bi_buffer::for_host(bytes);
+        Some(bytes)
     }
 
     fn view<'s>(&mut self, value: Local<'_>) -> Option<bare_js_api::View<'s>> {

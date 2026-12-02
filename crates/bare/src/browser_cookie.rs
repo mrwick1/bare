@@ -22,6 +22,9 @@ fn doc<E: Eng>(d: &Dom<E>) -> R<E, (bool, String, String)> {
 }
 
 pub(crate) fn doc_cookie_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    if d.opaque_origin() {
+        return Err(d.dom_err_s(s, "SecurityError", "Failed to read the 'cookie' property from 'Document': Access is denied for this document."));
+    }
     let (secure, host, path) = lift::<E, _>(s, doc(d))?;
     let jar = d.nav.s.borrow().store.jar();
     let text = jar.lock().unwrap_or_else(|e| e.into_inner()).script_get(&At { secure, host: &host, path: &path }, s.wall_now_ms());
@@ -29,6 +32,9 @@ pub(crate) fn doc_cookie_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local
 }
 
 pub(crate) fn doc_cookie_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    if d.opaque_origin() {
+        return Err(d.dom_err_s(s, "SecurityError", "Failed to set the 'cookie' property on 'Document': Access is denied for this document."));
+    }
     let text = d.arg_str_s(s, a, 0)?;
     let (secure, host, path) = lift::<E, _>(s, doc(d))?;
     let jar = d.nav.s.borrow().store.jar();

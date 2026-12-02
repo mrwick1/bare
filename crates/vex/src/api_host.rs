@@ -59,6 +59,12 @@ impl HostState {
         }
     }
 
+    /// Rewrite the name to its copy after an evacuation. The owners are pinned (`heap::PIN_OWNER`): the host keeps their addresses.
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.k_host.fix(m);
+    }
+
     /// The keys of the owners that are marked now and were not at an earlier round of this collection. Round 0 lists every owner first.
     pub(crate) fn reached(&mut self, live: &Live, round: u32) -> Vec<u32> {
         if round == 0 {

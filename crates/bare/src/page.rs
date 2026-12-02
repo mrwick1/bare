@@ -47,6 +47,14 @@ pub use crate::browser_navigation_storage::StorageState;
 /// The fragments and the page bars of a frame made from nothing.
 type Fresh = (Vec<Fragment>, (bool, bool));
 
+/// The render of a page, for `diagnose` (`Page::render_state`).
+pub enum RenderState {
+    Ok,
+    NoFrame,
+    WaitingSheet(Duration),
+    Failed(String),
+}
+
 /// Where the page comes from. A session reloads on a link click; a bare browser (tests) does not.
 pub enum Source {
     Session(Box<Session>),
@@ -107,6 +115,9 @@ pub struct Page {
     /// The key at which the last render stopped for a style sheet that is not supplied yet: no frame, and no new try until the key moves
     /// (a supplied sheet, a changed document or window). A try with the same inputs gives the same answer.
     waiting_sheet: Option<(usize, [u64; 8])>,
+    /// When `waiting_sheet` was set, and when the last layout was made (`render_state`, `layout_age`): for `diagnose`.
+    waiting_since: Option<Instant>,
+    laid_at: Option<Instant>,
     /// The renders (cascade and layout) of the page so far, and the cascades that kept the layout. `kept`: the renders that
     /// styled and laid out only what changed (`Browser::refresh`); they are in `renders` too.
     pub renders: u64,
@@ -419,6 +430,8 @@ impl Page {
             key: (0, [0; 8]),
             stale: false,
             waiting_sheet: None,
+            waiting_since: None,
+            laid_at: None,
             renders: 0,
             restyles: 0,
             kept: 0,
@@ -460,23 +473,48 @@ impl Page {
     /// `open` in a new session with empty storage that shares the connections and the HTTP cache of `net`, as a new tab of one browser
     /// does. A driver that opens many pages pays no new TLS handshake and no new download of the immutable scripts of an app.
     pub fn open_in(url: &str, viewport: (u32, u32), net: &bare_net::http::Client) -> Result<Page, String> {
-        Page::open_in_with(url, viewport, net, None, None, None)
+        Page::open_in_with(url, viewport, net, None, None, None, None)
     }
 
     /// `open_in` that starts from a saved state (`None`: empty storage). The state is plain data, so it can go to a window thread.
     /// `profile`: save the cookies and `localStorage` there (`Saver`): at most once a second (`tick`), and when the page drops or
     /// opens another URL. `state` must be what the profile holds (`Profile::load`) or a state that replaces it: the page writes only
     /// what changes after the import.
-    pub fn open_in_with(url: &str, viewport: (u32, u32), net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>) -> Result<Page, String> {
-        let (cfg, saver) = Page::config_in(url, net, state, downloads, profile)?;
+    /// `emulation`: what the first document pretends to be, also on the wire (`set_emulation`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_in_with(url: &str, viewport: (u32, u32), net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>, emulation: Option<crate::emulation::Emulation>) -> Result<Page, String> {
+        let (cfg, saver) = Page::config_in(url, net, state, downloads, profile, emulation)?;
         let mut page = Page::open_cfg(cfg, viewport)?;
         page.saver = saver;
         Ok(page)
     }
 
-    fn config_in(url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>) -> Result<(SessionConfig, Option<crate::profile::Saver>), String> {
+    /// Give the first loaded document a candidate opener, before any script runs.
+    pub fn set_popup_opener(&mut self, opener: crate::agent::PopupOpener) {
+        if let Source::Session(s) = &mut self.source {
+            s.popup_opener = Some(opener);
+        }
+    }
+
+    /// Pretend to be a device (`emulation.rs`): the live document changes at once, and each document of this page later starts with
+    /// it (`None`: the real browser). Call it right after `open`, before the first tick, to cover the first document. Gives the number of
+    /// `change` events that fired. A page that holds no session cannot.
+    pub fn set_emulation(&mut self, e: Option<crate::emulation::Emulation>) -> Result<usize, String> {
+        match &mut self.source {
+            Source::Session(s) => s.set_emulation(e),
+            Source::Browser(_) => Err("this page has no session".into()),
+        }
+    }
+
+    /// Change the size of the page, as a resize of its window does: the media lists fire `change`, and the next frame lays out again.
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        App::resize(self, width, height);
+    }
+
+    fn config_in(url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>, emulation: Option<crate::emulation::Emulation>) -> Result<(SessionConfig, Option<crate::profile::Saver>), String> {
         let mut cfg = SessionConfig::new(url);
         cfg.downloads = downloads;
+        cfg.emulation = emulation.map(std::sync::Arc::new);
         let mut saver = None;
         if state.is_some() || profile.is_some() {
             let store = crate::browser_navigation::WebStorage::default();
@@ -496,12 +534,13 @@ impl Page {
     /// canvas of a headless page) keeps the pixels of the old page until the first frame of the new one. If the new session
     /// cannot start, no document is left.
     pub fn reopen_in(&mut self, url: &str, net: &bare_net::http::Client) -> Result<(), String> {
-        self.reopen_in_with(url, net, None, None, None)
+        self.reopen_in_with(url, net, None, None, None, None)
     }
 
     /// `reopen_in` that starts from a saved state (`None`: empty storage).
-    pub fn reopen_in_with(&mut self, url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>) -> Result<(), String> {
-        let (cfg, saver) = Page::config_in(url, net, state, downloads, profile)?;
+    #[allow(clippy::too_many_arguments)]
+    pub fn reopen_in_with(&mut self, url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>, emulation: Option<crate::emulation::Emulation>) -> Result<(), String> {
+        let (cfg, saver) = Page::config_in(url, net, state, downloads, profile, emulation)?;
         self.release_frame();
         if let Source::Session(s) = &mut self.source {
             s.end_document();
@@ -558,8 +597,8 @@ impl Page {
     fn live_session(mut cfg: SessionConfig, viewport: (u32, u32)) -> Result<Session, String> {
         let url = cfg.url.clone();
         // The download starts on a worker, so a URL that no load can use fails here, at once, and not later in a tick.
-        if bare_url::Url::parse(url.split('#').next().unwrap_or("")).is_err() {
-            return Err(format!("{url}: the URL is not an http(s) URL"));
+        if crate::browser_doc_url::doc_url(&url).is_err() {
+            return Err(format!("{url}: {}", crate::browser_doc_url::NOT_SUPPORTED));
         }
         cfg.viewport = Some((viewport.0 as f32, viewport.1 as f32));
         // A large app runs its first render in one task (Gmail needs more than 100M steps). Chrome has no step limit for a task;
@@ -796,6 +835,7 @@ impl Page {
                         (self.listed, self.ext.0, self.moved) = (false, false, true);
                         self.renders += 1;
                         self.kept += 1;
+                        self.laid_at = Some(Instant::now());
                     }
                     Err(e) => {
                         self.frame = None;
@@ -866,6 +906,22 @@ impl Page {
         }
         let (now, next) = self.work();
         let next = if now || finished { Some(bare_net::vclock::instant()) } else { next };
+        // Evacuation: a page that ran nothing collects once when it has been idle long enough, and the loop wakes for it.
+        // The idle time is wall time, so a page on the benchmark clock does not wait for it.
+        let next = match self.browser().filter(|_| !ran && !now && !bare_net::vclock::on()) {
+            Some(b) => {
+                let r = b.idle_collect();
+                let due = b.idle_due();
+                if let Err(e) = r {
+                    self.note(format!("idle collect: {e:?}"));
+                }
+                match (next, due) {
+                    (Some(n), Some(d)) => Some(n.min(d)),
+                    (n, d) => n.or(d),
+                }
+            }
+            None => next,
+        };
         // A change of the profile that waits for its second is due work too, so an idle loop calls again.
         let due = self.saver.as_mut().and_then(|s| s.tick(bare_net::vclock::instant()));
         (ran || finished, if let (Some(n), Some(d)) = (next, due) { Some(n.min(d)) } else { next.or(due) })
@@ -937,6 +993,7 @@ impl Page {
                         (self.listed, self.ext.0) = (false, false);
                         self.key = (doc, k);
                         self.renders += 1;
+                        self.laid_at = Some(Instant::now());
                         self.moved = true;
                     }
                     Some(Err(e)) => self.render_failed(&e, key),
@@ -955,6 +1012,9 @@ impl Page {
     /// and the key says when to try again. It is a line of the console only if the session has ended (the sheet will never come).
     fn render_failed(&mut self, e: &AnyFault, key: Option<(usize, [u64; 8])>) {
         if e.is_missing_sheet() {
+            if self.waiting_sheet != key || self.waiting_since.is_none() {
+                self.waiting_since = Some(Instant::now());
+            }
             self.waiting_sheet = key;
             if matches!(&self.source, Source::Session(s) if s.ended().is_none()) {
                 return;
@@ -1008,7 +1068,7 @@ impl Page {
         let p = self.pointer;
         let to = self.hit(p.x, p.y);
         if let Some(r) = self.browser().map(|b| b.ui_pointer_settle(to, p)) {
-            self.after(r);
+            self.outcome(r);
         }
     }
 
@@ -1043,6 +1103,48 @@ impl Page {
         let to = (top + dy).clamp(0.0, max).round();
         area_top.insert(n, (to, seen));
         to != top
+    }
+
+    /// Is there a frame, does layout wait for a style sheet (and since when), or did the last render fail (its line)? Read-only.
+    pub fn render_state(&self) -> RenderState {
+        if self.frame.is_some() {
+            return RenderState::Ok;
+        }
+        if let Some(t) = self.waiting_since.filter(|_| self.waiting_sheet.is_some()) {
+            return RenderState::WaitingSheet(t.elapsed());
+        }
+        match self.errors.iter().rev().find(|e| e.starts_with("render:")) {
+            Some(e) => RenderState::Failed(e.clone()),
+            None => RenderState::NoFrame,
+        }
+    }
+
+    /// The time since the last layout was made, if there was one.
+    pub fn layout_age(&self) -> Option<Duration> {
+        self.laid_at.map(|t| t.elapsed())
+    }
+
+    /// The external style sheets that the document links and the page does not have yet (at most 16), and whether more are missing.
+    pub fn missing_sheets(&mut self) -> (Vec<String>, bool) {
+        match self.browser().map(|b| b.style_availability()) {
+            Some(Ok(crate::browser_computed::StyleAvailability::MissingExternal { hrefs, more })) => (hrefs, more),
+            _ => (Vec::new(), false),
+        }
+    }
+
+    /// The open WebSockets: the URL and the age of each.
+    pub fn sockets(&mut self) -> Vec<(String, Duration)> {
+        let Some(b) = self.browser() else { return Vec::new() };
+        let v = b.dom.fetch.sockets.borrow().iter().map(|k| (k.url.clone(), k.since.elapsed())).collect();
+        v
+    }
+
+    /// What asked for each document of the session, and how many it loaded (`Session::loads`). A page without a session: none.
+    pub fn loads(&self) -> (usize, Vec<&'static str>) {
+        match &self.source {
+            Source::Session(s) => (s.documents(), s.loads().to_vec()),
+            Source::Browser(_) => (0, Vec::new()),
+        }
     }
 
     /// Which document is the page now? A node of an old one means nothing after a navigation.
@@ -1109,7 +1211,16 @@ impl Page {
         self.stale = true;
     }
 
+    /// The outcome of an input: the input ends the idle period of the page (`Browser::note_input`).
     pub(crate) fn after(&mut self, r: Result<UiOutcome, AnyFault>) -> bool {
+        if let Some(b) = self.browser() {
+            b.note_input();
+        }
+        self.outcome(r)
+    }
+
+    /// The outcome of a dispatch that the page made, not the user (a fake mouse move, `scroll` events): it keeps the idle period.
+    pub(crate) fn outcome(&mut self, r: Result<UiOutcome, AnyFault>) -> bool {
         let out = match r {
             Ok(o) => o,
             Err(e) => {
@@ -1129,6 +1240,48 @@ impl Page {
             self.settle();
         }
         out.changed
+    }
+
+    /// Driver: the pointer, with the left button as `buttons` says, is at (`x`, `y`) while an HTML drag runs or starts.
+    fn drag_pointer(&mut self, x: f64, y: f64, buttons: u16) -> Pointer {
+        self.pointer = Pointer { x, y, buttons, ..self.pointer };
+        self.pointer
+    }
+
+    /// Driver: the press on `src` became an HTML drag at (`x`, `y`) (`Browser::ui_drag_start`). Gives whether it runs.
+    pub(crate) fn drag_start(&mut self, src: NodeId, x: f64, y: f64) -> bool {
+        let p = self.drag_pointer(x, y, 1);
+        if let Some(r) = self.browser().map(|b| b.ui_drag_start(src, p)) {
+            self.after(r);
+        }
+        self.browser().is_some_and(|b| b.dragging())
+    }
+
+    /// Driver: the pointer of an HTML drag is at (`x`, `y`): the events of the drag go to the element there.
+    pub(crate) fn drag_over(&mut self, x: f64, y: f64) {
+        self.frame_now();
+        let target = self.hit(x, y);
+        let p = self.drag_pointer(x, y, 1);
+        if let Some(r) = self.browser().map(|b| b.ui_drag_over(target, p)) {
+            self.after(r);
+        }
+    }
+
+    /// Driver: the button of an HTML drag went up at (`x`, `y`).
+    pub(crate) fn drag_end(&mut self, x: f64, y: f64) {
+        let p = self.drag_pointer(x, y, 0);
+        if let Some(r) = self.browser().map(|b| b.ui_drag_end(p)) {
+            self.after(r);
+        }
+    }
+
+    /// One tap of a finger at (`x`, `y`) on a page with touch (`Browser::ui_tap`). Gives whether to draw a frame.
+    pub(crate) fn tap(&mut self, x: f64, y: f64, count: u32, m: bare_window::Mods) -> bool {
+        self.pointer = Pointer { x, y, buttons: 0, mods: mods(m) };
+        let target = self.hit(x, y);
+        let p = self.pointer;
+        let r = self.browser().map(|b| b.ui_tap(target, p, count));
+        r.is_some_and(|r| self.after(r))
     }
 
     /// One window event. Gives whether to draw a frame and the cursor shape.
@@ -1365,7 +1518,10 @@ impl Page {
 
     /// Go back (`-1`) or forward (`1`) in the history: inside the document, or to the neighbor document of the session.
     pub(crate) fn history_go(&mut self, delta: i32) -> bool {
-        let r = self.browser().map(|b| b.history_go(delta));
+        let r = self.browser().map(|b| {
+            b.note_input();
+            b.history_go(delta)
+        });
         if let Some(Err(e)) = r {
             self.note(format!("history: {e:?}"));
             return false;
@@ -1379,7 +1535,7 @@ impl Page {
         if self.browser().is_some_and(|b| b.scroll_pending()) {
             let r = self.browser().map(|b| b.ui_scroll_events());
             if let Some(r) = r {
-                self.after(r);
+                self.outcome(r);
             }
         }
     }

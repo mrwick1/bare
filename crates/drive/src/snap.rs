@@ -763,6 +763,27 @@ const REMOVED: usize = 20;
 /// (or none), so it shows as changed next time. A snapshot with `root` leaves the baseline alone. A diff with no baseline (a new document,
 /// another mode) gives the full outline and says `reset:` and why.
 pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool) -> Result<String, String> {
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only, false).map(|(text, _)| text)
+}
+
+/// Bounded evidence from the snapshot. Page strings and field values stay in the text receipt.
+pub struct Changes {
+    pub doc: u32,
+    pub revision: u32,
+    pub reset: Option<&'static str>,
+    pub added_refs: Vec<u32>,
+    pub changed_refs: Vec<u32>,
+    pub removed_refs: Vec<u32>,
+    pub element_changes: usize,
+    pub removed_count: usize,
+    pub text_changes: usize,
+}
+
+pub fn snapshot_with_changes(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool) -> Result<(String, Option<Changes>), String> {
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only, root.is_none())
+}
+
+fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, summarize: bool) -> Result<(String, Option<Changes>), String> {
     settle(p);
     let doc = p.generation();
     refs.sync(doc);
@@ -784,17 +805,15 @@ pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, of
         refs.rev += 1;
     }
     let mut prev = if full { refs.last.take() } else { None };
-    let mut reset = None;
-    if diff_only && full {
-        reset = match &prev {
-            None => Some(match refs.replaced.filter(|_| refs.rev == 1) {
-                Some(old) => format!("new document d{} replaces d{old}", refs.doc),
-                None => "no earlier snapshot of this document".to_string(),
-            }),
-            Some(s) if s.mode != mode => Some("mode changed since the last snapshot".to_string()),
+    let reset = if full && (diff_only || summarize) {
+        match &prev {
+            None => Some(if refs.replaced.is_some() && refs.rev == 1 { "document_changed" } else { "no_baseline" }),
+            Some(s) if s.mode != mode => Some("mode_changed"),
             _ => None,
-        };
-    }
+        }
+    } else {
+        None
+    };
     if prev.as_ref().is_some_and(|s| s.mode != mode) {
         prev = None;
     }
@@ -870,9 +889,42 @@ pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, of
         if offset == 0 && delivered.iter().all(|shown| *shown) {
             listed = removed.len();
         }
-        let why = reset.map_or(String::new(), |w| format!("reset: {w}; this is the full outline\n"));
+        let why = if diff_only {
+            match reset {
+                Some("document_changed") => format!("reset: new document d{} replaces d{}; this is the full outline\n", refs.doc, refs.replaced.unwrap()),
+                Some("no_baseline") => "reset: no earlier snapshot of this document; this is the full outline\n".into(),
+                Some("mode_changed") => "reset: mode changed since the last snapshot; this is the full outline\n".into(),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
         header(p, refs) + &why + &body
     };
+    let changes = summarize.then(|| {
+        const MAX_REFS: usize = 20;
+        let mut changes = Changes {
+            doc: refs.doc, revision: refs.rev, reset, added_refs: Vec::new(), changed_refs: Vec::new(),
+            removed_refs: removed.iter().take(MAX_REFS).map(|&(r, _)| r).collect(),
+            element_changes: 0, removed_count: removed.len(), text_changes: new_text.len(),
+        };
+        for row in rows.iter().filter(|r| r.changed) {
+            if let Some(node) = row.node {
+                changes.element_changes += 1;
+                let list = if prev.as_ref().is_some_and(|s| s.els.contains_key(&node)) {
+                    &mut changes.changed_refs
+                } else {
+                    &mut changes.added_refs
+                };
+                if list.len() < MAX_REFS && let Some(&r) = refs.ids.get(&node) {
+                    list.push(r);
+                }
+            } else {
+                changes.text_changes += 1;
+            }
+        }
+        changes
+    });
     if full {
         let mut seen = Seen { mode, read: text.iter().map(|t| hash(t.as_str())).filter(|h| !pending_text.contains(h)).collect(), ..Seen::default() };
         for (r, ok) in rows.iter().zip(&delivered) {
@@ -898,36 +950,121 @@ pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, of
         }
         refs.last = Some(seen);
     }
-    Ok(out)
+    Ok((out, changes))
+}
+
+/// An exact container or a reference from an earlier observation of this document.
+pub enum FindScope {
+    Ref(u32),
+    Semantic { role: String, name: String },
+}
+
+pub enum FindError {
+    Other(String),
+    StaleRef(String),
+    Detached(u32),
+    MissingScope,
+    AmbiguousScope(Vec<u32>),
+}
+
+impl From<String> for FindError {
+    fn from(text: String) -> Self {
+        Self::Other(text)
+    }
 }
 
 /// The elements that `loc` matches, as snapshot lines with refs.
-/// With `scope`, only the matches inside an element of that CSS selector.
-pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, scope: Option<&str>, max: usize) -> Result<String, String> {
+pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_scope: Option<&str>, scope: Option<&FindScope>, max: usize, rank: Option<(&str, [f64; 3])>) -> Result<(String, Vec<(u32, [f64; 3])>), FindError> {
+    let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<HashSet<_>>();
+    let query = rank.map(|(query, _)| words(query));
+    let overlap = |text: &str| query.as_ref().map_or(0.0, |q| words(text).intersection(q).count() as f64 / q.len().max(1) as f64);
     settle(p);
     let doc = p.generation();
     refs.sync(doc);
-    let mut found = crate::locate::find_in(p, loc, scope)?;
+    let root = match scope {
+        None => None,
+        Some(FindScope::Ref(r)) => {
+            let h = refs.get(*r, doc).map_err(FindError::StaleRef)?;
+            if !p.connected(h) {
+                return Err(FindError::Detached(*r));
+            }
+            Some(h.node)
+        }
+        Some(FindScope::Semantic { role, name }) => {
+            let nodes = crate::locate::scope_nodes(p, role, name)?;
+            match nodes.as_slice() {
+                [] => return Err(FindError::MissingScope),
+                [n] => Some(*n),
+                _ => return Err(FindError::AmbiguousScope(nodes.into_iter().map(|n| refs.mint(p, n)).collect())),
+            }
+        }
+    };
+    let mut found = crate::locate::find_in(p, loc, css_scope, root)?;
     // The matches with a box of a size first: a field that is in the tree but has no size is not what an agent looks for.
     let (seen, flat): (Vec<Handle>, Vec<Handle>) = found.shown.iter().partition(|&&h| p.visible_box(h).is_ok());
-    found.shown = seen.into_iter().chain(flat).collect();
+    found.shown = if rank.is_some() { seen } else { seen.into_iter().chain(flat).collect() };
     let clicks = p.browser().map(|b| b.listened(CLICKS)).unwrap_or_default();
-    let mut items = Vec::new();
+    let mut candidates = Vec::new();
     p.inspect(|d, frame| {
         let cx = Cx { doc: d, styles: &frame.styles };
+        let mut contexts = HashMap::new();
         for h in &found.shown {
             let role = role_of(&cx, h.node, &clicks).unwrap_or("generic");
             let name = match cx.name(h.node) {
                 n if n.is_empty() => norm(&cx.text(h.node)),
                 n => n,
             };
-            items.push(Item::El(Line { depth: 0, node: h.node, role, name: short(&name, 200), flags: flags(&cx, h.node, role, true), cells: Vec::new() }));
+            let mut flags = flags(&cx, h.node, role, true);
+            let mut features = [0.0; 3];
+            if rank.is_some() {
+                let ancestors = std::iter::successors(d.flat_parent(h.node), |&node| d.flat_parent(node)).take(8);
+                let mut context = None;
+                for node in ancestors {
+                    if !matches!(cx.role(node), Some("row" | "listitem" | "group" | "region" | "form")) && cx.tag(node) != "article" {
+                        continue;
+                    }
+                    let text = contexts.entry(node).or_insert_with(|| short(&norm(&cx.text(node)), 240));
+                    if text.is_empty() || text == &name {
+                        continue;
+                    }
+                    context = Some(node);
+                    break;
+                }
+                let title = cx.attr(h.node, "title").map(norm).filter(|title| !title.is_empty() && title != &name);
+                let nearby = context.and_then(|node| contexts.get(&node)).map(String::as_str);
+                let context = match (title.as_deref(), nearby) {
+                    (Some(title), Some(nearby)) => short(&format!("{title} | {nearby}"), 240),
+                    (Some(text), None) | (None, Some(text)) => short(text, 240),
+                    (None, None) => String::new(),
+                };
+                features = [overlap(role), overlap(&name), overlap(&context)];
+                if !context.is_empty() {
+                    flags.push(format!("context={context:?}"));
+                }
+            }
+            let item = Item::El(Line { depth: 0, node: h.node, role, name: short(&name, 200), flags, cells: Vec::new() });
+            candidates.push((item, h.node, features));
         }
     });
-    let n = items.len();
-    let mut out = format!("{n} match(es) for {loc}");
-    if let Some(sel) = scope {
+    let total = candidates.len();
+    let feedback = if let Some((_, weights)) = rank {
+        let score = |features: &[f64; 3]| features.iter().zip(weights).map(|(x, w)| x * w).sum::<f64>();
+        candidates.sort_by(|a, b| score(&b.2).total_cmp(&score(&a.2)));
+        candidates.truncate(5);
+        candidates.iter().map(|(_, node, features)| (refs.mint(p, *node), *features)).collect()
+    } else {
+        Vec::new()
+    };
+    let items: Vec<_> = candidates.into_iter().map(|(item, _, _)| item).collect();
+    let mut out = format!("{total} match(es) for {loc}");
+    if rank.is_some() && total > items.len() {
+        let _ = write!(out, ", showing top {}", items.len());
+    }
+    if let Some(sel) = css_scope {
         let _ = write!(out, " in css={sel:?}");
+    }
+    if let Some(node) = root {
+        let _ = write!(out, " in scope e{}", refs.mint(p, node));
     }
     if found.hidden > 0 {
         let _ = write!(out, ", {} more not rendered", found.hidden);
@@ -937,7 +1074,7 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, scope: 
         out.push('\n');
         out.push_str(&budget(lines, max, None).0);
     }
-    Ok(out)
+    Ok((out, feedback))
 }
 
 /// The rendered text of the page or of one element, with a line break at each block. `offset` and `max` page through it.

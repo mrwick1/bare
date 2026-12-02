@@ -25,7 +25,7 @@
 //! each call is a job that the window loop runs in `App::tick`, between input events. `docs/internal/decisions.md` ("S5 control interface")
 //! has the reasons.
 //!
-//! Gaps: no drag, no right button, no modifier keys on a click; `type_text` sends one key for each character (no IME, no
+//! Gaps: no right button, no modifier keys on a click; `type_text` sends one key for each character (no IME, no
 //! paste); the viewport of a new document is the one of `open_with` (a resize of a real window is not given to the next document).
 
 use crate::eng::{Eng, Ops};
@@ -208,6 +208,10 @@ impl Page {
     pub fn navigate(&mut self, url: Option<&str>) -> Result<(), String> {
         if !matches!(self.source, Source::Session(_)) {
             return Err("a page without a session cannot navigate".into());
+        }
+        // A navigation ends the idle period (`Browser::note_input`); a new document starts its own.
+        if let Some(b) = self.browser() {
+            b.note_input();
         }
         // Only the fragment differs: the same document goes on, as in Chrome.
         if let (Some(u), Some(b)) = (url, self.browser())
@@ -449,6 +453,12 @@ impl Page {
             b.forget_pointer();
         }
         let mods = Mods::default();
+        // A page with touch gets a tap: no pointer move first, so nothing can move the element before the finger lands.
+        if self.browser().is_some_and(|b| b.has_touch()) {
+            self.tap(x, y, 1, mods);
+            self.after_action();
+            return Ok((x, y));
+        }
         self.handle(Event::PointerMove { x, y, buttons: 0, mods });
         // The move lets the page run (a fetch that fills a list, a `pointermove` listener): it may have moved the element. When it is not under
         // the pointer any more, aim again, so that the button does not go down on the place where it was. When it cannot be aimed at any more,
@@ -483,6 +493,12 @@ impl Page {
             b.forget_pointer();
         }
         let mods = Mods::default();
+        if self.browser().is_some_and(|b| b.has_touch()) {
+            self.tap(x, y, 1, mods);
+            self.tap(x, y, 2, mods);
+            self.after_action();
+            return Ok((x, y));
+        }
         self.handle(Event::PointerMove { x, y, buttons: 0, mods });
         for _ in 0..2 {
             self.handle(Event::PointerButton { x, y, button: 0, buttons: 1, pressed: true, mods });
@@ -492,11 +508,62 @@ impl Page {
         Ok((x, y))
     }
 
+    /// Drag `from` onto `to`: the pointer moves to the center of `from`, the left button goes down, the pointer moves in 8 steps to the
+    /// center of `to`, and the button goes up there. Pointer and mouse events reach the page on the way. When the press fell on a draggable
+    /// element (`draggable`, a link, an image) and the pointer moved 4px, the HTML drag runs instead (`browser_ui/drag.rs`): `dragstart`,
+    /// `drag`, `dragenter`, `dragover`, `drop` and `dragend`. Gives the point of `to`.
+    pub fn drag(&mut self, from: Handle, to: Handle) -> Result<(f64, f64), Refusal> {
+        const STEPS: u32 = 8;
+        let (x0, y0) = self.actionable(from)?;
+        if let Some(b) = self.browser() {
+            b.forget_pointer();
+        }
+        let mods = Mods::default();
+        self.handle(Event::PointerMove { x: x0, y: y0, buttons: 0, mods });
+        self.frame_now();
+        let mut src = self.hit(x0, y0).and_then(|t| self.browser().and_then(|b| b.drag_source(t)));
+        self.handle(Event::PointerButton { x: x0, y: y0, button: 0, buttons: 1, pressed: true, mods });
+        let (x1, y1) = match self.actionable(to) {
+            Ok(p) => p,
+            Err(r) => {
+                self.handle(Event::PointerButton { x: x0, y: y0, button: 0, buttons: 0, pressed: false, mods });
+                return Err(r);
+            }
+        };
+        let mut dragging = false;
+        for i in 1..=STEPS {
+            let t = f64::from(i) / f64::from(STEPS);
+            let (x, y) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+            if let Some(s) = src.filter(|_| !dragging && (x - x0).hypot(y - y0) >= 4.0) {
+                dragging = self.drag_start(s, x, y);
+                // A listener canceled `dragstart`: the press goes on as a plain pointer drag.
+                src = src.filter(|_| dragging);
+            }
+            if dragging {
+                self.drag_over(x, y);
+            } else {
+                self.handle(Event::PointerMove { x, y, buttons: 1, mods });
+            }
+            self.frame_now();
+        }
+        if dragging {
+            self.drag_end(x1, y1);
+            self.handle(Event::PointerMove { x: x1, y: y1, buttons: 0, mods });
+        } else {
+            self.handle(Event::PointerButton { x: x1, y: y1, button: 0, buttons: 0, pressed: false, mods });
+        }
+        self.after_action();
+        Ok((x1, y1))
+    }
+
     /// Move the pointer over the element (the point of `actionable`): `:hover` rules apply and `pointerover`, `mouseover`, `pointerenter`
     /// and `mouseenter` fire. No button goes down.
     pub fn hover(&mut self, h: Handle) -> Result<(f64, f64), Refusal> {
         let (x, y) = self.actionable(h)?;
-        self.handle(Event::PointerMove { x, y, buttons: 0, mods: Mods::default() });
+        // A phone has no hover: a page with touch gets no pointer event and no mouse event.
+        if !self.browser().is_some_and(|b| b.has_touch()) {
+            self.handle(Event::PointerMove { x, y, buttons: 0, mods: Mods::default() });
+        }
         self.after_action();
         Ok((x, y))
     }
@@ -920,11 +987,12 @@ impl Remote {
     /// thread keeps them. Returns when the first frame is drawn. The storage is not `Send`: a job opens a page of the same profile with
     /// `Page::open_with(url, size, page.storage())` on the window thread.
     pub fn open(url: &str, size: (u32, u32), net: &bare_net::http::Client) -> Result<Remote, String> {
-        Remote::open_with(url, size, net, None, None, None)
+        Remote::open_with(url, size, net, None, None, None, None)
     }
 
     /// `open` that starts from a saved state (`None`: empty storage), and saves to `profile` (`Page::open_in_with`).
-    pub fn open_with(url: &str, size: (u32, u32), net: &bare_net::http::Client, state: Option<crate::page::StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>) -> Result<Remote, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with(url: &str, size: (u32, u32), net: &bare_net::http::Client, state: Option<crate::page::StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>, emulation: Option<crate::emulation::Emulation>) -> Result<Remote, String> {
         let observe_ids = bare_observe::process::context();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (url, net) = (url.to_string(), net.fork());
@@ -937,7 +1005,7 @@ impl Remote {
                 let _context = bare_observe::process::enter(observe_ids);
                 let fail = |e: String, r: &mpsc::Sender<Result<_, String>>| drop(r.send(Err(e)));
                 let t = Instant::now();
-                let mut page = match Page::open_in_with(&url, size, &net, state.as_ref(), downloads, profile) {
+                let mut page = match Page::open_in_with(&url, size, &net, state.as_ref(), downloads, profile, emulation) {
                     Ok(p) => p,
                     Err(e) => return fail(e, &ready_tx),
                 };

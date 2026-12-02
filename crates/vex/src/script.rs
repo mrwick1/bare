@@ -76,7 +76,7 @@ fn stub(atoms: &SharedAtoms, f: &FnFacts, name: Option<&str>) -> Result<Code, St
 /// One source text that has stubs: the text and its facts.
 struct Unit {
     /// None denotes the static prelude source.
-    source: Option<Rc<str>>,
+    source: Option<crate::source_map::Src>,
     facts: Facts,
     /// The text is event handler code (`ScriptMode::scoped`): its functions get `Input::scoped`.
     scoped: bool,
@@ -139,7 +139,7 @@ impl Lazy {
     }
 
     /// Add a text and the stubs that its loader made.
-    fn add(&mut self, source: Rc<str>, facts: Facts, pending: Vec<(usize, Child)>) {
+    fn add(&mut self, source: crate::source_map::Src, facts: Facts, pending: Vec<(usize, Child)>) {
         let u = self.units.len();
         // The text of a new program: its codes start at 0.
         self.spans.push((0, u));
@@ -271,7 +271,7 @@ impl LazyCompile for Lazy {
         let (mut new, mut pending) = (Vec::new(), Vec::new());
         Loader { source: src, facts: &mut facts, atoms: &self.atoms, limits: self.limits, base: 0, codes: &mut new, lazy: Some(&mut pending), scoped: mode.scoped, pre: false }.add(top)?;
         let unit = UnitCode { codes: new, facts, pending, info: None };
-        bind_unit(self, codes, Rc::from(src), unit, mode.scoped).map(|(at, _)| at)
+        bind_unit(self, codes, crate::source_map::Src::new(src), unit, mode.scoped).map(|(at, _)| at)
     }
 
     fn module(&mut self, codes: &Codes, src: &str) -> Result<(usize, ModInfo), String> {
@@ -288,7 +288,7 @@ fn load_unit(lazy: &mut Lazy, codes: &Codes, src: &str, mode: Mode) -> Result<(u
     bind_unit(lazy, codes, source, unit, scoped)
 }
 
-fn bind_unit(lazy: &mut Lazy, codes: &Codes, source: Rc<str>, unit: UnitCode, scoped: bool) -> Result<(usize, Option<ModInfo>), String> {
+fn bind_unit(lazy: &mut Lazy, codes: &Codes, source: crate::source_map::Src, unit: UnitCode, scoped: bool) -> Result<(usize, Option<ModInfo>), String> {
     let UnitCode { codes: mut new, facts, pending, info } = unit;
     let base = codes.len();
     if VERIFY_COMPILED {
@@ -630,3 +630,7 @@ mod stub_records_tests;
 #[cfg(test)]
 #[path = "lazy_entry_tests.rs"]
 mod lazy_entry_tests;
+
+#[cfg(test)]
+#[path = "script_source_map_tests.rs"]
+mod source_map_tests;

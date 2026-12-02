@@ -17,7 +17,8 @@ Use `read` for the text of the page or of one element (`ref`), and `links` for U
 - A **live session** is a running page. The name is `session` (default `main`). Sessions run side by side: `open {"url": ..., "session": "other"}`. A new `open` of the same name ends the old page. `close {"session": "other"}` ends one. `sessions` lists them.
 - A **saved login** is a name for cookies and storage. `save_state {"name": "shop"}` stores it in memory (add `file` to also write a private file that holds live credentials). `open {"url": ..., "state": "shop"}` starts a new live session from it. Memory ends with the server.
 - A **profile** keeps the cookies and `localStorage` on disk between server runs. `open` uses the profile `default`, or `"profile": "NAME"` (a name or a path). When another process holds `default`, the session is in memory and the receipt says so. A `state` wins for its open; the page then saves to the profile.
-- A public page needs only `open`. Use `ensure_session` for an authenticated journey: it restores the saved name, runs `check`, and runs `login` only when the check fails. The page stays open for `step`.
+- A public page needs only `open`. Use `ensure_session` for an authenticated journey: it restores the saved name and runs `check`. With no saved session, it runs `login`, checks the result, and saves the session. The page stays open for `step`.
+- Set `expired` to confirm expiry before logging in again after a failed restored check. For example, use `expect role=button name="Sign in" visible` if that button marks an expired session. Use literal assertions on an element, URL, title or cookie. All assertions must pass. If any fails, the tool returns the original check failure and leaves the restored page open. Omit `expired` to retry login on any failed restored check report.
 - `open` shares the HTTP cache with earlier opens. Add `"fresh": true` for a clean network client.
 
 ## Traps
@@ -90,6 +91,19 @@ Test: `a_named_second_session_runs_beside_main`. `the_tools_and_arguments_of_the
 
 If a step fails and the page looks fine in a real browser, call `diagnose`. It gives a verdict: site problem, bare gap, network or unclear. Report a bare gap by the route that your host gives (offstage: `report_issue`, area `bare`; else a GitHub issue on `mrwick1/bare` with the label `bare-mcp`). Give the tool call, the result and the expected result.
 
+## Scoped discovery
+
+Pass `scope` to search within one container. For example, use
+`find {"role":"button","name":"Save","scope":{"role":"form","name":"Billing"}}`.
+The scope name matches the entire accessible name, with whitespace collapsed
+and case preserved. The supported roles are `row`, `form`, `dialog` and
+`region`. You can also use a live ref with `"scope":{"ref":"e7"}`.
+Scope filters candidates before ranking and works with a CSS filter.
+
+If several rendered containers match, `failure.code` is `ambiguous_scope`.
+Inspect up to five refs from `failure.scope_refs` with `read`, then pass one
+as the scope. Refresh the observation if the scope ref is stale or detached.
+
 ## Action outcomes
 
 `act` returns `action_status`, `page_status` and `verification` in
@@ -101,6 +115,17 @@ Pass `expect` with one or more driver assertion lines to check the result.
 Checks are validated before dispatch. JavaScript assertions and action steps
 are rejected. A failed postcondition keeps `action_status: completed`.
 The `step` examples above remain valid.
+
+When the action produces a full-page observation, `page_changes` names its
+document and revision and summarizes changes since the baseline. Each ref
+list holds up to 20 entries. Counts can include outline rows without refs
+and changes beyond the receipt's text budget. After a reset, the summary
+names the reset reason and starts a fresh baseline. Use the text receipt
+for names, values and changed text. `snapshot: false` omits the summary.
+
+An uncertain outcome can include `next_action`. After a failed postcondition,
+`inspect_page` directs the agent to inspect the result before deciding whether
+to act again.
 
 ## Observation identity and recovery
 
@@ -119,3 +144,37 @@ A client can send `notifications/cancelled` with `params.requestId`. The cancell
 ## Task evaluation
 
 [Browser task evaluation](internal/agent-evaluation.md) supplies eight seeded local tasks, transcript collection and independent graders. Scripted smoke runs test the protocol and fixtures. They are not evidence of real-agent success.
+
+## Rank ambiguous targets
+
+Use `find` with a locator and an optional `query`. For example, pass
+`{"role":"button","name":"Edit","query":"Edit invoice 1042"}`.
+Bare ranks the matches by role, name and nearby row, list item, group, region
+or form text. It shows up to five candidates. Check the context and choose
+a ref. A call without `query` uses the normal locator order and result limit.
+
+To collect feedback, start `bare-mcp` with `BARE_RANK_FEEDBACK` set to a local
+JSONL file. An `act` on a ranked ref records feedback after its `expect` passes.
+If the correct choice replaces an explicitly rejected ref, pass that ref as
+`corrects`. Both refs must come from the latest ranked search. The file contains
+three numeric features for each labeled candidate. It does not contain refs,
+queries, page text or URLs. Train on explicit correction pairs.
+
+Run `python3 tools/train-element-ranker.py feedback.jsonl held-out.jsonl model.json`.
+Use a separate set of sites for the held-out file. Each JSONL record has this
+shape:
+
+```json
+{"query":"Edit invoice 1042","expected":1,"candidates":[{"text":"Edit in Invoice 1041","features":[0,0.3333,0.6667]},{"text":"Edit in Invoice 1042","features":[0,0.3333,1]}]}
+```
+
+Keep the fixture candidates in normal locator order. The script compares
+first-match selection, default weights, and trained weights. Set
+`BARE_RANK_MODEL` to the candidate model file only after reviewing the results.
+Use synthetic or sanitized text for fixtures.
+
+To evaluate a local LLM, add `--llm-command 'COMMAND ARGUMENTS'`. The command
+reads one JSON object with a query and a list of candidate strings on stdin.
+It returns one zero-based candidate index as JSON on stdout. The script counts
+errors and timeouts as misses and reports latency. Live browser calls use the
+linear ranker.

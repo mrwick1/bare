@@ -272,7 +272,7 @@ impl<E: Eng> Dom<E> {
         }
     }
 
-    fn fire_window(&self, it: &mut E::Vm, ty: &str, props: &[(&str, E::Raw)]) -> R<E, ()> {
+    pub(crate) fn fire_window(&self, it: &mut E::Vm, ty: &str, props: &[(&str, E::Raw)]) -> R<E, ()> {
         let e = self.new_event(it, ty, false, false, false, None)?;
         for &(k, v) in props {
             let key = self.key(it, k)?;
@@ -385,7 +385,7 @@ impl<E: Eng> Dom<E> {
             if !same {
                 self.nav.s.borrow_mut().tasks.push_back(task);
             }
-            return Ok(());
+            return self.scroll_to_fragment(it);
         }
         if self.nav.s.borrow().requests.len() >= lim.max_requests {
             return Err(self.lim("nav-requests"));
@@ -470,7 +470,7 @@ impl<E: Eng> Dom<E> {
             return;
         }
         let (Some(url), Some(r)) = (url, resolved) else { return };
-        if r.origin() != cur.origin() {
+        if !cur.same_origin(&r) {
             return;
         }
         let mut s = self.nav.s.borrow_mut();
@@ -487,7 +487,7 @@ impl<E: Eng> Dom<E> {
 
     /// A click on a link: navigate to `href`, resolved against the document URL. An `href` that is not a valid URL does nothing.
     pub(crate) fn navigate_href(&self, it: &mut E::Vm, href: &str) -> R<E, ()> {
-        match nu::parse(href, Some(&self.cur_rec()?)) {
+        match nu::parse_target(href, &self.cur_rec()?) {
             Ok(new) => self.navigate(it, new, false),
             Err(UErr::Gate(w)) => Err(Fault::Unsupported(w)),
             Err(_) => Ok(()),
@@ -501,12 +501,16 @@ impl<E: Eng> Dom<E> {
         let rec = if action.is_empty() {
             cur.clone()
         } else {
-            match nu::parse(action, Some(&cur)) {
+            match nu::parse_target(action, &cur) {
                 Ok(r) => r,
                 Err(UErr::Gate(w)) => return Err(Fault::Unsupported(w)),
                 Err(_) => return Ok(()),
             }
         };
+        // A page that has no http(s) URL cannot submit to it: only `about:blank` is a target, and it takes no query and no body.
+        if rec.is_alt() {
+            return if crate::browser_doc_url::is_blank(&rec.href()) { self.navigate(it, nu::parse_any("about:blank", None).map_err(|_| Fault::Unsupported("about:blank"))?, false) } else { Ok(()) };
+        }
         let mut href = rec.href();
         href.truncate(href.find('#').unwrap_or(href.len()));
         if post {
@@ -575,7 +579,7 @@ fn loc_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, part: Par
 
 fn resolve<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, text: &str) -> Res<'s, Rec> {
     let cur = lift::<E, _>(s, d.cur_rec())?;
-    match nu::parse(text, Some(&cur)) {
+    match nu::parse_target(text, &cur) {
         Ok(r) => Ok(r),
         Err(e) => Err(pr::uerr(d, s, e, &format!("'{text}' is not a valid URL."), true)),
     }
@@ -976,11 +980,12 @@ impl<E: Eng> Browser<E> {
         self.dom.nav.lim.set(l);
     }
 
-    /// Reset navigation at `url` (absolute `http` or `https`): one history entry with a null state, empty queues.
+    /// Reset navigation at `url` (absolute `http` or `https`, or `about:blank`): one history entry with a null state, empty queues.
     /// This does not replace the realm. Create a new Browser for a new document.
     /// Pending navigation requests and tasks of the old document are dropped.
     pub fn set_document_url(&mut self, url: &str) -> Result<(), String> {
-        let rec = nu::parse(url, None).map_err(|e| match e {
+        let parsed = if crate::browser_doc_url::is_opaque_href(url) { nu::parse_any(url, None) } else { nu::parse(url, None) };
+        let rec = parsed.map_err(|e| match e {
             UErr::Invalid => format!("not an absolute URL: {url}"),
             UErr::Scheme => "only http and https URLs are supported".to_string(),
             UErr::Gate(w) => format!("not supported: {w}"),
@@ -1009,7 +1014,9 @@ impl<E: Eng> Browser<E> {
     /// Resolve `input` against the document URL the way `location.assign` does. For the loader and fetch.
     pub fn resolve_url(&self, input: &str) -> Result<String, String> {
         let cur = self.dom.cur_rec().map_err(|_| NOURL.to_string())?;
-        match nu::parse(input, Some(&cur)) {
+        // A `file:` page joins a reference to its own file (a picture, `design-opaque-documents.md` section 6.2).
+        let parsed = if cur.is_alt() && crate::browser_doc_file::is_file(&cur.u.path) { nu::parse_target(input, &cur) } else { nu::parse(input, Some(&cur)) };
+        match parsed {
             Ok(r) => Ok(r.href()),
             Err(UErr::Invalid) => Err(format!("not a valid URL: {input}")),
             Err(UErr::Scheme) => Err("only http and https URLs are supported".to_string()),
@@ -1023,7 +1030,7 @@ impl<E: Eng> Browser<E> {
     pub fn navigate_same_document(&mut self, url: &str) -> R<E, bool> {
         let dom = self.dom.clone();
         let cur = dom.cur_rec()?;
-        let Ok(new) = nu::parse(url, Some(&cur)) else { return Ok(false) };
+        let Ok(new) = (if crate::browser_doc_url::is_opaque_href(url) { nu::parse_any(url, None) } else { nu::parse(url, Some(&cur)) }) else { return Ok(false) };
         if new.u != cur.u || new.frag.is_none() {
             return Ok(false);
         }

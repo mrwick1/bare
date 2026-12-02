@@ -88,6 +88,8 @@ impl Document {
             self.dead = Some(first);
         }
         self.retire(old);
+        // The class list of the dead element would answer for the new one: a parser element gets its `class` with no `set_attr`.
+        self.class_cache.get_mut().forget(i);
         // `scan_sheets` read the nodes before `sheet_scanned` once: a style element in a reused slot there would never be seen.
         if matches!(data, NodeData::Element { name, .. } if self.is_sheet_name(name)) && i < self.sheet_scanned.get() {
             self.sheet_made.get_mut().push(head);
@@ -408,6 +410,10 @@ fn dead_in(nodes: &[Node], k: u32) -> bool {
 #[cfg(test)]
 #[path = "reclaim_text_tests.rs"]
 mod text_tests;
+
+#[cfg(test)]
+#[path = "reclaim_class_tests.rs"]
+mod class_tests;
 
 #[cfg(test)]
 mod tests {

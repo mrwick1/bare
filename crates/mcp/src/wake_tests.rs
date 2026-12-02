@@ -26,8 +26,8 @@ fn a_page_queues_one_wake_until_the_worker_takes_it() {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let tx = Arc::new(tx);
         let mut server = Server { shared: test_shared(), live: HashMap::new(), queue: Arc::downgrade(&tx) };
-        let (_, ok) = server.start(&json!({}), &url, None).unwrap();
-        assert!(ok, "the page did not open");
+        let (_, failure) = server.start(&json!({}), &url, None).unwrap();
+        assert!(failure.is_none(), "the page did not open");
         // The worker takes what the load queued.
         for job in rx.try_iter() {
             job.wake.expect("only wakes are queued").store(false, Ordering::SeqCst);

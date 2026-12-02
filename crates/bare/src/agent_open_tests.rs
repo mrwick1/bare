@@ -25,5 +25,5 @@ fn window_open_with_no_url_or_an_empty_url_opens_no_tab_at_the_opener_url() {
 
 #[test]
 fn window_open_with_a_relative_url_opens_a_tab_at_the_resolved_url() {
-    assert_eq!(opened("window.open('/next')"), vec![Event::Tab("https://example.com/next".into())]);
+    assert_eq!(opened("window.open('/next')"), vec![Event::Tab("https://example.com/next".into(), None)]);
 }

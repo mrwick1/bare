@@ -446,7 +446,8 @@ pub(crate) fn element_rects<E: Eng>(d: &Dom<E>, it: &mut E::Vm, el: NodeId) -> R
             .filter(|f| f.node == el && f.kind == Frag::Box)
             .map(|f| {
                 let (dx, dy) = g.shift(s, el);
-                Rect { x: f.rect.x + dx, y: f.rect.y + dy, ..f.rect }
+                let r = g.turned(el, f.rect);
+                Rect { x: r.x + dx, y: r.y + dy, ..r }
             })
             .collect();
         if !one.is_empty() {

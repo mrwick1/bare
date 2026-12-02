@@ -144,7 +144,12 @@ pub(crate) fn parse(input: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
             None => absolute(&low, after.strip_prefix('/').unwrap_or(after))?,
         }
     } else if let Some(a) = rest.strip_prefix("//") {
-        absolute(&base.ok_or(UErr::Invalid)?.u.scheme.to_string(), a)?
+        let b = base.ok_or(UErr::Invalid)?;
+        // An `Alt` base (`about:blank`) has no scheme to borrow: `//host/x` is not a URL against it.
+        if b.is_alt() {
+            return Err(UErr::Invalid);
+        }
+        absolute(&b.u.scheme.to_string(), a)?
     } else {
         relative(rest, base)?
     };
@@ -155,6 +160,11 @@ pub(crate) fn parse(input: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
 /// `rest` (no scheme, no `//` and no fragment) against `base`.
 fn relative(rest: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
     let b = base.ok_or(UErr::Invalid)?;
+    // Against `about:blank` (a base with an opaque path) only a fragment is a URL (`parse` sets it). Any other relative reference is not, so it never
+    // reaches the network.
+    if b.is_alt() {
+        return if rest.is_empty() { Ok(b.clone()) } else { Err(UErr::Invalid) };
+    }
     if dot_escape(rest) {
         return Err(UErr::Gate("percent-encoded dot segment"));
     }
@@ -172,6 +182,42 @@ fn norm(p: &str) -> Result<String, UErr> {
     }
     let root = Url::parse("http://h/").map_err(|_| UErr::Invalid)?;
     Ok(root.join(p).map_err(|_| UErr::Invalid)?.path)
+}
+
+/// `parse` for the target of a navigation that a page starts (`location`, a link, a form): an http(s) URL, joined to `base`, or `about:blank`. A
+/// `data:` or `file:` target is the `Scheme` error: a page may not start a navigation to them (design of opaque documents, section 7).
+pub(crate) fn parse_target(text: &str, base: &Rec) -> Result<Rec, UErr> {
+    let t = text.trim_matches(|c: char| c <= ' ');
+    if crate::browser_doc_url::is_blank(t) {
+        return parse_any(text, None);
+    }
+    // A `file:` page may go to a file (`file:` URL, or a reference that joins to the path of its own file) and to http(s). The file root decides at load.
+    if base.is_alt() && crate::browser_doc_file::is_file(&base.u.path) && scheme_of(t).is_none_or(|_| crate::browser_doc_file::is_file(t)) {
+        return if crate::browser_doc_file::is_file(t) { parse_any(t, None) } else { file_relative(t, base) };
+    }
+    parse(text, Some(base))
+}
+
+/// The record of the reference `t` (no scheme) against the `file:` document `base`: the path joins as in a URL, so `..` stops at the root. A reference
+/// that names another host (`//host/x`) is invalid.
+fn file_relative(t: &str, base: &Rec) -> Result<Rec, UErr> {
+    let t = clean(t);
+    let (rel, frag) = t.split_once('#').map_or((t.as_str(), None), |(r, f)| (r, Some(f)));
+    if rel.starts_with("//") || rel.contains('\\') {
+        return Err(UErr::Invalid);
+    }
+    // The path of `Alt` is the whole URL, without the fragment.
+    let mut href = if rel.is_empty() {
+        base.u.path.clone()
+    } else {
+        let joined = crate::browser_doc_url::doc_url(&base.u.path).map_err(|_| UErr::Invalid)?.join(rel).map_err(|_| UErr::Invalid)?;
+        format!("file://{}", joined.path)
+    };
+    if let Some(f) = frag {
+        href.push('#');
+        href.push_str(f);
+    }
+    parse_any(&href, None)
 }
 
 /// `parse` for the `URL` class: a URL of any scheme. `http` and `https` go to `parse`. Another scheme gives an `Alt` record, and so does a relative
@@ -192,7 +238,8 @@ pub(crate) fn parse_any(input: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
     }
     let s = clean(input);
     let s = s.trim_matches(|c: char| c <= ' ');
-    if s.contains('\\') {
+    // A backslash is a path separator in a special URL, so it stays gated. In a `data:` URL it is a plain character of the body (a script holds `\n`).
+    if s.contains('\\') && !crate::browser_doc_url::is_data(s) {
         return Err(UErr::Gate("backslash in a URL"));
     }
     let (rest, frag) = match s.split_once('#') {
@@ -316,6 +363,14 @@ impl Rec {
     }
     fn alt(&self) -> Option<Alt> {
         self.is_alt().then(|| Alt::from_href(&self.u.path))
+    }
+    /// Is the origin opaque (`"null"`)? An http(s) record never is, and this test allocates nothing for it.
+    pub(crate) fn opaque(&self) -> bool {
+        self.is_alt() && self.origin() == "null"
+    }
+    /// Same origin. An opaque origin equals no origin, not even its own.
+    pub(crate) fn same_origin(&self, other: &Rec) -> bool {
+        !self.opaque() && self.origin() == other.origin()
     }
     pub fn href(&self) -> String {
         let mut s = if self.is_alt() { self.u.path.clone() } else { self.u.to_string() };

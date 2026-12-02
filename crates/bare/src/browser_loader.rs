@@ -211,7 +211,7 @@ pub struct NavStop(pub NavigationRequest);
 
 impl std::fmt::Debug for NavStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let to = Url::parse(&self.0.url).map_or_else(|_| "bad url".into(), |u| label(&u));
+        let to = crate::browser_doc_url::label_of(&self.0.url).unwrap_or_else(|| "bad url".into());
         write!(f, "{:?} {to}", self.0.kind)
     }
 }
@@ -758,7 +758,7 @@ impl<E: Eng> Browser<E> {
             setup(&mut res, "run_page was already called".into());
             return res;
         }
-        let page = match Url::parse(&cfg.url) {
+        let page = match crate::browser_doc_url::doc_url(&cfg.url) {
             Ok(u) => u,
             Err(_) => {
                 setup(&mut res, "the page URL is not an http(s) URL".into());
@@ -767,7 +767,7 @@ impl<E: Eng> Browser<E> {
         };
         // One jar for the page client, the `fetch` client and `document.cookie`, and the site of this document for `SameSite`.
         let jar = cfg.client.jar();
-        cfg.client.set_identity(crate::browser_web::wire_identity());
+        cfg.client.set_identity(crate::browser_web::wire_identity(dom.emu.borrow().as_deref()));
         cfg.client.set_site(Some(bare_net::cookie::site_of(&page)));
         match &mut cfg.fetch {
             Some((c, _)) => c.use_jar(jar.clone()),
@@ -783,7 +783,7 @@ impl<E: Eng> Browser<E> {
         }
         // The realm knows no URL until now (`Browser::new` has none). A URL that the caller set stays, but it must be
         // the origin of the page: the URL of the page and the origin of `fetch` and storage are one thing.
-        match self.document_url().map(|u| Url::parse(&u)) {
+        match self.document_url().map(|u| crate::browser_doc_url::doc_url(&u)) {
             None => {
                 if self.set_document_url(&cfg.url).is_err() {
                     setup(&mut res, "the document URL could not be configured".into());
@@ -886,7 +886,7 @@ impl<E: Eng> Browser<E> {
             res.stop = Stop::Fatal(f);
             return res;
         }
-        let page = self.document_url().and_then(|u| Url::parse(&u).ok());
+        let page = self.document_url().and_then(|u| crate::browser_doc_url::doc_url(&u).ok());
         let Some(page) = page.filter(|_| dom.scripts.enabled.get()) else {
             res.stop = Stop::Fatal(Fatal::Setup("resume needs a page that ran".into()));
             return res;
@@ -980,6 +980,9 @@ impl<E: Eng> Browser<E> {
 
     /// `live_work`; with `streams` false an open event stream is not work: it can stay open for as long as the page lives.
     pub(crate) fn live_work_of(&self, streams: bool) -> Option<bool> {
+        if self.dom.popup.pending() && !self.tasks_held() {
+            return Some(true);
+        }
         let s = &self.dom.scripts;
         // A navigation request is work too: a script outside a task (an agent `eval`) can leave one, and only a turn follows it.
         let nav = self.navigation_stats();
@@ -1132,7 +1135,7 @@ impl Net {
             if done.load(Ordering::Relaxed) >= lim.max_total_bytes {
                 return None;
             }
-            let r = resources::fetch(client, &target, &lim, deadline, retained, Some(&doc));
+            let r = get(client, &target, &lim, deadline, retained, &doc);
             if let Ok(r) = &r {
                 // Saturating: `usize::MAX` marks a page that is done (`Drop`).
                 let _ = done.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| Some(d.saturating_add(r.text.len())));
@@ -1145,7 +1148,7 @@ impl Net {
     fn fetch(&mut self, target: &resources::Target, lim: &Limits, deadline: Instant, retained: usize) -> Result<resources::Resource, LoadError> {
         self.direct.insert(Net::tag(target.expect, &target.url));
         if self.started.is_empty() {
-            return resources::fetch(&mut self.client, target, lim, deadline, retained, Some(&self.doc));
+            return get(&mut self.client, target, lim, deadline, retained, &self.doc);
         }
         let key = Net::key(target.expect, &target.url);
         self.born.remove(&key);
@@ -1158,12 +1161,17 @@ impl Net {
                     if r.text.len() > lim.max_total_bytes.saturating_sub(retained) { Err(LoadError::TotalTooLarge) } else { Ok(r) }
                 }
                 Some(Some(Err(e))) => Err(e),
-                Some(None) => resources::fetch(&mut self.client, target, lim, deadline, retained, Some(&self.doc)),
+                Some(None) => get(&mut self.client, target, lim, deadline, retained, &self.doc),
                 None => Err(LoadError::Network("a download thread failed".into())),
             },
-            None => resources::fetch(&mut self.client, target, lim, deadline, retained, Some(&self.doc)),
+            None => get(&mut self.client, target, lim, deadline, retained, &self.doc),
         }
     }
+}
+
+/// `resources::fetch` for the document `doc`, except that a `file:` document reads its own files (`browser_doc_file::subresource`).
+fn get(client: &mut Client, target: &resources::Target, lim: &Limits, deadline: Instant, retained: usize, doc: &Url) -> Result<resources::Resource, LoadError> {
+    crate::browser_doc_file::subresource(doc, target, lim, retained).unwrap_or_else(|| resources::fetch(client, target, lim, deadline, retained, Some(doc)))
 }
 
 impl Drop for Net {
@@ -1235,6 +1243,9 @@ fn fatal_of<E: Eng>(e: Fault<E>) -> Stop {
 }
 
 pub(crate) fn label(u: &Url) -> String {
+    if u.host == bare_url::FILE_HOST {
+        return format!("file://{}", u.path.split('?').next().unwrap_or(""));
+    }
     format!("{}://{}:{}{}", u.scheme, u.host, u.port, u.path.split('?').next().unwrap_or(""))
 }
 
@@ -1828,6 +1839,9 @@ impl<E: Eng> Run<'_, E> {
             self.fire(EvTarget::Node(root), "DOMContentLoaded", true)?;
             self.dom.load_times.borrow_mut().dcl_end = self.dom.now_ms();
             self.after_js()?;
+            // The parser is done: show the target of the URL fragment. A failure (a layout limit) leaves the page at the top.
+            let dom = self.dom.clone();
+            let _ = self.b.it.host_scope_o(|it| dom.scroll_to_fragment(it));
             self.async_queue.extend(items.iter().filter(|p| p.timing == Timing::Async));
         }
         self.rounds()
@@ -1944,7 +1958,7 @@ impl<E: Eng> Run<'_, E> {
                 self.b.collect(&[]).map_err(fatal_of)?;
             }
             // The child pages run when this page has no task of its own in the round (`browser_child.rs`).
-            if did == 0 && self.dom.kids.any() {
+            if did == 0 && (self.dom.kids.any() || self.dom.popup.pending()) {
                 did += self.kids_round(false, false)?;
             }
             // A child page: one pass, no wait. The page that holds it waits and moves the clock.

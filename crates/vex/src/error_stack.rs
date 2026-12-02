@@ -27,6 +27,18 @@ use crate::string::{Chars, Str};
 use crate::value::Value;
 
 /// The state of the stacks of one realm.
+impl ErrStack {
+    /// Rewrite the cells to their copies after an evacuation (`Realm::evacuate`).
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.ctor.fix(m);
+        if let Some((a, b, c)) = &mut self.keys {
+            [a, b, c].into_iter().for_each(|s| s.fix(m));
+        }
+        self.acc.fix(m);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ErrStack {
     /// Register 0 of the frame of the native call that runs now (the `regs` of the loop, `publish!`), null when there is none. A run puts

@@ -16,6 +16,8 @@
 //! lines from `process.stdin` and writes `JSON.stringify(reply)` lines to `process.stdout`.
 #![recursion_limit = "256"]
 
+mod devices;
+mod emulation;
 mod metrics;
 mod recovery;
 
@@ -28,6 +30,7 @@ use bare_drive::steps;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+mod ranking;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -37,6 +40,7 @@ use std::time::{Duration, Instant};
 
 /// A live session: the page, its options and its secrets, kept between tool calls.
 struct Live {
+    ranked: HashMap<u32, [f64; 3]>,
     session: Session,
     opt: Options,
     red: Redactor,
@@ -56,6 +60,7 @@ struct ActionOutcome {
     action_status: &'static str,
     page_status: &'static str,
     verification: &'static str,
+    changes: Option<snap::Changes>,
 }
 
 /// The tools that one worker thread runs for one live session, and also the one-shot calls (`run_steps`, `run_suite`, `sessions`), each on
@@ -142,8 +147,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--stats") {
         return metrics::stats(std::env::args().nth(2));
     }
-    if std::env::args().len() > 1 {
-        return eprintln!("usage: bare-mcp [--stats [FILE]]");
+    // `--file-root DIR` turns on `file:` pages for the files under DIR. Only the user sets it, in the configuration of the server: no tool argument does.
+    let mut args = std::env::args().skip(1);
+    match (args.next().as_deref(), args.next(), args.next()) {
+        (None, ..) => {}
+        (Some("--file-root"), Some(dir), None) => bare_drive::set_file_root(dir),
+        _ => return eprintln!("usage: bare-mcp [--stats [FILE]] [--file-root DIR]"),
     }
     bare_net::parallel::limit_malloc_arenas(false);
     // This thread only reads requests and routes them (`Shared::handle_line`), so `ping`, `tools/list` and `notifications/cancelled` are
@@ -286,6 +295,9 @@ impl Shared {
                 let status = &mut result["structuredContent"];
                 status["action_status"] = json!(if job.started { "unknown" } else { "not_started" });
                 status["page_status"] = json!("unknown");
+                if job.started {
+                    status["next_action"] = json!("inspect_page");
+                }
                 status["verification"] = json!(if job.params.pointer("/arguments/expect").is_none() { "not_requested" } else if job.started { "unknown" } else { "not_run" });
                 let text = status.to_string();
                 result["content"].as_array_mut().expect("tool content").push(json!({"type": "text", "text": text}));
@@ -449,6 +461,7 @@ impl Shared {
 /// The thread of one live session: it runs the calls of its queue in order, and the page between calls. It ends when its session is gone
 /// (`close`, or a failed open) or when the queue closes. A tab starts with `tab`: it opens its page first and reports to its opener.
 fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<SyncSender<Job>>, url: Arc<Mutex<String>>, busy: Arc<AtomicUsize>, tab: Option<Tab>) {
+    bare_drive::run::enable_popup_callbacks();
     let mut server = Server { shared: shared.clone(), live: HashMap::new(), queue };
     if let Some(t) = tab {
         server.begin_tab(&name, t);
@@ -490,6 +503,7 @@ struct Tab {
     vars: HashMap<String, String>,
     state: Option<StorageState>,
     url: String,
+    opener: Option<bare_drive::run::PopupOpener>,
     done: mpsc::Sender<Result<(), String>>,
 }
 
@@ -558,7 +572,7 @@ impl Server {
             return fail(Failure::args(e), &red);
         }
         // The tools that act on a live session: the lookup of the session is the source of `missing_session`, before any argument is used.
-        if matches!(name, "step" | "close" | "snapshot" | "find" | "read" | "links" | "act" | "downloads" | "eval" | "console" | "network" | "diagnose" | "screenshot" | "storage" | "save_state" | "notifications")
+        if matches!(name, "step" | "close" | "snapshot" | "find" | "read" | "links" | "act" | "downloads" | "eval" | "console" | "network" | "route" | "diagnose" | "screenshot" | "storage" | "save_state" | "notifications" | "emulate")
             && !self.live.contains_key(&session_name(&args))
         {
             return fail(Failure::no_session(&session_name(&args)), &red);
@@ -574,14 +588,16 @@ impl Server {
             "ensure_session" => self.ensure_session(&args),
             "close" => self.close(&args).map_err(Failure::from),
             "snapshot" => self.snapshot(&args).map_err(Failure::from),
-            "find" => self.find(&args).map_err(Failure::from),
+            "find" => self.find(&args),
             "read" => self.read(&args).map_err(Failure::from),
             "links" => self.links(&args).map_err(Failure::from),
             "downloads" => self.downloads(&args).map_err(Failure::from),
             "eval" => self.eval(&args).map_err(Failure::from),
             "console" => self.console(&args).map_err(Failure::from),
             "network" => self.network(&args).map_err(Failure::from),
+            "route" => self.route(&args).map_err(Failure::from),
             "notifications" => self.notifications(&args).map_err(Failure::from),
+            "emulate" => self.emulate(&args).map_err(Failure::from),
             "diagnose" => self.diagnose(&args).map_err(Failure::from),
             "sessions" => Ok(self.sessions()),
             "sessions_probe" => self.live_mut(&args).and_then(|l| l.session.collect()).and_then(|_| self.late(&args)).map_err(Failure::from),
@@ -673,14 +689,15 @@ impl Server {
         };
         // The JSON step report only on request: on a large site it has tens of thousands of characters (#398).
         if args.get("report").and_then(Value::as_bool) == Some(true) {
-            let (rep, ok) = self.start(args, url, state)?;
+            let (rep, failure) = self.start(args, url, state)?;
             self.arm(args)?;
-            return if ok { Ok(rep) } else { Err(rep) };
+            return if failure.is_none() { Ok(rep) } else { Err(rep) };
         }
         let mut a = args.clone();
         a["compact"] = json!(true);
-        let (rep, ok) = self.start(&a, url, state)?;
-        if !ok {
+        let (rep, failure) = self.start(&a, url, state)?;
+        let rep = rep + &self.state_line(args);
+        if failure.is_some() {
             return Err(rep);
         }
         let mark = self.arm(args)?;
@@ -693,8 +710,8 @@ impl Server {
     }
 
     /// Start a live session on URL, from a saved session or with an empty profile. One live session at a time: this ends the old one
-    /// (and closes its window). Gives the report of the open step and whether it passed.
-    fn start(&mut self, args: &Value, url: &str, state: Option<StorageState>) -> Result<(String, bool), String> {
+    /// (and closes its window). Gives the report of the open step and its typed failure, if any.
+    fn start(&mut self, args: &Value, url: &str, state: Option<StorageState>) -> Result<(String, Option<Failure>), String> {
         let name = session_name(args);
         let _ = self.close(args);
         let (opt, red, vars) = self.options(args)?;
@@ -705,6 +722,8 @@ impl Server {
         let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { lock(&self.shared.net).fork() };
         let mut session = Session::with_client(&opt, net);
         session.ready_wait = true;
+        let (emu, _) = emulation::from_args(args, Default::default(), opt.size)?;
+        session.set_emulation(Some(emu))?;
         self.wake_on_done(&mut session);
         let dir = args.get("downloads_dir").and_then(Value::as_str).map_or_else(|| std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())), std::path::PathBuf::from);
         let dl = Downloads::new(dir);
@@ -715,8 +734,8 @@ impl Server {
         if let Some(p) = profile {
             session.use_profile(p);
         }
-        self.live.insert(name, Live { session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
-        let (mut rep, ok) = self.run_live(args, &format!("open {url}"))?;
+        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
+        let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {}", step_url(url)))?;
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
         let bare = |u: &str| u.split('#').next().unwrap_or("").trim_end_matches('/').to_string();
@@ -735,7 +754,7 @@ impl Server {
                 rep.insert_str(rep.len() - 1, &format!(",\"profile\":{}", json!(note)));
             }
         }
-        Ok((rep, ok))
+        Ok((rep, failure))
     }
 
     /// Save the live session under a name, and in a file when asked. Gives counts only: the values never leave this process.
@@ -757,11 +776,23 @@ impl Server {
         Ok(reply)
     }
 
-    /// Like `cy.session`: restore the saved session and run `check`; when there is none or the check fails, log in again with an empty
-    /// profile, run `check` and save. The live session stays open on the checked page.
+    /// Restore the saved session and run `check`. With `expired`, a failed check needs a passing expiry assertion before login.
+    /// After login, run `check` again and save the session. The live session stays open on the checked page.
     fn ensure_session(&mut self, args: &Value) -> Result<String, Failure> {
         let get = |k: &str| args.get(k).and_then(Value::as_str).ok_or_else(|| Failure::args(format!("{k} is required")));
         let (name, url, login, check) = (get("name")?, get("url")?, get("login")?, get("check")?);
+        let expired = if args.get("expired").is_some() {
+            let src = get("expired")?;
+            let list = steps::parse(src, &HashMap::new()).map_err(Failure::args)?;
+            if list.is_empty() || list.iter().any(|s| {
+                !matches!(&s.action, steps::Action::Expect(steps::Check::El(..) | steps::Check::Url(_) | steps::Check::Title(_) | steps::Check::Cookie(..)))
+            }) {
+                return Err(Failure::args("expired needs one or more assertions on an element, URL, title or cookie"));
+            }
+            Some((list, src.lines().count()))
+        } else {
+            None
+        };
         let file = args.get("file").and_then(Value::as_str);
         let saved = lock(&self.shared.saved).get(name).cloned();
         let found = match saved {
@@ -772,16 +803,24 @@ impl Server {
             },
         };
         let had = found.is_some();
-        if found.is_some() {
-            self.start(args, url, found)?;
-            let (rep, ok, _) = self.run_live_typed(args, check)?;
-            if ok {
+        if had {
+            let (_, open_failure) = self.start(args, url, found)?;
+            if expired.is_some() && let Some(failure) = open_failure {
+                return Err(failure);
+            }
+            let (rep, _, failure) = self.run_live_typed(args, check)?;
+            let Some(failure) = failure else {
                 return Ok(with_session(rep, "restored"));
+            };
+            if let Some((list, lines)) = expired
+                && !self.run_live_steps(args, list, lines)?.1
+            {
+                return Err(failure);
             }
         }
         // The open of a profile with no state, then the login and the check; a failure gives the report of the failing step.
-        let (r, ok) = self.start(args, url, None)?;
-        if !ok {
+        let (r, failure) = self.start(args, url, None)?;
+        if failure.is_some() {
             return Err(r.into());
         }
         let mut rep = String::new();
@@ -817,14 +856,22 @@ impl Server {
     /// `run_live` with the failure of this run: the driver `kind` and message, taken from the report of these steps.
     fn run_live_typed(&mut self, args: &Value, src: &str) -> Result<(String, bool, Option<Failure>), Failure> {
         let live = self.live_mut(args)?;
+        let list = steps::parse(src, &live.vars).map_err(|e| Failure::args(live.red.clean(&e)))?;
+        self.run_live_steps(args, list, src.lines().count())
+    }
+
+    fn run_live_steps(&mut self, args: &Value, mut list: Vec<steps::Step>, lines: usize) -> Result<(String, bool, Option<Failure>), Failure> {
+        if list.iter().any(|s| matches!(s.action, steps::Action::ExpectEvent { .. })) {
+            return Err(Failure::args("event assertions require run_steps, run_suite, or a bare-drive step file"));
+        }
+        let live = self.live_mut(args)?;
         // A `timeout` line lasts only for this call: the next call starts from the default of the session, or from `timeout_ms`.
         let limit = args.get("timeout_ms").and_then(Value::as_u64).map_or(live.opt.timeout, Duration::from_millis);
         live.session.set_timeout(limit);
-        let mut list = steps::parse(src, &live.vars).map_err(|e| Failure::args(live.red.clean(&e)))?;
         for s in &mut list {
             s.line += live.lines;
         }
-        live.lines += src.lines().count();
+        live.lines += lines;
         for s in &list {
             if cancelled() {
                 live.session.drain();
@@ -886,7 +933,7 @@ impl Server {
     }
 
     fn snapshot(&mut self, args: &Value) -> Result<String, String> {
-        let out = self.snapshot_diff(args, false)?;
+        let (out, _) = self.snapshot_diff(args, false, false)?;
         self.with_late(args, out)
     }
 
@@ -915,7 +962,7 @@ impl Server {
                     let answer = if accepted { "accepted" } else { "dismissed" };
                     out.push_str(&format!("\ndialog: {kind} {message:?} -> {answer}{}", text.map(|t| format!(" {t:?}")).unwrap_or_default()));
                 }
-                Event::Tab(url) => match self.open_tab(&session_name(args), &url) {
+                Event::Tab(url, opener) => match self.open_tab(&session_name(args), &url, opener) {
                     Ok(name) => out.push_str(&format!("\nopened tab: {name} {}", bare_drive::run::safe_url(&url))),
                     Err(e) => out.push_str(&format!("\ntab not opened: {e}")),
                 },
@@ -944,7 +991,7 @@ impl Server {
     }
 
     /// With `diff`: only what changed since the last snapshot, and its parents.
-    fn snapshot_diff(&mut self, args: &Value, diff: bool) -> Result<String, String> {
+    fn snapshot_diff(&mut self, args: &Value, diff: bool, summarize: bool) -> Result<(String, Option<snap::Changes>), String> {
         if cancelled() { return Err("cancelled".into()); }
         // A `mode` in the call wins; else BARE_MCP_SNAPSHOT_MODE (read once) sets the default for the run.
         static DEFAULT_MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -959,11 +1006,17 @@ impl Server {
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let max = Self::max(args, 12_000);
         let live = self.live_mut(args)?;
-        let out = live.session.with_refs(move |p, refs| snap::snapshot(p, refs, mode, root, offset, max, diff))??;
-        Ok(live.red.clean(&out))
+        let (out, changes) = live.session.with_refs(move |p, refs| {
+            if summarize {
+                snap::snapshot_with_changes(p, refs, mode, root, offset, max, diff)
+            } else {
+                snap::snapshot(p, refs, mode, root, offset, max, diff).map(|out| (out, None))
+            }
+        })??;
+        Ok((live.red.clean(&out), changes))
     }
 
-    fn find(&mut self, args: &Value) -> Result<String, String> {
+    fn find(&mut self, args: &Value) -> Result<String, Failure> {
         let get = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
         let exact = args.get("exact").and_then(Value::as_bool) == Some(true);
         let t = |v: String| if exact { Text::Is(v) } else { Text::Has(v) };
@@ -981,12 +1034,28 @@ impl Server {
             return Err("give one of role (with name), label, text, placeholder or css".into());
         };
         // With another locator, css is the part of the page to look in.
-        let scope = get("css").filter(|_| !matches!(loc, Locator::Css(_)));
+        let css_scope = get("css").filter(|_| !matches!(loc, Locator::Css(_)));
+        let scope = args.get("scope").map(|v| {
+            let invalid = || Failure::args("scope must contain either ref or role (row, form, dialog or region) and exact name");
+            let fields = v.as_object().ok_or_else(invalid)?;
+            if fields.len() == 1 && let Some(r) = v["ref"].as_str().and_then(|r| r.strip_prefix('e')).filter(|r| r.bytes().all(|b| b.is_ascii_digit())).and_then(|r| r.parse().ok()) {
+                return Ok(snap::FindScope::Ref(r));
+            }
+            if fields.len() == 2 && let (Some(role), Some(name)) = (v["role"].as_str(), v["name"].as_str())
+                && matches!(role, "row" | "form" | "dialog" | "region") {
+                return Ok(snap::FindScope::Semantic { role: role.to_string(), name: name.to_string() });
+            }
+            Err(invalid())
+        }).transpose()?;
         let max = Self::max(args, 6_000);
+        let query = args.get("query").map(|v| v.as_str().filter(|q| q.len() <= 512 && q.chars().any(char::is_alphanumeric)).ok_or("query must contain letters or numbers and be at most 512 bytes")).transpose()?;
+        let rank = query.map(|q| ranking::weights().map(|w| (q.to_owned(), w))).transpose()?;
         let live = self.live_mut(args)?;
-        let out = live.session.with_refs(move |p, refs| snap::find(p, refs, &loc, scope.as_deref(), max))??;
+        live.ranked.clear();
+        let (out, ranked) = live.session.with_refs(move |p, refs| snap::find(p, refs, &loc, css_scope.as_deref(), scope.as_ref(), max, rank.as_ref().map(|(q, w)| (q.as_str(), *w))))??;
+        live.ranked.extend(ranked);
         let out = live.red.clean(&out);
-        self.with_late(args, out)
+        Ok(self.with_late(args, out)?)
     }
 
     fn read(&mut self, args: &Value) -> Result<String, String> {
@@ -1024,9 +1093,10 @@ impl Server {
             return Err(format!("level: {level} is not error, warn or all"));
         }
         let (since, max) = (args.get("since_last").and_then(Value::as_bool).unwrap_or(true), args.get("max").and_then(Value::as_u64).unwrap_or(50) as usize);
+        let peek = args.get("peek").and_then(Value::as_bool).unwrap_or(false);
         let live = self.live_mut(args)?;
         live.session.collect()?;
-        let v = live.session.hist.console(level, since, max);
+        let v = live.session.hist.console(level, since, peek, max);
         Ok(live.red.clean(&if v.is_empty() { "no console entries".to_string() } else { v.join("\n") }))
     }
 
@@ -1037,11 +1107,75 @@ impl Server {
         let contains = args.get("url_contains").and_then(Value::as_str).map(str::to_string);
         let live = self.live_mut(args)?;
         live.session.collect()?;
-        let mut v = live.session.hist.network(flag("failed_only"), contains.as_deref(), flag("since_last"), max);
+        let n = |k: &str| args.get(k).and_then(Value::as_u64).map(|n| n as usize);
+        match args.get("capture").and_then(Value::as_str) {
+            Some("on") => {
+                let c = live.session.capture();
+                c.arm(n("max_bytes"), contains.clone(), bare_net::trace::next_id());
+                return Ok(format!("capture on: the bodies of the requests that start now are kept, the first {} bytes of each, in memory, at most {} MiB in all{}. {} bytes held. Read one with network body=N.", n("max_bytes").unwrap_or(bare_net::capture::DEFAULT_MAX).clamp(1, bare_net::capture::RING), bare_net::capture::RING >> 20, contains.map_or(String::new(), |c| format!(", only URLs with {c:?}")), c.held()));
+            }
+            Some("off") => return Ok(format!("capture off: {} bytes dropped", live.session.capture().disarm())),
+            Some(other) => return Err(format!("capture is on or off, not {other:?}")),
+            None => {}
+        }
+        if let Some(id) = args.get("body").and_then(Value::as_u64) {
+            let request = match args.get("part").and_then(Value::as_str).unwrap_or("response") {
+                "response" => false,
+                "request" => true,
+                other => return Err(format!("part is response or request, not {other:?}")),
+            };
+            let max = n("max_bytes").unwrap_or(64 << 10).min(1 << 20);
+            let text = bare_drive::diag::body(&live.session.hist, live.session.capture(), id, request, max, n("offset").unwrap_or(0))?;
+            return Ok(live.red.clean(&text));
+        }
+        let mut v = live.session.hist.network(flag("failed_only"), contains.as_deref(), flag("since_last"), args.get("peek").and_then(Value::as_bool).unwrap_or(false), max);
         // The requests on their way: each call shows them again until they end, then their record shows once.
         let pending = live.session.pending()?;
         v.extend(pending.iter().filter(|w| !w.url.is_empty() && contains.as_deref().is_none_or(|c| w.url.contains(c))).take(max).map(|w| format!("pending {}", bare_drive::diag::waiting(w))));
         Ok(live.red.clean(&if v.is_empty() { "no requests".to_string() } else { v.join("\n") }))
+    }
+
+    /// Mock the requests of the live session (`docs/internal/design-network-control.md`). `add` (default): a rule; `list`; `remove` with
+    /// `id`; `clear`. The rules stay through navigations and go with the session.
+    fn route(&mut self, args: &Value) -> Result<String, String> {
+        let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+        let num = |k: &str| args.get(k).and_then(Value::as_u64);
+        let live = self.live_mut(args)?;
+        let routes = live.session.routes();
+        match args.get("op").and_then(Value::as_str).unwrap_or("add") {
+            "list" => {
+                let v = routes.list();
+                Ok(live.red.clean(&if v.is_empty() { "no routes".to_string() } else { v.join("\n") }))
+            }
+            "clear" => Ok(format!("removed {} routes", routes.clear())),
+            "remove" => {
+                let id = num("id").ok_or("op remove needs id (the number from add or list)")?;
+                if routes.remove(id) { Ok(format!("removed route #{id}")) } else { Err(format!("no route #{id}: op list shows them")) }
+            }
+            "add" => {
+                let mut headers = Vec::new();
+                if let Some(h) = args.get("headers") {
+                    for (n, v) in h.as_object().ok_or("headers is an object of names and values")? {
+                        headers.push((n.clone(), v.as_str().ok_or("a header value is text")?.to_string()));
+                    }
+                }
+                let parts = bare_net::routes::Parts {
+                    url: text("url").ok_or("route needs url (a glob)")?,
+                    method: text("method"),
+                    action: text("action"),
+                    status: num("status").map(|n| n.min(u16::MAX as u64) as u16),
+                    headers,
+                    body: text("body"),
+                    body_file: text("body_file"),
+                    content_type: text("content_type"),
+                    error: text("error"),
+                    delay_ms: num("delay_ms"),
+                    times: num("times").map(|n| n.min(u32::MAX as u64) as u32),
+                };
+                Ok(format!("route #{}", routes.add(parts.spec()?)?))
+            }
+            other => Err(format!("op is add, list, remove or clear, not {other:?}")),
+        }
     }
 
     /// Web notifications of the live page (`docs/internal/design-notifications.md`). `list` (default): the events that the agent did not
@@ -1090,6 +1224,24 @@ impl Server {
         Ok(format!("notifications for {origin}: {state}"))
     }
 
+    /// `emulate`: change the device of the live session (`emulation.rs`). Gives the state in force and the fields that need a reload.
+    fn emulate(&mut self, args: &Value) -> Result<String, String> {
+        let live = self.live_mut(args)?;
+        let old = live.session.emulation().cloned().unwrap_or_default();
+        let (new, size) = emulation::from_args(args, old.clone(), live.opt.size)?;
+        if let Some((w, h)) = size {
+            live.session.resize(w, h)?;
+            live.opt.size = (w, h);
+        }
+        let events = live.session.set_emulation(Some(new.clone()))?;
+        let mut reply = json!({"emulation": emulation::state(&new, live.opt.size), "change_events": events});
+        let reload = emulation::reload_to_apply(&old, &new);
+        if !reload.is_empty() {
+            reply["reload_to_apply"] = json!(reload);
+        }
+        Ok(reply.to_string())
+    }
+
     /// `notifications op=list|wait`. `wait` runs the step `wait notification new`, which ticks the page until an event comes.
     fn note_list(&mut self, args: &Value, wait: bool) -> Result<String, String> {
         if wait && self.live_mut(args)?.session.with_refs(|p, _| p.browser().map_or(0, |b| b.notification_event_count()))? == 0 {
@@ -1134,17 +1286,61 @@ impl Server {
     fn diagnose(&mut self, args: &Value) -> Result<String, String> {
         let live = self.live_mut(args)?;
         let red = live.red.clone();
-        live.session.diagnose(&red)
+        let mut sections = bare_drive::diag::Sections::default();
+        if let Some(v) = args.get("sections") {
+            let list = v.as_array().ok_or("sections must be an array of render, console and network")?;
+            let has = |n: &str| list.iter().any(|s| s.as_str() == Some(n));
+            if let Some(bad) = list.iter().find(|s| !matches!(s.as_str(), Some("render" | "console" | "network"))) {
+                return Err(format!("unknown section {bad}: use render, console or network"));
+            }
+            (sections.render, sections.console, sections.network) = (has("render"), has("console"), has("network"));
+            sections.facts = sections.render;
+        }
+        if let Some(v) = args.get("max_items") {
+            sections.max = v.as_u64().ok_or("max_items must be a non-negative integer")? as usize;
+        }
+        live.session.diagnose(&red, &sections)
+    }
+
+    /// `\nstate: X` for a receipt when the page is not `ready`, else nothing.
+    fn state_line(&mut self, args: &Value) -> String {
+        match self.live_mut(args).map(|l| l.session.page_state()) {
+            Ok(s) if s != "ready" => format!("\nstate: {s}"),
+            _ => String::new(),
+        }
     }
 
     /// One action on an element or the page, as a step line; gives a short receipt and, unless `snapshot` is false, the new snapshot.
     fn act(&mut self, args: &Value) -> Value {
-        let mut outcome = ActionOutcome { action_status: "not_started", page_status: "unknown", verification: if args.get("expect").is_some() { "not_run" } else { "not_requested" } };
+        let mut outcome = ActionOutcome { action_status: "not_started", page_status: "unknown", verification: if args.get("expect").is_some() { "not_run" } else { "not_requested" }, changes: None };
         let result = known_args("act", args).map_err(Failure::args).and_then(|_| {
             if !self.live.contains_key(&session_name(args)) {
                 return Err(Failure::no_session(&session_name(args)));
             }
-            self.act_inner(args, &mut outcome)
+            let target = ref_arg(args, "ref").map_err(Failure::args)?;
+            let correction = ref_arg(args, "corrects").map_err(Failure::args)?;
+            if args.get("corrects").is_some() && correction.is_none() {
+                return Err(Failure::args("corrects must be a ref string"));
+            }
+            let live = self.live_mut(args)?;
+            let selected = target.and_then(|r| live.ranked.get(&r)).copied();
+            let rejected = correction.and_then(|r| live.ranked.get(&r)).copied();
+            if correction.is_some() {
+                if selected.is_none() || rejected.is_none() || target == correction || args.get("expect").is_none() {
+                    return Err(Failure::args("corrects requires two distinct refs from the latest ranked find and an expect check"));
+                }
+                let rejected_ref = correction.unwrap();
+                live.session.with_refs(move |p, refs| refs.get(rejected_ref, p.generation()))
+                    .map_err(Failure::args)?.map_err(Failure::args)?;
+            }
+            let result = self.act_inner(args, &mut outcome);
+            if outcome.verification == "passed" && !cancelled() && let Some(selected) = selected {
+                self.live_mut(args)?.ranked.clear();
+                if let Err(e) = ranking::record(selected, rejected) {
+                    eprintln!("bare-mcp ranking feedback: {}", e.kind());
+                }
+            }
+            result
         });
         if !cancelled() && outcome.action_status != "not_started"
             && let Ok(live) = self.live_mut(args) {
@@ -1155,14 +1351,34 @@ impl Server {
         let error = result.is_err();
         let red = self.live_mut(args).map(|live| live.red.clone()).unwrap_or_default();
         let mut status = json!({"action_status": outcome.action_status, "page_status": outcome.page_status, "verification": outcome.verification});
+        if let Some(changes) = outcome.changes {
+            let refs = |ids: Vec<u32>| ids.into_iter().map(|r| format!("e{r}")).collect::<Vec<_>>();
+            status["page_changes"] = json!({
+                "document": format!("d{}", changes.doc), "revision": changes.revision, "reset": changes.reset,
+                "added_refs": refs(changes.added_refs), "changed_refs": refs(changes.changed_refs), "removed_refs": refs(changes.removed_refs),
+                "element_changes": changes.element_changes, "removed_count": changes.removed_count, "text_changes": changes.text_changes
+            });
+        }
+        if matches!(outcome.verification, "failed" | "unknown") {
+            status["next_action"] = json!("inspect_page");
+        } else if outcome.action_status == "completed" && (outcome.page_status != "ready"
+            || (status.get("page_changes").is_none() && args.get("snapshot").and_then(Value::as_bool) != Some(false))) {
+            status["next_action"] = json!("refresh_observation");
+        }
         let text = match result {
             Ok(text) => text,
             Err(f) => {
                 status["failure"] = recovery::structured(&f, &red)["failure"].clone();
+                if outcome.action_status == "unknown" {
+                    status["next_action"] = status["failure"]["next_action"].clone();
+                }
                 f.text
             }
         };
-        let text = red.clean(&text);
+        let mut text = red.clean(&text);
+        if outcome.action_status != "not_started" {
+            text += &self.state_line(args);
+        }
         json!({"content": [{"type": "text", "text": text}, {"type": "text", "text": status.to_string()}], "structuredContent": status, "isError": error})
     }
 
@@ -1208,6 +1424,14 @@ impl Server {
                 Ok(format!("select {target} {}", opts.iter().map(|o| q(o)).collect::<Vec<_>>().join(" ")))
             })?,
             "check" | "uncheck" | "hover" | "dblclick" => need(op).map(|_| format!("{op} {target}"))?,
+            "drag" => need("drag").and_then(|_| {
+                let to = match (args.get("to_ref").and_then(Value::as_str), args.get("to_loc").and_then(Value::as_str)) {
+                    (Some(r), _) => format!("ref={}", r.trim()),
+                    (None, Some(l)) => l.to_string(),
+                    (None, None) => return Err("op drag needs to_ref (or to_loc): the element to drop on".to_string()),
+                };
+                Ok(format!("drag {target} to {to}"))
+            })?,
             "upload" => need("upload").and_then(|_| {
                 let files: Vec<&str> = args.get("files").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
                 if files.is_empty() { return Err("op upload needs files (an array of local paths)".to_string()) }
@@ -1218,12 +1442,12 @@ impl Server {
                 let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(600.0);
                 if target.is_empty() { format!("scroll page {dy}") } else { format!("scroll {target} {dy}") }
             }
-            "goto" => format!("goto {}", args.get("url").and_then(Value::as_str).ok_or("op goto needs url")?),
+            "goto" => format!("goto {}", step_url(args.get("url").and_then(Value::as_str).ok_or("op goto needs url")?)),
             "reload" => "reload".into(),
             "back" => "back".into(),
             "forward" => "forward".into(),
             "wait" => need("wait").map(|_| format!("wait {target} {}", if text.is_empty() { "visible" } else { text }))?,
-            o => return Err(format!("unknown op {o}: click, type, select, check, uncheck, hover, dblclick, upload, press, scroll, goto, reload, back, forward, wait")),
+            o => return Err(format!("unknown op {o}: click, type, select, check, uncheck, hover, dblclick, drag, upload, press, scroll, goto, reload, back, forward, wait")),
         };
         let accept = match args.get("dialog").and_then(Value::as_str) {
             None | Some("accept") => true,
@@ -1268,7 +1492,13 @@ impl Server {
         }
         let snap = if ok && args.get("snapshot").and_then(Value::as_bool) != Some(false) {
             // The action ran: a page with no layout yet (a style sheet still on its way) does not make it a failure, or the agent acts twice.
-            Some(self.snapshot_diff(args, args.get("diff").and_then(Value::as_bool) != Some(false)).unwrap_or_else(|e| format!("no snapshot: {e}: take one later")))
+            Some(match self.snapshot_diff(args, args.get("diff").and_then(Value::as_bool) != Some(false), true) {
+                Ok((text, changes)) => {
+                    outcome.changes = changes;
+                    text
+                }
+                Err(e) => format!("no snapshot: {e}: take one later"),
+            })
         } else {
             // No snapshot waits for the page, so let a started navigation finish before the URL check (#382). One tick starts a
             // navigation that the action queued (a link), or a request (a form that a script sends). Without either, a busy page (a
@@ -1381,14 +1611,14 @@ impl Server {
     /// A new live session `BASE~N` for a tab that the page of session `from` opened: the same size, secrets and variables, and a copy of
     /// its cookies and storage. The load starts at once, on the thread of the new session, and this call waits for its first result.
     /// Gives the name.
-    fn open_tab(&mut self, from: &str, url: &str) -> Result<String, String> {
+    fn open_tab(&mut self, from: &str, url: &str, opener: Option<bare_drive::run::PopupOpener>) -> Result<String, String> {
         let base = from.split('~').next().unwrap_or(from);
         let l = self.live.get_mut(from).ok_or("the opener is gone")?;
         let (size, timeout, window, red, vars, state) = (l.opt.size, l.opt.timeout, l.opt.window, l.red.clone(), l.vars.clone(), l.session.export_state());
         let (mut opt, _, _) = self.options(&json!({"width": size.0, "height": size.1, "timeout_ms": timeout.as_millis() as u64, "window": window}))?;
         opt.progress = false;
         let (done, wait) = mpsc::channel();
-        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, url: url.to_string(), done })?;
+        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, url: url.to_string(), opener, done })?;
         loop {
             if cancelled() {
                 return Err("cancelled".into());
@@ -1404,8 +1634,11 @@ impl Server {
 
     /// The first load of a tab, on its own thread. Reports the result to the opener. A failed load leaves no session.
     fn begin_tab(&mut self, name: &str, t: Tab) {
-        let Tab { opt, red, vars, state, url, done } = t;
+        let Tab { opt, red, vars, state, url, opener, done } = t;
         let mut session = Session::new(&opt);
+        if let Some(opener) = opener {
+            session.set_popup_opener(opener);
+        }
         if let Some(st) = state {
             session.preload(st);
         }
@@ -1413,7 +1646,7 @@ impl Server {
         self.wake_on_done(&mut session);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())));
         session.set_downloads(dl.clone());
-        self.live.insert(name.to_string(), Live { session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
+        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
         let args = json!({"session": name, "compact": true});
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
@@ -1506,7 +1739,8 @@ impl Server {
     /// The driver options of a call, its secrets and its variables. Each call gets its own capture folder.
     fn options(&mut self, args: &Value) -> Result<(Options, Redactor, HashMap<String, String>), String> {
         let num = |k: &str| args.get(k).and_then(Value::as_u64);
-        let size = (num("width").unwrap_or(1280) as u32, num("height").unwrap_or(800) as u32);
+        let preset = args.get("device").and_then(Value::as_str).and_then(devices::find);
+        let size = (num("width").or(preset.map(|d| d.width.into())).unwrap_or(1280) as u32, num("height").or(preset.map(|d| d.height.into())).unwrap_or(800) as u32);
         if size.0 == 0 || size.1 == 0 {
             return Err("width and height must be over 0".into());
         }
@@ -1733,6 +1967,22 @@ fn base64(b: &[u8]) -> String {
     s
 }
 
+/// The URL as one step argument. A URL with a space (a `data:` page), a quote or a line break is quoted, so the step parser does not split it.
+fn step_url(url: &str) -> String {
+    if !url.contains(|c: char| c.is_whitespace() || c == '"') {
+        return url.to_string();
+    }
+    let mut q = String::from("\"");
+    for c in url.chars() {
+        match c {
+            '"' | '\\' => q.extend(['\\', c]),
+            '\n' => q.push_str("\\n"),
+            c => q.push(c),
+        }
+    }
+    q + "\""
+}
+
 /// Add the way the session was made to a report, as `with_out` adds `out`.
 fn with_session(mut json: String, how: &str) -> String {
     json.insert_str(json.len() - 1, &format!(",\"session\":\"{how}\""));
@@ -1750,6 +2000,11 @@ fn tools() -> Value {
         "session": {"type": "string", "description": "Live session name. Default main. Sessions run side by side."},
         "downloads_dir": {"type": "string", "description": "open: the folder for files that the page downloads. Default: a temp folder of this server."},
     });
+    // The fields of `b` added to those of `a`.
+    let extend = |mut a: Value, b: Value| {
+        a.as_object_mut().expect("object").extend(b.as_object().expect("object").clone());
+        a
+    };
     let with = |extra: Value, required: &[&str]| {
         let mut p = common.clone();
         p.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
@@ -1759,11 +2014,12 @@ fn tools() -> Value {
     let S = json!({"type": "string", "description": "Live session name. Default main."});
     let syntax = "Step lines (# starts a comment): open URL, goto URL, reload, click LOC, type LOC \"text\" (one key at a time, one page render per key: use fill for long text; \"\" clears), \
         fill LOC \"text\" [keys=last] (the whole text as one edit, no keys: fast on heavy forms; keys=last types the last character as a key; \"\" clears), \
-        select LOC \"label or value\" [\"more\" ...], check LOC, uncheck LOC, hover LOC, dblclick LOC, upload LOC \"path\" [\"path2\" ...], \
+        select LOC \"label or value\" [\"more\" ...], check LOC, uncheck LOC, hover LOC, dblclick LOC, drag LOC to LOC (press on the first, move the pointer to the second, release: pointer events, and the HTML drag events when the first is draggable), upload LOC \"path\" [\"path2\" ...], \
         press [LOC] KEY (Enter, Tab, Shift+Tab, Control+a), scroll LOC|page DY, \
         expect LOC visible|hidden|enabled|disabled|checked|unchecked|focused|count N|text=\"x\"|value~\"x\", \
         expect url=\"x\"|url~\"x\", expect title=\"x\"|title~\"x\", expect js \"expression\", expect cookie NAME [absent|value=\"x\"], \
-        cookie set NAME VALUE, shot NAME (a PNG in the out folder), timeout MS. \
+        cookie set NAME VALUE, shot NAME (a PNG in the out folder), timeout MS, \
+        route URL_GLOB fulfill [status=N] [header=Name:Value] [body=TEXT|file=PATH] [type=MIME] [method=M] [times=N] | abort [error=failed|refused|timeout|reset|dns] | delay ms=N (mock requests of the session; the last rule that matches wins), unroute [ID|all]. \
         LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element: add nth=N to pick rendered match N (from 0). \
         A step waits for its condition until its time limit; there are no fixed sleeps.";
     json!([
@@ -1785,8 +2041,8 @@ fn tools() -> Value {
         },
         {
             "name": "open",
-            "description": "Start a live session: load URL in the bare browser. A new open ends the old session; it keeps the HTTP cache and the connections of the earlier opens unless fresh is true. Returns a short receipt: ok or the failure, the time, a redirect, not ready, script errors and failed requests.",
-            "inputSchema": with(json!({"url": {"type": "string"}, "profile": {"type": "string", "description": "The profile on disk that keeps the cookies and localStorage between processes: a name, or a path. Default: the profile default; when another process holds it, the session is in memory and the receipt says so. With state, the saved session wins for this open; the page then saves to the profile."}, "state": {"type": "string", "description": "Start from the session that save_state or ensure_session saved under this name, in this server."}, "file": {"type": "string", "description": "With state: read the session from this file when it is not in memory. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "report": {"type": "boolean", "description": "Return the full JSON report of the open step (steps, console, network) instead of the receipt. It can be large."}, "fresh": {"type": "boolean", "description": "Use a clean network client for this open: no cached replies and no open connections from earlier opens. The default shares one client between opens, so a script or style sheet that an earlier open loaded (with a fresh Cache-Control) is not fetched again. Cookies and storage are always the page's own."}}), &["url"]),
+            "description": "Start a live session: load URL in the bare browser. URL is an http(s) URL, about:blank (an empty page: build it with eval or act), a data: URL (a page in the URL: the first # starts the fragment, so write %23 for a # in the page), or a file: URL (only when the user started this server with --file-root DIR or BARE_FILE_ROOT=DIR: then only the files under DIR open, and the page loads its own scripts, style sheets and pictures from there; no argument of this tool turns it on). A new open ends the old session; it keeps the HTTP cache and the connections of the earlier opens unless fresh is true. Device options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission) make the page a phone, a dark page, a French page in Paris, a page at a position and so on, for this session: change them with emulate. A new open starts a new session with only the options of its own call, so pass them again. Returns a short receipt: ok or the failure, the time, a redirect, not ready, script errors and failed requests.",
+            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (file: needs --file-root or BARE_FILE_ROOT on the server)."}, "profile": {"type": "string", "description": "The profile on disk that keeps the cookies and localStorage between processes: a name, or a path. Default: the profile default; when another process holds it, the session is in memory and the receipt says so. With state, the saved session wins for this open; the page then saves to the profile."}, "state": {"type": "string", "description": "Start from the session that save_state or ensure_session saved under this name, in this server."}, "file": {"type": "string", "description": "With state: read the session from this file when it is not in memory. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "report": {"type": "boolean", "description": "Return the full JSON report of the open step (steps, console, network) instead of the receipt. It can be large."}, "fresh": {"type": "boolean", "description": "Use a clean network client for this open: no cached replies and no open connections from earlier opens. The default shares one client between opens, so a script or style sheet that an earlier open loaded (with a fresh Cache-Control) is not fetched again. Cookies and storage are always the page's own."}})), &["url"]),
         },
         {
             "name": "step",
@@ -1800,12 +2056,13 @@ fn tools() -> Value {
         },
         {
             "name": "ensure_session",
-            "description": "Get a logged-in live page, like cy.session. Restores the session saved under name (from memory, else from file), opens url and runs the check steps. If there is none or the check fails, opens url with an empty profile, runs the login steps, runs the check, and saves the session. The live page stays open: go on with step. Returns the report of the check with session: restored, created or recreated. login and check are step lines (see step); use ${NAME} with secrets_file for the credentials.",
+            "description": "Get a logged-in live page, like cy.session. Restores the session saved under name (from memory, else from file), opens url and runs the check steps. If there is no saved session or the check fails, opens url with an empty profile, runs login, runs check, and saves the session. Supply expired to require confirmation before logging in after a failed restored check. The live page stays open: go on with step. Returns the report of the check with session: restored, created or recreated. login and check are step lines (see step); use ${NAME} with secrets_file for the credentials.",
             "inputSchema": with(json!({
                 "name": {"type": "string"},
                 "url": {"type": "string", "description": "The page to open, where the check and the login steps start."},
                 "login": {"type": "string", "description": "Step lines that log in (without open)."},
                 "check": {"type": "string", "description": "Step lines that pass only when the session is valid, such as expect on a logged-in element."},
+                "expired": {"type": "string", "description": "Optional expiry predicate. Give one or more literal expect steps on an element, URL, title or cookie. After a failed restored check, all must pass before login runs. Otherwise the original check failure is returned."},
                 "file": {"type": "string", "description": "Also read the session from this file when it is not in memory, and write it there when saved. It holds live credentials."},
             }), &["name", "url", "login", "check"]),
         },
@@ -1825,15 +2082,27 @@ fn tools() -> Value {
                 "action_status": {"type": "string", "enum": ["not_started", "completed", "unknown"], "description": "Completed means the operation succeeded, not that its business result is verified. Unknown may have dispatched input: inspect before retrying."},
                 "page_status": {"type": "string", "enum": ["ready", "pending", "unknown"], "description": "Ready means a layout exists and document loading ended; application data may still be pending."},
                 "verification": {"type": "string", "enum": ["not_requested", "passed", "failed", "not_run", "unknown"]},
+                "next_action": {"type": "string", "description": "A recovery step for an uncertain outcome."},
+                "page_changes": {"type": "object", "properties": {
+                    "document": {"type": "string"}, "revision": {"type": "integer"},
+                    "reset": {"enum": [null, "no_baseline", "document_changed", "mode_changed"]},
+                    "added_refs": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+                    "changed_refs": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+                    "removed_refs": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+                    "element_changes": {"type": "integer"}, "removed_count": {"type": "integer"}, "text_changes": {"type": "integer"}
+                }, "description": "Counts and refs from the full-page observation used for the receipt."},
                 "failure": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "next_action": {"type": "string"}, "input_dispatched": {"type": "string", "enum": ["no", "unknown"]}}, "required": ["code", "message", "next_action", "input_dispatched"]}
             }, "required": ["action_status", "page_status", "verification"]},
-            "description": "Act on the live page like a user and get a short receipt (ok, or the failure with a hint, up to 3 script error lines for uncaught errors, new console errors and failed requests, navigation, dialogs and the answer given, tabs the page opened: \"opened tab: main~2 URL\" is a new session that you read with session=main~2 and end with close), then what changed on the page (only the lines marked *, with the lines that hold them; the whole outline after a navigation or with diff false). Ops: click, fill (clears the field, then inserts text as one edit with no key events, like Playwright fill: one render on a heavy React form; use it for plain fields; last_key true types the last character as a key, for autocomplete), type (clears the field, then types text one key at a time; \\n is Enter; for fields that need keys: autocomplete, masks; each key runs the page handlers, so on a heavy form a long text costs one render per character: use fill for long text), press (key: Enter, Escape, Tab, Control+a; with ref it acts on that element, and Enter in a form field submits the form), scroll (dy pixels, over ref or the page), goto (url), reload, back, forward (the history), wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = the option label or value; options = several for a multiple select; fires input and change), check and uncheck (a checkbox, a radio, or an ARIA role=switch, checkbox or radio with aria-checked; clicks only when the state differs), hover (pointer over the element: :hover and mouseenter), dblclick, upload (files = local paths for an <input type=file>, at most 100 MiB each; a hidden input needs loc css=\"input[type=file]\"). The action waits for the element up to the timeout_ms that open set (act takes no timeout_ms).",
-            "inputSchema": {"type": "object", "properties": {"session": S, "expect": {"type": "string", "description": "Optional postconditions: one or more expect step lines (no JavaScript). Validated before the action. A failed check keeps action_status completed: inspect before retrying."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "For select: several options of a multiple select."}, "files": {"type": "array", "items": {"type": "string"}, "description": "For upload: local file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "How to answer alert, confirm and prompt dialogs that the action opens. Default accept. The receipt lists each one."}, "prompt_text": {"type": "string", "description": "The answer of an accepted prompt. Default: the default value of the prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "loc": {"type": "string", "description": "A step locator instead of ref: role=button name=\"Save\", label=\"Email\", text=\"x\", css=\"...\". Add nth=N to pick rendered match N (from 0) when several match."}, "text": {"type": "string", "description": "For type and fill. A date or time field takes its value format: 2026-11-18, 2026-11, 2026-W47, 10:30 or 2026-11-18T10:30."}, "last_key": {"type": "boolean", "description": "For fill: type the last character as a key (autocomplete sees a key). Default false."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true: add the changes of the page after the action."}, "diff": {"type": "boolean", "description": "Default true. False: add the whole outline instead of the changes."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
+            "description": "Act on the live page like a user and get a short receipt (ok, or the failure with a hint, up to 3 script error lines for uncaught errors, new console errors and failed requests, navigation, dialogs and the answer given, tabs the page opened: \"opened tab: main~2 URL\" is a new session that you read with session=main~2 and end with close), then what changed on the page (only the lines marked *, with the lines that hold them; the whole outline after a navigation or with diff false). Ops: click (with touch emulation it is one tap: pointerdown, touchstart, pointerup, touchend, then mousedown, mouseup and click, and a listener that cancels touchstart or touchend stops the mouse events), fill (clears the field, then inserts text as one edit with no key events, like Playwright fill: one render on a heavy React form; use it for plain fields; last_key true types the last character as a key, for autocomplete), type (clears the field, then types text one key at a time; \\n is Enter; for fields that need keys: autocomplete, masks; each key runs the page handlers, so on a heavy form a long text costs one render per character: use fill for long text), press (key: Enter, Escape, Tab, Control+a; with ref it acts on that element, and Enter in a form field submits the form), scroll (dy pixels, over ref or the page), goto (url), reload, back, forward (the history), wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = the option label or value; options = several for a multiple select; fires input and change), check and uncheck (a checkbox, a radio, or an ARIA role=switch, checkbox or radio with aria-checked; clicks only when the state differs), hover (pointer over the element: :hover and mouseenter; with touch emulation it sends no event), dblclick (two taps with touch emulation), drag (ref or loc is the source, to_ref or to_loc the target: the pointer presses the source, moves to the target in steps and releases; pointerdown, pointermove and pointerup reach the page, as a slider or a sortable list needs; when the source is draggable=\"true\", a link or an image, the page gets the HTML drag events: dragstart, drag, dragenter, dragover, drop and dragend, with a working DataTransfer, and no pointerup, mouseup or click, as in Chrome; a drop needs a dragover listener that calls preventDefault), upload (files = local paths for an <input type=file>, at most 100 MiB each; a hidden input needs loc css=\"input[type=file]\"). The action waits for the element up to the timeout_ms that open set (act takes no timeout_ms).",
+            "inputSchema": {"type": "object", "properties": {"session": S, "corrects": {"type": "string", "description": "An incorrect candidate ref from the latest ranked find. Requires a distinct target ref and a passing expect check to record feedback."}, "expect": {"type": "string", "description": "Optional postconditions: one or more expect step lines (no JavaScript). Validated before the action. A failed check keeps action_status completed: inspect before retrying."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "For select: several options of a multiple select."}, "files": {"type": "array", "items": {"type": "string"}, "description": "For upload: local file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "How to answer alert, confirm and prompt dialogs that the action opens. Default accept. The receipt lists each one."}, "prompt_text": {"type": "string", "description": "The answer of an accepted prompt. Default: the default value of the prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "For drag: the ref of the element to drop on."}, "to_loc": {"type": "string", "description": "For drag: a step locator instead of to_ref."}, "loc": {"type": "string", "description": "A step locator instead of ref: role=button name=\"Save\", label=\"Email\", text=\"x\", css=\"...\". Add nth=N to pick rendered match N (from 0) when several match."}, "text": {"type": "string", "description": "For type and fill. A date or time field takes its value format: 2026-11-18, 2026-11, 2026-W47, 10:30 or 2026-11-18T10:30."}, "last_key": {"type": "boolean", "description": "For fill: type the last character as a key (autocomplete sees a key). Default false."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true: add the changes of the page after the action."}, "diff": {"type": "boolean", "description": "Default true. False: add the whole outline instead of the changes."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
         },
         {
             "name": "find",
-            "description": "Elements that match, as snapshot lines with refs, without a full snapshot. Give role (with name), label, text, placeholder or css. Text matches a part, in any case, unless exact. css with one of the others: only the matches inside it.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "role": {"type": "string"}, "name": {"type": "string"}, "label": {"type": "string"}, "text": {"type": "string"}, "placeholder": {"type": "string"}, "css": {"type": "string"}, "exact": {"type": "boolean"}, "max_chars": {"type": "integer"}}},
+            "description": "Elements that match, as snapshot lines with refs, without a full snapshot. Give role (with name), label, text, placeholder or css. Text matches a part, in any case, unless exact. css with one of the others: only the matches inside it. Scope further restricts the search to a container before ranking.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "role": {"type": "string"}, "name": {"type": "string"}, "label": {"type": "string"}, "text": {"type": "string"}, "placeholder": {"type": "string"}, "css": {"type": "string"}, "exact": {"type": "boolean"}, "scope": {"description": "A live ref or an exact accessible role and name. If several containers match, failure.scope_refs gives up to five choices to inspect.", "oneOf": [
+                {"type": "object", "properties": {"ref": {"type": "string", "pattern": "^e[0-9]+$"}}, "required": ["ref"], "additionalProperties": false},
+                {"type": "object", "properties": {"role": {"enum": ["row", "form", "dialog", "region"]}, "name": {"type": "string"}}, "required": ["role", "name"], "additionalProperties": false}
+            ]}, "query": {"type": "string", "description": "Rank up to five visible locator matches using this task phrase."}, "max_chars": {"type": "integer"}}},
         },
         {
             "name": "read",
@@ -1856,24 +2125,34 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {"session": S, "js": {"type": "string"}}, "required": ["js"]},
         },
         {
+            "name": "emulate",
+            "description": "Change the device of the live session: the fields of open (device preset, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission) and the page size (width, height). Fields you leave out stay as they are; null clears one; reset clears all first. Media queries and matchMedia change at once and fire change at each MediaQueryList; devicePixelRatio, screen, the User-Agent and Accept-Language of later requests, the time zone and navigator.language change at once (languagechange fires); a new position or permission calls each geolocation watcher again and fires change at the geolocation PermissionStatus. A page that read navigator at boot keeps what it read: the reply names user_agent, is_mobile and has_touch in reload_to_apply when they changed, so reload the page. Returns the state in force. The state lasts until the session ends: a new open does not keep it.",
+            "inputSchema": {"type": "object", "properties": extend(emulation::emulate_schema(), json!({"session": S})).as_object().expect("object").clone()},
+        },
+        {
             "name": "notifications",
             "description": "Web notifications of the live page (new Notification). op list (default): the events since the last list or wait (shown, replaced, closed, clicked, permission-requested), then the live notifications, one line each with #id, title and body. op wait: the same, at the first new event; timeout_ms (default 30000). op click id=N: the user clicks it (a trusted click; the page usually focuses its chat). A service worker notification (registration.showNotification) is in the same list; its buttons show as action=\"name\":\"title\", and op click id=N action=name clicks a button. Its click or close runs notificationclick or notificationclose in the service worker. op close id=N: the user closes it. op grant, deny or reset: the notification permission of origin (default: the origin of the page). With no decision a page sees \"denied\". A profile keeps the decision. A page reads the permission when it asks: reload it or use its own \"turn on\" link after a grant. An act receipt names each new notification. op background on=true (default) or on=false: the page goes to the background (as another tab in front: visibilityState hidden, hasFocus false, blur and visibilitychange; timers run at whole seconds, network messages are not delayed) or comes back. Many chat pages notify only when hidden. A click on a notification that the page does not cancel brings it back. A new document starts in front.",
             "inputSchema": {"type": "object", "properties": {"session": S, "op": {"type": "string", "enum": ["list", "wait", "click", "close", "grant", "deny", "reset", "background"]}, "id": {"type": "integer"}, "action": {"type": "string"}, "origin": {"type": "string"}, "timeout_ms": {"type": "integer"}, "on": {"type": "boolean"}}},
         },
         {
             "name": "console",
-            "description": "The console of the live page, one short line per entry: level and text. Defaults: errors only, entries since the last console call. level: error (errors and uncaught exceptions), warn (and warnings) or all. since_last false: the last 500 entries. max: the newest entries to show, default 50.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "level": {"type": "string", "enum": ["error", "warn", "all"]}, "since_last": {"type": "boolean"}, "max": {"type": "integer"}}},
+            "description": "The console of the live page, one short line per entry: level and text. Defaults: errors only, entries since the last console call. level: error (errors and uncaught exceptions), warn (and warnings) or all. since_last false: the last 500 entries. peek true: read without moving the position that the next since_last call reads from. max: the newest entries to show, default 50.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "level": {"type": "string", "enum": ["error", "warn", "all"]}, "since_last": {"type": "boolean"}, "peek": {"type": "boolean"}, "max": {"type": "integer"}}},
         },
         {
             "name": "network",
-            "description": "The requests of the live page, one line per request: failure or status, kind (by URL), URL, size, time. Then the requests still on their way, at each call until they end: pending, kind (fetch, xhr, stream, script, stylesheet, preload, image), method, URL, age. Defaults: failed requests only (an error or HTTP 400 and over), since the last network call. failed_only false: all requests. url_contains: keep URLs with this text. since_last false: the last 500 records. max: the newest records to show, default 50.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "failed_only": {"type": "boolean"}, "url_contains": {"type": "string"}, "since_last": {"type": "boolean"}, "max": {"type": "integer"}}},
+            "description": "The requests of the live page, one line per request: failure or status, kind (by URL), URL, size, time. Then the requests still on their way, at each call until they end: pending, kind (fetch, xhr, stream, script, stylesheet, preload, image), method, URL, age. Defaults: failed requests only (an error or HTTP 400 and over), since the last network call. failed_only false: all requests. url_contains: keep URLs with this text. since_last false: the last 500 records. peek true: read without moving the position that the next since_last call reads from. max: the newest records to show, default 50. Each line ends with #N, the number of the request. To read bodies: capture=on before the action (off by default, so a page costs no memory) keeps the first max_bytes (default 1 MiB) of each request and reply body that starts later, at most 8 MiB in all, oldest dropped first; url_contains limits it to URLs with that text; capture=off drops them. Then body=N gives the head line (#N method URL status type size complete or cut) and the text of the reply (part=request: of the request), at most max_bytes (default 64 KiB, at most 1 MiB) from offset; a binary body gives its size and a hash. The bodies stay in memory across navigations, never go to disk, and are cleaned of secrets.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "failed_only": {"type": "boolean"}, "url_contains": {"type": "string"}, "since_last": {"type": "boolean"}, "peek": {"type": "boolean"}, "max": {"type": "integer"}, "capture": {"type": "string", "enum": ["on", "off"]}, "max_bytes": {"type": "integer"}, "body": {"type": "integer", "description": "The request number (#N) whose body to read."}, "part": {"type": "string", "enum": ["response", "request"]}, "offset": {"type": "integer"}}},
+        },
+        {
+            "name": "route",
+            "description": "Mock requests of the live session, with no backend: answer a URL with a status, headers and a body, fail it, or slow it. Test error states, empty states and slow APIs. op add (default): url (required, a glob: ** any characters, * any but /, ? one character but /; a pattern with :// matches the whole URL, one that starts with / the path and query, any other has **/ in front), method (default any), action fulfill (default), abort or delay. fulfill: status (default 200), headers (object), body (text, at most 1 MiB) or body_file (a path to a regular file, read when the route answers, at most 16 MiB), content_type. abort: error failed (default), refused, timeout, reset or dns; the page sees what a real failure gives (fetch rejects with TypeError, XHR fires error, a script or image fires error). delay: delay_ms (at most 30000), then the request goes to the network; at most 2 delayed requests wait at once. times: the route answers this many requests and then goes (default no limit). The last route added that matches wins. It covers every request of the session (fetch, XHR, document, script, style sheet, image, iframe, worker) and stays through navigations. A matching request does not use or fill the cache. A fulfilled cross-origin answer gets access-control-allow-origin unless your headers set it, and a CORS preflight is answered for you. WebSocket is not covered. Add returns route #N; the network tool shows a mocked request with mock #N after its size. op list: one line per route with its hits. op remove: id. op clear: all.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "op": {"type": "string", "enum": ["add", "list", "remove", "clear"]}, "url": {"type": "string"}, "method": {"type": "string"}, "action": {"type": "string", "enum": ["fulfill", "abort", "delay"]}, "status": {"type": "integer"}, "headers": {"type": "object", "additionalProperties": {"type": "string"}}, "body": {"type": "string"}, "body_file": {"type": "string"}, "content_type": {"type": "string"}, "error": {"type": "string", "enum": ["failed", "refused", "timeout", "reset", "dns"]}, "delay_ms": {"type": "integer"}, "times": {"type": "integer"}, "id": {"type": "integer"}}},
         },
         {
             "name": "diagnose",
-            "description": "A report of what is wrong with the live page, to paste into a bare issue: the document load, uncaught exceptions, missing engine features, failed requests by kind, requests pending over 5 s, an empty-render check, the page size, and a verdict: site problem, bare gap, network or unclear, with the reason. Call it after a step failed.",
-            "inputSchema": {"type": "object", "properties": {"session": S}},
+            "description": "A report of what is wrong with the live page, to paste into a bare issue. It starts with `state:` (ready, loading, empty, error(<HTTP status>), blocked(captcha), login or unknown) and a `verdict:` (site problem, bare gap, network or unclear, with the reason) that reads the render first: a page that rendered is not a network failure for a failed subresource. Then three sections, each with its own finding: render (loaded or loading, DOM nodes, visible items, an empty-render check, readiness, missing stylesheets, open WebSockets), console (uncaught exceptions, missing engine features, console errors) and network (the document status, failed requests marked 1p or 3p for first or third party, requests pending over 5 s). Lists are bounded and URLs short. Call it after a step failed. open and act print `state:` in their receipt when it is not ready.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "sections": {"type": "array", "items": {"type": "string", "enum": ["render", "console", "network"]}, "description": "The sections to show (default all, without the long facts lines). Naming render adds its facts: documents loaded and why, the URL, frame age, sockets."}, "max_items": {"type": "integer", "description": "The most items in each list (default 3)."}}},
         },
         {
             "name": "downloads",
@@ -1909,6 +2188,9 @@ mod instructions_tests {
 
 #[cfg(test)]
 mod wake_tests;
+
+#[cfg(test)]
+mod step_url_tests;
 
 #[cfg(test)]
 mod dispatch_tests {
@@ -1957,7 +2239,7 @@ mod dispatch_tests {
         let opt = Options { size: (1280, 800), timeout: Duration::from_secs(1), out: None, window: false, progress: false };
         let session = Session::new(&opt);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-cancel-unit-{}", std::process::id())));
-        let live = Live { session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0 };
+        let live = Live { ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0 };
         let mut server = Server { shared: test_shared(), live: HashMap::from([("main".into(), live)]), queue: Weak::new() };
         set_cancel(Some(Arc::new(AtomicBool::new(true))));
         let result = server.run_live_typed(&json!({}), "cookie set should_not_run yes");

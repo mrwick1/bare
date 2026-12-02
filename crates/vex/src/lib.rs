@@ -33,6 +33,7 @@ pub mod object;
 #[allow(unsafe_code)]
 pub mod codes;
 pub mod code_cache;
+mod source_map;
 #[allow(unsafe_code)]
 pub mod weaktab;
 pub mod roots;
@@ -75,7 +76,9 @@ mod bi_typed;
 mod bi_text;
 mod bi_json;
 mod bi_date;
+pub use bi_date::{is_zone, set_zone};
 mod bi_intl;
+pub use bi_intl::{canonical_locale, set_default_locale};
 mod bi_date_calc;
 mod bi_date_tz;
 mod bi_object;

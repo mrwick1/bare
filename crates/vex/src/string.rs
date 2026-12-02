@@ -323,6 +323,19 @@ impl Str {
         }
     }
 
+    /// Rewrite the parts of a rope, or the flat string of an indirect one, to `fwd` of them (`Heap::evacuate`).
+    pub(crate) fn fix_children(self, fwd: impl Fn(NonNull<u8>) -> NonNull<u8>) {
+        let c = self.0.as_ptr().cast::<RopeCell>();
+        // SAFETY: only a rope or an indirect string calls this; its two words are string cells, or 0 (the second word of an indirect one).
+        unsafe {
+            for w in [ptr::addr_of_mut!((*c).left), ptr::addr_of_mut!((*c).right)] {
+                if let Some(p) = NonNull::new(w.read()) {
+                    w.write(fwd(p).as_ptr());
+                }
+            }
+        }
+    }
+
     /// The units of a flat string (or of the flat string of an indirect one). `None` for a rope that is not flattened yet.
     ///
     /// The slice is valid until the next collection that does not reach this string.
@@ -350,8 +363,15 @@ impl Str {
         }
     }
 
+    #[inline]
     fn alloc(heap: &mut Heap, layout: Layout, flags: u32, len: usize, size: usize) -> R<Str> {
-        let p = heap.alloc(size).ok_or(Error::Memory)?;
+        Str::alloc_in(heap, false, layout, flags, len, size)
+    }
+
+    /// `fixed`: the cell goes to a block of fixed cells (`Heap::alloc_fixed`), for an atom or a symbol.
+    #[inline(always)]
+    fn alloc_in(heap: &mut Heap, fixed: bool, layout: Layout, flags: u32, len: usize, size: usize) -> R<Str> {
+        let p = if fixed { heap.alloc_fixed(size) } else { heap.alloc(size) }.ok_or(Error::Memory)?;
         let s = Str(p);
         // SAFETY: the cell has at least `size >= 16` bytes, and nothing refers to it yet.
         unsafe { s.prefix().write(Prefix { head: CellHeader::new(layout, flags), len: len as u32, hash: 0 }) };
@@ -359,20 +379,31 @@ impl Str {
     }
 
     /// A new flat string with the units of `c`, in the narrowest form.
+    #[inline]
     pub fn new(heap: &mut Heap, c: Chars) -> R<Str> {
+        Str::new_in(heap, false, c)
+    }
+
+    /// As [`Str::new`], in a block of fixed cells: for a new atom or symbol, whose address a table outside the heap holds.
+    pub(crate) fn new_fixed(heap: &mut Heap, c: Chars) -> R<Str> {
+        Str::new_in(heap, true, c)
+    }
+
+    #[inline(always)]
+    fn new_in(heap: &mut Heap, fixed: bool, c: Chars) -> R<Str> {
         let n = c.len();
         if n > MAX_LEN {
             return Err(Error::TooLong);
         }
         match c {
             Chars::One(b) => {
-                let s = Str::alloc(heap, Layout::OneByte, 0, n, DATA + n)?;
+                let s = Str::alloc_in(heap, fixed, Layout::OneByte, 0, n, DATA + n)?;
                 // SAFETY: the new cell has `n` bytes after the prefix; `b` is another memory (the source is not this cell).
                 unsafe { ptr::copy_nonoverlapping(b.as_ptr(), s.0.as_ptr().add(DATA), n) };
                 Ok(s)
             }
             Chars::Two(u) if u.iter().all(|&x| x < 256) => {
-                let s = Str::alloc(heap, Layout::OneByte, 0, n, DATA + n)?;
+                let s = Str::alloc_in(heap, fixed, Layout::OneByte, 0, n, DATA + n)?;
                 for (i, &x) in u.iter().enumerate() {
                     // SAFETY: `i < n`.
                     unsafe { s.0.as_ptr().add(DATA + i).write(x as u8) };
@@ -380,7 +411,7 @@ impl Str {
                 Ok(s)
             }
             Chars::Two(u) => {
-                let s = Str::alloc(heap, Layout::TwoByte, 0, n, DATA + 2 * n)?;
+                let s = Str::alloc_in(heap, fixed, Layout::TwoByte, 0, n, DATA + 2 * n)?;
                 // SAFETY: the new cell has `n` 16-bit units after the prefix.
                 unsafe { ptr::copy_nonoverlapping(u.as_ptr(), s.0.as_ptr().add(DATA).cast::<u16>(), n) };
                 Ok(s)
@@ -390,7 +421,7 @@ impl Str {
 
     /// A new symbol with the description `desc` (`None`: no description). Two symbols are never equal, and no atom is a symbol.
     pub fn new_symbol(heap: &mut Heap, desc: Option<Chars>) -> R<Str> {
-        let s = Str::new(heap, desc.unwrap_or(Chars::One(b"")))?;
+        let s = Str::new_fixed(heap, desc.unwrap_or(Chars::One(b"")))?;
         s.add_flags(FLAG_SYMBOL | if desc.is_none() { FLAG_NO_DESC } else { 0 });
         Ok(s)
     }

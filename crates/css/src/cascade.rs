@@ -494,6 +494,8 @@ type Buckets<K> = HashMap<K, Vec<u32>, BuildHasherDefault<Fnv>>;
 pub struct RuleSet {
     /// The width and height of the window in pixels. `@media` reads it when a rule is added, `vw` and `vh` read it in `compute`.
     viewport: (f32, f32),
+    /// `at_rules::Prefs::key` of the thread that built the set: the `@media` rules were read with those values.
+    prefs: u64,
     entries: Vec<Entry>,
     bodies: Vec<Body>,
     /// The text of the style sheets that were added: the blocks that are not read yet are in it.
@@ -822,7 +824,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: None, user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: None, user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
     }
 
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
@@ -943,10 +945,10 @@ impl RuleSet {
         std::iter::successors(Some(el), |&n| doc.parent(n).or_else(|| doc.shadow_host(n))).last() == Some(doc.root())
     }
 
-    /// Was this set built for a window of `viewport` pixels and these sheets (the text of each, in the order of the page, after the
+    /// Was this set built for a window of `viewport` pixels, the media features of this thread and these sheets (the text of each, in the order of the page, after the
     /// browser's own)? `rule_cache` compares with it before it shares a set.
     pub fn built_from<'a>(&self, viewport: (f32, f32), sheets: impl ExactSizeIterator<Item = &'a str>) -> bool {
-        self.viewport == viewport && self.sources.len() == sheets.len() + 1 && self.sources[1..].iter().zip(sheets).all(|(a, b)| **a == *b)
+        self.viewport == viewport && self.prefs == at_rules::prefs().key() && self.sources.len() == sheets.len() + 1 && self.sources[1..].iter().zip(sheets).all(|(a, b)| **a == *b)
     }
 
     /// The bytes that the set owns on the heap now, counted from the sizes of its tables: what `rule_cache` weighs a set by. It grows
@@ -3242,6 +3244,9 @@ fn initial(p: Property) -> Value {
         Opacity => Value::Number(1.0),
         Appearance => Value::Keyword(K::None),
         PointerEvents | Cursor | UserSelect | ScrollbarWidth => Value::Keyword(K::Auto),
+        TextOverflow => Value::Keyword(K::Clip),
+        LineClamp => Value::Keyword(K::None),
+        TransformOrigin => Value::Keyword(K::Center),
         BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius => px(0.0),
         BorderSpacingH | BorderSpacingV => px(0.0),
         TranslateX | TranslateY => px(0.0),

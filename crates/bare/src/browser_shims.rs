@@ -21,7 +21,7 @@ use crate::browser_scoped::*;
 use bare_js_api::{Args, HostFn, Local, Type};
 
 /// `(names that ask for it, the global that the source defines first, source)`.
-const SHIMS: [(&[&str], &str, &str); 12] = [
+const SHIMS: [(&[&str], &str, &str); 14] = [
     (&["animate", "Animation", "getAnimations"], "Animation", include_str!("shims/animation.js")),
     (&["Path2D"], "Path2D", include_str!("shims/path2d.js")),
     (&["EventSource"], "EventSource", include_str!("shims/eventsource.js")),
@@ -33,7 +33,9 @@ const SHIMS: [(&[&str], &str, &str); 12] = [
     (&STREAM_NAMES, "WritableStream", include_str!("shims/streams.js")),
     (&["CompressionStream", "DecompressionStream"], "CompressionStream", include_str!("shims/compression.js")),
     (&["caches", "CacheStorage", "Cache"], "caches", include_str!("shims/caches.js")),
-    (&["DataTransfer", "DataTransferItem", "DataTransferItemList", "ClipboardEvent"], "DataTransfer", include_str!("shims/clipboard.js")),
+    (&["DataTransfer", "DataTransferItem", "DataTransferItemList", "ClipboardEvent", "DragEvent"], "DataTransfer", include_str!("shims/clipboard.js")),
+    (&["Touch", "TouchEvent"], "TouchEvent", include_str!("shims/touch.js")),
+    (&["Geolocation", "GeolocationPosition", "GeolocationCoordinates", "GeolocationPositionError"], "Geolocation", include_str!("shims/geolocation.js")),
 ];
 
 /// The globals of `shims/streams.js`. `crates/js/src/heap.rs` (`browser_name`) lists the same names.
@@ -43,6 +45,10 @@ const STREAM_NAMES: [&str; 7] = ["WritableStream", "WritableStreamDefaultWriter"
 #[cold]
 pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, name: &str) -> R<E, bool> {
     let Some(&(_, sentinel, src)) = SHIMS.iter().find(|s| s.0.contains(&name) || (name.starts_with("IDB") && s.1 == "indexedDB")) else { return Ok(false) };
+    // `Touch` and `TouchEvent` exist with touch emulation only (`emulation.rs`).
+    if sentinel == "TouchEvent" && !crate::browser_handlers::touch_on() {
+        return Ok(false);
+    }
     let g = it.global_object();
     // A window has no `FileReaderSync`. `browser_worker::install_scope` defines `DedicatedWorkerGlobalScope` on a worker global.
     if sentinel == "FileReaderSync" {
@@ -68,6 +74,16 @@ pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, name: &str) -> R<E, boo
             // The source gives the helper that the copy, cut and paste keys call (`browser_ui/clipboard.rs`).
             let p = it.persist_value(made);
             d.st.borrow_mut().ui.clip = Some(p);
+        } else if sentinel == "TouchEvent" {
+            // The source gives the helper that the tap of `act click` calls (`browser_ui/touch.rs`).
+            let p = it.persist_value(made);
+            d.st.borrow_mut().ui.touch = Some(p);
+        } else if sentinel == "Geolocation" {
+            // The source gives its install function. It takes the native of `browser_geolocation.rs` and gives the object of `navigator.geolocation`.
+            let f = d.add_fn_s_obj(it, crate::browser_geolocation::host, "geo", 0, HostFn::Method)?;
+            let o = it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
+            let p = it.persist_value(o);
+            d.st.borrow_mut().ui.geo = Some(p);
         } else if sentinel == "FileReaderSync" {
             let f = d.add_fn_s_obj(it, blob_bytes, "bytes", 1, HostFn::Method)?;
             it.call_o(made, E::undef(), &[E::obj_raw(f)])?;

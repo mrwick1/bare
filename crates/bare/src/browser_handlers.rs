@@ -74,6 +74,29 @@ const WIN_EXTRA: &str = "\
     pagereveal search appinstalled beforeinstallprompt afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online \
     pagehide pageshow popstate rejectionhandled storage unhandledrejection unload devicemotion deviceorientation deviceorientationabsolute pageswap \
     gamepadconnected gamepaddisconnected";
+/// The handlers that exist only with touch emulation (`emulation.rs`). Chrome has them on a window, a document and an element when touch is on.
+const TOUCH: &str = "touchstart touchend touchmove touchcancel";
+
+thread_local! {
+    /// Does the page of this thread have touch (`Emulation::touch`)?
+    static TOUCH_ON: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Do the pages of this thread have touch?
+pub(crate) fn touch_on() -> bool {
+    TOUCH_ON.get()
+}
+
+/// Say that the pages of this thread have touch, or not. The next lookup of a handler name sees it.
+pub(crate) fn set_touch(on: bool) {
+    TOUCH_ON.set(on);
+}
+
+/// The names of `list`, or of `TOUCH` when `list` has none and touch is on.
+fn listed_or_touch(list: &'static str, n: &str) -> bool {
+    listed(list, n) || (TOUCH_ON.get() && listed(TOUCH, n))
+}
+
 /// The window handlers that `<body>` and `<frameset>` reflect.
 const BODY_NAMES: &str = "\
     blur error focus load resize scroll afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide \
@@ -100,9 +123,9 @@ fn find_in(list: &'static str, n: &str) -> Option<&'static str> {
 /// Does the interface of kind `k` have the handler `on<n>`?
 fn has(k: u8, n: &str) -> bool {
     match k {
-        HTML | SVG => listed(ELEMENT, n),
-        DOCUMENT => listed(ELEMENT, n) || listed(DOC_EXTRA, n),
-        WINDOW => (listed(ELEMENT, n) && !matches!(n, "copy" | "cut" | "paste")) || listed(WIN_EXTRA, n),
+        HTML | SVG => listed_or_touch(ELEMENT, n),
+        DOCUMENT => listed_or_touch(ELEMENT, n) || listed(DOC_EXTRA, n),
+        WINDOW => (listed_or_touch(ELEMENT, n) && !matches!(n, "copy" | "cut" | "paste")) || listed(WIN_EXTRA, n),
         BODY => listed(BODY_NAMES, n),
         _ => false,
     }
@@ -116,7 +139,8 @@ fn names(k: u8) -> Vec<&'static str> {
         BODY => &[BODY_NAMES],
         _ => &[],
     };
-    lists.iter().flat_map(|l| l.split_whitespace()).filter(|n| has(k, n)).collect()
+    let touch: &[&'static str] = if TOUCH_ON.get() { &[TOUCH] } else { &[] };
+    lists.iter().chain(touch).flat_map(|l| l.split_whitespace()).filter(|n| has(k, n)).collect()
 }
 
 /// The event type that the handler `on<n>` listens for.
@@ -131,7 +155,7 @@ fn etype(n: &str) -> &str {
 }
 
 fn known(n: &str) -> bool {
-    listed(ELEMENT, n) || listed(DOC_EXTRA, n) || listed(WIN_EXTRA, n)
+    listed_or_touch(ELEMENT, n) || listed(DOC_EXTRA, n) || listed(WIN_EXTRA, n)
 }
 
 /// The handler state of the host (`State::hd`).
@@ -594,7 +618,7 @@ pub(crate) fn lazy_key<E: Eng>(d: &Dom<E>, it: &mut E::Vm, owner: E::Obj, key: &
     if key.starts_with("HTML") && crate::browser_html::define_global(d, it, key)? {
         return Ok(());
     }
-    let Some(n) = key.strip_prefix("on").and_then(|n| find_in(ELEMENT, n).or_else(|| find_in(DOC_EXTRA, n)).or_else(|| find_in(WIN_EXTRA, n))) else { return Ok(()) };
+    let Some(n) = key.strip_prefix("on").and_then(|n| find_in(ELEMENT, n).or_else(|| find_in(DOC_EXTRA, n)).or_else(|| find_in(WIN_EXTRA, n)).or_else(|| find_in(TOUCH, n).filter(|_| TOUCH_ON.get()))) else { return Ok(()) };
     if owner != d.p().et {
         return match kind_of(d, owner) {
             Some(k) if has(k, n) => define(d, it, owner, k, n),

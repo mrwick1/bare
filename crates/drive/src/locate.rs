@@ -90,41 +90,49 @@ pub fn norm(s: &str) -> String {
 
 /// The elements that `loc` names in the document of now.
 pub fn find(page: &mut Page, loc: &Locator) -> Result<Found, String> {
-    find_in(page, loc, None)
+    find_in(page, loc, None, None)
 }
 
-/// The elements that `loc` names, and with `scope` only those that are inside an element of that CSS selector (or are one).
-pub fn find_in(page: &mut Page, loc: &Locator, scope: Option<&str>) -> Result<Found, String> {
+/// Find within the intersection of a CSS scope and a resolved scope, when supplied.
+pub(crate) fn find_in(page: &mut Page, loc: &Locator, css_scope: Option<&str>, root: Option<NodeId>) -> Result<Found, String> {
     if let Locator::Nth(l, n) = loc {
-        let f = find_in(page, l, scope)?;
+        let f = find_in(page, l, css_scope, root)?;
         return Ok(Found { shown: f.shown.get(*n).copied().into_iter().collect(), hidden: f.hidden });
-    }
-    if let Locator::Css(sel) = loc {
-        return Ok(Found { shown: page.query_all(sel)?, hidden: 0 });
     }
     if let Locator::Ref(r) = loc {
         return Err(format!("ref=e{r} needs a live session with a snapshot"));
     }
-    let roots: Option<HashSet<NodeId>> = match scope {
-        Some(sel) => Some(page.query_all(sel)?.into_iter().map(|h| h.node).collect()),
-        None => None,
-    };
-    let all = page.query_all("*")?;
+    let css = if let Locator::Css(sel) = loc { Some(sel.as_str()) } else { None };
+    if let Some(sel) = css.filter(|_| css_scope.is_none() && root.is_none()) {
+        return Ok(Found { shown: page.query_all(sel)?, hidden: 0 });
+    }
+    let roots: Option<HashSet<NodeId>> = css_scope.map(|sel| page.query_all(sel).map(|hits| hits.into_iter().map(|h| h.node).collect())).transpose()?;
+    let all = page.query_all(css.unwrap_or("*"))?;
     let list = page
         .inspect(|doc, frame| {
             let cx = Cx { doc, styles: &frame.styles };
             let inside = |n: NodeId| {
-                let Some(roots) = &roots else { return true };
+                if roots.is_none() && root.is_none() {
+                    return true;
+                }
+                let mut in_css = roots.is_none();
+                let mut in_root = root.is_none();
                 let mut up = Some(n);
                 while let Some(x) = up {
-                    if roots.contains(&x) {
+                    if roots.as_ref().is_some_and(|roots| roots.contains(&x)) {
+                        in_css = true;
+                    }
+                    if root == Some(x) {
+                        in_root = true;
+                    }
+                    if in_css && in_root {
                         return true;
                     }
                     up = doc.parent_or_host(x);
                 }
                 false
             };
-            let hits: Vec<(Handle, bool)> = all.iter().filter(|h| inside(h.node) && cx.wanted(h.node, loc)).map(|&h| (h, cx.rendered(h.node))).collect();
+            let hits: Vec<(Handle, bool)> = all.iter().filter(|h| inside(h.node) && cx.wanted(h.node, loc)).map(|&h| (h, css.is_some() || cx.rendered(h.node))).collect();
             if !matches!(loc, Locator::Text(_)) {
                 return hits;
             }
@@ -141,6 +149,22 @@ pub fn find_in(page: &mut Page, loc: &Locator, scope: Option<&str>) -> Result<Fo
         .ok_or_else(|| page.errors.last().cloned().unwrap_or_else(|| "the page has no document or no layout".into()))?;
     let hidden = list.iter().filter(|(_, shown)| !shown).count();
     Ok(Found { shown: list.into_iter().filter(|(_, shown)| *shown).map(|(h, _)| h).collect(), hidden })
+}
+
+/// Up to five rendered containers with this exact accessible name, in document order.
+pub(crate) fn scope_nodes(page: &mut Page, role: &str, name: &str) -> Result<Vec<NodeId>, String> {
+    let name = norm(name);
+    let all = page.query_all("*")?;
+    page.inspect(|doc, frame| {
+        let cx = Cx { doc, styles: &frame.styles };
+        all.iter().map(|h| h.node).filter(|&n| {
+            let matches_role = match cx.role(n) {
+                Some(r) => r.eq_ignore_ascii_case(role),
+                None => role == "region" && !name.is_empty() && cx.tag(n) == "section",
+            };
+            matches_role && cx.rendered(n) && cx.name(n) == name
+        }).take(5).collect()
+    }).ok_or_else(|| "the page has no document or no layout".into())
 }
 
 /// What nearly matches `loc` when it matches nothing, for a `not_found` message. An exact text (`=`) gives up to 3 names that hold the
@@ -503,14 +527,24 @@ impl<'a> Cx<'a> {
         if let Some(l) = self.attr(n, "aria-label") {
             return Some(l.to_string());
         }
-        if !matches!(self.tag(n), "input" | "textarea" | "select") || self.input_type(n) == "hidden" {
+        if !self.labelable(n) {
             return None;
         }
         let labels = self.labels(n);
         (!labels.is_empty()).then(|| labels.iter().map(|&l| self.content(l, 1, Some(n))).collect::<Vec<_>>().join(" "))
     }
 
-    /// The `<label>` elements of a control: the ones with `for` = its id, and the one around it.
+    /// Can a `<label>` name this element (the labelable elements of HTML)?
+    fn labelable(&self, n: NodeId) -> bool {
+        match self.tag(n) {
+            "input" => self.input_type(n) != "hidden",
+            "button" | "meter" | "output" | "progress" | "select" | "textarea" => true,
+            _ => false,
+        }
+    }
+
+    /// The `<label>` elements of a control: the ones with `for` = its id, and the one around it when the control is the first labelable
+    /// element in it.
     fn labels(&self, n: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         if let Some(id) = self.attr(n, "id").filter(|id| !id.is_empty()) {
@@ -524,7 +558,15 @@ impl<'a> Cx<'a> {
         let mut up = self.doc.parent(n);
         while let Some(p) = up {
             if self.tag(p) == "label" {
-                if !out.contains(&p) && self.attr(p, "for").is_none_or(|f| Some(f) == self.attr(n, "id")) {
+                let mut first = None;
+                self.walk(p, &mut |c| {
+                    let hit = self.labelable(c);
+                    if hit {
+                        first = Some(c);
+                    }
+                    hit
+                });
+                if !out.contains(&p) && self.attr(p, "for").is_none_or(|f| Some(f) == self.attr(n, "id")) && first == Some(n) {
                     out.push(p);
                 }
                 break;

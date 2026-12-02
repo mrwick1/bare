@@ -19,8 +19,8 @@
 //! **Known deviations from V8**
 //! - The text in parentheses of `toString` is the long English name for the 13 zones of `bi_date_tz::long_name` and `GMT+hh:mm` for any
 //!   other zone (V8 writes the ICU name of every zone). The old engine does the same.
-//! - `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` write the `en-US` form (`1/2/2020, 3:04:05 PM`, with a plain space
-//!   before `AM`) in the local zone. These methods use their own formatter and ignore the locale and options.
+//! - `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` with no arguments write the `en-US` form (`1/2/2020, 3:04:05 PM`,
+//!   with a plain space before `AM`) in the local zone, with their own formatter. With locales or options they use `Intl.DateTimeFormat`.
 //! - `Date.now` and `new Date()` read the system clock (no virtual clock).
 use crate::lazy::{Ent, indexed, m, same};
 use crate::bi_date_calc::{self as calc, Fields, LocalText, Parsed};
@@ -141,6 +141,25 @@ pub(crate) fn local() -> Rc<Local> {
             })
             .clone()
     })
+}
+
+/// Set the local zone of this thread (`None`: the zone of the machine again). A page does it for an emulated timezone, on the thread that
+/// runs its scripts. `false` when `name` is not a zone, and then nothing changes.
+pub fn set_zone(name: Option<&str>) -> bool {
+    let z = match name {
+        Some(n) => match zone_named(n) {
+            Some(z) => Some(Rc::new(z)),
+            None => return false,
+        },
+        None => None,
+    };
+    LOCAL.with(|c| *c.borrow_mut() = z);
+    true
+}
+
+/// Is `name` a zone that `set_zone` takes?
+pub fn is_zone(name: &str) -> bool {
+    zone_named(name).is_some()
 }
 
 /// Set the local zone of this thread (for tests). `false` when `name` is not a zone.
@@ -350,7 +369,11 @@ fn date_method(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         },
         Utc => Ok(text_value(rt, calc::to_utc_string(t))),
         Text(part) => Ok(local_text(rt, t, part)),
-        Locale(kind) => Ok(text_value(rt, locale_text(t, kind))),
+        Locale(kind) if t.is_nan() || arg(args, 0).is_undefined() && arg(args, 1).is_undefined() => Ok(text_value(rt, locale_text(t, kind))),
+        Locale(kind) => {
+            let s = crate::bi_intl::date_locale_text(rt, t, kind, arg(args, 0), arg(args, 1))?;
+            Ok(rt.string(&s))
+        }
         Json => unreachable!("handled above"),
     }
 }
@@ -429,3 +452,7 @@ impl Realm {
 #[cfg(test)]
 #[path = "bi_date_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bi_date_locale_tests.rs"]
+mod locale_tests;

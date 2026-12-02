@@ -74,6 +74,17 @@ enum Rx {
     Namespace(u32),
 }
 
+impl Modules {
+    /// Rewrite each cell that the module records keep to its copy after an evacuation (`Realm::evacuate`).
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        for r in &mut self.mods {
+            [&mut r.func, &mut r.env, &mut r.ns, &mut r.done].into_iter().for_each(|v| v.fix(m));
+            r.error.fix(m);
+        }
+    }
+}
+
 impl Realm {
     // ---- the table ----
 

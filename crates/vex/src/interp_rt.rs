@@ -58,6 +58,12 @@ use std::rc::Rc;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(test)]
+thread_local! {
+    /// The calls of [`Realm::get_field_slow`]: a read that missed its inline cache (tests count the hits with it).
+    pub(crate) static SLOW_GETS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A thrown value (the result of a failed op).
 pub type R<T> = Result<T, Value>;
 
@@ -68,6 +74,8 @@ pub const POLY: u8 = 3;
 pub const MEGA: u8 = 4;
 /// Entries of a polymorphic site.
 const POLY_MAX: usize = 4;
+/// The default of `Realm::evac_min`: an evacuation gives back at least 4 MiB net.
+const EVAC_MIN: usize = 4 << 20;
 /// Bit of `to` in a pool entry of a read site: the entry is a prototype entry, and the other bits are its index in `Feedback::protos`.
 const PROTO: u32 = 1 << 31;
 /// The receiver keys of a prototype entry for a string, a number and a boolean. A shape id is below `SHAPE_CAP`, so none collides.
@@ -155,6 +163,14 @@ impl Feedback {
         self.caches.iter_mut().for_each(|c| *c = Cache::default());
         self.poly.clear();
         self.protos.clear();
+    }
+
+    /// Rewrite the atoms and the template objects to their copies after an evacuation. The entries hold shape ids and slot places, so
+    /// they stay.
+    fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.names.fix(m);
+        self.tmpl.iter_mut().for_each(|t| t.1.fix(m));
     }
 
     /// A collection bumped the epoch: every entry is stale, and a site may fill again.
@@ -367,13 +383,29 @@ pub struct Realm {
     pub(crate) api: crate::api::ApiState,
     /// The compiler of the stubs of the program, if it has any (`Op::Lazy`, in any run: `Realm::compile_stub`).
     pub lazy: Option<Box<dyn LazyCompile>>,
+    /// The texts that a classic script or an indirect eval may run again with no new code: the hash of the text, the mode and the
+    /// name, the mode, and the code index of the top level, oldest first (`Realm::script_code_reused`).
+    pub(crate) reuse: Vec<(u64, crate::compile::ScriptMode, usize)>,
     /// The code indexes of the functions that `Function` and its kin made (`dynamic_function`), with the length of their keyword.
     /// `Function.prototype.toString` adds the name `anonymous` to their text, as the spec's source text has it.
     pub(crate) dynamic_fns: HashMap<usize, usize>,
     epoch: u32,
     pub collections: u32,
+    /// The time of the last step of the cold policy (`Heap::cold_tick`).
+    cold_tick: Option<std::time::Instant>,
     /// What the last collection counted.
     pub last_gc: crate::gc::Stats,
+    /// Evacuation of sparse blocks (`Heap::evacuate`) in the collections that the host runs between tasks: the least net bytes that an
+    /// evacuation must give back. `None`: off (the default; `BARE_EVAC=1` turns it on, `BARE_EVAC_MIN_KIB` sets the bytes).
+    pub evac_min: Option<usize>,
+    /// Evacuation runs only in the host's idle collection: the page took no input and no navigation for this long. The host reads it
+    /// (`Realm::raw_evac_idle`); timers, network and message tasks may run in that time.
+    pub evac_idle: std::time::Duration,
+    /// The idle collection moves cells only when no script ran from the top for this long, so that it does not see the temporaries of
+    /// a task. The time of the last run is `ApiState::ran`.
+    pub evac_quiet: std::time::Duration,
+    /// What the last evacuation found and did.
+    pub last_evac: crate::heap::EvacStats,
     /// `RegExp`: `None` until the first use (`regexp_rt.rs`).
     pub(crate) rx: Option<Box<crate::regexp_rt::Rx>>,
     /// `Map`, `Set`, `WeakMap` and `WeakSet` (`bi_collections.rs`).
@@ -454,6 +486,33 @@ struct RealmBootstrap {
 }
 
 impl RealmState {
+    /// Rewrite the cells of the realm's own objects to their copies after an evacuation (`Realm::fix_roots`).
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        [&mut self.global, &mut self.object_proto, &mut self.function_proto, &mut self.array_proto, &mut self.error_proto, &mut self.string_proto, &mut self.number_proto, &mut self.boolean_proto, &mut self.symbol_proto, &mut self.date_proto]
+            .into_iter()
+            .for_each(|o| o.fix(m));
+        self.error_protos.fix(m);
+        self.array_ctor.fix(m);
+        self.args_iter.fix(m);
+        self.bigint_intrinsics.fix(m);
+        self.symbol_ctor.fix(m);
+        self.intl_locale_proto.fix(m);
+        self.ltab.fix(m);
+        let g = &mut self.genr;
+        g.proto.fix(m);
+        g.keys.fix(m);
+        g.func_proto.fix(m);
+        g.async_proto.fix(m);
+        [&mut g.ag.proto, &mut g.ag.func_proto, &mut g.ag.iter_proto, &mut g.ag.afs_proto].into_iter().for_each(|o| o.fix(m));
+        g.ag.afs_next.fix(m);
+        self.pre.fix(m);
+        for (k, c, _, _) in self.lex.values_mut() {
+            k.fix(m);
+            c.fix(m);
+        }
+    }
+
     fn mark_roots(&self, m: &mut Marker) {
         if let Some(proto) = self.intl_locale_proto {
             m.value(proto.value());
@@ -595,6 +654,10 @@ impl Realm {
 
     pub fn new(shared: Arc<SharedAtoms>) -> Realm {
         let mut heap = Heap::default();
+        // Cold blocks (`heap.rs`) are off until a policy uses them; `BARE_COLD=1` turns the mechanism on.
+        if std::env::var_os("BARE_COLD").is_some_and(|v| v == "1") {
+            heap.enable_cold();
+        }
         let mut shapes = Shapes::default();
         // The names that `typeof` gives are shared atoms, as the string literals of the code are (`LoadAtom` loads the shared atom), so a
         // comparison with a literal is a pointer test whatever the order of compile and `Realm::new`.
@@ -664,10 +727,18 @@ impl Realm {
             grown: 0,
             api: Default::default(),
             lazy: None,
+            reuse: Vec::new(),
             dynamic_fns: HashMap::new(),
             epoch,
             collections: 0,
+            cold_tick: None,
             last_gc: Default::default(),
+            evac_min: std::env::var_os("BARE_EVAC").is_some_and(|v| v == "1").then(|| {
+                std::env::var("BARE_EVAC_MIN_KIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(EVAC_MIN, |k| k << 10)
+            }),
+            evac_idle: std::time::Duration::from_secs(30),
+            evac_quiet: std::time::Duration::from_secs(2),
+            last_evac: Default::default(),
             rx: None,
             coll: None,
             intl: None,
@@ -697,6 +768,7 @@ impl Realm {
             impl<F: FnMut(&mut Marker)> crate::gc::Roots for Rr<'_, F> {
                 fn walk(&mut self, m: &mut Marker) {
                     (self.0)(m);
+                    m.src = crate::heap::PIN_PROMISE;
                     self.1.walk(m);
                     self.2.mark(m);
                     if let Some(realms) = self.4 { realms.mark(m); }
@@ -707,7 +779,9 @@ impl Realm {
                 fn weak(&mut self, live: &crate::gc::Live) {
                     // SAFETY: the list holds cells of this heap that the last collection did not free: a dead one is dropped here.
                     self.1.weak_list().retain(|v| unsafe { live.value(*v) });
+                    live.set_src(crate::heap::PIN_OWNER);
                     self.2.prune_owners(live);
+                    live.set_src(crate::heap::PIN_WEAK_HOLDER);
                     if let Some(blocks) = &mut self.5 {
                         // SAFETY: the entries refer to wrapper objects from this heap.
                         blocks.retain(|_, (object, _)| unsafe { live.value(*object) });
@@ -738,11 +812,26 @@ impl Realm {
         };
         self.last_gc = stats;
         self.collections += 1;
+        if self.heap.pinning {
+            self.evacuate(fbs);
+        }
         // The free pages of sparse blocks go back to the OS (`heap.rs`); `BARE_HEAP_RELEASE=0` turns it off.
         static RELEASE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_HEAP_RELEASE").is_none_or(|v| v != "0"));
         if *RELEASE {
             self.heap.release_free_pages();
         }
+        // Cold blocks (`heap.rs`), when `BARE_COLD=1` turned them on: at most one policy step per 30 s, at most 64 MiB armed per step.
+        if self.heap.cold_on() && self.cold_tick.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30)) {
+            self.cold_tick = Some(std::time::Instant::now());
+            let (evicted, armed) = self.heap.cold_tick(&self.shapes, 64 << 20);
+            if std::env::var_os("BARE_COLD_LOG").is_some() {
+                let (s, (touches, restores)) = (self.heap.cold_stats(), bare_os::cold::counts());
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                eprintln!("cold: t={t} evicted={evicted} armed={armed} now_armed={} now_cold={} summary_bytes={} touches={touches} restores={restores}", s.armed, s.cold, s.summary_bytes);
+            }
+        }
+        // The pages of mapped source texts go back too (`source_map.rs`).
+        crate::source_map::give_back_due();
         // A holder may be gone: every prototype entry is stale from now on (the module comment).
         self.shapes.bump_proto_epoch();
         fbs.iter_mut().flatten().for_each(|f| f.collected());
@@ -753,6 +842,109 @@ impl Realm {
             fbs.iter_mut().flatten().for_each(|f| f.clear());
             self.pool.iter_mut().flat_map(|p| p.fbs.iter_mut().flatten()).for_each(|f| f.clear());
         }
+    }
+
+    /// The step of [`Realm::collect`] after the marking of a collection with `Heap::pinning` set: move the cells of the sparse blocks
+    /// (`Heap::evacuate`), rewrite each place outside the heap that names a moved cell (`Realm::fix_roots`), and fix the hash chains of
+    /// `Map` and `Set`. The inline caches stay: they hold shape ids, and a prototype entry dies at each collection (the module comment).
+    /// The global caches hold the address of a slot of the global object: they refill when that object or its slot record moved.
+    fn evacuate(&mut self, fbs: &mut [Option<Box<Feedback>>]) {
+        let t0 = std::time::Instant::now();
+        static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_EVAC_LOG").is_some());
+        let mut colls = Vec::new();
+        self.heap.pin_log = *LOG;
+        let (s, moving) = self.heap.evacuate(&self.shapes, self.evac_min.unwrap_or(0), &mut colls);
+        if let Some(mv) = moving {
+            self.fix_roots(fbs, &mv);
+            for p in colls {
+                // SAFETY: `Heap::evacuate` gives live `Map` and `Set` objects; a live cell starts with its header.
+                let h = unsafe { p.cast::<crate::cell::CellHeader>().read() };
+                let o = Realm::obj(Value::pointer(crate::value::Kind::Object, p)).expect("an object");
+                // SAFETY: the keys of a live table are live cells.
+                self.coll_rechain(o, (h.flags() & crate::object::F_KIND) >> crate::object::KIND_SHIFT, |c| unsafe { crate::heap::moved(c) });
+            }
+            // A global cache holds the address of a slot: of the inline slots of the global object, or of its slot record.
+            let g = self.state.global;
+            // SAFETY: a live cell starts with its header.
+            let n = self.shapes.of(unsafe { g.cell().cast::<crate::cell::CellHeader>().read() }).slots;
+            // SAFETY: the global object and its slot record are live cells; `moved` reads the header of their block.
+            let moved = |a: *mut Value| unsafe { crate::heap::moved(std::ptr::NonNull::new(a.cast::<u8>()).expect("a slot")) };
+            if unsafe { crate::heap::moved(g.cell()) } || (n > 0 && (moved(g.slot_addr(&self.shapes, 0)) || moved(g.slot_addr(&self.shapes, n - 1)))) {
+                self.shapes.watch(g.cell().as_ptr() as usize);
+                self.shapes.changed(g.cell().as_ptr() as usize);
+            }
+            self.heap.evac_done(mv);
+        }
+        self.last_evac = s;
+        if *LOG {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            eprintln!(
+                "evac: t={t} heap={:p} us={} live_kib={} sparse={}/{}KiB pinned={}/{}KiB moved={}/{}KiB cells={} moved_kib={} new={} fixed={}/{}KiB fixed_live_kib={}",
+                &self.heap,
+                t0.elapsed().as_micros(),
+                self.heap.marked_bytes() >> 10,
+                s.sparse,
+                s.sparse_bytes >> 10,
+                s.pinned,
+                s.pinned_bytes >> 10,
+                s.moved_blocks,
+                s.freed_bytes >> 10,
+                s.moved_cells,
+                s.moved_bytes >> 10,
+                s.new_blocks,
+                s.fixed,
+                s.fixed_bytes >> 10,
+                s.fixed_live >> 10
+            );
+            let mut agg: Vec<(u16, usize)> = Vec::new();
+            for &(m, b) in &self.heap.pin_masks {
+                match agg.iter_mut().find(|e| e.0 == m) {
+                    Some(e) => e.1 += b,
+                    None => agg.push((m, b)),
+                }
+            }
+            let masks: Vec<String> = agg.iter().map(|(m, b)| format!("{m:x}:{}", b >> 10)).collect();
+            eprintln!("evacsrc: heap={:p} moved={} src_kib={:?} masks={}", &self.heap, s.moved_blocks, s.pin_src.map(|b| b >> 10), masks.join(","));
+        }
+    }
+
+    /// Rewrite each place outside the heap that names a cell that the running evacuation moved: the roots of [`Realm::collect`] that
+    /// the marker does not pin (`heap::PIN_KEEP`), and the Rust fields of the realm that name the same cells. The scratch fields of a
+    /// call (`callee`, `nt`, `tail`, `tail_args`) and the stacks of idle machines are not roots: they may name dead cells, so they are
+    /// left alone, and no code reads them before it writes them.
+    fn fix_roots(&mut self, fbs: &mut [Option<Box<Feedback>>], m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.consts.fix(m);
+        self.state.fix(m);
+        [&mut self.k_constructor, &mut self.k_raw, &mut self.k_prototype, &mut self.k_prim, &mut self.k_length, &mut self.k_name, &mut self.k_message, &mut self.k_value_of, &mut self.k_to_string]
+            .into_iter()
+            .for_each(|s| s.fix(m));
+        self.unscopables.fix(m);
+        self.wk.fix(m);
+        self.tnames.fix(m);
+        self.fn_info.iter_mut().for_each(|f| f.0.fix(m));
+        self.registry.fix(m);
+        self.pr.fix(m);
+        self.md.fix(m);
+        self.es.fix(m);
+        self.api.fix(m);
+        if let Some(rx) = &mut self.rx {
+            rx.fix(m);
+        }
+        if let Some(c) = &mut self.coll {
+            c.fix(m);
+        }
+        if let Some(i) = &mut self.intl {
+            i.fix(m);
+        }
+        if let Some(r) = &mut self.realms {
+            r.fix(m);
+        }
+        if let Some(sm) = &mut self.shared_memory {
+            sm.fix(m);
+        }
+        fbs.iter_mut().flatten().for_each(|f| f.fix(m));
+        self.pool.iter_mut().flat_map(|p| p.fbs.iter_mut().flatten()).for_each(|f| f.fix(m));
     }
 
     // ---- values to cells ----
@@ -1628,6 +1820,8 @@ impl Realm {
 
     /// `recv.name` at a site, with the cache work of the module comment. The loop tried the hit already.
     pub fn get_field_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, recv: Value) -> R<Got> {
+        #[cfg(test)]
+        SLOW_GETS.with(|n| n.set(n.get() + 1));
         let Some(o) = Realm::obj(recv) else {
             // The `length` of a string is no property of the prototype chain.
             return if name == self.k_length { self.get_prop_g(recv, Key::Name(name)) } else { self.get_prim_field(fb, site, name, recv) };
@@ -2102,7 +2296,8 @@ impl Realm {
 
     // ---- function cells ----
 
-    /// A function cell for code `code` in context `ctx` (`undefined` for none).
+    /// A function cell for code `code` in context `ctx` (`undefined` for none). Inline: the loop makes each closure with it.
+    #[inline]
     pub fn new_function(&mut self, code: usize, ctx: Value) -> Value {
         let f = Obj::new(&mut self.heap, &self.shapes, self.state.s_func).expect("memory");
         f.set_slot(&self.shapes, 0, Value::int(code as i32));

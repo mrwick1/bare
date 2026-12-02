@@ -409,6 +409,8 @@ pub enum LoadError {
     /// A read failed, or the limit of time passed.
     Read(ErrorKind),
     TimedOut,
+    /// A `file:` page asked for a file that it may not read, or for a kind of load that it may not use (`browser_doc_file::subresource`).
+    File(String),
 }
 
 impl fmt::Display for LoadError {
@@ -426,6 +428,7 @@ impl fmt::Display for LoadError {
             LoadError::Truncated => write!(f, "the body is cut short"),
             LoadError::Read(k) => write!(f, "read failed: {k}"),
             LoadError::TimedOut => write!(f, "the time limit passed"),
+            LoadError::File(e) => write!(f, "file: {e}"),
         }
     }
 }
@@ -483,7 +486,8 @@ pub(crate) fn potentially_trustworthy(u: &Url) -> bool {
 /// origin to another origin, and nothing from https to http. A document URL longer than 4096 bytes gives its origin. `Url` keeps no
 /// fragment and no user info. The policy of the page (`Referrer-Policy`, `<meta name=referrer>`) is not read.
 pub(crate) fn referrer(doc: &Url, target: &Url) -> Option<String> {
-    if potentially_trustworthy(doc) && !potentially_trustworthy(target) {
+    // A document with no http(s) URL (`about:blank`) sends no `Referer`: its base is not a real URL.
+    if bare_url::is_synthetic_host(&doc.host) || potentially_trustworthy(doc) && !potentially_trustworthy(target) {
         return None;
     }
     let full = doc.to_string();
@@ -494,8 +498,8 @@ pub(crate) fn referrer(doc: &Url, target: &Url) -> Option<String> {
 }
 
 pub(crate) fn metadata_site(doc: &Url, target: &Url, previous: &'static str) -> &'static str {
-    if previous == "cross-site" {
-        return previous;
+    if previous == "cross-site" || bare_url::is_synthetic_host(&doc.host) {
+        return "cross-site";
     }
     if doc.same_origin(target) {
         return previous;
@@ -677,7 +681,7 @@ pub fn fetch(client: &mut http::Client, target: &Target, limits: &Limits, deadli
 }
 
 /// UTF-8 is the default for scripts and styles. A UTF-8 body with no BOM becomes the `String` without a copy.
-fn decode(bytes: Vec<u8>, charset: Option<&str>) -> String {
+pub(crate) fn decode(bytes: Vec<u8>, charset: Option<&str>) -> String {
     let utf8 = charset.is_none_or(|c| c.eq_ignore_ascii_case("utf-8") || c.eq_ignore_ascii_case("utf8"));
     if !utf8 {
         return encoding::decode(&bytes, Some(&format!("text/plain; charset={}", charset.unwrap_or(""))));

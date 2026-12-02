@@ -95,7 +95,8 @@ use bare_url::Url;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
+use std::sync::{Arc, LazyLock, atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed}};
+use std::time::{Duration, Instant};
 
 /// The index of a child page in its parent.
 pub(crate) type FrameId = u32;
@@ -131,14 +132,20 @@ pub(crate) struct Cfg {
     top_site: Option<String>,
     /// The messages of the ports that are split across the pages of this top page (`browser_port_hub.rs`).
     hub: Arc<PortHub>,
+    /// The last input or navigation of the top page, for the idle collection of its children (`Kids::input`): 0 for none, else the
+    /// milliseconds after `EPOCH` plus 1.
+    input: Arc<AtomicU64>,
 }
+
+/// The start of the clock of `Cfg::input`.
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 impl Cfg {
     fn fork(&self) -> Self {
         Self {
             env: self.env.clone(), client: self.client.fork(), page: self.page.clone(),
             fetch: self.fetch, browser: self.browser, total: self.total.clone(),
-            depth: self.depth, top_site: self.top_site.clone(), hub: self.hub.clone(),
+            depth: self.depth, top_site: self.top_site.clone(), hub: self.hub.clone(), input: self.input.clone(),
         }
     }
 
@@ -293,7 +300,7 @@ fn base_url<E: Eng>(d: &Dom<E>) -> String {
 fn start_load(cfg: &Cfg, url: String, from: String) -> Fetched {
     let lim = cfg.env.session.clone();
     let deadline = deadline_after(lim.max_time);
-    let grab = cfg.env.downloads.clone().map(|dl| Grab { dl, force: false, name: None, id: None, only: false });
+    let grab = cfg.env.downloads.clone().map(|dl| Grab { initiated: std::time::Instant::now(), dl, force: false, name: None, id: None, only: false });
     let mut c = cfg.client.fork();
     c.set_site(cfg.top_site.clone());
     c.spawn(move |c| load_document(c, &url, Some(&from), None, &lim, deadline, grab.as_ref(), false, None, true))
@@ -320,6 +327,19 @@ impl<E: Eng> Kids<E> {
 
     pub(crate) fn configured(&self) -> bool {
         self.cfg.borrow().is_some()
+    }
+
+    /// The last input or navigation of the top page of this page and its children (`Kids::note_input`).
+    pub(crate) fn input(&self) -> Option<Instant> {
+        let v = self.cfg.borrow().as_ref()?.input.load(Relaxed);
+        (v > 0).then(|| *EPOCH + Duration::from_millis(v - 1))
+    }
+
+    /// The top page took an input or navigated at `at`: the idle period of its children starts again too (`Browser::idle_due`).
+    pub(crate) fn note_input(&self, at: Instant) {
+        if let Some(c) = self.cfg.borrow().as_ref() {
+            c.input.store(at.saturating_duration_since(*EPOCH).as_millis() as u64 + 1, Relaxed);
+        }
     }
 
     fn cfg(&self) -> Option<Rc<Cfg>> {
@@ -472,7 +492,7 @@ impl<E: Eng> Kids<E> {
             return;
         }
         let env = self.env.borrow_mut().take().unwrap_or_default();
-        *self.cfg.borrow_mut() = Some(Rc::new(Cfg { env, client, page, fetch, browser: dom_lim, total: Arc::new(AtomicUsize::new(0)), depth: 0, top_site, hub: Arc::default() }));
+        *self.cfg.borrow_mut() = Some(Rc::new(Cfg { env, client, page, fetch, browser: dom_lim, total: Arc::new(AtomicUsize::new(0)), depth: 0, top_site, hub: Arc::default(), input: Arc::default() }));
     }
 
     pub(crate) fn set_env(&self, env: KidEnv) {
@@ -679,6 +699,8 @@ impl<E: Eng> Browser<E> {
         let box_size = if let Of::Frame(node) = of { self.dom.cached_box_size(node) } else { None };
         let (w, h) = box_size.unwrap_or((300.0, 150.0));
         b.set_viewport(w, h).map_err(|_| "the viewport is invalid".to_string())?;
+        let emu = self.dom.emu.borrow().clone();
+        b.set_emulation(emu.as_deref()).map_err(|_| "the emulation could not be set".to_string())?;
         if self.uses_virtual_clock() {
             b.use_virtual_clock();
         }
@@ -716,9 +738,32 @@ impl<E: Eng> Browser<E> {
     /// One turn for each child page, in slot order. The page calls it when it has no task of its own to run. `advance`: the virtual
     /// clock of the children moves to the clock of this page first. `wait`: a child that loads is waited for (this page has nothing else
     /// to do), else only when the page is not live.
+    /// The earliest idle collection that a child page in this thread waits for (`Browser::idle_due`).
+    pub(crate) fn kids_idle_due(&self) -> Option<std::time::Instant> {
+        self.dom.kids.kids.borrow().iter().flatten().filter_map(|c| match &c.state {
+            State::Run(b) => b.idle_due(),
+            _ => None,
+        }).min()
+    }
+
+    /// The idle collections of the child pages in this thread (`Browser::idle_collect`). A fault stays for the next turn of the child.
+    pub(crate) fn kids_idle_collect(&mut self) {
+        let n = self.dom.kids.kids.borrow().len();
+        for i in 0..n {
+            let Some(mut ch) = self.dom.kids.kids.borrow_mut().get_mut(i).and_then(|k| k.take()) else { continue };
+            if let State::Run(b) = &mut ch.state {
+                let _ = b.idle_collect();
+            }
+            if let Some(slot) = self.dom.kids.kids.borrow_mut().get_mut(i) {
+                *slot = Some(ch);
+            }
+        }
+    }
+
     pub(crate) fn kids_turn(&mut self, advance: bool, wait: bool) -> Turn {
         let mut t = Turn::default();
         let Some(cfg) = self.dom.kids.cfg() else { return t };
+        self.dom.popup.deliver(&self.dom, &mut self.it, &mut t);
         let block = wait || !self.live();
         // The service workers of this page first: its jobs, its inbox, and the workers that it starts (they get a slot).
         if self.dom.kids.sw_on.get() {

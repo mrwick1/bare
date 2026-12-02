@@ -361,9 +361,13 @@ fn to_precision(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     Ok(rt.string(&if neg { format!("-{t}") } else { t }))
 }
 
-/// `toLocaleString` for the locale `en-US`, with no `Intl`: at most 3 fraction digits and commas between groups of 3 integer digits.
-fn to_locale_string(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
+/// `toLocaleString`. With no arguments: the locale `en-US`, with no `Intl`: at most 3 fraction digits and commas between groups
+/// of 3 integer digits. With locales or options: `Intl.NumberFormat`.
+fn to_locale_string(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let x = this_num(rt, this, "toLocaleString")?;
+    if args.iter().take(2).any(|a| !a.is_undefined()) {
+        return crate::bi_intl::number_locale_string(rt, x, args);
+    }
     let t = if x.is_nan() {
         "NaN".to_string()
     } else if x.is_infinite() {

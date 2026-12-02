@@ -93,6 +93,22 @@ impl Rx {
         });
     }
 
+    /// Rewrite the cells that the state keeps to their copies after an evacuation (`Realm::evacuate`).
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.proto.fix(m);
+        self.ctor.fix(m);
+        self.species.fix(m);
+        self.exec.fix(m);
+        self.flags_getters.fix(m);
+        self.methods.fix(m);
+        self.keys.fix(m);
+        for c in &mut self.cache {
+            c.src.fix(m);
+            c.program.fix(m);
+        }
+    }
+
     fn cached(&self, src: Str, bits: u8) -> Option<usize> {
         let chars = src.chars().expect("flat pattern");
         let i = self.cache.iter().rposition(|c| {

@@ -219,10 +219,27 @@ impl Geo<'_> {
     /// The border box of `n` in window coordinates (what `getBoundingClientRect` gives), with the offsets of the page and of the
     /// containers around it taken off. A box in a fixed box does not move with the page. `None`: no box.
     pub fn client_rect(&self, s: &Scroll, n: NodeId) -> Option<Rect> {
-        let mut r = self.box_of(n)?;
+        let mut r = self.turned(n, self.box_of(n)?);
         let (dx, dy) = self.shift(s, n);
         (r.x, r.y) = (r.x + dx, r.y + dy);
         Some(r)
+    }
+
+    /// The box `r` of `n` or of a piece of its text as the transforms that turn or flip `n` and the boxes around it show it: the box of its four corners
+    /// (`getBoundingClientRect` of a turned box, as in Chrome). `r` itself on a page with no such transform.
+    pub fn turned(&self, n: NodeId, r: Rect) -> Rect {
+        if self.layout.turns.is_empty() {
+            return r;
+        }
+        let mut b = [r.x, r.y, r.x + r.w, r.y + r.h];
+        let mut cur = Some(n);
+        while let Some(a) = cur {
+            if let Some(t) = self.layout.turn_of(a) {
+                b = bare_css::transform::bounds(t.m, b);
+            }
+            cur = self.doc.parent(a);
+        }
+        Rect { x: b[0], y: b[1], w: b[2] - b[0], h: b[3] - b[1] }
     }
 
     /// How far a box or a piece of text of `n` moves from its place in the layout to its place in the window: the sticky offset, minus the
@@ -492,6 +509,44 @@ impl<E: Eng> Dom<E> {
             self.dispatch(it, Target::Node(target), ev)?;
         }
         Ok(())
+    }
+
+    /// Scroll to the fragment of the document URL (HTML "scroll to the fragment"): the element whose id is the fragment, then the
+    /// percent-decoded fragment, then the first `<a>` with that `name`, at the top of the view. `top` with no such element is the top
+    /// of the page. No fragment or no target does nothing.
+    pub(crate) fn scroll_to_fragment(&self, it: &mut E::Vm) -> R<E, ()> {
+        let Some(frag) = self.cur_rec().ok().and_then(|r| r.frag) else { return Ok(()) };
+        let decoded = String::from_utf8(crate::downloads::percent_decode(&frag)).unwrap_or_default();
+        let target = {
+            let doc = self.doc.borrow();
+            let root = doc.root();
+            let find = |hit: &dyn Fn(NodeId) -> bool| {
+                let (mut cur, mut depth) = (root, 0);
+                while let Some((n, d)) = crate::browser_dom::next_in(&doc, root, cur, depth) {
+                    (cur, depth) = (n, d);
+                    if hit(n) {
+                        return Some(n);
+                    }
+                }
+                None
+            };
+            let id = |want: &str| find(&|n| !want.is_empty() && doc.attr(n, bare_html::dom::Atom::ID) == Some(want));
+            id(&frag).or_else(|| id(&decoded)).or_else(|| {
+                find(&|n| !decoded.is_empty() && crate::browser_dom::is_named(&doc, n, &["a"]) && doc.attr(n, bare_html::dom::Atom::NAME) == Some(decoded.as_str()))
+            })
+        };
+        match target {
+            Some(n) => {
+                if self.with_geo(it, |g, s| g.box_of(n).is_some() && { g.reveal(s, n, Align::Nearest, Align::Start); true })? {
+                    return Ok(());
+                }
+                // An inline box that layout culled: its text rectangles, as `getBoundingClientRect` gives them. The page scrolls only.
+                let r = crate::browser_rects::element_bounding(self, it, n)?;
+                self.with_geo(it, |g, s| { s.y += r.y.round(); g.clamp(s); })
+            }
+            None if decoded.eq_ignore_ascii_case("top") => self.with_geo(it, |g, s| { (s.x, s.y) = (0.0, 0.0); g.clamp(s); }),
+            None => Ok(()),
+        }
     }
 
     fn root_element(&self) -> Option<NodeId> {

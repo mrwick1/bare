@@ -106,7 +106,7 @@ fn source_of(doc: &Document, img: NodeId) -> Option<String> {
 
 /// The bytes of a `data:` URL (base64 or percent-encoded).
 pub(crate) fn data_url(url: &str) -> Option<Vec<u8>> {
-    let (head, body) = url.strip_prefix("data:")?.split_once(',')?;
+    let (head, body) = url.get(..5).filter(|p| p.eq_ignore_ascii_case("data:")).and_then(|_| url.get(5..))?.split_once(',')?;
     if head.rsplit(';').next().is_some_and(|f| f.eq_ignore_ascii_case("base64")) {
         let mut out = Vec::with_capacity(body.len() / 4 * 3);
         let (mut acc, mut bits) = (0u32, 0u32);
@@ -149,6 +149,10 @@ pub(crate) fn data_url(url: &str) -> Option<Vec<u8>> {
 
 /// The body of `url`, with the cache of the client. At most `bare_image::MAX_BYTES`. `doc` is the document URL, for `Referer`.
 fn download(client: &mut Client, url: &str, doc: Option<&Url>) -> Option<Vec<u8>> {
+    // A `file:` document reads the file under the file root. No other document does.
+    if crate::browser_doc_file::is_file(url) {
+        return doc.is_some_and(|d| d.host == bare_url::FILE_HOST).then(|| crate::browser_doc_file::read(url, bare_image::MAX_BYTES).ok()).flatten().map(|(b, _)| b);
+    }
     let mut url = Url::parse(url).ok()?;
     for _ in 0..5 {
         let referer = doc.and_then(|d| crate::resources::referrer(d, &url));
@@ -376,9 +380,9 @@ impl Page {
             };
             let (shown, now) = (url.clone(), std::time::Instant::now());
             let doc = doc.clone();
-            let task = client.spawn(move |c| {
+            let task = client.spawn_at(Some(queued), move |c| {
                 bare_net::trace::wanted(queued);
-                load(c, &url, blob.as_deref(), &used, doc.as_deref().and_then(|d| Url::parse(d).ok()).as_ref())
+                load(c, &url, blob.as_deref(), &used, doc.as_deref().and_then(|d| crate::browser_doc_url::doc_url(d).ok()).as_ref())
             });
             if id == 0 {
                 self.images.jobs.push((nodes, task, shown, now));

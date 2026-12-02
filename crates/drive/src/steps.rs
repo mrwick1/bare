@@ -64,6 +64,13 @@ pub enum Check {
     Notification(NoteCheck),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventCheck {
+    Download(u64),
+    Tab { ready: bool, url: Text },
+    Request { url: Text, method: bare_net::http::Method, status: u16 },
+}
+
 /// `expect notification`: the filters of a live notification, or with `new` any event of the log that no agent read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NoteCheck {
@@ -97,15 +104,22 @@ pub enum Action {
     Check(Locator, bool),
     Hover(Locator),
     DblClick(Locator),
+    /// Press on the first element, move the pointer to the second, release.
+    Drag(Locator, Locator),
     /// Set the files of an `<input type=file>` from local paths.
     Upload(Locator, Vec<String>),
     /// A key at the focused element, or at the element of the locator (focused first).
     Press(Option<Locator>, String),
     Scroll(Option<Locator>, f64),
     Expect(Check),
+    ExpectEvent { check: EventCheck, since_test: bool },
     Shot(String),
     Timeout(u64),
     CookieSet { name: String, value: String, domain: Option<String>, path: Option<String> },
+    /// Mock requests of this session (`bare_net::routes`).
+    Route(bare_net::routes::Spec),
+    /// Remove one rule, or all of them (`None`).
+    Unroute(Option<u64>),
 }
 
 #[derive(Clone, Debug)]
@@ -235,7 +249,7 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
             return Ok(Action::Open(expand(url, vars)?, Some(expand(&file, vars)?)));
         }
     }
-    let w = if matches!(verb, "open" | "goto" | "press" | "shot" | "timeout" | "save-state") { Vec::new() } else { words(raw)? };
+    let w = if matches!(verb, "open" | "goto" | "press" | "shot" | "timeout" | "save-state" | "route") { Vec::new() } else { words(raw)? };
     let rest = &w[..];
     Ok(match verb {
         "open" => Action::Open(one()?, None),
@@ -273,6 +287,16 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
             },
             _ => return Err(format!("{verb} LOC")),
         },
+        "drag" => {
+            let (from, used) = locator(rest, vars)?;
+            match rest.get(used) {
+                Some(Word::Bare(t)) if t == "to" => match locator(&rest[used + 1..], vars) {
+                    Ok((to, n)) if used + 1 + n == rest.len() => Action::Drag(from, to),
+                    _ => return Err("drag LOC to LOC".into()),
+                },
+                _ => return Err("drag LOC to LOC".into()),
+            }
+        }
         "select" | "upload" => {
             let (loc, used) = locator(rest, vars)?;
             let vals = rest[used..].iter().map(|w| match w {
@@ -312,7 +336,10 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
                 _ => return Err("scroll LOC|page DY".into()),
             }
         }
-        "expect" | "wait" => Action::Expect(check(rest, vars)?),
+        "expect" | "wait" => match rest.first() {
+            Some(Word::Bare(k)) if matches!(k.as_str(), "download" | "tab" | "request") => event_check(rest, vars)?,
+            _ => Action::Expect(check(rest, vars)?),
+        },
         "cookie" => match rest {
             [Word::Bare(set), name, value, opts @ ..] if set == "set" => {
                 let (mut domain, mut path) = (None, None);
@@ -327,6 +354,13 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
             }
             _ => return Err("cookie set NAME VALUE [domain=D] [path=P]".into()),
         },
+        "route" => route(raw, vars)?,
+        "unroute" => match rest {
+            [] => Action::Unroute(None),
+            [Word::Bare(a)] if a == "all" => Action::Unroute(None),
+            [Word::Bare(n)] => Action::Unroute(Some(n.trim_start_matches('#').parse().map_err(|_| "unroute [ID | all]")?)),
+            _ => return Err("unroute [ID | all]".into()),
+        },
         "shot" => {
             let name = one()?;
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
@@ -337,6 +371,46 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
         "timeout" => Action::Timeout(one()?.parse().map_err(|_| "timeout MS")?),
         _ => return Err(format!("not a step: {verb}")),
     })
+}
+
+/// `route URL_GLOB fulfill|abort|delay [status=N] [header=Name:Value]... [body=TEXT | file=PATH] [type=MIME] [error=KIND] [ms=N] [method=M] [times=N]`.
+/// The URL is the first word (it can hold `=`), or a quoted text.
+fn route(raw: &str, vars: &HashMap<String, String>) -> Result<Action, String> {
+    const USAGE: &str = "route URL_GLOB fulfill [status=N] [header=Name:Value]... [body=TEXT | file=PATH] [type=MIME] [method=M] [times=N] | route URL_GLOB abort [error=failed|refused|timeout|reset|dns] | route URL_GLOB delay ms=N";
+    let mut it = raw.trim().chars().peekable();
+    let url = if it.peek() == Some(&'"') {
+        quoted(&mut it)?
+    } else {
+        let mut u = String::new();
+        while let Some(c) = it.next_if(|c| !c.is_whitespace()) {
+            u.push(c);
+        }
+        u
+    };
+    let tail: String = it.collect();
+    let w = words(&tail)?;
+    let Some((Word::Bare(action), opts)) = w.split_first() else { return Err(USAGE.into()) };
+    let mut p = bare_net::routes::Parts { url: expand(&url, vars)?, action: Some(action.clone()), ..Default::default() };
+    for o in opts {
+        let Word::Pair(k, false, v) = o else { return Err(USAGE.into()) };
+        let v = expand(v, vars)?;
+        match k.as_str() {
+            "status" => p.status = Some(v.parse().map_err(|_| format!("not a status: {v}"))?),
+            "header" => {
+                let (n, val) = v.split_once(':').ok_or("header=Name:Value")?;
+                p.headers.push((n.trim().to_string(), val.trim().to_string()));
+            }
+            "body" => p.body = Some(v),
+            "file" => p.body_file = Some(v),
+            "type" => p.content_type = Some(v),
+            "error" => p.error = Some(v),
+            "ms" => p.delay_ms = Some(v.parse().map_err(|_| format!("not a number: {v}"))?),
+            "method" => p.method = Some(v),
+            "times" => p.times = Some(v.parse().map_err(|_| format!("not a number: {v}"))?),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    p.spec().map(Action::Route)
 }
 
 fn text_of(op: bool, v: String) -> Text {
@@ -382,6 +456,38 @@ fn plain(w: &Word, vars: &HashMap<String, String>) -> Result<String, String> {
         Word::Bare(s) | Word::Quoted(s) => expand(s, vars),
         Word::Pair(k, ..) => Err(format!("quote a text that holds = or ~: {k}")),
     }
+}
+
+fn event_check(w: &[Word], vars: &HashMap<String, String>) -> Result<Action, String> {
+    let (w, since_test) = match w.split_last() {
+        Some((Word::Pair(k, false, v), rest)) if k == "since" && v == "test" => (rest, true),
+        _ => (w, false),
+    };
+    let check = match w {
+        [Word::Bare(kind), Word::Pair(b, false, bytes)] if kind == "download" && b == "bytes" => {
+            EventCheck::Download(expand(bytes, vars)?.parse().map_err(|_| "expect download bytes=N")?)
+        }
+        [Word::Bare(kind), Word::Bare(state), Word::Pair(u, op, url)]
+            if kind == "tab" && matches!(state.as_str(), "requested" | "ready") && u == "url" =>
+        {
+            EventCheck::Tab { ready: state == "ready", url: text_of(*op, expand(url, vars)?) }
+        }
+        [Word::Bare(kind), Word::Pair(u, op, url), Word::Pair(m, false, method), Word::Pair(s, false, status)]
+            if kind == "request" && u == "url" && m == "method" && s == "status" =>
+        {
+            use bare_net::http::Method::*;
+            let method = match expand(method, vars)?.as_str() {
+                "GET" => Get, "POST" => Post, "PUT" => Put, "PATCH" => Patch,
+                "DELETE" => Delete, "HEAD" => Head, "OPTIONS" => Options,
+                _ => return Err("expect request: unknown HTTP method".into()),
+            };
+            let status = expand(status, vars)?.parse().ok().filter(|n| (100..=599).contains(n))
+                .ok_or("expect request: status must be 100–599")?;
+            EventCheck::Request { url: text_of(*op, expand(url, vars)?), method, status }
+        }
+        _ => return Err("expect download bytes=N | expect tab requested|ready url=URL | expect request url=URL method=METHOD status=N [since=test]".into()),
+    };
+    Ok(Action::ExpectEvent { check, since_test })
 }
 
 fn check(w: &[Word], vars: &HashMap<String, String>) -> Result<Check, String> {
@@ -461,6 +567,8 @@ mod tests {
         assert_eq!(p("uncheck ref=e3"), Ok(Action::Check(Locator::Ref(3), false)));
         assert_eq!(p("hover text=\"Menu\""), Ok(Action::Hover(Locator::Text(Text::Is("Menu".into())))));
         assert_eq!(p("dblclick ref=e1"), Ok(Action::DblClick(Locator::Ref(1))));
+        assert_eq!(p("drag ref=e1 to css=\"#z\""), Ok(Action::Drag(Locator::Ref(1), Locator::Css("#z".into()))));
+        assert!(p("drag ref=e1").is_err());
         assert_eq!(p("upload css=\"input\" \"/a b/c.txt\" \"d.txt\""), Ok(Action::Upload(Locator::Css("input".into()), vec!["/a b/c.txt".into(), "d.txt".into()])));
         assert!(p("select ref=e1").is_err() && p("upload ref=e1 bare").is_err() && p("check ref=e1 \"x\"").is_err());
         assert_eq!(p("expect css=\"li\" count 3"), Ok(Action::Expect(Check::El(Locator::Css("li".into()), State::Count(3)))));

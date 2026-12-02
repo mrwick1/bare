@@ -32,7 +32,7 @@
 //!
 //! Supported (tested)
 //! - Names: every longhand of `bare_css::values::Property::ALL` and every shorthand of `SHORTHANDS`, in camelCase and dashed form (and
-//!   `cssFloat`), plus custom properties through `getPropertyValue`. Anything else is not on the prototype and `getPropertyValue` gives `""`.
+//!   `cssFloat`), plus custom properties through `getPropertyValue`. `stroke-dasharray` and `stroke-dashoffset` are read as the SVG painter reads them (`computed_dash`). Anything else is not on the prototype and `getPropertyValue` gives `""`.
 //! - Values are the engine's computed values as text: keywords, `<n>px`, `<n>%`, numbers, `rgb()`/`rgba()`. `getPropertyValue` of a
 //!   shorthand is built from its longhands with the serializer of `browser_style_block.rs`.
 //! - `length` and `item(i)`: the supported longhands in lexicographic order, followed by custom properties. A computed object of an element that is not
@@ -347,6 +347,7 @@ impl Snap {
                 bare_css::grid::Grid::Motion(m) => bare_css::motion::text(p, m),
                 _ => return Err(NO_TEXT),
             },
+            Cv::Keyword(Keyword::Center) if p == Property::TransformOrigin => "50% 50%".to_string(),
             Cv::Keyword(k) => k.name().to_string(),
             // A number `line-height` is times the font size of the element, in pixels.
             Cv::Number(n) if p == Property::LineHeight => format!("{}px", num(n * self.style.px(Property::FontSize))),
@@ -959,6 +960,9 @@ impl<E: Eng> Dom<E> {
         if key == "transform" || key == "-webkit-transform" {
             return self.computed_transform(it, el, kind);
         }
+        if key == "stroke-dasharray" || key == "stroke-dashoffset" {
+            return self.computed_dash(it, el, &key);
+        }
         let long = Property::from_name(&key);
         if !is_custom && long.is_none() && !SHORTHANDS.contains(&key.as_str()) {
             return Ok(String::new());
@@ -1062,6 +1066,35 @@ impl<E: Eng> Dom<E> {
             Some(t) if !t.is_empty() => Ok(t),
             _ => Err(Self::gate(NO_SHORT)),
         }
+    }
+
+    /// `stroke-dasharray` and `stroke-dashoffset` as the SVG painter reads them (`bare_paint::svg`, `Stroke::of`): the `style` attribute or
+    /// the attribute of `el`, or of the nearest element above it that has one. Sheet rules are not read (the painter does not read them).
+    /// Lengths are numbers or `px`, written as Chrome writes them (`4px, 2px`). A value the painter refuses reads as the initial value.
+    fn computed_dash(&self, it: &mut E::Vm, el: NodeId, key: &str) -> R<E, String> {
+        if !self.connected(it, el)? {
+            return Ok(String::new());
+        }
+        let doc = self.doc.borrow();
+        let (style, attr) = (doc.find_atom("style"), doc.find_atom(key));
+        let (mut n, mut steps, mut found) = (Some(el), 0u64, None);
+        while let Some(e) = n {
+            steps += 1;
+            let decls = style.and_then(|a| doc.attr(e, a)).map(|t| t.split(';').filter_map(|d| d.split_once(':')));
+            let inline = decls.and_then(|d| d.filter(|(n, _)| n.trim().eq_ignore_ascii_case(key)).last()).map(|(_, v)| v.trim().trim_end_matches("!important").trim_end());
+            found = inline.or_else(|| attr.and_then(|a| doc.attr(e, a)));
+            if found.is_some() {
+                break;
+            }
+            n = doc.parent(e);
+        }
+        it.charge_o(steps / 8 + 1)?;
+        let px = |t: &str| t.strip_suffix("px").unwrap_or(t).trim_end().parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| format!("{}px", num(n)));
+        if key == "stroke-dashoffset" {
+            return Ok(found.and_then(|v| px(v.trim())).unwrap_or_else(|| "0px".into()));
+        }
+        let list = found.and_then(|v| v.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| px(t).filter(|p| !p.starts_with('-'))).collect::<Option<Vec<_>>>());
+        Ok(list.filter(|l| !l.is_empty()).map_or_else(|| "none".into(), |l| l.join(", ")))
     }
 
     /// `transform`: `none`, or the 2D matrix of the list (`bare_css::transform`). A percent is of the border box, so a list with one runs the layout.

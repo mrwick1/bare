@@ -206,6 +206,29 @@ pub(crate) struct Lazy {
     pub(crate) typed_base: Option<Obj>,
 }
 
+impl Lazy {
+    /// Rewrite each cell that the tables keep to its copy after an evacuation (`Realm::evacuate`).
+    pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
+        use crate::heap::Fix;
+        self.tabs.iter_mut().for_each(|t| t.obj.fix(m));
+        self.syms.iter_mut().for_each(|s| s.0.fix(m));
+        for s in &mut self.shared {
+            s.0.fix(m);
+            s.2.fix(m);
+        }
+        if let Some((o, s, v)) = &mut self.array_iter_next {
+            o.fix(m);
+            s.fix(m);
+            v.fix(m);
+        }
+        self.typed_base.fix(m);
+        self.buffer_keys.fix(m);
+        if let Some(si) = &mut self.str_iter {
+            si.proto.fix(m);
+        }
+    }
+}
+
 impl Default for Lazy {
     fn default() -> Self {
         Lazy { tabs: Vec::new(), done: Vec::new(), bits: Vec::new(), shared: Vec::new(), str_iter: None, array_iter_spot: None, array_iter_next: None, syms: Vec::new(), buffer_keys: None, typed_base: None }

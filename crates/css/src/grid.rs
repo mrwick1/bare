@@ -130,6 +130,8 @@ pub enum Grid {
     Motion(crate::motion::Motion),
     /// `transform` that is not a plain move (`transform.rs`). Shares this table for the same reason.
     Transform(Vec<crate::transform::Func>),
+    /// `transform-origin`: a `Func::Translate` of the x and the y (a length or a percent of the border box). `center` is a keyword, not this.
+    Origin(crate::transform::Func),
 }
 
 impl Grid {
@@ -161,6 +163,7 @@ impl Grid {
                     }
                 }
             }
+            Grid::Origin(crate::transform::Func::Translate(x, y)) => (*x, *y) = (f(*x), f(*y)),
             _ => {}
         }
     }

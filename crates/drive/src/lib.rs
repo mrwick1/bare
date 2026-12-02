@@ -3,6 +3,7 @@
 //! (`locate.rs`), waits for conditions with a time limit, and gives a JSON result with the console, the network requests and captures,
 //! with the secrets hidden (`run.rs`). The binary is `bare-drive`.
 
+mod bundle;
 pub mod diag;
 pub mod locate;
 pub mod run;
@@ -11,9 +12,18 @@ pub mod state;
 pub mod steps;
 pub mod suite;
 pub use bare::browser_navigation::Permission;
-pub use bare::{DownloadState, Downloads};
+pub use bare::{DownloadState, Downloads, Emulation, Geo};
+pub use bare::browser_doc_file::set_root as set_file_root;
 pub use bare::profile;
 #[cfg(test)]
 mod state_permissions_tests;
 #[cfg(test)]
 mod steps_notification_tests;
+#[cfg(test)]
+mod diag_body_tests;
+#[cfg(test)]
+mod steps_route_tests;
+#[cfg(test)]
+mod diag_facts_tests;
+#[cfg(test)]
+mod diag_peek_tests;

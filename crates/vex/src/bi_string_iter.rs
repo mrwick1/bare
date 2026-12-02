@@ -12,7 +12,7 @@ use crate::value::Value;
 
 /// The prototype of the string iterators and their shape, made at the first call of the method.
 pub(crate) struct StrIter {
-    proto: Obj,
+    pub(crate) proto: Obj,
     shape: ShapeId,
 }
 

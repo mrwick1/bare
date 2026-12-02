@@ -37,6 +37,8 @@ pub(crate) enum Side {
     Parent,
     /// The top page.
     Top,
+    /// The document that opened this popup.
+    Opener,
 }
 
 /// What a trap knows about its target.
@@ -77,6 +79,12 @@ fn key_text<E: Eng>(s: &Sc<'_, E>, v: Local<'_>) -> String {
     text::<E>(s, v).unwrap_or_default()
 }
 
+fn readable<E: Eng>(d: &Dom<E>, s: &mut Sc<'_, E>, target: Local<'_>, name: &str) -> bool {
+    API.contains(&name)
+        && (matches!(name, "postMessage" | "closed") || !d.popup.attached()
+            || !obj_id::<E>(s, target).and_then(|t| d.kids.win_of(t)).is_some_and(|w| w.side == Side::Opener))
+}
+
 fn trap_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let (target, k) = (arg_s::<E>(s, a, 0), arg_s::<E>(s, a, 1));
     // A symbol key (`Symbol.toPrimitive`, `Symbol.toStringTag`) and `then` read as `undefined`, as in a browser.
@@ -84,7 +92,7 @@ fn trap_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>
     if name == "then" {
         return Ok(s.undefined());
     }
-    if !API.contains(&name.as_str()) {
+    if !readable(d, s, target, &name) {
         return Err(blocked(d, s, "read", &name));
     }
     s.get(target, k)
@@ -95,7 +103,7 @@ fn trap_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>
     let name = key_text::<E>(s, k);
     let win = obj_id::<E>(s, target).and_then(|t| d.kids.win_of(t));
     match (name.as_str(), win) {
-        ("location", Some(w)) if !w.location => {
+        ("location", Some(w)) if !w.location && w.side != Side::Opener => {
             let url = d.string_arg_s(s, v)?;
             if let Side::Child(id) = w.side {
                 d.kids.navigate(d, id, &url);
@@ -107,9 +115,9 @@ fn trap_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>
 }
 
 fn trap_has<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
-    let k = arg_s::<E>(s, a, 1);
+    let (target, k) = (arg_s::<E>(s, a, 0), arg_s::<E>(s, a, 1));
     match text::<E>(s, k) {
-        Some(name) if !API.contains(&name.as_str()) => Err(blocked(d, s, "read", &name)),
+        Some(name) if !readable(d, s, target, &name) => Err(blocked(d, s, "read", &name)),
         Some(_) => Ok(s.boolean(true)),
         None => Ok(s.boolean(false)),
     }
@@ -131,6 +139,7 @@ fn win_closed<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Arg
     let Some(t) = obj_id::<E>(s, this) else { return Ok(s.boolean(true)) };
     let closed = match d.kids.win_of(t).map(|w| w.side) {
         Some(Side::Child(id)) => !d.kids.alive(id),
+        Some(Side::Opener) => !d.popup.connected(),
         _ => false,
     };
     Ok(s.boolean(closed))
@@ -155,10 +164,22 @@ fn post<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, to: Side, a: Args<'s>) -> Res
     if matches!(to, Side::Child(id) if !d.kids.alive(id)) {
         return Ok(());
     }
+    let msg = arg_s::<E>(s, a, 0);
+    if to == Side::Opener {
+        if !list.is_empty() {
+            return Err(d.dom_err_s(s, "DataCloneError", "Popup callbacks do not transfer objects."));
+        }
+        if d.popup.connected() {
+            let cloned = crate::browser_navigation_state::clone_state_with(d, s, msg, &[])?;
+            if !d.popup.send(Out { to, target_origin, origin, cloned }) {
+                return Err(d.lim_s(s, "messages"));
+            }
+        }
+        return Ok(());
+    }
     if d.kids.outbox_len() >= d.max_messages() {
         return Err(d.lim_s(s, "messages"));
     }
-    let msg = arg_s::<E>(s, a, 0);
     let mut cloned = crate::browser_navigation_state::clone_state_with(d, s, msg, &list)?;
     d.export_ports(s, &mut cloned)?;
     d.kids.send(Out { to, target_origin, origin, cloned });
@@ -226,6 +247,14 @@ pub(crate) fn make<E: Eng>(d: &Dom<E>, it: &mut E::Vm, side: Side, top: Option<E
     let made = it.call_o(E::obj_raw(c.ctor), E::undef(), &[E::obj_raw(target), E::obj_raw(c.handler)])?;
     let kp = d.key(it, "proxy")?;
     let Val::Object(proxy) = E::kind(it.get_value(made, kp)?) else { return Err(it.type_error_o("Proxy failed")) };
+    if side == Side::Opener {
+        let k = d.key(it, "postMessage")?;
+        it.define_data(target, k, E::obj_raw(c.no_op[0]), false, true, false)?;
+        let k = d.key(it, "closed")?;
+        d.define_accessor(it, target, k, c.closed, None)?;
+        d.kids.add_win(it, target, Win { side, proxy, location: false });
+        return Ok(proxy);
+    }
     let me = E::obj_raw(proxy);
     for (name, v) in [("window", me), ("self", me), ("frames", me), ("length", E::num(0.0)), ("top", top.unwrap_or(me)), ("parent", parent.unwrap_or(me)), ("opener", E::null())] {
         let k = d.key(it, name)?;
