@@ -456,6 +456,14 @@ impl<E: Eng> Kids<E> {
         }
     }
 
+    /// The iframe element of the child page `id`.
+    pub(crate) fn node_of(&self, id: FrameId) -> Option<NodeId> {
+        match self.slots.borrow().get(id as usize)?.as_ref()?.of {
+            Of::Frame(n) => Some(n),
+            _ => None,
+        }
+    }
+
     /// The child page of the iframe element `n`.
     pub(crate) fn id_of(&self, n: NodeId) -> Option<FrameId> {
         self.slots.borrow().iter().position(|s| s.as_ref().is_some_and(|s| s.of == Of::Frame(n))).map(|i| i as FrameId)

@@ -82,6 +82,7 @@ const FORM: &str = "<!doctype html><title>pay</title><body><label for=n>Card nam
     <button id=b onclick=\"document.getElementById('out').textContent='paid:'+document.getElementById('n').value\">Pay</button>\
     <a href=/next>Next</a><p id=out>idle</p></body>";
 
+/// An iframe takes its size from its style: the layout gives one that has only `width` and `height` attributes no box.
 /// Two origins: `a` serves the parent pages and a copy of the form; `b` serves the form for the cross-origin frame.
 fn origins() -> (String, String) {
     let b = serve(|p| match p {
@@ -91,16 +92,16 @@ fn origins() -> (String, String) {
     });
     let other = b.clone();
     let a = serve(move |p| match p {
-        "/same" => Some("<!doctype html><title>top</title><body><h1>Shop</h1><button>Top button</button><iframe src=/form title=Pay width=400 height=300></iframe></body>".into()),
-        "/cross" => Some(format!("<!doctype html><title>top</title><body><h1>Shop</h1><button>Top button</button><iframe src={other}/form title=Pay width=400 height=300></iframe></body>")),
-        "/nested" => Some("<!doctype html><title>top</title><body><h1>Shop</h1><iframe src=/mid title=Mid width=500 height=400></iframe></body>".into()),
+        "/same" => Some("<!doctype html><title>top</title><body><h1>Shop</h1><button>Top button</button><iframe src=/form title=Pay style=\"width:400px;height:300px\"></iframe></body>".into()),
+        "/cross" => Some(format!("<!doctype html><title>top</title><body><h1>Shop</h1><button>Top button</button><iframe src={other}/form title=Pay style=\"width:400px;height:300px\"></iframe></body>")),
+        "/nested" => Some("<!doctype html><title>top</title><body><h1>Shop</h1><iframe src=/mid title=Mid style=\"width:500px;height:400px\"></iframe></body>".into()),
         // The inner frame is made by a script: a child page whose markup holds an iframe does not load (see the PR, "noticed").
-        "/mid" => Some("<!doctype html><title>mid</title><body><p>Middle</p><button>Mid button</button><script>var f=document.createElement('iframe');f.src='/form';f.setAttribute('title','Inner');f.width=400;f.height=300;document.body.appendChild(f)</script></body>".into()),
+        "/mid" => Some("<!doctype html><title>mid</title><body><p>Middle</p><button>Mid button</button><script>var f=document.createElement('iframe');f.src='/form';f.setAttribute('title','Inner');f.style.cssText='width:400px;height:300px';document.body.appendChild(f)</script></body>".into()),
         // The parent covers the frame with a fixed overlay, or puts it below the fold.
-        "/covered" => Some("<!doctype html><title>top</title><body><h1>Shop</h1><iframe src=/form title=Pay width=400 height=300></iframe><div id=veil style=\"position:fixed;left:0;top:0;width:100%;height:100%\"></div></body>".into()),
-        "/fold" => Some("<!doctype html><title>top</title><body><div style=\"height:3000px\">Long</div><iframe src=/form title=Pay width=400 height=300></iframe></body>".into()),
-        "/nested_covered" => Some("<!doctype html><title>top</title><body><iframe src=/mid title=Mid width=500 height=400></iframe><div id=veil style=\"position:fixed;left:0;top:0;width:100%;height:100%\"></div></body>".into()),
-        "/broken" => Some("<!doctype html><title>top</title><body><iframe src=/missing title=Gone width=300 height=100></iframe></body>".into()),
+        "/covered" => Some("<!doctype html><title>top</title><body><h1>Shop</h1><iframe src=/form title=Pay style=\"width:400px;height:300px\"></iframe><div id=veil style=\"position:fixed;left:0;top:0;width:100%;height:100%\"></div></body>".into()),
+        "/fold" => Some("<!doctype html><title>top</title><body><div style=\"height:3000px\">Long</div><iframe src=/form title=Pay style=\"width:400px;height:300px\"></iframe></body>".into()),
+        "/nested_covered" => Some("<!doctype html><title>top</title><body><iframe src=/mid title=Mid style=\"width:500px;height:400px\"></iframe><div id=veil style=\"position:fixed;left:0;top:0;width:100%;height:100%\"></div></body>".into()),
+        "/broken" => Some("<!doctype html><title>top</title><body><iframe src=/missing title=Gone style=\"width:300px;height:100px\"></iframe></body>".into()),
         "/form" => Some(FORM.into()),
         "/next" => Some("<!doctype html><title>n</title><body><p>Moved on</p></body>".into()),
         _ => None,

@@ -1532,8 +1532,50 @@ fn in_frames(p: &mut Page, m: &mut Memo, path: &[u32], f: impl FnOnce(&mut Page,
     r.unwrap_or_else(|e| Try::Again(fail("frame", e)))
 }
 
+/// The point of the target of a pointer action in the page of its frame (`path`), moved up through each iframe to the page `p`. At each
+/// level the iframe, and not a cover, must be the topmost element at the point, and the iframe scrolls into view first. The first
+/// refusal is the error that a covered or hidden target of the top page gets. Done: the point is open. The page of the frame is not acted on.
+fn reach(p: &mut Page, m: &mut Memo, path: &[u32], a: &Action, pt: &mut (f64, f64)) -> Try {
+    let Some((&id, rest)) = path.split_first() else {
+        let (Action::Click(loc) | Action::DblClick(loc) | Action::Hover(loc) | Action::Check(loc, _) | Action::Type(loc, _)) = a else { return Try::Done(None) };
+        let h = match one_or_replaced(p, m, loc) {
+            Ok(h) => h,
+            Err(t) => return t,
+        };
+        return match p.actionable(h) {
+            Ok(at) => {
+                *pt = at;
+                Try::Done(None)
+            }
+            Err(r) => refused(p, h, r),
+        };
+    };
+    let t = in_frames(p, m, &[id], |cp, m| reach(cp, m, rest, a, pt));
+    if !matches!(t, Try::Done(_)) {
+        return t;
+    }
+    let Some(h) = p.frame_handle(id) else { return Try::Again(fail("frame", "the frame left the page")) };
+    match p.through_frame(h, *pt) {
+        Ok(at) => {
+            *pt = at;
+            Try::Done(None)
+        }
+        Err(r) => refused(p, h, r),
+    }
+}
+
 fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &Redactor) -> Try {
     if let Some((path, inner)) = frame_action(p, m, a) {
+        // A user's pointer reaches the target through the parent: a cover in the parent, or a frame that is clipped, stops it. A `type`
+        // that goes on with its keys has already clicked.
+        let pointer = match &inner {
+            Action::Type(..) => m.keys.is_none(),
+            Action::Click(_) | Action::DblClick(_) | Action::Hover(_) | Action::Check(..) => true,
+            _ => false,
+        };
+        if pointer && let t @ (Try::Again(_) | Try::Stop(_)) = reach(p, m, &path, &inner, &mut (0.0, 0.0)) {
+            return t;
+        }
         return in_frames(p, m, &path, |cp, m| attempt(cp, m, &inner, out, red));
     }
     let r = (|| -> Result<Option<String>, Try> {

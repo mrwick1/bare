@@ -20,6 +20,12 @@ impl Page {
         Some((id, state, if at.is_empty() { format!("f{}", id + 1) } else { format!("{at}>f{}", id + 1) }))
     }
 
+    /// The iframe element of the child page `id`, as a handle of this document. `None`: no such frame.
+    pub fn frame_handle(&mut self, id: u32) -> Option<crate::control::Handle> {
+        let node = self.source.browser()?.dom.kids.node_of(id)?;
+        Some(crate::control::Handle { doc: self.doc_id(), node })
+    }
+
     /// The frame path of this page: `""` for the top page.
     pub fn frame_path(&self) -> &str {
         &self.kid.1
