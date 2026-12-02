@@ -1,6 +1,6 @@
 # Network control for agents: response bodies and mocked requests
 
-Status: proposed, 2026-12-02. The owner reviews it before any code (CLAUDE.md, "How to improve a part", step 4).
+Status: owner approved 2026-12-02, recommendations taken (glob only first; capture off by default; ring 8 MiB and body 1 MiB; MCP tool and step lines in the first build). Build: PR 1 (bodies) in progress, PR 2 (routes) next.
 
 ## Problem
 
@@ -50,7 +50,7 @@ Where a client is made for a session. `Session::fork` (`browser_session.rs:716`)
 
 `network` keeps its current output and gains:
 
-- A record id: each line ends with ` #N` (a number, from a process counter). It is new text at the end of the line, so a reader of the first words is not affected. Tests that compare whole lines change (hypothesis: a few in `drive`; to find at build time).
+- A record id: each line ends with ` #N` (a number, from a process counter). It is new text at the end of the line, so a reader of the first words is not affected. No test compares a whole line (checked at build time: the only reader of the lines is the `network` tool of `bare-mcp`).
 - `capture=on|off` with `max_bytes` (default 1 MiB for each body) and `url_contains`. While on, the session keeps bodies of requests that match. `capture=off` drops them. The reply says how many bytes are held.
 - `body=N` (a record id), `part=response|request` (default `response`), `max_bytes` (default 64 KiB, at most 1 MiB), `offset`. The output is one head line (`#N GET URL status content-type bytes complete|cut|dropped`), then:
   - text types (`text/*`, `application/json`, `application/xml`, `+json`, `+xml`, `application/javascript`, `application/x-www-form-urlencoded`, and any body that is valid UTF-8 with no NUL in its first 4 KiB): the text, cut at `max_bytes` with a line that says how many bytes follow;
