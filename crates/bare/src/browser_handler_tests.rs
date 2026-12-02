@@ -230,6 +230,8 @@ fn a_handler_set_by_one_script_is_replaced_by_another_and_keeps_its_slot() {
 fn a_handler_lives_while_its_owner_lives_and_slots_are_reused() {
     big(|| {
         let mut b = browser();
+        // Start from a clean heap: a collection in the middle of the loop frees some of the 300 owners early.
+        b.collect(&[]).unwrap();
         js(&mut b, "var keep; for (var n = 0; n < 300; n++) { var e = document.createElement('input'); e.oninput = function () {}; e.onchange = function () {}; keep = e; } e = null;");
         assert!(b.stats().listeners >= 600);
         b.collect(&[]).unwrap();
