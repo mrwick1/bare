@@ -43,7 +43,9 @@ fn a_simple_cross_origin_get_sends_origin_and_reads_when_it_is_allowed() {
         let recs = other.recs();
         assert_eq!(recs.len(), 1, "a simple request has no preflight");
         assert_eq!(origin_of(&recs[0]), format!("http://127.0.0.1:{}", page.port));
-        assert!(recs[0].header("cookie").is_empty() && recs[0].header("referer").is_empty());
+        assert!(recs[0].header("cookie").is_empty());
+        // The default referrer policy sends only the origin to another origin.
+        assert_eq!(recs[0].header("referer"), vec![format!("http://127.0.0.1:{}/", page.port)]);
         assert!(console(&mut b).is_empty());
         // `*` is enough without credentials.
         let (_, other, mut b) = two(|_| reply(200, &[("Access-Control-Allow-Origin", "*")], b"star"));
