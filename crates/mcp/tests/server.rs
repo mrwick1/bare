@@ -602,7 +602,7 @@ fn a_snapshot_of_5000_elements_takes_under_30_ms() {
     let mut best = u128::MAX;
     for _ in 0..5 {
         let t = std::time::Instant::now();
-        let (r, error) = s.tool("snapshot", json!({"max_chars": 2000000}));
+        let (r, error) = s.tool("snapshot", json!({"max_chars": 2000000, "full": true}));
         best = best.min(t.elapsed().as_millis());
         assert!(!error && r.as_str().unwrap().contains("clickable \"pick 829\""), "{r}");
     }
