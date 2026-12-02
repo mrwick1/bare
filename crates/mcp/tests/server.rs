@@ -361,6 +361,7 @@ fn an_agent_logs_in_with_snapshot_refs_and_no_step_lines() {
     args["url"] = json!(format!("{}/", args["vars"]["BASE"].as_str().unwrap()));
     args["timeout_ms"] = json!(30000);
     args["snapshot"] = json!(true);
+    args["on_nav"] = json!("outline");
     let (snap, error) = s.tool("open", args);
     let snap = snap.as_str().unwrap().to_string();
     assert!(!error && snap.starts_with("ok"), "{snap}");

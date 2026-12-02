@@ -4,7 +4,7 @@ Design: `../snapshot-since.md`. Earlier parts: `2026-12-02-snapshot-since.md`, `
 
 ## What changed
 
-- `act` that lands on a new document (reset `document_changed`) returns a card, not the outline. `open` with `snapshot: true` returns a card too. New argument `on_nav: "card" | "outline"` on both, default `card`. `snapshot` never gives a card.
+- `act` that lands on a new document (reset `document_changed`) returns a card, not the outline (not with `diff: false`, which asks for the outline). `open` with `snapshot: true` returns a card too. New argument `on_nav: "card" | "outline"` on both, default `card`. `snapshot` never gives a card.
 - The card (`nav_card` in `crates/drive/src/snap.rs`): url, title, doc line, readiness, landmarks, the first 4 named headings, counts of links and buttons, forms and dialogs with their fields (refs), and the hint `snapshot for the full outline`.
 - The card is the baseline of the next diff. `act` after it gives a diff, `snapshot since=...` gives `no change`, and a full `snapshot` has no `*` marks.
 - An `act` with no earlier snapshot in the session (reset `no_baseline`) keeps the outline.
