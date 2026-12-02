@@ -20,6 +20,7 @@ mod devices;
 mod emulation;
 mod metrics;
 mod recovery;
+mod scratch;
 
 use bare_drive::{DownloadState, Downloads};
 use recovery::Failure;
@@ -159,6 +160,7 @@ fn main() {
         _ => return eprintln!("usage: bare-mcp [--stats [FILE]] [--file-root DIR]"),
     }
     bare_net::parallel::limit_malloc_arenas(false);
+    scratch::remove_stale();
     // This thread only reads requests and routes them (`Shared::handle_line`), so `ping`, `tools/list` and `notifications/cancelled` are
     // answered while pages work. A thread writes the replies, one whole line at a time. Each live session has a thread of its own that runs
     // its calls in order and its page between calls (#471): timers, replies and the requests that they start, as in a browser tab. A page
@@ -209,6 +211,7 @@ fn main() {
         shared.handle_line(&line);
     }
     shared.shutdown();
+    scratch::remove_own();
 }
 
 impl Shared {
@@ -497,6 +500,9 @@ fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<Sync
         }
         server.run_job(job, Some(&busy));
         server.publish(&name, &url);
+        if server.live.is_empty() {
+            scratch::trim();
+        }
     }
 }
 
@@ -1694,7 +1700,9 @@ impl Server {
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
             Ok((r, false)) | Err(r) => {
-                self.live.remove(name);
+                if let Some(l) = self.live.remove(name) {
+                    let _ = l.opt.out.map(std::fs::remove_dir);
+                }
                 Err(r)
             }
         };
