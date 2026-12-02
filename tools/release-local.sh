@@ -3,7 +3,7 @@
 #
 #   tools/release-local.sh v0.1.18            # build, run the offstage gate, publish
 #   tools/release-local.sh --dry-run v0.1.18  # build and run the gate, do not publish
-#   tools/release-local.sh --offstage DIR TAG # use this offstage checkout for the gate (default: origin/beta)
+#   tools/release-local.sh --offstage DIR TAG # use this offstage checkout for the gate (default: origin/main)
 #
 # HEAD must be the tag's commit and the tree must be clean. Assets go to dist/:
 #   bare-mcp and bare-drive for linux-amd64, linux-arm64 and windows-amd64 (.exe), and SHA256SUMS.
@@ -78,9 +78,9 @@ cleanup() {
 trap cleanup EXIT
 if [[ -z $offstage ]]; then
     repo=${OFFSTAGE_REPO:-$HOME/coding/personal/projects/hyprcage}
-    git -C "$repo" fetch -q origin beta
+    git -C "$repo" fetch -q origin main
     worktree=$gate/offstage
-    git -C "$repo" worktree add -q --detach "$worktree" origin/beta
+    git -C "$repo" worktree add -q --detach "$worktree" origin/main
     offstage=$worktree
 fi
 mkdir "$gate/bin"
