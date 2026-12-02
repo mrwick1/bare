@@ -358,6 +358,8 @@ mod browser_canvas_jpeg_tests;
 mod browser_platform_tests;
 #[cfg(test)]
 mod emulation_media_tests;
+#[cfg(test)]
+mod emulation_touch_tests;
 mod browser_style;
 mod browser_style_block;
 pub mod browser_computed;

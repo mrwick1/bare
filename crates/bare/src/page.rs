@@ -1182,6 +1182,15 @@ impl Page {
         out.changed
     }
 
+    /// One tap of a finger at (`x`, `y`) on a page with touch (`Browser::ui_tap`). Gives whether to draw a frame.
+    pub(crate) fn tap(&mut self, x: f64, y: f64, count: u32, m: bare_window::Mods) -> bool {
+        self.pointer = Pointer { x, y, buttons: 0, mods: mods(m) };
+        let target = self.hit(x, y);
+        let p = self.pointer;
+        let r = self.browser().map(|b| b.ui_tap(target, p, count));
+        r.is_some_and(|r| self.after(r))
+    }
+
     /// One window event. Gives whether to draw a frame and the cursor shape.
     pub fn handle(&mut self, event: Event) -> Handled {
         let mut h = Handled::default();
