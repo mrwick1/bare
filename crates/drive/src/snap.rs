@@ -1292,6 +1292,32 @@ pub struct Features {
     pub exact_name: bool,
 }
 
+impl Features {
+    /// `scores` are the sorted scores of at most five candidates and `top` is the feature triple, role, name and context of the first.
+    /// A single candidate has margin 0.
+    fn new(q: &Query, scores: &[f64], top: Option<([f64; 3], &str, &str, &str)>, total: usize) -> Self {
+        let Some((f, role, name, context)) = top else {
+            return Self { role_overlap: 0.0, name_overlap: 0.0, context_overlap: 0.0, margin: 0.0, tied_best: 0, candidates: total, coverage: 0.0, exact_name: false };
+        };
+        let (best, button) = (scores[0], role == "button");
+        Self {
+            role_overlap: f[0], name_overlap: f[1], context_overlap: f[2],
+            margin: scores.get(1).map_or(0.0, |s| best - s),
+            // `scores` holds at most five: a tie beyond them is not counted.
+            tied_best: scores.iter().filter(|s| best - **s < 1e-9).count(),
+            candidates: total,
+            coverage: q.coverage(&[role, name, context], button),
+            exact_name: q.exact(name, button),
+        }
+    }
+
+    /// The vector of the model: each feature in its bin of `ranktext::BIN_EDGES`. It is not part of any reply.
+    pub fn binned(&self) -> [u8; 8] {
+        let v = [self.role_overlap, self.name_overlap, self.context_overlap, self.margin, self.tied_best as f64, self.candidates as f64, self.coverage, self.exact_name as u8 as f64];
+        std::array::from_fn(|i| query::bin(i, v[i]))
+    }
+}
+
 struct Cand {
     item: Item,
     node: NodeId,
@@ -1326,19 +1352,11 @@ fn match_info(p: &mut Page, refs: &mut Refs, q: &Query, sorted: &[Cand], total: 
     let any_name = sorted.iter().any(|c| c.features[1] > 0.0);
     let margin = sorted.get(1).map(|c| best - c.score);
     let status = query::status(any_name, sorted.first().is_some_and(|c| c.features[1] > 0.0), margin);
-    let mut features = Features { role_overlap: 0.0, name_overlap: 0.0, context_overlap: 0.0, margin: 0.0, tied_best: 0, candidates: total, coverage: 0.0, exact_name: false };
+    let top = sorted.first();
+    let scores: Vec<f64> = sorted.iter().map(|c| c.score).collect();
+    let features = Features::new(q, &scores, top.map(|c| (c.features, c.role, c.name.as_str(), c.context.as_str())), total);
     let mut candidates = Vec::new();
-    if let Some(top) = sorted.first() {
-        let button = top.role == "button";
-        features = Features {
-            role_overlap: top.features[0], name_overlap: top.features[1], context_overlap: top.features[2],
-            margin: margin.unwrap_or(best),
-            // `sorted` holds at most five: a tie beyond them is not counted.
-            tied_best: sorted.iter().filter(|c| best - c.score < 1e-9).count(),
-            candidates: total,
-            coverage: q.coverage(&[top.role, &top.name, &top.context], button),
-            exact_name: q.exact(&top.name, button),
-        };
+    if top.is_some() {
         if status == "ambiguous" {
             let leading: Vec<(u32, &Cand)> = sorted.iter().enumerate().filter(|(i, c)| *i < 2 || best - c.score < query::EPSILON).map(|(_, c)| (refs.mint(p, c.node), c)).collect();
             let places = p.inspect(|d, frame| {
@@ -1666,6 +1684,51 @@ pub fn size(p: &mut Page) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TOP: [f64; 3] = [0.0, 0.5, 1.0];
+
+    #[test]
+    fn features_of_no_candidate_are_zero() {
+        let f = Features::new(&Query::new("save"), &[], None, 0);
+        assert_eq!((f.margin, f.tied_best, f.candidates, f.coverage, f.exact_name), (0.0, 0, 0, 0.0, false));
+        assert_eq!(f.binned(), [0; 8]);
+    }
+
+    #[test]
+    fn a_singleton_has_margin_zero_and_one_tied() {
+        let f = Features::new(&Query::new("save draft"), &[3.0], Some((TOP, "button", "Save draft", "form Billing")), 1);
+        assert_eq!((f.role_overlap, f.name_overlap, f.context_overlap), (0.0, 0.5, 1.0));
+        assert_eq!((f.margin, f.tied_best, f.candidates), (0.0, 1, 1));
+        assert!(f.exact_name);
+        assert_eq!(f.coverage, 1.0);
+        assert_eq!(f.binned(), [0, 3, 6, 0, 0, 0, 6, 1]);
+    }
+
+    #[test]
+    fn a_tie_counts_the_best_scores_and_has_margin_zero() {
+        let f = Features::new(&Query::new("save"), &[2.0, 2.0, 2.0, 1.0], Some((TOP, "button", "Save", "")), 12);
+        assert_eq!((f.margin, f.tied_best, f.candidates), (0.0, 3, 12));
+        assert_eq!(f.binned()[3..6], [0, 2, 5]);
+    }
+
+    #[test]
+    fn margin_is_the_gap_to_the_second_and_coverage_spans_role_name_and_context() {
+        let f = Features::new(&Query::new("reserve red atlas"), &[3.5, 2.75, 1.0], Some(([0.0, 1.0 / 3.0, 1.0], "button", "Reserve", "group Red Atlas")), 3);
+        assert_eq!((f.margin, f.tied_best), (0.75, 1));
+        assert_eq!(f.coverage, 1.0);
+        assert!(!f.exact_name);
+        assert_eq!(f.binned(), [0, 2, 6, 4, 0, 2, 6, 0]);
+    }
+
+    #[test]
+    fn bins_are_few_and_never_decrease() {
+        for (i, edges) in query::BIN_EDGES.iter().enumerate() {
+            assert!(edges.len() < 8, "feature {i} has more than 8 bins");
+            assert!(edges.windows(2).all(|w| w[0] < w[1]), "feature {i}");
+            let bins: Vec<u8> = (0..=800).map(|v| query::bin(i, v as f64 / 10.0)).collect();
+            assert!(bins.windows(2).all(|w| w[0] <= w[1]) && bins[0] == 0 && bins[800] as usize == edges.len(), "feature {i}");
+        }
+    }
 
     /// A `Refs` that gave `n` refs to document `generation`, without a page.
     fn refs_with(generation: usize, n: u32) -> Refs {
