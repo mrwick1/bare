@@ -359,6 +359,8 @@ mod browser_canvas_jpeg_tests;
 #[cfg(test)]
 mod browser_platform_tests;
 #[cfg(test)]
+mod emulation_locale_tests;
+#[cfg(test)]
 mod emulation_media_tests;
 #[cfg(test)]
 mod emulation_touch_tests;

@@ -272,7 +272,7 @@ impl<E: Eng> Dom<E> {
         }
     }
 
-    fn fire_window(&self, it: &mut E::Vm, ty: &str, props: &[(&str, E::Raw)]) -> R<E, ()> {
+    pub(crate) fn fire_window(&self, it: &mut E::Vm, ty: &str, props: &[(&str, E::Raw)]) -> R<E, ()> {
         let e = self.new_event(it, ty, false, false, false, None)?;
         for &(k, v) in props {
             let key = self.key(it, k)?;
