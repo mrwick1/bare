@@ -86,6 +86,7 @@ fn run_steps_passes_the_staging_journey_on_the_fixture_app() {
     let mut s = Server::start();
     let (steps, mut args) = journey("run");
     args["steps"] = json!(steps);
+    args["report"] = json!(true);
     let (rep, error) = s.tool("run_steps", args);
     assert!(!error, "{rep}");
     assert_eq!(rep["ok"], true, "{rep}");
@@ -158,6 +159,7 @@ fn a_run_without_pictures_leaves_no_folder() {
     let mut s = Server::start();
     let (_, mut args) = journey("nopics");
     args["steps"] = json!("open ${BASE}/\nexpect url~\"/login\"");
+    args["report"] = json!(true);
     let (rep, error) = s.tool("run_steps", args);
     assert!(!error && rep["ok"] == true, "{rep}");
     assert!(rep.get("out").is_none(), "{rep}");
@@ -283,7 +285,7 @@ fn a_shot_right_after_open_shows_the_loaded_page() {
     let mut s = Server::start();
     let base = common::serve_app();
     let url = format!("{base}/");
-    let (rep, error) = s.tool("run_steps", json!({"steps": format!("open {url}\nexpect url~\"/login\"\nshot want"), "timeout_ms": 30000}));
+    let (rep, error) = s.tool("run_steps", json!({"steps": format!("open {url}\nexpect url~\"/login\"\nshot want"), "timeout_ms": 30000, "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
     let want = std::fs::read(format!("{}/want.png", rep["out"].as_str().unwrap())).unwrap();
     let (rep, error) = s.tool("open", json!({"url": url, "timeout_ms": 30000, "report": true}));
@@ -339,7 +341,7 @@ fn an_open_event_stream_delivers_events_and_does_not_block_a_fetch() {
     let base = event_stream_app();
     let mut s = Server::start();
     let steps = format!("open {base}/\ntimeout 10000\nexpect text=\"fetch done\" visible\nwait js \"document.getElementById('a').textContent.startsWith('start msg msg')\"");
-    let (rep, error) = s.tool("run_steps", json!({"steps": steps, "timeout_ms": 30000}));
+    let (rep, error) = s.tool("run_steps", json!({"steps": steps, "timeout_ms": 30000, "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
     // The stream stays open and does not hold `open`: `network` names it as a stream, not as a fetch.
     let (rep, error) = s.tool("open", json!({"url": format!("{base}/"), "timeout_ms": 10000}));
@@ -677,7 +679,7 @@ fn an_agent_fills_a_form_with_select_check_hover_dblclick_and_upload() {
     let (r, error) = act(&mut s, json!({"op": "click", "loc": "role=button name=\"Send file\"", "mode": "all"}));
     assert!(!error && r.contains("navigated:") && r.contains("uploaded: notes.txt 12"), "{r}");
     // The same actions are step lines.
-    let (r, error) = s.tool("run_steps", json!({"steps": format!("open {base}/forms\nselect css=\"#country\" \"Tanzania\"\ncheck label=\"Agree\"\nexpect label=\"Agree\" checked\nuncheck label=\"Agree\"\nhover text=\"Hover target\"\ndblclick css=\"#dbl\"\nexpect css=\"#dbls\" text=\"double\"\nupload css=\"input[type=file]\" \"{file}\"\n")}));
+    let (r, error) = s.tool("run_steps", json!({"steps": format!("open {base}/forms\nselect css=\"#country\" \"Tanzania\"\ncheck label=\"Agree\"\nexpect label=\"Agree\" checked\nuncheck label=\"Agree\"\nhover text=\"Hover target\"\ndblclick css=\"#dbl\"\nexpect css=\"#dbls\" text=\"double\"\nupload css=\"input[type=file]\" \"{file}\"\n"), "report": true}));
     assert!(!error && r["ok"] == true, "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -688,7 +690,7 @@ fn check_and_expect_checked_work_on_an_aria_switch() {
     let mut s = Server::start();
     let base = common::serve();
     let steps = format!("open {base}/forms\nclick css=\"#sw\"\nexpect css=\"#sw\" checked\nuncheck css=\"#sw\"\nexpect css=\"#sw\" unchecked\ncheck css=\"#sw\"\nexpect css=\"#sw\" checked\n");
-    let (r, error) = s.tool("run_steps", json!({"steps": steps, "timeout_ms": 3000}));
+    let (r, error) = s.tool("run_steps", json!({"steps": steps, "timeout_ms": 3000, "report": true}));
     assert!(!error && r["ok"] == true, "{r}");
     // The outline marks it checked after a check.
     s.tool("open", json!({"url": format!("{base}/forms")}));

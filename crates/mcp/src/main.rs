@@ -642,7 +642,24 @@ impl Server {
         let (opt, mut red, vars) = self.options(args)?;
         let list = steps::parse(src, &vars).map_err(|e| Failure::args(red.clean(&e)))?;
         let report = bare_drive::run::run(&list, &opt, &mut red);
-        Ok(with_out(report.json(&red), &opt, true))
+        // Compact by default, as `step`: `report: true` or `compact: false` gives the JSON report with the tick telemetry.
+        if args.get("report").and_then(Value::as_bool) == Some(true) || args.get("compact").and_then(Value::as_bool) == Some(false) {
+            return Ok(with_out(report.json(&red), &opt, true));
+        }
+        let mut text = compact(&report, &red);
+        if let Some((line, f, shot)) = &report.failure {
+            text = text.replacen(&format!("FAILED {}:", f.kind), &format!("FAILED {} at line {line}:", f.kind), 1);
+            if let Some(shot) = shot {
+                text.push_str(&format!("\ncapture: {}", red.clean(shot)));
+            }
+        }
+        // The out folder holds the captures and `shot` pictures; an empty one is removed, as for the JSON report.
+        if let Some(dir) = &opt.out
+            && std::fs::remove_dir(dir).is_err()
+        {
+            text.push_str(&format!("\nout: {}", dir.display()));
+        }
+        Ok(text)
     }
 
     /// Run a suite directory through the library entry point of `bare-drive --suite` (`suite::run_report`): the coordinator is a thread of this
@@ -2110,8 +2127,8 @@ fn tools() -> Value {
     json!([
         {
             "name": "run_steps",
-            "description": format!("Run a whole end-to-end journey in the bare browser and return a JSON report: each step, the failure with a capture, console logs and network requests. The first step must be open. {syntax}"),
-            "inputSchema": with(json!({"steps": {"type": "string", "description": "The step file text, one step per line. # starts a comment."}}), &["steps"]),
+            "description": format!("Run a whole end-to-end journey in the bare browser. Returns a short receipt: ok, or FAILED kind at line N with the message, the capture, script and console errors and failed requests. report: true gives the JSON report (each step, console, network). The first step must be open. {syntax}"),
+            "inputSchema": with(json!({"steps": {"type": "string", "description": "The step file text, one step per line. # starts a comment."}, "report": {"type": "boolean", "description": "The JSON report instead of the receipt."}}), &["steps"]),
         },
         {
             "name": "run_suite",
