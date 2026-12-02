@@ -1,0 +1,112 @@
+//! Device emulation for an agent (`docs/internal/design-emulation.md`, design A): what a session pretends to be.
+//!
+//! `Emulation` is plain data. A session holds one (`SessionConfig::emulation`) and gives it to each document that it loads
+//! (`Browser::set_emulation`). `None` is the real browser, and costs nothing. The values reach the page in four ways:
+//! - Media features (`prefers-color-scheme`, `prefers-reduced-motion`, `pointer`, `hover`, `resolution`): the thread-local
+//!   `bare_css::at_rules::Prefs`. `@media`, `<link media>` and `matchMedia` read it. A rule set records it (`rule_cache`).
+//! - `navigator` and `window`: `Dom::emu` (`userAgent`, `appVersion`, `platform`, `userAgentData`, `maxTouchPoints`), the
+//!   `devicePixelRatio` and `screen` data properties, and the `on<touch>` handler names (`browser_handlers::set_touch`).
+//! - The wire: `browser_web::wire_identity` (`User-Agent` and the client hints).
+//! - A live change: `Browser::set_emulation` again. The media lists fire `change`. A page that read a value keeps it
+//!   (`userAgent` and `appVersion` are read again by the page, not pushed).
+//!
+//! The thread-locals belong to the page thread. Every document load calls `set_emulation`, also with `None`, so a thread that
+//! served an emulated session does not leak it to the next one.
+
+use crate::browser::{Browser, R};
+use crate::eng::{Eng, Ops};
+use bare_css::at_rules::{self, Prefs};
+use std::rc::Rc;
+
+/// What a session pretends to be. The default is the real browser.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Emulation {
+    /// `Some(true)`: `prefers-color-scheme: dark`. `Some(false)`: light. `None`: what the desktop says.
+    pub dark: Option<bool>,
+    /// `prefers-reduced-motion: reduce`.
+    pub reduced_motion: bool,
+    /// `User-Agent`, `navigator.userAgent` and `appVersion`.
+    pub user_agent: Option<String>,
+    /// `navigator.platform`.
+    pub platform: Option<String>,
+    /// `devicePixelRatio` and the `resolution` feature. Layout and paint stay at 1x.
+    pub device_scale_factor: Option<f32>,
+    /// `userAgentData.mobile`, `sec-ch-ua-mobile`, and a coarse pointer unless `has_touch` is `Some(false)`.
+    pub is_mobile: bool,
+    /// Touch: `maxTouchPoints`, `ontouchstart`, a coarse pointer with no hover. `None`: as `is_mobile`.
+    pub has_touch: Option<bool>,
+    /// The size that `window.screen` reports, in CSS pixels. `None`: 1280 x 800.
+    pub screen: Option<(f32, f32)>,
+}
+
+impl Emulation {
+    /// Does the page have the touch interfaces (`maxTouchPoints`, the `on<touch>` handlers)?
+    pub fn touch(&self) -> bool {
+        self.has_touch == Some(true)
+    }
+
+    /// Is the primary pointer coarse, and is there no hover?
+    pub fn coarse(&self) -> bool {
+        self.has_touch.unwrap_or(self.is_mobile)
+    }
+
+    pub fn prefs(&self) -> Prefs {
+        Prefs { dark: self.dark, reduced_motion: self.reduced_motion, coarse: self.coarse(), no_hover: self.coarse(), dppx: self.device_scale_factor.unwrap_or(1.0) }
+    }
+
+    /// Does the user agent send client hints (`sec-ch-ua`, `userAgentData`)? Safari on iPhone and iPad has none.
+    pub fn hints(&self) -> bool {
+        self.user_agent.as_deref().is_none_or(|u| !u.contains("iPhone") && !u.contains("iPad"))
+    }
+
+    /// Is the platform of the client hints Android?
+    pub fn android(&self) -> bool {
+        self.user_agent.as_deref().is_some_and(|u| u.contains("Android"))
+    }
+}
+
+impl<E: Eng> Browser<E> {
+    /// Set what this document pretends to be (`None`: nothing). Call it before scripts run, or later to change it: every live
+    /// `MediaQueryList` is evaluated again and `change` fires at each one that changed (the count is the result). A fatal error
+    /// of the media lists halts them for good, as for `set_viewport`.
+    pub fn set_emulation(&mut self, e: Option<&Emulation>) -> R<E, usize> {
+        let dom = self.dom.clone();
+        let new = e.filter(|e| **e != Emulation::default()).map(|e| Rc::new(e.clone()));
+        let old = dom.emu.replace(new.clone());
+        let prefs = new.as_deref().map_or(Prefs::DEFAULT, Emulation::prefs);
+        let before = at_rules::prefs();
+        at_rules::set_prefs(prefs);
+        crate::browser_handlers::set_touch(new.as_deref().is_some_and(Emulation::touch));
+        if old.is_none() && new.is_none() {
+            return Ok(0);
+        }
+        if let Some(e) = dom.plat.s.borrow().halted {
+            return Err(e);
+        }
+        let (old, new) = (old.as_deref(), new.as_deref());
+        self.it.host_scope_o(|it| {
+            crate::browser_web::refresh_navigator(&dom, it)?;
+            if old.and_then(|e| e.device_scale_factor) != new.and_then(|e| e.device_scale_factor) {
+                crate::browser_basics::define(&dom, it, "devicePixelRatio")?;
+            }
+            if old.and_then(|e| e.screen) != new.and_then(|e| e.screen) {
+                crate::browser::define_screen(&dom, it)?;
+            }
+            Ok(())
+        })?;
+        dom.fetch.client.borrow_mut().set_identity(crate::browser_web::wire_identity(new));
+        if before == prefs {
+            return Ok(0);
+        }
+        // The rules were read with the old media features, and the media lists and the styles were made from them.
+        *dom.computed.cache.borrow_mut() = None;
+        dom.computed.sheet_gen.set(dom.computed.sheet_gen.get() + 1);
+        let vp = dom.plat.s.borrow().viewport;
+        let r = self.set_viewport_inner(&dom, vp);
+        if let Err(e) = r {
+            dom.plat.s.borrow_mut().halted = Some(e);
+        }
+        r
+    }
+}
+

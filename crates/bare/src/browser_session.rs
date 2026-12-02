@@ -115,6 +115,8 @@ pub struct SessionConfig {
     pub heap: HeapLimits,
     /// Override the browser's default media-query viewport, in CSS pixels.
     pub viewport: Option<(f32, f32)>,
+    /// What the session pretends to be, for each document that it loads (`emulation.rs`). `None`: the real browser.
+    pub emulation: Option<Arc<crate::emulation::Emulation>>,
     /// Timers use the virtual clock (a test finishes at once).
     pub virtual_clock: bool,
     /// The storage to start from (a session that goes on). `None`: an empty one.
@@ -141,6 +143,7 @@ impl SessionConfig {
             eval: EvalLimits::session(),
             heap: HeapLimits::default(),
             viewport: None,
+            emulation: None,
             virtual_clock: bare_net::vclock::on(),
             storage: None,
             live: false,
@@ -714,14 +717,28 @@ impl Session {
         Session { cfg, store, browser: None, used: Used::default(), hist: Vec::new(), at: 0, client: None, loading: None, parsing: None, status: 0, isolation_requested: None, popup_opener: None }
     }
 
+    /// Change what the session pretends to be, now and for the documents that it loads later (`None`: nothing). The live document
+    /// gets `Browser::set_emulation`. Gives the number of `change` events that fired.
+    pub fn set_emulation(&mut self, e: Option<crate::emulation::Emulation>) -> Result<usize, String> {
+        self.cfg.emulation = e.map(Arc::new);
+        let emu = self.cfg.emulation.as_deref();
+        if let Some(c) = &mut self.client {
+            c.set_identity(crate::browser_web::wire_identity(emu));
+        }
+        match &mut self.browser {
+            Some(b) => b.set_emulation(emu).map_err(|e| format!("{e:?}")),
+            None => Ok(0),
+        }
+    }
+
     /// A client that shares the connections of the session.
     pub(crate) fn fork(&mut self) -> Client {
-        let (make, store) = (&mut self.cfg.client, &self.store);
+        let (make, store, emu) = (&mut self.cfg.client, &self.store, self.cfg.emulation.as_deref());
         // The client uses the jar of the storage, so `document.cookie` and the network see the same cookies, and a new session of the same
         // storage keeps them (`Page::open_with`). A session with a new storage starts with no cookie.
         let mut c = self.client.get_or_insert_with(|| {
             let mut c = make();
-            c.set_identity(crate::browser_web::wire_identity());
+            c.set_identity(crate::browser_web::wire_identity(emu));
             c.use_jar(store.jar());
             c
         }).fork();
@@ -990,6 +1007,10 @@ impl Session {
         if let Some((w, h)) = self.cfg.viewport
             && b.set_viewport(w, h).is_err() {
             return Err(SessionStop::LoadFailed("the viewport is invalid".into()));
+        }
+        // Also `None`: this thread may have served an emulated session before.
+        if b.set_emulation(self.cfg.emulation.as_deref()).is_err() {
+            return Err(SessionStop::LoadFailed("the emulation could not be set".into()));
         }
         if self.cfg.virtual_clock {
             b.use_virtual_clock();
