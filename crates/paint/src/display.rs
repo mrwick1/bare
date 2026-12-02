@@ -261,7 +261,7 @@ impl DisplayList {
             page.layers |= style.picture_set() != 0;
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
-        let mut b = Builder { tree, doc, frags: &layout.fragments, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, clips: Vec::new(), areas, scrolls: Vec::new(), ext };
+        let mut b = Builder { tree, doc, frags: &layout.fragments, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, clips: Vec::new(), ellipsis: None, areas, scrolls: Vec::new(), ext };
         b.context(0);
     }
 }
@@ -346,6 +346,8 @@ struct Builder<'a> {
     canvas: Option<bare_html::dom::Atom>,
     /// The clips that are open now (the same as the ones of `Painter::draw`).
     clips: Vec<IRect>,
+    /// The clipping box with `text-overflow: ellipsis` that is open now: its node and the right edge of its content box.
+    ellipsis: Option<(NodeId, i32)>,
     /// The scroll containers of the page, if it scrolls.
     areas: Option<&'a Areas>,
     /// The scroll containers that are open now, the inner last, with their padding boxes.
@@ -594,6 +596,9 @@ impl Builder<'_> {
             }
             self.list.items.push(Item::PushClip(c));
             self.clips.push(c);
+            if style.picture_set() != 0 && style.picture(Property::TextOverflow) == Value::Keyword(Keyword::Ellipsis) {
+                self.ellipsis = Some((f.node, content_box(&f, style).x1));
+            }
             if self.areas.is_some() {
                 // What is inside can be scrolled into view: nothing in it is left out for being outside the page.
                 self.list.items.push(Item::PushScroll(f.node));
@@ -707,6 +712,9 @@ impl Builder<'_> {
             self.hoisted(hoist, inside, depth_here);
         }
         if let Some(clip) = clip {
+            if self.ellipsis.is_some_and(|e| e.0 == f.node) {
+                self.ellipsis = None;
+            }
             if self.areas.is_some() {
                 self.list.items.push(Item::PopScroll);
                 self.scrolls.pop();
@@ -1252,6 +1260,12 @@ impl Builder<'_> {
             let word_start = full[..start].chars().next_back().is_none_or(char::is_whitespace);
             self.list.text.push_str(&text::shown(raw, ws, transform, word_start));
         }
+        if let Some((node, limit)) = self.ellipsis
+            && self.doc.parent(f.node) == Some(node)
+            && f.rect.x + f.rect.w > limit as f32
+        {
+            ellipsize(&mut self.list.text, at, (limit as f32 - f.rect.x, m.size, m.face));
+        }
         self.run(f, style, m, at);
     }
 
@@ -1312,6 +1326,23 @@ fn needs_collapse(s: &str) -> bool {
 /// Does the box clip its inside? The root element and the first `body` give their `overflow` to the window and do not clip
 /// themselves (CSS Overflow 3, 3.3; `Tree::overflow`), as in Ladybird (Libraries/LibWeb/Layout/TreeBuilder.cpp, BSD-2). A `body` that
 /// clipped would paint as one context, over the fixed boxes that come before it in the tree.
+/// `text-overflow: ellipsis`: cut the run at `from` in `text` so that it and a "…" fit in `room` pixels. Nothing stays when `room` is gone.
+fn ellipsize(text: &mut String, from: usize, (room, size, face): (f32, f32, Face)) {
+    let dots = font::width_of(face, '\u{2026}') as f32 * size / 1000.0;
+    let (mut used, mut cut) = (0.0, from);
+    for (i, c) in text[from..].char_indices() {
+        used += font::width_of(face, c) as f32 * size / 1000.0;
+        if used > room - dots {
+            break;
+        }
+        cut = from + i + c.len_utf8();
+    }
+    text.truncate(cut);
+    if room > 0.0 {
+        text.push('\u{2026}');
+    }
+}
+
 fn clips(tree: &Tree, node: NodeId) -> bool {
     let (x, y) = tree.overflow(node);
     x != Keyword::Visible || y != Keyword::Visible
