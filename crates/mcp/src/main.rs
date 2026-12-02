@@ -1294,6 +1294,7 @@ impl Server {
                 return Err(format!("unknown section {bad}: use render, console or network"));
             }
             (sections.render, sections.console, sections.network) = (has("render"), has("console"), has("network"));
+            sections.facts = sections.render;
         }
         if let Some(v) = args.get("max_items") {
             sections.max = v.as_u64().ok_or("max_items must be a non-negative integer")? as usize;
@@ -2151,7 +2152,7 @@ fn tools() -> Value {
         {
             "name": "diagnose",
             "description": "A report of what is wrong with the live page, to paste into a bare issue. It starts with `state:` (ready, loading, empty, error(<HTTP status>), blocked(captcha), login or unknown) and a `verdict:` (site problem, bare gap, network or unclear, with the reason) that reads the render first: a page that rendered is not a network failure for a failed subresource. Then three sections, each with its own finding: render (loaded or loading, DOM nodes, visible items, an empty-render check, readiness, missing stylesheets, open WebSockets), console (uncaught exceptions, missing engine features, console errors) and network (the document status, failed requests marked 1p or 3p for first or third party, requests pending over 5 s). Lists are bounded and URLs short. Call it after a step failed. open and act print `state:` in their receipt when it is not ready.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "sections": {"type": "array", "items": {"type": "string", "enum": ["render", "console", "network"]}, "description": "The sections to show (default all)."}, "max_items": {"type": "integer", "description": "The most items in each list (default 3)."}}},
+            "inputSchema": {"type": "object", "properties": {"session": S, "sections": {"type": "array", "items": {"type": "string", "enum": ["render", "console", "network"]}, "description": "The sections to show (default all, without the long facts lines). Naming render adds its facts: documents loaded and why, the URL, frame age, sockets."}, "max_items": {"type": "integer", "description": "The most items in each list (default 3)."}}},
         },
         {
             "name": "downloads",

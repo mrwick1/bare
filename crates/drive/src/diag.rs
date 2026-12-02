@@ -234,12 +234,14 @@ pub struct Sections {
     pub render: bool,
     pub console: bool,
     pub network: bool,
+    /// The full `facts:` lines under render: documents, the URL, readiness, stylesheets, frame age, sockets. Too long for the default.
+    pub facts: bool,
     pub max: usize,
 }
 
 impl Default for Sections {
     fn default() -> Self {
-        Sections { render: true, console: true, network: true, max: 3 }
+        Sections { render: true, console: true, network: true, facts: false, max: 3 }
     }
 }
 
@@ -407,6 +409,9 @@ pub fn report(h: &History, f: &Facts, o: &Sections, clean: &dyn Fn(&str) -> Stri
         out.push(format!("render: {}, {} DOM nodes, {shown}, CPU {:.0} ms, {ready}", if f.loading { "loading" } else { "loaded" }, f.nodes, f.cpu_ms));
         let more: Vec<String> = f.facts.iter().filter(|l| l.starts_with("stylesheet") || l.starts_with("socket")).cloned().collect();
         list(&mut out, &more, o.max);
+        if o.facts && !f.facts.is_empty() {
+            out.push(format!("facts:\n{}", f.facts.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")));
+        }
     }
     if o.console {
         let items: Vec<String> = thrown.iter().map(|t| format!("uncaught: {t}")).chain(gaps.iter().map(|t| format!("missing feature: {t}"))).chain(errs.iter().map(|t| format!("error: {t}"))).collect();
