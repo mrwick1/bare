@@ -101,12 +101,19 @@ impl Query {
     }
 }
 
-/// `supported`: the top match shares words with the query by its name and leads the second by `EPSILON`. `insufficient_evidence`: no
-/// match does. Else `ambiguous`. `margin` is `None` for a single candidate.
-pub fn status(any_name: bool, top_name: bool, margin: Option<f64>) -> &'static str {
+/// A partial match (some query words missing from the top match) is `supported` only from this coverage up, and with `PARTIAL_MARGIN`.
+const PARTIAL_COVERAGE: f64 = 0.75;
+const PARTIAL_MARGIN: f64 = 0.75;
+
+/// `supported`: the top match shares words with the query by its name and leads the second by `EPSILON`, and it has all the query words
+/// (`coverage` 1), or most of them with a lead of `PARTIAL_MARGIN`. A single candidate needs all the words. `insufficient_evidence`: no
+/// match shares words by its name. Else `ambiguous`. `margin` is `None` for a single candidate. `coverage` is the part of the query words
+/// that the role, name and context of the top match have together.
+pub fn status(any_name: bool, top_name: bool, margin: Option<f64>, coverage: f64) -> &'static str {
+    let enough = coverage >= 1.0 || margin.is_some_and(|m| coverage >= PARTIAL_COVERAGE && m >= PARTIAL_MARGIN);
     if !any_name {
         "insufficient_evidence"
-    } else if top_name && margin.is_none_or(|m| m >= EPSILON) {
+    } else if top_name && margin.is_none_or(|m| m >= EPSILON) && enough {
         "supported"
     } else {
         "ambiguous"
@@ -129,4 +136,35 @@ const OVERLAP: &[f64] = &[1e-9, 0.3, 0.5, 0.6, 0.8, 1.0 - 1e-9];
 /// The bin of `value` for feature `feature` (an index into `BIN_EDGES`).
 pub fn bin(feature: usize, value: f64) -> u8 {
     BIN_EDGES[feature].iter().filter(|&&e| value >= e).count() as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_match_with_a_clear_lead_is_supported() {
+        assert_eq!(status(true, true, Some(0.75), 1.0), "supported");
+        assert_eq!(status(true, true, None, 1.0), "supported");
+    }
+
+    #[test]
+    fn a_single_candidate_with_missing_words_is_ambiguous() {
+        assert_eq!(status(true, true, None, 0.75), "ambiguous");
+        assert_eq!(status(true, true, None, 0.5), "ambiguous");
+    }
+
+    #[test]
+    fn a_partial_match_needs_most_words_and_a_lead() {
+        assert_eq!(status(true, true, Some(0.75), 0.75), "supported");
+        assert_eq!(status(true, true, Some(0.5), 0.75), "ambiguous");
+        assert_eq!(status(true, true, Some(2.0), 2.0 / 3.0), "ambiguous");
+    }
+
+    #[test]
+    fn a_tie_or_a_missing_name_match_does_not_change() {
+        assert_eq!(status(true, true, Some(0.0), 1.0), "ambiguous");
+        assert_eq!(status(true, false, Some(2.0), 1.0), "ambiguous");
+        assert_eq!(status(false, false, Some(0.0), 0.0), "insufficient_evidence");
+    }
 }

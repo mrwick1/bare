@@ -114,3 +114,22 @@ fn features_show_only_with_the_debug_variable() {
     assert_eq!(f["tied_best"], 1);
     assert_eq!(on[0]["structuredContent"]["match_status"], "supported");
 }
+
+#[test]
+fn a_lone_row_that_lacks_a_query_word_is_ambiguous() {
+    let r = finds(
+        r##"<!doctype html><div role="group">Blue Atlas <button>Reserve</button></div>"##,
+        &[],
+        &[json!({"role": "button", "query": "Reserve Red Atlas"}), json!({"role": "button", "query": "Reserve Blue Atlas"})],
+    );
+    assert_eq!(r[0]["structuredContent"]["match_status"], "ambiguous", "{}", r[0]);
+    assert_eq!(r[1]["structuredContent"]["match_status"], "supported", "{}", r[1]);
+}
+
+#[test]
+fn a_match_that_lacks_two_of_five_words_is_ambiguous_and_a_full_one_is_supported() {
+    let page = r##"<!doctype html><div role="group">Red Atlas <button>Reserve</button></div><div role="group">Blue Atlas <button>Reserve</button></div><div role="group">Red Lantern <button>Reserve</button></div>"##;
+    let r = finds(page, &[], &[json!({"role": "button", "query": "Reserve Red Atlas"}), json!({"role": "button", "query": "Reserve Red Atlas Annex Deluxe"})]);
+    assert_eq!(r[0]["structuredContent"]["match_status"], "supported", "{}", r[0]);
+    assert_eq!(r[1]["structuredContent"]["match_status"], "ambiguous", "{}", r[1]);
+}
