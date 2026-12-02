@@ -769,7 +769,7 @@ impl Session {
         self.used.documents
     }
 
-    /// What asked for each document of the run, in order: `["address bar or first load", "page reload (location.reload)"]`.
+    /// What asked for each document of the run, in order: `["address bar or first load", "reload (location.reload, or a reload by the user)"]`.
     pub fn loads(&self) -> &[&'static str] {
         &self.used.loads
     }
@@ -1170,8 +1170,7 @@ impl Session {
                         (How::Push, true, false) => "page navigation (location, link, meta refresh)",
                         (How::Push, true, true) => "page form post",
                         (How::Replace, ..) => "page replace (location.replace)",
-                        (How::Reload, true, _) => "page reload (location.reload)",
-                        (How::Reload, false, _) => "reload by the user",
+                        (How::Reload, ..) => "reload (location.reload, or a reload by the user)",
                         (How::Move(_), ..) => "history traversal",
                     });
                     let scroll = match how {
