@@ -37,7 +37,7 @@ Pages through `bare URL --paint=FILE` (`tools/js/instr.sh`, includes the PNG enc
 | `rot30-100` (100 cards, `rotate(30deg)`) | 74,313,175 | 200,609,171 | +170% |
 | `scale100` (100 cards, `scale(1.5)`) | 74,246,783 | 277,631,169 | +274% |
 
-The last two rows are the price of the feature. Each box is drawn twice, and each pixel of its bounds is sampled (about 60 instructions for a pixel at an edge or in text, about 25 for a flat pixel). The design said about 15 instructions for a pixel. That was a guess and is too low. A first version without the flat shortcut and with `floor` was 330,534,571 and 455,388,763.
+The last two rows are the price of the feature. Each box is drawn twice, and each pixel of its bounds is sampled (hypothesis from the loop, not measured: about 60 instructions for a pixel at an edge or in text, about 25 for a flat pixel). The design said about 15 instructions for a pixel. That was a guess and is too low. A first version without the flat shortcut and with `floor` was 330,534,571 and 455,388,763.
 
 Peak RSS (one run each): `rot100` 15,544 KiB (base 15,520), `rot30-100` 15,532 KiB (base 15,472), `scale100` 15,448 KiB (base 15,388), `flat100` 15,496 KiB (base 15,528). The boxes here are small. The bitmap of a box that fills the window is at most 4 Mi pixels (`MAX_TURN`), two of them for this PR, so 32 MiB in the worst case: not measured.
 
@@ -52,4 +52,4 @@ Peak RSS (one run each): `rot100` 15,544 KiB (base 15,520), `rot30-100` 15,532 K
 
 ## Not tested
 
-Windows. Peak RSS of a box as big as the window. A warped box inside a scrolling box while it scrolls. Printing and a window scale other than 1. A 3D matrix (`rotateX`, `perspective`): the matrix of those is not read as a 2D one today, so they stay as before.
+Windows. Peak RSS of a box as big as the window. A warped box inside a scrolling box while it scrolls. Printing and a window scale other than 1. A 3D matrix (`rotateX`, `perspective`).
