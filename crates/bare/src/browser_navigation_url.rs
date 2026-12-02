@@ -184,6 +184,12 @@ fn norm(p: &str) -> Result<String, UErr> {
     Ok(root.join(p).map_err(|_| UErr::Invalid)?.path)
 }
 
+/// `parse` for the target of a navigation that a page starts (`location`, a link, a form): an http(s) URL, joined to `base`, or `about:blank`. A
+/// `data:` or `file:` target is the `Scheme` error: a page may not start a navigation to them (design of opaque documents, section 7).
+pub(crate) fn parse_target(text: &str, base: &Rec) -> Result<Rec, UErr> {
+    if crate::browser_doc_url::is_blank(text.trim_matches(|c: char| c <= ' ')) { parse_any(text, None) } else { parse(text, Some(base)) }
+}
+
 /// `parse` for the `URL` class: a URL of any scheme. `http` and `https` go to `parse`. Another scheme gives an `Alt` record, and so does a relative
 /// reference against an `Alt` base. HTTP(S) URLs retain user info. Other-scheme user info, IDNA hosts on other schemes, opaque-path encoding, file drives and backslashes remain gated.
 pub(crate) fn parse_any(input: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
