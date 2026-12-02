@@ -1351,10 +1351,10 @@ fn place(cx: &Cx, node: NodeId) -> String {
 fn match_info(p: &mut Page, refs: &mut Refs, q: &Query, sorted: &[Cand], total: usize, best: f64) -> MatchInfo {
     let any_name = sorted.iter().any(|c| c.features[1] > 0.0);
     let margin = sorted.get(1).map(|c| best - c.score);
-    let status = query::status(any_name, sorted.first().is_some_and(|c| c.features[1] > 0.0), margin);
     let top = sorted.first();
     let scores: Vec<f64> = sorted.iter().map(|c| c.score).collect();
     let features = Features::new(q, &scores, top.map(|c| (c.features, c.role, c.name.as_str(), c.context.as_str())), total);
+    let status = query::status(any_name, top.is_some_and(|c| c.features[1] > 0.0), margin, features.coverage);
     let mut candidates = Vec::new();
     if top.is_some() {
         if status == "ambiguous" {
