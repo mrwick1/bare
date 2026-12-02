@@ -306,6 +306,8 @@ impl<'a> Request<'a> {
 pub struct Identity {
     pub user_agent: Cow<'static, str>,
     pub hints: Vec<(&'static str, String)>,
+    /// `Accept-Language` of every request, also to this machine. `None`: `en-US,en;q=0.9`, and not to this machine.
+    pub accept_language: Option<String>,
 }
 
 /// The `User-Agent` of a client with no `Identity`: direct use of this crate, outside a browser.
@@ -387,7 +389,7 @@ pub struct Client {
     // The site of the document that this client serves (`cookie::site_of`), for `SameSite`. `None`: every request is first-party.
     pub(crate) require_corp: Option<Arc<Url>>,
     pub(crate) worker_entry: Option<Arc<Url>>,
-    identity: Option<Arc<Identity>>,
+    pub(crate) identity: Option<Arc<Identity>>,
     // The identity that every request of this client sends (see `set_identity`). A fork shares it.
     tape: Option<Arc<replay::Tape>>,
     // Record or replay of replies (see `replay.rs`). Off unless `BARE_NET_RECORD` or `BARE_NET_REPLAY` is set, or a test sets it. A fork shares it.
@@ -959,9 +961,9 @@ impl Client {
     }
 
     fn start(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<(Response, Body, bool), Error> {
-        // `OPAQUE_HOST` is the base of a document that has no http(s) URL: a relative reference of such a document goes nowhere. This test does
+        // `OPAQUE_HOST` and `FILE_HOST` are the bases of a document that has no http(s) URL: a relative reference of such a document goes nowhere. This test does
         // not depend on the tracker list, which `BARE_TRACKERS=allow` turns off.
-        if url.host == bare_url::OPAQUE_HOST || crate::blocklist::blocked(&url.host) {
+        if bare_url::is_synthetic_host(&url.host) || crate::blocklist::blocked(&url.host) {
             return Err(Box::new(crate::blocklist::Blocked));
         }
         let begun = (bare_observe::process::tracing() && bare_observe::process::accepts("network")).then(Instant::now);
@@ -1572,6 +1574,14 @@ fn hints<'a>(url: &Url, plan: &'a Plan) -> Vec<(&'static str, &'a str)> {
     ident.hints.iter().filter(|(name, _)| !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))).map(|(name, value)| (*name, value.as_str())).collect()
 }
 
+/// The `Accept-Language` of a request, if it has one: the identity's value, else the default value for a host that is not this machine.
+fn accept_language<'a>(url: &Url, plan: &'a Plan) -> Option<&'a str> {
+    if plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-language")) {
+        return None;
+    }
+    plan.ident.as_deref().and_then(|i| i.accept_language.as_deref()).or_else(|| (!loopback(&url.host)).then_some(ACCEPT_LANGUAGE))
+}
+
 fn accept_encoding(scheme: Scheme, host: &str) -> Option<&'static str> {
     (!loopback(host)).then_some(if scheme == Scheme::Https { "gzip, deflate, br" } else { "gzip, deflate" })
 }
@@ -1591,8 +1601,8 @@ fn h2_headers<'a>(url: &'a Url, plan: &'a Plan, conditions: &'a str, authority: 
     {
         headers.push(("accept-encoding", coding));
     }
-    if !loopback(&url.host) && !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-language")) {
-        headers.push(("accept-language", ACCEPT_LANGUAGE));
+    if let Some(lang) = accept_language(url, plan) {
+        headers.push(("accept-language", lang));
     }
     headers.extend(plan.headers.iter().copied());
     if matches!(plan.method, Method::Post | Method::Put) || !plan.body.is_empty() {
@@ -1622,9 +1632,9 @@ fn request_head(url: &Url, plan: &Plan, conditions: &str, extra: usize) -> Vec<u
     {
         let _ = write!(out, "Accept-Encoding: {coding}\r\n");
     }
-    if !loopback(&url.host) && !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-language")) {
+    if let Some(lang) = accept_language(url, plan) {
         out.extend_from_slice(b"Accept-Language: ");
-        out.extend_from_slice(ACCEPT_LANGUAGE.as_bytes());
+        out.extend_from_slice(lang.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
     for (name, value) in plan.headers.iter() {
@@ -2622,7 +2632,7 @@ mod tests {
 
     #[test]
     fn a_browser_identity_gives_the_user_agent_and_the_hints_of_https_requests() {
-        let ident = Some(Arc::new(Identity { user_agent: "UA/1".into(), hints: vec![("sec-ch-ua", "\"A\";v=\"1\"".into()), ("sec-ch-ua-mobile", "?0".into())] }));
+        let ident = Some(Arc::new(Identity { user_agent: "UA/1".into(), hints: vec![("sec-ch-ua", "\"A\";v=\"1\"".into()), ("sec-ch-ua-mobile", "?0".into())], accept_language: None }));
         let plan = |headers: &'static [(&'static str, &'static str)], ident: Option<Arc<Identity>>| Plan { method: Method::Get, headers: Cow::Borrowed(headers), body: b"", cookies: Default::default(), ident };
         let text = |url: &str, plan: &Plan| String::from_utf8(request_head(&Url::parse(url).unwrap(), plan, "", 0)).unwrap();
         // No identity: `bare/0.1` and no hints.

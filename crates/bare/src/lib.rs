@@ -55,6 +55,8 @@ mod images;
 pub mod control;
 pub mod force;
 #[cfg(test)]
+mod control_drag_tests;
+#[cfg(test)]
 mod control_tests;
 #[cfg(test)]
 mod page_tests;
@@ -240,6 +242,7 @@ mod cache_store;
 mod browser_caches;
 pub use cache_store::{CacheEntry, SavedCache};
 mod browser_notification;
+mod browser_geolocation;
 pub use browser_notification::{NotificationAction, NotificationEvent, NotificationInfo};
 pub use sw_hub::SavedReg;
 mod browser_wasm;
@@ -324,6 +327,7 @@ mod browser_idb_log_rows_tests;
 mod browser_idb_worker_tests;
 pub mod resources;
 mod browser_loader;
+pub mod browser_doc_file;
 pub mod browser_doc_url;
 mod browser_shims;
 mod browser_websocket;
@@ -332,7 +336,7 @@ pub use browser_loader::{CssStats, Fatal, Input, Intercept, NavStop, PageConfig,
 pub mod browser_session;
 pub mod downloads;
 pub use downloads::{Download, DownloadState, Downloads};
-pub use emulation::Emulation;
+pub use emulation::{Emulation, Geo};
 #[cfg(test)]
 mod browser_any_stats_tests;
 #[cfg(test)]
@@ -358,9 +362,17 @@ mod browser_canvas_images_tests;
 #[cfg(test)]
 mod browser_canvas_jpeg_tests;
 #[cfg(test)]
+mod browser_platform_gc_change_tests;
+#[cfg(test)]
 mod browser_platform_tests;
 #[cfg(test)]
+mod emulation_geolocation_tests;
+#[cfg(test)]
+mod emulation_locale_tests;
+#[cfg(test)]
 mod emulation_media_tests;
+#[cfg(test)]
+mod emulation_touch_tests;
 mod browser_style;
 mod browser_style_block;
 pub mod browser_computed;
@@ -567,6 +579,14 @@ mod browser_child_blob_tests;
 mod agent_open_tests;
 #[cfg(test)]
 mod browser_doc_blank_tests;
+#[cfg(test)]
+mod browser_doc_data_tests;
+#[cfg(test)]
+mod browser_doc_file_tests;
+#[cfg(test)]
+mod browser_doc_file_subres_tests;
+#[cfg(test)]
+mod browser_doc_nav_tests;
 #[cfg(test)]
 mod browser_broadcast_pages_tests;
 #[cfg(test)]

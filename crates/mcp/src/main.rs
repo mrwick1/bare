@@ -147,8 +147,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--stats") {
         return metrics::stats(std::env::args().nth(2));
     }
-    if std::env::args().len() > 1 {
-        return eprintln!("usage: bare-mcp [--stats [FILE]]");
+    // `--file-root DIR` turns on `file:` pages for the files under DIR. Only the user sets it, in the configuration of the server: no tool argument does.
+    let mut args = std::env::args().skip(1);
+    match (args.next().as_deref(), args.next(), args.next()) {
+        (None, ..) => {}
+        (Some("--file-root"), Some(dir), None) => bare_drive::set_file_root(dir),
+        _ => return eprintln!("usage: bare-mcp [--stats [FILE]] [--file-root DIR]"),
     }
     bare_net::parallel::limit_malloc_arenas(false);
     // This thread only reads requests and routes them (`Shared::handle_line`), so `ping`, `tools/list` and `notifications/cancelled` are
@@ -692,6 +696,7 @@ impl Server {
         let mut a = args.clone();
         a["compact"] = json!(true);
         let (rep, failure) = self.start(&a, url, state)?;
+        let rep = rep + &self.state_line(args);
         if failure.is_some() {
             return Err(rep);
         }
@@ -1286,7 +1291,28 @@ impl Server {
     fn diagnose(&mut self, args: &Value) -> Result<String, String> {
         let live = self.live_mut(args)?;
         let red = live.red.clone();
-        live.session.diagnose(&red)
+        let mut sections = bare_drive::diag::Sections::default();
+        if let Some(v) = args.get("sections") {
+            let list = v.as_array().ok_or("sections must be an array of render, console and network")?;
+            let has = |n: &str| list.iter().any(|s| s.as_str() == Some(n));
+            if let Some(bad) = list.iter().find(|s| !matches!(s.as_str(), Some("render" | "console" | "network"))) {
+                return Err(format!("unknown section {bad}: use render, console or network"));
+            }
+            (sections.render, sections.console, sections.network) = (has("render"), has("console"), has("network"));
+            sections.facts = sections.render;
+        }
+        if let Some(v) = args.get("max_items") {
+            sections.max = v.as_u64().ok_or("max_items must be a non-negative integer")? as usize;
+        }
+        live.session.diagnose(&red, &sections)
+    }
+
+    /// `\nstate: X` for a receipt when the page is not `ready`, else nothing.
+    fn state_line(&mut self, args: &Value) -> String {
+        match self.live_mut(args).map(|l| l.session.page_state()) {
+            Ok(s) if s != "ready" => format!("\nstate: {s}"),
+            _ => String::new(),
+        }
     }
 
     /// One action on an element or the page, as a step line; gives a short receipt and, unless `snapshot` is false, the new snapshot.
@@ -1354,7 +1380,10 @@ impl Server {
                 f.text
             }
         };
-        let text = red.clean(&text);
+        let mut text = red.clean(&text);
+        if outcome.action_status != "not_started" {
+            text += &self.state_line(args);
+        }
         json!({"content": [{"type": "text", "text": text}, {"type": "text", "text": status.to_string()}], "structuredContent": status, "isError": error})
     }
 
@@ -1403,6 +1432,14 @@ impl Server {
                 Ok(format!("select {target} {}", opts.iter().map(|o| q(o)).collect::<Vec<_>>().join(" ")))
             })?,
             "check" | "uncheck" | "hover" | "dblclick" => need(op).map(|_| format!("{op} {target}"))?,
+            "drag" => need("drag").and_then(|_| {
+                let to = match (args.get("to_ref").and_then(Value::as_str), args.get("to_loc").and_then(Value::as_str)) {
+                    (Some(r), _) => format!("ref={}", r.trim()),
+                    (None, Some(l)) => l.to_string(),
+                    (None, None) => return Err("op drag needs to_ref (or to_loc): the element to drop on".to_string()),
+                };
+                Ok(format!("drag {target} to {to}"))
+            })?,
             "upload" => need("upload").and_then(|_| {
                 let files: Vec<&str> = args.get("files").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
                 if files.is_empty() { return Err("op upload needs files (an array of local paths)".to_string()) }
@@ -1418,7 +1455,7 @@ impl Server {
             "back" => "back".into(),
             "forward" => "forward".into(),
             "wait" => need("wait").map(|_| format!("wait {target} {}", if text.is_empty() { "visible" } else { text }))?,
-            o => return Err(format!("unknown op {o}: click, type, select, check, uncheck, hover, dblclick, upload, press, scroll, goto, reload, back, forward, wait")),
+            o => return Err(format!("unknown op {o}: click, type, select, check, uncheck, hover, dblclick, drag, upload, press, scroll, goto, reload, back, forward, wait")),
         };
         let accept = match args.get("dialog").and_then(Value::as_str) {
             None | Some("accept") => true,
@@ -1990,7 +2027,7 @@ fn tools() -> Value {
     let S = json!({"type": "string", "description": "Live session name. Default main."});
     let syntax = "Step lines (# starts a comment): open URL, goto URL, reload, click LOC, type LOC \"text\" (one key at a time, one page render per key: use fill for long text; \"\" clears), \
         fill LOC \"text\" [keys=last] (the whole text as one edit, no keys: fast on heavy forms; keys=last types the last character as a key; \"\" clears), \
-        select LOC \"label or value\" [\"more\" ...], check LOC, uncheck LOC, hover LOC, dblclick LOC, upload LOC \"path\" [\"path2\" ...], \
+        select LOC \"label or value\" [\"more\" ...], check LOC, uncheck LOC, hover LOC, dblclick LOC, drag LOC to LOC (press on the first, move the pointer to the second, release: pointer events, and the HTML drag events when the first is draggable), upload LOC \"path\" [\"path2\" ...], \
         press [LOC] KEY (Enter, Tab, Shift+Tab, Control+a), scroll LOC|page DY, \
         expect LOC visible|hidden|enabled|disabled|checked|unchecked|focused|count N|text=\"x\"|value~\"x\", \
         expect url=\"x\"|url~\"x\", expect title=\"x\"|title~\"x\", expect js \"expression\", expect cookie NAME [absent|value=\"x\"], \
@@ -2017,8 +2054,8 @@ fn tools() -> Value {
         },
         {
             "name": "open",
-            "description": "Start a live session: load URL in the bare browser. A new open ends the old session; it keeps the HTTP cache and the connections of the earlier opens unless fresh is true. Device options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch) make the page a phone, a dark page and so on, for this session and its later opens: change them with emulate. Returns a short receipt: ok or the failure, the time, a redirect, not ready, script errors and failed requests.",
-            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string"}, "profile": {"type": "string", "description": "The profile on disk that keeps the cookies and localStorage between processes: a name, or a path. Default: the profile default; when another process holds it, the session is in memory and the receipt says so. With state, the saved session wins for this open; the page then saves to the profile."}, "state": {"type": "string", "description": "Start from the session that save_state or ensure_session saved under this name, in this server."}, "file": {"type": "string", "description": "With state: read the session from this file when it is not in memory. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "report": {"type": "boolean", "description": "Return the full JSON report of the open step (steps, console, network) instead of the receipt. It can be large."}, "fresh": {"type": "boolean", "description": "Use a clean network client for this open: no cached replies and no open connections from earlier opens. The default shares one client between opens, so a script or style sheet that an earlier open loaded (with a fresh Cache-Control) is not fetched again. Cookies and storage are always the page's own."}})), &["url"]),
+            "description": "Start a live session: load URL in the bare browser. URL is an http(s) URL, about:blank (an empty page: build it with eval or act), a data: URL (a page in the URL: the first # starts the fragment, so write %23 for a # in the page), or a file: URL (only when the user started this server with --file-root DIR or BARE_FILE_ROOT=DIR: then only the files under DIR open, and the page loads its own scripts, style sheets and pictures from there; no argument of this tool turns it on). A new open ends the old session; it keeps the HTTP cache and the connections of the earlier opens unless fresh is true. Device options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission) make the page a phone, a dark page, a French page in Paris, a page at a position and so on, for this session: change them with emulate. A new open starts a new session with only the options of its own call, so pass them again. Returns a short receipt: ok or the failure, the time, a redirect, not ready, script errors and failed requests.",
+            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (file: needs --file-root or BARE_FILE_ROOT on the server)."}, "profile": {"type": "string", "description": "The profile on disk that keeps the cookies and localStorage between processes: a name, or a path. Default: the profile default; when another process holds it, the session is in memory and the receipt says so. With state, the saved session wins for this open; the page then saves to the profile."}, "state": {"type": "string", "description": "Start from the session that save_state or ensure_session saved under this name, in this server."}, "file": {"type": "string", "description": "With state: read the session from this file when it is not in memory. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "report": {"type": "boolean", "description": "Return the full JSON report of the open step (steps, console, network) instead of the receipt. It can be large."}, "fresh": {"type": "boolean", "description": "Use a clean network client for this open: no cached replies and no open connections from earlier opens. The default shares one client between opens, so a script or style sheet that an earlier open loaded (with a fresh Cache-Control) is not fetched again. Cookies and storage are always the page's own."}})), &["url"]),
         },
         {
             "name": "step",
@@ -2069,8 +2106,8 @@ fn tools() -> Value {
                 }, "description": "Counts and refs from the full-page observation used for the receipt."},
                 "failure": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "next_action": {"type": "string"}, "input_dispatched": {"type": "string", "enum": ["no", "unknown"]}}, "required": ["code", "message", "next_action", "input_dispatched"]}
             }, "required": ["action_status", "page_status", "verification"]},
-            "description": "Act on the live page like a user and get a short receipt (ok, or the failure with a hint, up to 3 script error lines for uncaught errors, new console errors and failed requests, navigation, dialogs and the answer given, tabs the page opened: \"opened tab: main~2 URL\" is a new session that you read with session=main~2 and end with close), then what changed on the page (only the lines marked *, with the lines that hold them; the whole outline after a navigation or with diff false). Ops: click, fill (clears the field, then inserts text as one edit with no key events, like Playwright fill: one render on a heavy React form; use it for plain fields; last_key true types the last character as a key, for autocomplete), type (clears the field, then types text one key at a time; \\n is Enter; for fields that need keys: autocomplete, masks; each key runs the page handlers, so on a heavy form a long text costs one render per character: use fill for long text), press (key: Enter, Escape, Tab, Control+a; with ref it acts on that element, and Enter in a form field submits the form), scroll (dy pixels, over ref or the page), goto (url), reload, back, forward (the history), wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = the option label or value; options = several for a multiple select; fires input and change), check and uncheck (a checkbox, a radio, or an ARIA role=switch, checkbox or radio with aria-checked; clicks only when the state differs), hover (pointer over the element: :hover and mouseenter), dblclick, upload (files = local paths for an <input type=file>, at most 100 MiB each; a hidden input needs loc css=\"input[type=file]\"). The action waits for the element up to the timeout_ms that open set (act takes no timeout_ms).",
-            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page, as its snapshot line names it: f1, or f1>f2 for a frame in a frame. The call then works on that page: its own refs, its own outline."}, "corrects": {"type": "string", "description": "An incorrect candidate ref from the latest ranked find. Requires a distinct target ref and a passing expect check to record feedback."}, "expect": {"type": "string", "description": "Optional postconditions: one or more expect step lines (no JavaScript). Validated before the action. A failed check keeps action_status completed: inspect before retrying."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "For select: several options of a multiple select."}, "files": {"type": "array", "items": {"type": "string"}, "description": "For upload: local file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "How to answer alert, confirm and prompt dialogs that the action opens. Default accept. The receipt lists each one."}, "prompt_text": {"type": "string", "description": "The answer of an accepted prompt. Default: the default value of the prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "loc": {"type": "string", "description": "A step locator instead of ref: role=button name=\"Save\", label=\"Email\", text=\"x\", css=\"...\". Add nth=N to pick rendered match N (from 0) when several match."}, "text": {"type": "string", "description": "For type and fill. A date or time field takes its value format: 2026-11-18, 2026-11, 2026-W47, 10:30 or 2026-11-18T10:30."}, "last_key": {"type": "boolean", "description": "For fill: type the last character as a key (autocomplete sees a key). Default false."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true: add the changes of the page after the action."}, "diff": {"type": "boolean", "description": "Default true. False: add the whole outline instead of the changes."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
+            "description": "Act on the live page like a user and get a short receipt (ok, or the failure with a hint, up to 3 script error lines for uncaught errors, new console errors and failed requests, navigation, dialogs and the answer given, tabs the page opened: \"opened tab: main~2 URL\" is a new session that you read with session=main~2 and end with close), then what changed on the page (only the lines marked *, with the lines that hold them; the whole outline after a navigation or with diff false). Ops: click (with touch emulation it is one tap: pointerdown, touchstart, pointerup, touchend, then mousedown, mouseup and click, and a listener that cancels touchstart or touchend stops the mouse events), fill (clears the field, then inserts text as one edit with no key events, like Playwright fill: one render on a heavy React form; use it for plain fields; last_key true types the last character as a key, for autocomplete), type (clears the field, then types text one key at a time; \\n is Enter; for fields that need keys: autocomplete, masks; each key runs the page handlers, so on a heavy form a long text costs one render per character: use fill for long text), press (key: Enter, Escape, Tab, Control+a; with ref it acts on that element, and Enter in a form field submits the form), scroll (dy pixels, over ref or the page), goto (url), reload, back, forward (the history), wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = the option label or value; options = several for a multiple select; fires input and change), check and uncheck (a checkbox, a radio, or an ARIA role=switch, checkbox or radio with aria-checked; clicks only when the state differs), hover (pointer over the element: :hover and mouseenter; with touch emulation it sends no event), dblclick (two taps with touch emulation), drag (ref or loc is the source, to_ref or to_loc the target: the pointer presses the source, moves to the target in steps and releases; pointerdown, pointermove and pointerup reach the page, as a slider or a sortable list needs; when the source is draggable=\"true\", a link or an image, the page gets the HTML drag events: dragstart, drag, dragenter, dragover, drop and dragend, with a working DataTransfer, and no pointerup, mouseup or click, as in Chrome; a drop needs a dragover listener that calls preventDefault), upload (files = local paths for an <input type=file>, at most 100 MiB each; a hidden input needs loc css=\"input[type=file]\"). The action waits for the element up to the timeout_ms that open set (act takes no timeout_ms).",
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page, as its snapshot line names it: f1, or f1>f2 for a frame in a frame. The call then works on that page: its own refs, its own outline."}, "corrects": {"type": "string", "description": "An incorrect candidate ref from the latest ranked find. Requires a distinct target ref and a passing expect check to record feedback."}, "expect": {"type": "string", "description": "Optional postconditions: one or more expect step lines (no JavaScript). Validated before the action. A failed check keeps action_status completed: inspect before retrying."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "For select: several options of a multiple select."}, "files": {"type": "array", "items": {"type": "string"}, "description": "For upload: local file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "How to answer alert, confirm and prompt dialogs that the action opens. Default accept. The receipt lists each one."}, "prompt_text": {"type": "string", "description": "The answer of an accepted prompt. Default: the default value of the prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "For drag: the ref of the element to drop on."}, "to_loc": {"type": "string", "description": "For drag: a step locator instead of to_ref."}, "loc": {"type": "string", "description": "A step locator instead of ref: role=button name=\"Save\", label=\"Email\", text=\"x\", css=\"...\". Add nth=N to pick rendered match N (from 0) when several match."}, "text": {"type": "string", "description": "For type and fill. A date or time field takes its value format: 2026-11-18, 2026-11, 2026-W47, 10:30 or 2026-11-18T10:30."}, "last_key": {"type": "boolean", "description": "For fill: type the last character as a key (autocomplete sees a key). Default false."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true: add the changes of the page after the action."}, "diff": {"type": "boolean", "description": "Default true. False: add the whole outline instead of the changes."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
         },
         {
             "name": "find",
@@ -2102,7 +2139,7 @@ fn tools() -> Value {
         },
         {
             "name": "emulate",
-            "description": "Change the device of the live session: the fields of open (device preset, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch) and the page size (width, height). Fields you leave out stay as they are; null clears one; reset clears all first. Media queries and matchMedia change at once and fire change at each MediaQueryList; devicePixelRatio, screen and the User-Agent of later requests change at once. A page that read navigator at boot keeps what it read: the reply names user_agent, is_mobile and has_touch in reload_to_apply when they changed, so reload the page. Returns the state in force. The state stays for later opens of this session.",
+            "description": "Change the device of the live session: the fields of open (device preset, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission) and the page size (width, height). Fields you leave out stay as they are; null clears one; reset clears all first. Media queries and matchMedia change at once and fire change at each MediaQueryList; devicePixelRatio, screen, the User-Agent and Accept-Language of later requests, the time zone and navigator.language change at once (languagechange fires); a new position or permission calls each geolocation watcher again and fires change at the geolocation PermissionStatus. A page that read navigator at boot keeps what it read: the reply names user_agent, is_mobile and has_touch in reload_to_apply when they changed, so reload the page. Returns the state in force. The state lasts until the session ends: a new open does not keep it.",
             "inputSchema": {"type": "object", "properties": extend(emulation::emulate_schema(), json!({"session": S})).as_object().expect("object").clone()},
         },
         {
@@ -2127,8 +2164,8 @@ fn tools() -> Value {
         },
         {
             "name": "diagnose",
-            "description": "A report of what is wrong with the live page, to paste into a bare issue: the document load, uncaught exceptions, missing engine features, failed requests by kind, requests pending over 5 s, an empty-render check, the page size, a facts section (documents loaded and what asked for each, the URL without its query, whether render waits for a stylesheet or failed, missing stylesheets, frame age, open WebSockets), and a verdict: site problem, bare gap, network or unclear, with the reason. Call it after a step failed.",
-            "inputSchema": {"type": "object", "properties": {"session": S}},
+            "description": "A report of what is wrong with the live page, to paste into a bare issue. It starts with `state:` (ready, loading, empty, error(<HTTP status>), blocked(captcha), login or unknown) and a `verdict:` (site problem, bare gap, network or unclear, with the reason) that reads the render first: a page that rendered is not a network failure for a failed subresource. Then three sections, each with its own finding: render (loaded or loading, DOM nodes, visible items, an empty-render check, readiness, missing stylesheets, open WebSockets), console (uncaught exceptions, missing engine features, console errors) and network (the document status, failed requests marked 1p or 3p for first or third party, requests pending over 5 s). Lists are bounded and URLs short. Call it after a step failed. open and act print `state:` in their receipt when it is not ready.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "sections": {"type": "array", "items": {"type": "string", "enum": ["render", "console", "network"]}, "description": "The sections to show (default all, without the long facts lines). Naming render adds its facts: documents loaded and why, the URL, frame age, sockets."}, "max_items": {"type": "integer", "description": "The most items in each list (default 3)."}}},
         },
         {
             "name": "downloads",

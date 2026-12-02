@@ -1135,7 +1135,7 @@ impl Net {
             if done.load(Ordering::Relaxed) >= lim.max_total_bytes {
                 return None;
             }
-            let r = resources::fetch(client, &target, &lim, deadline, retained, Some(&doc));
+            let r = get(client, &target, &lim, deadline, retained, &doc);
             if let Ok(r) = &r {
                 // Saturating: `usize::MAX` marks a page that is done (`Drop`).
                 let _ = done.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| Some(d.saturating_add(r.text.len())));
@@ -1148,7 +1148,7 @@ impl Net {
     fn fetch(&mut self, target: &resources::Target, lim: &Limits, deadline: Instant, retained: usize) -> Result<resources::Resource, LoadError> {
         self.direct.insert(Net::tag(target.expect, &target.url));
         if self.started.is_empty() {
-            return resources::fetch(&mut self.client, target, lim, deadline, retained, Some(&self.doc));
+            return get(&mut self.client, target, lim, deadline, retained, &self.doc);
         }
         let key = Net::key(target.expect, &target.url);
         self.born.remove(&key);
@@ -1161,12 +1161,17 @@ impl Net {
                     if r.text.len() > lim.max_total_bytes.saturating_sub(retained) { Err(LoadError::TotalTooLarge) } else { Ok(r) }
                 }
                 Some(Some(Err(e))) => Err(e),
-                Some(None) => resources::fetch(&mut self.client, target, lim, deadline, retained, Some(&self.doc)),
+                Some(None) => get(&mut self.client, target, lim, deadline, retained, &self.doc),
                 None => Err(LoadError::Network("a download thread failed".into())),
             },
-            None => resources::fetch(&mut self.client, target, lim, deadline, retained, Some(&self.doc)),
+            None => get(&mut self.client, target, lim, deadline, retained, &self.doc),
         }
     }
+}
+
+/// `resources::fetch` for the document `doc`, except that a `file:` document reads its own files (`browser_doc_file::subresource`).
+fn get(client: &mut Client, target: &resources::Target, lim: &Limits, deadline: Instant, retained: usize, doc: &Url) -> Result<resources::Resource, LoadError> {
+    crate::browser_doc_file::subresource(doc, target, lim, retained).unwrap_or_else(|| resources::fetch(client, target, lim, deadline, retained, Some(doc)))
 }
 
 impl Drop for Net {
@@ -1238,6 +1243,9 @@ fn fatal_of<E: Eng>(e: Fault<E>) -> Stop {
 }
 
 pub(crate) fn label(u: &Url) -> String {
+    if u.host == bare_url::FILE_HOST {
+        return format!("file://{}", u.path.split('?').next().unwrap_or(""));
+    }
     format!("{}://{}:{}{}", u.scheme, u.host, u.port, u.path.split('?').next().unwrap_or(""))
 }
 

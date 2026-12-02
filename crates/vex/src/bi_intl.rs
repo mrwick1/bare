@@ -12,7 +12,22 @@ use bare_intl::display_names::{IntlDn, dn_of};
 use bare_intl::number_options::{self, Options};
 use bare_intl::relative_time::{IntlRtf, rtf_parts};
 use bare_intl::{icu, intl};
-use std::{collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+thread_local! {
+    /// The tag that `new Intl.X()` takes when the page gives no locale (a page with an emulated locale). `None`: the built-in default.
+    static DEFAULT_TAG: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Set the default locale of the `Intl` constructors on this thread (`None`: the built-in one). `tag` is canonical (`canonical_locale`).
+pub fn set_default_locale(tag: Option<&str>) {
+    DEFAULT_TAG.with(|t| *t.borrow_mut() = tag.map(str::to_string));
+}
+
+/// The canonical form of a BCP 47 language tag (`en-us` is `en-US`), or `None` when it is not well formed.
+pub fn canonical_locale(tag: &str) -> Option<String> {
+    intl::canonical_tag(tag).ok()
+}
 
 #[path = "bi_intl_date.rs"]
 mod date;
@@ -31,6 +46,9 @@ mod plural_tests;
 #[cfg(test)]
 #[path = "bi_intl_supported_values_tests.rs"]
 mod supported_values_tests;
+#[cfg(test)]
+#[path = "bi_intl_number_locale_tests.rs"]
+mod number_locale_tests;
 
 pub(crate) static GLOBALS: &[Ent] = &[factory("Intl", namespace)];
 
@@ -179,6 +197,19 @@ fn constructor<const K: usize>(rt: &mut Realm) -> Value {
     // A table keeps the address of its prototype even if script replaces the constructor.
     rt.keep(ctor.value());
     ctor.value()
+}
+
+/// `Date.prototype.toLocaleString` (`kind` 0), `toLocaleDateString` (1) and `toLocaleTimeString` (2) with locales or options: the
+/// text of `Intl.DateTimeFormat(locales, options)` with the fields of the method as defaults (ECMA-402). `t` is not NaN.
+pub(crate) fn date_locale_text(rt: &mut Realm, t: f64, kind: u8, locales_arg: Value, options: Value) -> R<String> {
+    let tags = match DEFAULT_TAG.with(|t| t.borrow().clone()) {
+        Some(t) if locales_arg.is_undefined() => vec![t],
+        _ => locales(rt, locales_arg)?,
+    };
+    let loc = tags.iter().find_map(|t| intl::lookup(t)).unwrap_or(0);
+    let need = [date::DATE | date::TIME, date::DATE, date::TIME][kind as usize];
+    let f = date::new(&mut Reader::new(rt, options, TAGS[DATE])?, loc, &tags, (need, need))?;
+    date::text(rt, &f, t, None)
 }
 
 fn string(rt: &mut Realm, v: Value) -> R<String> {
@@ -350,12 +381,15 @@ fn construct<const K: usize>(rt: &mut Realm, _: Value, args: &[Value]) -> R<Valu
         let tag = locale_options(&mut opts, tag)?;
         return Ok(remember(rt, proto, Format::Locale(tag.into())));
     }
-    let tags = locales(rt, a0)?;
+    let tags = match DEFAULT_TAG.with(|t| t.borrow().clone()) {
+        Some(t) if a0.is_undefined() => vec![t],
+        _ => locales(rt, a0)?,
+    };
     let loc = tags.iter().find_map(|t| intl::lookup(t)).unwrap_or(0);
     let mut opts = Reader::new(rt, arg(args, 1), TAGS[K])?;
     let data = match K {
         COLL => Format::Collator(collator(&mut opts, &tags)?),
-        DATE => Format::Date(Rc::new(date::new(&mut opts, loc, &tags)?)),
+        DATE => Format::Date(Rc::new(date::new(&mut opts, loc, &tags, (date::DATE | date::TIME, date::DATE))?)),
         NAMES => {
             if !opts.opts.is_undefined() && Realm::obj(opts.opts).is_none() {
                 return Err(opts.type_error("Intl.DisplayNames options must be an object"));
@@ -483,6 +517,20 @@ pub(crate) fn locale_compare(rt: &mut Realm, this: Value, args: &[Value]) -> R<V
     let tags = locales(rt, arg(args, 1))?;
     let key = collator(&mut Reader::new(rt, arg(args, 2), "String.prototype.localeCompare")?, &tags)?;
     Ok(compare(rt, key, &left, &right))
+}
+
+/// `Number.prototype.toLocaleString` with locales or options: format `x` as `new Intl.NumberFormat(locales, options)` does.
+pub(crate) fn number_locale_string(rt: &mut Realm, x: f64, args: &[Value]) -> R<Value> {
+    let tags = locales(rt, arg(args, 0))?;
+    let loc = tags.iter().find_map(|t| intl::lookup(t)).unwrap_or(0);
+    let mut opts = Reader::new(rt, arg(args, 1), TAGS[NUMBER])?;
+    opts.locale_matcher()?;
+    let nu = opts.unicode_type("numberingSystem")?;
+    let gate = nu.filter(|s| !s.eq_ignore_ascii_case("latn")).map(|_| "Intl.NumberFormat option numberingSystem");
+    let f = number_options::initialize(&mut opts, TAGS[NUMBER], loc, gate)?;
+    let mut s = String::new();
+    rt.intl_state().icu.format(&f, icu::num_from_f64(x), icu::Out { s: &mut s, parts: None });
+    Ok(rt.string(&s))
 }
 
 fn name_of(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {

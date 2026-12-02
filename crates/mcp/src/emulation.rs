@@ -2,7 +2,7 @@
 //! The engine part is `bare::Emulation` (`docs/internal/design-emulation.md`).
 
 use crate::devices;
-use bare_drive::Emulation;
+use bare_drive::{Emulation, Geo};
 use serde_json::{Map, Value, json};
 
 /// The fields of `open` and `emulate` (not of `common`: the other tools keep their schema size). A JSON `null` clears a field.
@@ -15,6 +15,10 @@ pub(crate) fn schema() -> Value {
         "device_scale_factor": {"type": "number", "description": "devicePixelRatio and the resolution media feature, 0.5 to 8. Layout and screenshots stay at 1x."},
         "is_mobile": {"type": "boolean", "description": "userAgentData.mobile, sec-ch-ua-mobile, window.screen is the page size, and (pointer: coarse) unless has_touch is false."},
         "has_touch": {"type": "boolean", "description": "maxTouchPoints 5, ontouchstart, (pointer: coarse), (hover: none)."},
+        "locale": {"type": "string", "description": "A BCP 47 tag such as fr-CA: navigator.language and languages, Accept-Language on every request (also to localhost), and the default locale of Intl. Intl has data for English only, so other languages format as en-US. Date.toLocaleString, Number.toLocaleString and localeCompare do not follow it."},
+        "geolocation": {"type": "object", "properties": {"latitude": {"type": "number"}, "longitude": {"type": "number"}, "accuracy": {"type": "number", "description": "Metres, default 0."}}, "required": ["latitude", "longitude"], "description": "The position that navigator.geolocation gives. Without geolocation_permission, it grants the permission. A watcher of a live page gets the new position at once. null clears it (error code 2 when the permission is granted)."},
+        "geolocation_permission": {"type": "string", "enum": ["granted", "denied"], "description": "The permission geolocation, for every origin of the session (also navigator.permissions.query). Not saved in a profile. denied gives error code 1. With no value and no position, the permission of the origin applies, else denied."},
+        "timezone": {"type": "string", "description": "An IANA zone such as Asia/Kolkata: the local zone of Date and the default zone of Intl.DateTimeFormat. It applies at once; a page that read a value keeps it."},
     })
 }
 
@@ -107,6 +111,36 @@ pub(crate) fn from_args(args: &Value, base: Emulation, size: (u32, u32)) -> Resu
     if let Some(v) = boolean("has_touch")? {
         e.has_touch = v;
     }
+    for (k, set) in [("locale", &mut e.locale), ("timezone", &mut e.timezone)] {
+        match args.get(k) {
+            None => {}
+            Some(Value::Null) => *set = None,
+            Some(Value::String(s)) if s.is_empty() => *set = None,
+            Some(Value::String(s)) => {
+                let v = if k == "locale" { Emulation::locale_tag(s) } else { Emulation::zone_known(s).then(|| s.clone()) };
+                *set = Some(v.ok_or_else(|| if k == "locale" { format!("locale {s:?} is not a well formed BCP 47 tag, for example fr-CA") } else { format!("timezone {s:?} is not an IANA zone name, for example Asia/Kolkata") })?);
+            }
+            Some(_) => return Err(format!("{k} must be a text")),
+        }
+    }
+    match args.get("geolocation") {
+        None => {}
+        Some(Value::Null) => e.geolocation = None,
+        Some(v) => {
+            let n = |k: &str, lo: f64, hi: f64| v.get(k).and_then(Value::as_f64).filter(|x| (lo..=hi).contains(x));
+            let accuracy = match v.get("accuracy") {
+                None | Some(Value::Null) => Some(0.0),
+                Some(a) => a.as_f64().filter(|x| *x >= 0.0),
+            };
+            match (n("latitude", -90.0, 90.0), n("longitude", -180.0, 180.0), accuracy) {
+                (Some(latitude), Some(longitude), Some(accuracy)) => e.geolocation = Some(Geo { latitude, longitude, accuracy }),
+                _ => return Err("geolocation must be {latitude: -90 to 90, longitude: -180 to 180, accuracy: metres, 0 or more}".into()),
+            }
+        }
+    }
+    if let Some(v) = field("geolocation_permission", &["granted", "denied"])? {
+        e.geolocation_permission = v.map(|p| p == "granted");
+    }
     // A mobile page with no device screen reports its own size, as a phone does.
     if e.is_mobile && e.screen.is_none() {
         let s = new_size.unwrap_or(size);
@@ -127,6 +161,10 @@ pub(crate) fn state(e: &Emulation, size: (u32, u32)) -> Value {
     o.insert("is_mobile".into(), json!(e.is_mobile));
     o.insert("has_touch".into(), json!(e.touch()));
     o.insert("screen".into(), json!(e.screen.map(|s| [s.0, s.1])));
+    o.insert("locale".into(), json!(e.locale));
+    o.insert("timezone".into(), json!(e.timezone));
+    o.insert("geolocation".into(), json!(e.geolocation.map(|g| json!({"latitude": g.latitude, "longitude": g.longitude, "accuracy": g.accuracy}))));
+    o.insert("geolocation_permission".into(), json!(e.geolocation_permission.map(|p| if p { "granted" } else { "denied" })));
     Value::Object(o)
 }
 

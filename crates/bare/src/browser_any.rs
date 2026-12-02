@@ -129,6 +129,7 @@ macro_rules! fwd_try {
 fwd! {
     (&) fn blocks_settle(limit: f64) -> bool;
     (&) fn settle_blocker(limit: f64) -> Option<(String, f64)>;
+    (&) fn has_touch() -> bool;
     (&) fn document() -> Rc<RefCell<Document>>;
     (&) fn document_url() -> Option<String>;
     (&) fn document_origin() -> String;
@@ -173,6 +174,8 @@ fwd! {
     (&) fn selected_labels(select: NodeId) -> Option<Vec<String>>;
     (&) fn selected_option(select: NodeId) -> Option<NodeId>;
     (&) fn selecting() -> Option<NodeId>;
+    (&) fn dragging() -> bool;
+    (&) fn drag_source(node: NodeId) -> Option<NodeId>;
     (&mut) fn set_scroll(s: Scroll);
     (&mut) fn take_download_request() -> Option<DownloadRequest>;
     (&mut) fn take_fetch_diagnostics() -> Vec<String>;
@@ -206,10 +209,14 @@ fwd_try! {
     (&mut) fn close_notification(id: u64) -> bool;
     (&mut) fn set_permission(origin: &str, name: &str, to: Option<crate::browser_navigation::Permission>) -> usize;
     (&mut) fn ui_drag_select(caret: u32) -> UiOutcome;
+    (&mut) fn ui_drag_start(src: NodeId, p: Pointer) -> UiOutcome;
+    (&mut) fn ui_drag_over(to: Option<NodeId>, p: Pointer) -> UiOutcome;
+    (&mut) fn ui_drag_end(p: Pointer) -> UiOutcome;
     (&mut) fn ui_insert_text(text: &str) -> UiOutcome;
     (&mut) fn ui_key(k: KeyInput, down: bool) -> UiOutcome;
     (&mut) fn ui_paste(items: Vec<(String, Vec<u8>)>) -> UiOutcome;
     (&mut) fn ui_key_at(k: KeyInput, down: bool, caret: Option<u32>) -> UiOutcome;
+    (&mut) fn ui_tap(target: Option<NodeId>, p: Pointer, count: u32) -> UiOutcome;
     (&mut) fn ui_pointer_button(target: Option<NodeId>, p: Pointer, button: u8, pressed: bool, caret: Option<u32>) -> UiOutcome;
     (&mut) fn ui_pointer_leave(p: Pointer) -> UiOutcome;
     (&mut) fn ui_pointer_move(target: Option<NodeId>, p: Pointer) -> UiOutcome;
