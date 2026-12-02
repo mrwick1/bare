@@ -87,6 +87,12 @@ impl Query {
         q.intersection(&have).count() as f64 / q.len().max(1) as f64
     }
 
+    /// The count of words that the texts have together and the query lacks: a qualifier such as "Annex" in "Red Atlas Annex".
+    pub fn extra(&self, texts: &[&str], button: bool) -> usize {
+        let have: HashSet<String> = texts.iter().flat_map(|t| words(t, button)).collect();
+        have.difference(self.side(button)).count()
+    }
+
     /// The text has the words of the query and no more.
     pub fn exact(&self, text: &str, button: bool) -> bool {
         let w = words(text, button);
@@ -120,16 +126,17 @@ pub fn status(any_name: bool, top_name: bool, margin: Option<f64>, coverage: f64
     }
 }
 
-/// The fixed bin edges of the eight find features, in the order of `snap::Features::binned`: role, name and context overlap, margin,
-/// tied-best count, candidate count, coverage, exact name. A value goes in bin `n` when `n` edges are at or below it, so a feature has
+/// The fixed bin edges of the nine find features, in the order of `snap::Features::binned`: role, name and context overlap, margin,
+/// tied-best count, candidate count, coverage, exact name, words of the name and context that the query lacks. A value goes in bin `n` when `n` edges are at or below it, so a feature has
 /// at most 8 bins. Training and inference share this table.
-pub const BIN_EDGES: [&[f64]; 8] = [
+pub const BIN_EDGES: [&[f64]; 9] = [
     OVERLAP, OVERLAP, OVERLAP,
     &[1e-9, 0.25, 0.5, 0.75, 1.0, 2.0, 3.0],
     &[2.0, 3.0, 4.0, 5.0],
     &[2.0, 3.0, 4.0, 6.0, 11.0, 21.0, 41.0],
     OVERLAP,
     &[1.0],
+    &[1.0, 2.0, 3.0, 5.0, 8.0],
 ];
 const OVERLAP: &[f64] = &[1e-9, 0.3, 0.5, 0.6, 0.8, 1.0 - 1e-9];
 

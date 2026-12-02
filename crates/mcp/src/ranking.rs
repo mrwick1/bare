@@ -14,6 +14,7 @@ pub(crate) fn status(info: &MatchInfo) -> Value {
         out["features"] = json!({
             "role_overlap": f.role_overlap, "name_overlap": f.name_overlap, "context_overlap": f.context_overlap,
             "margin": f.margin, "tied_best": f.tied_best, "candidates": f.candidates, "coverage": f.coverage, "exact_name": f.exact_name as u8,
+            "extra_words": f.extra_words,
         });
     }
     out
