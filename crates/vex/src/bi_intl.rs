@@ -12,7 +12,22 @@ use bare_intl::display_names::{IntlDn, dn_of};
 use bare_intl::number_options::{self, Options};
 use bare_intl::relative_time::{IntlRtf, rtf_parts};
 use bare_intl::{icu, intl};
-use std::{collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+thread_local! {
+    /// The tag that `new Intl.X()` takes when the page gives no locale (a page with an emulated locale). `None`: the built-in default.
+    static DEFAULT_TAG: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Set the default locale of the `Intl` constructors on this thread (`None`: the built-in one). `tag` is canonical (`canonical_locale`).
+pub fn set_default_locale(tag: Option<&str>) {
+    DEFAULT_TAG.with(|t| *t.borrow_mut() = tag.map(str::to_string));
+}
+
+/// The canonical form of a BCP 47 language tag (`en-us` is `en-US`), or `None` when it is not well formed.
+pub fn canonical_locale(tag: &str) -> Option<String> {
+    intl::canonical_tag(tag).ok()
+}
 
 #[path = "bi_intl_date.rs"]
 mod date;
@@ -350,7 +365,10 @@ fn construct<const K: usize>(rt: &mut Realm, _: Value, args: &[Value]) -> R<Valu
         let tag = locale_options(&mut opts, tag)?;
         return Ok(remember(rt, proto, Format::Locale(tag.into())));
     }
-    let tags = locales(rt, a0)?;
+    let tags = match DEFAULT_TAG.with(|t| t.borrow().clone()) {
+        Some(t) if a0.is_undefined() => vec![t],
+        _ => locales(rt, a0)?,
+    };
     let loc = tags.iter().find_map(|t| intl::lookup(t)).unwrap_or(0);
     let mut opts = Reader::new(rt, arg(args, 1), TAGS[K])?;
     let data = match K {

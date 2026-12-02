@@ -143,6 +143,25 @@ pub(crate) fn local() -> Rc<Local> {
     })
 }
 
+/// Set the local zone of this thread (`None`: the zone of the machine again). A page does it for an emulated timezone, on the thread that
+/// runs its scripts. `false` when `name` is not a zone, and then nothing changes.
+pub fn set_zone(name: Option<&str>) -> bool {
+    let z = match name {
+        Some(n) => match zone_named(n) {
+            Some(z) => Some(Rc::new(z)),
+            None => return false,
+        },
+        None => None,
+    };
+    LOCAL.with(|c| *c.borrow_mut() = z);
+    true
+}
+
+/// Is `name` a zone that `set_zone` takes?
+pub fn is_zone(name: &str) -> bool {
+    zone_named(name).is_some()
+}
+
 /// Set the local zone of this thread (for tests). `false` when `name` is not a zone.
 #[cfg(test)]
 pub(crate) fn set_local_zone(name: &str) -> bool {

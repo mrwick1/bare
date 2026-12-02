@@ -87,7 +87,8 @@ Each live session of `bare-mcp` has its own worker thread (`main.rs:341`). A win
 (`control.rs`, "Transport"). The rule cache and the `Date` zone are thread-locals. So a thread-local is per session, if a new `open`
 on the same thread resets it. The engine can also use helper threads (parse-ahead, fetch workers). Checked in a1: none of them
 evaluates a media query. A Web Worker runs on its own thread with its own `Dom` and thread-locals, so it takes the emulation explicitly
-(`browser_child_thread.rs`). The local zone is not checked yet (PR b).
+(`browser_child_thread.rs`). Checked in b: the local zone (`bi_date::local`) is read only by `Date` and `Intl.DateTimeFormat` calls of a script, on the
+thread of that script. Parse-ahead, the fetch threads, the download threads and the WebSocket threads run no script, so none reads it.
 
 ## 3. Limits found that change the design
 
@@ -239,10 +240,11 @@ Item 5 is the largest part. It is its own PR (PR a2), so a1 stays small. Without
   "Android". If it has "iPhone" or "iPad", `userAgentData` is `undefined` and the client hints are not sent (Safari has none). That
   is the default. The owner may prefer to keep Chrome hints for every string. See section 11, question 2.
 - Locale: `navigator.language` is the first tag, `navigator.languages` is the list (the tag, then its language alone, as the default
-  `en-US`, `en` is now). `Accept-Language` is `tag,lang;q=0.9`. The `Intl` default tag is the tag. For a tag with no data, `resolvedOptions().locale` is
-  the tag and the format data is `en-US` (limit 1 of section 3; to verify what `resolvedOptions` says today for an unsupported tag). Send
-  `Accept-Language` also to loopback when set (limit 5).
-- Timezone: one call to `bi_date::set_local_zone`. Both `Date` and `Intl.DateTimeFormat` read it. An invalid name is an error
+  `en-US`, `en` is now). `Accept-Language` is `tag,lang;q=0.9`. The `Intl` default tag is the tag. For a tag with no data, the format data is `en-US` (limit 1 of section 3).
+  Checked in b: `Intl.DateTimeFormat().resolvedOptions().locale` says `en-US` for `fr-CA`, not the tag. That follows ECMA-402 (the locale it resolved).
+  `Intl.NumberFormat` has no `resolvedOptions` today. The tag reaches an `Intl` object only when the page gives no locale. Send
+  `Accept-Language` also to loopback when set (limit 5). Built in b: `Identity::accept_language` is sent to every host, loopback too.
+- Timezone: `bare_vex::set_zone` (built in b; `bi_date::set_local_zone` is test only). Both `Date` and `Intl.DateTimeFormat` read it. An invalid name is an error
   from the tool, as Playwright gives.
 
 ## 8. Geolocation
