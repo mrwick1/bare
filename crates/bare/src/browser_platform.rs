@@ -468,14 +468,14 @@ impl<E: Eng> Browser<E> {
         // Evaluate and store all states first, as the standard does, then fire.
         let changed = self.it.host_scope_o(|it| {
             let mut changed = Vec::new();
-            for &(_, o) in &order {
+            for &(seq, o) in &order {
                 let q = dom.plat.s.borrow().mql[&o].q.clone();
                 let now = dom.media_eval(it, &q)?;
                 let mut s = dom.plat.s.borrow_mut();
                 let m = s.mql.get_mut(&o).expect("listed");
                 if m.matches != now {
                     m.matches = now;
-                    changed.push((o, q));
+                    changed.push((seq, o, q));
                 }
             }
             Ok(changed)
@@ -483,9 +483,11 @@ impl<E: Eng> Browser<E> {
         let was = std::mem::replace(&mut dom.st.borrow_mut().driver, true);
         let mut fired = 0;
         let mut result = Ok(());
-        for (o, q) in changed {
+        for (seq, o, q) in changed {
+            // A listener that ran before can free a list whose listeners it removed: the collector drops its entry, and a new list
+            // can take its slot. A freed list gets no event.
+            let Some(now) = dom.plat.s.borrow().mql.get(&o).filter(|m| m.seq == seq).map(|m| m.matches) else { continue };
             let r = self.it.host_scope_o(|it| {
-                let now = dom.plat.s.borrow().mql[&o].matches;
                 let e = dom.new_event(it, "change", false, false, false, None)?;
                 let (km, kq) = (dom.key(it, "matches")?, dom.key(it, "media")?);
                 let media = dom.js_str(it, &q)?;
