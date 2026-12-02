@@ -149,6 +149,10 @@ pub(crate) fn data_url(url: &str) -> Option<Vec<u8>> {
 
 /// The body of `url`, with the cache of the client. At most `bare_image::MAX_BYTES`. `doc` is the document URL, for `Referer`.
 fn download(client: &mut Client, url: &str, doc: Option<&Url>) -> Option<Vec<u8>> {
+    // A `file:` document reads the file under the file root. No other document does.
+    if crate::browser_doc_file::is_file(url) {
+        return doc.is_some_and(|d| d.host == bare_url::FILE_HOST).then(|| crate::browser_doc_file::read(url, bare_image::MAX_BYTES).ok()).flatten().map(|(b, _)| b);
+    }
     let mut url = Url::parse(url).ok()?;
     for _ in 0..5 {
         let referer = doc.and_then(|d| crate::resources::referrer(d, &url));

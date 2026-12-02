@@ -19,7 +19,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// The shared file root of the session tests. The first call sets it for the process.
-fn shared_root() -> &'static Path {
+pub(crate) fn shared_root() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let dir = scratch("shared");
@@ -28,22 +28,22 @@ fn shared_root() -> &'static Path {
     })
 }
 
-fn url_of(path: &Path) -> String {
+pub(crate) fn url_of(path: &Path) -> String {
     format!("file://{}", path.display())
 }
 
-fn cfg(url: &str) -> SessionConfig {
+pub(crate) fn cfg(url: &str) -> SessionConfig {
     let mut c = SessionConfig::new(url);
     c.virtual_clock = true;
     c.page.quiet = Duration::from_millis(100);
     c
 }
 
-fn js(s: &mut Session, src: &str) -> String {
+pub(crate) fn js(s: &mut Session, src: &str) -> String {
     s.browser().expect("a document").script_text(src).expect("the script ran").1
 }
 
-fn settled(r: SessionResult) {
+pub(crate) fn settled(r: SessionResult) {
     assert_eq!(r.stop, SessionStop::Page(crate::Stop::Settled), "{r:?}");
 }
 
