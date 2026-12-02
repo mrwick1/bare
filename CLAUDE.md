@@ -41,7 +41,7 @@ A limit or a budget that protects against a slow algorithm is a sign of a design
 ## Merge flow (owner, 2026-11-21, rapid mode)
 
 - Every PR merges through `tools/ship.sh`, also for unsafe, GC and trait changes. The script is the gate: `cargo check` of the changed crates and `t`. Miri does not run: a change to an unsafe module of Vex runs `cargo +nightly miri test -p bare-vex --lib -- <module>::` by hand. The owner's session reviews after merge and opens a fix PR when needed.
-- `tools/release.sh` tags the next version. The release workflow builds, runs the offstage gate and publishes. `tools/ship.sh --release` merges and releases in one command.
+- `tools/release.sh` tags the next version. It pushes the tag, then runs `tools/release-local.sh`, which builds on this machine, runs the offstage gate and publishes with `gh release create`. There is no GitHub Actions. `tools/release-local.sh --dry-run TAG` builds and runs the gate without publishing. `tools/ship.sh --release` merges and releases in one command.
 - Stacked PRs are allowed. Retarget a stacked PR to main when its base merges.
 - Each PR merges origin/main right before its final push and solves its own conflicts.
 - A PR does not change `tools/fixtures/js/test262-js2-baseline.txt`. It gives its test262 counts in its progress file. The owner's session writes the baseline on main together with the full cost matrix.
