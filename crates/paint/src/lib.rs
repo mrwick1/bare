@@ -287,15 +287,34 @@ fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: [f32;
     let [a, b, c, d] = [m[0] as i32, m[1] as i32, m[2] as i32, m[3] as i32];
     let (e, f) = (m[4] as i32 + off.0 + if a + c < 0 { -1 } else { 0 }, m[5] as i32 + off.1 + if b + d < 0 { -1 } else { 0 });
     let dest = |x: i32, y: i32| (a * x + c * y + e, b * x + d * y + f);
+    let cw = canvas.width as i32;
+    // Each row of the bitmap is a straight run of pixels of the canvas: the step is `(a, b)` for a pixel to the right. A run that is
+    // inside `inside` has no test for each pixel: both ends are in, and the region is a box.
+    let run = |by: usize, inside: IRect| {
+        let (x, y) = dest(r.x0, r.y0 + by as i32);
+        let (x1, y1) = (x + a * (w as i32 - 1), y + b * (w as i32 - 1));
+        let whole = [x, x1].iter().all(|&v| inside.x0 <= v && v < inside.x1) && [y, y1].iter().all(|&v| inside.y0 <= v && v < inside.y1);
+        (x, y, whole)
+    };
     let mut px = st.spare.pop().unwrap_or_default();
     px.clear();
     px.resize(w * h, 0xffff_ffff);
-    let cw = canvas.width as i32;
+    let step = (b * cw + a) as isize;
     for by in 0..h {
-        for bx in 0..w {
-            let (x, y) = dest(r.x0 + bx as i32, r.y0 + by as i32);
-            if bounds.x0 <= x && x < bounds.x1 && bounds.y0 <= y && y < bounds.y1 {
-                px[by * w + bx] = canvas.pixels[(y * cw + x) as usize];
+        let (x, y, whole) = run(by, bounds);
+        let row = &mut px[by * w..(by + 1) * w];
+        if whole {
+            let mut i = (y * cw + x) as isize;
+            for p in row {
+                *p = canvas.pixels[i as usize];
+                i += step;
+            }
+        } else {
+            for (bx, p) in row.iter_mut().enumerate() {
+                let (x, y) = (x + a * bx as i32, y + b * bx as i32);
+                if bounds.x0 <= x && x < bounds.x1 && bounds.y0 <= y && y < bounds.y1 {
+                    *p = canvas.pixels[(y * cw + x) as usize];
+                }
             }
         }
     }
@@ -306,10 +325,20 @@ fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: [f32;
     let region = clip.intersect(bounds);
     let px = sub.pixels.into_vec();
     for by in 0..h {
-        for bx in 0..w {
-            let (x, y) = dest(r.x0 + bx as i32, r.y0 + by as i32);
-            if region.x0 <= x && x < region.x1 && region.y0 <= y && y < region.y1 {
-                canvas.pixels[(y * cw + x) as usize] = px[by * w + bx];
+        let (x, y, whole) = run(by, region);
+        let row = &px[by * w..(by + 1) * w];
+        if whole {
+            let mut i = (y * cw + x) as isize;
+            for &p in row {
+                canvas.pixels[i as usize] = p;
+                i += step;
+            }
+        } else {
+            for (bx, &p) in row.iter().enumerate() {
+                let (x, y) = (x + a * bx as i32, y + b * bx as i32);
+                if region.x0 <= x && x < region.x1 && region.y0 <= y && y < region.y1 {
+                    canvas.pixels[(y * cw + x) as usize] = p;
+                }
             }
         }
     }
