@@ -139,3 +139,41 @@ fn a_bad_since_is_an_error() {
         assert!(err && text.contains("since"), "{text}");
     }
 }
+
+/// 120 buttons in a list, so that a bound cuts the outline (buttons do not fold, links do).
+fn buttons_page() -> String {
+    let buttons: String = (0..120).map(|i| format!("<li><button>Action number {i} of the toolbar</button></li>")).collect();
+    format!("<!doctype html><title>Tools</title><body><h1>Tools</h1><ul>{buttons}</ul></body>")
+}
+
+#[test]
+fn max_chars_bounds_the_whole_reply_and_the_cut_line_names_the_rest() {
+    let base = serve(vec![("/", buttons_page())]);
+    let mut s = Server::start();
+    open(&mut s, &base);
+    for max in [400, 1000, 3000] {
+        let out = s.tool("snapshot", json!({"session": "t", "max_chars": max}));
+        assert!(out.len() <= max, "{} chars for max {max}: {out}", out.len());
+        let cut = out.lines().find(|l| l.contains("lines cut")).unwrap_or_else(|| panic!("no cut line in {out}"));
+        assert!(cut.contains("snapshot root=e") && cut.contains("snapshot offset="), "{cut}");
+    }
+}
+
+#[test]
+fn the_cut_line_calls_reach_the_rest() {
+    let base = serve(vec![("/", buttons_page())]);
+    let mut s = Server::start();
+    open(&mut s, &base);
+    let out = s.tool("snapshot", json!({"session": "t", "max_chars": 1000}));
+    let cut = out.lines().find(|l| l.contains("lines cut")).unwrap();
+    let root = cut.split("root=").nth(1).unwrap().split([' ', ',']).next().unwrap().to_string();
+    let offset: u64 = cut.split("offset=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    // The root call gives the container with all its buttons, and it obeys max_chars too.
+    let whole = s.tool("snapshot", json!({"session": "t", "root": root, "max_chars": 100_000}));
+    assert!(whole.contains("Action number 119 of the toolbar") && !whole.contains("lines cut"), "{whole}");
+    let bounded = s.tool("snapshot", json!({"session": "t", "root": root, "max_chars": 800}));
+    assert!(bounded.len() <= 800 && bounded.contains("lines cut"), "{bounded}");
+    // The offset call starts where the cut began.
+    let next = s.tool("snapshot", json!({"session": "t", "offset": offset, "max_chars": 100_000}));
+    assert!(next.contains("Action number 119 of the toolbar"), "{next}");
+}
