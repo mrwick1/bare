@@ -1455,6 +1455,28 @@ impl Server {
         json!({"content": [{"type": "text", "text": text}, {"type": "text", "text": status.to_string()}], "structuredContent": status, "isError": error})
     }
 
+    /// `act query=`: the ranked find of `find query=`. A `supported` match gives its ref and snapshot line. Else the call fails before any
+    /// input, with the top three matches as snapshot lines, so that the next call can use `ref`.
+    fn act_query(&mut self, args: &Value) -> Result<(u32, String), Failure> {
+        let mut a = json!({"query": args["query"]});
+        for k in ["session", "frame"] {
+            if let Some(v) = args.get(k) {
+                a[k] = v.clone();
+            }
+        }
+        let (text, info) = self.find(&a).map_err(|f| Failure { input: "no", ..f })?;
+        let mut lines = text.lines().skip(1).take_while(|l| !l.starts_with("ambiguous between"));
+        let top = lines.next().map(str::trim).and_then(|l| Some((l.strip_prefix("[e")?.split_once(']')?.0.parse().ok()?, l)));
+        match (top, info.as_ref().and_then(|i| i["match_status"].as_str())) {
+            (Some((r, l)), Some("supported")) => Ok((r, l.to_string())),
+            (top, status) => {
+                let list: Vec<&str> = top.map(|(_, l)| l).into_iter().chain(lines.map(str::trim)).take(3).collect();
+                let text = format!("query {:?} is not a confident match ({}): call act with ref=\n{}", args["query"].as_str().unwrap_or(""), status.unwrap_or("no match"), list.join("\n"));
+                Err(Failure { text, code: Some("ambiguous_target"), detail: None, scope_refs: Vec::new(), input: "no" })
+            }
+        }
+    }
+
     fn act_inner(&mut self, args: &Value, outcome: &mut ActionOutcome) -> Result<String, Failure> {
         // Validate every assertion before the operation can change the page.
         let expect = match args.get("expect") {
@@ -1470,6 +1492,11 @@ impl Server {
             }
         };
 
+        let queried = match args.get("query") {
+            None => None,
+            Some(_) if args.get("ref").is_some() || args.get("loc").is_some() => return Err(Failure::args("give one of ref, loc or query")),
+            Some(_) => Some(self.act_query(args)?),
+        };
         let (line, accept) = (|| -> Result<(String, bool), String> {
         let op = args.get("op").and_then(Value::as_str).unwrap_or("click");
         let target = match (args.get("ref").and_then(Value::as_str), args.get("loc").and_then(Value::as_str)) {
@@ -1478,7 +1505,7 @@ impl Server {
                 Some(f) => format!("frame={f} {l}"),
                 None => l.to_string(),
             },
-            (None, None) => String::new(),
+            (None, None) => queried.as_ref().map_or(String::new(), |(r, _)| format!("ref=e{r}")),
         };
         let text = args.get("text").and_then(Value::as_str).unwrap_or("");
         // `text` is for the ops that type or pick; on another op it is most likely the answer to a prompt, which is `prompt_text`.
@@ -1553,7 +1580,10 @@ impl Server {
             return Err("cancelled".into());
         }
         let mark = self.live_mut(args)?.session.hist.mark();
-        let mut out = receipt;
+        let mut out = match queried {
+            Some((_, line)) => format!("target: {line}\n{receipt}"),
+            None => receipt,
+        };
         if ok
             && let Some(expect) = expect {
                 outcome.verification = "unknown";
@@ -2196,7 +2226,7 @@ fn tools() -> Value {
                 "failure": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "next_action": {"type": "string"}, "input_dispatched": {"type": "string", "enum": ["no", "unknown"]}}, "required": ["code", "message", "next_action", "input_dispatched"]}
             }, "required": ["action_status", "page_status", "verification"]},
             "description": "Act on the live page like a user. Returns a receipt (ok or the failure with a hint, errors, navigation, dialogs; a tab the page opens is \"opened tab: main~2 URL\": use session=main~2, end it with close), then the page changes (lines marked *; a page card after navigation, the whole outline with diff false). Ops: click (one tap with touch emulation), fill (clears, inserts text as one edit), type (clears, one key per character, \\n is Enter), press (key; with ref, on that element), scroll (dy), goto (url), wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = option label or value; options: several), drag (to_ref or to_loc), upload (files; a hidden input needs loc css=\"input[type=file]\"). Waits up to open's timeout_ms.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "corrects": {"type": "string", "description": "A wrong ref from the last ranked find; needs another target and expect."}, "expect": {"type": "string", "description": "Postconditions: expect steps without JavaScript, e.g. expect title=\"Saved\"."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "select: several options."}, "files": {"type": "array", "items": {"type": "string"}, "description": "upload: file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "Default accept."}, "prompt_text": {"type": "string", "description": "Answer of a prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "drag target."}, "to_loc": {"type": "string", "description": "drag target locator."}, "loc": {"type": "string", "description": "Locator instead of ref: role=button name=\"Save\", label=\"Email\", css=\"...\"."}, "text": {"type": "string", "description": "Text. Date fields: 2026-11-18, 2026-W47, 10:30."}, "last_key": {"type": "boolean", "description": "fill: last character as a key."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "diff": {"type": "boolean", "description": "Default true. False: the whole outline."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "corrects": {"type": "string", "description": "A wrong ref from the last ranked find; needs another target and expect."}, "expect": {"type": "string", "description": "Postconditions: expect steps without JavaScript, e.g. expect title=\"Saved\"."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "select: several options."}, "files": {"type": "array", "items": {"type": "string"}, "description": "upload: file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "Default accept."}, "prompt_text": {"type": "string", "description": "Answer of a prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "drag target."}, "to_loc": {"type": "string", "description": "drag target locator."}, "loc": {"type": "string", "description": "Locator instead of ref: role=button name=\"Save\", label=\"Email\", css=\"...\"."}, "query": {"type": "string", "description": "Task phrase instead of ref, as in find: acts on a clear match, else fails with candidates."}, "text": {"type": "string", "description": "Text. Date fields: 2026-11-18, 2026-W47, 10:30."}, "last_key": {"type": "boolean", "description": "fill: last character as a key."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "diff": {"type": "boolean", "description": "Default true. False: the whole outline."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
         },
         {
             "name": "find",

@@ -75,7 +75,7 @@ impl From<bare_drive::snap::FindError> for Failure {
 pub fn next_action(code: &str) -> &'static str {
     match code {
         "stale_ref" | "detached" => "refresh_observation",
-        "ambiguous_scope" | "duplicate" | "not_editable" | "no_focus" | "focus_lost" => "refine_target",
+        "ambiguous_scope" | "ambiguous_target" | "duplicate" | "not_editable" | "no_focus" | "focus_lost" => "refine_target",
         "covered" => "dismiss_overlay",
         "disabled" => "wait_for_condition",
         "invalid_arguments" | "unknown_tool" | "malformed_value" => "correct_arguments",
