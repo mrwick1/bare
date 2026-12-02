@@ -112,3 +112,21 @@ pub fn status(any_name: bool, top_name: bool, margin: Option<f64>) -> &'static s
         "ambiguous"
     }
 }
+
+/// The fixed bin edges of the eight find features, in the order of `snap::Features::binned`: role, name and context overlap, margin,
+/// tied-best count, candidate count, coverage, exact name. A value goes in bin `n` when `n` edges are at or below it, so a feature has
+/// at most 8 bins. Training and inference share this table.
+pub const BIN_EDGES: [&[f64]; 8] = [
+    OVERLAP, OVERLAP, OVERLAP,
+    &[1e-9, 0.25, 0.5, 0.75, 1.0, 2.0, 3.0],
+    &[2.0, 3.0, 4.0, 5.0],
+    &[2.0, 3.0, 4.0, 6.0, 11.0, 21.0, 41.0],
+    OVERLAP,
+    &[1.0],
+];
+const OVERLAP: &[f64] = &[1e-9, 0.3, 0.5, 0.6, 0.8, 1.0 - 1e-9];
+
+/// The bin of `value` for feature `feature` (an index into `BIN_EDGES`).
+pub fn bin(feature: usize, value: f64) -> u8 {
+    BIN_EDGES[feature].iter().filter(|&&e| value >= e).count() as u8
+}

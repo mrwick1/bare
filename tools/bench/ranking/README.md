@@ -26,3 +26,10 @@ The adapter runs on CPU against a local GGUF. It uses four threads,
 temperature zero, and one model launch per fixture. It sends no network
 requests. Classify invalid output and timeouts as model errors. An error
 does not count as a correct abstention.
+
+## Hard find fixtures (rule errors)
+
+`hard_cases.py` writes 40 seeded families of find cases, 25 per family by default. Each case declares its oracle (a target index, or
+`null` for absent) when the generator builds it. `hard-split.json` freezes 30 families for development and 10 held out. `held-out.jsonl`
+above stays as the 24-case regression set. `find_cases.py --cases-out` writes the status and pick of each case, and
+`find_rule_report.py` counts the rule errors. Commands: `docs/internal/progress/2026-12-02-find-rule-errors.md`.
