@@ -1,0 +1,360 @@
+# site<TAB>kind<TAB>urls. Public pages only. Frozen once by real_freeze.py; a site that blocks us is skipped, not worked around.
+bbc	news	https://www.bbc.com/news https://www.bbc.com/sport https://www.bbc.com/weather
+npr	news	https://www.npr.org/ https://www.npr.org/sections/news/ https://www.npr.org/sections/music/
+apnews	news	https://apnews.com/ https://apnews.com/hub/sports
+theguardian	news	https://www.theguardian.com/international https://www.theguardian.com/uk/sport https://www.theguardian.com/uk/culture
+aljazeera	news	https://www.aljazeera.com/ https://www.aljazeera.com/sports/
+dw	news	https://www.dw.com/en/top-stories/s-9097 https://www.dw.com/en/business/s-1431
+france24	news	https://www.france24.com/en/ https://www.france24.com/en/europe/
+euronews	news	https://www.euronews.com/ https://www.euronews.com/business
+cbc	news	https://www.cbc.ca/news https://www.cbc.ca/sports
+abcnews-au	news	https://www.abc.net.au/news https://www.abc.net.au/news/science
+rte	news	https://www.rte.ie/news/ https://www.rte.ie/sport/
+irishtimes	news	https://www.irishtimes.com/
+japantimes	news	https://www.japantimes.co.jp/ https://www.japantimes.co.jp/news/
+straitstimes	news	https://www.straitstimes.com/
+thehindu	news	https://www.thehindu.com/ https://www.thehindu.com/sport/
+ndtv	news	https://www.ndtv.com/ https://www.ndtv.com/india
+rnz	news	https://www.rnz.co.nz/ https://www.rnz.co.nz/news/national
+stuff	news	https://www.stuff.co.nz/
+cbsnews	news	https://www.cbsnews.com/ https://www.cbsnews.com/world/
+nbcnews	news	https://www.nbcnews.com/ https://www.nbcnews.com/politics
+cnn-lite	news	https://lite.cnn.com/
+pbs	news	https://www.pbs.org/newshour/ https://www.pbs.org/
+csmonitor	news	https://www.csmonitor.com/
+reuters-agency	news	https://www.reutersagency.com/en/
+sciencedaily	news	https://www.sciencedaily.com/ https://www.sciencedaily.com/news/computers_math/
+phys	news	https://phys.org/ https://phys.org/space-news/
+arstechnica	news	https://arstechnica.com/ https://arstechnica.com/science/
+theverge	news	https://www.theverge.com/ https://www.theverge.com/tech
+wired	news	https://www.wired.com/
+techcrunch	news	https://techcrunch.com/ https://techcrunch.com/category/startups/
+engadget	news	https://www.engadget.com/
+zdnet	news	https://www.zdnet.com/
+espn	news	https://www.espn.com/ https://www.espn.com/nba/
+skysports	news	https://www.skysports.com/ https://www.skysports.com/football
+motorsport	news	https://www.motorsport.com/
+newscientist	news	https://www.newscientist.com/
+nature-news	news	https://www.nature.com/news
+smithsonianmag	news	https://www.smithsonianmag.com/
+atlasobscura	news	https://www.atlasobscura.com/
+booktoscrape	shop	https://books.toscrape.com/ https://books.toscrape.com/catalogue/category/books/travel_2/index.html https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html
+quotestoscrape	shop	https://quotes.toscrape.com/ https://quotes.toscrape.com/login https://quotes.toscrape.com/tag/love/
+webscraper-ecom	shop	https://webscraper.io/test-sites/e-commerce/allinone https://webscraper.io/test-sites/e-commerce/static/computers/laptops https://webscraper.io/test-sites/e-commerce/static/phones/touch
+scrapeme	shop	https://scrapeme.live/shop/ https://scrapeme.live/shop/Bulbasaur/
+opencart-demo	shop	https://demo.opencart.com/ https://demo.opencart.com/en-gb/catalog/desktops
+prestashop-demo	shop	https://demo.prestashop.com/
+magento-demo	shop	https://magento-demo.mageplaza.com/
+saucedemo	shop	https://www.saucedemo.com/
+automationexercise	shop	https://automationexercise.com/ https://automationexercise.com/products https://automationexercise.com/contact_us
+practicesoftwaretesting	shop	https://practicesoftwaretesting.com/
+demoblaze	shop	https://www.demoblaze.com/
+uitestingplayground	shop	http://uitestingplayground.com/ http://uitestingplayground.com/textinput
+ebay-help	shop	https://www.ebay.com/help/home
+etsy-help	shop	https://help.etsy.com/hc/en-us
+shopify-help	shop	https://help.shopify.com/en
+woocommerce-demo	shop	https://woocommerce.com/ https://woocommerce.com/products/
+bigcommerce	shop	https://www.bigcommerce.com/ https://www.bigcommerce.com/pricing/
+squarespace-help	shop	https://support.squarespace.com/hc/en-us
+gutenberg-books	shop	https://www.gutenberg.org/ https://www.gutenberg.org/ebooks/ https://www.gutenberg.org/browse/scores/top
+openlibrary	shop	https://openlibrary.org/ https://openlibrary.org/subjects/love
+bookshop	shop	https://bookshop.org/
+thriftbooks	shop	https://www.thriftbooks.com/
+mozilla-docs	docs	https://developer.mozilla.org/en-US/docs/Web/HTML https://developer.mozilla.org/en-US/docs/Web/CSS https://developer.mozilla.org/en-US/docs/Web/API/fetch
+python-docs	docs	https://docs.python.org/3/ https://docs.python.org/3/library/json.html https://docs.python.org/3/tutorial/index.html
+rust-docs	docs	https://doc.rust-lang.org/book/ https://doc.rust-lang.org/std/vec/struct.Vec.html https://doc.rust-lang.org/stable/reference/
+go-docs	docs	https://go.dev/doc/ https://go.dev/doc/tutorial/getting-started https://pkg.go.dev/
+nodejs	docs	https://nodejs.org/en https://nodejs.org/docs/latest/api/ https://nodejs.org/en/download
+react-dev	docs	https://react.dev/ https://react.dev/learn https://react.dev/reference/react
+vuejs	docs	https://vuejs.org/ https://vuejs.org/guide/introduction.html
+svelte	docs	https://svelte.dev/ https://svelte.dev/docs/svelte/overview
+angular	docs	https://angular.dev/ https://angular.dev/overview
+typescriptlang	docs	https://www.typescriptlang.org/ https://www.typescriptlang.org/docs/
+kubernetes	docs	https://kubernetes.io/docs/home/ https://kubernetes.io/docs/concepts/overview/
+docker-docs	docs	https://docs.docker.com/ https://docs.docker.com/get-started/
+postgresql	docs	https://www.postgresql.org/docs/ https://www.postgresql.org/docs/current/sql-select.html https://www.postgresql.org/download/
+sqlite	docs	https://www.sqlite.org/docs.html https://www.sqlite.org/index.html
+redis	docs	https://redis.io/docs/latest/ https://redis.io/docs/latest/commands/
+nginx	docs	https://nginx.org/en/docs/ https://nginx.org/
+linux-kernel	docs	https://docs.kernel.org/ https://www.kernel.org/
+git-scm	docs	https://git-scm.com/docs https://git-scm.com/book/en/v2 https://git-scm.com/downloads
+archwiki	docs	https://wiki.archlinux.org/ https://wiki.archlinux.org/title/Installation_guide
+debian-wiki	docs	https://wiki.debian.org/ https://www.debian.org/
+ubuntu-docs	docs	https://help.ubuntu.com/ https://ubuntu.com/download
+fedora-docs	docs	https://docs.fedoraproject.org/en-US/docs/
+gnu	docs	https://www.gnu.org/software/bash/manual/bash.html https://www.gnu.org/
+php	docs	https://www.php.net/docs.php https://www.php.net/manual/en/function.array-map.php
+ruby-lang	docs	https://www.ruby-lang.org/en/ https://www.ruby-lang.org/en/documentation/
+perl	docs	https://perldoc.perl.org/ https://www.perl.org/
+haskell	docs	https://www.haskell.org/ https://www.haskell.org/documentation/
+elixir	docs	https://elixir-lang.org/ https://hexdocs.pm/elixir/Kernel.html
+kotlin	docs	https://kotlinlang.org/docs/home.html https://kotlinlang.org/
+swift	docs	https://www.swift.org/ https://www.swift.org/documentation/
+cppreference	docs	https://en.cppreference.com/w/ https://en.cppreference.com/w/cpp/container/vector
+w3schools	docs	https://www.w3schools.com/ https://www.w3schools.com/html/
+tailwind	docs	https://tailwindcss.com/docs/installation https://tailwindcss.com/
+django	docs	https://docs.djangoproject.com/en/stable/ https://www.djangoproject.com/
+flask	docs	https://flask.palletsprojects.com/en/stable/ https://flask.palletsprojects.com/en/stable/quickstart/
+rails	docs	https://guides.rubyonrails.org/ https://rubyonrails.org/
+laravel	docs	https://laravel.com/docs/ https://laravel.com/
+jquery	docs	https://jquery.com/ https://api.jquery.com/
+mdbook	docs	https://rust-lang.github.io/mdBook/ https://rust-lang.github.io/mdBook/guide/installation.html
+sphinx	docs	https://www.sphinx-doc.org/en/master/ https://www.sphinx-doc.org/en/master/usage/quickstart.html
+readthedocs	docs	https://docs.readthedocs.io/en/stable/ https://about.readthedocs.com/
+numpy	docs	https://numpy.org/doc/stable/ https://numpy.org/
+pandas	docs	https://pandas.pydata.org/docs/ https://pandas.pydata.org/
+usagov	gov	https://www.usa.gov/ https://www.usa.gov/benefits https://www.usa.gov/taxes
+govuk	gov	https://www.gov.uk/ https://www.gov.uk/browse/driving https://www.gov.uk/browse/benefits
+irs	gov	https://www.irs.gov/ https://www.irs.gov/filing
+nasa	gov	https://www.nasa.gov/ https://www.nasa.gov/missions/
+nih	gov	https://www.nih.gov/ https://www.nih.gov/health-information
+cdc	gov	https://www.cdc.gov/ https://www.cdc.gov/healthy-living/
+noaa	gov	https://www.noaa.gov/ https://www.weather.gov/
+epa	gov	https://www.epa.gov/ https://www.epa.gov/environmental-topics
+fda	gov	https://www.fda.gov/ https://www.fda.gov/food
+loc	gov	https://www.loc.gov/ https://www.loc.gov/collections/
+census	gov	https://www.census.gov/ https://www.census.gov/data.html
+whitehouse	gov	https://www.whitehouse.gov/
+congress	gov	https://www.congress.gov/ https://www.congress.gov/browse
+ssa	gov	https://www.ssa.gov/ https://www.ssa.gov/benefits/retirement/
+usps	gov	https://www.usps.com/ https://www.usps.com/international/
+uscis	gov	https://www.uscis.gov/ https://www.uscis.gov/forms
+travel-state	gov	https://travel.state.gov/content/travel.html
+va	gov	https://www.va.gov/
+dol	gov	https://www.dol.gov/
+canada-ca	gov	https://www.canada.ca/en.html https://www.canada.ca/en/services/taxes.html
+australia-gov	gov	https://www.australia.gov.au/ https://www.australia.gov.au/about-australia
+nz-govt	gov	https://www.govt.nz/
+india-gov	gov	https://www.india.gov.in/
+ireland-gov	gov	https://www.gov.ie/en/
+service-nsw	gov	https://www.service.nsw.gov.au/
+europa	gov	https://european-union.europa.eu/index_en https://european-union.europa.eu/live-work-study_en
+un	gov	https://www.un.org/en/ https://www.un.org/en/about-us
+who	gov	https://www.who.int/ https://www.who.int/health-topics
+worldbank	gov	https://www.worldbank.org/en/home https://data.worldbank.org/
+imf	gov	https://www.imf.org/en/Home
+nato	gov	https://www.nato.int/
+parliament-uk	gov	https://www.parliament.uk/ https://www.parliament.uk/business/
+bundestag	gov	https://www.bundestag.de/en
+hn	forum	https://news.ycombinator.com/ https://news.ycombinator.com/newest https://news.ycombinator.com/ask
+lobsters	forum	https://lobste.rs/ https://lobste.rs/recent https://lobste.rs/tags
+discourse-meta	forum	https://meta.discourse.org/ https://meta.discourse.org/latest https://meta.discourse.org/c/support/
+rust-users	forum	https://users.rust-lang.org/ https://users.rust-lang.org/latest
+swift-forums	forum	https://forums.swift.org/
+elixir-forum	forum	https://elixirforum.com/ https://elixirforum.com/latest
+fedora-discussion	forum	https://discussion.fedoraproject.org/ https://discussion.fedoraproject.org/latest
+ubuntu-discourse	forum	https://discourse.ubuntu.com/
+mozilla-discourse	forum	https://discourse.mozilla.org/
+nixos-discourse	forum	https://discourse.nixos.org/ https://discourse.nixos.org/latest
+julia-discourse	forum	https://discourse.julialang.org/
+python-discuss	forum	https://discuss.python.org/ https://discuss.python.org/latest
+ruby-discuss	forum	https://discuss.ruby-lang.org/
+gentoo-forums	forum	https://forums.gentoo.org/
+archlinux-bbs	forum	https://bbs.archlinux.org/ https://bbs.archlinux.org/viewforum.php?id=23
+linuxquestions	forum	https://www.linuxquestions.org/questions/
+phpbb	forum	https://www.phpbb.com/community/
+flarum	forum	https://discuss.flarum.org/
+nodebb	forum	https://community.nodebb.org/
+vbulletin	forum	https://forum.vbulletin.com/
+xenforo	forum	https://xenforo.com/community/
+mumsnet	forum	https://www.mumsnet.com/talk
+metafilter	forum	https://www.metafilter.com/
+slashdot	forum	https://slashdot.org/
+tildes	forum	https://tildes.net/
+stackexchange	forum	https://stackexchange.com/ https://stackexchange.com/sites
+lemmy	forum	https://lemmy.world/ https://join-lemmy.org/
+mastodon	forum	https://joinmastodon.org/ https://joinmastodon.org/servers
+wikipedia	reference	https://en.wikipedia.org/wiki/Main_Page https://en.wikipedia.org/wiki/Special:Search?search=rust https://en.wikipedia.org/wiki/Rust_(programming_language)
+wiktionary	reference	https://en.wiktionary.org/wiki/Wiktionary:Main_Page https://en.wiktionary.org/wiki/rust
+wikivoyage	reference	https://en.wikivoyage.org/wiki/Main_Page https://en.wikivoyage.org/wiki/Paris
+wikibooks	reference	https://en.wikibooks.org/wiki/Main_Page
+wikisource	reference	https://en.wikisource.org/wiki/Main_Page
+britannica	reference	https://www.britannica.com/
+archive-org	reference	https://archive.org/ https://archive.org/details/texts
+arxiv	reference	https://arxiv.org/ https://arxiv.org/list/cs.LG/recent https://arxiv.org/search/?query=transformer&searchtype=all
+pubmed	reference	https://pubmed.ncbi.nlm.nih.gov/ https://pubmed.ncbi.nlm.nih.gov/?term=sleep
+crossref	reference	https://www.crossref.org/ https://search.crossref.org/
+openstreetmap	reference	https://www.openstreetmap.org/about https://wiki.openstreetmap.org/wiki/Main_Page
+geonames	reference	https://www.geonames.org/ https://www.geonames.org/search.html?q=paris
+imdb-help	reference	https://help.imdb.com/imdb
+rottentomatoes	reference	https://www.rottentomatoes.com/
+musicbrainz	reference	https://musicbrainz.org/ https://musicbrainz.org/search?query=radiohead&type=artist
+discogs	reference	https://www.discogs.com/ https://www.discogs.com/search/?q=jazz&type=all
+goodreads-help	reference	https://help.goodreads.com/s/
+duckduckgo	search	https://duckduckgo.com/ https://duckduckgo.com/about
+duckduckgo-lite	search	https://lite.duckduckgo.com/lite/
+startpage	search	https://www.startpage.com/
+brave-search	search	https://search.brave.com/
+ecosia	search	https://www.ecosia.org/
+searx	search	https://searx.be/ https://searx.be/preferences
+mojeek	search	https://www.mojeek.com/ https://www.mojeek.com/search?q=rust
+wolframalpha	search	https://www.wolframalpha.com/
+openverse	search	https://openverse.org/ https://openverse.org/search/?q=cat
+unsplash	search	https://unsplash.com/
+pexels	search	https://www.pexels.com/ https://www.pexels.com/search/nature/
+wikimedia-commons	search	https://commons.wikimedia.org/wiki/Main_Page https://commons.wikimedia.org/w/index.php?search=cat
+npm	search	https://www.npmjs.com/ https://www.npmjs.com/search?q=react
+crates	search	https://crates.io/ https://crates.io/search?q=serde
+pypi	search	https://pypi.org/ https://pypi.org/search/?q=requests
+rubygems	search	https://rubygems.org/ https://rubygems.org/search?query=rails
+packagist	search	https://packagist.org/ https://packagist.org/search/?query=laravel
+hexpm	search	https://hex.pm/ https://hex.pm/packages?search=phoenix
+pkggodev	search	https://pkg.go.dev/search?q=http
+mvnrepository	search	https://mvnrepository.com/ https://mvnrepository.com/search?q=junit
+nuget	search	https://www.nuget.org/ https://www.nuget.org/packages?q=json
+dockerhub	search	https://hub.docker.com/search?q=nginx
+github-search	search	https://github.com/search?q=rust&type=repositories
+stripe	saas	https://stripe.com/ https://stripe.com/pricing https://stripe.com/payments
+vercel	saas	https://vercel.com/ https://vercel.com/pricing
+netlify	saas	https://www.netlify.com/ https://www.netlify.com/pricing/
+cloudflare	saas	https://www.cloudflare.com/ https://www.cloudflare.com/plans/
+digitalocean	saas	https://www.digitalocean.com/ https://www.digitalocean.com/pricing
+heroku	saas	https://www.heroku.com/ https://www.heroku.com/pricing
+fly	saas	https://fly.io/ https://fly.io/docs/
+render	saas	https://render.com/ https://render.com/pricing
+supabase	saas	https://supabase.com/ https://supabase.com/pricing
+firebase	saas	https://firebase.google.com/ https://firebase.google.com/pricing
+planetscale	saas	https://planetscale.com/ https://planetscale.com/pricing
+mongodb	saas	https://www.mongodb.com/ https://www.mongodb.com/pricing
+twilio	saas	https://www.twilio.com/en-us https://www.twilio.com/en-us/pricing
+sendgrid	saas	https://sendgrid.com/en-us https://sendgrid.com/en-us/pricing
+mailchimp	saas	https://mailchimp.com/ https://mailchimp.com/pricing/
+hubspot	saas	https://www.hubspot.com/ https://www.hubspot.com/pricing
+zendesk	saas	https://www.zendesk.com/ https://www.zendesk.com/pricing/
+intercom	saas	https://www.intercom.com/ https://www.intercom.com/pricing
+slack	saas	https://slack.com/ https://slack.com/pricing
+notion	saas	https://www.notion.com/ https://www.notion.com/pricing
+asana	saas	https://asana.com/ https://asana.com/pricing
+trello	saas	https://trello.com/ https://trello.com/pricing
+linear	saas	https://linear.app/ https://linear.app/pricing
+figma	saas	https://www.figma.com/ https://www.figma.com/pricing/
+canva	saas	https://www.canva.com/ https://www.canva.com/pricing/
+dropbox	saas	https://www.dropbox.com/ https://www.dropbox.com/plans
+box	saas	https://www.box.com/ https://www.box.com/pricing
+zoom	saas	https://www.zoom.com/ https://www.zoom.com/en/pricing/
+calendly	saas	https://calendly.com/ https://calendly.com/pricing
+typeform	saas	https://www.typeform.com/ https://www.typeform.com/pricing/
+airtable	saas	https://www.airtable.com/ https://www.airtable.com/pricing
+atlassian	saas	https://www.atlassian.com/ https://www.atlassian.com/software/jira
+gitlab	saas	https://about.gitlab.com/ https://about.gitlab.com/pricing/
+github-features	saas	https://github.com/features https://github.com/pricing
+bitbucket	saas	https://bitbucket.org/product https://bitbucket.org/product/pricing
+sentry	saas	https://sentry.io/welcome/ https://sentry.io/pricing/
+datadog	saas	https://www.datadoghq.com/ https://www.datadoghq.com/pricing/
+grafana	saas	https://grafana.com/ https://grafana.com/pricing/
+elastic	saas	https://www.elastic.co/ https://www.elastic.co/pricing
+newrelic	saas	https://newrelic.com/ https://newrelic.com/pricing
+pagerduty	saas	https://www.pagerduty.com/ https://www.pagerduty.com/pricing/
+okta	saas	https://www.okta.com/ https://www.okta.com/pricing/
+auth0	saas	https://auth0.com/ https://auth0.com/pricing
+1password	saas	https://1password.com/ https://1password.com/pricing
+bitwarden	saas	https://bitwarden.com/ https://bitwarden.com/pricing/
+proton	saas	https://proton.me/ https://proton.me/pricing
+fastmail	saas	https://www.fastmail.com/ https://www.fastmail.com/pricing/
+buffer	saas	https://buffer.com/ https://buffer.com/pricing
+substack	saas	https://substack.com/ https://substack.com/about
+medium	saas	https://medium.com/
+wordpress-com	saas	https://wordpress.com/ https://wordpress.com/pricing/
+ghost	saas	https://ghost.org/ https://ghost.org/pricing/
+webflow	saas	https://webflow.com/ https://webflow.com/pricing
+wix	saas	https://www.wix.com/ https://www.wix.com/upgrade/website
+hotjar	saas	https://www.hotjar.com/ https://www.hotjar.com/pricing/
+plausible	saas	https://plausible.io/ https://plausible.io/#pricing
+posthog	saas	https://posthog.com/ https://posthog.com/pricing
+mixpanel	saas	https://mixpanel.com/ https://mixpanel.com/pricing/
+amplitude	saas	https://amplitude.com/ https://amplitude.com/pricing
+segment	saas	https://segment.com/ https://segment.com/pricing/
+algolia	saas	https://www.algolia.com/ https://www.algolia.com/pricing/
+meilisearch	saas	https://www.meilisearch.com/ https://www.meilisearch.com/pricing
+grafana-play	dashboard	https://play.grafana.org/
+metabase-demo	dashboard	https://www.metabase.com/ https://www.metabase.com/demo
+superset	dashboard	https://superset.apache.org/ https://superset.apache.org/docs/intro
+redash	dashboard	https://redash.io/
+kibana-demo	dashboard	https://demo.elastic.co/
+openproject-demo	dashboard	https://www.openproject.org/ https://www.openproject.org/pricing/
+nextcloud	dashboard	https://nextcloud.com/ https://nextcloud.com/pricing/
+home-assistant	dashboard	https://www.home-assistant.io/ https://www.home-assistant.io/integrations/
+grafana-docs	dashboard	https://grafana.com/docs/ https://grafana.com/grafana/dashboards/
+prometheus	dashboard	https://prometheus.io/ https://prometheus.io/docs/introduction/overview/
+jenkins	dashboard	https://www.jenkins.io/ https://www.jenkins.io/download/
+travis-demo	dashboard	https://www.travis-ci.com/
+ghost-demo	dashboard	https://demo.ghost.io/
+wordpress-demo	dashboard	https://wordpress.org/ https://wordpress.org/plugins/
+wordpress-themes	dashboard	https://wordpress.org/themes/
+drupal	dashboard	https://www.drupal.org/ https://www.drupal.org/download
+joomla	dashboard	https://www.joomla.org/ https://www.joomla.org/about-joomla.html
+odoo	dashboard	https://www.odoo.com/ https://www.odoo.com/pricing
+erpnext	dashboard	https://erpnext.com/ https://frappe.io/erpnext/pricing
+chartjs	dashboard	https://www.chartjs.org/ https://www.chartjs.org/docs/latest/
+d3	dashboard	https://d3js.org/ https://observablehq.com/@d3/gallery
+plotly	dashboard	https://plotly.com/ https://plotly.com/python/
+vega	dashboard	https://vega.github.io/vega-lite/ https://vega.github.io/vega-lite/examples/
+airbnb-help	travel	https://www.airbnb.com/help
+booking-help	travel	https://www.booking.com/content/about.html
+tripadvisor	travel	https://www.tripadvisor.com/
+lonelyplanet	travel	https://www.lonelyplanet.com/ https://www.lonelyplanet.com/destinations
+visitbritain	travel	https://www.visitbritain.com/
+visitscotland	travel	https://www.visitscotland.com/
+tourism-ireland	travel	https://www.ireland.com/en-us/
+japan-travel	travel	https://www.japan.travel/en/ https://www.japan.travel/en/see-and-do/
+newzealand-tourism	travel	https://www.newzealand.com/int/
+australia-tourism	travel	https://www.australia.com/en
+nps	travel	https://www.nps.gov/ https://www.nps.gov/findapark/index.htm
+recreation-gov	travel	https://www.recreation.gov/
+amtrak	travel	https://www.amtrak.com/
+nationalrail	travel	https://www.nationalrail.co.uk/
+tfl	travel	https://tfl.gov.uk/ https://tfl.gov.uk/plan-a-journey/
+rome2rio	travel	https://www.rome2rio.com/
+flightradar-help	travel	https://www.flightradar24.com/
+harvard	edu	https://www.harvard.edu/ https://www.harvard.edu/programs/
+mit	edu	https://www.mit.edu/ https://web.mit.edu/admissions/
+stanford	edu	https://www.stanford.edu/ https://admission.stanford.edu/
+ox	edu	https://www.ox.ac.uk/ https://www.ox.ac.uk/admissions
+cam	edu	https://www.cam.ac.uk/ https://www.cam.ac.uk/research
+berkeley	edu	https://www.berkeley.edu/ https://admissions.berkeley.edu/
+coursera	edu	https://www.coursera.org/ https://www.coursera.org/courses
+edx	edu	https://www.edx.org/
+khanacademy	edu	https://www.khanacademy.org/ https://www.khanacademy.org/math
+ocw	edu	https://ocw.mit.edu/ https://ocw.mit.edu/search/
+openstax	edu	https://openstax.org/ https://openstax.org/subjects
+duolingo	edu	https://www.duolingo.com/
+codecademy	edu	https://www.codecademy.com/ https://www.codecademy.com/catalog
+freecodecamp	edu	https://www.freecodecamp.org/ https://www.freecodecamp.org/news/
+exercism	edu	https://exercism.org/ https://exercism.org/tracks
+rustlings	edu	https://rustlings.rust-lang.org/
+unicef	nonprofit	https://www.unicef.org/ https://www.unicef.org/stories
+redcross	nonprofit	https://www.redcross.org/ https://www.redcross.org/get-help.html
+wwf	nonprofit	https://www.worldwildlife.org/ https://www.worldwildlife.org/species
+greenpeace	nonprofit	https://www.greenpeace.org/international/
+amnesty	nonprofit	https://www.amnesty.org/en/ https://www.amnesty.org/en/what-we-do/
+doctorswithoutborders	nonprofit	https://www.doctorswithoutborders.org/ https://www.doctorswithoutborders.org/what-we-do
+oxfam	nonprofit	https://www.oxfam.org/en
+eff	nonprofit	https://www.eff.org/ https://www.eff.org/issues
+mozilla	nonprofit	https://www.mozilla.org/en-US/ https://www.mozilla.org/en-US/firefox/new/
+wikimedia	nonprofit	https://wikimediafoundation.org/ https://wikimediafoundation.org/about/
+fsf	nonprofit	https://www.fsf.org/ https://www.fsf.org/about/
+linuxfoundation	nonprofit	https://www.linuxfoundation.org/ https://www.linuxfoundation.org/projects
+apache	nonprofit	https://www.apache.org/ https://projects.apache.org/
+python-org	nonprofit	https://www.python.org/ https://www.python.org/downloads/ https://www.python.org/about/
+rust-lang	nonprofit	https://www.rust-lang.org/ https://www.rust-lang.org/learn https://www.rust-lang.org/tools/install
+eclipse	nonprofit	https://www.eclipse.org/ https://www.eclipse.org/downloads/
+gnome	nonprofit	https://www.gnome.org/ https://www.gnome.org/get-involved/
+kde	nonprofit	https://kde.org/ https://kde.org/download/
+libreoffice	nonprofit	https://www.libreoffice.org/ https://www.libreoffice.org/download/download-libreoffice/
+videolan	nonprofit	https://www.videolan.org/ https://www.videolan.org/vlc/
+blender	nonprofit	https://www.blender.org/ https://www.blender.org/download/
+gimp	nonprofit	https://www.gimp.org/ https://www.gimp.org/downloads/
+inkscape	nonprofit	https://inkscape.org/ https://inkscape.org/release/
+obsproject	nonprofit	https://obsproject.com/ https://obsproject.com/download
+signal	nonprofit	https://signal.org/ https://signal.org/download/
+torproject	nonprofit	https://www.torproject.org/ https://www.torproject.org/download/
+letsencrypt	nonprofit	https://letsencrypt.org/ https://letsencrypt.org/getting-started/
+ietf	nonprofit	https://www.ietf.org/ https://www.ietf.org/standards/rfcs/
+w3c	nonprofit	https://www.w3.org/ https://www.w3.org/standards/
+whatwg	nonprofit	https://whatwg.org/ https://html.spec.whatwg.org/multipage/
+ecma	nonprofit	https://ecma-international.org/ https://ecma-international.org/publications-and-standards/standards/
+unicode-org	nonprofit	https://home.unicode.org/ https://unicode.org/emoji/charts/full-emoji-list.html
+openbsd	nonprofit	https://www.openbsd.org/ https://www.openbsd.org/faq/
+freebsd	nonprofit	https://www.freebsd.org/ https://www.freebsd.org/where/
+netbsd	nonprofit	https://www.netbsd.org/
+haiku	nonprofit	https://www.haiku-os.org/
