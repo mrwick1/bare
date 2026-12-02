@@ -225,6 +225,7 @@ properties! {
     BackdropFilter => "backdrop-filter",
     ScrollbarWidth => "scrollbar-width",
     TextOverflow => "text-overflow",
+    LineClamp => "-webkit-line-clamp",
 }
 
 impl Property {
@@ -332,7 +333,7 @@ keywords! {
     VisibleFill => "visiblefill", VisibleStroke => "visiblestroke",
     Contain => "contain", Cover => "cover", ScaleDown => "scale-down", Repeat => "repeat", NoRepeat => "no-repeat",
     RepeatX => "repeat-x", RepeatY => "repeat-y", Default => "default", Pointer => "pointer",
-    Ellipsis => "ellipsis", Monospace => "monospace", SansSerif => "sans-serif", Serif => "serif",
+    WebkitBox => "-webkit-box", Ellipsis => "ellipsis", Monospace => "monospace", SansSerif => "sans-serif", Serif => "serif",
 }
 
 /// The value of one property. It does not say which property: a `Declared` has that.
@@ -1137,7 +1138,7 @@ fn logical(name: &str) -> Option<&'static [Property]> {
 #[inline(never)]
 fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Value)) -> Option<bool> {
     use Property::*;
-    if !matches!(name.as_bytes().first(), Some(b'b' | b'm' | b's' | b't')) {
+    if !matches!(name.as_bytes().first(), Some(b'b' | b'm' | b's' | b't' | b'-')) {
         return None;
     }
     let slice = parts.first_layer();
@@ -1150,7 +1151,7 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
         "mask-position" => position(slice, [MaskPositionX, MaskPositionY], emit),
         "background-repeat" => repeat(slice, BackgroundRepeat, emit),
         "mask-repeat" => repeat(slice, MaskRepeat, emit),
-        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" => {
+        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" | "-webkit-line-clamp" => {
             let ([one], Some(p)) = (slice, Property::from_name(name)) else { return Some(false) };
             return Some(longhand(p, *one).map(|v| emit(p, v)).is_some());
         }
@@ -1703,6 +1704,8 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
     };
     let border_styles = [K::None, K::Hidden, K::Solid, K::Dashed, K::Dotted, K::Double, K::Groove, K::Ridge, K::Inset, K::Outset];
     match property {
+        // `-webkit-box` lays out as `block` (a gap: its flex-like children are not laid out as a box).
+        Display if part == Part::Keyword(K::WebkitBox) => Some(Value::Keyword(K::Block)),
         Display => one_of(part, &[
             K::None, K::Block, K::Inline, K::InlineBlock, K::ListItem, K::Table, K::TableRow, K::TableCell, K::TableRowGroup,
             K::TableHeaderGroup, K::TableFooterGroup, K::TableColumn, K::TableColumnGroup, K::TableCaption, K::Flex, K::InlineFlex,
@@ -1803,6 +1806,12 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         // `thin` draws as `auto` (a gap). `none`: the box still scrolls, with no bar.
         ScrollbarWidth => one_of(part, &[K::Auto, K::Thin, K::None]),
         TextOverflow => one_of(part, &[K::Clip, K::Ellipsis]),
+        // The number of lines to show: a whole number over 0, or `none`.
+        LineClamp => match part {
+            Part::Keyword(K::None) => Some(Value::Keyword(K::None)),
+            Part::Number { value, int: true } if value >= 1.0 => Some(Value::Number(value)),
+            _ => Option::None,
+        },
         // A list of functions is read by `filter_declaration`.
         BackdropFilter => one_of(part, &[K::None]),
         // A list, read by `family` from the text of the value. It is no one part.
