@@ -484,6 +484,8 @@ mod browser_computed_text_overflow_tests;
 #[cfg(test)]
 mod browser_computed_line_clamp_tests;
 #[cfg(test)]
+mod browser_rects_turn_tests;
+#[cfg(test)]
 mod browser_computed_transform_origin_tests;
 #[cfg(test)]
 mod browser_computed_pseudo_tests;

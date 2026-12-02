@@ -175,7 +175,9 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
         }
     }
     // `transform: translate(...)` moves a box, and all that is inside it, in the same way. The layout of the others does not change. A
-    // percent is of the border box of the box itself. An inline box that is not atomic has no transform.
+    // percent is of the border box of the box itself. An inline box that is not atomic has no transform. A quarter turn or a flip is no
+    // move: paint and the hit test apply its matrix (`Layout::turns`, set below, when the places are on the page).
+    let mut turned: Vec<(usize, [f32; 6])> = Vec::new();
     {
         use bare_css::values::{Property, Value};
         let zero = Value::Length(bare_css::values::Length::Px(0.0));
@@ -191,9 +193,24 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
                     continue;
                 }
                 let (dx, dy) = match style.get(Property::TranslateX) {
-                    // A matrix: only its move counts (paint does not rotate or scale). A 3D step moves nothing.
-                    Value::Grid(i) => match cx.tree.styles.grid(i) {
-                        bare_css::grid::Grid::Transform(list) => bare_css::transform::resolve(list, f.rect.w, f.rect.h).map_or((0.0, 0.0), |m| (m[4], m[5])),
+                    // A matrix: only its move counts, but for a turn or a flip (paint does not scale or skew yet). A 3D step moves nothing.
+                    Value::Grid(g) => match cx.tree.styles.grid(g) {
+                        bare_css::grid::Grid::Transform(list) => match bare_css::transform::resolve(list, f.rect.w, f.rect.h) {
+                            Some(m) if bare_css::transform::is_turn(m) => {
+                                let about = match style.picture(Property::TransformOrigin) {
+                                    Value::Grid(o) => match cx.tree.styles.grid(o) {
+                                        bare_css::grid::Grid::Origin(bare_css::transform::Func::Translate(x, y)) => Some((*x, *y)),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                let (ox, oy) = bare_css::transform::origin(about, f.rect.w, f.rect.h);
+                                turned.push((i, bare_css::transform::about(m, ox, oy)));
+                                (0.0, 0.0)
+                            }
+                            Some(m) => (m[4], m[5]),
+                            None => (0.0, 0.0),
+                        },
                         _ => (0.0, 0.0),
                     },
                     x => (block::resolve(&cx, x, Some(f.rect.w)).unwrap_or(0.0), block::resolve(&cx, style.get(Property::TranslateY), Some(f.rect.h)).unwrap_or(0.0)),
@@ -204,7 +221,9 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
         }
     }
     fragment::absolute(&mut cx.out);
-    Layout { fragments: cx.out, width: viewport.0, height, view: viewport, bars: cx.bars, work: cx.work, tracks: cx.tracks, kept }
+    let mut turns: Vec<fragment::Turn> = turned.iter().map(|&(i, m)| fragment::Turn { node: cx.out[i].node.index() as u32, frag: i as u32, m: bare_css::transform::at(m, cx.out[i].rect.x, cx.out[i].rect.y) }).collect();
+    turns.sort_unstable_by_key(|t| t.node);
+    Layout { fragments: cx.out, width: viewport.0, height, view: viewport, bars: cx.bars, work: cx.work, tracks: cx.tracks, kept, turns }
 }
 
 /// The fragments as text, one on each line, for tests and for `bare --layout`: the name (with `#id` if the element has
