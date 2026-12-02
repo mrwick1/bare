@@ -35,6 +35,9 @@ pub(crate) fn cs_host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a
         let v = arg_s::<E>(s, a, 0);
         s.as_number(v).unwrap_or(-1.0) as i32
     };
+    if d.opaque_origin() {
+        return Err(d.dom_err_s(s, "SecurityError", "Access to the Cache API is denied in this context."));
+    }
     let origin = crate::browser_basics::doc_origin(d);
     let store = d.nav.s.borrow().store.clone();
     match op {

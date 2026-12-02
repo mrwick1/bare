@@ -565,8 +565,8 @@ impl Page {
     fn live_session(mut cfg: SessionConfig, viewport: (u32, u32)) -> Result<Session, String> {
         let url = cfg.url.clone();
         // The download starts on a worker, so a URL that no load can use fails here, at once, and not later in a tick.
-        if bare_url::Url::parse(url.split('#').next().unwrap_or("")).is_err() {
-            return Err(format!("{url}: the URL is not an http(s) URL"));
+        if crate::browser_doc_url::doc_url(&url).is_err() {
+            return Err(format!("{url}: {}", crate::browser_doc_url::NOT_SUPPORTED));
         }
         cfg.viewport = Some((viewport.0 as f32, viewport.1 as f32));
         // A large app runs its first render in one task (Gmail needs more than 100M steps). Chrome has no step limit for a task;
