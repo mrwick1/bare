@@ -258,7 +258,7 @@ Item 5 is the largest part. It is its own PR (PR a2), so a1 stays small. Without
   - granted and no position set: code 2 (`POSITION_UNAVAILABLE`);
   - granted and a position: the success callback, in a later task.
 - Permission lookup: `emulation.geolocation_permission` first (session-wide, any origin, not saved in the profile), else the
-  store (`WebStorage::permission`, per origin). `permissions.query({name: "geolocation"})` uses the same lookup.
+  store (`WebStorage::permission`, per origin). `permissions.query({name: "geolocation"})` uses the same lookup (built in c: `prompt` with no decision, as before; the position read still gives code 1).
   `Browser::set_permission(origin, "geolocation", ...)` already works, so a per-origin tool op is possible later.
 - `emulate {geolocation}` calls each watcher again with the new position. `timeout` and `maximumAge` are read and not used
   (`maximumAge` 0 is the default; the position is always at hand).

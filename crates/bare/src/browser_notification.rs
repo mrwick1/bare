@@ -697,7 +697,11 @@ fn request_permission<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a
 /// The state of permission `name` for the document: "granted" or "denied" for "notifications" (see the header), "prompt" else.
 fn state<E: Eng>(d: &Dom<E>, name: &str) -> &'static str {
     if name == "geolocation" {
-        return if crate::browser_geolocation::granted(d) { "granted" } else { "denied" };
+        return match crate::browser_geolocation::decision(d) {
+            Some(true) => "granted",
+            Some(false) => "denied",
+            None => "prompt",
+        };
     }
     if name != "notifications" {
         return "prompt";

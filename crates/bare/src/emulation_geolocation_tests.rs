@@ -140,7 +140,7 @@ fn permissions_query_follows_the_same_lookup() {
             pump(b);
             js(b, "st")
         };
-        assert_eq!(query(&mut b), "denied");
+        assert_eq!(query(&mut b), "prompt", "no decision");
         b.set_emulation(Some(&emu(Some(PARIS), None))).unwrap();
         assert_eq!(query(&mut b), "granted");
         b.set_emulation(Some(&emu(Some(PARIS), Some(false)))).unwrap();

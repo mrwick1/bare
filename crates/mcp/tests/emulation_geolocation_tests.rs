@@ -70,7 +70,7 @@ fn a_position_reads_back_with_the_permission_granted() {
     let (r, err) = s.call("open", json!({"url": url, "timeout_ms": 3000}));
     assert!(!err, "{r}");
     assert_eq!(s.eval(READ), "err:1:User denied Geolocation");
-    assert_eq!(s.eval(QUERY), "denied");
+    assert_eq!(s.eval(QUERY), "prompt");
 }
 
 #[test]
