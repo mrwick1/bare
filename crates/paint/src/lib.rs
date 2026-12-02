@@ -21,6 +21,7 @@ pub mod layer;
 pub mod jpeg;
 pub mod png;
 pub mod raster2d;
+mod smooth;
 #[cfg(test)]
 mod raster2d_tests;
 pub mod svg;
@@ -281,6 +282,9 @@ fn items(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32
 /// `canvas` outside `clip` stay as they are.
 #[allow(clippy::too_many_arguments)]
 fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: [f32; 6], off: (i32, i32), clip: IRect, bounds: IRect) {
+    if !bare_css::transform::is_turn(m) {
+        return smooth::smooth(st, canvas, body, r, m, off, clip, bounds);
+    }
     let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
     // A pixel (x, y) of the page goes to the pixel `dest(x, y)` of the canvas. The matrix is whole numbers: a turn, a flip, and a move in pixels.
     // The middle of the pixel goes to a point on a half, so the pixel is the floor: one less when the sign takes the middle down.

@@ -141,8 +141,8 @@ fn the_identity_and_a_plain_move_make_no_bitmap() {
 }
 
 #[test]
-fn skew_and_a_turn_by_another_angle_stay_a_plain_move_for_now() {
-    for style in ["transform: rotate(45deg)", "transform: skewX(45deg)", "transform: scale(2)"] {
+fn a_matrix_that_only_moves_or_cannot_be_undone_is_not_a_turn() {
+    for style in ["transform: translate(10px, 5px)", "transform: scale(1)", "transform: rotate(0deg)", "transform: scale(0)"] {
         assert!(page(&box_with(style)).layout.turns.is_empty(), "{style}");
     }
 }

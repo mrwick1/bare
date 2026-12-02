@@ -105,11 +105,17 @@ pub fn is_turn(m: [f32; 6]) -> bool {
     (straight && (a, d) != (1.0, 1.0)) || across
 }
 
+/// Whether `m` does more than move: the 2 by 2 part is not the identity, and `m` can be undone.
+pub fn warps(m: [f32; 6]) -> bool {
+    m[..4] != [1.0, 0.0, 0.0, 1.0] && invert(m).is_some()
+}
+
 /// The matrix `m` of a box (from `about`, in the space of the box) as a matrix of page pixels, for a box with its corner at (`x`, `y`) on the
-/// page. The move is rounded to whole pixels, so that a turn moves each pixel to a pixel.
+/// page. The move is rounded to whole pixels for a turn or a flip, so that each pixel goes to a pixel.
 pub fn at(m: [f32; 6], x: f32, y: f32) -> [f32; 6] {
     let [a, b, c, d, e, f] = m;
-    [a, b, c, d, (e + x - (a * x + c * y)).round(), (f + y - (b * x + d * y)).round()]
+    let (e, f) = (e + x - (a * x + c * y), f + y - (b * x + d * y));
+    if is_turn(m) { [a, b, c, d, e.round(), f.round()] } else { [a, b, c, d, e, f] }
 }
 
 /// The point (`x`, `y`) under `m`.

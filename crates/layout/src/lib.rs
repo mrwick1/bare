@@ -193,10 +193,10 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
                     continue;
                 }
                 let (dx, dy) = match style.get(Property::TranslateX) {
-                    // A matrix: only its move counts, but for a turn or a flip (paint does not scale or skew yet). A 3D step moves nothing.
+                    // A matrix that cannot be undone (`scale(0)`): only its move counts. A 3D step moves nothing.
                     Value::Grid(g) => match cx.tree.styles.grid(g) {
                         bare_css::grid::Grid::Transform(list) => match bare_css::transform::resolve(list, f.rect.w, f.rect.h) {
-                            Some(m) if bare_css::transform::is_turn(m) => {
+                            Some(m) if bare_css::transform::warps(m) => {
                                 let about = match style.picture(Property::TransformOrigin) {
                                     Value::Grid(o) => match cx.tree.styles.grid(o) {
                                         bare_css::grid::Grid::Origin(bare_css::transform::Func::Translate(x, y)) => Some((*x, *y)),
