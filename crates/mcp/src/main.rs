@@ -580,7 +580,7 @@ impl Server {
         // The failure of a step that did not make the call an error: it is only in the structured part, from this call's own report.
         let mut step_failure = None;
         let done: Result<String, Failure> = match name {
-            "run_steps" => self.run_steps(&args).map_err(Failure::from),
+            "run_steps" => self.run_steps(&args),
             "run_suite" => self.run_suite(&args).map_err(Failure::from),
             "open" => self.open(&args).map_err(Failure::from),
             "step" => self.step(&args).map(|(t, f)| { step_failure = f; t }),
@@ -616,10 +616,10 @@ impl Server {
         }
     }
 
-    fn run_steps(&mut self, args: &Value) -> Result<String, String> {
+    fn run_steps(&mut self, args: &Value) -> Result<String, Failure> {
         let src = args.get("steps").and_then(Value::as_str).ok_or("steps (the text of a step file) is required")?;
         let (opt, mut red, vars) = self.options(args)?;
-        let list = steps::parse(src, &vars).map_err(|e| red.clean(&e))?;
+        let list = steps::parse(src, &vars).map_err(|e| Failure::args(red.clean(&e)))?;
         let report = bare_drive::run::run(&list, &opt, &mut red);
         Ok(with_out(report.json(&red), &opt, true))
     }
@@ -2033,7 +2033,7 @@ fn tools() -> Value {
         expect url=\"x\"|url~\"x\", expect title=\"x\"|title~\"x\", expect js \"expression\", expect cookie NAME [absent|value=\"x\"], \
         cookie set NAME VALUE, shot NAME (a PNG in the out folder), timeout MS, \
         route URL_GLOB fulfill [status=N] [header=Name:Value] [body=TEXT|file=PATH] [type=MIME] [method=M] [times=N] | abort [error=failed|refused|timeout|reset|dns] | delay ms=N (mock requests of the session; the last rule that matches wins), unroute [ID|all]. \
-        LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element: add nth=N to pick rendered match N (from 0). \
+        LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element, or exactly one of the matches must be rendered; add nth=N to pick rendered match N (from 0). \
         A step waits for its condition until its time limit; there are no fixed sleeps.";
     json!([
         {

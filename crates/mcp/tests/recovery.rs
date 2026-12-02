@@ -126,6 +126,15 @@ fn bad_arguments_and_unknown_names_fail_before_dispatch() {
 }
 
 #[test]
+fn a_run_steps_syntax_error_is_a_bad_argument() {
+    let mut s = Server::start();
+    open(&mut s);
+    let r = s.call("run_steps", json!({"steps": "open http://127.0.0.1:1/\nclick css=g.node[aria-label^=\"X\"] rect"}));
+    let f = failure(&r);
+    assert_eq!((&f["code"], &f["next_action"], &f["input_dispatched"]), (&json!("invalid_arguments"), &json!("correct_arguments"), &json!("no")), "{r}");
+}
+
+#[test]
 fn an_untyped_internal_error_gets_the_documented_fallback() {
     let mut s = Server::start();
     // `storage` has no typed source for a bad area: the fallback, and the text is still there.
