@@ -473,14 +473,14 @@ fn diagnose_tells_a_site_problem_from_a_bare_gap() {
     s.tool("open", json!({"url": format!("{base}/site"), "timeout_ms": 20000}));
     let (r, error) = s.tool("diagnose", json!({}));
     let r = r.as_str().unwrap().to_string();
-    assert!(!error && r.starts_with("document: ") && r.contains("HTTP 200"), "{r}");
-    assert!(r.contains("uncaught:") && r.contains("failed script:") && r.contains("failed stylesheet:") && r.contains("failed fetch:"), "{r}");
+    assert!(!error && r.starts_with("state: ready") && r.contains("document HTTP 200"), "{r}");
+    assert!(r.contains("uncaught:") && r.contains("1p script") && r.contains("1p stylesheet") && r.contains("1p fetch"), "{r}");
     assert!(r.contains("DOM nodes"), "{r}");
-    assert!(r.lines().last().unwrap().starts_with("verdict: site problem"), "{r}");
+    assert!(r.lines().nth(1).unwrap().starts_with("verdict: site problem"), "{r}");
     s.tool("open", json!({"url": format!("{base}/gap"), "timeout_ms": 20000}));
     let (r, _) = s.tool("diagnose", json!({}));
     let r = r.as_str().unwrap().to_string();
-    assert!(r.contains("missing feature:") && r.lines().last().unwrap().starts_with("verdict: bare gap"), "{r}");
+    assert!(r.contains("missing feature:") && r.lines().nth(1).unwrap().starts_with("verdict: bare gap"), "{r}");
     // A page that does not exist: the document answered 404. The live session keeps the error page, so the verdict names the status.
     s.tool("open", json!({"url": format!("{base}/none"), "timeout_ms": 20000}));
     let (r, _) = s.tool("diagnose", json!({}));
