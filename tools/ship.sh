@@ -4,7 +4,7 @@
 #   tools/ship.sh             # merge origin/main, check, push, open the PR if there is none, merge it
 #   tools/ship.sh --release   # the same, then tag the next version (tools/release.sh)
 #
-# Checks: `cargo check --all-targets` of the changed crates and `t` (the tests of the changed files). The release workflow
+# Checks: `cargo check --all-targets` of the changed crates and `t` (the tests of the changed files). The release script
 # builds Linux and Windows again before it publishes.
 set -euo pipefail
 
