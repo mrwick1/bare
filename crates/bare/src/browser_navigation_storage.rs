@@ -224,6 +224,10 @@ impl WebStorage {
 
     /// Set (or with `None`, remove) the decision for permission `name` of `origin`. Gives `true` when it changed.
     pub fn set_permission(&self, origin: &str, name: &str, to: Option<Permission>) -> bool {
+        // An opaque origin ("null") is no one origin: nothing is kept for it.
+        if origin == "null" {
+            return false;
+        }
         let mut p = self.perms.borrow_mut();
         let at = p.list.iter().position(|(o, n, _)| o == origin && n == name);
         match (at, to) {
@@ -431,6 +435,10 @@ fn area<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, b
 
 /// The getter of `window.localStorage` and `window.sessionStorage`. It makes the object on the first read.
 pub(crate) fn area_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, session: bool) -> Res<'s, Local<'s>> {
+    if d.opaque_origin() {
+        let name = if session { "sessionStorage" } else { "localStorage" };
+        return Err(d.dom_err_s(s, "SecurityError", &format!("Failed to read the '{name}' property from 'Window': Access is denied for this document.")));
+    }
     let cell = &d.nav.areas[session as usize];
     let o = match cell.get() {
         Some(o) => o,
@@ -458,6 +466,12 @@ fn origin_of<E: Eng>(d: &Dom<E>) -> R<E, String> {
 }
 
 impl<E: Eng> Dom<E> {
+    /// Is the origin of the document opaque (`about:blank`)? Then no storage, cookie, cache or channel works: nothing is kept under `"null"`.
+    pub(crate) fn opaque_origin(&self) -> bool {
+        let n = self.nav.s.borrow();
+        n.entries.get(n.cur).is_some_and(|e| e.url.opaque())
+    }
+
     /// Which area `o` is (`true`: `sessionStorage`), or `None` when `o` is no `Storage` object.
     pub(crate) fn storage_area(&self, o: E::Obj) -> Option<bool> {
         if self.nav.areas[0].get() == Some(o) { Some(false) } else if self.nav.areas[1].get() == Some(o) { Some(true) } else { None }

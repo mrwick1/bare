@@ -483,7 +483,8 @@ pub(crate) fn potentially_trustworthy(u: &Url) -> bool {
 /// origin to another origin, and nothing from https to http. A document URL longer than 4096 bytes gives its origin. `Url` keeps no
 /// fragment and no user info. The policy of the page (`Referrer-Policy`, `<meta name=referrer>`) is not read.
 pub(crate) fn referrer(doc: &Url, target: &Url) -> Option<String> {
-    if potentially_trustworthy(doc) && !potentially_trustworthy(target) {
+    // A document with no http(s) URL (`about:blank`) sends no `Referer`: its base is not a real URL.
+    if crate::browser_doc_url::is_opaque(doc) || potentially_trustworthy(doc) && !potentially_trustworthy(target) {
         return None;
     }
     let full = doc.to_string();
@@ -494,8 +495,8 @@ pub(crate) fn referrer(doc: &Url, target: &Url) -> Option<String> {
 }
 
 pub(crate) fn metadata_site(doc: &Url, target: &Url, previous: &'static str) -> &'static str {
-    if previous == "cross-site" {
-        return previous;
+    if previous == "cross-site" || crate::browser_doc_url::is_opaque(doc) {
+        return "cross-site";
     }
     if doc.same_origin(target) {
         return previous;
