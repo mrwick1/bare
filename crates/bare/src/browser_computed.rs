@@ -347,6 +347,7 @@ impl Snap {
                 bare_css::grid::Grid::Motion(m) => bare_css::motion::text(p, m),
                 _ => return Err(NO_TEXT),
             },
+            Cv::Keyword(Keyword::Center) if p == Property::TransformOrigin => "50% 50%".to_string(),
             Cv::Keyword(k) => k.name().to_string(),
             // A number `line-height` is times the font size of the element, in pixels.
             Cv::Number(n) if p == Property::LineHeight => format!("{}px", num(n * self.style.px(Property::FontSize))),

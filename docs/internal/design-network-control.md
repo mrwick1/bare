@@ -1,6 +1,6 @@
 # Network control for agents: response bodies and mocked requests
 
-Status: owner approved 2026-12-02, recommendations taken (glob only first; capture off by default; ring 8 MiB and body 1 MiB; MCP tool and step lines in the first build). Build: PR 1 (bodies, #1220) merged; PR 2 (routes and mocks) built.
+Status: owner approved 2026-12-02, recommendations taken (glob only first; capture off by default; ring 8 MiB and body 1 MiB; MCP tool and step lines in the first build). Build: PR 1 (bodies, #1220) merged; PR 2a (routes in the net client, #1225) merged; PR 2b (the `route` tool and steps, #1224) built.
 
 ## Problem
 

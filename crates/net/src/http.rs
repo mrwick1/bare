@@ -304,7 +304,7 @@ impl<'a> Request<'a> {
 /// An https request gets each of `hints` (a header name and its value) that the caller did not set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
-    pub user_agent: &'static str,
+    pub user_agent: Cow<'static, str>,
     pub hints: Vec<(&'static str, String)>,
 }
 
@@ -959,7 +959,9 @@ impl Client {
     }
 
     fn start(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<(Response, Body, bool), Error> {
-        if crate::blocklist::blocked(&url.host) {
+        // `OPAQUE_HOST` is the base of a document that has no http(s) URL: a relative reference of such a document goes nowhere. This test does
+        // not depend on the tracker list, which `BARE_TRACKERS=allow` turns off.
+        if url.host == bare_url::OPAQUE_HOST || crate::blocklist::blocked(&url.host) {
             return Err(Box::new(crate::blocklist::Blocked));
         }
         let begun = (bare_observe::process::tracing() && bare_observe::process::accepts("network")).then(Instant::now);
@@ -1579,7 +1581,7 @@ fn accept_encoding(scheme: Scheme, host: &str) -> Option<&'static str> {
 fn h2_headers<'a>(url: &'a Url, plan: &'a Plan, conditions: &'a str, authority: &'a str, length: &'a str) -> Vec<(&'a str, &'a str)> {
     let mut headers = vec![(":method", plan.method.as_str()), (":scheme", "https"), (":authority", authority), (":path", url.path.as_str())];
     if !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
-        headers.push(("user-agent", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| i.user_agent)));
+        headers.push(("user-agent", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| &*i.user_agent)));
     }
     for (name, value) in hints(url, plan) {
         headers.push((name, value));
@@ -1610,7 +1612,7 @@ fn request_head(url: &Url, plan: &Plan, conditions: &str, extra: usize) -> Vec<u
     // `Host:` says which site we want. One server can host many sites.
     // There is no `Connection:` header. For HTTP/1.1 "keep the connection" is the default.
     if !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
-        let _ = write!(out, "User-Agent: {}\r\n", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| i.user_agent));
+        let _ = write!(out, "User-Agent: {}\r\n", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| &*i.user_agent));
     }
     for (name, value) in hints(url, plan) {
         let _ = write!(out, "{name}: {value}\r\n");
@@ -2620,7 +2622,7 @@ mod tests {
 
     #[test]
     fn a_browser_identity_gives_the_user_agent_and_the_hints_of_https_requests() {
-        let ident = Some(Arc::new(Identity { user_agent: "UA/1", hints: vec![("sec-ch-ua", "\"A\";v=\"1\"".into()), ("sec-ch-ua-mobile", "?0".into())] }));
+        let ident = Some(Arc::new(Identity { user_agent: "UA/1".into(), hints: vec![("sec-ch-ua", "\"A\";v=\"1\"".into()), ("sec-ch-ua-mobile", "?0".into())] }));
         let plan = |headers: &'static [(&'static str, &'static str)], ident: Option<Arc<Identity>>| Plan { method: Method::Get, headers: Cow::Borrowed(headers), body: b"", cookies: Default::default(), ident };
         let text = |url: &str, plan: &Plan| String::from_utf8(request_head(&Url::parse(url).unwrap(), plan, "", 0)).unwrap();
         // No identity: `bare/0.1` and no hints.

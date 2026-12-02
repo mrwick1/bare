@@ -16,6 +16,8 @@
 //! lines from `process.stdin` and writes `JSON.stringify(reply)` lines to `process.stdout`.
 #![recursion_limit = "256"]
 
+mod devices;
+mod emulation;
 mod metrics;
 mod recovery;
 
@@ -566,7 +568,7 @@ impl Server {
             return fail(Failure::args(e), &red);
         }
         // The tools that act on a live session: the lookup of the session is the source of `missing_session`, before any argument is used.
-        if matches!(name, "step" | "close" | "snapshot" | "find" | "read" | "links" | "act" | "downloads" | "eval" | "console" | "network" | "route" | "diagnose" | "screenshot" | "storage" | "save_state" | "notifications")
+        if matches!(name, "step" | "close" | "snapshot" | "find" | "read" | "links" | "act" | "downloads" | "eval" | "console" | "network" | "route" | "diagnose" | "screenshot" | "storage" | "save_state" | "notifications" | "emulate")
             && !self.live.contains_key(&session_name(&args))
         {
             return fail(Failure::no_session(&session_name(&args)), &red);
@@ -591,6 +593,7 @@ impl Server {
             "network" => self.network(&args).map_err(Failure::from),
             "route" => self.route(&args).map_err(Failure::from),
             "notifications" => self.notifications(&args).map_err(Failure::from),
+            "emulate" => self.emulate(&args).map_err(Failure::from),
             "diagnose" => self.diagnose(&args).map_err(Failure::from),
             "sessions" => Ok(self.sessions()),
             "sessions_probe" => self.live_mut(&args).and_then(|l| l.session.collect()).and_then(|_| self.late(&args)).map_err(Failure::from),
@@ -714,6 +717,8 @@ impl Server {
         let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { lock(&self.shared.net).fork() };
         let mut session = Session::with_client(&opt, net);
         session.ready_wait = true;
+        let (emu, _) = emulation::from_args(args, Default::default(), opt.size)?;
+        session.set_emulation(Some(emu))?;
         self.wake_on_done(&mut session);
         let dir = args.get("downloads_dir").and_then(Value::as_str).map_or_else(|| std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())), std::path::PathBuf::from);
         let dl = Downloads::new(dir);
@@ -1213,6 +1218,24 @@ impl Server {
         Ok(format!("notifications for {origin}: {state}"))
     }
 
+    /// `emulate`: change the device of the live session (`emulation.rs`). Gives the state in force and the fields that need a reload.
+    fn emulate(&mut self, args: &Value) -> Result<String, String> {
+        let live = self.live_mut(args)?;
+        let old = live.session.emulation().cloned().unwrap_or_default();
+        let (new, size) = emulation::from_args(args, old.clone(), live.opt.size)?;
+        if let Some((w, h)) = size {
+            live.session.resize(w, h)?;
+            live.opt.size = (w, h);
+        }
+        let events = live.session.set_emulation(Some(new.clone()))?;
+        let mut reply = json!({"emulation": emulation::state(&new, live.opt.size), "change_events": events});
+        let reload = emulation::reload_to_apply(&old, &new);
+        if !reload.is_empty() {
+            reply["reload_to_apply"] = json!(reload);
+        }
+        Ok(reply.to_string())
+    }
+
     /// `notifications op=list|wait`. `wait` runs the step `wait notification new`, which ticks the page until an event comes.
     fn note_list(&mut self, args: &Value, wait: bool) -> Result<String, String> {
         if wait && self.live_mut(args)?.session.with_refs(|p, _| p.browser().map_or(0, |b| b.notification_event_count()))? == 0 {
@@ -1678,7 +1701,8 @@ impl Server {
     /// The driver options of a call, its secrets and its variables. Each call gets its own capture folder.
     fn options(&mut self, args: &Value) -> Result<(Options, Redactor, HashMap<String, String>), String> {
         let num = |k: &str| args.get(k).and_then(Value::as_u64);
-        let size = (num("width").unwrap_or(1280) as u32, num("height").unwrap_or(800) as u32);
+        let preset = args.get("device").and_then(Value::as_str).and_then(devices::find);
+        let size = (num("width").or(preset.map(|d| d.width.into())).unwrap_or(1280) as u32, num("height").or(preset.map(|d| d.height.into())).unwrap_or(800) as u32);
         if size.0 == 0 || size.1 == 0 {
             return Err("width and height must be over 0".into());
         }
@@ -1938,6 +1962,11 @@ fn tools() -> Value {
         "session": {"type": "string", "description": "Live session name. Default main. Sessions run side by side."},
         "downloads_dir": {"type": "string", "description": "open: the folder for files that the page downloads. Default: a temp folder of this server."},
     });
+    // The fields of `b` added to those of `a`.
+    let extend = |mut a: Value, b: Value| {
+        a.as_object_mut().expect("object").extend(b.as_object().expect("object").clone());
+        a
+    };
     let with = |extra: Value, required: &[&str]| {
         let mut p = common.clone();
         p.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
@@ -1973,8 +2002,8 @@ fn tools() -> Value {
         },
         {
             "name": "open",
-            "description": "Start a live session: load URL in the bare browser. A new open ends the old session; it keeps the HTTP cache and the connections of the earlier opens unless fresh is true. Returns a short receipt: ok or the failure, the time, a redirect, not ready, script errors and failed requests.",
-            "inputSchema": with(json!({"url": {"type": "string"}, "profile": {"type": "string", "description": "The profile on disk that keeps the cookies and localStorage between processes: a name, or a path. Default: the profile default; when another process holds it, the session is in memory and the receipt says so. With state, the saved session wins for this open; the page then saves to the profile."}, "state": {"type": "string", "description": "Start from the session that save_state or ensure_session saved under this name, in this server."}, "file": {"type": "string", "description": "With state: read the session from this file when it is not in memory. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "report": {"type": "boolean", "description": "Return the full JSON report of the open step (steps, console, network) instead of the receipt. It can be large."}, "fresh": {"type": "boolean", "description": "Use a clean network client for this open: no cached replies and no open connections from earlier opens. The default shares one client between opens, so a script or style sheet that an earlier open loaded (with a fresh Cache-Control) is not fetched again. Cookies and storage are always the page's own."}}), &["url"]),
+            "description": "Start a live session: load URL in the bare browser. A new open ends the old session; it keeps the HTTP cache and the connections of the earlier opens unless fresh is true. Device options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch) make the page a phone, a dark page and so on, for this session and its later opens: change them with emulate. Returns a short receipt: ok or the failure, the time, a redirect, not ready, script errors and failed requests.",
+            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string"}, "profile": {"type": "string", "description": "The profile on disk that keeps the cookies and localStorage between processes: a name, or a path. Default: the profile default; when another process holds it, the session is in memory and the receipt says so. With state, the saved session wins for this open; the page then saves to the profile."}, "state": {"type": "string", "description": "Start from the session that save_state or ensure_session saved under this name, in this server."}, "file": {"type": "string", "description": "With state: read the session from this file when it is not in memory. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "report": {"type": "boolean", "description": "Return the full JSON report of the open step (steps, console, network) instead of the receipt. It can be large."}, "fresh": {"type": "boolean", "description": "Use a clean network client for this open: no cached replies and no open connections from earlier opens. The default shares one client between opens, so a script or style sheet that an earlier open loaded (with a fresh Cache-Control) is not fetched again. Cookies and storage are always the page's own."}})), &["url"]),
         },
         {
             "name": "step",
@@ -2055,6 +2084,11 @@ fn tools() -> Value {
             "name": "eval",
             "description": "Run JavaScript in the live page and return its value as text. A string shows as is. An array or object shows as compact JSON, cut at 4000 chars (a cycle is \"[Circular]\"). A DOM node shows as <tag#id.class>, a NodeList as a list of those, a function as function name(), a Map or Set as a list, a Date as its ISO string. A Promise is awaited up to the time limit. Statements give the value of the last one; with a top-level await or return, statements need a return. let and const last one call; keep a value for later in window.x. A syntax error names its line. A thrown error shows as Name: message. A navigation the code starts is followed; the reply then ends with navigated: URL.",
             "inputSchema": {"type": "object", "properties": {"session": S, "js": {"type": "string"}}, "required": ["js"]},
+        },
+        {
+            "name": "emulate",
+            "description": "Change the device of the live session: the fields of open (device preset, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch) and the page size (width, height). Fields you leave out stay as they are; null clears one; reset clears all first. Media queries and matchMedia change at once and fire change at each MediaQueryList; devicePixelRatio, screen and the User-Agent of later requests change at once. A page that read navigator at boot keeps what it read: the reply names user_agent, is_mobile and has_touch in reload_to_apply when they changed, so reload the page. Returns the state in force. The state stays for later opens of this session.",
+            "inputSchema": {"type": "object", "properties": extend(emulation::emulate_schema(), json!({"session": S})).as_object().expect("object").clone()},
         },
         {
             "name": "notifications",

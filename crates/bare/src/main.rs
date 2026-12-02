@@ -384,7 +384,7 @@ fn show_interactive(url: &str, viewport: (f32, f32), profile: Option<&str>) -> i
             }
         };
         let net = session_client();
-        let page = match bare::page::Page::open_in_with(&url, size, &net, state.as_ref(), None, profile) {
+        let page = match bare::page::Page::open_in_with(&url, size, &net, state.as_ref(), None, profile, None) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("error: {e}");

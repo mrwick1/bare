@@ -316,7 +316,7 @@ fn check_url<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, who: &str, url: &str) ->
     };
     let href = rec.href();
     if !href.starts_with("data:") {
-        let same = cur.as_ref().is_none_or(|c| rec.origin() == c.origin()) && (href.starts_with("http") || href.starts_with("blob:"));
+        let same = cur.as_ref().is_none_or(|c| c.same_origin(&rec)) && (href.starts_with("http") || href.starts_with("blob:"));
         if !same {
             let from = cur.as_ref().map_or_else(String::new, |c| c.origin());
             return Err(d.dom_err_s(s, "SecurityError", &format!("Failed to construct '{who}': Script at '{href}' cannot be accessed from origin '{from}'.")));

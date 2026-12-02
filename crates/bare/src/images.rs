@@ -378,7 +378,7 @@ impl Page {
             let doc = doc.clone();
             let task = client.spawn_at(Some(queued), move |c| {
                 bare_net::trace::wanted(queued);
-                load(c, &url, blob.as_deref(), &used, doc.as_deref().and_then(|d| Url::parse(d).ok()).as_ref())
+                load(c, &url, blob.as_deref(), &used, doc.as_deref().and_then(|d| crate::browser_doc_url::doc_url(d).ok()).as_ref())
             });
             if id == 0 {
                 self.images.jobs.push((nodes, task, shown, now));

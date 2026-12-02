@@ -460,15 +460,17 @@ impl Page {
     /// `open` in a new session with empty storage that shares the connections and the HTTP cache of `net`, as a new tab of one browser
     /// does. A driver that opens many pages pays no new TLS handshake and no new download of the immutable scripts of an app.
     pub fn open_in(url: &str, viewport: (u32, u32), net: &bare_net::http::Client) -> Result<Page, String> {
-        Page::open_in_with(url, viewport, net, None, None, None)
+        Page::open_in_with(url, viewport, net, None, None, None, None)
     }
 
     /// `open_in` that starts from a saved state (`None`: empty storage). The state is plain data, so it can go to a window thread.
     /// `profile`: save the cookies and `localStorage` there (`Saver`): at most once a second (`tick`), and when the page drops or
     /// opens another URL. `state` must be what the profile holds (`Profile::load`) or a state that replaces it: the page writes only
     /// what changes after the import.
-    pub fn open_in_with(url: &str, viewport: (u32, u32), net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>) -> Result<Page, String> {
-        let (cfg, saver) = Page::config_in(url, net, state, downloads, profile)?;
+    /// `emulation`: what the first document pretends to be, also on the wire (`set_emulation`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_in_with(url: &str, viewport: (u32, u32), net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>, emulation: Option<crate::emulation::Emulation>) -> Result<Page, String> {
+        let (cfg, saver) = Page::config_in(url, net, state, downloads, profile, emulation)?;
         let mut page = Page::open_cfg(cfg, viewport)?;
         page.saver = saver;
         Ok(page)
@@ -481,9 +483,25 @@ impl Page {
         }
     }
 
-    fn config_in(url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>) -> Result<(SessionConfig, Option<crate::profile::Saver>), String> {
+    /// Pretend to be a device (`emulation.rs`): the live document changes at once, and each document of this page later starts with
+    /// it (`None`: the real browser). Call it right after `open`, before the first tick, to cover the first document. Gives the number of
+    /// `change` events that fired. A page that holds no session cannot.
+    pub fn set_emulation(&mut self, e: Option<crate::emulation::Emulation>) -> Result<usize, String> {
+        match &mut self.source {
+            Source::Session(s) => s.set_emulation(e),
+            Source::Browser(_) => Err("this page has no session".into()),
+        }
+    }
+
+    /// Change the size of the page, as a resize of its window does: the media lists fire `change`, and the next frame lays out again.
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        App::resize(self, width, height);
+    }
+
+    fn config_in(url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>, emulation: Option<crate::emulation::Emulation>) -> Result<(SessionConfig, Option<crate::profile::Saver>), String> {
         let mut cfg = SessionConfig::new(url);
         cfg.downloads = downloads;
+        cfg.emulation = emulation.map(std::sync::Arc::new);
         let mut saver = None;
         if state.is_some() || profile.is_some() {
             let store = crate::browser_navigation::WebStorage::default();
@@ -503,12 +521,13 @@ impl Page {
     /// canvas of a headless page) keeps the pixels of the old page until the first frame of the new one. If the new session
     /// cannot start, no document is left.
     pub fn reopen_in(&mut self, url: &str, net: &bare_net::http::Client) -> Result<(), String> {
-        self.reopen_in_with(url, net, None, None, None)
+        self.reopen_in_with(url, net, None, None, None, None)
     }
 
     /// `reopen_in` that starts from a saved state (`None`: empty storage).
-    pub fn reopen_in_with(&mut self, url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>) -> Result<(), String> {
-        let (cfg, saver) = Page::config_in(url, net, state, downloads, profile)?;
+    #[allow(clippy::too_many_arguments)]
+    pub fn reopen_in_with(&mut self, url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>, emulation: Option<crate::emulation::Emulation>) -> Result<(), String> {
+        let (cfg, saver) = Page::config_in(url, net, state, downloads, profile, emulation)?;
         self.release_frame();
         if let Source::Session(s) = &mut self.source {
             s.end_document();
@@ -565,8 +584,8 @@ impl Page {
     fn live_session(mut cfg: SessionConfig, viewport: (u32, u32)) -> Result<Session, String> {
         let url = cfg.url.clone();
         // The download starts on a worker, so a URL that no load can use fails here, at once, and not later in a tick.
-        if bare_url::Url::parse(url.split('#').next().unwrap_or("")).is_err() {
-            return Err(format!("{url}: the URL is not an http(s) URL"));
+        if crate::browser_doc_url::doc_url(&url).is_err() {
+            return Err(format!("{url}: {}", crate::browser_doc_url::NOT_SUPPORTED));
         }
         cfg.viewport = Some((viewport.0 as f32, viewport.1 as f32));
         // A large app runs its first render in one task (Gmail needs more than 100M steps). Chrome has no step limit for a task;

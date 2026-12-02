@@ -44,6 +44,10 @@ impl fmt::Display for Scheme {
     }
 }
 
+/// The host of the base URL that a document with no http(s) URL (`about:blank`, `data:`) gets, so that a relative reference has something to
+/// join. `.invalid` never resolves (RFC 6761), and the network client refuses it.
+pub const OPAQUE_HOST: &str = "opaque.invalid";
+
 /// A parsed URL.
 #[derive(Debug, PartialEq)]
 // `#[derive(...)]` makes the compiler write code for you.

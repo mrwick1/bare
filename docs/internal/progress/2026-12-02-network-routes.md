@@ -4,8 +4,8 @@ Design: `docs/internal/design-network-control.md` (owner approved 2026-12-02, re
 
 ## What changed
 
-- `bare-net`: `routes.rs` (rules, glob, `answer`, `Parts`), `Client::routes`, a check in `Client::start`, a cache bypass in `load` and `hop_stream`, `trace::Rec::mock`.
-- `bare-drive`: steps `route` and `unroute`; `Session::with_client` gives each session its own `Routes`; a `network` line shows ` mock #N` after the size.
+- PR 2a (#1225, merged): `bare-net` `routes.rs` (rules, glob, `answer`, `Parts`), `Client::routes`, a check in `Client::start`, a cache bypass in `load` and `hop_stream`, `trace::Rec::mock`.
+- This PR (2b): `bare-drive` steps `route` and `unroute`; `Session::with_client` gives each session its own `Routes`; a `network` line shows ` mock #N` after the size.
 - `bare-mcp`: the tool `route` (`op` add, list, remove, clear).
 
 ## Checks of the design ("to verify" items)
