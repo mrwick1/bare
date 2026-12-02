@@ -631,7 +631,7 @@ fn source<E: Eng>(d: &Dom<E>, it: &mut E::Vm, o: E::Obj) -> R<E, String> {
     }
     // The URL helper uses the document base. A link that is not same-origin must not reveal its rules.
     let rec = crate::browser_navigation_url::parse(&href, crate::browser_elements::base(d).as_ref()).ok();
-    let same = d.cur_rec().ok().zip(rec).is_some_and(|(a, b)| a.origin() == b.origin());
+    let same = d.cur_rec().ok().zip(rec).is_some_and(|(a, b)| a.same_origin(&b));
     if !same {
         return Err(d.dom_err(it, "SecurityError", "Cannot access rules of a cross-origin stylesheet"));
     }

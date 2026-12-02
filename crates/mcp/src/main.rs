@@ -16,6 +16,8 @@
 //! lines from `process.stdin` and writes `JSON.stringify(reply)` lines to `process.stdout`.
 #![recursion_limit = "256"]
 
+mod devices;
+mod emulation;
 mod metrics;
 mod recovery;
 
@@ -566,7 +568,7 @@ impl Server {
             return fail(Failure::args(e), &red);
         }
         // The tools that act on a live session: the lookup of the session is the source of `missing_session`, before any argument is used.
-        if matches!(name, "step" | "close" | "snapshot" | "find" | "read" | "links" | "act" | "downloads" | "eval" | "console" | "network" | "diagnose" | "screenshot" | "storage" | "save_state" | "notifications")
+        if matches!(name, "step" | "close" | "snapshot" | "find" | "read" | "links" | "act" | "downloads" | "eval" | "console" | "network" | "route" | "diagnose" | "screenshot" | "storage" | "save_state" | "notifications" | "emulate")
             && !self.live.contains_key(&session_name(&args))
         {
             return fail(Failure::no_session(&session_name(&args)), &red);
@@ -589,7 +591,9 @@ impl Server {
             "eval" => self.eval(&args).map_err(Failure::from),
             "console" => self.console(&args).map_err(Failure::from),
             "network" => self.network(&args).map_err(Failure::from),
+            "route" => self.route(&args).map_err(Failure::from),
             "notifications" => self.notifications(&args).map_err(Failure::from),
+            "emulate" => self.emulate(&args).map_err(Failure::from),
             "diagnose" => self.diagnose(&args).map_err(Failure::from),
             "sessions" => Ok(self.sessions()),
             "sessions_probe" => self.live_mut(&args).and_then(|l| l.session.collect()).and_then(|_| self.late(&args)).map_err(Failure::from),
@@ -713,6 +717,8 @@ impl Server {
         let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { lock(&self.shared.net).fork() };
         let mut session = Session::with_client(&opt, net);
         session.ready_wait = true;
+        let (emu, _) = emulation::from_args(args, Default::default(), opt.size)?;
+        session.set_emulation(Some(emu))?;
         self.wake_on_done(&mut session);
         let dir = args.get("downloads_dir").and_then(Value::as_str).map_or_else(|| std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())), std::path::PathBuf::from);
         let dl = Downloads::new(dir);
@@ -724,7 +730,7 @@ impl Server {
             session.use_profile(p);
         }
         self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
-        let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {url}"))?;
+        let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {}", step_url(url)))?;
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
         let bare = |u: &str| u.split('#').next().unwrap_or("").trim_end_matches('/').to_string();
@@ -1087,9 +1093,10 @@ impl Server {
             return Err(format!("level: {level} is not error, warn or all"));
         }
         let (since, max) = (args.get("since_last").and_then(Value::as_bool).unwrap_or(true), args.get("max").and_then(Value::as_u64).unwrap_or(50) as usize);
+        let peek = args.get("peek").and_then(Value::as_bool).unwrap_or(false);
         let live = self.live_mut(args)?;
         live.session.collect()?;
-        let v = live.session.hist.console(level, since, max);
+        let v = live.session.hist.console(level, since, peek, max);
         Ok(live.red.clean(&if v.is_empty() { "no console entries".to_string() } else { v.join("\n") }))
     }
 
@@ -1100,11 +1107,75 @@ impl Server {
         let contains = args.get("url_contains").and_then(Value::as_str).map(str::to_string);
         let live = self.live_mut(args)?;
         live.session.collect()?;
-        let mut v = live.session.hist.network(flag("failed_only"), contains.as_deref(), flag("since_last"), max);
+        let n = |k: &str| args.get(k).and_then(Value::as_u64).map(|n| n as usize);
+        match args.get("capture").and_then(Value::as_str) {
+            Some("on") => {
+                let c = live.session.capture();
+                c.arm(n("max_bytes"), contains.clone(), bare_net::trace::next_id());
+                return Ok(format!("capture on: the bodies of the requests that start now are kept, the first {} bytes of each, in memory, at most {} MiB in all{}. {} bytes held. Read one with network body=N.", n("max_bytes").unwrap_or(bare_net::capture::DEFAULT_MAX).clamp(1, bare_net::capture::RING), bare_net::capture::RING >> 20, contains.map_or(String::new(), |c| format!(", only URLs with {c:?}")), c.held()));
+            }
+            Some("off") => return Ok(format!("capture off: {} bytes dropped", live.session.capture().disarm())),
+            Some(other) => return Err(format!("capture is on or off, not {other:?}")),
+            None => {}
+        }
+        if let Some(id) = args.get("body").and_then(Value::as_u64) {
+            let request = match args.get("part").and_then(Value::as_str).unwrap_or("response") {
+                "response" => false,
+                "request" => true,
+                other => return Err(format!("part is response or request, not {other:?}")),
+            };
+            let max = n("max_bytes").unwrap_or(64 << 10).min(1 << 20);
+            let text = bare_drive::diag::body(&live.session.hist, live.session.capture(), id, request, max, n("offset").unwrap_or(0))?;
+            return Ok(live.red.clean(&text));
+        }
+        let mut v = live.session.hist.network(flag("failed_only"), contains.as_deref(), flag("since_last"), args.get("peek").and_then(Value::as_bool).unwrap_or(false), max);
         // The requests on their way: each call shows them again until they end, then their record shows once.
         let pending = live.session.pending()?;
         v.extend(pending.iter().filter(|w| !w.url.is_empty() && contains.as_deref().is_none_or(|c| w.url.contains(c))).take(max).map(|w| format!("pending {}", bare_drive::diag::waiting(w))));
         Ok(live.red.clean(&if v.is_empty() { "no requests".to_string() } else { v.join("\n") }))
+    }
+
+    /// Mock the requests of the live session (`docs/internal/design-network-control.md`). `add` (default): a rule; `list`; `remove` with
+    /// `id`; `clear`. The rules stay through navigations and go with the session.
+    fn route(&mut self, args: &Value) -> Result<String, String> {
+        let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+        let num = |k: &str| args.get(k).and_then(Value::as_u64);
+        let live = self.live_mut(args)?;
+        let routes = live.session.routes();
+        match args.get("op").and_then(Value::as_str).unwrap_or("add") {
+            "list" => {
+                let v = routes.list();
+                Ok(live.red.clean(&if v.is_empty() { "no routes".to_string() } else { v.join("\n") }))
+            }
+            "clear" => Ok(format!("removed {} routes", routes.clear())),
+            "remove" => {
+                let id = num("id").ok_or("op remove needs id (the number from add or list)")?;
+                if routes.remove(id) { Ok(format!("removed route #{id}")) } else { Err(format!("no route #{id}: op list shows them")) }
+            }
+            "add" => {
+                let mut headers = Vec::new();
+                if let Some(h) = args.get("headers") {
+                    for (n, v) in h.as_object().ok_or("headers is an object of names and values")? {
+                        headers.push((n.clone(), v.as_str().ok_or("a header value is text")?.to_string()));
+                    }
+                }
+                let parts = bare_net::routes::Parts {
+                    url: text("url").ok_or("route needs url (a glob)")?,
+                    method: text("method"),
+                    action: text("action"),
+                    status: num("status").map(|n| n.min(u16::MAX as u64) as u16),
+                    headers,
+                    body: text("body"),
+                    body_file: text("body_file"),
+                    content_type: text("content_type"),
+                    error: text("error"),
+                    delay_ms: num("delay_ms"),
+                    times: num("times").map(|n| n.min(u32::MAX as u64) as u32),
+                };
+                Ok(format!("route #{}", routes.add(parts.spec()?)?))
+            }
+            other => Err(format!("op is add, list, remove or clear, not {other:?}")),
+        }
     }
 
     /// Web notifications of the live page (`docs/internal/design-notifications.md`). `list` (default): the events that the agent did not
@@ -1151,6 +1222,24 @@ impl Server {
             None => "no decision (the page sees denied)",
         };
         Ok(format!("notifications for {origin}: {state}"))
+    }
+
+    /// `emulate`: change the device of the live session (`emulation.rs`). Gives the state in force and the fields that need a reload.
+    fn emulate(&mut self, args: &Value) -> Result<String, String> {
+        let live = self.live_mut(args)?;
+        let old = live.session.emulation().cloned().unwrap_or_default();
+        let (new, size) = emulation::from_args(args, old.clone(), live.opt.size)?;
+        if let Some((w, h)) = size {
+            live.session.resize(w, h)?;
+            live.opt.size = (w, h);
+        }
+        let events = live.session.set_emulation(Some(new.clone()))?;
+        let mut reply = json!({"emulation": emulation::state(&new, live.opt.size), "change_events": events});
+        let reload = emulation::reload_to_apply(&old, &new);
+        if !reload.is_empty() {
+            reply["reload_to_apply"] = json!(reload);
+        }
+        Ok(reply.to_string())
     }
 
     /// `notifications op=list|wait`. `wait` runs the step `wait notification new`, which ticks the page until an event comes.
@@ -1324,7 +1413,7 @@ impl Server {
                 let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(600.0);
                 if target.is_empty() { format!("scroll page {dy}") } else { format!("scroll {target} {dy}") }
             }
-            "goto" => format!("goto {}", args.get("url").and_then(Value::as_str).ok_or("op goto needs url")?),
+            "goto" => format!("goto {}", step_url(args.get("url").and_then(Value::as_str).ok_or("op goto needs url")?)),
             "reload" => "reload".into(),
             "back" => "back".into(),
             "forward" => "forward".into(),
@@ -1621,7 +1710,8 @@ impl Server {
     /// The driver options of a call, its secrets and its variables. Each call gets its own capture folder.
     fn options(&mut self, args: &Value) -> Result<(Options, Redactor, HashMap<String, String>), String> {
         let num = |k: &str| args.get(k).and_then(Value::as_u64);
-        let size = (num("width").unwrap_or(1280) as u32, num("height").unwrap_or(800) as u32);
+        let preset = args.get("device").and_then(Value::as_str).and_then(devices::find);
+        let size = (num("width").or(preset.map(|d| d.width.into())).unwrap_or(1280) as u32, num("height").or(preset.map(|d| d.height.into())).unwrap_or(800) as u32);
         if size.0 == 0 || size.1 == 0 {
             return Err("width and height must be over 0".into());
         }
@@ -1853,6 +1943,22 @@ fn base64(b: &[u8]) -> String {
     s
 }
 
+/// The URL as one step argument. A URL with a space (a `data:` page), a quote or a line break is quoted, so the step parser does not split it.
+fn step_url(url: &str) -> String {
+    if !url.contains(|c: char| c.is_whitespace() || c == '"') {
+        return url.to_string();
+    }
+    let mut q = String::from("\"");
+    for c in url.chars() {
+        match c {
+            '"' | '\\' => q.extend(['\\', c]),
+            '\n' => q.push_str("\\n"),
+            c => q.push(c),
+        }
+    }
+    q + "\""
+}
+
 /// Add the way the session was made to a report, as `with_out` adds `out`.
 fn with_session(mut json: String, how: &str) -> String {
     json.insert_str(json.len() - 1, &format!(",\"session\":\"{how}\""));
@@ -1870,6 +1976,11 @@ fn tools() -> Value {
         "session": {"type": "string", "description": "Live session name. Default main. Sessions run side by side."},
         "downloads_dir": {"type": "string", "description": "open: the folder for files that the page downloads. Default: a temp folder of this server."},
     });
+    // The fields of `b` added to those of `a`.
+    let extend = |mut a: Value, b: Value| {
+        a.as_object_mut().expect("object").extend(b.as_object().expect("object").clone());
+        a
+    };
     let with = |extra: Value, required: &[&str]| {
         let mut p = common.clone();
         p.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
@@ -1883,7 +1994,8 @@ fn tools() -> Value {
         press [LOC] KEY (Enter, Tab, Shift+Tab, Control+a), scroll LOC|page DY, \
         expect LOC visible|hidden|enabled|disabled|checked|unchecked|focused|count N|text=\"x\"|value~\"x\", \
         expect url=\"x\"|url~\"x\", expect title=\"x\"|title~\"x\", expect js \"expression\", expect cookie NAME [absent|value=\"x\"], \
-        cookie set NAME VALUE, shot NAME (a PNG in the out folder), timeout MS. \
+        cookie set NAME VALUE, shot NAME (a PNG in the out folder), timeout MS, \
+        route URL_GLOB fulfill [status=N] [header=Name:Value] [body=TEXT|file=PATH] [type=MIME] [method=M] [times=N] | abort [error=failed|refused|timeout|reset|dns] | delay ms=N (mock requests of the session; the last rule that matches wins), unroute [ID|all]. \
         LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element: add nth=N to pick rendered match N (from 0). Put frame=f1 (or f1>f2) before a locator to look in that iframe's page: a ref from a frame needs no frame. \
         A step waits for its condition until its time limit; there are no fixed sleeps.";
     json!([
@@ -1905,8 +2017,8 @@ fn tools() -> Value {
         },
         {
             "name": "open",
-            "description": "Start a live session: load URL in the bare browser. A new open ends the old session; it keeps the HTTP cache and the connections of the earlier opens unless fresh is true. Returns a short receipt: ok or the failure, the time, a redirect, not ready, script errors and failed requests.",
-            "inputSchema": with(json!({"url": {"type": "string"}, "profile": {"type": "string", "description": "The profile on disk that keeps the cookies and localStorage between processes: a name, or a path. Default: the profile default; when another process holds it, the session is in memory and the receipt says so. With state, the saved session wins for this open; the page then saves to the profile."}, "state": {"type": "string", "description": "Start from the session that save_state or ensure_session saved under this name, in this server."}, "file": {"type": "string", "description": "With state: read the session from this file when it is not in memory. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "report": {"type": "boolean", "description": "Return the full JSON report of the open step (steps, console, network) instead of the receipt. It can be large."}, "fresh": {"type": "boolean", "description": "Use a clean network client for this open: no cached replies and no open connections from earlier opens. The default shares one client between opens, so a script or style sheet that an earlier open loaded (with a fresh Cache-Control) is not fetched again. Cookies and storage are always the page's own."}}), &["url"]),
+            "description": "Start a live session: load URL in the bare browser. A new open ends the old session; it keeps the HTTP cache and the connections of the earlier opens unless fresh is true. Device options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch) make the page a phone, a dark page and so on, for this session and its later opens: change them with emulate. Returns a short receipt: ok or the failure, the time, a redirect, not ready, script errors and failed requests.",
+            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string"}, "profile": {"type": "string", "description": "The profile on disk that keeps the cookies and localStorage between processes: a name, or a path. Default: the profile default; when another process holds it, the session is in memory and the receipt says so. With state, the saved session wins for this open; the page then saves to the profile."}, "state": {"type": "string", "description": "Start from the session that save_state or ensure_session saved under this name, in this server."}, "file": {"type": "string", "description": "With state: read the session from this file when it is not in memory. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "report": {"type": "boolean", "description": "Return the full JSON report of the open step (steps, console, network) instead of the receipt. It can be large."}, "fresh": {"type": "boolean", "description": "Use a clean network client for this open: no cached replies and no open connections from earlier opens. The default shares one client between opens, so a script or style sheet that an earlier open loaded (with a fresh Cache-Control) is not fetched again. Cookies and storage are always the page's own."}})), &["url"]),
         },
         {
             "name": "step",
@@ -1989,23 +2101,33 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {"session": S, "js": {"type": "string"}}, "required": ["js"]},
         },
         {
+            "name": "emulate",
+            "description": "Change the device of the live session: the fields of open (device preset, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch) and the page size (width, height). Fields you leave out stay as they are; null clears one; reset clears all first. Media queries and matchMedia change at once and fire change at each MediaQueryList; devicePixelRatio, screen and the User-Agent of later requests change at once. A page that read navigator at boot keeps what it read: the reply names user_agent, is_mobile and has_touch in reload_to_apply when they changed, so reload the page. Returns the state in force. The state stays for later opens of this session.",
+            "inputSchema": {"type": "object", "properties": extend(emulation::emulate_schema(), json!({"session": S})).as_object().expect("object").clone()},
+        },
+        {
             "name": "notifications",
             "description": "Web notifications of the live page (new Notification). op list (default): the events since the last list or wait (shown, replaced, closed, clicked, permission-requested), then the live notifications, one line each with #id, title and body. op wait: the same, at the first new event; timeout_ms (default 30000). op click id=N: the user clicks it (a trusted click; the page usually focuses its chat). A service worker notification (registration.showNotification) is in the same list; its buttons show as action=\"name\":\"title\", and op click id=N action=name clicks a button. Its click or close runs notificationclick or notificationclose in the service worker. op close id=N: the user closes it. op grant, deny or reset: the notification permission of origin (default: the origin of the page). With no decision a page sees \"denied\". A profile keeps the decision. A page reads the permission when it asks: reload it or use its own \"turn on\" link after a grant. An act receipt names each new notification. op background on=true (default) or on=false: the page goes to the background (as another tab in front: visibilityState hidden, hasFocus false, blur and visibilitychange; timers run at whole seconds, network messages are not delayed) or comes back. Many chat pages notify only when hidden. A click on a notification that the page does not cancel brings it back. A new document starts in front.",
             "inputSchema": {"type": "object", "properties": {"session": S, "op": {"type": "string", "enum": ["list", "wait", "click", "close", "grant", "deny", "reset", "background"]}, "id": {"type": "integer"}, "action": {"type": "string"}, "origin": {"type": "string"}, "timeout_ms": {"type": "integer"}, "on": {"type": "boolean"}}},
         },
         {
             "name": "console",
-            "description": "The console of the live page, one short line per entry: level and text. Defaults: errors only, entries since the last console call. level: error (errors and uncaught exceptions), warn (and warnings) or all. since_last false: the last 500 entries. max: the newest entries to show, default 50.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "level": {"type": "string", "enum": ["error", "warn", "all"]}, "since_last": {"type": "boolean"}, "max": {"type": "integer"}}},
+            "description": "The console of the live page, one short line per entry: level and text. Defaults: errors only, entries since the last console call. level: error (errors and uncaught exceptions), warn (and warnings) or all. since_last false: the last 500 entries. peek true: read without moving the position that the next since_last call reads from. max: the newest entries to show, default 50.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "level": {"type": "string", "enum": ["error", "warn", "all"]}, "since_last": {"type": "boolean"}, "peek": {"type": "boolean"}, "max": {"type": "integer"}}},
         },
         {
             "name": "network",
-            "description": "The requests of the live page, one line per request: failure or status, kind (by URL), URL, size, time. Then the requests still on their way, at each call until they end: pending, kind (fetch, xhr, stream, script, stylesheet, preload, image), method, URL, age. Defaults: failed requests only (an error or HTTP 400 and over), since the last network call. failed_only false: all requests. url_contains: keep URLs with this text. since_last false: the last 500 records. max: the newest records to show, default 50.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "failed_only": {"type": "boolean"}, "url_contains": {"type": "string"}, "since_last": {"type": "boolean"}, "max": {"type": "integer"}}},
+            "description": "The requests of the live page, one line per request: failure or status, kind (by URL), URL, size, time. Then the requests still on their way, at each call until they end: pending, kind (fetch, xhr, stream, script, stylesheet, preload, image), method, URL, age. Defaults: failed requests only (an error or HTTP 400 and over), since the last network call. failed_only false: all requests. url_contains: keep URLs with this text. since_last false: the last 500 records. peek true: read without moving the position that the next since_last call reads from. max: the newest records to show, default 50. Each line ends with #N, the number of the request. To read bodies: capture=on before the action (off by default, so a page costs no memory) keeps the first max_bytes (default 1 MiB) of each request and reply body that starts later, at most 8 MiB in all, oldest dropped first; url_contains limits it to URLs with that text; capture=off drops them. Then body=N gives the head line (#N method URL status type size complete or cut) and the text of the reply (part=request: of the request), at most max_bytes (default 64 KiB, at most 1 MiB) from offset; a binary body gives its size and a hash. The bodies stay in memory across navigations, never go to disk, and are cleaned of secrets.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "failed_only": {"type": "boolean"}, "url_contains": {"type": "string"}, "since_last": {"type": "boolean"}, "peek": {"type": "boolean"}, "max": {"type": "integer"}, "capture": {"type": "string", "enum": ["on", "off"]}, "max_bytes": {"type": "integer"}, "body": {"type": "integer", "description": "The request number (#N) whose body to read."}, "part": {"type": "string", "enum": ["response", "request"]}, "offset": {"type": "integer"}}},
+        },
+        {
+            "name": "route",
+            "description": "Mock requests of the live session, with no backend: answer a URL with a status, headers and a body, fail it, or slow it. Test error states, empty states and slow APIs. op add (default): url (required, a glob: ** any characters, * any but /, ? one character but /; a pattern with :// matches the whole URL, one that starts with / the path and query, any other has **/ in front), method (default any), action fulfill (default), abort or delay. fulfill: status (default 200), headers (object), body (text, at most 1 MiB) or body_file (a path to a regular file, read when the route answers, at most 16 MiB), content_type. abort: error failed (default), refused, timeout, reset or dns; the page sees what a real failure gives (fetch rejects with TypeError, XHR fires error, a script or image fires error). delay: delay_ms (at most 30000), then the request goes to the network; at most 2 delayed requests wait at once. times: the route answers this many requests and then goes (default no limit). The last route added that matches wins. It covers every request of the session (fetch, XHR, document, script, style sheet, image, iframe, worker) and stays through navigations. A matching request does not use or fill the cache. A fulfilled cross-origin answer gets access-control-allow-origin unless your headers set it, and a CORS preflight is answered for you. WebSocket is not covered. Add returns route #N; the network tool shows a mocked request with mock #N after its size. op list: one line per route with its hits. op remove: id. op clear: all.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "op": {"type": "string", "enum": ["add", "list", "remove", "clear"]}, "url": {"type": "string"}, "method": {"type": "string"}, "action": {"type": "string", "enum": ["fulfill", "abort", "delay"]}, "status": {"type": "integer"}, "headers": {"type": "object", "additionalProperties": {"type": "string"}}, "body": {"type": "string"}, "body_file": {"type": "string"}, "content_type": {"type": "string"}, "error": {"type": "string", "enum": ["failed", "refused", "timeout", "reset", "dns"]}, "delay_ms": {"type": "integer"}, "times": {"type": "integer"}, "id": {"type": "integer"}}},
         },
         {
             "name": "diagnose",
-            "description": "A report of what is wrong with the live page, to paste into a bare issue: the document load, uncaught exceptions, missing engine features, failed requests by kind, requests pending over 5 s, an empty-render check, the page size, and a verdict: site problem, bare gap, network or unclear, with the reason. Call it after a step failed.",
+            "description": "A report of what is wrong with the live page, to paste into a bare issue: the document load, uncaught exceptions, missing engine features, failed requests by kind, requests pending over 5 s, an empty-render check, the page size, a facts section (documents loaded and what asked for each, the URL without its query, whether render waits for a stylesheet or failed, missing stylesheets, frame age, open WebSockets), and a verdict: site problem, bare gap, network or unclear, with the reason. Call it after a step failed.",
             "inputSchema": {"type": "object", "properties": {"session": S}},
         },
         {
@@ -2042,6 +2164,9 @@ mod instructions_tests {
 
 #[cfg(test)]
 mod wake_tests;
+
+#[cfg(test)]
+mod step_url_tests;
 
 #[cfg(test)]
 mod dispatch_tests {

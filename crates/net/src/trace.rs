@@ -39,6 +39,10 @@ fn epoch() -> Instant {
 /// One request. Fields are in microseconds. `at` is the start, from the first trace call of the process.
 #[derive(Default, Clone, Debug)]
 pub struct Rec {
+    /// The number of the request in this process (from 1; 0 when tracing was off). `capture` keys the bodies by it.
+    pub id: u64,
+    /// The route that answered or failed this request (`routes.rs`), or 0.
+    pub mock: u64,
     pub url: String,
     pub at: u64,
     pub wait: u64,
@@ -58,6 +62,28 @@ pub struct Rec {
 
 thread_local! {
     static WANTED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static LAST: Cell<u64> = const { Cell::new(0) };
+}
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// The number that the next record gets. A body with a number below it was not seen by a reader that asks now.
+pub fn next_id() -> u64 {
+    NEXT.load(Ordering::Relaxed)
+}
+
+/// A new request number, for a request that has no record (tracing is off but a capture is on).
+pub fn alloc_id() -> u64 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The number of the record that this thread began last, or 0 after `forget_last` (or while tracing is off).
+pub fn last_id() -> u64 {
+    LAST.with(Cell::get)
+}
+
+pub fn forget_last() {
+    LAST.with(|l| l.set(0));
 }
 
 /// The next request of this thread was wanted at `t`: the time between `t` and its start is its queue wait.
@@ -100,7 +126,9 @@ pub fn begin(url: impl FnOnce() -> String) -> Option<Box<Rec>> {
     }
     let now = Instant::now();
     let wait = WANTED.with(|w| w.take()).or(*PAGE.lock().unwrap()).map_or(0, |t| now.saturating_duration_since(t).as_micros() as u64);
-    Some(Box::new(Rec { url: url(), at: now.duration_since(epoch()).as_micros() as u64, wait, ..Rec::default() }))
+    let id = alloc_id();
+    LAST.with(|l| l.set(id));
+    Some(Box::new(Rec { id, url: url(), at: now.duration_since(epoch()).as_micros() as u64, wait, ..Rec::default() }))
 }
 
 static PAGE: Mutex<Option<Instant>> = Mutex::new(None);

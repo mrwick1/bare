@@ -224,6 +224,9 @@ properties! {
     Content => "content",
     BackdropFilter => "backdrop-filter",
     ScrollbarWidth => "scrollbar-width",
+    TextOverflow => "text-overflow",
+    LineClamp => "-webkit-line-clamp",
+    TransformOrigin => "transform-origin",
 }
 
 impl Property {
@@ -331,7 +334,7 @@ keywords! {
     VisibleFill => "visiblefill", VisibleStroke => "visiblestroke",
     Contain => "contain", Cover => "cover", ScaleDown => "scale-down", Repeat => "repeat", NoRepeat => "no-repeat",
     RepeatX => "repeat-x", RepeatY => "repeat-y", Default => "default", Pointer => "pointer",
-    Monospace => "monospace", SansSerif => "sans-serif", Serif => "serif",
+    WebkitBox => "-webkit-box", Ellipsis => "ellipsis", Monospace => "monospace", SansSerif => "sans-serif", Serif => "serif",
 }
 
 /// The value of one property. It does not say which property: a `Declared` has that.
@@ -547,6 +550,9 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
     if (name == "transform" || name == "translate") && let Some(ok) = transform_declaration(name, value, important, side, out) {
         return ok;
     }
+    if name == "transform-origin" {
+        return origin_declaration(value, important, side, out);
+    }
     if name == "clip" && let Some(ok) = clip_declaration(value, important, out) {
         return ok;
     }
@@ -572,6 +578,30 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
         // A shorthand may have added some items before it found the mistake. Take them back.
     }
     ok
+}
+
+/// `transform-origin`: one or two places (`left`, `50% 0`, `10px bottom`), and a z offset that is read and dropped. The value is a `Grid::Origin`
+/// with the two lengths. It has one slot: a second property would pass the 128 bits of a declaration (`browser_style_block.rs`). The initial
+/// value is the keyword `center`.
+fn origin_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
+    let Some(parts) = Parts::read(value, side) else { return false };
+    let mut emit = |value| out.push(Declared { property: Property::TransformOrigin, value, important, mirror: false });
+    let slice = match parts.as_slice() {
+        [a, b, Part::Length(_) | Part::Number { value: 0.0, .. }] => &[*a, *b][..],
+        s => s,
+    };
+    if let [Part::Wide(w)] = slice {
+        emit(*w);
+        return true;
+    }
+    match position_values(slice) {
+        Some([Value::Length(x), Value::Length(y)]) if !matches!((x, y), (Length::Calc(_), _) | (_, Length::Calc(_))) => {
+            side.grids.push(crate::grid::Grid::Origin(crate::transform::Func::Translate(x, y)));
+            emit(Value::Grid(side.grids.len() as u32 - 1));
+            true
+        }
+        _ => false,
+    }
 }
 
 /// `clip: rect(top, right, bottom, left)`. `None`: the value is a word (`auto`, `inherit`), for the usual path. Only a `rect()` with no area
@@ -1136,7 +1166,7 @@ fn logical(name: &str) -> Option<&'static [Property]> {
 #[inline(never)]
 fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Value)) -> Option<bool> {
     use Property::*;
-    if !matches!(name.as_bytes().first(), Some(b'b' | b'm' | b's')) {
+    if !matches!(name.as_bytes().first(), Some(b'b' | b'm' | b's' | b't' | b'-')) {
         return None;
     }
     let slice = parts.first_layer();
@@ -1149,7 +1179,7 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
         "mask-position" => position(slice, [MaskPositionX, MaskPositionY], emit),
         "background-repeat" => repeat(slice, BackgroundRepeat, emit),
         "mask-repeat" => repeat(slice, MaskRepeat, emit),
-        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" => {
+        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" | "-webkit-line-clamp" => {
             let ([one], Some(p)) = (slice, Property::from_name(name)) else { return Some(false) };
             return Some(longhand(p, *one).map(|v| emit(p, v)).is_some());
         }
@@ -1702,6 +1732,8 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
     };
     let border_styles = [K::None, K::Hidden, K::Solid, K::Dashed, K::Dotted, K::Double, K::Groove, K::Ridge, K::Inset, K::Outset];
     match property {
+        // `-webkit-box` lays out as `block` (a gap: its flex-like children are not laid out as a box).
+        Display if part == Part::Keyword(K::WebkitBox) => Some(Value::Keyword(K::Block)),
         Display => one_of(part, &[
             K::None, K::Block, K::Inline, K::InlineBlock, K::ListItem, K::Table, K::TableRow, K::TableCell, K::TableRowGroup,
             K::TableHeaderGroup, K::TableFooterGroup, K::TableColumn, K::TableColumnGroup, K::TableCaption, K::Flex, K::InlineFlex,
@@ -1801,6 +1833,15 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         Cursor => one_of(part, &[K::Auto, K::Default, K::Pointer]),
         // `thin` draws as `auto` (a gap). `none`: the box still scrolls, with no bar.
         ScrollbarWidth => one_of(part, &[K::Auto, K::Thin, K::None]),
+        TextOverflow => one_of(part, &[K::Clip, K::Ellipsis]),
+        // Read by `origin_declaration`, never here.
+        TransformOrigin => Option::None,
+        // The number of lines to show: a whole number over 0, or `none`.
+        LineClamp => match part {
+            Part::Keyword(K::None) => Some(Value::Keyword(K::None)),
+            Part::Number { value, int: true } if value >= 1.0 => Some(Value::Number(value)),
+            _ => Option::None,
+        },
         // A list of functions is read by `filter_declaration`.
         BackdropFilter => one_of(part, &[K::None]),
         // A list, read by `family` from the text of the value. It is no one part.
@@ -2250,6 +2291,7 @@ mod tests {
         assert_eq!(one("clear", "both"), Some(Value::Keyword(K::Both)));
         assert_eq!(one("text-align", "center"), Some(Value::Keyword(K::Center)));
         assert_eq!(one("white-space", "pre-wrap"), Some(Value::Keyword(K::PreWrap)));
+        assert_eq!(one("text-overflow", "ellipsis"), Some(Value::Keyword(K::Ellipsis)));
         assert_eq!(one("visibility", "hidden"), Some(Value::Keyword(K::Hidden)));
         assert_eq!(one("text-transform", "uppercase"), Some(Value::Keyword(K::Uppercase)));
         assert_eq!(one("box-sizing", "border-box"), Some(Value::Keyword(K::BorderBox)));

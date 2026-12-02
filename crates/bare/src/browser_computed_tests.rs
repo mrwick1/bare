@@ -406,6 +406,8 @@ fn computed_objects_are_not_same_object_and_bound() {
 fn a_dropped_computed_object_is_collected_and_its_entry_freed() {
     big(|| {
         let mut b = at(PAGE);
+        // Start from a clean heap: a collection in the middle of the loop frees some of the 50 objects early.
+        b.collect(&[]).unwrap();
         js(&mut b, "(function () { for (var i = 0; i < 50; i++) getComputedStyle(document.getElementById('a'), i % 2 ? '::before' : null); })(); 0");
         assert_eq!(b.computed_stats().objects, 50);
         b.collect(&[]).unwrap();

@@ -223,7 +223,7 @@ fn wire_client_hints_match_user_agent_data() {
     big(|| {
         let mut b = browser();
         let brands = js(&mut b, "navigator.userAgentData.brands.map(function (x) { return '\"' + x.brand + '\";v=\"' + x.version + '\"'; }).join(', ')");
-        let id = crate::browser_web::wire_identity();
+        let id = crate::browser_web::wire_identity(None);
         assert_eq!(id.hints[0], ("sec-ch-ua", brands));
         assert_eq!(&id.hints[1..], &[("sec-ch-ua-mobile", "?0".to_string()), ("sec-ch-ua-platform", "\"Linux\"".to_string())]);
         assert_eq!(js(&mut b, "navigator.userAgentData.platform"), "Linux");

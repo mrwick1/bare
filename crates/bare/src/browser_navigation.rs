@@ -470,7 +470,7 @@ impl<E: Eng> Dom<E> {
             return;
         }
         let (Some(url), Some(r)) = (url, resolved) else { return };
-        if r.origin() != cur.origin() {
+        if !cur.same_origin(&r) {
             return;
         }
         let mut s = self.nav.s.borrow_mut();
@@ -976,11 +976,12 @@ impl<E: Eng> Browser<E> {
         self.dom.nav.lim.set(l);
     }
 
-    /// Reset navigation at `url` (absolute `http` or `https`): one history entry with a null state, empty queues.
+    /// Reset navigation at `url` (absolute `http` or `https`, or `about:blank`): one history entry with a null state, empty queues.
     /// This does not replace the realm. Create a new Browser for a new document.
     /// Pending navigation requests and tasks of the old document are dropped.
     pub fn set_document_url(&mut self, url: &str) -> Result<(), String> {
-        let rec = nu::parse(url, None).map_err(|e| match e {
+        let parsed = if crate::browser_doc_url::is_blank(url) { nu::parse_any(url, None) } else { nu::parse(url, None) };
+        let rec = parsed.map_err(|e| match e {
             UErr::Invalid => format!("not an absolute URL: {url}"),
             UErr::Scheme => "only http and https URLs are supported".to_string(),
             UErr::Gate(w) => format!("not supported: {w}"),
