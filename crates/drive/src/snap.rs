@@ -1338,6 +1338,33 @@ struct Cand {
     context: String,
     score: f64,
     tie: f64,
+    /// For `BARE_FIND_DUMP` only: the `data-fr` mark, the enclosing place and the flags.
+    dump: Option<(String, String, Vec<String>)>,
+}
+
+/// `BARE_FIND_DUMP`: a file that gets one JSON line per ranked find with every candidate, for the ranker lab.
+fn dump_path() -> Option<&'static std::path::Path> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("BARE_FIND_DUMP").filter(|v| !v.is_empty()).map(Into::into)).as_deref()
+}
+
+/// Append every candidate of one ranked find, in document order, to the dump file.
+fn dump_candidates(p: &mut Page, path: &std::path::Path, query: &str, shown: &[Handle], candidates: &[Cand]) {
+    use std::io::Write as _;
+    let list: Vec<serde_json::Value> = shown
+        .iter()
+        .zip(candidates)
+        .map(|(&h, c)| {
+            let rect = p.visible_box(h).map(|r| vec![r.x, r.y, r.w, r.h]).unwrap_or_default();
+            let (fr, place, flags) = c.dump.clone().unwrap_or_default();
+            serde_json::json!({"fr": fr, "role": c.role, "name": c.name, "context": c.context, "place": place, "flags": flags,
+                "features": c.features, "score": c.score, "rect": rect})
+        })
+        .collect();
+    let line = serde_json::json!({"query": query, "candidates": list});
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 /// The nearest row, form, dialog, landmark or group around a node, with its name.
@@ -1410,6 +1437,7 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
     let (seen, flat): (Vec<Handle>, Vec<Handle>) = found.shown.iter().partition(|&&h| p.visible_box(h).is_ok());
     found.shown = if rank.is_some() { seen } else { seen.into_iter().chain(flat).collect() };
     let clicks = p.browser().map(|b| b.listened(CLICKS)).unwrap_or_default();
+    let dump = rank.and(dump_path());
     let mut candidates = Vec::new();
     p.inspect(|d, frame| {
         let cx = Cx { doc: d, styles: &frame.styles };
@@ -1450,8 +1478,9 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
                     flags.push(format!("context={context:?}"));
                 }
             }
+            let dump = dump.map(|_| (cx.attr(h.node, "data-fr").unwrap_or_default().to_string(), place(&cx, h.node), flags.iter().filter(|f| !f.starts_with("context=")).cloned().collect()));
             let item = Item::El(Line { depth: 0, node: h.node, role, name: short(&name, 200), flags, cells: Vec::new() });
-            candidates.push(Cand { item, node: h.node, features, role, name, context, score: 0.0, tie: 0.0 });
+            candidates.push(Cand { item, node: h.node, features, role, name, context, score: 0.0, tie: 0.0, dump });
         }
     });
     let total = candidates.len();
@@ -1460,6 +1489,9 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
         const SAME: f64 = 1e-9;
         for c in &mut candidates {
             c.score = c.features.iter().zip(weights).map(|(x, w)| x * w).sum();
+        }
+        if let (Some(path), Some((text, _))) = (dump, rank) {
+            dump_candidates(p, path, text, &found.shown, &candidates);
         }
         let best = candidates.iter().map(|c| c.score).fold(f64::NEG_INFINITY, f64::max);
         // Among the best scores only, the character trigrams of the query break a tie.

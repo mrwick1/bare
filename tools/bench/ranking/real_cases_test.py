@@ -60,6 +60,7 @@ def test_split_is_frozen_and_disjoint():
 
 
 def test_gate_arithmetic():
-    rule = {"errors": 100, "correct": 200}
-    assert real_score.gate(rule, {"errors": 70, "correct": 191}) == (0.30000000000000004, 0.955)
-    assert real_score.gate({"errors": 0, "correct": 5}, {"errors": 0, "correct": 5})[0] is None
+    rule = {"errors": 26, "correct": 50, "right": 100}
+    assert real_score.gate(rule, {"errors": 26, "correct": 65, "right": 100}) == (True, True)
+    assert real_score.gate(rule, {"errors": 27, "correct": 65, "right": 100}) == (False, True)
+    assert real_score.gate(rule, {"errors": 20, "correct": 64, "right": 100}) == (True, False)

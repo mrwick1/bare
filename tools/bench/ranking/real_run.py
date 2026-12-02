@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Run ranked find on the frozen real pages and record the rule verdict, the shadow-model verdict and the feature vector of each case.
 
-    python3 tools/bench/ranking/real_run.py BARE_MCP PAGES_DIR CASES.jsonl OUT.jsonl [--split held_out] [--max-order N] [--jobs 8] [--page-host 10.0.2.2]
+    python3 tools/bench/ranking/real_run.py BARE_MCP PAGES_DIR CASES.jsonl OUT.jsonl [--split held_out] [--max-order N] [--jobs 8] [--page-host 10.0.2.2] [--dump]
 
 Pages come from a loopback server (the frozen files hold no script and no external reference). For a build in the Windows VM, BARE_MCP is a script that
 runs it over ssh and `--page-host 10.0.2.2` is how the VM reaches the host's loopback. `BARE_FIND_DEBUG=1` adds the features and the
 `shadow` verdict to the reply. The oracle ref of a present case comes from an unranked `find css=[data-fr="N"]`; a case whose target
-has no match there is `unreachable` and the scorer leaves it out. Output has one row per case, sorted by id. It holds no ref: refs count per session, so they change between runs.
+has no match there is `unreachable` and the scorer leaves it out. `--dump` (local builds only) adds `all`: every candidate of the ranked find
+from `BARE_FIND_DUMP` (mark, role, name, context, place, flags, features, score, box), for the ranker lab. Output has one row per case, sorted by id. It holds no ref: refs count per session, so they change between runs.
 """
 
 import argparse
@@ -47,7 +48,7 @@ def serve(pages_dir):
     return server
 
 
-def run_case(call, case):
+def run_case(call, case, dump=None):
     out = {"id": case["id"]}
     oracle = None
     if case["expected"] is not None:
@@ -60,7 +61,12 @@ def run_case(call, case):
             return out
         oracle = m[1]
         out["oracle_role"], out["oracle_name"] = m[2], m[3]
+    if dump:
+        dump.write_text("")
     reply = call("find", query=case["query"])
+    if dump:
+        lines = dump.read_text().splitlines()
+        out["all"] = json.loads(lines[-1])["candidates"] if lines else []
     status = re.search(r"match_status=(\w+)", reply)
     top = LINE.search(reply)
     debug = re.search(r'\{"(?:candidates|features)".*\}$', reply, re.S)
@@ -72,7 +78,7 @@ def run_case(call, case):
 
 
 def work(job):
-    binary, pages_dir, groups, page_host = job
+    binary, pages_dir, groups, page_host, dump = job
     server = serve(pages_dir)
     base = f"http://{page_host}:{server.server_port}"
     results = []
@@ -81,11 +87,11 @@ def work(job):
         for page, cases in groups:
             for attempt in range(2):
                 if stack is None:
-                    stack = session(Path(binary), {"BARE_FIND_DEBUG": "1"})
+                    stack = session(Path(binary), {"BARE_FIND_DEBUG": "1", **({"BARE_FIND_DUMP": str(dump)} if dump else {})})
                     call = stack.__enter__()
                 try:
                     call("open", url=f"{base}/{page}")
-                    got = [run_case(call, c) for c in cases]
+                    got = [run_case(call, c, dump) for c in cases]
                     call("close")
                     results += got
                     break
@@ -115,6 +121,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--page-host", default="127.0.0.1")
     parser.add_argument("--sites", help="comma list: only these sites")
+    parser.add_argument("--dump", action="store_true", help="record every candidate (local builds only)")
     args = parser.parse_args()
     cases = [json.loads(line) for line in args.cases.read_text().splitlines()]
     cases = [c for c in cases if (not args.split or c["split"] == args.split) and (args.max_order is None or c["order"] < args.max_order)
@@ -123,10 +130,13 @@ def main():
     for c in cases:
         by_page[c["page"]].append(c)
     groups = sorted(by_page.items())
-    jobs = [(str(args.binary), args.pages, groups[i::args.jobs], args.page_host) for i in range(args.jobs)]
+    dumps = [args.out.with_name(f"{args.out.name}.dump{i}") if args.dump else None for i in range(args.jobs)]
+    jobs = [(str(args.binary), args.pages, groups[i::args.jobs], args.page_host, dumps[i]) for i in range(args.jobs)]
     with Pool(args.jobs) as pool:
         rows = [r for part in pool.map(work, jobs) for r in part]
     rows.sort(key=lambda r: r["id"])
+    for d in filter(None, dumps):
+        d.unlink(missing_ok=True)
     args.out.write_text("".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in rows))
     print(f"{len(rows)} cases run, {sum('error' in r for r in rows)} errors, {sum(bool(r.get('unreachable')) for r in rows)} unreachable")
 
