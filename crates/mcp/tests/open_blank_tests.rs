@@ -49,7 +49,7 @@ impl Drop for Server {
 #[test]
 fn open_about_blank_opens_an_empty_page_that_a_script_can_fill() {
     let mut s = Server::start();
-    let (rep, error) = s.tool("open", json!({"url": "about:blank", "snapshot": true}));
+    let (rep, error) = s.tool("open", json!({"url": "about:blank", "snapshot": true, "on_nav": "outline"}));
     assert!(!error, "{rep}");
     assert!(!rep.contains("redirected"), "{rep}");
     let (href, error) = s.tool("eval", json!({"js": "location.href + ' ' + location.origin"}));

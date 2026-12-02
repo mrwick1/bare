@@ -65,7 +65,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn open_a(s: &mut Server, dir: &Path) {
-    let (rep, error) = s.tool("open", json!({"url": format!("file://{}/root/a.html", dir.display()), "snapshot": true}));
+    let (rep, error) = s.tool("open", json!({"url": format!("file://{}/root/a.html", dir.display()), "snapshot": true, "on_nav": "outline"}));
     assert!(!error && rep.contains("link \"b\"") && !rep.contains("redirected"), "{rep}");
     let (v, error) = s.tool("eval", json!({"js": "location.origin + ' ' + document.getElementById('p').textContent"}));
     assert!(!error && v == "null file page", "{v}");

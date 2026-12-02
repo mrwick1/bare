@@ -1,5 +1,5 @@
 //! The text of the six core tools stays short. Some hosts load every tool text into the agent's context, so each character costs.
-//! offstage adds a `screen` argument (about 115 characters) to each of them, and its limit is 13200 for the six and 3100 for act (2900 before the frame argument). The limit rose from 11300 to 12500 for since, profile_mode, report, link folding and iframe frame arguments.
+//! offstage adds a `screen` argument (about 115 characters) to each of them, and its limit is 13500 for the six and 3300 for act (2900 before the frame and on_nav arguments). The limit rose from 11300 to 12800 for since, profile_mode, report, link folding, iframe frame arguments and on_nav.
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -24,7 +24,7 @@ fn the_six_core_tools_fit_the_text_budget() {
     let tools = tools();
     let core: Vec<&Value> = ["open", "snapshot", "find", "act", "step", "close"].iter().map(|n| tools.iter().find(|t| t["name"] == *n).unwrap_or_else(|| panic!("no tool {n}"))).collect();
     let total: usize = core.iter().map(|t| size(t)).sum();
-    assert!(total <= 12500, "the six core tools are {total} characters; the limit is 12500");
+    assert!(total <= 12800, "the six core tools are {total} characters; the limit is 12800");
     let act = size(core[3]);
-    assert!(act <= 3000, "act is {act} characters; the limit is 3000");
+    assert!(act <= 3200, "act is {act} characters; the limit is 3200");
 }

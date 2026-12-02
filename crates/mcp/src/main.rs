@@ -708,7 +708,8 @@ impl Server {
         if args.get("snapshot").and_then(Value::as_bool) != Some(true) {
             return Ok(rep);
         }
-        let snap = self.snapshot(args)?;
+        let (snap, _) = self.snapshot_diff(args, false, false, card_arg(args)?)?;
+        let snap = self.with_late(args, snap)?;
         let errs = self.script_errors(args, mark, &rep)?;
         Ok(rep + &errs + "\n" + &snap)
     }
@@ -960,7 +961,7 @@ impl Server {
     }
 
     fn snapshot(&mut self, args: &Value) -> Result<String, String> {
-        let (out, _) = self.snapshot_diff(args, false, false)?;
+        let (out, _) = self.snapshot_diff(args, false, false, false)?;
         self.with_late(args, out)
     }
 
@@ -1018,7 +1019,7 @@ impl Server {
     }
 
     /// With `diff`: only what changed since the last snapshot, and its parents.
-    fn snapshot_diff(&mut self, args: &Value, diff: bool, summarize: bool) -> Result<(String, Option<snap::Changes>), String> {
+    fn snapshot_diff(&mut self, args: &Value, diff: bool, summarize: bool, card: bool) -> Result<(String, Option<snap::Changes>), String> {
         if cancelled() { return Err("cancelled".into()); }
         // A `mode` in the call wins; else BARE_MCP_SNAPSHOT_MODE (read once) sets the default for the run.
         static DEFAULT_MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1041,7 +1042,7 @@ impl Server {
         let acted = ref_arg(args, "ref").ok().flatten();
         let live = self.live_mut(args)?;
         let (out, changes) = live.session.with_refs(move |p, refs| {
-            snap::scoped(p, refs, frame.as_deref(), root.or(acted), &mut |p, refs| snap::snapshot_frames(p, refs, mode, root, offset, max, diff, summarize, since, &frames))
+            snap::scoped(p, refs, frame.as_deref(), root.or(acted), &mut |p, refs| snap::snapshot_frames(p, refs, mode, root, offset, max, diff, summarize, since, &frames, card))
         })???;
         Ok((live.red.clean(&out), changes))
     }
@@ -1530,8 +1531,11 @@ impl Server {
             return Err("cancelled".into());
         }
         let snap = if ok && args.get("snapshot").and_then(Value::as_bool) != Some(false) {
+            // `diff: false` asks for the whole outline.
+            let diff = args.get("diff").and_then(Value::as_bool) != Some(false);
+            let card = card_arg(args)? && diff;
             // The action ran: a page with no layout yet (a style sheet still on its way) does not make it a failure, or the agent acts twice.
-            Some(match self.snapshot_diff(args, args.get("diff").and_then(Value::as_bool) != Some(false), true) {
+            Some(match self.snapshot_diff(args, diff, true, card) {
                 Ok((text, changes)) => {
                     outcome.changes = changes;
                     text
@@ -1892,6 +1896,15 @@ fn since_arg(args: &Value) -> Result<Option<(u32, u32)>, String> {
     parsed.map(Some).ok_or_else(|| format!("since: not a revision: {v} (use d1:7, from the doc: d1 rev 7 line of a reply)"))
 }
 
+/// `on_nav` of `act` and `open`: true for a card (the default) and false for the full outline, when the page is a new document.
+fn card_arg(args: &Value) -> Result<bool, String> {
+    match args.get("on_nav").and_then(Value::as_str) {
+        None | Some("card") => Ok(true),
+        Some("outline") => Ok(false),
+        Some(v) => Err(format!("on_nav: {v:?}: allowed values are card and outline")),
+    }
+}
+
 fn ref_arg(args: &Value, k: &str) -> Result<Option<u32>, String> {
     match args.get(k).and_then(Value::as_str) {
         None => Ok(None),
@@ -2093,7 +2106,7 @@ fn tools() -> Value {
         {
             "name": "open",
             "description": "Start a live session: load URL: http(s), about:blank, data: (write %23 for #) or file: (needs --file-root or BARE_FILE_ROOT on the server). A new open starts a new session with only its own options; the old one ends. Device options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission) emulate a phone, dark mode, a locale or a position. Returns a receipt: ok or the failure, time, redirect, not ready, script errors, failed requests.",
-            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (file: needs --file-root or BARE_FILE_ROOT)."}, "profile": {"type": "string", "description": "Profile name or path for cookies and localStorage. Default: default. state wins."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: a clean session; nothing read or saved."}, "state": {"type": "string", "description": "Start from the session saved under this name by save_state or ensure_session."}, "file": {"type": "string", "description": "With state: read the session from this file. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "report": {"type": "boolean", "description": "Return the full JSON report instead of the receipt (can be large)."}, "fresh": {"type": "boolean", "description": "Clean network client: no cache or open connections from earlier opens."}})), &["url"]),
+            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (file: needs --file-root or BARE_FILE_ROOT)."}, "profile": {"type": "string", "description": "Profile name or path for cookies and localStorage. Default: default. state wins."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: a clean session; nothing read or saved."}, "state": {"type": "string", "description": "Start from the session saved under this name by save_state or ensure_session."}, "file": {"type": "string", "description": "With state: read the session from this file. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default: url, title, landmarks, headings, forms with refs) or outline."}, "report": {"type": "boolean", "description": "Return the full JSON report instead of the receipt (can be large)."}, "fresh": {"type": "boolean", "description": "Clean network client: no cache or open connections from earlier opens."}})), &["url"]),
         },
         {
             "name": "step",
@@ -2144,8 +2157,8 @@ fn tools() -> Value {
                 }, "description": "Counts and refs from the full-page observation used for the receipt."},
                 "failure": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "next_action": {"type": "string"}, "input_dispatched": {"type": "string", "enum": ["no", "unknown"]}}, "required": ["code", "message", "next_action", "input_dispatched"]}
             }, "required": ["action_status", "page_status", "verification"]},
-            "description": "Act on the live page like a user. Returns a receipt (ok or the failure with a hint, errors, navigation, dialogs; a tab the page opens is \"opened tab: main~2 URL\": use session=main~2, end it with close), then the page changes (lines marked *; the whole outline after navigation or diff false). Ops: click (one tap with touch emulation), fill (clears, inserts text as one edit with no key events), type (clears, then one key per character, \\n is Enter; use fill for long text), press (key: Enter, Escape, Tab, Control+a; with ref, on that element), scroll (dy pixels over ref or the page), goto (url), reload, back, forward, wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = option label or value; options: several), check and uncheck (act only when the state differs), hover, dblclick, drag (ref or loc to to_ref or to_loc; HTML drag events for a draggable, link or image source; a drop needs a dragover listener that calls preventDefault), upload (files = local paths; a hidden input needs loc css=\"input[type=file]\"). Waits up to open's timeout_ms.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page from its snapshot line: f1, or f1>f2. The call works on that page."}, "corrects": {"type": "string", "description": "A wrong ref from the last ranked find; needs another target ref and a passing expect."}, "expect": {"type": "string", "description": "Postconditions: expect step lines, no JavaScript, e.g. expect title=\"Saved\". A failed check keeps action_status completed: inspect first."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "select: several options."}, "files": {"type": "array", "items": {"type": "string"}, "description": "upload: file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "Default accept."}, "prompt_text": {"type": "string", "description": "Answer of a prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "drag target."}, "to_loc": {"type": "string", "description": "drag target locator."}, "loc": {"type": "string", "description": "Locator instead of ref: role=button name=\"Save\", label=\"Email\", css=\"...\"; nth=N picks match N."}, "text": {"type": "string", "description": "type and fill. Date and time fields take 2026-11-18, 2026-W47, 10:30."}, "last_key": {"type": "boolean", "description": "fill: type the last character as a key (autocomplete)."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true."}, "diff": {"type": "boolean", "description": "Default true. False: the whole outline."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
+            "description": "Act on the live page like a user. Returns a receipt (ok or the failure with a hint, errors, navigation, dialogs; a tab the page opens is \"opened tab: main~2 URL\": use session=main~2, end it with close), then the page changes (lines marked *; a page card after navigation, the whole outline with diff false). Ops: click (one tap with touch emulation), fill (clears, inserts text as one edit with no key events), type (clears, then one key per character, \\n is Enter; use fill for long text), press (key: Enter, Escape, Tab, Control+a; with ref, on that element), scroll (dy pixels over ref or the page), goto (url), reload, back, forward, wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = option label or value; options: several), check and uncheck (act only when the state differs), hover, dblclick, drag (ref or loc to to_ref or to_loc; HTML drag events for a draggable, link or image source; a drop needs a dragover listener that calls preventDefault), upload (files = local paths; a hidden input needs loc css=\"input[type=file]\"). Waits up to open's timeout_ms.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page from its snapshot line: f1, or f1>f2. The call works on that page."}, "corrects": {"type": "string", "description": "A wrong ref from the last ranked find; needs another target ref and a passing expect."}, "expect": {"type": "string", "description": "Postconditions: expect step lines, no JavaScript, e.g. expect title=\"Saved\". A failed check keeps action_status completed: inspect first."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "select: several options."}, "files": {"type": "array", "items": {"type": "string"}, "description": "upload: file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "Default accept."}, "prompt_text": {"type": "string", "description": "Answer of a prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "drag target."}, "to_loc": {"type": "string", "description": "drag target locator."}, "loc": {"type": "string", "description": "Locator instead of ref: role=button name=\"Save\", label=\"Email\", css=\"...\"; nth=N picks match N."}, "text": {"type": "string", "description": "type and fill. Date and time fields take 2026-11-18, 2026-W47, 10:30."}, "last_key": {"type": "boolean", "description": "fill: type the last character as a key (autocomplete)."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default: url, title, landmarks, headings, forms with refs) or outline."}, "diff": {"type": "boolean", "description": "Default true. False: the whole outline."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
         },
         {
             "name": "find",
