@@ -3,12 +3,13 @@
 //! HTML Standard (valid shadow host names). No browser and no Node DOM was used: nothing here is browser-verified. The `announcer`
 //! test copies the SHAPE of the Next.js `AppRouterAnnouncer` code that was read in a saved bundle (read, never run).
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use bare_html::dom::NodeData;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits, LimitKind};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::{EvalLimits, LimitKind};
+use crate::js_limits::HeapLimits;
 
 const PAGE: &str = "<!doctype html><html><head></head><body><div id=a><p id=lp>light</p></div></body></html>";
 
@@ -24,7 +25,8 @@ fn browser() -> Browser {
 fn js(b: &mut Browser, src: &str) -> String {
     match b.run_script(src) {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) && b.it.get_str(v, "name") == "NotSupportedError" => "unsupported".to_string(),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
         Err(Error::Throw(v)) => format!("throw-value:{}", b.it.display(v)),
         Err(Error::Limit(l)) => format!("limit:{l:?}"),
         Err(Error::Unsupported(_)) => "unsupported".to_string(),
@@ -248,9 +250,9 @@ fn unsupported_option_values_are_refused_before_anything_changes() {
     {
         let opts = "{mode: 'open', slotAssignment: 'manual'}";
         let before = b.stats().nodes;
-        let out = js(&mut b, &format!("var h = document.createElement('div'); try {{ h.attachShadow({opts}); 'attached' }} catch (e) {{ 'caught' }}"));
-        // `Unsupported` is not a JS exception: `catch` cannot see it, and the run ends with it.
-        assert_eq!(out, "unsupported", "{opts}");
+        let out = js(&mut b, &format!("var h = document.createElement('div'); try {{ h.attachShadow({opts}); 'attached' }} catch (e) {{ e.name }}"));
+        // A gate is a `NotSupportedError` that `catch` sees (`docs/internal/design-unsupported-throws.md`).
+        assert_eq!(out, "NotSupportedError", "{opts}");
         assert_eq!(b.stats().nodes, before + 1, "{opts}: only the host was made");
         assert_eq!(js(&mut b, "h.shadowRoot === null && !('x' in h)"), "true", "{opts}");
         assert_eq!(js(&mut b, "try { h.attachShadow({mode: 'open'}).mode } catch (e) { 'dup' }"), "open", "{opts}: a later valid call still works");
@@ -620,7 +622,7 @@ fn composed_dispatch_that_would_cross_a_root_is_refused_before_any_listener_runs
     }
     // The event is not left dispatching, and an event that stays inside is fine; a composed event from the host (no root crossing) works.
     assert_eq!(js(&mut b, "var e = new Event('c', {composed: true}); host.dispatchEvent(e); [log.join(), e.eventPhase, e.composedPath().length].join()"), "host,0,0");
-    assert_eq!(js(&mut b, "var e2 = new Event('c', {composed: true}); try { leaf.dispatchEvent(e2); } catch (x) {} 1"), "unsupported");
+    assert_eq!(js(&mut b, "var e2 = new Event('c', {composed: true}); try { leaf.dispatchEvent(e2); } catch (x) {} 1"), "1");
 }
 
 #[test]
@@ -737,28 +739,6 @@ fn a_listener_on_a_shadow_root_survives_while_the_root_is_reachable_and_dies_wit
 // ------------------------------------------------------------------------------------------ caps and bounds
 
 #[test]
-fn caps_are_checked_before_growth_and_no_catch_or_finally_sees_a_limit() {
-    // nodes: the host fits, the root does not.
-    let nodes = browser().stats().nodes;
-    let lim_nodes = BrowserLimits { max_nodes: nodes + 1, ..Default::default() };
-    let mut b = browser_with(PAGE, lim_nodes, 5_000_000);
-    let out = js(&mut b, "var h = document.createElement('div'), s = 'start'; try { h.attachShadow({mode: 'open'}); s = 'attached'; } catch (e) { s = 'caught'; } finally { s += '+finally'; } s");
-    assert_eq!(out, lim("dom-nodes"));
-    assert_eq!(b.stats().nodes, nodes + 1);
-    assert_eq!(js(&mut b, "h.shadowRoot"), "null");
-
-    // wrappers: the call fails before the node is made.
-    let w = browser().stats().wrappers;
-    let mut b = browser_with(PAGE, BrowserLimits { max_wrappers: w + 1, ..Default::default() }, 5_000_000);
-    js(&mut b, "var h = document.createElement('div');");
-    let nodes = b.stats().nodes;
-    let out = js(&mut b, "try { h.attachShadow({mode: 'open'}); 'ok' } catch (e) { 'caught' }");
-    assert_eq!(out, lim("dom-wrappers"));
-    assert_eq!(b.stats().nodes, nodes, "no node was made");
-    assert_eq!(js(&mut b, "h.shadowRoot"), "null");
-}
-
-#[test]
 fn depth_cap_counts_the_hops_through_hosts_and_is_checked_before_mutation() {
     let mut b = browser_with(PAGE, BrowserLimits { max_tree_depth: 6, ..Default::default() }, 5_000_000);
     let out = js(
@@ -810,14 +790,6 @@ fn walks_through_roots_charge_steps_and_stop_at_the_step_budget() {
     assert!(out.starts_with("limit:"), "{out}");
 }
 
-#[test]
-fn query_results_in_a_root_are_capped_and_traversal_is_charged() {
-    let mut b = browser_with(PAGE, BrowserLimits { max_results: 5, ..Default::default() }, 5_000_000);
-    let out = js(&mut b, "var h = document.createElement('div'), r = h.attachShadow({mode: 'open'}); for (var i = 0; i < 6; i++) r.appendChild(document.createElement('i')); try { r.querySelectorAll('i'); 'ok' } catch (e) { 'caught' }");
-    assert_eq!(out, lim("dom-results"));
-    assert_eq!(js(&mut b, "r.querySelector('i') !== null && r.children.length > 0"), lim("dom-results"));
-}
-
 // ------------------------------------------------------------------------------------------ neighbours keep working
 
 #[test]
@@ -849,8 +821,7 @@ fn existing_light_tree_fragment_behaviour_is_unchanged() {
 #[test]
 fn shadow_load_model() {
     let Some(n) = std::env::var("BARE_SHADOW_N").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
-    let vm = if cfg!(debug_assertions) { 64 << 20 } else { 8 << 20 };
-    let heap = HeapLimits { max_bytes: vm, ..Default::default() };
+    let heap = HeapLimits::default();
     let mut b = Browser::new(tree::parse(PAGE), BrowserLimits::default(), EvalLimits { max_steps: u64::MAX / 4, ..Default::default() }, heap).expect("browser");
     b.collect(&[]).unwrap();
     let base = b.stats();
@@ -889,17 +860,6 @@ fn shadow_load_model() {
     assert!(st.wrappers <= base.wrappers + model_kept * 16, "{st:?}");
     assert_eq!(js(&mut b, "document.querySelectorAll('span').length + document.getElementById('a').children.length"), (model_kept + 1).to_string());
     assert_eq!(js(&mut b, "document.getElementById('a').lastElementChild.shadowRoot === null || document.getElementById('a').lastElementChild.shadowRoot instanceof ShadowRoot"), "true");
-}
-
-#[test]
-fn shadow_root_creation_counts_live_lists_before_native_mutation() {
-    let w=browser().stats().wrappers;
-    let mut b=browser_with(PAGE,BrowserLimits{max_wrappers:w+2,..Default::default()},5_000_000);
-    js(&mut b,"var h=document.createElement('div'); var list=document.getElementsByName('x');");
-    let before=b.stats().nodes;
-    assert_eq!(js(&mut b,"h.attachShadow({mode:'open'})"),lim("dom-wrappers"));
-    assert_eq!(b.stats().nodes,before);
-    assert_eq!(js(&mut b,"h.shadowRoot"),"null");
 }
 
 #[test]

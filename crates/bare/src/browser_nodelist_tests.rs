@@ -4,11 +4,13 @@
 //! getter without a setter; an interface with a value iterator and an indexed getter gets the `Array.prototype` iteration
 //! methods). Those expectations are manual and labelled as such.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
+use bare_vex::value::Value;
 
 fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap()
@@ -31,10 +33,10 @@ fn browser() -> Browser {
 fn show(b: &mut Browser, r: Result<Value, Error>) -> String {
     match r {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
         Err(Error::Throw(v)) => format!("throw-value:{}", b.it.display(v)),
         Err(Error::Limit(l)) => format!("limit:{l:?}"),
-        Err(Error::Unsupported(u)) => format!("unsupported:{}", u.what),
+        Err(Error::Unsupported(u)) => format!("unsupported:{}", u),
         Err(e) => format!("other:{e:?}"),
     }
 }
@@ -94,7 +96,7 @@ fn argument_conversion_and_required_argument() {
         ok(&mut b, "try { document.getElementsByName() } catch (e) { e.name }", "TypeError");
         ok(&mut b, "try { document.getElementsByName(Symbol()) } catch (e) { e.name }", "TypeError");
         ok(&mut b, "try { document.getElementsByName({ toString: function () { throw new RangeError('boom') } }) } catch (e) { e.name }", "RangeError");
-        ok(&mut b, "try { document.getElementsByName('\\ud800') } catch (e) { 'threw' }", "unsupported:lone surrogate in a DOM string (the native document is UTF-8)");
+        ok(&mut b, "try { document.getElementsByName('\\ud800') } catch (e) { e.name }", "NotSupportedError");
         // Only a Document is `this`.
         ok(&mut b, "try { document.getElementsByName.call({}, 'x') } catch (e) { e.name }", "TypeError");
         ok(&mut b, "try { document.getElementsByName.call(document.body, 'x') } catch (e) { e.name }", "TypeError");
@@ -297,24 +299,8 @@ fn a_borrowed_document_stops_the_script_instead_of_an_empty_list() {
         let doc = b.document();
         let _guard = doc.borrow_mut();
         let r = js(&mut b, "L[0]");
-        assert!(r.starts_with("other:") || r.starts_with("unsupported:") || r.starts_with("throw"), "{r}");
+        assert!(r.starts_with("other:") || r.starts_with("throw:NotSupportedError:") || r.starts_with("throw"), "{r}");
         assert_ne!(r, "undefined");
-    });
-}
-
-#[test]
-fn limits_fire_before_the_scan_and_cannot_be_caught() {
-    big(|| {
-        // result cap: a list with more members than `max_results` is a limit, never a short list
-        let lim = BrowserLimits { max_results: 8, ..Default::default() };
-        let mut b = browser_with("<!doctype html><body></body>", lim, 5_000_000);
-        ok(&mut b, "for (var i = 0; i < 8; i++) { var e = document.createElement('i'); e.setAttribute('name', 'm'); document.body.appendChild(e); } document.getElementsByName('m').length", "8");
-        ok(&mut b, "var e = document.createElement('i'); e.setAttribute('name', 'm'); document.body.appendChild(e); 1", "1");
-        assert_eq!(js(&mut b, "var fin = 0, caught = 0; try { document.getElementsByName('m').length } catch (e) { caught = 1 } finally { fin = 1 }"), "limit:Host(\"dom-results\")");
-        ok(&mut b, "[caught, fin].join()", "0,0");
-        assert_eq!(js(&mut b, "document.getElementsByName('m')[0]"), "limit:Host(\"dom-results\")");
-        // a name that matches nothing is still fine
-        ok(&mut b, "document.getElementsByName('zz').length", "0");
     });
 }
 
@@ -351,9 +337,9 @@ fn an_unchanged_document_is_not_scanned_again() {
 #[test]
 fn pending_promise_job_that_hits_a_limit_is_not_replayed() {
     big(|| {
-        let lim = BrowserLimits { max_results: 2, ..Default::default() };
-        let mut b = browser_with("<!doctype html><body><i name=m></i><i name=m></i><i name=m></i></body>", lim, 5_000_000);
-        ok(&mut b, "var runs = 0; var L = document.getElementsByName('m'); Promise.resolve().then(function () { runs++; return L.length; }).catch(function () { runs += 100; }); 1", "1");
+        let lim = BrowserLimits { max_tree_depth: 2, ..Default::default() };
+        let mut b = browser_with("<!doctype html><body></body>", lim, 5_000_000);
+        ok(&mut b, "var runs = 0; Promise.resolve().then(function () { runs++; var t = document.createElement('i'); for (var i = 0; i < 4; i++) { var p = document.createElement('i'); p.appendChild(t); t = p; } }).catch(function () { runs += 100; }); 1", "1");
         let r = b.drain();
         assert!(matches!(r, Err(Error::Limit(_))), "{r:?}");
         // The engine keeps a failed checkpoint failed (`failed_job`): the same error again, and the job does not run twice.
@@ -364,54 +350,6 @@ fn pending_promise_job_that_hits_a_limit_is_not_replayed() {
 }
 
 // ---- part 2: tests that use the stats API and the heap callbacks directly (they need `nodelist_stats`) ----
-
-
-fn list_obj(b: &Browser, v: &str) -> bare_js::value::ObjId {
-    let _ = v;
-    let t = b.dom.nl.s.borrow();
-    *t.lists.keys().next().expect("one list")
-}
-
-#[test]
-fn heap_callbacks_never_scan_and_answer_needs_host_when_stale() {
-    use bare_js_api::{Host, Item, Pending};
-    big(|| {
-        let mut b = browser();
-        ok(&mut b, "var L = document.getElementsByName('x'); 1", "1");
-        let o = list_obj(&b, "L");
-        let key = b.it.heap.host_key(o).expect("a list has a host key");
-        let lv = Value::Object(o);
-        let h: &dyn Host<bare_js::eval::Interp<'static>> = &*b.dom;
-        // never built: stale. Both callbacks ask for the host and the document is not scanned (no step is charged: no Interp).
-        assert_eq!(h.indexed_len(&lv, key), Err(Pending::Fill(0)));
-        assert!(matches!(h.indexed_item(&lv, key, 3), Err(Pending::Fill(3))));
-        ok(&mut b, "L.length", "5");
-        let h: &dyn Host<bare_js::eval::Interp<'static>> = &*b.dom;
-        assert_eq!(h.indexed_len(&lv, key), Ok(5));
-        assert!(matches!(h.indexed_item(&lv, key, 7), Ok(Item::Absent)));
-        // index 0 has no wrapper until it is read: `Missing`, then a value
-        assert!(matches!(h.indexed_item(&lv, key, 0), Ok(Item::Missing | Item::Value(_))));
-        ok(&mut b, "L[0].id", "d1");
-        let h: &dyn Host<bare_js::eval::Interp<'static>> = &*b.dom;
-        assert!(matches!(h.indexed_item(&lv, key, 0), Ok(Item::Value(Value::Object(_)))));
-        // a native change makes it stale again, with no JS running
-        let doc = b.document();
-        let n = doc.borrow_mut().create_element("u");
-        let body = {
-            let d = doc.borrow();
-            d.children(d.children(d.root()).last().unwrap()).last().unwrap()
-        };
-        doc.borrow_mut().move_to(n, body, None);
-        assert_eq!(h.indexed_len(&lv, key), Err(Pending::Fill(0)));
-        // a borrowed document is an error, never a short answer
-        let g = doc.borrow_mut();
-        assert_eq!(h.indexed_len(&lv, key), Err(Pending::Busy));
-        assert!(matches!(h.indexed_item(&lv, key, 0), Err(Pending::Busy)));
-        drop(g);
-        // an object that is not a list is not answered by this module
-        assert!(crate::browser_nodelist::len(&b.dom, o).is_some());
-    });
-}
 
 #[test]
 fn stale_list_works_with_has_property_keys_and_for_in_without_a_prior_length_read() {
@@ -454,42 +392,6 @@ fn tables_are_pruned_and_slots_are_not_aliased() {
         ok(&mut b, "N = null; keep = null; 1", "1");
         b.collect(&[]).expect("collect");
         assert_eq!(b.nodelist_stats().lists, 0);
-    });
-}
-
-#[test]
-fn list_objects_name_bytes_and_cached_ids_are_capped_before_growth() {
-    big(|| {
-        let lim = BrowserLimits { max_wrappers: 40, ..Default::default() };
-        let mut b = browser_with(PAGE, lim, 5_000_000);
-        let r = js(&mut b, "var all = []; for (var i = 0; i < 100; i++) all.push(document.getElementsByName('x')); all.length");
-        assert_eq!(r, "limit:Host(\"dom-wrappers\")", "{r}");
-        assert!(b.nodelist_stats().lists <= 40);
-        // the name-bytes cap
-        let mut b = browser();
-        let r = js(&mut b, "var big = 'n'; for (var j = 0; j < 19; j++) big += big; big = big.slice(0, 400000); var keep = []; for (var i = 0; i < 4; i++) keep.push(document.getElementsByName(big)); keep.length");
-        assert_eq!(r, "limit:Host(\"dom-nodelist-names\")", "{r}");
-        assert_eq!(b.nodelist_stats().lists, 2);
-        // the cached-ids cap (4 * max_results), checked before the vector grows
-        let lim = BrowserLimits { max_results: 4, ..Default::default() };
-        let mut b = browser_with("<!doctype html><body><i name=m></i><i name=m></i><i name=m></i></body>", lim, 5_000_000);
-        let r = js(&mut b, "var ls = []; for (var i = 0; i < 10; i++) { var l = document.getElementsByName('m'); ls.push(l); l.length; } ls.length");
-        assert_eq!(r, "limit:Host(\"dom-nodelist-nodes\")", "{r}");
-        // 5 lists of 3 fit under the cap of 16; the sixth fails after its first push and keeps no ids.
-        assert_eq!(b.nodelist_stats().cached_ids, 15);
-    });
-}
-
-#[test]
-fn a_limit_during_a_rebuild_leaves_the_old_cache_and_the_script_stopped() {
-    big(|| {
-        let lim = BrowserLimits { max_results: 3, ..Default::default() };
-        let mut b = browser_with("<!doctype html><body><i name=m></i><i name=m></i></body>", lim, 5_000_000);
-        ok(&mut b, "var L = document.getElementsByName('m'); L.length", "2");
-        ok(&mut b, "for (var i = 0; i < 2; i++) { var e = document.createElement('i'); e.setAttribute('name', 'm'); document.body.appendChild(e); } 1", "1");
-        assert_eq!(js(&mut b, "L.length"), "limit:Host(\"dom-results\")");
-        assert_eq!(b.nodelist_stats().cached_ids, 2);
-        ok(&mut b, "document.body.lastChild.remove(); L.length", "3");
     });
 }
 

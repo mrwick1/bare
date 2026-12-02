@@ -166,6 +166,14 @@ struct Line {
     name: String,
     /// Attribute states, filled in the walk.
     flags: Vec<String>,
+    /// A table row of plain cells: the parts of each cell. Empty for other lines.
+    cells: Vec<Vec<Part>>,
+}
+
+/// A part of a cell: its text, or an element that has its own line (the cell shows its ref).
+enum Part {
+    Text(String),
+    El(NodeId),
 }
 
 enum Item {
@@ -215,6 +223,35 @@ fn holds_control(cx: &Cx, n: NodeId) -> bool {
         stack.extend(cx.doc.flat_children(c));
     }
     false
+}
+
+fn vis_hidden(cx: &Cx, n: NodeId) -> bool {
+    matches!(cx.styles.style(n).map(|s| s.get(Property::Visibility)), Some(Css::Keyword(Keyword::Hidden | Keyword::Collapse)))
+}
+
+/// The most options that a select line lists: a country list has about 250, and `act select` takes any label.
+const OPTIONS: usize = 25;
+
+/// The option labels of a `<select>` (also those in an `<optgroup>`), as one flag: `options: "a" | "b"`. `act select` takes a label.
+/// The options have no box, so the walk does not show them.
+fn select_options(cx: &Cx, n: NodeId, f: &mut Vec<String>) {
+    let mut labels = Vec::new();
+    let mut count = 0;
+    for c in cx.doc.children(n) {
+        let group: Vec<NodeId> = if cx.tag(c) == "optgroup" { cx.doc.children(c).collect() } else { vec![c] };
+        for o in group.into_iter().filter(|&o| cx.tag(o) == "option") {
+            count += 1;
+            if labels.len() < OPTIONS {
+                let l = cx.attr(o, "label").map(norm).filter(|l| !l.is_empty()).unwrap_or_else(|| norm(&cx.text(o)));
+                labels.push(format!("{:?}", short(&l, 80)));
+            }
+        }
+    }
+    if labels.is_empty() {
+        return;
+    }
+    let more = if count > labels.len() { format!(" | … {} more", count - labels.len()) } else { String::new() };
+    f.push(format!("options: {}{more}", labels.join(" | ")));
 }
 
 fn pointer(cx: &Cx, n: NodeId) -> bool {
@@ -287,7 +324,8 @@ fn walk(cx: &Cx, root: NodeId, mode: Mode, clicks: &HashSet<NodeId>, out: &mut V
         }
         match cx.doc.data(n) {
             NodeData::Text(span) => {
-                if mode == Mode::All {
+                // `visibility: hidden` inherits, and a child may set `visible` again: the parent's style says if the text shows.
+                if mode == Mode::All && !cx.doc.flat_parent(n).is_some_and(|p| vis_hidden(cx, p)) {
                     text.push_str(cx.doc.text(*span));
                     text.push(' ');
                 }
@@ -305,7 +343,7 @@ fn walk(cx: &Cx, root: NodeId, mode: Mode, clicks: &HashSet<NodeId>, out: &mut V
                 continue;
             }
         }
-        let shown = el && !matches!(cx.styles.style(n).map(|s| s.get(Property::Visibility)), Some(Css::Keyword(Keyword::Hidden | Keyword::Collapse)));
+        let shown = el && !vis_hidden(cx, n);
         let role = if shown { role_of(cx, n, clicks) } else { None };
         let keep = role.is_some_and(|r| CONTROLS.contains(&r) || MARKS.contains(&r) || (mode == Mode::All && !matches!(r, "list" | "generic")));
         let block = el && !inline(cx, n);
@@ -327,10 +365,15 @@ fn walk(cx: &Cx, root: NodeId, mode: Mode, clicks: &HashSet<NodeId>, out: &mut V
                 name = short(&norm(&cx.text(n)), 200);
             }
             // A plain block with no name is noise: its text follows as text lines.
-            let skip = matches!(r, "paragraph" | "listitem" | "cell" | "row" | "group" | "article") && name.is_empty();
+            // An empty cell stays: a row line shows it, so the cells keep their columns.
+            let skip = matches!(r, "paragraph" | "listitem" | "row" | "group" | "article") && name.is_empty();
             if !skip {
                 // `links` has the href of each link: a line shows it only when the name cannot tell the link apart.
-                out.push(Item::El(Line { depth, node: n, role: r, name: short(&name, 200), flags: flags(cx, n, r, name.is_empty()) }));
+                let mut f = flags(cx, n, r, name.is_empty());
+                if cx.tag(n) == "select" {
+                    select_options(cx, n, &mut f);
+                }
+                out.push(Item::El(Line { depth, node: n, role: r, name: short(&name, 200), flags: f, cells: Vec::new() }));
                 inner = depth + 1;
             }
             // A heading that holds a link (an issue title on GitHub) shows the link: the agent clicks it or takes its URL.
@@ -352,32 +395,105 @@ fn walk(cx: &Cx, root: NodeId, mode: Mode, clicks: &HashSet<NodeId>, out: &mut V
         }
     }
     flush(&mut text, 0, out);
+    rows(out);
     // A custom control that holds other lines says what it holds in them: its own copy of their text only costs tokens.
     for i in 0..out.len().saturating_sub(1) {
         let d = match &out[i + 1] {
             Item::El(l) => l.depth,
             Item::Text(d, _) => *d,
         };
-        let inner = match &out[i + 1] {
-            Item::El(l) => l.name.clone(),
-            Item::Text(..) => String::new(),
+        let (inner, text) = match &out[i + 1] {
+            Item::El(l) => (l.name.clone(), None),
+            Item::Text(_, t) => (String::new(), Some(t.clone())),
         };
+        // A row or a cell takes its name from its text: the lines below it say that text. A name of `aria-label` stays. A cell that
+        // holds only its text keeps the name, and the text line goes (below).
+        let from_text = |l: &Line| matches!(l.role, "row" | "cell" | "columnheader" | "rowheader") && cx.attr(l.node, "aria-label").is_none() && cx.attr(l.node, "aria-labelledby").is_none() && text.as_ref() != Some(&l.name);
         if let Item::El(l) = &mut out[i]
             && d > l.depth
-            && (l.role == "clickable" || (l.role == "heading" && l.name == inner))
+            && (l.role == "clickable" || (l.role == "heading" && l.name == inner) || from_text(l))
         {
             l.name.clear();
         }
     }
+    // A `clickable` with no name, no state and no line below it tells the agent nothing.
+    let at = |i: usize| match &out[i] {
+        Item::El(l) => l.depth,
+        Item::Text(d, _) => *d,
+    };
+    let blank: Vec<bool> = (0..out.len()).map(|i| matches!(&out[i], Item::El(l) if l.role == "clickable" && l.name.is_empty() && l.flags.is_empty() && (i + 1 == out.len() || at(i + 1) <= l.depth))).collect();
     // A text run that only repeats the name of the element next to it (the text of a `<label>`) adds nothing.
     let names: Vec<Option<String>> = out.iter().map(|i| if let Item::El(l) = i { Some(l.name.clone()) } else { None }).collect();
     let mut i = 0;
     out.retain(|it| {
         let k: usize = i;
         i += 1;
+        if blank[k] {
+            return false;
+        }
         let Item::Text(_, t) = it else { return true };
         ![k.wrapping_sub(1), k + 1].iter().any(|&j| names.get(j).and_then(|n| n.as_deref()) == Some(t.as_str()))
     });
+}
+
+/// Make each table row of plain cells one line: `row: 1 | [e3] | $3.99`. A cell shows its text and the refs of the elements in it;
+/// those elements follow on their own lines, one level up. The row and column relation stays, and the text of a cell is said once. A
+/// row that holds another row (a layout table) keeps its lines.
+fn rows(out: &mut Vec<Item>) {
+    let depth = |it: &Item| match it {
+        Item::El(l) => l.depth,
+        Item::Text(d, _) => *d,
+    };
+    let mut items = std::mem::take(out).into_iter().peekable();
+    while let Some(mut it) = items.next() {
+        let Item::El(row) = &mut it else {
+            out.push(it);
+            continue;
+        };
+        if row.role != "row" {
+            out.push(it);
+            continue;
+        }
+        let d = row.depth;
+        let mut sub = Vec::new();
+        while let Some(x) = items.next_if(|x| depth(x) > d) {
+            sub.push(x);
+        }
+        let cell = |x: &Item| matches!(x, Item::El(l) if l.depth == d + 1 && matches!(l.role, "cell" | "columnheader" | "rowheader"));
+        let plain = sub.first().is_some_and(cell) && sub.iter().all(|x| depth(x) > d + 1 || cell(x)) && !sub.iter().any(|x| matches!(x, Item::El(l) if l.role == "row"));
+        if !plain {
+            out.push(it);
+            out.extend(sub);
+            continue;
+        }
+        row.name.clear();
+        let (mut kept, mut fresh) = (Vec::new(), false);
+        for x in sub {
+            match x {
+                // The name of a cell stands for it until its first part: a cell with no line below it (a name of `aria-label`) shows its name.
+                Item::El(c) if c.depth == d + 1 => {
+                    row.cells.push(if c.name.is_empty() { Vec::new() } else { vec![Part::Text(c.name)] });
+                    fresh = true;
+                }
+                x => {
+                    let Some(parts) = row.cells.last_mut() else { continue };
+                    if std::mem::take(&mut fresh) {
+                        parts.clear();
+                    }
+                    match x {
+                        Item::Text(_, t) => parts.push(Part::Text(t)),
+                        Item::El(mut l) => {
+                            parts.push(Part::El(l.node));
+                            l.depth -= 1;
+                            kept.push(Item::El(l));
+                        }
+                    }
+                }
+            }
+        }
+        out.push(it);
+        out.extend(kept);
+    }
 }
 
 /// Settle the page before a read: the document loaded, and the tasks that are due now run. It returns as soon as the page is quiet: no
@@ -390,8 +506,10 @@ pub fn settle(p: &mut Page) {
     loop {
         let (more, next) = p.tick();
         let now = std::time::Instant::now();
-        let (fetching, due) = p.browser().map_or((false, false), |b| (b.pending_fetches() > 0, b.next_scheduled_due().is_some_and(|d| d - b.now() <= 20.0)));
-        if (!more && !fetching && !due) || crate::run::cancelled() || now.duration_since(start) > std::time::Duration::from_millis(if fetching { 2000 } else { 300 }) {
+        // Loader work that can run now, or a task due within 20 ms, holds the settle. A quiet loop (an animation frame loop or an
+        // interval that changes nothing) does not: the engine's settle rule skips it, so a tick that ran it is no reason to go on.
+        let (fetching, due) = p.browser().map_or((false, more), |b| (b.pending_fetches() > 0, b.live_work() == Some(true) || b.blocks_settle(b.now() + 20.0)));
+        if (!fetching && !due) || crate::run::cancelled() || now.duration_since(start) > std::time::Duration::from_millis(if fetching { 2000 } else { 300 }) {
             break;
         }
         // No next time: the page stopped, but a `fetch` is still open (or a timer is due). Wait 5 ms, so the loop does not spin.
@@ -515,7 +633,8 @@ impl Row {
 /// `seen`: what the last snapshot showed. Text runs are never marked; `diff` keeps them if they are new.
 fn format(p: &mut Page, refs: &mut Refs, items: Vec<Item>, seen: Option<&Seen>) -> Vec<Row> {
     let doc = p.generation();
-    let controls: Vec<NodeId> = items.iter().filter_map(|i| if let Item::El(l) = i { Some(l).filter(|l| CONTROLS.contains(&l.role)).map(|l| l.node) } else { None }).collect();
+    let controls: Vec<NodeId> = items.iter().filter_map(|i| if let Item::El(l) = i { Some(l).filter(|l| CONTROLS.contains(&l.role) && l.role != "link").map(|l| l.node) } else { None }).collect();
+    // A link below the fold needs no state: `act` scrolls to it, and a page has many such links (85 on github.com, 12 % of its outline).
     let off = p.offscreen(&controls);
     let mut rows = Vec::with_capacity(items.len());
     for it in items {
@@ -526,14 +645,26 @@ fn format(p: &mut Page, refs: &mut Refs, items: Vec<Item>, seen: Option<&Seen>) 
                 rows.push(Row { depth, text, changed, node: None });
             }
             Item::El(mut l) => {
-                let r = refs.mint(p, l.node);
                 let h = Handle { doc, node: l.node };
                 let value = live(p, h, l.role, &mut l.flags);
                 if off.contains(&l.node) {
                     l.flags.push("offscreen".into());
                 }
                 let mut s = String::with_capacity(48);
-                let _ = write!(s, "[e{r}] {}", l.role);
+                // A plain table row has no ref: an agent acts on its cells' elements, which have their own.
+                if l.cells.is_empty() {
+                    let _ = write!(s, "[e{}] ", refs.mint(p, l.node));
+                }
+                s.push_str(l.role);
+                for (k, parts) in l.cells.iter().enumerate() {
+                    s.push_str(if k == 0 { ":" } else { " |" });
+                    for part in parts {
+                        let _ = match part {
+                            Part::Text(t) => cell_text(&mut s, t),
+                            Part::El(n) => write!(s, " [e{}]", refs.mint(p, *n)),
+                        };
+                    }
+                }
                 if !l.name.is_empty() {
                     let _ = write!(s, " {:?}", l.name);
                 }
@@ -576,10 +707,16 @@ fn diff(rows: &[Row]) -> (Vec<usize>, Vec<String>) {
 /// A changed element that the last snapshot showed is always listed.
 const RUN: usize = 10;
 
-/// The role word of a row: `option` in `[e4] option "x"`.
+/// The text of a table cell, bare: `| $3.99 |`. Text that could read as a cell border, a ref or a quote, or that is empty, is quoted.
+fn cell_text(s: &mut String, t: &str) -> std::fmt::Result {
+    if t.is_empty() || t.contains(['|', '[', '"', '\\']) || t.trim() != t || t.chars().any(char::is_control) { write!(s, " {t:?}") } else { write!(s, " {t}") }
+}
+
+/// The role word of a row: `option` in `[e4] option "x"`, `row` in `row: 1 | 2`.
 fn row_role(r: &Row) -> Option<&str> {
     r.node?;
-    r.text.split_once("] ").map(|(_, t)| t.split(' ').next().unwrap_or(""))
+    let t = if r.text.starts_with("[e") { r.text.split_once("] ")?.1 } else { r.text.as_str() };
+    t.split([' ', ':']).next()
 }
 
 /// Cut each run of more than `RUN` new sibling rows with the same role (the options of a dropdown that opened) to its first `RUN`
@@ -603,10 +740,12 @@ fn collapse(rows: &[Row], idx: Vec<usize>, lines: Vec<String>, new: impl Fn(&Row
         }
         if keep < end {
             let rest: Vec<usize> = idx[keep..end].to_vec();
-            let span = |i: usize| rows[i].text.split_once(']').map_or("", |(a, _)| a).trim_start_matches('[').to_string();
+            // A plain table row has no ref, so a run of them has no span.
+            let span = |i: usize| rows[i].text.strip_prefix('[').and_then(|t| t.split_once(']')).map(|(a, _)| a.to_string());
+            let range = span(rest[0]).zip(span(rest[rest.len() - 1])).map_or(String::new(), |(a, b)| format!(" ({a}–{b})"));
             let parent = out.iter().rev().find(|l| l.len() - l.trim_start().len() < first.depth).and_then(|l| l.split_once("[e")).map(|(_, t)| t.split(']').next().unwrap_or(""));
             let how = parent.map_or("use find".to_string(), |e| format!("use find, or snapshot with root=e{e}"));
-            out.push(format!("{} … {} more {} rows ({}–{}); {how}", indent(first.depth), rest.len(), row_role(first).unwrap_or(""), span(rest[0]), span(rest[rest.len() - 1])));
+            out.push(format!("{} … {} more {} rows{range}; {how}", indent(first.depth), rest.len(), row_role(first).unwrap_or("")));
             groups.push(rest);
         }
         k = end;
@@ -624,6 +763,27 @@ const REMOVED: usize = 20;
 /// (or none), so it shows as changed next time. A snapshot with `root` leaves the baseline alone. A diff with no baseline (a new document,
 /// another mode) gives the full outline and says `reset:` and why.
 pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool) -> Result<String, String> {
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only, false).map(|(text, _)| text)
+}
+
+/// Bounded evidence from the snapshot. Page strings and field values stay in the text receipt.
+pub struct Changes {
+    pub doc: u32,
+    pub revision: u32,
+    pub reset: Option<&'static str>,
+    pub added_refs: Vec<u32>,
+    pub changed_refs: Vec<u32>,
+    pub removed_refs: Vec<u32>,
+    pub element_changes: usize,
+    pub removed_count: usize,
+    pub text_changes: usize,
+}
+
+pub fn snapshot_with_changes(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool) -> Result<(String, Option<Changes>), String> {
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only, root.is_none())
+}
+
+fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, summarize: bool) -> Result<(String, Option<Changes>), String> {
     settle(p);
     let doc = p.generation();
     refs.sync(doc);
@@ -645,17 +805,15 @@ pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, of
         refs.rev += 1;
     }
     let mut prev = if full { refs.last.take() } else { None };
-    let mut reset = None;
-    if diff_only && full {
-        reset = match &prev {
-            None => Some(match refs.replaced.filter(|_| refs.rev == 1) {
-                Some(old) => format!("new document d{} replaces d{old}", refs.doc),
-                None => "no earlier snapshot of this document".to_string(),
-            }),
-            Some(s) if s.mode != mode => Some("mode changed since the last snapshot".to_string()),
+    let reset = if full && (diff_only || summarize) {
+        match &prev {
+            None => Some(if refs.replaced.is_some() && refs.rev == 1 { "document_changed" } else { "no_baseline" }),
+            Some(s) if s.mode != mode => Some("mode_changed"),
             _ => None,
-        };
-    }
+        }
+    } else {
+        None
+    };
     if prev.as_ref().is_some_and(|s| s.mode != mode) {
         prev = None;
     }
@@ -731,9 +889,42 @@ pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, of
         if offset == 0 && delivered.iter().all(|shown| *shown) {
             listed = removed.len();
         }
-        let why = reset.map_or(String::new(), |w| format!("reset: {w}; this is the full outline\n"));
+        let why = if diff_only {
+            match reset {
+                Some("document_changed") => format!("reset: new document d{} replaces d{}; this is the full outline\n", refs.doc, refs.replaced.unwrap()),
+                Some("no_baseline") => "reset: no earlier snapshot of this document; this is the full outline\n".into(),
+                Some("mode_changed") => "reset: mode changed since the last snapshot; this is the full outline\n".into(),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
         header(p, refs) + &why + &body
     };
+    let changes = summarize.then(|| {
+        const MAX_REFS: usize = 20;
+        let mut changes = Changes {
+            doc: refs.doc, revision: refs.rev, reset, added_refs: Vec::new(), changed_refs: Vec::new(),
+            removed_refs: removed.iter().take(MAX_REFS).map(|&(r, _)| r).collect(),
+            element_changes: 0, removed_count: removed.len(), text_changes: new_text.len(),
+        };
+        for row in rows.iter().filter(|r| r.changed) {
+            if let Some(node) = row.node {
+                changes.element_changes += 1;
+                let list = if prev.as_ref().is_some_and(|s| s.els.contains_key(&node)) {
+                    &mut changes.changed_refs
+                } else {
+                    &mut changes.added_refs
+                };
+                if list.len() < MAX_REFS && let Some(&r) = refs.ids.get(&node) {
+                    list.push(r);
+                }
+            } else {
+                changes.text_changes += 1;
+            }
+        }
+        changes
+    });
     if full {
         let mut seen = Seen { mode, read: text.iter().map(|t| hash(t.as_str())).filter(|h| !pending_text.contains(h)).collect(), ..Seen::default() };
         for (r, ok) in rows.iter().zip(&delivered) {
@@ -759,36 +950,121 @@ pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, of
         }
         refs.last = Some(seen);
     }
-    Ok(out)
+    Ok((out, changes))
+}
+
+/// An exact container or a reference from an earlier observation of this document.
+pub enum FindScope {
+    Ref(u32),
+    Semantic { role: String, name: String },
+}
+
+pub enum FindError {
+    Other(String),
+    StaleRef(String),
+    Detached(u32),
+    MissingScope,
+    AmbiguousScope(Vec<u32>),
+}
+
+impl From<String> for FindError {
+    fn from(text: String) -> Self {
+        Self::Other(text)
+    }
 }
 
 /// The elements that `loc` matches, as snapshot lines with refs.
-/// With `scope`, only the matches inside an element of that CSS selector.
-pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, scope: Option<&str>, max: usize) -> Result<String, String> {
+pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_scope: Option<&str>, scope: Option<&FindScope>, max: usize, rank: Option<(&str, [f64; 3])>) -> Result<(String, Vec<(u32, [f64; 3])>), FindError> {
+    let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<HashSet<_>>();
+    let query = rank.map(|(query, _)| words(query));
+    let overlap = |text: &str| query.as_ref().map_or(0.0, |q| words(text).intersection(q).count() as f64 / q.len().max(1) as f64);
     settle(p);
     let doc = p.generation();
     refs.sync(doc);
-    let mut found = crate::locate::find_in(p, loc, scope)?;
+    let root = match scope {
+        None => None,
+        Some(FindScope::Ref(r)) => {
+            let h = refs.get(*r, doc).map_err(FindError::StaleRef)?;
+            if !p.connected(h) {
+                return Err(FindError::Detached(*r));
+            }
+            Some(h.node)
+        }
+        Some(FindScope::Semantic { role, name }) => {
+            let nodes = crate::locate::scope_nodes(p, role, name)?;
+            match nodes.as_slice() {
+                [] => return Err(FindError::MissingScope),
+                [n] => Some(*n),
+                _ => return Err(FindError::AmbiguousScope(nodes.into_iter().map(|n| refs.mint(p, n)).collect())),
+            }
+        }
+    };
+    let mut found = crate::locate::find_in(p, loc, css_scope, root)?;
     // The matches with a box of a size first: a field that is in the tree but has no size is not what an agent looks for.
     let (seen, flat): (Vec<Handle>, Vec<Handle>) = found.shown.iter().partition(|&&h| p.visible_box(h).is_ok());
-    found.shown = seen.into_iter().chain(flat).collect();
+    found.shown = if rank.is_some() { seen } else { seen.into_iter().chain(flat).collect() };
     let clicks = p.browser().map(|b| b.listened(CLICKS)).unwrap_or_default();
-    let mut items = Vec::new();
+    let mut candidates = Vec::new();
     p.inspect(|d, frame| {
         let cx = Cx { doc: d, styles: &frame.styles };
+        let mut contexts = HashMap::new();
         for h in &found.shown {
             let role = role_of(&cx, h.node, &clicks).unwrap_or("generic");
             let name = match cx.name(h.node) {
                 n if n.is_empty() => norm(&cx.text(h.node)),
                 n => n,
             };
-            items.push(Item::El(Line { depth: 0, node: h.node, role, name: short(&name, 200), flags: flags(&cx, h.node, role, true) }));
+            let mut flags = flags(&cx, h.node, role, true);
+            let mut features = [0.0; 3];
+            if rank.is_some() {
+                let ancestors = std::iter::successors(d.flat_parent(h.node), |&node| d.flat_parent(node)).take(8);
+                let mut context = None;
+                for node in ancestors {
+                    if !matches!(cx.role(node), Some("row" | "listitem" | "group" | "region" | "form")) && cx.tag(node) != "article" {
+                        continue;
+                    }
+                    let text = contexts.entry(node).or_insert_with(|| short(&norm(&cx.text(node)), 240));
+                    if text.is_empty() || text == &name {
+                        continue;
+                    }
+                    context = Some(node);
+                    break;
+                }
+                let title = cx.attr(h.node, "title").map(norm).filter(|title| !title.is_empty() && title != &name);
+                let nearby = context.and_then(|node| contexts.get(&node)).map(String::as_str);
+                let context = match (title.as_deref(), nearby) {
+                    (Some(title), Some(nearby)) => short(&format!("{title} | {nearby}"), 240),
+                    (Some(text), None) | (None, Some(text)) => short(text, 240),
+                    (None, None) => String::new(),
+                };
+                features = [overlap(role), overlap(&name), overlap(&context)];
+                if !context.is_empty() {
+                    flags.push(format!("context={context:?}"));
+                }
+            }
+            let item = Item::El(Line { depth: 0, node: h.node, role, name: short(&name, 200), flags, cells: Vec::new() });
+            candidates.push((item, h.node, features));
         }
     });
-    let n = items.len();
-    let mut out = format!("{n} match(es) for {loc}");
-    if let Some(sel) = scope {
+    let total = candidates.len();
+    let feedback = if let Some((_, weights)) = rank {
+        let score = |features: &[f64; 3]| features.iter().zip(weights).map(|(x, w)| x * w).sum::<f64>();
+        candidates.sort_by(|a, b| score(&b.2).total_cmp(&score(&a.2)));
+        candidates.truncate(5);
+        candidates.iter().map(|(_, node, features)| (refs.mint(p, *node), *features)).collect()
+    } else {
+        Vec::new()
+    };
+    let items: Vec<_> = candidates.into_iter().map(|(item, _, _)| item).collect();
+    let mut out = format!("{total} match(es) for {loc}");
+    if rank.is_some() && total > items.len() {
+        let _ = write!(out, ", showing top {}", items.len());
+    }
+    if let Some(sel) = css_scope {
         let _ = write!(out, " in css={sel:?}");
+    }
+    if let Some(node) = root {
+        let _ = write!(out, " in scope e{}", refs.mint(p, node));
     }
     if found.hidden > 0 {
         let _ = write!(out, ", {} more not rendered", found.hidden);
@@ -798,7 +1074,7 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, scope: 
         out.push('\n');
         out.push_str(&budget(lines, max, None).0);
     }
-    Ok(out)
+    Ok((out, feedback))
 }
 
 /// The rendered text of the page or of one element, with a line break at each block. `offset` and `max` page through it.

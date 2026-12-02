@@ -2,7 +2,8 @@
 //!
 //! The data lives in a `WebStorage`, not in the browser. A test (or the future loader) can keep one `WebStorage` and
 //! attach it to a new `Browser` (`Browser::attach_storage`), so a "reload" keeps the same session. The store is only
-//! memory. It never writes a file. Nothing here is browser-restart persistence.
+//! memory. It never writes a file. A profile (`profile.rs`) saves the cookies and `localStorage` to disk; it reads `revisions`
+//! to see a change.
 //!
 //! Keys and values are UTF-16 (`Box<[u16]>`, lone surrogates included). Items keep insertion order, which is the order of
 //! `key(n)`. The origin is `scheme://host[:port]` of the document URL. Two origins never see each other's items.
@@ -28,11 +29,11 @@
 //! `length`). There is no `storage` event, and no sharing of a live area between two `Browser`s except through a shared `WebStorage`.
 //! Without a document URL a read finds nothing and a write is `Unsupported`.
 
+use crate::eng::{Eng, Fault, Ops};
 use crate::browser::*;
 use crate::browser_scoped::*;
-use bare_js::eval::{Error, Interp};
-use bare_js::heap::{HeapError, NamedOp, NamedRequest};
-use bare_js::value::{ObjId, PropertyKey, Value};
+use crate::eng::NamedOp;
+use bare_js_api::Pending;
 use bare_js_api::{Args, Engine as _, Local, Str, Type};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -67,6 +68,8 @@ struct Area {
 struct Areas {
     by_origin: HashMap<String, Area>,
     total: usize,
+    /// Moves at each change of an item (`WebStorage::revisions`).
+    rev: u64,
 }
 
 /// Why a write failed.
@@ -88,6 +91,12 @@ pub struct StorageState {
     pub cookies: Vec<bare_net::cookie::Cookie>,
     pub local: OriginItems,
     pub session: OriginItems,
+    /// The permission decisions: `(origin, permission name, decision)`, sorted.
+    pub permissions: Vec<(String, String, Permission)>,
+    /// The service worker registrations with an active worker (`sw_hub.rs`).
+    pub service_workers: Vec<crate::sw_hub::SavedReg>,
+    /// The Cache API caches of each origin (`cache_store.rs`).
+    pub caches: Vec<crate::cache_store::SavedCache>,
 }
 
 /// The `localStorage` and `sessionStorage` data of all origins. Clones share the data.
@@ -98,7 +107,51 @@ pub struct WebStorage {
     /// The cookie jar: the one of the network client (`Client::jar`) and of `document.cookie` (`browser_cookie.rs`). A new tab shares it, as it
     /// shares `localStorage`. It is in memory only.
     cookies: Arc<Mutex<bare_net::cookie::Jar>>,
+    /// The `indexedDB` data of each origin (`browser_idb.rs`). A new tab shares it, as it shares `localStorage`.
+    idb: Arc<Mutex<Idbs>>,
+    /// The permission decisions of each origin (`browser_notification.rs`). A new tab shares them.
+    perms: Rc<RefCell<Perms>>,
+    /// The service workers of the session (`sw_hub.rs`). A new tab shares them.
+    sw: Rc<RefCell<crate::sw_hub::Hub>>,
+    /// The Cache API caches of each origin (`cache_store.rs`). A new tab and a worker thread share them.
+    caches: Arc<Mutex<crate::cache_store::Caches>>,
     lim: StorageLimits,
+}
+
+/// A decision of the user for one permission of one origin. No decision is `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    Granted,
+    Denied,
+}
+
+/// The permission decisions: `(origin, permission name, decision)`. The list is short: a linear search is enough.
+#[derive(Default)]
+struct Perms {
+    list: Vec<(String, String, Permission)>,
+    /// Moves at each change (`WebStorage::revisions`).
+    rev: u64,
+}
+
+/// The `indexedDB` stores of the origins that opened it, and the profile that saves them (`browser_idb_log.rs`).
+#[derive(Default)]
+struct Idbs {
+    stores: HashMap<String, crate::browser_idb::Shared>,
+    disk: Option<Arc<crate::browser_idb::log::Disk>>,
+}
+
+/// The `indexedDB` stores of a session, sent to a worker thread (`WebStorage::idb_share`).
+pub(crate) struct IdbShare {
+    idb: Arc<Mutex<Idbs>>,
+    caches: Arc<Mutex<crate::cache_store::Caches>>,
+    lim: StorageLimits,
+}
+
+impl IdbShare {
+    /// The storage of a worker thread: the `indexedDB` stores of the session, and its own empty `localStorage` and cookie jar.
+    pub(crate) fn storage(self) -> WebStorage {
+        WebStorage { idb: self.idb, caches: self.caches, ..WebStorage::new(self.lim) }
+    }
 }
 
 impl Default for WebStorage {
@@ -109,12 +162,83 @@ impl Default for WebStorage {
 
 impl WebStorage {
     pub fn new(lim: StorageLimits) -> WebStorage {
-        WebStorage { local: Default::default(), session: Default::default(), cookies: Default::default(), lim }
+        WebStorage { local: Default::default(), session: Default::default(), cookies: Default::default(), idb: Default::default(), perms: Default::default(), sw: Default::default(), caches: Default::default(), lim }
     }
 
     /// The same `localStorage` data with a new, empty `sessionStorage` (a new tab).
     pub fn new_session(&self) -> WebStorage {
-        WebStorage { local: self.local.clone(), session: Default::default(), cookies: self.cookies.clone(), lim: self.lim }
+        WebStorage { local: self.local.clone(), session: Default::default(), cookies: self.cookies.clone(), idb: self.idb.clone(), perms: self.perms.clone(), sw: self.sw.clone(), caches: self.caches.clone(), lim: self.lim }
+    }
+
+    /// The service workers of this session.
+    pub(crate) fn sw_hub(&self) -> Rc<RefCell<crate::sw_hub::Hub>> {
+        self.sw.clone()
+    }
+
+    /// The Cache API caches of this session.
+    pub(crate) fn caches(&self) -> std::sync::MutexGuard<'_, crate::cache_store::Caches> {
+        self.caches.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The revision of the saved service worker registrations: it moves at each change.
+    pub(crate) fn sw_rev(&self) -> u64 {
+        self.sw.borrow().rev
+    }
+
+    /// The `indexedDB` stores of this session, for a worker on another thread (`WebStorage` is not `Send`).
+    pub(crate) fn idb_share(&self) -> IdbShare {
+        IdbShare { idb: self.idb.clone(), caches: self.caches.clone(), lim: self.lim }
+    }
+
+    /// The `indexedDB` store of `origin`, made when it is new.
+    /// With a profile, the first open of an origin in the process reads its log.
+    pub(crate) fn idb(&self, origin: &str) -> crate::browser_idb::Shared {
+        let mut g = self.idb.lock().unwrap_or_else(|e| e.into_inner());
+        let Idbs { stores, disk } = &mut *g;
+        stores
+            .entry(origin.into())
+            .or_insert_with(|| match disk {
+                Some(disk) if !origin.is_empty() => Arc::new(Mutex::new(crate::browser_idb::log::load(disk, origin))),
+                _ => Default::default(),
+            })
+            .clone()
+    }
+
+    /// Save the `indexedDB` stores of the origins opened from now on to `disk`.
+    pub(crate) fn use_idb_disk(&self, disk: Arc<crate::browser_idb::log::Disk>) {
+        self.idb.lock().unwrap_or_else(|e| e.into_inner()).disk = Some(disk);
+    }
+
+    /// Write the `indexedDB` logs (a profile only). `sync`: `fsync` too.
+    pub(crate) fn flush_idb(&self, sync: bool) {
+        let list: Vec<_> = self.idb.lock().unwrap_or_else(|e| e.into_inner()).stores.values().cloned().collect();
+        for st in list {
+            st.lock().unwrap_or_else(|e| e.into_inner()).flush(sync);
+        }
+    }
+
+    /// The decision for permission `name` of `origin`.
+    pub fn permission(&self, origin: &str, name: &str) -> Option<Permission> {
+        self.perms.borrow().list.iter().find(|(o, n, _)| o == origin && n == name).map(|e| e.2)
+    }
+
+    /// Set (or with `None`, remove) the decision for permission `name` of `origin`. Gives `true` when it changed.
+    pub fn set_permission(&self, origin: &str, name: &str, to: Option<Permission>) -> bool {
+        // An opaque origin ("null") is no one origin: nothing is kept for it.
+        if origin == "null" {
+            return false;
+        }
+        let mut p = self.perms.borrow_mut();
+        let at = p.list.iter().position(|(o, n, _)| o == origin && n == name);
+        match (at, to) {
+            (Some(i), Some(v)) if p.list[i].2 == v => return false,
+            (Some(i), Some(v)) => p.list[i].2 = v,
+            (Some(i), None) => drop(p.list.remove(i)),
+            (None, Some(v)) => p.list.push((origin.into(), name.into(), v)),
+            (None, None) => return false,
+        }
+        p.rev += 1;
+        true
     }
 
     pub fn jar(&self) -> Arc<Mutex<bare_net::cookie::Jar>> {
@@ -184,6 +308,7 @@ impl WebStorage {
         }
         a.units = a.units - old_units + new_units;
         areas.total = areas.total - old_units + new_units;
+        areas.rev += 1;
         Ok(())
     }
 
@@ -195,6 +320,7 @@ impl WebStorage {
         let (k, v) = a.items.remove(p);
         a.units -= k.len() + v.len();
         areas.total -= k.len() + v.len();
+        areas.rev += 1;
         if a.items.is_empty() {
             areas.by_origin.remove(origin);
         }
@@ -204,6 +330,7 @@ impl WebStorage {
         let mut areas = self.areas(session).borrow_mut();
         if let Some(a) = areas.by_origin.remove(origin) {
             areas.total -= a.units;
+            areas.rev += 1;
         }
     }
 
@@ -211,20 +338,39 @@ impl WebStorage {
 
     /// A copy of the cookies (an expired one is skipped) and of both storage areas. Origins are sorted.
     pub fn export(&self) -> StorageState {
+        StorageState { cookies: self.export_cookies(), local: self.export_area(false), session: self.export_area(true), permissions: self.export_permissions(), service_workers: self.sw.borrow().export(), caches: self.caches().export() }
+    }
+
+    /// The cookies of `export`.
+    pub(crate) fn export_cookies(&self) -> Vec<bare_net::cookie::Cookie> {
         let jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
         let now = jar.now();
-        let cookies = jar.list().into_iter().filter(|c| c.expires.is_none_or(|e| e > now)).cloned().collect();
-        let area = |session: bool| -> OriginItems {
-            let a = self.areas(session).borrow();
-            let mut out: OriginItems = a
-                .by_origin
-                .iter()
-                .map(|(o, a)| (o.clone(), a.items.iter().map(|(k, v)| (String::from_utf16_lossy(k), String::from_utf16_lossy(v))).collect()))
-                .collect();
-            out.sort_by(|x, y| x.0.cmp(&y.0));
-            out
-        };
-        StorageState { cookies, local: area(false), session: area(true) }
+        jar.list().into_iter().filter(|c| c.expires.is_none_or(|e| e > now)).cloned().collect()
+    }
+
+    /// One storage area of `export`.
+    pub(crate) fn export_area(&self, session: bool) -> OriginItems {
+        let a = self.areas(session).borrow();
+        let mut out: OriginItems = a
+            .by_origin
+            .iter()
+            .map(|(o, a)| (o.clone(), a.items.iter().map(|(k, v)| (String::from_utf16_lossy(k), String::from_utf16_lossy(v))).collect()))
+            .collect();
+        out.sort_by(|x, y| x.0.cmp(&y.0));
+        out
+    }
+
+    /// The permission decisions of `export`, sorted.
+    pub(crate) fn export_permissions(&self) -> Vec<(String, String, Permission)> {
+        let mut out = self.perms.borrow().list.clone();
+        out.sort_by(|x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1)));
+        out
+    }
+
+    /// The revisions of the cookie jar, of `localStorage` and of the permissions: each moves at a change. A profile saves a part
+    /// when its number moved.
+    pub(crate) fn revisions(&self) -> (u64, u64, u64) {
+        (self.cookies.lock().unwrap_or_else(|e| e.into_inner()).revision(), self.local.borrow().rev, self.perms.borrow().rev)
     }
 
     /// Add a saved state to this storage. Items go through `set`, so the limits hold; the first error stops the import (what was added stays).
@@ -236,6 +382,11 @@ impl WebStorage {
                 jar.insert(c.clone(), now);
             }
         }
+        for (origin, name, v) in &st.permissions {
+            self.set_permission(origin, name, Some(*v));
+        }
+        self.sw.borrow_mut().import(&st.service_workers);
+        self.caches().import(&st.caches);
         for (session, list) in [(false, &st.local), (true, &st.session)] {
             for (origin, items) in list {
                 for (k, v) in items {
@@ -275,23 +426,27 @@ impl WebStorage {
 
 /// Which area `this` is (`true`: `sessionStorage`). A method of another receiver throws "Illegal invocation".
 #[inline(always)]
-fn area<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>) -> Res<'s, bool> {
-    match obj_id(s, this).and_then(|o| d.storage_area(o)) {
+fn area<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, bool> {
+    match obj_id::<E>(s, this).and_then(|o| d.storage_area(o)) {
         Some(a) => Ok(a),
         None => Err(s.type_error("Illegal invocation")),
     }
 }
 
 /// The getter of `window.localStorage` and `window.sessionStorage`. It makes the object on the first read.
-pub(crate) fn area_get<'s>(d: &Dom, s: &mut Sc<'s, '_>, session: bool) -> Res<'s, Local<'s>> {
+pub(crate) fn area_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, session: bool) -> Res<'s, Local<'s>> {
+    if d.opaque_origin() {
+        let name = if session { "sessionStorage" } else { "localStorage" };
+        return Err(d.dom_err_s(s, "SecurityError", &format!("Failed to read the '{name}' property from 'Window': Access is denied for this document.")));
+    }
     let cell = &d.nav.areas[session as usize];
     let o = match cell.get() {
         Some(o) => o,
-        None => old(s, |it| {
+        None => old::<E, _>(s, |it| {
             let proto = d.nav.p.get().map(|p| p.storage_proto);
             let o = d.new_source(it, crate::browser_sources::Source::Storage, proto)?;
             cell.set(Some(o));
-            d.nav.area_held.borrow_mut().push(it.persist_value(Value::Object(o)));
+            d.nav.area_held.borrow_mut().push(it.persist_value(E::obj_raw(o)));
             Ok(o)
         })?,
     };
@@ -299,38 +454,44 @@ pub(crate) fn area_get<'s>(d: &Dom, s: &mut Sc<'s, '_>, session: bool) -> Res<'s
 }
 
 /// `area`, and the origin of the document. `Unsupported` while the document URL is not configured.
-fn target<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>) -> Res<'s, (bool, String)> {
+fn target<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, (bool, String)> {
     let a = area(d, s, this)?;
-    Ok((a, lift(s, origin_of(d))?))
+    Ok((a, lift::<E, _>(s, origin_of(d))?))
 }
 
 /// The origin of the document. `Unsupported` while the document URL is not configured.
-fn origin_of(d: &Dom) -> R<String> {
+fn origin_of<E: Eng>(d: &Dom<E>) -> R<E, String> {
     let origin = d.nav.s.borrow().entries.get(d.nav.s.borrow().cur).map(|e| e.url.origin());
-    origin.ok_or_else(|| Error::Unsupported(unsupported(crate::browser_navigation::NOURL)))
+    origin.ok_or_else(|| Fault::Unsupported(crate::browser_navigation::NOURL))
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
+    /// Is the origin of the document opaque (`about:blank`)? Then no storage, cookie, cache or channel works: nothing is kept under `"null"`.
+    pub(crate) fn opaque_origin(&self) -> bool {
+        let n = self.nav.s.borrow();
+        n.entries.get(n.cur).is_some_and(|e| e.url.opaque())
+    }
+
     /// Which area `o` is (`true`: `sessionStorage`), or `None` when `o` is no `Storage` object.
-    pub(crate) fn storage_area(&self, o: ObjId) -> Option<bool> {
+    pub(crate) fn storage_area(&self, o: E::Obj) -> Option<bool> {
         if self.nav.areas[0].get() == Some(o) { Some(false) } else if self.nav.areas[1].get() == Some(o) { Some(true) } else { None }
     }
 
     /// `f` with the store and the origin of the document. `None` while the document URL is not configured.
-    fn storage_with<T>(&self, f: impl FnOnce(&WebStorage, &str) -> T) -> Result<Option<T>, HeapError> {
-        let s = self.nav.s.try_borrow().map_err(|_| HeapError::HostUnavailable)?;
+    fn storage_with<T>(&self, f: impl FnOnce(&WebStorage, &str) -> T) -> Result<Option<T>, Pending> {
+        let s = self.nav.s.try_borrow().map_err(|_| Pending::Busy)?;
         Ok(s.entries.get(s.cur).map(|e| f(&s.store, &e.url.origin())))
     }
 
-    pub(crate) fn storage_get(&self, session: bool, key: &[u16]) -> Result<Option<Vec<u16>>, HeapError> {
+    pub(crate) fn storage_get(&self, session: bool, key: &[u16]) -> Result<Option<Vec<u16>>, Pending> {
         Ok(self.storage_with(|st, o| st.get(session, o, key))?.flatten().map(Vec::from))
     }
 
-    pub(crate) fn storage_len(&self, session: bool) -> Result<usize, HeapError> {
+    pub(crate) fn storage_len(&self, session: bool) -> Result<usize, Pending> {
         Ok(self.storage_with(|st, o| st.len(session, o))?.unwrap_or(0))
     }
 
-    pub(crate) fn storage_keys(&self, session: bool) -> Result<Vec<Vec<u16>>, HeapError> {
+    pub(crate) fn storage_keys(&self, session: bool) -> Result<Vec<Vec<u16>>, Pending> {
         Ok(self.storage_with(|st, o| st.keys(session, o))?.unwrap_or_default().into_iter().map(Vec::from).collect())
     }
 }
@@ -342,28 +503,20 @@ fn lossy(u: &[u16]) -> String {
 
 /// `Host::named_write` for `localStorage` and `sessionStorage`: the named setter, deleter and `[[DefineOwnProperty]]`.
 /// `Ok(false)` when `req.owner` is no `Storage` object (`Dom::named_write` calls this for `Storage` objects only).
-pub(crate) fn write(d: &Dom, it: &mut Interp<'_>, req: NamedRequest) -> R<bool> {
-    let Some(session) = d.storage_area(req.owner) else { return Ok(false) };
-    let key: Vec<u16> = match req.key {
-        PropertyKey::Index(i) => i.to_string().encode_utf16().collect(),
-        PropertyKey::String(s) => match it.heap.str_units(s) {
-            Ok(u) => u.to_vec(),
-            Err(e) => return Err(it.heap_error(e)),
-        },
-        PropertyKey::Symbol(_) => return Ok(false),
-    };
-    let named = format!("Failed to set a named property '{}' on 'Storage'", lossy(&key));
-    let value = match req.op {
+pub(crate) fn write<E: Eng>(d: &Dom<E>, it: &mut E::Vm, owner: E::Obj, key: &[u16], op: NamedOp<E>) -> R<E, bool> {
+    let Some(session) = d.storage_area(owner) else { return Ok(false) };
+    let named = format!("Failed to set a named property '{}' on 'Storage'", lossy(key));
+    let value = match op {
         NamedOp::Set(v) => v,
         NamedOp::Define(desc) => {
             if desc.get.is_some() || desc.set.is_some() {
-                return Err(it.type_error(&format!("{named}: Accessor properties are not allowed.")));
+                return Err(it.type_error_o(&format!("{named}: Accessor properties are not allowed.")));
             }
             // WebIDL: only a data descriptor (a `value` or a `writable` field) runs the setter. Its flags are ignored.
             if desc.value.is_none() && desc.writable.is_none() {
                 return Ok(false);
             }
-            desc.value.unwrap_or(Value::Undefined)
+            desc.value.unwrap_or(E::undef())
         }
         NamedOp::Delete => {
             let origin = origin_of(d)?;
@@ -372,10 +525,10 @@ pub(crate) fn write(d: &Dom, it: &mut Interp<'_>, req: NamedRequest) -> R<bool> 
             return Ok(true);
         }
     };
-    run(it, |s| {
+    run::<E, _>(it, |s| {
         let v = s.engine().raw_local(&value);
         let Some(v) = units(d, s, v, &named)? else { return Err(over(d, s, &key, &named, "storage-item")) };
-        let origin = lift(s, origin_of(d))?;
+        let origin = lift::<E, _>(s, origin_of(d))?;
         store_set(d, s, session, &origin, &key, &v, &named)
     })
     .map(|()| true)
@@ -383,14 +536,14 @@ pub(crate) fn write(d: &Dom, it: &mut Interp<'_>, req: NamedRequest) -> R<bool> 
 
 /// The `QuotaExceededError` of a write that does not fit. A sandbox bound of bare (`bound`) fails the one call in the same way: a browser
 /// throws this error from a full store and never stops the page. The message names the bound, so an agent sees which one it was.
-fn over<'s>(d: &Dom, s: &mut Sc<'s, '_>, k: &[u16], who: &str, bound: &str) -> bare_js_api::Error<'s> {
+fn over<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, k: &[u16], who: &str, bound: &str) -> bare_js_api::Error<'s> {
     let k = lossy(k);
     let why = if bound.is_empty() { String::new() } else { format!(" (bare bound {bound})") };
     d.dom_err_s(s, "QuotaExceededError", &format!("{who}: Setting the value of '{k}' exceeded the quota{why}."))
 }
 
 /// The write of `setItem` and of the named setter. `who` starts the quota message.
-fn store_set<'s>(d: &Dom, s: &mut Sc<'s, '_>, session: bool, origin: &str, k: &[u16], v: &[u16], who: &str) -> Res<'s, ()> {
+fn store_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, session: bool, origin: &str, k: &[u16], v: &[u16], who: &str) -> Res<'s, ()> {
     let store = d.nav.s.borrow().store.clone();
     s.charge(1 + store.len(session, origin) as u64 / 16)?;
     match store.set(session, origin, k, v) {
@@ -405,7 +558,7 @@ fn at<'s>(a: Args<'s>, i: usize) -> Local<'s> {
     a.get(i).expect("checked by need")
 }
 
-fn need<'s>(s: &mut Sc<'s, '_>, a: Args<'s>, n: usize, name: &str) -> Res<'s, ()> {
+fn need<'s, E: Eng>(s: &mut Sc<'s, E>, a: Args<'s>, n: usize, name: &str) -> Res<'s, ()> {
     if a.len() < n {
         return Err(s.type_error(&format!("Failed to execute '{name}' on 'Storage': {n} argument{} required, but only {} present.", if n == 1 { "" } else { "s" }, a.len())));
     }
@@ -414,13 +567,13 @@ fn need<'s>(s: &mut Sc<'s, '_>, a: Args<'s>, n: usize, name: &str) -> Res<'s, ()
 
 /// `ToString(v)` as UTF-16 units (lone surrogates are kept). `None` when the text is longer than one item may be: no store holds it.
 /// (`Option` is a value or nothing, as `T | undefined` in TypeScript.)
-fn units<'s>(d: &Dom, s: &mut Sc<'s, '_>, v: Local<'s>, who: &str) -> Res<'s, Option<Vec<u16>>> {
+fn units<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>, who: &str) -> Res<'s, Option<Vec<u16>>> {
     if s.type_of(v) == Type::Symbol {
         return Err(s.type_error(&format!("{who}: Cannot convert a Symbol value to a string")));
     }
     // A string is read in place: `to_string` pushes a local for another value only.
     let max = d.nav.lim.get().max_item_units;
-    let read = |s: &Sc<'_, '_>, t| {
+    let read = |s: &Sc<'_, E>, t| {
         s.as_str(t).map(|t| {
             let len = t.len();
             let u = (len <= max).then(|| match t {
@@ -442,11 +595,11 @@ fn units<'s>(d: &Dom, s: &mut Sc<'s, '_>, v: Local<'s>, who: &str) -> Res<'s, Op
     Ok(Some(u))
 }
 
-pub(crate) fn get_item<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn get_item<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let session = area(d, s, this)?;
-    need(s, a, 1, "getItem")?;
+    need::<E>(s, a, 1, "getItem")?;
     let Some(k) = units(d, s, at(a, 0), "Failed to execute 'getItem' on 'Storage'")? else { return Ok(s.null()) };
-    let origin = lift(s, origin_of(d))?;
+    let origin = lift::<E, _>(s, origin_of(d))?;
     let store = d.nav.s.borrow().store.clone();
     s.charge(1 + store.len(session, &origin) as u64 / 16)?;
     match store.get(session, &origin, &k) {
@@ -455,41 +608,41 @@ pub(crate) fn get_item<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args
     }
 }
 
-pub(crate) fn set_item<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn set_item<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let session = area(d, s, this)?;
-    need(s, a, 2, "setItem")?;
+    need::<E>(s, a, 2, "setItem")?;
     let who = "Failed to execute 'setItem' on 'Storage'";
     let Some(k) = units(d, s, at(a, 0), who)? else { return Err(over(d, s, &[0x2026], who, "storage-item")) };
     let Some(v) = units(d, s, at(a, 1), who)? else { return Err(over(d, s, &k, who, "storage-item")) };
     // A script may have changed the document URL while it coerced the arguments: read the origin now.
-    let origin = lift(s, origin_of(d))?;
+    let origin = lift::<E, _>(s, origin_of(d))?;
     store_set(d, s, session, &origin, &k, &v, "Failed to execute 'setItem' on 'Storage'")?;
     Ok(s.undefined())
 }
 
-pub(crate) fn remove_item<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn remove_item<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let session = area(d, s, this)?;
-    need(s, a, 1, "removeItem")?;
+    need::<E>(s, a, 1, "removeItem")?;
     let Some(k) = units(d, s, at(a, 0), "Failed to execute 'removeItem' on 'Storage'")? else { return Ok(s.undefined()) };
-    let origin = lift(s, origin_of(d))?;
+    let origin = lift::<E, _>(s, origin_of(d))?;
     let store = d.nav.s.borrow().store.clone();
     s.charge(1 + store.len(session, &origin) as u64 / 16)?;
     store.remove(session, &origin, &k);
     Ok(s.undefined())
 }
 
-pub(crate) fn clear<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn clear<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let (session, origin) = target(d, s, this)?;
     let store = d.nav.s.borrow().store.clone();
     store.clear(session, &origin);
     Ok(s.undefined())
 }
 
-pub(crate) fn key<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn key<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let session = area(d, s, this)?;
-    need(s, a, 1, "key")?;
+    need::<E>(s, a, 1, "key")?;
     let n = s.to_number(at(a, 0))?;
-    let origin = lift(s, origin_of(d))?;
+    let origin = lift::<E, _>(s, origin_of(d))?;
     // WebIDL `unsigned long`: NaN is 0, the rest wraps modulo 2^32.
     let i = if n.is_finite() { n.trunc().rem_euclid(4294967296.0) as usize } else { 0 };
     let store = d.nav.s.borrow().store.clone();
@@ -499,7 +652,7 @@ pub(crate) fn key<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>)
     }
 }
 
-pub(crate) fn length<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn length<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let (session, origin) = target(d, s, this)?;
     let n = d.nav.s.borrow().store.len(session, &origin);
     Ok(s.number(n as f64))

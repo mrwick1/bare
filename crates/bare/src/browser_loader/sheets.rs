@@ -7,7 +7,7 @@
 //!   pass (`feed_if_ran`). So a link that a script inserted, or whose `href`/`media`/`rel` it changed, or a `<base>` it changed,
 //!   is loaded before the next script or timer. The engine does no network call in a script.
 //!
-//! A read before the pass: pending sheets (as Chrome shows, `docs/resources.md#pending-style-sheets`)
+//! A read before the pass: pending sheets (as Chrome shows, `docs/internal/resources.md#pending-style-sheets`)
 //! - The first pass that ends `Ready` has every sheet of the parsed document. The driver then calls `Browser::set_pending_sheets(true)`.
 //!   Chrome blocks a script on a parser-inserted sheet, and a pre-parsed document has them all before the first script, so that case needs
 //!   no rule. Before that call a missing sheet still stops the page (`Fatal::Unsupported`).
@@ -42,6 +42,7 @@
 //! Not done: `crossorigin`, `integrity`, `Link:` headers, `@import supports()`, a changed server text is not
 //! fetched again in the same document (the cache is by URL), a sheet that a script reads before the first pass ends `Ready` (it stops the page).
 
+use crate::eng::Eng;
 use super::{EvTarget, Fatal, Flow, Run, Stop, WS, fatal_of, label};
 use crate::browser_computed::{SheetPart, StyleAvailability, join_layer};
 use crate::resources::{self, Expect, LoadError};
@@ -134,7 +135,7 @@ fn why(e: &LoadError) -> String {
     }
 }
 
-impl Run<'_> {
+impl<E: Eng> Run<'_, E> {
     /// A pass if a task ran since the last one.
     pub(super) fn feed_if_ran(&mut self) -> Flow {
         if self.res.tasks != self.dom.scripts.sheets.borrow().fed_tasks && !self.still() {
@@ -161,7 +162,7 @@ impl Run<'_> {
     pub(super) fn feed_styles(&mut self) -> Flow {
         self.budget()?;
         let doc_url = self.b.document_url();
-        let page = doc_url.as_deref().and_then(|u| Url::parse(u.split('#').next().unwrap_or("")).ok());
+        let page = doc_url.as_deref().and_then(|u| crate::browser_doc_url::doc_url(u).ok());
         let Some(page) = page else { return Ok(()) };
         let base = resources::document_base(&self.dom.doc.borrow(), &page).unwrap_or(page);
         // Live: each pass asks again for the downloads that it waits for, so a link that is gone is not waited for.

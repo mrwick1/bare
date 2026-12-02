@@ -59,13 +59,15 @@
 //! is a chain of one-shots and blocks while it is within the window. A timer beyond the window never blocks, as before.
 //! Results and diagnostics name `scheme://host:port/path` only: no query, fragment, header, body or source.
 
+use crate::browser_any::AnyBrowser;
+use crate::eng::Eng;
+use crate::eng_new::New;
 use crate::browser::{Browser, BrowserLimits};
 use crate::browser_fetch::{FetchLimits, metadata_site, potentially_trustworthy};
-use crate::browser_loader::{Input, PageConfig, PageLimits, PageResult, SLICE, Scan, Stop, deadline_after, label};
+use crate::browser_loader::{Input, PageConfig, PageLimits, PageResult, SLICE, Scan, Stop, deadline_after};
 use crate::browser_navigation::{Body, NavLimits, NavigationKind, WebStorage};
 use bare_html::{encoding, tree};
-use bare_js::eval::{EvalLimits, Exec};
-use bare_js::heap::HeapLimits;
+use crate::js_limits::{EvalLimits, HeapLimits};
 use crate::downloads::{self, DownloadRequest, Grab};
 use bare_net::http::{self as bnet, Client, Cookies, Ctx, Request, Response, Streamed};
 use bare_net::parallel::Task;
@@ -113,6 +115,8 @@ pub struct SessionConfig {
     pub heap: HeapLimits,
     /// Override the browser's default media-query viewport, in CSS pixels.
     pub viewport: Option<(f32, f32)>,
+    /// What the session pretends to be, for each document that it loads (`emulation.rs`). `None`: the real browser.
+    pub emulation: Option<Arc<crate::emulation::Emulation>>,
     /// Timers use the virtual clock (a test finishes at once).
     pub virtual_clock: bool,
     /// The storage to start from (a session that goes on). `None`: an empty one.
@@ -121,19 +125,10 @@ pub struct SessionConfig {
     /// reply (`fetch`, XHR and dynamic scripts start on workers and settle in a later turn when they are in), stops after a slice of
     /// work once the page has loaded, and a navigation that the page asks for downloads the next document on a worker while the old
     /// one stays. `run` and `navigate` also return at once: the document downloads on a worker, and the turns of `resume` load it.
-    /// See `docs/decisions.md` ("Input that does not wait").
+    /// See `docs/internal/decisions.md` ("Input that does not wait").
     pub live: bool,
     /// Where downloads go (see `downloads.rs`). `None`: a response that the page cannot show is a failed load.
     pub downloads: Option<downloads::Downloads>,
-}
-
-/// The engine mode of `BARE_JS_EXEC`: `tree`, `auto` or `byte` for `bare-js`; other values give the default. `new` (`bare-js2`) is an
-/// error until the new engine runs scripts.
-fn exec_from(v: &str) -> Result<Exec, &'static str> {
-    if v == "new" {
-        return Err(bare_js2::NOT_READY);
-    }
-    Ok(Exec::from_name(v).unwrap_or_default())
 }
 
 impl SessionConfig {
@@ -145,15 +140,10 @@ impl SessionConfig {
             fetch: FetchLimits::default(),
             limits: SessionLimits::default(),
             browser: BrowserLimits::default(),
-            eval: EvalLimits {
-                exec: exec_from(&std::env::var("BARE_JS_EXEC").unwrap_or_default()).unwrap_or_else(|e| {
-                    eprintln!("BARE_JS_EXEC=new: {e}");
-                    std::process::exit(2)
-                }),
-                ..EvalLimits::session()
-            },
+            eval: EvalLimits::session(),
             heap: HeapLimits::default(),
             viewport: None,
+            emulation: None,
             virtual_clock: bare_net::vclock::on(),
             storage: None,
             live: false,
@@ -226,7 +216,7 @@ pub struct Session {
     cfg: SessionConfig,
     store: WebStorage,
     /// The last document. Dropped before the next one is requested.
-    browser: Option<Browser>,
+    browser: Option<AnyBrowser>,
     /// What the session has used so far, shared by `run` and every `resume`.
     used: Used,
     /// The first client that `cfg.client` made. Each document and each `resume` gets a fork: they share the connections, as the
@@ -236,13 +226,67 @@ pub struct Session {
     loading: Option<(Next, Loading)>,
     /// The HTTP status of the last document that a live session loaded (0: none yet).
     status: u16,
+    isolation_requested: Option<EmbedderPolicy>,
+    pub(crate) popup_opener: Option<crate::agent::PopupOpener>,
     /// Live: the next document after its download, while turns parse it. The old document stays until the parse is done.
     parsing: Option<Box<Parsing>>,
 }
 
+/// The embedder policy requested by a top-level response with a matching opener policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedderPolicy {
+    RequireCorp,
+    Credentialless,
+}
+
+pub(crate) struct DocumentResponse {
+    pub(crate) url: String,
+    pub(crate) html: String,
+    status: u16,
+    isolation_requested: Option<EmbedderPolicy>,
+    popup_allowed: bool,
+}
+
+/// The pilot excludes documents with an opener policy or a CSP sandbox.
+fn allows_popup(response: &Response) -> bool {
+    !response.headers.iter().any(|(name, value)| {
+        name == "cross-origin-opener-policy"
+            || (name == "content-security-policy" && value.split([';', ',']).any(|directive| {
+                directive.split_ascii_whitespace().next().is_some_and(|name| name.eq_ignore_ascii_case("sandbox"))
+            }))
+    })
+}
+
+fn requests_isolation(response: &Response, url: &Url, frame: bool) -> Option<EmbedderPolicy> {
+    if frame || !potentially_trustworthy(url) {
+        return None;
+    }
+    let single = |name: &str| {
+        let mut values = response.headers.iter().filter(|(key, _)| key == name);
+        let (_, value) = values.next()?;
+        values.next().is_none().then(|| value.trim_ascii())
+    };
+    if response.headers.iter().any(|(k, v)| k == "permissions-policy"
+        && v.split(',').any(|part| part.trim().starts_with("cross-origin-isolated")
+            && part.trim() != "cross-origin-isolated=(self)"))
+    {
+        return None;
+    }
+    // Accept the bare policy tokens. Report-only, duplicate and composite fields
+    // do not qualify for the initial top-level isolation path.
+    if single("cross-origin-opener-policy") != Some("same-origin") {
+        return None;
+    }
+    match single("cross-origin-embedder-policy") {
+        Some("require-corp") => Some(EmbedderPolicy::RequireCorp),
+        Some("credentialless") => Some(EmbedderPolicy::Credentialless),
+        _ => None,
+    }
+}
+
 /// What a live load gives the page thread: one result, or a feed of text for a document that is still on its way.
 enum Loading {
-    Task(Task<Result<(String, String, u16), String>>),
+    Task(Task<Result<DocumentResponse, String>>),
     Feed(Arc<Feed>),
 }
 
@@ -260,9 +304,9 @@ impl Loading {
 enum Msg {
     /// The load ended with this result, with no feed of text: a redirect chain that failed, a text that is not HTML, a download, a body that
     /// has a coding that we cannot undo. The same value that `load_document` gives.
-    Whole(Result<(String, String, u16), String>),
-    /// The reply is HTML and its body follows: the final URL (with the fragment) and the status.
-    Head(String, u16),
+    Whole(Result<DocumentResponse, String>),
+    /// The reply is HTML and its decoded body follows.
+    Head(DocumentResponse),
     /// The next piece of the decoded text.
     Text(String),
     /// The body ended well.
@@ -287,7 +331,7 @@ impl Feed {
     }
 
     /// The worker is done: say how the load ended.
-    fn finish(&self, res: Result<(String, String, u16), String>) {
+    fn finish(&self, res: Result<DocumentResponse, String>) {
         self.push(match (self.streamed.load(Ordering::Relaxed), res) {
             (false, res) => Msg::Whole(res),
             (true, Ok(_)) => Msg::End,
@@ -326,6 +370,8 @@ struct Parsing {
     next: Next,
     url: String,
     html: String,
+    isolation_requested: Option<EmbedderPolicy>,
+    popup_allowed: bool,
     /// Bytes of `html` given to the parser.
     at: usize,
     parser: tree::Parser,
@@ -384,12 +430,21 @@ impl Parsing {
 #[derive(Default)]
 struct Used {
     documents: usize,
+    /// What asked for each document of the run, in order (`Session::loads`).
+    loads: Vec<&'static str>,
     tasks: usize,
     rounds: usize,
     /// Time spent inside `run` and `resume`. Time between calls is not charged.
     time: Duration,
     /// Why the session cannot go on. Set by every stop but `Settled` and `NoTarget`.
     ended: Option<SessionStop>,
+}
+
+/// The document of a frame whose `src` is a `blob:` URL of its parent: the bytes and type of the Blob, as a 200 reply at `url`.
+pub(crate) fn blob_document(url: &str, body: &[u8], ty: &str) -> Result<DocumentResponse, String> {
+    let ct = Some(ty).filter(|t| !t.is_empty());
+    let html = if is_html(ct) { encoding::decode(body, ct) } else { non_html_document(ct, url, body)? };
+    Ok(DocumentResponse { url: url.to_string(), html, status: 200, isolation_requested: None, popup_allowed: false })
 }
 
 fn is_html(content_type: Option<&str>) -> bool {
@@ -458,14 +513,14 @@ fn fetch_hop(client: &mut Client, req: &Request, max: usize, g: Option<&Grab>, o
     if g.is_some() {
         big.allow_big();
     }
-    let Streamed { response, mut body } = big.send_stream_once(req).map_err(|e| cause(&*e))?;
+    let Streamed { response, mut body, .. } = big.send_stream_once(req).map_err(|e| cause(&*e))?;
     let mut r = Arc::try_unwrap(response).map_err(|_| "network error".to_string())?;
     let (ct, cd) = (r.header("content-type"), r.header("content-disposition"));
     if let Some(g) = g.filter(|g| (200..300).contains(&r.status) && (g.force || downloads::is_download(ct, cd))) {
         let url = req.url.to_string();
         let name = downloads::file_name(cd, g.name.as_deref(), &url);
         let mime = downloads::mime_of(ct);
-        let id = g.id.unwrap_or_else(|| g.dl.start(&url));
+        let id = g.id.unwrap_or_else(|| g.dl.start_at(&url, g.initiated));
         let from = match req.cookies.ctx {
             Ctx::Navigation(f) => f.map(str::to_string),
             Ctx::Embedded => None,
@@ -532,14 +587,30 @@ pub(crate) fn redirect_allowed(from: &Url, to: &Url) -> bool {
 /// `keep_errors`: a status outside 200 to 299 still gives the document (a live page shows it), with that status as the last value.
 // Each argument is a separate input of one load; a bundle struct would add a copy.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, body: Option<&Body>, lim: &SessionLimits, deadline: Instant, grab: Option<&Grab>, keep_errors: bool, feed: Option<&Arc<Feed>>, frame: bool) -> Result<(String, String, u16), String> {
+pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, body: Option<&Body>, lim: &SessionLimits, deadline: Instant, grab: Option<&Grab>, keep_errors: bool, feed: Option<&Arc<Feed>>, frame: bool) -> Result<DocumentResponse, String> {
     let max_url = NavLimits::default().max_url_bytes;
     if url.len() > max_url { return Err("the document URL is too big".into()); }
+    // `about:blank` is an empty document of its own: no request, no cookie, no redirect.
+    if crate::browser_doc_url::is_blank(url) {
+        return Ok(DocumentResponse { url: url.to_string(), html: String::new(), status: 200, isolation_requested: None, popup_allowed: false });
+    }
+    // A `data:` document is its URL: no request, no cookie, no redirect.
+    if crate::browser_doc_url::is_data(url) {
+        return crate::browser_doc_url::data_document(url);
+    }
+    // A `file:` document is read from the file root, never by the client. Only the address bar and a `file:` page start one: a frame or a page of
+    // another scheme never does (the table of section 7 also refuses them before this call).
+    if crate::browser_doc_file::is_file(url) {
+        if frame || from.is_some_and(|f| !crate::browser_doc_file::is_file(f)) {
+            return Err("a file: page can be opened only from the address bar or from another file: page".into());
+        }
+        return crate::browser_doc_file::document(url, lim.max_document_bytes);
+    }
     let (bare, fragment) = match url.split_once('#') {
         Some((b, f)) => (b, Some(f.to_string())),
         None => (url, None),
     };
-    let mut cur = Url::parse(bare).map_err(|_| "the URL is not an http(s) URL".to_string())?;
+    let mut cur = Url::parse(bare).map_err(|_| crate::browser_doc_url::NOT_SUPPORTED.to_string())?;
     // A new document starts a new page: its request counts its wait from here, not from the start of an earlier page (#388).
     bare_net::trace::page_start();
     let mut fragment = fragment;
@@ -594,9 +665,11 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
                     let feed = feed.expect("fetch_hop opens a reply only for a feed");
                     // From here the result goes through the feed: the head now, the text as it comes, the end (or the failure) when `load_document`
                     // returns. The page thread parses while the body is on its way.
-                    feed.push(Msg::Head(final_url.clone(), r.status));
+                    let isolation_requested = requests_isolation(&r, &cur, frame);
+                    let popup_allowed = allows_popup(&r);
+                    feed.push(Msg::Head(DocumentResponse { url: final_url.clone(), html: String::new(), status: r.status, isolation_requested, popup_allowed }));
                     stream_body(body, r.header("content-type"), lim.max_document_bytes, feed)?;
-                    return Ok((final_url, String::new(), r.status));
+                    return Ok(DocumentResponse { url: final_url, html: String::new(), status: r.status, isolation_requested, popup_allowed });
                 }
             },
         };
@@ -628,6 +701,11 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
         if !(200..300).contains(&resp.status) && !keep_errors {
             return Err(format!("status {}", resp.status));
         }
+        if frame && client.has_embedder_policy()
+            && resp.single_header("cross-origin-embedder-policy") != Some("require-corp")
+        {
+            return Err("the embedded document lacks a compatible cross-origin embedder policy".into());
+        }
         let ct = resp.header("content-type");
         let html = is_html(ct);
         if resp.encoded() {
@@ -642,7 +720,7 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
             final_url.push('#');
             final_url.push_str(&f);
         }
-        return Ok((final_url, text, resp.status));
+        return Ok(DocumentResponse { url: final_url, html: text, status: resp.status, isolation_requested: requests_isolation(&resp, &cur, frame), popup_allowed: allows_popup(&resp) });
     }
     Err("too many redirects".into())
 }
@@ -650,22 +728,47 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
 impl Session {
     pub fn new(mut cfg: SessionConfig) -> Session {
         let store = cfg.storage.take().unwrap_or_default();
-        Session { cfg, store, browser: None, used: Used::default(), hist: Vec::new(), at: 0, client: None, loading: None, parsing: None, status: 0 }
+        Session { cfg, store, browser: None, used: Used::default(), hist: Vec::new(), at: 0, client: None, loading: None, parsing: None, status: 0, isolation_requested: None, popup_opener: None }
+    }
+
+    /// Change what the session pretends to be, now and for the documents that it loads later (`None`: nothing). The live document
+    /// gets `Browser::set_emulation`. Gives the number of `change` events that fired.
+    pub fn set_emulation(&mut self, e: Option<crate::emulation::Emulation>) -> Result<usize, String> {
+        self.cfg.emulation = e.map(Arc::new);
+        let emu = self.cfg.emulation.as_deref();
+        if let Some(c) = &mut self.client {
+            c.set_identity(crate::browser_web::wire_identity(emu));
+        }
+        match &mut self.browser {
+            Some(b) => b.set_emulation(emu).map_err(|e| format!("{e:?}")),
+            None => Ok(0),
+        }
     }
 
     /// A client that shares the connections of the session.
     pub(crate) fn fork(&mut self) -> Client {
-        let (make, store) = (&mut self.cfg.client, &self.store);
+        let (make, store, emu) = (&mut self.cfg.client, &self.store, self.cfg.emulation.as_deref());
         // The client uses the jar of the storage, so `document.cookie` and the network see the same cookies, and a new session of the same
         // storage keeps them (`Page::open_with`). A session with a new storage starts with no cookie.
         let mut c = self.client.get_or_insert_with(|| {
             let mut c = make();
-            c.set_identity(crate::browser_web::wire_identity());
+            c.set_identity(crate::browser_web::wire_identity(emu));
             c.use_jar(store.jar());
             c
         }).fork();
-        c.set_site(self.browser.as_ref().and_then(|b| b.document_url()).and_then(|u| Url::parse(u.split('#').next().unwrap_or("")).ok()).map(|u| bare_net::cookie::site_of(&u)));
+        c.set_site(self.browser.as_ref().and_then(|b| b.document_url()).and_then(|u| crate::browser_doc_url::doc_url(&u).ok()).map(|u| bare_net::cookie::site_of(&u)));
         c
+    }
+
+    pub(crate) fn resource_client(&mut self) -> Client {
+        let mut client = self.fork();
+        if self.isolation_requested == Some(EmbedderPolicy::RequireCorp)
+            && let Some(url) = self.browser.as_ref().and_then(|b| b.document_url())
+                .and_then(|url| Url::parse(url.split('#').next().unwrap_or("")).ok())
+        {
+            client.require_corp(url);
+        }
+        client
     }
 
     /// The storage of the session: it lives through every document.
@@ -678,8 +781,13 @@ impl Session {
         self.used.documents
     }
 
+    /// What asked for each document of the run, in order: `["address bar or first load", "reload (location.reload, or a reload by the user)"]`.
+    pub fn loads(&self) -> &[&'static str] {
+        &self.used.loads
+    }
+
     /// The last document, while its `Browser` is alive (after `run`).
-    pub fn browser(&mut self) -> Option<&mut Browser> {
+    pub fn browser(&mut self) -> Option<&mut AnyBrowser> {
         self.browser.as_mut()
     }
 
@@ -704,10 +812,16 @@ impl Session {
     fn start(&mut self, next: Next) -> SessionResult {
         let (url, body, from, lim) = (next.url.clone(), next.body.clone(), next.from.clone(), self.cfg.limits.clone());
         let deadline = deadline_after(lim.max_time.saturating_sub(self.used.time));
-        let grab = self.cfg.downloads.clone().map(|dl| Grab { dl, force: false, name: None, id: None, only: false });
+        let grab = self.cfg.downloads.clone().map(|dl| Grab { initiated: Instant::now(), dl, force: false, name: None, id: None, only: false });
         // A live session on the real clock takes the body of an HTML document in pieces (`Feed`). On the benchmark clock a document is one task with a
         // due time, so a run does the same work each time (see `vclock.rs`): there the text is never cut by the race of two threads.
         let feed = (self.cfg.live && !bare_net::vclock::on()).then(|| Arc::new(Feed::default()));
+        // A service worker answers: its document is ready at once.
+        if let Some(res) = self.sw_document(&url, body.as_ref()) {
+            let task = self.fork().spawn(move |_| res);
+            self.loading = Some((next, Loading::Task(task)));
+            return SessionResult { stop: SessionStop::Page(Stop::Settled), pages: Vec::new(), urls: Vec::new(), tasks: 0, rounds: 0 };
+        }
         let worker = feed.clone();
         let task = self.fork().spawn(move |c| {
             let mut lost = worker.as_deref().map(|f| Lost(f, false));
@@ -746,6 +860,7 @@ impl Session {
     /// new document is a new realm; the session budgets stay spent. Same stack rule as `run`. Live: the old document ends, the next
     /// one downloads on a worker and the call returns at once (`start`); until it is in, the session has no document.
     pub fn navigate(&mut self, url: Option<&str>) -> SessionResult {
+        self.popup_opener = None;
         let current = self.browser.as_ref().and_then(|b| b.document_url());
         if let (Some(h), Some(u)) = (self.hist.get_mut(self.at), &current) {
             h.url = u.clone();
@@ -764,6 +879,7 @@ impl Session {
         if self.cfg.live {
             // The old document ends now, so a heap is never held twice.
             self.browser = None;
+            self.isolation_requested = None;
             return self.start(next);
         }
         self.drive(Some(next), &[])
@@ -782,7 +898,7 @@ impl Session {
             if only {
                 let (lim, from) = (self.cfg.limits.clone(), initiator(&from));
                 let deadline = deadline_after(lim.max_time.saturating_sub(self.used.time));
-                let grab = Grab { dl: dl.clone(), force: false, name: None, id: None, only: true };
+                let grab = Grab { initiated: Instant::now(), dl: dl.clone(), force: false, name: None, id: None, only: true };
                 self.fork().spawn(move |c| {
                     let _ = load_document(c, &url, from.as_deref(), None, &lim, deadline, Some(&grab), false, None, false);
                 });
@@ -796,7 +912,7 @@ impl Session {
             }
             let (lim, from) = (self.cfg.limits.clone(), initiator(&from));
             let deadline = deadline_after(lim.max_time.saturating_sub(self.used.time));
-            let grab = Grab { dl: dl.clone(), force: true, name, id: Some(id), only: false };
+            let grab = Grab { initiated: Instant::now(), dl: dl.clone(), force: true, name, id: Some(id), only: false };
             self.fork().spawn(move |c| {
                 if let Err(why) = load_document(c, &url, from.as_deref(), None, &lim, deadline, Some(&grab), false, None, false) && why != SAVED {
                     grab.dl.fail(id, why);
@@ -808,6 +924,7 @@ impl Session {
     /// End the document now, and forget the next one that is on its way. Its realm is dropped; the history and the storage stay.
     pub fn end_document(&mut self) {
         self.browser = None;
+        self.isolation_requested = None;
         self.loading = None;
         self.parsing = None;
     }
@@ -825,9 +942,69 @@ impl Session {
         self.status
     }
 
+    /// Whether the committed top-level document requested cross-origin isolation.
+    /// This records response policy. The browser's resource enforcement determines capability.
+    pub fn isolation_requested(&self) -> Option<EmbedderPolicy> {
+        self.isolation_requested
+    }
+
     /// Why the session cannot go on (`run` and `resume` give this stop and run nothing), or `None`.
     pub fn ended(&self) -> Option<&SessionStop> {
         self.used.ended.as_ref()
+    }
+
+    /// A navigation to `url` that a service worker with a `fetch` listener controls: the worker answers it. `None`: the navigation goes
+    /// to the network. One length check when the session has no registration.
+    fn sw_document(&mut self, url: &str, body: Option<&Body>) -> Option<Result<DocumentResponse, String>> {
+        let ver = {
+            let hub = self.store.sw_hub();
+            let h = hub.borrow();
+            if !h.has_regs() {
+                return None;
+            }
+            h.nav_ver(url.split('#').next().unwrap_or(""))?
+        };
+        self.sw_navigate(ver, url, body)
+    }
+
+    /// The worker runs in a blank page of the target URL (the new document does not exist yet). That page ends after the reply.
+    #[cold]
+    fn sw_navigate(&mut self, ver: u64, url: &str, body: Option<&Body>) -> Option<Result<DocumentResponse, String>> {
+        use crate::sw_hub::{FetchReply, FetchReq};
+        let bare = url.split('#').next().unwrap_or("").to_string();
+        let mut b = Browser::<New>::make(tree::parse(""), self.cfg.browser, self.cfg.eval, self.cfg.heap).ok()?.with_session_wall_clock(self.cfg.virtual_clock);
+        if self.cfg.virtual_clock {
+            b.use_virtual_clock();
+        }
+        b.attach_storage(self.store.clone());
+        b.set_document_url(&bare).ok()?;
+        crate::browser_sw::become_host(&b.dom);
+        b.set_child_env(crate::browser_child::KidEnv { eval: self.cfg.eval, heap: self.cfg.heap, session: self.cfg.limits.clone(), downloads: None });
+        let mut headers = String::from("accept:text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\nupgrade-insecure-requests:1");
+        if let Some(b) = body {
+            headers.push_str("\ncontent-type:");
+            headers.push_str(&b.content_type);
+        }
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let req = FetchReq { id: 0, url: bare.clone(), method: method.into(), headers, body: body.map(|b| b.bytes.clone()), mode: "navigate".into(), credentials: "include".into(), redirect: "manual".into() };
+        let hub = self.store.sw_hub();
+        let fid = hub.borrow_mut().fetch(ver, 0, req);
+        let (client, fetch) = (self.fork(), (self.fork(), self.cfg.fetch));
+        let r = b.run_page(PageConfig { url: bare.clone(), client, limits: self.cfg.page.clone(), fetch: Some(fetch) });
+        self.used.tasks += r.tasks;
+        self.used.rounds += r.rounds;
+        let reply = hub.borrow_mut().take_nav(fid);
+        drop(b);
+        match reply {
+            FetchReply::Fallback => None,
+            FetchReply::Error => Some(Err("network error".into())),
+            FetchReply::Resp { status, headers, body, url: got, .. } => {
+                let ct = headers.split('\n').filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.to_string());
+                let at = if got.is_empty() { url.to_string() } else { got };
+                let html = if is_html(ct.as_deref()) { Ok(encoding::decode(&body, ct.as_deref())) } else { non_html_document(ct.as_deref(), &at, &body) };
+                Some(html.map(|html| DocumentResponse { url: at, html, status, isolation_requested: None, popup_allowed: false }))
+            }
+        }
     }
 
     fn drive(&mut self, next: Option<Next>, steps: &[Input]) -> SessionResult {
@@ -840,6 +1017,52 @@ impl Session {
             self.used.ended = Some(out.stop.clone());
         }
         out
+    }
+
+    /// Start a document on the browser `b` of the engine that the session runs: set it up and run the page to its first stop.
+    #[allow(clippy::too_many_arguments)]
+    fn load<E: Eng>(&mut self, mut b: Browser<E>, wrap: fn(Browser<E>) -> AnyBrowser, url: String, scroll: (f32, f32), base: &mut Client, page: &PageLimits, lim: &SessionLimits, scan: &mut Option<Scan>) -> Result<(AnyBrowser, PageResult), SessionStop> {
+        bare_net::trace::mark(|| "realm made (parse + new)".into(), 0);
+        if let Some((w, h)) = self.cfg.viewport
+            && b.set_viewport(w, h).is_err() {
+            return Err(SessionStop::LoadFailed("the viewport is invalid".into()));
+        }
+        // Also `None`: this thread may have served an emulated session before.
+        if b.set_emulation(self.cfg.emulation.as_deref()).is_err() {
+            return Err(SessionStop::LoadFailed("the emulation could not be set".into()));
+        }
+        if self.cfg.virtual_clock {
+            b.use_virtual_clock();
+        }
+        b.attach_storage(self.store.clone());
+        if b.set_document_url(&url).is_err() {
+            return Err(SessionStop::LoadFailed("the document URL could not be configured".into()));
+        }
+        b.cross_document_history(true);
+        // A registration with an active worker that matches the URL controls the new document.
+        crate::browser_sw::navigated(&b.dom);
+        if self.cfg.downloads.is_some() {
+            b.enable_downloads();
+        }
+        b.start_refresh();
+        b.set_child_env(crate::browser_child::KidEnv { eval: self.cfg.eval, heap: self.cfg.heap, session: lim.clone(), downloads: self.cfg.downloads.clone() });
+        if scroll != (0.0, 0.0) {
+            b.set_scroll(bare_paint::Scroll { x: scroll.0, y: scroll.1, ..Default::default() });
+        }
+        self.used.documents += 1;
+        // The document, its scripts and its `fetch` calls share the connections and the TLS roots of one client.
+        let client = base.fork();
+        let fetch = (base.fork(), self.cfg.fetch);
+        if self.cfg.live {
+            b.dom.fetch.live.set(true);
+            b.dom.scripts.split.set(true);
+            if let Some(s) = scan.take() {
+                b.adopt_scan(s);
+            }
+        }
+        // Live: the document runs its scripts across turns and takes input between them.
+        let r = b.run_page(PageConfig { url, client, limits: page.clone(), fetch: Some(fetch) });
+        Ok((wrap(b), r))
     }
 
     fn drive_loop(&mut self, mut next: Option<Next>, mut steps: &[Input], out: &mut SessionResult) -> SessionStop {
@@ -858,25 +1081,29 @@ impl Session {
                 Loading::Task(task) => (task.wait().unwrap_or_else(|| Err("network error".into())), None),
                 Loading::Feed(feed) => match feed.pop() {
                     Some(Msg::Whole(res)) => (res, None),
-                    Some(Msg::Head(url, status)) => (Ok((url, String::new(), status)), Some(feed)),
+                    Some(Msg::Head(response)) => (Ok(response), Some(feed)),
                     Some(Msg::Err(why)) => (Err(why), None),
                     _ => (Err("network error".into()), None),
                 },
             };
             match got {
-                Ok((url, html, status)) => {
+                Ok(DocumentResponse { url, html, status, isolation_requested, popup_allowed }) => {
                     self.status = status;
-                    let scan = Url::parse(url.split('#').next().unwrap_or("")).map(|page| {
+                    let scan = crate::browser_doc_url::doc_url(&url).map(|page| {
                         let mut c = self.fork();
                         c.set_site(Some(bare_net::cookie::site_of(&page)));
+                        if isolation_requested == Some(EmbedderPolicy::RequireCorp) {
+                            c.require_corp(Url::parse(url.split('#').next().unwrap_or("")).expect("parsed document URL"));
+                        }
                         Scan::new(c, page, self.cfg.page.resources.clone(), deadline)
                     });
                     let Ok(scan) = scan else { return SessionStop::LoadFailed("the URL is not an http(s) URL".into()) };
                     let ended = feed.is_none();
-                    self.parsing = Some(Box::new(Parsing { next: n, url, html, at: 0, parser: tree::Parser::new(), scan, feed, ended }));
+                    self.parsing = Some(Box::new(Parsing { next: n, url, html, isolation_requested, popup_allowed, at: 0, parser: tree::Parser::new(), scan, feed, ended }));
                 }
                 // A download: the file is saved, and the document on screen stays.
                 Err(why) if why == SAVED => {
+                    self.popup_opener = None;
                     // The page asked for this load: take its request, or the page stops on it again.
                     if let Some(b) = self.browser.as_mut() {
                         b.take_navigation_request();
@@ -895,7 +1122,7 @@ impl Session {
                 Ok(true) => {
                     let p = *self.parsing.take().expect("checked");
                     bare_net::trace::mark(|| "document parsed in slices".into(), 0);
-                    fetched = Some(Ok((p.url, p.parser.finish())));
+                    fetched = Some(Ok((p.url, p.parser.finish(), p.isolation_requested, p.popup_allowed)));
                     scan = Some(p.scan);
                     next = Some(p.next);
                 }
@@ -927,23 +1154,37 @@ impl Session {
             let (b, r) = match next.take() {
                 None => {
                     // The settled document goes on: same realm, no load.
+                    let client = self.resource_client();
                     let mut b = self.browser.take().expect("resume checked the browser");
-                    let r = b.resume_page(self.fork(), page, steps);
+                    let r = b.resume_page(client, page, steps);
                     (b, r)
                 }
                 Some(Next { from, url, body, how }) => {
                     // The old document ends here: its realm, timers and callbacks are gone before the next load starts.
                     self.browser = None;
+                    self.isolation_requested = None;
                     let mut base = self.fork();
                     let doc = match fetched.take() {
                         Some(d) => d,
-                        None => load_document(&mut base, &url, from.as_deref(), body.as_ref(), &lim, deadline, None, false, None, false).map(|(url, html, _)| (url, tree::parse(&html))),
+                        None => match self.sw_document(&url, body.as_ref()) {
+                            Some(r) => r,
+                            None => load_document(&mut base, &url, from.as_deref(), body.as_ref(), &lim, deadline, None, false, None, false),
+                        }
+                        .map(|doc| (doc.url, tree::parse(&doc.html), doc.isolation_requested, doc.popup_allowed)),
                     };
-                    let (url, dom) = match doc {
+                    let (url, dom, isolation_requested, popup_allowed) = match doc {
                         Ok(d) => d,
                         Err(why) => return SessionStop::LoadFailed(why),
                     };
                     bare_net::trace::mark(|| "document loaded".into(), 0);
+                    self.used.loads.push(match (how, from.is_some(), body.is_some()) {
+                        (How::Push, false, _) => "address bar or first load",
+                        (How::Push, true, false) => "page navigation (location, link, meta refresh)",
+                        (How::Push, true, true) => "page form post",
+                        (How::Replace, ..) => "page replace (location.replace)",
+                        (How::Reload, ..) => "reload (location.reload, or a reload by the user)",
+                        (How::Move(_), ..) => "history traversal",
+                    });
                     let scroll = match how {
                         How::Push => {
                             self.hist.truncate(if self.hist.is_empty() { 0 } else { self.at + 1 });
@@ -962,47 +1203,33 @@ impl Session {
                             self.hist[i].scroll
                         }
                     };
-                    let Ok(mut b) = Browser::new(dom, self.cfg.browser, self.cfg.eval, self.cfg.heap) else {
-                        return SessionStop::LoadFailed("the realm could not be made".into());
-                    };
-                    bare_net::trace::mark(|| "realm made (parse + new)".into(), 0);
-                    if let Some((w, h)) = self.cfg.viewport
-                        && b.set_viewport(w, h).is_err() {
-                        return SessionStop::LoadFailed("the viewport is invalid".into());
-                    }
-                    if self.cfg.virtual_clock {
-                        b.use_virtual_clock();
-                    }
-                    b.attach_storage(self.store.clone());
-                    if b.set_document_url(&url).is_err() {
-                        return SessionStop::LoadFailed("the document URL could not be configured".into());
-                    }
-                    b.cross_document_history(true);
-                    if self.cfg.downloads.is_some() {
-                        b.enable_downloads();
-                    }
-                    b.start_refresh();
-                    b.set_child_env(crate::browser_child::KidEnv { eval: self.cfg.eval, heap: self.cfg.heap, session: lim.clone(), downloads: self.cfg.downloads.clone() });
-                    if scroll != (0.0, 0.0) {
-                        b.set_scroll(bare_paint::Scroll { x: scroll.0, y: scroll.1, ..Default::default() });
-                    }
-                    self.used.documents += 1;
-                    // The document, its scripts and its `fetch` calls share the connections and the TLS roots of one client.
-                    let client = base.fork();
-                    let fetch = (base.fork(), self.cfg.fetch);
-                    if self.cfg.live {
-                        b.dom.fetch.live.set(true);
-                        b.dom.scripts.split.set(true);
-                        if let Some(s) = scan.take() {
-                            b.adopt_scan(s);
+                    let (bl, ev, hp) = (self.cfg.browser, self.cfg.eval, self.cfg.heap);
+                    let started = match Browser::<New>::make(dom, bl, ev, hp) {
+                        Ok(mut b) => {
+                            b.dom.popup.allowed.set(popup_allowed);
+                            if let Some(opener) = self.popup_opener.take() {
+                                b.dom.popup.attach(opener, &url);
+                            }
+                            if isolation_requested == Some(EmbedderPolicy::RequireCorp) {
+                                let Ok(origin) = Url::parse(url.split('#').next().unwrap_or("")) else {
+                                    return SessionStop::LoadFailed("the isolated document URL is invalid".into());
+                                };
+                                base.require_corp(origin);
+                                if b.attach_isolated_agent(Default::default()).is_err() {
+                                    return SessionStop::LoadFailed("the isolated agent could not be made".into());
+                                }
+                            }
+                            self.load(b.with_session_wall_clock(self.cfg.virtual_clock), AnyBrowser::New, url, scroll, &mut base, &page, &lim, &mut scan)
                         }
+                        Err(_) => Err(SessionStop::LoadFailed("the realm could not be made".into())),
+                    };
+                    match started {
+                        Ok(x) => { self.isolation_requested = isolation_requested; x },
+                        Err(stop) => return stop,
                     }
-                    // Live: the document runs its scripts across turns and takes input between them.
-                    let r = b.run_page(PageConfig { url, client, limits: page.clone(), fetch: Some(fetch) });
-                    (b, r)
                 }
             };
-            let page_url = b.document_url().and_then(|u| Url::parse(u.split('#').next().unwrap_or("")).ok()).map_or_else(|| "?".to_string(), |u| label(&u));
+            let page_url = b.document_url().and_then(|u| crate::browser_doc_url::label_of(&u)).unwrap_or_else(|| "?".to_string());
             self.used.tasks += r.tasks;
             self.used.rounds += r.rounds;
             out.tasks += r.tasks;
@@ -1054,13 +1281,6 @@ impl Session {
 mod tests {
     use super::*;
 
-    #[test]
-    fn bare_js_exec_new_is_an_error_until_the_new_engine_runs() {
-        assert_eq!(exec_from("new"), Err(bare_js2::NOT_READY));
-        assert_eq!(exec_from("byte"), Ok(Exec::Byte));
-        assert_eq!(exec_from(""), Ok(Exec::default()));
-    }
-
     fn saved_pages() -> Vec<String> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         if !root.join("tools/fixtures").is_dir() {
@@ -1084,7 +1304,7 @@ mod tests {
         let scan = Scan::new(Client::new(), Url::parse("http://127.0.0.1:1/").unwrap(), lim, Instant::now());
         let next = Next { from: None, url: String::new(), body: None, how: How::Push };
         let ended = feed.is_none();
-        Parsing { next, url: String::new(), html, at: 0, parser: tree::Parser::new(), scan, feed, ended }
+        Parsing { next, url: String::new(), html, isolation_requested: None, popup_allowed: false, at: 0, parser: tree::Parser::new(), scan, feed, ended }
     }
 
     /// The saved pages of the repository, each repeated until it is several parse steps long, give the tree of `tree::parse` when turns
@@ -1112,7 +1332,7 @@ mod tests {
             let html = page.repeat(2 * CHUNK / page.len() + 2);
             for size in [1, 7, 5000] {
                 let feed = Arc::new(Feed::default());
-                feed.push(Msg::Head(String::new(), 200));
+                feed.push(Msg::Head(DocumentResponse { url: String::new(), html: String::new(), status: 200, isolation_requested: None, popup_allowed: false }));
                 let mut p = parsing(String::new(), Some(feed.clone()));
                 let mut at = 0;
                 let mut guard = 0;
@@ -1136,3 +1356,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "browser_session_isolation_tests.rs"]
+mod isolation_tests;

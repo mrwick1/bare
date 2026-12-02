@@ -2,13 +2,14 @@
 //! loopback server that answers like `tools/ui/chrome_xhr.mjs`. Each result must equal the line headless Chrome gave
 //! (`tools/fixtures/ui/xhr-expected.txt`). The other tests pin the gates, the limits and the GC.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::browser_fetch::*;
 use crate::browser_fetch_tests::{Rec, Reply, Srv, reply, serve};
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 use bare_net::http::Client;
 use std::time::{Duration, Instant};
 
@@ -70,9 +71,9 @@ pub fn browser(port: u16) -> Browser {
 pub fn js(b: &mut Browser, src: &str) -> String {
     match b.run_script(src) {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
         Err(Error::Limit(l)) => format!("limit:{l:?}"),
-        Err(Error::Unsupported(u)) => format!("unsupported:{}", u.what),
+        Err(Error::Unsupported(u)) => format!("unsupported:{}", u),
         Err(e) => format!("other:{e:?}"),
     }
 }
@@ -160,11 +161,11 @@ fn what_is_not_supported_is_refused_before_anything_changes() {
             ("x.open('GET', '/text', true, 'u')", "XMLHttpRequest.open with a user name or a password"),
             ("x.responseType = 'document'", "XMLHttpRequest responseType document"),
         ] {
-            assert_eq!(js(&mut b, src), format!("unsupported:{what}"), "{src}");
+            assert_eq!(js(&mut b, src), format!("throw:NotSupportedError:{what}"), "{src}");
         }
         assert_eq!(js(&mut b, "x.readyState"), "0");
-        assert!(js(&mut b, "x.open('FOO', '/echo'); x.send('a')").starts_with("unsupported:"));
-        assert!(js(&mut b, "x = new XMLHttpRequest(); x.open('POST', '/echo'); x.send(document)").starts_with("unsupported:"));
+        assert!(js(&mut b, "x.open('FOO', '/echo'); x.send('a')").starts_with("throw:NotSupportedError:"));
+        assert!(js(&mut b, "x = new XMLHttpRequest(); x.open('POST', '/echo'); x.send(document)").starts_with("throw:NotSupportedError:"));
         assert_eq!(b.pending_fetches(), 0);
         assert!(srv.recs().is_empty());
     });

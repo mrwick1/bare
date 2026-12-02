@@ -7,7 +7,7 @@
 //! window and the script API clamp it with the numbers found here.
 //!
 //! Chrome gives the same answer from its `LayoutBox::ScrollableOverflowRect`. Differences are listed in
-//! `docs/resources.md`, "Scrolling".
+//! `docs/internal/resources.md`, "Scrolling".
 //!
 //! Rules:
 //! - A `position: fixed` box and everything in it does not scroll with the page and does not make the page longer. A
@@ -172,8 +172,9 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
                 let w = |p| style.px(p).max(0.0);
                 let (l, t, r, b) = (w(Property::BorderLeftWidth), w(Property::BorderTopWidth), w(Property::BorderRightWidth), w(Property::BorderBottomWidth));
                 let pad = Rect { x: f.rect.x + l, y: f.rect.y + t, w: (f.rect.w - l - r).max(0.0), h: (f.rect.h - t - b).max(0.0) };
+                let none = tree.no_bars(f.node);
                 let auto = |k, at| match k {
-                    Keyword::Scroll => true,
+                    Keyword::Scroll => !none,
                     Keyword::Auto => at,
                     _ => false,
                 };

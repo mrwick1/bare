@@ -1,12 +1,27 @@
 //! The browser app as a library, so that its parts can be tested. `main.rs` is the command line on top.
 //!
-//! `browser` joins the DOM (`bare_html::dom::Document`) to the JavaScript evaluator (`bare_js`): `window`,
+//! `browser` joins the DOM (`bare_html::dom::Document`) to the JavaScript engine (`bare_vex`): `window`,
 //! `document`, nodes, events. Read its header for what works and what is gated.
 
+#![allow(type_alias_bounds)]
+
 pub mod browser;
+pub mod emulation;
+pub mod eng;
+pub mod browser_any;
+pub mod eng_new;
+pub mod js_limits;
+pub mod js_num;
 mod browser_dom;
 mod browser_dom_old;
 mod browser_fragment;
+mod browser_idb;
+pub mod profile;
+#[cfg(test)]
+mod profile_tests;
+#[cfg(test)]
+mod profile_permissions_tests;
+mod profile_record;
 mod browser_shadow;
 mod browser_events;
 mod browser_error_event;
@@ -16,6 +31,8 @@ mod browser_rejection_tests;
 mod browser_handlers;
 #[cfg(test)]
 mod browser_handler_tests;
+#[cfg(test)]
+mod browser_listener_per_target_tests;
 mod browser_focus;
 mod browser_form;
 mod browser_details;
@@ -29,17 +46,47 @@ mod browser_uievent;
 mod browser_mouse_legacy;
 pub mod agent;
 pub mod page;
+pub mod shell;
+pub mod shell_keys;
+mod shell_page;
+mod shell_draw;
 mod images;
 pub mod control;
 pub mod force;
+#[cfg(test)]
+mod control_drag_tests;
 #[cfg(test)]
 mod control_tests;
 #[cfg(test)]
 mod page_tests;
 #[cfg(test)]
+mod page_textarea_wrap_tests;
+#[cfg(test)]
+mod page_textarea_scroll_tests;
+#[cfg(test)]
+mod page_pseudo_style_tests;
+#[cfg(test)]
+mod browser_rects_pseudo_tests;
+#[cfg(test)]
+mod browser_rects_fixed_tests;
+#[cfg(test)]
+mod page_live_events_tests;
+#[cfg(test)]
+mod page_live_iframe_tests;
+#[cfg(test)]
+mod shell_pages_tests;
+#[cfg(test)]
+mod shell_keys_tests;
+#[cfg(test)]
+mod shell_modes_tests;
+#[cfg(test)]
 mod paint_trace_tests;
 #[cfg(test)]
 mod browser_ui_tests;
+#[cfg(test)]
+mod browser_ui_word_delete_tests;
+#[cfg(test)]
+mod browser_ui_host_lines_tests;
 mod browser_scroll;
 #[cfg(test)]
 mod browser_scroll_tests;
@@ -67,8 +114,21 @@ mod browser_editing;
 mod browser_xhr;
 mod browser_encoding;
 mod browser_web;
+mod browser_subtle;
+#[cfg(test)]
+mod browser_subtle_tests;
+#[cfg(test)]
+mod browser_subtle_hmac_hash_tests;
+#[cfg(test)]
+mod browser_subtle_ctr_hmac_tests;
+#[cfg(test)]
+mod browser_subtle_hkdf_hmac_tests;
 #[cfg(test)]
 mod browser_web_tests;
+#[cfg(test)]
+mod browser_web_filelist_tests;
+#[cfg(test)]
+mod browser_web_upload_types_tests;
 #[cfg(test)]
 mod browser_attr_tests;
 #[cfg(test)]
@@ -83,6 +143,8 @@ pub mod browser_fetch;
 pub mod browser_console;
 #[cfg(test)]
 mod browser_console_tests;
+#[cfg(test)]
+mod browser_unsupported_throws_tests;
 mod browser_css_ns;
 #[cfg(test)]
 mod browser_css_ns_tests;
@@ -92,21 +154,39 @@ mod browser_streams_tests;
 #[cfg(test)]
 mod browser_streams_shim_tests;
 #[cfg(test)]
+mod browser_datatransfer_tests;
+#[cfg(test)]
+mod browser_clipboard_keys_tests;
+#[cfg(test)]
 mod browser_compression_tests;
 #[cfg(test)]
 mod browser_fetch_tests;
 #[cfg(test)]
 mod browser_xhr_tests;
 #[cfg(test)]
+mod browser_idle_gc_tests;
+#[cfg(test)]
+mod browser_xhr_charset_tests;
+#[cfg(test)]
 mod browser_eventsource_tests;
 #[cfg(test)]
 mod browser_websocket_tests;
+#[cfg(test)]
+mod browser_websocket_net_tests;
+#[cfg(test)]
+mod browser_websocket_deflate_tests;
 #[cfg(test)]
 mod browser_speech_tests;
 #[cfg(test)]
 mod browser_filereader_tests;
 #[cfg(test)]
 mod browser_cors_tests;
+#[cfg(test)]
+mod browser_fetch_origin_tests;
+#[cfg(test)]
+mod browser_referer_tests;
+#[cfg(test)]
+mod browser_fetch_integrity_tests;
 pub mod browser_navigation;
 mod browser_navigation_params;
 mod browser_navigation_state;
@@ -115,9 +195,15 @@ mod browser_refresh;
 mod browser_navigation_storage;
 mod browser_navigation_url;
 #[cfg(test)]
+mod browser_navigation_url_colon_tests;
+#[cfg(test)]
+mod browser_navigation_url_protocol_tests;
+#[cfg(test)]
 mod browser_navigation_tests;
 #[cfg(test)]
 mod browser_clone_tests;
+#[cfg(test)]
+mod browser_clone_names_tests;
 #[cfg(test)]
 mod browser_history_state_cap_tests;
 #[cfg(test)]
@@ -140,11 +226,36 @@ mod browser_shadow_tests;
 mod browser_fragment_tests;
 #[cfg(test)]
 mod browser_tests;
+#[cfg(test)]
+mod browser_new_tests;
+#[cfg(test)]
+mod browser_events_gc_tests;
 pub mod browser_platform;
 mod browser_platform_class;
 mod browser_platform_query;
 mod browser_scheduler;
 mod browser_worker;
+mod browser_sw;
+mod sw_hub;
+mod cache_store;
+mod browser_caches;
+pub use cache_store::{CacheEntry, SavedCache};
+mod browser_notification;
+mod browser_geolocation;
+pub use browser_notification::{NotificationAction, NotificationEvent, NotificationInfo};
+pub use sw_hub::SavedReg;
+mod browser_wasm;
+#[cfg(test)]
+mod browser_wasm_tests;
+#[cfg(test)]
+mod browser_wasm_memory_tests;
+#[cfg(test)]
+mod browser_wasm_clone_tests;
+#[cfg(test)]
+mod browser_web_navigator_tests;
+#[cfg(test)]
+mod resources_fetch_metadata_tests;
+mod browser_broadcast;
 mod browser_perf;
 mod browser_html;
 mod browser_html_members;
@@ -163,26 +274,104 @@ mod browser_date_tests;
 mod browser_web_api_tests;
 #[cfg(test)]
 mod browser_gaps_tests;
+#[cfg(test)]
+mod browser_flex_min_height_tests;
+#[cfg(test)]
+mod browser_scrollbar_none_tests;
+#[cfg(test)]
+mod browser_animation_list_tests;
+#[cfg(test)]
+mod browser_query_item_tests;
+#[cfg(test)]
+mod browser_style_media_tests;
+#[cfg(test)]
+mod browser_owner_document_tests;
+#[cfg(test)]
+mod browser_caches_tests;
+#[cfg(test)]
+mod browser_sw_tests;
+#[cfg(test)]
+mod browser_loader_queue_tests;
+#[cfg(test)]
+mod browser_loader_data_tests;
+#[cfg(test)]
+mod browser_link_sheet_tests;
+#[cfg(test)]
+mod browser_perf_detail_tests;
+#[cfg(test)]
+mod browser_clone_host_tests;
+#[cfg(test)]
+mod browser_idb_tx_tests;
+#[cfg(test)]
+mod browser_idb_binary_key_tests;
+#[cfg(test)]
+mod browser_events_count_tests;
+#[cfg(test)]
+mod browser_idb_tx_order_tests;
+#[cfg(test)]
+mod browser_idb_cursor_tests;
+#[cfg(test)]
+mod browser_idb_store_tests;
+#[cfg(test)]
+mod profile_record_tests;
+#[cfg(test)]
+mod browser_idb_many_requests_tests;
+#[cfg(test)]
+mod browser_idb_reread_tests;
+#[cfg(test)]
+mod browser_idb_log_tests;
+#[cfg(test)]
+mod browser_idb_log_rows_tests;
+#[cfg(test)]
+mod browser_idb_worker_tests;
 pub mod resources;
 mod browser_loader;
+pub mod browser_doc_file;
+pub mod browser_doc_url;
 mod browser_shims;
+mod browser_websocket;
 mod browser_gaps;
 pub use browser_loader::{CssStats, Fatal, Input, Intercept, NavStop, PageConfig, PageLimits, PageResult, Stop};
 pub mod browser_session;
 pub mod downloads;
 pub use downloads::{Download, DownloadState, Downloads};
+pub use emulation::{Emulation, Geo};
+#[cfg(test)]
+mod browser_any_stats_tests;
 #[cfg(test)]
 mod browser_session_tests;
+#[cfg(test)]
+mod browser_routes_tests;
 #[cfg(test)]
 mod browser_stream_tests;
 #[cfg(test)]
 mod browser_loader_tests;
 #[cfg(test)]
+mod browser_loader_trackers_tests;
+#[cfg(test)]
 mod browser_current_script_tests;
 #[cfg(test)]
 mod browser_canvas_tests;
 #[cfg(test)]
+mod browser_canvas_size_tests;
+#[cfg(test)]
+mod browser_canvas_raster_tests;
+#[cfg(test)]
+mod browser_canvas_images_tests;
+#[cfg(test)]
+mod browser_canvas_jpeg_tests;
+#[cfg(test)]
+mod browser_platform_gc_change_tests;
+#[cfg(test)]
 mod browser_platform_tests;
+#[cfg(test)]
+mod emulation_geolocation_tests;
+#[cfg(test)]
+mod emulation_locale_tests;
+#[cfg(test)]
+mod emulation_media_tests;
+#[cfg(test)]
+mod emulation_touch_tests;
 mod browser_style;
 mod browser_style_block;
 pub mod browser_computed;
@@ -231,6 +420,8 @@ mod browser_raf_tests;
 mod browser_idle_tests;
 #[cfg(test)]
 mod browser_element_tests;
+#[cfg(test)]
+mod browser_element_nonce_tests;
 mod browser_elements;
 mod browser_canvas;
 mod browser_svg;
@@ -239,6 +430,8 @@ mod browser_media;
 mod browser_img;
 #[cfg(test)]
 mod browser_img_tests;
+#[cfg(test)]
+mod images_blob_url_tests;
 #[cfg(test)]
 mod browser_media_tests;
 #[cfg(test)]
@@ -256,6 +449,8 @@ mod browser_valign_tests;
 #[cfg(test)]
 mod browser_aspect_tests;
 #[cfg(test)]
+mod browser_ratio_width_tests;
+#[cfg(test)]
 mod browser_cssfix_tests;
 #[cfg(test)]
 mod browser_storage_tests;
@@ -270,9 +465,22 @@ mod browser_walker_tests;
 #[cfg(test)]
 mod browser_range_tests;
 #[cfg(test)]
+mod browser_owners_tests;
+#[cfg(test)]
+#[cfg(test)]
+mod browser_session_vex_default_tests;
+#[cfg(test)]
 mod browser_reclaim_tests;
 #[cfg(test)]
+mod browser_reclaim_custom_tests;
+#[cfg(test)]
+mod browser_dom_text_bound_tests;
+#[cfg(test)]
+mod browser_count_caps_tests;
+#[cfg(test)]
 mod browser_resize_tests;
+#[cfg(test)]
+mod browser_resize_device_box_tests;
 #[cfg(test)]
 mod browser_geometry_tests;
 #[cfg(test)]
@@ -282,25 +490,122 @@ mod browser_computed_tests;
 #[cfg(test)]
 mod browser_computed_chain_tests;
 #[cfg(test)]
+mod browser_computed_radius_tests;
+#[cfg(test)]
+mod browser_computed_text_overflow_tests;
+#[cfg(test)]
+mod browser_computed_line_clamp_tests;
+#[cfg(test)]
+mod browser_rects_turn_tests;
+#[cfg(test)]
+mod browser_rects_warp_tests;
+#[cfg(test)]
+mod browser_computed_transform_origin_tests;
+#[cfg(test)]
+mod browser_computed_pseudo_tests;
+#[cfg(test)]
+mod browser_computed_dash_tests;
+#[cfg(test)]
+mod browser_generated_tests;
+#[cfg(test)]
 mod browser_rule_share_tests;
 #[cfg(test)]
 mod browser_style_tests;
 #[cfg(test)]
+mod browser_style_svg_tests;
+#[cfg(test)]
+mod browser_style_effects_tests;
+#[cfg(test)]
 mod browser_resume_tests;
 #[cfg(test)]
 mod browser_survive_tests;
+#[cfg(test)]
+mod browser_task_aborts_tests;
+#[cfg(test)]
+mod browser_survive_vex_tests;
 #[cfg(test)]
 mod browser_settle_tests;
 
 mod browser_cssom;
 #[cfg(test)]
 mod browser_cssom_tests;
+#[cfg(test)]
+mod browser_cssom_owned_tests;
+#[cfg(test)]
+mod browser_domparser_move_tests;
+#[cfg(test)]
+mod browser_domparser_xhtml_tests;
+#[cfg(test)]
+mod browser_notification_tests;
+#[cfg(test)]
+mod browser_notification_permission_tests;
+#[cfg(test)]
+mod browser_notification_show_tests;
+#[cfg(test)]
+mod browser_notification_click_tests;
+#[cfg(test)]
+mod browser_notification_actions_tests;
+#[cfg(test)]
+mod browser_sw_register_tests;
+#[cfg(test)]
+mod browser_sw_lifecycle_tests;
+#[cfg(test)]
+mod browser_sw_message_tests;
+#[cfg(test)]
+mod browser_sw_notification_tests;
+#[cfg(test)]
+mod browser_sw_fetch_tests;
+#[cfg(test)]
+mod browser_sw_navigate_tests;
+#[cfg(test)]
+mod browser_sw_fetchnav_tests;
+#[cfg(test)]
+mod browser_caches_store_tests;
+#[cfg(test)]
+mod browser_background_tests;
+#[cfg(test)]
+mod browser_create_document_tests;
+#[cfg(test)]
+mod browser_input_target_ranges_tests;
 
 mod browser_frames;
 mod browser_child;
 #[cfg(test)]
 mod browser_child_tests;
+#[cfg(test)]
+mod browser_child_blob_tests;
+#[cfg(test)]
+mod agent_open_tests;
+#[cfg(test)]
+mod browser_doc_blank_tests;
+#[cfg(test)]
+mod browser_doc_data_tests;
+#[cfg(test)]
+mod browser_doc_file_tests;
+#[cfg(test)]
+mod browser_doc_file_subres_tests;
+#[cfg(test)]
+mod browser_doc_nav_tests;
+#[cfg(test)]
+mod browser_broadcast_pages_tests;
+#[cfg(test)]
+mod browser_message_queue_gc_tests;
+#[cfg(test)]
+mod browser_worker_run_tests;
+#[cfg(test)]
+mod browser_worker_port_transfer_tests;
+#[cfg(test)]
+mod browser_script_names_tests;
+#[cfg(test)]
+mod browser_worker_scope_tests;
+#[cfg(test)]
+mod browser_worker_import_tests;
+#[cfg(test)]
+mod browser_worker_gc_tests;
+#[cfg(test)]
+mod browser_worker_fetch_upload_tests;
 mod browser_remote_window;
+mod browser_popup;
 mod browser_port_hub;
 
 #[cfg(test)]
@@ -308,6 +613,10 @@ mod browser_steps_tests;
 
 #[cfg(test)]
 mod browser_basics_tests;
+#[cfg(test)]
+mod browser_window_close_tests;
+#[cfg(test)]
+mod browser_broadcast_tests;
 
 #[cfg(test)] mod browser_domexception_tests;
 
@@ -317,3 +626,11 @@ mod browser_rellist_tests;
 mod browser_sandbox_tests;
 #[cfg(test)]
 mod browser_transition_tests;
+
+#[cfg(test)]
+mod browser_shared_wait_tests;
+
+#[cfg(test)]
+mod browser_threaded_worker_tests;
+#[cfg(test)]
+mod browser_worker_filereadersync_tests;

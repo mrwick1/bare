@@ -1,6 +1,7 @@
 //! Input does not wait for the network: an action returns after its listeners, its microtasks and the tasks that are due, and the
 //! replies, the timers and a navigation go on in `Page::tick`. A loopback server answers `/slow` after 500 ms.
 
+use bare::eng_new::Peek;
 use bare::control::Handle;
 use bare::page::Page;
 use bare_drive::run::{Options, Redactor, run};
@@ -349,8 +350,7 @@ fn a_headless_run_keeps_the_script_order() {
         let r = s.run();
         assert!(matches!(r.stop, bare::browser_session::SessionStop::Page(bare::Stop::Settled)), "{:?}", r.stop);
         let b = s.browser().unwrap();
-        let v = b.run_script("document.getElementById('log').textContent").unwrap();
-        assert_eq!(b.it.display(v), ORDER);
+        assert_eq!(b.script_text("document.getElementById('log').textContent").unwrap().1, ORDER);
     });
 }
 

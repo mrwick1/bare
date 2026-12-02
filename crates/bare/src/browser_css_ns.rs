@@ -20,21 +20,24 @@
 //! one function. The first read makes the namespace and replaces the accessor with a data property (writable, configurable, not
 //! enumerable, as WebIDL says for a namespace).
 //!
-//! Bounds: a condition text is at most `max_selector_len` bytes (`Limit(Host("dom-selector"))`, as a selector is), and a
-//! `selector()` term is not parsed when it would take the document past `max_names`. Each call is charged by its text size.
+//! Bounds: a condition text has no length cap, as a selector has none. Each call is charged by its text size.
 //! A lone surrogate in an argument is `Unsupported`, as for every DOM string (`string_arg`).
 
+use crate::eng::{Eng, Ops};
 use crate::browser::*;
 use crate::browser_scoped::*;
-use bare_js::eval::Interp;
 use bare_js_api::{Args, Attrs, HostFn, Intrinsic, Local, Type};
 
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
-    crate::browser_lazy::install(d, it, &[("CSS", lazy)])
+pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
+    table!(lazy = [
+        Row::both(1, "CSS", lazy),
+    ]);
+    let g = s.global();
+    d.install_rows(s, &[g], &lazy::T::<E>::V)
 }
 
 /// The getter (no argument) and the setter (the new value) of the global.
-fn lazy<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn lazy<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let g = s.global();
     let attrs = Attrs { writable: true, enumerable: false, configurable: true };
     if let Some(v) = a.get(0) {
@@ -43,7 +46,7 @@ fn lazy<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, a: Args<'s>) -> Res<'s, L
     }
     let proto = s.engine().object_prototype();
     let ns = d.obj_with_s(s, proto)?;
-    for (name, h) in [("supports", supports as HS), ("escape", escape), ("registerProperty", register_property)] {
+    for (name, h) in [("supports", supports as HS<E>), ("escape", escape), ("registerProperty", register_property)] {
         let f = d.add_fn_s(s, h, name, 1, HostFn::Method)?;
         s.define_str(ns, name, f, Attrs::ALL)?;
     }
@@ -74,7 +77,7 @@ fn ident(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
 }
 
-fn supports<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn supports<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let Some(first) = a.get(0) else {
         return Err(s.type_error("Failed to execute 'supports' on 'CSS': 1 argument required, but only 0 present."));
     };
@@ -89,14 +92,8 @@ fn supports<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, a: Args<'s>) -> Res<'
         }
         None => first,
     };
-    if text.len() > d.lim.max_selector_len {
-        return Err(d.lim_s(s, "dom-selector"));
-    }
     s.charge(1 + (text.len() / 16) as u64)?;
     let mut doc = d.doc.borrow_mut();
-    if doc.name_count() + text.len() > d.lim.max_names {
-        return Err(d.lim_s(s, "dom-names"));
-    }
     let mut yes = bare_css::at_rules::supports_matches(&mut doc, &text);
     // `display: grid` is not a condition: try `(display: grid)`
     if !yes && a.len() == 1 && !text.starts_with('(') && text.contains(':') && balanced(&text) {
@@ -106,7 +103,7 @@ fn supports<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, a: Args<'s>) -> Res<'
 }
 
 /// CSSOM "serialize an identifier".
-fn escape<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn escape<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let Some(v) = a.get(0) else {
         return Err(s.type_error("Failed to execute 'escape' on 'CSS': 1 argument required, but only 0 present."));
     };
@@ -131,11 +128,11 @@ fn escape<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, a: Args<'s>) -> Res<'s,
     d.js_str_s(s, &out)
 }
 
-fn register_property<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
-    let Some(dict) = a.get(0).filter(|&v| is_object(s, v)) else {
+fn register_property<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let Some(dict) = a.get(0).filter(|&v| is_object::<E>(s, v)) else {
         return Err(s.type_error("Failed to execute 'registerProperty' on 'CSS': 1 argument required, but only 0 present."));
     };
-    let member = |s: &mut Sc<'s, '_>, name: &str| -> Res<'s, Option<Local<'s>>> {
+    let member = |s: &mut Sc<'s, E>, name: &str| -> Res<'s, Option<Local<'s>>> {
         let x = s.get_str(dict, name)?;
         Ok(Some(x).filter(|&x| s.type_of(x) != Type::Undefined))
     };
@@ -158,9 +155,6 @@ fn register_property<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, a: Args<'s>)
     }
     if initial.as_deref().is_some_and(|v| bad(v) || v.trim().is_empty()) || (initial.is_none() && syntax.trim() != "*") {
         return Err(d.dom_err_s(s, "SyntaxError", "Failed to execute 'registerProperty' on 'CSS': The initial value is missing or not valid."));
-    }
-    if name.len() + syntax.len() + initial.as_ref().map_or(0, |v| v.len()) > d.lim.max_selector_len {
-        return Err(d.lim_s(s, "dom-selector"));
     }
     s.charge(1 + (name.len() / 16) as u64)?;
     let mut all = d.computed.registered.borrow_mut();

@@ -16,7 +16,7 @@
 
 use crate::http::Client;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -168,17 +168,35 @@ impl<R> Finish<R> {
 
 type Hook = Arc<dyn Fn() + Send + Sync>;
 
-static ON_END: Mutex<Option<Hook>> = Mutex::new(None);
+/// The hooks of `on_end`, with the id of each. One for each page loop that sleeps until a wake.
+static ON_END: Mutex<Vec<(u64, Hook)>> = Mutex::new(Vec::new());
+static NEXT_HOOK: AtomicU64 = AtomicU64::new(0);
 
-/// Call `f` from the worker thread each time a task ends (with a result, or lost). A window uses it to wake its loop, so that it
-/// need not poll `Task::done`. It replaces the hook of an earlier call. `f` must not block.
-pub fn on_end(f: impl Fn() + Send + Sync + 'static) {
-    *ON_END.lock().unwrap() = Some(Arc::new(f));
+/// A hook of `on_end`. Dropping it removes the hook.
+pub struct EndHook(u64);
+
+impl Drop for EndHook {
+    fn drop(&mut self) {
+        ON_END.lock().unwrap().retain(|(id, _)| *id != self.0);
+    }
+}
+
+/// Call `f` from the worker thread each time a task ends (with a result, or lost), and at each `wake`. A page loop uses it to wake,
+/// so that it need not poll `Task::done`. Each loop has its own hook; it lives as long as the handle. `f` must not block.
+pub fn on_end(f: impl Fn() + Send + Sync + 'static) -> EndHook {
+    let id = NEXT_HOOK.fetch_add(1, Ordering::Relaxed);
+    ON_END.lock().unwrap().push((id, Arc::new(f)));
+    EndHook(id)
+}
+
+/// Call the hooks of `on_end` from a thread that is not a worker: a WebSocket reader that has a message for the page.
+pub fn wake() {
+    ended();
 }
 
 fn ended() {
-    let hook = ON_END.lock().unwrap().clone();
-    if let Some(f) = hook {
+    let hooks: Vec<Hook> = ON_END.lock().unwrap().iter().map(|(_, f)| f.clone()).collect();
+    for f in hooks {
         f();
     }
 }
@@ -211,17 +229,31 @@ impl Client {
 
     /// Run `job` on a worker thread, with a client that shares the pool of this one. Jobs start in the order given.
     pub fn spawn<R: Send + 'static>(&self, job: impl FnOnce(&mut Client) -> R + Send + 'static) -> Task<R> {
+        self.spawn_at(None, job)
+    }
+
+    /// Preserve the initiation time of a request that waited in a caller's queue before it could be dispatched.
+    pub fn spawn_at<R: Send + 'static>(&self, initiated: Option<Instant>, job: impl FnOnce(&mut Client) -> R + Send + 'static) -> Task<R> {
         let task = Arc::new((Mutex::new(Slot::Waiting), Condvar::new()));
         let finish = Finish(task.clone());
         let due = crate::vclock::start(Arc::downgrade(&(task.clone() as Arc<dyn crate::vclock::Ended>)));
         // A worker is shared by all forks, and it was made for the first one. The job must use the jar and the site of the client that
-        // spawned it, or a new profile would send the cookies of an old one.
-        let (jar, site) = (self.jar.clone(), self.site.clone());
+        // spawned it, or a new profile would send the cookies of an old one. The same holds for the identity: a new session can pretend to be
+        // another device.
+        let (jar, site, identity) = (self.jar.clone(), self.site.clone(), self.identity.clone());
+        let (require_corp, worker_entry) = (self.require_corp.clone(), self.worker_entry.clone());
+        let completions = self.completions.clone();
+        let queued_at = completions.as_ref().map(|_| self.queued_at.or(initiated).unwrap_or_else(Instant::now));
         let observe_ids = bare_observe::process::context();
         let job: Job = Box::new(move |client| {
             let _context = bare_observe::process::enter(observe_ids);
+            client.completions = completions;
+            client.queued_at = queued_at;
             client.jar = jar;
             client.site = site;
+            client.identity = identity;
+            client.require_corp = require_corp;
+            client.worker_entry = worker_entry;
             let r = job(client);
             finish.set(Slot::Done(r));
         });

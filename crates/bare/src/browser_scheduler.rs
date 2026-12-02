@@ -76,13 +76,14 @@
 //! with its queued messages, at the next `collect`. A parked port (`park_port`) lives only between the walk and `make_ports` of one call. Ids of ports are generation checked, so a reused slot never
 //! finds the state of an old port. Events are pruned by `collect` only: collect between pumps in a long run.
 
+use crate::eng::{Eng, Fault, Ops, Val};
+use crate::browser_sources::Roots;
 use crate::browser::*;
 use crate::browser_navigation_state::Transfer;
 use crate::browser_port_hub::Wire;
 use crate::browser_scoped::*;
 use bare_html::dom::NodeId;
-use bare_js::eval::{Error, Interp, WallClock};
-use bare_js::value::{ObjId, Value};
+use crate::js_limits::WallClock;
 use bare_js_api::{Args, Attrs, Engine, HostFn, Iter, Local, Type};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -130,9 +131,9 @@ struct Mark {
 pub(crate) type Key = (u64, u64);
 
 #[derive(Debug)]
-pub(crate) enum Task {
+pub(crate) enum Task<E: Eng> {
     Timer(u64),
-    Deliver(ObjId),
+    Deliver(E::Obj),
     /// `select` event of a text control (`browser_selection.rs`).
     Select(NodeId),
     /// `selectionchange` event of a text control (`browser_selection.rs`).
@@ -144,9 +145,11 @@ pub(crate) enum Task {
     /// The `scroll` events of a change of an offset (`browser_scroll.rs`). At most one is queued.
     Scroll,
     /// `AbortSignal.timeout` (`browser_abort.rs`). The task roots its signal.
-    AbortTimeout(ObjId),
+    AbortTimeout(E::Obj),
     /// The `error` event of a `Worker` that did not start (`browser_worker.rs`). The task roots its worker.
-    Worker(ObjId),
+    Worker(E::Obj),
+    /// The `error` event of a `Notification` (`browser_notification.rs`). The task roots its notification.
+    Notification(E::Obj),
     /// The delivery of `IntersectionObserver` entries (`browser_intersection.rs`). At most one is queued.
     Notify,
     /// An idle period (`browser_idle.rs`). At most one is queued.
@@ -162,26 +165,27 @@ pub(crate) enum Task {
 }
 
 /// The callback of a timer and its arguments.
-struct TimerCall {
+struct TimerCall<E: Eng> {
     cb: bare_js_api::Persistent,
-    args: Vec<TimerArg>,
+    args: Vec<TimerArg<E>>,
 }
 
 /// An argument of a timer. A value with no reference into the heap needs no root, so it stays as it is.
-enum TimerArg {
-    Plain(Value),
+enum TimerArg<E: Eng> {
+    Plain(E::Raw),
     Held(bare_js_api::Persistent),
 }
 
-impl TimerArg {
-    fn new(s: &mut Sc<'_, '_>, l: Local<'_>) -> Self {
-        match bare_js_api::Engine::raw(s.engine(), l) {
-            v @ (Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::BigInt(_)) => TimerArg::Plain(v),
-            v => TimerArg::Held(s.engine().persist_value(v)),
+impl<E: Eng> TimerArg<E> {
+    fn new(s: &mut Sc<'_, E>, l: Local<'_>) -> Self {
+        let raw = bare_js_api::Engine::raw(s.engine(), l);
+        match E::kind(raw) {
+            Val::Undefined | Val::Null | Val::Bool(_) | Val::Number(_) | Val::BigInt => TimerArg::Plain(raw),
+            _ => TimerArg::Held(s.engine().persist_value(raw)),
         }
     }
 
-    fn value(&self, it: &Interp<'_>) -> Value {
+    fn value(&self, it: &E::Vm) -> E::Raw {
         match self {
             TimerArg::Plain(v) => *v,
             TimerArg::Held(p) => it.persistent_value(p),
@@ -189,8 +193,8 @@ impl TimerArg {
     }
 }
 
-struct Timer {
-    call: TimerCall,
+struct Timer<E: Eng> {
+    call: TimerCall<E>,
     /// `Some(ms)` for `setInterval`.
     interval: Option<u32>,
     nesting: u32,
@@ -202,11 +206,11 @@ struct Timer {
     idle: bool,
 }
 
-struct Port {
-    peer: Option<ObjId>,
+struct Port<E: Eng> {
+    peer: Option<E::Obj>,
     enabled: bool,
     /// Queued messages.
-    inbox: VecDeque<Msg>,
+    inbox: VecDeque<Msg<E>>,
     /// The queued delivery tasks of this port, oldest first: one per message once the port is enabled, else none.
     keys: VecDeque<Key>,
     /// Listener id of the `onmessage` handler.
@@ -220,68 +224,69 @@ struct Port {
 }
 
 /// A queued message: the clone, its byte cost and the new ports of its transfer list (`MessageEvent.ports`).
-struct Msg {
-    data: Value,
+struct Msg<E: Eng> {
+    error: bool,
+    data: E::Raw,
     bytes: usize,
-    ports: Box<[ObjId]>,
+    ports: Box<[E::Obj]>,
     /// A message from another page (`browser_child.rs`); `None`: a message of this page.
-    from: Option<Box<Sender>>,
+    from: Option<Box<Sender<E>>>,
 }
 
 /// The sender of a message from another page: its origin, and its window in this heap (`None`: no window for it, as for a grandchild).
-pub(crate) struct Sender {
+pub(crate) struct Sender<E: Eng> {
     pub origin: String,
-    pub source: Option<ObjId>,
+    pub source: Option<E::Obj>,
 }
 
-impl Port {
-    fn new(peer: Option<ObjId>, enabled: bool) -> Port {
+impl<E: Eng> Port<E> {
+    fn new(peer: Option<E::Obj>, enabled: bool) -> Port<E> {
         Port { peer, enabled, inbox: VecDeque::new(), keys: VecDeque::new(), handler: None, moved: false, me: None, remote: None }
     }
 }
 
-struct MsgEvent {
-    data: Value,
+struct MsgEvent<E: Eng> {
+    data: E::Raw,
     /// The new ports of the transfer list.
-    moved: Box<[ObjId]>,
+    moved: Box<[E::Obj]>,
     /// The frozen `ports` array, made on the first read.
-    ports: Option<Value>,
+    ports: Option<E::Raw>,
     /// A message of `window.postMessage` (`browser_basics.rs`): `origin` is the document origin and `source` is the window.
     win: bool,
     /// A message from another page: its `origin` and `source`. Else `win` decides.
-    from: Option<Box<Sender>>,
+    from: Option<Box<Sender<E>>>,
 }
 
 #[derive(Clone, Copy)]
-struct SProtos {
-    port: ObjId,
-    channel: ObjId,
-    event: ObjId,
-    perf: ObjId,
+struct SProtos<E: Eng> {
+    port: E::Obj,
+    channel: E::Obj,
+    event: E::Obj,
+    perf: E::Obj,
 }
 
 #[derive(Default)]
-pub(crate) struct Sched {
+pub(crate) struct Sched<E: Eng> {
     limits: SchedLimits,
     /// `Some(t)`: the virtual clock reads `t`. `None`: the monotonic clock.
     virtual_now: Option<f64>,
     /// The last reading of the monotonic clock (ms). The page has seen no time after it.
     last_read: Cell<f64>,
-    protos: Option<SProtos>,
-    tasks: BTreeMap<Key, Task>,
+    protos: Option<SProtos<E>>,
+    tasks: BTreeMap<Key, Task<E>>,
     seq: u64,
     /// Tasks queued, but not the rendering step or a message: a timer that asks for a frame or posts a message has not queued work (the
     /// frame and the message are judged on their own, `follow_up`).
     work: u64,
     next_timer: u64,
-    timers: HashMap<u64, Timer>,
-    ports: IdMap<ObjId, Port>,
+    timers: HashMap<u64, Timer<E>>,
+    ports: IdMap<<E as Eng>::Obj, Port<E>>,
     /// Ports taken out of `ports` by a transfer, until `make_ports` gives them a new object. The key is heap-free.
-    parked: HashMap<u64, (ObjId, Port)>,
+    parked: HashMap<u64, (<E as Eng>::Obj, Port<E>)>,
     next_park: u64,
     /// The ports of this page that have an end in the hub, by end id (in id order, so a take is deterministic).
-    ends: BTreeMap<u64, ObjId>,
-    msg_events: IdMap<ObjId, MsgEvent>,
+    ends: BTreeMap<u64, <E as Eng>::Obj>,
+    msg_events: IdMap<<E as Eng>::Obj, MsgEvent<E>>,
     queued: usize,
     queued_bytes: usize,
     /// Queued `Task::Select`.
@@ -294,9 +299,9 @@ pub(crate) struct Sched {
     pub(crate) toggles: HashMap<NodeId, (Key, bool)>,
     /// Nesting level of the timer task that runs now (0 outside a timer task).
     nesting: u32,
-    halted: Option<Error>,
+    halted: Option<Fault<E>>,
     /// The callback of the timer task that runs now. A `setTimeout` with the same function is a re-arm.
-    running: Option<ObjId>,
+    running: Option<<E as Eng>::Obj>,
     /// The timer that the running callback armed again.
     rearmed: Option<u64>,
     /// The rendering step runs now (a `requestAnimationFrame` call inside it is a re-registration).
@@ -309,9 +314,9 @@ pub(crate) struct Sched {
     pub(crate) in_idle: bool,
 }
 
-impl Sched {
+impl<E: Eng> Sched<E> {
     /// Does the settle rule skip this task? A recurring timer whose last run was quiet, and a rendering step after a quiet one.
-    fn skips(&self, t: &Task) -> bool {
+    fn skips(&self, t: &Task<E>) -> bool {
         match t {
             Task::Timer(id) => self.timers.get(id).is_some_and(|t| t.idle),
             Task::Render => self.frame_idle,
@@ -347,17 +352,18 @@ pub struct SchedStats {
 }
 
 /// A task taken out of the queue, ready to run without any borrow.
-enum Run {
+enum Run<E: Eng> {
     /// `call` is taken from a timeout; an interval keeps it in its `Timer`.
-    Timer { id: u64, call: Option<TimerCall>, nesting: u32, repeat: bool },
-    Deliver { port: ObjId, data: Value, ports: Box<[ObjId]>, from: Option<Box<Sender>> },
+    Timer { id: u64, call: Option<TimerCall<E>>, nesting: u32, repeat: bool },
+    Deliver { port: E::Obj, error: bool, data: E::Raw, ports: Box<[E::Obj]>, from: Option<Box<Sender<E>>> },
     Select(NodeId),
     SelectionChange(NodeId),
     DocSelectionChange,
     Render,
     Scroll,
-    AbortTimeout(ObjId),
-    Worker(ObjId),
+    AbortTimeout(E::Obj),
+    Worker(E::Obj),
+    Notification(E::Obj),
     Notify,
     Idle,
     IdleTimeout(u32),
@@ -371,11 +377,11 @@ fn to_int32(n: f64) -> i32 {
     if !n.is_finite() { 0 } else { n.trunc().rem_euclid(4294967296.0) as u32 as i32 }
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// `Browser::survive`: the pump stopped on a script budget; let it run again.
     pub(crate) fn clear_budget_halt_sched(&self) {
         let mut s = self.sched.borrow_mut();
-        if s.halted.as_ref().is_some_and(crate::browser::is_budget) {
+        if s.halted.as_ref().is_some_and(crate::browser::is_budget::<E>) {
             s.halted = None;
         }
     }
@@ -416,52 +422,84 @@ impl Dom {
     }
 
     /// The roots of the scheduler: prototypes and the ports with queued tasks. Timers hold persistent handles, which the engine roots.
-    pub(crate) fn sched_roots(&self, out: &mut Vec<Value>) {
+    pub(crate) fn sched_roots(&self, out: &mut Roots<'_, '_, E>) {
         let s = self.sched.borrow();
         if let Some(p) = s.protos {
-            out.extend([p.port, p.channel, p.event, p.perf].map(Value::Object));
+            out.extend([p.port, p.channel, p.event, p.perf].map(E::obj_raw));
         }
         // A port with a peer in another page that listens is a root: a message can come at any time.
-        out.extend(s.ports.iter().filter(|(_, p)| !p.keys.is_empty() || p.remote.is_some() && p.enabled).map(|(&o, _)| Value::Object(o)));
-        out.extend(s.tasks.values().filter_map(|t| if let Task::AbortTimeout(o) | Task::Worker(o) = t { Some(Value::Object(*o)) } else { None }));
-    }
-
-    pub(crate) fn sched_trace(&self, owner: ObjId, out: &mut Vec<Value>) {
-        let s = self.sched.borrow();
-        if let Some(p) = s.ports.get(&owner) {
-            out.extend(p.peer.map(Value::Object));
+        out.extend(s.ports.iter().filter(|(_, p)| !p.keys.is_empty() || p.remote.is_some() && p.enabled).map(|(&o, _)| E::obj_raw(o)));
+        out.extend(s.tasks.values().filter_map(|t| if let Task::AbortTimeout(o) | Task::Worker(o) | Task::Notification(o) = t { Some(E::obj_raw(*o)) } else { None }));
+        // The window is a port too (`queue_window`), but its wrapper has no `Owner::Port`, so `Dom::trace` never reaches
+        // `sched_trace_port` for it. Trace its queue here, so a queued `message` keeps its data (a rope, say) through a collection.
+        if let Some(&g) = self.global.get()
+            && let Some(p) = s.ports.get(&g)
+        {
             for m in &p.inbox {
                 out.push(m.data);
-                out.extend(m.ports.iter().map(|&o| Value::Object(o)));
-                out.extend(m.from.iter().filter_map(|f| f.source).map(Value::Object));
+                out.extend(m.ports.iter().map(|&o| E::obj_raw(o)));
+                out.extend(m.from.iter().filter_map(|f| f.source).map(E::obj_raw));
             }
-        } else if let Some(e) = s.msg_events.get(&owner) {
-            out.push(e.data);
-            out.extend(e.moved.iter().map(|&o| Value::Object(o)));
-            out.extend(e.ports);
-            out.extend(e.from.iter().filter_map(|f| f.source).map(Value::Object));
         }
     }
 
-    pub(crate) fn sched_prune(&self, live: &dyn Fn(ObjId) -> bool) {
+    /// The references of the port `o`: its peer, and the data, ports and senders of its queued messages.
+    pub(crate) fn sched_trace_port(&self, o: E::Obj, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
+        let s = self.sched.borrow();
+        let Some(p) = s.ports.get(&o) else { return };
+        let out = &mut Roots::<E>(t);
+        out.extend(p.peer.map(E::obj_raw));
+        for m in &p.inbox {
+            out.push(m.data);
+            out.extend(m.ports.iter().map(|&o| E::obj_raw(o)));
+            out.extend(m.from.iter().filter_map(|f| f.source).map(E::obj_raw));
+        }
+    }
+
+    /// The references of the event `o`, if it is a `MessageEvent`: its data, its new ports and its sender.
+    pub(crate) fn sched_trace_event(&self, o: E::Obj, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
+        let s = self.sched.borrow();
+        if s.msg_events.is_empty() {
+            return;
+        }
+        let Some(e) = s.msg_events.get(&o) else { return };
+        let out = &mut Roots::<E>(t);
+        out.push(e.data);
+        out.extend(e.moved.iter().map(|&o| E::obj_raw(o)));
+        out.extend(e.ports);
+        out.extend(e.from.iter().filter_map(|f| f.source).map(E::obj_raw));
+    }
+
+    /// The port `o` is dead: drop its entry and its end. Call `sched_after_ports` once after the dead ports.
+    pub(crate) fn sched_forget_port(&self, o: E::Obj) {
+        let mut s = self.sched.borrow_mut();
+        let Some(p) = s.ports.remove(&o) else { return };
+        if let Some(e) = p.me
+            && s.ends.get(&e) == Some(&o)
+        {
+            s.ends.remove(&e);
+            if let Some(h) = self.kids.hub() {
+                h.remove_end(e);
+            }
+        }
+    }
+
+    /// The `MessageEvent` entry of the dead event `o`.
+    pub(crate) fn sched_forget_event(&self, o: E::Obj) {
+        let mut s = self.sched.borrow_mut();
+        if !s.msg_events.is_empty() {
+            s.msg_events.remove(&o);
+        }
+    }
+
+    /// Ports died: the delivery tasks of dead ports go, and the totals are made again.
+    pub(crate) fn sched_after_ports(&self) {
         let mut s = self.sched.borrow_mut();
         let s = &mut *s;
-        if !s.ends.is_empty() {
-            let hub = self.kids.hub();
-            s.ends.retain(|&e, &mut o| {
-                let keep = live(o);
-                if !keep && let Some(h) = &hub {
-                    h.remove_end(e);
-                }
-                keep
-            });
-        }
-        s.ports.retain(|&o, _| live(o));
-        s.msg_events.retain(|&o, _| live(o));
         let ports = &s.ports;
         s.tasks.retain(|_, t| match t {
             Task::Deliver(o) => ports.contains_key(o),
-            Task::Timer(_) | Task::Select(_) | Task::SelectionChange(_) | Task::DocSelectionChange | Task::Render | Task::Scroll | Task::AbortTimeout(_) | Task::Worker(_) | Task::Notify | Task::Idle | Task::IdleTimeout(_) | Task::Media(..) | Task::Motion(..) | Task::Toggle(..) => true,
+            Task::Timer(_) | Task::Select(_) | Task::SelectionChange(_) | Task::DocSelectionChange | Task::Render | Task::Scroll | Task::AbortTimeout(_) | Task::Worker(_) | Task::Notification(_) | Task::Notify | Task::Idle | Task::IdleTimeout(_) | Task::Media(..) | Task::Motion(..) | Task::Toggle(..) => true,
         });
         s.queued = s.ports.values().map(|p| p.inbox.len()).sum();
         s.queued_bytes = s.ports.values().flat_map(|p| p.inbox.iter().map(|m| m.bytes)).sum();
@@ -512,7 +550,7 @@ impl Dom {
     // ------------------------------------------------------------ queue
 
     /// Queue the rendering step at the next frame of the grid (`browser_frame.rs`) unless one is queued.
-    pub(crate) fn want_frame(&self) -> R<()> {
+    pub(crate) fn want_frame(&self) -> R<E, ()> {
         {
             // A frame that someone outside the rendering step asked for was not judged.
             let mut s = self.sched.borrow_mut();
@@ -534,12 +572,30 @@ impl Dom {
         Ok(())
     }
 
+    /// The page goes to the background: each queued timer moves to the next whole second. It keeps its sequence number, so
+    /// timers that share a second run in queue order.
+    pub(crate) fn align_timers(&self) {
+        let mut s = self.sched.borrow_mut();
+        let keys: Vec<Key> = s.tasks.iter().filter(|(k, t)| matches!(t, Task::Timer(_)) && align(f64::from_bits(k.0)) != f64::from_bits(k.0)).map(|(k, _)| *k).collect();
+        for k in keys {
+            let task = s.tasks.remove(&k).expect("listed");
+            let key = (align(f64::from_bits(k.0)).to_bits(), k.1);
+            if let Task::Timer(id) = task {
+                if let Some(t) = s.timers.get_mut(&id) {
+                    t.key = Some(key);
+                }
+            }
+            s.tasks.insert(key, task);
+        }
+    }
+
     /// Queue the delivery of `IntersectionObserver` entries now (a task after the current one).
-    pub(crate) fn want_notify(&self) -> R<()> {
+    pub(crate) fn want_notify(&self) -> R<E, ()> {
         self.schedule(self.now_ms(), Task::Notify).map(|_| ())
     }
 
-    pub(crate) fn schedule(&self, due: f64, task: Task) -> R<Key> {
+    pub(crate) fn schedule(&self, due: f64, task: Task<E>) -> R<E, Key> {
+        let due = if matches!(task, Task::Timer(_)) && self.basics.background.get() { align(due) } else { due };
         let mut s = self.sched.borrow_mut();
         let seq = s.seq;
         s.seq = seq.checked_add(1).ok_or_else(|| self.lim("task-seq"))?;
@@ -551,7 +607,7 @@ impl Dom {
 
     /// Check the caps of the tasks that a selection change would queue: `select` (always one per change) and
     /// `selectionchange` (none when this input has one pending). Nothing changes. Call it before any state write.
-    pub(crate) fn selection_room(&self, n: NodeId, change: bool, select: bool) -> R<()> {
+    pub(crate) fn selection_room(&self, n: NodeId, change: bool, select: bool) -> R<E, ()> {
         let s = self.sched.borrow();
         if select && s.selects >= s.limits.max_select_tasks {
             return Err(self.lim("select-tasks"));
@@ -566,7 +622,7 @@ impl Dom {
     /// when this input has a task pending; else set the flag and queue. Chrome 155 (`tools/fixtures/ui/chrome-sel.txt`): a change by script
     /// queues `selectionchange` now and `select` for the next frame, where it runs before the callbacks of `requestAnimationFrame` (Chrome
     /// puts the event in the queue of the frame). A change by the user (`user`) queues `select` now, before `selectionchange`.
-    pub(crate) fn queue_selection_tasks(&self, n: NodeId, change: bool, select: bool, user: bool) -> R<()> {
+    pub(crate) fn queue_selection_tasks(&self, n: NodeId, change: bool, select: bool, user: bool) -> R<E, ()> {
         // A key's `select` goes before `selectionchange`; the one of a press or a drag in a text field goes after it (Chrome).
         let after = user && self.st.borrow().ui.sel_drag.is_some();
         if select && user && !after {
@@ -592,7 +648,7 @@ impl Dom {
     }
 
     /// Queue a step of the media element `n` (`browser_media.rs`), `delay` ms after the tasks that are due now. Counts against `max_media_tasks`.
-    pub(crate) fn queue_media(&self, n: NodeId, epoch: u32, step: u8, delay: f64) -> R<()> {
+    pub(crate) fn queue_media(&self, n: NodeId, epoch: u32, step: u8, delay: f64) -> R<E, ()> {
         {
             let s = self.sched.borrow();
             if s.media >= s.limits.max_media_tasks {
@@ -605,7 +661,7 @@ impl Dom {
     }
 
     /// Queue the abort of a `AbortSignal.timeout` signal in `ms` ms. It counts against `max_timers`.
-    pub(crate) fn queue_abort_timeout(&self, o: ObjId, ms: f64) -> R<()> {
+    pub(crate) fn queue_abort_timeout(&self, o: E::Obj, ms: f64) -> R<E, ()> {
         let n = self.sched.borrow().tasks.values().filter(|t| matches!(t, Task::AbortTimeout(_))).count();
         if n + self.sched.borrow().timers.len() >= self.sched.borrow().limits.max_timers {
             return Err(self.lim("timers"));
@@ -622,7 +678,7 @@ impl Dom {
     }
 
     /// Take the earliest task if it is due at `upto` or before. Gives its due time.
-    fn pop_due(&self, upto: f64) -> Option<(f64, Run)> {
+    fn pop_due(&self, upto: f64) -> Option<(f64, Run<E>)> {
         let mut s = self.sched.borrow_mut();
         let s = &mut *s;
         let first = s.tasks.first_entry()?;
@@ -681,14 +737,15 @@ impl Dom {
             Task::IdleTimeout(id) => Run::IdleTimeout(id),
             Task::AbortTimeout(o) => Run::AbortTimeout(o),
             Task::Worker(o) => Run::Worker(o),
+            Task::Notification(o) => Run::Notification(o),
             Task::Deliver(port) => match s.ports.get_mut(&port) {
                 Some(p) if p.keys.front() == Some(&key) => {
                     p.keys.pop_front();
                     match p.inbox.pop_front() {
-                        Some(Msg { data, bytes, ports, from }) => {
+                        Some(Msg { error, data, bytes, ports, from }) => {
                             s.queued -= 1;
                             s.queued_bytes -= bytes;
-                            Run::Deliver { port, data, ports, from }
+                            Run::Deliver { port, error, data, ports, from }
                         }
                         None => Run::Nothing,
                     }
@@ -700,11 +757,11 @@ impl Dom {
     }
 
     /// Run one task: one `host_scope`, then a checkpoint. A throw of the callback is reported.
-    fn run_task(&self, it: &mut Interp<'_>, run: Run) -> R<()> {
+    fn run_task(&self, it: &mut E::Vm, run: Run<E>) -> R<E, ()> {
         match run {
             Run::Nothing => Ok(()),
             Run::Timer { id, call, nesting, repeat } => {
-                let values = |c: &TimerCall| (it.persistent_value(&c.cb), c.args.iter().map(|a| a.value(it)).collect::<Vec<Value>>());
+                let values = |c: &TimerCall<E>| (it.persistent_value(&c.cb), c.args.iter().map(|a| a.value(it)).collect::<Vec<E::Raw>>());
                 let (cb, args) = match &call {
                     Some(c) => values(c),
                     None => match self.sched.borrow().timers.get(&id) {
@@ -717,15 +774,15 @@ impl Dom {
                 {
                     let mut s = self.sched.borrow_mut();
                     s.nesting = nesting;
-                    s.running = if let Value::Object(o) = cb { Some(o) } else { None };
+                    s.running = if let Val::Object(o) = E::kind(cb) { Some(o) } else { None };
                     s.rearmed = None;
                 }
-                let this = Value::Object(*self.global.get().expect("installed"));
-                let r = it.host_scope(|it| {
-                    it.charge(1)?;
-                    match it.call(cb, this, &args) {
+                let this = E::obj_raw(*self.global.get().expect("installed"));
+                let r = it.host_scope_o(|it| {
+                    it.charge_o(1)?;
+                    match it.call_o(cb, this, &args) {
                         Ok(_) => {}
-                        Err(Error::Throw(v)) => self.report(it, v, if repeat { "interval" } else { "timeout" }, Target::Window),
+                        Err(Fault::Throw(v)) => self.report(it, v, if repeat { "interval" } else { "timeout" }, Target::Window),
                         Err(e) => return Err(e),
                     }
                     it.host_checkpoint().map(|_| ())
@@ -750,31 +807,31 @@ impl Dom {
                 }
                 Ok(())
             }
-            Run::Select(n) | Run::SelectionChange(n) => it.host_scope(|it| {
-                it.charge(1)?;
+            Run::Select(n) | Run::SelectionChange(n) => it.host_scope_o(|it| {
+                it.charge_o(1)?;
                 self.fire_at_input(it, n, if matches!(run, Run::Select(_)) { "select" } else { "selectionchange" })?;
                 it.host_checkpoint().map(|_| ())
             }),
-            Run::DocSelectionChange => it.host_scope(|it| {
-                it.charge(1)?;
+            Run::DocSelectionChange => it.host_scope_o(|it| {
+                it.charge_o(1)?;
                 self.fire_at_document(it, "selectionchange")?;
                 it.host_checkpoint().map(|_| ())
             }),
-            Run::Toggle(n, old, new) => it.host_scope(|it| {
-                it.charge(1)?;
+            Run::Toggle(n, old, new) => it.host_scope_o(|it| {
+                it.charge_o(1)?;
                 self.toggle_task(it, n, old, new)?;
                 it.host_checkpoint().map(|_| ())
             }),
-            Run::Media(n, epoch, step) => it.host_scope(|it| {
-                it.charge(1)?;
+            Run::Media(n, epoch, step) => it.host_scope_o(|it| {
+                it.charge_o(1)?;
                 self.media_task(it, n, epoch, step)?;
                 it.host_checkpoint().map(|_| ())
             }),
             Run::Render => {
                 let mark = self.settle_mark();
                 self.sched.borrow_mut().in_frame = true;
-                let r = it.host_scope(|it| {
-                    it.charge(1)?;
+                let r = it.host_scope_o(|it| {
+                    it.charge_o(1)?;
                     self.frame_run(it)
                 });
                 self.sched.borrow_mut().in_frame = false;
@@ -785,8 +842,8 @@ impl Dom {
                 Ok(())
             }
             Run::Motion(id, step) => {
-                it.host_scope(|it| {
-                    it.charge(1)?;
+                it.host_scope_o(|it| {
+                    it.charge_o(1)?;
                     self.motion_task(it, id, step)?;
                     it.host_checkpoint().map(|_| ())
                 })
@@ -794,8 +851,8 @@ impl Dom {
             Run::Idle | Run::IdleTimeout(_) => {
                 let mark = self.settle_mark();
                 self.sched.borrow_mut().in_idle = true;
-                let r = it.host_scope(|it| {
-                    it.charge(1)?;
+                let r = it.host_scope_o(|it| {
+                    it.charge_o(1)?;
                     match run {
                         Run::IdleTimeout(id) => self.idle_timeout(it, id),
                         _ => self.idle_run(it),
@@ -809,33 +866,39 @@ impl Dom {
                 }
                 Ok(())
             }
-            Run::Notify => it.host_scope(|it| {
-                it.charge(1)?;
+            Run::Notify => it.host_scope_o(|it| {
+                it.charge_o(1)?;
                 self.io_notify(it)
             }),
-            Run::Scroll => it.host_scope(|it| {
-                it.charge(1)?;
+            Run::Scroll => it.host_scope_o(|it| {
+                it.charge_o(1)?;
                 self.flush_scroll(it)?;
                 it.host_checkpoint().map(|_| ())
             }),
-            Run::AbortTimeout(o) => it.host_scope(|it| {
-                it.charge(1)?;
+            Run::AbortTimeout(o) => it.host_scope_o(|it| {
+                it.charge_o(1)?;
                 self.abort_timeout_fired(it, o)?;
                 it.host_checkpoint().map(|_| ())
             }),
-            Run::Worker(o) => it.host_scope(|it| {
-                it.charge(1)?;
+            Run::Worker(o) => it.host_scope_o(|it| {
+                it.charge_o(1)?;
                 self.worker_failed(it, o)?;
                 it.host_checkpoint().map(|_| ())
             }),
-            Run::Deliver { port, data, ports, from } => {
+            Run::Notification(o) => it.host_scope_o(|it| {
+                it.charge_o(1)?;
+                self.notification_failed(it, o)?;
+                it.host_checkpoint().map(|_| ())
+            }),
+            Run::Deliver { port, error, data, ports, from } => {
                 let mark = self.settle_mark();
-                it.host_scope(|it| {
-                    it.charge(1)?;
+                it.host_scope_o(|it| {
+                    it.charge_o(1)?;
                     let win = self.global.get() == Some(&port);
                     let target = if win { Target::Window } else { Target::Obj(port) };
-                    if self.has_message_listener(target) {
-                        let ev = self.new_msg_event(it, data, win, ports, from)?;
+                    let ty = if error { "messageerror" } else { "message" };
+                    if self.st.borrow().listeners.get(&target).is_some_and(|v| v.iter().any(|l| &*l.ty == ty)) {
+                        let ev = self.new_msg_event(it, ty, data, win, ports, from)?;
                         self.dispatch(it, target, ev)?;
                     }
                     it.host_checkpoint().map(|_| ())
@@ -846,11 +909,7 @@ impl Dom {
         }
     }
 
-    fn has_message_listener(&self, target: Target) -> bool {
-        self.st.borrow().listeners.get(&target).is_some_and(|v| v.iter().any(|l| &*l.ty == "message"))
-    }
-
-    fn requeue_interval(&self, id: u64, nesting: u32) -> R<()> {
+    fn requeue_interval(&self, id: u64, nesting: u32) -> R<E, ()> {
         let now = self.now_ms();
         let Some((interval, level)) = self.sched.borrow().timers.get(&id).map(|t| (t.interval.unwrap_or(0), nesting.min(1 << 20))) else { return Ok(()) };
         let delay = if level > 5 { interval.max(4) } else { interval };
@@ -865,74 +924,55 @@ impl Dom {
 
     // ------------------------------------------------------------ install
 
-    pub(crate) fn install_scheduler(&self, it: &mut Interp<'_>) -> R<()> {
-        let g = it.global_object();
+    pub(crate) fn install_scheduler<'s>(&self, s: &mut Sc<'s, E>) -> Res<'s, ()> {
+        let g = s.global();
         let p = self.p();
-        let op = it.object_prototype();
-        let (port, channel, event, perf) = (self.obj(it, p.et)?, self.obj(it, op)?, self.obj(it, p.event)?, self.obj(it, op)?);
+        let (port, channel, event, perf) = (self.obj_s(s, p.et)?, self.plain_s(s)?, self.obj_s(s, p.event)?, self.plain_s(s)?);
         self.sched.borrow_mut().protos = Some(SProtos { port, channel, event, perf });
-        let kc = self.key(it, "constructor")?;
-        let kp = self.key(it, "prototype")?;
         for (name, h, len) in [
-            ("setTimeout", set_timeout as HS, 1),
-            ("setInterval", set_interval as HS, 1),
-            ("clearTimeout", clear_timer as HS, 1),
-            ("clearInterval", clear_timer as HS, 1),
-            ("queueMicrotask", queue_microtask as HS, 1),
+            ("setTimeout", set_timeout as HS<E>, 1),
+            ("setInterval", set_interval as HS<E>, 1),
+            ("clearTimeout", clear_timer as HS<E>, 1),
+            ("clearInterval", clear_timer as HS<E>, 1),
+            ("queueMicrotask", queue_microtask as HS<E>, 1),
         ] {
-            let f = self.add_fn_s_obj(it, h, name, len, HostFn::Method)?;
-            let k = self.key(it, name)?;
-            it.define_data(g, k, Value::Object(f), true, true, true)?;
+            let f = self.add_fn_s(s, h, name, len, HostFn::Method)?;
+            s.define_str(g, name, f, Attrs::ALL)?;
         }
-        // interface objects
+        // interface objects. The tag makes `Object.prototype.toString` give `[object MessagePort]`: code that finds the ports of a
+        // message by their tag puts them in the transfer list.
         for (name, proto, ctor) in [
-            ("MessageChannel", channel, Some(message_channel_ctor as HS)),
+            ("MessageChannel", channel, Some(message_channel_ctor as HS<E>)),
             ("MessagePort", port, None),
-            ("MessageEvent", event, None),
         ] {
-            let f = self.add_fn_s_obj(it, ctor.unwrap_or(illegal), name, 0, if ctor.is_some() { HostFn::Ctor } else { HostFn::Method })?;
-            it.define_data(f, kp, Value::Object(proto), false, false, false)?;
-            it.define_data(proto, kc, Value::Object(f), true, false, true)?;
-            let k = self.key(it, name)?;
-            it.define_data(g, k, Value::Object(f), true, false, true)?;
+            self.interface_s(s, proto, name, ctor.unwrap_or(illegal), 0, if ctor.is_some() { HostFn::Ctor } else { HostFn::Method })?;
+            self.tag_s(s, proto, name)?;
         }
-        let acc = |it: &mut Interp<'_>, on: ObjId, name: &str, get: HS, set: Option<HS>| -> R<()> {
-            let key = self.key(it, name)?;
-            let gf = self.add_fn_s_obj(it, get, &format!("get {name}"), 0, HostFn::Method)?;
-            let sf = match set {
-                Some(s) => Some(self.add_fn_s_obj(it, s, &format!("set {name}"), 1, HostFn::Method)?),
-                None => None,
-            };
-            let d = bare_js::heap::PropertyDescriptor { get: Some(Some(gf)), set: Some(sf), enumerable: Some(true), configurable: Some(true), ..Default::default() };
-            match it.heap.define_own_property(on, key, &d) {
-                Ok(_) => Ok(()),
-                Err(e) => Err(it.heap_error(e)),
-            }
-        };
-        let method = |it: &mut Interp<'_>, on: ObjId, name: &str, h: HS, len: u32| -> R<()> {
-            let f = self.add_fn_s_obj(it, h, name, len, HostFn::Method)?;
-            let k = self.key(it, name)?;
-            it.define_data(on, k, Value::Object(f), true, true, true)
-        };
-        method(it, port, "postMessage", port_post_message, 1)?;
-        method(it, port, "start", port_start, 0)?;
-        method(it, port, "close", port_close, 0)?;
-        acc(it, port, "onmessage", port_onmessage, Some(set_port_onmessage))?;
-        for (name, h) in [("data", msg_data as HS), ("origin", msg_origin), ("lastEventId", msg_empty), ("source", msg_source), ("ports", msg_ports)] {
-            acc(it, event, name, h, None)?;
+        self.interface_s(s, event, "MessageEvent", illegal, 0, HostFn::Method)?;
+        let po = self.obj_local(s, port);
+        table!(rows1 = [
+            Row::method(1, "postMessage", 1, port_post_message).enumerable(),
+            Row::method(1, "start", 0, port_start).enumerable(),
+            Row::method(1, "close", 0, port_close).enumerable(),
+            Row::get(2, "onmessage", port_onmessage, Some(set_port_onmessage)),
+        ]);
+        let targets = [po, self.obj_local(s, port)];
+        self.install_rows(s, &targets, &rows1::T::<E>::V)?;
+        for (name, h) in [("data", msg_data as HS<E>), ("origin", msg_origin), ("lastEventId", msg_empty), ("source", msg_source), ("ports", msg_ports)] {
+            self.def_get_at(s, event, name, h, None)?;
         }
-        method(it, perf, "now", performance_now, 0)?;
-        crate::browser_perf::install(self, it, perf)?;
-        let po = self.obj(it, perf)?;
-        let k = self.key(it, "performance")?;
-        it.define_data(g, k, Value::Object(po), true, true, true)?;
+        let pl = self.obj_local(s, perf);
+        self.def_method_l(s, pl, "now", 0, performance_now, true)?;
+        crate::browser_perf::install(self, s, perf)?;
+        let po = self.obj_with_s(s, perf)?;
+        s.define_str(g, "performance", po, Attrs::ALL)?;
         Ok(())
     }
 
     // ------------------------------------------------------------ messages
 
     /// Queue a `message` event for the window: one delivery task. The window is a port of the table with no peer. `data` is already cloned.
-    pub(crate) fn post_window(&self, data: Value, ports: Box<[ObjId]>) -> R<()> {
+    pub(crate) fn post_window(&self, data: E::Raw, ports: Box<[E::Obj]>) -> R<E, ()> {
         self.queue_window(data, ports, crate::browser_basics::MESSAGE_COST, None)
     }
 
@@ -941,9 +981,23 @@ impl Dom {
         self.sched.borrow().limits.max_queued_messages
     }
 
+    /// The most bytes that the queued messages of a page hold (also the bound of the port hub).
+    pub(crate) fn sched_max_message_bytes(&self) -> usize {
+        self.sched.borrow().limits.max_queued_message_bytes
+    }
+
     /// `post_window` with the byte cost, and the sender when the message comes from another page.
-    pub(crate) fn queue_window(&self, data: Value, ports: Box<[ObjId]>, cost: usize, from: Option<Box<Sender>>) -> R<()> {
+    pub(crate) fn queue_window(&self, data: E::Raw, ports: Box<[E::Obj]>, cost: usize, from: Option<Box<Sender<E>>>) -> R<E, ()> {
         let g = *self.global.get().expect("installed");
+        self.queue_port(g, data, ports, cost, from)
+    }
+
+    /// Queue a message at the port `g`, which has no peer: the window or a `BroadcastChannel` (`browser_broadcast.rs`).
+    pub(crate) fn queue_port(&self, g: E::Obj, data: E::Raw, ports: Box<[E::Obj]>, cost: usize, from: Option<Box<Sender<E>>>) -> R<E, ()> {
+        self.queue_delivered(g, data, ports, cost, from, false)
+    }
+
+    pub(crate) fn queue_delivered(&self, g: E::Obj, data: E::Raw, ports: Box<[E::Obj]>, cost: usize, from: Option<Box<Sender<E>>>, error: bool) -> R<E, ()> {
         {
             let s = self.sched.borrow();
             if s.queued >= s.limits.max_queued_messages {
@@ -958,27 +1012,27 @@ impl Dom {
         s.queued += 1;
         s.queued_bytes += cost;
         let p = s.ports.entry(g).or_insert(Port::new(None, true));
-        p.inbox.push_back(Msg { data, bytes: cost, ports, from });
+        p.inbox.push_back(Msg { error, data, bytes: cost, ports, from });
         p.keys.push_back(key);
         Ok(())
     }
 
-    fn new_msg_event(&self, it: &mut Interp<'_>, data: Value, win: bool, moved: Box<[ObjId]>, from: Option<Box<Sender>>) -> R<ObjId> {
+    fn new_msg_event(&self, it: &mut E::Vm, ty: &str, data: E::Raw, win: bool, moved: Box<[E::Obj]>, from: Option<Box<Sender<E>>>) -> R<E, E::Obj> {
         let proto = self.sched.borrow().protos.expect("installed").event;
-        let e = self.new_event_proto(it, "message", false, false, false, proto)?;
+        let e = self.new_event_proto(it, ty, false, false, false, proto)?;
         self.sched.borrow_mut().msg_events.insert(e, MsgEvent { data, moved, ports: None, win, from });
         Ok(e)
     }
 
-    fn port_of<'s>(&self, s: &mut Sc<'s, '_>, this: Local<'s>) -> Res<'s, ObjId> {
-        match obj_id(s, this).filter(|o| self.sched.borrow().ports.contains_key(o)) {
+    fn port_of<'s>(&self, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, E::Obj> {
+        match obj_id::<E>(s, this).filter(|o| self.sched.borrow().ports.contains_key(o)) {
             Some(o) => Ok(o),
             None => Err(s.type_error("Illegal invocation")),
         }
     }
 
     /// Queue a delivery task for each message of `port` that has none, if the port is enabled.
-    fn start_port(&self, port: ObjId) -> R<()> {
+    fn start_port(&self, port: E::Obj) -> R<E, ()> {
         let now = self.now_ms();
         let missing = {
             let s = self.sched.borrow();
@@ -1001,7 +1055,7 @@ impl Dom {
 
     /// The message, its byte cost and the new ports of its transfer list, or the error that `postMessage` throws.
     /// No list: a scalar needs no snapshot.
-    pub(crate) fn clone_payload<'s>(&self, s: &mut Sc<'s, '_>, v: Local<'s>, list: &[ObjId]) -> Res<'s, (Local<'s>, usize, Box<[ObjId]>)> {
+    pub(crate) fn clone_payload<'s>(&self, s: &mut Sc<'s, E>, v: Local<'s>, list: &[E::Obj]) -> Res<'s, (Local<'s>, usize, Box<[E::Obj]>)> {
         if !list.is_empty() {
             let (data, ports, bytes) = crate::browser_navigation_state::clone_with(self, s, v, list)?;
             return Ok((data, 16usize.saturating_add(bytes), ports.into_boxed_slice()));
@@ -1026,7 +1080,7 @@ impl Dom {
     }
 
     /// The transfer argument of `MessagePort.postMessage`: a sequence, or a `{ transfer }` dictionary.
-    fn transfer_arg<'s>(&self, s: &mut Sc<'s, '_>, v: Local<'s>, own: Option<ObjId>) -> Res<'s, Vec<ObjId>> {
+    pub(crate) fn transfer_arg<'s>(&self, s: &mut Sc<'s, E>, v: Local<'s>, own: Option<E::Obj>) -> Res<'s, Vec<E::Obj>> {
         const CTX: &str = "Failed to execute 'postMessage' on 'MessagePort'";
         match s.type_of(v) {
             Type::Undefined | Type::Null => Ok(Vec::new()),
@@ -1044,8 +1098,8 @@ impl Dom {
     /// The items of a transfer list (HTML "StructuredSerializeWithTransfer", step 1). `v` is `undefined`, `null` or an iterable
     /// of objects. Each item is a `MessagePort` or an `ArrayBuffer`, once, and not detached or transferred before; `own` (the port
     /// of `postMessage`) is not allowed. Anything else throws `DataCloneError`. Nothing changes.
-    pub(crate) fn transfer_list<'s>(&self, s: &mut Sc<'s, '_>, v: Local<'s>, own: Option<ObjId>, ctx: &str) -> Res<'s, Vec<ObjId>> {
-        if is_nullish(s, v) {
+    pub(crate) fn transfer_list<'s>(&self, s: &mut Sc<'s, E>, v: Local<'s>, own: Option<E::Obj>, ctx: &str) -> Res<'s, Vec<E::Obj>> {
+        if is_nullish::<E>(s, v) {
             return Ok(Vec::new());
         }
         let Some(iter) = s.iter_open(v)? else {
@@ -1054,13 +1108,13 @@ impl Dom {
         self.transfer_items(s, iter, own)
     }
 
-    fn transfer_items<'s>(&self, s: &mut Sc<'s, '_>, mut iter: Iter<'s>, own: Option<ObjId>) -> Res<'s, Vec<ObjId>> {
-        let mut list: Vec<ObjId> = Vec::new();
+    fn transfer_items<'s>(&self, s: &mut Sc<'s, E>, mut iter: Iter<'s>, own: Option<E::Obj>) -> Res<'s, Vec<E::Obj>> {
+        let mut list: Vec<E::Obj> = Vec::new();
         // The locals of an item are dropped after each step: a long list does not grow the handle stack.
         let base = s.engine().stack_len();
         while let Some(v) = s.iter_next(&mut iter)? {
-            let bad = |d: &Dom, s: &mut Sc<'s, '_>, why: &str| d.dom_err_s(s, "DataCloneError", why);
-            let Some(o) = obj_id(s, v) else { return Err(bad(self, s, "Value not transferable.")) };
+            let bad = |d: &Dom<E>, s: &mut Sc<'s, E>, why: &str| d.dom_err_s(s, "DataCloneError", why);
+            let Some(o) = obj_id::<E>(s, v) else { return Err(bad(self, s, "Value not transferable.")) };
             // A buffer has bytes (empty when detached) and no view; a typed array and a `DataView` have both.
             let buffer = s.bytes(v).is_some() && s.view(v).is_none();
             if !buffer && !self.sched.borrow().ports.contains_key(&o) || self.global.get() == Some(&o) {
@@ -1082,13 +1136,13 @@ impl Dom {
     }
 
     /// Is `o` a port that no transfer has moved?
-    pub(crate) fn port_movable(&self, o: ObjId) -> bool {
+    pub(crate) fn port_movable(&self, o: E::Obj) -> bool {
         self.global.get() != Some(&o) && self.sched.borrow().ports.get(&o).is_some_and(|p| !p.moved)
     }
 
     /// Take the port `o` out of the port table for a transfer. The object stays as a neutered shell. Its queued delivery tasks are
     /// dropped (the new port starts disabled, as in the Standard, and `start_port` queues them again). Returns the key for `make_ports`.
-    pub(crate) fn park_port(&self, o: ObjId) -> u64 {
+    pub(crate) fn park_port(&self, o: E::Obj) -> u64 {
         let mut s = self.sched.borrow_mut();
         let s = &mut *s;
         let mut shell = Port::new(None, false);
@@ -1107,15 +1161,12 @@ impl Dom {
 
     /// New port objects for parked records, in the order of `keys`. Each takes the peer link, the queue and the byte cost of its
     /// record. The peer, if it is not in `keys` too, points to the new object.
-    pub(crate) fn make_ports<'s>(&self, s: &mut Sc<'s, '_>, keys: &[u64]) -> Res<'s, Vec<ObjId>> {
+    pub(crate) fn make_ports<'s>(&self, s: &mut Sc<'s, E>, keys: &[u64]) -> Res<'s, Vec<E::Obj>> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
         if self.sched.borrow().ports.len() + keys.len() > self.sched.borrow().limits.max_ports {
             return Err(self.lim_s(s, "message-ports"));
-        }
-        if self.st.borrow().by_obj.len() + keys.len() > self.lim.max_wrappers {
-            return Err(self.lim_s(s, "dom-wrappers"));
         }
         let proto = self.sched.borrow().protos.expect("installed").port;
         let mut news = Vec::with_capacity(keys.len());
@@ -1124,7 +1175,7 @@ impl Dom {
         }
         let mut st = self.st.borrow_mut();
         let mut sc = self.sched.borrow_mut();
-        let olds: Vec<ObjId> = keys.iter().map(|k| sc.parked[k].0).collect();
+        let olds: Vec<E::Obj> = keys.iter().map(|k| sc.parked[k].0).collect();
         for (k, &new) in keys.iter().zip(&news) {
             let (old, mut rec) = sc.parked.remove(k).expect("parked");
             if let Some(q) = rec.peer {
@@ -1137,7 +1188,7 @@ impl Dom {
                     }
                 }
             }
-            st.by_obj.insert(new, Target::Obj(new));
+            st.add_target(s.engine(), new, Owner::Port(new));
             if let Some(e) = rec.me {
                 sc.ends.insert(e, new);
             }
@@ -1147,13 +1198,13 @@ impl Dom {
     }
 }
 
-fn illegal<'s>(_: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn illegal<'s, E: Eng>(_: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     Err(s.type_error("Illegal constructor"))
 }
 
 // ------------------------------------------------------------------------------------------ timers
 
-fn set_timer<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>, repeat: bool) -> Res<'s, Local<'s>> {
+fn set_timer<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>, repeat: bool) -> Res<'s, Local<'s>> {
     crate::browser_frame::window_this(d, s, this)?;
     let name = if repeat { "setInterval" } else { "setTimeout" };
     let Some(cb) = a.get(0) else {
@@ -1169,8 +1220,8 @@ fn set_timer<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>, repe
         }));
     }
     let n = match a.get(1) {
-        Some(dl) => match bare_js_api::Engine::raw(s.engine(), dl) {
-            Value::Number(n) => n,
+        Some(dl) => match E::kind(bare_js_api::Engine::raw(s.engine(), dl)) {
+            Val::Number(n) => n,
             _ => s.to_number(dl)?,
         },
         None => f64::NAN,
@@ -1198,8 +1249,8 @@ fn set_timer<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>, repe
     s.charge(1 + argc as u64)?;
     let args = if argc == 0 { Vec::new() } else { (2..a.len()).map(|i| TimerArg::new(s, a.get(i).expect("in range"))).collect() };
     let call = TimerCall { cb: s.engine().persist_value(cbv), args };
-    let key = lift(s, d.schedule(now + delay as f64, Task::Timer(id)))?;
-    let cb_obj = if let Value::Object(o) = cbv { Some(o) } else { None };
+    let key = lift::<E, _>(s, d.schedule(now + delay as f64, Task::Timer(id)))?;
+    let cb_obj = if let Val::Object(o) = E::kind(cbv) { Some(o) } else { None };
     let mut sc = d.sched.borrow_mut();
     sc.next_timer = id;
     let rearm = cb_obj.is_some_and(|o| sc.running == Some(o));
@@ -1211,17 +1262,39 @@ fn set_timer<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>, repe
     Ok(s.number(id as f64))
 }
 
-fn set_timeout<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+/// The due time of a timer of a hidden page: the next whole second of the clock, as Chrome aligns the wake-ups of a background tab.
+fn align(due: f64) -> f64 {
+    (due / 1000.0).ceil() * 1000.0
+}
+
+/// Call `cb(arg)` in a new task, as a timer of delay 0 that no script can clear (the callback of `canvas.toBlob`).
+pub(crate) fn queue_call<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, cb: Local<'s>, arg: Local<'s>) -> Res<'s, ()> {
+    let id = {
+        let sc = d.sched.borrow();
+        if sc.timers.len() >= sc.limits.max_timers {
+            return Err(d.lim_s(s, "timers"));
+        }
+        sc.next_timer + 1
+    };
+    let call = TimerCall { cb: s.persist(cb), args: vec![TimerArg::new(s, arg)] };
+    let key = lift::<E, _>(s, d.schedule(d.now_ms(), Task::Timer(id)))?;
+    let mut sc = d.sched.borrow_mut();
+    sc.next_timer = id;
+    sc.timers.insert(id, Timer { call, interval: None, nesting: 1, key: Some(key), period: 0, idle: false });
+    Ok(())
+}
+
+fn set_timeout<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     set_timer(d, s, this, a, false)
 }
 
-fn set_interval<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_interval<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     set_timer(d, s, this, a, true)
 }
 
-fn clear_timer<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn clear_timer<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     crate::browser_frame::window_this(d, s, this)?;
-    let v = arg_s(s, a, 0);
+    let v = arg_s::<E>(s, a, 0);
     let n = s.to_number(v)?;
     let id = to_int32(n);
     let mut sc = d.sched.borrow_mut();
@@ -1234,18 +1307,18 @@ fn clear_timer<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) ->
     Ok(s.undefined())
 }
 
-fn queue_microtask<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn queue_microtask<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     crate::browser_frame::window_this(d, s, this)?;
-    let cb = raw_arg(s, a, 0).unwrap_or(Value::Undefined);
+    let cb = raw_arg::<E>(s, a, 0).unwrap_or(E::undef());
     if !s.engine().is_callable_value(cb) {
         return Err(s.type_error("Failed to execute 'queueMicrotask' on 'Window': parameter 1 is not of type 'Function'."));
     }
-    let r = s.engine().queue_microtask(cb);
-    lift(s, r)?;
+    let r = s.engine().queue_microtask_o(cb);
+    lift::<E, _>(s, r)?;
     Ok(s.undefined())
 }
 
-fn performance_now<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn performance_now<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     // On the virtual clock a read takes a little time, so that a loop that waits for `performance.now()` to pass a value ends.
     if bare_net::vclock::on() {
         bare_net::vclock::advance_by(bare_net::vclock::READ_MS);
@@ -1255,12 +1328,9 @@ fn performance_now<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, _: Args<'s>) -
 
 // ------------------------------------------------------------------------------------------ message ports
 
-fn message_channel_ctor<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn message_channel_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     if d.sched.borrow().ports.len() + 2 > d.sched.borrow().limits.max_ports {
         return Err(d.lim_s(s, "message-ports"));
-    }
-    if d.st.borrow().by_obj.len() + 2 > d.lim.max_wrappers {
-        return Err(d.lim_s(s, "dom-wrappers"));
     }
     let protos = d.sched.borrow().protos.expect("installed");
     let p1 = d.obj_s(s, protos.port)?;
@@ -1275,25 +1345,25 @@ fn message_channel_ctor<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, _: Args<'
     let mut st = d.st.borrow_mut();
     let mut sc = d.sched.borrow_mut();
     for (me, peer) in [(p1, p2), (p2, p1)] {
-        st.by_obj.insert(me, Target::Obj(me));
+        st.add_target(s.engine(), me, Owner::Port(me));
         sc.ports.insert(me, Port::new(Some(peer), false));
     }
     Ok(lc)
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// The ports of a record `c` (made by `clone_state_with`, so still `Transfer::Port`) leave for another page: each becomes a
     /// `Transfer::End`. A port with a peer in this page makes the peer a port with an end here: the pair is split. A port that crossed
     /// before keeps its ends. The messages that wait in the port move with it, as wires, in order. A waiting message that carries ports
     /// is dropped, with one warning (a known limit).
-    pub(crate) fn export_ports<'s>(&self, s: &mut Sc<'s, '_>, c: &mut bare_js_api::Cloned) -> Res<'s, ()> {
+    pub(crate) fn export_ports<'s>(&self, s: &mut Sc<'s, E>, c: &mut bare_js_api::Cloned) -> Res<'s, ()> {
         let xf = c.moved_mut();
         let port_key = |m: &bare_js_api::Moved| match m {
             bare_js_api::Moved::Host(b) => match b.downcast_ref::<Transfer>() {
                 Some(Transfer::Port(k)) => Some(*k),
                 _ => None,
             },
-            bare_js_api::Moved::Buffer(_) => None,
+            bare_js_api::Moved::Buffer(_) | bare_js_api::Moved::Data(_) => None,
         };
         if !xf.iter().any(|m| port_key(m).is_some()) {
             return Ok(());
@@ -1302,7 +1372,7 @@ impl Dom {
             return Err(self.dom_err_s(s, "DataCloneError", "A MessagePort could not move to another page."));
         };
         let page = self.kids.page.get();
-        let mut recs: Vec<(usize, ObjId, Port)> = Vec::new();
+        let mut recs: Vec<(usize, E::Obj, Port<E>)> = Vec::new();
         {
             let mut s = self.sched.borrow_mut();
             for (i, t) in xf.iter().enumerate() {
@@ -1329,11 +1399,11 @@ impl Dom {
                 let data = s.engine().raw_local(&m.data);
                 let cloned = crate::browser_navigation_state::clone_state_with(self, s, data, &[])?;
                 s.engine().stack_truncate(base);
-                ws.push(Wire { cloned, bytes: m.bytes });
+                ws.push(Wire { cloned, bytes: m.bytes, origin: None, error: m.error });
             }
             waiting.push(ws);
         }
-        let olds: Vec<ObjId> = recs.iter().map(|r| r.1).collect();
+        let olds: Vec<E::Obj> = recs.iter().map(|r| r.1).collect();
         let ids: Vec<u64> = recs.iter().map(|r| r.2.me.unwrap_or_else(|| hub.new_end(None))).collect();
         for (j, (i, _, rec)) in recs.iter().enumerate() {
             let me = ids[j];
@@ -1366,15 +1436,12 @@ impl Dom {
 
     /// New port objects for the ends of a message that came from another page, in the order of `ends`. Each port starts disabled and
     /// takes the wires that wait for its end. The page owns the ends from now on.
-    pub(crate) fn import_ends<'s>(&self, s: &mut Sc<'s, '_>, ends: &[(u64, Option<u64>)]) -> Res<'s, Vec<ObjId>> {
+    pub(crate) fn import_ends<'s>(&self, s: &mut Sc<'s, E>, ends: &[(u64, Option<u64>)]) -> Res<'s, Vec<E::Obj>> {
         let Some(hub) = self.kids.hub() else {
             return Err(self.dom_err_s(s, "DataCloneError", "A MessagePort could not move to this page."));
         };
         if self.sched.borrow().ports.len() + ends.len() > self.sched.borrow().limits.max_ports {
             return Err(self.lim_s(s, "message-ports"));
-        }
-        if self.st.borrow().by_obj.len() + ends.len() > self.lim.max_wrappers {
-            return Err(self.lim_s(s, "dom-wrappers"));
         }
         let proto = self.sched.borrow().protos.expect("installed").port;
         let mut news = Vec::with_capacity(ends.len());
@@ -1383,6 +1450,7 @@ impl Dom {
         }
         let page = self.kids.page.get();
         {
+            let it = s.engine();
             let mut st = self.st.borrow_mut();
             let mut s = self.sched.borrow_mut();
             for (&(me, remote), &new) in ends.iter().zip(&news) {
@@ -1393,7 +1461,7 @@ impl Dom {
                     hub.set_owner(me, Some(page));
                     s.ends.insert(me, new);
                 }
-                st.by_obj.insert(new, Target::Obj(new));
+                st.add_target(it, new, Owner::Port(new));
                 s.ports.insert(new, p);
             }
         }
@@ -1406,9 +1474,9 @@ impl Dom {
     }
 
     /// Move the wires that wait for the ends of this page into their ports (the driver calls it when the hub is busy). Returns the count.
-    pub(crate) fn take_wires<'s>(&self, s: &mut Sc<'s, '_>) -> Res<'s, usize> {
+    pub(crate) fn take_wires<'s>(&self, s: &mut Sc<'s, E>) -> Res<'s, usize> {
         let Some(hub) = self.kids.hub() else { return Ok(0) };
-        let ends: Vec<(u64, ObjId)> = self.sched.borrow().ends.iter().map(|(&e, &o)| (e, o)).collect();
+        let ends: Vec<(u64, E::Obj)> = self.sched.borrow().ends.iter().map(|(&e, &o)| (e, o)).collect();
         let mut n = 0;
         for (e, o) in ends {
             n += self.take_end(s, &hub, e, o)?;
@@ -1417,7 +1485,7 @@ impl Dom {
     }
 
     /// The wires of `end` become messages of its port `obj`, in order. A message over the bounds of this page is dropped, with a warning.
-    fn take_end<'s>(&self, s: &mut Sc<'s, '_>, hub: &crate::browser_port_hub::PortHub, end: u64, obj: ObjId) -> Res<'s, usize> {
+    fn take_end<'s>(&self, s: &mut Sc<'s, E>, hub: &crate::browser_port_hub::PortHub, end: u64, obj: E::Obj) -> Res<'s, usize> {
         let mut n = 0;
         while let Some(mut w) = hub.pop(end) {
             n += 1;
@@ -1432,16 +1500,17 @@ impl Dom {
             }
             let bytes = w.bytes;
             let base = s.engine().stack_len();
-            let (data, ports) = crate::browser_navigation_state::materialize_with(self, s, &mut w.cloned)?;
-            let data = s.engine().raw(data);
+            let (data, ports, failed) = self.receive_clone(s, &mut w.cloned)?;
+            let error = failed || w.error;
             s.engine().stack_truncate(base);
             let enabled = self.sched.borrow().ports.get(&obj).is_some_and(|p| p.enabled);
-            let key = if enabled { Some(lift(s, self.schedule(self.now_ms(), Task::Deliver(obj)))?) } else { None };
+            let key = if enabled { Some(lift::<E, _>(s, self.schedule(self.now_ms(), Task::Deliver(obj)))?) } else { None };
             let mut s = self.sched.borrow_mut();
             s.queued += 1;
             s.queued_bytes += bytes;
             if let Some(p) = s.ports.get_mut(&obj) {
-                p.inbox.push_back(Msg { data, bytes, ports: ports.into_boxed_slice(), from: None });
+                let from = w.origin.take().map(|o| Box::new(Sender { origin: o.to_string(), source: None }));
+                p.inbox.push_back(Msg { error, data, bytes, ports: ports.into_boxed_slice(), from });
                 p.keys.extend(key);
             }
         }
@@ -1449,27 +1518,42 @@ impl Dom {
     }
 
     /// A `MessagePort` with no peer (the `port` of a `SharedWorker` that did not start): it takes messages and delivers none.
-    pub(crate) fn new_port(&self, it: &mut Interp<'_>) -> R<ObjId> {
+    pub(crate) fn new_port(&self, it: &mut E::Vm) -> R<E, E::Obj> {
         if self.sched.borrow().ports.len() + 1 > self.sched.borrow().limits.max_ports {
             return Err(self.lim("message-ports"));
         }
-        if self.st.borrow().by_obj.len() + 1 > self.lim.max_wrappers {
-            return Err(self.lim("dom-wrappers"));
-        }
         let protos = self.sched.borrow().protos.expect("installed");
         let p = self.obj(it, protos.port)?;
-        self.st.borrow_mut().by_obj.insert(p, Target::Obj(p));
+        self.st.borrow_mut().add_target(it, p, Owner::Port(p));
         self.sched.borrow_mut().ports.insert(p, Port::new(None, false));
         Ok(p)
     }
+
+    /// Make `o` an enabled port with no peer: a `BroadcastChannel` takes its messages through the port queue. With a port hub, the
+    /// channel also gets an end there, listed under `origin` and `name`, so the other pages of this top page reach it.
+    pub(crate) fn add_broadcast_port(&self, o: E::Obj, origin: &str, name: &str) -> R<E, ()> {
+        let mut s = self.sched.borrow_mut();
+        if s.ports.len() >= s.limits.max_ports {
+            return Err(self.lim("message-ports"));
+        }
+        let mut p = Port::new(None, true);
+        if let Some(hub) = self.kids.hub() {
+            let end = hub.new_end(Some(self.kids.page.get()));
+            hub.join(origin, name, end);
+            p.me = Some(end);
+            s.ends.insert(end, o);
+        }
+        s.ports.insert(o, p);
+        Ok(())
+    }
 }
 
-fn port_post_message<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn port_post_message<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let port = d.port_of(s, this)?;
     let Some(v) = a.get(0) else {
         return Err(s.type_error("Failed to execute 'postMessage' on 'MessagePort': 1 argument required, but only 0 present."));
     };
-    let transfer = arg_s(s, a, 1);
+    let transfer = arg_s::<E>(s, a, 1);
     let list = d.transfer_arg(s, transfer, Some(port))?;
     let remote = d.sched.borrow().ports.get(&port).and_then(|p| p.remote);
     if let Some(end) = remote {
@@ -1492,18 +1576,18 @@ fn port_post_message<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'
         peer
     };
     let enabled = d.sched.borrow().ports[&target].enabled;
-    let key = if enabled { Some(lift(s, d.schedule(now, Task::Deliver(target)))?) } else { None };
+    let key = if enabled { Some(lift::<E, _>(s, d.schedule(now, Task::Deliver(target)))?) } else { None };
     let mut sc = d.sched.borrow_mut();
     sc.queued += 1;
     sc.queued_bytes += bytes;
     let t = sc.ports.get_mut(&target).expect("checked");
-    t.inbox.push_back(Msg { data, bytes, ports: moved, from: None });
+    t.inbox.push_back(Msg { error: false, data, bytes, ports: moved, from: None });
     t.keys.extend(key);
     Ok(s.undefined())
 }
 
 /// `postMessage` of a port whose peer is in another page: the message goes to the hub as data. A missing end drops it.
-fn post_remote<'s>(d: &Dom, s: &mut Sc<'s, '_>, v: Local<'s>, list: &[ObjId], end: u64) -> Res<'s, ()> {
+fn post_remote<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>, list: &[E::Obj], end: u64) -> Res<'s, ()> {
     let Some(hub) = d.kids.hub() else { return Ok(()) };
     if hub.wires() >= d.max_messages() {
         return Err(d.lim_s(s, "messages"));
@@ -1511,22 +1595,23 @@ fn post_remote<'s>(d: &Dom, s: &mut Sc<'s, '_>, v: Local<'s>, list: &[ObjId], en
     let mut cloned = crate::browser_navigation_state::clone_state_with(d, s, v, list)?;
     d.export_ports(s, &mut cloned)?;
     let bytes = 16usize.saturating_add(cloned.cost());
-    if hub.bytes().saturating_add(bytes) > d.sched.borrow().limits.max_queued_message_bytes {
-        return Err(d.lim_s(s, "message-bytes"));
-    }
-    if let Err(w) = hub.push(end, Wire { cloned, bytes }) {
+    let max_bytes = d.sched.borrow().limits.max_queued_message_bytes;
+    if let Err((w, limit)) = hub.push(end, Wire { cloned, bytes, origin: None, error: false }, d.max_messages(), max_bytes) {
         hub.release(w.cloned.moved());
+        if let Some(limit) = limit {
+            return Err(d.lim_s(s, limit));
+        }
     }
     Ok(())
 }
 
-fn port_start<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn port_start<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let port = d.port_of(s, this)?;
-    lift(s, d.start_port(port))?;
+    lift::<E, _>(s, d.start_port(port))?;
     Ok(s.undefined())
 }
 
-fn port_close<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn port_close<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let port = d.port_of(s, this)?;
     let mut sc = d.sched.borrow_mut();
     let p = sc.ports.get_mut(&port).expect("checked");
@@ -1544,7 +1629,7 @@ fn port_close<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> 
     Ok(s.undefined())
 }
 
-fn port_onmessage<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn port_onmessage<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let port = d.port_of(s, this)?;
     let Some(id) = d.sched.borrow().ports[&port].handler else { return Ok(s.null()) };
     let st = d.st.borrow();
@@ -1554,9 +1639,9 @@ fn port_onmessage<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>)
     }
 }
 
-fn set_port_onmessage<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_port_onmessage<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let port = d.port_of(s, this)?;
-    let v = arg_s(s, a, 0);
+    let v = arg_s::<E>(s, a, 0);
     let cb = s.is_callable(v).then_some(v);
     let t = Target::Obj(port);
     let old = d.sched.borrow().ports[&port].handler;
@@ -1579,13 +1664,7 @@ fn set_port_onmessage<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<
             d.sched.borrow_mut().ports.get_mut(&port).expect("checked").handler = None;
         }
         (None, Some(cb)) => {
-            if st.n_listeners >= d.lim.max_listeners {
-                return Err(d.lim_s(s, "dom-listeners"));
-            }
             let list = st.listeners.entry(t).or_default();
-            if list.len() >= d.lim.max_listeners_per_target {
-                return Err(d.lim_s(s, "dom-listeners-per-target"));
-            }
             st.next_id += 1;
             let id = st.next_id;
             list.push(Listener { id, ty: "message".into(), cb: s.trace_ref(cb), capture: false, once: false, passive: false, handler: false });
@@ -1597,15 +1676,15 @@ fn set_port_onmessage<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<
     }
     }
     if cb.is_some() {
-        lift(s, d.start_port(port))?;
+        lift::<E, _>(s, d.start_port(port))?;
     }
     Ok(s.undefined())
 }
 
 // ------------------------------------------------------------------------------------------ MessageEvent
 
-fn msg_event<'s, T>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, f: impl FnOnce(&mut MsgEvent) -> T) -> Res<'s, T> {
-    if let Some(o) = obj_id(s, this)
+fn msg_event<'s, T, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, f: impl FnOnce(&mut MsgEvent<E>) -> T) -> Res<'s, T> {
+    if let Some(o) = obj_id::<E>(s, this)
         && let Some(e) = d.sched.borrow_mut().msg_events.get_mut(&o)
     {
         return Ok(f(e));
@@ -1614,26 +1693,26 @@ fn msg_event<'s, T>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, f: impl FnOnce
 }
 
 /// The local of a raw value that the scheduler holds.
-fn local_of<'s>(s: &mut Sc<'s, '_>, v: Value) -> Local<'s> {
+fn local_of<'s, E: Eng>(s: &mut Sc<'s, E>, v: E::Raw) -> Local<'s> {
     bare_js_api::Engine::raw_local(s.engine(), &v)
 }
 
-fn msg_data<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn msg_data<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let v = msg_event(d, s, this, |e| e.data)?;
-    Ok(local_of(s, v))
+    Ok(local_of::<E>(s, v))
 }
 
-fn msg_empty<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn msg_empty<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     msg_event(d, s, this, |_| ())?;
     d.js_str_s(s, "")
 }
 
-fn msg_origin<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn msg_origin<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let (win, from) = msg_event(d, s, this, |e| (e.win, e.from.as_ref().map(|f| f.origin.clone())))?;
     d.js_str_s(s, &from.unwrap_or_else(|| if win { d.window_origin() } else { String::new() }))
 }
 
-fn msg_source<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn msg_source<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let (win, from) = msg_event(d, s, this, |e| (e.win, e.from.as_ref().map(|f| f.source)))?;
     Ok(match from {
         Some(Some(src)) => d.obj_local(s, src),
@@ -1642,11 +1721,11 @@ fn msg_source<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> 
     })
 }
 
-fn msg_ports<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn msg_ports<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     if let Some(v) = msg_event(d, s, this, |e| e.ports)? {
-        return Ok(local_of(s, v));
+        return Ok(local_of::<E>(s, v));
     }
-    let moved: Vec<ObjId> = msg_event(d, s, this, |e| e.moved.to_vec())?;
+    let moved: Vec<E::Obj> = msg_event(d, s, this, |e| e.moved.to_vec())?;
     let items: Vec<Local<'s>> = moved.into_iter().map(|o| d.obj_local(s, o)).collect();
     let arr = s.new_array(&items)?;
     s.set_integrity(arr, true)?;
@@ -1657,7 +1736,7 @@ fn msg_ports<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> R
 
 // ------------------------------------------------------------------------------------------ the driver
 
-impl Browser {
+impl<E: Eng> Browser<E> {
     /// Limits of the scheduler. Set them before scripts run.
     pub fn set_sched_limits(&mut self, l: SchedLimits) {
         self.dom.sched.borrow_mut().limits = l;
@@ -1669,10 +1748,6 @@ impl Browser {
         self.dom.sched.borrow_mut().virtual_now = Some(now);
         // The benchmark clock (`bare_net::vclock`) is one for the process: `Date.now()` reads it too, and a read takes a little time.
         if bare_net::vclock::on() {
-            bare_js::eval::set_host_wall_clock(|| {
-                bare_net::vclock::advance_by(bare_net::vclock::READ_MS);
-                bare_net::vclock::epoch_ms()
-            });
             let _ = self.it.set_wall_clock(WallClock::Host);
         }
     }
@@ -1680,13 +1755,13 @@ impl Browser {
     /// Like `use_virtual_clock`, starting at `t` ms. `t` must not be before the time the page has seen: the virtual time, or the last
     /// reading of the monotonic clock. Time never goes back for the page. Real time that passed before its first reading is not a
     /// reading, so the start does not depend on how long building the page took.
-    pub fn use_virtual_clock_at(&mut self, t: f64) -> R<()> {
+    pub fn use_virtual_clock_at(&mut self, t: f64) -> R<E, ()> {
         let seen = {
             let s = self.dom.sched.borrow();
             s.virtual_now.unwrap_or(s.last_read.get())
         };
         if !t.is_finite() || t < seen {
-            return Err(Error::Unsupported(unsupported("the virtual clock cannot start before the current time")));
+            return Err(Fault::Unsupported("the virtual clock cannot start before the current time"));
         }
         self.dom.sched.borrow_mut().virtual_now = Some(t);
         Ok(())
@@ -1706,7 +1781,7 @@ impl Browser {
 
     /// Fix the wall clock at `epoch_ms` (a whole number of ms within +-8.64e15, else `Unsupported`). It stays there until the driver
     /// sets another value. It may move backward, as a real wall clock can. For deterministic tests.
-    pub fn use_virtual_wall_clock_at(&mut self, epoch_ms: f64) -> R<()> {
+    pub fn use_virtual_wall_clock_at(&mut self, epoch_ms: f64) -> R<E, ()> {
         self.it.set_wall_clock(WallClock::Virtual(epoch_ms))
     }
 
@@ -1722,7 +1797,7 @@ impl Browser {
 
     /// Due time of the earliest queued task.
     pub fn next_scheduled_due(&self) -> Option<f64> {
-        let own = self.dom.next_due();
+        let own = self.own_scheduled_due();
         if !self.dom.kids.any() {
             return own;
         }
@@ -1733,8 +1808,28 @@ impl Browser {
         }
     }
 
+    fn own_scheduled_due(&self) -> Option<f64> {
+        match (self.dom.next_due(), self.shared_wait_due()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn shared_wait_due(&self) -> Option<f64> {
+        let delay = self.it.shared_wait_delay()?;
+        // The virtual scheduler can advance its own timers only. Waiter timeouts
+        // use a real monotonic clock shared by agents.
+        if !delay.is_zero() && self.uses_virtual_clock() {
+            return None;
+        }
+        Some(self.now() + delay.as_secs_f64() * 1000.0)
+    }
+
     /// Does a queued task due at `limit` ms or before keep the page from being settled? See "Settled" in the header.
     pub fn blocks_settle(&self, limit: f64) -> bool {
+        if self.shared_wait_due().is_some_and(|due| due <= limit) {
+            return true;
+        }
         let s = self.dom.sched.borrow();
         s.tasks.iter().take_while(|(k, _)| f64::from_bits(k.0) <= limit).any(|(_, t)| !s.skips(t)) || self.dom.kids.blocks(&self.dom, limit)
     }
@@ -1784,29 +1879,29 @@ impl Browser {
     /// Run at most `max_tasks` tasks that are due on the current clock, oldest first, then return. It does not wait.
     /// A task that throws is reported and the pump goes on. Any other error ends the pump and every later pump
     /// returns it without running JS. Collect between pumps in a long run (events are freed only by `collect`).
-    pub fn run_scheduled_tasks(&mut self, max_tasks: usize) -> R<Pump> {
+    pub fn run_scheduled_tasks(&mut self, max_tasks: usize) -> R<E, Pump> {
         self.pump(max_tasks, None)
     }
 
     /// Virtual clock only: run every task due up to time `t` (ms), stepping the clock to each task's due time,
     /// then set the clock to `t`. Stops early at `max_tasks` (`capped`); call again to go on.
-    pub fn advance_to(&mut self, t: f64, max_tasks: usize) -> R<Pump> {
+    pub fn advance_to(&mut self, t: f64, max_tasks: usize) -> R<E, Pump> {
         if !t.is_finite() || t < 0.0 {
-            return Err(Error::Unsupported(unsupported("advance_to needs a finite non-negative time")));
+            return Err(Fault::Unsupported("advance_to needs a finite non-negative time"));
         }
         if self.dom.sched.borrow().virtual_now.is_none() {
-            return Err(Error::Unsupported(unsupported("advance_to on the monotonic clock")));
+            return Err(Fault::Unsupported("advance_to on the monotonic clock"));
         }
         self.pump(max_tasks, Some(t))
     }
 
     /// `advance_to(now + ms)`.
-    pub fn advance_time(&mut self, ms: f64, max_tasks: usize) -> R<Pump> {
+    pub fn advance_time(&mut self, ms: f64, max_tasks: usize) -> R<E, Pump> {
         let t = self.dom.now_ms() + ms;
         self.advance_to(t, max_tasks)
     }
 
-    fn pump(&mut self, max: usize, target: Option<f64>) -> R<Pump> {
+    fn pump(&mut self, max: usize, target: Option<f64>) -> R<E, Pump> {
         let dom = self.dom.clone();
         if let Some(e) = dom.sched.borrow().halted {
             return Err(e);
@@ -1820,13 +1915,13 @@ impl Browser {
         r
     }
 
-    fn pump_inner(&mut self, dom: &Dom, max: usize, target: Option<f64>) -> R<Pump> {
+    fn pump_inner(&mut self, dom: &Dom<E>, max: usize, target: Option<f64>) -> R<E, Pump> {
         let mut ids = bare_observe::process::context();
         ids.document = self.observe_document;
         let _context = bare_observe::process::enter(ids);
         let _observe = bare_observe::process::span("scheduler", "pump");
         // An empty queue can still carry a sticky failed-job error.
-        self.it.host_scope(|it| it.host_checkpoint().map(|_| ()))?;
+        self.it.host_scope_o(|it| it.host_checkpoint().map(|_| ()))?;
         let mut ran = 0usize;
         let mut capped = false;
         loop {
@@ -1839,8 +1934,21 @@ impl Browser {
                 dom.schedule(dom.now_ms() + 16.0, Task::Scroll)?;
             }
             if ran >= max {
-                capped = dom.next_due().is_some_and(|d| d <= upto);
+                capped = dom.next_due().is_some_and(|d| d <= upto)
+                    || self.it.shared_wait_delay().is_some_and(|delay| delay.is_zero());
                 break;
+            }
+            if self.it.shared_wait_delay().is_some_and(|delay| delay.is_zero())
+                && self.it.host_scope_o(|it| {
+                    if !it.deliver_shared_wait()? {
+                        return Ok(false);
+                    }
+                    it.host_checkpoint()?;
+                    Ok(true)
+                })?
+            {
+                ran += 1;
+                continue;
             }
             let Some((due, run)) = dom.pop_due(upto) else { break };
             if target.is_some() {
@@ -1873,14 +1981,14 @@ impl Browser {
              Field("tasks", Scalar::U64(s.tasks.len() as u64)), Field("messages", Scalar::U64(s.queued as u64)),
              Field("message_bytes", Scalar::U64(s.queued_bytes as u64))]
         });
-        Ok(Pump { ran, capped, next_due: dom.next_due() })
+        Ok(Pump { ran, capped, next_due: self.own_scheduled_due() })
     }
 }
 
 // ------------------------------------------------------------------------------------------ arena reclaim (`browser_reclaim.rs`)
 
 /// The nodes that queued tasks name.
-pub(crate) fn held(d: &Dom, out: &mut Vec<NodeId>) {
+pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
     out.extend(d.sched.borrow().tasks.values().filter_map(|t| match t {
         Task::Select(n) | Task::SelectionChange(n) | Task::Media(n, ..) | Task::Toggle(n, ..) => Some(*n),
         _ => None,

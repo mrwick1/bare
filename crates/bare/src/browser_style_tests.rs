@@ -1,12 +1,14 @@
 //! Tests of `browser_style`: `HTMLElement.style` / `CSSStyleDeclaration` over the native `style` attribute.
 //! Expectations come from the CSSOM and HTML standards, read by hand. Node has no DOM, so it is not an oracle here.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::browser_style::StyleLimits;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
+use bare_vex::value::Value;
 
 const PAGE: &str = "<!doctype html><html><head></head><body><div id=a style='color: red; margin: 0'></div><p id=b></p></body></html>";
 
@@ -17,10 +19,10 @@ fn at(page: &str) -> Browser {
 fn show(b: &mut Browser, r: Result<Value, Error>) -> String {
     match r {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
         Err(Error::Throw(v)) => format!("throw-value:{}", b.it.display(v)),
         Err(Error::Limit(l)) => format!("limit:{l:?}"),
-        Err(Error::Unsupported(u)) => format!("unsupported:{}", u.what),
+        Err(Error::Unsupported(u)) => format!("unsupported:{}", u),
         Err(e) => format!("other:{e:?}"),
     }
 }
@@ -39,7 +41,7 @@ fn react_prefix_probe_shape() {
 }
 
 fn lim(name: &'static str) -> String {
-    format!("limit:{:?}", bare_js::eval::LimitKind::Host(name))
+    format!("limit:{:?}", crate::js_limits::LimitKind::Host(name))
 }
 
 fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -302,7 +304,7 @@ fn conversions_run_before_the_block_is_read() {
     assert_eq!(js(&mut b, "s.color = { toString: function () { return 'blue'; } }; s.color"), "blue");
     // Lone surrogates cannot be stored.
     let r = js(&mut b, "s.setProperty('color', '\\uD800')");
-    assert!(r.starts_with("unsupported:"), "{r}");
+    assert!(r.starts_with("throw:NotSupportedError:"), "{r}");
     assert_eq!(js(&mut b, "a.getAttribute('style')"), "width: 1px; color: blue;");
 }
 
@@ -411,13 +413,10 @@ fn caps_are_uncatchable_and_checked_before_growth() {
     js(&mut b, A);
     js(&mut b, &format!("a.setAttribute('style', 'color:red;{}')", " ".repeat(200_000)));
     assert_eq!(js(&mut b, "s.length"), "limit:Steps");
-    // The native text cap stays: writes add text to the arena, which never shrinks.
-    let doc = tree::parse(PAGE);
-    let cap = doc.text_bytes() + 300;
-    let mut b = Browser::new(doc, BrowserLimits { max_text_bytes: cap, ..Default::default() }, EvalLimits::default(), HeapLimits::default()).unwrap();
+    // Many writes in one task have no text cap.
+    let mut b = at(PAGE);
     js(&mut b, A);
-    assert_eq!(js(&mut b, "try { for (var i = 0; i < 100; i++) s.setProperty('--v', 'value number ' + i); 'ok' } catch (e) { 'caught' }"), lim("dom-text"));
-    assert!(b.stats().text_bytes <= cap);
+    assert_eq!(js(&mut b, "try { for (var i = 0; i < 100; i++) s.setProperty('--v', 'value number ' + i); 'ok' } catch (e) { 'caught' }"), "ok");
 }
 
 #[test]
@@ -604,7 +603,7 @@ fn lone_surrogates_are_refused_at_every_entry() {
         "s.setProperty('--a', '\\uD800')", "s.setProperty('\\uD800', '')", "a.style = '\\uD800'", "s.color = {toString: function () { return 'x\\uD800y'; }}",
     ] {
         let r = js(&mut b, src);
-        assert!(r.starts_with("unsupported:"), "{src}: {r}");
+        assert!(r.starts_with("throw:NotSupportedError:"), "{src}: {r}");
         assert_eq!(attr(&mut b), "color: red;", "{src}");
     }
     // A valid pair is stored and read back.
@@ -881,5 +880,5 @@ fn prototype_key_order() {
     assert_eq!(l.len(), EXPECTED_NAMES, "{names}");
     assert_eq!(js(&mut b, "Object.getOwnPropertyNames(Object.getPrototypeOf(getComputedStyle(document.body))).length"), COMPUTED_NAMES.to_string());
 }
-const EXPECTED_NAMES: usize = 260;
-const COMPUTED_NAMES: usize = 262;
+const EXPECTED_NAMES: usize = 268;
+const COMPUTED_NAMES: usize = 270;

@@ -17,10 +17,14 @@
 //! navigations that they start), and the window sleeps until the next one (`App::tick`). A page with no queued task wakes for nothing.
 //!
 //! Gaps: a file path has no session, so only a URL window is interactive; checkbox and radio boxes and `<input>` button
-//! labels are not drawn (the paint crate draws controls, S4 topic 3); a textarea draws the lines that end with a line feed (no wrap, no scroll,
-//! and a click maps to the line under the pointer); a long value scrolls to keep the caret in view but a
+//! labels are not drawn (the paint crate draws controls, S4 topic 3); a textarea wraps its lines at the box width (at a space, else at a
+//! letter) and scrolls by `area_top`: the caret stays in view, and the wheel scrolls a focused textarea before the page. Up, Down, Home and
+//! End move by visual line (`line_move`). Gaps there: the driver (`browser_drive.rs`) maps a press with no scroll; Up and Down do not keep
+//! the x across moves. A long single-line value scrolls to keep the caret in view but a
 //! click is mapped with the same scroll, so a click right after a scroll can be off by a few pixels at the field edge.
 
+use crate::eng::Eng;
+use crate::browser_any::{AnyBrowser, AnyFault};
 use crate::browser::{Browser, Report, Survive};
 use crate::browser_dom::input_kind;
 use crate::browser_session::{Session, SessionConfig, SessionStop};
@@ -43,14 +47,22 @@ pub use crate::browser_navigation_storage::StorageState;
 /// The fragments and the page bars of a frame made from nothing.
 type Fresh = (Vec<Fragment>, (bool, bool));
 
+/// The render of a page, for `diagnose` (`Page::render_state`).
+pub enum RenderState {
+    Ok,
+    NoFrame,
+    WaitingSheet(Duration),
+    Failed(String),
+}
+
 /// Where the page comes from. A session reloads on a link click; a bare browser (tests) does not.
 pub enum Source {
     Session(Box<Session>),
-    Browser(Box<Browser>),
+    Browser(Box<AnyBrowser>),
 }
 
 impl Source {
-    pub(crate) fn browser(&mut self) -> Option<&mut Browser> {
+    pub(crate) fn browser(&mut self) -> Option<&mut AnyBrowser> {
         match self {
             Source::Session(s) => s.browser(),
             Source::Browser(b) => Some(b),
@@ -103,6 +115,9 @@ pub struct Page {
     /// The key at which the last render stopped for a style sheet that is not supplied yet: no frame, and no new try until the key moves
     /// (a supplied sheet, a changed document or window). A try with the same inputs gives the same answer.
     waiting_sheet: Option<(usize, [u64; 8])>,
+    /// When `waiting_sheet` was set, and when the last layout was made (`render_state`, `layout_age`): for `diagnose`.
+    waiting_since: Option<Instant>,
+    laid_at: Option<Instant>,
     /// The renders (cascade and layout) of the page so far, and the cascades that kept the layout. `kept`: the renders that
     /// styled and laid out only what changed (`Browser::refresh`); they are in `renders` too.
     pub renders: u64,
@@ -131,12 +146,16 @@ pub struct Page {
     pub whole: usize,
     /// The text fields of `frame` in `band`, with their fragments, found when its display list was built.
     inputs: Vec<(NodeId, u32)>,
+    /// For each textarea that scrolled: how far down it is, and the caret that it kept in view last (`u32::MAX`: none yet).
+    area_top: std::collections::HashMap<NodeId, (f32, u32)>,
     /// Listener errors and render errors, kept for tests. The first of each also goes to stderr, unless `quiet`.
     pub errors: Vec<String>,
     /// Print nothing (a test driver: it reports the errors itself, through its redacting filter).
     pub quiet: bool,
-    /// Does a wake (`wake_on_done`) tell the loop that a job ended?
-    woken: bool,
+    /// The hook of `wake_on_done`: a wake tells the loop that a job ended.
+    woken: Option<bare_net::parallel::EndHook>,
+    /// Saves the cookies and `localStorage` of the session to a profile (`open_in_with`): in `tick`, and when the page drops.
+    pub(crate) saver: Option<crate::profile::Saver>,
     pub(crate) started: Instant,
     pub first_frame: Option<Duration>,
     /// The rounds of the window loop that hosts this page for a driver (`control::Remote`), since a job last took them.
@@ -187,8 +206,83 @@ struct Field {
     /// What is drawn: the value, or bullets for a password.
     text: String,
     scroll: f32,
-    /// A textarea: the lines of `text` are drawn one under the other from the top of the box.
+    /// A textarea: the lines of `text` are wrapped at `w` and drawn one under the other from the top of the box, scrolled by `top`.
     area: bool,
+    /// The size of the content box (a textarea: without the scrollbar that layout reserves).
+    w: f32,
+    h: f32,
+}
+
+/// One visual line of a textarea: the UTF-16 offsets `start..end` of its text and the byte range `from..to` of the same text. A space
+/// where the line wraps stays at the end of its line. `last`: a line feed or the end of the value follows it.
+struct Vline {
+    start: u32,
+    end: u32,
+    from: usize,
+    to: usize,
+    last: bool,
+}
+
+impl Vline {
+    /// The caret offset in this line that is nearest to `x` pixels from its left. On a wrapped line it stays before the space that wraps.
+    fn stop(&self, text: &str, x: f32, m: &Metrics) -> u32 {
+        (self.start + offset_at(&text[self.from..self.to], x, m)).min(self.last_stop(text))
+    }
+
+    /// The last caret offset of this line: its `end`, or the one before a space that wraps.
+    fn last_stop(&self, text: &str) -> u32 {
+        self.end - (!self.last && text[self.from..self.to].ends_with(' ')) as u32
+    }
+}
+
+/// The visual lines of a textarea text: each line feed ends a line, and a line that is wider than `w` breaks after its last space that
+/// fits, or else before the character that does not fit. Each line holds at least one character.
+fn wrap(text: &str, w: f32, m: &Metrics) -> Vec<Vline> {
+    let mut out = Vec::new();
+    let (mut u, mut b) = (0u32, 0usize);
+    for hard in text.split('\n') {
+        let ((mut ls, mut lb), (mut cu, mut cb)) = ((u, b), (u, b));
+        let (mut x, mut brk) = (0.0, None);
+        for c in hard.chars() {
+            let cw = m.px(font::width_of(m.face, c));
+            // A space that does not fit hangs at the end of its line.
+            if c != ' ' && x + cw > w && cu > ls {
+                let (bu, bb) = brk.take().unwrap_or((cu, cb));
+                out.push(Vline { start: ls, end: bu, from: lb, to: bb, last: false });
+                (ls, lb) = (bu, bb);
+                x = x_of(&text[lb..cb], u32::MAX, m);
+            }
+            x += cw;
+            cu += c.len_utf16() as u32;
+            cb += c.len_utf8();
+            if c == ' ' {
+                brk = Some((cu, cb));
+            }
+        }
+        out.push(Vline { start: ls, end: cu, from: lb, to: cb, last: true });
+        (u, b) = (cu + 1, cb + 1);
+    }
+    out
+}
+
+/// How far a textarea is scrolled, after its caret may have moved: from the scroll `top` and the caret `seen` last, the new pair. The caret
+/// `end` comes into view if it is not the one seen last, and the scroll stays inside the text.
+fn reveal(f: &Field, end: Option<u32>, (mut top, seen): (f32, u32)) -> (f32, u32) {
+    let (lines, lh) = (wrap(&f.text, f.w, &f.m), f.m.normal_line_height());
+    if let Some(e) = end.filter(|&e| e != seen) {
+        let i = line_of(&lines, e) as f32;
+        if i * lh < top {
+            top = i * lh;
+        } else if (i + 1.0) * lh > top + f.h {
+            top = (i + 1.0) * lh - f.h;
+        }
+    }
+    (top.ceil().clamp(0.0, (lines.len() as f32 * lh - f.h).max(0.0).ceil()), end.unwrap_or(seen))
+}
+
+/// The line that holds the boundary `at`: a boundary where a line wraps belongs to the line after it.
+fn line_of(lines: &[Vline], at: u32) -> usize {
+    lines.iter().position(|l| at < l.end || (at == l.end && l.last)).unwrap_or(lines.len() - 1)
 }
 
 /// The box of `n` in `f`, if it has one.
@@ -197,7 +291,7 @@ fn box_of(f: &Frame, n: NodeId) -> Option<&Fragment> {
 }
 
 /// The text field geometry of `n`, an `<input>` or a `<textarea>` with the box `frag`.
-fn field(f: &Frame, doc: &Document, n: NodeId, frag: &Fragment, text: &str, focus_end: Option<u32>) -> Option<Field> {
+fn field(f: &Frame, doc: &Document, n: NodeId, frag: &Fragment, text: &str, focus_end: Option<u32>, top: f32) -> Option<Field> {
     let style = f.styles.style(n)?;
     let px = |p| style.px(p).max(0.0);
     let m = Metrics::of(style);
@@ -207,11 +301,16 @@ fn field(f: &Frame, doc: &Document, n: NodeId, frag: &Fragment, text: &str, focu
     let h = (frag.rect.h - px(Property::BorderTopWidth) - px(Property::BorderBottomWidth) - px(Property::PaddingTop) - px(Property::PaddingBottom)).max(0.0);
     let line = m.normal_line_height();
     let area = doc.is_html(n, "textarea");
-    let baseline = if area { (y0 + m.ascent).round() as i32 } else { (y0 + (h - line) / 2.0 + m.ascent).round() as i32 };
+    // The scrollbar of a textarea takes room inside its box: the text wraps before it.
+    let (w, h) = match f.areas.get(n).filter(|_| area) {
+        Some(a) => (w - (a.pad.w - a.client().0), h - (a.pad.h - a.client().1)),
+        None => (w, h),
+    };
+    let baseline = if area { (y0 + m.ascent - top).round() as i32 } else { (y0 + (h - line) / 2.0 + m.ascent).round() as i32 };
     let shown = if !area && input_kind(doc, n) == "password" { "•".repeat(text.chars().count()) } else { text.to_string() };
     let scroll = focus_end.filter(|_| !area).map_or(0.0, |e| (x_of(&shown, e, &m) - w + 1.0).max(0.0));
     let clip = IRect { x0: x.floor() as i32, y0: y0.floor() as i32, x1: (x + w).ceil() as i32, y1: (y0 + h).ceil() as i32 };
-    Some(Field { x, baseline, clip, m, color: argb(style.color(Property::TextColor)), text: shown, scroll, area })
+    Some(Field { x, baseline, clip, m, color: argb(style.color(Property::TextColor)), text: shown, scroll, area, w, h })
 }
 
 /// Move the geometry of field `n` to where it is drawn now: the page and the scroll containers around it have offsets, and
@@ -244,53 +343,72 @@ fn place(f: &Frame, doc: &Document, scroll: &Scroll, n: NodeId, fld: &mut Field)
     fld.clip = clip.map_or(moved, |k| moved.intersect(k));
 }
 
-/// The caret offset for a press at (`x`, `y`) in text field `n`, on the layout `fr`.
-pub(crate) fn caret_in(b: &mut Browser, fr: &Frame, n: NodeId, x: f64, y: f64) -> Option<u32> {
+/// The caret offset for a press at (`x`, `y`) in text field `n`, on the layout `fr`. `top`: how far a textarea is scrolled.
+pub(crate) fn caret_in<E: Eng>(b: &mut Browser<E>, fr: &Frame, n: NodeId, x: f64, y: f64, top: f32) -> Option<u32> {
     let value = b.input_value(n)?;
     let focus_end = b.input_selection(n).map(|s| s.1);
     let doc = b.document();
     let doc = doc.borrow();
-    let mut f = field(fr, &doc, n, box_of(fr, n)?, &value, focus_end)?;
+    let mut f = field(fr, &doc, n, box_of(fr, n)?, &value, focus_end, top)?;
     place(fr, &doc, &b.scroll(), n, &mut f);
     if f.area {
-        // The line under the pointer (the last one for a point below the text), then the offset inside it.
+        // The visual line under the pointer (the last one for a point below the text), then the offset inside it.
+        let lines = wrap(&f.text, f.w, &f.m);
         let line = ((y as f32 - (f.baseline as f32 - f.m.ascent)) / f.m.normal_line_height()).floor().max(0.0) as usize;
-        let (mut start, mut pick) = (0, ("", 0));
-        for (i, t) in f.text.split('\n').enumerate() {
-            pick = (t, start);
-            if i == line {
-                break;
-            }
-            start += t.encode_utf16().count() as u32 + 1;
-        }
-        return Some(pick.1 + offset_at(pick.0, x as f32 - f.x, &f.m));
+        return Some(lines[line.min(lines.len() - 1)].stop(&f.text, x as f32 - f.x, &f.m));
     }
     Some(offset_at(&f.text, x as f32 - f.x + f.scroll, &f.m))
 }
 
 /// The window point of the boundary `at` of the text of field `n`, on the layout `fr`: the inverse of `caret_in`.
-pub(crate) fn point_in(b: &mut Browser, fr: &Frame, n: NodeId, at: u32) -> Option<(f64, f64)> {
+pub(crate) fn point_in<E: Eng>(b: &mut Browser<E>, fr: &Frame, n: NodeId, at: u32, top: f32) -> Option<(f64, f64)> {
     let value = b.input_value(n)?;
     let focus_end = b.input_selection(n).map(|s| s.1);
     let doc = b.document();
     let doc = doc.borrow();
-    let mut f = field(fr, &doc, n, box_of(fr, n)?, &value, focus_end)?;
+    let mut f = field(fr, &doc, n, box_of(fr, n)?, &value, focus_end, top)?;
     place(fr, &doc, &b.scroll(), n, &mut f);
     let top = f.baseline as f32 - f.m.ascent;
     let lh = f.m.normal_line_height();
     if f.area {
-        let (mut line, mut start) = (0, 0);
-        for t in f.text.split('\n') {
-            let end = start + t.encode_utf16().count() as u32;
-            if at <= end {
-                return Some(((f.x + x_of(t, at - start, &f.m)) as f64, (top + (line as f32 + 0.5) * lh) as f64));
-            }
-            line += 1;
-            start = end + 1;
-        }
-        return None;
+        let lines = wrap(&f.text, f.w, &f.m);
+        let i = line_of(&lines, at);
+        let l = &lines[i];
+        return Some(((f.x + x_of(&f.text[l.from..l.to], at.saturating_sub(l.start), &f.m)) as f64, (top + (i as f32 + 0.5) * lh) as f64));
     }
     Some(((f.x - f.scroll + x_of(&f.text, at, &f.m)) as f64, (top + lh / 2.0) as f64))
+}
+
+/// The caret offset that `key` (Up, Down, Home or End) gives in textarea `n`, from the visual lines, on the layout `fr`. Up and Down keep
+/// the x of the caret; on the first line Up goes to the start of the value, and on the last Down goes to its end. `None`: not a textarea.
+pub(crate) fn line_move<E: Eng>(b: &mut Browser<E>, fr: &Frame, n: NodeId, key: &str) -> Option<u32> {
+    let value = b.input_value(n)?;
+    let sel = b.input_selection(n)?;
+    let doc = b.document();
+    let doc = doc.borrow();
+    let f = field(fr, &doc, n, box_of(fr, n)?, &value, None, 0.0).filter(|f| f.area)?;
+    let lines = wrap(&f.text, f.w, &f.m);
+    let at = if sel.2 == "backward" { sel.0 } else { sel.1 };
+    let i = line_of(&lines, at);
+    let l = &lines[i];
+    let x = || x_of(&f.text[l.from..l.to], at.saturating_sub(l.start), &f.m);
+    Some(match key {
+        "Home" => l.start,
+        "End" => l.last_stop(&f.text),
+        "ArrowUp" if i == 0 => 0,
+        "ArrowUp" => lines[i - 1].stop(&f.text, x(), &f.m),
+        _ if i + 1 == lines.len() => l.end,
+        _ => lines[i + 1].stop(&f.text, x(), &f.m),
+    })
+}
+
+/// How far textarea `n` can scroll, on the layout `fr`: the height of its visual lines less the height of its box.
+pub(crate) fn area_max<E: Eng>(b: &mut Browser<E>, fr: &Frame, n: NodeId) -> Option<f32> {
+    let value = b.input_value(n)?;
+    let doc = b.document();
+    let doc = doc.borrow();
+    let f = field(fr, &doc, n, box_of(fr, n)?, &value, None, 0.0).filter(|f| f.area)?;
+    Some((wrap(&f.text, f.w, &f.m).len() as f32 * f.m.normal_line_height() - f.h).max(0.0).ceil())
 }
 
 impl Page {
@@ -312,6 +430,8 @@ impl Page {
             key: (0, [0; 8]),
             stale: false,
             waiting_sheet: None,
+            waiting_since: None,
+            laid_at: None,
             renders: 0,
             restyles: 0,
             kept: 0,
@@ -325,9 +445,11 @@ impl Page {
             check_frames: std::env::var_os("BARE_CHECK_FRAMES").is_some_and(|v| v == "1"),
             whole: 4096,
             inputs: Vec::new(),
+            area_top: Default::default(),
             errors: Vec::new(),
             quiet: false,
-            woken: false,
+            woken: None,
+            saver: None,
             started: bare_net::vclock::instant(),
             first_frame: None,
             ticks: Default::default(),
@@ -351,58 +473,132 @@ impl Page {
     /// `open` in a new session with empty storage that shares the connections and the HTTP cache of `net`, as a new tab of one browser
     /// does. A driver that opens many pages pays no new TLS handshake and no new download of the immutable scripts of an app.
     pub fn open_in(url: &str, viewport: (u32, u32), net: &bare_net::http::Client) -> Result<Page, String> {
-        Page::open_in_with(url, viewport, net, None, None)
+        Page::open_in_with(url, viewport, net, None, None, None, None)
     }
 
     /// `open_in` that starts from a saved state (`None`: empty storage). The state is plain data, so it can go to a window thread.
-    pub fn open_in_with(url: &str, viewport: (u32, u32), net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>) -> Result<Page, String> {
-        Page::open_cfg(Page::config_in(url, net, state, downloads)?, viewport)
+    /// `profile`: save the cookies and `localStorage` there (`Saver`): at most once a second (`tick`), and when the page drops or
+    /// opens another URL. `state` must be what the profile holds (`Profile::load`) or a state that replaces it: the page writes only
+    /// what changes after the import.
+    /// `emulation`: what the first document pretends to be, also on the wire (`set_emulation`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_in_with(url: &str, viewport: (u32, u32), net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>, emulation: Option<crate::emulation::Emulation>) -> Result<Page, String> {
+        let (cfg, saver) = Page::config_in(url, net, state, downloads, profile, emulation)?;
+        let mut page = Page::open_cfg(cfg, viewport)?;
+        page.saver = saver;
+        Ok(page)
     }
 
-    fn config_in(url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>) -> Result<SessionConfig, String> {
+    /// Give the first loaded document a candidate opener, before any script runs.
+    pub fn set_popup_opener(&mut self, opener: crate::agent::PopupOpener) {
+        if let Source::Session(s) = &mut self.source {
+            s.popup_opener = Some(opener);
+        }
+    }
+
+    /// Pretend to be a device (`emulation.rs`): the live document changes at once, and each document of this page later starts with
+    /// it (`None`: the real browser). Call it right after `open`, before the first tick, to cover the first document. Gives the number of
+    /// `change` events that fired. A page that holds no session cannot.
+    pub fn set_emulation(&mut self, e: Option<crate::emulation::Emulation>) -> Result<usize, String> {
+        match &mut self.source {
+            Source::Session(s) => s.set_emulation(e),
+            Source::Browser(_) => Err("this page has no session".into()),
+        }
+    }
+
+    /// Change the size of the page, as a resize of its window does: the media lists fire `change`, and the next frame lays out again.
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        App::resize(self, width, height);
+    }
+
+    fn config_in(url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>, emulation: Option<crate::emulation::Emulation>) -> Result<(SessionConfig, Option<crate::profile::Saver>), String> {
         let mut cfg = SessionConfig::new(url);
         cfg.downloads = downloads;
-        if let Some(st) = state {
+        cfg.emulation = emulation.map(std::sync::Arc::new);
+        let mut saver = None;
+        if state.is_some() || profile.is_some() {
             let store = crate::browser_navigation::WebStorage::default();
-            store.import(st).map_err(|e| format!("session state: {e:?}"))?;
+            if let Some(st) = state {
+                store.import(st).map_err(|e| format!("session state: {e:?}"))?;
+            }
+            // The saver starts here, before the first request: a reply can set a cookie on a network thread at any time after.
+            saver = profile.map(|p| crate::profile::Saver::new(p, store.clone()));
             cfg.storage = Some(store);
         }
         let net = net.fork();
         cfg.client = Box::new(move || net.fork());
-        Ok(cfg)
+        Ok((cfg, saver))
     }
 
     /// `open_in` in this window, as the `open` of a driver: the old document ends first, and the call returns at once. The window (or the
     /// canvas of a headless page) keeps the pixels of the old page until the first frame of the new one. If the new session
     /// cannot start, no document is left.
     pub fn reopen_in(&mut self, url: &str, net: &bare_net::http::Client) -> Result<(), String> {
-        self.reopen_in_with(url, net, None, None)
+        self.reopen_in_with(url, net, None, None, None, None)
     }
 
     /// `reopen_in` that starts from a saved state (`None`: empty storage).
-    pub fn reopen_in_with(&mut self, url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>) -> Result<(), String> {
-        let cfg = Page::config_in(url, net, state, downloads)?;
+    #[allow(clippy::too_many_arguments)]
+    pub fn reopen_in_with(&mut self, url: &str, net: &bare_net::http::Client, state: Option<&StorageState>, downloads: Option<crate::Downloads>, profile: Option<crate::profile::Profile>, emulation: Option<crate::emulation::Emulation>) -> Result<(), String> {
+        let (cfg, saver) = Page::config_in(url, net, state, downloads, profile, emulation)?;
         self.release_frame();
         if let Source::Session(s) = &mut self.source {
             s.end_document();
         }
         let s = Page::live_session(cfg, self.viewport())?;
         let canvas = std::mem::replace(&mut self.canvas, Canvas::new(0, 0));
-        let (ticks, woken, quiet, windowed) = (self.ticks, self.woken, self.quiet, self.windowed);
+        let (ticks, woken, quiet, windowed) = (self.ticks, self.woken.take(), self.quiet, self.windowed);
         *self = Page::with_canvas(Source::Session(Box::new(s)), self.size, canvas);
         (self.ticks, self.woken, self.quiet, self.windowed) = (ticks, woken, quiet, windowed);
+        self.saver = saver;
         Ok(())
     }
 
-    fn open_cfg(cfg: SessionConfig, viewport: (u32, u32)) -> Result<Page, String> {
+    /// `open_in` for a new page of a window that has many: it shares the `localStorage`, the cookies, the `indexedDB` stores and the
+    /// permissions of `store`, and has its own `sessionStorage` (`WebStorage::new_session`). It saves nothing: the `Shell` owns the saver.
+    pub(crate) fn open_shared(url: &str, viewport: (u32, u32), net: &bare_net::http::Client, store: &crate::browser_navigation::WebStorage) -> Result<Page, String> {
+        let mut cfg = SessionConfig::new(url);
+        cfg.storage = Some(store.new_session());
+        let net = net.fork();
+        cfg.client = Box::new(move || net.fork());
+        Page::open_cfg(cfg, viewport)
+    }
+
+    /// Moves when the document, its tree or its text changed: a shell reads the title again only then (`title` walks the tree).
+    pub(crate) fn doc_key(&mut self) -> (usize, u64, u64) {
+        let id = self.doc_id();
+        self.browser().map_or((id, 0, 0), |b| {
+            let d = b.document();
+            let d = d.borrow();
+            (id, d.revision(), d.text_revision())
+        })
+    }
+
+    /// `document.title` read from the tree: the text of the first `title` element, white space collapsed. Empty with no document or no title.
+    pub fn title(&mut self) -> String {
+        let Some(b) = self.browser() else { return String::new() };
+        let doc = b.document();
+        let doc = doc.borrow();
+        let mut stack = vec![doc.root()];
+        while let Some(n) = stack.pop() {
+            if doc.is_html(n, "title") {
+                let text: String = doc.children(n).filter_map(|c| if let bare_html::dom::NodeData::Text(sp) = *doc.data(c) { Some(doc.text(sp)) } else { None }).collect();
+                return text.split_whitespace().collect::<Vec<_>>().join(" ");
+            }
+            stack.extend(doc.children(n).collect::<Vec<_>>().into_iter().rev());
+        }
+        String::new()
+    }
+
+    pub(crate) fn open_cfg(cfg: SessionConfig, viewport: (u32, u32)) -> Result<Page, String> {
         Ok(Page::new(Source::Session(Box::new(Page::live_session(cfg, viewport)?)), viewport))
     }
 
     fn live_session(mut cfg: SessionConfig, viewport: (u32, u32)) -> Result<Session, String> {
         let url = cfg.url.clone();
         // The download starts on a worker, so a URL that no load can use fails here, at once, and not later in a tick.
-        if bare_url::Url::parse(url.split('#').next().unwrap_or("")).is_err() {
-            return Err(format!("{url}: the URL is not an http(s) URL"));
+        if crate::browser_doc_url::doc_url(&url).is_err() {
+            return Err(format!("{url}: {}", crate::browser_doc_url::NOT_SUPPORTED));
         }
         cfg.viewport = Some((viewport.0 as f32, viewport.1 as f32));
         // A large app runs its first render in one task (Gmail needs more than 100M steps). Chrome has no step limit for a task;
@@ -505,13 +701,12 @@ impl Page {
         }
     }
 
-    /// Why the page stopped for good, if it did: a fatal error of the engine or the host, or too many tasks aborted by script budgets
-    /// (`Fatal::Aborted`), or a budget of the page or the session. The DOM stays and can be read, but no script, timer or input runs
+    /// Why the page stopped for good, if it did: a fatal error of the engine or the host, or a budget of the page or the
+    /// session. The DOM stays and can be read, but no script, timer or input runs
     /// any more. A driver should fail a step that waits for a change with this text.
     pub fn stopped(&self) -> Option<String> {
         match &self.source {
             Source::Session(s) => match s.ended() {
-                Some(SessionStop::Page(crate::Stop::Fatal(crate::Fatal::Aborted(why)))) => Some(why.clone()),
                 Some(SessionStop::Page(crate::Stop::Fatal(f))) => Some(format!("{f:?}")),
                 Some(b @ (SessionStop::Page(crate::Stop::TaskBudget | crate::Stop::RoundBudget | crate::Stop::TimeBudget) | SessionStop::TaskBudget | SessionStop::RoundBudget | SessionStop::TimeBudget)) => Some(format!("the {b:?} ran out")),
                 _ => None,
@@ -533,7 +728,7 @@ impl Page {
         }
     }
 
-    pub fn browser(&mut self) -> Option<&mut Browser> {
+    pub fn browser(&mut self) -> Option<&mut AnyBrowser> {
         self.source.browser()
     }
 
@@ -640,6 +835,7 @@ impl Page {
                         (self.listed, self.ext.0, self.moved) = (false, false, true);
                         self.renders += 1;
                         self.kept += 1;
+                        self.laid_at = Some(Instant::now());
                     }
                     Err(e) => {
                         self.frame = None;
@@ -654,10 +850,9 @@ impl Page {
 
     /// The loop of this page sleeps until `wake` is called from another thread. Then a reply or a next document in flight does not make
     /// `tick` ask for a call every 4 ms: the worker that ends the job calls `wake` (`bare_net::parallel::on_end`). `tick` then asks
-    /// for a call each second only, in case a wake was lost. One hook for the process: the last call wins.
+    /// for a call each second only, in case a wake was lost. Each page has its own hook, until the page drops or the next call.
     pub fn wake_on_done(&mut self, wake: impl Fn() + Send + Sync + 'static) {
-        bare_net::parallel::on_end(wake);
-        self.woken = true;
+        self.woken = Some(bare_net::parallel::on_end(wake));
     }
 
     /// The page is about to close: fire its hide events (`Browser::hide`), then run it until the requests that its handlers queued
@@ -668,7 +863,7 @@ impl Page {
         if self.browser().is_none_or(|b| b.hide().is_err()) {
             return;
         }
-        while bare_net::vclock::since(v) < limit && self.browser().is_some_and(|b| b.it.pending_jobs() > 0 || b.fetches_since(t) > 0) {
+        while bare_net::vclock::since(v) < limit && self.browser().is_some_and(|b| b.pending_jobs() > 0 || b.fetches_since(t) > 0) {
             let (ran, next) = self.tick();
             if !ran {
                 let Some(next) = next else { return };
@@ -710,12 +905,38 @@ impl Page {
             }
         }
         let (now, next) = self.work();
-        (ran || finished, if now || finished { Some(bare_net::vclock::instant()) } else { next })
+        let next = if now || finished { Some(bare_net::vclock::instant()) } else { next };
+        // Evacuation: a page that ran nothing collects once when it has been idle long enough, and the loop wakes for it.
+        // The idle time is wall time, so a page on the benchmark clock does not wait for it.
+        let next = match self.browser().filter(|_| !ran && !now && !bare_net::vclock::on()) {
+            Some(b) => {
+                let r = b.idle_collect();
+                let due = b.idle_due();
+                if let Err(e) = r {
+                    self.note(format!("idle collect: {e:?}"));
+                }
+                match (next, due) {
+                    (Some(n), Some(d)) => Some(n.min(d)),
+                    (n, d) => n.or(d),
+                }
+            }
+            None => next,
+        };
+        // A change of the profile that waits for its second is due work too, so an idle loop calls again.
+        let due = self.saver.as_mut().and_then(|s| s.tick(bare_net::vclock::instant()));
+        (ran || finished, if let (Some(n), Some(d)) = (next, due) { Some(n.min(d)) } else { next.or(due) })
+    }
+
+    /// Write the changes of the profile now (`open_in_with`).
+    pub fn save_profile(&mut self) {
+        if let Some(s) = &mut self.saver {
+            s.flush();
+        }
     }
 
     /// Can a tick do something now, and when is the next task due (or the next look at the network)?
     fn work(&mut self) -> (bool, Option<Instant>) {
-        let poll = if self.woken { Duration::from_secs(1) } else { Duration::from_millis(4) };
+        let poll = if self.woken.is_some() { Duration::from_secs(1) } else { Duration::from_millis(4) };
         let (stopped, loading) = match &self.source {
             Source::Session(s) => (s.ended().is_some(), s.loading()),
             Source::Browser(b) => (b.sched_stats().halted, None),
@@ -731,7 +952,7 @@ impl Page {
         let images = self.images.pending();
         let Some(b) = self.browser().filter(|_| !stopped) else { return (false, images.then(look)) };
         // A script that ran outside a task (an agent `eval`) can leave promise jobs queued: they are work for now.
-        if b.has_download_request() || b.it.pending_jobs() > 0 {
+        if b.has_download_request() || b.pending_jobs() > 0 {
             return (true, Some(bare_net::vclock::instant()));
         }
         // A split document that waits for a download runs no task before it is in: a due task would turn the page for nothing.
@@ -772,6 +993,7 @@ impl Page {
                         (self.listed, self.ext.0) = (false, false);
                         self.key = (doc, k);
                         self.renders += 1;
+                        self.laid_at = Some(Instant::now());
                         self.moved = true;
                     }
                     Some(Err(e)) => self.render_failed(&e, key),
@@ -788,8 +1010,11 @@ impl Page {
 
     /// A render stopped. A style sheet that is not supplied yet is not a failure while the session runs: the page waits for it, quietly,
     /// and the key says when to try again. It is a line of the console only if the session has ended (the sheet will never come).
-    fn render_failed(&mut self, e: &bare_js::eval::Error, key: Option<(usize, [u64; 8])>) {
-        if crate::browser_computed::is_missing_sheet(e) {
+    fn render_failed(&mut self, e: &AnyFault, key: Option<(usize, [u64; 8])>) {
+        if e.is_missing_sheet() {
+            if self.waiting_sheet != key || self.waiting_since.is_none() {
+                self.waiting_since = Some(Instant::now());
+            }
             self.waiting_sheet = key;
             if matches!(&self.source, Source::Session(s) if s.ended().is_none()) {
                 return;
@@ -843,15 +1068,83 @@ impl Page {
         let p = self.pointer;
         let to = self.hit(p.x, p.y);
         if let Some(r) = self.browser().map(|b| b.ui_pointer_settle(to, p)) {
-            self.after(r);
+            self.outcome(r);
         }
     }
 
     /// The caret offset for a press at `x` in text field `n`.
     fn caret_at(&mut self, n: NodeId, x: f64, y: f64) -> Option<u32> {
         self.frame_now()?;
+        let top = self.area_top.get(&n).map_or(0.0, |t| t.0);
         let Page { source, frame, .. } = self;
-        caret_in(source.browser()?, frame.as_ref()?, n, x, y)
+        crate::any!(source.browser()?, b => caret_in(b, frame.as_ref()?, n, x, y, top))
+    }
+
+    /// The caret offset for Up, Down, Home or End in the focused textarea, from its visual lines. `None`: another key or element.
+    fn line_target(&mut self, key: &str, m: Mods) -> Option<u32> {
+        if !matches!(key, "ArrowUp" | "ArrowDown" | "Home" | "End") || m.ctrl || m.alt || m.meta {
+            return None;
+        }
+        self.frame_now()?;
+        let n = self.browser()?.active_element().ok().flatten()?;
+        let Page { source, frame, .. } = self;
+        crate::any!(source.browser()?, b => line_move(b, frame.as_ref()?, n, key))
+    }
+
+    /// Scroll the focused textarea under the pointer by the wheel, if it can move that way. Gives whether it did.
+    fn area_wheel(&mut self, target: Option<NodeId>, dy: f32) -> bool {
+        let Some(n) = target else { return false };
+        if self.frame_now().is_none() || self.browser().and_then(|b| b.active_element().ok().flatten()) != Some(n) {
+            return false;
+        }
+        let Page { source, frame, area_top, .. } = self;
+        let Some(max) = source.browser().and_then(|b| crate::any!(b, b => area_max(b, frame.as_ref()?, n))) else { return false };
+        let (top, seen) = area_top.get(&n).copied().unwrap_or((0.0, u32::MAX));
+        let to = (top + dy).clamp(0.0, max).round();
+        area_top.insert(n, (to, seen));
+        to != top
+    }
+
+    /// Is there a frame, does layout wait for a style sheet (and since when), or did the last render fail (its line)? Read-only.
+    pub fn render_state(&self) -> RenderState {
+        if self.frame.is_some() {
+            return RenderState::Ok;
+        }
+        if let Some(t) = self.waiting_since.filter(|_| self.waiting_sheet.is_some()) {
+            return RenderState::WaitingSheet(t.elapsed());
+        }
+        match self.errors.iter().rev().find(|e| e.starts_with("render:")) {
+            Some(e) => RenderState::Failed(e.clone()),
+            None => RenderState::NoFrame,
+        }
+    }
+
+    /// The time since the last layout was made, if there was one.
+    pub fn layout_age(&self) -> Option<Duration> {
+        self.laid_at.map(|t| t.elapsed())
+    }
+
+    /// The external style sheets that the document links and the page does not have yet (at most 16), and whether more are missing.
+    pub fn missing_sheets(&mut self) -> (Vec<String>, bool) {
+        match self.browser().map(|b| b.style_availability()) {
+            Some(Ok(crate::browser_computed::StyleAvailability::MissingExternal { hrefs, more })) => (hrefs, more),
+            _ => (Vec::new(), false),
+        }
+    }
+
+    /// The open WebSockets: the URL and the age of each.
+    pub fn sockets(&mut self) -> Vec<(String, Duration)> {
+        let Some(b) = self.browser() else { return Vec::new() };
+        let v = b.dom.fetch.sockets.borrow().iter().map(|k| (k.url.clone(), k.since.elapsed())).collect();
+        v
+    }
+
+    /// What asked for each document of the session, and how many it loaded (`Session::loads`). A page without a session: none.
+    pub fn loads(&self) -> (usize, Vec<&'static str>) {
+        match &self.source {
+            Source::Session(s) => (s.documents(), s.loads().to_vec()),
+            Source::Browser(_) => (0, Vec::new()),
+        }
     }
 
     /// Which document is the page now? A node of an old one means nothing after a navigation.
@@ -888,6 +1181,7 @@ impl Page {
     pub(crate) fn release_frame(&mut self) {
         self.frame = None;
         self.painter.list = Default::default();
+        self.area_top.clear();
         (self.built, self.listed, self.controls, self.inputs, self.ext, self.last_hit, self.key) = (false, false, Vec::new(), Vec::new(), (false, Vec::new()), None, (0, [0; 8]));
     }
 
@@ -903,11 +1197,10 @@ impl Page {
                 SessionStop::LoadFailed(why) => Some(why),
                 _ => None,
             },
-            Source::Browser(b) => match b.drain().and_then(|_| b.run_navigation_tasks()).and_then(|_| b.run_scheduled_tasks(1000)) {
+            Source::Browser(b) => match b.run_tasks() {
                 Ok(_) => None,
                 Err(e) => match b.survive(e, "task") {
                     Survive::Aborted => None,
-                    Survive::Exhausted(why) => Some(why),
                     Survive::Fatal => Some(format!("{e:?}")),
                 },
             },
@@ -918,14 +1211,22 @@ impl Page {
         self.stale = true;
     }
 
-    pub(crate) fn after(&mut self, r: Result<UiOutcome, bare_js::eval::Error>) -> bool {
+    /// The outcome of an input: the input ends the idle period of the page (`Browser::note_input`).
+    pub(crate) fn after(&mut self, r: Result<UiOutcome, AnyFault>) -> bool {
+        if let Some(b) = self.browser() {
+            b.note_input();
+        }
+        self.outcome(r)
+    }
+
+    /// The outcome of a dispatch that the page made, not the user (a fake mouse move, `scroll` events): it keeps the idle period.
+    pub(crate) fn outcome(&mut self, r: Result<UiOutcome, AnyFault>) -> bool {
         let out = match r {
             Ok(o) => o,
             Err(e) => {
                 // A script budget ends only this task (the console has the error); the page takes the next input.
                 match self.browser().map(|b| b.survive(e, "event handler")) {
                     Some(Survive::Aborted) => {}
-                    Some(Survive::Exhausted(why)) => self.note(format!("input: {why}")),
                     _ => self.note(format!("input: {e:?}")),
                 }
                 // The call may have changed the page before it stopped.
@@ -939,6 +1240,48 @@ impl Page {
             self.settle();
         }
         out.changed
+    }
+
+    /// Driver: the pointer, with the left button as `buttons` says, is at (`x`, `y`) while an HTML drag runs or starts.
+    fn drag_pointer(&mut self, x: f64, y: f64, buttons: u16) -> Pointer {
+        self.pointer = Pointer { x, y, buttons, ..self.pointer };
+        self.pointer
+    }
+
+    /// Driver: the press on `src` became an HTML drag at (`x`, `y`) (`Browser::ui_drag_start`). Gives whether it runs.
+    pub(crate) fn drag_start(&mut self, src: NodeId, x: f64, y: f64) -> bool {
+        let p = self.drag_pointer(x, y, 1);
+        if let Some(r) = self.browser().map(|b| b.ui_drag_start(src, p)) {
+            self.after(r);
+        }
+        self.browser().is_some_and(|b| b.dragging())
+    }
+
+    /// Driver: the pointer of an HTML drag is at (`x`, `y`): the events of the drag go to the element there.
+    pub(crate) fn drag_over(&mut self, x: f64, y: f64) {
+        self.frame_now();
+        let target = self.hit(x, y);
+        let p = self.drag_pointer(x, y, 1);
+        if let Some(r) = self.browser().map(|b| b.ui_drag_over(target, p)) {
+            self.after(r);
+        }
+    }
+
+    /// Driver: the button of an HTML drag went up at (`x`, `y`).
+    pub(crate) fn drag_end(&mut self, x: f64, y: f64) {
+        let p = self.drag_pointer(x, y, 0);
+        if let Some(r) = self.browser().map(|b| b.ui_drag_end(p)) {
+            self.after(r);
+        }
+    }
+
+    /// One tap of a finger at (`x`, `y`) on a page with touch (`Browser::ui_tap`). Gives whether to draw a frame.
+    pub(crate) fn tap(&mut self, x: f64, y: f64, count: u32, m: bare_window::Mods) -> bool {
+        self.pointer = Pointer { x, y, buttons: 0, mods: mods(m) };
+        let target = self.hit(x, y);
+        let p = self.pointer;
+        let r = self.browser().map(|b| b.ui_tap(target, p, count));
+        r.is_some_and(|r| self.after(r))
     }
 
     /// One window event. Gives whether to draw a frame and the cursor shape.
@@ -994,7 +1337,9 @@ impl Page {
             Event::Wheel { x, y, dx, dy, .. } => {
                 // Only a scroll container can take the wheel before the page: with none, the hit test would find nothing to use.
                 let target = if self.frame_now().is_some_and(|f| !f.areas.list.is_empty()) { self.hit(x, y) } else { None };
-                if self.scroll_with(|g, s| g.wheel(s, target, dx as f32, dy as f32)) {
+                if self.area_wheel(target, dy as f32) {
+                    h.redraw = true;
+                } else if self.scroll_with(|g, s| g.wheel(s, target, dx as f32, dy as f32)) {
                     h.redraw = true;
                     self.send_scroll_events();
                 }
@@ -1004,7 +1349,8 @@ impl Page {
                 let key_name = key.clone();
                 let before = if tab { self.browser().and_then(|b| b.active_element().ok().flatten()) } else { None };
                 let k = KeyInput { key, code: code.to_string(), text, repeat, mods: mods(m) };
-                let r = self.browser().map(|b| b.ui_key(k, pressed));
+                let caret = if pressed { self.line_target(&k.key, k.mods) } else { None };
+                let r = self.browser().map(|b| b.ui_key_at(k, pressed, caret));
                 if let Some(r) = r {
                     h.redraw = self.after(r);
                 }
@@ -1023,8 +1369,24 @@ impl Page {
                     self.send_scroll_events();
                 }
             }
+            // The answer to a paste key (`take_paste_request`): fire `paste` with it.
+            Event::Clipboard { items } => {
+                if let Some(r) = self.browser().map(|b| b.ui_paste(items)) {
+                    h.redraw = self.after(r);
+                }
+            }
         }
         h
+    }
+
+    /// What the last copy or cut put on the clipboard (MIME type and bytes), once.
+    pub(crate) fn take_clipboard(&mut self) -> Option<Vec<(String, Vec<u8>)>> {
+        self.browser().and_then(|b| b.take_clipboard())
+    }
+
+    /// Whether a paste key waits for the clipboard, once.
+    pub(crate) fn take_paste_request(&mut self) -> bool {
+        self.browser().is_some_and(|b| b.take_paste_request())
     }
 
     /// Paint the page into its own canvas (headless). The canvas keeps the last frame while the next document is on its way.
@@ -1049,7 +1411,7 @@ impl Page {
         self.rehover();
         self.frame_now();
         let mut drew = true;
-        let Page { source, frame, painter, built, listed, controls, inputs, band, ext, whole, .. } = self;
+        let Page { source, frame, painter, built, listed, controls, inputs, band, ext, whole, area_top, .. } = self;
         let b = source.browser();
         if let (Some(b), Some(f)) = (b, frame.as_ref()) {
             let focus = b.active_element().ok().flatten();
@@ -1105,7 +1467,17 @@ impl Page {
                 let sel = b.input_selection(n);
                 let focused = focus == Some(n);
                 let end = sel.filter(|_| focused).map(|s| if s.2 == "backward" { s.0 } else { s.1 });
-                let Some(mut fld) = field(f, &doc, n, &f.layout.fragments[j as usize], &value, end) else { continue };
+                let frag = &f.layout.fragments[j as usize];
+                let Some(mut fld) = field(f, &doc, n, frag, &value, end, area_top.get(&n).map_or(0.0, |t| t.0)) else { continue };
+                if fld.area {
+                    // Keep the caret in view when it moved. Else the scroll stays where the wheel put it.
+                    let kept = area_top.get(&n).copied().unwrap_or((0.0, u32::MAX));
+                    let now = reveal(&fld, end, kept);
+                    if now != kept {
+                        area_top.insert(n, now);
+                        fld = field(f, &doc, n, frag, &value, end, now.0).expect("made above");
+                    }
+                }
                 place(f, &doc, &scroll, n, &mut fld);
                 Page::draw_field(painter, canvas, &fld, sel.filter(|_| focused));
             }
@@ -1146,7 +1518,10 @@ impl Page {
 
     /// Go back (`-1`) or forward (`1`) in the history: inside the document, or to the neighbor document of the session.
     pub(crate) fn history_go(&mut self, delta: i32) -> bool {
-        let r = self.browser().map(|b| b.history_go(delta));
+        let r = self.browser().map(|b| {
+            b.note_input();
+            b.history_go(delta)
+        });
         if let Some(Err(e)) = r {
             self.note(format!("history: {e:?}"));
             return false;
@@ -1160,29 +1535,34 @@ impl Page {
         if self.browser().is_some_and(|b| b.scroll_pending()) {
             let r = self.browser().map(|b| b.ui_scroll_events());
             if let Some(r) = r {
-                self.after(r);
+                self.outcome(r);
             }
         }
     }
 
-    /// The lines of a textarea, with the selection and the caret on the lines they fall on.
+    /// The visual lines of a textarea, with the selection and the caret on the lines they fall on.
     fn draw_area(painter: &mut Painter, canvas: &mut Canvas, f: &Field, sel: Option<(u32, u32, &str)>) {
         let line = f.m.normal_line_height();
-        let mut start = 0;
-        for (i, text) in f.text.split('\n').enumerate() {
-            let end = start + text.encode_utf16().count() as u32;
+        let lines = wrap(&f.text, f.w, &f.m);
+        let caret = sel.filter(|s| s.0 == s.1).map(|s| line_of(&lines, s.0));
+        for (i, l) in lines.iter().enumerate() {
             let baseline = f.baseline + (i as f32 * line).round() as i32;
             let top = (baseline as f32 - f.m.ascent).round() as i32;
+            // A line that is above or below the box is not drawn.
+            if top + line as i32 <= f.clip.y0 || top >= f.clip.y1 {
+                continue;
+            }
+            let text = &f.text[l.from..l.to];
+            let at = |u: u32| (f.x + x_of(text, u - l.start, &f.m)).round() as i32;
             if let Some((s, e, _)) = sel {
-                let at = |u: u32| (f.x + x_of(text, u - start, &f.m)).round() as i32;
-                if s != e && s <= end && e > start {
-                    canvas.fill(IRect { x0: at(s.max(start)), y0: top, x1: at(e.min(end)), y1: top + line as i32 }.intersect(f.clip), 0xFFB3_D7FF);
-                } else if s == e && (start..=end).contains(&s) {
+                let (lo, hi) = (s.max(l.start), e.min(l.end));
+                if lo < hi {
+                    canvas.fill(IRect { x0: at(lo), y0: top, x1: at(hi), y1: top + line as i32 }.intersect(f.clip), 0xFFB3_D7FF);
+                } else if caret == Some(i) {
                     canvas.fill(IRect { x0: at(s), y0: top, x1: at(s) + 1, y1: top + line as i32 }.intersect(f.clip), f.color);
                 }
             }
             bare_paint::text(canvas, &mut painter.glyphs, f.clip, f.x, baseline, f.m.size, f.color, f.m.face, (0.0, 0.0), text);
-            start = end + 1;
         }
     }
 
@@ -1236,6 +1616,12 @@ impl App for Page {
         }
         if h.redraw {
             ctl.redraw();
+        }
+        if let Some(data) = self.take_clipboard() {
+            ctl.set_clipboard(data.into_iter().map(|(m, b)| (m, b.into())).collect());
+        }
+        if self.take_paste_request() {
+            ctl.read_clipboard(&[bare_window::clipboard::TEXT, bare_window::clipboard::IMAGE]);
         }
     }
 }

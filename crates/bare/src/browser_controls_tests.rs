@@ -1,11 +1,13 @@
 //! Tests of `browser_controls.rs` and `browser_textarea.rs`: constraint validation, `labels`, `form.reset()` and `HTMLTextAreaElement`.
 //! The Chrome cases are in `tools/fixtures/ui/{validity,textarea,labels,reset}-cases.txt`.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::browser_topic_tests::topic_test;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 
 topic_test!(chrome_validity, "validity", 83);
 topic_test!(chrome_textarea, "textarea", 38);
@@ -19,7 +21,7 @@ fn page(body: &str) -> Browser {
 fn js(b: &mut Browser, src: &str) -> String {
     match b.run_script(src) {
         Ok(v) => b.it.display(v),
-        Err(Error::Unsupported(u)) => format!("unsupported:{}", u.what),
+        Err(Error::Unsupported(u)) => format!("unsupported:{}", u),
         Err(e) => format!("{e:?}"),
     }
 }

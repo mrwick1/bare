@@ -1,4 +1,4 @@
-//! The interface between the browser and a JavaScript engine (plan step S0.2, design 6.8 of `docs/design-engine-rewrite.md`).
+//! The interface between the browser and a JavaScript engine (plan step S0.2, design 6.8 of `docs/internal/design-engine-rewrite.md`).
 //!
 //! The browser is generic over [`Engine`]. It is compiled once for each engine, and a session picks one when it starts
 //! (`BARE_JS_EXEC`). So an engine call costs what a direct call costs.
@@ -18,7 +18,7 @@
 //! in a [`Traced`] and registers the object as an owner with a host key ([`Scope::set_host_owner`]). When the collector reaches the
 //! owner, it calls [`Host::trace`] with the key, and the host visits the owner's references. After the collection, [`Host::prune`]
 //! gets the keys of dead owners. So a detached cycle of node, wrapper, listener and closure is collected
-//! (`docs/design-host-tracing.md`).
+//! (`docs/internal/design-host-tracing.md`).
 //!
 //! The collector may run in any method that takes `&mut Scope` (an allocation, a call into script, [`Scope::safepoint`]). A method
 //! that takes `&Scope` never collects. A borrow of engine memory ([`Scope::as_str`]) is tied to `&Scope`, so it cannot be held across
@@ -305,6 +305,28 @@ pub enum Named<R> {
     Value(R),
 }
 
+/// A write to a host named property ([`Host::named_write`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Write<'s> {
+    /// `object[name] = value`, with the object as the receiver.
+    Set(Local<'s>),
+    /// `[[DefineOwnProperty]]` of the name.
+    Define(Descriptor<'s>),
+    /// `delete object[name]`. The engine asks only for a name that [`Host::named_has`] answers `true` for.
+    Delete,
+}
+
+/// The fields of a property descriptor that a script gave. An explicit `undefined` in `get` or `set` is `Some` of an undefined local.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Descriptor<'s> {
+    pub value: Option<Local<'s>>,
+    pub get: Option<Local<'s>>,
+    pub set: Option<Local<'s>>,
+    pub writable: Option<bool>,
+    pub enumerable: Option<bool>,
+    pub configurable: Option<bool>,
+}
+
 /// What the engine asks of [`Host::lazy_member`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lazy<'a> {
@@ -440,6 +462,59 @@ pub enum HostFn {
     CtorNewTarget,
 }
 
+/// What a row of a [`Def`] table makes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DefKind {
+    /// A function that [`Host::call`] runs with the id `id` (plus the base of the table), named like the row.
+    Method { id: u32, len: u32 },
+    /// An accessor. The getter is named `get NAME` and has length 0; the setter is named `set NAME` and has length 1.
+    Accessor { get: u32, set: Option<u32> },
+    /// An accessor with one function (length 0, named like the row, not `get NAME`) as getter and as setter: a lazy global.
+    Both { id: u32 },
+    /// A data property with a number as its value.
+    Number(f64),
+}
+
+/// A row of a static table of members, for [`Engine::install_table`]. The engine reads the whole table in one pass, so the host
+/// pays for no call and no handle for each member.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Def {
+    pub name: &'static str,
+    /// The targets of the row: bit `i` selects `targets[i]`. A method or an accessor makes one function object for all of them.
+    pub on: u32,
+    /// The attributes of the property. An accessor has no `writable`.
+    pub attrs: Attrs,
+    pub kind: DefKind,
+}
+
+impl Def {
+    /// A method. `METHOD` attributes (not enumerable).
+    pub const fn method(name: &'static str, on: u32, id: u32, len: u32) -> Def {
+        Def { name, on, attrs: Attrs::METHOD, kind: DefKind::Method { id, len } }
+    }
+
+    /// An accessor of a WebIDL attribute: enumerable and configurable.
+    pub const fn accessor(name: &'static str, on: u32, get: u32, set: Option<u32>) -> Def {
+        Def { name, on, attrs: Attrs { writable: false, enumerable: true, configurable: true }, kind: DefKind::Accessor { get, set } }
+    }
+
+    /// A lazy global: one function is the getter and the setter. Configurable, not enumerable.
+    pub const fn both(name: &'static str, on: u32, id: u32) -> Def {
+        Def { name, on, attrs: Attrs { writable: false, enumerable: false, configurable: true }, kind: DefKind::Both { id } }
+    }
+
+    /// A constant: read-only, enumerable, not configurable.
+    pub const fn number(name: &'static str, on: u32, n: f64) -> Def {
+        Def { name, on, attrs: Attrs { writable: false, enumerable: true, configurable: false }, kind: DefKind::Number(n) }
+    }
+
+    /// The same row with other attributes.
+    pub const fn with(mut self, attrs: Attrs) -> Def {
+        self.attrs = attrs;
+        self
+    }
+}
+
 /// The element type of a typed array ([`Scope::new_typed_array`], [`View`]). `Data` is a `DataView`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Elem {
@@ -455,6 +530,7 @@ pub enum Elem {
     BI64,
     BU64,
     Data,
+    F16,
 }
 
 /// A typed array or `DataView` ([`Scope::view`]). `len` is in elements (bytes for a `DataView`); `offset` is in bytes.
@@ -554,8 +630,8 @@ pub trait Host<E: Engine> {
     /// The owners with these keys died in the last collection. Their `Traced` values are dangling: drop them.
     fn prune(&self, _dead: &[u32]) {}
 
-    // Microtasks. The engine will call these hooks with the handles of its own scope: it pushes the locals before the call and drops
-    // them after it. (The old engine does not call them yet; it keeps its own hooks.)
+    // Microtasks. The engine calls these hooks with the handles of its own scope: it pushes the locals before the call and drops
+    // them after it.
 
     /// A `queueMicrotask` callback threw `thrown`. Record it without running script that can fail (read data properties only). The
     /// queue goes on.
@@ -612,6 +688,22 @@ pub trait Host<E: Engine> {
         Ok(Vec::new())
     }
 
+    /// The fill step. A read of the object `key` could not finish: the host answered [`Pending::Fill`] with `index`, or [`Item::Missing`] for
+    /// it. Make what is missing; the engine then reads again (at most 3 asks for one read, then `Abort::Limit`). `object` is the object that
+    /// was asked. Return `Ok` also when the index is gone: the read then finds no property. The host may run script and allocate here.
+    /// The default is `Abort::Unsupported`.
+    fn fill<'s>(&self, _s: &mut Scope<'s, E>, _object: Local<'s>, _key: u32, _index: u32) -> Result<(), Error<'s>> {
+        Err(Error::Abort(Abort::Unsupported("the host fill step")))
+    }
+    /// A script writes, defines or deletes the property `name` (UTF-16 code units; an index is its digits) of the named object `key`. The
+    /// engine asks for every non-symbol name when the object is the receiver, but not for a name that is an ordinary property of an open
+    /// object or its chain (the ordinary rules run), and for a delete only when `named_has` says the name is there. `Ok(true)` is success.
+    /// `Ok(false)` is a refusal: a strict write throws a `TypeError`, a sloppy one is silent, `Reflect` answers `false`. The host may run
+    /// script and charge the budget. The default refuses.
+    fn named_write<'s>(&self, _s: &mut Scope<'s, E>, _object: Local<'s>, _key: u32, _name: &[u16], _op: Write<'s>) -> Result<bool, Error<'s>> {
+        Ok(false)
+    }
+
     /// A lazy member of `object`. The engine marks a prototype or a global object as lazy (`on*` accessors, interface tags) and asks
     /// here, once per name and once for all names, before it answers a miss. The host defines what it has (`Scope::define`), so
     /// the engine then finds it as a normal property. These are real properties made late, not host-filled ones: the host may run
@@ -654,6 +746,12 @@ pub trait Engine: Sized {
 
     fn global<'s>(&mut self) -> Local<'s>;
     fn new_object<'s>(&mut self) -> Result<Local<'s>, Error<'s>>;
+    /// A new ordinary object whose prototype is `proto`. An engine can make it in one step.
+    fn new_object_with<'s>(&mut self, proto: Local<'_>) -> Result<Local<'s>, Error<'s>> {
+        let o = self.new_object()?;
+        self.set_prototype_of(o, Some(proto))?;
+        Ok(o)
+    }
     /// `obj[key]`, with getters and proxies.
     fn get<'s>(&mut self, obj: Local<'_>, key: Local<'_>) -> Result<Local<'s>, Error<'s>>;
     /// `obj[key] = value`, with setters, in strict mode.
@@ -675,6 +773,15 @@ pub trait Engine: Sized {
         let k = self.string(key)?;
         self.define(obj, k, value, attrs)
     }
+    /// `define_accessor` with a key from Rust. An engine can skip the string value of the key.
+    fn define_accessor_named<'s>(&mut self, obj: Local<'_>, key: &str, get: Option<Local<'_>>, set: Option<Local<'_>>, attrs: Attrs) -> Result<(), Error<'s>> {
+        let k = self.string(key)?;
+        self.define_accessor(obj, k, get, set, attrs)
+    }
+    /// Make every member of `defs` on `targets` in one pass: the same as a [`Engine::host_function`] and a define for each row, with
+    /// the function ids `id_base + id`, but with no handle for the functions and no work for a key twice. A row that names two targets
+    /// makes one function object for both. `targets` must hold an object for each bit that a row sets (at most 32 targets).
+    fn install_table<'s>(&mut self, targets: &[Local<'_>], id_base: u32, defs: &'static [Def]) -> Result<(), Error<'s>>;
     fn call<'s>(&mut self, f: Local<'_>, this: Local<'_>, args: &[Local<'_>]) -> Result<Local<'s>, Error<'s>>;
     /// A function whose calls go to [`Host::call`] with `id`. `id` is below 2^31.
     fn host_function<'s>(&mut self, name: &str, id: u32, length: u32, kind: HostFn) -> Result<Local<'s>, Error<'s>>;
@@ -760,7 +867,7 @@ pub trait Engine: Sized {
     /// A point where the collector may run.
     fn safepoint(&mut self);
 
-    // The base set of handler methods (plan step S0.4; `docs/design-host-forms.md`, `design-host-cssom.md`,
+    // The base set of handler methods (plan step S0.4; `docs/internal/design-host-forms.md`, `design-host-cssom.md`,
     // `design-host-navigation.md`). Each method that can run script or allocate takes `&mut self`.
 
     /// A `TypeError` object with this message. The caller returns it as `Err`.
@@ -806,7 +913,7 @@ pub trait Engine: Sized {
     /// The engine traces both. `target` is a function, or a `TypeError`.
     fn bind<'s>(&mut self, target: Local<'_>, this: Local<'_>) -> Result<Local<'s>, Error<'s>>;
 
-    // Handler bodies of the browser (`docs/design-host-handlers.md`, section 2). The default bodies say that the engine has no such
+    // Handler bodies of the browser (`docs/internal/design-host-handlers.md`, section 2). The default bodies say that the engine has no such
     // method yet; an engine that has it overrides them.
 
     /// The host key of a host-filled object (`new_host_indexed`, `new_host_named`). `None` for any other object, also for an object
@@ -828,6 +935,10 @@ pub trait Engine: Sized {
     fn run_script<'s>(&mut self, _source: &str) -> Result<Local<'s>, Error<'s>> {
         Err(Error::Abort(Abort::Unsupported("run_script")))
     }
+    /// [`Engine::run_script`] for a script that has a URL: stack frames of its code show `name` as the source.
+    fn run_script_named<'s>(&mut self, source: &str, _name: &str) -> Result<Local<'s>, Error<'s>> {
+        self.run_script(source)
+    }
     /// An event handler: `function NAME(PARAMS) {\nBODY\n}` in the global environment. A body that does not parse alone is a `SyntaxError`.
     fn compile_function<'s>(&mut self, _name: &str, _params: &str, _body: &str) -> Result<Local<'s>, Error<'s>> {
         Err(Error::Abort(Abort::Unsupported("compile_function")))
@@ -847,6 +958,15 @@ pub trait Engine: Sized {
     /// A new `ArrayBuffer` that owns `bytes`.
     fn new_array_buffer<'s>(&mut self, _bytes: Vec<u8>) -> Result<Local<'s>, Error<'s>> {
         Err(Error::Abort(Abort::Unsupported("new_array_buffer")))
+    }
+    /// A fixed-length `ArrayBuffer` over bytes that the host owns (a WebAssembly memory), with no copy. Script cannot transfer it. A
+    /// host that makes the slice from bytes that can move or end detaches the buffer (`detach_buffer`) first.
+    fn new_external_buffer<'s>(&mut self, _bytes: &'static mut [u8]) -> Result<Local<'s>, Error<'s>> {
+        Err(Error::Abort(Abort::Unsupported("new_external_buffer")))
+    }
+    /// Detach an `ArrayBuffer`: its length becomes 0 and its views go out of bounds. `false` for another value.
+    fn detach_buffer(&mut self, _v: Local<'_>) -> bool {
+        false
     }
     /// A typed array of type `elem` over a new buffer that owns `bytes`. `Elem::Data` is not a typed array.
     fn new_typed_array<'s>(&mut self, _elem: Elem, _bytes: Vec<u8>) -> Result<Local<'s>, Error<'s>> {
@@ -920,7 +1040,7 @@ pub trait Engine: Sized {
         Err(Error::Abort(Abort::Unsupported("new_error")))
     }
 
-    // Structured clone (`docs/design-host-clone.md`). The engine walks plain data itself and writes a record (`clone`). It asks the
+    // Structured clone (`docs/internal/design-host-clone.md`). The engine walks plain data itself and writes a record (`clone`). It asks the
     // host only for host objects, the transfer list and the error. The default bodies say that the engine has no clone yet.
 
     /// Serialize `v` into a record, with the limits and the transfer list of `o`. The engine detaches the listed buffers and calls
@@ -1066,6 +1186,10 @@ impl<'s, E: Engine> Scope<'s, E> {
         self.e.new_object()
     }
 
+    pub fn new_object_with(&mut self, proto: Local<'_>) -> Result<Local<'s>, Error<'s>> {
+        self.e.new_object_with(proto)
+    }
+
     pub fn get(&mut self, obj: Local<'_>, key: Local<'_>) -> Result<Local<'s>, Error<'s>> {
         self.e.get(obj, key)
     }
@@ -1094,6 +1218,11 @@ impl<'s, E: Engine> Scope<'s, E> {
 
     pub fn host_function(&mut self, name: &str, id: u32, length: u32, kind: HostFn) -> Result<Local<'s>, Error<'s>> {
         self.e.host_function(name, id, length, kind)
+    }
+
+    /// See [`Engine::install_table`].
+    pub fn install_table(&mut self, targets: &[Local<'_>], id_base: u32, defs: &'static [Def]) -> Result<(), Error<'s>> {
+        self.e.install_table(targets, id_base, defs)
     }
 
     pub fn set_host(&mut self, host: Rc<dyn Host<E>>) {
@@ -1292,7 +1421,7 @@ impl<'s, E: Engine> Scope<'s, E> {
     }
 }
 
-/// The methods for the handler bodies (`docs/design-host-handlers.md`). See [`Engine`] for each one.
+/// The methods for the handler bodies (`docs/internal/design-host-handlers.md`). See [`Engine`] for each one.
 impl<'s, E: Engine> Scope<'s, E> {
     pub fn host_key(&self, obj: Local<'_>) -> Option<u32> {
         self.e.host_key(obj)
@@ -1304,6 +1433,10 @@ impl<'s, E: Engine> Scope<'s, E> {
 
     pub fn run_script(&mut self, source: &str) -> Result<Local<'s>, Error<'s>> {
         self.e.run_script(source)
+    }
+
+    pub fn run_script_named(&mut self, source: &str, name: &str) -> Result<Local<'s>, Error<'s>> {
+        self.e.run_script_named(source, name)
     }
 
     pub fn compile_function(&mut self, name: &str, params: &str, body: &str) -> Result<Local<'s>, Error<'s>> {
@@ -1324,6 +1457,14 @@ impl<'s, E: Engine> Scope<'s, E> {
 
     pub fn new_array_buffer(&mut self, bytes: Vec<u8>) -> Result<Local<'s>, Error<'s>> {
         self.e.new_array_buffer(bytes)
+    }
+
+    pub fn new_external_buffer(&mut self, bytes: &'static mut [u8]) -> Result<Local<'s>, Error<'s>> {
+        self.e.new_external_buffer(bytes)
+    }
+
+    pub fn detach_buffer(&mut self, v: Local<'_>) -> bool {
+        self.e.detach_buffer(v)
     }
 
     pub fn new_typed_array(&mut self, elem: Elem, bytes: Vec<u8>) -> Result<Local<'s>, Error<'s>> {
@@ -1415,8 +1556,7 @@ impl<'s, E: Engine> Scope<'s, E> {
 
     /// `define_accessor` with a key from Rust.
     pub fn define_accessor_str(&mut self, obj: Local<'_>, key: &str, get: Option<Local<'_>>, set: Option<Local<'_>>, attrs: Attrs) -> Result<(), Error<'s>> {
-        let k = self.string(key)?;
-        self.define_accessor(obj, k, get, set, attrs)
+        self.e.define_accessor_named(obj, key, get, set, attrs)
     }
 }
 

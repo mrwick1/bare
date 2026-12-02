@@ -1,10 +1,11 @@
 //! Tests of form submission, constraint validation, `maxlength` and the history of documents (`browser_submit.rs`,
 //! `browser_session.rs`, `page.rs`). Expectations come from the HTML Standard. The `GET` and `POST` loads run over a loopback server.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use bare_html::tree;
-use bare_js::eval::EvalLimits;
-use bare_js::heap::HeapLimits;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 use crate::page::{Page, Source};
 use crate::resources::test_server::{Reply, serve};
 use bare_window::{Event, Mods};
@@ -53,8 +54,7 @@ fn click_at(p: &mut Page, x: f64, y: f64) {
 
 fn eval(p: &mut Page, src: &str) -> String {
     let b = p.browser().expect("browser");
-    let v = b.run_script(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
-    b.it.display(v)
+    b.script_text(src).unwrap_or_else(|_| panic!("{src}: script error")).1
 }
 
 /// Run the page until nothing is queued: a navigation that an input starts loads its document in later ticks (`SessionConfig::live`).
@@ -196,7 +196,7 @@ fn page_in_window(html: &str) -> Page {
     if !script.is_empty() {
         b.run_script(script).expect("script");
     }
-    Page::new(Source::Browser(Box::new(b)), (400, 300))
+    Page::new(Source::Browser(Box::new(b.into())), (400, 300))
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! A suite of related tests that share a login, run by K warm worker processes (`docs/design-suite.md`, step 7).
+//! A suite of related tests that share a login, run by K warm worker processes (`docs/internal/design-suite.md`, step 7).
 //!
 //! `bare-drive --suite DIR [--workers K|auto]`. DIR holds `setup.steps` (the login; its last step is `save-state "${STATE}"`) and one
 //! `NAME.steps` for each test. A shared test starts with `open URL state="${STATE}"`: it starts from the session that the setup saved.
@@ -135,7 +135,7 @@ pub fn pick_workers(cores: usize, avail_kib: u64, peak_kib: u64, tests: usize) -
 const GUESS_PEAK_KIB: u64 = 64 << 10;
 
 /// The worker: one test name for each line on stdin, one JSON line for each test on stdout. Exits 1 after a failed test.
-pub fn worker(dir: &Path, opt: &Options, vars: &HashMap<String, String>, red: &Redactor, login_each: bool, peak: fn() -> u64) -> i32 {
+pub fn worker(dir: &Path, opt: &Options, vars: &HashMap<String, String>, red: &Redactor, login_each: bool, bundle: Option<&Path>, peak: fn() -> u64) -> i32 {
     let suite = match load(dir) {
         Ok(s) => s,
         Err(e) => {
@@ -158,12 +158,17 @@ pub fn worker(dir: &Path, opt: &Options, vars: &HashMap<String, String>, red: &R
                         let _ = std::fs::create_dir_all(d);
                     }
                     let mut s = Session::with_client(&o, net.fork());
+                    s.track_step_events(&list, &o);
+                    if bundle.is_some() { s.enable_failure_bundle(); }
                     for step in &list {
                         if !s.step(step, &o, &mut red) {
                             break;
                         }
                     }
-                    let report = s.finish();
+                    let report = match bundle {
+                        Some(dir) => s.finish_with_bundle(&dir.join(name), None),
+                        None => s.finish(),
+                    };
                     if let Some(d) = &o.out {
                         let _ = std::fs::write(d.join("result.json"), report.json(&red));
                     }

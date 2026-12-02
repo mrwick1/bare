@@ -119,6 +119,9 @@ impl Engine for Toy {
     fn host_function<'s>(&mut self, _name: &str, _id: u32, _length: u32, _kind: HostFn) -> Result<Local<'s>, Error<'s>> {
         Err(Error::Abort(Abort::Unsupported("host functions")))
     }
+    fn install_table<'s>(&mut self, _targets: &[Local<'_>], _id_base: u32, _defs: &'static [crate::Def]) -> Result<(), Error<'s>> {
+        Err(Error::Abort(Abort::Unsupported("host functions")))
+    }
     fn set_host(&mut self, _host: Rc<dyn Host<Self>>) {}
     fn raw(&self, v: Local<'_>) -> V {
         self.at(v).clone()
@@ -421,10 +424,10 @@ impl CloneHost<Toy> for NoClone {
     fn can_transfer(&self, _: &V) -> bool {
         false
     }
-    fn transfer_out(&mut self, _: &V) -> Box<dyn std::any::Any> {
+    fn transfer_out(&mut self, _: &V) -> Box<dyn std::any::Any + Send> {
         Box::new(())
     }
-    fn transfer_in<'s>(&mut self, _: &mut Scope<'s, Toy>, _: Vec<Box<dyn std::any::Any>>) -> Result<Vec<Local<'s>>, Error<'s>> {
+    fn transfer_in<'s>(&mut self, _: &mut Scope<'s, Toy>, _: Vec<Box<dyn std::any::Any + Send>>) -> Result<Vec<Local<'s>>, Error<'s>> {
         Ok(Vec::new())
     }
     fn data_clone_error<'s>(&mut self, s: &mut Scope<'s, Toy>, _: Refused) -> Error<'s> {

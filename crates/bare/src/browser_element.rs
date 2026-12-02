@@ -1,4 +1,4 @@
-//! `HTMLElement` members: `hidden`, `inert`, `tabIndex` (also on `SVGElement`), `click()`, `offsetParent`, `offsetTop`, `offsetLeft` and `innerText`.
+//! `HTMLElement` members: `hidden`, `inert`, `tabIndex` and `nonce` (both also on `SVGElement`), `click()`, `offsetParent`, `offsetTop`, `offsetLeft` and `innerText`.
 //! Sources: HTML Standard ("The hidden attribute", "inert", "tabindex", "innerText", "rendered text collection steps", `click()`), CSSOM View
 //! (`offsetParent`, `offsetTop`, `offsetLeft`). Read by hand, then compared with headless Chrome: `tools/fixtures/ui/element-cases.txt`.
 //!
@@ -8,6 +8,8 @@
 //! - `tabIndex`: the attribute as a "valid integer" (leading white space, a sign, digits; the rest is ignored; out of `i32` is the default).
 //!   The default is 0 for `a area button input select textarea iframe object video audio`, the first `summary` of a `details`, and an SVG `a`;
 //!   else -1 (like Chrome: `contenteditable` is -1, not 0). The setter writes `ToInt32` in decimal.
+//! - `nonce`: reflects the `nonce` attribute, else `""`. The Standard keeps the value in an internal slot and hides the attribute when the
+//!   page has a CSP header; bare enforces no CSP, so the attribute is the value.
 //! - `click()`: `HTMLElement` only. A disabled control does nothing. A click that is running on the same element is ignored. Else one `click`
 //!   event (`isTrusted` false, bubbles, cancelable, composed) goes to the element, and a submit button submits its form (`browser_form.rs`).
 //! - `offsetParent`, `offsetTop`, `offsetLeft`: from native layout (the same path as `offsetWidth`, see `browser_geometry.rs`). No box (detached,
@@ -30,16 +32,16 @@
 //! Deviations (on purpose)
 //! - `click()` sends a plain `Event`, as the driver does (there is no `MouseEvent`, see `browser_form.rs`).
 //! - `innerText` does not know soft line wraps, so the space at the end of a wrapped line stays; `text-transform: capitalize` looks at one text node
-//!   at a time; `display:contents` is not modelled. An atomic inline (`img`, `inline-block`) counts as text on the line, so the white space around it stays.
+//!   at a time. An atomic inline (`img`, `inline-block`) counts as text on the line, so the white space around it stays.
 
+use crate::eng::Eng;
 use crate::browser::*;
 use crate::browser_scoped::*;
 use bare_js_api::{Args, Local, Type};
 use crate::browser_dom as nd;
 use bare_css::values::{Keyword, Property, Value as Cv};
 use bare_html::dom::{Document, NodeData, NodeId};
-use bare_js::eval::Interp;
-use bare_js::value::to_int32;
+use crate::js_num::to_int32;
 
 /// The local name of an element of any namespace, `""` for other nodes.
 fn name(doc: &Document, n: NodeId) -> &str {
@@ -64,7 +66,7 @@ fn kw(v: Cv, k: Keyword) -> bool {
 
 // ---------------------------------------------------------------------------------------------- hidden, inert, tabIndex
 
-fn hidden<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn hidden<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.style_html_el_s(s, this)?;
     let found = attr(&d.doc.borrow(), n, "hidden").map(|st| st.eq_ignore_ascii_case("until-found"));
     match found {
@@ -73,9 +75,9 @@ fn hidden<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<
     }
 }
 
-fn set_hidden<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_hidden<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.style_html_el_s(s, this)?;
-    let v = arg_s(s, a, 0);
+    let v = arg_s::<E>(s, a, 0);
     if matches!(s.type_of(v), Type::String) && d.string_arg_s(s, v)?.eq_ignore_ascii_case("until-found") {
         nd::attr_set_s(d, s, n, "hidden", "until-found")?;
     } else if s.to_boolean(v) {
@@ -86,14 +88,14 @@ fn set_hidden<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> 
     Ok(s.undefined())
 }
 
-fn inert<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn inert<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.style_html_el_s(s, this)?;
     Ok(s.boolean(attr(&d.doc.borrow(), n, "inert").is_some()))
 }
 
-fn set_inert<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_inert<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.style_html_el_s(s, this)?;
-    if { let v0 = arg_s(s, a, 0); s.to_boolean(v0) } {
+    if { let v0 = arg_s::<E>(s, a, 0); s.to_boolean(v0) } {
         nd::attr_set_s(d, s, n, "inert", "")?;
     } else {
         d.doc.borrow_mut().remove_attr(n, "inert");
@@ -129,30 +131,44 @@ pub(crate) fn parse_int(s: &str) -> Option<i32> {
     i32::try_from(if neg { -v } else { v }).ok()
 }
 
-fn tab_index<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn tab_index<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
     let doc = d.doc.borrow();
     Ok(s.number(attr(&doc, n, "tabindex").and_then(parse_int).unwrap_or_else(|| default_tab(&doc, n)) as f64))
 }
 
-fn set_tab_index<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_tab_index<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
-    let arg0 = arg_s(s, a, 0);
+    let arg0 = arg_s::<E>(s, a, 0);
     let v = to_int32(s.to_number(arg0)?);
     nd::attr_set_s(d, s, n, "tabindex", &v.to_string())?;
     Ok(s.undefined())
 }
 
+fn nonce<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = d.el_s(s, this)?;
+    let v = attr(&d.doc.borrow(), n, "nonce").unwrap_or_default().to_string();
+    d.js_str_s(s, &v)
+}
+
+fn set_nonce<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = d.el_s(s, this)?;
+    let arg0 = arg_s::<E>(s, a, 0);
+    let v = d.string_arg_s(s, arg0)?;
+    nd::attr_set_s(d, s, n, "nonce", &v)?;
+    Ok(s.undefined())
+}
+
 // ---------------------------------------------------------------------------------------------- click
 
-fn click<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn click<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.style_html_el_s(s, this)?;
-    if old(s, |it| d.is_disabled_control(it, n))? || d.clicking.borrow().contains(&n) {
+    if old::<E, _>(s, |it| d.is_disabled_control(it, n))? || d.clicking.borrow().contains(&n) {
         return Ok(s.undefined());
     }
     // A link (`a` with `href`): after a click that no listener canceled, follow it as the window does.
     let mut link = None;
-    if let Some(t) = old(s, |it| d.activation_target(it, n))? {
+    if let Some(t) = old::<E, _>(s, |it| d.activation_target(it, n))? {
         let doc = d.doc.borrow();
         let kind = match html_name(&doc, t) {
             "a" => {
@@ -166,14 +182,14 @@ fn click<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'
             _ => None,
         };
         if kind.is_some() {
-            return Err(lift_err(s, Dom::gate("HTMLElement.click() on an area link, a label, a summary, a checkbox or a radio (the default action is built for the window only)")));
+            return Err(lift_err::<E>(s, Dom::<E>::gate("HTMLElement.click() on an area link, a label, a summary, a checkbox or a radio (the default action is built for the window only)")));
         }
     }
     d.clicking.borrow_mut().push(n);
-    let r = old(s, |it| d.user_click(it, n, None));
+    let r = old::<E, _>(s, |it| d.user_click(it, n, None));
     d.clicking.borrow_mut().retain(|&c| c != n);
     if let (Some(t), Ok(true)) = (link, &r) {
-        old(s, |it| d.follow_link(it, t))?;
+        old::<E, _>(s, |it| d.follow_link(it, t))?;
     }
     r?;
     Ok(s.undefined())
@@ -202,7 +218,7 @@ enum First {
 }
 
 /// The first box of `n`, in layout coordinates.
-fn first_box<'s>(d: &Dom, s: &mut Sc<'s, '_>, styles: &bare_css::cascade::Styles, layout: &bare_layout::fragment::Layout, n: NodeId) -> Res<'s, First> {
+fn first_box<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, styles: &bare_css::cascade::Styles, layout: &bare_layout::fragment::Layout, n: NodeId) -> Res<'s, First> {
     if let Some(r) = first_fragment(layout, n) {
         return Ok(First::Box(r));
     }
@@ -212,8 +228,8 @@ fn first_box<'s>(d: &Dom, s: &mut Sc<'s, '_>, styles: &bare_css::cascade::Styles
     let kind = bare_layout::boxes::Tree::new(&d.doc.borrow(), styles).kind(n);
     match kind {
         bare_layout::boxes::Kind::Inline => {
-            let Some(&w) = old(s, |it| crate::browser_rects::element_rects(d, it, n))?.first() else { return Ok(First::None) };
-            let (dx, dy) = old(s, |it| d.with_geo_it(it, |g, st, _| g.shift(st, n)))?;
+            let Some(&w) = old::<E, _>(s, |it| crate::browser_rects::element_rects(d, it, n))?.first() else { return Ok(First::None) };
+            let (dx, dy) = old::<E, _>(s, |it| d.with_geo_it(it, |g, st, _| g.shift(st, n)))?;
             Ok(First::Box(bare_layout::fragment::Rect { x: w.x - dx, y: w.y - dy, ..w }))
         }
         bare_layout::boxes::Kind::Break => Ok(First::Break),
@@ -222,12 +238,12 @@ fn first_box<'s>(d: &Dom, s: &mut Sc<'s, '_>, styles: &bare_css::cascade::Styles
 }
 
 /// `None`: the element has no box. Else its offset parent and offsets.
-fn offset<'s>(d: &Dom, s: &mut Sc<'s, '_>, el: NodeId) -> Res<'s, Option<Offset>> {
+fn offset<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, el: NodeId) -> Res<'s, Option<Offset>> {
         let _caller = crate::force::tag("offsetTop/Left/Parent");
-    if !old(s, |it| d.in_document(it, el))? {
+    if !old::<E, _>(s, |it| d.in_document(it, el))? {
         return Ok(None);
     }
-    let styles = old(s, |it| d.cascade_now(it))?;
+    let styles = old::<E, _>(s, |it| d.cascade_now(it))?;
     let shown = |n: NodeId| styles.style(n).is_some_and(|st| !kw(st.get(Property::Display), Keyword::None));
     let doc = d.doc.borrow();
     let (mut cur, mut parent) = (Some(el), None);
@@ -253,7 +269,7 @@ fn offset<'s>(d: &Dom, s: &mut Sc<'s, '_>, el: NodeId) -> Res<'s, Option<Offset>
         return Ok(Some(Offset { parent: None, top: 0, left: 0 }));
     }
     drop(doc);
-    let lay = old(s, |it| d.layout_shared(it, &styles))?;
+    let lay = old::<E, _>(s, |it| d.layout_shared(it, &styles))?;
     let (layout, areas) = (&lay.layout, &lay.areas);
     let r = match first_box(d, s, &styles, layout, el)? {
         First::Box(r) => r,
@@ -266,7 +282,7 @@ fn offset<'s>(d: &Dom, s: &mut Sc<'s, '_>, el: NodeId) -> Res<'s, Option<Offset>
     let (mut x, mut y) = (r.x + sx, r.y + sy);
     if let Some(p) = parent.filter(|&p| html_name(&d.doc.borrow(), p) != "body") {
         let First::Box(pr) = first_box(d, s, &styles, layout, p)? else {
-            return Err(lift_err(s, Dom::gate("offsetTop and offsetLeft in an offset parent that has no box of its own")));
+            return Err(lift_err::<E>(s, Dom::<E>::gate("offsetTop and offsetLeft in an offset parent that has no box of its own")));
         };
         let ps = styles.style(p).expect("a positioned parent has a style");
         let (px, py) = d.stuck_now(&styles, areas, p);
@@ -279,11 +295,11 @@ fn offset<'s>(d: &Dom, s: &mut Sc<'s, '_>, el: NodeId) -> Res<'s, Option<Offset>
     };
     match (long(y), long(x)) {
         (Some(top), Some(left)) => Ok(Some(Offset { parent, top, left })),
-        _ => Err(lift_err(s, Dom::gate("an offset that does not fit a long"))),
+        _ => Err(lift_err::<E>(s, Dom::<E>::gate("an offset that does not fit a long"))),
     }
 }
 
-fn offset_parent<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn offset_parent<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let el = d.style_html_el_s(s, this)?;
     match offset(d, s, el)?.and_then(|o| o.parent) {
         Some(p) => d.wrap_s(s, p),
@@ -291,13 +307,13 @@ fn offset_parent<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) 
     }
 }
 
-fn offset_top<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn offset_top<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let el = d.style_html_el_s(s, this)?;
     let off = offset(d, s, el)?;
     Ok(s.number(off.map_or(0, |o| o.top) as f64))
 }
 
-fn offset_left<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn offset_left<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let el = d.style_html_el_s(s, this)?;
     let off = offset(d, s, el)?;
     Ok(s.number(off.map_or(0, |o| o.left) as f64))
@@ -389,10 +405,10 @@ fn transform(text: &str, t: Cv) -> String {
     }
 }
 
-fn inner_text<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn inner_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
         let _caller = crate::force::tag("innerText");
     let n = d.style_html_el_s(s, this)?;
-    let styles = if old(s, |it| d.in_document(it, n))? { Some(old(s, |it| d.cascade_now(it))?) } else { None };
+    let styles = if old::<E, _>(s, |it| d.in_document(it, n))? { Some(old::<E, _>(s, |it| d.cascade_now(it))?) } else { None };
     let shown = |st: &bare_css::cascade::Styles, n| st.style(n).is_some_and(|c| !kw(c.get(Property::Display), Keyword::None));
     let Some(styles) = styles.filter(|st| shown(st, n)) else {
         return nd::text_content_s(d, s, this, a);
@@ -419,9 +435,6 @@ fn inner_text<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> 
     };
     while let Some((c, exit)) = stack.pop() {
         s.charge(1)?;
-        if out.s.len() > d.lim.max_string_bytes {
-            return Err(d.lim_s(s, "dom-string"));
-        }
         match *doc.data(c) {
             NodeData::Text(sp) => {
                 let Some(p) = doc.parent(c).and_then(|p| styles.style(p)) else { continue };
@@ -508,16 +521,16 @@ fn inner_text<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> 
     d.js_str_s(s, &st)
 }
 
-fn set_inner_text<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_inner_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.style_html_el_s(s, this)?;
-    let v = arg_s(s, a, 0);
+    let v = arg_s::<E>(s, a, 0);
     let st = if matches!(s.type_of(v), Type::Null) { String::new() } else { d.string_arg_s(s, v)? };
     // `\r\n`, `\r` and `\n` are one break each.
     let st = st.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = if st.is_empty() { Vec::new() } else { st.split('\n').collect() };
     d.mo_group(Some(n), || {
         let mut doc = d.doc.borrow_mut();
-        d.room_s(s, &doc, lines.iter().filter(|l| !l.is_empty()).count() + lines.len().saturating_sub(1), st.len())?;
+        d.room_s(s, &doc, st.len())?;
         while let Some(c) = doc.children(n).next() {
             s.charge(1)?;
             doc.detach(c);
@@ -541,7 +554,7 @@ fn set_inner_text<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>)
 
 /// The `draggable` IDL attribute: `true` and `false` (ASCII case-insensitive) decide; any other value or none is "auto", which is true for `img`, and for
 /// `a` and `area` with `href` (Chrome; the standard names only `a`).
-fn draggable<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn draggable<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.style_html_el_s(s, this)?;
     let doc = d.doc.borrow();
     Ok(s.boolean(match attr(&doc, n, "draggable") {
@@ -555,35 +568,32 @@ fn draggable<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> R
     }))
 }
 
-fn set_draggable<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_draggable<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.style_html_el_s(s, this)?;
-    let on = { let v0 = arg_s(s, a, 0); s.to_boolean(v0) };
+    let on = { let v0 = arg_s::<E>(s, a, 0); s.to_boolean(v0) };
     nd::attr_set_s(d, s, n, "draggable", if on { "true" } else { "false" })?;
     Ok(s.undefined())
 }
 
-/// How many times a style text uses what the engine does not parse: `content-visibility` (`auto` only with `auto`) or `display: contents`.
+/// How many times a style text uses what the engine does not parse: `content-visibility` (`auto` only with `auto`).
 fn unmodelled(t: &str, auto: bool) -> usize {
     use bare_css::tokenizer::{Token, tokenize};
     let mut tokens = tokenize(t).filter(|t| !matches!(t, Token::Whitespace));
     let mut n = 0;
     while let Some(t) = tokens.next() {
         let Token::Ident(name) = t else { continue };
-        if !name.eq_ignore_ascii_case("content-visibility") && !name.eq_ignore_ascii_case("display") { continue; }
+        if !name.eq_ignore_ascii_case("content-visibility") { continue; }
         if !matches!(tokens.next(), Some(Token::Colon)) { continue; }
         if let Some(Token::Ident(value)) = tokens.next()
-            && (name.eq_ignore_ascii_case("display") && value.eq_ignore_ascii_case("contents")
-                || name.eq_ignore_ascii_case("content-visibility") && (value.eq_ignore_ascii_case("hidden") || auto && value.eq_ignore_ascii_case("auto"))) { n += 1; }
+            && (value.eq_ignore_ascii_case("hidden") || auto && value.eq_ignore_ascii_case("auto")) { n += 1; }
     }
     n
 }
 
-/// A style rule with `display: contents` or `content-visibility` (the engine parses neither). `sels`: `None` when the engine cannot
+/// A style rule with `content-visibility` (the engine does not parse it). `sels`: `None` when the engine cannot
 /// parse the selector, so it may match any element.
 pub(crate) struct OddRule {
     sels: Option<Vec<bare_css::selector::Selector>>,
-    /// `display: contents`: the element itself has no box. Its children keep theirs.
-    contents: bool,
     /// `content-visibility: hidden`: the content is hidden, the element is not.
     hidden: bool,
     /// `content-visibility: auto`: the content may be hidden. Counts only with the `contentVisibilityAuto` option.
@@ -599,12 +609,10 @@ fn odd_rules(doc: &mut Document, key: &[(NodeId, Option<String>, String)]) -> Op
         for r in rules {
             match r {
                 Rule::Style(s) => {
-                    let (mut contents, mut hidden, mut auto) = (false, false, false);
+                    let (mut hidden, mut auto) = (false, false);
                     for d in s.declarations().iter() {
                         let v = d.value.trim();
-                        if d.name == "display" && v.eq_ignore_ascii_case("contents") {
-                            contents = true;
-                        } else if d.name == "content-visibility" && v.eq_ignore_ascii_case("hidden") {
+                        if d.name == "content-visibility" && v.eq_ignore_ascii_case("hidden") {
                             hidden = true;
                         } else if d.name == "content-visibility" && v.eq_ignore_ascii_case("auto") {
                             auto = true;
@@ -613,9 +621,9 @@ fn odd_rules(doc: &mut Document, key: &[(NodeId, Option<String>, String)]) -> Op
                         }
                         *found += 1;
                     }
-                    if contents || hidden || auto {
+                    if hidden || auto {
                         let sels = bare_css::selector::parse_selector_list_in(s.prelude, doc, bare_css::selector::Mode::Document);
-                        out.push(OddRule { sels, contents, hidden, auto });
+                        out.push(OddRule { sels, hidden, auto });
                     }
                 }
                 Rule::At(a) => {
@@ -647,11 +655,11 @@ fn odd_rules(doc: &mut Document, key: &[(NodeId, Option<String>, String)]) -> Op
 
 /// `Element.checkVisibility(options)` (CSSOM View). Options are read in the order of the dictionary (sorted by name). `opacityProperty` and
 /// `visibilityProperty` are the old names of `checkOpacity` and `checkVisibilityCSS`: either one turns the check on.
-fn check_visibility<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn check_visibility<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
         let _caller = crate::force::tag("checkVisibility");
     let n = d.el_s(s, this)?;
     let mut opt = [false; 5];
-    let o = arg_s(s, a, 0);
+    let o = arg_s::<E>(s, a, 0);
     match s.type_of(o) {
         Type::Undefined | Type::Null => {}
         Type::Object | Type::Function => {
@@ -666,17 +674,18 @@ fn check_visibility<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s
     {
         let doc = d.doc.borrow();
         if doc.is_foreign(n) {
-            return Err(lift_err(s, Dom::gate("checkVisibility of an SVG or MathML element (Chrome's answer is not modelled)")));
+            return Err(lift_err::<E>(s, Dom::<E>::gate("checkVisibility of an SVG or MathML element (Chrome's answer is not modelled)")));
         }
         if matches!(name(&doc, n), "option" | "optgroup") {
-            return Err(lift_err(s, Dom::gate("checkVisibility of an option (it depends on how the select is drawn)")));
+            return Err(lift_err::<E>(s, Dom::<E>::gate("checkVisibility of an option (it depends on how the select is drawn)")));
         }
     }
-    if !old(s, |it| d.in_document(it, n))? {
+    if !old::<E, _>(s, |it| d.in_document(it, n))? {
         return Ok(s.boolean(false));
     }
-    let Some(snap) = old(s, |it| d.snapshot(it, n))? else { return Ok(s.boolean(false)) };
-    if snap.hidden {
+    let Some(snap) = old::<E, _>(s, |it| d.snapshot(it, n))? else { return Ok(s.boolean(false)) };
+    // An element with `display: contents` has no box (CSSOM View, `checkVisibility`, step 1).
+    if snap.hidden || snap.style.get(Property::Display) == Cv::Keyword(Keyword::Contents) {
         return Ok(s.boolean(false));
     }
     // The rules are found once for each rule set that is built: the sheet text is parsed again only then.
@@ -701,10 +710,10 @@ fn check_visibility<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s
         steps += 1;
         if let NodeData::Element { .. } = doc.data(e) {
             if attr(&doc, e, "style").is_some_and(|t| unmodelled(t, opt[2]) > 0) {
-                return Err(lift_err(s, Dom::gate("checkVisibility with content-visibility or display: contents in a style attribute (not modelled)")));
+                return Err(lift_err::<E>(s, Dom::<E>::gate("checkVisibility with content-visibility in a style attribute (not modelled)")));
             }
-            // A rule that the engine cannot model may apply here: `display: contents` on the element, `content-visibility` above it.
-            let may = |r: &OddRule| if e == n { r.contents } else { r.hidden || r.auto && opt[2] };
+            // A rule that the engine cannot model may apply here: `content-visibility` above the element.
+            let may = |r: &OddRule| e != n && (r.hidden || r.auto && opt[2]);
             reach |= match odd {
                 None => true,
                 Some(rules) => rules.iter().filter(|r| may(r)).any(|r| r.sels.as_ref().is_none_or(|l| l.iter().any(|st| bare_css::matching::matches(&doc, e, st)))),
@@ -728,24 +737,33 @@ fn check_visibility<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s
     s.charge(steps * per_step / 8 + 1)?;
     // A call that is false for another reason (opacity, a closed `details`) is answered above.
     if reach {
-        return Err(lift_err(s, Dom::gate("checkVisibility of an element that a style sheet rule with content-visibility or display: contents may reach (not modelled)")));
+        return Err(lift_err::<E>(s, Dom::<E>::gate("checkVisibility of an element that a style sheet rule with content-visibility may reach (not modelled)")));
     }
     Ok(s.boolean(true))
 }
 
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
+pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
     let (html, svg) = (d.p().html, d.p().svg);
-    d.def_get_s(it, html, "hidden", hidden, Some(set_hidden))?;
-    d.def_get_s(it, html, "inert", inert, Some(set_inert))?;
-    d.def_get_s(it, html, "draggable", draggable, Some(set_draggable))?;
-    d.def_method_s(it, d.p().element, "checkVisibility", 0, check_visibility)?;
-    d.def_get_s(it, html, "innerText", inner_text, Some(set_inner_text))?;
-    d.def_get_s(it, html, "offsetParent", offset_parent, None)?;
-    d.def_get_s(it, html, "offsetTop", offset_top, None)?;
-    d.def_get_s(it, html, "offsetLeft", offset_left, None)?;
-    d.def_method_s(it, html, "click", 0, click)?;
+    table!(rows1 = [
+        Row::get(1, "hidden", hidden, Some(set_hidden)),
+        Row::get(1, "inert", inert, Some(set_inert)),
+        Row::get(1, "draggable", draggable, Some(set_draggable)),
+        Row::method(2, "checkVisibility", 0, check_visibility),
+        Row::get(1, "innerText", inner_text, Some(set_inner_text)),
+        Row::get(1, "offsetParent", offset_parent, None),
+        Row::get(1, "offsetTop", offset_top, None),
+        Row::get(1, "offsetLeft", offset_left, None),
+        Row::method(1, "click", 0, click),
+    ]);
+    let targets = [d.obj_local(s, html), d.obj_local(s, d.p().element)];
+    d.install_rows(s, &targets, &rows1::T::<E>::V)?;
     for proto in [html, svg] {
-        d.def_get_s(it, proto, "tabIndex", tab_index, Some(set_tab_index))?;
+        d.def_get_at(s, proto, "tabIndex", tab_index, Some(set_tab_index))?;
+        d.def_get_at(s, proto, "nonce", nonce, Some(set_nonce))?;
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "browser_element_contents_tests.rs"]
+mod contents_tests;

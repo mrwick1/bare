@@ -46,11 +46,11 @@
 //! - `form.elements`, `FormData`, `form.action`, `form.method` and the other form attributes are absent. A reset button resets its form
 //!   owner (`browser_controls.rs`).
 
+use crate::eng::{Eng, Ops};
 use crate::browser::*;
 use crate::browser_dom as nd;
 use crate::browser_scoped::*;
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
-use bare_js::eval::Interp;
 use bare_js_api::{Args, Local};
 
 /// The content attribute `name` in no namespace.
@@ -82,25 +82,25 @@ pub(crate) fn button_state(doc: &Document, n: NodeId) -> (bool, &'static str) {
     if invoker || in_select { (false, "button") } else { (true, "submit") }
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// `this` of an accessor on an HTML element of one of `tags`.
-    fn html_this_s<'s>(&self, s: &mut Sc<'s, '_>, this: Local<'s>, tags: &[&str]) -> Res<'s, NodeId> {
+    fn html_this_s<'s>(&self, s: &mut Sc<'s, E>, this: Local<'s>, tags: &[&str]) -> Res<'s, NodeId> {
         let n = self.el_s(s, this)?;
         if tag_is(&self.doc.borrow(), n, tags) { Ok(n) } else { Err(s.type_error("Illegal invocation")) }
     }
 
-    fn reflect_str_s<'s>(&self, s: &mut Sc<'s, '_>, n: NodeId, name: &str) -> Res<'s, Local<'s>> {
+    fn reflect_str_s<'s>(&self, s: &mut Sc<'s, E>, n: NodeId, name: &str) -> Res<'s, Local<'s>> {
         let t = attr(&self.doc.borrow(), n, name).unwrap_or("").to_string();
         self.js_str_s(s, &t)
     }
 
-    fn reflect_set_str_s<'s>(&self, s: &mut Sc<'s, '_>, n: NodeId, name: &str, v: Local<'s>) -> Res<'s, Local<'s>> {
+    fn reflect_set_str_s<'s>(&self, s: &mut Sc<'s, E>, n: NodeId, name: &str, v: Local<'s>) -> Res<'s, Local<'s>> {
         let t = self.string_arg_s(s, v)?;
         nd::attr_set_s(self, s, n, name, &t)?;
         Ok(s.undefined())
     }
 
-    fn reflect_bool_set_s<'s>(&self, s: &mut Sc<'s, '_>, n: NodeId, name: &str, v: Local<'s>) -> Res<'s, Local<'s>> {
+    fn reflect_bool_set_s<'s>(&self, s: &mut Sc<'s, E>, n: NodeId, name: &str, v: Local<'s>) -> Res<'s, Local<'s>> {
         if s.to_boolean(v) {
             nd::attr_set_s(self, s, n, name, "")?;
         } else {
@@ -110,11 +110,11 @@ impl Dom {
     }
 
     /// Is `n` connected to the document? Charges the walk.
-    pub(crate) fn is_connected_node(&self, it: &mut Interp<'_>, n: NodeId) -> R<bool> {
+    pub(crate) fn is_connected_node(&self, it: &mut E::Vm, n: NodeId) -> R<E, bool> {
         let doc = self.doc.borrow();
         let mut cur = n;
         while let Some(p) = doc.parent(cur) {
-            it.charge(1)?;
+            it.charge_o(1)?;
             cur = p;
         }
         Ok(cur == doc.root())
@@ -122,20 +122,24 @@ impl Dom {
 
     /// The form owner of a listed control, found from the tree now (HTML "reset the form owner" leaves the same result: the
     /// stored owner always equals this, except the parser's form element pointer, which is not recorded).
-    pub(crate) fn form_owner(&self, it: &mut Interp<'_>, n: NodeId) -> R<Option<NodeId>> {
+    pub(crate) fn form_owner(&self, it: &mut E::Vm, n: NodeId) -> R<E, Option<NodeId>> {
         let doc = self.doc.borrow();
         if !tag_is(&doc, n, &["button", "fieldset", "input", "object", "output", "select", "textarea"]) && !self.is_face(n) {
             return Ok(None);
         }
+        let form = doc.find_atom("form");
+        let is_form = |el| {
+            matches!(*doc.data(el), NodeData::Element { name, .. } if Some(name) == form) && !doc.is_foreign(el)
+        };
         let (mut nearest, mut top) = (None, n);
         while let Some(p) = doc.parent(top) {
-            it.charge(1)?;
-            if nearest.is_none() && tag_is(&doc, p, &["form"]) {
+            it.charge_o(1)?;
+            if nearest.is_none() && is_form(p) {
                 nearest = Some(p);
             }
             top = p;
         }
-        let Some(want) = attr(&doc, n, "form") else { return Ok(nearest) };
+        let Some(want) = form.and_then(|a| doc.attr(n, a)) else { return Ok(nearest) };
         if top != doc.root() {
             return Ok(nearest);
         }
@@ -145,28 +149,28 @@ impl Dom {
         }
         let (mut cur, mut depth) = (top, 0);
         while let Some((c, d)) = nd::next_in(&doc, top, cur, depth) {
-            it.charge(1)?;
+            it.charge_o(1)?;
             (cur, depth) = (c, d);
             if doc.attr(c, Atom::ID) == Some(want) {
-                return Ok(tag_is(&doc, c, &["form"]).then_some(c));
+                return Ok(is_form(c).then_some(c));
             }
         }
         Ok(None)
     }
 
     /// `form.elements`: the listed elements (not `input type=image`) whose form owner is `form`, in tree order of the tree of `form`.
-    pub(crate) fn form_elements(&self, it: &mut Interp<'_>, form: NodeId) -> R<Vec<NodeId>> {
+    pub(crate) fn form_elements(&self, it: &mut E::Vm, form: NodeId) -> R<E, Vec<NodeId>> {
         let found = {
             let doc = self.doc.borrow();
             let mut top = form;
             while let Some(p) = doc.parent(top) {
-                it.charge(1)?;
+                it.charge_o(1)?;
                 top = p;
             }
             let mut found = Vec::new();
             let (mut cur, mut depth) = (top, 0);
             while let Some((c, d)) = nd::next_in(&doc, top, cur, depth) {
-                it.charge(1)?;
+                it.charge_o(1)?;
                 (cur, depth) = (c, d);
                 if tag_is(&doc, c, &["button", "fieldset", "input", "object", "output", "select", "textarea"]) && !(tag_is(&doc, c, &["input"]) && nd::input_kind(&doc, c) == "image") {
                     found.push(c);
@@ -177,9 +181,6 @@ impl Dom {
         let mut out = Vec::new();
         for c in found {
             if self.form_owner(it, c)? == Some(form) {
-                if out.len() >= self.lim.max_results {
-                    return Err(self.lim("dom-results"));
-                }
                 out.push(c);
             }
         }
@@ -187,18 +188,19 @@ impl Dom {
     }
 
     /// Is the form control `n` disabled (HTML "disabled")? Not a form control: false.
-    pub(crate) fn is_disabled_control(&self, it: &mut Interp<'_>, n: NodeId) -> R<bool> {
+    pub(crate) fn is_disabled_control(&self, it: &mut E::Vm, n: NodeId) -> R<E, bool> {
         let doc = self.doc.borrow();
         if !tag_is(&doc, n, &["button", "input", "select", "textarea"]) && !self.is_face(n) {
             return Ok(false);
         }
-        if attr(&doc, n, "disabled").is_some() {
+        let disabled = doc.find_atom("disabled");
+        if disabled.is_some_and(|a| doc.attr(n, a).is_some()) {
             return Ok(true);
         }
         let (mut prev, mut cur) = (n, doc.parent(n));
         while let Some(a) = cur {
-            it.charge(1)?;
-            if tag_is(&doc, a, &["fieldset"]) && attr(&doc, a, "disabled").is_some() {
+            it.charge_o(1)?;
+            if disabled.is_some_and(|name| tag_is(&doc, a, &["fieldset"]) && doc.attr(a, name).is_some()) {
                 let first_legend = doc.children(a).find(|&c| tag_is(&doc, c, &["legend"]));
                 if first_legend != Some(prev) {
                     return Ok(true);
@@ -210,11 +212,11 @@ impl Dom {
     }
 
     /// The nearest node from `n` upward with an activation behavior (DOM "dispatch", for a bubbling click).
-    pub(crate) fn activation_target(&self, it: &mut Interp<'_>, n: NodeId) -> R<Option<NodeId>> {
+    pub(crate) fn activation_target(&self, it: &mut E::Vm, n: NodeId) -> R<E, Option<NodeId>> {
         let doc = self.doc.borrow();
         let mut cur = Some(n);
         while let Some(c) = cur {
-            it.charge(1)?;
+            it.charge_o(1)?;
             if tag_is(&doc, c, &["a", "area", "label", "input", "button", "summary", "textarea", "select"]) {
                 return Ok(Some(c));
             }
@@ -228,7 +230,7 @@ impl Dom {
     ///
     /// `ui` is set by the window (`browser_ui.rs`): the click is then a trusted `PointerEvent` and the target also has the
     /// default actions of a user click (checkbox, radio, label, link). The driver's click (`None`) keeps the older rules.
-    pub(crate) fn user_click(&self, it: &mut Interp<'_>, node: NodeId, ui: Option<crate::browser_ui::Ui>) -> R<bool> {
+    pub(crate) fn user_click(&self, it: &mut E::Vm, node: NodeId, ui: Option<crate::browser_ui::Ui>) -> R<E, bool> {
         if self.is_disabled_control(it, node)? {
             return Ok(true);
         }
@@ -253,7 +255,7 @@ impl Dom {
     }
 
     /// The activation behavior of `t`, reading its state now.
-    pub(crate) fn activate(&self, it: &mut Interp<'_>, t: NodeId) -> R<()> {
+    pub(crate) fn activate(&self, it: &mut E::Vm, t: NodeId) -> R<E, ()> {
         // 0: nothing, 1: submit, 2: reset
         let act = {
             let doc = self.doc.borrow();
@@ -284,17 +286,17 @@ impl Dom {
     }
 
     /// HTML "submit" a form from a submit button or from Enter in a field: validation, the `submit` event, the navigation.
-    pub(crate) fn submit_form(&self, it: &mut Interp<'_>, form: NodeId, submitter: Option<NodeId>) -> R<()> {
+    pub(crate) fn submit_form(&self, it: &mut E::Vm, form: NodeId, submitter: Option<NodeId>) -> R<E, ()> {
         self.submit_with(it, form, submitter, true, true)
     }
 }
 
-impl Browser {
+impl<E: Eng> Browser<E> {
     /// The user driver's click: `click` (bubbles, cancelable) at `node`, then, if no listener canceled it, the activation
     /// behavior of the nearest activation target. A disabled form control gets no click at all. Submit buttons submit their
     /// form owner: see `browser_form.rs` for the exact rules (`browser_submit.rs` has validation and native navigation). Click and
     /// activation share one host scope and one budget. `reports` hold both stages.
-    pub fn click(&mut self, node: NodeId) -> R<Dispatched> {
+    pub fn click(&mut self, node: NodeId) -> R<E, Dispatched> {
         let (not_canceled, reports) = self.driven(|d, it| d.user_click(it, node, None))?;
         Ok(Dispatched { not_canceled, reports })
     }
@@ -302,50 +304,50 @@ impl Browser {
 
 // ------------------------------------------------------------------------------------------ reflection
 
-pub(crate) fn input_name<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn input_name<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.html_this_s(s, this, &["input"])?;
     d.reflect_str_s(s, n, "name")
 }
 
-pub(crate) fn set_input_name<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn set_input_name<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.html_this_s(s, this, &["input"])?;
-    let v = arg_s(s, a, 0);
+    let v = arg_s::<E>(s, a, 0);
     d.reflect_set_str_s(s, n, "name", v)
 }
 
-pub(crate) fn button_name<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn button_name<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.html_this_s(s, this, &["button"])?;
     d.reflect_str_s(s, n, "name")
 }
 
-pub(crate) fn set_button_name<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn set_button_name<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.html_this_s(s, this, &["button"])?;
-    let v = arg_s(s, a, 0);
+    let v = arg_s::<E>(s, a, 0);
     d.reflect_set_str_s(s, n, "name", v)
 }
 
-pub(crate) fn button_type<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn button_type<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.html_this_s(s, this, &["button"])?;
     let t = button_state(&d.doc.borrow(), n).1;
     d.js_str_s(s, t)
 }
 
-pub(crate) fn set_button_type<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn set_button_type<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.html_this_s(s, this, &["button"])?;
-    let v = arg_s(s, a, 0);
+    let v = arg_s::<E>(s, a, 0);
     d.reflect_set_str_s(s, n, "type", v)
 }
 
 /// One boolean reflection pair for `input` (`$tag` "input") or `button`.
 macro_rules! bool_attr {
     ($get:ident, $set:ident, $tag:literal, $attr:literal) => {
-        pub(crate) fn $get<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+        pub(crate) fn $get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
             let n = d.html_this_s(s, this, &[$tag])?;
             Ok(s.boolean(attr(&d.doc.borrow(), n, $attr).is_some()))
         }
-        pub(crate) fn $set<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+        pub(crate) fn $set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
             let n = d.html_this_s(s, this, &[$tag])?;
-            let v = arg_s(s, a, 0);
+            let v = arg_s::<E>(s, a, 0);
             d.reflect_bool_set_s(s, n, $attr, v)
         }
     };
@@ -358,29 +360,29 @@ bool_attr!(input_form_no_validate, set_input_form_no_validate, "input", "formnov
 bool_attr!(button_form_no_validate, set_button_form_no_validate, "button", "formnovalidate");
 bool_attr!(form_no_validate, set_form_no_validate, "form", "novalidate");
 
-pub(crate) fn input_form<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn input_form<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.html_this_s(s, this, &["input"])?;
-    let f = old(s, |it| d.form_owner(it, n))?;
+    let f = old::<E, _>(s, |it| d.form_owner(it, n))?;
     d.wrap_opt_s(s, f)
 }
 
-pub(crate) fn button_form<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn button_form<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.html_this_s(s, this, &["button"])?;
-    let f = old(s, |it| d.form_owner(it, n))?;
+    let f = old::<E, _>(s, |it| d.form_owner(it, n))?;
     d.wrap_opt_s(s, f)
 }
 
 // ------------------------------------------------------------------------------------------ SubmitEvent
 
-pub(crate) fn submit_event_ctor_s<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn submit_event_ctor_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     if a.is_empty() {
         return Err(s.type_error("Failed to construct 'SubmitEvent': 1 argument required, but only 0 present."));
     }
     let ty = d.arg_str_s(s, a, 0)?;
     let (mut flags, mut submitter) = ([false; 3], None);
-    let init = arg_s(s, a, 1);
-    if !is_nullish(s, init) {
-        if !is_object(s, init) {
+    let init = arg_s::<E>(s, a, 1);
+    if !is_nullish::<E>(s, init) {
+        if !is_object::<E>(s, init) {
             return Err(s.type_error("The event initializer is not an object."));
         }
         for (flag, name) in flags.iter_mut().zip(["bubbles", "cancelable", "composed"]) {
@@ -388,7 +390,7 @@ pub(crate) fn submit_event_ctor_s<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>,
             *flag = s.to_boolean(v);
         }
         let v = s.get_str(init, "submitter")?;
-        if !is_nullish(s, v) {
+        if !is_nullish::<E>(s, v) {
             match d.node_of_s(s, v) {
                 Some(n) if d.is_element(n) && !d.doc.borrow().is_foreign(n) => submitter = Some(v),
                 _ => return Err(s.type_error("Failed to construct 'SubmitEvent': Failed to read the 'submitter' property from 'SubmitEventInit': Failed to convert value to 'HTMLElement'.")),
@@ -397,9 +399,9 @@ pub(crate) fn submit_event_ctor_s<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>,
     }
     let default = d.obj_local(s, d.p().submit);
     let proto = s.proto_from_new_target(default)?;
-    let proto = obj_id(s, proto).expect("a prototype is an object");
+    let proto = obj_id::<E>(s, proto).expect("a prototype is an object");
     let [bubbles, cancelable, composed] = flags;
-    let e = old(s, |it| d.new_event_proto(it, &ty, bubbles, cancelable, composed, proto))?;
+    let e = old::<E, _>(s, |it| d.new_event_proto(it, &ty, bubbles, cancelable, composed, proto))?;
     let who = match submitter {
         Some(v) => v,
         None => s.null(),
@@ -413,8 +415,8 @@ pub(crate) fn submit_event_ctor_s<'s>(d: &Dom, s: &mut Sc<'s, '_>, _: Local<'s>,
     Ok(d.obj_local(s, e))
 }
 
-pub(crate) fn submit_event_submitter<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
-    let Some(o) = obj_id(s, this).filter(|o| d.st.borrow().events.contains_key(o)) else { return Err(s.type_error("Illegal invocation")) };
+pub(crate) fn submit_event_submitter<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let Some(o) = obj_id::<E>(s, this).filter(|o| d.st.borrow().events.contains_key(o)) else { return Err(s.type_error("Illegal invocation")) };
     let st = d.st.borrow();
     let ev = &st.events[&o];
     if ev.is_submit { Ok(s.traced(&ev.related)) } else { drop(st); Err(s.type_error("Illegal invocation")) }

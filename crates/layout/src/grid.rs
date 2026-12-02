@@ -18,7 +18,7 @@
 //!   ranges are copied to the page. A stretched item with no box inside only gets a taller fragment.
 //! - The intrinsic widths of an item are measured only if it is in a track that needs them.
 //!
-//! Known gaps (see `docs/decisions.md`):
+//! Known gaps (see `docs/internal/decisions.md`):
 //! - Baseline alignment on the block axis shares a baseline for each row (`join`). On the inline axis, `baseline` is `start` and `last baseline`
 //!   is `end`. A `percent` height that lays an item out again does not change its group. There is no subgrid and no masonry.
 //! - Names of lines work in the track lists and in the areas. `span name` counts as `span 1` if the name is not found, and
@@ -1027,7 +1027,7 @@ fn collect(cx: &Cx, node: NodeId, lines: &[Lines; 2]) -> (Vec<Item>, Vec<NodeId>
                 let (mut real, mut at) = (false, Some(first));
                 while let Some(n) = at {
                     real |= tree.kind(n) == Kind::Text && !tree.is_collapsible_space(n);
-                    at = if n == last { None } else { tree.doc.flat_next(n) };
+                    at = if n == last { None } else { tree.box_next(n) };
                 }
                 if real {
                     items.push(Item { node, run: Some((first, last)), order: 0, number: 0, place: [auto; 2], area: [(0, 0); 2], contrib: [[0.0; 3]; 2] });
@@ -1037,7 +1037,7 @@ fn collect(cx: &Cx, node: NodeId, lines: &[Lines; 2]) -> (Vec<Item>, Vec<NodeId>
                         if tree.kind(n) == Kind::OutOfFlow {
                             statics.push(n);
                         }
-                        at = if n == last { None } else { tree.doc.flat_next(n) };
+                        at = if n == last { None } else { tree.box_next(n) };
                     }
                 }
             }

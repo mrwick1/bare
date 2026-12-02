@@ -12,7 +12,7 @@
 //!
 //! Left out: `@container` (it needs the size of a box, so it waits for layout), and a `@layer` statement before an `@import` (it comes after the layers of the imports).
 //!
-//! The window is the one the caller gives. The page is a screen, 1 pixel per CSS pixel, with a mouse. `em` is 16 pixels.
+//! The window is the one the caller gives. The page is a screen with a mouse, unless the thread has other `Prefs`. `em` is 16 pixels.
 
 use bare_html::dom::Document;
 
@@ -21,6 +21,59 @@ use crate::values::{Side, parse_declaration};
 
 /// Blocks in parentheses go this deep. Deeper ones are no. This keeps `((((((...` from filling the stack.
 const MAX_DEPTH: usize = 32;
+
+/// Does the user prefer a dark scheme (`prefers-color-scheme: dark`)? Light until a window sets it from the desktop
+/// (`bare_os::scheme`). One value for the process: drivers and tests stay light. `Prefs::dark` of a thread wins over it.
+static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set the colour scheme that `prefers-color-scheme` matches.
+pub fn set_prefers_dark(dark: bool) {
+    DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The media features that an embedder can set for the pages of one thread (`Browser::set_emulation`). The default is the
+/// desktop: a mouse, hover, no motion preference, one device pixel for each CSS pixel, and the scheme of `set_prefers_dark`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Prefs {
+    /// `Some`: this scheme, whatever the desktop says.
+    pub dark: Option<bool>,
+    pub reduced_motion: bool,
+    /// `(pointer: coarse)`, `(any-pointer: coarse)`.
+    pub coarse: bool,
+    /// `(hover: none)`, `(any-hover: none)`.
+    pub no_hover: bool,
+    /// The `resolution` feature, in dots per CSS pixel.
+    pub dppx: f32,
+}
+
+impl Prefs {
+    pub const DEFAULT: Prefs = Prefs { dark: None, reduced_motion: false, coarse: false, no_hover: false, dppx: 1.0 };
+
+    /// 0 for the default, else a number that differs for each other value. The rule cache and the rule sets compare it.
+    pub fn key(&self) -> u64 {
+        let flags = self.dark.map_or(0, |d| 1 + u64::from(d)) | u64::from(self.reduced_motion) << 2 | u64::from(self.coarse) << 3 | u64::from(self.no_hover) << 4;
+        flags | u64::from(self.dppx.to_bits() ^ 1.0f32.to_bits()) << 8
+    }
+}
+
+thread_local! {
+    static PREFS: std::cell::Cell<Prefs> = const { std::cell::Cell::new(Prefs::DEFAULT) };
+}
+
+/// Set the media features of this thread. Every document that the thread loads reads them (`Prefs::DEFAULT` resets them).
+pub fn set_prefs(p: Prefs) {
+    PREFS.set(p);
+}
+
+/// The media features of this thread.
+pub fn prefs() -> Prefs {
+    PREFS.get()
+}
+
+/// The colour scheme that `prefers-color-scheme` matches: `"dark"` or `"light"`.
+pub fn color_scheme() -> &'static str {
+    if prefs().dark.unwrap_or_else(|| DARK.load(std::sync::atomic::Ordering::Relaxed)) { "dark" } else { "light" }
+}
 
 /// Does this `@media` prelude match a window of `viewport` pixels? An empty prelude matches.
 pub fn media_matches(prelude: &str, viewport: (f32, f32)) -> bool {
@@ -106,13 +159,13 @@ fn feature(inner: &str, (w, h): (f32, f32), depth: usize) -> bool {
         return match base {
             "width" => compare(w, px(&value)),
             "height" => compare(h, px(&value)),
-            "resolution" => compare(1.0, dppx(&value)),
+            "resolution" => compare(prefs().dppx, dppx(&value)),
             _ if min || max => false,
             "orientation" => value == if h >= w { "portrait" } else { "landscape" },
-            "prefers-color-scheme" => value == "light",
-            "prefers-reduced-motion" => value == "no-preference",
-            "hover" | "any-hover" => value == "hover",
-            "pointer" | "any-pointer" => value == "fine",
+            "prefers-color-scheme" => value == color_scheme(),
+            "prefers-reduced-motion" => value == if prefs().reduced_motion { "reduce" } else { "no-preference" },
+            "hover" | "any-hover" => value == if prefs().no_hover { "none" } else { "hover" },
+            "pointer" | "any-pointer" => value == if prefs().coarse { "coarse" } else { "fine" },
             _ => false,
         };
     }
@@ -120,10 +173,11 @@ fn feature(inner: &str, (w, h): (f32, f32), depth: usize) -> bool {
         return range(inner, (w, h));
     }
     // `(hover)` with no value is true when the feature is on.
-    matches!(
-        inner.to_ascii_lowercase().as_str(),
-        "hover" | "any-hover" | "pointer" | "any-pointer" | "color" | "width" | "height"
-    )
+    match inner.to_ascii_lowercase().as_str() {
+        "hover" | "any-hover" => !prefs().no_hover,
+        "pointer" | "any-pointer" | "color" | "width" | "height" => true,
+        _ => false,
+    }
 }
 
 /// The range syntax: `width >= 600px`, `600px <= width`, `400px <= width <= 700px`.

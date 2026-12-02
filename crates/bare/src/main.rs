@@ -11,6 +11,8 @@
 //! `--window page.html` opens a Wayland window that shows the painted page (see `show_window`). `--window http://...` opens an
 //! interactive one: scripts run, and the pointer and the keyboard work (see `page.rs`).
 //! `--width=900` sets the width of the window (1280 if not given).
+//! `--profile NAME` (or a path): the interactive window keeps its cookies and `localStorage` in that profile (`profile.rs`). The
+//! default is the profile `default`; when another process holds it, the window runs in memory and says so on stderr.
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
 
@@ -54,7 +56,9 @@ fn run_main() -> i32 {
     let viewport = (width.unwrap_or(VIEWPORT.0), VIEWPORT.1);
     let paint = args.iter().find_map(|a| a.strip_prefix("--paint="));
     let window = args.iter().any(|a| a == "--window");
-    let arg = match args.iter().find(|a| !a.starts_with("--")) {
+    let profile_at = args.iter().position(|a| a == "--profile").map(|i| i + 1);
+    let profile = profile_at.and_then(|i| args.get(i)).map(String::as_str).or_else(|| args.iter().find_map(|a| a.strip_prefix("--profile=")));
+    let arg = match args.iter().enumerate().find(|&(i, a)| !a.starts_with("--") && Some(i) != profile_at).map(|(_, a)| a) {
         // Get the first word that is not a flag: the URL.
         // It may be missing. Rust makes us handle that case.
         // `match` is like `switch`, but it must handle every case.
@@ -74,7 +78,7 @@ fn run_main() -> i32 {
         return paint_file(arg, out, viewport);
     }
     if window {
-        return show_window(arg, viewport);
+        return show_window(arg, viewport, profile);
     }
     if run {
         // The session loads the first document itself (one verified path for every document).
@@ -240,7 +244,9 @@ fn computed_styles(doc: &mut bare_html::dom::Document, page: Option<&Url>, viewp
             }
         }
     }
-    rules.compute(doc)
+    let styles = rules.compute(doc);
+    bare_css::generated::sync(doc, &styles);
+    styles
 }
 
 /// Load a page for `--paint` and `--window`: a local file, read with no network (its `<link>` style sheets are not
@@ -321,9 +327,9 @@ impl bare_window::App for Page {
 
 /// `--window PAGE`: open a window that shows the page, and run until it closes. With `BARE_WINDOW_STATS` set, print
 /// the frame, buffer and wake-up counts and the time of the first frame to stderr when the window closes.
-fn show_window(arg: &str, viewport: (f32, f32)) -> i32 {
+fn show_window(arg: &str, viewport: (f32, f32), profile: Option<&str>) -> i32 {
     if arg.starts_with("http://") || arg.starts_with("https://") {
-        return show_interactive(arg, viewport);
+        return show_interactive(arg, viewport, profile);
     }
     let started = std::time::Instant::now();
     let (doc, styles) = match load_page(arg, viewport) {
@@ -352,27 +358,49 @@ fn show_window(arg: &str, viewport: (f32, f32)) -> i32 {
 
 /// `--window URL`: the page runs in a session (scripts, `fetch`, navigation), and the window sends pointer and keyboard
 /// input to it (see `page.rs`). The VM needs a big stack, as for `--run`. With `BARE_WINDOW_STATS` set, print the counts.
-fn show_interactive(url: &str, viewport: (f32, f32)) -> i32 {
+fn show_interactive(url: &str, viewport: (f32, f32), profile: Option<&str>) -> i32 {
+    bare_css::at_rules::set_prefers_dark(bare_os::scheme::prefers_dark());
     let url = url.to_string();
+    let profile = match bare::profile::Profile::choose(profile) {
+        Ok((p, note)) => {
+            if !note.is_empty() {
+                eprintln!("bare: {note}");
+            }
+            p
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
     let stack = if cfg!(debug_assertions) { 64 << 20 } else { 8 << 20 };
     let worker = std::thread::Builder::new().stack_size(stack).spawn(move || {
         let size = (viewport.0 as u32, viewport.1 as u32);
-        let mut page = match bare::page::Page::open(&url, size) {
+        let state = match profile.as_ref().map(|p| p.load()).transpose() {
+            Ok(st) => st,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        };
+        let net = session_client();
+        let page = match bare::page::Page::open_in_with(&url, size, &net, state.as_ref(), None, profile, None) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("error: {e}");
                 return 1;
             }
         };
+        let mut shell = bare::shell::Shell::new(page, &url, net, size);
         let config = bare_window::Config { title: format!("bare: {url}"), app_id: "bare".into(), size };
         let opened = bare_window::Window::open(&config).inspect(|w| {
             let waker = w.waker();
-            page.wake_on_done(move || waker.wake());
+            shell.wake_on_done(move || waker.wake());
         });
-        match opened.and_then(|w| w.run(&mut page)) {
+        match opened.and_then(|w| w.run(&mut shell)) {
             Ok(stats) => {
                 if std::env::var_os("BARE_WINDOW_STATS").is_some() {
-                    eprintln!("{stats:?}, first frame {:?}", page.first_frame);
+                    eprintln!("{stats:?}, first frame {:?}", shell.page().first_frame);
                 }
                 0
             }
@@ -392,6 +420,10 @@ fn cpu_us() -> u64 {
     f.iter().sum::<u64>() * 10_000
 }
 
+fn session_client() -> http::Client {
+    http::Client::new().with_disk_cache(bare_os::cache_dir().map(|d| d.join("http")))
+}
+
 /// `--run`: a session over the real URL (document load, scripts, timers, `fetch`, navigations: `browser_session.rs`).
 /// The VM needs a big stack: 8 MiB is the floor in release, a debug build uses more stack per frame.
 /// Exit code: 0 settled or a budget ended it, 1 fatal or a failed load.
@@ -401,6 +433,7 @@ fn run_page(page: String, viewport: (f32, f32)) -> i32 {
     let stack = if cfg!(debug_assertions) { 64 << 20 } else { 8 << 20 };
     let worker = std::thread::Builder::new().stack_size(stack).spawn(move || {
         let mut cfg = SessionConfig::new(&page);
+        cfg.client = Box::new(session_client);
         cfg.viewport = Some(viewport);
         let mut s = Session::new(cfg);
         let wall = std::time::Instant::now();

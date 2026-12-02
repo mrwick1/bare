@@ -1,6 +1,6 @@
 //! Pixel capture: write a `Canvas` as a PNG.
 //!
-//! The `png` crate does the encoding. Measured on a 1280 by 800 page-like picture (`docs/resources.md`): 1.5 ms and
+//! The `png` crate does the encoding. Measured on a 1280 by 800 page-like picture (`docs/internal/resources.md`): 1.5 ms and
 //! 261 KB with `Compression::Fast` and the `Sub` filter, against 4.1 MB for a writer with no compression. The
 //! picture is RGB with no alpha channel, because a canvas is opaque. Rows go to the encoder one at a time, so the capture needs
 //! no copy of the whole picture. The same canvas always gives the same bytes.
@@ -26,6 +26,18 @@ pub fn encode(canvas: &Canvas, out: impl Write) -> io::Result<()> {
     }
     stream.finish().map_err(io::Error::other)?;
     Ok(())
+}
+
+/// A PNG of RGBA bytes, not premultiplied (`toDataURL` and `toBlob` of a canvas). The settings of [`encode`].
+pub fn encode_rgba(w: u32, h: u32, rgba: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut e = png::Encoder::new(&mut out, w, h);
+    e.set_color(png::ColorType::Rgba);
+    e.set_depth(png::BitDepth::Eight);
+    e.set_compression(png::Compression::Fast);
+    e.set_filter(png::Filter::Sub);
+    e.write_header().map_err(io::Error::other)?.write_image_data(rgba).map_err(io::Error::other)?;
+    Ok(out)
 }
 
 pub fn write_file(canvas: &Canvas, path: &std::path::Path) -> io::Result<()> {

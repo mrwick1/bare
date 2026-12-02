@@ -46,8 +46,7 @@
 //! - A script that throws is reported (`Browser::take_reports`, event type `error`) and loading goes on. `window.onerror` and
 //!   `ErrorEvent` are absent. Diagnostics hold only the error name.
 //! - A script budget (`Limit` of steps, call depth, nesting depth, statement frames, jobs of one checkpoint) ends only the task that
-//!   hit it (`Browser::survive`): one console error, the DOM as it is, the run goes on. After `BrowserLimits::max_task_aborts` the
-//!   run stops with `Fatal::Aborted`.
+//!   hit it (`Browser::survive`): one console error, the DOM as it is, the run goes on. Aborts have no limit.
 //! - Fatal: any `Unsupported`, any other `Limit` (host caps, heap, memory) or heap fault. The run stops at once
 //!   and no JS runs and no I/O starts after that (a second `run_page` returns the same stop).
 //!
@@ -72,6 +71,8 @@
 //! Not here: `window.onload`, `DOMContentLoaded` for scripts that were added late, `defer` on dynamic scripts,
 //! `integrity`, `crossorigin`, `nonce`, CSP, `<noscript>`, a service worker.
 
+use crate::eng::{Eng, Fault, Ops, Val};
+use crate::browser_sources::Roots;
 use crate::browser::{Browser, Dom, IdHash, Listener, R, Survive, Target as EvTarget};
 use crate::browser_scoped::*;
 use crate::browser_dom as nd;
@@ -79,8 +80,6 @@ use crate::browser_fetch::{FetchConfig, FetchLimits};
 use crate::browser_navigation::NavigationRequest;
 use crate::resources::{self, Expect, JS_TYPES, Kind, Limits, LoadError, Source, Timing, WS};
 use bare_html::dom::{NodeData, NodeId};
-use bare_js::eval::{Error, Interp};
-use bare_js::value::{ObjId, Value};
 use bare_js_api::{Args, Local};
 use bare_net::http::Client;
 use bare_net::parallel::Task;
@@ -101,6 +100,7 @@ mod diagnostic_tests;
 mod preload_tests;
 #[cfg(test)]
 mod parallel_tests;
+#[cfg(test)]
 #[cfg(test)]
 mod close_tests;
 mod scan;
@@ -128,8 +128,8 @@ pub struct PageLimits {
     pub batch: usize,
     /// Stop when nothing is queued and the next timer is further away than this.
     pub quiet: Duration,
-    /// Dynamic scripts that wait to run, and the bytes of their inline text.
-    pub max_pending_scripts: usize,
+    /// The bytes of the inline text of the dynamic scripts that wait to run. Their count needs no cap: each script element waits once,
+    /// and the DOM caps the elements.
     pub max_pending_script_bytes: usize,
     /// Collect the heap every this many rounds.
     pub collect_every: usize,
@@ -148,7 +148,6 @@ impl Default for PageLimits {
             max_time: Duration::from_secs(60),
             batch: 8,
             quiet: Duration::from_secs(1),
-            max_pending_scripts: 256,
             max_pending_script_bytes: 8 << 20,
             collect_every: 32,
             max_diagnostics: 64,
@@ -212,7 +211,7 @@ pub struct NavStop(pub NavigationRequest);
 
 impl std::fmt::Debug for NavStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let to = Url::parse(&self.0.url).map_or_else(|_| "bad url".into(), |u| label(&u));
+        let to = crate::browser_doc_url::label_of(&self.0.url).unwrap_or_else(|| "bad url".into());
         write!(f, "{:?} {to}", self.0.kind)
     }
 }
@@ -229,8 +228,6 @@ pub enum Fatal {
     Poisoned,
     /// The URL or the page could not be set up.
     Setup(String),
-    /// Too many tasks were aborted by a script budget (`Browser::survive`). The text names the count and the last budget.
-    Aborted(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,10 +291,10 @@ enum Ext {
 
 /// The state that the DOM host needs: script elements, the lifecycle, the queues of dynamic scripts.
 #[derive(Default)]
-pub(crate) struct Scripts {
+pub(crate) struct Scripts<E: Eng> {
     enabled: Cell<bool>,
-    pub(crate) proto: OnceCell<ObjId>,
-    fixed: RefCell<Vec<ObjId>>,
+    pub(crate) proto: OnceCell<<E as Eng>::Obj>,
+    fixed: RefCell<Vec<<E as Eng>::Obj>>,
     /// 0 `loading`, 1 `interactive`, 2 `complete`.
     ready: Cell<u8>,
     current: Cell<Option<NodeId>>,
@@ -308,8 +305,8 @@ pub(crate) struct Scripts {
     inline: RefCell<VecDeque<(NodeId, String)>>,
     external: RefCell<VecDeque<Ext>>,
     pending_bytes: Cell<usize>,
-    /// (max pending scripts, max pending inline bytes)
-    caps: Cell<(usize, usize)>,
+    /// The most bytes of pending inline text (`PageLimits::max_pending_script_bytes`).
+    caps: Cell<usize>,
     /// `(element, is_error)` to the id of its `onload` / `onerror` listener.
     handlers: RefCell<HashMap<(NodeId, bool), u64>>,
     fatal: RefCell<Option<Fatal>>,
@@ -332,17 +329,17 @@ pub(crate) struct Scripts {
     parse: RefCell<Option<Box<Parse>>>,
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// Scripts that wait to run (inline and external dynamic scripts).
     pub(crate) fn scripts_queued(&self) -> usize {
         self.scripts.inline.borrow().len() + self.scripts.external.borrow().len()
     }
 
-    pub(crate) fn scripts_roots(&self, out: &mut Vec<Value>) {
+    pub(crate) fn scripts_roots(&self, out: &mut Roots<'_, '_, E>) {
         let s = &self.scripts;
-        out.extend(s.fixed.borrow().iter().map(|&o| Value::Object(o)));
+        out.extend(s.fixed.borrow().iter().map(|&o| E::obj_raw(o)));
         let st = self.st.borrow();
-        let mut keep = |n: &NodeId| out.extend(st.wrapper(*n).map(Value::Object));
+        let mut keep = |n: &NodeId| out.extend(st.wrapper(*n).map(E::obj_raw));
         s.inline.borrow().iter().for_each(|(n, _)| keep(n));
         s.external.borrow().iter().for_each(|e| match e {
             Ext::Fetch(n, _) | Ext::Fail(n) | Ext::Text(n, _) => keep(n),
@@ -361,7 +358,7 @@ impl Dom {
     }
 
     /// A node went into the tree. Every classic `<script>` of it (it may be a subtree) is prepared.
-    pub(crate) fn script_inserted(&self, it: &mut Interp<'_>, node: NodeId) -> R<()> {
+    pub(crate) fn script_inserted(&self, it: &mut E::Vm, node: NodeId) -> R<E, ()> {
         if !self.scripts.enabled.get() || !self.is_element(node) {
             return Ok(());
         }
@@ -369,7 +366,7 @@ impl Dom {
             let doc = self.doc.borrow();
             let mut up = node;
             while let Some(p) = doc.parent(up) {
-                it.charge(1)?;
+                it.charge_o(1)?;
                 up = p;
             }
             if up != doc.root() {
@@ -379,7 +376,7 @@ impl Dom {
             let mut found = Vec::new();
             let mut stack = vec![node];
             while let Some(n) = stack.pop() {
-                it.charge(1)?;
+                it.charge_o(1)?;
                 if let NodeData::Element { name, .. } = *doc.data(n) {
                     if (Some(name) == script || Some(name) == iframe) && !doc.is_foreign(n) {
                         found.push(n);
@@ -407,7 +404,7 @@ impl Dom {
     }
 
     /// `src` was set on `node`.
-    pub(crate) fn script_src_changed(&self, it: &mut Interp<'_>, node: NodeId) -> R<()> {
+    pub(crate) fn script_src_changed(&self, it: &mut E::Vm, node: NodeId) -> R<E, ()> {
         let is_script = {
             let doc = self.doc.borrow();
             doc.is_html(node, "script")
@@ -435,7 +432,7 @@ impl Dom {
     /// "execute the script element" step of an inserted inline script, at the first point where the engine can nest a script; Ladybird
     /// `HTMLScriptElement::prepare_script` runs it inside the insertion). A throw is reported and ends only that script. A module
     /// script, or a pending navigation, stops the run: the driver handles them. The driver counts none of these runs.
-    pub(crate) fn run_inline_scripts(&self, it: &mut Interp<'_>) -> R<()> {
+    pub(crate) fn run_inline_scripts(&self, it: &mut E::Vm) -> R<E, ()> {
         let s = &self.scripts;
         while self.nav.s.borrow().requests.is_empty() {
             let next = {
@@ -447,13 +444,15 @@ impl Dom {
             };
             let Some((node, text)) = next else { break };
             s.pending_bytes.set(s.pending_bytes.get().saturating_sub(text.len()));
-            it.host_scope(|it| crate::browser_frames::activate(self, it))?;
+            it.host_scope_o(|it| crate::browser_frames::activate(self, it))?;
             let was = s.current.replace(Some(node));
-            let r = it.run_script(&text);
+            // An inline script: Chrome names its stack frames with the document URL.
+            let doc = self.cur_rec().map(|r| r.href()).unwrap_or_default();
+            let r = it.run_script_named_o(&text, doc.split('#').next().unwrap_or(""));
             s.current.set(was);
             match r {
                 Ok(_) => {}
-                Err(Error::Throw(v)) => self.report(it, v, "error", EvTarget::Window),
+                Err(Fault::Throw(v)) => self.report(it, v, "error", EvTarget::Window),
                 Err(e) => return Err(e),
             }
         }
@@ -461,7 +460,7 @@ impl Dom {
     }
 
     /// The "prepare the script element" steps for a classic script that is in the document.
-    fn prepare_script(&self, _it: &mut Interp<'_>, el: NodeId) -> R<()> {
+    fn prepare_script(&self, _it: &mut E::Vm, el: NodeId) -> R<E, ()> {
         let s = &self.scripts;
         if s.started.borrow().contains(&el) {
             return Ok(());
@@ -487,10 +486,7 @@ impl Dom {
         if is_module {
             s.modules.borrow_mut().nodes.insert(el);
         }
-        let (max_scripts, max_bytes) = s.caps.get();
-        if s.inline.borrow().len() + s.external.borrow().len() >= max_scripts {
-            return Err(self.lim("pending-scripts"));
-        }
+        let max_bytes = s.caps.get();
         match src {
             Some(src) => {
                 s.started.borrow_mut().insert(el);
@@ -522,7 +518,7 @@ impl Dom {
 // ---------------------------------------------------------------------------------------------- JS surface
 
 /// The IDL value of a URL attribute: the resolved URL when it resolves against the document base, else the text.
-fn url_attr_s<'s>(d: &Dom, s: &mut Sc<'s, '_>, n: NodeId, name: &str) -> Res<'s, Local<'s>> {
+fn url_attr_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, n: NodeId, name: &str) -> Res<'s, Local<'s>> {
     let raw = {
         let doc = d.doc.borrow();
         doc.find_atom(name).and_then(|a| doc.attr(n, a)).unwrap_or("").to_string()
@@ -531,24 +527,24 @@ fn url_attr_s<'s>(d: &Dom, s: &mut Sc<'s, '_>, n: NodeId, name: &str) -> Res<'s,
     d.js_str_s(s, &resolved.map_or(raw, |u| u.to_string()))
 }
 
-fn script_src<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn script_src<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
     url_attr_s(d, s, n, "src")
 }
 
-pub(crate) fn link_href<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn link_href<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = nd::link_el_s(d, s, this)?;
     url_attr_s(d, s, n, "href")
 }
 
-pub(crate) fn set_link_href<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn set_link_href<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = nd::link_el_s(d, s, this)?;
     let text = d.arg_str_s(s, a, 0)?;
     nd::attr_set_s(d, s, n, "href", &text)?;
     Ok(s.undefined())
 }
 
-fn set_script_src<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_script_src<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
     let text = d.arg_str_s(s, a, 0)?;
     nd::attr_set_s(d, s, n, "src", &text)?;
@@ -556,7 +552,7 @@ fn set_script_src<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>)
     Ok(s.undefined())
 }
 
-fn script_type<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn script_type<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
     let text = {
         let doc = d.doc.borrow();
@@ -565,14 +561,14 @@ fn script_type<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) ->
     d.js_str_s(s, &text)
 }
 
-fn set_script_type<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_script_type<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
     let text = d.arg_str_s(s, a, 0)?;
     nd::attr_set_s(d, s, n, "type", &text)?;
     Ok(s.undefined())
 }
 
-pub(crate) fn flag<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, name: &str) -> Res<'s, Local<'s>> {
+pub(crate) fn flag<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, name: &str) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
     let on = {
         let doc = d.doc.borrow();
@@ -581,9 +577,9 @@ pub(crate) fn flag<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, name: &str)
     Ok(s.boolean(on))
 }
 
-pub(crate) fn set_flag<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>, name: &str) -> Res<'s, Local<'s>> {
+pub(crate) fn set_flag<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>, name: &str) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
-    let v = arg_s(s, a, 0);
+    let v = arg_s::<E>(s, a, 0);
     if s.to_boolean(v) {
         nd::attr_set_s(d, s, n, name, "")?;
     } else {
@@ -592,24 +588,24 @@ pub(crate) fn set_flag<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args
     Ok(s.undefined())
 }
 
-fn script_async<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn script_async<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     flag(d, s, this, "async")
 }
 
-fn set_script_async<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_script_async<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     set_flag(d, s, this, a, "async")
 }
 
-fn script_defer<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn script_defer<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     flag(d, s, this, "defer")
 }
 
-fn set_script_defer<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_script_defer<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     set_flag(d, s, this, a, "defer")
 }
 
 /// The listener of an `on...` handler: one per element and event, kept in the normal listener list.
-fn handler_get<'s, const ERR: bool>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn handler_get<'s, const ERR: bool, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
     let Some(id) = d.scripts.handlers.borrow().get(&(n, ERR)).copied() else { return Ok(s.null()) };
     let st = d.st.borrow();
@@ -619,9 +615,9 @@ fn handler_get<'s, const ERR: bool>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>
     }
 }
 
-fn handler_set<'s, const ERR: bool>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn handler_set<'s, const ERR: bool, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
-    let v = arg_s(s, a, 0);
+    let v = arg_s::<E>(s, a, 0);
     let cb = s.is_callable(v).then_some(v);
     let (t, ty) = (EvTarget::Node(n), if ERR { "error" } else { "load" });
     let old = d.scripts.handlers.borrow().get(&(n, ERR)).copied();
@@ -643,13 +639,7 @@ fn handler_set<'s, const ERR: bool>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>
             d.scripts.handlers.borrow_mut().remove(&(n, ERR));
         }
         (None, Some(cb)) => {
-            if st.n_listeners >= d.lim.max_listeners {
-                return Err(d.lim_s(s, "dom-listeners"));
-            }
             let list = st.listeners.entry(t).or_default();
-            if list.len() >= d.lim.max_listeners_per_target {
-                return Err(d.lim_s(s, "dom-listeners-per-target"));
-            }
             st.next_id += 1;
             let id = st.next_id;
             list.push(Listener { id, ty: ty.into(), cb: s.trace_ref(cb), capture: false, once: false, passive: false, handler: false });
@@ -662,58 +652,57 @@ fn handler_set<'s, const ERR: bool>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>
     Ok(s.undefined())
 }
 
-fn script_text<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn script_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     d.el_s(s, this)?;
     nd::text_content_s(d, s, this, a)
 }
 
-fn set_script_text<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn set_script_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     d.el_s(s, this)?;
     nd::set_text_content_s(d, s, this, a)
 }
 
-fn doc_ready_state<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn doc_ready_state<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     d.nd_s(s, this)?;
     d.js_str_s(s, ["loading", "interactive", "complete"][d.scripts.ready.get() as usize])
 }
 
-fn doc_current_script<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+fn doc_current_script<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     d.nd_s(s, this)?;
     d.wrap_opt_s(s, d.scripts.current.get())
 }
 
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
-    let proto = d.obj(it, d.p().html)?;
+pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
+    let proto = d.obj_s(s, d.p().html)?;
     let _ = d.scripts.proto.set(proto);
-    for (name, g, s) in [
-        ("src", script_src as HS, set_script_src as HS),
+    for (name, g, st) in [
+        ("src", script_src as HS<E>, set_script_src as HS<E>),
         ("type", script_type, set_script_type),
         ("async", script_async, set_script_async),
         ("defer", script_defer, set_script_defer),
         ("noModule", crate::browser_gaps::script_no_module, crate::browser_gaps::set_script_no_module),
         ("text", script_text, set_script_text),
-        ("onload", handler_get::<false>, handler_set::<false>),
-        ("onerror", handler_get::<true>, handler_set::<true>),
+        ("onload", handler_get::<false, _>, handler_set::<false, _>),
+        ("onerror", handler_get::<true, _>, handler_set::<true, _>),
     ] {
-        d.def_get_s(it, proto, name, g, Some(s))?;
+        d.def_get_at(s, proto, name, g, Some(st))?;
     }
     let document = d.p().document;
-    d.def_get_s(it, document, "readyState", doc_ready_state, None)?;
-    d.def_get_s(it, document, "currentScript", doc_current_script, None)?;
-    let f = crate::browser_custom::interface_ctor(d, it, "HTMLScriptElement", false)?;
-    let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
-    it.define_data(f, kp, Value::Object(proto), false, false, false)?;
-    it.define_data(proto, kc, Value::Object(f), true, false, true)?;
-    let k = d.key(it, "HTMLScriptElement")?;
-    let g = it.global_object();
-    it.define_data(g, k, Value::Object(f), true, false, true)?;
+    table!(rows1 = [
+        Row::get(1, "readyState", doc_ready_state, None),
+        Row::get(1, "currentScript", doc_current_script, None),
+    ]);
+    let targets = [d.obj_local(s, document)];
+    d.install_rows(s, &targets, &rows1::T::<E>::V)?;
+    let f = crate::browser_custom::interface_ctor_s(d, s, "HTMLScriptElement", false)?;
+    let f = d.link_s(s, f, proto, "HTMLScriptElement")?;
     *d.scripts.fixed.borrow_mut() = vec![proto, f];
     Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------- the driver
 
-impl Browser {
+impl<E: Eng> Browser<E> {
     /// The iframes of the parsed document ask for their child pages, in document order.
     fn scan_frames(&mut self) {
         let dom = self.dom.clone();
@@ -741,10 +730,10 @@ impl Browser {
     }
 
     /// Dispatch a new non-cancelable event at `t`. A checkpoint follows each listener (the driver flag).
-    fn fire(&mut self, t: EvTarget, ty: &str, bubbles: bool) -> R<()> {
+    fn fire(&mut self, t: EvTarget<E>, ty: &str, bubbles: bool) -> R<E, ()> {
         let dom = self.dom.clone();
         let was = std::mem::replace(&mut dom.st.borrow_mut().driver, true);
-        let r = self.it.host_scope(|it| {
+        let r = self.it.host_scope_o(|it| {
             let e = dom.new_event(it, ty, bubbles, false, false, None)?;
             dom.dispatch(it, t, e).map(|_| ())
         });
@@ -769,7 +758,7 @@ impl Browser {
             setup(&mut res, "run_page was already called".into());
             return res;
         }
-        let page = match Url::parse(&cfg.url) {
+        let page = match crate::browser_doc_url::doc_url(&cfg.url) {
             Ok(u) => u,
             Err(_) => {
                 setup(&mut res, "the page URL is not an http(s) URL".into());
@@ -778,7 +767,7 @@ impl Browser {
         };
         // One jar for the page client, the `fetch` client and `document.cookie`, and the site of this document for `SameSite`.
         let jar = cfg.client.jar();
-        cfg.client.set_identity(crate::browser_web::wire_identity());
+        cfg.client.set_identity(crate::browser_web::wire_identity(dom.emu.borrow().as_deref()));
         cfg.client.set_site(Some(bare_net::cookie::site_of(&page)));
         match &mut cfg.fetch {
             Some((c, _)) => c.use_jar(jar.clone()),
@@ -794,7 +783,7 @@ impl Browser {
         }
         // The realm knows no URL until now (`Browser::new` has none). A URL that the caller set stays, but it must be
         // the origin of the page: the URL of the page and the origin of `fetch` and storage are one thing.
-        match self.document_url().map(|u| Url::parse(&u)) {
+        match self.document_url().map(|u| crate::browser_doc_url::doc_url(&u)) {
             None => {
                 if self.set_document_url(&cfg.url).is_err() {
                     setup(&mut res, "the document URL could not be configured".into());
@@ -817,7 +806,7 @@ impl Browser {
         self.scan_frames();
         let s = &dom.scripts;
         *s.base.borrow_mut() = Some(disc.base.clone());
-        s.caps.set((cfg.limits.max_pending_scripts, cfg.limits.max_pending_script_bytes));
+        s.caps.set(cfg.limits.max_pending_script_bytes);
         s.started.borrow_mut().extend(disc.items.iter().map(|i| i.node));
         // The loader runs these scripts across collections: a script that another one removed must not give its slot away.
         disc.items.iter().for_each(|i| dom.pin(i.node));
@@ -836,8 +825,7 @@ impl Browser {
         bare_net::trace::page_start();
         let deadline = deadline_after(cfg.limits.max_time);
         let live = self.live();
-        let net = dom.scripts.net.borrow_mut().take().filter(|_| live).map_or_else(|| Net::new(cfg.client), |n| *n);
-        net.ahead.attach();
+        let net = dom.scripts.net.borrow_mut().take().filter(|_| live).map_or_else(|| Net::new(cfg.client, &page), |n| *n);
         let mut run = Run {
             b: self,
             dom: dom.clone(),
@@ -879,7 +867,7 @@ impl Browser {
     }
 }
 
-impl Browser {
+impl<E: Eng> Browser<E> {
     /// Take the inputs of `steps` in order, then run the rounds again on a page that `run_page` settled: the same realm,
     /// DOM, queues and pumps, no reload. A sticky fatal stops it before any JS or I/O. `limits` is what is left of the
     /// session; the fetch budget of the page carries over. A page that did not run, or has no URL, is a `Setup` fatal.
@@ -898,7 +886,7 @@ impl Browser {
             res.stop = Stop::Fatal(f);
             return res;
         }
-        let page = self.document_url().and_then(|u| Url::parse(&u).ok());
+        let page = self.document_url().and_then(|u| crate::browser_doc_url::doc_url(&u).ok());
         let Some(page) = page.filter(|_| dom.scripts.enabled.get()) else {
             res.stop = Stop::Fatal(Fatal::Setup("resume needs a page that ran".into()));
             return res;
@@ -918,8 +906,7 @@ impl Browser {
             step: 0,
             waiting: false,
         });
-        let net = net.map_or_else(|| Net::new(client), |n| *n);
-        net.ahead.attach();
+        let net = net.map_or_else(|| Net::new(client, &page), |n| *n);
         let mut run = Run {
             b: self,
             dom: dom.clone(),
@@ -963,7 +950,7 @@ impl Browser {
 /// The most work that one live turn does before it gives the thread back (to the input events and the frame), once the page has loaded.
 pub(crate) const SLICE: Duration = Duration::from_millis(8);
 
-impl Browser {
+impl<E: Eng> Browser<E> {
     /// Is the page live (`Session` with `live`)? Then a turn waits for no reply.
     pub(crate) fn live(&self) -> bool {
         self.dom.fetch.live.get()
@@ -993,6 +980,9 @@ impl Browser {
 
     /// `live_work`; with `streams` false an open event stream is not work: it can stay open for as long as the page lives.
     pub(crate) fn live_work_of(&self, streams: bool) -> Option<bool> {
+        if self.dom.popup.pending() && !self.tasks_held() {
+            return Some(true);
+        }
         let s = &self.dom.scripts;
         // A navigation request is work too: a script outside a task (an agent `eval`) can leave one, and only a turn follows it.
         let nav = self.navigation_stats();
@@ -1024,7 +1014,7 @@ impl Browser {
         if !self.dom.kids.any() {
             return own;
         }
-        match (own, self.dom.kids.live_work(streams)) {
+        match (own, self.dom.kids.live_work(&self.dom, streams)) {
             (Some(true), _) | (_, Some(true)) => Some(true),
             (None, None) => None,
             _ => Some(false),
@@ -1082,6 +1072,8 @@ struct Parsed {
 /// The client of the page, and the downloads that run on worker threads: started early, taken when the page needs them.
 struct Net {
     client: Client,
+    /// The origin of the document, for the Fetch Metadata of its requests.
+    doc: Arc<Url>,
     /// By the kind and the URL of the target. A download that finished waits here, with its text, until it is taken.
     /// `None`: the job did not download (see `done`), and the page thread does it when it takes the file.
     started: HashMap<String, Task<Option<Result<resources::Resource, LoadError>>>>,
@@ -1098,9 +1090,6 @@ struct Net {
     /// The keys in `started` that only a `<link rel=preload>` of the document asked for (`scan.rs`). They hold the page for nothing until
     /// an element takes the file: a hint that no element uses must not delay `load` or the settle.
     hints: HashSet<String>,
-    /// The worker that parses the text of a classic script when its download ends (`bare_js::parse_ahead`). The page thread finds the tree
-    /// ready when the script runs. It ends with the page: dropping the `Net` drops the parses that wait.
-    ahead: bare_js::parse_ahead::Ahead,
 }
 
 /// Downloads that are started and not taken at once. The workers run `MAX_WORKERS` of them at a time (6 for each HTTP/1.1 server, as
@@ -1109,8 +1098,9 @@ struct Net {
 const WINDOW: usize = bare_net::parallel::MAX_WORKERS;
 
 impl Net {
-    fn new(client: Client) -> Net {
-        Net { client, started: HashMap::new(), direct: HashSet::default(), done: Arc::default(), waits: Vec::new(), born: HashMap::new(), hints: HashSet::new(), ahead: bare_js::parse_ahead::Ahead::new() }
+    fn new(client: Client, doc: &Url) -> Net {
+        let doc = Arc::new(Url { scheme: doc.scheme, host: doc.host.clone(), port: doc.port, path: String::new() });
+        Net { client, doc, started: HashMap::new(), direct: HashSet::default(), done: Arc::default(), waits: Vec::new(), born: HashMap::new(), hints: HashSet::new() }
     }
 
     fn tag(expect: Expect, url: &Url) -> u64 {
@@ -1130,29 +1120,22 @@ impl Net {
 
     /// Start the download of `url` on a worker thread. Nothing happens when `WINDOW` downloads wait, or this one runs already.
     fn start(&mut self, expect: Expect, url: &Url, lim: &Limits, deadline: Instant, retained: usize) {
-        self.start_with(expect, url, lim, deadline, retained, false);
+        self.start_with(expect, url, lim, deadline, retained);
     }
 
-    /// `start`. `classic`: the text is a classic script that the document names (a `<script src>` or a preload hint). It will run before `load`,
-    /// so the worker parses it when it arrives, if it is long enough (`parse_ahead`). A script that page code adds later may never run: its
-    /// text is not parsed ahead (an unused parse costs instructions).
-    fn start_with(&mut self, expect: Expect, url: &Url, lim: &Limits, deadline: Instant, retained: usize, classic: bool) {
+    fn start_with(&mut self, expect: Expect, url: &Url, lim: &Limits, deadline: Instant, retained: usize) {
         let key = Net::key(expect, url);
         if self.started.len() >= WINDOW || self.started.contains_key(&key) {
             return;
         }
         let url = Url { scheme: url.scheme, host: url.host.clone(), port: url.port, path: url.path.clone() };
-        let (target, lim, done) = (resources::Target { expect, url }, lim.clone(), self.done.clone());
-        let ahead = classic.then(|| self.ahead.sender());
+        let (target, lim, done, doc) = (resources::Target { expect, url }, lim.clone(), self.done.clone(), self.doc.clone());
         self.born.insert(key.clone(), Instant::now());
         self.started.insert(key, self.client.spawn(move |client| {
             if done.load(Ordering::Relaxed) >= lim.max_total_bytes {
                 return None;
             }
-            let r = resources::fetch(client, &target, &lim, deadline, retained);
-            if let (Ok(r), Some(ahead)) = (&r, &ahead) {
-                ahead.submit(bare_js::parse_cache::Kind::ClassicLazy, &r.text);
-            }
+            let r = get(client, &target, &lim, deadline, retained, &doc);
             if let Ok(r) = &r {
                 // Saturating: `usize::MAX` marks a page that is done (`Drop`).
                 let _ = done.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| Some(d.saturating_add(r.text.len())));
@@ -1165,7 +1148,7 @@ impl Net {
     fn fetch(&mut self, target: &resources::Target, lim: &Limits, deadline: Instant, retained: usize) -> Result<resources::Resource, LoadError> {
         self.direct.insert(Net::tag(target.expect, &target.url));
         if self.started.is_empty() {
-            return resources::fetch(&mut self.client, target, lim, deadline, retained);
+            return get(&mut self.client, target, lim, deadline, retained, &self.doc);
         }
         let key = Net::key(target.expect, &target.url);
         self.born.remove(&key);
@@ -1178,12 +1161,17 @@ impl Net {
                     if r.text.len() > lim.max_total_bytes.saturating_sub(retained) { Err(LoadError::TotalTooLarge) } else { Ok(r) }
                 }
                 Some(Some(Err(e))) => Err(e),
-                Some(None) => resources::fetch(&mut self.client, target, lim, deadline, retained),
+                Some(None) => get(&mut self.client, target, lim, deadline, retained, &self.doc),
                 None => Err(LoadError::Network("a download thread failed".into())),
             },
-            None => resources::fetch(&mut self.client, target, lim, deadline, retained),
+            None => get(&mut self.client, target, lim, deadline, retained, &self.doc),
         }
     }
+}
+
+/// `resources::fetch` for the document `doc`, except that a `file:` document reads its own files (`browser_doc_file::subresource`).
+fn get(client: &mut Client, target: &resources::Target, lim: &Limits, deadline: Instant, retained: usize, doc: &Url) -> Result<resources::Resource, LoadError> {
+    crate::browser_doc_file::subresource(doc, target, lim, retained).unwrap_or_else(|| resources::fetch(client, target, lim, deadline, retained, Some(doc)))
 }
 
 impl Drop for Net {
@@ -1193,9 +1181,9 @@ impl Drop for Net {
     }
 }
 
-struct Run<'a> {
-    b: &'a mut Browser,
-    dom: Rc<Dom>,
+struct Run<'a, E: Eng> {
+    b: &'a mut Browser<E>,
+    dom: Rc<Dom<E>>,
     net: Net,
     /// Live: when the turn gives the thread back. It counts after `load`, and before it in a split document (`split`).
     slice: Option<Instant>,
@@ -1245,36 +1233,19 @@ pub(crate) fn deadline_after(d: Duration) -> Instant {
     now.checked_add(d).unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86_400))
 }
 
-fn fatal_of(e: Error) -> Stop {
+fn fatal_of<E: Eng>(e: Fault<E>) -> Stop {
     Stop::Fatal(match e {
-        Error::Unsupported(u) => Fatal::Unsupported(u.what),
-        Error::Limit(l) => Fatal::Limit(format!("{l:?}")),
-        Error::Heap(e) => {
-            use bare_js::heap::HeapError::*;
-            Fatal::Heap(match e {
-                Stale => "Stale",
-                Limit(_) => "Limit",
-                InvalidKey => "InvalidKey",
-                InvalidDescriptor => "InvalidDescriptor",
-                InvalidArrayLength => "InvalidArrayLength",
-                SymbolConversion => "SymbolConversion",
-                SymbolToNumber => "SymbolToNumber",
-                BigIntToNumber => "BigIntToNumber",
-                NeedsExecution(_) => "NeedsExecution",
-                NeedsBigInt => "NeedsBigInt",
-                BigUnsigned(_) => "BigUnsigned",
-                BigElement => "BigElement",
-                NeedsHost { .. } => "NeedsHost",
-                HostUnavailable => "HostUnavailable",
-                NeedsNamed => "NeedsNamed",
-                Proxy(_) => "Proxy",
-            })
-        },
-        Error::Throw(_) => Fatal::Poisoned,
+        Fault::Unsupported(w) => Fatal::Unsupported(w),
+        Fault::Limit(l) => Fatal::Limit(format!("{l:?}")),
+        Fault::Heap(h) => Fatal::Heap(h),
+        Fault::Throw(_) => Fatal::Poisoned,
     })
 }
 
 pub(crate) fn label(u: &Url) -> String {
+    if u.host == bare_url::FILE_HOST {
+        return format!("file://{}", u.path.split('?').next().unwrap_or(""));
+    }
     format!("{}://{}:{}{}", u.scheme, u.host, u.port, u.path.split('?').next().unwrap_or(""))
 }
 
@@ -1304,7 +1275,7 @@ fn download(net: &mut Net, https_only: bool, lim: &PageLimits, deadline: Instant
     }
 }
 
-impl Run<'_> {
+impl<E: Eng> Run<'_, E> {
     fn diag(&mut self, line: String) {
         if self.res.diagnostics.len() < self.lim.max_diagnostics {
             self.res.diagnostics.push(line.chars().take(200).collect());
@@ -1332,33 +1303,29 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// A task of `what` ended with `e`. A script budget aborts only that task (it is logged to the console and the run goes on) up to
-    /// the page budget; any other error is fatal.
-    fn abort(&mut self, e: Error, what: &str) -> Flow {
+    /// A task of `what` ended with `e`. A script budget aborts only that task (it is logged to the console and the run goes on). Any
+    /// other error is fatal.
+    fn abort(&mut self, e: Fault<E>, what: &str) -> Flow {
         match self.b.survive(e, what) {
             Survive::Aborted => {
                 self.res.aborted += 1;
                 self.diag(format!("aborted {what}: {e:?}"));
                 Ok(())
             }
-            Survive::Exhausted(why) => {
-                self.diag(format!("fatal in {what}: {why}"));
-                Err(Stop::Fatal(Fatal::Aborted(why)))
-            }
             Survive::Fatal => Err(self.fatal(e, what)),
         }
     }
 
     /// `n` tasks ran, or `r` failed and a script budget aborted one: it counts as a task that ran.
-    fn tasks_or_abort(&mut self, r: R<usize>, what: &str) -> Result<usize, Stop> {
+    fn tasks_or_abort(&mut self, r: R<E, usize>, what: &str) -> Result<usize, Stop> {
         match r {
             Ok(n) => Ok(n),
             Err(e) => self.abort(e, what).map(|_| 1),
         }
     }
 
-    fn fatal(&mut self, e: Error, what: &str) -> Stop {
-        let stop = fatal_of(e);
+    fn fatal(&mut self, e: Fault<E>, what: &str) -> Stop {
+        let stop = fatal_of::<E>(e);
         self.diag(format!("fatal in {what}: {stop:?}"));
         stop
     }
@@ -1366,8 +1333,8 @@ impl Run<'_> {
     /// Run one script in the realm with `currentScript` set. A throw is reported and ends only this script. `currentScript` stays
     /// set through the microtask checkpoint of the script (HTML "clean up after running script"), then it is cleared. The dynamic
     /// inline scripts that this script queued run first, as before; they leave `currentScript` to this one for the checkpoint.
-    fn run_one(&mut self, node: NodeId, source: &str, what: &str) -> Flow {
-        let r = self.exec_one(node, source, what).and_then(|_| self.run_queued_inline()).and_then(|_| {
+    fn run_one(&mut self, node: NodeId, source: &str, what: &str, name: Option<&str>) -> Flow {
+        let r = self.exec_one(node, source, what, name).and_then(|_| self.run_queued_inline()).and_then(|_| {
             self.dom.scripts.current.set(Some(node));
             self.checkpoint("microtask checkpoint")
         });
@@ -1375,14 +1342,23 @@ impl Run<'_> {
         r
     }
 
-    /// `run_one` without the checkpoint. It leaves `currentScript` set.
-    fn exec_one(&mut self, node: NodeId, source: &str, what: &str) -> Flow {
+    /// `run_one` without the checkpoint. It leaves `currentScript` set. `name`: the URL of an external script; `None` is the document URL
+    /// (an inline script), as in Chrome stack frames.
+    fn exec_one(&mut self, node: NodeId, source: &str, what: &str, name: Option<&str>) -> Flow {
         self.budget()?;
         let dom = self.dom.clone();
-        if let Err(e) = self.b.it.host_scope(|it| crate::browser_frames::activate(&dom, it)) { return self.abort(e, what); }
+        if let Err(e) = self.b.it.host_scope_o(|it| crate::browser_frames::activate(&dom, it)) { return self.abort(e, what); }
         self.dom.scripts.current.set(Some(node));
         let t = bare_net::trace::on().then(Instant::now);
-        let r = self.b.run_script(source);
+        let doc_url;
+        let name = match name {
+            Some(n) => n,
+            None => {
+                doc_url = self.dom.cur_rec().map(|r| r.href()).unwrap_or_default();
+                doc_url.split('#').next().unwrap_or("")
+            }
+        };
+        let r = self.b.run_script_named(source, name);
         if let Some(t) = t {
             bare_net::trace::mark(|| format!("script {what}"), t.elapsed().as_micros() as u64);
         }
@@ -1390,7 +1366,7 @@ impl Run<'_> {
         self.res.tasks += 1;
         match r {
             Ok(_) => Ok(()),
-            Err(Error::Throw(v)) => {
+            Err(Fault::Throw(v)) => {
                 self.script_threw(v, what);
                 Ok(())
             }
@@ -1399,10 +1375,10 @@ impl Run<'_> {
     }
 
     /// A script or module threw `v`: report it to `window` and count it.
-    fn script_threw(&mut self, v: Value, what: &str) {
+    fn script_threw(&mut self, v: E::Raw, what: &str) {
         self.dom.report(&mut self.b.it, v, "error", EvTarget::Window);
         self.res.script_throws += 1;
-        let name = if matches!(v, Value::Object(_)) {
+        let name = if matches!(E::kind(v), Val::Object(_)) {
             let reports = self.dom.st.borrow();
             match reports.reports.back().and_then(|r| r.message.split(':').next()) {
                 Some(n @ ("Error" | "TypeError" | "ReferenceError" | "SyntaxError" | "RangeError" | "URIError" | "EvalError" | "AggregateError" | "SecurityError" | "QuotaExceededError" | "InvalidStateError")) => n.to_string(),
@@ -1426,7 +1402,7 @@ impl Run<'_> {
                 }
                 continue;
             }
-            let r = self.exec_one(node, &text, "dynamic inline script");
+            let r = self.exec_one(node, &text, "dynamic inline script", None);
             self.dom.scripts.current.set(None);
             r?;
         }
@@ -1455,7 +1431,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn fire(&mut self, t: EvTarget, ty: &str, bubbles: bool) -> Flow {
+    fn fire(&mut self, t: EvTarget<E>, ty: &str, bubbles: bool) -> Flow {
         self.nav_stop()?;
         match self.b.fire(t, ty, bubbles) {
             Ok(()) => Ok(()),
@@ -1471,12 +1447,13 @@ impl Run<'_> {
     }
 
     /// An external script has its result: run it and send `load`, or send `error`. Nothing failed is ever run.
-    fn finish_external(&mut self, node: NodeId, what: &str, text: Result<String, String>) -> Flow {
+    /// `name`: the URL of the script for its stack frames.
+    fn finish_external(&mut self, node: NodeId, what: &str, name: &str, text: Result<String, String>) -> Flow {
         match text {
             Ok(text) => {
-                self.run_one(node, &text, what)?;
+                self.run_one(node, &text, what, Some(name))?;
                 self.after_js()?;
-                self.fire(EvTarget::Node(node), "load", false)?;
+                self.fire(EvTarget::Node::<E>(node), "load", false)?;
             }
             Err(why) => {
                 self.res.tasks += 1;
@@ -1508,8 +1485,14 @@ impl Run<'_> {
                     self.finish_module(p.node, &format!("inline module #{}", p.n), &base, Ok(text), false)?;
                     return self.after_js();
                 }
-                self.run_one(p.node, &text, &format!("inline script #{}", p.n))?;
+                self.run_one(p.node, &text, &format!("inline script #{}", p.n), None)?;
                 self.after_js()
+            }
+            Source::Data => {
+                // Fetch's "data: URL processor": the body as UTF-8. A classic script does not check the MIME type here.
+                let src = { let doc = self.dom.doc.borrow(); doc.find_atom("src").and_then(|a| doc.attr(p.node, a)).unwrap_or_default().trim_matches(|c: char| c.is_ascii_whitespace()).to_string() };
+                let text = crate::images::data_url(&src).map(|b| String::from_utf8_lossy(&b).into_owned()).ok_or_else(|| "a data: URL that does not decode".to_string());
+                self.finish_external(p.node, &format!("data: script #{}", p.n), &src, text)
             }
             Source::External(t) => {
                 let what = label(&self.disc.targets[t].url);
@@ -1520,7 +1503,8 @@ impl Run<'_> {
                     }
                     Some(Err(why)) => Err(why),
                     None => {
-                        let preloaded = self.dom.scripts.preloads.borrow_mut().take_script(&self.disc.targets[t].url);
+                        let preloaded = if p.module && self.net.client.has_embedder_policy() { None }
+                            else { self.dom.scripts.preloads.borrow_mut().take_script(&self.disc.targets[t].url) };
                         match preloaded {
                             Some(r) => r,
                             None => {
@@ -1553,7 +1537,8 @@ impl Run<'_> {
                     self.finish_module(p.node, &what, &url, text, true)?;
                     return self.after_js();
                 }
-                self.finish_external(p.node, &what, text)
+                let name = self.disc.targets[t].url.to_string();
+                self.finish_external(p.node, &what, &name, text)
             }
         }
     }
@@ -1569,12 +1554,14 @@ impl Run<'_> {
         self.budget()?;
         self.feed_if_ran()?;
         match next {
-            Ext::Fail(node) => self.finish_external(node, "dynamic script", Err("empty or bad src".into()))?,
-            Ext::Text(node, text) => self.finish_external(node, "blob script", text)?,
+            Ext::Fail(node) => self.finish_external(node, "dynamic script", "", Err("empty or bad src".into()))?,
+            Ext::Text(node, text) => self.finish_external(node, "blob script", "<anonymous>", text)?,
             Ext::Fetch(node, url) => {
                 let what = label(&url);
-                let target = resources::Target { expect: Expect::Script, url };
-                let preloaded = self.dom.scripts.preloads.borrow_mut().take_script(&target.url);
+                let module = self.dom.scripts.modules.borrow().nodes.contains(&node);
+                let target = resources::Target { expect: if module { Expect::Module } else { Expect::Script }, url };
+                let preloaded = if module && self.net.client.has_embedder_policy() { None }
+                    else { self.dom.scripts.preloads.borrow_mut().take_script(&target.url) };
                 let text = match preloaded {
                     Some(r) => r,
                     None => {
@@ -1588,7 +1575,7 @@ impl Run<'_> {
                     self.finish_module(node, &what, &target.url, text, true)?;
                     self.after_js()?;
                 } else {
-                    self.finish_external(node, &what, text)?;
+                    self.finish_external(node, &what, &target.url.to_string(), text)?;
                 }
             }
         }
@@ -1621,7 +1608,7 @@ impl Run<'_> {
             for e in ext.iter().take(WINDOW) {
                 if let Ext::Fetch(_, u) = e && room > 0 && !pre.has_script(u) && !(self.https_only && u.scheme == bare_url::Scheme::Http) {
                     room -= 1;
-                    self.net.start_with(Expect::Script, u, &self.lim.resources, self.deadline, kept, false);
+                    self.net.start_with(Expect::Script, u, &self.lim.resources, self.deadline, kept);
                 }
             }
             match ext.front() {
@@ -1698,7 +1685,7 @@ impl Run<'_> {
             } else {
                 match self.b.query(sel) {
                     Ok(Some(n)) => Some(n),
-                    Ok(None) | Err(Error::Throw(_)) => return Err(Stop::NoTarget(i)),
+                    Ok(None) | Err(Fault::Throw(_)) => return Err(Stop::NoTarget(i)),
                     Err(e) => return Err(self.fatal(e, "input selector")),
                 }
             };
@@ -1750,13 +1737,11 @@ impl Run<'_> {
         let room = WINDOW.saturating_sub(self.net.started.len()).min(lim.max_fetches.saturating_sub(self.res.fetches + self.net.started.len()));
         let allowed = |https_only: bool, u: &Url| !(https_only && u.scheme == bare_url::Scheme::Http);
         let mut cursor = self.cursor;
-        let mut todo: Vec<(Expect, &Url, bool, bool)> = Vec::new();
+        let mut todo: Vec<(Expect, &Url, bool)> = Vec::new();
         while cursor < self.disc.targets.len() && todo.len() < room {
             let t = &self.disc.targets[cursor];
             if allowed(self.https_only, &t.url) && !self.net.direct.contains(&Net::tag(t.expect, &t.url)) {
-                // Only a target that no module element names is a classic script (`parse_ahead` parses classic text).
-                let classic = t.expect == Expect::Script && !self.items.iter().any(|p| p.module && matches!(p.source, Source::External(i) if i == cursor));
-                todo.push((t.expect, &t.url, classic, false));
+                todo.push((t.expect, &t.url, false));
             }
             cursor += 1;
         }
@@ -1764,14 +1749,14 @@ impl Run<'_> {
         let external = self.dom.scripts.external.borrow();
         for e in external.iter().take(WINDOW) {
             if let Ext::Fetch(_, u) = e && todo.len() < room && allowed(self.https_only, u) && !preloads.has_script(u) {
-                todo.push((Expect::Script, u, false, false));
+                todo.push((Expect::Script, u, false));
             }
         }
         // The modules that `<link rel=modulepreload>` names: the page imports them later, one level of the graph at a time. Each waits in
         // `started` until its import takes it (`Net::fetch`), and holds nothing until then (`Net::hints`).
         for u in &self.disc.hints {
             if todo.len() < room && allowed(self.https_only, u) && !preloads.has_script(u) && !self.net.direct.contains(&Net::tag(Expect::Script, u)) && !self.net.started.contains_key(&Net::key(Expect::Script, u)) {
-                todo.push((Expect::Script, u, false, true));
+                todo.push((Expect::Script, u, true));
             }
         }
         if !self.split && todo.len() + self.net.started.len() < 2 {
@@ -1779,14 +1764,14 @@ impl Run<'_> {
         }
         self.cursor = cursor;
         let kept = self.kept();
-        for (expect, url, classic, hint) in todo {
+        for (expect, url, hint) in todo {
             let mut lim = lim.clone();
             if expect == Expect::Style {
                 lim.max_resource_bytes = lim.max_resource_bytes.min(sheets::MAX_BODY);
             }
             let key = Net::key(expect, url);
             let new = hint && !self.net.started.contains_key(&key);
-            self.net.start_with(expect, url, &lim, self.deadline, kept, classic);
+            self.net.start_with(expect, url, &lim, self.deadline, kept);
             if new && self.net.started.contains_key(&key) {
                 self.net.hints.insert(key);
             }
@@ -1853,6 +1838,9 @@ impl Run<'_> {
             self.fire(EvTarget::Node(root), "DOMContentLoaded", true)?;
             self.dom.load_times.borrow_mut().dcl_end = self.dom.now_ms();
             self.after_js()?;
+            // The parser is done: show the target of the URL fragment. A failure (a layout limit) leaves the page at the top.
+            let dom = self.dom.clone();
+            let _ = self.b.it.host_scope_o(|it| dom.scroll_to_fragment(it));
             self.async_queue.extend(items.iter().filter(|p| p.timing == Timing::Async));
         }
         self.rounds()
@@ -1865,7 +1853,7 @@ impl Run<'_> {
         }
         let Some(js) = bare_net::trace::probe() else { return };
         if let Ok(v) = self.b.run_script(&js)
-            && matches!(v, bare_js::value::Value::Bool(true)) {
+            && matches!(E::kind(v), Val::Bool(true)) {
             self.probed = true;
             bare_observe::process::emit("loader", "probe", || []);
             bare_net::trace::mark(|| "probe".into(), 0);
@@ -1969,7 +1957,7 @@ impl Run<'_> {
                 self.b.collect(&[]).map_err(fatal_of)?;
             }
             // The child pages run when this page has no task of its own in the round (`browser_child.rs`).
-            if did == 0 && self.dom.kids.any() {
+            if did == 0 && (self.dom.kids.any() || self.dom.popup.pending()) {
                 did += self.kids_round(false, false)?;
             }
             // A child page: one pass, no wait. The page that holds it waits and moves the clock.
@@ -2042,7 +2030,7 @@ impl Run<'_> {
 
 
 /// `this` is a document node, else `Illegal invocation`. The result says whether it is the main document.
-fn write_target<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>) -> Res<'s, (NodeId, bool)> {
+fn write_target<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, (NodeId, bool)> {
     let root = d.nd_s(s, this)?;
     if !matches!(d.doc.borrow().data(root), NodeData::Document) {
         return Err(s.type_error("Illegal invocation"));
@@ -2053,7 +2041,7 @@ fn write_target<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>) -> Res<'s, (No
 
 #[cold]
 #[inline(never)]
-pub(crate) fn document_open<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn document_open<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let (root, main) = write_target(d, s, this)?;
     let html = {
         let doc = d.doc.borrow();
@@ -2080,7 +2068,7 @@ pub(crate) fn document_open<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _:
 
 #[cold]
 #[inline(never)]
-pub(crate) fn document_close<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+pub(crate) fn document_close<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let (_, main) = write_target(d, s, this)?;
     if main {
         d.scripts.write_open.set(false);
@@ -2090,30 +2078,27 @@ pub(crate) fn document_close<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, _
 
 #[cold]
 #[inline(never)]
-pub(crate) fn document_write<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
-    write::<false>(d, s, this, a)
+pub(crate) fn document_write<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    write::<false, _>(d, s, this, a)
 }
 
 #[cold]
 #[inline(never)]
-pub(crate) fn document_writeln<'s>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
-    write::<true>(d, s, this, a)
+pub(crate) fn document_writeln<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    write::<true, _>(d, s, this, a)
 }
 
-fn write<'s, const NEWLINE: bool>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+fn write<'s, const NEWLINE: bool, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let (_, main) = write_target(d, s, this)?;
     let mut text = String::new();
     for v in a.iter() {
         text.push_str(&d.string_arg_s(s, v)?);
-        if text.len() > d.lim.max_string_bytes {
-            return Err(d.lim_s(s, "dom-string"));
-        }
     }
     if NEWLINE {
         text.push('\n');
     }
     if let Some(script) = d.scripts.current.get().filter(|_| main && d.scripts.ready.get() == 0)
-        && old(s, |it| d.in_document(it, script))?
+        && old::<E, _>(s, |it| d.in_document(it, script))?
     {
         let before = match d.scripts.write_anchor.get() {
             Some((sc, before)) if sc == script => before,
@@ -2125,7 +2110,7 @@ fn write<'s, const NEWLINE: bool>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, 
         };
         let parent = d.doc.borrow().parent(script);
         if let Some(parent) = parent {
-            return old_v(s, |it| crate::browser_fragment::write_at(d, it, &text, parent, before));
+            return old_v::<E>(s, |it| crate::browser_fragment::write_at(d, it, &text, parent, before));
         }
         return Ok(s.undefined());
     }
@@ -2134,13 +2119,13 @@ fn write<'s, const NEWLINE: bool>(d: &Dom, s: &mut Sc<'s, '_>, this: Local<'s>, 
     }
     let body = nd::body_s(d, s, this, Args::from_slots(0, 0))?;
     let n = d.el_s(s, body)?;
-    old_v(s, |it| crate::browser_fragment::write_at(d, it, &text, n, None))
+    old_v::<E>(s, |it| crate::browser_fragment::write_at(d, it, &text, n, None))
 }
 
 // ---------------------------------------------------------------------------------------------- arena reclaim (`browser_reclaim.rs`)
 
 /// The nodes that the script queues and the running script name.
-pub(crate) fn held(d: &Dom, out: &mut Vec<NodeId>) {
+pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
     let s = &d.scripts;
     out.extend(s.current.get());
     out.extend(s.write_anchor.get().into_iter().flat_map(|(a, b)| [Some(a), b]).flatten());
@@ -2151,7 +2136,7 @@ pub(crate) fn held(d: &Dom, out: &mut Vec<NodeId>) {
 }
 
 /// Drop the state of the nodes that the reclaim freed: the started flag of a script, its load handlers and the link states.
-pub(crate) fn forget(d: &Dom, gone: &dyn Fn(NodeId) -> bool) {
+pub(crate) fn forget<E: Eng>(d: &Dom<E>, gone: &dyn Fn(NodeId) -> bool) {
     let s = &d.scripts;
     s.started.borrow_mut().retain(|&n| !gone(n));
     s.handlers.borrow_mut().retain(|&(n, _), _| !gone(n));
@@ -2162,6 +2147,6 @@ pub(crate) fn forget(d: &Dom, gone: &dyn Fn(NodeId) -> bool) {
 
 /// How many script elements have the started flag (tests of the reclaim).
 #[cfg(test)]
-pub(crate) fn started_len(d: &Dom) -> usize {
+pub(crate) fn started_len<E: Eng>(d: &Dom<E>) -> usize {
     d.scripts.started.borrow().len()
 }

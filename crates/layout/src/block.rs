@@ -167,7 +167,7 @@ pub fn border_padding(cx: &Cx, style: &ComputedStyle, cb_width: f32) -> (Sides, 
 
 /// Does this block make its own block formatting context? Then the margins of its children do not collapse with its own.
 pub fn own_context(cx: &Cx, node: NodeId) -> bool {
-    if matches!(cx.tree.kind(node), Kind::Atomic | Kind::Float | Kind::OutOfFlow) || Some(node) == cx.tree.root() || cx.tree.is_flex_or_grid(cx.tree.doc.flat_parent(node)) {
+    if matches!(cx.tree.kind(node), Kind::Atomic | Kind::Float | Kind::OutOfFlow) || Some(node) == cx.tree.root() || cx.tree.is_flex_or_grid(cx.tree.box_parent(node)) {
         return true;
     }
     cx.tree.scrolls(node)
@@ -301,7 +301,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         Some(p) => p.widths(cx, forced, space.width, bp.horizontal()),
         None => forced.unwrap_or_else(|| widths_or(cx, style, space.width, bp.horizontal(), own.map(|s| s.0).or_else(|| cx.tree.doc.image(node).map(|&(w, h, _)| {
             resolve(cx, style.get(Property::Height), space.height).filter(|_| h > 0).map_or(w as f32, |height| height * w as f32 / h as f32)
-        })))),
+        })).or_else(|| ratio_width(cx, style, space.height, space.width)))),
     };
     let margin = |p| resolve(cx, style.get(p), Some(space.width)).unwrap_or(0.0);
     let (margin_top, margin_bottom) = (margin(Property::MarginTop), margin(Property::MarginBottom));
@@ -330,8 +330,10 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     // The scrollbars: (right, bottom). They take room inside the content box. `scroll` always has one. `auto` has one
     // only if the content does not fit, so the layout below runs again when it does not. In a layout that runs again,
     // the boxes inside keep what they found the first time: else each level of `auto` boxes would double the work.
-    let auto = (oy == Keyword::Auto, ox == Keyword::Auto);
-    let mut bars = (oy == Keyword::Scroll, ox == Keyword::Scroll);
+    // `scrollbar-width: none`: the box scrolls with no bar, so no side ever gets one.
+    let shown = !(matches!(ox, Keyword::Auto | Keyword::Scroll) || matches!(oy, Keyword::Auto | Keyword::Scroll)) || !cx.tree.no_bars(node);
+    let auto = (shown && oy == Keyword::Auto, shown && ox == Keyword::Auto);
+    let mut bars = (shown && oy == Keyword::Scroll, shown && ox == Keyword::Scroll);
     // Chrome reserves the scrollbar of a `<textarea>` that scrolls, whether it is there or not: the text wraps at `cols`.
     let reserve = control == Some(crate::controls::Control::TextArea) && auto.0;
     bars.0 |= reserve;
@@ -371,7 +373,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
             // Flex, grid and table containers are their own BFC, so `top_open` is false for them.
             let kids = match context(cx, node) {
                 Context::Flow => children(cx, node, inner, top_open, bp.top, bp.left, here, stop, next),
-                Context::Flex => crate::flex::layout(cx, node, inner, bp),
+                Context::Flex => crate::flex::layout(cx, node, inner, bp, (min, max.unwrap_or(f32::INFINITY))),
                 Context::Grid => crate::grid::layout(cx, node, inner, bp),
                 Context::Table => crate::table::layout(cx, node, inner, bp, plan.as_ref().expect("a table has a plan")),
             };
@@ -521,56 +523,64 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
     let mut inlines: HashMap<u32, (Rect, Rect)> = HashMap::new();
     // The open fragments: (their end, their corner from the border box of `at`, a positioned block is open).
     let mut open: Vec<(u32, f32, f32, bool)> = Vec::new();
-    let mut i = at + 1;
-    while i < cx.out.len() {
-        while open.last().is_some_and(|o| o.0 as usize <= i) {
-            open.pop();
-        }
-        let f = cx.out[i];
-        let (px, py, inside) = open.last().map_or((0.0, 0.0, false), |o| (o.1, o.2, o.3));
-        let (x, y) = (px + f.rect.x, py + f.rect.y);
-        match f.kind {
-            crate::fragment::Kind::Static => {
-                let is_fixed = cx.tree.position(f.node) == Keyword::Fixed;
-                if if is_fixed { fixed } else { abs && !inside } {
-                    found.push((f.node, x - pad.x, y - pad.y));
-                }
-            }
-            crate::fragment::Kind::Box if cx.tree.kind(f.node) == Kind::Inline && cx.tree.position(f.node) != Keyword::Static => {
-                let r = Rect { x, y, ..f.rect };
-                inlines.entry(f.node.index() as u32).and_modify(|e| e.1 = r).or_insert((r, r));
-            }
-            crate::fragment::Kind::Box if f.end as usize > i + 1 => {
-                let positioned = cx.tree.kind(f.node) != Kind::Inline && cx.tree.position(f.node) != Keyword::Static;
-                if positioned && !(fixed && cx.fixed) {
-                    i = f.end as usize;
-                    continue;
-                }
-                open.push((f.end, x, y, inside || positioned));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
     let top = cx.out[at].node;
-    for (node, sx, sy) in found {
-        // The nearest positioned inline box above it, inside `at`. Its containing block goes from the top-left of the
-        // padding box of its first fragment to the bottom-right of the padding box of its last one (CSS 2.1, 10.1).
-        let mut cb = pad;
-        let mut up = cx.tree.doc.flat_parent(node);
-        while !inlines.is_empty()
-            && let Some(n) = up
-            && n != top
-        {
-            if let Some(&(first, last)) = inlines.get(&(n.index() as u32)) {
-                let (border, _) = border_padding(cx, cx.tree.style(n), pad.w);
-                let (x0, y0) = (first.x + border.left, first.y + border.top);
-                cb = Rect { x: x0, y: y0, w: (last.x + last.w - border.right - x0).max(0.0), h: (last.y + last.h - border.bottom - y0).max(0.0) };
-                break;
+    let mut i = at + 1;
+    // The window lays out its absolute boxes after the walk. Their fragments go at the end of the list, so the walk
+    // runs again over the new fragments for the `fixed` boxes inside them. Each new fragment is a child of `at`.
+    loop {
+        while i < cx.out.len() {
+            while open.last().is_some_and(|o| o.0 as usize <= i) {
+                open.pop();
             }
-            up = cx.tree.doc.flat_parent(n);
+            let f = cx.out[i];
+            let (px, py, inside) = open.last().map_or((0.0, 0.0, false), |o| (o.1, o.2, o.3));
+            let (x, y) = (px + f.rect.x, py + f.rect.y);
+            match f.kind {
+                crate::fragment::Kind::Static => {
+                    let is_fixed = cx.tree.position(f.node) == Keyword::Fixed;
+                    if if is_fixed { fixed } else { abs && !inside } {
+                        found.push((f.node, x - pad.x, y - pad.y));
+                    }
+                }
+                crate::fragment::Kind::Box if cx.tree.kind(f.node) == Kind::Inline && cx.tree.position(f.node) != Keyword::Static => {
+                    let r = Rect { x, y, ..f.rect };
+                    inlines.entry(f.node.index() as u32).and_modify(|e| e.1 = r).or_insert((r, r));
+                }
+                crate::fragment::Kind::Box if f.end as usize > i + 1 => {
+                    let positioned = cx.tree.kind(f.node) != Kind::Inline && cx.tree.position(f.node) != Keyword::Static;
+                    if positioned && !(fixed && cx.fixed) {
+                        i = f.end as usize;
+                        continue;
+                    }
+                    open.push((f.end, x, y, inside || positioned));
+                }
+                _ => {}
+            }
+            i += 1;
         }
-        absolute(cx, node, sx + pad.x - cb.x, sy + pad.y - cb.y, cb);
+        for (node, sx, sy) in found.drain(..) {
+            // The nearest positioned inline box above it, inside `at`. Its containing block goes from the top-left of the
+            // padding box of its first fragment to the bottom-right of the padding box of its last one (CSS 2.1, 10.1).
+            let mut cb = pad;
+            let mut up = cx.tree.box_parent(node);
+            while !inlines.is_empty()
+                && let Some(n) = up
+                && n != top
+            {
+                if let Some(&(first, last)) = inlines.get(&(n.index() as u32)) {
+                    let (border, _) = border_padding(cx, cx.tree.style(n), pad.w);
+                    let (x0, y0) = (first.x + border.left, first.y + border.top);
+                    cb = Rect { x: x0, y: y0, w: (last.x + last.w - border.right - x0).max(0.0), h: (last.y + last.h - border.bottom - y0).max(0.0) };
+                    break;
+                }
+                up = cx.tree.box_parent(n);
+            }
+            absolute(cx, node, sx + pad.x - cb.x, sy + pad.y - cb.y, cb);
+        }
+        if !(fixed && cx.fixed) || i == cx.out.len() {
+            break;
+        }
+        open.clear();
     }
 }
 
@@ -698,6 +708,18 @@ pub(crate) fn solve_margins(ml: Option<f32>, mr: Option<f32>, cb: f32, bp: f32, 
 /// `max-width`). `bp`: the borders and padding of both sides.
 pub fn widths(cx: &Cx, style: &ComputedStyle, cb: f32, bp: f32) -> (f32, f32, f32) {
     widths_or(cx, style, cb, bp, None)
+}
+
+/// The content width of a box with `width: auto`, a definite `height` and an `aspect-ratio` (CSS Sizing 4, 5.1): an `<svg>`
+/// with a `viewBox`, `height: 1em` and `width: auto`. With `box-sizing: border-box` the ratio is of the border box.
+pub(crate) fn ratio_width(cx: &Cx, style: &ComputedStyle, cb_height: Option<f32>, cb_width: f32) -> Option<f32> {
+    let Value::Number(r) = style.get(Property::AspectRatio) else { return None };
+    let h = resolve(cx, style.get(Property::Height), cb_height)?;
+    if style.get(Property::BoxSizing) != Value::Keyword(Keyword::BorderBox) {
+        return Some(h * r);
+    }
+    let (border, padding) = border_padding(cx, style, cb_width);
+    Some((h * r - border.horizontal() - padding.horizontal()).max(0.0))
 }
 
 /// `widths`, with `auto`: the width of a box that is not as wide as its container when `width` is `auto` (a form
@@ -936,6 +958,8 @@ pub(crate) mod tests {
         rules.add(&mut doc, ua, Origin::UserAgent);
         rules.add(&mut doc, css, Origin::Author);
         let styles = rules.compute(&doc);
+        // As the host does before a layout: the `::before` and `::after` nodes.
+        bare_css::generated::sync(&mut doc, &styles);
         let layout = crate::layout(&doc, &styles, (800.0, 600.0));
         (doc, layout)
     }

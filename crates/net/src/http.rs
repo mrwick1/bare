@@ -17,7 +17,7 @@
 //! Comments compare Rust with JavaScript, because you know JS.
 
 use crate::cookie::{self, Jar, Party, Via};
-use crate::{cause, dns, encoding, h2, parallel, replay, tcp, trace};
+use crate::{capture, cause, dns, encoding, h2, parallel, replay, routes, tcp, trace};
 // JS: like `import * as dns from "./dns"`: other files in this crate.
 use bare_tls::client::{self, ClientStream};
 use bare_tls::trust_store::{self, TrustStore};
@@ -30,7 +30,8 @@ use std::io::{self, ErrorKind, Read, Write};
 // These give us the `read` and `write` functions on a connection.
 // Rust needs this import before you can call them.
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 // JS: like a shared reference. `Arc` lets two owners hold one value, and a copy of the `Arc` costs nothing.
 // `SocketAddr` is an IP address plus a port. `TcpStream` is an open connection.
 use std::time::{Duration, Instant};
@@ -56,6 +57,9 @@ pub(crate) const MAX_REPLY: usize = 128 * 1024 * 1024;
 const MAX_TIME: Duration = Duration::from_secs(120);
 // A reply must be complete after 120 seconds. The read limit of `tcp.rs` is for each read, so a server that sends
 // one byte every 10 seconds would keep us for ever.
+
+#[path = "disk_cache.rs"]
+mod disk_cache;
 
 const MAX_CACHE: usize = 64 * 1024 * 1024;
 // The cache holds 64 MB at most. When it is full, we empty it.
@@ -123,6 +127,20 @@ type Sessions = Arc<Mutex<HashMap<Server, Arc<h2::Conn>>>>;
 /// A cached reply is found by scheme, host, port and path.
 type CacheKey = (Scheme, String, u16, String);
 
+fn cache_key(url: &Url) -> CacheKey {
+    (url.scheme, url.host.clone(), url.port, url.path.clone())
+}
+
+fn disk_key((scheme, host, port, path): &CacheKey) -> String {
+    format!("GET {scheme}://[{host}]:{port}{path}\n{}", accept_encoding(*scheme, host).unwrap_or(""))
+}
+
+enum Lookup {
+    Fresh(Arc<Response>),
+    Stale(Arc<Response>),
+    Miss,
+}
+
 /// A stored reply: when we stored it, and for how long it stays fresh.
 struct Cached {
     response: Arc<Response>,
@@ -168,8 +186,8 @@ impl Cache {
 
     /// The server answered 304 to a question about the stored reply: it is right. Its headers replace the stored ones of the same name
     /// (RFC 9111 section 4.3.4), the reply is fresh again, and the stored reply comes back with its body. `None`: it is not stored (any more).
-    fn revalidated(&mut self, key: &CacheKey, not_modified: &Response) -> Option<Arc<Response>> {
-        let cached = self.map.get_mut(key)?;
+    fn revalidated(&mut self, key: &CacheKey, candidate: &Weak<Response>, not_modified: &Response) -> Option<Arc<Response>> {
+        let cached = self.map.get_mut(key).filter(|c| std::ptr::eq(Arc::as_ptr(&c.response), candidate.as_ptr()))?;
         let news: Vec<_> = not_modified.headers.iter().filter(|(n, _)| !matches!(n.as_str(), "content-length" | "content-encoding" | "transfer-encoding" | "connection" | "keep-alive")).collect();
         // The stored `Age` is old. Only the one of the 304 counts.
         let stored = Arc::make_mut(&mut cached.response);
@@ -286,8 +304,10 @@ impl<'a> Request<'a> {
 /// An https request gets each of `hints` (a header name and its value) that the caller did not set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
-    pub user_agent: &'static str,
+    pub user_agent: Cow<'static, str>,
     pub hints: Vec<(&'static str, String)>,
+    /// `Accept-Language` of every request, also to this machine. `None`: `en-US,en;q=0.9`, and not to this machine.
+    pub accept_language: Option<String>,
 }
 
 /// The `User-Agent` of a client with no `Identity`: direct use of this crate, outside a browser.
@@ -307,8 +327,9 @@ impl Plan<'_> {
     /// Only a GET with no body and no header of the caller may use the cache. A cached reply to a request with an
     /// `Authorization` header must not answer a request without it (after a logout), so such a request bypasses the
     /// cache until the cache stores variants. A POST changes things on the server: never a cache.
+    /// The Fetch Metadata (`Sec-Fetch-*`) and the `Referer` of a subresource are not such headers: the browser sets them, and a reply does not depend on them.
     fn cacheable(&self) -> bool {
-        self.method == Method::Get && self.headers.is_empty()
+        self.method == Method::Get && self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || n.eq_ignore_ascii_case("referer"))
     }
 }
 
@@ -325,10 +346,22 @@ const BODY_HEADERS: [&str; 4] = ["content-type", "content-encoding", "content-la
 /// A body up to this size is written together with the head: one write, one packet.
 const INLINE_BODY: usize = 16 * 1024;
 
+/// A response whose body was read through EOF. No headers or body data are retained.
+pub struct Completion {
+    pub initiated: Instant,
+    pub method: Method,
+    pub url: String,
+    pub status: u16,
+}
+
+pub type Completions = Arc<Mutex<std::collections::VecDeque<Completion>>>;
+
 /// Fetches pages. It keeps idle connections so that the next request can reuse one.
 #[derive(Default)]
 // Gives `Client::default()`: a client with an empty list. JS: the starting values of a class.
 pub struct Client {
+    pub(crate) completions: Option<Completions>,
+    pub(crate) queued_at: Option<Instant>,
     // JS: like a class with a private field.
     idle: Pool,
     // The HTTP/2 sessions, by server (see `h2.rs`). A fork shares them.
@@ -341,7 +374,8 @@ pub struct Client {
     // Up to `MAX_IDLE_PER_SERVER` connections per server: workers (see `parallel.rs`) open more at once, as Chrome does (6).
     cache: Arc<Mutex<Cache>>,
     // Replies we may use again. The key is the scheme, the host, the port and the path.
-    // It lives in memory only. `MAX_CACHE` is the size limit. A fork shares it.
+    // `MAX_CACHE` is the memory limit. A fork shares both cache tiers.
+    disk: Option<Arc<disk_cache::Disk>>,
     roots: Arc<OnceLock<Result<(TrustStore, bool), String>>>,
     // The trusted root certificates for https, and whether they come from the OS. `open` loads the OS bundle on the first https connection and keeps it.
     // The roots never come from a peer. A fork of the client shares them: the bundle is read once.
@@ -353,10 +387,16 @@ pub struct Client {
     // A download client (`allow_big`): a `Content-Length` over `MAX_REPLY` does not fail the request. A fork does not copy it.
     pub(crate) site: Option<Arc<str>>,
     // The site of the document that this client serves (`cookie::site_of`), for `SameSite`. `None`: every request is first-party.
-    identity: Option<Arc<Identity>>,
+    pub(crate) require_corp: Option<Arc<Url>>,
+    pub(crate) worker_entry: Option<Arc<Url>>,
+    pub(crate) identity: Option<Arc<Identity>>,
     // The identity that every request of this client sends (see `set_identity`). A fork shares it.
     tape: Option<Arc<replay::Tape>>,
     // Record or replay of replies (see `replay.rs`). Off unless `BARE_NET_RECORD` or `BARE_NET_REPLAY` is set, or a test sets it. A fork shares it.
+    capture: Option<Arc<capture::Capture>>,
+    // The bodies that an agent reads back (see `capture.rs`). `None`, or off: a request costs one load. A fork shares it.
+    routes: Option<Arc<routes::Routes>>,
+    // The rules that mock requests for an agent (see `routes.rs`). `None`, or no rule: a request costs one load. A fork shares it.
 }
 
 /// Check a request before any DNS lookup or socket. The messages name no header value and no body byte.
@@ -410,6 +450,16 @@ impl Client {
         Client { tape: replay::Tape::from_env(), ..Client::default() }
     }
 
+    /// Enable the shared disk tier in this directory. With no directory the cache stays in memory.
+    pub fn with_disk_cache(mut self, dir: Option<PathBuf>) -> Client {
+        self.disk = dir.map(|dir| Arc::new(disk_cache::Disk::new(dir)));
+        self
+    }
+
+    fn disk(&self) -> Option<&disk_cache::Disk> {
+        self.disk.as_deref().filter(|_| self.tape.is_none() && !self.roots.get().is_some_and(|r| matches!(r, Ok((_, false)))))
+    }
+
     /// Record or replay with this tape, for this client and its forks (a test; the environment does it for `new`).
     pub fn use_tape(&mut self, tape: Arc<replay::Tape>) {
         self.tape = Some(tape);
@@ -423,9 +473,99 @@ impl Client {
         client
     }
 
-    /// A second client that shares the connections, the root certificates and the worker threads of this one. The reply cache is not shared.
+    /// Observe HTTP completions of this client and its forks. Each driver session installs a fresh feed.
+    pub fn track_completions(&mut self) -> Completions {
+        let feed = Completions::default();
+        self.completions = Some(feed.clone());
+        feed
+    }
+
+    pub fn stop_tracking_completions(&mut self) {
+        self.completions = None;
+    }
+
+    /// A second client that shares the connections, certificates, workers and reply cache.
     pub fn fork(&self) -> Client {
-        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), site: self.site.clone(), identity: self.identity.clone(), tape: self.tape.clone(), big: false }
+        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), capture: self.capture.clone(), routes: self.routes.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false }
+    }
+
+    /// Give this client, and the forks that it makes from now on, a body capture (see `capture.rs`). It is off until `arm`.
+    pub fn use_capture(&mut self, capture: Arc<capture::Capture>) {
+        self.capture = Some(capture);
+    }
+
+    /// Give this client, and the forks that it makes from now on, the rules of a session (see `routes.rs`).
+    pub fn use_routes(&mut self, routes: Arc<routes::Routes>) {
+        self.routes = Some(routes);
+    }
+
+    /// The rules of this client, if it has any set.
+    pub fn routes(&self) -> Option<&Arc<routes::Routes>> {
+        self.routes.as_ref()
+    }
+
+    /// Does a rule match this request? Then the reply cache neither answers it nor stores its reply.
+    fn routed(&self, url: &Url, plan: &Plan) -> bool {
+        self.routes.as_ref().is_some_and(|r| r.any() && r.matches(plan.method.as_str(), url))
+    }
+
+    /// The body capture of this client, if it has one.
+    pub fn capture(&self) -> Option<&Arc<capture::Capture>> {
+        self.capture.as_ref()
+    }
+
+    /// Restrict the resources fetched for an isolated document and its descendants.
+    pub fn require_corp(&mut self, document: Url) {
+        self.require_corp = Some(Arc::new(document));
+    }
+
+    pub fn has_embedder_policy(&self) -> bool {
+        self.require_corp.is_some()
+    }
+
+    pub fn embedder_document(&self) -> Option<&Url> {
+        self.require_corp.as_deref()
+    }
+
+    /// Check the network response that supplies an isolated worker's entry script.
+    pub fn require_isolated_worker_entry(&mut self, entry: Url) {
+        self.worker_entry = Some(Arc::new(entry));
+    }
+
+    fn check_embedder_response(&self, url: &Url, plan: &Plan<'_>, response: &Response) -> Result<(), Error> {
+        let Some(document) = &self.require_corp else { return Ok(()) };
+        let metadata = |name: &str| plan.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| *value);
+        if self.worker_entry.as_ref().is_some_and(|entry| entry.as_ref() == url)
+            && (redirect_target(response).is_some()
+                || !matches!(response.single_header("cross-origin-embedder-policy"), Some("require-corp")))
+        {
+            return Err("the worker entry lacks a compatible cross-origin embedder policy".into());
+        }
+        if metadata("sec-fetch-dest") == Some("iframe") && redirect_target(response).is_none()
+            && !matches!(response.single_header("cross-origin-embedder-policy"), Some("require-corp" | "credentialless"))
+        {
+            return Err("the embedded document lacks a compatible cross-origin embedder policy".into());
+        }
+        if document.same_origin(url) {
+            return Ok(());
+        }
+        let cors = metadata("sec-fetch-mode") == Some("cors") || plan.method == Method::Options && metadata("access-control-request-method").is_some();
+        if cors {
+            if let (Some(origin), Some(allowed)) = (metadata("origin"), response.single_header("access-control-allow-origin")) {
+                let credentialed = plan.cookies.on;
+                if (allowed == origin || allowed == "*" && !credentialed)
+                    && (!credentialed || response.single_header("access-control-allow-credentials") == Some("true"))
+                {
+                    return Ok(());
+                }
+            }
+            return Err("the resource is blocked by CORS".into());
+        }
+        match response.single_header("cross-origin-resource-policy") {
+            Some("cross-origin") => Ok(()),
+            Some("same-site") if cookie::same_site(&cookie::site_of(document), url) => Ok(()),
+            _ => Err("the resource is blocked by the cross-origin embedder policy".into()),
+        }
     }
 
     /// Let a reply declare more than `MAX_REPLY` bytes. The body still stops at `MAX_REPLY` and at `MAX_TIME` until the caller calls
@@ -442,8 +582,7 @@ impl Client {
 
     /// Whom a reply answers: every jar (0) when it says `public` or `immutable`, else the jar of this client.
     fn owner_of(&self, response: &Response) -> u64 {
-        let control = response.header("cache-control").unwrap_or("").to_ascii_lowercase();
-        if control.split(',').map(str::trim).any(|d| d == "public" || d == "immutable") { 0 } else { self.jar.lock().unwrap_or_else(|e| e.into_inner()).id() }
+        if cache_directives(response).any(shared_directive) { 0 } else { self.jar.lock().unwrap_or_else(|e| e.into_inner()).id() }
     }
 
     /// A fresh stored reply may answer this client with no request: it is shared, or it was stored for the jar of this client. Any stored
@@ -498,7 +637,8 @@ impl Client {
     pub fn send_once(&mut self, req: &Request, max_body: usize) -> Result<Arc<Response>, Error> {
         check_request(req)?;
         let plan = Plan { cookies: req.cookies, method: req.method, headers: Cow::Borrowed(req.headers), body: req.body, ident: self.identity.clone() };
-        let (mut response, mut body) = self.start(req.url, &plan, "")?;
+        let (mut response, mut body, _) = self.start(req.url, &plan, "")?;
+        self.check_embedder_response(req.url, &plan, &response)?;
         if body.size_hint() > max_body {
             body.note(&io::Error::new(ErrorKind::InvalidData, "the reply is too big"));
             return Err("the reply is too big".into());
@@ -527,8 +667,9 @@ impl Client {
         let _observe = bare_observe::process::span("network", "request_once");
         check_request(req)?;
         let plan = Plan { cookies: req.cookies, method: req.method, headers: Cow::Borrowed(req.headers), body: req.body, ident: self.identity.clone() };
-        let (response, body) = self.start(req.url, &plan, "")?;
-        Ok(Streamed { response: Arc::new(response), body })
+        let (response, body, _) = self.start(req.url, &plan, "")?;
+        self.check_embedder_response(req.url, &plan, &response)?;
+        Ok(Streamed { response: Arc::new(response), body, cache: None })
     }
 
     /// Like `send_stream_once`, but a fresh copy in the cache answers a cacheable request without a request to the server. The
@@ -536,31 +677,27 @@ impl Client {
     pub fn send_stream_cached(&mut self, req: &Request) -> Result<Streamed, Error> {
         check_request(req)?;
         let plan = Plan { cookies: req.cookies, method: req.method, headers: Cow::Borrowed(req.headers), body: req.body, ident: self.identity.clone() };
-        let (response, body) = self.hop_stream(req.url, &plan)?;
-        Ok(Streamed { response, body: body.expect("a streamed hop has a body") })
+        let (response, body, cache) = self.hop_stream(req.url, &plan)?;
+        self.check_embedder_response(req.url, &plan, &response)?;
+        let cache = cache.filter(|_| response.status == 200 && (response.header("cache-control").is_some() || has_validator(&response)));
+        Ok(Streamed { response, body, cache: cache.map(|anonymous| (cache_key(req.url), anonymous)) })
     }
 
     /// Store a streamed reply that `send_stream_cached` gave, with its whole body as the caller read it. Only a 200 is kept, as `get` does:
     /// no `no-store`, no `Vary` but `Accept-Encoding`, and fresh for a while or with an `ETag` or `Last-Modified` to ask about when it
     /// is stale. The body is copied only when it is kept. A reply that came from the cache is not stored again.
-    pub fn keep(&mut self, url: &Url, response: &Arc<Response>, body: &[u8]) {
-        // With no `Cache-Control` and no validator, a reply is never fresh and cannot be asked about: most replies stop here.
-        if response.status != 200 || (response.header("cache-control").is_none() && !has_validator(response)) {
-            return;
-        }
+    pub fn keep(&mut self, streamed: &Streamed, body: &[u8]) {
+        let Some((key, anonymous)) = &streamed.cache else { return };
+        let response = &streamed.response;
         let fresh_for = match freshness(response) {
             Some(f) if vary_ok(response) && (!f.is_zero() || has_validator(response)) => f,
             _ => return,
         };
-        let key = (url.scheme, url.host.clone(), url.port, url.path.clone());
-        let mut cache = self.cache.lock().unwrap();
-        if cache.map.get(&key).is_some_and(|c| Arc::ptr_eq(&c.response, response)) {
-            return;
+        if body.len() + 512 <= MAX_CACHE {
+            let mut stored = Response::clone(response);
+            stored.body = body.to_vec();
+            self.store(key.clone(), Arc::new(stored), fresh_for, *anonymous);
         }
-        let mut stored = Response::clone(response);
-        stored.body = body.to_vec();
-        let owner = self.owner_of(response);
-        cache.put(key, Arc::new(stored), fresh_for, owner);
     }
 
     /// Like `send`, with a body that reads from the connection. See `get_stream`.
@@ -570,7 +707,7 @@ impl Client {
         let _context = bare_observe::process::enter(ids);
         let _observe = bare_observe::process::span("network", "request_head");
         let (response, body) = self.follow(req, true)?;
-        Ok(Streamed { response, body: body.expect("a streamed hop has a body") })
+        Ok(Streamed { response, body: body.expect("a streamed hop has a body"), cache: None })
     }
 
     /// Send the request, and follow redirects like a browser does (Fetch standard, "HTTP-redirect fetch"):
@@ -587,7 +724,13 @@ impl Client {
         // Where a redirect sends us. We own this `Url`, so it must live outside the loop.
         for _ in 0..=MAX_REDIRECTS {
             // `0..=20` is 21 turns: the first request plus 20 redirects.
-            let (response, body) = if stream { self.hop_stream(current, &plan)? } else { (self.load(current, &plan)?, None) };
+            let (response, body) = if stream {
+                let (response, body, _) = self.hop_stream(current, &plan)?;
+                (response, Some(body))
+            } else {
+                (self.load(current, &plan)?, None)
+            };
+            self.check_embedder_response(current, &plan, &response)?;
             let Some(location) = redirect_target(&response) else {
                 return Ok((response, body));
                 // Not a redirect: this is the page.
@@ -631,56 +774,111 @@ impl Client {
     /// Get one URL from the cache, or from the server. Do not follow redirects.
     fn load(&mut self, url: &Url, plan: &Plan) -> Result<Arc<Response>, Error> {
         // A plain copy of the same host, port and path must not answer an https URL: the scheme is in the cache key.
-        if !plan.cacheable() {
-            return Ok(Arc::new(self.fetch(url, plan, "")?));
+        if !plan.cacheable() || self.routed(url, plan) {
+            return Ok(Arc::new(self.fetch(url, plan, "")?.0));
         }
-        let key = (url.scheme, url.host.clone(), url.port, url.path.clone());
-        let mut conditions = String::new();
-        // Extra request headers. They stay empty unless we have an old copy to check.
-
-        if let Some(cached) = self.cache.lock().unwrap().map.get(&key) {
-            if cached.stored.elapsed() < cached.fresh_for && self.visible(cached) {
-                return Ok(cached.response.clone());
-                // Still fresh: use the copy. No request at all.
+        let (key, found) = self.lookup(url, plan);
+        let key = key.unwrap_or_else(|| cache_key(url));
+        let (ask, candidate) = match found {
+            Lookup::Fresh(response) => return Ok(response),
+            Lookup::Stale(response) => (questions(&response), Arc::downgrade(&response)),
+            Lookup::Miss => (String::new(), Weak::new()),
+        };
+        let (mut response, mut anonymous) = self.fetch(url, plan, &ask)?;
+        if response.status == 304 && !ask.is_empty() {
+            if let Some(stored) = self.refresh(&key, &candidate, &response, anonymous) {
+                return Ok(stored);
             }
-            // Stale. The copy may still be right, so we ask the server: "has it changed?"
-            conditions = questions(&cached.response);
+            (response, anonymous) = self.fetch(url, plan, "")?;
         }
-
-        let response = Arc::new(self.fetch(url, plan, &conditions)?);
-
-        if response.status == 304
-            && let Some(stored) = self.cache.lock().unwrap().revalidated(&key, &response)
-        {
-            // "Not Modified": our copy is still right. The reply has no body. The 304 may give a new `max-age`.
-            return Ok(stored);
-        }
-
+        let response = Arc::new(response);
         match freshness(&response) {
-            Some(fresh_for)
-                if response.status == 200
-                    && vary_ok(&response)
-                    && (!fresh_for.is_zero() || has_validator(&response)) =>
-            {
-                // We keep a reply only if all of these are true:
-                // - It is a 200 and the server did not say `no-store`.
-                // - It has no `Vary` header, or only `Vary: Accept-Encoding`. `Vary` says the reply depends on a request
-                //   header. We do not handle that, except for the one header that this client always sends the same.
-                // - It is useful: it is fresh for a while, or we can ask the server about it later.
-                let owner = self.owner_of(&response);
-                self.cache.lock().unwrap().put(key, response.clone(), fresh_for, owner);
+            Some(fresh_for) if response.status == 200 && vary_ok(&response) && (!fresh_for.is_zero() || has_validator(&response)) => {
+                self.store(key, response.clone(), fresh_for, anonymous);
             }
-            _ => {
-                self.cache.lock().unwrap().forget(&key);
-                // Do not keep this reply. Throw away any older copy too: it is out of date.
-            }
+            _ => self.forget(&key),
         }
         Ok(response)
     }
 
+    fn lookup(&self, url: &Url, plan: &Plan) -> (Option<CacheKey>, Lookup) {
+        let disk = self.disk();
+        let cache = self.cache.lock().unwrap();
+        if disk.is_none() && cache.map.is_empty() {
+            return (None, Lookup::Miss);
+        }
+        let key = cache_key(url);
+        if let Some(cached) = cache.map.get(&key) {
+            let found = self.memory_reply(cached);
+            return (Some(key), found);
+        }
+        drop(cache);
+        let Some((response, remaining)) = disk
+            .filter(|_| self.cookie_line(url, plan).is_none())
+            .and_then(|disk| disk.get(&disk_key(&key)))
+        else { return (Some(key), Lookup::Miss) };
+        let mut cache = self.cache.lock().unwrap();
+        let found = if let Some(cached) = cache.map.get(&key) {
+            self.memory_reply(cached)
+        } else {
+            cache.put(key.clone(), response.clone(), remaining, 0);
+            if remaining.is_zero() { Lookup::Stale(response) } else { Lookup::Fresh(response) }
+        };
+        (Some(key), found)
+    }
+
+    fn memory_reply(&self, cached: &Cached) -> Lookup {
+        if cached.stored.elapsed() < cached.fresh_for && self.visible(cached) {
+            Lookup::Fresh(cached.response.clone())
+        } else {
+            Lookup::Stale(cached.response.clone())
+        }
+    }
+
+    fn store(&self, key: CacheKey, response: Arc<Response>, fresh_for: Duration, anonymous: bool) {
+        let owner = self.owner_of(&response);
+        let disk = self.disk().filter(|_| anonymous).map(|disk| (disk, disk_key(&key)));
+        let mut cache = self.cache.lock().unwrap();
+        cache.put(key, response.clone(), fresh_for, owner);
+        if let Some((disk, key)) = disk {
+            if cache_size(&response) <= MAX_CACHE && owner == 0 && disk_allowed(&response) {
+                disk.put(key, response, fresh_for);
+            } else {
+                disk.forget(&key);
+            }
+        }
+    }
+
+    fn refresh(&self, key: &CacheKey, candidate: &Weak<Response>, response: &Response, anonymous: bool) -> Option<Arc<Response>> {
+        let mut cache = self.cache.lock().unwrap();
+        let stored = cache.revalidated(key, candidate, response)?;
+        let cached = cache.map.get_mut(key).unwrap();
+        cached.owner = self.owner_of(&stored);
+        let keep = freshness(&stored).is_some() && vary_ok(&stored);
+        if let Some(disk) = self.disk() {
+            if anonymous && keep && cached.owner == 0 && disk_allowed(&stored) {
+                disk.put(disk_key(key), stored.clone(), cached.fresh_for);
+            } else {
+                disk.forget(&disk_key(key));
+            }
+        }
+        if !keep {
+            cache.forget(key);
+        }
+        Some(stored)
+    }
+
+    fn forget(&self, key: &CacheKey) {
+        let mut cache = self.cache.lock().unwrap();
+        cache.forget(key);
+        if let Some(disk) = self.disk() {
+            disk.forget(&disk_key(key));
+        }
+    }
+
     /// Send a request and read the whole reply. Reuse an idle connection when there is one.
-    fn fetch(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<Response, Error> {
-        let (mut response, mut body) = self.start(url, plan, conditions)?;
+    fn fetch(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<(Response, bool), Error> {
+        let (mut response, mut body, anonymous) = self.start(url, plan, conditions)?;
         let mut bytes = Vec::with_capacity(body.size_hint());
         // A reply with a `Content-Length` gets its room at once: a list that grows by doubling holds up to twice the body for a moment.
         match body.read_to_end(&mut bytes) {
@@ -696,7 +894,7 @@ impl Client {
             // Give the spare room back. For a big list, the system does this without a copy.
         }
         response.body = bytes;
-        Ok(response)
+        Ok((response, anonymous))
     }
 
     /// Send a request and read the status and the headers. The body is not read: the `Body` reads it from the
@@ -711,7 +909,7 @@ impl Client {
         {
             return Ok(Dialed::H2(conn.clone()));
         }
-        Ok(match open(url, &self.roots, proxy, rec)? {
+        Ok(match open(url, &self.roots, proxy, rec, false)? {
             Stream::Tls(tls) if tls.alpn_h2() => {
                 let conn = h2::Conn::start(*tls)?;
                 let mut sessions = self.sessions.lock().unwrap();
@@ -744,7 +942,7 @@ impl Client {
             r.h2 = true;
         }
         if !plan.method.safe() && (200..400).contains(&head.status) {
-            self.cache.lock().unwrap().forget(&(url.scheme, url.host.clone(), url.port, url.path.clone()));
+            self.forget(&cache_key(url));
         }
         let response = Response { status: head.status, headers: head.headers, body: Vec::new(), close: false };
         if !self.big && body.declared.is_some_and(|n| n > MAX_REPLY) {
@@ -755,29 +953,44 @@ impl Client {
         body.start = Instant::now();
         body.rec = rec.take();
         body.observe = ObservedBody::new(head.status);
-        let mut live = self.tapped(url, plan, &response, Body(Source::H2(Box::new(body))));
+        let mut live = self.tapped(url, plan, &response, Body::new(Source::H2(Box::new(body))));
         if let Some(codings) = undo {
-            live = Body(Source::Decoded(Box::new(encoding::Decoded::new(live, codings))));
+            live = Body::new(Source::Decoded(Box::new(encoding::Decoded::new(live, codings))));
         }
         Ok((response, live))
     }
 
-    fn start(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<(Response, Body), Error> {
+    fn start(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<(Response, Body, bool), Error> {
+        // `OPAQUE_HOST` and `FILE_HOST` are the bases of a document that has no http(s) URL: a relative reference of such a document goes nowhere. This test does
+        // not depend on the tracker list, which `BARE_TRACKERS=allow` turns off.
+        if bare_url::is_synthetic_host(&url.host) || crate::blocklist::blocked(&url.host) {
+            return Err(Box::new(crate::blocklist::Blocked));
+        }
         let begun = (bare_observe::process::tracing() && bare_observe::process::accepts("network")).then(Instant::now);
+        let initiated = self.completions.as_ref().map(|_| self.queued_at.unwrap_or_else(Instant::now));
         let mut retried = false;
         let with_cookies;
-        let conditions = match self.cookie_line(url, plan) {
+        let cookie = self.cookie_line(url, plan);
+        let anonymous = cookie.is_none();
+        let conditions = match cookie {
             Some(line) => {
                 with_cookies = format!("{conditions}Cookie: {line}\r\n");
                 &with_cookies
             }
             None => conditions,
         };
+        let mocked = self.mocked(url, plan);
         let tape = self.tape.clone();
+        trace::forget_last();
         let found = tape.as_ref().filter(|t| t.reads()).map(|t| t.find(&Self::label(url, plan)));
         let replayed = matches!(found, Some(Some(_)));
         let result = match found {
-            Some(Some(entry)) => self.replayed(entry, url, plan),
+            _ if mocked.is_some() => match mocked {
+                Some(routes::Answer::Fulfill { id, status, headers, body }) => self.replayed(replay::Entry { status, headers, body, complete: true, ..replay::Entry::default() }, url, plan, id),
+                Some(routes::Answer::Abort { id, fail }) => Err(Self::aborted(url, id, fail)),
+                _ => unreachable!("a delay is done in `mocked`"),
+            },
+            Some(Some(entry)) => self.replayed(entry, url, plan, 0),
             Some(None) if !tape.as_ref().is_some_and(|t| t.writes()) => Err(format!("replay: no recorded reply for {}", Self::label(url, plan)).into()),
             _ => match self.attempt(url, plan, conditions) {
                 // The server did not start the request (`GOAWAY`, a refused stream): any method may run again, once, on a new connection.
@@ -788,7 +1001,7 @@ impl Client {
                 result => result,
             },
         };
-        let (response, body) = match result {
+        let (response, mut body) = match result {
             Ok(ok) => ok,
             Err(e) => {
                 if let Some(tape) = tape.as_ref().filter(|t| t.writes() && !replayed) {
@@ -805,7 +1018,70 @@ impl Client {
             }
         };
         self.store_cookies(url, plan, &response);
-        Ok((response, body))
+        if let Some(capture) = self.capture.as_ref().filter(|c| c.on()) {
+            body = Self::captured(capture, url, plan, &response, body);
+        }
+        if let (Some(feed), Some(initiated)) = (&self.completions, initiated) {
+            body.1 = Some(Box::new((feed.clone(), Completion { initiated, method: plan.method, url: url.to_string(), status: response.status })));
+        }
+        Ok((response, body, anonymous))
+    }
+
+    /// The answer of a rule to this request (see `routes.rs`). A `delay` sleeps here, and the request then goes on as if no rule matched.
+    fn mocked(&self, url: &Url, plan: &Plan) -> Option<routes::Answer> {
+        let routes = self.routes.as_ref().filter(|r| r.any())?;
+        let header = |name: &str| plan.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| *v);
+        let asked = routes::Asked {
+            method: plan.method.as_str(),
+            url,
+            origin: header("origin"),
+            credentials: plan.cookies.on,
+            preflight: header("access-control-request-method").map(|m| (m, header("access-control-request-headers"))),
+        };
+        match routes.answer(&asked)? {
+            routes::Answer::Delay { ms, .. } => {
+                routes.sleep(ms);
+                None
+            }
+            answer => Some(answer),
+        }
+    }
+
+    /// The failure that an `abort` rule gives, of the kind that `cause::kind` names. It leaves a timing record, as a failed try does.
+    fn aborted(url: &Url, id: u64, fail: routes::Fail) -> Error {
+        use routes::Fail::*;
+        let text = format!("route #{id} ended the request");
+        let io = |k| io::Error::new(k, text.clone());
+        let e: Error = match fail {
+            Failed => Box::new(cause::Phase("connect", Box::new(io(ErrorKind::Other)))),
+            Refused => Box::new(cause::Phase("connect", Box::new(io(ErrorKind::ConnectionRefused)))),
+            Timeout => Box::new(cause::Phase("connect", Box::new(io(ErrorKind::TimedOut)))),
+            Dns => Box::new(cause::Phase("dns", Box::new(io(ErrorKind::NotFound)))),
+            Reset => Box::new(io(ErrorKind::ConnectionReset)),
+        };
+        if let Some(mut rec) = trace::begin(|| format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path)) {
+            (rec.error, rec.mock) = (Some(cause::describe(&*e)), id);
+            trace::push(*rec);
+        }
+        e
+    }
+
+    /// While capture is on, keep the request body now and give the reply body a wrapper that keeps its first bytes (see `capture.rs`).
+    fn captured(capture: &Arc<capture::Capture>, url: &Url, plan: &Plan, response: &Response, body: Body) -> Body {
+        let shown = format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path);
+        let Some(max) = capture.wants(&shown) else { return body };
+        let id = match trace::last_id() {
+            0 => trace::alloc_id(),
+            id => id,
+        };
+        let method = plan.method.as_str();
+        if !plan.body.is_empty() {
+            let n = plan.body.len().min(max);
+            let req = capture::Part { bytes: plan.body[..n].to_vec(), total: plan.body.len() as u64, ended: true, content_type: plan.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map_or_else(String::new, |(_, v)| v.to_string()) };
+            capture.put(id, method, 0, capture::Side::Request, req);
+        }
+        let part = capture::Part { content_type: response.header("content-type").unwrap_or_default().to_string(), ..capture::Part::default() };
+        Body::new(Source::Capture(Box::new(Cap { inner: body, capture: capture.clone(), id, method: method.to_string(), status: response.status, max, part, sent: false })))
     }
 
     /// The label of a request on the tape (see `replay.rs`).
@@ -814,27 +1090,27 @@ impl Client {
     }
 
     /// Answer a request from the tape: no DNS, no socket. The reply is as `attempt` gives it, with its body in memory.
-    fn replayed(&mut self, entry: replay::Entry, url: &Url, plan: &Plan) -> Result<(Response, Body), Error> {
+    fn replayed(&mut self, entry: replay::Entry, url: &Url, plan: &Plan, mock: u64) -> Result<(Response, Body), Error> {
         if let Some(error) = entry.error {
             return Err(error.into());
         }
         if !plan.method.safe() && (200..400).contains(&entry.status) {
-            self.cache.lock().unwrap().forget(&(url.scheme, url.host.clone(), url.port, url.path.clone()));
+            self.forget(&cache_key(url));
         }
         // The reply shows in the timing records (`BARE_NET_TRACE`, the `network` list of a driver report) with no time: nothing was waited for.
         if let Some(mut rec) = trace::begin(|| format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path)) {
-            (rec.status, rec.bytes) = (entry.status, entry.body.len() as u64);
+            (rec.status, rec.bytes, rec.mock) = (entry.status, entry.body.len() as u64, mock);
             trace::push(*rec);
         }
         let response = Response { status: entry.status, headers: entry.headers, body: Vec::new(), close: entry.close };
         let undo = response.header("content-encoding").and_then(encoding::codings).filter(|c| !c.is_empty()).filter(|_| !entry.body.is_empty());
         let live = if entry.complete {
-            Body(Source::Memory(Arc::new(Response { body: entry.body, ..response.clone() }), 0))
+            Body::new(Source::Memory(Arc::new(Response { body: entry.body, ..response.clone() }), 0))
         } else {
-            Body(Source::Cut(io::Cursor::new(entry.body), entry.cut))
+            Body::new(Source::Cut(io::Cursor::new(entry.body), entry.cut))
         };
         Ok((response, match undo {
-            Some(codings) => Body(Source::Decoded(Box::new(encoding::Decoded::new(live, codings)))),
+            Some(codings) => Body::new(Source::Decoded(Box::new(encoding::Decoded::new(live, codings)))),
             None => live,
         }))
     }
@@ -844,7 +1120,7 @@ impl Client {
         match &self.tape {
             Some(tape) if tape.writes() => {
                 let entry = replay::Entry { status: response.status, headers: response.headers.clone(), close: response.close, ..replay::Entry::default() };
-                Body(Source::Tap(Box::new(Tap { inner: body, slot: Some(tape.slot(Self::label(url, plan))), entry })))
+                Body::new(Source::Tap(Box::new(Tap { inner: body, slot: Some(tape.slot(Self::label(url, plan))), entry })))
             }
             _ => body,
         }
@@ -886,6 +1162,24 @@ impl Client {
         for (_, v) in response.headers.iter().filter(|(n, _)| n == "set-cookie") {
             jar.set(&cookie::At::of(url), v, Via::Http { third }, now);
         }
+    }
+
+    /// The opening handshake of a WebSocket (`ws.rs`): a GET on a new HTTP/1.1 connection, with the cookies of the jar and the identity of
+    /// this client. Gives the connection, the reply (no body) and the bytes that came after its head. A replay tape has no WebSocket.
+    pub(crate) fn upgrade(&self, url: &Url, headers: &[(&str, &str)]) -> Result<(Stream, Response, Vec<u8>), Error> {
+        if self.tape.as_ref().is_some_and(|t| t.reads()) {
+            return Err("replay: a WebSocket is not on the tape".into());
+        }
+        let proxy = proxy_config()?.filter(|_| !loopback(&url.host));
+        if proxy.is_some() && url.scheme == Scheme::Http {
+            return Err("a ws:// connection through an HTTP proxy is not supported".into());
+        }
+        let plan = Plan { cookies: Cookies::default(), method: Method::Get, headers: Cow::Borrowed(headers), body: &[], ident: self.identity.clone() };
+        let cookie = self.cookie_line(url, &plan).map(|line| format!("Cookie: {line}\r\n")).unwrap_or_default();
+        let mut stream = open(url, &self.roots, proxy, &mut None, true)?;
+        let (head, rest) = send(&mut stream, url, &plan, &cookie)?;
+        self.store_cookies(url, &plan, &head.response);
+        Ok((stream, head.response, rest))
     }
 
     /// One try. A try that fails leaves a record with its cause (only when tracing is on): no body exists to carry it.
@@ -964,7 +1258,7 @@ impl Client {
         }
         if !get && (200..400).contains(&head.response.status) {
             // RFC 9111 section 4.4: a successful unsafe request invalidates the cached target.
-            self.cache.lock().unwrap().forget(&(url.scheme, url.host.clone(), url.port, url.path.clone()));
+            self.forget(&cache_key(url));
         }
         if let Framing::Length(n) = head.framing
             && n > MAX_REPLY
@@ -978,48 +1272,40 @@ impl Client {
         live.slot = Some(slot);
         live.rec = rec.take();
         live.observe = ObservedBody::new(head.response.status);
-        let live = self.tapped(url, plan, &head.response, Body(Source::Live(Box::new(live))));
+        let live = self.tapped(url, plan, &head.response, Body::new(Source::Live(Box::new(live))));
         Ok((head.response, match undo {
-            Some(codings) => Body(Source::Decoded(Box::new(encoding::Decoded::new(live, codings)))),
+            Some(codings) => Body::new(Source::Decoded(Box::new(encoding::Decoded::new(live, codings)))),
             None => live,
         }))
     }
 
     /// One hop of `send_stream`: a fresh copy from the cache, or a reply from the server whose body is still on the connection. A stale
     /// copy is asked about (`If-None-Match`, `If-Modified-Since`): on a 304 the stored body answers, with the headers of the 304.
-    fn hop_stream(&mut self, url: &Url, plan: &Plan) -> Result<(Arc<Response>, Option<Body>), Error> {
-        let memory = |response: Arc<Response>| (response.clone(), Some(Body(Source::Memory(response, 0))));
-        // An empty cache needs no key: most requests of a page that sends no `max-age` pay one lock and no allocation.
-        let mut stale = None;
-        if plan.cacheable() {
-            let cache = self.cache.lock().unwrap();
-            if !cache.map.is_empty() {
-                let key = (url.scheme, url.host.clone(), url.port, url.path.clone());
-                match cache.map.get(&key) {
-                    Some(c) if c.stored.elapsed() < c.fresh_for && self.visible(c) => return Ok(memory(c.response.clone())),
-                    Some(c) => stale = Some((key, questions(&c.response))),
-                    None => {}
-                }
-            }
-        }
-        let Some((key, ask)) = stale else {
-            let (response, body) = self.start(url, plan, "")?;
-            return Ok((Arc::new(response), Some(body)));
+    fn hop_stream(&mut self, url: &Url, plan: &Plan) -> Result<(Arc<Response>, Body, Option<bool>), Error> {
+        let memory = |response: Arc<Response>| (response.clone(), Body::new(Source::Memory(response, 0)), None);
+        let cacheable = plan.cacheable() && !self.routed(url, plan);
+        let (key, found) = if cacheable { self.lookup(url, plan) } else { (None, Lookup::Miss) };
+        let stale = match found {
+            Lookup::Fresh(response) => return Ok(memory(response)),
+            Lookup::Stale(response) => Some((questions(&response), Arc::downgrade(&response))),
+            Lookup::Miss => None,
         };
-        let (response, mut body) = self.start(url, plan, &ask)?;
-        if response.status == 304 {
-            // No body follows a 304: read the end of it, so that the connection can go back to the pool.
-            let _ = io::copy(&mut body, &mut io::sink());
-            if let Some(stored) = self.cache.lock().unwrap().revalidated(&key, &response) {
-                return Ok(memory(stored));
+        let ask = stale.as_ref().map_or("", |(q, _)| q);
+        let (mut response, mut body, mut anonymous) = self.start(url, plan, ask)?;
+        if let Some((ask, candidate)) = stale {
+            let key = key.as_ref().unwrap();
+            if response.status == 304 && !ask.is_empty() {
+                // Read the end of the 304 so the connection can go back to the pool.
+                let _ = io::copy(&mut body, &mut io::sink());
+                if let Some(stored) = self.refresh(key, &candidate, &response, anonymous) {
+                    return Ok(memory(stored));
+                }
+                // Another fork changed the copy meanwhile. Ask again without a validator.
+                (response, body, anonymous) = self.start(url, plan, "")?;
             }
-            // Another fork dropped the copy meanwhile: ask again, with no question.
-            let (response, body) = self.start(url, plan, "")?;
-            return Ok((Arc::new(response), Some(body)));
+            self.forget(key);
         }
-        // A new reply. The old copy is out of date; `keep` stores the new one if it can.
-        self.cache.lock().unwrap().forget(&key);
-        Ok((Arc::new(response), Some(body)))
+        Ok((Arc::new(response), body, cacheable.then_some(anonymous)))
     }
 
     /// Fetch a URL, and give the body as a `Body` that reads from the connection while the caller reads. The caller can
@@ -1041,12 +1327,15 @@ enum Dialed {
 pub struct Streamed {
     pub response: Arc<Response>,
     pub body: Body,
+    // The key of the original GET, and whether it carried no credentials. Cache hits carry no key.
+    cache: Option<(CacheKey, bool)>,
 }
 
 /// Open a new connection to the server of this URL. The only place that makes a `Stream`.
 /// `https`: TCP, then a TLS 1.3 handshake with the host name checked against `roots` (loaded from the OS on first use).
 /// The handshake runs under the read and write time limits that `tcp::connect` sets.
-fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>) -> Result<Stream, Error> {
+/// `h1`: offer only HTTP/1.1 in ALPN (a WebSocket, `ws.rs`).
+fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>, h1: bool) -> Result<Stream, Error> {
     let dns_observe = bare_observe::process::span("network", "dns");
     let mut clock = trace::Clock::new();
     let (host, port) = proxy.map_or((url.host.as_str(), url.port), |p| (p.host.as_str(), p.port));
@@ -1073,7 +1362,7 @@ fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: 
     let (roots, from_os) = roots.get_or_init(|| trust_store::load_system().map(|r| (r.0, true)).map_err(|e| e.to_string())).as_ref().map_err(|e| e.clone())?;
     // OS roots: a root that the OS has not downloaded yet is fetched on a `NoIssuer` (see `client::connect_os`). Private roots: never.
     let _tls_observe = bare_observe::process::span("network", "tls");
-    let tls = match (*from_os, h1_only()) {
+    let tls = match (*from_os, h1 || h1_only()) {
         (true, h1) => client::connect_os(tcp, &url.host, roots, !h1)?,
         (false, true) => client::connect(tcp, &url.host, roots)?,
         (false, false) => client::connect_h2(tcp, &url.host, roots)?,
@@ -1085,7 +1374,7 @@ fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: 
 }
 
 /// A single immutable HTTP proxy. Do not derive Debug: credentials must not reach diagnostics.
-struct Proxy {
+pub(crate) struct Proxy {
     host: String,
     port: u16,
     auth: String,
@@ -1158,7 +1447,7 @@ impl Proxy {
     }
 }
 
-fn proxy_base64(input: &[u8]) -> String {
+pub(crate) fn proxy_base64(input: &[u8]) -> String {
     const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for c in input.chunks(3) {
@@ -1285,21 +1574,35 @@ fn hints<'a>(url: &Url, plan: &'a Plan) -> Vec<(&'static str, &'a str)> {
     ident.hints.iter().filter(|(name, _)| !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))).map(|(name, value)| (*name, value.as_str())).collect()
 }
 
+/// The `Accept-Language` of a request, if it has one: the identity's value, else the default value for a host that is not this machine.
+fn accept_language<'a>(url: &Url, plan: &'a Plan) -> Option<&'a str> {
+    if plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-language")) {
+        return None;
+    }
+    plan.ident.as_deref().and_then(|i| i.accept_language.as_deref()).or_else(|| (!loopback(&url.host)).then_some(ACCEPT_LANGUAGE))
+}
+
+fn accept_encoding(scheme: Scheme, host: &str) -> Option<&'static str> {
+    (!loopback(host)).then_some(if scheme == Scheme::Https { "gzip, deflate, br" } else { "gzip, deflate" })
+}
+
 /// The headers of an HTTP/2 request: the four pseudo headers first, then what `request_head` writes for HTTP/1.1, with no `Host`.
 /// `authority` is `host_header(url)`, and `length` is the length of the body in digits.
 fn h2_headers<'a>(url: &'a Url, plan: &'a Plan, conditions: &'a str, authority: &'a str, length: &'a str) -> Vec<(&'a str, &'a str)> {
     let mut headers = vec![(":method", plan.method.as_str()), (":scheme", "https"), (":authority", authority), (":path", url.path.as_str())];
     if !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
-        headers.push(("user-agent", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| i.user_agent)));
+        headers.push(("user-agent", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| &*i.user_agent)));
     }
     for (name, value) in hints(url, plan) {
         headers.push((name, value));
     }
-    if !loopback(&url.host) && !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding")) {
-        headers.push(("accept-encoding", "gzip, deflate, br"));
+    if let Some(coding) = accept_encoding(url.scheme, &url.host)
+        && !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding"))
+    {
+        headers.push(("accept-encoding", coding));
     }
-    if !loopback(&url.host) && !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-language")) {
-        headers.push(("accept-language", ACCEPT_LANGUAGE));
+    if let Some(lang) = accept_language(url, plan) {
+        headers.push(("accept-language", lang));
     }
     headers.extend(plan.headers.iter().copied());
     if matches!(plan.method, Method::Post | Method::Put) || !plan.body.is_empty() {
@@ -1319,18 +1622,19 @@ fn request_head(url: &Url, plan: &Plan, conditions: &str, extra: usize) -> Vec<u
     // `Host:` says which site we want. One server can host many sites.
     // There is no `Connection:` header. For HTTP/1.1 "keep the connection" is the default.
     if !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
-        let _ = write!(out, "User-Agent: {}\r\n", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| i.user_agent));
+        let _ = write!(out, "User-Agent: {}\r\n", plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| &*i.user_agent));
     }
     for (name, value) in hints(url, plan) {
         let _ = write!(out, "{name}: {value}\r\n");
     }
-    if !loopback(&url.host) && !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding")) {
-        // `br` only over https, as Chrome does: some plain proxies break it.
-        out.extend_from_slice(if url.scheme == Scheme::Https { b"Accept-Encoding: gzip, deflate, br\r\n" } else { b"Accept-Encoding: gzip, deflate\r\n" });
+    if let Some(coding) = accept_encoding(url.scheme, &url.host)
+        && !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding"))
+    {
+        let _ = write!(out, "Accept-Encoding: {coding}\r\n");
     }
-    if !loopback(&url.host) && !plan.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-language")) {
+    if let Some(lang) = accept_language(url, plan) {
         out.extend_from_slice(b"Accept-Language: ");
-        out.extend_from_slice(ACCEPT_LANGUAGE.as_bytes());
+        out.extend_from_slice(lang.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
     for (name, value) in plan.headers.iter() {
@@ -1442,6 +1746,12 @@ pub struct Response {
 }
 
 impl Response {
+    pub fn single_header(&self, name: &str) -> Option<&str> {
+        let mut found = self.headers.iter().filter(|(key, _)| key == name);
+        let (_, first) = found.next()?;
+        found.next().is_none().then(|| first.trim_ascii())
+    }
+
     // JS: like adding methods to a class.
     /// The first header with this name. Names are not case sensitive.
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -1453,6 +1763,45 @@ impl Response {
 /// The reply does not depend on a request header that can change: it has no `Vary`, or only `Accept-Encoding`, which this client sends the same for its whole life.
 fn vary_ok(response: &Response) -> bool {
     response.headers.iter().filter(|(n, _)| n == "vary").all(|(_, v)| v.split(',').all(|t| t.trim().eq_ignore_ascii_case("accept-encoding")))
+}
+
+/// Commas inside quoted directive values do not start a new directive.
+fn cache_directives(response: &Response) -> impl Iterator<Item = &str> {
+    response.headers.iter().filter(|(n, _)| n == "cache-control").flat_map(|(_, value)| {
+        let (mut quoted, mut escape) = (false, false);
+        value.split(move |c| {
+            if escape {
+                escape = false;
+            } else if c == '"' {
+                quoted = !quoted;
+            } else if quoted && c == '\\' {
+                escape = true;
+            } else if !quoted && c == ',' {
+                return true;
+            }
+            false
+        }).map(str::trim)
+    })
+}
+
+fn shared_directive(directive: &str) -> bool {
+    directive.eq_ignore_ascii_case("public") || directive.eq_ignore_ascii_case("immutable")
+}
+
+/// The disk is shared across sessions. Check all field lines, including directives with a field list.
+fn disk_allowed(response: &Response) -> bool {
+    if response.status != 200 || response.header("set-cookie").is_some() || response.encoded() || !vary_ok(response) {
+        return false;
+    }
+    let mut shared = false;
+    for directive in cache_directives(response) {
+        let name = directive.split('=').next().unwrap().trim_end();
+        if name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("private") {
+            return false;
+        }
+        shared |= shared_directive(directive);
+    }
+    shared
 }
 
 /// Where a redirect sends us, or `None` when the reply is not a redirect.
@@ -1468,22 +1817,21 @@ fn redirect_target(response: &Response) -> Option<&str> {
 
 /// For how long a reply stays fresh. `None` means "never keep it" (`no-store`).
 fn freshness(response: &Response) -> Option<Duration> {
-    let control = response.header("cache-control").unwrap_or("").to_ascii_lowercase();
-    // Like "max-age=60, public". The words are not case sensitive.
     let mut fresh_for = Duration::ZERO;
     let mut no_cache = false;
-    for directive in control.split(',').map(str::trim) {
-        if directive == "no-store" {
+    for directive in cache_directives(response) {
+        let (name, value) = directive.split_once('=').unwrap_or((directive, ""));
+        let name = name.trim_end();
+        if name.eq_ignore_ascii_case("no-store") {
             return None;
-            // The page is private, like a bank page. Never keep it.
         }
-        if directive.starts_with("no-cache") {
+        if name.eq_ignore_ascii_case("no-cache") {
             no_cache = true;
-            // "no-cache" does not mean "do not keep it". It means "ask the server before every use".
         }
-        if let Some(seconds) = directive.strip_prefix("max-age=").and_then(|n| parse_number(n.trim_matches('"'), 10)) {
+        if name.eq_ignore_ascii_case("max-age")
+            && let Some(seconds) = parse_number(value.trim().trim_matches('"'), 10)
+        {
             fresh_for = Duration::from_secs(seconds as u64);
-            // "Use this for N seconds without asking."
         }
     }
     if no_cache {
@@ -1598,7 +1946,7 @@ fn framing(response: &Response) -> Result<Framing, String> {
 
 /// The body of a reply. It reads from the connection while the caller reads, so the body is never all in memory.
 /// `Read` is the trait of everything that gives bytes: a file, a socket. JS: like a `ReadableStream`.
-pub struct Body(Source);
+pub struct Body(Source, Option<Box<(Completions, Completion)>>);
 
 enum Source {
     /// A reply from the cache: the bytes are in memory. The number is how far we have read.
@@ -1613,6 +1961,8 @@ enum Source {
     Cut(io::Cursor<Vec<u8>>, String),
     /// A body that is being recorded (see `replay.rs`).
     Tap(Box<Tap>),
+    /// A body that an agent can read back (see `capture.rs`).
+    Capture(Box<Cap>),
 }
 
 /// Streaming wire-body accounting. No response data is retained.
@@ -1699,6 +2049,51 @@ impl Drop for Tap {
     }
 }
 
+/// Reads the body below it, and keeps its first `max` bytes. At the end of the body, or an error, or when the body is dropped, they go
+/// to the ring of the capture.
+struct Cap {
+    inner: Body,
+    capture: Arc<capture::Capture>,
+    id: u64,
+    method: String,
+    status: u16,
+    max: usize,
+    part: capture::Part,
+    sent: bool,
+}
+
+impl Cap {
+    fn send(&mut self) {
+        if !std::mem::replace(&mut self.sent, true) {
+            self.capture.put(self.id, &self.method, self.status, capture::Side::Response, std::mem::take(&mut self.part));
+        }
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let r = self.inner.read(out);
+        match &r {
+            Ok(0) if !out.is_empty() => {
+                self.part.ended = true;
+                self.send();
+            }
+            Ok(n) => {
+                self.part.total += *n as u64;
+                let room = self.max.saturating_sub(self.part.bytes.len()).min(*n);
+                self.part.bytes.extend_from_slice(&out[..room]);
+            }
+            Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => self.send(),
+            Err(_) => {}
+        }
+        r
+    }
+}
+
+impl Drop for Cap {
+    fn drop(&mut self) {
+        self.send();
+    }
+}
+
 /// Where the chunks of a chunked body are.
 #[derive(Clone, Copy, PartialEq)]
 enum Chunk {
@@ -1749,7 +2144,7 @@ impl Drop for Live {
 }
 
 /// A connection. In tests it can also be some bytes in memory: a reply that stops, or a reply that ends.
-enum Stream {
+pub(crate) enum Stream {
     Tcp(TcpStream),
     ProxyTcp(Box<(TcpStream, &'static Proxy)>),
     /// TCP under verified TLS. Boxed: the record layer holds big buffers. Reads and writes always go through the TLS
@@ -1792,6 +2187,31 @@ impl Write for Stream {
             Stream::ProxyTcp(proxy) => proxy.0.flush(),
             Stream::Tls(stream) => stream.flush(),
             _ => Err(ErrorKind::NotConnected.into()),
+        }
+    }
+}
+
+impl Stream {
+    /// The socket under the stream, for a reader that waits on it (`peek`) without a lock on the stream (`ws.rs`).
+    pub(crate) fn socket(&self) -> Option<&TcpStream> {
+        match self {
+            Stream::Tcp(s) => Some(s),
+            Stream::ProxyTcp(p) => Some(&p.0),
+            Stream::Tls(s) => Some(s.get_ref()),
+            _ => None,
+        }
+    }
+
+    /// True when a read gives bytes without a wait on the socket: TLS holds plaintext or a whole record.
+    pub(crate) fn has_buffered(&self) -> bool {
+        matches!(self, Stream::Tls(s) if s.has_buffered())
+    }
+
+    /// One read. `Ok(None)`: the TLS records that came held no data, and the next one is not all here (`ClientStream::read_ready`).
+    pub(crate) fn read_ready(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+        match self {
+            Stream::Tls(s) => s.read_ready(out),
+            s => s.read(out).map(Some),
         }
     }
 }
@@ -1925,6 +2345,14 @@ impl Live {
 impl Read for Body {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let r = self.read_body(out);
+        if !out.is_empty() && matches!(r, Ok(0))
+            && let Some(record) = self.1.take()
+        {
+            let (feed, record) = *record;
+            let mut feed = feed.lock().unwrap();
+            if feed.len() == 256 { feed.pop_front(); }
+            feed.push_back(record);
+        }
         if !out.is_empty() {
             let observation = match &mut self.0 {
                 Source::Live(live) => &mut live.observe,
@@ -1934,6 +2362,9 @@ impl Read for Body {
             if let Some(o) = observation { o.read(&r); }
         }
         if let Err(e) = &r {
+            if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+                self.1 = None;
+            }
             self.note(e);
         }
         r
@@ -1941,12 +2372,15 @@ impl Read for Body {
 }
 
 impl Body {
+    fn new(source: Source) -> Self { Self(source, None) }
+
     /// Keep the cause of a failed read in the timing record (only when tracing is on). A body that is decoded has its record inside, and its raw body notes the error.
     fn note(&mut self, e: &(dyn std::error::Error + 'static)) {
         let rec = match &mut self.0 {
             Source::Live(live) => &mut live.rec,
             Source::H2(stream) => &mut stream.rec,
             Source::Tap(tap) => return tap.inner.note(e),
+            Source::Capture(cap) => return cap.inner.note(e),
             _ => return,
         };
         if let Some(r) = rec {
@@ -1966,6 +2400,7 @@ impl Body {
             Source::Decoded(decoded) => return decoded.read(out),
             Source::H2(stream) => return stream.read(out),
             Source::Tap(tap) => return tap.read(out),
+            Source::Capture(cap) => return cap.read(out),
             Source::Cut(bytes, kind) => {
                 return match bytes.read(out)? {
                     0 if !out.is_empty() => Err(io::Error::new(
@@ -2051,6 +2486,7 @@ impl Body {
             Source::Live(live) => live.limited = false,
             Source::H2(stream) => stream.unlimited(),
             Source::Tap(tap) => tap.inner.unlimited(),
+            Source::Capture(cap) => cap.inner.unlimited(),
             Source::Memory(..) | Source::Decoded(_) | Source::Cut(..) => {}
         }
     }
@@ -2067,6 +2503,7 @@ impl Body {
             // The length on the wire is not the length of the decoded body.
             Source::Decoded(_) | Source::Cut(..) => 0,
             Source::Tap(tap) => tap.inner.size_hint(),
+            Source::Capture(cap) => cap.inner.size_hint(),
         }
     }
 }
@@ -2110,7 +2547,7 @@ mod tests {
             Err(e) => return Err(e.to_string()),
         };
         let mut response = head.response;
-        let mut body = Body(Source::Live(Box::new(Live::new(stream, leftover, head.framing, None, Instant::now()))));
+        let mut body = Body::new(Source::Live(Box::new(Live::new(stream, leftover, head.framing, None, Instant::now()))));
         let mut bytes = Vec::new();
         match body.read_to_end(&mut bytes) {
             Err(e) if e.to_string().contains("stopped answering") => return Ok(None),
@@ -2195,7 +2632,7 @@ mod tests {
 
     #[test]
     fn a_browser_identity_gives_the_user_agent_and_the_hints_of_https_requests() {
-        let ident = Some(Arc::new(Identity { user_agent: "UA/1", hints: vec![("sec-ch-ua", "\"A\";v=\"1\"".into()), ("sec-ch-ua-mobile", "?0".into())] }));
+        let ident = Some(Arc::new(Identity { user_agent: "UA/1".into(), hints: vec![("sec-ch-ua", "\"A\";v=\"1\"".into()), ("sec-ch-ua-mobile", "?0".into())], accept_language: None }));
         let plan = |headers: &'static [(&'static str, &'static str)], ident: Option<Arc<Identity>>| Plan { method: Method::Get, headers: Cow::Borrowed(headers), body: b"", cookies: Default::default(), ident };
         let text = |url: &str, plan: &Plan| String::from_utf8(request_head(&Url::parse(url).unwrap(), plan, "", 0)).unwrap();
         // No identity: `bare/0.1` and no hints.
@@ -2652,7 +3089,7 @@ mod tests {
         let mut s = worker.send_stream_cached(&Request::get(&u)).unwrap();
         let mut body = Vec::new();
         s.body.read_to_end(&mut body).unwrap();
-        worker.keep(&u, &s.response, &body);
+        worker.keep(&s, &body);
         let mut again = client.fork().send_stream_cached(&Request::get(&u)).unwrap();
         let mut body = Vec::new();
         again.body.read_to_end(&mut body).unwrap();
@@ -2665,7 +3102,7 @@ mod tests {
         let mut s = c.send_stream_cached(&Request::get(&u)).unwrap();
         let mut body = Vec::new();
         s.body.read_to_end(&mut body).unwrap();
-        c.keep(&u, &s.response, &body);
+        c.keep(&s, &body);
         let mut s = c.send_stream_cached(&Request::get(&u)).unwrap();
         let mut body = Vec::new();
         s.body.read_to_end(&mut body).unwrap();
@@ -2678,7 +3115,7 @@ mod tests {
         let mut s = client.send_stream_cached(&Request::get(u)).unwrap();
         let mut body = Vec::new();
         s.body.read_to_end(&mut body).unwrap();
-        client.keep(u, &s.response, &body);
+        client.keep(&s, &body);
         (body, s.response)
     }
 

@@ -3,7 +3,7 @@
 //! pieces, so a test controls when each piece leaves.
 
 use crate::browser_session::*;
-use bare_js::eval::EvalLimits;
+use crate::js_limits::EvalLimits;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -340,23 +340,9 @@ fn a_style_preload_link_in_the_first_piece_starts_the_sheet_that_a_later_link_ad
     });
 }
 
-/// A script of about 40 KB (more than `bare_js::parse_ahead::MIN_AHEAD`) that ends with `tail`.
+/// A script of about 40 KB that ends with `tail`.
 fn long_script(tail: &str) -> &'static str {
     Box::leak(format!("/*{}*/\n{tail}", "x".repeat(40_000)).into_boxed_str())
-}
-
-#[test]
-fn a_long_script_that_the_scan_started_runs_from_the_tree_that_the_worker_parsed() {
-    big(|| {
-        let mut plan = preload_page("<link rel=preload as=script href=/a.js>", ADD_SCRIPT);
-        plan.files = vec![("/a.js", long_script("localStorage.setItem('a', 'ran')"))];
-        let srv = slow(plan);
-        let before = bare_js::parse_ahead::taken_here();
-        let (s, stop) = load(Session::new(cfg(srv.port, true)));
-        assert_eq!(stop, SessionStop::Page(crate::Stop::Settled));
-        assert_eq!(item(&s, srv.port, "a").as_deref(), Some("ran"));
-        assert_eq!(bare_js::parse_ahead::taken_here() - before.min(bare_js::parse_ahead::taken_here()), 1, "the page thread did not take the tree of the worker");
-    });
 }
 
 #[test]
@@ -369,7 +355,7 @@ fn a_syntax_error_of_a_long_script_is_reported_when_the_script_runs_and_the_next
         let srv = slow(plan);
         let (s, stop) = load(Session::new(cfg(srv.port, true)));
         assert_eq!(stop, SessionStop::Page(crate::Stop::Settled));
-        let want = bare_js::parse::parse_script(bad, Default::default()).err().unwrap().msg;
+        let want = bare_vex::parse::parse_script(bad, Default::default()).err().unwrap().msg;
         let err = item(&s, srv.port, "err").unwrap_or_default();
         assert!(err.contains(want), "{err:?} does not hold {want:?}");
         assert_eq!(item(&s, srv.port, "first").as_deref(), Some("ran"));

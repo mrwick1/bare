@@ -68,9 +68,15 @@ pub enum Item {
     /// Draw nothing outside `IRect` (and outside the clips before it) until the matching `PopClip`.
     PushClip(IRect),
     PopClip,
+    /// Blur what is drawn already inside `r` (`backdrop-filter: blur()`), with this standard deviation in pixels.
+    Backdrop { r: IRect, sigma: f32 },
     /// Everything up to the matching `PopLayer` shows with `alpha` (0 to 255) of its strength, inside `IRect`.
     PushLayer { r: IRect, alpha: u8 },
     PopLayer,
+    /// The `len` items after this one, up to the matching `PopTransform`, are a box that `Layout::turns` turns or flips, and all that it holds.
+    /// They are drawn as usual into a bitmap of `r` (page pixels), and the bitmap goes back on the canvas under the matrix `DisplayList::mats[at]`.
+    PushTransform { r: IRect, at: u32, len: u32 },
+    PopTransform,
     /// The items until `PopScroll` are the content of the scroll container `node`: they move with its scroll offset.
     /// The offset is read when the list is drawn, so a scroll does not build the list again.
     PushScroll(NodeId),
@@ -104,6 +110,8 @@ pub struct DisplayList {
     pub images: Vec<bare_html::dom::Bitmap>,
     /// The layers of `Item::Layer`.
     pub layers: Vec<crate::layer::Layer>,
+    /// The matrices of `Item::PushTransform`.
+    pub mats: Vec<[f32; 6]>,
     /// Text fields that the host draws the text of: the field, and whether it has text now. Paint draws only the
     /// placeholder of an empty one, and nothing for the others. The host sets it before `build`.
     pub hosted: Vec<(NodeId, bool)>,
@@ -231,6 +239,7 @@ impl DisplayList {
         self.points.clear();
         self.images.clear();
         self.layers.clear();
+        self.mats.clear();
         self.background = 0xffff_ffff;
         let tree = Tree::new(doc, styles);
         let Some(root) = tree.root() else { return };
@@ -253,13 +262,13 @@ impl DisplayList {
             // A translucent canvas color mixes with white. With alpha 255 the mix is the color itself.
             self.background = crate::canvas::blend(argb(canvas), 0xffff_ffff, canvas.a as u32);
         }
-        let mut page = Page { controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
+        let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
         for style in styles.each() {
-            page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky);
+            page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || backdrop(style) > 0.0;
             page.layers |= style.picture_set() != 0;
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
-        let mut b = Builder { tree, doc, frags: &layout.fragments, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, clips: Vec::new(), areas, scrolls: Vec::new(), ext };
+        let mut b = Builder { tree, doc, frags: &layout.fragments, lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext };
         b.context(0);
     }
 }
@@ -292,6 +301,10 @@ pub fn extents(styles: &Styles, layout: &Layout, out: &mut Vec<[f32; 4]>) {
                 c = frags[c].end as usize;
             }
         }
+        // A turned box: the bounds hold the corners of what it holds after the turn. What is inside has the bounds before it.
+        if !layout.turns.is_empty() && e != FREE && f.kind == FragmentKind::Box && let Some(t) = layout.turn_of(f.node).filter(|t| t.frag as usize == i) {
+            e = bare_css::transform::bounds(t.m, e);
+        }
         out[i] = e;
     }
 }
@@ -320,6 +333,14 @@ pub fn each_in_band(styles: &Styles, layout: &Layout, ext: &[[f32; 4]], band: IR
     }
 }
 
+/// The most pixels in the bitmap of a turned box (4 Mi, 16 MiB): over it the box draws with no turn, as it did before.
+const MAX_TURN: i64 = 4 << 20;
+
+/// The whole pixels that hold the box `[x0, y0, x1, y1]`.
+pub(crate) fn out_box(b: [f32; 4]) -> IRect {
+    IRect { x0: b[0].floor() as i32, y0: b[1].floor() as i32, x1: b[2].ceil() as i32, y1: b[3].ceil() as i32 }
+}
+
 /// A coordinate in CSS pixels as a whole pixel: the edge goes to the nearest pixel, as Chrome snaps boxes.
 fn snap(v: f32) -> i32 {
     // Saturating: a huge coordinate (`as` clamps) does not wrap.
@@ -330,6 +351,8 @@ struct Builder<'a> {
     tree: Tree<'a>,
     doc: &'a Document,
     frags: &'a [Fragment],
+    /// The boxes that a transform turns or flips (`Layout::turns`).
+    lay: &'a Layout,
     list: &'a mut DisplayList,
     view: IRect,
     /// The element whose background is the canvas.
@@ -340,8 +363,14 @@ struct Builder<'a> {
     svg: Option<bare_html::dom::Atom>,
     /// The atom of `img`, if some element has a picture.
     img: Option<bare_html::dom::Atom>,
+    /// The atom of `canvas` on a page with a picture: a canvas that a script drew on shows its bitmap like an `<img>`.
+    canvas: Option<bare_html::dom::Atom>,
     /// The clips that are open now (the same as the ones of `Painter::draw`).
     clips: Vec<IRect>,
+    /// The clipping box with `text-overflow: ellipsis` that is open now: its node and the right edge of its content box.
+    ellipsis: Option<(NodeId, i32)>,
+    /// `-webkit-line-clamp` cut lines off the open box: the last text fragment that shows, and the right edge of the content box. It ends with "…".
+    clamp: Option<(usize, i32)>,
     /// The scroll containers of the page, if it scrolls.
     areas: Option<&'a Areas>,
     /// The scroll containers that are open now, the inner last, with their padding boxes.
@@ -449,6 +478,10 @@ impl Builder<'_> {
         };
         match style.get(Property::Opacity) {
             Value::Number(o) if o < 1.0 => Some(z.unwrap_or(0)),
+            // A backdrop filter makes a stacking context too: the box paints as one unit over what is behind it.
+            _ if backdrop(style) > 0.0 => Some(z.unwrap_or(0)),
+            // So does a transform that turns or flips the box.
+            _ if self.lay.turn_of(f.node).is_some() => Some(z.unwrap_or(0)),
             _ => z,
         }
     }
@@ -539,6 +572,11 @@ impl Builder<'_> {
         let f = self.frags[i];
         let style = self.tree.style(f.node);
         let sc = i == 0 || self.stack(&f, style).is_some();
+        // `clip: rect()` with no area on an absolute or fixed box: nothing of the box paints (the hiding of screen reader text).
+        if i > 0 && matches!(style.get(Property::Clip), Value::Keyword(Keyword::None)) && matches!(style.get(Property::Position), Value::Keyword(Keyword::Absolute | Keyword::Fixed)) {
+            self.release(&mine);
+            return;
+        }
         let mut layer = false;
         if self.page.stack && i > 0 {
             let alpha = match style.get(Property::Opacity) {
@@ -550,7 +588,11 @@ impl Builder<'_> {
                 return;
             }
             if alpha < 255 {
-                let r = self.extent(i).intersect(self.view);
+                let mut r = self.extent(i);
+                if let Some(t) = self.lay.turn_of(f.node) {
+                    r = out_box(bare_css::transform::bounds(t.m, [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32]));
+                }
+                let r = r.intersect(self.view);
                 if r.is_empty() {
                     self.release(&mine);
                     return;
@@ -559,18 +601,29 @@ impl Builder<'_> {
                 layer = true;
             }
         }
+        // A box that is turned or flipped draws into a bitmap of its own that goes back under the matrix (`Item::PushTransform`). What is inside is
+        // built for the bitmap: the view is the bitmap, and the clips around do not count (the draw cuts the result with them).
+        let turn = if i > 0 { self.turn(i, &f) } else { None };
+        let outer = turn.map(|(_, r)| (std::mem::replace(&mut self.view, r), std::mem::take(&mut self.clips)));
         let clip = if i > 0 && clips(&self.tree, f.node) { Some(padding_box(&f, style)) } else { None };
+        let sigma = if i > 0 { backdrop(style) } else { 0.0 };
+        if sigma > 0.0 {
+            self.list.items.push(Item::Backdrop { r: border_box(&f), sigma });
+        }
         self.decor(&f, style, false);
         if self.svg.is_some() {
             self.svg_of(&f, style, i);
         }
-        if self.img.is_some() {
+        if self.img.is_some() || self.canvas.is_some() {
             self.picture(&f, style, i);
         }
         // A box that clips, with its inside outside the canvas, has nothing more to show.
         let outer_view = self.view;
         if let Some(c) = clip {
             if c.intersect(self.view).is_empty() {
+                if let Some((at, _)) = turn {
+                    self.end_turn(at, outer);
+                }
                 if layer {
                     self.list.items.push(Item::PopLayer);
                 }
@@ -579,6 +632,12 @@ impl Builder<'_> {
             }
             self.list.items.push(Item::PushClip(c));
             self.clips.push(c);
+            if style.picture_set() != 0 && style.picture(Property::TextOverflow) == Value::Keyword(Keyword::Ellipsis) {
+                self.ellipsis = Some((f.node, content_box(&f, style).x1));
+            }
+            if style.picture_set() != 0 && matches!(style.picture(Property::LineClamp), Value::Number(_)) {
+                self.clamp = clamped(self.frags, i, content_box(&f, style));
+            }
             if self.areas.is_some() {
                 // What is inside can be scrolled into view: nothing in it is left out for being outside the page.
                 self.list.items.push(Item::PushScroll(f.node));
@@ -612,7 +671,7 @@ impl Builder<'_> {
                             if self.svg.is_some() {
                                 self.svg_of(&g, style, j);
                             }
-                            if self.img.is_some() {
+                            if self.img.is_some() || self.canvas.is_some() {
                                 self.picture(&g, style, j);
                             }
                             j += 1;
@@ -652,7 +711,7 @@ impl Builder<'_> {
                 FragmentKind::Text { start, end } => {
                     // The host draws the text of a textarea that it hosts (the value, not the text children).
                     if self.list.hosted.is_empty() || !self.doc.parent(g.node).is_some_and(|p| self.list.hosted.iter().any(|h| h.0 == p)) {
-                        self.text(&g, start as usize, end as usize);
+                        self.text(&g, j, start as usize, end as usize);
                     }
                     j += 1;
                 }
@@ -692,6 +751,12 @@ impl Builder<'_> {
             self.hoisted(hoist, inside, depth_here);
         }
         if let Some(clip) = clip {
+            if self.ellipsis.is_some_and(|e| e.0 == f.node) {
+                self.ellipsis = None;
+            }
+            if self.clamp.is_some_and(|c| c.0 > i && c.0 < f.end as usize) {
+                self.clamp = None;
+            }
             if self.areas.is_some() {
                 self.list.items.push(Item::PopScroll);
                 self.scrolls.pop();
@@ -703,10 +768,43 @@ impl Builder<'_> {
             self.list.items.push(Item::PopClip);
             self.clips.pop();
         }
+        if let Some((at, _)) = turn {
+            self.end_turn(at, outer);
+        }
         if layer {
             self.list.items.push(Item::PopLayer);
         }
         self.depth -= 1;
+    }
+
+    /// Open the bitmap of the turned box at the fragment `i`, if it has one that can be drawn: the place of `PushTransform` in the list, and the
+    /// part of the box that shows (page pixels). The box is drawn as it is, with no turn, when there is nothing to see, or the bitmap is over `MAX_TURN`.
+    fn turn(&mut self, i: usize, f: &Fragment) -> Option<(usize, IRect)> {
+        let t = self.lay.turn_of(f.node).filter(|t| t.frag as usize == i)?;
+        let inverse = bare_css::transform::invert(t.m)?;
+        let v = self.view;
+        // What the view shows of the box, found by taking the view back through the matrix.
+        let seen = out_box(bare_css::transform::bounds(inverse, [v.x0.max(-(1 << 24)) as f32, v.y0.max(-(1 << 24)) as f32, v.x1.min(1 << 24) as f32, v.y1.min(1 << 24) as f32]));
+        let r = self.extent(i).intersect(seen);
+        if r.is_empty() || (r.x1 - r.x0) as i64 * (r.y1 - r.y0) as i64 > MAX_TURN {
+            return None;
+        }
+        let at = self.list.items.len();
+        self.list.items.push(Item::PushTransform { r, at: self.list.mats.len() as u32, len: 0 });
+        self.list.mats.push(t.m);
+        Some((at, r))
+    }
+
+    /// Close the bitmap that `turn` opened at the item `at`, and give back the view and the clips.
+    fn end_turn(&mut self, at: usize, outer: Option<(IRect, Vec<IRect>)>) {
+        let len = (self.list.items.len() - at - 1) as u32;
+        if let Item::PushTransform { len: l, .. } = &mut self.list.items[at] {
+            *l = len;
+        }
+        self.list.items.push(Item::PopTransform);
+        if let Some((view, clips)) = outer {
+            (self.view, self.clips) = (view, clips);
+        }
     }
 
     /// The end of a stacking context: paint the boxes that came up to it from `hoist`. The ones with a negative `z-index`
@@ -1036,10 +1134,10 @@ impl Builder<'_> {
         }
     }
 
-    /// The picture of the box, if it is an `<img>` that has one and shows. Not inline: it runs for each box of a page that has a picture.
+    /// The picture of the box, if it is an `<img>` or a `<canvas>` that has one and shows. Not inline: it runs for each box of a page that has a picture.
     #[inline(never)]
     fn picture(&mut self, f: &Fragment, style: &ComputedStyle, i: usize) {
-        if i == 0 || !matches!(self.doc.data(f.node), NodeData::Element { name, .. } if Some(*name) == self.img) || style.get(Property::Visibility) != Value::Keyword(Keyword::Visible) {
+        if i == 0 || !matches!(self.doc.data(f.node), NodeData::Element { name, .. } if Some(*name) == self.img || Some(*name) == self.canvas) || style.get(Property::Visibility) != Value::Keyword(Keyword::Visible) {
             return;
         }
         let Some(bitmap) = self.doc.image(f.node) else { return };
@@ -1218,7 +1316,7 @@ impl Builder<'_> {
 
     /// A run of text in the lines. The text is what layout measured: the spaces collapsed and the case changed, as
     /// `text::shown` does.
-    fn text(&mut self, f: &Fragment, start: usize, end: usize) {
+    fn text(&mut self, f: &Fragment, j: usize, start: usize, end: usize) {
         let style = self.tree.style(f.node);
         if style.get(Property::Visibility) != Value::Keyword(Keyword::Visible) {
             return;
@@ -1236,6 +1334,16 @@ impl Builder<'_> {
         } else {
             let word_start = full[..start].chars().next_back().is_none_or(char::is_whitespace);
             self.list.text.push_str(&text::shown(raw, ws, transform, word_start));
+        }
+        if let Some((last, limit)) = self.clamp
+            && last == j
+        {
+            ellipsize(&mut self.list.text, at, (limit as f32 - f.rect.x, m.size, m.face));
+        } else if let Some((node, limit)) = self.ellipsis
+            && self.doc.parent(f.node) == Some(node)
+            && f.rect.x + f.rect.w > limit as f32
+        {
+            ellipsize(&mut self.list.text, at, (limit as f32 - f.rect.x, m.size, m.face));
         }
         self.run(f, style, m, at);
     }
@@ -1297,6 +1405,42 @@ fn needs_collapse(s: &str) -> bool {
 /// Does the box clip its inside? The root element and the first `body` give their `overflow` to the window and do not clip
 /// themselves (CSS Overflow 3, 3.3; `Tree::overflow`), as in Ladybird (Libraries/LibWeb/Layout/TreeBuilder.cpp, BSD-2). A `body` that
 /// clipped would paint as one context, over the fixed boxes that come before it in the tree.
+/// `-webkit-line-clamp`: when the box at `i` has text below its content box `b` (the lines that the clamp cut off), the last text fragment that is above
+/// the bottom and the right edge of `b`.
+fn clamped(frags: &[Fragment], i: usize, b: IRect) -> Option<(usize, i32)> {
+    let (mut last, mut cut) = (None, false);
+    let mut j = i + 1;
+    while j < frags[i].end as usize {
+        if let FragmentKind::Text { .. } = frags[j].kind {
+            // The middle of the fragment: its top can lie above the line (a line height under the font height).
+            if frags[j].rect.y + frags[j].rect.h / 2.0 < b.y1 as f32 {
+                last = Some(j);
+            } else {
+                cut = true;
+            }
+        }
+        j += 1;
+    }
+    last.filter(|_| cut).map(|j| (j, b.x1))
+}
+
+/// `text-overflow: ellipsis`: cut the run at `from` in `text` so that it and a "…" fit in `room` pixels. Nothing stays when `room` is gone.
+fn ellipsize(text: &mut String, from: usize, (room, size, face): (f32, f32, Face)) {
+    let dots = font::width_of(face, '\u{2026}') as f32 * size / 1000.0;
+    let (mut used, mut cut) = (0.0, from);
+    for (i, c) in text[from..].char_indices() {
+        used += font::width_of(face, c) as f32 * size / 1000.0;
+        if used > room - dots {
+            break;
+        }
+        cut = from + i + c.len_utf8();
+    }
+    text.truncate(cut);
+    if room > 0.0 {
+        text.push('\u{2026}');
+    }
+}
+
 fn clips(tree: &Tree, node: NodeId) -> bool {
     let (x, y) = tree.overflow(node);
     x != Keyword::Visible || y != Keyword::Visible
@@ -1335,6 +1479,17 @@ fn sample(path: &[[f32; 5]], s: f32) -> [f32; 5] {
     let (a, b) = (path[i - 1], path[i]);
     let t = if b[4] > a[4] { ((s - a[4]) / (b[4] - a[4])).clamp(0.0, 1.0) } else { 0.0 };
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t, s]
+}
+
+/// The blur of `backdrop-filter`, in pixels: 0 for none. Round corners do not cut it (a gap).
+fn backdrop(style: &ComputedStyle) -> f32 {
+    match style.picture_set() {
+        0 => 0.0,
+        _ => match style.picture(Property::BackdropFilter) {
+            Value::Length(Length::Px(s)) => s,
+            _ => 0.0,
+        },
+    }
 }
 
 fn border_box(f: &Fragment) -> IRect {
