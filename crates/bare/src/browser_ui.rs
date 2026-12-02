@@ -170,6 +170,8 @@ pub(crate) struct UiState {
     pub(crate) clip: Option<bare_js_api::Persistent>,
     /// The helper of `shims/touch.js` (`browser_ui/touch.rs`), once the shim ran.
     pub(crate) touch: Option<bare_js_api::Persistent>,
+    /// The object of `shims/geolocation.js` (`browser_geolocation.rs`), once the shim ran.
+    pub(crate) geo: Option<bare_js_api::Persistent>,
     /// What the last copy or cut put on the clipboard, for the window to take (`Browser::take_clipboard`).
     pub(crate) clip_out: Option<Vec<(String, Vec<u8>)>>,
     /// The last key was a paste: the window must read the clipboard and call `Browser::ui_paste`.

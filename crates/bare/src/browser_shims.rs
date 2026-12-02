@@ -21,7 +21,7 @@ use crate::browser_scoped::*;
 use bare_js_api::{Args, HostFn, Local, Type};
 
 /// `(names that ask for it, the global that the source defines first, source)`.
-const SHIMS: [(&[&str], &str, &str); 13] = [
+const SHIMS: [(&[&str], &str, &str); 14] = [
     (&["animate", "Animation", "getAnimations"], "Animation", include_str!("shims/animation.js")),
     (&["Path2D"], "Path2D", include_str!("shims/path2d.js")),
     (&["EventSource"], "EventSource", include_str!("shims/eventsource.js")),
@@ -35,6 +35,7 @@ const SHIMS: [(&[&str], &str, &str); 13] = [
     (&["caches", "CacheStorage", "Cache"], "caches", include_str!("shims/caches.js")),
     (&["DataTransfer", "DataTransferItem", "DataTransferItemList", "ClipboardEvent", "DragEvent"], "DataTransfer", include_str!("shims/clipboard.js")),
     (&["Touch", "TouchEvent"], "TouchEvent", include_str!("shims/touch.js")),
+    (&["Geolocation", "GeolocationPosition", "GeolocationCoordinates", "GeolocationPositionError"], "Geolocation", include_str!("shims/geolocation.js")),
 ];
 
 /// The globals of `shims/streams.js`. `crates/js/src/heap.rs` (`browser_name`) lists the same names.
@@ -77,6 +78,12 @@ pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, name: &str) -> R<E, boo
             // The source gives the helper that the tap of `act click` calls (`browser_ui/touch.rs`).
             let p = it.persist_value(made);
             d.st.borrow_mut().ui.touch = Some(p);
+        } else if sentinel == "Geolocation" {
+            // The source gives its install function. It takes the native of `browser_geolocation.rs` and gives the object of `navigator.geolocation`.
+            let f = d.add_fn_s_obj(it, crate::browser_geolocation::host, "geo", 0, HostFn::Method)?;
+            let o = it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
+            let p = it.persist_value(o);
+            d.st.borrow_mut().ui.geo = Some(p);
         } else if sentinel == "FileReaderSync" {
             let f = d.add_fn_s_obj(it, blob_bytes, "bytes", 1, HostFn::Method)?;
             it.call_o(made, E::undef(), &[E::obj_raw(f)])?;

@@ -241,6 +241,7 @@ mod cache_store;
 mod browser_caches;
 pub use cache_store::{CacheEntry, SavedCache};
 mod browser_notification;
+mod browser_geolocation;
 pub use browser_notification::{NotificationAction, NotificationEvent, NotificationInfo};
 pub use sw_hub::SavedReg;
 mod browser_wasm;
@@ -334,7 +335,7 @@ pub use browser_loader::{CssStats, Fatal, Input, Intercept, NavStop, PageConfig,
 pub mod browser_session;
 pub mod downloads;
 pub use downloads::{Download, DownloadState, Downloads};
-pub use emulation::Emulation;
+pub use emulation::{Emulation, Geo};
 #[cfg(test)]
 mod browser_any_stats_tests;
 #[cfg(test)]
@@ -361,6 +362,8 @@ mod browser_canvas_images_tests;
 mod browser_canvas_jpeg_tests;
 #[cfg(test)]
 mod browser_platform_tests;
+#[cfg(test)]
+mod emulation_geolocation_tests;
 #[cfg(test)]
 mod emulation_locale_tests;
 #[cfg(test)]
