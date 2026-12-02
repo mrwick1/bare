@@ -2474,12 +2474,23 @@ fn open_shares_the_http_cache_between_opens_and_fresh_does_not() {
     assert_eq!(count("/app.js"), 2);
 }
 
-/// The suite fixture server of `tools/suite` (Python) on a free port. Gives the child (kill it at the end) and its origin.
-fn suite_server() -> (Child, String) {
-    let mut child = Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/server.py")).stdout(Stdio::piped()).spawn().unwrap();
+/// The suite fixture server of `tools/suite` (Python) on a free port. It is killed and reaped when the guard drops, also when a test
+/// panics: a child that lives on holds the output pipe of `t` open, and `t` never returns.
+struct SuiteSite(Child);
+
+impl Drop for SuiteSite {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Start the fixture server. Gives the guard and the origin.
+fn suite_server() -> (SuiteSite, String) {
+    let mut child = SuiteSite(Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/server.py")).stdout(Stdio::piped()).spawn().unwrap());
     let mut line = String::new();
-    BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
-    let port = line.trim().strip_prefix("listening ").unwrap_or_else(|| panic!("fixture server said {line:?}"));
+    BufReader::new(child.0.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+    let port = line.trim().strip_prefix("listening ").unwrap_or_else(|| panic!("fixture server said {line:?}")).to_string();
     (child, format!("http://127.0.0.1:{port}"))
 }
 
@@ -2500,7 +2511,7 @@ fn ensure_bare_drive() {
 #[test]
 fn run_suite_gives_a_short_summary_and_names_a_failing_step_and_leaves_live_sessions_alone() {
     ensure_bare_drive();
-    let (mut site, base) = suite_server();
+    let (_site, base) = suite_server();
     let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/tests");
     let dir = std::env::temp_dir().join(format!("bare-mcp-suite-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2542,7 +2553,6 @@ fn run_suite_gives_a_short_summary_and_names_a_failing_step_and_leaves_live_sess
     assert_eq!(before, after);
     let (r, e) = s.tool("read", json!({}));
     assert!(!e, "{r}");
-    let _ = site.kill();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
