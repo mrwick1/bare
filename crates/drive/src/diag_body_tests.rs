@@ -15,7 +15,7 @@ fn held(id: u64, content_type: &str, bytes: &[u8], total: u64) -> (History, Capt
 fn a_network_line_ends_with_its_request_number() {
     let mut h = History::default();
     h.feed([], [Rec { id: 7, url: "https://x.test/a".into(), status: 200, ..Rec::default() }]);
-    let lines = h.network(false, None, false, 10);
+    let lines = h.network(false, None, false, false, 10);
     assert!(lines[0].ends_with(" #7"), "{lines:?}");
 }
 

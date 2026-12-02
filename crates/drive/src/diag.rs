@@ -36,19 +36,23 @@ impl History {
     }
 
     /// The console entries (not older than the last call when `since_last`), at most `max`, newest last. `level` is `error`, `warn` (and
-    /// errors) or `all`.
-    pub fn console(&mut self, level: &str, since_last: bool, max: usize) -> Vec<String> {
+    /// errors) or `all`. With `peek` the call does not move the position that a later `since_last` call reads from.
+    pub fn console(&mut self, level: &str, since_last: bool, peek: bool, max: usize) -> Vec<String> {
         let from = if since_last { self.seen_logs } else { 0 };
-        self.seen_logs = self.n;
+        if !peek {
+            self.seen_logs = self.n;
+        }
         let mut out: Vec<String> = self.logs.iter().filter(|(i, l)| *i > from && wanted(level, l.level)).map(|(_, l)| format!("{} {}", l.level, short(&l.text, 300))).collect();
         cut(&mut out, max);
         out
     }
 
-    /// The network records (not older than the last call when `since_last`), at most `max`.
-    pub fn network(&mut self, failed_only: bool, contains: Option<&str>, since_last: bool, max: usize) -> Vec<String> {
+    /// The network records (not older than the last call when `since_last`), at most `max`. `peek`: as for `console`.
+    pub fn network(&mut self, failed_only: bool, contains: Option<&str>, since_last: bool, peek: bool, max: usize) -> Vec<String> {
         let from = if since_last { self.seen_net } else { 0 };
-        self.seen_net = self.n;
+        if !peek {
+            self.seen_net = self.n;
+        }
         let mut out: Vec<String> = self.net.iter().filter(|(i, r)| *i > from && (!failed_only || failed(r)) && contains.is_none_or(|c| r.url.contains(c))).map(|(_, r)| line(r)).collect();
         cut(&mut out, max);
         out

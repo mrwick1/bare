@@ -22,3 +22,5 @@ mod steps_notification_tests;
 mod diag_body_tests;
 #[cfg(test)]
 mod diag_facts_tests;
+#[cfg(test)]
+mod diag_peek_tests;
