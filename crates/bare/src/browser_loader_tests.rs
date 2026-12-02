@@ -25,7 +25,7 @@ pub(crate) fn js(path: &'static str, body: &str) -> Route {
     (path, 200, Some("application/javascript"), body.to_string(), vec![])
 }
 
-fn server(routes: Vec<Route>) -> Server {
+pub(crate) fn server(routes: Vec<Route>) -> Server {
     serve(move |path| match routes.iter().find(|r| r.0 == path) {
         Some((_, status, ct, body, headers)) => {
             let mut r = Reply::new(*status, *ct, body.as_bytes());
@@ -40,7 +40,7 @@ fn server(routes: Vec<Route>) -> Server {
 
 pub(crate) const PRE: &str = "<script>var log = []; function L(x) { log.push(x + ':' + document.readyState) }</script>";
 
-fn make(html: &str, srv: &Server, steps: u64, virtual_clock: bool) -> Browser {
+pub(crate) fn make(html: &str, srv: &Server, steps: u64, virtual_clock: bool) -> Browser {
     let mut b = Browser::new(tree::parse(html), BrowserLimits::default(), EvalLimits { max_steps: steps, ..Default::default() }, HeapLimits::default()).expect("browser");
     if virtual_clock {
         b.use_virtual_clock();
@@ -49,7 +49,7 @@ fn make(html: &str, srv: &Server, steps: u64, virtual_clock: bool) -> Browser {
     b
 }
 
-fn load(b: &mut Browser, srv: &Server, limits: PageLimits) -> PageResult {
+pub(crate) fn load(b: &mut Browser, srv: &Server, limits: PageLimits) -> PageResult {
     b.run_page(PageConfig { url: srv.url("/page.html"), client: Client::new(), limits, fetch: None })
 }
 

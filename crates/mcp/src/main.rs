@@ -584,7 +584,7 @@ impl Server {
         // The failure of a step that did not make the call an error: it is only in the structured part, from this call's own report.
         let mut step_failure = None;
         let done: Result<String, Failure> = match name {
-            "run_steps" => self.run_steps(&args).map_err(Failure::from),
+            "run_steps" => self.run_steps(&args),
             "run_suite" => self.run_suite(&args).map_err(Failure::from),
             "open" => self.open(&args).map_err(Failure::from),
             "step" => self.step(&args).map(|(t, f)| { step_failure = f; t }),
@@ -620,10 +620,10 @@ impl Server {
         }
     }
 
-    fn run_steps(&mut self, args: &Value) -> Result<String, String> {
+    fn run_steps(&mut self, args: &Value) -> Result<String, Failure> {
         let src = args.get("steps").and_then(Value::as_str).ok_or("steps (the text of a step file) is required")?;
         let (opt, mut red, vars) = self.options(args)?;
-        let list = steps::parse(src, &vars).map_err(|e| red.clean(&e))?;
+        let list = steps::parse(src, &vars).map_err(|e| Failure::args(red.clean(&e)))?;
         let report = bare_drive::run::run(&list, &opt, &mut red);
         Ok(with_out(report.json(&red), &opt, true))
     }
@@ -1026,9 +1026,15 @@ impl Server {
         let root = ref_arg(args, "root")?;
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let max = Self::max(args, 12_000);
+        let since = since_arg(args)?;
+        if since.is_some() && (root.is_some() || offset != 0) {
+            return Err("since cannot be combined with root or offset: it diffs the whole outline".into());
+        }
         let live = self.live_mut(args)?;
         let (out, changes) = live.session.with_refs(move |p, refs| {
-            if summarize {
+            if let Some(since) = since {
+                snap::snapshot_since(p, refs, mode, since, max).map(|out| (out, None))
+            } else if summarize {
                 snap::snapshot_with_changes(p, refs, mode, root, offset, max, diff)
             } else {
                 snap::snapshot(p, refs, mode, root, offset, max, diff).map(|out| (out, None))
@@ -1862,6 +1868,13 @@ fn session_name(args: &Value) -> String {
 }
 
 /// A ref argument: `e7` (or `7`).
+/// `since` as (document, revision): the `d1:7` that a reply printed in its `doc: d1 rev 7` line.
+fn since_arg(args: &Value) -> Result<Option<(u32, u32)>, String> {
+    let Some(v) = args.get("since").and_then(Value::as_str) else { return Ok(None) };
+    let parsed = v.trim().strip_prefix('d').and_then(|r| r.split_once(':')).and_then(|(d, r)| Some((d.parse().ok()?, r.parse().ok()?)));
+    parsed.map(Some).ok_or_else(|| format!("since: not a revision: {v} (use d1:7, from the doc: d1 rev 7 line of a reply)"))
+}
+
 fn ref_arg(args: &Value, k: &str) -> Result<Option<u32>, String> {
     match args.get(k).and_then(Value::as_str) {
         None => Ok(None),
@@ -2041,7 +2054,7 @@ fn tools() -> Value {
         expect url=\"x\"|url~\"x\", expect title=\"x\"|title~\"x\", expect js \"expression\", expect cookie NAME [absent|value=\"x\"], \
         cookie set NAME VALUE, shot NAME (a PNG in the out folder), timeout MS, \
         route URL_GLOB fulfill [status=N] [header=Name:Value] [body=TEXT|file=PATH] [type=MIME] [method=M] [times=N] | abort [error=failed|refused|timeout|reset|dns] | delay ms=N (mock requests of the session; the last rule that matches wins), unroute [ID|all]. \
-        LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element: add nth=N to pick rendered match N (from 0). \
+        LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element, or exactly one of the matches must be rendered; add nth=N to pick rendered match N (from 0). \
         A step waits for its condition until its time limit; there are no fixed sleeps.";
     json!([
         {
@@ -2095,7 +2108,7 @@ fn tools() -> Value {
         {
             "name": "snapshot",
             "description": "Dialogs and tabs that the page opened after the last reply (from a timer, say) show first, one line each: dialog: confirm \"...\" -> dismissed (such a dialog is always dismissed), or opened tab: main~2 URL. This holds for snapshot, act, find, read, links and screenshot. Read the live page as text: the accessibility outline, one element per line, indented by nesting: [e7] role \"name\" = \"value\" (states). Act on an element with its ref (act ref=e7, or ref=e7 in step lines). * marks an element new or changed since the last snapshot. A link line shows its href only when it has no name: links lists them all. Refs stay valid until the page navigates, and no other page or session gets the same ref. The reply names the document and revision (doc: d3 rev 5); an act diff lists the refs that left the outline (removed: e4, e9), and says reset: when it is the full outline because it has no baseline. (offscreen) marks a control other than a link outside the window: act click scrolls it into view. A table row of plain cells is one line with no ref of its own: row: 1 | $3.99 | [e5]. An iframe shows as one line: its content is not loaded, so it is not in the snapshot. Use this instead of a screenshot.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default): controls, headings, landmarks, dialogs, alerts. all: also the text between them."}, "root": {"type": "string", "description": "A ref: the outline of that element only."}, "offset": {"type": "integer", "description": "Skip this many outline lines (the cut line gives the next offset)."}, "max_chars": {"type": "integer", "description": "Default 12000. A longer outline keeps 80% from the top and 20% from the end, and a line says which refs were cut."}}},
+            "inputSchema": {"type": "object", "properties": {"session": S, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default): controls, headings, landmarks, dialogs, alerts. all: also the text between them."}, "root": {"type": "string", "description": "A ref: the outline of that element only."}, "offset": {"type": "integer", "description": "Skip this many outline lines (the cut line gives the next offset)."}, "max_chars": {"type": "integer", "description": "Default 12000. A longer outline keeps 80% from the top and 20% from the end, and a line says which refs were cut."}, "since": {"type": "string", "description": "d1:7, from the doc: d1 rev 7 line of the last snapshot or act reply. Only what changed since then (no change (d1 rev 8) when nothing did). Another document, or a revision that is not the last, gives the full outline after a reset: line. Not with root or offset."}}},
         },
         {
             "name": "act",
