@@ -696,6 +696,7 @@ impl Server {
         let mut a = args.clone();
         a["compact"] = json!(true);
         let (rep, failure) = self.start(&a, url, state)?;
+        let rep = rep + &self.state_line(args);
         if failure.is_some() {
             return Err(rep);
         }
@@ -1010,9 +1011,15 @@ impl Server {
         let root = ref_arg(args, "root")?;
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let max = Self::max(args, 12_000);
+        let since = since_arg(args)?;
+        if since.is_some() && (root.is_some() || offset != 0) {
+            return Err("since cannot be combined with root or offset: it diffs the whole outline".into());
+        }
         let live = self.live_mut(args)?;
         let (out, changes) = live.session.with_refs(move |p, refs| {
-            if summarize {
+            if let Some(since) = since {
+                snap::snapshot_since(p, refs, mode, since, max).map(|out| (out, None))
+            } else if summarize {
                 snap::snapshot_with_changes(p, refs, mode, root, offset, max, diff)
             } else {
                 snap::snapshot(p, refs, mode, root, offset, max, diff).map(|out| (out, None))
@@ -1291,7 +1298,28 @@ impl Server {
     fn diagnose(&mut self, args: &Value) -> Result<String, String> {
         let live = self.live_mut(args)?;
         let red = live.red.clone();
-        live.session.diagnose(&red)
+        let mut sections = bare_drive::diag::Sections::default();
+        if let Some(v) = args.get("sections") {
+            let list = v.as_array().ok_or("sections must be an array of render, console and network")?;
+            let has = |n: &str| list.iter().any(|s| s.as_str() == Some(n));
+            if let Some(bad) = list.iter().find(|s| !matches!(s.as_str(), Some("render" | "console" | "network"))) {
+                return Err(format!("unknown section {bad}: use render, console or network"));
+            }
+            (sections.render, sections.console, sections.network) = (has("render"), has("console"), has("network"));
+            sections.facts = sections.render;
+        }
+        if let Some(v) = args.get("max_items") {
+            sections.max = v.as_u64().ok_or("max_items must be a non-negative integer")? as usize;
+        }
+        live.session.diagnose(&red, &sections)
+    }
+
+    /// `\nstate: X` for a receipt when the page is not `ready`, else nothing.
+    fn state_line(&mut self, args: &Value) -> String {
+        match self.live_mut(args).map(|l| l.session.page_state()) {
+            Ok(s) if s != "ready" => format!("\nstate: {s}"),
+            _ => String::new(),
+        }
     }
 
     /// One action on an element or the page, as a step line; gives a short receipt and, unless `snapshot` is false, the new snapshot.
@@ -1359,7 +1387,10 @@ impl Server {
                 f.text
             }
         };
-        let text = red.clean(&text);
+        let mut text = red.clean(&text);
+        if outcome.action_status != "not_started" {
+            text += &self.state_line(args);
+        }
         json!({"content": [{"type": "text", "text": text}, {"type": "text", "text": status.to_string()}], "structuredContent": status, "isError": error})
     }
 
@@ -1822,6 +1853,13 @@ fn session_name(args: &Value) -> String {
 }
 
 /// A ref argument: `e7` (or `7`).
+/// `since` as (document, revision): the `d1:7` that a reply printed in its `doc: d1 rev 7` line.
+fn since_arg(args: &Value) -> Result<Option<(u32, u32)>, String> {
+    let Some(v) = args.get("since").and_then(Value::as_str) else { return Ok(None) };
+    let parsed = v.trim().strip_prefix('d').and_then(|r| r.split_once(':')).and_then(|(d, r)| Some((d.parse().ok()?, r.parse().ok()?)));
+    parsed.map(Some).ok_or_else(|| format!("since: not a revision: {v} (use d1:7, from the doc: d1 rev 7 line of a reply)"))
+}
+
 fn ref_arg(args: &Value, k: &str) -> Result<Option<u32>, String> {
     match args.get(k).and_then(Value::as_str) {
         None => Ok(None),
@@ -2055,7 +2093,7 @@ fn tools() -> Value {
         {
             "name": "snapshot",
             "description": "Dialogs and tabs that the page opened after the last reply (from a timer, say) show first, one line each: dialog: confirm \"...\" -> dismissed (such a dialog is always dismissed), or opened tab: main~2 URL. This holds for snapshot, act, find, read, links and screenshot. Read the live page as text: the accessibility outline, one element per line, indented by nesting: [e7] role \"name\" = \"value\" (states). Act on an element with its ref (act ref=e7, or ref=e7 in step lines). * marks an element new or changed since the last snapshot. A link line shows its href only when it has no name: links lists them all. Refs stay valid until the page navigates, and no other page or session gets the same ref. The reply names the document and revision (doc: d3 rev 5); an act diff lists the refs that left the outline (removed: e4, e9), and says reset: when it is the full outline because it has no baseline. (offscreen) marks a control other than a link outside the window: act click scrolls it into view. A table row of plain cells is one line with no ref of its own: row: 1 | $3.99 | [e5]. An iframe shows as one line: its content is not loaded, so it is not in the snapshot. Use this instead of a screenshot.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default): controls, headings, landmarks, dialogs, alerts. all: also the text between them."}, "root": {"type": "string", "description": "A ref: the outline of that element only."}, "offset": {"type": "integer", "description": "Skip this many outline lines (the cut line gives the next offset)."}, "max_chars": {"type": "integer", "description": "Default 12000. A longer outline keeps 80% from the top and 20% from the end, and a line says which refs were cut."}}},
+            "inputSchema": {"type": "object", "properties": {"session": S, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default): controls, headings, landmarks, dialogs, alerts. all: also the text between them."}, "root": {"type": "string", "description": "A ref: the outline of that element only."}, "offset": {"type": "integer", "description": "Skip this many outline lines (the cut line gives the next offset)."}, "max_chars": {"type": "integer", "description": "Default 12000. A longer outline keeps 80% from the top and 20% from the end, and a line says which refs were cut."}, "since": {"type": "string", "description": "d1:7, from the doc: d1 rev 7 line of the last snapshot or act reply. Only what changed since then (no change (d1 rev 8) when nothing did). Another document, or a revision that is not the last, gives the full outline after a reset: line. Not with root or offset."}}},
         },
         {
             "name": "act",
@@ -2132,8 +2170,8 @@ fn tools() -> Value {
         },
         {
             "name": "diagnose",
-            "description": "A report of what is wrong with the live page, to paste into a bare issue: the document load, uncaught exceptions, missing engine features, failed requests by kind, requests pending over 5 s, an empty-render check, the page size, a facts section (documents loaded and what asked for each, the URL without its query, whether render waits for a stylesheet or failed, missing stylesheets, frame age, open WebSockets), and a verdict: site problem, bare gap, network or unclear, with the reason. Call it after a step failed.",
-            "inputSchema": {"type": "object", "properties": {"session": S}},
+            "description": "A report of what is wrong with the live page, to paste into a bare issue. It starts with `state:` (ready, loading, empty, error(<HTTP status>), blocked(captcha), login or unknown) and a `verdict:` (site problem, bare gap, network or unclear, with the reason) that reads the render first: a page that rendered is not a network failure for a failed subresource. Then three sections, each with its own finding: render (loaded or loading, DOM nodes, visible items, an empty-render check, readiness, missing stylesheets, open WebSockets), console (uncaught exceptions, missing engine features, console errors) and network (the document status, failed requests marked 1p or 3p for first or third party, requests pending over 5 s). Lists are bounded and URLs short. Call it after a step failed. open and act print `state:` in their receipt when it is not ready.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "sections": {"type": "array", "items": {"type": "string", "enum": ["render", "console", "network"]}, "description": "The sections to show (default all, without the long facts lines). Naming render adds its facts: documents loaded and why, the URL, frame age, sockets."}, "max_items": {"type": "integer", "description": "The most items in each list (default 3)."}}},
         },
         {
             "name": "downloads",
