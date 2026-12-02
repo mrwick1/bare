@@ -107,7 +107,7 @@ fn features_show_only_with_the_debug_variable() {
     assert!(off[0]["structuredContent"].get("features").is_none(), "{}", off[0]);
     let on = finds(page, &[("BARE_FIND_DEBUG", "1")], &args);
     let f = &on[0]["structuredContent"]["features"];
-    for key in ["role_overlap", "name_overlap", "context_overlap", "margin", "tied_best", "candidates", "coverage", "exact_name"] {
+    for key in ["role_overlap", "name_overlap", "context_overlap", "margin", "tied_best", "candidates", "coverage", "exact_name", "extra_words"] {
         assert!(f.get(key).is_some_and(|v| v.is_number()), "{key}: {}", on[0]);
     }
     assert_eq!(f["candidates"], 2);

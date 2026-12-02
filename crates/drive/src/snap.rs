@@ -1290,6 +1290,7 @@ pub struct Features {
     pub candidates: usize,
     pub coverage: f64,
     pub exact_name: bool,
+    pub extra_words: usize,
 }
 
 impl Features {
@@ -1297,7 +1298,7 @@ impl Features {
     /// A single candidate has margin 0.
     fn new(q: &Query, scores: &[f64], top: Option<([f64; 3], &str, &str, &str)>, total: usize) -> Self {
         let Some((f, role, name, context)) = top else {
-            return Self { role_overlap: 0.0, name_overlap: 0.0, context_overlap: 0.0, margin: 0.0, tied_best: 0, candidates: total, coverage: 0.0, exact_name: false };
+            return Self { role_overlap: 0.0, name_overlap: 0.0, context_overlap: 0.0, margin: 0.0, tied_best: 0, candidates: total, coverage: 0.0, exact_name: false, extra_words: 0 };
         };
         let (best, button) = (scores[0], role == "button");
         Self {
@@ -1308,12 +1309,16 @@ impl Features {
             candidates: total,
             coverage: q.coverage(&[role, name, context], button),
             exact_name: q.exact(name, button),
+            extra_words: q.extra(&[name, context], button),
         }
     }
 
     /// The vector of the model: each feature in its bin of `ranktext::BIN_EDGES`. It is not part of any reply.
-    pub fn binned(&self) -> [u8; 8] {
-        let v = [self.role_overlap, self.name_overlap, self.context_overlap, self.margin, self.tied_best as f64, self.candidates as f64, self.coverage, self.exact_name as u8 as f64];
+    pub fn binned(&self) -> [u8; 9] {
+        let v = [
+            self.role_overlap, self.name_overlap, self.context_overlap, self.margin, self.tied_best as f64, self.candidates as f64, self.coverage,
+            self.exact_name as u8 as f64, self.extra_words as f64,
+        ];
         std::array::from_fn(|i| query::bin(i, v[i]))
     }
 }
@@ -1691,7 +1696,7 @@ mod tests {
     fn features_of_no_candidate_are_zero() {
         let f = Features::new(&Query::new("save"), &[], None, 0);
         assert_eq!((f.margin, f.tied_best, f.candidates, f.coverage, f.exact_name), (0.0, 0, 0, 0.0, false));
-        assert_eq!(f.binned(), [0; 8]);
+        assert_eq!((f.extra_words, f.binned()), (0, [0; 9]));
     }
 
     #[test]
@@ -1701,7 +1706,8 @@ mod tests {
         assert_eq!((f.margin, f.tied_best, f.candidates), (0.0, 1, 1));
         assert!(f.exact_name);
         assert_eq!(f.coverage, 1.0);
-        assert_eq!(f.binned(), [0, 3, 6, 0, 0, 0, 6, 1]);
+        assert_eq!(f.extra_words, 2);
+        assert_eq!(f.binned(), [0, 3, 6, 0, 0, 0, 6, 1, 2]);
     }
 
     #[test]
@@ -1717,7 +1723,26 @@ mod tests {
         assert_eq!((f.margin, f.tied_best), (0.75, 1));
         assert_eq!(f.coverage, 1.0);
         assert!(!f.exact_name);
-        assert_eq!(f.binned(), [0, 2, 6, 4, 0, 2, 6, 0]);
+        assert_eq!(f.extra_words, 1);
+        assert_eq!(f.binned(), [0, 2, 6, 4, 0, 2, 6, 0, 1]);
+    }
+
+    #[test]
+    fn a_qualifier_in_the_context_counts_as_an_extra_word() {
+        let q = Query::new("reserve red atlas");
+        let top = |context| Features::new(&q, &[3.5, 2.75], Some(([0.0, 1.0 / 3.0, 1.0], "button", "Reserve", context)), 2);
+        assert_eq!(top("Red Atlas Reserve").extra_words, 0);
+        assert_eq!(top("Red Atlas Annex Reserve").extra_words, 1);
+        assert_eq!(top("Red Atlas Annex Deluxe Reserve").extra_words, 2);
+        // The same words in another order, or with a stem ending, are not extra.
+        assert_eq!(top("Atlas Red Reserve").extra_words, 0);
+        assert_eq!(top("Atlas Red Reserved").extra_words, 0);
+    }
+
+    #[test]
+    fn the_extra_words_bin_has_six_levels() {
+        let bins: Vec<u8> = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 8.0, 40.0].iter().map(|&v| query::bin(8, v)).collect();
+        assert_eq!(bins, [0, 1, 2, 3, 3, 4, 4, 5, 5]);
     }
 
     #[test]
