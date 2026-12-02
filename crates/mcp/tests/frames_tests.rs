@@ -177,7 +177,7 @@ fn act_and_find_take_a_frame_with_a_locator() {
     let field = ref_of(&found, "textbox");
     s.tool("act", json!({"session": "t", "op": "fill", "frame": "f1", "loc": "label=\"Card name\"", "text": "7", "snapshot": false}));
     // The step line form of a frame is the same.
-    let steps = s.tool("run_steps", json!({"steps": format!("open {a}/cross\nfill frame=f1 label=\"Card name\" \"8\"\nexpect frame=f1 label=\"Card name\" value=\"8\"\n")}));
+    let steps = s.tool("run_steps", json!({"steps": format!("open {a}/cross\nfill frame=f1 label=\"Card name\" \"8\"\nexpect frame=f1 label=\"Card name\" value=\"8\"\n"), "report": true}));
     assert!(steps.contains("\"ok\":true") || steps.contains("\"ok\": true"), "{steps}");
     let snap = s.tool("snapshot", json!({"session": "t", "frame": "f1"}));
     assert!(snap.contains(&format!("[{field}] textbox \"Card name\" = \"7\"")), "{snap}");

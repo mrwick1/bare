@@ -8,17 +8,17 @@ use serde_json::{Map, Value, json};
 /// The fields of `open` and `emulate` (not of `common`: the other tools keep their schema size). A JSON `null` clears a field.
 pub(crate) fn schema() -> Value {
     json!({
-        "device": {"type": "string", "enum": devices::names(), "description": "Preset; the fields below override it."},
+        "device": {"type": "string", "enum": devices::names(), "description": "Preset; fields override it."},
         "color_scheme": {"type": "string", "enum": ["light", "dark", "no-preference"], "description": "prefers-color-scheme."},
         "reduced_motion": {"type": "string", "enum": ["reduce", "no-preference"], "description": "prefers-reduced-motion."},
-        "user_agent": {"type": "string", "description": "User-Agent and navigator.userAgent. iPhone or iPad: no client hints."},
-        "device_scale_factor": {"type": "number", "description": "devicePixelRatio, 0.5 to 8. Layout and screenshots stay 1x."},
-        "is_mobile": {"type": "boolean", "description": "userAgentData.mobile, screen = page size, coarse pointer."},
-        "has_touch": {"type": "boolean", "description": "maxTouchPoints 5, ontouchstart, (pointer: coarse)."},
-        "locale": {"type": "string", "description": "BCP 47 tag (fr-CA): navigator.language, Accept-Language, Intl default (Intl formats English only)."},
-        "geolocation": {"type": "object", "properties": {"latitude": {"type": "number"}, "longitude": {"type": "number"}, "accuracy": {"type": "number", "description": "Metres, default 0."}}, "required": ["latitude", "longitude"], "description": "Position for navigator.geolocation; grants permission unless geolocation_permission is set. null clears."},
-        "geolocation_permission": {"type": "string", "enum": ["granted", "denied"], "description": "denied gives error code 1. Not saved in a profile."},
-        "timezone": {"type": "string", "description": "IANA zone (Asia/Kolkata) for Date and Intl; applies at once."},
+        "user_agent": {"type": "string", "description": "User-Agent."},
+        "device_scale_factor": {"type": "number", "description": "0.5 to 8."},
+        "is_mobile": {"type": "boolean", "description": "Mobile mode."},
+        "has_touch": {"type": "boolean", "description": "Touch input."},
+        "locale": {"type": "string", "description": "BCP 47 tag, e.g. fr-CA."},
+        "geolocation": {"type": "object", "properties": {"latitude": {"type": "number"}, "longitude": {"type": "number"}, "accuracy": {"type": "number", "description": "Metres, default 0."}}, "required": ["latitude", "longitude"], "description": "Grants permission unless geolocation_permission is set."},
+        "geolocation_permission": {"type": "string", "enum": ["granted", "denied"], "description": "denied gives error code 1."},
+        "timezone": {"type": "string", "description": "IANA zone, e.g. Asia/Kolkata."},
     })
 }
 
@@ -28,7 +28,7 @@ pub(crate) fn emulate_schema() -> Value {
     let o = p.as_object_mut().expect("object");
     o.insert("width".into(), json!({"type": "integer", "description": "Page width in pixels."}));
     o.insert("height".into(), json!({"type": "integer", "description": "Page height in pixels."}));
-    o.insert("reset".into(), json!({"type": "boolean", "description": "Clear every field first, then apply the others."}));
+    o.insert("reset".into(), json!({"type": "boolean", "description": "Clear all first."}));
     p
 }
 
