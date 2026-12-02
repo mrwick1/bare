@@ -425,7 +425,7 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Made<E>> {
 
     // navigator
     let np = proto(d, s, op_, "Navigator")?;
-    let getters: [(&str, HS<E>); 10] = [
+    let getters: [(&str, HS<E>); 11] = [
         ("userAgent", nav_user_agent),
         ("userAgentData", nav_uad),
         ("language", nav_language),
@@ -436,6 +436,7 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Made<E>> {
         ("hardwareConcurrency", nav_cores),
         ("serviceWorker", nav_sw),
         ("permissions", nav_permissions),
+        ("geolocation", nav_geolocation),
     ];
     for (name, h) in getters {
         getter(d, s, np, name, h)?;
@@ -770,6 +771,11 @@ fn nav_cookie_enabled<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>
 fn nav_sw<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     nav(d, s, this)?;
     crate::browser_sw::container(d, s)
+}
+
+fn nav_geolocation<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    nav(d, s, this)?;
+    crate::browser_geolocation::getter(d, s)
 }
 
 fn nav_permissions<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
