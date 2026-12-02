@@ -405,11 +405,18 @@ impl Session {
 
     /// A session that uses `net`: a caller that keeps one client for many sessions (the MCP server) shares its connections and its reply
     /// cache between them. Each document still has its own cookie jar and storage.
-    pub fn with_client(opt: &Options, net: bare_net::http::Client) -> Session {
+    pub fn with_client(opt: &Options, mut net: bare_net::http::Client) -> Session {
+        // Each session has its own body capture (off until the agent turns it on): the forks of `net` share it.
+        net.use_capture(Default::default());
         bare_net::trace::enable();
         let _ = bare_net::trace::take();
         let rep = Report { ok: true, steps: Vec::new(), failure: None, logs: Vec::new(), net: Vec::new(), ms: 0.0, window: opt.window, ticks: Ticks::default(), cookies: Vec::new() };
         Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
+    }
+
+    /// The body capture of this session (`network capture=on`).
+    pub fn capture(&self) -> &std::sync::Arc<bare_net::capture::Capture> {
+        self.net.capture().expect("with_client sets it")
     }
 
     pub fn set_popup_opener(&mut self, opener: PopupOpener) {

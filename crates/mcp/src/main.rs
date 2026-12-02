@@ -1095,6 +1095,27 @@ impl Server {
         let contains = args.get("url_contains").and_then(Value::as_str).map(str::to_string);
         let live = self.live_mut(args)?;
         live.session.collect()?;
+        let n = |k: &str| args.get(k).and_then(Value::as_u64).map(|n| n as usize);
+        match args.get("capture").and_then(Value::as_str) {
+            Some("on") => {
+                let c = live.session.capture();
+                c.arm(n("max_bytes"), contains.clone(), bare_net::trace::next_id());
+                return Ok(format!("capture on: the bodies of the requests that start now are kept, the first {} bytes of each, in memory, at most {} MiB in all{}. {} bytes held. Read one with network body=N.", n("max_bytes").unwrap_or(bare_net::capture::DEFAULT_MAX).clamp(1, bare_net::capture::RING), bare_net::capture::RING >> 20, contains.map_or(String::new(), |c| format!(", only URLs with {c:?}")), c.held()));
+            }
+            Some("off") => return Ok(format!("capture off: {} bytes dropped", live.session.capture().disarm())),
+            Some(other) => return Err(format!("capture is on or off, not {other:?}")),
+            None => {}
+        }
+        if let Some(id) = args.get("body").and_then(Value::as_u64) {
+            let request = match args.get("part").and_then(Value::as_str).unwrap_or("response") {
+                "response" => false,
+                "request" => true,
+                other => return Err(format!("part is response or request, not {other:?}")),
+            };
+            let max = n("max_bytes").unwrap_or(64 << 10).min(1 << 20);
+            let text = bare_drive::diag::body(&live.session.hist, live.session.capture(), id, request, max, n("offset").unwrap_or(0))?;
+            return Ok(live.red.clean(&text));
+        }
         let mut v = live.session.hist.network(flag("failed_only"), contains.as_deref(), flag("since_last"), max);
         // The requests on their way: each call shows them again until they end, then their record shows once.
         let pending = live.session.pending()?;
@@ -2003,8 +2024,8 @@ fn tools() -> Value {
         },
         {
             "name": "network",
-            "description": "The requests of the live page, one line per request: failure or status, kind (by URL), URL, size, time. Then the requests still on their way, at each call until they end: pending, kind (fetch, xhr, stream, script, stylesheet, preload, image), method, URL, age. Defaults: failed requests only (an error or HTTP 400 and over), since the last network call. failed_only false: all requests. url_contains: keep URLs with this text. since_last false: the last 500 records. max: the newest records to show, default 50.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "failed_only": {"type": "boolean"}, "url_contains": {"type": "string"}, "since_last": {"type": "boolean"}, "max": {"type": "integer"}}},
+            "description": "The requests of the live page, one line per request: failure or status, kind (by URL), URL, size, time. Then the requests still on their way, at each call until they end: pending, kind (fetch, xhr, stream, script, stylesheet, preload, image), method, URL, age. Defaults: failed requests only (an error or HTTP 400 and over), since the last network call. failed_only false: all requests. url_contains: keep URLs with this text. since_last false: the last 500 records. max: the newest records to show, default 50. Each line ends with #N, the number of the request. To read bodies: capture=on before the action (off by default, so a page costs no memory) keeps the first max_bytes (default 1 MiB) of each request and reply body that starts later, at most 8 MiB in all, oldest dropped first; url_contains limits it to URLs with that text; capture=off drops them. Then body=N gives the head line (#N method URL status type size complete or cut) and the text of the reply (part=request: of the request), at most max_bytes (default 64 KiB, at most 1 MiB) from offset; a binary body gives its size and a hash. The bodies stay in memory across navigations, never go to disk, and are cleaned of secrets.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "failed_only": {"type": "boolean"}, "url_contains": {"type": "string"}, "since_last": {"type": "boolean"}, "max": {"type": "integer"}, "capture": {"type": "string", "enum": ["on", "off"]}, "max_bytes": {"type": "integer"}, "body": {"type": "integer", "description": "The request number (#N) whose body to read."}, "part": {"type": "string", "enum": ["response", "request"]}, "offset": {"type": "integer"}}},
         },
         {
             "name": "diagnose",
