@@ -33,7 +33,7 @@ Pages through `bare URL --paint=FILE` (`tools/js/instr.sh`, includes the PNG enc
 | `turned` (500 plain, 100 turned)          | 146,804,068 | 147,293,030 | +0.33% |
 | `rot100` (100 cards, all `rotate(90deg)`) | 74,255,653  | 113,821,711 | +53%   |
 
-The `rot100` row is the cost of the feature, not a row with no transform. About 1.2M pixels go through a scratch bitmap and back. The two column walks of a 90 degree turn miss the cache for each pixel (hypothesis from `perf annotate`: the two hot lines are the store of the pull and the store of the write back). The PNG of `rot100` is smaller than the base, so part of the change is the encoder.
+The `rot100` row is the cost of the feature, not a row with no transform. About 1.2M pixels go through a scratch bitmap and back. Correction (2026-12-02, in the next PR): the first measurement of this row, 113,821,711 (+53%), came from a binary that I cannot show had the final loops. The row measured again on main after this PR is 90,925,628 (+22%). The new figure is the one to use. The other rows of the table were not measured again.
 
 Not measured: peak RSS of `rot100`. The scratch bitmap is at most 4 Mi pixels (`MAX_TURN`); a bigger box is not drawn turned. A kept spare buffer is at most 256 Ki words.
 
