@@ -578,6 +578,8 @@ mod browser_doc_data_tests;
 #[cfg(test)]
 mod browser_doc_file_tests;
 #[cfg(test)]
+mod browser_doc_file_subres_tests;
+#[cfg(test)]
 mod browser_doc_nav_tests;
 #[cfg(test)]
 mod browser_broadcast_pages_tests;

@@ -409,6 +409,8 @@ pub enum LoadError {
     /// A read failed, or the limit of time passed.
     Read(ErrorKind),
     TimedOut,
+    /// A `file:` page asked for a file that it may not read, or for a kind of load that it may not use (`browser_doc_file::subresource`).
+    File(String),
 }
 
 impl fmt::Display for LoadError {
@@ -426,6 +428,7 @@ impl fmt::Display for LoadError {
             LoadError::Truncated => write!(f, "the body is cut short"),
             LoadError::Read(k) => write!(f, "read failed: {k}"),
             LoadError::TimedOut => write!(f, "the time limit passed"),
+            LoadError::File(e) => write!(f, "file: {e}"),
         }
     }
 }
@@ -678,7 +681,7 @@ pub fn fetch(client: &mut http::Client, target: &Target, limits: &Limits, deadli
 }
 
 /// UTF-8 is the default for scripts and styles. A UTF-8 body with no BOM becomes the `String` without a copy.
-fn decode(bytes: Vec<u8>, charset: Option<&str>) -> String {
+pub(crate) fn decode(bytes: Vec<u8>, charset: Option<&str>) -> String {
     let utf8 = charset.is_none_or(|c| c.eq_ignore_ascii_case("utf-8") || c.eq_ignore_ascii_case("utf8"));
     if !utf8 {
         return encoding::decode(&bytes, Some(&format!("text/plain; charset={}", charset.unwrap_or(""))));

@@ -1014,7 +1014,9 @@ impl<E: Eng> Browser<E> {
     /// Resolve `input` against the document URL the way `location.assign` does. For the loader and fetch.
     pub fn resolve_url(&self, input: &str) -> Result<String, String> {
         let cur = self.dom.cur_rec().map_err(|_| NOURL.to_string())?;
-        match nu::parse(input, Some(&cur)) {
+        // A `file:` page joins a reference to its own file (a picture, `design-opaque-documents.md` section 6.2).
+        let parsed = if cur.is_alt() && crate::browser_doc_file::is_file(&cur.u.path) { nu::parse_target(input, &cur) } else { nu::parse(input, Some(&cur)) };
+        match parsed {
             Ok(r) => Ok(r.href()),
             Err(UErr::Invalid) => Err(format!("not a valid URL: {input}")),
             Err(UErr::Scheme) => Err("only http and https URLs are supported".to_string()),

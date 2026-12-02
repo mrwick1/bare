@@ -9,6 +9,10 @@ use std::sync::OnceLock;
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
+/// The files that `read_in` opened, for the tests that show a file was never read.
+#[cfg(test)]
+pub(crate) static READ_LOG: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// Why a `file:` page does not open when no root is set. It names the two settings.
 pub const OFF: &str = "file: pages are off. Start bare-mcp with --file-root DIR, or set BARE_FILE_ROOT=DIR, to open the files under DIR";
 
@@ -162,6 +166,8 @@ pub(crate) fn read_in(given: Option<PathBuf>, href: &str, max: usize) -> Result<
         return Err(only.into());
     }
     let ty = media_type(&real).ok_or_else(|| format!("a .{} file is not a type that Bare shows as a page", real.extension().and_then(|e| e.to_str()).unwrap_or("")))?;
+    #[cfg(test)]
+    READ_LOG.lock().unwrap().push(real.clone());
     let f = std::fs::File::open(&real).map_err(|_| "the file cannot be opened")?;
     if !f.metadata().map_err(|_| "the file cannot be read")?.is_file() {
         return Err(only.into());
@@ -181,4 +187,33 @@ pub(crate) fn document(href: &str, max: usize) -> Result<crate::browser_session:
     let mut r = crate::browser_session::blob_document(bare, &body, ty)?;
     r.url = href.to_string();
     Ok(r)
+}
+
+/// Is `target` a file for the `file:` document `doc`? Both have the synthetic file host: no other document reads a file.
+pub(crate) fn is_sub(doc: &bare_url::Url, target: &bare_url::Url) -> bool {
+    doc.host == bare_url::FILE_HOST && target.host == bare_url::FILE_HOST
+}
+
+/// The result for a script or a style sheet of a `file:` document, or `None` when `target` is not a file for `doc` (the caller then uses the
+/// network). A module, an `import()` and a preload are refused: they need the CORS rules of a network origin that an opaque document has not.
+pub(crate) fn subresource(doc: &bare_url::Url, target: &crate::resources::Target, lim: &crate::resources::Limits, retained: usize) -> Option<Result<crate::resources::Resource, crate::resources::LoadError>> {
+    use crate::resources::{Expect, LoadError, Resource};
+    if !is_sub(doc, &target.url) {
+        return None;
+    }
+    let want = match target.expect {
+        Expect::Script => "text/javascript",
+        Expect::Style => "text/css",
+        Expect::Module => return Some(Err(LoadError::File("a module script is not loaded from a file: page".into()))),
+        Expect::Opaque => return Some(Err(LoadError::File("a preload is not loaded from a file: page".into()))),
+    };
+    let (bytes, ty) = match read(&format!("file://{}", target.url.path), lim.max_resource_bytes) {
+        Ok(r) => r,
+        Err(e) => return Some(Err(LoadError::File(e))),
+    };
+    if ty != want {
+        return Some(Err(LoadError::Mime(Some(ty.into()))));
+    }
+    let text = crate::resources::decode(bytes, None);
+    Some(if text.len() > lim.max_total_bytes.saturating_sub(retained) { Err(LoadError::TotalTooLarge) } else { Ok(Resource { url: bare_url::Url { scheme: target.url.scheme, host: target.url.host.clone(), port: target.url.port, path: target.url.path.clone() }, text }) })
 }
