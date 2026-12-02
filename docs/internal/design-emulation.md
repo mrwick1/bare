@@ -1,6 +1,6 @@
 # Design: device and locale emulation for agents
 
-Status: proposed. The owner reviews this document before any code is built (`CLAUDE.md`, "How to improve a part", step 4).
+Status: approved. Owner approved 2026-12-02, recommendations taken (design A; section 11 answers: touch in the first release, as PR a2; a non-Chrome string has no client hints; no new locale data; report-only scale factor; `emulate` is a new tool). Build state is in `docs/internal/progress/`.
 Facts below are from `origin/main` at `f5aa05af`. A claim that was not checked is marked "to verify".
 
 ## 1. Problem

@@ -60,12 +60,23 @@ const BRANDS: [(&str, &str); 3] = [("Not.A/Brand", "8"), ("Chromium", CHROME), (
 /// The platform of `userAgentData.platform`, and of `sec-ch-ua-platform` (quoted there). The only place of it.
 const PLATFORM: &str = "Linux";
 
+/// The platform of `userAgentData` and of `sec-ch-ua-platform`: `PLATFORM`, or Android for an emulated Android string.
+fn hint_platform(emu: Option<&crate::emulation::Emulation>) -> &'static str {
+    if emu.is_some_and(|e| e.android()) { "Android" } else { PLATFORM }
+}
+
 /// What the browser sends on the wire (`Client::set_identity`): `USER_AGENT`, and the low-entropy client hints of `userAgentData`
-/// (`sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`), made from the same constants as `navigator`.
-pub(crate) fn wire_identity() -> bare_net::http::Identity {
+/// (`sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`), made from the same constants as `navigator`. An emulation changes the
+/// string and the hints (`emulation.rs`): a Safari string has no hints.
+pub(crate) fn wire_identity(emu: Option<&crate::emulation::Emulation>) -> bare_net::http::Identity {
+    let user_agent = emu.and_then(|e| e.user_agent.clone()).map_or(std::borrow::Cow::Borrowed(USER_AGENT), std::borrow::Cow::Owned);
+    if emu.is_some_and(|e| !e.hints()) {
+        return bare_net::http::Identity { user_agent, hints: Vec::new() };
+    }
     let brands: Vec<String> = BRANDS.iter().map(|(b, v)| format!("\"{b}\";v=\"{v}\"")).collect();
-    let hints = vec![("sec-ch-ua", brands.join(", ")), ("sec-ch-ua-mobile", "?0".to_string()), ("sec-ch-ua-platform", format!("\"{PLATFORM}\""))];
-    bare_net::http::Identity { user_agent: USER_AGENT, hints }
+    let mobile = if emu.is_some_and(|e| e.is_mobile) { "?1" } else { "?0" };
+    let hints = vec![("sec-ch-ua", brands.join(", ")), ("sec-ch-ua-mobile", mobile.to_string()), ("sec-ch-ua-platform", format!("\"{}\"", hint_platform(emu)))];
+    bare_net::http::Identity { user_agent, hints }
 }
 
 const MAX_BLOB: usize = 64 << 20;
@@ -676,6 +687,15 @@ fn nav<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, Ma
     }
 }
 
+/// The emulation changed (`Browser::set_emulation`): make the data properties of `Navigator.prototype` again, if it exists.
+pub(crate) fn refresh_navigator<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
+    let Some(m) = d.web.s.borrow().made else { return Ok(()) };
+    match it.h_get_proto(m.glob[1])? {
+        Some(np) => crate::browser_basics::nav_emulated(d, it, np),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn nav_this<E: Eng>(d: &Dom<E>, it: &mut E::Vm, this: E::Raw) -> R<E, ()> {
     match (E::kind(this), d.web.s.borrow().made) {
         (Val::Object(o), Some(m)) if o == m.glob[1] => Ok(()),
@@ -692,11 +712,16 @@ fn uad<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, Ma
 
 fn nav_user_agent<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     nav(d, s, this)?;
-    d.js_str_s(s, USER_AGENT)
+    let emu = d.emu.borrow().clone();
+    d.js_str_s(s, emu.as_ref().and_then(|e| e.user_agent.as_deref()).unwrap_or(USER_AGENT))
 }
 
 fn nav_uad<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let m = nav(d, s, this)?;
+    // An emulated Safari has no client hints: `navigator.userAgentData` is `undefined`.
+    if d.emu.borrow().as_ref().is_some_and(|e| !e.hints()) {
+        return Ok(s.undefined());
+    }
     Ok(d.obj_local(s, m.uad))
 }
 
@@ -712,7 +737,8 @@ fn nav_languages<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: 
 
 fn nav_platform<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     nav(d, s, this)?;
-    d.js_str_s(s, "Linux x86_64")
+    let emu = d.emu.borrow().clone();
+    d.js_str_s(s, emu.as_ref().and_then(|e| e.platform.as_deref()).unwrap_or("Linux x86_64"))
 }
 
 fn nav_on_line<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
@@ -747,12 +773,13 @@ fn uad_brands<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Arg
 
 fn uad_mobile<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     uad(d, s, this)?;
-    Ok(s.boolean(false))
+    Ok(s.boolean(d.emu.borrow().as_ref().is_some_and(|e| e.is_mobile)))
 }
 
 fn uad_platform<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     uad(d, s, this)?;
-    d.js_str_s(s, PLATFORM)
+    let emu = d.emu.borrow().clone();
+    d.js_str_s(s, hint_platform(emu.as_deref()))
 }
 
 fn uad_to_json<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
@@ -765,7 +792,8 @@ fn low_entropy<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, m: Made<E>) -> Res<'s,
     let op = s.engine().object_prototype();
     let o = d.obj_s(s, op)?;
     let o = d.obj_local(s, o);
-    let (b, f, p) = (d.obj_local(s, m.brands), s.boolean(false), d.js_str_s(s, PLATFORM)?);
+    let emu = d.emu.borrow().clone();
+    let (b, f, p) = (d.obj_local(s, m.brands), s.boolean(emu.as_ref().is_some_and(|e| e.is_mobile)), d.js_str_s(s, hint_platform(emu.as_deref()))?);
     for (k, v) in [("brands", b), ("mobile", f), ("platform", p)] {
         s.define_str(o, k, v, Attrs::ALL)?;
     }
