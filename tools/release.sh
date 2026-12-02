@@ -4,8 +4,9 @@
 #   tools/release.sh           # tag the next patch version (v0.1.17 gives v0.1.18)
 #   tools/release.sh v0.2.0    # tag this version; a version with `-` is a prerelease
 #
-# The tag starts .github/workflows/release.yml: it builds Linux AMD64, Linux ARM64 and Windows, runs the offstage gate,
-# and publishes. offstage installs the newest release, so this also deploys it to the agents.
+# The script pushes the tag, then builds the tag in a temporary worktree with tools/release-local.sh: Linux AMD64, Linux
+# ARM64 and Windows, the offstage gate, and the GitHub release. offstage installs the newest release, so this also
+# deploys it to the agents. If the build fails, fix it and run `tools/release-local.sh TAG` at the tag's commit.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -26,4 +27,9 @@ export GH_TOKEN
 git tag -a "$next" -m "$next" origin/main
 git push -q origin "refs/tags/$next"
 echo "release: $next tagged at $(git rev-parse --short origin/main)"
-echo "release: https://github.com/mrwick1/bare/actions/workflows/release.yml"
+
+tmp=$(mktemp -d)
+trap 'git worktree remove --force "$tmp/tag" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+git worktree add -q --detach "$tmp/tag" "$next"
+"$tmp/tag/tools/release-local.sh" "$next"
+echo "release: https://github.com/mrwick1/bare/releases/tag/$next"
