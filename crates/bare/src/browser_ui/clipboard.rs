@@ -48,7 +48,7 @@ fn text_of(items: &[(String, Vec<u8>)]) -> Option<String> {
 
 impl<E: Eng> Dom<E> {
     /// The helper of `shims/clipboard.js`. `None` when the page has its own `DataTransfer`.
-    fn clip_helper(&self, it: &mut E::Vm) -> R<E, Option<E::Raw>> {
+    pub(super) fn clip_helper(&self, it: &mut E::Vm) -> R<E, Option<E::Raw>> {
         if self.st.borrow().ui.clip.is_none() {
             crate::browser_shims::define(self, it, "DataTransfer")?;
         }
@@ -56,14 +56,14 @@ impl<E: Eng> Dom<E> {
         Ok(st.ui.clip.as_ref().map(|p| it.persistent_value(p)))
     }
 
-    fn clip_call(&self, it: &mut E::Vm, recv: E::Raw, name: &str, args: &[E::Raw]) -> R<E, E::Raw> {
+    pub(super) fn clip_call(&self, it: &mut E::Vm, recv: E::Raw, name: &str, args: &[E::Raw]) -> R<E, E::Raw> {
         let k = self.key(it, name)?;
         let f = it.get_value(recv, k)?;
         it.call_o(f, recv, args)
     }
 
     /// Dispatch the event `ev` (made by the helper) at `target` as a trusted event. False when a listener canceled it.
-    fn clip_fire(&self, it: &mut E::Vm, target: NodeId, ev: E::Raw) -> R<E, bool> {
+    pub(super) fn clip_fire(&self, it: &mut E::Vm, target: NodeId, ev: E::Raw) -> R<E, bool> {
         let Val::Object(o) = E::kind(ev) else { return Ok(true) };
         if let Some(e) = self.st.borrow_mut().events.get_mut(&o) {
             e.trusted = true;

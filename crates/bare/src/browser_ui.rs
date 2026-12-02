@@ -176,9 +176,12 @@ pub(crate) struct UiState {
     pub(crate) paste_wanted: bool,
     /// The `DataTransfer` of the paste that runs, for `InputEvent.dataTransfer` of its `beforeinput` and `input`.
     pub(crate) paste_dt: Option<bare_js_api::Persistent>,
+    /// The HTML drag that runs (`browser_ui/drag.rs`).
+    pub(crate) drag: Option<drag::Drag>,
 }
 
 mod clipboard;
+pub(crate) mod drag;
 mod touch;
 
 // ------------------------------------------------------------------------------------------ getters
@@ -1566,4 +1569,7 @@ fn line_at(text: &str, c: u32, area: bool) -> (u32, u32) {
 pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
     let u = &d.st.borrow().ui;
     out.extend([u.hover, u.down, u.last.map(|l| l.0), u.capture, u.captured, u.sel_drag.map(|s| s.0)].into_iter().flatten());
+    if let Some(g) = &u.drag {
+        out.extend(g.nodes());
+    }
 }
