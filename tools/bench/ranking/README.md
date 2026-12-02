@@ -45,3 +45,8 @@ above stays as the 24-case regression set. `find_cases.py --cases-out` writes th
 `real_freeze.py`, `real_cases.py`, `real_run.py` and `real_score.py` measure the find rule and the shadow model on frozen public pages (273 sites, 4,000 cases, sites split
 70/30 by `real-split.json`). The frozen pages stay out of git (`/data/bare-tmp/find-real/pages`); `real-corpus.jsonl` and `real-cases.jsonl` pin them by SHA-256. Result and
 commands: `docs/internal/progress/2026-12-02-find-real-cases.md`.
+
+## Ranker lab (real pages)
+
+`ranker_lab.py` learns which candidate of a ranked find is the target, from a `real_run.py --dump` run and a model2vec table. It labels each
+present case clean, ambiguous or hidden, and scores top-1 on clean cases. See `docs/internal/progress/2026-12-02-ranker-lab.md`.
