@@ -61,6 +61,6 @@ fn an_agent_clicks_a_button_of_a_service_worker_notification() {
     assert!(err && r.contains("action"), "{r}");
     let r = s.ok("notifications", json!({"op": "click", "id": 1, "action": "reply"}));
     assert!(r.contains("clicked #1"), "{r}");
-    let r = s.ok("step", json!({"steps": "wait title=\"reply:Alice\""}));
+    let r = s.ok("step", json!({"steps": "wait title=\"reply:Alice\"", "report": true}));
     assert!(r.contains("\"ok\":true"), "{r}");
 }

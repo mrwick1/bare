@@ -78,8 +78,8 @@ fn a_step_waits_for_a_notification_that_matches() {
     s.ok("open", json!({"url": url, "timeout_ms": 3000}));
     s.ok("notifications", json!({"op": "grant"}));
     s.ok("eval", json!({"js": "later('Carol', 200); 1"}));
-    let r = s.ok("step", json!({"steps": "wait notification title~\"carol\" body=\"later\""}));
+    let r = s.ok("step", json!({"steps": "wait notification title~\"carol\" body=\"later\"", "report": true}));
     assert!(r.contains("\"ok\":true"), "{r}");
-    let r = s.ok("step", json!({"steps": "timeout 300\nexpect notification title=\"Dave\""}));
+    let r = s.ok("step", json!({"steps": "timeout 300\nexpect notification title=\"Dave\"", "report": true}));
     assert!(r.contains("\"ok\":false") && r.contains("no live notification title=\\\"Dave\\\""), "{r}");
 }

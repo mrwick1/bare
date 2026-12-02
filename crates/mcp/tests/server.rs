@@ -108,14 +108,14 @@ fn a_live_session_runs_the_journey_one_line_at_a_time() {
     let (rep, error) = s.tool("open", args);
     assert!(!error && rep["ok"] == true, "{rep}");
     for (n, line) in lines.enumerate() {
-        let (rep, error) = s.tool("step", json!({"steps": line}));
+        let (rep, error) = s.tool("step", json!({"steps": line, "report": true}));
         assert!(!error && rep["ok"] == true, "{line}: {rep}");
         // Each call gives only its own step, numbered after the steps before it.
         let got = rep["steps"].as_array().unwrap();
         assert_eq!(got.len(), 1, "{rep}");
         assert_eq!(got[0]["line"], n + 2);
     }
-    let (rep, error) = s.tool("close", json!({}));
+    let (rep, error) = s.tool("close", json!({"report": true}));
     assert!(!error && rep["steps"].as_array().unwrap().is_empty(), "{rep}");
     let (rep, error) = s.tool("step", json!({"steps": "reload"}));
     assert!(error, "{rep}");
@@ -127,14 +127,14 @@ fn a_failed_step_keeps_the_session_open() {
     let (_, mut args) = journey("fail");
     args["url"] = json!(format!("{}/", args["vars"]["BASE"].as_str().unwrap()));
     s.tool("open", args);
-    let (rep, error) = s.tool("step", json!({"steps": "timeout 300\nexpect css=\"#nothing-here\" visible\nexpect url~\"/login\""}));
+    let (rep, error) = s.tool("step", json!({"steps": "timeout 300\nexpect css=\"#nothing-here\" visible\nexpect url~\"/login\"", "report": true}));
     assert!(!error, "{rep}");
     assert_eq!(rep["ok"], false);
     assert_eq!(rep["failure"]["line"], 3, "{rep}");
     assert_eq!(rep["failure"]["kind"], "not_found", "{rep}");
     // The line after the failure did not run; the next call runs on the same page.
     assert_eq!(rep["steps"].as_array().unwrap().len(), 2);
-    let (rep, _) = s.tool("step", json!({"steps": "expect url~\"/login\""}));
+    let (rep, _) = s.tool("step", json!({"steps": "expect url~\"/login\"", "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
 }
 
@@ -187,14 +187,14 @@ fn ensure_session_logs_in_once_and_then_restores_from_memory() {
     let (rep, error) = s.tool("ensure_session", args.clone());
     assert!(!error && rep["ok"] == true && rep["session"] == "created", "{rep}");
     // The live page is logged in.
-    let (rep, _) = s.tool("step", json!({"steps": "expect js \"sessionStorage.getItem('token') !== null\""}));
+    let (rep, _) = s.tool("step", json!({"steps": "expect js \"sessionStorage.getItem('token') !== null\"", "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
     let (rep, error) = s.tool("ensure_session", args);
     assert!(!error && rep["ok"] == true && rep["session"] == "restored", "{rep}");
     // Only the check ran: no `type` step.
     let kinds: Vec<String> = rep["steps"].as_array().unwrap().iter().map(|x| x.to_string()).collect();
     assert!(kinds.iter().all(|k| !k.contains("type")), "{rep}");
-    let (rep, _) = s.tool("step", json!({"steps": "expect js \"sessionStorage.getItem('token') !== null\""}));
+    let (rep, _) = s.tool("step", json!({"steps": "expect js \"sessionStorage.getItem('token') !== null\"", "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
 }
 
@@ -251,7 +251,7 @@ fn save_state_writes_a_private_file_and_open_restores_a_name() {
     s.forbid.push(token);
     let (rep, error) = s.tool("open", json!({"url": args["url"], "vars": args["vars"], "state": "n2", "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
-    let (rep, _) = s.tool("step", json!({"steps": CHECK}));
+    let (rep, _) = s.tool("step", json!({"steps": CHECK, "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
     let (rep, error) = s.tool("open", json!({"url": args["url"], "state": "nope"}));
     assert!(error && rep.as_str().unwrap().contains("nope"), "{rep}");
@@ -270,7 +270,7 @@ fn open_reads_a_named_session_from_its_file_in_a_new_server() {
     let mut s = Server::start();
     let (rep, error) = s.tool("open", json!({"url": args["url"], "vars": args["vars"], "state": "f", "file": file.to_str().unwrap(), "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
-    let (rep, _) = s.tool("step", json!({"steps": CHECK}));
+    let (rep, _) = s.tool("step", json!({"steps": CHECK, "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
     // No file and no session in memory: still an error that names the session.
     let (rep, error) = s.tool("open", json!({"url": args["url"], "state": "g", "file": "/nonexistent/state.json"}));
@@ -288,7 +288,7 @@ fn a_shot_right_after_open_shows_the_loaded_page() {
     let want = std::fs::read(format!("{}/want.png", rep["out"].as_str().unwrap())).unwrap();
     let (rep, error) = s.tool("open", json!({"url": url, "timeout_ms": 30000, "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
-    let (rep, error) = s.tool("step", json!({"steps": "shot got"}));
+    let (rep, error) = s.tool("step", json!({"steps": "shot got", "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
     let got = std::fs::read(format!("{}/got.png", rep["out"].as_str().unwrap())).unwrap();
     assert!(got == want, "the picture after open is not the picture of the loaded page ({} and {} bytes)", got.len(), want.len());
@@ -361,6 +361,7 @@ fn an_agent_logs_in_with_snapshot_refs_and_no_step_lines() {
     args["url"] = json!(format!("{}/", args["vars"]["BASE"].as_str().unwrap()));
     args["timeout_ms"] = json!(30000);
     args["snapshot"] = json!(true);
+    args["on_nav"] = json!("outline");
     let (snap, error) = s.tool("open", args);
     let snap = snap.as_str().unwrap().to_string();
     assert!(!error && snap.starts_with("ok"), "{snap}");
@@ -389,7 +390,7 @@ fn an_agent_logs_in_with_snapshot_refs_and_no_step_lines() {
     assert_eq!(r, json!(2));
     // A second session runs beside the first.
     let base = journey("agent-two").1["vars"]["BASE"].as_str().unwrap().to_string();
-    let (r, error) = s.tool("open", json!({"url": format!("{base}/"), "session": "two", "snapshot": true}));
+    let (r, error) = s.tool("open", json!({"url": format!("{base}/"), "session": "two", "snapshot": true, "on_nav": "outline"}));
     assert!(!error, "{r}");
     let (r, _) = s.tool("sessions", json!({}));
     assert!(r.as_str().unwrap().contains("main: ") && r.as_str().unwrap().contains("two: "), "{r}");
@@ -538,7 +539,7 @@ fn one_page(html: String) -> String {
 
 fn snap_of(html: &str, args: Value) -> String {
     let mut s = Server::start();
-    let mut a = json!({"url": one_page(html.to_string()), "snapshot": true, "timeout_ms": 30000});
+    let mut a = json!({"url": one_page(html.to_string()), "snapshot": true, "on_nav": "outline", "timeout_ms": 30000});
     a.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
     let (r, error) = s.tool("open", a);
     assert!(!error, "{r}");
@@ -610,7 +611,7 @@ fn a_snapshot_of_5000_elements_takes_under_30_ms() {
 fn an_agent_fills_a_form_with_select_check_hover_dblclick_and_upload() {
     let mut s = Server::start();
     let base = common::serve();
-    let (r, error) = s.tool("open", json!({"url": format!("{base}/forms"), "snapshot": true}));
+    let (r, error) = s.tool("open", json!({"url": format!("{base}/forms"), "snapshot": true, "on_nav": "outline"}));
     let snap = r.as_str().unwrap().to_string();
     assert!(!error && snap.contains("combobox \"Country\" = \"Kenya\"") && snap.contains("listbox \"Fruit\""), "{snap}");
     // This test reads the whole outline after each action, not the changes.
@@ -703,7 +704,7 @@ fn a_download_goes_to_a_file_and_the_page_stays() {
     let dir = std::env::temp_dir().join(format!("bare-mcp-test-downloads-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let url = format!("{base}/downloads");
-    let (snap, error) = s.tool("open", json!({"url": url, "snapshot": true, "downloads_dir": dir.to_str().unwrap(), "timeout_ms": 20000}));
+    let (snap, error) = s.tool("open", json!({"url": url, "snapshot": true, "on_nav": "outline", "downloads_dir": dir.to_str().unwrap(), "timeout_ms": 20000}));
     let snap = snap.as_str().unwrap().to_string();
     assert!(!error && snap.starts_with("ok"), "{snap}");
     let bytes = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -780,14 +781,14 @@ fn a_cut_snapshot_says_what_was_cut_and_offset_reaches_it() {
     let mut s = Server::start();
     let (r, error) = s.tool("open", json!({"url": format!("{base}/"), "snapshot": false, "timeout_ms": 30000}));
     assert!(!error, "{r}");
-    let (r, _) = s.tool("snapshot", json!({"max_chars": 2000}));
+    let (r, _) = s.tool("snapshot", json!({"mode": "all", "max_chars": 2000}));
     let r = r.as_str().unwrap().to_string();
     let cut = r.lines().find(|l| l.contains("lines cut")).unwrap_or_else(|| panic!("no cut line in {r}"));
     assert!(cut.contains("lines cut (e") && cut.contains("–e") && cut.contains("offset="), "{cut}");
     let offset: usize = cut.split("offset=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
     // The first cut ref is valid and the page after the offset starts with it.
     let first = cut.split("(e").nth(1).unwrap().split('–').next().unwrap();
-    let (p2, error) = s.tool("snapshot", json!({"max_chars": 2000, "offset": offset}));
+    let (p2, error) = s.tool("snapshot", json!({"mode": "all", "max_chars": 2000, "offset": offset}));
     let p2 = p2.as_str().unwrap();
     assert!(!error && p2.contains(&format!("[e{first}]")), "{first} not in {p2}");
 }
@@ -876,7 +877,7 @@ fn a_role_that_a_script_sets_after_a_reply_is_the_same_in_every_call() {
 fn unnamed_form_fields_take_a_name_from_what_sits_before_them() {
     let base = naming_app();
     let mut s = Server::start();
-    let (r, _) = s.tool("open", json!({"url": format!("{base}/login"), "snapshot": true}));
+    let (r, _) = s.tool("open", json!({"url": format!("{base}/login"), "snapshot": true, "on_nav": "outline"}));
     let r = r.as_str().unwrap();
     for want in ["textbox \"username:\"", "textbox \"password:\" (password)", "textbox \"Nickname\"", "textbox \"Age\"", "textbox \"bare_name\"", "textbox \"Holder\"", "textbox \"Named\""] {
         assert!(r.contains(want), "missing {want} in {r}");
@@ -922,7 +923,7 @@ document.getElementById('a').addEventListener('keydown', () => document.getEleme
 #[test]
 fn typing_into_an_input_that_hands_the_focus_away_fails_and_never_drops_the_first_key() {
     let mut s = Server::start();
-    let (snap, _) = s.tool("open", json!({"url": focus_page_server(TWO_SEARCH), "snapshot": true, "timeout_ms": 20000}));
+    let (snap, _) = s.tool("open", json!({"url": focus_page_server(TWO_SEARCH), "snapshot": true, "on_nav": "outline", "timeout_ms": 20000}));
     let snap = snap.as_str().unwrap().to_string();
     let (r, error) = s.tool("act", json!({"op": "type", "ref": ref_of(&snap, "Header search"), "text": "bare browser", "snapshot": false}));
     let r = r.as_str().unwrap().to_string();
@@ -935,7 +936,7 @@ fn typing_into_an_input_that_hands_the_focus_away_fails_and_never_drops_the_firs
 #[test]
 fn typing_into_a_quiet_input_puts_all_the_text_in_it() {
     let mut s = Server::start();
-    let (snap, _) = s.tool("open", json!({"url": focus_page_server(TWO_SEARCH), "snapshot": true, "timeout_ms": 20000}));
+    let (snap, _) = s.tool("open", json!({"url": focus_page_server(TWO_SEARCH), "snapshot": true, "on_nav": "outline", "timeout_ms": 20000}));
     let snap = snap.as_str().unwrap().to_string();
     let (r, error) = s.tool("act", json!({"op": "type", "ref": ref_of(&snap, "Quiet search"), "text": "bare browser", "snapshot": false}));
     assert!(!error, "{r}");
@@ -946,7 +947,7 @@ fn typing_into_a_quiet_input_puts_all_the_text_in_it() {
 #[test]
 fn press_enter_on_a_ref_submits_the_form_of_that_element() {
     let mut s = Server::start();
-    let (snap, _) = s.tool("open", json!({"url": focus_page_server(TWO_SEARCH), "snapshot": true, "timeout_ms": 20000}));
+    let (snap, _) = s.tool("open", json!({"url": focus_page_server(TWO_SEARCH), "snapshot": true, "on_nav": "outline", "timeout_ms": 20000}));
     let snap = snap.as_str().unwrap().to_string();
     let (_, error) = s.tool("act", json!({"op": "type", "ref": ref_of(&snap, "Quiet search"), "text": "x", "snapshot": false}));
     assert!(!error);
@@ -959,7 +960,7 @@ fn press_enter_on_a_ref_submits_the_form_of_that_element() {
 #[test]
 fn press_that_changes_nothing_says_so() {
     let mut s = Server::start();
-    let (snap, _) = s.tool("open", json!({"url": focus_page_server(TWO_SEARCH), "snapshot": true, "timeout_ms": 20000}));
+    let (snap, _) = s.tool("open", json!({"url": focus_page_server(TWO_SEARCH), "snapshot": true, "on_nav": "outline", "timeout_ms": 20000}));
     let snap = snap.as_str().unwrap().to_string();
     let (r, error) = s.tool("act", json!({"op": "press", "ref": ref_of(&snap, "Not a form"), "key": "Enter", "snapshot": false}));
     let r = r.as_str().unwrap().to_string();
@@ -970,7 +971,7 @@ fn press_that_changes_nothing_says_so() {
 fn press_that_types_in_a_contenteditable_does_not_say_no_effect() {
     let mut s = Server::start();
     let page = "<!doctype html><body><div id=e contenteditable=true aria-label=\"Editor\">a </div></body>";
-    let (snap, _) = s.tool("open", json!({"url": focus_page_server(page), "snapshot": true, "timeout_ms": 20000}));
+    let (snap, _) = s.tool("open", json!({"url": focus_page_server(page), "snapshot": true, "on_nav": "outline", "timeout_ms": 20000}));
     let snap = snap.as_str().unwrap().to_string();
     let r = ref_of(&snap, "Editor");
     for key in ["Control+b", "x", "Control+b", "y"] {
@@ -989,7 +990,7 @@ fn press_that_types_in_a_contenteditable_does_not_say_no_effect() {
 #[test]
 fn acting_on_a_hidden_element_says_it_is_hidden() {
     let mut s = Server::start();
-    let (snap, _) = s.tool("open", json!({"url": focus_page_server(TWO_SEARCH), "snapshot": true, "timeout_ms": 20000}));
+    let (snap, _) = s.tool("open", json!({"url": focus_page_server(TWO_SEARCH), "snapshot": true, "on_nav": "outline", "timeout_ms": 20000}));
     let r = ref_of(snap.as_str().unwrap(), "Not a form");
     let (_, _) = s.tool("eval", json!({"js": "document.getElementById('d').style.display = 'none'"}));
     for args in [json!({"op": "press", "key": "Enter"}), json!({"op": "type", "text": "x"}), json!({"op": "click"})] {
@@ -1036,7 +1037,7 @@ fn open_waits_for_a_page_that_fills_its_body_after_a_request() {
 fn open_says_not_ready_when_the_time_limit_passes_on_an_empty_page() {
     let base = common::serve_route(open_pages);
     let mut s = Server::start();
-    let (rep, _) = s.tool("open", json!({"url": format!("{base}/never"), "timeout_ms": 600, "snapshot": true}));
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/never"), "timeout_ms": 600, "snapshot": true, "on_nav": "outline"}));
     let r = rep.as_str().unwrap();
     assert!(r.contains("not ready: body empty after") && r.contains("1 request pending"), "{r}");
 }
@@ -1046,7 +1047,7 @@ fn open_does_not_wait_for_a_page_that_is_empty_and_idle() {
     let base = common::serve_route(open_pages);
     let mut s = Server::start();
     let t = std::time::Instant::now();
-    let (rep, _) = s.tool("open", json!({"url": format!("{base}/empty"), "snapshot": true}));
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/empty"), "snapshot": true, "on_nav": "outline"}));
     assert!(t.elapsed().as_millis() < 3000, "{rep}");
     assert!(rep.as_str().unwrap().contains("not ready: body empty"), "{rep}");
 }
@@ -1055,7 +1056,7 @@ fn open_does_not_wait_for_a_page_that_is_empty_and_idle() {
 fn open_of_an_error_page_gives_the_status_and_keeps_the_page() {
     let base = common::serve_route(open_pages);
     let mut s = Server::start();
-    let (rep, _) = s.tool("open", json!({"url": format!("{base}/blocked"), "snapshot": true}));
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/blocked"), "snapshot": true, "on_nav": "outline"}));
     let r = rep.as_str().unwrap();
     assert!(r.contains("status 403") && r.contains(&format!("{base}/blocked")) && r.contains("Access denied") && r.contains("Try later"), "{r}");
     let (rep, error) = s.tool("snapshot", json!({}));
@@ -1066,7 +1067,7 @@ fn open_of_an_error_page_gives_the_status_and_keeps_the_page() {
 fn open_shows_the_redirect_and_full_urls_with_secret_values_hidden() {
     let base = common::serve_route(open_pages);
     let mut s = Server::start();
-    let (rep, _) = s.tool("open", json!({"url": format!("{base}/old"), "snapshot": true}));
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/old"), "snapshot": true, "on_nav": "outline"}));
     let r = rep.as_str().unwrap();
     assert!(r.contains(&format!("redirected: {base}/login?reason=guest&token=…&dest=/r/rust")), "{r}");
     // `act` shows the full URL of a navigation too, with the secret values hidden.
@@ -1078,7 +1079,7 @@ fn open_shows_the_redirect_and_full_urls_with_secret_values_hidden() {
 #[test]
 fn open_of_a_file_url_fails_at_once_with_the_reason() {
     let mut s = Server::start();
-    let (rep, error) = s.tool("open", json!({"url": "file:///etc/hostname", "snapshot": true}));
+    let (rep, error) = s.tool("open", json!({"url": "file:///etc/hostname", "snapshot": true, "on_nav": "outline"}));
     // The setting that turns `file:` pages on is named, with its two spellings.
     assert!(error && rep.as_str().unwrap().contains("--file-root") && rep.as_str().unwrap().contains("BARE_FILE_ROOT"), "{rep}");
 }
@@ -1251,7 +1252,7 @@ const TOKENS_PAGE: &str = "<!doctype html><body><h1>Tokens</h1>
 <script>for(let i=0;i<30;i++){const li=document.createElement('li'),a=document.createElement('a');a.href='/p/'+i+'?utm_medium=m&keep='+i+'&fbclid=zz';a.textContent='Link '+i;li.append(a);document.getElementById('list').append(li)}</script></body>";
 
 fn opened(s: &mut Server, base: &str) -> String {
-    let (snap, error) = s.tool("open", json!({"url": format!("{base}/"), "snapshot": true, "timeout_ms": 30000}));
+    let (snap, error) = s.tool("open", json!({"url": format!("{base}/"), "snapshot": true, "on_nav": "outline", "timeout_ms": 30000}));
     assert!(!error, "{snap}");
     snap.as_str().unwrap().to_string()
 }
@@ -1260,7 +1261,7 @@ fn opened(s: &mut Server, base: &str) -> String {
 fn act_gives_only_what_changed_and_its_parents() {
     let mut s = Server::start();
     let snap = opened(&mut s, &html_app(TOKENS_PAGE));
-    assert!(snap.contains("link \"Link 29\""), "{snap}");
+    assert!(snap.contains("links x30 (first 3: \"Link 0\", \"Link 1\", \"Link 2\")"), "{snap}");
     let (r, error) = s.tool("act", json!({"op": "click", "ref": ref_of(&snap, "button \"Add\"")}));
     let r = r.as_str().unwrap().to_string();
     assert!(!error && r.starts_with("ok"), "{r}");
@@ -1268,13 +1269,14 @@ fn act_gives_only_what_changed_and_its_parents() {
     // The parent of the new button is there for context; the unchanged links are not.
     assert!(r.contains("button \"Add\""), "{r}");
     assert!(!r.contains("Link 5") && !r.contains("Tokens"), "{r}");
-    assert!(r.len() * 3 < snap.len(), "{} chars of diff for {} of snapshot", r.len(), snap.len());
+    // The outline folds the 30 links to one line, so the diff is shorter than it, but no longer a third of it.
+    assert!(r.len() < snap.len(), "{} chars of diff for {} of snapshot", r.len(), snap.len());
     // A ref of the full snapshot still works on the diff's page, and the new button has a ref of its own.
     let (r2, error) = s.tool("act", json!({"op": "click", "ref": ref_of(&r, "button \"Added\"")}));
     assert!(!error, "{r2}");
     // `diff: false` asks for the whole outline.
     let (r, _) = s.tool("act", json!({"op": "scroll", "diff": false}));
-    assert!(r.as_str().unwrap().contains("link \"Link 29\""), "{r}");
+    assert!(r.as_str().unwrap().contains("links x30 (first 3: \"Link 0\""), "{r}");
     // Nothing changed: say so, in a few characters.
     let (r, _) = s.tool("act", json!({"op": "scroll"}));
     let r = r.as_str().unwrap();
@@ -1296,7 +1298,10 @@ fn a_snapshot_marks_changed_lines_too() {
 #[test]
 fn a_snapshot_keeps_each_control_without_the_href_the_links_tool_has() {
     let mut s = Server::start();
-    let snap = opened(&mut s, &html_app(TOKENS_PAGE));
+    opened(&mut s, &html_app(TOKENS_PAGE));
+    // mode all does not fold the run of 30 links.
+    let (snap, _) = s.tool("snapshot", json!({"mode": "all"}));
+    let snap = snap.as_str().unwrap().to_string();
     for i in 0..30 {
         assert!(snap.contains(&format!("link \"Link {i}\"")), "link {i} missing: {snap}");
     }
@@ -1372,7 +1377,7 @@ fn a_shot_of_a_tall_element_is_not_cut_at_the_window() {
 #[test]
 fn a_snapshot_leaves_out_what_an_adopted_sheet_hides() {
     let mut s = Server::start();
-    let (snap, error) = s.tool("open", json!({"url": format!("{}/adopted", common::serve()), "timeout_ms": 30000, "snapshot": true}));
+    let (snap, error) = s.tool("open", json!({"url": format!("{}/adopted", common::serve()), "timeout_ms": 30000, "snapshot": true, "on_nav": "outline"}));
     let snap = snap.as_str().unwrap().to_string();
     assert!(!error && snap.contains("Shown button"), "{snap}");
     assert!(!snap.contains("Hidden button"), "{snap}");
@@ -1528,7 +1533,7 @@ fn script_errors_show_in_the_act_and_open_replies() {
     let (r, _) = s.tool("act", json!({"op": "click", "loc": "role=button name=\"Quiet\""}));
     let r = r.as_str().unwrap();
     assert!(r.starts_with("ok (") && !r.contains("script error") && !r.contains("dialog") && !r.contains("tab"), "{r}");
-    let (r, _) = s.tool("open", json!({"url": format!("{base}/bad"), "snapshot": true}));
+    let (r, _) = s.tool("open", json!({"url": format!("{base}/bad"), "snapshot": true, "on_nav": "outline"}));
     assert!(r.as_str().unwrap().lines().any(|l| l.starts_with("script error: ")), "{r}");
 }
 
@@ -1537,7 +1542,7 @@ fn script_errors_show_in_the_act_and_open_replies() {
 fn a_styled_noscript_is_not_in_the_snapshot_or_the_read() {
     let html = "<!doctype html><style>noscript{display:grid}</style><body><noscript>Enable JavaScript please</noscript><h1>Crate</h1><button>Copy</button>";
     let mut s = Server::start();
-    let (snap, error) = s.tool("open", json!({"url": one_page(html.to_string()), "snapshot": true, "timeout_ms": 30000}));
+    let (snap, error) = s.tool("open", json!({"url": one_page(html.to_string()), "snapshot": true, "on_nav": "outline", "timeout_ms": 30000}));
     let snap = snap.as_str().unwrap().to_string();
     assert!(!error && snap.contains("Copy") && !snap.contains("Enable JavaScript"), "{snap}");
     let (r, error) = s.tool("read", json!({}));
@@ -1573,7 +1578,7 @@ fn a_click_waits_for_a_spinner_that_goes_away() {
                 requestAnimationFrame(function f(t) { var o = 1 - (t - t0) / 300; if (o > 0) { c.style.opacity = o; requestAnimationFrame(f) } else c.remove() })";
     for script in ["setTimeout(() => document.getElementById('cover').remove(), 300)", fade] {
         let mut s = Server::start();
-        let (snap, _) = s.tool("open", json!({"url": covered_page(script), "snapshot": true, "timeout_ms": 20000}));
+        let (snap, _) = s.tool("open", json!({"url": covered_page(script), "snapshot": true, "on_nav": "outline", "timeout_ms": 20000}));
         let go = ref_of(snap.as_str().unwrap(), "\"Go\"");
         let (r, error) = s.tool("act", json!({"op": "click", "ref": go}));
         let r = r.as_str().unwrap().to_string();
@@ -1587,7 +1592,7 @@ fn a_click_waits_for_a_spinner_that_goes_away() {
 fn a_click_under_a_cookie_banner_fails_fast_and_names_the_banner() {
     for script in ["", "setInterval(() => {}, 50)"] {
         let mut s = Server::start();
-        let (snap, _) = s.tool("open", json!({"url": covered_page(script), "snapshot": true, "timeout_ms": 20000}));
+        let (snap, _) = s.tool("open", json!({"url": covered_page(script), "snapshot": true, "on_nav": "outline", "timeout_ms": 20000}));
         let go = ref_of(snap.as_str().unwrap(), "\"Go\"");
         let t = std::time::Instant::now();
         let (r, error) = s.tool("act", json!({"op": "click", "ref": go}));
@@ -1621,7 +1626,7 @@ fn the_agent_tools_work_headless() {
 fn agent_tools(window: bool) {
     let base = pages(&[("/", WINDOW_PAGE), ("/b", "<!doctype html><body><p>second page</p></body>")]);
     let mut s = Server::start();
-    let (snap, e) = s.tool("open", json!({"url": format!("{base}/"), "window": window, "snapshot": true, "timeout_ms": 20000}));
+    let (snap, e) = s.tool("open", json!({"url": format!("{base}/"), "window": window, "snapshot": true, "on_nav": "outline", "timeout_ms": 20000}));
     let snap = snap.as_str().unwrap().to_string();
     assert!(!e && snap.contains("\"Change\""), "{snap}");
     // act gives the diff: only the changed line, marked *.
@@ -1651,17 +1656,17 @@ fn agent_tools(window: bool) {
     // Downloads.
     let dir = std::env::temp_dir().join(format!("bare-mcp-test-window-downloads-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let (snap, e) = s.tool("open", json!({"url": format!("{}/downloads", common::serve()), "session": "dl", "window": window, "snapshot": true, "downloads_dir": dir.to_str().unwrap(), "timeout_ms": 20000}));
+    let (snap, e) = s.tool("open", json!({"url": format!("{}/downloads", common::serve()), "session": "dl", "window": window, "snapshot": true, "on_nav": "outline", "downloads_dir": dir.to_str().unwrap(), "timeout_ms": 20000}));
     let snap = snap.as_str().unwrap().to_string();
     assert!(!e, "{snap}");
     let (r, e) = s.tool("act", json!({"op": "click", "ref": ref_of(&snap, "\"Report\""), "session": "dl", "snapshot": false}));
     assert!(!e && r.as_str().unwrap().contains("report.csv ("), "{r}");
     assert_eq!(std::fs::read(dir.join("report.csv")).unwrap(), common::PAYLOAD_CSV);
     // A spinner that a timer removes, and a banner that stays.
-    let (snap, _) = s.tool("open", json!({"url": covered_page("setTimeout(() => document.getElementById('cover').remove(), 300)"), "session": "cover", "window": window, "snapshot": true, "timeout_ms": 20000}));
+    let (snap, _) = s.tool("open", json!({"url": covered_page("setTimeout(() => document.getElementById('cover').remove(), 300)"), "session": "cover", "window": window, "snapshot": true, "on_nav": "outline", "timeout_ms": 20000}));
     let (r, e) = s.tool("act", json!({"op": "click", "ref": ref_of(snap.as_str().unwrap(), "\"Go\""), "session": "cover"}));
     assert!(!e && r.as_str().unwrap().contains("Clicked"), "{r}");
-    let (snap, _) = s.tool("open", json!({"url": covered_page("setInterval(() => {}, 50)"), "session": "cover", "window": window, "snapshot": true, "timeout_ms": 20000}));
+    let (snap, _) = s.tool("open", json!({"url": covered_page("setInterval(() => {}, 50)"), "session": "cover", "window": window, "snapshot": true, "on_nav": "outline", "timeout_ms": 20000}));
     let t = std::time::Instant::now();
     let (r, e) = s.tool("act", json!({"op": "click", "ref": ref_of(snap.as_str().unwrap(), "\"Go\""), "session": "cover"}));
     let r = r.as_str().unwrap().to_string();
@@ -1710,7 +1715,7 @@ fn an_act_that_navigates_says_where_and_shows_the_new_page() {
     let mut s = Server::start();
     for (what, path, heading) in [("link name=\"Plain\"", "/plain", "Plain page"), ("link name=\"Turbo\"", "/turbo", "Issues page"), ("link name=\"Late\"", "/late", "Issues page"), ("button name=\"Route\"", "/route", "Route page")] {
         for snapshot in [true, false] {
-            let (r, e) = s.tool("open", json!({"url": format!("{base}/"), "snapshot": true}));
+            let (r, e) = s.tool("open", json!({"url": format!("{base}/"), "snapshot": true, "on_nav": "outline"}));
             assert!(!e, "{r}");
             let (r, e) = s.tool("act", json!({"op": "click", "loc": format!("role={what}"), "snapshot": snapshot}));
             let r = r.as_str().unwrap().to_string();
@@ -1731,7 +1736,7 @@ fn back_and_forward_say_where_they_went() {
     let base = common::serve_route(nav_pages);
     let mut s = Server::start();
     for snapshot in [true, false] {
-        s.tool("open", json!({"url": format!("{base}/"), "snapshot": true}));
+        s.tool("open", json!({"url": format!("{base}/"), "snapshot": true, "on_nav": "outline"}));
         let (r, e) = s.tool("act", json!({"op": "click", "loc": "role=link name=\"Plain\"", "snapshot": snapshot}));
         assert!(!e && r.as_str().unwrap().contains(&format!("navigated: {base}/plain")), "{r}");
         let (r, e) = s.tool("act", json!({"op": "back", "snapshot": snapshot}));
@@ -1755,12 +1760,12 @@ fn back_and_forward_say_where_they_went() {
 fn an_act_waits_for_the_first_layout() {
     let base = common::serve_route(nav_pages);
     let mut s = Server::start();
-    let (r, e) = s.tool("open", json!({"url": format!("{base}/"), "snapshot": true}));
+    let (r, e) = s.tool("open", json!({"url": format!("{base}/"), "snapshot": true, "on_nav": "outline"}));
     assert!(!e, "{r}");
     let (r, e) = s.tool("act", json!({"op": "click", "loc": "role=link name=\"Styled\""}));
     let r = r.as_str().unwrap().to_string();
     assert!(!e && r.contains("Styled page"), "{r}");
-    let (r, e) = s.tool("open", json!({"url": format!("{base}/"), "snapshot": true, "timeout_ms": 1000}));
+    let (r, e) = s.tool("open", json!({"url": format!("{base}/"), "snapshot": true, "on_nav": "outline", "timeout_ms": 1000}));
     assert!(!e, "{r}");
     let (r, e) = s.tool("act", json!({"op": "click", "loc": "role=link name=\"Stuck\""}));
     let r = r.as_str().unwrap().to_string();
@@ -2658,7 +2663,7 @@ fn act_fill_inserts_the_text_as_one_edit_with_no_keys() {
     assert!(!error, "{r}");
     let (v, _) = s.tool("eval", json!({"js": "document.getElementById('n').value === '5'"}));
     assert_eq!(v, json!(true));
-    let (r, error) = s.tool("step", json!({"steps": "fill label=\"Name\" \"\"\nexpect css=\"#a\" value=\"\""}));
+    let (r, error) = s.tool("step", json!({"steps": "fill label=\"Name\" \"\"\nexpect css=\"#a\" value=\"\"", "report": true}));
     assert!(!error && r["ok"] == true, "{r}");
     // `last_key`: the head is one edit, the last character is a typed key (keydown, keypress, keyup).
     let _ = s.tool("eval", json!({"js": "window.keys = 0; window.inputs = 0"}));
@@ -2676,16 +2681,16 @@ fn busy_page(_: &str, _: &str, _: &str, _: Option<&str>) -> (u16, &'static str, 
 fn a_timeout_line_ends_with_its_step_call() {
     let mut s = Server::start();
     s.tool("open", json!({"url": common::serve_route(busy_page), "timeout_ms": 500}));
-    let (rep, _) = s.tool("step", json!({"steps": "timeout 6000"}));
+    let (rep, _) = s.tool("step", json!({"steps": "timeout 6000", "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
     // The session default (500 ms) is back: a failing wait must not take 6 s.
     let t = std::time::Instant::now();
-    let (rep, _) = s.tool("step", json!({"steps": "wait js \"false\""}));
+    let (rep, _) = s.tool("step", json!({"steps": "wait js \"false\"", "report": true}));
     assert_eq!(rep["ok"], false, "{rep}");
     assert!(t.elapsed().as_millis() < 3000, "waited {:?}", t.elapsed());
     // `timeout_ms` of the call sets the limit of that call only.
     let t = std::time::Instant::now();
-    let (rep, _) = s.tool("step", json!({"steps": "wait js \"false\"", "timeout_ms": 1500}));
+    let (rep, _) = s.tool("step", json!({"steps": "wait js \"false\"", "timeout_ms": 1500, "report": true}));
     assert_eq!(rep["ok"], false, "{rep}");
     assert!(t.elapsed().as_millis() >= 1400, "waited {:?}", t.elapsed());
     let t = std::time::Instant::now();

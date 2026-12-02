@@ -4,7 +4,7 @@
 //! A hint is a declaration of the author origin with the lowest priority: any rule of the page beats it, and it beats
 //! the browser's sheet. `of` gives the declarations as text, like a `style=""` attribute, and the cascade reads them
 //! the same way. A cell reads `cellpadding` and `border` of the table around it (the table, and up to three levels
-//! above the cell: `td`, `tr`, `tbody`). `<img width height>` gives its size, and `<canvas width height>` the size of its box. Only elements of a page that has a `<table>` are looked at.
+//! above the cell: `td`, `tr`, `tbody`). `<img width height>` gives its size, `<iframe width height>` gives its size (300 by 150 with no attribute), and `<canvas width height>` the size of its box. Only elements of a page that has a `<table>` are looked at.
 //! An `<svg>` gives its size (`width`, `height`, `viewBox`), and the shapes of an SVG give `fill` and `stroke`: only elements of a page that has an `<svg>` are looked at.
 
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
@@ -25,6 +25,7 @@ pub struct Hints {
     col: [Option<Atom>; 2],
     img: Option<Atom>,
     canvas: Option<Atom>,
+    iframe: Option<Atom>,
     width: Option<Atom>,
     height: Option<Atom>,
     border: Option<Atom>,
@@ -43,8 +44,8 @@ impl Hints {
         // A document that took its rules from the cache did not read that sheet: a name is in it only if a node uses it.
         let (table, svg) = (a("table"), if doc.has_foreign() { a("svg") } else { None });
         let (td, th, tr, group, col, img) = (a("td"), a("th"), a("tr"), [a("thead"), a("tbody"), a("tfoot")], [a("col"), a("colgroup")], a("img"));
-        let canvas = a("canvas");
-        if canvas.is_none() && table.is_none() && svg.is_none() && img.is_none() && td.is_none() && th.is_none() && tr.is_none() && group.iter().chain(&col).all(Option::is_none) && !doc.has_images() {
+        let (canvas, iframe) = (a("canvas"), a("iframe"));
+        if canvas.is_none() && iframe.is_none() && table.is_none() && svg.is_none() && img.is_none() && td.is_none() && th.is_none() && tr.is_none() && group.iter().chain(&col).all(Option::is_none) && !doc.has_images() {
             return None;
         }
         Some(Hints {
@@ -62,6 +63,7 @@ impl Hints {
             col,
             img,
             canvas,
+            iframe,
             width: a("width"),
             height: a("height"),
             border: a("border"),
@@ -163,6 +165,10 @@ impl Hints {
                     _ => {}
                 }
             }
+        } else if Some(name) == self.iframe {
+            // A replaced element: 300 by 150 with no attribute (HTML, "Rendering", "Embedded content").
+            let side = |n, def: &str| attr(n, node).and_then(dimension).unwrap_or_else(|| def.into());
+            out.push_str(&format!("width:{};height:{};", side(self.width, "300px"), side(self.height, "150px")));
         } else if Some(name) == self.canvas {
             // The size of the bitmap is the size of the box (HTML, "the canvas element"): 300 by 150 by default. The height follows the
             // ratio, so an author `width` keeps the shape.
@@ -275,6 +281,14 @@ mod tests {
         // A table inside a cell: the cells inside read their own table.
         let html = "<table cellpadding=9><tr><td><table><tr><td id=c>x</table></table>";
         assert_eq!(hint(html, "c"), None);
+    }
+
+    #[test]
+    fn an_iframe_gives_its_size_and_defaults_to_300_by_150() {
+        assert_eq!(hint("<iframe id=f width=300 height=200></iframe>", "f").unwrap(), "width:300px;height:200px;");
+        assert_eq!(hint("<iframe id=f width=50% height=80></iframe>", "f").unwrap(), "width:50%;height:80px;");
+        assert_eq!(hint("<iframe id=f></iframe>", "f").unwrap(), "width:300px;height:150px;");
+        assert_eq!(hint("<iframe id=f width=100></iframe>", "f").unwrap(), "width:100px;height:150px;");
     }
 
     #[test]

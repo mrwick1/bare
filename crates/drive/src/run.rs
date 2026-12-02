@@ -5,7 +5,7 @@
 //! `open`, `goto` and `reload` return at once, as a link click does: the old document ends, and the ticks of the next steps download,
 //! parse and run the new one. Until it is in, the page has no document, so a locator or an `expect` waits.
 //!
-//! Failure kinds: `not_found`, `duplicate` (a locator must match one element), `hidden`, `disabled`, `covered`, `detached` (it matched,
+//! Failure kinds: `not_found`, `duplicate` (a locator must match one element, or one of the matches must be the only one rendered; `nth=N` picks one), `hidden`, `disabled`, `covered`, `detached` (it matched,
 //! then left the document), `not_editable`, `no_focus`, `expect` (a check was false), `page` (a load failed, the page stopped or has no
 //! layout). `duplicate`, `not_editable`, `no_focus` and a failed load fail at once; the others wait. `covered` waits at most `COVER_WAIT`, and
 //! names the cover by its role and name.
@@ -824,6 +824,8 @@ impl Session {
     // With `ready_wait`, an `open`, `goto` or `reload` waits until the page is ready (`ready`); `calm` counts the looks that found it so.
     // So does an action that started a navigation: a link click, `back`, `forward`, or a script that changed the address.
     let (mut navigating, mut calm) = (false, 0u8);
+    // When a look first found the page ready. A page whose timers always run is ready `IDLE_GRACE` after that look.
+    let mut idle_since: Option<Instant> = None;
     // For an action that navigated: the document before it. A page that stays the same document keeps its old HTTP status, so the
     // status is checked only for a new document.
     let mut doc0: Option<usize> = None;
@@ -905,12 +907,13 @@ impl Session {
                             Ok(_) if r.stopped.is_some() => Some(Ok(Some(format!("not ready: the page stopped after {ms} ms ({}), body {}", r.stopped.as_deref().unwrap_or(""), if r.text.is_empty() { "empty" } else { "has content" })))),
                             Ok(Ok(())) if !r.text.is_empty() => {
                                 calm = if r.ran { 0 } else { calm + 1 };
-                                (calm >= 2).then_some(Ok(None))
+                                let since = *idle_since.get_or_insert(now);
+                                (calm >= 2 || now >= since + IDLE_GRACE).then_some(Ok(None))
                             }
                             // Empty and nothing can change it: no task, no request, no timer.
                             Ok(Ok(())) if !r.ran && r.next.is_none() => Some(Ok(Some(format!("not ready: body empty after {ms} ms, {}", pending(0))))),
                             Ok(_) => {
-                                calm = 0;
+                                (calm, idle_since) = (0, None);
                                 at_end.then(|| Ok(Some(format!("not ready: {} after {ms} ms, {}", if r.text.is_empty() { "body empty" } else { "still loading" }, r.waits))))
                             }
                         };
@@ -1231,6 +1234,10 @@ fn thread_cpu_ns() -> u64 {
 /// banner) is for the caller to close, so it must not cost the whole time limit.
 const COVER_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a navigation waits for two looks with no task once the page is ready (document in, `load` run, no request). A page with a
+/// timer that always runs never gives two such looks; it was held to the time limit of the step.
+const IDLE_GRACE: Duration = Duration::from_millis(150);
+
 /// How long the end of a journey waits for the last document to reach `load` (`Session::finish`). Page time: on the benchmark clock it is virtual.
 const END_LOAD_WAIT: Duration = Duration::from_secs(5);
 
@@ -1356,6 +1363,12 @@ fn one(p: &mut Page, m: &mut Memo, loc: &Locator) -> Result<Handle, Try> {
             },
         }),
         many => {
+            // A hidden twin does not make the target ambiguous: with exactly one rendered match, that one is meant.
+            let seen: Vec<Handle> = many.iter().copied().filter(|&h| p.visible_box(h).is_ok()).collect();
+            if let [h] = seen[..] {
+                m.seen.insert(key, h);
+                return Ok(h);
+            }
             let list: Vec<String> = many.iter().take(5).map(|&h| p.describe(h)).collect();
             Err(Try::Stop(fail("duplicate", format!("{loc} matches {} elements: {}{}; add nth=0 for the first, or use a ref", many.len(), list.join(", "), if many.len() > 5 { ", …" } else { "" }))))
         }
@@ -1503,7 +1516,95 @@ fn waits(all: &[bare::page::Waiting]) -> String {
 }
 
 /// One try of a step, on the page thread.
+/// The locator of an action that looks at an element, if it has one.
+fn locator_of(a: &mut Action) -> Option<&mut Locator> {
+    match a {
+        Action::Click(l) | Action::Type(l, _) | Action::Fill(l, ..) | Action::Select(l, _) | Action::Check(l, _) | Action::Hover(l) | Action::DblClick(l) | Action::Upload(l, _) => Some(l),
+        Action::Press(Some(l), _) | Action::Scroll(Some(l), _) => Some(l),
+        Action::Expect(Check::El(l, _)) => Some(l),
+        _ => None,
+    }
+}
+
+/// The frame that an action is for, and the action to run there: a `frame=f1` locator (with that part taken off), or a ref that a frame holds.
+/// `None`: the action is for the top page.
+fn frame_action(p: &mut Page, m: &Memo, a: &Action) -> Option<(Vec<u32>, Action)> {
+    let mut inner = a.clone();
+    let loc = locator_of(&mut inner)?;
+    match loc {
+        Locator::Frame(path, l) => {
+            let path = path.clone();
+            *loc = (**l).clone();
+            Some((path, inner))
+        }
+        Locator::Ref(r) => {
+            let path = crate::snap::frame_of(p, &m.refs, None, Some(*r)).ok().filter(|path| !path.is_empty())?;
+            Some((path, inner))
+        }
+        _ => None,
+    }
+}
+
+/// Run `f` on the page of a frame with the refs of that frame in the memo. A frame with no page that runs (it loads) is a miss that waits.
+fn in_frames(p: &mut Page, m: &mut Memo, path: &[u32], f: impl FnOnce(&mut Page, &mut Memo) -> Try) -> Try {
+    let mut top = std::mem::take(&mut m.refs);
+    let mut f = Some(f);
+    let r = crate::snap::within_path(p, &mut top, path, &mut |cp, kid| {
+        std::mem::swap(&mut m.refs, kid);
+        let t = f.take().expect("runs once")(cp, m);
+        std::mem::swap(&mut m.refs, kid);
+        t
+    });
+    m.refs = top;
+    r.unwrap_or_else(|e| Try::Again(fail("frame", e)))
+}
+
+/// The point of the target of a pointer action in the page of its frame (`path`), moved up through each iframe to the page `p`. At each
+/// level the iframe, and not a cover, must be the topmost element at the point, and the iframe scrolls into view first. The first
+/// refusal is the error that a covered or hidden target of the top page gets. Done: the point is open. The page of the frame is not acted on.
+fn reach(p: &mut Page, m: &mut Memo, path: &[u32], a: &Action, pt: &mut (f64, f64)) -> Try {
+    let Some((&id, rest)) = path.split_first() else {
+        let (Action::Click(loc) | Action::DblClick(loc) | Action::Hover(loc) | Action::Check(loc, _) | Action::Type(loc, _)) = a else { return Try::Done(None) };
+        let h = match one_or_replaced(p, m, loc) {
+            Ok(h) => h,
+            Err(t) => return t,
+        };
+        return match p.actionable(h) {
+            Ok(at) => {
+                *pt = at;
+                Try::Done(None)
+            }
+            Err(r) => refused(p, h, r),
+        };
+    };
+    let t = in_frames(p, m, &[id], |cp, m| reach(cp, m, rest, a, pt));
+    if !matches!(t, Try::Done(_)) {
+        return t;
+    }
+    let Some(h) = p.frame_handle(id) else { return Try::Again(fail("frame", "the frame left the page")) };
+    match p.through_frame(h, *pt) {
+        Ok(at) => {
+            *pt = at;
+            Try::Done(None)
+        }
+        Err(r) => refused(p, h, r),
+    }
+}
+
 fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &Redactor) -> Try {
+    if let Some((path, inner)) = frame_action(p, m, a) {
+        // A user's pointer reaches the target through the parent: a cover in the parent, or a frame that is clipped, stops it. A `type`
+        // that goes on with its keys has already clicked.
+        let pointer = match &inner {
+            Action::Type(..) => m.keys.is_none(),
+            Action::Click(_) | Action::DblClick(_) | Action::Hover(_) | Action::Check(..) => true,
+            _ => false,
+        };
+        if pointer && let t @ (Try::Again(_) | Try::Stop(_)) = reach(p, m, &path, &inner, &mut (0.0, 0.0)) {
+            return t;
+        }
+        return in_frames(p, m, &path, |cp, m| attempt(cp, m, &inner, out, red));
+    }
     let r = (|| -> Result<Option<String>, Try> {
         match a {
             Action::Goto(url) => p.navigate(Some(url)).map_err(|e| Try::Stop(fail("page", e)))?,

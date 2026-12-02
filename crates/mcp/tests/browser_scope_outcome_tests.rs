@@ -75,7 +75,7 @@ fn page(_: &str, path: &str, _: &str, _: Option<&str>) -> (u16, &'static str, Ve
 
 fn open() -> Server {
     let mut s = Server::start();
-    let r = s.call("open", json!({"url": common::serve_route(page), "timeout_ms": 700, "snapshot": true}));
+    let r = s.call("open", json!({"url": common::serve_route(page), "timeout_ms": 700, "snapshot": true, "on_nav": "outline"}));
     assert_ne!(r["isError"], true, "{r}");
     s
 }

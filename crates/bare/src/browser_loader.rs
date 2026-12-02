@@ -1708,7 +1708,8 @@ impl<E: Eng> Run<'_, E> {
         }
         let stop = if self.split && !self.loaded { self.go_inner() } else { self.rounds() }.unwrap_err();
         // Live: the rounds collect when the heap asks (`gc_due`); a collect after each turn would cost more than the turn.
-        if stop == Stop::Settled && self.res.tasks > 0 && self.slice.is_none()
+        // A turn that ran a task collects when the heap asks too: a timer that wakes every second must not mark all live cells each time.
+        if stop == Stop::Settled && self.res.tasks > 0 && self.slice.is_none() && self.b.collect_due()
             && let Err(e) = self.b.collect(&[]) {
             return Err(self.fatal(e, "collect"));
         }

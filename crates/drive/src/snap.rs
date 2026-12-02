@@ -86,6 +86,10 @@ pub struct Refs {
     last: Option<Seen>,
     /// The first and the last ref of the older documents of the session. Other sessions may have refs inside it: they fail too.
     old: Option<(u32, u32)>,
+    /// The refs of the child pages of this document, by frame number, and which frame holds a ref (`within`). A ref has one number
+    /// across all frames, so `act ref=e9` needs no frame: `route` finds it.
+    kids: HashMap<u32, Refs>,
+    owner: HashMap<u32, u32>,
 }
 
 impl Refs {
@@ -110,6 +114,19 @@ impl Refs {
         })
     }
 
+    /// The frames, from the top page down, that hold ref `r`. Empty: the page itself, or no such ref.
+    pub fn route(&self, r: u32) -> Vec<u32> {
+        let (mut path, mut at) = (Vec::new(), self);
+        while let Some(&id) = at.owner.get(&r) {
+            path.push(id);
+            match at.kids.get(&id) {
+                Some(k) => at = k,
+                None => break,
+            }
+        }
+        path
+    }
+
     /// The line that names the document and its revision.
     fn doc_line(&self) -> String {
         format!("doc: d{} rev {}", self.doc, self.rev)
@@ -132,6 +149,84 @@ impl Refs {
             Err(format!("e{r}: no snapshot or find gave refs on this page yet: take a snapshot"))
         }
     }
+}
+
+/// The frame path of `s` as slot numbers: `f1` is the first child page of the top page, `f1>f2` is the second child of that child.
+pub fn parse_path(s: &str) -> Result<Vec<u32>, String> {
+    let bad = || format!("not a frame: {s:?} (use f1, or f1>f2 for a frame in a frame; the iframe line of a snapshot names it)");
+    let path = s.trim().split('>').map(|f| f.trim().strip_prefix('f').and_then(|n| n.parse::<u32>().ok()).and_then(|n| n.checked_sub(1)).ok_or_else(bad)).collect::<Result<Vec<u32>, _>>()?;
+    Ok(path)
+}
+
+/// The frames that a snapshot opens under their iframe line: all of them, or the ones that are named (a frame in a frame needs its
+/// path, and the frames above it open too).
+#[derive(Clone, Default)]
+pub struct Frames {
+    pub all: bool,
+    pub paths: Vec<String>,
+}
+
+impl Frames {
+    /// `all`, or paths separated by commas: `f1,f2>f0`.
+    pub fn parse(s: &str) -> Result<Frames, String> {
+        if s.trim() == "all" {
+            return Ok(Frames { all: true, paths: Vec::new() });
+        }
+        let paths = s.split(',').map(|p| parse_path(p).map(|v| v.iter().map(|n| format!("f{}", n + 1)).collect::<Vec<_>>().join(">"))).collect::<Result<Vec<_>, _>>()?;
+        Ok(Frames { all: false, paths })
+    }
+
+    fn wants(&self, path: &str) -> bool {
+        self.all || self.paths.iter().any(|p| p == path || p.strip_prefix(path).is_some_and(|rest| rest.starts_with('>')))
+    }
+
+    fn any(&self) -> bool {
+        self.all || !self.paths.is_empty()
+    }
+}
+
+/// Run `f` on the child page `id` of `p`, with the refs of that child. The refs that `f` mints belong to the child: `Refs::route` finds
+/// them, and they are in the range of this document, so an old one fails as stale.
+pub fn within<R>(p: &mut Page, refs: &mut Refs, id: u32, f: impl FnOnce(&mut Page, &mut Refs) -> R) -> Result<R, String> {
+    refs.sync(p.generation());
+    let mut kid = refs.kids.remove(&id).unwrap_or_default();
+    let out = p.in_frame(id, |cp| f(cp, &mut kid));
+    for &r in kid.nodes.keys().chain(kid.owner.keys()) {
+        refs.owner.insert(r, id);
+    }
+    if let Some((a, b)) = kid.span {
+        refs.span = Some(refs.span.map_or((a, b), |(c, d)| (a.min(c), b.max(d))));
+    }
+    refs.kids.insert(id, kid);
+    out.ok_or_else(|| format!("frame f{} has no page that runs: it is loading, its load failed, or it left the document: take a new snapshot", id + 1))
+}
+
+/// `within` down a path of frames.
+pub fn within_path<R>(p: &mut Page, refs: &mut Refs, path: &[u32], f: &mut dyn FnMut(&mut Page, &mut Refs) -> R) -> Result<R, String> {
+    match path.split_first() {
+        None => Ok(f(p, refs)),
+        Some((&id, rest)) => within(p, refs, id, |cp, crefs| within_path(cp, crefs, rest, f))?,
+    }
+}
+
+/// The frame path of a call: the one that is named, else the one that holds `r`. Empty: the top page.
+pub fn frame_of(p: &mut Page, refs: &Refs, frame: Option<&str>, r: Option<u32>) -> Result<Vec<u32>, String> {
+    match (frame, r) {
+        (Some(f), _) => parse_path(f),
+        // A ref from an older document of the top page is no route: `Refs::get` says why it fails.
+        (None, Some(r)) if refs.generation == Some(p.generation()) => Ok(refs.route(r)),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Run `f` on the page of a call: the top page, or the frame that the call names (`frame`) or that holds the ref `r`. The top page
+/// settles first (the child pages run in its turns).
+pub fn scoped<R>(p: &mut Page, refs: &mut Refs, frame: Option<&str>, r: Option<u32>, f: &mut dyn FnMut(&mut Page, &mut Refs) -> R) -> Result<R, String> {
+    let path = frame_of(p, refs, frame, r)?;
+    if !path.is_empty() {
+        settle(p);
+    }
+    within_path(p, refs, &path, f)
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -501,6 +596,10 @@ fn rows(out: &mut Vec<Item>) {
 /// asks for is not a reason to wait). A page that waits for a reply (a script that sets a role or fills a list after a `fetch`) gets
 /// up to 2 s; otherwise the bound is 300 ms, so a busy page still answers.
 pub fn settle(p: &mut Page) {
+    // A child page runs in the turns of its parent: the caller settled the top page.
+    if !p.frame_path().is_empty() {
+        return;
+    }
     let _ = p.wait_load(std::time::Duration::from_secs(10));
     let start = std::time::Instant::now();
     loop {
@@ -549,11 +648,12 @@ fn budget(lines: Vec<String>, max: usize, page: Option<usize>) -> (String, Vec<b
         return (lines.join("\n"), shown);
     }
     // The cut line counts too: room for its longest form (all lines cut, the widest refs) comes off `max`.
-    let how = |next: usize| match page {
-        Some(_) => format!("find or read an element, snapshot with root=REF, or snapshot with offset={next}"),
+    // `root`: the ref of the row that holds the first cut line, as `snapshot root=eN`, which gives that part with its own budget.
+    let how = |next: usize, root: Option<&str>| match page {
+        Some(_) => root.map_or(format!("snapshot offset={next}"), |r| format!("snapshot root=e{r}, or snapshot offset={next}")),
         None => "pass a larger max_chars".into(),
     };
-    let room = max.saturating_sub(format!("\n… {} lines cut{}; use {} …", lines.len(), ref_span(lines), how(off + lines.len())).len());
+    let room = max.saturating_sub(format!("\n… {} lines cut{}; use {} …", lines.len(), ref_span(lines), how(off + lines.len(), Some("4294967295"))).len());
     let keep = if off > 0 { room } else { room * 4 / 5 };
     let (mut head, mut used) = (Vec::new(), 0);
     for l in lines {
@@ -578,7 +678,10 @@ fn budget(lines: Vec<String>, max: usize, page: Option<usize>) -> (String, Vec<b
     let span = ref_span(&lines[head.len()..lines.len() - tail.len()]);
     shown[off..off + head.len()].fill(true);
     shown[all - tail.len()..].fill(true);
-    let mut out = format!("{}\n… {cut} lines cut{span}; use {} …", head.join("\n"), how(off + head.len()));
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let first = &lines[head.len()];
+    let holder = lines[..head.len()].iter().rev().find(|l| indent(l) < indent(first) && l.contains("[e")).and_then(|l| l.split_once("[e")).and_then(|(_, t)| t.split(']').next());
+    let mut out = format!("{}\n… {cut} lines cut{span}; use {} …", head.join("\n"), how(off + head.len(), holder));
     if !tail.is_empty() {
         out.push('\n');
         out.push_str(&tail.join("\n"));
@@ -647,6 +750,12 @@ fn format(p: &mut Page, refs: &mut Refs, items: Vec<Item>, seen: Option<&Seen>) 
             Item::El(mut l) => {
                 let h = Handle { doc, node: l.node };
                 let value = live(p, h, l.role, &mut l.flags);
+                if l.role == "iframe" && let Some((_, state, path)) = p.frame_of(l.node) {
+                    l.flags.push(format!("frame={path}"));
+                    if state != "loaded" {
+                        l.flags.push(state.into());
+                    }
+                }
                 if off.contains(&l.node) {
                     l.flags.push("offscreen".into());
                 }
@@ -680,6 +789,118 @@ fn format(p: &mut Page, refs: &mut Refs, items: Vec<Item>, seen: Option<&Seen>) 
         }
     }
     rows
+}
+
+/// The ref number of an element row.
+fn row_ref(r: &Row) -> Option<&str> {
+    r.text.strip_prefix("[e")?.split(']').next()
+}
+
+/// The name of an element row with its quotes, cut to `max` characters, or `None` when it has none.
+fn row_name(r: &Row, max: usize) -> Option<String> {
+    let t = r.text.split_once("] ")?.1;
+    let start = t.find('"')?;
+    let mut end = start + 1;
+    let mut esc = false;
+    for (i, c) in t[start + 1..].char_indices() {
+        match (esc, c) {
+            (true, _) => esc = false,
+            (false, '\\') => esc = true,
+            (false, '"') => {
+                end = start + 1 + i + 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let name = &t[start..end];
+    Some(if name.chars().count() > max { format!("{}…\"", name.chars().take(max - 2).collect::<String>().trim_end_matches('\\')) } else { name.to_string() })
+}
+
+/// `[e7] role "name"` of an element row: what an agent needs to act on it.
+fn row_label(r: &Row) -> String {
+    let name = row_name(r, 30).map(|n| format!(" {n}")).unwrap_or_default();
+    format!("[e{}] {}{name}", row_ref(r).unwrap_or_default(), row_role(r).unwrap_or_default())
+}
+
+/// The card of a new document, from the rows of its outline: the readiness, the landmarks, the first headings, the forms and the dialogs
+/// with their fields, and the counts of links and buttons. Each ref in it was minted with the outline, so it works in an `act` at once.
+fn nav_card(rows: &[Row], loading: bool) -> String {
+    const HEADINGS: usize = 4;
+    const FIELDS: usize = 4;
+    const BOXES: usize = 2;
+    let roles: Vec<&str> = rows.iter().map(|r| row_role(r).unwrap_or("")).collect();
+    let mut out = String::from(if loading { "loading" } else { "ready" });
+    let mut marks: Vec<(&str, usize)> = Vec::new();
+    for role in roles.iter().filter(|r| matches!(**r, "banner" | "navigation" | "main" | "contentinfo" | "complementary" | "region")) {
+        match marks.iter_mut().find(|m| m.0 == *role) {
+            Some(m) => m.1 += 1,
+            None => marks.push((role, 1)),
+        }
+    }
+    if !marks.is_empty() {
+        let list: Vec<String> = marks.iter().map(|(r, n)| if *n > 1 { format!("{r} x{n}") } else { r.to_string() }).collect();
+        let _ = write!(out, "\nlandmarks: {}", list.join(", "));
+    }
+    let heads: Vec<String> = rows.iter().zip(&roles).filter(|(_, r)| **r == "heading").filter_map(|(r, _)| row_name(r, 40)).collect();
+    if !heads.is_empty() {
+        let _ = write!(out, "\nheadings: {}", heads.iter().take(HEADINGS).cloned().collect::<Vec<_>>().join(", "));
+        if heads.len() > HEADINGS {
+            let _ = write!(out, " (+{} more)", heads.len() - HEADINGS);
+        }
+    }
+    let count = |role: &str| roles.iter().filter(|r| **r == role).count();
+    let counts: Vec<String> = [("links", count("link")), ("buttons", count("button"))].iter().filter(|c| c.1 > 0).map(|(n, c)| format!("{n} {c}")).collect();
+    if !counts.is_empty() {
+        let _ = write!(out, "\ncounts: {}", counts.join(", "));
+    }
+    // A form or a dialog, with the controls below it.
+    let boxes: Vec<usize> = (0..rows.len()).filter(|&i| matches!(roles[i], "form" | "search" | "dialog" | "alertdialog")).collect();
+    for &i in boxes.iter().take(BOXES * 2) {
+        let fields: Vec<String> = (i + 1..rows.len())
+            .take_while(|&j| rows[j].depth > rows[i].depth)
+            .filter(|&j| matches!(roles[j], "textbox" | "searchbox" | "combobox" | "checkbox" | "radio" | "switch" | "spinbutton" | "slider" | "listbox" | "button"))
+            .map(|j| row_label(&rows[j]))
+            .collect();
+        let more = if fields.len() > FIELDS { format!(", +{} more", fields.len() - FIELDS) } else { String::new() };
+        let sep = if fields.is_empty() { "" } else { ": " };
+        let _ = write!(out, "\n{}{sep}{}{more}", row_label(&rows[i]), fields.iter().take(FIELDS).cloned().collect::<Vec<_>>().join(", "));
+    }
+    out.push_str("\nsnapshot for the full outline");
+    out
+}
+
+/// The fewest consecutive sibling links that the default outline folds into one line.
+const FOLD: usize = 8;
+
+/// The lines of the full outline, and the rows that each line stands for. With `fold`, a run of `FOLD` or more links that share a
+/// depth and have a row with a ref above them (its `root`) becomes one line: `links x576 (first 3: "A", "B", "C") -> snapshot root=e910`.
+/// The refs of the folded links are minted, so they stay valid. A link that changed since the last snapshot is not in a run: it shows
+/// as its own line, with its `*`.
+fn outline(rows: &[Row], mark: bool, fold: bool) -> (Vec<String>, Vec<std::ops::Range<usize>>) {
+    let link = |r: &Row| r.node.is_some() && !(mark && r.changed) && r.text.split_once("] ").is_some_and(|(_, t)| t.starts_with("link"));
+    let (mut lines, mut spans) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
+    let mut i = 0;
+    while i < rows.len() {
+        let mut end = i + 1;
+        if fold && link(&rows[i]) {
+            while end < rows.len() && rows[end].depth == rows[i].depth && link(&rows[end]) {
+                end += 1;
+            }
+        }
+        let root = rows[..i].iter().rev().find(|r| r.depth < rows[i].depth).and_then(|r| r.text.strip_prefix("[e")).and_then(|t| t.split(']').next());
+        if let (true, Some(root)) = (end - i >= FOLD, root) {
+            let first: Vec<&str> = rows[i..i + 3].iter().map(|r| r.text.split_once(" \"").map_or("\"\"", |(_, n)| n)).collect();
+            lines.push(format!("{}links x{} (first 3: {}) -> snapshot root=e{root}", indent(rows[i].depth), end - i, first.iter().map(|n| format!("\"{n}")).collect::<Vec<_>>().join(", ")));
+        } else {
+            // A run with no row above it that has a ref has no `root` to open it: it stays in the outline.
+            end = i + 1;
+            lines.push(rows[i].render(mark));
+        }
+        spans.push(i..end);
+        i = end;
+    }
+    (lines, spans)
 }
 
 /// Only the changed rows, each after the rows that hold it (the nearest row of each lower depth before it): the index of each row and its line.
@@ -756,6 +977,41 @@ fn collapse(rows: &[Row], idx: Vec<usize>, lines: Vec<String>, new: impl Fn(&Row
 /// The most refs that a diff lists as removed. The others stay in the baseline, so the next diff lists them.
 const REMOVED: usize = 20;
 
+/// Put the full outline of each frame that `frames` names under its iframe line, one level deeper. The lines of a frame have its own
+/// refs and no `*` marks: `snapshot frame=` gives the marks of a frame.
+fn open_frames(p: &mut Page, refs: &mut Refs, rows: &[Row], marks: bool, body: String, mode: Mode, max: usize, frames: &Frames) -> String {
+    let mut under: HashMap<String, String> = HashMap::new();
+    for r in rows.iter().filter(|r| row_role(r) == Some("iframe")) {
+        let Some((id, state, path)) = r.node.and_then(|n| p.frame_of(n)).filter(|(_, _, path)| frames.wants(path)) else { continue };
+        let pad = indent(r.depth + 1);
+        let got = if state == "loaded" {
+            within(p, refs, id, |cp, crefs| snapshot_inner(cp, crefs, mode, None, 0, max, false, false, None, frames, false).map(|(t, _)| t))
+                .and_then(|t| t)
+                // The first three lines name the document: the iframe line has its address.
+                .map(|t| t.splitn(4, '\n').nth(3).unwrap_or("").to_string())
+        } else {
+            Err(format!("{state}: take a snapshot later"))
+        };
+        let text = match got {
+            Ok(t) => t.lines().map(|l| format!("{pad}{l}")).collect::<Vec<_>>().join("\n"),
+            Err(why) => format!("{pad}(frame {path} not opened: {why})"),
+        };
+        under.insert(r.render(marks), text);
+    }
+    let mut out = String::with_capacity(body.len());
+    for (i, line) in body.lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        if let Some(t) = under.get(line) {
+            out.push('\n');
+            out.push_str(t);
+        }
+    }
+    out
+}
+
 /// The outline of the page, or of the element `root`, in at most `max` characters. With `diff`, and a snapshot of this document before,
 /// only the lines that changed since then (marked `*`), the lines that hold them, and the refs that left the outline (`removed:`).
 ///
@@ -763,7 +1019,13 @@ const REMOVED: usize = 20;
 /// (or none), so it shows as changed next time. A snapshot with `root` leaves the baseline alone. A diff with no baseline (a new document,
 /// another mode) gives the full outline and says `reset:` and why.
 pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool) -> Result<String, String> {
-    snapshot_inner(p, refs, mode, root, offset, max, diff_only, false).map(|(text, _)| text)
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only, false, None, &Frames::default(), false).map(|(text, _)| text)
+}
+
+/// A diff against the revision `since` (`d<doc>`, `rev`) that an earlier reply printed. Only the last revision of the current document
+/// is a baseline: any other `since` gives the full outline and a `reset:` line that says why.
+pub fn snapshot_since(p: &mut Page, refs: &mut Refs, mode: Mode, since: (u32, u32), max: usize) -> Result<String, String> {
+    snapshot_inner(p, refs, mode, None, 0, max, true, false, Some(since), &Frames::default(), false).map(|(text, _)| text)
 }
 
 /// Bounded evidence from the snapshot. Page strings and field values stay in the text receipt.
@@ -780,13 +1042,29 @@ pub struct Changes {
 }
 
 pub fn snapshot_with_changes(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool) -> Result<(String, Option<Changes>), String> {
-    snapshot_inner(p, refs, mode, root, offset, max, diff_only, root.is_none())
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only, root.is_none(), None, &Frames::default(), false)
 }
 
-fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, summarize: bool) -> Result<(String, Option<Changes>), String> {
+/// `snapshot_with_changes` (`summarize`: give the changes) that opens the frames of `frames` under their iframe lines. With `card`, a new
+/// document (the first snapshot of it, or a diff that resets because the document changed) gives a short card, not the outline. The refs
+/// of the card are valid, and the card is the baseline of the next diff.
+pub fn snapshot_frames(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, summarize: bool, since: Option<(u32, u32)>, frames: &Frames, card: bool) -> Result<(String, Option<Changes>), String> {
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only || since.is_some(), summarize && root.is_none(), since, frames, card)
+}
+
+fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, summarize: bool, since: Option<(u32, u32)>, frames: &Frames, card: bool) -> Result<(String, Option<Changes>), String> {
     settle(p);
     let doc = p.generation();
     refs.sync(doc);
+    // A `since` that is not the last revision of this document is no baseline: drop the baseline, so the outline is full.
+    let stale = since.and_then(|(d, r)| match () {
+        _ if d != refs.doc => Some(format!("since d{d}:{r} is from another document (this is d{})", refs.doc)),
+        _ if r != refs.rev || refs.last.is_none() => Some(format!("since d{d}:{r} is not the last revision (this is d{d} rev {})", refs.rev)),
+        _ => None,
+    });
+    if stale.is_some() {
+        refs.last = None;
+    }
     let start = root.map(|r| refs.get(r, doc)).transpose()?;
     let clicks = p.browser().map(|b| b.listened(CLICKS)).unwrap_or_default();
     let mut items = Vec::new();
@@ -807,6 +1085,7 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
     let mut prev = if full { refs.last.take() } else { None };
     let reset = if full && (diff_only || summarize) {
         match &prev {
+            None if stale.is_some() => Some("since_stale"),
             None => Some(if refs.replaced.is_some() && refs.rev == 1 { "document_changed" } else { "no_baseline" }),
             Some(s) if s.mode != mode => Some("mode_changed"),
             _ => None,
@@ -846,7 +1125,10 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
         let summed: HashSet<&str> = groups.iter().filter(|g| g.len() > 1).flatten().filter_map(|&i| rows[i].text.split_once(" \"").map(|(_, n)| n.split('"').next().unwrap_or(""))).collect();
         new_text.retain(|t| !summed.contains(t.as_str()));
         if changed == 0 && new_text.is_empty() && removed.is_empty() {
-            format!("no change ({} lines)\n{}", rows.len(), refs.doc_line())
+            match since {
+                Some(_) => format!("no change (d{} rev {})", refs.doc, refs.rev),
+                None => format!("no change ({} lines)\n{}", rows.len(), refs.doc_line()),
+            }
         } else {
             let mut out = String::new();
             if changed > 0 {
@@ -877,29 +1159,41 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
         }
     } else {
         listed = 0;
-        let lines: Vec<String> = rows.iter().map(|r| r.render(refs_had_prev)).collect();
-        let body = if lines.is_empty() {
-            "(no elements: the page is empty, or it has not rendered yet)".into()
-        } else {
-            let (body, shown) = budget(lines, max, Some(offset));
-            // The rows that `offset` skipped or the cut hid were not delivered. Only a complete outline accounts for removals; a partial one retains them.
-            delivered = shown;
-            body
-        };
-        if offset == 0 && delivered.iter().all(|shown| *shown) {
-            listed = removed.len();
-        }
+        let (lines, spans) = outline(&rows, refs_had_prev, mode == Mode::Interactive && root.is_none());
         let why = if diff_only {
             match reset {
                 Some("document_changed") => format!("reset: new document d{} replaces d{}; this is the full outline\n", refs.doc, refs.replaced.unwrap()),
                 Some("no_baseline") => "reset: no earlier snapshot of this document; this is the full outline\n".into(),
                 Some("mode_changed") => "reset: mode changed since the last snapshot; this is the full outline\n".into(),
+                Some("since_stale") => format!("reset: {}; this is the full outline\n", stale.as_deref().unwrap_or_default()),
                 _ => String::new(),
             }
         } else {
             String::new()
         };
-        header(p, refs) + &why + &body
+        // The header and the reset line count against `max`: the whole reply stays within it.
+        let card_now = card && mode == Mode::Interactive && root.is_none() && offset == 0
+            && (reset == Some("document_changed") || (!diff_only && refs.rev == 1 && refs.replaced.is_none()));
+        let head = if card_now { header(p, refs) } else { header(p, refs) + &why };
+        let body = if card_now {
+            // The card is the baseline: the agent acts on its refs, and the next diff shows what changed since.
+            nav_card(&rows, p.loading())
+        } else if lines.is_empty() {
+            "(no elements: the page is empty, or it has not rendered yet)".into()
+        } else {
+            let (body, shown) = budget(lines, max.saturating_sub(head.len()), Some(offset));
+            // The rows that `offset` skipped or the cut hid were not delivered. Only a complete outline accounts for removals; a partial one retains them.
+            // A folded line delivers the rows that it stands for.
+            delivered = vec![false; rows.len()];
+            for (span, _) in spans.into_iter().zip(shown).filter(|(_, ok)| *ok) {
+                delivered[span].fill(true);
+            }
+            if frames.any() { open_frames(p, refs, &rows, refs_had_prev, body, mode, max, frames) } else { body }
+        };
+        if offset == 0 && delivered.iter().all(|shown| *shown) {
+            listed = removed.len();
+        }
+        head + &body
     };
     let changes = summarize.then(|| {
         const MAX_REFS: usize = 20;

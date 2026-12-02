@@ -120,7 +120,7 @@ fn the_tools_and_arguments_of_the_guide_exist() {
 fn open_find_act_read_and_an_overlay_is_closed_before_the_page_is_used() {
     let (mut s, _) = Server::start();
     let url = fixture();
-    let snap = s.text("open", json!({"url": url, "snapshot": true}));
+    let snap = s.text("open", json!({"url": url, "snapshot": true, "on_nav": "outline"}));
     assert!(snap.contains("Accept notice"), "{snap}");
     let found = s.text("find", json!({"role": "button", "name": "Accept notice"}));
     let accept = ref_of(&found, "Accept notice");
@@ -140,7 +140,7 @@ fn a_form_is_filled_and_the_result_is_verified_with_step_expect() {
     s.text("act", json!({"op": "select", "loc": "label=\"Colour\"", "text": "Blue"}));
     s.text("act", json!({"op": "check", "loc": "label=\"Terms\""}));
     s.text("act", json!({"op": "press", "loc": "label=\"Nickname\"", "key": "Enter"}));
-    let (rep, error) = s.tool("step", json!({"steps": "expect label=\"Nickname\" value~\"Ada\"\nexpect label=\"Terms\" checked\nexpect text=\"Saved Ada\" visible"}));
+    let (rep, error) = s.tool("step", json!({"steps": "expect label=\"Nickname\" value~\"Ada\"\nexpect label=\"Terms\" checked\nexpect text=\"Saved Ada\" visible", "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
 }
 
@@ -151,10 +151,10 @@ fn a_delayed_result_is_awaited_with_expect() {
     s.text("open", json!({"url": fixture()}));
     s.text("act", json!({"op": "click", "loc": "role=button name=\"Accept notice\""}));
     s.text("act", json!({"op": "click", "loc": "role=button name=\"Load report\""}));
-    let (rep, error) = s.tool("step", json!({"steps": "expect text=\"Report ready: 3 rows\" visible"}));
+    let (rep, error) = s.tool("step", json!({"steps": "expect text=\"Report ready: 3 rows\" visible", "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
     // A failed expect is an error, and the session stays open for the next step.
-    let (rep, error) = s.tool("step", json!({"steps": "timeout 500\nexpect text=\"Report ready: 9 rows\" visible"}));
+    let (rep, error) = s.tool("step", json!({"steps": "timeout 500\nexpect text=\"Report ready: 9 rows\" visible", "report": true}));
     assert!(error || rep["ok"] == false, "{rep}");
     let page = s.text("read", json!({}));
     assert!(page.contains("Report ready: 3 rows"), "{page}");

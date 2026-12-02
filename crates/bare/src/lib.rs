@@ -46,6 +46,7 @@ mod browser_uievent;
 mod browser_mouse_legacy;
 pub mod agent;
 pub mod page;
+mod page_frame;
 pub mod shell;
 pub mod shell_keys;
 mod shell_page;
@@ -292,6 +293,8 @@ mod browser_caches_tests;
 mod browser_sw_tests;
 #[cfg(test)]
 mod browser_loader_queue_tests;
+#[cfg(test)]
+mod browser_loader_settle_gc_tests;
 #[cfg(test)]
 mod browser_loader_data_tests;
 #[cfg(test)]

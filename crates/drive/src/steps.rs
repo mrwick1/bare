@@ -419,6 +419,14 @@ fn text_of(op: bool, v: String) -> Text {
 
 /// A locator at the start of `w`, and how many words it used.
 fn locator(w: &[Word], vars: &HashMap<String, String>) -> Result<(Locator, usize), String> {
+    // `frame=f1` first: the locator after it is looked for in that frame.
+    if let Some(Word::Pair(k, false, v)) = w.first()
+        && k == "frame"
+    {
+        let path = crate::snap::parse_path(&expand(v, vars)?)?;
+        let (loc, used) = locator(&w[1..], vars)?;
+        return Ok((Locator::Frame(path, Box::new(loc)), used + 1));
+    }
     let (loc, used) = locator_only(w, vars)?;
     match w.get(used) {
         Some(Word::Pair(k, false, v)) if k == "nth" => {
