@@ -1840,7 +1840,6 @@ fn base64(b: &[u8]) -> String {
     s
 }
 
-/// Add the way the session was made to a report, as `with_out` adds `out`.
 /// The URL as one step argument. A URL with a space (a `data:` page), a quote or a line break is quoted, so the step parser does not split it.
 fn step_url(url: &str) -> String {
     if !url.contains(|c: char| c.is_whitespace() || c == '"') {
@@ -1857,6 +1856,7 @@ fn step_url(url: &str) -> String {
     q + "\""
 }
 
+/// Add the way the session was made to a report, as `with_out` adds `out`.
 fn with_session(mut json: String, how: &str) -> String {
     json.insert_str(json.len() - 1, &format!(",\"session\":\"{how}\""));
     json
