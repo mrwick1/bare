@@ -83,7 +83,7 @@ pub fn write(
             .map_or("unknown", |s| match s.text.split_whitespace().next() {
                 Some(
                     v @ ("open" | "goto" | "reload" | "back" | "forward" | "click" | "type"
-                    | "fill" | "press" | "scroll" | "hover" | "dblclick" | "check" | "uncheck"
+                    | "fill" | "press" | "scroll" | "hover" | "dblclick" | "drag" | "check" | "uncheck"
                     | "select" | "upload" | "expect" | "wait" | "shot" | "timeout" | "cookie"
                     | "save-state"),
                 ) => v,
