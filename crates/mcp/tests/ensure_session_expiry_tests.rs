@@ -97,7 +97,7 @@ fn invalid_expiry_is_rejected_before_replacing_the_live_page() {
         args["expired"] = invalid;
         let r = s.call("ensure_session", args.clone());
         assert_eq!(r["structuredContent"]["failure"]["code"], "invalid_arguments", "{r}");
-        let r = s.call("snapshot", json!({"mode": "all"}));
+        let r = s.call("snapshot", json!({"mode": "all", "full": true}));
         assert!(r["content"][0]["text"].as_str().unwrap().contains("Try again later"), "{r}");
     }
 }

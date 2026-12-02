@@ -58,6 +58,8 @@ struct Live {
     base: std::collections::HashSet<(String, String, String)>,
     /// What the receipt of `close` says about the profile: its name, or that the session is in memory.
     profile: String,
+    /// The last full `snapshot` reply: the arguments, the document and a hash of the text without the rev line.
+    last_snap: Option<(String, String, u64)>,
 }
 
 /// What is known independently of the text receipt, including errors after dispatch.
@@ -785,7 +787,7 @@ impl Server {
             session.use_profile(p);
         }
         let profile = if note.starts_with("profile ") && !note.contains(" not used") { note.clone() } else { "in memory".into() };
-        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base, profile });
+        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base, profile, last_snap: None });
         let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {}", step_url(url)))?;
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
@@ -997,6 +999,23 @@ impl Server {
 
     fn snapshot(&mut self, args: &Value) -> Result<String, String> {
         let (out, _) = self.snapshot_diff(args, false, false, false)?;
+        // Same arguments, same document and the same text as the last full reply (the rev line apart): the agent has it already.
+        let repeat = args.get("since").is_none() && args.get("diff").is_none();
+        let key = ["mode", "root", "offset", "frame", "frames", "max_chars"].map(|k| args.get(k).map_or(String::new(), Value::to_string)).join("|");
+        let doc = out.lines().find_map(|l| l.strip_prefix("doc: ").and_then(|d| d.split(' ').next())).map(str::to_string);
+        let body = out.lines().filter(|l| !l.starts_with("doc: d")).collect::<Vec<_>>().join("\n");
+        let hash = { use std::hash::{Hash, Hasher}; let mut h = std::hash::DefaultHasher::new(); body.hash(&mut h); h.finish() };
+        let live = self.live_mut(args)?;
+        if repeat && let Some(doc) = doc {
+            let same = live.last_snap.as_ref().is_some_and(|(k, d, h)| *k == key && *d == doc && *h == hash);
+            live.last_snap = Some((key, doc.clone(), hash));
+            if same && args.get("full").and_then(Value::as_bool) != Some(true) {
+                let rev = out.lines().find_map(|l| l.strip_prefix("doc: ").and_then(|d| d.split(" rev ").nth(1))).unwrap_or("?");
+                return self.with_late(args, format!("no change ({doc} rev {rev}); pass full: true for the outline"));
+            }
+        } else {
+            live.last_snap = None;
+        }
         self.with_late(args, out)
     }
 
@@ -1806,7 +1825,7 @@ impl Server {
         self.wake_on_done(&mut session);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())));
         session.set_downloads(dl.clone());
-        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() });
+        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into(), last_snap: None });
         let args = json!({"session": name, "compact": true});
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
@@ -2233,7 +2252,7 @@ fn tools() -> Value {
                 "filter": {"type": "string", "description": "Only tests whose name holds this."},
                 "perf": {"type": "boolean", "description": "Count instructions (needs perf)."},
                 "test_timeout_ms": {"type": "integer", "description": "Per test. Default 60000."},
-                "retries": {"type": "integer", "description": "Run a failed test again. Default 1; 0: never. A pass on a retry is flaky."},
+                "retries": {"type": "integer", "description": "Reruns of a failed test, default 1. A pass on a rerun is flaky."},
             }), &["dir"]),
         },
         {
@@ -2271,7 +2290,7 @@ fn tools() -> Value {
         {
             "name": "snapshot",
             "description": "Read the live page as text: the accessibility outline, one element per line, indented by nesting: [e7] role \"name\" = \"value\" (states). Act with the ref (act ref=e7). * marks an element new or changed since the last snapshot. 8+ links in a row fold into one line (links x576 ...): snapshot root=e910 lists them. Refs stay valid until the page navigates. The reply names doc and revision (d3 rev 5); since=d3:5 returns only changes. An iframe is one line [e2] iframe \"Pay\" (frame=f1); pass frame=f1 to snapshot, find, read, links or act; frames=f1|all opens it inline. Prefer it to a screenshot.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "frames": {"type": "string", "description": "all, or f1,f2: open these iframes inline."}, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default) or all (also text)."}, "root": {"type": "string", "description": "A ref: only that element."}, "offset": {"type": "integer", "description": "Skip this many lines."}, "max_chars": {"type": "integer", "description": "Default 12000. The cut line names the call for the rest."}, "since": {"type": "string", "description": "d1:7 from the last doc: line. Not with root or offset."}}},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "frames": {"type": "string", "description": "all, or f1,f2: open these iframes inline."}, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default) or all (also text)."}, "root": {"type": "string", "description": "A ref: only that element."}, "offset": {"type": "integer", "description": "Skip this many lines."}, "max_chars": {"type": "integer", "description": "Default 12000. The cut line names the call for the rest."}, "since": {"type": "string", "description": "d1:7 from the last doc: line. Not with root or offset."}, "full": {"type": "boolean", "description": "Outline even if unchanged."}}},
         },
         {
             "name": "act",
@@ -2436,7 +2455,7 @@ mod dispatch_tests {
         let opt = Options { size: (1280, 800), timeout: Duration::from_secs(1), out: None, window: false, progress: false };
         let session = Session::new(&opt);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-cancel-unit-{}", std::process::id())));
-        let live = Live { ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() };
+        let live = Live { last_snap: None, ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() };
         let mut server = Server { shared: test_shared(), live: HashMap::from([("main".into(), live)]), queue: Weak::new() };
         set_cancel(Some(Arc::new(AtomicBool::new(true))));
         let result = server.run_live_typed(&json!({}), "cookie set should_not_run yes");
