@@ -46,9 +46,19 @@ Table precision, on 1,200 cases with ambiguous ones (one run each, spread about 
 The 21 wrong clean cases: about 6 generator faults (icon ligature text such as "moreexpand", "navigate beforewhy"), 5 icons with no name,
 6 synonyms ("support us" for "Donate", "main page" for "Home", "open navigation" for "Open menu"), and 4 cut phrases the label rule missed.
 
+## Held-out sites (scored once, model frozen at #1267)
+
+Fit on all development sites, scored once on the 86 held-out sites. Labels: clean 559, ambiguous 66, hidden 138.
+
+| ranker | top-1 on 559 clean cases | wrong |
+|---|---:|---:|
+| current ranked find | 82.3% | 99 |
+| learned, with table (f32) | 98.6% | 8 |
+
+On all 625 held-out cases where the target is a candidate (clean and ambiguous): 93.9%.
+
 ## Not tested
 
-- Held-out sites. The features were chosen on development cross-validation; a held-out run is the next check.
 - Windows, latency and memory: no Rust code yet.
 - Queries written by agents. The queries come from rules.
 - Pages after JavaScript: the frozen pages have no script.
