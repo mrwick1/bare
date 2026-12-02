@@ -1,6 +1,10 @@
 # Design: iframe content in `snapshot` (issue #963)
 
-Status: design only. No code is built. The owner reviews this document before any code.
+Status (2026-12-02): the trigger of section 7 is met, and option C is being built (engine part E first, then `frames=`). Sections 1 to 7 are the design of 2026-11-23 and are not rewritten; the code and the decision are in `decisions.md` ("An agent reads and acts on the content of an iframe", 2026-12-02) and in `progress/2026-12-02-iframe-frames.md`.
+
+The trigger. On 2026-12-02 a probe found a same-origin frame with a label and a button that an agent could not reach: the iframe was one line, its elements had no refs, and `iframe.contentDocument` is `null` for a child page. The beta ticket OFS-67 (a Cloudflare Turnstile widget on a login page) needs the same read and act path. Both are the case of section 7: a journey that fails because a needed element is in a frame.
+
+Design status at the first write: design only. No code was built. The owner reviews this document before any code.
 
 Base: main `f29a583d`. Date: 2026-11-23.
 
@@ -13,7 +17,7 @@ Answer: no journey that we can check needs it. The one known case is the Gmail a
 Two facts change the issue text:
 
 1. The issue says that iframe content is not loaded. That is no longer true. Since 2026-11-18 an iframe with an http(s) `src` loads and runs as its own child page (`docs/decisions.md`, "A child page for each iframe with an http(s) src"). Same-origin and cross-origin frames are both child pages. What is missing is only the read and act path: `snapshot`, `find`, `read` and `act` see one `Browser`, and they never look into a child.
-2. The tool text in `crates/mcp/src/main.rs:1670` ("its content is not loaded") and `docs/decisions.md:1253` are out of date. A fix of that text is a docs change that needs no design.
+2. The tool text in `crates/mcp/src/main.rs:1670` ("its content is not loaded") and `docs/decisions.md:1253` were out of date. A fix of that text is a docs change that needs no design. Since 2026-12-02 the tool text says what option C does: an iframe line names its frame (`frame=f1`), `snapshot frame=f1` reads it, and `snapshot frames=f1` opens it under its line. The old line of `decisions.md` now points to the new entry.
 
 Recommendation: **defer #963.** Do not build iframe content in the outline until a journey fails on an element in a frame. Keep the design below ready (option C). Section 7 lists the trigger and the tests.
 

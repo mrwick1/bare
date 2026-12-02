@@ -60,6 +60,9 @@ pub enum Locator {
     Ref(u32),
     /// The rendered match number N (from 0, in tree order) of a locator: `css="a.title" nth=0`.
     Nth(Box<Locator>, usize),
+    /// A locator in a frame (`frame=f1 label="Email"`): the frame path (`snap::parse_path`), then the locator in that frame's page. The run
+    /// takes the frame off before it looks (`run::attempt`); `find` on one page never sees it.
+    Frame(Vec<u32>, Box<Locator>),
 }
 
 impl std::fmt::Display for Locator {
@@ -73,6 +76,7 @@ impl std::fmt::Display for Locator {
             Locator::Placeholder(t) => write!(f, "placeholder{t}"),
             Locator::Ref(r) => write!(f, "ref=e{r}"),
             Locator::Nth(l, n) => write!(f, "{l} nth={n}"),
+            Locator::Frame(path, l) => write!(f, "frame={} {l}", path.iter().map(|n| format!("f{}", n + 1)).collect::<Vec<_>>().join(">")),
         }
     }
 }
@@ -101,6 +105,9 @@ pub(crate) fn find_in(page: &mut Page, loc: &Locator, css_scope: Option<&str>, r
     }
     if let Locator::Ref(r) = loc {
         return Err(format!("ref=e{r} needs a live session with a snapshot"));
+    }
+    if let Locator::Frame(..) = loc {
+        return Err(format!("{loc}: a frame needs a live session"));
     }
     let css = if let Locator::Css(sel) = loc { Some(sel.as_str()) } else { None };
     if let Some(sel) = css.filter(|_| css_scope.is_none() && root.is_none()) {
@@ -319,7 +326,7 @@ impl<'a> Cx<'a> {
             Locator::Label(t) => self.label(n).is_some_and(|l| t.matches(&l)),
             Locator::Placeholder(t) => matches!(self.tag(n), "input" | "textarea") && self.attr(n, "placeholder").is_some_and(|p| t.matches(p)),
             Locator::Text(t) => !self.in_head(n) && t.matches(&self.text(n)),
-            Locator::Ref(_) => false,
+            Locator::Ref(_) | Locator::Frame(..) => false,
         }
     }
 

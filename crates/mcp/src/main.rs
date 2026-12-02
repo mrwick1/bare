@@ -7,7 +7,7 @@
 //! - `run_suite`: run a directory of step files with one shared login in K worker processes (`bare-drive --suite`) and give a short summary.
 //! - `ensure_session`, `save_state`: a logged-in live page from a saved session (in memory by default), or a new login when it is no longer valid.
 //! - `open`, `step`, `close`: a live session. `open profile=NAME` keeps its cookies and `localStorage` on disk (`bare::profile`); the
-//!   default is the profile `default`, or memory when another process holds it. `open` loads a page, each `step` call runs more step lines on the same page, and `close`
+//!   default is the profile `default`, or memory when another process holds it. `open profile_mode=memory` is a clean session with no profile. `open` loads a page, each `step` call runs more step lines on the same page, and `close`
 //!   ends it. Each call gives the report of its own steps only, so the server keeps no old records.
 //!
 //! Headless by default. With `window: true` the page shows in a Wayland window on the display that `WAYLAND_DISPLAY` names.
@@ -53,6 +53,10 @@ struct Live {
     told: std::collections::HashSet<usize>,
     /// The highest notification id that an `act` receipt already named.
     told_note: u64,
+    /// The cookies (name, domain, path) that the session started with: those of the profile and of the saved state.
+    base: std::collections::HashSet<(String, String, String)>,
+    /// What the receipt of `close` says about the profile: its name, or that the session is in memory.
+    profile: String,
 }
 
 /// What is known independently of the text receipt, including errors after dispatch.
@@ -727,7 +731,13 @@ impl Server {
         let _ = self.close(args);
         let (opt, red, vars) = self.options(args)?;
         // The old session of this name ended above, so its profile is free again.
-        let (profile, note) = bare_drive::profile::Profile::choose(args.get("profile").and_then(Value::as_str))?;
+        let named = args.get("profile").and_then(Value::as_str);
+        let (profile, note) = match args.get("profile_mode").and_then(Value::as_str) {
+            None | Some("disk") => bare_drive::profile::Profile::choose(named)?,
+            Some("memory") if named.is_some() => return Err("profile_mode memory takes no profile".into()),
+            Some("memory") => (None, "profile memory (nothing saved)".to_string()),
+            Some(other) => return Err(format!("profile_mode {other:?}: allowed values are disk and memory")),
+        };
         // One client for the server: a script or a style sheet that an earlier `open` loaded is in its reply cache, and its connections stay
         // open. `fresh` gives this open a clean client. Cookies and storage are the document's own either way.
         let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { lock(&self.shared.net).fork() };
@@ -739,13 +749,18 @@ impl Server {
         let dir = args.get("downloads_dir").and_then(Value::as_str).map_or_else(|| std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())), std::path::PathBuf::from);
         let dl = Downloads::new(dir);
         session.set_downloads(dl.clone());
+        let mut base = std::collections::HashSet::new();
+        let mut keep = |c: &bare_net::cookie::Cookie| base.insert((c.name.clone(), c.domain.clone(), c.path.clone()));
         if let Some(st) = state {
+            st.cookies.iter().for_each(|c| _ = keep(c));
             session.preload(st);
         }
         if let Some(p) = profile {
+            p.load().iter().flat_map(|st| &st.cookies).for_each(|c| _ = keep(c));
             session.use_profile(p);
         }
-        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
+        let profile = if note.starts_with("profile ") && !note.contains(" not used") { note.clone() } else { "in memory".into() };
+        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base, profile });
         let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {}", step_url(url)))?;
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
@@ -849,14 +864,26 @@ impl Server {
 
     fn step(&mut self, args: &Value) -> Result<(String, Option<Failure>), Failure> {
         let src = args.get("steps").and_then(Value::as_str).ok_or_else(|| Failure::args("steps (one or more step lines) is required"))?;
-        let (text, _, failure) = self.run_live_typed(args, src)?;
+        // Compact by default: `report: true` gives the JSON report with the tick telemetry, and `compact: false` too.
+        let mut args = args.clone();
+        let full = args.get("report").and_then(Value::as_bool) == Some(true) || args.get("compact").and_then(Value::as_bool) == Some(false);
+        args["compact"] = json!(!full);
+        let (text, _, failure) = self.run_live_typed(&args, src)?;
         Ok((text, failure))
     }
 
     fn close(&mut self, args: &Value) -> Result<String, String> {
         let name = session_name(args);
         let live = self.live.remove(&name).ok_or(format!("no live session {name}: call open first"))?;
-        Ok(with_out(live.session.finish().json(&live.red), &live.opt, true))
+        let rep = live.session.finish();
+        if args.get("report").and_then(Value::as_bool) == Some(true) {
+            return Ok(with_out(rep.json(&live.red), &live.opt, true));
+        }
+        // The folder of the captures goes away when it is empty, as in the full report.
+        with_out(String::from("{}"), &live.opt, true);
+        let new = rep.cookies.iter().filter(|c| !live.base.contains(&(c.name.clone(), c.domain.clone(), c.path.clone()))).count();
+        let failed = rep.failure.as_ref().map_or(String::new(), |(_, f, _)| format!("; FAILED {}", f.kind));
+        Ok(format!("closed {name} ({new} cookies set this session, {}{failed})", live.profile.chars().take(60).collect::<String>()))
     }
 
     /// Run step lines on the live session until one fails, and give the report of these lines.
@@ -1016,20 +1043,17 @@ impl Server {
         let root = ref_arg(args, "root")?;
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let max = Self::max(args, 12_000);
+        let (frame, frames) = (frame_arg(args), args.get("frames").and_then(Value::as_str).map(snap::Frames::parse).transpose()?.unwrap_or_default());
         let since = since_arg(args)?;
         if since.is_some() && (root.is_some() || offset != 0) {
             return Err("since cannot be combined with root or offset: it diffs the whole outline".into());
         }
+        // After an act on a ref that a frame holds, the diff is the one of that frame.
+        let acted = ref_arg(args, "ref").ok().flatten();
         let live = self.live_mut(args)?;
         let (out, changes) = live.session.with_refs(move |p, refs| {
-            if let Some(since) = since {
-                snap::snapshot_since(p, refs, mode, since, max).map(|out| (out, None))
-            } else if summarize {
-                snap::snapshot_with_changes(p, refs, mode, root, offset, max, diff)
-            } else {
-                snap::snapshot(p, refs, mode, root, offset, max, diff).map(|out| (out, None))
-            }
-        })??;
+            snap::scoped(p, refs, frame.as_deref(), root.or(acted), &mut |p, refs| snap::snapshot_frames(p, refs, mode, root, offset, max, diff, summarize, since, &frames))
+        })???;
         Ok((live.red.clean(&out), changes))
     }
 
@@ -1071,7 +1095,11 @@ impl Server {
         let rank = query.map(|q| ranking::weights().map(|w| (q.to_owned(), w))).transpose()?;
         let live = self.live_mut(args)?;
         live.ranked.clear();
-        let (out, ranked, info) = live.session.with_refs(move |p, refs| snap::find(p, refs, &loc, css_scope.as_deref(), scope.as_ref(), max, rank.as_ref().map(|(q, w)| (q.as_str(), *w))))??;
+        let frame = frame_arg(args);
+        let at = match &scope { Some(snap::FindScope::Ref(r)) => Some(*r), _ => None };
+        let (out, ranked, info) = live.session.with_refs(move |p, refs| {
+            snap::scoped(p, refs, frame.as_deref(), at, &mut |p, refs| snap::find(p, refs, &loc, css_scope.as_deref(), scope.as_ref(), max, rank.as_ref().map(|(q, w)| (q.as_str(), *w))))
+        })???;
         live.ranked.extend(ranked);
         let out = live.red.clean(&out);
         Ok((self.with_late(args, out)?, info.map(|i| ranking::status(&i))))
@@ -1082,7 +1110,8 @@ impl Server {
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let max = Self::max(args, 8_000);
         let live = self.live_mut(args)?;
-        let out = live.session.with_refs(move |p, refs| snap::read(p, refs, root, offset, max))??;
+        let frame = frame_arg(args);
+        let out = live.session.with_refs(move |p, refs| snap::scoped(p, refs, frame.as_deref(), root, &mut |p, refs| snap::read(p, refs, root, offset, max)))???;
         let out = live.red.clean(&out);
         self.with_late(args, out)
     }
@@ -1093,7 +1122,8 @@ impl Server {
         let root = ref_arg(args, "root")?;
         let external = args.get("external").and_then(Value::as_bool).unwrap_or(false);
         let live = self.live_mut(args)?;
-        let out = live.session.with_refs(move |p, refs| snap::links(p, refs, max, text.as_deref(), root, external))??;
+        let frame = frame_arg(args);
+        let out = live.session.with_refs(move |p, refs| snap::scoped(p, refs, frame.as_deref(), root, &mut |p, refs| snap::links(p, refs, max, text.as_deref(), root, external)))???;
         let out = live.red.clean(&out);
         self.with_late(args, out)
     }
@@ -1420,7 +1450,10 @@ impl Server {
         let op = args.get("op").and_then(Value::as_str).unwrap_or("click");
         let target = match (args.get("ref").and_then(Value::as_str), args.get("loc").and_then(Value::as_str)) {
             (Some(r), _) => format!("ref={}", r.trim()),
-            (None, Some(l)) => l.to_string(),
+            (None, Some(l)) => match frame_arg(args) {
+                Some(f) => format!("frame={f} {l}"),
+                None => l.to_string(),
+            },
             (None, None) => String::new(),
         };
         let text = args.get("text").and_then(Value::as_str).unwrap_or("");
@@ -1665,7 +1698,7 @@ impl Server {
         self.wake_on_done(&mut session);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())));
         session.set_downloads(dl.clone());
-        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
+        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() });
         let args = json!({"session": name, "compact": true});
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
@@ -1860,6 +1893,11 @@ fn session_name(args: &Value) -> String {
 }
 
 /// A ref argument: `e7` (or `7`).
+/// The `frame` argument of a call: a frame path as the iframe line of a snapshot names it.
+fn frame_arg(args: &Value) -> Option<String> {
+    args.get("frame").and_then(Value::as_str).map(str::to_string)
+}
+
 /// `since` as (document, revision): the `d1:7` that a reply printed in its `doc: d1 rev 7` line.
 fn since_arg(args: &Value) -> Result<Option<(u32, u32)>, String> {
     let Some(v) = args.get("since").and_then(Value::as_str) else { return Ok(None) };
@@ -2046,7 +2084,7 @@ fn tools() -> Value {
         expect url=\"x\"|url~\"x\", expect title=\"x\"|title~\"x\", expect js \"expression\", expect cookie NAME [absent|value=\"x\"], \
         cookie set NAME VALUE, shot NAME (a PNG in the out folder), timeout MS, \
         route URL_GLOB fulfill [status=N] [header=Name:Value] [body=TEXT|file=PATH] [type=MIME] [method=M] [times=N] | abort [error=failed|refused|timeout|reset|dns] | delay ms=N (mock requests of the session; the last rule that matches wins), unroute [ID|all]. \
-        LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element, or exactly one of the matches must be rendered; add nth=N to pick rendered match N (from 0). \
+        LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element, or exactly one of the matches must be rendered; add nth=N to pick rendered match N (from 0). Put frame=f1 (or f1>f2) before a locator to look in that iframe's page: a ref from a frame needs no frame. \
         A step waits for its condition until its time limit; there are no fixed sleeps.";
     json!([
         {
@@ -2068,12 +2106,12 @@ fn tools() -> Value {
         {
             "name": "open",
             "description": "Start a live session: load URL in the bare browser. URL is an http(s) URL, about:blank (an empty page: build it with eval or act), a data: URL (a page in the URL: the first # starts the fragment, so write %23 for a # in the page), or a file: URL (only when the user started this server with --file-root DIR or BARE_FILE_ROOT=DIR: then only the files under DIR open, and the page loads its own scripts, style sheets and pictures from there; no argument of this tool turns it on). A new open ends the old session; it keeps the HTTP cache and the connections of the earlier opens unless fresh is true. Device options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission) make the page a phone, a dark page, a French page in Paris, a page at a position and so on, for this session: change them with emulate. A new open starts a new session with only the options of its own call, so pass them again. Returns a short receipt: ok or the failure, the time, a redirect, not ready, script errors and failed requests.",
-            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (file: needs --file-root or BARE_FILE_ROOT on the server)."}, "profile": {"type": "string", "description": "The profile on disk that keeps the cookies and localStorage between processes: a name, or a path. Default: the profile default; when another process holds it, the session is in memory and the receipt says so. With state, the saved session wins for this open; the page then saves to the profile."}, "state": {"type": "string", "description": "Start from the session that save_state or ensure_session saved under this name, in this server."}, "file": {"type": "string", "description": "With state: read the session from this file when it is not in memory. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "report": {"type": "boolean", "description": "Return the full JSON report of the open step (steps, console, network) instead of the receipt. It can be large."}, "fresh": {"type": "boolean", "description": "Use a clean network client for this open: no cached replies and no open connections from earlier opens. The default shares one client between opens, so a script or style sheet that an earlier open loaded (with a fresh Cache-Control) is not fetched again. Cookies and storage are always the page's own."}})), &["url"]),
+            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (file: needs --file-root or BARE_FILE_ROOT on the server)."}, "profile": {"type": "string", "description": "The profile on disk that keeps the cookies and localStorage between processes: a name, or a path. Default: the profile default; when another process holds it, the session is in memory and the receipt says so. For a clean session that reads and saves nothing, use profile_mode memory. With state, the saved session wins for this open; the page then saves to the profile."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "disk (default): use the profile on disk, as profile says. memory: a clean throwaway session. No profile is opened or locked, and no cookie or storage is read or saved. With state, the page starts from that state and nothing is saved back. It takes no profile."}, "state": {"type": "string", "description": "Start from the session that save_state or ensure_session saved under this name, in this server."}, "file": {"type": "string", "description": "With state: read the session from this file when it is not in memory. It holds live credentials."}, "snapshot": {"type": "boolean", "description": "Add the page snapshot after the receipt."}, "report": {"type": "boolean", "description": "Return the full JSON report of the open step (steps, console, network) instead of the receipt. It can be large."}, "fresh": {"type": "boolean", "description": "Use a clean network client for this open: no cached replies and no open connections from earlier opens. The default shares one client between opens, so a script or style sheet that an earlier open loaded (with a fresh Cache-Control) is not fetched again. Cookies and storage are always the page's own."}})), &["url"]),
         },
         {
             "name": "step",
             "description": format!("Run one or more step lines on the live session page, until one fails. Returns the report of these steps only. The session stays open after a failure. {syntax}"),
-            "inputSchema": {"type": "object", "properties": {"steps": {"type": "string"}, "session": S, "compact": {"type": "boolean", "description": "A short receipt instead of the JSON report."}, "timeout_ms": {"type": "integer", "description": "Time limit of each step of this call. Default: the timeout_ms of open. A `timeout` line in the steps changes it only until the end of this call."}}, "required": ["steps"]},
+            "inputSchema": {"type": "object", "properties": {"steps": {"type": "string"}, "session": S, "compact": {"type": "boolean", "description": "Default true: a short receipt. false: the JSON report."}, "report": {"type": "boolean", "description": "The JSON report (steps, console, network, tick telemetry) instead of the short receipt."}, "timeout_ms": {"type": "integer", "description": "Time limit of each step of this call. Default: the timeout_ms of open. A `timeout` line in the steps changes it only until the end of this call."}}, "required": ["steps"]},
         },
         {
             "name": "save_state",
@@ -2094,13 +2132,13 @@ fn tools() -> Value {
         },
         {
             "name": "close",
-            "description": "End the live session, close its window, and return the cookie names and flags (never values).",
-            "inputSchema": {"type": "object", "properties": {"session": S}},
+            "description": "End the live session, close its window, and return a short receipt: closed NAME (N cookies set this session, profile NAME or in memory). report=true returns the full JSON report instead: the steps, console, network and all the cookies of the jar (names and flags, never values), also those of the profile.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "report": {"type": "boolean", "description": "The full JSON report, with the cookie list of the whole jar. It can be large."}}},
         },
         {
             "name": "snapshot",
-            "description": "Dialogs and tabs that the page opened after the last reply (from a timer, say) show first, one line each: dialog: confirm \"...\" -> dismissed (such a dialog is always dismissed), or opened tab: main~2 URL. This holds for snapshot, act, find, read, links and screenshot. Read the live page as text: the accessibility outline, one element per line, indented by nesting: [e7] role \"name\" = \"value\" (states). Act on an element with its ref (act ref=e7, or ref=e7 in step lines). * marks an element new or changed since the last snapshot. A link line shows its href only when it has no name: links lists them all. Refs stay valid until the page navigates, and no other page or session gets the same ref. The reply names the document and revision (doc: d3 rev 5); an act diff lists the refs that left the outline (removed: e4, e9), and says reset: when it is the full outline because it has no baseline. (offscreen) marks a control other than a link outside the window: act click scrolls it into view. A table row of plain cells is one line with no ref of its own: row: 1 | $3.99 | [e5]. An iframe shows as one line: its content is not loaded, so it is not in the snapshot. Use this instead of a screenshot.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default): controls, headings, landmarks, dialogs, alerts. all: also the text between them."}, "root": {"type": "string", "description": "A ref: the outline of that element only."}, "offset": {"type": "integer", "description": "Skip this many outline lines (the cut line gives the next offset)."}, "max_chars": {"type": "integer", "description": "Default 12000. Bounds the whole reply (header included). A longer outline keeps 80% from the top and 20% from the end, and the cut line names the refs that were cut and the calls that give the rest: snapshot root=e9 (the part that holds them) or snapshot offset=N."}, "since": {"type": "string", "description": "d1:7, from the doc: d1 rev 7 line of the last snapshot or act reply. Only what changed since then (no change (d1 rev 8) when nothing did). Another document, or a revision that is not the last, gives the full outline after a reset: line. Not with root or offset."}}},
+            "description": "Dialogs and tabs that the page opened after the last reply (from a timer, say) show first, one line each: dialog: confirm \"...\" -> dismissed (such a dialog is always dismissed), or opened tab: main~2 URL. This holds for snapshot, act, find, read, links and screenshot. Read the live page as text: the accessibility outline, one element per line, indented by nesting: [e7] role \"name\" = \"value\" (states). Act on an element with its ref (act ref=e7, or ref=e7 in step lines). * marks an element new or changed since the last snapshot. A link line shows its href only when it has no name: links lists them all. 8 or more links in a row under one parent fold into one line: links x576 (first 3: \"A\", \"B\", \"C\") -> snapshot root=e910; their refs are valid, and snapshot root=e910 (or mode all) lists them. Refs stay valid until the page navigates, and no other page or session gets the same ref. The reply names the document and revision (doc: d3 rev 5); an act diff lists the refs that left the outline (removed: e4, e9), and says reset: when it is the full outline because it has no baseline. (offscreen) marks a control other than a link outside the window: act click scrolls it into view. A table row of plain cells is one line with no ref of its own: row: 1 | $3.99 | [e5]. An iframe shows as one line that names its page: [e2] iframe \"Pay\" (frame=f1). Its content is another page: snapshot frame=f1 reads it (find, read, links and act take frame= too, and a ref from a frame works in act as it is), and snapshot frames=f1 (or all) opens it under that line. A frame that loads or failed says so on the line. Use this instead of a screenshot.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page, as its snapshot line names it: f1, or f1>f2 for a frame in a frame. The call then works on that page: its own refs, its own outline."}, "frames": {"type": "string", "description": "Open these iframes under their iframe lines: all, or a list such as f1,f2. Their lines have refs and no * marks. Default: none (an iframe is one line)."}, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default): controls, headings, landmarks, dialogs, alerts. all: also the text between them."}, "root": {"type": "string", "description": "A ref: the outline of that element only."}, "offset": {"type": "integer", "description": "Skip this many outline lines (the cut line gives the next offset)."}, "max_chars": {"type": "integer", "description": "Default 12000. Bounds the whole reply (header included). A longer outline keeps 80% from the top and 20% from the end, and the cut line names the refs that were cut and the calls that give the rest: snapshot root=e9 (the part that holds them) or snapshot offset=N."}, "since": {"type": "string", "description": "d1:7, from the doc: d1 rev 7 line of the last snapshot or act reply. Only what changed since then (no change (d1 rev 8) when nothing did). Another document, or a revision that is not the last, gives the full outline after a reset: line. Not with root or offset."}}},
         },
         {
             "name": "act",
@@ -2120,12 +2158,12 @@ fn tools() -> Value {
                 "failure": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "next_action": {"type": "string"}, "input_dispatched": {"type": "string", "enum": ["no", "unknown"]}}, "required": ["code", "message", "next_action", "input_dispatched"]}
             }, "required": ["action_status", "page_status", "verification"]},
             "description": "Act on the live page like a user and get a short receipt (ok, or the failure with a hint, up to 3 script error lines for uncaught errors, new console errors and failed requests, navigation, dialogs and the answer given, tabs the page opened: \"opened tab: main~2 URL\" is a new session that you read with session=main~2 and end with close), then what changed on the page (only the lines marked *, with the lines that hold them; the whole outline after a navigation or with diff false). Ops: click (with touch emulation it is one tap: pointerdown, touchstart, pointerup, touchend, then mousedown, mouseup and click, and a listener that cancels touchstart or touchend stops the mouse events), fill (clears the field, then inserts text as one edit with no key events, like Playwright fill: one render on a heavy React form; use it for plain fields; last_key true types the last character as a key, for autocomplete), type (clears the field, then types text one key at a time; \\n is Enter; for fields that need keys: autocomplete, masks; each key runs the page handlers, so on a heavy form a long text costs one render per character: use fill for long text), press (key: Enter, Escape, Tab, Control+a; with ref it acts on that element, and Enter in a form field submits the form), scroll (dy pixels, over ref or the page), goto (url), reload, back, forward (the history), wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = the option label or value; options = several for a multiple select; fires input and change), check and uncheck (a checkbox, a radio, or an ARIA role=switch, checkbox or radio with aria-checked; clicks only when the state differs), hover (pointer over the element: :hover and mouseenter; with touch emulation it sends no event), dblclick (two taps with touch emulation), drag (ref or loc is the source, to_ref or to_loc the target: the pointer presses the source, moves to the target in steps and releases; pointerdown, pointermove and pointerup reach the page, as a slider or a sortable list needs; when the source is draggable=\"true\", a link or an image, the page gets the HTML drag events: dragstart, drag, dragenter, dragover, drop and dragend, with a working DataTransfer, and no pointerup, mouseup or click, as in Chrome; a drop needs a dragover listener that calls preventDefault), upload (files = local paths for an <input type=file>, at most 100 MiB each; a hidden input needs loc css=\"input[type=file]\"). The action waits for the element up to the timeout_ms that open set (act takes no timeout_ms).",
-            "inputSchema": {"type": "object", "properties": {"session": S, "corrects": {"type": "string", "description": "An incorrect candidate ref from the latest ranked find. Requires a distinct target ref and a passing expect check to record feedback."}, "expect": {"type": "string", "description": "Optional postconditions: one or more expect step lines (no JavaScript). Validated before the action. A failed check keeps action_status completed: inspect before retrying."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "For select: several options of a multiple select."}, "files": {"type": "array", "items": {"type": "string"}, "description": "For upload: local file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "How to answer alert, confirm and prompt dialogs that the action opens. Default accept. The receipt lists each one."}, "prompt_text": {"type": "string", "description": "The answer of an accepted prompt. Default: the default value of the prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "For drag: the ref of the element to drop on."}, "to_loc": {"type": "string", "description": "For drag: a step locator instead of to_ref."}, "loc": {"type": "string", "description": "A step locator instead of ref: role=button name=\"Save\", label=\"Email\", text=\"x\", css=\"...\". Add nth=N to pick rendered match N (from 0) when several match."}, "text": {"type": "string", "description": "For type and fill. A date or time field takes its value format: 2026-11-18, 2026-11, 2026-W47, 10:30 or 2026-11-18T10:30."}, "last_key": {"type": "boolean", "description": "For fill: type the last character as a key (autocomplete sees a key). Default false."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true: add the changes of the page after the action."}, "diff": {"type": "boolean", "description": "Default true. False: add the whole outline instead of the changes."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page, as its snapshot line names it: f1, or f1>f2 for a frame in a frame. The call then works on that page: its own refs, its own outline."}, "corrects": {"type": "string", "description": "An incorrect candidate ref from the latest ranked find. Requires a distinct target ref and a passing expect check to record feedback."}, "expect": {"type": "string", "description": "Optional postconditions: one or more expect step lines (no JavaScript). Validated before the action. A failed check keeps action_status completed: inspect before retrying."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "For select: several options of a multiple select."}, "files": {"type": "array", "items": {"type": "string"}, "description": "For upload: local file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "How to answer alert, confirm and prompt dialogs that the action opens. Default accept. The receipt lists each one."}, "prompt_text": {"type": "string", "description": "The answer of an accepted prompt. Default: the default value of the prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "For drag: the ref of the element to drop on."}, "to_loc": {"type": "string", "description": "For drag: a step locator instead of to_ref."}, "loc": {"type": "string", "description": "A step locator instead of ref: role=button name=\"Save\", label=\"Email\", text=\"x\", css=\"...\". Add nth=N to pick rendered match N (from 0) when several match."}, "text": {"type": "string", "description": "For type and fill. A date or time field takes its value format: 2026-11-18, 2026-11, 2026-W47, 10:30 or 2026-11-18T10:30."}, "last_key": {"type": "boolean", "description": "For fill: type the last character as a key (autocomplete sees a key). Default false."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true: add the changes of the page after the action."}, "diff": {"type": "boolean", "description": "Default true. False: add the whole outline instead of the changes."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
         },
         {
             "name": "find",
             "description": "Elements that match, as snapshot lines with refs, without a full snapshot. Give role (with name), label, text, placeholder or css. Text matches a part, in any case, unless exact. css with one of the others: only the matches inside it. Scope further restricts the search to a container before ranking.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "role": {"type": "string"}, "name": {"type": "string"}, "label": {"type": "string"}, "text": {"type": "string"}, "placeholder": {"type": "string"}, "css": {"type": "string"}, "exact": {"type": "boolean"}, "scope": {"description": "A live ref or an exact accessible role and name. If several containers match, failure.scope_refs gives up to five choices to inspect.", "oneOf": [
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page, as its snapshot line names it: f1, or f1>f2 for a frame in a frame. The call then works on that page: its own refs, its own outline."}, "role": {"type": "string"}, "name": {"type": "string"}, "label": {"type": "string"}, "text": {"type": "string"}, "placeholder": {"type": "string"}, "css": {"type": "string"}, "exact": {"type": "boolean"}, "scope": {"description": "A live ref or an exact accessible role and name. If several containers match, failure.scope_refs gives up to five choices to inspect.", "oneOf": [
                 {"type": "object", "properties": {"ref": {"type": "string", "pattern": "^e[0-9]+$"}}, "required": ["ref"], "additionalProperties": false},
                 {"type": "object", "properties": {"role": {"enum": ["row", "form", "dialog", "region"]}, "name": {"type": "string"}}, "required": ["role", "name"], "additionalProperties": false}
             ]}, "query": {"type": "string", "description": "Rank up to five visible matches of the locator using this task phrase; alone, it ranks the controls of the page. The reply has match_status: supported, ambiguous (with the leading matches and the row, form or dialog around each) or insufficient_evidence (no match shares a word with the query)."}, "max_chars": {"type": "integer"}}},
@@ -2133,12 +2171,12 @@ fn tools() -> Value {
         {
             "name": "read",
             "description": "The rendered text of the page or of one element (ref), one line per block, in pages of max_chars (default 8000) from offset.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "ref": {"type": "string"}, "offset": {"type": "integer"}, "max_chars": {"type": "integer"}}},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page, as its snapshot line names it: f1, or f1>f2 for a frame in a frame. The call then works on that page: its own refs, its own outline."}, "ref": {"type": "string"}, "offset": {"type": "integer"}, "max_chars": {"type": "integer"}}},
         },
         {
             "name": "links",
             "description": "The links of the page: ref, text, URL (the full URL with a text or root filter, else a path for a link on the origin of the page; only ad tracking parameters such as utm_* and fbclid are cut, every other part is exact) and the nearest landmark, such as (navigation \"Top\") or (contentinfo), when a link is in one. To get the URL of one named link, filter: links {text: \"Repository\"}. Filters combine.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "text": {"type": "string", "description": "Only links whose text or URL holds this text (any case)."}, "root": {"type": "string", "description": "A ref: only the links inside that element, or the link itself."}, "external": {"type": "boolean", "description": "True: only links to another origin."}, "max_chars": {"type": "integer"}}},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page, as its snapshot line names it: f1, or f1>f2 for a frame in a frame. The call then works on that page: its own refs, its own outline."}, "text": {"type": "string", "description": "Only links whose text or URL holds this text (any case)."}, "root": {"type": "string", "description": "A ref: only the links inside that element, or the link itself."}, "external": {"type": "boolean", "description": "True: only links to another origin."}, "max_chars": {"type": "integer"}}},
         },
         {
             "name": "screenshot",
@@ -2265,7 +2303,7 @@ mod dispatch_tests {
         let opt = Options { size: (1280, 800), timeout: Duration::from_secs(1), out: None, window: false, progress: false };
         let session = Session::new(&opt);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-cancel-unit-{}", std::process::id())));
-        let live = Live { ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0 };
+        let live = Live { ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() };
         let mut server = Server { shared: test_shared(), live: HashMap::from([("main".into(), live)]), queue: Weak::new() };
         set_cancel(Some(Arc::new(AtomicBool::new(true))));
         let result = server.run_live_typed(&json!({}), "cookie set should_not_run yes");
