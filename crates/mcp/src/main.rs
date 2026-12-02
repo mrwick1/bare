@@ -1087,9 +1087,10 @@ impl Server {
             return Err(format!("level: {level} is not error, warn or all"));
         }
         let (since, max) = (args.get("since_last").and_then(Value::as_bool).unwrap_or(true), args.get("max").and_then(Value::as_u64).unwrap_or(50) as usize);
+        let peek = args.get("peek").and_then(Value::as_bool).unwrap_or(false);
         let live = self.live_mut(args)?;
         live.session.collect()?;
-        let v = live.session.hist.console(level, since, max);
+        let v = live.session.hist.console(level, since, peek, max);
         Ok(live.red.clean(&if v.is_empty() { "no console entries".to_string() } else { v.join("\n") }))
     }
 
@@ -1121,7 +1122,7 @@ impl Server {
             let text = bare_drive::diag::body(&live.session.hist, live.session.capture(), id, request, max, n("offset").unwrap_or(0))?;
             return Ok(live.red.clean(&text));
         }
-        let mut v = live.session.hist.network(flag("failed_only"), contains.as_deref(), flag("since_last"), max);
+        let mut v = live.session.hist.network(flag("failed_only"), contains.as_deref(), flag("since_last"), args.get("peek").and_then(Value::as_bool).unwrap_or(false), max);
         // The requests on their way: each call shows them again until they end, then their record shows once.
         let pending = live.session.pending()?;
         v.extend(pending.iter().filter(|w| !w.url.is_empty() && contains.as_deref().is_none_or(|c| w.url.contains(c))).take(max).map(|w| format!("pending {}", bare_drive::diag::waiting(w))));
@@ -2053,17 +2054,17 @@ fn tools() -> Value {
         },
         {
             "name": "console",
-            "description": "The console of the live page, one short line per entry: level and text. Defaults: errors only, entries since the last console call. level: error (errors and uncaught exceptions), warn (and warnings) or all. since_last false: the last 500 entries. max: the newest entries to show, default 50.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "level": {"type": "string", "enum": ["error", "warn", "all"]}, "since_last": {"type": "boolean"}, "max": {"type": "integer"}}},
+            "description": "The console of the live page, one short line per entry: level and text. Defaults: errors only, entries since the last console call. level: error (errors and uncaught exceptions), warn (and warnings) or all. since_last false: the last 500 entries. peek true: read without moving the position that the next since_last call reads from. max: the newest entries to show, default 50.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "level": {"type": "string", "enum": ["error", "warn", "all"]}, "since_last": {"type": "boolean"}, "peek": {"type": "boolean"}, "max": {"type": "integer"}}},
         },
         {
             "name": "network",
-            "description": "The requests of the live page, one line per request: failure or status, kind (by URL), URL, size, time. Then the requests still on their way, at each call until they end: pending, kind (fetch, xhr, stream, script, stylesheet, preload, image), method, URL, age. Defaults: failed requests only (an error or HTTP 400 and over), since the last network call. failed_only false: all requests. url_contains: keep URLs with this text. since_last false: the last 500 records. max: the newest records to show, default 50. Each line ends with #N, the number of the request. To read bodies: capture=on before the action (off by default, so a page costs no memory) keeps the first max_bytes (default 1 MiB) of each request and reply body that starts later, at most 8 MiB in all, oldest dropped first; url_contains limits it to URLs with that text; capture=off drops them. Then body=N gives the head line (#N method URL status type size complete or cut) and the text of the reply (part=request: of the request), at most max_bytes (default 64 KiB, at most 1 MiB) from offset; a binary body gives its size and a hash. The bodies stay in memory across navigations, never go to disk, and are cleaned of secrets.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "failed_only": {"type": "boolean"}, "url_contains": {"type": "string"}, "since_last": {"type": "boolean"}, "max": {"type": "integer"}, "capture": {"type": "string", "enum": ["on", "off"]}, "max_bytes": {"type": "integer"}, "body": {"type": "integer", "description": "The request number (#N) whose body to read."}, "part": {"type": "string", "enum": ["response", "request"]}, "offset": {"type": "integer"}}},
+            "description": "The requests of the live page, one line per request: failure or status, kind (by URL), URL, size, time. Then the requests still on their way, at each call until they end: pending, kind (fetch, xhr, stream, script, stylesheet, preload, image), method, URL, age. Defaults: failed requests only (an error or HTTP 400 and over), since the last network call. failed_only false: all requests. url_contains: keep URLs with this text. since_last false: the last 500 records. peek true: read without moving the position that the next since_last call reads from. max: the newest records to show, default 50. Each line ends with #N, the number of the request. To read bodies: capture=on before the action (off by default, so a page costs no memory) keeps the first max_bytes (default 1 MiB) of each request and reply body that starts later, at most 8 MiB in all, oldest dropped first; url_contains limits it to URLs with that text; capture=off drops them. Then body=N gives the head line (#N method URL status type size complete or cut) and the text of the reply (part=request: of the request), at most max_bytes (default 64 KiB, at most 1 MiB) from offset; a binary body gives its size and a hash. The bodies stay in memory across navigations, never go to disk, and are cleaned of secrets.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "failed_only": {"type": "boolean"}, "url_contains": {"type": "string"}, "since_last": {"type": "boolean"}, "peek": {"type": "boolean"}, "max": {"type": "integer"}, "capture": {"type": "string", "enum": ["on", "off"]}, "max_bytes": {"type": "integer"}, "body": {"type": "integer", "description": "The request number (#N) whose body to read."}, "part": {"type": "string", "enum": ["response", "request"]}, "offset": {"type": "integer"}}},
         },
         {
             "name": "diagnose",
-            "description": "A report of what is wrong with the live page, to paste into a bare issue: the document load, uncaught exceptions, missing engine features, failed requests by kind, requests pending over 5 s, an empty-render check, the page size, and a verdict: site problem, bare gap, network or unclear, with the reason. Call it after a step failed.",
+            "description": "A report of what is wrong with the live page, to paste into a bare issue: the document load, uncaught exceptions, missing engine features, failed requests by kind, requests pending over 5 s, an empty-render check, the page size, a facts section (documents loaded and what asked for each, the URL without its query, whether render waits for a stylesheet or failed, missing stylesheets, frame age, open WebSockets), and a verdict: site problem, bare gap, network or unclear, with the reason. Call it after a step failed.",
             "inputSchema": {"type": "object", "properties": {"session": S}},
         },
         {

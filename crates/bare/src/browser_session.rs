@@ -430,6 +430,8 @@ impl Parsing {
 #[derive(Default)]
 struct Used {
     documents: usize,
+    /// What asked for each document of the run, in order (`Session::loads`).
+    loads: Vec<&'static str>,
     tasks: usize,
     rounds: usize,
     /// Time spent inside `run` and `resume`. Time between calls is not charged.
@@ -765,6 +767,11 @@ impl Session {
     /// How many documents the session has loaded so far. A node of an older one means nothing in the newest.
     pub fn documents(&self) -> usize {
         self.used.documents
+    }
+
+    /// What asked for each document of the run, in order: `["address bar or first load", "reload (location.reload, or a reload by the user)"]`.
+    pub fn loads(&self) -> &[&'static str] {
+        &self.used.loads
     }
 
     /// The last document, while its `Browser` is alive (after `run`).
@@ -1158,6 +1165,14 @@ impl Session {
                         Err(why) => return SessionStop::LoadFailed(why),
                     };
                     bare_net::trace::mark(|| "document loaded".into(), 0);
+                    self.used.loads.push(match (how, from.is_some(), body.is_some()) {
+                        (How::Push, false, _) => "address bar or first load",
+                        (How::Push, true, false) => "page navigation (location, link, meta refresh)",
+                        (How::Push, true, true) => "page form post",
+                        (How::Replace, ..) => "page replace (location.replace)",
+                        (How::Reload, ..) => "reload (location.reload, or a reload by the user)",
+                        (How::Move(_), ..) => "history traversal",
+                    });
                     let scroll = match how {
                         How::Push => {
                             self.hist.truncate(if self.hist.is_empty() { 0 } else { self.at + 1 });
