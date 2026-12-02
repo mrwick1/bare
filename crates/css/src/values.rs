@@ -226,6 +226,7 @@ properties! {
     ScrollbarWidth => "scrollbar-width",
     TextOverflow => "text-overflow",
     LineClamp => "-webkit-line-clamp",
+    TransformOrigin => "transform-origin",
 }
 
 impl Property {
@@ -549,6 +550,9 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
     if (name == "transform" || name == "translate") && let Some(ok) = transform_declaration(name, value, important, side, out) {
         return ok;
     }
+    if name == "transform-origin" {
+        return origin_declaration(value, important, side, out);
+    }
     if name == "clip" && let Some(ok) = clip_declaration(value, important, out) {
         return ok;
     }
@@ -574,6 +578,30 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
         // A shorthand may have added some items before it found the mistake. Take them back.
     }
     ok
+}
+
+/// `transform-origin`: one or two places (`left`, `50% 0`, `10px bottom`), and a z offset that is read and dropped. The value is a `Grid::Origin`
+/// with the two lengths. It has one slot: a second property would pass the 128 bits of a declaration (`browser_style_block.rs`). The initial
+/// value is the keyword `center`.
+fn origin_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
+    let Some(parts) = Parts::read(value, side) else { return false };
+    let mut emit = |value| out.push(Declared { property: Property::TransformOrigin, value, important, mirror: false });
+    let slice = match parts.as_slice() {
+        [a, b, Part::Length(_) | Part::Number { value: 0.0, .. }] => &[*a, *b][..],
+        s => s,
+    };
+    if let [Part::Wide(w)] = slice {
+        emit(*w);
+        return true;
+    }
+    match position_values(slice) {
+        Some([Value::Length(x), Value::Length(y)]) if !matches!((x, y), (Length::Calc(_), _) | (_, Length::Calc(_))) => {
+            side.grids.push(crate::grid::Grid::Origin(crate::transform::Func::Translate(x, y)));
+            emit(Value::Grid(side.grids.len() as u32 - 1));
+            true
+        }
+        _ => false,
+    }
 }
 
 /// `clip: rect(top, right, bottom, left)`. `None`: the value is a word (`auto`, `inherit`), for the usual path. Only a `rect()` with no area
@@ -1806,6 +1834,8 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         // `thin` draws as `auto` (a gap). `none`: the box still scrolls, with no bar.
         ScrollbarWidth => one_of(part, &[K::Auto, K::Thin, K::None]),
         TextOverflow => one_of(part, &[K::Clip, K::Ellipsis]),
+        // Read by `origin_declaration`, never here.
+        TransformOrigin => Option::None,
         // The number of lines to show: a whole number over 0, or `none`.
         LineClamp => match part {
             Part::Keyword(K::None) => Some(Value::Keyword(K::None)),
