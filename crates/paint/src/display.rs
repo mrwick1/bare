@@ -261,7 +261,7 @@ impl DisplayList {
             page.layers |= style.picture_set() != 0;
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
-        let mut b = Builder { tree, doc, frags: &layout.fragments, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, clips: Vec::new(), ellipsis: None, areas, scrolls: Vec::new(), ext };
+        let mut b = Builder { tree, doc, frags: &layout.fragments, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext };
         b.context(0);
     }
 }
@@ -348,6 +348,8 @@ struct Builder<'a> {
     clips: Vec<IRect>,
     /// The clipping box with `text-overflow: ellipsis` that is open now: its node and the right edge of its content box.
     ellipsis: Option<(NodeId, i32)>,
+    /// `-webkit-line-clamp` cut lines off the open box: the last text fragment that shows, and the right edge of the content box. It ends with "…".
+    clamp: Option<(usize, i32)>,
     /// The scroll containers of the page, if it scrolls.
     areas: Option<&'a Areas>,
     /// The scroll containers that are open now, the inner last, with their padding boxes.
@@ -599,6 +601,9 @@ impl Builder<'_> {
             if style.picture_set() != 0 && style.picture(Property::TextOverflow) == Value::Keyword(Keyword::Ellipsis) {
                 self.ellipsis = Some((f.node, content_box(&f, style).x1));
             }
+            if style.picture_set() != 0 && matches!(style.picture(Property::LineClamp), Value::Number(_)) {
+                self.clamp = clamped(self.frags, i, content_box(&f, style));
+            }
             if self.areas.is_some() {
                 // What is inside can be scrolled into view: nothing in it is left out for being outside the page.
                 self.list.items.push(Item::PushScroll(f.node));
@@ -672,7 +677,7 @@ impl Builder<'_> {
                 FragmentKind::Text { start, end } => {
                     // The host draws the text of a textarea that it hosts (the value, not the text children).
                     if self.list.hosted.is_empty() || !self.doc.parent(g.node).is_some_and(|p| self.list.hosted.iter().any(|h| h.0 == p)) {
-                        self.text(&g, start as usize, end as usize);
+                        self.text(&g, j, start as usize, end as usize);
                     }
                     j += 1;
                 }
@@ -714,6 +719,9 @@ impl Builder<'_> {
         if let Some(clip) = clip {
             if self.ellipsis.is_some_and(|e| e.0 == f.node) {
                 self.ellipsis = None;
+            }
+            if self.clamp.is_some_and(|c| c.0 > i && c.0 < f.end as usize) {
+                self.clamp = None;
             }
             if self.areas.is_some() {
                 self.list.items.push(Item::PopScroll);
@@ -1241,7 +1249,7 @@ impl Builder<'_> {
 
     /// A run of text in the lines. The text is what layout measured: the spaces collapsed and the case changed, as
     /// `text::shown` does.
-    fn text(&mut self, f: &Fragment, start: usize, end: usize) {
+    fn text(&mut self, f: &Fragment, j: usize, start: usize, end: usize) {
         let style = self.tree.style(f.node);
         if style.get(Property::Visibility) != Value::Keyword(Keyword::Visible) {
             return;
@@ -1260,7 +1268,11 @@ impl Builder<'_> {
             let word_start = full[..start].chars().next_back().is_none_or(char::is_whitespace);
             self.list.text.push_str(&text::shown(raw, ws, transform, word_start));
         }
-        if let Some((node, limit)) = self.ellipsis
+        if let Some((last, limit)) = self.clamp
+            && last == j
+        {
+            ellipsize(&mut self.list.text, at, (limit as f32 - f.rect.x, m.size, m.face));
+        } else if let Some((node, limit)) = self.ellipsis
             && self.doc.parent(f.node) == Some(node)
             && f.rect.x + f.rect.w > limit as f32
         {
@@ -1326,6 +1338,25 @@ fn needs_collapse(s: &str) -> bool {
 /// Does the box clip its inside? The root element and the first `body` give their `overflow` to the window and do not clip
 /// themselves (CSS Overflow 3, 3.3; `Tree::overflow`), as in Ladybird (Libraries/LibWeb/Layout/TreeBuilder.cpp, BSD-2). A `body` that
 /// clipped would paint as one context, over the fixed boxes that come before it in the tree.
+/// `-webkit-line-clamp`: when the box at `i` has text below its content box `b` (the lines that the clamp cut off), the last text fragment that is above
+/// the bottom and the right edge of `b`.
+fn clamped(frags: &[Fragment], i: usize, b: IRect) -> Option<(usize, i32)> {
+    let (mut last, mut cut) = (None, false);
+    let mut j = i + 1;
+    while j < frags[i].end as usize {
+        if let FragmentKind::Text { .. } = frags[j].kind {
+            // The middle of the fragment: its top can lie above the line (a line height under the font height).
+            if frags[j].rect.y + frags[j].rect.h / 2.0 < b.y1 as f32 {
+                last = Some(j);
+            } else {
+                cut = true;
+            }
+        }
+        j += 1;
+    }
+    last.filter(|_| cut).map(|j| (j, b.x1))
+}
+
 /// `text-overflow: ellipsis`: cut the run at `from` in `text` so that it and a "…" fit in `room` pixels. Nothing stays when `room` is gone.
 fn ellipsize(text: &mut String, from: usize, (room, size, face): (f32, f32, Face)) {
     let dots = font::width_of(face, '\u{2026}') as f32 * size / 1000.0;
