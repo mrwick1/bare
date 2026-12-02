@@ -5,7 +5,7 @@ Ranked find now says how sure it is. `find` also takes `query` alone.
 ## What changed
 
 - `find` with only `query` ranks the controls of the page (`a[href]`, buttons, fields, `[role]`, `[tabindex]` and the like). The header says `controls`.
-- Before scoring, the query and the candidate texts go to one normal form (`crates/drive/src/query.rs`): lower case, no punctuation, a small table of UI synonyms (log in, login, sign in, signin; sign up, register, create account; next, next page, more; search, find; close, dismiss, x; and for a button only submit, send, save), and a simple stem (trailing s, es, ing, ed). Character trigrams break a tie between equal best scores. They do not change the score.
+- Before scoring, the query and the candidate texts go to one normal form (`crates/drive/src/ranktext.rs`): lower case, no punctuation, a small table of UI synonyms (log in, login, sign in, signin; sign up, register, create account; next, next page, more; search, find; close, dismiss, x; and for a button only submit, send, save), and a simple stem (trailing s, es, ing, ed). Character trigrams break a tie between equal best scores. They do not change the score.
 - The weights stay 1, 2 and 3 for role, name and context overlap. `BARE_RANK_MODEL` and the `BARE_RANK_FEEDBACK` format are unchanged.
 - Every ranked find has `match_status` in the header line and in `structuredContent`, with `top_score`:
   - `supported`: the first match shares a word with the query by name or label, and leads the second by at least `EPSILON` (0.5, weighted score).

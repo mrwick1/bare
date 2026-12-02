@@ -11,7 +11,7 @@
 //! no name (`links` has them all), a `diff` snapshot shows only the marked lines and their parents, and tracking parameters are cut from URLs.
 
 use crate::locate::{Cx, norm};
-use crate::query::{self, Query};
+use crate::ranktext::{self as query, Query};
 use bare::control::Handle;
 use bare::page::Page;
 use bare_css::values::{Keyword, Property, Value as Css};

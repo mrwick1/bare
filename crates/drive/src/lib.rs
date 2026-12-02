@@ -6,7 +6,7 @@
 mod bundle;
 pub mod diag;
 pub mod locate;
-mod query;
+mod ranktext;
 pub mod run;
 pub mod snap;
 pub mod state;
