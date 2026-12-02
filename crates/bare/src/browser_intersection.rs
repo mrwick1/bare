@@ -36,17 +36,17 @@
 //!
 //! Bounds (`Limit(Host(name))`): `intersection-observers` (live observers), `intersection-observations` (all observations together).
 
+use crate::eng::{Eng, Fault, Ops};
+use crate::browser_sources::Roots;
 use crate::browser::*;
 use crate::browser_lazy::lazy_global;
+use crate::browser_scoped::*;
 use bare_css::values::{Keyword, Property, Value as Cv};
 use bare_html::dom::{NodeData, NodeId};
-use bare_js::eval::{Error, Interp};
-use bare_js::value::{ObjId, Value};
+use bare_js_api::{Args, Engine, HostFn, Local, Type};
 use bare_layout::fragment::Rect;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
-
-type V = R<Value>;
 
 const MAX_OBSERVERS: usize = 1024;
 const MAX_OBSERVATIONS: usize = 1 << 14;
@@ -59,45 +59,45 @@ enum Mar {
     Pct(f32),
 }
 
-struct Observation {
+struct Observation<E: Eng> {
     target: NodeId,
-    wrapper: ObjId,
+    wrapper: E::Obj,
     /// The threshold index and `isIntersecting` of the last report: -1 before the first.
     index: i32,
     inside: bool,
 }
 
-struct Observer {
-    cb: Value,
+struct Observer<E: Eng> {
+    cb: E::Raw,
     /// The explicit root and its wrapper. `doc`: the root is the document (the same as no root, but `root` reads back the document).
-    root: Option<(NodeId, ObjId)>,
+    root: Option<(NodeId, E::Obj)>,
     doc: bool,
     /// Top, right, bottom, left.
     margin: [Mar; 4],
     margin_text: String,
     thresholds: Vec<f32>,
-    thresholds_array: Value,
-    obs: Vec<Observation>,
+    thresholds_array: E::Raw,
+    obs: Vec<Observation<E>>,
     targets: HashSet<NodeId>,
-    queue: Vec<Value>,
+    queue: Vec<E::Raw>,
 }
 
 #[derive(Clone, Copy)]
-struct Protos {
-    observer: ObjId,
-    entry: ObjId,
-    ctors: (ObjId, ObjId),
+struct Protos<E: Eng> {
+    observer: E::Obj,
+    entry: E::Obj,
+    ctors: (E::Obj, E::Obj),
 }
 
 /// What a frame looks at: document tree and attributes, text, viewport, supplied sheets, scroll offsets.
 type Key = (u64, u64, (u32, u32), u64, u64);
 
 #[derive(Default)]
-struct State {
-    protos: Option<Protos>,
+struct State<E: Eng> {
+    protos: Option<Protos<E>>,
     /// Live observers in creation order (the order of delivery).
-    order: Vec<ObjId>,
-    observers: IdMap<ObjId, Observer>,
+    order: Vec<<E as Eng>::Obj>,
+    observers: IdMap<<E as Eng>::Obj, Observer<E>>,
     observations: usize,
     pending: bool,
     last_key: Option<Key>,
@@ -105,11 +105,11 @@ struct State {
 }
 
 #[derive(Default)]
-pub(crate) struct Io {
-    st: OnceCell<RefCell<State>>,
+pub(crate) struct Io<E: Eng> {
+    st: OnceCell<RefCell<State<E>>>,
 }
 
-fn state(d: &Dom) -> &RefCell<State> {
+fn state<E: Eng>(d: &Dom<E>) -> &RefCell<State<E>> {
     d.io.st.get_or_init(Default::default)
 }
 
@@ -160,34 +160,35 @@ fn margin_text(m: &[Mar; 4]) -> String {
 
 // ---------------------------------------------------------------------------------------------- constructor and methods
 
-fn bad_init(it: &mut Interp<'_>, member: &str, what: &str) -> Error {
-    it.type_error(&format!("{CTOR}: {}: {what}", INIT.replace("{}", member)))
+fn bad_init<'s, E: Eng>(s: &mut Sc<'s, E>, member: &str, what: &str) -> bare_js_api::Error<'s> {
+    s.type_error(&format!("{CTOR}: {}: {what}", INIT.replace("{}", member)))
 }
 
-fn threshold_list(d: &Dom, it: &mut Interp<'_>, v: Value) -> R<Vec<f32>> {
+fn threshold_list<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, Vec<f32>> {
     let mut items = Vec::new();
-    match v {
-        Value::Undefined => {}
-        Value::Object(o) if it.heap.is_array(o).map_err(|e| it.heap_error(e))? => {
-            let n = it.heap.array_length(o).map_err(|e| it.heap_error(e))?.unwrap_or(0);
-            if n as usize > MAX_OBSERVATIONS {
-                return Err(d.lim("intersection-thresholds"));
-            }
-            for i in 0..n {
-                let k = d.key(it, &i.to_string())?;
-                let x = it.get_value(v, k)?;
-                items.push(it.to_js_number(x)?);
-            }
+    if s.type_of(v) == Type::Undefined {
+    } else if s.is_array(v)? {
+        let len = s.get_str(v, "length")?;
+        let n = s.to_number(len)?;
+        if n > MAX_OBSERVATIONS as f64 {
+            return Err(d.lim_s(s, "intersection-thresholds"));
         }
-        _ => items.push(it.to_js_number(v)?),
+        let base = s.engine().stack_len();
+        for i in 0..n as usize {
+            let x = s.get_str(v, &i.to_string())?;
+            items.push(s.to_number(x)?);
+            s.engine().stack_truncate(base);
+        }
+    } else {
+        items.push(s.to_number(v)?);
     }
     for &x in &items {
         if !x.is_finite() {
-            return Err(bad_init(it, "threshold", "The provided double value is non-finite."));
+            return Err(bad_init::<E>(s, "threshold", "The provided double value is non-finite."));
         }
     }
     if items.iter().any(|x| !(0.0..=1.0).contains(x)) {
-        return Err(it.range_error(&format!("{CTOR}: Threshold values must be numbers between 0 and 1")));
+        return Err(s.range_error(&format!("{CTOR}: Threshold values must be numbers between 0 and 1")));
     }
     let mut out: Vec<f32> = items.into_iter().map(|x| x as f32).collect();
     out.sort_by(f32::total_cmp);
@@ -197,149 +198,163 @@ fn threshold_list(d: &Dom, it: &mut Interp<'_>, v: Value) -> R<Vec<f32>> {
     Ok(out)
 }
 
-fn construct(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
-    let Some(&cb) = a.first() else {
-        return Err(it.type_error(&format!("{CTOR}: 1 argument required, but only 0 present.")));
-    };
-    if !it.is_callable_value(cb) {
-        return Err(it.type_error(&format!("{CTOR}: parameter 1 is not of type 'Function'.")));
+/// Member `name` of the options object, `undefined` when there is no object.
+fn init_member<'s, E: Eng>(s: &mut Sc<'s, E>, opts: Option<Local<'s>>, name: &str) -> Res<'s, Local<'s>> {
+    match opts {
+        Some(o) => s.get_str(o, name),
+        None => Ok(s.undefined()),
     }
-    let opts = a.get(1).copied().unwrap_or(Value::Undefined);
-    if !matches!(opts, Value::Undefined | Value::Null | Value::Object(_)) {
-        return Err(it.type_error(&format!("{CTOR}: The provided value is not of type 'IntersectionObserverInit'.")));
-    }
-    let get = |it: &mut Interp<'_>, name: &str| -> R<Value> {
-        if let Value::Object(_) = opts {
-            let k = d.key(it, name)?;
-            it.get_value(opts, k)
-        } else {
-            Ok(Value::Undefined)
-        }
+}
+
+fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let Some(cb) = a.get(0) else {
+        return Err(s.type_error(&format!("{CTOR}: 1 argument required, but only 0 present.")));
     };
+    if !s.is_callable(cb) {
+        return Err(s.type_error(&format!("{CTOR}: parameter 1 is not of type 'Function'.")));
+    }
+    let cb = s.engine().raw(cb);
+    let opts = a.get(1);
+    if opts.is_some_and(|o| !is_nullish::<E>(s, o) && !is_object::<E>(s, o)) {
+        return Err(s.type_error(&format!("{CTOR}: The provided value is not of type 'IntersectionObserverInit'.")));
+    }
+    let opts = opts.filter(|&o| is_object::<E>(s, o));
     // WebIDL reads the members in alphabetical order.
-    let root = get(it, "root")?;
-    let (root, doc) = match (root, d.node_of(root)) {
-        (Value::Undefined | Value::Null, _) => (None, false),
-        (Value::Object(o), Some(n)) if d.is_element(n) => (Some((n, o)), false),
-        (Value::Object(o), Some(n)) if matches!(d.data(n), NodeData::Document) => (Some((n, o)), true),
-        _ => return Err(bad_init(it, "root", "The provided value is not of type '(Document or Element)'.")),
+    let root = init_member::<E>(s, opts, "root")?;
+    let node = d.node_of_s(s, root);
+    let (root, doc) = match (is_nullish::<E>(s, root), node) {
+        (true, _) => (None, false),
+        (false, Some(n)) if d.is_element(n) => (Some((n, obj_id::<E>(s, root).expect("a node has a wrapper"))), false),
+        (false, Some(n)) if matches!(d.data(n), NodeData::Document) => (Some((n, obj_id::<E>(s, root).expect("a node has a wrapper"))), true),
+        _ => return Err(bad_init::<E>(s, "root", "The provided value is not of type '(Document or Element)'.")),
     };
-    let margin = match get(it, "rootMargin")? {
-        Value::Undefined => [Mar::Px(0); 4],
-        v => {
-            let s = d.string_arg(it, v)?;
-            parse_margin(&s).map_err(|m| d.dom_err(it, "SyntaxError", &format!("{CTOR}: {m}")))?
+    let m = init_member::<E>(s, opts, "rootMargin")?;
+    let margin = if s.type_of(m) == Type::Undefined {
+        [Mar::Px(0); 4]
+    } else {
+        let text = d.string_arg_s(s, m)?;
+        match parse_margin(&text) {
+            Ok(m) => m,
+            Err(m) => return Err(d.dom_err_s(s, "SyntaxError", &format!("{CTOR}: {m}"))),
         }
     };
-    let threshold = get(it, "threshold")?;
-    let thresholds = threshold_list(d, it, threshold)?;
-    let track = get(it, "trackVisibility")?;
-    if it.to_js_bool(track)? {
-        return Err(Dom::gate("IntersectionObserver trackVisibility (it needs occlusion, opacity and transforms)"));
+    let threshold = init_member::<E>(s, opts, "threshold")?;
+    let thresholds = threshold_list(d, s, threshold)?;
+    let track = init_member::<E>(s, opts, "trackVisibility")?;
+    if s.to_boolean(track) {
+        return Err(s.engine().api_err(Dom::gate("IntersectionObserver trackVisibility (it needs occlusion, opacity and transforms)")));
     }
     let st = state(d);
     if st.borrow().observers.len() >= MAX_OBSERVERS {
-        return Err(d.lim("intersection-observers"));
+        return Err(d.lim_s(s, "intersection-observers"));
     }
-    let list: Vec<Value> = thresholds.iter().map(|&t| Value::Number(t as f64)).collect();
-    let thresholds_array = it.array_from(&list)?;
+    let list: Vec<Local<'s>> = thresholds.iter().map(|&t| s.number(t as f64)).collect();
+    let thresholds_array = s.new_array(&list)?;
+    let thresholds_array = s.engine().raw(thresholds_array);
     let proto = st.borrow().protos.expect("made").observer;
-    let o = d.obj(it, proto)?;
+    let o = d.obj_s(s, proto)?;
     let margin_text = margin_text(&margin);
-    let mut s = st.borrow_mut();
-    s.observers.insert(o, Observer { cb, root: root.map(|r| (r.0, r.1)), doc, margin, margin_text, thresholds, thresholds_array, obs: Vec::new(), targets: HashSet::new(), queue: Vec::new() });
-    s.order.push(o);
-    Ok(Value::Object(o))
+    let mut m = st.borrow_mut();
+    m.observers.insert(o, Observer { cb, root, doc, margin, margin_text, thresholds, thresholds_array, obs: Vec::new(), targets: HashSet::new(), queue: Vec::new() });
+    m.order.push(o);
+    drop(m);
+    d.own_obj(s.engine(), o, crate::browser::Owner::Io(o));
+    Ok(d.obj_local(s, o))
 }
 
-fn illegal_entry(_: &Dom, it: &mut Interp<'_>, _: Value, _: &[Value]) -> V {
-    Err(it.type_error("Failed to construct 'IntersectionObserverEntry': Illegal constructor"))
+fn illegal_entry<'s, E: Eng>(_: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    Err(s.type_error("Failed to construct 'IntersectionObserverEntry': Illegal constructor"))
 }
 
-fn observer_of(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<ObjId> {
-    match this {
-        Value::Object(o) if state(d).borrow().observers.contains_key(&o) => Ok(o),
-        _ => Err(it.type_error("Illegal invocation")),
+fn observer_of<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, E::Obj> {
+    match obj_id::<E>(s, this) {
+        Some(o) if state(d).borrow().observers.contains_key(&o) => Ok(o),
+        _ => Err(s.type_error("Illegal invocation")),
     }
 }
 
-fn target_arg(d: &Dom, it: &mut Interp<'_>, a: &[Value], method: &str) -> R<(NodeId, ObjId)> {
-    let v = a.first().copied();
-    let Some(v) = v else {
-        return Err(it.type_error(&format!("Failed to execute '{method}' on 'IntersectionObserver': 1 argument required, but only 0 present.")));
+fn target_arg<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, method: &str) -> Res<'s, (NodeId, E::Obj)> {
+    let Some(v) = a.get(0) else {
+        return Err(s.type_error(&format!("Failed to execute '{method}' on 'IntersectionObserver': 1 argument required, but only 0 present.")));
     };
-    match (d.node_of(v), v) {
-        (Some(n), Value::Object(o)) if d.is_element(n) => Ok((n, o)),
-        _ => Err(it.type_error(&format!("Failed to execute '{method}' on 'IntersectionObserver': parameter 1 is not of type 'Element'."))),
+    match (d.node_of_s(s, v), obj_id::<E>(s, v)) {
+        (Some(n), Some(o)) if d.is_element(n) => Ok((n, o)),
+        _ => Err(s.type_error(&format!("Failed to execute '{method}' on 'IntersectionObserver': parameter 1 is not of type 'Element'."))),
     }
 }
 
-fn observe(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let o = observer_of(d, it, this)?;
-    let (target, wrapper) = target_arg(d, it, a, "observe")?;
-    let mut s = state(d).borrow_mut();
-    let s = &mut *s;
-    let ob = s.observers.get_mut(&o).expect("checked");
+fn observe<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = observer_of(d, s, this)?;
+    let (target, wrapper) = target_arg(d, s, a, "observe")?;
+    let mut m = state(d).borrow_mut();
+    let m = &mut *m;
+    let ob = m.observers.get_mut(&o).expect("checked");
     if ob.targets.contains(&target) {
-        return Ok(Value::Undefined);
+        return Ok(s.undefined());
     }
-    if s.observations >= MAX_OBSERVATIONS {
-        return Err(d.lim("intersection-observations"));
+    if m.observations >= MAX_OBSERVATIONS {
+        return Err(d.lim_s(s, "intersection-observations"));
     }
-    s.observations += 1;
+    m.observations += 1;
     ob.targets.insert(target);
     ob.obs.push(Observation { target, wrapper, index: -1, inside: false });
-    s.last_key = None;
-    Ok(Value::Undefined)
+    m.last_key = None;
+    Ok(s.undefined())
 }
 
-fn unobserve(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let o = observer_of(d, it, this)?;
-    let (target, _) = target_arg(d, it, a, "unobserve")?;
-    let mut s = state(d).borrow_mut();
-    let s = &mut *s;
-    let ob = s.observers.get_mut(&o).expect("checked");
+fn unobserve<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = observer_of(d, s, this)?;
+    let (target, _) = target_arg(d, s, a, "unobserve")?;
+    let mut m = state(d).borrow_mut();
+    let m = &mut *m;
+    let ob = m.observers.get_mut(&o).expect("checked");
     if ob.targets.remove(&target) {
         ob.obs.retain(|x| x.target != target);
-        s.observations -= 1;
+        m.observations -= 1;
     }
-    Ok(Value::Undefined)
+    Ok(s.undefined())
 }
 
-fn disconnect(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = observer_of(d, it, this)?;
-    let mut s = state(d).borrow_mut();
-    let s = &mut *s;
-    let ob = s.observers.get_mut(&o).expect("checked");
-    s.observations -= ob.obs.len();
+fn disconnect<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = observer_of(d, s, this)?;
+    let mut m = state(d).borrow_mut();
+    let m = &mut *m;
+    let ob = m.observers.get_mut(&o).expect("checked");
+    m.observations -= ob.obs.len();
     ob.obs.clear();
     ob.targets.clear();
-    Ok(Value::Undefined)
+    Ok(s.undefined())
 }
 
-fn take_records(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = observer_of(d, it, this)?;
+fn take_records<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = observer_of(d, s, this)?;
     let q = std::mem::take(&mut state(d).borrow_mut().observers.get_mut(&o).expect("checked").queue);
-    it.array_from(&q)
+    let items: Vec<Local<'s>> = q.iter().map(|v| s.engine().raw_local(v)).collect();
+    s.new_array(&items)
 }
 
-fn root_get(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = observer_of(d, it, this)?;
-    Ok(state(d).borrow().observers[&o].root.map_or(Value::Null, |r| Value::Object(r.1)))
+fn root_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = observer_of(d, s, this)?;
+    let root = state(d).borrow().observers[&o].root;
+    Ok(match root {
+        Some(r) => d.obj_local(s, r.1),
+        None => s.null(),
+    })
 }
 
-fn margin_get(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = observer_of(d, it, this)?;
+fn margin_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = observer_of(d, s, this)?;
     let t = state(d).borrow().observers[&o].margin_text.clone();
-    d.js_str(it, &t)
+    d.js_str_s(s, &t)
 }
 
-fn thresholds_get(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = observer_of(d, it, this)?;
-    Ok(state(d).borrow().observers[&o].thresholds_array)
+fn thresholds_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = observer_of(d, s, this)?;
+    let v = state(d).borrow().observers[&o].thresholds_array;
+    Ok(s.engine().raw_local(&v))
 }
 
-fn ensure(d: &Dom, it: &mut Interp<'_>) -> R<()> {
+fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     if state(d).borrow().protos.is_some() {
         return Ok(());
     }
@@ -347,20 +362,20 @@ fn ensure(d: &Dom, it: &mut Interp<'_>) -> R<()> {
     let (observer, entry) = (d.obj(it, op)?, d.obj(it, op)?);
     let (kc, kp) = (d.key(it, "constructor")?, d.key(it, "prototype")?);
     let mut ctors = Vec::new();
-    for (name, proto, ctor, len) in [("IntersectionObserver", observer, construct as H, 1), ("IntersectionObserverEntry", entry, illegal_entry, 0)] {
-        let f = d.add_fn(it, ctor, name, len, true)?;
-        it.define_data(f, kp, Value::Object(proto), false, false, false)?;
-        it.define_data(proto, kc, Value::Object(f), true, false, true)?;
+    for (name, proto, ctor, len) in [("IntersectionObserver", observer, construct as HS<E>, 1), ("IntersectionObserverEntry", entry, illegal_entry, 0)] {
+        let f = d.add_fn_s_obj(it, ctor, name, len, HostFn::Ctor)?;
+        it.define_data(f, kp, E::obj_raw(proto), false, false, false)?;
+        it.define_data(proto, kc, E::obj_raw(f), true, false, true)?;
         crate::browser_lazy::tag(d, it, proto, name)?;
         ctors.push(f);
     }
-    d.def_method(it, observer, "observe", 1, observe)?;
-    d.def_method(it, observer, "unobserve", 1, unobserve)?;
-    d.def_method(it, observer, "disconnect", 0, disconnect)?;
-    d.def_method(it, observer, "takeRecords", 0, take_records)?;
-    d.def_get(it, observer, "root", root_get, None)?;
-    d.def_get(it, observer, "rootMargin", margin_get, None)?;
-    d.def_get(it, observer, "thresholds", thresholds_get, None)?;
+    d.def_method_s(it, observer, "observe", 1, observe)?;
+    d.def_method_s(it, observer, "unobserve", 1, unobserve)?;
+    d.def_method_s(it, observer, "disconnect", 0, disconnect)?;
+    d.def_method_s(it, observer, "takeRecords", 0, take_records)?;
+    d.def_get_s(it, observer, "root", root_get, None)?;
+    d.def_get_s(it, observer, "rootMargin", margin_get, None)?;
+    d.def_get_s(it, observer, "thresholds", thresholds_get, None)?;
     state(d).borrow_mut().protos = Some(Protos { observer, entry, ctors: (ctors[0], ctors[1]) });
     Ok(())
 }
@@ -368,8 +383,13 @@ fn ensure(d: &Dom, it: &mut Interp<'_>) -> R<()> {
 lazy_global!(lazy_observer, "IntersectionObserver", ensure, |d| state(d).borrow().protos.expect("made").ctors.0);
 lazy_global!(lazy_entry, "IntersectionObserverEntry", ensure, |d| state(d).borrow().protos.expect("made").ctors.1);
 
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
-    crate::browser_lazy::install(d, it, &[("IntersectionObserver", lazy_observer as H), ("IntersectionObserverEntry", lazy_entry)])
+pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
+    table!(lazy = [
+        Row::both(1, "IntersectionObserver", lazy_observer),
+        Row::both(1, "IntersectionObserverEntry", lazy_entry),
+    ]);
+    let g = s.global();
+    d.install_rows(s, &[g], &lazy::T::<E>::V)
 }
 
 // ---------------------------------------------------------------------------------------------- geometry
@@ -410,7 +430,7 @@ fn keyword(styles: &bare_css::cascade::Styles, n: NodeId, p: Property) -> Keywor
 }
 
 /// The element that clips and contains `cur`: its containing block (`None`: the window).
-fn container(g: &crate::browser_scroll::Geo, cur: NodeId) -> R<Option<NodeId>> {
+fn container<E: Eng>(g: &crate::browser_scroll::Geo, cur: NodeId) -> R<E, Option<NodeId>> {
     let mut up = g.doc.parent(cur);
     match keyword(g.styles, cur, Property::Position) {
         Keyword::Fixed => return Ok(None),
@@ -437,7 +457,7 @@ fn expand(root: Box4, m: &[Mar; 4]) -> Box4 {
     (root.0 - v(m[3], w), root.1 - v(m[0], h), root.2 + v(m[1], w), root.3 + v(m[2], h))
 }
 
-fn shoot(g: &crate::browser_scroll::Geo, s: &bare_paint::Scroll, ob: &Observer, root_ok: bool, target: NodeId, connected: bool) -> R<Shot> {
+fn shoot<E: Eng>(g: &crate::browser_scroll::Geo, s: &bare_paint::Scroll, ob: &Observer<E>, root_ok: bool, target: NodeId, connected: bool) -> R<E, Shot> {
     let none = Shot { bounding: NONE, inter: NONE, root: NONE, inside: false, ratio: 0.0 };
     let Some(rect) = connected.then(|| g.client_rect(s, target)).flatten() else { return Ok(none) };
     let bounding = of_rect(rect);
@@ -462,7 +482,7 @@ fn shoot(g: &crate::browser_scroll::Geo, s: &bare_paint::Scroll, ob: &Observer, 
     let root = expand(base, &ob.margin);
     // Cut the target by the clips on its chain, up to the root.
     let (mut r, mut cur, mut found) = (Some(bounding), target, ob.root.is_none() || ob.doc);
-    while let Some(a) = container(g, cur)? {
+    while let Some(a) = container::<E>(g, cur)? {
         if !ob.doc && Some(a) == ob.root.map(|x| x.0) {
             r = r.and_then(|r| meet(r, root));
             found = true;
@@ -496,7 +516,7 @@ fn shoot(g: &crate::browser_scroll::Geo, s: &bare_paint::Scroll, ob: &Observer, 
 
 // ---------------------------------------------------------------------------------------------- frames
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     fn io_key(&self) -> Key {
         let doc = self.doc.borrow();
         let vp = self.plat.s.borrow().viewport;
@@ -518,12 +538,12 @@ impl Dom {
         true
     }
 
-    fn rect_obj(&self, it: &mut Interp<'_>, b: Box4) -> R<Value> {
+    fn rect_obj(&self, it: &mut E::Vm, b: Box4) -> R<E, E::Raw> {
         crate::browser_geom::rect_object(self, it, [b.0 as f64, b.1 as f64, (b.2 - b.0) as f64, (b.3 - b.1) as f64], false)
     }
 
     /// Compute every observation once, queue the entries of those that changed, and ask for their delivery.
-    pub(crate) fn io_frame(&self, it: &mut Interp<'_>) -> R<()> {
+    pub(crate) fn io_frame(&self, it: &mut E::Vm) -> R<E, ()> {
         let _caller = crate::force::tag("IntersectionObserver");
         let Some(st) = self.io.st.get() else { return Ok(()) };
         {
@@ -534,8 +554,8 @@ impl Dom {
             }
         }
         // Which targets and roots are connected: this walks the tree with the step charge, so it is done before the geometry.
-        type Roots = Vec<(ObjId, Option<NodeId>)>;
-        let (list, roots): (Vec<(ObjId, NodeId)>, Roots) = {
+        type Roots<E: Eng> = Vec<(E::Obj, Option<NodeId>)>;
+        let (list, roots): (Vec<(E::Obj, NodeId)>, Roots<E>) = {
             let s = st.borrow();
             let pairs = s.order.iter().flat_map(|&o| s.observers[&o].obs.iter().map(move |x| (o, x.target))).collect();
             (pairs, s.order.iter().map(|&o| (o, s.observers[&o].root.filter(|_| !s.observers[&o].doc).map(|r| r.0))).collect())
@@ -546,10 +566,10 @@ impl Dom {
                 e.insert(self.in_document(it, t)?);
             }
         }
-        let root_ok: HashMap<ObjId, bool> = roots.into_iter().map(|(o, r)| Ok((o, r.map_or(Ok(true), |r| self.in_document(it, r))?))).collect::<R<_>>()?;
-        it.charge(list.len() as u64)?;
+        let root_ok: HashMap<E::Obj, bool> = roots.into_iter().map(|(o, r)| Ok((o, r.map_or(Ok(true), |r| self.in_document(it, r))?))).collect::<R<E, _>>()?;
+        it.charge_o(list.len() as u64)?;
         // One cascade and one layout for all of them.
-        let shots = self.with_geo(it, |g, s| -> R<Vec<(ObjId, usize, Shot)>> {
+        let shots = self.with_geo(it, |g, s| -> R<E, Vec<(E::Obj, usize, Shot)>> {
             let st = state(self).borrow();
             let mut out = Vec::new();
             for &o in &st.order {
@@ -560,7 +580,7 @@ impl Dom {
             }
             Ok(out)
         })??;
-        let now = Value::Number(self.now_ms());
+        let now = E::num(self.now_ms());
         let (mut wake, mut made) = (false, Vec::new());
         {
             let mut s = st.borrow_mut();
@@ -575,22 +595,22 @@ impl Dom {
             }
         }
         for (o, wrapper, shot) in made {
-            it.charge(1)?;
+            it.charge_o(1)?;
             let e = self.obj(it, st.borrow().protos.expect("made").entry)?;
             let fields = [
                 ("time", now),
                 ("rootBounds", self.rect_obj(it, shot.root)?),
                 ("boundingClientRect", self.rect_obj(it, shot.bounding)?),
                 ("intersectionRect", self.rect_obj(it, shot.inter)?),
-                ("isIntersecting", Value::Bool(shot.inside)),
-                ("intersectionRatio", Value::Number(shot.ratio as f64)),
-                ("target", Value::Object(wrapper)),
+                ("isIntersecting", E::bool_raw(shot.inside)),
+                ("intersectionRatio", E::num(shot.ratio as f64)),
+                ("target", E::obj_raw(wrapper)),
             ];
             for (name, v) in fields {
                 let k = self.key(it, name)?;
                 it.define_data(e, k, v, false, true, true)?;
             }
-            st.borrow_mut().observers.get_mut(&o).expect("listed").queue.push(Value::Object(e));
+            st.borrow_mut().observers.get_mut(&o).expect("listed").queue.push(E::obj_raw(e));
             wake = true;
         }
         let key = self.io_key();
@@ -605,7 +625,7 @@ impl Dom {
     }
 
     /// The delivery task: each observer with entries gets one call, in the order of creation.
-    pub(crate) fn io_notify(&self, it: &mut Interp<'_>) -> R<()> {
+    pub(crate) fn io_notify(&self, it: &mut E::Vm) -> R<E, ()> {
         let Some(st) = self.io.st.get() else { return Ok(()) };
         st.borrow_mut().notify_queued = false;
         let order = st.borrow().order.clone();
@@ -619,9 +639,9 @@ impl Dom {
                 (ob.cb, std::mem::take(&mut ob.queue))
             };
             let list = it.array_from(&queue)?;
-            match it.call(cb, Value::Object(o), &[list, Value::Object(o)]) {
+            match it.call_o(cb, E::obj_raw(o), &[list, E::obj_raw(o)]) {
                 Ok(_) => {}
-                Err(Error::Throw(v)) => self.report(it, v, "intersectionobserver", Target::Window),
+                Err(Fault::Throw(v)) => self.report(it, v, "intersectionobserver", Target::Window),
                 Err(e) => return Err(e),
             }
             it.host_checkpoint()?;
@@ -629,31 +649,41 @@ impl Dom {
         Ok(())
     }
 
-    pub(crate) fn io_roots(&self, out: &mut Vec<Value>) {
+    pub(crate) fn io_roots(&self, out: &mut Roots<'_, '_, E>) {
         let Some(st) = self.io.st.get() else { return };
         let s = st.borrow();
         if let Some(p) = s.protos {
-            out.extend([p.observer, p.entry, p.ctors.0, p.ctors.1].map(Value::Object));
+            out.extend([p.observer, p.entry, p.ctors.0, p.ctors.1].map(E::obj_raw));
         }
-        out.extend(s.observers.iter().filter(|(_, ob)| !ob.obs.is_empty() || !ob.queue.is_empty()).map(|(&o, _)| Value::Object(o)));
+        out.extend(s.observers.iter().filter(|(_, ob)| !ob.obs.is_empty() || !ob.queue.is_empty()).map(|(&o, _)| E::obj_raw(o)));
     }
 
-    pub(crate) fn io_trace(&self, owner: ObjId, out: &mut Vec<Value>) {
+    pub(crate) fn io_trace(&self, owner: E::Obj, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
+        let out = &mut Roots::<E>(t);
         if let Some(st) = self.io.st.get()
             && let Some(ob) = st.borrow().observers.get(&owner)
         {
             out.extend([ob.cb, ob.thresholds_array]);
-            out.extend(ob.root.map(|r| Value::Object(r.1)));
-            out.extend(ob.obs.iter().map(|x| Value::Object(x.wrapper)));
+            out.extend(ob.root.map(|r| E::obj_raw(r.1)));
+            out.extend(ob.obs.iter().map(|x| E::obj_raw(x.wrapper)));
             out.extend(ob.queue.iter().copied());
         }
     }
 
-    pub(crate) fn io_prune(&self, live: &dyn Fn(ObjId) -> bool) {
+    /// The entries of the observer table (tests).
+    #[cfg(test)]
+    pub(crate) fn io_entries(&self) -> usize {
+        self.io.st.get().map_or(0, |s| s.borrow().observers.len())
+    }
+
+    /// The observers `dead` were collected: drop their entries.
+    pub(crate) fn io_forget(&self, dead: &[E::Obj]) {
         if let Some(st) = self.io.st.get() {
             let mut s = st.borrow_mut();
-            s.observers.retain(|&o, _| live(o));
             let s = &mut *s;
+            for o in dead {
+                s.observers.remove(o);
+            }
             let observers = &s.observers;
             s.order.retain(|o| observers.contains_key(o));
         }

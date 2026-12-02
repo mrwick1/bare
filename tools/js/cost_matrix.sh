@@ -2,14 +2,15 @@
 # The cost rule (gate G3): run every row of cost_rows.txt on two built trees and list the rows that grew.
 #   tools/js/cost_matrix.sh [-j JOBS] [-g REGEX] [-t PERCENT] [-a] [-J] [-o RAWFILE] BASE_DIR NEW_DIR
 # BASE_DIR and NEW_DIR are CARGO_TARGET_DIR directories that hold `release/examples/*` and `release/bare-stress`.
-# Build each tree with: cargo build --release --examples -p bare-js -p bare && cargo build --release -p bare-stress
+# Build each tree with: cargo build --release --examples -p bare-vex -p bare && cargo build --release -p bare-stress
+# Build the Vex rows with: cargo build --release --examples -p bare-vex
 # Each row runs 3 times with tools/js/instr.sh (minimum of `perf stat -e instructions:u`) on both trees under glibc (with the
 # tcache tunable that instr.sh sets). The jemalloc runs (LD_PRELOAD=/usr/lib/libjemalloc.so.2) occur only for a row that is
 # over PERCENT under glibc, because the rule needs both. Counts of BASE_DIR are cached in BASE_DIR/cost-cache, keyed by the
 # row and the binary's mtime, so a second run against the same base measures only NEW_DIR.
 # A row breaks the rule when it is over PERCENT (default 0.5) under BOTH allocators. The exit status is 1 then, and also
 # when a row fails to run. Rows over the limit under one allocator only are listed as noise candidates.
-#   -j JOBS   rows in parallel (default 4). Instruction counts do not depend on it (docs/progress.md, "Gates and baselines").
+#   -j JOBS   rows in parallel (default 4). Instruction counts do not depend on it (docs/internal/progress.md, "Gates and baselines").
 #   -g REGEX  run only the rows that match (grep -E), for example 'eval_load|fib'
 #   -a        print the whole table, not only the summary and the flagged rows
 #   -J        run jemalloc on every row

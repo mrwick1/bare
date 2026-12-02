@@ -1,11 +1,12 @@
 //! Tests of `isContentEditable`, `contentEditable` and the `document.execCommand` text commands (`browser_editing.rs`).
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use bare_html::dom::NodeId;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 
 fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap()
@@ -20,9 +21,9 @@ fn browser() -> Browser {
 fn js(b: &mut Browser, src: &str) -> String {
     match b.run_script(src) {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
         Err(Error::Limit(l)) => format!("limit:{l:?}"),
-        Err(Error::Unsupported(u)) => format!("unsupported:{}", u.what),
+        Err(Error::Unsupported(u)) => format!("unsupported:{}", u),
         Err(e) => format!("other:{e:?}"),
     }
 }
@@ -463,6 +464,32 @@ fn shift_arrows_extend_a_contenteditable_selection() {
         b.drive_key(None, "Control+Shift+ArrowLeft").unwrap();
         assert_eq!(js(&mut b, "getSelection().toString()"), "hello world");
         assert_eq!(js(&mut b, "e.textContent"), "hello world");
+    });
+}
+
+/// An arrow, Home or End with no Shift moves the caret in an editing host and collapses a selection, as in Chrome (#444).
+#[test]
+fn plain_arrows_home_and_end_move_the_contenteditable_caret() {
+    big(|| {
+        let mut b = browser();
+        js(&mut b, "document.body.innerHTML = '<div contenteditable id=e></div>'; var e = document.getElementById('e');");
+        let e = b.query("#e").unwrap().unwrap();
+        b.drive_type(e, "hello world").unwrap();
+        let caret = "var s = getSelection(); s.isCollapsed + '|' + s.focusOffset";
+        b.drive_key(None, "Home").unwrap();
+        assert_eq!(js(&mut b, caret), "true|0");
+        b.drive_key(None, "ArrowRight").unwrap();
+        assert_eq!(js(&mut b, caret), "true|1");
+        b.drive_key(None, "Control+ArrowRight").unwrap();
+        assert_eq!(js(&mut b, caret), "true|5");
+        b.drive_key(None, "Shift+End").unwrap();
+        b.drive_key(None, "ArrowLeft").unwrap();
+        assert_eq!(js(&mut b, caret), "true|5");
+        b.drive_key(None, "Shift+Home").unwrap();
+        b.drive_key(None, "End").unwrap();
+        assert_eq!(js(&mut b, caret), "true|11");
+        b.drive_key(None, "Control+Shift+ArrowLeft").unwrap();
+        assert_eq!(js(&mut b, "getSelection().toString()"), "world");
     });
 }
 

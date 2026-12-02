@@ -9,65 +9,44 @@
 //! A listener that throws is reported and dispatch goes on. `Limit`, `Unsupported` and heap faults end the dispatch
 //! (the event is cleaned up) and are the result of the call. No document borrow is held while a listener runs.
 
+use crate::eng::{Eng, Fault, Got, Ops, Val};
 use crate::browser::*;
-use bare_js::eval::{Error, Interp};
-use bare_js::heap::Get;
-use bare_js::value::{ObjId, Value};
+use crate::browser_scoped::*;
+use bare_js_api::{Args, Local, Type};
 use std::rc::Rc;
 
-type V = R<Value>;
+type V<E: Eng> = R<E, E::Raw>;
 
-fn arg(a: &[Value], i: usize) -> Value {
-    a.get(i).copied().unwrap_or(Value::Undefined)
+/// A listener of one turn of `fire`. Its callback is read at its turn.
+struct Turn {
+    id: u64,
+    once: bool,
+    passive: bool,
+    handler: bool,
 }
 
-impl Dom {
-    /// `this` of an `EventTarget` method. `undefined` and `null` mean `window`, as in a browser.
-    fn target_of(&self, it: &mut Interp<'_>, this: Value) -> R<Target> {
-        match this {
-            Value::Undefined | Value::Null => Ok(Target::Window),
-            Value::Object(o) => match self.st.borrow().by_obj.get(&o) {
-                Some(&t) => Ok(t),
-                None => Err(it.type_error("Illegal invocation")),
-            },
-            _ => Err(it.type_error("Illegal invocation")),
-        }
-    }
-
-    pub(crate) fn target_value(&self, it: &mut Interp<'_>, t: Target) -> V {
+impl<E: Eng> Dom<E> {
+    pub(crate) fn target_value(&self, it: &mut E::Vm, t: Target<E>) -> V<E> {
         match t {
-            Target::Window => Ok(Value::Object(*self.global.get().expect("installed"))),
+            Target::Window => Ok(E::obj_raw(*self.global.get().expect("installed"))),
             Target::Node(n) => self.wrap(it, n),
-            Target::Obj(o) => Ok(Value::Object(o)),
-        }
-    }
-
-    pub(crate) fn event_of(&self, it: &mut Interp<'_>, v: Value) -> R<ObjId> {
-        match v {
-            Value::Object(o) if self.st.borrow().events.contains_key(&o) => Ok(o),
-            _ => Err(it.type_error("Illegal invocation")),
+            Target::Obj(o) => Ok(E::obj_raw(o)),
         }
     }
 
     /// A new event object. `Some(detail)` makes a `CustomEvent`, including an undefined detail.
-    pub(crate) fn new_event(&self, it: &mut Interp<'_>, ty: &str, bubbles: bool, cancelable: bool, composed: bool, detail: Option<Value>) -> R<ObjId> {
+    pub(crate) fn new_event(&self, it: &mut E::Vm, ty: &str, bubbles: bool, cancelable: bool, composed: bool, detail: Option<E::Raw>) -> R<E, E::Obj> {
         let p = self.p();
         let o = self.new_event_proto(it, ty, bubbles, cancelable, composed, if detail.is_none() { p.event } else { p.custom })?;
         if let Some(d) = detail {
-            self.st.borrow_mut().events.get_mut(&o).expect("just made").detail = d;
+            it.store_value(&mut self.st.borrow_mut().events.get_mut(&o).expect("just made").detail, d);
         }
         Ok(o)
     }
 
     /// Like `new_event`, with the prototype given (a host event interface such as `MessageEvent`).
-    pub(crate) fn new_event_proto(&self, it: &mut Interp<'_>, ty: &str, bubbles: bool, cancelable: bool, composed: bool, proto: ObjId) -> R<ObjId> {
-        if ty.len() > self.lim.max_string_bytes {
-            return Err(self.lim("dom-string"));
-        }
-        it.charge((ty.len() / 32) as u64)?;
-        if self.st.borrow().events.len() >= self.lim.max_events {
-            return Err(self.lim("dom-events"));
-        }
+    pub(crate) fn new_event_proto(&self, it: &mut E::Vm, ty: &str, bubbles: bool, cancelable: bool, composed: bool, proto: E::Obj) -> R<E, E::Obj> {
+        it.charge_o((ty.len() / 32) as u64)?;
         let o = self.obj(it, proto)?;
         let e = EventState {
             err: false,
@@ -81,24 +60,27 @@ impl Dom {
             dispatching: false,
             in_passive: false,
             phase: 0,
-            target: Value::Null,
-            current: Value::Null,
-            detail: Value::Null,
+            target: it.trace_value(E::null()),
+            current: it.trace_value(E::null()),
+            detail: it.trace_value(E::null()),
             path: Vec::new(),
             time: self.now_ms(),
-            related: Value::Null,
+            related: it.trace_value(E::null()),
             is_focus: false,
             is_submit: false,
             toggle: None,
             ui: None,
             trusted: false,
         };
-        self.st.borrow_mut().events.insert(o, e);
+        let mut st = self.st.borrow_mut();
+        st.events.insert(o, e);
+        let k = st.owners.key(crate::browser::Owner::Event(o));
+        it.set_host_owner_obj(o, k);
         Ok(o)
     }
 
     /// Run the dispatch algorithm. Gives whether the event was not canceled.
-    pub(crate) fn dispatch(&self, it: &mut Interp<'_>, target: Target, ev: ObjId) -> R<bool> {
+    pub(crate) fn dispatch(&self, it: &mut E::Vm, target: Target<E>, ev: E::Obj) -> R<E, bool> {
         let ty = {
             let mut st = self.st.borrow_mut();
             let e = st.events.get_mut(&ev).expect("event is registered");
@@ -110,24 +92,27 @@ impl Dom {
             e.ty.clone()
         };
         let prev = crate::browser_gaps::swap_event(self, Some(ev));
+        self.st.borrow_mut().hd.running.push(ev);
         let r = self.dispatch_inner(it, target, ev, &ty);
         let mut st = self.st.borrow_mut();
+        st.hd.running.pop();
         st.hd.event = prev;
         let e = st.events.get_mut(&ev).expect("event is registered");
         let not_canceled = !e.canceled;
-        (e.dispatching, e.stop, e.stop_imm, e.in_passive, e.phase, e.current) = (false, false, false, false, 0, Value::Null);
+        (e.dispatching, e.stop, e.stop_imm, e.in_passive, e.phase) = (false, false, false, false, 0);
+        it.store_value(&mut e.current, E::null());
         e.path.clear();
         r.map(|_| not_canceled)
     }
 
-    fn dispatch_inner(&self, it: &mut Interp<'_>, target: Target, ev: ObjId, ty: &str) -> R<()> {
+    fn dispatch_inner(&self, it: &mut E::Vm, target: Target<E>, ev: E::Obj, ty: &str) -> R<E, ()> {
         let mut path = vec![target];
         let mut quiet = false;
         if let Target::Node(n) = target {
             let doc = self.doc.borrow();
             let mut cur = n;
             while let Some(p) = doc.parent(cur) {
-                it.charge(1)?;
+                it.charge_o(1)?;
                 if path.len() > self.lim.max_tree_depth + 2 {
                     return Err(self.lim("dom-path"));
                 }
@@ -140,7 +125,7 @@ impl Dom {
             // The path ends at a shadow root. Not composed: that is the standard path. Composed: the standard goes on at the host and retargets, which
             // this host does not do, so the event is refused before any listener runs (never a wrong path).
             if doc.shadow_host(cur).is_some() && self.st.borrow().events[&ev].composed {
-                return Err(Error::Unsupported(unsupported("dispatch of a composed event across a shadow root (retargeting is not implemented)")));
+                return Err(Fault::Unsupported("dispatch of a composed event across a shadow root (retargeting is not implemented)"));
             }
             quiet = !doc.has_on_name();
         }
@@ -148,7 +133,7 @@ impl Dom {
         let bubbles = {
             let mut st = self.st.borrow_mut();
             let e = st.events.get_mut(&ev).expect("event is registered");
-            e.target = tv;
+            it.store_value(&mut e.target, tv);
             e.path = path.clone();
             e.bubbles
         };
@@ -171,58 +156,77 @@ impl Dom {
     }
 
     /// The listeners of `t` for this event, capturing or not, one turn.
-    fn fire(&self, it: &mut Interp<'_>, ev: ObjId, ty: &str, t: Target, phase: u8, capture: bool) -> R<()> {
-        // Most calls find no listener: they leave before the event is looked up.
-        let snapshot: Vec<Listener> = {
+    fn fire(&self, it: &mut E::Vm, ev: E::Obj, ty: &str, t: Target<E>, phase: u8, capture: bool) -> R<E, ()> {
+        // Most calls find no listener: they leave before the event is looked up. The callback is read at each turn, so the snapshot
+        // keeps only the flags.
+        let (first, rest) = {
             let st = self.st.borrow();
+            let Some(listeners) = st.listeners.get(&t) else { return Ok(()) };
             // A plain loop: the iterator chain keeps `Cloned::next` out of line, and its cost moves with unrelated code.
-            let mut list = Vec::new();
-            for l in st.listeners.get(&t).into_iter().flatten() {
+            let mut first = None;
+            let mut rest = Vec::new();
+            for l in listeners {
                 if l.capture == capture && *l.ty == *ty {
-                    list.push(l.clone());
+                    let turn = Turn { id: l.id, once: l.once, passive: l.passive, handler: l.handler };
+                    if first.is_none() {
+                        first = Some(turn);
+                    } else {
+                        rest.push(turn);
+                    }
                 }
             }
-            list
+            (first, rest)
         };
-        if snapshot.is_empty() || self.st.borrow().events[&ev].stop {
+        let Some(first) = first else {
+            return Ok(());
+        };
+        self.fire_snapshot(it, ev, ty, t, phase, first, rest)
+    }
+
+    #[inline(never)]
+    fn fire_snapshot(&self, it: &mut E::Vm, ev: E::Obj, ty: &str, t: Target<E>, phase: u8, first: Turn, rest: Vec<Turn>) -> R<E, ()> {
+        if self.st.borrow().events[&ev].stop {
             return Ok(());
         }
         let cur = self.target_value(it, t)?;
         {
             let mut st = self.st.borrow_mut();
             let e = st.events.get_mut(&ev).expect("event is registered");
-            (e.phase, e.current) = (phase, cur);
+            e.phase = phase;
+            it.store_value(&mut e.current, cur);
         }
-        for mut l in snapshot {
-            let raw = {
+        for l in std::iter::once(first).chain(rest) {
+            let (mut cb, raw) = {
                 let st = self.st.borrow();
                 if st.events[&ev].stop_imm {
                     break;
                 }
                 // A property handler is called with its value at its turn (a replacement is seen, a removal skips it).
-                match st.listeners.get(&t).and_then(|v| v.iter().find(|x| x.id == l.id)) {
-                    Some(x) => l.cb = x.cb,
+                let cb = match st.listeners.get(&t).and_then(|v| v.iter().find(|x| x.id == l.id)) {
+                    Some(x) => it.traced_value(&x.cb),
                     None => continue,
-                }
-                l.handler && !st.hd.raw.is_empty() && st.hd.raw.contains_key(&l.id)
+                };
+                (cb, l.handler && !st.hd.raw.is_empty() && st.hd.raw.contains_key(&l.id))
             };
             if raw {
-                match crate::browser_handlers::compile_slot(self, it, t, ty, l.id)? {
-                    Value::Object(f) => l.cb = f,
-                    _ => continue,
+                let f = crate::browser_handlers::compile_slot(self, it, t, ty, l.id)?;
+                if matches!(E::kind(f), Val::Object(_)) {
+                    cb = f;
+                } else {
+                    continue;
                 }
             }
             if l.once {
                 self.remove_listener(t, l.id);
             }
             self.st.borrow_mut().events.get_mut(&ev).expect("event is registered").in_passive = l.passive;
-            it.charge(1)?;
+            it.charge_o(1)?;
             self.st.borrow_mut().ui.epoch += 1;
-            let r = if l.handler { self.call_handler(it, t, &l, cur, ev) } else { self.call_listener(it, &l, cur, Value::Object(ev)) };
+            let r = if l.handler { self.call_handler(it, t, ty, cb, cur, ev) } else { self.call_listener(it, cb, cur, E::obj_raw(ev)) };
             self.st.borrow_mut().events.get_mut(&ev).expect("event is registered").in_passive = false;
             match r {
                 Ok(_) => {}
-                Err(Error::Throw(v)) => self.report(it, v, ty, t),
+                Err(Fault::Throw(v)) => self.report(it, v, ty, t),
                 Err(e) => return Err(e),
             }
             if self.st.borrow().driver {
@@ -232,13 +236,13 @@ impl Dom {
         Ok(())
     }
 
-    pub(crate) fn remove_listener(&self, t: Target, id: u64) {
+    pub(crate) fn remove_listener(&self, t: Target<E>, id: u64) {
         let mut st = self.st.borrow_mut();
         if let Some(v) = st.listeners.get_mut(&t)
             && let Some(i) = v.iter().position(|l| l.id == id)
         {
             v.remove(i);
-            if v.is_empty() {
+            if v.removable() {
                 st.listeners.remove(&t);
             }
             st.n_listeners -= 1;
@@ -249,16 +253,16 @@ impl Dom {
     /// the current target, and a return value of `false` sets the canceled flag (as `preventDefault` would).
     /// Two cases differ: the `error` handler of `window` for an `ErrorEvent` gets `(message, filename, lineno, colno, error)` and `true`
     /// cancels; code of a content attribute looks its names up in the element, its form owner and the document first.
-    fn call_handler(&self, it: &mut Interp<'_>, t: Target, l: &Listener, this: Value, ev: ObjId) -> V {
-        let cb = Value::Object(l.cb);
+    fn call_handler(&self, it: &mut E::Vm, t: Target<E>, ty: &str, cb: E::Raw, this: E::Raw, ev: E::Obj) -> V<E> {
+        let Val::Object(f) = E::kind(cb) else { return Ok(E::undef()) };
         if !it.is_callable_value(cb) {
-            return Ok(Value::Undefined);
+            return Ok(E::undef());
         }
-        if (matches!(t, Target::Window) && &*l.ty == "error") || it.is_scoped_function(l.cb) {
-            return self.call_handler_special(it, t, l, this, ev);
+        if (matches!(t, Target::Window) && ty == "error") || it.is_scoped_function(f) {
+            return self.call_handler_special(it, t, ty, f, this, ev);
         }
-        let r = it.call(cb, this, &[Value::Object(ev)])?;
-        if matches!(r, Value::Bool(false)) && !(matches!(t, Target::Window) && &*l.ty == "beforeunload") {
+        let r = it.call_o(cb, this, &[E::obj_raw(ev)])?;
+        if matches!(E::kind(r), Val::Bool(false)) && !(matches!(t, Target::Window) && ty == "beforeunload") {
             let mut st = self.st.borrow_mut();
             let e = st.events.get_mut(&ev).expect("event is registered");
             e.canceled |= e.cancelable && !e.in_passive;
@@ -268,22 +272,22 @@ impl Dom {
 
     /// `call_handler` for the `error` handler of `window` or code of a content attribute.
     #[inline(never)]
-    fn call_handler_special(&self, it: &mut Interp<'_>, t: Target, l: &Listener, this: Value, ev: ObjId) -> V {
-        let cb = Value::Object(l.cb);
-        let win_err = matches!(t, Target::Window) && &*l.ty == "error" && self.st.borrow().events[&ev].err;
-        let scope = if it.is_scoped_function(l.cb) { crate::browser_handlers::scope_of(self, it, t)? } else { Vec::new() };
-        let mut args = [Value::Object(ev); 5];
+    fn call_handler_special(&self, it: &mut E::Vm, t: Target<E>, ty: &str, f: E::Obj, this: E::Raw, ev: E::Obj) -> V<E> {
+        let cb = E::obj_raw(f);
+        let win_err = matches!(t, Target::Window) && ty == "error" && self.st.borrow().events[&ev].err;
+        let scope = if it.is_scoped_function(f) { crate::browser_handlers::scope_of(self, it, t)? } else { Vec::new() };
+        let mut args = [E::obj_raw(ev); 5];
         let n = if win_err {
             for (i, name) in ["message", "filename", "lineno", "colno", "error"].into_iter().enumerate() {
                 let k = self.key(it, name)?;
-                args[i] = it.get_value(Value::Object(ev), k)?;
+                args[i] = it.get_value(E::obj_raw(ev), k)?;
             }
             5
         } else {
             1
         };
-        let r = if scope.is_empty() { it.call(cb, this, &args[..n])? } else { it.call_scoped(cb, this, &args[..n], &scope)? };
-        if matches!(r, Value::Bool(b) if b == win_err) && !(matches!(t, Target::Window) && &*l.ty == "beforeunload") {
+        let r = if scope.is_empty() { it.call_o(cb, this, &args[..n])? } else { it.call_scoped_o(cb, this, &args[..n], &scope)? };
+        if matches!(E::kind(r), Val::Bool(b) if b == win_err) && !(matches!(t, Target::Window) && ty == "beforeunload") {
             let mut st = self.st.borrow_mut();
             let e = st.events.get_mut(&ev).expect("event is registered");
             e.canceled |= e.cancelable && !e.in_passive;
@@ -291,26 +295,25 @@ impl Dom {
         Ok(r)
     }
 
-    fn call_listener(&self, it: &mut Interp<'_>, l: &Listener, this: Value, ev: Value) -> V {
-        let cb = Value::Object(l.cb);
+    fn call_listener(&self, it: &mut E::Vm, cb: E::Raw, this: E::Raw, ev: E::Raw) -> V<E> {
         if it.is_callable_value(cb) {
-            return it.call(cb, this, &[ev]);
+            return it.call_o(cb, this, &[ev]);
         }
         let k = self.key(it, "handleEvent")?;
         let f = it.get_value(cb, k)?;
         if !it.is_callable_value(f) {
-            return Err(it.type_error("The event listener's handleEvent is not a function"));
+            return Err(it.type_error_o("The event listener's handleEvent is not a function"));
         }
-        it.call(f, cb, &[ev])
+        it.call_o(f, cb, &[ev])
     }
 
     /// Keep the text of a listener exception. It reads data properties only, so no JS runs.
-    pub(crate) fn report(&self, it: &mut Interp<'_>, thrown: Value, ty: &str, t: Target) {
+    pub(crate) fn report(&self, it: &mut E::Vm, thrown: E::Raw, ty: &str, t: Target<E>) {
         let message = self.error_text(it, thrown);
         let mut diagnostic = self.error_text_inner(it, thrown, true);
         if let Some(frames) = diagnostic.find("\n    at ") {
             diagnostic = format!("{message}{}", &diagnostic[frames..]);
-            let cap = self.lim.max_string_bytes.min(4096);
+            let cap = 4096usize;
             let mut end = diagnostic.len().min(cap);
             while !diagnostic.is_char_boundary(end) { end -= 1; }
             diagnostic.truncate(end);
@@ -325,7 +328,7 @@ impl Dom {
     }
 
     /// An uncaught exception: the `error` event of `window` (HTML "report an exception"), when something listens. An exception in it is not reported again.
-    fn window_error(&self, it: &mut Interp<'_>, thrown: Value, text: &str) {
+    fn window_error(&self, it: &mut E::Vm, thrown: E::Raw, text: &str) {
         crate::browser_handlers::sync(self, Target::Window, "error");
         {
             let st = self.st.borrow();
@@ -341,13 +344,13 @@ impl Dom {
     }
 
     /// `name: message` of an error object, or the text of the thrown value. It reads data properties only, so no JS runs.
-    pub(crate) fn error_text(&self, it: &mut Interp<'_>, thrown: Value) -> String {
+    pub(crate) fn error_text(&self, it: &mut E::Vm, thrown: E::Raw) -> String {
         self.error_text_inner(it, thrown, false)
     }
 
     #[cold]
-    fn error_text_inner(&self, it: &mut Interp<'_>, thrown: Value, stack: bool) -> String {
-        let cap = self.lim.max_string_bytes.min(4096);
+    fn error_text_inner(&self, it: &mut E::Vm, thrown: E::Raw, stack: bool) -> String {
+        let cap = 4096usize;
         let append = |out: &mut String, units: &[u16]| {
             for c in char::decode_utf16(units.iter().copied()) {
                 let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
@@ -355,17 +358,18 @@ impl Dom {
                 out.push(c);
             }
         };
-        let text = |it: &mut Interp<'_>, out: &mut String, o: ObjId, key: &str| {
-            let Ok(k) = it.heap.key_from_str(key) else { return };
-            if let Ok(Get::Value(Value::String(s))) = it.heap.get(o, k)
-                && let Ok(units) = it.heap.str_units(s)
+        let text = |it: &mut E::Vm, out: &mut String, o: E::Obj, key: &str| {
+            let Ok(k) = it.h_key(key) else { return };
+            if let Ok(Got::Value(v)) = it.h_get(o, k)
+                && let Val::String(s) = E::kind(v)
+                && let Ok(units) = it.h_str_units(s)
             {
-                append(out, units);
+                append(out, &units);
             }
         };
         let mut message = String::new();
-        match thrown {
-            Value::Object(o) => {
+        match E::kind(thrown) {
+            Val::Object(o) => {
                 if stack {
                     text(it, &mut message, o, "stack");
                     if !message.is_empty() { return message; }
@@ -374,14 +378,14 @@ impl Dom {
                 append(&mut message, &[58, 32]);
                 text(it, &mut message, o, "message");
             }
-            Value::String(s) => if let Ok(units) = it.heap.str_units(s) { append(&mut message, units); },
-            Value::Symbol(_) => append(&mut message, &[83, 121, 109, 98, 111, 108]),
-            v => append(&mut message, &it.display(v).encode_utf16().collect::<Vec<_>>()),
+            Val::String(s) => if let Ok(units) = it.h_str_units(s) { append(&mut message, &units); },
+            Val::Symbol(_) => append(&mut message, &[83, 121, 109, 98, 111, 108]),
+            _ => append(&mut message, &it.display_o(thrown).encode_utf16().collect::<Vec<_>>()),
         }
         message
     }
 
-    fn record_report(&self, t: Target, ty: &str, message: String) {
+    fn record_report(&self, t: Target<E>, ty: &str, message: String) {
         let target = match t {
             Target::Window => "window".to_string(),
             Target::Obj(_) => "object".to_string(),
@@ -405,244 +409,288 @@ impl Dom {
 
 // ------------------------------------------------------------------------------------------ constructors
 
-pub(crate) fn init_flag(d: &Dom, it: &mut Interp<'_>, init: Value, name: &str) -> R<bool> {
-    let k = d.key(it, name)?;
-    let v = it.get_value(init, k)?;
-    it.to_js_bool(v)
+pub(crate) fn init_flag_s<'s, E: Eng>(s: &mut Sc<'s, E>, init: Local<'s>, name: &str) -> Res<'s, bool> {
+    s.get_bool_str(init, name)
 }
 
-fn make_event(d: &Dom, it: &mut Interp<'_>, a: &[Value], custom: bool) -> V {
+fn make_event<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, custom: bool) -> Res<'s, Local<'s>> {
     if a.is_empty() {
-        return Err(it.type_error("Failed to construct 'Event': 1 argument required, but only 0 present."));
+        return Err(s.type_error("Failed to construct 'Event': 1 argument required, but only 0 present."));
     }
-    let ty = d.string_arg(it, a[0])?;
-    let init = arg(a, 1);
-    let (mut bubbles, mut cancelable, mut composed, mut detail) = (false, false, false, Value::Null);
-    match init {
-        Value::Undefined | Value::Null => {}
-        Value::Object(_) => {
-            bubbles = init_flag(d, it, init, "bubbles")?;
-            cancelable = init_flag(d, it, init, "cancelable")?;
-            composed = init_flag(d, it, init, "composed")?;
+    let ty = d.arg_str_s(s, a, 0)?;
+    let init = arg_s::<E>(s, a, 1);
+    let (mut bubbles, mut cancelable, mut composed, mut detail) = (false, false, false, None);
+    match s.type_of(init) {
+        Type::Undefined | Type::Null => {}
+        Type::Object | Type::Function => {
+            bubbles = init_flag_s::<E>(s, init, "bubbles")?;
+            cancelable = init_flag_s::<E>(s, init, "cancelable")?;
+            composed = init_flag_s::<E>(s, init, "composed")?;
             if custom {
-                let k = d.key(it, "detail")?;
-                detail = it.get_value(init, k)?;
-                if matches!(detail, Value::Undefined) { detail = Value::Null; }
+                let v = s.get_str(init, "detail")?;
+                detail = Some(if s.type_of(v) == Type::Undefined { s.null() } else { v });
             }
         }
-        _ => return Err(it.type_error("The event initializer is not an object.")),
+        _ => return Err(s.type_error("The event initializer is not an object.")),
     }
     // A custom event passes its detail (`null` at least); a plain one passes `undefined`.
-    let proto = it.host_proto_from_new_target(if custom { d.p().custom } else { d.p().event })?;
-    let e = d.new_event_proto(it, &ty, bubbles, cancelable, composed, proto)?;
-    if custom {
-        d.st.borrow_mut().events.get_mut(&e).expect("just made").detail = detail;
+    let default = d.obj_local(s, if custom { d.p().custom } else { d.p().event });
+    let proto = s.proto_from_new_target(default)?;
+    let proto = obj_id::<E>(s, proto).expect("a prototype is an object");
+    let e = old::<E, _>(s, |it| d.new_event_proto(it, &ty, bubbles, cancelable, composed, proto))?;
+    if let Some(v) = detail {
+        s.store(&mut d.st.borrow_mut().events.get_mut(&e).expect("just made").detail, v);
     }
-    Ok(Value::Object(e))
+    Ok(d.obj_local(s, e))
 }
 
-pub(crate) fn event_ctor(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
-    make_event(d, it, a, false)
+pub(crate) fn event_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    make_event(d, s, a, false)
 }
 
-pub(crate) fn custom_event_ctor(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
-    make_event(d, it, a, true)
+pub(crate) fn custom_event_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    make_event(d, s, a, true)
 }
 
-pub(crate) fn event_target_ctor(d: &Dom, it: &mut Interp<'_>, _: Value, _: &[Value]) -> V {
-    if d.st.borrow().by_obj.len() >= d.lim.max_wrappers {
-        return Err(d.lim("dom-wrappers"));
-    }
-    let proto = it.host_proto_from_new_target(d.p().et)?;
-    let o = d.obj(it, proto)?;
-    d.st.borrow_mut().by_obj.insert(o, Target::Obj(o));
-    Ok(Value::Object(o))
+pub(crate) fn event_target_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let default = d.obj_local(s, d.p().et);
+    let proto = s.proto_from_new_target(default)?;
+    let proto = obj_id::<E>(s, proto).expect("a prototype is an object");
+    let o = d.obj_s(s, proto)?;
+    d.st.borrow_mut().add_target(s.engine(), o, crate::browser::Owner::Target(Target::Obj(o)));
+    Ok(d.obj_local(s, o))
 }
 
 // ------------------------------------------------------------------------------------------ EventTarget
 
-pub(crate) fn add_event_listener(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let t = d.target_of(it, this)?;
-    let ty = d.string_arg(it, arg(a, 0))?;
-    let cb = match arg(a, 1) {
-        Value::Null | Value::Undefined => return Ok(Value::Undefined),
-        Value::Object(o) => o,
-        _ => return Err(it.type_error("Failed to execute 'addEventListener': parameter 2 is not of type 'Object'.")),
+impl<E: Eng> Dom<E> {
+    /// `target_of` on a local.
+    fn target_of_s<'s>(&self, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, Target<E>> {
+        match obj_id::<E>(s, this) {
+            Some(o) => match self.st.borrow().by_obj.get(&o) {
+                Some(&t) => Ok(t),
+                None => Err(s.type_error("Illegal invocation")),
+            },
+            None if is_nullish::<E>(s, this) => Ok(Target::Window),
+            None => Err(s.type_error("Illegal invocation")),
+        }
+    }
+
+    /// `target_value` as a local.
+    pub(crate) fn target_local<'s>(&self, s: &mut Sc<'s, E>, t: Target<E>) -> Res<'s, Local<'s>> {
+        match t {
+            Target::Window => Ok(s.global()),
+            Target::Node(n) => self.wrap_s(s, n),
+            Target::Obj(o) => Ok(self.obj_local(s, o)),
+        }
+    }
+
+    /// `event_of` on a local.
+    pub(crate) fn event_of_s<'s>(&self, s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, E::Obj> {
+        match obj_id::<E>(s, v).filter(|o| self.st.borrow().events.contains_key(o)) {
+            Some(o) => Ok(o),
+            None => Err(s.type_error("Illegal invocation")),
+        }
+    }
+}
+
+pub(crate) fn add_event_listener<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let t = d.target_of_s(s, this)?;
+    let ty = d.arg_str_s(s, a, 0)?;
+    let cbl = arg_s::<E>(s, a, 1);
+    let cb = match obj_id::<E>(s, cbl) {
+        Some(o) => o,
+        None if is_nullish::<E>(s, cbl) => return Ok(s.undefined()),
+        None => return Err(s.type_error("Failed to execute 'addEventListener': parameter 2 is not of type 'Object'.")),
     };
-    let (mut capture, mut once, mut passive, mut signal) = (false, false, false, None);
-    match arg(a, 2) {
-        opts @ Value::Object(_) => {
-            capture = init_flag(d, it, opts, "capture")?;
-            once = init_flag(d, it, opts, "once")?;
-            passive = init_flag(d, it, opts, "passive")?;
-            let k = d.key(it, "signal")?;
-            match it.get_value(opts, k)? {
-                Value::Undefined => {}
-                Value::Object(o) if d.is_signal(o) => signal = Some(o),
-                _ => return Err(it.type_error("Failed to execute 'addEventListener' on 'EventTarget': Failed to read the 'signal' property from 'AddEventListenerOptions': Failed to convert value to 'AbortSignal'.")),
+    let (mut once, mut passive, mut signal) = (false, false, None);
+    let opts = arg_s::<E>(s, a, 2);
+    let capture;
+    if is_object::<E>(s, opts) {
+        capture = init_flag_s::<E>(s, opts, "capture")?;
+        once = init_flag_s::<E>(s, opts, "once")?;
+        passive = init_flag_s::<E>(s, opts, "passive")?;
+        let sg = s.get_str(opts, "signal")?;
+        if s.type_of(sg) != Type::Undefined {
+            match obj_id::<E>(s, sg).filter(|&o| d.is_signal(o)) {
+                Some(o) => signal = Some(o),
+                None => return Err(s.type_error("Failed to execute 'addEventListener' on 'EventTarget': Failed to read the 'signal' property from 'AddEventListenerOptions': Failed to convert value to 'AbortSignal'.")),
             }
         }
-        Value::Undefined | Value::Null => {}
-        v => capture = it.to_js_bool(v)?,
+    } else {
+        capture = s.to_boolean(opts);
     }
-    if let Some(s) = signal
-        && d.signal_state(s).is_some_and(|s| s.0)
+    if let Some(sg) = signal
+        && d.signal_state(sg).is_some_and(|x| x.0)
     {
-        return Ok(Value::Undefined);
+        return Ok(s.undefined());
     }
     crate::browser_handlers::sync_all(d, t);
+    let traced = s.trace_ref(cbl);
     let mut guard = d.st.borrow_mut();
     let st = &mut *guard;
     let list = st.listeners.entry(t).or_default();
-    if list.iter().any(|l| *l.ty == *ty && !l.handler && l.cb == cb && l.capture == capture) {
-        return Ok(Value::Undefined);
-    }
-    if st.n_listeners >= d.lim.max_listeners {
-        return Err(d.lim("dom-listeners"));
-    }
-    if list.len() >= d.lim.max_listeners_per_target {
-        return Err(d.lim("dom-listeners-per-target"));
+    if list.iter().any(|l| *l.ty == *ty && !l.handler && matches!(E::kind(*l.cb.raw()), Val::Object(x) if x == cb) && l.capture == capture) {
+        return Ok(s.undefined());
     }
     st.next_id += 1;
     let id = st.next_id;
-    list.push(Listener { id, ty: Rc::from(ty.as_str()), cb, capture, once, passive, handler: false });
+    list.push(Listener { id, ty: Rc::from(ty.as_str()), cb: traced, capture, once, passive, handler: false });
     st.n_listeners += 1;
+    d.own(&mut st.owners, s.engine(), t, list);
     drop(guard);
-    if let Some(s) = signal
-        && let Err(e) = d.signal_add_algo(s, crate::browser_abort::Algo::Remove(t, id))
+    if let Some(sg) = signal
+        && let Err(e) = d.signal_add_algo(sg, crate::browser_abort::Algo::Remove(t, id))
     {
         d.remove_listener(t, id);
-        return Err(e);
+        return Err(lift_err::<E>(s, e));
     }
-    Ok(Value::Undefined)
+    Ok(s.undefined())
 }
 
-pub(crate) fn remove_event_listener(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let t = d.target_of(it, this)?;
-    let ty = d.string_arg(it, arg(a, 0))?;
-    let Value::Object(cb) = arg(a, 1) else { return Ok(Value::Undefined) };
-    let capture = match arg(a, 2) {
-        opts @ Value::Object(_) => init_flag(d, it, opts, "capture")?,
-        v => it.to_js_bool(v)?,
-    };
-    let found = d.st.borrow().listeners.get(&t).and_then(|v| v.iter().find(|l| !l.handler && *l.ty == *ty && l.cb == cb && l.capture == capture).map(|l| l.id));
+pub(crate) fn remove_event_listener<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let t = d.target_of_s(s, this)?;
+    let ty = d.arg_str_s(s, a, 0)?;
+    let cbl = arg_s::<E>(s, a, 1);
+    let Some(cb) = obj_id::<E>(s, cbl) else { return Ok(s.undefined()) };
+    let opts = arg_s::<E>(s, a, 2);
+    let capture = if is_object::<E>(s, opts) { init_flag_s::<E>(s, opts, "capture")? } else { s.to_boolean(opts) };
+    let found = d.st.borrow().listeners.get(&t).and_then(|v| v.iter().find(|l| !l.handler && *l.ty == *ty && matches!(E::kind(*l.cb.raw()), Val::Object(x) if x == cb) && l.capture == capture).map(|l| l.id));
     if let Some(id) = found {
         d.remove_listener(t, id);
     }
-    Ok(Value::Undefined)
+    Ok(s.undefined())
 }
 
-pub(crate) fn dispatch_event(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let t = d.target_of(it, this)?;
-    let Value::Object(e) = arg(a, 0) else { return Err(it.type_error("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.")) };
-    if !d.st.borrow().events.contains_key(&e) {
-        return Err(it.type_error("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'."));
-    }
-    Ok(Value::Bool(d.dispatch(it, t, e)?))
+pub(crate) fn dispatch_event<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let t = d.target_of_s(s, this)?;
+    let el = arg_s::<E>(s, a, 0);
+    let Some(e) = obj_id::<E>(s, el).filter(|e| d.st.borrow().events.contains_key(e)) else {
+        return Err(s.type_error("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'."));
+    };
+    let not_canceled = old::<E, _>(s, |it| d.dispatch(it, t, e))?;
+    Ok(s.boolean(not_canceled))
 }
 
 // ------------------------------------------------------------------------------------------ Event
 
-fn with_event<T>(d: &Dom, it: &mut Interp<'_>, this: Value, f: impl FnOnce(&mut EventState) -> T) -> R<T> {
-    let o = d.event_of(it, this)?;
+fn with_event<'s, T, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, f: impl FnOnce(&mut EventState<E>) -> T) -> Res<'s, T> {
+    let o = d.event_of_s(s, this)?;
     Ok(f(d.st.borrow_mut().events.get_mut(&o).expect("checked")))
 }
 
-pub(crate) fn event_type(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let ty = with_event(d, it, this, |e| e.ty.clone())?;
-    d.js_str(it, &ty)
+/// A traced value of the event `this`.
+pub(crate) fn event_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, f: impl FnOnce(&EventState<E>) -> &bare_js_api::Traced<E::Raw>) -> Res<'s, Local<'s>> {
+    let o = d.event_of_s(s, this)?;
+    let st = d.st.borrow();
+    Ok(s.traced(f(&st.events[&o])))
 }
 
-pub(crate) fn event_target(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| e.target)
+/// A boolean field of the event `this`.
+fn event_flag<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, f: impl FnOnce(&mut EventState<E>) -> bool) -> Res<'s, Local<'s>> {
+    let b = with_event(d, s, this, f)?;
+    Ok(s.boolean(b))
 }
 
-pub(crate) fn event_current_target(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| e.current)
+pub(crate) fn event_type<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let ty = with_event(d, s, this, |e| e.ty.clone())?;
+    d.js_str_s(s, &ty)
 }
 
-pub(crate) fn event_phase(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| Value::Number(e.phase as f64))
+pub(crate) fn event_target<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    event_value(d, s, this, |e| &e.target)
 }
 
-pub(crate) fn event_bubbles(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| Value::Bool(e.bubbles))
+pub(crate) fn event_current_target<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    event_value(d, s, this, |e| &e.current)
 }
 
-pub(crate) fn event_cancelable(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| Value::Bool(e.cancelable))
+pub(crate) fn event_phase<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let p = with_event(d, s, this, |e| e.phase)?;
+    Ok(s.number(p as f64))
 }
 
-pub(crate) fn event_composed(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| Value::Bool(e.composed))
+pub(crate) fn event_bubbles<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    event_flag(d, s, this, |e| e.bubbles)
 }
 
-pub(crate) fn event_default_prevented(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| Value::Bool(e.canceled))
+pub(crate) fn event_cancelable<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    event_flag(d, s, this, |e| e.cancelable)
+}
+
+pub(crate) fn event_composed<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    event_flag(d, s, this, |e| e.composed)
+}
+
+pub(crate) fn event_default_prevented<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    event_flag(d, s, this, |e| e.canceled)
 }
 
 /// True for the events of the window input (`browser_ui.rs`), false for all others.
-pub(crate) fn event_is_trusted(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| Value::Bool(e.trusted))
+pub(crate) fn event_is_trusted<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    event_flag(d, s, this, |e| e.trusted)
 }
 
-pub(crate) fn event_time_stamp(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| Value::Number(e.time))
+pub(crate) fn event_time_stamp<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let t = with_event(d, s, this, |e| e.time)?;
+    Ok(s.number(t))
 }
 
 /// `Event.srcElement`: the legacy name of `target`.
-pub(crate) fn event_src_element(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    event_target(d, it, this, a)
+pub(crate) fn event_src_element<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    event_target(d, s, this, a)
 }
 
 /// `Event.returnValue`: `!defaultPrevented`. Setting it to `false` is `preventDefault()`; `true` does nothing.
-pub(crate) fn event_return_value(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| Value::Bool(!e.canceled))
+pub(crate) fn event_return_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    event_flag(d, s, this, |e| !e.canceled)
 }
 
-pub(crate) fn set_event_return_value(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let keep = it.to_js_bool(a.first().copied().unwrap_or(Value::Undefined))?;
-    with_event(d, it, this, |e| e.canceled |= !keep && e.cancelable && !e.in_passive)?;
-    Ok(Value::Undefined)
+pub(crate) fn set_event_return_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let v = arg_s::<E>(s, a, 0);
+    let keep = s.to_boolean(v);
+    with_event(d, s, this, |e| e.canceled |= !keep && e.cancelable && !e.in_passive)?;
+    Ok(s.undefined())
 }
 
 /// `Event.cancelBubble`: whether propagation is stopped. Setting it to `true` is `stopPropagation()`; `false` does nothing.
-pub(crate) fn event_cancel_bubble(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| Value::Bool(e.stop))
+pub(crate) fn event_cancel_bubble<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    event_flag(d, s, this, |e| e.stop)
 }
 
-pub(crate) fn set_event_cancel_bubble(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let on = it.to_js_bool(a.first().copied().unwrap_or(Value::Undefined))?;
-    with_event(d, it, this, |e| e.stop |= on)?;
-    Ok(Value::Undefined)
+pub(crate) fn set_event_cancel_bubble<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let v = arg_s::<E>(s, a, 0);
+    let on = s.to_boolean(v);
+    with_event(d, s, this, |e| e.stop |= on)?;
+    Ok(s.undefined())
 }
 
-pub(crate) fn prevent_default(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| e.canceled |= e.cancelable && !e.in_passive)?;
-    Ok(Value::Undefined)
+pub(crate) fn prevent_default<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    with_event(d, s, this, |e| e.canceled |= e.cancelable && !e.in_passive)?;
+    Ok(s.undefined())
 }
 
-pub(crate) fn stop_propagation(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| e.stop = true)?;
-    Ok(Value::Undefined)
+pub(crate) fn stop_propagation<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    with_event(d, s, this, |e| e.stop = true)?;
+    Ok(s.undefined())
 }
 
-pub(crate) fn stop_immediate_propagation(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| (e.stop, e.stop_imm) = (true, true))?;
-    Ok(Value::Undefined)
+pub(crate) fn stop_immediate_propagation<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    with_event(d, s, this, |e| (e.stop, e.stop_imm) = (true, true))?;
+    Ok(s.undefined())
 }
 
-pub(crate) fn composed_path(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let path = with_event(d, it, this, |e| e.path.clone())?;
+pub(crate) fn composed_path<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let path = with_event(d, s, this, |e| e.path.clone())?;
     let mut vals = Vec::with_capacity(path.len());
     for t in path {
-        vals.push(d.target_value(it, t)?);
+        vals.push(d.target_local(s, t)?);
     }
-    it.array_from(&vals)
+    s.new_array(&vals)
 }
 
-pub(crate) fn custom_detail(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_event(d, it, this, |e| e.detail)
+pub(crate) fn custom_detail<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    event_value(d, s, this, |e| &e.detail)
 }
 
 // ------------------------------------------------------------------------------------------ createEvent
@@ -650,47 +698,54 @@ pub(crate) fn custom_detail(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Valu
 /// `document.createEvent(name)` (DOM Standard, legacy): an event with an empty type that `initEvent` or `initCustomEvent` sets. The name is
 /// not case sensitive. `UIEvent` and `UIEvents` give a plain `Event`, because bare has no `UIEvent` interface. The event is not marked
 /// uninitialized: dispatching it before `initEvent` sends an event of type `""`.
-pub(crate) fn create_event(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
+pub(crate) fn create_event<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     if a.is_empty() {
-        return Err(it.type_error("Failed to execute 'createEvent' on 'Document': 1 argument required, but only 0 present."));
+        return Err(s.type_error("Failed to execute 'createEvent' on 'Document': 1 argument required, but only 0 present."));
     }
-    let name = d.string_arg(it, a[0])?;
-    let empty = d.js_str(it, "")?;
-    match name.to_ascii_lowercase().as_str() {
-        "event" | "events" | "htmlevents" | "svgevents" | "uievent" | "uievents" => Ok(Value::Object(d.new_event(it, "", false, false, false, None)?)),
-        "customevent" => Ok(Value::Object(d.new_event(it, "", false, false, false, Some(Value::Null))?)),
-        "mouseevent" | "mouseevents" => crate::browser_uievent::ctor::<0>(d, it, Value::Undefined, &[empty]),
-        "keyboardevent" => crate::browser_uievent::ctor::<2>(d, it, Value::Undefined, &[empty]),
-        _ => Err(d.dom_err(it, "NotSupportedError", &format!("Failed to execute 'createEvent' on 'Document': The provided event type ('{name}') is invalid."))),
-    }
+    let name = d.arg_str_s(s, a, 0)?;
+    let o = match name.to_ascii_lowercase().as_str() {
+        "event" | "events" | "htmlevents" | "svgevents" | "uievent" | "uievents" => old::<E, _>(s, |it| d.new_event(it, "", false, false, false, None))?,
+        "customevent" => old::<E, _>(s, |it| d.new_event(it, "", false, false, false, Some(E::null())))?,
+        "mouseevent" | "mouseevents" => return crate::browser_uievent::ctor_empty::<0, _>(d, s),
+        "keyboardevent" => return crate::browser_uievent::ctor_empty::<2, _>(d, s),
+        _ => return Err(d.dom_err_s(s, "NotSupportedError", &format!("Failed to execute 'createEvent' on 'Document': The provided event type ('{name}') is invalid."))),
+    };
+    Ok(d.obj_local(s, o))
 }
 
 /// `event.initEvent(type, bubbles, cancelable)` and, with a fourth argument, `initCustomEvent`. Nothing happens while the event dispatches.
-fn init(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value], what: &str, detail: bool) -> V {
+fn init<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>, what: &str, detail: bool) -> Res<'s, Local<'s>> {
     if a.is_empty() {
-        return Err(it.type_error(&format!("Failed to execute '{what}' on '{}': 1 argument required, but only 0 present.", if detail { "CustomEvent" } else { "Event" })));
+        return Err(s.type_error(&format!("Failed to execute '{what}' on '{}': 1 argument required, but only 0 present.", if detail { "CustomEvent" } else { "Event" })));
     }
-    let ty = d.string_arg(it, a[0])?;
-    let (bubbles, cancelable) = (it.to_js_bool(arg(a, 1))?, it.to_js_bool(arg(a, 2))?);
-    with_event(d, it, this, |e| {
-        if !e.dispatching {
-            (e.ty, e.bubbles, e.cancelable) = (Rc::from(ty.as_str()), bubbles, cancelable);
-            (e.stop, e.stop_imm, e.canceled, e.trusted, e.target) = (false, false, false, false, Value::Null);
-            if detail {
-                e.detail = match arg(a, 3) {
-                    Value::Undefined => Value::Null,
-                    v => v,
-                };
-            }
+    let ty = d.arg_str_s(s, a, 0)?;
+    let (b, c) = (arg_s::<E>(s, a, 1), arg_s::<E>(s, a, 2));
+    let (bubbles, cancelable) = (s.to_boolean(b), s.to_boolean(c));
+    let o = d.event_of_s(s, this)?;
+    let null = s.null();
+    let dl = if detail {
+        let v = arg_s::<E>(s, a, 3);
+        if s.type_of(v) == Type::Undefined { null } else { v }
+    } else {
+        null
+    };
+    let mut st = d.st.borrow_mut();
+    let e = st.events.get_mut(&o).expect("checked");
+    if !e.dispatching {
+        (e.ty, e.bubbles, e.cancelable) = (Rc::from(ty.as_str()), bubbles, cancelable);
+        (e.stop, e.stop_imm, e.canceled, e.trusted) = (false, false, false, false);
+        s.store(&mut e.target, null);
+        if detail {
+            s.store(&mut e.detail, dl);
         }
-    })?;
-    Ok(Value::Undefined)
+    }
+    Ok(s.undefined())
 }
 
-pub(crate) fn init_event(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    init(d, it, this, a, "initEvent", false)
+pub(crate) fn init_event<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    init(d, s, this, a, "initEvent", false)
 }
 
-pub(crate) fn init_custom_event(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    init(d, it, this, a, "initCustomEvent", true)
+pub(crate) fn init_custom_event<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    init(d, s, this, a, "initCustomEvent", true)
 }

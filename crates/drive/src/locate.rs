@@ -58,7 +58,7 @@ pub enum Locator {
     Placeholder(Text),
     /// A ref from a snapshot (`ref=e7`): the run resolves it, not `find`.
     Ref(u32),
-    /// The match of the locator at this index, from 0, in tree order (`css="a" nth=1`).
+    /// The rendered match number N (from 0, in tree order) of a locator: `css="a.title" nth=0`.
     Nth(Box<Locator>, usize),
 }
 
@@ -90,43 +90,49 @@ pub fn norm(s: &str) -> String {
 
 /// The elements that `loc` names in the document of now.
 pub fn find(page: &mut Page, loc: &Locator) -> Result<Found, String> {
-    find_in(page, loc, None)
+    find_in(page, loc, None, None)
 }
 
-/// The elements that `loc` names, and with `scope` only those that are inside an element of that CSS selector (or are one).
-pub fn find_in(page: &mut Page, loc: &Locator, scope: Option<&str>) -> Result<Found, String> {
-    if let Locator::Nth(inner, n) = loc {
-        let all = find_in(page, inner, scope)?;
-        // Past the last match, `hidden` stays 0: the failure is "no match", not "hidden".
-        let hidden = if all.shown.is_empty() { all.hidden } else { 0 };
-        return Ok(Found { shown: all.shown.get(*n).copied().into_iter().collect(), hidden });
-    }
-    if let Locator::Css(sel) = loc {
-        return Ok(Found { shown: page.query_all(sel)?, hidden: 0 });
+/// Find within the intersection of a CSS scope and a resolved scope, when supplied.
+pub(crate) fn find_in(page: &mut Page, loc: &Locator, css_scope: Option<&str>, root: Option<NodeId>) -> Result<Found, String> {
+    if let Locator::Nth(l, n) = loc {
+        let f = find_in(page, l, css_scope, root)?;
+        return Ok(Found { shown: f.shown.get(*n).copied().into_iter().collect(), hidden: f.hidden });
     }
     if let Locator::Ref(r) = loc {
         return Err(format!("ref=e{r} needs a live session with a snapshot"));
     }
-    let roots: Option<HashSet<NodeId>> = match scope {
-        Some(sel) => Some(page.query_all(sel)?.into_iter().map(|h| h.node).collect()),
-        None => None,
-    };
-    let all = page.query_all("*")?;
+    let css = if let Locator::Css(sel) = loc { Some(sel.as_str()) } else { None };
+    if let Some(sel) = css.filter(|_| css_scope.is_none() && root.is_none()) {
+        return Ok(Found { shown: page.query_all(sel)?, hidden: 0 });
+    }
+    let roots: Option<HashSet<NodeId>> = css_scope.map(|sel| page.query_all(sel).map(|hits| hits.into_iter().map(|h| h.node).collect())).transpose()?;
+    let all = page.query_all(css.unwrap_or("*"))?;
     let list = page
         .inspect(|doc, frame| {
             let cx = Cx { doc, styles: &frame.styles };
             let inside = |n: NodeId| {
-                let Some(roots) = &roots else { return true };
+                if roots.is_none() && root.is_none() {
+                    return true;
+                }
+                let mut in_css = roots.is_none();
+                let mut in_root = root.is_none();
                 let mut up = Some(n);
                 while let Some(x) = up {
-                    if roots.contains(&x) {
+                    if roots.as_ref().is_some_and(|roots| roots.contains(&x)) {
+                        in_css = true;
+                    }
+                    if root == Some(x) {
+                        in_root = true;
+                    }
+                    if in_css && in_root {
                         return true;
                     }
                     up = doc.parent_or_host(x);
                 }
                 false
             };
-            let hits: Vec<(Handle, bool)> = all.iter().filter(|h| inside(h.node) && cx.wanted(h.node, loc)).map(|&h| (h, cx.rendered(h.node))).collect();
+            let hits: Vec<(Handle, bool)> = all.iter().filter(|h| inside(h.node) && cx.wanted(h.node, loc)).map(|&h| (h, css.is_some() || cx.rendered(h.node))).collect();
             if !matches!(loc, Locator::Text(_)) {
                 return hits;
             }
@@ -145,6 +151,22 @@ pub fn find_in(page: &mut Page, loc: &Locator, scope: Option<&str>) -> Result<Fo
     Ok(Found { shown: list.into_iter().filter(|(_, shown)| *shown).map(|(h, _)| h).collect(), hidden })
 }
 
+/// Up to five rendered containers with this exact accessible name, in document order.
+pub(crate) fn scope_nodes(page: &mut Page, role: &str, name: &str) -> Result<Vec<NodeId>, String> {
+    let name = norm(name);
+    let all = page.query_all("*")?;
+    page.inspect(|doc, frame| {
+        let cx = Cx { doc, styles: &frame.styles };
+        all.iter().map(|h| h.node).filter(|&n| {
+            let matches_role = match cx.role(n) {
+                Some(r) => r.eq_ignore_ascii_case(role),
+                None => role == "region" && !name.is_empty() && cx.tag(n) == "section",
+            };
+            matches_role && cx.rendered(n) && cx.name(n) == name
+        }).take(5).collect()
+    }).ok_or_else(|| "the page has no document or no layout".into())
+}
+
 /// What nearly matches `loc` when it matches nothing, for a `not_found` message. An exact text (`=`) gives up to 3 names that hold the
 /// text in any case, as `near: "Issues (5k+)", "Issues closed"`, and true when one of them is rendered: then `loc` is most likely wrong,
 /// not early. A role name with no near name gives how many elements have the role, and false. `None` when nothing is near.
@@ -154,10 +176,6 @@ pub fn near(page: &mut Page, loc: &Locator) -> Option<(String, bool)> {
         Locator::Role(r, Some(_)) if some.is_none() => {
             let n = find(page, &Locator::Role(r.clone(), None)).ok()?.shown.len();
             (n > 0).then(|| (format!("{n} element(s) with role={r}, none with that name"), false))
-        }
-        Locator::Nth(inner, _) => {
-            let n = find(page, inner).ok()?.shown.len();
-            (n > 0).then(|| (format!("only {n} element(s) match {inner}"), false))
         }
         _ => some,
     }
@@ -238,9 +256,8 @@ pub fn text(page: &mut Page, h: Handle) -> Option<String> {
 /// `document.title`: the text of the first `<title>` element, or what a script set. Empty when the page has none.
 pub fn title(page: &mut Page) -> Option<String> {
     let b = page.browser()?;
-    let r = b.run_script("document.title");
-    let title = match r {
-        Ok(v @ bare_js::value::Value::String(_)) => Some(b.it.display(v)),
+    let title = match b.script_text("document.title") {
+        Ok((true, s)) => Some(s),
         _ => None,
     };
     page.touched();
@@ -297,11 +314,12 @@ impl<'a> Cx<'a> {
     fn wanted(&self, n: NodeId, loc: &Locator) -> bool {
         match loc {
             Locator::Css(_) => true,
+            Locator::Nth(l, _) => self.wanted(n, l),
             Locator::Role(r, name) => self.role(n).is_some_and(|x| x.eq_ignore_ascii_case(r)) && name.as_ref().is_none_or(|t| t.matches(&self.name(n))),
             Locator::Label(t) => self.label(n).is_some_and(|l| t.matches(&l)),
             Locator::Placeholder(t) => matches!(self.tag(n), "input" | "textarea") && self.attr(n, "placeholder").is_some_and(|p| t.matches(p)),
             Locator::Text(t) => !self.in_head(n) && t.matches(&self.text(n)),
-            Locator::Ref(_) | Locator::Nth(..) => false,
+            Locator::Ref(_) => false,
         }
     }
 
@@ -332,7 +350,7 @@ impl<'a> Cx<'a> {
                 "range" => "slider",
                 "number" => "spinbutton",
                 "search" => "searchbox",
-                "hidden" | "file" | "color" | "date" | "datetime-local" | "month" | "time" | "week" => return None,
+                "hidden" | "file" | "color" => return None,
                 _ => "textbox",
             },
             "textarea" => "textbox",
@@ -509,14 +527,24 @@ impl<'a> Cx<'a> {
         if let Some(l) = self.attr(n, "aria-label") {
             return Some(l.to_string());
         }
-        if !matches!(self.tag(n), "input" | "textarea" | "select") || self.input_type(n) == "hidden" {
+        if !self.labelable(n) {
             return None;
         }
         let labels = self.labels(n);
         (!labels.is_empty()).then(|| labels.iter().map(|&l| self.content(l, 1, Some(n))).collect::<Vec<_>>().join(" "))
     }
 
-    /// The `<label>` elements of a control: the ones with `for` = its id, and the one around it.
+    /// Can a `<label>` name this element (the labelable elements of HTML)?
+    fn labelable(&self, n: NodeId) -> bool {
+        match self.tag(n) {
+            "input" => self.input_type(n) != "hidden",
+            "button" | "meter" | "output" | "progress" | "select" | "textarea" => true,
+            _ => false,
+        }
+    }
+
+    /// The `<label>` elements of a control: the ones with `for` = its id, and the one around it when the control is the first labelable
+    /// element in it.
     fn labels(&self, n: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         if let Some(id) = self.attr(n, "id").filter(|id| !id.is_empty()) {
@@ -530,7 +558,15 @@ impl<'a> Cx<'a> {
         let mut up = self.doc.parent(n);
         while let Some(p) = up {
             if self.tag(p) == "label" {
-                if !out.contains(&p) && self.attr(p, "for").is_none_or(|f| Some(f) == self.attr(n, "id")) {
+                let mut first = None;
+                self.walk(p, &mut |c| {
+                    let hit = self.labelable(c);
+                    if hit {
+                        first = Some(c);
+                    }
+                    hit
+                });
+                if !out.contains(&p) && self.attr(p, "for").is_none_or(|f| Some(f) == self.attr(n, "id")) && first == Some(n) {
                     out.push(p);
                 }
                 break;

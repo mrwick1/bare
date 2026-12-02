@@ -3,12 +3,13 @@
 //! The tests below cover what Chrome cannot show: the deliberate differences (`canPlayType`, no download), the lazy globals, the parser, the collector
 //! and the limits.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::browser_topic_tests::topic_test;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 
 topic_test!(media_cases, "media", 77);
 
@@ -21,9 +22,9 @@ fn browser(body: &str) -> Browser {
 fn js(b: &mut Browser, src: &str) -> String {
     match b.run_script(src) {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
         Err(Error::Limit(l)) => format!("limit:{l:?}"),
-        Err(Error::Unsupported(u)) => format!("unsupported:{}", u.what),
+        Err(Error::Unsupported(u)) => format!("unsupported:{}", u),
         Err(e) => format!("other:{e:?}"),
     }
 }
@@ -279,4 +280,35 @@ fn caption_source_replacement_discards_the_old_task() {
     js(&mut b, "var e=document.getElementById('t'),log=[];e.track.mode='hidden';e.addEventListener('load',()=>log.push('load'));e.addEventListener('error',()=>log.push('error'));e.src='data:text/vtt,WEBVTT%0A%0A00:00.000%20-->%2000:01.000%0Aold';e.src='data:text/vtt,invalid';1");
     b.advance_time(100.0, 10_000).unwrap();
     assert_eq!(js(&mut b, "[log.join(),e.readyState,e.track.cues===null].join('|')"), "error|3|true");
+}
+
+#[test]
+fn a_dropped_play_promise_settles_after_collections() {
+    let mut b = browser("");
+    js(&mut b, "var out = []; (function () { var a = new Audio('http://127.0.0.1:1/x.mp3'); a.play().then(null, function (e) { out.push(e.name) }); })(); 1");
+    js(&mut b, "var junk = []; for (var i = 0; i < 100; i++) junk.push({ k: i }, 'x' + i); junk = null; 1");
+    b.collect(&[]).expect("collect");
+    b.collect(&[]).expect("collect");
+    b.advance_time(400.0, 10_000).unwrap();
+    assert_eq!(js(&mut b, "out.join()"), "NotSupportedError");
+}
+
+#[test]
+fn the_members_that_the_cases_do_not_read_keep_their_answers_and_errors() {
+    let mut b = browser("<video id=v><track id=t></video>");
+    js(&mut b, "var v=document.getElementById('v'),t=document.getElementById('t'),r=v.buffered,i=new Image(2,3);1");
+    assert_eq!(js(&mut b, "[r.length,Object.prototype.toString.call(r),v.played!==r].join('|')"), "0|[object TimeRanges]|true");
+    assert_eq!(js(&mut b, "try{r.end(0)}catch(x){x.name+':'+x.message}"), "IndexSizeError:Failed to execute 'end' on 'TimeRanges': The index provided (0) is greater than or equal to the maximum bound (0).");
+    assert_eq!(js(&mut b, "try{r.start(3)}catch(x){x.message}"), "Failed to execute 'start' on 'TimeRanges': The index provided (3) is greater than the maximum bound (0).");
+    assert_eq!(js(&mut b, "try{r.start()}catch(x){x.name}"), "TypeError");
+    assert_eq!(js(&mut b, "try{r.start.call({},0)}catch(x){x.message}"), "Illegal invocation");
+    assert_eq!(js(&mut b, "[v.currentTime,v.playbackRate,v.defaultPlaybackRate,v.crossOrigin,v.srcObject,v.videoWidth,v.poster,v.width,v.height].join('|')"), "0|1|1|||0||0|0");
+    js(&mut b, "v.crossOrigin='use-credentials';v.width=7;v.playbackRate=2;v.currentTime=3;v.onerror=function(){};1");
+    assert_eq!(js(&mut b, "[v.crossOrigin,v.width,v.playbackRate,v.currentTime,typeof v.onerror,String(v.onplay)].join('|')"), "use-credentials|7|2|3|function|null");
+    assert_eq!(js(&mut b, "try{v.volume=2}catch(x){x.name}"), "IndexSizeError");
+    assert_eq!(js(&mut b, "try{v.currentTime=NaN}catch(x){x.name}"), "TypeError");
+    assert_eq!(js(&mut b, "try{v.srcObject={}}catch(x){x.name}"), "TypeError");
+    assert_eq!(js(&mut b, "try{Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'volume').get.call(document.body)}catch(x){x.message}"), "Illegal invocation");
+    assert_eq!(js(&mut b, "[t.track.activeCues,t.track.cues,v.textTracks.length,v.textTracks===v.textTracks].join('|')"), "||1|true");
+    assert_eq!(js(&mut b, "[i.width,i.height,i.onload,i.onerror,typeof (i.onload=function(){},i.onload)].join('|')"), "2|3|||function");
 }

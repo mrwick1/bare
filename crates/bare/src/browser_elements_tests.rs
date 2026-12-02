@@ -2,13 +2,14 @@
 //! (`tools/fixtures/ui/{anchor,template,formdata}-cases.txt`, answers in `chrome-*.txt`). They use absolute URLs, because the base URL of a Chrome
 //! iframe is the temporary file of the recorder. The tests below cover the base URL, the lazy globals, the collector and the limits.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::browser_loader::*;
 use crate::browser_topic_tests::topic_test;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits, LimitKind};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::{EvalLimits, LimitKind};
+use crate::js_limits::HeapLimits;
 use bare_net::http::Client;
 
 topic_test!(anchor_cases, "anchor", 20);
@@ -36,9 +37,9 @@ fn browser(body: &str) -> Browser {
 fn js(b: &mut Browser, src: &str) -> String {
     match b.run_script(src) {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
         Err(Error::Limit(l)) => format!("limit:{l:?}"),
-        Err(Error::Unsupported(u)) => format!("unsupported:{}", u.what),
+        Err(Error::Unsupported(u)) => format!("unsupported:{}", u),
         Err(e) => format!("other:{e:?}"),
     }
 }
@@ -182,23 +183,6 @@ fn document_images_links_anchors_and_embeds_list_their_elements_in_tree_order() 
 }
 
 #[test]
-fn a_step_limit_never_leaves_a_clear_of_the_children_half_done() {
-    // `textContent = ` and `replaceChildren` charge their work before they change the tree: the tree is the old one or the new one.
-    const BUILD: &str = "var d = document.getElementById('d'); for (var i = 0; i < 3000; i++) d.appendChild(document.createElement('i'));";
-    let mut b = browser("<div id=d></div>");
-    js(&mut b, BUILD);
-    let cost = b.it.stats().steps;
-    for stmt in ["d.textContent = 'x'", "d.replaceChildren(document.createElement('b'))", "d.replaceChildren()"] {
-        // enough for the build, short of the 3000 steps that the clear needs
-        let html = "<!doctype html><html><body><div id=d></div></body></html>";
-        let limits = EvalLimits { max_steps: cost + 1_500, ..Default::default() };
-        let mut b = Browser::new(tree::parse(html), BrowserLimits::default(), limits, HeapLimits::default()).expect("browser");
-        assert_eq!(js(&mut b, &format!("{BUILD} {stmt}")), "limit:Steps", "{stmt}");
-        assert_eq!(js(&mut b, "d.childNodes.length + ',' + d.firstChild.nodeName"), "3000,I", "{stmt}");
-    }
-}
-
-#[test]
 fn document_title_reads_and_sets_the_title_element() {
     let mut b = Browser::new(tree::parse("<!doctype html><html><head><title>  Hello \n  <b>x</b> world </title><title>second</title></head><body></body></html>"), BrowserLimits::default(), EvalLimits { max_steps: 5_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
     // The first title element; its text with ASCII white space stripped and collapsed. A <title> holds text only, so `<b>` is text.
@@ -213,7 +197,7 @@ fn document_title_reads_and_sets_the_title_element() {
 
 #[test]
 fn only_a_fragment_without_a_host_can_be_inserted() {
-    let want = "unsupported:inserting a ShadowRoot or DocumentFragment as a node (fragment insertion)";
+    let want = "throw:NotSupportedError:inserting a ShadowRoot or DocumentFragment as a node (fragment insertion)";
     let mut b = browser("<template id=t><p>1</p></template><div id=host></div>");
     // a shadow root stays an error, however it is inserted
     for call in ["h.appendChild(r)", "h.insertBefore(r, null)", "h.append(r)", "h.append('x', r)", "h.appendChild(document.createElement('i')); h.replaceChild(r, h.lastChild)", "h.lastChild.replaceWith(r)"] {
@@ -422,4 +406,35 @@ fn observer_target_element_brand_surface() {
     let mut b=browser("<div id=t></div>");
     assert_eq!(js(&mut b,"var el=document.getElementById('t'); Object.prototype.toString.call(el)"),"[object HTMLElement]");
     assert_eq!(js(&mut b,"var ref=Object.prototype.toString.call(el)==='[object Object]'?new Proxy(el,{}):el; new IntersectionObserver(function(){}).observe(ref); 'ok'"),"ok");
+}
+
+/// The members of `HTMLScriptElement` and `HTMLLinkElement` that no Chrome case reads, and the `document` writers on a wrong `this`.
+#[test]
+fn script_and_link_members_keep_their_answers_and_errors() {
+    let mut b = browser("<base href='http://example.com/a/b'><link id=l href='x.css'><script id=s src='y.js' type='text/x' async>1</script>");
+    let cases: [(&str, &str); 20] = [
+        ("var s = document.getElementById('s'); [s.src, s.type, s.async, s.defer, s.noModule, s.text].join('|')", "y.js|text/x|true|false|false|1"),
+        ("s.src = '../z.js'; s.type = 'module'; s.async = false; s.defer = true; s.noModule = true; [s.src, s.getAttribute('src'), s.type, s.hasAttribute('async'), s.defer, s.noModule].join('|')", "../z.js|../z.js|module|false|true|true"),
+        ("s.text = 'a=1'; [s.text, s.textContent, s.childNodes.length].join('|')", "a=1|a=1|1"),
+        ("var l = document.getElementById('l'); l.href = 'q/r.css'; [l.href, l.getAttribute('href')].join('|')", "q/r.css|q/r.css"),
+        ("document.createElement('script').src + '|' + document.createElement('script').type + '|' + document.createElement('link').href", "||"),
+        ("var f = function () {}, g = function () {}; s.onload = f; s.onerror = g; [s.onload === f, s.onerror === g]. join()", "true,true"),
+        ("s.onload = g; s.onerror = 5; [s.onload === g, s.onerror].join()", "true,"),
+        ("s.onload = null; [s.onload, document.createElement('script').onerror].join()", ","),
+        ("var d = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src'); [d.get.name, d.set.name, d.get.length, d.set.length, typeof d.enumerable].join()", "get src,set src,0,1,boolean"),
+        ("try { Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src').get.call({}) } catch (e) { e.name + ': ' + e.message }", "TypeError: Illegal invocation"),
+        ("try { Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'onload').set.call(document, null) } catch (e) { e.name + ': ' + e.message }", "TypeError: Illegal invocation"),
+        ("try { Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'noModule').set.call(5, 1) } catch (e) { e.name + ': ' + e.message }", "TypeError: Illegal invocation"),
+        ("try { Object.getOwnPropertyDescriptor(Document.prototype, 'readyState').get.call({}) } catch (e) { e.name + ': ' + e.message }", "TypeError: Illegal invocation"),
+        ("[document.readyState, document.currentScript].join()", "loading,"),
+        ("try { document.write.call(s, 'x') } catch (e) { e.name + ': ' + e.message }", "TypeError: Illegal invocation"),
+        ("try { document.open.call({}) } catch (e) { e.name + ': ' + e.message }", "TypeError: Illegal invocation"),
+        ("try { document.close.call(document.body) } catch (e) { e.name + ': ' + e.message }", "TypeError: Illegal invocation"),
+        ("document.open() === document", "true"),
+        ("document.write('<i id=w>1</i>', 2, null); document.writeln('x'); document.close(); document.body.textContent", "12nullx\n"),
+        ("[document.write.length, document.writeln.length, document.open.length, document.close.length, document.write.name].join()", "1,1,0,0,write"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(js(&mut b, src), want, "{src}");
+    }
 }

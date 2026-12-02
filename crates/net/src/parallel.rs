@@ -2,8 +2,10 @@
 //! trip (about 40 ms to the staging server), so 17 files cost 17 round trips. `Client::spawn` runs a request on a worker thread
 //! and gives a `Task` to wait on, so the caller can start many and take the results in the order that it wants.
 //!
-//! - At most `MAX_WORKERS` run at once for a client and all its forks (`Client::fork`). Chrome opens 6 connections for each
-//!   server with HTTP/1.1, and so do we. More jobs wait in a queue, which is not bounded here: the caller bounds what it starts.
+//! - At most `MAX_WORKERS` run at once for a client and all its forks (`Client::fork`). More jobs wait in a queue, which is not
+//!   bounded here: the caller bounds what it starts. An HTTP/2 server takes many requests on one connection, up to its
+//!   `SETTINGS_MAX_CONCURRENT_STREAMS` (`h2.rs` waits above it). Chrome opens 6 connections for each server with HTTP/1.1, and so
+//!   do we (`MAX_PER_SERVER`, in `http.rs`): a worker waits for one of them.
 //! - A worker thread waits `PARK` for a job, then ends. A parked worker uses no CPU. A page that asks for files a few at a time
 //!   starts at most `MAX_WORKERS` threads, not one for each file.
 //! - The workers use the connection pool of the client: a connection that a worker is done with serves the next request.
@@ -14,12 +16,17 @@
 
 use crate::http::Client;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Worker threads at once for one client and its forks.
-pub const MAX_WORKERS: usize = 6;
+/// Worker threads at once for one client and its forks. A worker blocks on its request, so this is the number of requests in flight.
+/// A replay of github.com with 400 ms of latency per request loaded in 9.7 s with 6, 5.0 s with 32 and 3.9 s with 128. Peak RSS rose
+/// from 151 to 156 MiB.
+pub const MAX_WORKERS: usize = 128;
+
+/// HTTP/1.1 connections in use at once to one server, as in Chrome.
+pub const MAX_PER_SERVER: usize = 6;
 
 /// Give glibc two malloc arenas, not up to 8 for each core. Each worker thread of a page took an arena of its own, and the memory
 /// that it freed there stayed in it: the page thread could not use it, and the next worker took a new arena. In 15 runs of one journey
@@ -161,17 +168,35 @@ impl<R> Finish<R> {
 
 type Hook = Arc<dyn Fn() + Send + Sync>;
 
-static ON_END: Mutex<Option<Hook>> = Mutex::new(None);
+/// The hooks of `on_end`, with the id of each. One for each page loop that sleeps until a wake.
+static ON_END: Mutex<Vec<(u64, Hook)>> = Mutex::new(Vec::new());
+static NEXT_HOOK: AtomicU64 = AtomicU64::new(0);
 
-/// Call `f` from the worker thread each time a task ends (with a result, or lost). A window uses it to wake its loop, so that it
-/// need not poll `Task::done`. It replaces the hook of an earlier call. `f` must not block.
-pub fn on_end(f: impl Fn() + Send + Sync + 'static) {
-    *ON_END.lock().unwrap() = Some(Arc::new(f));
+/// A hook of `on_end`. Dropping it removes the hook.
+pub struct EndHook(u64);
+
+impl Drop for EndHook {
+    fn drop(&mut self) {
+        ON_END.lock().unwrap().retain(|(id, _)| *id != self.0);
+    }
+}
+
+/// Call `f` from the worker thread each time a task ends (with a result, or lost), and at each `wake`. A page loop uses it to wake,
+/// so that it need not poll `Task::done`. Each loop has its own hook; it lives as long as the handle. `f` must not block.
+pub fn on_end(f: impl Fn() + Send + Sync + 'static) -> EndHook {
+    let id = NEXT_HOOK.fetch_add(1, Ordering::Relaxed);
+    ON_END.lock().unwrap().push((id, Arc::new(f)));
+    EndHook(id)
+}
+
+/// Call the hooks of `on_end` from a thread that is not a worker: a WebSocket reader that has a message for the page.
+pub fn wake() {
+    ended();
 }
 
 fn ended() {
-    let hook = ON_END.lock().unwrap().clone();
-    if let Some(f) = hook {
+    let hooks: Vec<Hook> = ON_END.lock().unwrap().iter().map(|(_, f)| f.clone()).collect();
+    for f in hooks {
         f();
     }
 }
@@ -204,17 +229,31 @@ impl Client {
 
     /// Run `job` on a worker thread, with a client that shares the pool of this one. Jobs start in the order given.
     pub fn spawn<R: Send + 'static>(&self, job: impl FnOnce(&mut Client) -> R + Send + 'static) -> Task<R> {
+        self.spawn_at(None, job)
+    }
+
+    /// Preserve the initiation time of a request that waited in a caller's queue before it could be dispatched.
+    pub fn spawn_at<R: Send + 'static>(&self, initiated: Option<Instant>, job: impl FnOnce(&mut Client) -> R + Send + 'static) -> Task<R> {
         let task = Arc::new((Mutex::new(Slot::Waiting), Condvar::new()));
         let finish = Finish(task.clone());
         let due = crate::vclock::start(Arc::downgrade(&(task.clone() as Arc<dyn crate::vclock::Ended>)));
         // A worker is shared by all forks, and it was made for the first one. The job must use the jar and the site of the client that
-        // spawned it, or a new profile would send the cookies of an old one.
-        let (jar, site) = (self.jar.clone(), self.site.clone());
+        // spawned it, or a new profile would send the cookies of an old one. The same holds for the identity: a new session can pretend to be
+        // another device.
+        let (jar, site, identity) = (self.jar.clone(), self.site.clone(), self.identity.clone());
+        let (require_corp, worker_entry) = (self.require_corp.clone(), self.worker_entry.clone());
+        let completions = self.completions.clone();
+        let queued_at = completions.as_ref().map(|_| self.queued_at.or(initiated).unwrap_or_else(Instant::now));
         let observe_ids = bare_observe::process::context();
         let job: Job = Box::new(move |client| {
             let _context = bare_observe::process::enter(observe_ids);
+            client.completions = completions;
+            client.queued_at = queued_at;
             client.jar = jar;
             client.site = site;
+            client.identity = identity;
+            client.require_corp = require_corp;
+            client.worker_entry = worker_entry;
             let r = job(client);
             finish.set(Slot::Done(r));
         });
@@ -376,7 +415,7 @@ mod tests {
         assert!(took >= LATENCY * 2 && took < LATENCY * 5, "took {took:?}");
         assert_eq!(bodies, (0..12).map(|i| format!("body of /{i}")).collect::<Vec<_>>());
         // 6 connections, each used twice.
-        assert_eq!(accepted.load(Ordering::SeqCst), MAX_WORKERS);
+        assert_eq!(accepted.load(Ordering::SeqCst), MAX_PER_SERVER);
     }
 
     #[test]

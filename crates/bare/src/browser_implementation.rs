@@ -9,37 +9,55 @@
 //! - Deviations: the new document has no doctype, `defaultView` and `location`, and a node made by its `createElement` has `ownerDocument`
 //!   `document`, not this one (the arena has one owner document, as for the contents of a `template`). The initial document of a blank
 //!   iframe is the exception: `browser_frames` records its window and its created nodes. Scripts in the new document never run.
-//!   `createDocument` and `createDocumentType` are absent.
+//!   `createDocumentType` is absent.
+//! - `createDocument(ns, qname, doctype)` makes the same kind of `Document` (no `XMLDocument`) and appends the element of `createElementNS(ns, qname)`.
+//!   It ignores `doctype` and `contentType` stays "text/html".
 
+use crate::eng::{Eng, Ops};
 use crate::browser::*;
-use bare_js::eval::Interp;
-use bare_js::value::{ObjId, Value};
+use crate::browser_scoped::*;
 use bare_html::dom::NodeData;
-
-fn arg(a: &[Value], i: usize) -> Value {
-    a.get(i).copied().unwrap_or(Value::Undefined)
-}
+use bare_js_api::{Args, Attrs, HostFn, Local, Type};
 
 /// `implementation.createHTMLDocument(title)`.
-fn create_html_document(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    receiver(d, it, this)?;
-    let title = match arg(a, 0) {
-        Value::Undefined => None,
-        v => Some(d.string_arg(it, v)?),
-    };
-    d.html_document(it, title)
+fn create_html_document<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    receiver(d, s, this)?;
+    let v = arg_s::<E>(s, a, 0);
+    let title = if s.type_of(v) == Type::Undefined { None } else { Some(d.string_arg_s(s, v)?) };
+    d.html_document(s, title)
 }
 
-impl Dom {
-    /// A document with `html`, `head` and `body` outside the tree. An iframe with an initial `about:blank` document gets one too.
-    pub(crate) fn new_blank_document(&self, it: &mut Interp<'_>) -> R<Value> {
-        self.html_document(it, None)
+/// `implementation.createDocument(namespace, qualifiedName, doctype)`. The result is a `Document` like the one of `createHTMLDocument`
+/// (no `XMLDocument`), with no `html`, `head` or `body`. `doctype` is ignored: there is no `createDocumentType`. `contentType` stays "text/html".
+fn create_document<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    receiver(d, s, this)?;
+    if a.len() < 2 { return Err(s.type_error("Failed to execute 'createDocument' on 'DOMImplementation': 2 arguments required")); }
+    let arg0 = arg_s::<E>(s, a, 0);
+    let ns = crate::browser_namespace::ns_arg(d, s, arg0)?;
+    let qname = d.arg_str_s(s, a, 1)?;
+    let el = if qname.is_empty() { None } else { Some(crate::browser_namespace::element_ns(d, s, ns, &qname, None)?) };
+    let n = {
+        let mut doc = d.doc.borrow_mut();
+        d.room_s(s, &doc, 0)?;
+        doc.create_document()
+    };
+    if let Some(el) = el {
+        let e = d.el_s(s, el)?;
+        d.doc.borrow_mut().move_to(e, n, None);
     }
-    fn html_document(&self, it: &mut Interp<'_>, title: Option<String>) -> R<Value> {
+    d.wrap_s(s, n)
+}
+
+impl<E: Eng> Dom<E> {
+    /// A document with `html`, `head` and `body` outside the tree. An iframe with an initial `about:blank` document gets one too.
+    pub(crate) fn new_blank_document(&self, it: &mut E::Vm) -> R<E, E::Raw> {
+        run_v::<E>(it, |s| self.html_document(s, None))
+    }
+    fn html_document<'s>(&self, s: &mut Sc<'s, E>, title: Option<String>) -> Res<'s, Local<'s>> {
     let d = self;
     let n = {
         let mut doc = d.doc.borrow_mut();
-        d.room(&doc, 5, title.as_ref().map_or(0, |t| t.len()))?;
+        d.room_s(s, &doc, title.as_ref().map_or(0, |t| t.len()))?;
         let none: &[(&str, &str)] = &[];
         let n = doc.create_document();
         let html = doc.insert_element(n, None, "html", none);
@@ -51,87 +69,98 @@ impl Dom {
         doc.insert_element(html, None, "body", none);
         n
     };
-    d.wrap(it, n)
+    d.wrap_s(s, n)
     }
 }
 
-fn receiver(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<()> {
-    if matches!(this, Value::Object(o) if d.implementation.get() == Some(o)) { return Ok(()); }
-    Err(it.type_error("Illegal invocation"))
+fn receiver<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, ()> {
+    if obj_id::<E>(s, this).is_some_and(|o| d.implementation.get() == Some(o)) { return Ok(()); }
+    Err(s.type_error("Illegal invocation"))
 }
 
-fn has_feature(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> R<Value> {
-    receiver(d, it, this)?;
-    Ok(Value::Bool(true))
+fn has_feature<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    receiver(d, s, this)?;
+    Ok(s.boolean(true))
 }
 
 /// The getter of `document.implementation`.
-fn implementation(d: &Dom, it: &mut Interp<'_>, _: Value, _: &[Value]) -> R<Value> {
-    if let Some(o) = d.implementation.get() {
-        return Ok(Value::Object(o));
-    }
+fn implementation<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = match d.implementation.get() {
+        Some(o) => o,
+        None => old::<E, _>(s, |it| make_implementation(d, it))?,
+    };
+    Ok(d.obj_local(s, o))
+}
+
+fn make_implementation<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, E::Obj> {
     let proto = d.obj(it, it.object_prototype())?;
-    d.def_method(it, proto, "createHTMLDocument", 0, create_html_document)?;
-    d.def_method(it, proto, "hasFeature", 0, has_feature)?;
+    d.def_method_s(it, proto, "createHTMLDocument", 0, create_html_document)?;
+    d.def_method_s(it, proto, "createDocument", 2, create_document)?;
+    d.def_method_s(it, proto, "hasFeature", 0, has_feature)?;
     crate::browser_lazy::tag(d, it, proto, "DOMImplementation")?;
-    let ctor = d.add_fn(it, illegal_constructor, "DOMImplementation", 0, true)?;
+    let ctor = d.add_fn_s_obj(it, illegal_constructor, "DOMImplementation", 0, HostFn::Ctor)?;
     let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
-    it.define_data(ctor, kp, Value::Object(proto), false, false, false)?;
-    it.define_data(proto, kc, Value::Object(ctor), true, false, true)?;
+    it.define_data(ctor, kp, E::obj_raw(proto), false, false, false)?;
+    it.define_data(proto, kc, E::obj_raw(ctor), true, false, true)?;
     let kg = d.key(it, "DOMImplementation")?;
     let g = it.global_object();
-    if it.heap.peek_own_property(g, kg).map_err(|e| it.heap_error(e))?.is_some_and(|p| matches!(p, bare_js::heap::Property::Accessor { .. })) {
-        it.define_data(g, kg, Value::Object(ctor), true, false, true)?;
+    if it.h_peek_own(g, kg)?.is_some_and(|p| matches!(p, crate::eng::Prop::Accessor { .. })) {
+        it.define_data(g, kg, E::obj_raw(ctor), true, false, true)?;
     }
     let o = d.obj(it, proto)?;
     d.implementation.set(Some(o));
     d.fixed.borrow_mut().push(o);
-    Ok(Value::Object(o))
+    Ok(o)
 }
 
-fn implementation_global(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> R<Value> {
-    let v = if let Some(v) = a.first() { *v } else {
-        let Value::Object(o) = implementation(d, it, Value::Undefined, &[])? else { unreachable!() };
-        let p = it.heap.get_prototype_of(o).map_err(|e| it.heap_error(e))?.expect("implementation prototype");
-        let k = d.key(it, "constructor")?;
-        it.get_value(Value::Object(p), k)?
+fn implementation_global<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let v = match a.get(0) {
+        Some(v) => v,
+        None => {
+            let o = implementation(d, s, this, a)?;
+            let p = s.get_prototype_of(o)?.expect("implementation prototype");
+            s.get_str(p, "constructor")?
+        }
     };
-    let k = d.key(it, "DOMImplementation")?;
-    it.define_data(it.global_object(), k, v, true, false, true)?;
+    let g = s.global();
+    s.define_str(g, "DOMImplementation", v, Attrs { writable: true, enumerable: false, configurable: true })?;
     Ok(v)
 }
 
 /// Installed with the late members of `Document` (`browser_dom::install_late`).
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
-    d.def_get(it, d.p().document, "implementation", implementation, None)?;
-    crate::browser_lazy::install(d, it, &[("DOMImplementation", implementation_global), ("DOMParser", parser_global), ("XMLSerializer", serializer_global)])
+pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
+    d.def_get_at(s, d.p().document, "implementation", implementation, None)?;
+    table!(lazy = [
+        Row::both(1, "DOMImplementation", implementation_global),
+        Row::both(1, "DOMParser", parser_global),
+        Row::both(1, "XMLSerializer", serializer_global),
+    ]);
+    let g = s.global();
+    d.install_rows(s, &[g], &lazy::T::<E>::V)
 }
 
 // XML MIME types use the HTML parser. Case, namespaces, errors and serialization
 // follow HTML rules. This host does not implement an XML parser.
-fn parse_from_string(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> R<Value> {
-    let text = d.string_arg(it, arg(a, 0))?;
-    let mime = d.string_arg(it, arg(a, 1))?;
-    if !["text/html", "text/xml", "application/xml", "image/svg+xml"].contains(&mime.as_str()) {
-        return Err(it.type_error("Invalid MIME type for DOMParser.parseFromString"));
+fn parse_from_string<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let text = d.arg_str_s(s, a, 0)?;
+    let mime = d.arg_str_s(s, a, 1)?;
+    if !["text/html", "text/xml", "application/xml", "application/xhtml+xml", "image/svg+xml"].contains(&mime.as_str()) {
+        return Err(s.type_error("Invalid MIME type for DOMParser.parseFromString"));
     }
-    if text.len() > d.lim.max_string_bytes { return Err(d.lim("dom-string")); }
-    it.charge(text.len() as u64 + 1)?;
+    s.charge(text.len() as u64 + 1)?;
     let parsed = bare_html::tree::parse(&text);
     {
         let doc = d.doc.borrow();
-        d.room(&doc, parsed.len(), parsed.text_bytes())?;
-        if parsed.attr_slots() > d.lim.max_attr_slots.saturating_sub(doc.live_attr_slots()) { return Err(d.lim("dom-attrs")); }
-        if doc.name_count() + parsed.new_names_in(&doc) > d.lim.max_names { return Err(d.lim("dom-names")); }
+        d.room_s(s, &doc, parsed.text_bytes())?;
     }
-    it.charge(parsed.len() as u64)?;
+    s.charge(parsed.len() as u64)?;
     // The nodes of the copy stay in the arena until a reclaim frees them: they count towards the next collect (`Interp::gc_due`).
-    it.add_external(parsed.arena_bytes());
+    s.engine().add_external(parsed.arena_bytes());
     let mut pending = vec![(parsed.root(), 0)];
     while let Some((root, base)) = pending.pop() {
         let (mut cur, mut depth) = (root, 0);
         while let Some((c, cd)) = crate::browser_dom::next_in(&parsed, root, cur, depth) {
-            if base + cd > d.lim.max_tree_depth { return Err(d.lim("dom-depth")); }
+            if base + cd > d.lim.max_tree_depth { return Err(d.lim_s(s, "dom-depth")); }
             (cur, depth) = (c, cd);
             if let Some(t) = parsed.template_content(c) { pending.push((t, base + cd)); }
         }
@@ -153,93 +182,113 @@ fn parse_from_string(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> R<V
         }
     }
     drop(doc);
-    d.wrap(it, root)
+    d.wrap_s(s, root)
 }
 
-fn serialize_to_string(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> R<Value> {
-    let n = d.nd(it, arg(a, 0))?;
+fn serialize_to_string<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let v = arg_s::<E>(s, a, 0);
+    let n = d.nd_s(s, v)?;
     let doc = d.doc.borrow();
-    let text = crate::browser_fragment::serialize(d, it, &doc, n, !matches!(doc.data(n), bare_html::dom::NodeData::Document))?;
-    d.js_str(it, &text)
+    let whole = !matches!(doc.data(n), bare_html::dom::NodeData::Document);
+    let text = crate::browser_fragment::serialize::<E>(s, &doc, n, whole)?;
+    d.js_str_s(s, &text)
 }
 
-fn parser_construct(d: &Dom, it: &mut Interp<'_>, _: Value, _: &[Value]) -> R<Value> {
-    let proto = it.host_proto_from_new_target(d.parsing_protos.get()[0].expect("parser prototype"))?;
-    Ok(Value::Object(d.obj(it, proto)?))
+/// A new object of the interface whose prototype is `protos[i]` (the `new.target` prototype when a subclass makes it).
+fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, i: usize) -> Res<'s, Local<'s>> {
+    let default = d.obj_local(s, d.parsing_protos.get()[i].expect("interface prototype"));
+    let proto = s.proto_from_new_target(default)?;
+    let proto = obj_id::<E>(s, proto).expect("a prototype is an object");
+    d.obj_with_s(s, proto)
 }
 
-fn serializer_construct(d: &Dom, it: &mut Interp<'_>, _: Value, _: &[Value]) -> R<Value> {
-    let proto = it.host_proto_from_new_target(d.parsing_protos.get()[1].expect("serializer prototype"))?;
-    Ok(Value::Object(d.obj(it, proto)?))
+fn parser_construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    construct(d, s, 0)
 }
 
-fn interface(d: &Dom, it: &mut Interp<'_>, name: &str, h: H, a: &[Value]) -> R<Value> {
-    let value = if let Some(v) = a.first() { *v } else {
-        let i = usize::from(name == "XMLSerializer");
-        let p = d.obj(it, it.object_prototype())?;
-        let ctor = d.add_ctor_nt(it, h, name, 0)?;
-        let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
-        it.define_data(ctor, kp, Value::Object(p), false, false, false)?;
-        it.define_data(p, kc, Value::Object(ctor), true, false, true)?;
-        crate::browser_lazy::tag(d, it, p, name)?;
-        if i == 0 { d.def_method(it, p, "parseFromString", 2, parse_from_string)?; }
-        else { d.def_method(it, p, "serializeToString", 1, serialize_to_string)?; }
-        let mut protos = d.parsing_protos.get();
-        protos[i] = Some(p);
-        d.parsing_protos.set(protos);
-        d.fixed.borrow_mut().push(p);
-        Value::Object(ctor)
+fn serializer_construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    construct(d, s, 1)
+}
+
+fn interface<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, name: &str, h: HS<E>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let value = match a.get(0) {
+        Some(v) => v,
+        None => {
+            let ctor = old::<E, _>(s, |it| make_interface(d, it, name, h))?;
+            d.obj_local(s, ctor)
+        }
     };
-    let k = d.key(it, name)?;
-    it.define_data(it.global_object(), k, value, true, false, true)?;
+    let g = s.global();
+    s.define_str(g, name, value, Attrs { writable: true, enumerable: false, configurable: true })?;
     Ok(value)
 }
 
-fn parser_global(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> R<Value> {
-    interface(d, it, "DOMParser", parser_construct, a)
+fn make_interface<E: Eng>(d: &Dom<E>, it: &mut E::Vm, name: &str, h: HS<E>) -> R<E, E::Obj> {
+    let i = usize::from(name == "XMLSerializer");
+    let p = d.obj(it, it.object_prototype())?;
+    let ctor = d.add_fn_s_obj(it, h, name, 0, HostFn::CtorNewTarget)?;
+    let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
+    it.define_data(ctor, kp, E::obj_raw(p), false, false, false)?;
+    it.define_data(p, kc, E::obj_raw(ctor), true, false, true)?;
+    crate::browser_lazy::tag(d, it, p, name)?;
+    if i == 0 { d.def_method_s(it, p, "parseFromString", 2, parse_from_string)?; }
+    else { d.def_method_s(it, p, "serializeToString", 1, serialize_to_string)?; }
+    let mut protos = d.parsing_protos.get();
+    protos[i] = Some(p);
+    d.parsing_protos.set(protos);
+    d.fixed.borrow_mut().push(p);
+    Ok(ctor)
 }
 
-fn serializer_global(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> R<Value> {
-    interface(d, it, "XMLSerializer", serializer_construct, a)
+fn parser_global<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    interface(d, s, "DOMParser", parser_construct, a)
+}
+
+fn serializer_global<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    interface(d, s, "XMLSerializer", serializer_construct, a)
 }
 
 #[cold]
-pub(crate) fn doctype_proto(d: &Dom, it: &mut Interp<'_>) -> R<ObjId> {
+pub(crate) fn doctype_proto<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, E::Obj> {
     if let Some(p) = d.parsing_protos.get()[2] { return Ok(p); }
     let p = d.obj(it, d.p().node)?;
-    let ctor = d.add_fn(it, illegal_constructor, "DocumentType", 0, true)?;
+    let ctor = d.add_fn_s_obj(it, illegal_constructor, "DocumentType", 0, HostFn::Ctor)?;
     let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
-    it.define_data(ctor, kp, Value::Object(p), false, false, false)?;
-    it.define_data(p, kc, Value::Object(ctor), true, false, true)?;
+    it.define_data(ctor, kp, E::obj_raw(p), false, false, false)?;
+    it.define_data(p, kc, E::obj_raw(ctor), true, false, true)?;
     crate::browser_lazy::tag(d, it, p, "DocumentType")?;
-    d.def_get(it, p, "name", doctype_name, None)?;
-    d.def_get(it, p, "publicId", doctype_empty, None)?;
-    d.def_get(it, p, "systemId", doctype_empty, None)?;
+    d.def_get_s(it, p, "name", doctype_name, None)?;
+    d.def_get_s(it, p, "publicId", doctype_empty, None)?;
+    d.def_get_s(it, p, "systemId", doctype_empty, None)?;
     let mut protos = d.parsing_protos.get();
     protos[2] = Some(p);
     d.parsing_protos.set(protos);
     d.fixed.borrow_mut().push(p);
     Ok(p)
 }
-pub(crate) fn doctype_global(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> R<Value> {
-    let v = if let Some(v) = a.first() { *v } else {
-        let p = doctype_proto(d, it)?;
-        let k = d.key(it, "constructor")?;
-        it.get_value(Value::Object(p), k)?
+/// The global `DocumentType`: `v` when a script assigns it, else the constructor of the interface.
+pub(crate) fn doctype_define<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Option<Local<'s>>) -> Res<'s, Local<'s>> {
+    let v = match v {
+        Some(v) => v,
+        None => {
+            let p = old::<E, _>(s, |it| doctype_proto(d, it))?;
+            let p = d.obj_local(s, p);
+            s.get_str(p, "constructor")?
+        }
     };
-    let k = d.key(it, "DocumentType")?;
-    it.define_data(it.global_object(), k, v, true, false, true)?;
+    let g = s.global();
+    s.define_str(g, "DocumentType", v, Attrs { writable: true, enumerable: false, configurable: true })?;
     Ok(v)
 }
-fn doctype_name(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> R<Value> {
-    let n = d.nd(it, this)?;
+fn doctype_name<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = d.nd_s(s, this)?;
     let name = match *d.doc.borrow().data(n) {
-        NodeData::Doctype(s) => d.doc.borrow().text(s).to_string(),
-        _ => return Err(it.type_error("Illegal invocation")),
+        NodeData::Doctype(t) => d.doc.borrow().text(t).to_string(),
+        _ => return Err(s.type_error("Illegal invocation")),
     };
-    d.js_str(it, &name)
+    d.js_str_s(s, &name)
 }
-fn doctype_empty(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    doctype_name(d, it, this, a)?;
-    d.js_str(it, "")
+fn doctype_empty<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    doctype_name(d, s, this, a)?;
+    d.js_str_s(s, "")
 }

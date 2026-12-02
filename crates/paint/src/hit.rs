@@ -92,7 +92,7 @@ fn hit(doc: &Document, styles: &Styles, layout: &Layout, scrolled: Option<(&Area
         return Vec::new();
     }
     // Most pages have no `z-index`, `opacity` or flex container: one pass over the styles (as `display.rs` makes) spares the checks of each box.
-    let (mut stacks, mut flex) = (false, false);
+    let (mut stacks, mut flex) = (!layout.turns.is_empty(), false);
     for style in styles.each() {
         stacks |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky);
         flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
@@ -101,7 +101,7 @@ fn hit(doc: &Document, styles: &Styles, layout: &Layout, scrolled: Option<(&Area
         }
     }
     let svg = if doc.has_foreign() { doc.find_atom("svg") } else { None };
-    let mut h = Hit { tree, doc, frags, scrolled, window, stacks, flex, ext, svg, fixed_root: Vec::new(), taken: Default::default() };
+    let mut h = Hit { tree, doc, frags, lay: layout, scrolled, window, stacks, flex, ext, svg, fixed_root: Vec::new(), taken: Default::default() };
     let mut j = 1;
     while j < frags[0].end as usize {
         let g = frags[j];
@@ -115,7 +115,10 @@ fn hit(doc: &Document, styles: &Styles, layout: &Layout, scrolled: Option<(&Area
     let mut painted = Vec::with_capacity(8);
     h.context(0, 0, page, true, &mut painted, &mut Vec::new());
     let mut top_first: Vec<NodeId> = Vec::with_capacity(painted.len() + 1);
+    let pseudo = doc.has_pseudo();
     for &n in painted.iter().rev() {
+        // A `::before` or `::after` box hits its element, as in Chrome.
+        let n = if pseudo { doc.pseudo_host(n).map_or(n, |h| h.0) } else { n };
         if !top_first.contains(&n) {
             top_first.push(n);
         }
@@ -131,6 +134,8 @@ struct Hit<'a> {
     tree: Tree<'a>,
     doc: &'a Document,
     frags: &'a [Fragment],
+    /// The boxes that a transform turns or flips (`Layout::turns`).
+    lay: &'a Layout,
     scrolled: Option<(&'a Areas, &'a Scroll)>,
     /// The point in window coordinates: where a fixed box is hit.
     window: Point,
@@ -201,6 +206,7 @@ impl Hit<'_> {
         };
         match style.get(Property::Opacity) {
             Value::Number(o) if o < 1.0 => Some(z.unwrap_or(0)),
+            _ if self.lay.turn_of(f.node).is_some() => Some(z.unwrap_or(0)),
             _ => z,
         }
     }
@@ -257,6 +263,10 @@ impl Hit<'_> {
         let hoist = if sc { &mut own } else { hoist };
         let mut live = live;
         let mut p = p;
+        // A turned box and all that it holds are hit where the matrix took them: the point goes back through it.
+        if i > 0 && !self.lay.turns.is_empty() && let Some(t) = self.lay.turn_of(f.node).filter(|t| t.frag as usize == i) && let Some(back) = bare_css::transform::invert(t.m) {
+            p = bare_css::transform::apply(back, p.0, p.1);
+        }
         if live && self.inside(p, f.rect) && self.hittable(style) {
             self.push(out, &f, style, p);
         }
@@ -423,7 +433,8 @@ pub fn element_of(doc: &Document, n: NodeId) -> Option<NodeId> {
     let mut cur = Some(n);
     while let Some(c) = cur {
         if matches!(doc.data(c), NodeData::Element { .. }) {
-            return Some(c);
+            // The element of a `::before` or `::after` node is the element that owns it.
+            return Some(doc.pseudo_host(c).map_or(c, |h| h.0));
         }
         cur = doc.parent(c);
     }

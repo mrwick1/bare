@@ -13,12 +13,13 @@
 #[path = "../src/test_server.rs"]
 mod test_server;
 
+use bare::eng_new::Peek;
 use bare::browser::*;
 use bare::browser_computed::ComputedLimits;
 use bare::{PageConfig, PageLimits, Stop};
 use bare_html::tree;
-use bare_js::eval::*;
-use bare_js::heap::HeapLimits;
+use bare::js_limits::*;
+use bare::js_limits::HeapLimits;
 use bare_net::http::Client;
 use std::time::{Duration, Instant};
 use test_server::{Reply, serve};
@@ -91,7 +92,6 @@ fn main() {
         max_rounds: 10_000_000,
         max_time: Duration::from_secs(40),
         quiet: Duration::from_millis(50),
-        max_pending_scripts: 4096,
         resources: bare::resources::Limits { max_fetches: 4096, max_references: 1 << 16, ..Default::default() },
         ..Default::default()
     };

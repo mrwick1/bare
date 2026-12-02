@@ -165,6 +165,7 @@ pub struct Key(u64);
 pub fn key(viewport: (f32, f32), parts: &[Part<'_>]) -> Key {
     let mut h = fold(parts.len() as u64, &viewport.0.to_le_bytes());
     h = fold(h, &viewport.1.to_le_bytes());
+    h = fold(h, &crate::at_rules::prefs().key().to_le_bytes());
     for (layer, text) in parts {
         // The length of the text and a mark for "no layer" keep `("a", "b")` and `(None, "ab")` apart.
         h = fold(h ^ ((text.len() as u64) << 1) ^ u64::from(layer.is_some()), layer.unwrap_or("").as_bytes());

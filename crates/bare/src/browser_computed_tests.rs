@@ -1,13 +1,15 @@
 //! Tests of `browser_computed`: `window.getComputedStyle` over the native cascade. Expectations come from CSSOM, CSS
 //! Cascade and the HTML rendering section, read by hand. Node has no DOM, so it is not an oracle here.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::browser_topic_tests::topic_test;
 use crate::browser_computed::ComputedLimits;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits, LimitKind};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::{EvalLimits, LimitKind};
+use crate::js_limits::HeapLimits;
+use bare_vex::value::Value;
 
 topic_test!(chrome_cases, "computed", 107);
 
@@ -20,10 +22,10 @@ fn at(page: &str) -> Browser {
 fn show(b: &mut Browser, r: Result<Value, Error>) -> String {
     match r {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
         Err(Error::Throw(v)) => format!("throw-value:{}", b.it.display(v)),
         Err(Error::Limit(l)) => format!("limit:{l:?}"),
-        Err(Error::Unsupported(u)) => format!("unsupported:{}", u.what),
+        Err(Error::Unsupported(u)) => format!("unsupported:{}", u),
         Err(e) => format!("other:{e:?}"),
     }
 }
@@ -77,7 +79,7 @@ fn direction_inheritance_css_and_dir_attribute() {
 fn dir_auto_and_bdi_are_gated_not_guessed() {
     let mut b = at("<!doctype html><html><body><div id=a dir=auto><p id=p>x</p></div><div dir=auto><i dir=ltr id=l></i></div><bdi id=bd>x</bdi><span id=n>y</span></body></html>");
     let d = |id: &str| format!("getComputedStyle(document.getElementById('{id}')).direction");
-    let gate = "unsupported:direction depends on dir=auto or bdi (the text decides it)";
+    let gate = "throw:NotSupportedError:direction depends on dir=auto or bdi (the text decides it)";
     assert_eq!(js(&mut b, &d("a")), gate);
     assert_eq!(js(&mut b, &d("p")), gate);
     assert_eq!(js(&mut b, &d("bd")), gate);
@@ -170,7 +172,8 @@ const PSEUDO_PAGE: &str = "<!doctype html><html><head><style>#e { color: rgb(255
 fn a_pseudo_element_has_the_inherited_values_of_its_element_and_the_initial_rest() {
     let mut b = at(PSEUDO_PAGE);
     js(&mut b, "var e = document.getElementById('e');");
-    for p in ["::before", "::after", ":before", ":after", "::first-line", ":first-line", "::first-letter", ":first-letter", "::marker", "::placeholder", "::selection", "::BEFORE", "::backdrop", "::-webkit-scrollbar"] {
+    // `::before` has a rule here: `browser_computed_pseudo_tests.rs` reads it. The others have none.
+    for p in ["::after", ":after", "::first-line", ":first-line", "::first-letter", ":first-letter", "::marker", "::placeholder", "::selection", "::backdrop", "::-webkit-scrollbar"] {
         let src = format!("var cs = getComputedStyle(e, '{p}'); [cs.getPropertyValue('content'), cs.display, cs.color, cs.fontSize, cs.marginTop, cs.width, cs.borderTopWidth, cs.position].join('|')");
         assert_eq!(js(&mut b, &src), "normal|inline|rgb(255, 0, 0)|20px|0px|auto|0px|static", "{p}");
     }
@@ -217,8 +220,8 @@ fn writes_are_no_modification_allowed() {
 fn used_values_that_layout_does_not_keep_are_gated_and_layout_limits_end_the_read() {
     // A percent padding of a grid item needs the grid area, and an auto margin of an item of a wrapping flex container needs the free space of its line.
     let mut b = at("<body style='margin:0'><div style='display:grid;width:200px'><i id=g style='display:block;padding-left:10%'></i></div><div style='display:flex;flex-wrap:wrap'><i id=f style='display:block;margin-left:auto'></i></div></body>");
-    assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('g')).paddingLeft"), "unsupported:a percent padding or margin of a grid item (the grid area is not kept)");
-    assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('f')).marginLeft"), "unsupported:an auto margin of a grid item or of an item of a wrapping flex container (the free space of its line is not kept)");
+    assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('g')).paddingLeft"), "throw:NotSupportedError:a percent padding or margin of a grid item (the grid area is not kept)");
+    assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('f')).marginLeft"), "throw:NotSupportedError:an auto margin of a grid item or of an item of a wrapping flex container (the free space of its line is not kept)");
     // A px value needs no layout, so it is never gated.
     let mut b = at("<body style='margin:0'><div style='display:grid;width:200px'><i id=g style='display:block;padding-left:10px;margin-left:5px'></i></div></body>");
     assert_eq!(js(&mut b, "var g = getComputedStyle(document.getElementById('g')); g.paddingLeft + g.marginLeft + g.width"), "10px5px185px");
@@ -286,7 +289,7 @@ fn supported_names_only_and_gates_for_unavailable_values() {
     assert_eq!(js(&mut b, "document.body.style.setProperty('--gap', ' 8px '); cs.getPropertyValue('--gap') + '|' + cs.getPropertyValue('--none') + '|'"), "8px||");
     // `length` and `item` list sorted supported longhands, then custom properties.
     assert_eq!(js(&mut b, "cs.length > 50 && cs.item(0) === '-webkit-border-horizontal-spacing' && cs.item(cs.length) === '' && cs.item(cs.length - 1)"), "--gap");
-    assert_eq!(js(&mut b, "cs.cssText"), "unsupported:computed cssText (CSSOM and browsers differ; not faked)");
+    assert_eq!(js(&mut b, "cs.cssText"), "throw:NotSupportedError:computed cssText (CSSOM and browsers differ; not faked)");
     assert_eq!(js(&mut b, "cs.parentRule"), "null");
 }
 
@@ -399,6 +402,62 @@ fn computed_objects_are_not_same_object_and_bound() {
     assert_eq!(js(&mut b, "1"), "1");
 }
 
+#[test]
+fn a_dropped_computed_object_is_collected_and_its_entry_freed() {
+    big(|| {
+        let mut b = at(PAGE);
+        // Start from a clean heap: a collection in the middle of the loop frees some of the 50 objects early.
+        b.collect(&[]).unwrap();
+        js(&mut b, "(function () { for (var i = 0; i < 50; i++) getComputedStyle(document.getElementById('a'), i % 2 ? '::before' : null); })(); 0");
+        assert_eq!(b.computed_stats().objects, 50);
+        b.collect(&[]).unwrap();
+        assert_eq!(b.computed_stats().objects, 0);
+        assert_eq!(b.dom.computed.kinds.borrow().len(), 0);
+        // The freed keys are taken again: the owner table does not grow with the second round.
+        let keys = b.dom.st.borrow().owners.slots.len();
+        js(&mut b, "(function () { for (var i = 0; i < 50; i++) getComputedStyle(document.body); })(); 0");
+        b.collect(&[]).unwrap();
+        assert_eq!(b.computed_stats().objects, 0);
+        assert_eq!(b.dom.st.borrow().owners.slots.len(), keys);
+    });
+}
+
+#[test]
+fn a_held_computed_object_survives_collections_and_reads_live_values() {
+    big(|| {
+        let mut b = at(PAGE);
+        js(&mut b, "var cs = getComputedStyle(document.getElementById('c') || (function () { var e = document.createElement('div'); e.id = 'c'; document.body.appendChild(e); return e; })()); (function () { for (var i = 0; i < 20; i++) getComputedStyle(document.body); })(); 0");
+        b.collect(&[]).unwrap();
+        b.collect(&[]).unwrap();
+        assert_eq!(b.computed_stats().objects, 1);
+        assert_eq!(js(&mut b, "cs.color"), "rgb(255, 0, 0)");
+        assert_eq!(js(&mut b, "document.getElementById('c').style.color = 'blue'; cs.color"), "rgb(0, 0, 255)");
+        b.collect(&[]).unwrap();
+        assert_eq!(js(&mut b, "cs.color"), "rgb(0, 0, 255)");
+    });
+}
+
+#[test]
+fn a_computed_object_keeps_a_detached_element_and_a_reused_key_answers_for_its_new_object() {
+    big(|| {
+        let mut b = at(PAGE);
+        // Only the computed object holds the detached element.
+        js(&mut b, "var cs = getComputedStyle((function () { var e = document.createElement('p'); e.mark = 'kept'; return e; })(), '::before'); 0");
+        b.collect(&[]).unwrap();
+        assert_eq!(b.computed_stats().objects, 1);
+        // Drop it, collect, and make another one: it takes the freed key and answers for its own element and kind.
+        js(&mut b, "cs = null; 0");
+        b.collect(&[]).unwrap();
+        assert_eq!(b.computed_stats().objects, 0);
+        js(&mut b, "var cs2 = getComputedStyle(document.body); 0");
+        b.collect(&[]).unwrap();
+        assert_eq!(b.dom.computed.kinds.borrow().len(), 0);
+        assert_eq!(js(&mut b, "cs2.direction"), "ltr");
+        assert_eq!(js(&mut b, "cs2.getPropertyValue('display')"), "block");
+        assert_eq!(b.computed_stats().objects, 1);
+    });
+}
+
 use crate::browser_computed::{SheetPart, StyleAvailability};
 
 fn part(text: &str) -> SheetPart {
@@ -418,7 +477,7 @@ const EXT: &str = "<!doctype html><html><head><link rel=stylesheet href='a.css'>
 fn external_sheets_are_ordered_and_missing_ones_are_gated() {
     let mut b = at(EXT);
     js(&mut b, "var cs = getComputedStyle(document.getElementById('a')); 0");
-    let gate = "unsupported:computed style needs an external stylesheet that the embedder has not supplied (Browser::style_availability lists them)";
+    let gate = "throw:NotSupportedError:computed style needs an external stylesheet that the embedder has not supplied (Browser::style_availability lists them)";
     assert_eq!(missing(&b), ["a.css", "b.css"]);
     assert_eq!(js(&mut b, "cs.color"), gate);
     assert_eq!(js(&mut b, "cs.direction"), gate);
@@ -470,7 +529,7 @@ fn a_pending_sheet_adds_no_rules_when_the_driver_loads_it_later() {
     assert_eq!(js(&mut b, "cs.display"), "flex");
     // If the sheet that the link had is gone, the read is a gate again.
     assert!(b.remove_external_stylesheet("a.css"));
-    assert!(js(&mut b, "cs.display").starts_with("unsupported:computed style needs an external stylesheet"));
+    assert!(js(&mut b, "cs.display").starts_with("throw:NotSupportedError:computed style needs an external stylesheet"));
     // A second driver with `false` is strict again.
     b.set_pending_sheets(false);
     js(&mut b, "document.head.children[0].setAttribute('href', 'b.css'); 0");
@@ -907,6 +966,15 @@ fn font_shorthand_has_one_text() {
     let mut b = at("<!doctype html><body><div id=a style='font: italic 700 20px/30px monospace'></div><div id=d></div></body>");
     assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('a')).font"), "italic 700 20px / 30px monospace");
     assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('d')).font"), "16px sans-serif");
+}
+
+/// #656: Chrome writes `transition` as `property duration timing-function delay` for each name, and repeats the shorter lists.
+#[test]
+fn transition_shorthand_has_one_text() {
+    let mut b = at("<!doctype html><body><div id=d></div><div id=a style='transition: opacity 100ms cubic-bezier(0.1, 0.2, 0.3, 0.4) 50ms, transform 2s'></div><div id=r style='transition-property: a, b, c; transition-duration: 1s, 2s'></div></body>");
+    assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('d')).transition"), "all 0s ease 0s");
+    assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('a')).transition"), "opacity 0.1s cubic-bezier(0.1, 0.2, 0.3, 0.4) 0.05s, transform 2s ease 0s");
+    assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('r')).getPropertyValue('transition')"), "a 1s ease 0s, b 2s ease 0s, c 1s ease 0s");
 }
 
 #[test]

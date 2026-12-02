@@ -1,4 +1,4 @@
-//! `bare-drive [--out DIR] [--secrets FILE] [--var NAME=VALUE]... [--size WxH] [--timeout MS] [--repeat N] [--window] [--quiet] STEPS`
+//! `bare-drive [--out DIR] [--secrets FILE] [--var NAME=VALUE]... [--size WxH] [--timeout MS] [--repeat N] [--window] [--quiet] [--profile NAME] [--failure-bundle DIR] [--export-fixture-tape] STEPS`
 //!
 //! Runs the steps of the file STEPS (`steps.rs`) and prints the result as JSON on stdout (also `DIR/result.json`). A line for each step
 //! goes to stderr unless `--quiet`. Exit code: 0 all the steps passed, 1 a step failed, 2 a bad argument or step file.
@@ -16,8 +16,13 @@
 //!
 //! `--secrets FILE`: `NAME=value` lines. A step uses a value as `${NAME}`; the value never appears in the output. `--var` gives a value
 //! that is not secret. `--window` shows the page in a Wayland window; the default is headless.
+//!
+//! `--profile NAME`: each `open` starts from the cookies and `localStorage` of the profile NAME (a value with a path separator is a
+//! path), and the run saves them there (`bare::profile`). With no `--profile` the run uses the profile `default`; when another
+//! process holds it, the run goes on in memory and says so on stderr. An empty `BARE_DATA_DIR` turns the default off. A suite does
+//! not use a profile: its tests share a login through its state file.
 
-use bare_drive::run::{Options, Redactor, run};
+use bare_drive::run::{Options, Redactor, private_dir, run_in_with_bundle};
 use bare_drive::suite;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -32,7 +37,7 @@ fn main() {
 }
 
 fn usage(e: &str) -> i32 {
-    eprintln!("bare-drive: {e}\nusage: bare-drive [--out DIR] [--secrets FILE] [--var NAME=VALUE]... [--size WxH] [--timeout MS] [--repeat N] [--window] [--quiet] STEPS\n       bare-drive --suite DIR [--workers K|auto] [--test-timeout MS] [--login-each] [--only TEXT] [--perf] [--list] [--cold OUTDIR] [same options]");
+    eprintln!("bare-drive: {e}\nusage: bare-drive [--out DIR] [--secrets FILE] [--var NAME=VALUE]... [--size WxH] [--timeout MS] [--repeat N] [--window] [--quiet] [--profile NAME] [--failure-bundle DIR] [--export-fixture-tape] STEPS\n       bare-drive --suite DIR [--workers K|auto] [--test-timeout MS] [--login-each] [--only TEXT] [--perf] [--list] [--cold OUTDIR] [same options]");
     2
 }
 
@@ -43,6 +48,9 @@ fn drive() -> i32 {
     let (mut suite_dir, mut worker, mut workers, mut limit, mut only, mut cold) = (None::<String>, false, None::<usize>, Duration::from_secs(60), None::<String>, None::<String>);
     let (mut perf, mut login_each, mut list) = (false, false, false);
     let mut pass: Vec<String> = Vec::new();
+    let mut profile = None::<String>;
+    let mut failure_bundle = None::<std::path::PathBuf>;
+    let (mut export_fixture, mut has_secrets) = (false, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().ok_or(format!("{a} needs a value"));
@@ -62,9 +70,12 @@ fn drive() -> i32 {
                 "--perf" => perf = true,
                 "--login-each" => login_each = true,
                 "--list" => list = true,
+                "--failure-bundle" => failure_bundle = Some(val()?.into()),
+                "--export-fixture-tape" => export_fixture = true,
                 "--out" => opt.out = Some(val()?.into()),
                 "--window" => opt.window = true,
                 "--quiet" => opt.progress = false,
+                "--profile" => profile = Some(val()?),
                 "--repeat" => repeat = val()?.parse().ok().filter(|&n| n > 0).ok_or("--repeat N, N > 0")?,
                 "--timeout" => {
                     let v = val()?;
@@ -84,6 +95,7 @@ fn drive() -> i32 {
                     vars.insert(k.to_string(), v.to_string());
                 }
                 "--secrets" => {
+                    has_secrets = true;
                     let path = val()?;
                     pass.extend([a.clone(), path.clone()]);
                     let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -103,13 +115,29 @@ fn drive() -> i32 {
             return usage(&e);
         }
     }
+    let export_tape = if export_fixture {
+        if failure_bundle.is_none() || suite_dir.is_some() || repeat != 1 || has_secrets || profile.is_some()
+            || std::env::var_os("BARE_NET_FILL").is_some() || std::env::var_os("BARE_NET_REPLAY").is_some()
+        {
+            return usage("--export-fixture-tape requires a single --failure-bundle run without a profile or --secrets");
+        }
+        let Some(path) = std::env::var_os("BARE_NET_RECORD").filter(|p| !p.is_empty()).map(std::path::PathBuf::from) else {
+            return usage("--export-fixture-tape requires BARE_NET_RECORD");
+        };
+        if let Err(e) = private_dir(&path) {
+            return usage(&format!("BARE_NET_RECORD must name a new tape directory ({})", e.kind()));
+        }
+        Some(path)
+    } else {
+        None
+    };
     if let Some(dir) = suite_dir {
         if file.is_some() {
             return usage("a suite takes no step file");
         }
         let dir = std::path::PathBuf::from(dir);
         if worker {
-            return suite::worker(&dir, &opt, &vars, &red, login_each, || status_kib("VmHWM:"));
+            return suite::worker(&dir, &opt, &vars, &red, login_each, failure_bundle.as_deref(), || status_kib("VmHWM:"));
         }
         if let Some(into) = cold {
             return match suite::emit_cold(&dir, std::path::Path::new(&into)) {
@@ -129,6 +157,12 @@ fn drive() -> i32 {
                 }
                 Err(e) => usage(&e),
             };
+        }
+        if let Some(bundle) = &failure_bundle {
+            if let Err(e) = private_dir(bundle) {
+                return usage(&format!("could not create bundle directory ({})", e.kind()));
+            }
+            pass.extend(["--failure-bundle".into(), bundle.to_string_lossy().into_owned()]);
         }
         let out = opt.out.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("bare-suite-{}", std::process::id())));
         pass.extend(["--out".into(), out.display().to_string(), "--var".into(), format!("STATE={}", out.join("state.json").display())]);
@@ -159,10 +193,24 @@ fn drive() -> i32 {
     {
         return usage(&format!("{}: {e}", dir.display()));
     }
+    let profile = if export_fixture {
+        None
+    } else {
+        match bare::profile::Profile::choose(profile.as_deref()) {
+            Ok((p, note)) => {
+                if !note.is_empty() && (opt.progress || p.is_none()) {
+                    eprintln!("bare-drive: {note}");
+                }
+                p
+            }
+            Err(e) => return usage(&e),
+        }
+    };
+    let bundle = failure_bundle.as_deref().map(|dir| (dir, export_tape.as_deref()));
     // One fixed record for each run, allocated before the first: the list itself does not grow the heap between runs.
     let mut runs = Vec::with_capacity(repeat as usize);
     let report = loop {
-        let report = run(&steps, &opt, &mut red);
+        let report = run_in_with_bundle(&steps, &opt, &mut red, profile.clone(), bundle);
         let (heap, rss, peak) = (heap_kib(), status_kib("VmRSS:"), status_kib("VmHWM:"));
         runs.push((report.ok, report.ms, rss, peak, heap));
         if opt.progress && repeat > 1 {

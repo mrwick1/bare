@@ -31,6 +31,9 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
         let width = height.filter(|_| h > 0).map_or(w as f32, |height| height * w as f32 / h as f32);
         return (width, width);
     }
+    if let Some(w) = crate::block::ratio_width(cx, cx.tree.style(node), None, 0.0) {
+        return (w, w);
+    }
     if let Some(&known) = cx.sizes.get(&(node.index() as u32)) {
         return known;
     }
@@ -49,13 +52,13 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     cx.depth -= 1;
     cx.measuring -= 1;
     // A scrollbar that is always there takes room in the content box. An `auto` one is not known yet: layout adds it.
-    if tree.overflow(node).1 == Keyword::Scroll {
+    if tree.overflow(node).1 == Keyword::Scroll && !tree.no_bars(node) {
         min += crate::block::SCROLLBAR;
         max += crate::block::SCROLLBAR;
     }
     // A flex item too: each flex container measures its items, so nested rows would measure the same content once for
     // each level above it.
-    if (cx.measuring > 0 && (matches!(tree.kind(node), crate::boxes::Kind::Atomic | crate::boxes::Kind::Float) || tree.is_flex_or_grid(tree.doc.flat_parent(node))))
+    if (cx.measuring > 0 && (matches!(tree.kind(node), crate::boxes::Kind::Atomic | crate::boxes::Kind::Float) || tree.is_flex_or_grid(tree.box_parent(node))))
         || crate::block::context(cx, node) == Context::Table
     {
         // A table is kept always: its own layout asks for the sizes again, and so do the cells that hold it.

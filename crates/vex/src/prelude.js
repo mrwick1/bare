@@ -1,0 +1,323 @@
+// The built-ins that call a script function (plan step S2.7), design D2 of `docs/internal/design-js2-lazy-builtins.md`. This text is never run as a whole:
+// each top-level function is compiled at its first call (`script.rs`, `Lazy::prelude_fn`). A name that a function reads and no scope in it
+// declares is a slot of the realm (`GetPre`, `prelude_pre.rs`) when it is the name of a top-level function here, of a native or of a state
+// variable in `prelude_pre.rs`. The public names (`Array.prototype.forEach`) are lazy table entries of kind `Pre` (`lazy.rs`).
+// Cargo generates the pre-parse facts from this text.
+'use strict';
+// The descriptor object `d` as a plain object, read with ordinary property reads (a field of `d` may be an accessor).
+function toDesc(d) {
+  if (typeof d !== 'object' && typeof d !== 'function' || d === null) throw new TypeError('property description must be an object');
+  var n = {};
+  if ('enumerable' in d) n.enumerable = d.enumerable;
+  if ('configurable' in d) n.configurable = d.configurable;
+  if ('value' in d) n.value = d.value;
+  if ('writable' in d) n.writable = d.writable;
+  if ('get' in d) n.get = d.get;
+  if ('set' in d) n.set = d.set;
+  return n;
+}
+function helperDefineProperty(o, k, d) { return rawDefine(o, k, toDesc(d)); }
+function helperDefineProperties(o, props) {
+  var ks = keys(props), ds = [], i;
+  for (i = 0; i < ks.length; i++) ds[i] = toDesc(props[ks[i]]);
+  for (i = 0; i < ks.length; i++) rawDefine(o, ks[i], ds[i]);
+  return o;
+}
+function helperAssign(t) {
+  if (t === undefined || t === null) throw new TypeError('cannot convert undefined or null to an object');
+  t = Object(t);
+  for (var i = 1; i < arguments.length; i++) {
+    var s = arguments[i];
+    if (s === undefined || s === null) continue;
+    var ks = keys(s), ss = Object.getOwnPropertySymbols(Object(s)), j;
+    for (j = 0; j < ks.length; j++) set(t, ks[j], s[ks[j]]);
+    for (j = 0; j < ss.length; j++) if (getOwn(s, ss[j]).enumerable) set(t, ss[j], s[ss[j]]);
+  }
+  return t;
+}
+// `indexOf` (0), `lastIndexOf` (1) and `includes` (2) on an object that has accessors or is no array: the natives hand it over.
+function helperSearch(kind, o, x, from, hasFrom) {
+  var a = obj(o), n = len(a), i;
+  if (n === 0) return kind === 2 ? false : -1;
+  if (kind === 1) {
+    var f = hasFrom ? int(from) : n - 1;
+    if (f === -Infinity) return -1;
+    for (i = f >= 0 ? (f < n - 1 ? f : n - 1) : n + f; i >= 0; i--) if (i in a && a[i] === x) return i;
+    return -1;
+  }
+  var k = int(from);
+  if (k === Infinity) return kind === 2 ? false : -1;
+  for (i = k >= 0 ? k : (n + k > 0 ? n + k : 0); i < n; i++) {
+    if (kind === 2) {
+      var v = a[i];
+      if (v === x || v !== v && x !== x) return true;
+    } else if (i in a && a[i] === x) return i;
+  }
+  return kind === 2 ? false : -1;
+}
+// `{...src}` into `dst` and `{a, ...rest} = src` when `src` has an accessor: the interpreter hands over (`interp.rs`).
+function copyData(dst, src, excluded) {
+  var s = Object(src), ks = ownNames(s), ss = Object.getOwnPropertySymbols(s), i;
+  for (i = 0; i < ss.length; i++) ks[ks.length] = ss[i];
+  for (i = 0; i < ks.length; i++) {
+    var k = ks[i];
+    if (excluded !== undefined && excluded.indexOf(k) >= 0) continue;
+    var d = getOwn(s, k);
+    if (d !== undefined && d.enumerable) rawDefine(dst, k, { value: s[k], writable: true, enumerable: true, configurable: true });
+  }
+  return dst;
+}
+function helperSpread(dst, src) { return copyData(dst, src); }
+function helperRest(src) {
+  var ex = [];
+  for (var i = 1; i < arguments.length; i++) ex[i - 1] = typeof arguments[i] === 'symbol' ? arguments[i] : '' + arguments[i];
+  return copyData({}, src, ex);
+}
+// `Object.values` (0) and `Object.entries` (1) of an object with a getter.
+function helperPairs(kind, o) {
+  var ks = keys(o), r = [];
+  for (var i = 0; i < ks.length; i++) {
+    var d = getOwn(o, ks[i]);
+    if (d !== undefined && d.enumerable) {
+      var v = o[ks[i]];
+      r[r.length] = kind === 0 ? v : [ks[i], v];
+    }
+  }
+  return r;
+}
+function need(cb) {
+  if (typeof cb !== 'function') throw new TypeError('the callback is not a function');
+}
+// `ToObject(this)`: an object stays as it is.
+function obj(v) {
+  if (typeof v === 'object' && v !== null || typeof v === 'function') return v;
+  if (v === undefined || v === null) throw new TypeError('Array method called on undefined or null');
+  return Object(v);
+}
+// `ToLength(a.length)`.
+function len(a) {
+  var n = +a.length;
+  if (!(n > 0)) return 0;
+  return n > 9007199254740991 ? 9007199254740991 : n - n % 1;
+}
+// `ToIntegerOrInfinity(v)`.
+function int(v) {
+  v = +v;
+  return v !== v ? 0 : v === Infinity || v === -Infinity ? v : v - v % 1;
+}
+function check(n) {
+  if (n > 4294967295) throw new RangeError('invalid array length');
+  return n;
+}
+// A callback with `thisArg` bound; with no `thisArg` the callback itself, so the common call is a direct call.
+function bound(cb, t) {
+  return t === undefined ? cb : bind(cb,t);
+}
+function defaultCompare(x, y) {
+  x = arrayString(x);
+  y = arrayString(y);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+// A stable merge sort of the first `n` elements of `a`. Returns the array that holds the result.
+function mergeSort(a, n, cmp) {
+  var src = a, dst = new Array(n);
+  for (var w = 1; w < n; w *= 2) {
+    for (var lo = 0; lo < n; lo += 2 * w) {
+      var mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
+      var i = lo, j = mid, k = lo;
+      while (i < mid && j < hi) {
+        if (cmp(src[j], src[i]) < 0) arrayPut(dst, k++, src[j++]);
+        else arrayPut(dst, k++, src[i++]);
+      }
+      while (i < mid) arrayPut(dst, k++, src[i++]);
+      while (j < hi) arrayPut(dst, k++, src[j++]);
+    }
+    var t = src; src = dst; dst = t;
+  }
+  return src;
+}
+function sortList(a, n, cmp) {
+  var vals = [], k = 0, undefs = 0;
+  for (var i = 0; i < n; i++) {
+    if (!(i in a)) continue;
+    var v = a[i];
+    if (v === undefined) undefs++;
+    else arrayPut(vals, k++, v);
+  }
+  var sorted = mergeSort(vals, k, cmp);
+  sorted.length = k;
+  for (i = 0; i < undefs; i++) arrayPut(sorted, k + i, undefined);
+  return sorted;
+}
+function flatten(target, source, n, depth, k, fn) {
+  for (var i = 0; i < n; i++) {
+    if (!(i in source)) continue;
+    var e = source[i];
+    if (fn !== undefined) e = fn(e, i, source);
+    if (depth > 0 && Array.isArray(e)) k = flatten(target, e, len(e), depth - 1, k);
+    else {
+      if (k >= 9007199254740991) throw new TypeError('the result has too many elements');
+      arrayPut(target, k++, e);
+    }
+  }
+  return k;
+}
+function array_keys() { return arrayIterator(obj(this), 0); }
+function array_values() { return arrayIterator(obj(this), 1); }
+function array_entries() { return arrayIterator(obj(this), 2); }
+function array_forEach(cb, thisArg = undefined) {
+  var a = obj(this), n = len(a);
+  need(cb);
+  var f = bound(cb, thisArg);
+  for (var i = 0; i < n; i++) forEachStep(f, a, i);
+}
+function array_map(cb) {
+  var a = obj(this), n = len(a);
+  need(cb);
+  var r = arraySpecies(a, n), f = bound(cb, arguments[1]);
+  for (var i = 0; i < n; i++) {
+    if (i in a) arrayPut(r, i, f(a[i], i, a));
+  }
+  return r;
+}
+function array_filter(cb) {
+  var a = obj(this), n = len(a);
+  need(cb);
+  var r = arraySpecies(a, 0), f = bound(cb, arguments[1]), k = 0;
+  for (var i = 0; i < n; i++) {
+    if (!(i in a)) continue;
+    var v = a[i];
+    if (f(v, i, a)) arrayPut(r, k++, v);
+  }
+  return r;
+}
+function array_reduce(cb) {
+  var a = obj(this), n = len(a), i = 0, acc;
+  need(cb);
+  if (arguments.length >= 2) acc = arguments[1];
+  else {
+    while (i < n && !(i in a)) i++;
+    if (i >= n) throw new TypeError('reduce of an empty array with no initial value');
+    acc = a[i++];
+  }
+  for (; i < n; i++) {
+    if (i in a) acc = cb(acc, a[i], i, a);
+  }
+  return acc;
+}
+function array_reduceRight(cb) {
+  var a = obj(this), i = len(a) - 1, acc;
+  need(cb);
+  if (arguments.length >= 2) acc = arguments[1];
+  else {
+    while (i >= 0 && !(i in a)) i--;
+    if (i < 0) throw new TypeError('reduce of an empty array with no initial value');
+    acc = a[i--];
+  }
+  for (; i >= 0; i--) {
+    if (i in a) acc = cb(acc, a[i], i, a);
+  }
+  return acc;
+}
+function array_some(cb) {
+  var a = obj(this), n = len(a);
+  need(cb);
+  var f = bound(cb, arguments[1]);
+  for (var i = 0; i < n; i++) {
+    if (i in a && f(a[i], i, a)) return true;
+  }
+  return false;
+}
+function array_every(cb) {
+  var a = obj(this), n = len(a);
+  need(cb);
+  var f = bound(cb, arguments[1]);
+  for (var i = 0; i < n; i++) {
+    if (i in a && !f(a[i], i, a)) return false;
+  }
+  return true;
+}
+function array_find(cb) {
+  var a = obj(this), n = len(a);
+  need(cb);
+  var f = bound(cb, arguments[1]);
+  for (var i = 0; i < n; i++) {
+    var v = a[i];
+    if (f(v, i, a)) return v;
+  }
+  return undefined;
+}
+function array_findIndex(cb) {
+  var a = obj(this), n = len(a);
+  need(cb);
+  var f = bound(cb, arguments[1]);
+  for (var i = 0; i < n; i++) {
+    if (f(a[i], i, a)) return i;
+  }
+  return -1;
+}
+function array_findLast(cb) {
+  var a = obj(this), n = len(a);
+  need(cb);
+  var f = bound(cb, arguments[1]);
+  for (var i = n - 1; i >= 0; i--) {
+    var v = a[i];
+    if (f(v, i, a)) return v;
+  }
+  return undefined;
+}
+function array_findLastIndex(cb) {
+  var a = obj(this), n = len(a);
+  need(cb);
+  var f = bound(cb, arguments[1]);
+  for (var i = n - 1; i >= 0; i--) {
+    if (f(a[i], i, a)) return i;
+  }
+  return -1;
+}
+function array_flat() {
+  var a = obj(this), n = len(a), d = arguments[0] === undefined ? 1 : int(arguments[0]), r = arraySpecies(a, 0);
+  flatten(r, a, n, d, 0);
+  return r;
+}
+function array_flatMap(cb) {
+  var a = obj(this), n = len(a);
+  need(cb);
+  var r = arraySpecies(a, 0), f = bound(cb, arguments[1]);
+  flatten(r, a, n, 1, 0, f);
+  return r;
+}
+function array_sort(cmp) {
+  if (cmp !== undefined && typeof cmp !== 'function') throw new TypeError('the comparison function must be a function or undefined');
+  var a = obj(this), n = len(a);
+  if (cmp === undefined) cmp = defaultCompare;
+  var sorted = sortList(a, n, cmp), k = sorted.length;
+  for (var i = 0; i < k; i++) a[i] = sorted[i];
+  for (; i < n; i++) if (i in a) delete a[i];
+  return a;
+}
+function array_toSorted(cmp) {
+  if (cmp !== undefined && typeof cmp !== 'function') throw new TypeError('the comparison function must be a function or undefined');
+  var a = obj(this), n = len(a), vals = [];
+  check(n);
+  if (cmp === undefined) cmp = defaultCompare;
+  for (var i = 0; i < n; i++) arrayPut(vals, i, a[i]);
+  var k = 0, undefs = 0, vs = [];
+  for (i = 0; i < n; i++) {
+    if (vals[i] === undefined) undefs++;
+    else arrayPut(vs, k++, vals[i]);
+  }
+  var sorted = mergeSort(vs, k, cmp), r = [];
+  for (i = 0; i < k; i++) arrayPut(r, i, sorted[i]);
+  for (; i < n; i++) arrayPut(r, i, undefined);
+  return r;
+}
+function array_toLocaleString() {
+  var a = obj(this), n = len(a), r = '';
+  for (var i = 0; i < n; i++) {
+    if (i > 0) r += ',';
+    var v = a[i];
+    if (v !== undefined && v !== null) r += v.toLocaleString();
+  }
+  return r;
+}

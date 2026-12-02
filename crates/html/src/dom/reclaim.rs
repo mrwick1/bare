@@ -41,7 +41,7 @@ pub enum Free {
     Wait,
     /// A collect: queue them, free the queue when the lists have grown by `DRAIN_BYTES` since the last time, and rebuild the lists if they are mostly dead.
     Collect,
-    /// Queue them and free the queue now, so that `live_len` and the caps count nodes in use only.
+    /// Queue them and free the queue now, so that `live_len` and the caps count nodes in use only. Rebuild the lists if a fourth of them is dead.
     Now,
 }
 
@@ -88,6 +88,8 @@ impl Document {
             self.dead = Some(first);
         }
         self.retire(old);
+        // The class list of the dead element would answer for the new one: a parser element gets its `class` with no `set_attr`.
+        self.class_cache.get_mut().forget(i);
         // `scan_sheets` read the nodes before `sheet_scanned` once: a style element in a reused slot there would never be seen.
         if matches!(data, NodeData::Element { name, .. } if self.is_sheet_name(name)) && i < self.sheet_scanned.get() {
             self.sheet_made.get_mut().push(head);
@@ -173,8 +175,9 @@ impl Document {
                 self.drain();
                 self.list_mark = list;
             }
+            // A host near a cap (`Now`) rebuilds below `REBUILD_BYTES` too: the caps count the length of the text list.
             let bytes = self.dead_text + self.dead_attrs * ATTR_BYTES;
-            if bytes >= REBUILD_BYTES && bytes * 4 >= list {
+            if (bytes >= REBUILD_BYTES || free == Free::Now) && bytes * 4 >= list {
                 self.rebuild_lists(pins);
                 self.list_mark = self.text.len() + self.attrs.len() * ATTR_BYTES;
             }
@@ -193,10 +196,10 @@ impl Document {
         for id in live.iter().copied().chain(user.into_iter().flatten()).chain(watched).chain(removed) {
             keep.insert(self.tree_top(id).index());
         }
-        // A host and its shadow root, and a template and its contents, live and die together.
+        // A host and its shadow root, a template and its contents, and an element and its pseudo nodes live and die together.
         loop {
             let mut grew = false;
-            let links = self.shadow_of.iter().map(|(&h, &r)| (NodeId::from_index(h as usize), r)).chain(self.template_content.iter().map(|(&t, &c)| (NodeId::from_index(t as usize), c)));
+            let links = self.shadow_of.iter().map(|(&h, &r)| (NodeId::from_index(h as usize), r)).chain(self.template_content.iter().map(|(&t, &c)| (NodeId::from_index(t as usize), c))).chain(self.pseudo_links());
             for (a, b) in links.collect::<Vec<_>>() {
                 let (a, b) = (self.tree_top(a).index(), self.tree_top(b).index());
                 match (keep.contains(a), keep.contains(b)) {
@@ -241,6 +244,7 @@ impl Document {
         self.class_sets.get_mut().retain(|&k, _| !gone(k as u32));
         self.template_content.retain(|&k, _| !gone(k));
         self.shadow_of.retain(|&k, _| !gone(k));
+        pseudo::retain(&mut self.pseudo_of, &mut self.pseudo_hosts, &mut gone);
         self.shadow_host.retain(|&k, _| !gone(k));
         self.shadow_flags.retain(|&k, _| !gone(k));
         self.custom.retain(|&k, _| !gone(k));
@@ -402,6 +406,14 @@ fn dead_in(nodes: &[Node], k: u32) -> bool {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "reclaim_text_tests.rs"]
+mod text_tests;
+
+#[cfg(test)]
+#[path = "reclaim_class_tests.rs"]
+mod class_tests;
 
 #[cfg(test)]
 mod tests {

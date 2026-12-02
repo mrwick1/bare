@@ -1,10 +1,11 @@
 //! Tests of the `CSS` namespace (`browser_css_ns.rs`). Real scripts run in a real realm.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 
 fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap()
@@ -17,7 +18,7 @@ fn mk() -> Browser {
 fn js(b: &mut Browser, src: &str) -> String {
     match b.run_script(src) {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}", b.it.get_str(v, "name")),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}", b.it.get_str(v, "name")),
         Err(Error::Limit(l)) => format!("limit:{l:?}"),
         Err(e) => format!("other:{e:?}"),
     }
@@ -54,12 +55,10 @@ fn supports_answers_like_an_at_supports_prelude() {
 }
 
 #[test]
-fn supports_text_is_bounded() {
+fn supports_text_has_no_length_cap() {
     big(|| {
         let mut b = mk();
-        let max = b.dom.lim.max_selector_len;
-        assert_eq!(js(&mut b, &format!("CSS.supports('(display: grid)' + ' '.repeat({}))", max - 20)), "true");
-        assert_eq!(js(&mut b, &format!("CSS.supports('(display: grid)' + ' '.repeat({}))", max)), "limit:Host(\"dom-selector\")");
+        assert_eq!(js(&mut b, "CSS.supports('(display: grid)' + ' '.repeat(1 << 16))"), "true");
     });
 }
 

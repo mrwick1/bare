@@ -5,10 +5,11 @@
 //! silently turned into another URL (checked against Node's `URL` by `tools/js/navigation_check.sh`):
 //! - it drops the fragment, so `Rec` keeps it (`frag`);
 //! - `parse` does not remove dot segments (`join` does): the path always goes through `join`;
-//! - HTTP user info is retained separately; no backslash normalization, shorthand HTTP forms or escaped dot segments;
+//! - HTTP user info is retained separately; no backslash normalization or escaped dot segments;
 //! - HTTP host names use the IDNA conversion of `bare_url`; other schemes keep their host gates;
 //! - `parse` accepts only `http` and `https`. Any other scheme is `UErr::Scheme` (a script may still see it as a cross-origin
 //!   refusal, as `pushState` does). `parse_any` is for the `URL` class: it also reads other schemes into an `Alt` (see there).
+//! - `set_protocol` switches between the special schemes (`http`, `https`, `ws`, `wss`, `ftp`) and ignores other switches. `file` stays gated, and so does user info on a `ws`, `wss` or `ftp` result.
 
 use bare_url::{Scheme, Url};
 
@@ -137,22 +138,41 @@ pub(crate) fn parse(input: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
         }
         match after.strip_prefix("//") {
             Some(a) => absolute(&low, a)?,
-            None => return Err(UErr::Gate("http(s) URL without //")),
+            // No `//`: against a base of the same scheme the rest is a relative reference (`https:/x`, `https:x`). Otherwise the
+            // first slash is ignored and the host follows (`http:/h/x` is `http://h/x`).
+            None if base.is_some_and(|b| b.u.scheme.to_string() == low) => relative(after, base)?,
+            None => absolute(&low, after.strip_prefix('/').unwrap_or(after))?,
         }
     } else if let Some(a) = rest.strip_prefix("//") {
-        absolute(&base.ok_or(UErr::Invalid)?.u.scheme.to_string(), a)?
-    } else {
         let b = base.ok_or(UErr::Invalid)?;
-        if rest.split(['/', '?']).next().unwrap_or("").contains(':') {
-            return Err(UErr::Gate("colon in the first relative path segment"));
+        // An `Alt` base (`about:blank`) has no scheme to borrow: `//host/x` is not a URL against it.
+        if b.is_alt() {
+            return Err(UErr::Invalid);
         }
-        if dot_escape(rest) {
-            return Err(UErr::Gate("percent-encoded dot segment"));
-        }
-        Rec { u: b.u.join(rest).map_err(|_| UErr::Invalid)?, frag: None, userinfo: b.userinfo.clone() }
+        absolute(&b.u.scheme.to_string(), a)?
+    } else {
+        relative(rest, base)?
     };
     rec.frag = frag;
     Ok(rec)
+}
+
+/// `rest` (no scheme, no `//` and no fragment) against `base`.
+fn relative(rest: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
+    let b = base.ok_or(UErr::Invalid)?;
+    // Against `about:blank` (a base with an opaque path) only a fragment is a URL (`parse` sets it). Any other relative reference is not, so it never
+    // reaches the network.
+    if b.is_alt() {
+        return if rest.is_empty() { Ok(b.clone()) } else { Err(UErr::Invalid) };
+    }
+    if dot_escape(rest) {
+        return Err(UErr::Gate("percent-encoded dot segment"));
+    }
+    // `parse` already took a real scheme. A colon left in the first segment (`8:orgid:x`) is part of the path, so `./` keeps `join`
+    // from reading the segment as a scheme. WHATWG gives the same URL for both forms.
+    let colon = rest.split(['/', '?']).next().unwrap_or("").contains(':');
+    let u = if colon { b.u.join(&format!("./{rest}")) } else { b.u.join(rest) };
+    Ok(Rec { u: u.map_err(|_| UErr::Invalid)?, frag: None, userinfo: b.userinfo.clone() })
 }
 
 /// The path and query `p` (it starts with `/`) with the dot segments removed and the characters encoded, by the parser of `http` URLs.
@@ -162,6 +182,42 @@ fn norm(p: &str) -> Result<String, UErr> {
     }
     let root = Url::parse("http://h/").map_err(|_| UErr::Invalid)?;
     Ok(root.join(p).map_err(|_| UErr::Invalid)?.path)
+}
+
+/// `parse` for the target of a navigation that a page starts (`location`, a link, a form): an http(s) URL, joined to `base`, or `about:blank`. A
+/// `data:` or `file:` target is the `Scheme` error: a page may not start a navigation to them (design of opaque documents, section 7).
+pub(crate) fn parse_target(text: &str, base: &Rec) -> Result<Rec, UErr> {
+    let t = text.trim_matches(|c: char| c <= ' ');
+    if crate::browser_doc_url::is_blank(t) {
+        return parse_any(text, None);
+    }
+    // A `file:` page may go to a file (`file:` URL, or a reference that joins to the path of its own file) and to http(s). The file root decides at load.
+    if base.is_alt() && crate::browser_doc_file::is_file(&base.u.path) && scheme_of(t).is_none_or(|_| crate::browser_doc_file::is_file(t)) {
+        return if crate::browser_doc_file::is_file(t) { parse_any(t, None) } else { file_relative(t, base) };
+    }
+    parse(text, Some(base))
+}
+
+/// The record of the reference `t` (no scheme) against the `file:` document `base`: the path joins as in a URL, so `..` stops at the root. A reference
+/// that names another host (`//host/x`) is invalid.
+fn file_relative(t: &str, base: &Rec) -> Result<Rec, UErr> {
+    let t = clean(t);
+    let (rel, frag) = t.split_once('#').map_or((t.as_str(), None), |(r, f)| (r, Some(f)));
+    if rel.starts_with("//") || rel.contains('\\') {
+        return Err(UErr::Invalid);
+    }
+    // The path of `Alt` is the whole URL, without the fragment.
+    let mut href = if rel.is_empty() {
+        base.u.path.clone()
+    } else {
+        let joined = crate::browser_doc_url::doc_url(&base.u.path).map_err(|_| UErr::Invalid)?.join(rel).map_err(|_| UErr::Invalid)?;
+        format!("file://{}", joined.path)
+    };
+    if let Some(f) = frag {
+        href.push('#');
+        href.push_str(f);
+    }
+    parse_any(&href, None)
 }
 
 /// `parse` for the `URL` class: a URL of any scheme. `http` and `https` go to `parse`. Another scheme gives an `Alt` record, and so does a relative
@@ -182,7 +238,8 @@ pub(crate) fn parse_any(input: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
     }
     let s = clean(input);
     let s = s.trim_matches(|c: char| c <= ' ');
-    if s.contains('\\') {
+    // A backslash is a path separator in a special URL, so it stays gated. In a `data:` URL it is a plain character of the body (a script holds `\n`).
+    if s.contains('\\') && !crate::browser_doc_url::is_data(s) {
         return Err(UErr::Gate("backslash in a URL"));
     }
     let (rest, frag) = match s.split_once('#') {
@@ -301,11 +358,19 @@ fn query_encode(v: &str) -> Result<String, UErr> {
 
 impl Rec {
     /// A record made by `parse_any` for a scheme other than `http` and `https` (see `Alt::into_url`).
-    fn is_alt(&self) -> bool {
+    pub(crate) fn is_alt(&self) -> bool {
         self.u.port == 0 && self.u.host.is_empty()
     }
     fn alt(&self) -> Option<Alt> {
         self.is_alt().then(|| Alt::from_href(&self.u.path))
+    }
+    /// Is the origin opaque (`"null"`)? An http(s) record never is, and this test allocates nothing for it.
+    pub(crate) fn opaque(&self) -> bool {
+        self.is_alt() && self.origin() == "null"
+    }
+    /// Same origin. An opaque origin equals no origin, not even its own.
+    pub(crate) fn same_origin(&self, other: &Rec) -> bool {
+        !self.opaque() && self.origin() == other.origin()
     }
     pub fn href(&self) -> String {
         let mut s = if self.is_alt() { self.u.path.clone() } else { self.u.to_string() };
@@ -485,23 +550,34 @@ impl Rec {
             self.u.port = p;
         }
     }
+    /// WHATWG allows a switch from one special scheme (`http`, `https`, `ws`, `wss`, `ftp`) to another. Any other switch changes nothing.
+    /// `file` is gated. A `ws`, `wss` or `ftp` result is an `Alt` record: `Location` refuses it.
     pub fn set_protocol(&mut self, v: &str) -> Result<(), UErr> {
-        if self.is_alt() {
-            return Ok(());
-        }
         let name = clean(v);
         let name = name.split(':').next().unwrap_or("").to_ascii_lowercase();
-        let new = match name.as_str() {
-            "http" => Scheme::Http,
-            "https" => Scheme::Https,
-            "ftp" | "ws" | "wss" | "file" => return Err(UErr::Scheme),
-            _ => return Ok(()),
-        };
-        // The port is "null" in a URL that shows the default port: it follows the new scheme.
-        if self.u.port == self.u.scheme.default_port() {
-            self.u.port = new.default_port();
+        let special = |n: &str| matches!(n, "http" | "https" | "ws" | "wss" | "ftp");
+        let old = self.protocol().trim_end_matches(':').to_string();
+        if name == "file" {
+            return Err(UErr::Scheme);
         }
-        self.u.scheme = new;
+        if !special(&name) || !special(&old) || name == old {
+            return Ok(());
+        }
+        let (host, port, pq) = match self.alt() {
+            Some(a) => match a.host {
+                Some(h) => (h, a.port, a.pq),
+                None => return Ok(()),
+            },
+            None => (self.u.host.clone(), Some(self.u.port).filter(|&p| p != self.u.scheme.default_port()), self.u.path.clone()),
+        };
+        if self.userinfo.as_ref().is_some_and(|i| !i.0.is_empty() || !i.1.is_empty()) && !matches!(name.as_str(), "http" | "https") {
+            return Err(UErr::Gate("user info in a URL"));
+        }
+        let port = port.map_or(String::new(), |p| format!(":{p}"));
+        let mut r = parse_any(&format!("{name}://{host}{port}{pq}"), None)?;
+        r.frag = self.frag.take();
+        r.userinfo = self.userinfo.take();
+        *self = r;
         Ok(())
     }
 }

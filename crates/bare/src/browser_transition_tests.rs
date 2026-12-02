@@ -1,11 +1,12 @@
 //! Tests of `browser_motion`: `transitionrun/start/end/cancel` and `animationstart/iteration/end/cancel`, timed by the virtual clock.
 //! A style change is seen by the next rendering step, so an event is checked with a margin of one frame (`FRAME`).
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 
 const FRAME: f64 = 17.0;
 
@@ -19,8 +20,8 @@ fn page(css: &str, body: &str) -> Browser {
 fn js(b: &mut Browser, src: &str) -> String {
     match b.run_script(src) {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
-        Err(Error::Unsupported(u)) => format!("unsupported:{}", u.what),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Unsupported(u)) => format!("unsupported:{}", u),
         Err(Error::Limit(k)) => format!("limit:{k:?}"),
         Err(e) => format!("other:{e:?}"),
     }
@@ -202,4 +203,25 @@ fn a_transition_of_a_picture_property_does_not_panic() {
     run(&mut b, FRAME);
     run(&mut b, 200.0);
     assert_eq!(js(&mut b, "typeof log"), "object");
+}
+
+/// The page slide of the Google sign-in (bare#654): a new view is added hidden, its slider gets a "start" class, a frame later a
+/// `transition`, and a frame after that the view is shown, `offsetWidth` is read and the class swap moves the child. The page
+/// waits for the `transitionend` that bubbles from the child to the slider; only then does it remove its busy overlay.
+#[test]
+fn shown_view_slides_after_a_forced_layout() {
+    let mut b = page(
+        ".p.h{overflow-x:hidden} .c{display:flex} .p.h .c{transition:transform .3s cubic-bezier(.4,0,.2,1)} .p.q .c{transform:translateZ(0)} .p.g .c{transform:translate3d(-100%,0,0)}",
+        "<div id=host><div id=old><div class=p><div class=c><div id=os>old</div></div></div></div></div>",
+    );
+    js(&mut b, "var log = []; document.body.getBoundingClientRect(); \
+        var root = document.createElement('div'); root.innerHTML = '<div class=p id=d><div class=c><div id=ns>new</div></div></div>'; \
+        var d = root.querySelector('#d'); d.addEventListener('transitionend', function (e) { log.push('end:' + e.propertyName) }); \
+        d.classList.add('q'); root.style.display = 'none'; document.getElementById('host').appendChild(root); \
+        requestAnimationFrame(function () { d.classList.add('h'); requestAnimationFrame(function () { \
+            document.getElementById('old').style.display = 'none'; root.style.display = ''; \
+            document.getElementById('ns').before(document.getElementById('os')); \
+            if (d.offsetWidth) { d.classList.remove('q'); d.classList.add('g') } else log.push('no width') }) })");
+    run(&mut b, 1000.0);
+    assert_eq!(js(&mut b, "log.join(' ')"), "end:transform");
 }

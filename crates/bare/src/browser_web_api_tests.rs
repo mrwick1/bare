@@ -1,11 +1,12 @@
 //! Tests of the web API gaps that stopped real sites in `bare-drive`: `performance` entries, `document.createEvent`, and the
 //! `HTML*Element` interfaces of the tags that bare parses. Each test runs a real script in a real realm.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 
 fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap()
@@ -21,8 +22,8 @@ fn browser() -> Browser {
 fn js(b: &mut Browser, src: &str) -> String {
     match b.run_script(src) {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
-        Err(Error::Unsupported(u)) => format!("unsupported:{}", u.what),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Unsupported(u)) => format!("unsupported:{}", u),
         Err(e) => format!("other:{e:?}"),
     }
 }
@@ -165,6 +166,19 @@ fn legacy_performance_objects_are_stable() {
         assert_eq!(js(&mut b, "[typeof performance.timing, typeof performance.navigation].join()"), "object,object");
         assert_eq!(js(&mut b, "var t = performance.timing; t === performance.timing && t.navigationStart > 0 && t.loadEventEnd >= t.navigationStart"), "true");
         assert_eq!(js(&mut b, "[performance.navigation.type, performance.navigation.redirectCount, performance.navigation.TYPE_NAVIGATE, Object.prototype.toString.call(t)].join()"), "0,0,0,[object PerformanceTiming]");
+    });
+}
+
+/// Google sign-in reads `performance.timeOrigin` as a number (#655).
+#[test]
+fn performance_time_origin_is_the_wall_clock_at_time_zero() {
+    big(|| {
+        let mut b = browser();
+        b.use_virtual_wall_clock_at(1_700_000_001_000.0).unwrap();
+        assert_eq!(js(&mut b, "[typeof performance.timeOrigin, performance.timeOrigin].join()"), "number,1700000000000");
+        b.advance_time(50.0, 1_000_000).unwrap();
+        b.use_virtual_wall_clock_at(1_800_000_000_000.0).unwrap();
+        assert_eq!(js(&mut b, "performance.timeOrigin"), "1700000000000");
     });
 }
 

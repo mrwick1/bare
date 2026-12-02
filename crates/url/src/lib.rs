@@ -44,6 +44,19 @@ impl fmt::Display for Scheme {
     }
 }
 
+/// The host of the base URL that a document with no http(s) URL (`about:blank`, `data:`) gets, so that a relative reference has something to
+/// join. `.invalid` never resolves (RFC 6761), and the network client refuses it.
+pub const OPAQUE_HOST: &str = "opaque.invalid";
+
+/// The host of the base URL of a `file:` document: the path of the file is the path of the base, so `join` finds a sibling file. `Client`
+/// refuses it like `OPAQUE_HOST`; only the code that reads local files under the file root takes it as a file.
+pub const FILE_HOST: &str = "file.invalid";
+
+/// Is `host` the host of the base URL of a document that has no http(s) URL?
+pub fn is_synthetic_host(host: &str) -> bool {
+    host == OPAQUE_HOST || host == FILE_HOST
+}
+
 /// A parsed URL.
 #[derive(Debug, PartialEq)]
 // `#[derive(...)]` makes the compiler write code for you.

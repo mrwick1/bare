@@ -9,8 +9,8 @@
 //!
 //! A wrapper is a root through `by_node`. An object that names a node (an `Attr`, a `CSSStyleDeclaration`) keeps the wrapper of the node alive
 //! (`trace`), and its module gives the node as well (`held`).
-//! Not supported, so no node is freed while it is on: custom elements (their holders are not listed).
 
+use crate::eng::Eng;
 use crate::browser::*;
 use bare_html::dom::{Document, Free, NodeId, Span};
 use std::cell::{Cell, RefCell};
@@ -21,6 +21,9 @@ use std::hash::BuildHasherDefault;
 /// waits until this many bytes of nodes, text and attributes (and a fourth of the bytes in use after the last walk) were made since the last one.
 /// The same budget as the native-byte trigger of the collect (`Interp::gc_due`).
 const FLOOR: usize = 1 << 20;
+/// A text list longer than this asks for a rebuild between two tasks (`Dom::room`). The next rebuild waits until the list grew by a fourth of
+/// this, or by half its length after the last rebuild: a large live text is not copied again for each small write.
+pub(crate) const TEXT_COMPACT: usize = 64 << 20;
 const MISSES: u32 = 4;
 
 /// The state of the reclaim of one realm.
@@ -28,6 +31,10 @@ const MISSES: u32 = 4;
 pub(crate) struct Reclaim {
     /// A collection ran since the last reclaim: wrappers died.
     due: Cell<bool>,
+    /// The text list is past `TEXT_COMPACT`: much of it is dead text that waits for a rebuild (`Dom::room`).
+    compact: Cell<bool>,
+    /// The length of the text list after the last walk that `compact` asked for.
+    compact_mark: Cell<usize>,
     /// Test mode: reclaim after every task, even when no collection ran.
     always: Cell<bool>,
     /// Test mode: collect after each `run_script` (`BARE_RECLAIM_STRESS`).
@@ -68,10 +75,20 @@ impl Reclaim {
     }
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// Keep the tree of `n` for the life of the document: a holder outside the realm names it.
     pub(crate) fn pin(&self, n: NodeId) {
         self.reclaim.pins.borrow_mut().insert(n);
+    }
+
+    /// The text list is past `TEXT_COMPACT`: rebuild it after this task, also when no wrapper died. A walk costs time in the nodes in use,
+    /// so the next one waits for the growth that `TEXT_COMPACT` gives.
+    pub(crate) fn compact_wanted(&self, len: usize) {
+        let r = &self.reclaim;
+        let mark = r.compact_mark.get();
+        if len >= mark.saturating_add((TEXT_COMPACT / 4).max(mark / 2)) {
+            r.compact.set(true);
+        }
     }
 
     /// Wrappers died: the nodes of their trees may be free.
@@ -85,7 +102,7 @@ impl Dom {
     #[inline]
     pub(crate) fn reclaim(&self, collect: bool) -> usize {
         let r = &self.reclaim;
-        if !(r.due.get() || r.always.get()) {
+        if !(r.due.get() || r.always.get() || r.compact.get()) {
             return 0;
         }
         self.reclaim_walk(collect)
@@ -94,10 +111,7 @@ impl Dom {
     #[inline]
     fn reclaim_walk(&self, collect: bool) -> usize {
         let r = &self.reclaim;
-        if self.ce.on.get() {
-            return 0;
-        }
-        if !r.always.get() {
+        if !(r.always.get() || r.compact.get()) {
             let base = r.base.get();
             let floor = if cfg!(test) { r.floor.get() } else { FLOOR };
             // `due` stays set: the walk comes when enough nodes were made. A busy document borrow (`try_borrow`) means a walk now is not safe either.
@@ -113,6 +127,7 @@ impl Dom {
     fn reclaim_run(&self, collect: bool) -> usize {
         let r = &self.reclaim;
         r.due.set(false);
+        r.compact.set(false);
         let mut live = Vec::new();
         {
             let st = self.st.borrow();
@@ -128,8 +143,10 @@ impl Dom {
         crate::browser_attr::held(self, &mut live);
         crate::browser_computed::held(self, &mut live);
         crate::browser_controls::held(self, &mut live);
+        crate::browser_custom::held(self, &mut live);
         crate::browser_cssom::held(self, &mut live);
         crate::browser_frames::held(self, &mut live);
+        self.kids.held(&mut live);
         crate::browser_img::held(self, &mut live);
         crate::browser_loader::held(self, &mut live);
         crate::browser_media::held(self, &mut live);
@@ -146,9 +163,8 @@ impl Dom {
             r.due.set(true);
             return 0;
         };
-        // A tree that waits counts as in use, so a page near a cap frees them now: the caps count nodes in use.
-        let lim = &self.lim;
-        let free = if doc.live_len() > lim.max_nodes / 2 || doc.live_text_bytes() > lim.max_text_bytes / 2 || doc.live_attr_slots() > lim.max_attr_slots / 2 {
+        // A long text list frees the trees that wait now, so that their text is dead and the rebuild drops it.
+        let free = if doc.text_bytes() > TEXT_COMPACT {
             Free::Now
         } else if collect {
             Free::Collect
@@ -165,6 +181,7 @@ impl Dom {
             free,
         );
         r.base.set(doc.arena_bytes());
+        r.compact_mark.set(doc.text_bytes());
         if freed == 0 {
             r.misses.set((r.misses.get() + 1).min(MISSES));
             return 0;
@@ -178,8 +195,10 @@ impl Dom {
             st.input_bytes = st.inputs.values().map(|i| i.value.as_ref().map_or(0, String::len)).sum();
         }
         self.dialogs.borrow_mut().retain(|&n, _| !gone(n));
+        self.canvases.borrow_mut().retain(|&n, _| !gone(n));
         crate::browser_computed::forget(self, &gone);
         crate::browser_controls::forget(self, &gone);
+        crate::browser_custom::forget(self, doc, &gone);
         crate::browser_loader::forget(self, &gone);
         crate::browser_select::forget(self, &gone);
         r.runs.set(r.runs.get() + 1);
@@ -188,7 +207,7 @@ impl Dom {
     }
 }
 
-impl Browser {
+impl<E: Eng> Browser<E> {
     /// Keep the tree of `n` for the life of the document. A caller outside the realm (a page, a driver) that holds a `NodeId` across
     /// a call that can collect pins it: a freed node gives its slot to a new one.
     pub fn pin(&self, n: NodeId) {

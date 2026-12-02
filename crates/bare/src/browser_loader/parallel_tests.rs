@@ -4,13 +4,14 @@
 //! The tests do not measure time. A wall-clock bound fails on a loaded machine. The server holds a request until the others have come in
 //! (`Meet`), so a loader that sends them one at a time waits for the deadline and the test fails, and a correct loader passes at any speed.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::browser_fetch::FetchLimits;
 use crate::browser_loader::*;
 use crate::resources::test_server::{Reply, Server, serve};
 use bare_html::tree;
-use bare_js::eval::EvalLimits;
-use bare_js::heap::HeapLimits;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 use bare_net::http::Client;
 use bare_net::parallel::MAX_WORKERS;
 use std::sync::Arc;
@@ -131,6 +132,59 @@ fn twelve_parsed_scripts_download_together_and_run_in_order() {
         let (log, r, _) = run(&format!("<body><script>var log = []</script>{scripts}"), &srv);
         assert_eq!(log, (0..12).map(|i| format!("s{i}")).collect::<Vec<_>>().join("|"));
         assert_eq!((r.scripts_run, r.load_errors, r.fetches), (13, 0, 12));
+        // One at a time, no 3 requests are in together.
+        assert!(meet.met(3), "peak {}", meet.peak.load(SeqCst));
+    });
+}
+
+/// `/m<N>.js` is a module that imports `/m<N+1>.js` (the last of `last` imports nothing) and pushes `m<N>` to `log` after its import ran.
+fn chain(last: usize, wait: impl Fn() + Send + Sync + 'static) -> Server {
+    serve(move |path| {
+        wait();
+        let n: usize = path.trim_start_matches("/m").trim_end_matches(".js").parse().unwrap_or(0);
+        let import = if n < last { format!("import './m{}.js';", n + 1) } else { String::new() };
+        Reply::js(format!("{import} log.push('m{n}')"))
+    })
+}
+
+#[test]
+fn modulepreload_links_download_together_and_the_graph_runs_in_order() {
+    big(|| {
+        // m0 imports m1, m1 imports m2, ... m5. A loader that reads each import only after its module came asks for one file at a time.
+        // The page names m1 to m5 in `modulepreload` links, so their downloads start together.
+        let meet = Arc::new(Meet::default());
+        let m = meet.clone();
+        let srv = chain(5, move || m.hold(3));
+        let links: String = (1..=5).map(|i| format!("<link rel=modulepreload href=/m{i}.js>")).collect();
+        let (log, r, _) = run(&format!("<head><script>var log = []</script>{links}</head><body><script type=module src=/m0.js></script></body>"), &srv);
+        assert_eq!(log, "m5|m4|m3|m2|m1|m0");
+        assert_eq!((r.load_errors, r.fetches), (0, 6));
+        assert!(meet.met(3), "peak {}", meet.peak.load(SeqCst));
+    });
+}
+
+#[test]
+fn a_modulepreload_link_that_no_import_uses_does_not_change_the_run() {
+    big(|| {
+        let srv = chain(1, || std::thread::sleep(LATENCY));
+        // m7 is named and never imported. Its download holds nothing: the page loads and its modules run in the order of the imports.
+        let (log, r, _) = run("<head><script>var log = []</script><link rel=modulepreload href=/m1.js><link rel=modulepreload href=/m7.js></head><body><script type=module src=/m0.js></script></body>", &srv);
+        assert_eq!(log, "m1|m0");
+        assert_eq!(r.load_errors, 0);
+    });
+}
+
+#[test]
+fn import_calls_of_one_checkpoint_download_together() {
+    big(|| {
+        // Six `import()` calls in one task: their files are asked for together, and the page does not wait for one reply at a time.
+        let imports: String = (1..=6).map(|i| format!("import('/s{i}.js')")).collect::<Vec<_>>().join(", ");
+        let (srv, meet) = together();
+        let (log, r, _) = run(&format!("<body><script>var log = []; Promise.all([{imports}])</script>"), &srv);
+        let mut got: Vec<&str> = log.split('|').collect();
+        got.sort();
+        assert_eq!(got, ["s1", "s2", "s3", "s4", "s5", "s6"]);
+        assert_eq!((r.load_errors, r.fetches), (0, 6));
         // One at a time, no 3 requests are in together.
         assert!(meet.met(3), "peak {}", meet.peak.load(SeqCst));
     });

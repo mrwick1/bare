@@ -25,7 +25,7 @@ impl Server {
         let mut s = Server { child, stdin, stdout, id: 0, forbid: Vec::new() };
         let init = s.ask("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
         assert_eq!(init["result"]["serverInfo"]["name"], "bare-mcp");
-        assert!(init["result"]["instructions"].as_str().unwrap().contains("label bare-mcp"));
+        assert!(init["result"]["instructions"].as_str().unwrap().starts_with("Loop:"));
         writeln!(s.stdin, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
         s
     }
@@ -78,7 +78,7 @@ fn tools_list_names_the_tools() {
     let mut s = Server::start();
     let r = s.ask("tools/list", json!({}));
     let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["run_steps", "run_suite", "open", "step", "save_state", "ensure_session", "close", "snapshot", "act", "find", "read", "links", "screenshot", "eval", "console", "network", "diagnose", "downloads", "sessions", "storage"]);
+    assert_eq!(names, ["run_steps", "run_suite", "open", "step", "save_state", "ensure_session", "close", "snapshot", "act", "find", "read", "links", "screenshot", "eval", "emulate", "notifications", "console", "network", "route", "diagnose", "downloads", "sessions", "storage"]);
 }
 
 #[test]
@@ -473,14 +473,14 @@ fn diagnose_tells_a_site_problem_from_a_bare_gap() {
     s.tool("open", json!({"url": format!("{base}/site"), "timeout_ms": 20000}));
     let (r, error) = s.tool("diagnose", json!({}));
     let r = r.as_str().unwrap().to_string();
-    assert!(!error && r.starts_with("document: ") && r.contains("HTTP 200"), "{r}");
-    assert!(r.contains("uncaught:") && r.contains("failed script:") && r.contains("failed stylesheet:") && r.contains("failed fetch:"), "{r}");
+    assert!(!error && r.starts_with("state: ready") && r.contains("document HTTP 200"), "{r}");
+    assert!(r.contains("uncaught:") && r.contains("1p script") && r.contains("1p stylesheet") && r.contains("1p fetch"), "{r}");
     assert!(r.contains("DOM nodes"), "{r}");
-    assert!(r.lines().last().unwrap().starts_with("verdict: site problem"), "{r}");
+    assert!(r.lines().nth(1).unwrap().starts_with("verdict: site problem"), "{r}");
     s.tool("open", json!({"url": format!("{base}/gap"), "timeout_ms": 20000}));
     let (r, _) = s.tool("diagnose", json!({}));
     let r = r.as_str().unwrap().to_string();
-    assert!(r.contains("missing feature:") && r.lines().last().unwrap().starts_with("verdict: bare gap"), "{r}");
+    assert!(r.contains("missing feature:") && r.lines().nth(1).unwrap().starts_with("verdict: bare gap"), "{r}");
     // A page that does not exist: the document answered 404. The live session keeps the error page, so the verdict names the status.
     s.tool("open", json!({"url": format!("{base}/none"), "timeout_ms": 20000}));
     let (r, _) = s.tool("diagnose", json!({}));
@@ -679,6 +679,20 @@ fn an_agent_fills_a_form_with_select_check_hover_dblclick_and_upload() {
     let (r, error) = s.tool("run_steps", json!({"steps": format!("open {base}/forms\nselect css=\"#country\" \"Tanzania\"\ncheck label=\"Agree\"\nexpect label=\"Agree\" checked\nuncheck label=\"Agree\"\nhover text=\"Hover target\"\ndblclick css=\"#dbl\"\nexpect css=\"#dbls\" text=\"double\"\nupload css=\"input[type=file]\" \"{file}\"\n")}));
     assert!(!error && r["ok"] == true, "{r}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An ARIA switch (a button with `role=switch` and `aria-checked`) reads as checked, and check and uncheck click it.
+#[test]
+fn check_and_expect_checked_work_on_an_aria_switch() {
+    let mut s = Server::start();
+    let base = common::serve();
+    let steps = format!("open {base}/forms\nclick css=\"#sw\"\nexpect css=\"#sw\" checked\nuncheck css=\"#sw\"\nexpect css=\"#sw\" unchecked\ncheck css=\"#sw\"\nexpect css=\"#sw\" checked\n");
+    let (r, error) = s.tool("run_steps", json!({"steps": steps, "timeout_ms": 3000}));
+    assert!(!error && r["ok"] == true, "{r}");
+    // The outline marks it checked after a check.
+    s.tool("open", json!({"url": format!("{base}/forms")}));
+    let (r, error) = s.tool("act", json!({"op": "check", "loc": "css=\"#sw\"", "diff": false}));
+    assert!(!error && r.as_str().unwrap().contains("switch \"Wifi\" (checked"), "{r}");
 }
 
 /// Click each link or button of the downloads page and check the file that the receipt names: its bytes, and that the page did not change.
@@ -1065,7 +1079,8 @@ fn open_shows_the_redirect_and_full_urls_with_secret_values_hidden() {
 fn open_of_a_file_url_fails_at_once_with_the_reason() {
     let mut s = Server::start();
     let (rep, error) = s.tool("open", json!({"url": "file:///etc/hostname", "snapshot": true}));
-    assert!(error && rep.as_str().unwrap().contains("not an http(s) URL"), "{rep}");
+    // The setting that turns `file:` pages on is named, with its two spellings.
+    assert!(error && rep.as_str().unwrap().contains("--file-root") && rep.as_str().unwrap().contains("BARE_FILE_ROOT"), "{rep}");
 }
 
 /// A server of fixed pages: `(path, html)`. Gives its origin.
@@ -1804,6 +1819,11 @@ fn an_exact_name_with_near_names_fails_at_once_and_lists_them() {
     assert!(error && r.starts_with("FAILED not_found"), "{r}");
     assert!(ms < 2000, "took {ms} ms: {r}");
     assert!(r.contains("\"Issues (5k+)\"") && r.contains("\"Issues closed\"") && !r.contains("Pull requests"), "{r}");
+    // The hint gives the part match of the same locator: name~ only goes with a role.
+    assert!(r.contains("hint: role=link name~\"Issues\" matches a part"), "{r}");
+    let (r, _) = s.tool("act", json!({"op": "click", "loc": "text=\"Issues\"", "snapshot": false}));
+    let r = r.as_str().unwrap();
+    assert!(r.contains("hint: text~\"Issues\" matches a part") && !r.contains("name~"), "{r}");
 }
 
 #[test]
@@ -2339,7 +2359,7 @@ document.getElementById('c').onclick = function () { frame('http://localhost:' +
 }
 
 /// A page saves a file through a hidden iframe (Gmail's Download button): a same-origin `src` that replies with a download is saved,
-/// on insertion and on a later `src` change. A frame of a page saves nothing, and a cross-origin frame is never asked for.
+/// on insertion and on a later `src` change. A frame of a page saves nothing. A cross-origin frame is a child page, so its download is saved too.
 #[test]
 fn a_hidden_iframe_download_is_saved() {
     let mut s = Server::start();
@@ -2373,10 +2393,12 @@ fn a_hidden_iframe_download_is_saved() {
     assert!(list.contains("invoice.pdf ("), "{list}");
     click(&mut s, "p");
     click(&mut s, "c");
+    let list = wait(&mut s, 3);
+    assert!(list.contains("cross.csv ("), "{list}");
     std::thread::sleep(std::time::Duration::from_millis(500));
     let (list, _) = s.tool("downloads", json!({}));
-    assert_eq!(list.as_str().unwrap().lines().count(), 2, "{list}");
-    assert_eq!(CROSS_HITS.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(list.as_str().unwrap().lines().count(), 3, "{list}");
+    assert_eq!(CROSS_HITS.load(std::sync::atomic::Ordering::SeqCst), 1);
     let (r, _) = s.tool("eval", json!({"js": "location.pathname"}));
     assert_eq!(r, json!("/frames"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2453,12 +2475,23 @@ fn open_shares_the_http_cache_between_opens_and_fresh_does_not() {
     assert_eq!(count("/app.js"), 2);
 }
 
-/// The suite fixture server of `tools/suite` (Python) on a free port. Gives the child (kill it at the end) and its origin.
-fn suite_server() -> (Child, String) {
-    let mut child = Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/server.py")).stdout(Stdio::piped()).spawn().unwrap();
+/// The suite fixture server of `tools/suite` (Python) on a free port. It is killed and reaped when the guard drops, also when a test
+/// panics: a child that lives on holds the output pipe of `t` open, and `t` never returns.
+struct SuiteSite(Child);
+
+impl Drop for SuiteSite {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Start the fixture server. Gives the guard and the origin.
+fn suite_server() -> (SuiteSite, String) {
+    let mut child = SuiteSite(Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/server.py")).stdout(Stdio::piped()).spawn().unwrap());
     let mut line = String::new();
-    BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
-    let port = line.trim().strip_prefix("listening ").unwrap_or_else(|| panic!("fixture server said {line:?}"));
+    BufReader::new(child.0.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+    let port = line.trim().strip_prefix("listening ").unwrap_or_else(|| panic!("fixture server said {line:?}")).to_string();
     (child, format!("http://127.0.0.1:{port}"))
 }
 
@@ -2479,7 +2512,7 @@ fn ensure_bare_drive() {
 #[test]
 fn run_suite_gives_a_short_summary_and_names_a_failing_step_and_leaves_live_sessions_alone() {
     ensure_bare_drive();
-    let (mut site, base) = suite_server();
+    let (_site, base) = suite_server();
     let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/tests");
     let dir = std::env::temp_dir().join(format!("bare-mcp-suite-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2521,7 +2554,6 @@ fn run_suite_gives_a_short_summary_and_names_a_failing_step_and_leaves_live_sess
     assert_eq!(before, after);
     let (r, e) = s.tool("read", json!({}));
     assert!(!e, "{r}");
-    let _ = site.kill();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2566,7 +2598,7 @@ fn act_outcomes_keep_a_completed_navigation_when_layout_is_pending() {
         "op": "click", "loc": "role=link name=\"Stuck\""
     }}));
     assert_eq!(r["result"]["structuredContent"], json!({
-        "action_status": "completed", "page_status": "pending", "verification": "not_requested"
+        "action_status": "completed", "next_action": "refresh_observation", "page_status": "pending", "verification": "not_requested"
     }), "{r}");
     assert_eq!(r["result"]["isError"], false, "{r}");
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("no snapshot:"), "{r}");

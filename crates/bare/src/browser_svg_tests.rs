@@ -1,6 +1,7 @@
 //! Tests of the box of an `<svg>` (SVG 2 sizing, read through `getBoundingClientRect`).
 //! The Chrome cases (`tools/fixtures/ui/svg-cases.txt`): place and size of each box against headless Chrome 155.
 
+use crate::eng_new::Peek;
 use crate::browser_topic_tests::topic_test;
 
 topic_test!(chrome_cases, "svg", 7);
@@ -9,8 +10,8 @@ use crate::browser::*;
 use crate::control::Refusal;
 use crate::page::{Page, Source};
 use bare_html::tree;
-use bare_js::eval::EvalLimits;
-use bare_js::heap::HeapLimits;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 
 /// A d3 tree page. Chrome 155 (headless, `getBoundingClientRect` and `getBBox`) gives for it: r1 60,80,80,30; n1 60,80,80,30; r2 190,115,60,30;
 /// c2 212,122,16,16; p1 250,70,40,50; bbox of r1 0,0,80,30, of n2 -10,-5,60,30, of c2 12,2,16,16, of p1 0,0,40,50.
@@ -25,7 +26,7 @@ fn page() -> Page {
     let mut b = Browser::new(tree::parse(TREE), BrowserLimits::default(), EvalLimits { max_steps: 50_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
     b.set_viewport(400.0, 300.0).unwrap();
     b.run_script(TREE.split_once("<script>").unwrap().1.split_once("</script>").unwrap().0).unwrap();
-    let mut p = Page::new(Source::Browser(Box::new(b)), (400, 300));
+    let mut p = Page::new(Source::Browser(Box::new(b.into())), (400, 300));
     p.quiet = true;
     p
 }

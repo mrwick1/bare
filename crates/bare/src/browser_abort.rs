@@ -10,142 +10,158 @@
 //! - Abort algorithms are `Remove` (the `{ signal }` option of `addEventListener`: the listener is removed) and `Fetch` (a request
 //!   still queued is rejected with the reason). A request that already runs its blocking I/O cannot be interrupted.
 //! - `AbortSignal.timeout(ms)` queues a `Task::AbortTimeout` on the scheduler. A queued task roots its signal, so a timeout signal
-//!   that nobody references still fires. `AbortSignal.any` keeps the dependents and sources as weak lists, as the standard says.
+//!   that nobody references still fires. `AbortSignal.any` keeps the dependents and sources as weak lists of host keys, as the standard says. A signal and a controller are owners (`Owner::Abort`, `Owner::Ctl`): their edges are `Traced`, and `prune` drops the entries of dead keys.
 //! - The globals are accessors until the first read (`lazy`), so a realm that never reads them pays for two functions.
 //! - Gates: a response body that is being read is not aborted (bodies are buffered). `request.signal` is a new signal that follows `init.signal`.
 
+use crate::eng::{Eng, Fault, Ops, Val};
 use crate::browser::*;
-use bare_js::eval::Error;
-use bare_js::eval::Interp;
-use bare_js::heap::PropertyDescriptor;
-use bare_js::value::{ObjId, PropertyKey, Value};
+use crate::browser_scoped::*;
+use bare_js_api::{Args, Attrs, Engine, HostFn, Intrinsic, Local};
 use std::cell::{Cell, RefCell};
 
-type V = R<Value>;
+type V<E: Eng> = R<E, E::Raw>;
 
-fn arg(a: &[Value], i: usize) -> Value {
-    a.get(i).copied().unwrap_or(Value::Undefined)
-}
-
-pub(crate) enum Algo {
+pub(crate) enum Algo<E: Eng> {
     /// Remove the listener `(target, id)`.
-    Remove(Target, u64),
-    /// Reject the fetch promise if its request is still queued.
-    Fetch(Value),
+    Remove(Target<E>, u64),
+    /// Reject the fetch promise if its request is still queued. The signal holds the promise: it is an edge of the signal.
+    Fetch(bare_js_api::Traced<E::Raw>),
 }
 
-pub(crate) struct Sig {
+pub(crate) struct Sig<E: Eng> {
     aborted: bool,
-    reason: Value,
+    reason: bare_js_api::Traced<E::Raw>,
     dependent: bool,
-    /// Weak: the non-dependent signals that a dependent signal follows.
-    sources: Vec<ObjId>,
-    /// Weak: the dependent signals of a source.
-    deps: Vec<ObjId>,
-    algos: Vec<Algo>,
+    /// The host key of the owner (`Owner::Abort`).
+    key: u32,
+    /// Weak, by host key: the non-dependent signals that a dependent signal follows.
+    sources: Vec<u32>,
+    /// Weak, by host key: the dependent signals of a source.
+    deps: Vec<u32>,
+    algos: Vec<Algo<E>>,
 }
 
-impl Sig {
-    fn new() -> Self {
-        Sig { aborted: false, reason: Value::Undefined, dependent: false, sources: Vec::new(), deps: Vec::new(), algos: Vec::new() }
+impl<E: Eng> Sig<E> {
+    fn new(it: &E::Vm, key: u32) -> Self {
+        Sig { aborted: false, reason: it.trace_value(E::undef()), dependent: false, key, sources: Vec::new(), deps: Vec::new(), algos: Vec::new() }
     }
 }
 
 #[derive(Default)]
-pub(crate) struct Tables {
-    pub(crate) sigs: IdMap<ObjId, Sig>,
-    ctls: IdMap<ObjId, ObjId>,
+pub(crate) struct Tables<E: Eng> {
+    pub(crate) sigs: IdMap<<E as Eng>::Obj, Sig<E>>,
+    /// A controller: its host key (`Owner::Ctl`) and its signal (an edge of the controller).
+    ctls: IdMap<<E as Eng>::Obj, (u32, bare_js_api::Traced<<E as Eng>::Raw>)>,
 }
 
 #[derive(Default)]
-pub(crate) struct AbortHost {
-    pub(crate) s: RefCell<Tables>,
+pub(crate) struct AbortHost<E: Eng> {
+    pub(crate) s: RefCell<Tables<E>>,
     made: Cell<bool>,
     /// `(signal prototype, controller prototype, signal constructor, controller constructor)`.
-    objs: RefCell<Option<[ObjId; 4]>>,
+    objs: RefCell<Option<[<E as Eng>::Obj; 4]>>,
+    /// Keep those objects alive for the life of the realm.
+    held: RefCell<Vec<bare_js_api::Persistent>>,
 }
 
 // ------------------------------------------------------------------------------------ GC hooks
 
-pub(crate) fn roots(d: &Dom, out: &mut Vec<Value>) {
-    if let Some(o) = *d.abort.objs.borrow() {
-        out.extend(o.map(Value::Object));
+/// The references of the owner `Owner::Abort(owner)`, a signal.
+pub(crate) fn trace<E: Eng>(d: &Dom<E>, owner: E::Obj, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
+    if let Some(s) = d.abort.s.borrow().sigs.get(&owner) {
+        t.visit(&s.reason);
+        for a in &s.algos {
+            if let Algo::Fetch(p) = a {
+                t.visit(p);
+            }
+        }
     }
 }
 
-pub(crate) fn trace(d: &Dom, owner: ObjId, out: &mut Vec<Value>) {
-    let t = d.abort.s.borrow();
-    if let Some(s) = t.sigs.get(&owner) {
-        out.push(s.reason);
-        out.extend(s.algos.iter().filter_map(|a| if let Algo::Fetch(p) = a { Some(*p) } else { None }));
-    } else if let Some(&s) = t.ctls.get(&owner) {
-        out.push(Value::Object(s));
+/// The references of the owner `Owner::Ctl(owner)`, a controller.
+pub(crate) fn trace_ctl<E: Eng>(d: &Dom<E>, owner: E::Obj, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
+    if let Some((_, s)) = d.abort.s.borrow().ctls.get(&owner) {
+        t.visit(s);
     }
 }
 
-/// Call after the listener table is pruned: an algorithm of a listener that is gone is dropped.
-pub(crate) fn prune(d: &Dom, live: &dyn Fn(ObjId) -> bool) {
+/// Call after the dead keys are released. One pass over the signals: the
+/// entries of dead owners go (their key is free), a live signal drops the dead keys of its weak lists and the algorithms of a
+/// listener that is gone.
+pub(crate) fn prune<E: Eng>(d: &Dom<E>, st: &State<E>) {
     let mut t = d.abort.s.borrow_mut();
-    if t.sigs.is_empty() && t.ctls.is_empty() {
-        return;
-    }
-    t.sigs.retain(|&o, _| live(o));
-    t.ctls.retain(|&o, _| live(o));
-    let st = d.st.borrow();
-    for s in t.sigs.values_mut() {
-        s.sources.retain(|&o| live(o));
-        s.deps.retain(|&o| live(o));
+    let alive = |k: u32| st.owners.get(k).is_some();
+    t.ctls.retain(|_, (k, _)| alive(*k));
+    t.sigs.retain(|_, s| {
+        if !alive(s.key) {
+            return false;
+        }
+        s.sources.retain(|&k| alive(k));
+        s.deps.retain(|&k| alive(k));
         s.algos.retain(|a| match a {
             Algo::Remove(t, id) => st.listeners.get(t).is_some_and(|v| v.iter().any(|l| l.id == *id)),
             Algo::Fetch(_) => true,
         });
-    }
+        true
+    });
+}
+
+/// The host key of `o` when it is a signal (`Dom::own`).
+pub(crate) fn key_of<E: Eng>(d: &Dom<E>, o: E::Obj) -> Option<u32> {
+    d.abort.s.borrow().sigs.get(&o).map(|s| s.key)
 }
 
 // ------------------------------------------------------------------------------------ signals
 
-impl Dom {
-    pub(crate) fn is_signal(&self, o: ObjId) -> bool {
+impl<E: Eng> Dom<E> {
+    /// The entries of signals and controllers, and the keys in the weak lists of all signals.
+    #[cfg(test)]
+    pub(crate) fn abort_entries(&self) -> (usize, usize, usize) {
+        let t = self.abort.s.borrow();
+        (t.sigs.len(), t.ctls.len(), t.sigs.values().map(|s| s.sources.len() + s.deps.len()).sum())
+    }
+
+    pub(crate) fn is_signal(&self, o: E::Obj) -> bool {
         self.abort.s.borrow().sigs.contains_key(&o)
     }
 
     /// Is `o` an `AbortController` (so not plain data for structured clone)?
-    pub(crate) fn is_abort_controller(&self, o: ObjId) -> bool {
+    pub(crate) fn is_abort_controller(&self, o: E::Obj) -> bool {
         self.abort.s.borrow().ctls.contains_key(&o)
     }
 
-    fn signal_of(&self, it: &mut Interp<'_>, v: Value) -> R<ObjId> {
-        match v {
-            Value::Object(o) if self.is_signal(o) => Ok(o),
-            _ => Err(it.type_error("Illegal invocation")),
-        }
-    }
-
-    fn exc(&self, it: &mut Interp<'_>, name: &str, msg: &str) -> V {
+    fn exc(&self, it: &mut E::Vm, name: &str, msg: &str) -> V<E> {
         match self.dom_err(it, name, msg) {
-            Error::Throw(v) => Ok(v),
+            Fault::Throw(v) => Ok(v),
             e => Err(e),
         }
     }
 
-    fn new_signal(&self, it: &mut Interp<'_>) -> R<ObjId> {
+    fn new_signal(&self, it: &mut E::Vm) -> R<E, E::Obj> {
         let proto = self.abort.objs.borrow().expect("made")[0];
-        if self.st.borrow().by_obj.len() >= self.lim.max_wrappers {
-            return Err(self.lim("dom-wrappers"));
-        }
         let o = self.obj(it, proto)?;
-        self.st.borrow_mut().by_obj.insert(o, Target::Obj(o));
-        self.abort.s.borrow_mut().sigs.insert(o, Sig::new());
+        let mut st = self.st.borrow_mut();
+        st.by_obj.insert(o, Target::Obj(o));
+        let key = self.abort_owner(&mut st, it, o);
+        self.abort.s.borrow_mut().sigs.insert(o, Sig::new(it, key));
         Ok(o)
     }
 
+    /// Make `o` an owner with a new key.
+    fn abort_owner(&self, st: &mut State<E>, it: &mut E::Vm, o: E::Obj) -> u32 {
+        let k = st.owners.key(Owner::Abort(o));
+        it.set_host_owner_obj(o, k);
+        k
+    }
+
     /// `(aborted, reason)` of a signal.
-    pub(crate) fn signal_state(&self, o: ObjId) -> Option<(bool, Value)> {
-        self.abort.s.borrow().sigs.get(&o).map(|s| (s.aborted, s.reason))
+    pub(crate) fn signal_state(&self, o: E::Obj) -> Option<(bool, E::Raw)> {
+        self.abort.s.borrow().sigs.get(&o).map(|s| (s.aborted, *s.reason.raw()))
     }
 
     /// Add an abort algorithm. The signal must not be aborted (the caller checked).
-    pub(crate) fn signal_add_algo(&self, o: ObjId, a: Algo) -> R<()> {
+    pub(crate) fn signal_add_algo(&self, o: E::Obj, a: Algo<E>) -> R<E, ()> {
         let mut t = self.abort.s.borrow_mut();
         let st = self.st.borrow();
         let Some(s) = t.sigs.get_mut(&o) else { return Ok(()) };
@@ -157,18 +173,15 @@ impl Dom {
                 Algo::Fetch(_) => true,
             });
         }
-        if s.algos.len() >= self.lim.max_listeners {
-            return Err(self.lim("abort-algorithms"));
-        }
         s.algos.push(a);
         Ok(())
     }
 
     /// "Signal abort": the reason is `reason` or a new `AbortError`.
-    pub(crate) fn signal_abort(&self, it: &mut Interp<'_>, o: ObjId, reason: Value) -> R<()> {
-        let reason = match reason {
-            Value::Undefined => None,
-            v => Some(v),
+    pub(crate) fn signal_abort(&self, it: &mut E::Vm, o: E::Obj, reason: E::Raw) -> R<E, ()> {
+        let reason = match E::kind(reason) {
+            Val::Undefined => None,
+            _ => Some(reason),
         };
         if self.abort.s.borrow().sigs.get(&o).is_none_or(|s| s.aborted) {
             return Ok(());
@@ -177,20 +190,24 @@ impl Dom {
             Some(v) => v,
             None => self.exc(it, "AbortError", "signal is aborted without reason")?,
         };
-        let (mut fire, mut algos): (Vec<ObjId>, Vec<Algo>) = (vec![o], Vec::new());
+        let (mut fire, mut algos): (Vec<E::Obj>, Vec<Algo<E>>) = (vec![o], Vec::new());
         {
             let mut t = self.abort.s.borrow_mut();
             let deps = {
                 let s = t.sigs.get_mut(&o).expect("checked");
-                (s.aborted, s.reason) = (true, reason);
+                s.aborted = true;
+                it.store_value(&mut s.reason, reason);
                 algos.extend(std::mem::take(&mut s.algos));
                 s.deps.clone()
             };
+            let st = self.st.borrow();
             for dep in deps {
-                if let Some(s) = t.sigs.get_mut(&dep)
+                if let Some(Owner::Abort(dep)) = st.owners.get(dep)
+                    && let Some(s) = t.sigs.get_mut(&dep)
                     && !s.aborted
                 {
-                    (s.aborted, s.reason) = (true, reason);
+                    s.aborted = true;
+                    it.store_value(&mut s.reason, reason);
                     fire.push(dep);
                 }
             }
@@ -202,7 +219,10 @@ impl Dom {
         for a in algos {
             match a {
                 Algo::Remove(t, id) => self.remove_listener(t, id),
-                Algo::Fetch(p) => crate::browser_fetch::abort_queued(self, it, p, reason)?,
+                Algo::Fetch(p) => {
+                    let p = it.traced_value(&p);
+                    crate::browser_fetch::abort_queued(self, it, p, reason)?
+                }
             }
         }
         for s in fire {
@@ -217,7 +237,7 @@ impl Dom {
     }
 
     /// The task of `AbortSignal.timeout`.
-    pub(crate) fn abort_timeout_fired(&self, it: &mut Interp<'_>, o: ObjId) -> R<()> {
+    pub(crate) fn abort_timeout_fired(&self, it: &mut E::Vm, o: E::Obj) -> R<E, ()> {
         let r = self.exc(it, "TimeoutError", "signal timed out")?;
         self.signal_abort(it, o, r)
     }
@@ -225,92 +245,120 @@ impl Dom {
 
 // ------------------------------------------------------------------------------------ methods
 
-fn signal_illegal(_: &Dom, it: &mut Interp<'_>, _: Value, _: &[Value]) -> V {
-    Err(it.type_error("Failed to construct 'AbortSignal': Illegal constructor"))
+fn signal_illegal<'s, E: Eng>(_: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    Err(s.type_error("Failed to construct 'AbortSignal': Illegal constructor"))
 }
 
-fn aborted(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = d.signal_of(it, this)?;
-    Ok(Value::Bool(d.signal_state(o).is_some_and(|s| s.0)))
+impl<E: Eng> Dom<E> {
+    fn signal_of_s<'s>(&self, s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, E::Obj> {
+        match obj_id::<E>(s, v) {
+            Some(o) if self.is_signal(o) => Ok(o),
+            _ => Err(s.type_error("Illegal invocation")),
+        }
+    }
 }
 
-fn reason(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = d.signal_of(it, this)?;
-    Ok(d.signal_state(o).map_or(Value::Undefined, |s| if s.0 { s.1 } else { Value::Undefined }))
+fn aborted<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = d.signal_of_s(s, this)?;
+    Ok(s.boolean(d.signal_state(o).is_some_and(|s| s.0)))
 }
 
-fn throw_if_aborted(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = d.signal_of(it, this)?;
+fn reason<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = d.signal_of_s(s, this)?;
     match d.signal_state(o) {
-        Some((true, r)) => Err(Error::Throw(r)),
-        _ => Ok(Value::Undefined),
+        Some((true, r)) => Ok(s.engine().raw_local(&r)),
+        _ => Ok(s.undefined()),
     }
 }
 
-fn static_abort(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
-    let o = d.new_signal(it)?;
-    d.signal_abort(it, o, arg(a, 0))?;
-    Ok(Value::Object(o))
+fn throw_if_aborted<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = d.signal_of_s(s, this)?;
+    match d.signal_state(o) {
+        Some((true, r)) => Err(bare_js_api::Error::Throw(s.engine().raw_local(&r))),
+        _ => Ok(s.undefined()),
+    }
 }
 
-fn static_timeout(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
-    if a.is_empty() {
-        return Err(it.type_error("Failed to execute 'timeout' on 'AbortSignal': 1 argument required, but only 0 present."));
-    }
-    let n = it.to_js_number(a[0])?;
+fn static_abort<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = old::<E, _>(s, |it| d.new_signal(it))?;
+    let r = raw_arg::<E>(s, a, 0).unwrap_or(E::undef());
+    old::<E, _>(s, |it| d.signal_abort(it, o, r))?;
+    Ok(d.obj_local(s, o))
+}
+
+fn static_timeout<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let Some(a0) = a.get(0) else {
+        return Err(s.type_error("Failed to execute 'timeout' on 'AbortSignal': 1 argument required, but only 0 present."));
+    };
+    let n = s.to_number(a0)?;
     if !n.is_finite() || !(0.0..=18446744073709551615.0).contains(&n) {
-        return Err(it.type_error("Failed to execute 'timeout' on 'AbortSignal': Value is outside the range of an unsigned long long."));
+        return Err(s.type_error("Failed to execute 'timeout' on 'AbortSignal': Value is outside the range of an unsigned long long."));
     }
-    let o = d.new_signal(it)?;
-    d.queue_abort_timeout(o, n.trunc())?;
-    Ok(Value::Object(o))
+    let o = old::<E, _>(s, |it| d.new_signal(it))?;
+    lift::<E, _>(s, d.queue_abort_timeout(o, n.trunc()))?;
+    Ok(d.obj_local(s, o))
 }
 
-fn static_any(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
+fn static_any<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let a0 = arg_s::<E>(s, a, 0);
+    let a0 = s.engine().raw(a0);
+    // The iterator of the old engine: one call for each item, with no handle for the iterator or the items.
+    let o = old::<E, _>(s, |it| {
+        let inputs = any_inputs(d, it, a0)?;
+        d.any_of(it, inputs)
+    })?;
+    Ok(d.obj_local(s, o))
+}
+
+/// The signals of the iterable `v` of `AbortSignal.any`.
+fn any_inputs<E: Eng>(d: &Dom<E>, it: &mut E::Vm, v: E::Raw) -> R<E, Vec<E::Obj>> {
     let bad = "Failed to execute 'any' on 'AbortSignal': The provided value is not of type 'AbortSignal'.";
-    let Some(mut iter) = it.host_iter_open(arg(a, 0))? else { return Err(it.type_error("Failed to execute 'any' on 'AbortSignal': The provided value cannot be converted to a sequence.")) };
+    let Some(mut iter) = it.host_iter_open(v)? else { return Err(it.type_error_o("Failed to execute 'any' on 'AbortSignal': The provided value cannot be converted to a sequence.")) };
     let mut inputs = Vec::new();
     loop {
-        it.charge(1)?;
+        it.charge_o(1)?;
         match it.host_iter_next(&mut iter) {
-            Ok(Some(Value::Object(o))) if d.is_signal(o) => inputs.push(o),
-            Ok(Some(_)) => {
-                let e = it.type_error(bad);
-                return Err(it.host_iter_fail(&mut iter, e));
-            }
+            Ok(Some(x)) => match E::kind(x) {
+                Val::Object(o) if d.is_signal(o) => inputs.push(o),
+                _ => {
+                    let e = it.type_error_o(bad);
+                    return Err(it.host_iter_fail(&mut iter, e));
+                }
+            },
             Ok(None) => break,
             Err(e) => return Err(e),
         }
-        if inputs.len() > d.lim.max_listeners {
-            return Err(d.lim("abort-any-sources"));
-        }
     }
-    Ok(Value::Object(d.any_of(it, inputs)?))
+    Ok(inputs)
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// `AbortSignal.any(inputs)`.
-    fn any_of(&self, it: &mut Interp<'_>, inputs: Vec<ObjId>) -> R<ObjId> {
+    fn any_of(&self, it: &mut E::Vm, inputs: Vec<E::Obj>) -> R<E, E::Obj> {
         let result = self.new_signal(it)?;
         let mut t = self.abort.s.borrow_mut();
         if let Some(&first) = inputs.iter().find(|&&i| t.sigs[&i].aborted) {
-            let r = t.sigs[&first].reason;
+            let r = *t.sigs[&first].reason.raw();
             let s = t.sigs.get_mut(&result).expect("just made");
-            (s.aborted, s.reason) = (true, r);
+            s.aborted = true;
+            it.store_value(&mut s.reason, r);
             return Ok(result);
         }
-        let mut sources: Vec<ObjId> = Vec::new();
+        let mut sources: Vec<u32> = Vec::new();
         for i in inputs {
             let s = &t.sigs[&i];
-            let from: Vec<ObjId> = if s.dependent { s.sources.clone() } else { vec![i] };
+            let from: Vec<u32> = if s.dependent { s.sources.clone() } else { vec![s.key] };
             for src in from {
                 if !sources.contains(&src) {
                     sources.push(src);
                 }
             }
         }
+        let st = self.st.borrow();
+        let key = t.sigs[&result].key;
         for &src in &sources {
-            t.sigs.get_mut(&src).expect("source is a signal").deps.push(result);
+            let Some(Owner::Abort(o)) = st.owners.get(src) else { unreachable!("a source is a signal") };
+            t.sigs.get_mut(&o).expect("source is a signal").deps.push(key);
         }
         let s = t.sigs.get_mut(&result).expect("just made");
         (s.dependent, s.sources) = (true, sources);
@@ -318,17 +366,17 @@ impl Dom {
     }
 
     /// A new signal that follows `s` (the `signal` of a `Request`).
-    pub(crate) fn follow_signal(&self, it: &mut Interp<'_>, s: ObjId) -> R<ObjId> {
+    pub(crate) fn follow_signal(&self, it: &mut E::Vm, s: E::Obj) -> R<E, E::Obj> {
         self.any_of(it, vec![s])
     }
 
     /// A new signal that nothing aborts yet.
-    pub(crate) fn fresh_signal(&self, it: &mut Interp<'_>) -> R<ObjId> {
+    pub(crate) fn fresh_signal(&self, it: &mut E::Vm) -> R<E, E::Obj> {
         self.ensure_abort(it)?;
         self.new_signal(it)
     }
 
-    fn ensure_abort(&self, it: &mut Interp<'_>) -> R<()> {
+    fn ensure_abort(&self, it: &mut E::Vm) -> R<E, ()> {
         if !self.abort.made.get() {
             make(self, it)?;
         }
@@ -336,93 +384,100 @@ impl Dom {
     }
 }
 
-fn controller_ctor(d: &Dom, it: &mut Interp<'_>, _: Value, _: &[Value]) -> V {
+fn controller_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let default = d.abort.objs.borrow().expect("made")[1];
-    let proto = it.host_proto_from_new_target(default)?;
-    let sig = d.new_signal(it)?;
-    let c = d.obj(it, proto)?;
-    d.abort.s.borrow_mut().ctls.insert(c, sig);
-    Ok(Value::Object(c))
+    let c = old::<E, _>(s, |it| {
+        let proto = it.host_proto_from_new_target(default)?;
+        let sig = d.new_signal(it)?;
+        let c = d.obj(it, proto)?;
+        let k = d.st.borrow_mut().owners.key(Owner::Ctl(c));
+        it.set_host_owner_obj(c, k);
+        let sig = it.trace_value(E::obj_raw(sig));
+        d.abort.s.borrow_mut().ctls.insert(c, (k, sig));
+        Ok(c)
+    })?;
+    Ok(d.obj_local(s, c))
 }
 
-fn controller_of(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<ObjId> {
-    match this {
-        Value::Object(o) => match d.abort.s.borrow().ctls.get(&o) {
-            Some(&s) => Ok(s),
-            None => Err(it.type_error("Illegal invocation")),
-        },
-        _ => Err(it.type_error("Illegal invocation")),
+fn controller_of<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, E::Obj> {
+    if let Some(o) = obj_id::<E>(s, this)
+        && let Some((_, sig)) = d.abort.s.borrow().ctls.get(&o)
+        && let Val::Object(sig) = E::kind(*sig.raw())
+    {
+        return Ok(sig);
     }
+    Err(s.type_error("Illegal invocation"))
 }
 
-fn controller_signal(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    Ok(Value::Object(controller_of(d, it, this)?))
+fn controller_signal<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = controller_of(d, s, this)?;
+    Ok(d.obj_local(s, o))
 }
 
-fn controller_abort(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let s = controller_of(d, it, this)?;
-    d.signal_abort(it, s, arg(a, 0))?;
-    Ok(Value::Undefined)
+fn controller_abort<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = controller_of(d, s, this)?;
+    let r = raw_arg::<E>(s, a, 0).unwrap_or(E::undef());
+    old::<E, _>(s, |it| d.signal_abort(it, o, r))?;
+    Ok(s.undefined())
 }
 
 // ------------------------------------------------------------------------------------ install
 
 /// The two globals are accessors until one is read. A call with an argument is the setter.
-fn lazy<const SIG: bool>(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
-    let g = *d.global.get().expect("installed");
-    let k = d.key(it, if SIG { "AbortSignal" } else { "AbortController" })?;
-    if let Some(&v) = a.first() {
-        it.define_data(g, k, v, true, false, true)?;
-        return Ok(Value::Undefined);
+fn lazy<'s, const SIG: bool, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let g = s.global();
+    let name = if SIG { "AbortSignal" } else { "AbortController" };
+    let attrs = Attrs { writable: true, enumerable: false, configurable: true };
+    if let Some(v) = a.get(0) {
+        s.define_str(g, name, v, attrs)?;
+        return Ok(s.undefined());
     }
-    d.ensure_abort(it)?;
+    old::<E, _>(s, |it| d.ensure_abort(it))?;
     let ctor = d.abort.objs.borrow().expect("made")[if SIG { 2 } else { 3 }];
-    it.define_data(g, k, Value::Object(ctor), true, false, true)?;
-    Ok(Value::Object(ctor))
+    let ctor = d.obj_local(s, ctor);
+    s.define_str(g, name, ctor, attrs)?;
+    Ok(ctor)
 }
 
 #[cold]
 #[inline(never)]
-fn make(d: &Dom, it: &mut Interp<'_>) -> R<()> {
-    let g = *d.global.get().expect("installed");
+fn make<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     let (op, et) = (it.object_prototype(), d.p().et);
     let (sp, cp) = (d.obj(it, et)?, d.obj(it, op)?);
-    let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
-    let sc = d.add_ctor_nt(it, signal_illegal, "AbortSignal", 0)?;
-    let cc = d.add_ctor_nt(it, controller_ctor, "AbortController", 0)?;
-    for (f, proto, tag) in [(sc, sp, "AbortSignal"), (cc, cp, "AbortController")] {
-        it.define_data(f, kp, Value::Object(proto), false, false, false)?;
-        it.define_data(proto, kc, Value::Object(f), true, false, true)?;
-        let (ks, kt) = (d.key(it, "Symbol")?, d.key(it, "toStringTag")?);
-        let sy = it.get_value(Value::Object(g), ks)?;
-        if let Value::Symbol(s) = it.get_value(sy, kt)? {
-            let t = d.js_str(it, tag)?;
-            it.define_data(proto, PropertyKey::Symbol(s), t, false, false, true)?;
+    let (sc, cc) = run::<E, _>(it, |s| {
+        let sc = d.add_fn_s(s, signal_illegal, "AbortSignal", 0, HostFn::CtorNewTarget)?;
+        let cc = d.add_fn_s(s, controller_ctor, "AbortController", 0, HostFn::CtorNewTarget)?;
+        let attrs = |w, c| Attrs { writable: w, enumerable: false, configurable: c };
+        let tag = s.intrinsic(Intrinsic::SymbolToStringTag);
+        for (f, proto, name) in [(sc, sp, "AbortSignal"), (cc, cp, "AbortController")] {
+            let proto = d.obj_local(s, proto);
+            s.define_str(f, "prototype", proto, attrs(false, false))?;
+            s.define_str(proto, "constructor", f, attrs(true, true))?;
+            let t = s.string(name)?;
+            s.define(proto, tag, t, attrs(false, true))?;
         }
-    }
-    d.def_get(it, sp, "aborted", aborted, None)?;
-    d.def_get(it, sp, "reason", reason, None)?;
-    d.def_method(it, sp, "throwIfAborted", 0, throw_if_aborted)?;
+        Ok((obj_id::<E>(s, sc).expect("a function"), obj_id::<E>(s, cc).expect("a function")))
+    })?;
+    d.def_get_s(it, sp, "aborted", aborted, None)?;
+    d.def_get_s(it, sp, "reason", reason, None)?;
+    d.def_method_s(it, sp, "throwIfAborted", 0, throw_if_aborted)?;
     crate::browser_handlers::install_onabort(d, it, sp)?;
-    d.def_method(it, sc, "abort", 0, static_abort)?;
-    d.def_method(it, sc, "timeout", 1, static_timeout)?;
-    d.def_method(it, sc, "any", 1, static_any)?;
-    d.def_get(it, cp, "signal", controller_signal, None)?;
-    d.def_method(it, cp, "abort", 0, controller_abort)?;
+    d.def_method_s(it, sc, "abort", 0, static_abort)?;
+    d.def_method_s(it, sc, "timeout", 1, static_timeout)?;
+    d.def_method_s(it, sc, "any", 1, static_any)?;
+    d.def_get_s(it, cp, "signal", controller_signal, None)?;
+    d.def_method_s(it, cp, "abort", 0, controller_abort)?;
+    *d.abort.held.borrow_mut() = [sp, cp, sc, cc].map(|o| it.persist_value(E::obj_raw(o))).into();
     *d.abort.objs.borrow_mut() = Some([sp, cp, sc, cc]);
     d.abort.made.set(true);
     Ok(())
 }
 
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
-    let g = *d.global.get().expect("installed");
-    for (name, f) in [("AbortController", lazy::<false> as H), ("AbortSignal", lazy::<true> as H)] {
-        let key = d.key(it, name)?;
-        let f = d.add_fn(it, f, name, 0, false)?;
-        let desc = PropertyDescriptor { get: Some(Some(f)), set: Some(Some(f)), enumerable: Some(false), configurable: Some(true), ..Default::default() };
-        if let Err(e) = it.heap.define_own_property(g, key, &desc) {
-            return Err(it.heap_error(e));
-        }
+pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
+    let g = s.global();
+    for (name, f) in [("AbortController", lazy::<false, _> as HS<E>), ("AbortSignal", lazy::<true, _> as HS<E>)] {
+        let f = d.add_fn_s(s, f, name, 0, HostFn::Method)?;
+        s.define_accessor_str(g, name, Some(f), Some(f), Attrs { writable: false, enumerable: false, configurable: true })?;
     }
     Ok(())
 }

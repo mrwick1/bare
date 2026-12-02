@@ -11,6 +11,8 @@
 //!   module script: `browser_loader` runs it. Any other type (`application/json`, `importmap`, a template)
 //!   is data, not code: it is listed as skipped. A classic script with `nomodule` is skipped: `bare` is a browser
 //!   that knows modules, and a browser like that does not run it.
+//! - A classic script with a `data:` `src` is `Source::Data`, with the timing of an external script. A `data:` module or style
+//!   sheet is skipped (`BadUrl`).
 //! - Timing: a classic external script is `Async` with `async`, else `Defer` with `defer`, else `Blocking`. A classic
 //!   inline script is always `Blocking` (`async` and `defer` do nothing there). A module is `Async` with `async`, else
 //!   `Defer`.
@@ -22,9 +24,8 @@
 //!   compressed bytes as source.
 //! - The text is UTF-8 unless `charset` names another encoding that `bare_html::encoding` knows.
 //!
-//! Memory: the body is read into one buffer that becomes the `String` (no second copy for UTF-8). The client cache is
-//! not used, because `get_stream` does not put replies in it. An inline script is not copied: `inline_source` reads
-//! the DOM text.
+//! Memory: the body buffer becomes the `String` for UTF-8. The client caches eligible complete replies.
+//! `inline_source` reads inline scripts directly from the DOM text.
 //!
 //! Time: `Limits::max_time` is checked before each request and between reads. A blocking call is not interrupted:
 //! one DNS lookup, connect (10 s) or read (30 s) in `bare_net` can pass the limit by that much before we notice.
@@ -43,8 +44,9 @@ use std::time::{Duration, Instant};
 
 /// Elements (scripts and style sheet links) in one page. More is an error: a page cannot make us hold a million nodes.
 pub const MAX_REFERENCES: usize = 4096;
-/// Distinct URLs to download. Public pages can exceed 128. Byte and time caps still bound the load.
-pub const MAX_FETCHES: usize = 1024;
+/// Distinct URLs to download. Public pages can exceed 128. A Vite dev server serves each source module as its own file, so a large
+/// app fetches thousands. Byte and time caps still bound the load.
+pub const MAX_FETCHES: usize = 16384;
 /// One resource, after decoding. The biggest staging file is 391 KB. The app bundle of bsky.app is 9.7 MB, so 16 MiB.
 pub const MAX_RESOURCE_BYTES: usize = 16 * 1024 * 1024;
 /// All the text that we keep. The 52 staging files have 1.86 MB.
@@ -90,6 +92,8 @@ pub enum Source {
     Inline,
     /// An index into `Discovery::targets`.
     External(usize),
+    /// A classic script whose `src` is a `data:` URL: the loader decodes the attribute when the script runs. Nothing is fetched.
+    Data,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +127,7 @@ pub struct Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Expect {
     Script,
+    Module,
     Style,
     /// Any content type and encoding (a font, an image, a `fetch` preload). The body is read and dropped, never kept: the reply
     /// is `Resource` with empty text. Status, redirects, the time limit and the size cap of one resource still apply.
@@ -141,6 +146,9 @@ pub struct Discovery {
     /// In the order of the page. A URL that two items use is one target.
     pub items: Vec<Item>,
     pub targets: Vec<Target>,
+    /// The `href` URLs of `<link rel=modulepreload>` in the page, in its order. The page names these modules before any script runs.
+    /// `prefetch` starts them early; no item or target refers to them.
+    pub hints: Vec<Url>,
     /// The document base URL (the first good `<base href>`, else the page). A script that the page adds later resolves against it.
     pub base: String,
 }
@@ -230,6 +238,7 @@ pub fn discover(doc: &Document, page: &Url, limits: &Limits) -> Result<Discovery
 
     // One walk, in the order of the page. Collect the candidates. The base can come after a script, so URLs wait.
     let mut candidates: Vec<NodeId> = Vec::new();
+    let mut hint_nodes: Vec<NodeId> = Vec::new();
     let mut base: Option<Url> = None;
     let mut stack = vec![doc.root()];
     while let Some(node) = stack.pop() {
@@ -247,6 +256,8 @@ pub fn discover(doc: &Document, page: &Url, limits: &Limits) -> Result<Discovery
                     let has = |word: &str| rel.split_ascii_whitespace().any(|w| w.eq_ignore_ascii_case(word));
                     if has("stylesheet") && !has("alternate") && attr(node, at.disabled).is_none() && !attr(node, at.media).is_some_and(print_only) {
                         candidates.push(node);
+                    } else if has("modulepreload") && hint_nodes.len() < limits.max_fetches {
+                        hint_nodes.push(node);
                     }
                 }
             } else if tag == at.base && base.is_none() {
@@ -290,6 +301,7 @@ pub fn discover(doc: &Document, page: &Url, limits: &Limits) -> Result<Discovery
                 continue;
             }
         }
+        let expect = if module { Expect::Module } else { expect };
         let timing = |external: bool| {
             let has = |n: Option<Atom>| attr(node, n).is_some();
             if module {
@@ -314,6 +326,10 @@ pub fn discover(doc: &Document, page: &Url, limits: &Limits) -> Result<Discovery
         let raw = raw.trim_matches(WS);
         if raw.is_empty() {
             items.push(Item { node, kind: Kind::Skipped(Skip::EmptyUrl) });
+            continue;
+        }
+        if is_script && !module && raw.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+            items.push(Item { node, kind: Kind::Script { module, timing: timing(true), source: Source::Data } });
             continue;
         }
         // The same text always resolves to the same URL (one base), so a repeat skips the resolve and the key text.
@@ -342,7 +358,8 @@ pub fn discover(doc: &Document, page: &Url, limits: &Limits) -> Result<Discovery
         let kind = if is_script { Kind::Script { module, timing: timing(true), source: Source::External(index) } } else { Kind::Stylesheet { target: index } };
         items.push(Item { node, kind });
     }
-    Ok(Discovery { items, targets, base: base.to_string() })
+    let hints = hint_nodes.into_iter().filter_map(|n| attr(n, at.href).map(|h| h.trim_matches(WS)).filter(|h| !h.is_empty()).and_then(|h| base.join(h).ok())).collect();
+    Ok(Discovery { items, targets, hints, base: base.to_string() })
 }
 
 /// The document base URL now: the first `<base href>` that resolves against `page`, else `None` (the base is `page`; the rule of `discover`).
@@ -374,6 +391,8 @@ pub struct Resource {
 pub enum LoadError {
     /// The request failed: DNS, connect, TLS validation, or a bad reply.
     Network(String),
+    /// The host is on the tracker list (`bare_net::blocklist`): no request was made.
+    Blocked,
     /// A redirect is invalid, too deep, or would downgrade HTTPS.
     Redirect,
     Status(u16),
@@ -390,12 +409,15 @@ pub enum LoadError {
     /// A read failed, or the limit of time passed.
     Read(ErrorKind),
     TimedOut,
+    /// A `file:` page asked for a file that it may not read, or for a kind of load that it may not use (`browser_doc_file::subresource`).
+    File(String),
 }
 
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             LoadError::Network(e) => write!(f, "request failed: {e}"),
+            LoadError::Blocked => write!(f, "blocked: tracker host"),
             LoadError::Redirect => write!(f, "resource redirect refused"),
             LoadError::Status(s) => write!(f, "status {s}"),
             LoadError::Mime(Some(m)) => write!(f, "content type {m:?} is not allowed here"),
@@ -406,6 +428,7 @@ impl fmt::Display for LoadError {
             LoadError::Truncated => write!(f, "the body is cut short"),
             LoadError::Read(k) => write!(f, "read failed: {k}"),
             LoadError::TimedOut => write!(f, "the time limit passed"),
+            LoadError::File(e) => write!(f, "file: {e}"),
         }
     }
 }
@@ -443,13 +466,51 @@ pub fn load(targets: &[Target], limits: &Limits) -> Loaded {
     let mut retained = 0;
     let mut results = Vec::with_capacity(targets.len());
     for target in targets {
-        let result = fetch(&mut client, target, limits, deadline, retained);
+        let result = fetch(&mut client, target, limits, deadline, retained, None);
         if let Ok(r) = &result {
             retained += r.text.len();
         }
         results.push(result);
     }
     Loaded { results, retained }
+}
+
+/// HTTPS and local HTTP targets may receive fetch metadata. Local HTTP is also allowed from an HTTPS page.
+pub(crate) fn potentially_trustworthy(u: &Url) -> bool {
+    u.scheme == bare_url::Scheme::Https || u.host == "localhost" || u.host.ends_with(".localhost") || u.host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The least-trusted site relation in the URL list. A later redirect cannot make it safer.
+/// The `Referer` value of a request from the document `doc` to `target`, by Chrome's default referrer policy
+/// (`strict-origin-when-cross-origin`, Referrer Policy, "determine request's referrer"): the document URL to the same origin, its
+/// origin to another origin, and nothing from https to http. A document URL longer than 4096 bytes gives its origin. `Url` keeps no
+/// fragment and no user info. The policy of the page (`Referrer-Policy`, `<meta name=referrer>`) is not read.
+pub(crate) fn referrer(doc: &Url, target: &Url) -> Option<String> {
+    // A document with no http(s) URL (`about:blank`) sends no `Referer`: its base is not a real URL.
+    if bare_url::is_synthetic_host(&doc.host) || potentially_trustworthy(doc) && !potentially_trustworthy(target) {
+        return None;
+    }
+    let full = doc.to_string();
+    if doc.same_origin(target) && full.len() <= 4096 {
+        return Some(full);
+    }
+    Some(Url { scheme: doc.scheme, host: doc.host.clone(), port: doc.port, path: "/".into() }.to_string())
+}
+
+pub(crate) fn metadata_site(doc: &Url, target: &Url, previous: &'static str) -> &'static str {
+    if previous == "cross-site" || bare_url::is_synthetic_host(&doc.host) {
+        return "cross-site";
+    }
+    if doc.same_origin(target) {
+        return previous;
+    }
+    let same_site = doc.scheme == target.scheme && (doc.host == target.host || {
+        // PSL lookup is for DNS hosts only. Numeric addresses are sites of their own.
+        let ip = |h: &str| h.starts_with('[') || h.parse::<std::net::IpAddr>().is_ok();
+        !ip(&doc.host) && !ip(&target.host) && psl::domain_str(&doc.host)
+            .zip(psl::domain_str(&target.host)).is_some_and(|(a, b)| a == b)
+    });
+    if same_site { "same-site" } else { "cross-site" }
 }
 
 fn redirect_target(current: &Url, location: &str) -> Result<Url, LoadError> {
@@ -459,16 +520,48 @@ fn redirect_target(current: &Url, location: &str) -> Result<Url, LoadError> {
 }
 
 /// Download one target with the caps of `limits`. `retained` is the text that the caller already keeps (the total cap),
-/// and `deadline` ends the work. The caller counts fetches.
-pub fn fetch(client: &mut http::Client, target: &Target, limits: &Limits, deadline: Instant, retained: usize) -> Result<Resource, LoadError> {
+/// and `deadline` ends the work. The caller counts fetches. `doc` is the URL of the document that asks: the request then sends the
+/// Fetch Metadata (`Sec-Fetch-Site`, `-Mode`, `-Dest`) to a potentially trustworthy URL, as Chrome does.
+pub fn fetch(client: &mut http::Client, target: &Target, limits: &Limits, deadline: Instant, retained: usize, doc: Option<&Url>) -> Result<Resource, LoadError> {
     if Instant::now() >= deadline {
         return Err(LoadError::TimedOut);
     }
     let mut current = Url { scheme: target.url.scheme, host: target.url.host.clone(), port: target.url.port, path: target.url.path.clone() };
     let mut redirects = 0;
+    let mut site = "same-origin";
+    let dest = match target.expect { Expect::Script | Expect::Module => "script", Expect::Style => "style", Expect::Opaque => "empty" };
     let mut streamed = loop {
         if Instant::now() >= deadline { return Err(LoadError::TimedOut); }
-        let streamed = client.send_stream_cached(&http::Request::get(&current)).map_err(|e| LoadError::Network(e.to_string()))?;
+        let cors_origin = client.embedder_document().filter(|doc| target.expect == Expect::Module && !doc.same_origin(&current))
+            .map(|doc| Url { scheme: doc.scheme, host: doc.host.clone(), port: doc.port, path: String::new() }.to_string());
+        let referer = doc.and_then(|d| referrer(d, &current));
+        let mut headers = Vec::with_capacity(5);
+        if let Some(r) = &referer {
+            headers.push(("Referer", r.as_str()));
+        }
+        if let Some(o) = &cors_origin {
+            headers.push(("Origin", o.as_str()));
+        }
+        let metadata = doc.filter(|_| potentially_trustworthy(&current));
+        if let Some(d) = metadata {
+            site = metadata_site(d, &current, site);
+            headers.push(("Sec-Fetch-Site", site));
+        }
+        if cors_origin.is_some() || metadata.is_some() {
+            headers.push(("Sec-Fetch-Mode", if cors_origin.is_some() { "cors" } else { "no-cors" }));
+        }
+        if metadata.is_some() {
+            headers.push(("Sec-Fetch-Dest", dest));
+        }
+        let mut req = http::Request::get(&current);
+        req.headers = &headers;
+        if cors_origin.is_some() {
+            req.cookies.on = false;
+        }
+        // Modules use a separate network path for CORS responses so a response
+        // cached for a no-CORS load cannot supply the module.
+        let sent = if cors_origin.is_some() { client.send_stream_once(&req) } else { client.send_stream_cached(&req) };
+        let streamed = sent.map_err(|e| if e.is::<bare_net::blocklist::Blocked>() { LoadError::Blocked } else { LoadError::Network(e.to_string()) })?;
         if !matches!(streamed.response.status, 301 | 302 | 303 | 307 | 308) { break streamed; }
         if redirects == 20 { return Err(LoadError::Redirect); }
         let Some(location) = streamed.response.header("location") else { break streamed };
@@ -483,7 +576,7 @@ pub fn fetch(client: &mut http::Client, target: &Target, limits: &Limits, deadli
     let content_type = response.header("content-type");
     let good = target.expect == Expect::Opaque
         || content_type.map(essence).is_some_and(|m| match target.expect {
-            Expect::Script => JS_TYPES.iter().any(|j| m.eq_ignore_ascii_case(j)),
+            Expect::Script | Expect::Module => JS_TYPES.iter().any(|j| m.eq_ignore_ascii_case(j)),
             _ => m.eq_ignore_ascii_case("text/css"),
         });
     if !good {
@@ -571,7 +664,7 @@ pub fn fetch(client: &mut http::Client, target: &Target, limits: &Limits, deadli
     }
     buf.truncate(filled);
     // A fresh copy answers the next document of the session (an immutable script of an app) without a request.
-    client.keep(&current, &streamed.response, &buf);
+    client.keep(&streamed, &buf);
     if buf.capacity() - filled > filled / 8 {
         // Chunked bodies grow by doubling. Give back the unused room: the cap is on the memory that we keep.
         buf.shrink_to_fit();
@@ -588,7 +681,7 @@ pub fn fetch(client: &mut http::Client, target: &Target, limits: &Limits, deadli
 }
 
 /// UTF-8 is the default for scripts and styles. A UTF-8 body with no BOM becomes the `String` without a copy.
-fn decode(bytes: Vec<u8>, charset: Option<&str>) -> String {
+pub(crate) fn decode(bytes: Vec<u8>, charset: Option<&str>) -> String {
     let utf8 = charset.is_none_or(|c| c.eq_ignore_ascii_case("utf-8") || c.eq_ignore_ascii_case("utf8"));
     if !utf8 {
         return encoding::decode(&bytes, Some(&format!("text/plain; charset={}", charset.unwrap_or(""))));
@@ -626,6 +719,7 @@ pub fn report(doc: &Document, page: &Url) -> (String, bool) {
                 match source {
                     Source::Inline => writeln!(out, "{n} script {what} {timing:?} inline {} bytes", inline_source(doc, item.node).len()),
                     Source::External(i) => writeln!(out, "{n} script {what} {timing:?} {} {}", label(*i), result(*i)),
+                    Source::Data => writeln!(out, "{n} script {what} {timing:?} data: URL"),
                 }
             }
             Kind::Stylesheet { target } => writeln!(out, "{n} stylesheet {} {}", label(*target), result(*target)),
@@ -772,7 +866,7 @@ mod tests {
             r#"<script type="application/json">{}</script><script type="importmap">{}</script><script type="text/template" src=t.js></script>
                <script type="text/javascript; charset=utf-8" src=p.js></script>
                <script nomodule src=n.js></script><script type=module nomodule src=m.js></script>
-               <script src=""></script><script src="  "></script><script src="data:text/javascript,1"></script><script src="ftp://h/x.js"></script>
+               <script src=""></script><script src="  "></script><script src="data:text/javascript,1"></script><script type=module src="data:text/javascript,1"></script><script src="ftp://h/x.js"></script>
                <link rel="stylesheet alternate" href=alt.css><link rel=preload href=p.css><link rel=icon href=i.png><link rel=stylesheet><link rel=STYLESHEET href=ok.css>
                <template><script src=in-template.js></script></template>"#,
             &p,
@@ -782,9 +876,10 @@ mod tests {
         assert_eq!(kinds[4], Kind::Skipped(Skip::NoModule));
         assert!(matches!(kinds[5], Kind::Script { module: true, .. }));
         assert!(kinds[6..8].iter().all(|k| *k == Kind::Skipped(Skip::EmptyUrl)));
-        assert!(kinds[8..10].iter().all(|k| *k == Kind::Skipped(Skip::BadUrl)));
-        assert_eq!(kinds[10], Kind::Skipped(Skip::EmptyUrl)); // link with no href
-        assert_eq!(kinds.len(), 12);
+        assert_eq!(kinds[8], Kind::Script { module: false, timing: Timing::Blocking, source: Source::Data });
+        assert!(kinds[9..11].iter().all(|k| *k == Kind::Skipped(Skip::BadUrl)));
+        assert_eq!(kinds[11], Kind::Skipped(Skip::EmptyUrl)); // link with no href
+        assert_eq!(kinds.len(), 13);
         assert_eq!(paths(&d), ["/dir/m.js", "/dir/ok.css"]);
     }
 
@@ -810,7 +905,7 @@ mod tests {
     /// The saved staging login page: the references that the HTML names. Runtime chunks are not here (see the test below).
     #[test]
     fn staging_login_fixture_discovery() {
-        let html = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/fixtures/staging/login.html")).unwrap();
+        let html = include_str!("../../../tools/fixtures/staging/login.html");
         let p = Url::parse("https://staging.app.8vox.ai/login").unwrap();
         let d = discover(&parse(&html), &p, &Limits::default()).unwrap();
         let scripts = d.items.iter().filter(|i| matches!(i.kind, Kind::Script { .. })).count();
@@ -1144,7 +1239,7 @@ mod tests {
         let server = serve(|_| Reply::js("x"));
         let target = Target { expect: Expect::Script, url: Url::parse(&server.url("/x")).unwrap() };
         let limits = Limits { max_resource_bytes: usize::MAX, max_total_bytes: usize::MAX, ..Limits::default() };
-        let got = fetch(&mut http::Client::new(), &target, &limits, Instant::now() + Duration::from_secs(2), 0).unwrap();
+        let got = fetch(&mut http::Client::new(), &target, &limits, Instant::now() + Duration::from_secs(2), 0, None).unwrap();
         assert_eq!(got.text, "x");
     }
 
@@ -1156,7 +1251,7 @@ mod tests {
         assert_eq!(redirect_target(&from, "/next").unwrap().scheme, bare_url::Scheme::Https);
         let server = serve(|p| if p == "/a" { Reply::new(302, None, "").header("Location", "/b") } else { Reply::js("x") });
         let target = Target { expect: Expect::Script, url: Url::parse(&server.url("/a")).unwrap() };
-        let got = fetch(&mut http::Client::new(), &target, &Limits::default(), Instant::now() + Duration::from_secs(2), 0).unwrap();
+        let got = fetch(&mut http::Client::new(), &target, &Limits::default(), Instant::now() + Duration::from_secs(2), 0, None).unwrap();
         assert_eq!(got.text, "x");
         assert_eq!((server.hits("/a"),server.hits("/b")),(1,1));
     }

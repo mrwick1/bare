@@ -1,19 +1,20 @@
 //! Load test for the navigation module. One case at one scale per process.
 //!
-//!   navigation_load CASE SCALE      CASE: url | iterate | subclass | history | storage | route      SCALE: 1, 10, 100
+//!   navigation_load CASE SCALE      CASE: url | iterate | subclass | history | storage | route | frames      SCALE: 1, 10, 100
 //!
 //! subclass: SCALE*1000 rounds that build derived-class and `Reflect.construct(.., newTarget)` `URLSearchParams` and check prototypes, native state and that only one kept instance survives a collect. iterate: SCALE*1000 rounds that build `URLSearchParams` from a Map, an iterator and a pair iterable and iterate them (for-of with a
 //! live append, spread, `Array.from`, an early break). url: SCALE*1000 `URL` objects with live `searchParams` (append, set, sort, get, hash change). history: SCALE*1000
 //! `pushState`/`replaceState` of cyclic state graphs, with traversal run by the driver (the history is capped at 50
 //! entries). storage: SCALE*1000 writes, reads and removals over 3 origins, with UTF-16 values. route: SCALE*500 rounds of
-//! fragment, search and reload navigation, with the driver draining requests and tasks. Each case runs in small scripts,
+//! fragment, search and reload navigation, with the driver draining requests and tasks. frames: SCALE*20 rounds that make 50 `<iframe>` elements (no `src`, so no child page), read `contentWindow`, `window.frames[i]`, `window.length`, the `location.href` and `parent` of each window, and remove the elements. Each case runs in small scripts,
 //! with a VM collect between them, and checks its result against the same computation in Rust. Prints time, CPU, peak
 //! RSS, allocations and what the realm holds. `tools/js/navigation_load.sh` runs the matrix under caps.
 
+use bare::eng_new::Peek;
 use bare::browser::*;
 use bare_html::tree;
-use bare_js::eval::*;
-use bare_js::heap::HeapLimits;
+use bare::js_limits::*;
+use bare::js_limits::HeapLimits;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -98,7 +99,7 @@ fn digits(n: usize) -> usize {
 }
 
 fn exec(name: &str, scale: usize) {
-    let eval = EvalLimits { max_steps: u64::MAX / 2, max_scripts: 1 << 14, max_envs: 1 << 22, max_functions: 1 << 22, ..Default::default() };
+    let eval = EvalLimits { max_steps: u64::MAX / 2, ..Default::default() };
     let mut b = Browser::new(tree::parse(PAGE), BrowserLimits::default(), eval, HeapLimits::default()).unwrap_or_else(|e| die(format!("browser: {e:?}")));
     let url0 = if name == "route" { "https://staging.example.test:8443/a/b?x=1" } else { "https://h.test:8443/start" };
     b.set_document_url(url0).unwrap_or_else(|e| die(e));
@@ -341,6 +342,24 @@ fn exec(name: &str, scale: usize) {
             expect("route queues", format!("{},{}", st.pending_tasks, st.pending_requests), "0,0".to_string());
             expect("route token", b.storage().get_item(false, "https://staging.example.test:8443", "token").unwrap_or_default(), format!("t{}", (n - 1) / 7 * 7));
         }
+        "frames" => {
+            // Each round: 50 frames in a `<div>`. Per frame: its window is `frames[i]`, its `parent` is this window, its `location.href`
+            // is `about:blank` (11 bytes), and `frames.length` is 50. The elements are removed at the end of the round.
+            let n = 20 * scale;
+            run(&mut b, "var host = document.createElement('div'); document.body.appendChild(host);
+                function round() { var s = 0, fs = [];
+                  for (var i = 0; i < 50; i++) { var f = document.createElement('iframe'); host.appendChild(f); fs.push(f) }
+                  for (var i = 0; i < 50; i++) { var w = fs[i].contentWindow; s += (w === window.frames[i] ? 1 : 0) + (w.parent === window ? 1 : 0) + w.location.href.length + window.length }
+                  while (host.firstChild) host.removeChild(host.firstChild);
+                  return s + window.length }");
+            let mut got = 0usize;
+            for _ in 0..n {
+                got += run(&mut b, "round()").parse::<usize>().unwrap_or_else(|_| die("round result".into()));
+                collect(&mut b);
+            }
+            // per frame 1 + 1 + 11 + 50, and 0 frames left at the end of a round
+            expect("frames", got.to_string(), (n * 50 * (1 + 1 + 11 + 50)).to_string());
+        }
         _ => die(format!("unknown case {name}")),
     }
     let run_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -348,9 +367,8 @@ fn exec(name: &str, scale: usize) {
     let (allocs, abytes, peak_live) = (ALLOCS.load(Relaxed) - a0, BYTES.load(Relaxed) - b0, PEAK.load(Relaxed));
     let st = b.stats();
     let nv = b.navigation_stats();
-    let code = b.it.stats();
     println!(
-        "{name:8} x{scale:<3} checksum=ok run={run_ms:9.1}ms cpu={cpu}ms peak_rss={:.1}MiB peak_live={:.1}MiB live_after={:.1}MiB allocs={allocs} alloc={:.1}MiB | history={}/{} state_bytes={} urls={} params={} iters={} param_bytes={} wrappers={} events={} gen={} | gc={gc_ms:.1}ms freed_objs={freed_objs} scripts={} source_bytes={}",
+        "{name:8} x{scale:<3} checksum=ok run={run_ms:9.1}ms cpu={cpu}ms peak_rss={:.1}MiB peak_live={:.1}MiB live_after={:.1}MiB allocs={allocs} alloc={:.1}MiB | history={}/{} state_bytes={} urls={} params={} iters={} param_bytes={} wrappers={} events={} gen={} | gc={gc_ms:.1}ms freed_objs={freed_objs}",
         status_kib("VmHWM:") as f64 / 1024.0,
         peak_live as f64 / 1048576.0,
         LIVE.load(Relaxed) as f64 / 1048576.0,
@@ -365,15 +383,13 @@ fn exec(name: &str, scale: usize) {
         st.wrappers,
         st.events,
         nv.url_generation,
-        code.scripts,
-        code.script_source,
     );
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() != 3 {
-        die("usage: navigation_load url|iterate|subclass|history|storage|route 1|10|100".into());
+        die("usage: navigation_load url|iterate|subclass|history|storage|route|frames 1|10|100".into());
     }
     let scale: usize = a[2].parse().unwrap_or_else(|_| die("scale".into()));
     // the evaluator recurses: run on a big stack

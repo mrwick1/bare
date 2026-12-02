@@ -3,13 +3,14 @@
 //! `fetch`, storage): no test calls a host handler. Each test runs on a big stack. Expectations come from the HTML
 //! Standard where the session follows it, and from the module comment where it does not.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::browser_loader::*;
 use crate::browser_session::*;
 use crate::resources::test_server::{Reply, Server, serve};
 use bare_html::tree;
-use bare_js::eval::EvalLimits;
-use bare_js::heap::HeapLimits;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 use bare_net::http::Client;
 use std::time::Duration;
 

@@ -43,7 +43,9 @@ fn a_simple_cross_origin_get_sends_origin_and_reads_when_it_is_allowed() {
         let recs = other.recs();
         assert_eq!(recs.len(), 1, "a simple request has no preflight");
         assert_eq!(origin_of(&recs[0]), format!("http://127.0.0.1:{}", page.port));
-        assert!(recs[0].header("cookie").is_empty() && recs[0].header("referer").is_empty());
+        assert!(recs[0].header("cookie").is_empty());
+        // The default referrer policy sends only the origin to another origin.
+        assert_eq!(recs[0].header("referer"), vec![format!("http://127.0.0.1:{}/", page.port)]);
         assert!(console(&mut b).is_empty());
         // `*` is enough without credentials.
         let (_, other, mut b) = two(|_| reply(200, &[("Access-Control-Allow-Origin", "*")], b"star"));
@@ -52,14 +54,14 @@ fn a_simple_cross_origin_get_sends_origin_and_reads_when_it_is_allowed() {
 }
 
 #[test]
-fn a_same_origin_request_has_no_origin_no_preflight_and_a_basic_response() {
+fn a_same_origin_put_sends_origin_has_no_preflight_and_a_basic_response() {
     big(|| {
         let (page, other, mut b) = two(|_| ok("{}"));
         let src = "var out = []; fetch('/a', {method:'PUT', headers:{'X-Foo':'1', 'Content-Type':'application/json'}, body:'{}'}).then(function (r) { out.push(r.type, r.status); });";
         assert_eq!(go(&mut b, src), "basic|200");
         let recs = page.recs();
         assert_eq!(recs.len(), 1);
-        assert!(recs[0].header("origin").is_empty());
+        assert_eq!(recs[0].header("origin"), vec![format!("http://127.0.0.1:{}", page.port)], "a PUT sends Origin, also to the same origin");
         assert_eq!(other.recs().len(), 0);
     });
 }

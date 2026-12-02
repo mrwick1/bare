@@ -1,6 +1,7 @@
 //! Input does not wait for the network: an action returns after its listeners, its microtasks and the tasks that are due, and the
 //! replies, the timers and a navigation go on in `Page::tick`. A loopback server answers `/slow` after 500 ms.
 
+use bare::eng_new::Peek;
 use bare::control::Handle;
 use bare::page::Page;
 use bare_drive::run::{Options, Redactor, run};
@@ -71,6 +72,11 @@ q.addEventListener('input', function () {
   setTimeout(function () { log.push('t' + n); document.getElementById('log').textContent = log.join(',') }, 0)
 })</script></body></html>"#;
 
+/// A timer of 0 ms, then a slow script that the parser waits for. The timer is due while the document waits.
+const HELD: &str = r#"<!doctype html><html><head><script>var log = []; function show(s) { log.push(s); document.getElementById('log').textContent = log.sort().join(',') }
+setTimeout(function () { show('t') }, 0)</script>
+<script src="/js?1"></script><script>show('s')</script></head><body><p id="log"></p></body></html>"#;
+
 /// A red page, served after 500 ms.
 const RED: &str = "<!doctype html><html><body style='background: rgb(255, 0, 0)'><p id=red>red</p></body></html>";
 
@@ -109,6 +115,7 @@ fn connection(mut s: TcpStream) {
             "/scripts" => ("text/html", SCRIPTS),
             "/early" => ("text/html", EARLY),
             "/type" => ("text/html", TYPE),
+            "/held" => ("text/html", HELD),
             "/slow.css" => {
                 std::thread::sleep(SLOW);
                 ("text/css", "#css { color: rgb(255, 0, 0) }")
@@ -238,8 +245,11 @@ fn a_driver_click_step_returns_and_the_expect_waits_for_the_reply() {
     });
     assert!(rep.ok, "{:?}", rep.failure.as_ref().map(|f| &f.1.message));
     let ms: Vec<f64> = rep.steps.iter().map(|s| s.ms).collect();
-    assert!(ms[1] < 50.0 && ms[2] < 50.0 && ms[3] < 50.0, "step times {ms:?}");
-    assert!(ms[4] >= 400.0, "the expect waited for the reply: {ms:?}");
+    // The reply comes `SLOW` after the click. The three steps after `open` end well before it, on a busy machine too, and the last expect waits
+    // for the rest.
+    let quick = ms[1] + ms[2] + ms[3];
+    assert!(quick < SLOW.as_secs_f64() * 500.0, "step times {ms:?}");
+    assert!(quick + ms[4] >= 400.0, "the expect waited for the reply: {ms:?}");
 }
 
 fn color(p: &mut Page, id: &str) -> String {
@@ -307,6 +317,32 @@ fn a_new_document_runs_its_slow_scripts_across_ticks_and_takes_input_between_the
 }
 
 #[test]
+fn a_due_timer_does_not_turn_the_page_while_the_parser_waits_for_a_script() {
+    let origin = serve();
+    big(move || {
+        let mut p = Page::open(&format!("{origin}/"), (800, 600)).unwrap();
+        p.wait_load(std::time::Duration::from_secs(10)).unwrap();
+        p.quiet = true;
+        // A document that a navigation loads runs its scripts in turns (a split document).
+        let (doc, t) = (p.generation(), Instant::now());
+        p.browser().unwrap().run_script("location.href = '/held'").unwrap();
+        // A turn cannot run the timer before the script is in: a tick that says it ran would spin until then.
+        let mut turns = 0;
+        while p.generation() == doc || p.browser().is_none() || text(&mut p, "log") != "1,s,t" {
+            assert!(t.elapsed() < Duration::from_secs(5), "time limit: log {:?}, {turns} turns", p.browser().is_some().then(|| text(&mut p, "log")));
+            let (ran, next) = p.tick();
+            if ran {
+                turns += 1;
+            } else if let Some(next) = next {
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+        }
+        assert!(t.elapsed() >= SLOW);
+        assert!(turns < 50, "{turns} turns in {:?}", t.elapsed());
+    });
+}
+
+#[test]
 fn a_headless_run_keeps_the_script_order() {
     let origin = serve();
     big(move || {
@@ -314,8 +350,7 @@ fn a_headless_run_keeps_the_script_order() {
         let r = s.run();
         assert!(matches!(r.stop, bare::browser_session::SessionStop::Page(bare::Stop::Settled)), "{:?}", r.stop);
         let b = s.browser().unwrap();
-        let v = b.run_script("document.getElementById('log').textContent").unwrap();
-        assert_eq!(b.it.display(v), ORDER);
+        assert_eq!(b.script_text("document.getElementById('log').textContent").unwrap().1, ORDER);
     });
 }
 

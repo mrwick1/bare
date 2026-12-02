@@ -10,7 +10,7 @@ bare-observe = { path = "../observe" }
 bare = { path = "../bare" }
 bare-css = { path = "../css" }
 bare-html = { path = "../html" }
-bare-js = { path = "../js" }
+bare-vex = { path = "../vex" }
 bare-net = { path = "../net" }
 bare-paint = { path = "../paint" }
 bare-url = { path = "../url" }
@@ -19,3 +19,4 @@ serde_json = "1"
 [dev-dependencies]
 png = "0.18"
 bare-window = { path = "../window" }
+bare-tls = { path = "../tls" }

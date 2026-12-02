@@ -5,8 +5,10 @@ pub mod calc;
 pub mod cascade;
 pub mod color;
 mod colors;
+pub mod content;
 pub mod modern_color;
 pub mod form;
+pub mod generated;
 pub mod grid;
 pub mod hints;
 pub mod matching;
@@ -16,7 +18,17 @@ pub mod rule_cache;
 mod scan;
 pub mod selector;
 #[cfg(test)]
+mod calc_infinity_tests;
+#[cfg(test)]
+mod env_tests;
+#[cfg(test)]
 mod shadow_tests;
+#[cfg(test)]
+mod transform_origin_tests;
+#[cfg(test)]
+mod values_clip_tests;
+#[cfg(test)]
+mod values_cap_tests;
 pub mod tokenizer;
 pub mod transform;
 pub mod urls;

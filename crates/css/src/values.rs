@@ -25,7 +25,7 @@
 //! - Names and keywords are not case sensitive.
 //!
 //! Left out:
-//! - `env()`, `min()`, `max()`, `clamp()`. A declaration with one is dropped. (`calc()` is in `calc.rs`, and `var()` in `var.rs`.)
+//! - `min()`, `max()` and `clamp()` are in `calc.rs`, `var()` and `env()` in `var.rs`.
 //! - `!important` is kept as a flag. The cascade uses it.
 //! - Properties that we do not know. They are dropped. The list is what layout and paint will need in module 4 and 5.
 //!   To add one, add a line in `properties!` and a case in `longhand`.
@@ -192,6 +192,7 @@ properties! {
     Appearance => "appearance",
     PointerEvents => "pointer-events",
     AspectRatio => "aspect-ratio",
+    Clip => "clip",
     Fill => "fill",
     Stroke => "stroke",
     ObjectFit => "object-fit",
@@ -220,6 +221,12 @@ properties! {
     MaskPositionX => "mask-position-x",
     MaskPositionY => "mask-position-y",
     MaskRepeat => "mask-repeat",
+    Content => "content",
+    BackdropFilter => "backdrop-filter",
+    ScrollbarWidth => "scrollbar-width",
+    TextOverflow => "text-overflow",
+    LineClamp => "-webkit-line-clamp",
+    TransformOrigin => "transform-origin",
 }
 
 impl Property {
@@ -228,7 +235,7 @@ impl Property {
     /// instructions for each page. The two last core properties (`TranslateX`, `TranslateY`, the parts of `transform` and `translate`) are not listed:
     /// the page has no accessor for them. `from_name` still knows them, so `setProperty` and `getPropertyValue` work for them.
     pub const LISTED: &'static [Property] = Property::ALL.split_at(Property::CORE - 2).0;
-    /// The number of properties before the picture properties (`background-image`, `mask-image` and their size, position and repeat). A
+    /// The number of properties before the picture properties (`background-image`, `mask-image` and their size, position and repeat, `content`, `backdrop-filter`, `scrollbar-width`). A
     /// computed style has one slot for each of these. The others (`COUNT - CORE`) are one set that most elements share: it is one number
     /// in the style (`cascade::ComputedStyle::picture`). A declaration of one is kept apart from the others (`cascade::Entry::pics`).
     pub const CORE: usize = Property::BackgroundImage as usize;
@@ -314,7 +321,7 @@ keywords! {
     BorderBox => "border-box", FlowRoot => "flow-root", Clip => "clip", Scroll => "scroll",
     Static => "static", Relative => "relative", Absolute => "absolute", Fixed => "fixed",
     Sticky => "sticky", Row => "row", RowReverse => "row-reverse", Column => "column",
-    ColumnReverse => "column-reverse", Wrap => "wrap", WrapReverse => "wrap-reverse", Content => "content",
+    ColumnReverse => "column-reverse", Wrap => "wrap", WrapReverse => "wrap-reverse", Content => "content", Contents => "contents",
     FlexStart => "flex-start", FlexEnd => "flex-end", SpaceBetween => "space-between", SpaceAround => "space-around",
     SpaceEvenly => "space-evenly", Stretch => "stretch", Baseline => "baseline", SelfStart => "self-start",
     SelfEnd => "self-end", First => "first", Last => "last", LastBaseline => "last baseline",
@@ -327,7 +334,7 @@ keywords! {
     VisibleFill => "visiblefill", VisibleStroke => "visiblestroke",
     Contain => "contain", Cover => "cover", ScaleDown => "scale-down", Repeat => "repeat", NoRepeat => "no-repeat",
     RepeatX => "repeat-x", RepeatY => "repeat-y", Default => "default", Pointer => "pointer",
-    Monospace => "monospace", SansSerif => "sans-serif", Serif => "serif",
+    WebkitBox => "-webkit-box", Ellipsis => "ellipsis", Monospace => "monospace", SansSerif => "sans-serif", Serif => "serif",
 }
 
 /// The value of one property. It does not say which property: a `Declared` has that.
@@ -365,8 +372,10 @@ pub struct Declared {
 /// Read one declaration, and add what it means to `out`: one item for a longhand, more for a shorthand.
 /// Gives `false`, and adds nothing, when the name is not known or the value is not good.
 /// A `calc()` that mixes units goes in `side.calcs`, and a value with `var()` goes in `side.deferred`: the value points to them.
-/// `name` must be in lowercase (the parser does it).
+/// `name` must be in lowercase (the parser does it). A value with `env()` is read again with each `env()` replaced (`var::substitute_env`);
+/// this runs only after the value was not good, so a good declaration never pays for it.
 pub fn parse_declaration(mut name: &str, value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
+    let written = name;
     // `-webkit-mask-image` is `mask-image`: the same property with the prefix taken off. The second round runs only after a name or a value
     // was not good, so a good declaration never pays for it. (One call of `parse_known`, so that it is inlined once.)
     loop {
@@ -374,10 +383,17 @@ pub fn parse_declaration(mut name: &str, value: &str, important: bool, side: &mu
             return true;
         }
         match name.strip_prefix("-webkit-") {
-            Some(n) if n.starts_with("mask") || n == "user-select" => name = n,
-            _ => return false,
+            Some(n) if n.starts_with("mask") || n == "user-select" || n == "backdrop-filter" => name = n,
+            _ => return with_env(written, value, important, side, out),
         }
     }
+}
+
+/// `parse_declaration` again, with each `env()` of the value replaced. The text it reads has no `env()`, so it calls this once at most.
+#[cold]
+#[inline(never)]
+fn with_env(name: &str, value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
+    var::has_env(value) && var::substitute_env(value).is_some_and(|text| parse_declaration(name, &text, important, side, out))
 }
 
 /// `transform` and `translate`: the move of the box, as `TranslateX` and `TranslateY`. `Some(false)`: the value is not good.
@@ -534,11 +550,23 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
     if (name == "transform" || name == "translate") && let Some(ok) = transform_declaration(name, value, important, side, out) {
         return ok;
     }
+    if name == "transform-origin" {
+        return origin_declaration(value, important, side, out);
+    }
+    if name == "clip" && let Some(ok) = clip_declaration(value, important, out) {
+        return ok;
+    }
+    if name == "backdrop-filter" && let Some(ok) = filter_declaration(value, important, side, out) {
+        return ok;
+    }
     if let Some(ok) = crate::grid::declaration(name, value, important, side, out) {
         return ok;
     }
     if let Some(ok) = crate::motion::declaration(name, value, important, side, out) {
         return ok;
+    }
+    if name == "content" {
+        return crate::content::declaration(value, important, out);
     }
     let Some(parts) = Parts::read(value, side) else { return false };
     let start = out.len();
@@ -550,6 +578,85 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
         // A shorthand may have added some items before it found the mistake. Take them back.
     }
     ok
+}
+
+/// `transform-origin`: one or two places (`left`, `50% 0`, `10px bottom`), and a z offset that is read and dropped. The value is a `Grid::Origin`
+/// with the two lengths. It has one slot: a second property would pass the 128 bits of a declaration (`browser_style_block.rs`). The initial
+/// value is the keyword `center`.
+fn origin_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
+    let Some(parts) = Parts::read(value, side) else { return false };
+    let mut emit = |value| out.push(Declared { property: Property::TransformOrigin, value, important, mirror: false });
+    let slice = match parts.as_slice() {
+        [a, b, Part::Length(_) | Part::Number { value: 0.0, .. }] => &[*a, *b][..],
+        s => s,
+    };
+    if let [Part::Wide(w)] = slice {
+        emit(*w);
+        return true;
+    }
+    match position_values(slice) {
+        Some([Value::Length(x), Value::Length(y)]) if !matches!((x, y), (Length::Calc(_), _) | (_, Length::Calc(_))) => {
+            side.grids.push(crate::grid::Grid::Origin(crate::transform::Func::Translate(x, y)));
+            emit(Value::Grid(side.grids.len() as u32 - 1));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `clip: rect(top, right, bottom, left)`. `None`: the value is a word (`auto`, `inherit`), for the usual path. Only a `rect()` with no area
+/// counts: the value is `none` for it, `auto` for any other rect (a gap: a rect with an area is good and clips nothing). A rect is empty
+/// when `right <= left` or `bottom <= top`, with `px` or unit-less numbers; the idiom for screen reader text is `rect(0, 0, 0, 0)`.
+fn clip_declaration(value: &str, important: bool, out: &mut Vec<Declared>) -> Option<bool> {
+    let lower = value.trim().to_ascii_lowercase();
+    let inner = lower.strip_prefix("rect(")?.strip_suffix(')')?;
+    let px = |t: &str| if t == "auto" { None } else { t.strip_suffix("px").unwrap_or(t).parse::<f32>().ok() };
+    let v: Vec<&str> = inner.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).collect();
+    let [t, r, b, l] = v[..] else { return Some(false) };
+    let empty = matches!((px(t), px(b)), (Some(t), Some(b)) if b <= t) || matches!((px(r), px(l)), (Some(r), Some(l)) if r <= l);
+    out.push(Declared { property: Property::Clip, value: Value::Keyword(if empty { Keyword::None } else { Keyword::Auto }), important, mirror: false });
+    Some(true)
+}
+
+/// `backdrop-filter` with a list of filter functions. `None`: the value is one word (`none`, `inherit`), for the usual path. Only the blur
+/// counts: the value is the radius of all `blur()` together (`sqrt` of the sum of the squares, as blurs in a row add up), in `px`, or `none`
+/// when there is no blur. The other functions (`saturate()`, `brightness()`, `drop-shadow()`, `url()`, ...) are good values that do nothing
+/// (a gap). A blur radius in another unit than `px` is good and draws no blur (a gap).
+fn filter_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> Option<bool> {
+    const KNOWN: [&str; 11] = ["blur", "brightness", "contrast", "drop-shadow", "grayscale", "hue-rotate", "invert", "opacity", "saturate", "sepia", "url"];
+    let mut rest = value.trim();
+    if !rest.contains('(') {
+        return None;
+    }
+    let mut square = 0.0f32;
+    while !rest.is_empty() {
+        let Some(open) = rest.find('(') else { return Some(false) };
+        let func = rest[..open].trim().to_ascii_lowercase();
+        let mut depth = 0;
+        let Some(close) = rest[open..].char_indices().find_map(|(i, c)| {
+            depth += match c { '(' => 1, ')' => -1, _ => 0 };
+            (depth == 0).then_some(open + i)
+        }) else { return Some(false) };
+        let arg = rest[open + 1..close].trim();
+        rest = rest[close + 1..].trim_start();
+        if !KNOWN.contains(&func.as_str()) {
+            return Some(false);
+        }
+        if func == "url" || arg.is_empty() {
+            continue;
+        }
+        let Some(parts) = Parts::read(arg, side) else { return Some(false) };
+        match (func.as_str(), parts.as_slice()) {
+            ("blur", [Part::Length(Length::Px(r))]) if *r >= 0.0 => square += r * r,
+            ("blur", [Part::Length(_)] | [Part::Number { value: 0.0, .. }]) => {}
+            ("blur", _) => return Some(false),
+            (_, p) if p.iter().any(|p| matches!(p, Part::Bad | Part::Wide(_))) => return Some(false),
+            _ => {}
+        }
+    }
+    let value = if square > 0.0 { Value::Length(Length::Px(square.sqrt())) } else { Value::Keyword(Keyword::None) };
+    out.push(Declared { property: Property::BackdropFilter, value, important, mirror: false });
+    Some(true)
 }
 
 /// A typed deferred entry. Variable declarations and currentColor expressions share
@@ -796,6 +903,9 @@ pub(crate) fn length(value: f32, unit: &str) -> Option<Length> {
     } else if is("ex") {
         // The x-height of Noto Sans Mono, the one font (`OS/2` `sxHeight` 536 of 1000).
         Some(Length::Em(value * 0.536))
+    } else if is("cap") {
+        // The cap height of the same fonts (`OS/2` `sCapHeight` 714 of 1000).
+        Some(Length::Em(value * 0.714))
     } else if is("ch") {
         Some(Length::Em(value * 0.5))
     } else {
@@ -1056,7 +1166,7 @@ fn logical(name: &str) -> Option<&'static [Property]> {
 #[inline(never)]
 fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Value)) -> Option<bool> {
     use Property::*;
-    if !matches!(name.as_bytes().first(), Some(b'b' | b'm')) {
+    if !matches!(name.as_bytes().first(), Some(b'b' | b'm' | b's' | b't' | b'-')) {
         return None;
     }
     let slice = parts.first_layer();
@@ -1069,7 +1179,7 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
         "mask-position" => position(slice, [MaskPositionX, MaskPositionY], emit),
         "background-repeat" => repeat(slice, BackgroundRepeat, emit),
         "mask-repeat" => repeat(slice, MaskRepeat, emit),
-        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" => {
+        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" | "-webkit-line-clamp" => {
             let ([one], Some(p)) = (slice, Property::from_name(name)) else { return Some(false) };
             return Some(longhand(p, *one).map(|v| emit(p, v)).is_some());
         }
@@ -1110,7 +1220,7 @@ pub fn mirror(p: Property) -> Property {
 pub const SHORTHANDS: &[&str] = &[
     "margin", "padding", "inset", "flex", "flex-flow", "gap", "border-spacing", "border-width", "border-style", "border-color",
     "border", "border-top", "border-right", "border-bottom", "border-left", "background", "font", "list-style", "text-decoration",
-    "overflow", "border-radius", "grid-row", "grid-column", "grid-area", "place-items", "place-self", "place-content", "transition", "animation",
+    "overflow", "border-radius", "grid-row", "grid-column", "grid-area", "grid-template", "place-items", "place-self", "place-content", "transition", "animation",
 ];
 
 /// The longhands of a shorthand, for `inherit` and the like. `None` if `name` is not a shorthand.
@@ -1352,7 +1462,7 @@ fn repeat(slice: &[Part], to: Property, emit: &mut dyn FnMut(Property, Value)) -
 /// `background: ...` and `mask: ...`: an image, a position with a size after a `/`, a repeat, and for `background` a color. The words that
 /// we do not use (the attachment, the boxes, the mask mode and compositing) are checked a little and ignored.
 /// The check: no bad part, no word of another property (`bold`), no number with no unit (but `0`).
-/// This is not the whole grammar, and so some wrong values pass. We checked 2,600 values against Chrome: see `docs/progress.md`.
+/// This is not the whole grammar, and so some wrong values pass. We checked 2,600 values against Chrome: see `docs/internal/progress.md`.
 /// All the longhands are set, so that `background: red` takes an image, a size, a position and a repeat away.
 /// `slice` is the first layer. `later` is what follows it (`, ...`): the color of `background` is the one of the last layer.
 fn layer_shorthand(slice: &[Part], later: &[Part], l: &Layer, emit: &mut dyn FnMut(Property, Value)) -> bool {
@@ -1622,10 +1732,12 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
     };
     let border_styles = [K::None, K::Hidden, K::Solid, K::Dashed, K::Dotted, K::Double, K::Groove, K::Ridge, K::Inset, K::Outset];
     match property {
+        // `-webkit-box` lays out as `block` (a gap: its flex-like children are not laid out as a box).
+        Display if part == Part::Keyword(K::WebkitBox) => Some(Value::Keyword(K::Block)),
         Display => one_of(part, &[
             K::None, K::Block, K::Inline, K::InlineBlock, K::ListItem, K::Table, K::TableRow, K::TableCell, K::TableRowGroup,
             K::TableHeaderGroup, K::TableFooterGroup, K::TableColumn, K::TableColumnGroup, K::TableCaption, K::Flex, K::InlineFlex,
-            K::Grid, K::InlineGrid, K::FlowRoot, K::InlineTable,
+            K::Grid, K::InlineGrid, K::FlowRoot, K::InlineTable, K::Contents,
         ]),
         Float => one_of(part, &[K::None, K::Left, K::Right, K::InlineStart, K::InlineEnd]),
         Clear => one_of(part, &[K::None, K::Left, K::Right, K::Both]),
@@ -1663,6 +1775,8 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         ObjectFit => one_of(part, &[K::Fill, K::Contain, K::Cover, K::None, K::ScaleDown]),
         // A ratio has more than one part: `expand` reads it.
         AspectRatio => Option::None,
+        // `auto`, or `none` for a `rect()` with no area: `clip_declaration` reads it.
+        Clip => one_of(part, &[K::Auto]),
         // The paint of an SVG shape: a color or `none`. A paint server (`url(#a)`) is not built, so it is not good.
         Fill | Stroke => match part {
             Part::Color(c) => Some(Value::Color(c)),
@@ -1681,7 +1795,8 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         BackgroundRepeat | MaskRepeat => one_of(part, &[K::Repeat, K::NoRepeat, K::RepeatX, K::RepeatY]),
         // These are read as text (`grid.rs`), and never come here.
         GridTemplateColumns | GridTemplateRows | GridTemplateAreas | GridAutoColumns | GridAutoRows | GridAutoFlow | GridRowStart | GridRowEnd | GridColumnStart | GridColumnEnd => Option::None,
-        // Read as text (`motion.rs`).
+        // Read as text (`motion.rs`, `content.rs`).
+        Content => Option::None,
         TransitionProperty | TransitionDuration | TransitionDelay | TransitionTimingFunction | AnimationName | AnimationDuration | AnimationDelay | AnimationIterationCount => Option::None,
         RowGap | ColumnGap => match part {
             Part::Keyword(K::Normal) => Some(Value::Keyword(K::Normal)),
@@ -1716,6 +1831,19 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius => positive(part).map(Value::Length),
         Appearance => one_of(part, &[K::None, K::Auto, K::Button, K::Checkbox, K::Radio, K::Textfield, K::Textarea, K::Menulist]),
         Cursor => one_of(part, &[K::Auto, K::Default, K::Pointer]),
+        // `thin` draws as `auto` (a gap). `none`: the box still scrolls, with no bar.
+        ScrollbarWidth => one_of(part, &[K::Auto, K::Thin, K::None]),
+        TextOverflow => one_of(part, &[K::Clip, K::Ellipsis]),
+        // Read by `origin_declaration`, never here.
+        TransformOrigin => Option::None,
+        // The number of lines to show: a whole number over 0, or `none`.
+        LineClamp => match part {
+            Part::Keyword(K::None) => Some(Value::Keyword(K::None)),
+            Part::Number { value, int: true } if value >= 1.0 => Some(Value::Number(value)),
+            _ => Option::None,
+        },
+        // A list of functions is read by `filter_declaration`.
+        BackdropFilter => one_of(part, &[K::None]),
         // A list, read by `family` from the text of the value. It is no one part.
         FontFamily => Option::None,
         UserSelect => one_of(part, &[K::Auto, K::Text, K::None, K::Contain, K::All]),
@@ -2163,6 +2291,7 @@ mod tests {
         assert_eq!(one("clear", "both"), Some(Value::Keyword(K::Both)));
         assert_eq!(one("text-align", "center"), Some(Value::Keyword(K::Center)));
         assert_eq!(one("white-space", "pre-wrap"), Some(Value::Keyword(K::PreWrap)));
+        assert_eq!(one("text-overflow", "ellipsis"), Some(Value::Keyword(K::Ellipsis)));
         assert_eq!(one("visibility", "hidden"), Some(Value::Keyword(K::Hidden)));
         assert_eq!(one("text-transform", "uppercase"), Some(Value::Keyword(K::Uppercase)));
         assert_eq!(one("box-sizing", "border-box"), Some(Value::Keyword(K::BorderBox)));

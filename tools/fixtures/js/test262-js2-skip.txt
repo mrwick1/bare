@@ -1,0 +1,143 @@
+# Vex Test262 runner rules. The runner always skips tests with the `module` flag.
+# NAME skips a feature. include:FILE skips a harness file. text:STRING skips source text.
+# allow:NAME permits a feature. An optional path prefix after a space limits that permission.
+# What the runner does not offer (the same as tools/fixtures/js/test262-skip.txt):
+IsHTMLDDA
+ShadowRealm
+Temporal
+tail-call-optimization
+host-gc-required
+include:tcoHelper.js
+text:$262.createRealm
+text:$262.evalScript
+text:$262.IsHTMLDDA
+import-attributes
+source-phase-imports
+import-defer
+json-modules
+# Core census features: a test runs only when each of its features is named by an `allow:` line (a test with no feature runs).
+# The census (docs/census/2026-11-18.tsv) has these syntax kinds; the first group is plain syntax of ES2015 to ES2022, the second the
+# built-ins of S2.7. Left out until S3 and S4 build them: generators, async functions and iteration, the well-known symbols that nothing reads yet (`match`, `replace`, `unscopables` and the others),
+# Proxy and Reflect, RegExp features, Map and Set, Promise, modules and dynamic import, resource management.
+allow:arrow-function
+allow:class
+allow:class-fields-public
+allow:class-fields-private
+allow:class-fields-private-in
+allow:class-methods-private
+allow:class-static-methods-private
+allow:class-static-fields-public
+allow:class-static-fields-private
+allow:class-static-block
+allow:computed-property-names
+allow:const
+allow:let
+allow:default-parameters
+allow:destructuring-binding
+allow:destructuring-assignment
+allow:rest-parameters
+allow:object-rest
+allow:object-spread
+allow:spread
+allow:template
+allow:exponentiation
+allow:coalesce-expression
+allow:optional-chaining
+allow:optional-catch-binding
+allow:logical-assignment-operators
+allow:numeric-separator-literal
+allow:BigInt
+allow:new.target
+allow:super
+allow:hashbang
+allow:json-superset
+allow:for-of
+allow:generators
+allow:async-functions
+allow:for-in-order
+allow:globalThis
+allow:__proto__
+allow:__getter__
+allow:__setter__
+allow:u180e
+allow:caller
+allow:Object.hasOwn
+allow:Object.fromEntries
+allow:Object.is
+allow:Array.prototype.at
+allow:Array.prototype.flat
+allow:Array.prototype.flatMap
+allow:Array.prototype.includes
+allow:Array.prototype.values
+allow:array-find-from-last
+allow:change-array-by-copy
+allow:stable-array-sort
+allow:error-cause
+# RegExp (design-js2-regexp, step R1): the features that the matcher and the parse-time check serve. The others come with R3.
+allow:regexp-dotall
+allow:regexp-lookbehind
+allow:regexp-unicode-property-escapes
+allow:error-stack-accessor
+allow:Promise
+allow:Promise.allSettled
+allow:Promise.any
+allow:Promise.prototype.finally
+allow:promise-with-resolvers
+allow:promise-try
+allow:AggregateError
+allow:Symbol
+allow:Symbol.prototype.description
+allow:Symbol.toPrimitive
+allow:Symbol.toStringTag
+allow:Symbol.hasInstance
+allow:Symbol.iterator
+allow:Symbol.asyncIterator
+allow:Symbol.species
+# Map, Set, WeakMap and WeakSet (bi_collections.rs) and Reflect (bi_reflect.rs). The set methods, symbols as weak keys and WeakRef are not built.
+allow:Map
+allow:Set
+allow:WeakMap
+allow:WeakSet
+allow:Reflect
+allow:Reflect.construct
+allow:Reflect.set
+allow:Reflect.setPrototypeOf
+allow:Proxy test/built-ins/TypedArrayConstructors/
+# ArrayBuffer, numeric typed arrays and DataView.
+allow:ArrayBuffer
+allow:TypedArray
+allow:DataView
+allow:Float16Array
+allow:immutable-arraybuffer
+allow:Int8Array
+allow:Uint8Array
+allow:resizable-arraybuffer
+allow:align-detached-buffer-semantics-with-web-reality
+allow:arraybuffer-transfer
+allow:stable-typedarray-sort
+allow:TypedArray.prototype.at
+allow:DataView.prototype.getFloat32
+allow:DataView.prototype.getFloat64
+allow:DataView.prototype.getInt8
+allow:DataView.prototype.getInt16
+allow:DataView.prototype.getInt32
+allow:DataView.prototype.getUint16
+allow:DataView.prototype.getUint32
+allow:DataView.prototype.setUint8
+
+# The Test262 host supports cross-realm execution in the pinned buffer groups.
+allow:cross-realm test/built-ins/ArrayBuffer/
+allow:cross-realm test/built-ins/Atomics/
+allow:cross-realm test/built-ins/DataView/
+allow:cross-realm test/built-ins/SharedArrayBuffer/
+allow:cross-realm test/built-ins/TypedArrayConstructors/
+
+allow:SharedArrayBuffer
+allow:Atomics
+allow:Atomics.pause
+allow:Atomics.waitAsync
+allow:Float32Array test/built-ins/Atomics/
+allow:Float64Array test/built-ins/Atomics/
+allow:Uint16Array test/built-ins/Atomics/
+allow:Uint8ClampedArray test/built-ins/Atomics/
+allow:growable-sharedarraybuffer

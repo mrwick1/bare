@@ -1,18 +1,18 @@
-//! `crypto`, `navigator`, `Blob`, `File`, `FormData` and `SubtleCrypto`.
+//! `crypto`, `navigator`, `Blob`, `File`, `FormData`, `SubtleCrypto` and `FileList`.
 //!
-//! Lazy: the six globals are accessors until a script first reads or writes one (the way `Intl` and `BigInt` work in the
-//! engine). A page that uses none of them pays for six functions. The first read makes every object of this file
+//! Lazy: the seven globals are accessors until a script first reads or writes one (the way `Intl` and `BigInt` work in the
+//! engine). A page that uses none of them pays for seven functions. The first read makes every object of this file
 //! once (`made`) and replaces its own accessor with a data property. A write replaces the accessor with the written value.
 //!
 //! `crypto` (Web Crypto): `getRandomValues(array)` and `randomUUID()`. The bytes come from `bare_tls::random::fill`, the
 //! OS source, with no fallback: if it fails, the call throws an `OperationError`. `getRandomValues` takes an integer typed
-//! array (not `Float32Array`, `Float64Array`, `DataView` or `ArrayBuffer`: `TypeMismatchError`), at most 65,536 bytes
+//! array (float arrays, `DataView` and `ArrayBuffer` throw `TypeMismatchError`), at most 65,536 bytes
 //! (`QuotaExceededError`), fills it in place and returns it. `randomUUID` is RFC 9562 version 4, in lower case.
 //! `crypto.subtle` is a `SubtleCrypto` in a secure context (`browser_basics::secure`) and `undefined` otherwise. Its
 //! `digest(algorithm, data)` hashes with SHA-1, SHA-256, SHA-384 or SHA-512 (`bare_tls`), a name or `{name}`, ASCII
 //! case-insensitive. It copies the bytes of an ArrayBuffer, a typed array or a DataView when it is called, and resolves
-//! with a new ArrayBuffer. An unknown name rejects with `NotSupportedError`; bad data rejects with `TypeError`. The other
-//! methods reject with `NotSupportedError` until they are built.
+//! with a new ArrayBuffer. An unknown name rejects with `NotSupportedError`; bad data rejects with `TypeError`. AES-GCM, AES-CBC
+//! and HKDF keys are in `browser_subtle.rs`. `sign`, `verify`, `wrapKey` and `unwrapKey` reject with `NotSupportedError`.
 //!
 //! `navigator`: getters on `Navigator.prototype` with fixed values (`USER_AGENT` is the one place of the string).
 //! `userAgentData` (WICG UA Client Hints) has `brands` (a frozen array), `mobile` and `platform`, `toJSON()` of these three, and
@@ -31,6 +31,7 @@
 //! store of this document and returns the URL. `URL.revokeObjectURL(url)` removes it. A URL that is not in the store (never made,
 //! revoked, or made by another document) cannot be read. The store holds its Blobs alive and at most `MAX_URLS` entries. The readers are
 //! `blob_url_read` callers: `fetch` and `XMLHttpRequest` (`browser_fetch.rs`, `browser_xhr.rs`) and a script element made by a script (`browser_loader.rs`).
+//! `blob_url_bytes` callers: pictures (`browser_img.rs`, `images.rs`).
 //! A bytes copy is made at each read. `MediaSource` is not supported, so `createObjectURL` takes a Blob or a File only.
 //!
 //! `FormData`: `append`, `set`, `get`, `getAll`, `has`, `delete`, `entries`, `keys`, `values`, `forEach` and
@@ -41,13 +42,15 @@
 //!
 //! GC: the made objects are roots. A form traces its Blobs and an iterator traces its form. Side tables are pruned at `collect`.
 
+use crate::eng::{Eng, Fault, Ops, Val};
+use crate::browser_sources::Roots;
 use crate::browser::*;
-use crate::browser_platform::{V, arg};
-use bare_js::eval::{Error, Interp};
-use bare_js::heap::{Elem, PropertyDescriptor};
-use bare_js::value::{ObjId, PropertyKey, Value};
+use crate::browser_scoped::*;
+use bare_js_api::{Args, Attrs, Elem, Error as AErr, HostFn, Intrinsic, Local, Type};
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
+
+type V<E: Eng> = R<E, E::Raw>;
 
 /// The user agent string, and the major version that `userAgentData.brands` reports. The only place of both.
 pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
@@ -57,12 +60,24 @@ const BRANDS: [(&str, &str); 3] = [("Not.A/Brand", "8"), ("Chromium", CHROME), (
 /// The platform of `userAgentData.platform`, and of `sec-ch-ua-platform` (quoted there). The only place of it.
 const PLATFORM: &str = "Linux";
 
+/// The platform of `userAgentData` and of `sec-ch-ua-platform`: `PLATFORM`, or Android for an emulated Android string.
+fn hint_platform(emu: Option<&crate::emulation::Emulation>) -> &'static str {
+    if emu.is_some_and(|e| e.android()) { "Android" } else { PLATFORM }
+}
+
 /// What the browser sends on the wire (`Client::set_identity`): `USER_AGENT`, and the low-entropy client hints of `userAgentData`
-/// (`sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`), made from the same constants as `navigator`.
-pub(crate) fn wire_identity() -> bare_net::http::Identity {
+/// (`sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`), made from the same constants as `navigator`. An emulation changes the
+/// string and the hints (`emulation.rs`): a Safari string has no hints.
+pub(crate) fn wire_identity(emu: Option<&crate::emulation::Emulation>) -> bare_net::http::Identity {
+    let user_agent = emu.and_then(|e| e.user_agent.clone()).map_or(std::borrow::Cow::Borrowed(USER_AGENT), std::borrow::Cow::Owned);
+    let accept_language = emu.and_then(|e| e.accept_language());
+    if emu.is_some_and(|e| !e.hints()) {
+        return bare_net::http::Identity { user_agent, hints: Vec::new(), accept_language };
+    }
     let brands: Vec<String> = BRANDS.iter().map(|(b, v)| format!("\"{b}\";v=\"{v}\"")).collect();
-    let hints = vec![("sec-ch-ua", brands.join(", ")), ("sec-ch-ua-mobile", "?0".to_string()), ("sec-ch-ua-platform", format!("\"{PLATFORM}\""))];
-    bare_net::http::Identity { user_agent: USER_AGENT, hints }
+    let mobile = if emu.is_some_and(|e| e.is_mobile) { "?1" } else { "?0" };
+    let hints = vec![("sec-ch-ua", brands.join(", ")), ("sec-ch-ua-mobile", mobile.to_string()), ("sec-ch-ua-platform", format!("\"{}\"", hint_platform(emu)))];
+    bare_net::http::Identity { user_agent, hints, accept_language }
 }
 
 const MAX_BLOB: usize = 64 << 20;
@@ -72,28 +87,29 @@ const MAX_ENTRIES: usize = 1 << 16;
 const MAX_URLS: usize = 1 << 12;
 const MAX_RANDOM: usize = 65536;
 
-const NAMES: [&str; 6] = ["crypto", "navigator", "Blob", "File", "FormData", "SubtleCrypto"];
+const NAMES: [&str; 8] = ["crypto", "navigator", "Blob", "File", "FormData", "SubtleCrypto", "FileList", "Navigator"];
 
 struct BlobData {
-    bytes: Vec<u8>,
+    /// Shared: a Blob never changes, so a clone (`structuredClone`, `postMessage`, `indexedDB`) shares the bytes.
+    bytes: std::sync::Arc<[u8]>,
     ty: String,
     /// `Some((name, lastModified))` for a File.
     file: Option<(String, f64)>,
 }
 
-pub(crate) enum Ent {
+pub(crate) enum Ent<E: Eng> {
     S(String),
-    B(ObjId),
+    B(E::Obj),
 }
 
 #[derive(Default)]
-struct Form {
-    list: Vec<(String, Ent)>,
+struct Form<E: Eng> {
+    list: Vec<(String, Ent<E>)>,
     bytes: usize,
 }
 
-struct IterObj {
-    form: ObjId,
+struct IterObj<E: Eng> {
+    form: E::Obj,
     idx: usize,
     /// 0 keys, 1 values, 2 entries.
     kind: u8,
@@ -101,73 +117,97 @@ struct IterObj {
 
 /// Every object made on the first use. All are roots.
 #[derive(Clone, Copy)]
-struct Made {
-    /// `crypto`, `navigator`, `Blob`, `File`, `FormData`, `SubtleCrypto` (the order of `NAMES`).
-    glob: [ObjId; 6],
+struct Made<E: Eng> {
+    /// `crypto`, `navigator`, `Blob`, `File`, `FormData`, `SubtleCrypto`, `FileList` (the order of `NAMES`).
+    glob: [E::Obj; 8],
     /// The one `crypto.subtle` object.
-    subtle: ObjId,
-    langs: ObjId,
-    uad: ObjId,
-    brands: ObjId,
-    blob_p: ObjId,
-    file_p: ObjId,
-    form_p: ObjId,
-    iter_p: ObjId,
+    subtle: E::Obj,
+    langs: E::Obj,
+    uad: E::Obj,
+    brands: E::Obj,
+    blob_p: E::Obj,
+    file_p: E::Obj,
+    form_p: E::Obj,
+    iter_p: E::Obj,
+    /// `CryptoKey.prototype` (`browser_subtle.rs`).
+    key_p: E::Obj,
 }
 
 #[derive(Default)]
-struct WState {
-    made: Option<Made>,
-    blobs: IdMap<ObjId, BlobData>,
-    forms: IdMap<ObjId, Form>,
-    iters: IdMap<ObjId, IterObj>,
+struct WState<E: Eng> {
+    made: Option<Made<E>>,
+    blobs: IdMap<<E as Eng>::Obj, BlobData>,
+    forms: IdMap<<E as Eng>::Obj, Form<E>>,
+    iters: IdMap<<E as Eng>::Obj, IterObj<E>>,
     /// The Blob URL store: `blob:` URL to its Blob. The Blobs are roots.
-    urls: std::collections::HashMap<String, ObjId>,
+    urls: std::collections::HashMap<String, <E as Eng>::Obj>,
     /// Bytes of all Blobs and of the names and strings of all forms.
     bytes: usize,
+    /// The frozen `navigator.languages` of an emulated locale. It stays the same object until the locale changes.
+    langs_emu: Option<<E as Eng>::Obj>,
 }
 
 #[derive(Default)]
-pub(crate) struct WebHost {
-    s: RefCell<WState>,
+pub(crate) struct WebHost<E: Eng> {
+    s: RefCell<WState<E>>,
     /// A form or an iterator was made and has not been pruned. `Dom::trace` runs for every object of a collect, so it skips
     /// `trace` below, with no borrow, while this is false.
     pub(crate) active: Cell<bool>,
+    /// The data of each `CryptoKey` (`browser_subtle.rs`). A key is an `Owner::Web` object.
+    pub(crate) keys: RefCell<IdMap<<E as Eng>::Obj, crate::browser_subtle::Key>>,
     /// Tests set this to get a fixed multipart boundary.
     #[cfg(test)]
     pub(crate) boundary: RefCell<Option<String>>,
 }
 
-pub(crate) fn roots(d: &Dom, out: &mut Vec<Value>) {
+pub(crate) fn roots<E: Eng>(d: &Dom<E>, out: &mut Roots<'_, '_, E>) {
     let s = d.web.s.borrow();
-    out.extend(s.urls.values().map(|&o| Value::Object(o)));
+    out.extend(s.urls.values().map(|&o| E::obj_raw(o)));
+    out.extend(s.langs_emu.map(E::obj_raw));
     if let Some(m) = s.made {
-        out.extend(m.glob.into_iter().chain([m.subtle, m.langs, m.uad, m.brands, m.blob_p, m.file_p, m.form_p, m.iter_p]).map(Value::Object));
+        out.extend(m.glob.into_iter().chain([m.subtle, m.langs, m.uad, m.brands, m.blob_p, m.file_p, m.form_p, m.iter_p, m.key_p]).map(E::obj_raw));
     }
 }
 
-pub(crate) fn trace(d: &Dom, owner: ObjId, out: &mut Vec<Value>) {
+pub(crate) fn trace<E: Eng>(d: &Dom<E>, owner: E::Obj, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
+    let out = &mut Roots::<E>(t);
     let s = d.web.s.borrow();
     if let Some(f) = s.forms.get(&owner) {
-        out.extend(f.list.iter().filter_map(|(_, e)| if let Ent::B(o) = e { Some(Value::Object(*o)) } else { None }));
+        out.extend(f.list.iter().filter_map(|(_, e)| if let Ent::B(o) = e { Some(E::obj_raw(*o)) } else { None }));
     } else if let Some(i) = s.iters.get(&owner) {
-        out.push(Value::Object(i.form));
+        out.push(E::obj_raw(i.form));
     }
 }
 
-pub(crate) fn prune(d: &Dom, live: &dyn Fn(ObjId) -> bool) {
+/// The entries of the blob, form and iterator tables (tests).
+#[cfg(test)]
+pub(crate) fn entries<E: Eng>(d: &Dom<E>) -> [usize; 3] {
+    let s = d.web.s.borrow();
+    [s.blobs.len(), s.forms.len(), s.iters.len()]
+}
+
+/// The `Blob`, `FormData` and iterator objects `dead` were collected: drop their entries.
+pub(crate) fn forget<E: Eng>(d: &Dom<E>, dead: &[E::Obj]) {
     let mut s = d.web.s.borrow_mut();
-    s.blobs.retain(|&o, _| live(o));
-    s.forms.retain(|&o, _| live(o));
-    s.iters.retain(|&o, _| live(o));
+    for o in dead {
+        s.blobs.remove(o);
+        s.forms.remove(o);
+        s.iters.remove(o);
+    }
+    if !d.web.keys.borrow().is_empty() {
+        let mut k = d.web.keys.borrow_mut();
+        for o in dead {
+            k.remove(o);
+        }
+    }
     d.web.active.set(!s.forms.is_empty() || !s.iters.is_empty());
     s.bytes = s.blobs.values().map(|b| b.bytes.len()).sum::<usize>() + s.forms.values().map(|f| f.bytes).sum::<usize>();
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// A lower bound of the body bytes of `v`, if `v` is a Blob or a FormData of this file. `fetch` reserves it before `web_body` copies.
-    pub(crate) fn web_body_len(&self, v: Value) -> Option<usize> {
-        let Value::Object(o) = v else { return None };
+    pub(crate) fn web_body_len(&self, v: E::Raw) -> Option<usize> {
+        let Val::Object(o) = E::kind(v) else { return None };
         let s = self.web.s.borrow();
         if let Some(b) = s.blobs.get(&o) {
             return Some(b.bytes.len());
@@ -179,12 +219,12 @@ impl Dom {
     /// "Extract a body" of a Blob or a FormData: its bytes, written once, and the `Content-Type` it implies. A Blob body is its
     /// bytes, typed by its `type`. A FormData body is `multipart/form-data` (HTML "multipart/form-data encoding algorithm")
     /// with a new random boundary. A result over `max` bytes is a limit error.
-    pub(crate) fn web_body(&self, it: &mut Interp<'_>, v: Value, max: usize) -> R<(Vec<u8>, Option<String>)> {
-        let Value::Object(o) = v else { unreachable!() };
+    pub(crate) fn web_body(&self, it: &mut E::Vm, v: E::Raw, max: usize) -> R<E, (Vec<u8>, Option<String>)> {
+        let Val::Object(o) = E::kind(v) else { unreachable!() };
         let s = self.web.s.borrow();
         if let Some(b) = s.blobs.get(&o) {
-            it.charge((b.bytes.len() / 64) as u64)?;
-            return Ok((b.bytes.clone(), Some(b.ty.clone()).filter(|t| !t.is_empty())));
+            it.charge_o((b.bytes.len() / 64) as u64)?;
+            return Ok((b.bytes.to_vec(), Some(b.ty.clone()).filter(|t| !t.is_empty())));
         }
         let f = &s.forms[&o];
         let boundary = self.boundary(it)?;
@@ -223,19 +263,19 @@ impl Dom {
         out.extend_from_slice(b"--");
         out.extend_from_slice(boundary.as_bytes());
         out.extend_from_slice(b"--\r\n");
-        it.charge((out.len() / 64) as u64)?;
+        it.charge_o((out.len() / 64) as u64)?;
         Ok((out, Some(format!("multipart/form-data; boundary={boundary}"))))
     }
 
     /// A new boundary for each request, as Chrome makes it: `----WebKitFormBoundary` and 16 letters or digits from the OS source.
-    fn boundary(&self, it: &mut Interp<'_>) -> R<String> {
+    fn boundary(&self, it: &mut E::Vm) -> R<E, String> {
         #[cfg(test)]
         if let Some(b) = self.web.boundary.borrow().clone() {
             return Ok(b);
         }
         let mut r = [0u8; 16];
         if page_random(&mut r).is_err() {
-            return Err(random_failed(self, it));
+            return Err(random_failed_old(self, it));
         }
         const ALNUM: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
         Ok(r.iter().fold(String::from("----WebKitFormBoundary"), |mut s, b| {
@@ -267,234 +307,266 @@ fn text(out: &mut Vec<u8>, s: &str, norm: bool, esc: bool) {
 // ------------------------------------------------------------------------------------------ install
 
 macro_rules! lazy {
-    ($($f:ident $i:literal),*) => { $(fn $f(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V { lazy(d, it, $i, a) })* };
+    ($($f:ident $i:literal),*) => { $(fn $f<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> { lazy(d, s, $i, a) })* };
 }
-lazy!(lazy0 0, lazy1 1, lazy2 2, lazy3 3, lazy4 4, lazy5 5);
+lazy!(lazy0 0, lazy1 1, lazy2 2, lazy3 3, lazy4 4, lazy5 5, lazy6 6, lazy7 7);
 
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
-    let g = it.global_object();
-    for (i, h) in [lazy0 as H, lazy1, lazy2, lazy3, lazy4, lazy5].into_iter().enumerate() {
-        let f = d.add_fn(it, h, NAMES[i], 0, false)?;
-        let k = d.key(it, NAMES[i])?;
-        let desc = PropertyDescriptor { get: Some(Some(f)), set: Some(Some(f)), enumerable: Some(i < 2), configurable: Some(true), ..Default::default() };
-        it.heap.define_own_property(g, k, &desc).map_err(|e| it.heap_error(e))?;
+pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
+    let g = s.global();
+    for (i, h) in [lazy0 as HS<E>, lazy1, lazy2, lazy3, lazy4, lazy5, lazy6, lazy7].into_iter().enumerate() {
+        let f = d.add_fn_s(s, h, NAMES[i], 0, HostFn::Method)?;
+        s.define_accessor_str(g, NAMES[i], Some(f), Some(f), Attrs { writable: false, enumerable: i < 2, configurable: true })?;
     }
     Ok(())
 }
 
 /// The getter (no argument) and the setter (the new value) of global `NAMES[i]`.
-fn lazy(d: &Dom, it: &mut Interp<'_>, i: usize, a: &[Value]) -> V {
-    let k = d.key(it, NAMES[i])?;
-    let g = it.global_object();
-    if let Some(&v) = a.first() {
-        it.define_data(g, k, v, true, i < 2, true)?;
-        return Ok(Value::Undefined);
+fn lazy<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, i: usize, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let g = s.global();
+    let attrs = Attrs { writable: true, enumerable: i < 2, configurable: true };
+    if let Some(v) = a.get(0) {
+        s.define_str(g, NAMES[i], v, attrs)?;
+        return Ok(s.undefined());
     }
-    let m = made(d, it)?;
-    let v = Value::Object(m.glob[i]);
-    it.define_data(g, k, v, true, i < 2, true)?;
+    let m = made_s(d, s)?;
+    let v = d.obj_local(s, m.glob[i]);
+    s.define_str(g, NAMES[i], v, attrs)?;
     Ok(v)
 }
 
-fn made(d: &Dom, it: &mut Interp<'_>) -> R<Made> {
+fn made_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Made<E>> {
     let m = d.web.s.borrow().made;
     if let Some(m) = m {
         return Ok(m);
     }
-    let m = make(d, it)?;
+    let m = make(d, s)?;
     d.web.s.borrow_mut().made = Some(m);
     Ok(m)
 }
 
+/// `CryptoKey.prototype`, made on the first use (`browser_subtle.rs`).
+pub(crate) fn web_made_key_proto<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, E::Obj> {
+    Ok(made_s(d, s)?.key_p)
+}
+
+fn made<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, Made<E>> {
+    run::<E, _>(it, |s| made_s(d, s))
+}
+
 /// A WebIDL operation: writable, enumerable, configurable.
-fn op(d: &Dom, it: &mut Interp<'_>, on: ObjId, name: &str, len: u32, h: H) -> R<ObjId> {
-    let f = d.add_fn(it, h, name, len, false)?;
-    let k = d.key(it, name)?;
-    it.define_data(on, k, Value::Object(f), true, true, true)?;
+fn op<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, on: Local<'s>, name: &str, len: u32, h: HS<E>) -> Res<'s, Local<'s>> {
+    let f = d.add_fn_s(s, h, name, len, HostFn::Method)?;
+    s.define_str(on, name, f, Attrs::ALL)?;
     Ok(f)
+}
+
+/// An attribute getter: enumerable, configurable.
+fn getter<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, on: Local<'s>, name: &str, h: HS<E>) -> Res<'s, ()> {
+    let f = d.add_fn_s(s, h, &format!("get {name}"), 0, HostFn::Method)?;
+    s.define_accessor_str(on, name, Some(f), None, Attrs { writable: false, enumerable: true, configurable: true })
 }
 
 /// A constructor with its `prototype`, and `constructor` of the prototype.
-fn iface(d: &Dom, it: &mut Interp<'_>, name: &str, len: u32, h: H, proto: ObjId) -> R<ObjId> {
-    let f = d.add_ctor_nt(it, h, name, len)?;
-    let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
-    it.define_data(f, kp, Value::Object(proto), false, false, false)?;
-    it.define_data(proto, kc, Value::Object(f), true, false, true)?;
+fn iface<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, name: &str, len: u32, h: HS<E>, proto: Local<'s>) -> Res<'s, Local<'s>> {
+    let f = d.add_fn_s(s, h, name, len, HostFn::CtorNewTarget)?;
+    s.define_str(f, "prototype", proto, Attrs { writable: false, enumerable: false, configurable: false })?;
+    s.define_str(proto, "constructor", f, Attrs { writable: true, enumerable: false, configurable: true })?;
     Ok(f)
 }
 
-fn make(d: &Dom, it: &mut Interp<'_>) -> R<Made> {
-    let g = it.global_object();
-    let op_ = it.object_prototype();
-    let (ks, kt) = (d.key(it, "Symbol")?, d.key(it, "toStringTag")?);
-    let sym = it.get_value(Value::Object(g), ks)?;
-    let tag = match it.get_value(sym, kt)? {
-        Value::Symbol(s) => Some(PropertyKey::Symbol(s)),
-        _ => None,
-    };
-    let tagged = |it: &mut Interp<'_>, o: ObjId, name: &str| -> R<()> {
-        if let Some(k) = tag {
-            let v = d.js_str(it, name)?;
-            it.define_data(o, k, v, false, false, true)?;
-        }
-        Ok(())
-    };
-    let proto = |it: &mut Interp<'_>, parent: ObjId, name: &str| -> R<ObjId> {
-        let o = d.obj(it, parent)?;
-        tagged(it, o, name)?;
+fn lid<'s, E: Eng>(s: &mut Sc<'s, E>, l: Local<'s>) -> E::Obj {
+    obj_id::<E>(s, l).expect("an object that this file made")
+}
+
+fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Made<E>> {
+    let obj_proto = s.engine().object_prototype();
+    let op_ = d.obj_local(s, obj_proto);
+    let tag = s.intrinsic(Intrinsic::SymbolToStringTag);
+    let proto = |d: &Dom<E>, s: &mut Sc<'s, E>, parent: Local<'s>, name: &str| -> Res<'s, Local<'s>> {
+        let po = lid::<E>(s, parent);
+        let o = d.obj_s(s, po)?;
+        let o = d.obj_local(s, o);
+        let n = s.string(name)?;
+        s.define(o, tag, n, Attrs { writable: false, enumerable: false, configurable: true })?;
         Ok(o)
+    };
+    let plain = |d: &Dom<E>, s: &mut Sc<'s, E>, parent: Local<'s>| -> Res<'s, Local<'s>> {
+        let po = lid::<E>(s, parent);
+        let o = d.obj_s(s, po)?;
+        Ok(d.obj_local(s, o))
     };
 
     // crypto
-    let cp = proto(it, op_, "Crypto")?;
-    op(d, it, cp, "getRandomValues", 1, get_random_values)?;
-    op(d, it, cp, "randomUUID", 0, random_uuid)?;
-    d.def_get(it, cp, "subtle", subtle_attr, None)?;
-    let crypto = d.obj(it, cp)?;
+    let cp = proto(d, s, op_, "Crypto")?;
+    op(d, s, cp, "getRandomValues", 1, get_random_values)?;
+    op(d, s, cp, "randomUUID", 0, random_uuid)?;
+    getter(d, s, cp, "subtle", subtle_attr)?;
+    let crypto = plain(d, s, cp)?;
 
-    // SubtleCrypto: `digest` hashes; the other methods reject until they are built.
-    let sp = proto(it, op_, "SubtleCrypto")?;
-    op(d, it, sp, "digest", 2, subtle_digest)?;
-    for (name, len) in [("encrypt", 3), ("decrypt", 3), ("sign", 3), ("verify", 4), ("generateKey", 3), ("importKey", 5), ("exportKey", 2), ("deriveKey", 5), ("deriveBits", 2), ("wrapKey", 4), ("unwrapKey", 7)] {
-        op(d, it, sp, name, len, subtle_unsupported)?;
+    // SubtleCrypto: `digest` hashes here; AES, HMAC and HKDF are in `browser_subtle.rs`; the other methods reject until they are built.
+    let sp = proto(d, s, op_, "SubtleCrypto")?;
+    op(d, s, sp, "digest", 2, subtle_digest)?;
+    {
+        use crate::browser_subtle as k;
+        let ops: [(&str, u32, HS<E>); 9] = [("encrypt", 3, k::encrypt), ("decrypt", 3, k::decrypt), ("sign", 3, k::sign), ("verify", 4, k::verify), ("generateKey", 3, k::generate_key), ("importKey", 5, k::import_key), ("exportKey", 2, k::export_key), ("deriveKey", 5, k::derive_key), ("deriveBits", 2, k::derive_bits)];
+        for (name, len, h) in ops {
+            op(d, s, sp, name, len, h)?;
+        }
     }
-    let subtle = d.obj(it, sp)?;
-    let subtle_ctor = iface(d, it, "SubtleCrypto", 0, subtle_illegal, sp)?;
+    for (name, len) in [("wrapKey", 4), ("unwrapKey", 7)] {
+        op(d, s, sp, name, len, subtle_unsupported)?;
+    }
+    let kp = proto(d, s, op_, "CryptoKey")?;
+    for (name, h) in [("type", crate::browser_subtle::key_type as HS<E>), ("extractable", crate::browser_subtle::key_extractable), ("algorithm", crate::browser_subtle::key_algorithm), ("usages", crate::browser_subtle::key_usages)] {
+        getter(d, s, kp, name, h)?;
+    }
+    let subtle = plain(d, s, sp)?;
+    let subtle_ctor = iface(d, s, "SubtleCrypto", 0, subtle_illegal, sp)?;
 
     // navigator
-    let np = proto(it, op_, "Navigator")?;
-    let getters: [(&str, H); 8] = [
-        ("userAgent", |d, it, t, _| nav(d, it, t).and_then(|_| d.js_str(it, USER_AGENT))),
-        ("userAgentData", |d, it, t, _| nav(d, it, t).map(|m| Value::Object(m.uad))),
-        ("language", |d, it, t, _| nav(d, it, t).and_then(|_| d.js_str(it, "en-US"))),
-        ("languages", |d, it, t, _| nav(d, it, t).map(|m| Value::Object(m.langs))),
-        ("platform", |d, it, t, _| nav(d, it, t).and_then(|_| d.js_str(it, "Linux x86_64"))),
-        ("onLine", |d, it, t, _| nav(d, it, t).map(|_| Value::Bool(true))),
-        ("cookieEnabled", |d, it, t, _| nav(d, it, t).map(|_| Value::Bool(true))),
-        ("hardwareConcurrency", |d, it, t, _| nav(d, it, t).map(|_| Value::Number(std::thread::available_parallelism().map_or(1, |n| n.get()) as f64))),
+    let np = proto(d, s, op_, "Navigator")?;
+    let getters: [(&str, HS<E>); 11] = [
+        ("userAgent", nav_user_agent),
+        ("userAgentData", nav_uad),
+        ("language", nav_language),
+        ("languages", nav_languages),
+        ("platform", nav_platform),
+        ("onLine", nav_on_line),
+        ("cookieEnabled", nav_cookie_enabled),
+        ("hardwareConcurrency", nav_cores),
+        ("serviceWorker", nav_sw),
+        ("permissions", nav_permissions),
+        ("geolocation", nav_geolocation),
     ];
     for (name, h) in getters {
-        d.def_get(it, np, name, h, None)?;
+        getter(d, s, np, name, h)?;
     }
-    crate::browser_basics::navigator(d, it, np)?;
-    let navigator = d.obj(it, np)?;
-    let en = [d.js_str(it, "en-US")?, d.js_str(it, "en")?];
-    let langs = it.array_from(&en)?;
-    let Value::Object(langs) = langs else { unreachable!() };
-    freeze(it, langs)?;
+    let np_id = lid::<E>(s, np);
+    old::<E, _>(s, |it| crate::browser_basics::navigator(d, it, np_id))?;
+    let navigator = plain(d, s, np)?;
+    let nav_ctor = iface(d, s, "Navigator", 0, subtle_illegal, np)?;
+    let en = [d.js_str_s(s, "en-US")?, d.js_str_s(s, "en")?];
+    let langs = s.new_array(&en)?;
+    s.set_integrity(langs, true)?;
 
     // navigator.userAgentData
-    let up = proto(it, op_, "NavigatorUAData")?;
-    d.def_get(it, up, "brands", |d, it, t, _| uad(d, it, t).map(|m| Value::Object(m.brands)), None)?;
-    d.def_get(it, up, "mobile", |d, it, t, _| uad(d, it, t).map(|_| Value::Bool(false)), None)?;
-    d.def_get(it, up, "platform", |d, it, t, _| uad(d, it, t).and_then(|_| d.js_str(it, PLATFORM)), None)?;
-    op(d, it, up, "getHighEntropyValues", 1, high_entropy)?;
-    op(d, it, up, "toJSON", 0, |d, it, t, _| uad(d, it, t).and_then(|m| low_entropy(d, it, m)).map(Value::Object))?;
-    let uad = d.obj(it, up)?;
+    let up = proto(d, s, op_, "NavigatorUAData")?;
+    getter(d, s, up, "brands", uad_brands)?;
+    getter(d, s, up, "mobile", uad_mobile)?;
+    getter(d, s, up, "platform", uad_platform)?;
+    op(d, s, up, "getHighEntropyValues", 1, high_entropy)?;
+    op(d, s, up, "toJSON", 0, uad_to_json)?;
+    let uad = plain(d, s, up)?;
     let mut brands = Vec::new();
     for (b, v) in BRANDS {
-        let o = d.obj(it, op_)?;
-        for (k, s) in [("brand", b), ("version", v)] {
-            let (k, s) = (d.key(it, k)?, d.js_str(it, s)?);
-            it.define_data(o, k, s, true, true, true)?;
+        let o = plain(d, s, op_)?;
+        for (k, x) in [("brand", b), ("version", v)] {
+            let x = d.js_str_s(s, x)?;
+            s.define_str(o, k, x, Attrs::ALL)?;
         }
-        brands.push(Value::Object(o));
+        brands.push(o);
     }
-    let Value::Object(brands) = it.array_from(&brands)? else { unreachable!() };
-    freeze(it, brands)?;
+    let brands = s.new_array(&brands)?;
+    s.set_integrity(brands, true)?;
 
     // Blob, File
-    let bp = proto(it, op_, "Blob")?;
-    let blob = iface(d, it, "Blob", 0, blob_ctor, bp)?;
-    d.def_get(it, bp, "size", |d, it, t, _| blob_of(d, it, t).map(|o| Value::Number(d.web.s.borrow().blobs[&o].bytes.len() as f64)), None)?;
-    d.def_get(it, bp, "type", |d, it, t, _| blob_of(d, it, t).and_then(|o| { let ty = d.web.s.borrow().blobs[&o].ty.clone(); d.js_str(it, &ty) }), None)?;
-    op(d, it, bp, "slice", 2, blob_slice)?;
-    op(d, it, bp, "text", 0, blob_text)?;
-    op(d, it, bp, "arrayBuffer", 0, blob_array_buffer)?;
-    op(d, it, bp, "stream", 0, blob_stream)?;
-    let fp = proto(it, bp, "File")?;
-    let file = iface(d, it, "File", 2, file_ctor, fp)?;
-    it.heap.set_prototype_of(file, Some(blob)).map_err(|e| it.heap_error(e))?;
-    d.def_get(it, fp, "name", |d, it, t, _| file_of(d, it, t).and_then(|(n, _)| d.js_str(it, &n)), None)?;
-    d.def_get(it, fp, "lastModified", |d, it, t, _| file_of(d, it, t).map(|(_, m)| Value::Number(m)), None)?;
+    let bp = proto(d, s, op_, "Blob")?;
+    let blob = iface(d, s, "Blob", 0, blob_ctor, bp)?;
+    getter(d, s, bp, "size", blob_size)?;
+    getter(d, s, bp, "type", blob_type_get)?;
+    op(d, s, bp, "slice", 2, blob_slice)?;
+    op(d, s, bp, "text", 0, blob_text)?;
+    op(d, s, bp, "arrayBuffer", 0, blob_array_buffer)?;
+    op(d, s, bp, "stream", 0, blob_stream)?;
+    let fp = proto(d, s, bp, "File")?;
+    let file = iface(d, s, "File", 2, file_ctor, fp)?;
+    s.set_prototype_of(file, Some(blob))?;
+    getter(d, s, fp, "name", file_name_get)?;
+    getter(d, s, fp, "lastModified", file_modified)?;
+    // FileList: the interface only, so that `x instanceof FileList` works. `input.files` is an array, so no FileList is made.
+    let flp = proto(d, s, op_, "FileList")?;
+    let file_list = iface(d, s, "FileList", 0, subtle_illegal, flp)?;
 
     // FormData and its iterator
-    let fo = proto(it, op_, "FormData")?;
-    let form = iface(d, it, "FormData", 0, form_ctor, fo)?;
-    for (name, len, h) in [("append", 2, f_append as H), ("delete", 1, f_delete), ("get", 1, f_get), ("getAll", 1, f_get_all), ("has", 1, f_has), ("set", 2, f_set), ("forEach", 1, f_for_each), ("keys", 0, |d, it, t, _| make_iter(d, it, t, 0)), ("values", 0, |d, it, t, _| make_iter(d, it, t, 1))] {
-        op(d, it, fo, name, len, h)?;
+    let fo = proto(d, s, op_, "FormData")?;
+    let form = iface(d, s, "FormData", 0, form_ctor, fo)?;
+    for (name, len, h) in [("append", 2, f_append as HS<E>), ("delete", 1, f_delete), ("get", 1, f_get), ("getAll", 1, f_get_all), ("has", 1, f_has), ("set", 2, f_set), ("forEach", 1, f_for_each), ("keys", 0, f_keys), ("values", 0, f_values)] {
+        op(d, s, fo, name, len, h)?;
     }
-    let entries = op(d, it, fo, "entries", 0, |d, it, t, _| make_iter(d, it, t, 2))?;
-    it.define_data(fo, it.symbol_iterator(), Value::Object(entries), true, false, true)?;
-    let ip = d.obj(it, it.iterator_prototype())?;
-    op(d, it, ip, "next", 0, iter_next)?;
+    let entries = op(d, s, fo, "entries", 0, f_entries)?;
+    let sym = s.intrinsic(Intrinsic::SymbolIterator);
+    s.define(fo, sym, entries, Attrs { writable: true, enumerable: false, configurable: true })?;
+    let ipr = s.engine().iterator_prototype();
+    let ip = d.obj_local(s, ipr);
+    let ip = plain(d, s, ip)?;
+    op(d, s, ip, "next", 0, iter_next)?;
 
-    Ok(Made { glob: [crypto, navigator, blob, file, form, subtle_ctor], subtle, langs, uad, brands, blob_p: bp, file_p: fp, form_p: fo, iter_p: ip })
+    let [crypto, navigator, blob, file, form, subtle_ctor, file_list, nav_ctor, subtle, langs, uad, brands, bp, fp, fo, ip, kp] = [crypto, navigator, blob, file, form, subtle_ctor, file_list, nav_ctor, subtle, langs, uad, brands, bp, fp, fo, ip, kp].map(|l| lid::<E>(s, l));
+    Ok(Made { glob: [crypto, navigator, blob, file, form, subtle_ctor, file_list, nav_ctor], subtle, langs, uad, brands, blob_p: bp, file_p: fp, form_p: fo, iter_p: ip, key_p: kp })
 }
 
-fn freeze(it: &mut Interp<'_>, o: ObjId) -> R<()> {
-    it.heap.set_integrity(o, true).map(drop).map_err(|e| it.heap_error(e))
-}
-
-fn need(it: &mut Interp<'_>, a: &[Value], n: usize, what: &str) -> R<()> {
+pub(crate) fn need<'s, E: Eng>(s: &mut Sc<'s, E>, a: Args<'s>, n: usize, what: &str) -> Res<'s, ()> {
     if a.len() < n {
-        return Err(it.type_error(&format!("Failed to execute '{what}': {n} argument{} required, but only {} present.", if n == 1 { "" } else { "s" }, a.len())));
+        return Err(s.type_error(&format!("Failed to execute '{what}': {n} argument{} required, but only {} present.", if n == 1 { "" } else { "s" }, a.len())));
     }
     Ok(())
 }
 
 /// `ToString(v)` as a USVString: a lone surrogate becomes U+FFFD.
-fn usv(d: &Dom, it: &mut Interp<'_>, v: Value) -> R<String> {
-    let s = it.to_js_string(v)?;
-    let len = it.heap.str_len(s).map_err(Error::Heap)?;
-    if len > d.lim.max_string_bytes {
-        return Err(d.lim("dom-string"));
-    }
-    it.charge((len / 32) as u64)?;
-    it.heap.to_string_lossy(s).map_err(|e| it.heap_error(e))
+pub(crate) fn usv<'s, E: Eng>(_d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, String> {
+    let l = s.to_string(v)?;
+    let (len, text) = {
+        let t = s.as_str(l).expect("a string");
+        (t.len(), t.to_string_lossy())
+    };
+    s.charge((len / 32) as u64)?;
+    Ok(text)
 }
 
-fn illegal(it: &mut Interp<'_>) -> Error {
-    it.type_error("Illegal invocation")
+fn illegal<'s, E: Eng>(s: &mut Sc<'s, E>) -> AErr<'s> {
+    s.type_error("Illegal invocation")
 }
 
 // ------------------------------------------------------------------------------------------ crypto
 
-fn crypto_this(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<()> {
-    match (this, d.web.s.borrow().made) {
-        (Value::Object(o), Some(m)) if o == m.glob[0] => Ok(()),
-        _ => Err(illegal(it)),
+fn crypto_this<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, ()> {
+    match (obj_id::<E>(s, this), d.web.s.borrow().made) {
+        (Some(o), Some(m)) if o == m.glob[0] => Ok(()),
+        _ => Err(illegal::<E>(s)),
     }
 }
 
-fn random_failed(d: &Dom, it: &mut Interp<'_>) -> Error {
+fn random_failed<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> AErr<'s> {
+    d.dom_err_s(s, "OperationError", "The operating system random source failed.")
+}
+
+/// The old form of `random_failed`, for `boundary`.
+fn random_failed_old<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> Fault<E> {
     d.dom_err(it, "OperationError", "The operating system random source failed.")
 }
 
-fn get_random_values(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    crypto_this(d, it, this)?;
-    need(it, a, 1, "getRandomValues' on 'Crypto")?;
-    let integer = matches!(a[0], Value::Object(o) if it.heap.view_type(o).is_some_and(|t| t != Elem::Data && !t.is_float()));
+fn get_random_values<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    crypto_this(d, s, this)?;
+    need::<E>(s, a, 1, "getRandomValues' on 'Crypto")?;
+    let x = arg_s::<E>(s, a, 0);
+    let integer = s.view(x).is_some_and(|v| v.elem != Elem::Data && !matches!(v.elem, Elem::F16 | Elem::F32 | Elem::F64));
     if !integer {
-        return Err(d.dom_err(it, "TypeMismatchError", "The data argument must be an integer-type TypedArray."));
+        return Err(d.dom_err_s(s, "TypeMismatchError", "The data argument must be an integer-type TypedArray."));
     }
-    let Value::Object(o) = a[0] else { unreachable!() };
-    let len = it.heap.bytes(o).map_or(0, <[u8]>::len);
+    let len = s.bytes(x).map_or(0, <[u8]>::len);
     if len > MAX_RANDOM {
-        return Err(d.dom_err(it, "QuotaExceededError", &format!("The ArrayBufferView's byte length ({len}) exceeds the number of bytes of entropy available via this API ({MAX_RANDOM}).")));
+        return Err(d.dom_err_s(s, "QuotaExceededError", &format!("The ArrayBufferView's byte length ({len}) exceeds the number of bytes of entropy available via this API ({MAX_RANDOM}).")));
     }
-    it.charge((len / 64) as u64)?;
-    if let Some(b) = it.heap.bytes_mut(o)
-        && page_random(b).is_err()
-    {
-        return Err(random_failed(d, it));
+    s.charge((len / 64) as u64)?;
+    if s.bytes_mut(x).is_some_and(|b| page_random(b).is_err()) {
+        return Err(random_failed(d, s));
     }
-    Ok(a[0])
+    Ok(x)
 }
 
 /// Random bytes for page code (`crypto`, multipart boundaries): from the OS. With `BARE_SEED=<number>` in the environment they are one fixed
 /// stream instead, so that a benchmark that replays recorded replies makes the same URLs and bodies in every run. The TLS code does not use it.
-fn page_random(buf: &mut [u8]) -> Result<(), bare_tls::random::RandomError> {
+pub(crate) fn page_random(buf: &mut [u8]) -> Result<(), bare_tls::random::RandomError> {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static SEED: std::sync::OnceLock<Option<AtomicU64>> = std::sync::OnceLock::new();
     let Some(state) = SEED.get_or_init(|| std::env::var("BARE_SEED").ok().and_then(|v| v.parse().ok()).map(AtomicU64::new)) else { return bare_tls::random::fill(buf) };
@@ -509,7 +581,7 @@ fn page_random(buf: &mut [u8]) -> Result<(), bare_tls::random::RandomError> {
 }
 
 /// A random UUID, RFC 9562 version 4, in lower case. `None` if the OS source fails.
-fn uuid_v4() -> Option<String> {
+pub(crate) fn uuid_v4() -> Option<String> {
     let mut b = [0u8; 16];
     page_random(&mut b).ok()?;
     b[6] = b[6] & 0x0f | 0x40;
@@ -524,32 +596,43 @@ fn uuid_v4() -> Option<String> {
     Some(s)
 }
 
-fn random_uuid(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    crypto_this(d, it, this)?;
-    let Some(s) = uuid_v4() else { return Err(random_failed(d, it)) };
-    d.js_str(it, &s)
+fn random_uuid<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    crypto_this(d, s, this)?;
+    let Some(id) = uuid_v4() else { return Err(random_failed(d, s)) };
+    d.js_str_s(s, &id)
 }
 
 /// `crypto.subtle`: a `SubtleCrypto` in a secure context, `undefined` otherwise.
-fn subtle_attr(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    crypto_this(d, it, this)?;
+fn subtle_attr<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    crypto_this(d, s, this)?;
     if !crate::browser_basics::secure(d) {
-        return Ok(Value::Undefined);
+        return Ok(s.undefined());
     }
-    Ok(Value::Object(d.web.s.borrow().made.expect("made").subtle))
+    let o = d.web.s.borrow().made.expect("made").subtle;
+    Ok(d.obj_local(s, o))
+}
+
+/// Settle `p` with the outcome of `r`: a value fulfills, a thrown value rejects, any other error is the result.
+pub(crate) fn settle<'s, E: Eng>(s: &mut Sc<'s, E>, p: Local<'s>, r: Res<'s, Local<'s>>) -> Res<'s, Local<'s>> {
+    match r {
+        Ok(v) => s.resolve_promise(p, v)?,
+        Err(AErr::Throw(v)) => s.reject_promise(p, v)?,
+        Err(e) => return Err(e),
+    }
+    Ok(p)
 }
 
 // ------------------------------------------------------------------------------------------ SubtleCrypto
 
-fn subtle_this(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<()> {
-    match (this, d.web.s.borrow().made) {
-        (Value::Object(o), Some(m)) if o == m.subtle => Ok(()),
-        _ => Err(illegal(it)),
+pub(crate) fn subtle_this<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, ()> {
+    match (obj_id::<E>(s, this), d.web.s.borrow().made) {
+        (Some(o), Some(m)) if o == m.subtle => Ok(()),
+        _ => Err(illegal::<E>(s)),
     }
 }
 
-fn subtle_illegal(_: &Dom, it: &mut Interp<'_>, _: Value, _: &[Value]) -> V {
-    Err(it.type_error("Illegal constructor"))
+fn subtle_illegal<'s, E: Eng>(_: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    Err(s.type_error("Illegal constructor"))
 }
 
 /// The digest of `data` for an algorithm name. The name is ASCII case-insensitive. `None` for a name we do not hash.
@@ -564,132 +647,235 @@ fn digest_bytes(name: &str, data: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `digest(algorithm, data)`: converts both arguments first (a TypeError rejects), then looks up the name (`NotSupportedError`).
-fn subtle_digest(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let p = it.host_new_promise()?;
-    let r = (|| -> V {
-        subtle_this(d, it, this)?;
-        need(it, a, 2, "SubtleCrypto.digest")?;
-        let name = match a[0] {
-            Value::Object(_) => {
-                let k = d.key(it, "name")?;
-                match it.get_value(a[0], k)? {
-                    Value::Undefined => return Err(it.type_error("Failed to execute 'digest' on 'SubtleCrypto': Algorithm: Missing 'name'.")),
-                    n => usv(d, it, n)?,
-                }
+fn subtle_digest<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let p = s.new_promise()?;
+    let r = (|| -> Res<'s, Local<'s>> {
+        subtle_this(d, s, this)?;
+        need::<E>(s, a, 2, "SubtleCrypto.digest")?;
+        let alg = arg_s::<E>(s, a, 0);
+        let name = if is_object::<E>(s, alg) {
+            let n = s.get_str(alg, "name")?;
+            if s.type_of(n) == bare_js_api::Type::Undefined {
+                return Err(s.type_error("Failed to execute 'digest' on 'SubtleCrypto': Algorithm: Missing 'name'."));
             }
-            v => usv(d, it, v)?,
+            usv(d, s, n)?
+        } else {
+            usv(d, s, alg)?
         };
-        let copied = match a[1] {
-            Value::Object(o) => it.heap.bytes(o).map(<[u8]>::to_vec),
-            _ => None,
-        };
-        let Some(data) = copied else { return Err(it.type_error("Failed to execute 'digest' on 'SubtleCrypto': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.")) };
-        it.charge((data.len() / 64) as u64)?;
+        let data = arg_s::<E>(s, a, 1);
+        let Some(data) = s.bytes(data).map(<[u8]>::to_vec) else { return Err(s.type_error("Failed to execute 'digest' on 'SubtleCrypto': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.")) };
+        s.charge((data.len() / 64) as u64)?;
         match digest_bytes(&name, &data) {
-            Some(h) => it.new_array_buffer(h),
-            None => Err(d.dom_err(it, "NotSupportedError", "Unrecognized algorithm name.")),
+            Some(h) => s.new_array_buffer(h),
+            None => Err(d.dom_err_s(s, "NotSupportedError", "Unrecognized algorithm name.")),
         }
     })();
-    crate::browser_fetch::settle(it, p, r)
+    settle::<E>(s, p, r)
 }
 
 /// The methods that are not built yet. Each returns a Promise rejected with `NotSupportedError`.
-fn subtle_unsupported(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let p = it.host_new_promise()?;
-    let r = (|| -> V {
-        subtle_this(d, it, this)?;
-        Err(d.dom_err(it, "NotSupportedError", "This SubtleCrypto method is not supported yet."))
+fn subtle_unsupported<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let p = s.new_promise()?;
+    let r = (|| -> Res<'s, Local<'s>> {
+        subtle_this(d, s, this)?;
+        Err(d.dom_err_s(s, "NotSupportedError", "This SubtleCrypto method is not supported yet."))
     })();
-    crate::browser_fetch::settle(it, p, r)
+    settle::<E>(s, p, r)
 }
 
 // ------------------------------------------------------------------------------------------ navigator
 
-fn nav(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<Made> {
-    match (this, d.web.s.borrow().made) {
-        (Value::Object(o), Some(m)) if o == m.glob[1] => Ok(m),
-        _ => Err(illegal(it)),
+fn nav<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, Made<E>> {
+    match (obj_id::<E>(s, this), d.web.s.borrow().made) {
+        (Some(o), Some(m)) if o == m.glob[1] => Ok(m),
+        _ => Err(illegal::<E>(s)),
     }
 }
 
-pub(crate) fn nav_this(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<()> {
-    nav(d, it, this).map(|_| ())
+/// The emulation changed (`Browser::set_emulation`): make the data properties of `Navigator.prototype` again, if it exists.
+pub(crate) fn refresh_navigator<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
+    d.web.s.borrow_mut().langs_emu = None;
+    let Some(m) = d.web.s.borrow().made else { return Ok(()) };
+    match it.h_get_proto(m.glob[1])? {
+        Some(np) => crate::browser_basics::nav_emulated(d, it, np),
+        None => Ok(()),
+    }
 }
 
-fn uad(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<Made> {
-    match (this, d.web.s.borrow().made) {
-        (Value::Object(o), Some(m)) if o == m.uad => Ok(m),
-        _ => Err(illegal(it)),
+pub(crate) fn nav_this<E: Eng>(d: &Dom<E>, it: &mut E::Vm, this: E::Raw) -> R<E, ()> {
+    match (E::kind(this), d.web.s.borrow().made) {
+        (Val::Object(o), Some(m)) if o == m.glob[1] => Ok(()),
+        _ => Err(it.type_error_o("Illegal invocation")),
     }
+}
+
+fn uad<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, Made<E>> {
+    match (obj_id::<E>(s, this), d.web.s.borrow().made) {
+        (Some(o), Some(m)) if o == m.uad => Ok(m),
+        _ => Err(illegal::<E>(s)),
+    }
+}
+
+fn nav_user_agent<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    nav(d, s, this)?;
+    let emu = d.emu.borrow().clone();
+    d.js_str_s(s, emu.as_ref().and_then(|e| e.user_agent.as_deref()).unwrap_or(USER_AGENT))
+}
+
+fn nav_uad<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let m = nav(d, s, this)?;
+    // An emulated Safari has no client hints: `navigator.userAgentData` is `undefined`.
+    if d.emu.borrow().as_ref().is_some_and(|e| !e.hints()) {
+        return Ok(s.undefined());
+    }
+    Ok(d.obj_local(s, m.uad))
+}
+
+fn nav_language<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    nav(d, s, this)?;
+    let emu = d.emu.borrow().clone();
+    d.js_str_s(s, emu.as_ref().and_then(|e| e.locale.as_deref()).unwrap_or("en-US"))
+}
+
+fn nav_languages<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let m = nav(d, s, this)?;
+    let Some(tags) = d.emu.borrow().as_ref().and_then(|e| e.languages().map(|l| l.into_iter().map(String::from).collect::<Vec<_>>())) else {
+        return Ok(d.obj_local(s, m.langs));
+    };
+    if let Some(o) = d.web.s.borrow().langs_emu {
+        return Ok(d.obj_local(s, o));
+    }
+    let items = tags.iter().map(|t| d.js_str_s(s, t)).collect::<Result<Vec<_>, _>>()?;
+    let langs = s.new_array(&items)?;
+    s.set_integrity(langs, true)?;
+    d.web.s.borrow_mut().langs_emu = Some(lid::<E>(s, langs));
+    Ok(langs)
+}
+
+fn nav_platform<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    nav(d, s, this)?;
+    let emu = d.emu.borrow().clone();
+    d.js_str_s(s, emu.as_ref().and_then(|e| e.platform.as_deref()).unwrap_or("Linux x86_64"))
+}
+
+fn nav_on_line<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    nav(d, s, this)?;
+    Ok(s.boolean(true))
+}
+
+fn nav_cookie_enabled<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    nav(d, s, this)?;
+    Ok(s.boolean(true))
+}
+
+fn nav_sw<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    nav(d, s, this)?;
+    crate::browser_sw::container(d, s)
+}
+
+fn nav_geolocation<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    nav(d, s, this)?;
+    crate::browser_geolocation::getter(d, s)
+}
+
+fn nav_permissions<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    nav(d, s, this)?;
+    crate::browser_notification::permissions(d, s)
+}
+
+fn nav_cores<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    nav(d, s, this)?;
+    Ok(s.number(std::thread::available_parallelism().map_or(1, |n| n.get()) as f64))
+}
+
+fn uad_brands<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let m = uad(d, s, this)?;
+    Ok(d.obj_local(s, m.brands))
+}
+
+fn uad_mobile<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    uad(d, s, this)?;
+    Ok(s.boolean(d.emu.borrow().as_ref().is_some_and(|e| e.is_mobile)))
+}
+
+fn uad_platform<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    uad(d, s, this)?;
+    let emu = d.emu.borrow().clone();
+    d.js_str_s(s, hint_platform(emu.as_deref()))
+}
+
+fn uad_to_json<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let m = uad(d, s, this)?;
+    low_entropy(d, s, m)
 }
 
 /// A new object with `brands`, `mobile` and `platform`: the low entropy hints.
-fn low_entropy(d: &Dom, it: &mut Interp<'_>, m: Made) -> R<ObjId> {
-    let o = d.obj(it, it.object_prototype())?;
-    let p = d.js_str(it, PLATFORM)?;
-    for (k, v) in [("brands", Value::Object(m.brands)), ("mobile", Value::Bool(false)), ("platform", p)] {
-        put(d, it, o, k, v)?;
+fn low_entropy<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, m: Made<E>) -> Res<'s, Local<'s>> {
+    let op = s.engine().object_prototype();
+    let o = d.obj_s(s, op)?;
+    let o = d.obj_local(s, o);
+    let emu = d.emu.borrow().clone();
+    let (b, f, p) = (d.obj_local(s, m.brands), s.boolean(emu.as_ref().is_some_and(|e| e.is_mobile)), d.js_str_s(s, hint_platform(emu.as_deref()))?);
+    for (k, v) in [("brands", b), ("mobile", f), ("platform", p)] {
+        s.define_str(o, k, v, Attrs::ALL)?;
     }
     Ok(o)
 }
 
-fn put(d: &Dom, it: &mut Interp<'_>, o: ObjId, k: &str, v: Value) -> R<()> {
-    let k = d.key(it, k)?;
-    it.define_data(o, k, v, true, true, true)
-}
-
 /// `getHighEntropyValues(hints)`: `hints` is any iterable of strings.
-fn high_entropy(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let p = it.host_new_promise()?;
-    let r = (|| -> V {
-        let m = uad(d, it, this)?;
-        need(it, a, 1, "NavigatorUAData.getHighEntropyValues")?;
+fn high_entropy<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let p = s.new_promise()?;
+    let r = (|| -> Res<'s, Local<'s>> {
+        let m = uad(d, s, this)?;
+        need::<E>(s, a, 1, "NavigatorUAData.getHighEntropyValues")?;
         let bad = "Failed to execute 'getHighEntropyValues' on 'NavigatorUAData': The provided value cannot be converted to a sequence.";
-        let hints = a[0];
-        let Some(mut iter) = (if matches!(hints, Value::Object(_)) { it.host_iter_open(hints)? } else { None }) else { return Err(it.type_error(bad)) };
-        let out = low_entropy(d, it, m)?;
+        let hints = arg_s::<E>(s, a, 0);
+        let Some(mut iter) = (if is_object::<E>(s, hints) { s.iter_open(hints)? } else { None }) else { return Err(s.type_error(bad)) };
+        let out = low_entropy(d, s, m)?;
         loop {
-            let step = match it.host_iter_next(&mut iter) {
-                Ok(Some(x)) => it.charge(1).and_then(|_| usv(d, it, x)).and_then(|h| hint(d, it, out, &h)).map(|_| true),
+            let step = match s.iter_next(&mut iter) {
+                Ok(Some(x)) => s.charge(1).and_then(|_| usv(d, s, x)).and_then(|h| hint(d, s, out, &h)).map(|_| true),
                 Ok(None) => Ok(false),
                 Err(e) => Err(e),
             };
             match step {
                 Ok(true) => {}
-                Ok(false) => return Ok(Value::Object(out)),
-                Err(e) => return Err(it.host_iter_fail(&mut iter, e)),
+                Ok(false) => return Ok(out),
+                Err(e) => return Err(s.iter_fail(&mut iter, e)),
             }
         }
     })();
-    crate::browser_fetch::settle(it, p, r)
+    settle::<E>(s, p, r)
 }
 
 /// One high entropy hint of `getHighEntropyValues`. Unknown names add nothing.
-fn hint(d: &Dom, it: &mut Interp<'_>, out: ObjId, name: &str) -> R<()> {
+fn hint<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, out: Local<'s>, name: &str) -> Res<'s, ()> {
     let v = match name {
-        "architecture" => d.js_str(it, "x86")?,
-        "bitness" => d.js_str(it, "64")?,
-        "model" | "platformVersion" => d.js_str(it, "")?,
-        "uaFullVersion" => d.js_str(it, &format!("{CHROME}.0.0.0"))?,
-        "wow64" => Value::Bool(false),
+        "architecture" => d.js_str_s(s, "x86")?,
+        "bitness" => d.js_str_s(s, "64")?,
+        "model" | "platformVersion" => d.js_str_s(s, "")?,
+        "uaFullVersion" => d.js_str_s(s, &format!("{CHROME}.0.0.0"))?,
+        "wow64" => s.boolean(false),
         "formFactors" => {
-            let f = d.js_str(it, "Desktop")?;
-            it.array_from(&[f])?
+            let f = d.js_str_s(s, "Desktop")?;
+            s.new_array(&[f])?
         }
         "fullVersionList" => {
             let mut list = Vec::new();
             for (b, v) in [("Not.A/Brand", "8.0.0.0".to_string()), ("Chromium", format!("{CHROME}.0.0.0")), ("Google Chrome", format!("{CHROME}.0.0.0"))] {
-                let o = d.obj(it, it.object_prototype())?;
-                let (bv, vv) = (d.js_str(it, b)?, d.js_str(it, &v)?);
-                put(d, it, o, "brand", bv)?;
-                put(d, it, o, "version", vv)?;
-                list.push(Value::Object(o));
+                let op = s.engine().object_prototype();
+                let o = d.obj_s(s, op)?;
+                let o = d.obj_local(s, o);
+                let (bv, vv) = (d.js_str_s(s, b)?, d.js_str_s(s, &v)?);
+                s.define_str(o, "brand", bv, Attrs::ALL)?;
+                s.define_str(o, "version", vv, Attrs::ALL)?;
+                list.push(o);
             }
-            it.array_from(&list)?
+            s.new_array(&list)?
         }
         _ => return Ok(()),
     };
-    put(d, it, out, name, v)
+    s.define_str(out, name, v, Attrs::ALL)
 }
 
 // ------------------------------------------------------------------------------------------ object URLs
@@ -697,30 +883,32 @@ fn hint(d: &Dom, it: &mut Interp<'_>, out: ObjId, name: &str) -> R<()> {
 /// `URL.createObjectURL(blob)`.
 #[cold]
 #[inline(never)]
-pub(crate) fn create_object_url(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
-    need(it, a, 1, "createObjectURL' on 'URL")?;
-    let blob = match a[0] {
-        Value::Object(o) if d.web.s.borrow().blobs.contains_key(&o) => o,
-        _ => return Err(it.type_error("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.")),
+pub(crate) fn create_object_url<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    need::<E>(s, a, 1, "createObjectURL' on 'URL")?;
+    let v = arg_s::<E>(s, a, 0);
+    let blob = match obj_id::<E>(s, v) {
+        Some(o) if d.web.s.borrow().blobs.contains_key(&o) => o,
+        _ => return Err(s.type_error("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.")),
     };
     if d.web.s.borrow().urls.len() >= MAX_URLS {
-        return Err(d.lim("web-objects"));
+        return Err(d.lim_s(s, "web-objects"));
     }
-    let Some(id) = uuid_v4() else { return Err(random_failed(d, it)) };
+    let Some(id) = uuid_v4() else { return Err(random_failed(d, s)) };
     let origin = d.cur_rec().map_or_else(|_| "null".to_string(), |r| r.origin());
     let url = format!("blob:{origin}/{id}");
     d.web.s.borrow_mut().urls.insert(url.clone(), blob);
-    d.js_str(it, &url)
+    d.js_str_s(s, &url)
 }
 
 /// `URL.revokeObjectURL(url)`. A URL that is not in the store is ignored.
 #[cold]
 #[inline(never)]
-pub(crate) fn revoke_object_url(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
-    need(it, a, 1, "revokeObjectURL' on 'URL")?;
-    let url = d.string_arg(it, a[0])?;
+pub(crate) fn revoke_object_url<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    need::<E>(s, a, 1, "revokeObjectURL' on 'URL")?;
+    let v = arg_s::<E>(s, a, 0);
+    let url = d.string_arg_s(s, v)?;
     d.web.s.borrow_mut().urls.remove(url.trim_matches(|c: char| c <= ' ').split('#').next().unwrap_or(""));
-    Ok(Value::Undefined)
+    Ok(s.undefined())
 }
 
 /// Is `s` a `blob:` URL (any case, after leading and trailing control and space characters)?
@@ -732,16 +920,27 @@ pub(crate) fn is_blob_url(s: &str) -> bool {
 /// The fragment is not part of the key.
 #[cold]
 #[inline(never)]
-pub(crate) fn blob_url_read(d: &Dom, url: &str) -> Option<(Vec<u8>, String)> {
+pub(crate) fn blob_url_read<E: Eng>(d: &Dom<E>, url: &str) -> Option<(Vec<u8>, String)> {
     let s = d.web.s.borrow();
     let b = s.blobs.get(s.urls.get(url.trim_matches(|c: char| c <= ' ').split('#').next()?)?)?;
-    Some((b.bytes.clone(), b.ty.clone()))
+    Some((b.bytes.to_vec(), b.ty.clone()))
+}
+
+/// The shared bytes of the Blob under the `blob:` URL `url` (no copy). For a picture (`browser_img.rs`, `images.rs`).
+pub(crate) fn blob_url_bytes<E: Eng>(d: &Dom<E>, url: &str) -> Option<std::sync::Arc<[u8]>> {
+    let s = d.web.s.borrow();
+    Some(s.blobs.get(s.urls.get(url.trim_matches(|c: char| c <= ' ').split('#').next()?)?)?.bytes.clone())
+}
+
+/// The shared bytes of `o` if it is a Blob or a File (no copy). For `createImageBitmap(blob)` (`browser_canvas.rs`).
+pub(crate) fn blob_bytes<E: Eng>(d: &Dom<E>, o: E::Obj) -> Option<std::sync::Arc<[u8]>> {
+    Some(d.web.s.borrow().blobs.get(&o)?.bytes.clone())
 }
 
 // ------------------------------------------------------------------------------------------ Blob and File
 
 /// Room for `n` more bytes and one more object.
-fn room(d: &Dom, n: usize) -> R<()> {
+fn room<E: Eng>(d: &Dom<E>, n: usize) -> R<E, ()> {
     let s = d.web.s.borrow();
     if s.blobs.len() + s.forms.len() + s.iters.len() >= MAX_OBJECTS || s.bytes.saturating_add(n) > MAX_TOTAL {
         return Err(d.lim("web-objects"));
@@ -749,21 +948,27 @@ fn room(d: &Dom, n: usize) -> R<()> {
     Ok(())
 }
 
-fn new_blob(d: &Dom, it: &mut Interp<'_>, proto: ObjId, b: BlobData) -> V {
+fn new_blob_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, proto: E::Obj, b: BlobData) -> Res<'s, Local<'s>> {
     let n = b.bytes.len();
-    room(d, n)?;
-    it.charge((n / 64) as u64)?;
-    let o = d.obj(it, proto)?;
-    let mut s = d.web.s.borrow_mut();
-    s.bytes += n;
-    s.blobs.insert(o, b);
-    Ok(Value::Object(o))
+    lift::<E, _>(s, room(d, n))?;
+    s.charge((n / 64) as u64)?;
+    let o = d.obj_s(s, proto)?;
+    let mut w = d.web.s.borrow_mut();
+    w.bytes += n;
+    w.blobs.insert(o, b);
+    drop(w);
+    d.own_obj(s.engine(), o, crate::browser::Owner::Web(o));
+    Ok(d.obj_local(s, o))
+}
+
+fn new_blob<E: Eng>(d: &Dom<E>, it: &mut E::Vm, proto: E::Obj, b: BlobData) -> V<E> {
+    run_v(it, |s| new_blob_s(d, s, proto, b))
 }
 
 /// A new Blob with these bytes and type (the `response` of an `XMLHttpRequest` with `responseType = "blob"`).
-pub(crate) fn blob_from_bytes(d: &Dom, it: &mut Interp<'_>, bytes: Vec<u8>, ty: String) -> V {
+pub(crate) fn blob_from_bytes<E: Eng>(d: &Dom<E>, it: &mut E::Vm, bytes: Vec<u8>, ty: String) -> V<E> {
     let m = made(d, it)?;
-    new_blob(d, it, m.blob_p, BlobData { bytes, ty: blob_type(ty), file: None })
+    new_blob(d, it, m.blob_p, BlobData { bytes: bytes.into(), ty: blob_type(ty), file: None })
 }
 
 /// The value of `key="..."` in a header line value.
@@ -813,7 +1018,7 @@ fn multipart<'a>(b: &'a [u8], boundary: &str) -> Option<Vec<Part<'a>>> {
 }
 
 /// `Body.formData()`: a FormData from an `application/x-www-form-urlencoded` or `multipart/form-data` body, or `None`.
-pub(crate) fn form_from(d: &Dom, it: &mut Interp<'_>, bytes: &[u8], ct: &str) -> R<Option<Value>> {
+pub(crate) fn form_from<E: Eng>(d: &Dom<E>, it: &mut E::Vm, bytes: &[u8], ct: &str) -> R<E, Option<E::Raw>> {
     let essence = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     let list: Vec<(String, FileInfo, Vec<u8>)> = match essence.as_str() {
         "application/x-www-form-urlencoded" => crate::browser_navigation_url::form_parse(&String::from_utf8_lossy(bytes)).into_iter().map(|(n, v)| (n, None, v.into_bytes())).collect(),
@@ -828,31 +1033,33 @@ pub(crate) fn form_from(d: &Dom, it: &mut Interp<'_>, bytes: &[u8], ct: &str) ->
     room(d, 0)?;
     let o = d.obj(it, m.form_p)?;
     d.web.s.borrow_mut().forms.insert(o, Form::default());
+    d.own_obj(it, o, crate::browser::Owner::Web(o));
     d.web.active.set(true);
     for (n, file, data) in list {
         let e = match file {
             None => Ent::S(String::from_utf8_lossy(&data).into_owned()),
             Some((name, ty)) => {
                 let mtime = it.wall_now_ms();
-                let Value::Object(f) = new_blob(d, it, m.file_p, BlobData { bytes: data, ty: blob_type(ty), file: Some((name, mtime)) })? else { unreachable!() };
+                let Val::Object(f) = E::kind(new_blob(d, it, m.file_p, BlobData { bytes: data.into(), ty: blob_type(ty), file: Some((name, mtime)) })?) else { unreachable!() };
                 Ent::B(f)
             }
         };
         push(d, o, n, e)?;
     }
-    Ok(Some(Value::Object(o)))
+    Ok(Some(E::obj_raw(o)))
 }
 
-fn blob_of(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<ObjId> {
-    match this {
-        Value::Object(o) if d.web.s.borrow().blobs.contains_key(&o) => Ok(o),
-        _ => Err(illegal(it)),
+fn blob_of<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, E::Obj> {
+    match obj_id::<E>(s, this) {
+        Some(o) if d.web.s.borrow().blobs.contains_key(&o) => Ok(o),
+        _ => Err(illegal::<E>(s)),
     }
 }
 
-fn file_of(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<(String, f64)> {
-    let o = blob_of(d, it, this)?;
-    d.web.s.borrow().blobs[&o].file.clone().ok_or_else(|| illegal(it))
+fn file_of<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, (String, f64)> {
+    let o = blob_of(d, s, this)?;
+    let f = d.web.s.borrow().blobs[&o].file.clone();
+    f.ok_or_else(|| illegal::<E>(s))
 }
 
 /// The type of a Blob: the empty string when it has a character outside U+0020 to U+007E, else in lower case.
@@ -860,213 +1067,231 @@ fn blob_type(t: String) -> String {
     if t.bytes().all(|b| (0x20..=0x7e).contains(&b)) { t.to_ascii_lowercase() } else { String::new() }
 }
 
-fn add_part(d: &Dom, it: &mut Interp<'_>, out: &mut Vec<u8>, x: Value) -> R<()> {
-    let own = match x {
-        Value::Object(o) => d.web.s.borrow().blobs.get(&o).map(|b| b.bytes.len()),
-        _ => None,
-    };
-    let n = own.or_else(|| it.bytes_of(x).map(<[u8]>::len));
+fn add_part<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, out: &mut Vec<u8>, x: Local<'s>) -> Res<'s, ()> {
+    let own = obj_id::<E>(s, x).and_then(|o| d.web.s.borrow().blobs.get(&o).map(|b| b.bytes.len()));
+    let n = own.or_else(|| s.bytes(x).map(<[u8]>::len));
     if let Some(n) = n {
         if out.len().saturating_add(n) > MAX_BLOB {
-            return Err(d.lim("blob-bytes"));
+            return Err(d.lim_s(s, "blob-bytes"));
         }
-        match x {
-            Value::Object(o) if own.is_some() => out.extend_from_slice(&d.web.s.borrow().blobs[&o].bytes),
-            _ => out.extend_from_slice(it.bytes_of(x).unwrap_or_default()),
+        match obj_id::<E>(s, x) {
+            Some(o) if own.is_some() => out.extend_from_slice(&d.web.s.borrow().blobs[&o].bytes),
+            _ => out.extend_from_slice(s.bytes(x).unwrap_or_default()),
         }
         return Ok(());
     }
-    let s = usv(d, it, x)?;
-    if out.len().saturating_add(s.len()) > MAX_BLOB {
-        return Err(d.lim("blob-bytes"));
+    let text = usv(d, s, x)?;
+    if out.len().saturating_add(text.len()) > MAX_BLOB {
+        return Err(d.lim_s(s, "blob-bytes"));
     }
-    out.extend_from_slice(s.as_bytes());
+    out.extend_from_slice(text.as_bytes());
     Ok(())
 }
 
-/// `sequence<BlobPart>`: the bytes of every part, read with the engine's own iteration.
-fn parts(d: &Dom, it: &mut Interp<'_>, v: Value, who: &str) -> R<Vec<u8>> {
+fn parts<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>, who: &str) -> Res<'s, Vec<u8>> {
     let bad = format!("Failed to construct '{who}': The provided value cannot be converted to a sequence.");
-    if !matches!(v, Value::Object(_)) {
-        return Err(it.type_error(&bad));
+    if !is_object::<E>(s, v) {
+        return Err(s.type_error(&bad));
     }
-    let Some(mut iter) = it.host_iter_open(v)? else { return Err(it.type_error(&bad)) };
+    let Some(mut iter) = s.iter_open(v)? else { return Err(s.type_error(&bad)) };
     let mut out = Vec::new();
     loop {
-        let step = match it.host_iter_next(&mut iter) {
-            Ok(Some(x)) => add_part(d, it, &mut out, x).map(|_| true),
+        let step = match s.iter_next(&mut iter) {
+            Ok(Some(x)) => add_part(d, s, &mut out, x).map(|_| true),
             Ok(None) => Ok(false),
             Err(e) => Err(e),
         };
         match step {
             Ok(true) => {}
             Ok(false) => return Ok(out),
-            Err(e) => return Err(it.host_iter_fail(&mut iter, e)),
+            Err(e) => return Err(s.iter_fail(&mut iter, e)),
         }
     }
 }
 
-/// `type` of a `BlobPropertyBag`, and `lastModified` of a `FilePropertyBag` when `file`.
-fn options(d: &Dom, it: &mut Interp<'_>, v: Value, who: &str, file: bool) -> R<(String, Option<f64>)> {
-    match v {
-        Value::Undefined | Value::Null => return Ok((String::new(), None)),
-        Value::Object(_) => {}
-        _ => return Err(it.type_error(&format!("Failed to construct '{who}': The provided value is not of type '{who}PropertyBag'."))),
+fn options<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>, who: &str, file: bool) -> Res<'s, (String, Option<f64>)> {
+    if is_nullish::<E>(s, v) {
+        return Ok((String::new(), None));
     }
-    let kt = d.key(it, "type")?;
-    let ty = match it.get_value(v, kt)? {
-        Value::Undefined => String::new(),
-        t => blob_type(usv(d, it, t)?),
-    };
+    if !is_object::<E>(s, v) {
+        return Err(s.type_error(&format!("Failed to construct '{who}': The provided value is not of type '{who}PropertyBag'.")));
+    }
+    let t = s.get_str(v, "type")?;
+    let ty = if s.type_of(t) == Type::Undefined { String::new() } else { blob_type(usv(d, s, t)?) };
     let mut modified = None;
     if file {
-        let km = d.key(it, "lastModified")?;
-        match it.get_value(v, km)? {
-            Value::Undefined => {}
-            m => {
-                let n = it.to_js_number(m)?;
-                if !n.is_finite() {
-                    return Err(it.type_error("Failed to construct 'File': The provided value is not finite."));
-                }
-                modified = Some(n.trunc());
+        let m = s.get_str(v, "lastModified")?;
+        if s.type_of(m) != Type::Undefined {
+            let n = s.to_number(m)?;
+            if !n.is_finite() {
+                return Err(s.type_error("Failed to construct 'File': The provided value is not finite."));
             }
+            modified = Some(n.trunc());
         }
     }
     Ok((ty, modified))
 }
 
-fn blob_ctor(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
+fn blob_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let intrinsic = d.web.s.borrow().made.expect("made").blob_p;
-    let proto = it.host_proto_from_new_target(intrinsic)?;
-    let bytes = match arg(a, 0) {
-        Value::Undefined => Vec::new(),
-        v => parts(d, it, v, "Blob")?,
-    };
-    let (ty, _) = options(d, it, arg(a, 1), "Blob", false)?;
-    new_blob(d, it, proto, BlobData { bytes, ty, file: None })
+    let intrinsic = d.obj_local(s, intrinsic);
+    let proto = s.proto_from_new_target(intrinsic)?;
+    let proto = lid::<E>(s, proto);
+    let v = arg_s::<E>(s, a, 0);
+    let bytes = if s.type_of(v) == Type::Undefined { Vec::new() } else { parts(d, s, v, "Blob")? };
+    let o = arg_s::<E>(s, a, 1);
+    let (ty, _) = options(d, s, o, "Blob", false)?;
+    new_blob_s(d, s, proto, BlobData { bytes: bytes.into(), ty, file: None })
 }
 
-fn file_ctor(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
+fn file_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let intrinsic = d.web.s.borrow().made.expect("made").file_p;
-    let proto = it.host_proto_from_new_target(intrinsic)?;
-    need(it, a, 2, "construct 'File")?;
-    let bytes = parts(d, it, a[0], "File")?;
-    let name = usv(d, it, a[1])?;
-    let (ty, modified) = options(d, it, arg(a, 2), "File", true)?;
-    let modified = modified.unwrap_or_else(|| it.wall_now_ms());
-    new_blob(d, it, proto, BlobData { bytes, ty, file: Some((name, modified)) })
+    let intrinsic = d.obj_local(s, intrinsic);
+    let proto = s.proto_from_new_target(intrinsic)?;
+    let proto = lid::<E>(s, proto);
+    need::<E>(s, a, 2, "construct 'File")?;
+    let (v, n, o) = (arg_s::<E>(s, a, 0), arg_s::<E>(s, a, 1), arg_s::<E>(s, a, 2));
+    let bytes = parts(d, s, v, "File")?;
+    let name = usv(d, s, n)?;
+    let (ty, modified) = options(d, s, o, "File", true)?;
+    let modified = modified.unwrap_or_else(|| s.wall_now_ms());
+    new_blob_s(d, s, proto, BlobData { bytes: bytes.into(), ty, file: Some((name, modified)) })
 }
 
-/// `[Clamp] long long` start or end of `slice`, as an offset in `0..=size`.
-fn offset(it: &mut Interp<'_>, v: Value, size: usize, default: usize) -> R<usize> {
-    if matches!(v, Value::Undefined) {
+fn offset<'s, E: Eng>(s: &mut Sc<'s, E>, v: Local<'s>, size: usize, default: usize) -> Res<'s, usize> {
+    if s.type_of(v) == Type::Undefined {
         return Ok(default);
     }
-    let n = it.to_js_number(v)?;
+    let n = s.to_number(v)?;
     let n = if n.is_nan() { 0.0 } else { n.trunc() };
     Ok(if n < 0.0 { (size as f64 + n).max(0.0) } else { n.min(size as f64) } as usize)
 }
 
-fn blob_slice(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let o = blob_of(d, it, this)?;
+fn blob_slice<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = blob_of(d, s, this)?;
     let size = d.web.s.borrow().blobs[&o].bytes.len();
-    let start = offset(it, arg(a, 0), size, 0)?;
-    let end = offset(it, arg(a, 1), size, size)?;
-    let ty = match arg(a, 2) {
-        Value::Undefined => String::new(),
-        t => blob_type(usv(d, it, t)?),
-    };
+    let (x0, x1, x2) = (arg_s::<E>(s, a, 0), arg_s::<E>(s, a, 1), arg_s::<E>(s, a, 2));
+    let start = offset::<E>(s, x0, size, 0)?;
+    let end = offset::<E>(s, x1, size, size)?;
+    let ty = if s.type_of(x2) == Type::Undefined { String::new() } else { blob_type(usv(d, s, x2)?) };
     let bytes = d.web.s.borrow().blobs[&o].bytes.get(start..end.max(start)).unwrap_or_default().to_vec();
     let proto = d.web.s.borrow().made.expect("made").blob_p;
-    new_blob(d, it, proto, BlobData { bytes, ty, file: None })
+    new_blob_s(d, s, proto, BlobData { bytes: bytes.into(), ty, file: None })
 }
 
-fn blob_text(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let p = it.host_new_promise()?;
-    let r = (|| -> V {
-        let o = blob_of(d, it, this)?;
+fn blob_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let p = s.new_promise()?;
+    let r = (|| -> Res<'s, Local<'s>> {
+        let o = blob_of(d, s, this)?;
         let text = {
-            let s = d.web.s.borrow();
-            let b = &s.blobs[&o].bytes;
+            let w = d.web.s.borrow();
+            let b = &w.blobs[&o].bytes;
             String::from_utf8_lossy(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b)).into_owned()
         };
-        it.charge((text.len() / 16) as u64)?;
-        d.js_str(it, &text)
+        s.charge((text.len() / 16) as u64)?;
+        d.js_str_s(s, &text)
     })();
-    crate::browser_fetch::settle(it, p, r)
+    settle::<E>(s, p, r)
 }
 
-fn blob_array_buffer(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let p = it.host_new_promise()?;
-    let r = (|| -> V {
-        let o = blob_of(d, it, this)?;
-        let bytes = d.web.s.borrow().blobs[&o].bytes.clone();
-        it.charge((bytes.len() / 64) as u64)?;
-        it.new_array_buffer(bytes)
+fn blob_array_buffer<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let p = s.new_promise()?;
+    let r = (|| -> Res<'s, Local<'s>> {
+        let o = blob_of(d, s, this)?;
+        let bytes = d.web.s.borrow().blobs[&o].bytes.to_vec();
+        s.charge((bytes.len() / 64) as u64)?;
+        s.new_array_buffer(bytes)
     })();
-    crate::browser_fetch::settle(it, p, r)
+    settle::<E>(s, p, r)
 }
 
-fn blob_stream(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = blob_of(d, it, this)?;
-    let bytes = d.web.s.borrow().blobs[&o].bytes.clone();
-    crate::browser_fetch::bytes_stream(d, it, bytes)
+fn blob_stream<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = blob_of(d, s, this)?;
+    let bytes = d.web.s.borrow().blobs[&o].bytes.to_vec();
+    old_v::<E>(s, |it| crate::browser_fetch::bytes_stream(d, it, bytes))
+}
+
+fn blob_size<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = blob_of(d, s, this)?;
+    let n = d.web.s.borrow().blobs[&o].bytes.len();
+    Ok(s.number(n as f64))
+}
+
+fn blob_type_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = blob_of(d, s, this)?;
+    let ty = d.web.s.borrow().blobs[&o].ty.clone();
+    d.js_str_s(s, &ty)
+}
+
+fn file_name_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let (n, _) = file_of(d, s, this)?;
+    d.js_str_s(s, &n)
+}
+
+fn file_modified<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let (_, m) = file_of(d, s, this)?;
+    Ok(s.number(m))
 }
 
 // ------------------------------------------------------------------------------------------ FormData
 
-fn cost(n: &str, e: &Ent) -> usize {
+fn cost<E: Eng>(n: &str, e: &Ent<E>) -> usize {
     n.len() + 32 + if let Ent::S(v) = e { v.len() } else { 0 }
 }
 
-fn form_ctor(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
+fn form_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let intrinsic = d.web.s.borrow().made.expect("made").form_p;
-    let proto = it.host_proto_from_new_target(intrinsic)?;
-    let form = match arg(a, 0) {
-        Value::Undefined => None,
-        v => match d.node_of(v).filter(|&n| d.doc.borrow().is_html(n, "form")) {
+    let intrinsic = d.obj_local(s, intrinsic);
+    let proto = s.proto_from_new_target(intrinsic)?;
+    let proto = lid::<E>(s, proto);
+    let v = arg_s::<E>(s, a, 0);
+    let form = if s.type_of(v) == Type::Undefined {
+        None
+    } else {
+        match d.node_of_s(s, v).filter(|&n| d.doc.borrow().is_html(n, "form")) {
             Some(n) => Some(n),
-            None => return Err(it.type_error("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.")),
-        },
+            None => return Err(s.type_error("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.")),
+        }
     };
-    room(d, 0)?;
+    lift::<E, _>(s, room(d, 0))?;
     // The entries first: the form walk can fail, and then no FormData exists.
     let list = match form {
-        Some(f) => d.entry_list(it, f, None)?,
+        Some(f) => old::<E, _>(s, |it| d.entry_list(it, f, None))?,
         None => Vec::new(),
     };
-    fill_form(d, it, proto, list)
+    fill_form(d, s, proto, list)
 }
 
-/// A new FormData with these entries; `None` (a file input with no file) is an empty File with no name.
-pub(crate) fn form_from_entries(d: &Dom, it: &mut Interp<'_>, list: Vec<(String, Option<Ent>)>) -> V {
+pub(crate) fn form_from_entries<E: Eng>(d: &Dom<E>, it: &mut E::Vm, list: Vec<(String, Option<Ent<E>>)>) -> V<E> {
     let m = made(d, it)?;
-    fill_form(d, it, m.form_p, list)
+    run_v(it, |s| fill_form(d, s, m.form_p, list))
 }
 
-fn fill_form(d: &Dom, it: &mut Interp<'_>, proto: ObjId, list: Vec<(String, Option<Ent>)>) -> V {
-    let o = d.obj(it, proto)?;
+fn fill_form<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, proto: E::Obj, list: Vec<(String, Option<Ent<E>>)>) -> Res<'s, Local<'s>> {
+    let o = d.obj_s(s, proto)?;
     d.web.s.borrow_mut().forms.insert(o, Form::default());
+    d.own_obj(s.engine(), o, crate::browser::Owner::Web(o));
     d.web.active.set(true);
     for (n, v) in list {
         let e = match v {
             Some(e) => e,
             None => {
                 let fp = d.web.s.borrow().made.expect("made").file_p;
-                let Value::Object(f) = new_blob(d, it, fp, BlobData { bytes: Vec::new(), ty: "application/octet-stream".into(), file: Some((String::new(), it.wall_now_ms())) })? else { unreachable!() };
-                Ent::B(f)
+                let now = s.wall_now_ms();
+                let f = new_blob_s(d, s, fp, BlobData { bytes: std::sync::Arc::from([]), ty: "application/octet-stream".into(), file: Some((String::new(), now)) })?;
+                Ent::B(lid::<E>(s, f))
             }
         };
-        push(d, o, n, e)?;
+        lift::<E, _>(s, push(d, o, n, e))?;
     }
-    Ok(Value::Object(o))
+    Ok(d.obj_local(s, o))
 }
 
 /// The most that one uploaded file may hold.
 pub(crate) const MAX_UPLOAD: u64 = 100 << 20;
 
 /// The content type of a file name, from its extension (a short list; else `application/octet-stream`).
-fn mime_of(name: &str) -> &'static str {
+pub(crate) fn mime_of(name: &str) -> &'static str {
     match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
         Some("txt" | "log") => "text/plain",
         Some("html" | "htm") => "text/html",
@@ -1080,73 +1305,86 @@ fn mime_of(name: &str) -> &'static str {
         Some("webp") => "image/webp",
         Some("svg") => "image/svg+xml",
         Some("zip") => "application/zip",
+        Some("avif") => "image/avif",
+        Some("bmp") => "image/bmp",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("3gp") => "video/3gpp",
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/x-m4a",
+        Some("ogg" | "oga" | "opus") => "audio/ogg",
+        Some("wav") => "audio/wav",
+        Some("aac") => "audio/aac",
+        Some("flac") => "audio/flac",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         _ => "application/octet-stream",
     }
 }
 
 /// A File with the bytes of a file on disk, read now.
-pub(crate) fn file_from_ref(d: &Dom, it: &mut Interp<'_>, f: &crate::browser::FileRef) -> V {
-    let bad = |d: &Dom, it: &mut Interp<'_>, e: String| d.dom_err(it, "NotReadableError", &format!("The file {:?} cannot be read: {e}", f.name));
+pub(crate) fn file_from_ref<E: Eng>(d: &Dom<E>, it: &mut E::Vm, f: &crate::browser::FileRef) -> V<E> {
+    let bad = |d: &Dom<E>, it: &mut E::Vm, e: String| d.dom_err(it, "NotReadableError", &format!("The file {:?} cannot be read: {e}", f.name));
     let m = made(d, it)?;
     let len = std::fs::metadata(&f.path).map_err(|e| bad(d, it, e.to_string()))?.len();
     if len > MAX_UPLOAD {
         return Err(bad(d, it, format!("{len} bytes is over the {} MiB limit", MAX_UPLOAD >> 20)));
     }
     let bytes = std::fs::read(&f.path).map_err(|e| bad(d, it, e.to_string()))?;
-    new_blob(d, it, m.file_p, BlobData { bytes, ty: mime_of(&f.name).into(), file: Some((f.name.clone(), f.modified_ms)) })
+    new_blob(d, it, m.file_p, BlobData { bytes: bytes.into(), ty: mime_of(&f.name).into(), file: Some((f.name.clone(), f.modified_ms)) })
 }
 
 /// The entries of the FormData object `v`, a copy. `None` when `v` is not a FormData.
-pub(crate) fn form_entries(d: &Dom, v: Value) -> Option<Vec<(String, Ent)>> {
-    let Value::Object(o) = v else { return None };
+pub(crate) fn form_entries<E: Eng>(d: &Dom<E>, v: E::Raw) -> Option<Vec<(String, Ent<E>)>> {
+    let Val::Object(o) = E::kind(v) else { return None };
     Some(d.web.s.borrow().forms.get(&o)?.list.iter().map(|(n, e)| (n.clone(), clone_ent(e))).collect())
 }
 
 /// The name of the File object `v`. `None` when `v` is not a File.
-pub(crate) fn file_name(d: &Dom, v: Value) -> Option<String> {
-    let Value::Object(o) = v else { return None };
+pub(crate) fn file_name<E: Eng>(d: &Dom<E>, v: E::Raw) -> Option<String> {
+    let Val::Object(o) = E::kind(v) else { return None };
     Some(d.web.s.borrow().blobs.get(&o)?.file.as_ref()?.0.clone())
 }
 
-fn form_of(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<ObjId> {
-    match this {
-        Value::Object(o) if d.web.s.borrow().forms.contains_key(&o) => Ok(o),
-        _ => Err(illegal(it)),
+fn form_of<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, E::Obj> {
+    match obj_id::<E>(s, this) {
+        Some(o) if d.web.s.borrow().forms.contains_key(&o) => Ok(o),
+        _ => Err(illegal::<E>(s)),
     }
 }
 
-/// The value of `append` and `set` (`a[1]`, and the file name `a[2]`): a string, or a File.
-fn entry(d: &Dom, it: &mut Interp<'_>, a: &[Value], what: &str) -> R<Ent> {
-    let blob = match a[1] {
-        Value::Object(o) if d.web.s.borrow().blobs.contains_key(&o) => Some(o),
-        _ => None,
-    };
+fn entry<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, what: &str) -> Res<'s, Ent<E>> {
+    let x = arg_s::<E>(s, a, 1);
+    let blob = obj_id::<E>(s, x).filter(|o| d.web.s.borrow().blobs.contains_key(o));
     let Some(o) = blob else {
         if a.len() > 2 {
-            return Err(it.type_error(&format!("Failed to execute '{what}' on 'FormData': parameter 2 is not of type 'Blob'.")));
+            return Err(s.type_error(&format!("Failed to execute '{what}' on 'FormData': parameter 2 is not of type 'Blob'.")));
         }
-        return Ok(Ent::S(usv(d, it, a[1])?));
+        return Ok(Ent::S(usv(d, s, x)?));
     };
-    let given = match arg(a, 2) {
-        Value::Undefined => None,
-        f => Some(usv(d, it, f)?),
-    };
+    let f = arg_s::<E>(s, a, 2);
+    let given = if s.type_of(f) == Type::Undefined { None } else { Some(usv(d, s, f)?) };
     let (file, bytes, ty) = {
-        let s = d.web.s.borrow();
-        let b = &s.blobs[&o];
+        let w = d.web.s.borrow();
+        let b = &w.blobs[&o];
         if b.file.is_some() && given.is_none() {
             return Ok(Ent::B(o));
         }
         (b.file.clone(), b.bytes.clone(), b.ty.clone())
     };
     let (name, modified) = file.unzip();
-    let file = (given.or(name).unwrap_or_else(|| "blob".into()), modified.unwrap_or_else(|| it.wall_now_ms()));
+    let file = (given.or(name).unwrap_or_else(|| "blob".into()), modified.unwrap_or_else(|| s.wall_now_ms()));
     let proto = d.web.s.borrow().made.expect("made").file_p;
-    let Value::Object(f) = new_blob(d, it, proto, BlobData { bytes, ty, file: Some(file) })? else { unreachable!() };
-    Ok(Ent::B(f))
+    let f = new_blob_s(d, s, proto, BlobData { bytes, ty, file: Some(file) })?;
+    Ok(Ent::B(lid::<E>(s, f)))
 }
 
-fn push(d: &Dom, f: ObjId, n: String, e: Ent) -> R<()> {
+fn push<E: Eng>(d: &Dom<E>, f: E::Obj, n: String, e: Ent<E>) -> R<E, ()> {
     let c = cost(&n, &e);
     let mut s = d.web.s.borrow_mut();
     if s.forms[&f].list.len() >= MAX_ENTRIES || s.bytes.saturating_add(c) > MAX_TOTAL {
@@ -1159,17 +1397,18 @@ fn push(d: &Dom, f: ObjId, n: String, e: Ent) -> R<()> {
     Ok(())
 }
 
-fn f_append(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let f = form_of(d, it, this)?;
-    need(it, a, 2, "append' on 'FormData")?;
-    let n = usv(d, it, a[0])?;
-    let e = entry(d, it, a, "append")?;
-    push(d, f, n, e)?;
-    Ok(Value::Undefined)
+fn f_append<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let f = form_of(d, s, this)?;
+    need::<E>(s, a, 2, "append' on 'FormData")?;
+    let x = arg_s::<E>(s, a, 0);
+    let n = usv(d, s, x)?;
+    let e = entry(d, s, a, "append")?;
+    lift::<E, _>(s, push(d, f, n, e))?;
+    Ok(s.undefined())
 }
 
 /// Change the list with `f` (no JS runs inside) and count its bytes again.
-fn edit(d: &Dom, o: ObjId, f: impl FnOnce(&mut Vec<(String, Ent)>)) {
+fn edit<E: Eng>(d: &Dom<E>, o: E::Obj, f: impl FnOnce(&mut Vec<(String, Ent<E>)>)) {
     let mut s = d.web.s.borrow_mut();
     let s = &mut *s;
     let form = s.forms.get_mut(&o).expect("checked");
@@ -1179,16 +1418,17 @@ fn edit(d: &Dom, o: ObjId, f: impl FnOnce(&mut Vec<(String, Ent)>)) {
     form.bytes = now;
 }
 
-fn f_set(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let f = form_of(d, it, this)?;
-    need(it, a, 2, "set' on 'FormData")?;
-    let n = usv(d, it, a[0])?;
-    let e = entry(d, it, a, "set")?;
+fn f_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let f = form_of(d, s, this)?;
+    need::<E>(s, a, 2, "set' on 'FormData")?;
+    let x = arg_s::<E>(s, a, 0);
+    let n = usv(d, s, x)?;
+    let e = entry(d, s, a, "set")?;
     let len = d.web.s.borrow().forms[&f].list.len();
-    it.charge(len as u64 / 8)?;
+    s.charge(len as u64 / 8)?;
     let pos = d.web.s.borrow().forms[&f].list.iter().position(|x| x.0 == n);
     match pos {
-        None => push(d, f, n, e)?,
+        None => lift::<E, _>(s, push(d, f, n, e))?,
         Some(i) => edit(d, f, |l| {
             l[i].1 = e;
             let mut k = 0;
@@ -1198,121 +1438,172 @@ fn f_set(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
             });
         }),
     }
-    Ok(Value::Undefined)
+    Ok(s.undefined())
 }
 
-fn f_delete(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let f = form_of(d, it, this)?;
-    need(it, a, 1, "delete' on 'FormData")?;
-    let n = usv(d, it, a[0])?;
+fn f_delete<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let f = form_of(d, s, this)?;
+    need::<E>(s, a, 1, "delete' on 'FormData")?;
+    let x = arg_s::<E>(s, a, 0);
+    let n = usv(d, s, x)?;
     edit(d, f, |l| l.retain(|x| x.0 != n));
-    Ok(Value::Undefined)
+    Ok(s.undefined())
 }
 
-fn ent_value(d: &Dom, it: &mut Interp<'_>, e: &Ent) -> V {
+fn ent_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, e: &Ent<E>) -> Res<'s, Local<'s>> {
     match e {
-        Ent::S(v) => d.js_str(it, v),
-        Ent::B(o) => Ok(Value::Object(*o)),
+        Ent::S(v) => d.js_str_s(s, v),
+        Ent::B(o) => Ok(d.obj_local(s, *o)),
     }
 }
 
-pub(crate) fn clone_ent(e: &Ent) -> Ent {
+pub(crate) fn clone_ent<E: Eng>(e: &Ent<E>) -> Ent<E> {
     match e {
         Ent::S(v) => Ent::S(v.clone()),
         Ent::B(o) => Ent::B(*o),
     }
 }
 
-fn f_get(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let f = form_of(d, it, this)?;
-    need(it, a, 1, "get' on 'FormData")?;
-    let n = usv(d, it, a[0])?;
+fn f_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let f = form_of(d, s, this)?;
+    need::<E>(s, a, 1, "get' on 'FormData")?;
+    let x = arg_s::<E>(s, a, 0);
+    let n = usv(d, s, x)?;
     let found = d.web.s.borrow().forms[&f].list.iter().find(|x| x.0 == n).map(|x| clone_ent(&x.1));
     match found {
-        Some(e) => ent_value(d, it, &e),
-        None => Ok(Value::Null),
+        Some(e) => ent_value(d, s, &e),
+        None => Ok(s.null()),
     }
 }
 
-fn f_get_all(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let f = form_of(d, it, this)?;
-    need(it, a, 1, "getAll' on 'FormData")?;
-    let n = usv(d, it, a[0])?;
-    let found: Vec<Ent> = d.web.s.borrow().forms[&f].list.iter().filter(|x| x.0 == n).map(|x| clone_ent(&x.1)).collect();
+fn f_get_all<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let f = form_of(d, s, this)?;
+    need::<E>(s, a, 1, "getAll' on 'FormData")?;
+    let x = arg_s::<E>(s, a, 0);
+    let n = usv(d, s, x)?;
+    let found: Vec<Ent<E>> = d.web.s.borrow().forms[&f].list.iter().filter(|x| x.0 == n).map(|x| clone_ent(&x.1)).collect();
     let mut vals = Vec::with_capacity(found.len());
     for e in &found {
-        vals.push(ent_value(d, it, e)?);
+        vals.push(ent_value(d, s, e)?);
     }
-    it.array_from(&vals)
+    s.new_array(&vals)
 }
 
-fn f_has(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let f = form_of(d, it, this)?;
-    need(it, a, 1, "has' on 'FormData")?;
-    let n = usv(d, it, a[0])?;
-    Ok(Value::Bool(d.web.s.borrow().forms[&f].list.iter().any(|x| x.0 == n)))
+fn f_has<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let f = form_of(d, s, this)?;
+    need::<E>(s, a, 1, "has' on 'FormData")?;
+    let x = arg_s::<E>(s, a, 0);
+    let n = usv(d, s, x)?;
+    let has = d.web.s.borrow().forms[&f].list.iter().any(|x| x.0 == n);
+    Ok(s.boolean(has))
 }
 
 /// The pair at `i` of form `f`, if both still exist.
-fn pair_at(d: &Dom, f: ObjId, i: usize) -> Option<(String, Ent)> {
+fn pair_at<E: Eng>(d: &Dom<E>, f: E::Obj, i: usize) -> Option<(String, Ent<E>)> {
     d.web.s.borrow().forms.get(&f)?.list.get(i).map(|(n, e)| (n.clone(), clone_ent(e)))
 }
 
-fn f_for_each(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let f = form_of(d, it, this)?;
-    let cb = arg(a, 0);
-    if !it.is_callable_value(cb) {
-        return Err(it.type_error("Failed to execute 'forEach' on 'FormData': parameter 1 is not of type 'Function'."));
+fn f_for_each<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let f = form_of(d, s, this)?;
+    let (cb, this_arg) = (arg_s::<E>(s, a, 0), arg_s::<E>(s, a, 1));
+    if !s.is_callable(cb) {
+        return Err(s.type_error("Failed to execute 'forEach' on 'FormData': parameter 1 is not of type 'Function'."));
     }
     let mut i = 0;
     loop {
-        it.charge(1)?;
-        let Some((n, e)) = pair_at(d, f, i) else { return Ok(Value::Undefined) };
-        let (v, n) = (ent_value(d, it, &e)?, d.js_str(it, &n)?);
-        it.call(cb, arg(a, 1), &[v, n, this])?;
+        s.charge(1)?;
+        let Some((n, e)) = pair_at(d, f, i) else { return Ok(s.undefined()) };
+        let (v, n) = (ent_value(d, s, &e)?, d.js_str_s(s, &n)?);
+        s.call(cb, this_arg, &[v, n, this])?;
         i += 1;
     }
 }
 
-fn make_iter(d: &Dom, it: &mut Interp<'_>, this: Value, kind: u8) -> V {
-    let form = form_of(d, it, this)?;
-    room(d, 0)?;
+fn make_iter<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, kind: u8) -> Res<'s, Local<'s>> {
+    let form = form_of(d, s, this)?;
+    lift::<E, _>(s, room(d, 0))?;
     let proto = d.web.s.borrow().made.expect("made").iter_p;
-    let o = d.obj(it, proto)?;
+    let o = d.obj_s(s, proto)?;
     d.web.s.borrow_mut().iters.insert(o, IterObj { form, idx: 0, kind });
+    d.own_obj(s.engine(), o, crate::browser::Owner::Web(o));
     d.web.active.set(true);
-    Ok(Value::Object(o))
+    Ok(d.obj_local(s, o))
 }
 
-fn iter_next(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let id = match this {
-        Value::Object(o) if d.web.s.borrow().iters.contains_key(&o) => o,
-        _ => return Err(illegal(it)),
+fn f_keys<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    make_iter(d, s, this, 0)
+}
+
+fn f_values<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    make_iter(d, s, this, 1)
+}
+
+fn f_entries<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    make_iter(d, s, this, 2)
+}
+
+fn iter_next<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let id = match obj_id::<E>(s, this) {
+        Some(o) if d.web.s.borrow().iters.contains_key(&o) => o,
+        _ => return Err(illegal::<E>(s)),
     };
-    it.charge(1)?;
+    s.charge(1)?;
     let (form, idx, kind) = {
-        let s = d.web.s.borrow();
-        let i = &s.iters[&id];
+        let w = d.web.s.borrow();
+        let i = &w.iters[&id];
         (i.form, i.idx, i.kind)
     };
     let (value, done) = match pair_at(d, form, idx) {
-        None => (Value::Undefined, true),
+        None => (s.undefined(), true),
         Some((n, e)) => {
             d.web.s.borrow_mut().iters.get_mut(&id).expect("checked").idx += 1;
             let v = match kind {
-                0 => d.js_str(it, &n)?,
-                1 => ent_value(d, it, &e)?,
+                0 => d.js_str_s(s, &n)?,
+                1 => ent_value(d, s, &e)?,
                 _ => {
-                    let (n, v) = (d.js_str(it, &n)?, ent_value(d, it, &e)?);
-                    it.array_from(&[n, v])?
+                    let (n, v) = (d.js_str_s(s, &n)?, ent_value(d, s, &e)?);
+                    s.new_array(&[n, v])?
                 }
             };
             (v, false)
         }
     };
-    let o = d.obj(it, it.object_prototype())?;
-    let (kv, kd) = (d.key(it, "value")?, d.key(it, "done")?);
-    it.define_data(o, kv, value, true, true, true)?;
-    it.define_data(o, kd, Value::Bool(done), true, true, true)?;
-    Ok(Value::Object(o))
+    iter_result_s::<E>(s, value, done)
+}
+
+// ------------------------------------------------------------------------------------------ structured clone
+
+/// A serializable platform object of this file, as data: what a structured clone carries (HTML "serialization steps").
+pub(crate) enum WebClone {
+    /// A `Blob` or a `File`: the bytes are shared, not copied.
+    Blob { bytes: std::sync::Arc<[u8]>, ty: String, file: Option<(String, f64)> },
+    Key(crate::browser_subtle::Key),
+    /// A `WebAssembly.Module`: the compiled code is shared, not copied.
+    WasmModule(wasmi::Module),
+}
+
+/// The data of `o` if it is a `Blob`, a `File`, a `CryptoKey` or a `WebAssembly.Module`, with its byte cost.
+pub(crate) fn clone_out<E: Eng>(d: &Dom<E>, o: E::Obj) -> Option<(Box<dyn std::any::Any + Send>, usize)> {
+    if let Some(b) = d.web.s.borrow().blobs.get(&o) {
+        let n = b.bytes.len() + b.ty.len() + b.file.as_ref().map_or(0, |f| f.0.len());
+        return Some((Box::new(WebClone::Blob { bytes: b.bytes.clone(), ty: b.ty.clone(), file: b.file.clone() }), n));
+    }
+    if let Some(m) = crate::browser_wasm::module_data(d, o) {
+        return Some((Box::new(WebClone::WasmModule(m)), 64));
+    }
+    let k = crate::browser_subtle::key_data(d, o)?;
+    Some((Box::new(WebClone::Key(k)), 64))
+}
+
+/// A new object from what `clone_out` gave (HTML "deserialization steps").
+pub(crate) fn clone_in<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, data: &WebClone) -> Res<'s, Local<'s>> {
+    match data {
+        WebClone::Blob { bytes, ty, file } => {
+            let m = made_s(d, s)?;
+            let proto = if file.is_some() { m.file_p } else { m.blob_p };
+            new_blob_s(d, s, proto, BlobData { bytes: bytes.clone(), ty: ty.clone(), file: file.clone() })
+        }
+        WebClone::Key(k) => crate::browser_subtle::new_key(d, s, k.clone()),
+        WebClone::WasmModule(m) => crate::browser_wasm::module_obj(d, s, m),
+    }
 }

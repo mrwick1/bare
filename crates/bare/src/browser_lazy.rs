@@ -5,58 +5,44 @@
 //! accessors until they are read too. A write defines a plain data property (`window.X = 1` works as in a browser). Deviation: until the first
 //! read, `Object.getOwnPropertyDescriptor(window, 'X')` shows an accessor, not a data property.
 
+use crate::eng::{Eng, Ops, Val};
 use crate::browser::*;
-use bare_js::eval::Interp;
-use bare_js::heap::PropertyDescriptor;
-use bare_js::value::{ObjId, Value};
+use crate::browser_scoped::{old, Res, Sc};
+use bare_js_api::{Args, Attrs, Local};
 
 /// The accessor body: the setter when there is an argument, else the getter.
-pub(crate) fn lazy(d: &Dom, it: &mut Interp<'_>, name: &str, a: &[Value], ensure: fn(&Dom, &mut Interp<'_>) -> R<()>, pick: fn(&Dom) -> ObjId) -> R<Value> {
-    let g = *d.global.get().expect("installed");
-    let k = d.key(it, name)?;
-    if let Some(&v) = a.first() {
-        it.define_data(g, k, v, true, false, true)?;
-        return Ok(Value::Undefined);
+pub(crate) fn lazy<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, name: &str, a: Args<'s>, ensure: fn(&Dom<E>, &mut E::Vm) -> R<E, ()>, pick: fn(&Dom<E>) -> E::Obj) -> Res<'s, Local<'s>> {
+    let g = s.global();
+    let attrs = Attrs { writable: true, enumerable: false, configurable: true };
+    if let Some(v) = a.get(0) {
+        s.define_str(g, name, v, attrs)?;
+        return Ok(s.undefined());
     }
-    ensure(d, it)?;
-    let ctor = pick(d);
-    it.define_data(g, k, Value::Object(ctor), true, false, true)?;
-    Ok(Value::Object(ctor))
-}
-
-/// Define each name as a lazy accessor of `window`.
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>, list: &[(&str, H)]) -> R<()> {
-    let g = *d.global.get().expect("installed");
-    for &(name, h) in list {
-        let key = d.key(it, name)?;
-        let f = d.add_fn(it, h, name, 0, false)?;
-        let desc = PropertyDescriptor { get: Some(Some(f)), set: Some(Some(f)), enumerable: Some(false), configurable: Some(true), ..Default::default() };
-        if let Err(e) = it.heap.define_own_property(g, key, &desc) {
-            return Err(it.heap_error(e));
-        }
-    }
-    Ok(())
+    old::<E, _>(s, |it| ensure(d, it))?;
+    let ctor = d.obj_local(s, pick(d));
+    s.define_str(g, name, ctor, attrs)?;
+    Ok(ctor)
 }
 
 /// `fn $f` is the accessor body of the global `$name`: `$ensure` makes the interface, `$pick` gives its constructor.
 macro_rules! lazy_global {
     ($f:ident, $name:literal, $ensure:path, $pick:expr) => {
-        fn $f(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> R<Value> {
-            crate::browser_lazy::lazy(d, it, $name, a, $ensure, $pick)
+        fn $f<'s, E: Eng>(d: &Dom<E>, s: &mut $crate::browser_scoped::Sc<'s, E>, _: bare_js_api::Local<'s>, a: bare_js_api::Args<'s>) -> $crate::browser_scoped::Res<'s, bare_js_api::Local<'s>> {
+            crate::browser_lazy::lazy(d, s, $name, a, $ensure, $pick)
         }
     };
 }
 pub(crate) use lazy_global;
 
 /// `proto[Symbol.toStringTag] = name`, so `Object.prototype.toString` says `[object name]`.
-pub(crate) fn tag(d: &Dom, it: &mut Interp<'_>, proto: ObjId, name: &str) -> R<()> {
+pub(crate) fn tag<E: Eng>(d: &Dom<E>, it: &mut E::Vm, proto: E::Obj, name: &str) -> R<E, ()> {
     let g = it.global_object();
     let (ks, kt) = (d.key(it, "Symbol")?, d.key(it, "toStringTag")?);
-    let sy = it.get_value(Value::Object(g), ks)?;
-    if let Value::Symbol(s) = it.get_value(sy, kt)? {
-        // Not `js_str`: a constant of the setup is not script data, and a small `max_string_bytes` must not stop the browser.
-        let t = Value::String(it.heap.intern_str(name).map_err(|e| it.heap_error(e))?);
-        it.define_data(proto, bare_js::value::PropertyKey::Symbol(s), t, false, false, true)?;
+    let sy = it.get_value(E::obj_raw(g), ks)?;
+    if let Val::Symbol(s) = E::kind(it.get_value(sy, kt)?) {
+        // Not `js_str`: a constant of the setup is not script data, and it is not charged.
+        let t = E::str_raw(it.h_intern(name)?);
+        it.define_data(proto, E::sym_key(s), t, false, false, true)?;
     }
     Ok(())
 }

@@ -37,10 +37,15 @@
 //! - Editing: text, Backspace, Delete, Left, Right, Home, End (Shift extends the selection), Ctrl+A. Offsets are UTF-16
 //!   units, as for `selectionStart`. The value changes through `put_input_value`, the same state that `input.value` reads.
 //!
-//! A `<textarea>` is edited like a field (typing, Enter, Backspace, Delete, `maxlength`). Gaps there: Up and Down and Home and End do not
-//! move by line (Home and End go to the start and the end of the value), and the box does not wrap or scroll (`page.rs`).
+//! A `<textarea>` is edited like a field (typing, Enter, Backspace, Delete, `maxlength`). In the window, Up, Down, Home and End move by
+//! visual line (`page.rs` finds the offset and passes it with `ui_key_at`); with no window, Home and End go to the start and the end of the
+//! value and Up and Down do nothing. Ctrl+Backspace and Ctrl+Delete delete a word in a field, a textarea and an editing host. Up and Down
+//! in an editing host move to the line before or after (a block or a `<br>`) at the same column; a line that wraps is one line there.
 //!
-//! Gaps (none is faked): in a `contenteditable` host, arrows, Home and End do not move the caret; clipboard keys; Ctrl+Left/Right word moves; IME and `compositionstart`; `readonly` is honored but
+//! Clipboard keys (Ctrl+C, X, V and the Insert and Delete forms): `copy`, `cut` and `paste` events with a `DataTransfer`, then the default
+//! action. See `browser_ui/clipboard.rs`.
+//!
+//! Gaps (none is faked): in a `contenteditable` host, Up and Down do not follow soft wraps and skip a paragraph with no text; `navigator.clipboard` and a menu or mouse paste (the clipboard keys are in `browser_ui/clipboard.rs`); IME and `compositionstart`; `readonly` is honored but
 //! `type=number` does not filter text; `contextmenu`; `:hover`/`:focus` styling; radio groups in the Tab order (every
 //! radio is a stop); `<summary>` toggling; `<label>` click coordinates of the second click; `UIEvent` and `WheelEvent`.
 //!
@@ -48,15 +53,14 @@
 //! `Input::Type`, `Input::Key`) call this file through `browser_drive.rs`. A canceled `pointerdown` also skips the `mouseup`. A disabled
 //! control gets the pointer events and no mouse event. Pointer capture retargets the moves and the release to its holder.
 
+use crate::eng::{Eng, Ops};
 use crate::browser::*;
 use crate::browser_dom as nd;
+use crate::browser_scoped::*;
 use crate::browser_selection::Dir;
+use bare_js_api::{Args, Local};
 use bare_css::cascade::Change;
 use bare_html::dom::{Document, Mark, NodeData, NodeId};
-use bare_js::eval::Interp;
-use bare_js::value::{ObjId, Value};
-
-type V = R<Value>;
 
 /// Modifier keys held at the time of an event.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,6 +113,8 @@ pub(crate) struct Ui {
     pub char_code: u32,
     pub data: Option<String>,
     pub input_type: String,
+    /// The points of the target range of a `beforeinput` on an editing host (`getTargetRanges`).
+    pub targets: Option<(NodeId, u32, NodeId, u32)>,
     /// A `PointerEvent` made by script. `None`: the mouse of the window (`PointerData::MOUSE`).
     pub pointer: Option<Box<PointerData>>,
     /// Coordinates keep their fraction (a `PointerEvent`); a `MouseEvent` floors them, as Chrome does.
@@ -156,36 +162,69 @@ pub(crate) struct UiState {
     nomouse: bool,
     /// A drag that selects text: the text field and the offset where the press fell (the anchor).
     pub(crate) sel_drag: Option<(NodeId, u32)>,
+    /// Where the window put the caret for the key that runs now (`ui_key_at`): the end of a visual line of a textarea.
+    line_caret: Option<u32>,
     /// The last user input was the pointer, not a key: a focus that follows it shows no focus ring (`:focus-visible`), except in a text field.
     pub(crate) by_pointer: bool,
+    /// The helper of `shims/clipboard.js` (`browser_ui/clipboard.rs`), once the shim ran.
+    pub(crate) clip: Option<bare_js_api::Persistent>,
+    /// The helper of `shims/touch.js` (`browser_ui/touch.rs`), once the shim ran.
+    pub(crate) touch: Option<bare_js_api::Persistent>,
+    /// The object of `shims/geolocation.js` (`browser_geolocation.rs`), once the shim ran.
+    pub(crate) geo: Option<bare_js_api::Persistent>,
+    /// What the last copy or cut put on the clipboard, for the window to take (`Browser::take_clipboard`).
+    pub(crate) clip_out: Option<Vec<(String, Vec<u8>)>>,
+    /// The last key was a paste: the window must read the clipboard and call `Browser::ui_paste`.
+    pub(crate) paste_wanted: bool,
+    /// The `DataTransfer` of the paste that runs, for `InputEvent.dataTransfer` of its `beforeinput` and `input`.
+    pub(crate) paste_dt: Option<bare_js_api::Persistent>,
+    /// The HTML drag that runs (`browser_ui/drag.rs`).
+    pub(crate) drag: Option<drag::Drag>,
 }
+
+mod clipboard;
+pub(crate) mod drag;
+mod touch;
 
 // ------------------------------------------------------------------------------------------ getters
 
-pub(crate) fn with_ui<T>(d: &Dom, it: &mut Interp<'_>, this: Value, f: impl FnOnce(&EventState, &Ui) -> T) -> R<T> {
-    let o = d.event_of(it, this)?;
+/// A traced value of the UI event `this`, or `null` when `f` gives none.
+pub(crate) fn ui_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, f: impl for<'a> FnOnce(&'a EventState<E>) -> Option<&'a bare_js_api::Traced<E::Raw>>) -> Res<'s, Local<'s>> {
+    with_ui(d, s, this, |_, _| ())?;
+    let o = d.event_of_s(s, this)?;
+    let st = d.st.borrow();
+    Ok(match f(&st.events[&o]) {
+        Some(v) => s.traced(v),
+        None => s.null(),
+    })
+}
+
+pub(crate) fn with_ui<'s, T, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, f: impl FnOnce(&EventState<E>, &Ui) -> T) -> Res<'s, T> {
+    let o = d.event_of_s(s, this)?;
     let st = d.st.borrow();
     let e = &st.events[&o];
     match &e.ui {
         Some(u) => Ok(f(e, u)),
         None => {
             drop(st);
-            Err(it.type_error("Illegal invocation"))
+            Err(s.type_error("Illegal invocation"))
         }
     }
 }
 
 macro_rules! num {
     ($name:ident, |$u:ident| $e:expr) => {
-        pub(crate) fn $name(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-            with_ui(d, it, this, |_, $u| Value::Number($e as f64))
+        pub(crate) fn $name<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+            let n = with_ui(d, s, this, |_, $u| $e as f64)?;
+            Ok(s.number(n))
         }
     };
 }
 macro_rules! flag {
     ($name:ident, |$u:ident| $e:expr) => {
-        pub(crate) fn $name(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-            with_ui(d, it, this, |_, $u| Value::Bool($e))
+        pub(crate) fn $name<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+            let b = with_ui(d, s, this, |_, $u| $e)?;
+            Ok(s.boolean(b))
         }
     };
 }
@@ -220,40 +259,39 @@ impl PointerData {
     pub(crate) const MOUSE: PointerData = PointerData { id: 1, width: 1.0, height: 1.0, pressure: 0.0, tangential: 0.0, tilt: (0, 0), twist: 0, kind: String::new(), primary: true };
 }
 
-pub(crate) fn related(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    with_ui(d, it, this, |e, _| e.related)
+pub(crate) fn related<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    ui_value(d, s, this, |e| Some(&e.related))
 }
 
-pub(crate) fn pointer_type(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let k = with_ui(d, it, this, |_, u| u.pointer.as_ref().map_or("mouse".to_string(), |p| p.kind.clone()))?;
-    d.js_str(it, &k)
+pub(crate) fn pointer_type<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let k = with_ui(d, s, this, |_, u| u.pointer.as_ref().map_or("mouse".to_string(), |p| p.kind.clone()))?;
+    d.js_str_s(s, &k)
 }
 
-fn text_of(d: &Dom, it: &mut Interp<'_>, this: Value, f: impl FnOnce(&Ui) -> String) -> V {
-    let s = with_ui(d, it, this, |_, u| f(u))?;
-    d.js_str(it, &s)
+fn text_of<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, f: impl FnOnce(&Ui) -> String) -> Res<'s, Local<'s>> {
+    let t = with_ui(d, s, this, |_, u| f(u))?;
+    d.js_str_s(s, &t)
 }
 
-pub(crate) fn key(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    text_of(d, it, this, |u| u.key.clone())
+pub(crate) fn key<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    text_of(d, s, this, |u| u.key.clone())
 }
 
-pub(crate) fn code(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    text_of(d, it, this, |u| u.code.clone())
+pub(crate) fn code<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    text_of(d, s, this, |u| u.code.clone())
 }
 
-pub(crate) fn input_type(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    text_of(d, it, this, |u| u.input_type.clone())
+pub(crate) fn input_type<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    text_of(d, s, this, |u| u.input_type.clone())
 }
 
-pub(crate) fn data(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    match with_ui(d, it, this, |_, u| u.data.clone())? {
-        Some(s) => d.js_str(it, &s),
-        None => Ok(Value::Null),
+pub(crate) fn data<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    match with_ui(d, s, this, |_, u| u.data.clone())? {
+        Some(t) => d.js_str_s(s, &t),
+        None => Ok(s.null()),
     }
 }
 
-/// The legacy `keyCode`: the ASCII code of a letter or a digit, and the codes of the keys that scripts test.
 fn key_code_of(key: &str, code: &str) -> u32 {
     match key {
         "Backspace" => 8,
@@ -325,35 +363,35 @@ fn text_kind(kind: &str) -> bool {
     matches!(kind, "text" | "search" | "tel" | "url" | "email" | "password" | "number")
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     fn bump(&self) {
         self.st.borrow_mut().ui.epoch += 1;
     }
 
     /// A `Ui` event at `target`. Gives whether it was not canceled.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn fire_ui(&self, it: &mut Interp<'_>, target: NodeId, ty: &str, proto: ObjId, bubbles: bool, cancelable: bool, mut ui: Ui, related: Option<NodeId>) -> R<bool> {
+    pub(crate) fn fire_ui(&self, it: &mut E::Vm, target: NodeId, ty: &str, proto: E::Obj, bubbles: bool, cancelable: bool, mut ui: Ui, related: Option<NodeId>) -> R<E, bool> {
         self.ensure_ui_ext(it)?;
         let sc = self.page_offset();
         (ui.screen, ui.page, ui.view) = ((ui.x, ui.y), (ui.x + sc.0, ui.y + sc.1), true);
         let ev = self.new_event_proto(it, ty, bubbles, cancelable, true, proto)?;
         let rel = match related {
             Some(r) => self.wrap(it, r)?,
-            None => Value::Null,
+            None => E::null(),
         };
         {
             let mut st = self.st.borrow_mut();
             let e = st.events.get_mut(&ev).expect("just made");
             e.ui = Some(Box::new(ui));
             e.trusted = true;
-            e.related = rel;
+            it.store_value(&mut e.related, rel);
         }
         self.dispatch(it, Target::Node(target), ev)
     }
 
     /// A pointer or mouse event. `ty` starts with `pointer` for a `PointerEvent`; `click` is one too (as in Chrome).
     #[allow(clippy::too_many_arguments)]
-    fn mouse_ev(&self, it: &mut Interp<'_>, target: NodeId, ty: &str, p: &Pointer, button: i16, buttons: u16, detail: u32, related: Option<NodeId>) -> R<bool> {
+    fn mouse_ev(&self, it: &mut E::Vm, target: NodeId, ty: &str, p: &Pointer, button: i16, buttons: u16, detail: u32, related: Option<NodeId>) -> R<E, bool> {
         let pointer = ty.starts_with("pointer") || matches!(ty, "click" | "auxclick");
         let enter_leave = ty.ends_with("enter") || ty.ends_with("leave");
         let proto = if pointer { self.p().pointer } else { self.p().mouse };
@@ -382,7 +420,7 @@ impl Dom {
         std::iter::successors(n, |&c| doc.parent(c)).collect()
     }
 
-    fn body_or_root(&self, it: &mut Interp<'_>) -> R<NodeId> {
+    fn body_or_root(&self, it: &mut E::Vm) -> R<E, NodeId> {
         let root = self.doc.borrow().root();
         Ok(self.query(it, root, "body", false)?.into_iter().next().unwrap_or(root))
     }
@@ -400,7 +438,7 @@ impl Dom {
 
     // ------------------------------------------------------------------ pointer
 
-    pub(crate) fn ui_move(&self, it: &mut Interp<'_>, to: Option<NodeId>, p: &Pointer) -> R<()> {
+    pub(crate) fn ui_move(&self, it: &mut E::Vm, to: Option<NodeId>, p: &Pointer) -> R<E, ()> {
         let (captured, old) = {
             let mut st = self.st.borrow_mut();
             let last = st.ui.last_pos.replace((p.x, p.y));
@@ -424,7 +462,7 @@ impl Dom {
     }
 
     /// The boundary events of a pointer that went from `old` to `to`, for the pointer and then the mouse: out, leave, over, enter.
-    fn pointer_boundary(&self, it: &mut Interp<'_>, old: Option<NodeId>, to: Option<NodeId>, p: &Pointer) -> R<()> {
+    fn pointer_boundary(&self, it: &mut E::Vm, old: Option<NodeId>, to: Option<NodeId>, p: &Pointer) -> R<E, ()> {
         let (oc, nc) = (self.chain(old), self.chain(to));
         for (out, over, leave, enter, move_button) in [("pointerout", "pointerover", "pointerleave", "pointerenter", -1), ("mouseout", "mouseover", "mouseleave", "mouseenter", 0)] {
             if let Some(o) = old {
@@ -448,7 +486,7 @@ impl Dom {
     }
 
     /// The pointer did not move, but the page under it changed: Chrome sends the boundary events (no move) to what is under it now.
-    pub(crate) fn ui_settle(&self, it: &mut Interp<'_>, to: Option<NodeId>, p: &Pointer) -> R<()> {
+    pub(crate) fn ui_settle(&self, it: &mut E::Vm, to: Option<NodeId>, p: &Pointer) -> R<E, ()> {
         let old = self.st.borrow().ui.hover;
         if old == to || self.st.borrow().ui.capture.is_some() {
             return Ok(());
@@ -467,7 +505,7 @@ impl Dom {
 
     /// The pointer capture steps (Pointer Events 3, "process pending pointer capture"): `lostpointercapture` at the old holder and
     /// `gotpointercapture` at the new one, before the next pointer event. They carry the fields of that event (`button`).
-    fn capture_events(&self, it: &mut Interp<'_>, p: &Pointer, button: i16) -> R<()> {
+    fn capture_events(&self, it: &mut E::Vm, p: &Pointer, button: i16) -> R<E, ()> {
         let (want, have) = {
             let st = self.st.borrow();
             (st.ui.capture, st.ui.captured)
@@ -485,7 +523,7 @@ impl Dom {
         Ok(())
     }
 
-    pub(crate) fn ui_leave(&self, it: &mut Interp<'_>, p: &Pointer) -> R<()> {
+    pub(crate) fn ui_leave(&self, it: &mut E::Vm, p: &Pointer) -> R<E, ()> {
         let old = self.st.borrow().ui.hover;
         self.hover_to(None);
         if let Some(o) = old {
@@ -501,7 +539,7 @@ impl Dom {
         Ok(())
     }
 
-    pub(crate) fn ui_button(&self, it: &mut Interp<'_>, target: Option<NodeId>, p: &Pointer, button: u8, pressed: bool, caret: Option<u32>) -> R<()> {
+    pub(crate) fn ui_button(&self, it: &mut E::Vm, target: Option<NodeId>, p: &Pointer, button: u8, pressed: bool, caret: Option<u32>) -> R<E, ()> {
         self.st.borrow_mut().ui.held = p.buttons;
         if !pressed && button == 0 {
             self.st.borrow_mut().ui.sel_drag = None;
@@ -578,7 +616,7 @@ impl Dom {
     }
 
     /// The focus change of a press: the nearest focusable ancestor gets focus, or the page loses it.
-    fn focus_by_press(&self, it: &mut Interp<'_>, t: NodeId, caret: Option<u32>, count: u32, at: (f64, f64)) -> R<()> {
+    fn focus_by_press(&self, it: &mut E::Vm, t: NodeId, caret: Option<u32>, count: u32, at: (f64, f64)) -> R<E, ()> {
         let mut to = None;
         for n in self.chain(Some(t)) {
             if self.focusable(it, n)? {
@@ -629,7 +667,7 @@ impl Dom {
     }
 
     /// The pointer moved with the button down after a press in a text field: the selection runs from the press to `caret`.
-    pub(crate) fn drag_select(&self, it: &mut Interp<'_>, caret: u32) -> R<()> {
+    pub(crate) fn drag_select(&self, it: &mut E::Vm, caret: u32) -> R<E, ()> {
         let Some((f, anchor)) = self.st.borrow().ui.sel_drag else { return Ok(()) };
         if self.current_focus(it)? != Some(f) {
             self.st.borrow_mut().ui.sel_drag = None;
@@ -640,7 +678,7 @@ impl Dom {
     }
 
     /// A field that the user edited gets its `change` event when focus leaves it (`to` is the new focus).
-    fn commit_if_edited(&self, it: &mut Interp<'_>, to: Option<NodeId>) -> R<()> {
+    fn commit_if_edited(&self, it: &mut E::Vm, to: Option<NodeId>) -> R<E, ()> {
         let Some(f) = self.current_focus(it)? else { return Ok(()) };
         if Some(f) != to {
             self.fire_change(it, f)?;
@@ -648,7 +686,7 @@ impl Dom {
         Ok(())
     }
 
-    fn fire_change(&self, it: &mut Interp<'_>, f: NodeId) -> R<()> {
+    fn fire_change(&self, it: &mut E::Vm, f: NodeId) -> R<E, ()> {
         let before = self.st.borrow_mut().inputs.get_mut(&f).and_then(|i| i.edited.take());
         if before.is_some_and(|b| self.input_value_of(f).as_deref() != Some(b.as_str())) {
             self.fire_plain(it, f, "change")?;
@@ -657,7 +695,7 @@ impl Dom {
     }
 
     /// A trusted plain `Event` that bubbles (`input` of a checkbox, `change`).
-    pub(crate) fn fire_plain(&self, it: &mut Interp<'_>, n: NodeId, ty: &str) -> R<bool> {
+    pub(crate) fn fire_plain(&self, it: &mut E::Vm, n: NodeId, ty: &str) -> R<E, bool> {
         let ev = self.new_event(it, ty, true, false, true, None)?;
         self.st.borrow_mut().events.get_mut(&ev).expect("just made").trusted = true;
         self.dispatch(it, Target::Node(n), ev)
@@ -667,7 +705,7 @@ impl Dom {
 
     /// Before the click event: a checkbox or a radio takes its new state (HTML "legacy-pre-activation behavior").
     /// Gives what undoes it.
-    pub(crate) fn pre_activate(&self, it: &mut Interp<'_>, t: NodeId) -> R<Option<Vec<(NodeId, bool)>>> {
+    pub(crate) fn pre_activate(&self, it: &mut E::Vm, t: NodeId) -> R<E, Option<Vec<(NodeId, bool)>>> {
         let kind = self.input_kind_of(t);
         if !matches!(kind, Some("checkbox" | "radio")) {
             return Ok(None);
@@ -687,7 +725,7 @@ impl Dom {
     }
 
     /// The other radios of the group of `t`: same `name`, same form owner, same tree.
-    pub(crate) fn radio_group(&self, it: &mut Interp<'_>, t: NodeId) -> R<Vec<NodeId>> {
+    pub(crate) fn radio_group(&self, it: &mut E::Vm, t: NodeId) -> R<E, Vec<NodeId>> {
         let (name, root) = {
             let doc = self.doc.borrow();
             let Some(name) = attr(&doc, t, "name").filter(|s| !s.is_empty()).map(str::to_string) else { return Ok(Vec::new()) };
@@ -716,7 +754,7 @@ impl Dom {
     }
 
     /// After the click event, for a click that the window made: the activation behavior of `t`.
-    pub(crate) fn ui_activate(&self, it: &mut Interp<'_>, t: NodeId, canceled: bool, undo: Option<Vec<(NodeId, bool)>>, ui: &Ui) -> R<()> {
+    pub(crate) fn ui_activate(&self, it: &mut E::Vm, t: NodeId, canceled: bool, undo: Option<Vec<(NodeId, bool)>>, ui: &Ui) -> R<E, ()> {
         if let Some(undo) = undo {
             if canceled {
                 for (n, c) in undo {
@@ -747,7 +785,7 @@ impl Dom {
 
     /// The activation behavior of a link `a` with `href`: save the target (`download`), hand a new tab to the driver, or navigate.
     /// False when `t` is not such a link.
-    pub(crate) fn follow_link(&self, it: &mut Interp<'_>, t: NodeId) -> R<bool> {
+    pub(crate) fn follow_link(&self, it: &mut E::Vm, t: NodeId) -> R<E, bool> {
         let (href, blank) = {
             let doc = self.doc.borrow();
             let a = is_tag(&doc, t, "a");
@@ -758,7 +796,7 @@ impl Dom {
             return Ok(true);
         }
         // A driver that wants tabs (`agent.rs`) gets the URL; the page stays.
-        if blank && self.resolve_http(&h).is_some_and(|u| crate::agent::tab(&u)) {
+        if blank && self.resolve_http(&h).is_some_and(|u| crate::agent::tab(&u, None)) {
             return Ok(true);
         }
         self.navigate_href(it, &h)?;
@@ -771,7 +809,7 @@ impl Dom {
 
     // ------------------------------------------------------------------ keyboard
 
-    fn key_ev(&self, it: &mut Interp<'_>, target: NodeId, ty: &str, k: &KeyInput) -> R<bool> {
+    fn key_ev(&self, it: &mut E::Vm, target: NodeId, ty: &str, k: &KeyInput) -> R<E, bool> {
         // keyCode: the legacy code of the key. A `keypress` carries the character instead (`charCode`, and `keyCode` the same).
         let char_code = if ty == "keypress" { k.text.as_deref().and_then(|t| t.chars().next()).map_or(13, |c| c as u32) } else { 0 };
         let key_code = if ty == "keypress" { char_code } else { key_code_of(&k.key, &k.code) };
@@ -786,8 +824,10 @@ impl Dom {
     }
 
     /// `beforeinput` (cancelable) or `input`.
-    fn input_ev(&self, it: &mut Interp<'_>, target: NodeId, ty: &str, kind: &str, data: Option<&str>) -> R<bool> {
-        let ui = Ui { data: data.map(str::to_string), input_type: kind.to_string(), ..Ui::default() };
+    fn input_ev(&self, it: &mut E::Vm, target: NodeId, ty: &str, kind: &str, data: Option<&str>) -> R<E, bool> {
+        // Chrome gives the range that the edit replaces in an editing host, and no range in a text field.
+        let targets = if ty == "beforeinput" && self.editing_host(target).is_some() { crate::browser_range::sel_points(self) } else { None };
+        let ui = Ui { data: data.map(str::to_string), input_type: kind.to_string(), targets, ..Ui::default() };
         self.fire_ui(it, target, ty, self.p().inputev, true, ty == "beforeinput", ui, None)
     }
 
@@ -795,14 +835,14 @@ impl Dom {
         Ui::default()
     }
 
-    fn focus_target(&self, it: &mut Interp<'_>) -> R<NodeId> {
+    fn focus_target(&self, it: &mut E::Vm) -> R<E, NodeId> {
         match self.current_focus(it)? {
             Some(f) => Ok(f),
             None => self.body_or_root(it),
         }
     }
 
-    pub(crate) fn ui_key(&self, it: &mut Interp<'_>, k: &KeyInput, down: bool) -> R<()> {
+    pub(crate) fn ui_key(&self, it: &mut E::Vm, k: &KeyInput, down: bool) -> R<E, ()> {
         let t = self.focus_target(it)?;
         if down {
             self.st.borrow_mut().ui.by_pointer = false;
@@ -823,7 +863,10 @@ impl Dom {
         Ok(())
     }
 
-    fn key_default(&self, it: &mut Interp<'_>, k: &KeyInput) -> R<()> {
+    fn key_default(&self, it: &mut E::Vm, k: &KeyInput) -> R<E, ()> {
+        if let Some(cmd) = clipboard::command(k) {
+            return self.clip_key(it, cmd);
+        }
         let focus = self.current_focus(it)?;
         let t = self.focus_target(it)?;
         let edit = focus.filter(|&f| self.editable(f));
@@ -859,10 +902,19 @@ impl Dom {
             }
             "Backspace" | "Delete" if edit.is_some() => {
                 let f = edit.expect("checked");
-                self.edit(it, f, if k.key == "Backspace" { "deleteContentBackward" } else { "deleteContentForward" }, None)?;
+                let word = m.ctrl && !m.alt && !m.meta;
+                self.edit(it, f, match (k.key == "Backspace", word) {
+                    (true, false) => "deleteContentBackward",
+                    (false, false) => "deleteContentForward",
+                    (true, true) => "deleteWordBackward",
+                    (false, true) => "deleteWordForward",
+                }, None)?;
             }
             "ArrowLeft" | "ArrowRight" | "Home" | "End" if focus.is_some_and(|f| self.selection_applies(f)) => {
                 self.move_caret(it, focus.expect("checked"), &k.key, m.shift, m.ctrl)?;
+            }
+            "ArrowUp" | "ArrowDown" if !(m.ctrl || m.alt || m.meta) && self.st.borrow().ui.line_caret.is_some() && focus.is_some_and(|f| self.selection_applies(f)) => {
+                self.move_caret(it, focus.expect("checked"), &k.key, m.shift, false)?;
             }
             "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "PageUp" | "PageDown" | "Home" | "End" if !(m.ctrl || m.alt || m.meta || matches!(k.key.as_str(), "ArrowUp" | "ArrowDown") && edit.is_some()) => {
                 use crate::browser_scroll::ScrollKey as S;
@@ -916,7 +968,7 @@ impl Dom {
     /// A key at the focused element `f` inside an editing host (`contenteditable`): text, Enter, Backspace, Delete and Ctrl+A edit the
     /// tree at the selection (`browser_editing.rs`). `beforeinput` fires at the host first and can cancel; the edit fires `input`.
     /// False when the key is not an editing key, so that the other rules run.
-    fn host_key(&self, it: &mut Interp<'_>, f: NodeId, k: &KeyInput) -> R<bool> {
+    fn host_key(&self, it: &mut E::Vm, f: NodeId, k: &KeyInput) -> R<E, bool> {
         let m = k.mods;
         let host = self.editing_host(f).expect("checked");
         // Control+B, +I and +U (Meta on macOS) run the format command as the default action of the key.
@@ -936,23 +988,24 @@ impl Dom {
         if m.alt || m.meta {
             return Ok(false);
         }
-        // Shift with an arrow, Home or End extends the selection (Control: by word, or to the end of the host).
-        if m.shift && matches!(k.key.as_str(), "ArrowLeft" | "ArrowRight" | "Home" | "End") {
+        // An arrow, Home or End moves the caret; Shift extends the selection (Control: by word, or to the end of the host).
+        if matches!(k.key.as_str(), "ArrowLeft" | "ArrowRight" | "Home" | "End") || matches!(k.key.as_str(), "ArrowUp" | "ArrowDown") && !m.ctrl {
             self.caret_into_host(it, f)?;
-            let fwd = matches!(k.key.as_str(), "ArrowRight" | "End");
+            let fwd = matches!(k.key.as_str(), "ArrowRight" | "ArrowDown" | "End");
             let gran = match (k.key.as_str(), m.ctrl) {
+                ("ArrowUp" | "ArrowDown", _) => "line",
                 ("ArrowLeft" | "ArrowRight", false) => "character",
                 ("ArrowLeft" | "ArrowRight", true) => "word",
                 (_, false) => "lineboundary",
                 _ => "documentboundary",
             };
-            self.modify_selection(it, "extend", if fwd { "forward" } else { "backward" }, gran)?;
+            self.modify_selection(it, if m.shift { "extend" } else { "move" }, if fwd { "forward" } else { "backward" }, gran)?;
             return Ok(true);
         }
         let (kind, text) = match k.key.as_str() {
             "Enter" => (if m.shift { "insertLineBreak" } else { "insertParagraph" }, None),
-            "Backspace" => ("deleteContentBackward", None),
-            "Delete" => ("deleteContentForward", None),
+            "Backspace" => (if m.ctrl { "deleteWordBackward" } else { "deleteContentBackward" }, None),
+            "Delete" => (if m.ctrl { "deleteWordForward" } else { "deleteContentForward" }, None),
             "a" | "A" if m.ctrl => {
                 self.caret_into_host(it, f)?;
                 self.select_all(it)?;
@@ -976,6 +1029,12 @@ impl Dom {
             "insertParagraph" => self.insert_paragraph(it)?,
             "insertLineBreak" => self.insert_line_break(it)?,
             "deleteContentBackward" => self.delete_back(it)?,
+            // A word: select it, then delete the selection.
+            "deleteWordBackward" | "deleteWordForward" => {
+                let back = kind == "deleteWordBackward";
+                self.modify_selection(it, "extend", if back { "backward" } else { "forward" }, "word")?;
+                if back { self.delete_back(it)? } else { self.delete_forward(it)? }
+            }
             _ => self.delete_forward(it)?,
         };
         Ok(true)
@@ -984,7 +1043,7 @@ impl Dom {
     /// Insert `text` at the focused element as one edit, as Chrome's `Input.insertText` does (the call of Playwright `fill`): no key events,
     /// `beforeinput` (cancelable), the change, then `input`, all with `inputType` `insertText` and the whole text as `data`. A line feed is text,
     /// not Enter. A field cuts the text to its `maxlength`. Nothing happens when no editable element has the focus.
-    fn insert_at_focus(&self, it: &mut Interp<'_>, text: &str) -> R<()> {
+    fn insert_at_focus(&self, it: &mut E::Vm, text: &str) -> R<E, ()> {
         let Some(f) = self.current_focus(it)? else { return Ok(()) };
         if let Some(host) = self.editing_host(f) {
             self.caret_into_host(it, f)?;
@@ -998,13 +1057,15 @@ impl Dom {
     }
 
     /// Change the value of field `n` as `kind` says, with the events of Chrome.
-    fn edit(&self, it: &mut Interp<'_>, n: NodeId, kind: &str, text: Option<&str>) -> R<()> {
+    fn edit(&self, it: &mut E::Vm, n: NodeId, kind: &str, text: Option<&str>) -> R<E, ()> {
         let Some(sel) = self.edit_sel(n)? else { return Ok(()) };
         let value = self.input_value_of(n).unwrap_or_default();
         let (from, to) = match kind {
             _ if sel.start != sel.end => (sel.start, sel.end),
             "deleteContentBackward" => (prev_off(&value, sel.start), sel.start),
             "deleteContentForward" => (sel.start, next_off(&value, sel.start)),
+            "deleteWordBackward" => (word_move(&value, sel.start, false), sel.start),
+            "deleteWordForward" => (sel.start, word_move(&value, sel.start, true)),
             _ => (sel.start, sel.end),
         };
         if !kind.starts_with("insert") && from == to {
@@ -1013,7 +1074,7 @@ impl Dom {
         // `maxlength`: the typed text is cut to fit, and nothing happens when none of it fits.
         let fitted;
         let text = match (kind, text, self.max_length(n)) {
-            ("insertText" | "insertLineBreak", Some(t), Some(max)) => {
+            ("insertText" | "insertLineBreak" | "insertFromPaste", Some(t), Some(max)) => {
                 fitted = crate::browser_submit::fit_units(t, max.saturating_sub(u16_len(&value) - (to - from)));
                 if fitted.is_empty() {
                     return Ok(());
@@ -1047,12 +1108,13 @@ impl Dom {
         Ok(())
     }
 
-    fn move_caret(&self, it: &mut Interp<'_>, n: NodeId, key: &str, extend: bool, word: bool) -> R<()> {
+    fn move_caret(&self, it: &mut E::Vm, n: NodeId, key: &str, extend: bool, word: bool) -> R<E, ()> {
         let Some((sel, len)) = self.effective(None, n)? else { return Ok(()) };
         let value = self.input_value_of(n).unwrap_or_default();
         // The selection has an anchor and a focus end: Shift moves the focus end.
         let (anchor, focus) = if sel.dir == Dir::Backward { (sel.end, sel.start) } else { (sel.start, sel.end) };
         let (left, right) = (key == "ArrowLeft", key == "ArrowRight");
+        let line = self.st.borrow().ui.line_caret;
         let focus = match key {
             _ if !extend && sel.start != sel.end && (left || right) => {
                 let c = if left { sel.start } else { sel.end };
@@ -1062,6 +1124,7 @@ impl Dom {
             "ArrowRight" if word => word_move(&value, focus, true),
             "ArrowLeft" => prev_off(&value, focus),
             "ArrowRight" => next_off(&value, focus),
+            _ if line.is_some() => line.expect("checked").min(len),
             "Home" => 0,
             _ => len,
         };
@@ -1073,7 +1136,7 @@ impl Dom {
     }
 
     /// Implicit submission: a click on the default button of the form of field `n`.
-    fn implicit_submit(&self, it: &mut Interp<'_>, n: NodeId) -> R<()> {
+    fn implicit_submit(&self, it: &mut E::Vm, n: NodeId) -> R<E, ()> {
         let Some(form) = self.form_owner(it, n)? else { return Ok(()) };
         let (button, fields) = {
             let doc = self.doc.borrow();
@@ -1097,7 +1160,7 @@ impl Dom {
     }
 
     /// Tab order: positive `tabindex` ascending, then the rest in tree order. Negative `tabindex` is skipped.
-    fn tab_order(&self, it: &mut Interp<'_>) -> R<Vec<NodeId>> {
+    fn tab_order(&self, it: &mut E::Vm) -> R<E, Vec<NodeId>> {
         let (mut positive, mut zero) = (Vec::<(i64, NodeId)>::new(), Vec::new());
         let root = self.doc.borrow().root();
         let nodes: Vec<NodeId> = {
@@ -1126,7 +1189,7 @@ impl Dom {
         Ok(positive.into_iter().map(|p| p.1).chain(zero).collect())
     }
 
-    fn tab(&self, it: &mut Interp<'_>, from: Option<NodeId>, back: bool) -> R<()> {
+    fn tab(&self, it: &mut E::Vm, from: Option<NodeId>, back: bool) -> R<E, ()> {
         let order = self.tab_order(it)?;
         if order.is_empty() {
             return Ok(());
@@ -1187,7 +1250,7 @@ pub(crate) fn chains(doc: &Document) -> [Vec<NodeId>; 3] {
     [u.hover, u.active, u.focus].map(|n| std::iter::successors(n, |&p| doc.parent(p).or_else(|| doc.shadow_host(p))).filter(|&p| matches!(doc.data(p), NodeData::Element { .. })).collect())
 }
 
-impl Browser {
+impl<E: Eng> Browser<E> {
     /// See `Dom::listened`.
     pub fn listened(&self, types: &[&str]) -> std::collections::HashSet<NodeId> {
         self.dom.listened(types)
@@ -1195,9 +1258,9 @@ impl Browser {
 
     /// Cascade and lay out the page now, with the caps of `getComputedStyle` and `offsetWidth` (a linked style sheet that
     /// was not supplied is `Unsupported`, as there).
-    pub fn render(&mut self) -> R<Frame> {
+    pub fn render(&mut self) -> R<E, Frame> {
         let dom = self.dom.clone();
-        self.it.host_scope(|it| {
+        self.it.host_scope_o(|it| {
             let styles = dom.cascade_now(it)?;
             let (layout, areas, bars) = dom.layout_areas(it, &styles, None)?;
             // A page that got shorter (or a box that is not a container now) puts its offsets back in range.
@@ -1207,9 +1270,9 @@ impl Browser {
     }
 
     /// The cascade of a window frame, with no layout. It keeps what `refresh` needs, and the document logs its changes from now on.
-    pub fn restyle(&mut self) -> R<std::rc::Rc<bare_css::cascade::Styles>> {
+    pub fn restyle(&mut self) -> R<E, std::rc::Rc<bare_css::cascade::Styles>> {
         let dom = self.dom.clone();
-        let styles = self.it.host_scope(|it| dom.cascade_frame(it))?;
+        let styles = self.it.host_scope_o(|it| dom.cascade_frame(it))?;
         let mut doc = dom.doc.borrow_mut();
         doc.track_damage(bare_html::dom::DAMAGE_FRAME);
         Ok(styles)
@@ -1217,7 +1280,7 @@ impl Browser {
 
     /// The window frame with `styles`, the cascade of the page now (`restyle`). Its layout keeps what the next `refresh` can use again.
     /// The new layout writes in the memory of `old`, the frame that this one replaces.
-    pub fn render_with(&mut self, styles: std::rc::Rc<bare_css::cascade::Styles>, old: Option<Frame>) -> R<Frame> {
+    pub fn render_with(&mut self, styles: std::rc::Rc<bare_css::cascade::Styles>, old: Option<Frame>) -> R<E, Frame> {
         let dom = self.dom.clone();
         let since = Some((dom.rule_builds(), chains(&dom.doc.borrow())));
         let kept = old.and_then(|f| {
@@ -1225,7 +1288,7 @@ impl Browser {
             k.recycle(f.layout.fragments);
             Some(k)
         });
-        self.it.host_scope(|it| {
+        self.it.host_scope_o(|it| {
             let (layout, areas, bars) = dom.layout_areas(it, &styles, Some((kept, None)))?;
             dom.clamp_scroll(&styles, &layout, &areas, bars);
             Ok(Frame { styles, layout, areas, bars, since })
@@ -1235,6 +1298,8 @@ impl Browser {
     /// The window frame `f` keeps `styles` (a new `restyle`), with the same layout: the new styles differ from the old ones only in
     /// what layout does not read. `refresh` can update it after this.
     pub fn restyle_frame(&mut self, f: &mut Frame, styles: std::rc::Rc<bare_css::cascade::Styles>) {
+        // The kept layout has the `::before` and `::after` nodes: the new styles must give their styles too.
+        bare_css::generated::sync(&mut self.dom.doc.borrow_mut(), &styles);
         f.styles = styles;
         f.since = Some((self.dom.rule_builds(), chains(&self.dom.doc.borrow())));
     }
@@ -1243,17 +1308,18 @@ impl Browser {
     /// that layout does not read: the layout stays) or `Layout`. Only the elements that the changes can reach are styled again
     /// (`Dom::restyle_frame`), and layout lays out again only the changed boxes and their ancestors (`bare_layout::layout_kept`).
     /// `None` when it cannot: `f` is as it was, and the caller makes a new frame. On an error `f` is not usable.
-    pub fn refresh(&mut self, f: &mut Frame) -> R<Option<Change>> {
+    pub fn refresh(&mut self, f: &mut Frame) -> R<E, Option<Change>> {
         let Some((builds, old)) = f.since.take() else { return Ok(None) };
         let dom = self.dom.clone();
         let Some(marks) = dom.doc.borrow_mut().take_damage(bare_html::dom::DAMAGE_FRAME) else { return Ok(None) };
-        self.it.host_scope(|it| {
+        self.it.host_scope_o(|it| {
             let new = chains(&dom.doc.borrow());
             let Some(changed) = dom.restyle_frame(it, &mut f.styles, builds, &marks, &old, &new)? else { return Ok(None) };
             f.since = Some((builds, new));
             let doc = dom.doc.borrow();
             // The boxes that layout must lay out again: the changed ones and all their ancestors.
             let mut dirty: Vec<bool> = Vec::new();
+            let shadowed = doc.has_shadow_roots();
             let mut seed = |n: NodeId| {
                 if dirty.is_empty() {
                     dirty.resize(doc.len(), false);
@@ -1263,8 +1329,26 @@ impl Browser {
                     dirty[c.index()] = true;
                     cur = doc.parent(c);
                 }
+                if shadowed {
+                    // The boxes are in the flat tree: up through the slot that takes a node, and from a shadow root to its host. The walk
+                    // above stops at a shadow root, so this one goes on past nodes that are dirty already.
+                    let mut cur = Some(n);
+                    while let Some(c) = cur {
+                        dirty[c.index()] = true;
+                        cur = doc.flat_parent(c).or_else(|| doc.parent(c).and_then(|p| doc.shadow_host(p)));
+                    }
+                }
             };
             for m in &marks {
+                if let Some(host) = bare_css::cascade::slot_host(&doc, *m) {
+                    // The nodes that the slots take move: their old boxes are anywhere in the host.
+                    let mut all = vec![host];
+                    while let Some(n) = all.pop() {
+                        seed(n);
+                        all.extend(doc.children(n));
+                        all.extend(doc.shadow_root(n).into_iter().flat_map(|r| doc.children(r)));
+                    }
+                }
                 match *m {
                     // A node that moved inside its parent is laid out again too.
                     Mark::Link { parent, node } => {
@@ -1287,6 +1371,9 @@ impl Browser {
                 }
             }
             if dirty.is_empty() {
+                drop(doc);
+                // The `::before` and `::after` styles can have new numbers, and no layout runs to give them to their nodes.
+                bare_css::generated::sync(&mut dom.doc.borrow_mut(), &f.styles);
                 return Ok(Some(out));
             }
             drop(doc);
@@ -1315,7 +1402,7 @@ impl Browser {
         [doc.revision() - doc.ui_revision(), doc.text_revision(), vp, dom.computed.sheet_gen.get(), used(USES_HOVER, 0), used(USES_ACTIVE, 1), used(USES_FOCUS, 2), form]
     }
 
-    pub(crate) fn ui_call(&mut self, always: bool, f: impl FnOnce(&Dom, &mut Interp<'_>) -> R<()>) -> R<UiOutcome> {
+    pub(crate) fn ui_call(&mut self, always: bool, f: impl FnOnce(&Dom<E>, &mut E::Vm) -> R<E, ()>) -> R<E, UiOutcome> {
         let before = self.dom.st.borrow().ui.epoch;
         self.dom.st.borrow_mut().ui.active = true;
         let r = self.driven(f);
@@ -1325,50 +1412,59 @@ impl Browser {
         if always && !self.dom.scroll_key_set(false) {
             self.dom.bump();
         }
-        // The events are freed by `collect`: keep room for the next call (the cap is `max_events`). A call that runs many events (a typed
-        // text) also collects when the heap has grown to twice its live size (`gc_due`), so its garbage does not pile up.
-        if self.dom.st.borrow().events.len() > self.dom.lim.max_events / 2 || self.collect_due() {
+        // The events are freed by `collect`: `collect_due` asks when the live events have doubled. A call that runs many events (a
+        // typed text) also collects when the heap has grown to twice its live size (`gc_due`), so its garbage does not pile up.
+        if self.collect_due() {
             self.collect(&[])?;
         }
         Ok(UiOutcome { reports, changed: self.dom.st.borrow().ui.epoch != before, intercepted: None })
     }
 
     /// The pointer moved over `target` (the element under it, from hit testing). `None`: no element.
-    pub fn ui_pointer_move(&mut self, target: Option<NodeId>, p: Pointer) -> R<UiOutcome> {
+    pub fn ui_pointer_move(&mut self, target: Option<NodeId>, p: Pointer) -> R<E, UiOutcome> {
         self.ui_call(false, |d, it| d.ui_move(it, target, &p))
     }
 
     /// Send the `scroll` events that wait (one for each target that moved).
-    pub fn ui_scroll_events(&mut self) -> R<UiOutcome> {
+    pub fn ui_scroll_events(&mut self) -> R<E, UiOutcome> {
         self.ui_call(false, |d, it| d.flush_scroll(it))
     }
 
     /// The pointer did not move, but the page under it changed: `to` is under it now.
-    pub fn ui_pointer_settle(&mut self, to: Option<NodeId>, p: Pointer) -> R<UiOutcome> {
+    pub fn ui_pointer_settle(&mut self, to: Option<NodeId>, p: Pointer) -> R<E, UiOutcome> {
         self.ui_call(false, |d, it| d.ui_settle(it, to, &p))
     }
 
     /// The pointer left the window.
-    pub fn ui_pointer_leave(&mut self, p: Pointer) -> R<UiOutcome> {
+    pub fn ui_pointer_leave(&mut self, p: Pointer) -> R<E, UiOutcome> {
         self.ui_call(false, |d, it| d.ui_leave(it, &p))
     }
 
     /// A button went down or up over `target`. `p.buttons` is the mask after the event. `caret` is the UTF-16 offset
     /// for a press in a text field (the caller measures the text).
-    pub fn ui_pointer_button(&mut self, target: Option<NodeId>, p: Pointer, button: u8, pressed: bool, caret: Option<u32>) -> R<UiOutcome> {
+    pub fn ui_pointer_button(&mut self, target: Option<NodeId>, p: Pointer, button: u8, pressed: bool, caret: Option<u32>) -> R<E, UiOutcome> {
         self.ui_call(true, |d, it| d.ui_button(it, target, &p, button, pressed, caret))
     }
 
     /// A key went down or up.
-    pub fn ui_key(&mut self, k: KeyInput, down: bool) -> R<UiOutcome> {
+    pub fn ui_key(&mut self, k: KeyInput, down: bool) -> R<E, UiOutcome> {
+        self.ui_key_at(k, down, None)
+    }
+
+    /// A key went down or up. For Up, Down, Home and End in a textarea, `caret` is the offset that the visual lines give (only the
+    /// window has the layout that wraps the text). With none, Home and End go to the start and the end of the value.
+    pub fn ui_key_at(&mut self, k: KeyInput, down: bool, caret: Option<u32>) -> R<E, UiOutcome> {
         // Only a key down and the Space key up have a default action that may change the page. A listener that runs says so itself.
         self.dom.scroll_key_set(true);
         let always = down || k.code == "Space";
-        self.ui_call(always, |d, it| d.ui_key(it, &k, down))
+        self.dom.st.borrow_mut().ui.line_caret = caret;
+        let r = self.ui_call(always, |d, it| d.ui_key(it, &k, down));
+        self.dom.st.borrow_mut().ui.line_caret = None;
+        r
     }
 
     /// Insert `text` at the focused element as one edit (Chrome's `Input.insertText`). See `Dom::insert_at_focus`.
-    pub fn ui_insert_text(&mut self, text: &str) -> R<UiOutcome> {
+    pub fn ui_insert_text(&mut self, text: &str) -> R<E, UiOutcome> {
         self.ui_call(true, |d, it| d.insert_at_focus(it, text))
     }
 
@@ -1378,13 +1474,20 @@ impl Browser {
     }
 
     /// The pointer moved to `caret` of the text field that `selecting` gave, with the button down.
-    pub fn ui_drag_select(&mut self, caret: u32) -> R<UiOutcome> {
+    pub fn ui_drag_select(&mut self, caret: u32) -> R<E, UiOutcome> {
         self.ui_call(true, |d, it| d.drag_select(it, caret))
     }
 
     /// Is `node` an `<input>` that takes text and that the user can edit?
     pub fn is_text_input(&self, node: NodeId) -> bool {
         self.dom.editable(node)
+    }
+
+    /// The kind of `node` when it is a date or time `<input>` (`date`, `month`, `week`, `time`, `datetime-local`) that the user can edit.
+    pub fn date_kind(&self, node: NodeId) -> Option<&'static str> {
+        let doc = self.dom.doc.borrow();
+        let kind = is_tag(&doc, node, "input").then(|| nd::input_kind(&doc, node))?;
+        (matches!(kind, "date" | "month" | "week" | "time" | "datetime-local") && attr(&doc, node, "readonly").is_none()).then_some(kind)
     }
 
     /// Does `node` have a child node?
@@ -1398,9 +1501,9 @@ impl Browser {
     }
 
     /// The tab order now, for tests and for a caller that draws a focus ring.
-    pub fn tab_order(&mut self) -> R<Vec<NodeId>> {
+    pub fn tab_order(&mut self) -> R<E, Vec<NodeId>> {
         let dom = self.dom.clone();
-        self.it.host_scope(|it| dom.tab_order(it))
+        self.it.host_scope_o(|it| dom.tab_order(it))
     }
 }
 
@@ -1465,7 +1568,10 @@ fn line_at(text: &str, c: u32, area: bool) -> (u32, u32) {
 // ------------------------------------------------------------------------------------------ arena reclaim (`browser_reclaim.rs`)
 
 /// The nodes that the pointer state names.
-pub(crate) fn held(d: &Dom, out: &mut Vec<NodeId>) {
+pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
     let u = &d.st.borrow().ui;
     out.extend([u.hover, u.down, u.last.map(|l| l.0), u.capture, u.captured, u.sel_drag.map(|s| s.0)].into_iter().flatten());
+    if let Some(g) = &u.drag {
+        out.extend(g.nodes());
+    }
 }

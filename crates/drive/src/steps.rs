@@ -24,6 +24,8 @@
 //! expect title="x" | title~"x"
 //! expect js "expression"      true in the page (an assertion: do not change the page in it)
 //! expect cookie NAME [absent | value="x" | value~"x"]   the jar has (or lacks) the cookie that a request to the page would send
+//! expect notification [title="x"|title~"x"] [body="x"|body~"x"]   a live web notification of the page that matches
+//! expect notification new     an event of a notification (shown, replaced, closed, clicked, permission-requested) that no agent read
 //! cookie set NAME VALUE [domain=D] [path=P]   put a cookie in the jar of the session (quote a VALUE that holds `=`); D is a host
 //!                             (default: the host of the page), P defaults to /. A refused cookie (a public suffix) fails the step
 //! wait ...                    the same as expect
@@ -59,6 +61,22 @@ pub enum Check {
     Title(Text),
     Js(String),
     Cookie(String, CookieState),
+    Notification(NoteCheck),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventCheck {
+    Download(u64),
+    Tab { ready: bool, url: Text },
+    Request { url: Text, method: bare_net::http::Method, status: u16 },
+}
+
+/// `expect notification`: the filters of a live notification, or with `new` any event of the log that no agent read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NoteCheck {
+    pub title: Option<Text>,
+    pub body: Option<Text>,
+    pub new: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,15 +104,22 @@ pub enum Action {
     Check(Locator, bool),
     Hover(Locator),
     DblClick(Locator),
+    /// Press on the first element, move the pointer to the second, release.
+    Drag(Locator, Locator),
     /// Set the files of an `<input type=file>` from local paths.
     Upload(Locator, Vec<String>),
     /// A key at the focused element, or at the element of the locator (focused first).
     Press(Option<Locator>, String),
     Scroll(Option<Locator>, f64),
     Expect(Check),
+    ExpectEvent { check: EventCheck, since_test: bool },
     Shot(String),
     Timeout(u64),
     CookieSet { name: String, value: String, domain: Option<String>, path: Option<String> },
+    /// Mock requests of this session (`bare_net::routes`).
+    Route(bare_net::routes::Spec),
+    /// Remove one rule, or all of them (`None`).
+    Unroute(Option<u64>),
 }
 
 #[derive(Clone, Debug)]
@@ -224,7 +249,7 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
             return Ok(Action::Open(expand(url, vars)?, Some(expand(&file, vars)?)));
         }
     }
-    let w = if matches!(verb, "open" | "goto" | "press" | "shot" | "timeout" | "save-state") { Vec::new() } else { words(raw)? };
+    let w = if matches!(verb, "open" | "goto" | "press" | "shot" | "timeout" | "save-state" | "route") { Vec::new() } else { words(raw)? };
     let rest = &w[..];
     Ok(match verb {
         "open" => Action::Open(one()?, None),
@@ -243,8 +268,14 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
                 [Word::Quoted(t)] if verb == "fill" => Action::Fill(loc, expand(t, vars)?, false),
                 [Word::Quoted(t), Word::Pair(k, false, v)] if verb == "fill" && k == "keys" && v == "last" => Action::Fill(loc, expand(t, vars)?, true),
                 [Word::Quoted(t)] if verb == "type" => Action::Type(loc, expand(t, vars)?),
-                _ if verb == "fill" => return Err("fill LOC \"text\" [keys=last]".into()),
-                _ => return Err("type LOC \"text\"".into()),
+                rest => {
+                    let form = if verb == "fill" { "fill LOC \"text\" [keys=last]" } else { "type LOC \"text\"" };
+                    return Err(match rest.first() {
+                        None => format!("{form}: the text is missing"),
+                        Some(Word::Quoted(_)) => form.into(),
+                        Some(_) => format!("{form}: put the text in double quotes"),
+                    });
+                }
             }
         }
         "check" | "uncheck" | "hover" | "dblclick" => match locator(rest, vars)? {
@@ -256,6 +287,16 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
             },
             _ => return Err(format!("{verb} LOC")),
         },
+        "drag" => {
+            let (from, used) = locator(rest, vars)?;
+            match rest.get(used) {
+                Some(Word::Bare(t)) if t == "to" => match locator(&rest[used + 1..], vars) {
+                    Ok((to, n)) if used + 1 + n == rest.len() => Action::Drag(from, to),
+                    _ => return Err("drag LOC to LOC".into()),
+                },
+                _ => return Err("drag LOC to LOC".into()),
+            }
+        }
         "select" | "upload" => {
             let (loc, used) = locator(rest, vars)?;
             let vals = rest[used..].iter().map(|w| match w {
@@ -295,7 +336,10 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
                 _ => return Err("scroll LOC|page DY".into()),
             }
         }
-        "expect" | "wait" => Action::Expect(check(rest, vars)?),
+        "expect" | "wait" => match rest.first() {
+            Some(Word::Bare(k)) if matches!(k.as_str(), "download" | "tab" | "request") => event_check(rest, vars)?,
+            _ => Action::Expect(check(rest, vars)?),
+        },
         "cookie" => match rest {
             [Word::Bare(set), name, value, opts @ ..] if set == "set" => {
                 let (mut domain, mut path) = (None, None);
@@ -310,6 +354,13 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
             }
             _ => return Err("cookie set NAME VALUE [domain=D] [path=P]".into()),
         },
+        "route" => route(raw, vars)?,
+        "unroute" => match rest {
+            [] => Action::Unroute(None),
+            [Word::Bare(a)] if a == "all" => Action::Unroute(None),
+            [Word::Bare(n)] => Action::Unroute(Some(n.trim_start_matches('#').parse().map_err(|_| "unroute [ID | all]")?)),
+            _ => return Err("unroute [ID | all]".into()),
+        },
         "shot" => {
             let name = one()?;
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
@@ -322,27 +373,66 @@ fn parse_line(line: &str, vars: &HashMap<String, String>) -> Result<Action, Stri
     })
 }
 
+/// `route URL_GLOB fulfill|abort|delay [status=N] [header=Name:Value]... [body=TEXT | file=PATH] [type=MIME] [error=KIND] [ms=N] [method=M] [times=N]`.
+/// The URL is the first word (it can hold `=`), or a quoted text.
+fn route(raw: &str, vars: &HashMap<String, String>) -> Result<Action, String> {
+    const USAGE: &str = "route URL_GLOB fulfill [status=N] [header=Name:Value]... [body=TEXT | file=PATH] [type=MIME] [method=M] [times=N] | route URL_GLOB abort [error=failed|refused|timeout|reset|dns] | route URL_GLOB delay ms=N";
+    let mut it = raw.trim().chars().peekable();
+    let url = if it.peek() == Some(&'"') {
+        quoted(&mut it)?
+    } else {
+        let mut u = String::new();
+        while let Some(c) = it.next_if(|c| !c.is_whitespace()) {
+            u.push(c);
+        }
+        u
+    };
+    let tail: String = it.collect();
+    let w = words(&tail)?;
+    let Some((Word::Bare(action), opts)) = w.split_first() else { return Err(USAGE.into()) };
+    let mut p = bare_net::routes::Parts { url: expand(&url, vars)?, action: Some(action.clone()), ..Default::default() };
+    for o in opts {
+        let Word::Pair(k, false, v) = o else { return Err(USAGE.into()) };
+        let v = expand(v, vars)?;
+        match k.as_str() {
+            "status" => p.status = Some(v.parse().map_err(|_| format!("not a status: {v}"))?),
+            "header" => {
+                let (n, val) = v.split_once(':').ok_or("header=Name:Value")?;
+                p.headers.push((n.trim().to_string(), val.trim().to_string()));
+            }
+            "body" => p.body = Some(v),
+            "file" => p.body_file = Some(v),
+            "type" => p.content_type = Some(v),
+            "error" => p.error = Some(v),
+            "ms" => p.delay_ms = Some(v.parse().map_err(|_| format!("not a number: {v}"))?),
+            "method" => p.method = Some(v),
+            "times" => p.times = Some(v.parse().map_err(|_| format!("not a number: {v}"))?),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    p.spec().map(Action::Route)
+}
+
 fn text_of(op: bool, v: String) -> Text {
     if op { Text::Has(v) } else { Text::Is(v) }
 }
 
-/// A locator at the start of `w`, with an optional `nth=N` (from 0) after it, and how many words it used.
+/// A locator at the start of `w`, and how many words it used.
 fn locator(w: &[Word], vars: &HashMap<String, String>) -> Result<(Locator, usize), String> {
-    let (loc, used) = base_locator(w, vars)?;
+    let (loc, used) = locator_only(w, vars)?;
     match w.get(used) {
-        Some(Word::Pair(k, false, n)) if k == "nth" => {
-            let n = expand(n, vars)?;
-            let i = n.parse().map_err(|_| format!("not an index: nth={n} (a number from 0)"))?;
+        Some(Word::Pair(k, false, v)) if k == "nth" => {
             if matches!(loc, Locator::Ref(_)) {
-                return Err("nth does not go with ref=: a ref names one element".into());
+                return Err("nth does not apply to a ref: a ref names one element".into());
             }
-            Ok((Locator::Nth(Box::new(loc), i), used + 1))
+            let n = expand(v, vars)?.parse().map_err(|_| format!("not a match number: nth={v} (use nth=0 for the first)"))?;
+            Ok((Locator::Nth(Box::new(loc), n), used + 1))
         }
         _ => Ok((loc, used)),
     }
 }
 
-fn base_locator(w: &[Word], vars: &HashMap<String, String>) -> Result<(Locator, usize), String> {
+fn locator_only(w: &[Word], vars: &HashMap<String, String>) -> Result<(Locator, usize), String> {
     let Some(Word::Pair(k, op, v)) = w.first() else { return Err("a locator is missing (ref=, css=, role=, label=, text=, placeholder=)".into()) };
     let v = expand(v, vars)?;
     let t = text_of(*op, v.clone());
@@ -368,8 +458,52 @@ fn plain(w: &Word, vars: &HashMap<String, String>) -> Result<String, String> {
     }
 }
 
+fn event_check(w: &[Word], vars: &HashMap<String, String>) -> Result<Action, String> {
+    let (w, since_test) = match w.split_last() {
+        Some((Word::Pair(k, false, v), rest)) if k == "since" && v == "test" => (rest, true),
+        _ => (w, false),
+    };
+    let check = match w {
+        [Word::Bare(kind), Word::Pair(b, false, bytes)] if kind == "download" && b == "bytes" => {
+            EventCheck::Download(expand(bytes, vars)?.parse().map_err(|_| "expect download bytes=N")?)
+        }
+        [Word::Bare(kind), Word::Bare(state), Word::Pair(u, op, url)]
+            if kind == "tab" && matches!(state.as_str(), "requested" | "ready") && u == "url" =>
+        {
+            EventCheck::Tab { ready: state == "ready", url: text_of(*op, expand(url, vars)?) }
+        }
+        [Word::Bare(kind), Word::Pair(u, op, url), Word::Pair(m, false, method), Word::Pair(s, false, status)]
+            if kind == "request" && u == "url" && m == "method" && s == "status" =>
+        {
+            use bare_net::http::Method::*;
+            let method = match expand(method, vars)?.as_str() {
+                "GET" => Get, "POST" => Post, "PUT" => Put, "PATCH" => Patch,
+                "DELETE" => Delete, "HEAD" => Head, "OPTIONS" => Options,
+                _ => return Err("expect request: unknown HTTP method".into()),
+            };
+            let status = expand(status, vars)?.parse().ok().filter(|n| (100..=599).contains(n))
+                .ok_or("expect request: status must be 100–599")?;
+            EventCheck::Request { url: text_of(*op, expand(url, vars)?), method, status }
+        }
+        _ => return Err("expect download bytes=N | expect tab requested|ready url=URL | expect request url=URL method=METHOD status=N [since=test]".into()),
+    };
+    Ok(Action::ExpectEvent { check, since_test })
+}
+
 fn check(w: &[Word], vars: &HashMap<String, String>) -> Result<Check, String> {
     match w {
+        [Word::Bare(k), rest @ ..] if k == "notification" => {
+            let mut c = NoteCheck::default();
+            for x in rest {
+                match x {
+                    Word::Bare(n) if n == "new" => c.new = true,
+                    Word::Pair(k, op, v) if k == "title" => c.title = Some(text_of(*op, expand(v, vars)?)),
+                    Word::Pair(k, op, v) if k == "body" => c.body = Some(text_of(*op, expand(v, vars)?)),
+                    _ => return Err("expect notification [title=\"x\"|title~\"x\"] [body=\"x\"|body~\"x\"] | expect notification new".into()),
+                }
+            }
+            return Ok(Check::Notification(c));
+        }
         [Word::Bare(k), name, rest @ ..] if k == "cookie" => {
             let state = match rest {
                 [] => CookieState::Present,
@@ -399,7 +533,10 @@ fn check(w: &[Word], vars: &HashMap<String, String>) -> Result<Check, String> {
         [Word::Bare(c), Word::Bare(n)] if c == "count" => State::Count(n.parse().map_err(|_| format!("not a count: {n}"))?),
         [Word::Pair(k, op, v)] if k == "text" => State::Text(text_of(*op, expand(v, vars)?)),
         [Word::Pair(k, op, v)] if k == "value" => State::Value(text_of(*op, expand(v, vars)?)),
-        _ => return Err("expect LOC visible|hidden|enabled|disabled|checked|unchecked|focused|count N|text=\"x\"|value=\"x\"".into()),
+        rest => {
+            let form = "expect LOC visible|hidden|enabled|disabled|checked|unchecked|focused|count N|text=\"x\"|value=\"x\"";
+            return Err(if rest.is_empty() { format!("{form}: the state is missing") } else { form.into() });
+        }
     };
     Ok(Check::El(loc, state))
 }
@@ -421,19 +558,17 @@ mod tests {
         assert_eq!(p("type css=\"input[name=q]\" \"a\\\"b\\n\""), Ok(Action::Type(Locator::Css("input[name=q]".into()), "a\"b\n".into())));
         assert_eq!(p("fill label=\"Password\" \"${PASS}\""), Ok(Action::Fill(Locator::Label(Text::Is("Password".into())), "p\"w".into(), false)));
         assert_eq!(p("fill css=\"#q\" \"\""), Ok(Action::Fill(Locator::Css("#q".into()), "".into(), false)));
-        assert_eq!(p("fill css=\"#q\""), Err("fill LOC \"text\" [keys=last]".into()));
+        assert_eq!(p("fill css=\"#q\""), Err("fill LOC \"text\" [keys=last]: the text is missing".into()));
         assert_eq!(p("fill css=\"#q\" \"ab\" keys=last"), Ok(Action::Fill(Locator::Css("#q".into()), "ab".into(), true)));
         assert_eq!(p("fill css=\"#q\" \"ab\" keys=all"), Err("fill LOC \"text\" [keys=last]".into()));
         assert_eq!(p("select label=\"Country\" \"Kenya\""), Ok(Action::Select(Locator::Label(Text::Is("Country".into())), vec!["Kenya".into()])));
         assert_eq!(p("select css=\"#f\" \"a\" \"b c\""), Ok(Action::Select(Locator::Css("#f".into()), vec!["a".into(), "b c".into()])));
-        assert_eq!(p("click css=\"a\" nth=1"), Ok(Action::Click(Locator::Nth(Box::new(Locator::Css("a".into())), 1))));
-        assert_eq!(p("press role=link name=\"X\" nth=0 Enter"), Ok(Action::Press(Some(Locator::Nth(Box::new(Locator::Role("link".into(), Some(Text::Is("X".into())))), 0)), "Enter".into())));
-        assert_eq!(p("click css=\"a\" nth=x"), Err("not an index: nth=x (a number from 0)".into()));
-        assert!(p("click css=\"a\" nth=-1").is_err() && p("click ref=e1 nth=0").is_err());
         assert_eq!(p("check ref=e3"), Ok(Action::Check(Locator::Ref(3), true)));
         assert_eq!(p("uncheck ref=e3"), Ok(Action::Check(Locator::Ref(3), false)));
         assert_eq!(p("hover text=\"Menu\""), Ok(Action::Hover(Locator::Text(Text::Is("Menu".into())))));
         assert_eq!(p("dblclick ref=e1"), Ok(Action::DblClick(Locator::Ref(1))));
+        assert_eq!(p("drag ref=e1 to css=\"#z\""), Ok(Action::Drag(Locator::Ref(1), Locator::Css("#z".into()))));
+        assert!(p("drag ref=e1").is_err());
         assert_eq!(p("upload css=\"input\" \"/a b/c.txt\" \"d.txt\""), Ok(Action::Upload(Locator::Css("input".into()), vec!["/a b/c.txt".into(), "d.txt".into()])));
         assert!(p("select ref=e1").is_err() && p("upload ref=e1 bare").is_err() && p("check ref=e1 \"x\"").is_err());
         assert_eq!(p("expect css=\"li\" count 3"), Ok(Action::Expect(Check::El(Locator::Css("li".into()), State::Count(3)))));

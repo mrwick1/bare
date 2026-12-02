@@ -23,16 +23,16 @@
 //! - Caps are checked before the thing grows: bytes of the text, declarations while parsing (the parser stops at the
 //!   cap), bytes of the output before each piece is added.
 
+use crate::eng::{Eng, Fault};
 use bare_css::parser::{components, parse_declarations_capped};
 use bare_css::values::{Declared, Property, SHORTHANDS, Side, Value, parse_declaration, shorthand_longhands};
 use bare_css::var::has_var;
-use bare_js::eval::Error;
 use std::borrow::Cow;
 
 const _: () = assert!(Property::COUNT <= 128, "a declaration owns its longhands as bits of a u128");
 
 /// Why an operation stopped. The caller turns it into an error (a cap is `Limit(Host(..))`, never catchable).
-pub(crate) enum Fail {
+pub(crate) enum Fail<E: Eng> {
     /// `style-bytes`
     Bytes,
     /// `style-decls`
@@ -40,19 +40,19 @@ pub(crate) enum Fail {
     /// A value that the model cannot write back faithfully.
     Unsupported(&'static str),
     /// A step or heap limit, or any other error of the interpreter.
-    Err(Error),
+    Err(Fault<E>),
 }
 
-impl From<Error> for Fail {
-    fn from(e: Error) -> Fail {
+impl<E: Eng> From<Fault<E>> for Fail<E> {
+    fn from(e: Fault<E>) -> Fail<E> {
         Fail::Err(e)
     }
 }
 
-type F<T> = Result<T, Fail>;
+type F<T, E> = Result<T, Fail<E>>;
 
 /// Charge work to the step budget before it is done.
-pub(crate) type Charge<'a> = &'a mut dyn FnMut(u64) -> Result<(), Error>;
+pub(crate) type Charge<'a, E> = &'a mut dyn FnMut(u64) -> Result<(), Fault<E>>;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Lim {
@@ -67,6 +67,9 @@ pub(crate) enum Kind {
     /// A supported shorthand.
     Short,
     Custom,
+    /// `transform`: owned by its name, like a custom property, but the engine checks the value and its mask holds the
+    /// engine's move longhands (`TranslateX`, `TranslateY`, not exposed) for the cascade.
+    Whole,
     Opaque,
 }
 
@@ -91,7 +94,32 @@ pub(crate) fn custom(name: &str) -> bool {
 }
 
 pub(crate) fn supported(name: &str) -> bool {
-    Property::from_name(name).is_some() || SHORTHANDS.contains(&name)
+    Property::from_name(name).is_some() || SHORTHANDS.contains(&name) || WHOLE.contains(&name)
+}
+
+/// The supported names of `Kind::Whole`. `bare_css` does not know the `stroke-dash*` ones: the SVG painter reads their text (`dash_ok`).
+pub(crate) const WHOLE: [&str; 3] = ["transform", "stroke-dasharray", "stroke-dashoffset"];
+
+/// A value of `stroke-dashoffset` (one length) or `stroke-dasharray` (`none`, or lengths of 0 or more apart by commas or spaces).
+fn dash_ok(name: &str, value: &str) -> bool {
+    let len = |t: &str| {
+        let n = t.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+        !n.is_empty() && n.parse::<f32>().is_ok_and(|n| n.is_finite() && (n >= 0.0 || name == "stroke-dashoffset"))
+    };
+    if name == "stroke-dashoffset" {
+        return len(value);
+    }
+    let mut parts = value.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).peekable();
+    value.eq_ignore_ascii_case("none") || parts.peek().is_some() && parts.all(len)
+}
+
+/// A name that one declaration owns as a whole: a custom property, or one of `WHOLE`.
+fn by_name(name: &str) -> bool {
+    custom(name) || WHOLE.contains(&name)
+}
+
+fn named(k: Kind) -> bool {
+    matches!(k, Kind::Custom | Kind::Whole)
 }
 
 /// The longhands a supported name sets, in the order of the standard. Empty for anything else.
@@ -165,7 +193,7 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
         Value::Color(c) => format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, (c.a as f32 / 255.0 * 1000.0).round() / 1000.0),
         Value::Grid(i) => match side.grids.get(i as usize)? {
             bare_css::grid::Grid::Motion(m) => bare_css::motion::text(property, m),
-            _ => return None,
+            g => bare_css::grid::text(g)?,
         },
         Value::ColorExpr(i) => match side.deferred.get(i as usize)? {
             bare_css::values::Deferred::Color(expr) => expr.text().to_owned(),
@@ -182,7 +210,7 @@ type Texts<'a> = Vec<(Property, Option<Cow<'a, str>>)>;
 /// The most top-level pieces of a shorthand value that we look at to find longhand text.
 const MAX_PIECES: usize = 16;
 
-fn texts<'a>(d: &'a Decl, charge: Charge) -> F<Texts<'a>> {
+fn texts<'a, E: Eng>(d: &'a Decl, charge: Charge<E>) -> F<Texts<'a>, E> {
     if d.kind == Kind::Long {
         return Ok(owned(d).map(|p| (p, Some(Cow::Borrowed(d.value.as_str())))).collect());
     }
@@ -232,6 +260,19 @@ fn classify(name: &str, value: &str, important: bool) -> Decl {
     if custom(name) {
         return mk(own(), Kind::Custom, 0);
     }
+    if let Some(&w) = WHOLE.iter().find(|&&w| w == name) {
+        if w != "transform" {
+            return if dash_ok(w, value) { mk(Cow::Borrowed(w), Kind::Whole, 0) } else { mk(own(), Kind::Opaque, 0) };
+        }
+        let mut side = Side::default();
+        return match SCRATCH.with_borrow_mut(|out| {
+            out.clear();
+            parse_declaration(name, value, important, &mut side, out).then(|| out.iter().fold(0, |m, x| m | bit(x.property)))
+        }) {
+            Some(mask) => mk(Cow::Borrowed(w), Kind::Whole, mask),
+            None => mk(own(), Kind::Opaque, 0),
+        };
+    }
     let long = Property::from_name(name);
     let fixed = long.map(Property::name).or_else(|| SHORTHANDS.iter().copied().find(|&s| s == name));
     match fixed {
@@ -249,7 +290,7 @@ fn classify(name: &str, value: &str, important: bool) -> Decl {
 /// Does a new declaration take every longhand of `e`, or the name of `e`?
 fn vanishes(e: &Decl, new: &Decl) -> bool {
     match e.kind {
-        Kind::Custom => new.kind == Kind::Custom && e.name == new.name,
+        Kind::Custom | Kind::Whole => e.kind == new.kind && e.name == new.name,
         Kind::Long | Kind::Short => e.mask & new.mask != 0 && e.mask & !new.mask == 0,
         Kind::Opaque => false,
     }
@@ -263,12 +304,12 @@ fn absorb(list: &mut Vec<Decl>, mut new: Decl, parsing: bool) {
         return;
     }
     if parsing {
-        if new.kind == Kind::Custom {
-            if list.iter().any(|e| e.important && !new.important && e.kind == Kind::Custom && e.name == new.name) {
+        if named(new.kind) {
+            if list.iter().any(|e| e.important && !new.important && e.kind == new.kind && e.name == new.name) {
                 return;
             }
         } else {
-            let keep = list.iter().filter(|e| e.important && !new.important).fold(new.mask, |m, e| m & !e.mask);
+            let keep = list.iter().filter(|e| e.important && !new.important && !named(e.kind)).fold(new.mask, |m, e| m & !e.mask);
             if keep == 0 {
                 return;
             }
@@ -278,14 +319,14 @@ fn absorb(list: &mut Vec<Decl>, mut new: Decl, parsing: bool) {
     let (mut at, mut kept, mut after) = (None, 0usize, false);
     list.retain_mut(|e| {
         let hit = match e.kind {
-            Kind::Custom => new.kind == Kind::Custom && e.name == new.name,
-            Kind::Long | Kind::Short => e.mask & new.mask != 0,
+            Kind::Custom | Kind::Whole => e.kind == new.kind && e.name == new.name,
+            Kind::Long | Kind::Short => !named(new.kind) && e.mask & new.mask != 0,
             Kind::Opaque => false,
         };
         let mut keep = true;
         if hit {
             at.get_or_insert(kept);
-            if e.kind == Kind::Custom {
+            if named(e.kind) {
                 keep = false;
             } else {
                 let taken = e.mask & new.mask;
@@ -312,7 +353,7 @@ fn rank(d: &Decl, mask: u128) -> usize {
 }
 
 /// Read a block of declarations (the attribute, or `cssText`).
-pub(crate) fn parse(text: &str, lim: Lim, charge: Charge) -> F<Vec<Decl>> {
+pub(crate) fn parse<E: Eng>(text: &str, lim: Lim, charge: Charge<E>) -> F<Vec<Decl>, E> {
     if text.len() > lim.bytes {
         return Err(Fail::Bytes);
     }
@@ -332,14 +373,14 @@ pub(crate) fn parse(text: &str, lim: Lim, charge: Charge) -> F<Vec<Decl>> {
 // ------------------------------------------------------------------------------------------------ reads
 
 pub(crate) fn length(list: &[Decl]) -> usize {
-    list.iter().map(|d| if d.kind == Kind::Custom { 1 } else { d.mask.count_ones() as usize }).sum()
+    list.iter().map(|d| if named(d.kind) { 1 } else { d.mask.count_ones() as usize }).sum()
 }
 
 /// The `i`-th longhand or custom property name, in the order of the list.
 pub(crate) fn item(list: &[Decl], i: usize) -> Option<String> {
     list.iter().flat_map(|d| -> Vec<String> {
         match d.kind {
-            Kind::Custom => vec![d.name.to_string()],
+            Kind::Custom | Kind::Whole => vec![d.name.to_string()],
             Kind::Long | Kind::Short => owned(d).map(|p| p.name().to_string()).collect(),
             Kind::Opaque => vec![],
         }
@@ -351,7 +392,7 @@ fn owner(list: &[Decl], p: Property) -> Option<usize> {
 }
 
 /// The `value` of longhand `p` in `d`, from the texts of `d`.
-fn long_text<'a>(d: &'a Decl, p: Property, charge: Charge) -> F<Option<Cow<'a, str>>> {
+fn long_text<'a, E: Eng>(d: &'a Decl, p: Property, charge: Charge<E>) -> F<Option<Cow<'a, str>>, E> {
     if d.kind == Kind::Long {
         return Ok(Some(Cow::Borrowed(d.value.as_str())));
     }
@@ -365,6 +406,8 @@ fn long_text<'a>(d: &'a Decl, p: Property, charge: Charge) -> F<Option<Cow<'a, s
 #[derive(Clone, Copy)]
 enum Join {
     Box4,
+    /// The four corners of `border-radius`, as `Box4`. A corner with two radii needs the `/` form: it is not written.
+    Radius,
     Pair,
     Seq,
     Border,
@@ -372,13 +415,13 @@ enum Join {
 
 const BUILD: &[(&str, Join)] = &[
     ("margin", Join::Box4), ("padding", Join::Box4), ("inset", Join::Box4), ("border-width", Join::Box4), ("border-style", Join::Box4),
-    ("border-color", Join::Box4), ("gap", Join::Pair), ("overflow", Join::Pair), ("border-spacing", Join::Pair), ("place-items", Join::Pair),
+    ("border-color", Join::Box4), ("border-radius", Join::Radius), ("gap", Join::Pair), ("overflow", Join::Pair), ("border-spacing", Join::Pair), ("place-items", Join::Pair),
     ("place-self", Join::Pair), ("place-content", Join::Pair), ("flex", Join::Seq), ("border-top", Join::Seq), ("border-right", Join::Seq),
     ("border-bottom", Join::Seq), ("border-left", Join::Seq), ("border", Join::Border),
 ];
 
-fn join(how: Join, t: &[&str], max: usize) -> F<Option<String>> {
-    let joined = |parts: &[&str]| -> F<Option<String>> {
+fn join<E: Eng>(how: Join, t: &[&str], max: usize) -> F<Option<String>, E> {
+    let joined = |parts: &[&str]| -> F<Option<String>, E> {
         let len = parts.iter().try_fold(parts.len().saturating_sub(1), |n, p| n.checked_add(p.len()));
         if len.is_none_or(|n| n > max) { return Err(Fail::Bytes); }
         Ok(Some(parts.join(" ")))
@@ -389,7 +432,8 @@ fn join(how: Join, t: &[&str], max: usize) -> F<Option<String>> {
     }
     if t.iter().any(|x| wide(x) || has_var(x)) { return Ok(None); }
     match how {
-        Join::Box4 => {
+        Join::Radius if t.iter().any(|x| x.contains(' ')) => Ok(None),
+        Join::Box4 | Join::Radius => {
             let n = if t[1] != t[3] { 4 } else if t[0] != t[2] { 3 } else if t[0] != t[1] { 2 } else { 1 };
             joined(&t[..n])
         }
@@ -405,7 +449,7 @@ fn join(how: Join, t: &[&str], max: usize) -> F<Option<String>> {
 
 /// The value of a shorthand written from its longhands. `None` when a longhand is missing, the priorities differ, or the
 /// longhands cannot be joined.
-fn build(list: &[Decl], name: &str, how: Join, max: usize, charge: Charge) -> F<Option<(String, bool)>> {
+fn build<E: Eng>(list: &[Decl], name: &str, how: Join, max: usize, charge: Charge<E>) -> F<Option<(String, bool)>, E> {
     let mut cache: Vec<(usize, Texts)> = Vec::new();
     let mut owners = Vec::new();
     let mut important = None;
@@ -431,9 +475,9 @@ fn build(list: &[Decl], name: &str, how: Join, max: usize, charge: Charge) -> F<
 }
 
 /// `getPropertyValue`. `None`: nothing to read (the property is not set, or a shorthand that cannot be written).
-pub(crate) fn get(list: &[Decl], name: &str, max: usize, charge: Charge) -> F<Option<String>> {
-    if custom(name) {
-        return Ok(list.iter().find(|d| d.kind == Kind::Custom && d.name == name).map(|d| d.value.clone()));
+pub(crate) fn get<E: Eng>(list: &[Decl], name: &str, max: usize, charge: Charge<E>) -> F<Option<String>, E> {
+    if by_name(name) {
+        return Ok(list.iter().find(|d| named(d.kind) && d.name == name).map(|d| d.value.clone()));
     }
     if let Some(p) = Property::from_name(name) {
         return match owner(list, p) {
@@ -459,8 +503,8 @@ pub(crate) fn get(list: &[Decl], name: &str, max: usize, charge: Charge) -> F<Op
 
 /// `getPropertyPriority`: all the longhands are set, and all are important.
 pub(crate) fn priority(list: &[Decl], name: &str) -> bool {
-    if custom(name) {
-        return list.iter().any(|d| d.kind == Kind::Custom && d.name == name && d.important);
+    if by_name(name) {
+        return list.iter().any(|d| named(d.kind) && d.name == name && d.important);
     }
     let l = longs(name);
     !l.is_empty() && l.iter().all(|&p| owner(list, p).is_some_and(|i| list[i].important))
@@ -469,7 +513,7 @@ pub(crate) fn priority(list: &[Decl], name: &str) -> bool {
 // ------------------------------------------------------------------------------------------------ writes
 
 /// `setProperty` with a non-empty value. `Ok(false)`: the name, the value or nothing is acceptable, and the list is as it was.
-pub(crate) fn set(list: &mut Vec<Decl>, name: &str, value: &str, important: bool, lim: Lim, probe: &mut String, charge: Charge) -> F<bool> {
+pub(crate) fn set<E: Eng>(list: &mut Vec<Decl>, name: &str, value: &str, important: bool, lim: Lim, probe: &mut String, charge: Charge<E>) -> F<bool, E> {
     if !custom(name) && !supported(name) {
         return Ok(false);
     }
@@ -505,12 +549,12 @@ pub(crate) fn set(list: &mut Vec<Decl>, name: &str, value: &str, important: bool
 }
 
 /// `removeProperty`: the old value, and whether the list changed.
-pub(crate) fn remove(list: &mut Vec<Decl>, name: &str, max: usize, charge: Charge) -> F<(String, bool)> {
+pub(crate) fn remove<E: Eng>(list: &mut Vec<Decl>, name: &str, max: usize, charge: Charge<E>) -> F<(String, bool), E> {
     let old = get(list, name, max, charge)?.unwrap_or_default();
     charge(1 + list.len() as u64)?;
     let before = (list.len(), length(list));
-    if custom(name) {
-        list.retain(|d| !(d.kind == Kind::Custom && d.name == name));
+    if by_name(name) {
+        list.retain(|d| !(named(d.kind) && d.name == name));
     } else {
         let m = mask_of(name);
         for d in list.iter_mut().filter(|d| matches!(d.kind, Kind::Long | Kind::Short)) {
@@ -531,7 +575,7 @@ pub(crate) fn inputs(list: &[Decl]) -> Vec<bare_css::cascade::InputDeclaration> 
 // ------------------------------------------------------------------------------------------------ output
 
 /// An identifier as CSS text: what is not a name character is written as a hex escape.
-fn ident(name: &str, max: usize) -> F<Cow<'_, str>> {
+fn ident<E: Eng>(name: &str, max: usize) -> F<Cow<'_, str>, E> {
     let mut len = 0usize;
     let mut escape = false;
     for c in name.chars() {
@@ -559,7 +603,7 @@ struct Out<'a> {
 }
 
 impl Out<'_> {
-    fn decl(&mut self, name: &str, value: &str, important: bool) -> F<()> {
+    fn decl<E: Eng>(&mut self, name: &str, value: &str, important: bool) -> F<(), E> {
         let tail = if important { " !important;" } else { ";" };
         let rest = usize::from(!self.s.is_empty()).checked_add(2).and_then(|n| n.checked_add(value.len())).and_then(|n| n.checked_add(tail.len())).ok_or(Fail::Bytes)?;
         let room = self.max.checked_sub(self.s.len()).and_then(|n| n.checked_sub(rest)).ok_or(Fail::Bytes)?;
@@ -597,7 +641,7 @@ pub(crate) struct Serialized {
 }
 
 /// Serialize into `s`, which is cleared first. Pending longhands expose empty values.
-pub(crate) fn serialize(list: &[Decl], lim: Lim, s: &mut String, charge: Charge) -> F<Serialized> {
+pub(crate) fn serialize<E: Eng>(list: &[Decl], lim: Lim, s: &mut String, charge: Charge<E>) -> F<Serialized, E> {
     charge(1 + list.len() as u64)?;
     s.clear();
     let mut out = Out { s, max: lim.bytes, exact: true };
@@ -605,7 +649,7 @@ pub(crate) fn serialize(list: &[Decl], lim: Lim, s: &mut String, charge: Charge)
     let mut pending = false;
     for d in list {
         match d.kind {
-            Kind::Custom | Kind::Opaque => out.decl(&d.name, &d.value, d.important)?,
+            Kind::Custom | Kind::Whole | Kind::Opaque => out.decl(&d.name, &d.value, d.important)?,
             Kind::Short if d.mask == mask_of(&d.name) && d.mask & done == 0 => {
                 out.decl(&d.name, &d.value, d.important)?;
                 done |= d.mask;
@@ -653,7 +697,7 @@ mod modern_colors {
     #[test]
     fn a_shorthand_keeps_its_deferred_color_when_another_longhand_changes() {
         let limits = Lim { bytes:10000, decls:100 };
-        let mut charge = |_| Ok(());
+        let mut charge = |_| Ok::<(), crate::eng::Fault<crate::eng_new::New>>(());
         let mut list = parse("background: color-mix(in srgb, currentColor, blue)", limits, &mut charge).ok().unwrap();
         let mut output = String::new();
         set(&mut list, "background-image", "none", false, limits, &mut output, &mut charge).ok().unwrap();

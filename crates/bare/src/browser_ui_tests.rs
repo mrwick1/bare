@@ -9,12 +9,13 @@
 //! between the key events depends on task timing (Chrome itself puts `selectionchange` before `keyup` in one scenario and after
 //! it in another). Their own tests are in `browser_selection_tests.rs`.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::browser_ui::Mods;
 use crate::page::{Page, Source};
 use bare_html::tree;
-use bare_js::eval::EvalLimits;
-use bare_js::heap::HeapLimits;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 use bare_window::Event;
 use bare_window::Mods as WMods;
 use std::collections::BTreeMap;
@@ -35,7 +36,7 @@ fn page_of(html: &str) -> Page {
     if !script.is_empty() {
         b.run_script(script).expect("script");
     }
-    Page::new(Source::Browser(Box::new(b)), (400, 400))
+    Page::new(Source::Browser(Box::new(b.into())), (400, 400))
 }
 
 fn chrome() -> BTreeMap<&'static str, Vec<&'static str>> {
@@ -500,7 +501,7 @@ fn many_events_fit_in_the_event_cap() {
     big(|| {
         let mut d = Driver::new(FORM);
         d.click((50.0, Y[0]));
-        // 10,000 key presses and 10,000 moves: each makes several event objects, and `max_events` is 16,384.
+        // 10,000 key presses and 10,000 moves: each makes several event objects. A collect frees them when their count doubles.
         for i in 0..10_000 {
             d.type_chars(if i % 2 == 0 { "a" } else { "b" });
             d.mv((20.0 + (i % 100) as f64, 20.0 + (i % 7) as f64 * 40.0));
@@ -584,7 +585,7 @@ fn rss_kib() -> u64 {
     s.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 4
 }
 
-/// `cargo test --release -p bare --lib measure_input -- --ignored --nocapture`: the numbers of `docs/resources.md`.
+/// `cargo test --release -p bare --lib measure_input -- --ignored --nocapture`: the numbers of `docs/internal/resources.md`.
 #[test]
 #[ignore]
 fn measure_input() {

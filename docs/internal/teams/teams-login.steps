@@ -1,0 +1,15 @@
+timeout 45000
+open https://teams.microsoft.com/v2/
+expect css="input[name=loginfmt]" visible
+fill css="input[name=loginfmt]" "arjun@qilinlab.com"
+click css="#idSIButton9"
+timeout 20000
+expect js "(function(){var b=document.getElementById('idSIButton9');return b.value==='Sign in'&&!b.disabled})()"
+fill css="input[name=passwd]" "${PW}"
+click css="#idSIButton9"
+timeout 30000
+expect js "(function(){var b=document.getElementById('idSIButton9');return !!b&&b.value==='Yes'&&!b.disabled})()"
+click css="#idSIButton9"
+timeout 90000
+expect css="[data-tid='app-layout-area--main']" visible
+shot teams-authed

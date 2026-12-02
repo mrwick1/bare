@@ -3,12 +3,13 @@
 //! Chrome 155 logged for real mouse and key input (`tools/fixtures/ui/chrome-control.txt`, made by `tools/ui/chrome_drive.mjs`). The
 //! refusals, the waits and the locators are tested with the fixture app in `crates/drive/tests`.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::control::{Handle, Refusal, key_events};
 use crate::page::{Page, Source};
 use bare_html::tree;
-use bare_js::eval::EvalLimits;
-use bare_js::heap::HeapLimits;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 use bare_window::Event;
 
 const PAGE: &str = include_str!("../../../tools/fixtures/ui/drive.html");
@@ -28,7 +29,7 @@ fn page(html: &str, h: u32) -> Page {
     if let Some((_, rest)) = html.split_once("<script>") {
         b.run_script(rest.split_once("</script>").unwrap().0).unwrap();
     }
-    let mut p = Page::new(Source::Browser(Box::new(b)), (400, h));
+    let mut p = Page::new(Source::Browser(Box::new(b.into())), (400, h));
     p.quiet = true;
     p
 }
@@ -145,6 +146,27 @@ fn refusals_send_no_event() {
         p.touched();
         assert_eq!(p.click(a), Err(Refusal::Detached));
         assert_eq!(js(&mut p, "n"), "1");
+    });
+}
+
+/// A date or time field is filled as Playwright `fill` does: a valid value is set, then `input` and `change` fire, with no key events.
+/// A value that the field would not keep as it is is refused, and nothing is sent.
+#[test]
+fn date_fields_take_a_valid_value() {
+    big(|| {
+        let mut p = page(
+            r#"<body style="margin:0"><input id=dt type=datetime-local><input id=d type=date readonly>
+<script>window.log = []; for (const n of ['keydown', 'input', 'change']) document.getElementById('dt').addEventListener(n, function () { log.push(n) });</script></body>"#,
+            300,
+        );
+        let (dt, d) = (one(&mut p, "#dt"), one(&mut p, "#d"));
+        assert!(matches!(p.type_text(dt, "11182026"), Err(Refusal::Wrong("malformed_value", _))));
+        assert_eq!(js(&mut p, "log.join()"), "");
+        assert!(p.type_text(dt, " 2026-11-18T10:30 ").is_ok());
+        assert_eq!(js(&mut p, "document.getElementById('dt').value + ' ' + log.join() + ' ' + document.activeElement.id"), "2026-11-18T10:30 input,change dt");
+        assert!(p.fill_text(dt, "2026-12-01T08:00", false).is_ok());
+        assert_eq!(js(&mut p, "document.getElementById('dt').value"), "2026-12-01T08:00");
+        assert_eq!(p.type_text(d, "2026-11-18"), Err(Refusal::NotEditable));
     });
 }
 

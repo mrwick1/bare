@@ -2,14 +2,15 @@
 //! the DOM Standard (clone, namespaces). Nothing here was compared with Chrome, and Node has no DOM. The `su` function is a
 //! reduced copy, made by reading the cached staging bundle (chunk fd9d); the bundle is not run.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::browser_fetch::{FetchConfig, FetchLimits};
 use crate::browser_loader::*;
 use crate::resources::test_server::{Reply, serve};
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 use bare_net::http::Client;
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ fn browser(html: &str) -> Browser {
 fn js(b: &mut Browser, src: &str) -> String {
     match b.run_script(src) {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
         Err(e) => format!("other:{e:?}"),
     }
 }
@@ -116,7 +117,7 @@ fn nested_browsing_contexts_are_inert() {
 }
 
 #[test]
-fn no_child_document_is_ever_fetched() {
+fn only_frames_with_a_src_and_no_srcdoc_fetch_a_child_document() {
     big(|| {
         let srv = serve(|_| Reply::new(404, Some("text/plain"), "no"));
         let html = "<head><script>var log = []</script></head><body><iframe id=p src='/child.html'></iframe><script>\
@@ -128,8 +129,10 @@ fn no_child_document_is_ever_fetched() {
         let r = b.run_page(PageConfig { url: srv.url("/page.html"), client: Client::new(), limits: PageLimits { quiet: Duration::from_millis(100), ..Default::default() }, fetch: None });
         assert_eq!(js(&mut b, "String(window.ok)"), "true", );
         assert_eq!((r.script_throws, r.scripts_run), (0, 2));
-        for p in ["/child.html", "/dyn.html", "/dyn2.html", "/dyn3.html", "/inner.js"] {
-            assert_eq!(srv.hits(p), 0, "{p} was fetched");
+        // A frame with an http(s) `src` is a child page (`browser_child.rs`) and its document is fetched once. The `src` that a script
+        // replaced before the load started is not fetched. `srcdoc` wins over `src`: that frame stays blank. Nothing runs `inner.js`.
+        for (p, n) in [("/child.html", 1), ("/dyn.html", 0), ("/dyn2.html", 0), ("/dyn3.html", 1), ("/inner.js", 0)] {
+            assert_eq!(srv.hits(p), n, "{p}");
         }
         assert_eq!(r.load_errors, 0);
     });
@@ -232,5 +235,66 @@ fn blank_frame_document_knows_its_window_and_owns_its_nodes() {
         // globals
         assert_eq!(js(&mut b, "[w.Object === Object, w.Array === Array, w.Function === Function, w.Element === Element, typeof w.setTimeout, typeof w.clearTimeout, typeof w.getComputedStyle, typeof w.postMessage, typeof w.focus, typeof w.navigator, typeof w.history, typeof w.localStorage, typeof w.innerWidth, typeof w.getSelection].join()"), "true,true,true,true,function,function,function,function,function,object,object,object,number,function");
         assert_eq!(js(&mut b, "var t = 0; w.setTimeout(function () { t = 1; }, 0); typeof w.getComputedStyle(d.body) + ',' + (w.document === d) + ',' + (w.window === w) + ',' + (w.parent === window)"), "object,true,true,true");
+    });
+}
+
+#[test]
+fn a_frame_window_lives_while_its_element_wrapper_does() {
+    big(|| {
+        let mut b = browser("<!doctype html><body></body>");
+        // Only the element is held. The window and its `Location` are reached through the wrapper.
+        js(&mut b, "var f = document.body.appendChild(document.createElement('iframe')); f.contentWindow.mark = 'w'; f.contentDocument.mark = 'd';");
+        for _ in 0..3 {
+            b.collect(&[]).unwrap();
+        }
+        assert_eq!(js(&mut b, "var w = f.contentWindow; [w.mark, f.contentDocument.mark, w.document === f.contentDocument, w.location.href, w.parent === window, w.frameElement === f].join()"), "w,d,true,about:blank,true,true");
+        assert_eq!(b.dom.frames.locations(), 1);
+    });
+}
+
+#[test]
+fn a_window_that_a_script_holds_survives_the_removal_of_its_iframe() {
+    big(|| {
+        let mut b = browser("<!doctype html><body></body>");
+        js(&mut b, "var f = document.body.appendChild(document.createElement('iframe')); var w = f.contentWindow; w.mark = 'w'; w.document.mark = 'd'; var loc = w.location; f.remove(); f = null;");
+        for _ in 0..3 {
+            b.collect(&[]).unwrap();
+        }
+        assert_eq!(js(&mut b, "[w.mark, w.document.mark, w.window === w, loc === w.location, loc.href, loc.protocol, w.document.defaultView === w].join()"), "w,d,true,true,about:blank,about:,true");
+        assert_eq!(b.dom.frames.locations(), 1);
+    });
+}
+
+#[test]
+fn the_location_of_a_dead_frame_window_leaves_the_owner_table() {
+    big(|| {
+        let mut b = browser("<!doctype html><body></body>");
+        let locs = |b: &Browser| b.dom.st.borrow().owners.slots.iter().filter(|o| matches!(o, Some(crate::browser::Owner::Loc(_)))).count();
+        js(&mut b, "for (var i = 0; i < 20; i++) { var f = document.body.appendChild(document.createElement('iframe')); f.contentWindow.location.href; f.remove(); } f = null;");
+        assert_eq!((locs(&b), b.dom.frames.locations()), (20, 20));
+        b.collect(&[]).unwrap();
+        assert_eq!((locs(&b), b.dom.frames.locations()), (0, 0));
+        // The freed keys are reused: the next frame answers for its own `Location` only.
+        let slots = b.dom.st.borrow().owners.slots.len();
+        js(&mut b, "var g = document.body.appendChild(document.createElement('iframe')); var l = g.contentWindow.location;");
+        assert_eq!((locs(&b), b.dom.frames.locations(), b.dom.st.borrow().owners.slots.len() <= slots + 2), (1, 1, true));
+        assert_eq!(js(&mut b, "l.href + ',' + (l === g.contentWindow.location)"), "about:blank,true");
+    });
+}
+
+#[test]
+fn dead_keys_of_every_owner_kind_in_one_collection_are_pruned() {
+    big(|| {
+        let mut b = browser("<!doctype html><body><p id=p></p></body>");
+        // Node wrappers stay while their node is in the tree or held; the other kinds must all go.
+        let count = |b: &Browser| b.dom.st.borrow().owners.slots.iter().flatten().filter(|o| !matches!(o, Owner::Target(_))).count();
+        b.collect(&[]).unwrap();
+        let base = count(&b);
+        js(&mut b, "(function () { var f = document.body.appendChild(document.createElement('iframe')); f.contentWindow.location.href; f.remove(); new XMLHttpRequest(); new Event('e'); getComputedStyle(document.body); new URL('http://a/'); new Headers({ a: 'b' }); new Request('http://a/', { method: 'POST', body: 'x' }); new Response('y').body; var d = document.createElement('div'); d.addEventListener('e', function () {}); d.className = 'z'; })(); 0");
+        assert!(count(&b) > base);
+        b.collect(&[]).unwrap();
+        assert_eq!(count(&b), base);
+        assert_eq!(b.dom.frames.locations(), 0);
+        assert_eq!(js(&mut b, "document.getElementById('p').id + new Headers({ a: 'b' }).get('a')"), "pb");
     });
 }

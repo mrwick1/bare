@@ -12,7 +12,7 @@
 //!   Partial pending shorthands keep their source and surviving mask separately. Attribute spans invalidate this state.
 //! - `el.style` is one object for each element while the element wrapper lives (`SameObject`): the wrapper traces the
 //!   declaration and the declaration traces the wrapper. The setter forwards to `cssText` (`[PutForwards=cssText]`).
-//! - Supported properties are exactly the ones `bare_css` understands: `values::Property::ALL` and `values::SHORTHANDS`.
+//! - Supported properties are the ones `bare_css` understands (`values::Property::ALL`, `values::SHORTHANDS` and `transform`), and `stroke-dasharray` and `stroke-dashoffset`, which the SVG painter reads (`blk::WHOLE`).
 //!   For each one the prototype has camelCase and dashed accessors (and `cssFloat`; `-webkit-` names also get the
 //!   `webkitX` form), so `"x" in style` is true only for a property that really works. `transition`, `animation` and their
 //!   `transition-*` / `animation-*` longhands are supported (`bare_css::motion`; the events are in `browser_motion.rs`). `WebkitAnimation`,
@@ -44,23 +44,24 @@
 //! - Indexes: the object is host-indexed (`Heap::new_indexed`, like `DOMTokenList`). `style[i]` is `item(i)`, `i` past `length`
 //!   is absent, and `[Symbol.iterator]` is `Array.prototype.values` (the WebIDL value iterator of an indexed getter). The names
 //!   are a cache of the attribute text and of the write count (`Names`), so no read is stale: a stale cache asks the host
-//!   first (`fill`, the `Host::fill_indexed` of this module).
+//!   first (`fill`, the `Host::fill` of this module).
 //! - No `getPropertyCSSValue`, `parentRule` is `null`. No SVG `style`, no `innerHTML`/`outerHTML` parse of `style`, no layout reads.
 //! - Computed style is `browser_computed.rs`. It has its own read-only prototype under this one.
 //! - `new CSSStyleDeclaration()` and a subclass of it throw `TypeError: Illegal constructor`.
 
+use crate::eng::{Eng, Fault, Ops, Val};
+use crate::browser_sources::Roots;
 use crate::browser::*;
 use crate::browser_dom::attr_set;
-use crate::browser_platform::{V, arg};
+use crate::browser_geom::illegal_s;
+use crate::browser_scoped::*;
+use bare_js_api::{Args, HostFn, Local, Type};
 use crate::browser_style_block::{Decl, Fail, Lim, custom, get, parse, priority, remove, serialize, set};
 use crate::browser_style_block as blk;
 use bare_css::values::{Property, SHORTHANDS};
-use bare_js::eval::Error;
 use std::borrow::Cow;
 use bare_html::dom::{NodeId, Ns};
-use bare_js::eval::Interp;
-use bare_js::heap::{HeapError, Slot};
-use bare_js::value::{ObjId, StrId, Value};
+use crate::eng::Slot;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 
@@ -110,20 +111,20 @@ pub struct StyleStats {
 }
 
 /// The longhand names of one `CSSStyleDeclaration`, for its indexes. Valid for one attribute text and one write count.
-struct Names {
+struct Names<E: Eng> {
     text: String,
     writes: u64,
-    vals: Vec<StrId>,
+    vals: Vec<E::Str>,
 }
 
 #[derive(Default)]
-struct SState {
+struct SState<E: Eng> {
     /// `CSSStyleDeclaration` object -> the names of its indexes.
-    names: IdMap<ObjId, Names>,
+    names: IdMap<<E as Eng>::Obj, Names<E>>,
     /// `CSSStyleDeclaration` object -> its element.
-    objs: IdMap<ObjId, NodeId>,
+    objs: IdMap<<E as Eng>::Obj, NodeId>,
     /// element -> its `style` object (`SameObject`).
-    by_el: HashMap<NodeId, ObjId>,
+    by_el: HashMap<NodeId, <E as Eng>::Obj>,
     /// element -> the parse of its `style` attribute at the last call.
     blocks: HashMap<NodeId, Block>,
     // Boxed on purpose: the field is one pointer wide, and most documents have none.
@@ -132,12 +133,12 @@ struct SState {
 }
 
 #[derive(Default)]
-pub(crate) struct Style {
+pub(crate) struct Style<E: Eng> {
     lim: Cell<StyleLimits>,
     pub(crate) has_pending: Cell<bool>,
-    s: RefCell<SState>,
-    pub(crate) proto: OnceCell<ObjId>,
-    fixed: RefCell<Vec<ObjId>>,
+    s: RefCell<SState<E>>,
+    pub(crate) proto: OnceCell<<E as Eng>::Obj>,
+    fixed: RefCell<Vec<<E as Eng>::Obj>>,
     /// The host function id of the call in progress (set by `Dom::call`; the named accessors read it first).
     pub(crate) cur: Cell<u32>,
     /// Function id of a named getter or setter -> index in `props`.
@@ -170,7 +171,7 @@ fn camel(css: &str) -> String {
 
 /// The IDL attribute names of one property.
 pub(crate) fn keys_of(css: &str) -> Vec<String> {
-    // At most 3 names, so that no push grows the list: this runs for every property when a page starts.
+    // At most 3 names, so that no push grows the list: this runs for every property at the first style use (`ensure`).
     let mut keys = Vec::with_capacity(3);
     let camel = camel(css);
     let webkit = css.starts_with("-webkit-").then(|| format!("w{}", &camel[1..]));
@@ -194,7 +195,7 @@ fn key(name: &str) -> Cow<'_, str> {
     if custom(name) || !name.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Borrowed(name) } else { Cow::Owned(name.to_ascii_lowercase()) }
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     fn style_lim(&self) -> StyleLimits {
         self.style.lim.get()
     }
@@ -205,25 +206,25 @@ impl Dom {
     }
 
     /// The error of a block operation. A cap is `Limit(Host(name))`.
-    fn style_fail(&self, f: Fail) -> Error {
+    fn style_fail(&self, f: Fail<E>) -> Fault<E> {
         match f {
             Fail::Bytes => self.lim("style-bytes"),
             Fail::Decls => self.lim("style-decls"),
-            Fail::Unsupported(what) => Error::Unsupported(unsupported(what)),
+            Fail::Unsupported(what) => Fault::Unsupported(what),
             Fail::Err(e) => e,
         }
     }
 
     /// Parse a block of declarations (an attribute value or `cssText`).
-    fn style_parse(&self, it: &mut Interp<'_>, text: &str) -> R<(Vec<Decl>, u64)> {
+    fn style_parse(&self, it: &mut E::Vm, text: &str) -> R<E, (Vec<Decl>, u64)> {
         let mut spent = 0;
-        let list = parse(text, self.blim(), &mut |n| { spent += n; it.charge(n) }).map_err(|f| self.style_fail(f))?;
+        let list = parse(text, self.blim(), &mut |n| { spent += n; it.charge_o(n) }).map_err(|f| self.style_fail(f))?;
         Ok((list, spent))
     }
 
     /// The block of the `style` attribute now: the kept one when the text is the same, else a parse. Give it back with
     /// `style_keep` when it still is the parse of the attribute; a block that is dropped is only parsed again.
-    fn style_read(&self, it: &mut Interp<'_>, el: NodeId) -> R<Block> {
+    fn style_read(&self, it: &mut E::Vm, el: NodeId) -> R<E, Block> {
         let doc = self.doc.borrow();
         let text = doc.find_atom("style").and_then(|a| doc.attr(el, a)).unwrap_or("");
         if self.style.has_pending.get() {
@@ -232,7 +233,7 @@ impl Dom {
                 let span = doc.find_atom("style").and_then(|a| doc.attr_span(el, a));
                 if pending.get(&el).is_some_and(|p| p.span != span) { pending.remove(&el); }
                 if let Some(b) = pending.get_mut(&el).and_then(|p| p.block.take()) {
-                    it.charge(b.spent)?;
+                    it.charge_o(b.spent)?;
                     return Ok(b);
                 }
             }
@@ -240,15 +241,15 @@ impl Dom {
         if let Some(b) = self.style.s.borrow_mut().blocks.remove(&el)
             && b.text == text
         {
-            it.charge(b.spent)?;
+            it.charge_o(b.spent)?;
             self.style.hits.set(self.style.hits.get() + 1);
-            debug_assert!(parse(text, self.blim(), &mut |_| Ok(())).ok().is_some_and(|l| l == b.list), "kept style block is stale");
+            debug_assert!(parse::<E>(text, self.blim(), &mut |_| Ok(())).ok().is_some_and(|l| l == b.list), "kept style block is stale");
             return Ok(b);
         }
         let mut spent = 0;
         let list = parse(text, self.blim(), &mut |n| {
             spent += n;
-            it.charge(n)
+            it.charge_o(n)
         })
         .map_err(|f| self.style_fail(f))?;
         Ok(Block { text: text.to_string(), list, spent })
@@ -271,18 +272,18 @@ impl Dom {
     }
 
     /// Serialize into the call buffer. The caller returns it with `style.buf.replace`.
-    fn style_text(&self, it: &mut Interp<'_>, list: &[Decl], buf: &mut String) -> R<blk::Serialized> {
-        serialize(list, self.blim(), buf, &mut |n| it.charge(n)).map_err(|f| self.style_fail(f))
+    fn style_text(&self, it: &mut E::Vm, list: &[Decl], buf: &mut String) -> R<E, blk::Serialized> {
+        serialize(list, self.blim(), buf, &mut |n| it.charge_o(n)).map_err(|f| self.style_fail(f))
     }
 
     #[cold]
-    fn style_check_pending(&self, it: &mut Interp<'_>, el: NodeId, list: &[Decl]) -> R<()> {
+    fn style_check_pending(&self, it: &mut E::Vm, el: NodeId, list: &[Decl]) -> R<E, ()> {
         let bytes = list.iter().try_fold(0usize, |n, d| n.checked_add(d.name.len() + d.value.len())).ok_or_else(|| self.lim("style-bytes"))?;
         if bytes > self.style_lim().max_bytes { return Err(self.lim("style-bytes")); }
         let s = self.style.s.borrow();
         if let Some(m) = &s.pending
             && m.len() >= self.style_lim().max_objects && !m.contains_key(&el) { return Err(self.lim("style-objects")); }
-        it.charge(1 + list.len() as u64 + bytes as u64 / 4)
+        it.charge_o(1 + list.len() as u64 + bytes as u64 / 4)
     }
 
     #[cold]
@@ -294,7 +295,7 @@ impl Dom {
     }
 
     /// Write exposed text, and retain pending state independently of the parse cache.
-    fn style_write(&self, it: &mut Interp<'_>, el: NodeId, mut b: Block) -> R<()> {
+    fn style_write(&self, it: &mut E::Vm, el: NodeId, mut b: Block) -> R<E, ()> {
         self.style.writes.set(self.style.writes.get() + 1);
         let mut buf = self.style.buf.take();
         let serialized = self.style_text(it, &b.list, &mut buf)?;
@@ -311,7 +312,7 @@ impl Dom {
         Ok(())
     }
 
-    fn style_set(&self, it: &mut Interp<'_>, el: NodeId, name: &str, value: &str, priority: &str) -> R<()> {
+    fn style_set(&self, it: &mut E::Vm, el: NodeId, name: &str, value: &str, priority: &str) -> R<E, ()> {
         let name = key(name);
         if value.is_empty() {
             return self.style_remove(it, el, &name).map(|_| ());
@@ -325,7 +326,7 @@ impl Dom {
         };
         let mut b = self.style_read(it, el)?;
         let mut probe = self.style.buf.take();
-        let changed = set(&mut b.list, &name, value, important, self.blim(), &mut probe, &mut |n| it.charge(n)).map_err(|f| self.style_fail(f))?;
+        let changed = set(&mut b.list, &name, value, important, self.blim(), &mut probe, &mut |n| it.charge_o(n)).map_err(|f| self.style_fail(f))?;
         self.style.buf.replace(probe);
         if !changed {
             self.style_keep(el, b);
@@ -335,9 +336,9 @@ impl Dom {
     }
 
     /// `removeProperty`: the old value of the property (`""` if none).
-    fn style_remove(&self, it: &mut Interp<'_>, el: NodeId, name: &str) -> R<String> {
+    fn style_remove(&self, it: &mut E::Vm, el: NodeId, name: &str) -> R<E, String> {
         let mut b = self.style_read(it, el)?;
-        let (old, changed) = remove(&mut b.list, &key(name), self.style_lim().max_bytes, &mut |n| it.charge(n)).map_err(|f| self.style_fail(f))?;
+        let (old, changed) = remove(&mut b.list, &key(name), self.style_lim().max_bytes, &mut |n| it.charge_o(n)).map_err(|f| self.style_fail(f))?;
         if changed {
             self.style_write(it, el, b)?;
         } else {
@@ -346,14 +347,14 @@ impl Dom {
         Ok(old)
     }
 
-    fn style_get(&self, it: &mut Interp<'_>, el: NodeId, name: &str) -> R<Option<String>> {
+    fn style_get(&self, it: &mut E::Vm, el: NodeId, name: &str) -> R<E, Option<String>> {
         let b = self.style_read(it, el)?;
-        let v = get(&b.list, &key(name), self.style_lim().max_bytes, &mut |n| it.charge(n)).map_err(|f| self.style_fail(f))?;
+        let v = get(&b.list, &key(name), self.style_lim().max_bytes, &mut |n| it.charge_o(n)).map_err(|f| self.style_fail(f))?;
         self.style_keep(el, b);
         Ok(v)
     }
 
-    pub(crate) fn style_inputs(&self, it: &mut Interp<'_>, doc: &bare_html::dom::Document) -> R<HashMap<NodeId, Vec<bare_css::cascade::InputDeclaration>>> {
+    pub(crate) fn style_inputs(&self, it: &mut E::Vm, doc: &bare_html::dom::Document) -> R<E, HashMap<NodeId, Vec<bare_css::cascade::InputDeclaration>>> {
         let mut s = self.style.s.borrow_mut();
         let atom = doc.find_atom("style");
         let mut out = HashMap::new();
@@ -361,14 +362,14 @@ impl Dom {
             pending.retain(|&el, b| b.span == atom.and_then(|a| doc.attr_span(el, a)));
             for (&el, p) in pending.iter() {
                 let Some(b) = &p.block else { continue };
-                it.charge(1 + b.list.len() as u64 + b.list.iter().map(|d| d.name.len() + d.value.len()).sum::<usize>() as u64 / 4)?;
+                it.charge_o(1 + b.list.len() as u64 + b.list.iter().map(|d| d.name.len() + d.value.len()).sum::<usize>() as u64 / 4)?;
                 out.insert(el, blk::inputs(&b.list));
             }
         }
         Ok(out)
     }
 
-    pub(crate) fn style_object_inputs(&self, doc: &bare_html::dom::Document, style: ObjId) -> Option<Vec<bare_css::cascade::InputDeclaration>> {
+    pub(crate) fn style_object_inputs(&self, doc: &bare_html::dom::Document, style: E::Obj) -> Option<Vec<bare_css::cascade::InputDeclaration>> {
         let s = self.style.s.borrow();
         let el = s.objs.get(&style)?;
         let b = s.pending.as_ref()?.get(el)?;
@@ -377,48 +378,46 @@ impl Dom {
     }
 
 /// The element of a `CSSStyleDeclaration` object.
-    fn style_el(&self, it: &mut Interp<'_>, this: Value) -> R<NodeId> {
-        if let Value::Object(o) = this
+    fn style_el_s<'s>(&self, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, NodeId> {
+        if let Some(o) = obj_id::<E>(s, this)
             && let Some(&el) = self.style.s.borrow().objs.get(&o)
         {
             return Ok(el);
         }
-        Err(it.type_error("Illegal invocation"))
+        Err(illegal_s::<E>(s))
     }
 
     /// An HTML element (`style` is on `HTMLElement`, not on `Element`).
-    pub(crate) fn style_html_el(&self, it: &mut Interp<'_>, this: Value) -> R<NodeId> {
-        let n = self.el(it, this)?;
-        let doc = self.doc.borrow();
-        if doc.is_foreign(n) {
-            drop(doc);
-            return Err(it.type_error("Illegal invocation"));
+    pub(crate) fn style_html_el_s<'s>(&self, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, NodeId> {
+        let n = self.el_s(s, this)?;
+        if self.doc.borrow().is_foreign(n) {
+            return Err(illegal_s::<E>(s));
         }
         Ok(n)
     }
 
     /// An SVG element (`style` is also on `SVGElement`, not on `Element`).
-    fn style_svg_el(&self, it: &mut Interp<'_>, this: Value) -> R<NodeId> {
-        let n = self.el(it, this)?;
+    fn style_svg_el_s<'s>(&self, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, NodeId> {
+        let n = self.el_s(s, this)?;
         if self.doc.borrow().element_ns(n) != Ns::Svg {
-            return Err(it.type_error("Illegal invocation"));
+            return Err(illegal_s::<E>(s));
         }
         Ok(n)
     }
 
-    pub(crate) fn is_style_object(&self, o: ObjId) -> bool {
+    pub(crate) fn is_style_object(&self, o: E::Obj) -> bool {
         self.style.s.borrow().objs.contains_key(&o)
     }
 }
 
 /// WebIDL `[LegacyNullToEmptyString] DOMString`: `null` is `""`.
-fn null_empty(d: &Dom, it: &mut Interp<'_>, v: Value) -> R<String> {
-    if matches!(v, Value::Null) { Ok(String::new()) } else { d.string_arg(it, v) }
+pub(crate) fn null_empty_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, String> {
+    if s.type_of(v) == Type::Null { Ok(String::new()) } else { d.string_arg_s(s, v) }
 }
 
-fn required(it: &mut Interp<'_>, a: &[Value], n: usize, name: &str) -> R<()> {
+pub(crate) fn required_s<'s, E: Eng>(s: &mut Sc<'s, E>, a: Args<'s>, n: usize, name: &str) -> Res<'s, ()> {
     if a.len() < n {
-        return Err(it.type_error(&format!(
+        return Err(s.type_error(&format!(
             "Failed to execute '{name}' on 'CSSStyleDeclaration': {n} argument{} required, but only {} present.",
             if n == 1 { "" } else { "s" },
             a.len()
@@ -427,68 +426,81 @@ fn required(it: &mut Interp<'_>, a: &[Value], n: usize, name: &str) -> R<()> {
     Ok(())
 }
 
+/// WebIDL `unsigned long`.
+pub(crate) fn to_u32_s<'s, E: Eng>(s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, u32> {
+    let n = s.to_number(v)?;
+    Ok(if n.is_finite() { n.trunc().rem_euclid(4294967296.0) as u32 } else { 0 })
+}
+
 // ------------------------------------------------------------------------------------------ JS side
 
 /// `HTMLElement.prototype.style` and `SVGElement.prototype.style`
-fn style_attr(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let el = d.style_html_el(it, this)?;
-    style_of(d, it, el)
+fn style_attr<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_html_el_s(s, this)?;
+    style_of(d, s, el)
 }
 
-fn style_attr_svg(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let el = d.style_svg_el(it, this)?;
-    style_of(d, it, el)
+fn style_attr_svg<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_svg_el_s(s, this)?;
+    style_of(d, s, el)
 }
 
-fn style_of(d: &Dom, it: &mut Interp<'_>, el: NodeId) -> V {
-    if let Some(&o) = d.style.s.borrow().by_el.get(&el) {
-        return Ok(Value::Object(o));
+fn style_of<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, el: NodeId) -> Res<'s, Local<'s>> {
+    let o = style_object(d, s, el)?;
+    Ok(d.obj_local(s, o))
+}
+
+fn style_object<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, el: NodeId) -> Res<'s, E::Obj> {
+    let known = d.style.s.borrow().by_el.get(&el).copied();
+    if let Some(o) = known {
+        return Ok(o);
     }
     if d.style.s.borrow().objs.len() >= d.style_lim().max_objects {
-        return Err(d.lim("style-objects"));
+        return Err(d.lim_s(s, "style-objects"));
     }
-    let o = it.heap.new_indexed(Some(*d.style.proto.get().expect("installed"))).map_err(|e| it.heap_error(e))?;
-    let mut s = d.style.s.borrow_mut();
-    s.objs.insert(o, el);
-    s.by_el.insert(el, o);
-    Ok(Value::Object(o))
+    if d.style.proto.get().is_none() {
+        old::<E, _>(s, |it| ensure(d, it))?;
+    }
+    let o = d.new_source_s(s, crate::browser_sources::Source::Style, Some(*d.style.proto.get().expect("ensured")))?;
+    let mut st = d.style.s.borrow_mut();
+    st.objs.insert(o, el);
+    st.by_el.insert(el, o);
+    Ok(o)
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// The declaration of a CSSOM rule: the `style` object of a detached `span` that no script can reach, so it has no element wrapper.
-    pub(crate) fn rule_declaration(&self, it: &mut Interp<'_>, text: &str) -> R<ObjId> {
+    pub(crate) fn rule_declaration_s<'s>(&self, s: &mut Sc<'s, E>, text: &str) -> Res<'s, E::Obj> {
         let el = {
             let mut doc = self.doc.borrow_mut();
-            self.room(&doc, 1, 0)?;
-            if doc.find_atom("span").is_none() && doc.name_count() + 1 > self.lim.max_names {
-                return Err(self.lim("dom-names"));
-            }
             doc.create_element("span")
         };
-        let Value::Object(o) = style_of(self, it, el)? else { unreachable!("style_of makes an object") };
-        let css = self.js_str(it, text)?;
-        self.style_set_text(it, el, css)?;
+        let o = style_object(self, s, el)?;
+        old::<E, _>(s, |it| self.style_set_text(it, el, text))?;
         Ok(o)
     }
 }
 
-fn set_style_attr(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let el = d.style_html_el(it, this)?;
-    d.style_set_text(it, el, arg(a, 0))?;
-    Ok(Value::Undefined)
+fn set_style_attr<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_html_el_s(s, this)?;
+    let v = arg_s::<E>(s, a, 0);
+    let text = null_empty_s(d, s, v)?;
+    old::<E, _>(s, |it| d.style_set_text(it, el, &text))?;
+    Ok(s.undefined())
 }
 
-fn set_style_attr_svg(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let el = d.style_svg_el(it, this)?;
-    d.style_set_text(it, el, arg(a, 0))?;
-    Ok(Value::Undefined)
+fn set_style_attr_svg<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_svg_el_s(s, this)?;
+    let v = arg_s::<E>(s, a, 0);
+    let text = null_empty_s(d, s, v)?;
+    old::<E, _>(s, |it| d.style_set_text(it, el, &text))?;
+    Ok(s.undefined())
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// `cssText` setter: the attribute is set even when the block is empty (the standard always sets it).
-    fn style_set_text(&self, it: &mut Interp<'_>, el: NodeId, v: Value) -> R<()> {
-        let text = null_empty(self, it, v)?;
-        let (list, spent) = self.style_parse(it, &text)?;
+    fn style_set_text(&self, it: &mut E::Vm, el: NodeId, text: &str) -> R<E, ()> {
+        let (list, spent) = self.style_parse(it, text)?;
         self.style.writes.set(self.style.writes.get() + 1);
         let mut buf = self.style.buf.take();
         let serialized = self.style_text(it, &list, &mut buf)?;
@@ -503,166 +515,223 @@ impl Dom {
     }
 }
 
-fn css_text(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let el = d.style_el(it, this)?;
-    let b = d.style_read(it, el)?;
+fn css_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_el_s(s, this)?;
     let mut buf = d.style.buf.take();
-    d.style_text(it, &b.list, &mut buf)?;
-    d.style_keep(el, b);
-    let v = d.js_str(it, &buf);
+    let r = old::<E, _>(s, |it| {
+        let b = d.style_read(it, el)?;
+        d.style_text(it, &b.list, &mut buf)?;
+        d.style_keep(el, b);
+        Ok(())
+    });
+    let v = match r {
+        Ok(()) => d.js_str_s(s, &buf),
+        Err(e) => Err(e),
+    };
     d.style.buf.replace(buf);
     v
 }
 
-fn set_css_text(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let el = d.style_el(it, this)?;
-    d.style_set_text(it, el, arg(a, 0))?;
-    crate::browser_cssom::declaration_written(d, it, this)?;
-    Ok(Value::Undefined)
+fn set_css_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_el_s(s, this)?;
+    let v = arg_s::<E>(s, a, 0);
+    let text = null_empty_s(d, s, v)?;
+    old::<E, _>(s, |it| d.style_set_text(it, el, &text))?;
+    written(d, s, this)?;
+    Ok(s.undefined())
 }
 
-fn length(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let el = d.style_el(it, this)?;
-    let b = d.style_read(it, el)?;
-    let n = blk::length(&b.list);
-    d.style_keep(el, b);
-    Ok(Value::Number(n as f64))
+/// A write through a rule declaration reaches the sheet text.
+fn written<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, ()> {
+    let t = obj_id::<E>(s, this).map_or(E::undef(), E::obj_raw);
+    old::<E, _>(s, |it| crate::browser_cssom::declaration_written(d, it, t))
 }
 
-fn parent_rule(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    d.style_el(it, this)?;
-    Ok(Value::Null)
+fn length<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_el_s(s, this)?;
+    let n = old::<E, _>(s, |it| {
+        let b = d.style_read(it, el)?;
+        let n = blk::length(&b.list);
+        d.style_keep(el, b);
+        Ok(n)
+    })?;
+    Ok(s.number(n as f64))
 }
 
-fn item(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let el = d.style_el(it, this)?;
-    required(it, a, 1, "item")?;
-    let i = crate::browser_platform_class::to_u32(it, a[0])? as usize;
-    let b = d.style_read(it, el)?;
-    let name = blk::item(&b.list, i).unwrap_or_default();
-    d.style_keep(el, b);
-    d.js_str(it, &name)
+fn parent_rule<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    d.style_el_s(s, this)?;
+    Ok(s.null())
 }
 
-fn get_property_value(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let el = d.style_el(it, this)?;
-    required(it, a, 1, "getPropertyValue")?;
-    let name = d.string_arg(it, a[0])?;
-    let v = d.style_get(it, el, &name)?.unwrap_or_default();
-    d.js_str(it, &v)
+fn item<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_el_s(s, this)?;
+    required_s::<E>(s, a, 1, "item")?;
+    let v = arg_s::<E>(s, a, 0);
+    let i = to_u32_s::<E>(s, v)? as usize;
+    let name = old::<E, _>(s, |it| {
+        let b = d.style_read(it, el)?;
+        let name = blk::item(&b.list, i).unwrap_or_default();
+        d.style_keep(el, b);
+        Ok(name)
+    })?;
+    d.js_str_s(s, &name)
 }
 
-fn get_property_priority(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let el = d.style_el(it, this)?;
-    required(it, a, 1, "getPropertyPriority")?;
-    let name = d.string_arg(it, a[0])?;
-    let b = d.style_read(it, el)?;
-    let imp = priority(&b.list, &key(&name));
-    d.style_keep(el, b);
-    d.js_str(it, if imp { "important" } else { "" })
+fn get_property_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_el_s(s, this)?;
+    required_s::<E>(s, a, 1, "getPropertyValue")?;
+    let v = arg_s::<E>(s, a, 0);
+    let name = d.string_arg_s(s, v)?;
+    let v = old::<E, _>(s, |it| Ok(d.style_get(it, el, &name)?.unwrap_or_default()))?;
+    d.js_str_s(s, &v)
 }
 
-fn set_property(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let el = d.style_el(it, this)?;
-    required(it, a, 2, "setProperty")?;
-    let name = d.string_arg(it, a[0])?;
-    let value = null_empty(d, it, a[1])?;
+fn get_property_priority<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_el_s(s, this)?;
+    required_s::<E>(s, a, 1, "getPropertyPriority")?;
+    let v = arg_s::<E>(s, a, 0);
+    let name = d.string_arg_s(s, v)?;
+    let imp = old::<E, _>(s, |it| {
+        let b = d.style_read(it, el)?;
+        let imp = priority(&b.list, &key(&name));
+        d.style_keep(el, b);
+        Ok(imp)
+    })?;
+    d.js_str_s(s, if imp { "important" } else { "" })
+}
+
+fn set_property<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_el_s(s, this)?;
+    required_s::<E>(s, a, 2, "setProperty")?;
+    let (n, v) = (arg_s::<E>(s, a, 0), arg_s::<E>(s, a, 1));
+    let name = d.string_arg_s(s, n)?;
+    let value = null_empty_s(d, s, v)?;
     let prio = match a.get(2) {
-        None | Some(Value::Undefined) => String::new(),
-        Some(&v) => null_empty(d, it, v)?,
+        Some(p) if s.type_of(p) != Type::Undefined => null_empty_s(d, s, p)?,
+        _ => String::new(),
     };
-    d.style_set(it, el, &name, &value, &prio)?;
-    crate::browser_cssom::declaration_written(d, it, this)?;
-    Ok(Value::Undefined)
+    old::<E, _>(s, |it| d.style_set(it, el, &name, &value, &prio))?;
+    written(d, s, this)?;
+    Ok(s.undefined())
 }
 
-fn remove_property(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let el = d.style_el(it, this)?;
-    required(it, a, 1, "removeProperty")?;
-    let name = d.string_arg(it, a[0])?;
-    let old = d.style_remove(it, el, &name)?;
-    crate::browser_cssom::declaration_written(d, it, this)?;
-    d.js_str(it, &old)
+fn remove_property<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let el = d.style_el_s(s, this)?;
+    required_s::<E>(s, a, 1, "removeProperty")?;
+    let v = arg_s::<E>(s, a, 0);
+    let name = d.string_arg_s(s, v)?;
+    let old_v = old::<E, _>(s, |it| d.style_remove(it, el, &name))?;
+    written(d, s, this)?;
+    d.js_str_s(s, &old_v)
 }
 
 /// The property of the named accessor that is running.
-pub(crate) fn current(d: &Dom, it: &mut Interp<'_>) -> R<&'static str> {
-    let i = d.style.fns.borrow().get(&d.style.cur.get()).copied();
+pub(crate) fn current<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, &'static str> {
+    let i = d.style.fns.borrow().get(&(d.style.cur.get() & !CUR_NEW)).copied();
     match (i, d.style.props.get()) {
         (Some(i), Some(p)) => Ok(p[i]),
-        _ => Err(it.type_error("Illegal invocation")),
+        _ => Err(illegal_s::<E>(s)),
     }
 }
 
-fn named_get(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let name = current(d, it)?;
-    let el = d.style_el(it, this)?;
-    let v = d.style_get(it, el, name)?.unwrap_or_default();
-    d.js_str(it, &v)
+fn named_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let name = current(d, s)?;
+    let el = d.style_el_s(s, this)?;
+    let v = old::<E, _>(s, |it| Ok(d.style_get(it, el, name)?.unwrap_or_default()))?;
+    d.js_str_s(s, &v)
 }
 
-fn named_set(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let name = current(d, it)?;
-    let el = d.style_el(it, this)?;
-    let value = null_empty(d, it, arg(a, 0))?;
-    d.style_set(it, el, name, &value, "")?;
-    crate::browser_cssom::declaration_written(d, it, this)?;
-    Ok(Value::Undefined)
+fn named_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let name = current(d, s)?;
+    let el = d.style_el_s(s, this)?;
+    let v = arg_s::<E>(s, a, 0);
+    let value = null_empty_s(d, s, v)?;
+    old::<E, _>(s, |it| d.style_set(it, el, name, &value, ""))?;
+    written(d, s, this)?;
+    Ok(s.undefined())
 }
 
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
-    let g = *d.global.get().expect("installed");
-    let html = d.p().html;
+crate::browser_lazy::lazy_global!(lazy_ctor, "CSSStyleDeclaration", ensure, |d| d.style.fixed.borrow()[1]);
+
+pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
+    // The prototype, its 250 accessors and the computed prototype wait for the first style object, the first `getComputedStyle` or the
+    // first read of the global (`ensure`). A page that uses none of them never pays for them.
+    table!(lazy = [
+        Row::both(1, "CSSStyleDeclaration", lazy_ctor),
+    ]);
+    let g = s.global();
+    d.install_rows(s, &[g], &lazy::T::<E>::V)?;
+    table!(rows1 = [
+        Row::get(1, "style", style_attr, Some(set_style_attr)),
+        Row::get(2, "style", style_attr_svg, Some(set_style_attr_svg)),
+    ]);
+    let targets = [d.obj_local(s, d.p().html), d.obj_local(s, d.p().svg)];
+    d.install_rows(s, &targets, &rows1::T::<E>::V)?;
+    Ok(())
+}
+
+/// Make the `CSSStyleDeclaration` prototype and the computed prototype, once. `style.proto` is the flag, set last.
+pub(crate) fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
+    if d.style.proto.get().is_some() {
+        return Ok(());
+    }
     let proto = d.obj(it, it.object_prototype())?;
-    let _ = d.style.proto.set(proto);
-    let mut fixed = vec![proto];
-    d.def_get(it, proto, "cssText", css_text, Some(set_css_text))?;
-    d.def_get(it, proto, "length", length, None)?;
-    d.def_get(it, proto, "parentRule", parent_rule, None)?;
-    d.def_method(it, proto, "item", 1, item)?;
-    d.def_method(it, proto, "getPropertyValue", 1, get_property_value)?;
-    d.def_method(it, proto, "getPropertyPriority", 1, get_property_priority)?;
-    d.def_method(it, proto, "setProperty", 2, set_property)?;
-    d.def_method(it, proto, "removeProperty", 1, remove_property)?;
+    d.def_get_s(it, proto, "cssText", css_text, Some(set_css_text))?;
+    d.def_get_s(it, proto, "length", length, None)?;
+    d.def_get_s(it, proto, "parentRule", parent_rule, None)?;
+    d.def_method_s(it, proto, "item", 1, item)?;
+    d.def_method_s(it, proto, "getPropertyValue", 1, get_property_value)?;
+    d.def_method_s(it, proto, "getPropertyPriority", 1, get_property_priority)?;
+    d.def_method_s(it, proto, "setProperty", 2, set_property)?;
+    d.def_method_s(it, proto, "removeProperty", 1, remove_property)?;
     // The value iterator of an interface with an indexed getter (WebIDL "iterable"): `Array.prototype.values`.
     let sym = d.plat.sym_iter.get().copied().expect("platform installed first");
-    let values = it.get_value(Value::Object(it.array_prototype()), sym)?;
+    let values = it.get_value(E::obj_raw(it.array_prototype()), sym)?;
     it.define_data(proto, sym, values, true, false, true)?;
 
     let mut props: Vec<&'static str> = Property::LISTED.iter().map(|p| p.name()).collect();
     props.extend(SHORTHANDS);
+    props.extend(blk::WHOLE);
     // Legacy aliases have their own accessor names and share the canonical property.
     props.extend(["-webkit-user-select", "word-wrap"]);
+    // `content` is a picture property (not listed), but pages read it on `::before` and `::after`.
+    props.push("content");
+    // `text-overflow` is a picture property too: pages read it from `getComputedStyle`.
+    props.push("text-overflow");
+    props.push("-webkit-line-clamp");
+    props.push("transform-origin");
     let mut nm = String::new();
-    for (i, css) in props.iter().enumerate() {
-        let keys = keys_of(css);
-        let (gid, sid) = (d.handlers.borrow().len() as u32, d.handlers.borrow().len() as u32 + 1);
-        // One buffer for both names (a `format!` for each of the 250 names cost more than the functions).
-        nm.clear();
-        nm.push_str("get ");
-        nm.push_str(&keys[0]);
-        let gf = d.add_fn(it, named_get, &nm, 0, false)?;
-        nm.replace_range(..3, "set");
-        let sf = d.add_fn(it, named_set, &nm, 1, false)?;
-        d.style.fns.borrow_mut().extend([(gid, i), (sid, i)]);
-        for k in &keys {
-            let key = d.key(it, k)?;
-            d.define_accessor(it, proto, key, gf, Some(sf))?;
+    // One scope for the 500 functions: a scope for each of them cost more than the functions.
+    bare_js_api::enter(it, |s| {
+        for (i, css) in props.iter().enumerate() {
+            let keys = keys_of(css);
+            let (gid, sid) = (d.scoped.borrow().len() as u32, d.scoped.borrow().len() as u32 + 1);
+            // One buffer for both names (a `format!` for each of the 250 names cost more than the functions).
+            nm.clear();
+            nm.push_str("get ");
+            nm.push_str(&keys[0]);
+            let gf = d.add_fn_s_raw(s, named_get, &nm, 0, HostFn::Method)?;
+            nm.replace_range(..3, "set");
+            let sf = d.add_fn_s_raw(s, named_set, &nm, 1, HostFn::Method)?;
+            d.style.fns.borrow_mut().extend([(gid, i), (sid, i)]);
+            let it = s.engine();
+            for k in &keys {
+                let key = d.key(it, k)?;
+                d.define_accessor(it, proto, key, gf, Some(sf))?;
+            }
         }
-    }
-    let _ = d.style.props.set(props);
+        Ok(())
+    })?;
 
-    // `CSSStyleDeclaration` and `HTMLElement.prototype.style`
+    // `constructor` comes after the accessors, as in `getOwnPropertyNames`.
     let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
-    let f = d.add_fn(it, illegal_constructor, "CSSStyleDeclaration", 0, false)?;
-    it.define_data(f, kp, Value::Object(proto), false, false, false)?;
-    it.define_data(proto, kc, Value::Object(f), true, false, true)?;
-    let k = d.key(it, "CSSStyleDeclaration")?;
-    it.define_data(g, k, Value::Object(f), true, false, true)?;
-    fixed.push(f);
-    d.def_get(it, html, "style", style_attr, Some(set_style_attr))?;
-    d.def_get(it, d.p().svg, "style", style_attr_svg, Some(set_style_attr_svg))?;
-    *d.style.fixed.borrow_mut() = fixed;
+    let f = d.add_fn_s_obj(it, illegal_constructor, "CSSStyleDeclaration", 0, bare_js_api::HostFn::Method)?;
+    it.define_data(f, kp, E::obj_raw(proto), false, false, false)?;
+    it.define_data(proto, kc, E::obj_raw(f), true, false, true)?;
+    crate::browser_computed::fill(d, it, proto, &props)?;
+    *d.style.fixed.borrow_mut() = vec![proto, f];
+    let _ = d.style.props.set(props);
+    let _ = d.style.proto.set(proto);
     Ok(())
 }
 
@@ -672,29 +741,29 @@ pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
 
 /// The names of `owner`, read by `f`, when they are fresh. `None`: `owner` is not a style object. Stale names answer
 /// `NeedsHost` (index 0: `fill` makes all of them), so the evaluator fills them and repeats the read.
-fn fresh<T>(d: &Dom, owner: ObjId, f: impl FnOnce(&[StrId]) -> T) -> Option<Result<T, HeapError>> {
-    let Ok(s) = d.style.s.try_borrow() else { return Some(Err(HeapError::HostUnavailable)) };
+fn fresh<T, E: Eng>(d: &Dom<E>, owner: E::Obj, f: impl FnOnce(&[E::Str]) -> T) -> Option<Result<T, bare_js_api::Pending>> {
+    let Ok(s) = d.style.s.try_borrow() else { return Some(Err(bare_js_api::Pending::Busy)) };
     let el = *s.objs.get(&owner)?;
-    let Ok(doc) = d.doc.try_borrow() else { return Some(Err(HeapError::HostUnavailable)) };
+    let Ok(doc) = d.doc.try_borrow() else { return Some(Err(bare_js_api::Pending::Busy)) };
     let now = doc.find_atom("style").and_then(|a| doc.attr(el, a)).unwrap_or("");
     Some(match s.names.get(&owner) {
         Some(n) if n.text == now && n.writes == d.style.writes.get() => Ok(f(&n.vals)),
-        _ => Err(HeapError::NeedsHost { owner, index: 0 }),
+        _ => Err(bare_js_api::Pending::Fill(0)),
     })
 }
 
 /// `IndexedSource::indexed_len` for a style object. `None`: `owner` is not one.
-pub(crate) fn indexed_len(d: &Dom, owner: ObjId) -> Option<Result<usize, HeapError>> {
+pub(crate) fn indexed_len<E: Eng>(d: &Dom<E>, owner: E::Obj) -> Option<Result<usize, bare_js_api::Pending>> {
     fresh(d, owner, |v| v.len())
 }
 
 /// `IndexedSource::indexed_item` for a style object. `None`: `owner` is not one.
-pub(crate) fn indexed_item(d: &Dom, owner: ObjId, index: usize) -> Option<Result<Slot, HeapError>> {
+pub(crate) fn indexed_item<E: Eng>(d: &Dom<E>, owner: E::Obj, index: usize) -> Option<Result<Slot<E>, bare_js_api::Pending>> {
     fresh(d, owner, |v| v.get(index).map_or(Slot::Absent, |&s| Slot::Str(s)))
 }
 
-/// `Host::fill_indexed` for a style object: make its names fresh. `Ok(false)`: `owner` is not a style object.
-pub(crate) fn fill(d: &Dom, it: &mut Interp<'_>, owner: ObjId) -> R<bool> {
+/// `Host::fill` for a style object: make its names fresh. `Ok(false)`: `owner` is not a style object.
+pub(crate) fn fill<E: Eng>(d: &Dom<E>, it: &mut E::Vm, owner: E::Obj) -> R<E, bool> {
     let el = d.style.s.borrow().objs.get(&owner).copied();
     let Some(el) = el else { return Ok(false) };
     // The read charges the parse, like `item` and `length`.
@@ -702,8 +771,8 @@ pub(crate) fn fill(d: &Dom, it: &mut Interp<'_>, owner: ObjId) -> R<bool> {
     let mut vals = Vec::new();
     for i in 0..blk::length(&b.list) {
         let name = blk::item(&b.list, i).unwrap_or_default();
-        match d.js_str(it, &name)? {
-            Value::String(s) => vals.push(s),
+        match E::kind(d.js_str(it, &name)?) {
+            Val::String(s) => vals.push(s),
             _ => unreachable!("js_str makes a string"),
         }
     }
@@ -714,35 +783,46 @@ pub(crate) fn fill(d: &Dom, it: &mut Interp<'_>, owner: ObjId) -> R<bool> {
     Ok(true)
 }
 
-pub(crate) fn roots(d: &Dom, out: &mut Vec<Value>) {
-    out.extend(d.style.fixed.borrow().iter().map(|&o| Value::Object(o)));
+pub(crate) fn roots<E: Eng>(d: &Dom<E>, out: &mut Roots<'_, '_, E>) {
+    out.extend(d.style.fixed.borrow().iter().map(|&o| E::obj_raw(o)));
 }
 
-pub(crate) fn trace(d: &Dom, owner: ObjId, out: &mut Vec<Value>) {
+/// The references of the style object `o` (its owner entry, `browser_sources.rs`): the wrapper of its element and its strings.
+pub(crate) fn trace_obj<E: Eng>(d: &Dom<E>, o: E::Obj, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
     let s = d.style.s.borrow();
-    if let Some(&el) = s.objs.get(&owner) {
-        out.extend(d.st.borrow().by_node.get(&el).map(|&o| Value::Object(o)));
-        out.extend(s.names.get(&owner).into_iter().flat_map(|n| n.vals.iter().map(|&v| Value::String(v))));
-    } else if !s.by_el.is_empty()
-        && let Some(&Target::Node(n)) = d.st.borrow().by_obj.get(&owner)
-        && let Some(&o) = s.by_el.get(&n)
-    {
-        out.push(Value::Object(o));
+    if let Some(&el) = s.objs.get(&o) {
+        if let Some(w) = d.st.borrow().by_node.get(&el) {
+            t.visit(w);
+        }
+        for &v in s.names.get(&o).into_iter().flat_map(|n| &n.vals) {
+            crate::browser_sources::visit::<E>(t, E::str_raw(v));
+        }
     }
 }
 
-pub(crate) fn prune(d: &Dom, live: &dyn Fn(ObjId) -> bool) {
-    let mut s = d.style.s.borrow_mut();
-    let s = &mut *s;
-    s.objs.retain(|&o, _| live(o));
-    s.names.retain(|&o, _| live(o));
-    let objs = &s.objs;
-    s.by_el.retain(|_, o| objs.contains_key(o));
-    let by_el = &s.by_el;
-    s.blocks.retain(|el, _| by_el.contains_key(el));
+/// The references of the wrapper of the element `n`: its style object.
+pub(crate) fn trace_node<E: Eng>(d: &Dom<E>, n: NodeId, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
+    let s = d.style.s.borrow();
+    if !s.by_el.is_empty()
+        && let Some(&o) = s.by_el.get(&n)
+    {
+        crate::browser_sources::visit::<E>(t, E::obj_raw(o));
+    }
 }
 
-impl Browser {
+/// Drop the entries of the style object `o`, which the collector freed, and the kept block of its element.
+pub(crate) fn prune_obj<E: Eng>(d: &Dom<E>, o: E::Obj) {
+    let mut s = d.style.s.borrow_mut();
+    s.names.remove(&o);
+    if let Some(el) = s.objs.remove(&o)
+        && s.by_el.get(&el) == Some(&o)
+    {
+        s.by_el.remove(&el);
+        s.blocks.remove(&el);
+    }
+}
+
+impl<E: Eng> Browser<E> {
     /// Replace the bounds of this module. Call it before scripts run.
     pub fn set_style_limits(&mut self, l: StyleLimits) {
         self.dom.style.lim.set(l);
@@ -758,7 +838,7 @@ impl Browser {
 // ------------------------------------------------------------------------------------ arena reclaim (`browser_reclaim.rs`)
 
 /// The elements that `style` objects and kept blocks name.
-pub(crate) fn held(d: &Dom, out: &mut Vec<NodeId>) {
+pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
     let s = d.style.s.borrow();
     out.extend(s.objs.values().copied());
     out.extend(s.by_el.keys().copied());
@@ -767,10 +847,14 @@ pub(crate) fn held(d: &Dom, out: &mut Vec<NodeId>) {
 }
 
 /// The spans of the pending blocks: the reclaim moves them when it builds the text list again.
-pub(crate) fn pins(d: &Dom, f: &mut dyn FnMut(&mut bare_html::dom::Span)) {
+pub(crate) fn pins<E: Eng>(d: &Dom<E>, f: &mut dyn FnMut(&mut bare_html::dom::Span)) {
     for p in d.style.s.borrow_mut().pending.iter_mut().flat_map(|m| m.values_mut()) {
         if let Some(sp) = p.span.as_mut() {
             f(sp);
         }
     }
 }
+
+#[cfg(test)]
+#[path = "browser_style_grid_template_tests.rs"]
+mod grid_template_tests;

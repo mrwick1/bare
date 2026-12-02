@@ -15,7 +15,7 @@
 //! - A callback that throws follows the standard: `start` throws out of the constructor, `pull` and `cancel` turn into a
 //!   rejected promise (`pull`: the stream errors; `cancel`: `cancel()` rejects).
 //!
-//! Limits (`StreamLimits`) end the call with `Error::Limit(LimitKind::Host(name))`, never a JS exception: live streams,
+//! Limits (`StreamLimits`) end the call with `Fault::Limit(LimitKind::Host(name))`, never a JS exception: live streams,
 //! live readers, queued chunks of one stream, queued bytes of all streams (the length of `ArrayBuffer` and typed-array chunks;
 //! other values count as zero bytes but one chunk), pending read requests of one reader, and source callbacks in the life of
 //! the browser. Work is charged to the step budget (a chunk costs one step and one step for each 64 bytes). After any limit,
@@ -31,10 +31,10 @@
 //!
 //! Node oracle for the semantics: `tools/js/streams_oracle.mjs` over `tools/fixtures/js/streams-cases.txt`.
 
-use crate::browser::{Browser, Dom, IdMap, R, illegal_constructor, unsupported};
-use bare_js::eval::Error;
-use bare_js::eval::Interp;
-use bare_js::value::{ObjId, Value};
+use crate::eng::{Eng, Fault, Ops, Val};
+use crate::browser::{Browser, Dom, IdMap, Owner, R, illegal_constructor};
+use crate::browser_scoped::*;
+use bare_js_api::{Args, Engine, Error, HostFn, Local, Traced, Type};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 
@@ -74,28 +74,31 @@ pub struct StreamStats {
 
 // ---------------------------------------------------------------------------------------------- state
 
-enum St {
+enum St<E: Eng> {
     Readable,
     Closed,
-    Errored(Value),
+    Errored(Traced<E::Raw>),
 }
 
-struct Stream {
-    st: St,
-    ctl: ObjId,
-    reader: Option<ObjId>,
+struct Stream<E: Eng> {
+    /// The host key of the stream object (`Owner::Stream`).
+    key: u32,
+    st: St<E>,
+    ctl: Traced<E::Raw>,
+    reader: Option<Traced<E::Raw>>,
     /// A read or a cancel happened (the `[[disturbed]]` flag of the standard). `new Response(stream).bodyUsed` reads it.
     disturbed: bool,
 }
 
-struct Ctl {
-    stream: ObjId,
-    source: Value,
-    start: Value,
-    pull: Value,
-    cancel: Value,
+struct Ctl<E: Eng> {
+    key: u32,
+    stream: Traced<E::Raw>,
+    source: Traced<E::Raw>,
+    start: Traced<E::Raw>,
+    pull: Traced<E::Raw>,
+    cancel: Traced<E::Raw>,
     /// Chunks with the byte cost that was charged for each.
-    queue: VecDeque<(Value, usize)>,
+    queue: VecDeque<(Traced<E::Raw>, usize)>,
     qbytes: usize,
     hwm: f64,
     started: bool,
@@ -103,178 +106,224 @@ struct Ctl {
     pull_again: bool,
     close_requested: bool,
     /// The bound reactions of `pull`, made on the first pull.
-    pull_fns: Option<(ObjId, ObjId)>,
+    pull_fns: Option<(Traced<E::Raw>, Traced<E::Raw>)>,
 }
 
-struct Rdr {
+struct Rdr<E: Eng> {
+    key: u32,
     /// `None` after `releaseLock`.
-    stream: Option<ObjId>,
+    stream: Option<Traced<E::Raw>>,
     /// Pending read promises, oldest first.
-    reads: VecDeque<Value>,
+    reads: VecDeque<Traced<E::Raw>>,
 }
 
 #[derive(Default)]
-struct State {
-    streams: IdMap<ObjId, Stream>,
-    ctls: IdMap<ObjId, Ctl>,
-    readers: IdMap<ObjId, Rdr>,
+struct State<E: Eng> {
+    streams: IdMap<<E as Eng>::Obj, Stream<E>>,
+    ctls: IdMap<<E as Eng>::Obj, Ctl<E>>,
+    readers: IdMap<<E as Eng>::Obj, Rdr<E>>,
     queued_bytes: usize,
     callbacks: u64,
-    fatal: Option<Error>,
+    fatal: Option<Fault<E>>,
 }
 
 /// The templates of the host reactions. `this` of each bound copy is the controller, or the promise of a `cancel()` call.
 #[derive(Clone, Copy)]
-struct Fns {
-    start_ok: ObjId,
-    start_err: ObjId,
-    pull_ok: ObjId,
-    pull_err: ObjId,
-    cancel_ok: ObjId,
-    cancel_err: ObjId,
-    stream_proto: ObjId,
-    reader_proto: ObjId,
-    ctl_proto: ObjId,
+struct Fns<E: Eng> {
+    start_ok: E::Obj,
+    start_err: E::Obj,
+    pull_ok: E::Obj,
+    pull_err: E::Obj,
+    cancel_ok: E::Obj,
+    cancel_err: E::Obj,
+    stream_proto: E::Obj,
+    reader_proto: E::Obj,
+    ctl_proto: E::Obj,
 }
 
 /// The stream state of one `Dom`.
 #[derive(Default)]
-pub(crate) struct Streams {
-    st: RefCell<State>,
+pub(crate) struct Streams<E: Eng> {
+    names: Names,
+    st: RefCell<State<E>>,
     lim: Cell<StreamLimits>,
-    fns: OnceCell<Fns>,
+    fns: OnceCell<Fns<E>>,
 }
 
-impl Streams {
-    pub(crate) fn trace(&self, owner: ObjId, out: &mut Vec<Value>) {
-        let st = self.st.borrow();
-        if let Some(s) = st.streams.get(&owner) {
-            out.push(Value::Object(s.ctl));
-            out.extend(s.reader.map(Value::Object));
-            if let St::Errored(e) = s.st {
-                out.push(e);
-            }
-        } else if let Some(c) = st.ctls.get(&owner) {
-            out.push(Value::Object(c.stream));
-            out.extend([c.source, c.start, c.pull, c.cancel]);
-            out.extend(c.queue.iter().map(|q| q.0));
-            if let Some((a, b)) = c.pull_fns {
-                out.extend([Value::Object(a), Value::Object(b)]);
-            }
-        } else if let Some(r) = st.readers.get(&owner) {
-            out.extend(r.stream.map(Value::Object));
-            out.extend(r.reads.iter().copied());
-        }
-    }
-
-    pub(crate) fn prune(&self, live: &dyn Fn(ObjId) -> bool) {
-        let mut st = self.st.borrow_mut();
-        st.streams.retain(|&o, _| live(o));
-        st.ctls.retain(|&o, _| live(o));
-        st.readers.retain(|&o, _| live(o));
-        st.queued_bytes = st.ctls.values().map(|c| c.qbytes).sum();
-    }
-
-    pub(crate) fn roots(&self, out: &mut Vec<Value>) {
-        if let Some(f) = self.fns.get() {
-            out.extend([f.start_ok, f.start_err, f.pull_ok, f.pull_err, f.cancel_ok, f.cancel_err, f.ctl_proto].map(Value::Object));
-        }
+/// The object of a traced reference to an object.
+fn oid<E: Eng>(t: &Traced<E::Raw>) -> E::Obj {
+    match E::kind(*t.raw()) {
+        Val::Object(o) => o,
+        _ => unreachable!("a stream edge is an object"),
     }
 }
 
-fn lim(d: &Dom) -> StreamLimits {
+/// Is the traced value `undefined`? (Read in place: no local is pushed.)
+fn undef<E: Eng>(t: &Traced<E::Raw>) -> bool {
+    matches!(E::kind(*t.raw()), Val::Undefined)
+}
+
+/// The references of the owner `Owner::Stream(owner)`: a stream, a controller or a reader.
+pub(crate) fn trace<E: Eng>(d: &Dom<E>, owner: E::Obj, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
+    let st = d.streams.st.borrow();
+    if let Some(s) = st.streams.get(&owner) {
+        t.visit(&s.ctl);
+        if let Some(r) = &s.reader {
+            t.visit(r);
+        }
+        if let St::Errored(e) = &s.st {
+            t.visit(e);
+        }
+    } else if let Some(c) = st.ctls.get(&owner) {
+        for v in [&c.stream, &c.source, &c.start, &c.pull, &c.cancel] {
+            t.visit(v);
+        }
+        for q in &c.queue {
+            t.visit(&q.0);
+        }
+        if let Some((a, b)) = &c.pull_fns {
+            t.visit(a);
+            t.visit(b);
+        }
+    } else if let Some(r) = st.readers.get(&owner) {
+        if let Some(s) = &r.stream {
+            t.visit(s);
+        }
+        for p in &r.reads {
+            t.visit(p);
+        }
+    }
+}
+
+/// Call after the dead keys are released. One pass over the entries: the entries of dead owners go, and the queued bytes of a dead
+/// controller leave the total.
+pub(crate) fn prune<E: Eng>(d: &Dom<E>, st: &crate::browser::State<E>) {
+    let mut s = d.streams.st.borrow_mut();
+    let s = &mut *s;
+    let live = |k: u32| st.owners.get(k).is_some();
+    s.streams.retain(|_, e| live(e.key));
+    s.readers.retain(|_, e| live(e.key));
+    let queued = &mut s.queued_bytes;
+    s.ctls.retain(|_, e| {
+        let l = live(e.key);
+        if !l {
+            *queued -= e.qbytes;
+        }
+        l
+    });
+}
+
+fn lim<E: Eng>(d: &Dom<E>) -> StreamLimits {
     d.streams.lim.get()
 }
 
-fn fns(d: &Dom) -> Fns {
+fn fns<E: Eng>(d: &Dom<E>) -> Fns<E> {
     *d.streams.fns.get().expect("installed")
 }
 
-/// Run an entry point: refuse after a fatal error, and make a non-JS error fatal for good.
-fn enter<T>(d: &Dom, f: impl FnOnce() -> R<T>) -> R<T> {
-    if let Some(e) = d.streams.st.borrow().fatal {
-        return Err(e);
+/// Run an entry point: refuse after a fatal error, and make a non-JS error fatal for good. The error is kept in the old form, so a
+/// later call gives the same limit.
+fn enter<'s, 'p, T, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, f: impl FnOnce(&mut Sc<'s, E>) -> Res<'s, T>) -> Res<'s, T> {
+    if let Some(e) = d.streams.st.borrow().fatal.clone() {
+        return Err(s.engine().api_err(e));
     }
-    let r = f();
-    if let Err(e) = &r && !matches!(e, Error::Throw(_)) {
-        d.streams.st.borrow_mut().fatal = Some(*e);
+    match f(s) {
+        Err(bare_js_api::Error::Abort(a)) => {
+            let it = s.engine();
+            let e = it.api_unerr(bare_js_api::Error::Abort(a));
+            d.streams.st.borrow_mut().fatal = Some(e.clone());
+            Err(it.api_err(e))
+        }
+        r => r,
     }
-    r
 }
 
-fn arg(a: &[Value], i: usize) -> Value {
-    a.get(i).copied().unwrap_or(Value::Undefined)
+fn prop<'s, E: Eng>(s: &mut Sc<'s, E>, o: Local<'s>, name: &str) -> Res<'s, Local<'s>> {
+    s.get_str(o, name)
 }
 
-fn prop(d: &Dom, it: &mut Interp<'_>, o: Value, name: &str) -> R<Value> {
-    let k = d.key(it, name)?;
-    it.get_value(o, k)
+/// The names that the constructor reads on every call. `K_*` index it.
+const NAMES: [&str; 7] = ["autoAllocateChunkSize", "cancel", "pull", "start", "type", "highWaterMark", "size"];
+const K_AUTO: usize = 0;
+const K_CANCEL: usize = 1;
+const K_PULL: usize = 2;
+const K_START: usize = 3;
+const K_TYPE: usize = 4;
+const K_HWM: usize = 5;
+const K_SIZE: usize = 6;
+
+/// `o[NAMES[i]]`, with no lookup of the text.
+fn named<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, o: Local<'s>, i: usize) -> Res<'s, Local<'s>> {
+    let k = d.streams.names.local::<E>(s, &NAMES, i)?;
+    s.get(o, k)
 }
 
-fn thrown(e: Error) -> R<Value> {
+fn thrown<'s, E: Eng>(e: Error<'s>) -> Res<'s, Local<'s>> {
     match e {
         Error::Throw(v) => Ok(v),
         e => Err(e),
     }
 }
 
-fn type_value(it: &mut Interp<'_>, msg: &str) -> R<Value> {
-    let e = it.type_error(msg);
-    thrown(e)
+fn type_value<'s, E: Eng>(s: &mut Sc<'s, E>, msg: &str) -> Res<'s, Local<'s>> {
+    let e = s.type_error(msg);
+    thrown::<E>(e)
 }
 
-fn iter_result(d: &Dom, it: &mut Interp<'_>, value: Value, done: bool) -> R<Value> {
-    it.charge(1)?;
-    let o = d.obj(it, it.object_prototype())?;
-    let (kv, kd) = (d.key(it, "value")?, d.key(it, "done")?);
-    it.define_data(o, kv, value, true, true, true)?;
-    it.define_data(o, kd, Value::Bool(done), true, true, true)?;
-    Ok(Value::Object(o))
+fn iter_result_raw<E: Eng>(it: &mut E::Vm, value: E::Raw, done: bool) -> R<E, E::Raw> {
+    it.charge_o(1)?;
+    it.host_iter_result(value, done)
 }
 
-fn resolve_with(d: &Dom, it: &mut Interp<'_>, p: Value, value: Value, done: bool) -> R<()> {
-    let r = iter_result(d, it, value, done)?;
-    it.host_resolve_promise(p, r)
+fn resolve_with<'s, E: Eng>(s: &mut Sc<'s, E>, p: Local<'s>, value: Local<'s>, done: bool) -> Res<'s, ()> {
+    let (p, value) = (s.engine().raw(p), s.engine().raw(value));
+    old::<E, _>(s, |it| {
+        let r = iter_result_raw(it, value, done)?;
+        it.host_resolve_promise(p, r)
+    })
 }
 
 /// Call a user callback of the source. `Ok(Err(v))` is a JS exception. Counted and charged.
-fn invoke(d: &Dom, it: &mut Interp<'_>, f: Value, this: Value, args: &[Value]) -> R<Result<Value, Value>> {
+fn invoke<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, f: Local<'s>, this: Local<'s>, arg: Local<'s>) -> Res<'s, Result<Local<'s>, Local<'s>>> {
     {
         let mut st = d.streams.st.borrow_mut();
         if st.callbacks >= lim(d).max_callbacks {
-            return Err(d.lim("stream-callbacks"));
+            drop(st);
+            return Err(d.lim_s(s, "stream-callbacks"));
         }
         st.callbacks += 1;
     }
-    it.charge(2)?;
-    match it.call(f, this, args) {
-        Ok(v) => Ok(Ok(v)),
-        Err(Error::Throw(v)) => Ok(Err(v)),
-        Err(e) => Err(e),
+    s.charge(2)?;
+    let it = s.engine();
+    let (f, this, arg) = (it.raw(f), it.raw(this), it.raw(arg));
+    match it.call_o(f, this, &[arg]) {
+        Ok(v) => Ok(Ok(it.raw_local(&v))),
+        Err(Fault::Throw(v)) => Ok(Err(it.raw_local(&v))),
+        Err(e) => Err(it.api_err(e)),
     }
 }
 
 /// React to the outcome of a promise-returning callback. A throw becomes a rejected promise, as the standard says.
-fn react(it: &mut Interp<'_>, r: Result<Value, Value>, ok: ObjId, err: ObjId) -> R<()> {
+fn react<'s, E: Eng>(s: &mut Sc<'s, E>, r: Result<Local<'s>, Local<'s>>, ok: Local<'s>, err: Local<'s>) -> Res<'s, ()> {
     let x = match r {
         Ok(v) => v,
         Err(e) => {
-            let p = it.host_new_promise()?;
-            it.host_reject_promise(p, e)?;
+            let p = s.new_promise()?;
+            s.reject_promise(p, e)?;
             p
         }
     };
-    it.host_promise_react(x, Value::Object(ok), Value::Object(err))
+    s.promise_react(x, ok, err)
 }
 
 // ---------------------------------------------------------------------------------------------- algorithms
 
-fn should_pull(st: &State, c: &Ctl) -> bool {
-    let Some(s) = st.streams.get(&c.stream) else { return false };
+fn should_pull<E: Eng>(st: &State<E>, c: &Ctl<E>) -> bool {
+    let Some(s) = st.streams.get(&oid::<E>(&c.stream)) else { return false };
     if !matches!(s.st, St::Readable) || c.close_requested || !c.started {
         return false;
     }
-    if let Some(r) = s.reader.and_then(|r| st.readers.get(&r))
+    if let Some(r) = s.reader.as_ref().and_then(|r| st.readers.get(&oid::<E>(r)))
         && !r.reads.is_empty()
     {
         return true;
@@ -283,12 +332,12 @@ fn should_pull(st: &State, c: &Ctl) -> bool {
 }
 
 /// `ReadableStreamDefaultControllerCallPullIfNeeded`.
-fn pull_if_needed(d: &Dom, it: &mut Interp<'_>, ctl: ObjId) -> R<()> {
+fn pull_if_needed<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, ctl: E::Obj) -> Res<'s, ()> {
     let (pull, source, cached) = {
         let mut st = d.streams.st.borrow_mut();
         let Some(c) = st.ctls.get(&ctl) else { return Ok(()) };
         // A stream with no `pull` can never start a cycle that anyone could see.
-        if matches!(c.pull, Value::Undefined) || !should_pull(&st, c) {
+        if undef::<E>(&c.pull) || !should_pull(&st, c) {
             return Ok(());
         }
         let c = st.ctls.get_mut(&ctl).expect("checked");
@@ -297,35 +346,37 @@ fn pull_if_needed(d: &Dom, it: &mut Interp<'_>, ctl: ObjId) -> R<()> {
             return Ok(());
         }
         c.pulling = true;
-        (c.pull, c.source, c.pull_fns)
+        (s.traced(&c.pull), s.traced(&c.source), c.pull_fns.as_ref().map(|(a, b)| (s.traced(a), s.traced(b))))
     };
+    let ctl_l = d.obj_local(s, ctl);
     let (ok, err) = match cached {
         Some(p) => p,
         None => {
             let f = fns(d);
-            let p = (it.host_bind(f.pull_ok, Value::Object(ctl))?, it.host_bind(f.pull_err, Value::Object(ctl))?);
+            let p = (bind_obj::<E>(s, f.pull_ok, ctl)?, bind_obj::<E>(s, f.pull_err, ctl)?);
+            let edges = (s.trace_ref(p.0), s.trace_ref(p.1));
             if let Some(c) = d.streams.st.borrow_mut().ctls.get_mut(&ctl) {
-                c.pull_fns = Some(p);
+                c.pull_fns = Some(edges);
             }
             p
         }
     };
-    let r = invoke(d, it, pull, source, &[Value::Object(ctl)])?;
-    match react(it, r, ok, err) {
-        Err(Error::Throw(v)) => controller_error(d, it, ctl, v),
+    let r = invoke(d, s, pull, source, ctl_l)?;
+    match react::<E>(s, r, ok, err) {
+        Err(Error::Throw(v)) => controller_error(d, s, ctl, v),
         r => r,
     }
 }
 
-fn clear_algorithms(c: &mut Ctl) {
-    c.source = Value::Undefined;
-    c.start = Value::Undefined;
-    c.pull = Value::Undefined;
-    c.cancel = Value::Undefined;
+fn clear_algorithms<E: Eng>(s: &mut Sc<'_, E>, c: &mut Ctl<E>) {
+    let u = s.undefined();
+    for t in [&mut c.source, &mut c.start, &mut c.pull, &mut c.cancel] {
+        s.store(t, u);
+    }
     c.pull_fns = None;
 }
 
-fn reset_queue(st: &mut State, ctl: ObjId) {
+fn reset_queue<E: Eng>(st: &mut State<E>, ctl: E::Obj) {
     if let Some(c) = st.ctls.get_mut(&ctl) {
         st.queued_bytes -= c.qbytes;
         c.qbytes = 0;
@@ -334,95 +385,104 @@ fn reset_queue(st: &mut State, ctl: ObjId) {
 }
 
 /// Make the stream closed and take its pending read requests.
-fn close_stream(st: &mut State, stream: ObjId) -> Vec<Value> {
-    let Some(s) = st.streams.get_mut(&stream) else { return Vec::new() };
-    s.st = St::Closed;
-    match s.reader.and_then(|r| st.readers.get_mut(&r)) {
+fn close_stream<E: Eng>(st: &mut State<E>, stream: E::Obj) -> Vec<Traced<E::Raw>> {
+    let Some(strm) = st.streams.get_mut(&stream) else { return Vec::new() };
+    strm.st = St::Closed;
+    match strm.reader.as_ref().and_then(|r| st.readers.get_mut(&oid::<E>(r))) {
         Some(r) => r.reads.drain(..).collect(),
         None => Vec::new(),
     }
 }
 
 /// `ClearAlgorithms`, then `ReadableStreamClose`, then settle the pending reads with `done`.
-fn finish_close(d: &Dom, it: &mut Interp<'_>, ctl: ObjId) -> R<()> {
+fn finish_close<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, ctl: E::Obj) -> Res<'s, ()> {
     let reads = {
         let mut st = d.streams.st.borrow_mut();
         let Some(c) = st.ctls.get_mut(&ctl) else { return Ok(()) };
-        clear_algorithms(c);
-        let s = c.stream;
-        close_stream(&mut st, s)
+        clear_algorithms(s, c);
+        let strm = oid::<E>(&c.stream);
+        close_stream(&mut st, strm)
     };
     for p in reads {
-        resolve_with(d, it, p, Value::Undefined, true)?;
+        let (p, u) = (s.traced(&p), s.undefined());
+        resolve_with::<E>(s, p, u, true)?;
     }
     Ok(())
 }
 
 /// `ReadableStreamDefaultControllerError`.
-fn controller_error(d: &Dom, it: &mut Interp<'_>, ctl: ObjId, e: Value) -> R<()> {
+fn controller_error<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, ctl: E::Obj, e: Local<'s>) -> Res<'s, ()> {
     let reads = {
         let mut st = d.streams.st.borrow_mut();
         let Some(c) = st.ctls.get(&ctl) else { return Ok(()) };
-        let sid = c.stream;
-        if !st.streams.get(&sid).is_some_and(|s| matches!(s.st, St::Readable)) {
+        let sid = oid::<E>(&c.stream);
+        if !st.streams.get(&sid).is_some_and(|x| matches!(x.st, St::Readable)) {
             return Ok(());
         }
         reset_queue(&mut st, ctl);
         if let Some(c) = st.ctls.get_mut(&ctl) {
-            clear_algorithms(c);
+            clear_algorithms(s, c);
         }
-        let s = st.streams.get_mut(&sid).expect("checked");
-        s.st = St::Errored(e);
-        match s.reader.and_then(|r| st.readers.get_mut(&r)) {
+        let strm = st.streams.get_mut(&sid).expect("checked");
+        strm.st = St::Errored(s.trace_ref(e));
+        let rid = strm.reader.as_ref().map(oid::<E>);
+        match rid.and_then(|r| st.readers.get_mut(&r)) {
             Some(r) => r.reads.drain(..).collect::<Vec<_>>(),
             None => Vec::new(),
         }
     };
     for p in reads {
-        it.host_reject_promise(p, e)?;
+        let p = s.traced(&p);
+        s.reject_promise(p, e)?;
     }
     Ok(())
 }
 
 /// `ReadableStreamCancel`. Returns the promise `cancel()` gives.
-fn cancel_stream(d: &Dom, it: &mut Interp<'_>, stream: ObjId, reason: Value) -> R<Value> {
-    enum C {
+fn cancel_stream<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, stream: E::Obj, reason: Local<'s>) -> Res<'s, Local<'s>> {
+    enum C<'s, E: Eng> {
         Closed,
-        Errored(Value),
-        Go { cancel: Value, source: Value, reads: Vec<Value> },
+        Errored(Local<'s>),
+        Go { cancel: Local<'s>, source: Local<'s>, reads: Vec<Traced<E::Raw>> },
     }
-    let c = {
+    let c: C<'s, E> = {
         let mut st = d.streams.st.borrow_mut();
-        if let Some(s) = st.streams.get_mut(&stream) {
-            s.disturbed = true;
+        if let Some(x) = st.streams.get_mut(&stream) {
+            x.disturbed = true;
         }
-        match st.streams.get(&stream).map(|s| (&s.st, s.ctl)) {
+        match st.streams.get(&stream).map(|x| (&x.st, &x.ctl)) {
             None => C::Closed,
             Some((St::Closed, _)) => C::Closed,
-            Some((St::Errored(e), _)) => C::Errored(*e),
+            Some((St::Errored(e), _)) => C::Errored(s.traced(e)),
             Some((St::Readable, ctl)) => {
+                let ctl = oid::<E>(ctl);
                 let reads = close_stream(&mut st, stream);
                 reset_queue(&mut st, ctl);
                 let c = st.ctls.get_mut(&ctl).expect("a stream has a controller");
-                let (cancel, source) = (c.cancel, c.source);
-                clear_algorithms(c);
+                let (cancel, source) = (s.traced(&c.cancel), s.traced(&c.source));
+                clear_algorithms(s, c);
                 C::Go { cancel, source, reads }
             }
         }
     };
-    let p = it.host_new_promise()?;
+    let p = s.new_promise()?;
     match c {
-        C::Closed => it.host_resolve_promise(p, Value::Undefined)?,
-        C::Errored(e) => it.host_reject_promise(p, e)?,
+        C::Closed => {
+            let u = s.undefined();
+            s.resolve_promise(p, u)?
+        }
+        C::Errored(e) => s.reject_promise(p, e)?,
         C::Go { cancel, source, reads } => {
             for r in reads {
-                resolve_with(d, it, r, Value::Undefined, true)?;
+                let (r, u) = (s.traced(&r), s.undefined());
+                resolve_with::<E>(s, r, u, true)?;
             }
-            let r = if matches!(cancel, Value::Undefined) { Ok(Value::Undefined) } else { invoke(d, it, cancel, source, &[reason])? };
+            let r = if s.type_of(cancel) == Type::Undefined { Ok(s.undefined()) } else { invoke(d, s, cancel, source, reason)? };
             let f = fns(d);
-            let (ok, err) = (it.host_bind(f.cancel_ok, p)?, it.host_bind(f.cancel_err, p)?);
-            match react(it, r, ok, err) {
-                Err(Error::Throw(v)) => it.host_reject_promise(p, v)?,
+            let (co, ce) = (d.obj_local(s, f.cancel_ok), d.obj_local(s, f.cancel_err));
+            let (ok, err) = (s.bind(co, p)?, s.bind(ce, p)?);
+            match react::<E>(s, r, ok, err) {
+                Err(Error::Throw(v)) => s.reject_promise(p, v)?,
                 r => r?,
             }
         }
@@ -432,36 +492,30 @@ fn cancel_stream(d: &Dom, it: &mut Interp<'_>, stream: ObjId, reason: Value) -> 
 
 // ---------------------------------------------------------------------------------------------- reactions
 
-fn this_obj(this: Value) -> Option<ObjId> {
-    match this {
-        Value::Object(o) => Some(o),
-        _ => None,
-    }
-}
-
-fn start_ok(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> R<Value> {
-    enter(d, || {
-        let Some(ctl) = this_obj(this) else { return Ok(Value::Undefined) };
+fn start_ok<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let Some(ctl) = obj_id::<E>(s, this) else { return Ok(s.undefined()) };
         if let Some(c) = d.streams.st.borrow_mut().ctls.get_mut(&ctl) {
             c.started = true;
         }
-        pull_if_needed(d, it, ctl)?;
-        Ok(Value::Undefined)
+        pull_if_needed(d, s, ctl)?;
+        Ok(s.undefined())
     })
 }
 
-fn error_reaction(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    enter(d, || {
-        if let Some(ctl) = this_obj(this) {
-            controller_error(d, it, ctl, arg(a, 0))?;
+fn error_reaction<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        if let Some(ctl) = obj_id::<E>(s, this) {
+            let e = arg_s::<E>(s, a, 0);
+            controller_error(d, s, ctl, e)?;
         }
-        Ok(Value::Undefined)
+        Ok(s.undefined())
     })
 }
 
-fn pull_ok(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> R<Value> {
-    enter(d, || {
-        let Some(ctl) = this_obj(this) else { return Ok(Value::Undefined) };
+fn pull_ok<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let Some(ctl) = obj_id::<E>(s, this) else { return Ok(s.undefined()) };
         let again = match d.streams.st.borrow_mut().ctls.get_mut(&ctl) {
             Some(c) => {
                 c.pulling = false;
@@ -470,232 +524,260 @@ fn pull_ok(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> R<Value> {
             None => false,
         };
         if again {
-            pull_if_needed(d, it, ctl)?;
+            pull_if_needed(d, s, ctl)?;
         }
-        Ok(Value::Undefined)
+        Ok(s.undefined())
     })
 }
 
-fn cancel_ok(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> R<Value> {
-    enter(d, || {
-        it.host_resolve_promise(this, Value::Undefined)?;
-        Ok(Value::Undefined)
+fn cancel_ok<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let u = s.undefined();
+        s.resolve_promise(this, u)?;
+        Ok(u)
     })
 }
 
-fn cancel_err(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    enter(d, || {
-        it.host_reject_promise(this, arg(a, 0))?;
-        Ok(Value::Undefined)
+fn cancel_err<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let e = arg_s::<E>(s, a, 0);
+        s.reject_promise(this, e)?;
+        Ok(s.undefined())
     })
 }
 
 // ---------------------------------------------------------------------------------------------- constructor
 
-fn callback_option(d: &Dom, it: &mut Interp<'_>, src: Value, name: &str) -> R<Value> {
-    let v = prop(d, it, src, name)?;
-    if !matches!(v, Value::Undefined) && !it.is_callable_value(v) {
-        return Err(it.type_error(&format!("Failed to construct 'ReadableStream': The {name} member is not a function")));
+fn callback_option<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, src: Local<'s>, i: usize) -> Res<'s, Local<'s>> {
+    let v = named(d, s, src, i)?;
+    if s.type_of(v) != Type::Undefined && !s.is_callable(v) {
+        return Err(s.type_error(&format!("Failed to construct 'ReadableStream': The {} member is not a function", NAMES[i])));
     }
     Ok(v)
 }
 
-pub(crate) fn ctor(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> R<Value> {
-    enter(d, || construct(d, it, a))
+pub(crate) fn ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| construct(d, s, a))
 }
 
-fn construct(d: &Dom, it: &mut Interp<'_>, a: &[Value]) -> R<Value> {
-    let (src, strategy) = (arg(a, 0), arg(a, 1));
-    let (mut start, mut pull, mut cancel) = (Value::Undefined, Value::Undefined, Value::Undefined);
-    if !matches!(src, Value::Undefined) {
-        if !matches!(src, Value::Object(_)) {
-            return Err(it.type_error("Failed to construct 'ReadableStream': The underlying source is not an object"));
+/// A new object with the prototype `proto`, registered as the owner of its entry. Gives the object and its host key.
+fn own<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, proto: E::Obj) -> Res<'s, (E::Obj, u32)> {
+    let o = d.obj_s(s, proto)?;
+    let k = d.st.borrow_mut().owners.key(Owner::Stream(o));
+    s.engine().set_host_owner_obj(o, k);
+    Ok((o, k))
+}
+
+/// `bind` of a host function and an object, with no handle for either.
+fn bind_obj<'s, E: Eng>(s: &mut Sc<'s, E>, target: E::Obj, this: E::Obj) -> Res<'s, Local<'s>> {
+    old_v::<E>(s, |it| it.host_bind(target, E::obj_raw(this)).map(E::obj_raw))
+}
+
+fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let (src, strategy) = (arg_s::<E>(s, a, 0), arg_s::<E>(s, a, 1));
+    let u = s.undefined();
+    let (mut start, mut pull, mut cancel) = (u, u, u);
+    if s.type_of(src) != Type::Undefined {
+        if !is_object::<E>(s, src) {
+            return Err(s.type_error("Failed to construct 'ReadableStream': The underlying source is not an object"));
         }
         // Dictionary members are read in alphabetical order, as WebIDL does.
-        if !matches!(prop(d, it, src, "autoAllocateChunkSize")?, Value::Undefined) {
-            return Err(Error::Unsupported(unsupported("ReadableStream autoAllocateChunkSize (byte streams)")));
+        let auto = named(d, s, src, K_AUTO)?;
+        if s.type_of(auto) != Type::Undefined {
+            return Err(unsupp("ReadableStream autoAllocateChunkSize (byte streams)"));
         }
-        cancel = callback_option(d, it, src, "cancel")?;
-        pull = callback_option(d, it, src, "pull")?;
-        start = callback_option(d, it, src, "start")?;
-        let ty = prop(d, it, src, "type")?;
-        if !matches!(ty, Value::Undefined) {
-            let s = it.to_js_string(ty)?;
-            let s = it.heap.to_string_lossy(s).unwrap_or_default();
-            if s == "bytes" {
-                return Err(Error::Unsupported(unsupported("ReadableStream type: \"bytes\" (byte streams and BYOB)")));
+        cancel = callback_option(d, s, src, K_CANCEL)?;
+        pull = callback_option(d, s, src, K_PULL)?;
+        start = callback_option(d, s, src, K_START)?;
+        let ty = named(d, s, src, K_TYPE)?;
+        if s.type_of(ty) != Type::Undefined {
+            let t = s.to_string(ty)?;
+            let text = s.as_str(t).map(|x| x.to_string_lossy()).unwrap_or_default();
+            if text == "bytes" {
+                return Err(unsupp("ReadableStream type: \"bytes\" (byte streams and BYOB)"));
             }
-            return Err(it.type_error("Failed to construct 'ReadableStream': The provided value is not a valid enum value of type ReadableStreamType"));
+            return Err(s.type_error("Failed to construct 'ReadableStream': The provided value is not a valid enum value of type ReadableStreamType"));
         }
     }
     let mut hwm = 1.0;
-    if !matches!(strategy, Value::Undefined | Value::Null) {
-        if !matches!(strategy, Value::Object(_)) {
-            return Err(it.type_error("Failed to construct 'ReadableStream': The queuing strategy is not an object"));
+    if !matches!(s.type_of(strategy), Type::Undefined | Type::Null) {
+        if !is_object::<E>(s, strategy) {
+            return Err(s.type_error("Failed to construct 'ReadableStream': The queuing strategy is not an object"));
         }
-        let h = prop(d, it, strategy, "highWaterMark")?;
-        if !matches!(h, Value::Undefined) {
-            hwm = it.to_js_number(h)?;
+        let h = named(d, s, strategy, K_HWM)?;
+        if s.type_of(h) != Type::Undefined {
+            hwm = s.to_number(h)?;
             if hwm.is_nan() || hwm < 0.0 {
-                return Err(it.range_error("Failed to construct 'ReadableStream': Invalid highWaterMark"));
+                return Err(s.range_error("Failed to construct 'ReadableStream': Invalid highWaterMark"));
             }
         }
-        let size = prop(d, it, strategy, "size")?;
-        if !matches!(size, Value::Undefined) {
-            if !it.is_callable_value(size) {
-                return Err(it.type_error("Failed to construct 'ReadableStream': The size member is not a function"));
+        let size = named(d, s, strategy, K_SIZE)?;
+        if s.type_of(size) != Type::Undefined {
+            if !s.is_callable(size) {
+                return Err(s.type_error("Failed to construct 'ReadableStream': The size member is not a function"));
             }
-            return Err(Error::Unsupported(unsupported("ReadableStream strategy.size (custom queuing strategy)")));
+            return Err(unsupp("ReadableStream strategy.size (custom queuing strategy)"));
         }
     }
     let l = lim(d);
-    {
-        let st = d.streams.st.borrow();
-        if st.streams.len() >= l.max_streams {
-            return Err(d.lim("stream-objects"));
-        }
+    if d.streams.st.borrow().streams.len() >= l.max_streams {
+        return Err(d.lim_s(s, "stream-objects"));
     }
-    it.charge(4)?;
+    s.charge(4)?;
     let f = fns(d);
-    let (s, c) = (d.obj(it, f.stream_proto)?, d.obj(it, f.ctl_proto)?);
-    let (ok, err) = (it.host_bind(f.start_ok, Value::Object(c))?, it.host_bind(f.start_err, Value::Object(c))?);
+    let ((strm, sk), (c, ck)) = (own(d, s, f.stream_proto)?, own(d, s, f.ctl_proto)?);
+    let (cl, sl) = (d.obj_local(s, c), d.obj_local(s, strm));
+    let (ok, err) = (bind_obj::<E>(s, f.start_ok, c)?, bind_obj::<E>(s, f.start_err, c)?);
     {
+        let (ctl_edge, stream_edge) = (s.trace_ref(cl), s.trace_ref(sl));
+        let ctl = Ctl { key: ck, stream: stream_edge, source: s.trace_ref(src), start: s.trace_ref(start), pull: s.trace_ref(pull), cancel: s.trace_ref(cancel), queue: VecDeque::new(), qbytes: 0, hwm, started: false, pulling: false, pull_again: false, close_requested: false, pull_fns: None };
         let mut st = d.streams.st.borrow_mut();
-        st.streams.insert(s, Stream { st: St::Readable, ctl: c, reader: None, disturbed: false });
-        st.ctls.insert(c, Ctl { stream: s, source: src, start, pull, cancel, queue: VecDeque::new(), qbytes: 0, hwm, started: false, pulling: false, pull_again: false, close_requested: false, pull_fns: None });
+        st.streams.insert(strm, Stream { key: sk, st: St::Readable, ctl: ctl_edge, reader: None, disturbed: false });
+        st.ctls.insert(c, ctl);
     }
-    let started = if matches!(start, Value::Undefined) { Ok(Value::Undefined) } else { invoke(d, it, start, src, &[Value::Object(c)])? };
+    let started = if s.type_of(start) == Type::Undefined { Ok(u) } else { invoke(d, s, start, src, cl)? };
     match started {
         // A controller can escape through start() even when that callback throws. Its stream state stays valid
         // until collection proves it unreachable.
         Err(e) => return Err(Error::Throw(e)),
         Ok(v) => {
             // start returns any, not Promise<void>. Resolve a fresh promise with it, so assimilation is a job.
-            let p = it.host_new_promise()?;
-            it.host_resolve_promise(p, v)?;
-            it.host_promise_then(p, Value::Object(ok), Value::Object(err))?;
+            let p = s.new_promise()?;
+            s.resolve_promise(p, v)?;
+            s.promise_then(p, ok, err)?;
         }
     }
-    Ok(Value::Object(s))
+    Ok(sl)
 }
 
 // ---------------------------------------------------------------------------------------------- stream methods
 
-fn is_stream(d: &Dom, this: Value) -> Option<ObjId> {
-    this_obj(this).filter(|o| d.streams.st.borrow().streams.contains_key(o))
+fn is_stream<E: Eng>(d: &Dom<E>, o: Option<E::Obj>) -> Option<E::Obj> {
+    o.filter(|o| d.streams.st.borrow().streams.contains_key(o))
 }
 
-fn is_reader(d: &Dom, this: Value) -> Option<ObjId> {
-    this_obj(this).filter(|o| d.streams.st.borrow().readers.contains_key(o))
+fn is_reader<E: Eng>(d: &Dom<E>, o: Option<E::Obj>) -> Option<E::Obj> {
+    o.filter(|o| d.streams.st.borrow().readers.contains_key(o))
 }
 
 /// `(locked, disturbed)` of a stream made by script, or `None` if `o` is not one.
-pub(crate) fn lock_state(d: &Dom, o: ObjId) -> Option<(bool, bool)> {
+pub(crate) fn lock_state<E: Eng>(d: &Dom<E>, o: E::Obj) -> Option<(bool, bool)> {
     d.streams.st.borrow().streams.get(&o).map(|s| (s.reader.is_some(), s.disturbed))
 }
 
-pub(crate) fn locked(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    enter(d, || {
-        let Some(s) = is_stream(d, this) else { return crate::browser_fetch::stream_locked(d, it, this, a) };
-        Ok(Value::Bool(d.streams.st.borrow().streams.get(&s).is_some_and(|s| s.reader.is_some())))
+pub(crate) fn locked<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let Some(strm) = is_stream(d, obj_id::<E>(s, this)) else { return crate::browser_fetch::stream_locked(d, s, this, a) };
+        let locked = d.streams.st.borrow().streams.get(&strm).is_some_and(|x| x.reader.is_some());
+        Ok(s.boolean(locked))
     })
 }
 
-pub(crate) fn get_reader(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    enter(d, || {
-        let options = arg(a, 0);
+pub(crate) fn get_reader<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let options = arg_s::<E>(s, a, 0);
         let mut byob = false;
-        if !matches!(options, Value::Undefined | Value::Null) {
-            if !matches!(options, Value::Object(_)) { return Err(it.type_error("Reader options must be a dictionary")); }
-            let mode = prop(d, it, options, "mode")?;
-            if !matches!(mode, Value::Undefined) {
-                let mode = it.to_js_string(mode)?;
-                if it.heap.to_string_lossy(mode).unwrap_or_default() != "byob" {
-                    return Err(it.type_error("Invalid readable stream reader mode"));
+        if !matches!(s.type_of(options), Type::Undefined | Type::Null) {
+            if !is_object::<E>(s, options) {
+                return Err(s.type_error("Reader options must be a dictionary"));
+            }
+            let mode = prop::<E>(s, options, "mode")?;
+            if s.type_of(mode) != Type::Undefined {
+                let mode = s.to_string(mode)?;
+                if s.as_str(mode).map(|x| x.to_string_lossy()).unwrap_or_default() != "byob" {
+                    return Err(s.type_error("Invalid readable stream reader mode"));
                 }
                 byob = true;
             }
         }
-        let Some(s) = is_stream(d, this) else {
+        let Some(strm) = is_stream(d, obj_id::<E>(s, this)) else {
             if byob {
-                crate::browser_fetch::stream_locked(d, it, this, &[])?;
-                return Err(Error::Unsupported(unsupported("ReadableStream BYOB reader")));
+                crate::browser_fetch::stream_locked(d, s, this, Args::from_slots(0, 0))?;
+                return Err(unsupp("ReadableStream BYOB reader"));
             }
-            return crate::browser_fetch::stream_get_reader(d, it, this, &[]);
+            return crate::browser_fetch::stream_get_reader(d, s, this, Args::from_slots(0, 0));
         };
-        if byob { return Err(Error::Unsupported(unsupported("ReadableStream BYOB reader"))); }
+        if byob {
+            return Err(unsupp("ReadableStream BYOB reader"));
+        }
         {
-            let st = d.streams.st.borrow();
-            if st.streams.get(&s).is_some_and(|s| s.reader.is_some()) {
-                drop(st);
-                return Err(it.type_error("ReadableStream is locked"));
+            let locked = d.streams.st.borrow().streams.get(&strm).is_some_and(|x| x.reader.is_some());
+            if locked {
+                return Err(s.type_error("ReadableStream is locked"));
             }
-            if st.readers.len() >= lim(d).max_readers {
-                return Err(d.lim("stream-readers"));
+            if d.streams.st.borrow().readers.len() >= lim(d).max_readers {
+                return Err(d.lim_s(s, "stream-readers"));
             }
         }
-        it.charge(2)?;
-        let r = d.obj(it, fns(d).reader_proto)?;
+        s.charge(2)?;
+        let (r, key) = own(d, s, fns(d).reader_proto)?;
+        let rl = d.obj_local(s, r);
+        let sl = d.obj_local(s, strm);
+        let (stream_edge, reader_edge) = (s.trace_ref(sl), s.trace_ref(rl));
         let mut st = d.streams.st.borrow_mut();
-        st.readers.insert(r, Rdr { stream: Some(s), reads: VecDeque::new() });
-        if let Some(s) = st.streams.get_mut(&s) {
-            s.reader = Some(r);
+        st.readers.insert(r, Rdr { key, stream: Some(stream_edge), reads: VecDeque::new() });
+        if let Some(x) = st.streams.get_mut(&strm) {
+            x.reader = Some(reader_edge);
         }
-        Ok(Value::Object(r))
+        Ok(rl)
     })
 }
 
-pub(crate) fn cancel(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    enter(d, || {
-        let Some(s) = is_stream(d, this) else { return crate::browser_fetch::stream_cancel(d, it, this, a) };
-        if d.streams.st.borrow().streams.get(&s).is_some_and(|s| s.reader.is_some()) {
-            let e = type_value(it, "Cannot cancel a stream that already has a reader")?;
-            let p = it.host_new_promise()?;
-            it.host_reject_promise(p, e)?;
+pub(crate) fn cancel<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let Some(strm) = is_stream(d, obj_id::<E>(s, this)) else { return crate::browser_fetch::stream_cancel(d, s, this, a) };
+        if d.streams.st.borrow().streams.get(&strm).is_some_and(|x| x.reader.is_some()) {
+            let e = type_value::<E>(s, "Cannot cancel a stream that already has a reader")?;
+            let p = s.new_promise()?;
+            s.reject_promise(p, e)?;
             return Ok(p);
         }
-        cancel_stream(d, it, s, arg(a, 0))
+        let r = arg_s::<E>(s, a, 0);
+        cancel_stream(d, s, strm, r)
     })
 }
 
 // ---------------------------------------------------------------------------------------------- reader methods
 
-pub(crate) fn read(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    enter(d, || {
-        let Some(rdr) = is_reader(d, this) else { return crate::browser_fetch::reader_read(d, it, this, a) };
-        enum Out {
+pub(crate) fn read<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let Some(rdr) = is_reader(d, obj_id::<E>(s, this)) else { return crate::browser_fetch::reader_read(d, s, this, a) };
+        enum Out<'s, E: Eng> {
             Released,
             Done,
-            Err(Value),
-            Chunk(Value, ObjId, bool),
-            Pending(ObjId),
+            Err(Local<'s>),
+            Chunk(Local<'s>, E::Obj, bool),
+            Pending(E::Obj),
             Full,
         }
-        it.charge(1)?;
-        let p = it.host_new_promise()?;
+        s.charge(1)?;
+        let p = s.new_promise()?;
         let max = lim(d).max_pending_reads;
-        let out = {
+        let out: Out<'s, E> = {
             let mut st = d.streams.st.borrow_mut();
             let st = &mut *st;
-            match st.readers.get(&rdr).and_then(|r| r.stream) {
+            match st.readers.get(&rdr).and_then(|r| r.stream.as_ref().map(oid::<E>)) {
                 None => Out::Released,
-                Some(s) => match st.streams.get_mut(&s).map(|x| { x.disturbed = true; &*x }) {
+                Some(sid) => match st.streams.get_mut(&sid).map(|x| {
+                    x.disturbed = true;
+                    &*x
+                }) {
                     None => Out::Released,
                     Some(Stream { st: St::Closed, .. }) => Out::Done,
-                    Some(Stream { st: St::Errored(e), .. }) => Out::Err(*e),
+                    Some(Stream { st: St::Errored(e), .. }) => Out::Err(s.traced(e)),
                     Some(Stream { ctl, .. }) => {
-                        let ctl = *ctl;
+                        let ctl = oid::<E>(ctl);
                         let c = st.ctls.get_mut(&ctl).expect("a stream has a controller");
                         if let Some((chunk, cost)) = c.queue.pop_front() {
                             c.qbytes -= cost;
                             st.queued_bytes -= cost;
-                            Out::Chunk(chunk, ctl, c.close_requested && c.queue.is_empty())
+                            Out::Chunk(s.traced(&chunk), ctl, c.close_requested && c.queue.is_empty())
                         } else {
                             let r = st.readers.get_mut(&rdr).expect("checked");
                             if r.reads.len() >= max {
                                 Out::Full
                             } else {
-                                r.reads.push_back(p);
+                                r.reads.push_back(s.trace_ref(p));
                                 Out::Pending(ctl)
                             }
                         }
@@ -705,83 +787,90 @@ pub(crate) fn read(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<
         };
         match out {
             Out::Released => {
-                let e = type_value(it, "This readable stream reader has been released and cannot be used to read from its previous owner stream")?;
-                it.host_reject_promise(p, e)?;
+                let e = type_value::<E>(s, "This readable stream reader has been released and cannot be used to read from its previous owner stream")?;
+                s.reject_promise(p, e)?;
             }
-            Out::Done => resolve_with(d, it, p, Value::Undefined, true)?,
-            Out::Err(e) => it.host_reject_promise(p, e)?,
-            Out::Full => return Err(d.lim("stream-reads")),
+            Out::Done => {
+                let u = s.undefined();
+                resolve_with::<E>(s, p, u, true)?
+            }
+            Out::Err(e) => s.reject_promise(p, e)?,
+            Out::Full => return Err(d.lim_s(s, "stream-reads")),
             Out::Chunk(chunk, ctl, close) => {
                 if close {
-                    finish_close(d, it, ctl)?;
+                    finish_close(d, s, ctl)?;
                 } else {
-                    pull_if_needed(d, it, ctl)?;
+                    pull_if_needed(d, s, ctl)?;
                 }
-                resolve_with(d, it, p, chunk, false)?;
+                resolve_with::<E>(s, p, chunk, false)?;
             }
-            Out::Pending(ctl) => pull_if_needed(d, it, ctl)?,
+            Out::Pending(ctl) => pull_if_needed(d, s, ctl)?,
         }
         Ok(p)
     })
 }
 
-pub(crate) fn reader_cancel(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    enter(d, || {
-        let Some(rdr) = is_reader(d, this) else { return crate::browser_fetch::reader_cancel(d, it, this, a) };
-        let stream = d.streams.st.borrow().readers.get(&rdr).and_then(|r| r.stream);
+pub(crate) fn reader_cancel<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let Some(rdr) = is_reader(d, obj_id::<E>(s, this)) else { return crate::browser_fetch::reader_cancel(d, s, this, a) };
+        let stream = d.streams.st.borrow().readers.get(&rdr).and_then(|r| r.stream.as_ref().map(oid::<E>));
         match stream {
-            Some(s) => cancel_stream(d, it, s, arg(a, 0)),
+            Some(strm) => {
+                let r = arg_s::<E>(s, a, 0);
+                cancel_stream(d, s, strm, r)
+            }
             None => {
-                let e = type_value(it, "This readable stream reader has been released and cannot be used to cancel its previous owner stream")?;
-                let p = it.host_new_promise()?;
-                it.host_reject_promise(p, e)?;
+                let e = type_value::<E>(s, "This readable stream reader has been released and cannot be used to cancel its previous owner stream")?;
+                let p = s.new_promise()?;
+                s.reject_promise(p, e)?;
                 Ok(p)
             }
         }
     })
 }
 
-pub(crate) fn release(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    enter(d, || {
-        let Some(rdr) = is_reader(d, this) else { return crate::browser_fetch::reader_release(d, it, this, a) };
+pub(crate) fn release<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let Some(rdr) = is_reader(d, obj_id::<E>(s, this)) else { return crate::browser_fetch::reader_release(d, s, this, a) };
         let reads = {
             let mut st = d.streams.st.borrow_mut();
-            let Some(r) = st.readers.get_mut(&rdr) else { return Ok(Value::Undefined) };
-            let Some(s) = r.stream.take() else { return Ok(Value::Undefined) };
-            let reads: Vec<Value> = r.reads.drain(..).collect();
-            if let Some(s) = st.streams.get_mut(&s) {
-                s.reader = None;
+            let Some(r) = st.readers.get_mut(&rdr) else { return Ok(s.undefined()) };
+            let Some(sid) = r.stream.take().map(|x| oid::<E>(&x)) else { return Ok(s.undefined()) };
+            let reads: Vec<Traced<E::Raw>> = r.reads.drain(..).collect();
+            if let Some(x) = st.streams.get_mut(&sid) {
+                x.reader = None;
             }
             reads
         };
         for p in reads {
-            let e = type_value(it, "Reader was released")?;
-            it.host_reject_promise(p, e)?;
+            let p = s.traced(&p);
+            let e = type_value::<E>(s, "Reader was released")?;
+            s.reject_promise(p, e)?;
         }
-        Ok(Value::Undefined)
+        Ok(s.undefined())
     })
 }
 
 // ---------------------------------------------------------------------------------------------- controller methods
 
-fn brand_ctl(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<ObjId> {
-    match this_obj(this).filter(|o| d.streams.st.borrow().ctls.contains_key(o)) {
+fn brand_ctl<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, E::Obj> {
+    match obj_id::<E>(s, this).filter(|o| d.streams.st.borrow().ctls.contains_key(o)) {
         Some(o) => Ok(o),
-        None => Err(it.type_error("Illegal invocation")),
+        None => Err(s.type_error("Illegal invocation")),
     }
 }
 
 /// `CanCloseOrEnqueue`.
-fn can_close_or_enqueue(st: &State, c: &Ctl) -> bool {
-    !c.close_requested && st.streams.get(&c.stream).is_some_and(|s| matches!(s.st, St::Readable))
+fn can_close_or_enqueue<E: Eng>(st: &State<E>, c: &Ctl<E>) -> bool {
+    !c.close_requested && st.streams.get(&oid::<E>(&c.stream)).is_some_and(|x| matches!(x.st, St::Readable))
 }
 
-fn ctl_enqueue(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    enter(d, || {
-        let ctl = brand_ctl(d, it, this)?;
-        let chunk = arg(a, 0);
-        let bytes = it.bytes_of(chunk).map_or(0, |b| b.len());
-        it.charge(1 + (bytes / 64) as u64)?;
+fn ctl_enqueue<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let ctl = brand_ctl(d, s, this)?;
+        let chunk = arg_s::<E>(s, a, 0);
+        let bytes = s.bytes(chunk).map_or(0, |b| b.len());
+        s.charge(1 + (bytes / 64) as u64)?;
         let l = lim(d);
         let direct = {
             let mut st = d.streams.st.borrow_mut();
@@ -790,18 +879,18 @@ fn ctl_enqueue(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Valu
             if !can_close_or_enqueue(st, c) {
                 None
             } else {
-                let waiting = st.streams.get(&c.stream).and_then(|s| s.reader).and_then(|r| st.readers.get_mut(&r)).and_then(|r| r.reads.pop_front());
+                let waiting = st.streams.get(&oid::<E>(&c.stream)).and_then(|x| x.reader.as_ref().map(oid::<E>)).and_then(|r| st.readers.get_mut(&r)).and_then(|r| r.reads.pop_front());
                 match waiting {
-                    Some(p) => Some(Some(p)),
+                    Some(p) => Some(Some(s.traced(&p))),
                     None => {
                         if c.queue.len() >= l.max_queue_chunks {
-                            return Err(d.lim("stream-queue"));
+                            return Err(d.lim_s(s, "stream-queue"));
                         }
                         if st.queued_bytes.saturating_add(bytes) > l.max_queued_bytes {
-                            return Err(d.lim("stream-bytes"));
+                            return Err(d.lim_s(s, "stream-bytes"));
                         }
                         let c = st.ctls.get_mut(&ctl).expect("checked");
-                        c.queue.push_back((chunk, bytes));
+                        c.queue.push_back((s.trace_ref(chunk), bytes));
                         c.qbytes += bytes;
                         st.queued_bytes += bytes;
                         Some(None)
@@ -810,19 +899,19 @@ fn ctl_enqueue(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Valu
             }
         };
         match direct {
-            None => return Err(it.type_error("Invalid state: Controller is already closed")),
-            Some(Some(p)) => resolve_with(d, it, p, chunk, false)?,
+            None => return Err(s.type_error("Invalid state: Controller is already closed")),
+            Some(Some(p)) => resolve_with::<E>(s, p, chunk, false)?,
             Some(None) => {}
         }
-        pull_if_needed(d, it, ctl)?;
-        Ok(Value::Undefined)
+        pull_if_needed(d, s, ctl)?;
+        Ok(s.undefined())
     })
 }
 
-fn ctl_close(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> R<Value> {
-    enter(d, || {
-        let ctl = brand_ctl(d, it, this)?;
-        it.charge(1)?;
+fn ctl_close<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let ctl = brand_ctl(d, s, this)?;
+        s.charge(1)?;
         let empty = {
             let mut st = d.streams.st.borrow_mut();
             let c = st.ctls.get(&ctl).expect("checked");
@@ -835,106 +924,104 @@ fn ctl_close(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> R<Value>
             }
         };
         match empty {
-            None => return Err(it.type_error("Invalid state: Controller is already closed")),
-            Some(true) => finish_close(d, it, ctl)?,
+            None => return Err(s.type_error("Invalid state: Controller is already closed")),
+            Some(true) => finish_close(d, s, ctl)?,
             Some(false) => {}
         }
-        Ok(Value::Undefined)
+        Ok(s.undefined())
     })
 }
 
-fn ctl_error(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    enter(d, || {
-        let ctl = brand_ctl(d, it, this)?;
-        it.charge(1)?;
-        controller_error(d, it, ctl, arg(a, 0))?;
-        Ok(Value::Undefined)
+fn ctl_error<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let ctl = brand_ctl(d, s, this)?;
+        s.charge(1)?;
+        let e = arg_s::<E>(s, a, 0);
+        controller_error(d, s, ctl, e)?;
+        Ok(s.undefined())
     })
 }
 
-fn ctl_desired_size(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> R<Value> {
-    enter(d, || {
-        let ctl = brand_ctl(d, it, this)?;
+fn ctl_desired_size<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        let ctl = brand_ctl(d, s, this)?;
         let st = d.streams.st.borrow();
         let c = st.ctls.get(&ctl).expect("checked");
-        Ok(match st.streams.get(&c.stream).map(|s| &s.st) {
-            Some(St::Errored(_)) | None => Value::Null,
-            Some(St::Closed) => Value::Number(0.0),
-            Some(St::Readable) => Value::Number(c.hwm - c.queue.len() as f64),
+        Ok(match st.streams.get(&oid::<E>(&c.stream)).map(|x| &x.st) {
+            Some(St::Errored(_)) | None => s.null(),
+            Some(St::Closed) => s.number(0.0),
+            Some(St::Readable) => s.number(c.hwm - c.queue.len() as f64),
         })
     })
 }
 
-fn gate_closed(_: &Dom, _: &mut Interp<'_>, _: Value, _: &[Value]) -> R<Value> {
-    Err(Error::Unsupported(unsupported("ReadableStreamDefaultReader.closed")))
+fn gate_closed<'s, E: Eng>(_: &Dom<E>, _: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    Err(unsupp("ReadableStreamDefaultReader.closed"))
 }
 
-pub(crate) fn reader_closed(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    enter(d, || {
-        if is_reader(d, this).is_some() { return gate_closed(d, it, this, a); }
-        crate::browser_fetch::gate_reader_closed(d, it, this, a)
+pub(crate) fn reader_closed<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        if is_reader(d, obj_id::<E>(s, this)).is_some() {
+            return gate_closed(d, s, this, a);
+        }
+        crate::browser_fetch::gate_reader_closed(d, s, this, a)
     })
 }
 
-pub(crate) fn gate(d: &Dom, _: &mut Interp<'_>, _: Value, _: &[Value]) -> R<Value> {
-    enter(d, || Err(Error::Unsupported(unsupported("ReadableStream tee and async iteration"))))
+pub(crate) fn gate<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    enter(d, s, |_| Err(unsupp("ReadableStream tee and async iteration")))
 }
 
 /// `pipeTo` and `pipeThrough` are JavaScript (`shims/streams.js`), as `WritableStream` and `TransformStream` are. The first call makes
 /// the shim, which replaces both methods on the prototype. This method then calls the method that the prototype now has.
-fn pipe(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value], name: &str) -> R<Value> {
-    enter(d, || {
-        crate::browser_shims::define(d, it, "WritableStream")?;
-        let f = prop(d, it, Value::Object(fns(d).stream_proto), name)?;
-        if !it.is_callable_value(f) {
-            return Err(it.type_error(&format!("ReadableStream.prototype.{name} is not a function")));
+fn pipe<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>, name: &str) -> Res<'s, Local<'s>> {
+    enter(d, s, |s| {
+        old::<E, _>(s, |it| crate::browser_shims::define(d, it, "WritableStream"))?;
+        let proto = d.obj_local(s, fns(d).stream_proto);
+        let f = prop::<E>(s, proto, name)?;
+        if !s.is_callable(f) {
+            return Err(s.type_error(&format!("ReadableStream.prototype.{name} is not a function")));
         }
-        it.call(f, this, a)
+        let args: Vec<Local<'s>> = a.iter().collect();
+        s.call(f, this, &args)
     })
 }
 
-pub(crate) fn pipe_to(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    pipe(d, it, this, a, "pipeTo")
+pub(crate) fn pipe_to<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    pipe(d, s, this, a, "pipeTo")
 }
 
-pub(crate) fn pipe_through(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> R<Value> {
-    pipe(d, it, this, a, "pipeThrough")
+pub(crate) fn pipe_through<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    pipe(d, s, this, a, "pipeThrough")
 }
 
 // ---------------------------------------------------------------------------------------------- install
 
 /// Make the host reactions and the controller prototype. `fixed` gets every object that must live as long as the realm.
 /// `stream_proto` and `reader_proto` are the prototypes of `ReadableStream` and the default reader.
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>, stream_proto: ObjId, reader_proto: ObjId, fixed: &mut Vec<ObjId>) -> R<()> {
-    let f = |it: &mut Interp<'_>, h, name: &str| d.add_fn(it, h, name, 1, false);
-    let start_ok_f = f(it, start_ok, "startOk")?;
-    let start_err = f(it, error_reaction, "startErr")?;
-    let pull_ok_f = f(it, pull_ok, "pullOk")?;
-    let pull_err = f(it, error_reaction, "pullErr")?;
-    let cancel_ok_f = f(it, cancel_ok, "cancelOk")?;
-    let cancel_err_f = f(it, cancel_err, "cancelErr")?;
-    let op = it.object_prototype();
-    let ctl_proto = d.obj(it, op)?;
-    for (name, h, len) in [("enqueue", ctl_enqueue as crate::browser::H, 1), ("close", ctl_close, 0), ("error", ctl_error, 1)] {
-        let k = d.key(it, name)?;
-        let m = d.add_fn(it, h, name, len, false)?;
-        it.define_data(ctl_proto, k, Value::Object(m), true, false, true)?;
+pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, stream_proto: E::Obj, reader_proto: E::Obj, fixed: &mut Vec<E::Obj>) -> Res<'s, ()> {
+    let f = |s: &mut Sc<'s, E>, h: HS<E>, name: &str| -> Res<'s, E::Obj> {
+        let l = d.add_fn_s(s, h, name, 1, HostFn::Method)?;
+        Ok(obj_id::<E>(s, l).expect("a function"))
+    };
+    let start_ok_f = f(s, start_ok, "startOk")?;
+    let start_err = f(s, error_reaction, "startErr")?;
+    let pull_ok_f = f(s, pull_ok, "pullOk")?;
+    let pull_err = f(s, error_reaction, "pullErr")?;
+    let cancel_ok_f = f(s, cancel_ok, "cancelOk")?;
+    let cancel_err_f = f(s, cancel_err, "cancelErr")?;
+    let ctl_proto = d.plain_s(s)?;
+    for (name, h, len) in [("enqueue", ctl_enqueue as HS<E>, 1), ("close", ctl_close, 0), ("error", ctl_error, 1)] {
+        d.def_method_at(s, ctl_proto, name, len, h)?;
     }
-    let (k, g) = (d.key(it, "desiredSize")?, d.add_fn(it, ctl_desired_size, "get desiredSize", 0, false)?);
-    d.define_accessor(it, ctl_proto, k, g, None)?;
-    let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
-    let ctor = d.add_fn(it, illegal_constructor, "ReadableStreamDefaultController", 0, false)?;
-    it.define_data(ctor, kp, Value::Object(ctl_proto), false, false, false)?;
-    it.define_data(ctl_proto, kc, Value::Object(ctor), true, false, true)?;
-    let global = it.global_object();
-    let k = d.key(it, "ReadableStreamDefaultController")?;
-    it.define_data(global, k, Value::Object(ctor), true, false, true)?;
-    fixed.extend([ctl_proto, ctor]);
+    d.def_get_at(s, ctl_proto, "desiredSize", ctl_desired_size, None)?;
+    let ctor = d.interface_s(s, ctl_proto, "ReadableStreamDefaultController", illegal_constructor, 0, HostFn::Method)?;
+    fixed.extend([ctl_proto, ctor, start_ok_f, start_err, pull_ok_f, pull_err, cancel_ok_f, cancel_err_f]);
     let _ = d.streams.fns.set(Fns { start_ok: start_ok_f, start_err, pull_ok: pull_ok_f, pull_err, cancel_ok: cancel_ok_f, cancel_err: cancel_err_f, stream_proto, reader_proto, ctl_proto });
     Ok(())
 }
 
-impl Browser {
+impl<E: Eng> Browser<E> {
     /// Replace the limits of the stream layer. Call it before scripts run.
     pub fn configure_streams(&mut self, limits: StreamLimits) {
         self.dom.streams.lim.set(limits);

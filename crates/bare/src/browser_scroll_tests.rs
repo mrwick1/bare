@@ -4,11 +4,12 @@
 //! one that headless Chrome gave (`tools/fixtures/ui/chrome-scroll.txt`, made by `tools/ui/chrome_scroll.mjs`): sizes, positions, rectangles,
 //! the count of `scroll` events and the keys. Chrome is the oracle. The other tests use the window boundary (`Page::handle`).
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::page::{Page, Source};
 use bare_html::tree;
-use bare_js::eval::EvalLimits;
-use bare_js::heap::HeapLimits;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 use bare_window::{Event, Mods};
 
 const FIXTURE: &str = include_str!("../../../tools/fixtures/ui/scroll.html");
@@ -28,7 +29,7 @@ fn page_of(html: &str, w: u32, h: u32) -> Page {
     if !script.is_empty() {
         b.run_script(script).expect("script");
     }
-    let mut p = Page::new(Source::Browser(Box::new(b)), (w, h));
+    let mut p = Page::new(Source::Browser(Box::new(b.into())), (w, h));
     p.whole = 0;
     p
 }

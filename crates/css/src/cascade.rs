@@ -494,6 +494,8 @@ type Buckets<K> = HashMap<K, Vec<u32>, BuildHasherDefault<Fnv>>;
 pub struct RuleSet {
     /// The width and height of the window in pixels. `@media` reads it when a rule is added, `vw` and `vh` read it in `compute`.
     viewport: (f32, f32),
+    /// `at_rules::Prefs::key` of the thread that built the set: the `@media` rules were read with those values.
+    prefs: u64,
     entries: Vec<Entry>,
     bodies: Vec<Body>,
     /// The text of the style sheets that were added: the blocks that are not read yet are in it.
@@ -519,6 +521,9 @@ pub struct RuleSet {
     shadows: HashMap<u32, Shadowed, BuildHasherDefault<Fnv>>,
     /// The `::part()` rules of the document.
     parts: Vec<u32>,
+    /// The `::before` and `::after` rules of the document, by `selector::BEFORE` and `AFTER`, without their `Simple::Gen`. `None` when the
+    /// sheets have none: an element then pays one test for them.
+    generated: Option<Box<[Index; 2]>>,
     /// The user action state that some selector reads (`selector::USES_*`).
     user: u8,
     /// Where the selectors read each kind of state (`Scopes`).
@@ -569,6 +574,14 @@ impl Reach {
                         }
                         continue;
                     }
+                    Simple::Host(h) => {
+                        // `:host(.a)` reads the host. `:host-context(.a)` also reads its ancestors, so a change there reaches down to the host.
+                        let at = if h.context { at.max(Scope::Subtree) } else { at };
+                        for a in &h.args {
+                            simples(me, a, at);
+                        }
+                        continue;
+                    }
                     Simple::Complex(cx) => {
                         // A compound of the argument left of a combinator is read on an ancestor or an earlier sibling, like one of the selector.
                         for a in &cx.args {
@@ -590,7 +603,8 @@ impl Reach {
                 *slot = (*slot).max(at);
             }
         }
-        let mut at = Scope::Own;
+        // `::slotted()` and `::part()` style the nodes below the element that the compounds read: a slot, or a host.
+        let mut at = pseudo_args(selector, |list| simples(self, list, Scope::Own));
         for (i, c) in selector.compounds.iter().enumerate() {
             if i > 0 {
                 at = at.max(match selector.compounds[i - 1].combinator {
@@ -601,6 +615,53 @@ impl Reach {
             simples(self, &c.simples, at);
         }
     }
+}
+
+/// The host of the shadow tree whose slots a change can make take other nodes, or whose shadow root gets other children: the change
+/// reaches all of the host. That is a node linked to or unlinked from a host, a shadow root, or a shadow tree with a `<slot>` in it, and
+/// a change of `slot` on a child of a host or of `name` on a slot. `None` for other changes.
+pub fn slot_host(doc: &Document, mark: Mark) -> Option<NodeId> {
+    if !doc.has_shadow_roots() {
+        return None;
+    }
+    let slot = doc.find_atom("slot");
+    let is_slot = |n: NodeId| matches!(*doc.data(n), NodeData::Element { name, .. } if Some(name) == slot);
+    let host_of_tree = |n: NodeId| doc.shadow_host(doc.tree_root(n));
+    match mark {
+        Mark::Link { parent, node } | Mark::Unlink { parent, node } => {
+            if doc.shadow_root(parent).is_some() {
+                Some(parent)
+            } else if let Some(host) = doc.shadow_host(parent) {
+                Some(host)
+            } else {
+                host_of_tree(parent).filter(|_| {
+                    let mut stack = vec![node];
+                    let mut found = false;
+                    while let Some(n) = stack.pop()
+                        && !found
+                    {
+                        found = is_slot(n);
+                        stack.extend(doc.children(n));
+                    }
+                    found
+                })
+            }
+        }
+        Mark::Attr { el, name, .. } if Some(name) == slot => doc.parent(el).filter(|&p| doc.shadow_root(p).is_some()),
+        Mark::Attr { el, name, .. } if Some(name) == doc.find_atom("name") && is_slot(el) => host_of_tree(el),
+        _ => None,
+    }
+}
+
+/// Give `f` the compound of `::slotted()` or `::part()`, which the styled node reads itself. Gives the scope of the compounds of the selector:
+/// `Subtree` with one of the two (the styled node is below the slot or the host that they read), else `Own`.
+fn pseudo_args(selector: &Selector, mut f: impl FnMut(&[Simple])) -> Scope {
+    match selector.pseudo.as_deref() {
+        None => return Scope::Own,
+        Some(ShadowPseudo::Slotted(arg)) => f(arg),
+        Some(ShadowPseudo::Part { then, .. }) => f(then),
+    }
+    Scope::Subtree
 }
 
 /// Which elements a change of the attribute `name` of `el` can move in or out of a form pseudo-class (`form.rs`). `Scope::None`:
@@ -706,6 +767,14 @@ impl Scopes {
                         }
                         continue;
                     }
+                    Simple::Host(h) => {
+                        // `:host(.a)` reads the host. `:host-context(.a)` also reads its ancestors, so a change there reaches down to the host.
+                        let at = if h.context { at.max(Scope::Subtree) } else { at };
+                        for a in &h.args {
+                            simples(me, a, at);
+                        }
+                        continue;
+                    }
                     Simple::Complex(cx) => {
                         // As in `Reach::add`. A `+` or `~` in the argument also makes the place of a sibling count.
                         for a in &cx.args {
@@ -731,7 +800,7 @@ impl Scopes {
                 *slot = (*slot).max(at);
             }
         }
-        let mut at = Scope::Own;
+        let mut at = pseudo_args(selector, |list| simples(self, list, Scope::Own));
         for (i, c) in selector.compounds.iter().enumerate() {
             if i > 0 {
                 let way = match selector.compounds[i - 1].combinator {
@@ -755,7 +824,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: None, user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
     }
 
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
@@ -796,6 +865,7 @@ impl RuleSet {
             }
             Scopes::at(sc.empty, parent, doc, out);
         };
+        out.extend(slot_host(doc, mark).map(|h| (h, true)));
         match mark {
             Mark::Link { parent, node } => {
                 out.push((node, true));
@@ -875,10 +945,10 @@ impl RuleSet {
         std::iter::successors(Some(el), |&n| doc.parent(n).or_else(|| doc.shadow_host(n))).last() == Some(doc.root())
     }
 
-    /// Was this set built for a window of `viewport` pixels and these sheets (the text of each, in the order of the page, after the
+    /// Was this set built for a window of `viewport` pixels, the media features of this thread and these sheets (the text of each, in the order of the page, after the
     /// browser's own)? `rule_cache` compares with it before it shares a set.
     pub fn built_from<'a>(&self, viewport: (f32, f32), sheets: impl ExactSizeIterator<Item = &'a str>) -> bool {
-        self.viewport == viewport && self.sources.len() == sheets.len() + 1 && self.sources[1..].iter().zip(sheets).all(|(a, b)| **a == *b)
+        self.viewport == viewport && self.prefs == at_rules::prefs().key() && self.sources.len() == sheets.len() + 1 && self.sources[1..].iter().zip(sheets).all(|(a, b)| **a == *b)
     }
 
     /// The bytes that the set owns on the heap now, counted from the sizes of its tables: what `rule_cache` weighs a set by. It grows
@@ -1135,15 +1205,32 @@ impl RuleSet {
         }
     }
 
-    fn push(&mut self, selector: Selector, body: u32, layer: u32, origin: Origin, scope: u32) {
+    fn push(&mut self, mut selector: Selector, body: u32, layer: u32, origin: Origin, scope: u32) {
         if selector.compounds.iter().any(|c| c.simples.contains(&Simple::Never)) {
             return;
             // `a:hover` never matches. Keep it out of the index: it only costs time.
+        }
+        let generated = match selector.compounds[0].simples.last() {
+            Some(&Simple::Gen(which)) => Some(which as usize),
+            _ => None,
+        };
+        if generated.is_some() {
+            // Only the rules of the document make boxes for now. A rule of a shadow tree, or one with `::part()`, stays out as before.
+            if scope != 0 || selector.pseudo.is_some() {
+                return;
+            }
+            selector.compounds[0].simples.pop();
         }
         self.user |= crate::selector::user_flags(&selector);
         self.scopes.add(&selector);
         self.reach.take();
         let index = self.entries.len() as u32;
+        if let Some(which) = generated {
+            self.generated.get_or_insert_with(Default::default)[which].push(index, &selector);
+            let ancestors = ancestor_hashes(&selector, false);
+            self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx: OWN });
+            return;
+        }
         // A rule for the host, for a slotted node or for a part is not offered to the elements of its tree: the cascade looks for it where it applies.
         let host = scope != 0 && selector.compounds[0].simples.iter().any(|s| matches!(s, Simple::Host(_)));
         let mut ctx = match (selector.pseudo.as_deref(), host) {
@@ -1291,7 +1378,7 @@ impl RuleSet {
     #[inline(never)]
     fn walk<const WANT: bool, const PENDING: bool, const TRACK: bool>(&self, doc: &Document, want: Option<NodeId>, keep: bool) -> Styles {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
-        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, kept: None, partial: false };
+        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
         let mut cx = Cx { viewport: self.viewport, root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default() };
         let style_atom = doc.find_atom("style");
@@ -1337,6 +1424,11 @@ impl RuleSet {
                     let id = self.style_of::<PENDING>(&mut styles, &mut memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
                     styles.of_node[node.index()] = id;
                     let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
+                    if let Some(lists) = self.generated.as_deref()
+                        && !hidden
+                    {
+                        self.style_generated::<PENDING>(lists, doc, node, id, &mut styles, &mut memo, &cx, &filter);
+                    }
                     if hidden {
                         // No style for what is inside, and no filter work. `compute_for` goes on only to the node on the way to `want`.
                         if WANT {
@@ -1391,7 +1483,9 @@ impl RuleSet {
     }
 
     fn restyle_with<const PENDING: bool>(&self, doc: &Document, styles: &mut Styles, roots: &[(NodeId, bool)], changed: &mut Vec<(NodeId, u32)>) -> bool {
-        if self.scoped(doc) {
+        let shadowed = doc.has_shadow_roots();
+        // A change reaches a part through its host and each `exportparts` on the way: not followed here.
+        if shadowed && (!self.parts.is_empty() || self.shadows.values().any(|t| !t.parts.is_empty())) {
             return false;
         }
         let html = doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }));
@@ -1412,12 +1506,24 @@ impl RuleSet {
         // them. The drop is made here and not in the walk below, which is hot and gets slower with a set in it. A subtree root always styles
         // its whole subtree, or hides it (then a root inside has a hidden ancestor and the walk skips it too). A root that is not a
         // subtree root styles it only when its own style changes: it covers nothing here.
-        let mut order: Vec<(usize, NodeId, bool)> = roots.iter().map(|&(n, sub)| (std::iter::successors(Some(n), |&p| doc.flat_parent(p)).count(), n, sub)).collect();
+        // A root that is not shown has no style, and neither has what is below it, though it moved there from a place that is shown. Done
+        // before the drop below: the root that covers it may be a hidden element that does not look inside.
+        for &(n, _) in roots.iter().filter(|r| matches!(doc.data(r.0), NodeData::Element { .. })) {
+            let shown = std::iter::successors(doc.style_parent(n), |&p| doc.style_parent(p)).try_for_each(|a| {
+                let s = styles.of_node[a.index()];
+                let hidden = a != doc.root() && (s == NONE || styles.styles[s as usize].get(Property::Display) == Value::Keyword(Keyword::None));
+                if hidden || a == doc.root() { Err(!hidden) } else { Ok(()) }
+            });
+            if shown != Err(true) {
+                Self::unstyle(doc, styles, vec![n]);
+            }
+        }
+        let mut order: Vec<(usize, NodeId, bool)> = roots.iter().map(|&(n, sub)| (std::iter::successors(Some(n), |&p| doc.style_parent(p)).count(), n, sub)).collect();
         order.sort_unstable_by_key(|r| (r.0, r.1.index(), !r.2));
         order.dedup_by(|a, b| a.1 == b.1);
         let mut whole: std::collections::HashSet<usize, BuildHasherDefault<Fnv>> = Default::default();
         order.retain(|&(_, n, sub)| {
-            if !whole.is_empty() && std::iter::successors(doc.flat_parent(n), |&p| doc.flat_parent(p)).any(|p| whole.contains(&p.index())) {
+            if !whole.is_empty() && std::iter::successors(doc.style_parent(n), |&p| doc.style_parent(p)).any(|p| whole.contains(&p.index())) {
                 return false;
             }
             if sub && matches!(doc.data(n), NodeData::Element { .. }) {
@@ -1426,17 +1532,16 @@ impl RuleSet {
             true
         });
         let (mut candidates, mut matched): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
-        // As in `walk`: the flat tree, and only the browser's rules in a shadow tree. The third value says the node is in one.
-        let mut stack: Vec<(NodeId, bool, bool)> = Vec::new();
-        let in_shadow = |n: NodeId| doc.has_shadow_roots() && doc.parent(n).is_some_and(|p| doc.shadow_host(p).is_some());
+        // As in `walk`: the tree of the cascade (the flat tree with the slots in it), and in a shadow tree the browser's rules and the rules
+        // of the tree. The third value is the tree of the node (`scope_of`).
+        let mut stack: Vec<(NodeId, bool, u32)> = Vec::new();
         'roots: for &(_, root, subtree) in &order {
             if !matches!(doc.data(root), NodeData::Element { .. }) {
                 continue;
             }
             // Only a connected root that is shown: inside `display: none` all styles are `NONE`, and the hidden element has its own.
             let mut filter = AncestorFilter::new(self.tracks());
-            let mut shadow = in_shadow(root);
-            let mut up = doc.flat_parent(root);
+            let mut up = doc.style_parent(root);
             while let Some(a) = up {
                 if a == doc.root() {
                     break;
@@ -1446,15 +1551,14 @@ impl RuleSet {
                     continue 'roots;
                 }
                 filter.add_element(doc, a);
-                shadow |= in_shadow(a);
-                up = doc.flat_parent(a);
+                up = doc.style_parent(a);
             }
             if up.is_none() {
                 continue;
             }
             stack.clear();
-            stack.push((root, false, shadow));
-            while let Some((node, leaving, shadow)) = stack.pop() {
+            stack.push((root, false, if shadowed { scope_of(doc, root) } else { 0 }));
+            while let Some((node, leaving, scope)) = stack.pop() {
                 if !matches!(doc.data(node), NodeData::Element { .. }) {
                     continue;
                 }
@@ -1462,18 +1566,19 @@ impl RuleSet {
                     filter.remove_element(doc, node);
                     continue;
                 }
-                let parent = doc.flat_parent(node).map_or(0, |p| styles.of_node[p.index()]);
+                let parent = doc.style_parent(node).map_or(0, |p| styles.of_node[p.index()]);
                 let parent = if parent == NONE { 0 } else { parent };
-                self.candidates(doc, node, &mut candidates, &filter);
-                if shadow {
-                    candidates.retain(|&i| self.entries[i as usize].origin == Origin::UserAgent);
-                }
-                matched.clear();
-                for &i in &candidates {
-                    let e = &self.entries[i as usize];
-                    let possible = e.ancestors.iter().take_while(|&&h| h != 0).all(|&h| filter.may_contain(h));
-                    if possible && matches(doc, node, &e.selector) {
-                        matched.push(i);
+                if shadowed {
+                    self.match_shadowed(doc, node, scope, &filter, &mut (&mut candidates, &mut matched));
+                } else {
+                    self.candidates(doc, node, &mut candidates, &filter);
+                    matched.clear();
+                    for &i in &candidates {
+                        let e = &self.entries[i as usize];
+                        let possible = e.ancestors.iter().take_while(|&&h| h != 0).all(|&h| filter.may_contain(h));
+                        if possible && matches(doc, node, &e.selector) {
+                            matched.push(i);
+                        }
                     }
                 }
                 matched.sort_unstable();
@@ -1487,18 +1592,20 @@ impl RuleSet {
                     break 'roots;
                 }
                 let old = std::mem::replace(&mut styles.of_node[node.index()], id);
-                if old != id {
+                let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
+                let boxes = match self.generated.as_deref() {
+                    Some(lists) if !hidden => self.style_generated::<PENDING>(lists, doc, node, id, styles, &mut k.memo, &cx, &filter),
+                    _ => styles.generated.remove(&(node.index() as u32)).is_some(),
+                };
+                if old != id || boxes {
+                    // A new `::before` or `::after` box changes the layout of the element as a new style does.
                     changed.push((node, old));
                 }
-                if styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None) {
+                if hidden {
                     // Nothing inside has a style now.
                     if old != NONE && styles.styles[old as usize].get(Property::Display) != Value::Keyword(Keyword::None) {
-                        let mut gone: Vec<NodeId> = doc.flat_children(node).collect();
-                        while let Some(n) = gone.pop() {
-                            if std::mem::replace(&mut styles.of_node[n.index()], NONE) != NONE {
-                                gone.extend(doc.flat_children(n));
-                            }
-                        }
+                        Self::unstyle(doc, styles, vec![node]);
+                        styles.of_node[node.index()] = id;
                     }
                     continue;
                 }
@@ -1506,12 +1613,19 @@ impl RuleSet {
                     continue;
                 }
                 filter.add_element(doc, node);
-                stack.push((node, true, shadow));
-                let host = doc.shadow_root(node);
-                let mut child = doc.last_child(host.unwrap_or(node));
-                while let Some(c) = child {
-                    stack.push((c, false, shadow || host.is_some()));
-                    child = doc.prev_sibling(c);
+                stack.push((node, true, scope));
+                if shadowed {
+                    // The light children of a host that no slot takes, and the fallback of a slot that takes nodes, are not in the tree of
+                    // the cascade now: a full walk leaves them with no style.
+                    let out = if doc.shadow_root(node).is_some() { doc.children(node).filter(|&c| doc.style_parent(c).is_none()).collect() } else if doc.is_slot(node) && !doc.assigned_nodes(node).is_empty() { doc.children(node).collect() } else { Vec::new() };
+                    Self::unstyle(doc, styles, out);
+                    push_children(doc, node, scope, &mut stack);
+                } else {
+                    let mut child = doc.last_child(node);
+                    while let Some(c) = child {
+                        stack.push((c, false, 0));
+                        child = doc.prev_sibling(c);
+                    }
                 }
             }
         }
@@ -1519,8 +1633,22 @@ impl RuleSet {
         ok
     }
 
-    /// Does the cascade of `doc` use the rules of a shadow tree, or slots? A partial restyle cannot follow them: a change reaches through the host, a slot
-    /// and a part, and `restyle` and `style_hidden` give up (the caller runs the whole cascade).
+    /// Take the styles of `nodes` and of all the nodes below them: in the tree, in a shadow tree, and the nodes that a slot takes. A node
+    /// with no style can have one below it: a node that moved there keeps the style of its old place.
+    fn unstyle(doc: &Document, styles: &mut Styles, mut nodes: Vec<NodeId>) {
+        while let Some(n) = nodes.pop() {
+            styles.of_node[n.index()] = NONE;
+            if !styles.generated.is_empty() {
+                styles.generated.remove(&(n.index() as u32));
+            }
+            nodes.extend(doc.children(n));
+            nodes.extend(doc.shadow_root(n).into_iter().flat_map(|r| doc.children(r)));
+            nodes.extend(doc.assigned_nodes(n));
+        }
+    }
+
+    /// Does the cascade of `doc` use the rules of a shadow tree, or slots? `style_hidden` cannot follow them: a change reaches through the host, a slot
+    /// and a part, and it gives up (the caller runs the whole cascade).
     fn scoped(&self, doc: &Document) -> bool {
         doc.has_shadow_roots() && (!self.shadows.is_empty() || !self.parts.is_empty() || doc.has_slots())
     }
@@ -1800,6 +1928,69 @@ impl RuleSet {
         self.styled.set(self.styled.get() + 1);
     }
 
+    /// The styles of the `::before` and `::after` boxes of `node`, whose style is `id`, into `styles.generated`. Gives `true` when they
+    /// changed. A pseudo-element inherits from its element, and has no `style` attribute.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn style_generated<const PENDING: bool>(&self, lists: &[Index; 2], doc: &Document, node: NodeId, id: u32, styles: &mut Styles, memo: &mut Memo, cx: &Cx<'_>, filter: &AncestorFilter) -> bool {
+        let mut matched = Vec::new();
+        let mut pair = [NONE; 2];
+        for (index, slot) in lists.iter().zip(&mut pair) {
+            if !self.match_generated(index, doc, node, filter, &mut matched) {
+                continue;
+            }
+            let s = self.style_of::<PENDING>(styles, memo, id, &matched, (None, None), cx, None);
+            let style = &styles.styles[s as usize];
+            if matches!(style.picture(Property::Content), Value::Number(_)) && style.get(Property::Display) != Value::Keyword(Keyword::None) {
+                *slot = s;
+            }
+        }
+        let key = node.index() as u32;
+        let old = if pair == [NONE; 2] { styles.generated.remove(&key) } else { styles.generated.insert(key, pair) };
+        old.unwrap_or([NONE; 2]) != pair
+    }
+
+    /// The rules of `index` (a list of `generated`) that match `node`, sorted, in `out`. Gives `false` when none does.
+    fn match_generated(&self, index: &Index, doc: &Document, node: NodeId, filter: &AncestorFilter, out: &mut Vec<u32>) -> bool {
+        let mut candidates = Vec::new();
+        index.collect(doc, node, &mut candidates, &self.entries, filter);
+        out.clear();
+        for i in candidates {
+            let e = &self.entries[i as usize];
+            if e.ancestors.iter().take_while(|&&h| h != 0).all(|&h| filter.may_contain(h)) && matches(doc, node, &e.selector) {
+                out.push(i);
+            }
+        }
+        out.sort_unstable();
+        !out.is_empty()
+    }
+
+    /// The style of the `::before` (`selector::BEFORE`) or `::after` (`AFTER`) of `el`, from `styles` of `compute_kept` (or `restyle`) of this
+    /// `doc`, also when it makes no box: what `getComputedStyle(el, '::before')` reads. A new style goes at the end of the list and no node
+    /// points to it, as in `style_hidden`. `None` when no rule matches it, `el` has no style in `styles`, or the styles keep no cache.
+    pub fn style_pseudo(&self, doc: &Document, styles: &mut Styles, el: NodeId, which: u8) -> Option<ComputedStyle> {
+        let index = self.generated.as_deref()?.get(which as usize)?;
+        let parent = *styles.of_node.get(el.index())?;
+        if parent == NONE {
+            return None;
+        }
+        let mut filter = AncestorFilter::new(self.tracks());
+        let mut up = doc.style_parent(el);
+        while let Some(a) = up.filter(|&a| a != doc.root()) {
+            filter.add_element(doc, a);
+            up = doc.style_parent(a);
+        }
+        let mut matched = Vec::new();
+        if !self.match_generated(index, doc, el, &filter, &mut matched) {
+            return None;
+        }
+        let mut k = styles.kept.take()?;
+        let cx = self.kept_cx(styles, &mut k);
+        let id = if self.pending.is_some() { self.style_of::<true>(styles, &mut k.memo, parent, &matched, (None, None), &cx, None) } else { self.style_of::<false>(styles, &mut k.memo, parent, &matched, (None, None), &cx, None) };
+        Self::put_back(cx, styles, k);
+        Some(styles.styles[id as usize].clone())
+    }
+
     /// The number of the style of an element. It is found in the cache, or it is made.
     #[inline(always)]
     // Hot path: each argument is a separate register, a bundle struct would add indirection.
@@ -1828,6 +2019,7 @@ impl RuleSet {
         let id = same.unwrap_or_else(|| {
             let id = styles.styles.len() as u32;
             styles.spaced |= style.px(Property::LetterSpacing) != 0.0 || style.px(Property::WordSpacing) != 0.0;
+            styles.contents |= style.get(Property::Display) == Value::Keyword(Keyword::Contents);
             styles.wrapping |= matches!(style.get(Property::OverflowWrap), Value::Keyword(Keyword::Anywhere | Keyword::BreakWord))
                 || style.get(Property::WordBreak) == Value::Keyword(Keyword::BreakAll);
             styles.styles.push(style);
@@ -2433,10 +2625,18 @@ pub struct Styles {
     spaced: bool,
     /// Conservative hint: some stored style requests additional text break opportunities.
     wrapping: bool,
+    /// Does any style have `display: contents`? Layout walks past such elements only then (`boxes.rs`, `Tree::box_next`).
+    contents: bool,
     /// The cache of the cascade, for `RuleSet::restyle`. Only `RuleSet::compute_kept` keeps it.
     kept: Option<Box<StyleKeep>>,
     /// Made by `RuleSet::style_chain`: only the elements that were asked for, and their ancestors, have a style. Layout needs the styles of a whole page.
     partial: bool,
+    /// The styles of the `::before` and `::after` boxes, by `NodeId::index` of the element: `[before, after]`, `NONE` for no box. Only an
+    /// element with a box is here (`RuleSet::style_generated`).
+    generated: HashMap<u32, [u32; 2], BuildHasherDefault<Fnv>>,
+    /// The style of each `::before` and `::after` node of the document, by `NodeId::index`. `generated::sync` fills it before a layout:
+    /// the nodes are made after the cascade, and the styles may be shared then.
+    pseudo_nodes: RefCell<HashMap<u32, u32, BuildHasherDefault<Fnv>>>,
 }
 
 /// What `RuleSet::restyle` needs from the cascade that made the styles: the style cache and the indexes of the value lists, so
@@ -2470,7 +2670,7 @@ impl StyleChain {
     /// No element has a style yet. It is the size of `doc`: the document must not change while the chain is used.
     pub fn new(rules: &RuleSet, doc: &Document) -> StyleChain {
         let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), rem: 16.0, base: 1 };
-        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, kept: Some(Box::new(kept)), partial: true };
+        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default() };
         StyleChain {
             styles: Rc::new(styles),
             filter: AncestorFilter::new(rules.tracks()),
@@ -2485,11 +2685,12 @@ impl StyleChain {
 }
 
 /// A copy of the styles of the elements, for a host that compares two cascades (`bare/src/browser_motion.rs`). It holds the
-/// values and the `calc()` numbers, nothing else: a `Value::Grid` in it points to nothing.
+/// values, the `calc()` numbers and the grid lists (a transform that is not a plain move is a `Value::Grid`), nothing else.
 pub struct StyleMap {
     styles: Vec<ComputedStyle>,
     of_node: Vec<u32>,
     calcs: Vec<[f32; 2]>,
+    grids: Vec<Grid>,
 }
 
 impl StyleMap {
@@ -2504,12 +2705,27 @@ impl StyleMap {
     pub fn calc(&self, i: u32) -> (f32, f32) {
         self.calcs.get(i as usize).map_or((0.0, 0.0), |c| (c[0], c[1]))
     }
+
+    /// The grid list that a `Value::Grid` points to.
+    pub fn grid(&self, i: u32) -> Option<&Grid> {
+        self.grids.get(i as usize)
+    }
 }
 
 impl Styles {
+    /// The style of the `::before` (`selector::BEFORE`) or `::after` (`AFTER`) box of `el`. `None` when it makes no box: no rule, a
+    /// `content` of `normal` or `none`, or `display: none`.
+    pub fn generated(&self, el: NodeId, which: u8) -> Option<&ComputedStyle> {
+        if self.generated.is_empty() {
+            return None;
+        }
+        let &s = self.generated.get(&(el.index() as u32))?.get(which as usize)?;
+        (s != NONE).then(|| &self.styles[s as usize])
+    }
+
     /// Copy the styles (`StyleMap`).
     pub fn map(&self) -> StyleMap {
-        StyleMap { styles: self.styles.clone(), of_node: self.of_node.clone(), calcs: self.calcs.clone() }
+        StyleMap { styles: self.styles.clone(), of_node: self.of_node.clone(), calcs: self.calcs.clone(), grids: self.grids.clone() }
     }
 
     /// Does any style satisfy `f`? (Each different style is tested once.)
@@ -2526,6 +2742,10 @@ impl Styles {
 
     pub fn spaced(&self) -> bool {
         self.spaced
+    }
+
+    pub fn contents(&self) -> bool {
+        self.contents
     }
 
     /// The custom properties of a style, sorted by name, with their text: `--gap`, `8px`.
@@ -2566,13 +2786,51 @@ impl Styles {
     }
 
     /// The style of an element. `None` for a node that is not an element, and for an element that is not shown
-    /// (`display: none`, or inside one), unless it was asked for with `RuleSet::compute_for`.
+    /// (`display: none`, or inside one), unless it was asked for with `RuleSet::compute_for`. A `::before` or `::after` node made
+    /// before these styles has an entry of `NONE`: the cascade does not style it. Its style comes from `generated::sync` then too.
+    #[inline]
     pub fn style(&self, node: NodeId) -> Option<&ComputedStyle> {
-        match self.of_node[node.index()] {
-            NONE => None,
-            i => Some(&self.styles[i as usize]),
+        match self.of_node.get(node.index()) {
+            Some(&NONE) if self.generated.is_empty() => None,
+            Some(&NONE) | None => self.pseudo_style(node),
+            Some(&i) => Some(&self.styles[i as usize]),
         }
     }
+
+    /// The style of a `::before` or `::after` node (`generated::sync`).
+    #[cold]
+    #[inline(never)]
+    fn pseudo_style(&self, node: NodeId) -> Option<&ComputedStyle> {
+        if self.generated.is_empty() {
+            return None;
+        }
+        let i = *self.pseudo_nodes.borrow().get(&(node.index() as u32))?;
+        self.styles.get(i as usize)
+    }
+
+    /// Say the styles of the `::before` and `::after` nodes: node and style, for each element and side of `generated_pairs`.
+    pub fn set_pseudo_nodes(&self, nodes: impl IntoIterator<Item = (NodeId, NodeId, u8)>) {
+        let mut map = self.pseudo_nodes.borrow_mut();
+        map.clear();
+        for (node, el, which) in nodes {
+            if let Some(&s) = self.generated.get(&(el.index() as u32)).and_then(|p| p.get(which as usize)).filter(|&&s| s != NONE) {
+                map.insert(node.index() as u32, s);
+            }
+        }
+    }
+
+    /// Does any element have a `::before` or `::after` box?
+    pub fn has_generated(&self) -> bool {
+        !self.generated.is_empty()
+    }
+
+    /// The elements and sides that have a `::before` or `::after` box, by `NodeId::index` of the element.
+    pub fn generated_pairs(&self) -> Vec<(u32, u8)> {
+        let mut out: Vec<(u32, u8)> = self.generated.iter().flat_map(|(&el, p)| (0..2u8).filter(|&w| p[w as usize] != NONE).map(move |w| (el, w))).collect();
+        out.sort_unstable();
+        out
+    }
+
 
     /// The different styles, without the order of the nodes. A question about the whole page ("does any style use
     /// `z-index`?") costs one look at each style, not one at each node.
@@ -2635,8 +2893,13 @@ impl Styles {
     #[inline(always)]
     fn differ(&self, a: u32, new: &Styles, b: u32) -> Change {
         let (x, y) = (&self.styles[a as usize].0, &new.styles[b as usize].0);
-        // The picture properties are all paint only, and a set has the same number when its values are equal.
-        let mut out = if self.styles[a as usize].2 == new.styles[b as usize].2 { Change::Same } else { Change::Paint };
+        let (p, q) = (self.styles[a as usize].2, new.styles[b as usize].2);
+        if p != q && picture_value(p, Property::ScrollbarWidth) != picture_value(q, Property::ScrollbarWidth) {
+            // The one picture property that layout reads: a bar takes room.
+            return Change::Layout;
+        }
+        // The other picture properties are paint only, and a set has the same number when its values are equal.
+        let mut out = if p == q { Change::Same } else { Change::Paint };
         for (i, &p) in Property::ALL[..Property::CORE].iter().enumerate() {
             let (u, v) = (x[i], y[i]);
             let same = match (u, v) {
@@ -2768,7 +3031,7 @@ impl ComputedStyle {
         picture_value(self.2, property)
     }
 
-    /// The 12 picture values at once, in the order of `Property::ALL[CORE..]`: one lookup, for the code that reads many of them (paint).
+    /// The 15 picture values at once, in the order of `Property::ALL[CORE..]`: one lookup, for the code that reads many of them (paint).
     pub fn pictures(&self) -> Pictures {
         picture_values(self.2)
     }
@@ -2949,7 +3212,8 @@ fn initial(p: Property) -> Value {
         BoxSizing => Value::Keyword(K::ContentBox),
         TextColor => Value::Color(Color::BLACK),
         BackgroundColor => Value::Color(Color::TRANSPARENT),
-        BackgroundImage | MaskImage => Value::Keyword(K::None),
+        BackgroundImage | MaskImage | BackdropFilter => Value::Keyword(K::None),
+        Content => Value::Keyword(K::Normal),
         BackgroundSizeX | BackgroundSizeY | MaskSizeX | MaskSizeY => Value::Keyword(K::Auto),
         BackgroundPositionX | BackgroundPositionY | MaskPositionX | MaskPositionY => Value::Length(Length::Percent(0.0)),
         BackgroundRepeat | MaskRepeat => Value::Keyword(K::Repeat),
@@ -2957,7 +3221,7 @@ fn initial(p: Property) -> Value {
         FontWeight => Value::Number(400.0),
         FontFamily => Value::Keyword(K::SansSerif),
         // `min-width: auto` is 0, except on a flex item: there it is the "automatic minimum size" (`flex.rs`).
-        Width | Height | MinWidth | MinHeight | Top | Right | Bottom | Left | AspectRatio => Value::Keyword(K::Auto),
+        Width | Height | MinWidth | MinHeight | Top | Right | Bottom | Left | AspectRatio | Clip => Value::Keyword(K::Auto),
         Position => Value::Keyword(K::Static),
         FlexDirection => Value::Keyword(K::Row),
         FlexWrap => Value::Keyword(K::Nowrap),
@@ -2979,7 +3243,10 @@ fn initial(p: Property) -> Value {
         Stroke => Value::Keyword(K::None),
         Opacity => Value::Number(1.0),
         Appearance => Value::Keyword(K::None),
-        PointerEvents | Cursor | UserSelect => Value::Keyword(K::Auto),
+        PointerEvents | Cursor | UserSelect | ScrollbarWidth => Value::Keyword(K::Auto),
+        TextOverflow => Value::Keyword(K::Clip),
+        LineClamp => Value::Keyword(K::None),
+        TransformOrigin => Value::Keyword(K::Center),
         BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius => px(0.0),
         BorderSpacingH | BorderSpacingV => px(0.0),
         TranslateX | TranslateY => px(0.0),
@@ -3483,6 +3750,9 @@ fn walk(doc: &Document, shadows: bool, mut f: impl FnMut(NodeId)) {
 
 #[cfg(test)]
 mod index_tests;
+
+#[cfg(test)]
+mod generated_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4059,7 +4329,7 @@ mod tests {
 
     #[test]
     fn wrapping_slots_have_the_reviewed_style_memory_cost() {
-        assert_eq!(std::mem::size_of::<ComputedStyle>(), 880, "baseline 856 plus three eight-byte values (the third is `font-family`)");
+        assert_eq!(std::mem::size_of::<ComputedStyle>(), 888, "baseline 856 plus four eight-byte values (the third is `font-family`, the fourth is `clip`)");
     }
 
     #[test]

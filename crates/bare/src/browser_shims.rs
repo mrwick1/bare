@@ -1,30 +1,41 @@
-//! Web APIs that are written in JavaScript and made at the first read of one of their names: `Element.prototype.animate` and `Animation`
+//! Web APIs that are written in JavaScript and made at the first read of one of their names: `Element.prototype.animate`, `getAnimations` and `Animation`
 //! (`shims/animation.js`), `Path2D` (`shims/path2d.js`), `indexedDB` and the `IDB*` interfaces (`shims/idb.js`), `EventSource` (`shims/eventsource.js`),
-//! `FileReader` (`shims/filereader.js`),
+//! `WebSocket` and `CloseEvent` (`shims/websocket.js`, the network side in `browser_websocket.rs`), `FileReader` (`shims/filereader.js`),
+//! `FileReaderSync` (`shims/filereadersync.js`, in a worker only),
+//! `speechSynthesis` and the `SpeechSynthesis*` interfaces (`shims/speech.js`, no voices),
 //! `WritableStream`, `TransformStream`, `TextDecoderStream`, `TextEncoderStream` and `ReadableStream.prototype.pipeTo` and `pipeThrough`
-//! (`shims/streams.js`), `CompressionStream` and `DecompressionStream` (`shims/compression.js`, with the native `codec` here).
+//! (`shims/streams.js`), `CompressionStream` and `DecompressionStream` (`shims/compression.js`, with the native `codec` here), `DataTransfer`, `DataTransferItem`, `DataTransferItemList` and `ClipboardEvent`
+//! (`shims/clipboard.js`; the copy, cut and paste keys use it, see `browser_ui/clipboard.rs`).
 //!
-//! A read of the name finds nothing, so the heap asks the host once (`Heap::browser_name`, `browser_handlers::lazy`). The host runs the
+//! A read of the name finds nothing, so the heap asks the host once (`Heap::browser_name`, `browser_handlers::lazy_key`). The host runs the
 //! source as an indirect eval; the source defines the globals itself. A realm that never reads the names pays nothing: no object, no
 //! function, no script. The source of a shim defines its own sentinel global, so it runs once.
 //!
 //! Gates: none of them has a timeline, a layout or a store on disk. `animate` ends the animation at once (one timer). `Path2D` records
-//! nothing. `indexedDB` keeps its data in the realm only and runs the requests of a transaction one after another in
-//! microtasks. Not compared with a real browser.
+//! nothing. `indexedDB` keeps its data in the session store of the origin (`browser_idb.rs`) and runs the requests of a transaction
+//! one after another in microtasks. Not compared with a real browser.
 
+use crate::eng::{Eng, Ops};
 use crate::browser::*;
-use bare_js::eval::Interp;
-use bare_js::value::Value;
+use crate::browser_scoped::*;
+use bare_js_api::{Args, HostFn, Local, Type};
 
 /// `(names that ask for it, the global that the source defines first, source)`.
-const SHIMS: [(&[&str], &str, &str); 7] = [
-    (&["animate", "Animation"], "Animation", include_str!("shims/animation.js")),
+const SHIMS: [(&[&str], &str, &str); 14] = [
+    (&["animate", "Animation", "getAnimations"], "Animation", include_str!("shims/animation.js")),
     (&["Path2D"], "Path2D", include_str!("shims/path2d.js")),
     (&["EventSource"], "EventSource", include_str!("shims/eventsource.js")),
+    (&["WebSocket", "CloseEvent"], "WebSocket", include_str!("shims/websocket.js")),
     (&["FileReader"], "FileReader", include_str!("shims/filereader.js")),
+    (&["FileReaderSync"], "FileReaderSync", include_str!("shims/filereadersync.js")),
+    (&["speechSynthesis", "SpeechSynthesis", "SpeechSynthesisUtterance", "SpeechSynthesisEvent", "SpeechSynthesisErrorEvent"], "speechSynthesis", include_str!("shims/speech.js")),
     (&["indexedDB"], "indexedDB", include_str!("shims/idb.js")),
     (&STREAM_NAMES, "WritableStream", include_str!("shims/streams.js")),
     (&["CompressionStream", "DecompressionStream"], "CompressionStream", include_str!("shims/compression.js")),
+    (&["caches", "CacheStorage", "Cache"], "caches", include_str!("shims/caches.js")),
+    (&["DataTransfer", "DataTransferItem", "DataTransferItemList", "ClipboardEvent", "DragEvent"], "DataTransfer", include_str!("shims/clipboard.js")),
+    (&["Touch", "TouchEvent"], "TouchEvent", include_str!("shims/touch.js")),
+    (&["Geolocation", "GeolocationPosition", "GeolocationCoordinates", "GeolocationPositionError"], "Geolocation", include_str!("shims/geolocation.js")),
 ];
 
 /// The globals of `shims/streams.js`. `crates/js/src/heap.rs` (`browser_name`) lists the same names.
@@ -32,21 +43,68 @@ const STREAM_NAMES: [&str; 7] = ["WritableStream", "WritableStreamDefaultWriter"
 
 /// Make the shim that `name` asks for. Gives whether `name` is one of them.
 #[cold]
-pub(crate) fn define(d: &Dom, it: &mut Interp<'_>, name: &str) -> R<bool> {
+pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, name: &str) -> R<E, bool> {
     let Some(&(_, sentinel, src)) = SHIMS.iter().find(|s| s.0.contains(&name) || (name.starts_with("IDB") && s.1 == "indexedDB")) else { return Ok(false) };
+    // `Touch` and `TouchEvent` exist with touch emulation only (`emulation.rs`).
+    if sentinel == "TouchEvent" && !crate::browser_handlers::touch_on() {
+        return Ok(false);
+    }
     let g = it.global_object();
+    // A window has no `FileReaderSync`. `browser_worker::install_scope` defines `DedicatedWorkerGlobalScope` on a worker global.
+    if sentinel == "FileReaderSync" {
+        let w = d.key(it, "DedicatedWorkerGlobalScope")?;
+        if it.h_peek_own(g, w)?.is_none() {
+            return Ok(false);
+        }
+    }
     let k = d.key(it, sentinel)?;
-    if it.heap.peek_own_property(g, k).map_err(|e| it.heap_error(e))?.is_none() {
-        // Not `js_str`: the source is part of the host, not script data, and a small `max_string_bytes` must not stop the browser.
-        let s = it.heap.intern_str(src).map_err(|e| it.heap_error(e))?;
-        let made = it.eval_global(Value::String(s))?;
+    if it.h_peek_own(g, k)?.is_none() {
+        // Not `js_str`: the source is part of the host, not script data, and it is not charged.
+        let s = it.h_intern(src)?;
+        let made = it.eval_global_o(E::str_raw(s))?;
         if sentinel == "CompressionStream" {
             // The source gives its install function. It takes the native codec.
-            let f = d.add_fn(it, codec, "codec", 3, false)?;
-            it.call(made, Value::Undefined, &[Value::Object(f)])?;
+            let f = d.add_fn_s_obj(it, codec, "codec", 3, HostFn::Method)?;
+            it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
+        } else if sentinel == "WebSocket" {
+            // The source gives its install function. It takes the native of `browser_websocket.rs`.
+            let f = d.add_fn_s_obj(it, crate::browser_websocket::ws_host, "ws", 4, HostFn::Method)?;
+            it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
+        } else if sentinel == "DataTransfer" {
+            // The source gives the helper that the copy, cut and paste keys call (`browser_ui/clipboard.rs`).
+            let p = it.persist_value(made);
+            d.st.borrow_mut().ui.clip = Some(p);
+        } else if sentinel == "TouchEvent" {
+            // The source gives the helper that the tap of `act click` calls (`browser_ui/touch.rs`).
+            let p = it.persist_value(made);
+            d.st.borrow_mut().ui.touch = Some(p);
+        } else if sentinel == "Geolocation" {
+            // The source gives its install function. It takes the native of `browser_geolocation.rs` and gives the object of `navigator.geolocation`.
+            let f = d.add_fn_s_obj(it, crate::browser_geolocation::host, "geo", 0, HostFn::Method)?;
+            let o = it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
+            let p = it.persist_value(o);
+            d.st.borrow_mut().ui.geo = Some(p);
+        } else if sentinel == "FileReaderSync" {
+            let f = d.add_fn_s_obj(it, blob_bytes, "bytes", 1, HostFn::Method)?;
+            it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
+        } else if sentinel == "caches" {
+            // The source gives its install function. It takes the store of `browser_caches.rs`.
+            let f = d.add_fn_s_obj(it, crate::browser_caches::cs_host, "cs", 2, HostFn::Method)?;
+            it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
+        } else if sentinel == "indexedDB" {
+            // The source gives its install function. It takes the store of `browser_idb.rs`.
+            let f = d.add_fn_s_obj(it, crate::browser_idb::idb_host, "idb", 1, HostFn::Method)?;
+            it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
         }
     }
     Ok(true)
+}
+
+/// `bytes(blob)` of `shims/filereadersync.js`: a new ArrayBuffer with the bytes of a Blob or a File, else undefined.
+fn blob_bytes<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let Some(b) = a.get(0).and_then(|v| obj_id::<E>(s, v)).and_then(|o| crate::browser_web::blob_bytes(d, o)) else { return Ok(s.undefined()) };
+    s.charge((b.len() / 64) as u64)?;
+    s.new_array_buffer(b.to_vec())
 }
 
 /// The most bytes that one `DecompressionStream` gives. A small bomb that grows past it is a `TypeError`, after this much work.
@@ -55,24 +113,24 @@ const MAX_OUTPUT: usize = 256 << 20;
 /// `codec(mode, format, bytes)` of `shims/compression.js`: mode 0 compresses, 1 decompresses. Formats: 0 gzip (RFC 1952), 1 deflate
 /// (zlib, RFC 1950), 2 deflate-raw (RFC 1951). Bad, cut or too big data, and bytes after the end of the stream, are a `TypeError`, as
 /// the Compression Standard says.
-fn codec(_: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> R<Value> {
-    let num = |i: usize| match a.get(i) {
-        Some(Value::Number(n)) => *n as u8,
+fn codec<'s, E: Eng>(_: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let mut num = |i: usize| match a.get(i) {
+        Some(v) if matches!(s.type_of(v), Type::Number) => s.to_number(v).map_or(0, |n| n as u8),
         _ => 0,
     };
     let (mode, format) = (num(0), num(1));
     let input = match a.get(2) {
-        Some(Value::Object(o)) => it.heap.bytes(*o).map(<[u8]>::to_vec).unwrap_or_default(),
+        Some(v) if matches!(s.type_of(v), Type::Object | Type::Function) => s.bytes(v).map(<[u8]>::to_vec).unwrap_or_default(),
         _ => Vec::new(),
     };
-    it.charge((input.len() / 64) as u64)?;
+    s.charge((input.len() / 64) as u64)?;
     let out = if mode == 0 { Ok(compress(format, &input)) } else { decompress(format, &input) };
     match out {
         Ok(out) => {
-            it.charge((out.len() / 64) as u64)?;
-            it.new_uint8_array(out)
+            s.charge((out.len() / 64) as u64)?;
+            s.new_uint8_array(out)
         }
-        Err(why) => Err(it.type_error(&format!("Failed to execute 'flush' on 'DecompressionStream': {why}"))),
+        Err(why) => Err(s.type_error(&format!("Failed to execute 'flush' on 'DecompressionStream': {why}"))),
     }
 }
 

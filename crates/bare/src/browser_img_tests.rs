@@ -1,11 +1,12 @@
 //! Tests of `browser_img.rs` (`Image`, `decode()`, the events). The page that downloads the
 //! pictures is not here: `crates/drive/tests/images.rs` runs the whole path. These tests call `img_requests` and `img_settled` as the page does.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
-use bare_js::value::Value;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 
 fn browser(body: &str) -> Browser {
     let mut b = Browser::new(tree::parse(&format!("<!doctype html><html><head></head><body>{body}</body></html>")), BrowserLimits::default(), EvalLimits { max_steps: 50_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
@@ -16,7 +17,7 @@ fn browser(body: &str) -> Browser {
 fn js(b: &mut Browser, src: &str) -> String {
     match b.run_script(src) {
         Ok(v) => b.it.display(v),
-        Err(Error::Throw(v)) if matches!(v, Value::Object(_)) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
+        Err(Error::Throw(v)) if crate::eng_new::is_object(v) => format!("throw:{}:{}", b.it.get_str(v, "name"), b.it.get_str(v, "message")),
         Err(e) => format!("other:{e:?}"),
     }
 }
@@ -91,4 +92,17 @@ fn a_page_without_images_does_not_make_the_interface() {
     let mut b = browser("<p>x</p>");
     js(&mut b, "document.querySelector('p').textContent");
     assert!(b.dom.img.made.get().is_none());
+}
+
+#[test]
+fn a_dropped_decode_promise_settles_after_collections() {
+    let mut b = browser("");
+    js(&mut b, "var out = []; (function () { var i = new Image(); i.src = 'data:image/png;base64,AA=='; i.decode().then(function () { out.push('ok'); }); globalThis.keep = i; })(); 1");
+    js(&mut b, "var junk = []; for (var i = 0; i < 100; i++) junk.push({ k: i }, 'x' + i); junk = null; 1");
+    b.collect(&[]).unwrap();
+    b.collect(&[]).unwrap();
+    let n = b.img_requests()[0];
+    b.img_settled(n, true);
+    b.advance_time(10.0, 100).unwrap();
+    assert_eq!(js(&mut b, "out.join()"), "ok");
 }

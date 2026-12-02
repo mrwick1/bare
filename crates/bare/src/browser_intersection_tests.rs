@@ -1,11 +1,13 @@
 //! Tests of `browser_intersection`: `IntersectionObserver`. The Chrome cases first (48 of them), then what Chrome cannot show here: the cost of a page
 //! with no observer, the gates, a margin that reaches outside the window (Chrome ran in an iframe), the bounds and the garbage collector.
 
+use crate::eng_new::Peek;
 use crate::browser::*;
 use crate::browser_topic_tests::topic_test;
 use bare_html::tree;
-use bare_js::eval::{Error, EvalLimits};
-use bare_js::heap::HeapLimits;
+use crate::eng_new::NewFault as Error;
+use crate::js_limits::EvalLimits;
+use crate::js_limits::HeapLimits;
 
 topic_test!(chrome_cases, "intersection", 48);
 
@@ -67,7 +69,8 @@ fn a_scroll_moves_the_target_and_reports() {
 #[test]
 fn gates_are_unsupported() {
     let mut b = page(BOX);
-    assert!(matches!(b.run_script("new IntersectionObserver(function () {}, { trackVisibility: true, delay: 100 })"), Err(Error::Unsupported(_))));
+    let r = b.run_script("new IntersectionObserver(function () {}, { trackVisibility: true, delay: 100 })");
+    assert!(crate::browser_unsupported_throws_tests::is_gate(&mut b, r));
     let mut b = page("<span id=a style='position:sticky;top:0'>x</span>");
     js(&mut b, "new IntersectionObserver(function () {}).observe(document.getElementById('a'))");
     assert!(matches!(b.advance_time(100.0, 10_000), Err(Error::Unsupported(_))));

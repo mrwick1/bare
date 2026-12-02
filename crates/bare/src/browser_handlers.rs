@@ -5,8 +5,8 @@
 //!   and `HTMLBodyElement.prototype` / `HTMLFrameSetElement.prototype` (the window handlers, which read and write the handler of
 //!   `window`). The names are Chrome 155's (102 for an element, 117 for a document, 125 for the window, 24 for a body). `onabort` is
 //!   also on `AbortSignal.prototype` (`install_onabort`). Gaps: no `MathMLElement` (`browser_namespace.rs`), the 8 names of
-//!   `Element.prototype` (`onsearch`, `onfullscreenchange`, ...), and no `WebSocket`, `Animation`, `HTMLMediaElement`
-//!   handlers (those interfaces do not exist here). `MediaQueryList.onchange` and `MessagePort.onmessage` keep their own code.
+//!   `Element.prototype` (`onsearch`, `onfullscreenchange`, ...), and no `Animation`, `HTMLMediaElement`
+//!   handlers (those interfaces do not exist here; `WebSocket` keeps its own, `shims/websocket.js`). `MediaQueryList.onchange` and `MessagePort.onmessage` keep their own code.
 //! - Lazy accessors: a page that never reads a handler pays nothing for the ~430 accessors. A lookup, `in` or write of an `on<name>`
 //!   string key that finds nothing reaches `EventTarget.prototype` (`Heap::set_lazy_chain`) and asks the host once per name (`lazy`).
 //!   The host defines that name on every owner that has it (window, document, element, svg, body). The owners themselves are marked
@@ -36,18 +36,19 @@
 //! - Dispatch (`browser_events.rs`, `call_handler`): `this` is the current target, `false` cancels a cancelable event, a throw is reported,
 //!   a Limit/Unsupported/heap fault ends the dispatch. The `error` handler of the window gets `(message, filename, lineno, colno, error)`
 //!   for an `ErrorEvent`, and `true` cancels (`false` does not).
-//! - Caps: a new slot counts against `max_listeners` and `max_listeners_per_target` before anything changes.
 //! - Not done: the special return value of `beforeunload` (no page leaves here), line and column of an `ErrorEvent` (0).
 
+use crate::eng::{Eng, Fault, Ops, Val};
+use crate::browser_sources::Roots;
 use crate::browser::*;
+use crate::browser_scoped::*;
+use bare_js_api::{Args, HostFn, Local, Type};
 use bare_html::dom::{Atom, Document, NodeData, NodeId, Ns};
-use bare_js::eval::{Error, Interp};
-use bare_js::value::{ObjId, Value};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-type V = R<Value>;
+type V<E: Eng> = R<E, E::Raw>;
 
 const WINDOW: u8 = 0;
 const DOCUMENT: u8 = 1;
@@ -73,6 +74,29 @@ const WIN_EXTRA: &str = "\
     pagereveal search appinstalled beforeinstallprompt afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online \
     pagehide pageshow popstate rejectionhandled storage unhandledrejection unload devicemotion deviceorientation deviceorientationabsolute pageswap \
     gamepadconnected gamepaddisconnected";
+/// The handlers that exist only with touch emulation (`emulation.rs`). Chrome has them on a window, a document and an element when touch is on.
+const TOUCH: &str = "touchstart touchend touchmove touchcancel";
+
+thread_local! {
+    /// Does the page of this thread have touch (`Emulation::touch`)?
+    static TOUCH_ON: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Do the pages of this thread have touch?
+pub(crate) fn touch_on() -> bool {
+    TOUCH_ON.get()
+}
+
+/// Say that the pages of this thread have touch, or not. The next lookup of a handler name sees it.
+pub(crate) fn set_touch(on: bool) {
+    TOUCH_ON.set(on);
+}
+
+/// The names of `list`, or of `TOUCH` when `list` has none and touch is on.
+fn listed_or_touch(list: &'static str, n: &str) -> bool {
+    listed(list, n) || (TOUCH_ON.get() && listed(TOUCH, n))
+}
+
 /// The window handlers that `<body>` and `<frameset>` reflect.
 const BODY_NAMES: &str = "\
     blur error focus load resize scroll afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide \
@@ -99,9 +123,9 @@ fn find_in(list: &'static str, n: &str) -> Option<&'static str> {
 /// Does the interface of kind `k` have the handler `on<n>`?
 fn has(k: u8, n: &str) -> bool {
     match k {
-        HTML | SVG => listed(ELEMENT, n),
-        DOCUMENT => listed(ELEMENT, n) || listed(DOC_EXTRA, n),
-        WINDOW => (listed(ELEMENT, n) && !matches!(n, "copy" | "cut" | "paste")) || listed(WIN_EXTRA, n),
+        HTML | SVG => listed_or_touch(ELEMENT, n),
+        DOCUMENT => listed_or_touch(ELEMENT, n) || listed(DOC_EXTRA, n),
+        WINDOW => (listed_or_touch(ELEMENT, n) && !matches!(n, "copy" | "cut" | "paste")) || listed(WIN_EXTRA, n),
         BODY => listed(BODY_NAMES, n),
         _ => false,
     }
@@ -115,7 +139,8 @@ fn names(k: u8) -> Vec<&'static str> {
         BODY => &[BODY_NAMES],
         _ => &[],
     };
-    lists.iter().flat_map(|l| l.split_whitespace()).filter(|n| has(k, n)).collect()
+    let touch: &[&'static str] = if TOUCH_ON.get() { &[TOUCH] } else { &[] };
+    lists.iter().chain(touch).flat_map(|l| l.split_whitespace()).filter(|n| has(k, n)).collect()
 }
 
 /// The event type that the handler `on<n>` listens for.
@@ -130,16 +155,16 @@ fn etype(n: &str) -> &str {
 }
 
 fn known(n: &str) -> bool {
-    listed(ELEMENT, n) || listed(DOC_EXTRA, n) || listed(WIN_EXTRA, n)
+    listed_or_touch(ELEMENT, n) || listed(DOC_EXTRA, n) || listed(WIN_EXTRA, n)
 }
 
 /// The handler state of the host (`State::hd`).
 #[derive(Default)]
-pub(crate) struct Hd {
+pub(crate) struct Hd<E: Eng> {
     /// Listener id of a handler slot that has an attribute value and no function yet -> the source text.
     pub raw: IdMap<u64, Rc<str>>,
     /// `(target, type)` -> the attribute value that the slot was last made from.
-    pub seen: HashMap<(Target, Rc<str>), Rc<str>>,
+    pub seen: HashMap<(Target<E>, Rc<str>), Rc<str>>,
     /// The attribute names `on<known name>` that the document has had, with their event types.
     pub atoms: Vec<(Atom, Rc<str>)>,
     /// How many names of the document table `atoms` has looked at.
@@ -149,7 +174,9 @@ pub(crate) struct Hd {
     /// The names `n` of `on<n>` that the host defined on every interface (the `EventTarget.prototype` ask), for a `body` prototype made later.
     pub asked: Vec<&'static str>,
     /// `window.event`: the event of the dispatch that runs (`Dom::dispatch`).
-    pub event: Option<ObjId>,
+    pub event: Option<<E as Eng>::Obj>,
+    /// The events that `Dom::dispatch` runs, outermost first. They are roots: a microtask between two listeners can collect.
+    pub running: Vec<<E as Eng>::Obj>,
     /// A window `error` event is running: an exception in it is not reported again.
     pub in_error: bool,
 }
@@ -157,27 +184,28 @@ pub(crate) struct Hd {
 /// `HTMLBodyElement` and `HTMLFrameSetElement` (prototype, constructor), `ErrorEvent` (`browser_error_event.rs`) and
 /// `PromiseRejectionEvent` (`browser_rejection.rs`), once made. All are roots.
 #[derive(Default)]
-pub(crate) struct Hh {
-    pub body: [Cell<Option<[ObjId; 2]>>; 2],
-    pub err: Cell<Option<[ObjId; 2]>>,
-    pub rej: Cell<Option<[ObjId; 2]>>,
+pub(crate) struct Hh<E: Eng> {
+    pub body: [Cell<Option<[<E as Eng>::Obj; 2]>>; 2],
+    pub err: Cell<Option<[<E as Eng>::Obj; 2]>>,
+    pub rej: Cell<Option<[<E as Eng>::Obj; 2]>>,
 }
 
-pub(crate) fn roots(d: &Dom, out: &mut Vec<Value>) {
+pub(crate) fn roots<E: Eng>(d: &Dom<E>, out: &mut Roots<'_, '_, E>) {
+    out.extend(d.st.borrow().hd.running.iter().map(|&o| E::obj_raw(o)));
     for c in d.hh.body.iter().chain([&d.hh.err, &d.hh.rej]) {
         if let Some(o) = c.get() {
-            out.extend(o.map(Value::Object));
+            out.extend(o.map(E::obj_raw));
         }
     }
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// The owner of a handler of interface `k`, or `Illegal invocation`. Window also takes `undefined` and `null`. A body or frameset
     /// element gives the window.
-    fn handler_owner(&self, it: &mut Interp<'_>, this: Value, k: u8) -> R<Target> {
-        let t = match this {
-            Value::Undefined | Value::Null if k == WINDOW => Some(Target::Window),
-            Value::Object(o) => self.st.borrow().by_obj.get(&o).copied(),
+    fn handler_owner<'s>(&self, s: &mut Sc<'s, E>, this: Local<'s>, k: u8) -> Res<'s, Target<E>> {
+        let t = match s.type_of(this) {
+            Type::Undefined | Type::Null if k == WINDOW => Some(Target::Window),
+            Type::Object | Type::Function => obj_id::<E>(s, this).and_then(|o| self.st.borrow().by_obj.get(&o).copied()),
             _ => None,
         };
         let ok = match t {
@@ -198,13 +226,13 @@ impl Dom {
         match t {
             Some(Target::Node(_)) if ok && k == BODY => Ok(Target::Window),
             Some(t) if ok => Ok(t),
-            _ => Err(it.type_error("Illegal invocation")),
+            _ => Err(s.type_error("Illegal invocation")),
         }
     }
 
     /// The kind and event type of the accessor function that is running.
     fn handler_fn(&self) -> (u8, &'static str) {
-        let (st, id) = (self.st.borrow(), self.style.cur.get());
+        let (st, id) = (self.st.borrow(), self.style.cur.get() & !CUR_NEW);
         st.hd.fns[id as usize]
     }
 }
@@ -219,55 +247,57 @@ fn body_element(doc: &Document) -> Option<NodeId> {
     doc.children(html).find(|&c| body_like(doc, c))
 }
 
-fn hget(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
+fn hget<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let (k, ty) = d.handler_fn();
-    let t = d.handler_owner(it, this, k)?;
-    handler_value(d, it, t, ty)
+    let t = d.handler_owner(s, this, k)?;
+    handler_value(d, s, t, ty)
 }
 
-fn hset(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
+fn hset<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let (k, ty) = d.handler_fn();
-    let t = d.handler_owner(it, this, k)?;
+    let t = d.handler_owner(s, this, k)?;
     sync(d, t, ty);
-    handler_set(d, t, ty, a.first().copied())?;
-    Ok(Value::Undefined)
+    let v = raw_arg::<E>(s, a, 0);
+    old::<E, _>(s, |it| handler_set(d, it, t, ty, v))?;
+    Ok(s.undefined())
 }
 
-fn sig_get(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let t = d.handler_owner(it, this, SIGNAL)?;
-    Ok(handler_get(d, t, "abort"))
+fn sig_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let t = d.handler_owner(s, this, SIGNAL)?;
+    old_v::<E>(s, |it| Ok(handler_get(d, it, t, "abort")))
 }
 
-fn sig_set(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let t = d.handler_owner(it, this, SIGNAL)?;
-    handler_set(d, t, "abort", a.first().copied())?;
-    Ok(Value::Undefined)
+fn sig_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let t = d.handler_owner(s, this, SIGNAL)?;
+    let v = raw_arg::<E>(s, a, 0);
+    old::<E, _>(s, |it| handler_set(d, it, t, "abort", v))?;
+    Ok(s.undefined())
 }
 
 /// The value of the handler `on<ty>` of `t`, or `null`, with no attribute and no compile (for the host-made targets).
-pub(crate) fn handler_get(d: &Dom, t: Target, ty: &str) -> Value {
+pub(crate) fn handler_get<E: Eng>(d: &Dom<E>, it: &mut E::Vm, t: Target<E>, ty: &str) -> E::Raw {
     let st = d.st.borrow();
-    st.listeners.get(&t).and_then(|v| v.iter().find(|l| l.handler && *l.ty == *ty)).map_or(Value::Null, |l| Value::Object(l.cb))
+    st.listeners.get(&t).and_then(|v| v.iter().find(|l| l.handler && *l.ty == *ty)).map_or(E::null(), |l| it.traced_value(&l.cb))
 }
 
 /// The value of the handler `on<ty>` of `t` (the getter): the attribute is read and compiled if it is new.
-fn handler_value(d: &Dom, it: &mut Interp<'_>, t: Target, ty: &str) -> V {
+fn handler_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, t: Target<E>, ty: &str) -> Res<'s, Local<'s>> {
     sync(d, t, ty);
     let found = {
         let st = d.st.borrow();
-        st.listeners.get(&t).and_then(|v| v.iter().find(|l| l.handler && *l.ty == *ty)).map(|l| (l.id, l.cb, !st.hd.raw.is_empty() && st.hd.raw.contains_key(&l.id)))
+        st.listeners.get(&t).and_then(|v| v.iter().find(|l| l.handler && *l.ty == *ty)).map(|l| (l.id, !st.hd.raw.is_empty() && st.hd.raw.contains_key(&l.id)))
     };
     match found {
-        None => Ok(Value::Null),
-        Some((id, _, true)) => compile_slot(d, it, t, ty, id),
-        Some((_, cb, false)) => Ok(Value::Object(cb)),
+        None => Ok(s.null()),
+        Some((id, true)) => old_v::<E>(s, |it| compile_slot(d, it, t, ty, id)),
+        Some((_, false)) => old_v::<E>(s, |it| Ok::<_, Fault<E>>(handler_get(d, it, t, ty))),
     }
 }
 
 /// Set the handler `on<ty>` of `t` (see the header for the rules).
-pub(crate) fn handler_set(d: &Dom, t: Target, ty: &str, value: Option<Value>) -> R<()> {
-    let cb: Option<ObjId> = match value {
-        Some(Value::Object(o)) => Some(o),
+pub(crate) fn handler_set<E: Eng>(d: &Dom<E>, it: &mut E::Vm, t: Target<E>, ty: &str, value: Option<E::Raw>) -> R<E, ()> {
+    let cb: Option<E::Obj> = match value.map(E::kind) {
+        Some(Val::Object(o)) => Some(o),
         _ => None,
     };
     let mut st = d.st.borrow_mut();
@@ -276,10 +306,11 @@ pub(crate) fn handler_set(d: &Dom, t: Target, ty: &str, value: Option<Value>) ->
     match (at, cb) {
         (Some(i), Some(cb)) => {
             let l = &mut st.listeners.get_mut(&t).expect("found")[i];
-            l.cb = cb;
+            it.store_value(&mut l.cb, E::obj_raw(cb));
             if !st.hd.raw.is_empty() {
                 st.hd.raw.remove(&l.id);
             }
+            d.own_listeners(st, it, t);
         }
         (Some(i), None) => {
             let v = st.listeners.get_mut(&t).expect("found");
@@ -287,22 +318,18 @@ pub(crate) fn handler_set(d: &Dom, t: Target, ty: &str, value: Option<Value>) ->
             if !st.hd.raw.is_empty() {
                 st.hd.raw.remove(&id);
             }
-            if v.is_empty() {
+            if v.removable() {
                 st.listeners.remove(&t);
             }
             st.n_listeners -= 1;
         }
         (None, Some(cb)) => {
-            if st.n_listeners >= d.lim.max_listeners {
-                return Err(d.lim("dom-listeners"));
-            }
-            if st.listeners.get(&t).map_or(0, Vec::len) >= d.lim.max_listeners_per_target {
-                return Err(d.lim("dom-listeners-per-target"));
-            }
             st.next_id += 1;
             let id = st.next_id;
+            let cb = it.trace_value(E::obj_raw(cb));
             st.listeners.entry(t).or_default().push(Listener { id, ty: Rc::from(ty), cb, capture: false, once: false, passive: false, handler: true });
             st.n_listeners += 1;
+            d.own_listeners(st, it, t);
         }
         (None, None) => {}
     }
@@ -312,7 +339,7 @@ pub(crate) fn handler_set(d: &Dom, t: Target, ty: &str, value: Option<Value>) ->
 // ------------------------------------------------------------------------------------------ content attributes
 
 /// Look at the names added to the document since the last scan.
-fn scan(doc: &Document, hd: &mut Hd) {
+fn scan<E: Eng>(doc: &Document, hd: &mut Hd<E>) {
     for i in hd.scanned..doc.name_count() {
         let atom = doc.atom_at(i);
         if let Some(n) = doc.atom_str(atom).strip_prefix("on")
@@ -326,19 +353,19 @@ fn scan(doc: &Document, hd: &mut Hd) {
 
 /// Does the document have no name that starts with `on`? One flag when it has none.
 #[inline]
-fn idle(d: &Dom) -> bool {
+fn idle<E: Eng>(d: &Dom<E>) -> bool {
     !d.doc.borrow().has_on_name()
 }
 
 /// Bring the handler `on<ty>` of `t` up to date with its content attribute (see the header). Cheap when the document has no `on*` name.
 #[inline]
-pub(crate) fn sync(d: &Dom, t: Target, ty: &str) {
+pub(crate) fn sync<E: Eng>(d: &Dom<E>, t: Target<E>, ty: &str) {
     if !matches!(t, Target::Obj(_)) && !idle(d) {
         sync_slow(d, t, ty);
     }
 }
 
-fn sync_slow(d: &Dom, t: Target, ty: &str) {
+fn sync_slow<E: Eng>(d: &Dom<E>, t: Target<E>, ty: &str) {
     let doc = d.doc.borrow();
     let mut st = d.st.borrow_mut();
     if doc.name_count() != st.hd.scanned {
@@ -351,7 +378,7 @@ fn sync_slow(d: &Dom, t: Target, ty: &str) {
 }
 
 /// `sync` for every target of the path of a dispatch. One test when the document has no `on*` attribute name.
-pub(crate) fn sync_path_of(d: &Dom, path: &[Target], ty: &str) {
+pub(crate) fn sync_path_of<E: Eng>(d: &Dom<E>, path: &[Target<E>], ty: &str) {
     if idle(d) {
         return;
     }
@@ -361,7 +388,7 @@ pub(crate) fn sync_path_of(d: &Dom, path: &[Target], ty: &str) {
 }
 
 /// `sync` of the handler `on<ty>` for `n`, its ancestors and the window: before the host looks whether anything listens on the path.
-pub(crate) fn sync_path(d: &Dom, n: NodeId, ty: &str) {
+pub(crate) fn sync_path<E: Eng>(d: &Dom<E>, n: NodeId, ty: &str) {
     {
         let doc = d.doc.borrow();
         let st = d.st.borrow();
@@ -379,13 +406,13 @@ pub(crate) fn sync_path(d: &Dom, n: NodeId, ty: &str) {
 
 /// `sync` for every handler name of the document: before a listener is added to `t`.
 #[inline]
-pub(crate) fn sync_all(d: &Dom, t: Target) {
+pub(crate) fn sync_all<E: Eng>(d: &Dom<E>, t: Target<E>) {
     if !matches!(t, Target::Obj(_)) && !idle(d) {
         sync_all_slow(d, t);
     }
 }
 
-fn sync_all_slow(d: &Dom, t: Target) {
+fn sync_all_slow<E: Eng>(d: &Dom<E>, t: Target<E>) {
     let doc = d.doc.borrow();
     let mut st = d.st.borrow_mut();
     if doc.name_count() != st.hd.scanned {
@@ -397,7 +424,7 @@ fn sync_all_slow(d: &Dom, t: Target) {
     }
 }
 
-fn sync_one(d: &Dom, doc: &Document, st: &mut State, t: Target, ty: &Rc<str>, atom: Atom) {
+fn sync_one<E: Eng>(d: &Dom<E>, doc: &Document, st: &mut State<E>, t: Target<E>, ty: &Rc<str>, atom: Atom) {
     let lower = ty.to_ascii_lowercase();
     let el = match t {
         Target::Window if listed(BODY_NAMES, &lower) => body_element(doc),
@@ -422,37 +449,34 @@ fn sync_one(d: &Dom, doc: &Document, st: &mut State, t: Target, ty: &Rc<str>, at
 }
 
 /// The handler of `t` for `ty` becomes the raw text `src` (in place when it exists, else a new slot).
-fn activate(d: &Dom, st: &mut State, t: Target, ty: &Rc<str>, src: Rc<str>) {
+fn activate<E: Eng>(d: &Dom<E>, st: &mut State<E>, t: Target<E>, ty: &Rc<str>, src: Rc<str>) {
     let g = *d.global.get().expect("installed");
     if let Some(l) = st.listeners.get_mut(&t).and_then(|v| v.iter_mut().find(|l| l.handler && *l.ty == **ty)) {
-        l.cb = g;
+        // The global is a placeholder until the compile. It is always live, so it needs no write barrier and no owner.
+        l.cb.set_raw(E::obj_raw(g));
         st.hd.raw.insert(l.id, src);
-        return;
-    }
-    // At a cap the attribute is not made a handler (the property setter reports the cap; a markup attribute has no caller to tell).
-    if st.n_listeners >= d.lim.max_listeners || st.listeners.get(&t).map_or(0, Vec::len) >= d.lim.max_listeners_per_target {
         return;
     }
     st.next_id += 1;
     let id = st.next_id;
-    st.listeners.entry(t).or_default().push(Listener { id, ty: ty.clone(), cb: g, capture: false, once: false, passive: false, handler: true });
+    st.listeners.entry(t).or_default().push(Listener { id, ty: ty.clone(), cb: bare_js_api::Traced::from_raw(E::obj_raw(g)), capture: false, once: false, passive: false, handler: true });
     st.n_listeners += 1;
     st.hd.raw.insert(id, src);
 }
 
-fn deactivate(st: &mut State, t: Target, ty: &Rc<str>) {
+fn deactivate<E: Eng>(st: &mut State<E>, t: Target<E>, ty: &Rc<str>) {
     let Some(v) = st.listeners.get_mut(&t) else { return };
     let Some(i) = v.iter().position(|l| l.handler && *l.ty == **ty) else { return };
     st.hd.raw.remove(&v.remove(i).id);
-    if v.is_empty() {
+    if v.removable() {
         st.listeners.remove(&t);
     }
     st.n_listeners -= 1;
 }
 
 /// Compile the raw handler `id` of `t`. A syntax error is reported and removes the slot (the handler is null).
-pub(crate) fn compile_slot(d: &Dom, it: &mut Interp<'_>, t: Target, ty: &str, id: u64) -> V {
-    let Some(src) = d.st.borrow_mut().hd.raw.remove(&id) else { return Ok(Value::Null) };
+pub(crate) fn compile_slot<E: Eng>(d: &Dom<E>, it: &mut E::Vm, t: Target<E>, ty: &str, id: u64) -> V<E> {
+    let Some(src) = d.st.borrow_mut().hd.raw.remove(&id) else { return Ok(E::null()) };
     let svg = matches!(t, Target::Node(n) if d.doc.borrow().element_ns(n) == Ns::Svg);
     let params = if matches!(t, Target::Window) && ty == "error" {
         "event, source, lineno, colno, error"
@@ -461,17 +485,20 @@ pub(crate) fn compile_slot(d: &Dom, it: &mut Interp<'_>, t: Target, ty: &str, id
     } else {
         "event"
     };
-    match it.compile_function(&format!("on{}", ty.to_ascii_lowercase()), params, &src) {
+    match it.compile_function_o(&format!("on{}", ty.to_ascii_lowercase()), params, &src) {
         Ok(f) => {
-            if let Some(l) = d.st.borrow_mut().listeners.get_mut(&t).and_then(|v| v.iter_mut().find(|l| l.id == id)) {
-                l.cb = f;
+            let mut st = d.st.borrow_mut();
+            let st = &mut *st;
+            if let Some(l) = st.listeners.get_mut(&t).and_then(|v| v.iter_mut().find(|l| l.id == id)) {
+                it.store_value(&mut l.cb, E::obj_raw(f));
+                d.own_listeners(st, it, t);
             }
-            Ok(Value::Object(f))
+            Ok(E::obj_raw(f))
         }
-        Err(Error::Throw(v)) => {
+        Err(Fault::Throw(v)) => {
             d.remove_listener(t, id);
             d.report(it, v, "error", t);
-            Ok(Value::Null)
+            Ok(E::null())
         }
         Err(e) => Err(e),
     }
@@ -480,11 +507,11 @@ pub(crate) fn compile_slot(d: &Dom, it: &mut Interp<'_>, t: Target, ty: &str, id
 /// The objects that the names of the handler attribute of `t` are looked up in before the globals: the element, its form owner (and the
 /// form's named controls), and the document. A window handler has none. The named controls are a plain object made now: the first
 /// listed control of the form for each `name` or `id` (deviation: a radio group is its first button, not a `RadioNodeList`).
-pub(crate) fn scope_of(d: &Dom, it: &mut Interp<'_>, t: Target) -> R<Vec<ObjId>> {
+pub(crate) fn scope_of<E: Eng>(d: &Dom<E>, it: &mut E::Vm, t: Target<E>) -> R<E, Vec<E::Obj>> {
     let Target::Node(n) = t else { return Ok(Vec::new()) };
     let mut out = Vec::with_capacity(4);
-    let mut push = |v: Value| {
-        if let Value::Object(o) = v {
+    let mut push = |v: E::Raw| {
+        if let Val::Object(o) = E::kind(v) {
             out.push(o);
         }
     };
@@ -495,7 +522,7 @@ pub(crate) fn scope_of(d: &Dom, it: &mut Interp<'_>, t: Target) -> R<Vec<ObjId>>
             push(d.wrap(it, f)?);
         }
         let names = form_names(d, it, f)?;
-        push(Value::Object(names));
+        push(E::obj_raw(names));
     }
     let root = d.doc.borrow().root();
     push(d.wrap(it, root)?);
@@ -503,14 +530,14 @@ pub(crate) fn scope_of(d: &Dom, it: &mut Interp<'_>, t: Target) -> R<Vec<ObjId>>
 }
 
 /// A null-prototype object with the listed controls of `form` by `name` and `id` (tree order, the first wins).
-fn form_names(d: &Dom, it: &mut Interp<'_>, form: NodeId) -> R<ObjId> {
-    let o = it.heap.new_object(None).map_err(|e| it.heap_error(e))?;
+fn form_names<E: Eng>(d: &Dom<E>, it: &mut E::Vm, form: NodeId) -> R<E, E::Obj> {
+    let o = it.h_new_object(None)?;
     let mut found: Vec<(NodeId, Vec<String>)> = Vec::new();
     {
         let doc = d.doc.borrow();
         let mut stack = vec![form];
         while let Some(c) = stack.pop() {
-            it.charge(1)?;
+            it.charge_o(1)?;
             let kids: Vec<NodeId> = doc.children(c).collect();
             stack.extend(kids.into_iter().rev());
             if let NodeData::Element { name, .. } = doc.data(c)
@@ -530,7 +557,7 @@ fn form_names(d: &Dom, it: &mut Interp<'_>, form: NodeId) -> R<ObjId> {
         let w = d.wrap(it, c)?;
         for k in keys {
             let key = d.key(it, &k)?;
-            if !it.heap.has_own_property(o, key).map_err(|e| it.heap_error(e))? {
+            if !it.h_has_own(o, key)? {
                 it.define_data(o, key, w, true, true, true)?;
             }
         }
@@ -541,7 +568,7 @@ fn form_names(d: &Dom, it: &mut Interp<'_>, form: NodeId) -> R<ObjId> {
 // ------------------------------------------------------------------------------------------ lazy accessors
 
 /// The kind of interface whose accessors the object `owner` holds.
-fn kind_of(d: &Dom, owner: ObjId) -> Option<u8> {
+fn kind_of<E: Eng>(d: &Dom<E>, owner: E::Obj) -> Option<u8> {
     let p = d.p();
     let g = *d.global.get()?;
     if owner == g {
@@ -559,45 +586,39 @@ fn kind_of(d: &Dom, owner: ObjId) -> Option<u8> {
     }
 }
 
-/// `Dom::fill_indexed` for `LAZY_ON` (the name `it.heap.lazy_on_key()`) and `LAZY_ALL` (every name) of `owner`.
-pub(crate) fn lazy(d: &Dom, it: &mut Interp<'_>, owner: ObjId, all: bool) -> R<()> {
-    let Some(key) = (!all).then(|| it.heap.lazy_on_key()).flatten() else {
-        return match kind_of(d, owner) {
-            Some(k) if all => {
-                crate::browser_basics::define_all(d, it, owner)?;
-                it.heap.clear_lazy_on(owner);
-                for n in names(k) {
-                    define(d, it, owner, k, n)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        };
-    };
-    lazy_key(d, it, owner, key)
+/// `Host::lazy_member` for `Lazy::All`: every lazy name of `owner`.
+pub(crate) fn lazy_all<E: Eng>(d: &Dom<E>, it: &mut E::Vm, owner: E::Obj) -> R<E, ()> {
+    let Some(k) = kind_of(d, owner) else { return Ok(()) };
+    crate::browser_basics::define_all(d, it, owner)?;
+    it.h_clear_lazy_on(owner);
+    for n in names(k) {
+        define(d, it, owner, k, n)?;
+    }
+    Ok(())
 }
 
-/// `lazy` for the name `key` that a chain through `owner` missed.
-pub(crate) fn lazy_key(d: &Dom, it: &mut Interp<'_>, owner: ObjId, key: String) -> R<()> {
-    crate::browser_basics::define(d, it, &key)?;
-    if crate::browser::define_window(d,it,&key)? || crate::browser_cssom::define(d,it,&key)? { return Ok(()); }
-    if crate::browser_svg::define(d,it,&key)? || crate::browser_shims::define(d,it,&key)? { return Ok(()); }
-    match key.as_str() {
-        "write" => {d.def_method(it,d.p().document,"write",1,crate::browser_loader::document_write)?; return Ok(());},
-        "writeln" => {d.def_method(it,d.p().document,"writeln",1,crate::browser_loader::document_writeln)?; return Ok(());},
-        "hasFocus" => {d.def_method(it,d.p().document,"hasFocus",0,crate::browser_gaps::has_focus)?; return Ok(());},
-        "open" => {d.def_method(it,d.p().document,"open",0,crate::browser_loader::document_open)?; return Ok(());},
-        "close" => {d.def_method(it,d.p().document,"close",0,crate::browser_loader::document_close)?; return Ok(());},
+/// `Host::lazy_member` for `Lazy::Name`: the name `key` that a chain through `owner` missed.
+pub(crate) fn lazy_key<E: Eng>(d: &Dom<E>, it: &mut E::Vm, owner: E::Obj, key: &str) -> R<E, ()> {
+    crate::browser_basics::define(d, it, key)?;
+    if crate::browser::define_window(d,it,key)? || crate::browser_cssom::define(d,it,key)? { return Ok(()); }
+    if crate::browser_svg::define(d,it,key)? || crate::browser_shims::define(d,it,key)? { return Ok(()); }
+    if crate::browser_sw::define(d,it,key)? { return Ok(()); }
+    match key {
+        "write" => {d.def_method_s(it,d.p().document,"write",1,crate::browser_loader::document_write)?; return Ok(());},
+        "writeln" => {d.def_method_s(it,d.p().document,"writeln",1,crate::browser_loader::document_writeln)?; return Ok(());},
+        "hasFocus" => {d.def_method_s(it,d.p().document,"hasFocus",0,crate::browser_gaps::has_focus)?; return Ok(());},
+        "open" => {d.def_method_s(it,d.p().document,"open",0,crate::browser_loader::document_open)?; return Ok(());},
+        "close" => {d.def_method_s(it,d.p().document,"close",0,crate::browser_loader::document_close)?; return Ok(());},
         _=>{}
     }
-    if matches!(key.as_str(), "getContext" | "toDataURL") {
+    if matches!(key, "getContext" | "toDataURL") {
         crate::browser_html::define_global(d, it, "HTMLCanvasElement")?;
         return Ok(());
     }
-    if key.starts_with("HTML") && crate::browser_html::define_global(d, it, &key)? {
+    if key.starts_with("HTML") && crate::browser_html::define_global(d, it, key)? {
         return Ok(());
     }
-    let Some(n) = key.strip_prefix("on").and_then(|n| find_in(ELEMENT, n).or_else(|| find_in(DOC_EXTRA, n)).or_else(|| find_in(WIN_EXTRA, n))) else { return Ok(()) };
+    let Some(n) = key.strip_prefix("on").and_then(|n| find_in(ELEMENT, n).or_else(|| find_in(DOC_EXTRA, n)).or_else(|| find_in(WIN_EXTRA, n)).or_else(|| find_in(TOUCH, n).filter(|_| TOUCH_ON.get()))) else { return Ok(()) };
     if owner != d.p().et {
         return match kind_of(d, owner) {
             Some(k) if has(k, n) => define(d, it, owner, k, n),
@@ -619,15 +640,15 @@ pub(crate) fn lazy_key(d: &Dom, it: &mut Interp<'_>, owner: ObjId, key: String) 
 }
 
 /// Define the accessor `on<n>` of kind `k` on `owner`, unless it is there.
-fn define(d: &Dom, it: &mut Interp<'_>, owner: ObjId, k: u8, n: &'static str) -> R<()> {
+fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, owner: E::Obj, k: u8, n: &'static str) -> R<E, ()> {
     let name = format!("on{n}");
     let key = d.key(it, &name)?;
-    if it.heap.has_own_property(owner, key).map_err(|e| it.heap_error(e))? {
+    if it.h_has_own(owner, key)? {
         return Ok(());
     }
-    let id = d.handlers.borrow().len() as u32;
-    let gf = d.add_fn(it, hget, &format!("get {name}"), 0, false)?;
-    let sf = d.add_fn(it, hset, &format!("set {name}"), 1, false)?;
+    let id = d.scoped.borrow().len() as u32;
+    let gf = d.add_fn_s_obj(it, hget, &format!("get {name}"), 0, HostFn::Method)?;
+    let sf = d.add_fn_s_obj(it, hset, &format!("set {name}"), 1, HostFn::Method)?;
     let ty = etype(n);
     let mut st = d.st.borrow_mut();
     st.hd.fns.resize(id as usize + 2, (0, ""));
@@ -637,18 +658,28 @@ fn define(d: &Dom, it: &mut Interp<'_>, owner: ObjId, k: u8, n: &'static str) ->
 }
 
 /// `onabort` of `AbortSignal.prototype`, made with the lazy `AbortSignal` (`browser_abort.rs`).
-pub(crate) fn install_onabort(d: &Dom, it: &mut Interp<'_>, proto: ObjId) -> R<()> {
-    d.def_get(it, proto, "onabort", sig_get, Some(sig_set))
+pub(crate) fn install_onabort<E: Eng>(d: &Dom<E>, it: &mut E::Vm, proto: E::Obj) -> R<E, ()> {
+    table!(members = [Row::get(1, "onabort", sig_get, Some(sig_set))]);
+    run::<E, _>(it, |s| {
+        let p = d.obj_local(s, proto);
+        d.install_rows(s, &[p], &members::T::<E>::V)
+    })
 }
 
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
+pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
     let p = d.p();
-    let g = *d.global.get().expect("installed");
-    for o in [g, p.document, p.html, p.svg] {
-        it.heap.set_lazy_on(o).map_err(|e| it.heap_error(e))?;
+    let g = s.global();
+    for o in [g, d.obj_local(s, p.document), d.obj_local(s, p.shadow), d.obj_local(s, p.html), d.obj_local(s, p.svg)] {
+        s.set_lazy(o, false)?;
     }
-    it.heap.set_lazy_chain(p.et).map_err(|e| it.heap_error(e))?;
-    crate::browser_lazy::install(d, it, &[("HTMLBodyElement", lazy_body as H), ("HTMLFrameSetElement", lazy_frameset)])
+    let et = d.obj_local(s, p.et);
+    s.set_lazy(et, true)?;
+    table!(lazy = [
+        Row::both(1, "HTMLBodyElement", lazy_body),
+        Row::both(1, "HTMLFrameSetElement", lazy_frameset),
+    ]);
+    let g = s.global();
+    d.install_rows(s, &[g], &lazy::T::<E>::V)
 }
 
 // ------------------------------------------------------------------------------------------ body and frameset
@@ -656,18 +687,18 @@ pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
 const BODY_TAGS: [&str; 2] = ["HTMLBodyElement", "HTMLFrameSetElement"];
 
 /// `[prototype, constructor]` of `HTMLBodyElement` (`i` = 0) or `HTMLFrameSetElement` (1), made on first use.
-pub(crate) fn body_proto(d: &Dom, it: &mut Interp<'_>, i: usize) -> R<[ObjId; 2]> {
+pub(crate) fn body_proto<E: Eng>(d: &Dom<E>, it: &mut E::Vm, i: usize) -> R<E, [E::Obj; 2]> {
     if let Some(o) = d.hh.body[i].get() {
         return Ok(o);
     }
     let name = BODY_TAGS[i];
     let proto = d.obj(it, d.p().html)?;
-    let f = d.add_fn(it, illegal_constructor, name, 0, false)?;
+    let f = d.add_fn_s_obj(it, illegal_constructor, name, 0, bare_js_api::HostFn::Method)?;
     let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
-    it.define_data(f, kp, Value::Object(proto), false, false, false)?;
-    it.define_data(proto, kc, Value::Object(f), true, false, true)?;
+    it.define_data(f, kp, E::obj_raw(proto), false, false, false)?;
+    it.define_data(proto, kc, E::obj_raw(f), true, false, true)?;
     crate::browser_lazy::tag(d, it, proto, name)?;
-    it.heap.set_lazy_on(proto).map_err(|e| it.heap_error(e))?;
+    it.h_set_lazy_on(proto)?;
     d.hh.body[i].set(Some([proto, f]));
     let asked = d.st.borrow().hd.asked.clone();
     for &n in asked.iter().filter(|n| has(BODY, n)) {
@@ -676,11 +707,11 @@ pub(crate) fn body_proto(d: &Dom, it: &mut Interp<'_>, i: usize) -> R<[ObjId; 2]
     Ok([proto, f])
 }
 
-fn ensure_body(d: &Dom, it: &mut Interp<'_>) -> R<()> {
+fn ensure_body<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     body_proto(d, it, 0).map(|_| ())
 }
 
-fn ensure_frameset(d: &Dom, it: &mut Interp<'_>) -> R<()> {
+fn ensure_frameset<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     body_proto(d, it, 1).map(|_| ())
 }
 
@@ -690,12 +721,12 @@ crate::browser_lazy::lazy_global!(lazy_frameset, "HTMLFrameSetElement", ensure_f
 
 #[cold]
 #[inline(never)]
-pub(crate) fn tags(d:&Dom,it:&mut Interp<'_>)->R<()> {
+pub(crate) fn tags<E: Eng>(d:&Dom<E>,it:&mut E::Vm)->R<E, ()> {
     let p=d.p();
     let key=it.symbol_to_string_tag();
     for (proto,name) in [(p.et,"EventTarget"),(p.node,"Node"),(p.element,"Element"),(p.html,"HTMLElement"),(p.svg,"SVGElement"),(p.document,"Document"),(p.text,"Text"),(p.comment,"Comment"),(it.global_object(),"Window")] {
-        if it.heap.peek_own_property(proto,key).map_err(|e|it.heap_error(e))?.is_none() {
-            let value=Value::String(it.heap.intern_str(name).map_err(|e|it.heap_error(e))?);
+        if it.h_peek_own(proto,key)?.is_none() {
+            let value=E::str_raw(it.h_intern(name)?);
             it.define_data(proto,key,value,false,false,true)?;
         }
     }

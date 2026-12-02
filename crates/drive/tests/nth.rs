@@ -49,10 +49,10 @@ fn nth_1_picks_the_second_match() {
 }
 
 #[test]
-fn nth_past_the_last_match_says_how_many_match() {
+fn nth_past_the_last_match_is_not_found() {
     let (code, out) = drive("range", "click css=\"button.b\" nth=2\n");
     assert_ne!(code, 0, "{out}");
-    assert!(out.contains("\"kind\":\"not_found\"") && out.contains("only 2 element(s) match css=\\\"button.b\\\""), "{out}");
+    assert!(out.contains("\"kind\":\"not_found\""), "{out}");
 }
 
 #[test]

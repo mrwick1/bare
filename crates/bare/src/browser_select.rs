@@ -38,20 +38,18 @@
 //! `labels`, `validity`, `willValidate`, `validationMessage`, `setCustomValidity()`, `checkValidity()` and `reportValidity()` of a select, and
 //! the whole `HTMLTextAreaElement`, are in `browser_controls.rs` and `browser_textarea.rs`.
 //!
-//! Bounds: the options of one select count with `dom-results`; a list counts with the wrappers.
+//! Bounds: none on the options of one select or on the lists.
 
+use crate::eng::{Eng, Ops};
 use crate::browser::*;
-use crate::browser_dom::arg;
 use crate::browser_lazy::lazy_global;
 use crate::browser_nodelist::{self as nl, Src};
+use crate::browser_scoped::*;
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
-use bare_js::eval::Error;
-use bare_js::eval::Interp;
-use bare_js::value::{ObjId, Value};
+use crate::js_num::{to_int32, to_uint32};
+use bare_js_api::{Args, HostFn, Local, Type};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
-
-type V = R<Value>;
 
 /// What the standard says about the length of the options list: more than this is ignored.
 const MAX_LENGTH: u32 = 100_000;
@@ -66,7 +64,7 @@ struct Opt {
     idx: u32,
 }
 
-struct Cache {
+struct Cache<E: Eng> {
     rev: u64,
     opts: Vec<NodeId>,
     attrs: Vec<bool>,
@@ -74,31 +72,33 @@ struct Cache {
     sel: Vec<u32>,
     multiple: bool,
     size1: bool,
-    options: Option<ObjId>,
-    chosen: Option<ObjId>,
+    options: Option<E::Obj>,
+    chosen: Option<E::Obj>,
 }
 
 #[derive(Default)]
-struct State {
+struct State<E: Eng> {
     opt: IdTab<NodeId, Opt>,
-    cache: IdMap<NodeId, Cache>,
+    cache: IdMap<NodeId, Cache<E>>,
 }
 
 #[derive(Clone, Copy)]
-struct Made {
-    select: ObjId,
-    option: ObjId,
-    optgroup: ObjId,
-    collection: ObjId,
-    options: ObjId,
-    textarea: ObjId,
-    ctors: [ObjId; 7],
+struct Made<E: Eng> {
+    select: E::Obj,
+    option: E::Obj,
+    optgroup: E::Obj,
+    collection: E::Obj,
+    options: E::Obj,
+    textarea: E::Obj,
+    ctors: [E::Obj; 7],
 }
 
 #[derive(Default)]
-pub(crate) struct SelHost {
-    st: RefCell<State>,
-    made: OnceCell<Made>,
+pub(crate) struct SelHost<E: Eng> {
+    st: RefCell<State<E>>,
+    made: OnceCell<Made<E>>,
+    /// The objects of `made`, in persistent handles: the engine roots them.
+    keep: RefCell<Vec<bare_js_api::Persistent>>,
     /// The members of `HTMLTextAreaElement.prototype` are made at the first textarea wrapper or the first read of the global.
     area: Cell<bool>,
     /// The atoms of `value`, `selected` and `disabled`, with the size of the name table (plus one) when the name was last missing.
@@ -108,7 +108,7 @@ pub(crate) struct SelHost {
 macro_rules! ch {
     ($it:expr, $n:expr) => {
         if let Some(i) = $it.as_deref_mut() {
-            i.charge($n)?;
+            i.charge_o($n)?;
         }
     };
 }
@@ -116,7 +116,7 @@ macro_rules! ch {
 /// The atom of an attribute name. The three names that option properties read at each access come from `SelHost::atoms`, so a
 /// read does not hash the name. A name that the document lacks stays missing until the name table grows, because a name is never
 /// removed. The document of a `Dom` never changes, so a cached atom stays valid.
-fn atom(d: &Dom, doc: &Document, name: &str) -> Option<Atom> {
+fn atom<E: Eng>(d: &Dom<E>, doc: &Document, name: &str) -> Option<Atom> {
     let i = match name {
         "value" => 0,
         "selected" => 1,
@@ -133,11 +133,11 @@ fn atom(d: &Dom, doc: &Document, name: &str) -> Option<Atom> {
 }
 
 /// `has` and `get` for the reads that run at each option property access.
-pub(crate) fn has_in(d: &Dom, doc: &Document, n: NodeId, name: &str) -> bool {
+pub(crate) fn has_in<E: Eng>(d: &Dom<E>, doc: &Document, n: NodeId, name: &str) -> bool {
     atom(d, doc, name).is_some_and(|a| doc.attr(n, a).is_some())
 }
 
-fn get_in<'a>(d: &Dom, doc: &'a Document, n: NodeId, name: &str) -> Option<&'a str> {
+fn get_in<'a, E: Eng>(d: &Dom<E>, doc: &'a Document, n: NodeId, name: &str) -> Option<&'a str> {
     atom(d, doc, name).and_then(|a| doc.attr(n, a))
 }
 
@@ -167,7 +167,7 @@ fn display_size(doc: &Document, select: NodeId) -> u32 {
 }
 
 /// The options of `select` in tree order. A nested `select` is not entered and a foreign element is skipped.
-fn collect(d: &Dom, doc: &Document, it: &mut Option<&mut Interp<'_>>, select: NodeId) -> R<Vec<NodeId>> {
+fn collect<E: Eng>(doc: &Document, it: &mut Option<&mut E::Vm>, select: NodeId) -> R<E, Vec<NodeId>> {
     let mut out = Vec::new();
     let mut stack: Vec<NodeId> = doc.children(select).collect();
     stack.reverse();
@@ -178,9 +178,6 @@ fn collect(d: &Dom, doc: &Document, it: &mut Option<&mut Interp<'_>>, select: No
         }
         match doc.element_name(n) {
             "option" => {
-                if out.len() >= d.lim.max_results {
-                    return Err(d.lim("dom-results"));
-                }
                 out.push(n);
             }
             "select" => {}
@@ -199,7 +196,7 @@ pub(crate) fn is_disabled(doc: &Document, o: NodeId) -> bool {
     has(doc, o, "disabled") || doc.parent(o).is_some_and(|p| doc.is_html(p, "optgroup") && has(doc, p, "disabled"))
 }
 
-fn first_enabled(d: &Dom, doc: &Document, opts: &[NodeId]) -> Option<usize> {
+fn first_enabled<E: Eng>(d: &Dom<E>, doc: &Document, opts: &[NodeId]) -> Option<usize> {
     let off = |o: NodeId| !has_in(d, doc, o, "disabled") && !doc.parent(o).is_some_and(|p| doc.is_html(p, "optgroup") && has_in(d, doc, p, "disabled"));
     opts.iter().position(|&o| off(o))
 }
@@ -234,24 +231,24 @@ pub(crate) fn value_of(doc: &Document, o: NodeId) -> String {
     get(doc, o, "value").map_or_else(|| text_of(doc, o), str::to_string)
 }
 
-fn value_is(d: &Dom, doc: &Document, o: NodeId, want: &str) -> bool {
+fn value_is<E: Eng>(d: &Dom<E>, doc: &Document, o: NodeId, want: &str) -> bool {
     match get_in(d, doc, o, "value") {
         Some(v) => v == want,
         None => text_of(doc, o) == want,
     }
 }
 
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// The state of the select `select` is read again if the document changed since the last call; the rules of the standard run when the
     /// list or a default changed. `it` pays for the walk; the painter has none.
-    pub(crate) fn sel_sync(&self, mut it: Option<&mut Interp<'_>>, select: NodeId) -> R<()> {
+    pub(crate) fn sel_sync(&self, mut it: Option<&mut E::Vm>, select: NodeId) -> R<E, ()> {
         let rev = self.doc.borrow().revision();
         if self.sel.st.borrow().cache.get(&select).is_some_and(|c| c.rev == rev) {
             return Ok(());
         }
         let (list, attrs, multiple, size1) = {
             let doc = self.doc.borrow();
-            let list = collect(self, &doc, &mut it, select)?;
+            let list = collect(&doc, &mut it, select)?;
             let attrs: Vec<bool> = list.iter().map(|&o| has_in(self, &doc, o, "selected")).collect();
             let multiple = has(&doc, select, "multiple");
             (list, attrs, multiple, !multiple && display_size(&doc, select) == 1)
@@ -311,11 +308,11 @@ impl Dom {
     }
 
     /// The nearest `select` ancestor of `n`.
-    fn owner_select(&self, it: &mut Interp<'_>, n: NodeId) -> R<Option<NodeId>> {
+    fn owner_select(&self, it: &mut E::Vm, n: NodeId) -> R<E, Option<NodeId>> {
         let doc = self.doc.borrow();
         let mut cur = doc.parent(n);
         while let Some(p) = cur {
-            it.charge(1)?;
+            it.charge_o(1)?;
             if doc.is_html(p, "select") {
                 return Ok(Some(p));
             }
@@ -325,7 +322,7 @@ impl Dom {
     }
 
     /// The state of the option `o`: its select, if it is in the list of one, and its `Opt`.
-    fn opt_state(&self, it: &mut Interp<'_>, o: NodeId) -> R<(Option<NodeId>, Opt)> {
+    fn opt_state(&self, it: &mut E::Vm, o: NodeId) -> R<E, (Option<NodeId>, Opt)> {
         let owner = self.owner_select(it, o)?;
         if let Some(s) = owner {
             self.sel_sync(Some(&mut *it), s)?;
@@ -416,7 +413,7 @@ impl Dom {
 
     /// Pick the options of `select` that match `wanted` (each by label, else by value; a disabled option never matches), as a user
     /// does. Gives whether the selection changed, or why no option was picked.
-    pub(crate) fn sel_pick(&self, it: &mut Interp<'_>, select: NodeId, wanted: &[String]) -> R<Result<bool, String>> {
+    pub(crate) fn sel_pick(&self, it: &mut E::Vm, select: NodeId, wanted: &[String]) -> R<E, Result<bool, String>> {
         self.sel_sync(Some(&mut *it), select)?;
         let (opts, multiple, before) = {
             let st = self.sel.st.borrow();
@@ -474,24 +471,30 @@ impl Dom {
         c.sel.first().map(|&i| c.opts[i as usize])
     }
 
-    pub(crate) fn html_el(&self, it: &mut Interp<'_>, this: Value, tag: &str) -> R<NodeId> {
-        let n = self.el(it, this)?;
-        if self.doc.borrow().is_html(n, tag) { Ok(n) } else { Err(it.type_error("Illegal invocation")) }
+    /// `html_el` on a local.
+    pub(crate) fn html_el_s<'s>(&self, s: &mut Sc<'s, E>, this: Local<'s>, tag: &str) -> Res<'s, NodeId> {
+        let n = self.el_s(s, this)?;
+        if self.doc.borrow().is_html(n, tag) { Ok(n) } else { Err(s.type_error("Illegal invocation")) }
+    }
+
+    /// `sel_sync` for a call of the host: `s` pays for the walk.
+    fn sel_sync_s<'s>(&self, s: &mut Sc<'s, E>, select: NodeId) -> Res<'s, ()> {
+        old::<E, _>(s, |it| self.sel_sync(Some(it), select))
     }
 
     /// The select of `this`, which is a select or one of its collections.
-    fn select_or_list(&self, it: &mut Interp<'_>, this: Value) -> R<NodeId> {
-        match nl::select_of(self, this) {
-            Some(s) => Ok(s),
-            None => self.html_el(it, this, "select"),
+    fn select_or_list_s<'s>(&self, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, NodeId> {
+        match obj_id::<E>(s, this).and_then(|o| nl::select_of(self, o)) {
+            Some(sel) => Ok(sel),
+            None => self.html_el_s(s, this, "select"),
         }
     }
 
     /// The select of `this` (a select or its collection), synced.
-    fn select_this(&self, it: &mut Interp<'_>, this: Value) -> R<NodeId> {
-        let s = self.select_or_list(it, this)?;
-        self.sel_sync(Some(&mut *it), s)?;
-        Ok(s)
+    fn select_this_s<'s>(&self, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, NodeId> {
+        let sel = self.select_or_list_s(s, this)?;
+        self.sel_sync_s(s, sel)?;
+        Ok(sel)
     }
 
     fn sel_opts(&self, select: NodeId) -> Vec<NodeId> {
@@ -512,7 +515,7 @@ impl Dom {
 
     /// The reset steps of `select`: each option takes its `selected` attribute and is clean, then the rules run again (the next `sel_sync`
     /// sees a changed list, and counts each selected option as new, so the last one wins).
-    pub(crate) fn sel_reset(&self, it: &mut Interp<'_>, select: NodeId) -> R<()> {
+    pub(crate) fn sel_reset(&self, it: &mut E::Vm, select: NodeId) -> R<E, ()> {
         self.sel_sync(Some(&mut *it), select)?;
         {
             let (mut guard, doc) = (self.sel.st.borrow_mut(), self.doc.borrow());
@@ -532,7 +535,7 @@ impl Dom {
 }
 
 /// Does the select suffer from being missing (`required` and nothing chosen, or only the placeholder label option)? `browser_controls.rs`.
-pub(crate) fn value_missing(d: &Dom, it: &mut Interp<'_>, select: NodeId) -> R<bool> {
+pub(crate) fn value_missing<E: Eng>(d: &Dom<E>, it: &mut E::Vm, select: NodeId) -> R<E, bool> {
     d.sel_sync(Some(&mut *it), select)?;
     let (st, doc) = (d.sel.st.borrow(), d.doc.borrow());
     let c = &st.cache[&select];
@@ -540,7 +543,7 @@ pub(crate) fn value_missing(d: &Dom, it: &mut Interp<'_>, select: NodeId) -> R<b
 }
 
 /// The nodes for a list of `select`: all the options, or the selected ones. Called by `browser_nodelist.rs`.
-pub(crate) fn list_ids(d: &Dom, it: &mut Interp<'_>, select: NodeId, chosen: bool) -> R<Vec<NodeId>> {
+pub(crate) fn list_ids<E: Eng>(d: &Dom<E>, it: &mut E::Vm, select: NodeId, chosen: bool) -> R<E, Vec<NodeId>> {
     d.sel_sync(Some(&mut *it), select)?;
     let st = d.sel.st.borrow();
     let c = &st.cache[&select];
@@ -548,12 +551,12 @@ pub(crate) fn list_ids(d: &Dom, it: &mut Interp<'_>, select: NodeId, chosen: boo
 }
 
 /// `HTMLCollection.prototype`, for the collections of other modules (`browser_nodelist::of`).
-pub(crate) fn collection_proto(d: &Dom, it: &mut Interp<'_>) -> R<ObjId> {
+pub(crate) fn collection_proto<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, E::Obj> {
     Ok(ensure(d, it)?.collection)
 }
 
 /// The prototype of a new wrapper of an HTML `select`, `option` or `optgroup`.
-pub(crate) fn proto_for(d: &Dom, it: &mut Interp<'_>, tag: &str) -> R<ObjId> {
+pub(crate) fn proto_for<E: Eng>(d: &Dom<E>, it: &mut E::Vm, tag: &str) -> R<E, E::Obj> {
     let m = ensure(d, it)?;
     Ok(match tag {
         "select" => m.select,
@@ -566,424 +569,432 @@ pub(crate) fn proto_for(d: &Dom, it: &mut Interp<'_>, tag: &str) -> R<ObjId> {
     })
 }
 
-fn int(it: &mut Interp<'_>, v: Value) -> R<i32> {
-    Ok(bare_js::value::to_int32(it.to_js_number(v)?))
+fn int<'s, E: Eng>(s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, i32> {
+    Ok(to_int32(s.to_number(v)?))
 }
 
-fn uint(it: &mut Interp<'_>, v: Value) -> R<u32> {
-    Ok(bare_js::value::to_uint32(it.to_js_number(v)?))
+fn uint<'s, E: Eng>(s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, u32> {
+    Ok(to_uint32(s.to_number(v)?))
 }
 
-fn missing(it: &mut Interp<'_>, on: &str, what: &str) -> Error {
-    it.type_error(&format!("Failed to execute '{what}' on '{on}': 1 argument required, but only 0 present."))
+fn missing<'s, E: Eng>(s: &mut Sc<'s, E>, on: &str, what: &str) -> bare_js_api::Error<'s> {
+    s.type_error(&format!("Failed to execute '{what}' on '{on}': 1 argument required, but only 0 present."))
 }
 
 // ------------------------------------------------------------------------------------------ reflection
 
-macro_rules! reflect {
+/// `reflect` for handlers of the new form.
+macro_rules! reflect_s {
     ($tag:literal, $attr:literal, $get:ident, $set:ident, str) => {
-        fn $get(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-            let n = d.html_el(it, this, $tag)?;
-            let s = get(&d.doc.borrow(), n, $attr).unwrap_or("").to_string();
-            d.js_str(it, &s)
+        fn $get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+            let n = d.html_el_s(s, this, $tag)?;
+            let t = get(&d.doc.borrow(), n, $attr).unwrap_or("").to_string();
+            d.js_str_s(s, &t)
         }
-        fn $set(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-            let n = d.html_el(it, this, $tag)?;
-            let s = d.string_arg(it, arg(a, 0))?;
-            crate::browser_dom::attr_set(d, it, n, $attr, &s)?;
-            Ok(Value::Undefined)
+        fn $set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+            let n = d.html_el_s(s, this, $tag)?;
+            let t = d.arg_str_s(s, a, 0)?;
+            crate::browser_dom::attr_set_s(d, s, n, $attr, &t)?;
+            Ok(s.undefined())
         }
     };
     ($tag:literal, $attr:literal, $get:ident, $set:ident, bool) => {
-        fn $get(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-            let n = d.html_el(it, this, $tag)?;
-            Ok(Value::Bool($crate::browser_select::has_in(d, &d.doc.borrow(), n, $attr)))
+        fn $get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+            let n = d.html_el_s(s, this, $tag)?;
+            Ok(s.boolean($crate::browser_select::has_in(d, &d.doc.borrow(), n, $attr)))
         }
-        fn $set(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-            let n = d.html_el(it, this, $tag)?;
-            if it.to_js_bool(arg(a, 0))? {
-                crate::browser_dom::attr_set(d, it, n, $attr, "")?;
+        fn $set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+            let n = d.html_el_s(s, this, $tag)?;
+            let v = arg_s::<E>(s, a, 0);
+            if s.to_boolean(v) {
+                crate::browser_dom::attr_set_s(d, s, n, $attr, "")?;
             } else {
                 d.doc.borrow_mut().remove_attr(n, $attr);
             }
-            Ok(Value::Undefined)
+            Ok(s.undefined())
         }
     };
 }
 
-pub(crate) use reflect;
+pub(crate) use reflect_s;
 
-reflect!("select", "multiple", select_multiple, set_select_multiple_attr, bool);
-reflect!("select", "required", select_required, set_select_required, bool);
-reflect!("select", "disabled", select_disabled, set_select_disabled, bool);
-reflect!("select", "name", select_name, set_select_name, str);
-reflect!("option", "disabled", option_disabled, set_option_disabled, bool);
-reflect!("optgroup", "disabled", group_disabled, set_group_disabled, bool);
-reflect!("optgroup", "label", group_label, set_group_label, str);
+reflect_s!("select", "multiple", select_multiple, set_select_multiple_attr, bool);
+reflect_s!("select", "required", select_required, set_select_required, bool);
+reflect_s!("select", "disabled", select_disabled, set_select_disabled, bool);
+reflect_s!("select", "name", select_name, set_select_name, str);
+reflect_s!("option", "disabled", option_disabled, set_option_disabled, bool);
+reflect_s!("optgroup", "disabled", group_disabled, set_group_disabled, bool);
+reflect_s!("optgroup", "label", group_label, set_group_label, str);
 
 /// `multiple` changes the rules: the state is read before the write, so the rules see the change.
-fn set_select_multiple(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let s = d.html_el(it, this, "select")?;
-    d.sel_sync(Some(&mut *it), s)?;
-    set_select_multiple_attr(d, it, this, a)
+fn set_select_multiple<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.html_el_s(s, this, "select")?;
+    d.sel_sync_s(s, sel)?;
+    set_select_multiple_attr(d, s, this, a)
 }
 
-fn select_size(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let n = d.html_el(it, this, "select")?;
-    Ok(Value::Number(get(&d.doc.borrow(), n, "size").and_then(parse_u).unwrap_or(0) as f64))
+fn select_size<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = d.html_el_s(s, this, "select")?;
+    let v = get(&d.doc.borrow(), n, "size").and_then(parse_u).unwrap_or(0);
+    Ok(s.number(v as f64))
 }
 
-fn set_select_size(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let n = d.html_el(it, this, "select")?;
-    let v = uint(it, arg(a, 0))?;
-    d.sel_sync(Some(&mut *it), n)?;
-    crate::browser_dom::attr_set(d, it, n, "size", &v.to_string())?;
-    Ok(Value::Undefined)
+fn set_select_size<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = d.html_el_s(s, this, "select")?;
+    let arg0 = arg_s::<E>(s, a, 0);
+    let v = uint::<E>(s, arg0)?;
+    d.sel_sync_s(s, n)?;
+    crate::browser_dom::attr_set_s(d, s, n, "size", &v.to_string())?;
+    Ok(s.undefined())
 }
 
-fn select_type(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let n = d.html_el(it, this, "select")?;
+fn select_type<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = d.html_el_s(s, this, "select")?;
     let m = has(&d.doc.borrow(), n, "multiple");
-    d.js_str(it, if m { "select-multiple" } else { "select-one" })
+    d.js_str_s(s, if m { "select-multiple" } else { "select-one" })
 }
 
-fn select_form(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let n = d.html_el(it, this, "select")?;
-    let f = d.form_owner(it, n)?;
-    d.wrap_opt(it, f)
+fn select_form<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = d.html_el_s(s, this, "select")?;
+    let f = old::<E, _>(s, |it| d.form_owner(it, n))?;
+    d.wrap_opt_s(s, f)
 }
 
 // ------------------------------------------------------------------------------------------ select
 
-fn select_selected_index(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let s = d.select_this(it, this)?;
-    Ok(Value::Number(d.sel_first(s).map_or(-1.0, |i| i as f64)))
+fn select_selected_index<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.select_this_s(s, this)?;
+    Ok(s.number(d.sel_first(sel).map_or(-1.0, |i| i as f64)))
 }
 
-fn set_select_selected_index(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let s = d.select_this(it, this)?;
-    let i = int(it, arg(a, 0))?;
-    let len = d.sel_len(s);
-    d.sel_only(s, usize::try_from(i).ok().filter(|&i| i < len));
-    Ok(Value::Undefined)
+fn set_select_selected_index<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.select_this_s(s, this)?;
+    let arg0 = arg_s::<E>(s, a, 0);
+    let i = int::<E>(s, arg0)?;
+    let len = d.sel_len(sel);
+    d.sel_only(sel, usize::try_from(i).ok().filter(|&i| i < len));
+    Ok(s.undefined())
 }
 
-fn select_value(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let s = d.html_el(it, this, "select")?;
-    d.sel_sync(Some(&mut *it), s)?;
-    let o = d.sel_first(s).and_then(|i| d.sel_at(s, i));
+fn select_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.html_el_s(s, this, "select")?;
+    d.sel_sync_s(s, sel)?;
+    let o = d.sel_first(sel).and_then(|i| d.sel_at(sel, i));
     let v = o.map(|o| value_of(&d.doc.borrow(), o)).unwrap_or_default();
-    d.js_str(it, &v)
+    d.js_str_s(s, &v)
 }
 
-fn set_select_value(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let s = d.html_el(it, this, "select")?;
-    let want = d.string_arg(it, arg(a, 0))?;
-    d.sel_sync(Some(&mut *it), s)?;
-    let opts = d.sel_opts(s);
+fn set_select_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.html_el_s(s, this, "select")?;
+    let want = d.arg_str_s(s, a, 0)?;
+    d.sel_sync_s(s, sel)?;
+    let opts = d.sel_opts(sel);
     let mut at = None;
     {
         let doc = d.doc.borrow();
         for (i, &o) in opts.iter().enumerate() {
-            it.charge(1)?;
+            s.charge(1)?;
             if value_is(d, &doc, o, &want) {
                 at = Some(i);
                 break;
             }
         }
     }
-    d.sel_only(s, at);
-    Ok(Value::Undefined)
+    d.sel_only(sel, at);
+    Ok(s.undefined())
 }
 
-fn select_length(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let s = d.select_this(it, this)?;
-    Ok(Value::Number(d.sel_len(s) as f64))
+fn select_length<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.select_this_s(s, this)?;
+    Ok(s.number(d.sel_len(sel) as f64))
 }
 
 /// Grow the list with new empty options at the end of the select, or remove options from its end.
-fn set_length(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let s = d.select_or_list(it, this)?;
-    let n = uint(it, arg(a, 0))?;
-    d.sel_sync(Some(&mut *it), s)?;
+fn set_length<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.select_or_list_s(s, this)?;
+    let arg0 = arg_s::<E>(s, a, 0);
+    let n = uint::<E>(s, arg0)?;
+    d.sel_sync_s(s, sel)?;
     if n > MAX_LENGTH {
-        return Ok(Value::Undefined);
+        return Ok(s.undefined());
     }
-    let opts = d.sel_opts(s);
+    let opts = d.sel_opts(sel);
     let n = n as usize;
     let mut doc = d.doc.borrow_mut();
     if n > opts.len() {
         let add = n - opts.len();
-        d.room(&doc, add, 0)?;
-        if doc.find_atom("option").is_none() && doc.name_count() + 1 > d.lim.max_names {
-            return Err(d.lim("dom-names"));
-        }
         for _ in 0..add {
-            it.charge(1)?;
+            s.charge(1)?;
             let o = doc.create_element("option");
-            doc.move_to(o, s, None);
+            doc.move_to(o, sel, None);
         }
     } else {
         for &o in opts[n..].iter().rev() {
-            it.charge(1)?;
+            s.charge(1)?;
             doc.detach(o);
         }
     }
-    Ok(Value::Undefined)
+    Ok(s.undefined())
 }
 
-fn select_item(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let s = d.html_el(it, this, "select")?;
+fn select_item<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.html_el_s(s, this, "select")?;
     if a.is_empty() {
-        return Err(missing(it, "HTMLSelectElement", "item"));
+        return Err(missing::<E>(s, "HTMLSelectElement", "item"));
     }
-    let i = uint(it, arg(a, 0))? as usize;
-    d.sel_sync(Some(&mut *it), s)?;
-    let o = d.sel_at(s, i);
-    d.wrap_opt(it, o)
+    let arg0 = arg_s::<E>(s, a, 0);
+    let i = uint::<E>(s, arg0)? as usize;
+    d.sel_sync_s(s, sel)?;
+    let o = d.sel_at(sel, i);
+    d.wrap_opt_s(s, o)
 }
 
 /// `namedItem`: the first element with that `id` or `name`.
-fn named(d: &Dom, it: &mut Interp<'_>, ids: &[NodeId], a: &[Value], on: &str) -> V {
+fn named<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, ids: &[NodeId], a: Args<'s>, on: &str) -> Res<'s, Local<'s>> {
     if a.is_empty() {
-        return Err(missing(it, on, "namedItem"));
+        return Err(missing::<E>(s, on, "namedItem"));
     }
-    let name = d.string_arg(it, arg(a, 0))?;
+    let name = d.arg_str_s(s, a, 0)?;
     let found = if name.is_empty() {
         None
     } else {
         let doc = d.doc.borrow();
         ids.iter().copied().find(|&o| doc.attr(o, Atom::ID) == Some(&name) || get(&doc, o, "name") == Some(&name))
     };
-    d.wrap_opt(it, found)
+    d.wrap_opt_s(s, found)
 }
 
-fn select_named_item(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let s = d.html_el(it, this, "select")?;
-    d.sel_sync(Some(&mut *it), s)?;
-    let ids = d.sel_opts(s);
-    named(d, it, &ids, a, "HTMLSelectElement")
+fn select_named_item<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.html_el_s(s, this, "select")?;
+    d.sel_sync_s(s, sel)?;
+    let ids = d.sel_opts(sel);
+    named(d, s, &ids, a, "HTMLSelectElement")
 }
 
-fn collection_named_item(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let Some(ids) = nl::members(d, it, this)? else { return Err(it.type_error("Illegal invocation")) };
-    named(d, it, &ids, a, "HTMLCollection")
+fn collection_named_item<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let Some(ids) = obj_id::<E>(s, this).map(|o| nl::members(d, s, o)).transpose()?.flatten() else { return Err(s.type_error("Illegal invocation")) };
+    named(d, s, &ids, a, "HTMLCollection")
 }
 
-fn add_to(d: &Dom, it: &mut Interp<'_>, s: NodeId, a: &[Value], on: &str) -> V {
+fn add_to<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, sel: NodeId, a: Args<'s>, on: &str) -> Res<'s, Local<'s>> {
     if a.is_empty() {
-        return Err(missing(it, on, "add"));
+        return Err(missing::<E>(s, on, "add"));
     }
-    let el = d.node_of(arg(a, 0)).filter(|&n| {
+    let a0 = arg_s::<E>(s, a, 0);
+    let el = d.node_of_s(s, a0).filter(|&n| {
         let doc = d.doc.borrow();
         doc.is_html(n, "option") || doc.is_html(n, "optgroup")
     });
     let Some(el) = el else {
-        return Err(it.type_error(&format!("Failed to execute 'add' on '{on}': The provided value is not of type '(HTMLOptGroupElement or HTMLOptionElement)'.")));
+        return Err(s.type_error(&format!("Failed to execute 'add' on '{on}': The provided value is not of type '(HTMLOptGroupElement or HTMLOptionElement)'.")));
     };
-    let before = match arg(a, 1) {
-        Value::Undefined | Value::Null => None,
-        v => match d.node_of(v) {
+    let a1 = arg_s::<E>(s, a, 1);
+    let before = if is_nullish::<E>(s, a1) {
+        None
+    } else {
+        match d.node_of_s(s, a1) {
             Some(n) if d.is_element(n) => Some(n),
-            Some(_) => return Err(it.type_error(&format!("Failed to execute 'add' on '{on}': The provided value is not of type '(HTMLElement or long)'."))),
+            Some(_) => return Err(s.type_error(&format!("Failed to execute 'add' on '{on}': The provided value is not of type '(HTMLElement or long)'."))),
             None => {
-                let i = int(it, v)?;
-                d.sel_sync(Some(&mut *it), s)?;
-                usize::try_from(i).ok().and_then(|i| d.sel_at(s, i))
+                let i = int::<E>(s, a1)?;
+                d.sel_sync_s(s, sel)?;
+                usize::try_from(i).ok().and_then(|i| d.sel_at(sel, i))
             }
-        },
+        }
     };
     if before == Some(el) {
-        return Ok(Value::Undefined);
+        return Ok(s.undefined());
     }
-    d.insert_checked(it, s, el, before, crate::browser_dom::NO_OP)?;
-    Ok(Value::Undefined)
+    d.insert_checked_s(s, sel, el, before, crate::browser_dom::NO_OP)?;
+    Ok(s.undefined())
 }
 
-fn select_add(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let s = d.html_el(it, this, "select")?;
-    add_to(d, it, s, a, "HTMLSelectElement")
+fn select_add<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.html_el_s(s, this, "select")?;
+    add_to(d, s, sel, a, "HTMLSelectElement")
 }
 
-fn collection_add(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let s = d.select_or_list(it, this)?;
-    add_to(d, it, s, a, "HTMLOptionsCollection")
+fn collection_add<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.select_or_list_s(s, this)?;
+    add_to(d, s, sel, a, "HTMLOptionsCollection")
 }
 
-fn remove_at(d: &Dom, it: &mut Interp<'_>, s: NodeId, v: Value) -> V {
-    let i = int(it, v)?;
-    d.sel_sync(Some(&mut *it), s)?;
-    if let Some(o) = usize::try_from(i).ok().and_then(|i| d.sel_at(s, i)) {
+fn remove_at<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, sel: NodeId, v: Local<'s>) -> Res<'s, Local<'s>> {
+    let i = int::<E>(s, v)?;
+    d.sel_sync_s(s, sel)?;
+    if let Some(o) = usize::try_from(i).ok().and_then(|i| d.sel_at(sel, i)) {
         d.doc.borrow_mut().detach(o);
     }
-    Ok(Value::Undefined)
+    Ok(s.undefined())
 }
 
 /// `remove()` removes the select itself (`ChildNode.remove`); `remove(index)` removes an option.
-fn select_remove(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let s = d.html_el(it, this, "select")?;
-    if a.is_empty() {
-        d.doc.borrow_mut().detach(s);
-        return Ok(Value::Undefined);
-    }
-    remove_at(d, it, s, a[0])
+fn select_remove<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.html_el_s(s, this, "select")?;
+    let Some(v) = a.get(0) else {
+        d.doc.borrow_mut().detach(sel);
+        return Ok(s.undefined());
+    };
+    remove_at(d, s, sel, v)
 }
 
-fn collection_remove(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let s = d.select_or_list(it, this)?;
-    if a.is_empty() {
-        return Err(missing(it, "HTMLOptionsCollection", "remove"));
-    }
-    remove_at(d, it, s, a[0])
+fn collection_remove<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let sel = d.select_or_list_s(s, this)?;
+    let Some(v) = a.get(0) else { return Err(missing::<E>(s, "HTMLOptionsCollection", "remove")) };
+    remove_at(d, s, sel, v)
 }
 
 /// The cached collection of `select`: `chosen` for `selectedOptions`, else `options`.
-fn collection(d: &Dom, it: &mut Interp<'_>, this: Value, chosen: bool) -> V {
-    let s = d.html_el(it, this, "select")?;
-    d.sel_sync(Some(&mut *it), s)?;
+fn collection<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, chosen: bool) -> Res<'s, Local<'s>> {
+    let sel = d.html_el_s(s, this, "select")?;
+    d.sel_sync_s(s, sel)?;
     let cached = {
         let st = d.sel.st.borrow();
-        let c = &st.cache[&s];
+        let c = &st.cache[&sel];
         if chosen { c.chosen } else { c.options }
     };
     if let Some(o) = cached {
-        return Ok(Value::Object(o));
+        return Ok(d.obj_local(s, o));
     }
-    let m = ensure(d, it)?;
-    let v = nl::make_list(d, it, if chosen { m.collection } else { m.options }, if chosen { Src::Selected(s) } else { Src::Options(s) })?;
-    let Value::Object(o) = v else { unreachable!() };
-    if let Some(c) = d.sel.st.borrow_mut().cache.get_mut(&s) {
+    let m = old::<E, _>(s, |it| ensure(d, it))?;
+    let v = old_v::<E>(s, |it| nl::make_list(d, it, if chosen { m.collection } else { m.options }, if chosen { Src::Selected(sel) } else { Src::Options(sel) }))?;
+    let Some(o) = obj_id::<E>(s, v) else { unreachable!() };
+    if let Some(c) = d.sel.st.borrow_mut().cache.get_mut(&sel) {
         *(if chosen { &mut c.chosen } else { &mut c.options }) = Some(o);
     }
     Ok(v)
 }
 
-fn select_options(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    collection(d, it, this, false)
+fn select_options<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    collection(d, s, this, false)
 }
 
-fn select_selected_options(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    collection(d, it, this, true)
+fn select_selected_options<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    collection(d, s, this, true)
 }
 
 // ------------------------------------------------------------------------------------------ option
 
-fn option_this(d: &Dom, it: &mut Interp<'_>, this: Value) -> R<NodeId> {
-    d.html_el(it, this, "option")
+fn option_this<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, NodeId> {
+    d.html_el_s(s, this, "option")
 }
 
-fn option_value(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = option_this(d, it, this)?;
+fn option_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = option_this(d, s, this)?;
     let doc = d.doc.borrow();
     match get_in(d, &doc, o, "value") {
-        Some(v) => d.js_str(it, v),
-        None => d.js_str(it, &text_of(&doc, o)),
+        Some(v) => d.js_str_s(s, v),
+        None => d.js_str_s(s, &text_of(&doc, o)),
     }
 }
 
-fn set_option_value(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let o = option_this(d, it, this)?;
-    let s = d.string_arg(it, arg(a, 0))?;
-    crate::browser_dom::attr_set(d, it, o, "value", &s)?;
-    Ok(Value::Undefined)
+fn set_option_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = option_this(d, s, this)?;
+    let t = d.arg_str_s(s, a, 0)?;
+    crate::browser_dom::attr_set_s(d, s, o, "value", &t)?;
+    Ok(s.undefined())
 }
 
-fn option_text(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = option_this(d, it, this)?;
-    let s = text_of(&d.doc.borrow(), o);
-    d.js_str(it, &s)
+fn option_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = option_this(d, s, this)?;
+    let t = text_of(&d.doc.borrow(), o);
+    d.js_str_s(s, &t)
 }
 
-fn set_option_text(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    option_this(d, it, this)?;
-    let s = d.string_arg(it, arg(a, 0))?;
-    let v = d.js_str(it, &s)?;
-    crate::browser_dom::set_text_content(d, it, this, &[v])
+fn set_option_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    option_this(d, s, this)?;
+    let t = d.arg_str_s(s, a, 0)?;
+    let v = d.js_str_s(s, &t)?;
+    crate::browser_dom::set_text_content_s(d, s, this, Args::from_slots(v.slot(), 1))
 }
 
-fn option_label(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = option_this(d, it, this)?;
-    let s = {
+fn option_label<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = option_this(d, s, this)?;
+    let t = {
         let doc = d.doc.borrow();
         get(&doc, o, "label").map_or_else(|| text_of(&doc, o), str::to_string)
     };
-    d.js_str(it, &s)
+    d.js_str_s(s, &t)
 }
 
-fn set_option_label(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let o = option_this(d, it, this)?;
-    let s = d.string_arg(it, arg(a, 0))?;
-    crate::browser_dom::attr_set(d, it, o, "label", &s)?;
-    Ok(Value::Undefined)
+fn set_option_label<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = option_this(d, s, this)?;
+    let t = d.arg_str_s(s, a, 0)?;
+    crate::browser_dom::attr_set_s(d, s, o, "label", &t)?;
+    Ok(s.undefined())
 }
 
-fn option_selected(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = option_this(d, it, this)?;
-    Ok(Value::Bool(d.opt_state(it, o)?.1.selected))
+fn option_selected<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = option_this(d, s, this)?;
+    let on = old::<E, _>(s, |it| d.opt_state(it, o))?.1.selected;
+    Ok(s.boolean(on))
 }
 
-fn set_option_selected(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let o = option_this(d, it, this)?;
-    let on = it.to_js_bool(arg(a, 0))?;
-    match d.opt_state(it, o)? {
-        (Some(s), e) => d.sel_set(s, e.idx as usize, on),
+fn set_option_selected<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = option_this(d, s, this)?;
+    let arg0 = arg_s::<E>(s, a, 0);
+    let on = s.to_boolean(arg0);
+    match old::<E, _>(s, |it| d.opt_state(it, o))? {
+        (Some(sel), e) => d.sel_set(sel, e.idx as usize, on),
         (None, _) => {
             let mut st = d.sel.st.borrow_mut();
             let e = st.opt.get_mut(&o).expect("made by opt_state");
             (e.selected, e.dirty) = (on, true);
         }
     }
-    Ok(Value::Undefined)
+    Ok(s.undefined())
 }
 
-fn option_default_selected(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = option_this(d, it, this)?;
-    Ok(Value::Bool(has_in(d, &d.doc.borrow(), o, "selected")))
+fn option_default_selected<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = option_this(d, s, this)?;
+    Ok(s.boolean(has_in(d, &d.doc.borrow(), o, "selected")))
 }
 
-fn set_option_default_selected(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    let o = option_this(d, it, this)?;
-    if it.to_js_bool(arg(a, 0))? {
-        crate::browser_dom::attr_set(d, it, o, "selected", "")?;
+fn set_option_default_selected<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = option_this(d, s, this)?;
+    let arg0 = arg_s::<E>(s, a, 0);
+    if s.to_boolean(arg0) {
+        crate::browser_dom::attr_set_s(d, s, o, "selected", "")?;
     } else {
         d.doc.borrow_mut().remove_attr(o, "selected");
     }
-    Ok(Value::Undefined)
+    Ok(s.undefined())
 }
 
-fn option_index(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = option_this(d, it, this)?;
-    let (s, e) = d.opt_state(it, o)?;
-    Ok(Value::Number(if s.is_some() { e.idx as f64 } else { 0.0 }))
+fn option_index<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = option_this(d, s, this)?;
+    let (sel, e) = old::<E, _>(s, |it| d.opt_state(it, o))?;
+    Ok(s.number(if sel.is_some() { e.idx as f64 } else { 0.0 }))
 }
 
-fn option_form(d: &Dom, it: &mut Interp<'_>, this: Value, _: &[Value]) -> V {
-    let o = option_this(d, it, this)?;
-    let f = match d.owner_select(it, o)? {
-        Some(s) => d.form_owner(it, s)?,
-        None => None,
-    };
-    d.wrap_opt(it, f)
+fn option_form<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let o = option_this(d, s, this)?;
+    let f = old::<E, _>(s, |it| match d.owner_select(it, o)? {
+        Some(sel) => d.form_owner(it, sel),
+        None => Ok(None),
+    })?;
+    d.wrap_opt_s(s, f)
 }
 
 /// `new Option(text = "", value, defaultSelected = false, selected = false)`.
-fn option_ctor(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
-    let text = match arg(a, 0) {
-        Value::Undefined => String::new(),
-        v => d.string_arg(it, v)?,
+fn option_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let a0 = arg_s::<E>(s, a, 0);
+    let text = match s.type_of(a0) {
+        Type::Undefined => String::new(),
+        _ => d.string_arg_s(s, a0)?,
     };
-    let value = match arg(a, 1) {
-        Value::Undefined => None,
-        v => Some(d.string_arg(it, v)?),
+    let a1 = arg_s::<E>(s, a, 1);
+    let value = match s.type_of(a1) {
+        Type::Undefined => None,
+        _ => Some(d.string_arg_s(s, a1)?),
     };
-    let default_selected = it.to_js_bool(arg(a, 2))?;
-    let selected = it.to_js_bool(arg(a, 3))?;
+    let a2 = arg_s::<E>(s, a, 2);
+    let default_selected = s.to_boolean(a2);
+    let a3 = arg_s::<E>(s, a, 3);
+    let selected = s.to_boolean(a3);
     let o = {
         let mut doc = d.doc.borrow_mut();
-        d.room(&doc, 1 + !text.is_empty() as usize, text.len())?;
-        if doc.find_atom("option").is_none() && doc.name_count() + 1 > d.lim.max_names {
-            return Err(d.lim("dom-names"));
-        }
+        d.room_s(s, &doc, text.len())?;
         let o = doc.create_element("option");
         if !text.is_empty() {
             let t = doc.create_text(&text);
@@ -992,35 +1003,21 @@ fn option_ctor(d: &Dom, it: &mut Interp<'_>, _: Value, a: &[Value]) -> V {
         o
     };
     if let Some(v) = value {
-        crate::browser_dom::attr_set(d, it, o, "value", &v)?;
+        crate::browser_dom::attr_set_s(d, s, o, "value", &v)?;
     }
     if default_selected {
-        crate::browser_dom::attr_set(d, it, o, "selected", "")?;
+        crate::browser_dom::attr_set_s(d, s, o, "selected", "")?;
     }
     // The constructor sets selectedness from the argument, also when the attribute is set (Chrome: `new Option('a', 'b', true).selected` is false).
     if default_selected || selected {
         d.sel.st.borrow_mut().opt.insert(o, Opt { selected, dirty: selected, attr: default_selected, idx: 0 });
     }
-    d.wrap(it, o)
-}
-
-// ------------------------------------------------------------------------------------------ the collections
-
-fn collection_length_set(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    set_length(d, it, this, a)
-}
-
-fn collection_selected_index(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    select_selected_index(d, it, this, a)
-}
-
-fn set_collection_selected_index(d: &Dom, it: &mut Interp<'_>, this: Value, a: &[Value]) -> V {
-    set_select_selected_index(d, it, this, a)
+    d.wrap_s(s, o)
 }
 
 // ------------------------------------------------------------------------------------------ install
 
-fn ensure(d: &Dom, it: &mut Interp<'_>) -> R<Made> {
+fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, Made<E>> {
     if let Some(&m) = d.sel.made.get() {
         return Ok(m);
     }
@@ -1033,31 +1030,31 @@ fn ensure(d: &Dom, it: &mut Interp<'_>) -> R<Made> {
     let mut ctors = [collection; 7];
     for (i, (name, proto)) in [("HTMLSelectElement", select), ("HTMLOptionElement", option), ("HTMLOptGroupElement", optgroup), ("HTMLOptionsCollection", options), ("HTMLCollection", collection), ("HTMLTextAreaElement", textarea)].into_iter().enumerate() {
         let f = crate::browser_custom::interface_ctor(d, it, name, true)?;
-        it.define_data(f, kp, Value::Object(proto), false, false, false)?;
-        it.define_data(proto, kc, Value::Object(f), true, false, true)?;
+        it.define_data(f, kp, E::obj_raw(proto), false, false, false)?;
+        it.define_data(proto, kc, E::obj_raw(f), true, false, true)?;
         crate::browser_lazy::tag(d, it, proto, name)?;
         ctors[i] = f;
     }
     // `Option` has the prototype of `HTMLOptionElement`.
-    let f = d.add_fn(it, option_ctor, "Option", 0, true)?;
-    it.define_data(f, kp, Value::Object(option), false, false, false)?;
+    let f = d.add_fn_s_obj(it, option_ctor, "Option", 0, HostFn::Ctor)?;
+    it.define_data(f, kp, E::obj_raw(option), false, false, false)?;
     ctors[6] = f;
 
-    d.def_get(it, collection, "length", nl::length, None)?;
-    d.def_method(it, collection, "item", 1, nl::item_method)?;
-    d.def_method(it, collection, "namedItem", 1, collection_named_item)?;
+    d.def_get_s(it, collection, "length", nl::length, None)?;
+    d.def_method_s(it, collection, "item", 1, nl::item_method)?;
+    d.def_method_s(it, collection, "namedItem", 1, collection_named_item)?;
     let sym = d.plat.sym_iter.get().copied().expect("platform installed first");
     let kv = d.key(it, "values")?;
-    let values = it.get_value(Value::Object(it.array_prototype()), kv)?;
+    let values = it.get_value(E::obj_raw(it.array_prototype()), kv)?;
     it.define_data(collection, sym, values, true, false, true)?;
 
-    d.def_get(it, options, "length", nl::length, Some(collection_length_set))?;
-    d.def_method(it, options, "add", 1, collection_add)?;
-    d.def_method(it, options, "remove", 1, collection_remove)?;
-    d.def_get(it, options, "selectedIndex", collection_selected_index, Some(set_collection_selected_index))?;
+    d.def_get_s(it, options, "length", nl::length, Some(set_length))?;
+    d.def_method_s(it, options, "add", 1, collection_add)?;
+    d.def_method_s(it, options, "remove", 1, collection_remove)?;
+    d.def_get_s(it, options, "selectedIndex", select_selected_index, Some(set_select_selected_index))?;
 
     for (name, g, s) in [
-        ("selectedIndex", select_selected_index as H, Some(set_select_selected_index as H)),
+        ("selectedIndex", select_selected_index as HS<E>, Some(set_select_selected_index as HS<E>)),
         ("value", select_value, Some(set_select_value)),
         ("multiple", select_multiple, Some(set_select_multiple)),
         ("size", select_size, Some(set_select_size)),
@@ -1070,15 +1067,15 @@ fn ensure(d: &Dom, it: &mut Interp<'_>) -> R<Made> {
         ("type", select_type, None),
         ("form", select_form, None),
     ] {
-        d.def_get(it, select, name, g, s)?;
+        d.def_get_s(it, select, name, g, s)?;
     }
-    d.def_method(it, select, "item", 1, select_item)?;
-    d.def_method(it, select, "namedItem", 1, select_named_item)?;
-    d.def_method(it, select, "add", 1, select_add)?;
-    d.def_method(it, select, "remove", 0, select_remove)?;
+    d.def_method_s(it, select, "item", 1, select_item)?;
+    d.def_method_s(it, select, "namedItem", 1, select_named_item)?;
+    d.def_method_s(it, select, "add", 1, select_add)?;
+    d.def_method_s(it, select, "remove", 0, select_remove)?;
 
     for (name, g, s) in [
-        ("value", option_value as H, Some(set_option_value as H)),
+        ("value", option_value as HS<E>, Some(set_option_value as HS<E>)),
         ("text", option_text, Some(set_option_text)),
         ("label", option_label, Some(set_option_label)),
         ("selected", option_selected, Some(set_option_selected)),
@@ -1087,27 +1084,29 @@ fn ensure(d: &Dom, it: &mut Interp<'_>) -> R<Made> {
         ("index", option_index, None),
         ("form", option_form, None),
     ] {
-        d.def_get(it, option, name, g, s)?;
+        d.def_get_s(it, option, name, g, s)?;
     }
     crate::browser_controls::decorate(d, it, select, true)?;
-    d.def_get(it, optgroup, "disabled", group_disabled, Some(set_group_disabled))?;
-    d.def_get(it, optgroup, "label", group_label, Some(set_group_label))?;
+    d.def_get_s(it, optgroup, "disabled", group_disabled, Some(set_group_disabled))?;
+    d.def_get_s(it, optgroup, "label", group_label, Some(set_group_label))?;
 
     let m = Made { select, option, optgroup, collection, options, textarea, ctors };
+    crate::browser_controls::hold::<E>(it, &d.sel.keep, &[select, option, optgroup, collection, options, textarea]);
+    crate::browser_controls::hold::<E>(it, &d.sel.keep, &ctors);
     let _ = d.sel.made.set(m);
     Ok(m)
 }
 
-fn pick(d: &Dom, i: usize) -> ObjId {
+fn pick<E: Eng>(d: &Dom<E>, i: usize) -> E::Obj {
     d.sel.made.get().expect("made").ctors[i]
 }
 
-fn ens(d: &Dom, it: &mut Interp<'_>) -> R<()> {
+fn ens<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     ensure(d, it).map(|_| ())
 }
 
 /// Make the members of the textarea prototype (once). They are 40 functions, so a page with a select but no textarea does not pay.
-fn fill_area(d: &Dom, it: &mut Interp<'_>, m: &Made) -> R<()> {
+fn fill_area<E: Eng>(d: &Dom<E>, it: &mut E::Vm, m: &Made<E>) -> R<E, ()> {
     if !d.sel.area.get() {
         crate::browser_textarea::install(d, it, m.textarea)?;
         d.sel.area.set(true);
@@ -1115,7 +1114,7 @@ fn fill_area(d: &Dom, it: &mut Interp<'_>, m: &Made) -> R<()> {
     Ok(())
 }
 
-fn ens_area(d: &Dom, it: &mut Interp<'_>) -> R<()> {
+fn ens_area<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     let m = ensure(d, it)?;
     fill_area(d, it, &m)
 }
@@ -1128,30 +1127,29 @@ lazy_global!(lazy_collection, "HTMLCollection", ens, |d| pick(d, 4));
 lazy_global!(lazy_textarea, "HTMLTextAreaElement", ens_area, |d| pick(d, 5));
 lazy_global!(lazy_option, "Option", ens, |d| pick(d, 6));
 
-pub(crate) fn install(d: &Dom, it: &mut Interp<'_>) -> R<()> {
-    crate::browser_lazy::install(
-        d,
-        it,
-        &[("HTMLSelectElement", lazy_select as H), ("HTMLOptionElement", lazy_option_el), ("HTMLOptGroupElement", lazy_optgroup), ("HTMLOptionsCollection", lazy_options), ("HTMLCollection", lazy_collection), ("HTMLTextAreaElement", lazy_textarea), ("Option", lazy_option)],
-    )
+pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
+    table!(lazy = [
+        Row::both(1, "HTMLSelectElement", lazy_select),
+        Row::both(1, "HTMLOptionElement", lazy_option_el),
+        Row::both(1, "HTMLOptGroupElement", lazy_optgroup),
+        Row::both(1, "HTMLOptionsCollection", lazy_options),
+        Row::both(1, "HTMLCollection", lazy_collection),
+        Row::both(1, "HTMLTextAreaElement", lazy_textarea),
+        Row::both(1, "Option", lazy_option),
+    ]);
+    let g = s.global();
+    d.install_rows(s, &[g], &lazy::T::<E>::V)
 }
 
-pub(crate) fn roots(d: &Dom, out: &mut Vec<Value>) {
-    if let Some(m) = d.sel.made.get() {
-        out.extend([m.select, m.option, m.optgroup, m.collection, m.options, m.textarea].into_iter().chain(m.ctors).map(Value::Object));
+/// Forget the `options` or `selectedOptions` collection `o` of the select `s`, which the collector freed.
+pub(crate) fn forget_collection<E: Eng>(d: &Dom<E>, s: NodeId, o: E::Obj) {
+    if let Some(c) = d.sel.st.borrow_mut().cache.get_mut(&s) {
+        c.options = c.options.filter(|&x| x != o);
+        c.chosen = c.chosen.filter(|&x| x != o);
     }
 }
 
-/// Forget the cached collections that the collector freed.
-pub(crate) fn prune(d: &Dom, live: &dyn Fn(ObjId) -> bool) {
-    let mut st = d.sel.st.borrow_mut();
-    for c in st.cache.values_mut() {
-        c.options = c.options.filter(|&o| live(o));
-        c.chosen = c.chosen.filter(|&o| live(o));
-    }
-}
-
-impl Browser {
+impl<E: Eng> Browser<E> {
     /// The labels of the selected options of a `<select>`.
     pub fn selected_labels(&self, select: NodeId) -> Option<Vec<String>> {
         self.dom.sel_labels(select)
@@ -1164,17 +1162,22 @@ impl Browser {
 }
 
 #[cfg(test)]
-impl Dom {
+impl<E: Eng> Dom<E> {
     /// Has any select, option or list interface been made? (Tests: a page without selects pays nothing.)
     pub(crate) fn sel_made(&self) -> bool {
         self.sel.made.get().is_some()
+    }
+
+    /// How many collections (`options`, `selectedOptions`) the selects keep for `===`. (Tests.)
+    pub(crate) fn sel_cached(&self) -> usize {
+        self.sel.st.borrow().cache.values().map(|c| usize::from(c.options.is_some()) + usize::from(c.chosen.is_some())).sum()
     }
 }
 
 // ------------------------------------------------------------------------------------------ arena reclaim (`browser_reclaim.rs`)
 
 /// Drop the state of the nodes that the reclaim freed. The option lists are caches: the next read builds them again.
-pub(crate) fn forget(d: &Dom, gone: &dyn Fn(NodeId) -> bool) {
+pub(crate) fn forget<E: Eng>(d: &Dom<E>, gone: &dyn Fn(NodeId) -> bool) {
     let mut st = d.sel.st.borrow_mut();
     st.opt.retain(|&n, _| !gone(n));
     st.cache.clear();
