@@ -1,6 +1,6 @@
 # Rotate and scale in paint
 
-Date: 2026-12-02. Status: owner approved 2026-12-02, recommendations taken. Built in three PRs: `transform-origin`, quarter turns and flips (design C), then any angle and scale (bilinear). Ticket: OFS-52 (beta, Plane project OFS), part 3.
+Date: 2026-12-02. Status: owner approved 2026-12-02, recommendations taken. Built in three PRs: `transform-origin`, quarter turns and flips (design C), then any angle and scale (bilinear). Ticket: OFS-52 (beta, Plane project OFS), part 3. All three are built (see "As built" at the end).
 
 ## Problem
 
@@ -93,3 +93,10 @@ Reasons: it costs nothing on a page without a rotation (one flag, set in the sty
 ## Not measured
 
 All costs above are estimates from the code, not measurements. Nothing was built or run for this document. The scrollable overflow of a transformed child, the containing block of fixed boxes and the click point of the agent tools are marked "to verify" and need a check before the build.
+
+## As built
+
+- `transform-origin` (one picture property, `Grid::Origin`). Quarter turns and flips: exact pixels, no resampling. Any other matrix that can be undone (rotate by an angle, scale, skew): a bilinear sample.
+- The canvas has no alpha. A turn by a quarter pulls the backdrop through the matrix into the bitmap, draws the box over it and puts each pixel back. Any other matrix draws the box twice, over white and over black, and takes the alpha from the difference. This costs two paints of the box.
+- A matrix that cannot be undone (`scale(0)`) is a plain move, as before. Not built: a fixed box inside a transformed box, scroll overflow of a transformed child, the used-pixel value of `getComputedStyle(el).transformOrigin`.
+- Progress notes with the measured costs: `progress/2026-12-02-transform-origin.md`, `progress/2026-12-02-paint-transform-turns.md`, `progress/2026-12-02-paint-transform-general.md`.

@@ -337,7 +337,7 @@ pub fn each_in_band(styles: &Styles, layout: &Layout, ext: &[[f32; 4]], band: IR
 const MAX_TURN: i64 = 4 << 20;
 
 /// The whole pixels that hold the box `[x0, y0, x1, y1]`.
-fn out_box(b: [f32; 4]) -> IRect {
+pub(crate) fn out_box(b: [f32; 4]) -> IRect {
     IRect { x0: b[0].floor() as i32, y0: b[1].floor() as i32, x1: b[2].ceil() as i32, y1: b[3].ceil() as i32 }
 }
 
