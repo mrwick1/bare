@@ -56,20 +56,26 @@ In the default interactive outline only, 8 or more consecutive sibling link rows
 
 ## Part 4: navigation card
 
-When `act` or `open` lands on a new document (`reset: document_changed`), the default output is a card, not the outline:
+When `act` lands on a new document (`reset: document_changed`), or `open` takes its first snapshot (`snapshot: true`), the default output is a card, not the outline. `on_nav: "outline"` gives the old behavior. `on_nav` is a new argument of `act` and `open`; it defaults to `card`. The `snapshot` tool never gives a card: it is the call for the outline.
 
 ```
 url: https://news.example/
 title: News front page
+doc: d2 rev 1
 ready
-landmarks: banner 1, navigation 2, main 1, contentinfo 1
-headings: "Top stories", "World", "Sport" (+9 more)
-forms: search [e5] textbox "Search" [e6] button "Go"
-dialogs: none
+landmarks: banner, navigation, main, complementary, contentinfo
+headings: "Top stories", "More from World", "Sport", "Business" (+4 more)
+counts: links 99, buttons 4
+[e15] form "Site search": [e16] searchbox "Search the site", [e17] button "Search"
+[e153] dialog "Cookie consent": [e154] button "Accept all", [e155] button "Reject"
 snapshot for the full outline
 ```
 
-The card reads rows that `format()` already built, so every ref in it is minted and valid in a following `act`. Counts come from the roles of the rows. `on_nav: "outline"` gives the old behavior. `on_nav` is a new argument of `act` and `open`; it defaults to `card`.
+The card reads the rows that `format()` built, so every ref in it is minted and valid in a following `act`. A landmark that occurs more than once shows as `navigation x2`. Headings with no name are left out, 4 are named, 40 characters each. Forms and dialogs show up to 4 fields each, up to 2 of each kind in all.
+
+The card counts as the baseline of the next diff: all rows are marked as delivered. So `act` after it gives a diff, and `snapshot since=d2:1` gives `no change`. The outline is not read from the card; the agent calls `snapshot` for it, and that call carries no `*` marks.
+
+An `act` that is the first observation of a page (no earlier snapshot, reset `no_baseline`) keeps the outline: it is not known to be a navigation.
 
 ## Not done here
 

@@ -686,6 +686,85 @@ fn format(p: &mut Page, refs: &mut Refs, items: Vec<Item>, seen: Option<&Seen>) 
     rows
 }
 
+/// The ref number of an element row.
+fn row_ref(r: &Row) -> Option<&str> {
+    r.text.strip_prefix("[e")?.split(']').next()
+}
+
+/// The name of an element row with its quotes, cut to `max` characters, or `None` when it has none.
+fn row_name(r: &Row, max: usize) -> Option<String> {
+    let t = r.text.split_once("] ")?.1;
+    let start = t.find('"')?;
+    let mut end = start + 1;
+    let mut esc = false;
+    for (i, c) in t[start + 1..].char_indices() {
+        match (esc, c) {
+            (true, _) => esc = false,
+            (false, '\\') => esc = true,
+            (false, '"') => {
+                end = start + 1 + i + 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let name = &t[start..end];
+    Some(if name.chars().count() > max { format!("{}…\"", name.chars().take(max - 2).collect::<String>().trim_end_matches('\\')) } else { name.to_string() })
+}
+
+/// `[e7] role "name"` of an element row: what an agent needs to act on it.
+fn row_label(r: &Row) -> String {
+    let name = row_name(r, 30).map(|n| format!(" {n}")).unwrap_or_default();
+    format!("[e{}] {}{name}", row_ref(r).unwrap_or_default(), row_role(r).unwrap_or_default())
+}
+
+/// The card of a new document, from the rows of its outline: the readiness, the landmarks, the first headings, the forms and the dialogs
+/// with their fields, and the counts of links and buttons. Each ref in it was minted with the outline, so it works in an `act` at once.
+fn nav_card(rows: &[Row], loading: bool) -> String {
+    const HEADINGS: usize = 4;
+    const FIELDS: usize = 4;
+    const BOXES: usize = 2;
+    let roles: Vec<&str> = rows.iter().map(|r| row_role(r).unwrap_or("")).collect();
+    let mut out = String::from(if loading { "loading" } else { "ready" });
+    let mut marks: Vec<(&str, usize)> = Vec::new();
+    for role in roles.iter().filter(|r| matches!(**r, "banner" | "navigation" | "main" | "contentinfo" | "complementary" | "region")) {
+        match marks.iter_mut().find(|m| m.0 == *role) {
+            Some(m) => m.1 += 1,
+            None => marks.push((role, 1)),
+        }
+    }
+    if !marks.is_empty() {
+        let list: Vec<String> = marks.iter().map(|(r, n)| if *n > 1 { format!("{r} x{n}") } else { r.to_string() }).collect();
+        let _ = write!(out, "\nlandmarks: {}", list.join(", "));
+    }
+    let heads: Vec<String> = rows.iter().zip(&roles).filter(|(_, r)| **r == "heading").filter_map(|(r, _)| row_name(r, 40)).collect();
+    if !heads.is_empty() {
+        let _ = write!(out, "\nheadings: {}", heads.iter().take(HEADINGS).cloned().collect::<Vec<_>>().join(", "));
+        if heads.len() > HEADINGS {
+            let _ = write!(out, " (+{} more)", heads.len() - HEADINGS);
+        }
+    }
+    let count = |role: &str| roles.iter().filter(|r| **r == role).count();
+    let counts: Vec<String> = [("links", count("link")), ("buttons", count("button"))].iter().filter(|c| c.1 > 0).map(|(n, c)| format!("{n} {c}")).collect();
+    if !counts.is_empty() {
+        let _ = write!(out, "\ncounts: {}", counts.join(", "));
+    }
+    // A form or a dialog, with the controls below it.
+    let boxes: Vec<usize> = (0..rows.len()).filter(|&i| matches!(roles[i], "form" | "search" | "dialog" | "alertdialog")).collect();
+    for &i in boxes.iter().take(BOXES * 2) {
+        let fields: Vec<String> = (i + 1..rows.len())
+            .take_while(|&j| rows[j].depth > rows[i].depth)
+            .filter(|&j| matches!(roles[j], "textbox" | "searchbox" | "combobox" | "checkbox" | "radio" | "switch" | "spinbutton" | "slider" | "listbox" | "button"))
+            .map(|j| row_label(&rows[j]))
+            .collect();
+        let more = if fields.len() > FIELDS { format!(", +{} more", fields.len() - FIELDS) } else { String::new() };
+        let sep = if fields.is_empty() { "" } else { ": " };
+        let _ = write!(out, "\n{}{sep}{}{more}", row_label(&rows[i]), fields.iter().take(FIELDS).cloned().collect::<Vec<_>>().join(", "));
+    }
+    out.push_str("\nsnapshot for the full outline");
+    out
+}
+
 /// The fewest consecutive sibling links that the default outline folds into one line.
 const FOLD: usize = 8;
 
@@ -800,13 +879,13 @@ const REMOVED: usize = 20;
 /// (or none), so it shows as changed next time. A snapshot with `root` leaves the baseline alone. A diff with no baseline (a new document,
 /// another mode) gives the full outline and says `reset:` and why.
 pub fn snapshot(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool) -> Result<String, String> {
-    snapshot_inner(p, refs, mode, root, offset, max, diff_only, false, None).map(|(text, _)| text)
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only, false, None, false).map(|(text, _)| text)
 }
 
 /// A diff against the revision `since` (`d<doc>`, `rev`) that an earlier reply printed. Only the last revision of the current document
 /// is a baseline: any other `since` gives the full outline and a `reset:` line that says why.
 pub fn snapshot_since(p: &mut Page, refs: &mut Refs, mode: Mode, since: (u32, u32), max: usize) -> Result<String, String> {
-    snapshot_inner(p, refs, mode, None, 0, max, true, false, Some(since)).map(|(text, _)| text)
+    snapshot_inner(p, refs, mode, None, 0, max, true, false, Some(since), false).map(|(text, _)| text)
 }
 
 /// Bounded evidence from the snapshot. Page strings and field values stay in the text receipt.
@@ -822,11 +901,18 @@ pub struct Changes {
     pub text_changes: usize,
 }
 
-pub fn snapshot_with_changes(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool) -> Result<(String, Option<Changes>), String> {
-    snapshot_inner(p, refs, mode, root, offset, max, diff_only, root.is_none(), None)
+/// With `card`, a new document (the first snapshot of it, or a diff that resets because the document changed) gives a short card, not the
+/// outline. The refs of the card are valid, and the card is the baseline of the next diff.
+pub fn snapshot_with_changes(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, card: bool) -> Result<(String, Option<Changes>), String> {
+    snapshot_inner(p, refs, mode, root, offset, max, diff_only, root.is_none(), None, card)
 }
 
-fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, summarize: bool, since: Option<(u32, u32)>) -> Result<(String, Option<Changes>), String> {
+/// The same for the first snapshot of a document that `open` takes.
+pub fn snapshot_card(p: &mut Page, refs: &mut Refs, mode: Mode, max: usize) -> Result<String, String> {
+    snapshot_inner(p, refs, mode, None, 0, max, false, false, None, true).map(|(text, _)| text)
+}
+
+fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, offset: usize, max: usize, diff_only: bool, summarize: bool, since: Option<(u32, u32)>, card: bool) -> Result<(String, Option<Changes>), String> {
     settle(p);
     let doc = p.generation();
     refs.sync(doc);
@@ -946,8 +1032,13 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
             String::new()
         };
         // The header and the reset line count against `max`: the whole reply stays within it.
-        let head = header(p, refs) + &why;
-        let body = if lines.is_empty() {
+        let card_now = card && mode == Mode::Interactive && root.is_none() && offset == 0
+            && (reset == Some("document_changed") || (!diff_only && refs.rev == 1 && refs.replaced.is_none()));
+        let head = if card_now { header(p, refs) } else { header(p, refs) + &why };
+        let body = if card_now {
+            // The card is the baseline: the agent acts on its refs, and the next diff shows what changed since.
+            nav_card(&rows, p.loading())
+        } else if lines.is_empty() {
             "(no elements: the page is empty, or it has not rendered yet)".into()
         } else {
             let (body, shown) = budget(lines, max.saturating_sub(head.len()), Some(offset));
