@@ -399,18 +399,7 @@ impl Page {
         if self.disabled(h) {
             return Err(Refusal::Disabled);
         }
-        // An inline element has no box: bring its nearest ancestor with a box into view.
-        let moved = self.scroll_with(|g, s| {
-            let mut n = h.node;
-            while g.client_rect(s, n).is_none() && let Some(p) = g.doc.parent(n) {
-                n = p;
-            }
-            g.reveal(s, n, Align::IfNeeded, Align::IfNeeded)
-        });
-        if moved {
-            self.send_scroll_events();
-            self.rehover();
-        }
+        self.reveal(h);
         let r = self.visible_box(h)?;
         let mut view = (0.0, 0.0);
         self.scroll_with(|g, _| {
@@ -422,6 +411,27 @@ impl Page {
             return Err(Refusal::Hidden("no part of it is in the window (a clip or an overflow hides it)"));
         }
         let (x, y) = (((x0 + x1) / 2.0) as f64, ((y0 + y1) / 2.0) as f64);
+        self.cover_check(h, x, y)?;
+        Ok((x, y))
+    }
+
+    /// Bring `h`, or its nearest ancestor with a box when it is an inline element, into view.
+    fn reveal(&mut self, h: Handle) {
+        let moved = self.scroll_with(|g, s| {
+            let mut n = h.node;
+            while g.client_rect(s, n).is_none() && let Some(p) = g.doc.parent(n) {
+                n = p;
+            }
+            g.reveal(s, n, Align::IfNeeded, Align::IfNeeded)
+        });
+        if moved {
+            self.send_scroll_events();
+            self.rehover();
+        }
+    }
+
+    /// Is the topmost element at the point `(x, y)` the element `h` or inside it? Else `Covered`.
+    fn cover_check(&mut self, h: Handle, x: f64, y: f64) -> Result<(), Refusal> {
         let top = self.hit(x, y);
         let doc = self.browser().map(|b| b.document()).ok_or(Refusal::Detached)?;
         let inside = {
@@ -436,6 +446,26 @@ impl Page {
             let by = top.map_or_else(|| "nothing (pointer-events: none)".to_string(), |t| self.describe(Handle { doc: h.doc, node: t }));
             return Err(Refusal::Covered { by, top: top.map(|node| Handle { doc: h.doc, node }), at: (x.round() as i32, y.round() as i32) });
         }
+        Ok(())
+    }
+
+    /// For a pointer action on an element of a frame: the point `pt` of the page of the frame, as it falls in this page through the
+    /// iframe `h`. The iframe scrolls into view first. It fails like an element of this page does: `Hidden` when the point is outside the
+    /// window or the box of the iframe, `Covered` when something else than the iframe is topmost there. The page of the frame does not see it.
+    pub fn through_frame(&mut self, h: Handle, pt: (f64, f64)) -> Result<(f64, f64), Refusal> {
+        self.visible_box(h)?;
+        self.reveal(h);
+        let r = self.visible_box(h)?;
+        let mut view = (0.0, 0.0);
+        self.scroll_with(|g, _| {
+            view = g.view();
+            false
+        });
+        let (x, y) = (r.x as f64 + pt.0, r.y as f64 + pt.1);
+        if x < 0.0 || y < 0.0 || x >= (r.x + r.w).min(view.0) as f64 || y >= (r.y + r.h).min(view.1) as f64 {
+            return Err(Refusal::Hidden("the point of the target is outside the window or the box of its frame (a clip or an overflow hides it)"));
+        }
+        self.cover_check(h, x, y)?;
         Ok((x, y))
     }
 
