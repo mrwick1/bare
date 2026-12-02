@@ -53,6 +53,10 @@ struct Live {
     told: std::collections::HashSet<usize>,
     /// The highest notification id that an `act` receipt already named.
     told_note: u64,
+    /// The cookies (name, domain, path) that the session started with: those of the profile and of the saved state.
+    base: std::collections::HashSet<(String, String, String)>,
+    /// What the receipt of `close` says about the profile: its name, or that the session is in memory.
+    profile: String,
 }
 
 /// What is known independently of the text receipt, including errors after dispatch.
@@ -580,7 +584,7 @@ impl Server {
         // The failure of a step that did not make the call an error: it is only in the structured part, from this call's own report.
         let mut step_failure = None;
         let done: Result<String, Failure> = match name {
-            "run_steps" => self.run_steps(&args).map_err(Failure::from),
+            "run_steps" => self.run_steps(&args),
             "run_suite" => self.run_suite(&args).map_err(Failure::from),
             "open" => self.open(&args).map_err(Failure::from),
             "step" => self.step(&args).map(|(t, f)| { step_failure = f; t }),
@@ -616,10 +620,10 @@ impl Server {
         }
     }
 
-    fn run_steps(&mut self, args: &Value) -> Result<String, String> {
+    fn run_steps(&mut self, args: &Value) -> Result<String, Failure> {
         let src = args.get("steps").and_then(Value::as_str).ok_or("steps (the text of a step file) is required")?;
         let (opt, mut red, vars) = self.options(args)?;
-        let list = steps::parse(src, &vars).map_err(|e| red.clean(&e))?;
+        let list = steps::parse(src, &vars).map_err(|e| Failure::args(red.clean(&e)))?;
         let report = bare_drive::run::run(&list, &opt, &mut red);
         Ok(with_out(report.json(&red), &opt, true))
     }
@@ -734,13 +738,18 @@ impl Server {
         let dir = args.get("downloads_dir").and_then(Value::as_str).map_or_else(|| std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())), std::path::PathBuf::from);
         let dl = Downloads::new(dir);
         session.set_downloads(dl.clone());
+        let mut base = std::collections::HashSet::new();
+        let mut keep = |c: &bare_net::cookie::Cookie| base.insert((c.name.clone(), c.domain.clone(), c.path.clone()));
         if let Some(st) = state {
+            st.cookies.iter().for_each(|c| _ = keep(c));
             session.preload(st);
         }
         if let Some(p) = profile {
+            p.load().iter().flat_map(|st| &st.cookies).for_each(|c| _ = keep(c));
             session.use_profile(p);
         }
-        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
+        let profile = if note.starts_with("profile ") && !note.contains(" not used") { note.clone() } else { "in memory".into() };
+        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base, profile });
         let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {}", step_url(url)))?;
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
@@ -844,14 +853,26 @@ impl Server {
 
     fn step(&mut self, args: &Value) -> Result<(String, Option<Failure>), Failure> {
         let src = args.get("steps").and_then(Value::as_str).ok_or_else(|| Failure::args("steps (one or more step lines) is required"))?;
-        let (text, _, failure) = self.run_live_typed(args, src)?;
+        // Compact by default: `report: true` gives the JSON report with the tick telemetry, and `compact: false` too.
+        let mut args = args.clone();
+        let full = args.get("report").and_then(Value::as_bool) == Some(true) || args.get("compact").and_then(Value::as_bool) == Some(false);
+        args["compact"] = json!(!full);
+        let (text, _, failure) = self.run_live_typed(&args, src)?;
         Ok((text, failure))
     }
 
     fn close(&mut self, args: &Value) -> Result<String, String> {
         let name = session_name(args);
         let live = self.live.remove(&name).ok_or(format!("no live session {name}: call open first"))?;
-        Ok(with_out(live.session.finish().json(&live.red), &live.opt, true))
+        let rep = live.session.finish();
+        if args.get("report").and_then(Value::as_bool) == Some(true) {
+            return Ok(with_out(rep.json(&live.red), &live.opt, true));
+        }
+        // The folder of the captures goes away when it is empty, as in the full report.
+        with_out(String::from("{}"), &live.opt, true);
+        let new = rep.cookies.iter().filter(|c| !live.base.contains(&(c.name.clone(), c.domain.clone(), c.path.clone()))).count();
+        let failed = rep.failure.as_ref().map_or(String::new(), |(_, f, _)| format!("; FAILED {}", f.kind));
+        Ok(format!("closed {name} ({new} cookies set this session, {}{failed})", live.profile.chars().take(60).collect::<String>()))
     }
 
     /// Run step lines on the live session until one fails, and give the report of these lines.
@@ -1658,7 +1679,7 @@ impl Server {
         self.wake_on_done(&mut session);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())));
         session.set_downloads(dl.clone());
-        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
+        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() });
         let args = json!({"session": name, "compact": true});
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
@@ -2039,7 +2060,7 @@ fn tools() -> Value {
         expect url=\"x\"|url~\"x\", expect title=\"x\"|title~\"x\", expect js \"expression\", expect cookie NAME [absent|value=\"x\"], \
         cookie set NAME VALUE, shot NAME (a PNG in the out folder), timeout MS, \
         route URL_GLOB fulfill [status=N] [header=Name:Value] [body=TEXT|file=PATH] [type=MIME] [method=M] [times=N] | abort [error=failed|refused|timeout|reset|dns] | delay ms=N (mock requests of the session; the last rule that matches wins), unroute [ID|all]. \
-        LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element: add nth=N to pick rendered match N (from 0). \
+        LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element, or exactly one of the matches must be rendered; add nth=N to pick rendered match N (from 0). \
         A step waits for its condition until its time limit; there are no fixed sleeps.";
     json!([
         {
@@ -2066,7 +2087,7 @@ fn tools() -> Value {
         {
             "name": "step",
             "description": format!("Run one or more step lines on the live session page, until one fails. Returns the report of these steps only. The session stays open after a failure. {syntax}"),
-            "inputSchema": {"type": "object", "properties": {"steps": {"type": "string"}, "session": S, "compact": {"type": "boolean", "description": "A short receipt instead of the JSON report."}, "timeout_ms": {"type": "integer", "description": "Time limit of each step of this call. Default: the timeout_ms of open. A `timeout` line in the steps changes it only until the end of this call."}}, "required": ["steps"]},
+            "inputSchema": {"type": "object", "properties": {"steps": {"type": "string"}, "session": S, "compact": {"type": "boolean", "description": "Default true: a short receipt. false: the JSON report."}, "report": {"type": "boolean", "description": "The JSON report (steps, console, network, tick telemetry) instead of the short receipt."}, "timeout_ms": {"type": "integer", "description": "Time limit of each step of this call. Default: the timeout_ms of open. A `timeout` line in the steps changes it only until the end of this call."}}, "required": ["steps"]},
         },
         {
             "name": "save_state",
@@ -2087,13 +2108,13 @@ fn tools() -> Value {
         },
         {
             "name": "close",
-            "description": "End the live session, close its window, and return the cookie names and flags (never values).",
-            "inputSchema": {"type": "object", "properties": {"session": S}},
+            "description": "End the live session, close its window, and return a short receipt: closed NAME (N cookies set this session, profile NAME or in memory). report=true returns the full JSON report instead: the steps, console, network and all the cookies of the jar (names and flags, never values), also those of the profile.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "report": {"type": "boolean", "description": "The full JSON report, with the cookie list of the whole jar. It can be large."}}},
         },
         {
             "name": "snapshot",
             "description": "Dialogs and tabs that the page opened after the last reply (from a timer, say) show first, one line each: dialog: confirm \"...\" -> dismissed (such a dialog is always dismissed), or opened tab: main~2 URL. This holds for snapshot, act, find, read, links and screenshot. Read the live page as text: the accessibility outline, one element per line, indented by nesting: [e7] role \"name\" = \"value\" (states). Act on an element with its ref (act ref=e7, or ref=e7 in step lines). * marks an element new or changed since the last snapshot. A link line shows its href only when it has no name: links lists them all. Refs stay valid until the page navigates, and no other page or session gets the same ref. The reply names the document and revision (doc: d3 rev 5); an act diff lists the refs that left the outline (removed: e4, e9), and says reset: when it is the full outline because it has no baseline. (offscreen) marks a control other than a link outside the window: act click scrolls it into view. A table row of plain cells is one line with no ref of its own: row: 1 | $3.99 | [e5]. An iframe shows as one line: its content is not loaded, so it is not in the snapshot. Use this instead of a screenshot.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default): controls, headings, landmarks, dialogs, alerts. all: also the text between them."}, "root": {"type": "string", "description": "A ref: the outline of that element only."}, "offset": {"type": "integer", "description": "Skip this many outline lines (the cut line gives the next offset)."}, "max_chars": {"type": "integer", "description": "Default 12000. A longer outline keeps 80% from the top and 20% from the end, and a line says which refs were cut."}, "since": {"type": "string", "description": "d1:7, from the doc: d1 rev 7 line of the last snapshot or act reply. Only what changed since then (no change (d1 rev 8) when nothing did). Another document, or a revision that is not the last, gives the full outline after a reset: line. Not with root or offset."}}},
+            "inputSchema": {"type": "object", "properties": {"session": S, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default): controls, headings, landmarks, dialogs, alerts. all: also the text between them."}, "root": {"type": "string", "description": "A ref: the outline of that element only."}, "offset": {"type": "integer", "description": "Skip this many outline lines (the cut line gives the next offset)."}, "max_chars": {"type": "integer", "description": "Default 12000. Bounds the whole reply (header included). A longer outline keeps 80% from the top and 20% from the end, and the cut line names the refs that were cut and the calls that give the rest: snapshot root=e9 (the part that holds them) or snapshot offset=N."}, "since": {"type": "string", "description": "d1:7, from the doc: d1 rev 7 line of the last snapshot or act reply. Only what changed since then (no change (d1 rev 8) when nothing did). Another document, or a revision that is not the last, gives the full outline after a reset: line. Not with root or offset."}}},
         },
         {
             "name": "act",
@@ -2258,7 +2279,7 @@ mod dispatch_tests {
         let opt = Options { size: (1280, 800), timeout: Duration::from_secs(1), out: None, window: false, progress: false };
         let session = Session::new(&opt);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-cancel-unit-{}", std::process::id())));
-        let live = Live { ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0 };
+        let live = Live { ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() };
         let mut server = Server { shared: test_shared(), live: HashMap::from([("main".into(), live)]), queue: Weak::new() };
         set_cancel(Some(Arc::new(AtomicBool::new(true))));
         let result = server.run_live_typed(&json!({}), "cookie set should_not_run yes");
