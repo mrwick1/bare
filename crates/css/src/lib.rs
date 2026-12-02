@@ -24,6 +24,8 @@ mod env_tests;
 #[cfg(test)]
 mod shadow_tests;
 #[cfg(test)]
+mod transform_origin_tests;
+#[cfg(test)]
 mod values_clip_tests;
 #[cfg(test)]
 mod values_cap_tests;
