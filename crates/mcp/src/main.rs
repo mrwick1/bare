@@ -696,6 +696,7 @@ impl Server {
         let mut a = args.clone();
         a["compact"] = json!(true);
         let (rep, failure) = self.start(&a, url, state)?;
+        let rep = rep + &self.state_line(args);
         if failure.is_some() {
             return Err(rep);
         }
@@ -1291,7 +1292,28 @@ impl Server {
     fn diagnose(&mut self, args: &Value) -> Result<String, String> {
         let live = self.live_mut(args)?;
         let red = live.red.clone();
-        live.session.diagnose(&red)
+        let mut sections = bare_drive::diag::Sections::default();
+        if let Some(v) = args.get("sections") {
+            let list = v.as_array().ok_or("sections must be an array of render, console and network")?;
+            let has = |n: &str| list.iter().any(|s| s.as_str() == Some(n));
+            if let Some(bad) = list.iter().find(|s| !matches!(s.as_str(), Some("render" | "console" | "network"))) {
+                return Err(format!("unknown section {bad}: use render, console or network"));
+            }
+            (sections.render, sections.console, sections.network) = (has("render"), has("console"), has("network"));
+            sections.facts = sections.render;
+        }
+        if let Some(v) = args.get("max_items") {
+            sections.max = v.as_u64().ok_or("max_items must be a non-negative integer")? as usize;
+        }
+        live.session.diagnose(&red, &sections)
+    }
+
+    /// `\nstate: X` for a receipt when the page is not `ready`, else nothing.
+    fn state_line(&mut self, args: &Value) -> String {
+        match self.live_mut(args).map(|l| l.session.page_state()) {
+            Ok(s) if s != "ready" => format!("\nstate: {s}"),
+            _ => String::new(),
+        }
     }
 
     /// One action on an element or the page, as a step line; gives a short receipt and, unless `snapshot` is false, the new snapshot.
@@ -1359,7 +1381,10 @@ impl Server {
                 f.text
             }
         };
-        let text = red.clean(&text);
+        let mut text = red.clean(&text);
+        if outcome.action_status != "not_started" {
+            text += &self.state_line(args);
+        }
         json!({"content": [{"type": "text", "text": text}, {"type": "text", "text": status.to_string()}], "structuredContent": status, "isError": error})
     }
 
@@ -2139,8 +2164,8 @@ fn tools() -> Value {
         },
         {
             "name": "diagnose",
-            "description": "A report of what is wrong with the live page, to paste into a bare issue: the document load, uncaught exceptions, missing engine features, failed requests by kind, requests pending over 5 s, an empty-render check, the page size, a facts section (documents loaded and what asked for each, the URL without its query, whether render waits for a stylesheet or failed, missing stylesheets, frame age, open WebSockets), and a verdict: site problem, bare gap, network or unclear, with the reason. Call it after a step failed.",
-            "inputSchema": {"type": "object", "properties": {"session": S}},
+            "description": "A report of what is wrong with the live page, to paste into a bare issue. It starts with `state:` (ready, loading, empty, error(<HTTP status>), blocked(captcha), login or unknown) and a `verdict:` (site problem, bare gap, network or unclear, with the reason) that reads the render first: a page that rendered is not a network failure for a failed subresource. Then three sections, each with its own finding: render (loaded or loading, DOM nodes, visible items, an empty-render check, readiness, missing stylesheets, open WebSockets), console (uncaught exceptions, missing engine features, console errors) and network (the document status, failed requests marked 1p or 3p for first or third party, requests pending over 5 s). Lists are bounded and URLs short. Call it after a step failed. open and act print `state:` in their receipt when it is not ready.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "sections": {"type": "array", "items": {"type": "string", "enum": ["render", "console", "network"]}, "description": "The sections to show (default all, without the long facts lines). Naming render adds its facts: documents loaded and why, the URL, frame age, sockets."}, "max_items": {"type": "integer", "description": "The most items in each list (default 3)."}}},
         },
         {
             "name": "downloads",
