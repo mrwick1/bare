@@ -2455,7 +2455,7 @@ mod dispatch_tests {
         let opt = Options { size: (1280, 800), timeout: Duration::from_secs(1), out: None, window: false, progress: false };
         let session = Session::new(&opt);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-cancel-unit-{}", std::process::id())));
-        let live = Live { ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() };
+        let live = Live { last_snap: None, ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() };
         let mut server = Server { shared: test_shared(), live: HashMap::from([("main".into(), live)]), queue: Weak::new() };
         set_cancel(Some(Arc::new(AtomicBool::new(true))));
         let result = server.run_live_typed(&json!({}), "cookie set should_not_run yes");
