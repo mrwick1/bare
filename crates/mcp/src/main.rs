@@ -2252,7 +2252,7 @@ fn tools() -> Value {
                 "filter": {"type": "string", "description": "Only tests whose name holds this."},
                 "perf": {"type": "boolean", "description": "Count instructions (needs perf)."},
                 "test_timeout_ms": {"type": "integer", "description": "Per test. Default 60000."},
-                "retries": {"type": "integer", "description": "Run a failed test again. Default 1; 0: never. A pass on a retry is flaky."},
+                "retries": {"type": "integer", "description": "Reruns of a failed test, default 1. A pass on a rerun is flaky."},
             }), &["dir"]),
         },
         {
@@ -2290,7 +2290,7 @@ fn tools() -> Value {
         {
             "name": "snapshot",
             "description": "Read the live page as text: the accessibility outline, one element per line, indented by nesting: [e7] role \"name\" = \"value\" (states). Act with the ref (act ref=e7). * marks an element new or changed since the last snapshot. 8+ links in a row fold into one line (links x576 ...): snapshot root=e910 lists them. Refs stay valid until the page navigates. The reply names doc and revision (d3 rev 5); since=d3:5 returns only changes. An iframe is one line [e2] iframe \"Pay\" (frame=f1); pass frame=f1 to snapshot, find, read, links or act; frames=f1|all opens it inline. Prefer it to a screenshot.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "frames": {"type": "string", "description": "all, or f1,f2: open these iframes inline."}, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default) or all (also text)."}, "root": {"type": "string", "description": "A ref: only that element."}, "offset": {"type": "integer", "description": "Skip this many lines."}, "max_chars": {"type": "integer", "description": "Default 12000. The cut line names the call for the rest."}, "since": {"type": "string", "description": "d1:7 from the last doc: line. Not with root or offset."}, "full": {"type": "boolean", "description": "Always the outline: an unchanged repeat gives no change."}}},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "frames": {"type": "string", "description": "all, or f1,f2: open these iframes inline."}, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default) or all (also text)."}, "root": {"type": "string", "description": "A ref: only that element."}, "offset": {"type": "integer", "description": "Skip this many lines."}, "max_chars": {"type": "integer", "description": "Default 12000. The cut line names the call for the rest."}, "since": {"type": "string", "description": "d1:7 from the last doc: line. Not with root or offset."}, "full": {"type": "boolean", "description": "Outline even if unchanged."}}},
         },
         {
             "name": "act",
