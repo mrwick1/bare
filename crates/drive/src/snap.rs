@@ -1349,13 +1349,12 @@ fn dump_path() -> Option<&'static std::path::Path> {
 }
 
 /// Append every candidate of one ranked find, in document order, to the dump file.
-fn dump_candidates(p: &mut Page, path: &std::path::Path, query: &str, shown: &[Handle], candidates: &[Cand]) {
+fn dump_candidates(path: &std::path::Path, query: &str, boxes: &[[f32; 4]], candidates: &[Cand]) {
     use std::io::Write as _;
-    let list: Vec<serde_json::Value> = shown
+    let list: Vec<serde_json::Value> = boxes
         .iter()
         .zip(candidates)
-        .map(|(&h, c)| {
-            let rect = p.visible_box(h).map(|r| vec![r.x, r.y, r.w, r.h]).unwrap_or_default();
+        .map(|(rect, c)| {
             let (fr, place, flags) = c.dump.clone().unwrap_or_default();
             serde_json::json!({"fr": fr, "role": c.role, "name": c.name, "context": c.context, "place": place, "flags": flags,
                 "features": c.features, "score": c.score, "rect": rect})
@@ -1434,10 +1433,17 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
     };
     let mut found = crate::locate::find_in(p, loc, css_scope, root)?;
     // The matches with a box of a size first: a field that is in the tree but has no size is not what an agent looks for.
-    let (seen, flat): (Vec<Handle>, Vec<Handle>) = found.shown.iter().partition(|&&h| p.visible_box(h).is_ok());
+    let dump = rank.and(dump_path());
+    let mut boxes = Vec::new();
+    let (seen, flat): (Vec<Handle>, Vec<Handle>) = found.shown.iter().partition(|&&h| match p.visible_box(h) {
+        Ok(r) if dump.is_some() => {
+            boxes.push([r.x, r.y, r.w, r.h]);
+            true
+        }
+        r => r.is_ok(),
+    });
     found.shown = if rank.is_some() { seen } else { seen.into_iter().chain(flat).collect() };
     let clicks = p.browser().map(|b| b.listened(CLICKS)).unwrap_or_default();
-    let dump = rank.and(dump_path());
     let mut candidates = Vec::new();
     p.inspect(|d, frame| {
         let cx = Cx { doc: d, styles: &frame.styles };
@@ -1491,7 +1497,7 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
             c.score = c.features.iter().zip(weights).map(|(x, w)| x * w).sum();
         }
         if let (Some(path), Some((text, _))) = (dump, rank) {
-            dump_candidates(p, path, text, &found.shown, &candidates);
+            dump_candidates(path, text, &boxes, &candidates);
         }
         let best = candidates.iter().map(|c| c.score).fold(f64::NEG_INFINITY, f64::max);
         // Among the best scores only, the character trigrams of the query break a tie.
