@@ -10,6 +10,7 @@
 //! name, value or state. Replies are small on purpose (an agent pays for each character): a link line shows its `href` only when it has
 //! no name (`links` has them all), a `diff` snapshot shows only the marked lines and their parents, and tracking parameters are cut from URLs.
 
+use crate::findmodel;
 use crate::locate::{Cx, norm};
 use crate::ranktext::{self as query, Query};
 use bare::control::Handle;
@@ -1278,6 +1279,8 @@ pub struct MatchInfo {
     /// For `ambiguous`: ref, name and enclosing row, form, dialog or landmark of the leading matches.
     pub candidates: Vec<(u32, String, String)>,
     pub features: Features,
+    /// The verdict of the find-confidence model and its score. It does not change `status`. `None` when the model is off.
+    pub model: Option<(&'static str, f32)>,
 }
 
 /// The inputs of a model that decides the same: kept for each ranked find, shown only on request.
@@ -1294,6 +1297,9 @@ pub struct Features {
 }
 
 impl Features {
+    /// The length of `binned()`.
+    pub const BINS: usize = 9;
+
     /// `scores` are the sorted scores of at most five candidates and `top` is the feature triple, role, name and context of the first.
     /// A single candidate has margin 0.
     fn new(q: &Query, scores: &[f64], top: Option<([f64; 3], &str, &str, &str)>, total: usize) -> Self {
@@ -1314,7 +1320,7 @@ impl Features {
     }
 
     /// The vector of the model: each feature in its bin of `ranktext::BIN_EDGES`. It is not part of any reply.
-    pub fn binned(&self) -> [u8; 9] {
+    pub fn binned(&self) -> [u8; Self::BINS] {
         let v = [
             self.role_overlap, self.name_overlap, self.context_overlap, self.margin, self.tied_best as f64, self.candidates as f64, self.coverage,
             self.exact_name as u8 as f64, self.extra_words as f64,
@@ -1360,6 +1366,7 @@ fn match_info(p: &mut Page, refs: &mut Refs, q: &Query, sorted: &[Cand], total: 
     let scores: Vec<f64> = sorted.iter().map(|c| c.score).collect();
     let features = Features::new(q, &scores, top.map(|c| (c.features, c.role, c.name.as_str(), c.context.as_str())), total);
     let status = query::status(any_name, top.is_some_and(|c| c.features[1] > 0.0), margin, features.coverage);
+    let model = (findmodel::mode() == findmodel::Mode::Shadow).then(|| findmodel::verdict(any_name, features.tied_best, &features.binned()));
     let mut candidates = Vec::new();
     if top.is_some() {
         if status == "ambiguous" {
@@ -1371,7 +1378,7 @@ fn match_info(p: &mut Page, refs: &mut Refs, q: &Query, sorted: &[Cand], total: 
             candidates = leading.iter().zip(places.unwrap_or_default().into_iter().chain(std::iter::repeat(String::new()))).map(|((r, c), place)| (*r, short(&c.name, 60), place)).collect();
         }
     }
-    MatchInfo { status, top_score: if sorted.is_empty() { 0.0 } else { best }, candidates, features }
+    MatchInfo { status, top_score: if sorted.is_empty() { 0.0 } else { best }, candidates, features, model }
 }
 
 /// The elements that `loc` matches, as snapshot lines with refs.

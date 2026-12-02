@@ -33,3 +33,9 @@ does not count as a correct abstention.
 `null` for absent) when the generator builds it. `hard-split.json` freezes 30 families for development and 10 held out. `held-out.jsonl`
 above stays as the 24-case regression set. `find_cases.py --cases-out` writes the status and pick of each case, and
 `find_rule_report.py` counts the rule errors. Commands: `docs/internal/progress/2026-12-02-find-rule-errors.md`.
+
+## Find confidence model
+
+`tools/train-find-confidence.py` trains the model of `crates/drive/src/findmodel.rs` on these fixtures (dev families only), and checks it:
+`fit`, `eval` and `parity`. `find_latency.py` times a find with the model in shadow mode against `BARE_FIND_MODEL=off`. Result and commands:
+`docs/internal/progress/2026-12-02-find-confidence-model.md`.

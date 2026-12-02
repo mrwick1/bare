@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 fn finds(html: &str, env: &[(&str, &str)], calls: &[Value]) -> Vec<Value> {
     let url = format!("data:text/html,{}", html.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>());
     let mut command = Command::new(env!("CARGO_BIN_EXE_bare-mcp"));
-    command.env_remove("BARE_RANK_MODEL").env_remove("BARE_RANK_FEEDBACK").env_remove("BARE_FIND_DEBUG");
+    command.env_remove("BARE_RANK_MODEL").env_remove("BARE_RANK_FEEDBACK").env_remove("BARE_FIND_DEBUG").env_remove("BARE_FIND_MODEL");
     command.envs(env.iter().copied());
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -132,4 +132,21 @@ fn a_match_that_lacks_two_of_five_words_is_ambiguous_and_a_full_one_is_supported
     let r = finds(page, &[], &[json!({"role": "button", "query": "Reserve Red Atlas"}), json!({"role": "button", "query": "Reserve Red Atlas Annex Deluxe"})]);
     assert_eq!(r[0]["structuredContent"]["match_status"], "supported", "{}", r[0]);
     assert_eq!(r[1]["structuredContent"]["match_status"], "ambiguous", "{}", r[1]);
+}
+
+#[test]
+fn the_model_runs_in_shadow_and_never_changes_match_status() {
+    let page = r##"<!doctype html><div role="group">Red Atlas <button>Reserve</button></div><div role="group">Red Atlas Annex <button>Reserve</button></div>"##;
+    let args = [json!({"role": "button", "query": "Reserve Red Atlas"})];
+    let on = finds(page, &[("BARE_FIND_DEBUG", "1")], &args);
+    let s = &on[0]["structuredContent"];
+    assert_eq!(s["shadow"]["rule"], s["match_status"], "{}", on[0]);
+    assert!(s["shadow"]["model"].is_string() && s["shadow"]["score"].is_number(), "{}", on[0]);
+    assert_eq!(s["features"]["bins"].as_array().unwrap().len(), 9, "{}", on[0]);
+    let plain = finds(page, &[], &args);
+    assert_eq!(plain[0]["structuredContent"]["match_status"], s["match_status"], "{}", plain[0]);
+    assert!(plain[0]["structuredContent"].get("shadow").is_none(), "{}", plain[0]);
+    let off = finds(page, &[("BARE_FIND_DEBUG", "1"), ("BARE_FIND_MODEL", "off")], &args);
+    assert!(off[0]["structuredContent"].get("shadow").is_none(), "{}", off[0]);
+    assert_eq!(off[0]["structuredContent"]["match_status"], s["match_status"], "{}", off[0]);
 }

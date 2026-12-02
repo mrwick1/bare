@@ -40,7 +40,8 @@ def evaluate(call, base, rows, detail=None):
                 if detail is not None:
                     debug = re.search(r'\{"(?:candidates|features)".*\}$', reply, re.DOTALL)
                     detail.append({"case": i, "site": row.get("site"), "kind": row.get("kind"), "expected": row["expected"], "pick": pick,
-                                   "status": status and status[1], "features": json.loads(debug[0])["features"] if debug else None})
+                                   "status": status and status[1], "features": json.loads(debug[0])["features"] if debug else None,
+                                   "shadow": json.loads(debug[0]).get("shadow") if debug else None})
             scores[arm]["hits"] += pick == row["expected"]
             scores[arm]["absent_false_picks"] += row["expected"] is None and pick is not None
         call("close")
