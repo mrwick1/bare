@@ -961,9 +961,9 @@ impl Client {
     }
 
     fn start(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<(Response, Body, bool), Error> {
-        // `OPAQUE_HOST` is the base of a document that has no http(s) URL: a relative reference of such a document goes nowhere. This test does
+        // `OPAQUE_HOST` and `FILE_HOST` are the bases of a document that has no http(s) URL: a relative reference of such a document goes nowhere. This test does
         // not depend on the tracker list, which `BARE_TRACKERS=allow` turns off.
-        if url.host == bare_url::OPAQUE_HOST || crate::blocklist::blocked(&url.host) {
+        if bare_url::is_synthetic_host(&url.host) || crate::blocklist::blocked(&url.host) {
             return Err(Box::new(crate::blocklist::Blocked));
         }
         let begun = (bare_observe::process::tracing() && bare_observe::process::accepts("network")).then(Instant::now);
