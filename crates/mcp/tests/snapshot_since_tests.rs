@@ -67,10 +67,10 @@ fn serve(pages: Vec<(&'static str, String)>) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// 80 links and a button that renames the first one.
+/// 80 buttons in a list (links would fold) and a button that renames the first one.
 fn links_page() -> String {
-    let links: String = (0..80).map(|i| format!("<li><a href=\"/p{i}\">Article number {i} about the news of the day</a></li>")).collect();
-    format!("<!doctype html><title>Links</title><body><h1>News</h1><button onclick=\"document.querySelector('a').textContent='Renamed'\">Go</button><ul>{links}</ul></body>")
+    let links: String = (0..80).map(|i| format!("<li><button>Article number {i} about the news of the day</button></li>")).collect();
+    format!("<!doctype html><title>Links</title><body><h1>News</h1><button onclick=\"document.querySelector('li button').textContent='Renamed'\">Go</button><ul>{links}</ul></body>")
 }
 
 /// The `d1:3` of the last `doc: d1 rev 3` line, or of `no change (d1 rev 3)`.
@@ -109,7 +109,7 @@ fn one_text_change_is_one_diff_line() {
     let go = full.lines().find(|l| l.contains("button \"Go\"")).unwrap().split(['[', ']']).nth(1).unwrap().to_string();
     s.tool("act", json!({"session": "t", "op": "click", "ref": go, "snapshot": false}));
     let out = s.tool("snapshot", json!({"session": "t", "since": since_of(&full)}));
-    assert!(out.contains("*[e") && out.contains("link \"Renamed\"") && out.contains("of 83 lines changed)") && out.len() < 600, "{out}");
+    assert!(out.contains("*[e") && out.contains("button \"Renamed\"") && out.contains("of 83 lines changed)") && out.len() < 600, "{out}");
     assert!(!out.contains("reset:") && !out.contains("Article number 5 "), "{out}");
 }
 
@@ -176,4 +176,93 @@ fn the_cut_line_calls_reach_the_rest() {
     // The offset call starts where the cut began.
     let next = s.tool("snapshot", json!({"session": "t", "offset": offset, "max_chars": 100_000}));
     assert!(next.contains("Action number 119 of the toolbar"), "{next}");
+}
+
+/// A reference-style page: an article and 6 navigation lists of 300 links each.
+fn wiki_page() -> String {
+    let navs: String = (0..6)
+        .map(|n| {
+            let links: String = (0..300).map(|i| format!("<li><a href=\"/n{n}/{i}\">Page {n}-{i} of the portal</a></li>")).collect();
+            format!("<nav aria-label=\"Portal {n}\"><ul>{links}</ul></nav>")
+        })
+        .collect();
+    format!("<!doctype html><title>Wiki</title><body><h1>Article</h1><form role=search><input aria-label=Search><button>Go</button></form><h2>History</h2><p>Text.</p>{navs}</body>")
+}
+
+/// The `eN` of each `-> snapshot root=eN` of the folded lines.
+fn fold_roots(out: &str) -> Vec<String> {
+    out.lines().filter(|l| l.contains("links x")).map(|l| l.rsplit("root=").next().unwrap().trim().to_string()).collect()
+}
+
+#[test]
+fn folded_link_runs_shrink_a_reference_page_by_80_percent() {
+    let base = serve(vec![("/", wiki_page())]);
+    let mut s = Server::start();
+    open(&mut s, &base);
+    let out = s.tool("snapshot", json!({"session": "t", "max_chars": 1_000_000}));
+    let roots = fold_roots(&out);
+    assert_eq!(roots.len(), 6, "{out}");
+    assert!(out.contains("links x300 (first 3: \"Page 0-0 of the portal\", \"Page 0-1 of the portal\", \"Page 0-2 of the portal\") -> snapshot root=e"), "{out}");
+    // What the outline held before the fold: the same lines, as the `root` views of the runs give them.
+    let folded: usize = out.lines().filter(|l| l.contains("links x")).map(|l| l.len() + 1).sum();
+    let runs: usize = roots.iter().map(|r| s.tool("snapshot", json!({"session": "t", "root": r, "max_chars": 1_000_000})).len()).sum();
+    let before = out.len() - folded + runs;
+    assert!(out.len() * 5 <= before, "{} of {before} chars:\n{out}", out.len());
+}
+
+#[test]
+fn a_folded_link_keeps_its_ref() {
+    let base = serve(vec![("/", wiki_page())]);
+    let mut s = Server::start();
+    open(&mut s, &base);
+    let out = s.tool("snapshot", json!({"session": "t", "max_chars": 1_000_000}));
+    let list: u32 = fold_roots(&out)[0].trim_start_matches('e').parse().unwrap();
+    // The fold hides the link lines, not the refs: link 10 of the first list is the 11th row after the list. No view of it is needed.
+    let click = s.tool("act", json!({"session": "t", "op": "click", "ref": format!("e{}", list + 11), "snapshot": false}));
+    assert!(click.starts_with("ok"), "{click}");
+    let at = s.tool("eval", json!({"session": "t", "js": "location.pathname"}));
+    assert!(at.contains("/n0/10"), "{at}");
+}
+
+#[test]
+fn a_run_of_7_links_is_shown_and_a_run_of_8_is_folded() {
+    let page = |n: usize| {
+        let links: String = (0..n).map(|i| format!("<li><a href=\"/p{i}\">Item {i}</a></li>")).collect();
+        format!("<!doctype html><title>t</title><body><ul>{links}</ul></body>")
+    };
+    let base = serve(vec![("/", page(7)), ("/eight", page(8))]);
+    let mut s = Server::start();
+    open(&mut s, &base);
+    let seven = s.tool("snapshot", json!({"session": "t"}));
+    assert!(!seven.contains("links x") && seven.contains("link \"Item 6\""), "{seven}");
+    s.tool("act", json!({"session": "t", "op": "goto", "url": format!("{base}/eight"), "snapshot": false}));
+    let eight = s.tool("snapshot", json!({"session": "t"}));
+    assert!(eight.contains("links x8 (first 3: \"Item 0\", \"Item 1\", \"Item 2\") -> snapshot root=e") && !eight.contains("\"Item 7\""), "{eight}");
+}
+
+#[test]
+fn a_changed_link_in_a_run_shows_on_its_own_line() {
+    let links: String = (0..10).map(|i| format!("<li><a href=\"/p{i}\">Item {i}</a></li>")).collect();
+    let page = format!("<!doctype html><title>t</title><body><button onclick=\"document.querySelectorAll('a')[5].textContent='Renamed'\">Go</button><ul>{links}</ul></body>");
+    let base = serve(vec![("/", page)]);
+    let mut s = Server::start();
+    open(&mut s, &base);
+    let first = s.tool("snapshot", json!({"session": "t"}));
+    assert!(first.contains("links x10"), "{first}");
+    s.tool("act", json!({"session": "t", "op": "click", "loc": "role=button name=\"Go\"", "snapshot": false}));
+    let out = s.tool("snapshot", json!({"session": "t"}));
+    assert!(out.contains("*[e") && out.contains("link \"Renamed\"") && !out.contains("links x"), "{out}");
+}
+
+#[test]
+fn root_and_mode_all_do_not_fold() {
+    let base = serve(vec![("/", wiki_page())]);
+    let mut s = Server::start();
+    open(&mut s, &base);
+    let out = s.tool("snapshot", json!({"session": "t", "max_chars": 1_000_000}));
+    let root = &fold_roots(&out)[0];
+    let run = s.tool("snapshot", json!({"session": "t", "root": root, "max_chars": 1_000_000}));
+    assert!(!run.contains("links x") && run.contains("Page 0-299 of the portal"), "{run}");
+    let all = s.tool("snapshot", json!({"session": "t", "mode": "all", "max_chars": 1_000_000}));
+    assert!(!all.contains("links x") && all.contains("Page 5-299 of the portal"), "{all}");
 }

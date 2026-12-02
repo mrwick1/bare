@@ -780,14 +780,14 @@ fn a_cut_snapshot_says_what_was_cut_and_offset_reaches_it() {
     let mut s = Server::start();
     let (r, error) = s.tool("open", json!({"url": format!("{base}/"), "snapshot": false, "timeout_ms": 30000}));
     assert!(!error, "{r}");
-    let (r, _) = s.tool("snapshot", json!({"max_chars": 2000}));
+    let (r, _) = s.tool("snapshot", json!({"mode": "all", "max_chars": 2000}));
     let r = r.as_str().unwrap().to_string();
     let cut = r.lines().find(|l| l.contains("lines cut")).unwrap_or_else(|| panic!("no cut line in {r}"));
     assert!(cut.contains("lines cut (e") && cut.contains("–e") && cut.contains("offset="), "{cut}");
     let offset: usize = cut.split("offset=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
     // The first cut ref is valid and the page after the offset starts with it.
     let first = cut.split("(e").nth(1).unwrap().split('–').next().unwrap();
-    let (p2, error) = s.tool("snapshot", json!({"max_chars": 2000, "offset": offset}));
+    let (p2, error) = s.tool("snapshot", json!({"mode": "all", "max_chars": 2000, "offset": offset}));
     let p2 = p2.as_str().unwrap();
     assert!(!error && p2.contains(&format!("[e{first}]")), "{first} not in {p2}");
 }
@@ -1260,7 +1260,7 @@ fn opened(s: &mut Server, base: &str) -> String {
 fn act_gives_only_what_changed_and_its_parents() {
     let mut s = Server::start();
     let snap = opened(&mut s, &html_app(TOKENS_PAGE));
-    assert!(snap.contains("link \"Link 29\""), "{snap}");
+    assert!(snap.contains("links x30 (first 3: \"Link 0\", \"Link 1\", \"Link 2\")"), "{snap}");
     let (r, error) = s.tool("act", json!({"op": "click", "ref": ref_of(&snap, "button \"Add\"")}));
     let r = r.as_str().unwrap().to_string();
     assert!(!error && r.starts_with("ok"), "{r}");
@@ -1268,13 +1268,14 @@ fn act_gives_only_what_changed_and_its_parents() {
     // The parent of the new button is there for context; the unchanged links are not.
     assert!(r.contains("button \"Add\""), "{r}");
     assert!(!r.contains("Link 5") && !r.contains("Tokens"), "{r}");
-    assert!(r.len() * 3 < snap.len(), "{} chars of diff for {} of snapshot", r.len(), snap.len());
+    // The outline folds the 30 links to one line, so the diff is shorter than it, but no longer a third of it.
+    assert!(r.len() < snap.len(), "{} chars of diff for {} of snapshot", r.len(), snap.len());
     // A ref of the full snapshot still works on the diff's page, and the new button has a ref of its own.
     let (r2, error) = s.tool("act", json!({"op": "click", "ref": ref_of(&r, "button \"Added\"")}));
     assert!(!error, "{r2}");
     // `diff: false` asks for the whole outline.
     let (r, _) = s.tool("act", json!({"op": "scroll", "diff": false}));
-    assert!(r.as_str().unwrap().contains("link \"Link 29\""), "{r}");
+    assert!(r.as_str().unwrap().contains("links x30 (first 3: \"Link 0\""), "{r}");
     // Nothing changed: say so, in a few characters.
     let (r, _) = s.tool("act", json!({"op": "scroll"}));
     let r = r.as_str().unwrap();
@@ -1296,7 +1297,10 @@ fn a_snapshot_marks_changed_lines_too() {
 #[test]
 fn a_snapshot_keeps_each_control_without_the_href_the_links_tool_has() {
     let mut s = Server::start();
-    let snap = opened(&mut s, &html_app(TOKENS_PAGE));
+    opened(&mut s, &html_app(TOKENS_PAGE));
+    // mode all does not fold the run of 30 links.
+    let (snap, _) = s.tool("snapshot", json!({"mode": "all"}));
+    let snap = snap.as_str().unwrap().to_string();
     for i in 0..30 {
         assert!(snap.contains(&format!("link \"Link {i}\"")), "link {i} missing: {snap}");
     }
