@@ -20,6 +20,7 @@ mod devices;
 mod emulation;
 mod metrics;
 mod recovery;
+mod scratch;
 
 use bare_drive::{DownloadState, Downloads};
 use recovery::Failure;
@@ -159,6 +160,7 @@ fn main() {
         _ => return eprintln!("usage: bare-mcp [--stats [FILE]] [--file-root DIR]"),
     }
     bare_net::parallel::limit_malloc_arenas(false);
+    scratch::remove_stale();
     // This thread only reads requests and routes them (`Shared::handle_line`), so `ping`, `tools/list` and `notifications/cancelled` are
     // answered while pages work. A thread writes the replies, one whole line at a time. Each live session has a thread of its own that runs
     // its calls in order and its page between calls (#471): timers, replies and the requests that they start, as in a browser tab. A page
@@ -209,6 +211,7 @@ fn main() {
         shared.handle_line(&line);
     }
     shared.shutdown();
+    scratch::remove_own();
 }
 
 impl Shared {
@@ -497,6 +500,9 @@ fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<Sync
         }
         server.run_job(job, Some(&busy));
         server.publish(&name, &url);
+        if server.live.is_empty() {
+            scratch::trim();
+        }
     }
 }
 
@@ -583,6 +589,7 @@ impl Server {
         }
         // The failure of a step that did not make the call an error: it is only in the structured part, from this call's own report.
         let mut step_failure = None;
+        let mut found = None;
         let done: Result<String, Failure> = match name {
             "run_steps" => self.run_steps(&args),
             "run_suite" => self.run_suite(&args).map_err(Failure::from),
@@ -592,7 +599,7 @@ impl Server {
             "ensure_session" => self.ensure_session(&args),
             "close" => self.close(&args).map_err(Failure::from),
             "snapshot" => self.snapshot(&args).map_err(Failure::from),
-            "find" => self.find(&args),
+            "find" => self.find(&args).map(|(t, s)| { found = s; t }),
             "read" => self.read(&args).map_err(Failure::from),
             "links" => self.links(&args).map_err(Failure::from),
             "downloads" => self.downloads(&args).map_err(Failure::from),
@@ -614,7 +621,17 @@ impl Server {
         match done {
             Ok(text) => match step_failure {
                 Some(f) => json!({"content": [{"type": "text", "text": text}], "structuredContent": recovery::structured(&f, &red)}),
-                None => json!({"content": [{"type": "text", "text": text}]}),
+                None => match found {
+                    // The features reach a client that reads only the content, such as the benchmark, as a second block.
+                    Some(status) => {
+                        let mut content = vec![json!({"type": "text", "text": text})];
+                        if status.get("features").is_some() {
+                            content.push(json!({"type": "text", "text": status.to_string()}));
+                        }
+                        json!({"content": content, "structuredContent": status})
+                    }
+                    None => json!({"content": [{"type": "text", "text": text}]}),
+                },
             },
             Err(f) => fail(f, &red),
         }
@@ -1047,7 +1064,7 @@ impl Server {
         Ok((live.red.clean(&out), changes))
     }
 
-    fn find(&mut self, args: &Value) -> Result<String, Failure> {
+    fn find(&mut self, args: &Value) -> Result<(String, Option<Value>), Failure> {
         let get = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
         let exact = args.get("exact").and_then(Value::as_bool) == Some(true);
         let t = |v: String| if exact { Text::Is(v) } else { Text::Has(v) };
@@ -1061,8 +1078,10 @@ impl Server {
             Locator::Placeholder(t(v))
         } else if let Some(v) = get("css") {
             Locator::Css(v)
+        } else if args.get("query").is_some() {
+            Locator::Css(snap::ANY_CONTROL.into())
         } else {
-            return Err("give one of role (with name), label, text, placeholder or css".into());
+            return Err("give one of role (with name), label, text, placeholder, css or query".into());
         };
         // With another locator, css is the part of the page to look in.
         let css_scope = get("css").filter(|_| !matches!(loc, Locator::Css(_)));
@@ -1085,12 +1104,12 @@ impl Server {
         live.ranked.clear();
         let frame = frame_arg(args);
         let at = match &scope { Some(snap::FindScope::Ref(r)) => Some(*r), _ => None };
-        let (out, ranked) = live.session.with_refs(move |p, refs| {
+        let (out, ranked, info) = live.session.with_refs(move |p, refs| {
             snap::scoped(p, refs, frame.as_deref(), at, &mut |p, refs| snap::find(p, refs, &loc, css_scope.as_deref(), scope.as_ref(), max, rank.as_ref().map(|(q, w)| (q.as_str(), *w))))
         })???;
         live.ranked.extend(ranked);
         let out = live.red.clean(&out);
-        Ok(self.with_late(args, out)?)
+        Ok((self.with_late(args, out)?, info.map(|i| ranking::status(&i))))
     }
 
     fn read(&mut self, args: &Value) -> Result<String, String> {
@@ -1694,7 +1713,9 @@ impl Server {
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
             Ok((r, false)) | Err(r) => {
-                self.live.remove(name);
+                if let Some(l) = self.live.remove(name) {
+                    let _ = l.opt.out.map(std::fs::remove_dir);
+                }
                 Err(r)
             }
         };
@@ -2166,7 +2187,7 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page from its snapshot line: f1, or f1>f2. The call works on that page."}, "role": {"type": "string"}, "name": {"type": "string"}, "label": {"type": "string"}, "text": {"type": "string"}, "placeholder": {"type": "string"}, "css": {"type": "string"}, "exact": {"type": "boolean"}, "scope": {"description": "A live ref or an exact role and name. If several containers match, failure.scope_refs gives up to five.", "oneOf": [
                 {"type": "object", "properties": {"ref": {"type": "string", "pattern": "^e[0-9]+$"}}, "required": ["ref"], "additionalProperties": false},
                 {"type": "object", "properties": {"role": {"enum": ["row", "form", "dialog", "region"]}, "name": {"type": "string"}}, "required": ["role", "name"], "additionalProperties": false}
-            ]}, "query": {"type": "string", "description": "Rank up to five visible locator matches using this task phrase."}, "max_chars": {"type": "integer"}}},
+            ]}, "query": {"type": "string", "description": "Rank up to five visible matches of the locator using this task phrase; alone, it ranks the controls of the page. The reply has match_status: supported, ambiguous (with the leading matches and the row, form or dialog around each) or insufficient_evidence (no match shares a word with the query)."}, "max_chars": {"type": "integer"}}},
         },
         {
             "name": "read",

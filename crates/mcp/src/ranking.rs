@@ -1,5 +1,23 @@
 //! Optional local weights and numeric feedback for ranked find.
+use bare_drive::snap::MatchInfo;
+use serde_json::{Value, json};
 use std::io::{self, Write};
+
+/// The structured part of a ranked find. The feature vector of the planned model shows only with `BARE_FIND_DEBUG` set.
+pub(crate) fn status(info: &MatchInfo) -> Value {
+    let mut out = json!({"match_status": info.status, "top_score": info.top_score});
+    if !info.candidates.is_empty() {
+        out["candidates"] = info.candidates.iter().map(|(r, name, place)| json!({"ref": format!("e{r}"), "name": name, "context": place})).collect();
+    }
+    if std::env::var_os("BARE_FIND_DEBUG").is_some_and(|v| !v.is_empty()) {
+        let f = &info.features;
+        out["features"] = json!({
+            "role_overlap": f.role_overlap, "name_overlap": f.name_overlap, "context_overlap": f.context_overlap,
+            "margin": f.margin, "tied_best": f.tied_best, "candidates": f.candidates, "coverage": f.coverage, "exact_name": f.exact_name as u8,
+        });
+    }
+    out
+}
 
 pub(crate) fn weights() -> Result<[f64; 3], String> {
     let Some(path) = std::env::var_os("BARE_RANK_MODEL") else {
