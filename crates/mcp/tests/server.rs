@@ -108,14 +108,14 @@ fn a_live_session_runs_the_journey_one_line_at_a_time() {
     let (rep, error) = s.tool("open", args);
     assert!(!error && rep["ok"] == true, "{rep}");
     for (n, line) in lines.enumerate() {
-        let (rep, error) = s.tool("step", json!({"steps": line}));
+        let (rep, error) = s.tool("step", json!({"steps": line, "report": true}));
         assert!(!error && rep["ok"] == true, "{line}: {rep}");
         // Each call gives only its own step, numbered after the steps before it.
         let got = rep["steps"].as_array().unwrap();
         assert_eq!(got.len(), 1, "{rep}");
         assert_eq!(got[0]["line"], n + 2);
     }
-    let (rep, error) = s.tool("close", json!({}));
+    let (rep, error) = s.tool("close", json!({"report": true}));
     assert!(!error && rep["steps"].as_array().unwrap().is_empty(), "{rep}");
     let (rep, error) = s.tool("step", json!({"steps": "reload"}));
     assert!(error, "{rep}");
@@ -127,14 +127,14 @@ fn a_failed_step_keeps_the_session_open() {
     let (_, mut args) = journey("fail");
     args["url"] = json!(format!("{}/", args["vars"]["BASE"].as_str().unwrap()));
     s.tool("open", args);
-    let (rep, error) = s.tool("step", json!({"steps": "timeout 300\nexpect css=\"#nothing-here\" visible\nexpect url~\"/login\""}));
+    let (rep, error) = s.tool("step", json!({"steps": "timeout 300\nexpect css=\"#nothing-here\" visible\nexpect url~\"/login\"", "report": true}));
     assert!(!error, "{rep}");
     assert_eq!(rep["ok"], false);
     assert_eq!(rep["failure"]["line"], 3, "{rep}");
     assert_eq!(rep["failure"]["kind"], "not_found", "{rep}");
     // The line after the failure did not run; the next call runs on the same page.
     assert_eq!(rep["steps"].as_array().unwrap().len(), 2);
-    let (rep, _) = s.tool("step", json!({"steps": "expect url~\"/login\""}));
+    let (rep, _) = s.tool("step", json!({"steps": "expect url~\"/login\"", "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
 }
 
@@ -187,14 +187,14 @@ fn ensure_session_logs_in_once_and_then_restores_from_memory() {
     let (rep, error) = s.tool("ensure_session", args.clone());
     assert!(!error && rep["ok"] == true && rep["session"] == "created", "{rep}");
     // The live page is logged in.
-    let (rep, _) = s.tool("step", json!({"steps": "expect js \"sessionStorage.getItem('token') !== null\""}));
+    let (rep, _) = s.tool("step", json!({"steps": "expect js \"sessionStorage.getItem('token') !== null\"", "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
     let (rep, error) = s.tool("ensure_session", args);
     assert!(!error && rep["ok"] == true && rep["session"] == "restored", "{rep}");
     // Only the check ran: no `type` step.
     let kinds: Vec<String> = rep["steps"].as_array().unwrap().iter().map(|x| x.to_string()).collect();
     assert!(kinds.iter().all(|k| !k.contains("type")), "{rep}");
-    let (rep, _) = s.tool("step", json!({"steps": "expect js \"sessionStorage.getItem('token') !== null\""}));
+    let (rep, _) = s.tool("step", json!({"steps": "expect js \"sessionStorage.getItem('token') !== null\"", "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
 }
 
@@ -251,7 +251,7 @@ fn save_state_writes_a_private_file_and_open_restores_a_name() {
     s.forbid.push(token);
     let (rep, error) = s.tool("open", json!({"url": args["url"], "vars": args["vars"], "state": "n2", "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
-    let (rep, _) = s.tool("step", json!({"steps": CHECK}));
+    let (rep, _) = s.tool("step", json!({"steps": CHECK, "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
     let (rep, error) = s.tool("open", json!({"url": args["url"], "state": "nope"}));
     assert!(error && rep.as_str().unwrap().contains("nope"), "{rep}");
@@ -270,7 +270,7 @@ fn open_reads_a_named_session_from_its_file_in_a_new_server() {
     let mut s = Server::start();
     let (rep, error) = s.tool("open", json!({"url": args["url"], "vars": args["vars"], "state": "f", "file": file.to_str().unwrap(), "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
-    let (rep, _) = s.tool("step", json!({"steps": CHECK}));
+    let (rep, _) = s.tool("step", json!({"steps": CHECK, "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
     // No file and no session in memory: still an error that names the session.
     let (rep, error) = s.tool("open", json!({"url": args["url"], "state": "g", "file": "/nonexistent/state.json"}));
@@ -288,7 +288,7 @@ fn a_shot_right_after_open_shows_the_loaded_page() {
     let want = std::fs::read(format!("{}/want.png", rep["out"].as_str().unwrap())).unwrap();
     let (rep, error) = s.tool("open", json!({"url": url, "timeout_ms": 30000, "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
-    let (rep, error) = s.tool("step", json!({"steps": "shot got"}));
+    let (rep, error) = s.tool("step", json!({"steps": "shot got", "report": true}));
     assert!(!error && rep["ok"] == true, "{rep}");
     let got = std::fs::read(format!("{}/got.png", rep["out"].as_str().unwrap())).unwrap();
     assert!(got == want, "the picture after open is not the picture of the loaded page ({} and {} bytes)", got.len(), want.len());
@@ -780,14 +780,14 @@ fn a_cut_snapshot_says_what_was_cut_and_offset_reaches_it() {
     let mut s = Server::start();
     let (r, error) = s.tool("open", json!({"url": format!("{base}/"), "snapshot": false, "timeout_ms": 30000}));
     assert!(!error, "{r}");
-    let (r, _) = s.tool("snapshot", json!({"max_chars": 2000}));
+    let (r, _) = s.tool("snapshot", json!({"mode": "all", "max_chars": 2000}));
     let r = r.as_str().unwrap().to_string();
     let cut = r.lines().find(|l| l.contains("lines cut")).unwrap_or_else(|| panic!("no cut line in {r}"));
     assert!(cut.contains("lines cut (e") && cut.contains("–e") && cut.contains("offset="), "{cut}");
     let offset: usize = cut.split("offset=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
     // The first cut ref is valid and the page after the offset starts with it.
     let first = cut.split("(e").nth(1).unwrap().split('–').next().unwrap();
-    let (p2, error) = s.tool("snapshot", json!({"max_chars": 2000, "offset": offset}));
+    let (p2, error) = s.tool("snapshot", json!({"mode": "all", "max_chars": 2000, "offset": offset}));
     let p2 = p2.as_str().unwrap();
     assert!(!error && p2.contains(&format!("[e{first}]")), "{first} not in {p2}");
 }
@@ -1260,7 +1260,7 @@ fn opened(s: &mut Server, base: &str) -> String {
 fn act_gives_only_what_changed_and_its_parents() {
     let mut s = Server::start();
     let snap = opened(&mut s, &html_app(TOKENS_PAGE));
-    assert!(snap.contains("link \"Link 29\""), "{snap}");
+    assert!(snap.contains("links x30 (first 3: \"Link 0\", \"Link 1\", \"Link 2\")"), "{snap}");
     let (r, error) = s.tool("act", json!({"op": "click", "ref": ref_of(&snap, "button \"Add\"")}));
     let r = r.as_str().unwrap().to_string();
     assert!(!error && r.starts_with("ok"), "{r}");
@@ -1268,13 +1268,14 @@ fn act_gives_only_what_changed_and_its_parents() {
     // The parent of the new button is there for context; the unchanged links are not.
     assert!(r.contains("button \"Add\""), "{r}");
     assert!(!r.contains("Link 5") && !r.contains("Tokens"), "{r}");
-    assert!(r.len() * 3 < snap.len(), "{} chars of diff for {} of snapshot", r.len(), snap.len());
+    // The outline folds the 30 links to one line, so the diff is shorter than it, but no longer a third of it.
+    assert!(r.len() < snap.len(), "{} chars of diff for {} of snapshot", r.len(), snap.len());
     // A ref of the full snapshot still works on the diff's page, and the new button has a ref of its own.
     let (r2, error) = s.tool("act", json!({"op": "click", "ref": ref_of(&r, "button \"Added\"")}));
     assert!(!error, "{r2}");
     // `diff: false` asks for the whole outline.
     let (r, _) = s.tool("act", json!({"op": "scroll", "diff": false}));
-    assert!(r.as_str().unwrap().contains("link \"Link 29\""), "{r}");
+    assert!(r.as_str().unwrap().contains("links x30 (first 3: \"Link 0\""), "{r}");
     // Nothing changed: say so, in a few characters.
     let (r, _) = s.tool("act", json!({"op": "scroll"}));
     let r = r.as_str().unwrap();
@@ -1296,7 +1297,10 @@ fn a_snapshot_marks_changed_lines_too() {
 #[test]
 fn a_snapshot_keeps_each_control_without_the_href_the_links_tool_has() {
     let mut s = Server::start();
-    let snap = opened(&mut s, &html_app(TOKENS_PAGE));
+    opened(&mut s, &html_app(TOKENS_PAGE));
+    // mode all does not fold the run of 30 links.
+    let (snap, _) = s.tool("snapshot", json!({"mode": "all"}));
+    let snap = snap.as_str().unwrap().to_string();
     for i in 0..30 {
         assert!(snap.contains(&format!("link \"Link {i}\"")), "link {i} missing: {snap}");
     }
@@ -2658,7 +2662,7 @@ fn act_fill_inserts_the_text_as_one_edit_with_no_keys() {
     assert!(!error, "{r}");
     let (v, _) = s.tool("eval", json!({"js": "document.getElementById('n').value === '5'"}));
     assert_eq!(v, json!(true));
-    let (r, error) = s.tool("step", json!({"steps": "fill label=\"Name\" \"\"\nexpect css=\"#a\" value=\"\""}));
+    let (r, error) = s.tool("step", json!({"steps": "fill label=\"Name\" \"\"\nexpect css=\"#a\" value=\"\"", "report": true}));
     assert!(!error && r["ok"] == true, "{r}");
     // `last_key`: the head is one edit, the last character is a typed key (keydown, keypress, keyup).
     let _ = s.tool("eval", json!({"js": "window.keys = 0; window.inputs = 0"}));
@@ -2676,16 +2680,16 @@ fn busy_page(_: &str, _: &str, _: &str, _: Option<&str>) -> (u16, &'static str, 
 fn a_timeout_line_ends_with_its_step_call() {
     let mut s = Server::start();
     s.tool("open", json!({"url": common::serve_route(busy_page), "timeout_ms": 500}));
-    let (rep, _) = s.tool("step", json!({"steps": "timeout 6000"}));
+    let (rep, _) = s.tool("step", json!({"steps": "timeout 6000", "report": true}));
     assert_eq!(rep["ok"], true, "{rep}");
     // The session default (500 ms) is back: a failing wait must not take 6 s.
     let t = std::time::Instant::now();
-    let (rep, _) = s.tool("step", json!({"steps": "wait js \"false\""}));
+    let (rep, _) = s.tool("step", json!({"steps": "wait js \"false\"", "report": true}));
     assert_eq!(rep["ok"], false, "{rep}");
     assert!(t.elapsed().as_millis() < 3000, "waited {:?}", t.elapsed());
     // `timeout_ms` of the call sets the limit of that call only.
     let t = std::time::Instant::now();
-    let (rep, _) = s.tool("step", json!({"steps": "wait js \"false\"", "timeout_ms": 1500}));
+    let (rep, _) = s.tool("step", json!({"steps": "wait js \"false\"", "timeout_ms": 1500, "report": true}));
     assert_eq!(rep["ok"], false, "{rep}");
     assert!(t.elapsed().as_millis() >= 1400, "waited {:?}", t.elapsed());
     let t = std::time::Instant::now();
