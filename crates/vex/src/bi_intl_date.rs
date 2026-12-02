@@ -21,7 +21,12 @@ pub(super) struct Formatter {
     styles: (u8, u8),
 }
 
-pub(super) fn new(o: &mut Reader<'_>, loc: u8, tags: &[String]) -> R<Formatter> {
+/// The field groups of `required` and `defaults` in [`new`] (ECMA-402 CreateDateTimeFormat): the date fields, the time fields.
+pub(super) const DATE: u8 = 1;
+pub(super) const TIME: u8 = 2;
+
+/// The constructor passes `(DATE | TIME, DATE)`; `Date.prototype.toLocale*String` pass their own groups.
+pub(super) fn new(o: &mut Reader<'_>, loc: u8, tags: &[String], (required, defaults): (u8, u8)) -> R<Formatter> {
     o.locale_matcher()?;
     let calendar = o.unicode_type("calendar")?;
     let numbering = o.unicode_type("numberingSystem")?;
@@ -58,13 +63,22 @@ pub(super) fn new(o: &mut Reader<'_>, loc: u8, tags: &[String]) -> R<Formatter> 
     o.read("formatMatcher", &["basic", "best fit"])?;
     r.date_style = width(o, "dateStyle", STYLES)?;
     r.time_style = width(o, "timeStyle", STYLES)?;
-    let explicit = r.weekday | r.year | r.month | r.day | r.hour | r.minute | r.second | zone_kind | fraction != 0;
+    let date_set = r.weekday | r.year | r.month | r.day != 0;
+    let time_set = r.hour | r.minute | r.second | fraction != 0;
     if r.date_style != 0 || r.time_style != 0 {
-        if explicit {
+        if date_set || time_set || zone_kind != 0 {
             return Err(o.type_error("Date and time styles cannot be combined with fields"));
         }
-    } else if !explicit {
-        (r.year, r.month, r.day) = (intl::NUMERIC, intl::NUMERIC, intl::NUMERIC);
+        if required == DATE && r.time_style != 0 || required == TIME && r.date_style != 0 {
+            return Err(o.type_error(if required == DATE { "Invalid option : timeStyle" } else { "Invalid option : dateStyle" }));
+        }
+    } else if !(required & DATE != 0 && date_set || required & TIME != 0 && time_set) {
+        if defaults & DATE != 0 {
+            (r.year, r.month, r.day) = (intl::NUMERIC, intl::NUMERIC, intl::NUMERIC);
+        }
+        if defaults & TIME != 0 {
+            (r.hour, r.minute, r.second) = (intl::NUMERIC, intl::NUMERIC, intl::NUMERIC);
+        }
     }
     if fraction != 0 && r.second == 0 {
         return Err(o.unsupported("Intl.DateTimeFormat: fractionalSecondDigits without second"));
@@ -101,10 +115,15 @@ pub(super) fn format_to_parts(rt: &mut Realm, this: Value, args: &[Value]) -> R<
     Ok(parts_array(rt, &text, parts.into_iter().map(|(p, end)| (intl::PART_NAMES[p as usize], end))))
 }
 
-fn render(rt: &mut Realm, this: Value, value: Value, mut parts: Option<&mut Vec<(intl::Part, usize)>>) -> R<String> {
+fn render(rt: &mut Realm, this: Value, value: Value, parts: Option<&mut Vec<(intl::Part, usize)>>) -> R<String> {
     let Some(Format::Date(f)) = data(rt, this) else { return rt.type_error("incompatible Intl.DateTimeFormat receiver") };
     let f = Rc::clone(f);
     let t = time_clip(if value.is_undefined() { rt.clock_now_ms() } else { rt.to_number(value)? });
+    text(rt, &f, t, parts)
+}
+
+/// The text of the time value `t` in the format `f`.
+pub(super) fn text(rt: &mut Realm, f: &Formatter, t: f64, mut parts: Option<&mut Vec<(intl::Part, usize)>>) -> R<String> {
     let offset = f.zone.zone.offset((t / 1000.0).floor() as i64);
     let local = fields(t + offset as f64 * 1000.0).ok_or_else(|| range(rt, "Invalid time value"))?;
     let mut text = String::new();

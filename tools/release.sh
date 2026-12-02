@@ -20,7 +20,9 @@ fi
 [[ $next =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "release: bad version '$next'" >&2; exit 1; }
 git rev-parse -q --verify "refs/tags/$next" >/dev/null && { echo "release: $next exists" >&2; exit 1; }
 
-gh auth switch --user mrwick1 >/dev/null 2>&1 || true
+# Pin the personal account for this run. Other sessions switch the global gh account at any time.
+GH_TOKEN=$(gh auth token --user mrwick1) || { echo "release: no gh login for mrwick1" >&2; exit 1; }
+export GH_TOKEN
 git tag -a "$next" -m "$next" origin/main
 git push -q origin "refs/tags/$next"
 echo "release: $next tagged at $(git rev-parse --short origin/main)"

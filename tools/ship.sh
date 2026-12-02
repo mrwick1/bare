@@ -34,7 +34,9 @@ if ((${#packages[@]})); then
 fi
 t
 
-gh auth switch --user mrwick1 >/dev/null 2>&1 || true
+# Pin the personal account for this run. Other sessions switch the global gh account at any time.
+GH_TOKEN=$(gh auth token --user mrwick1) || { echo "ship: no gh login for mrwick1" >&2; exit 1; }
+export GH_TOKEN
 git push -q -u origin "$branch"
 gh pr view "$branch" --json number >/dev/null 2>&1 || gh pr create --fill --base main --head "$branch"
 gh pr merge "$branch" --merge
