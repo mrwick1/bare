@@ -199,6 +199,19 @@ fn constructor<const K: usize>(rt: &mut Realm) -> Value {
     ctor.value()
 }
 
+/// `Date.prototype.toLocaleString` (`kind` 0), `toLocaleDateString` (1) and `toLocaleTimeString` (2) with locales or options: the
+/// text of `Intl.DateTimeFormat(locales, options)` with the fields of the method as defaults (ECMA-402). `t` is not NaN.
+pub(crate) fn date_locale_text(rt: &mut Realm, t: f64, kind: u8, locales_arg: Value, options: Value) -> R<String> {
+    let tags = match DEFAULT_TAG.with(|t| t.borrow().clone()) {
+        Some(t) if locales_arg.is_undefined() => vec![t],
+        _ => locales(rt, locales_arg)?,
+    };
+    let loc = tags.iter().find_map(|t| intl::lookup(t)).unwrap_or(0);
+    let need = [date::DATE | date::TIME, date::DATE, date::TIME][kind as usize];
+    let f = date::new(&mut Reader::new(rt, options, TAGS[DATE])?, loc, &tags, (need, need))?;
+    date::text(rt, &f, t, None)
+}
+
 fn string(rt: &mut Realm, v: Value) -> R<String> {
     let s = rt.to_str(v)?;
     let s = rt.flat(s);
@@ -376,7 +389,7 @@ fn construct<const K: usize>(rt: &mut Realm, _: Value, args: &[Value]) -> R<Valu
     let mut opts = Reader::new(rt, arg(args, 1), TAGS[K])?;
     let data = match K {
         COLL => Format::Collator(collator(&mut opts, &tags)?),
-        DATE => Format::Date(Rc::new(date::new(&mut opts, loc, &tags)?)),
+        DATE => Format::Date(Rc::new(date::new(&mut opts, loc, &tags, (date::DATE | date::TIME, date::DATE))?)),
         NAMES => {
             if !opts.opts.is_undefined() && Realm::obj(opts.opts).is_none() {
                 return Err(opts.type_error("Intl.DisplayNames options must be an object"));
