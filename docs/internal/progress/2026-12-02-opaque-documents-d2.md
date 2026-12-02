@@ -39,8 +39,8 @@ Base: origin/main `d1785f7a`. New: this branch, merged with the same main. Relea
 | resources_load small 1      | 7197414    | 7172033    | -0.353% |
 | navigation_load url 10      | 1071619843 | 1069064940 | -0.238% |
 | navigation_load subclass 10 | 396093845  | 396582746  | +0.123% |
-| navigation_load subclass 1  |            |            | +0.090% |
-| navigation_load iterate 10  |            |            | +0.078% |
+| navigation_load subclass 1 | 44470009 | 44510234 | +0.090% |
+| navigation_load iterate 10 | 2727981437 | 2730121705 | +0.078% |
 
 ## Not tested
 
