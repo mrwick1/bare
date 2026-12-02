@@ -569,6 +569,8 @@ mod agent_open_tests;
 #[cfg(test)]
 mod browser_doc_blank_tests;
 #[cfg(test)]
+mod browser_doc_data_tests;
+#[cfg(test)]
 mod browser_broadcast_pages_tests;
 #[cfg(test)]
 mod browser_message_queue_gc_tests;

@@ -594,6 +594,10 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
     if crate::browser_doc_url::is_blank(url) {
         return Ok(DocumentResponse { url: url.to_string(), html: String::new(), status: 200, isolation_requested: None, popup_allowed: false });
     }
+    // A `data:` document is its URL: no request, no cookie, no redirect.
+    if crate::browser_doc_url::is_data(url) {
+        return crate::browser_doc_url::data_document(url);
+    }
     let (bare, fragment) = match url.split_once('#') {
         Some((b, f)) => (b, Some(f.to_string())),
         None => (url, None),

@@ -202,7 +202,8 @@ pub(crate) fn parse_any(input: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
     }
     let s = clean(input);
     let s = s.trim_matches(|c: char| c <= ' ');
-    if s.contains('\\') {
+    // A backslash is a path separator in a special URL, so it stays gated. In a `data:` URL it is a plain character of the body (a script holds `\n`).
+    if s.contains('\\') && !crate::browser_doc_url::is_data(s) {
         return Err(UErr::Gate("backslash in a URL"));
     }
     let (rest, frag) = match s.split_once('#') {
