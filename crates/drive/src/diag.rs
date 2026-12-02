@@ -36,19 +36,23 @@ impl History {
     }
 
     /// The console entries (not older than the last call when `since_last`), at most `max`, newest last. `level` is `error`, `warn` (and
-    /// errors) or `all`.
-    pub fn console(&mut self, level: &str, since_last: bool, max: usize) -> Vec<String> {
+    /// errors) or `all`. With `peek` the call does not move the position that a later `since_last` call reads from.
+    pub fn console(&mut self, level: &str, since_last: bool, peek: bool, max: usize) -> Vec<String> {
         let from = if since_last { self.seen_logs } else { 0 };
-        self.seen_logs = self.n;
+        if !peek {
+            self.seen_logs = self.n;
+        }
         let mut out: Vec<String> = self.logs.iter().filter(|(i, l)| *i > from && wanted(level, l.level)).map(|(_, l)| format!("{} {}", l.level, short(&l.text, 300))).collect();
         cut(&mut out, max);
         out
     }
 
-    /// The network records (not older than the last call when `since_last`), at most `max`.
-    pub fn network(&mut self, failed_only: bool, contains: Option<&str>, since_last: bool, max: usize) -> Vec<String> {
+    /// The network records (not older than the last call when `since_last`), at most `max`. `peek`: as for `console`.
+    pub fn network(&mut self, failed_only: bool, contains: Option<&str>, since_last: bool, peek: bool, max: usize) -> Vec<String> {
         let from = if since_last { self.seen_net } else { 0 };
-        self.seen_net = self.n;
+        if !peek {
+            self.seen_net = self.n;
+        }
         let mut out: Vec<String> = self.net.iter().filter(|(i, r)| *i > from && (!failed_only || failed(r)) && contains.is_none_or(|c| r.url.contains(c))).map(|(_, r)| line(r)).collect();
         cut(&mut out, max);
         out
@@ -176,6 +180,54 @@ pub struct Facts {
     pub cpu_ms: f64,
     /// What the page waits for (`Page::pending`).
     pub pending: Vec<bare::page::Waiting>,
+    /// The lines of the `facts:` section (`facts`).
+    pub facts: Vec<String>,
+}
+
+/// The URL without its query and fragment.
+fn origin_path(u: &str) -> &str {
+    u.split(['?', '#']).next().unwrap_or(u)
+}
+
+/// The `facts:` lines of a page: what it loaded and what it waits for, with no query or fragment in a URL. At most 8 KiB.
+pub fn facts(p: &mut bare::page::Page) -> Vec<String> {
+    use bare::page::RenderState;
+    let mut out = Vec::new();
+    let (n, loads) = p.loads();
+    out.push(format!("documents {n}"));
+    for (i, l) in loads.iter().enumerate() {
+        out.push(format!("  document {}: {l}", i + 1));
+    }
+    out.push(format!("url {}", origin_path(&p.url().unwrap_or_default())));
+    out.push(match p.render_state() {
+        RenderState::Ok => "render ok".to_string(),
+        RenderState::NoFrame => "render: no frame yet".to_string(),
+        RenderState::WaitingSheet(t) => format!("render waiting for stylesheet ({} ms)", t.as_millis()),
+        RenderState::Failed(e) => format!("render error: {}", short(e.strip_prefix("render: ").unwrap_or(&e), 200)),
+    });
+    let (sheets, more) = p.missing_sheets();
+    for h in sheets.iter().take(20) {
+        out.push(format!("stylesheet missing {}", short(origin_path(h), 200)));
+    }
+    if more || sheets.len() > 20 {
+        out.push("stylesheet (+ more)".into());
+    }
+    if let Some(t) = p.layout_age() {
+        out.push(format!("frame age {} ms", t.as_millis()));
+    }
+    let socks = p.sockets();
+    for (u, t) in socks.iter().take(20) {
+        out.push(format!("socket {} ({} s)", short(origin_path(u), 200), t.as_secs()));
+    }
+    if socks.len() > 20 {
+        out.push(format!("socket (+{} more)", socks.len() - 20));
+    }
+    let mut size = 0;
+    out.retain(|l| {
+        size += l.len() + 1;
+        size <= 8 << 10
+    });
+    out
 }
 
 fn base(u: &str) -> &str {
@@ -234,6 +286,9 @@ pub fn report(h: &History, f: &Facts, clean: &dyn Fn(&str) -> String) -> String 
         out.push("render: no visible text and no control".into());
     }
     out.push(format!("size: {} DOM nodes, page thread CPU {:.0} ms", f.nodes, f.cpu_ms));
+    if !f.facts.is_empty() {
+        out.push(format!("facts:\n{}", f.facts.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")));
+    }
     let net_only = !bad.is_empty() && bad.iter().all(|r| r.error.is_some());
     let verdict = if let Some(n) = f.load_error.as_deref().and_then(|e| e.strip_prefix("status ")) {
         format!("site problem: the document answered HTTP {n}")
