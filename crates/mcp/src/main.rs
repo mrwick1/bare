@@ -1032,20 +1032,17 @@ impl Server {
         let root = ref_arg(args, "root")?;
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let max = Self::max(args, 12_000);
+        let (frame, frames) = (frame_arg(args), args.get("frames").and_then(Value::as_str).map(snap::Frames::parse).transpose()?.unwrap_or_default());
         let since = since_arg(args)?;
         if since.is_some() && (root.is_some() || offset != 0) {
             return Err("since cannot be combined with root or offset: it diffs the whole outline".into());
         }
+        // After an act on a ref that a frame holds, the diff is the one of that frame.
+        let acted = ref_arg(args, "ref").ok().flatten();
         let live = self.live_mut(args)?;
         let (out, changes) = live.session.with_refs(move |p, refs| {
-            if let Some(since) = since {
-                snap::snapshot_since(p, refs, mode, since, max).map(|out| (out, None))
-            } else if summarize {
-                snap::snapshot_with_changes(p, refs, mode, root, offset, max, diff)
-            } else {
-                snap::snapshot(p, refs, mode, root, offset, max, diff).map(|out| (out, None))
-            }
-        })??;
+            snap::scoped(p, refs, frame.as_deref(), root.or(acted), &mut |p, refs| snap::snapshot_frames(p, refs, mode, root, offset, max, diff, summarize, since, &frames))
+        })???;
         Ok((live.red.clean(&out), changes))
     }
 
@@ -1085,7 +1082,11 @@ impl Server {
         let rank = query.map(|q| ranking::weights().map(|w| (q.to_owned(), w))).transpose()?;
         let live = self.live_mut(args)?;
         live.ranked.clear();
-        let (out, ranked) = live.session.with_refs(move |p, refs| snap::find(p, refs, &loc, css_scope.as_deref(), scope.as_ref(), max, rank.as_ref().map(|(q, w)| (q.as_str(), *w))))??;
+        let frame = frame_arg(args);
+        let at = match &scope { Some(snap::FindScope::Ref(r)) => Some(*r), _ => None };
+        let (out, ranked) = live.session.with_refs(move |p, refs| {
+            snap::scoped(p, refs, frame.as_deref(), at, &mut |p, refs| snap::find(p, refs, &loc, css_scope.as_deref(), scope.as_ref(), max, rank.as_ref().map(|(q, w)| (q.as_str(), *w))))
+        })???;
         live.ranked.extend(ranked);
         let out = live.red.clean(&out);
         Ok(self.with_late(args, out)?)
@@ -1096,7 +1097,8 @@ impl Server {
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let max = Self::max(args, 8_000);
         let live = self.live_mut(args)?;
-        let out = live.session.with_refs(move |p, refs| snap::read(p, refs, root, offset, max))??;
+        let frame = frame_arg(args);
+        let out = live.session.with_refs(move |p, refs| snap::scoped(p, refs, frame.as_deref(), root, &mut |p, refs| snap::read(p, refs, root, offset, max)))???;
         let out = live.red.clean(&out);
         self.with_late(args, out)
     }
@@ -1107,7 +1109,8 @@ impl Server {
         let root = ref_arg(args, "root")?;
         let external = args.get("external").and_then(Value::as_bool).unwrap_or(false);
         let live = self.live_mut(args)?;
-        let out = live.session.with_refs(move |p, refs| snap::links(p, refs, max, text.as_deref(), root, external))??;
+        let frame = frame_arg(args);
+        let out = live.session.with_refs(move |p, refs| snap::scoped(p, refs, frame.as_deref(), root, &mut |p, refs| snap::links(p, refs, max, text.as_deref(), root, external)))???;
         let out = live.red.clean(&out);
         self.with_late(args, out)
     }
@@ -1434,7 +1437,10 @@ impl Server {
         let op = args.get("op").and_then(Value::as_str).unwrap_or("click");
         let target = match (args.get("ref").and_then(Value::as_str), args.get("loc").and_then(Value::as_str)) {
             (Some(r), _) => format!("ref={}", r.trim()),
-            (None, Some(l)) => l.to_string(),
+            (None, Some(l)) => match frame_arg(args) {
+                Some(f) => format!("frame={f} {l}"),
+                None => l.to_string(),
+            },
             (None, None) => String::new(),
         };
         let text = args.get("text").and_then(Value::as_str).unwrap_or("");
@@ -1874,6 +1880,11 @@ fn session_name(args: &Value) -> String {
 }
 
 /// A ref argument: `e7` (or `7`).
+/// The `frame` argument of a call: a frame path as the iframe line of a snapshot names it.
+fn frame_arg(args: &Value) -> Option<String> {
+    args.get("frame").and_then(Value::as_str).map(str::to_string)
+}
+
 /// `since` as (document, revision): the `d1:7` that a reply printed in its `doc: d1 rev 7` line.
 fn since_arg(args: &Value) -> Result<Option<(u32, u32)>, String> {
     let Some(v) = args.get("since").and_then(Value::as_str) else { return Ok(None) };
@@ -2060,7 +2071,7 @@ fn tools() -> Value {
         expect url=\"x\"|url~\"x\", expect title=\"x\"|title~\"x\", expect js \"expression\", expect cookie NAME [absent|value=\"x\"], \
         cookie set NAME VALUE, shot NAME (a PNG in the out folder), timeout MS, \
         route URL_GLOB fulfill [status=N] [header=Name:Value] [body=TEXT|file=PATH] [type=MIME] [method=M] [times=N] | abort [error=failed|refused|timeout|reset|dns] | delay ms=N (the last matching rule wins), unroute [ID|all]. \
-        LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element, or one rendered match among hidden ones; nth=N picks rendered match N (from 0). \
+        LOC: ref=e7 (from snapshot), css=\"...\", role=NAME [name=\"...\"|name~\"...\"], label=\"...\", text=\"...\", placeholder=\"...\"; it must match one element, or one rendered match among hidden ones; nth=N picks rendered match N (from 0). frame=f1 (or f1>f2) before a locator looks in that iframe; a ref from a frame needs none. \
         A step waits for its condition until its time limit; there are no fixed sleeps.";
     json!([
         {
@@ -2113,8 +2124,8 @@ fn tools() -> Value {
         },
         {
             "name": "snapshot",
-            "description": "Read the live page as text: the accessibility outline, one element per line, indented by nesting: [e7] role \"name\" = \"value\" (states). Act with the ref (act ref=e7). * marks an element new or changed since the last snapshot. 8+ links in a row fold into one line: links x576 (first 3: \"A\", \"B\", \"C\") -> snapshot root=e910 lists them; their refs stay valid. Refs stay valid until the page navigates. The reply names doc and revision (doc: d3 rev 5); since=d3:5 returns only the changes. (offscreen) marks a control outside the window: act click scrolls it into view. A table row of plain cells is one line: row: 1 | $3.99 | [e5]. An iframe is one line; its content is not shown. Dialogs and tabs opened since the last reply come first (dialog: confirm \"...\" -> dismissed; opened tab: main~2 URL), also for act, find, read, links and screenshot. Prefer it to a screenshot.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default): controls, headings, landmarks, dialogs, alerts. all: also the text between them."}, "root": {"type": "string", "description": "A ref: the outline of that element only."}, "offset": {"type": "integer", "description": "Skip this many outline lines (the cut line gives the next offset)."}, "max_chars": {"type": "integer", "description": "Default 12000, for the whole reply. A longer outline keeps 80% from the top and 20% from the end; the cut line names the call for the rest."}, "since": {"type": "string", "description": "d1:7 from the last doc: line: only the changes since then. Not with root or offset."}}},
+            "description": "Read the live page as text: the accessibility outline, one element per line, indented by nesting: [e7] role \"name\" = \"value\" (states). Act with the ref (act ref=e7). * marks an element new or changed since the last snapshot. 8+ links in a row fold into one line: links x576 (first 3: \"A\", \"B\", \"C\") -> snapshot root=e910 lists them; their refs stay valid. Refs stay valid until the page navigates. The reply names doc and revision (doc: d3 rev 5); since=d3:5 returns only the changes. (offscreen) marks a control outside the window: act click scrolls it into view. A table row of plain cells is one line: row: 1 | $3.99 | [e5]. An iframe is one line naming its page: [e2] iframe \"Pay\" (frame=f1). snapshot frame=f1 reads it (find, read, links and act take frame= too); frames=f1 or all opens it under its line. Dialogs and tabs opened since the last reply come first (dialog: confirm \"...\" -> dismissed; opened tab: main~2 URL), also for act, find, read, links and screenshot. Prefer it to a screenshot.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page from its snapshot line: f1, or f1>f2. The call works on that page."}, "frames": {"type": "string", "description": "all, or f1,f2: open these iframes under their lines. Default none."}, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default): controls, headings, landmarks, dialogs, alerts. all: also the text between them."}, "root": {"type": "string", "description": "A ref: the outline of that element only."}, "offset": {"type": "integer", "description": "Skip this many outline lines (the cut line gives the next offset)."}, "max_chars": {"type": "integer", "description": "Default 12000, for the whole reply. A longer outline keeps 80% from the top and 20% from the end; the cut line names the call for the rest."}, "since": {"type": "string", "description": "d1:7 from the last doc: line: only the changes since then. Not with root or offset."}}},
         },
         {
             "name": "act",
@@ -2134,12 +2145,12 @@ fn tools() -> Value {
                 "failure": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "next_action": {"type": "string"}, "input_dispatched": {"type": "string", "enum": ["no", "unknown"]}}, "required": ["code", "message", "next_action", "input_dispatched"]}
             }, "required": ["action_status", "page_status", "verification"]},
             "description": "Act on the live page like a user. Returns a receipt (ok or the failure with a hint, errors, navigation, dialogs; a tab the page opens is \"opened tab: main~2 URL\": use session=main~2, end it with close), then the page changes (lines marked *; the whole outline after navigation or diff false). Ops: click (one tap with touch emulation), fill (clears, inserts text as one edit with no key events), type (clears, then one key per character, \\n is Enter; use fill for long text), press (key: Enter, Escape, Tab, Control+a; with ref, on that element), scroll (dy pixels over ref or the page), goto (url), reload, back, forward, wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = option label or value; options: several), check and uncheck (act only when the state differs), hover, dblclick, drag (ref or loc to to_ref or to_loc; HTML drag events for a draggable, link or image source; a drop needs a dragover listener that calls preventDefault), upload (files = local paths; a hidden input needs loc css=\"input[type=file]\"). Waits up to open's timeout_ms.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "corrects": {"type": "string", "description": "A wrong ref from the last ranked find; needs another target ref and a passing expect."}, "expect": {"type": "string", "description": "Postconditions: expect step lines, no JavaScript, e.g. expect title=\"Saved\". A failed check keeps action_status completed: inspect first."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "select: several options."}, "files": {"type": "array", "items": {"type": "string"}, "description": "upload: file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "Default accept."}, "prompt_text": {"type": "string", "description": "Answer of a prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "drag target."}, "to_loc": {"type": "string", "description": "drag target locator."}, "loc": {"type": "string", "description": "Locator instead of ref: role=button name=\"Save\", label=\"Email\", css=\"...\"; nth=N picks match N."}, "text": {"type": "string", "description": "type and fill. Date and time fields take 2026-11-18, 2026-W47, 10:30."}, "last_key": {"type": "boolean", "description": "fill: type the last character as a key (autocomplete)."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true."}, "diff": {"type": "boolean", "description": "Default true. False: the whole outline."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page from its snapshot line: f1, or f1>f2. The call works on that page."}, "corrects": {"type": "string", "description": "A wrong ref from the last ranked find; needs another target ref and a passing expect."}, "expect": {"type": "string", "description": "Postconditions: expect step lines, no JavaScript, e.g. expect title=\"Saved\". A failed check keeps action_status completed: inspect first."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "select: several options."}, "files": {"type": "array", "items": {"type": "string"}, "description": "upload: file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "Default accept."}, "prompt_text": {"type": "string", "description": "Answer of a prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "drag target."}, "to_loc": {"type": "string", "description": "drag target locator."}, "loc": {"type": "string", "description": "Locator instead of ref: role=button name=\"Save\", label=\"Email\", css=\"...\"; nth=N picks match N."}, "text": {"type": "string", "description": "type and fill. Date and time fields take 2026-11-18, 2026-W47, 10:30."}, "last_key": {"type": "boolean", "description": "fill: type the last character as a key (autocomplete)."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true."}, "diff": {"type": "boolean", "description": "Default true. False: the whole outline."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
         },
         {
             "name": "find",
             "description": "Matching elements as snapshot lines with refs. Give role (with name), label, text, placeholder or css. Text matches a part, any case, unless exact. css with another field: only matches inside it. scope narrows the search to a container before ranking.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "role": {"type": "string"}, "name": {"type": "string"}, "label": {"type": "string"}, "text": {"type": "string"}, "placeholder": {"type": "string"}, "css": {"type": "string"}, "exact": {"type": "boolean"}, "scope": {"description": "A live ref or an exact role and name. If several containers match, failure.scope_refs gives up to five.", "oneOf": [
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page from its snapshot line: f1, or f1>f2. The call works on that page."}, "role": {"type": "string"}, "name": {"type": "string"}, "label": {"type": "string"}, "text": {"type": "string"}, "placeholder": {"type": "string"}, "css": {"type": "string"}, "exact": {"type": "boolean"}, "scope": {"description": "A live ref or an exact role and name. If several containers match, failure.scope_refs gives up to five.", "oneOf": [
                 {"type": "object", "properties": {"ref": {"type": "string", "pattern": "^e[0-9]+$"}}, "required": ["ref"], "additionalProperties": false},
                 {"type": "object", "properties": {"role": {"enum": ["row", "form", "dialog", "region"]}, "name": {"type": "string"}}, "required": ["role", "name"], "additionalProperties": false}
             ]}, "query": {"type": "string", "description": "Rank up to five visible locator matches using this task phrase."}, "max_chars": {"type": "integer"}}},
@@ -2147,12 +2158,12 @@ fn tools() -> Value {
         {
             "name": "read",
             "description": "The rendered text of the page or of one element (ref), one line per block, in pages of max_chars (default 8000) from offset.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "ref": {"type": "string"}, "offset": {"type": "integer"}, "max_chars": {"type": "integer"}}},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page, as its snapshot line names it: f1, or f1>f2 for a frame in a frame. The call then works on that page: its own refs, its own outline."}, "ref": {"type": "string"}, "offset": {"type": "integer"}, "max_chars": {"type": "integer"}}},
         },
         {
             "name": "links",
             "description": "The links of the page: ref, text, URL (the full URL with a text or root filter, else a path for a link on the origin of the page; only ad tracking parameters such as utm_* and fbclid are cut, every other part is exact) and the nearest landmark, such as (navigation \"Top\") or (contentinfo), when a link is in one. To get the URL of one named link, filter: links {text: \"Repository\"}. Filters combine.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "text": {"type": "string", "description": "Only links whose text or URL holds this text (any case)."}, "root": {"type": "string", "description": "A ref: only the links inside that element, or the link itself."}, "external": {"type": "boolean", "description": "True: only links to another origin."}, "max_chars": {"type": "integer"}}},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "An iframe page, as its snapshot line names it: f1, or f1>f2 for a frame in a frame. The call then works on that page: its own refs, its own outline."}, "text": {"type": "string", "description": "Only links whose text or URL holds this text (any case)."}, "root": {"type": "string", "description": "A ref: only the links inside that element, or the link itself."}, "external": {"type": "boolean", "description": "True: only links to another origin."}, "max_chars": {"type": "integer"}}},
         },
         {
             "name": "screenshot",
