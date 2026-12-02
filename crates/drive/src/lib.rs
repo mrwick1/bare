@@ -18,3 +18,5 @@ pub use bare::profile;
 mod state_permissions_tests;
 #[cfg(test)]
 mod steps_notification_tests;
+#[cfg(test)]
+mod diag_body_tests;

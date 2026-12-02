@@ -101,7 +101,46 @@ fn line(r: &Rec) -> String {
         (Some(e), _) => short(e, 120),
         (None, s) => s.to_string(),
     };
-    format!("{what} {} {} {}B {:.0}ms", kind(&r.url), crate::run::safe_url(&r.url), r.bytes, (r.ttfb + r.body) as f64 / 1000.0)
+    format!("{what} {} {} {}B {:.0}ms #{}", kind(&r.url), crate::run::safe_url(&r.url), r.bytes, (r.ttfb + r.body) as f64 / 1000.0, r.id)
+}
+
+/// The URL of request `id`, while the history still holds its record.
+fn url_of(h: &History, id: u64) -> Option<&str> {
+    h.recs().rfind(|r| r.id == id).map(|r| r.url.as_str())
+}
+
+/// Is the part text? By its type, or by its bytes: no NUL in the first 4 KiB, and UTF-8 (a cut at the end of a character is fine).
+fn is_text(content_type: &str, bytes: &[u8]) -> bool {
+    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let typed = ct.starts_with("text/") || ct.ends_with("+json") || ct.ends_with("+xml")
+        || matches!(ct.as_str(), "application/json" | "application/xml" | "application/javascript" | "application/x-www-form-urlencoded");
+    typed || (!bytes[..bytes.len().min(4096)].contains(&0) && std::str::from_utf8(bytes).map_or_else(|e| e.error_len().is_none(), |_| true))
+}
+
+/// The body of request `id` that the capture holds (`network body=N`): a head line, then the text from `offset`, at most `max` bytes, or for
+/// a binary part its size and hash. The caller cleans the text of secrets.
+pub fn body(h: &History, capture: &bare_net::capture::Capture, id: u64, request: bool, max: usize, offset: usize) -> Result<String, String> {
+    let e = capture.get(id)?;
+    let side = if request { "request" } else { "response" };
+    let part = if request { e.req.as_ref() } else { e.res.as_ref() }.ok_or_else(|| format!("#{id} has no {side} body{}", if request { "" } else { " (it did not end yet, or it came from the cache)" }))?;
+    let state = if part.truncated() || !part.ended { "cut" } else { "complete" };
+    let mut out = format!("#{id} {} {} {} {} {}B {state}", e.method, crate::run::safe_url(url_of(h, id).unwrap_or("?")), e.status, if part.content_type.is_empty() { "-" } else { &part.content_type }, part.total);
+    let kept = part.bytes.len();
+    if part.truncated() {
+        out += &format!(" (capture kept the first {kept} B; max_bytes of capture)");
+    }
+    if !is_text(&part.content_type, &part.bytes) {
+        out += &format!("\nbinary {kept} bytes fnv1a64={:016x}", bare_net::replay::fnv(&part.bytes));
+        return Ok(out);
+    }
+    let from = offset.min(kept);
+    let to = kept.min(from.saturating_add(max));
+    out += "\n";
+    out += &String::from_utf8_lossy(&part.bytes[from..to]);
+    if to < kept {
+        out += &format!("\n... {} more bytes: call again with offset={to}", kept - to);
+    }
+    Ok(out)
 }
 
 /// The kind of a request, from its URL: a record does not keep the kind of its caller.
