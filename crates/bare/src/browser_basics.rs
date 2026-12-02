@@ -92,7 +92,7 @@ pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, key: &str) -> R<E, ()> 
     match key {
         "DOMException" => crate::browser::define_window(d, it, key).map(|_| ()),
         "fonts" | "FontFace" => crate::browser_fonts::define(d, it),
-        "devicePixelRatio" => data(it, g, E::num(1.0)),
+        "devicePixelRatio" => data(it, g, E::num(d.emu.borrow().as_ref().and_then(|e| e.device_scale_factor).map_or(1.0, f64::from))),
         "screenX" | "screenY" => data(it, g, E::num(0.0)),
         "crossOriginIsolated" => getter(d, it, g, &[key], |d, s, _, _| Ok(s.boolean(d.agent_cluster.get().is_some())), false),
         "closed" => data(it, g, E::bool_raw(false)),
@@ -361,15 +361,26 @@ fn post_message<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: A
 
 // ---------------------------------------------------------------------------------------------- navigator
 
+/// `appVersion` and `maxTouchPoints`: the two data properties that the emulation changes (`emulation.rs`).
+pub(crate) fn nav_emulated<E: Eng>(d: &Dom<E>, it: &mut E::Vm, np: E::Obj) -> R<E, ()> {
+    let emu = d.emu.borrow().clone();
+    let ua = emu.as_ref().and_then(|e| e.user_agent.as_deref()).unwrap_or(crate::browser_web::USER_AGENT);
+    let (k, v) = (d.key(it, "appVersion")?, d.js_str(it, ua.trim_start_matches("Mozilla/"))?);
+    it.define_data(np, k, v, false, true, true)?;
+    let k = d.key(it, "maxTouchPoints")?;
+    it.define_data(np, k, E::num(if emu.is_some_and(|e| e.touch()) { 5.0 } else { 0.0 }), false, true, true)
+}
+
 /// The names of `navigator` that this file adds, on its prototype `np`. `this` is checked with `check` (the one of `browser_web.rs`).
 pub(crate) fn navigator<E: Eng>(d: &Dom<E>, it: &mut E::Vm, np: E::Obj) -> R<E, ()> {
     // Read-only data properties, not getters: a write fails as it does for an accessor with no setter.
-    let strings = [("vendor", "Google Inc."), ("appName", "Netscape"), ("appVersion", crate::browser_web::USER_AGENT.trim_start_matches("Mozilla/")), ("product", "Gecko"), ("productSub", "20030107"), ("vendorSub", "")];
+    let strings = [("vendor", "Google Inc."), ("appName", "Netscape"), ("product", "Gecko"), ("productSub", "20030107"), ("vendorSub", "")];
     for (name, v) in strings {
         let (k, v) = (d.key(it, name)?, d.js_str(it, v)?);
         it.define_data(np, k, v, false, true, true)?;
     }
-    for (name, v) in [("maxTouchPoints", E::num(0.0)), ("webdriver", E::bool_raw(false)), ("pdfViewerEnabled", E::bool_raw(true)), ("doNotTrack", E::null())] {
+    nav_emulated(d, it, np)?;
+    for (name, v) in [("webdriver", E::bool_raw(false)), ("pdfViewerEnabled", E::bool_raw(true)), ("doNotTrack", E::null())] {
         let k = d.key(it, name)?;
         it.define_data(np, k, v, false, true, true)?;
     }

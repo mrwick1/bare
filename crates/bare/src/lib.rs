@@ -6,6 +6,7 @@
 #![allow(type_alias_bounds)]
 
 pub mod browser;
+pub mod emulation;
 pub mod eng;
 pub mod browser_any;
 pub mod eng_new;
@@ -330,6 +331,7 @@ pub use browser_loader::{CssStats, Fatal, Input, Intercept, NavStop, PageConfig,
 pub mod browser_session;
 pub mod downloads;
 pub use downloads::{Download, DownloadState, Downloads};
+pub use emulation::Emulation;
 #[cfg(test)]
 mod browser_any_stats_tests;
 #[cfg(test)]
@@ -354,6 +356,8 @@ mod browser_canvas_images_tests;
 mod browser_canvas_jpeg_tests;
 #[cfg(test)]
 mod browser_platform_tests;
+#[cfg(test)]
+mod emulation_media_tests;
 mod browser_style;
 mod browser_style_block;
 pub mod browser_computed;

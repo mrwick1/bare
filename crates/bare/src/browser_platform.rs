@@ -456,7 +456,7 @@ impl<E: Eng> Browser<E> {
         r
     }
 
-    fn set_viewport_inner(&mut self, dom: &Rc<Dom<E>>, vp: (f32, f32)) -> R<E, usize> {
+    pub(crate) fn set_viewport_inner(&mut self, dom: &Rc<Dom<E>>, vp: (f32, f32)) -> R<E, usize> {
         // An empty queue can still hold a sticky failed-job error.
         self.it.host_scope_o(|it| it.host_checkpoint().map(|_| ()))?;
         let mut order: Vec<(u64, E::Obj)> = {

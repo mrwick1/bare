@@ -1,6 +1,6 @@
 # Design: device and locale emulation for agents
 
-Status: proposed. The owner reviews this document before any code is built (`CLAUDE.md`, "How to improve a part", step 4).
+Status: approved. Owner approved 2026-12-02, recommendations taken (design A; section 11 answers: touch in the first release, as PR a2; a non-Chrome string has no client hints; no new locale data; report-only scale factor; `emulate` is a new tool). Build state is in `docs/internal/progress/`.
 Facts below are from `origin/main` at `f5aa05af`. A claim that was not checked is marked "to verify".
 
 ## 1. Problem
@@ -85,8 +85,9 @@ Goal: the same options on `open`, a way to change them on a live session, and ze
 
 Each live session of `bare-mcp` has its own worker thread (`main.rs:341`). A window page runs on its own thread
 (`control.rs`, "Transport"). The rule cache and the `Date` zone are thread-locals. So a thread-local is per session, if a new `open`
-on the same thread resets it. The engine can also use helper threads (parse-ahead, fetch workers). To verify: that none of them
-evaluates a media query or reads the local zone.
+on the same thread resets it. The engine can also use helper threads (parse-ahead, fetch workers). Checked in a1: none of them
+evaluates a media query. A Web Worker runs on its own thread with its own `Dom` and thread-locals, so it takes the emulation explicitly
+(`browser_child_thread.rs`). The local zone is not checked yet (PR b).
 
 ## 3. Limits found that change the design
 
@@ -150,8 +151,8 @@ and the geolocation on a live page, but not the locale, the timezone or the user
 
 A const table in `crates/mcp/src/devices.rs`, so the engine crates carry no preset data. About six entries: iPhone 15,
 Pixel 7, Galaxy S9+, iPad Pro 11, iPad Mini, Desktop 1080p. Each has the viewport, the scale factor, `is_mobile`, `has_touch`, the user
-agent and `platform`. The values and the user agent strings come from the Playwright device list (Apache-2.0). To verify at
-build time: each string against the current list. `emulate {device: "list"}` is not needed: the schema enum names them.
+agent and `platform`. The values and the user agent strings come from the Playwright device list (Apache-2.0). Checked in a1: each string against the
+local copy of the list in `playwright-core` 1.58.2 (not against the current list). `emulate {device: "list"}` is not needed: the schema enum names them.
 
 ### 4.5 Not in this design
 
@@ -231,7 +232,7 @@ Item 5 is the largest part. It is its own PR (PR a2), so a1 stays small. Without
   are not implemented today (to verify). They are not part of this work.
 - Scale factor: report-only in this design. `devicePixelRatio`, `matchMedia("(resolution: 2dppx)")` and `(min-resolution)` read it. Layout
   and paint stay at 1x. A screenshot is at CSS size. Painting at 2x is a separate change in `paint` and in the capture path.
-  Image `srcset` and `image-set()` choose by the factor if the chooser reads one value (to verify in `browser_img.rs` and `css/content.rs`).
+  Image `srcset` and `image-set()` choose by the factor if the chooser reads one value (checked in a1: `images.rs` takes the first URL of a `srcset` and reads no descriptor, so the factor changes no choice).
 - User agent: the string, `appVersion` (already derived from it, as a data property: see 2.3) and the `User-Agent` header. The client hints follow: with
   `is_mobile`, `sec-ch-ua-mobile` is `?1` and `userAgentData.mobile` is true. If the string has "Android", the platform is
   "Android". If it has "iPhone" or "iPad", `userAgentData` is `undefined` and the client hints are not sent (Safari has none). That
@@ -311,7 +312,7 @@ Order: a1, a2, b, c. a1 builds the plumbing that the others use.
 
 - Window mode (`window: true`): the design applies the emulation inside the page thread at the start. Not built, not checked.
 - Frames, workers and service workers: `navigator` in a worker (`browser_worker.rs`) and in a cross-origin frame must read the
-  same emulation. To verify where `WorkerNavigator` reads its values.
+  same emulation. Checked in a1: a worker has its own `Dom` and takes the emulation at start (`browser_child_thread.rs`); a worker that started before a live `emulate` keeps its old values. A frame takes the emulation of its parent (`browser_child.rs`).
 - `Sec-CH-UA-*` for `fetch` from a worker (`browser_fetch.rs:591`, `:2824`) must use the emulated identity. Listed in 2.3.
 - Orientation (`orientation: landscape` follows the size today), `screen.orientation`, `prefers-contrast`, `forced-colors`,
   `prefers-reduced-data`, `offline`, `extraHTTPHeaders` and `permissions` other than `geolocation`: not in this design.

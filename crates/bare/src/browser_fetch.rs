@@ -588,7 +588,7 @@ pub(crate) struct Fetch<E: Eng> {
 impl<E: Eng> Default for Fetch<E> {
     fn default() -> Fetch<E> {
         let mut client = Client::new();
-        client.set_identity(crate::browser_web::wire_identity());
+        client.set_identity(crate::browser_web::wire_identity(None));
         Fetch { st: RefCell::default(), lim: Cell::new(FetchLimits::default()), client: RefCell::new(client), protos: OnceCell::new(), fixed: RefCell::default(), json_parse: OnceCell::new(), json_stringify: OnceCell::new(), drain: OnceCell::new(), live: Cell::new(false), sockets: RefCell::default(), next_socket: Cell::new(0) }
     }
 }
@@ -2825,7 +2825,7 @@ impl<E: Eng> Browser<E> {
         let f = &self.dom.fetch;
         f.lim.set(cfg.limits);
         let mut client = cfg.client;
-        client.set_identity(crate::browser_web::wire_identity());
+        client.set_identity(crate::browser_web::wire_identity(self.dom.emu.borrow().as_deref()));
         client.set_site(base.as_ref().map(bare_net::cookie::site_of));
         // `document.cookie` uses the jar of the client that `fetch` uses (`run_page` makes all clients of a page share one).
         self.dom.nav.s.borrow_mut().store.use_jar(client.jar());
