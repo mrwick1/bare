@@ -95,6 +95,59 @@ pub fn about(m: [f32; 6], ox: f32, oy: f32) -> [f32; 6] {
     mul(mul(t(ox, oy), m.map(f64::from)), t(-ox, -oy)).map(|x| x as f32)
 }
 
+/// Is the 2x2 part of `m` a turn by a quarter, a half or three quarters, or a flip, and not the identity? It is then one of the 7 matrices that
+/// have a `1` or a `-1` in each row and each column and `0` elsewhere. Each pixel of the box goes to one pixel, with no resampling.
+/// (`rotate(0)` and `scale(1)` are the identity: they are a plain move.)
+pub fn is_turn(m: [f32; 6]) -> bool {
+    let [a, b, c, d, ..] = m;
+    let straight = b == 0.0 && c == 0.0 && a.abs() == 1.0 && d.abs() == 1.0;
+    let across = a == 0.0 && d == 0.0 && b.abs() == 1.0 && c.abs() == 1.0;
+    (straight && (a, d) != (1.0, 1.0)) || across
+}
+
+/// The matrix `m` of a box (from `about`, in the space of the box) as a matrix of page pixels, for a box with its corner at (`x`, `y`) on the
+/// page. The move is rounded to whole pixels, so that a turn moves each pixel to a pixel.
+pub fn at(m: [f32; 6], x: f32, y: f32) -> [f32; 6] {
+    let [a, b, c, d, e, f] = m;
+    [a, b, c, d, (e + x - (a * x + c * y)).round(), (f + y - (b * x + d * y)).round()]
+}
+
+/// The point (`x`, `y`) under `m`.
+pub fn apply(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+/// The matrix that undoes `m`, or `None` when it cannot be undone (`scale(0)`).
+pub fn invert(m: [f32; 6]) -> Option<[f32; 6]> {
+    let [a, b, c, d, e, f] = m.map(f64::from);
+    let det = a * d - b * c;
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let (ia, ib, ic, id) = (d / det, -b / det, -c / det, a / det);
+    Some([ia, ib, ic, id, -(ia * e + ic * f), -(ib * e + id * f)].map(|x| x as f32))
+}
+
+/// The box `[x0, y0, x1, y1]` of the four corners of the box `r` under `m`.
+pub fn bounds(m: [f32; 6], r: [f32; 4]) -> [f32; 4] {
+    let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])] {
+        let (x, y) = apply(m, x, y);
+        out = [out[0].min(x), out[1].min(y), out[2].max(x), out[3].max(y)];
+    }
+    out
+}
+
+/// The origin of a box of `w` by `h` as `(x, y)` pixels from its corner: the value of `transform-origin` (a keyword `center`, or a `Grid::Origin`).
+pub fn origin(o: Option<(Length, Length)>, w: f32, h: f32) -> (f32, f32) {
+    let px = |l: Length, of: f32| match l {
+        Length::Px(x) => x,
+        Length::Percent(p) => p * of / 100.0,
+        _ => of / 2.0,
+    };
+    o.map_or((w / 2.0, h / 2.0), |(x, y)| (px(x, w), px(y, h)))
+}
+
 /// `sin` and `cos` of an angle in degrees. A multiple of 90 is exact (Chrome writes `0`, not `6.12323e-17`).
 fn sin_cos(deg: f64) -> (f64, f64) {
     if deg % 90.0 == 0.0 {
