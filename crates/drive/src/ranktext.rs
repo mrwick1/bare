@@ -127,18 +127,31 @@ pub fn status(any_name: bool, top_name: bool, margin: Option<f64>, coverage: f64
 }
 
 /// The fixed bin edges of the nine find features, in the order of `snap::Features::binned`: role, name and context overlap, margin,
-/// tied-best count, candidate count, coverage, exact name, words of the name and context that the query lacks. A value goes in bin `n` when `n` edges are at or below it, so a feature has
-/// at most 8 bins. Training and inference share this table.
+/// tied-best count, candidate count, coverage, exact name, words of the name and context that the query lacks. A value goes in bin `n` when `n` edges are at or below it.
+/// Training (`tools/train-find-confidence.py`, `EDGES`) and inference share this table. A unique winner always has one tied-best
+/// count, and the candidate count is the same for all candidates of a page, so those two have one bin.
 pub const BIN_EDGES: [&[f64]; 9] = [
     OVERLAP, OVERLAP, OVERLAP,
-    &[1e-9, 0.25, 0.5, 0.75, 1.0, 2.0, 3.0],
-    &[2.0, 3.0, 4.0, 5.0],
-    &[2.0, 3.0, 4.0, 6.0, 11.0, 21.0, 41.0],
-    OVERLAP,
+    &[0.5, 1.0, 2.0],
+    &[],
+    &[],
+    &[0.3, 0.5, 0.6, 0.75, 0.9, 1.0 - 1e-9],
     &[1.0],
-    &[1.0, 2.0, 3.0, 5.0, 8.0],
+    &[1.0, 2.0, 3.0, 4.0, 6.0, 9.0, 14.0, 22.0, 40.0],
 ];
-const OVERLAP: &[f64] = &[1e-9, 0.3, 0.5, 0.6, 0.8, 1.0 - 1e-9];
+const OVERLAP: &[f64] = &[1e-9, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0 - 1e-9];
+
+/// The index of the first bin of each feature in a flat table with one entry per bin, and the length of that table.
+pub const BIN_OFFSETS: [usize; 9] = {
+    let mut out = [0; 9];
+    let mut i = 1;
+    while i < 9 {
+        out[i] = out[i - 1] + BIN_EDGES[i - 1].len() + 1;
+        i += 1;
+    }
+    out
+};
+pub const BIN_COUNT: usize = BIN_OFFSETS[8] + BIN_EDGES[8].len() + 1;
 
 /// The bin of `value` for feature `feature` (an index into `BIN_EDGES`).
 pub fn bin(feature: usize, value: f64) -> u8 {
