@@ -39,3 +39,9 @@ above stays as the 24-case regression set. `find_cases.py --cases-out` writes th
 `tools/train-find-confidence.py` trains the model of `crates/drive/src/findmodel.rs` on these fixtures (dev families only), and checks it:
 `fit`, `eval` and `parity`. `find_latency.py` times a find with the model in shadow mode against `BARE_FIND_MODEL=off`. Result and commands:
 `docs/internal/progress/2026-12-02-find-confidence-model.md`.
+
+## Real-page find cases
+
+`real_freeze.py`, `real_cases.py`, `real_run.py` and `real_score.py` measure the find rule and the shadow model on frozen public pages (273 sites, 4,000 cases, sites split
+70/30 by `real-split.json`). The frozen pages stay out of git (`/data/bare-tmp/find-real/pages`); `real-corpus.jsonl` and `real-cases.jsonl` pin them by SHA-256. Result and
+commands: `docs/internal/progress/2026-12-02-find-real-cases.md`.
