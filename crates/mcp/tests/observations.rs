@@ -37,7 +37,7 @@ impl Server {
     }
 
     fn open(&mut self, session: &str, url: &str) -> String {
-        let (r, error) = self.tool("open", json!({"session": session, "url": url, "snapshot": true, "timeout_ms": 30000}));
+        let (r, error) = self.tool("open", json!({"session": session, "url": url, "snapshot": true, "on_nav": "outline", "timeout_ms": 30000}));
         assert!(!error, "{r}");
         r
     }

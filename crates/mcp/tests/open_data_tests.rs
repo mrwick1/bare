@@ -50,7 +50,7 @@ impl Drop for Server {
 fn open_of_a_data_url_with_spaces_quotes_and_a_hash_opens_the_page() {
     let mut s = Server::start();
     let url = "data:text/html,<style>%23a::before{content:\"X\"}</style><div id=a title=\"two words\">y z</div>#frag";
-    let (rep, error) = s.tool("open", json!({"url": url, "snapshot": true}));
+    let (rep, error) = s.tool("open", json!({"url": url, "snapshot": true, "on_nav": "outline"}));
     assert!(!error, "{rep}");
     assert!(!rep.contains("redirected"), "{rep}");
     assert!(!rep.contains("<style>"), "the receipt holds the payload: {rep}");
