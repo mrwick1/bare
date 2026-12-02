@@ -36,9 +36,9 @@ above stays as the 24-case regression set. `find_cases.py --cases-out` writes th
 
 ## Find confidence model
 
-`tools/train-find-confidence.py` trains the model of `crates/drive/src/findmodel.rs` on these fixtures (dev families only), and checks it:
-`fit`, `eval` and `parity`. `find_latency.py` times a find with the model in shadow mode against `BARE_FIND_MODEL=off`. Result and commands:
-`docs/internal/progress/2026-12-02-find-confidence-model.md`.
+`tools/train-find-confidence.py` trains the model of `crates/drive/src/findmodel.rs` on the real-page cases below (dev sites only, one weight per bin), and checks it:
+`fit` and `parity`. `find_latency.py` times a find with the model in shadow mode against `BARE_FIND_MODEL=off`. Result and commands:
+`docs/internal/progress/2026-12-02-find-model-real.md`. The first version, trained on the fixtures, is in `2026-12-02-find-confidence-model.md`.
 
 ## Real-page find cases
 

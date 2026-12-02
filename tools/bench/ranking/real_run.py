@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Run ranked find on the frozen real pages and record the rule verdict, the shadow-model verdict and the feature vector of each case.
 
-    python3 tools/bench/ranking/real_run.py BARE_MCP PAGES_DIR CASES.jsonl OUT.jsonl [--split held_out] [--max-order N] [--jobs 8]
+    python3 tools/bench/ranking/real_run.py BARE_MCP PAGES_DIR CASES.jsonl OUT.jsonl [--split held_out] [--max-order N] [--jobs 8] [--page-host 10.0.2.2]
 
-Pages come from a loopback server (the frozen files hold no script and no external reference). `BARE_FIND_DEBUG=1` adds the features and the
+Pages come from a loopback server (the frozen files hold no script and no external reference). For a build in the Windows VM, BARE_MCP is a script that
+runs it over ssh and `--page-host 10.0.2.2` is how the VM reaches the host's loopback. `BARE_FIND_DEBUG=1` adds the features and the
 `shadow` verdict to the reply. The oracle ref of a present case comes from an unranked `find css=[data-fr="N"]`; a case whose target
 has no match there is `unreachable` and the scorer leaves it out. Output has one row per case, sorted by id. It holds no ref: refs count per session, so they change between runs.
 """
@@ -71,9 +72,9 @@ def run_case(call, case):
 
 
 def work(job):
-    binary, pages_dir, groups = job
+    binary, pages_dir, groups, page_host = job
     server = serve(pages_dir)
-    base = f"http://127.0.0.1:{server.server_port}"
+    base = f"http://{page_host}:{server.server_port}"
     results = []
     stack = None
     try:
@@ -112,6 +113,7 @@ def main():
     parser.add_argument("--split", choices=("dev", "held_out"))
     parser.add_argument("--max-order", type=int)
     parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument("--page-host", default="127.0.0.1")
     parser.add_argument("--sites", help="comma list: only these sites")
     args = parser.parse_args()
     cases = [json.loads(line) for line in args.cases.read_text().splitlines()]
@@ -121,7 +123,7 @@ def main():
     for c in cases:
         by_page[c["page"]].append(c)
     groups = sorted(by_page.items())
-    jobs = [(str(args.binary), args.pages, groups[i::args.jobs]) for i in range(args.jobs)]
+    jobs = [(str(args.binary), args.pages, groups[i::args.jobs], args.page_host) for i in range(args.jobs)]
     with Pool(args.jobs) as pool:
         rows = [r for part in pool.map(work, jobs) for r in part]
     rows.sort(key=lambda r: r["id"])

@@ -5,8 +5,8 @@
 
 A case counts when its run has no error and (for a present case) its target was found. `--exclude` takes a JSON list of case ids whose oracle
 an audit found wrong. Rule error: `supported` and the first match is not the target, or there is no target. The model verdict is the
-`shadow.model` of the same reply. Gate (FINAL-model.md): the model cuts rule errors by at least 25% and keeps at least 95% of the
-correct `supported`, and the held-out set has at least 100 rule errors (40 per OS).
+`shadow.model` of the same reply. Gate (Arjun, 2026-12-02), per OS on the held-out sites: model incorrect `supported` at most the rule's, and model
+recall at least the rule's plus 15 points.
 """
 
 import argparse
@@ -22,7 +22,7 @@ def head(label):
     return f"| {label} {COLS}\n|{'---|' * (label.count('|') + 1)}{'---:|' * 8}"
 
 
-CUT, KEEP, MIN_ERRORS, MIN_PER_OS = 0.25, 0.95, 100, 40
+RECALL_GAIN = 0.15
 
 
 def load(cases_path, results_path, exclude=(), max_order=None):
@@ -62,10 +62,13 @@ def line(name, t):
     return f"| {name} | {t['cases']} | {t['present']} | {t['right']} | {t['correct']} | {t['errors']} | {t['ambiguous']} | {t['insufficient']} | {recall} |"
 
 
+def recall(t):
+    return t["correct"] / t["right"] if t["right"] else 0.0
+
+
 def gate(rule, model):
-    cut = 1 - model["errors"] / rule["errors"] if rule["errors"] else None
-    keep = model["correct"] / rule["correct"] if rule["correct"] else None
-    return cut, keep
+    """(errors not above the rule's, recall at least the rule's plus 15 points)."""
+    return model["errors"] <= rule["errors"], recall(model) >= recall(rule) + RECALL_GAIN - 1e-12
 
 
 def mistakes(rows):
@@ -122,15 +125,10 @@ def main():
             t = tally(part, arm)
             print(line(f"{name} | {arm}", t))
     ho_rule, ho_model = tally(parts["held out"], "rule"), tally(parts["held out"], "model")
-    cut, keep = gate(ho_rule, ho_model)
-    print("\nHeld-out gate numbers: incorrect `supported` rule {} -> model {} (cut {}), correct `supported` rule {} -> model {} (kept {}).".format(
-        ho_rule["errors"], ho_model["errors"], f"{cut:.1%}" if cut is not None else "n/a", ho_rule["correct"], ho_model["correct"], f"{keep:.1%}" if keep is not None else "n/a"))
-    if ho_rule["errors"] < MIN_PER_OS:
-        print(f"Verdict {args.label}: NOT ENOUGH RULE ERRORS ({ho_rule['errors']} < {MIN_PER_OS} per OS).")
-    elif cut is not None and keep is not None and cut >= CUT and keep >= KEEP:
-        print(f"Verdict {args.label}: PASS.")
-    else:
-        print(f"Verdict {args.label}: FAIL (needs cut >= {CUT:.0%} and kept >= {KEEP:.0%}).")
+    fewer, gain = gate(ho_rule, ho_model)
+    print("\nHeld-out gate numbers: incorrect `supported` rule {} -> model {}, recall rule {:.1%} -> model {:.1%} (needs {:.1%}).".format(
+        ho_rule["errors"], ho_model["errors"], recall(ho_rule), recall(ho_model), recall(ho_rule) + RECALL_GAIN))
+    print(f"Verdict {args.label}: {'PASS' if fewer and gain else 'FAIL'} (incorrect `supported` not above the rule's: {fewer}; recall gain of 15 points: {gain}).")
     print("\n### Corpus growth\n")
     print(checkpoints(args.cases, args.results, exclude))
     print("\n### Per site kind, held out\n")

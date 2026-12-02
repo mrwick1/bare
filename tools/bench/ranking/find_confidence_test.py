@@ -2,102 +2,122 @@ import importlib.util
 import json
 from pathlib import Path
 import random
-import tempfile
+import re
 
 import pytest
 
-PATH = Path(__file__).resolve().parents[2] / "train-find-confidence.py"
-spec = importlib.util.spec_from_file_location("find_trainer", PATH)
+ROOT = Path(__file__).resolve().parents[3]
+spec = importlib.util.spec_from_file_location("find_trainer", ROOT / "tools" / "train-find-confidence.py")
 trainer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(trainer)
 
 
-def case(i, site, ok, extra, margin=3, tied=1, status="supported"):
-    """A fixture row and its result. `extra` is the bin of extra_words; `margin` the bin of the margin."""
-    bins = [0, 1, 6, margin, 0, 2, 6, 0, extra]
-    row = {"site": site, "kind": "clear", "expected": 0}
-    got = {"case": i, "pick": 0 if ok else 1, "status": status, "features": {"bins": bins, "tied_best": tied}, "shadow": None}
-    return row, got
+def row(i, site, ok, extra=0, exact=0, tied=1, status="supported", split="dev"):
+    """A case and its run result. A right winner has few extra words and an exact name; a wrong one has many extra words."""
+    features = {"role_overlap": 0.0, "name_overlap": 1.0 if ok else 0.5, "context_overlap": 0.0, "margin": 1.0, "tied_best": tied, "candidates": 100,
+                "coverage": 1.0 if ok else 0.5, "exact_name": exact, "extra_words": extra}
+    return {"id": i, "site": site, "split": split, "expected": "x"}, {"id": i, "status": status, "right": ok, "features": features, "shadow": None}
 
 
-def write(tmp, pairs, dev, held):
-    (tmp / "f.jsonl").write_text("".join(json.dumps(r) + "\n" for r, _ in pairs))
-    (tmp / "g.jsonl").write_text("".join(json.dumps(g) + "\n" for _, g in pairs))
-    (tmp / "s.json").write_text(json.dumps({"dev": dev, "held_out": held}))
-    return trainer.load(tmp / "f.jsonl", tmp / "g.jsonl", tmp / "s.json")
-
-
-def pairs(sites, n=40, seed=0):
+def data(n=120, seed=0, sites=("a", "b", "c", "d", "e", "f")):
     rng = random.Random(seed)
     out = []
     for i in range(n):
         ok = rng.random() < 0.6
-        out.append(case(i, sites[i % len(sites)], ok, 0 if ok else 1))
+        out.append(row(i, sites[i % len(sites)], ok, extra=0 if ok else 12, exact=int(ok and rng.random() < 0.5)))
     return out
 
 
-def test_split_overlap_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="both dev and held_out"):
-        write(tmp_path, pairs(["a", "b"]), ["a", "b"], ["b"])
+def test_held_out_rows_do_not_change_the_model():
+    dev = data()
+    held = [row(1000 + i, "z", bool(i % 2), split="held_out") for i in range(30)]
+    flipped = [(c, {**r, "right": not r["right"]}) for c, r in held]
+    one = trainer.fit(dev + held, steps=40)
+    two = trainer.fit(dev + flipped, steps=40)
+    assert one[0] == two[0] and one[1] == two[1]
 
 
-def test_held_out_rows_do_not_change_the_weights(tmp_path):
-    base = pairs(["a", "b", "c"], 60)
-    one = trainer.fit(write(tmp_path, base, ["a", "b"], ["c"]))
-    flipped = [(r, {**g, "pick": 1 - g["pick"]} if r["site"] == "c" else g) for r, g in base]
-    two = trainer.fit(write(tmp_path, flipped, ["a", "b"], ["c"]))
-    assert one == two
+def test_a_run_with_no_dev_row_is_refused():
+    with pytest.raises(ValueError, match="no dev rows"):
+        trainer.fit([row(0, "z", True, split="held_out")], steps=1)
 
 
-def test_a_site_in_the_fixtures_but_not_in_the_split_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="not in the split"):
-        write(tmp_path, pairs(["a", "z"]), ["a"], ["b"])
+def test_fit_is_deterministic():
+    assert trainer.fit(data(), steps=40)[0] == trainer.fit(data(), steps=40)[0]
 
 
-def test_fit_is_deterministic_and_the_seed_matters(tmp_path):
-    rows = write(tmp_path, pairs(["a", "b", "c"], 60), ["a", "b"], ["c"])
-    assert trainer.fit(rows, seed=3) == trainer.fit(rows, seed=3)
-    assert trainer.fit(rows, seed=3)["weights"] != trainer.fit(rows, seed=4)["weights"]
+def test_the_model_separates_the_classes_within_the_rule_errors():
+    rows = data()
+    model, table, _ = trainer.fit(rows, steps=300)
+    assert model["trained_on"]["rule_errors"] == sum(not r["right"] for _, r in rows) and model["schema_version"] == trainer.SCHEMA
+    # The score is 0 or more for a right winner of this data, and under 0 for a wrong one with many extra words.
+    assert trainer.verdict(model, row(0, "a", True, extra=0, exact=1)[1]) == "supported"
+    assert trainer.verdict(model, row(0, "a", False, extra=12)[1]) == "ambiguous"
+    assert "model (out of fold)" in table
 
 
-def test_sign_constraints_hold_when_the_data_asks_for_the_opposite(tmp_path):
-    # A large margin means a wrong top match here, a small one a right one; a tied count of 1 never changes.
-    rng = random.Random(1)
-    data = [case(i, "a", ok, 0, margin=(1 if ok else 6)) for i, ok in enumerate(rng.random() < 0.5 for _ in range(80))]
-    model = trainer.fit(write(tmp_path, data, ["a"], ["b"]), l2=0.001)
-    w = model["weights"]
-    assert w[3] >= 0 and w[7] >= 0 and w[4] <= 0
+def test_a_tie_and_no_name_match_stay_with_the_rule():
+    model = trainer.fit(data(), steps=40)[0]
+    assert trainer.verdict(model, row(0, "a", True, tied=2)[1]) == "ambiguous"
+    assert trainer.verdict(model, row(0, "a", True, status="insufficient_evidence")[1]) == "insufficient_evidence"
 
 
-def test_the_threshold_keeps_the_recall(tmp_path):
-    # Wrong matches with a good vector exist: a threshold that rejects them all would lose correct winners.
-    data = [case(i, "a", True, 0) for i in range(50)] + [case(50 + i, "a", False, 0) for i in range(10)] + [case(60 + i, "a", False, 3) for i in range(30)]
-    rows = write(tmp_path, data, ["a"], ["b"])
-    model = trainer.fit(rows, min_recall=0.95)
-    shown = [r for r in rows]
-    correct = sum(trainer.verdict(model, g) == "supported" and trainer.right(r, g) for r, g, _ in shown)
-    assert correct / sum(trainer.right(r, g) for r, g, _ in shown) >= 0.95
+def test_pick_threshold_takes_the_most_right_winners_within_the_errors():
+    scored = [(10, True), (9, True), (8, False), (7, True), (6, False), (5, True)]
+    assert trainer.pick_threshold(scored, 0) == 9
+    assert trainer.pick_threshold(scored, 1) == 7
+    assert trainer.pick_threshold(scored, 2) == 5
+    # Nothing is `supported` when even the best winner is wrong and no error is allowed.
+    assert trainer.pick_threshold([(3, False), (2, True)], 0) == 4
 
 
-def test_a_tie_and_no_name_match_stay_with_the_rule(tmp_path):
-    rows = write(tmp_path, pairs(["a", "b"]), ["a"], ["b"])
-    model = trainer.fit(rows)
-    assert trainer.verdict(model, case(0, "a", True, 0, tied=2)[1]) == "ambiguous"
-    assert trainer.verdict(model, case(0, "a", True, 0, status="insufficient_evidence")[1]) == "insufficient_evidence"
+def test_curve_gives_one_point_per_score():
+    assert trainer.curve([(3, True), (3, False), (1, True)]) == [(1, 1, 3), (1, 2, 1)]
 
 
-def test_extra_words_make_the_model_say_ambiguous(tmp_path):
-    model = trainer.fit(write(tmp_path, pairs(["a", "b", "c"], 80), ["a", "b"], ["c"]))
-    assert trainer.verdict(model, case(0, "a", True, 0)[1]) == "supported"
-    assert trainer.verdict(model, case(0, "a", False, 1)[1]) == "ambiguous"
+def test_a_weight_that_does_not_fit_in_i8_is_refused():
+    with pytest.raises(ValueError, match="i8"):
+        trainer.quantize([8.5] + [0.0] * (trainer.TOTAL - 1), 0.0)
+    assert trainer.quantize([0.1, -0.2], 0.3) == {"weights": [2, -3], "bias": 5}
 
 
-def test_f32_arithmetic_and_rust_text_round_trip():
-    w = [trainer.f32(x) for x in (0.1, -0.2, 1 / 3, 0.0, -0.5, 0.25, 0.3, 0.0, -3.7)]
-    model = {"job": "find-confidence", "schema_version": 1, "ranker_version": 1, "weights": w, "bias": trainer.f32(-0.9), "threshold": trainer.f32(0.68)}
+def test_active_gives_one_index_per_feature_and_edges_make_bins():
+    f = {"role_overlap": 0.0, "name_overlap": 1.0, "context_overlap": 0.45, "margin": 0.0, "tied_best": 1, "candidates": 500, "coverage": 0.75,
+         "exact_name": 1, "extra_words": 100}
+    bins = [i - o for i, o in zip(trainer.active(f), trainer.OFFSETS)]
+    assert bins == [0, 10, 4, 0, 0, 0, 4, 1, 9]
+    assert trainer.TOTAL == sum(len(e) + 1 for e in trainer.EDGES)
+
+
+def test_the_committed_weights_have_one_entry_per_bin():
+    text = (ROOT / "crates/drive/src/findmodel_weights.rs").read_text()
+    weights = [x for x in re.search(r"weights: \[(.*?)\]", text, re.S)[1].replace("\n", " ").split(",") if x.strip()]
+    assert len(weights) == trainer.TOTAL
+    assert f"schema: {trainer.SCHEMA}" in text
+
+
+def test_rust_text_has_the_weights_and_the_folded_bias():
+    model = {"job": "find-confidence", "schema_version": 2, "ranker_version": 1, "weights": list(range(-3, 20)), "bias": -4}
     text = trainer.rust_text(model)
-    numbers = [float(x) for x in text.split("weights: [")[1].split("]")[0].split(",")]
-    assert [trainer.f32(x) for x in numbers] == w
-    assert "bias: -0.9," in text and "threshold: 0.68 }" in text
-    # The score adds f32 products in order; this is the value that Rust gives.
-    assert trainer.score(w, model["bias"], [0, 1, 6, 4, 0, 4, 6, 0, 1]) == trainer.f32(trainer.f32(trainer.f32(trainer.f32(trainer.f32(trainer.f32(trainer.f32(trainer.f32(trainer.f32(model["bias"] + trainer.f32(w[0] * 0)) + trainer.f32(w[1] * 1)) + trainer.f32(w[2] * 6)) + trainer.f32(w[3] * 4)) + trainer.f32(w[4] * 0)) + trainer.f32(w[5] * 4)) + trainer.f32(w[6] * 6)) + trainer.f32(w[7] * 0)) + trainer.f32(w[8] * 1))
+    assert [int(x) for x in re.search(r"weights: \[(.*?)\]", text, re.S)[1].replace("\n", " ").split(",") if x.strip()] == model["weights"]
+    assert "bias: -4 }" in text and "schema: 2" in text
+
+
+def test_parity_finds_a_bin_or_verdict_the_build_did_not_agree_on():
+    model = {"weights": [0] * trainer.TOTAL, "bias": 3}
+    case, result = row(0, "a", True)
+    result["features"]["bins"] = [trainer.active(result["features"])[i] - o for i, o in enumerate(trainer.OFFSETS)]
+    result["shadow"] = {"model": "supported", "score": 3 / trainer.SCALE}
+    assert trainer.parity([(case, result)], model) == (1, [])
+    result["shadow"] = {"model": "ambiguous", "score": 3 / trainer.SCALE}
+    assert len(trainer.parity([(case, result)], model)[1]) == 1
+    result["shadow"] = {"model": "supported", "score": 3 / trainer.SCALE}
+    result["features"]["bins"][0] += 1
+    assert len(trainer.parity([(case, result)], model)[1]) == 1
+
+
+def test_load_drops_failed_and_unreachable_runs(tmp_path):
+    (tmp_path / "c.jsonl").write_text("".join(json.dumps({"id": i, "split": "dev", "site": "a", "expected": None}) + "\n" for i in range(4)))
+    runs = [{"id": 0, "status": "supported", "right": False}, {"id": 1, "error": "x"}, {"id": 2, "unreachable": True}, {"id": 3, "status": None}]
+    (tmp_path / "r.jsonl").write_text("".join(json.dumps(r) + "\n" for r in runs))
+    assert [c["id"] for c, _ in trainer.load(tmp_path / "c.jsonl", tmp_path / "r.jsonl")] == [0]

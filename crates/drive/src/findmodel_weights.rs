@@ -1,4 +1,9 @@
 // Written by tools/train-find-confidence.py. Do not edit.
-pub const MODEL: Model = Model { job: "find-confidence", schema: 1, ranker: 1,
-    weights: [0.0006403875, -0.2782666, 0.4880059, 0.0, -0.00054294546, -0.43720245, 0.48746482, 0.0, -3.6931436],
-    bias: -0.938855, threshold: 0.68258667 };
+pub const MODEL: Model = Model { job: "find-confidence", schema: 2, ranker: 1,
+    weights: [
+    -14, 13, 1, -2, 0, 1, 0, 0, 0, 0, 0, -18, -9, -16, -15, -1,
+    0, 14, 9, 18, 1, 17, 0, -1, -3, -1, 0, 1, -1, 0, 9, 2,
+    -5, -7, -3, 2, 7, 0, 0, -8, -12, -22, 3, 13, 3, 24, -11, 11,
+    24, -2, 7, 8, 2, 1, 3, -7, -4, -31,
+    ],
+    bias: 2 };

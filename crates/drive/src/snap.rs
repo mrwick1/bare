@@ -1714,14 +1714,14 @@ mod tests {
         assert!(f.exact_name);
         assert_eq!(f.coverage, 1.0);
         assert_eq!(f.extra_words, 2);
-        assert_eq!(f.binned(), [0, 3, 6, 0, 0, 0, 6, 1, 2]);
+        assert_eq!(f.binned(), [0, 5, 10, 0, 0, 0, 6, 1, 2]);
     }
 
     #[test]
     fn a_tie_counts_the_best_scores_and_has_margin_zero() {
         let f = Features::new(&Query::new("save"), &[2.0, 2.0, 2.0, 1.0], Some((TOP, "button", "Save", "")), 12);
         assert_eq!((f.margin, f.tied_best, f.candidates), (0.0, 3, 12));
-        assert_eq!(f.binned()[3..6], [0, 2, 5]);
+        assert_eq!(f.binned()[3..6], [0, 0, 0]);
     }
 
     #[test]
@@ -1731,7 +1731,7 @@ mod tests {
         assert_eq!(f.coverage, 1.0);
         assert!(!f.exact_name);
         assert_eq!(f.extra_words, 1);
-        assert_eq!(f.binned(), [0, 2, 6, 4, 0, 2, 6, 0, 1]);
+        assert_eq!(f.binned(), [0, 3, 10, 1, 0, 0, 6, 0, 1]);
     }
 
     #[test]
@@ -1747,15 +1747,15 @@ mod tests {
     }
 
     #[test]
-    fn the_extra_words_bin_has_six_levels() {
+    fn the_extra_words_bin_has_ten_levels() {
         let bins: Vec<u8> = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 8.0, 40.0].iter().map(|&v| query::bin(8, v)).collect();
-        assert_eq!(bins, [0, 1, 2, 3, 3, 4, 4, 5, 5]);
+        assert_eq!(bins, [0, 1, 2, 3, 4, 4, 5, 5, 9]);
     }
 
     #[test]
     fn bins_are_few_and_never_decrease() {
         for (i, edges) in query::BIN_EDGES.iter().enumerate() {
-            assert!(edges.len() < 8, "feature {i} has more than 8 bins");
+            assert!(edges.len() <= 10, "feature {i} has more than 11 bins");
             assert!(edges.windows(2).all(|w| w[0] < w[1]), "feature {i}");
             let bins: Vec<u8> = (0..=800).map(|v| query::bin(i, v as f64 / 10.0)).collect();
             assert!(bins.windows(2).all(|w| w[0] <= w[1]) && bins[0] == 0 && bins[800] as usize == edges.len(), "feature {i}");
