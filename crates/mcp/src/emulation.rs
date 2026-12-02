@@ -15,6 +15,8 @@ pub(crate) fn schema() -> Value {
         "device_scale_factor": {"type": "number", "description": "devicePixelRatio and the resolution media feature, 0.5 to 8. Layout and screenshots stay at 1x."},
         "is_mobile": {"type": "boolean", "description": "userAgentData.mobile, sec-ch-ua-mobile, window.screen is the page size, and (pointer: coarse) unless has_touch is false."},
         "has_touch": {"type": "boolean", "description": "maxTouchPoints 5, ontouchstart, (pointer: coarse), (hover: none)."},
+        "locale": {"type": "string", "description": "A BCP 47 tag such as fr-CA: navigator.language and languages, Accept-Language on every request (also to localhost), and the default locale of Intl. Intl has data for English only, so other languages format as en-US. Date.toLocaleString, Number.toLocaleString and localeCompare do not follow it."},
+        "timezone": {"type": "string", "description": "An IANA zone such as Asia/Kolkata: the local zone of Date and the default zone of Intl.DateTimeFormat. It applies at once; a page that read a value keeps it."},
     })
 }
 
@@ -107,6 +109,18 @@ pub(crate) fn from_args(args: &Value, base: Emulation, size: (u32, u32)) -> Resu
     if let Some(v) = boolean("has_touch")? {
         e.has_touch = v;
     }
+    for (k, set) in [("locale", &mut e.locale), ("timezone", &mut e.timezone)] {
+        match args.get(k) {
+            None => {}
+            Some(Value::Null) => *set = None,
+            Some(Value::String(s)) if s.is_empty() => *set = None,
+            Some(Value::String(s)) => {
+                let v = if k == "locale" { Emulation::locale_tag(s) } else { Emulation::zone_known(s).then(|| s.clone()) };
+                *set = Some(v.ok_or_else(|| if k == "locale" { format!("locale {s:?} is not a well formed BCP 47 tag, for example fr-CA") } else { format!("timezone {s:?} is not an IANA zone name, for example Asia/Kolkata") })?);
+            }
+            Some(_) => return Err(format!("{k} must be a text")),
+        }
+    }
     // A mobile page with no device screen reports its own size, as a phone does.
     if e.is_mobile && e.screen.is_none() {
         let s = new_size.unwrap_or(size);
@@ -127,6 +141,8 @@ pub(crate) fn state(e: &Emulation, size: (u32, u32)) -> Value {
     o.insert("is_mobile".into(), json!(e.is_mobile));
     o.insert("has_touch".into(), json!(e.touch()));
     o.insert("screen".into(), json!(e.screen.map(|s| [s.0, s.1])));
+    o.insert("locale".into(), json!(e.locale));
+    o.insert("timezone".into(), json!(e.timezone));
     Value::Object(o)
 }
 

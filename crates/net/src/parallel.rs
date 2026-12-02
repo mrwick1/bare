@@ -238,8 +238,9 @@ impl Client {
         let finish = Finish(task.clone());
         let due = crate::vclock::start(Arc::downgrade(&(task.clone() as Arc<dyn crate::vclock::Ended>)));
         // A worker is shared by all forks, and it was made for the first one. The job must use the jar and the site of the client that
-        // spawned it, or a new profile would send the cookies of an old one.
-        let (jar, site) = (self.jar.clone(), self.site.clone());
+        // spawned it, or a new profile would send the cookies of an old one. The same holds for the identity: a new session can pretend to be
+        // another device.
+        let (jar, site, identity) = (self.jar.clone(), self.site.clone(), self.identity.clone());
         let (require_corp, worker_entry) = (self.require_corp.clone(), self.worker_entry.clone());
         let completions = self.completions.clone();
         let queued_at = completions.as_ref().map(|_| self.queued_at.or(initiated).unwrap_or_else(Instant::now));
@@ -250,6 +251,7 @@ impl Client {
             client.queued_at = queued_at;
             client.jar = jar;
             client.site = site;
+            client.identity = identity;
             client.require_corp = require_corp;
             client.worker_entry = worker_entry;
             let r = job(client);

@@ -70,13 +70,14 @@ fn hint_platform(emu: Option<&crate::emulation::Emulation>) -> &'static str {
 /// string and the hints (`emulation.rs`): a Safari string has no hints.
 pub(crate) fn wire_identity(emu: Option<&crate::emulation::Emulation>) -> bare_net::http::Identity {
     let user_agent = emu.and_then(|e| e.user_agent.clone()).map_or(std::borrow::Cow::Borrowed(USER_AGENT), std::borrow::Cow::Owned);
+    let accept_language = emu.and_then(|e| e.accept_language());
     if emu.is_some_and(|e| !e.hints()) {
-        return bare_net::http::Identity { user_agent, hints: Vec::new() };
+        return bare_net::http::Identity { user_agent, hints: Vec::new(), accept_language };
     }
     let brands: Vec<String> = BRANDS.iter().map(|(b, v)| format!("\"{b}\";v=\"{v}\"")).collect();
     let mobile = if emu.is_some_and(|e| e.is_mobile) { "?1" } else { "?0" };
     let hints = vec![("sec-ch-ua", brands.join(", ")), ("sec-ch-ua-mobile", mobile.to_string()), ("sec-ch-ua-platform", format!("\"{}\"", hint_platform(emu)))];
-    bare_net::http::Identity { user_agent, hints }
+    bare_net::http::Identity { user_agent, hints, accept_language }
 }
 
 const MAX_BLOB: usize = 64 << 20;
@@ -142,6 +143,8 @@ struct WState<E: Eng> {
     urls: std::collections::HashMap<String, <E as Eng>::Obj>,
     /// Bytes of all Blobs and of the names and strings of all forms.
     bytes: usize,
+    /// The frozen `navigator.languages` of an emulated locale. It stays the same object until the locale changes.
+    langs_emu: Option<<E as Eng>::Obj>,
 }
 
 #[derive(Default)]
@@ -160,6 +163,7 @@ pub(crate) struct WebHost<E: Eng> {
 pub(crate) fn roots<E: Eng>(d: &Dom<E>, out: &mut Roots<'_, '_, E>) {
     let s = d.web.s.borrow();
     out.extend(s.urls.values().map(|&o| E::obj_raw(o)));
+    out.extend(s.langs_emu.map(E::obj_raw));
     if let Some(m) = s.made {
         out.extend(m.glob.into_iter().chain([m.subtle, m.langs, m.uad, m.brands, m.blob_p, m.file_p, m.form_p, m.iter_p, m.key_p]).map(E::obj_raw));
     }
@@ -689,6 +693,7 @@ fn nav<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, Ma
 
 /// The emulation changed (`Browser::set_emulation`): make the data properties of `Navigator.prototype` again, if it exists.
 pub(crate) fn refresh_navigator<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
+    d.web.s.borrow_mut().langs_emu = None;
     let Some(m) = d.web.s.borrow().made else { return Ok(()) };
     match it.h_get_proto(m.glob[1])? {
         Some(np) => crate::browser_basics::nav_emulated(d, it, np),
@@ -727,12 +732,23 @@ fn nav_uad<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'
 
 fn nav_language<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     nav(d, s, this)?;
-    d.js_str_s(s, "en-US")
+    let emu = d.emu.borrow().clone();
+    d.js_str_s(s, emu.as_ref().and_then(|e| e.locale.as_deref()).unwrap_or("en-US"))
 }
 
 fn nav_languages<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let m = nav(d, s, this)?;
-    Ok(d.obj_local(s, m.langs))
+    let Some(tags) = d.emu.borrow().as_ref().and_then(|e| e.languages().map(|l| l.into_iter().map(String::from).collect::<Vec<_>>())) else {
+        return Ok(d.obj_local(s, m.langs));
+    };
+    if let Some(o) = d.web.s.borrow().langs_emu {
+        return Ok(d.obj_local(s, o));
+    }
+    let items = tags.iter().map(|t| d.js_str_s(s, t)).collect::<Result<Vec<_>, _>>()?;
+    let langs = s.new_array(&items)?;
+    s.set_integrity(langs, true)?;
+    d.web.s.borrow_mut().langs_emu = Some(lid::<E>(s, langs));
+    Ok(langs)
 }
 
 fn nav_platform<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
