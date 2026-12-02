@@ -453,6 +453,12 @@ impl Page {
             b.forget_pointer();
         }
         let mods = Mods::default();
+        // A page with touch gets a tap: no pointer move first, so nothing can move the element before the finger lands.
+        if self.browser().is_some_and(|b| b.has_touch()) {
+            self.tap(x, y, 1, mods);
+            self.after_action();
+            return Ok((x, y));
+        }
         self.handle(Event::PointerMove { x, y, buttons: 0, mods });
         // The move lets the page run (a fetch that fills a list, a `pointermove` listener): it may have moved the element. When it is not under
         // the pointer any more, aim again, so that the button does not go down on the place where it was. When it cannot be aimed at any more,
@@ -487,6 +493,12 @@ impl Page {
             b.forget_pointer();
         }
         let mods = Mods::default();
+        if self.browser().is_some_and(|b| b.has_touch()) {
+            self.tap(x, y, 1, mods);
+            self.tap(x, y, 2, mods);
+            self.after_action();
+            return Ok((x, y));
+        }
         self.handle(Event::PointerMove { x, y, buttons: 0, mods });
         for _ in 0..2 {
             self.handle(Event::PointerButton { x, y, button: 0, buttons: 1, pressed: true, mods });
@@ -500,7 +512,10 @@ impl Page {
     /// and `mouseenter` fire. No button goes down.
     pub fn hover(&mut self, h: Handle) -> Result<(f64, f64), Refusal> {
         let (x, y) = self.actionable(h)?;
-        self.handle(Event::PointerMove { x, y, buttons: 0, mods: Mods::default() });
+        // A phone has no hover: a page with touch gets no pointer event and no mouse event.
+        if !self.browser().is_some_and(|b| b.has_touch()) {
+            self.handle(Event::PointerMove { x, y, buttons: 0, mods: Mods::default() });
+        }
         self.after_action();
         Ok((x, y))
     }
