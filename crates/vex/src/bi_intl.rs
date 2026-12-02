@@ -46,6 +46,9 @@ mod plural_tests;
 #[cfg(test)]
 #[path = "bi_intl_supported_values_tests.rs"]
 mod supported_values_tests;
+#[cfg(test)]
+#[path = "bi_intl_number_locale_tests.rs"]
+mod number_locale_tests;
 
 pub(crate) static GLOBALS: &[Ent] = &[factory("Intl", namespace)];
 
@@ -501,6 +504,20 @@ pub(crate) fn locale_compare(rt: &mut Realm, this: Value, args: &[Value]) -> R<V
     let tags = locales(rt, arg(args, 1))?;
     let key = collator(&mut Reader::new(rt, arg(args, 2), "String.prototype.localeCompare")?, &tags)?;
     Ok(compare(rt, key, &left, &right))
+}
+
+/// `Number.prototype.toLocaleString` with locales or options: format `x` as `new Intl.NumberFormat(locales, options)` does.
+pub(crate) fn number_locale_string(rt: &mut Realm, x: f64, args: &[Value]) -> R<Value> {
+    let tags = locales(rt, arg(args, 0))?;
+    let loc = tags.iter().find_map(|t| intl::lookup(t)).unwrap_or(0);
+    let mut opts = Reader::new(rt, arg(args, 1), TAGS[NUMBER])?;
+    opts.locale_matcher()?;
+    let nu = opts.unicode_type("numberingSystem")?;
+    let gate = nu.filter(|s| !s.eq_ignore_ascii_case("latn")).map(|_| "Intl.NumberFormat option numberingSystem");
+    let f = number_options::initialize(&mut opts, TAGS[NUMBER], loc, gate)?;
+    let mut s = String::new();
+    rt.intl_state().icu.format(&f, icu::num_from_f64(x), icu::Out { s: &mut s, parts: None });
+    Ok(rt.string(&s))
 }
 
 fn name_of(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
