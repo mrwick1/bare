@@ -701,6 +701,7 @@ impl Server {
             cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
             avail_kib: mem_available_kib(),
             quiet: true,
+            retries: num("retries").unwrap_or(1) as usize,
             exe: Some(exe.ok_or("bare-drive was not found next to bare-mcp: build it (cargo build -p bare-drive) or set BARE_DRIVE")?),
             cancel: Some(cancel_token()),
         };
@@ -2055,9 +2056,17 @@ fn suite_summary(r: &Value, out: &std::path::Path) -> String {
     for x in bad.iter().take(20) {
         let f = &x["failure"];
         s.push_str(&format!("\nFAIL {} (step line {}, {}): {}", x["test"].as_str().unwrap_or(""), f["line"], f["kind"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or("").chars().take(300).collect::<String>()));
+        match kind_hint(f["kind"].as_str().unwrap_or("")) {
+            "" => {}
+            h => s.push_str(&format!("\nhint: {h}")),
+        }
     }
     if bad.len() > 20 {
         s.push_str(&format!("\n... and {} more failures", bad.len() - 20));
+    }
+    for x in rows.iter().filter(|x| x["flaky"] == true).take(10) {
+        let f = &x["first_failure"];
+        s.push_str(&format!("\nflaky {} (passed on retry; first failure at line {}, {}: {})", x["test"].as_str().unwrap_or(""), f["line"], f["kind"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or("").chars().take(150).collect::<String>()));
     }
     let peaks: Vec<String> = r["worker_stats"].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(|w| format!("w{}:{}M", w["worker"], w["peak_kib"].as_u64().unwrap_or(0) >> 10)).collect();
     s.push_str(&format!("\npeak RSS {}", peaks.join(" ")));
@@ -2065,6 +2074,19 @@ fn suite_summary(r: &Value, out: &std::path::Path) -> String {
         s.push_str(&format!("\nout: {}", out.display()));
     }
     s.chars().take(3000).collect()
+}
+
+/// The next step for a failure kind; empty when there is none.
+fn kind_hint(kind: &str) -> &'static str {
+    match kind {
+        "not_found" => "take a snapshot: the element may not exist yet, or has another name",
+        "stale_ref" | "detached" => "take a new snapshot and use its refs",
+        "hidden" => "open the menu, tab or section that holds it, or scroll",
+        "covered" => "close the dialog or overlay first (press Escape), or act on the covering element",
+        "disabled" => "fill the required fields first, or wait",
+        "duplicate" => "add nth=0 (the first match) to the locator, or use a ref from snapshot or find",
+        _ => "",
+    }
 }
 
 fn compact(rep: &Report, red: &Redactor) -> String {
@@ -2075,15 +2097,7 @@ fn compact(rep: &Report, red: &Redactor) -> String {
             format!("ok ({ms:.0} ms){}", if notes.is_empty() { String::new() } else { format!(": {}", notes.join("; ")) })
         }
         Some((_, f, _)) => {
-            let hint = match f.kind {
-                "not_found" => "take a snapshot: the element may not exist yet, or has another name",
-                "stale_ref" | "detached" => "take a new snapshot and use its refs",
-                "hidden" => "open the menu, tab or section that holds it, or scroll",
-                "covered" => "close the dialog or overlay first (press Escape), or act on the covering element",
-                "disabled" => "fill the required fields first, or wait",
-                "duplicate" => "add nth=0 (the first match) to the locator, or use a ref from snapshot or find",
-                _ => "",
-            };
+            let hint = kind_hint(f.kind);
             let script = rep.logs.iter().find(|(_, l)| bare_drive::diag::uncaught(l)).filter(|_| matches!(f.kind, "not_found" | "hidden" | "page"));
             let hint = match script {
                 Some((_, l)) => format!("\nhint: the page script failed: {}", l.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>()),
@@ -2219,6 +2233,7 @@ fn tools() -> Value {
                 "filter": {"type": "string", "description": "Only tests whose name holds this."},
                 "perf": {"type": "boolean", "description": "Count instructions (needs perf)."},
                 "test_timeout_ms": {"type": "integer", "description": "Per test. Default 60000."},
+                "retries": {"type": "integer", "description": "Run a failed test again. Default 1; 0: never. A pass on a retry is flaky."},
             }), &["dir"]),
         },
         {

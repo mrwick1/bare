@@ -206,6 +206,8 @@ pub struct Config {
     pub cores: usize,
     pub avail_kib: u64,
     pub quiet: bool,
+    /// How many times a failed test runs again (in a new worker); a pass on a retry is `flaky`. 0: none. The setup never runs again.
+    pub retries: usize,
     /// The program that runs as a worker (`--suite-worker`). `None`: this program. A host that is not `bare-drive` (the MCP server) gives the path of `bare-drive`.
     pub exe: Option<PathBuf>,
     /// Set by a host to cancel the run: the owned worker processes are killed and reaped, no test starts, and `run_report` gives `Err("cancelled")`
@@ -309,6 +311,8 @@ struct Shared<'a> {
     results: Mutex<Vec<(usize, Value)>>,
     stats: Mutex<Vec<Value>>,
     next_id: AtomicUsize,
+    /// A test that failed and runs again: the runs so far and the first failure.
+    retried: Mutex<HashMap<usize, (usize, Value)>>,
 }
 
 /// One worker thread: take a test, run it, and start a new process after a failure.
@@ -338,7 +342,19 @@ fn pull(sh: &Shared, mut w: Option<Worker>) {
         };
         v["worker"] = json!(id);
         v["class"] = json!(if sh.cfg.login_each || t.class == Class::Own { "own" } else { "shared" });
-        sh.results.lock().unwrap().push((i, v));
+        // A failure runs again at once, except one of the test itself (a step file that does not parse) and a cancellation.
+        let mut retried = sh.retried.lock().unwrap();
+        if v["ok"] != true && !sh.cfg.cancelled() && !matches!(v["failure"]["kind"].as_str(), Some("steps" | "suite")) && retried.get(&i).map_or(0, |r| r.0) < sh.cfg.retries {
+            retried.entry(i).or_insert((0, v["failure"].clone())).0 += 1;
+            sh.queue.lock().unwrap().push_front(i);
+        } else {
+            if let Some((_, first)) = retried.get(&i).filter(|_| v["ok"] == true) {
+                v["flaky"] = json!(true);
+                v["first_failure"] = first.clone();
+            }
+            sh.results.lock().unwrap().push((i, v));
+        }
+        drop(retried);
         if let Some(why) = end
             && let Some(old) = w.take()
         {
@@ -404,7 +420,7 @@ pub fn run_report(cfg: &Config) -> Result<Value, String> {
         Some(k) => (k.clamp(1, tests.len()), format!("--workers {k}")),
         None => pick_workers(cfg.cores, cfg.avail_kib, if first.peak_kib > 0 { first.peak_kib } else { GUESS_PEAK_KIB }, tests.len()),
     };
-    let sh = Shared { cfg, tests: &tests, queue: Mutex::new((0..tests.len()).collect()), results: Mutex::new(vec![]), stats: Mutex::new(vec![]), next_id: AtomicUsize::new(1) };
+    let sh = Shared { cfg, tests: &tests, queue: Mutex::new((0..tests.len()).collect()), results: Mutex::new(vec![]), stats: Mutex::new(vec![]), next_id: AtomicUsize::new(1), retried: Mutex::new(HashMap::new()) };
     let sh = &sh;
     std::thread::scope(|sc| {
         let mut first = Some(first);
@@ -432,7 +448,13 @@ fn finish(cfg: &Config, _suite: &Suite, tests: &[&Test], mut results: Vec<(usize
     let failed = tests.len() - passed;
     let instr: Option<u64> = stats.iter().map(|s| s["instructions"].as_u64()).sum();
     let owns = tests.iter().filter(|t| cfg.login_each || t.class == Class::Own).count();
-    let mut rows: Vec<Value> = results.iter().map(|(i, v)| json!({"test": tests[*i].name, "class": v["class"], "why": tests[*i].why, "ok": v["ok"], "ms": v["ms"], "worker": v["worker"], "failure": v.get("failure")})).collect();
+    let mut rows: Vec<Value> = results.iter().map(|(i, v)| {
+        let mut r = json!({"test": tests[*i].name, "class": v["class"], "why": tests[*i].why, "ok": v["ok"], "ms": v["ms"], "worker": v["worker"], "failure": v.get("failure")});
+        if v["flaky"] == true {
+            (r["flaky"], r["first_failure"]) = (json!(true), v["first_failure"].clone());
+        }
+        r
+    }).collect();
     for (i, t) in tests.iter().enumerate() {
         if !results.iter().any(|(j, _)| *j == i) {
             rows.push(json!({"test": t.name, "class": null, "why": t.why, "ok": false, "ms": 0.0, "worker": null, "failure": {"kind": "not run", "message": "the test did not run"}}));
@@ -452,7 +474,7 @@ fn finish(cfg: &Config, _suite: &Suite, tests: &[&Test], mut results: Vec<(usize
         eprintln!("      {:<22} {:>8}  {:>6} login", "test", "ms", "worker");
         for r in &rows {
             let line = format!("{:<5} {:<22} {:>8.0}  {:>6} {}", if r["ok"] == true { "ok" } else { "FAIL" }, r["test"].as_str().unwrap_or(""), r["ms"].as_f64().unwrap_or(0.0), r["worker"].as_u64().map_or("-".into(), |w| w.to_string()), r["class"].as_str().unwrap_or(""));
-            eprintln!("{line}");
+            eprintln!("{line}{}", if r["flaky"] == true { " flaky" } else { "" });
             if let Some(m) = r["failure"]["message"].as_str() {
                 eprintln!("      {}:{} {m}", r["failure"]["kind"].as_str().unwrap_or(""), r["failure"]["line"]);
             }
