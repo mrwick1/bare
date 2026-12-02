@@ -487,7 +487,7 @@ impl<E: Eng> Dom<E> {
 
     /// A click on a link: navigate to `href`, resolved against the document URL. An `href` that is not a valid URL does nothing.
     pub(crate) fn navigate_href(&self, it: &mut E::Vm, href: &str) -> R<E, ()> {
-        match nu::parse(href, Some(&self.cur_rec()?)) {
+        match nu::parse_target(href, &self.cur_rec()?) {
             Ok(new) => self.navigate(it, new, false),
             Err(UErr::Gate(w)) => Err(Fault::Unsupported(w)),
             Err(_) => Ok(()),
@@ -501,12 +501,16 @@ impl<E: Eng> Dom<E> {
         let rec = if action.is_empty() {
             cur.clone()
         } else {
-            match nu::parse(action, Some(&cur)) {
+            match nu::parse_target(action, &cur) {
                 Ok(r) => r,
                 Err(UErr::Gate(w)) => return Err(Fault::Unsupported(w)),
                 Err(_) => return Ok(()),
             }
         };
+        // A page that has no http(s) URL cannot submit to it: only `about:blank` is a target, and it takes no query and no body.
+        if rec.is_alt() {
+            return if crate::browser_doc_url::is_blank(&rec.href()) { self.navigate(it, nu::parse_any("about:blank", None).map_err(|_| Fault::Unsupported("about:blank"))?, false) } else { Ok(()) };
+        }
         let mut href = rec.href();
         href.truncate(href.find('#').unwrap_or(href.len()));
         if post {
@@ -575,7 +579,7 @@ fn loc_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, part: Par
 
 fn resolve<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, text: &str) -> Res<'s, Rec> {
     let cur = lift::<E, _>(s, d.cur_rec())?;
-    match nu::parse(text, Some(&cur)) {
+    match nu::parse_target(text, &cur) {
         Ok(r) => Ok(r),
         Err(e) => Err(pr::uerr(d, s, e, &format!("'{text}' is not a valid URL."), true)),
     }
@@ -1024,7 +1028,7 @@ impl<E: Eng> Browser<E> {
     pub fn navigate_same_document(&mut self, url: &str) -> R<E, bool> {
         let dom = self.dom.clone();
         let cur = dom.cur_rec()?;
-        let Ok(new) = nu::parse(url, Some(&cur)) else { return Ok(false) };
+        let Ok(new) = (if crate::browser_doc_url::is_opaque_href(url) { nu::parse_any(url, None) } else { nu::parse(url, Some(&cur)) }) else { return Ok(false) };
         if new.u != cur.u || new.frag.is_none() {
             return Ok(false);
         }
