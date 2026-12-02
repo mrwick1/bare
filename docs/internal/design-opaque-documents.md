@@ -1,6 +1,6 @@
 # Top-level documents with a URL that is not http(s): `about:blank`, `data:` and `file:`
 
-Status: proposed, 2026-12-02. The owner reviews it before any code (CLAUDE.md, "How to improve a part", step 4).
+Status: owner approved 2026-12-02, recommendations taken (design B1, in the order a, b, c, d1, d2). `file:` is off unless `--file-root` or `BARE_FILE_ROOT` is set. The owner reviewed it before any code (CLAUDE.md, "How to improve a part", step 4).
 
 ## 1. Problem
 

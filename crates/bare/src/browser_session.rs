@@ -64,7 +64,7 @@ use crate::eng::Eng;
 use crate::eng_new::New;
 use crate::browser::{Browser, BrowserLimits};
 use crate::browser_fetch::{FetchLimits, metadata_site, potentially_trustworthy};
-use crate::browser_loader::{Input, PageConfig, PageLimits, PageResult, SLICE, Scan, Stop, deadline_after, label};
+use crate::browser_loader::{Input, PageConfig, PageLimits, PageResult, SLICE, Scan, Stop, deadline_after};
 use crate::browser_navigation::{Body, NavLimits, NavigationKind, WebStorage};
 use bare_html::{encoding, tree};
 use crate::js_limits::{EvalLimits, HeapLimits};
@@ -588,11 +588,15 @@ pub(crate) fn redirect_allowed(from: &Url, to: &Url) -> bool {
 pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, body: Option<&Body>, lim: &SessionLimits, deadline: Instant, grab: Option<&Grab>, keep_errors: bool, feed: Option<&Arc<Feed>>, frame: bool) -> Result<DocumentResponse, String> {
     let max_url = NavLimits::default().max_url_bytes;
     if url.len() > max_url { return Err("the document URL is too big".into()); }
+    // `about:blank` is an empty document of its own: no request, no cookie, no redirect.
+    if crate::browser_doc_url::is_blank(url) {
+        return Ok(DocumentResponse { url: url.to_string(), html: String::new(), status: 200, isolation_requested: None, popup_allowed: false });
+    }
     let (bare, fragment) = match url.split_once('#') {
         Some((b, f)) => (b, Some(f.to_string())),
         None => (url, None),
     };
-    let mut cur = Url::parse(bare).map_err(|_| "the URL is not an http(s) URL".to_string())?;
+    let mut cur = Url::parse(bare).map_err(|_| crate::browser_doc_url::NOT_SUPPORTED.to_string())?;
     // A new document starts a new page: its request counts its wait from here, not from the start of an earlier page (#388).
     bare_net::trace::page_start();
     let mut fragment = fragment;
@@ -738,7 +742,7 @@ impl Session {
             c.use_jar(store.jar());
             c
         }).fork();
-        c.set_site(self.browser.as_ref().and_then(|b| b.document_url()).and_then(|u| Url::parse(u.split('#').next().unwrap_or("")).ok()).map(|u| bare_net::cookie::site_of(&u)));
+        c.set_site(self.browser.as_ref().and_then(|b| b.document_url()).and_then(|u| crate::browser_doc_url::doc_url(&u).ok()).map(|u| bare_net::cookie::site_of(&u)));
         c
     }
 
@@ -1066,7 +1070,7 @@ impl Session {
             match got {
                 Ok(DocumentResponse { url, html, status, isolation_requested, popup_allowed }) => {
                     self.status = status;
-                    let scan = Url::parse(url.split('#').next().unwrap_or("")).map(|page| {
+                    let scan = crate::browser_doc_url::doc_url(&url).map(|page| {
                         let mut c = self.fork();
                         c.set_site(Some(bare_net::cookie::site_of(&page)));
                         if isolation_requested == Some(EmbedderPolicy::RequireCorp) {
@@ -1198,7 +1202,7 @@ impl Session {
                     }
                 }
             };
-            let page_url = b.document_url().and_then(|u| Url::parse(u.split('#').next().unwrap_or("")).ok()).map_or_else(|| "?".to_string(), |u| label(&u));
+            let page_url = b.document_url().and_then(|u| crate::browser_doc_url::label_of(&u)).unwrap_or_else(|| "?".to_string());
             self.used.tasks += r.tasks;
             self.used.rounds += r.rounds;
             out.tasks += r.tasks;

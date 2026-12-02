@@ -87,6 +87,14 @@ pub fn resolve(list: &[Func], w: f32, h: f32) -> Option<[f32; 6]> {
     Some(m.map(|x| x as f32))
 }
 
+/// The matrix `m` about the point (`ox`, `oy`) of the border box: move the origin to (0, 0), apply `m`, move back. This is the matrix of a
+/// box with `transform-origin: ox oy`. `m` is from `resolve`, which turns about the top left corner.
+pub fn about(m: [f32; 6], ox: f32, oy: f32) -> [f32; 6] {
+    let (ox, oy) = (f64::from(ox), f64::from(oy));
+    let t = |x, y| [1.0, 0.0, 0.0, 1.0, x, y];
+    mul(mul(t(ox, oy), m.map(f64::from)), t(-ox, -oy)).map(|x| x as f32)
+}
+
 /// `sin` and `cos` of an angle in degrees. A multiple of 90 is exact (Chrome writes `0`, not `6.12323e-17`).
 fn sin_cos(deg: f64) -> (f64, f64) {
     if deg % 90.0 == 0.0 {

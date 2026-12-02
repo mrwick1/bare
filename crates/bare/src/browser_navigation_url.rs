@@ -144,7 +144,12 @@ pub(crate) fn parse(input: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
             None => absolute(&low, after.strip_prefix('/').unwrap_or(after))?,
         }
     } else if let Some(a) = rest.strip_prefix("//") {
-        absolute(&base.ok_or(UErr::Invalid)?.u.scheme.to_string(), a)?
+        let b = base.ok_or(UErr::Invalid)?;
+        // An `Alt` base (`about:blank`) has no scheme to borrow: `//host/x` is not a URL against it.
+        if b.is_alt() {
+            return Err(UErr::Invalid);
+        }
+        absolute(&b.u.scheme.to_string(), a)?
     } else {
         relative(rest, base)?
     };
@@ -155,6 +160,11 @@ pub(crate) fn parse(input: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
 /// `rest` (no scheme, no `//` and no fragment) against `base`.
 fn relative(rest: &str, base: Option<&Rec>) -> Result<Rec, UErr> {
     let b = base.ok_or(UErr::Invalid)?;
+    // Against `about:blank` (a base with an opaque path) only a fragment is a URL (`parse` sets it). Any other relative reference is not, so it never
+    // reaches the network.
+    if b.is_alt() {
+        return if rest.is_empty() { Ok(b.clone()) } else { Err(UErr::Invalid) };
+    }
     if dot_escape(rest) {
         return Err(UErr::Gate("percent-encoded dot segment"));
     }
@@ -316,6 +326,14 @@ impl Rec {
     }
     fn alt(&self) -> Option<Alt> {
         self.is_alt().then(|| Alt::from_href(&self.u.path))
+    }
+    /// Is the origin opaque (`"null"`)? An http(s) record never is, and this test allocates nothing for it.
+    pub(crate) fn opaque(&self) -> bool {
+        self.is_alt() && self.origin() == "null"
+    }
+    /// Same origin. An opaque origin equals no origin, not even its own.
+    pub(crate) fn same_origin(&self, other: &Rec) -> bool {
+        !self.opaque() && self.origin() == other.origin()
     }
     pub fn href(&self) -> String {
         let mut s = if self.is_alt() { self.u.path.clone() } else { self.u.to_string() };

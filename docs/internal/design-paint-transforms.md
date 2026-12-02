@@ -1,6 +1,6 @@
 # Rotate and scale in paint
 
-Date: 2026-12-02. Status: draft for the owner. No code is built. Ticket: OFS-52 (beta, Plane project OFS), part 3.
+Date: 2026-12-02. Status: owner approved 2026-12-02, recommendations taken. Built in three PRs: `transform-origin`, quarter turns and flips (design C), then any angle and scale (bilinear). Ticket: OFS-52 (beta, Plane project OFS), part 3.
 
 ## Problem
 

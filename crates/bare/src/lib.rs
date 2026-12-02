@@ -323,6 +323,7 @@ mod browser_idb_log_rows_tests;
 mod browser_idb_worker_tests;
 pub mod resources;
 mod browser_loader;
+pub mod browser_doc_url;
 mod browser_shims;
 mod browser_websocket;
 mod browser_gaps;
@@ -481,6 +482,8 @@ mod browser_computed_text_overflow_tests;
 #[cfg(test)]
 mod browser_computed_line_clamp_tests;
 #[cfg(test)]
+mod browser_computed_transform_origin_tests;
+#[cfg(test)]
 mod browser_computed_pseudo_tests;
 #[cfg(test)]
 mod browser_computed_dash_tests;
@@ -555,6 +558,8 @@ mod browser_child_tests;
 mod browser_child_blob_tests;
 #[cfg(test)]
 mod agent_open_tests;
+#[cfg(test)]
+mod browser_doc_blank_tests;
 #[cfg(test)]
 mod browser_broadcast_pages_tests;
 #[cfg(test)]
