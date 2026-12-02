@@ -257,7 +257,7 @@ fn a_frame_that_failed_says_so_and_an_unknown_frame_is_an_error() {
 
 /// The click on the Pay button of `frame`, and the failure it gives. The button is found in the frame, then clicked by ref.
 fn click_pay(s: &mut Server, frame: &str) -> (String, bool) {
-    let snap = s.tool("snapshot", json!({"session": "t", "frame": frame}));
+    let snap = s.tool("snapshot", json!({"session": "t", "frame": frame, "full": true}));
     let button = ref_of(&snap, "button \"Pay\"");
     s.call("act", json!({"session": "t", "op": "click", "ref": button, "snapshot": false}))
 }

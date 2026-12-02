@@ -9,7 +9,7 @@
 //! `--repeat N`: run the steps N times in this process, until one run fails. The output is the result of the last run, and `runs` holds
 //! the time, the RSS, the peak RSS and the live heap (glibc only) after each run, to find memory that a journey leaves behind.
 //!
-//! `--suite DIR [--workers K|auto] [--test-timeout MS] [--login-each] [--only TEXT] [--perf] [--list] [--cold OUTDIR]`: run a suite of
+//! `--suite DIR [--workers K|auto] [--test-timeout MS] [--retries N] [--login-each] [--only TEXT] [--perf] [--list] [--cold OUTDIR]`: run a suite of
 //! related tests that share a login in K warm worker processes (`suite.rs`) and print the summary as JSON (also `OUT/suite.json`).
 //! `--perf` counts the instructions of each worker with `perf stat`. `--login-each` gives every test its own login. `--list` shows
 //! each test as shared or own. `--cold OUTDIR` writes each test as a step file with its own login and runs nothing.
@@ -38,7 +38,7 @@ fn main() {
 }
 
 fn usage(e: &str) -> i32 {
-    eprintln!("bare-drive: {e}\nusage: bare-drive [--out DIR] [--secrets FILE] [--var NAME=VALUE]... [--size WxH] [--timeout MS] [--repeat N] [--window] [--quiet] [--profile NAME] [--profile-mode disk|memory] [--failure-bundle DIR] [--export-fixture-tape] STEPS\n       bare-drive --suite DIR [--workers K|auto] [--test-timeout MS] [--login-each] [--only TEXT] [--perf] [--list] [--cold OUTDIR] [same options]");
+    eprintln!("bare-drive: {e}\nusage: bare-drive [--out DIR] [--secrets FILE] [--var NAME=VALUE]... [--size WxH] [--timeout MS] [--repeat N] [--window] [--quiet] [--profile NAME] [--profile-mode disk|memory] [--failure-bundle DIR] [--export-fixture-tape] STEPS\n       bare-drive --suite DIR [--workers K|auto] [--test-timeout MS] [--retries N] [--login-each] [--only TEXT] [--perf] [--list] [--cold OUTDIR] [same options]");
     2
 }
 
@@ -48,6 +48,7 @@ fn drive() -> i32 {
     // The suite: its directory, the worker role, and the options that a worker takes as they came.
     let (mut suite_dir, mut worker, mut workers, mut limit, mut only, mut cold) = (None::<String>, false, None::<usize>, Duration::from_secs(60), None::<String>, None::<String>);
     let (mut perf, mut login_each, mut list) = (false, false, false);
+    let mut retries = 1usize;
     let mut pass: Vec<String> = Vec::new();
     let mut profile = None::<String>;
     let mut memory = false;
@@ -68,6 +69,7 @@ fn drive() -> i32 {
                 }
                 "--test-timeout" => limit = Duration::from_millis(val()?.parse().map_err(|_| "--test-timeout MS")?),
                 "--only" => only = Some(val()?),
+                "--retries" => retries = val()?.parse().map_err(|_| "--retries N")?,
                 "--cold" => cold = Some(val()?),
                 "--perf" => perf = true,
                 "--login-each" => login_each = true,
@@ -190,6 +192,7 @@ fn drive() -> i32 {
             cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
             avail_kib: mem_available_kib(),
             quiet: !opt.progress,
+            retries,
             exe: None,
             cancel: None,
         };

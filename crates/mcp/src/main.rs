@@ -58,6 +58,8 @@ struct Live {
     base: std::collections::HashSet<(String, String, String)>,
     /// What the receipt of `close` says about the profile: its name, or that the session is in memory.
     profile: String,
+    /// The last full `snapshot` reply: the arguments, the document and a hash of the text without the rev line.
+    last_snap: Option<(String, String, u64)>,
 }
 
 /// What is known independently of the text receipt, including errors after dispatch.
@@ -701,6 +703,7 @@ impl Server {
             cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
             avail_kib: mem_available_kib(),
             quiet: true,
+            retries: num("retries").unwrap_or(1) as usize,
             exe: Some(exe.ok_or("bare-drive was not found next to bare-mcp: build it (cargo build -p bare-drive) or set BARE_DRIVE")?),
             cancel: Some(cancel_token()),
         };
@@ -784,7 +787,7 @@ impl Server {
             session.use_profile(p);
         }
         let profile = if note.starts_with("profile ") && !note.contains(" not used") { note.clone() } else { "in memory".into() };
-        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base, profile });
+        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base, profile, last_snap: None });
         let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {}", step_url(url)))?;
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
@@ -996,6 +999,23 @@ impl Server {
 
     fn snapshot(&mut self, args: &Value) -> Result<String, String> {
         let (out, _) = self.snapshot_diff(args, false, false, false)?;
+        // Same arguments, same document and the same text as the last full reply (the rev line apart): the agent has it already.
+        let repeat = args.get("since").is_none() && args.get("diff").is_none();
+        let key = ["mode", "root", "offset", "frame", "frames", "max_chars"].map(|k| args.get(k).map_or(String::new(), Value::to_string)).join("|");
+        let doc = out.lines().find_map(|l| l.strip_prefix("doc: ").and_then(|d| d.split(' ').next())).map(str::to_string);
+        let body = out.lines().filter(|l| !l.starts_with("doc: d")).collect::<Vec<_>>().join("\n");
+        let hash = { use std::hash::{Hash, Hasher}; let mut h = std::hash::DefaultHasher::new(); body.hash(&mut h); h.finish() };
+        let live = self.live_mut(args)?;
+        if repeat && let Some(doc) = doc {
+            let same = live.last_snap.as_ref().is_some_and(|(k, d, h)| *k == key && *d == doc && *h == hash);
+            live.last_snap = Some((key, doc.clone(), hash));
+            if same && args.get("full").and_then(Value::as_bool) != Some(true) {
+                let rev = out.lines().find_map(|l| l.strip_prefix("doc: ").and_then(|d| d.split(" rev ").nth(1))).unwrap_or("?");
+                return self.with_late(args, format!("no change ({doc} rev {rev}); pass full: true for the outline"));
+            }
+        } else {
+            live.last_snap = None;
+        }
         self.with_late(args, out)
     }
 
@@ -1455,6 +1475,73 @@ impl Server {
         json!({"content": [{"type": "text", "text": text}, {"type": "text", "text": status.to_string()}], "structuredContent": status, "isError": error})
     }
 
+    /// `act query=`: the ranked find of `find query=`. A `supported` match gives its ref and snapshot line. Else the call fails before any
+    /// input, with the top three matches as snapshot lines, so that the next call can use `ref`.
+    fn act_query(&mut self, args: &Value) -> Result<(u32, String), Failure> {
+        let mut a = json!({"query": args["query"]});
+        for k in ["session", "frame"] {
+            if let Some(v) = args.get(k) {
+                a[k] = v.clone();
+            }
+        }
+        let (text, info) = self.find(&a).map_err(|f| Failure { input: "no", ..f })?;
+        let mut lines = text.lines().skip(1).take_while(|l| !l.starts_with("ambiguous between"));
+        let top = lines.next().map(str::trim).and_then(|l| Some((l.strip_prefix("[e")?.split_once(']')?.0.parse().ok()?, l)));
+        match (top, info.as_ref().and_then(|i| i["match_status"].as_str())) {
+            (Some((r, l)), Some("supported")) => Ok((r, l.to_string())),
+            (top, status) => {
+                let list: Vec<&str> = top.map(|(_, l)| l).into_iter().chain(lines.map(str::trim)).take(3).collect();
+                let text = format!("query {:?} is not a confident match ({}): call act with ref=\n{}", args["query"].as_str().unwrap_or(""), status.unwrap_or("no match"), list.join("\n"));
+                Err(Failure { text, code: Some("ambiguous_target"), detail: None, scope_refs: Vec::new(), input: "no" })
+            }
+        }
+    }
+
+    /// `act op=fill_form`: one step line for each field. Every field is resolved first (by label, then by placeholder: exact, then
+    /// containing), so a missing or ambiguous field fails the call before any input.
+    fn fill_form_steps(&mut self, args: &Value) -> Result<String, Failure> {
+        let fields = args.get("fields").and_then(Value::as_object).filter(|f| !f.is_empty()).ok_or_else(|| Failure::args("op fill_form needs fields: an object of label or placeholder to value"))?;
+        let mut steps = Vec::new();
+        for (name, value) in fields {
+            let value = match value {
+                Value::String(s) => s.clone(),
+                Value::Bool(_) | Value::Number(_) => value.to_string(),
+                _ => return Err(Failure::args(format!("field {name:?}: the value must be a string, number or boolean"))),
+            };
+            let mut found: Vec<(u32, String)> = Vec::new();
+            for (key, exact) in [("label", true), ("label", false), ("placeholder", true), ("placeholder", false)] {
+                let mut a = json!({key: name, "exact": exact});
+                for k in ["session", "frame"] {
+                    if let Some(v) = args.get(k) {
+                        a[k] = v.clone();
+                    }
+                }
+                let (text, _) = self.find(&a).map_err(|f| Failure { input: "no", ..f })?;
+                found = text.lines().map(str::trim).filter(|l| l.starts_with("[e")).filter_map(|l| Some((l[2..].split_once(']')?.0.parse().ok()?, l.to_string()))).collect();
+                if !found.is_empty() {
+                    break;
+                }
+            }
+            let fail = |code, text: String| Failure { text, code: Some(code), detail: None, scope_refs: Vec::new(), input: "no" };
+            let [(r, line)] = found.as_slice() else {
+                return Err(match found.len() {
+                    0 => fail("not_found", format!("no control has the label or placeholder {name:?}: nothing was changed")),
+                    n => fail("duplicate", format!("field {name:?} matches {n} controls: nothing was changed; use act with ref=\n{}", found.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"))),
+                });
+            };
+            let role = line.split_once(']').and_then(|(_, rest)| rest.split_whitespace().next()).unwrap_or("");
+            steps.push(match (role, value.as_str()) {
+                ("textbox" | "searchbox" | "spinbutton", v) => format!("fill ref=e{r} {v:?}"),
+                ("combobox" | "listbox", v) => format!("select ref=e{r} {v:?}"),
+                ("checkbox" | "radio" | "switch", "true") => format!("check ref=e{r}"),
+                ("checkbox" | "radio" | "switch", "false") => format!("uncheck ref=e{r}"),
+                ("checkbox" | "radio" | "switch", _) => return Err(Failure::args(format!("field {name:?} is a {role}: the value must be true or false"))),
+                _ => return Err(Failure::args(format!("field {name:?} is a {role}, which fill_form does not set: use act on its ref"))),
+            });
+        }
+        Ok(steps.join("\n"))
+    }
+
     fn act_inner(&mut self, args: &Value, outcome: &mut ActionOutcome) -> Result<String, Failure> {
         // Validate every assertion before the operation can change the page.
         let expect = match args.get("expect") {
@@ -1470,6 +1557,15 @@ impl Server {
             }
         };
 
+        let queried = match args.get("query") {
+            None => None,
+            Some(_) if args.get("ref").is_some() || args.get("loc").is_some() => return Err(Failure::args("give one of ref, loc or query")),
+            Some(_) => Some(self.act_query(args)?),
+        };
+        let form = match args.get("op").and_then(Value::as_str) {
+            Some("fill_form") => Some(self.fill_form_steps(args)?),
+            _ => None,
+        };
         let (line, accept) = (|| -> Result<(String, bool), String> {
         let op = args.get("op").and_then(Value::as_str).unwrap_or("click");
         let target = match (args.get("ref").and_then(Value::as_str), args.get("loc").and_then(Value::as_str)) {
@@ -1478,7 +1574,7 @@ impl Server {
                 Some(f) => format!("frame={f} {l}"),
                 None => l.to_string(),
             },
-            (None, None) => String::new(),
+            (None, None) => queried.as_ref().map_or(String::new(), |(r, _)| format!("ref=e{r}")),
         };
         let text = args.get("text").and_then(Value::as_str).unwrap_or("");
         // `text` is for the ops that type or pick; on another op it is most likely the answer to a prompt, which is `prompt_text`.
@@ -1519,11 +1615,12 @@ impl Server {
                 if target.is_empty() { format!("scroll page {dy}") } else { format!("scroll {target} {dy}") }
             }
             "goto" => format!("goto {}", step_url(args.get("url").and_then(Value::as_str).ok_or("op goto needs url")?)),
+            "fill_form" => form.clone().unwrap_or_default(),
             "reload" => "reload".into(),
             "back" => "back".into(),
             "forward" => "forward".into(),
             "wait" => need("wait").map(|_| format!("wait {target} {}", if text.is_empty() { "visible" } else { text }))?,
-            o => return Err(format!("unknown op {o}: click, type, select, check, uncheck, hover, dblclick, drag, upload, press, scroll, goto, reload, back, forward, wait")),
+            o => return Err(format!("unknown op {o}: click, type, fill_form, select, check, uncheck, hover, dblclick, drag, upload, press, scroll, goto, reload, back, forward, wait")),
         };
         let accept = match args.get("dialog").and_then(Value::as_str) {
             None | Some("accept") => true,
@@ -1553,7 +1650,10 @@ impl Server {
             return Err("cancelled".into());
         }
         let mark = self.live_mut(args)?.session.hist.mark();
-        let mut out = receipt;
+        let mut out = match queried {
+            Some((_, line)) => format!("target: {line}\n{receipt}"),
+            None => receipt,
+        };
         if ok
             && let Some(expect) = expect {
                 outcome.verification = "unknown";
@@ -1725,7 +1825,7 @@ impl Server {
         self.wake_on_done(&mut session);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())));
         session.set_downloads(dl.clone());
-        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() });
+        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into(), last_snap: None });
         let args = json!({"session": name, "compact": true});
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
@@ -1975,9 +2075,17 @@ fn suite_summary(r: &Value, out: &std::path::Path) -> String {
     for x in bad.iter().take(20) {
         let f = &x["failure"];
         s.push_str(&format!("\nFAIL {} (step line {}, {}): {}", x["test"].as_str().unwrap_or(""), f["line"], f["kind"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or("").chars().take(300).collect::<String>()));
+        match kind_hint(f["kind"].as_str().unwrap_or("")) {
+            "" => {}
+            h => s.push_str(&format!("\nhint: {h}")),
+        }
     }
     if bad.len() > 20 {
         s.push_str(&format!("\n... and {} more failures", bad.len() - 20));
+    }
+    for x in rows.iter().filter(|x| x["flaky"] == true).take(10) {
+        let f = &x["first_failure"];
+        s.push_str(&format!("\nflaky {} (passed on retry; first failure at line {}, {}: {})", x["test"].as_str().unwrap_or(""), f["line"], f["kind"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or("").chars().take(150).collect::<String>()));
     }
     let peaks: Vec<String> = r["worker_stats"].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(|w| format!("w{}:{}M", w["worker"], w["peak_kib"].as_u64().unwrap_or(0) >> 10)).collect();
     s.push_str(&format!("\npeak RSS {}", peaks.join(" ")));
@@ -1985,6 +2093,19 @@ fn suite_summary(r: &Value, out: &std::path::Path) -> String {
         s.push_str(&format!("\nout: {}", out.display()));
     }
     s.chars().take(3000).collect()
+}
+
+/// The next step for a failure kind; empty when there is none.
+fn kind_hint(kind: &str) -> &'static str {
+    match kind {
+        "not_found" => "take a snapshot: the element may not exist yet, or has another name",
+        "stale_ref" | "detached" => "take a new snapshot and use its refs",
+        "hidden" => "open the menu, tab or section that holds it, or scroll",
+        "covered" => "close the dialog or overlay first (press Escape), or act on the covering element",
+        "disabled" => "fill the required fields first, or wait",
+        "duplicate" => "add nth=0 (the first match) to the locator, or use a ref from snapshot or find",
+        _ => "",
+    }
 }
 
 fn compact(rep: &Report, red: &Redactor) -> String {
@@ -1995,15 +2116,7 @@ fn compact(rep: &Report, red: &Redactor) -> String {
             format!("ok ({ms:.0} ms){}", if notes.is_empty() { String::new() } else { format!(": {}", notes.join("; ")) })
         }
         Some((_, f, _)) => {
-            let hint = match f.kind {
-                "not_found" => "take a snapshot: the element may not exist yet, or has another name",
-                "stale_ref" | "detached" => "take a new snapshot and use its refs",
-                "hidden" => "open the menu, tab or section that holds it, or scroll",
-                "covered" => "close the dialog or overlay first (press Escape), or act on the covering element",
-                "disabled" => "fill the required fields first, or wait",
-                "duplicate" => "add nth=0 (the first match) to the locator, or use a ref from snapshot or find",
-                _ => "",
-            };
+            let hint = kind_hint(f.kind);
             let script = rep.logs.iter().find(|(_, l)| bare_drive::diag::uncaught(l)).filter(|_| matches!(f.kind, "not_found" | "hidden" | "page"));
             let hint = match script {
                 Some((_, l)) => format!("\nhint: the page script failed: {}", l.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>()),
@@ -2139,6 +2252,7 @@ fn tools() -> Value {
                 "filter": {"type": "string", "description": "Only tests whose name holds this."},
                 "perf": {"type": "boolean", "description": "Count instructions (needs perf)."},
                 "test_timeout_ms": {"type": "integer", "description": "Per test. Default 60000."},
+                "retries": {"type": "integer", "description": "Reruns of a failed test, default 1. A pass on a rerun is flaky."},
             }), &["dir"]),
         },
         {
@@ -2176,7 +2290,7 @@ fn tools() -> Value {
         {
             "name": "snapshot",
             "description": "Read the live page as text: the accessibility outline, one element per line, indented by nesting: [e7] role \"name\" = \"value\" (states). Act with the ref (act ref=e7). * marks an element new or changed since the last snapshot. 8+ links in a row fold into one line (links x576 ...): snapshot root=e910 lists them. Refs stay valid until the page navigates. The reply names doc and revision (d3 rev 5); since=d3:5 returns only changes. An iframe is one line [e2] iframe \"Pay\" (frame=f1); pass frame=f1 to snapshot, find, read, links or act; frames=f1|all opens it inline. Prefer it to a screenshot.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "frames": {"type": "string", "description": "all, or f1,f2: open these iframes inline."}, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default) or all (also text)."}, "root": {"type": "string", "description": "A ref: only that element."}, "offset": {"type": "integer", "description": "Skip this many lines."}, "max_chars": {"type": "integer", "description": "Default 12000. The cut line names the call for the rest."}, "since": {"type": "string", "description": "d1:7 from the last doc: line. Not with root or offset."}}},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "frames": {"type": "string", "description": "all, or f1,f2: open these iframes inline."}, "mode": {"type": "string", "enum": ["interactive", "all"], "description": "interactive (default) or all (also text)."}, "root": {"type": "string", "description": "A ref: only that element."}, "offset": {"type": "integer", "description": "Skip this many lines."}, "max_chars": {"type": "integer", "description": "Default 12000. The cut line names the call for the rest."}, "since": {"type": "string", "description": "d1:7 from the last doc: line. Not with root or offset."}, "full": {"type": "boolean", "description": "Outline even if unchanged."}}},
         },
         {
             "name": "act",
@@ -2196,7 +2310,7 @@ fn tools() -> Value {
                 "failure": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "next_action": {"type": "string"}, "input_dispatched": {"type": "string", "enum": ["no", "unknown"]}}, "required": ["code", "message", "next_action", "input_dispatched"]}
             }, "required": ["action_status", "page_status", "verification"]},
             "description": "Act on the live page like a user. Returns a receipt (ok or the failure with a hint, errors, navigation, dialogs; a tab the page opens is \"opened tab: main~2 URL\": use session=main~2, end it with close), then the page changes (lines marked *; a page card after navigation, the whole outline with diff false). Ops: click (one tap with touch emulation), fill (clears, inserts text as one edit), type (clears, one key per character, \\n is Enter), press (key; with ref, on that element), scroll (dy), goto (url), wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = option label or value; options: several), drag (to_ref or to_loc), upload (files; a hidden input needs loc css=\"input[type=file]\"). Waits up to open's timeout_ms.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "corrects": {"type": "string", "description": "A wrong ref from the last ranked find; needs another target and expect."}, "expect": {"type": "string", "description": "Postconditions: expect steps without JavaScript, e.g. expect title=\"Saved\"."}, "op": {"type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "select: several options."}, "files": {"type": "array", "items": {"type": "string"}, "description": "upload: file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "Default accept."}, "prompt_text": {"type": "string", "description": "Answer of a prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "drag target."}, "to_loc": {"type": "string", "description": "drag target locator."}, "loc": {"type": "string", "description": "Locator instead of ref: role=button name=\"Save\", label=\"Email\", css=\"...\"."}, "text": {"type": "string", "description": "Text. Date fields: 2026-11-18, 2026-W47, 10:30."}, "last_key": {"type": "boolean", "description": "fill: last character as a key."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "diff": {"type": "boolean", "description": "Default true. False: the whole outline."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "corrects": {"type": "string", "description": "A wrong ref from the last ranked find; needs another target and expect."}, "expect": {"type": "string", "description": "Postconditions: expect steps without JavaScript, e.g. expect title=\"Saved\"."}, "op": {"type": "string", "enum": ["click", "fill", "fill_form", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "select: several options."}, "fields": {"type": "object", "description": "fill_form: label or placeholder to value; true or false for a checkbox, radio or switch."}, "files": {"type": "array", "items": {"type": "string"}, "description": "upload: file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "Default accept."}, "prompt_text": {"type": "string", "description": "Answer of a prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "drag target."}, "to_loc": {"type": "string", "description": "drag target locator."}, "loc": {"type": "string", "description": "Locator instead of ref: role=button name=\"Save\", label=\"Email\", css=\"...\"."}, "query": {"type": "string", "description": "Task phrase instead of ref, as in find: acts on a clear match, else fails with candidates."}, "text": {"type": "string", "description": "Text. Date fields: 2026-11-18, 2026-W47, 10:30."}, "last_key": {"type": "boolean", "description": "fill: last character as a key."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "diff": {"type": "boolean", "description": "Default true. False: the whole outline."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
         },
         {
             "name": "find",
@@ -2341,7 +2455,7 @@ mod dispatch_tests {
         let opt = Options { size: (1280, 800), timeout: Duration::from_secs(1), out: None, window: false, progress: false };
         let session = Session::new(&opt);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-cancel-unit-{}", std::process::id())));
-        let live = Live { ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() };
+        let live = Live { last_snap: None, ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() };
         let mut server = Server { shared: test_shared(), live: HashMap::from([("main".into(), live)]), queue: Weak::new() };
         set_cancel(Some(Arc::new(AtomicBool::new(true))));
         let result = server.run_live_typed(&json!({}), "cookie set should_not_run yes");

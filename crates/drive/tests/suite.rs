@@ -102,7 +102,7 @@ fn run(dir: &Path, base: &str, workers: &str) -> (Value, i32) {
     let out = Command::new(env!("CARGO_BIN_EXE_bare-drive"))
         .args(["--quiet", "--suite"])
         .arg(dir)
-        .args(["--workers", workers, "--timeout", "4000", "--test-timeout", "40000", "--var"])
+        .args(["--workers", workers, "--timeout", "4000", "--test-timeout", "40000", "--retries", "0", "--var"])
         .arg(format!("BASE={base}"))
         .arg("--out")
         .arg(dir.join("out"))
