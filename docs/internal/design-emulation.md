@@ -217,8 +217,9 @@ Recommendation: Design A.
 3. Media: `(pointer: coarse)`, `(any-pointer: coarse)`, `(hover: none)`, `(any-hover: none)` match, and `(pointer: fine)` and
    `(hover: hover)` do not.
 4. `act click` and `act dblclick` run the touch sequence: `pointerdown` (`pointerType: "touch"`), `touchstart`, `pointerup`,
-   `touchend`, then the compatibility `mousedown`, `mouseup`, `click`. To verify against Chrome: this is the order of the Pointer
-   Events spec for a tap. `act hover` runs no
+   `touchend`, then the compatibility `mousedown`, `mouseup`, `click`. This is the order of the Pointer
+   Events spec for a tap. Built in a2 and not compared with Chrome (the toolchain has none). The compatibility `mouseover`, `mousemove` and the
+   `pointerover` family are not sent. `act hover` runs no
    touch event and no `mouseover` (a phone has no hover). The code is in `browser_ui.rs` around line 567, behind a flag test.
 5. A minimal `TouchEvent` with `touches`, `targetTouches` and `changedTouches` as arrays of plain `Touch` objects (`identifier`,
    `target`, `clientX`, `clientY`, `pageX`, `pageY`, `screenX`, `screenY`). No multi-touch, no swipe or pinch in this design.

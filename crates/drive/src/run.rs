@@ -1279,6 +1279,11 @@ fn shown(p: &mut Page, red: &Redactor) -> bool {
 /// The URL for a message: no fragment (it can hold a token), and the value of a query parameter hidden when its name looks secret.
 pub fn safe_url(u: &str) -> String {
     let u = u.split('#').next().unwrap_or("");
+    // A `data:` URL holds its page: show the type and the size, not the payload.
+    if u.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+        let (head, body) = u[5..].split_once(',').unwrap_or((&u[5..], ""));
+        return format!("data:{},…({} bytes)", head.chars().take(60).collect::<String>(), body.len());
+    }
     let Some((path, q)) = u.split_once('?') else { return u.to_string() };
     let secret = |k: &str| {
         let k = k.to_ascii_lowercase();

@@ -362,6 +362,8 @@ mod browser_canvas_jpeg_tests;
 mod browser_platform_tests;
 #[cfg(test)]
 mod emulation_media_tests;
+#[cfg(test)]
+mod emulation_touch_tests;
 mod browser_style;
 mod browser_style_block;
 pub mod browser_computed;
@@ -568,6 +570,8 @@ mod browser_child_blob_tests;
 mod agent_open_tests;
 #[cfg(test)]
 mod browser_doc_blank_tests;
+#[cfg(test)]
+mod browser_doc_data_tests;
 #[cfg(test)]
 mod browser_broadcast_pages_tests;
 #[cfg(test)]

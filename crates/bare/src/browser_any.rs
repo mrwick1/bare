@@ -129,6 +129,7 @@ macro_rules! fwd_try {
 fwd! {
     (&) fn blocks_settle(limit: f64) -> bool;
     (&) fn settle_blocker(limit: f64) -> Option<(String, f64)>;
+    (&) fn has_touch() -> bool;
     (&) fn document() -> Rc<RefCell<Document>>;
     (&) fn document_url() -> Option<String>;
     (&) fn document_origin() -> String;
@@ -215,6 +216,7 @@ fwd_try! {
     (&mut) fn ui_key(k: KeyInput, down: bool) -> UiOutcome;
     (&mut) fn ui_paste(items: Vec<(String, Vec<u8>)>) -> UiOutcome;
     (&mut) fn ui_key_at(k: KeyInput, down: bool, caret: Option<u32>) -> UiOutcome;
+    (&mut) fn ui_tap(target: Option<NodeId>, p: Pointer, count: u32) -> UiOutcome;
     (&mut) fn ui_pointer_button(target: Option<NodeId>, p: Pointer, button: u8, pressed: bool, caret: Option<u32>) -> UiOutcome;
     (&mut) fn ui_pointer_leave(p: Pointer) -> UiOutcome;
     (&mut) fn ui_pointer_move(target: Option<NodeId>, p: Pointer) -> UiOutcome;
