@@ -17,7 +17,7 @@
 //! Comments compare Rust with JavaScript, because you know JS.
 
 use crate::cookie::{self, Jar, Party, Via};
-use crate::{cause, dns, encoding, h2, parallel, replay, tcp, trace};
+use crate::{capture, cause, dns, encoding, h2, parallel, replay, tcp, trace};
 // JS: like `import * as dns from "./dns"`: other files in this crate.
 use bare_tls::client::{self, ClientStream};
 use bare_tls::trust_store::{self, TrustStore};
@@ -391,6 +391,8 @@ pub struct Client {
     // The identity that every request of this client sends (see `set_identity`). A fork shares it.
     tape: Option<Arc<replay::Tape>>,
     // Record or replay of replies (see `replay.rs`). Off unless `BARE_NET_RECORD` or `BARE_NET_REPLAY` is set, or a test sets it. A fork shares it.
+    capture: Option<Arc<capture::Capture>>,
+    // The bodies that an agent reads back (see `capture.rs`). `None`, or off: a request costs one load. A fork shares it.
 }
 
 /// Check a request before any DNS lookup or socket. The messages name no header value and no body byte.
@@ -480,7 +482,17 @@ impl Client {
 
     /// A second client that shares the connections, certificates, workers and reply cache.
     pub fn fork(&self) -> Client {
-        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false }
+        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), capture: self.capture.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false }
+    }
+
+    /// Give this client, and the forks that it makes from now on, a body capture (see `capture.rs`). It is off until `arm`.
+    pub fn use_capture(&mut self, capture: Arc<capture::Capture>) {
+        self.capture = Some(capture);
+    }
+
+    /// The body capture of this client, if it has one.
+    pub fn capture(&self) -> Option<&Arc<capture::Capture>> {
+        self.capture.as_ref()
     }
 
     /// Restrict the resources fetched for an isolated document and its descendants.
@@ -930,7 +942,9 @@ impl Client {
     }
 
     fn start(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<(Response, Body, bool), Error> {
-        if crate::blocklist::blocked(&url.host) {
+        // `OPAQUE_HOST` is the base of a document that has no http(s) URL: a relative reference of such a document goes nowhere. This test does
+        // not depend on the tracker list, which `BARE_TRACKERS=allow` turns off.
+        if url.host == bare_url::OPAQUE_HOST || crate::blocklist::blocked(&url.host) {
             return Err(Box::new(crate::blocklist::Blocked));
         }
         let begun = (bare_observe::process::tracing() && bare_observe::process::accepts("network")).then(Instant::now);
@@ -947,6 +961,7 @@ impl Client {
             None => conditions,
         };
         let tape = self.tape.clone();
+        trace::forget_last();
         let found = tape.as_ref().filter(|t| t.reads()).map(|t| t.find(&Self::label(url, plan)));
         let replayed = matches!(found, Some(Some(_)));
         let result = match found {
@@ -978,10 +993,31 @@ impl Client {
             }
         };
         self.store_cookies(url, plan, &response);
+        if let Some(capture) = self.capture.as_ref().filter(|c| c.on()) {
+            body = Self::captured(capture, url, plan, &response, body);
+        }
         if let (Some(feed), Some(initiated)) = (&self.completions, initiated) {
             body.1 = Some(Box::new((feed.clone(), Completion { initiated, method: plan.method, url: url.to_string(), status: response.status })));
         }
         Ok((response, body, anonymous))
+    }
+
+    /// While capture is on, keep the request body now and give the reply body a wrapper that keeps its first bytes (see `capture.rs`).
+    fn captured(capture: &Arc<capture::Capture>, url: &Url, plan: &Plan, response: &Response, body: Body) -> Body {
+        let shown = format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path);
+        let Some(max) = capture.wants(&shown) else { return body };
+        let id = match trace::last_id() {
+            0 => trace::alloc_id(),
+            id => id,
+        };
+        let method = plan.method.as_str();
+        if !plan.body.is_empty() {
+            let n = plan.body.len().min(max);
+            let req = capture::Part { bytes: plan.body[..n].to_vec(), total: plan.body.len() as u64, ended: true, content_type: plan.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map_or_else(String::new, |(_, v)| v.to_string()) };
+            capture.put(id, method, 0, capture::Side::Request, req);
+        }
+        let part = capture::Part { content_type: response.header("content-type").unwrap_or_default().to_string(), ..capture::Part::default() };
+        Body::new(Source::Capture(Box::new(Cap { inner: body, capture: capture.clone(), id, method: method.to_string(), status: response.status, max, part, sent: false })))
     }
 
     /// The label of a request on the tape (see `replay.rs`).
@@ -1852,6 +1888,8 @@ enum Source {
     Cut(io::Cursor<Vec<u8>>, String),
     /// A body that is being recorded (see `replay.rs`).
     Tap(Box<Tap>),
+    /// A body that an agent can read back (see `capture.rs`).
+    Capture(Box<Cap>),
 }
 
 /// Streaming wire-body accounting. No response data is retained.
@@ -1935,6 +1973,51 @@ impl Drop for Tap {
             self.entry.cut = "TimedOut".into();
         }
         self.save();
+    }
+}
+
+/// Reads the body below it, and keeps its first `max` bytes. At the end of the body, or an error, or when the body is dropped, they go
+/// to the ring of the capture.
+struct Cap {
+    inner: Body,
+    capture: Arc<capture::Capture>,
+    id: u64,
+    method: String,
+    status: u16,
+    max: usize,
+    part: capture::Part,
+    sent: bool,
+}
+
+impl Cap {
+    fn send(&mut self) {
+        if !std::mem::replace(&mut self.sent, true) {
+            self.capture.put(self.id, &self.method, self.status, capture::Side::Response, std::mem::take(&mut self.part));
+        }
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let r = self.inner.read(out);
+        match &r {
+            Ok(0) if !out.is_empty() => {
+                self.part.ended = true;
+                self.send();
+            }
+            Ok(n) => {
+                self.part.total += *n as u64;
+                let room = self.max.saturating_sub(self.part.bytes.len()).min(*n);
+                self.part.bytes.extend_from_slice(&out[..room]);
+            }
+            Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => self.send(),
+            Err(_) => {}
+        }
+        r
+    }
+}
+
+impl Drop for Cap {
+    fn drop(&mut self) {
+        self.send();
     }
 }
 
@@ -2224,6 +2307,7 @@ impl Body {
             Source::Live(live) => &mut live.rec,
             Source::H2(stream) => &mut stream.rec,
             Source::Tap(tap) => return tap.inner.note(e),
+            Source::Capture(cap) => return cap.inner.note(e),
             _ => return,
         };
         if let Some(r) = rec {
@@ -2243,6 +2327,7 @@ impl Body {
             Source::Decoded(decoded) => return decoded.read(out),
             Source::H2(stream) => return stream.read(out),
             Source::Tap(tap) => return tap.read(out),
+            Source::Capture(cap) => return cap.read(out),
             Source::Cut(bytes, kind) => {
                 return match bytes.read(out)? {
                     0 if !out.is_empty() => Err(io::Error::new(
@@ -2328,6 +2413,7 @@ impl Body {
             Source::Live(live) => live.limited = false,
             Source::H2(stream) => stream.unlimited(),
             Source::Tap(tap) => tap.inner.unlimited(),
+            Source::Capture(cap) => cap.inner.unlimited(),
             Source::Memory(..) | Source::Decoded(_) | Source::Cut(..) => {}
         }
     }
@@ -2344,6 +2430,7 @@ impl Body {
             // The length on the wire is not the length of the decoded body.
             Source::Decoded(_) | Source::Cut(..) => 0,
             Source::Tap(tap) => tap.inner.size_hint(),
+            Source::Capture(cap) => cap.inner.size_hint(),
         }
     }
 }

@@ -211,7 +211,7 @@ pub struct NavStop(pub NavigationRequest);
 
 impl std::fmt::Debug for NavStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let to = Url::parse(&self.0.url).map_or_else(|_| "bad url".into(), |u| label(&u));
+        let to = crate::browser_doc_url::label_of(&self.0.url).unwrap_or_else(|| "bad url".into());
         write!(f, "{:?} {to}", self.0.kind)
     }
 }
@@ -758,7 +758,7 @@ impl<E: Eng> Browser<E> {
             setup(&mut res, "run_page was already called".into());
             return res;
         }
-        let page = match Url::parse(&cfg.url) {
+        let page = match crate::browser_doc_url::doc_url(&cfg.url) {
             Ok(u) => u,
             Err(_) => {
                 setup(&mut res, "the page URL is not an http(s) URL".into());
@@ -783,7 +783,7 @@ impl<E: Eng> Browser<E> {
         }
         // The realm knows no URL until now (`Browser::new` has none). A URL that the caller set stays, but it must be
         // the origin of the page: the URL of the page and the origin of `fetch` and storage are one thing.
-        match self.document_url().map(|u| Url::parse(&u)) {
+        match self.document_url().map(|u| crate::browser_doc_url::doc_url(&u)) {
             None => {
                 if self.set_document_url(&cfg.url).is_err() {
                     setup(&mut res, "the document URL could not be configured".into());
@@ -886,7 +886,7 @@ impl<E: Eng> Browser<E> {
             res.stop = Stop::Fatal(f);
             return res;
         }
-        let page = self.document_url().and_then(|u| Url::parse(&u).ok());
+        let page = self.document_url().and_then(|u| crate::browser_doc_url::doc_url(&u).ok());
         let Some(page) = page.filter(|_| dom.scripts.enabled.get()) else {
             res.stop = Stop::Fatal(Fatal::Setup("resume needs a page that ran".into()));
             return res;
