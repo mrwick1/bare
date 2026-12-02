@@ -791,6 +791,39 @@ fn format(p: &mut Page, refs: &mut Refs, items: Vec<Item>, seen: Option<&Seen>) 
     rows
 }
 
+/// The fewest consecutive sibling links that the default outline folds into one line.
+const FOLD: usize = 8;
+
+/// The lines of the full outline, and the rows that each line stands for. With `fold`, a run of `FOLD` or more links that share a
+/// depth and have a row with a ref above them (its `root`) becomes one line: `links x576 (first 3: "A", "B", "C") -> snapshot root=e910`.
+/// The refs of the folded links are minted, so they stay valid. A link that changed since the last snapshot is not in a run: it shows
+/// as its own line, with its `*`.
+fn outline(rows: &[Row], mark: bool, fold: bool) -> (Vec<String>, Vec<std::ops::Range<usize>>) {
+    let link = |r: &Row| r.node.is_some() && !(mark && r.changed) && r.text.split_once("] ").is_some_and(|(_, t)| t.starts_with("link"));
+    let (mut lines, mut spans) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
+    let mut i = 0;
+    while i < rows.len() {
+        let mut end = i + 1;
+        if fold && link(&rows[i]) {
+            while end < rows.len() && rows[end].depth == rows[i].depth && link(&rows[end]) {
+                end += 1;
+            }
+        }
+        let root = rows[..i].iter().rev().find(|r| r.depth < rows[i].depth).and_then(|r| r.text.strip_prefix("[e")).and_then(|t| t.split(']').next());
+        if let (true, Some(root)) = (end - i >= FOLD, root) {
+            let first: Vec<&str> = rows[i..i + 3].iter().map(|r| r.text.split_once(" \"").map_or("\"\"", |(_, n)| n)).collect();
+            lines.push(format!("{}links x{} (first 3: {}) -> snapshot root=e{root}", indent(rows[i].depth), end - i, first.iter().map(|n| format!("\"{n}")).collect::<Vec<_>>().join(", ")));
+        } else {
+            // A run with no row above it that has a ref has no `root` to open it: it stays in the outline.
+            end = i + 1;
+            lines.push(rows[i].render(mark));
+        }
+        spans.push(i..end);
+        i = end;
+    }
+    (lines, spans)
+}
+
 /// Only the changed rows, each after the rows that hold it (the nearest row of each lower depth before it): the index of each row and its line.
 fn diff(rows: &[Row]) -> (Vec<usize>, Vec<String>) {
     let mut keep = vec![false; rows.len()];
@@ -1045,7 +1078,7 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
         }
     } else {
         listed = 0;
-        let lines: Vec<String> = rows.iter().map(|r| r.render(refs_had_prev)).collect();
+        let (lines, spans) = outline(&rows, refs_had_prev, mode == Mode::Interactive && root.is_none());
         let why = if diff_only {
             match reset {
                 Some("document_changed") => format!("reset: new document d{} replaces d{}; this is the full outline\n", refs.doc, refs.replaced.unwrap()),
@@ -1064,7 +1097,11 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
         } else {
             let (body, shown) = budget(lines, max.saturating_sub(head.len()), Some(offset));
             // The rows that `offset` skipped or the cut hid were not delivered. Only a complete outline accounts for removals; a partial one retains them.
-            delivered = shown;
+            // A folded line delivers the rows that it stands for.
+            delivered = vec![false; rows.len()];
+            for (span, _) in spans.into_iter().zip(shown).filter(|(_, ok)| *ok) {
+                delivered[span].fill(true);
+            }
             if frames.any() { open_frames(p, refs, &rows, refs_had_prev, body, mode, max, frames) } else { body }
         };
         if offset == 0 && delivered.iter().all(|shown| *shown) {
