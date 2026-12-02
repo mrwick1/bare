@@ -325,6 +325,7 @@ mod browser_idb_log_rows_tests;
 mod browser_idb_worker_tests;
 pub mod resources;
 mod browser_loader;
+pub mod browser_doc_file;
 pub mod browser_doc_url;
 mod browser_shims;
 mod browser_websocket;
@@ -572,6 +573,8 @@ mod agent_open_tests;
 mod browser_doc_blank_tests;
 #[cfg(test)]
 mod browser_doc_data_tests;
+#[cfg(test)]
+mod browser_doc_file_tests;
 #[cfg(test)]
 mod browser_doc_nav_tests;
 #[cfg(test)]

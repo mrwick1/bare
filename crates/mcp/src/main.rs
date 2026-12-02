@@ -147,8 +147,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--stats") {
         return metrics::stats(std::env::args().nth(2));
     }
-    if std::env::args().len() > 1 {
-        return eprintln!("usage: bare-mcp [--stats [FILE]]");
+    // `--file-root DIR` turns on `file:` pages for the files under DIR. Only the user sets it, in the configuration of the server: no tool argument does.
+    let mut args = std::env::args().skip(1);
+    match (args.next().as_deref(), args.next(), args.next()) {
+        (None, ..) => {}
+        (Some("--file-root"), Some(dir), None) => bare_drive::set_file_root(dir),
+        _ => return eprintln!("usage: bare-mcp [--stats [FILE]] [--file-root DIR]"),
     }
     bare_net::parallel::limit_malloc_arenas(false);
     // This thread only reads requests and routes them (`Shared::handle_line`), so `ping`, `tools/list` and `notifications/cancelled` are
