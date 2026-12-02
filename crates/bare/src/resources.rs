@@ -484,7 +484,7 @@ pub(crate) fn potentially_trustworthy(u: &Url) -> bool {
 /// fragment and no user info. The policy of the page (`Referrer-Policy`, `<meta name=referrer>`) is not read.
 pub(crate) fn referrer(doc: &Url, target: &Url) -> Option<String> {
     // A document with no http(s) URL (`about:blank`) sends no `Referer`: its base is not a real URL.
-    if doc.host == bare_url::OPAQUE_HOST || potentially_trustworthy(doc) && !potentially_trustworthy(target) {
+    if bare_url::is_synthetic_host(&doc.host) || potentially_trustworthy(doc) && !potentially_trustworthy(target) {
         return None;
     }
     let full = doc.to_string();
@@ -495,7 +495,7 @@ pub(crate) fn referrer(doc: &Url, target: &Url) -> Option<String> {
 }
 
 pub(crate) fn metadata_site(doc: &Url, target: &Url, previous: &'static str) -> &'static str {
-    if previous == "cross-site" || doc.host == bare_url::OPAQUE_HOST {
+    if previous == "cross-site" || bare_url::is_synthetic_host(&doc.host) {
         return "cross-site";
     }
     if doc.same_origin(target) {

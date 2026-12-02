@@ -598,6 +598,14 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
     if crate::browser_doc_url::is_data(url) {
         return crate::browser_doc_url::data_document(url);
     }
+    // A `file:` document is read from the file root, never by the client. Only the address bar and a `file:` page start one: a frame or a page of
+    // another scheme never does (the table of section 7 also refuses them before this call).
+    if crate::browser_doc_file::is_file(url) {
+        if frame || from.is_some_and(|f| !crate::browser_doc_file::is_file(f)) {
+            return Err("a file: page can be opened only from the address bar or from another file: page".into());
+        }
+        return crate::browser_doc_file::document(url, lim.max_document_bytes);
+    }
     let (bare, fragment) = match url.split_once('#') {
         Some((b, f)) => (b, Some(f.to_string())),
         None => (url, None),

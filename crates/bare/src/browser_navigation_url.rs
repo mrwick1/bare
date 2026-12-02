@@ -187,7 +187,37 @@ fn norm(p: &str) -> Result<String, UErr> {
 /// `parse` for the target of a navigation that a page starts (`location`, a link, a form): an http(s) URL, joined to `base`, or `about:blank`. A
 /// `data:` or `file:` target is the `Scheme` error: a page may not start a navigation to them (design of opaque documents, section 7).
 pub(crate) fn parse_target(text: &str, base: &Rec) -> Result<Rec, UErr> {
-    if crate::browser_doc_url::is_blank(text.trim_matches(|c: char| c <= ' ')) { parse_any(text, None) } else { parse(text, Some(base)) }
+    let t = text.trim_matches(|c: char| c <= ' ');
+    if crate::browser_doc_url::is_blank(t) {
+        return parse_any(text, None);
+    }
+    // A `file:` page may go to a file (`file:` URL, or a reference that joins to the path of its own file) and to http(s). The file root decides at load.
+    if base.is_alt() && crate::browser_doc_file::is_file(&base.u.path) && scheme_of(t).is_none_or(|_| crate::browser_doc_file::is_file(t)) {
+        return if crate::browser_doc_file::is_file(t) { parse_any(t, None) } else { file_relative(t, base) };
+    }
+    parse(text, Some(base))
+}
+
+/// The record of the reference `t` (no scheme) against the `file:` document `base`: the path joins as in a URL, so `..` stops at the root. A reference
+/// that names another host (`//host/x`) is invalid.
+fn file_relative(t: &str, base: &Rec) -> Result<Rec, UErr> {
+    let t = clean(t);
+    let (rel, frag) = t.split_once('#').map_or((t.as_str(), None), |(r, f)| (r, Some(f)));
+    if rel.starts_with("//") || rel.contains('\\') {
+        return Err(UErr::Invalid);
+    }
+    // The path of `Alt` is the whole URL, without the fragment.
+    let mut href = if rel.is_empty() {
+        base.u.path.clone()
+    } else {
+        let joined = crate::browser_doc_url::doc_url(&base.u.path).map_err(|_| UErr::Invalid)?.join(rel).map_err(|_| UErr::Invalid)?;
+        format!("file://{}", joined.path)
+    };
+    if let Some(f) = frag {
+        href.push('#');
+        href.push_str(f);
+    }
+    parse_any(&href, None)
 }
 
 /// `parse` for the `URL` class: a URL of any scheme. `http` and `https` go to `parse`. Another scheme gives an `Alt` record, and so does a relative

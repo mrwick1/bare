@@ -1079,7 +1079,8 @@ fn open_shows_the_redirect_and_full_urls_with_secret_values_hidden() {
 fn open_of_a_file_url_fails_at_once_with_the_reason() {
     let mut s = Server::start();
     let (rep, error) = s.tool("open", json!({"url": "file:///etc/hostname", "snapshot": true}));
-    assert!(error && rep.as_str().unwrap().contains("not an http(s) URL"), "{rep}");
+    // The setting that turns `file:` pages on is named, with its two spellings.
+    assert!(error && rep.as_str().unwrap().contains("--file-root") && rep.as_str().unwrap().contains("BARE_FILE_ROOT"), "{rep}");
 }
 
 /// A server of fixed pages: `(path, html)`. Gives its origin.
