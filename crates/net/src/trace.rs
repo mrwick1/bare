@@ -41,6 +41,8 @@ fn epoch() -> Instant {
 pub struct Rec {
     /// The number of the request in this process (from 1; 0 when tracing was off). `capture` keys the bodies by it.
     pub id: u64,
+    /// The route that answered or failed this request (`routes.rs`), or 0.
+    pub mock: u64,
     pub url: String,
     pub at: u64,
     pub wait: u64,

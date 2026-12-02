@@ -1,6 +1,6 @@
 # Network control for agents: response bodies and mocked requests
 
-Status: owner approved 2026-12-02, recommendations taken (glob only first; capture off by default; ring 8 MiB and body 1 MiB; MCP tool and step lines in the first build). Build: PR 1 (bodies) in progress, PR 2 (routes) next.
+Status: owner approved 2026-12-02, recommendations taken (glob only first; capture off by default; ring 8 MiB and body 1 MiB; MCP tool and step lines in the first build). Build: PR 1 (bodies, #1220) merged; PR 2 (routes and mocks) built.
 
 ## Problem
 
@@ -126,7 +126,7 @@ route URL_GLOB delay ms=2000 [method=GET]
 unroute [ID | all]
 ```
 
-The value of `body=` follows the quoting that the step parser already has for `type`. To check at build time: `steps.rs` quoting of `=` pairs.
+The value of `body=` follows the quoting that the step parser has for `key="value"` pairs (`words` in `steps.rs`). Verified at build: the URL is the first word or a quoted text (like `open`), because a URL can hold `=`; the other words are `key=value` pairs. The action word is needed (`route URL fulfill`).
 
 Rules live per session (the live session of the MCP server, or one `bare-drive` run). A session that closes drops its rules. A `browser_open` in the same session keeps them, so one `route` covers a journey with many navigations.
 
@@ -142,7 +142,7 @@ Rules live per session (the live session of the MCP server, or one `bare-drive` 
 
 Every request that reaches `Client::start` for a client that has the session routes: `fetch`, XHR, document and redirect hops, script, style sheet, image, preflight, iframes (the client of an iframe is a fork), workers and shared workers, service worker scripts and the `fetch` calls that service worker code makes. A redirect hop is a new request and matches again. A mocked 302 with `Location` therefore works.
 
-Not covered, with the reason: WebSocket (`Client::upgrade` does not call `start`; the reply is a socket, not a body), downloads started by a click (`downloads/run.rs:163` uses `fork_alone`, which is `fork` with new connections, so it keeps the routes (`http.rs:548`); a test must check it), DNS prefetch and preconnect (there are none in the browser).
+Not covered, with the reason: WebSocket (`Client::upgrade` does not call `start`; the reply is a socket, not a body), downloads started by a click (`downloads/run.rs:163` uses `fork_alone`, which is `fork` with new connections, so it keeps the routes (`http.rs:548`); verified by a test in `routes_tests.rs`), DNS prefetch and preconnect (there are none in the browser).
 
 A request that a service worker answers from its own `Response` never reaches the client, as in a real browser. A page that runs through a service worker sees the worker's answer. The route sees the request only when the worker calls `fetch`.
 
@@ -154,11 +154,11 @@ A request that a service worker answers from its own `Response` never reaches th
 - CORS. A mocked answer is checked like a real one. For a cross-origin request the page needs `Access-Control-Allow-Origin` in the answer, and the preflight (an `OPTIONS` request made by `preflight`, `browser_fetch.rs:2672`) also goes through the rules. Two rules make this easy:
   - A `fulfill` answer to a cross-origin request with no `access-control-allow-origin` in its headers gets `access-control-allow-origin: <request Origin>` and `vary: Origin`, with `access-control-allow-credentials: true` when the request sent credentials. Reason: the agent mocks the API, not the server's CORS setup. Playwright does the same for a fulfilled request.
   - A preflight that matches a `fulfill` rule (by URL, any method) gets a 204 with `access-control-allow-origin`, `access-control-allow-methods` and `access-control-allow-headers` that echo the request, and `access-control-max-age: 0`. A rule for `OPTIONS` that the agent adds wins over this.
-  - To verify at build time: where the CORS check reads the `Origin` header and the credentials mode (`Cors` in `browser_fetch.rs`).
+  - Verified at build: the check in `Client::check_embedder_response` and the page read the `Origin` header of the request and `plan.cookies.on` (the credentials mode). `Client::start` reads the same two. A preflight is not a hit and does not use up `times`.
 - `abort` makes `start` return an error with the kind that `cause::kind` names (`connect refused`, `connect timeout`, `reset`, `dns`, or a plain `connect failed` for `failed`). The page sees what a real failure gives: `fetch` rejects with `TypeError: Failed to fetch`, XHR fires `error`, a script or image fires `error`. The `network` tool shows the failure line with the kind. A route abort writes a timing record (so `network` lists it).
-- `delay` sleeps the worker thread, then runs the normal path (cache, network). At most 2 delayed requests sleep at once per session. A third request waits for a free slot. Reason: the workers are few (`parallel::MAX_WORKERS`), and one that sleeps for 30 s blocks all other loads. With the virtual clock on, the sleep uses the virtual clock (to verify: the call in `vclock.rs`).
+- `delay` sleeps the worker thread, then runs the normal path (cache, network). At most 2 delayed requests sleep at once per session. A third request waits for a free slot. Reason: the workers are few (`parallel::MAX_WORKERS`), and one that sleeps for 30 s blocks all other loads. Verified: the virtual clock (`vclock.rs`) is a benchmark mode that needs a replay tape, and it has no per-request delay (a task is due at now + `REPLY_MS`). So `delay` sleeps real time in every mode, and the clock waits for the task as for any slow worker.
 - A mocked request shows in `network` with its status and the size of the body, with the text ` mock #3` after the size (the route id). Reason: an agent must see that an answer was not real.
-- `body_file` is read when the route answers. The path follows the rule of the `upload` verb (to verify: `Page::upload`, `drive/src/run.rs:1532`). Reason: a page script can read a mocked body, so a route must not serve a file that the agent could not give to the page by an upload.
+- `body_file` is read when the route answers. The path follows the rule of the `upload` verb (verified: `Page::upload` in `control.rs` takes a regular file, and `body_file` takes the same, with a limit of 16 MiB because the page reads at most 16 MiB of a reply; the check runs when the route is added and again when it answers). Reason: a page script can read a mocked body, so a route must not serve a file that the agent could not give to the page by an upload.
 
 ### Option 1: rules in the net client, checked in `start` (recommended)
 

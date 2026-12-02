@@ -101,7 +101,8 @@ fn line(r: &Rec) -> String {
         (Some(e), _) => short(e, 120),
         (None, s) => s.to_string(),
     };
-    format!("{what} {} {} {}B {:.0}ms #{}", kind(&r.url), crate::run::safe_url(&r.url), r.bytes, (r.ttfb + r.body) as f64 / 1000.0, r.id)
+    let mock = if r.mock == 0 { String::new() } else { format!(" mock #{}", r.mock) };
+    format!("{what} {} {} {}B{mock} {:.0}ms #{}", kind(&r.url), crate::run::safe_url(&r.url), r.bytes, (r.ttfb + r.body) as f64 / 1000.0, r.id)
 }
 
 /// The URL of request `id`, while the history still holds its record.
