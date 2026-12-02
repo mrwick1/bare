@@ -53,6 +53,8 @@ mod images;
 pub mod control;
 pub mod force;
 #[cfg(test)]
+mod control_drag_tests;
+#[cfg(test)]
 mod control_tests;
 #[cfg(test)]
 mod page_tests;

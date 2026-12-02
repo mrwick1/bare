@@ -1163,6 +1163,39 @@ impl Page {
         out.changed
     }
 
+    /// Driver: the pointer, with the left button as `buttons` says, is at (`x`, `y`) while an HTML drag runs or starts.
+    fn drag_pointer(&mut self, x: f64, y: f64, buttons: u16) -> Pointer {
+        self.pointer = Pointer { x, y, buttons, ..self.pointer };
+        self.pointer
+    }
+
+    /// Driver: the press on `src` became an HTML drag at (`x`, `y`) (`Browser::ui_drag_start`). Gives whether it runs.
+    pub(crate) fn drag_start(&mut self, src: NodeId, x: f64, y: f64) -> bool {
+        let p = self.drag_pointer(x, y, 1);
+        if let Some(r) = self.browser().map(|b| b.ui_drag_start(src, p)) {
+            self.after(r);
+        }
+        self.browser().is_some_and(|b| b.dragging())
+    }
+
+    /// Driver: the pointer of an HTML drag is at (`x`, `y`): the events of the drag go to the element there.
+    pub(crate) fn drag_over(&mut self, x: f64, y: f64) {
+        self.frame_now();
+        let target = self.hit(x, y);
+        let p = self.drag_pointer(x, y, 1);
+        if let Some(r) = self.browser().map(|b| b.ui_drag_over(target, p)) {
+            self.after(r);
+        }
+    }
+
+    /// Driver: the button of an HTML drag went up at (`x`, `y`).
+    pub(crate) fn drag_end(&mut self, x: f64, y: f64) {
+        let p = self.drag_pointer(x, y, 0);
+        if let Some(r) = self.browser().map(|b| b.ui_drag_end(p)) {
+            self.after(r);
+        }
+    }
+
     /// One window event. Gives whether to draw a frame and the cursor shape.
     pub fn handle(&mut self, event: Event) -> Handled {
         let mut h = Handled::default();

@@ -1527,6 +1527,10 @@ fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &
                 let h = one(p, m, loc)?;
                 p.dblclick(h).map_err(|r| refused(p, h, r))?;
             }
+            Action::Drag(from, to) => {
+                let (a, b) = (one(p, m, from)?, one(p, m, to)?);
+                p.drag(a, b).map_err(|r| refused(p, b, r))?;
+            }
             Action::Upload(loc, paths) => {
                 let h = one(p, m, loc)?;
                 p.upload(h, paths).map_err(|r| refused(p, h, r))?;

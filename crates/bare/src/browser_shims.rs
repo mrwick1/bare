@@ -33,7 +33,7 @@ const SHIMS: [(&[&str], &str, &str); 12] = [
     (&STREAM_NAMES, "WritableStream", include_str!("shims/streams.js")),
     (&["CompressionStream", "DecompressionStream"], "CompressionStream", include_str!("shims/compression.js")),
     (&["caches", "CacheStorage", "Cache"], "caches", include_str!("shims/caches.js")),
-    (&["DataTransfer", "DataTransferItem", "DataTransferItemList", "ClipboardEvent"], "DataTransfer", include_str!("shims/clipboard.js")),
+    (&["DataTransfer", "DataTransferItem", "DataTransferItemList", "ClipboardEvent", "DragEvent"], "DataTransfer", include_str!("shims/clipboard.js")),
 ];
 
 /// The globals of `shims/streams.js`. `crates/js/src/heap.rs` (`browser_name`) lists the same names.
