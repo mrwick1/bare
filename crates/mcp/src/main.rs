@@ -53,6 +53,10 @@ struct Live {
     told: std::collections::HashSet<usize>,
     /// The highest notification id that an `act` receipt already named.
     told_note: u64,
+    /// The cookies (name, domain, path) that the session started with: those of the profile and of the saved state.
+    base: std::collections::HashSet<(String, String, String)>,
+    /// What the receipt of `close` says about the profile: its name, or that the session is in memory.
+    profile: String,
 }
 
 /// What is known independently of the text receipt, including errors after dispatch.
@@ -727,13 +731,18 @@ impl Server {
         let dir = args.get("downloads_dir").and_then(Value::as_str).map_or_else(|| std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())), std::path::PathBuf::from);
         let dl = Downloads::new(dir);
         session.set_downloads(dl.clone());
+        let mut base = std::collections::HashSet::new();
+        let mut keep = |c: &bare_net::cookie::Cookie| base.insert((c.name.clone(), c.domain.clone(), c.path.clone()));
         if let Some(st) = state {
+            st.cookies.iter().for_each(|c| _ = keep(c));
             session.preload(st);
         }
         if let Some(p) = profile {
+            p.load().iter().flat_map(|st| &st.cookies).for_each(|c| _ = keep(c));
             session.use_profile(p);
         }
-        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
+        let profile = if note.starts_with("profile ") && !note.contains(" not used") { note.clone() } else { "in memory".into() };
+        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base, profile });
         let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {}", step_url(url)))?;
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
@@ -837,14 +846,26 @@ impl Server {
 
     fn step(&mut self, args: &Value) -> Result<(String, Option<Failure>), Failure> {
         let src = args.get("steps").and_then(Value::as_str).ok_or_else(|| Failure::args("steps (one or more step lines) is required"))?;
-        let (text, _, failure) = self.run_live_typed(args, src)?;
+        // Compact by default: `report: true` gives the JSON report with the tick telemetry, and `compact: false` too.
+        let mut args = args.clone();
+        let full = args.get("report").and_then(Value::as_bool) == Some(true) || args.get("compact").and_then(Value::as_bool) == Some(false);
+        args["compact"] = json!(!full);
+        let (text, _, failure) = self.run_live_typed(&args, src)?;
         Ok((text, failure))
     }
 
     fn close(&mut self, args: &Value) -> Result<String, String> {
         let name = session_name(args);
         let live = self.live.remove(&name).ok_or(format!("no live session {name}: call open first"))?;
-        Ok(with_out(live.session.finish().json(&live.red), &live.opt, true))
+        let rep = live.session.finish();
+        if args.get("report").and_then(Value::as_bool) == Some(true) {
+            return Ok(with_out(rep.json(&live.red), &live.opt, true));
+        }
+        // The folder of the captures goes away when it is empty, as in the full report.
+        with_out(String::from("{}"), &live.opt, true);
+        let new = rep.cookies.iter().filter(|c| !live.base.contains(&(c.name.clone(), c.domain.clone(), c.path.clone()))).count();
+        let failed = rep.failure.as_ref().map_or(String::new(), |(_, f, _)| format!("; FAILED {}", f.kind));
+        Ok(format!("closed {name} ({new} cookies set this session, {}{failed})", live.profile.chars().take(60).collect::<String>()))
     }
 
     /// Run step lines on the live session until one fails, and give the report of these lines.
@@ -1621,7 +1642,7 @@ impl Server {
         self.wake_on_done(&mut session);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())));
         session.set_downloads(dl.clone());
-        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0 });
+        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() });
         let args = json!({"session": name, "compact": true});
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
@@ -2022,7 +2043,7 @@ fn tools() -> Value {
         {
             "name": "step",
             "description": format!("Run one or more step lines on the live session page, until one fails. Returns the report of these steps only. The session stays open after a failure. {syntax}"),
-            "inputSchema": {"type": "object", "properties": {"steps": {"type": "string"}, "session": S, "compact": {"type": "boolean", "description": "A short receipt instead of the JSON report."}, "timeout_ms": {"type": "integer", "description": "Time limit of each step of this call. Default: the timeout_ms of open. A `timeout` line in the steps changes it only until the end of this call."}}, "required": ["steps"]},
+            "inputSchema": {"type": "object", "properties": {"steps": {"type": "string"}, "session": S, "compact": {"type": "boolean", "description": "Default true: a short receipt. false: the JSON report."}, "report": {"type": "boolean", "description": "The JSON report (steps, console, network, tick telemetry) instead of the short receipt."}, "timeout_ms": {"type": "integer", "description": "Time limit of each step of this call. Default: the timeout_ms of open. A `timeout` line in the steps changes it only until the end of this call."}}, "required": ["steps"]},
         },
         {
             "name": "save_state",
@@ -2043,8 +2064,8 @@ fn tools() -> Value {
         },
         {
             "name": "close",
-            "description": "End the live session, close its window, and return the cookie names and flags (never values).",
-            "inputSchema": {"type": "object", "properties": {"session": S}},
+            "description": "End the live session, close its window, and return a short receipt: closed NAME (N cookies set this session, profile NAME or in memory). report=true returns the full JSON report instead: the steps, console, network and all the cookies of the jar (names and flags, never values), also those of the profile.",
+            "inputSchema": {"type": "object", "properties": {"session": S, "report": {"type": "boolean", "description": "The full JSON report, with the cookie list of the whole jar. It can be large."}}},
         },
         {
             "name": "snapshot",
@@ -2214,7 +2235,7 @@ mod dispatch_tests {
         let opt = Options { size: (1280, 800), timeout: Duration::from_secs(1), out: None, window: false, progress: false };
         let session = Session::new(&opt);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-cancel-unit-{}", std::process::id())));
-        let live = Live { ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0 };
+        let live = Live { ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() };
         let mut server = Server { shared: test_shared(), live: HashMap::from([("main".into(), live)]), queue: Weak::new() };
         set_cancel(Some(Arc::new(AtomicBool::new(true))));
         let result = server.run_live_typed(&json!({}), "cookie set should_not_run yes");
