@@ -665,7 +665,7 @@ impl Session {
             crate::snap::settle(p);
             let cpu = thread_cpu_ns();
             let (nodes, shown) = crate::snap::size(p).unwrap_or((0, 0));
-            crate::diag::Facts { url: p.url().unwrap_or_default(), load_error: p.load_error().map(str::to_string), stopped: p.stopped(), nodes, shown, cpu_ms: cpu as f64 / 1e6, pending: p.pending() }
+            crate::diag::Facts { url: p.url().unwrap_or_default(), load_error: p.load_error().map(str::to_string), stopped: p.stopped(), nodes, shown, cpu_ms: cpu as f64 / 1e6, pending: p.pending(), facts: crate::diag::facts(p) }
         })?;
         // The logs that the tick made are in the history after `with_refs`: read the report from it now.
         Ok(crate::diag::report(&self.hist, &f, &|s| red.clean(s)))
