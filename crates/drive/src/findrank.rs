@@ -1,5 +1,5 @@
-//! The learned ranker of find: a static word-vector table (model2vec `potion-base-8M`, MIT), a learned 256×256 projection and a logistic
-//! regression over about 65 features per candidate. It runs only when `BARE_FIND_RANKER=model`. The data files come from
+//! The learned ranker of find: a static word-vector table (model2vec `potion-base-8M`, MIT, with a learned 256×256 projection already
+//! applied to each row) and a logistic regression over about 65 features per candidate. It runs only when `BARE_FIND_RANKER=model`. The data files come from
 //! `tools/bench/ranking/export_ranker.py`; the features come from `tools/bench/ranking/ranker_lab.py`.
 use bare_unicode::{find, nfd, props};
 use std::collections::HashMap;
@@ -15,13 +15,10 @@ const MAX_WORD: usize = 100;
 
 static TABLE: &[u8] = include_bytes!("../data/findrank/table.f16");
 static VOCAB: &str = include_str!("../data/findrank/vocab.txt");
-static PROJECTION: &[u8] = include_bytes!("../data/findrank/projection.f32");
 static LINEAR: &str = include_str!("../data/findrank/linear.json");
 
 pub struct Model {
     vocab: HashMap<&'static str, u32>,
-    /// Row-major: a projected vector is `projection @ v`.
-    projection: Vec<f32>,
     pub mean: Vec<f32>,
     pub scale: Vec<f32>,
     pub coef: Vec<f32>,
@@ -33,10 +30,9 @@ pub fn model() -> &'static Model {
     static MODEL: OnceLock<Model> = OnceLock::new();
     MODEL.get_or_init(|| {
         let vocab = VOCAB.lines().enumerate().map(|(i, t)| (t, i as u32)).collect();
-        let projection = PROJECTION.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         let json: serde_json::Value = serde_json::from_str(LINEAR).expect("linear.json");
         let list = |k: &str| json[k].as_array().expect("array").iter().map(|v| v.as_f64().expect("number") as f32).collect::<Vec<_>>();
-        Model { vocab, projection, mean: list("mean"), scale: list("scale"), coef: list("coef"), intercept: json["intercept"].as_f64().expect("number") as f32 }
+        Model { vocab, mean: list("mean"), scale: list("scale"), coef: list("coef"), intercept: json["intercept"].as_f64().expect("number") as f32 }
     })
 }
 
@@ -132,7 +128,7 @@ pub fn token_ids(text: &str) -> Vec<u32> {
     ids
 }
 
-/// The vector of a text: the mean of the rows of its tokens, then length 1, then the projection. A text without tokens is the zero vector.
+/// The projected vector of a text, with length 1: the mean of the projected rows of its tokens. A text without tokens is the zero vector.
 pub fn embed(text: &str) -> [f32; DIM] {
     let mut ids = token_ids(text);
     ids.truncate(MAX_TOKENS);
@@ -145,8 +141,7 @@ pub fn embed(text: &str) -> [f32; DIM] {
         }
     }
     unit(&mut mean);
-    let w = &model().projection;
-    std::array::from_fn(|i| w[i * DIM..][..DIM].iter().zip(&mean).map(|(a, b)| a * b).sum())
+    mean
 }
 
 /// Scale a vector to length 1. The zero vector stays zero.
@@ -233,14 +228,6 @@ fn head(text: &str, n: usize) -> &str {
     text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
 }
 
-/// A projected vector with length 1 again.
-fn embedded(text: &str) -> [f32; DIM] {
-    let mut v = embed(text);
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
-    v.iter_mut().for_each(|x| *x /= norm);
-    v
-}
-
 fn dot(a: &[f32; DIM], b: &[f32; DIM]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() as f64
 }
@@ -248,7 +235,7 @@ fn dot(a: &[f32; DIM], b: &[f32; DIM]) -> f64 {
 /// The feature rows of the candidates of one find, in order.
 pub fn features(query: &str, cands: &[Input]) -> Vec<[f64; FEATURES]> {
     let qc: std::collections::HashSet<String> = content(words(query)).into_iter().collect();
-    let qv = embedded(&content(toks(query)).join(" "));
+    let qv = embed(&content(toks(query)).join(" "));
     let qroles: Vec<&str> = toks(query).iter().flat_map(|w| role_words(w)).copied().collect();
     let share = |set: &std::collections::HashSet<String>| qc.intersection(set).count() as f64 / qc.len().max(1) as f64;
     let mut rows: Vec<[f64; FEATURES]> = Vec::with_capacity(cands.len());
@@ -260,9 +247,9 @@ pub fn features(query: &str, cands: &[Input]) -> Vec<[f64; FEATURES]> {
         let hs: std::collections::HashSet<String> = words(&link).into_iter().collect();
         let (cov, prec) = (share(&ns), if ns.is_empty() { 0.0 } else { qc.intersection(&ns).count() as f64 / ns.len() as f64 });
         let name = head(c.name, 200);
-        let s1 = dot(&embedded(name), &qv);
-        let s2 = dot(&embedded(head(&format!("{name} {}", c.context), 300)), &qv);
-        let s3 = if link.is_empty() { 0.0 } else { dot(&embedded(&link), &qv) };
+        let s1 = dot(&embed(name), &qv);
+        let s2 = dot(&embed(head(&format!("{name} {}", c.context), 300)), &qv);
+        let s3 = if link.is_empty() { 0.0 } else { dot(&embed(&link), &qv) };
         let [_, y, w, h] = c.rect.map(f64::from);
         let place = c.place.split(' ').next().unwrap_or_default();
         let mut f = [0.0; FEATURES];
