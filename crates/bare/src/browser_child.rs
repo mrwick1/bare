@@ -223,6 +223,8 @@ pub(crate) struct Out {
     /// The origin of this page, for the `origin` of the event.
     pub origin: String,
     pub cloned: bare_js_api::Cloned,
+    /// A message from a sibling frame, on its way through the parent: the child page of the parent that sent it.
+    pub via: Option<FrameId>,
 }
 
 /// The children of one page: the slots (what a script sees), the states (what the driver runs), and the windows.
@@ -234,6 +236,8 @@ pub(crate) struct Kids<E: Eng> {
     kids: RefCell<Vec<Option<Child<E>>>>,
     /// The remote windows by target. Each entry holds the handles of its objects: they are roots exactly while the entry lives.
     wins: RefCell<HashMap<<E as Eng>::Obj, (Win<E>, Vec<bare_js_api::Persistent>)>>,
+    /// In a child page: the other frames of the parent, with the `name` of their iframe (`Kids::set_siblings`).
+    siblings: RefCell<Vec<(String, FrameId)>>,
     /// The handles of the shared host functions of `Common`. They live as long as the page.
     common_held: RefCell<Vec<bare_js_api::Persistent>>,
     /// Messages to other pages, in post order.
@@ -396,8 +400,26 @@ impl<E: Eng> Kids<E> {
         take
     }
 
+    /// The parent gives this child page its other frames before each turn. The windows of frames that left are dropped.
+    fn set_siblings(&self, list: Vec<(String, FrameId)>) {
+        self.wins.borrow_mut().retain(|_, e| !matches!(e.0.side, Side::Sibling(k) if !list.iter().any(|s| s.1 == k)));
+        *self.siblings.borrow_mut() = list;
+    }
+
+    /// The sibling frame whose iframe has the name `name` (the first in slot order).
+    pub(crate) fn sibling_named(&self, name: &str) -> Option<FrameId> {
+        if name.is_empty() {
+            return None;
+        }
+        self.siblings.borrow().iter().find(|s| s.0 == name).map(|s| s.1)
+    }
+
+    pub(crate) fn has_sibling(&self, id: FrameId) -> bool {
+        self.siblings.borrow().iter().any(|s| s.1 == id)
+    }
+
     /// The window of `side` in this heap, if a script or the setup made it.
-    fn proxy_of(&self, side: Side) -> Option<E::Obj> {
+    pub(crate) fn proxy_of(&self, side: Side) -> Option<E::Obj> {
         self.wins.borrow().values().find(|e| e.0.side == side && !e.0.location).map(|e| e.0.proxy)
     }
 
@@ -771,6 +793,11 @@ impl<E: Eng> Browser<E> {
         b.dom.kids.page.set(cfg.hub.new_page());
         b.dom.kids.poll.set(true);
         let dom = b.dom.clone();
+        // The name of the iframe is the name of the window of its child page.
+        let name = match of {
+            Of::Frame(n) => self.dom.doc.borrow().find_atom("name").and_then(|a| self.dom.doc.borrow().attr(n, a).map(str::to_string)),
+            _ => None,
+        };
         let up = match of {
             Of::Frame(_) => b.it.host_scope_o(|it| crate::browser_remote_window::install_up(&dom, it, depth)),
             // A worker has no parent window: it talks to its `Worker` object through its own global.
@@ -778,6 +805,12 @@ impl<E: Eng> Browser<E> {
             Of::Service(ver) => b.it.host_scope_o(|it| crate::browser_sw::install_worker(&dom, it, ver)),
         };
         up.map_err(|_| "the window could not be set up".to_string())?;
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            b.it.host_scope_o(|it| {
+                let (k, v) = (dom.key(it, "name")?, dom.js_str(it, &name)?);
+                it.define_data(it.global_object(), k, v, true, true, true)
+            }).map_err(|_| "the window name could not be set".to_string())?;
+        }
         if matches!(of, Of::Frame(_)) {
             crate::browser_sw::navigated(&b.dom);
         }
@@ -823,6 +856,17 @@ impl<E: Eng> Browser<E> {
         // Workers whose script did not load (their object gets `error`), and workers that called `close()`.
         let (mut failed, mut ended, mut sw_stop) = (Vec::new(), Vec::new(), Vec::new());
         let n = self.dom.kids.kids.borrow().len();
+        // The frames of this page with the names of their iframes, for the sibling lookup of each child (`Kids::set_siblings`).
+        let frames: Vec<(String, FrameId)> = if n > 1 {
+            let (doc, slots) = (self.dom.doc.borrow(), self.dom.kids.slots.borrow());
+            let atom = doc.find_atom("name");
+            slots.iter().enumerate().filter_map(|(i, s)| match s.as_ref()?.of {
+                Of::Frame(node) => Some((atom.and_then(|a| doc.attr(node, a)).unwrap_or("").to_string(), i as FrameId)),
+                _ => None,
+            }).collect()
+        } else {
+            Vec::new()
+        };
         // The wires for the ports of this page (a page that has no split port has no end: the call does nothing).
         if cfg.hub.busy() {
             match self.it.host_scope_o(|it| run::<E, _>(it, |s| self.dom.take_wires(s))) {
@@ -913,6 +957,9 @@ impl<E: Eng> Browser<E> {
                 }
                 State::Run(mut b) => {
                     let parent = b.dom.kids.proxy_of(Side::Parent);
+                    if matches!(of, Of::Frame(_)) && (n > 1 || !b.dom.kids.siblings.borrow().is_empty()) {
+                        b.dom.kids.set_siblings(frames.iter().filter(|s| s.1 != i as FrameId).cloned().collect());
+                    }
                     if cfg.hub.busy() {
                         match b.it.host_scope_o(|it| run::<E, _>(it, |s| b.dom.take_wires(s))) {
                             Ok(k) => t.work += k,
@@ -921,7 +968,17 @@ impl<E: Eng> Browser<E> {
                     }
                     for m in std::mem::take(&mut down) {
                         t.work += 1;
-                        if let Err(e) = b.it.host_scope_o(|it| b.dom.deliver(it, m, parent)) {
+                        let r = b.it.host_scope_o(|it| {
+                            let source = match m.via {
+                                Some(k) => match E::kind(b.dom.sibling_window(it, k)?) {
+                                    Val::Object(o) => Some(o),
+                                    _ => None,
+                                },
+                                None => parent,
+                            };
+                            b.dom.deliver(it, m, source)
+                        });
+                        if let Err(e) = r {
                             t.diags.push(format!("frame {}: a message was dropped: {e:?}", ch.label));
                         }
                     }
@@ -1038,6 +1095,10 @@ impl<E: Eng> Browser<E> {
 
     /// A message that the child `i` posted to its parent or to the top page. A message for the top page goes up one level in each turn.
     fn route_up(&mut self, cfg: &Cfg, i: FrameId, m: Out, t: &mut Turn) {
+        // A message to a sibling waits in the outbox of this page for the turn of that child.
+        if let Side::Sibling(k) = m.to {
+            return self.dom.kids.send(Out { to: Side::Child(k), via: Some(i), ..m });
+        }
         if m.to == Side::Top && cfg.depth > 0 {
             return self.dom.kids.send(m);
         }

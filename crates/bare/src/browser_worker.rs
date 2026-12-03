@@ -143,7 +143,7 @@ fn send<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, to: Side, who: &
     }
     let mut cloned = crate::browser_navigation_state::clone_state_with(d, s, msg, &list)?;
     d.export_ports(s, &mut cloned)?;
-    d.kids.send(Out { to, target_origin: "*".into(), origin: String::new(), cloned });
+    d.kids.send(Out { to, target_origin: "*".into(), origin: String::new(), cloned, via: None });
     Ok(())
 }
 
