@@ -102,6 +102,7 @@ dependencies = [
  "bare-observe",
  "bare-paint",
  "bare-tls",
+ "bare-unicode",
  "bare-url",
  "bare-vex",
  "bare-window",

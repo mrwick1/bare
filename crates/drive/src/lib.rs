@@ -7,6 +7,7 @@ mod bundle;
 pub mod diag;
 pub mod findmodel;
 pub mod locate;
+mod findrank;
 mod ranktext;
 pub mod run;
 pub mod snap;
@@ -29,3 +30,5 @@ mod steps_route_tests;
 mod diag_facts_tests;
 #[cfg(test)]
 mod diag_peek_tests;
+#[cfg(test)]
+mod findrank_tokenizer_tests;
