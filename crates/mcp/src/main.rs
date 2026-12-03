@@ -2456,7 +2456,7 @@ mod dispatch_tests {
         Arc::new(Shared {
             saved: Mutex::new(HashMap::new()), runs: AtomicU32::new(0),
             net: Mutex::new(bare_net::http::Client::new()), out,
-            sessions: Mutex::new(HashMap::new()), inflight: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()), inflight: Mutex::new(HashMap::new()), all_tools: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()), closing: AtomicBool::new(false),
         })
     }
