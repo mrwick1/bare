@@ -31,4 +31,6 @@ mod diag_facts_tests;
 #[cfg(test)]
 mod diag_peek_tests;
 #[cfg(test)]
+mod findrank_parity_tests;
+#[cfg(test)]
 mod findrank_tokenizer_tests;

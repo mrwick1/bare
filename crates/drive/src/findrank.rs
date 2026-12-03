@@ -156,3 +156,151 @@ fn unit(v: &mut [f32]) {
         v.iter_mut().for_each(|x| *x /= norm);
     }
 }
+
+const FILL: &[&str] = &[
+    "the", "a", "an", "to", "of", "on", "in", "for", "with", "and", "or", "go", "click", "tap", "press", "hit", "select", "choose", "open", "find", "look",
+    "navigate", "link", "button", "page", "menu", "tab", "item", "icon", "field", "option", "at", "by", "my", "your", "our", "me", "show", "use",
+];
+const CONTROL: &[&str] = &[
+    "link", "button", "textbox", "searchbox", "combobox", "checkbox", "radio", "menuitem", "tab", "switch", "option", "slider", "spinbutton",
+    "menuitemcheckbox", "menuitemradio", "treeitem",
+];
+const ROLES: [&str; 20] = [
+    "link", "button", "textbox", "searchbox", "combobox", "checkbox", "menuitem", "tab", "heading", "img", "navigation", "group", "listitem", "generic",
+    "region", "article", "search", "rowheader", "menu", "option",
+];
+const PLACES: [&str; 13] = ["navigation", "banner", "contentinfo", "main", "search", "form", "dialog", "listitem", "article", "row", "group", "region", "complementary"];
+/// The roles that a word of the query asks for.
+fn role_words(word: &str) -> &'static [&'static str] {
+    match word {
+        "button" => &["button"],
+        "link" => &["link"],
+        "tab" => &["tab"],
+        "menu" => &["menuitem", "menu"],
+        "field" => &["textbox", "searchbox", "combobox"],
+        "box" => &["textbox", "searchbox", "combobox", "checkbox"],
+        "checkbox" => &["checkbox"],
+        _ => &[],
+    }
+}
+
+/// The features of one candidate: 3 from `find` and 62 from the text, the place and the box.
+pub const FEATURES: usize = 65;
+
+/// What the ranker reads of one candidate of a find.
+pub struct Input<'a> {
+    pub role: &'a str,
+    pub name: &'a str,
+    pub context: &'a str,
+    /// The `place()` text of the candidate, or empty.
+    pub place: &'a str,
+    pub flags: &'a [String],
+    /// `[x, y, w, h]`.
+    pub rect: [f32; 4],
+    /// The weighted overlaps that `find` computed.
+    pub bare: [f64; 3],
+}
+
+/// The lower case words of a text, as Python `re.findall(r"\w+", s.lower())` finds them.
+fn toks(text: &str) -> Vec<String> {
+    let word = |c: char| c == '_' || category(c).starts_with(['L', 'N']);
+    text.to_lowercase().split(|c| !word(c)).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+fn words(text: &str) -> Vec<String> {
+    toks(text)
+        .into_iter()
+        .map(|w| if w.chars().count() > 3 && w.ends_with('s') && !w.ends_with("ss") { w[..w.len() - 1].to_string() } else { w })
+        .collect()
+}
+
+/// The words without the filler words. A text of filler words only keeps them.
+fn content(ws: Vec<String>) -> Vec<String> {
+    let kept: Vec<String> = ws.iter().filter(|w| !FILL.contains(&w.as_str())).cloned().collect();
+    if kept.is_empty() { ws } else { kept }
+}
+
+/// The words of the URL path of the `href=` flag.
+fn href(flags: &[String]) -> String {
+    let Some(f) = flags.iter().find_map(|f| f.strip_prefix("href=")) else { return String::new() };
+    let path = f.to_lowercase();
+    let path = path.split('?').next().unwrap_or_default();
+    path.split(|c: char| !c.is_ascii_lowercase()).filter(|w| w.len() >= 2).collect::<Vec<_>>().join(" ")
+}
+
+/// The first `n` characters of a text.
+fn head(text: &str, n: usize) -> &str {
+    text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
+}
+
+/// A projected vector with length 1 again.
+fn embedded(text: &str) -> [f32; DIM] {
+    let mut v = embed(text);
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+    v.iter_mut().for_each(|x| *x /= norm);
+    v
+}
+
+fn dot(a: &[f32; DIM], b: &[f32; DIM]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() as f64
+}
+
+/// The feature rows of the candidates of one find, in order.
+pub fn features(query: &str, cands: &[Input]) -> Vec<[f64; FEATURES]> {
+    let qc: std::collections::HashSet<String> = content(words(query)).into_iter().collect();
+    let qv = embedded(&content(toks(query)).join(" "));
+    let qroles: Vec<&str> = toks(query).iter().flat_map(|w| role_words(w)).copied().collect();
+    let share = |set: &std::collections::HashSet<String>| qc.intersection(set).count() as f64 / qc.len().max(1) as f64;
+    let mut rows: Vec<[f64; FEATURES]> = Vec::with_capacity(cands.len());
+    for c in cands {
+        let n = words(c.name);
+        let ns: std::collections::HashSet<String> = n.iter().cloned().collect();
+        let cx: std::collections::HashSet<String> = words(c.context).into_iter().collect();
+        let link = href(c.flags);
+        let hs: std::collections::HashSet<String> = words(&link).into_iter().collect();
+        let (cov, prec) = (share(&ns), if ns.is_empty() { 0.0 } else { qc.intersection(&ns).count() as f64 / ns.len() as f64 });
+        let name = head(c.name, 200);
+        let s1 = dot(&embedded(name), &qv);
+        let s2 = dot(&embedded(head(&format!("{name} {}", c.context), 300)), &qv);
+        let s3 = if link.is_empty() { 0.0 } else { dot(&embedded(&link), &qv) };
+        let [_, y, w, h] = c.rect.map(f64::from);
+        let place = c.place.split(' ').next().unwrap_or_default();
+        let mut f = [0.0; FEATURES];
+        let head = [
+            cov, prec, cov * prec, (ns == qc) as u8 as f64, share(&cx), share(&hs), ns.is_empty() as u8 as f64, (n.len() as f64).ln_1p(), s1, s2, s3,
+            CONTROL.contains(&c.role) as u8 as f64, (!qroles.is_empty() && qroles.contains(&c.role)) as u8 as f64, (y < 0.0) as u8 as f64,
+            (w * h).max(0.0).ln_1p(), y.clamp(0.0, 20000.0) / 20000.0, c.bare[0], c.bare[1], c.bare[2],
+        ];
+        f[..head.len()].copy_from_slice(&head);
+        for (i, r) in ROLES.iter().enumerate() {
+            f[19 + i] = (c.role == *r) as u8 as f64;
+        }
+        for (i, p) in PLACES.iter().enumerate() {
+            f[39 + i] = (place == *p) as u8 as f64;
+        }
+        rows.push(f);
+    }
+    // For six columns: the gap to the best candidate of the find, and whether the candidate is the best.
+    for (k, j) in [0, 1, 2, 8, 9, 10].into_iter().enumerate() {
+        let max = rows.iter().map(|f| f[j]).fold(f64::NEG_INFINITY, f64::max);
+        for f in &mut rows {
+            f[52 + 2 * k] = f[j] - max;
+            f[53 + 2 * k] = (f[j] >= max - 1e-9) as u8 as f64;
+        }
+    }
+    let size = (cands.len() as f64).ln_1p();
+    rows.iter_mut().for_each(|f| f[64] = size);
+    rows
+}
+
+/// The chance that each candidate is the target: the logistic regression over its features.
+pub fn probabilities(query: &str, cands: &[Input]) -> Vec<f64> {
+    let m = model();
+    features(query, cands)
+        .iter()
+        .map(|f| {
+            let z: f64 = f.iter().enumerate().map(|(i, x)| (x - m.mean[i] as f64) / m.scale[i] as f64 * m.coef[i] as f64).sum::<f64>() + m.intercept as f64;
+            1.0 / (1.0 + (-z).exp())
+        })
+        .collect()
+}
