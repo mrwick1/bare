@@ -22,6 +22,11 @@
 //! - `top` and `parent` of a window of a child, read in the parent: the global of the parent, and its own `top`. In a child page the
 //!   parent window and the top window are one object when the child is a frame of the top page. In a deeper child, the `parent` of
 //!   the parent window is taken as the top window (the exact grandparent needs 3b).
+//! - Sibling frames: in a child page, a read of a name on the parent window that is not of the API above gives the window of the other
+//!   child page of the parent whose iframe has that `name` (HTML "document-tree child navigable target name property set"; a captcha
+//!   widget finds its anchor frame this way). The driver gives each child the frames of its parent before its turn
+//!   (`Kids::set_siblings`). A message to a sibling goes to the parent, which moves it to the sibling (`Browser::route_up`). Its
+//!   `source` is the window of the sender in the heap of the sibling.
 use crate::eng::{Eng, Ops, Val};
 use crate::browser::*;
 use crate::browser_scoped::*;
@@ -39,6 +44,8 @@ pub(crate) enum Side {
     Top,
     /// The document that opened this popup.
     Opener,
+    /// Another child page `FrameId` of the parent of the page that holds the window.
+    Sibling(FrameId),
 }
 
 /// What a trap knows about its target.
@@ -93,9 +100,17 @@ fn trap_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>
         return Ok(s.undefined());
     }
     if !readable(d, s, target, &name) {
-        return Err(blocked(d, s, "read", &name));
+        return match sibling(d, s, target, &name) {
+            Some(id) => old_v::<E>(s, |it| d.sibling_window(it, id)),
+            None => Err(blocked(d, s, "read", &name)),
+        };
     }
     s.get(target, k)
+}
+
+/// The sibling frame named `name`, when `target` is the parent window.
+fn sibling<E: Eng>(d: &Dom<E>, s: &mut Sc<'_, E>, target: Local<'_>, name: &str) -> Option<FrameId> {
+    obj_id::<E>(s, target).and_then(|t| d.kids.win_of(t)).filter(|w| w.side == Side::Parent && !w.location).and_then(|_| d.kids.sibling_named(name))
 }
 
 fn trap_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
@@ -117,7 +132,7 @@ fn trap_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>
 fn trap_has<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let (target, k) = (arg_s::<E>(s, a, 0), arg_s::<E>(s, a, 1));
     match text::<E>(s, k) {
-        Some(name) if !readable(d, s, target, &name) => Err(blocked(d, s, "read", &name)),
+        Some(name) if !readable(d, s, target, &name) && sibling(d, s, target, &name).is_none() => Err(blocked(d, s, "read", &name)),
         Some(_) => Ok(s.boolean(true)),
         None => Ok(s.boolean(false)),
     }
@@ -140,6 +155,7 @@ fn win_closed<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Arg
     let closed = match d.kids.win_of(t).map(|w| w.side) {
         Some(Side::Child(id)) => !d.kids.alive(id),
         Some(Side::Opener) => !d.popup.connected(),
+        Some(Side::Sibling(id)) => !d.kids.has_sibling(id),
         _ => false,
     };
     Ok(s.boolean(closed))
@@ -171,7 +187,7 @@ fn post<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, to: Side, a: Args<'s>) -> Res
         }
         if d.popup.connected() {
             let cloned = crate::browser_navigation_state::clone_state_with(d, s, msg, &[])?;
-            if !d.popup.send(Out { to, target_origin, origin, cloned }) {
+            if !d.popup.send(Out { to, target_origin, origin, cloned, via: None }) {
                 return Err(d.lim_s(s, "messages"));
             }
         }
@@ -182,7 +198,7 @@ fn post<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, to: Side, a: Args<'s>) -> Res
     }
     let mut cloned = crate::browser_navigation_state::clone_state_with(d, s, msg, &list)?;
     d.export_ports(s, &mut cloned)?;
-    d.kids.send(Out { to, target_origin, origin, cloned });
+    d.kids.send(Out { to, target_origin, origin, cloned, via: None });
     Ok(())
 }
 
@@ -310,5 +326,16 @@ impl<E: Eng> Dom<E> {
         let w = make(self, it, Side::Child(id), Some(top), Some(g))?;
         self.kids.set_window(id, w);
         Ok(E::obj_raw(w))
+    }
+
+    /// In a child page: the window of the sibling frame `id`, in this heap. The same object each time while the frame lives.
+    pub(crate) fn sibling_window(&self, it: &mut E::Vm, id: FrameId) -> R<E, E::Raw> {
+        if let Some(w) = self.kids.proxy_of(Side::Sibling(id)) {
+            return Ok(E::obj_raw(w));
+        }
+        let g = E::obj_raw(it.global_object());
+        let (kt, kp) = (self.key(it, "top")?, self.key(it, "parent")?);
+        let (top, parent) = (it.get_value(g, kt)?, it.get_value(g, kp)?);
+        Ok(E::obj_raw(make(self, it, Side::Sibling(id), Some(top), Some(parent))?))
     }
 }

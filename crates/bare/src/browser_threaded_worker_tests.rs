@@ -89,7 +89,7 @@ fn foreign_cluster_message_dispatches_messageerror() {
         })).unwrap();
         let dom = receiver.dom.clone();
         receiver.it.host_scope_o(|it| dom.deliver(it, Out {
-            to: Side::Parent, target_origin: "*".into(), origin: "https://example.test".into(), cloned,
+            to: Side::Parent, target_origin: "*".into(), origin: "https://example.test".into(), cloned, via: None,
         }, None)).unwrap();
         receiver.run_scheduled_tasks(1).unwrap();
         let result = receiver.run_script(r#"received === "messageerror:null""#).unwrap();

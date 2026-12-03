@@ -578,6 +578,8 @@ mod browser_child_tests;
 #[cfg(test)]
 mod browser_child_blob_tests;
 #[cfg(test)]
+mod browser_child_sibling_tests;
+#[cfg(test)]
 mod agent_open_tests;
 #[cfg(test)]
 mod browser_doc_blank_tests;
