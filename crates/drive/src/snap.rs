@@ -11,6 +11,7 @@
 //! no name (`links` has them all), a `diff` snapshot shows only the marked lines and their parents, and tracking parameters are cut from URLs.
 
 use crate::findmodel;
+use crate::findrank;
 use crate::locate::{Cx, norm};
 use crate::ranktext::{self as query, Query};
 use bare::control::Handle;
@@ -1338,8 +1339,16 @@ struct Cand {
     context: String,
     score: f64,
     tie: f64,
-    /// For `BARE_FIND_DUMP` only: the `data-fr` mark, the enclosing place and the flags.
+    /// For `BARE_FIND_DUMP` and the model only: the `data-fr` mark, the enclosing place and the flags.
     dump: Option<(String, String, Vec<String>)>,
+    /// The chance of the learned ranker, when `BARE_FIND_RANKER=model`.
+    model: Option<f64>,
+}
+
+/// `BARE_FIND_RANKER=model`: a ranked find scores the candidates with the learned ranker (`findrank.rs`) instead of the weights.
+fn ranker_model() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BARE_FIND_RANKER").is_some_and(|v| v == "model"))
 }
 
 /// `BARE_FIND_DUMP`: a file that gets one JSON line per ranked find with every candidate, for the ranker lab.
@@ -1356,8 +1365,12 @@ fn dump_candidates(path: &std::path::Path, query: &str, boxes: &[[f32; 4]], cand
         .zip(candidates)
         .map(|(rect, c)| {
             let (fr, place, flags) = c.dump.clone().unwrap_or_default();
-            serde_json::json!({"fr": fr, "role": c.role, "name": c.name, "context": c.context, "place": place, "flags": flags,
-                "features": c.features, "score": c.score, "rect": rect})
+            let mut one = serde_json::json!({"fr": fr, "role": c.role, "name": c.name, "context": c.context, "place": place, "flags": flags,
+                "features": c.features, "score": c.score, "rect": rect});
+            if let Some(model) = c.model {
+                one["model"] = model.into();
+            }
+            one
         })
         .collect();
     let line = serde_json::json!({"query": query, "candidates": list});
@@ -1434,9 +1447,10 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
     let mut found = crate::locate::find_in(p, loc, css_scope, root)?;
     // The matches with a box of a size first: a field that is in the tree but has no size is not what an agent looks for.
     let dump = rank.and(dump_path());
+    let model = rank.is_some() && ranker_model();
     let mut boxes = Vec::new();
     let (seen, flat): (Vec<Handle>, Vec<Handle>) = found.shown.iter().partition(|&&h| match p.visible_box(h) {
-        Ok(r) if dump.is_some() => {
+        Ok(r) if dump.is_some() || model => {
             boxes.push([r.x, r.y, r.w, r.h]);
             true
         }
@@ -1484,27 +1498,45 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
                     flags.push(format!("context={context:?}"));
                 }
             }
-            let dump = dump.map(|_| (cx.attr(h.node, "data-fr").unwrap_or_default().to_string(), place(&cx, h.node), flags.iter().filter(|f| !f.starts_with("context=")).cloned().collect()));
+            let dump = (dump.is_some() || model).then(|| (cx.attr(h.node, "data-fr").unwrap_or_default().to_string(), place(&cx, h.node), flags.iter().filter(|f| !f.starts_with("context=")).cloned().collect()));
             let item = Item::El(Line { depth: 0, node: h.node, role, name: short(&name, 200), flags, cells: Vec::new() });
-            candidates.push(Cand { item, node: h.node, features, role, name, context, score: 0.0, tie: 0.0, dump });
+            candidates.push(Cand { item, node: h.node, features, role, name, context, score: 0.0, tie: 0.0, dump, model: None });
         }
     });
     let total = candidates.len();
     let mut info = None;
     let feedback = if let (Some((_, weights)), Some(q)) = (rank, &query) {
-        const SAME: f64 = 1e-9;
+        // Weighted scores are sums of a few fixed values: close scores are equal. Probabilities are not: only equal ones tie.
+        let same = if model { 0.0 } else { 1e-9 };
         for c in &mut candidates {
             c.score = c.features.iter().zip(weights).map(|(x, w)| x * w).sum();
+        }
+        if let (true, Some((text, _))) = (model, rank) {
+            let inputs: Vec<_> = candidates
+                .iter()
+                .zip(&boxes)
+                .map(|(c, &rect)| {
+                    let (place, flags) = c.dump.as_ref().map_or(("", &[][..]), |(_, p, l)| (p.as_str(), l.as_slice()));
+                    findrank::Input { role: c.role, name: &c.name, context: &c.context, place, flags, rect, bare: c.features }
+                })
+                .collect();
+            let chances = findrank::probabilities(text, &inputs);
+            for (c, chance) in candidates.iter_mut().zip(chances) {
+                c.model = Some(chance);
+            }
         }
         if let (Some(path), Some((text, _))) = (dump, rank) {
             dump_candidates(path, text, &boxes, &candidates);
         }
+        for c in &mut candidates {
+            c.score = c.model.unwrap_or(c.score);
+        }
         let best = candidates.iter().map(|c| c.score).fold(f64::NEG_INFINITY, f64::max);
         // Among the best scores only, the character trigrams of the query break a tie.
-        for c in candidates.iter_mut().filter(|c| best - c.score < SAME) {
+        for c in candidates.iter_mut().filter(|c| if model { c.score >= best } else { best - c.score < same }) {
             c.tie = q.similarity(&format!("{} {}", c.name, c.context));
         }
-        let by = |a: f64, b: f64| if (a - b).abs() < SAME { std::cmp::Ordering::Equal } else { b.total_cmp(&a) };
+        let by = |a: f64, b: f64| if (a - b).abs() < same { std::cmp::Ordering::Equal } else { b.total_cmp(&a) };
         candidates.sort_by(|a, b| by(a.score, b.score).then(by(a.tie, b.tie)));
         candidates.truncate(5);
         info = Some(match_info(p, refs, q, &candidates, total, best));
