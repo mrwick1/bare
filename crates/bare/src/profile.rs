@@ -69,6 +69,7 @@ pub enum OpenError {
 impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
+            OpenError::Locked(Some(pid)) if *pid == std::process::id() => f.write_str("the profile is in use by another session of this process"),
             OpenError::Locked(Some(pid)) => write!(f, "the profile is in use by process {pid}"),
             OpenError::Locked(None) => write!(f, "the profile is in use by another process"),
             OpenError::Other(e) => f.write_str(e),

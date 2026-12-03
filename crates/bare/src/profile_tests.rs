@@ -78,7 +78,7 @@ fn a_locked_default_profile_gives_memory_and_another_profile_an_error() {
     assert!(held.is_some() && note == "profile default", "{note}");
     assert!(data.join("profiles/default/profile.lock").exists());
     let (p, note) = Profile::pick(None, Some(&data)).unwrap();
-    assert!(p.is_none() && note.contains("in use by process") && note.contains("in memory"), "{note}");
+    assert!(p.is_none() && note.contains("in use by another session of this process") && note.contains("in memory"), "{note}");
     let (_work, _) = Profile::pick(Some("work"), Some(&data)).unwrap();
     let e = Profile::pick(Some("work"), Some(&data)).err().unwrap();
     assert!(e.contains("profile work") && e.contains("in use"), "{e}");
