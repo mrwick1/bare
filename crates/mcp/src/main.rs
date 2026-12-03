@@ -95,6 +95,8 @@ struct Shared {
     sessions: Mutex<HashMap<String, Slot>>,
     /// The cancellation token of each request that has no reply yet, by request id (as JSON text).
     inflight: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// `tools/list` shows every tool: set by `BARE_MCP_TOOLS=all` or by a `more_tools` call. Else it shows `CORE` and `more_tools`.
+    all_tools: AtomicBool,
     /// Session workers and one-shot calls, joined at shutdown.
     threads: Mutex<Vec<JoinHandle<()>>>,
     closing: AtomicBool,
@@ -206,6 +208,7 @@ fn main() {
         out: otx,
         sessions: Mutex::new(HashMap::new()),
         inflight: Mutex::new(HashMap::new()),
+        all_tools: AtomicBool::new(std::env::var_os("BARE_MCP_TOOLS").is_some_and(|v| v == "all")),
         threads: Mutex::new(Vec::new()),
         closing: AtomicBool::new(false),
     });
@@ -245,12 +248,12 @@ impl Shared {
             "initialize" => Ok(json!({
                 // Answer with the version that the client asked for: this server uses only the tools part, which has not changed.
                 "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "bare-mcp", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": instructions(),
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/list" => Ok(json!({"tools": self.listed()})),
             "tools/call" => return self.dispatch(id, params),
             m => Err(json!({"code": -32601, "message": format!("unknown method {m}")})),
         };
@@ -269,6 +272,10 @@ impl Shared {
         let sh = self.clone();
         let done = Box::new(move |v: Value| sh.send(json!({"jsonrpc": "2.0", "id": id, "result": v})));
         let job = Job { key: Some(key), params, cancel, started: false, t0: Instant::now(), done, wake: None };
+        if tool == "more_tools" {
+            let text = self.unlock();
+            return self.finish(job, json!({"content": [{"type": "text", "text": text}]}));
+        }
         if !tool_list().as_array().is_some_and(|t| t.iter().any(|t| t["name"] == tool.as_str())) {
             let failure = Failure::unknown_tool(&tool);
             let result = json!({"content": [{"type": "text", "text": failure.text}], "isError": true,
@@ -279,6 +286,32 @@ impl Shared {
             "run_steps" | "run_suite" | "sessions" => self.oneshot(job),
             _ => self.route(job),
         }
+    }
+
+    /// The tools that `tools/list` shows now: all of them, or `CORE` and `more_tools`.
+    fn listed(&self) -> Value {
+        if self.all_tools.load(Ordering::SeqCst) {
+            return tool_list().clone();
+        }
+        let mut core: Vec<Value> = tool_list().as_array().expect("array").iter().filter(|t| CORE.contains(&t["name"].as_str().unwrap_or(""))).cloned().collect();
+        core.push(json!({
+            "name": "more_tools",
+            "description": "Add the other tools to your tool list and name them: run_steps, run_suite, emulate, route, network, console, notifications, storage, screenshot, sessions, diagnose.",
+            "inputSchema": {"type": "object", "properties": {}},
+        }));
+        Value::from(core)
+    }
+
+    /// `more_tools`: show every tool from now on, tell the client that the list changed, and name the tools that were hidden.
+    fn unlock(&self) -> String {
+        self.all_tools.store(true, Ordering::SeqCst);
+        self.send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+        let hidden = tool_list().as_array().expect("array").iter().filter(|t| !CORE.contains(&t["name"].as_str().unwrap_or("")));
+        let lines: Vec<String> = hidden.map(|t| {
+            let d = t["description"].as_str().unwrap_or("");
+            format!("{}: {}", t["name"].as_str().unwrap_or(""), d.split_once(". ").map_or(d, |(first, _)| first))
+        }).collect();
+        format!("These tools are now in your tool list. If your client does not show them, call them by name.\n{}", lines.join("\n"))
     }
 
     /// Deliver the result of a job, once. A cancelled job gets no reply: the protocol asks a server to stop and to send none.
@@ -1959,9 +1992,9 @@ impl Server {
 /// The `initialize` text: how to use the tools. The host that runs this server gives its own rules, such as where to report problems.
 fn instructions() -> &'static str {
     "Loop: open a URL (a live session; session=NAME runs more beside main); snapshot or find to get refs; act with a fresh ref or a loc such as label=\"Email\"; \
-        then check evidence on the page (step expect, read, links, a screenshot), never the click receipt alone. On a failure read the error and the page before you retry a side effect. \
+        then check evidence on the page (step expect, read, links), never the click receipt alone. On a failure read the error and the page before you retry a side effect. \
         Refs end at navigation; act type replaces a field's text; a dialog that act opens is accepted unless dialog=dismiss; a tab the page opens is session NAME~2. \
-        Use eval to read, not to click or type. Call ensure_session only for a logged-in journey: it restores a saved login (save_state name) or logs in again; a public page needs only open."
+        Use eval to read, not to click or type. Call ensure_session only for a logged-in journey: it restores a saved login (save_state name) or logs in again; a public page needs only open. more_tools adds the rest: journeys, emulation, network rules and logs, storage, screenshots."
 }
 
 /// Add the capture folder to a report, so the agent can read the pictures of `shot` steps and failures. At the `end` of a run an empty
@@ -1974,6 +2007,10 @@ fn with_out(mut json: String, opt: &Options, end: bool) -> String {
     }
     json
 }
+
+/// The tools that `tools/list` shows until `more_tools` runs (or with `BARE_MCP_TOOLS=all`): those an agent uses on most pages. A host
+/// sends the whole list to the model with each request, so the other tools wait behind `more_tools`. Every tool can be called by name.
+const CORE: [&str; 12] = ["open", "step", "save_state", "ensure_session", "close", "snapshot", "act", "find", "read", "links", "eval", "downloads"];
 
 /// The tool list, built once on the first call and kept: like a module-level `const` that is computed lazily in JS.
 fn tool_list() -> &'static Value {
