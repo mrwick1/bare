@@ -1341,14 +1341,14 @@ struct Cand {
     tie: f64,
     /// For `BARE_FIND_DUMP` and the model only: the `data-fr` mark, the enclosing place and the flags.
     dump: Option<(String, String, Vec<String>)>,
-    /// The chance of the learned ranker, when `BARE_FIND_RANKER=model`.
+    /// The chance of the learned ranker, unless `BARE_FIND_RANKER=off`.
     model: Option<f64>,
 }
 
-/// `BARE_FIND_RANKER=model`: a ranked find scores the candidates with the learned ranker (`findrank.rs`) instead of the weights.
+/// A ranked find scores the candidates with the learned ranker (`findrank.rs`). `BARE_FIND_RANKER=off` turns it off: then the weights score them.
 fn ranker_model() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BARE_FIND_RANKER").is_some_and(|v| v == "model"))
+    *ON.get_or_init(|| std::env::var_os("BARE_FIND_RANKER").is_none_or(|v| v != "off"))
 }
 
 /// `BARE_FIND_DUMP`: a file that gets one JSON line per ranked find with every candidate, for the ranker lab.

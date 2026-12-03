@@ -1,5 +1,5 @@
 //! The learned ranker of find: a static word-vector table (model2vec `potion-base-8M`, MIT, with a learned 256×256 projection already
-//! applied to each row) and a logistic regression over about 65 features per candidate. It runs only when `BARE_FIND_RANKER=model`. The data files come from
+//! applied to each row) and a logistic regression over about 65 features per candidate. It runs by default; `BARE_FIND_RANKER=off` turns it off. The data files come from
 //! `tools/bench/ranking/export_ranker.py`; the features come from `tools/bench/ranking/ranker_lab.py`.
 use bare_unicode::{find, nfd, props};
 use std::collections::HashMap;

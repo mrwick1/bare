@@ -2,11 +2,12 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
-/// Open `html`, run each find, and return the whole result of each one.
+/// Open `html`, run each find, and return the whole result of each one. These tests check the rule, so the learned ranker is off.
 fn finds(html: &str, env: &[(&str, &str)], calls: &[Value]) -> Vec<Value> {
     let url = format!("data:text/html,{}", html.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>());
     let mut command = Command::new(env!("CARGO_BIN_EXE_bare-mcp"));
     command.env_remove("BARE_RANK_MODEL").env_remove("BARE_RANK_FEEDBACK").env_remove("BARE_FIND_DEBUG").env_remove("BARE_FIND_MODEL");
+    command.env("BARE_FIND_RANKER", "off");
     command.envs(env.iter().copied());
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();

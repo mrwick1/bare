@@ -36,7 +36,7 @@ const PAGE: &str = r##"<!doctype html><header><a data-fr="1" href="/">Acme</a><n
 fn status(query: &str) -> String {
     let dir = std::env::temp_dir().join(format!("bare-find-model-status-{}-{}", std::process::id(), query.len()));
     std::fs::create_dir_all(&dir).unwrap();
-    let reply = find(PAGE, &dir.join("dump.jsonl"), Some("model"), json!({"query": query}));
+    let reply = find(PAGE, &dir.join("dump.jsonl"), None, json!({"query": query}));
     std::fs::remove_dir_all(&dir).unwrap();
     reply
 }

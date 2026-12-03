@@ -38,12 +38,12 @@ fn dump_lines(dump: &std::path::Path) -> Vec<Value> {
 }
 
 #[test]
-fn the_model_ranker_picks_sign_in_for_log_into_my_account() {
+fn by_default_the_model_ranker_picks_sign_in_for_log_into_my_account() {
     let dir = std::env::temp_dir().join(format!("bare-find-ranker-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let dump = dir.join("dump.jsonl");
     let _ = std::fs::remove_file(&dump);
-    let reply = find(PAGE, &dump, Some("model"), json!({"query": "log into my account"}));
+    let reply = find(PAGE, &dump, None, json!({"query": "log into my account"}));
     let first = reply.lines().nth(1).unwrap_or_default();
     assert!(first.contains("Sign in"), "{reply}");
     let line = &dump_lines(&dump)[0];
@@ -56,14 +56,12 @@ fn the_model_ranker_picks_sign_in_for_log_into_my_account() {
 }
 
 #[test]
-fn without_the_variable_or_with_another_value_the_model_does_not_run() {
+fn with_the_variable_off_the_model_does_not_run() {
     let dir = std::env::temp_dir().join(format!("bare-find-ranker-off-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for (i, ranker) in [None, Some("rule")].into_iter().enumerate() {
-        let dump = dir.join(format!("dump{i}.jsonl"));
-        find(PAGE, &dump, ranker, json!({"query": "log into my account"}));
-        let line = &dump_lines(&dump)[0];
-        assert!(line["candidates"].as_array().unwrap().iter().all(|c| c.get("model").is_none()), "{line}");
-    }
+    let dump = dir.join("dump.jsonl");
+    find(PAGE, &dump, Some("off"), json!({"query": "log into my account"}));
+    let line = &dump_lines(&dump)[0];
+    assert!(line["candidates"].as_array().unwrap().iter().all(|c| c.get("model").is_none()), "{line}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
