@@ -1506,7 +1506,8 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
     let total = candidates.len();
     let mut info = None;
     let feedback = if let (Some((_, weights)), Some(q)) = (rank, &query) {
-        const SAME: f64 = 1e-9;
+        // Weighted scores are sums of a few fixed values: close scores are equal. Probabilities are not: only equal ones tie.
+        let same = if model { 0.0 } else { 1e-9 };
         for c in &mut candidates {
             c.score = c.features.iter().zip(weights).map(|(x, w)| x * w).sum();
         }
@@ -1532,10 +1533,10 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
         }
         let best = candidates.iter().map(|c| c.score).fold(f64::NEG_INFINITY, f64::max);
         // Among the best scores only, the character trigrams of the query break a tie.
-        for c in candidates.iter_mut().filter(|c| best - c.score < SAME) {
+        for c in candidates.iter_mut().filter(|c| if model { c.score >= best } else { best - c.score < same }) {
             c.tie = q.similarity(&format!("{} {}", c.name, c.context));
         }
-        let by = |a: f64, b: f64| if (a - b).abs() < SAME { std::cmp::Ordering::Equal } else { b.total_cmp(&a) };
+        let by = |a: f64, b: f64| if (a - b).abs() < same { std::cmp::Ordering::Equal } else { b.total_cmp(&a) };
         candidates.sort_by(|a, b| by(a.score, b.score).then(by(a.tie, b.tie)));
         candidates.truncate(5);
         info = Some(match_info(p, refs, q, &candidates, total, best));
