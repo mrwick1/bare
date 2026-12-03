@@ -367,8 +367,9 @@ struct Builder<'a> {
     canvas: Option<bare_html::dom::Atom>,
     /// The clips that are open now (the same as the ones of `Painter::draw`).
     clips: Vec<IRect>,
-    /// The clipping box with `text-overflow: ellipsis` that is open now: its node and the right edge of its content box.
-    ellipsis: Option<(NodeId, i32)>,
+    /// The clipping box with `text-overflow: ellipsis` that is open now: its node and the right edge of its content box, not rounded, so that
+    /// text as wide as the box fits.
+    ellipsis: Option<(NodeId, f32)>,
     /// `-webkit-line-clamp` cut lines off the open box: the last text fragment that shows, and the right edge of the content box. It ends with "…".
     clamp: Option<(usize, i32)>,
     /// The scroll containers of the page, if it scrolls.
@@ -633,7 +634,8 @@ impl Builder<'_> {
             self.list.items.push(Item::PushClip(c));
             self.clips.push(c);
             if style.picture_set() != 0 && style.picture(Property::TextOverflow) == Value::Keyword(Keyword::Ellipsis) {
-                self.ellipsis = Some((f.node, content_box(&f, style).x1));
+                let inset = style.px(Property::BorderRightWidth).max(0.0) + style.px(Property::PaddingRight).max(0.0);
+                self.ellipsis = Some((f.node, f.rect.x + f.rect.w - inset));
             }
             if style.picture_set() != 0 && matches!(style.picture(Property::LineClamp), Value::Number(_)) {
                 self.clamp = clamped(self.frags, i, content_box(&f, style));
@@ -1341,9 +1343,9 @@ impl Builder<'_> {
             ellipsize(&mut self.list.text, at, (limit as f32 - f.rect.x, m.size, m.face));
         } else if let Some((node, limit)) = self.ellipsis
             && self.doc.parent(f.node) == Some(node)
-            && f.rect.x + f.rect.w > limit as f32
+            && f.rect.x + f.rect.w > limit
         {
-            ellipsize(&mut self.list.text, at, (limit as f32 - f.rect.x, m.size, m.face));
+            ellipsize(&mut self.list.text, at, (limit - f.rect.x, m.size, m.face));
         }
         self.run(f, style, m, at);
     }
