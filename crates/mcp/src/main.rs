@@ -760,7 +760,9 @@ impl Server {
         // The old session of this name ended above, so its profile is free again.
         let named = args.get("profile").and_then(Value::as_str);
         let (profile, note) = match args.get("profile_mode").and_then(Value::as_str) {
-            None | Some("disk") => bare_drive::profile::Profile::choose(named)?,
+            // A locked profile: the agent needs the way out, not only the holder.
+            None | Some("disk") => bare_drive::profile::Profile::choose(named)
+                .map_err(|e| if e.contains(" is in use ") { e + ": close the session that holds it (sessions lists them), open another profile, or use profile_mode memory" } else { e })?,
             Some("memory") if named.is_some() => return Err("profile_mode memory takes no profile".into()),
             Some("memory") => (None, "profile memory (nothing saved)".to_string()),
             Some(other) => return Err(format!("profile_mode {other:?}: allowed values are disk and memory")),
