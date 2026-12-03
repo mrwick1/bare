@@ -52,3 +52,22 @@ Release binary of `bare-mcp`: 23,593,976 bytes before, 39,103,016 bytes after (+
 - `match_status` with the model: it still uses the margin rule of `ranktext::EPSILON` (0.5) on the scores, which are now probabilities in 0 to 1. Status is almost always `ambiguous`. Out of scope here.
 - A unit test for the sort panic. The replay covers it (88 cases failed before the fix, 0 after).
 - The `rust-docs` rule-path time on the base build.
+
+## Weights v2
+
+The data files now hold model v2. It trains on the real-cases corpus and 3,929 intent-style queries on 312 corpus pages, written by
+three model families (two rounds). v1 had 1,440 such queries.
+
+Public set (296 queries, 37 live sites, judged scoring):
+
+| Ranker | All | Intent | Paraphrase | Literal |
+| --- | --- | --- | --- | --- |
+| Current rule | 47.0% | 28.3% | 51.3% | 74.4% |
+| v1 | 84.8% | 77.5% | 81.6% | 100% |
+| v2 | 87.8% | 81.2% | 86.8% | 100% |
+
+Site-split cross-validation of v2: round-1 intent queries 72.5% (v1 70.3%), corpus clean cases 96.4% (v1 97.3%). The public set has been
+used to choose settings, so these numbers are optimistic. A fresh set of sites gives the final number.
+
+Checks with v2: the parity test passes on the first 5 cases of the v2 export (1e-4), and the end-to-end test passes. The 296-case
+replay ran with v1 only.
