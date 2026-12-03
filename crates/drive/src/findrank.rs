@@ -235,7 +235,10 @@ fn dot(a: &[f32; DIM], b: &[f32; DIM]) -> f64 {
 /// The feature rows of the candidates of one find, in order.
 pub fn features(query: &str, cands: &[Input]) -> Vec<[f64; FEATURES]> {
     let qc: std::collections::HashSet<String> = content(words(query)).into_iter().collect();
-    let qv = embed(&content(toks(query)).join(" "));
+    // Names, names with context and paths repeat among the candidates of a find: each text is encoded once.
+    let mut seen: HashMap<String, [f32; DIM]> = HashMap::new();
+    let mut vector = |text: &str| *seen.entry(text.to_string()).or_insert_with(|| embed(text));
+    let qv = vector(&content(toks(query)).join(" "));
     let qroles: Vec<&str> = toks(query).iter().flat_map(|w| role_words(w)).copied().collect();
     let share = |set: &std::collections::HashSet<String>| qc.intersection(set).count() as f64 / qc.len().max(1) as f64;
     let mut rows: Vec<[f64; FEATURES]> = Vec::with_capacity(cands.len());
@@ -247,9 +250,9 @@ pub fn features(query: &str, cands: &[Input]) -> Vec<[f64; FEATURES]> {
         let hs: std::collections::HashSet<String> = words(&link).into_iter().collect();
         let (cov, prec) = (share(&ns), if ns.is_empty() { 0.0 } else { qc.intersection(&ns).count() as f64 / ns.len() as f64 });
         let name = head(c.name, 200);
-        let s1 = dot(&embed(name), &qv);
-        let s2 = dot(&embed(head(&format!("{name} {}", c.context), 300)), &qv);
-        let s3 = if link.is_empty() { 0.0 } else { dot(&embed(&link), &qv) };
+        let s1 = dot(&vector(name), &qv);
+        let s2 = dot(&vector(head(&format!("{name} {}", c.context), 300)), &qv);
+        let s3 = if link.is_empty() { 0.0 } else { dot(&vector(&link), &qv) };
         let [_, y, w, h] = c.rect.map(f64::from);
         let place = c.place.split(' ').next().unwrap_or_default();
         let mut f = [0.0; FEATURES];
