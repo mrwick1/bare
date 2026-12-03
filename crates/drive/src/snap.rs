@@ -1404,12 +1404,18 @@ fn match_info(p: &mut Page, refs: &mut Refs, q: &Query, sorted: &[Cand], total: 
     let top = sorted.first();
     let scores: Vec<f64> = sorted.iter().map(|c| c.score).collect();
     let features = Features::new(q, &scores, top.map(|c| (c.features, c.role, c.name.as_str(), c.context.as_str())), total);
-    let status = query::status(any_name, top.is_some_and(|c| c.features[1] > 0.0), margin, features.coverage);
+    let model_ran = top.is_some_and(|c| c.model.is_some());
+    let status = if model_ran {
+        findrank::status(best, sorted.get(1).map(|c| c.score))
+    } else {
+        query::status(any_name, top.is_some_and(|c| c.features[1] > 0.0), margin, features.coverage)
+    };
+    let lead = if model_ran { findrank::LEAD } else { query::EPSILON };
     let model = (findmodel::mode() == findmodel::Mode::Shadow).then(|| findmodel::verdict(any_name, features.tied_best, &features.binned()));
     let mut candidates = Vec::new();
     if top.is_some() {
         if status == "ambiguous" {
-            let leading: Vec<(u32, &Cand)> = sorted.iter().enumerate().filter(|(i, c)| *i < 2 || best - c.score < query::EPSILON).map(|(_, c)| (refs.mint(p, c.node), c)).collect();
+            let leading: Vec<(u32, &Cand)> = sorted.iter().enumerate().filter(|(i, c)| *i < 2 || best - c.score < lead).map(|(_, c)| (refs.mint(p, c.node), c)).collect();
             let places = p.inspect(|d, frame| {
                 let cx = Cx { doc: d, styles: &frame.styles };
                 leading.iter().map(|(_, c)| place(&cx, c.node)).collect::<Vec<_>>()

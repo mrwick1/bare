@@ -294,3 +294,22 @@ pub fn probabilities(query: &str, cands: &[Input]) -> Vec<f64> {
         })
         .collect()
 }
+
+/// The status thresholds of the model, set on out-of-fold probabilities of the ranker lab (7,860 finds; see
+/// `docs/internal/progress/2026-12-03-find-model-status.md`). At these values the model makes no more `supported` errors than the rule.
+pub const SUPPORTED: f64 = 0.86;
+/// The lead of the top probability over the second for `supported`. The candidates of an `ambiguous` reply are those within this lead.
+pub const LEAD: f64 = 0.5;
+/// Below this top probability, no candidate fits the query.
+pub const NOTHING: f64 = 0.05;
+
+/// The match status of a ranked find from the top two probabilities (`second` is `None` for a single candidate).
+pub fn status(best: f64, second: Option<f64>) -> &'static str {
+    if best < NOTHING {
+        "insufficient_evidence"
+    } else if best >= SUPPORTED && second.is_none_or(|s| best - s >= LEAD) {
+        "supported"
+    } else {
+        "ambiguous"
+    }
+}
