@@ -1011,9 +1011,9 @@ fn transform_matrix_as_chrome() {
 
 #[test]
 fn transform_matrix_moves_layout_inherits_and_gates_3d() {
-    // Layout still moves the box by the move of the matrix (a percent is of the box).
+    // The rect is the box under the whole matrix, about its center (a percent is of the box): 50 + 10 - 2 * 50 = -40, as in Chrome.
     let mut b = at("<!doctype html><body style='margin:0'><div id=t style='width:100px;height:200px;transform:translateX(10px) scale(2) translateY(50%)'></div></body>");
-    assert_eq!(js(&mut b, "JSON.stringify(document.getElementById('t').getBoundingClientRect().x)"), "10");
+    assert_eq!(js(&mut b, "JSON.stringify(document.getElementById('t').getBoundingClientRect().x)"), "-40");
     let mut b = at("<!doctype html><body><div style='transform:rotate(90deg);--m:scale(3)'><p id=c style='transform:inherit'></p><p id=v style='transform:var(--m)'></p></div></body>");
     assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('c')).transform"), "matrix(0, 1, -1, 0, 0, 0)");
     assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('v')).transform"), "matrix(3, 0, 0, 3, 0, 0)");
