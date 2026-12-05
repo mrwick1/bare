@@ -16,7 +16,7 @@
 //!   document are in): then a sheet that is not supplied is "still loading", as in Chrome. It adds no rules, and the reads go on
 //!   (Chrome: a script-inserted `<link>` is not in `styleSheets` and has no rules until it loads). A link keeps the sheet that it had
 //!   until a new `href` is supplied (`Computed::bound`, set by `style_availability`). Still `Unsupported`: a link whose old sheet is
-//!   gone, and a link with a `media` text (it may have just been turned on). A cached or preloaded URL is in the cache of the driver:
+//!   gone, and a link whose `media` was off at the last `style_availability` (`Computed::off`: it may have just been turned on). A cached or preloaded URL is in the cache of the driver:
 //!   it is supplied before the `<link>` asks. Supply an empty list for a sheet that failed to load, if the page should go on without it. `Browser::style_availability` tells which
 //!   sheets are missing, so the loader knows what to fetch. A `<link>` with a `media` that does not match the viewport, an alternate
 //!   sheet, a link with `disabled` and a link without `href` are not sources (`cascade::sources`).
@@ -215,6 +215,8 @@ pub(crate) struct Computed<E: Eng> {
     pending_ok: Cell<bool>,
     /// A `<link>` to the `href` of the sheet it had at the last `style_availability`. It keeps those rules until the new sheet is supplied.
     bound: RefCell<HashMap<NodeId, String>>,
+    /// The `<link>` elements that a `media` turned off at the last `style_availability`. Turned on, such a link may have had its sheet in Chrome.
+    off: RefCell<std::collections::HashSet<NodeId>>,
     /// Moves when a supplied sheet is set or removed. `ResizeObserver` reads it to know that styles may have changed.
     pub(crate) sheet_gen: Cell<u64>,
     /// `CSS.registerProperty`: the name and the `@property` text of each call. They make a last sheet part (`plan`).
@@ -453,8 +455,9 @@ impl<E: Eng> Dom<E> {
                                     add(self, &mut p, scope, part.layer.clone(), &part.text)?;
                                 }
                             }
-                            // The link had a sheet that is gone, or a `media` may have just turned it on (Chrome loaded it before).
-                            None => p.strict |= old.is_some() || doc.find_atom("media").and_then(|m| doc.attr(el, m)).is_some_and(|m| !m.trim().is_empty()),
+                            // The link had a sheet that is gone, or its `media` was off at the last pass (Chrome loaded it before).
+                            // A new link with a `media` text is still loading.
+                            None => p.strict |= old.is_some() || self.computed.off.borrow().contains(&el),
                         }
                         p.strict |= !pending_ok;
                         if record && old.is_some() {
@@ -476,6 +479,10 @@ impl<E: Eng> Dom<E> {
         }
         drop(bound);
         if record {
+            let media = doc.find_atom("media");
+            *self.computed.off.borrow_mut() = doc.sheet_nodes().iter().map(|s| s.node)
+                .filter(|&el| doc.is_html(el, "link") && media.and_then(|m| doc.attr(el, m)).is_some_and(|m| !bare_css::at_rules::media_matches(m, vp)))
+                .collect();
             let mut bound = self.computed.bound.borrow_mut();
             bound.extend(changes);
             // A link that is not a source any more loses its binding. Rare: only when there are more bindings than links.
@@ -1538,4 +1545,5 @@ pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
 /// Drop the state of the nodes that the reclaim freed.
 pub(crate) fn forget<E: Eng>(d: &Dom<E>, gone: &dyn Fn(NodeId) -> bool) {
     d.computed.bound.borrow_mut().retain(|&n, _| !gone(n));
+    d.computed.off.borrow_mut().retain(|&n| !gone(n));
 }
