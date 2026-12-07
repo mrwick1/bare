@@ -101,6 +101,8 @@ mod preload_tests;
 #[cfg(test)]
 mod parallel_tests;
 #[cfg(test)]
+mod module_size_tests;
+#[cfg(test)]
 #[cfg(test)]
 mod close_tests;
 mod scan;

@@ -90,7 +90,7 @@ fn stack_levels() -> Option<u32> {
 /// Parser limits. A program that exceeds one returns [`ErrorKind::Limit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Most source bytes.
+    /// Most source bytes. The lexer refuses more than `lex::MAX_SOURCE_LEN` anyway.
     pub max_source: usize,
     /// Most nodes plus list entries in the whole tree. Checked before each one is added.
     pub max_nodes: u32,
@@ -103,7 +103,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_source: 16 << 20, max_nodes: 16 << 20, max_list: 1 << 20, max_depth: 2048 }
+        Limits { max_source: lex::MAX_SOURCE_LEN, max_nodes: 16 << 20, max_list: 1 << 20, max_depth: 2048 }
     }
 }
 
