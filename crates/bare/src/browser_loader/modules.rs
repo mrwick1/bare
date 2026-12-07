@@ -399,6 +399,8 @@ impl<E: Eng> Run<'_, E> {
                 r
             }
         };
+        // Name the module: an import graph fails as a whole, and the caller names only its root.
+        let r = r.map_err(|why| format!("{}: {why}", label(url)));
         if let Err(why) = &r {
             self.dom.scripts.modules.borrow_mut().failed.insert(key, why.clone());
         }
@@ -661,6 +663,7 @@ impl<E: Eng> Run<'_, E> {
                 None => Err(Load::Net("no base URL".into())),
                 Some(base) => match self.resolve_spec(&r.specifier, &base) {
                     Ok(u) => self.load_graph(&u, None).map_err(|e| match e {
+                        Load::Net(why) if why.starts_with(&format!("{}: ", label(&u))) => Load::Net(format!("Failed to fetch dynamically imported module: {why}")),
                         Load::Net(why) => Load::Net(format!("Failed to fetch dynamically imported module: {}: {why}", label(&u))),
                         e => e,
                     }),
