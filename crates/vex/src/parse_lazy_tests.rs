@@ -174,9 +174,9 @@ fn arguments_binds_in_a_function_and_passes_through_an_arrow() {
     // `f` binds `arguments` itself: not a capture of `f`, and the function uses it.
     assert!(caps(src, &f, fl).is_empty());
     assert_eq!(f.get(fl).flags & facts::ARGS, facts::ARGS);
-    // A declaration of the name is the binding; a parameter too: then `arguments` is an ordinary variable.
+    // A `var` of the name keeps the arguments object (it starts as that object), so `g` still needs it. A parameter replaces it.
     assert_eq!(caps(src, &f, g_arrow), ["arguments"]);
-    assert_eq!(f.get(g).flags & facts::ARGS, 0);
+    assert_eq!(f.get(g).flags & facts::ARGS, facts::ARGS);
     assert_eq!(f.get(h).flags & facts::ARGS, 0);
     // A top-level arrow: `arguments` is a capture of nobody.
     let src = "var a = () => arguments;";
