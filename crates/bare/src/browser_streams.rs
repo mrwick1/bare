@@ -2,7 +2,7 @@
 //! controller (`enqueue`, `close`, `error`, `desiredSize`) and the default reader (`read`, `cancel`, `releaseLock`).
 //!
 //! How it works
-//! - The algorithms follow the Streams Standard for a default stream with the built-in "one chunk, size 1" strategy:
+//! - The algorithms follow the Streams Standard for a default stream, with the strategy `size` function or "one chunk, size 1":
 //!   queue, `started`, `pulling`, `pullAgain`, `closeRequested`, read requests, `ShouldCallPull`. The state of every stream,
 //!   controller and reader is Rust data keyed by its JS object (`State`). `Host::trace` reports what each object keeps
 //!   (queue chunks, source callbacks, pending read promises, the stream and reader links), `Host::prune` drops the entries of dead
@@ -22,7 +22,7 @@
 //! `Unsupported` or heap fault, the stream layer is failed for good: each later entry point returns the same error and no
 //! callback runs. Objects count until the embedder collects them (`Browser::collect`): the VM never collects by itself.
 //!
-//! Gates (explicit `Unsupported`, nothing is faked): `type: "bytes"`, `autoAllocateChunkSize`, a `size` strategy function,
+//! Gates (explicit `Unsupported`, nothing is faked): `type: "bytes"`, `autoAllocateChunkSize`,
 //! BYOB readers, `tee`, async iteration, `reader.closed` and subclassing. `pipeTo` and `pipeThrough` are in `shims/streams.js`, with
 //! `WritableStream` and `TransformStream`. `new ReadableStreamDefaultReader(stream)` is an
 //! illegal constructor (use `getReader()`). A stream whose `highWaterMark` is not 1 works (any number from 0 up to `Infinity`).
@@ -97,9 +97,13 @@ struct Ctl<E: Eng> {
     start: Traced<E::Raw>,
     pull: Traced<E::Raw>,
     cancel: Traced<E::Raw>,
-    /// Chunks with the byte cost that was charged for each.
-    queue: VecDeque<(Traced<E::Raw>, usize)>,
+    /// Chunks with the byte cost that was charged for each, and the strategy size of each.
+    queue: VecDeque<(Traced<E::Raw>, usize, f64)>,
     qbytes: usize,
+    /// The sum of the strategy sizes in `queue` (`queueTotalSize`).
+    qsize: f64,
+    /// The strategy `size` function, or undefined for size 1.
+    size: Traced<E::Raw>,
     hwm: f64,
     started: bool,
     pulling: bool,
@@ -175,7 +179,7 @@ pub(crate) fn trace<E: Eng>(d: &Dom<E>, owner: E::Obj, t: &mut bare_js_api::Trac
             t.visit(e);
         }
     } else if let Some(c) = st.ctls.get(&owner) {
-        for v in [&c.stream, &c.source, &c.start, &c.pull, &c.cancel] {
+        for v in [&c.stream, &c.source, &c.start, &c.pull, &c.cancel, &c.size] {
             t.visit(v);
         }
         for q in &c.queue {
@@ -328,7 +332,7 @@ fn should_pull<E: Eng>(st: &State<E>, c: &Ctl<E>) -> bool {
     {
         return true;
     }
-    c.hwm - c.queue.len() as f64 > 0.0
+    c.hwm - c.qsize > 0.0
 }
 
 /// `ReadableStreamDefaultControllerCallPullIfNeeded`.
@@ -370,7 +374,7 @@ fn pull_if_needed<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, ctl: E::Obj) -> Res
 
 fn clear_algorithms<E: Eng>(s: &mut Sc<'_, E>, c: &mut Ctl<E>) {
     let u = s.undefined();
-    for t in [&mut c.source, &mut c.start, &mut c.pull, &mut c.cancel] {
+    for t in [&mut c.source, &mut c.start, &mut c.pull, &mut c.cancel, &mut c.size] {
         s.store(t, u);
     }
     c.pull_fns = None;
@@ -380,6 +384,7 @@ fn reset_queue<E: Eng>(st: &mut State<E>, ctl: E::Obj) {
     if let Some(c) = st.ctls.get_mut(&ctl) {
         st.queued_bytes -= c.qbytes;
         c.qbytes = 0;
+        c.qsize = 0.0;
         c.queue.clear();
     }
 }
@@ -599,7 +604,7 @@ fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>) -> Res<'s, 
             return Err(s.type_error("Failed to construct 'ReadableStream': The provided value is not a valid enum value of type ReadableStreamType"));
         }
     }
-    let mut hwm = 1.0;
+    let (mut hwm, mut size) = (1.0, s.undefined());
     if !matches!(s.type_of(strategy), Type::Undefined | Type::Null) {
         if !is_object::<E>(s, strategy) {
             return Err(s.type_error("Failed to construct 'ReadableStream': The queuing strategy is not an object"));
@@ -611,12 +616,9 @@ fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>) -> Res<'s, 
                 return Err(s.range_error("Failed to construct 'ReadableStream': Invalid highWaterMark"));
             }
         }
-        let size = named(d, s, strategy, K_SIZE)?;
-        if s.type_of(size) != Type::Undefined {
-            if !s.is_callable(size) {
-                return Err(s.type_error("Failed to construct 'ReadableStream': The size member is not a function"));
-            }
-            return Err(unsupp("ReadableStream strategy.size (custom queuing strategy)"));
+        size = named(d, s, strategy, K_SIZE)?;
+        if s.type_of(size) != Type::Undefined && !s.is_callable(size) {
+            return Err(s.type_error("Failed to construct 'ReadableStream': The size member is not a function"));
         }
     }
     let l = lim(d);
@@ -630,7 +632,7 @@ fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>) -> Res<'s, 
     let (ok, err) = (bind_obj::<E>(s, f.start_ok, c)?, bind_obj::<E>(s, f.start_err, c)?);
     {
         let (ctl_edge, stream_edge) = (s.trace_ref(cl), s.trace_ref(sl));
-        let ctl = Ctl { key: ck, stream: stream_edge, source: s.trace_ref(src), start: s.trace_ref(start), pull: s.trace_ref(pull), cancel: s.trace_ref(cancel), queue: VecDeque::new(), qbytes: 0, hwm, started: false, pulling: false, pull_again: false, close_requested: false, pull_fns: None };
+        let ctl = Ctl { key: ck, stream: stream_edge, source: s.trace_ref(src), start: s.trace_ref(start), pull: s.trace_ref(pull), cancel: s.trace_ref(cancel), queue: VecDeque::new(), qbytes: 0, qsize: 0.0, size: s.trace_ref(size), hwm, started: false, pulling: false, pull_again: false, close_requested: false, pull_fns: None };
         let mut st = d.streams.st.borrow_mut();
         st.streams.insert(strm, Stream { key: sk, st: St::Readable, ctl: ctl_edge, reader: None, disturbed: false });
         st.ctls.insert(c, ctl);
@@ -768,8 +770,9 @@ pub(crate) fn read<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a
                     Some(Stream { ctl, .. }) => {
                         let ctl = oid::<E>(ctl);
                         let c = st.ctls.get_mut(&ctl).expect("a stream has a controller");
-                        if let Some((chunk, cost)) = c.queue.pop_front() {
+                        if let Some((chunk, cost, size)) = c.queue.pop_front() {
                             c.qbytes -= cost;
+                            c.qsize = (c.qsize - size).max(0.0);
                             st.queued_bytes -= cost;
                             Out::Chunk(s.traced(&chunk), ctl, c.close_requested && c.queue.is_empty())
                         } else {
@@ -871,6 +874,30 @@ fn ctl_enqueue<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Ar
         let chunk = arg_s::<E>(s, a, 0);
         let bytes = s.bytes(chunk).map_or(0, |b| b.len());
         s.charge(1 + (bytes / 64) as u64)?;
+        // The strategy size runs only when the chunk goes to the queue, with no borrow held.
+        let size_fn = {
+            let st = d.streams.st.borrow();
+            let c = st.ctls.get(&ctl).expect("checked");
+            let waiting = st.streams.get(&oid::<E>(&c.stream)).and_then(|x| x.reader.as_ref()).and_then(|r| st.readers.get(&oid::<E>(r))).is_some_and(|r| !r.reads.is_empty());
+            (!waiting && can_close_or_enqueue(&st, c)).then(|| s.traced(&c.size))
+        };
+        let mut size = 1.0;
+        if let Some(f) = size_fn.filter(|f| s.type_of(*f) != Type::Undefined) {
+            let u = s.undefined();
+            let v = match invoke(d, s, f, u, chunk)? {
+                Ok(v) => v,
+                Err(e) => {
+                    controller_error(d, s, ctl, e)?;
+                    return Err(Error::Throw(e));
+                }
+            };
+            size = if s.type_of(v) == Type::Number { s.to_number(v)? } else { f64::NAN };
+            if !(size >= 0.0 && size.is_finite()) {
+                let e = thrown::<E>(s.range_error("The return value of a queuing strategy size function must be a finite, non-NaN, non-negative number"))?;
+                controller_error(d, s, ctl, e)?;
+                return Err(Error::Throw(e));
+            }
+        }
         let l = lim(d);
         let direct = {
             let mut st = d.streams.st.borrow_mut();
@@ -890,8 +917,9 @@ fn ctl_enqueue<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Ar
                             return Err(d.lim_s(s, "stream-bytes"));
                         }
                         let c = st.ctls.get_mut(&ctl).expect("checked");
-                        c.queue.push_back((s.trace_ref(chunk), bytes));
+                        c.queue.push_back((s.trace_ref(chunk), bytes, size));
                         c.qbytes += bytes;
+                        c.qsize += size;
                         st.queued_bytes += bytes;
                         Some(None)
                     }
@@ -950,7 +978,7 @@ fn ctl_desired_size<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, 
         Ok(match st.streams.get(&oid::<E>(&c.stream)).map(|x| &x.st) {
             Some(St::Errored(_)) | None => s.null(),
             Some(St::Closed) => s.number(0.0),
-            Some(St::Readable) => s.number(c.hwm - c.queue.len() as f64),
+            Some(St::Readable) => s.number(c.hwm - c.qsize),
         })
     })
 }
