@@ -47,10 +47,11 @@ pub const MAX_REFERENCES: usize = 4096;
 /// Distinct URLs to download. Public pages can exceed 128. A Vite dev server serves each source module as its own file, so a large
 /// app fetches thousands. Byte and time caps still bound the load.
 pub const MAX_FETCHES: usize = 16384;
-/// One resource, after decoding. The biggest staging file is 391 KB. The app bundle of bsky.app is 9.7 MB, so 16 MiB.
-pub const MAX_RESOURCE_BYTES: usize = 16 * 1024 * 1024;
-/// All the text that we keep. The 52 staging files have 1.86 MB.
-pub const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// One resource, after decoding. The biggest staging file is 391 KB. The app bundle of bsky.app is 9.7 MB. A Vite dev server serves a
+/// pre-bundled icon package as one 16.8 MB module. Chrome has no such cap, so 64 MiB. The buffer follows the declared size, not the cap.
+pub const MAX_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
+/// All the text that we keep. The 52 staging files have 1.86 MB. The HTTP client refuses a body over 128 MiB, so the same here.
+pub const MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// All downloads together. See the module comment about blocking calls.
 pub const MAX_TIME: Duration = Duration::from_secs(60);
 
