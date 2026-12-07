@@ -818,6 +818,8 @@ pub struct Dom<E: Eng = New> {
     pub(crate) dialogs: RefCell<std::collections::HashMap<NodeId, (String, bool)>>,
     /// The bitmaps of the canvases that a script drew on (`browser_canvas.rs`).
     pub(crate) canvases: RefCell<std::collections::HashMap<NodeId, crate::browser_canvas::Raster>>,
+    /// The current path of the 2D context of each canvas (`browser_canvas.rs`).
+    pub(crate) canvas_paths: RefCell<std::collections::HashMap<NodeId, crate::browser_canvas::Path>>,
     /// The pixels of each `ImageBitmap`. `None`: closed (`browser_canvas.rs`).
     pub(crate) bitmaps: RefCell<std::collections::HashMap<E::Obj, Option<bare_paint::raster2d::Image>>>,
     /// The first `<link>` wrapper gave `HTMLLinkElement.prototype` its reflected members (`browser_dom::link_proto`).
@@ -2114,6 +2116,7 @@ impl<E: Eng> Browser<E> {
             html_on: Default::default(),
             dialogs: Default::default(),
             canvases: Default::default(),
+            canvas_paths: Default::default(),
             bitmaps: Default::default(),
             link_done: Default::default(),
             scrolling: Default::default(),

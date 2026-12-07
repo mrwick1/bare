@@ -362,6 +362,8 @@ mod browser_canvas_size_tests;
 #[cfg(test)]
 mod browser_canvas_raster_tests;
 #[cfg(test)]
+mod browser_canvas_path_tests;
+#[cfg(test)]
 mod browser_canvas_images_tests;
 #[cfg(test)]
 mod browser_canvas_jpeg_tests;
