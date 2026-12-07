@@ -48,8 +48,9 @@ pub const MAX_REFERENCES: usize = 4096;
 /// app fetches thousands. Byte and time caps still bound the load.
 pub const MAX_FETCHES: usize = 16384;
 /// One resource, after decoding. The biggest staging file is 391 KB. The app bundle of bsky.app is 9.7 MB. A Vite dev server serves a
-/// pre-bundled icon package as one 16.8 MB module. Chrome has no such cap, so 64 MiB. The buffer follows the declared size, not the cap.
-pub const MAX_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
+/// pre-bundled icon package as one 16.8 MB module, and a large data file of an app as one module too. Chrome has no such cap, so the
+/// 128 MiB that the HTTP client reads. The buffer follows the declared size, not the cap.
+pub const MAX_RESOURCE_BYTES: usize = 128 * 1024 * 1024;
 /// All the text that we keep. The 52 staging files have 1.86 MB. The HTTP client refuses a body over 128 MiB, so the same here.
 pub const MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// All downloads together. See the module comment about blocking calls.
@@ -1116,7 +1117,7 @@ mod tests {
     #[test]
     fn huge_declared_length_is_refused_before_any_body_is_read() {
         let server = serve(|_| Reply::js("small").shaped(Shape::Declared(100 << 20)));
-        let (_, _, loaded) = load_html(&server, "<script src=a.js></script>", &Limits::default());
+        let (_, _, loaded) = load_html(&server, "<script src=a.js></script>", &limits(64 << 20, 128 << 20));
         assert_eq!(loaded.results[0].as_ref().unwrap_err(), &LoadError::TooLarge);
         // The HTTP client refuses a length over its own 128 MB limit first. It is still an error, and no buffer is made.
         let server = serve(|_| Reply::js("small").shaped(Shape::Declared(1 << 40)));

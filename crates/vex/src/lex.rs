@@ -38,8 +38,9 @@
 
 use std::borrow::Cow;
 
-/// The most source bytes the lexer accepts (64 MiB). Offsets are `u32`, so they never overflow.
-pub const MAX_SOURCE_LEN: usize = 64 << 20;
+/// The most source bytes the lexer accepts (128 MiB, the most that the browser downloads for one script). Offsets are `u32`, so they
+/// never overflow.
+pub const MAX_SOURCE_LEN: usize = 128 << 20;
 
 /// Which grammar the next token follows. See the module comment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
