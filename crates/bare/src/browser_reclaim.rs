@@ -196,6 +196,7 @@ impl<E: Eng> Dom<E> {
         }
         self.dialogs.borrow_mut().retain(|&n, _| !gone(n));
         self.canvases.borrow_mut().retain(|&n, _| !gone(n));
+        self.canvas_paths.borrow_mut().retain(|&n, _| !gone(n));
         crate::browser_computed::forget(self, &gone);
         crate::browser_controls::forget(self, &gone);
         crate::browser_custom::forget(self, doc, &gone);

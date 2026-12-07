@@ -4,7 +4,9 @@
 //!   lazy copy in the document), `getImageData`, `toDataURL`, `toBlob`, `createImageBitmap`, and `drawImage` with the canvas as source.
 //! - Draws: `fillRect`, `strokeRect`, `clearRect` (anti-aliased), `drawImage` (3, 5 and 9 arguments) from an `<img>`, a canvas and an
 //!   `ImageBitmap` (bilinear, or nearest when `imageSmoothingEnabled` is false), `putImageData` with a dirty rectangle. A solid
-//!   `fillStyle` or `strokeStyle` (a CSS color) with `globalAlpha`. Paths, the transform and text do nothing yet.
+//!   `fillStyle` or `strokeStyle` (a CSS color) with `globalAlpha`. Paths: `beginPath`, `moveTo`, `lineTo`, `closePath`, `rect`,
+//!   `quadraticCurveTo`, `bezierCurveTo` and `arc` (curves cut into lines), `fill` (nonzero or evenodd) and `stroke` (`lineWidth`,
+//!   `lineCap`, `lineJoin`, `miterLimit`). The other path calls, the transform, clip, dashes and text do nothing yet.
 //! - Reads: `getImageData` gives the pixels, not premultiplied. `toDataURL` and `toBlob` give JPEG for `image/jpeg` (`bare_paint::jpeg`)
 //!   and PNG for every other type. `toBlob` encodes on the page thread and calls back in a new task.
 //! - `ImageData` is the HTML Standard interface, lazy (`browser_lazy.rs`). One `ImageData` holds at most [`MAX_BYTES`] (64 MiB): a
@@ -196,19 +198,9 @@ fn context<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'
         "transform",
         "setTransform",
         "resetTransform",
-        "beginPath",
-        "closePath",
-        "moveTo",
-        "lineTo",
-        "bezierCurveTo",
-        "quadraticCurveTo",
-        "arc",
         "arcTo",
         "ellipse",
-        "rect",
         "roundRect",
-        "fill",
-        "stroke",
         "clip",
         "fillText",
         "strokeText",
@@ -216,6 +208,20 @@ fn context<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'
     ] {
         d.def_method_l(s, o, name, 0, noop, false)?;
     }
+    for (name, len, h) in [
+        ("beginPath", 0, (|d, s, t, a| path(d, s, t, a, Seg::Begin, 0)) as HS<E>),
+        ("closePath", 0, |d, s, t, a| path(d, s, t, a, Seg::Close, 0)),
+        ("moveTo", 2, |d, s, t, a| path(d, s, t, a, Seg::Move, 2)),
+        ("lineTo", 2, |d, s, t, a| path(d, s, t, a, Seg::Line, 2)),
+        ("rect", 4, |d, s, t, a| path(d, s, t, a, Seg::Rect, 4)),
+        ("quadraticCurveTo", 4, |d, s, t, a| path(d, s, t, a, Seg::Quad, 4)),
+        ("bezierCurveTo", 6, |d, s, t, a| path(d, s, t, a, Seg::Cubic, 6)),
+        ("arc", 5, |d, s, t, a| path(d, s, t, a, Seg::Arc, 5)),
+    ] {
+        d.def_method_l(s, o, name, len, h, false)?;
+    }
+    d.def_method_l(s, o, "fill", 0, |d, s, t, a| paint_path(d, s, t, a, Op::Fill), false)?;
+    d.def_method_l(s, o, "stroke", 0, |d, s, t, a| paint_path(d, s, t, a, Op::Stroke), false)?;
     d.def_method_l(s, o, "measureText", 1, measure, false)?;
     d.def_method_l(s, o, "fillRect", 4, |d, s, t, a| draw(d, s, t, a, Op::Fill), false)?;
     d.def_method_l(s, o, "strokeRect", 4, |d, s, t, a| draw(d, s, t, a, Op::Stroke), false)?;
@@ -236,7 +242,17 @@ fn context<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'
     }
     // The defaults of the drawing state (HTML, "CanvasFillStrokeStyles", "CanvasCompositing", "CanvasPathDrawingStyles").
     let (black, one, yes) = (d.js_str_s(s, "#000000")?, s.number(1.0), s.boolean(true));
-    for (name, v) in [("fillStyle", black), ("strokeStyle", black), ("lineWidth", one), ("globalAlpha", one), ("imageSmoothingEnabled", yes)] {
+    let (butt, miter, ten) = (d.js_str_s(s, "butt")?, d.js_str_s(s, "miter")?, s.number(10.0));
+    for (name, v) in [
+        ("fillStyle", black),
+        ("strokeStyle", black),
+        ("lineWidth", one),
+        ("lineCap", butt),
+        ("lineJoin", miter),
+        ("miterLimit", ten),
+        ("globalAlpha", one),
+        ("imageSmoothingEnabled", yes),
+    ] {
         s.define_str(o, name, v, Attrs { writable: true, enumerable: true, configurable: true })?;
     }
     s.define_str(o, "canvas", this, Attrs { writable: false, enumerable: true, configurable: true })?;
@@ -487,17 +503,12 @@ fn draw<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>,
     let draw = match op {
         Op::Clear => Draw::Fill { path: rect_path(x0, y0, x1, y1), evenodd: false, src: Source::Solid(0), alpha: 1.0, mode: Mode::Clear },
         Op::Fill | Op::Stroke => {
-            let v = s.get_str(this, if matches!(op, Op::Fill) { "fillStyle" } else { "strokeStyle" })?;
-            let text = if matches!(s.type_of(v), bare_js_api::Type::String) { d.string_arg_s(s, v)? } else { String::new() };
-            let Some(c) = style_color(&text) else { return Ok(s.undefined()) };
-            let color = raster2d::premul((c.a as u32) << 24 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32);
+            let Some(color) = solid(d, s, this, op)? else { return Ok(s.undefined()) };
             let alpha = global_alpha::<E>(s, this)?;
             let path = if matches!(op, Op::Fill) {
                 rect_path(x0, y0, x1, y1)
             } else {
-                let lw = s.get_str(this, "lineWidth")?;
-                let lw = if matches!(s.type_of(lw), bare_js_api::Type::Number) { s.to_number(lw)? as f32 } else { 1.0 };
-                let k = if lw.is_finite() && lw > 0.0 { lw / 2.0 } else { 0.5 };
+                let k = half_width::<E>(s, this)?;
                 if rw == 0.0 && rh == 0.0 {
                     return Ok(s.undefined());
                 }
@@ -518,6 +529,264 @@ fn draw<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>,
         }
     };
     push(d, s, this, draw)?;
+    Ok(s.undefined())
+}
+
+/// The color of `fillStyle` (for `Op::Fill`) or `strokeStyle`, premultiplied. `None` for a value that is not a CSS color.
+fn solid<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, op: Op) -> Res<'s, Option<u32>> {
+    let v = s.get_str(this, if matches!(op, Op::Fill) { "fillStyle" } else { "strokeStyle" })?;
+    let text = if matches!(s.type_of(v), bare_js_api::Type::String) { d.string_arg_s(s, v)? } else { String::new() };
+    Ok(style_color(&text).map(|c| raster2d::premul((c.a as u32) << 24 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32)))
+}
+
+/// Half of `lineWidth`. A value that is not a positive number gives half of 1.
+fn half_width<'s, E: Eng>(s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, f32> {
+    let lw = s.get_str(this, "lineWidth")?;
+    let lw = if matches!(s.type_of(lw), bare_js_api::Type::Number) { s.to_number(lw)? as f32 } else { 1.0 };
+    Ok(if lw.is_finite() && lw > 0.0 { lw / 2.0 } else { 0.5 })
+}
+
+// ------------------------------------------------------------------------------------------ paths
+
+/// The current path of a context: its subpaths, each with its points (canvas pixels) and whether it is closed.
+pub(crate) type Path = Vec<(Vec<(f32, f32)>, bool)>;
+
+/// How far a line may be from a curve that it stands for, in pixels.
+const TOLERANCE: f32 = 0.25;
+
+#[derive(Clone, Copy)]
+enum Seg {
+    Begin,
+    Close,
+    Move,
+    Line,
+    Rect,
+    Quad,
+    Cubic,
+    Arc,
+}
+
+/// The last subpath of `p`, made at `at` when there is none.
+fn last(p: &mut Path, at: (f32, f32)) -> &mut Vec<(f32, f32)> {
+    if p.is_empty() {
+        p.push((vec![at], false));
+    }
+    &mut p.last_mut().expect("made").0
+}
+
+/// The cubic curve from the last point of `pts` through `c1` and `c2` to `to`, cut into lines.
+fn cubic(pts: &mut Vec<(f32, f32)>, c1: (f32, f32), c2: (f32, f32), to: (f32, f32)) {
+    let p0 = *pts.last().expect("a point");
+    // The second differences bound how far the curve is from its chords.
+    let dd = ((p0.0 - 2.0 * c1.0 + c2.0).hypot(p0.1 - 2.0 * c1.1 + c2.1)).max((c1.0 - 2.0 * c2.0 + to.0).hypot(c1.1 - 2.0 * c2.1 + to.1));
+    let n = (0.75 * dd / TOLERANCE).sqrt().ceil().clamp(1.0, 1000.0) as usize;
+    for i in 1..=n {
+        let t = i as f32 / n as f32;
+        let u = 1.0 - t;
+        let (a, b, c, e) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        pts.push((a * p0.0 + b * c1.0 + c * c2.0 + e * to.0, a * p0.1 + b * c1.1 + c * c2.1 + e * to.1));
+    }
+}
+
+/// The path calls with `n` numbers. A call with a number that is not finite does nothing, as the standard says.
+fn path<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>, seg: Seg, n: usize) -> Res<'s, Local<'s>> {
+    let mut v = [0f64; 6];
+    for (i, x) in v.iter_mut().enumerate().take(n) {
+        let arg = arg_s::<E>(s, a, i);
+        *x = s.to_number(arg)?;
+    }
+    if v.iter().any(|x| !x.is_finite()) {
+        return Ok(s.undefined());
+    }
+    if matches!(seg, Seg::Arc) && v[2] < 0.0 {
+        return Err(index_size(d, s, "Failed to execute 'arc' on 'CanvasRenderingContext2D'", &format!("The radius provided ({}) is negative.", v[2])));
+    }
+    let ccw = matches!(seg, Seg::Arc) && {
+        let arg = arg_s::<E>(s, a, 5);
+        s.to_boolean(arg)
+    };
+    let el = s.get_str(this, "canvas")?;
+    let node = d.el_s(s, el)?;
+    let mut map = d.canvas_paths.borrow_mut();
+    let p = map.entry(node).or_default();
+    let f = v.map(|x| x as f32);
+    match seg {
+        Seg::Begin => p.clear(),
+        Seg::Close => {
+            if let Some((pts, closed)) = p.last_mut()
+                && let Some(&first) = pts.first()
+            {
+                *closed = true;
+                p.push((vec![first], false));
+            }
+        }
+        Seg::Move => p.push((vec![(f[0], f[1])], false)),
+        Seg::Line => last(p, (f[0], f[1])).push((f[0], f[1])),
+        Seg::Rect => {
+            let (x, y, w, h) = (f[0], f[1], f[2], f[3]);
+            p.push((vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)], true));
+            p.push((vec![(x, y)], false));
+        }
+        Seg::Quad => {
+            let pts = last(p, (f[0], f[1]));
+            let p0 = *pts.last().expect("a point");
+            // The same curve as a cubic.
+            let c1 = (p0.0 + 2.0 / 3.0 * (f[0] - p0.0), p0.1 + 2.0 / 3.0 * (f[1] - p0.1));
+            let c2 = (f[2] + 2.0 / 3.0 * (f[0] - f[2]), f[3] + 2.0 / 3.0 * (f[1] - f[3]));
+            cubic(pts, c1, c2, (f[2], f[3]));
+        }
+        Seg::Cubic => cubic(last(p, (f[0], f[1])), (f[0], f[1]), (f[2], f[3]), (f[4], f[5])),
+        Seg::Arc => {
+            let (cx, cy, r, a0, a1) = (v[0], v[1], v[2], v[3], v[4]);
+            let tau = std::f64::consts::TAU;
+            let sweep = if !ccw && a1 - a0 >= tau {
+                tau
+            } else if ccw && a0 - a1 >= tau {
+                -tau
+            } else if ccw {
+                -(a0 - a1).rem_euclid(tau)
+            } else {
+                (a1 - a0).rem_euclid(tau)
+            };
+            let at = |t: f64| ((cx + r * t.cos()) as f32, (cy + r * t.sin()) as f32);
+            // A line from the last point to the start of the arc.
+            let pts = last(p, at(a0));
+            pts.push(at(a0));
+            let step = 2.0 * (1.0 - TOLERANCE as f64 / r.max(TOLERANCE as f64)).acos();
+            let n = (sweep.abs() / step.max(1e-3)).ceil().clamp(1.0, 1000.0) as usize;
+            pts.extend((1..=n).map(|i| at(a0 + sweep * i as f64 / n as f64)));
+        }
+    }
+    Ok(s.undefined())
+}
+
+/// Add the polygon `pts` to `out` with a positive area, so that the nonzero rule unites all the pieces of a stroke.
+fn piece(out: &mut Vec<(f32, f32)>, mut pts: Vec<(f32, f32)>) {
+    let area: f32 = (0..pts.len()).map(|i| (pts[i], pts[(i + 1) % pts.len()])).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
+    if area < 0.0 {
+        pts.reverse();
+    }
+    if !out.is_empty() {
+        out.push((f32::NAN, f32::NAN));
+    }
+    out.extend(pts);
+}
+
+/// A disc of radius `r` at `c`, as a polygon.
+fn disc(c: (f32, f32), r: f32) -> Vec<(f32, f32)> {
+    let n = (std::f32::consts::PI / (1.0 - TOLERANCE / r).max(-1.0).acos()).ceil().clamp(8.0, 256.0) as usize;
+    (0..n).map(|i| i as f32 * std::f32::consts::TAU / n as f32).map(|t| (c.0 + r * t.cos(), c.1 + r * t.sin())).collect()
+}
+
+/// The polygons of the stroke of `p` with half width `k` (HTML, "trace a path"). Each segment is a box, each join and cap a piece.
+fn outline(p: &Path, k: f32, cap: &str, join: &str, limit: f32) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    let unit = |a: (f32, f32), b: (f32, f32)| {
+        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        ((b.0 - a.0) / l, (b.1 - a.1) / l)
+    };
+    for (pts, closed) in p {
+        // A segment of zero length has no direction.
+        let mut v: Vec<(f32, f32)> = Vec::new();
+        for &q in pts {
+            if v.last() != Some(&q) {
+                v.push(q);
+            }
+        }
+        if *closed && v.len() > 2 && v.first() == v.last() {
+            v.pop();
+        }
+        if v.len() == 1 {
+            // Only a line of zero length has caps: a dot or a square.
+            let c = v[0];
+            match (pts.len() > 1, cap) {
+                (true, "round") => piece(&mut out, disc(c, k)),
+                (true, "square") => piece(&mut out, rect_path(c.0 - k, c.1 - k, c.0 + k, c.1 + k)),
+                _ => {}
+            }
+            continue;
+        }
+        let mut segs: Vec<((f32, f32), (f32, f32))> = v.windows(2).map(|w| (w[0], w[1])).collect();
+        let closed = *closed && v.len() > 2;
+        if closed {
+            segs.push((v[v.len() - 1], v[0]));
+        }
+        let last = segs.len() - 1;
+        for (i, &(a, b)) in segs.iter().enumerate() {
+            let d = unit(a, b);
+            let n = (-d.1 * k, d.0 * k);
+            let (mut a, mut b) = (a, b);
+            if !closed && cap == "square" {
+                if i == 0 {
+                    a = (a.0 - d.0 * k, a.1 - d.1 * k);
+                }
+                if i == last {
+                    b = (b.0 + d.0 * k, b.1 + d.1 * k);
+                }
+            }
+            piece(&mut out, vec![(a.0 + n.0, a.1 + n.1), (b.0 + n.0, b.1 + n.1), (b.0 - n.0, b.1 - n.1), (a.0 - n.0, a.1 - n.1)]);
+        }
+        if !closed && cap == "round" {
+            piece(&mut out, disc(v[0], k));
+            piece(&mut out, disc(v[v.len() - 1], k));
+        }
+        // The joins: at the end of each segment that another follows.
+        for i in 0..if closed { segs.len() } else { last } {
+            let ((a, c), (_, b)) = (segs[i], segs[(i + 1) % segs.len()]);
+            let (d1, d2) = (unit(a, c), unit(c, b));
+            let cross = d1.0 * d2.1 - d1.1 * d2.0;
+            if cross == 0.0 && d1.0 * d2.0 + d1.1 * d2.1 > 0.0 {
+                continue;
+            }
+            if join == "round" {
+                piece(&mut out, disc(c, k));
+                continue;
+            }
+            // The outer side of the turn.
+            let o = if cross > 0.0 { -k } else { k };
+            let (n1, n2) = ((c.0 - d1.1 * o, c.1 + d1.0 * o), (c.0 - d2.1 * o, c.1 + d2.0 * o));
+            let dot = d1.0 * d2.0 + d1.1 * d2.1;
+            // The miter length over half the width is 1 / cos of half the angle between the normals.
+            if join == "miter" && 1.0 + dot > 1e-6 && (2.0 / (1.0 + dot)).sqrt() <= limit {
+                let m = (c.0 + (n1.0 + n2.0 - 2.0 * c.0) / (1.0 + dot), c.1 + (n1.1 + n2.1 - 2.0 * c.1) / (1.0 + dot));
+                piece(&mut out, vec![c, n1, m, n2]);
+            } else {
+                piece(&mut out, vec![c, n1, n2]);
+            }
+        }
+    }
+    out
+}
+
+/// `fill([fillRule])` and `stroke()` of the current path, with the style of the context.
+fn paint_path<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>, op: Op) -> Res<'s, Local<'s>> {
+    let el = s.get_str(this, "canvas")?;
+    let node = d.el_s(s, el)?;
+    let Some(color) = solid(d, s, this, op)? else { return Ok(s.undefined()) };
+    let alpha = global_alpha::<E>(s, this)?;
+    let (path, evenodd) = if matches!(op, Op::Fill) {
+        let a0 = arg_s::<E>(s, a, 0);
+        let evenodd = matches!(s.type_of(a0), bare_js_api::Type::String) && d.string_arg_s(s, a0)? == "evenodd";
+        let map = d.canvas_paths.borrow();
+        let subs = map.get(&node).into_iter().flatten().filter(|(pts, _)| pts.len() > 2);
+        (subs.map(|(pts, _)| pts.as_slice()).collect::<Vec<_>>().join(&(f32::NAN, f32::NAN)), evenodd)
+    } else {
+        let k = half_width::<E>(s, this)?;
+        let mut style = [String::new(), String::new()];
+        for (v, name) in style.iter_mut().zip(["lineCap", "lineJoin"]) {
+            let x = s.get_str(this, name)?;
+            if matches!(s.type_of(x), bare_js_api::Type::String) {
+                *v = d.string_arg_s(s, x)?;
+            }
+        }
+        let ml = s.get_str(this, "miterLimit")?;
+        let ml = if matches!(s.type_of(ml), bare_js_api::Type::Number) { s.to_number(ml)? as f32 } else { 10.0 };
+        let map = d.canvas_paths.borrow();
+        (map.get(&node).map(|p| outline(p, k, &style[0], &style[1], ml)).unwrap_or_default(), false)
+    };
+    if !path.is_empty() {
+        push(d, s, this, Draw::Fill { path, evenodd, src: Source::Solid(color), alpha, mode: Mode::SourceOver })?;
+    }
     Ok(s.undefined())
 }
 
