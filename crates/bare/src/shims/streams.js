@@ -1,4 +1,5 @@
-// `WritableStream`, `TransformStream`, `ReadableStream.prototype.pipeTo` and `pipeThrough`, `TextDecoderStream` and `TextEncoderStream`
+// `WritableStream`, `TransformStream`, `ReadableStream.prototype.pipeTo` and `pipeThrough`, `TextDecoderStream`, `TextEncoderStream`,
+// `ByteLengthQueuingStrategy` and `CountQueuingStrategy`
 // (Streams Standard, Encoding Standard). Made at the first read of one of these names, or at the first call of `pipeTo` or
 // `pipeThrough` (`browser_shims.rs`). The readable side is the host `ReadableStream` (`browser_streams.rs`), so its limits hold for
 // every readable queue here. The writable queue lives in the realm heap, so the heap limits bound it.
@@ -370,7 +371,6 @@
         tsError(t, reason);
         return p;
       }, function () { return startD.p; }, wq);
-      // The host stream reads `size` and refuses a function (`Unsupported`), so it gets only what it can keep.
       t.readable = new RS({
         start: function (c) { t.rctl = c; return startD.p; },
         pull: function () { setBackpressure(t, false); return t.bpChange.p; },
@@ -552,7 +552,36 @@
     get writable() { return brand(TX, this, 'TextEncoderStream').ts.writable; }
   }
 
-  [WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, TextDecoderStream, TextEncoderStream].forEach(function (C) {
+  // ------------------------------------------------------------------------------------------------ queuing strategies
+
+  // The `size` of each strategy is one function of the realm, shared by every instance.
+  var QS = new WeakMap();
+  var byteSize = ({ size(chunk) { return chunk.byteLength; } }).size;
+  var countSize = ({ size() { return 1; } }).size;
+  function strategyInit(init, ctor) {
+    if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') throw new TypeError("Failed to construct '" + ctor + "': The provided value is not of type 'QueuingStrategyInit'");
+    var h = init == null ? undefined : init.highWaterMark;
+    if (h === undefined) throw new TypeError("Failed to construct '" + ctor + "': Required member is undefined: highWaterMark");
+    return Number(h);
+  }
+  function hwmOf(o, what) {
+    if (!QS.has(o)) throw new TypeError('Illegal invocation: this is not a ' + what);
+    return QS.get(o);
+  }
+
+  class ByteLengthQueuingStrategy {
+    constructor(init) { QS.set(this, strategyInit(init, 'ByteLengthQueuingStrategy')); }
+    get highWaterMark() { return hwmOf(this, 'ByteLengthQueuingStrategy'); }
+    get size() { hwmOf(this, 'ByteLengthQueuingStrategy'); return byteSize; }
+  }
+
+  class CountQueuingStrategy {
+    constructor(init) { QS.set(this, strategyInit(init, 'CountQueuingStrategy')); }
+    get highWaterMark() { return hwmOf(this, 'CountQueuingStrategy'); }
+    get size() { hwmOf(this, 'CountQueuingStrategy'); return countSize; }
+  }
+
+  [WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, TextDecoderStream, TextEncoderStream, ByteLengthQueuingStrategy, CountQueuingStrategy].forEach(function (C) {
     Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
     Object.defineProperty(globalThis, C.name, { value: C, writable: true, configurable: true });
   });

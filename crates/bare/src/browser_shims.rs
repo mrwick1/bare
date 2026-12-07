@@ -3,7 +3,7 @@
 //! `WebSocket` and `CloseEvent` (`shims/websocket.js`, the network side in `browser_websocket.rs`), `FileReader` (`shims/filereader.js`),
 //! `FileReaderSync` (`shims/filereadersync.js`, in a worker only),
 //! `speechSynthesis` and the `SpeechSynthesis*` interfaces (`shims/speech.js`, no voices),
-//! `WritableStream`, `TransformStream`, `TextDecoderStream`, `TextEncoderStream` and `ReadableStream.prototype.pipeTo` and `pipeThrough`
+//! `WritableStream`, `TransformStream`, `TextDecoderStream`, `TextEncoderStream`, `ByteLengthQueuingStrategy`, `CountQueuingStrategy` and `ReadableStream.prototype.pipeTo` and `pipeThrough`
 //! (`shims/streams.js`), `CompressionStream` and `DecompressionStream` (`shims/compression.js`, with the native `codec` here), `DataTransfer`, `DataTransferItem`, `DataTransferItemList` and `ClipboardEvent`
 //! (`shims/clipboard.js`; the copy, cut and paste keys use it, see `browser_ui/clipboard.rs`).
 //!
@@ -39,7 +39,7 @@ const SHIMS: [(&[&str], &str, &str); 14] = [
 ];
 
 /// The globals of `shims/streams.js`. `crates/js/src/heap.rs` (`browser_name`) lists the same names.
-const STREAM_NAMES: [&str; 7] = ["WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController", "TextDecoderStream", "TextEncoderStream"];
+const STREAM_NAMES: [&str; 9] = ["WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController", "TextDecoderStream", "TextEncoderStream", "ByteLengthQueuingStrategy", "CountQueuingStrategy"];
 
 /// Make the shim that `name` asks for. Gives whether `name` is one of them.
 #[cold]

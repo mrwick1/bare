@@ -224,7 +224,6 @@ fn explicit_gates_are_unsupported_and_nothing_is_ignored() {
         for (src, what) in [
             ("new ReadableStream({ type: 'bytes' })", "ReadableStream type: \"bytes\" (byte streams and BYOB)"),
             ("new ReadableStream({ autoAllocateChunkSize: 10 })", "ReadableStream autoAllocateChunkSize (byte streams)"),
-            ("new ReadableStream({}, { size: function () { return 1; } })", "ReadableStream strategy.size (custom queuing strategy)"),
             ("new ReadableStream({}).getReader({ mode: 'byob' })", "ReadableStream BYOB reader"),
             ("new ReadableStream({}).getReader().closed", "ReadableStreamDefaultReader.closed"),
             ("new ReadableStream({}).tee()", "ReadableStream tee and async iteration"),
