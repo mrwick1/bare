@@ -37,7 +37,7 @@
     setTimeout(function () { if (s.t === t && s.st === 'running') end(a, s); }, 0);
   }
   function init(a, effect, play) {
-    var s = { st: 'idle', t: 0, rate: 1, id: '', effect: effect, ls: {} };
+    var s = { st: 'idle', t: 0, rate: 1, id: '', effect: effect, ls: {}, start: null };
     fresh(s);
     S.set(a, s);
     if (play) {
@@ -98,8 +98,6 @@
     ready: function () { return P.resolve(this); },
     effect: function () { return st(this).effect; },
     timeline: function () { st(this); return null; },
-    currentTime: function () { return st(this).st === 'idle' ? null : 0; },
-    startTime: function () { st(this); return null; },
     pending: function () { st(this); return false; },
     replaceState: function () { st(this); return 'active'; }
   };
@@ -107,6 +105,9 @@
     Object.defineProperty(proto, n, { get: getters[n], enumerable: true, configurable: true });
   });
   Object.defineProperty(proto, 'playbackRate', { get: function () { return st(this).rate; }, set: function (r) { st(this).rate = +r || 1; }, enumerable: true, configurable: true });
+  // Both are writable, as in a browser: libraries set them on the result of `animate`. The time has no effect here.
+  Object.defineProperty(proto, 'startTime', { get: function () { return st(this).start; }, set: function (v) { st(this).start = v == null ? null : +v; }, enumerable: true, configurable: true });
+  Object.defineProperty(proto, 'currentTime', { get: function () { return st(this).st === 'idle' ? null : 0; }, set: function () { st(this); }, enumerable: true, configurable: true });
   Object.defineProperty(proto, 'id', { get: function () { return st(this).id; }, set: function (v) { st(this).id = String(v); }, enumerable: true, configurable: true });
   ['onfinish', 'oncancel', 'onremove'].forEach(function (n) {
     Object.defineProperty(proto, n, { value: null, writable: true, enumerable: true, configurable: true });

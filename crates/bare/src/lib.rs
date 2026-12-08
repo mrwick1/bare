@@ -284,6 +284,8 @@ mod browser_scrollbar_none_tests;
 #[cfg(test)]
 mod browser_animation_list_tests;
 #[cfg(test)]
+mod browser_animation_time_tests;
+#[cfg(test)]
 mod browser_query_item_tests;
 #[cfg(test)]
 mod browser_style_media_tests;
