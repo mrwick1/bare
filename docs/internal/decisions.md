@@ -1689,7 +1689,7 @@ Layout puts the fragment of an absolute box after the other fragments of its con
 - A page that reads a file with `FileReader` stopped with `ReferenceError`. The upload then did nothing.
 - `FileReader` is `shims/filereader.js`. It runs on `Blob.prototype.arrayBuffer` and `TextDecoder`, and it is made at the first read of its name.
 - `abort` on an idle reader clears `result`. The File API requires this, so the shim follows it.
-- Only UTF-8 works in `readAsText`. The host `TextDecoder` stops other labels with `Unsupported`, which a shim cannot catch.
+- `readAsText` reads UTF-8 and windows-1252 (labels like `latin1` and `ascii`). The host `TextDecoder` throws `RangeError` for other labels, and the shim then reads UTF-8.
 
 ## execCommand core, ported from Ladybird (2026-11-12)
 

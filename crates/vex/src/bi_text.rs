@@ -1,4 +1,5 @@
 //! UTF-8 TextEncoder and TextDecoder. Decoder state holds at most three unfinished bytes.
+//! TextDecoder also decodes windows-1252, the encoding of the "latin1" and "ascii" labels.
 use crate::bi_buffer::{View, instance_proto, make_ctor, plain_proto, range, tag};
 use crate::bi_typed::Element;
 use crate::builtins::{NativeFn, arg};
@@ -15,6 +16,7 @@ pub(crate) static GLOBALS: &[Ent] = &[factory("TextEncoder", encoder), factory("
 const FATAL: i32 = 1;
 const IGNORE_BOM: i32 = 2;
 const BOM_SEEN: i32 = 4;
+const WIN1252: i32 = 8;
 
 fn accessor(rt: &mut Realm, proto: Obj, name: &str, display_name: &'static str, f: NativeFn) {
     let key = Key::Name(rt.intern(name));
@@ -138,19 +140,20 @@ fn decoder_ctor(rt: &mut Realm, _: Value, args: &[Value]) -> R<Value> {
     let options = arg(args, 1);
     let fatal = option(rt, options, "fatal")?;
     let ignore_bom = option(rt, options, "ignoreBOM")?;
-    if !matches!(label.trim_ascii().to_ascii_lowercase().as_str(),
-        "utf-8" | "utf8" | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "x-unicode20utf8")
-    {
-        return range(rt, &format!("The \"{label}\" encoding is not supported"));
-    }
+    let win1252 = match label.trim_ascii().to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "x-unicode20utf8" => false,
+        "ansi_x3.4-1968" | "ascii" | "cp1252" | "cp819" | "csisolatin1" | "ibm819" | "iso-8859-1" | "iso-ir-100" | "iso8859-1"
+        | "iso88591" | "iso_8859-1" | "iso_8859-1:1987" | "l1" | "latin1" | "us-ascii" | "windows-1252" | "x-cp1252" => true,
+        _ => return range(rt, &format!("The \"{label}\" encoding is not supported")),
+    };
     let proto = instance_proto(rt)?;
-    let flags = (i32::from(fatal) * FATAL) | (i32::from(ignore_bom) * IGNORE_BOM);
+    let flags = (i32::from(fatal) * FATAL) | (i32::from(ignore_bom) * IGNORE_BOM) | (i32::from(win1252) * WIN1252);
     rt.buffer_object(proto, K_TEXT_DECODER, &[Value::int(flags), Value::int(0)]).map(Obj::value)
 }
 
 fn decoder_encoding(rt: &mut Realm, this: Value, _: &[Value]) -> R<Value> {
-    brand(rt, this, K_TEXT_DECODER)?;
-    Ok(rt.string("utf-8"))
+    let o = brand(rt, this, K_TEXT_DECODER)?;
+    Ok(rt.string(if flags(rt, o) & WIN1252 != 0 { "windows-1252" } else { "utf-8" }))
 }
 
 fn decoder_fatal(rt: &mut Realm, this: Value, _: &[Value]) -> R<Value> {
@@ -185,6 +188,14 @@ fn decode(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let span = buffer.and_then(|b| rt.byte_range(b));
     work(rt, span.as_ref().map_or(0, |(_, span)| span.len()))?;
     let data = span.map_or(&[][..], |(buf, span)| &rt.buffer_bytes(buf).expect("buffer")[span]);
+    if flags & WIN1252 != 0 {
+        // Every byte is one character, so there is no unfinished byte, no BOM and no error.
+        if data.len() > crate::string::MAX_LEN {
+            return range(rt, "decoded string is too long");
+        }
+        let text: String = data.iter().map(|&b| windows_1252(b)).collect();
+        return Ok(rt.string(&text));
+    }
     let data = if pending.is_empty() {
         Cow::Borrowed(data)
     } else {
@@ -225,6 +236,19 @@ fn decode(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     Ok(rt.string(out))
 }
 
+/// The character of one windows-1252 byte. Only 0x80 to 0x9F differ from Latin-1.
+fn windows_1252(byte: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™',
+        'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ',
+    ];
+    if (0x80..0xA0).contains(&byte) { HIGH[usize::from(byte - 0x80)] } else { char::from(byte) }
+}
+
 #[cfg(test)]
 #[path = "bi_text_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bi_text_latin1_tests.rs"]
+mod latin1_tests;
