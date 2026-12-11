@@ -2,17 +2,60 @@
 // license). Only Intl.NumberFormat of this Node runs here; no page code.
 //   node tools/js/intl_num_gen.mjs > crates/intl/src/intl_num_data.rs
 //
-// A currency that has no entry shows its code and has 2 digits. `space` is true when the locale puts a no-break space
-// between the symbol and the digits (the symbol does not end in a Unicode symbol character).
-const LOCALES = ["en-US", "en", "en-CA", "en-IN", "en-GB"];
+// A currency that has no entry shows its code and has 2 digits. `space` has the spacing bits of the symbol (see `bits`).
+import { LOCALES, ENGLISH } from "./intl_locales.mjs";
 const cur = [...Intl.supportedValuesOf("currency"), "XXX"].sort();
 const part = (loc, c, d, n = 1) => new Intl.NumberFormat(loc, { style: "currency", currency: c, currencyDisplay: d }).formatToParts(n);
 const sym = (loc, c, d) => part(loc, c, d).find((p) => p.type === "currency").value;
-const space = (loc, c, d) => part(loc, c, d).some((p) => p.type === "literal" && p.value === " ");
-const q = (s) => JSON.stringify(s).replace(/[^\x20-\x7e]/g, (ch) => `\\u{${ch.codePointAt(0).toString(16)}}`);
+// Spacing bits of a symbol (ICU currency spacing): 1 when a no-break space goes between the symbol and digits after it (the
+// last character is not a symbol or a space), 2 the same for digits before it (the first character).
+const spaced = (ch) => !/[\p{S}\p{Z}]/u.test(ch);
+const bits = (s) => (spaced([...s].at(-1)) ? 1 : 0) | (spaced([...s][0]) ? 2 : 0);
+const space = (loc, c, d) => {
+  const b = bits(sym(loc, c, d));
+  if (loc === "en-US" && !!(b & 1) !== part(loc, c, d).some((p) => p.type === "literal" && p.value === "\u00a0")) throw new Error(`spacing of ${c}`);
+  return b;
+};
+const q = (s) => JSON.stringify(s).replace(/\\u00([0-9a-f]{2})/g, (_, h) => `\\u{${h}}`).replace(/[^\x20-\x7e]/g, (ch) => `\\u{${ch.codePointAt(0).toString(16)}}`);
 const row = (c, s, sp) => `(${q(c)}, ${q(s)}, ${sp})`;
 
-const base = [], over = [], narrow = [], digits = [];
+// rows come in code order; a stable sort by the locale index keeps it within a locale
+const byLocale = (a, b) => parseInt(a.slice(1)) - parseInt(b.slice(1));
+const base = [], over = [], narrow = [], narrowOver = [], digits = [];
+
+// The text around the digits of a number in a locale: parts joined by U+0001, each a type letter and its text. l literal,
+// m minusSign, p plusSign, % percentSign, c currency, s a no-break space when the symbol needs one, n the number.
+const NUMBER = new Set(["integer", "group", "decimal", "fraction", "nan", "infinity"]);
+function template(loc, o, x) {
+  const code = (ps) => {
+    const out = [];
+    for (const p of ps) {
+      if (NUMBER.has(p.type)) { if (out.at(-1) !== "n") out.push("n"); continue; }
+      const t = { literal: "l", minusSign: "m", plusSign: "p", percentSign: "%", currency: "c" }[p.type];
+      if (!t) throw new Error(`${loc}: part ${p.type}`);
+      out.push(t + (t === "c" ? "" : p.value));
+    }
+    if (out.filter((x) => x === "n").length !== 1) throw new Error(`${loc}: ${JSON.stringify(ps)}`);
+    return out;
+  };
+  const f = (extra) => code(new Intl.NumberFormat(loc, { ...o, ...extra }).formatToParts(x));
+  const t = f({ currencyDisplay: "code" });
+  if (o.style === "currency") {
+    const narrow = f({ currencyDisplay: "narrowSymbol" });
+    if (t.join("\u0001") !== narrow.join("\u0001")) {
+      const i = t.findIndex((v, k) => v !== narrow[k]);
+      if (t[i] !== "l\u00a0" || !(t[i - 1] === "c" || t[i + 1] === "c") || t.length !== narrow.length + 1) throw new Error(`${loc}: spacing ${t} ${narrow}`);
+      t[i] = "s";
+    }
+  }
+  return t.join("\u0001");
+}
+const templates = LOCALES.map((loc) =>
+  [{ style: "decimal" }, { style: "percent" }, { style: "currency", currency: "EUR" }, { style: "currency", currency: "EUR", currencySign: "accounting" }].flatMap((o) => [
+    template(loc, { ...o, signDisplay: "never" }, -1), template(loc, o, -1), template(loc, { ...o, signDisplay: "always" }, 1),
+  ]),
+);
+const nan = LOCALES.map((loc) => new Intl.NumberFormat(loc).format(NaN));
 for (const c of cur) {
   const s = sym("en-US", c, "symbol");
   if (s !== c) base.push(row(c, s, space("en-US", c, "symbol")));
@@ -22,14 +65,18 @@ for (const c of cur) {
   if (d !== 2) digits.push(`(${q(c)}, ${d})`);
   for (const [i, l] of LOCALES.entries()) {
     if (sym(l, c, "symbol") !== s) over.push(`(${i}, ${q(c)}, ${q(sym(l, c, "symbol"))}, ${space(l, c, "symbol")})`);
-    if (sym(l, c, "narrowSymbol") !== n) throw new Error(`narrow symbol of ${c} differs in ${l}`);
+    if (sym(l, c, "narrowSymbol") !== n && ENGLISH.includes(l)) throw new Error(`narrow symbol of ${c} differs in ${l}`);
+    if (sym(l, c, "narrowSymbol") !== n) narrowOver.push(`(${i}, ${q(c)}, ${q(sym(l, c, "narrowSymbol"))}, ${space(l, c, "narrowSymbol")})`);
   }
 }
 const arr = (name, type, rows, doc) => `${doc}\npub const ${name}: [${type}; ${rows.length}] = [\n${rows.map((r) => "    " + r + ",").join("\n")}\n];\n`;
 process.stdout.write(`// Generated by tools/js/intl_num_gen.mjs from Node ${process.version} (ICU ${process.versions.icu}, CLDR ${process.versions.cldr}). Do not edit.
-// Currency data of the English locales (CLDR data, Unicode license: data/unicode/LICENSE.txt). Tables are sorted by code.
+// Currency and number pattern data (CLDR data, Unicode license: data/unicode/LICENSE.txt). Tables are sorted by code.
 
-${arr("SYMBOLS", "(&str, &str, bool)", base, "/// (code, symbol, space) of `currencyDisplay: \"symbol\"` in en-US and en. A code that is not here shows itself.")}
-${arr("SYMBOLS_LOCALE", "(u8, &str, &str, bool)", over, "/// (locale, code, symbol, space) where a locale differs from en-US. The locale is an index of `intl_data::LOCALES`.")}
-${arr("NARROW", "(&str, &str, bool)", narrow, "/// (code, symbol, space) of `currencyDisplay: \"narrowSymbol\"` when it differs from the symbol (the same in all locales).")}
+${arr("SYMBOLS", "(&str, &str, u8)", base, "/// (code, symbol, space) of `currencyDisplay: \"symbol\"` in en-US and en. A code that is not here shows itself.")}
+${arr("SYMBOLS_LOCALE", "(u8, &str, &str, u8)", over.sort(byLocale), "/// (locale, code, symbol, space) where a locale differs from en-US, sorted by locale and code. The locale is an index of\n/// `intl_data::LOCALES`.")}
+${arr("NARROW", "(&str, &str, u8)", narrow, "/// (code, symbol, space) of `currencyDisplay: \"narrowSymbol\"` when it differs from the symbol (the same in the English locales).")}
+${arr("NARROW_LOCALE", "(u8, &str, &str, u8)", narrowOver.sort(byLocale), "/// (locale, code, symbol, space) where the narrow symbol of a locale differs from en-US, sorted by locale and code.")}
+${arr("TEMPLATES", "[&str; 12]", templates.map((t) => "[" + t.map(q).join(", ") + "]"), "/// The text around the number by locale and style (decimal, percent, currency, accounting) * 3 + sign (none, minus, plus).\n/// Parts are joined by U+0001; each is a type letter and its text (see the generator).")}
+${arr("NAN", "&str", nan.map(q), "/// The text of NaN by locale.")}
 ${arr("DIGITS", "(&str, u8)", digits, "/// (code, digits) of the currencies that do not have 2 digits.")}`);

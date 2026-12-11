@@ -58,7 +58,7 @@ fn number_format_reads_options_in_order_and_formats_units() {
         var supported = Intl.NumberFormat.supportedLocalesOf(['en-GB', 'fr', 'EN-gb', 'en-AU']);
         var r = [reads.join(), n === f.format, n(1024.25), supported.join()].join('|');
         "#,
-        "style,unit,digits,grouping|true|1024.3 MB|en-GB,en-AU",
+        "style,unit,digits,grouping|true|1024.3 MB|en-GB,fr,en-AU",
     );
 }
 

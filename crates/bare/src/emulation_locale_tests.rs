@@ -43,9 +43,14 @@ fn a_locale_reads_back_in_navigator_and_intl() {
         assert_eq!(js(&mut b, "new Intl.DateTimeFormat().resolvedOptions().locale"), "en-GB");
         assert_eq!(js(&mut b, "new Intl.DateTimeFormat('en-US', {timeZone: 'UTC'}).resolvedOptions().locale"), "en-US");
         assert_eq!(js(&mut b, "Intl.DateTimeFormat.supportedLocalesOf(['en-GB', 'en-US']).join()"), "en-GB,en-US");
-        // A tag that has no data: the tag is kept in `navigator`, and Intl formats with the en-US data.
+        // A tag that has data: Intl formats with it.
         b.set_emulation(Some(&emu(Some("fr-CA"), None))).unwrap();
         assert_eq!(js(&mut b, "navigator.language + '|' + navigator.languages.join('+')"), "fr-CA|fr-CA+fr");
+        assert_eq!(js(&mut b, "new Intl.NumberFormat().format(1234.5)"), "1\u{a0}234,5");
+        assert_eq!(js(&mut b, "new Intl.DateTimeFormat().resolvedOptions().locale"), "fr-CA");
+        // A tag that has no data: the tag is kept in `navigator`, and Intl formats with the en-US data.
+        b.set_emulation(Some(&emu(Some("sw-KE"), None))).unwrap();
+        assert_eq!(js(&mut b, "navigator.language + '|' + navigator.languages.join('+')"), "sw-KE|sw-KE+sw");
         assert_eq!(js(&mut b, "new Intl.NumberFormat().format(1234.5)"), "1,234.5");
         assert_eq!(js(&mut b, "new Intl.DateTimeFormat().resolvedOptions().locale"), "en-US");
         // A tag with no region has one language.

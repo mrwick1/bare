@@ -92,8 +92,8 @@ thread of that script. Parse-ahead, the fetch threads, the download threads and 
 
 ## 3. Limits found that change the design
 
-1. `Intl` has data for five English locales only. A `locale` of `de-DE` can change `navigator.language`, `Accept-Language`
-   and the tag, but not the format of a number or a date. New locale data costs binary size. It is a separate design.
+1. `Intl` formats dates and numbers in 36 locales (`tools/js/intl_locales.mjs`, added on 2026-12-11). A `locale` with no data
+   changes `navigator.language`, `Accept-Language` and the tag, but Intl formats it as en-US.
 2. There is no `<meta name="viewport">` handling. A real phone lays out a page with no such tag at 980 px. Bare would lay it out at
    the device width. `isMobile` here does not scale the layout viewport.
 3. `window.screen` is constant. With a device it must report the device size.

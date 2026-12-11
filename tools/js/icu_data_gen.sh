@@ -1,5 +1,6 @@
 #!/bin/sh
-# Make crates/intl/src/icu_data: the ICU4X data of bare-js, for the root locale and 5 English locales (en, en-US, en-GB, en-CA, en-IN).
+# Make crates/intl/src/icu_data: the ICU4X data of bare-js. The decimal and plural markers hold every CLDR locale; Bare uses the
+# locales of tools/js/intl_locales.mjs.
 #   cargo install icu4x-datagen --version 2.4.0
 #   tools/js/icu_data_gen.sh
 # It downloads CLDR 49 (about 80 MB, kept in $WORK) and needs the disk, not /tmp: /tmp can be a small tmpfs.

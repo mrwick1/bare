@@ -210,6 +210,10 @@ pub fn initialize<A: Options>(
         4 => SignDisplay::Negative,
         _ => SignDisplay::Auto,
     };
+    // A locale that is not English has no units, notations or currency names: fall back to en-US for them.
+    if f.loc >= icu::ENGLISH && (f.unit != 255 || f.notation != 0 || (f.style == icu::Style::Currency && f.display == 3)) {
+        f.loc = 0;
+    }
     match gate {
         Some(g) => Err(options.unsupported(g)),
         None => Ok(f),

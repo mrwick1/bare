@@ -8,7 +8,7 @@ This file lists the third-party components that `bare` uses, adapts or ships as 
 
 | Component | Where it is used | License | Link |
 | --- | --- | --- | --- |
-| ICU4X: `icu_collator`, `icu_collections`, `icu_decimal`, `icu_locale_core`, `icu_locale_fallback`, `icu_normalizer`, `icu_plurals`, `icu_provider`, `icu_segmenter`, `fixed_decimal` | `crates/intl`: `Intl.NumberFormat`, `Intl.Collator`, `Intl.PluralRules`, `Intl.Segmenter`, `toLocaleString`, `localeCompare`. Baked data of 5 English locales is in `crates/intl/src/icu_data`. | Unicode-3.0 | [ICU4X](https://github.com/unicode-org/icu4x) |
+| ICU4X: `icu_collator`, `icu_collections`, `icu_decimal`, `icu_locale_core`, `icu_locale_fallback`, `icu_normalizer`, `icu_plurals`, `icu_provider`, `icu_segmenter`, `fixed_decimal` | `crates/intl`: `Intl.NumberFormat`, `Intl.Collator`, `Intl.PluralRules`, `Intl.Segmenter`, `toLocaleString`, `localeCompare`. Baked data is in `crates/intl/src/icu_data`. Bare formats dates and numbers in the 36 locales of `tools/js/intl_locales.mjs`. | Unicode-3.0 | [ICU4X](https://github.com/unicode-org/icu4x) |
 | ICU4X `icu_properties` (compiled data) | `crates/vex` (the Vex engine) | Unicode-3.0 | [ICU4X](https://github.com/unicode-org/icu4x) |
 | ICU4X `icu_segmenter` (compiled data) | `crates/layout`: grapheme boundaries. Layout copies no ICU code or data file. | Unicode-3.0 | [ICU4X](https://github.com/unicode-org/icu4x) |
 | `color` 0.3.3 (feature `libm`) | `crates/css`: color-space conversion and modern color parsing | Apache-2.0 OR MIT | [crates.io](https://crates.io/crates/color/0.3.3) |

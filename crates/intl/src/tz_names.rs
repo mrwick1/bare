@@ -74,6 +74,9 @@ fn offset_name(off: i32, long: bool) -> String {
 /// The name of kind `kind` for zone `zone` (as given) at offset `off` seconds, in locale `loc` (an index in `intl::LOCALES`).
 pub fn name(zone: &str, off: i32, kind: u8, loc: u8) -> String {
     let long_kind = matches!(kind, LONG | LONG_OFFSET | LONG_GENERIC);
+    if loc >= crate::intl_data::ENGLISH {
+        return local_name(zone, off, kind, loc);
+    }
     if is_utc_name(zone) {
         return match kind {
             SHORT => "UTC".into(),
@@ -105,6 +108,26 @@ pub fn name(zone: &str, off: i32, kind: u8, loc: u8) -> String {
         }
     }
     offset_name(off, long_kind)
+}
+
+/// The name of a zone in a locale that is not English: the names of UTC, else the offset form of the locale (`GMT+7`,
+/// `UTC+05:30`). ICU has a name for many zones (`MEZ`, `Westindonesische Zeit`); bare writes the offset for them.
+#[cold]
+#[inline(never)]
+fn local_name(zone: &str, off: i32, kind: u8, loc: u8) -> String {
+    let f = &crate::intl_data::ZONE_FORM[loc as usize];
+    let long = matches!(kind, LONG | LONG_OFFSET | LONG_GENERIC);
+    if is_utc_name(zone) && matches!(kind, SHORT | LONG) {
+        return f[18 + long as usize].into();
+    }
+    let m = off.abs() / 60;
+    if m == 0 {
+        return f[17].into();
+    }
+    let [pre, sign, suf, after] = [0, 1, 2, 3].map(|i| f[(long as usize * 2 + (off < 0) as usize) * 4 + i]);
+    let hours = if long { format!("{:02}", m / 60) } else { (m / 60).to_string() };
+    let minutes = if long || m % 60 != 0 { format!("{}{:02}{after}", f[16], m % 60) } else { String::new() };
+    format!("{pre}{sign}{hours}{minutes}{suf}")
 }
 
 pub fn is_utc_name(s: &str) -> bool {

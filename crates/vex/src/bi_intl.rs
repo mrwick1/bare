@@ -49,6 +49,9 @@ mod supported_values_tests;
 #[cfg(test)]
 #[path = "bi_intl_number_locale_tests.rs"]
 mod number_locale_tests;
+#[cfg(test)]
+#[path = "bi_intl_locales_tests.rs"]
+mod locales_tests;
 
 pub(crate) static GLOBALS: &[Ent] = &[factory("Intl", namespace)];
 
@@ -164,7 +167,7 @@ fn constructor<const K: usize>(rt: &mut Realm) -> Value {
     let ctor = make_ctor(rt, NAMESPACES[K], (K == LOCALE) as u8, construct::<K>, proto);
     if K != LOCALE {
         // Each constructor has its own function object.
-        rt.method(ctor, "supportedLocalesOf", 1, supported_locales);
+        rt.method(ctor, "supportedLocalesOf", 1, supported_locales::<K>);
     }
     let methods: &[Ent] = match K {
         COLL => late_table![getter("compare", "get compare", compare_get)],
@@ -206,7 +209,7 @@ pub(crate) fn date_locale_text(rt: &mut Realm, t: f64, kind: u8, locales_arg: Va
         Some(t) if locales_arg.is_undefined() => vec![t],
         _ => locales(rt, locales_arg)?,
     };
-    let loc = tags.iter().find_map(|t| intl::lookup(t)).unwrap_or(0);
+    let loc = tags.iter().find_map(|t| lookup::<DATE>(t)).unwrap_or(0);
     let need = [date::DATE | date::TIME, date::DATE, date::TIME][kind as usize];
     let f = date::new(&mut Reader::new(rt, options, TAGS[DATE])?, loc, &tags, (need, need))?;
     date::text(rt, &f, t, None)
@@ -333,10 +336,16 @@ impl Options for Reader<'_> {
     fn unsupported(&mut self, feature: &'static str) -> Value { range(self.rt, feature) }
 }
 
-fn supported_locales(rt: &mut Realm, _: Value, args: &[Value]) -> R<Value> {
+/// The locale of constructor `K` for `tag`. Dates, numbers, plural rules and segmenters have every locale of `intl::LOCALES`;
+/// the other constructors write English text, so they have the English locales only.
+fn lookup<const K: usize>(tag: &str) -> Option<u8> {
+    intl::lookup(tag).filter(|&i| matches!(K, DATE | NUMBER | PLURAL | SEGMENTER) || i < intl::ENGLISH)
+}
+
+fn supported_locales<const K: usize>(rt: &mut Realm, _: Value, args: &[Value]) -> R<Value> {
     let tags = locales(rt, arg(args, 0))?;
     Reader::new(rt, arg(args, 1), "supportedLocalesOf")?.locale_matcher()?;
-    let values: Vec<_> = tags.iter().filter(|s| intl::lookup(s).is_some()).map(|s| rt.string(s)).collect();
+    let values: Vec<_> = tags.iter().filter(|s| lookup::<K>(s).is_some()).map(|s| rt.string(s)).collect();
     Ok(rt.new_array(&values))
 }
 
@@ -346,7 +355,7 @@ fn collator(options: &mut Reader<'_>, tags: &[String]) -> R<icu::CollKey> {
     let collation = options.unicode_type("collation")?;
     let mut numeric = options.boolean("numeric")?;
     let mut case_first = options.read("caseFirst", CASE_FIRST)?.map(|i| [1, 2, 0][i as usize]);
-    if let Some(tag) = tags.iter().find(|s| intl::lookup(s).is_some()) {
+    if let Some(tag) = tags.iter().find(|s| lookup::<COLL>(s).is_some()) {
         if let Some(v) = intl::loc_keyword(tag, "kn") {
             numeric.get_or_insert(v != "false");
         }
@@ -385,7 +394,7 @@ fn construct<const K: usize>(rt: &mut Realm, _: Value, args: &[Value]) -> R<Valu
         Some(t) if a0.is_undefined() => vec![t],
         _ => locales(rt, a0)?,
     };
-    let loc = tags.iter().find_map(|t| intl::lookup(t)).unwrap_or(0);
+    let loc = tags.iter().find_map(|t| lookup::<K>(t)).unwrap_or(0);
     let mut opts = Reader::new(rt, arg(args, 1), TAGS[K])?;
     let data = match K {
         COLL => Format::Collator(collator(&mut opts, &tags)?),
@@ -522,7 +531,7 @@ pub(crate) fn locale_compare(rt: &mut Realm, this: Value, args: &[Value]) -> R<V
 /// `Number.prototype.toLocaleString` with locales or options: format `x` as `new Intl.NumberFormat(locales, options)` does.
 pub(crate) fn number_locale_string(rt: &mut Realm, x: f64, args: &[Value]) -> R<Value> {
     let tags = locales(rt, arg(args, 0))?;
-    let loc = tags.iter().find_map(|t| intl::lookup(t)).unwrap_or(0);
+    let loc = tags.iter().find_map(|t| lookup::<NUMBER>(t)).unwrap_or(0);
     let mut opts = Reader::new(rt, arg(args, 1), TAGS[NUMBER])?;
     opts.locale_matcher()?;
     let nu = opts.unicode_type("numberingSystem")?;
@@ -744,7 +753,7 @@ fn plural_resolved(rt: &mut Realm, this: Value, _: &[Value]) -> R<Value> {
     for (key, n) in digits {
         property(rt, object, key, Value::int(n as i32));
     }
-    let names: Vec<_> = rt.intl_state().icu.plural_categories(ordinal).into_iter().map(|c| rt.string(c)).collect();
+    let names: Vec<_> = rt.intl_state().icu.plural_categories(f.loc, ordinal).into_iter().map(|c| rt.string(c)).collect();
     let list = rt.new_array(&names);
     property(rt, object, "pluralCategories", list);
     property(rt, object, "roundingIncrement", Value::int(1));

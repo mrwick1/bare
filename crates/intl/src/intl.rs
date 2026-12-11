@@ -1,14 +1,16 @@
-//! English date and time formatting for `Intl.DateTimeFormat` and `Date.prototype.toLocale*String`. Pure functions: the
-//! builtins are in `eval_intl.rs`, the zones in `tz.rs`.
+//! Date and time formatting for `Intl.DateTimeFormat` and `Date.prototype.toLocale*String`. Pure functions: the builtins
+//! are in `bi_intl_date.rs`, the zones in `tz.rs`.
 //!
-//! - Locales: `en`, `en-US`, `en-CA`, `en-IN` and `en-GB`, with the patterns and names of ICU (`intl_data.rs`, made by
-//!   `tools/js/intl_gen.mjs` from Node's ICU). Lookup drops subtags from the right (`en-AU` is `en`). A locale with no match
-//!   falls back to `en-US`, as ECMA-402 allows when a locale is not available.
+//! - Locales: `LOCALES` (`tools/js/intl_locales.mjs`), with the patterns and names of ICU (`intl_data.rs`, made by
+//!   `tools/js/intl_gen.mjs` from Node's ICU). The first `ENGLISH` locales have data for every constructor; the others for
+//!   dates, numbers and plural rules only. Lookup drops subtags from the right (`en-AU` is `en`). A locale with no match falls
+//!   back to `en-US`, as ECMA-402 allows when a locale is not available.
 //! - A pattern comes from tables, not from a pattern generator: a date pattern for each set of date fields, a time pattern
-//!   for each set of time fields and hour cycle, a joiner between them (", " or " at "), and the whole pattern for the 576
-//!   pairs that are not date + joiner + time (ICU has a better match for them, like "Fri 3:04 AM").
+//!   for each set of time fields and hour cycle, the glue between them (", ", " at ", or text before and after), and the whole
+//!   pattern for the pairs that the glue does not give (ICU has a better match for them, like "Fri 3:04 AM").
 
 use crate::intl_data::*;
+pub use crate::intl_data::ENGLISH;
 
 /// The calendar fields of a time value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,12 +66,12 @@ pub struct Extras<'a> {
     pub fsd: u8,
 }
 
-/// A resolved pattern: one pattern, or a date pattern, a joiner and a time pattern.
+/// A resolved pattern: one pattern, or a date pattern, a glue and a time pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pattern {
     first: u16,
     second: u16,
-    /// 0: `first` only, 1: ", ", 2: " at "
+    /// 0: `first` only; else 1 + a value of `JOIN` (an index of `JOINERS`, plus 0x80 when the time comes first)
     join: u8,
     /// What goes before the time zone name that follows the pattern: 0 no name, 1 " ", 2 ", ", 3 " at ".
     zone: u8,
@@ -110,9 +112,10 @@ pub enum Gate {
     Era,
 }
 
-/// The index of locale `tag` (canonical) by lookup, or `None` when nothing matches.
+/// The index of locale `tag` (canonical) by lookup, or `None` when nothing matches. `zh-Hant` is `zh-TW`.
 pub fn lookup(tag: &str) -> Option<u8> {
-    let mut t = tag;
+    let hant = tag.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("zh-Hant")) && tag.as_bytes().get(7).is_none_or(|&c| c == b'-');
+    let mut t = if hant { "zh-TW" } else { tag };
     loop {
         if let Some(i) = LOCALES.iter().position(|l| l.eq_ignore_ascii_case(t)) {
             return Some(i as u8);
@@ -383,7 +386,7 @@ pub fn resolve(loc: u8, r: &Request) -> Pattern {
             let key = (l as u32) << 16 | (d as u32) << 7 | t as u32;
             match EXCEPT.binary_search_by_key(&key, |e| e.0) {
                 Ok(i) => Pattern { first: EXCEPT[i].1, second: 0, join: 0, zone: zone(1) },
-                Err(_) => Pattern { first: DATE[l][d], second: TIME[l][t], join: JOIN[l][d] + 1, zone: zone(1) },
+                Err(_) => Pattern { first: DATE[l][d], second: TIME[l][t], join: JOIN[l][d].wrapping_add(1), zone: zone(1) },
             }
         }
     }
@@ -395,10 +398,11 @@ fn pool(i: u16) -> &'static str {
 
 /// The pieces of a pattern in order: `Ok((letter, width))` for a field, `Err(text)` for a literal.
 fn pieces(p: Pattern) -> impl Iterator<Item = Result<(u8, u8), &'static str>> {
-    let join = [None, Some(", "), Some(" at ")][p.join as usize];
-    let first = Tokens(pool(p.first));
-    let rest = join.map(|j| std::iter::once(Err(j)).chain(Tokens(pool(p.second)))).into_iter().flatten();
-    first.chain(rest)
+    let glue = (p.join != 0).then(|| JOINERS[(p.join - 1) as usize & 0x7f]).unwrap_or(["", "", ""]);
+    let (a, b) = if p.join > 0x80 { (p.second, p.first) } else { (p.first, p.second) };
+    let lit = |t: &'static str| (!t.is_empty()).then_some(Err(t));
+    let rest = (p.join != 0).then(|| lit(glue[1]).into_iter().chain(Tokens(pool(b))).chain(lit(glue[2]))).into_iter().flatten();
+    lit(glue[0]).into_iter().chain(Tokens(pool(a))).chain(rest)
 }
 
 struct Tokens(&'static str);
@@ -436,9 +440,9 @@ pub fn shown(p: Pattern) -> (Vec<(&'static str, &'static str)>, Option<u8>) {
             _ => "long",
         };
         let i = match c {
-            b'w' => 0,
+            b'w' | b'c' | b'e' => 0,
             b'y' => 1,
-            b'M' => 2,
+            b'M' | b'L' | b'O' => 2,
             b'd' => 3,
             b'h' | b'K' | b'H' | b'k' => {
                 hc = Some(match c { b'K' => 0, b'h' => 1, b'H' => 2, _ => 3 });
@@ -457,7 +461,7 @@ pub fn shown(p: Pattern) -> (Vec<(&'static str, &'static str)>, Option<u8>) {
 /// Format local fields `t` with pattern `p` of locale `loc` into `out`. `parts` gets the type and the end of each part
 /// (adjacent literals are one part).
 pub fn format(loc: u8, p: Pattern, t: &Fields, ex: &Extras, out: &mut String, mut parts: Option<&mut Vec<(Part, usize)>>) -> Result<(), Gate> {
-    let names = crate::packed::pack_table!(NAMES, 59, (), |i| (NAMES[i], ()));
+    let names = crate::packed::pack_table!(NAMES, 197, (), |i| (NAMES[i], ()));
     let name = |col| names.text(LOCALE_NAMES[loc as usize] as usize, col);
     for x in pieces(p) {
         let kind = match x {
@@ -484,8 +488,9 @@ pub fn format(loc: u8, p: Pattern, t: &Fields, ex: &Extras, out: &mut String, mu
                     out.push_str(&v.to_string());
                 };
                 match c {
-                    b'w' => {
-                        out.push_str(name(36 + (text(0) * 7) + t.weekday as usize));
+                    b'w' | b'c' | b'e' => {
+                        let base = match c { b'w' => 36, b'c' => 131, _ => 152 };
+                        out.push_str(name(base + text(0) * 7 + t.weekday as usize));
                         Part::Weekday
                     }
                     b'y' => {
@@ -495,8 +500,9 @@ pub fn format(loc: u8, p: Pattern, t: &Fields, ex: &Extras, out: &mut String, mu
                         num(out, if w == b'2' { t.year % 100 } else { t.year });
                         Part::Year
                     }
-                    b'M' => {
-                        if w == b'1' || w == b'2' { num(out, t.month + 1) } else { out.push_str(name(text(0) * 12 + t.month as usize)) }
+                    b'M' | b'L' | b'O' => {
+                        let base = match c { b'M' => 0, b'L' => 59, _ => 95 };
+                        if w == b'1' || w == b'2' { num(out, t.month + 1) } else { out.push_str(name(base + text(0) * 12 + t.month as usize)) }
                         Part::Month
                     }
                     b'd' => {
@@ -517,7 +523,7 @@ pub fn format(loc: u8, p: Pattern, t: &Fields, ex: &Extras, out: &mut String, mu
                         if ex.fsd == 0 {
                             Part::Second
                         } else {
-                            fraction(ex.fsd, t.ms, out, parts.as_deref_mut());
+                            fraction(FRACTION[loc as usize], ex.fsd, t.ms, out, parts.as_deref_mut());
                             Part::FractionalSecond
                         }
                     }
@@ -527,6 +533,10 @@ pub fn format(loc: u8, p: Pattern, t: &Fields, ex: &Extras, out: &mut String, mu
                     }
                     b'a' => {
                         out.push_str(name(57 + (t.hour >= 12) as usize));
+                        Part::DayPeriod
+                    }
+                    b'B' => {
+                        out.push_str(name(173 + t.hour as usize));
                         Part::DayPeriod
                     }
                     _ => return Err(Gate::ZoneName),
@@ -540,14 +550,14 @@ pub fn format(loc: u8, p: Pattern, t: &Fields, ex: &Extras, out: &mut String, mu
     Ok(())
 }
 
-/// ".ddd" after the seconds: the part of the seconds, the point, then the digits (the caller pushes their part).
+/// ".ddd" after the seconds: the part of the seconds, the separator `sep`, then the digits (the caller pushes their part).
 #[cold]
 #[inline(never)]
-fn fraction(digits: u8, ms: i64, out: &mut String, parts: Option<&mut Vec<(Part, usize)>>) {
+fn fraction(sep: &str, digits: u8, ms: i64, out: &mut String, parts: Option<&mut Vec<(Part, usize)>>) {
     if let Some(ps) = parts {
-        ps.extend([(Part::Second, out.len()), (Part::Literal, out.len() + 1)]);
+        ps.extend([(Part::Second, out.len()), (Part::Literal, out.len() + sep.len())]);
     }
-    out.push('.');
+    out.push_str(sep);
     out.push_str(&format!("{ms:03}")[..digits as usize]);
 }
 

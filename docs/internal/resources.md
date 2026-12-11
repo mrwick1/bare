@@ -2470,7 +2470,7 @@ The live staging dashboard calls `Number.prototype.toLocaleString` with `en-IN` 
 Crates and data (ICU4X 2.4, Unicode-3.0 license):
 
 - Crates: `icu_decimal` (digits, grouping), `icu_plurals`, `icu_collator`, `fixed_decimal` (exact decimals and rounding), `icu_locale_core`. All are used with `default-features = false`, so no compiled data is linked.
-- Data: `crates/intl/src/icu_data` is made by `tools/js/icu_data_gen.sh` (icu4x-datagen 2.4.0, CLDR 49). It holds the 5 English locales of `intl.rs` and the root. The collator reads the root collation: English has no tailoring. The Chinese and other tailorings are dropped. The data is 836 KB of source. The NFKD tables and the NFC composition table (160 KB) were added for `normalize("NFKC")` and `normalize("NFKD")`. The release `bare-mcp` binary grew by 104,992 B (+0.57%, 18,313,440 B to 18,418,432 B, unstripped, measured 2026-11-12).
+- Data: `crates/intl/src/icu_data` is made by `tools/js/icu_data_gen.sh` (icu4x-datagen 2.4.0, CLDR 49). Its decimal and plural markers hold every CLDR locale; Bare uses the 36 locales of `tools/js/intl_locales.mjs` (see "Non-English locales" below). The collator reads the root collation: English has no tailoring. The Chinese and other tailorings are dropped. The data is 836 KB of source. The NFKD tables and the NFC composition table (160 KB) were added for `normalize("NFKC")` and `normalize("NFKD")`. The release `bare-mcp` binary grew by 104,992 B (+0.57%, 18,313,440 B to 18,418,432 B, unstripped, measured 2026-11-12).
 - Currency symbols and digits are not in ICU4X (its currency formatter is unstable). `tools/js/intl_num_gen.mjs` makes `intl_num_data.rs` from the ICU 77 data of Node 22.18. It has 22 symbols, 87 narrow symbols and the non-2-digit currencies.
 - Compact notation needs the unstable `CompactDecimalFormatter`. It is a gate.
 
@@ -2561,6 +2561,24 @@ Validation:
 - `cargo test --workspace --release` passes. The checks `eval`, `number`, `builtins`, `date`, `math`, `class`, `intl_num`, `arrobj`, `reflect`, `sc`, `weak`, `tagged`, `generator`, `async`, `promise` and `stringify` match Node. `parse_check.sh` fails with `ERR_MODULE_NOT_FOUND` in Node before it runs our code. It was not run on main.
 
 Limits: one machine, under load. The live staging page was not run on this build. Locales other than the 5 English ones were not tested.
+
+### Non-English locales
+
+Added on 2026-12-11. `tools/js/intl_locales.mjs` lists 36 locales: the 5 English ones, then ar, cs, da, de, el, es, es-MX, fi, fr,
+fr-CA, he, hi, hu, id, it, ja, ko, ms, nb, nl, pl, pt, pt-PT, ro, ru, sv, tr, uk, vi, zh and zh-TW. `zh-Hant` maps to zh-TW.
+
+- Data: `intl_gen.mjs` and `intl_num_gen.mjs` read Node 22.18 (ICU 77.1, CLDR 47). Dates hold the patterns, up to 3 name sets
+  for months and weekdays, flexible day periods (zh-TW), the glue of date and time, and an offset form for zone names. Numbers
+  hold a part template for each style and sign, the currency symbols and the spacing of the symbol.
+- Left out: th (Buddhist calendar), bn and fa (native digits).
+- Cost: the stripped release `bare-mcp` grows by 239,584 B (+0.61%, 39,126,672 B to 39,366,256 B, measured 2026-12-11).
+- Fallbacks to en-US: `RelativeTimeFormat`, `ListFormat`, `DisplayNames` and `Collator` (English text only); a
+  `DateTimeFormat` with `timeZoneName`; a `NumberFormat` with `style: "unit"`, a notation other than standard, or
+  `currencyDisplay: "name"`.
+- Deviations: a zone name other than UTC is the localized offset (`GMT+7`), not a name such as `MEZ`. A tag with a region
+  resolves to its language (`id-ID` gives `id`). Plural rules are CLDR 49 (ICU4X data): vi cardinal and es ordinal have a
+  "one" rule that Node 22 lacks.
+- Validation: 1,953 Node cases (`tools/fixtures/js/intl-locales-cases.txt`, `bi_intl_locales_tests.rs`).
 
 ## HTMLElement.dataset and host named properties
 
