@@ -60,6 +60,10 @@ pub(super) fn new(o: &mut Reader<'_>, loc: u8, tags: &[String], (required, defau
     let fraction = o.number_option(digits, "fractionalSecondDigits", 1.0, 3.0)?.unwrap_or(0) as u8;
     let mut zone_kind = width(o, "timeZoneName", &tz_names::KINDS)?;
     r.zone = zone_kind != 0;
+    // A locale that is not English has no zone names and no rules to add one: `timeZoneName` falls back to en-US.
+    let english = r.zone && loc >= intl::ENGLISH;
+    let loc = if english { 0 } else { loc };
+    let (hc, want_gregory, want_latn) = if english { (None, false, false) } else { (hc, want_gregory, want_latn) };
     o.read("formatMatcher", &["basic", "best fit"])?;
     r.date_style = width(o, "dateStyle", STYLES)?;
     r.time_style = width(o, "timeStyle", STYLES)?;

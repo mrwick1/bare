@@ -2,16 +2,18 @@
 //! `Number.prototype.toLocaleString` and `String.prototype.localeCompare`. Pure functions: the builtins are in
 //! `eval_intl_num.rs`.
 //!
-//! - Locales: the 5 English locales of `intl.rs`. ICU4X loads the digits, the separators and the grouping sizes of the
-//!   locale (`en-IN` groups 3 then 2). The sign, the percent sign and the currency patterns are the same in these 5 locales, so
-//!   this file writes them.
+//! - Locales: the locales of `intl.rs`. ICU4X loads the digits, the separators and the grouping sizes of the locale (`en-IN`
+//!   groups 3 then 2). The sign, the percent sign and the currency patterns are the same in the 5 English locales, so this file
+//!   writes them. The other locales take the text around the digits from `TEMPLATES` (`tools/js/intl_num_gen.mjs`), and have
+//!   no units, compact or scientific notation, or currency names: their formatters fall back to en-US for these.
 //! - Rounding is ECMA-402 `FormatNumericToString`, done on the shortest decimal digits of the double, as ICU does (1.005 is
 //!   "1.01"). A string argument keeps its exact decimal digits.
 //! - Collation: the root collation (the English tailoring is empty).
 //! - Data: ICU4X compiled data. The choice and its measurements are in `docs/internal/resources.md`.
 
+pub use crate::intl_data::ENGLISH;
 use crate::intl_data::LOCALES;
-use crate::intl_num_data::{DIGITS, NARROW, SYMBOLS, SYMBOLS_LOCALE};
+use crate::intl_num_data::{DIGITS, NAN, NARROW, NARROW_LOCALE, SYMBOLS, SYMBOLS_LOCALE, TEMPLATES};
 use crate::packed::pack_table;
 use fixed_decimal::{Decimal, Sign, SignDisplay, SignedRoundingMode, UnsignedRoundingMode};
 use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
@@ -117,39 +119,45 @@ pub fn currency_digits(code: &str) -> u8 {
     table.search_by(|(a, _)| a.cmp(&key)).map_or(2, |i| table.meta(i).1)
 }
 
-/// The text of a currency and whether a no-break space separates it from the digits.
-fn currency_text(loc: u8, code: &str, display: u8) -> (&str, bool) {
+/// The text of a currency and its spacing bits: 1 when a no-break space separates it from digits after it, 2 from digits
+/// before it.
+fn currency_text(loc: u8, code: &str, display: u8) -> (&str, u8) {
     if display == CODE {
-        return (code, true);
+        return (code, 3);
     }
-    let Ok(key) = <[u8; 3]>::try_from(code.as_bytes()) else { return (code, true) };
-    let narrow = pack_table!(NARROW, 1, ([u8; 3], bool), |i| {
+    let Ok(key) = <[u8; 3]>::try_from(code.as_bytes()) else { return (code, 3) };
+    if display == NARROW_SYMBOL && loc >= ENGLISH {
+        let local = pack_table!(NARROW_LOCALE, 1, (u8, [u8; 3], u8), |i| {
+            let (locale, code, text, space) = NARROW_LOCALE[i];
+            ([text], (locale, currency_key(code), space))
+        });
+        if let Some(i) = local.search_by(|(l, c, _)| (l, c).cmp(&(loc, key))) {
+            return (local.text(i, 0), local.meta(i).2);
+        }
+    }
+    let narrow = pack_table!(NARROW, 1, ([u8; 3], u8), |i| {
         let (code, text, space) = NARROW[i];
         ([text], (currency_key(code), space))
     });
     if display == NARROW_SYMBOL && let Some(i) = narrow.search_by(|(a, _)| a.cmp(&key)) {
         return (narrow.text(i, 0), narrow.meta(i).1);
     }
-    // the narrow symbol is the same in every locale here (the generator checks it)
-    let local = pack_table!(SYMBOLS_LOCALE, 1, (u8, [u8; 3], bool), |i| {
+    // the narrow symbol of an English locale is the one of en-US (the generator checks it)
+    let local = pack_table!(SYMBOLS_LOCALE, 1, (u8, [u8; 3], u8), |i| {
         let (locale, code, text, space) = SYMBOLS_LOCALE[i];
         ([text], (locale, currency_key(code), space))
     });
-    if display != NARROW_SYMBOL
-        && let Some(i) = (0..local.len()).find(|&i| {
-            let (locale, currency, _) = local.meta(i);
-            locale == loc && currency == key
-        }) {
+    if display != NARROW_SYMBOL && let Some(i) = local.search_by(|(l, c, _)| (l, c).cmp(&(loc, key))) {
         return (local.text(i, 0), local.meta(i).2);
     }
-    let symbols = pack_table!(SYMBOLS, 1, ([u8; 3], bool), |i| {
+    let symbols = pack_table!(SYMBOLS, 1, ([u8; 3], u8), |i| {
         let (code, text, space) = SYMBOLS[i];
         ([text], (currency_key(code), space))
     });
     if let Some(i) = symbols.search_by(|(a, _)| a.cmp(&key)) {
         return (symbols.text(i, 0), symbols.meta(i).1);
     }
-    (code, true)
+    (code, 3)
 }
 
 // ------------------------------------------------------------ numbers
@@ -308,7 +316,7 @@ impl PartsWrite for Sink<'_, '_> {
     }
 }
 
-/// ICU4X data for the 5 English locales and the root collation, made by `tools/js/icu_data_gen.sh`.
+/// ICU4X data for the locales of `intl_data::LOCALES` and the root collation, made by `tools/js/icu_data_gen.sh`.
 #[allow(unsafe_code, dead_code, unused_imports, clippy::all)]
 mod baked {
     include!("icu_data/mod.rs");
@@ -326,18 +334,23 @@ pub fn normalize_compat(s: &str, compose: bool) -> String {
     }
 }
 
-/// Formatters that the evaluator makes once and keeps: a decimal formatter for each locale and grouping, and the plural rules.
+/// Formatters that the evaluator makes once and keeps: a decimal formatter for each locale and grouping, and the plural rules
+/// for each locale and type.
 #[derive(Default)]
 pub struct Cache {
-    dec: [[Option<DecimalFormatter>; 4]; LOCALES.len()],
-    plurals: [Option<PluralRules>; 2],
+    dec: Vec<((u8, Grouping), DecimalFormatter)>,
+    plurals: Vec<(u8, bool, PluralRules)>,
     colls: Vec<(CollKey, Rc<Collator>)>,
 }
 
 fn icu_locale(loc: u8) -> &'static Locale {
     // This order matches intl_data::LOCALES.
     static ICU_LOCALES: [Locale; LOCALES.len()] = [
-        locale!("en-US"), locale!("en"), locale!("en-CA"), locale!("en-IN"), locale!("en-GB"),
+        locale!("en-US"), locale!("en"), locale!("en-CA"), locale!("en-IN"), locale!("en-GB"), locale!("ar"), locale!("cs"),
+        locale!("da"), locale!("de"), locale!("el"), locale!("es"), locale!("es-MX"), locale!("fi"), locale!("fr"), locale!("fr-CA"),
+        locale!("he"), locale!("hi"), locale!("hu"), locale!("id"), locale!("it"), locale!("ja"), locale!("ko"), locale!("ms"),
+        locale!("nb"), locale!("nl"), locale!("pl"), locale!("pt"), locale!("pt-PT"), locale!("ro"), locale!("ru"), locale!("sv"),
+        locale!("tr"), locale!("uk"), locale!("vi"), locale!("zh"), locale!("zh-TW"),
     ];
     &ICU_LOCALES[loc as usize]
 }
@@ -353,10 +366,68 @@ fn strategy(g: Grouping) -> GroupingStrategy {
 
 impl Cache {
     fn decimal(&mut self, loc: u8, g: Grouping) -> &DecimalFormatter {
-        self.dec[loc as usize][g as usize].get_or_insert_with(|| {
-            // the baked data has the 5 locales of `LOCALES`; a failure here is a build error
-            DecimalFormatter::try_new_unstable(&Baked, icu_locale(loc).into(), strategy(g).into()).expect("baked decimal data")
-        })
+        let i = match self.dec.iter().position(|(k, _)| *k == (loc, g)) {
+            Some(i) => i,
+            None => {
+                // the baked data has the locales of `LOCALES`; a failure here is a build error
+                let d = DecimalFormatter::try_new_unstable(&Baked, icu_locale(loc).into(), strategy(g).into()).expect("baked decimal data");
+                self.dec.push(((loc, g), d));
+                self.dec.len() - 1
+            }
+        };
+        &self.dec[i].1
+    }
+
+    /// `format` for a locale that is not English: the text of `TEMPLATES` around the digits. `f` has no unit, notation or
+    /// currency name (the constructors fall back to en-US for them).
+    #[cold]
+    #[inline(never)]
+    fn format_local(&mut self, f: &NumFmt, n: &Num, rounded: Option<Decimal>, sign: Option<(&'static str, &'static str)>, mut out: Out) {
+        let style = match f.style {
+            Style::Decimal => 0,
+            Style::Percent => 1,
+            Style::Currency => 2 + f.accounting as usize,
+        };
+        let sign_at = match sign { None => 0, Some((_, "minusSign")) => 1, Some(_) => 2 };
+        let templates = pack_table!([(); TEMPLATES.len() * 12], 1, (), |i| ([TEMPLATES[i / 12][i % 12]], ()));
+        let code = core::str::from_utf8(&f.currency).unwrap_or("USD");
+        let (sym, space) = if f.style == Style::Currency { currency_text(f.loc, code, f.display) } else { ("", 0) };
+        let mut after_number = false;
+        for piece in templates.text(f.loc as usize * 12 + style * 3 + sign_at, 0).split('\u{1}') {
+            let (kind, text) = piece.split_at(1);
+            match kind {
+                "l" => out.push("literal", text),
+                "m" => out.push("minusSign", text),
+                "p" => out.push("plusSign", text),
+                "%" => out.push("percentSign", text),
+                "c" => out.push("currency", sym),
+                // currency spacing applies next to a digit only
+                "s" => {
+                    if matches!(n, Num::Fin(_)) && space & if after_number { 2 } else { 1 } != 0 {
+                        out.push("literal", "\u{a0}");
+                    }
+                }
+                _ => {
+                    after_number = true;
+                    match (n, &rounded) {
+                        (Num::Nan, _) => out.push("nan", NAN[f.loc as usize]),
+                        (Num::Inf(_), _) => out.push("infinity", "\u{221e}"),
+                        (Num::Fin(_), Some(d)) => {
+                            let mut d = d.clone();
+                            d.set_sign(Sign::None);
+                            let fmt = self.decimal(f.loc, f.grouping).format(&d);
+                            if out.parts.is_some() {
+                                let mut sink = Sink { out: &mut out, stack: [""; 3], depth: 0 };
+                                let _ = fmt.write_to_parts(&mut sink);
+                            } else {
+                                let _ = fmt.write_to(out.s);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     /// Format `n` as `f` says. With `parts`, the parts of ECMA-402 `formatToParts` are recorded too.
@@ -398,6 +469,9 @@ impl Cache {
         let zero = rounded.as_ref().is_some_and(|d| d.absolute.is_zero());
         let sign = f.sign_char(neg, zero || matches!(n, Num::Nan));
         let paren = f.style == Style::Currency && f.accounting && neg && sign.is_some_and(|s| s.1 == "minusSign");
+        if f.loc >= ENGLISH {
+            return self.format_local(f, &n, rounded, sign, out);
+        }
         // sign, or the open parenthesis of an accounting negative
         if paren {
             out.push("literal", "(");
@@ -408,7 +482,7 @@ impl Cache {
             let (sym, space) = currency_text(f.loc, code, f.display);
             out.push("currency", sym);
             // currency spacing applies before a digit only
-            if space && matches!(n, Num::Fin(_)) {
+            if space & 1 != 0 && matches!(n, Num::Fin(_)) {
                 out.push("literal", "\u{a0}");
             }
         }
@@ -473,19 +547,25 @@ impl Cache {
         }
     }
 
-    fn plural_rules_for<const ORDINAL: bool>(&mut self) -> &PluralRules {
-        self.plurals[ORDINAL as usize].get_or_insert_with(|| {
-            let prefs = icu_locale(0).into();
-            if ORDINAL {
-                PluralRules::try_new_ordinal_unstable(&Baked, prefs)
-            } else {
-                PluralRules::try_new_cardinal_unstable(&Baked, prefs)
-            }.expect("baked plural data")
-        })
+    fn plural_rules_for<const ORDINAL: bool>(&mut self, loc: u8) -> &PluralRules {
+        let i = match self.plurals.iter().position(|(l, o, _)| *l == loc && *o == ORDINAL) {
+            Some(i) => i,
+            None => {
+                let prefs = icu_locale(loc).into();
+                let rules = if ORDINAL {
+                    PluralRules::try_new_ordinal_unstable(&Baked, prefs)
+                } else {
+                    PluralRules::try_new_cardinal_unstable(&Baked, prefs)
+                }.expect("baked plural data");
+                self.plurals.push((loc, ORDINAL, rules));
+                self.plurals.len() - 1
+            }
+        };
+        &self.plurals[i].2
     }
 
-    pub fn plural_rules(&mut self, ordinal: bool) -> &PluralRules {
-        if ordinal { self.plural_rules_for::<true>() } else { self.plural_rules_for::<false>() }
+    pub fn plural_rules(&mut self, loc: u8, ordinal: bool) -> &PluralRules {
+        if ordinal { self.plural_rules_for::<true>(loc) } else { self.plural_rules_for::<false>(loc) }
     }
 
     /// The plural category of `n` (formatted by `f`: the digits decide `1` against `1.0`), as its ECMA-402 name.
@@ -499,12 +579,12 @@ impl Cache {
         let Num::Fin(mut d) = n else { return "other" };
         d.set_sign(Sign::None);
         f.round(&mut d);
-        category_name(self.plural_rules_for::<ORDINAL>().category_for(&d))
+        category_name(self.plural_rules_for::<ORDINAL>(f.loc).category_for(&d))
     }
 
     /// The categories of the rules, in the order of V8 (alphabetic, `other` last).
-    pub fn plural_categories(&mut self, ordinal: bool) -> Vec<&'static str> {
-        let mut v: Vec<&'static str> = self.plural_rules(ordinal).categories().map(category_name).collect();
+    pub fn plural_categories(&mut self, loc: u8, ordinal: bool) -> Vec<&'static str> {
+        let mut v: Vec<&'static str> = self.plural_rules(loc, ordinal).categories().map(category_name).collect();
         v.sort_by_key(|c| (*c == "other", *c));
         v
     }
