@@ -1397,8 +1397,9 @@ fn refused(p: &mut Page, h: Handle, r: Refusal) -> Try {
         Refusal::Hidden(why) => Try::Again(fail("hidden", format!("{what} is hidden: {why}"))),
         Refusal::Disabled => Try::Again(fail("disabled", format!("{what} is disabled"))),
         Refusal::Covered { by, top, at } => {
+            let note = top.map(|t| format!("; {}", p.cover_layout(h, t))).unwrap_or_default();
             let by = top.and_then(|t| locate::cover(p, h, t)).unwrap_or(by);
-            Try::Again(fail("covered", format!("{what} is covered by {by} at ({}, {})", at.0, at.1)))
+            Try::Again(fail("covered", format!("{what} is covered by {by} at ({}, {}){note}", at.0, at.1)))
         }
         Refusal::NotEditable => Try::Stop(fail("not_editable", format!("{what} is not a text field"))),
         Refusal::NoFocus => Try::Stop(fail("no_focus", format!("{what} did not take the focus after the click"))),
