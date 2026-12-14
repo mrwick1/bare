@@ -449,6 +449,49 @@ impl Page {
         Ok(())
     }
 
+    /// The layout that puts `top` over `h`, for the text of a `covered` failure: `layout: ` and the chain of `h`, then ` | ` and the chain
+    /// of `top`. A chain goes from the element up to the first element that holds both, at most 4 elements. Each element gives its border
+    /// box in window pixels, its `display`, and its `position`, offsets, margins, translation and `z-index` when they are set. A report
+    /// that keeps only the error text can then rebuild the page.
+    pub fn cover_layout(&mut self, h: Handle, top: Handle) -> String {
+        let Some(b) = self.browser() else { return String::new() };
+        let nodes: [Vec<NodeId>; 2] = {
+            let doc = b.document();
+            let doc = doc.borrow();
+            let up = |n: NodeId| std::iter::successors(Some(n), |&c| doc.parent_or_host(c)).collect::<Vec<_>>();
+            let (a, t) = (up(h.node), up(top.node));
+            let cut = |c: &[NodeId], other: &[NodeId]| c.iter().position(|n| other.contains(n)).map_or(c.len(), |i| i + 1).min(4);
+            [a[..cut(&a, &t)].to_vec(), t[..cut(&t, &a)].to_vec()]
+        };
+        let mut chains = nodes.map(|c| c.into_iter().map(|n| (n, b.describe(n))).collect::<Vec<_>>());
+        let init = bare_css::cascade::ComputedStyle::initial();
+        self.scroll_with(|g, s| {
+            for (n, text) in chains.iter_mut().flatten() {
+                if let Some(r) = g.client_rect(s, *n) {
+                    text.push_str(&format!(" {},{} {}x{}", r.x.round(), r.y.round(), r.w.round(), r.h.round()));
+                }
+                let Some(st) = g.styles.style(*n) else { continue };
+                let word = |v: Css| match v {
+                    Css::Keyword(k) => k.name().to_string(),
+                    Css::Length(bare_css::values::Length::Px(px)) => format!("{px}px"),
+                    Css::Number(x) => format!("{x}"),
+                    v => format!("{v:?}"),
+                };
+                text.push(' ');
+                text.push_str(&word(st.get(Property::Display)));
+                for p in [Property::Position, Property::Top, Property::Bottom, Property::MarginTop, Property::MarginBottom, Property::TranslateX, Property::TranslateY, Property::ZIndex] {
+                    let v = st.get(p);
+                    if v != init.get(p) && !matches!(v, Css::Length(bare_css::values::Length::Px(0.0))) {
+                        text.push_str(&format!(" {} {}", p.name(), word(v)));
+                    }
+                }
+            }
+            false
+        });
+        let [a, t] = chains.map(|c| c.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join(" < "));
+        format!("layout: {a} | {t}")
+    }
+
     /// For a pointer action on an element of a frame: the point `pt` of the page of the frame, as it falls in this page through the
     /// iframe `h`. The iframe scrolls into view first. It fails like an element of this page does: `Hidden` when the point is outside the
     /// window or the box of the iframe, `Covered` when something else than the iframe is topmost there. The page of the frame does not see it.
