@@ -6,7 +6,7 @@
 //! in tree order, the floats, the lines (inline boxes, text, markers and inline-blocks; a flex or grid item counts as an inline-block),
 //! the positioned boxes with `z-index` 0 or `auto`, and the boxes with a positive `z-index`. A float, an inline-block, a positioned
 //! box and a box that clips are contexts: the walk goes into them. A box that makes a stacking context (the root, a positioned box or
-//! a flex item with a `z-index`, a sticky box, any box with `opacity` under 1) takes the boxes with a `z-index` other than 0 that are
+//! a flex item with a `z-index`, a sticky box, any box with `opacity` under 1 or a `transform`) takes the boxes with a `z-index` other than 0 that are
 //! inside it, at any depth that is not another stacking context, and puts them in `z-index` order (then tree order), as `hoisted` of
 //! `display.rs` does.
 //!
@@ -94,7 +94,7 @@ fn hit(doc: &Document, styles: &Styles, layout: &Layout, scrolled: Option<(&Area
     // Most pages have no `z-index`, `opacity` or flex container: one pass over the styles (as `display.rs` makes) spares the checks of each box.
     let (mut stacks, mut flex) = (!layout.turns.is_empty(), false);
     for style in styles.each() {
-        stacks |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky);
+        stacks |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || crate::display::moved(style);
         flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         if stacks && flex {
             break;
@@ -206,7 +206,7 @@ impl Hit<'_> {
         };
         match style.get(Property::Opacity) {
             Value::Number(o) if o < 1.0 => Some(z.unwrap_or(0)),
-            _ if self.lay.turn_of(f.node).is_some() => Some(z.unwrap_or(0)),
+            _ if self.lay.turn_of(f.node).is_some() || (crate::display::moved(style) && kind != Kind::Inline) => Some(z.unwrap_or(0)),
             _ => z,
         }
     }
