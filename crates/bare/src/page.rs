@@ -217,7 +217,7 @@ struct Field {
 
 /// One visual line of a textarea: the UTF-16 offsets `start..end` of its text and the byte range `from..to` of the same text. A space
 /// where the line wraps stays at the end of its line. `last`: a line feed or the end of the value follows it.
-struct Vline {
+pub(crate) struct Vline {
     start: u32,
     end: u32,
     from: usize,
@@ -239,7 +239,7 @@ impl Vline {
 
 /// The visual lines of a textarea text: each line feed ends a line, and a line that is wider than `w` breaks after its last space that
 /// fits, or else before the character that does not fit. Each line holds at least one character.
-fn wrap(text: &str, w: f32, m: &Metrics) -> Vec<Vline> {
+pub(crate) fn wrap(text: &str, w: f32, m: &Metrics) -> Vec<Vline> {
     let mut out = Vec::new();
     let (mut u, mut b) = (0u32, 0usize);
     for hard in text.split('\n') {
