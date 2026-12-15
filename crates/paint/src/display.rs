@@ -264,7 +264,7 @@ impl DisplayList {
         }
         let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
         for style in styles.each() {
-            page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || backdrop(style) > 0.0;
+            page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || backdrop(style) > 0.0 || moved(style);
             page.layers |= style.picture_set() != 0;
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
@@ -481,8 +481,8 @@ impl Builder<'_> {
             Value::Number(o) if o < 1.0 => Some(z.unwrap_or(0)),
             // A backdrop filter makes a stacking context too: the box paints as one unit over what is behind it.
             _ if backdrop(style) > 0.0 => Some(z.unwrap_or(0)),
-            // So does a transform that turns or flips the box.
-            _ if self.lay.turn_of(f.node).is_some() => Some(z.unwrap_or(0)),
+            // So does any transform: one that turns or flips the box, or one that only moves it (not an inline box: it has none).
+            _ if self.lay.turn_of(f.node).is_some() || (moved(style) && self.tree.kind(f.node) != Kind::Inline) => Some(z.unwrap_or(0)),
             _ => z,
         }
     }
@@ -1481,6 +1481,12 @@ fn sample(path: &[[f32; 5]], s: f32) -> [f32; 5] {
     let (a, b) = (path[i - 1], path[i]);
     let t = if b[4] > a[4] { ((s - a[4]) / (b[4] - a[4])).clamp(0.0, 1.0) } else { 0.0 };
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t, s]
+}
+
+/// Has the box a `transform` or `translate` (other than none or a zero move)? Then it makes a stacking context.
+pub(crate) fn moved(style: &ComputedStyle) -> bool {
+    let zero = Value::Length(Length::Px(0.0));
+    style.get(Property::TranslateX) != zero || style.get(Property::TranslateY) != zero
 }
 
 /// The blur of `backdrop-filter`, in pixels: 0 for none. Round corners do not cut it (a gap).
