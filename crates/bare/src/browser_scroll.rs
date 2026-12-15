@@ -702,6 +702,8 @@ fn sizes<E: Eng>(d: &Dom<E>, it: &mut E::Vm, el: NodeId) -> R<E, [f32; 6]> {
         return Ok([0.0; 6]);
     }
     let root = Some(el) == d.root_element();
+    // A textarea has no box for its text (the window draws the value, `page.rs`): its scroll height comes from the wrapped lines of the value, which replaces the text children once a script or the user sets it.
+    let area = if crate::browser_selection::text_control(&d.doc.borrow(), el) == Some(true) { d.input_value_of(el) } else { None };
     d.with_geo(it, |g, _| {
         if root {
             let v = g.view();
@@ -712,7 +714,7 @@ fn sizes<E: Eng>(d: &Dom<E>, it: &mut E::Vm, el: NodeId) -> R<E, [f32; 6]> {
         let px = |p| style.map_or(0.0, |s| s.px(p).max(0.0));
         let (l, t) = (px(Property::BorderLeftWidth), px(Property::BorderTopWidth));
         let (r, bt) = (px(Property::BorderRightWidth), px(Property::BorderBottomWidth));
-        match g.areas.get(el) {
+        let mut out = match g.areas.get(el) {
             Some(a) => {
                 let c = a.client();
                 [round(a.content.0), round(a.content.1), round(c.0), round(c.1), round(t), round(l)]
@@ -721,7 +723,14 @@ fn sizes<E: Eng>(d: &Dom<E>, it: &mut E::Vm, el: NodeId) -> R<E, [f32; 6]> {
                 let (w, h) = ((b.w - l - r).max(0.0), (b.h - t - bt).max(0.0));
                 [round(w), round(h), round(w), round(h), round(t), round(l)]
             }
+        };
+        if let (Some(v), Some(st)) = (area.as_deref(), style) {
+            let m = bare_layout::font::Metrics::of(st);
+            let w = (out[2] - px(Property::PaddingLeft) - px(Property::PaddingRight)).max(0.0);
+            let text = crate::page::wrap(v, w, &m).len() as f32 * m.line_height(st) + px(Property::PaddingTop) + px(Property::PaddingBottom);
+            out[1] = out[3].max(round(text));
         }
+        out
     })
 }
 

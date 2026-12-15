@@ -430,6 +430,8 @@ mod browser_idle_tests;
 #[cfg(test)]
 mod browser_element_tests;
 #[cfg(test)]
+mod browser_textarea_autosize_tests;
+#[cfg(test)]
 mod browser_element_nonce_tests;
 mod browser_elements;
 mod browser_canvas;
