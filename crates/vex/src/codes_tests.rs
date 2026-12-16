@@ -2,7 +2,7 @@ use super::*;
 
 fn code(n: u16) -> Code {
     let mut c = Code::new(n, 0);
-    c.words = vec![n as u32; 3];
+    c.words = vec![n as u32; 3].into();
     c
 }
 
@@ -20,7 +20,7 @@ fn a_reference_survives_push_set_and_a_table_that_grows() {
     }
     // A slot is replaced while `a` is read: `a` still shows the old code, the table shows the new one.
     codes.set(0, code(99));
-    assert_eq!((a.nregs, a.words.clone()), (1, vec![1; 3]));
+    assert_eq!((a.nregs, a.words.to_vec()), (1, vec![1; 3]));
     assert_eq!((codes[0].nregs, b.nregs, codes[301].nregs), (99, 2, 309));
     assert_eq!(codes.len(), 302);
     assert!(codes.has_retired());

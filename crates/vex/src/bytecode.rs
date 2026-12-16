@@ -73,6 +73,78 @@ pub(crate) fn pack<T: Copy>(data: &[T]) -> SlabSlice<T> {
     SLAB.lock().unwrap_or_else(|e| e.into_inner()).push_slice(data)
 }
 
+/// A write-once array of a [`Code`]: it is copied into the slab when it is made from a `Vec`, and nothing writes it after that. It reads
+/// as `&[T]`. A code that the compiler finished never changes its words, numbers, atoms, sites or loop headers (the interpreter
+/// reads them, and a lazy function gets a new code in place of its stub).
+#[derive(Clone, Debug)]
+pub struct Tab<T>(SlabSlice<T>);
+
+impl<T> Default for Tab<T> {
+    fn default() -> Self {
+        Tab(SlabSlice::empty())
+    }
+}
+
+impl<T: Copy> From<Vec<T>> for Tab<T> {
+    fn from(v: Vec<T>) -> Self {
+        Tab(pack(&v))
+    }
+}
+
+impl<T: Copy> From<&[T]> for Tab<T> {
+    fn from(v: &[T]) -> Self {
+        Tab(pack(v))
+    }
+}
+
+impl<T> std::ops::Deref for Tab<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Tab<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// The tests of the verifier break a finished code on purpose: they copy the array out, change it and put it back.
+#[cfg(test)]
+impl<T: Copy> Tab<T> {
+    pub fn edit<R>(&mut self, f: impl FnOnce(&mut Vec<T>) -> R) -> R {
+        let mut v = self.to_vec();
+        let r = f(&mut v);
+        *self = v.into();
+        r
+    }
+}
+
+#[cfg(test)]
+impl<T: PartialEq> PartialEq<Vec<T>> for Tab<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        **self == **other
+    }
+}
+
+#[cfg(test)]
+impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for Tab<T> {
+    fn eq(&self, other: &[T; N]) -> bool {
+        **self == other[..]
+    }
+}
+
+impl<T: PartialEq> PartialEq for Tab<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
 /// Give the pages of all slab chunks back to the OS, for the idle collection of the browser. The arrays stay readable: a read maps its
 /// page again from the file.
 pub fn release_slabs() {
@@ -681,15 +753,15 @@ pub const CF_GEN: u8 = 4;
 /// The code of one function. It holds no pointer to a realm's heap: its atoms are shared atoms, so all realms of a session can use it.
 #[derive(Debug)]
 pub struct Code<A = Str> {
-    pub words: Vec<u32>,
+    pub words: Tab<u32>,
     pub(crate) eval_scopes: Box<[Option<std::rc::Rc<crate::compile::Level>>]>,
     /// The registers of a frame. Registers `0..nparams` hold the arguments at the entry; the others are not written.
     pub nregs: u16,
     pub nparams: u16,
     /// The numbers that do not fit an immediate.
-    pub numbers: Vec<f64>,
+    pub numbers: Tab<f64>,
     /// The names and the string literals.
-    pub atoms: Vec<A>,
+    pub atoms: Tab<A>,
     /// The child functions, as numbers of the script.
     pub funcs: Vec<u32>,
     pub recipes: Recipes,
@@ -698,9 +770,9 @@ pub struct Code<A = Str> {
     /// The jump tables of `SwitchI` and `SwitchA` (see the module comment for the layout).
     pub tables: Vec<u32>,
     /// The name of each site, as an index of `atoms`. Each site has exactly one instruction.
-    pub sites: Vec<u32>,
+    pub sites: Tab<u32>,
     /// Sorted by `head`, one entry for each header.
-    pub loops: Vec<LoopHeader>,
+    pub loops: Tab<LoopHeader>,
     pub handlers: Vec<Handler>,
     pub roots: RootMaps,
     /// Pairs `(pc, source offset)`, sorted by `pc`. The offset of a word is that of the last pair at or before it.
@@ -733,7 +805,7 @@ impl<A: Copy> Code<A> {
             nregs: self.nregs,
             nparams: self.nparams,
             numbers: self.numbers.clone(),
-            atoms: self.atoms.iter().copied().map(&mut map).collect(),
+            atoms: self.atoms.iter().copied().map(&mut map).collect::<Vec<B>>().into(),
             funcs: self.funcs.clone(),
             recipes: self.recipes.clone(),
             data: self.data.iter().map(|d| d.map_atoms(&mut map)).collect(),
@@ -756,17 +828,17 @@ impl<A: Copy> Code<A> {
 
     /// Memory charged to the cache, excluding the string table.
     pub(crate) fn cache_bytes(&self) -> usize {
-        self.words.capacity() * size_of::<u32>()
+        self.words.len() * size_of::<u32>()
             + size_of_val(&*self.eval_scopes)
-            + self.numbers.capacity() * size_of::<f64>()
-            + self.atoms.capacity() * size_of::<A>()
+            + self.numbers.len() * size_of::<f64>()
+            + self.atoms.len() * size_of::<A>()
             + self.funcs.capacity() * size_of::<u32>()
             + (self.recipes.ends.capacity() + self.recipes.keys.capacity()) * size_of::<u32>()
             + self.data.capacity() * size_of::<DataLiteral<A>>()
             + self.data.iter().map(DataLiteral::bytes).sum::<usize>()
             + self.tables.capacity() * size_of::<u32>()
-            + self.sites.capacity() * size_of::<u32>()
-            + self.loops.capacity() * size_of::<LoopHeader>()
+            + self.sites.len() * size_of::<u32>()
+            + self.loops.len() * size_of::<LoopHeader>()
             + self.handlers.capacity() * size_of::<Handler>()
             + self.roots.bytes()
             + self.lines.capacity() * size_of::<(u32, u32)>()
@@ -798,18 +870,18 @@ pub const NO_NAME: u32 = u32::MAX;
 impl Code {
     pub fn new(nregs: u16, nparams: u16) -> Code {
         Code {
-            words: Vec::new(),
+            words: Tab::default(),
             eval_scopes: Box::default(),
             nregs,
             nparams,
-            numbers: Vec::new(),
-            atoms: Vec::new(),
+            numbers: Tab::default(),
+            atoms: Tab::default(),
             funcs: Vec::new(),
             recipes: Recipes::default(),
             data: Vec::new(),
             tables: Vec::new(),
-            sites: Vec::new(),
-            loops: Vec::new(),
+            sites: Tab::default(),
+            loops: Tab::default(),
             handlers: Vec::new(),
             roots: RootMaps::new(nregs as usize),
             lines: Vec::new(),
@@ -834,15 +906,10 @@ impl Code {
     /// Drop the spare capacity of the tables. The compiler calls it when the code is complete: the tables grew by push, and a large
     /// site keeps about 400,000 codes (`design-code-memory.md`, C3).
     pub fn shrink(&mut self) {
-        self.words.shrink_to_fit();
-        self.numbers.shrink_to_fit();
-        self.atoms.shrink_to_fit();
         self.funcs.shrink_to_fit();
         self.recipes.shrink();
         self.data.shrink_to_fit();
         self.tables.shrink_to_fit();
-        self.sites.shrink_to_fit();
-        self.loops.shrink_to_fit();
         self.handlers.shrink_to_fit();
         self.lines.shrink_to_fit();
     }
@@ -1097,3 +1164,7 @@ mod single_encode_tests;
 #[cfg(test)]
 #[path = "code_shrink_tests.rs"]
 mod shrink_tests;
+
+#[cfg(test)]
+#[path = "bytecode_tab_tests.rs"]
+mod tab_tests;

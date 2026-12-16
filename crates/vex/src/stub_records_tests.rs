@@ -32,7 +32,7 @@ fn a_set_on_a_stub_keeps_the_shared_record() {
     use crate::bytecode::encode;
     let stub = |len: u16, span: u32| {
         let mut c = Code::new(len.max(1), len);
-        encode(&mut c.words, &Ins::new(Op::Lazy, 0, 0, 0)).unwrap();
+        c.words.edit(|w| encode(w, &Ins::new(Op::Lazy, 0, 0, 0)).unwrap());
         (c.fn_len, c.span) = (len, (span, span + 5));
         c
     };

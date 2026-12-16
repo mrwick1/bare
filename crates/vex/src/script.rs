@@ -40,10 +40,10 @@ fn stub(atoms: &SharedAtoms, f: &FnFacts, name: Option<&str>) -> Result<Code, St
     }
     let kept = f.simple && f.flags & (ARGS | EVAL | INNER_EVAL) == 0 && f.length <= 64;
     let mut c = if kept { Code::new((f.length as u16).max(1), f.length as u16) } else { Code::new(0, 0) };
-    // The two words, made once: the general encoder costs about 500 instructions for each stub.
-    static WORDS: OnceLock<[u32; 2]> = OnceLock::new();
-    let w = WORDS.get_or_init(|| [kept_word(false), kept_word(true)]);
-    c.words = vec![w[!kept as usize]];
+    // The two words, made once: the general encoder costs about 500 instructions for each stub. The stubs share them.
+    static WORDS: OnceLock<[crate::bytecode::Tab<u32>; 2]> = OnceLock::new();
+    let w = WORDS.get_or_init(|| [vec![kept_word(false)].into(), vec![kept_word(true)].into()]);
+    c.words = w[!kept as usize].clone();
     c.flags = if kept { 0 } else { CF_ARGS };
     c.fn_len = f.length.min(u16::MAX as u32) as u16;
     c.span = crate::compile::text_span(f);
@@ -68,7 +68,7 @@ fn stub(atoms: &SharedAtoms, f: &FnFacts, name: Option<&str>) -> Result<Code, St
         }
         .map_err(|_| "out of memory")?;
         c.fn_name = 0;
-        c.atoms.push(s);
+        c.atoms = vec![s].into();
     }
     Ok(c)
 }

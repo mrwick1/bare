@@ -32,8 +32,8 @@ fn assemble(nregs: u16, nparams: u16, emit: impl FnOnce(&mut crate::bytecode::As
     emit(&mut asm);
     let out = asm.finish().unwrap();
     let mut code = Code::new(nregs, nparams);
-    code.words = out.words;
-    code.loops = out.loops;
+    code.words = out.words.into();
+    code.loops = out.loops.into();
     code
 }
 
@@ -152,8 +152,8 @@ fn a_template_recipe_cannot_double_as_object_keys() {
         a.emit(Ins::new(Op::Ret, 0, 0, 0));
     });
     let shared = SharedAtoms::default();
-    code.atoms.push(shared.intern(crate::string::Chars::One(b"key")).unwrap());
-    code.sites.push(0);
+    code.atoms.edit(|a| a.push(shared.intern(crate::string::Chars::One(b"key")).unwrap()));
+    code.sites.edit(|s| s.push(0));
     code.recipes.push(&[u32::MAX, 0]);
     assert!(verify(&code).unwrap_err().contains("used as both kinds"));
 }
