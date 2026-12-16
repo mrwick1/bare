@@ -250,7 +250,7 @@ impl Pieces<'_> {
         let rest: Units = match self.transform {
             Transform::Upper => chars.map(upper).sum(),
             Transform::Lower => chars.map(lower).sum(),
-            _ => chars.map(|c| font::width_of(face, c)).sum(),
+            _ => font::width(face, chars.as_str()),
         };
         first.saturating_add(rest)
     }

@@ -29,13 +29,14 @@ pub mod svg;
 use bare_css::cascade::Styles;
 use bare_html::dom::Document;
 use bare_layout::font::{self, Face, Units};
+use bare_layout::shape;
 use bare_html::dom::NodeId;
 use bare_layout::fragment::Layout;
 use bare_layout::scroll::Areas;
 use std::collections::HashMap;
 use canvas::{Canvas, IRect};
 use display::{DisplayList, Item};
-use glyphs::{Glyphs, SUBPIXELS};
+use glyphs::{FaceId, Glyphs, SUBPIXELS};
 
 /// How far the page and its scroll containers are scrolled, in CSS pixels (the offset of the top left corner of the content).
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -375,12 +376,18 @@ fn letters<const SPACED: bool>(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: I
     }
     let px = size / 1000.0;
     let (mut units, mut extra): (Units, f32) = (0, 0.0);
-    for c in run.chars() {
+    // The end of the Malayalam cluster that was drawn last: its other letters were drawn with it.
+    let mut cluster = 0;
+    for (i, c) in run.char_indices() {
         // A newline or a tab that was kept (`white-space: pre`) is not a letter, and has no width here.
-        if c < ' ' {
+        if c < ' ' || i < cluster {
             continue;
         }
-        let w = font::width_of(face, c);
+        let shaped = shape::is_malayalam(c).then(|| {
+            cluster = shape::cluster_end(run, i);
+            shape::shape(face.is_bold(), &run[i..cluster])
+        });
+        let w = shaped.as_ref().map_or_else(|| font::width_of(face, c), |s| s.width);
         let mut at = x + units as f32 * px;
         units += w;
         // `letter-spacing` comes after each letter, and `word-spacing` after each space (`font::extra`).
@@ -399,16 +406,30 @@ fn letters<const SPACED: bool>(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: I
         if c == ' ' {
             continue;
         }
-        let (face_id, id) = glyphs.glyph(face, c);
-        if id == 0 {
+        if let Some(shaped) = shaped {
+            let face_id = 8 + face.is_bold() as FaceId;
+            for g in shaped.glyphs.iter() {
+                glyph(canvas, glyphs, clip, (at + g.x as f32 * px, baseline - (g.y as f32 * px).round() as i32), size, color, face_id, g.id);
+            }
             continue;
         }
-        let whole = at.floor();
-        let sub = ((at - whole) * SUBPIXELS) as u8;
-        let e = glyphs.get(face_id, id, size, sub.min(SUBPIXELS as u8 - 1));
-        if e.w > 0 {
-            canvas.mask((whole as i32 + e.left as i32, baseline + e.top as i32), (e.w as usize, e.h as usize), glyphs.mask(e), color, clip);
-        }
+        let (face_id, id) = glyphs.glyph(face, c);
+        glyph(canvas, glyphs, clip, (at, baseline), size, color, face_id, id);
+    }
+}
+
+/// Draw one glyph with its pen at `at` (x) on the baseline (y).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn glyph(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (at, baseline): (f32, i32), size: f32, color: u32, face_id: FaceId, id: u16) {
+    if id == 0 {
+        return;
+    }
+    let whole = at.floor();
+    let sub = ((at - whole) * SUBPIXELS) as u8;
+    let e = glyphs.get(face_id, id, size, sub.min(SUBPIXELS as u8 - 1));
+    if e.w > 0 {
+        canvas.mask((whole as i32 + e.left as i32, baseline + e.top as i32), (e.w as usize, e.h as usize), glyphs.mask(e), color, clip);
     }
 }
 

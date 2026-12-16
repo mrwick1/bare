@@ -16,7 +16,7 @@
 //! letter is 0. Adding whole numbers has no rounding error, so a line of 1,000 letters is exactly the sum of its letters.
 //! Pixels come at the end: `px(units)`.
 
-use crate::advances;
+use crate::{advances, shape};
 use bare_css::cascade::ComputedStyle;
 use bare_css::values::{Keyword, Property, Value};
 
@@ -60,6 +60,10 @@ impl Face {
 
     pub fn is_mono(self) -> bool {
         matches!(self, Face::Mono | Face::MonoBold)
+    }
+
+    pub fn is_bold(self) -> bool {
+        matches!(self, Face::MonoBold | Face::SansBold | Face::SerifBold)
     }
 
     /// The width of a space. A tab goes to the next stop of 8 of them.
@@ -181,11 +185,9 @@ pub fn width_of(face: Face, c: char) -> Units {
             return table[i].1 as Units;
         }
     }
-    if (0xd00..=0xd7f).contains(&cp) {
-        // Malayalam: every face draws it with the built-in Noto Sans Malayalam face, so it has that width.
-        if let Ok(i) = advances::MALAYALAM.binary_search_by_key(&cp, |&(cp, _)| cp) {
-            return advances::MALAYALAM[i].1 as Units;
-        }
+    if shape::is_malayalam(c) {
+        // Every face draws Malayalam with the built-in Noto Sans Malayalam face, so it has that width. A cluster has its shaped width (`widths`).
+        return shape::advance(face.is_bold(), c);
     }
     mono_width_of(cp)
 }
@@ -225,8 +227,24 @@ pub fn width(face: Face, text: &str) -> Units {
     if text.is_ascii() {
         return ascii_width(face, text.as_bytes());
     }
-    text.chars().fold(0, |sum: Units, c| sum.saturating_add(width_of(face, c)))
+    widths(face, text).fold(0, |sum: Units, (_, w)| sum.saturating_add(w))
     // `saturating_add`: a sum that is too big stops at the largest `u32`, and does not wrap round to a small number.
+}
+
+/// Each letter of `text` with its width. A Malayalam cluster is shaped as one (`shape.rs`): its first letter has the width of the
+/// cluster, and the others 0. A loop that adds up the widths of letters uses this, so that it agrees with `width` and with paint.
+pub fn widths(face: Face, text: &str) -> impl Iterator<Item = (char, Units)> + '_ {
+    let mut cluster = 0;
+    text.char_indices().map(move |(i, c)| {
+        if i < cluster {
+            return (c, 0);
+        }
+        if !shape::is_malayalam(c) {
+            return (c, width_of(face, c));
+        }
+        cluster = shape::cluster_end(text, i);
+        (c, shape::shape(face.is_bold(), &text[i..cluster]).width)
+    })
 }
 
 /// The width of ASCII text: one byte is one letter.

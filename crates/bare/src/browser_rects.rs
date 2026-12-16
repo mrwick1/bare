@@ -253,10 +253,9 @@ impl<'a> Pass<'a> {
         let collapse = style.is_some_and(|st| WhiteSpace::of(st).collapse);
         let spacing = style.map_or((0.0, 0.0), |s| font::spacing(true, s));
         let (mut units, mut prev, mut extra) = (0, false, 0.0);
-        for c in text[s..o].chars() {
+        for (c, w) in font::widths(m.face, &text[s..o]) {
             let sp = is_space(c);
             if !(collapse && sp && prev) {
-                let w = font::width_of(m.face, c);
                 units += w;
                 if w != 0 {
                     extra += spacing.0;
@@ -508,9 +507,9 @@ pub(crate) fn text_at(g: &Geo, s: &Scroll, x: f32, y: f32) -> Option<(NodeId, u3
     let style = g.styles.style(doc.flat_parent(f.node)?)?;
     let (m, collapse, spacing) = (Metrics::of(style), WhiteSpace::of(style).collapse, font::spacing(true, style));
     let (mut units, mut prev, mut extra, mut at) = (0, false, 0.0, start as usize);
-    for (i, c) in text[start as usize..end as usize].char_indices() {
+    for ((i, c), (_, w)) in text[start as usize..end as usize].char_indices().zip(font::widths(m.face, &text[start as usize..end as usize])) {
         let sp = is_space(c);
-        let w = if collapse && sp && prev { 0 } else { font::width_of(m.face, c) };
+        let w = if collapse && sp && prev { 0 } else { w };
         let more = if w != 0 { spacing.0 } else { 0.0 } + if !(collapse && sp && prev) && (c == ' ' || c == '\u{a0}') { spacing.1 } else { 0.0 };
         let width = m.px(w) + more;
         if x < left + m.px(units) + extra + width / 2.0 {

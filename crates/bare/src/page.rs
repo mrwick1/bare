@@ -173,12 +173,12 @@ fn mods(m: bare_window::Mods) -> Mods {
 /// Where UTF-16 offset `u` of `text` starts, in pixels from the left of the text.
 fn x_of(text: &str, u: u32, m: &Metrics) -> f32 {
     let (mut units, mut n) = (0, 0);
-    for c in text.chars() {
+    for (c, w) in font::widths(m.face, text) {
         if n >= u {
             break;
         }
         n += c.len_utf16() as u32;
-        units += font::width_of(m.face, c);
+        units += w;
     }
     m.px(units)
 }
@@ -186,8 +186,8 @@ fn x_of(text: &str, u: u32, m: &Metrics) -> f32 {
 /// The UTF-16 offset of the boundary that is nearest to `x` pixels from the left of the text.
 fn offset_at(text: &str, x: f32, m: &Metrics) -> u32 {
     let (mut left, mut n) = (0.0, 0);
-    for c in text.chars() {
-        let w = m.px(font::width_of(m.face, c));
+    for (c, w) in font::widths(m.face, text) {
+        let w = m.px(w);
         if x < left + w / 2.0 {
             break;
         }
@@ -245,8 +245,8 @@ pub(crate) fn wrap(text: &str, w: f32, m: &Metrics) -> Vec<Vline> {
     for hard in text.split('\n') {
         let ((mut ls, mut lb), (mut cu, mut cb)) = ((u, b), (u, b));
         let (mut x, mut brk) = (0.0, None);
-        for c in hard.chars() {
-            let cw = m.px(font::width_of(m.face, c));
+        for (c, cw) in font::widths(m.face, hard) {
+            let cw = m.px(cw);
             // A space that does not fit hangs at the end of its line.
             if c != ' ' && x + cw > w && cu > ls {
                 let (bu, bb) = brk.take().unwrap_or((cu, cb));
