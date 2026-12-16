@@ -618,6 +618,17 @@ impl Edges for Summarize<'_> {
     }
 }
 
+/// True when a cell with header `h` may leave RAM ([`summarize`] refuses a block with a cell that may not): not a weak table (its keys
+/// are weak edges), an atom or a symbol (tables outside the heap read them at each collection), a `WeakRef` or a `FinalizationRegistry`.
+pub(crate) fn leaves_ram(h: CellHeader) -> bool {
+    !match h.layout() {
+        Layout::WeakTable => true,
+        Layout::OneByte | Layout::TwoByte => h.flags() & (crate::string::FLAG_ATOM | crate::string::FLAG_SYMBOL) != 0,
+        Layout::Object | Layout::Indexed => matches!((h.flags() & object::F_KIND) >> object::KIND_SHIFT, object::K_WEAKREF | object::K_FINREG),
+        _ => false,
+    }
+}
+
 /// The summary of the live cells `cells` of the block at `block`, with the trace of the marker ([`trace_cell`]). `None` when a cell may
 /// not leave RAM: a weak table (its keys are weak edges), an atom or a symbol (tables outside the heap read them at each collection),
 /// or a `WeakRef` or `FinalizationRegistry`.
@@ -626,13 +637,7 @@ pub(crate) fn summarize(shapes: &Shapes, block: NonNull<u8>, cells: impl Iterato
     for p in cells {
         // SAFETY: `p` is a live cell: its first 8 bytes are its header.
         let h = unsafe { p.cast::<CellHeader>().read() };
-        let excluded = match h.layout() {
-            Layout::WeakTable => true,
-            Layout::OneByte | Layout::TwoByte => h.flags() & (crate::string::FLAG_ATOM | crate::string::FLAG_SYMBOL) != 0,
-            Layout::Object | Layout::Indexed => matches!((h.flags() & object::F_KIND) >> object::KIND_SHIFT, object::K_WEAKREF | object::K_FINREG),
-            _ => false,
-        };
-        if excluded {
+        if !leaves_ram(h) {
             return None;
         }
         trace_cell(&mut s, p, h);

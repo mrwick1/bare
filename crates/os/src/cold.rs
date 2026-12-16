@@ -7,6 +7,9 @@
 //! - A touch of such a page faults. The handler finds the block in a fixed table, reads the pages back if they are out, makes them
 //!   read-write and marks the block hot. It takes no lock and allocates nothing. The owner of the block reads [`state`] later and
 //!   calls [`forget`].
+//! - [`watch`] is a window of observation (no eviction): it takes all access away from some pages, and the first touch of a page
+//!   gives that page back and records it. [`unwatch`] ends it and says which pages nobody touched. A block of the table is either
+//!   armed (or cold, or hot) or watched, never both.
 //! - A fault outside an armed or cold page goes to the handler that was installed before (for example the stack overflow guard of
 //!   Rust).
 //!
@@ -39,6 +42,8 @@ const HOT: u64 = 3;
 const STATE: u64 = 3;
 /// The entry owns a place in the file.
 const FILED: u64 = 4;
+/// The entry is a [`watch`]: its mask holds the pages that nobody touched yet.
+const WATCH: u64 = 8;
 const _: () = assert!(BLOCK / PAGE <= 16, "a u16 holds a bit for each page of a block");
 
 struct Slot {
@@ -50,6 +55,7 @@ static TABLE: [Slot; SLOTS] = [const { Slot { base: AtomicUsize::new(EMPTY), met
 static USED: AtomicUsize = AtomicUsize::new(0);
 static TOUCHES: AtomicU64 = AtomicU64::new(0);
 static RESTORES: AtomicU64 = AtomicU64::new(0);
+static WATCH_FAULTS: AtomicU64 = AtomicU64::new(0);
 /// The spill file (a file descriptor, or a handle on Windows), or -1.
 static FILE: AtomicIsize = AtomicIsize::new(-1);
 /// The next unused place in the file and the freed places, in units of [`BLOCK`].
@@ -169,7 +175,7 @@ pub unsafe fn evict(base: NonNull<u8>) -> io::Result<()> {
     let b = base.as_ptr() as usize;
     let s = find(b).ok_or(io::ErrorKind::NotFound)?;
     let meta = s.meta.load(Ordering::Acquire);
-    if meta & STATE != ARMED {
+    if meta & STATE != ARMED || meta & WATCH != 0 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let fd = file()?;
@@ -197,6 +203,9 @@ pub unsafe fn evict(base: NonNull<u8>) -> io::Result<()> {
 /// The state of the block at `base`, or `None` when it is not in the table.
 pub fn state(base: NonNull<u8>) -> Option<State> {
     let meta = find(base.as_ptr() as usize)?.meta.load(Ordering::Acquire);
+    if meta & WATCH != 0 {
+        return None;
+    }
     Some(match meta & STATE {
         ARMED => State::Armed,
         COLD => State::Cold,
@@ -214,6 +223,56 @@ pub fn forget(base: NonNull<u8>) {
     if meta & FILED != 0 {
         give_place(place_of(meta));
     }
+}
+
+/// True when the block at `base` went to the spill file and a touch has read it back since: the heap counts a fault-back.
+pub fn was_spilled(base: NonNull<u8>) -> bool {
+    find(base.as_ptr() as usize).is_some_and(|s| s.meta.load(Ordering::Acquire) & FILED != 0)
+}
+
+/// Start a window of observation of the block at `base`: take all access away from the pages of `mask`. The first touch of a page
+/// gives that page back (read-write) and records it; [`unwatch`] says which pages nobody touched. Nothing leaves RAM. Page 0 and
+/// the pages outside `mask` are not watched.
+///
+/// # Safety
+/// `base` is a block of [`crate::pages::map`] aligned to [`BLOCK`], not in the table. Bit 0 of `mask` is clear, and its pages are
+/// committed. No system call gets a pointer into the pages while they are watched: it would fail with `EFAULT`. The caller calls
+/// [`unwatch`] before it unmaps the block or hands it to [`arm`].
+pub unsafe fn watch(base: NonNull<u8>, mask: u16) -> io::Result<()> {
+    if !install() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let b = base.as_ptr() as usize;
+    debug_assert!(b.is_multiple_of(BLOCK) && mask & 1 == 0 && mask != 0);
+    if find(b).is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    insert(b, pack(ARMED | WATCH, mask, 0))?;
+    if let Err(e) = protect(b, mask, os::NONE) {
+        let _ = protect(b, mask, os::RW);
+        forget(base);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// End the window of [`watch`]: give back the pages that are still protected and remove the block from the table. Gives the pages
+/// that nobody touched (bit `k` is page `k`), or `None` when the block is not watched.
+pub fn unwatch(base: NonNull<u8>) -> Option<u16> {
+    let s = find(base.as_ptr() as usize)?;
+    let meta = s.meta.load(Ordering::Acquire);
+    if meta & WATCH == 0 {
+        return None;
+    }
+    let mask = mask_of(meta);
+    let _ = protect(base.as_ptr() as usize, mask, os::RW);
+    forget(base);
+    Some(mask)
+}
+
+/// Faults that the handler fixed for a [`watch`] since the start.
+pub fn watch_faults() -> u64 {
+    WATCH_FAULTS.load(Ordering::Relaxed)
 }
 
 /// Faults that the handler fixed since the start (each made a block hot), and how many of them read a block back from the file.
@@ -253,6 +312,24 @@ fn fix(addr: usize) -> bool {
     let Some(s) = find(b) else { return false };
     let meta = s.meta.load(Ordering::Acquire);
     let mask = mask_of(meta);
+    if meta & WATCH != 0 {
+        let k = (addr - b) / PAGE;
+        if mask >> k & 1 == 0 {
+            return false;
+        }
+        // The page goes back alone. When the kernel has no room for one more mapping, the whole block goes back: its pages count as
+        // touched, which only makes them hot.
+        let left = if protect(b + k * PAGE, 1, os::RW).is_ok() {
+            mask & !(1 << k)
+        } else if protect(b, mask, os::RW).is_ok() {
+            0
+        } else {
+            os::die(b"bare: a watched heap page could not be made writable\n")
+        };
+        s.meta.store(pack(ARMED | WATCH, left, 0), Ordering::Release);
+        WATCH_FAULTS.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
     if (mask | 1) >> ((addr - b) / PAGE) & 1 == 0 {
         return false;
     }
