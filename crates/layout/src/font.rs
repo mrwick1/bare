@@ -170,6 +170,18 @@ pub fn lu(px: f32) -> f32 {
 /// Noto Sans has the letters of its table. The others have the width that they have in Noto Sans Mono: 0.6 em, 0 or 1 em. (Paint draws the
 /// arrows, math signs and shapes that Noto Sans lacks with the Noto Sans Mono glyph.)
 pub fn width_of(face: Face, c: char) -> Units {
+    match raw_width_of(face, c) {
+        MALAYALAM => malayalam_width_of(face, c),
+        w => w,
+    }
+}
+
+/// `raw_width_of` gives this for a Malayalam letter: its width needs the shaper.
+const MALAYALAM: Units = Units::MAX;
+
+/// `width_of`, but `MALAYALAM` for a Malayalam letter.
+#[inline(always)]
+fn raw_width_of(face: Face, c: char) -> Units {
     let cp = c as u32;
     if !face.is_mono() {
         if cp < 0x80 {
@@ -186,8 +198,7 @@ pub fn width_of(face: Face, c: char) -> Units {
         }
     }
     if shape::is_malayalam(c) {
-        // Every face draws Malayalam with the built-in Noto Sans Malayalam face, so it has that width. A cluster has its shaped width (`widths`).
-        return shape::advance(face.is_bold(), c);
+        return MALAYALAM;
     }
     mono_width_of(cp)
 }
@@ -227,8 +238,23 @@ pub fn width(face: Face, text: &str) -> Units {
     if text.is_ascii() {
         return ascii_width(face, text.as_bytes());
     }
-    widths(face, text).fold(0, |sum: Units, (_, w)| sum.saturating_add(w))
-    // `saturating_add`: a sum that is too big stops at the largest `u32`, and does not wrap round to a small number.
+    let mut sum: Units = 0;
+    for c in text.chars() {
+        match raw_width_of(face, c) {
+            MALAYALAM => return widths(face, text).fold(0, |sum: Units, (_, w)| sum.saturating_add(w)),
+            w => sum = sum.saturating_add(w),
+            // `saturating_add`: a sum that is too big stops at the largest `u32`, and does not wrap round to a small number.
+        }
+    }
+    sum
+}
+
+/// Every face draws Malayalam with the built-in Noto Sans Malayalam face, so a letter has that width. A cluster has its shaped width
+/// (`widths`). Out of line: the common letters keep a small `width_of`.
+#[cold]
+#[inline(never)]
+fn malayalam_width_of(face: Face, c: char) -> Units {
+    shape::advance(face.is_bold(), c)
 }
 
 /// Each letter of `text` with its width. A Malayalam cluster is shaped as one (`shape.rs`): its first letter has the width of the
