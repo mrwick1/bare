@@ -9,6 +9,8 @@ pub mod boxes;
 #[cfg(test)]
 mod boxes_contents_tests;
 mod breaks;
+#[cfg(test)]
+mod breaks_malayalam_tests;
 pub mod controls;
 pub mod flex;
 #[cfg(test)]
@@ -23,6 +25,7 @@ pub mod intrinsic;
 pub mod keep;
 mod memo;
 pub mod scroll;
+pub mod shape;
 pub mod sticky;
 pub mod table;
 pub mod text;

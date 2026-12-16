@@ -1,4 +1,4 @@
-//! Malayalam text (U+0D00 to U+0D7F) is drawn with the built-in Noto Sans Malayalam face, and layout gives each letter the advance of that face.
+//! Malayalam text (U+0D00 to U+0D7F) is drawn with the built-in Noto Sans Malayalam faces, and layout gives each letter the advance of its face.
 
 use bare_css::cascade::{Origin, RuleSet, Source, UA_CSS};
 use bare_html::tree;
@@ -36,27 +36,13 @@ fn malayalam_letters_are_drawn() {
 
 #[test]
 fn malayalam_letters_have_the_advance_of_the_font() {
-    // From `hmtx` of data/fonts/NotoSansMalayalam-subset.ttf: മ 723, ല 859, the sign ാ 504, the virama ് 0.
-    for face in [Face::Sans, Face::SansBold, Face::Mono, Face::Serif] {
+    // From `hmtx` of data/fonts/NotoSansMalayalam-Regular-subset.ttf: മ 723, ല 859, the sign ാ 504, the virama ് 0.
+    for face in [Face::Sans, Face::Mono, Face::Serif] {
         assert_eq!(font::width_of(face, 'മ'), 723, "{face:?}");
         assert_eq!(font::width_of(face, 'ല'), 859, "{face:?}");
         assert_eq!(font::width_of(face, '\u{d3e}'), 504, "{face:?}");
         assert_eq!(font::width_of(face, '\u{d4d}'), 0, "{face:?}");
     }
-}
-
-/// `bare_layout::advances::MALAYALAM` (made by `tools/gen_font_advances.py`) holds each letter of the font file with its advance, and no other.
-#[test]
-fn the_malayalam_table_matches_the_font_file() {
-    use ab_glyph::{Font, FontRef};
-    let font = FontRef::try_from_slice(include_bytes!("../../../data/fonts/NotoSansMalayalam-subset.ttf")).unwrap();
-    assert_eq!(font.units_per_em().unwrap(), 1000.0);
-    let table = &bare_layout::advances::MALAYALAM;
-    let letters: Vec<(u32, u16)> = {
-        let mut v: Vec<_> = font.codepoint_ids().map(|(id, c)| (c as u32, font.h_advance_unscaled(id) as u16)).collect();
-        v.sort();
-        v
-    };
-    assert_eq!(&letters[..], &table[..]);
-    assert!(table.iter().all(|&(cp, _)| (0xd00..=0xd7f).contains(&cp)));
+    // Bold text uses Noto Sans Malayalam Bold, which is wider.
+    assert_eq!(font::width_of(Face::SansBold, 'മ'), 813);
 }

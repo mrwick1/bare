@@ -1430,8 +1430,8 @@ fn clamped(frags: &[Fragment], i: usize, b: IRect) -> Option<(usize, i32)> {
 fn ellipsize(text: &mut String, from: usize, (room, size, face): (f32, f32, Face)) {
     let dots = font::width_of(face, '\u{2026}') as f32 * size / 1000.0;
     let (mut used, mut cut) = (0.0, from);
-    for (i, c) in text[from..].char_indices() {
-        used += font::width_of(face, c) as f32 * size / 1000.0;
+    for ((i, c), (_, w)) in text[from..].char_indices().zip(font::widths(face, &text[from..])) {
+        used += w as f32 * size / 1000.0;
         if used > room - dots {
             break;
         }

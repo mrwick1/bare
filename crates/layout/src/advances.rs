@@ -1,4 +1,4 @@
-//! Advance widths of Noto Sans and Noto Serif, Regular and Bold, and of Noto Sans Malayalam, from `hmtx`, in 1/1000 em. Made by `tools/gen_font_advances.py`: do not edit.
+//! Advance widths of Noto Sans and Noto Serif, Regular and Bold, from `hmtx`, in 1/1000 em. Made by `tools/gen_font_advances.py`: do not edit.
 //! `font::width_of` reads these tables. The letters that the font lacks are not here.
 
 /// Advances of the letters 0 to 127, in 1/1000 em. 600 (0.6 em, the width of Noto Sans Mono) for a letter that the font does not have.
@@ -223,28 +223,4 @@ pub static SERIF_BOLD: [(u32, u16); 242] = [
     (0x20b6, 593), (0x20b7, 565), (0x20b8, 565), (0x20b9, 559), (0x20ba, 565), (0x20bb, 653),
     (0x20bc, 786), (0x20bd, 590), (0x20be, 700), (0x20bf, 565), (0x2116, 1026), (0x2122, 835),
     (0x2212, 573), (0x25cc, 594),
-];
-
-/// The letters of Noto Sans Malayalam (U+0D00 to U+0D7F): (code point, advance in 1/1000 em), sorted by code point. Every face uses them.
-pub static MALAYALAM: [(u32, u16); 118] = [
-    (0xd00, 0), (0xd01, 0), (0xd02, 453), (0xd03, 336), (0xd04, 583), (0xd05, 1495),
-    (0xd06, 1647), (0xd07, 986), (0xd08, 1745), (0xd09, 692), (0xd0a, 1451), (0xd0b, 871),
-    (0xd0c, 1167), (0xd0e, 1273), (0xd0f, 1272), (0xd10, 1988), (0xd12, 757), (0xd13, 1259),
-    (0xd14, 1510), (0xd15, 1038), (0xd16, 1000), (0xd17, 897), (0xd18, 1325), (0xd19, 1065),
-    (0xd1a, 933), (0xd1b, 1349), (0xd1c, 939), (0xd1d, 1655), (0xd1e, 1446), (0xd1f, 563),
-    (0xd20, 655), (0xd21, 1223), (0xd22, 1334), (0xd23, 1368), (0xd24, 1014), (0xd25, 896),
-    (0xd26, 641), (0xd27, 911), (0xd28, 911), (0xd29, 1021), (0xd2a, 896), (0xd2b, 1129),
-    (0xd2c, 1306), (0xd2d, 654), (0xd2e, 723), (0xd2f, 1035), (0xd30, 736), (0xd31, 674),
-    (0xd32, 859), (0xd33, 724), (0xd34, 654), (0xd35, 958), (0xd36, 1040), (0xd37, 1149),
-    (0xd38, 1223), (0xd39, 1190), (0xd3a, 773), (0xd3b, 0), (0xd3c, 0), (0xd3d, 466),
-    (0xd3e, 504), (0xd3f, 228), (0xd40, 228), (0xd41, 332), (0xd42, 332), (0xd43, 243),
-    (0xd44, 243), (0xd46, 715), (0xd47, 595), (0xd48, 1430), (0xd4a, 1427), (0xd4b, 1292),
-    (0xd4c, 1684), (0xd4d, 0), (0xd4e, 0), (0xd4f, 1244), (0xd54, 646), (0xd55, 1033),
-    (0xd56, 725), (0xd57, 759), (0xd58, 1223), (0xd59, 1131), (0xd5a, 1071), (0xd5b, 958),
-    (0xd5c, 1518), (0xd5d, 2010), (0xd5e, 1375), (0xd5f, 1341), (0xd60, 871), (0xd61, 1320),
-    (0xd62, 0), (0xd63, 0), (0xd66, 576), (0xd67, 896), (0xd68, 859), (0xd69, 1083),
-    (0xd6a, 797), (0xd6b, 971), (0xd6c, 1223), (0xd6d, 743), (0xd6e, 958), (0xd6f, 1122),
-    (0xd70, 1084), (0xd71, 907), (0xd72, 1411), (0xd73, 784), (0xd74, 920), (0xd75, 1233),
-    (0xd76, 1387), (0xd77, 1713), (0xd78, 2178), (0xd79, 1147), (0xd7a, 1519), (0xd7b, 1062),
-    (0xd7c, 736), (0xd7d, 1198), (0xd7e, 1044), (0xd7f, 1206),
 ];
