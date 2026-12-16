@@ -2304,6 +2304,20 @@ impl<E: Eng> Browser<E> {
         self.dom.fetch.client.borrow().clear_memory_cache();
         self.it.evac_open();
         self.collect(&[])?;
+        // The collection freed memory into the glibc heap: give its free pages back to the OS, once per idle period. `BARE_NO_TRIM=1`
+        // turns it off. With another allocator in front of `malloc` the call only trims what glibc still owns.
+        // TODO(orchestrator): call `release_slabs()` here, BEFORE the trim, so that the trim sees the pages that it frees.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            static TRIM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_NO_TRIM").is_none_or(|v| v != "1"));
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            if *TRIM {
+                // SAFETY: glibc; it frees unused pages of the heap and touches no live block.
+                unsafe { malloc_trim(0) };
+            }
+        }
         Ok(true)
     }
 
