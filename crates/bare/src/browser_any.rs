@@ -295,10 +295,16 @@ impl AnyBrowser {
         }
     }
 
-    /// Does `source` give `true`?
+    /// Does `source` give `true`? The check is not a script of the page: it does not delay the idle collection
+    /// (`Realm::evac_quiet`), so a driver that polls does not block it.
     pub fn script_true(&mut self, source: &str) -> AR<bool> {
         fn go<E: Eng>(b: &mut Browser<E>, source: &str) -> Result<bool, Fault<E>> {
-            let v = b.run_script(source)?;
+            let ran = b.it.evac_idle().map(|(ran, ..)| ran);
+            let v = b.run_script(source);
+            if let Some(ran) = ran {
+                b.it.set_ran(ran);
+            }
+            let v = v?;
             Ok(matches!(E::kind(v), Val::Bool(true)))
         }
         match self {

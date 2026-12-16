@@ -105,6 +105,12 @@ impl Realm {
         self.evac_min.map(|_| (self.api.ran, self.evac_quiet, self.evac_idle))
     }
 
+    /// Set the time of the last script run (`ApiState::ran`). The host puts back the time after a run that is not a script of the
+    /// page, such as a check of a test driver.
+    pub fn raw_set_ran(&mut self, ran: Option<std::time::Instant>) {
+        self.api.ran = ran;
+    }
+
     /// The next `raw_collect` is the host's idle collection: it may move cells (`Realm::evacuate`) when no script ran from the top for
     /// `Realm::evac_quiet`. Other collections never move cells.
     pub fn raw_evac_open(&mut self) {

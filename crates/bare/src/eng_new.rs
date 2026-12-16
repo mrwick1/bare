@@ -453,6 +453,9 @@ impl Ops<New> for Realm {
     fn evac_open(&mut self) {
         self.raw_evac_open()
     }
+    fn set_ran(&mut self, ran: Option<std::time::Instant>) {
+        self.raw_set_ran(ran)
+    }
     fn api_err<'s>(&mut self, e: Fault<New>) -> bare_js_api::Error<'s> {
         error(self, e)
     }

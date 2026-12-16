@@ -396,13 +396,14 @@ pub struct Realm {
     /// What the last collection counted.
     pub last_gc: crate::gc::Stats,
     /// Evacuation of sparse blocks (`Heap::evacuate`) in the collections that the host runs between tasks: the least net bytes that an
-    /// evacuation must give back. `None`: off (the default; `BARE_EVAC=1` turns it on, `BARE_EVAC_MIN_KIB` sets the bytes).
+    /// evacuation must give back. `None`: off (`BARE_EVAC=0`; on by default, `BARE_EVAC_MIN_KIB` sets the bytes).
     pub evac_min: Option<usize>,
     /// Evacuation runs only in the host's idle collection: the page took no input and no navigation for this long. The host reads it
     /// (`Realm::raw_evac_idle`); timers, network and message tasks may run in that time.
     pub evac_idle: std::time::Duration,
     /// The idle collection moves cells only when no script ran from the top for this long, so that it does not see the temporaries of
-    /// a task. The time of the last run is `ApiState::ran`.
+    /// a task. The time of the last run is `ApiState::ran`. 250 ms by default, so that a timer of one second does not block it;
+    /// `BARE_EVAC_QUIET_MS` sets it.
     pub evac_quiet: std::time::Duration,
     /// What the last evacuation found and did.
     pub last_evac: crate::heap::EvacStats,
@@ -733,11 +734,11 @@ impl Realm {
             collections: 0,
             cold_tick: None,
             last_gc: Default::default(),
-            evac_min: std::env::var_os("BARE_EVAC").is_some_and(|v| v == "1").then(|| {
+            evac_min: std::env::var_os("BARE_EVAC").is_none_or(|v| v != "0").then(|| {
                 std::env::var("BARE_EVAC_MIN_KIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(EVAC_MIN, |k| k << 10)
             }),
             evac_idle: std::time::Duration::from_secs(30),
-            evac_quiet: std::time::Duration::from_secs(2),
+            evac_quiet: std::time::Duration::from_millis(std::env::var("BARE_EVAC_QUIET_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(250)),
             last_evac: Default::default(),
             rx: None,
             coll: None,

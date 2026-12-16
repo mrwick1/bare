@@ -91,17 +91,17 @@ fn the_page_loop_wakes_for_the_idle_collection() {
     big(|| {
         let mut p = Page::new(Source::Browser(Box::new(browser().into())), (200, 150));
         let n = p.browser().unwrap().it.collections;
-        // Nothing is queued: the next wake is the idle collection.
+        // Nothing is queued: the page is quiet, and the loop wakes for the idle collection (`Page::idle_wake`).
         let (ran, next) = p.tick();
-        assert!(!ran);
-        let next = next.expect("the loop wakes for the idle collection");
+        assert_eq!((ran, next), (false, None), "the idle collection is not work of the page");
+        let wake = p.idle_wake().expect("the loop wakes for the idle collection");
         assert_eq!(p.browser().unwrap().it.collections, n);
-        wait_until(next);
-        let (_, next) = p.tick();
+        wait_until(wake);
+        p.tick();
         assert_eq!(p.browser().unwrap().it.collections, n + 1);
-        assert_eq!(next, None, "nothing more to wake for while idle");
-        let (_, next) = p.tick();
-        assert_eq!((p.browser().unwrap().it.collections, next), (n + 1, None));
+        assert_eq!(p.idle_wake(), None, "nothing more to wake for while idle");
+        p.tick();
+        assert_eq!((p.browser().unwrap().it.collections, p.idle_wake()), (n + 1, None));
     });
 }
 

@@ -2269,7 +2269,7 @@ impl<E: Eng> Browser<E> {
     }
 
     /// Evacuation is on: the start of the idle period (the last input or navigation of this page or of its top page), and when its
-    /// collection is due: no input for `Realm::evac_idle` (30 s) and no script for `Realm::evac_quiet` (2 s). Timer, network and
+    /// collection is due: no input for `Realm::evac_idle` (30 s) and no script for `Realm::evac_quiet` (250 ms). Timer, network and
     /// message tasks do not end the idle period.
     fn idle_from(&self) -> Option<(std::time::Instant, std::time::Instant)> {
         let (ran, quiet, idle) = self.it.evac_idle()?;

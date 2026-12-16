@@ -169,6 +169,8 @@ mod browser_xhr_tests;
 #[cfg(test)]
 mod browser_idle_gc_tests;
 #[cfg(test)]
+mod browser_any_quiet_tests;
+#[cfg(test)]
 mod browser_xhr_charset_tests;
 #[cfg(test)]
 mod browser_eventsource_tests;
