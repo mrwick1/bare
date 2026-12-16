@@ -143,9 +143,9 @@ impl PortableUnit {
                 .sum::<usize>()
             + codes.capacity() * size_of::<Code<u32>>()
             + codes.iter().map(Code::cache_bytes).sum::<usize>()
-            + facts.fns.capacity() * size_of::<crate::facts::FnFacts>()
-            + facts.caps.capacity() * size_of::<crate::ast::Span>()
-            + facts.by_start.capacity() * size_of::<crate::facts::FnId>()
+            + facts.fns.bytes()
+            + facts.caps.bytes()
+            + facts.by_start.bytes()
             + pending.capacity() * size_of::<(usize, Child)>()
             + child_names
             + chains

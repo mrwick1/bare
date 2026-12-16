@@ -73,6 +73,13 @@ fn stub(atoms: &SharedAtoms, f: &FnFacts, name: Option<&str>) -> Result<Code, St
     Ok(c)
 }
 
+/// Move the facts of a text into the slab. They are final: the compile of a function reads them and never writes them.
+pub(crate) fn freeze(f: &mut Facts) {
+    f.fns.freeze(crate::bytecode::pack);
+    f.caps.freeze(crate::bytecode::pack);
+    f.by_start.freeze(crate::bytecode::pack);
+}
+
 /// One source text that has stubs: the text and its facts.
 struct Unit {
     /// None denotes the static prelude source.
@@ -236,7 +243,14 @@ impl LazyCompile for Lazy {
         let u = match self.pre {
             Some(u) => u,
             None => {
-                self.units.push(Unit { source: None, facts: crate::prelude_facts::facts(), scoped: false, pre: true, lines: Default::default(), name: None });
+                // The facts of the prelude are the same for every realm: one frozen copy of the process.
+                static FACTS: OnceLock<Facts> = OnceLock::new();
+                let facts = FACTS.get_or_init(|| {
+                    let mut f = crate::prelude_facts::facts();
+                    freeze(&mut f);
+                    f
+                });
+                self.units.push(Unit { source: None, facts: facts.clone(), scoped: false, pre: true, lines: Default::default(), name: None });
                 self.pre = Some(self.units.len() - 1);
                 self.units.len() - 1
             }
@@ -270,6 +284,7 @@ impl LazyCompile for Lazy {
         })?;
         let (mut new, mut pending) = (Vec::new(), Vec::new());
         Loader { source: src, facts: &mut facts, atoms: &self.atoms, limits: self.limits, base: 0, codes: &mut new, lazy: Some(&mut pending), scoped: mode.scoped, pre: false }.add(top)?;
+        freeze(&mut facts);
         let unit = UnitCode { codes: new, facts, pending, info: None };
         bind_unit(self, codes, crate::source_map::Src::new(src), unit, mode.scoped).map(|(at, _)| at)
     }
@@ -337,6 +352,7 @@ pub(crate) fn compile_unit(src: &str, mode: Mode, limits: Limits, atoms: &Shared
     };
     let (mut codes, mut pending) = (Vec::new(), Vec::new());
     Loader { source: src, facts: &mut facts, atoms, limits, base: 0, codes: &mut codes, lazy: Some(&mut pending), scoped, pre: false }.add(top)?;
+    freeze(&mut facts);
     Ok(UnitCode { codes, facts, pending, info })
 }
 
