@@ -2304,9 +2304,10 @@ impl<E: Eng> Browser<E> {
         self.dom.fetch.client.borrow().clear_memory_cache();
         self.it.evac_open();
         self.collect(&[])?;
+        // The write-once code arrays are in file pages: give their pages back first.
+        bare_vex::bytecode::release_slabs();
         // The collection freed memory into the glibc heap: give its free pages back to the OS, once per idle period. `BARE_NO_TRIM=1`
         // turns it off. With another allocator in front of `malloc` the call only trims what glibc still owns.
-        // TODO(orchestrator): call `release_slabs()` here, BEFORE the trim, so that the trim sees the pages that it frees.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
             static TRIM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_NO_TRIM").is_none_or(|v| v != "1"));
