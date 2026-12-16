@@ -81,6 +81,11 @@ const EV_PIN: u8 = 1;
 const EV_FROM: u8 = 2;
 /// The block holds copies that the last [`Heap::evacuate`] made, until [`Heap::evac_done`].
 const EV_TO: u8 = 4;
+/// The block is under a hotness window ([`Heap::watch_begin`]): `bare_os::cold` holds an entry for it.
+const EV_WATCH: u8 = 8;
+/// In a segregated idle evacuation ([`Heap::evac_seg`]), a block under this percent full is a candidate when it holds a cold cell
+/// (the normal rule is under 50%).
+const SEG_CUTOFF: usize = 85;
 /// The sources of a pin ([`pin`]): what holds the address of the cell outside the heap. [`EvacStats::pin_src`] counts bytes by source.
 pub(crate) const PIN_STACK: u8 = 0;
 pub(crate) const PIN_PERSIST: u8 = 1;
@@ -121,6 +126,9 @@ struct Header {
     ev: u8,
     /// The sources of the pins of this collection, one bit for each `PIN_*` (in the padding before `len`).
     pins: u16,
+    /// One bit for each page of a small block that a cell was touched on in the last hotness window ([`Heap::watch_begin`]); all
+    /// bits set when the window did not see the block. Read only by [`Heap::evacuate`] right after the window.
+    hot: u16,
     /// The length of the mapping: [`BLOCK`] for a block of cells.
     len: usize,
     marks: [u64; MARK_WORDS],
@@ -243,12 +251,20 @@ pub struct Heap {
     pub pin_masks: Vec<(u16, usize)>,
     /// The blocks with [`EV_TO`].
     moved_to: Vec<Block>,
+    /// Idle evacuation separates hot cells from cold ones (see [`Heap::evacuate`]); the host sets it with the idle collection.
+    pub(crate) evac_seg: bool,
+    /// When the hotness window began ([`Heap::watch_begin`]); `None` when no window is open.
+    watch_since: Option<std::time::Instant>,
+    /// The window that just ended left the hot pages in the headers: the next [`Heap::evacuate`] reads them.
+    watch_data: bool,
+    /// The blocks of the cold stream of the last [`Heap::evacuate`] that moved cells, with their class.
+    cold_dest: Vec<(Block, u8)>,
 }
 
 /// What one [`Heap::evacuate`] found and did. Bytes of blocks are resident bytes (pages that are not released).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvacStats {
-    /// Blocks under half full with a live cell, and their bytes.
+    /// Blocks under half full with a live cell (in a segregated evacuation also the blocks under [`SEG_CUTOFF`] percent that hold a cold cell), and their bytes.
     pub sparse: usize,
     pub sparse_bytes: usize,
     /// Of those, the blocks that a pin or a fixed cell (an atom, a symbol) kept in place, and their bytes.
@@ -266,6 +282,11 @@ pub struct EvacStats {
     pub fixed: usize,
     pub fixed_bytes: usize,
     pub fixed_live: usize,
+    /// A segregated evacuation: the bytes of the cells that went to the hot blocks and to the cold blocks, and the cold blocks.
+    /// All 0 when the evacuation did not separate cells.
+    pub hot_bytes: usize,
+    pub cold_bytes: usize,
+    pub cold_blocks: usize,
 }
 
 impl Default for Heap {
@@ -298,6 +319,10 @@ impl Default for Heap {
             pin_log: false,
             pin_masks: Vec::new(),
             moved_to: Vec::new(),
+            evac_seg: false,
+            watch_since: None,
+            watch_data: false,
+            cold_dest: Vec::new(),
         }
     }
 }
@@ -566,13 +591,15 @@ impl Heap {
             None => self.map(BLOCK)?.cast(),
         };
         let cell = CLASSES[c % NCLASS];
-        let h = Header { cell, cells: ((BLOCK - FIRST) / cell as usize) as u32, live: 0, linked: 0, released: 0, cold: false, ev: 0, pins: 0, len: BLOCK, marks: [0; MARK_WORDS] };
+        let h = Header { cell, cells: ((BLOCK - FIRST) / cell as usize) as u32, live: 0, linked: 0, released: 0, cold: false, ev: 0, pins: 0, hot: u16::MAX, len: BLOCK, marks: [0; MARK_WORDS] };
         // SAFETY: the block is ours and starts with room for a header.
         unsafe { b.as_ptr().write(h) };
         Some(b)
     }
 
     fn release(&mut self, b: Block) {
+        // SAFETY: a block of this heap.
+        unsafe { unwatch_block(b) };
         if self.pool.len() < POOL_KEEP {
             self.pool.push(b);
         } else {
@@ -582,6 +609,8 @@ impl Heap {
 
     fn unmap(&mut self, b: Block) {
         // SAFETY: `b` is a whole mapping of this heap, and the heap no longer lists it.
+        unsafe { unwatch_block(b) };
+        // SAFETY: as above.
         let len = unsafe { (*b.as_ptr()).len };
         // SAFETY: as above.
         let _ = unsafe { pages::unmap(b.cast(), len) };
@@ -621,13 +650,17 @@ impl Heap {
         let b: Block = self.map(len)?.cast();
         self.grown += len;
         // SAFETY: a new mapping with room for the header.
-        unsafe { b.as_ptr().write(Header { cell: 0, cells: self.large.len() as u32, live: 0, linked: 0, released: 0, cold: false, ev: 0, pins: 0, len, marks: [0; MARK_WORDS] }) };
+        unsafe { b.as_ptr().write(Header { cell: 0, cells: self.large.len() as u32, live: 0, linked: 0, released: 0, cold: false, ev: 0, pins: 0, hot: u16::MAX, len, marks: [0; MARK_WORDS] }) };
         self.large.push(b);
         Some(NonNull::new(b.as_ptr().cast::<u8>().wrapping_add(FIRST)).expect("not null"))
     }
 
     /// Begin a collection: finish the sweep of the last cycle, so every mark bit is clear.
     pub fn start_mark(&mut self) {
+        // The marker reads every live cell: the window ends. Only the idle collection that moves cells uses what it saw.
+        if self.watch_since.is_some() {
+            self.watch_end(self.pinning);
+        }
         self.rejoin_touched();
         let grown = self.grown;
         for c in 0..NLIST {
@@ -985,6 +1018,113 @@ impl Heap {
 }
 
 impl Heap {
+    /// Open a hotness window: watch every page after page 0 of each block of cells (`bare_os::cold::watch`). The first touch of a
+    /// page gives it back and records it, so a window costs one fault for each page that the page touches, and nothing when no window
+    /// is open: the interpreter has no barrier. [`Heap::start_mark`] ends the window. When that collection is the idle collection
+    /// that moves cells (`pinning`), [`Heap::evacuate`] puts the cells of the pages that nobody touched into blocks of their own.
+    /// False when this target has no fault handler. Call it between tasks; no system call may get a pointer into a cell while the
+    /// window is open (the rule of [`Heap::arm`]).
+    pub fn watch_begin(&mut self) -> bool {
+        if !bare_os::cold::install() {
+            return false;
+        }
+        if self.watch_since.is_some() {
+            return true;
+        }
+        self.watch_data = false;
+        for c in 0..NCLASS {
+            for &b in self.swept[c].iter().chain(&self.unswept[c]) {
+                // SAFETY: `b` is a block of this heap, with no other reference to its header.
+                let h = unsafe { &mut *b.as_ptr() };
+                h.hot = u16::MAX;
+                let used = (FIRST + h.cells as usize * h.cell as usize).div_ceil(PAGE);
+                let mask = ((1u32 << used) - 2) as u16 & !h.released;
+                // SAFETY: a block of this heap, in no table; its pages are committed (a released page is not in the mask). The caller
+                // keeps system calls away from the cells.
+                if mask != 0 && unsafe { bare_os::cold::watch(b.cast(), mask) }.is_ok() {
+                    h.ev |= EV_WATCH;
+                }
+            }
+        }
+        self.watch_since = Some(std::time::Instant::now());
+        true
+    }
+
+    /// How long the window has been open.
+    pub fn watch_age(&self) -> Option<std::time::Duration> {
+        self.watch_since.map(|t| t.elapsed())
+    }
+
+    /// Close the window: give back the pages. With `keep`, each block records the pages that were touched (`Header::hot`) for the
+    /// next [`Heap::evacuate`]. A block that the table had no room for stays all hot.
+    pub fn watch_end(&mut self, keep: bool) {
+        self.watch_since = None;
+        let mut any = false;
+        for c in 0..NCLASS {
+            for &b in self.swept[c].iter().chain(&self.unswept[c]) {
+                // SAFETY: `b` is a block of this heap, with no other reference to its header.
+                let h = unsafe { &mut *b.as_ptr() };
+                if h.ev & EV_WATCH == 0 {
+                    continue;
+                }
+                h.ev &= !EV_WATCH;
+                if let Some(untouched) = bare_os::cold::unwatch(b.cast()) {
+                    h.hot = if keep { !untouched } else { u16::MAX };
+                    any |= keep;
+                }
+            }
+        }
+        self.watch_data = any;
+    }
+
+}
+
+/// End the window of `b` when it is under one. Call it before the block is pooled or unmapped.
+///
+/// # Safety
+/// `b` is a block of a heap, with no other reference to its header.
+unsafe fn unwatch_block(b: Block) {
+    // SAFETY: by the contract of this function.
+    unsafe {
+        if (*b.as_ptr()).ev & EV_WATCH != 0 {
+            (*b.as_ptr()).ev &= !EV_WATCH;
+            bare_os::cold::unwatch(b.cast());
+        }
+    }
+}
+
+/// True when live cell `i` of size `cell` at `base` touches only pages that the window did not see touched (`hot` has no bit of its
+/// pages), and the cell may leave RAM (`gc::leaves_ram`).
+///
+/// # Safety
+/// Cell `i` of the block at `base` is live.
+unsafe fn cell_is_cold(base: *mut u8, i: usize, cell: usize, hot: u16) -> bool {
+    // SAFETY: by the contract of this function: a live cell starts with its header.
+    cell_pages(cell, i) & hot == 0 && crate::gc::leaves_ram(unsafe { base.add(i * cell).cast::<crate::cell::CellHeader>().read() })
+}
+
+/// The live cells of block `b` that [`cell_is_cold`] says are cold.
+///
+/// # Safety
+/// `b` is a block of a heap after its collection; its marks name its live cells.
+unsafe fn cold_live(b: Block) -> usize {
+    // SAFETY: by the contract of this function.
+    let (cell, cells, hot, marks) = unsafe { (b.as_ref().cell as usize, b.as_ref().cells as usize, b.as_ref().hot, &(*b.as_ptr()).marks) };
+    let base = b.as_ptr().cast::<u8>().wrapping_add(FIRST);
+    let mut n = 0;
+    for (w, &m) in marks[..cells.div_ceil(64)].iter().enumerate() {
+        let mut m = m;
+        while m != 0 {
+            let i = w * 64 + m.trailing_zeros() as usize;
+            m &= m - 1;
+            // SAFETY: a live cell.
+            n += unsafe { cell_is_cold(base, i, cell, hot) } as usize;
+        }
+    }
+    n
+}
+
+impl Heap {
     /// Move the live cells of the sparse blocks into new dense blocks and give the old blocks back (see the module comment). Call it right
     /// after a collection with [`Heap::pinning`] set, before any allocation: the mark bits of that collection name the live cells. A
     /// block is a candidate when it is under half full, no pin holds it, and it holds no atom or symbol (tables outside the heap hold
@@ -998,7 +1138,10 @@ impl Heap {
         }
         let mut st = EvacStats::default();
         self.pin_masks.clear();
-        let (mut from, mut need) = (Vec::new(), [0usize; NCLASS]);
+        self.cold_dest.clear();
+        // The hotness of the window ends here, moved or not. Without it the cells are all hot.
+        let seg = self.evac_seg && std::mem::take(&mut self.watch_data);
+        let (mut from, mut need_hot, mut need_cold) = (Vec::new(), [0usize; NCLASS], [0usize; NCLASS]);
         let (mut freed, mut moved) = (0, 0);
         for &b in self.unswept[NCLASS..].iter().flatten() {
             // SAFETY: a block of this heap.
@@ -1008,18 +1151,23 @@ impl Heap {
             st.fixed_bytes += (used - (h.released as u32 & ((1u32 << used) - 1)).count_ones() as usize) * PAGE;
             st.fixed_live += h.live as usize * h.cell as usize;
         }
-        for (c, need) in need.iter_mut().enumerate() {
+        for c in 0..NCLASS {
             for &b in &self.unswept[c] {
                 // SAFETY: `b` is a block of this heap, with no other reference to its header.
                 let h = unsafe { &mut *b.as_ptr() };
                 let pinned = std::mem::take(&mut h.ev) & EV_PIN != 0;
                 let mut pins = std::mem::take(&mut h.pins);
-                let (cell, cells, live) = (h.cell as usize, h.cells as usize, h.live as usize);
-                if live == 0 || live * 2 >= cells {
+                let (cell, cells, live, released) = (h.cell as usize, h.cells as usize, h.live as usize, h.released);
+                if live == 0 {
+                    continue;
+                }
+                // A segregated evacuation also takes a fuller block when it holds a cold cell: the cold cell leaves its hot neighbours.
+                // SAFETY: the marks name live cells of this block.
+                if live * 2 >= cells && !(seg && live * 100 < cells * SEG_CUTOFF && unsafe { cold_live(b) } > 0) {
                     continue;
                 }
                 let used = (FIRST + cells * cell).div_ceil(PAGE);
-                let res = (used - (h.released as u32 & ((1u32 << used) - 1)).count_ones() as usize) * PAGE;
+                let res = (used - (released as u32 & ((1u32 << used) - 1)).count_ones() as usize) * PAGE;
                 st.sparse += 1;
                 st.sparse_bytes += res;
                 // SAFETY: the marks name live cells of this block.
@@ -1036,8 +1184,11 @@ impl Heap {
                     }
                     continue;
                 }
+                // SAFETY: as above.
+                let cold = if seg { unsafe { cold_live(b) } } else { 0 };
                 from.push((b, c));
-                *need += live;
+                need_hot[c] += live - cold;
+                need_cold[c] += cold;
                 freed += res;
                 moved += live * cell;
             }
@@ -1046,10 +1197,13 @@ impl Heap {
             return (st, None);
         }
         // Map every new block first: a failure moves nothing.
+        // Of each class, the hot blocks come first and the cold blocks after them: `blocks_hot[c]` of the first.
         let mut to: Vec<(Block, usize)> = Vec::new();
-        for (c, &n) in need.iter().enumerate() {
+        let mut blocks_hot = [0usize; NCLASS];
+        for c in 0..NCLASS {
             let cells = (BLOCK - FIRST) / CLASSES[c] as usize;
-            for _ in 0..n.div_ceil(cells) {
+            blocks_hot[c] = need_hot[c].div_ceil(cells);
+            for _ in 0..blocks_hot[c] + need_cold[c].div_ceil(cells) {
                 match self.new_block(c) {
                     Some(b) => to.push((b, c)),
                     None => {
@@ -1067,15 +1221,15 @@ impl Heap {
             // SAFETY: as above.
             self.unswept[c].retain(|b| unsafe { b.as_ref().ev } & EV_FROM == 0);
         }
-        // Copy. The new blocks of a class fill in order; each copy is marked, and the old cell holds its address.
-        let mut next = [0usize; NCLASS];
+        // Copy. The new blocks of a stream fill in order; each copy is marked, and the old cell holds its address.
+        let (mut next, mut next_cold) = ([0usize; NCLASS], [0usize; NCLASS]);
         let mut first = [0usize; NCLASS];
         for (i, &(_, c)) in to.iter().enumerate().rev() {
             first[c] = i;
         }
         for &(b, c) in &from {
             // SAFETY: a block of this heap; the marks are copied, so no reference to the header lives while cells are written.
-            let (cell, cells, marks) = unsafe { (b.as_ref().cell as usize, b.as_ref().cells as usize, b.as_ref().marks) };
+            let (cell, cells, marks, hot) = unsafe { (b.as_ref().cell as usize, b.as_ref().cells as usize, b.as_ref().marks, b.as_ref().hot) };
             let base = b.as_ptr().cast::<u8>().wrapping_add(FIRST);
             for (w, &m) in marks[..cells.div_ceil(64)].iter().enumerate() {
                 let mut m = m;
@@ -1083,8 +1237,14 @@ impl Heap {
                     let i = w * 64 + m.trailing_zeros() as usize;
                     m &= m - 1;
                     let per = (BLOCK - FIRST) / cell;
-                    let (t, j) = (to[first[c] + next[c] / per].0, next[c] % per);
-                    next[c] += 1;
+                    // SAFETY: a live cell of the emptied block that no copy has overwritten yet.
+                    let (t, j) = if seg && unsafe { cell_is_cold(base, i, cell, hot) } {
+                        next_cold[c] += 1;
+                        (to[first[c] + blocks_hot[c] + (next_cold[c] - 1) / per].0, (next_cold[c] - 1) % per)
+                    } else {
+                        next[c] += 1;
+                        (to[first[c] + (next[c] - 1) / per].0, (next[c] - 1) % per)
+                    };
                     let src = base.wrapping_add(i * cell);
                     let dst = t.as_ptr().cast::<u8>().wrapping_add(FIRST + j * cell);
                     // SAFETY: `src` is a live cell of an emptied block and `dst` a cell of a new block of the same class; they do not overlap.
@@ -1102,7 +1262,11 @@ impl Heap {
             let per = (BLOCK - FIRST) / CLASSES[c] as usize;
             // SAFETY: a new block of this heap. Every cell is live or free: its sweep links the free ones, so the prefix is all linked.
             let h = unsafe { &mut *b.as_ptr() };
-            h.live = (next[c] - (i - first[c]) * per).min(per) as u32;
+            let k = i - first[c];
+            h.live = if k < blocks_hot[c] { next[c] - k * per } else { next_cold[c] - (k - blocks_hot[c]) * per }.min(per) as u32;
+            if k >= blocks_hot[c] {
+                self.cold_dest.push((b, c as u8));
+            }
             h.linked = h.cells;
             h.ev = EV_TO;
             self.unswept[c].push(b);
@@ -1130,6 +1294,13 @@ impl Heap {
             // SAFETY: a large mapping of this heap holds one live cell after its header.
             unsafe { fix(shapes, NonNull::new_unchecked(b.as_ptr().cast::<u8>().wrapping_add(FIRST)), colls) };
         }
+        for c in 0..NCLASS {
+            if seg {
+                st.hot_bytes += next[c] * CLASSES[c] as usize;
+                st.cold_bytes += next_cold[c] * CLASSES[c] as usize;
+            }
+        }
+        st.cold_blocks = self.cold_dest.len();
         st.moved_blocks = from.len();
         st.freed_bytes = freed;
         st.moved_bytes = moved;
@@ -1413,3 +1584,7 @@ mod evac_roots_tests;
 #[cfg(test)]
 #[path = "heap_evac_idle_tests.rs"]
 mod evac_idle_tests;
+
+#[cfg(test)]
+#[path = "heap_evac_seg_tests.rs"]
+mod evac_seg_tests;

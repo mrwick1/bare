@@ -58,6 +58,21 @@ use std::rc::Rc;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The switches of the segregated idle evacuation, read once. `BARE_EVAC_SEG=1`: the host's idle collection separates the hot cells
+/// from the cold ones (`Heap::evacuate`) after a hotness window (`Realm::raw_evac_window`, `BARE_EVAC_WINDOW_MS`, 2,500 by default).
+struct Seg {
+    evac: bool,
+    window: std::time::Duration,
+}
+
+fn seg() -> &'static Seg {
+    static SEG: std::sync::LazyLock<Seg> = std::sync::LazyLock::new(|| {
+        let ms = std::env::var("BARE_EVAC_WINDOW_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
+        Seg { evac: std::env::var_os("BARE_EVAC_SEG").is_some_and(|v| v == "1"), window: std::time::Duration::from_millis(ms) }
+    });
+    &SEG
+}
+
 #[cfg(test)]
 thread_local! {
     /// The calls of [`Realm::get_field_slow`]: a read that missed its inline cache (tests count the hits with it).
@@ -653,12 +668,28 @@ impl Realm {
         o.value()
     }
 
+    /// Start the hotness window of the idle collection (`Heap::watch_begin`), when `BARE_EVAC_SEG=1` asks for it.
+    /// Gives when to ask again: `None` means the window is long enough (or off), so the host may run the idle collection now
+    /// (`raw_evac_open`, `raw_collect`). A collection that is not the idle one closes the window, so the next call opens it again.
+    pub fn raw_evac_window(&mut self) -> Option<std::time::Instant> {
+        if !seg().evac || self.evac_min.is_none() {
+            return None;
+        }
+        let wait = match self.heap.watch_age() {
+            Some(age) => seg().window.checked_sub(age)?,
+            None if self.heap.watch_begin() => seg().window,
+            None => return None,
+        };
+        Some(std::time::Instant::now() + wait)
+    }
+
     pub fn new(shared: Arc<SharedAtoms>) -> Realm {
         let mut heap = Heap::default();
         // Cold blocks (`heap.rs`) are off until a policy uses them; `BARE_COLD=1` turns the mechanism on.
         if std::env::var_os("BARE_COLD").is_some_and(|v| v == "1") {
             heap.enable_cold();
         }
+        heap.evac_seg = seg().evac;
         let mut shapes = Shapes::default();
         // The names that `typeof` gives are shared atoms, as the string literals of the code are (`LoadAtom` loads the shared atom), so a
         // comparison with a literal is a pointer test whatever the order of compile and `Realm::new`.
@@ -908,6 +939,16 @@ impl Realm {
             }
             let masks: Vec<String> = agg.iter().map(|(m, b)| format!("{m:x}:{}", b >> 10)).collect();
             eprintln!("evacsrc: heap={:p} moved={} src_kib={:?} masks={}", &self.heap, s.moved_blocks, s.pin_src.map(|b| b >> 10), masks.join(","));
+            if seg().evac {
+                eprintln!(
+                    "evacseg: heap={:p} hot_mib={:.1} cold_mib={:.1} cold_blocks={} watch_faults={}",
+                    &self.heap,
+                    s.hot_bytes as f64 / 1048576.0,
+                    s.cold_bytes as f64 / 1048576.0,
+                    s.cold_blocks,
+                    bare_os::cold::watch_faults()
+                );
+            }
         }
     }
 
