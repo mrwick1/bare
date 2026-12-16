@@ -88,6 +88,10 @@ impl Realm {
         // (`Realm::raw_evac_open`), and only when no script ran from the top for `Realm::evac_quiet`.
         let open = std::mem::take(&mut self.api.evac_open);
         self.heap.pinning = open && self.evac_min.is_some() && self.api.ran.is_none_or(|t| t.elapsed() >= self.evac_quiet);
+        // The idle collection: drop the feedback first, so that the cells it holds are freed in this pass.
+        if self.heap.pinning {
+            self.drop_feedback();
+        }
         self.collect(&mut [], |m| {
             // The caller keeps copies of these values: they pin their blocks.
             m.src = crate::heap::PIN_EXTRA;
