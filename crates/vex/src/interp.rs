@@ -2790,7 +2790,7 @@ fn super_info(realm: &Realm, stack: &[Value], fp: usize) -> Option<(Value, Value
 /// The default constructors of a class: `constructor() {}` and `constructor(...args) { super(...args); }`.
 fn default_ctors() -> [Code; 2] {
     let mut base = Code::new(0, 0);
-    base.words = vec![Op::RetUndef as u32];
+    base.words = vec![Op::RetUndef as u32].into();
     let mut a = Asm::default();
     for ins in [Ins::new(Op::CreateRest, 0, 0, 0), Ins::new(Op::CallSuperSpread, 1, 0, 0), Ins::new(Op::InitSuperFields, 1, 0, 0), Ins::new(Op::LoadUndef, 2, 0, 0), Ins::new(Op::RetDerived, 2, 1, 0)] {
         a.emit(ins);
@@ -2798,7 +2798,7 @@ fn default_ctors() -> [Code; 2] {
     let asm = a.finish().expect("the default constructor assembles");
     let mut derived = Code::new(3, 1);
     derived.flags = CF_ARGS | CF_LINK;
-    derived.words = asm.words;
+    derived.words = asm.words.into();
     derived.roots = RootMaps::new(3);
     derived.roots.add(asm.pcs[0], [0]);
     derived.roots.add(asm.pcs[1], [0]);

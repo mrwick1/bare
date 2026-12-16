@@ -493,7 +493,7 @@ fn a_generator_that_waits_as_a_stub_is_compiled_at_its_first_call() {
     stub.fn_len = 1;
     let mut w = Vec::new();
     encode(&mut w, &Ins::new(Op::Lazy, 0, 0, 0)).unwrap();
-    stub.words = w;
+    stub.words = w.into();
     let mut vm = Vm::new(Program { codes: vec![main_next(&sh, 6), stub] }, sh.clone());
     vm.realm.lazy = Some(Box::new(Hand(Some(gen_acc(&sh)))));
     assert_eq!(vm.run_main(0), Ok(n(15)));

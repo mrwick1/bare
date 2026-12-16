@@ -1,6 +1,7 @@
 //! Large constant trees use a single allocation opcode and a flat recipe.
 use crate::ast::{ExprId, ExprKind, Key, PropKind, Span, UnaryOp};
-use crate::bytecode::Op;
+use crate::bytecode::{Op, pack};
+use bare_os::slab::SlabSlice;
 use crate::compile::{CR, CompileError, Fc};
 use crate::string::{Chars, Str};
 use crate::interp_rt::{Key as RuntimeKey, R, Realm};
@@ -11,7 +12,7 @@ use crate::parse::data_scan::{MAX_DEPTH, Part, Scan};
 pub(crate) use crate::parse::data_scan::MIN_BYTES;
 
 /// A prefix tree. A container header is followed by its children in source order. Each object child has a string key first.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Item<A> {
     Object(u32),
     Array(u32),
@@ -19,18 +20,20 @@ enum Item<A> {
     Scalar(Value),
 }
 
-/// Built only from the validated syntax tree. Its strings are shared atoms, with the same lifetime as `Code::atoms`.
+/// Built only from the validated syntax tree. Its strings are shared atoms, with the same lifetime as `Code::atoms`. The items are in
+/// the slab (`bytecode::pack`): nothing writes them after the build.
 #[derive(Debug)]
-pub(crate) struct DataLiteral<A = Str>(Box<[Item<A>]>);
+pub(crate) struct DataLiteral<A = Str>(SlabSlice<Item<A>>);
 
 impl<A: Copy> DataLiteral<A> {
-    pub(crate) fn map_atoms<B>(&self, mut map: impl FnMut(A) -> B) -> DataLiteral<B> {
-        DataLiteral(self.0.iter().map(|item| match *item {
+    pub(crate) fn map_atoms<B: Copy>(&self, mut map: impl FnMut(A) -> B) -> DataLiteral<B> {
+        let items: Vec<Item<B>> = self.0.iter().map(|item| match *item {
             Item::Object(n) => Item::Object(n),
             Item::Array(n) => Item::Array(n),
             Item::String(a) => Item::String(map(a)),
             Item::Scalar(v) => Item::Scalar(v),
-        }).collect())
+        }).collect();
+        DataLiteral(pack(&items))
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -54,7 +57,7 @@ impl<'a> Fc<'a> {
 
     fn emit_data_items(&mut self, items: Vec<Item<Str>>, dst: u32) {
         let index = self.data.len() as u32;
-        self.data.push(DataLiteral(items.into_boxed_slice()));
+        self.data.push(DataLiteral(pack(&items)));
         self.op(Op::NewDataLit, dst, index, 0);
     }
 
@@ -226,3 +229,7 @@ mod span_tests;
 #[cfg(test)]
 #[path = "data_lit_integer_tests.rs"]
 mod integer_tests;
+
+#[cfg(test)]
+#[path = "data_lit_slab_tests.rs"]
+mod slab_tests;

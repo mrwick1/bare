@@ -10,12 +10,12 @@ use crate::string::Chars;
 fn build(nregs: u16, nparams: u16, f: impl FnOnce(&mut Asm)) -> (SharedAtoms, Code) {
     let shared = SharedAtoms::default();
     let mut c = Code::new(nregs, nparams);
-    c.atoms = (0..4).map(|i| shared.intern(Chars::One(format!("n{i}").as_bytes())).unwrap()).collect();
+    c.atoms = (0..4).map(|i| shared.intern(Chars::One(format!("n{i}").as_bytes())).unwrap()).collect::<Vec<_>>().into();
     let mut a = Asm::default();
     f(&mut a);
     let out = a.finish().unwrap();
-    c.words = out.words;
-    c.loops = out.loops;
+    c.words = out.words.into();
+    c.loops = out.loops.into();
     maps(&mut c, |_| (0..nparams as usize).collect());
     (shared, c)
 }
@@ -50,7 +50,7 @@ fn counting_loop() -> (SharedAtoms, Code) {
         a.bind(exit);
         a.emit(ins(Op::Ret, 1, 0, 0));
     });
-    c.sites = vec![0];
+    c.sites = vec![0].into();
     maps(&mut c, |_| vec![0, 1]);
     (s, c)
 }
@@ -108,13 +108,13 @@ fn operand_ranges_and_tables() {
 #[test]
 fn a_site_has_an_atom_and_one_instruction() {
     let (_s, mut c) = counting_loop();
-    c.sites = vec![4];
+    c.sites = vec![4].into();
     bad(&c, "site 0 has no atom");
     let (_s, mut c) = counting_loop();
-    c.sites = vec![0, 1];
+    c.sites = vec![0, 1].into();
     bad(&c, "site 1 is used 0 times");
     let (_s, mut c) = build(2, 1, |a| _ = (a.emit(ins(Op::GetField, 1, 0, 0)), a.emit(ins(Op::GetField, 1, 0, 0)), a.emit(ins(Op::Ret, 1, 0, 0))));
-    c.sites = vec![0];
+    c.sites = vec![0].into();
     bad(&c, "site 0 is used 2 times");
     c.recipes.push(&[9]);
     bad(&c, "a recipe names no atom");
@@ -163,14 +163,14 @@ fn the_loop_table() {
         f(&mut c);
         bad(&c, what);
     };
-    t(&|c| c.loops.clear(), "a back edge that no loop covers");
-    t(&|c| c.loops[0].head = 2, "a bad header or end");
-    t(&|c| c.loops[0].head = 3, "the end is not a JmpBack to the header");
-    t(&|c| c.loops[0].end = 99, "a bad header or end");
-    t(&|c| c.loops[0].end = 2, "a bad header or end");
-    t(&|c| c.loops[0].end = 0, "a bad header or end");
-    t(&|c| c.loops[0].end = 4, "the end is not a JmpBack to the header");
-    t(&|c| c.loops.push(c.loops[0]), "not sorted and unique");
+    t(&|c| c.loops.edit(|l| l.clear()), "a back edge that no loop covers");
+    t(&|c| c.loops.edit(|l| l[0].head = 2), "a bad header or end");
+    t(&|c| c.loops.edit(|l| l[0].head = 3), "the end is not a JmpBack to the header");
+    t(&|c| c.loops.edit(|l| l[0].end = 99), "a bad header or end");
+    t(&|c| c.loops.edit(|l| l[0].end = 2), "a bad header or end");
+    t(&|c| c.loops.edit(|l| l[0].end = 0), "a bad header or end");
+    t(&|c| c.loops.edit(|l| l[0].end = 4), "the end is not a JmpBack to the header");
+    t(&|c| c.loops.edit(|l| l.push(l[0])), "not sorted and unique");
     // Two loops that cross: the second starts inside the first and ends after it.
     let (_s, mut c) = build(3, 1, |a| {
         let (h1, h2) = (a.label(), a.label());
@@ -186,7 +186,7 @@ fn the_loop_table() {
     assert_eq!(c.loops, [LoopHeader { head: 0, end: 2 }, LoopHeader { head: 1, end: 3 }]);
     bad(&c, "crosses the end of another loop");
     // A back edge after the end of its loop, with the table holding the first one only.
-    c.loops = vec![LoopHeader { head: 0, end: 2 }];
+    c.loops = vec![LoopHeader { head: 0, end: 2 }].into();
     bad(&c, "a back edge that no loop covers");
 }
 
@@ -368,13 +368,13 @@ fn control_flow_and_context_depth() {
 #[test]
 fn bad_words_and_registers() {
     let (_s, mut c) = counting_loop();
-    c.words[0] = 255;
+    c.words.edit(|w| w[0] = 255);
     bad(&c, "BadOp(255)");
     let (_s, mut c) = counting_loop();
     c.nparams = 5;
     bad(&c, "more parameters than registers");
     let (_s, mut c) = counting_loop();
-    c.words.clear();
+    c.words.edit(|w| w.clear());
     bad(&c, "no code");
 }
 
@@ -410,7 +410,7 @@ fn a_template_recipe_may_hold_an_undefined_cooked_string() {
     let make = |keys: &[u32], op: Op| {
         let (_s, mut c) = build(2, 0, |a| _ = (a.emit(ins(op, 0, 0, 0)), a.emit(ins(Op::RetUndef, 0, 0, 0))));
         c.recipes.push(keys);
-        c.sites = vec![0];
+        c.sites = vec![0].into();
         maps(&mut c, |_| vec![]);
         c
     };
@@ -434,7 +434,7 @@ fn switch_code(op: Op, tables: Vec<u32>) -> (SharedAtoms, Code) {
     crate::bytecode::encode(&mut words, &ins(Op::Ret, 1, 0, 0)).unwrap();
     crate::bytecode::encode(&mut words, &ins(Op::RetUndef, 0, 0, 0)).unwrap();
     assert_eq!(words.len(), 5);
-    c.words = words;
+    c.words = words.into();
     c.tables = tables;
     maps(&mut c, |_| vec![0]);
     (s, c)
@@ -474,13 +474,13 @@ fn a_bad_integer_table_is_refused() {
     let (_s, mut c) = switch_code(Op::SwitchI, vec![0, 4, 1, 1]);
     let mut words = Vec::new();
     crate::bytecode::encode(&mut words, &ins(Op::SwitchI, 0, 7, 0)).unwrap();
-    c.words[0] = words[0];
+    c.words.edit(|w| w[0] = words[0]);
     bad(&c, "not inside the pool");
     // The register of the discriminant is checked as any register is.
     let (_s, mut c) = switch_code(Op::SwitchI, vec![0, 4, 1, 1]);
     let mut words = Vec::new();
     crate::bytecode::encode(&mut words, &ins(Op::SwitchI, 2, 0, 0)).unwrap();
-    c.words[0] = words[0];
+    c.words.edit(|w| w[0] = words[0]);
     bad(&c, "register out of range");
 }
 
