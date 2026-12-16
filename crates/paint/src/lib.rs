@@ -356,7 +356,7 @@ fn moved(s: &canvas::Shape, (dx, dy): (i32, i32)) -> canvas::Shape {
 }
 
 /// Draw one run of text. The letters are `font::width_of` apart, as layout placed them: whole units of 1/1000
-/// em, added up, so a line of 1,000 letters ends where layout says.
+/// em, added up, so a line of 1,000 letters ends where layout says. A Malayalam cluster is drawn with its shaped glyphs (`shape.rs`).
 #[allow(clippy::too_many_arguments)]
 pub fn text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, x: f32, baseline: i32, size: f32, color: u32, face: Face, spacing: (f32, f32), run: &str) {
     // A run with no spacing (nearly all of them) takes the loop that has no spacing in it.
