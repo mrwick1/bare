@@ -2300,6 +2300,8 @@ impl<E: Eng> Browser<E> {
             let ran = self.it.evac_idle().and_then(|(r, ..)| r).map_or(-1, |r| r.elapsed().as_millis() as i64);
             eprintln!("evacidle: idle_ms={} quiet_ms={ran}", from.elapsed().as_millis());
         }
+        // The disk tier keeps the replies. The memory copies only make a later load faster.
+        self.dom.fetch.client.borrow().clear_memory_cache();
         self.it.evac_open();
         self.collect(&[])?;
         Ok(true)
