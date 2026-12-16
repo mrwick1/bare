@@ -146,3 +146,20 @@ mod mapped {
         assert_eq!(back.places.lock().unwrap().1, [0], "the place of the first chunk is free");
     }
 }
+
+#[test]
+fn a_view_reads_the_bytes_of_a_slice_as_another_type() {
+    for mut slab in slabs() {
+        let s = slab.push_slice(&[1u64, 2, u64::from_ne_bytes([1, 0, 0, 0, 2, 0, 0, 0])]);
+        assert_eq!(s.view::<u64>(1, 2), &[2, s[2]]);
+        assert_eq!(s.view::<u32>(2, 2), &[1, 2]);
+        assert_eq!(s.view::<u16>(2, 0), &[] as &[u16]);
+        assert_eq!(s.view::<u8>(0, 24).len(), 24);
+    }
+}
+
+#[test]
+#[should_panic(expected = "outside the slice")]
+fn a_view_outside_the_slice_panics() {
+    SpillSlab::in_memory().push_slice(&[1u64, 2]).view::<u32>(1, 3);
+}

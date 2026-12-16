@@ -57,7 +57,27 @@
 use crate::data_lit::DataLiteral;
 use crate::roots::RootMaps;
 use crate::string::Str;
+use bare_os::slab::{SlabSlice, SpillSlab};
 use std::fmt::Write;
+use std::sync::Mutex;
+
+/// The one slab of the process for the arrays that the compiler makes once and never writes again (the sealed root maps, the constant
+/// data). One slab, not one for each realm or program: the code of every realm goes through it, the slices keep their own chunks alive
+/// (so a realm that ends frees its chunks when the last slice of them is gone), and [`release_slabs`] reaches all pages at once with no
+/// owner to wire through `Realm`, `Codes` and `Lazy`. The cost is one lock for each push (the compile of a function makes a few) and a
+/// chunk that stays while one live code in it stays.
+static SLAB: Mutex<SpillSlab> = Mutex::new(SpillSlab::new());
+
+/// Copy `data` into the slab of the process.
+pub(crate) fn pack<T: Copy>(data: &[T]) -> SlabSlice<T> {
+    SLAB.lock().unwrap_or_else(|e| e.into_inner()).push_slice(data)
+}
+
+/// Give the pages of all slab chunks back to the OS, for the idle collection of the browser. The arrays stay readable: a read maps its
+/// page again from the file.
+pub fn release_slabs() {
+    SLAB.lock().unwrap_or_else(|e| e.into_inner()).release_pages();
+}
 
 /// The operand layout of an instruction word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -706,7 +726,7 @@ pub struct Code<A = Str> {
 
 impl<A: Copy> Code<A> {
     /// Copy the immutable tables and translate every source atom.
-    pub(crate) fn map_atoms<B>(&self, mut map: impl FnMut(A) -> B) -> Code<B> {
+    pub(crate) fn map_atoms<B: Copy>(&self, mut map: impl FnMut(A) -> B) -> Code<B> {
         Code {
             words: self.words.clone(),
             eval_scopes: self.eval_scopes.clone(),

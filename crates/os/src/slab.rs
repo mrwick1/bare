@@ -94,6 +94,35 @@ impl<T> SlabSlice<T> {
     }
 }
 
+/// A type for which every bit pattern is a valid value and that has no padding: [`SlabSlice::view`] reads the bytes of one as another.
+///
+/// # Safety
+/// The type is an integer or a float, or an array of them.
+pub unsafe trait Plain: Copy {}
+macro_rules! plain {
+    ($($t:ty)*) => { $(unsafe impl Plain for $t {})* };
+}
+plain!(u8 u16 u32 u64 i8 i16 i32 i64 f32 f64);
+
+impl<T: Plain> SlabSlice<T> {
+    /// `len` values of `U` that start `skip` elements of `T` into the slice: the same bytes, read as another type. A slab stores many
+    /// arrays of different types in one slice this way.
+    ///
+    /// Panics when the range is outside the slice or its address is not aligned for `U`.
+    pub fn view<U: Plain>(&self, skip: usize, len: usize) -> &[U] {
+        let (from, to) = (skip * size_of::<T>(), skip * size_of::<T>() + len * size_of::<U>());
+        assert!(to <= self.len * size_of::<T>(), "the view is outside the slice");
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: the range is inside the bytes of `self` (checked), which `owner` keeps mapped and nothing writes. `U: Plain`, so any
+        // bytes are valid `U` (and `T: Plain` made them initialized when they were pushed). The alignment is checked just below.
+        let p = unsafe { self.ptr.as_ptr().cast::<u8>().add(from) };
+        assert!(p as usize % align_of::<U>() == 0, "the view is not aligned");
+        unsafe { std::slice::from_raw_parts(p.cast::<U>(), len) }
+    }
+}
+
 impl<T> Deref for SlabSlice<T> {
     type Target = [T];
 
