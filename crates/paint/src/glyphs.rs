@@ -10,7 +10,8 @@
 //! A fifth face, a subset of Noto Sans Symbols2
 //! (4 KB: check marks, crosses, stars, the menu and warning signs), draws the characters that the other faces lack: it is
 //! the last fallback. A fourth face, a subset of Noto Sans Arabic (86 KB, the Arabic blocks), draws Arabic letters; it is
-//! read on the first Arabic letter. No system font is read. The licenses are `data/fonts/OFL*.txt`.
+//! read on the first Arabic letter. A sixth face, a subset of Noto Sans Malayalam (23 KB, the Malayalam block), draws Malayalam letters
+//! for every face, read on the first Malayalam letter. No system font is read. The licenses are `data/fonts/OFL*.txt`.
 //! A letter that none of the faces has (Chinese, Japanese, Korean, emoji) is not drawn (a gap in `docs/internal/resources.md`).
 //!
 //! Why a cache: filling an outline is the costly part of text. A page repeats the same letters at the same size, so
@@ -29,8 +30,9 @@ static SYMBOLS: &[u8] = include_bytes!("../../../data/fonts/NotoSansSymbols2-sub
 static SERIF_REGULAR: &[u8] = include_bytes!("../../../data/fonts/NotoSerif-Regular-subset.ttf");
 static SERIF_BOLD: &[u8] = include_bytes!("../../../data/fonts/NotoSerif-Bold-subset.ttf");
 static ARABIC: &[u8] = include_bytes!("../../../data/fonts/NotoSansArabic-subset.ttf");
+static MALAYALAM: &[u8] = include_bytes!("../../../data/fonts/NotoSansMalayalam-subset.ttf");
 
-/// The face of a glyph: 0 Mono regular, 1 Mono bold, 2 symbols, 3 Arabic, 4 Sans regular, 5 Sans bold, 6 Serif regular, 7 Serif bold.
+/// The face of a glyph: 0 Mono regular, 1 Mono bold, 2 symbols, 3 Arabic, 4 Sans regular, 5 Sans bold, 6 Serif regular, 7 Serif bold, 8 Malayalam.
 pub type FaceId = u8;
 
 /// How many places a glyph can take between two pixels. Skia uses 4 as well.
@@ -95,6 +97,12 @@ fn arabic_face() -> &'static Face {
     FACE.get_or_init(|| Face::new(ARABIC))
 }
 
+/// The Malayalam face, made on the first Malayalam letter: a page with no Malayalam never pays for it.
+fn malayalam_face() -> &'static Face {
+    static FACE: std::sync::OnceLock<Face> = std::sync::OnceLock::new();
+    FACE.get_or_init(|| Face::new(MALAYALAM))
+}
+
 /// The Noto Serif faces, Regular and Bold, made on the first serif letter: a page with no serif text never pays for them.
 fn serif_faces() -> &'static [Face; 2] {
     static FACES: std::sync::OnceLock<[Face; 2]> = std::sync::OnceLock::new();
@@ -123,6 +131,7 @@ impl Glyphs {
     fn font(&self, id: FaceId) -> &Face {
         match id {
             3 => arabic_face(),
+            8 => malayalam_face(),
             4 | 5 => &self.sans[id as usize - 4],
             6 | 7 => &serif_faces()[id as usize - 6],
             _ => &self.faces[id as usize],
@@ -150,7 +159,7 @@ impl Glyphs {
         (main, id)
     }
 
-    /// Arabic letters come from the Arabic face. Noto Sans lacks the arrows, the math signs and the shapes that Noto Sans Mono has: they
+    /// Arabic letters come from the Arabic face, Malayalam letters from the Malayalam face. Noto Sans lacks the arrows, the math signs and the shapes that Noto Sans Mono has: they
     /// come from Noto Sans Mono. Then the symbols face, and no glyph.
     #[cold]
     #[inline(never)]
@@ -158,6 +167,9 @@ impl Glyphs {
         use bare_layout::font::Face as F;
         if matches!(c as u32, 0x0600..=0x06ff | 0x0750..=0x077f | 0x08a0..=0x08ff | 0xfb50..=0xfdff | 0xfe70..=0xfeff) {
             return (3, arabic_face().font.glyph_id(c).0);
+        }
+        if matches!(c as u32, 0x0d00..=0x0d7f) {
+            return (8, malayalam_face().font.glyph_id(c).0);
         }
         let bold = matches!(face, F::MonoBold | F::SansBold | F::SerifBold) as FaceId;
         if !face.is_mono() {
@@ -187,6 +199,7 @@ impl Glyphs {
         // Not `self.font(face)`: that would borrow all of `self`, and `masks` changes below.
         let face = match face {
             3 => arabic_face(),
+            8 => malayalam_face(),
             4 | 5 => &self.sans[face as usize - 4],
             6 | 7 => &serif_faces()[face as usize - 6],
             _ => &self.faces[face as usize],

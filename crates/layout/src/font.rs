@@ -181,6 +181,12 @@ pub fn width_of(face: Face, c: char) -> Units {
             return table[i].1 as Units;
         }
     }
+    if (0xd00..=0xd7f).contains(&cp) {
+        // Malayalam: every face draws it with the built-in Noto Sans Malayalam face, so it has that width.
+        if let Ok(i) = advances::MALAYALAM.binary_search_by_key(&cp, |&(cp, _)| cp) {
+            return advances::MALAYALAM[i].1 as Units;
+        }
+    }
     mono_width_of(cp)
 }
 

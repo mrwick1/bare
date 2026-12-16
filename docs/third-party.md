@@ -55,5 +55,5 @@ The CSS Color 4 gamut mapping follows the [local-MINDE algorithm](https://www.w3
 | CLDR and ICU data (`crates/intl/src/icu_data`) | `Intl` formatting | Unicode-3.0 (`crates/intl/LICENSE-UNICODE`) | [CLDR](https://cldr.unicode.org) |
 | WHATWG entity list (`data/html/`) | `crates/html` | CC BY 4.0 (`data/html/LICENSE.txt`) | [WHATWG](https://html.spec.whatwg.org/entities.json) |
 | CSS color names (`data/css/`) | `crates/css` | MIT (`data/css/LICENSE.txt`) | [W3C CSS Color](https://www.w3.org/TR/css-color-4/) |
-| Noto Sans Mono Regular and Bold, Noto Serif Regular and Bold, Noto Sans Symbols2: subsets cut with `pyftsubset` (`data/fonts/`) | `crates/paint`, built into the binary | SIL OFL 1.1 (`data/fonts/OFL.txt`, `data/fonts/OFL-Symbols2.txt`, `data/fonts/OFL-Arabic.txt`) | [Noto fonts](https://github.com/notofonts) |
+| Noto Sans Mono Regular and Bold, Noto Serif Regular and Bold, Noto Sans Symbols2: subsets cut with `pyftsubset` (`data/fonts/`) | `crates/paint`, built into the binary | SIL OFL 1.1 (`data/fonts/OFL.txt`, `data/fonts/OFL-Symbols2.txt`, `data/fonts/OFL-Arabic.txt`, `data/fonts/OFL-Malayalam.txt`) | [Noto fonts](https://github.com/notofonts) |
 | Wycheproof ECDSA vectors (`data/crypto/ecdsa/`) | Tests of `crates/tls` | Apache-2.0 (`LICENSE-wycheproof-APACHE-2.0`) | [C2SP/wycheproof](https://github.com/C2SP/wycheproof) |
