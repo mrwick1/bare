@@ -814,6 +814,8 @@ impl Realm {
         self.last_gc = stats;
         self.collections += 1;
         if self.heap.pinning {
+            // The idle collection: the page is quiet, so the shapes give back their spare memory too.
+            self.shapes.shrink();
             self.evacuate(fbs);
         }
         // The free pages of sparse blocks go back to the OS (`heap.rs`); `BARE_HEAP_RELEASE=0` turns it off.
