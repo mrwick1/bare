@@ -10,6 +10,7 @@ pub mod metrics;
 pub mod pages;
 pub mod random;
 pub mod scheme;
+pub mod slab;
 pub mod spill;
 pub mod trust;
 pub mod tz;
