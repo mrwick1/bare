@@ -384,6 +384,28 @@ fn grow_fbs(fbs: &mut Vec<Option<Box<Feedback>>>, n: usize) {
     fbs.resize_with(n, || None);
 }
 
+/// Drop the feedback vectors that nothing needs, and give the spare memory of the table back. A vector is rebuilt at the next run of its
+/// code (`feedback`). The vector of a code that made a template object stays: the object is the same one at each run of the site, and
+/// only its vector knows it. The table ends at the last vector that stays. Only for a table that no machine uses (idle).
+fn drop_idle_feedback(fbs: &mut Vec<Option<Box<Feedback>>>) {
+    fbs.iter_mut().filter(|s| s.as_ref().is_some_and(|f| f.tmpl.is_empty())).for_each(|s| *s = None);
+    fbs.truncate(fbs.iter().rposition(Option::is_some).map_or(0, |i| i + 1));
+    fbs.shrink_to_fit();
+}
+
+impl Realm {
+    /// Drop the feedback of the machines of the pool (the host runs its scripts in them, `reenter.rs`): between tasks, so that the code
+    /// that runs again rebuilds its caches, and the code that does not run again holds nothing. Gives `false`, and drops nothing, when a
+    /// nested call is live: its machine holds a reference into its table.
+    pub fn drop_feedback(&mut self) -> bool {
+        if self.nest != 0 {
+            return false;
+        }
+        self.pool.iter_mut().for_each(|m| drop_idle_feedback(&mut m.fbs));
+        true
+    }
+}
+
 /// The feedback of code `ci`, made at its first run. A slot of a code that never ran costs one word (`design-feedback-table.md`).
 #[inline(always)]
 fn feedback<'a>(fbs: &'a mut Vec<Option<Box<Feedback>>>, n: usize, ci: usize, code: &Code) -> &'a mut Feedback {
@@ -629,6 +651,15 @@ impl Vm {
         let f = self.function(ci);
         let g = self.realm.global.value();
         self.call(f, g, &[])
+    }
+
+    /// [`Realm::drop_feedback`] and the feedback of the `Vm` itself. The stack must be empty (between calls).
+    pub fn drop_feedback(&mut self) -> bool {
+        let done = self.realm.drop_feedback();
+        if done {
+            drop_idle_feedback(&mut self.fbs);
+        }
+        done
     }
 
     /// Collect now, as the gate does (for tests and the host between tasks: the stack must be empty or stopped at a safepoint).
@@ -2852,3 +2883,7 @@ mod global_site_tests;
 #[cfg(test)]
 #[path = "interp_program_boundary_tests.rs"]
 mod program_boundary_tests;
+
+#[cfg(test)]
+#[path = "interp_feedback_idle_tests.rs"]
+mod feedback_idle_tests;

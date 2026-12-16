@@ -6,6 +6,11 @@
 //! again (a minor fault), and while they are out they cost the process no memory. Windows and Miri have no spill: [`spill`] fails, and
 //! the caller keeps the text on the heap.
 //!
+//! [`pack`] is for small texts. It appends them to chunks of [`MAX_PACKED`] bytes that stay mapped, so thousands of texts cost a few
+//! mappings, and [`give_back_packed`] gives all their pages back. A chunk is freed (unmapped, its disk blocks released) when each text
+//! in it is dropped; a chunk with a live text keeps the dead texts next to it until then. The open chunk starts again at its first
+//! byte when all of its texts are dropped.
+//!
 //! The text is valid UTF-8 because [`spill`] wrote it from a `&str`, and nothing else writes the unlinked file. A process of the same
 //! user that opens it through `/proc` can change the bytes; such a process can also change the memory of this one.
 
@@ -37,6 +42,45 @@ impl Drop for Mapped {
     }
 }
 
+/// The size of a chunk of [`pack`], and the largest text that it takes.
+pub const MAX_PACKED: usize = 1 << 20;
+
+/// A small text of [`pack`]: bytes in a chunk of the spill file that stays mapped. Dropping it lets the chunk go when it was the last
+/// text of the chunk.
+pub struct Packed {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    chunk: u64,
+}
+
+impl Packed {
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        // SAFETY: the chunk of `ptr..ptr + len` stays mapped while this text is alive (it counts it), and holds the bytes of a `&str`.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.ptr.as_ptr(), self.len)) }
+    }
+}
+
+impl Drop for Packed {
+    fn drop(&mut self) {
+        os::unpack(self.chunk);
+    }
+}
+
+/// Append `text` (not empty, at most [`MAX_PACKED`] bytes) to the open chunk of the spill file.
+pub fn pack(text: &str) -> io::Result<Packed> {
+    if text.is_empty() || text.len() > MAX_PACKED {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (ptr, chunk) = os::pack(text.as_bytes())?;
+    Ok(Packed { ptr, len: text.len(), chunk })
+}
+
+/// Give the pages of every chunk of [`pack`] back to the OS. The texts stay readable.
+pub fn give_back_packed() {
+    os::give_back_packed();
+}
+
 #[cfg(all(unix, not(miri)))]
 pub(crate) use os::open;
 
@@ -51,6 +95,7 @@ pub fn spill(text: &str) -> io::Result<Mapped> {
 
 #[cfg(all(unix, not(miri)))]
 mod os {
+    use std::collections::BTreeMap;
     use std::ffi::c_void;
     use std::fs::File;
     use std::io;
@@ -73,8 +118,118 @@ mod os {
         fn fallocate(fd: i32, mode: i32, off: i64, len: i64) -> i32;
     }
 
-    /// The spill file and the end of its last text.
-    static FILE: Mutex<Option<(File, u64)>> = Mutex::new(None);
+    /// A chunk of [`super::pack`]: its mapping, the bytes in use and the texts that are alive.
+    struct Chunk {
+        ptr: Ptr,
+        fill: usize,
+        live: usize,
+    }
+
+    struct Ptr(NonNull<u8>);
+    // SAFETY: the address of a read-only mapping; the chunk is changed only under the lock of `FILE`.
+    unsafe impl Send for Ptr {}
+
+    /// The spill file, the end of its last text or chunk, the chunks by their offset in the file, and the offset of the open one.
+    struct State {
+        file: File,
+        end: u64,
+        chunks: BTreeMap<u64, Chunk>,
+        open: Option<u64>,
+    }
+
+    static FILE: Mutex<Option<State>> = Mutex::new(None);
+
+    /// The state, made at the first use.
+    fn state(guard: &mut Option<State>) -> io::Result<&mut State> {
+        if guard.is_none() {
+            *guard = Some(State { file: open()?, end: 0, chunks: BTreeMap::new(), open: None });
+        }
+        Ok(guard.as_mut().expect("the spill file is open"))
+    }
+
+    /// Free the disk blocks of `len` bytes at `off`; the file keeps its size, so no other offset moves.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn punch(file: &File, off: u64, len: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            const PUNCH_HOLE_KEEP_SIZE: i32 = 0x02 | 0x01;
+            // SAFETY: a call on an open file descriptor; an error leaves the blocks in the file.
+            unsafe { fallocate(file.as_raw_fd(), PUNCH_HOLE_KEEP_SIZE, off as i64, len as i64) };
+        }
+    }
+
+    impl State {
+        /// Unmap the chunk at `key` and free its disk blocks. No text of it is alive.
+        fn free_chunk(&mut self, key: u64) {
+            if let Some(c) = self.chunks.remove(&key) {
+                // SAFETY: the whole mapping of the chunk, and no text reads it (`live` is 0).
+                unsafe { munmap(c.ptr.0.as_ptr().cast(), super::MAX_PACKED) };
+                punch(&self.file, key, super::MAX_PACKED);
+            }
+        }
+    }
+
+    pub fn pack(bytes: &[u8]) -> io::Result<(NonNull<u8>, u64)> {
+        let mut guard = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = state(&mut guard)?;
+        let fits = |st: &State, k: u64| st.chunks[&k].fill + bytes.len() <= super::MAX_PACKED;
+        let key = match st.open.filter(|k| fits(st, *k)) {
+            Some(k) => k,
+            None => {
+                let off = st.end.next_multiple_of(ALIGN);
+                // SAFETY: a new read-only mapping; no existing memory is touched. The pages that no text wrote are never read.
+                let p = unsafe { mmap(std::ptr::null_mut(), super::MAX_PACKED, PROT_READ, MAP_SHARED, st.file.as_raw_fd(), off as i64) };
+                if p as isize == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                st.end = off + super::MAX_PACKED as u64;
+                st.chunks.insert(off, Chunk { ptr: Ptr(NonNull::new(p.cast()).expect("mmap gave a non-null address")), fill: 0, live: 0 });
+                // The full chunk goes when its texts do.
+                if let Some(old) = st.open.replace(off)
+                    && st.chunks[&old].live == 0
+                {
+                    st.free_chunk(old);
+                }
+                off
+            }
+        };
+        let c = st.chunks.get_mut(&key).expect("the open chunk");
+        st.file.write_all_at(bytes, key + c.fill as u64)?;
+        // SAFETY: `fill + len <= MAX_PACKED`, the size of the mapping.
+        let ptr = unsafe { c.ptr.0.add(c.fill) };
+        c.fill += bytes.len();
+        c.live += 1;
+        Ok((ptr, key))
+    }
+
+    pub fn unpack(key: u64) {
+        let mut guard = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_mut() else { return };
+        let Some(c) = st.chunks.get_mut(&key) else { return };
+        c.live -= 1;
+        if c.live > 0 {
+            return;
+        }
+        if st.open == Some(key) {
+            // Start the open chunk again: no text reads it.
+            c.fill = 0;
+        } else {
+            st.free_chunk(key);
+        }
+    }
+
+    /// The chunks that are mapped, for tests.
+    #[cfg(test)]
+    pub fn chunk_count() -> usize {
+        FILE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |st| st.chunks.len())
+    }
+
+    pub fn give_back_packed() {
+        let guard = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        for c in guard.iter().flat_map(|st| st.chunks.values()) {
+            give_back(c.ptr.0, super::MAX_PACKED);
+        }
+    }
 
     /// A new file in the cache root (else the temp dir), unlinked at once. `cold.rs` keeps the pages of cold heap blocks in one.
     pub(crate) fn open() -> io::Result<File> {
@@ -89,10 +244,7 @@ mod os {
 
     pub fn spill(bytes: &[u8]) -> io::Result<(NonNull<u8>, u64)> {
         let mut guard = FILE.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some((open()?, 0));
-        }
-        let (file, end) = guard.as_mut().expect("the spill file is open");
+        let State { file, end, .. } = state(&mut guard)?;
         let off = end.next_multiple_of(ALIGN);
         file.write_all_at(bytes, off)?;
         // SAFETY: a new read-only mapping of bytes that the file holds; no existing memory is touched.
@@ -110,16 +262,11 @@ mod os {
         unsafe { madvise(p.as_ptr().cast(), len, MADV_DONTNEED) };
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub fn drop(p: NonNull<u8>, len: usize, off: u64) {
         // SAFETY: `p..p + len` is the whole mapping of one text, and nothing reads it after this.
         unsafe { munmap(p.as_ptr().cast(), len) };
-        // Free the disk blocks of the text; the file keeps its size, so no other offset moves.
-        #[cfg(target_os = "linux")]
-        if let Some((file, _)) = FILE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            const PUNCH_HOLE_KEEP_SIZE: i32 = 0x02 | 0x01;
-            // SAFETY: a call on an open file descriptor; an error leaves the blocks in the file.
-            unsafe { fallocate(file.as_raw_fd(), PUNCH_HOLE_KEEP_SIZE, off as i64, len as i64) };
+        if let Some(st) = FILE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            punch(&st.file, off, len);
         }
     }
 }
@@ -136,6 +283,14 @@ mod os {
     pub fn give_back(_p: NonNull<u8>, _len: usize) {}
 
     pub fn drop(_p: NonNull<u8>, _len: usize, _off: u64) {}
+
+    pub fn pack(_bytes: &[u8]) -> io::Result<(NonNull<u8>, u64)> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn unpack(_chunk: u64) {}
+
+    pub fn give_back_packed() {}
 }
 
 #[cfg(all(test, unix, not(miri)))]
@@ -155,5 +310,61 @@ mod tests {
         drop(a);
         assert_eq!(b.as_str(), "é and ü");
         assert!(spill("").is_err());
+    }
+
+    use super::os::chunk_count as chunks;
+
+    /// The tests count the chunks of the one spill file of the process: one runs at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn many_small_texts_read_right_and_share_chunks() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let texts: Vec<String> = (0..5000).map(|i| format!("function f{i}() {{ return {i}; }} /* é */")).collect();
+        let before = chunks();
+        let packed: Vec<Packed> = texts.iter().map(|t| pack(t).unwrap()).collect();
+        assert!(chunks() - before <= 2, "5000 texts of about 40 bytes fit in one or two chunks");
+        assert!(packed.iter().zip(&texts).all(|(p, t)| p.as_str() == t));
+        // A text that is the size of a chunk gets a chunk of its own.
+        let big = "x".repeat(MAX_PACKED);
+        let b = pack(&big).unwrap();
+        assert_eq!(b.as_str().len(), MAX_PACKED);
+        assert!(packed.iter().zip(&texts).all(|(p, t)| p.as_str() == t));
+    }
+
+    #[test]
+    fn packed_texts_read_right_after_the_give_back() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let a = pack("alpha").unwrap();
+        let b = pack("beta é ü").unwrap();
+        give_back_packed();
+        assert_eq!((a.as_str(), b.as_str()), ("alpha", "beta é ü"));
+        drop(a);
+        give_back_packed();
+        assert_eq!(b.as_str(), "beta é ü");
+    }
+
+    #[test]
+    fn a_full_chunk_goes_when_its_texts_do_and_the_open_one_starts_again() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let text = "y".repeat(MAX_PACKED / 2 + 1);
+        let a = pack(&text).unwrap();
+        let b = pack(&text).unwrap();
+        assert_ne!(a.chunk, b.chunk, "the second text did not fit");
+        let n = chunks();
+        drop(a);
+        assert_eq!(chunks(), n - 1, "the full chunk is unmapped");
+        assert_eq!(b.as_str(), text);
+        let key = b.chunk;
+        drop(b);
+        assert_eq!(chunks(), n - 1, "the open chunk stays");
+        let c = pack("again").unwrap();
+        assert_eq!((c.chunk, c.as_str()), (key, "again"));
+    }
+
+    #[test]
+    fn a_text_that_cannot_be_packed_is_an_error() {
+        assert!(pack("").is_err());
+        assert!(pack(&"z".repeat(MAX_PACKED + 1)).is_err());
     }
 }
