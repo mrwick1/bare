@@ -257,8 +257,11 @@ pub struct Heap {
     watch_since: Option<std::time::Instant>,
     /// The window that just ended left the hot pages in the headers: the next [`Heap::evacuate`] reads them.
     watch_data: bool,
-    /// The blocks of the cold stream of the last [`Heap::evacuate`] that moved cells, with their class.
+    /// The blocks of the cold stream of the last [`Heap::evacuate`] that moved cells, with their class, until [`Heap::spill_cold_dest`].
     cold_dest: Vec<(Block, u8)>,
+    /// Blocks that [`Heap::spill_cold_dest`] wrote to the spill file, and those that a touch read back since ([`Heap::cold_fault_backs`]).
+    spilled: usize,
+    fault_backs: usize,
 }
 
 /// What one [`Heap::evacuate`] found and did. Bytes of blocks are resident bytes (pages that are not released).
@@ -323,6 +326,8 @@ impl Default for Heap {
             watch_since: None,
             watch_data: false,
             cold_dest: Vec::new(),
+            spilled: 0,
+            fault_backs: 0,
         }
     }
 }
@@ -661,6 +666,8 @@ impl Heap {
         if self.watch_since.is_some() {
             self.watch_end(self.pinning);
         }
+        // The cold blocks of an evacuation that no one spilled are not new anymore.
+        self.cold_dest.clear();
         self.rejoin_touched();
         let grown = self.grown;
         for c in 0..NLIST {
@@ -960,6 +967,7 @@ impl Heap {
                 continue;
             }
             let c = self.cold.swap_remove(i);
+            self.fault_backs += bare_os::cold::was_spilled(b.cast()) as usize;
             bare_os::cold::forget(b.cast());
             // SAFETY: a block of this heap; it is read-write again.
             let h = unsafe { &mut *b.as_ptr() };
@@ -1077,6 +1085,50 @@ impl Heap {
         self.watch_data = any;
     }
 
+    /// Write the blocks of the cold stream of the last [`Heap::evacuate`] to the spill file: arm each, then evict it. A block that
+    /// holds a cell that may not leave RAM (a weak table, a `WeakRef`) stays. Call it once, after [`Heap::evac_done`] and before
+    /// the next allocation. Gives the counts. Needs [`Heap::enable_cold`].
+    pub(crate) fn spill_cold_dest(&mut self, shapes: &crate::cell::Shapes) -> Spill {
+        let mut out = Spill::default();
+        if !self.cold_on {
+            self.cold_dest.clear();
+            return out;
+        }
+        for (b, c) in std::mem::take(&mut self.cold_dest) {
+            let c = c as usize;
+            // The new blocks of a class went to the end of its list.
+            let Some(i) = self.unswept[c].iter().rposition(|&x| x == b) else { continue };
+            // SAFETY: a block of this heap.
+            let bytes = unsafe { b.as_ref().live as usize * b.as_ref().cell as usize };
+            match self.arm_at(shapes, c, i) {
+                // SAFETY: the block is armed and no one touched it since.
+                Ok(()) if unsafe { bare_os::cold::evict(b.cast()) }.is_ok() => {
+                    out.blocks += 1;
+                    out.bytes += bytes;
+                }
+                Ok(()) => out.armed += 1,
+                Err(_) => out.refused += 1,
+            }
+        }
+        self.spilled += out.blocks;
+        out
+    }
+
+    /// Blocks that [`Heap::spill_cold_dest`] wrote to the file so far, and how many of them a touch has read back (counted when
+    /// the next collection takes them back, [`Heap::start_mark`]).
+    pub fn cold_fault_backs(&self) -> (usize, usize) {
+        (self.spilled, self.fault_backs)
+    }
+}
+
+/// What [`Heap::spill_cold_dest`] did: the blocks written to the file and their live bytes, the blocks that stayed in RAM because a
+/// cell may not leave it, and the blocks that were armed but not written (they stay armed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spill {
+    pub blocks: usize,
+    pub bytes: usize,
+    pub refused: usize,
+    pub armed: usize,
 }
 
 /// End the window of `b` when it is under one. Call it before the block is pooled or unmapped.
@@ -1588,3 +1640,7 @@ mod evac_idle_tests;
 #[cfg(test)]
 #[path = "heap_evac_seg_tests.rs"]
 mod evac_seg_tests;
+
+#[cfg(test)]
+#[path = "heap_cold_seg_tests.rs"]
+mod cold_seg_tests;

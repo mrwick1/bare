@@ -225,6 +225,11 @@ pub fn forget(base: NonNull<u8>) {
     }
 }
 
+/// True when the block at `base` went to the spill file and a touch has read it back since: the heap counts a fault-back.
+pub fn was_spilled(base: NonNull<u8>) -> bool {
+    find(base.as_ptr() as usize).is_some_and(|s| s.meta.load(Ordering::Acquire) & FILED != 0)
+}
+
 /// Start a window of observation of the block at `base`: take all access away from the pages of `mask`. The first touch of a page
 /// gives that page back (read-write) and records it; [`unwatch`] says which pages nobody touched. Nothing leaves RAM. Page 0 and
 /// the pages outside `mask` are not watched.
