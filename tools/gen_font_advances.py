@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Generate crates/layout/src/advances.rs: the advance width of each letter of Noto Sans and Noto Serif, Regular and Bold.
+"""Generate crates/layout/src/advances.rs: the advance width of each letter of Noto Sans and Noto Serif, Regular and Bold, and of Noto Sans Malayalam.
 
 Run from the repo root: python3 tools/gen_font_advances.py
 
-Sources: data/fonts/NotoSans-{Regular,Bold}-subset.ttf and data/fonts/NotoSerif-{Regular,Bold}-subset.ttf (license in data/fonts/OFL-Sans.txt; Noto Serif has the same one).
+Sources: data/fonts/NotoSans-{Regular,Bold}-subset.ttf and data/fonts/NotoSerif-{Regular,Bold}-subset.ttf (license in data/fonts/OFL-Sans.txt; Noto Serif has the same one),
+and data/fonts/NotoSansMalayalam-subset.ttf (data/fonts/OFL-Malayalam.txt).
 The font has 1000 units to the em, so an advance in `hmtx` is already in 1/1000 em, the unit of `bare_layout::font::Units`.
 The test `the_advance_tables_match_the_font_files` in crates/paint/src/glyphs.rs checks the output against the font files with another reader (ab_glyph).
 """
@@ -12,6 +13,7 @@ import struct
 
 FONTS = [("REGULAR", "data/fonts/NotoSans-Regular-subset.ttf"), ("BOLD", "data/fonts/NotoSans-Bold-subset.ttf"),
          ("SERIF", "data/fonts/NotoSerif-Regular-subset.ttf"), ("SERIF_BOLD", "data/fonts/NotoSerif-Bold-subset.ttf")]
+MALAYALAM = "data/fonts/NotoSansMalayalam-subset.ttf"
 OUT = "crates/layout/src/advances.rs"
 
 
@@ -82,17 +84,25 @@ def table(name, adv):
         out.append("    " + ", ".join(str(a) for a in ascii[i : i + 16]) + ",")
     out.append("];")
     out.append(f"/// The other letters of the font: (code point, advance in 1/1000 em), sorted by code point.")
-    out.append(f"pub static {name}: [(u32, u16); {len(rest)}] = [")
+    out.append(pairs(name, rest))
+    return "\n".join(out)
+
+
+def pairs(name, rest):
+    """(code point, advance) pairs as a sorted array."""
+    out = [f"pub static {name}: [(u32, u16); {len(rest)}] = ["]
     for i in range(0, len(rest), 6):
         out.append("    " + ", ".join(f"(0x{cp:x}, {a})" for cp, a in rest[i : i + 6]) + ",")
     out.append("];")
     return "\n".join(out)
 
 
-header = """//! Advance widths of Noto Sans and Noto Serif, Regular and Bold, from `hmtx`, in 1/1000 em. Made by `tools/gen_font_advances.py`: do not edit.
+header = """//! Advance widths of Noto Sans and Noto Serif, Regular and Bold, and of Noto Sans Malayalam, from `hmtx`, in 1/1000 em. Made by `tools/gen_font_advances.py`: do not edit.
 //! `font::width_of` reads these tables. The letters that the font lacks are not here.
 
 """
 with open(OUT, "w") as f:
-    f.write(header + "\n\n".join(table(name, advances(path)) for name, path in FONTS) + "\n")
+    malayalam = "/// The letters of Noto Sans Malayalam (U+0D00 to U+0D7F): (code point, advance in 1/1000 em), sorted by code point. Every face uses them.\n"
+    malayalam += pairs("MALAYALAM", list(advances(MALAYALAM).items()))
+    f.write(header + "\n\n".join([table(name, advances(path)) for name, path in FONTS] + [malayalam]) + "\n")
 print(f"wrote {OUT}")
