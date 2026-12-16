@@ -453,6 +453,9 @@ impl Ops<New> for Realm {
     fn evac_open(&mut self) {
         self.raw_evac_open()
     }
+    fn evac_window(&mut self) -> Option<std::time::Instant> {
+        self.raw_evac_window()
+    }
     fn set_ran(&mut self, ran: Option<std::time::Instant>) {
         self.raw_set_ran(ran)
     }

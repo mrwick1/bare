@@ -2025,6 +2025,8 @@ pub struct Browser<E: Eng = New> {
     pub(crate) active: std::time::Instant,
     /// The start of the idle period whose idle collection ran (`Browser::idle_collect`).
     idle_done: Option<std::time::Instant>,
+    /// The end of the open hotness window of the idle collection (`Eng::evac_window`).
+    window_wait: Option<std::time::Instant>,
 }
 
 /// What a dispatch from the test driver did.
@@ -2159,7 +2161,7 @@ impl<E: Eng> Browser<E> {
                 dom.reclaim.set_always(true);
             }
         }
-        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id(), active: std::time::Instant::now(), idle_done: None })
+        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id(), active: std::time::Instant::now(), idle_done: None, window_wait: None })
     }
 
     /// The native document. Do not hold a mutable borrow across a call into the browser.
@@ -2281,7 +2283,7 @@ impl<E: Eng> Browser<E> {
     /// its idle period.
     pub fn idle_due(&self) -> Option<std::time::Instant> {
         let (from, due) = self.idle_from()?;
-        let own = (self.idle_done != Some(from)).then_some(due);
+        let own = (self.idle_done != Some(from)).then_some(due.max(self.window_wait.unwrap_or(due)));
         own.into_iter().chain(self.kids_idle_due()).min()
     }
 
@@ -2295,6 +2297,12 @@ impl<E: Eng> Browser<E> {
         if self.idle_done == Some(from) || std::time::Instant::now() < due {
             return Ok(false);
         }
+        // Let the hotness window see which cells the page still touches before the cells move.
+        if let Some(t) = self.it.evac_window() {
+            self.window_wait = Some(t);
+            return Ok(false);
+        }
+        self.window_wait = None;
         self.idle_done = Some(from);
         if *LOG {
             let ran = self.it.evac_idle().and_then(|(r, ..)| r).map_or(-1, |r| r.elapsed().as_millis() as i64);
