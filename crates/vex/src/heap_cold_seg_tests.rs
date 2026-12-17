@@ -123,7 +123,7 @@ fn pure_cold_blocks_go_to_the_file_and_come_back_with_the_same_values_and_identi
     // The next collection takes the blocks back into its lists and counts the fault-backs.
     vm.collect_idle();
     let (spilled, backs) = vm.realm.heap.cold_fault_backs();
-    assert_eq!(spilled, sp.blocks);
+    assert_eq!(spilled, sp.blocks + sp.dense + sp.kept);
     assert!(backs > 0 && backs <= spilled, "{backs} of {spilled}");
     run(&mut vm, "var after = check(0, NN);");
     assert_eq!(vm.global_text("after"), sum(0, N));

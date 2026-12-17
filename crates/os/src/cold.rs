@@ -56,6 +56,8 @@ static USED: AtomicUsize = AtomicUsize::new(0);
 static TOUCHES: AtomicU64 = AtomicU64::new(0);
 static RESTORES: AtomicU64 = AtomicU64::new(0);
 static WATCH_FAULTS: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds that the handler spent reading cold blocks back from the file.
+static RESTORE_NS: AtomicU64 = AtomicU64::new(0);
 /// The spill file (a file descriptor, or a handle on Windows), or -1.
 static FILE: AtomicIsize = AtomicIsize::new(-1);
 /// The next unused place in the file and the freed places, in units of [`BLOCK`].
@@ -275,6 +277,11 @@ pub fn watch_faults() -> u64 {
     WATCH_FAULTS.load(Ordering::Relaxed)
 }
 
+/// Nanoseconds that the handler spent reading cold blocks back from the file since the start.
+pub fn restore_nanos() -> u64 {
+    RESTORE_NS.load(Ordering::Relaxed)
+}
+
 /// Faults that the handler fixed since the start (each made a block hot), and how many of them read a block back from the file.
 pub fn counts() -> (u64, u64) {
     (TOUCHES.load(Ordering::Relaxed), RESTORES.load(Ordering::Relaxed))
@@ -340,6 +347,8 @@ fn fix(addr: usize) -> bool {
             }
         }
         COLD => {
+            // `clock_gettime` is safe in a signal handler.
+            let t0 = std::time::Instant::now();
             let (fd, off) = (FILE.load(Ordering::Acquire), place_of(meta) * BLOCK as u64);
             let back = runs(mask, |k, n| {
                 let p = b + k * PAGE;
@@ -352,6 +361,7 @@ fn fix(addr: usize) -> bool {
                 os::die(b"bare: a cold heap block could not be read back\n");
             }
             RESTORES.fetch_add(1, Ordering::Relaxed);
+            RESTORE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         _ => return false,
     }

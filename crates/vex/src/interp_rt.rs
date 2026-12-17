@@ -413,6 +413,8 @@ pub struct Realm {
     pub collections: u32,
     /// The time of the last step of the cold policy (`Heap::cold_tick`).
     cold_tick: Option<std::time::Instant>,
+    /// The fault-backs that the last `coldback:` log line gave.
+    backs_logged: usize,
     /// What the last collection counted.
     pub last_gc: crate::gc::Stats,
     /// Evacuation of sparse blocks (`Heap::evacuate`) in the collections that the host runs between tasks: the least net bytes that an
@@ -769,6 +771,7 @@ impl Realm {
             epoch,
             collections: 0,
             cold_tick: None,
+            backs_logged: 0,
             last_gc: Default::default(),
             evac_min: std::env::var_os("BARE_EVAC").is_none_or(|v| v != "0").then(|| {
                 std::env::var("BARE_EVAC_MIN_KIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(EVAC_MIN, |k| k << 10)
@@ -849,6 +852,15 @@ impl Realm {
         };
         self.last_gc = stats;
         self.collections += 1;
+        // A collection takes back the spilled blocks that a touch read back (`Heap::start_mark`): log each change, with the time, so
+        // that a run can tell the fault-backs of the idle time from those of later steps.
+        let (spilled, backs) = self.heap.cold_fault_backs();
+        if spilled != 0 && backs != self.backs_logged && (std::env::var_os("BARE_EVAC_LOG").is_some() || std::env::var_os("BARE_COLD_LOG").is_some()) {
+            self.backs_logged = backs;
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let (_, restores) = bare_os::cold::counts();
+            eprintln!("coldback: t_ms={t} heap={:p} spilled_total={spilled} fault_backs={backs} restores_all={restores} restore_ms_all={:.1}", &self.heap, bare_os::cold::restore_nanos() as f64 / 1e6);
+        }
         if self.heap.pinning {
             // The idle collection: the page is quiet, so the shapes give back their spare memory too.
             self.shapes.shrink();
@@ -970,15 +982,21 @@ impl Realm {
         if std::env::var_os("BARE_EVAC_LOG").is_some() || std::env::var_os("BARE_COLD_LOG").is_some() {
             let (total, backs) = self.heap.cold_fault_backs();
             eprintln!(
-                "coldseg: heap={:p} hot_mib={:.1} cold_mib={:.1} cold_blocks={} spilled_blocks={} spilled_mib={:.1} refused={} spilled_total={total} fault_backs={backs}",
+                "coldseg: heap={:p} hot_mib={:.1} cold_mib={:.1} cold_blocks={} spilled_blocks={} spilled_mib={:.1} refused={} in_place_dense={} in_place_other={} in_place_mib={:.1} in_place_refused={} large_mib={:.1} spilled_total={total} fault_backs={backs}",
                 &self.heap,
                 st.hot_bytes as f64 / 1048576.0,
                 st.cold_bytes as f64 / 1048576.0,
                 st.cold_blocks,
                 sp.blocks,
                 sp.bytes as f64 / 1048576.0,
-                sp.refused
+                sp.refused,
+                sp.dense,
+                sp.kept,
+                sp.in_place_bytes as f64 / 1048576.0,
+                sp.in_place_refused,
+                sp.large_bytes as f64 / 1048576.0
             );
+            self.backs_logged = backs;
         }
     }
 

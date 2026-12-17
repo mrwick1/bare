@@ -259,6 +259,9 @@ pub struct Heap {
     watch_data: bool,
     /// The blocks of the cold stream of the last [`Heap::evacuate`] that moved cells, with their class, until [`Heap::spill_cold_dest`].
     cold_dest: Vec<(Block, u8)>,
+    /// The last [`Heap::evacuate`] read the pages of a window: [`Heap::spill_cold_dest`] also writes the blocks that stayed in place
+    /// and that nobody touched in the window.
+    seg_in_place: bool,
     /// Blocks that [`Heap::spill_cold_dest`] wrote to the spill file, and those that a touch read back since ([`Heap::cold_fault_backs`]).
     spilled: usize,
     fault_backs: usize,
@@ -326,6 +329,7 @@ impl Default for Heap {
             watch_since: None,
             watch_data: false,
             cold_dest: Vec::new(),
+            seg_in_place: false,
             spilled: 0,
             fault_backs: 0,
         }
@@ -1110,7 +1114,45 @@ impl Heap {
                 Err(_) => out.refused += 1,
             }
         }
-        self.spilled += out.blocks;
+        // A block keeps its address when it goes to the file, so a block that did not move (a pinned one, a full one) goes too when no
+        // page of it was touched in the window. Page 0 is not watched: its cells may still be hot. A new block is all hot.
+        if std::mem::take(&mut self.seg_in_place) {
+            for c in 0..NCLASS {
+                // From the end: `arm_at` moves the last block to `i`, and that block was seen.
+                let mut i = self.unswept[c].len();
+                while i > 0 {
+                    i -= 1;
+                    let b = self.unswept[c][i];
+                    // SAFETY: a block of this heap.
+                    let (cell, cells, live, released, hot) = unsafe {
+                        let h = b.as_ref();
+                        (h.cell as usize, h.cells as usize, h.live as usize, h.released, h.hot)
+                    };
+                    let used = (FIRST + cells * cell).div_ceil(PAGE);
+                    let mask = ((1u32 << used) - 2) as u16 & !released;
+                    // SAFETY: the marks of the last collection name the live cells of `b`.
+                    if live == 0 || mask == 0 || hot & mask != 0 || unsafe { holds_fixed(b) } {
+                        continue;
+                    }
+                    match self.arm_at(shapes, c, i) {
+                        // SAFETY: the block is armed and no one touched it since.
+                        Ok(()) if unsafe { bare_os::cold::evict(b.cast()) }.is_ok() => {
+                            if live * 100 >= cells * SEG_CUTOFF {
+                                out.dense += 1;
+                            } else {
+                                out.kept += 1;
+                            }
+                            out.in_place_bytes += live * cell;
+                        }
+                        Ok(()) => out.armed += 1,
+                        Err(_) => out.in_place_refused += 1,
+                    }
+                }
+            }
+        }
+        // SAFETY: each large object starts with its header.
+        out.large_bytes = self.large.iter().map(|b| unsafe { b.as_ref().len }).sum();
+        self.spilled += out.blocks + out.dense + out.kept;
         out
     }
 
@@ -1129,6 +1171,14 @@ pub struct Spill {
     pub bytes: usize,
     pub refused: usize,
     pub armed: usize,
+    /// Blocks that stayed in place and went to the file: at least [`SEG_CUTOFF`] percent full, and the others (pinned, or not worth a
+    /// move); their live bytes; and those that stayed in RAM because a cell may not leave it.
+    pub dense: usize,
+    pub kept: usize,
+    pub in_place_bytes: usize,
+    pub in_place_refused: usize,
+    /// Bytes of the large objects: the window does not watch them, and they stay in RAM.
+    pub large_bytes: usize,
 }
 
 /// End the window of `b` when it is under one. Call it before the block is pooled or unmapped.
@@ -1193,6 +1243,7 @@ impl Heap {
         self.cold_dest.clear();
         // The hotness of the window ends here, moved or not. Without it the cells are all hot.
         let seg = self.evac_seg && std::mem::take(&mut self.watch_data);
+        self.seg_in_place = seg;
         let (mut from, mut need_hot, mut need_cold) = (Vec::new(), [0usize; NCLASS], [0usize; NCLASS]);
         let (mut freed, mut moved) = (0, 0);
         for &b in self.unswept[NCLASS..].iter().flatten() {
@@ -1644,3 +1695,7 @@ mod evac_seg_tests;
 #[cfg(test)]
 #[path = "heap_cold_seg_tests.rs"]
 mod cold_seg_tests;
+
+#[cfg(test)]
+#[path = "heap_cold_inplace_tests.rs"]
+mod cold_inplace_tests;
