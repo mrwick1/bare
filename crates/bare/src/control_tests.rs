@@ -218,12 +218,19 @@ fn a_click_scrolls_the_target_into_view_clear_of_bars() {
             // 2: a form with a sticky footer at the bottom that covers the target.
             r#"<body style="margin:0"><div style="height:700px"></div><label id=t style="display:block;height:30px">S</label><div style="height:40px"></div>
 <div style="position:sticky;bottom:0;height:60px;background:#ccc">bar</div><div style="height:400px"></div></body>"#,
+            // 2b: the target is in the window, but a sticky footer covers it.
+            r#"<body style="margin:0"><div style="height:250px"></div><button id=t style="display:block;height:30px">S</button><div style="height:400px"></div>
+<div style="position:sticky;bottom:0;height:80px;background:#ccc">bar</div></body>"#,
+            // 2c: the target is in the window, but a sticky header covers it.
+            r#"<body data-y=440 style="margin:0"><div style="position:sticky;top:0;height:80px;background:#ccc">bar</div><div style="height:400px"></div>
+<button id=t style="display:block;height:30px">S</button><div style="height:1500px"></div></body>"#,
             // 3: a button at the bottom of a long page.
             r#"<body style="margin:0"><div style="height:3000px"></div><button id=t style="display:block;height:30px">T</button></body>"#,
         ];
         let mut bad = Vec::new();
         for (i, html) in cases.iter().enumerate() {
             let mut p = page(&format!("{html}<script>window.n = 0; document.getElementById('t').addEventListener('click', function () {{ n++ }});</script>"), 300);
+            js(&mut p, "scrollTo(0, +(document.body.dataset.y || 0))");
             let t = one(&mut p, "#t");
             let r = p.click(t);
             if r.is_err() || js(&mut p, "n") != "1" {

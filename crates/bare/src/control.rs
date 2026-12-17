@@ -409,7 +409,16 @@ impl Page {
         if self.refused_disabled(h) {
             return Err(Refusal::Disabled);
         }
-        self.reveal(h);
+        self.reveal(h, Align::IfNeeded);
+        match self.click_point(h) {
+            // A sticky or fixed bar covers it: center it, as a user scrolls it clear of the bar, and look again.
+            Err(Refusal::Covered { .. }) if self.reveal(h, Align::Center) => self.click_point(h),
+            r => r,
+        }
+    }
+
+    /// The center of the part of `h` in the window, if `h` is topmost there.
+    fn click_point(&mut self, h: Handle) -> Result<(f64, f64), Refusal> {
         let r = self.visible_box(h)?;
         let mut view = (0.0, 0.0);
         self.scroll_with(|g, _| {
@@ -425,19 +434,20 @@ impl Page {
         Ok((x, y))
     }
 
-    /// Bring `h`, or its nearest ancestor with a box when it is an inline element, into view.
-    fn reveal(&mut self, h: Handle) {
+    /// Bring `h`, or its nearest ancestor with a box when it is an inline element, into view with `align` on both axes. True: it moved.
+    fn reveal(&mut self, h: Handle, align: Align) -> bool {
         let moved = self.scroll_with(|g, s| {
             let mut n = h.node;
             while g.client_rect(s, n).is_none() && let Some(p) = g.doc.parent(n) {
                 n = p;
             }
-            g.reveal(s, n, Align::IfNeeded, Align::IfNeeded)
+            g.reveal(s, n, align, align)
         });
         if moved {
             self.send_scroll_events();
             self.rehover();
         }
+        moved
     }
 
     /// Is the topmost element at the point `(x, y)` the element `h` or inside it? Else `Covered`.
@@ -507,7 +517,7 @@ impl Page {
     /// window or the box of the iframe, `Covered` when something else than the iframe is topmost there. The page of the frame does not see it.
     pub fn through_frame(&mut self, h: Handle, pt: (f64, f64)) -> Result<(f64, f64), Refusal> {
         self.visible_box(h)?;
-        self.reveal(h);
+        self.reveal(h, Align::IfNeeded);
         let r = self.visible_box(h)?;
         let mut view = (0.0, 0.0);
         self.scroll_with(|g, _| {
