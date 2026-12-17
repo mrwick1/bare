@@ -162,6 +162,8 @@ enum Backend {
 
 /// A bump allocator over chunks of an unlinked temp file. See the module comment.
 pub struct SpillSlab {
+    // Read only where the file backend exists.
+    #[cfg_attr(not(all(unix, not(miri))), allow(dead_code))]
     backend: Backend,
     /// The chunk that gets the next small push, and the bytes of it that are used.
     cur: Option<(Arc<Chunk>, usize)>,
