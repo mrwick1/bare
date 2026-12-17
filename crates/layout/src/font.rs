@@ -16,7 +16,7 @@
 //! letter is 0. Adding whole numbers has no rounding error, so a line of 1,000 letters is exactly the sum of its letters.
 //! Pixels come at the end: `px(units)`.
 
-use crate::advances;
+use crate::{advances, shape};
 use bare_css::cascade::ComputedStyle;
 use bare_css::values::{Keyword, Property, Value};
 
@@ -60,6 +60,10 @@ impl Face {
 
     pub fn is_mono(self) -> bool {
         matches!(self, Face::Mono | Face::MonoBold)
+    }
+
+    pub fn is_bold(self) -> bool {
+        matches!(self, Face::MonoBold | Face::SansBold | Face::SerifBold)
     }
 
     /// The width of a space. A tab goes to the next stop of 8 of them.
@@ -166,6 +170,18 @@ pub fn lu(px: f32) -> f32 {
 /// Noto Sans has the letters of its table. The others have the width that they have in Noto Sans Mono: 0.6 em, 0 or 1 em. (Paint draws the
 /// arrows, math signs and shapes that Noto Sans lacks with the Noto Sans Mono glyph.)
 pub fn width_of(face: Face, c: char) -> Units {
+    match raw_width_of(face, c) {
+        MALAYALAM => malayalam_width_of(face, c),
+        w => w,
+    }
+}
+
+/// `raw_width_of` gives this for a Malayalam letter: its width needs the shaper.
+const MALAYALAM: Units = Units::MAX;
+
+/// `width_of`, but `MALAYALAM` for a Malayalam letter.
+#[inline(always)]
+fn raw_width_of(face: Face, c: char) -> Units {
     let cp = c as u32;
     if !face.is_mono() {
         if cp < 0x80 {
@@ -180,6 +196,9 @@ pub fn width_of(face: Face, c: char) -> Units {
         if let Ok(i) = table.binary_search_by_key(&cp, |&(cp, _)| cp) {
             return table[i].1 as Units;
         }
+    }
+    if shape::is_malayalam(c) {
+        return MALAYALAM;
     }
     mono_width_of(cp)
 }
@@ -219,8 +238,39 @@ pub fn width(face: Face, text: &str) -> Units {
     if text.is_ascii() {
         return ascii_width(face, text.as_bytes());
     }
-    text.chars().fold(0, |sum: Units, c| sum.saturating_add(width_of(face, c)))
-    // `saturating_add`: a sum that is too big stops at the largest `u32`, and does not wrap round to a small number.
+    let mut sum: Units = 0;
+    for c in text.chars() {
+        match raw_width_of(face, c) {
+            MALAYALAM => return widths(face, text).fold(0, |sum: Units, (_, w)| sum.saturating_add(w)),
+            w => sum = sum.saturating_add(w),
+            // `saturating_add`: a sum that is too big stops at the largest `u32`, and does not wrap round to a small number.
+        }
+    }
+    sum
+}
+
+/// Every face draws Malayalam with the built-in Noto Sans Malayalam face, so a letter has that width. A cluster has its shaped width
+/// (`widths`). Out of line: the common letters keep a small `width_of`.
+#[cold]
+#[inline(never)]
+fn malayalam_width_of(face: Face, c: char) -> Units {
+    shape::advance(face.is_bold(), c)
+}
+
+/// Each letter of `text` with its width. A Malayalam cluster is shaped as one (`shape.rs`): its first letter has the width of the
+/// cluster, and the others 0. A loop that adds up the widths of letters uses this, so that it agrees with `width` and with paint.
+pub fn widths(face: Face, text: &str) -> impl Iterator<Item = (char, Units)> + '_ {
+    let mut cluster = 0;
+    text.char_indices().map(move |(i, c)| {
+        if i < cluster {
+            return (c, 0);
+        }
+        if !shape::is_malayalam(c) {
+            return (c, width_of(face, c));
+        }
+        cluster = shape::cluster_end(text, i);
+        (c, shape::shape(face.is_bold(), &text[i..cluster]).width)
+    })
 }
 
 /// The width of ASCII text: one byte is one letter.
