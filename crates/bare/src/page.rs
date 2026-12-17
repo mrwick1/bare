@@ -914,10 +914,12 @@ impl Page {
         }
         let (now, next) = self.work();
         let next = if now || finished { Some(bare_net::vclock::instant()) } else { next };
-        // Evacuation: a page that ran nothing collects once when it has been idle long enough. The collection is not work of the
-        // page: a wait for a quiet page does not wait for it. A window loop wakes for it (`Page::idle_wake`).
-        // The idle time is wall time, so a page on the benchmark clock does not wait for it.
-        if let Some(b) = self.browser().filter(|_| !ran && !now && !bare_net::vclock::on())
+        // Evacuation: a page that has been idle long enough collects once. It collects at the end of a tick that ran a task too: no
+        // frame is on the stack then, and a page with timers is never without a task. Work that is due does not stop it either: a page
+        // with an open fetch (a long poll) always has network work. The collection is not work of the page: a wait for a quiet page
+        // does not wait for it. A window loop wakes for it (`Page::idle_wake`). The idle time is wall time, so a page on the
+        // benchmark clock does not wait for it.
+        if let Some(b) = self.browser().filter(|_| !bare_net::vclock::on())
             && let Err(e) = b.idle_collect()
         {
             self.note(format!("idle collect: {e:?}"));
@@ -1187,6 +1189,17 @@ impl Page {
 
     /// Run what a listener queued, then forget the layout. A link click ends the document: the session loads the next.
     pub(crate) fn settle(&mut self) {
+        // The tasks of the page loop (timers, network, messages) run between tasks and keep no value of the host: they are not the
+        // script of a driver that the quiet gate of the idle collection waits for (`Realm::evac_quiet`). A page with timers at 10 Hz
+        // or more would never be quiet otherwise.
+        let ran = self.browser().and_then(|b| b.last_ran());
+        self.settle_tasks();
+        if let (Some(ran), Some(b)) = (ran, self.browser()) {
+            b.put_ran(ran);
+        }
+    }
+
+    fn settle_tasks(&mut self) {
         // A next document that is in replaces the old one in this call: the frame of the old one goes first.
         if matches!(&self.source, Source::Session(s) if s.loading() == Some(true)) {
             self.release_frame();

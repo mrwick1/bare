@@ -171,6 +171,8 @@ mod browser_idle_gc_tests;
 #[cfg(test)]
 mod page_idle_wake_tests;
 #[cfg(test)]
+mod page_idle_busy_tests;
+#[cfg(test)]
 mod browser_any_quiet_tests;
 #[cfg(test)]
 mod browser_xhr_charset_tests;
