@@ -287,10 +287,10 @@ impl Page {
 
     /// Is the element disabled: HTML `disabled` (also by a `fieldset`), or `aria-disabled="true"` on it or an ancestor?
     pub fn disabled(&mut self, h: Handle) -> bool {
-        let Some(b) = self.browser() else { return false };
-        if b.is_disabled_control(h.node) {
+        if self.disabled_control(h) {
             return true;
         }
+        let Some(b) = self.browser() else { return false };
         let doc = b.document();
         let doc = doc.borrow();
         let aria = doc.find_atom("aria-disabled");
@@ -302,6 +302,16 @@ impl Page {
             cur = doc.parent(c);
         }
         false
+    }
+
+    /// Is the element a disabled control: HTML `disabled`, also by a `fieldset`? It gets no click, so `force_aria` does not apply.
+    pub fn disabled_control(&mut self, h: Handle) -> bool {
+        self.browser().is_some_and(|b| b.is_disabled_control(h.node))
+    }
+
+    /// The disabled check of `actionable` and `focus`: with `force_aria`, only a disabled control is refused.
+    fn refused_disabled(&mut self, h: Handle) -> bool {
+        if self.force_aria { self.disabled_control(h) } else { self.disabled(h) }
     }
 
     /// The value of an `<input>` or `<textarea>`.
@@ -396,7 +406,7 @@ impl Page {
     /// The point where a user clicks the element, after the checks of the header; scrolls it into view if needed.
     pub fn actionable(&mut self, h: Handle) -> Result<(f64, f64), Refusal> {
         self.visible_box(h)?;
-        if self.disabled(h) {
+        if self.refused_disabled(h) {
             return Err(Refusal::Disabled);
         }
         self.reveal(h);
@@ -845,7 +855,7 @@ impl Page {
     /// Give the element the focus, as `el.focus()` does, so that a key goes to it. Fails when it is hidden or disabled, or when it takes no focus.
     pub fn focus(&mut self, h: Handle) -> Result<(), Refusal> {
         self.visible_box(h)?;
-        if self.disabled(h) {
+        if self.refused_disabled(h) {
             return Err(Refusal::Disabled);
         }
         if !self.focused(h) {

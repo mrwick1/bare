@@ -152,6 +152,8 @@ pub struct Page {
     pub errors: Vec<String>,
     /// Print nothing (a test driver: it reports the errors itself, through its redacting filter).
     pub quiet: bool,
+    /// A driver action may target an element with `aria-disabled="true"` (`force`); a disabled control is still refused.
+    pub force_aria: bool,
     /// The hook of `wake_on_done`: a wake tells the loop that a job ended.
     woken: Option<bare_net::parallel::EndHook>,
     /// Saves the cookies and `localStorage` of the session to a profile (`open_in_with`): in `tick`, and when the page drops.
@@ -450,6 +452,7 @@ impl Page {
             area_top: Default::default(),
             errors: Vec::new(),
             quiet: false,
+            force_aria: false,
             woken: None,
             saver: None,
             started: bare_net::vclock::instant(),
