@@ -60,8 +60,9 @@ use std::sync::Arc;
 
 /// The switches of the segregated idle evacuation, read once. `BARE_EVAC_SEG=1`: the host's idle collection separates the hot cells
 /// from the cold ones (`Heap::evacuate`) after a hotness window (`Realm::raw_evac_window`, `BARE_EVAC_WINDOW_MS`, 2,500 by default).
-/// `BARE_COLD_SEG=1` does that and then writes the pure-cold blocks to the spill file (`Realm::spill_cold`); the cold policy of every
-/// 30 s (`Heap::cold_tick`) does not run then.
+/// `BARE_COLD_SEG` (on by default, `0` turns it off) does that and then writes the cold blocks to the spill file (`Realm::spill_cold`):
+/// the pure-cold blocks of the evacuation and the untouched blocks that stayed in place. The cold policy of every 30 s
+/// (`Heap::cold_tick`) does not run then.
 struct Seg {
     evac: bool,
     cold: bool,
@@ -71,7 +72,8 @@ struct Seg {
 fn seg() -> &'static Seg {
     static SEG: std::sync::LazyLock<Seg> = std::sync::LazyLock::new(|| {
         let on = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
-        let cold = on("BARE_COLD_SEG");
+        // On by default; `BARE_COLD_SEG=0` turns the spill off.
+        let cold = std::env::var_os("BARE_COLD_SEG").is_none_or(|v| v != "0");
         let ms = std::env::var("BARE_EVAC_WINDOW_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
         Seg { evac: cold || on("BARE_EVAC_SEG"), cold, window: std::time::Duration::from_millis(ms) }
     });
@@ -677,7 +679,7 @@ impl Realm {
         o.value()
     }
 
-    /// Start the hotness window of the idle collection (`Heap::watch_begin`), when `BARE_EVAC_SEG=1` or `BARE_COLD_SEG=1` asks for it.
+    /// Start the hotness window of the idle collection (`Heap::watch_begin`), when `BARE_EVAC_SEG=1` or `BARE_COLD_SEG` (on by default) asks for it.
     /// Gives when to ask again: `None` means the window is long enough (or off), so the host may run the idle collection now
     /// (`raw_evac_open`, `raw_collect`). A collection that is not the idle one closes the window, so the next call opens it again.
     pub fn raw_evac_window(&mut self) -> Option<std::time::Instant> {
@@ -985,7 +987,7 @@ impl Realm {
         }
     }
 
-    /// After an idle evacuation, with `BARE_COLD_SEG=1`: write the cold blocks that it made to the spill file (`Heap::spill_cold_dest`).
+    /// After an idle evacuation, unless `BARE_COLD_SEG=0`: write the cold blocks to the spill file (`Heap::spill_cold_dest`).
     /// `BARE_EVAC_LOG=1` or `BARE_COLD_LOG=1` prints one line: `hot_mib` and `cold_mib` are the cells that this evacuation packed
     /// into hot and cold blocks, `spilled_blocks` the cold blocks written now, `spilled_total` and `fault_backs` the blocks that this
     /// heap wrote so far and that a touch read back (counted at each collection).
