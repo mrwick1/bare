@@ -39,7 +39,7 @@ Miri checked no mmap, file, signal or `mprotect` code of the stack. Those paths 
 
 ## Cost rows
 
-`tools/js/cost_matrix.sh -o /data/bare-tmp/cost-harden.raw /data/bare-tmp/t-costbase /data/bare-tmp/t-harden`. Base `bd709399` (release build), new = this branch. 394 rows, 3 runs per row (minimum), instruction counts. Mean change: glibc +0.162%, jemalloc +0.603% (60 rows measured under jemalloc). 25 rows are over +0.5% under both allocators. 10 more are over under one only. The `codegen-units=1` check did not run.
+`tools/js/cost_matrix.sh -o /data/bare-tmp/cost-harden.raw /data/bare-tmp/t-costbase /data/bare-tmp/t-harden`. Base `bd709399` (release build), new = this branch. 394 rows, 3 runs per row (minimum), instruction counts. Mean change: glibc +0.162%, jemalloc +0.603% (60 rows measured under jemalloc). 25 rows are over +0.5% under both allocators. 35 more are over under one allocator only (mostly small `bare-stress` rows). The `codegen-units=1` check did not run.
 
 | Row | glibc | jemalloc |
 | --- | ---: | ---: |
@@ -70,7 +70,7 @@ Miri checked no mmap, file, signal or `mprotect` code of the stack. Those paths 
 | `examples/streams_load pending 10` | +1.071% | +1.052% |
 
 - `grid-dense 5000` and `50000` have the same numbers in `2026-12-16-malayalam-shaping.md` (pull request #1294, which is also between `bd709399` and `b022fcb4`). That change causes them, not the stack.
-- The small rows (about 2 to 5 million instructions) grow by a fixed 30,000 instructions under both allocators (for example `block-deep 40`: +30,643). The cause is not known. The rows of the other 22 are not attributed to a pull request: `bd709399..b022fcb4` holds the stack, #1293 and #1294. Hypothesis: start-up or per-realm cost.
+- The small rows (about 2 to 5 million instructions) grow by a fixed 30,000 instructions under both allocators (for example `block-deep 40`: +30,643). The cause is not known. The other 23 rows are not attributed to a pull request: `bd709399..b022fcb4` holds the stack, #1293 and #1294. Hypothesis: start-up or per-realm cost.
 - `examples/console_load retain 1` and `retain 10` fail to run on both trees (`internal error: entered unreachable code`). This is not new.
 - This change did not edit `cost-debt.md` (repo rule). The owner session copies the rows.
 
