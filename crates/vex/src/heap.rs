@@ -876,6 +876,12 @@ impl Heap {
     pub fn mapped_bytes(&self) -> usize {
         self.mapped
     }
+
+    /// Bytes mapped for the large objects.
+    pub fn large_bytes(&self) -> usize {
+        // SAFETY: each large object starts with its header.
+        self.large.iter().map(|b| unsafe { b.as_ref().len }).sum()
+    }
 }
 
 impl Heap {
@@ -1150,8 +1156,7 @@ impl Heap {
                 }
             }
         }
-        // SAFETY: each large object starts with its header.
-        out.large_bytes = self.large.iter().map(|b| unsafe { b.as_ref().len }).sum();
+        out.large_bytes = self.large_bytes();
         self.spilled += out.blocks + out.dense + out.kept;
         out
     }

@@ -415,6 +415,8 @@ pub struct Realm {
     cold_tick: Option<std::time::Instant>,
     /// The fault-backs that the last `coldback:` log line gave.
     backs_logged: usize,
+    /// When the last `vexmem:` log line was printed.
+    mem_logged: Option<std::time::Instant>,
     /// What the last collection counted.
     pub last_gc: crate::gc::Stats,
     /// Evacuation of sparse blocks (`Heap::evacuate`) in the collections that the host runs between tasks: the least net bytes that an
@@ -772,6 +774,7 @@ impl Realm {
             collections: 0,
             cold_tick: None,
             backs_logged: 0,
+            mem_logged: None,
             last_gc: Default::default(),
             evac_min: std::env::var_os("BARE_EVAC").is_none_or(|v| v != "0").then(|| {
                 std::env::var("BARE_EVAC_MIN_KIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(EVAC_MIN, |k| k << 10)
@@ -854,6 +857,18 @@ impl Realm {
         self.collections += 1;
         // A collection takes back the spilled blocks that a touch read back (`Heap::start_mark`): log each change, with the time, so
         // that a run can tell the fault-backs of the idle time from those of later steps.
+        // With the log on, at most every 20 s: the bytes of this heap, to tell what stays resident at idle.
+        if std::env::var_os("BARE_EVAC_LOG").is_some() && self.mem_logged.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(20)) {
+            self.mem_logged = Some(std::time::Instant::now());
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let c = self.heap.cold_stats();
+            let mib = |b: usize| b as f64 / 1048576.0;
+            eprintln!(
+                "vexmem: t_ms={t} heap={:p} live_mib={:.1} mapped_mib={:.1} large_mib={:.1} cold_blocks={} armed_blocks={} cold_block_mib={:.1} summary_mib={:.1}",
+                &self.heap, mib(self.last_gc.live_bytes), mib(self.heap.mapped_bytes()), mib(self.heap.large_bytes()), c.cold, c.armed,
+                mib(c.cold * crate::heap::BLOCK), mib(c.summary_bytes)
+            );
+        }
         let (spilled, backs) = self.heap.cold_fault_backs();
         if spilled != 0 && backs != self.backs_logged && (std::env::var_os("BARE_EVAC_LOG").is_some() || std::env::var_os("BARE_COLD_LOG").is_some()) {
             self.backs_logged = backs;
