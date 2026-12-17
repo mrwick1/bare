@@ -160,7 +160,7 @@ impl Codes {
                 let key = (c.words[0], c.nregs, c.nparams, c.flags, c.noctor, c.gen_kind);
                 let p = *canon.entry(key).or_insert_with(|| {
                     // The record keeps no data of this stub: a kept stub's `length` is its `nparams`, another has none.
-                    (c.atoms, c.fn_name, c.fn_len, c.span) = (Vec::new(), crate::bytecode::NO_NAME, c.nparams, (0, 0));
+                    (c.atoms, c.fn_name, c.fn_len, c.span) = (Default::default(), crate::bytecode::NO_NAME, c.nparams, (0, 0));
                     s.alloc(c)
                 });
                 at.push(Some(p));

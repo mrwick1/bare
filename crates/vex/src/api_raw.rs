@@ -88,6 +88,10 @@ impl Realm {
         // (`Realm::raw_evac_open`), and only when no script ran from the top for `Realm::evac_quiet`.
         let open = std::mem::take(&mut self.api.evac_open);
         self.heap.pinning = open && self.evac_min.is_some() && self.api.ran.is_none_or(|t| t.elapsed() >= self.evac_quiet);
+        // The idle collection: drop the feedback first, so that the cells it holds are freed in this pass.
+        if self.heap.pinning {
+            self.drop_feedback();
+        }
         self.collect(&mut [], |m| {
             // The caller keeps copies of these values: they pin their blocks.
             m.src = crate::heap::PIN_EXTRA;
@@ -103,6 +107,12 @@ impl Realm {
     /// `None`: evacuation is off.
     pub fn raw_evac_idle(&self) -> Option<(Option<std::time::Instant>, std::time::Duration, std::time::Duration)> {
         self.evac_min.map(|_| (self.api.ran, self.evac_quiet, self.evac_idle))
+    }
+
+    /// Set the time of the last script run (`ApiState::ran`). The host puts back the time after a run that is not a script of the
+    /// page, such as a check of a test driver.
+    pub fn raw_set_ran(&mut self, ran: Option<std::time::Instant>) {
+        self.api.ran = ran;
     }
 
     /// The next `raw_collect` is the host's idle collection: it may move cells (`Realm::evacuate`) when no script ran from the top for

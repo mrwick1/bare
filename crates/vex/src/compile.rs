@@ -992,15 +992,15 @@ impl<'a> Fc<'a> {
             }
         }
         code.fn_name = fn_name;
-        code.words = asm.words;
-        code.loops = asm.loops;
-        code.numbers = self.numbers;
-        code.atoms = self.atom_tab;
+        code.words = asm.words.into();
+        code.loops = asm.loops.into();
+        code.numbers = self.numbers.into();
+        code.atoms = self.atom_tab.into();
         code.funcs = self.funcs;
         code.recipes = self.recipes;
         code.data = self.data;
         code.tables = self.tables;
-        code.sites = self.sites;
+        code.sites = self.sites.into();
         code.roots = roots;
         code.shrink();
         Ok(Compiled { code, children: self.children, strict: self.strict, unsupported: self.unsupported, inline: self.inline })

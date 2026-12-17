@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 const IDLE: Duration = Duration::from_millis(500);
 const QUIET: Duration = Duration::from_millis(200);
+/// The hotness window before the idle collection (`Realm::raw_evac_window`).
+const WINDOW: Duration = Duration::from_millis(50);
 
 fn big(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap();
@@ -21,6 +23,7 @@ fn browser() -> Browser<New> {
     b.it.evac_min = Some(0);
     b.it.evac_idle = IDLE;
     b.it.evac_quiet = QUIET;
+    b.it.evac_window = WINDOW;
     b
 }
 
@@ -72,7 +75,12 @@ fn the_collection_waits_for_no_script_and_moves_cells() {
         assert_eq!(b.it.collections, n);
         assert_eq!(b.idle_due(), Some(ran + QUIET));
         wait_until(ran + QUIET);
-        assert!(b.idle_collect().unwrap(), "no collection after the quiet time");
+        // The hotness window opens first: the collection waits for it, and the page loop wakes at its end.
+        assert!(!b.idle_collect().unwrap(), "collected before the hotness window");
+        assert_eq!(b.it.collections, n);
+        let end = b.idle_due().expect("the loop wakes at the end of the window");
+        wait_until(end);
+        assert!(b.idle_collect().unwrap(), "no collection after the quiet time and the window");
         assert_eq!(b.it.collections, n + 1);
         assert!(b.it.last_evac.moved_cells > 0, "the gate of the engine refused the idle collection: {:?}", b.it.last_evac);
         let ok = b.run_script("var bad = 0; for (var i = 0; i < list.length; i++) if (list[i].n !== i) bad++; bad === 0").unwrap();
@@ -91,17 +99,22 @@ fn the_page_loop_wakes_for_the_idle_collection() {
     big(|| {
         let mut p = Page::new(Source::Browser(Box::new(browser().into())), (200, 150));
         let n = p.browser().unwrap().it.collections;
-        // Nothing is queued: the next wake is the idle collection.
+        // Nothing is queued: the page is quiet, and the loop wakes for the idle collection (`Page::idle_wake`).
         let (ran, next) = p.tick();
-        assert!(!ran);
-        let next = next.expect("the loop wakes for the idle collection");
+        assert_eq!((ran, next), (false, None), "the idle collection is not work of the page");
+        let wake = p.idle_wake().expect("the loop wakes for the idle collection");
         assert_eq!(p.browser().unwrap().it.collections, n);
-        wait_until(next);
-        let (_, next) = p.tick();
+        wait_until(wake);
+        // The first wake opens the hotness window; the loop wakes again at its end and collects.
+        p.tick();
+        assert_eq!(p.browser().unwrap().it.collections, n);
+        let end = p.idle_wake().expect("the loop wakes at the end of the window");
+        wait_until(end);
+        p.tick();
         assert_eq!(p.browser().unwrap().it.collections, n + 1);
-        assert_eq!(next, None, "nothing more to wake for while idle");
-        let (_, next) = p.tick();
-        assert_eq!((p.browser().unwrap().it.collections, next), (n + 1, None));
+        assert_eq!(p.idle_wake(), None, "nothing more to wake for while idle");
+        p.tick();
+        assert_eq!((p.browser().unwrap().it.collections, p.idle_wake()), (n + 1, None));
     });
 }
 

@@ -907,6 +907,24 @@ impl Shapes {
         self.scratch = keep;
     }
 
+    /// Give back memory that a quiet page does not need: the spare room of each table and of the transition maps, and the hash index of
+    /// each tree table. The next probe of a long tree table builds its index again. A dictionary table keeps its index: one object uses
+    /// it, often as a map. The idle collection calls this (`Realm::collect`).
+    pub fn shrink(&mut self) {
+        for t in self.tables.iter_mut().flatten() {
+            if !t.dict {
+                t.index = OnceCell::new();
+            }
+            t.entries.shrink_to_fit();
+            t.free.shrink_to_fit();
+        }
+        for m in self.nodes.iter_mut().filter_map(|s| s.children.as_deref_mut()) {
+            m.shrink_to_fit();
+        }
+        self.free_nodes.shrink_to_fit();
+        self.free_tables.shrink_to_fit();
+    }
+
     /// Live shapes, without the sentinel.
     pub fn count(&self) -> usize {
         self.live_count()
@@ -990,3 +1008,7 @@ mod dict_churn_tests;
 #[cfg(test)]
 #[path = "shapes_global_watch_tests.rs"]
 mod global_watch_tests;
+
+#[cfg(test)]
+#[path = "shapes_idle_shrink_tests.rs"]
+mod idle_shrink_tests;

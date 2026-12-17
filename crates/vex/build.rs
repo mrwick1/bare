@@ -72,7 +72,7 @@ fn render(prelude: &str) -> String {
     s.push_str("/// The facts of `prelude.js`, as a lazy pre-parse of it gives them.\n");
     writeln!(
         s,
-        "pub fn facts() -> Facts {{\n    Facts {{ fns: FNS.to_vec(), caps: CAPS.to_vec(), by_start: BY_START.to_vec(), preparsed: {}, module: {} }}\n}}",
+        "pub fn facts() -> Facts {{\n    Facts {{ fns: FNS.to_vec().into(), caps: CAPS.to_vec().into(), by_start: BY_START.to_vec().into(), preparsed: {}, module: {} }}\n}}",
         facts.preparsed, facts.module
     )
     .unwrap();

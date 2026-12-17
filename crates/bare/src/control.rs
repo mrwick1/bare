@@ -1046,7 +1046,7 @@ impl App for Hosted {
             *self.ran.0.lock().unwrap() += 1;
             self.ran.1.notify_all();
         }
-        if ran { Some(Instant::now()) } else { next }
+        if ran { Some(Instant::now()) } else { [next, self.page.idle_wake()].into_iter().flatten().min() }
     }
     /// Each round of the window loop is one tick of `page.ticks`; a job takes them with `std::mem::take`.
     fn round(&mut self, busy: std::time::Duration) {

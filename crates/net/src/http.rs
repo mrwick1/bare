@@ -61,6 +61,10 @@ const MAX_TIME: Duration = Duration::from_secs(120);
 #[path = "disk_cache.rs"]
 mod disk_cache;
 
+#[cfg(test)]
+#[path = "http_cache_clear_tests.rs"]
+mod cache_clear_tests;
+
 const MAX_CACHE: usize = 64 * 1024 * 1024;
 // The cache holds 64 MB at most. When it is full, we empty it.
 
@@ -448,6 +452,13 @@ fn alive(stream: &Stream) -> bool {
 impl Client {
     pub fn new() -> Client {
         Client { tape: replay::Tape::from_env(), ..Client::default() }
+    }
+
+    /// Empty the in-memory reply cache that this client and its forks share. The disk tier stays.
+    pub fn clear_memory_cache(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.map = HashMap::new();
+        cache.bytes = 0;
     }
 
     /// Enable the shared disk tier in this directory. With no directory the cache stays in memory.

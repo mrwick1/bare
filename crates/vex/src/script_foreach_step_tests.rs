@@ -74,7 +74,7 @@ fn foreach_step_verifier_refuses_an_overlapping_argument_window() {
     asm.bind(skip);
     asm.emit(Ins::new(Op::RetUndef, 0, 0, 0));
     let mut code = Code::new(4, 3);
-    code.words = asm.finish().unwrap().words;
+    code.words = asm.finish().unwrap().words.into();
     code.roots.add(0, [0, 1, 2]);
     let err = crate::verify::verify(&code).unwrap_err();
     assert!(err.contains("the argument window overlaps a source register"), "{err}");

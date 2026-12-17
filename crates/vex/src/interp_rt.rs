@@ -58,6 +58,28 @@ use std::rc::Rc;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The switches of the segregated idle evacuation, read once. `BARE_EVAC_SEG=1`: the host's idle collection separates the hot cells
+/// from the cold ones (`Heap::evacuate`) after a hotness window (`Realm::raw_evac_window`, `BARE_EVAC_WINDOW_MS`, 2,500 by default).
+/// `BARE_COLD_SEG` (on by default, `0` turns it off) does that and then writes the cold blocks to the spill file (`Realm::spill_cold`):
+/// the pure-cold blocks of the evacuation and the untouched blocks that stayed in place. The cold policy of every 30 s
+/// (`Heap::cold_tick`) does not run then.
+struct Seg {
+    evac: bool,
+    cold: bool,
+    window: std::time::Duration,
+}
+
+fn seg() -> &'static Seg {
+    static SEG: std::sync::LazyLock<Seg> = std::sync::LazyLock::new(|| {
+        let on = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
+        // On by default; `BARE_COLD_SEG=0` turns the spill off.
+        let cold = std::env::var_os("BARE_COLD_SEG").is_none_or(|v| v != "0");
+        let ms = std::env::var("BARE_EVAC_WINDOW_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
+        Seg { evac: cold || on("BARE_EVAC_SEG"), cold, window: std::time::Duration::from_millis(ms) }
+    });
+    &SEG
+}
+
 #[cfg(test)]
 thread_local! {
     /// The calls of [`Realm::get_field_slow`]: a read that missed its inline cache (tests count the hits with it).
@@ -393,16 +415,26 @@ pub struct Realm {
     pub collections: u32,
     /// The time of the last step of the cold policy (`Heap::cold_tick`).
     cold_tick: Option<std::time::Instant>,
+    /// The idle collection writes the cold blocks to the spill file (`BARE_COLD_SEG`, `Realm::spill_cold`). Tests that drive the
+    /// spill by hand turn it off.
+    pub(crate) cold_seg: bool,
+    /// The length of the hotness window before the idle collection (`Realm::raw_evac_window`, `BARE_EVAC_WINDOW_MS`).
+    pub evac_window: std::time::Duration,
+    /// The fault-backs that the last `coldback:` log line gave.
+    backs_logged: usize,
+    /// When the last `vexmem:` log line was printed.
+    mem_logged: Option<std::time::Instant>,
     /// What the last collection counted.
     pub last_gc: crate::gc::Stats,
     /// Evacuation of sparse blocks (`Heap::evacuate`) in the collections that the host runs between tasks: the least net bytes that an
-    /// evacuation must give back. `None`: off (the default; `BARE_EVAC=1` turns it on, `BARE_EVAC_MIN_KIB` sets the bytes).
+    /// evacuation must give back. `None`: off (`BARE_EVAC=0`; on by default, `BARE_EVAC_MIN_KIB` sets the bytes).
     pub evac_min: Option<usize>,
     /// Evacuation runs only in the host's idle collection: the page took no input and no navigation for this long. The host reads it
     /// (`Realm::raw_evac_idle`); timers, network and message tasks may run in that time.
     pub evac_idle: std::time::Duration,
     /// The idle collection moves cells only when no script ran from the top for this long, so that it does not see the temporaries of
-    /// a task. The time of the last run is `ApiState::ran`.
+    /// a task. The time of the last run is `ApiState::ran`. 250 ms by default, so that a timer of one second does not block it;
+    /// `BARE_EVAC_QUIET_MS` sets it.
     pub evac_quiet: std::time::Duration,
     /// What the last evacuation found and did.
     pub last_evac: crate::heap::EvacStats,
@@ -652,12 +684,28 @@ impl Realm {
         o.value()
     }
 
+    /// Start the hotness window of the idle collection (`Heap::watch_begin`), when `BARE_EVAC_SEG=1` or `BARE_COLD_SEG` (on by default) asks for it.
+    /// Gives when to ask again: `None` means the window is long enough (or off), so the host may run the idle collection now
+    /// (`raw_evac_open`, `raw_collect`). A collection that is not the idle one closes the window, so the next call opens it again.
+    pub fn raw_evac_window(&mut self) -> Option<std::time::Instant> {
+        if !self.heap.evac_seg || self.evac_min.is_none() {
+            return None;
+        }
+        let wait = match self.heap.watch_age() {
+            Some(age) => self.evac_window.checked_sub(age)?,
+            None if self.heap.watch_begin() => self.evac_window,
+            None => return None,
+        };
+        Some(std::time::Instant::now() + wait)
+    }
+
     pub fn new(shared: Arc<SharedAtoms>) -> Realm {
         let mut heap = Heap::default();
         // Cold blocks (`heap.rs`) are off until a policy uses them; `BARE_COLD=1` turns the mechanism on.
-        if std::env::var_os("BARE_COLD").is_some_and(|v| v == "1") {
+        if std::env::var_os("BARE_COLD").is_some_and(|v| v == "1") || seg().cold {
             heap.enable_cold();
         }
+        heap.evac_seg = seg().evac;
         let mut shapes = Shapes::default();
         // The names that `typeof` gives are shared atoms, as the string literals of the code are (`LoadAtom` loads the shared atom), so a
         // comparison with a literal is a pointer test whatever the order of compile and `Realm::new`.
@@ -732,12 +780,16 @@ impl Realm {
             epoch,
             collections: 0,
             cold_tick: None,
+            backs_logged: 0,
+            cold_seg: seg().cold,
+            evac_window: seg().window,
+            mem_logged: None,
             last_gc: Default::default(),
-            evac_min: std::env::var_os("BARE_EVAC").is_some_and(|v| v == "1").then(|| {
+            evac_min: std::env::var_os("BARE_EVAC").is_none_or(|v| v != "0").then(|| {
                 std::env::var("BARE_EVAC_MIN_KIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(EVAC_MIN, |k| k << 10)
             }),
             evac_idle: std::time::Duration::from_secs(30),
-            evac_quiet: std::time::Duration::from_secs(2),
+            evac_quiet: std::time::Duration::from_millis(std::env::var("BARE_EVAC_QUIET_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(250)),
             last_evac: Default::default(),
             rx: None,
             coll: None,
@@ -812,8 +864,32 @@ impl Realm {
         };
         self.last_gc = stats;
         self.collections += 1;
+        // A collection takes back the spilled blocks that a touch read back (`Heap::start_mark`): log each change, with the time, so
+        // that a run can tell the fault-backs of the idle time from those of later steps.
+        // With the log on, at most every 20 s: the bytes of this heap, to tell what stays resident at idle.
+        if std::env::var_os("BARE_EVAC_LOG").is_some() && self.mem_logged.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(20)) {
+            self.mem_logged = Some(std::time::Instant::now());
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let c = self.heap.cold_stats();
+            let mib = |b: usize| b as f64 / 1048576.0;
+            eprintln!(
+                "vexmem: t_ms={t} heap={:p} live_mib={:.1} mapped_mib={:.1} large_mib={:.1} cold_blocks={} armed_blocks={} cold_block_mib={:.1} summary_mib={:.1}",
+                &self.heap, mib(self.last_gc.live_bytes), mib(self.heap.mapped_bytes()), mib(self.heap.large_bytes()), c.cold, c.armed,
+                mib(c.cold * crate::heap::BLOCK), mib(c.summary_bytes)
+            );
+        }
+        let (spilled, backs) = self.heap.cold_fault_backs();
+        if spilled != 0 && backs != self.backs_logged && (std::env::var_os("BARE_EVAC_LOG").is_some() || std::env::var_os("BARE_COLD_LOG").is_some()) {
+            self.backs_logged = backs;
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let (_, restores) = bare_os::cold::counts();
+            eprintln!("coldback: t_ms={t} heap={:p} spilled_total={spilled} fault_backs={backs} restores_all={restores} restore_ms_all={:.1}", &self.heap, bare_os::cold::restore_nanos() as f64 / 1e6);
+        }
         if self.heap.pinning {
+            // The idle collection: the page is quiet, so the shapes give back their spare memory too.
+            self.shapes.shrink();
             self.evacuate(fbs);
+            self.spill_cold();
         }
         // The free pages of sparse blocks go back to the OS (`heap.rs`); `BARE_HEAP_RELEASE=0` turns it off.
         static RELEASE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_HEAP_RELEASE").is_none_or(|v| v != "0"));
@@ -821,7 +897,7 @@ impl Realm {
             self.heap.release_free_pages();
         }
         // Cold blocks (`heap.rs`), when `BARE_COLD=1` turned them on: at most one policy step per 30 s, at most 64 MiB armed per step.
-        if self.heap.cold_on() && self.cold_tick.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30)) {
+        if self.heap.cold_on() && !seg().cold && self.cold_tick.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30)) {
             self.cold_tick = Some(std::time::Instant::now());
             let (evicted, armed) = self.heap.cold_tick(&self.shapes, 64 << 20);
             if std::env::var_os("BARE_COLD_LOG").is_some() {
@@ -905,6 +981,46 @@ impl Realm {
             }
             let masks: Vec<String> = agg.iter().map(|(m, b)| format!("{m:x}:{}", b >> 10)).collect();
             eprintln!("evacsrc: heap={:p} moved={} src_kib={:?} masks={}", &self.heap, s.moved_blocks, s.pin_src.map(|b| b >> 10), masks.join(","));
+            if seg().evac {
+                eprintln!(
+                    "evacseg: heap={:p} hot_mib={:.1} cold_mib={:.1} cold_blocks={} watch_faults={}",
+                    &self.heap,
+                    s.hot_bytes as f64 / 1048576.0,
+                    s.cold_bytes as f64 / 1048576.0,
+                    s.cold_blocks,
+                    bare_os::cold::watch_faults()
+                );
+            }
+        }
+    }
+
+    /// After an idle evacuation, unless `BARE_COLD_SEG=0`: write the cold blocks to the spill file (`Heap::spill_cold_dest`).
+    /// `BARE_EVAC_LOG=1` or `BARE_COLD_LOG=1` prints one line: `hot_mib` and `cold_mib` are the cells that this evacuation packed
+    /// into hot and cold blocks, `spilled_blocks` the cold blocks written now, `spilled_total` and `fault_backs` the blocks that this
+    /// heap wrote so far and that a touch read back (counted at each collection).
+    fn spill_cold(&mut self) {
+        if !self.cold_seg || !self.heap.cold_on() {
+            return;
+        }
+        let (st, sp) = (self.last_evac, self.heap.spill_cold_dest(&self.shapes));
+        if std::env::var_os("BARE_EVAC_LOG").is_some() || std::env::var_os("BARE_COLD_LOG").is_some() {
+            let (total, backs) = self.heap.cold_fault_backs();
+            eprintln!(
+                "coldseg: heap={:p} hot_mib={:.1} cold_mib={:.1} cold_blocks={} spilled_blocks={} spilled_mib={:.1} refused={} in_place_dense={} in_place_other={} in_place_mib={:.1} in_place_refused={} large_mib={:.1} spilled_total={total} fault_backs={backs}",
+                &self.heap,
+                st.hot_bytes as f64 / 1048576.0,
+                st.cold_bytes as f64 / 1048576.0,
+                st.cold_blocks,
+                sp.blocks,
+                sp.bytes as f64 / 1048576.0,
+                sp.refused,
+                sp.dense,
+                sp.kept,
+                sp.in_place_bytes as f64 / 1048576.0,
+                sp.in_place_refused,
+                sp.large_bytes as f64 / 1048576.0
+            );
+            self.backs_logged = backs;
         }
     }
 

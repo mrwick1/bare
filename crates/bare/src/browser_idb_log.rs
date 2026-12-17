@@ -57,6 +57,8 @@ const MAGIC: &[u8; 8] = b"bareidb1";
 const FLOOR: u64 = 64 << 10;
 /// The payload of a snapshot frame grows to about this size before the frame is written.
 const CHUNK: usize = 64 << 10;
+/// The capacity of `Log::pending` that stays after a flush.
+const KEEP: usize = 64 << 10;
 
 pub(super) const DROP_DB: u8 = 1;
 pub(super) const VERSION: u8 = 2;
@@ -274,6 +276,8 @@ impl Log {
         f.write_all(&self.pending)?;
         self.len += self.pending.len() as u64;
         self.pending.clear();
+        // A burst of commits must not keep its buffer for the life of the page.
+        self.pending.shrink_to(KEEP);
         self.unsynced = true;
         for p in self.puts.drain(..) {
             let Some(row) = dbs.get_mut(&p.db).and_then(|d| d.stores.get_mut(&p.store)).and_then(|s| s.rows.get_mut(&p.key)) else { continue };
@@ -337,6 +341,7 @@ impl Log {
         // The pending frames are in the snapshot.
         (self.len, self.file, self.unsynced) = (len, Some(new), false);
         self.pending.clear();
+        self.pending.shrink_to(KEEP);
         self.puts.clear();
         self.check = 2 * len.max(FLOOR);
         let mut at = at.into_iter();
@@ -603,3 +608,7 @@ fn apply(st: &mut IdbStore, p: &[u8], base: u64) -> Option<()> {
     }
     Some(())
 }
+
+#[cfg(test)]
+#[path = "browser_idb_log_shrink_tests.rs"]
+mod shrink_tests;

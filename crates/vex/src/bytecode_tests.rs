@@ -259,7 +259,7 @@ fn the_disassembly_names_ops_registers_and_targets() {
     a.emit(Ins::new(Op::RetUndef, 0, 0, 0));
     let out = a.finish().unwrap();
     let mut c = Code::new(2, 0);
-    c.words = out.words;
+    c.words = out.words.into();
     let text = c.disassemble();
     assert!(text.contains("0000  GetField.w  r1, r300, s2"), "{text}");
     assert!(text.contains("0002  JSNeI       r1, -> 0004, -7"), "{text}");

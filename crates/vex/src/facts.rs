@@ -14,6 +14,91 @@
 //! name can differ in the text, so the parser keeps one span for each distinct decoded name.
 
 use crate::ast::{FuncKind, FuncMode, Span};
+use bare_os::slab::SlabSlice;
+use std::ops::{Deref, DerefMut};
+
+/// An array of facts: a `Vec` while the parser pushes, a slab slice after `script.rs` freezes it (the facts never change again, and a
+/// slab keeps no malloc header and gives its idle pages back: `bytecode::release_slabs`). It reads as `&[T]`. The build script of the
+/// prelude facts compiles this file too, so it names no other module of the engine.
+#[derive(Clone)]
+pub enum Frozen<T> {
+    Heap(Vec<T>),
+    Packed(SlabSlice<T>),
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Frozen<T> {
+    /// As the slice: the build script prints the arrays with it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Frozen<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T> Default for Frozen<T> {
+    fn default() -> Self {
+        Frozen::Heap(Vec::new())
+    }
+}
+
+impl<T> From<Vec<T>> for Frozen<T> {
+    fn from(v: Vec<T>) -> Self {
+        Frozen::Heap(v)
+    }
+}
+
+impl<T> Deref for Frozen<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        match self {
+            Frozen::Heap(v) => v,
+            Frozen::Packed(s) => s,
+        }
+    }
+}
+
+impl<T> DerefMut for Frozen<T> {
+    /// Panics after the freeze.
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            Frozen::Heap(v) => v,
+            Frozen::Packed(_) => panic!("the facts are frozen"),
+        }
+    }
+}
+
+impl<T> Frozen<T> {
+    /// Panics after the freeze.
+    pub fn push(&mut self, v: T) {
+        match self {
+            Frozen::Heap(vec) => vec.push(v),
+            Frozen::Packed(_) => panic!("the facts are frozen"),
+        }
+    }
+
+    /// Move a `Vec` into the slab with `pack`. A frozen array stays as it is.
+    pub fn freeze(&mut self, pack: impl FnOnce(&[T]) -> SlabSlice<T>) {
+        if let Frozen::Heap(v) = self {
+            *self = Frozen::Packed(pack(v));
+        }
+    }
+
+    /// The bytes that the array holds (the capacity of a `Vec`).
+    pub fn bytes(&self) -> usize {
+        size_of::<T>() * match self {
+            Frozen::Heap(v) => v.capacity(),
+            Frozen::Packed(s) => s.len(),
+        }
+    }
+}
 
 /// The index of a function in [`Facts::fns`].
 pub type FnId = u32;
@@ -57,7 +142,7 @@ pub const C_FIELD_INIT: u8 = 64;
 pub const C_STATIC_BLOCK: u8 = 128;
 
 /// One function that the pre-parser read.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct FnFacts {
     /// The start of the function (`Func::span.start`): the key of [`Facts::find`]. An arrow starts at its first parameter (or `async`);
     /// a method starts at its `(`.
@@ -95,11 +180,11 @@ pub struct FnFacts {
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
     /// The functions, in post-order (see the module comment).
-    pub fns: Vec<FnFacts>,
+    pub fns: Frozen<FnFacts>,
     /// The spans of the captured names. Read them through [`Facts::captures`].
-    pub caps: Vec<Span>,
+    pub caps: Frozen<Span>,
     /// The ids in the order of `start`, for [`Facts::find`]. Made when the lazy parse ends.
-    pub by_start: Vec<FnId>,
+    pub by_start: Frozen<FnId>,
     /// How many function bodies were read in check mode (a full parse of a function does not count). It is the length of
     /// [`Facts::fns`] when no function was read twice, except that a field initializer or a static block is no check-mode body.
     pub preparsed: u32,
@@ -148,8 +233,13 @@ impl Facts {
 
     /// Sort `by_start`. The parser calls it at the end of a lazy parse.
     pub(crate) fn finish(&mut self) {
-        self.by_start = (0..self.fns.len() as u32).collect();
+        let mut by_start: Vec<FnId> = (0..self.fns.len() as u32).collect();
         let fns = &self.fns;
-        self.by_start.sort_unstable_by_key(|&i| fns[i as usize].start);
+        by_start.sort_unstable_by_key(|&i| fns[i as usize].start);
+        self.by_start = by_start.into();
     }
 }
+
+#[cfg(test)]
+#[path = "facts_frozen_tests.rs"]
+mod frozen_tests;

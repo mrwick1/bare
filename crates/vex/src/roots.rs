@@ -25,6 +25,7 @@
 //! call. A shape that was made and that no marked object has yet is freed by the collection too: allocate the cell first and make
 //! the shape after it, or keep it with [`crate::gc::Marker::shape`].
 use crate::atoms::Atoms;
+use bare_os::slab::SlabSlice;
 use crate::gc::{Marker, Roots, collect};
 use crate::heap::Heap;
 use crate::shapes::Shapes;
@@ -38,12 +39,71 @@ pub const NATIVE: u32 = u32::MAX;
 #[derive(Clone, Debug, Default)]
 pub struct RootMaps {
     regs: usize,
-    /// The `pc` of each safepoint, in increasing order.
-    pcs: Vec<u32>,
-    /// `regs.div_ceil(64)` words for each map. Bit `r` of the words is register `r`. With no `index`, map `i` is the map of `pcs[i]`.
-    words: Vec<u64>,
-    /// The map of each safepoint, in the order of `pcs`, after [`RootMaps::seal`]. Empty: one map for each safepoint.
-    index: Vec<u16>,
+    store: Store,
+}
+
+/// The arrays of [`RootMaps`]: three vectors while the compiler adds maps, and one slab slice after [`RootMaps::seal`] (the maps never
+/// change again, and a slab keeps no malloc header and gives its idle pages back: [`crate::bytecode::release_slabs`]).
+#[derive(Clone, Debug)]
+enum Store {
+    Heap {
+        /// The `pc` of each safepoint, in increasing order.
+        pcs: Vec<u32>,
+        /// `regs.div_ceil(64)` words for each map. Bit `r` of the words is register `r`. With no `index`, map `i` is the map of `pcs[i]`.
+        words: Vec<u64>,
+        /// The map of each safepoint, in the order of `pcs`, after [`RootMaps::seal`]. Empty: one map for each safepoint.
+        index: Vec<u16>,
+    },
+    /// One array of `u64`: `nw` words of maps, then `n` `u32` (the `pcs`) padded to a whole `u64`, then `n` `u16` (the `index`) if
+    /// `indexed`.
+    Packed { data: SlabSlice<u64>, n: u32, nw: u32, indexed: bool },
+}
+
+/// The bytes of up to `8 / size_of::<N>()` values in a row, with zeros after the last.
+fn pair<T: Copy, const N: usize>(c: &[T], bytes: impl Fn(T) -> [u8; N]) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    for (i, &v) in c.iter().enumerate() {
+        out[i * N..(i + 1) * N].copy_from_slice(&bytes(v));
+    }
+    out
+}
+
+impl Default for Store {
+    fn default() -> Store {
+        Store::Heap { pcs: Vec::new(), words: Vec::new(), index: Vec::new() }
+    }
+}
+
+impl Store {
+    fn heap(&mut self) -> (&mut Vec<u32>, &mut Vec<u64>, &mut Vec<u16>) {
+        match self {
+            Store::Heap { pcs, words, index } => (pcs, words, index),
+            Store::Packed { .. } => panic!("the maps are sealed"),
+        }
+    }
+
+    fn pcs(&self) -> &[u32] {
+        match self {
+            Store::Heap { pcs, .. } => pcs,
+            Store::Packed { data, n, nw, .. } => data.view(*nw as usize, *n as usize),
+        }
+    }
+
+    fn words(&self) -> &[u64] {
+        match self {
+            Store::Heap { words, .. } => words,
+            Store::Packed { data, nw, .. } => &data[..*nw as usize],
+        }
+    }
+
+    /// The map of each safepoint, or empty.
+    fn index(&self) -> &[u16] {
+        match self {
+            Store::Heap { index, .. } => index,
+            Store::Packed { indexed: false, .. } => &[],
+            Store::Packed { data, n, nw, .. } => data.view(*nw as usize + (*n as usize).div_ceil(2), *n as usize),
+        }
+    }
 }
 
 /// The live registers of one safepoint.
@@ -53,55 +113,67 @@ pub struct Map<'a>(&'a [u64]);
 impl RootMaps {
     /// Maps for a function with `regs` registers.
     pub fn new(regs: usize) -> RootMaps {
-        RootMaps { regs, pcs: Vec::new(), words: Vec::new(), index: Vec::new() }
+        RootMaps { regs, store: Store::default() }
     }
 
     pub(crate) fn with_capacity(regs: usize, maps: usize) -> RootMaps {
-        RootMaps { regs, pcs: Vec::with_capacity(maps), words: Vec::with_capacity(maps * regs.div_ceil(64)), index: Vec::new() }
+        let store = Store::Heap { pcs: Vec::with_capacity(maps), words: Vec::with_capacity(maps * regs.div_ceil(64)), index: Vec::new() };
+        RootMaps { regs, store }
     }
 
     pub(crate) fn single_word(regs: usize, pcs: Vec<u32>, words: Vec<u64>) -> RootMaps {
         debug_assert!((1..=64).contains(&regs) && pcs.len() == words.len());
-        RootMaps { regs, pcs, words, index: Vec::new() }
+        RootMaps { regs, store: Store::Heap { pcs, words, index: Vec::new() } }
     }
 
-    /// Keep each distinct map once, when that is smaller, and drop the spare capacity. The compiler calls it when the maps are complete.
+    /// Keep each distinct map once, when that is smaller, and move the arrays into the slab. The compiler calls it when the maps are
+    /// complete: no map is added after it.
     pub(crate) fn seal(mut self) -> RootMaps {
         let w = self.per_map();
-        let n = self.pcs.len();
-        if w > 0 && n > 1 && self.index.is_empty() {
+        let Store::Heap { pcs, words, index } = &mut self.store else { return self };
+        let n = pcs.len();
+        if w > 0 && n > 1 && index.is_empty() {
             let mut seen: std::collections::HashMap<&[u64], u16> = std::collections::HashMap::with_capacity(n);
-            let (mut words, mut index) = (Vec::new(), Vec::with_capacity(n));
-            for m in self.words.chunks_exact(w) {
+            let (mut deduped, mut found) = (Vec::new(), Vec::with_capacity(n));
+            for m in words.chunks_exact(w) {
                 let next = seen.len();
                 if next > u16::MAX as usize {
                     break;
                 }
                 let k = *seen.entry(m).or_insert_with(|| {
-                    words.extend_from_slice(m);
+                    deduped.extend_from_slice(m);
                     next as u16
                 });
-                index.push(k);
+                found.push(k);
             }
-            if index.len() == n && words.len() * 8 + n * 2 < self.words.len() * 8 {
-                (self.words, self.index) = (words, index);
+            if found.len() == n && deduped.len() * 8 + n * 2 < words.len() * 8 {
+                (*words, *index) = (deduped, found);
             }
         }
-        self.pcs.shrink_to_fit();
-        self.words.shrink_to_fit();
+        if n > 0 {
+            // The words, then the `pcs` and the `index` as the bytes of the `u64` that `Store::Packed` says.
+            let nw = words.len();
+            let mut buf = std::mem::take(words);
+            buf.extend(pcs.chunks(2).map(|c| u64::from_ne_bytes(pair(c, |v| v.to_ne_bytes()))));
+            buf.extend(index.chunks(4).map(|c| u64::from_ne_bytes(pair(c, |v| v.to_ne_bytes()))));
+            let data = crate::bytecode::pack(&buf);
+            self.store = Store::Packed { data, n: n as u32, nw: nw as u32, indexed: !index.is_empty() };
+        }
         self
     }
 
     pub(crate) fn add_words(&mut self, pc: u32, bits: &[u64]) {
-        assert!(self.pcs.last().is_none_or(|&last| last < pc), "safepoints are added in the order of pc");
-        assert!(self.index.is_empty(), "the maps are sealed");
         let width = self.per_map();
+        let regs = self.regs;
+        let (pcs, words, index) = self.store.heap();
+        assert!(pcs.last().is_none_or(|&last| last < pc), "safepoints are added in the order of pc");
+        assert!(index.is_empty(), "the maps are sealed");
         assert!(bits.len() <= width);
-        debug_assert!(bits.len() < width || self.regs % 64 == 0 || bits.last().unwrap() >> (self.regs % 64) == 0);
-        let end = self.words.len() + width;
-        self.pcs.push(pc);
-        self.words.extend_from_slice(bits);
-        self.words.resize(end, 0);
+        debug_assert!(bits.len() < width || regs % 64 == 0 || bits.last().unwrap() >> (regs % 64) == 0);
+        let end = words.len() + width;
+        pcs.push(pc);
+        words.extend_from_slice(bits);
+        words.resize(end, 0);
     }
 
     fn per_map(&self) -> usize {
@@ -111,23 +183,25 @@ impl RootMaps {
     /// Add the safepoint at `pc` with the live registers `live`. The compiler adds them in the order of `pc`. A register must be below
     /// the register count of the function.
     pub fn add(&mut self, pc: u32, live: impl IntoIterator<Item = usize>) {
-        assert!(self.pcs.last().is_none_or(|&l| l < pc), "safepoints are added in the order of pc");
-        assert!(self.index.is_empty(), "the maps are sealed");
-        self.pcs.push(pc);
-        let at = self.words.len();
-        self.words.resize(at + self.per_map(), 0);
+        let (width, regs) = (self.per_map(), self.regs);
+        let (pcs, words, index) = self.store.heap();
+        assert!(pcs.last().is_none_or(|&l| l < pc), "safepoints are added in the order of pc");
+        assert!(index.is_empty(), "the maps are sealed");
+        pcs.push(pc);
+        let at = words.len();
+        words.resize(at + width, 0);
         for r in live {
-            assert!(r < self.regs, "register {r} of {}", self.regs);
-            self.words[at + r / 64] |= 1 << (r % 64);
+            assert!(r < regs, "register {r} of {regs}");
+            words[at + r / 64] |= 1 << (r % 64);
         }
     }
 
     /// The map of the safepoint at `pc`.
     pub fn find(&self, pc: u32) -> Option<Map<'_>> {
-        let i = self.pcs.binary_search(&pc).ok()?;
-        let i = self.index.get(i).map_or(i, |&k| k as usize);
+        let i = self.store.pcs().binary_search(&pc).ok()?;
+        let i = self.store.index().get(i).map_or(i, |&k| k as usize);
         let w = self.per_map();
-        Some(Map(&self.words[i * w..(i + 1) * w]))
+        Some(Map(&self.store.words()[i * w..(i + 1) * w]))
     }
 
     /// The register count of the function.
@@ -137,12 +211,15 @@ impl RootMaps {
 
     /// The `pc` of each safepoint, in increasing order.
     pub fn pcs(&self) -> &[u32] {
-        &self.pcs
+        self.store.pcs()
     }
 
     /// Bytes of the maps (compile-time memory).
     pub fn bytes(&self) -> usize {
-        self.pcs.capacity() * 4 + self.words.capacity() * 8 + self.index.capacity() * 2
+        match &self.store {
+            Store::Heap { pcs, words, index } => pcs.capacity() * 4 + words.capacity() * 8 + index.capacity() * 2,
+            Store::Packed { data, .. } => data.len() * 8,
+        }
     }
 }
 
@@ -273,3 +350,7 @@ mod tests;
 #[cfg(test)]
 #[path = "roots_dedup_tests.rs"]
 mod dedup_tests;
+
+#[cfg(test)]
+#[path = "roots_packed_tests.rs"]
+mod packed_tests;

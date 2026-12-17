@@ -119,13 +119,13 @@ impl F {
     pub fn build_unchecked(self) -> Code {
         let a = self.asm.finish().unwrap();
         let mut code = Code::new(self.nregs, self.nparams);
-        code.words = a.words;
-        code.loops = a.loops;
-        code.numbers = self.numbers;
-        code.atoms = self.atoms;
+        code.words = a.words.into();
+        code.loops = a.loops.into();
+        code.numbers = self.numbers.into();
+        code.atoms = self.atoms.into();
         code.funcs = self.funcs;
         code.recipes = self.recipes;
-        code.sites = self.sites;
+        code.sites = self.sites.into();
         code.tables = self.tables;
         code.gen_kind = self.gen_kind;
         if self.gen_kind != 0 {

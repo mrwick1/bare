@@ -546,7 +546,7 @@ impl App for Shell {
         for (i, s) in self.pages.iter_mut().enumerate() {
             let (ran, due) = s.page.tick();
             redraw |= ran && i == self.cur;
-            next = [next, due].into_iter().flatten().min();
+            next = [next, due, s.page.idle_wake()].into_iter().flatten().min();
         }
         if redraw {
             self.follow_focus();

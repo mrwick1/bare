@@ -222,6 +222,10 @@ pub trait Ops<E: Eng>: Sized {
     fn evac_idle(&self) -> Option<(Option<std::time::Instant>, std::time::Duration, std::time::Duration)>;
     /// The next collection is the idle collection: it may move cells.
     fn evac_open(&mut self);
+    /// Open the hotness window of the idle collection: `Some(t)` means ask again at `t`; `None` means collect now.
+    fn evac_window(&mut self) -> Option<std::time::Instant>;
+    /// Put back the time of the last script run (the first field of `evac_idle`).
+    fn set_ran(&mut self, ran: Option<std::time::Instant>);
     fn api_err<'s>(&mut self, e: Fault<E>) -> bare_js_api::Error<'s>;
     fn api_unerr(&mut self, e: bare_js_api::Error<'_>) -> Fault<E>;
     /// A host call ended with `Abort::Unsupported`. True when it is a gate, not a heap error: then the saved fault is cleared.

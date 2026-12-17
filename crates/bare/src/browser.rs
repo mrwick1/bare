@@ -2025,6 +2025,8 @@ pub struct Browser<E: Eng = New> {
     pub(crate) active: std::time::Instant,
     /// The start of the idle period whose idle collection ran (`Browser::idle_collect`).
     idle_done: Option<std::time::Instant>,
+    /// The end of the open hotness window of the idle collection (`Eng::evac_window`).
+    window_wait: Option<std::time::Instant>,
 }
 
 /// What a dispatch from the test driver did.
@@ -2159,7 +2161,7 @@ impl<E: Eng> Browser<E> {
                 dom.reclaim.set_always(true);
             }
         }
-        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id(), active: std::time::Instant::now(), idle_done: None })
+        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id(), active: std::time::Instant::now(), idle_done: None, window_wait: None })
     }
 
     /// The native document. Do not hold a mutable borrow across a call into the browser.
@@ -2269,7 +2271,7 @@ impl<E: Eng> Browser<E> {
     }
 
     /// Evacuation is on: the start of the idle period (the last input or navigation of this page or of its top page), and when its
-    /// collection is due: no input for `Realm::evac_idle` (30 s) and no script for `Realm::evac_quiet` (2 s). Timer, network and
+    /// collection is due: no input for `Realm::evac_idle` (30 s) and no script for `Realm::evac_quiet` (250 ms). Timer, network and
     /// message tasks do not end the idle period.
     fn idle_from(&self) -> Option<(std::time::Instant, std::time::Instant)> {
         let (ran, quiet, idle) = self.it.evac_idle()?;
@@ -2281,7 +2283,7 @@ impl<E: Eng> Browser<E> {
     /// its idle period.
     pub fn idle_due(&self) -> Option<std::time::Instant> {
         let (from, due) = self.idle_from()?;
-        let own = (self.idle_done != Some(from)).then_some(due);
+        let own = (self.idle_done != Some(from)).then_some(due.max(self.window_wait.unwrap_or(due)));
         own.into_iter().chain(self.kids_idle_due()).min()
     }
 
@@ -2295,13 +2297,36 @@ impl<E: Eng> Browser<E> {
         if self.idle_done == Some(from) || std::time::Instant::now() < due {
             return Ok(false);
         }
+        // Let the hotness window see which cells the page still touches before the cells move.
+        if let Some(t) = self.it.evac_window() {
+            self.window_wait = Some(t);
+            return Ok(false);
+        }
+        self.window_wait = None;
         self.idle_done = Some(from);
         if *LOG {
             let ran = self.it.evac_idle().and_then(|(r, ..)| r).map_or(-1, |r| r.elapsed().as_millis() as i64);
             eprintln!("evacidle: idle_ms={} quiet_ms={ran}", from.elapsed().as_millis());
         }
+        // The disk tier keeps the replies. The memory copies only make a later load faster.
+        self.dom.fetch.client.borrow().clear_memory_cache();
         self.it.evac_open();
         self.collect(&[])?;
+        // The write-once code arrays are in file pages: give their pages back first.
+        bare_vex::bytecode::release_slabs();
+        // The collection freed memory into the glibc heap: give its free pages back to the OS, once per idle period. `BARE_NO_TRIM=1`
+        // turns it off. With another allocator in front of `malloc` the call only trims what glibc still owns.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            static TRIM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_NO_TRIM").is_none_or(|v| v != "1"));
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            if *TRIM {
+                // SAFETY: glibc; it frees unused pages of the heap and touches no live block.
+                unsafe { malloc_trim(0) };
+            }
+        }
         Ok(true)
     }
 

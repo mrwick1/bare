@@ -731,6 +731,11 @@ impl Page {
         }
     }
 
+    /// When the idle collection of this page is due (`Browser::idle_due`). A window loop wakes for it; `tick` does not count it as work.
+    pub fn idle_wake(&mut self) -> Option<Instant> {
+        self.browser().filter(|_| !bare_net::vclock::on()).and_then(|b| b.idle_due())
+    }
+
     pub fn browser(&mut self) -> Option<&mut AnyBrowser> {
         self.source.browser()
     }
@@ -909,22 +914,14 @@ impl Page {
         }
         let (now, next) = self.work();
         let next = if now || finished { Some(bare_net::vclock::instant()) } else { next };
-        // Evacuation: a page that ran nothing collects once when it has been idle long enough, and the loop wakes for it.
+        // Evacuation: a page that ran nothing collects once when it has been idle long enough. The collection is not work of the
+        // page: a wait for a quiet page does not wait for it. A window loop wakes for it (`Page::idle_wake`).
         // The idle time is wall time, so a page on the benchmark clock does not wait for it.
-        let next = match self.browser().filter(|_| !ran && !now && !bare_net::vclock::on()) {
-            Some(b) => {
-                let r = b.idle_collect();
-                let due = b.idle_due();
-                if let Err(e) = r {
-                    self.note(format!("idle collect: {e:?}"));
-                }
-                match (next, due) {
-                    (Some(n), Some(d)) => Some(n.min(d)),
-                    (n, d) => n.or(d),
-                }
-            }
-            None => next,
-        };
+        if let Some(b) = self.browser().filter(|_| !ran && !now && !bare_net::vclock::on())
+            && let Err(e) = b.idle_collect()
+        {
+            self.note(format!("idle collect: {e:?}"));
+        }
         // A change of the profile that waits for its second is due work too, so an idle loop calls again.
         let due = self.saver.as_mut().and_then(|s| s.tick(bare_net::vclock::instant()));
         (ran || finished, if let (Some(n), Some(d)) = (next, due) { Some(n.min(d)) } else { next.or(due) })
