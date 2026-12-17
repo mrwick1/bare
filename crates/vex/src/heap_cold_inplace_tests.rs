@@ -61,6 +61,8 @@ fn state_of(a: usize) -> Option<State> {
 fn a_pinned_untouched_block_spills_in_place_and_a_raw_read_brings_it_back() {
     let mut vm = load(&sized(SCRIPT)).unwrap_or_else(|e| panic!("{e}"));
     vm.realm.heap.set_trigger(Trigger { min: usize::MAX, slack: 0 });
+    // The test drives the spill itself.
+    vm.realm.cold_seg = false;
     vm.run_main(0).unwrap_or_else(|e| panic!("uncaught {e:?}"));
     vm.collect_idle();
     // A persistent slot holds a thin cell: the host keeps a copy of its address, so its block is pinned and cannot move.
@@ -115,6 +117,8 @@ fn a_pinned_untouched_block_spills_in_place_and_a_raw_read_brings_it_back() {
 fn a_block_touched_in_the_window_stays_in_ram() {
     let mut vm = load(&sized(SCRIPT)).unwrap_or_else(|e| panic!("{e}"));
     vm.realm.heap.set_trigger(Trigger { min: usize::MAX, slack: 0 });
+    // The test drives the spill itself.
+    vm.realm.cold_seg = false;
     vm.run_main(0).unwrap_or_else(|e| panic!("uncaught {e:?}"));
     vm.collect_idle();
     let d = addr(value(&mut vm, "dense[NN * 2]"));

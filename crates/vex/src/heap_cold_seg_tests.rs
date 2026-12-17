@@ -82,6 +82,8 @@ fn sum(a: usize, b: usize) -> String {
 #[cfg_attr(miri, ignore)]
 fn pure_cold_blocks_go_to_the_file_and_come_back_with_the_same_values_and_identity() {
     let mut vm = vm_with();
+    // The test drives the spill itself.
+    vm.realm.cold_seg = false;
     run(&mut vm, "var before = check(0, NN);");
     assert_eq!(vm.global_text("before"), sum(0, N));
     // The window: only the first quarter runs.

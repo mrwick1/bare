@@ -24,6 +24,8 @@ J = null;
 fn vm_with(src: &str) -> Vm {
     let mut vm = load(&sized(&format!("{SETUP}\n{src}"))).unwrap_or_else(|e| panic!("{e}"));
     vm.realm.heap.set_trigger(Trigger { min: usize::MAX, slack: 0 });
+    // The tests read the cold blocks of the evacuation: the idle collection does not spill them.
+    vm.realm.cold_seg = false;
     vm.run_main(0).unwrap_or_else(|e| panic!("uncaught {e:?}"));
     vm.collect_idle();
     vm

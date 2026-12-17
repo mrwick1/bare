@@ -415,6 +415,11 @@ pub struct Realm {
     pub collections: u32,
     /// The time of the last step of the cold policy (`Heap::cold_tick`).
     cold_tick: Option<std::time::Instant>,
+    /// The idle collection writes the cold blocks to the spill file (`BARE_COLD_SEG`, `Realm::spill_cold`). Tests that drive the
+    /// spill by hand turn it off.
+    pub(crate) cold_seg: bool,
+    /// The length of the hotness window before the idle collection (`Realm::raw_evac_window`, `BARE_EVAC_WINDOW_MS`).
+    pub evac_window: std::time::Duration,
     /// The fault-backs that the last `coldback:` log line gave.
     backs_logged: usize,
     /// When the last `vexmem:` log line was printed.
@@ -683,12 +688,12 @@ impl Realm {
     /// Gives when to ask again: `None` means the window is long enough (or off), so the host may run the idle collection now
     /// (`raw_evac_open`, `raw_collect`). A collection that is not the idle one closes the window, so the next call opens it again.
     pub fn raw_evac_window(&mut self) -> Option<std::time::Instant> {
-        if !seg().evac || self.evac_min.is_none() {
+        if !self.heap.evac_seg || self.evac_min.is_none() {
             return None;
         }
         let wait = match self.heap.watch_age() {
-            Some(age) => seg().window.checked_sub(age)?,
-            None if self.heap.watch_begin() => seg().window,
+            Some(age) => self.evac_window.checked_sub(age)?,
+            None if self.heap.watch_begin() => self.evac_window,
             None => return None,
         };
         Some(std::time::Instant::now() + wait)
@@ -776,6 +781,8 @@ impl Realm {
             collections: 0,
             cold_tick: None,
             backs_logged: 0,
+            cold_seg: seg().cold,
+            evac_window: seg().window,
             mem_logged: None,
             last_gc: Default::default(),
             evac_min: std::env::var_os("BARE_EVAC").is_none_or(|v| v != "0").then(|| {
@@ -992,7 +999,7 @@ impl Realm {
     /// into hot and cold blocks, `spilled_blocks` the cold blocks written now, `spilled_total` and `fault_backs` the blocks that this
     /// heap wrote so far and that a touch read back (counted at each collection).
     fn spill_cold(&mut self) {
-        if !seg().cold || !self.heap.cold_on() {
+        if !self.cold_seg || !self.heap.cold_on() {
             return;
         }
         let (st, sp) = (self.last_evac, self.heap.spill_cold_dest(&self.shapes));
