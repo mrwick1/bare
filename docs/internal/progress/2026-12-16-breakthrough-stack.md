@@ -38,8 +38,66 @@ No block was refused. Pinned blocks at the idle evacuation: about 430 to 540 per
 
 ## Not tested
 
-- Fault-backs after the cold spill. They are counted at the next collection, and no idle collection ran after the spill in the journey.
 - The cost rows (`cost_matrix.sh -g`) and test262 counts.
 - jemalloc builds, Windows and macOS.
 - Spill files on tmpfs: the slab and spill chunks use the cache directory. With a fallback to the temp directory on tmpfs, a release saves no RAM (hypothesis).
-- Why `BARE_COLD_SEG=1` doubles the pinned blocks (hypothesis: `PIN_COLD` holds the targets of spilled cells).
+- Miri on the new in-place spill pass and on `cold::restore_nanos`.
+- A spill of large cells. They are not watched and stay in RAM: 9.5 to 18.8 MiB per large heap.
+
+## Stage 4: in-place spill of untouched blocks, cold spill on by default (2026-12-17)
+
+### Why the pinned blocks grew with `BARE_COLD_SEG=1`
+
+The `evacsrc:` log splits the pinned bytes by source. `PIN_COLD` is 0 KiB in both modes. The growth comes from the fill cutoff: 85% instead of 50% makes more blocks candidates for the evacuation (sparse blocks 3,149 to 4,242 and 2,281 to 3,814 per large heap). More candidates hold a pinned cell. `PIN_HOST_TRACE` holds 23.4 + 10.1 MiB with default flags and 41.8 + 28.1 MiB with `BARE_COLD_SEG=1`.
+
+### What changed
+
+- `Heap::spill_cold_dest` spills more blocks after the cold destination blocks. A block of a normal size class spills in place when it has live cells and no page after page 0 was touched in the hotness window. The pass skips blocks that hold atoms or symbols (`holds_fixed`) and blocks that `gc::summarize` refuses. Page 0 keeps the block header and stays in RAM.
+- `BARE_COLD_SEG` is on by default. `BARE_COLD_SEG=0` turns it off. Each realm has its own switch (`Realm::cold_seg`) and window length (`Realm::evac_window`) for tests.
+- `BARE_EVAC_LOG=1` logs the in-place counts (`coldseg:`), the fault-backs after each collection (`coldback:`) and the heap bytes every 20 s (`vexmem:`). `bare_os::cold::restore_nanos` gives the time spent in restores.
+- Tests: `heap_cold_inplace_tests.rs`. A pinned block and a dense block that the window did not touch spill in place. A raw read through the old address brings each block back with the same values. A block touched in the window stays in RAM.
+
+### Measurements
+
+Same machine, journey and method as above. `s4`: in-place spill with `BARE_COLD_SEG=1`, before the merge of main. `s5`: the same code after the merge of `origin/main` (`b9984d65`), with default flags. Load time is the sum of steps 2 to 7. The chat switch time is the sum of the three switch pairs (steps 12+13, 16+17, 19+20).
+
+| Build                       | Idle end PSS (MiB) | Mean idle end | Peak PSS (MiB) | Load (s)   | Chat switches (s) | Steps        |
+| --------------------------- | ------------------ | ------------- | -------------- | ---------- | ----------------- | ------------ |
+| Stage 3, `BARE_COLD_SEG=1`  | 705, 706           | 705.5         | 1,326, 1,324   | 37.2, 34.1 | 12.1, 11.2        | 21/21, 21/21 |
+| s4, `BARE_COLD_SEG=1`       | 642, 696           | 669           | 1,347, 1,347   | 43.1, 42.6 | 10.7, 9.3         | 21/21, 21/21 |
+| s5, main merged, no flags   | 556, 641           | 598.5         | 1,323, 1,319   | 40.6, 39.7 | 10.0, 11.6        | 21/21, 21/21 |
+
+The idle collection runs late in step 8 (about 250 to 285 s into the 300 s step). The last 30 samples of step 8 cover the spill and the first fault-backs. Teams activity at that time moves the idle end value by up to 90 MiB between runs.
+
+Spill per large heap at the idle collection (s5):
+
+| Run | Evacuated cold MiB | In place MiB | In place blocks (dense + other) | Refused in place | Large cells in RAM (MiB) |
+| --- | ------------------ | ------------ | ------------------------------- | ---------------- | ------------------------ |
+| 1   | 60.5 + 50.5        | 85.4 + 80.4  | 902+943, 1,037+838              | 234, 10          | 18.8 + 9.6               |
+| 2   | 59.6 + 54.2        | 78.3 + 76.6  | 842+838, 1,005+667              | 161, 8           | 18.7 + 9.5               |
+
+Blocks spilled in total: 5,604 and 5,284. Restores after the spill (all heaps, from `bare_os::cold`):
+
+| Run | Idle, rest of step 8 | Chat switches, steps 9 to 21 |
+| --- | -------------------- | ---------------------------- |
+| s5 1 | 1,898 (61.5 ms)     | 2,696 (69.6 ms)              |
+| s5 2 | 2,107 (60.5 ms)     | 2,183 (59.1 ms)              |
+
+A restore costs about 30 us. The restores add less than 0.1 s to the chat switches.
+
+Idle end smaps of s5 run 2 (snapshot at 662 MiB PSS; mappings sorted by kind, 647 MiB total):
+
+| Kind                                   | PSS (MiB) |
+| -------------------------------------- | --------- |
+| glibc thread arenas                    | 363.5     |
+| Vex blocks (64 KiB aligned anon)       | 215.1     |
+| glibc main arena                       | 23.6      |
+| Other anon                             | 17.4      |
+| Binary                                 | 16.8      |
+| Spill and slab files                   | 10.1      |
+
+The glibc thread arenas are now the largest item. Hypothesis: they hold the host DOM, style, layout and Rust collections of the worker threads.
+
+### Tests
+
+`cargo test -p bare-os -p bare-vex -p bare --no-fail-fast` on `b9984d65`: `bare-os` 31, `bare-vex` 1073 (1 ignored), `bare` 2137 passed. The same 5 base tests fail as above.
