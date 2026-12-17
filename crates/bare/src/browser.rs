@@ -2314,19 +2314,8 @@ impl<E: Eng> Browser<E> {
         self.collect(&[])?;
         // The write-once code arrays are in file pages: give their pages back first.
         bare_vex::bytecode::release_slabs();
-        // The collection freed memory into the glibc heap: give its free pages back to the OS, once per idle period. `BARE_NO_TRIM=1`
-        // turns it off. With another allocator in front of `malloc` the call only trims what glibc still owns.
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        {
-            static TRIM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_NO_TRIM").is_none_or(|v| v != "1"));
-            unsafe extern "C" {
-                fn malloc_trim(pad: usize) -> i32;
-            }
-            if *TRIM {
-                // SAFETY: glibc; it frees unused pages of the heap and touches no live block.
-                unsafe { malloc_trim(0) };
-            }
-        }
+        // The collection freed memory into the glibc heap: give its free pages back to the OS, once per idle period.
+        bare_os::pages::trim_heap();
         Ok(true)
     }
 

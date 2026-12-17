@@ -14,6 +14,22 @@ use std::ptr::NonNull;
 /// The alignment of every region, and the unit of its length.
 pub const GRANULE: usize = 64 * 1024;
 
+/// Give the free pages of the C library heap back to the OS. Only glibc on Linux does anything; `BARE_NO_TRIM=1` turns it off. With
+/// another allocator in front of `malloc` the call only trims what glibc still owns.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    {
+        static TRIM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_NO_TRIM").is_none_or(|v| v != "1"));
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        if *TRIM {
+            // SAFETY: glibc; it frees unused pages of the heap and touches no live block.
+            unsafe { malloc_trim(0) };
+        }
+    }
+}
+
 /// Map `len` bytes (a multiple of [`GRANULE`], not 0): zeroed, read-write, aligned to [`GRANULE`].
 pub fn map(len: usize) -> io::Result<NonNull<u8>> {
     if len == 0 || len % GRANULE != 0 {
