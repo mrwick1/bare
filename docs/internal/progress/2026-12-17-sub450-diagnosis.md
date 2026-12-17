@@ -25,7 +25,7 @@ Machine: archMachine. Binary: `--profile profiling` `bare-drive` with frame poin
 
 `p450-any` ran the idle collection at t8+32 s. One large heap spilled 1,934 blocks after a full 2.5 s window. 1,927 blocks (120 MiB) came back: 1,777 in the first 10 s, then fewer than 60 each 5 s, and none after t8+170 s.
 
-- Faulting code: `Vm::exec` (JS) 1,350, `Realm::hs_walk` (property reads through host objects) 148, `inspect_collection` (from `structuredClone`, `api_clone.rs`) 77, `Shapes::add_miss` and `dict_add` 109.
+- Faulting code: `Vm::exec` (JS) at least 1,214 (sum of its top sites), `Realm::hs_walk` (property reads through host objects) 148, `inspect_collection` (from `structuredClone`, `api_clone.rs`) 77, `Shapes::add_miss` and `dict_add` 109.
 - JS functions: one small arrow function (`span=605370-605400`) 317 times; `getNode`, `cancelNotifyTimeout` and others 40 to 80 each.
 - So the restores are one burst of JS work right after the collection, not a periodic timer. The 2.5 s window did not predict it. Hypothesis: the long pause of the collection looks like a time jump to Teams, and it runs a resync job.
 - Restore time in this run: 1,811 ms in total. The probe frame walk adds cost; the s5 runs gave about 30 us per restore.
