@@ -233,6 +233,8 @@ struct Memo {
     js: Option<(String, Instant, Fail)>,
     /// When the next `expect js` check may run, set when a try skipped it. An idle page does not fail the step before that time.
     js_next: Option<Instant>,
+    /// The step of now has `force`: an `aria-disabled` target is not refused.
+    force: bool,
 }
 
 const JS_CHECK_EVERY: Duration = Duration::from_millis(100);
@@ -968,6 +970,7 @@ impl Session {
             }
             a => {
                 let (a, mut m) = (a.clone(), std::mem::take(memo));
+                m.force = step.force;
                 let (out, ws) = (opt.out.clone(), red.clone());
                 match host.run(move |p| {
                     if capture_tabs { bare::agent::set_policy(false, None); }
@@ -1395,6 +1398,7 @@ fn refused(p: &mut Page, h: Handle, r: Refusal) -> Try {
     match r {
         Refusal::Detached => Try::Again(fail("detached", format!("{what} left the document"))),
         Refusal::Hidden(why) => Try::Again(fail("hidden", format!("{what} is hidden: {why}"))),
+        Refusal::Disabled if !p.disabled_control(h) => Try::Again(fail("disabled", format!("{what} is aria-disabled (force acts on it anyway)"))),
         Refusal::Disabled => Try::Again(fail("disabled", format!("{what} is disabled"))),
         Refusal::Covered { by, top, at } => {
             let note = top.map(|t| format!("; {}", p.cover_layout(h, t))).unwrap_or_default();
@@ -1593,6 +1597,7 @@ fn reach(p: &mut Page, m: &mut Memo, path: &[u32], a: &Action, pt: &mut (f64, f6
 }
 
 fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &Redactor) -> Try {
+    p.force_aria = m.force;
     if let Some((path, inner)) = frame_action(p, m, a) {
         // A user's pointer reaches the target through the parent: a cover in the parent, or a frame that is clipped, stops it. A `type`
         // that goes on with its keys has already clicked.
