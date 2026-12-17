@@ -368,9 +368,11 @@ impl<E: Eng> Dom<E> {
         }
         let found = {
             let doc = self.doc.borrow();
-            let mut up = node;
-            while let Some(p) = doc.parent(up) {
+            // Shadow-including: a node of a shadow tree is connected when its host is. A script of a shadow tree never runs; an iframe of one loads.
+            let (mut up, mut shadow) = (node, false);
+            while let Some(p) = doc.parent_or_host(up) {
                 it.charge_o(1)?;
+                shadow |= doc.parent(up).is_none();
                 up = p;
             }
             if up != doc.root() {
@@ -378,20 +380,21 @@ impl<E: Eng> Dom<E> {
             }
             let (script, template, iframe) = (doc.find_atom("script"), doc.find_atom("template"), doc.find_atom("iframe"));
             let mut found = Vec::new();
-            let mut stack = vec![node];
-            while let Some(n) = stack.pop() {
+            let mut stack = vec![(node, shadow)];
+            while let Some((n, shadow)) = stack.pop() {
                 it.charge_o(1)?;
                 if let NodeData::Element { name, .. } = *doc.data(n) {
-                    if (Some(name) == script || Some(name) == iframe) && !doc.is_foreign(n) {
+                    if (Some(name) == script && !shadow || Some(name) == iframe) && !doc.is_foreign(n) {
                         found.push(n);
                     }
                     if Some(name) == template && !doc.is_foreign(n) {
                         continue;
                     }
                 }
+                stack.extend(doc.shadow_root(n).map(|r| (r, true)));
                 let mut c = doc.last_child(n);
                 while let Some(k) = c {
-                    stack.push(k);
+                    stack.push((k, shadow));
                     c = doc.prev_sibling(k);
                 }
             }

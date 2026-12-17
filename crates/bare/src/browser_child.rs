@@ -294,9 +294,10 @@ fn worker_doc(url: &str, module: bool, from: &str) -> Result<(String, String, Op
     Ok((doc, format!("<!doctype html><html><head><script{kind} src=\"{esc}\"></script></head><body></body></html>"), None))
 }
 
+/// Shadow-including: an iframe of a shadow tree is connected when its host is.
 fn connected(doc: &Document, n: NodeId) -> bool {
     let mut up = n;
-    while let Some(p) = doc.parent(up) {
+    while let Some(p) = doc.parent_or_host(up) {
         up = p;
     }
     up == doc.root()

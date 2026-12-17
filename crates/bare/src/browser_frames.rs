@@ -555,7 +555,17 @@ pub(crate) fn content_window<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Lo
     if d.doc.borrow().element_name(n) != "iframe" {
         return Err(s.type_error("Illegal invocation"));
     }
-    if !old::<E, _>(s, |it| d.is_connected_node(it, n))? {
+    // Shadow-including: an iframe of a shadow tree has a window when its host is connected.
+    let connected = {
+        let doc = d.doc.borrow();
+        let mut cur = n;
+        while let Some(p) = doc.parent_or_host(cur) {
+            bare_js_api::Engine::charge(s.engine(), 1)?;
+            cur = p;
+        }
+        cur == doc.root()
+    };
+    if !connected {
         return Ok(s.null());
     }
     old_v::<E>(s, |it| context(d, it, n))
