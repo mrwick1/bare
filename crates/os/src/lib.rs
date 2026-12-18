@@ -36,11 +36,16 @@ pub fn cache_dir() -> Option<std::path::PathBuf> {
 }
 
 /// The root of the data that the browser keeps (the profiles). An empty BARE_DATA_DIR turns it off: no profile is saved.
+/// A debug build (the tests and the binaries that they start) with no BARE_DATA_DIR has no data directory, so that a test never
+/// opens the profiles of the machine, also when it runs outside cargo.
 pub fn data_dir() -> Option<std::path::PathBuf> {
     use std::{env, path::PathBuf};
 
     if let Some(dir) = env::var_os("BARE_DATA_DIR") {
         return (!dir.is_empty()).then(|| PathBuf::from(dir));
+    }
+    if cfg!(debug_assertions) {
+        return None;
     }
     let path = |name| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(target_os = "windows") {
