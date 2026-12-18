@@ -1343,7 +1343,9 @@ impl Builder<'_> {
             ellipsize(&mut self.list.text, at, (limit as f32 - f.rect.x, m.size, m.face));
         } else if let Some((node, limit)) = self.ellipsis
             && self.doc.parent(f.node) == Some(node)
-            && f.rect.x + f.rect.w > limit
+            // The text end and the limit are sums of the same widths in another order: allow the rounding error of f32
+            // (1/64 px, the layout unit of Chrome).
+            && f.rect.x + f.rect.w > limit + 1.0 / 64.0
         {
             ellipsize(&mut self.list.text, at, (limit - f.rect.x, m.size, m.face));
         }
