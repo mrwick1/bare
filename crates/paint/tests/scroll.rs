@@ -38,7 +38,7 @@ fn draw(p: &Page, scroll: &Scroll, bars: (bool, bool)) -> Canvas<'static> {
     let mut painter = Painter::new();
     painter.build(&p.doc, &p.styles, &p.layout, &p.areas, (W, H));
     let mut canvas = Canvas::new(W, H);
-    painter.draw_view(&mut canvas, Some(&View { scroll, areas: &p.areas, bars }));
+    painter.draw_view(&mut canvas, Some(&View { scroll, areas: &p.areas, bars, fields: None }));
     canvas
 }
 
