@@ -75,6 +75,8 @@ mod page_live_events_tests;
 #[cfg(test)]
 mod page_live_iframe_tests;
 #[cfg(test)]
+mod page_live_slow_script_tests;
+#[cfg(test)]
 mod shell_pages_tests;
 #[cfg(test)]
 mod shell_keys_tests;
