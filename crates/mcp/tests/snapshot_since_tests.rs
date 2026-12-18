@@ -366,3 +366,21 @@ fn open_with_a_snapshot_gives_a_card_unless_on_nav_is_outline() {
     let outline = s.tool("open", json!({"session": "u", "url": format!("{base}/"), "snapshot": true, "on_nav": "outline", "timeout_ms": 30000}));
     assert!(outline.contains("Story headline number 3") && !outline.contains("landmarks: "), "{outline}");
 }
+
+#[test]
+fn a_first_act_with_no_snapshot_returns_a_short_card() {
+    let base = news_site();
+    let mut s = Server::start();
+    s.tool("open", json!({"session": "t", "url": format!("{base}/"), "snapshot": false, "timeout_ms": 30000}));
+    let out = s.tool("act", json!({"session": "t", "op": "click", "loc": "role=button name=\"Reject\""}));
+    assert!(out.len() <= 900, "{} chars:\n{out}", out.len());
+    assert!(out.contains("snapshot for the full outline") && !out.contains("reset:") && !out.contains("Story headline number 3"), "{out}");
+    // The card is the baseline: the next act gives a diff, not the outline.
+    let next = s.tool("act", json!({"session": "t", "op": "click", "loc": "role=button name=\"Accept all\""}));
+    assert!(!next.contains("Story headline number 3") && !next.contains("landmarks:"), "{next}");
+    // on_nav: outline still asks for the outline.
+    let mut s = Server::start();
+    s.tool("open", json!({"session": "t", "url": format!("{base}/"), "snapshot": false, "timeout_ms": 30000}));
+    let full = s.tool("act", json!({"session": "t", "op": "click", "loc": "role=button name=\"Reject\"", "on_nav": "outline"}));
+    assert!(full.contains("reset: no earlier snapshot") && full.contains("Story headline number 3"), "{full}");
+}
