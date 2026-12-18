@@ -899,6 +899,8 @@ impl<E: Eng> Dom<E> {
                     let ty = if error { "messageerror" } else { "message" };
                     if self.st.borrow().listeners.get(&target).is_some_and(|v| v.iter().any(|l| &*l.ty == ty)) {
                         let ev = self.new_msg_event(it, ty, data, win, ports, from)?;
+                        // The user agent fires it: `isTrusted` is true, as in a browser.
+                        self.st.borrow_mut().events.get_mut(&ev).expect("just made").trusted = true;
                         self.dispatch(it, target, ev)?;
                     }
                     it.host_checkpoint().map(|_| ())
