@@ -827,7 +827,8 @@ impl Server {
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
         let bare = |u: &str| u.split('#').next().unwrap_or("").trim_end_matches('/').to_string();
-        if ok && bare(&end) != bare(url) {
+        // No address yet: the document is still on its way, and the `not ready` note says so.
+        if ok && !end.is_empty() && bare(&end) != bare(url) {
             let to = self.live_mut(args)?.red.clean(&bare_drive::run::safe_url(&end));
             if args.get("compact").and_then(Value::as_bool) == Some(true) {
                 rep.push_str(&format!("\nredirected: {to}"));
