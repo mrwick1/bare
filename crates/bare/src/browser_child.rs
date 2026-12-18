@@ -829,17 +829,20 @@ impl<E: Eng> Browser<E> {
     }
 
     /// The idle collections of the child pages in this thread (`Browser::idle_collect`). A fault stays for the next turn of the child.
-    pub(crate) fn kids_idle_collect(&mut self) {
+    /// Gives whether a child page re-compacted (`Browser::idle_step`): the caller trims.
+    pub(crate) fn kids_idle_collect(&mut self) -> bool {
         let n = self.dom.kids.kids.borrow().len();
+        let mut frag = false;
         for i in 0..n {
             let Some(mut ch) = self.dom.kids.kids.borrow_mut().get_mut(i).and_then(|k| k.take()) else { continue };
             if let State::Run(b) = &mut ch.state {
-                let _ = b.idle_collect();
+                frag |= b.idle_step().is_ok_and(|(_, f)| f);
             }
             if let Some(slot) = self.dom.kids.kids.borrow_mut().get_mut(i) {
                 *slot = Some(ch);
             }
         }
+        frag
     }
 
     pub(crate) fn kids_turn(&mut self, advance: bool, wait: bool) -> Turn {

@@ -456,6 +456,9 @@ impl Ops<New> for Realm {
     fn evac_window(&mut self) -> Option<std::time::Instant> {
         self.raw_evac_window()
     }
+    fn heap_frag(&self) -> Option<(usize, usize)> {
+        self.raw_heap_frag()
+    }
     fn set_ran(&mut self, ran: Option<std::time::Instant>) {
         self.raw_set_ran(ran)
     }

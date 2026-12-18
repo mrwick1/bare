@@ -173,6 +173,8 @@ mod page_idle_wake_tests;
 #[cfg(test)]
 mod page_idle_busy_tests;
 #[cfg(test)]
+mod browser_idle_frag_tests;
+#[cfg(test)]
 mod browser_any_quiet_tests;
 #[cfg(test)]
 mod browser_xhr_charset_tests;
@@ -395,6 +397,7 @@ pub mod browser_resize;
 mod browser_element;
 mod browser_frame;
 mod browser_idle;
+mod browser_idle_frag;
 mod browser_intersection;
 mod browser_walker;
 mod browser_range;
