@@ -1,4 +1,4 @@
-//! Tests of `browser_perf_observer`: `PerformanceObserver` with the `layout-shift` entries.
+//! Tests of `browser_perf_observer`: `PerformanceObserver` with the `layout-shift` and `largest-contentful-paint` entries.
 
 use crate::browser::*;
 use crate::eng_new::Peek;
@@ -31,8 +31,8 @@ const PUSH: &str = "var d = document.createElement('div'); d.style.height = '50p
 #[test]
 fn the_entry_types_are_listed() {
     let mut b = page("", false);
-    assert_eq!(js(&mut b, "PerformanceObserver.supportedEntryTypes.join()"), "layout-shift");
-    assert_eq!(js(&mut b, "typeof LayoutShift + typeof LayoutShiftAttribution + typeof PerformanceObserverEntryList"), "functionfunctionfunction");
+    assert_eq!(js(&mut b, "PerformanceObserver.supportedEntryTypes.join()"), "largest-contentful-paint,layout-shift");
+    assert_eq!(js(&mut b, "typeof LayoutShift + typeof LargestContentfulPaint + typeof PerformanceObserverEntryList"), "functionfunctionfunction");
 }
 
 #[test]
@@ -101,6 +101,21 @@ fn an_observer_survives_collection() {
     js(&mut b, PUSH);
     b.advance_time(100.0, 10_000).unwrap();
     assert_eq!(js(&mut b, "out.join()"), "1");
+}
+
+#[test]
+fn a_larger_text_block_is_a_new_contentful_paint() {
+    let mut b = page("<p id=s style='margin:0;font-size:10px'>hi</p>", true);
+    b.advance_time(100.0, 10_000).unwrap();
+    js(&mut b, "var h = document.createElement('h1'); h.id = 'h'; h.style.cssText = 'margin:0;font-size:40px'; h.textContent = 'A big heading'; document.body.appendChild(h)");
+    b.advance_time(100.0, 10_000).unwrap();
+    // After input, a larger block is not a candidate.
+    b.ui_pointer_button(None, Pointer::default(), 0, true, None).unwrap();
+    js(&mut b, "var g = document.createElement('div'); g.style.cssText = 'font-size:80px'; g.textContent = 'Even bigger text'; document.body.appendChild(g)");
+    b.advance_time(100.0, 10_000).unwrap();
+    js(&mut b, "var out = []; new PerformanceObserver(function (l) { l.getEntries().forEach(function (e) { out.push(e.entryType + ':' + e.id + ':' + (e.size > 0 && Number.isInteger(e.size)) + ':' + (e.element && e.element.id) + ':' + (e.startTime === e.renderTime)) }) }).observe({ type: 'largest-contentful-paint', buffered: true })");
+    b.advance_time(100.0, 10_000).unwrap();
+    assert_eq!(js(&mut b, "out.join()"), "largest-contentful-paint:s:true:s:true,largest-contentful-paint:h:true:h:true");
 }
 
 /// The layout shift of `body` after `PUSH`, as `value:source@x,y,w,h>y` (headless Chrome 155 gave the same values).

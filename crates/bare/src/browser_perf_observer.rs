@@ -1,11 +1,11 @@
-//! `PerformanceObserver` (Performance Timeline) with the `layout-shift` entries (Layout Instability).
+//! `PerformanceObserver` (Performance Timeline) with the `layout-shift` (Layout Instability) and `largest-contentful-paint` entries.
 //!
 //! Cause: an agent could not measure the layout shift of a page (a skeleton that its content pushes down): `supportedEntryTypes` was empty
 //! and an observer never got an entry.
 //!
 //! - The interfaces are JavaScript (`shims/perfobserver.js`): the observers, the entry lists, the entries, the buffers of `buffered: true`
 //!   and the delivery in a later task. The globals are lazy (`browser_lazy.rs`): the first read runs the source. This file tracks the page.
-//! - Cost: nothing for a page that does not observe. Tracking starts at the first `observe` of `layout-shift`, or when the document
+//! - Cost: nothing for a page that does not observe. Tracking starts at the first `observe` of one of the two types, or when the document
 //!   starts with the session option `vitals` (`Emulation::vitals`), so that `buffered: true` gives the shifts of the load. Then a rendering
 //!   step (`browser_frame.rs`) is queued when the tree, its text, the viewport, a sheet or a scroll offset changed, and it runs one cascade
 //!   and one layout (`Dom::with_geo`).
@@ -17,8 +17,12 @@
 //!   score above 0 gives one entry. `sources`: the 5 nodes with the largest rectangles; a node whose rectangles are inside those of a
 //!   larger one is left out (Chrome gives the wrapper, not the box in it). `hadRecentInput`: a press or a key less than 500 ms
 //!   before (`Dom::vitals_input`).
-//! - Deviations: clips of `overflow` boxes are not applied, and a rectangle is the border box, not the visual overflow. Checked against
-//!   headless Chrome for the cases of `browser_vitals_tests.rs`, not for every case.
+//! - `largest-contentful-paint`: in each step until the first press or key, an `img` with a picture (its part in the window, scaled down when
+//!   the picture is shown larger than its size) or a block with text (the box of its text runs in the window; inline elements count with
+//!   their block) that shows for the first time is a candidate. A candidate larger than the last entry gives an entry. `renderTime` is the
+//!   time of the step; for an image `loadTime` is the same. `size` is in whole pixels, as in Chrome.
+//! - Deviations: clips of `overflow` boxes are not applied, background images and videos are not candidates, and an element counts with
+//!   the size of the first step where it shows. Not compared with Chrome for every case.
 //! - Bound: the region of one step charges steps for the work (`union_area` is quadratic in the unstable rectangles).
 
 use crate::browser::*;
@@ -32,7 +36,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 /// The globals that the source defines, in this order.
-const NAMES: [&str; 4] = ["PerformanceObserver", "PerformanceObserverEntryList", "LayoutShift", "LayoutShiftAttribution"];
+const NAMES: [&str; 5] = ["PerformanceObserver", "PerformanceObserverEntryList", "LayoutShift", "LayoutShiftAttribution", "LargestContentfulPaint"];
 /// Chrome ignores a move under 3px on both axes.
 const MOVE: f32 = 3.0;
 const SOURCES: usize = 5;
@@ -53,12 +57,15 @@ struct State {
     /// The page rectangles of the last step.
     prev: HashMap<NodeId, Rect>,
     last_input: Option<f64>,
+    lcp_done: bool,
+    lcp_size: f32,
+    lcp_seen: HashSet<NodeId>,
 }
 
 pub(crate) struct Vitals<E: Eng> {
     st: OnceCell<RefCell<State>>,
     /// The constructors (`NAMES`) and `push` of the source, once it ran. The constructors are also in `fixed`.
-    made: RefCell<Option<([E::Obj; 4], Persistent)>>,
+    made: RefCell<Option<([E::Obj; 5], Persistent)>>,
 }
 
 impl<E: Eng> Default for Vitals<E> {
@@ -101,7 +108,7 @@ fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
             _ => unreachable!("the source defines {name}"),
         }
     }
-    let ctors: [E::Obj; 4] = ctors.try_into().ok().expect("four");
+    let ctors: [E::Obj; 5] = ctors.try_into().ok().expect("five");
     d.fixed.borrow_mut().extend(ctors);
     let push = it.persist_value(push);
     *d.vitals.made.borrow_mut() = Some((ctors, push));
@@ -116,6 +123,7 @@ crate::browser_lazy::lazy_global!(lazy_observer, "PerformanceObserver", ensure, 
 crate::browser_lazy::lazy_global!(lazy_list, "PerformanceObserverEntryList", ensure, |d| pick(d, 1));
 crate::browser_lazy::lazy_global!(lazy_shift, "LayoutShift", ensure, |d| pick(d, 2));
 crate::browser_lazy::lazy_global!(lazy_attribution, "LayoutShiftAttribution", ensure, |d| pick(d, 3));
+crate::browser_lazy::lazy_global!(lazy_lcp, "LargestContentfulPaint", ensure, |d| pick(d, 4));
 
 pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
     table!(lazy = [
@@ -123,12 +131,17 @@ pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> 
         Row::both(1, "PerformanceObserverEntryList", lazy_list),
         Row::both(1, "LayoutShift", lazy_shift),
         Row::both(1, "LayoutShiftAttribution", lazy_attribution),
+        Row::both(1, "LargestContentfulPaint", lazy_lcp),
     ]);
     let g = s.global();
     d.install_rows(s, &[g], &lazy::T::<E>::V)
 }
 
 // ---------------------------------------------------------------------------------------------- geometry
+
+fn of_rect(r: Rect) -> Box4 {
+    (r.x, r.y, r.x + r.w, r.y + r.h)
+}
 
 /// The overlap of two rectangles, `None` when it has no area.
 fn meet(a: Box4, b: Box4) -> Option<Box4> {
@@ -138,6 +151,11 @@ fn meet(a: Box4, b: Box4) -> Option<Box4> {
 
 fn area(b: Box4) -> f32 {
     (b.2 - b.0) * (b.3 - b.1)
+}
+
+/// The area of `b` snapped to whole pixels, as Chrome gives the size of a contentful paint.
+fn snapped(b: Box4) -> f32 {
+    (b.2.round() - b.0.round()) * (b.3.round() - b.1.round())
 }
 
 /// The area of the union of `rects`: a sweep over the x edges, and the merged y spans of each strip.
@@ -189,8 +207,14 @@ fn paints(g: &crate::browser_scroll::Geo, n: NodeId) -> bool {
         || SIDES.iter().any(|&(w, st)| s.px(w) > 0.0 && !matches!(s.get(st), Cv::Keyword(Keyword::None | Keyword::Hidden)))
 }
 
-/// Score, then (node, old, new) of the sources.
-type Shift = (f64, Vec<(NodeId, Box4, Box4)>);
+/// What one step found.
+#[derive(Default)]
+struct Found {
+    /// Score, then (node, old, new) of the sources.
+    shift: Option<(f64, Vec<(NodeId, Box4, Box4)>)>,
+    /// (size, element) of the new candidates, in tree order.
+    lcp: Vec<(f32, NodeId)>,
+}
 
 fn add(map: &mut HashMap<NodeId, Rect>, order: &mut Vec<NodeId>, n: NodeId, r: Rect) {
     match map.get_mut(&n) {
@@ -234,29 +258,31 @@ impl<E: Eng> Dom<E> {
         true
     }
 
-    /// A press or a key of the user: later shifts have recent input for 500 ms.
+    /// A press or a key of the user: later shifts have recent input for 500 ms, and no new contentful paint is reported.
     pub(crate) fn vitals_input(&self) {
         if let Some(st) = self.vitals.st.get() {
-            st.borrow_mut().last_input = Some(self.now_ms());
+            let mut s = st.borrow_mut();
+            s.last_input = Some(self.now_ms());
+            s.lcp_done = true;
         }
     }
 
-    /// One step: compare every box with the last step, and give the entry to the source.
+    /// One step: compare every box with the last step, find the new candidates, and give the entries to the source.
     pub(crate) fn vitals_frame(&self, it: &mut E::Vm) -> R<E, ()> {
         if !self.vitals_on() {
             return Ok(());
         }
         let _caller = crate::force::tag("PerformanceObserver");
         let st = state(self);
-        let prev = {
+        let (prev, lcp_done) = {
             let mut s = st.borrow_mut();
             s.pending = false;
-            std::mem::take(&mut s.prev)
+            (std::mem::take(&mut s.prev), s.lcp_done)
         };
-        let (shift, now_rects, work) = self.with_geo(it, |g, sc| -> R<E, (Option<Shift>, HashMap<NodeId, Rect>, u64)> {
+        let (found, now_rects, work) = self.with_geo(it, |g, sc| -> R<E, (Found, HashMap<NodeId, Rect>, u64)> {
             let v = g.view();
             let win = (0.0, 0.0, v.0, v.1);
-            // Every box, then the nodes that paint: a box with a background, a border or a picture, a replaced element,
+            // Every box and text node, then the nodes that paint: a box with a background, a border or a picture, a replaced element,
             // and the block of a text run (Chrome gives the shift of text to the box of its block).
             let mut rects = HashMap::with_capacity(prev.len());
             let mut order = Vec::new();
@@ -270,6 +296,7 @@ impl<E: Eng> Dom<E> {
                         }
                     }
                     Kind::Text { .. } => {
+                        add(&mut rects, &mut order, f.node, f.rect);
                         if let Some(b) = block_of(g, f.node) {
                             painting.insert(b);
                         }
@@ -291,6 +318,8 @@ impl<E: Eng> Dom<E> {
                 let (dx, dy) = g.shift(sc, n);
                 (r.x + dx, r.y + dy, r.x + r.w + dx, r.y + r.h + dy)
             };
+            let mut found = Found::default();
+            // Layout shift.
             let (mut region, mut moved, mut far) = (Vec::new(), Vec::new(), 0.0f32);
             for &n in order.iter().filter(|n| painting.contains(n)) {
                 let (Some(old), new) = (prev.get(&n), rects[&n]) else { continue };
@@ -322,32 +351,84 @@ impl<E: Eng> Dom<E> {
                             kept.push(m);
                         }
                     }
-                    return Ok((Some((score, kept)), rects, work));
+                    let moved = kept;
+                    found.shift = Some((score, moved));
                 }
             }
-            Ok((None, rects, work))
+            // Largest contentful paint.
+            if !lcp_done {
+                let mut text: HashMap<NodeId, Rect> = HashMap::new();
+                let mut torder = Vec::new();
+                for &n in &order {
+                    let r = rects[&n];
+                    match g.doc.data(n) {
+                        NodeData::Text(_) => {
+                            if let Some(b) = block_of(g, n) {
+                                let c = client(n, r);
+                                add(&mut text, &mut torder, b, Rect { x: c.0, y: c.1, w: c.2 - c.0, h: c.3 - c.1 });
+                            }
+                        }
+                        NodeData::Element { .. } if g.doc.element_name(n) == "img" => {
+                            if let Some(i) = g.doc.image(n)
+                                && let Some(m) = meet(client(n, r), win)
+                            {
+                                let shown = r.w * r.h;
+                                let natural = (i.0 as f32) * (i.1 as f32);
+                                let scale = if shown > natural && shown > 0.0 { natural / shown } else { 1.0 };
+                                found.lcp.push(((snapped(m) * scale).round(), n));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for b in torder {
+                    if let Some(m) = meet(of_rect(text[&b]), win) {
+                        found.lcp.push((snapped(m), b));
+                    }
+                }
+            }
+            Ok((found, rects, work))
         })??;
         it.charge_o(now_rects.len() as u64 / 16 + work)?;
         let now = self.now_ms();
-        let recent = {
+        let mut push = Vec::new();
+        {
             let mut s = st.borrow_mut();
             s.prev = now_rects;
             s.last_key = Some(self.vitals_key());
-            s.last_input.map(|t| (now - t < RECENT_MS, t))
-        };
-        let Some((score, sources)) = shift else { return Ok(()) };
-        ensure(self, it)?;
-        let f = it.persistent_value(&self.vitals.made.borrow().as_ref().expect("made").1);
-        let mut flat = Vec::with_capacity(sources.len() * 9);
-        for (n, a, b) in sources {
-            flat.push(self.wrap(it, n)?);
-            for x in [a.0, a.1, a.2 - a.0, a.3 - a.1, b.0, b.1, b.2 - b.0, b.3 - b.1] {
-                flat.push(E::num(x as f64));
+            if let Some((score, sources)) = found.shift {
+                let recent = s.last_input.is_some_and(|t| now - t < RECENT_MS);
+                push.push((0u8, score, recent, s.last_input.unwrap_or(0.0), sources));
+            }
+            for (size, n) in found.lcp {
+                if size > 0.0 && s.lcp_seen.insert(n) && size > s.lcp_size {
+                    s.lcp_size = size;
+                    push.push((1, size as f64, false, 0.0, vec![(n, Default::default(), Default::default())]));
+                }
             }
         }
-        let list = it.array_from(&flat)?;
-        let (recent, input) = recent.unwrap_or((false, 0.0));
-        it.call_o(f, E::undef(), &[E::num(now), E::num(score), E::bool_raw(recent), E::num(input), list])?;
+        if push.is_empty() {
+            return Ok(());
+        }
+        ensure(self, it)?;
+        let f = it.persistent_value(&self.vitals.made.borrow().as_ref().expect("made").1);
+        for (kind, value, recent, input, nodes) in push {
+            it.charge_o(1)?;
+            let args = if kind == 0 {
+                let mut flat = Vec::with_capacity(nodes.len() * 9);
+                for (n, a, b) in nodes {
+                    flat.push(self.wrap(it, n)?);
+                    for x in [a.0, a.1, a.2 - a.0, a.3 - a.1, b.0, b.1, b.2 - b.0, b.3 - b.1] {
+                        flat.push(E::num(x as f64));
+                    }
+                }
+                let list = it.array_from(&flat)?;
+                vec![E::num(0.0), E::num(now), E::num(value), E::bool_raw(recent), E::num(input), list]
+            } else {
+                vec![E::num(1.0), E::num(now), E::num(value), self.wrap(it, nodes[0].0)?]
+            };
+            it.call_o(f, E::undef(), &args)?;
+        }
         Ok(())
     }
 }
