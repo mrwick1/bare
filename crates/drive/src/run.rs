@@ -399,6 +399,9 @@ pub struct Session {
     wake: Option<Wake>,
     /// An `open`, `goto` or `reload` ends when the page is ready (or at the time limit), not at once. Off for a step file: its next step waits.
     pub ready_wait: bool,
+    /// A failed step saves a picture of the page in `Options::out` (`Report::failure`). Off for a caller that never shows it: the paint
+    /// and the PNG take seconds on a busy machine.
+    pub fail_shot: bool,
     pub rep: Report,
 }
 
@@ -416,7 +419,7 @@ impl Session {
         bare_net::trace::enable();
         let _ = bare_net::trace::take();
         let rep = Report { ok: true, steps: Vec::new(), failure: None, logs: Vec::new(), net: Vec::new(), ms: 0.0, window: opt.window, ticks: Ticks::default(), cookies: Vec::new() };
-        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, emulation: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
+        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, emulation: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, fail_shot: true, rep }
     }
 
     /// The rules that mock requests of this session (`route`).
@@ -815,7 +818,7 @@ impl Session {
         let _context = bare_observe::process::enter(bare_observe::Ids { session: self.observe_id, step: Some(self.observe_step), ..Default::default() });
         let _observe = bare_observe::process::span("driver", "step");
         self.settle_pictures();
-        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, popup_opener, emulation, profile, hist, downloads, wake, ready_wait, events, bundle, .. } = self;
+        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, popup_opener, emulation, profile, hist, downloads, wake, ready_wait, events, bundle, fail_shot, .. } = self;
     let t0 = Instant::now();
     if let Some(events) = events
         && !matches!(step.action, Action::Expect(_) | Action::ExpectEvent { .. } | Action::Shot(_) | Action::Timeout(_) | Action::SaveState(_) | Action::Route(_) | Action::Unroute(_))
@@ -1103,7 +1106,7 @@ impl Session {
     }
     if let Err(f) = result {
         rep.ok = false;
-        let shot = opt.out.as_ref().filter(|_| f.kind != "cancelled").and_then(|dir| {
+        let shot = opt.out.as_ref().filter(|_| f.kind != "cancelled" && *fail_shot).and_then(|dir| {
             let ws = red.clone();
             let canvas = host.run(move |p| shown(p, &ws).then(|| p.capture())).ok()?;
             Some(match canvas {

@@ -969,6 +969,9 @@ impl Server {
         // A `timeout` line lasts only for this call: the next call starts from the default of the session, or from `timeout_ms`.
         let limit = args.get("timeout_ms").and_then(Value::as_u64).map_or(live.opt.timeout, Duration::from_millis);
         live.session.set_timeout(limit);
+        // The compact reply has no failure picture.
+        let short = args.get("compact").and_then(Value::as_bool) == Some(true);
+        live.session.fail_shot = !short;
         for s in &mut list {
             s.line += live.lines;
         }
@@ -984,7 +987,7 @@ impl Server {
         }
         let failure = live.session.rep.failure.as_ref().map(|(_, f, _)| (f.kind, f.message.clone()));
         let ok = failure.is_none();
-        let text = if args.get("compact").and_then(Value::as_bool) == Some(true) {
+        let text = if short {
             compact(&live.session.drain(), &live.red)
         } else {
             with_out(live.session.drain().json(&live.red), &live.opt, false)
