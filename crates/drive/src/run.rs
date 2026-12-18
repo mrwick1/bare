@@ -660,7 +660,10 @@ impl Session {
                     p.nap(next, Duration::from_millis(5), Duration::from_millis(20));
                 }
             }
-            let _ = p.wait_load(end.saturating_duration_since(bare_net::vclock::instant()));
+            // Only a new document is waited for: a page that has not loaded (a parsed script on its way) does not hold each eval.
+            if p.generation() != doc {
+                let _ = p.wait_load(end.saturating_duration_since(bare_net::vclock::instant()));
+            }
             // The line names the URL without its fragment (`safe_url`), so a `#hash` change gives no line.
             let (before, after) = (safe_url(&before.unwrap_or_default()), safe_url(&p.url().unwrap_or_default()));
             Ok(if after != before { format!("{out}\nnavigated: {after}") } else { out })
