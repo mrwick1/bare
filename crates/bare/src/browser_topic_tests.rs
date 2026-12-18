@@ -110,3 +110,10 @@ macro_rules! topic_test {
 }
 
 pub(crate) use topic_test;
+
+#[test]
+fn the_reader_lives_through_a_collection_in_a_task() {
+    // The timer task allocates enough to collect, then reuses the freed cells: a reader that is not a root dies.
+    let k = &parse("=== c\nsetTimeout(function () { for (var i = 0, a = []; i < 300000; i++) a.push({ i: i }) }, 10); (function () { return 'kept' })\n")[0];
+    assert_eq!(run(k), "kept");
+}
