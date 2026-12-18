@@ -35,6 +35,7 @@ use bare_html::dom::{Document, NodeId};
 use bare_layout::font::{self, Metrics};
 use bare_layout::fragment::{Fragment, Kind};
 use bare_paint::canvas::{Canvas, IRect};
+use bare_paint::glyphs::Glyphs;
 use bare_paint::display::argb;
 use bare_paint::display::{each_in_band, extents, ALL};
 use bare_paint::{Painter, Scroll, View};
@@ -200,6 +201,7 @@ fn offset_at(text: &str, x: f32, m: &Metrics) -> u32 {
 }
 
 /// The geometry of the text of one field.
+#[derive(Clone)]
 struct Field {
     /// The left of the content box.
     x: f32,
@@ -1469,7 +1471,9 @@ impl Page {
                 }
                 *built = true;
             }
-            painter.draw_view(canvas, Some(&View { scroll: &scroll, areas: &f.areas, bars: f.bars }));
+            // The text, the selection and the caret of each field, in page pixels. Paint draws them at the place of the field in
+            // the order of painting (`Item::Field`), so a box that paints over the field covers them.
+            let mut drawn = Vec::with_capacity(inputs.len());
             for &(n, j) in inputs.iter() {
                 let value = b.input_value(n).unwrap_or_default();
                 let sel = b.input_selection(n);
@@ -1486,9 +1490,18 @@ impl Page {
                         fld = field(f, &doc, n, frag, &value, end, now.0).expect("made above");
                     }
                 }
-                place(f, &doc, &scroll, n, &mut fld);
-                Page::draw_field(painter, canvas, &fld, sel.filter(|_| focused));
+                drawn.push((n, fld, sel.filter(|_| focused)));
             }
+            let fields = |n: NodeId, canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, off: (i32, i32)| {
+                for (_, fld, sel) in drawn.iter().filter(|d| d.0 == n) {
+                    let mut fld = fld.clone();
+                    fld.x += off.0 as f32;
+                    fld.baseline += off.1;
+                    fld.clip = IRect { x0: fld.clip.x0 + off.0, y0: fld.clip.y0 + off.1, x1: fld.clip.x1 + off.0, y1: fld.clip.y1 + off.1 }.intersect(clip);
+                    Page::draw_field(glyphs, canvas, &fld, *sel);
+                }
+            };
+            painter.draw_view(canvas, Some(&View { scroll: &scroll, areas: &f.areas, bars: f.bars, fields: Some(&fields) }));
         } else if !matches!(source, Source::Session(s) if s.loading().is_some()) {
             canvas.pixels.fill(0xFFFF_FFFF);
         } else {
@@ -1549,7 +1562,7 @@ impl Page {
     }
 
     /// The visual lines of a textarea, with the selection and the caret on the lines they fall on.
-    fn draw_area(painter: &mut Painter, canvas: &mut Canvas, f: &Field, sel: Option<(u32, u32, &str)>) {
+    fn draw_area(glyphs: &mut Glyphs, canvas: &mut Canvas, f: &Field, sel: Option<(u32, u32, &str)>) {
         let line = f.m.normal_line_height();
         let lines = wrap(&f.text, f.w, &f.m);
         let caret = sel.filter(|s| s.0 == s.1).map(|s| line_of(&lines, s.0));
@@ -1570,13 +1583,13 @@ impl Page {
                     canvas.fill(IRect { x0: at(s), y0: top, x1: at(s) + 1, y1: top + line as i32 }.intersect(f.clip), f.color);
                 }
             }
-            bare_paint::text(canvas, &mut painter.glyphs, f.clip, f.x, baseline, f.m.size, f.color, f.m.face, (0.0, 0.0), text);
+            bare_paint::text(canvas, glyphs, f.clip, f.x, baseline, f.m.size, f.color, f.m.face, (0.0, 0.0), text);
         }
     }
 
-    fn draw_field(painter: &mut Painter, canvas: &mut Canvas, f: &Field, sel: Option<(u32, u32, &str)>) {
+    fn draw_field(glyphs: &mut Glyphs, canvas: &mut Canvas, f: &Field, sel: Option<(u32, u32, &str)>) {
         if f.area {
-            return Page::draw_area(painter, canvas, f, sel);
+            return Page::draw_area(glyphs, canvas, f, sel);
         }
         let x0 = f.x - f.scroll;
         let line = f.m.normal_line_height();
@@ -1585,7 +1598,7 @@ impl Page {
             let (a, b) = (x_of(&f.text, s, &f.m), x_of(&f.text, e, &f.m));
             canvas.fill(IRect { x0: (x0 + a).round() as i32, y0: top, x1: (x0 + b).round() as i32, y1: top + line as i32 }.intersect(f.clip), 0xFFB3_D7FF);
         }
-        bare_paint::text(canvas, &mut painter.glyphs, f.clip, x0, f.baseline, f.m.size, f.color, f.m.face, (0.0, 0.0), &f.text);
+        bare_paint::text(canvas, glyphs, f.clip, x0, f.baseline, f.m.size, f.color, f.m.face, (0.0, 0.0), &f.text);
         if let Some((s, _, _)) = sel.filter(|s| s.0 == s.1) {
             let cx = (x0 + x_of(&f.text, s, &f.m)).round() as i32;
             canvas.fill(IRect { x0: cx, y0: top, x1: cx + 1, y1: top + line as i32 }.intersect(f.clip), f.color);

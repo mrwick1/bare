@@ -67,6 +67,8 @@ mod page_textarea_scroll_tests;
 #[cfg(test)]
 mod page_pseudo_style_tests;
 #[cfg(test)]
+mod page_field_order_tests;
+#[cfg(test)]
 mod browser_rects_pseudo_tests;
 #[cfg(test)]
 mod browser_rects_fixed_tests;
