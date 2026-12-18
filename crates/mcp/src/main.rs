@@ -1717,10 +1717,12 @@ impl Server {
         } else {
             // No snapshot waits for the page, so let a started navigation finish before the URL check (#382). One tick starts a
             // navigation that the action queued (a link), or a request (a form that a script sends). Without either, a busy page (a
-            // timer that always runs) would hold each action up to the 300 ms bound of `settle`.
-            self.live_mut(args)?.session.with_refs(|p, _| {
+            // timer that always runs) would hold each action up to the 300 ms bound of `settle`. An action that already landed on a new
+            // address waited for its `load` in the step: requests that the new page sent after it do not hold the action (OFS-18).
+            let from = before.clone();
+            self.live_mut(args)?.session.with_refs(move |p, _| {
                 p.tick();
-                if p.loading() || p.browser().is_some_and(|b| b.pending_fetches() > 0) {
+                if p.loading() || (p.url() == from && p.browser().is_some_and(|b| b.pending_fetches() > 0)) {
                     snap::settle(p);
                 }
             })?;

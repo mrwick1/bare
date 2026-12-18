@@ -901,7 +901,7 @@ impl Session {
                         let pending = |n: usize| format!("{n} request{} pending", if n == 1 { "" } else { "s" });
                         let state = match (r.fail, r.idle) {
                             (Some(f), _) => Err(f),
-                            (None, Ok(())) if r.status >= 400 && doc0 != Some(r.doc) => Err(fail("page", format!("status {}: {} (title {:?}): {}", r.status, r.url, r.title, r.text))),
+                            (None, idle) if (idle.is_ok() || r.loaded) && r.status >= 400 && doc0 != Some(r.doc) => Err(fail("page", format!("status {}: {} (title {:?}): {}", r.status, r.url, r.title, r.text))),
                             (None, idle) => Ok(idle),
                         };
                         let done = match state {
@@ -911,6 +911,14 @@ impl Session {
                                 calm = if r.ran { 0 } else { calm + 1 };
                                 let since = *idle_since.get_or_insert(now);
                                 (calm >= 2 || now >= since + IDLE_GRACE).then_some(Ok(None))
+                            }
+                            // `load` ran in a new document, but requests that the page started after it still wait (a beacon, a module).
+                            // The step ends after `LOAD_GRACE` and one look with no task, as a browser driver ends at `load`: a reply that
+                            // comes at once still renders, and a later step waits for its own target.
+                            Ok(Err(_)) if r.loaded && !r.text.is_empty() && doc0 != Some(r.doc) => {
+                                calm = if r.ran { 0 } else { calm + 1 };
+                                let since = *idle_since.get_or_insert(now);
+                                (now >= since + LOAD_GRACE && (calm >= 1 || now >= since + LOAD_GRACE + IDLE_GRACE)).then_some(Ok(None))
                             }
                             // Empty and nothing can change it: no task, no request, no timer.
                             Ok(Ok(())) if !r.ran && r.next.is_none() => Some(Ok(Some(format!("not ready: body empty after {ms} ms, {}", pending(0))))),
@@ -1241,6 +1249,9 @@ const COVER_WAIT: Duration = Duration::from_secs(1);
 /// timer that always runs never gives two such looks; it was held to the time limit of the step.
 const IDLE_GRACE: Duration = Duration::from_millis(150);
 
+/// How long a navigation waits after `load` for the requests that the page started after it. A page that is idle sooner ends sooner.
+const LOAD_GRACE: Duration = Duration::from_millis(50);
+
 /// How long the end of a journey waits for the last document to reach `load` (`Session::finish`). Page time: on the benchmark clock it is virtual.
 const END_LOAD_WAIT: Duration = Duration::from_secs(5);
 
@@ -1419,6 +1430,8 @@ struct Look {
     next: Option<Instant>,
     /// `Ok`: loaded, and nothing waits. `Err`: the requests that wait.
     idle: Result<(), usize>,
+    /// The document is in and `load` ran. Requests that started after `load` can still wait.
+    loaded: bool,
     /// The document did not load, or the page stopped.
     fail: Option<Fail>,
     /// Why the page stopped for good (a script made a fatal error), if it did: it cannot get ready any more.
@@ -1442,6 +1455,7 @@ const BODY_TEXT: &str = "(function(){var o=[],n=0;(function f(e){for(var c=e.fir
 fn ready(p: &mut Page, at_end: bool) -> Look {
     let (ran, next) = p.tick();
     let idle = p.idle();
+    let loaded = !p.loading() && p.browser().is_some_and(|b| b.loaded());
     let fail = p.load_error().map(|why| fail("page", format!("the document did not load: {why}")));
     let stopped = p.stopped();
     bare_observe::process::emit("driver", "readiness", || {
@@ -1450,7 +1464,7 @@ fn ready(p: &mut Page, at_end: bool) -> Look {
     });
     let (status, url) = (p.http_status(), p.url().unwrap_or_default());
     let (mut title, mut text) = (String::new(), String::new());
-    if idle.is_ok() || at_end || stopped.is_some() {
+    if idle.is_ok() || loaded || at_end || stopped.is_some() {
         title = locate::title(p).unwrap_or_default();
         text = match p.browser().map(|b| b.script_text(BODY_TEXT).map(|(_, t)| t)) {
             Some(Ok(t)) => locate::norm(&t),
@@ -1459,7 +1473,7 @@ fn ready(p: &mut Page, at_end: bool) -> Look {
         p.touched();
     }
     let waits = if at_end && idle.is_err() { waits(&p.pending()) } else { String::new() };
-    Look { ran, next, idle, fail, stopped, doc: p.generation(), status, url: safe_url(&url), title: locate::norm(&title), text, waits, logs: p.take_logs() }
+    Look { ran, next, idle, loaded, fail, stopped, doc: p.generation(), status, url: safe_url(&url), title: locate::norm(&title), text, waits, logs: p.take_logs() }
 }
 
 /// Wait until the page is ready, by the rule of `ready`: the document is in, `load` ran, nothing waits and no picture loads, on two looks
