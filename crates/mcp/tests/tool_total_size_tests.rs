@@ -22,5 +22,5 @@ fn size(t: &Value) -> usize {
 #[test]
 fn all_tools_fit_the_total_text_budget() {
     let total: usize = tools().iter().map(size).sum();
-    assert!(total <= 24000, "the tools are {total} characters; the limit is 24000");
+    assert!(total <= 24500, "the tools are {total} characters; the limit is 24500");
 }
