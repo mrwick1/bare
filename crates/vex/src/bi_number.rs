@@ -1,6 +1,6 @@
 //! `Number`, `Boolean`, `Math` and the global number functions (plan step S2.7). `new Number(1)` and `new Boolean(true)` make a wrapper
 //! object (`bi_wrap.rs`); a method of a primitive runs with the primitive as `this`, and the methods also accept a wrapper.
-//! Known gaps: `toFixed` rounds the exact binary value half to even where the language rounds half up; `toString(radix)` of a fraction
+//! Known gaps: `toString(radix)` of a fraction
 //! gives at most 52 digits; `toPrecision`, `toExponential` and `Intl` are missing; a number prints with Rust's rules (`Realm::num_to_string`).
 use crate::builtins::arg;
 use crate::lazy::{Ent, alias, m, num};
@@ -260,10 +260,29 @@ fn to_fixed(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     if !(0.0..=100.0).contains(&d) {
         return Err(rt.error(ErrKind::Range, "toFixed() digits argument must be between 0 and 100"));
     }
-    let t = if x.is_finite() && x.abs() < 1e21 { format!("{:.*}", d as usize, x) } else { Realm::num_to_string(x) };
-    // `-0.00` is `0.00` for the language.
-    let t = if t.starts_with('-') && t[1..].bytes().all(|b| b == b'0' || b == b'.') { t[1..].to_string() } else { t };
-    Ok(rt.string(&t))
+    if !x.is_finite() || x.abs() >= 1e21 {
+        return Ok(rt.string(&Realm::num_to_string(x)));
+    }
+    // Rust's `{:.N}` rounds an exact tie to even where the language rounds half up (`(0.03125).toFixed(4)` is `0.0313`), so the
+    // exact expansion (at most 1074 fraction digits) is cut here. A negative `x` keeps its sign (`-0.00`); `-0` does not.
+    let d = d as usize;
+    let e = format!("{:.1100}", x.abs());
+    let (int, frac) = e.split_once('.').expect("a point");
+    let mut b = format!("{int}{}", &frac[..d]).into_bytes();
+    if frac.as_bytes()[d] >= b'5' {
+        let mut i = b.len();
+        while i > 0 && b[i - 1] == b'9' {
+            b[i - 1] = b'0';
+            i -= 1;
+        }
+        if i > 0 { b[i - 1] += 1 } else { b.insert(0, b'1') }
+    }
+    let p = b.len() - d;
+    let mut t = String::from_utf8(b).expect("ascii");
+    if d > 0 {
+        t.insert(p, '.');
+    }
+    Ok(rt.string(&if x < 0.0 { format!("-{t}") } else { t }))
 }
 
 /// `ToIntegerOrInfinity` of the digits argument of `toFixed`, `toExponential` and `toPrecision`.
@@ -625,3 +644,7 @@ fn random(rt: &mut Realm, _this: Value, _args: &[Value]) -> R<Value> {
     let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
     Ok(Value::number(r as f64 / (1u64 << 53) as f64))
 }
+
+#[cfg(test)]
+#[path = "bi_number_tofixed_tests.rs"]
+mod tofixed_tests;
