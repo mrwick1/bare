@@ -62,8 +62,11 @@ pub(crate) fn run(k: &Case) -> String {
     }
     b.set_viewport(400.0, 300.0).unwrap();
     let out = (|| -> Result<String, Error> {
+        // The reader is held by a persistent handle: a task of `advance_time` may collect, and a raw value is not a root.
         let reader = b.run_script(&k.script)?;
+        let reader = b.it.persist_value(reader);
         b.advance_time(400.0, 10_000)?;
+        let reader = b.it.persistent_value(&reader);
         let v = b.it.call_o(reader, <crate::eng_new::New as crate::eng::Eng>::undef(), &[])?;
         Ok(b.it.display(v))
     })();
