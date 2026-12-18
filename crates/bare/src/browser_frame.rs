@@ -16,7 +16,7 @@
 //!    frame runs waits for the next frame. A callback that is cancelled while the frame runs does not run, also if it was queued before.
 //!    Each callback runs in its own task-like step: a throw is reported (`Browser::take_reports`, type `animationframe`) and the frame goes on,
 //!    and a microtask checkpoint follows each callback.
-//! 2. `ResizeObserver` (`browser_resize.rs`). 3. `IntersectionObserver` (`browser_intersection.rs`). 4. Layout shifts
+//! 2. `ResizeObserver` (`browser_resize.rs`). 3. `IntersectionObserver` (`browser_intersection.rs`). 4. Layout shifts and contentful paints
 //!    (`browser_perf_observer.rs`).
 //!
 //! The settle rule treats a rendering step as quiet when its callbacks and observers changed the DOM at most 8 times and queued nothing

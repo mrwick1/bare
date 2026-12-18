@@ -1,13 +1,14 @@
-// `PerformanceObserver`, `PerformanceObserverEntryList`, `LayoutShift` and `LayoutShiftAttribution` (Performance Timeline, Layout
-// Instability). `browser_perf_observer.rs` runs this source at the first read of one of the names and calls the install function with
-// `host(type)`, which starts the native tracking of a type. The function gives `push`: the rendering step calls it with each new entry.
-// Only `layout-shift` is delivered; `observe` of another type does nothing, as for a type that a browser does not know. The callback runs in a later task (a timer of 0 ms).
+// `PerformanceObserver`, `PerformanceObserverEntryList`, `LayoutShift`, `LayoutShiftAttribution` and `LargestContentfulPaint` (Performance
+// Timeline, Layout Instability, Largest Contentful Paint). `browser_perf_observer.rs` runs this source at the first read of one of the names
+// and calls the install function with `host(type)`, which starts the native tracking of a type. The function gives `push`: the rendering
+// step calls it with each new entry. Only the two types above are delivered; `observe` of another type does nothing, as for a type that a
+// browser does not know. The callback runs in a later task (a timer of 0 ms).
 (function (host) {
   var later = setTimeout;
-  var TYPES = ['layout-shift'];
+  var TYPES = ['largest-contentful-paint', 'layout-shift'];
   // Per type, the entries that `buffered: true` gives (Chrome keeps 150 of each).
   var MAX = 150;
-  var buffers = { 'layout-shift': [] };
+  var buffers = { 'largest-contentful-paint': [], 'layout-shift': [] };
   var slots = new WeakMap();
   var observers = [];
   var queued = false;
@@ -42,8 +43,10 @@
   var ENTRY = ['name', 'entryType', 'startTime', 'duration'];
   function LayoutShift(t) { if (t !== token) illegal(); }
   function LayoutShiftAttribution(t) { if (t !== token) illegal(); }
+  function LargestContentfulPaint(t) { if (t !== token) illegal(); }
   iface(LayoutShift, 'LayoutShift', ENTRY.concat(['value', 'hadRecentInput', 'lastInputTime', 'sources']), PE);
   iface(LayoutShiftAttribution, 'LayoutShiftAttribution', ['node', 'previousRect', 'currentRect']);
+  iface(LargestContentfulPaint, 'LargestContentfulPaint', ENTRY.concat(['renderTime', 'loadTime', 'size', 'id', 'url', 'element']), PE);
 
   function make(C, data) {
     var o = new C(token);
@@ -133,14 +136,22 @@
 
   function rect(a, i) { return new DOMRectReadOnly(a[i], a[i + 1], a[i + 2], a[i + 3]); }
 
-  // `push(time, value, hadRecentInput, lastInputTime, sources)`: `sources` is a flat list of node, previous x, y, width, height, current x,
-  // y, width, height.
-  return function push(time, value, recent, input, d) {
-    var type = 'layout-shift', sources = [];
-    for (var i = 0; i < d.length; i += 9) {
-      sources.push(make(LayoutShiftAttribution, { node: d[i], previousRect: rect(d, i + 1), currentRect: rect(d, i + 5) }));
+  // `push(0, time, value, hadRecentInput, lastInputTime, sources)`: `sources` is a flat list of node, previous x, y, width, height, current
+  // x, y, width, height. `push(1, time, size, element)`.
+  return function push(kind, time, a, b, c, d) {
+    var e, type;
+    if (kind === 0) {
+      type = 'layout-shift';
+      var sources = [];
+      for (var i = 0; i < d.length; i += 9) {
+        sources.push(make(LayoutShiftAttribution, { node: d[i], previousRect: rect(d, i + 1), currentRect: rect(d, i + 5) }));
+      }
+      e = make(LayoutShift, { name: '', entryType: type, startTime: time, duration: 0, value: a, hadRecentInput: b, lastInputTime: c, sources: Object.freeze(sources) });
+    } else {
+      type = 'largest-contentful-paint';
+      var el = b, url = el.localName === 'img' ? el.currentSrc || el.src || '' : '';
+      e = make(LargestContentfulPaint, { name: '', entryType: type, startTime: time, duration: 0, renderTime: time, loadTime: url ? time : 0, size: a, id: el.id, url: url, element: el });
     }
-    var e = make(LayoutShift, { name: '', entryType: type, startTime: time, duration: 0, value: value, hadRecentInput: recent, lastInputTime: input, sources: Object.freeze(sources) });
     if (buffers[type].length < MAX) buffers[type].push(e);
     var any = false;
     observers.forEach(function (ob) {

@@ -19,7 +19,7 @@ pub(crate) fn schema() -> Value {
         "geolocation": {"type": "object", "properties": {"latitude": {"type": "number"}, "longitude": {"type": "number"}, "accuracy": {"type": "number", "description": "Metres, default 0."}}, "required": ["latitude", "longitude"], "description": "Grants permission unless geolocation_permission is set."},
         "geolocation_permission": {"type": "string", "enum": ["granted", "denied"], "description": "denied gives error code 1."},
         "timezone": {"type": "string", "description": "IANA zone, e.g. Asia/Kolkata."},
-        "vitals": {"type": "boolean", "description": "Record layout-shift from page start, for a PerformanceObserver with buffered: true. Next load."},
+        "vitals": {"type": "boolean", "description": "Record layout-shift and largest-contentful-paint from page start, for a PerformanceObserver with buffered: true. Next load."},
     })
 }
 
