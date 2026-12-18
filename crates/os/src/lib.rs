@@ -36,15 +36,17 @@ pub fn cache_dir() -> Option<std::path::PathBuf> {
 }
 
 /// The root of the data that the browser keeps (the profiles). An empty BARE_DATA_DIR turns it off: no profile is saved.
-/// A debug build (the tests and the binaries that they start) with no BARE_DATA_DIR has no data directory, so that a test never
-/// opens the profiles of the machine, also when it runs outside cargo.
+/// With no BARE_DATA_DIR, a debug build or a binary in a cargo target directory (a test in `target/<profile>/deps`, or a binary that
+/// a test starts in `target/<profile>`, where cargo keeps `.cargo-lock`) has no data directory. So a test never opens the profiles
+/// of the machine, also in a release build and when it runs outside cargo.
 pub fn data_dir() -> Option<std::path::PathBuf> {
     use std::{env, path::PathBuf};
 
     if let Some(dir) = env::var_os("BARE_DATA_DIR") {
         return (!dir.is_empty()).then(|| PathBuf::from(dir));
     }
-    if cfg!(debug_assertions) {
+    let in_target = || env::current_exe().is_ok_and(|exe| exe.ancestors().skip(1).take(2).any(|d| d.join(".cargo-lock").exists()));
+    if cfg!(debug_assertions) || in_target() {
         return None;
     }
     let path = |name| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);

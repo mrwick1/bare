@@ -1,4 +1,4 @@
-//! A test build never opens the profile `default` of the machine, also when it runs outside cargo (no BARE_DATA_DIR from `.cargo/config.toml`).
+//! A test build (debug or release) never opens the profile `default` of the machine, also when it runs outside cargo (no BARE_DATA_DIR from `.cargo/config.toml`).
 //! The server here has no BARE_DATA_DIR and a home of its own: an `open` with no profile is in memory, and no file of a profile is made.
 
 use serde_json::{Value, json};

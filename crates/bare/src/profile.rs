@@ -101,7 +101,7 @@ impl Profile {
         if matches!(name, "" | "." | "..") {
             return Err(format!("profile {name:?}: not a profile name"));
         }
-        let data = data.ok_or_else(|| format!("profile {name}: no data directory (BARE_DATA_DIR is empty, or unset in a debug build); give a path"))?;
+        let data = data.ok_or_else(|| format!("profile {name}: no data directory (BARE_DATA_DIR is empty, or unset in a debug or cargo-target build); give a path"))?;
         Ok(data.join("profiles").join(name))
     }
 
