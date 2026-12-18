@@ -2165,7 +2165,7 @@ fn a_click_that_a_router_hands_to_a_hidden_link_moves_with_push_state() {
     let (r, _) = s.tool("find", json!({"role": "link", "name": "Issue seven"}));
     let r = r.as_str().unwrap();
     let rf = r.split("[").nth(1).and_then(|x| x.split(']').next()).unwrap_or_else(|| panic!("no ref in {r}")).to_string();
-    let (r, error) = s.tool("act", json!({"op": "click", "ref": rf}));
+    let (r, error) = s.tool("act", json!({"op": "click", "ref": rf, "on_nav": "outline"}));
     let r = r.as_str().unwrap();
     assert!(!error && r.contains(&format!("{base}/issues/7")) && r.contains("heading \"Issue seven is open\""), "{r}");
     let (u, _) = s.tool("eval", json!({"js": "location.pathname"}));
@@ -2295,7 +2295,7 @@ fn a_page_that_reads_meta_content_renders_after_a_click() {
     let mut s = Server::start();
     let (r, e) = s.tool("open", json!({"url": format!("{base}/")}));
     assert!(!e, "{r}");
-    let (r, e) = s.tool("act", json!({"op": "click", "loc": "role=link name=\"First item\""}));
+    let (r, e) = s.tool("act", json!({"op": "click", "loc": "role=link name=\"First item\"", "on_nav": "outline"}));
     let r = r.as_str().unwrap().to_string();
     assert!(!e && r.contains(&format!("navigated: {base}/item")) && !r.contains("atob"), "{r}");
     assert!(r.contains("heading \"Item title\""), "{r}");
