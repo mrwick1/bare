@@ -678,6 +678,12 @@ impl Page {
     /// then the oldest first. It walks the queues only when called: a driver calls it when a wait ends, not at each look.
     pub fn pending(&mut self) -> Vec<Waiting> {
         let mut out = Vec::new();
+        // The document itself, while it is on its way: a page that is slow to answer holds the step before any script runs.
+        if let Source::Session(s) = &self.source
+            && let Some((url, method, age, done)) = s.document_waiting()
+        {
+            out.push(Waiting { kind: "document", method, url: url.to_string(), age, holds: true, state: if done { "reply in" } else { "" } });
+        }
         if let Some(b) = self.browser() {
             b.waiting_requests(&mut out);
             b.waiting_loads(&mut out);

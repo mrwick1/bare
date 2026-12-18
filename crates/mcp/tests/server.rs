@@ -1039,7 +1039,8 @@ fn open_waits_for_a_page_that_fills_its_body_after_a_request() {
 fn open_says_not_ready_when_the_time_limit_passes_on_an_empty_page() {
     let base = common::serve_route(open_pages);
     let mut s = Server::start();
-    let (rep, _) = s.tool("open", json!({"url": format!("{base}/never"), "timeout_ms": 600, "snapshot": true, "on_nav": "outline"}));
+    // The limit leaves time for the page to start its request on a busy machine (up to about 0.6 s seen); the reply comes after 5 s.
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/never"), "timeout_ms": 2000, "snapshot": true, "on_nav": "outline"}));
     let r = rep.as_str().unwrap();
     assert!(r.contains("not ready: body empty after") && r.contains("1 request pending"), "{r}");
 }
@@ -1964,6 +1965,10 @@ fn pending_pages(_: &str, target: &str, _: &str, _: Option<&str>) -> (u16, &'sta
     let empty = |inner: &str| (200, "text/html", format!("<!doctype html><title>Pending</title><body>{inner}</body>").into_bytes());
     match path {
         "/fetch" => empty("<script>fetch('/api?delay=8000')</script>"),
+        "/late" => {
+            std::thread::sleep(std::time::Duration::from_millis(3000));
+            empty("<p>late</p>")
+        }
         "/xhr" => empty("<script>var x = new XMLHttpRequest(); x.open('GET', '/api?delay=5000'); x.send()</script>"),
         "/img" => page("<img src='/hang.png' alt='late'>"),
         "/link" => page("<a href='/beacon'>next</a>"),
@@ -1982,7 +1987,8 @@ fn not_ready_names_the_pending_request_and_network_and_diagnose_list_it() {
     let base = common::serve_route(pending_pages);
     let mut s = Server::start();
     let t = std::time::Instant::now();
-    let (rep, _) = s.tool("open", json!({"url": format!("{base}/fetch"), "timeout_ms": 600}));
+    // The limit leaves time for the page to start its request on a busy machine (up to about 0.6 s seen); the reply comes after 8 s.
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/fetch"), "timeout_ms": 2000}));
     let r = rep.as_str().unwrap();
     assert!(r.contains("not ready: body empty after") && r.contains(&format!("1 request pending: fetch GET {base}/api?delay=8000 (")), "{r}");
     let (net, _) = s.tool("network", json!({}));
@@ -2019,9 +2025,20 @@ fn a_click_that_navigates_does_not_wait_for_requests_after_load() {
 fn not_ready_names_a_pending_xhr() {
     let base = common::serve_route(pending_pages);
     let mut s = Server::start();
-    let (rep, _) = s.tool("open", json!({"url": format!("{base}/xhr"), "timeout_ms": 600}));
+    // The limit leaves time for the page to start its request on a busy machine; the reply comes after 5 s.
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/xhr"), "timeout_ms": 2000}));
     let r = rep.as_str().unwrap();
     assert!(r.contains(&format!("1 request pending: xhr GET {base}/api?delay=5000 (")), "{r}");
+}
+
+/// The document itself can be on its way at the limit (a slow server, a busy machine): the note names it, and the reply has no redirect.
+#[test]
+fn not_ready_names_a_document_that_is_still_on_its_way() {
+    let base = common::serve_route(pending_pages);
+    let mut s = Server::start();
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/late"), "timeout_ms": 600}));
+    let r = rep.as_str().unwrap();
+    assert!(r.contains(&format!("1 request pending: document GET {base}/late (")) && !r.contains("redirected"), "{r}");
 }
 
 #[test]
