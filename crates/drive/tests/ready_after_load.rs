@@ -1,5 +1,5 @@
 //! A navigation of a live session (`ready_wait`) ends at the `load` event plus a short quiet check, not when the network is idle. A
-//! request that the page starts after `load` (a beacon, a slow module) does not hold the step. A reply that comes soon after `load`
+//! request that the page starts after `load` (a beacon, a slow module) does not hold the step. A reply that comes at once after `load`
 //! still renders before the step ends.
 
 mod common;
@@ -25,10 +25,7 @@ fn route(_: &str, target: &str, _: &str, _: Option<&str>) -> (u16, &'static str,
             std::thread::sleep(Duration::from_secs(5));
             (200, "text/plain", b"late".to_vec())
         }
-        "/soon" => {
-            std::thread::sleep(Duration::from_millis(50));
-            (200, "text/plain", b"rendered".to_vec())
-        }
+        "/soon" => (200, "text/plain", b"rendered".to_vec()),
         "/soon.html" => (200, "text/html", SOON.as_bytes().to_vec()),
         _ => (200, "text/html", SLOW.as_bytes().to_vec()),
     }

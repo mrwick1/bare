@@ -914,7 +914,7 @@ impl Session {
                             }
                             // `load` ran in a new document, but requests that the page started after it still wait (a beacon, a module).
                             // The step ends after `LOAD_GRACE` and one look with no task, as a browser driver ends at `load`: a reply that
-                            // comes soon still renders, and a later step waits for its own target.
+                            // comes at once still renders, and a later step waits for its own target.
                             Ok(Err(_)) if r.loaded && !r.text.is_empty() && doc0 != Some(r.doc) => {
                                 calm = if r.ran { 0 } else { calm + 1 };
                                 let since = *idle_since.get_or_insert(now);
@@ -1250,7 +1250,7 @@ const COVER_WAIT: Duration = Duration::from_secs(1);
 const IDLE_GRACE: Duration = Duration::from_millis(150);
 
 /// How long a navigation waits after `load` for the requests that the page started after it. A page that is idle sooner ends sooner.
-const LOAD_GRACE: Duration = Duration::from_millis(300);
+const LOAD_GRACE: Duration = Duration::from_millis(50);
 
 /// How long the end of a journey waits for the last document to reach `load` (`Session::finish`). Page time: on the benchmark clock it is virtual.
 const END_LOAD_WAIT: Duration = Duration::from_secs(5);

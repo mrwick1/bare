@@ -1966,6 +1966,8 @@ fn pending_pages(_: &str, target: &str, _: &str, _: Option<&str>) -> (u16, &'sta
         "/fetch" => empty("<script>fetch('/api?delay=8000')</script>"),
         "/xhr" => empty("<script>var x = new XMLHttpRequest(); x.open('GET', '/api?delay=5000'); x.send()</script>"),
         "/img" => page("<img src='/hang.png' alt='late'>"),
+        "/link" => page("<a href='/beacon'>next</a>"),
+        "/beacon" => page("<script>addEventListener('load', function () { fetch('/api?delay=5000') })</script>"),
         "/api" | "/hang.png" => {
             let ms = target.split("delay=").nth(1).and_then(|d| d.parse().ok()).unwrap_or(20000);
             std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -1999,6 +2001,18 @@ fn not_ready_names_the_pending_request_and_network_and_diagnose_list_it() {
     let (net, _) = s.tool("network", json!({"failed_only": false}));
     let net = net.as_str().unwrap().to_string();
     assert!(net.contains("200 fetch") && !net.contains("pending"), "{net}");
+}
+
+#[test]
+fn a_click_that_navigates_does_not_wait_for_requests_after_load() {
+    let base = common::serve_route(pending_pages);
+    let mut s = Server::start();
+    let (r, error) = s.tool("open", json!({"url": format!("{base}/link"), "snapshot": false}));
+    assert!(!error, "{r}");
+    let t = std::time::Instant::now();
+    let (r, error) = s.tool("act", json!({"op": "click", "loc": "css=\"a\"", "snapshot": false}));
+    assert!(!error && r.as_str().unwrap().contains(&format!("navigated: {base}/beacon")), "{r}");
+    assert!(t.elapsed() < std::time::Duration::from_millis(1500), "the click waited {:?} for a request after load: {r}", t.elapsed());
 }
 
 #[test]
