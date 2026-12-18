@@ -2516,36 +2516,82 @@ fn open_shares_the_http_cache_between_opens_and_fresh_does_not() {
     assert_eq!(count("/app.js"), 2);
 }
 
-/// The suite fixture server of `tools/suite` (Python) on a free port. It is killed and reaped when the guard drops, also when a test
-/// panics: a child that lives on holds the output pipe of `t` open, and `t` never returns.
-struct SuiteSite(Child);
+/// The form body of a correct sign-in, as a browser encodes it (`application/x-www-form-urlencoded`).
+const SUITE_LOGIN: &str = "email=suite.user%40example.test&password=suite+pass+1%21";
 
-impl Drop for SuiteSite {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+/// The suite fixture app on a free port: the routes of `tools/suite/server.py` that this test uses, in Rust so that the test needs no
+/// Python (Windows has none by default). The sign-in form sets the `sid` cookie. `/home` and `/p1` to `/p8` need it, and their script
+/// fills `#count` from `/api/items`. Gives the origin.
+fn suite_server() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            std::thread::spawn(move || suite_reply(s));
+        }
+    });
+    format!("http://127.0.0.1:{port}")
 }
 
-/// Start the fixture server. Gives the guard and the origin. Its shared script and style sheet are a tenth of the benchmark size: each step
-/// then needs a third of the CPU time, and a busy machine stays inside the step time limit.
-fn suite_server() -> (SuiteSite, String) {
-    let mut child = SuiteSite(Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/server.py")).args(["--js-kb", "30", "--css-kb", "6"]).stdout(Stdio::piped()).spawn().unwrap());
-    let mut line = String::new();
-    BufReader::new(child.0.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
-    let port = line.trim().strip_prefix("listening ").unwrap_or_else(|| panic!("fixture server said {line:?}")).to_string();
-    (child, format!("http://127.0.0.1:{port}"))
+/// Answer one request, then close the connection.
+fn suite_reply(mut s: std::net::TcpStream) {
+    use std::io::Read;
+    let (mut seen, mut piece) = (Vec::new(), [0u8; 4096]);
+    let mut read_more = |seen: &mut Vec<u8>| match s.read(&mut piece) {
+        Ok(0) | Err(_) => false,
+        Ok(n) => {
+            seen.extend_from_slice(&piece[..n]);
+            true
+        }
+    };
+    let end = loop {
+        if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        if !read_more(&mut seen) {
+            return;
+        }
+    };
+    let head = String::from_utf8_lossy(&seen[..end]).to_string();
+    let header = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
+    let want = end + header("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    while seen.len() < want {
+        if !read_more(&mut seen) {
+            return;
+        }
+    }
+    let body = String::from_utf8_lossy(&seen[end..want]).to_string();
+    let mut words = head.split_whitespace();
+    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or("/").split('?').next().unwrap_or("/"));
+    let signed_in = header("cookie").is_some_and(|c| c.split(';').any(|p| p.trim() == "sid=suite-session"));
+    let login = |note: &str| format!("<!doctype html><title>Sign in</title><h1>Sign in</h1>{note}<form method=post action=/login><label>Email <input name=email type=email></label><label>Password <input name=password type=password></label><button type=submit>Sign in</button></form>");
+    let (status, extra, kind, out) = match (method, path) {
+        ("GET", "/" | "/login") => (200, "", "text/html", login("")),
+        ("POST", "/login") if body == SUITE_LOGIN => (303, "Set-Cookie: sid=suite-session; Path=/; HttpOnly; SameSite=Lax\r\nLocation: /home\r\n", "text/html", String::new()),
+        ("POST", "/login") => (401, "", "text/html", login("<p>Sign-in failed</p>")),
+        ("GET", "/static/app.js") => (200, "", "text/javascript", "fetch('/api/items').then(function(r){return r.json()}).then(function(d){document.getElementById('count').textContent=String(d.items.length)})".to_string()),
+        _ if !signed_in => (303, "Location: /login\r\n", "text/html", String::new()),
+        ("GET", "/api/items") => (200, "", "application/json", json!({"items": (0..20).map(|i| format!("item {i}")).collect::<Vec<_>>()}).to_string()),
+        ("GET", "/home" | "/p1" | "/p2" | "/p3" | "/p4" | "/p5" | "/p6" | "/p7" | "/p8") => {
+            let nav: String = (1..=8).map(|i| format!("<a href='/p{i}'>Page {i}</a>")).collect();
+            let name = &path[1..];
+            (200, "", "text/html", format!("<!doctype html><title>{name}</title><script src='/static/app.js' defer></script><nav><a href='/home'>Home</a>{nav}</nav><h1>Heading {name}</h1><p>Items: <span id=count>0</span></p>"))
+        }
+        _ => (404, "", "text/plain", "not found".to_string()),
+    };
+    let reply = format!("HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{extra}Cache-Control: no-store\r\nConnection: close\r\n\r\n{out}", out.len());
+    let _ = s.write_all(reply.as_bytes());
 }
 
 /// `bare-drive` is the worker program of a suite. `cargo test -p bare-mcp` does not build it: build it in the same target folder.
 fn ensure_bare_drive() {
     let exe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_bare-mcp"));
-    if exe.with_file_name("bare-drive").is_file() {
+    if exe.with_file_name(format!("bare-drive{}", std::env::consts::EXE_SUFFIX)).is_file() {
         return;
     }
     let mut c = Command::new(std::env::var("CARGO").unwrap_or("cargo".into()));
     c.args(["build", "-p", "bare-drive"]);
-    if exe.to_string_lossy().contains("/release/") {
+    if exe.components().any(|p| p.as_os_str() == "release") {
         c.arg("--release");
     }
     assert!(c.status().unwrap().success());
@@ -2554,7 +2600,7 @@ fn ensure_bare_drive() {
 #[test]
 fn run_suite_gives_a_short_summary_and_names_a_failing_step_and_leaves_live_sessions_alone() {
     ensure_bare_drive();
-    let (_site, base) = suite_server();
+    let base = suite_server();
     let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/tests");
     let dir = std::env::temp_dir().join(format!("bare-mcp-suite-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
