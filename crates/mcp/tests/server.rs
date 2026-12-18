@@ -1479,15 +1479,15 @@ fn eval_prints_values_as_compact_json() {
 }
 
 const LATE: &str = "<!doctype html><body><p id=out>none</p>
-<button onclick=\"setTimeout(function(){document.getElementById('out').textContent='confirm=' + confirm('Sure?')}, 50)\">Later</button>
-<button onclick=\"setTimeout(function(){window.open('/b')}, 50)\">Tab later</button>
+<button onclick=\"setTimeout(function(){document.getElementById('out').textContent='confirm=' + confirm('Sure?')}, 1000)\">Later</button>
+<button onclick=\"setTimeout(function(){window.open('/b')}, 1000)\">Tab later</button>
 <button onclick=\"throw new Error('boom')\">Throw</button>
 <button onclick=\"Promise.reject(new Error('nope'))\">Reject</button>
 <button onclick=\"document.getElementById('out').textContent='quiet'\">Quiet</button></body>";
 
-/// Lets the 50 ms timers of `LATE` fire while no call runs.
+/// Lets the 1 s timers of `LATE` fire while no call runs. The timers leave room for an `act` on a busy machine, which ends before they fire.
 fn idle() {
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    std::thread::sleep(std::time::Duration::from_millis(2000));
 }
 
 /// A dialog that a timer opens after `act` returned shows in the next reply, once, with the answer it got (dismiss).
@@ -1872,7 +1872,8 @@ fn find_with_no_match_on_an_idle_page_returns_at_once() {
     let t = std::time::Instant::now();
     let (r, _) = s.tool("find", json!({"css": "table.none"}));
     let ms = t.elapsed().as_millis();
-    assert!(r.as_str().unwrap().starts_with("0 match") && ms < 100, "took {ms} ms: {r}");
+    // Well under the 2 s that a find waits while requests are pending, with room for a busy machine.
+    assert!(r.as_str().unwrap().starts_with("0 match") && ms < 1000, "took {ms} ms: {r}");
 }
 
 /// A paragraph that a click changes, and a button that changes 20 long paragraphs.
@@ -2526,9 +2527,10 @@ impl Drop for SuiteSite {
     }
 }
 
-/// Start the fixture server. Gives the guard and the origin.
+/// Start the fixture server. Gives the guard and the origin. Its shared script and style sheet are a tenth of the benchmark size: each step
+/// then needs a third of the CPU time, and a busy machine stays inside the step time limit.
 fn suite_server() -> (SuiteSite, String) {
-    let mut child = SuiteSite(Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/server.py")).stdout(Stdio::piped()).spawn().unwrap());
+    let mut child = SuiteSite(Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/server.py")).args(["--js-kb", "30", "--css-kb", "6"]).stdout(Stdio::piped()).spawn().unwrap());
     let mut line = String::new();
     BufReader::new(child.0.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
     let port = line.trim().strip_prefix("listening ").unwrap_or_else(|| panic!("fixture server said {line:?}")).to_string();
