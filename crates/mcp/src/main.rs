@@ -506,9 +506,11 @@ fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<Sync
     bare_drive::run::enable_popup_callbacks();
     let mut server = Server { shared: shared.clone(), live: HashMap::new(), queue };
     if let Some(t) = tab {
-        server.begin_tab(&name, t);
+        // The opener names the tab once it hears back: by then `sessions` lists it with its address, and may ask it.
+        let (done, r) = server.begin_tab(&name, t);
         server.publish(&name, &url);
         busy.fetch_sub(1, Ordering::SeqCst);
+        let _ = done.send(r);
     }
     loop {
         let job = if server.live.is_empty() {
@@ -1853,8 +1855,8 @@ impl Server {
         }
     }
 
-    /// The first load of a tab, on its own thread. Reports the result to the opener. A failed load leaves no session.
-    fn begin_tab(&mut self, name: &str, t: Tab) {
+    /// The first load of a tab, on its own thread. Gives the result for the opener, and where to send it. A failed load leaves no session.
+    fn begin_tab(&mut self, name: &str, t: Tab) -> (mpsc::Sender<Result<(), String>>, Result<(), String>) {
         let Tab { opt, red, vars, state, url, opener, done } = t;
         let mut session = Session::new(&opt);
         if let Some(opener) = opener {
@@ -1878,7 +1880,7 @@ impl Server {
                 Err(r)
             }
         };
-        let _ = done.send(r);
+        (done, r)
     }
 
     /// Read, set or clear the cookies, `localStorage` or `sessionStorage` of a session. Values go through the redactor.
