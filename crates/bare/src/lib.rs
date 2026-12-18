@@ -452,6 +452,8 @@ mod browser_mutation_tests;
 #[cfg(test)]
 mod browser_intersection_tests;
 #[cfg(test)]
+mod browser_vitals_tests;
+#[cfg(test)]
 mod browser_sticky_tests;
 #[cfg(test)]
 mod browser_baseline_tests;

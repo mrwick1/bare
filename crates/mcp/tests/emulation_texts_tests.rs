@@ -1,10 +1,10 @@
-//! The tool list tells an agent about every emulation field: `open` and `emulate` have the same eleven fields in the schema, and the
+//! The tool list tells an agent about every emulation field: `open` and `emulate` have the same twelve fields in the schema, and the
 //! texts of `open`, `emulate` and `act` say what a new `open`, a live change and a tap do.
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
-const FIELDS: [&str; 11] = ["device", "color_scheme", "reduced_motion", "user_agent", "device_scale_factor", "is_mobile", "has_touch", "locale", "timezone", "geolocation", "geolocation_permission"];
+const FIELDS: [&str; 12] = ["device", "color_scheme", "reduced_motion", "user_agent", "device_scale_factor", "is_mobile", "has_touch", "locale", "timezone", "geolocation", "geolocation_permission", "vitals"];
 
 fn tools() -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_bare-mcp")).env("BARE_MCP_TOOLS", "all").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();

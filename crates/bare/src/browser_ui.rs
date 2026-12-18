@@ -547,6 +547,7 @@ impl<E: Eng> Dom<E> {
         }
         if pressed {
             self.st.borrow_mut().ui.by_pointer = true;
+            self.vitals_input();
         }
         let held = self.st.borrow().ui.capture;
         let Some(t) = held.or(target) else {
@@ -845,6 +846,7 @@ impl<E: Eng> Dom<E> {
     pub(crate) fn ui_key(&self, it: &mut E::Vm, k: &KeyInput, down: bool) -> R<E, ()> {
         let t = self.focus_target(it)?;
         if down {
+            self.vitals_input();
             self.st.borrow_mut().ui.by_pointer = false;
             if self.key_ev(it, t, "keydown", k)? {
                 self.key_default(it, k)?;

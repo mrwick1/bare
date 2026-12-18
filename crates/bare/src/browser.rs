@@ -794,9 +794,8 @@ pub struct Dom<E: Eng = New> {
     /// `document.implementation`, once read (`browser_implementation.rs`). It is also in `fixed`.
     pub(crate) parsing_protos: std::cell::Cell<[Option<E::Obj>; 3]>,
     pub(crate) implementation: std::cell::Cell<Option<E::Obj>>,
-    /// The prototype and the constructor of `PerformanceObserver`, once read (`browser_perf_observer.rs`). Both are also in `fixed`.
-    pub(crate) perf_observer: std::cell::Cell<Option<E::Obj>>,
-    pub(crate) perf_observer_ctor: std::cell::Cell<Option<E::Obj>>,
+    /// `PerformanceObserver` and the tracking of layout shifts (`browser_perf_observer.rs`).
+    pub(crate) vitals: crate::browser_perf_observer::Vitals<E>,
     /// The timeline interfaces, once read (`browser_perf.rs`).
     pub(crate) perf_ifaces: std::cell::Cell<Option<crate::browser_perf::Ifaces<E>>>,
     /// The interface `Screen`, once read or once `window.screen` is made (`screen_iface`).
@@ -2104,8 +2103,7 @@ impl<E: Eng> Browser<E> {
             geometry: Default::default(),
             implementation: Default::default(),
             parsing_protos: Default::default(),
-            perf_observer: Default::default(),
-            perf_observer_ctor: Default::default(),
+            vitals: Default::default(),
             perf_ifaces: Default::default(),
             screen_iface: Default::default(),
             frames: Default::default(),
