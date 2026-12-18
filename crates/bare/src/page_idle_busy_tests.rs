@@ -28,6 +28,8 @@ fn the_idle_collection_fires_while_work_is_always_due() {
         b.it.evac_window = WINDOW;
         b.run_script("var list = [], junk = []; for (var i = 0; i < 20000; i++) { list.push({ n: i }); junk.push({ n: i }); } junk = null;").unwrap();
         b.run_script(&format!("globalThis.spins = 0; fetch('http://127.0.0.1:{port}/poll'); setInterval(() => {{ globalThis.spins++ }}, 25);")).unwrap();
+        // The idle period starts after the setup: a slow setup on a busy machine must not use up the idle time.
+        b.active = Instant::now();
         let mut p = Page::new(Source::Browser(Box::new(b.into())), (200, 150));
         let n = p.browser().unwrap().it.collections;
         assert!(p.browser().unwrap().pending_fetches() > 0, "the fetch is not pending");
