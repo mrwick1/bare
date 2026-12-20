@@ -689,3 +689,7 @@ mod lazy_entry_tests;
 #[cfg(test)]
 #[path = "script_source_map_tests.rs"]
 mod source_map_tests;
+
+#[cfg(test)]
+#[path = "script_packed_wait_tests.rs"]
+mod packed_wait_tests;
