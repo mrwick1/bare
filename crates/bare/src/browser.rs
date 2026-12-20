@@ -2350,8 +2350,7 @@ impl<E: Eng> Browser<E> {
         }
         self.it.evac_open();
         self.collect(&[])?;
-        let after = self.it.heap_frag().map_or(mapped, |(m, _)| m);
-        self.frag.done(std::time::Instant::now(), after);
+        self.frag.done(std::time::Instant::now());
         if std::env::var_os("BARE_EVAC_LOG").is_some() {
             let mib = |b: usize| b as f64 / 1048576.0;
             eprintln!(

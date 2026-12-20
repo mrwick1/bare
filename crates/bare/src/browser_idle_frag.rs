@@ -8,8 +8,8 @@
 //! - `mapped >= ratio * live` and `mapped - live >= slack` (`BARE_FRAG_RATIO`, 1.2; `BARE_FRAG_SLACK_MIB`, 16);
 //! - the last moving collection of the realm was at least `cooldown` ago (`BARE_FRAG_COOLDOWN_S`, 20), so a page that churns
 //!   does not pause again and again;
-//! - the heap mapped at least `slack` more bytes since the last re-compaction. A pass leaves blocks that are too full to move,
-//!   so without new blocks the next pass can give nothing back. An input or a navigation starts a new idle period.
+//!   There is no cap on the passes of one idle period. A pass that finds no block to move costs a mark (about 90-350 ms on
+//!   Teams), and idle CPU on Teams did not grow. An input or a navigation starts a new idle period.
 //!
 //! On Teams (docs/internal/goal-750.md, round 3) these values give about 46 MiB more back at idle end than 1.5, 32 MiB, 60 s and
 //! a cap of 3 passes.
@@ -45,7 +45,6 @@ impl Frag {
         mapped >= live.saturating_add(self.slack)
             && mapped as f64 >= self.ratio * live as f64
             && st.last.is_none_or(|t| now >= t + self.cooldown)
-            && mapped >= st.mapped_after.saturating_add(self.slack)
     }
 }
 
@@ -56,20 +55,17 @@ pub(crate) struct FragState {
     pub last: Option<Instant>,
     /// Re-compactions in this idle period.
     pub n: u32,
-    /// The mapped bytes after the last re-compaction.
-    pub mapped_after: usize,
 }
 
 impl FragState {
     /// A new idle period: its idle collection moved the cells just now.
     pub(crate) fn start(&mut self, now: Instant) {
-        *self = FragState { last: Some(now), n: 0, mapped_after: 0 };
+        *self = FragState { last: Some(now), n: 0 };
     }
 
-    /// A re-compaction ran `now` and left `mapped` bytes.
-    pub(crate) fn done(&mut self, now: Instant, mapped: usize) {
+    /// A re-compaction ran `now`.
+    pub(crate) fn done(&mut self, now: Instant) {
         self.last = Some(now);
         self.n += 1;
-        self.mapped_after = mapped;
     }
 }
