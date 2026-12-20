@@ -5,11 +5,14 @@
 //! second moving collection then gives about 230 MiB back on Teams (docs/internal/progress). It runs when the heap maps much more
 //! than it keeps live, not on a timer:
 //!
-//! - `mapped >= ratio * live` and `mapped - live >= slack` (`BARE_FRAG_RATIO`, 1.5; `BARE_FRAG_SLACK_MIB`, 32);
-//! - the last moving collection of the realm was at least `cooldown` ago (`BARE_FRAG_COOLDOWN_S`, 60), so a page that churns
+//! - `mapped >= ratio * live` and `mapped - live >= slack` (`BARE_FRAG_RATIO`, 1.2; `BARE_FRAG_SLACK_MIB`, 16);
+//! - the last moving collection of the realm was at least `cooldown` ago (`BARE_FRAG_COOLDOWN_S`, 20), so a page that churns
 //!   does not pause again and again;
-//! - at most `max` re-compactions in one idle period (`BARE_FRAG_MAX`, 3), unless the heap mapped `regrow` more bytes since the
-//!   last one (`BARE_FRAG_REGROW_MIB`, 64). An input or a navigation starts a new idle period.
+//! - the heap mapped at least `slack` more bytes since the last re-compaction. A pass leaves blocks that are too full to move,
+//!   so without new blocks the next pass can give nothing back. An input or a navigation starts a new idle period.
+//!
+//! On Teams (docs/internal/goal-750.md, round 3) these values give about 46 MiB more back at idle end than 1.5, 32 MiB, 60 s and
+//! a cap of 3 passes.
 
 use std::time::{Duration, Instant};
 
@@ -21,8 +24,6 @@ pub(crate) struct Frag {
     pub ratio: f64,
     pub slack: usize,
     pub cooldown: Duration,
-    pub max: u32,
-    pub regrow: usize,
 }
 
 impl Frag {
@@ -31,11 +32,9 @@ impl Frag {
         static F: std::sync::LazyLock<Frag> = std::sync::LazyLock::new(|| {
             let get = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(d);
             Frag {
-                ratio: get("BARE_FRAG_RATIO", 1.5),
-                slack: (get("BARE_FRAG_SLACK_MIB", 32.0) * MIB as f64) as usize,
-                cooldown: Duration::from_secs_f64(get("BARE_FRAG_COOLDOWN_S", 60.0)),
-                max: get("BARE_FRAG_MAX", 3.0) as u32,
-                regrow: (get("BARE_FRAG_REGROW_MIB", 64.0) * MIB as f64) as usize,
+                ratio: get("BARE_FRAG_RATIO", 1.2),
+                slack: (get("BARE_FRAG_SLACK_MIB", 16.0) * MIB as f64) as usize,
+                cooldown: Duration::from_secs_f64(get("BARE_FRAG_COOLDOWN_S", 20.0)),
             }
         });
         *F
@@ -46,7 +45,7 @@ impl Frag {
         mapped >= live.saturating_add(self.slack)
             && mapped as f64 >= self.ratio * live as f64
             && st.last.is_none_or(|t| now >= t + self.cooldown)
-            && (st.n < self.max || mapped >= st.mapped_after.saturating_add(self.regrow))
+            && mapped >= st.mapped_after.saturating_add(self.slack)
     }
 }
 
