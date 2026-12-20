@@ -105,7 +105,7 @@ pub struct Lazy {
     limits: Limits,
     /// The functions that wait, sorted by the code index of the stub (a new stub is always after the others). A function that was compiled
     /// stays in the list with no `Child`: a search costs `log n`, and no entry moves.
-    pending: Vec<Wait>,
+    pending: Vec<Box<WaitChunk>>,
     /// The unit of `prelude.js`, made at the first function that a realm asks for (`prelude_fn`).
     pre: Option<usize>,
     /// `(first code index, unit)` of each text and each lazy compile, in the order of the first index: the unit of a code that has no
@@ -113,22 +113,34 @@ pub struct Lazy {
     spans: Vec<(usize, usize)>,
 }
 
-/// A function that waits at the code index `ci`, and the unit that holds its text. It keeps the parts of its [`Child`] that the stub
-/// does not have: the stub's record in [`Codes`] has its name (`design-code-memory.md`, C4). 24 B, not 64 B and a name.
+/// One incoming stub. Its name lives in `Codes`. Only the columns in `WaitChunk` persist.
 struct Wait {
     ci: u32,
     unit: u32,
     id: FnId,
     chain: Option<Rc<crate::compile::Level>>,
     self_name: bool,
-    /// The function was compiled (or its compile failed): the entry stays, so no entry moves.
-    done: bool,
 }
 
-impl Wait {
-    fn new(ci: usize, unit: usize, ch: Child) -> Wait {
-        debug_assert!(ch.ready.is_none(), "a ready child has no stub");
-        Wait { ci: ci as u32, unit: unit as u32, id: ch.id, chain: ch.chain, self_name: ch.self_name, done: false }
+const WAIT_CHUNK: usize = 256;
+
+/// Only the last chunk has spare rows. A completed row keeps its unit for source lookups.
+struct WaitChunk {
+    len: usize,
+    ci: [u32; WAIT_CHUNK],
+    unit: [u32; WAIT_CHUNK],
+    id: [FnId; WAIT_CHUNK],
+    chain: [Option<Rc<crate::compile::Level>>; WAIT_CHUNK],
+    self_name: [u64; WAIT_CHUNK / 64],
+    done: [u64; WAIT_CHUNK / 64],
+}
+
+impl WaitChunk {
+    fn new() -> Self {
+        Self {
+            len: 0, ci: [0; WAIT_CHUNK], unit: [0; WAIT_CHUNK], id: [0; WAIT_CHUNK],
+            chain: [const { None }; WAIT_CHUNK], self_name: [0; WAIT_CHUNK / 64], done: [0; WAIT_CHUNK / 64],
+        }
     }
 }
 
@@ -156,15 +168,39 @@ impl Lazy {
 
     /// The unit of the code `ci`: its stub's unit, else the last span at or before it.
     fn unit_of(&self, ci: usize) -> Option<usize> {
-        match self.pending.binary_search_by_key(&ci, |w| w.ci as usize) {
-            Ok(at) => Some(self.pending[at].unit as usize),
-            Err(_) => Some(self.spans.get(self.spans.partition_point(|&(b, _)| b <= ci).checked_sub(1)?)?.1),
+        if let Some((chunk, i)) = self.wait_index(ci) {
+            return Some(self.pending[chunk].unit[i] as usize);
         }
+        Some(self.spans.get(self.spans.partition_point(|&(b, _)| b <= ci).checked_sub(1)?)?.1)
+    }
+
+    fn wait_index(&self, ci: usize) -> Option<(usize, usize)> {
+        let ci = u32::try_from(ci).ok()?;
+        let chunk = self.pending.partition_point(|c| c.ci[0] <= ci).checked_sub(1)?;
+        let c = &self.pending[chunk];
+        Some((chunk, c.ci[..c.len].binary_search(&ci).ok()?))
+    }
+
+    fn push_wait(&mut self, w: Wait) {
+        debug_assert!(self.pending.last().is_none_or(|c| c.ci[c.len - 1] < w.ci), "stubs must be in code order");
+        if self.pending.last().is_none_or(|c| c.len == WAIT_CHUNK) {
+            self.pending.push(Box::new(WaitChunk::new()));
+        }
+        let c = self.pending.last_mut().unwrap();
+        let i = c.len;
+        c.ci[i] = w.ci;
+        c.unit[i] = w.unit;
+        c.id[i] = w.id;
+        c.chain[i] = w.chain;
+        c.self_name[i / 64] |= u64::from(w.self_name) << (i % 64);
+        c.len += 1;
     }
 
     fn wait(&mut self, unit: usize, pending: impl IntoIterator<Item = (usize, Child)>) {
-        self.pending.extend(pending.into_iter().map(|(ci, ch)| Wait::new(ci, unit, ch)));
-        debug_assert!(self.pending.windows(2).all(|w| w[0].ci < w[1].ci), "the stubs are added in the order of their indexes");
+        for (ci, ch) in pending {
+            debug_assert!(ch.ready.is_none(), "a ready child has no stub");
+            self.push_wait(Wait { ci: ci as u32, unit: unit as u32, id: ch.id, chain: ch.chain, self_name: ch.self_name });
+        }
     }
 }
 
@@ -173,14 +209,17 @@ const VERIFY_COMPILED: bool = cfg!(any(debug_assertions, feature = "verify-compi
 
 impl LazyCompile for Lazy {
     fn compile(&mut self, codes: &Codes, ci: usize) -> Result<(), String> {
-        let at = self.pending.binary_search_by_key(&ci, |w| w.ci as usize).map_err(|_| "no function waits at this code")?;
-        let w = &mut self.pending[at];
-        if std::mem::replace(&mut w.done, true) {
+        let (chunk, i) = self.wait_index(ci).ok_or("no function waits at this code")?;
+        let c = &mut self.pending[chunk];
+        let bit = 1u64 << (i % 64);
+        if c.done[i / 64] & bit != 0 {
             return Err("this function was compiled already".into());
         }
+        c.done[i / 64] |= bit;
         let name = codes.name_len(ci).0.map(atom_text);
-        let ch = Child { id: w.id, chain: w.chain.take(), self_name: w.self_name, name, ready: None };
-        let u = w.unit as usize;
+        let self_name = c.self_name[i / 64] & bit != 0;
+        let ch = Child { id: c.id[i], chain: c.chain[i].take(), self_name, name, ready: None };
+        let u = c.unit[i] as usize;
         let base = codes.len();
         let unit = &mut self.units[u];
         let source = unit.source.as_deref().unwrap_or(PRELUDE);
@@ -263,7 +302,7 @@ impl LazyCompile for Lazy {
             crate::verify::verify_at(&code, codes.len(), codes.len() + 1)?;
         }
         let ci = codes.push_all(vec![code]);
-        self.pending.push(Wait { ci: ci as u32, unit: u as u32, id, chain: None, self_name: false, done: false });
+        self.push_wait(Wait { ci: ci as u32, unit: u as u32, id, chain: None, self_name: false });
         Ok(ci)
     }
 
