@@ -50,6 +50,8 @@ fn a_block_two_thirds_full_moves() {
 }
 
 #[test]
+// Under Miri the few cells do not fill a whole block, so its fill is not four fifths.
+#[cfg_attr(miri, ignore)]
 fn a_block_four_fifths_full_stays() {
     let mut vm = vm_filled(4, 5);
     let (st, moved) = evacuate(&mut vm);
