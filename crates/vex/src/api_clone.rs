@@ -3,6 +3,7 @@ use crate::bi_buffer::View;
 use crate::bi_object::{Desc, Own};
 use crate::bi_typed::Element;
 use crate::bigint::Sv;
+use crate::string::Chars;
 use crate::blob::Blob;
 use crate::interp_rt::{Key, Realm};
 use crate::object::{F_HOST, K_BUFFER, K_DATA_VIEW, K_DATE, K_MAP, K_NONE, K_PROXY, K_REGEXP, K_SET, K_TYPED, K_WRAP, Obj};
@@ -389,7 +390,7 @@ impl Read<'_> {
             Tag::True | Tag::False => Value::bool(tag == Tag::True),
             Tag::Int => Value::int(read!(self.input.int())),
             Tag::Num => Value::number(read!(self.input.num())),
-            Tag::Str8 | Tag::Str16 => rt.make_units(&read!(self.input.text(tag)).to_vec()),
+            Tag::Str8 | Tag::Str16 => rt.value_str(Chars::Two(&read!(self.input.text(tag)).to_vec())),
             Tag::Big => {
                 let mut mag = Vec::new();
                 let neg = read!(self.input.bigint(&mut mag));

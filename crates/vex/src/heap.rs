@@ -226,6 +226,9 @@ pub struct Heap {
     /// Swept blocks with released pages, for the allocator to take back before it maps a new block.
     reusable: [Vec<Block>; NLIST],
     large: Vec<Block>,
+    /// Counts the marks and the evacuations. A cache of cell addresses outside the heap is valid only while this stays the same: a
+    /// collection may free or move any cell that the cache does not mark (`Realm::value_str`).
+    moves: u32,
     pool: Vec<Block>,
     mapped: usize,
     /// Bytes of the cells that the last collection marked (see [`Heap::marked_bytes`]).
@@ -316,6 +319,7 @@ impl Default for Heap {
             unswept: Default::default(),
             reusable: Default::default(),
             large: Vec::new(),
+            moves: 0,
             pool: Vec::new(),
             mapped: 0,
             marked: 0,
@@ -678,7 +682,14 @@ impl Heap {
     }
 
     /// Begin a collection: finish the sweep of the last cycle, so every mark bit is clear.
+    /// See the field `moves`.
+    #[inline]
+    pub(crate) fn moves(&self) -> u32 {
+        self.moves
+    }
+
     pub fn start_mark(&mut self) {
+        self.moves = self.moves.wrapping_add(1);
         // The marker reads every live cell: the window ends. Only the idle collection that moves cells uses what it saw.
         if self.watch_since.is_some() {
             self.watch_end(self.pinning);
@@ -1252,6 +1263,7 @@ impl Heap {
     /// object: the hash of an object key is its address, so the caller fixes their tables ([`moved`] says which keys moved). The caller
     /// fixes nothing else: every other place that holds an address is pinned. Call [`Heap::evac_done`] after that.
     pub(crate) fn evacuate(&mut self, shapes: &crate::cell::Shapes, min_gain: usize, colls: &mut Vec<NonNull<u8>>) -> (EvacStats, Option<Moving>) {
+        self.moves = self.moves.wrapping_add(1);
         self.pinning = false;
         for b in std::mem::take(&mut self.quarantine) {
             self.unmap(b);
