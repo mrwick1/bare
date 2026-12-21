@@ -155,6 +155,33 @@ fn error_result(text: impl Into<String>) -> Value {
     json!({"content": [{"type": "text", "text": text.into()}], "isError": true})
 }
 
+thread_local! {
+    /// Where the last panic on this thread was, and its message when the code wrote it as a fixed text.
+    static PANIC_AT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`. A panic becomes an error reply that names the file, line and column of the panic, so that a report points at the code.
+/// A message formatted at run time can hold page or typed text, so only a fixed message (`&'static str`) goes into the reply.
+fn guarded(f: impl FnOnce() -> Value) -> Value {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let mut at = info.location().map_or("an unknown place".to_string(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+            if let Some(m) = info.payload().downcast_ref::<&'static str>() {
+                at = format!("{at}: {m}");
+            }
+            PANIC_AT.with(|p| *p.borrow_mut() = Some(at));
+            default(info);
+        }));
+    });
+    PANIC_AT.with(|p| p.borrow_mut().take());
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        let at = PANIC_AT.with(|p| p.borrow_mut().take()).unwrap_or_else(|| "an unknown place".to_string());
+        error_result(format!("internal error: the call panicked at {at}"))
+    })
+}
+
 fn main() {
     let _monitor = bare_observe::process::Process::from_env(false).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
     if std::env::args().nth(1).as_deref() == Some("--stats") {
@@ -510,9 +537,11 @@ fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<Sync
     bare_drive::run::enable_popup_callbacks();
     let mut server = Server { shared: shared.clone(), live: HashMap::new(), queue };
     if let Some(t) = tab {
-        server.begin_tab(&name, t);
+        // The opener names the tab once it hears back: by then `sessions` lists it with its address, and may ask it.
+        let (done, r) = server.begin_tab(&name, t);
         server.publish(&name, &url);
         busy.fetch_sub(1, Ordering::SeqCst);
+        let _ = done.send(r);
     }
     loop {
         let job = if server.live.is_empty() {
@@ -588,9 +617,9 @@ impl Server {
         } else {
             job.started = true;
             set_cancel(Some(job.cancel.clone()));
-            let r = catch_unwind(AssertUnwindSafe(|| self.call(&job.params)));
+            let r = guarded(|| self.call(&job.params));
             set_cancel(None);
-            r.unwrap_or_else(|_| error_result("internal error: the call panicked"))
+            r
         };
         // `busy` drops before the reply is sent, so a client that has the reply sees an idle session.
         if let Some(b) = busy {
@@ -831,7 +860,8 @@ impl Server {
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
         let bare = |u: &str| u.split('#').next().unwrap_or("").trim_end_matches('/').to_string();
-        if ok && bare(&end) != bare(url) {
+        // No address yet: the document is still on its way, and the `not ready` note says so.
+        if ok && !end.is_empty() && bare(&end) != bare(url) {
             let to = self.live_mut(args)?.red.clean(&bare_drive::run::safe_url(&end));
             if args.get("compact").and_then(Value::as_bool) == Some(true) {
                 rep.push_str(&format!("\nredirected: {to}"));
@@ -972,6 +1002,9 @@ impl Server {
         // A `timeout` line lasts only for this call: the next call starts from the default of the session, or from `timeout_ms`.
         let limit = args.get("timeout_ms").and_then(Value::as_u64).map_or(live.opt.timeout, Duration::from_millis);
         live.session.set_timeout(limit);
+        // The compact reply has no failure picture.
+        let short = args.get("compact").and_then(Value::as_bool) == Some(true);
+        live.session.fail_shot = !short;
         for s in &mut list {
             s.line += live.lines;
         }
@@ -987,7 +1020,7 @@ impl Server {
         }
         let failure = live.session.rep.failure.as_ref().map(|(_, f, _)| (f.kind, f.message.clone()));
         let ok = failure.is_none();
-        let text = if args.get("compact").and_then(Value::as_bool) == Some(true) {
+        let text = if short {
             compact(&live.session.drain(), &live.red)
         } else {
             with_out(live.session.drain().json(&live.red), &live.opt, false)
@@ -1622,8 +1655,9 @@ impl Server {
         }
         let q = |t: &str| format!("{t:?}");
         let need = |what: &str| if target.is_empty() { Err(format!("op {what} needs ref (or loc)")) } else { Ok(()) };
+        let force = if args.get("force").and_then(Value::as_bool) == Some(true) && matches!(op, "click" | "dblclick" | "press") && !target.is_empty() { " force" } else { "" };
         let line = match op {
-            "click" => need("click").map(|_| format!("click {target}"))?,
+            "click" => need("click").map(|_| format!("click {target}{force}"))?,
             "type" | "fill" => need(op).map(|_| {
                 let last = op == "fill" && args.get("last_key").and_then(Value::as_bool) == Some(true);
                 format!("{op} {target} {}{}", q(text), if last { " keys=last" } else { "" })
@@ -1634,7 +1668,7 @@ impl Server {
                 if opts.is_empty() { return Err("op select needs text (the option label or value) or options".to_string()) }
                 Ok(format!("select {target} {}", opts.iter().map(|o| q(o)).collect::<Vec<_>>().join(" ")))
             })?,
-            "check" | "uncheck" | "hover" | "dblclick" => need(op).map(|_| format!("{op} {target}"))?,
+            "check" | "uncheck" | "hover" | "dblclick" => need(op).map(|_| format!("{op} {target}{}", if op == "dblclick" { force } else { "" }))?,
             "drag" => need("drag").and_then(|_| {
                 let to = match (args.get("to_ref").and_then(Value::as_str), args.get("to_loc").and_then(Value::as_str)) {
                     (Some(r), _) => format!("ref={}", r.trim()),
@@ -1648,7 +1682,7 @@ impl Server {
                 if files.is_empty() { return Err("op upload needs files (an array of local paths)".to_string()) }
                 Ok(format!("upload {target} {}", files.iter().map(|f| q(f)).collect::<Vec<_>>().join(" ")))
             })?,
-            "press" => format!("press {}{}", if target.is_empty() { String::new() } else { format!("{target} ") }, args.get("key").and_then(Value::as_str).unwrap_or(if text.is_empty() { "Enter" } else { text })),
+            "press" => format!("press {}{}{force}", if target.is_empty() { String::new() } else { format!("{target} ") }, args.get("key").and_then(Value::as_str).unwrap_or(if text.is_empty() { "Enter" } else { text })),
             "scroll" => {
                 let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(600.0);
                 if target.is_empty() { format!("scroll page {dy}") } else { format!("scroll {target} {dy}") }
@@ -1720,10 +1754,12 @@ impl Server {
         } else {
             // No snapshot waits for the page, so let a started navigation finish before the URL check (#382). One tick starts a
             // navigation that the action queued (a link), or a request (a form that a script sends). Without either, a busy page (a
-            // timer that always runs) would hold each action up to the 300 ms bound of `settle`.
-            self.live_mut(args)?.session.with_refs(|p, _| {
+            // timer that always runs) would hold each action up to the 300 ms bound of `settle`. An action that already landed on a new
+            // address waited for its `load` in the step: requests that the new page sent after it do not hold the action (OFS-18).
+            let from = before.clone();
+            self.live_mut(args)?.session.with_refs(move |p, _| {
                 p.tick();
-                if p.loading() || p.browser().is_some_and(|b| b.pending_fetches() > 0) {
+                if p.loading() || (p.url() == from && p.browser().is_some_and(|b| b.pending_fetches() > 0)) {
                     snap::settle(p);
                 }
             })?;
@@ -1850,8 +1886,8 @@ impl Server {
         }
     }
 
-    /// The first load of a tab, on its own thread. Reports the result to the opener. A failed load leaves no session.
-    fn begin_tab(&mut self, name: &str, t: Tab) {
+    /// The first load of a tab, on its own thread. Gives the result for the opener, and where to send it. A failed load leaves no session.
+    fn begin_tab(&mut self, name: &str, t: Tab) -> (mpsc::Sender<Result<(), String>>, Result<(), String>) {
         let Tab { opt, red, vars, state, url, opener, done } = t;
         let mut session = Session::new(&opt);
         if let Some(opener) = opener {
@@ -1875,7 +1911,7 @@ impl Server {
                 Err(r)
             }
         };
-        let _ = done.send(r);
+        (done, r)
     }
 
     /// Read, set or clear the cookies, `localStorage` or `sessionStorage` of a session. Values go through the redactor.
@@ -2273,7 +2309,7 @@ fn tools() -> Value {
     let syntax = "Step lines: open URL, goto URL, reload, click LOC, type LOC \"text\" (key by key), \
         fill LOC \"text\" [keys=last] (one edit; keys=last: last character as a key), \
         select LOC \"label\" [\"more\"], check LOC, uncheck LOC, hover LOC, dblclick LOC, drag LOC to LOC, upload LOC \"path\", \
-        press [LOC] KEY, scroll LOC|page DY, \
+        press [LOC] KEY, (click|dblclick|press LOC ...) force (aria-disabled), scroll LOC|page DY, \
         expect LOC visible|hidden|enabled|disabled|checked|unchecked|focused|count N|text=\"x\"|value~\"x\", \
         expect url=\"x\"|url~\"x\"|title=\"x\"|title~\"x\", expect js \"expression\", expect cookie NAME [absent|value=\"x\"], \
         cookie set NAME VALUE, shot NAME, timeout MS, \
@@ -2300,7 +2336,7 @@ fn tools() -> Value {
         },
         {
             "name": "open",
-            "description": "Start a live session: load URL: http(s), about:blank, data: (write %23 for #) or file: (needs --file-root or BARE_FILE_ROOT on the server). A new open starts a new session with only its own options; the old one ends. Emulation options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission). Returns a receipt: ok or the failure, time, script errors, failed requests.",
+            "description": "Start a live session: load URL: http(s), about:blank, data: (write %23 for #) or file: (needs --file-root or BARE_FILE_ROOT on the server). A new open starts a new session with only its own options; the old one ends. Emulation options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals). Returns a receipt: ok or the failure, time, script errors, failed requests.",
             "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (file: needs --file-root or BARE_FILE_ROOT)."}, "profile": {"type": "string", "description": "Profile name or path. Default: default."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: nothing read or saved."}, "state": {"type": "string", "description": "Saved session name to start from."}, "file": {"type": "string", "description": "With state: read the session from this file."}, "snapshot": {"type": "boolean", "description": "Add the snapshot after the receipt."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "report": {"type": "boolean", "description": "The full JSON report instead of the receipt."}, "fresh": {"type": "boolean", "description": "No cache or connections from earlier opens."}})), &["url"]),
         },
         {
@@ -2353,7 +2389,7 @@ fn tools() -> Value {
                 "failure": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "next_action": {"type": "string"}, "input_dispatched": {"type": "string", "enum": ["no", "unknown"]}}, "required": ["code", "message", "next_action", "input_dispatched"]}
             }, "required": ["action_status", "page_status", "verification"]},
             "description": "Act on the live page like a user. Returns a receipt (ok or the failure with a hint, errors, navigation, dialogs; a tab the page opens is \"opened tab: main~2 URL\": use session=main~2, end it with close), then the page changes (lines marked *; a page card after navigation, the whole outline with diff false). Ops: click (one tap with touch emulation), fill (clears, inserts text as one edit), type (clears, one key per character, \\n is Enter), press (key; with ref, on that element), scroll (dy), goto (url), wait (ref until text state: visible, hidden, enabled, checked, text~\"x\"), select (text = option label or value; options: several), drag (to_ref or to_loc), upload (files; a hidden input needs loc css=\"input[type=file]\"). Waits up to open's timeout_ms.",
-            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "corrects": {"type": "string", "description": "A wrong ref from the last ranked find; needs another target and expect."}, "expect": {"type": "string", "description": "Postconditions: expect steps without JavaScript, e.g. expect title=\"Saved\"."}, "op": {"type": "string", "enum": ["click", "fill", "fill_form", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "select: several options."}, "fields": {"type": "object", "description": "fill_form: label or placeholder to value; true or false for a checkbox, radio or switch."}, "files": {"type": "array", "items": {"type": "string"}, "description": "upload: file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "Default accept."}, "prompt_text": {"type": "string", "description": "Answer of a prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "drag target."}, "to_loc": {"type": "string", "description": "drag target locator."}, "loc": {"type": "string", "description": "Locator instead of ref: role=button name=\"Save\", label=\"Email\", css=\"...\"."}, "query": {"type": "string", "description": "Task phrase instead of ref, as in find: acts on a clear match, else fails with candidates."}, "text": {"type": "string", "description": "Text. Date fields: 2026-11-18, 2026-W47, 10:30."}, "last_key": {"type": "boolean", "description": "fill: last character as a key."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "diff": {"type": "boolean", "description": "Default true. False: the whole outline."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
+            "inputSchema": {"type": "object", "properties": {"session": S, "frame": {"type": "string", "description": "Iframe: f1 or f1>f2."}, "corrects": {"type": "string", "description": "A wrong ref from the last ranked find; needs another target and expect."}, "expect": {"type": "string", "description": "Postconditions: expect steps without JavaScript, e.g. expect title=\"Saved\"."}, "op": {"type": "string", "enum": ["click", "fill", "fill_form", "type", "select", "check", "uncheck", "hover", "dblclick", "drag", "upload", "press", "scroll", "goto", "reload", "back", "forward", "wait"]}, "options": {"type": "array", "items": {"type": "string"}, "description": "select: several options."}, "fields": {"type": "object", "description": "fill_form: label or placeholder to value; true or false for a checkbox, radio or switch."}, "files": {"type": "array", "items": {"type": "string"}, "description": "upload: file paths."}, "dialog": {"type": "string", "enum": ["accept", "dismiss"], "description": "Default accept."}, "prompt_text": {"type": "string", "description": "Answer of a prompt."}, "ref": {"type": "string", "description": "e7 from snapshot or find."}, "to_ref": {"type": "string", "description": "drag target."}, "to_loc": {"type": "string", "description": "drag target locator."}, "loc": {"type": "string", "description": "Locator instead of ref: role=button name=\"Save\", label=\"Email\", css=\"...\"."}, "query": {"type": "string", "description": "Task phrase instead of ref, as in find: acts on a clear match, else fails with candidates."}, "text": {"type": "string", "description": "Text. Date fields: 2026-11-18, 2026-W47, 10:30."}, "last_key": {"type": "boolean", "description": "fill: last character as a key."}, "force": {"type": "boolean", "description": "click, dblclick, press: act on an aria-disabled element; a disabled control is still refused."}, "key": {"type": "string"}, "dy": {"type": "number"}, "url": {"type": "string"}, "snapshot": {"type": "boolean", "description": "Default true."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "diff": {"type": "boolean", "description": "Default true. False: the whole outline."}, "mode": {"type": "string", "enum": ["interactive", "all"]}, "max_chars": {"type": "integer"}}, "required": ["op"]},
         },
         {
             "name": "find",
@@ -2385,7 +2421,7 @@ fn tools() -> Value {
         },
         {
             "name": "emulate",
-            "description": "Change the device of the live session: the emulation fields of open (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission) and the size (width, height). Fields you leave out stay; null clears one; reset clears all first. If the reply names user_agent, is_mobile or has_touch in reload_to_apply, reload the page. A new open does not keep it.",
+            "description": "Change the device of the live session: the emulation fields of open (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals) and the size (width, height). Fields you leave out stay; null clears one; reset clears all first. If the reply names user_agent, is_mobile or has_touch in reload_to_apply, reload the page. A new open does not keep it.",
             "inputSchema": {"type": "object", "properties": extend(emulation::emulate_schema(), json!({"session": S})).as_object().expect("object").clone()},
         },
         {
@@ -2450,6 +2486,9 @@ mod wake_tests;
 
 #[cfg(test)]
 mod step_url_tests;
+
+#[cfg(test)]
+mod panic_note_tests;
 
 #[cfg(test)]
 mod dispatch_tests {

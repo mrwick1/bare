@@ -46,6 +46,9 @@ pub struct Emulation {
     /// The permission "geolocation" of every origin: `Some(true)` granted, `Some(false)` denied. `None`: granted when there is a position, else the
     /// decision of the origin in the store, else denied.
     pub geolocation_permission: Option<bool>,
+    /// Track layout shifts and contentful paints from the start of each document (`browser_perf_observer.rs`), so `buffered: true` gives
+    /// those of the load. Not device emulation; it rides here because the session gives it to each document.
+    pub vitals: bool,
 }
 
 /// A position, in degrees and metres.

@@ -287,10 +287,10 @@ impl Page {
 
     /// Is the element disabled: HTML `disabled` (also by a `fieldset`), or `aria-disabled="true"` on it or an ancestor?
     pub fn disabled(&mut self, h: Handle) -> bool {
-        let Some(b) = self.browser() else { return false };
-        if b.is_disabled_control(h.node) {
+        if self.disabled_control(h) {
             return true;
         }
+        let Some(b) = self.browser() else { return false };
         let doc = b.document();
         let doc = doc.borrow();
         let aria = doc.find_atom("aria-disabled");
@@ -302,6 +302,16 @@ impl Page {
             cur = doc.parent(c);
         }
         false
+    }
+
+    /// Is the element a disabled control: HTML `disabled`, also by a `fieldset`? It gets no click, so `force_aria` does not apply.
+    pub fn disabled_control(&mut self, h: Handle) -> bool {
+        self.browser().is_some_and(|b| b.is_disabled_control(h.node))
+    }
+
+    /// The disabled check of `actionable` and `focus`: with `force_aria`, only a disabled control is refused.
+    fn refused_disabled(&mut self, h: Handle) -> bool {
+        if self.force_aria { self.disabled_control(h) } else { self.disabled(h) }
     }
 
     /// The value of an `<input>` or `<textarea>`.
@@ -396,10 +406,19 @@ impl Page {
     /// The point where a user clicks the element, after the checks of the header; scrolls it into view if needed.
     pub fn actionable(&mut self, h: Handle) -> Result<(f64, f64), Refusal> {
         self.visible_box(h)?;
-        if self.disabled(h) {
+        if self.refused_disabled(h) {
             return Err(Refusal::Disabled);
         }
-        self.reveal(h);
+        self.reveal(h, Align::IfNeeded);
+        match self.click_point(h) {
+            // A sticky or fixed bar covers it: center it, as a user scrolls it clear of the bar, and look again.
+            Err(Refusal::Covered { .. }) if self.reveal(h, Align::Center) => self.click_point(h),
+            r => r,
+        }
+    }
+
+    /// The center of the part of `h` in the window, if `h` is topmost there.
+    fn click_point(&mut self, h: Handle) -> Result<(f64, f64), Refusal> {
         let r = self.visible_box(h)?;
         let mut view = (0.0, 0.0);
         self.scroll_with(|g, _| {
@@ -415,19 +434,20 @@ impl Page {
         Ok((x, y))
     }
 
-    /// Bring `h`, or its nearest ancestor with a box when it is an inline element, into view.
-    fn reveal(&mut self, h: Handle) {
+    /// Bring `h`, or its nearest ancestor with a box when it is an inline element, into view with `align` on both axes. True: it moved.
+    fn reveal(&mut self, h: Handle, align: Align) -> bool {
         let moved = self.scroll_with(|g, s| {
             let mut n = h.node;
             while g.client_rect(s, n).is_none() && let Some(p) = g.doc.parent(n) {
                 n = p;
             }
-            g.reveal(s, n, Align::IfNeeded, Align::IfNeeded)
+            g.reveal(s, n, align, align)
         });
         if moved {
             self.send_scroll_events();
             self.rehover();
         }
+        moved
     }
 
     /// Is the topmost element at the point `(x, y)` the element `h` or inside it? Else `Covered`.
@@ -497,7 +517,7 @@ impl Page {
     /// window or the box of the iframe, `Covered` when something else than the iframe is topmost there. The page of the frame does not see it.
     pub fn through_frame(&mut self, h: Handle, pt: (f64, f64)) -> Result<(f64, f64), Refusal> {
         self.visible_box(h)?;
-        self.reveal(h);
+        self.reveal(h, Align::IfNeeded);
         let r = self.visible_box(h)?;
         let mut view = (0.0, 0.0);
         self.scroll_with(|g, _| {
@@ -845,7 +865,7 @@ impl Page {
     /// Give the element the focus, as `el.focus()` does, so that a key goes to it. Fails when it is hidden or disabled, or when it takes no focus.
     pub fn focus(&mut self, h: Handle) -> Result<(), Refusal> {
         self.visible_box(h)?;
-        if self.disabled(h) {
+        if self.refused_disabled(h) {
             return Err(Refusal::Disabled);
         }
         if !self.focused(h) {

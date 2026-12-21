@@ -7,6 +7,5 @@ script_tests:149	old engine stops at its call-depth limit; js2 throws RangeError
 script_tests:419	old engine stops at its traversal-depth limit; js2 throws RangeError
 script_tests:402	Error.stack: js2 has none
 script_tests:418	Function.prototype.toString of a script function: js2 gives "[native code]"
-script_tests:485	toFixed(2) of -0.0001: js2 loses the sign of "-0.00"
 script_tests:496	self: the old engine has no global self
 script_tests:498	self: the old engine has no global self

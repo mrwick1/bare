@@ -11,8 +11,8 @@
 //! - In a prelude, a `{` with no block open ends the prelude. A `}` with no block open ends the rule that is cut (when `nested`).
 //!
 //! The scanner does not copy the tokenizer for the rare cases. It gives `Found::Bail` instead, and the parser reads that rule
-//! with the tokenizer, as before: an escape in the block, an escape next to a `(` (it could make the name `url`), or a nesting
-//! of more than 64 blocks. A wrong answer here would move the edge of a rule, so every rule that the scanner is not sure about
+//! with the tokenizer, as before: an escape in the block, an escape next to a `(` (it could make the name `url`), a `{ }` block
+//! in the block (CSS nesting), or a nesting of more than 64 blocks. A wrong answer here would move the edge of a rule, so every rule that the scanner is not sure about
 //! goes the slow way.
 
 /// What the scanner found for the rule that starts at `start`.
@@ -139,7 +139,8 @@ pub(crate) fn rule(text: &str, start: usize, nested: bool) -> Found {
                         }
                     }
                 }
-                if depth == DEPTH {
+                if depth == DEPTH || (c == b'{' && depth == 1 && body_start != 0) {
+                    // A `{` in the block of the rule: a rule nested in it, which the parser reads (`a { @media (x) { ... } }`).
                     return Found::Bail;
                 }
                 stack[depth] = match c {

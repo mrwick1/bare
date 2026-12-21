@@ -75,7 +75,7 @@ The card reads the rows that `format()` built, so every ref in it is minted and 
 
 The card counts as the baseline of the next diff: all rows are marked as delivered. So `act` after it gives a diff, and `snapshot since=d2:1` gives `no change`. The outline is not read from the card; the agent calls `snapshot` for it, and that call carries no `*` marks.
 
-An `act` that is the first observation of a page (no earlier snapshot, reset `no_baseline`) keeps the outline: it is not known to be a navigation.
+An `act` that is the first observation of a page (no earlier snapshot, reset `no_baseline`) gives the card too. `on_nav: "outline"` or `diff: false` gives the outline.
 
 ## Not done here
 

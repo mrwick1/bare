@@ -368,9 +368,11 @@ impl<E: Eng> Dom<E> {
         }
         let found = {
             let doc = self.doc.borrow();
-            let mut up = node;
-            while let Some(p) = doc.parent(up) {
+            // Shadow-including: a node of a shadow tree is connected when its host is. A script of a shadow tree never runs; an iframe of one loads.
+            let (mut up, mut shadow) = (node, false);
+            while let Some(p) = doc.parent_or_host(up) {
                 it.charge_o(1)?;
+                shadow |= doc.parent(up).is_none();
                 up = p;
             }
             if up != doc.root() {
@@ -378,20 +380,21 @@ impl<E: Eng> Dom<E> {
             }
             let (script, template, iframe) = (doc.find_atom("script"), doc.find_atom("template"), doc.find_atom("iframe"));
             let mut found = Vec::new();
-            let mut stack = vec![node];
-            while let Some(n) = stack.pop() {
+            let mut stack = vec![(node, shadow)];
+            while let Some((n, shadow)) = stack.pop() {
                 it.charge_o(1)?;
                 if let NodeData::Element { name, .. } = *doc.data(n) {
-                    if (Some(name) == script || Some(name) == iframe) && !doc.is_foreign(n) {
+                    if (Some(name) == script && !shadow || Some(name) == iframe) && !doc.is_foreign(n) {
                         found.push(n);
                     }
                     if Some(name) == template && !doc.is_foreign(n) {
                         continue;
                     }
                 }
+                stack.extend(doc.shadow_root(n).map(|r| (r, true)));
                 let mut c = doc.last_child(n);
                 while let Some(k) = c {
-                    stack.push(k);
+                    stack.push((k, shadow));
                     c = doc.prev_sibling(k);
                 }
             }
@@ -852,6 +855,7 @@ impl<E: Eng> Browser<E> {
             split: live && dom.scripts.split.get(),
             step: 0,
             waiting: false,
+            held: false,
         };
         let stop = run.go();
         let mut res = run.park();
@@ -932,6 +936,7 @@ impl<E: Eng> Browser<E> {
             split,
             step: p.step,
             waiting: p.waiting,
+            held: false,
         };
         let stop = run.resume(steps).err().unwrap_or(Stop::Settled);
         let mut res = run.park();
@@ -976,15 +981,9 @@ impl<E: Eng> Browser<E> {
         self.live_work_of(true)
     }
 
-    /// Live: the parser of a split document waits for a download before `DOMContentLoaded`. Its turns run no task until the download
-    /// is in, so a task that is due is not work until then.
-    pub(crate) fn tasks_held(&self) -> bool {
-        self.dom.scripts.parse.borrow().as_ref().is_some_and(|p| p.waiting && p.step <= p.items.iter().filter(|i| i.timing != Timing::Async).count() + 1)
-    }
-
     /// `live_work`; with `streams` false an open event stream is not work: it can stay open for as long as the page lives.
     pub(crate) fn live_work_of(&self, streams: bool) -> Option<bool> {
-        if self.dom.popup.pending() && !self.tasks_held() {
+        if self.dom.popup.pending() {
             return Some(true);
         }
         let s = &self.dom.scripts;
@@ -1214,6 +1213,8 @@ struct Run<'a, E: Eng> {
     step: usize,
     /// The split document stopped for a download (`live_work` then waits for the network).
     waiting: bool,
+    /// The rounds run while a parsed script is on its way (`rounds_held`): `load` waits for the parser.
+    held: bool,
 }
 
 /// What a split document keeps from one turn to the next (the fields of `Run` with the same names).
@@ -1806,7 +1807,10 @@ impl<E: Eng> Run<'_, E> {
             // The sheets and preloads that the last script added start before the document waits.
             self.feed_if_ran()?;
             self.waiting = self.pending(&p);
-            if self.waiting || self.sliced() {
+            if self.waiting {
+                return self.rounds_held(&p);
+            }
+            if self.sliced() {
                 return Err(Stop::Settled);
             }
             // The page is pre-parsed. A custom element after the script that defined it is upgraded when the parser would reach it.
@@ -1827,7 +1831,10 @@ impl<E: Eng> Run<'_, E> {
             // The sheets and preloads that the last script added start before the document waits.
             self.feed_if_ran()?;
             self.waiting = self.pending(&p);
-            if self.waiting || self.sliced() {
+            if self.waiting {
+                return self.rounds_held(&p);
+            }
+            if self.sliced() {
                 return Err(Stop::Settled);
             }
             self.step += 1;
@@ -1848,6 +1855,17 @@ impl<E: Eng> Run<'_, E> {
             self.async_queue.extend(items.iter().filter(|p| p.timing == Timing::Async));
         }
         self.rounds()
+    }
+
+    /// A parsed script is on its way: the parser waits for it, the event loop does not (the timers, the promise jobs, the replies and
+    /// the async scripts run, as in a browser). `load` waits for the parser. A sheet pass in the rounds clears `net.waits`: the wait for
+    /// `p` is asked again after them, so `live_work` sees when its download is in.
+    fn rounds_held(&mut self, p: &Parsed) -> Flow {
+        self.held = true;
+        let r = self.rounds();
+        self.held = false;
+        self.waiting = self.pending(p);
+        r
     }
 
     /// `BARE_NET_TRACE` only: run the probe script of the trace once, and mark the first round where it is true.
@@ -1879,7 +1897,7 @@ impl<E: Eng> Run<'_, E> {
             self.budget()?;
             self.feed_if_ran()?;
             let mut did = 0usize;
-            if !self.loaded && self.async_queue.is_empty() && self.dom.scripts.external.borrow().is_empty() && self.net.waits.is_empty() && self.dom.kids.loaded(&self.dom) {
+            if !self.loaded && !self.held && self.async_queue.is_empty() && self.dom.scripts.external.borrow().is_empty() && self.net.waits.is_empty() && self.dom.kids.loaded(&self.dom) {
                 self.loaded = true;
                 self.set_ready(2)?;
                 self.dom.load_times.borrow_mut().complete = self.dom.now_ms();
