@@ -59,6 +59,8 @@ fn a_block_four_fifths_full_stays() {
 }
 
 #[test]
+// Under Miri the few cells do not fill a whole block, so its fill is not two thirds.
+#[cfg_attr(miri, ignore)]
 fn a_lower_cutoff_keeps_a_block_two_thirds_full() {
     let mut vm = vm_filled(2, 3);
     vm.realm.heap.evac_cut = 50;
