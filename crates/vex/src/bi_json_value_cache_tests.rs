@@ -39,3 +39,12 @@ fn values_keep_their_units() {
     assert_eq!(s(rt, v[0]), "été".encode_utf16().collect::<Vec<_>>());
     assert_eq!(s(rt, v[1]), "😀".encode_utf16().collect::<Vec<_>>());
 }
+
+#[test]
+fn equal_long_values_share_one_cell() {
+    let mut vm = load("").unwrap();
+    let long = "x".repeat(3000);
+    let v = parsed(&mut vm.realm, &format!(r#"["{long}","{long}","{long}y"]"#));
+    assert_eq!(v[0].bits(), v[1].bits());
+    assert_ne!(v[0].bits(), v[2].bits());
+}

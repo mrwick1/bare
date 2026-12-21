@@ -9,8 +9,9 @@ use crate::interp_rt::{ErrKind, R, Realm};
 use crate::string::{Chars, Str};
 use crate::value::Value;
 
-/// The longest string, in units, that [`Realm::value_str`] keeps.
-const VALUE_STR_MAX: usize = 256;
+/// The longest string, in units, that [`Realm::value_str`] keeps. Teams workers read the same records of 2,000 to 3,300 units
+/// five or six times through clones (docs/internal/goal-750.md, round 5). A lookup hashes the units once; the new cell keeps the hash.
+const VALUE_STR_MAX: usize = 8192;
 /// The slots of the cache: 32 KiB.
 const VALUE_STRS: usize = 4096;
 
