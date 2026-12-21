@@ -34,7 +34,7 @@
 //! takes cells from an armed or cold block.
 //!
 //! Evacuation (`docs/internal/design-read-set-memory.md` 3.1, [`Heap::evacuate`]): right after a collection that the host runs between
-//! tasks, the live cells of each block under half full move into new dense blocks, and the old blocks go back. The marker pins the block
+//! tasks, the live cells of each block under [`EVAC_CUTOFF`] percent full move into new dense blocks, and the old blocks go back. The marker pins the block
 //! of each cell whose address a place outside the heap holds (a root, an owner, a weak holder, a prototype of a shape): such a block
 //! never moves. An old cell keeps the address of its copy in its first word until every pointer is rewritten ([`forward`]).
 //!
@@ -84,8 +84,18 @@ const EV_TO: u8 = 4;
 /// The block is under a hotness window ([`Heap::watch_begin`]): `bare_os::cold` holds an entry for it.
 const EV_WATCH: u8 = 8;
 /// In a segregated idle evacuation ([`Heap::evac_seg`]), a block under this percent full is a candidate when it holds a cold cell
-/// (the normal rule is under 50%).
+/// (the normal rule is under [`EVAC_CUTOFF`] percent).
 const SEG_CUTOFF: usize = 85;
+/// A block under this percent full is a candidate of an evacuation. At 50% an idle re-compaction left Teams heaps at 1.27-1.36 x
+/// their live bytes; at 75% they stay at 1.20-1.24 x, 26 MiB less at idle end, with the same pauses (docs/internal/goal-750.md,
+/// round 3). 90% gave only 7 MiB more.
+const EVAC_CUTOFF: usize = 75;
+
+/// The evacuation cutoff from `BARE_EVAC_CUT`: a percent from 1 to 100, else [`EVAC_CUTOFF`]. The switch lets a user go back to 50
+/// without a new build.
+pub(crate) fn evac_cut(v: Option<&str>) -> usize {
+    v.and_then(|v| v.parse().ok()).filter(|p| (1..=100).contains(p)).unwrap_or(EVAC_CUTOFF)
+}
 /// The sources of a pin ([`pin`]): what holds the address of the cell outside the heap. [`EvacStats::pin_src`] counts bytes by source.
 pub(crate) const PIN_STACK: u8 = 0;
 pub(crate) const PIN_PERSIST: u8 = 1;
@@ -243,6 +253,8 @@ pub struct Heap {
     /// Poison mode: [`Heap::evacuate`] fills each emptied block with [`POISON`] and keeps it mapped until the next evacuation, so a
     /// pointer that the fix-up missed reads poison.
     pub(crate) poison: bool,
+    /// The evacuation cutoff in percent ([`evac_cut`]).
+    pub(crate) evac_cut: usize,
     quarantine: Vec<Block>,
     /// The blocks that the running evacuation emptied, until [`Heap::evac_done`].
     emptied: Vec<Block>,
@@ -270,7 +282,7 @@ pub struct Heap {
 /// What one [`Heap::evacuate`] found and did. Bytes of blocks are resident bytes (pages that are not released).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvacStats {
-    /// Blocks under half full with a live cell (in a segregated evacuation also the blocks under [`SEG_CUTOFF`] percent that hold a cold cell), and their bytes.
+    /// Blocks under [`EVAC_CUTOFF`] percent full with a live cell (in a segregated evacuation also the blocks under [`SEG_CUTOFF`] percent that hold a cold cell), and their bytes.
     pub sparse: usize,
     pub sparse_bytes: usize,
     /// Of those, the blocks that a pin or a fixed cell (an atom, a symbol) kept in place, and their bytes.
@@ -320,6 +332,7 @@ impl Default for Heap {
             touched: Vec::new(),
             pinning: false,
             poison: cfg!(debug_assertions) || std::env::var_os("BARE_EVAC_POISON").is_some_and(|v| v == "1"),
+            evac_cut: evac_cut(std::env::var("BARE_EVAC_CUT").ok().as_deref()),
             quarantine: Vec::new(),
             emptied: Vec::new(),
             pin_log: false,
@@ -1234,7 +1247,7 @@ unsafe fn cold_live(b: Block) -> usize {
 impl Heap {
     /// Move the live cells of the sparse blocks into new dense blocks and give the old blocks back (see the module comment). Call it right
     /// after a collection with [`Heap::pinning`] set, before any allocation: the mark bits of that collection name the live cells. A
-    /// block is a candidate when it is under half full, no pin holds it, and it holds no atom or symbol (tables outside the heap hold
+    /// block is a candidate when it is under [`EVAC_CUTOFF`] percent full, no pin holds it, and it holds no atom or symbol (tables outside the heap hold
     /// their addresses). Nothing moves unless the candidates give back at least `min_gain` bytes net. `colls` gets each `Map` and `Set`
     /// object: the hash of an object key is its address, so the caller fixes their tables ([`moved`] says which keys moved). The caller
     /// fixes nothing else: every other place that holds an address is pinned. Call [`Heap::evac_done`] after that.
@@ -1271,7 +1284,7 @@ impl Heap {
                 }
                 // A segregated evacuation also takes a fuller block when it holds a cold cell: the cold cell leaves its hot neighbours.
                 // SAFETY: the marks name live cells of this block.
-                if live * 2 >= cells && !(seg && live * 100 < cells * SEG_CUTOFF && unsafe { cold_live(b) } > 0) {
+                if live * 100 >= cells * self.evac_cut && !(seg && live * 100 < cells * SEG_CUTOFF && unsafe { cold_live(b) } > 0) {
                     continue;
                 }
                 let used = (FIRST + cells * cell).div_ceil(PAGE);
@@ -1684,6 +1697,10 @@ mod cold_tests;
 #[cfg(test)]
 #[path = "heap_evac_tests.rs"]
 mod evac_tests;
+
+#[cfg(test)]
+#[path = "heap_evac_cutoff_tests.rs"]
+mod evac_cutoff_tests;
 
 #[cfg(test)]
 #[path = "heap_evac_roots_tests.rs"]

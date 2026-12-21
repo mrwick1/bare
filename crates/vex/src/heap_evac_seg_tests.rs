@@ -82,7 +82,7 @@ fn cells_that_the_window_did_not_see_go_to_cold_blocks() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn without_a_window_nothing_is_separated_and_the_cutoff_is_half() {
+fn without_a_window_nothing_is_separated_and_the_cutoff_is_normal() {
     let mut vm = vm_with("");
     vm.realm.heap.evac_seg = true;
     let st = evacuate(&mut vm);
@@ -96,18 +96,18 @@ fn without_a_window_nothing_is_separated_and_the_cutoff_is_half() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_fuller_block_with_a_cold_cell_moves_only_in_a_segregated_evacuation() {
-    // Two of three objects live: the blocks of their class are about two thirds full, over the normal cutoff of one half.
-    let src = "var a = [], b = []; for (var i = 0; i < NN; i++) { a.push({ u: i }); b.push({ u: i }); ({ u: i }); }";
+    // Four of five objects live: the blocks of their class are about 80% full, over the normal cutoff (75%) and under `SEG_CUTOFF`.
+    let src = "var a = [], b = []; for (var i = 0; i < NN; i++) { a.push({ u: i }); b.push({ u: i }); a.push({ u: i }); b.push({ u: i }); ({ u: i }); }";
     let (mut plain, mut seg) = (vm_with(src), vm_with(src));
     let p = evacuate(&mut plain);
     seg.realm.heap.evac_seg = true;
     assert!(seg.realm.heap.watch_begin());
-    run(&mut seg, "var warm = 0; for (var i = 0; i < NN / 4; i++) warm += a[i].u + b[i].u;");
+    run(&mut seg, "var warm = 0; for (var i = 0; i < NN / 2; i++) warm += a[i].u + b[i].u;");
     let s = evacuate(&mut seg);
     assert_eq!(p.cold_bytes, 0);
     assert!(s.cold_bytes > 0, "{s:?}");
     assert!(s.moved_cells > p.moved_cells, "the fuller blocks moved too: {} against {}", s.moved_cells, p.moved_cells);
-    run(&mut seg, "var r = 0; for (var i = 0; i < NN; i++) r += a[i].u - b[i].u; var ok = r === 0 && a[NN - 1].u === NN - 1;");
+    run(&mut seg, "var r = 0; for (var i = 0; i < 2 * NN; i++) r += a[i].u - b[i].u; var ok = r === 0 && a[2 * NN - 1].u === NN - 1;");
     assert_eq!(seg.global_text("ok"), "true");
 }
 
