@@ -12,7 +12,7 @@
 //! `digest(algorithm, data)` hashes with SHA-1, SHA-256, SHA-384 or SHA-512 (`bare_tls`), a name or `{name}`, ASCII
 //! case-insensitive. It copies the bytes of an ArrayBuffer, a typed array or a DataView when it is called, and resolves
 //! with a new ArrayBuffer. An unknown name rejects with `NotSupportedError`; bad data rejects with `TypeError`. AES-GCM, AES-CBC
-//! and HKDF keys are in `browser_subtle.rs`. `sign`, `verify`, `wrapKey` and `unwrapKey` reject with `NotSupportedError`.
+//! and HKDF keys are in `browser_subtle.rs`. `sign`, `verify` and `unwrapKey` reject with `NotSupportedError`.
 //!
 //! `navigator`: getters on `Navigator.prototype` with fixed values (`USER_AGENT` is the one place of the string).
 //! `userAgentData` (WICG UA Client Hints) has `brands` (a frozen array), `mobile` and `platform`, `toJSON()` of these three, and
@@ -413,9 +413,8 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Made<E>> {
             op(d, s, sp, name, len, h)?;
         }
     }
-    for (name, len) in [("wrapKey", 4), ("unwrapKey", 7)] {
-        op(d, s, sp, name, len, subtle_unsupported)?;
-    }
+    op(d, s, sp, "wrapKey", 4, crate::browser_subtle::wrap_key)?;
+    op(d, s, sp, "unwrapKey", 7, subtle_unsupported)?;
     let kp = proto(d, s, op_, "CryptoKey")?;
     for (name, h) in [("type", crate::browser_subtle::key_type as HS<E>), ("extractable", crate::browser_subtle::key_extractable), ("algorithm", crate::browser_subtle::key_algorithm), ("usages", crate::browser_subtle::key_usages)] {
         getter(d, s, kp, name, h)?;
