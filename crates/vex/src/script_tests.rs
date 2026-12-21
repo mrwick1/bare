@@ -482,7 +482,7 @@ fn number_boolean_math_and_global_functions() {
     check_builtins(&[
         ("var r = Number('12') + Number('') + Number(null) + Number(true) + Number([5]) + ',' + Number(undefined) + ',' + Number('x') + ',' + Number();", "r", "18,NaN,NaN,0"),
         ("var r = (255).toString(16) + ',' + (255).toString(2) + ',' + (-255).toString(36) + ',' + (0.5).toString(2) + ',' + (10).toString() + ',' + (1.5).toString();", "r", "ff,11111111,-73,0.1,10,1.5"),
-        ("var r = (1.005).toFixed(2) + ',' + (2).toFixed(2) + ',' + (-0.0001).toFixed(2) + ',' + (123.456).toFixed(1) + ',' + (0).toFixed(0);", "r", "1.00,2.00,0.00,123.5,0"),
+        ("var r = (1.005).toFixed(2) + ',' + (2).toFixed(2) + ',' + (-0.0001).toFixed(2) + ',' + (123.456).toFixed(1) + ',' + (0).toFixed(0);", "r", "1.00,2.00,-0.00,123.5,0"),
         ("var r = Number.isInteger(5) + ',' + Number.isInteger(5.5) + ',' + Number.isInteger('5') + ',' + Number.isFinite(1 / 0) + ',' + Number.isNaN(NaN) + ',' + Number.isNaN('x') + ',' + Number.isSafeInteger(2 ** 53) + ',' + Number.MAX_SAFE_INTEGER;", "r", "true,false,false,false,true,false,false,9007199254740991"),
         ("var r = parseInt('42px') + ',' + parseInt('0x1f') + ',' + parseInt('  -7') + ',' + parseInt('z', 36) + ',' + parseInt('101', 2) + ',' + parseInt('x') + ',' + parseInt('3.9') + ',' + parseInt('') + ',' + parseInt('12', 1);", "r", "42,31,-7,35,5,NaN,3,NaN,NaN"),
         ("var r = parseFloat('3.14abc') + ',' + parseFloat('.5') + ',' + parseFloat('-1e3x') + ',' + parseFloat('abc') + ',' + parseFloat('1e') + ',' + parseFloat('Infinity') + ',' + Number.parseFloat('2.5') + ',' + Number.parseInt('8');", "r", "3.14,0.5,-1000,NaN,1,Infinity,2.5,8"),

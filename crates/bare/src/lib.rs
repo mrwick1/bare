@@ -67,6 +67,8 @@ mod page_textarea_scroll_tests;
 #[cfg(test)]
 mod page_pseudo_style_tests;
 #[cfg(test)]
+mod page_field_order_tests;
+#[cfg(test)]
 mod browser_rects_pseudo_tests;
 #[cfg(test)]
 mod browser_rects_fixed_tests;
@@ -74,6 +76,8 @@ mod browser_rects_fixed_tests;
 mod page_live_events_tests;
 #[cfg(test)]
 mod page_live_iframe_tests;
+#[cfg(test)]
+mod page_live_slow_script_tests;
 #[cfg(test)]
 mod shell_pages_tests;
 #[cfg(test)]
@@ -458,6 +462,8 @@ mod browser_elements_tests;
 mod browser_mutation_tests;
 #[cfg(test)]
 mod browser_intersection_tests;
+#[cfg(test)]
+mod browser_vitals_tests;
 #[cfg(test)]
 mod browser_sticky_tests;
 #[cfg(test)]

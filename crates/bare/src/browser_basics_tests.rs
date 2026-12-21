@@ -93,6 +93,18 @@ fn post_message_queues_a_message_event_for_a_later_task() {
 }
 
 #[test]
+fn a_delivered_message_event_is_trusted() {
+    big(|| {
+        let mut b = page("<body></body>", "http://127.0.0.1:9/app");
+        js(&mut b, "var seen = []; addEventListener('message', function (e) { seen.push(e.isTrusted) }); postMessage(1, '*'); var c = new MessageChannel(); c.port1.onmessage = function (e) { seen.push(e.isTrusted) }; c.port2.postMessage(2);");
+        b.run_scheduled_tasks(10).unwrap();
+        assert_eq!(js(&mut b, "seen.join()"), "true,true");
+        // An event that a script makes and dispatches stays untrusted.
+        assert_eq!(js(&mut b, "var u; addEventListener('message', function (e) { u = e.isTrusted }); dispatchEvent(new Event('message')); String(u)"), "false");
+    });
+}
+
+#[test]
 fn post_message_clones_the_message() {
     big(|| {
         let mut b = page("<body></body>", "http://127.0.0.1:9/app");

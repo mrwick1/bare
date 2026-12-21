@@ -38,7 +38,7 @@ use crate::browser_navigation_storage::{OriginItems, Permission, StorageState, W
 use bare_net::cookie::{Cookie, SameSite};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The name of the profile that an entry point opens when it is given none.
@@ -55,7 +55,22 @@ const CACHES: (&str, &[u8; 8]) = ("caches.bin", b"barecs01");
 #[derive(Clone)]
 pub struct Profile {
     dir: PathBuf,
-    _lock: Arc<std::fs::File>,
+    _lock: Arc<Lock>,
+}
+
+/// The lock files that this process holds. On Windows the OS lock blocks reads of the file by another handle, so a refused
+/// open finds a holder in this process here, not in the file.
+static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+struct Lock {
+    _file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != self.path);
+    }
 }
 
 /// Why `Profile::open` failed.
@@ -86,7 +101,7 @@ impl Profile {
         if matches!(name, "" | "." | "..") {
             return Err(format!("profile {name:?}: not a profile name"));
         }
-        let data = data.ok_or_else(|| format!("profile {name}: no data directory (BARE_DATA_DIR is empty); give a path"))?;
+        let data = data.ok_or_else(|| format!("profile {name}: no data directory (BARE_DATA_DIR is empty, or unset in a debug or cargo-target build); give a path"))?;
         Ok(data.join("profiles").join(name))
     }
 
@@ -96,15 +111,19 @@ impl Profile {
         bare_os::fs::create_private_dir(dir).map_err(|e| err("make the profile directory", e))?;
         let path = dir.join("profile.lock");
         let mut f = bare_os::fs::open_private(&path).map_err(|e| err("open profile.lock", e))?;
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         match f.try_lock() {
             Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) if held.contains(&path) => return Err(OpenError::Locked(Some(std::process::id()))),
             Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(OpenError::Locked(std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse().ok())));
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(err("lock profile.lock", e)),
         }
         f.set_len(0).and_then(|_| f.write_all(std::process::id().to_string().as_bytes())).map_err(|e| err("write profile.lock", e))?;
-        Ok(Profile { dir: dir.to_path_buf(), _lock: Arc::new(f) })
+        held.push(path.clone());
+        Ok(Profile { dir: dir.to_path_buf(), _lock: Arc::new(Lock { _file: f, path }) })
     }
 
     /// What an entry point opens for `name` (`None`: `default`). The profile `default`, when it is locked or cannot open, gives

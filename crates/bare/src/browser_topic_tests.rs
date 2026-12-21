@@ -62,8 +62,11 @@ pub(crate) fn run(k: &Case) -> String {
     }
     b.set_viewport(400.0, 300.0).unwrap();
     let out = (|| -> Result<String, Error> {
+        // The reader is held by a persistent handle: a task of `advance_time` may collect, and a raw value is not a root.
         let reader = b.run_script(&k.script)?;
+        let reader = b.it.persist_value(reader);
         b.advance_time(400.0, 10_000)?;
+        let reader = b.it.persistent_value(&reader);
         let v = b.it.call_o(reader, <crate::eng_new::New as crate::eng::Eng>::undef(), &[])?;
         Ok(b.it.display(v))
     })();
@@ -107,3 +110,10 @@ macro_rules! topic_test {
 }
 
 pub(crate) use topic_test;
+
+#[test]
+fn the_reader_lives_through_a_collection_in_a_task() {
+    // The timer task allocates enough to collect, then reuses the freed cells: a reader that is not a root dies.
+    let k = &parse("=== c\nsetTimeout(function () { for (var i = 0, a = []; i < 300000; i++) a.push({ i: i }) }, 10); (function () { return 'kept' })\n")[0];
+    assert_eq!(run(k), "kept");
+}

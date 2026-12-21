@@ -184,7 +184,6 @@ fwd! {
     (&mut) fn take_scroll_key() -> Option<ScrollKey>;
     (&mut) fn take_clipboard() -> Option<Vec<(String, Vec<u8>)>>;
     (&mut) fn take_paste_request() -> bool;
-    (&) fn tasks_held() -> bool;
     (&) fn waiting_loads(out: &mut Vec<crate::page::Waiting>);
     (&) fn waiting_requests(out: &mut Vec<crate::page::Waiting>);
 }
