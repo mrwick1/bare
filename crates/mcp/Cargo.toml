@@ -5,6 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# jemalloc gives a long-running page back more of its freed memory than glibc malloc (docs/internal/goal-750.md). Linux only:
+# Windows and macOS keep the system allocator. `--no-default-features` builds without it.
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.8", optional = true }
+
 [dependencies]
 bare-observe = { path = "../observe" }
 bare-drive = { path = "../drive" }

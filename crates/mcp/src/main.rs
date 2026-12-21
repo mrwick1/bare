@@ -22,6 +22,10 @@ mod metrics;
 mod recovery;
 mod scratch;
 
+#[cfg(all(feature = "jemalloc", target_os = "linux"))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use bare_drive::{DownloadState, Downloads};
 use recovery::Failure;
 use bare_drive::locate::{Locator, Text};

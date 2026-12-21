@@ -23,6 +23,10 @@
 //! not use a profile: its tests share a login through its state file. `--profile-mode memory` (with no `--profile`) gives a clean run that reads and
 //! saves no profile.
 
+#[cfg(all(feature = "jemalloc", target_os = "linux"))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use bare_drive::run::{Options, Redactor, private_dir, run_in_with_bundle};
 use bare_drive::suite;
 use std::collections::HashMap;
