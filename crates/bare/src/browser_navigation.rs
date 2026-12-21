@@ -444,7 +444,7 @@ impl<E: Eng> Dom<E> {
                 return;
             }
             let mut up = n;
-            while let Some(p) = doc.parent(up) {
+            while let Some(p) = doc.parent_or_host(up) {
                 up = p;
             }
             if up != doc.root() {

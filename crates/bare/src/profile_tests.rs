@@ -72,6 +72,17 @@ fn a_stale_lock_file_is_taken_over() {
 }
 
 #[test]
+fn a_holder_in_this_process_is_named_when_the_lock_file_cannot_be_read() {
+    let d = dir("unreadable");
+    let _p = Profile::open(&d).unwrap();
+    // On Windows the OS lock blocks reads by another handle. The same happens here when the file does not name a pid.
+    let _ = std::fs::write(d.join("profile.lock"), "");
+    let e = Profile::open(&d).err().unwrap();
+    assert!(matches!(e, OpenError::Locked(Some(pid)) if pid == std::process::id()), "{e}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
 fn a_locked_default_profile_gives_memory_and_another_profile_an_error() {
     let data = dir("pick");
     let (held, note) = Profile::pick(None, Some(&data)).unwrap();

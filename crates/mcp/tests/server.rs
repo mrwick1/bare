@@ -1039,7 +1039,8 @@ fn open_waits_for_a_page_that_fills_its_body_after_a_request() {
 fn open_says_not_ready_when_the_time_limit_passes_on_an_empty_page() {
     let base = common::serve_route(open_pages);
     let mut s = Server::start();
-    let (rep, _) = s.tool("open", json!({"url": format!("{base}/never"), "timeout_ms": 600, "snapshot": true, "on_nav": "outline"}));
+    // The limit leaves time for the page to start its request on a busy machine (up to about 0.6 s seen); the reply comes after 5 s.
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/never"), "timeout_ms": 2000, "snapshot": true, "on_nav": "outline"}));
     let r = rep.as_str().unwrap();
     assert!(r.contains("not ready: body empty after") && r.contains("1 request pending"), "{r}");
 }
@@ -1478,15 +1479,15 @@ fn eval_prints_values_as_compact_json() {
 }
 
 const LATE: &str = "<!doctype html><body><p id=out>none</p>
-<button onclick=\"setTimeout(function(){document.getElementById('out').textContent='confirm=' + confirm('Sure?')}, 50)\">Later</button>
-<button onclick=\"setTimeout(function(){window.open('/b')}, 50)\">Tab later</button>
+<button onclick=\"setTimeout(function(){document.getElementById('out').textContent='confirm=' + confirm('Sure?')}, 1000)\">Later</button>
+<button onclick=\"setTimeout(function(){window.open('/b')}, 1000)\">Tab later</button>
 <button onclick=\"throw new Error('boom')\">Throw</button>
 <button onclick=\"Promise.reject(new Error('nope'))\">Reject</button>
 <button onclick=\"document.getElementById('out').textContent='quiet'\">Quiet</button></body>";
 
-/// Lets the 50 ms timers of `LATE` fire while no call runs.
+/// Lets the 1 s timers of `LATE` fire while no call runs. The timers leave room for an `act` on a busy machine, which ends before they fire.
 fn idle() {
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    std::thread::sleep(std::time::Duration::from_millis(2000));
 }
 
 /// A dialog that a timer opens after `act` returned shows in the next reply, once, with the answer it got (dismiss).
@@ -1871,7 +1872,8 @@ fn find_with_no_match_on_an_idle_page_returns_at_once() {
     let t = std::time::Instant::now();
     let (r, _) = s.tool("find", json!({"css": "table.none"}));
     let ms = t.elapsed().as_millis();
-    assert!(r.as_str().unwrap().starts_with("0 match") && ms < 100, "took {ms} ms: {r}");
+    // Well under the 2 s that a find waits while requests are pending, with room for a busy machine.
+    assert!(r.as_str().unwrap().starts_with("0 match") && ms < 1000, "took {ms} ms: {r}");
 }
 
 /// A paragraph that a click changes, and a button that changes 20 long paragraphs.
@@ -1955,15 +1957,23 @@ fn id_globals_and_document_names_resolve_in_handlers_and_eval() {
     assert!(!error && r == json!("sent hi"), "{r}");
 }
 
-/// Pages for the pending tests (bare #406): a fetch and an XHR that answer late, and a picture that never comes. Each page has text, so
-/// only the request can hold `open`.
+/// Pages for the pending tests (bare #406): a fetch and an XHR that answer late, and a picture that never comes. The picture page has
+/// text, so only the picture could hold `open`. The fetch and XHR pages show their text when the reply comes: a request after `load`
+/// holds `open` only while the body is empty (OFS-18).
 fn pending_pages(_: &str, target: &str, _: &str, _: Option<&str>) -> (u16, &'static str, Vec<u8>) {
     let path = target.split('?').next().unwrap_or("/");
     let page = |inner: &str| (200, "text/html", format!("<!doctype html><title>Pending</title><body><p>Hello</p>{inner}</body>").into_bytes());
+    let empty = |inner: &str| (200, "text/html", format!("<!doctype html><title>Pending</title><body>{inner}</body>").into_bytes());
     match path {
-        "/fetch" => page("<script>fetch('/api?delay=8000')</script>"),
-        "/xhr" => page("<script>var x = new XMLHttpRequest(); x.open('GET', '/api?delay=5000'); x.send()</script>"),
+        "/fetch" => empty("<script>fetch('/api?delay=8000')</script>"),
+        "/late" => {
+            std::thread::sleep(std::time::Duration::from_millis(3000));
+            empty("<p>late</p>")
+        }
+        "/xhr" => empty("<script>var x = new XMLHttpRequest(); x.open('GET', '/api?delay=5000'); x.send()</script>"),
         "/img" => page("<img src='/hang.png' alt='late'>"),
+        "/link" => page("<a href='/beacon'>next</a>"),
+        "/beacon" => page("<script>addEventListener('load', function () { fetch('/api?delay=5000') })</script>"),
         "/api" | "/hang.png" => {
             let ms = target.split("delay=").nth(1).and_then(|d| d.parse().ok()).unwrap_or(20000);
             std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -1978,9 +1988,10 @@ fn not_ready_names_the_pending_request_and_network_and_diagnose_list_it() {
     let base = common::serve_route(pending_pages);
     let mut s = Server::start();
     let t = std::time::Instant::now();
-    let (rep, _) = s.tool("open", json!({"url": format!("{base}/fetch"), "timeout_ms": 600}));
+    // The limit leaves time for the page to start its request on a busy machine (up to about 0.6 s seen); the reply comes after 8 s.
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/fetch"), "timeout_ms": 2000}));
     let r = rep.as_str().unwrap();
-    assert!(r.contains("not ready: still loading after") && r.contains(&format!("1 request pending: fetch GET {base}/api?delay=8000 (")), "{r}");
+    assert!(r.contains("not ready: body empty after") && r.contains(&format!("1 request pending: fetch GET {base}/api?delay=8000 (")), "{r}");
     let (net, _) = s.tool("network", json!({}));
     let net = net.as_str().unwrap().to_string();
     assert!(net.contains(&format!("pending fetch GET {base}/api?delay=8000")), "{net}");
@@ -2000,12 +2011,35 @@ fn not_ready_names_the_pending_request_and_network_and_diagnose_list_it() {
 }
 
 #[test]
+fn a_click_that_navigates_does_not_wait_for_requests_after_load() {
+    let base = common::serve_route(pending_pages);
+    let mut s = Server::start();
+    let (r, error) = s.tool("open", json!({"url": format!("{base}/link"), "snapshot": false}));
+    assert!(!error, "{r}");
+    let t = std::time::Instant::now();
+    let (r, error) = s.tool("act", json!({"op": "click", "loc": "css=\"a\"", "snapshot": false}));
+    assert!(!error && r.as_str().unwrap().contains(&format!("navigated: {base}/beacon")), "{r}");
+    assert!(t.elapsed() < std::time::Duration::from_millis(1500), "the click waited {:?} for a request after load: {r}", t.elapsed());
+}
+
+#[test]
 fn not_ready_names_a_pending_xhr() {
     let base = common::serve_route(pending_pages);
     let mut s = Server::start();
-    let (rep, _) = s.tool("open", json!({"url": format!("{base}/xhr"), "timeout_ms": 600}));
+    // The limit leaves time for the page to start its request on a busy machine; the reply comes after 5 s.
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/xhr"), "timeout_ms": 2000}));
     let r = rep.as_str().unwrap();
     assert!(r.contains(&format!("1 request pending: xhr GET {base}/api?delay=5000 (")), "{r}");
+}
+
+/// The document itself can be on its way at the limit (a slow server, a busy machine): the note names it, and the reply has no redirect.
+#[test]
+fn not_ready_names_a_document_that_is_still_on_its_way() {
+    let base = common::serve_route(pending_pages);
+    let mut s = Server::start();
+    let (rep, _) = s.tool("open", json!({"url": format!("{base}/late"), "timeout_ms": 600}));
+    let r = rep.as_str().unwrap();
+    assert!(r.contains(&format!("1 request pending: document GET {base}/late (")) && !r.contains("redirected"), "{r}");
 }
 
 #[test]
@@ -2165,7 +2199,7 @@ fn a_click_that_a_router_hands_to_a_hidden_link_moves_with_push_state() {
     let (r, _) = s.tool("find", json!({"role": "link", "name": "Issue seven"}));
     let r = r.as_str().unwrap();
     let rf = r.split("[").nth(1).and_then(|x| x.split(']').next()).unwrap_or_else(|| panic!("no ref in {r}")).to_string();
-    let (r, error) = s.tool("act", json!({"op": "click", "ref": rf}));
+    let (r, error) = s.tool("act", json!({"op": "click", "ref": rf, "on_nav": "outline"}));
     let r = r.as_str().unwrap();
     assert!(!error && r.contains(&format!("{base}/issues/7")) && r.contains("heading \"Issue seven is open\""), "{r}");
     let (u, _) = s.tool("eval", json!({"js": "location.pathname"}));
@@ -2295,7 +2329,7 @@ fn a_page_that_reads_meta_content_renders_after_a_click() {
     let mut s = Server::start();
     let (r, e) = s.tool("open", json!({"url": format!("{base}/")}));
     assert!(!e, "{r}");
-    let (r, e) = s.tool("act", json!({"op": "click", "loc": "role=link name=\"First item\""}));
+    let (r, e) = s.tool("act", json!({"op": "click", "loc": "role=link name=\"First item\"", "on_nav": "outline"}));
     let r = r.as_str().unwrap().to_string();
     assert!(!e && r.contains(&format!("navigated: {base}/item")) && !r.contains("atob"), "{r}");
     assert!(r.contains("heading \"Item title\""), "{r}");
@@ -2482,35 +2516,82 @@ fn open_shares_the_http_cache_between_opens_and_fresh_does_not() {
     assert_eq!(count("/app.js"), 2);
 }
 
-/// The suite fixture server of `tools/suite` (Python) on a free port. It is killed and reaped when the guard drops, also when a test
-/// panics: a child that lives on holds the output pipe of `t` open, and `t` never returns.
-struct SuiteSite(Child);
+/// The form body of a correct sign-in, as a browser encodes it (`application/x-www-form-urlencoded`).
+const SUITE_LOGIN: &str = "email=suite.user%40example.test&password=suite+pass+1%21";
 
-impl Drop for SuiteSite {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+/// The suite fixture app on a free port: the routes of `tools/suite/server.py` that this test uses, in Rust so that the test needs no
+/// Python (Windows has none by default). The sign-in form sets the `sid` cookie. `/home` and `/p1` to `/p8` need it, and their script
+/// fills `#count` from `/api/items`. Gives the origin.
+fn suite_server() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            std::thread::spawn(move || suite_reply(s));
+        }
+    });
+    format!("http://127.0.0.1:{port}")
 }
 
-/// Start the fixture server. Gives the guard and the origin.
-fn suite_server() -> (SuiteSite, String) {
-    let mut child = SuiteSite(Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/server.py")).stdout(Stdio::piped()).spawn().unwrap());
-    let mut line = String::new();
-    BufReader::new(child.0.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
-    let port = line.trim().strip_prefix("listening ").unwrap_or_else(|| panic!("fixture server said {line:?}")).to_string();
-    (child, format!("http://127.0.0.1:{port}"))
+/// Answer one request, then close the connection.
+fn suite_reply(mut s: std::net::TcpStream) {
+    use std::io::Read;
+    let (mut seen, mut piece) = (Vec::new(), [0u8; 4096]);
+    let mut read_more = |seen: &mut Vec<u8>| match s.read(&mut piece) {
+        Ok(0) | Err(_) => false,
+        Ok(n) => {
+            seen.extend_from_slice(&piece[..n]);
+            true
+        }
+    };
+    let end = loop {
+        if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        if !read_more(&mut seen) {
+            return;
+        }
+    };
+    let head = String::from_utf8_lossy(&seen[..end]).to_string();
+    let header = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
+    let want = end + header("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    while seen.len() < want {
+        if !read_more(&mut seen) {
+            return;
+        }
+    }
+    let body = String::from_utf8_lossy(&seen[end..want]).to_string();
+    let mut words = head.split_whitespace();
+    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or("/").split('?').next().unwrap_or("/"));
+    let signed_in = header("cookie").is_some_and(|c| c.split(';').any(|p| p.trim() == "sid=suite-session"));
+    let login = |note: &str| format!("<!doctype html><title>Sign in</title><h1>Sign in</h1>{note}<form method=post action=/login><label>Email <input name=email type=email></label><label>Password <input name=password type=password></label><button type=submit>Sign in</button></form>");
+    let (status, extra, kind, out) = match (method, path) {
+        ("GET", "/" | "/login") => (200, "", "text/html", login("")),
+        ("POST", "/login") if body == SUITE_LOGIN => (303, "Set-Cookie: sid=suite-session; Path=/; HttpOnly; SameSite=Lax\r\nLocation: /home\r\n", "text/html", String::new()),
+        ("POST", "/login") => (401, "", "text/html", login("<p>Sign-in failed</p>")),
+        ("GET", "/static/app.js") => (200, "", "text/javascript", "fetch('/api/items').then(function(r){return r.json()}).then(function(d){document.getElementById('count').textContent=String(d.items.length)})".to_string()),
+        _ if !signed_in => (303, "Location: /login\r\n", "text/html", String::new()),
+        ("GET", "/api/items") => (200, "", "application/json", json!({"items": (0..20).map(|i| format!("item {i}")).collect::<Vec<_>>()}).to_string()),
+        ("GET", "/home" | "/p1" | "/p2" | "/p3" | "/p4" | "/p5" | "/p6" | "/p7" | "/p8") => {
+            let nav: String = (1..=8).map(|i| format!("<a href='/p{i}'>Page {i}</a>")).collect();
+            let name = &path[1..];
+            (200, "", "text/html", format!("<!doctype html><title>{name}</title><script src='/static/app.js' defer></script><nav><a href='/home'>Home</a>{nav}</nav><h1>Heading {name}</h1><p>Items: <span id=count>0</span></p>"))
+        }
+        _ => (404, "", "text/plain", "not found".to_string()),
+    };
+    let reply = format!("HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{extra}Cache-Control: no-store\r\nConnection: close\r\n\r\n{out}", out.len());
+    let _ = s.write_all(reply.as_bytes());
 }
 
 /// `bare-drive` is the worker program of a suite. `cargo test -p bare-mcp` does not build it: build it in the same target folder.
 fn ensure_bare_drive() {
     let exe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_bare-mcp"));
-    if exe.with_file_name("bare-drive").is_file() {
+    if exe.with_file_name(format!("bare-drive{}", std::env::consts::EXE_SUFFIX)).is_file() {
         return;
     }
     let mut c = Command::new(std::env::var("CARGO").unwrap_or("cargo".into()));
     c.args(["build", "-p", "bare-drive"]);
-    if exe.to_string_lossy().contains("/release/") {
+    if exe.components().any(|p| p.as_os_str() == "release") {
         c.arg("--release");
     }
     assert!(c.status().unwrap().success());
@@ -2519,7 +2600,7 @@ fn ensure_bare_drive() {
 #[test]
 fn run_suite_gives_a_short_summary_and_names_a_failing_step_and_leaves_live_sessions_alone() {
     ensure_bare_drive();
-    let (_site, base) = suite_server();
+    let base = suite_server();
     let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/suite/tests");
     let dir = std::env::temp_dir().join(format!("bare-mcp-suite-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -769,3 +769,21 @@ fn a_remote_window_that_a_script_holds_survives_three_collections() {
         assert_eq!(eval(&mut s, "[w === document.getElementById('f').contentWindow, w.closed, typeof w.postMessage, w.window === w, typeof l.replace].join()"), "true,false,function,true,function");
     });
 }
+
+#[test]
+fn an_iframe_in_a_shadow_tree_loads_when_its_host_is_connected() {
+    big(|| {
+        let other = server(|| vec![("/a", html("<script>localStorage.setItem('a', 'ran')</script>")), ("/b", html("<script>localStorage.setItem('b', 'ran')</script>"))]);
+        let (a, b) = (other.url("/a"), other.url("/b"));
+        // `a`: the iframe goes into a closed shadow root of a host that is not yet in the document, then the host is inserted.
+        // `b`: the iframe goes into the shadow root of a host that is already connected.
+        let srv = server(move || vec![("/", html(&format!(
+            "<div id=c></div><script>var h = document.createElement('div'), r = h.attachShadow({{mode: 'closed'}}), f = document.createElement('iframe'); f.src = '{a}'; r.appendChild(f); document.body.appendChild(h);
+             var g = document.getElementById('c').attachShadow({{mode: 'open'}}), k = document.createElement('iframe'); k.src = '{b}'; g.appendChild(k); localStorage.setItem('win', [f.contentWindow !== null, k.contentWindow !== null].join())</script>")))]);
+        let (s, r) = run(srv.url("/"), |_| {});
+        assert_eq!(r.stop, SessionStop::Page(Stop::Settled), "{r:?}");
+        assert_eq!(get(&s, &other, "a").as_deref(), Some("ran"));
+        assert_eq!(get(&s, &other, "b").as_deref(), Some("ran"));
+        assert_eq!(get(&s, &srv, "win").as_deref(), Some("true,true"));
+    });
+}

@@ -224,6 +224,8 @@ pub struct Session {
     client: Option<Client>,
     /// Live: the next document, while a worker downloads it. The old document stays until it is in.
     loading: Option<(Next, Loading)>,
+    /// When `start` asked for the next document.
+    load_at: Instant,
     /// The HTTP status of the last document that a live session loaded (0: none yet).
     status: u16,
     isolation_requested: Option<EmbedderPolicy>,
@@ -728,7 +730,7 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
 impl Session {
     pub fn new(mut cfg: SessionConfig) -> Session {
         let store = cfg.storage.take().unwrap_or_default();
-        Session { cfg, store, browser: None, used: Used::default(), hist: Vec::new(), at: 0, client: None, loading: None, parsing: None, status: 0, isolation_requested: None, popup_opener: None }
+        Session { cfg, store, browser: None, used: Used::default(), hist: Vec::new(), at: 0, client: None, loading: None, load_at: Instant::now(), parsing: None, status: 0, isolation_requested: None, popup_opener: None }
     }
 
     /// Change what the session pretends to be, now and for the documents that it loads later (`None`: nothing). The live document
@@ -816,6 +818,7 @@ impl Session {
         // A live session on the real clock takes the body of an HTML document in pieces (`Feed`). On the benchmark clock a document is one task with a
         // due time, so a run does the same work each time (see `vclock.rs`): there the text is never cut by the race of two threads.
         let feed = (self.cfg.live && !bare_net::vclock::on()).then(|| Arc::new(Feed::default()));
+        self.load_at = Instant::now();
         // A service worker answers: its document is ready at once.
         if let Some(res) = self.sw_document(&url, body.as_ref()) {
             let task = self.fork().spawn(move |_| res);
@@ -935,6 +938,17 @@ impl Session {
             return Some(p.ready());
         }
         self.loading.as_ref().map(|l| l.1.ready())
+    }
+
+    /// Live: the next document while it is on its way or parsed: its URL, its method, how long ago it was asked for, and whether its
+    /// reply is in.
+    pub fn document_waiting(&self) -> Option<(&str, &'static str, Duration, bool)> {
+        let (next, url, done) = match (&self.parsing, &self.loading) {
+            (Some(p), _) => (&p.next, p.url.as_str(), true),
+            (None, Some((n, _))) => (n, n.url.as_str(), false),
+            (None, None) => return None,
+        };
+        Some((url, if next.body.is_some() { "POST" } else { "GET" }, self.load_at.elapsed(), done))
     }
 
     /// The HTTP status of the last document that a live session loaded (0: none yet).

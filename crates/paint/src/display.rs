@@ -91,6 +91,9 @@ pub enum Item {
     PopSticky,
     /// The scrollbars of the scroll container `node`, drawn in the padding box `r`. The offset is read at draw time.
     Bars { node: NodeId, r: IRect },
+    /// The text, the selection and the caret of the field `node` that the host draws (`DisplayList::hosted`): the host draws them here,
+    /// in the order of painting, so a box that paints after the field covers them (`View::fields`).
+    Field(NodeId),
     /// A box that waits for its turn in the order of painting. Only in the scratch lists, never in `items`.
     Later(u32),
 }
@@ -1246,9 +1249,17 @@ impl Builder<'_> {
         }
     }
 
+    /// The text of a control, then the mark of a field whose text the host draws.
+    fn control(&mut self, f: &Fragment, style: &ComputedStyle, c: Control) {
+        self.control_text(f, style, c);
+        if matches!(c, Control::Field | Control::TextArea) && self.list.hosted.iter().any(|h| h.0 == f.node) {
+            self.list.items.push(Item::Field(f.node));
+        }
+    }
+
     /// The text of a control: the value of a field, its placeholder, the label of a button, the option of a select. It sits
     /// in the content box, one line, centered in the height, and the box clips it.
-    fn control(&mut self, f: &Fragment, style: &ComputedStyle, c: Control) {
+    fn control_text(&mut self, f: &Fragment, style: &ComputedStyle, c: Control) {
         let a = self.tree.controls;
         let get = |name: Option<_>| name.and_then(|at| self.doc.attr(f.node, at)).unwrap_or("");
         let m = Metrics::of(style);
@@ -1343,7 +1354,9 @@ impl Builder<'_> {
             ellipsize(&mut self.list.text, at, (limit as f32 - f.rect.x, m.size, m.face));
         } else if let Some((node, limit)) = self.ellipsis
             && self.doc.parent(f.node) == Some(node)
-            && f.rect.x + f.rect.w > limit
+            // The text end and the limit are sums of the same widths in another order: allow the rounding error of f32
+            // (1/64 px, the layout unit of Chrome).
+            && f.rect.x + f.rect.w > limit + 1.0 / 64.0
         {
             ellipsize(&mut self.list.text, at, (limit - f.rect.x, m.size, m.face));
         }

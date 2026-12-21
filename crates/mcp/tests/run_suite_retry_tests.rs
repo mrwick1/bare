@@ -31,12 +31,12 @@ impl Drop for Server {
 /// `bare-drive` is the worker program of a suite, and `cargo test -p bare-mcp` does not build it: build it in the same target folder.
 fn ensure_bare_drive() {
     let exe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_bare-mcp"));
-    if exe.with_file_name("bare-drive").is_file() {
+    if exe.with_file_name(format!("bare-drive{}", std::env::consts::EXE_SUFFIX)).is_file() {
         return;
     }
     let mut c = Command::new(std::env::var("CARGO").unwrap_or("cargo".into()));
     c.args(["build", "-p", "bare-drive"]);
-    if exe.to_string_lossy().contains("/release/") {
+    if exe.components().any(|p| p.as_os_str() == "release") {
         c.arg("--release");
     }
     assert!(c.status().unwrap().success());
