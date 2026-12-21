@@ -1,14 +1,19 @@
-//! `SubtleCrypto` key methods (W3C Web Cryptography API) for AES-GCM, AES-CBC, AES-CTR, HMAC and HKDF: `generateKey`, `importKey`,
-//! `exportKey`, `encrypt`, `decrypt`, `sign`, `verify`, `deriveBits` and `deriveKey`. `digest` is in `browser_web.rs`. The cipher code is `bare_tls::aes` and
+//! `SubtleCrypto` key methods (W3C Web Cryptography API) for AES-GCM, AES-CBC, AES-CTR, HMAC, HKDF and RSA-OAEP public keys: `generateKey`,
+//! `importKey`, `exportKey`, `encrypt`, `decrypt`, `sign`, `verify`, `deriveBits`, `deriveKey` and `wrapKey`. `digest` is in `browser_web.rs`. The cipher code is `bare_tls::aes` and
 //! `bare_tls::hkdf`. Learning code, not audited.
 //!
 //! A `CryptoKey` is an object of `CryptoKey.prototype` with an entry in `WebHost::keys`: the algorithm, the key bytes, `extractable`
 //! and the usages. The prototype has the getters `type` ("secret"), `extractable`, `algorithm` and `usages`. `algorithm` and
 //! `usages` give a new object on each read (the spec caches one). There is no `CryptoKey` global and no structured clone of a key.
 //!
-//! Limits: key formats "raw" only ("jwk", "spki" and "pkcs8" reject with `NotSupportedError`). AES-GCM takes a 12-byte IV only
-//! (`NotSupportedError` for other lengths). HKDF takes SHA-256 only; `deriveKey` gives an AES-GCM, AES-CBC or HMAC key. HMAC takes SHA-1, SHA-256, SHA-384 and SHA-512. RSA, ECDSA, ECDH, `wrapKey` and `unwrapKey` reject
-//! with `NotSupportedError`. AES-CTR counts in the low `length` bits of the 16-byte counter block, as the spec says, and rejects
+//! RSA-OAEP: `importKey` of a public key in "jwk" format (2048 to 4096 bits, `bare_tls::rsa` key policy), `encrypt` and `wrapKey`
+//! with it. The key type is "public". Its bytes are the modulus and then the exponent as 4 big-endian bytes.
+//!
+//! `wrapKey` exports the key in "raw" format and encrypts it with the wrapping key (AES-GCM, AES-CBC, AES-CTR or RSA-OAEP).
+//!
+//! Limits: key formats "raw" only, and "jwk" for an RSA-OAEP public key (other uses of "jwk", "spki" and "pkcs8" reject with `NotSupportedError`). AES-GCM takes a 12-byte IV only
+//! (`NotSupportedError` for other lengths). HKDF takes SHA-256 only; `deriveKey` gives an AES-GCM, AES-CBC or HMAC key. HMAC and RSA-OAEP take SHA-1, SHA-256, SHA-384 and SHA-512. RSA private keys, RSA
+//! `generateKey`, other RSA algorithms, ECDSA, ECDH and `unwrapKey` reject with `NotSupportedError`. AES-CTR counts in the low `length` bits of the 16-byte counter block, as the spec says, and rejects
 //! data that would reuse a counter value. `verify` of HMAC compares in constant time.
 
 use crate::browser::*;
@@ -25,9 +30,11 @@ pub(crate) enum Alg {
     /// HMAC with the hash of the key.
     Hmac(Hash),
     Hkdf,
+    /// RSA-OAEP with the hash of the key. Public keys only.
+    RsaOaep(Hash),
 }
 
-/// A hash of HMAC.
+/// A hash of HMAC or RSA-OAEP.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Hash {
     Sha1,
@@ -86,6 +93,7 @@ impl Alg {
             Alg::AesCtr => "AES-CTR",
             Alg::Hmac(_) => "HMAC",
             Alg::Hkdf => "HKDF",
+            Alg::RsaOaep(_) => "RSA-OAEP",
         }
     }
 }
@@ -110,7 +118,20 @@ impl Drop for Key {
 }
 
 /// The algorithms in their disk order (`profile_record.rs`). Append only: a profile on disk names an algorithm by its index.
-const DISK: [Alg; 8] = [Alg::AesGcm, Alg::AesCbc, Alg::AesCtr, Alg::Hmac(Hash::Sha256), Alg::Hkdf, Alg::Hmac(Hash::Sha1), Alg::Hmac(Hash::Sha384), Alg::Hmac(Hash::Sha512)];
+const DISK: [Alg; 12] = [
+    Alg::AesGcm,
+    Alg::AesCbc,
+    Alg::AesCtr,
+    Alg::Hmac(Hash::Sha256),
+    Alg::Hkdf,
+    Alg::Hmac(Hash::Sha1),
+    Alg::Hmac(Hash::Sha384),
+    Alg::Hmac(Hash::Sha512),
+    Alg::RsaOaep(Hash::Sha1),
+    Alg::RsaOaep(Hash::Sha256),
+    Alg::RsaOaep(Hash::Sha384),
+    Alg::RsaOaep(Hash::Sha512),
+];
 
 impl Key {
     /// The disk form: algorithm index, key bytes, extractable, usage bits.
@@ -132,11 +153,15 @@ const SIGN: u8 = 4;
 const VERIFY: u8 = 8;
 const DERIVE_KEY: u8 = 16;
 const DERIVE_BITS: u8 = 32;
+const WRAP_KEY: u8 = 64;
 const AES_USES: u8 = ENCRYPT | DECRYPT | 64 | 128;
 const HKDF_USES: u8 = DERIVE_KEY | DERIVE_BITS;
 const HMAC_USES: u8 = SIGN | VERIFY;
+const RSA_PUBLIC_USES: u8 = ENCRYPT | WRAP_KEY;
 /// HMAC in an `allowed` list of `alg`: the hash comes from the parameters (`hmac_hash`).
 const HMAC: Alg = Alg::Hmac(Hash::Sha256);
+/// RSA-OAEP in an `allowed` list of `alg`: the hash comes from the parameters on import and from the key on use.
+const RSA_OAEP: Alg = Alg::RsaOaep(Hash::Sha256);
 
 /// The most keys of a page. An AES key holds at most 32 bytes; an HMAC key is as long as the page gives.
 const MAX_KEYS: usize = 100_000;
@@ -272,7 +297,7 @@ pub(crate) fn new_key<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, k: Key) -> Res<
 fn use_key<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>, alg: Alg, usage: u8) -> Res<'s, Vec<u8>> {
     let got = obj_id::<E>(s, v).and_then(|o| d.web.keys.borrow().get(&o).map(|k| (k.alg, k.usages, k.bytes.clone())));
     let Some((a, uses, bytes)) = got else { return Err(s.type_error("The provided value is not of type 'CryptoKey'.")) };
-    let same = a == alg || matches!((a, alg), (Alg::Hmac(_), Alg::Hmac(_)));
+    let same = a == alg || matches!((a, alg), (Alg::Hmac(_), Alg::Hmac(_)) | (Alg::RsaOaep(_), Alg::RsaOaep(_)));
     if !same || uses & usage == 0 {
         return Err(err(d, s, "InvalidAccessError", "The requested operation is not valid for the provided key."));
     }
@@ -301,8 +326,8 @@ fn key_this<'s, E: Eng, T>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, f: im
 // ------------------------------------------------------------------------------------------ CryptoKey getters
 
 pub(crate) fn key_type<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
-    key_this(d, s, this, |_| ())?;
-    d.js_str_s(s, "secret")
+    let rsa = key_this(d, s, this, |k| matches!(k.alg, Alg::RsaOaep(_)))?;
+    d.js_str_s(s, if rsa { "public" } else { "secret" })
 }
 
 pub(crate) fn key_extractable<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
@@ -315,6 +340,19 @@ pub(crate) fn key_algorithm<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Loc
     let o = s.new_object()?;
     let n = d.js_str_s(s, alg.name())?;
     s.define_str(o, "name", n, Attrs::ALL)?;
+    if let Alg::RsaOaep(hash) = alg {
+        let (n, e) = key_this(d, s, this, |k| rsa_parts(&k.bytes))?;
+        let bits = bare_tls::rsa::PublicKey::new(&n, &e).map_or(0, |k| k.bits());
+        let l = s.number(bits as f64);
+        s.define_str(o, "modulusLength", l, Attrs::ALL)?;
+        let e = s.new_uint8_array(e[e.iter().take_while(|&&b| b == 0).count()..].to_vec())?;
+        s.define_str(o, "publicExponent", e, Attrs::ALL)?;
+        let h = s.new_object()?;
+        let hn = d.js_str_s(s, hash.name())?;
+        s.define_str(h, "name", hn, Attrs::ALL)?;
+        s.define_str(o, "hash", h, Attrs::ALL)?;
+        return Ok(o);
+    }
     if let Alg::Hmac(hash) = alg {
         let h = s.new_object()?;
         let hn = d.js_str_s(s, hash.name())?;
@@ -377,22 +415,129 @@ pub(crate) fn generate_key<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Loca
     })
 }
 
-/// The key format: "raw" works; the other formats of the spec are not built.
-fn format<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, ()> {
+/// The key format: "raw" works, and "jwk" when `jwk` (an RSA-OAEP import); the other formats of the spec are not built. Gives true for "jwk".
+fn format<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>, jwk: bool) -> Res<'s, bool> {
     match usv(d, s, v)?.as_str() {
-        "raw" => Ok(()),
+        "raw" => Ok(false),
+        "jwk" if jwk => Ok(true),
         "jwk" | "spki" | "pkcs8" => Err(err(d, s, "NotSupportedError", "Only the 'raw' key format is supported.")),
         f => Err(s.type_error(&format!("The provided value '{f}' is not a valid enum value of type KeyFormat."))),
     }
 }
 
+/// The modulus and the 4-byte exponent of the bytes of an RSA key.
+fn rsa_parts(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (n, e) = bytes.split_at(bytes.len().saturating_sub(4));
+    (n.to_vec(), e.to_vec())
+}
+
+/// A base64url string without padding (RFC 7515 section 2), as a JWK member holds it.
+fn base64url(t: &str) -> Option<Vec<u8>> {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    if t.len() % 4 == 1 {
+        return None;
+    }
+    let (mut out, mut acc, mut bits) = (Vec::with_capacity(t.len() * 3 / 4), 0u32, 0u32);
+    for c in t.bytes() {
+        acc = acc << 6 | A.iter().position(|&x| x == c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// The key bytes of an RSA-OAEP public key in JWK form (WebCrypto "import key" of RSA-OAEP, format "jwk"). `hash` must match `alg`.
+fn rsa_jwk<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, jwk: Local<'s>, hash: Hash, extractable: bool) -> Res<'s, Vec<u8>> {
+    if !is_object::<E>(s, jwk) {
+        return Err(s.type_error("The provided value is not of type 'JsonWebKey'."));
+    }
+    let text = |s: &mut Sc<'s, E>, name: &str| -> Res<'s, Option<String>> {
+        let v = s.get_str(jwk, name)?;
+        if undef::<E>(s, v) { Ok(None) } else { usv(d, s, v).map(Some) }
+    };
+    let bad = |s: &mut Sc<'s, E>, msg: &str| Err(err(d, s, "DataError", msg));
+    if text(s, "d")?.is_some() {
+        return Err(err(d, s, "NotSupportedError", "RSA private keys are not supported."));
+    }
+    if text(s, "kty")?.as_deref() != Some("RSA") {
+        return bad(s, "The JWK 'kty' member was not 'RSA'.");
+    }
+    let want = match hash {
+        Hash::Sha1 => "RSA-OAEP",
+        Hash::Sha256 => "RSA-OAEP-256",
+        Hash::Sha384 => "RSA-OAEP-384",
+        Hash::Sha512 => "RSA-OAEP-512",
+    };
+    if text(s, "alg")?.is_some_and(|a| a != want) {
+        return bad(s, &format!("The JWK 'alg' member was not '{want}'."));
+    }
+    let ext = s.get_str(jwk, "ext")?;
+    if extractable && !undef::<E>(s, ext) && !s.to_boolean(ext) {
+        return bad(s, "The JWK 'ext' member was false and the key is extractable.");
+    }
+    let (Some(n), Some(e)) = (text(s, "n")?, text(s, "e")?) else { return bad(s, "The JWK needs the 'n' and 'e' members.") };
+    let (Some(n), Some(e)) = (base64url(&n), base64url(&e)) else { return bad(s, "The JWK 'n' or 'e' member is not base64url.") };
+    let Some(k) = bare_tls::rsa::PublicKey::new(&n, &e) else { return bad(s, "The RSA key must be 2048 to 4096 bits with an odd exponent below 2^32.") };
+    let mut bytes = k.modulus().to_vec();
+    bytes.extend(k.exponent().to_be_bytes());
+    Ok(bytes)
+}
+
+/// RSAES-OAEP-ENCRYPT (RFC 8017 section 7.1.1) of `msg` with the public key `n`, `e`, MGF1 with `hash`, and `seed` (as long as the
+/// hash). `None` when the message is too long for the key or the key is outside the `bare_tls::rsa` policy.
+pub(crate) fn oaep_encrypt(n: &[u8], e: u32, hash: Hash, label: &[u8], msg: &[u8], seed: &[u8]) -> Option<Vec<u8>> {
+    let key = bare_tls::rsa::PublicKey::new(n, &e.to_be_bytes())?;
+    let k = key.modulus().len();
+    let h = hash.of(&[]).len();
+    if msg.len() + 2 * h + 2 > k || seed.len() != h {
+        return None;
+    }
+    let mgf = |seed: &[u8], len: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(len + h);
+        for c in 0u32.. {
+            if out.len() >= len {
+                break;
+            }
+            out.extend(hash.of(&[seed, &c.to_be_bytes()].concat()));
+        }
+        out.truncate(len);
+        out
+    };
+    let mut db = hash.of(label);
+    db.resize(k - msg.len() - h - 2, 0);
+    db.push(1);
+    db.extend_from_slice(msg);
+    db.iter_mut().zip(mgf(seed, k - h - 1)).for_each(|(x, m)| *x ^= m);
+    let mut em = vec![0u8];
+    em.extend(seed.iter().zip(mgf(&db, h)).map(|(x, m)| x ^ m));
+    em.extend(db);
+    let mut out = vec![0u8; k];
+    bare_tls::bigint::Modulus::new(key.modulus())?.pow(&em, key.exponent(), &mut out)?;
+    Some(out)
+}
+
 pub(crate) fn import_key<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     promise(d, s, this, a, 5, "importKey", |s, v| {
-        format(d, s, v[0])?;
-        let bytes = buf::<E>(s, v[1], "keyData")?;
-        let (mut alg, obj) = alg(d, s, v[2], &[Alg::AesGcm, Alg::AesCbc, Alg::AesCtr, HMAC, Alg::Hkdf])?;
+        let (mut alg, obj) = alg(d, s, v[2], &[Alg::AesGcm, Alg::AesCbc, Alg::AesCtr, HMAC, Alg::Hkdf, RSA_OAEP])?;
+        let jwk = format(d, s, v[0], alg == RSA_OAEP)?;
         let extractable = s.to_boolean(v[3]);
+        if jwk {
+            let hash = hmac_hash(d, s, obj)?;
+            let bytes = rsa_jwk(d, s, v[1], hash, extractable)?;
+            let uses = usages(d, s, v[4])?;
+            if uses & !RSA_PUBLIC_USES != 0 {
+                return Err(err(d, s, "SyntaxError", "Cannot create a key using the specified key usages."));
+            }
+            return new_key(d, s, Key { alg: Alg::RsaOaep(hash), bytes, extractable, usages: uses });
+        }
+        let bytes = buf::<E>(s, v[1], "keyData")?;
         let uses = usages(d, s, v[4])?;
+        if alg == RSA_OAEP {
+            return Err(err(d, s, "NotSupportedError", "RSA-OAEP keys are imported in 'jwk' format only."));
+        }
         if alg == HMAC {
             alg = Alg::Hmac(hmac_hash(d, s, obj)?);
             check_uses(d, s, uses, HMAC_USES)?;
@@ -419,69 +564,114 @@ pub(crate) fn import_key<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<
 
 pub(crate) fn export_key<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     promise(d, s, this, a, 2, "exportKey", |s, v| {
-        format(d, s, v[0])?;
-        let k = v[1];
-        let got = obj_id::<E>(s, k).and_then(|o| d.web.keys.borrow().get(&o).map(|k| (k.alg, k.extractable, k.bytes.clone())));
-        let Some((alg, extractable, bytes)) = got else { return Err(s.type_error("The provided value is not of type 'CryptoKey'.")) };
-        if alg == Alg::Hkdf {
-            return Err(err(d, s, "NotSupportedError", "HKDF keys cannot be exported."));
-        }
-        if !extractable {
-            return Err(err(d, s, "InvalidAccessError", "The key is not extractable."));
-        }
+        format(d, s, v[0], false)?;
+        let bytes = export_raw(d, s, v[1])?;
         s.new_array_buffer(bytes)
     })
 }
 
-/// `encrypt` and `decrypt` with AES-GCM or AES-CBC.
+/// The "raw" export of the key `k`.
+fn export_raw<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, k: Local<'s>) -> Res<'s, Vec<u8>> {
+    let got = obj_id::<E>(s, k).and_then(|o| d.web.keys.borrow().get(&o).map(|k| (k.alg, k.extractable, k.bytes.clone())));
+    let Some((alg, extractable, bytes)) = got else { return Err(s.type_error("The provided value is not of type 'CryptoKey'.")) };
+    if alg == Alg::Hkdf {
+        return Err(err(d, s, "NotSupportedError", "HKDF keys cannot be exported."));
+    }
+    if !extractable {
+        return Err(err(d, s, "InvalidAccessError", "The key is not extractable."));
+    }
+    if matches!(alg, Alg::RsaOaep(_)) {
+        return Err(err(d, s, "NotSupportedError", "RSA keys cannot be exported in 'raw' format."));
+    }
+    Ok(bytes)
+}
+
+/// `encrypt` and `decrypt` with AES-GCM, AES-CBC, AES-CTR or RSA-OAEP (encrypt only).
 fn cipher<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>, enc: bool) -> Res<'s, Local<'s>> {
     promise(d, s, this, a, 3, if enc { "encrypt" } else { "decrypt" }, |s, v| {
-        let (alg, obj) = alg(d, s, v[0], &[Alg::AesGcm, Alg::AesCbc, Alg::AesCtr])?;
-        if alg == Alg::AesCtr {
-            let counter = member::<E>(s, obj, "counter")?;
-            let counter = buf::<E>(s, counter, "counter")?;
-            let len = member::<E>(s, obj, "length")?;
-            let len = s.to_number(len)?;
-            let key = use_key(d, s, v[1], alg, if enc { ENCRYPT } else { DECRYPT })?;
-            let data = buf::<E>(s, v[2], "data")?;
-            let Ok(counter) = <[u8; 16]>::try_from(counter.as_slice()) else { return Err(err(d, s, "OperationError", "The AES-CTR counter must be 16 bytes.")) };
-            if !(1.0..=128.0).contains(&len) || len.fract() != 0.0 {
-                return Err(err(d, s, "OperationError", "The AES-CTR length must be between 1 and 128."));
-            }
-            return match ctr(&key, counter, len as u32, data) {
-                Some(b) => s.new_array_buffer(b),
-                None => Err(err(d, s, "OperationError", "The data is too long for the AES-CTR counter length.")),
-            };
-        }
-        let iv = member::<E>(s, obj, "iv")?;
-        let iv = buf::<E>(s, iv, "iv")?;
-        let (aad, tag) = if alg == Alg::AesGcm {
-            let o = obj.expect("member checked it");
-            let aad = s.get_str(o, "additionalData")?;
-            let aad = if undef::<E>(s, aad) { Vec::new() } else { buf::<E>(s, aad, "additionalData")? };
-            let t = s.get_str(o, "tagLength")?;
-            let t = if undef::<E>(s, t) { 128.0 } else { s.to_number(t)? };
-            if ![32.0, 64.0, 96.0, 104.0, 112.0, 120.0, 128.0].contains(&t) {
-                return Err(err(d, s, "OperationError", "The tag length is not supported."));
-            }
-            (aad, t as usize / 8)
-        } else {
-            (Vec::new(), 0)
+        let (alg, obj) = alg(d, s, v[0], &[Alg::AesGcm, Alg::AesCbc, Alg::AesCtr, RSA_OAEP])?;
+        let out = crypt(d, s, alg, obj, v[1], enc, if enc { ENCRYPT } else { DECRYPT }, |s| buf::<E>(s, v[2], "data"))?;
+        s.new_array_buffer(out)
+    })
+}
+
+/// The cipher `alg` with the parameters `obj` and the key `key` (with `usage`) over the bytes that `data` gives.
+#[allow(clippy::too_many_arguments)]
+fn crypt<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, alg: Alg, obj: Option<Local<'s>>, key: Local<'s>, enc: bool, usage: u8, data: impl FnOnce(&mut Sc<'s, E>) -> Res<'s, Vec<u8>>) -> Res<'s, Vec<u8>> {
+    if let Alg::RsaOaep(_) = alg {
+        let label = match obj {
+            Some(o) => s.get_str(o, "label")?,
+            None => s.undefined(),
         };
-        let key = use_key(d, s, v[1], alg, if enc { ENCRYPT } else { DECRYPT })?;
-        let data = buf::<E>(s, v[2], "data")?;
-        let out = match alg {
-            Alg::AesGcm if iv.len() != 12 => return Err(err(d, s, "NotSupportedError", "AES-GCM takes a 12-byte IV only.")),
-            Alg::AesGcm if enc => bare_tls::aes::gcm_seal(&key, &iv, &aad, &data, tag),
-            Alg::AesGcm => bare_tls::aes::gcm_open(&key, &iv, &aad, &data, tag),
-            _ if iv.len() != 16 => return Err(err(d, s, "OperationError", "The AES-CBC IV must be 16 bytes.")),
-            _ if enc => bare_tls::aes::cbc_encrypt(&key, &iv, &data),
-            _ => bare_tls::aes::cbc_decrypt(&key, &iv, &data),
-        };
-        match out {
-            Ok(b) => s.new_array_buffer(b),
-            Err(_) => Err(err(d, s, "OperationError", "The operation failed for an operation-specific reason.")),
+        let label = if undef::<E>(s, label) { Vec::new() } else { buf::<E>(s, label, "label")? };
+        let bytes = use_key(d, s, key, alg, usage)?;
+        let hash = obj_id::<E>(s, key).and_then(|o| match d.web.keys.borrow().get(&o)?.alg { Alg::RsaOaep(h) => Some(h), _ => None }).unwrap_or(Hash::Sha256);
+        let data = data(s)?;
+        let (n, e) = rsa_parts(&bytes);
+        let mut seed = vec![0u8; hash.of(&[]).len()];
+        if page_random(&mut seed).is_err() {
+            return Err(err(d, s, "OperationError", "The operating system random source failed."));
         }
+        let e = e.iter().fold(0u32, |a, &b| a << 8 | b as u32);
+        return match oaep_encrypt(&n, e, hash, &label, &data, &seed) {
+            Some(b) => Ok(b),
+            None => Err(err(d, s, "OperationError", "The data is too long for the RSA-OAEP key.")),
+        };
+    }
+    if alg == Alg::AesCtr {
+        let counter = member::<E>(s, obj, "counter")?;
+        let counter = buf::<E>(s, counter, "counter")?;
+        let len = member::<E>(s, obj, "length")?;
+        let len = s.to_number(len)?;
+        let key = use_key(d, s, key, alg, usage)?;
+        let data = data(s)?;
+        let Ok(counter) = <[u8; 16]>::try_from(counter.as_slice()) else { return Err(err(d, s, "OperationError", "The AES-CTR counter must be 16 bytes.")) };
+        if !(1.0..=128.0).contains(&len) || len.fract() != 0.0 {
+            return Err(err(d, s, "OperationError", "The AES-CTR length must be between 1 and 128."));
+        }
+        return match ctr(&key, counter, len as u32, data) {
+            Some(b) => Ok(b),
+            None => Err(err(d, s, "OperationError", "The data is too long for the AES-CTR counter length.")),
+        };
+    }
+    let iv = member::<E>(s, obj, "iv")?;
+    let iv = buf::<E>(s, iv, "iv")?;
+    let (aad, tag) = if alg == Alg::AesGcm {
+        let o = obj.expect("member checked it");
+        let aad = s.get_str(o, "additionalData")?;
+        let aad = if undef::<E>(s, aad) { Vec::new() } else { buf::<E>(s, aad, "additionalData")? };
+        let t = s.get_str(o, "tagLength")?;
+        let t = if undef::<E>(s, t) { 128.0 } else { s.to_number(t)? };
+        if ![32.0, 64.0, 96.0, 104.0, 112.0, 120.0, 128.0].contains(&t) {
+            return Err(err(d, s, "OperationError", "The tag length is not supported."));
+        }
+        (aad, t as usize / 8)
+    } else {
+        (Vec::new(), 0)
+    };
+    let key = use_key(d, s, key, alg, usage)?;
+    let data = data(s)?;
+    let out = match alg {
+        Alg::AesGcm if iv.len() != 12 => return Err(err(d, s, "NotSupportedError", "AES-GCM takes a 12-byte IV only.")),
+        Alg::AesGcm if enc => bare_tls::aes::gcm_seal(&key, &iv, &aad, &data, tag),
+        Alg::AesGcm => bare_tls::aes::gcm_open(&key, &iv, &aad, &data, tag),
+        _ if iv.len() != 16 => return Err(err(d, s, "OperationError", "The AES-CBC IV must be 16 bytes.")),
+        _ if enc => bare_tls::aes::cbc_encrypt(&key, &iv, &data),
+        _ => bare_tls::aes::cbc_decrypt(&key, &iv, &data),
+    };
+    match out {
+        Ok(b) => Ok(b),
+        Err(_) => Err(err(d, s, "OperationError", "The operation failed for an operation-specific reason.")),
+    }
+}
+
+/// `wrapKey(format, key, wrappingKey, wrapAlgorithm)`: the "raw" export of `key`, encrypted with `wrappingKey`.
+pub(crate) fn wrap_key<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    promise(d, s, this, a, 4, "wrapKey", |s, v| {
+        let (alg, obj) = alg(d, s, v[3], &[Alg::AesGcm, Alg::AesCbc, Alg::AesCtr, RSA_OAEP])?;
+        format(d, s, v[0], false)?;
+        let out = crypt(d, s, alg, obj, v[2], true, WRAP_KEY, |s| export_raw(d, s, v[1]))?;
+        s.new_array_buffer(out)
     })
 }
 

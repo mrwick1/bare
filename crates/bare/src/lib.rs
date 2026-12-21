@@ -129,6 +129,8 @@ mod browser_subtle_ctr_hmac_tests;
 #[cfg(test)]
 mod browser_subtle_hkdf_hmac_tests;
 #[cfg(test)]
+mod browser_subtle_rsa_tests;
+#[cfg(test)]
 mod browser_web_tests;
 #[cfg(test)]
 mod browser_web_filelist_tests;
