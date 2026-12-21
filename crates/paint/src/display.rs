@@ -884,6 +884,10 @@ impl Builder<'_> {
             // A mask draws the color itself, and a mask that is not here (yet) hides it.
             let set = if self.page.layers && style.picture_set() != 0 { Some(style.pictures()) } else { None };
             let masked = set.as_ref().is_some_and(|set| self.mask(f, set, line, b, bg));
+            let shadow = if style.picture_set() != 0 { style.picture(Property::BoxShadow) } else { Value::Keyword(Keyword::None) };
+            if let Value::Grid(i) = shadow {
+                self.shadows(line, i, style, b, round, false);
+            }
             if bg >> 24 != 0 && f.node != self.propagated && !masked {
                 match round {
                     Some(s) => self.fill(line, s, bg),
@@ -894,6 +898,9 @@ impl Builder<'_> {
                 && !masked
             {
                 self.background_image(f, set, line, b, padding_box(f, style));
+            }
+            if let Value::Grid(i) = shadow {
+                self.shadows(line, i, style, b, round, true);
             }
             self.borders(line, b, style, round);
         }
@@ -934,6 +941,47 @@ impl Builder<'_> {
             let at = self.list.layers.len() as u32;
             self.list.layers.push(layer);
             self.push(line, Item::Layer { r: b, at });
+        }
+    }
+
+    /// `box-shadow` (the list `Grid::Shadows` at `i`): the outer shadows under the background, outside the border box (`inset` false), or the
+    /// inset ones over the background, inside the padding box (`inset` true). A blur is a few rings that fade out, 2 px apart: close to the
+    /// Gaussian of the standard, not equal to it (a gap).
+    #[inline(never)]
+    fn shadows(&mut self, line: bool, i: u32, style: &ComputedStyle, b: IRect, round: Option<Shape>, inset: bool) {
+        let bare_css::grid::Grid::Shadows(list) = self.tree.styles.grid(i) else { return };
+        let list = list.clone();
+        let w = |p| style.px(p).max(0.0).floor() as i32;
+        let border = round.unwrap_or(Shape { r: b, rad: [0.0; 8] });
+        let edge = if inset { border.inset(w(Property::BorderTopWidth), w(Property::BorderRightWidth), w(Property::BorderBottomWidth), w(Property::BorderLeftWidth)) } else { border };
+        let px = |l| if let Length::Px(x) = l { x } else { 0.0 };
+        // The first shadow paints on top, so the last one goes first.
+        for s in list.iter().rev().filter(|s| s.inset == inset) {
+            let c = s.color.unwrap_or(style.color(Property::TextColor));
+            let (blur, spread, dx, dy) = (px(s.blur).max(0.0), px(s.spread), px(s.x).round() as i32, px(s.y).round() as i32);
+            let steps = (blur / 2.0).ceil().clamp(1.0, 8.0) as i32;
+            let a = c.a as f32 / 255.0;
+            for k in 0..steps {
+                // Ring `k` grows the box by `e`: from `spread + blur` (the faint edge) down to `spread - blur`. Where `k + 1` rings overlap
+                // the alpha adds up to `(k + 1) / steps` of the color's alpha.
+                let e = if blur > 0.0 { spread + blur * (1.0 - (2 * k + 1) as f32 / steps as f32) } else { spread };
+                let (done, next) = (a * k as f32 / steps as f32, a * (k + 1) as f32 / steps as f32);
+                let alpha = if done >= 1.0 { 1.0 } else { 1.0 - (1.0 - next) / (1.0 - done) };
+                let color = argb(Color { a: (alpha * 255.0).round() as u8, ..c });
+                let e = if inset { -e } else { e }.round() as i32;
+                let r = edge.r;
+                let grown = IRect { x0: r.x0 - e + dx, y0: r.y0 - e + dy, x1: r.x1 + e + dx, y1: r.y1 + e + dy };
+                let rad = edge.rad.map(|q| if q > 0.0 { (q + e as f32).max(0.0) } else { 0.0 });
+                let shape = if grown.is_empty() { Shape { r: IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, rad: [0.0; 8] } } else { Shape::new(grown, rad) };
+                let (outer, inner) = if inset { (edge, shape) } else { (shape, edge) };
+                if color >> 24 == 0 || outer.r.is_empty() || outer.r.intersect(self.view).is_empty() {
+                    continue;
+                }
+                let at = self.list.shapes.len() as u32;
+                self.list.shapes.push(outer);
+                self.list.shapes.push(inner);
+                self.push(line, Item::Ring { shape: at, color });
+            }
         }
     }
 

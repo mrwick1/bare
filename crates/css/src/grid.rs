@@ -132,6 +132,31 @@ pub enum Grid {
     Transform(Vec<crate::transform::Func>),
     /// `transform-origin`: a `Func::Translate` of the x and the y (a length or a percent of the border box). `center` is a keyword, not this.
     Origin(crate::transform::Func),
+    /// `box-shadow`, in the order of the page: the first one paints on top.
+    Shadows(Vec<Shadow>),
+}
+
+/// One shadow of `box-shadow`. The lengths are `px` after the cascade. `color` is `None` for `currentcolor`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shadow {
+    pub x: Length,
+    pub y: Length,
+    pub blur: Length,
+    pub spread: Length,
+    pub color: Option<crate::color::Color>,
+    pub inset: bool,
+}
+
+// The numbers come from the parser, so they are never NaN: `==` is a good equality.
+impl Eq for Shadow {}
+
+impl Hash for Shadow {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        for l in [self.x, self.y, self.blur, self.spread] {
+            (len_tag(l), len_value(l).to_bits()).hash(h);
+        }
+        (self.color.map(|c| [c.r, c.g, c.b, c.a]), self.inset).hash(h);
+    }
 }
 
 impl Grid {
@@ -164,6 +189,11 @@ impl Grid {
                 }
             }
             Grid::Origin(crate::transform::Func::Translate(x, y)) => (*x, *y) = (f(*x), f(*y)),
+            Grid::Shadows(list) => {
+                for s in list {
+                    (s.x, s.y, s.blur, s.spread) = (f(s.x), f(s.y), f(s.blur), f(s.spread));
+                }
+            }
             _ => {}
         }
     }

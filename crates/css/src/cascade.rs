@@ -67,7 +67,7 @@ use crate::grid::{self, Grid};
 use crate::matching::{compound_match, matches};
 use crate::parser::{AtBody, Rule, parse_block, parse_declarations, parse_stylesheet, parse_stylesheet_lazy};
 use crate::selector::{Combinator, Mode, Selector, ShadowPseudo, Simple, parse_selector_list_in};
-use crate::values::{Declared, Keyword, Length, Property, Side, Value, mirror, parse_declaration};
+use crate::values::{Declared, Keyword, Length, Mask, Property, Side, Value, mirror, parse_declaration};
 use crate::var::{self, CustomDecl, VarDecl};
 use crate::values::Deferred;
 
@@ -77,7 +77,7 @@ pub struct InputDeclaration {
     pub name: String,
     pub value: String,
     pub important: bool,
-    pub mask: u128,
+    pub mask: Mask,
 }
 
 /// Retained blocks in top-level stylesheet rule order. At-rules use `None`.
@@ -94,7 +94,7 @@ fn input_declarations(input: &[InputDeclaration], side: &mut Side, out: &mut Vec
             parse_declaration(&d.name, &d.value, d.important, side, out);
             let mut at = from;
             while at < out.len() {
-                if d.mask & (1u128 << out[at].property as usize) == 0 { out.remove(at); } else { at += 1; }
+                if (d.mask & Mask::of(out[at].property)).is_empty() { out.remove(at); } else { at += 1; }
             }
         }
     }
@@ -3212,7 +3212,7 @@ fn initial(p: Property) -> Value {
         BoxSizing => Value::Keyword(K::ContentBox),
         TextColor => Value::Color(Color::BLACK),
         BackgroundColor => Value::Color(Color::TRANSPARENT),
-        BackgroundImage | MaskImage | BackdropFilter => Value::Keyword(K::None),
+        BackgroundImage | MaskImage | BackdropFilter | BoxShadow => Value::Keyword(K::None),
         Content => Value::Keyword(K::Normal),
         BackgroundSizeX | BackgroundSizeY | MaskSizeX | MaskSizeY => Value::Keyword(K::Auto),
         BackgroundPositionX | BackgroundPositionY | MaskPositionX | MaskPositionY => Value::Length(Length::Percent(0.0)),

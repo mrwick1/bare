@@ -29,7 +29,7 @@
 //! - `!important` is kept as a flag. The cascade uses it.
 //! - Properties that we do not know. They are dropped. The list is what layout and paint will need in module 4 and 5.
 //!   To add one, add a line in `properties!` and a case in `longhand`.
-//! - `font-family` is kept as a class, not as a list: `monospace`, `serif` or `sans-serif` (see `family`). `box-shadow`: later, when something needs it.
+//! - `font-family` is kept as a class, not as a list: `monospace`, `serif` or `sans-serif` (see `family`). `box-shadow` is read by `shadow_declaration`.
 //! - `border-radius` takes one radius for each corner (a circle). The part after a `/` is read and dropped.
 //! - Approximations that we know: `ch` is half an `em` (the real value needs the font; `ex` is 0.536 em, the x-height of the one font). In `background`,
 //!   only the color is used, and the other parts are checked a little and ignored. In `text-decoration`, only the line kind is used.
@@ -227,6 +227,7 @@ properties! {
     TextOverflow => "text-overflow",
     LineClamp => "-webkit-line-clamp",
     TransformOrigin => "transform-origin",
+    BoxShadow => "box-shadow",
 }
 
 impl Property {
@@ -244,6 +245,61 @@ impl Property {
     #[inline(always)]
     pub const fn is_picture(self) -> bool {
         self as usize >= Property::CORE
+    }
+}
+
+/// A set of properties, one bit for each: what a CSSOM declaration owns (`cascade::InputDeclaration`). Two words, as `Property::COUNT` is over 128.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mask([u128; 2]);
+
+impl Mask {
+    pub const NONE: Mask = Mask([0; 2]);
+
+    pub fn of(p: Property) -> Mask {
+        let mut m = Mask::NONE;
+        m.0[p as usize / 128] = 1 << (p as usize % 128);
+        m
+    }
+
+    pub fn is_empty(self) -> bool {
+        self == Mask::NONE
+    }
+
+    pub fn count_ones(self) -> u32 {
+        self.0[0].count_ones() + self.0[1].count_ones()
+    }
+}
+
+impl std::ops::BitAnd for Mask {
+    type Output = Mask;
+    fn bitand(self, o: Mask) -> Mask {
+        Mask([self.0[0] & o.0[0], self.0[1] & o.0[1]])
+    }
+}
+
+impl std::ops::BitOr for Mask {
+    type Output = Mask;
+    fn bitor(self, o: Mask) -> Mask {
+        Mask([self.0[0] | o.0[0], self.0[1] | o.0[1]])
+    }
+}
+
+impl std::ops::Not for Mask {
+    type Output = Mask;
+    fn not(self) -> Mask {
+        Mask([!self.0[0], !self.0[1]])
+    }
+}
+
+impl std::ops::BitAndAssign for Mask {
+    fn bitand_assign(&mut self, o: Mask) {
+        *self = *self & o;
+    }
+}
+
+impl std::ops::BitOrAssign for Mask {
+    fn bitor_assign(&mut self, o: Mask) {
+        *self = *self | o;
     }
 }
 
@@ -559,6 +615,9 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
     if name == "backdrop-filter" && let Some(ok) = filter_declaration(value, important, side, out) {
         return ok;
     }
+    if name == "box-shadow" && let Some(ok) = shadow_declaration(value, important, side, out) {
+        return ok;
+    }
     if let Some(ok) = crate::grid::declaration(name, value, important, side, out) {
         return ok;
     }
@@ -656,6 +715,67 @@ fn filter_declaration(value: &str, important: bool, side: &mut Side, out: &mut V
     }
     let value = if square > 0.0 { Value::Length(Length::Px(square.sqrt())) } else { Value::Keyword(Keyword::None) };
     out.push(Declared { property: Property::BackdropFilter, value, important, mirror: false });
+    Some(true)
+}
+
+/// `box-shadow`: a list of shadows, each `[inset] x y [blur [spread]] [color]` (the lengths together, the three groups in any order). The value
+/// is a `Grid::Shadows`. `None`: the value is one word (`none`, `inherit`), for the usual path. A color that needs the element (`color-mix()`
+/// with `currentcolor`) is drawn as `currentcolor` (a gap).
+fn shadow_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> Option<bool> {
+    let mut layers = Vec::new();
+    let (mut depth, mut from) = (0i32, 0);
+    for (i, c) in value.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                layers.push(&value[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    layers.push(&value[from..]);
+    let mut list = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let Some(parts) = Parts::read(layer, side) else { return Some(false) };
+        if let [Part::Keyword(_) | Part::Wide(_)] = parts.as_slice() {
+            return if list.is_empty() && !value.contains(',') { None } else { Some(false) };
+        }
+        let mut s = crate::grid::Shadow { x: Length::Px(0.0), y: Length::Px(0.0), blur: Length::Px(0.0), spread: Length::Px(0.0), color: None, inset: false };
+        let (mut lengths, mut colored, mut last) = (0, false, usize::MAX);
+        for (i, part) in parts.as_slice().iter().enumerate() {
+            let l = match *part {
+                Part::Length(l) => l,
+                Part::Number { value: 0.0, .. } => Length::Px(0.0),
+                Part::Keyword(Keyword::Inset) if !s.inset => {
+                    s.inset = true;
+                    continue;
+                }
+                Part::Color(c) if !colored => {
+                    (s.color, colored) = (Some(c), true);
+                    continue;
+                }
+                Part::ColorExpr(_) | Part::Keyword(Keyword::CurrentColor) if !colored => {
+                    colored = true;
+                    continue;
+                }
+                _ => return Some(false),
+            };
+            // The lengths come one after the other, at most four, and the blur is not negative.
+            if lengths == 4 || (lengths > 0 && last != i - 1) || (lengths == 2 && crate::grid::len_value(l) < 0.0) {
+                return Some(false);
+            }
+            *[&mut s.x, &mut s.y, &mut s.blur, &mut s.spread][lengths] = l;
+            (lengths, last) = (lengths + 1, i);
+        }
+        if lengths < 2 || parts.more {
+            return Some(false);
+        }
+        list.push(s);
+    }
+    side.grids.push(crate::grid::Grid::Shadows(list));
+    out.push(Declared { property: Property::BoxShadow, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: false });
     Some(true)
 }
 
@@ -1179,7 +1299,7 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
         "mask-position" => position(slice, [MaskPositionX, MaskPositionY], emit),
         "background-repeat" => repeat(slice, BackgroundRepeat, emit),
         "mask-repeat" => repeat(slice, MaskRepeat, emit),
-        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" | "-webkit-line-clamp" => {
+        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" | "-webkit-line-clamp" | "box-shadow" => {
             let ([one], Some(p)) = (slice, Property::from_name(name)) else { return Some(false) };
             return Some(longhand(p, *one).map(|v| emit(p, v)).is_some());
         }
@@ -1844,6 +1964,8 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         },
         // A list of functions is read by `filter_declaration`.
         BackdropFilter => one_of(part, &[K::None]),
+        // A list of shadows is read by `shadow_declaration`.
+        BoxShadow => one_of(part, &[K::None]),
         // A list, read by `family` from the text of the value. It is no one part.
         FontFamily => Option::None,
         UserSelect => one_of(part, &[K::Auto, K::Text, K::None, K::Contain, K::All]),
