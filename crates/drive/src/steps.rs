@@ -18,6 +18,9 @@
 //! fill LOC "text" keys=last   the same, but the last character is one typed key (a line feed is Enter): a widget that waits for a key
 //!                             (autocomplete) sees one, and the page renders about twice and not once for each character
 //! press [LOC] KEY              at the element (it takes the focus first) or the focused element: Enter, Tab, Escape, a, Shift+Tab, Control+a
+//! click|dblclick LOC force,  press LOC KEY force
+//!                             the same, but an element with `aria-disabled="true"` is not refused (it still gets events); a disabled
+//!                             control is
 //! scroll LOC|page DY          the wheel over the element (or the middle of the window), DY CSS pixels down
 //! expect LOC STATE            visible hidden enabled disabled checked unchecked focused | count N | text="x" | value~"x"
 //! expect url="x" | url~"x"
@@ -129,6 +132,8 @@ pub struct Step {
     /// The line as written, with `${NAME}` and not the value.
     pub text: String,
     pub action: Action,
+    /// A last word `force` on `click`, `dblclick` or `press`: act on an `aria-disabled` element.
+    pub force: bool,
 }
 
 /// One word of a line: a bare word, `key=value` or `key~value` (the value may be quoted), or a quoted text.
@@ -215,8 +220,12 @@ pub fn parse(src: &str, vars: &HashMap<String, String>) -> Result<Vec<Step>, Str
         if text.is_empty() || text.starts_with('#') {
             continue;
         }
-        let action = parse_line(text, vars).map_err(|e| format!("line {}: {e}", i + 1))?;
-        steps.push(Step { line: i + 1, text: text.to_string(), action });
+        let (body, force) = match text.strip_suffix(" force") {
+            Some(b) if matches!(b.split_whitespace().next(), Some("click" | "dblclick" | "press")) => (b.trim_end(), true),
+            _ => (text, false),
+        };
+        let action = parse_line(body, vars).map_err(|e| format!("line {}: {e}", i + 1))?;
+        steps.push(Step { line: i + 1, text: text.to_string(), action, force });
     }
     Ok(steps)
 }

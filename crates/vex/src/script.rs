@@ -585,7 +585,7 @@ impl Vm {
 
 #[cfg(test)]
 #[path = "script_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "conversion_tests.rs"]

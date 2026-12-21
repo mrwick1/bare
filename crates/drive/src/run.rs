@@ -233,6 +233,8 @@ struct Memo {
     js: Option<(String, Instant, Fail)>,
     /// When the next `expect js` check may run, set when a try skipped it. An idle page does not fail the step before that time.
     js_next: Option<Instant>,
+    /// The step of now has `force`: an `aria-disabled` target is not refused.
+    force: bool,
 }
 
 const JS_CHECK_EVERY: Duration = Duration::from_millis(100);
@@ -397,6 +399,9 @@ pub struct Session {
     wake: Option<Wake>,
     /// An `open`, `goto` or `reload` ends when the page is ready (or at the time limit), not at once. Off for a step file: its next step waits.
     pub ready_wait: bool,
+    /// A failed step saves a picture of the page in `Options::out` (`Report::failure`). Off for a caller that never shows it: the paint
+    /// and the PNG take seconds on a busy machine.
+    pub fail_shot: bool,
     pub rep: Report,
 }
 
@@ -414,7 +419,7 @@ impl Session {
         bare_net::trace::enable();
         let _ = bare_net::trace::take();
         let rep = Report { ok: true, steps: Vec::new(), failure: None, logs: Vec::new(), net: Vec::new(), ms: 0.0, window: opt.window, ticks: Ticks::default(), cookies: Vec::new() };
-        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, emulation: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, rep }
+        Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, emulation: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, fail_shot: true, rep }
     }
 
     /// The rules that mock requests of this session (`route`).
@@ -658,7 +663,10 @@ impl Session {
                     p.nap(next, Duration::from_millis(5), Duration::from_millis(20));
                 }
             }
-            let _ = p.wait_load(end.saturating_duration_since(bare_net::vclock::instant()));
+            // Only a new document is waited for: a page that has not loaded (a parsed script on its way) does not hold each eval.
+            if p.generation() != doc {
+                let _ = p.wait_load(end.saturating_duration_since(bare_net::vclock::instant()));
+            }
             // The line names the URL without its fragment (`safe_url`), so a `#hash` change gives no line.
             let (before, after) = (safe_url(&before.unwrap_or_default()), safe_url(&p.url().unwrap_or_default()));
             Ok(if after != before { format!("{out}\nnavigated: {after}") } else { out })
@@ -810,7 +818,7 @@ impl Session {
         let _context = bare_observe::process::enter(bare_observe::Ids { session: self.observe_id, step: Some(self.observe_step), ..Default::default() });
         let _observe = bare_observe::process::span("driver", "step");
         self.settle_pictures();
-        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, popup_opener, emulation, profile, hist, downloads, wake, ready_wait, events, bundle, .. } = self;
+        let Session { host, net, memo, timeout, window_cpu, nav_first, rep, preload, popup_opener, emulation, profile, hist, downloads, wake, ready_wait, events, bundle, fail_shot, .. } = self;
     let t0 = Instant::now();
     if let Some(events) = events
         && !matches!(step.action, Action::Expect(_) | Action::ExpectEvent { .. } | Action::Shot(_) | Action::Timeout(_) | Action::SaveState(_) | Action::Route(_) | Action::Unroute(_))
@@ -899,7 +907,7 @@ impl Session {
                         let pending = |n: usize| format!("{n} request{} pending", if n == 1 { "" } else { "s" });
                         let state = match (r.fail, r.idle) {
                             (Some(f), _) => Err(f),
-                            (None, Ok(())) if r.status >= 400 && doc0 != Some(r.doc) => Err(fail("page", format!("status {}: {} (title {:?}): {}", r.status, r.url, r.title, r.text))),
+                            (None, idle) if (idle.is_ok() || r.loaded) && r.status >= 400 && doc0 != Some(r.doc) => Err(fail("page", format!("status {}: {} (title {:?}): {}", r.status, r.url, r.title, r.text))),
                             (None, idle) => Ok(idle),
                         };
                         let done = match state {
@@ -909,6 +917,14 @@ impl Session {
                                 calm = if r.ran { 0 } else { calm + 1 };
                                 let since = *idle_since.get_or_insert(now);
                                 (calm >= 2 || now >= since + IDLE_GRACE).then_some(Ok(None))
+                            }
+                            // `load` ran in a new document, but requests that the page started after it still wait (a beacon, a module).
+                            // The step ends after `LOAD_GRACE` and one look with no task, as a browser driver ends at `load`: a reply that
+                            // comes at once still renders, and a later step waits for its own target.
+                            Ok(Err(_)) if r.loaded && !r.text.is_empty() && doc0 != Some(r.doc) => {
+                                calm = if r.ran { 0 } else { calm + 1 };
+                                let since = *idle_since.get_or_insert(now);
+                                (now >= since + LOAD_GRACE && (calm >= 1 || now >= since + LOAD_GRACE + IDLE_GRACE)).then_some(Ok(None))
                             }
                             // Empty and nothing can change it: no task, no request, no timer.
                             Ok(Ok(())) if !r.ran && r.next.is_none() => Some(Ok(Some(format!("not ready: body empty after {ms} ms, {}", pending(0))))),
@@ -968,6 +984,7 @@ impl Session {
             }
             a => {
                 let (a, mut m) = (a.clone(), std::mem::take(memo));
+                m.force = step.force;
                 let (out, ws) = (opt.out.clone(), red.clone());
                 match host.run(move |p| {
                     if capture_tabs { bare::agent::set_policy(false, None); }
@@ -1089,7 +1106,7 @@ impl Session {
     }
     if let Err(f) = result {
         rep.ok = false;
-        let shot = opt.out.as_ref().filter(|_| f.kind != "cancelled").and_then(|dir| {
+        let shot = opt.out.as_ref().filter(|_| f.kind != "cancelled" && *fail_shot).and_then(|dir| {
             let ws = red.clone();
             let canvas = host.run(move |p| shown(p, &ws).then(|| p.capture())).ok()?;
             Some(match canvas {
@@ -1237,6 +1254,9 @@ const COVER_WAIT: Duration = Duration::from_secs(1);
 /// How long a navigation waits for two looks with no task once the page is ready (document in, `load` run, no request). A page with a
 /// timer that always runs never gives two such looks; it was held to the time limit of the step.
 const IDLE_GRACE: Duration = Duration::from_millis(150);
+
+/// How long a navigation waits after `load` for the requests that the page started after it. A page that is idle sooner ends sooner.
+const LOAD_GRACE: Duration = Duration::from_millis(50);
 
 /// How long the end of a journey waits for the last document to reach `load` (`Session::finish`). Page time: on the benchmark clock it is virtual.
 const END_LOAD_WAIT: Duration = Duration::from_secs(5);
@@ -1395,6 +1415,7 @@ fn refused(p: &mut Page, h: Handle, r: Refusal) -> Try {
     match r {
         Refusal::Detached => Try::Again(fail("detached", format!("{what} left the document"))),
         Refusal::Hidden(why) => Try::Again(fail("hidden", format!("{what} is hidden: {why}"))),
+        Refusal::Disabled if !p.disabled_control(h) => Try::Again(fail("disabled", format!("{what} is aria-disabled (force acts on it anyway)"))),
         Refusal::Disabled => Try::Again(fail("disabled", format!("{what} is disabled"))),
         Refusal::Covered { by, top, at } => {
             let note = top.map(|t| format!("; {}", p.cover_layout(h, t))).unwrap_or_default();
@@ -1415,6 +1436,8 @@ struct Look {
     next: Option<Instant>,
     /// `Ok`: loaded, and nothing waits. `Err`: the requests that wait.
     idle: Result<(), usize>,
+    /// The document is in and `load` ran. Requests that started after `load` can still wait.
+    loaded: bool,
     /// The document did not load, or the page stopped.
     fail: Option<Fail>,
     /// Why the page stopped for good (a script made a fatal error), if it did: it cannot get ready any more.
@@ -1438,6 +1461,7 @@ const BODY_TEXT: &str = "(function(){var o=[],n=0;(function f(e){for(var c=e.fir
 fn ready(p: &mut Page, at_end: bool) -> Look {
     let (ran, next) = p.tick();
     let idle = p.idle();
+    let loaded = !p.loading() && p.browser().is_some_and(|b| b.loaded());
     let fail = p.load_error().map(|why| fail("page", format!("the document did not load: {why}")));
     let stopped = p.stopped();
     bare_observe::process::emit("driver", "readiness", || {
@@ -1446,7 +1470,7 @@ fn ready(p: &mut Page, at_end: bool) -> Look {
     });
     let (status, url) = (p.http_status(), p.url().unwrap_or_default());
     let (mut title, mut text) = (String::new(), String::new());
-    if idle.is_ok() || at_end || stopped.is_some() {
+    if idle.is_ok() || loaded || at_end || stopped.is_some() {
         title = locate::title(p).unwrap_or_default();
         text = match p.browser().map(|b| b.script_text(BODY_TEXT).map(|(_, t)| t)) {
             Some(Ok(t)) => locate::norm(&t),
@@ -1455,7 +1479,7 @@ fn ready(p: &mut Page, at_end: bool) -> Look {
         p.touched();
     }
     let waits = if at_end && idle.is_err() { waits(&p.pending()) } else { String::new() };
-    Look { ran, next, idle, fail, stopped, doc: p.generation(), status, url: safe_url(&url), title: locate::norm(&title), text, waits, logs: p.take_logs() }
+    Look { ran, next, idle, loaded, fail, stopped, doc: p.generation(), status, url: safe_url(&url), title: locate::norm(&title), text, waits, logs: p.take_logs() }
 }
 
 /// Wait until the page is ready, by the rule of `ready`: the document is in, `load` ran, nothing waits and no picture loads, on two looks
@@ -1593,6 +1617,7 @@ fn reach(p: &mut Page, m: &mut Memo, path: &[u32], a: &Action, pt: &mut (f64, f6
 }
 
 fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &Redactor) -> Try {
+    p.force_aria = m.force;
     if let Some((path, inner)) = frame_action(p, m, a) {
         // A user's pointer reaches the target through the parent: a cover in the parent, or a frame that is clipped, stops it. A `type`
         // that goes on with its keys has already clicked.

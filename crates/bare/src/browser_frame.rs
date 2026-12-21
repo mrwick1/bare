@@ -16,7 +16,8 @@
 //!    frame runs waits for the next frame. A callback that is cancelled while the frame runs does not run, also if it was queued before.
 //!    Each callback runs in its own task-like step: a throw is reported (`Browser::take_reports`, type `animationframe`) and the frame goes on,
 //!    and a microtask checkpoint follows each callback.
-//! 2. `ResizeObserver` (`browser_resize.rs`). 3. `IntersectionObserver` (`browser_intersection.rs`).
+//! 2. `ResizeObserver` (`browser_resize.rs`). 3. `IntersectionObserver` (`browser_intersection.rs`). 4. Layout shifts and contentful paints
+//!    (`browser_perf_observer.rs`).
 //!
 //! The settle rule treats a rendering step as quiet when its callbacks and observers changed the DOM at most 8 times and queued nothing
 //! but the next step (`Sched::frame_idle`, `browser_scheduler.rs`). A loop of such steps does not keep a session from settling.
@@ -102,7 +103,7 @@ impl<E: Eng> Dom<E> {
 
     /// Does an observer want a frame now? (A page with no observer pays two borrows.)
     pub(crate) fn frame_wanted(&self) -> bool {
-        self.resize_wants_frame() | self.io_wants_frame()
+        self.resize_wants_frame() | self.io_wants_frame() | self.vitals_wants_frame()
     }
 
     /// The rendering step: callbacks, then the observers, in the order of the standard (see the header).
@@ -129,6 +130,7 @@ impl<E: Eng> Dom<E> {
         self.motion_frame(it)?;
         self.resize_frame(it)?;
         self.io_frame(it)?;
+        self.vitals_frame(it)?;
         if !self.frame.cbs.borrow().is_empty() {
             self.want_frame()?;
         }
