@@ -29,7 +29,7 @@ Median idle end 780 MiB. Before this change (round 3 of the goal ledger) the med
 | `tools/portable_check.sh --scan` | 26 lines, the same list as main. |
 | `cargo xwin check --target x86_64-pc-windows-msvc --workspace --all-targets` | exit 0. 18 warnings, none in a changed file. |
 | `cargo check --target aarch64-apple-darwin --workspace --all-targets` | exit 0 with `CC_aarch64_apple_darwin=clang`. With gcc, the `psm` build script fails (`-arch` is a clang flag). |
-| Miri | `heap_evac_cutoff_tests` runs under Miri with fewer cells. The full-block test is ignored under Miri. |
+| `cargo +nightly miri test -p bare-vex --lib -- heap::evac_cutoff_tests::` | 2 pass, 2 ignored, no UB. Under Miri the tests keep 120 cells, which do not fill a block, so the two tests that need a block 2/3 or 4/5 full are ignored. |
 
 ## Not tested
 
