@@ -10,7 +10,7 @@ const IDLE: Duration = Duration::from_millis(300);
 const QUIET: Duration = Duration::from_millis(100);
 
 fn cfg() -> Frag {
-    Frag { ratio: 1.5, slack: 32 * MIB, cooldown: Duration::from_secs(60), max: 3, regrow: 64 * MIB }
+    Frag { ratio: 1.5, slack: 32 * MIB, cooldown: Duration::from_secs(60) }
 }
 
 /// An idle period whose idle collection ran 61 s ago.
@@ -46,43 +46,36 @@ fn the_cooldown_stops_quick_repeats() {
     let f = cfg();
     assert!(!f.due(400 * MIB, 100 * MIB, &st, start + Duration::from_secs(59)), "59 s after the idle collection");
     assert!(f.due(400 * MIB, 100 * MIB, &st, start + Duration::from_secs(60)));
-    st.done(start + Duration::from_secs(60), 150 * MIB);
+    st.done(start + Duration::from_secs(60));
     assert!(!f.due(400 * MIB, 100 * MIB, &st, start + Duration::from_secs(119)), "59 s after the re-compaction");
     assert!(f.due(400 * MIB, 100 * MIB, &st, start + Duration::from_secs(120)));
 }
 
 #[test]
-fn the_cap_holds_unless_the_heap_grows_again() {
+fn passes_repeat_with_no_cap() {
     let start = Instant::now();
     let mut st = FragState::default();
     st.start(start);
     let f = cfg();
     let mut t = start;
-    for _ in 0..3 {
+    for _ in 0..10 {
         t += Duration::from_secs(60);
-        assert!(f.due(300 * MIB, 100 * MIB, &st, t));
-        st.done(t, 250 * MIB);
+        assert!(f.due(300 * MIB, 100 * MIB, &st, t), "pass {}", st.n + 1);
+        st.done(t);
     }
-    t += Duration::from_secs(60);
-    assert!(!f.due(300 * MIB, 100 * MIB, &st, t), "a fourth re-compaction in one idle period");
-    assert!(!f.due(313 * MIB, 100 * MIB, &st, t), "63 MiB of growth");
-    assert!(f.due(314 * MIB, 100 * MIB, &st, t), "64 MiB of growth since the last one");
-    // A new idle period resets the count.
-    st.start(t);
-    assert!(f.due(300 * MIB, 100 * MIB, &st, t + Duration::from_secs(60)));
 }
 
 fn big(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap();
 }
 
-/// A page with evacuation on, short idle times, and re-compaction of any heap after `cooldown`, at most `max` times.
-fn browser(cooldown: Duration, max: u32) -> Browser<New> {
+/// A page with evacuation on, short idle times, and re-compaction of any heap after `cooldown`.
+fn browser(cooldown: Duration) -> Browser<New> {
     let mut b = Browser::<New>::make(bare_html::tree::parse("<!doctype html><p>idle</p>"), BrowserLimits::default(), Default::default(), Default::default()).unwrap();
     b.it.evac_min = Some(0);
     b.it.evac_idle = IDLE;
     b.it.evac_quiet = QUIET;
-    b.frag_cfg = Frag { ratio: 0.0, slack: 0, cooldown, max, regrow: usize::MAX / 2 };
+    b.frag_cfg = Frag { ratio: 0.0, slack: 0, cooldown };
     b
 }
 
@@ -99,7 +92,7 @@ fn first(b: &mut Browser<New>) {
 #[test]
 fn a_page_compacts_again_after_the_cooldown() {
     big(|| {
-        let mut b = browser(Duration::from_millis(100), 3);
+        let mut b = browser(Duration::from_millis(100));
         first(&mut b);
         let n = b.it.collections;
         assert!(!b.idle_collect().unwrap(), "re-compacted inside the cooldown");
@@ -115,7 +108,7 @@ fn a_page_compacts_again_after_the_cooldown() {
 #[test]
 fn an_active_user_stops_the_re_compaction() {
     big(|| {
-        let mut b = browser(Duration::ZERO, 3);
+        let mut b = browser(Duration::ZERO);
         first(&mut b);
         b.active = Instant::now();
         let n = b.it.collections;
@@ -125,19 +118,17 @@ fn an_active_user_stops_the_re_compaction() {
 }
 
 #[test]
-fn input_resets_the_cap() {
+fn input_starts_a_new_count() {
     big(|| {
-        let mut b = browser(Duration::ZERO, 1);
+        let mut b = browser(Duration::ZERO);
         first(&mut b);
         assert!(b.idle_collect().unwrap(), "no re-compaction");
-        let n = b.it.collections;
-        assert!(!b.idle_collect().unwrap(), "re-compacted over the cap");
-        assert_eq!(b.it.collections, n);
-        // An input or a navigation starts a new idle period: its idle collection and one re-compaction run again.
+        assert_eq!(b.frag.n, 1);
+        // An input or a navigation starts a new idle period: its idle collection runs again, and the count starts at 0.
         b.active = Instant::now();
         first(&mut b);
         assert_eq!(b.frag.n, 0);
-        assert!(b.idle_collect().unwrap(), "the cap did not reset");
+        assert!(b.idle_collect().unwrap(), "no re-compaction in the new idle period");
         assert_eq!(b.frag.n, 1);
     });
 }
