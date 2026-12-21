@@ -124,6 +124,11 @@ struct Wait {
 
 const WAIT_CHUNK: usize = 256;
 
+/// A code index or a unit as a column value. A value past `u32::MAX` stops here: a cast would wrap and name another code.
+fn row(n: usize) -> u32 {
+    u32::try_from(n).expect("a code index or a unit fits in u32")
+}
+
 /// Only the last chunk has spare rows. A completed row keeps its unit for source lookups.
 struct WaitChunk {
     len: usize,
@@ -199,7 +204,7 @@ impl Lazy {
     fn wait(&mut self, unit: usize, pending: impl IntoIterator<Item = (usize, Child)>) {
         for (ci, ch) in pending {
             debug_assert!(ch.ready.is_none(), "a ready child has no stub");
-            self.push_wait(Wait { ci: ci as u32, unit: unit as u32, id: ch.id, chain: ch.chain, self_name: ch.self_name });
+            self.push_wait(Wait { ci: row(ci), unit: row(unit), id: ch.id, chain: ch.chain, self_name: ch.self_name });
         }
     }
 }
@@ -302,7 +307,7 @@ impl LazyCompile for Lazy {
             crate::verify::verify_at(&code, codes.len(), codes.len() + 1)?;
         }
         let ci = codes.push_all(vec![code]);
-        self.push_wait(Wait { ci: ci as u32, unit: u as u32, id, chain: None, self_name: false });
+        self.push_wait(Wait { ci: row(ci), unit: row(u), id, chain: None, self_name: false });
         Ok(ci)
     }
 
