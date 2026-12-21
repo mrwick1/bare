@@ -631,3 +631,6 @@ mod keys_tests;
 #[cfg(test)]
 #[path = "bi_json_value_cache_tests.rs"]
 mod value_cache_tests;
+#[cfg(test)]
+#[path = "bi_json_value_cache_gc_tests.rs"]
+mod value_cache_gc_tests;

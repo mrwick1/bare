@@ -15,6 +15,11 @@ const VALUE_STR_MAX: usize = 8192;
 /// The slots of the cache: 32 KiB.
 const VALUE_STRS: usize = 4096;
 
+/// Is the cache of [`Realm::value_str`] on? `BARE_STR_CACHE=0` turns it off without a new build.
+pub(crate) fn value_strs_on(v: Option<&str>) -> bool {
+    v != Some("0")
+}
+
 /// The cache of [`Realm::value_str`]: one string per slot, by hash; a newer string takes the slot.
 pub(crate) struct ValueStrs {
     moves: u32,
@@ -46,7 +51,8 @@ impl Realm {
     /// cache of recent ones when it is there, so the copies share one cell. A string has no identity in JavaScript, so this is not
     /// observable. A collection may free or move a cell, so the cache is emptied when the heap marks or moves.
     pub(crate) fn value_str(&mut self, c: Chars) -> Value {
-        if c.len() > VALUE_STR_MAX {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| value_strs_on(std::env::var("BARE_STR_CACHE").ok().as_deref()));
+        if c.len() > VALUE_STR_MAX || !*ON {
             return Str::new(&mut self.heap, c).expect("memory").value();
         }
         let (h, moves) = (c.hash(), self.heap.moves());
