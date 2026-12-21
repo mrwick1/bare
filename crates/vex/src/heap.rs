@@ -90,6 +90,12 @@ const SEG_CUTOFF: usize = 85;
 /// their live bytes; at 75% they stay at 1.20-1.24 x, 26 MiB less at idle end, with the same pauses (docs/internal/goal-750.md,
 /// round 3). 90% gave only 7 MiB more.
 const EVAC_CUTOFF: usize = 75;
+
+/// The evacuation cutoff from `BARE_EVAC_CUT`: a percent from 1 to 100, else [`EVAC_CUTOFF`]. The switch lets a user go back to 50
+/// without a new build.
+pub(crate) fn evac_cut(v: Option<&str>) -> usize {
+    v.and_then(|v| v.parse().ok()).filter(|p| (1..=100).contains(p)).unwrap_or(EVAC_CUTOFF)
+}
 /// The sources of a pin ([`pin`]): what holds the address of the cell outside the heap. [`EvacStats::pin_src`] counts bytes by source.
 pub(crate) const PIN_STACK: u8 = 0;
 pub(crate) const PIN_PERSIST: u8 = 1;
@@ -247,6 +253,8 @@ pub struct Heap {
     /// Poison mode: [`Heap::evacuate`] fills each emptied block with [`POISON`] and keeps it mapped until the next evacuation, so a
     /// pointer that the fix-up missed reads poison.
     pub(crate) poison: bool,
+    /// The evacuation cutoff in percent ([`evac_cut`]).
+    pub(crate) evac_cut: usize,
     quarantine: Vec<Block>,
     /// The blocks that the running evacuation emptied, until [`Heap::evac_done`].
     emptied: Vec<Block>,
@@ -324,6 +332,7 @@ impl Default for Heap {
             touched: Vec::new(),
             pinning: false,
             poison: cfg!(debug_assertions) || std::env::var_os("BARE_EVAC_POISON").is_some_and(|v| v == "1"),
+            evac_cut: evac_cut(std::env::var("BARE_EVAC_CUT").ok().as_deref()),
             quarantine: Vec::new(),
             emptied: Vec::new(),
             pin_log: false,
@@ -1275,7 +1284,7 @@ impl Heap {
                 }
                 // A segregated evacuation also takes a fuller block when it holds a cold cell: the cold cell leaves its hot neighbours.
                 // SAFETY: the marks name live cells of this block.
-                if live * 100 >= cells * EVAC_CUTOFF && !(seg && live * 100 < cells * SEG_CUTOFF && unsafe { cold_live(b) } > 0) {
+                if live * 100 >= cells * self.evac_cut && !(seg && live * 100 < cells * SEG_CUTOFF && unsafe { cold_live(b) } > 0) {
                     continue;
                 }
                 let used = (FIRST + cells * cell).div_ceil(PAGE);

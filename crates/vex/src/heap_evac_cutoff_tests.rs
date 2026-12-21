@@ -57,3 +57,21 @@ fn a_block_four_fifths_full_stays() {
     let (st, moved) = evacuate(&mut vm);
     assert!(!moved, "{st:?}");
 }
+
+#[test]
+fn a_lower_cutoff_keeps_a_block_two_thirds_full() {
+    let mut vm = vm_filled(2, 3);
+    vm.realm.heap.evac_cut = 50;
+    let (st, moved) = evacuate(&mut vm);
+    assert!(!moved, "{st:?}");
+}
+
+#[test]
+fn the_cutoff_reads_a_percent_from_1_to_100() {
+    use crate::heap::evac_cut;
+    assert_eq!(evac_cut(None), 75);
+    assert_eq!(evac_cut(Some("50")), 50);
+    assert_eq!(evac_cut(Some("0")), 75);
+    assert_eq!(evac_cut(Some("101")), 75);
+    assert_eq!(evac_cut(Some("x")), 75);
+}
