@@ -151,6 +151,33 @@ fn error_result(text: impl Into<String>) -> Value {
     json!({"content": [{"type": "text", "text": text.into()}], "isError": true})
 }
 
+thread_local! {
+    /// Where the last panic on this thread was, and its message when the code wrote it as a fixed text.
+    static PANIC_AT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`. A panic becomes an error reply that names the file, line and column of the panic, so that a report points at the code.
+/// A message formatted at run time can hold page or typed text, so only a fixed message (`&'static str`) goes into the reply.
+fn guarded(f: impl FnOnce() -> Value) -> Value {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let mut at = info.location().map_or("an unknown place".to_string(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+            if let Some(m) = info.payload().downcast_ref::<&'static str>() {
+                at = format!("{at}: {m}");
+            }
+            PANIC_AT.with(|p| *p.borrow_mut() = Some(at));
+            default(info);
+        }));
+    });
+    PANIC_AT.with(|p| p.borrow_mut().take());
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        let at = PANIC_AT.with(|p| p.borrow_mut().take()).unwrap_or_else(|| "an unknown place".to_string());
+        error_result(format!("internal error: the call panicked at {at}"))
+    })
+}
+
 fn main() {
     let _monitor = bare_observe::process::Process::from_env(false).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
     if std::env::args().nth(1).as_deref() == Some("--stats") {
@@ -586,9 +613,9 @@ impl Server {
         } else {
             job.started = true;
             set_cancel(Some(job.cancel.clone()));
-            let r = catch_unwind(AssertUnwindSafe(|| self.call(&job.params)));
+            let r = guarded(|| self.call(&job.params));
             set_cancel(None);
-            r.unwrap_or_else(|_| error_result("internal error: the call panicked"))
+            r
         };
         // `busy` drops before the reply is sent, so a client that has the reply sees an idle session.
         if let Some(b) = busy {
@@ -2455,6 +2482,9 @@ mod wake_tests;
 
 #[cfg(test)]
 mod step_url_tests;
+
+#[cfg(test)]
+mod panic_note_tests;
 
 #[cfg(test)]
 mod dispatch_tests {
