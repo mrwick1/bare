@@ -53,7 +53,7 @@ The `evacsrc:` log splits the pinned bytes by source. `PIN_COLD` is 0 KiB in bot
 ### What changed
 
 - `Heap::spill_cold_dest` spills more blocks after the cold destination blocks. A block of a normal size class spills in place when it has live cells and no page after page 0 was touched in the hotness window. The pass skips blocks that hold atoms or symbols (`holds_fixed`) and blocks that `gc::summarize` refuses. Page 0 keeps the block header and stays in RAM.
-- `BARE_COLD_SEG` is on by default. `BARE_COLD_SEG=0` turns it off. Each realm has its own switch (`Realm::cold_seg`) and window length (`Realm::evac_window`) for tests.
+- `BARE_COLD_SEG` is on by default. `BARE_COLD_SEG=0` turns it off. Since 2026-12-18 it is off by default, and `BARE_COLD_SEG=1` turns it on. Each realm has its own switch (`Realm::cold_seg`) and window length (`Realm::evac_window`) for tests.
 - `BARE_EVAC_LOG=1` logs the in-place counts (`coldseg:`), the fault-backs after each collection (`coldback:`) and the heap bytes every 20 s (`vexmem:`). `bare_os::cold::restore_nanos` gives the time spent in restores.
 - Tests: `heap_cold_inplace_tests.rs`. A pinned block and a dense block that the window did not touch spill in place. A raw read through the old address brings each block back with the same values. A block touched in the window stays in RAM.
 

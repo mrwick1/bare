@@ -138,12 +138,13 @@ fn pure_cold_blocks_go_to_the_file_and_come_back_with_the_same_values_and_identi
 #[test]
 #[cfg_attr(miri, ignore)]
 fn the_collections_of_a_heap_with_no_spill_policy_spill_nothing() {
-    // The switch is on by default and is read once for the process: the test runs in a child process with `BARE_COLD_SEG=0`.
-    if std::env::var_os("BARE_COLD_SEG").is_none_or(|v| v != "0") {
+    // The switch is off by default and is read once for the process: the test runs in a child process with no `BARE_COLD_SEG`.
+    if std::env::var_os("BARE_COLD_SEG_OFF_CHILD").is_none() {
         let exe = std::env::current_exe().expect("the test binary");
         let out = std::process::Command::new(exe)
             .args(["--exact", "heap::cold_seg_tests::the_collections_of_a_heap_with_no_spill_policy_spill_nothing", "--nocapture", "--test-threads=1"])
-            .env("BARE_COLD_SEG", "0")
+            .env("BARE_COLD_SEG_OFF_CHILD", "1")
+            .env_remove("BARE_COLD_SEG")
             .output()
             .expect("the child runs");
         let text = String::from_utf8_lossy(&out.stdout);
@@ -156,7 +157,7 @@ fn the_collections_of_a_heap_with_no_spill_policy_spill_nothing() {
     run(&mut vm, "var warm = check(0, NN / 4);");
     let st = evacuate(&mut vm);
     assert!(st.cold_blocks > 0, "{st:?}");
-    // `Realm::collect` spills only when `BARE_COLD_SEG` is not `0` (and a heap that `enable_cold` armed): neither here.
+    // `Realm::collect` spills only when `BARE_COLD_SEG=1` (and a heap that `enable_cold` armed): neither here.
     assert_eq!(vm.realm.heap.cold_stats(), ColdStats::default());
     assert_eq!(vm.realm.heap.cold_fault_backs(), (0, 0));
     assert!(!vm.realm.heap.cold_on());

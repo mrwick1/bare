@@ -24,6 +24,8 @@ fn browser() -> Browser<New> {
     b.it.evac_idle = IDLE;
     b.it.evac_quiet = QUIET;
     b.it.evac_window = WINDOW;
+    // The window is off by default (`BARE_COLD_SEG`): these tests are about it.
+    b.it.set_evac_seg(true);
     b
 }
 

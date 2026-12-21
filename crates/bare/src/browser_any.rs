@@ -294,6 +294,20 @@ impl AnyBrowser {
         }
     }
 
+    /// When script last ran from the top (`Realm::evac_quiet`): the outer `None` when evacuation is off.
+    pub(crate) fn last_ran(&self) -> Option<Option<std::time::Instant>> {
+        match self {
+            AnyBrowser::New(b) => b.it.evac_idle().map(|(ran, ..)| ran),
+        }
+    }
+
+    /// Put back the time of the last script run (`last_ran`).
+    pub(crate) fn put_ran(&mut self, ran: Option<std::time::Instant>) {
+        match self {
+            AnyBrowser::New(b) => b.it.set_ran(ran),
+        }
+    }
+
     /// Does `source` give `true`? The check is not a script of the page: it does not delay the idle collection
     /// (`Realm::evac_quiet`), so a driver that polls does not block it.
     pub fn script_true(&mut self, source: &str) -> AR<bool> {

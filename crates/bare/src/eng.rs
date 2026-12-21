@@ -226,6 +226,8 @@ pub trait Ops<E: Eng>: Sized {
     fn evac_window(&mut self) -> Option<std::time::Instant>;
     /// Put back the time of the last script run (the first field of `evac_idle`).
     fn set_ran(&mut self, ran: Option<std::time::Instant>);
+    /// The mapped and the live bytes of the heap (`Realm::raw_heap_frag`). `None` when the cold spill is on.
+    fn heap_frag(&self) -> Option<(usize, usize)>;
     fn api_err<'s>(&mut self, e: Fault<E>) -> bare_js_api::Error<'s>;
     fn api_unerr(&mut self, e: bare_js_api::Error<'_>) -> Fault<E>;
     /// A host call ended with `Abort::Unsupported`. True when it is a gate, not a heap error: then the saved fault is cleared.

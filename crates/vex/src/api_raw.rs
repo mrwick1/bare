@@ -109,6 +109,13 @@ impl Realm {
         self.evac_min.map(|_| (self.api.ran, self.evac_quiet, self.evac_idle))
     }
 
+    /// The bytes that the heap maps (blocks in use, pooled blocks and large objects) and the bytes that the last collection found
+    /// live, for the host's re-compaction of a fragmented heap. `None` when the cold spill is on (`BARE_COLD_SEG=1`): its idle cycle
+    /// owns the moving collections then.
+    pub fn raw_heap_frag(&self) -> Option<(usize, usize)> {
+        (!self.cold_seg).then(|| (self.heap.mapped_bytes(), self.last_gc.live_bytes))
+    }
+
     /// Set the time of the last script run (`ApiState::ran`). The host puts back the time after a run that is not a script of the
     /// page, such as a check of a test driver.
     pub fn raw_set_ran(&mut self, ran: Option<std::time::Instant>) {

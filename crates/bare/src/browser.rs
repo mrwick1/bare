@@ -2026,6 +2026,9 @@ pub struct Browser<E: Eng = New> {
     idle_done: Option<std::time::Instant>,
     /// The end of the open hotness window of the idle collection (`Eng::evac_window`).
     window_wait: Option<std::time::Instant>,
+    /// The re-compactions of a fragmented heap in this idle period (`browser_idle_frag.rs`), and their thresholds.
+    pub(crate) frag: crate::browser_idle_frag::FragState,
+    pub(crate) frag_cfg: crate::browser_idle_frag::Frag,
 }
 
 /// What a dispatch from the test driver did.
@@ -2159,7 +2162,7 @@ impl<E: Eng> Browser<E> {
                 dom.reclaim.set_always(true);
             }
         }
-        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id(), active: std::time::Instant::now(), idle_done: None, window_wait: None })
+        Ok(Browser { it, dom, observe_document: bare_observe::process::next_id(), active: std::time::Instant::now(), idle_done: None, window_wait: None, frag: Default::default(), frag_cfg: crate::browser_idle_frag::Frag::env() })
     }
 
     /// The native document. Do not hold a mutable borrow across a call into the browser.
@@ -2286,46 +2289,87 @@ impl<E: Eng> Browser<E> {
     }
 
     /// Collect once in each idle period, and let that collection move the sparse blocks (`Realm::raw_evac_open`): no input or
-    /// navigation for the idle time, and no script for the quiet time. The caller is between tasks. The child pages in this thread
-    /// collect by the same rule. Gives whether this page collected.
+    /// navigation for the idle time, and no script for the quiet time. Later in the period, move them again when the heap is
+    /// fragmented (`browser_idle_frag.rs`). The caller is between tasks. The child pages in this thread collect by the same rule.
+    /// Gives whether this page collected.
     pub fn idle_collect(&mut self) -> R<E, bool> {
+        let (ran, frag) = self.idle_step()?;
+        if frag {
+            // One re-compaction or more in this thread: give the freed pages back once.
+            bare_vex::bytecode::release_slabs();
+            bare_os::pages::trim_heap();
+        }
+        Ok(ran)
+    }
+
+    /// `idle_collect` without the trim of the re-compactions: gives whether this page collected, and whether this page or a child
+    /// page re-compacted.
+    pub(crate) fn idle_step(&mut self) -> R<E, (bool, bool)> {
         static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_EVAC_LOG").is_some());
-        let Some((from, due)) = self.idle_from() else { return Ok(false) };
-        self.kids_idle_collect();
-        if self.idle_done == Some(from) || std::time::Instant::now() < due {
-            return Ok(false);
+        let Some((from, due)) = self.idle_from() else { return Ok((false, false)) };
+        let kids = self.kids_idle_collect();
+        let now = std::time::Instant::now();
+        if now < due {
+            return Ok((false, kids));
+        }
+        if self.idle_done == Some(from) {
+            let frag = self.frag_collect(now)?;
+            return Ok((frag, frag || kids));
         }
         // Let the hotness window see which cells the page still touches before the cells move.
         if let Some(t) = self.it.evac_window() {
             self.window_wait = Some(t);
-            return Ok(false);
+            return Ok((false, kids));
         }
         self.window_wait = None;
         self.idle_done = Some(from);
-        if *LOG {
-            let ran = self.it.evac_idle().and_then(|(r, ..)| r).map_or(-1, |r| r.elapsed().as_millis() as i64);
-            eprintln!("evacidle: idle_ms={} quiet_ms={ran}", from.elapsed().as_millis());
-        }
+        let quiet = self.it.evac_idle().and_then(|(r, ..)| r).map_or(-1, |r| r.elapsed().as_millis() as i64);
         // The disk tier keeps the replies. The memory copies only make a later load faster.
         self.dom.fetch.client.borrow().clear_memory_cache();
         self.it.evac_open();
         self.collect(&[])?;
+        self.frag.start(std::time::Instant::now());
+        if *LOG {
+            eprintln!("evacidle: reason=first idle_ms={} quiet_ms={quiet} ms={} {}", from.elapsed().as_millis(), now.elapsed().as_millis(), self.frag_log());
+        }
         // The write-once code arrays are in file pages: give their pages back first.
         bare_vex::bytecode::release_slabs();
-        // The collection freed memory into the glibc heap: give its free pages back to the OS, once per idle period. `BARE_NO_TRIM=1`
-        // turns it off. With another allocator in front of `malloc` the call only trims what glibc still owns.
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        {
-            static TRIM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BARE_NO_TRIM").is_none_or(|v| v != "1"));
-            unsafe extern "C" {
-                fn malloc_trim(pad: usize) -> i32;
-            }
-            if *TRIM {
-                // SAFETY: glibc; it frees unused pages of the heap and touches no live block.
-                unsafe { malloc_trim(0) };
-            }
+        // The collection freed memory into the glibc heap: give its free pages back to the OS, once per idle period.
+        bare_os::pages::trim_heap();
+        Ok((true, kids))
+    }
+
+    /// The re-compaction of a fragmented heap, after the idle collection of this idle period (`browser_idle_frag.rs`). The caller
+    /// trims once for all the pages of its thread. Gives whether it ran.
+    fn frag_collect(&mut self, now: std::time::Instant) -> R<E, bool> {
+        let Some((mapped, live)) = self.it.heap_frag() else { return Ok(false) };
+        if !self.frag_cfg.due(mapped, live, &self.frag, now) {
+            return Ok(false);
+        }
+        self.it.evac_open();
+        self.collect(&[])?;
+        let after = self.it.heap_frag().map_or(mapped, |(m, _)| m);
+        self.frag.done(std::time::Instant::now(), after);
+        if std::env::var_os("BARE_EVAC_LOG").is_some() {
+            let mib = |b: usize| b as f64 / 1048576.0;
+            eprintln!(
+                "evacidle: reason=frag n={} ms={} before_mapped_mib={:.1} before_live_mib={:.1} {}",
+                self.frag.n,
+                now.elapsed().as_millis(),
+                mib(mapped),
+                mib(live),
+                self.frag_log()
+            );
         }
         Ok(true)
+    }
+
+    /// The end of an `evacidle:` log line: the time, the heap after the collection, and the document.
+    fn frag_log(&self) -> String {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let (mapped, live) = self.it.heap_frag().unwrap_or((0, 0));
+        let url = self.document_url().unwrap_or_default();
+        format!("t_ms={t} mapped_mib={:.1} live_mib={:.1} url={}", mapped as f64 / 1048576.0, live as f64 / 1048576.0, url.get(..url.len().min(90)).unwrap_or(""))
     }
 
     /// Listener exceptions so far, oldest first. Clears the list.

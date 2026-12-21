@@ -668,7 +668,7 @@ mod os {
         use std::os::windows::io::IntoRawHandle;
         const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
         const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-        let dir = crate::cache_dir().filter(|d| std::fs::create_dir_all(d).is_ok()).unwrap_or_else(std::env::temp_dir);
+        let dir = crate::spill::dir();
         let mut seed = [0u8; 8];
         crate::random::fill(&mut seed)?;
         let path = dir.join(format!(".bare-cold-{}-{:016x}", std::process::id(), u64::from_ne_bytes(seed)));

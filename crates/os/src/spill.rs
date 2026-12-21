@@ -81,6 +81,49 @@ pub fn give_back_packed() {
     os::give_back_packed();
 }
 
+/// Whether `dir` is on a RAM-backed file system (tmpfs, ramfs). Pages that a spill file gives back free no memory there. Only Linux
+/// on a 64-bit target tells; every other target, and Miri, answers `false`.
+pub fn ram_backed(dir: &std::path::Path) -> bool {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const TMPFS_MAGIC: u64 = 0x0102_1994;
+        const RAMFS_MAGIC: u64 = 0x8584_58f6;
+        unsafe extern "C" {
+            fn statfs(path: *const std::ffi::c_char, buf: *mut u64) -> i32;
+        }
+        let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+        // `struct statfs` is 120 bytes on x86_64 and aarch64, and starts with `f_type` (a long); the buffer is larger.
+        let mut buf = [0u64; 32];
+        // SAFETY: `path` is a NUL-terminated string and `buf` is larger than `struct statfs`.
+        let ok = unsafe { statfs(path.as_ptr(), buf.as_mut_ptr()) } == 0;
+        ok && matches!(buf[0], TMPFS_MAGIC | RAMFS_MAGIC)
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64", not(miri))))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+/// The directory of the spill and cold files: the cache root, else the temp dir. A directory on a RAM-backed file system loses to one
+/// that is not. When both are RAM-backed, the first is used and one warning goes to stderr per process.
+pub(crate) fn dir() -> std::path::PathBuf {
+    pick(crate::cache_dir().filter(|d| std::fs::create_dir_all(d).is_ok()), std::env::temp_dir())
+}
+
+fn pick(cache: Option<std::path::PathBuf>, temp: std::path::PathBuf) -> std::path::PathBuf {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let first = cache.clone().unwrap_or_else(|| temp.clone());
+    match cache.into_iter().chain([temp]).find(|d| !ram_backed(d)) {
+        Some(dir) => dir,
+        None => {
+            WARNED.call_once(|| eprintln!("bare: the spill files are in {}, which is RAM-backed; giving pages back frees no memory", first.display()));
+            first
+        }
+    }
+}
+
 #[cfg(all(unix, not(miri)))]
 pub(crate) use os::open;
 
@@ -233,7 +276,7 @@ mod os {
 
     /// A new file in the cache root (else the temp dir), unlinked at once. `cold.rs` keeps the pages of cold heap blocks in one.
     pub(crate) fn open() -> io::Result<File> {
-        let dir = crate::cache_dir().filter(|d| std::fs::create_dir_all(d).is_ok()).unwrap_or_else(std::env::temp_dir);
+        let dir = super::dir();
         let mut seed = [0u8; 8];
         crate::random::fill(&mut seed)?;
         let path = dir.join(format!(".bare-spill-{}-{:016x}", std::process::id(), u64::from_ne_bytes(seed)));
@@ -292,6 +335,10 @@ mod os {
 
     pub fn give_back_packed() {}
 }
+
+#[cfg(all(test, target_os = "linux", not(miri)))]
+#[path = "spill_tmpfs_tests.rs"]
+mod spill_tmpfs_tests;
 
 #[cfg(all(test, unix, not(miri)))]
 mod tests {
