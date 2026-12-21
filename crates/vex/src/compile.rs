@@ -58,15 +58,29 @@ pub(crate) type CR<T = ()> = Result<T, CompileError>;
 #[derive(Debug)]
 pub struct Level {
     pub parent: Option<Rc<Level>>,
-    pub vars: Vec<LevelVar>,
+    vars: Bindings,
     dynamic: bool,
-    /// Name to position in `vars`, for a level with more than `INDEX_MIN` names.
-    index: HashMap<Box<str>, u32>,
+    marker: Option<u8>,
 }
 
 #[derive(Debug)]
-pub struct LevelVar {
-    pub name: Box<str>,
+enum Bindings {
+    Packed { names: Box<str>, vars: Box<[Binding]> },
+    Full(Box<[LevelVar]>),
+}
+
+#[derive(Debug)]
+struct Binding {
+    end: u32,
+    slot: u32,
+    tdz: bool,
+    konst: bool,
+    callee: bool,
+}
+
+#[derive(Debug)]
+pub struct LevelVar<S = Box<str>> {
+    pub name: S,
     pub slot: u32,
     /// A `let`, `const` or `class`: a read can find the hole.
     pub tdz: bool,
@@ -75,29 +89,86 @@ pub struct LevelVar {
     pub callee: bool,
     /// A module binding that lives in a property of an environment object (`docs/internal/design-js2-host-api.md` section 12): the slot holds the
     /// object and this is the name of the property. Only the `Level` of a module has such a variable.
-    pub env: Option<Box<str>>,
+    pub env: Option<S>,
 }
 
 impl Level {
     pub fn new(parent: Option<Rc<Level>>, vars: Vec<LevelVar>) -> Level {
-        let index = if vars.len() > INDEX_MIN { vars.iter().enumerate().map(|(i, v)| (v.name.clone(), i as u32)).collect() } else { HashMap::default() };
-        let dynamic = vars.first().is_some_and(|v| v.name.starts_with("%scope:")) || parent.as_ref().is_some_and(|l| l.dynamic);
-        Level { parent, vars, index, dynamic }
+        Self::from_vars(parent, vars)
+    }
+
+    // The compiler borrows names from declarations until it copies them into one string.
+    fn from_vars<S: AsRef<str> + Into<Box<str>>>(parent: Option<Rc<Level>>, mut vars: Vec<LevelVar<S>>) -> Level {
+        let first = vars.first().map(|v| v.name.as_ref());
+        let dynamic = first.is_some_and(|n| n.starts_with("%scope:")) || parent.as_ref().is_some_and(|l| l.dynamic);
+        let marker = match first {
+            Some("%scope:with") => Some(0),
+            Some("%scope:eval") => Some(1),
+            _ => None,
+        };
+        // Stable order preserves the last declaration of a repeated name.
+        if vars.len() > INDEX_MIN {
+            vars.sort_by(|a, b| a.name.as_ref().cmp(b.name.as_ref()));
+        }
+        let bytes = vars.iter().try_fold(0u32, |n, v| {
+            if v.env.is_some() { return None; }
+            n.checked_add(u32::try_from(v.name.as_ref().len()).ok()?)
+        });
+        let vars = if let Some(bytes) = bytes {
+            let mut names = String::with_capacity(bytes as usize);
+            let vars = vars.into_iter().map(|v| {
+                names.push_str(v.name.as_ref());
+                Binding { end: names.len() as u32, slot: v.slot, tdz: v.tdz, konst: v.konst, callee: v.callee }
+            }).collect();
+            Bindings::Packed { names: names.into_boxed_str(), vars }
+        } else {
+            // Keep module property keys and names whose offsets do not fit in u32.
+            Bindings::Full(vars.into_iter().map(|v| LevelVar {
+                name: v.name.into(), slot: v.slot, tdz: v.tdz, konst: v.konst, callee: v.callee, env: v.env.map(Into::into),
+            }).collect())
+        };
+        Level { parent, vars, dynamic, marker }
     }
 
     pub(crate) fn cache_bytes(&self) -> usize {
-        size_of::<Level>() + self.vars.capacity() * size_of::<LevelVar>()
-            + self.vars.iter().map(|v| v.name.len() + v.env.as_ref().map_or(0, |s| s.len())).sum::<usize>()
-            + self.index.capacity() * (size_of::<(Box<str>, u32)>() + 1)
-            + self.index.keys().map(|s| s.len()).sum::<usize>()
+        size_of::<Level>() + match &self.vars {
+            Bindings::Packed { names, vars } => names.len() + size_of_val(&**vars),
+            Bindings::Full(vars) => size_of_val(&**vars) + vars.iter().map(|v| v.name.len() + v.env.as_ref().map_or(0, |s| s.len())).sum::<usize>(),
+        }
     }
 
-    fn find(&self, name: &str) -> Option<&LevelVar> {
-        if self.index.is_empty() {
-            self.vars.iter().rev().find(|v| &*v.name == name)
-        } else {
-            self.index.get(name).map(|&i| &self.vars[i as usize])
+    fn find(&self, name: &str) -> Option<LevelVar<&str>> {
+        let len = match &self.vars {
+            Bindings::Packed { vars, .. } => vars.len(),
+            Bindings::Full(vars) => vars.len(),
+        };
+        let at = |i: usize| match &self.vars {
+            Bindings::Packed { names, vars } => {
+                let v = &vars[i];
+                let start = if i == 0 { 0 } else { vars[i - 1].end };
+                let name = &names[start as usize..v.end as usize];
+                LevelVar { name, slot: v.slot, tdz: v.tdz, konst: v.konst, callee: v.callee, env: None }
+            }
+            Bindings::Full(vars) => {
+                let v = &vars[i];
+                LevelVar { name: &*v.name, slot: v.slot, tdz: v.tdz, konst: v.konst, callee: v.callee, env: v.env.as_deref() }
+            }
+        };
+        if len <= INDEX_MIN {
+            return (0..len).rev().map(at).find(|v| v.name == name);
         }
+        // Find the first name greater than the key. Its predecessor is the last possible match.
+        let (mut lo, mut hi) = (0, len);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if at(mid).name <= name {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let v = at(lo.checked_sub(1)?);
+        (v.name == name).then_some(v)
     }
 }
 
@@ -717,7 +788,7 @@ impl<'a> Fc<'a> {
         let mut vars: Vec<Var<'a>> = Vec::with_capacity(decls.len());
         let mut index: HashMap<Cow<'a, str>, u32> = HashMap::default();
         let indexed = decls.len() > INDEX_MIN;
-        let mut slots: Vec<LevelVar> = Vec::new();
+        let mut slots = Vec::new();
         let level = self.depth + 1;
         for d in decls {
             let (name, kind) = (&d.name, d.kind);
@@ -735,7 +806,7 @@ impl<'a> Fc<'a> {
             let tdz = matches!(kind, VK::Let | VK::Const | VK::Class);
             let home = if self.captured(name, span) {
                 let slot = slots.len() as u32;
-                slots.push(LevelVar { name: name.as_ref().into(), slot, tdz, konst: kind == VK::Const || kind == VK::Callee, callee: kind == VK::Callee, env: None });
+                slots.push(LevelVar { name: name.as_ref(), slot, tdz, konst: kind == VK::Const || kind == VK::Callee, callee: kind == VK::Callee, env: None });
                 Home::Ctx { level, slot }
             } else {
                 let r = d.reg.unwrap_or_else(|| self.alloc());
@@ -754,7 +825,7 @@ impl<'a> Fc<'a> {
             }
             self.op(Op::PushCtx, 0, slots.len() as u32, 0);
             self.depth += 1;
-            self.cur_ctx = Some(Rc::new(Level::new(self.cur_ctx.clone(), slots)));
+            self.cur_ctx = Some(Rc::new(Level::from_vars(self.cur_ctx.clone(), slots)));
         }
         Ok(mark)
     }
@@ -795,10 +866,8 @@ impl<'a> Fc<'a> {
             if l.find(name).is_some() {
                 break;
             }
-            match l.vars.first().map(|v| v.name.as_ref()) {
-                Some("%scope:with") => result.push((hops, 0)),
-                Some("%scope:eval") => result.push((hops, 1)),
-                _ => {}
+            if let Some(kind) = l.marker {
+                result.push((hops, u32::from(kind)));
             }
             hops += 1;
             level = l.parent.as_deref();
@@ -842,7 +911,7 @@ impl<'a> Fc<'a> {
         let mut l = self.outer.as_ref();
         while let Some(level) = l {
             if let Some(v) = level.find(name) {
-                return v.env.clone();
+                return v.env.map(Into::into);
             }
             l = level.parent.as_ref();
         }
@@ -1172,3 +1241,10 @@ mod arguments_scope_tests;
 #[cfg(test)]
 #[path = "compile_var_arguments_tests.rs"]
 mod var_arguments_tests;
+
+#[cfg(test)]
+#[path = "compile_packed_scope_tests.rs"]
+mod packed_scope_tests;
+#[cfg(test)]
+#[path = "compile_packed_scope_stress_tests.rs"]
+mod packed_scope_stress_tests;
