@@ -31,5 +31,5 @@ echo "release: $next tagged at $(git rev-parse --short origin/main)"
 tmp=$(mktemp -d)
 trap 'git worktree remove --force "$tmp/tag" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 git worktree add -q --detach "$tmp/tag" "$next"
-"$tmp/tag/tools/release-local.sh" "$next"
+(cd "$tmp/tag" && tools/release-local.sh "$next")
 echo "release: https://github.com/mrwick1/bare/releases/tag/$next"
