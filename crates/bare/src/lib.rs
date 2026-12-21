@@ -544,6 +544,8 @@ mod browser_style_svg_tests;
 #[cfg(test)]
 mod browser_style_effects_tests;
 #[cfg(test)]
+mod browser_style_box_shadow_tests;
+#[cfg(test)]
 mod browser_resume_tests;
 #[cfg(test)]
 mod browser_survive_tests;

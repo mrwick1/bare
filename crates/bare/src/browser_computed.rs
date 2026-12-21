@@ -361,12 +361,30 @@ impl Snap {
             Cv::Length(Length::Percent(x)) => format!("{}%", num(x)),
             Cv::Length(Length::Calc(i)) if p.is_picture() => calc_of(bare_css::cascade::picture_calc(i)),
             Cv::Length(Length::Calc(i)) => calc_text(&self.styles, i),
+            Cv::Grid(i) if p == Property::BoxShadow => match self.styles.grid(i) {
+                bare_css::grid::Grid::Shadows(list) => shadows_text(list, self.style.color(Property::TextColor)),
+                _ => return Err(NO_TEXT),
+            },
             Cv::Grid(i) => grid_text(&self.styles, self.styles.grid(i)),
             Cv::Color(c) if c.a == 255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),
             Cv::Color(c) => format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)),
             _ => return Err(NO_TEXT),
         })
     }
+}
+
+/// The computed text of `box-shadow`, as Chrome writes it: the color first (`current` for `currentcolor`), the four lengths, then `inset`.
+fn shadows_text(list: &[bare_css::grid::Shadow], current: bare_css::color::Color) -> String {
+    let len = |l| match l {
+        Length::Px(x) => format!("{}px", num(x)),
+        _ => "0px".to_string(),
+    };
+    let text = |s: &bare_css::grid::Shadow| {
+        let c = s.color.unwrap_or(current);
+        let color = if c.a == 255 { format!("rgb({}, {}, {})", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)) };
+        format!("{color} {} {} {} {}{}", len(s.x), len(s.y), len(s.blur), len(s.spread), if s.inset { " inset" } else { "" })
+    };
+    list.iter().map(text).collect::<Vec<_>>().join(", ")
 }
 
 impl<E: Eng> Dom<E> {

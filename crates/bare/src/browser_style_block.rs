@@ -25,11 +25,11 @@
 
 use crate::eng::{Eng, Fault};
 use bare_css::parser::{components, parse_declarations_capped};
-use bare_css::values::{Declared, Property, SHORTHANDS, Side, Value, parse_declaration, shorthand_longhands};
+use bare_css::values::{Declared, Mask, Property, SHORTHANDS, Side, Value, parse_declaration, shorthand_longhands};
 use bare_css::var::has_var;
 use std::borrow::Cow;
 
-const _: () = assert!(Property::COUNT <= 128, "a declaration owns its longhands as bits of a u128");
+const _: () = assert!(Property::COUNT <= 256, "a declaration owns its longhands as bits of a Mask");
 
 /// Why an operation stopped. The caller turns it into an error (a cap is `Limit(Host(..))`, never catchable).
 pub(crate) enum Fail<E: Eng> {
@@ -82,11 +82,11 @@ pub(crate) struct Decl {
     pub important: bool,
     pub kind: Kind,
     /// The longhands this declaration owns now.
-    pub mask: u128,
+    pub mask: Mask,
 }
 
-fn bit(p: Property) -> u128 {
-    1u128 << (p as usize)
+fn bit(p: Property) -> Mask {
+    Mask::of(p)
 }
 
 pub(crate) fn custom(name: &str) -> bool {
@@ -133,8 +133,8 @@ fn longs(name: &str) -> &'static [Property] {
     }
 }
 
-fn mask_of(name: &str) -> u128 {
-    longs(name).iter().fold(0, |m, &p| m | bit(p))
+fn mask_of(name: &str) -> Mask {
+    longs(name).iter().fold(Mask::NONE, |m, &p| m | bit(p))
 }
 
 /// The longhands that a declaration owns, in the order of its shorthand.
@@ -143,7 +143,7 @@ fn owned(d: &Decl) -> impl Iterator<Item = Property> + '_ {
         Kind::Long | Kind::Short => longs(&d.name),
         _ => &[],
     };
-    list.iter().copied().filter(|&p| d.mask & bit(p) != 0)
+    list.iter().copied().filter(|&p| !(d.mask & bit(p)).is_empty())
 }
 
 fn wide(t: &str) -> bool {
@@ -218,7 +218,7 @@ fn texts<'a, E: Eng>(d: &'a Decl, charge: Charge<E>) -> F<Texts<'a>, E> {
     if !parse_declaration(&d.name, &d.value, false, &mut side, &mut out) {
         return Err(Fail::Unsupported("a style shorthand that the engine no longer reads"));
     }
-    let want: Vec<&Declared> = out.iter().filter(|x| d.mask & bit(x.property) != 0).collect();
+    let want: Vec<&Declared> = out.iter().filter(|x| !(d.mask & bit(x.property)).is_empty()).collect();
     if has_var(&d.value) {
         return Ok(want.iter().map(|x| (x.property, Some(Cow::Borrowed("")))).collect());
     }
@@ -258,19 +258,19 @@ fn classify(name: &str, value: &str, important: bool) -> Decl {
     let mk = |name: Cow<'static, str>, kind, mask| Decl { name, value: value.to_string(), important, kind, mask };
     let own = || Cow::Owned(name.to_string());
     if custom(name) {
-        return mk(own(), Kind::Custom, 0);
+        return mk(own(), Kind::Custom, Mask::NONE);
     }
     if let Some(&w) = WHOLE.iter().find(|&&w| w == name) {
         if w != "transform" {
-            return if dash_ok(w, value) { mk(Cow::Borrowed(w), Kind::Whole, 0) } else { mk(own(), Kind::Opaque, 0) };
+            return if dash_ok(w, value) { mk(Cow::Borrowed(w), Kind::Whole, Mask::NONE) } else { mk(own(), Kind::Opaque, Mask::NONE) };
         }
         let mut side = Side::default();
         return match SCRATCH.with_borrow_mut(|out| {
             out.clear();
-            parse_declaration(name, value, important, &mut side, out).then(|| out.iter().fold(0, |m, x| m | bit(x.property)))
+            parse_declaration(name, value, important, &mut side, out).then(|| out.iter().fold(Mask::NONE, |m, x| m | bit(x.property)))
         }) {
             Some(mask) => mk(Cow::Borrowed(w), Kind::Whole, mask),
-            None => mk(own(), Kind::Opaque, 0),
+            None => mk(own(), Kind::Opaque, Mask::NONE),
         };
     }
     let long = Property::from_name(name);
@@ -283,7 +283,7 @@ fn classify(name: &str, value: &str, important: bool) -> Decl {
             Some(p) => mk(Cow::Borrowed(fixed), Kind::Long, bit(p)),
             None => mk(Cow::Borrowed(fixed), Kind::Short, mask_of(name)),
         },
-        _ => mk(own(), Kind::Opaque, 0),
+        _ => mk(own(), Kind::Opaque, Mask::NONE),
     }
 }
 
@@ -291,7 +291,7 @@ fn classify(name: &str, value: &str, important: bool) -> Decl {
 fn vanishes(e: &Decl, new: &Decl) -> bool {
     match e.kind {
         Kind::Custom | Kind::Whole => e.kind == new.kind && e.name == new.name,
-        Kind::Long | Kind::Short => e.mask & new.mask != 0 && e.mask & !new.mask == 0,
+        Kind::Long | Kind::Short => !(e.mask & new.mask).is_empty() && (e.mask & !new.mask).is_empty(),
         Kind::Opaque => false,
     }
 }
@@ -310,7 +310,7 @@ fn absorb(list: &mut Vec<Decl>, mut new: Decl, parsing: bool) {
             }
         } else {
             let keep = list.iter().filter(|e| e.important && !new.important && !named(e.kind)).fold(new.mask, |m, e| m & !e.mask);
-            if keep == 0 {
+            if keep.is_empty() {
                 return;
             }
             new.mask = keep;
@@ -320,7 +320,7 @@ fn absorb(list: &mut Vec<Decl>, mut new: Decl, parsing: bool) {
     list.retain_mut(|e| {
         let hit = match e.kind {
             Kind::Custom | Kind::Whole => e.kind == new.kind && e.name == new.name,
-            Kind::Long | Kind::Short => !named(new.kind) && e.mask & new.mask != 0,
+            Kind::Long | Kind::Short => !named(new.kind) && !(e.mask & new.mask).is_empty(),
             Kind::Opaque => false,
         };
         let mut keep = true;
@@ -335,7 +335,7 @@ fn absorb(list: &mut Vec<Decl>, mut new: Decl, parsing: bool) {
                     after = rank(e, taken) > rank(e, e.mask & !taken);
                 }
                 e.mask &= !new.mask;
-                keep = e.mask != 0;
+                keep = !e.mask.is_empty();
             }
         }
         kept += keep as usize;
@@ -348,8 +348,8 @@ fn absorb(list: &mut Vec<Decl>, mut new: Decl, parsing: bool) {
 }
 
 /// The place, in the order of its shorthand, of the first of the longhands `mask` that `d` has.
-fn rank(d: &Decl, mask: u128) -> usize {
-    longs(&d.name).iter().position(|&p| mask & bit(p) != 0).unwrap_or(usize::MAX)
+fn rank(d: &Decl, mask: Mask) -> usize {
+    longs(&d.name).iter().position(|&p| !(mask & bit(p)).is_empty()).unwrap_or(usize::MAX)
 }
 
 /// Read a block of declarations (the attribute, or `cssText`).
@@ -388,7 +388,7 @@ pub(crate) fn item(list: &[Decl], i: usize) -> Option<String> {
 }
 
 fn owner(list: &[Decl], p: Property) -> Option<usize> {
-    list.iter().position(|d| d.mask & bit(p) != 0)
+    list.iter().position(|d| !(d.mask & bit(p)).is_empty())
 }
 
 /// The `value` of longhand `p` in `d`, from the texts of `d`.
@@ -560,7 +560,7 @@ pub(crate) fn remove<E: Eng>(list: &mut Vec<Decl>, name: &str, max: usize, charg
         for d in list.iter_mut().filter(|d| matches!(d.kind, Kind::Long | Kind::Short)) {
             d.mask &= !m;
         }
-        list.retain(|d| d.kind != Kind::Long && d.kind != Kind::Short || d.mask != 0);
+        list.retain(|d| d.kind != Kind::Long && d.kind != Kind::Short || !d.mask.is_empty());
     }
     let after = (list.len(), length(list));
     Ok((old, before != after))
@@ -645,23 +645,23 @@ pub(crate) fn serialize<E: Eng>(list: &[Decl], lim: Lim, s: &mut String, charge:
     charge(1 + list.len() as u64)?;
     s.clear();
     let mut out = Out { s, max: lim.bytes, exact: true };
-    let mut done = 0u128;
+    let mut done = Mask::NONE;
     let mut pending = false;
     for d in list {
         match d.kind {
             Kind::Custom | Kind::Whole | Kind::Opaque => out.decl(&d.name, &d.value, d.important)?,
-            Kind::Short if d.mask == mask_of(&d.name) && d.mask & done == 0 => {
+            Kind::Short if d.mask == mask_of(&d.name) && (d.mask & done).is_empty() => {
                 out.decl(&d.name, &d.value, d.important)?;
                 done |= d.mask;
             }
             Kind::Long | Kind::Short => {
                 for p in owned(d) {
-                    if done & bit(p) != 0 {
+                    if !(done & bit(p)).is_empty() {
                         continue;
                     }
                     let mut wrote = false;
                     for &(name, how) in families(p) {
-                        if mask_of(name) & done != 0 {
+                        if !(mask_of(name) & done).is_empty() {
                             continue;
                         }
                         if let Some((v, important)) = build(list, name, how, lim.bytes, charge)? {
