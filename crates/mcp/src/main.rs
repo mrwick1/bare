@@ -25,6 +25,12 @@ mod scratch;
 #[cfg(all(feature = "jemalloc", target_os = "linux"))]
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+/// Two arenas and a thread cache up to 1 KiB. The defaults (4 arenas per CPU, cache up to 32 KiB) raised the peak of a short page
+/// load by 7 to 28 MiB over glibc; these give 3 to 7 MiB, and 675 MiB, not 704, at the end of a long Teams idle
+/// (docs/internal/progress/2026-12-21-jemalloc-conf.md). `_RJEM_MALLOC_CONF` overrides them.
+#[cfg(all(feature = "jemalloc", target_os = "linux"))]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static MALLOC_CONF: &[u8; 26] = b"narenas:2,tcache_max:1024\0";
 
 use bare_drive::{DownloadState, Downloads};
 use recovery::Failure;
