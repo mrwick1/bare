@@ -126,7 +126,7 @@ impl<'a, U: Unit> Parser<'a, U> {
             Some(0x5b) => self.array(rt, depth),
             Some(0x22) => {
                 let text = self.string(rt)?.map_or_else(|| Chars::Two(&self.scratch), U::chars);
-                Ok(Str::new(&mut rt.heap, text).expect("memory").value())
+                Ok(rt.value_str(text))
             }
             Some(0x74) => self.lit(rt, "true", Value::TRUE),
             Some(0x66) => self.lit(rt, "false", Value::FALSE),
@@ -628,3 +628,9 @@ fn stringify(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
 #[cfg(test)]
 #[path = "bi_json_keys_tests.rs"]
 mod keys_tests;
+#[cfg(test)]
+#[path = "bi_json_value_cache_tests.rs"]
+mod value_cache_tests;
+#[cfg(test)]
+#[path = "bi_json_value_cache_gc_tests.rs"]
+mod value_cache_gc_tests;

@@ -411,6 +411,8 @@ pub struct Realm {
     /// The code indexes of the functions that `Function` and its kin made (`dynamic_function`), with the length of their keyword.
     /// `Function.prototype.toString` adds the name `anonymous` to their text, as the spec's source text has it.
     pub(crate) dynamic_fns: HashMap<usize, usize>,
+    /// Recent short strings that `JSON.parse` and the structured clone made (`Realm::value_str`).
+    pub(crate) value_strs: Option<Box<crate::bi_string::ValueStrs>>,
     epoch: u32,
     pub collections: u32,
     /// The time of the last step of the cold policy (`Heap::cold_tick`).
@@ -782,6 +784,7 @@ impl Realm {
             lazy: None,
             reuse: Vec::new(),
             dynamic_fns: HashMap::new(),
+            value_strs: None,
             epoch,
             collections: 0,
             cold_tick: None,

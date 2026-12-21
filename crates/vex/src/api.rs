@@ -1307,6 +1307,10 @@ mod tests;
 mod clone_tests;
 
 #[cfg(test)]
+#[path = "api_clone_value_cache_tests.rs"]
+mod clone_value_cache_tests;
+
+#[cfg(test)]
 #[path = "api_error_stack_tests.rs"]
 mod error_stack_tests;
 

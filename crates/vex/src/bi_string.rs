@@ -9,6 +9,23 @@ use crate::interp_rt::{ErrKind, R, Realm};
 use crate::string::{Chars, Str};
 use crate::value::Value;
 
+/// The longest string, in units, that [`Realm::value_str`] keeps. Teams workers read the same records of 2,000 to 3,300 units
+/// five or six times through clones (docs/internal/goal-750.md, round 5). A lookup hashes the units once; the new cell keeps the hash.
+const VALUE_STR_MAX: usize = 8192;
+/// The slots of the cache: 32 KiB.
+const VALUE_STRS: usize = 4096;
+
+/// Is the cache of [`Realm::value_str`] on? `BARE_STR_CACHE=0` turns it off without a new build.
+pub(crate) fn value_strs_on(v: Option<&str>) -> bool {
+    v != Some("0")
+}
+
+/// The cache of [`Realm::value_str`]: one string per slot, by hash; a newer string takes the slot.
+pub(crate) struct ValueStrs {
+    moves: u32,
+    slots: [Option<Str>; VALUE_STRS],
+}
+
 impl Realm {
     /// The units of a string.
     pub(crate) fn units(&mut self, s: Str) -> Vec<u16> {
@@ -27,6 +44,33 @@ impl Realm {
     /// A new string with `u` as its units, in the narrowest form.
     pub(crate) fn make_units(&mut self, u: &[u16]) -> Value {
         Str::new(&mut self.heap, Chars::Two(u)).expect("memory").value()
+    }
+
+    /// A string with the units `c`, for a value that `JSON.parse` or the structured clone reads. Pages read the same short values
+    /// many times (Teams: 43,637 copies of `"string"` in one worker, docs/internal/goal-750.md). A short string comes from a small
+    /// cache of recent ones when it is there, so the copies share one cell. A string has no identity in JavaScript, so this is not
+    /// observable. A collection may free or move a cell, so the cache is emptied when the heap marks or moves.
+    pub(crate) fn value_str(&mut self, c: Chars) -> Value {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| value_strs_on(std::env::var("BARE_STR_CACHE").ok().as_deref()));
+        if c.len() > VALUE_STR_MAX || !*ON {
+            return Str::new(&mut self.heap, c).expect("memory").value();
+        }
+        let (h, moves) = (c.hash(), self.heap.moves());
+        let cache = self.value_strs.get_or_insert_with(|| Box::new(ValueStrs { moves, slots: [None; VALUE_STRS] }));
+        if cache.moves != moves {
+            **cache = ValueStrs { moves, slots: [None; VALUE_STRS] };
+        }
+        let slot = h as usize & (VALUE_STRS - 1);
+        if let Some(s) = cache.slots[slot]
+            && s.cached_hash() == h
+            && s.chars().is_some_and(|x| x.same(&c))
+        {
+            return s.value();
+        }
+        let s = Str::new(&mut self.heap, c).expect("memory");
+        s.set_hash(h);
+        self.value_strs.as_mut().expect("made above").slots[slot] = Some(s);
+        s.value()
     }
 
     /// `ToString(this)` of a string method: `undefined` and `null` throw.
