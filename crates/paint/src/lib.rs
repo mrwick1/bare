@@ -60,6 +60,8 @@ pub struct View<'a> {
     pub scroll: &'a Scroll,
     pub areas: &'a Areas,
     pub bars: (bool, bool),
+    /// Draws the text of the field `NodeId` at its `Item::Field` into the canvas: with the glyphs, the clip, and the offset of the page pixels.
+    pub fields: Option<&'a dyn Fn(NodeId, &mut Canvas, &mut Glyphs, IRect, (i32, i32))>,
 }
 
 /// The pixels of the layer backdrop that a `Painter` keeps between two draws (64 KiB).
@@ -97,7 +99,7 @@ impl Painter {
         if styles.each().any(|s| s.get(bare_css::values::Property::Position) == bare_css::values::Value::Keyword(bare_css::values::Keyword::Sticky)) {
             let areas = bare_layout::scroll::areas(doc, styles, layout);
             self.build(doc, styles, layout, &areas, (canvas.width, canvas.height));
-            self.draw_view(canvas, Some(&View { scroll: &Scroll::default(), areas: &areas, bars: (false, false) }));
+            self.draw_view(canvas, Some(&View { scroll: &Scroll::default(), areas: &areas, bars: (false, false), fields: None }));
             return;
         }
         self.list.build(doc, styles, layout, (canvas.width, canvas.height));
@@ -272,6 +274,11 @@ fn items(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32
                 turned(st, canvas, body, r, list.mats[k as usize], off, clip, bounds);
             }
             Item::PopTransform => {}
+            Item::Field(node) => {
+                if let Some(draw) = view.and_then(|v| v.fields) {
+                    draw(node, canvas, &mut *st.glyphs, clip, off);
+                }
+            }
             Item::Later(_) => unreachable!("`Later` stays in the scratch lists"),
         }
     }

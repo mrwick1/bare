@@ -29,7 +29,8 @@
 //! - Names are lowercase. CSS names are not case sensitive, except custom properties (`--Name`).
 //!
 //! Left out:
-//! - CSS nesting (a rule inside a style rule). The inner rule is skipped.
+//! - CSS nesting (a rule inside a style rule). The inner rule is skipped. Only a conditional rule with declarations in it is read:
+//!   `a { @media (x) { color: red } }` gives the rule `@media (x) { a { color: red } }` after the rule `a`.
 //! - Nothing here knows what a property or an at-rule means. `@foo {}` is a good at-rule here.
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
@@ -274,15 +275,23 @@ impl<'a> Parser<'a> {
                     self.bump();
                     return rules;
                 }
-                Some(Token::AtKeyword(_)) => rules.extend(self.at_rule(nested, depth).map(Rule::At)),
-                Some(_) => rules.extend(self.qualified_rule(nested, depth).map(Rule::Style)),
-                // JS: `rules.push(...)` only when there is a rule. `extend` with an `Option` adds zero or one.
+                Some(Token::AtKeyword(_)) => rules.extend(self.at_rule(nested, depth, None).map(Rule::At)),
+                Some(_) => self.qualified_rule(nested, depth, &mut rules),
             }
         }
     }
 
-    /// A style rule: the prelude up to `{`, and then the declarations. Gives `None` when the rule is broken.
-    fn qualified_rule(&mut self, nested: bool, depth: usize) -> Option<StyleRule<'a>> {
+    /// A style rule: the prelude up to `{`, and then the declarations. Adds it to `rules`, and after it the conditional rules nested in
+    /// it. Adds nothing when the rule is broken.
+    fn qualified_rule(&mut self, nested: bool, depth: usize, rules: &mut Vec<Rule<'a>>) {
+        let mut groups = Vec::new();
+        if let Some(rule) = self.style_rule(nested, depth, &mut groups) {
+            rules.push(Rule::Style(rule));
+            rules.extend(groups.into_iter().map(Rule::At));
+        }
+    }
+
+    fn style_rule(&mut self, nested: bool, depth: usize, groups: &mut Vec<AtRule<'a>>) -> Option<StyleRule<'a>> {
         let start = self.next_start();
         if self.lazy && depth < MAX_DEPTH {
             match scan::rule(self.input, start, nested) {
@@ -322,13 +331,15 @@ impl<'a> Parser<'a> {
             self.skip_block(Block::Curly);
             return None;
         }
-        let declarations = self.declaration_list(true, usize::MAX).0;
+        let declarations = self.declarations_in(true, usize::MAX, Some((prelude, depth, groups))).0;
         // We read the block even if the prelude is empty, so that we are after its `}`.
         (!prelude.is_empty()).then_some(StyleRule { prelude, body: Body::Parsed(declarations) })
     }
 
     /// An at-rule. We are at the `@name` token.
-    fn at_rule(&mut self, nested: bool, depth: usize) -> Option<AtRule<'a>> {
+    /// In the block of the style rule `parent`, only a conditional rule is read. Its block has declarations: they go in a rule
+    /// `parent { ... }`.
+    fn at_rule(&mut self, nested: bool, depth: usize, parent: Option<&'a str>) -> Option<AtRule<'a>> {
         let (Token::AtKeyword(name), _, _) = self.bump()? else { return None };
         let name = lowercase(name);
         let start = self.next_start();
@@ -361,6 +372,16 @@ impl<'a> Parser<'a> {
         } else if depth >= MAX_DEPTH {
             self.skip_block(Block::Curly);
             AtBody::Skipped
+        } else if let Some(parent) = parent {
+            if matches!(&*name, "media" | "supports" | "layer" | "container" | "scope" | "starting-style") {
+                let mut groups = Vec::new();
+                let declarations = self.declarations_in(true, usize::MAX, Some((parent, depth + 1, &mut groups))).0;
+                let style = (!declarations.is_empty()).then(|| Rule::Style(StyleRule { prelude: parent, body: Body::Parsed(declarations) }));
+                AtBody::Rules(style.into_iter().chain(groups.into_iter().map(Rule::At)).collect())
+            } else {
+                self.skip_block(Block::Curly);
+                AtBody::Skipped
+            }
         } else {
             match &*name {
                 "media" | "supports" | "layer" | "container" | "document" | "-moz-document" | "scope" | "starting-style" => AtBody::Rules(self.rule_list(true, depth + 1)),
@@ -380,6 +401,12 @@ impl<'a> Parser<'a> {
     /// Parse declarations until the end of the style sheet, or, when `nested`, until the `}` of our block.
     /// Retains at most `cap` declarations, with a flag when another valid declaration is found.
     fn declaration_list(&mut self, nested: bool, cap: usize) -> (Vec<Declaration<'a>>, bool) {
+        self.declarations_in(nested, cap, None)
+    }
+
+    /// `declaration_list`. With `nest`, the block is the block of a style rule (its prelude and depth): the conditional rules in it
+    /// go to the list.
+    fn declarations_in(&mut self, nested: bool, cap: usize, mut nest: Option<(&'a str, usize, &mut Vec<AtRule<'a>>)>) -> (Vec<Declaration<'a>>, bool) {
         let mut declarations = Vec::new();
         loop {
             match self.peek() {
@@ -391,16 +418,24 @@ impl<'a> Parser<'a> {
                     self.bump();
                     return (declarations, false);
                 }
-                Some(Token::AtKeyword(_)) => self.skip_statement(nested, true),
-                // An at-rule inside a block: we do not use it. We skip it, with its block.
+                Some(Token::AtKeyword(_)) => match &mut nest {
+                    Some((parent, depth, groups)) => {
+                        if let Some(at) = self.at_rule(nested, *depth, Some(parent)) && matches!(at.body, AtBody::Rules(_)) {
+                            groups.push(at);
+                        }
+                    }
+                    None => self.skip_statement(nested, true),
+                    // An at-rule inside a block: we do not use it. We skip it, with its block.
+                },
                 Some(Token::Ident(_)) => {
                     if let Some(d) = self.declaration(nested) {
                         if declarations.len() == cap { return (declarations, true); }
                         declarations.push(d);
                     }
                 }
-                Some(_) => self.skip_statement(nested, false),
-                // Something that cannot start a declaration. The standard says: skip to the next `;`.
+                Some(_) => self.skip_statement(nested, nest.is_some()),
+                // Something that cannot start a declaration. The standard says: skip to the next `;`. In the block of a style rule
+                // it is a nested rule (`&:hover { ... }`): it ends with its block.
             }
         }
     }

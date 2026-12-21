@@ -1175,8 +1175,9 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
             String::new()
         };
         // The header and the reset line count against `max`: the whole reply stays within it.
+        // An act with no earlier snapshot of the page (`no_baseline`) gets the card too: the outline is one `snapshot` away.
         let card_now = card && mode == Mode::Interactive && root.is_none() && offset == 0
-            && (reset == Some("document_changed") || (!diff_only && refs.rev == 1 && refs.replaced.is_none()));
+            && (matches!(reset, Some("document_changed" | "no_baseline")) || (!diff_only && refs.rev == 1 && refs.replaced.is_none()));
         let head = if card_now { header(p, refs) } else { header(p, refs) + &why };
         let body = if card_now {
             // The card is the baseline: the agent acts on its refs, and the next diff shows what changed since.

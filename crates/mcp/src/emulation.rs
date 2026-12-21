@@ -19,6 +19,7 @@ pub(crate) fn schema() -> Value {
         "geolocation": {"type": "object", "properties": {"latitude": {"type": "number"}, "longitude": {"type": "number"}, "accuracy": {"type": "number", "description": "Metres, default 0."}}, "required": ["latitude", "longitude"], "description": "Grants permission unless geolocation_permission is set."},
         "geolocation_permission": {"type": "string", "enum": ["granted", "denied"], "description": "denied gives error code 1."},
         "timezone": {"type": "string", "description": "IANA zone, e.g. Asia/Kolkata."},
+        "vitals": {"type": "boolean", "description": "Record layout-shift and LCP from page start for a buffered PerformanceObserver. Next load."},
     })
 }
 
@@ -111,6 +112,9 @@ pub(crate) fn from_args(args: &Value, base: Emulation, size: (u32, u32)) -> Resu
     if let Some(v) = boolean("has_touch")? {
         e.has_touch = v;
     }
+    if let Some(v) = boolean("vitals")? {
+        e.vitals = v.unwrap_or(false);
+    }
     for (k, set) in [("locale", &mut e.locale), ("timezone", &mut e.timezone)] {
         match args.get(k) {
             None => {}
@@ -164,6 +168,7 @@ pub(crate) fn state(e: &Emulation, size: (u32, u32)) -> Value {
     o.insert("locale".into(), json!(e.locale));
     o.insert("timezone".into(), json!(e.timezone));
     o.insert("geolocation".into(), json!(e.geolocation.map(|g| json!({"latitude": g.latitude, "longitude": g.longitude, "accuracy": g.accuracy}))));
+    o.insert("vitals".into(), json!(e.vitals));
     o.insert("geolocation_permission".into(), json!(e.geolocation_permission.map(|p| if p { "granted" } else { "denied" })));
     Value::Object(o)
 }
