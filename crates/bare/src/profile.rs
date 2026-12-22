@@ -214,6 +214,11 @@ impl Profile {
         self.write(BOOKMARKS, out)
     }
 
+    /// Give the client the HSTS hosts of this profile. Call it before the first page loads.
+    pub fn prime(&self, net: &bare_net::http::Client) {
+        net.hsts().import(self.load_hsts());
+    }
+
     /// The HSTS hosts: host, end in Unix seconds, subdomains. A missing or damaged file gives none.
     pub fn load_hsts(&self) -> Vec<(String, u64, bool)> {
         let Some(b) = self.read(HSTS).ok().flatten() else { return Vec::new() };

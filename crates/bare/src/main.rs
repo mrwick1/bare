@@ -402,6 +402,10 @@ fn show_interactive(url: Option<&str>, viewport: (f32, f32), profile: Option<&st
             None => ("about:blank".to_string(), 0),
         };
         let net = session_client();
+        // The first page needs the HSTS hosts of the last window: the shell reads them only after the page opens.
+        if let Some(p) = &profile {
+            p.prime(&net);
+        }
         let page = match bare::page::Page::open_in_with(&url, size, &net, state.as_ref(), None, profile, None) {
             Ok(p) => p,
             Err(e) => {
