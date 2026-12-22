@@ -68,7 +68,7 @@ impl Shape {
 
     /// How much of the pixel `(x, y)` is inside, 0 to 1. The edge of a corner is anti-aliased with the distance of the
     /// pixel center to the curve (exact for a circle, close for an ellipse).
-    fn cov(&self, x: i32, y: i32) -> f32 {
+    pub(crate) fn cov(&self, x: i32, y: i32) -> f32 {
         let r = self.r;
         if x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
             return 0.0;
@@ -93,7 +93,7 @@ impl Shape {
     }
 
     /// The pixels left and right of row `y` where the coverage may be less than 1: the corner boxes that the row is in.
-    fn zone(&self, y: i32) -> (i32, i32) {
+    pub(crate) fn zone(&self, y: i32) -> (i32, i32) {
         let (r, q) = (self.r, &self.rad);
         let (top, bottom) = ((y - r.y0) as f32 + 0.5, (r.y1 - y) as f32 - 0.5);
         let l = if top < q[1] { q[0] } else if bottom < q[7] { q[6] } else { 0.0 };
@@ -278,7 +278,7 @@ impl<'a> Canvas<'a> {
 
     /// Mix `color` into one pixel with `cov` (0 to 1) of its alpha.
     #[inline]
-    fn plot(&mut self, x: i32, y: i32, color: u32, cov: f32) {
+    pub(crate) fn plot(&mut self, x: i32, y: i32, color: u32, cov: f32) {
         let a = ((color >> 24) as f32 * cov + 0.5) as u32;
         if a == 0 {
             return;
