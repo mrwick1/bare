@@ -177,6 +177,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bare-media"
+version = "0.1.0"
+dependencies = [
+ "bare-os",
+]
+
+[[package]]
 name = "bare-net"
 version = "0.1.0"
 dependencies = [
