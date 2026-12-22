@@ -118,6 +118,6 @@ Next step: M5.
 
 Design: [design-media.md](design-media.md). The owner chose the FFmpeg of the system, loaded at run time (2026-12-22).
 
-Done: step 1, the design (#1361). Step 2, video decode in `bare-media` (#1362). Step 3, audio decode and output (this PR).
+Done: step 1, the design (#1361). Step 2, video decode in `bare-media` (#1362). Step 3, audio decode and output (#1363). Step 4, the fMP4 parser (this PR).
 
-Next step: step 4, the fMP4 parser.
+Next step: step 5, the WebM parser.
