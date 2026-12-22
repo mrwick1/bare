@@ -118,6 +118,6 @@ Next step: M5.
 
 Design: [design-media.md](design-media.md). The owner chose the FFmpeg of the system, loaded at run time (2026-12-22).
 
-Done: step 1, the design (#1361). Step 2, video decode in `bare-media` (#1362). Step 3, audio decode and output (#1363). Step 4, the fMP4 parser (#1364). Step 5, the WebM parser (this PR).
+Done: step 1, the design (#1361). Step 2, video decode in `bare-media` (#1362). Step 3, audio decode and output (#1363). Step 4, the fMP4 parser (#1364). Step 5, the WebM parser (#1366). Step 10, part 1: `CDATASection` and `ProcessingInstruction` for YouTube's Shady DOM polyfill (this PR).
 
 Next step: step 6, `MediaSource` and `SourceBuffer`.

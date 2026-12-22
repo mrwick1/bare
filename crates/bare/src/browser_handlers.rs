@@ -188,11 +188,13 @@ pub(crate) struct Hh<E: Eng> {
     pub body: [Cell<Option<[<E as Eng>::Obj; 2]>>; 2],
     pub err: Cell<Option<[<E as Eng>::Obj; 2]>>,
     pub rej: Cell<Option<[<E as Eng>::Obj; 2]>>,
+    /// `CDATASection` and `ProcessingInstruction`: `[prototype, constructor]`.
+    pub chars: [Cell<Option<[<E as Eng>::Obj; 2]>>; 2],
 }
 
 pub(crate) fn roots<E: Eng>(d: &Dom<E>, out: &mut Roots<'_, '_, E>) {
     out.extend(d.st.borrow().hd.running.iter().map(|&o| E::obj_raw(o)));
-    for c in d.hh.body.iter().chain([&d.hh.err, &d.hh.rej]) {
+    for c in d.hh.body.iter().chain(&d.hh.chars).chain([&d.hh.err, &d.hh.rej]) {
         if let Some(o) = c.get() {
             out.extend(o.map(E::obj_raw));
         }
@@ -677,6 +679,8 @@ pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> 
     table!(lazy = [
         Row::both(1, "HTMLBodyElement", lazy_body),
         Row::both(1, "HTMLFrameSetElement", lazy_frameset),
+        Row::both(1, "CDATASection", lazy_cdata),
+        Row::both(1, "ProcessingInstruction", lazy_pi),
     ]);
     let g = s.global();
     d.install_rows(s, &[g], &lazy::T::<E>::V)
@@ -717,6 +721,36 @@ fn ensure_frameset<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
 
 crate::browser_lazy::lazy_global!(lazy_body, "HTMLBodyElement", ensure_body, |d| d.hh.body[0].get().expect("made")[1]);
 crate::browser_lazy::lazy_global!(lazy_frameset, "HTMLFrameSetElement", ensure_frameset, |d| d.hh.body[1].get().expect("made")[1]);
+
+// ------------------------------------------------------------------------------------------ CDATASection and ProcessingInstruction
+
+/// Make `CDATASection` (`i` = 0, a `Text`) or `ProcessingInstruction` (1, a `CharacterData`). An HTML document has no such nodes, so the
+/// interfaces have no members of their own; pages read their prototypes (YouTube's Shady DOM polyfill).
+fn char_proto<E: Eng>(d: &Dom<E>, it: &mut E::Vm, i: usize) -> R<E, ()> {
+    if d.hh.chars[i].get().is_some() {
+        return Ok(());
+    }
+    let (name, parent) = if i == 0 { ("CDATASection", d.p().text) } else { ("ProcessingInstruction", d.p().chardata) };
+    let proto = d.obj(it, parent)?;
+    let f = d.add_fn_s_obj(it, illegal_constructor, name, 0, bare_js_api::HostFn::Method)?;
+    let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
+    it.define_data(f, kp, E::obj_raw(proto), false, false, false)?;
+    it.define_data(proto, kc, E::obj_raw(f), true, false, true)?;
+    crate::browser_lazy::tag(d, it, proto, name)?;
+    d.hh.chars[i].set(Some([proto, f]));
+    Ok(())
+}
+
+fn ensure_cdata<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
+    char_proto(d, it, 0)
+}
+
+fn ensure_pi<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
+    char_proto(d, it, 1)
+}
+
+crate::browser_lazy::lazy_global!(lazy_cdata, "CDATASection", ensure_cdata, |d| d.hh.chars[0].get().expect("made")[1]);
+crate::browser_lazy::lazy_global!(lazy_pi, "ProcessingInstruction", ensure_pi, |d| d.hh.chars[1].get().expect("made")[1]);
 
 
 #[cold]

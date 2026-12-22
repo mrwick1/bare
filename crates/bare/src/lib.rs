@@ -495,6 +495,8 @@ mod images_blob_url_tests;
 #[cfg(test)]
 mod browser_media_tests;
 #[cfg(test)]
+mod browser_chardata_ifaces_tests;
+#[cfg(test)]
 mod browser_elements_tests;
 #[cfg(test)]
 mod browser_mutation_tests;
