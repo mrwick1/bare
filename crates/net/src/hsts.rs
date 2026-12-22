@@ -3,6 +3,9 @@
 //! An HTTPS reply with `Strict-Transport-Security` marks its host for `max-age` seconds, and its subdomains with
 //! `includeSubDomains`. The client then sends an `http://` request to a marked host to `https://` before any byte goes out.
 //! IP hosts are never marked. A header with a bad or repeated directive is ignored.
+//!
+//! The preload list of Chromium is a table in read-only data (`hsts_preload.bin`, made by `tools/hsts_preload.py`): only the
+//! pages that a lookup touches count in RSS.
 
 use std::collections::HashMap;
 
@@ -61,10 +64,13 @@ impl Hsts {
 
     /// Must a request to `host` at `now` use HTTPS? The host itself, or a parent marked with `includeSubDomains`.
     pub fn wants_https(&self, host: &str, now: u64) -> bool {
+        let host = host.to_ascii_lowercase();
+        if preloaded(&host) {
+            return true;
+        }
         if self.hosts.is_empty() {
             return false;
         }
-        let host = host.to_ascii_lowercase();
         let mut name = host.as_str();
         let mut exact = true;
         loop {
@@ -83,4 +89,88 @@ impl Hsts {
 /// The time now in Unix seconds.
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+static PRELOAD: &[u8] = include_bytes!("hsts_preload.bin");
+
+/// The table: the entry count, the block offsets and the data.
+fn table() -> (usize, &'static [u8], &'static [u8]) {
+    let word = |i: usize| u32::from_le_bytes(PRELOAD[i..i + 4].try_into().unwrap()) as usize;
+    debug_assert!(PRELOAD.starts_with(b"barehp01"));
+    let (n, blocks) = (word(8), word(12));
+    (n, &PRELOAD[16..16 + 4 * blocks], &PRELOAD[16 + 4 * blocks..])
+}
+
+/// The entries of the block at `at`, in order: the key and its flags. `f` stops the walk with `false`.
+fn walk(data: &[u8], mut at: usize, count: usize, mut f: impl FnMut(&[u8], u8) -> bool) {
+    let mut key = Vec::with_capacity(64);
+    for i in 0..count {
+        let (shared, len) = if i == 0 { (0, data[at] as usize) } else { (data[at] as usize, data[at + 1] as usize) };
+        at += if i == 0 { 1 } else { 2 };
+        key.truncate(shared);
+        key.extend_from_slice(&data[at..at + len]);
+        at += len;
+        let flags = data[at];
+        at += 1;
+        if !f(&key, flags) {
+            return;
+        }
+    }
+}
+
+/// The flags of `key` in the table, if it is there.
+fn find(key: &[u8]) -> Option<u8> {
+    let (n, offsets, data) = table();
+    let blocks = offsets.len() / 4;
+    let off = |b: usize| u32::from_le_bytes(offsets[4 * b..4 * b + 4].try_into().unwrap()) as usize;
+    let first = |b: usize| {
+        let at = off(b);
+        &data[at + 1..at + 1 + data[at] as usize]
+    };
+    // The last block whose first key is not after `key`.
+    let (mut lo, mut hi) = (0, blocks);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if first(mid) <= key { lo = mid + 1 } else { hi = mid }
+    }
+    let b = lo.checked_sub(1)?;
+    let mut found = None;
+    walk(data, off(b), (n - 32 * b).min(32), |k, flags| {
+        if k == key {
+            found = Some(flags);
+        }
+        k < key
+    });
+    found
+}
+
+/// Is `host` (lower case) or a parent with "include subdomains" on the preload list?
+fn preloaded(host: &str) -> bool {
+    let mut key = Vec::with_capacity(host.len());
+    let labels: Vec<&str> = host.split('.').collect();
+    for (i, label) in labels.iter().rev().enumerate() {
+        if i > 0 {
+            key.push(b'.');
+        }
+        key.extend_from_slice(label.as_bytes());
+        // `key` is now the parent made of the last i + 1 labels.
+        if let Some(flags) = find(&key)
+            && (i + 1 == labels.len() || flags & 1 == 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Every key of the table, in order (for a test).
+#[cfg(test)]
+pub(crate) fn preload_keys() -> Vec<Vec<u8>> {
+    let (n, offsets, data) = table();
+    let mut out = Vec::with_capacity(n);
+    for b in 0..offsets.len() / 4 {
+        let at = u32::from_le_bytes(offsets[4 * b..4 * b + 4].try_into().unwrap()) as usize;
+        walk(data, at, (n - 32 * b).min(32), |k, _| (out.push(k.to_vec()), true).1);
+    }
+    out
 }
