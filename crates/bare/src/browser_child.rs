@@ -928,7 +928,7 @@ impl<E: Eng> Browser<E> {
                 st @ (State::Loading(_) | State::Start) => {
                     t.work += 1;
                     let got = match st {
-                        State::Loading(task) => task.wait().unwrap_or_else(|| Err("network error".into())).map(|doc| (doc.url, doc.html, None)),
+                        State::Loading(task) => task.wait().unwrap_or_else(|| Err("network error".into())).map(|doc| (doc.url, doc.html, None)).map_err(crate::browser_session::brief),
                         _ => match of {
                             Of::Worker(_, module) => worker_doc(&slot_url, module, &from),
                             Of::Service(ver) => crate::browser_sw::worker_doc(&self.dom, ver),

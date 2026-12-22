@@ -220,6 +220,10 @@ impl Shell {
         if page.loading() {
             return shell_chrome::Load::Doc;
         }
+        // A load that failed has ended: the error page shows.
+        if page.load_error().is_some() {
+            return shell_chrome::Load::Done;
+        }
         match page.browser() {
             // As in other browsers, the bar ends at the load event: a fetch after it does not count.
             Some(b) if b.loaded() => shell_chrome::Load::Done,
@@ -906,6 +910,12 @@ impl App for Shell {
         let (band, rest) = out.split_at_mut(self.band() as usize * w as usize);
         let rest = &mut rest[..w as usize * h as usize];
         let mut drew = self.page().frame(ctl, rest);
+        // A document that did not load leaves a white page: the error page goes over it.
+        if let Some(why) = self.page().load_reason().map(str::to_string) {
+            let url = self.pages[self.cur].url();
+            shell_chrome::draw_failed(&mut shell_draw::Out { canvas: &mut bare_paint::canvas::Canvas::over(w, h, rest), scale: self.scale }, &mut self.painter.glyphs, &url, &why);
+            drew = true;
+        }
         if self.chrome {
             // The band changes while the next document is on its way: show it over a blank page.
             if !drew {

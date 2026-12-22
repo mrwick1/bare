@@ -731,6 +731,14 @@ impl Page {
         }
     }
 
+    /// `load_error` with the error text of a network error, for the human of a window (it may name a host or a URL).
+    pub fn load_reason(&self) -> Option<&str> {
+        match &self.source {
+            Source::Session(s) => s.load_reason(),
+            Source::Browser(_) => None,
+        }
+    }
+
     /// Why the page stopped for good, if it did: a fatal error of the engine or the host, or a budget of the page or the
     /// session. The DOM stays and can be read, but no script, timer or input runs
     /// any more. A driver should fail a step that waits for a change with this text.

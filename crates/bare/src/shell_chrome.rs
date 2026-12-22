@@ -127,6 +127,19 @@ pub fn draw_suggest(out: &mut Out, glyphs: &mut Glyphs, field: IRect, list: &[(S
     }
 }
 
+/// Draw the error page of a document that did not load on the page canvas: a heading, the URL and the reason, on white.
+pub fn draw_failed(out: &mut Out, glyphs: &mut Glyphs, url: &str, why: &str) {
+    let (w, h) = ((out.canvas.width as f32 / out.scale).round() as i32, (out.canvas.height as f32 / out.scale).round() as i32);
+    let all = IRect { x0: 0, y0: 0, x1: w, y1: h };
+    out.fill(all, TOOLS);
+    let (head, m) = (Metrics::new(20.0, Face::SansBold), Metrics::new(SIZE, Face::Sans));
+    let row = m.normal_line_height().ceil() as i32 + 6;
+    let text = IRect { x0: 40, x1: w - 40, ..all };
+    put(out, glyphs, text, 40.0, 60, &head, INK, "This page could not load");
+    put(out, glyphs, text, 40.0, 100, &m, DIM, url);
+    put(out, glyphs, text, 40.0, 100 + row, &m, INK, why);
+}
+
 /// A closed contour of `Out` CSS points in device pixels, for `fill_poly`.
 fn poly(out: &mut Out, pts: &[(f32, f32)], color: u32) {
     let s = out.scale;

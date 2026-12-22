@@ -232,6 +232,8 @@ pub struct Session {
     pub(crate) popup_opener: Option<crate::agent::PopupOpener>,
     /// Live: the next document after its download, while turns parse it. The old document stays until the parse is done.
     parsing: Option<Box<Parsing>>,
+    /// The whole text of the last failed load (`LoadFailed` has the `brief` text).
+    reason: String,
 }
 
 /// The embedder policy requested by a top-level response with a matching opener policy.
@@ -500,11 +502,18 @@ enum Hop {
     Open(Response, bnet::Body),
 }
 
-/// The text of a failed load: `network error` and the kind of the cause (`dns`, `connect refused`, `read timeout`...). Not the error text:
-/// it may name a host or a URL.
+/// The text of a failed load: `network error`, the kind of the cause (`dns`, `connect refused`, `read timeout`...) and the error text.
+/// The error text may name a host or a URL: only the window shows it (`Session::load_reason`). Others get `brief`.
 fn cause(e: &(dyn std::error::Error + 'static)) -> String {
-    let d = bare_net::cause::describe(e);
-    format!("network error: {}", d.split(':').next().unwrap_or("io"))
+    format!("network error: {}", bare_net::cause::describe(e))
+}
+
+/// The text of a failed load without the error text of a network error: `network error: <kind>`.
+pub(crate) fn brief(why: String) -> String {
+    match why.strip_prefix("network error: ").and_then(|d| d.split_once(':')) {
+        Some((kind, _)) => format!("network error: {kind}"),
+        None => why,
+    }
 }
 
 /// One request of a load that may be a download. A response that is one goes on to its own threads (`downloads::Start`); any other is read
@@ -730,7 +739,7 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
 impl Session {
     pub fn new(mut cfg: SessionConfig) -> Session {
         let store = cfg.storage.take().unwrap_or_default();
-        Session { cfg, store, browser: None, used: Used::default(), hist: Vec::new(), at: 0, client: None, loading: None, load_at: Instant::now(), parsing: None, status: 0, isolation_requested: None, popup_opener: None }
+        Session { cfg, store, browser: None, used: Used::default(), hist: Vec::new(), at: 0, client: None, loading: None, load_at: Instant::now(), parsing: None, status: 0, isolation_requested: None, popup_opener: None, reason: String::new() }
     }
 
     /// Change what the session pretends to be, now and for the documents that it loads later (`None`: nothing). The live document
@@ -938,7 +947,7 @@ impl Session {
             let grab = Grab { initiated: Instant::now(), dl: dl.clone(), force: true, name, id: Some(id), only: false };
             self.fork().spawn(move |c| {
                 if let Err(why) = load_document(c, &url, from.as_deref(), None, &lim, deadline, Some(&grab), false, None, false) && why != SAVED {
-                    grab.dl.fail(id, why);
+                    grab.dl.fail(id, brief(why));
                 }
             });
         }
@@ -985,6 +994,14 @@ impl Session {
     /// Why the session cannot go on (`run` and `resume` give this stop and run nothing), or `None`.
     pub fn ended(&self) -> Option<&SessionStop> {
         self.used.ended.as_ref()
+    }
+
+    /// Why the document did not load, with the error text of a network error: for the human of a window only (it may name a host or a URL).
+    pub fn load_reason(&self) -> Option<&str> {
+        match &self.used.ended {
+            Some(SessionStop::LoadFailed(why)) => Some(if brief(self.reason.clone()) == *why { &self.reason } else { why }),
+            _ => None,
+        }
     }
 
     /// A navigation to `url` that a service worker with a `fetch` listener controls: the worker answers it. `None`: the navigation goes
@@ -1208,7 +1225,10 @@ impl Session {
                     };
                     let (url, dom, isolation_requested, popup_allowed) = match doc {
                         Ok(d) => d,
-                        Err(why) => return SessionStop::LoadFailed(why),
+                        Err(why) => {
+                            self.reason = why.clone();
+                            return SessionStop::LoadFailed(brief(why));
+                        }
                     };
                     bare_net::trace::mark(|| "document loaded".into(), 0);
                     self.used.loads.push(match (how, from.is_some(), body.is_some()) {
