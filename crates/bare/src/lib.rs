@@ -105,6 +105,8 @@ mod shell_file_input_tests;
 #[cfg(test)]
 mod shell_hsts_tests;
 #[cfg(test)]
+mod profile_hsts_first_tests;
+#[cfg(test)]
 mod shell_keys_tests;
 #[cfg(test)]
 mod shell_modes_tests;
