@@ -57,6 +57,7 @@ dependencies = [
  "bare-image",
  "bare-js-api",
  "bare-layout",
+ "bare-media",
  "bare-net",
  "bare-observe",
  "bare-os",
