@@ -11,6 +11,9 @@ mod encoding;
 // `pub mod` makes the module visible to other crates: `bare_net::dns`.
 mod h2;
 mod hpack;
+pub mod hsts;
+#[cfg(test)]
+mod hsts_tests;
 pub mod http;
 pub mod parallel;
 #[cfg(test)]

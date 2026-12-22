@@ -8,8 +8,8 @@ Each milestone is done only when its check passes. The check output goes in the 
 | ----------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ----------- |
 | M1 HiDPI                | Sharp text at scale 2 and 1.5 (`wp_fractional_scale_v1`)                                                        | A screenshot at each scale; the glyph edges are not blurred                     | Done        |
 | M2 Minimal chrome       | Address bar (URL or search), tab strip, back, forward, reload, loading bar, mouse. Vim keys stay                | Open 5 sites with the mouse only                                                | Done        |
-| M3 Profile              | History with search, bookmarks, tab restore after a restart or a crash, file upload picker (XDG portal)         | `kill -9`, restart: the tabs come back                                          | In progress |
-| M4 Safety               | HSTS with the preload list, certificate revocation checks, seccomp and Landlock sandbox around the page process | The HSTS and revoked badssl.com pages fail; the sandbox blocks a test file read | Not started |
+| M3 Profile              | History with search, bookmarks, tab restore after a restart or a crash, file upload picker (XDG portal)         | `kill -9`, restart: the tabs come back                                          | Done        |
+| M4 Safety               | HSTS with the preload list, certificate revocation checks, seccomp and Landlock sandbox around the page process | The HSTS and revoked badssl.com pages fail; the sandbox blocks a test file read | In progress |
 | M5 Audio and video      | H.264, VP9 and AV1 with AAC and Opus, MSE, audio through PipeWire                                               | A YouTube video plays 60 s with sound; seek works. CPU and RSS against Chrome   | Not started |
 | M6 Ad and tracker block | EasyList-style rules                                                                                            | Fewer requests and lower RSS on 5 news sites                                    | Not started |
 | M7 Ship                 | AppImage and AUR package, update check, crash report file                                                       | Install on a clean user account, then do the M2 check                           | Not started |
@@ -68,10 +68,36 @@ Steps:
 7. A click on a file input opens the portal.
 8. Real-window check.
 
-Done: step 1 (#1338), step 2 (#1340), step 3 (#1341), step 4 (#1342), step 5 (#1343), step 6 (this PR).
+Done: step 1 (#1338), step 2 (#1340), step 3 (#1341), step 4 (#1342), step 5 (#1343), step 6 (#1344), step 7 and step 8 (this PR).
 
 Check, tab restore (offstage screen): 3 tabs opened with the mouse, the second one current, `kill -9`, then `bare --window` with no URL. The same 3 tabs came back with the second one current; the tab strip was pixel-identical. A click on a restored tab loaded it. See [2026-12-22-session-restore.md](progress/2026-12-22-session-restore.md).
 
-Open bugs: none yet.
+Check, history and bookmarks (nested Hyprland): typed text listed the matching pages, Down and Enter opened one, and a bookmark ranked above a page with more visits after a restart. See [2026-12-22-history-suggest.md](progress/2026-12-22-history-suggest.md) and [2026-12-22-bookmarks.md](progress/2026-12-22-bookmarks.md).
 
-Next step: step 7.
+Check, file picker (offstage screen, a private session bus with `xdg-desktop-portal` and the GTK backend): a click on a file input opened the GTK dialog, and the chosen file reached the page (`chosen: pickme.txt 22 bytes`). See [2026-12-22-file-input.md](progress/2026-12-22-file-input.md).
+
+Open bugs: a file input draws as an empty box, with no button and no file name (filed).
+
+Next step: M4.
+
+## M4 Safety
+
+Design: [design-safety.md](design-safety.md).
+
+Steps:
+
+1. Design (this PR).
+2. Dynamic HSTS: the header, the profile file, the upgrade in navigation, fetches and redirects.
+3. The preload table and its build script.
+4. CRL parse and signature check in `bare-tls`.
+5. The CRL cache and the fetch, connected to verification.
+6. The sandbox, after the owner's choice between a sandbox of the whole process and a page process.
+7. Real-window check.
+
+Facts (2026-12-22): `revoked.badssl.com` has no OCSP URL, only a CRL (148,740 bytes, 3,287 serials). The Chromium preload list has 98,069 entries.
+
+Done: step 1 (#1346), step 2 (#1347 in memory, this PR the profile file).
+
+Open question for the owner: the sandbox shape (design, part 3).
+
+Next step: step 3.

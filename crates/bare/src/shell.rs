@@ -115,6 +115,8 @@ impl Slot {
 struct Session {
     saved: u64,
     last: Option<Instant>,
+    /// The revision of the HSTS hosts that is in the profile.
+    hsts: u64,
 }
 
 pub struct Shell {
@@ -147,6 +149,8 @@ pub struct Shell {
     history: crate::visit_log::History,
     /// The suggestions of the address bar: the text they are for, the URL and the title of each, and the pick.
     suggest: (String, Vec<(String, String)>, Option<usize>),
+    /// The file dialog (`bare_os::portal`), and the answer that the window waits for: the tab, the document and the input.
+    picker: Picker,
     /// The bookmarks (`bookmarks.bin`): URL and title, in the order they were added.
     bookmarks: Vec<(String, String)>,
     /// Is the chrome band shown, and the load state that it shows?
@@ -167,7 +171,11 @@ impl Shell {
         let profile = saver.as_ref().map(|s| s.profile().clone());
         let history = profile.as_ref().map_or_else(crate::visit_log::History::in_memory, crate::visit_log::History::open);
         let bookmarks = profile.as_ref().map(crate::profile::Profile::load_bookmarks).unwrap_or_default();
-        Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, suggest: Default::default(), bookmarks, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
+        let mut s = Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, suggest: Default::default(), picker: Picker { open: bare_os::portal::open_files, wait: None }, bookmarks, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() };
+        if let Some(p) = s.profile.clone() {
+            s.load_hsts(&p);
+        }
+        s
     }
 
     /// Every page calls `wake` when a job ends, so the window loop sleeps until then (`Page::wake_on_done`).
@@ -258,7 +266,77 @@ impl Shell {
     #[cfg(test)]
     pub(crate) fn use_profile(&mut self, profile: crate::profile::Profile) {
         self.bookmarks = profile.load_bookmarks();
+        self.load_hsts(&profile);
         self.profile = Some(profile);
+    }
+
+    /// Ask `open` for files in place of the file dialog of the desktop.
+    #[cfg(test)]
+    pub(crate) fn set_picker(&mut self, open: fn(&bare_os::portal::Pick) -> Result<Vec<std::path::PathBuf>, String>) {
+        self.picker.open = open;
+    }
+
+    /// Show the file dialog for a file input that asked, on a thread: the dialog can stay open for minutes. One at a time.
+    fn ask_files(&mut self, ask: crate::agent::FileAsk) {
+        if self.picker.wait.is_some() {
+            return;
+        }
+        let pick = bare_os::portal::Pick { title: if ask.multiple { "Open files" } else { "Open file" }.into(), multiple: ask.multiple, filters: filters(&ask.accept) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (open, wake) = (self.picker.open, self.wake.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(open(&pick));
+            if let Some(w) = wake {
+                w();
+            }
+        });
+        let doc = self.page().doc_id();
+        self.picker.wait = Some((self.cur, doc, ask.node, rx));
+    }
+
+    /// Give the chosen files to the input that asked. True when the page may have changed.
+    fn take_files(&mut self) -> bool {
+        let Some((tab, doc, node, rx)) = &self.picker.wait else { return false };
+        let (tab, doc, node) = (*tab, *doc, *node);
+        let answer = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Ok(a) => a,
+            Err(_) => Ok(Vec::new()),
+        };
+        self.picker.wait = None;
+        let paths: Vec<String> = match answer {
+            Ok(p) => p.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+            Err(e) => return (self.say(e), true).1,
+        };
+        let Some(page) = self.pages.get_mut(tab).and_then(|s| s.page.as_mut()) else { return false };
+        if paths.is_empty() || page.doc_id() != doc {
+            return false;
+        }
+        if let Err(e) = page.upload(crate::control::Handle { doc, node }, &paths) {
+            self.say(format!("upload: {e:?}"));
+        }
+        true
+    }
+
+    /// Add the HSTS hosts of the profile to the client.
+    fn load_hsts(&mut self, profile: &crate::profile::Profile) {
+        let mut h = self.net.hsts();
+        h.import(profile.load_hsts());
+        self.session.hsts = h.rev();
+    }
+
+    /// Write the HSTS hosts when they changed.
+    fn save_hsts(&mut self) {
+        let Some(p) = &self.profile else { return };
+        let (rev, list) = {
+            let h = self.net.hsts();
+            (h.rev(), (h.rev() != self.session.hsts).then(|| h.export(bare_net::hsts::now())))
+        };
+        let Some(list) = list else { return };
+        if let Err(e) = p.save_hsts(&list) {
+            eprintln!("bare: {e}");
+        }
+        self.session.hsts = rev;
     }
 
     /// The current page is a bookmark.
@@ -406,7 +484,7 @@ impl Shell {
         if let Some(Err(e)) = self.profile.as_ref().map(|p| p.save_tabs(&t)) {
             eprintln!("bare: {e}");
         }
-        self.session = Session { saved: key, last: Some(now) };
+        self.session = Session { saved: key, last: Some(now), ..self.session };
         None
     }
 
@@ -525,6 +603,9 @@ impl Shell {
             }
         }
         crate::agent::set_policy(false, None);
+        if let Some(ask) = crate::agent::take_files() {
+            self.ask_files(ask);
+        }
         opened
     }
 
@@ -932,6 +1013,7 @@ impl App for Shell {
             redraw |= ran && i == self.cur;
             next = [next, due, page.idle_wake()].into_iter().flatten().min();
         }
+        self.save_hsts();
         if let Some(due) = self.save_tabs(Instant::now(), false) {
             next = Some(next.map_or(due, |n| n.min(due)));
         }
@@ -962,6 +1044,7 @@ impl App for Shell {
             self.search = self.search.take().map(|s| Search { mark: None, ..s });
             redraw = true;
         }
+        redraw |= self.take_files();
         let changed = self.tabs();
         // A new page is due now: it starts to load at its first tick.
         if changed {
@@ -976,5 +1059,21 @@ impl Drop for Shell {
     /// The last tabs go to the profile before the saver and its lock go.
     fn drop(&mut self) {
         self.save_tabs(Instant::now(), true);
+        self.save_hsts();
     }
+}
+
+/// The file dialog and the answer that the window waits for.
+struct Picker {
+    open: fn(&bare_os::portal::Pick) -> Result<Vec<std::path::PathBuf>, String>,
+    wait: Option<(usize, usize, bare_html::dom::NodeId, std::sync::mpsc::Receiver<Result<Vec<std::path::PathBuf>, String>>)>,
+}
+
+/// The portal filters of an `accept` attribute: MIME types (`image/*`) and extensions (`.pdf` as `*.pdf`). Empty: any file.
+pub(crate) fn filters(accept: &str) -> Vec<(String, Vec<(u32, String)>)> {
+    let parts: Vec<(u32, String)> = accept.split(',').map(str::trim).filter(|p| !p.is_empty()).map(|p| match p.strip_prefix('.') {
+        Some(ext) => (0, format!("*.{ext}")),
+        None => (1, p.to_ascii_lowercase()),
+    }).collect();
+    if parts.is_empty() { Vec::new() } else { vec![("Accepted files".into(), parts)] }
 }
