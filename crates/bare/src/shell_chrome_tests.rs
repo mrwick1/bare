@@ -139,3 +139,80 @@ fn a_tab_shows_the_title_or_else_the_url() {
         assert_eq!(s.tab_names(), vec!["Second".to_string(), server.url("/none")]);
     });
 }
+
+/// The middle of `r`, in window pixels.
+fn mid(r: bare_paint::canvas::IRect) -> (f64, f64) {
+    ((r.x0 + r.x1) as f64 / 2.0, (r.y0 + r.y1) as f64 / 2.0)
+}
+
+fn press(s: &mut Shell, (x, y): (f64, f64), button: u8) {
+    let mut ctl = Control::default();
+    for pressed in [true, false] {
+        s.event(Event::PointerButton { x, y, button, buttons: 0, pressed, mods: NO }, &mut ctl);
+    }
+}
+
+#[test]
+fn a_click_on_a_tab_shows_it_and_on_its_cross_closes_it() {
+    big(|| {
+        let server = site();
+        let mut s = shell(&server.url("/second"));
+        s.open(&server.url("/none"), true).unwrap();
+        assert_eq!(s.current(), 1);
+        let p = crate::shell_chrome::places(800, 2);
+        press(&mut s, mid(p.tabs[0]), 0);
+        assert_eq!(s.current(), 0);
+        press(&mut s, ((p.tabs[1].x1 - 10) as f64, mid(p.tabs[1]).1), 0);
+        assert_eq!((s.len(), s.current()), (1, 0));
+    });
+}
+
+#[test]
+fn a_middle_click_closes_a_tab() {
+    big(|| {
+        let server = site();
+        let mut s = shell(&server.url("/second"));
+        s.open(&server.url("/none"), true).unwrap();
+        s.page().wait_load(LIMIT).unwrap();
+        press(&mut s, mid(crate::shell_chrome::places(800, 2).tabs[0]), 1);
+        assert_eq!(s.len(), 1);
+        assert!(s.page().url().unwrap().ends_with("/none"));
+    });
+}
+
+#[test]
+fn the_plus_opens_a_page() {
+    big(|| {
+        let server = site();
+        let mut s = shell(&server.url("/second"));
+        press(&mut s, mid(crate::shell_chrome::places(800, 1).new_tab), 0);
+        assert_eq!((s.len(), s.current()), (2, 1));
+    });
+}
+
+#[test]
+fn back_forward_and_reload_buttons_move_in_the_history() {
+    big(|| {
+        let server = site();
+        let mut s = shell(&server.url("/second"));
+        js(&mut s, "history.pushState(null, '', '/pushed')");
+        let b = crate::shell_chrome::places(800, 1).buttons;
+        press(&mut s, mid(b[0]), 0);
+        until(&mut s, "back did not go back", |s| js(s, "location.pathname") == "/second");
+        press(&mut s, mid(b[1]), 0);
+        until(&mut s, "forward did not go forward", |s| js(s, "location.pathname") == "/pushed");
+        js(&mut s, "window.mark = 1");
+        press(&mut s, mid(b[2]), 0);
+        until(&mut s, "reload did not load the page again", |s| s.page().browser().is_some() && js(s, "String(window.mark)") == "undefined");
+    });
+}
+
+/// Tick the shell until `done` holds.
+fn until(s: &mut Shell, what: &str, done: impl Fn(&mut Shell) -> bool) {
+    let end = Instant::now() + LIMIT;
+    while !done(s) {
+        assert!(Instant::now() < end, "{what}");
+        s.tick(&mut Control::default());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

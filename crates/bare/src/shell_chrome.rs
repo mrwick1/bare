@@ -60,6 +60,34 @@ pub fn places(w: i32, n: usize) -> Places {
     Places { tabs, new_tab, buttons: [b(0), b(1), b(2)], field }
 }
 
+/// A part of the band under the pointer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Tab(usize),
+    Close(usize),
+    NewTab,
+    Back,
+    Forward,
+    Reload,
+    Field,
+}
+
+/// The width of the close cross at the right of a tab.
+const CROSS: i32 = 20;
+
+impl Places {
+    /// The part at `(x, y)` CSS pixels, if any.
+    pub fn hit(&self, x: f64, y: f64) -> Option<Hit> {
+        let (x, y) = (x.floor() as i32, y.floor() as i32);
+        let on = |r: &IRect| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1;
+        if let Some(i) = self.tabs.iter().position(on) {
+            return Some(if x >= self.tabs[i].x1 - CROSS { Hit::Close(i) } else { Hit::Tab(i) });
+        }
+        let parts = [(self.new_tab, Hit::NewTab), (self.buttons[0], Hit::Back), (self.buttons[1], Hit::Forward), (self.buttons[2], Hit::Reload), (self.field, Hit::Field)];
+        parts.into_iter().find(|(r, _)| on(r)).map(|(_, h)| h)
+    }
+}
+
 /// A closed contour of `Out` CSS points in device pixels, for `fill_poly`.
 fn poly(out: &mut Out, pts: &[(f32, f32)], color: u32) {
     let s = out.scale;
@@ -101,7 +129,7 @@ pub fn draw(out: &mut Out, glyphs: &mut Glyphs, bar: &Bar) {
         } else if i + 1 != bar.cur {
             out.fill(IRect { x0: r.x1 - 1, y0: r.y0 + 5, y1: r.y1 - 5, ..*r }, LINE);
         }
-        let x = IRect { x0: r.x1 - 20, ..*r };
+        let x = IRect { x0: r.x1 - CROSS, ..*r };
         let text = IRect { x1: x.x0, ..*r };
         put(out, glyphs, IRect { x0: text.x0 + 8, ..text }, (text.x0 + 8) as f32, row(text), &m, INK, t);
         put(out, glyphs, x, x.x0 as f32 + 5.0, row(x), &m, DIM, "×");

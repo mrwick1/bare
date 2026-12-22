@@ -526,6 +526,32 @@ impl Shell {
         }
     }
 
+    /// A press on the band: left acts on the part, middle closes a tab.
+    fn band_click(&mut self, x: f64, y: f64, button: u8, ctl: &mut Control) {
+        use shell_chrome::Hit;
+        let w = (self.size.0 as f32 / self.scale).round() as i32;
+        let Some(hit) = shell_chrome::places(w, self.pages.len()).hit(x, y) else { return };
+        match (hit, button) {
+            (Hit::Tab(i) | Hit::Close(i), 1) | (Hit::Close(i), 0) => {
+                if self.close(i) {
+                    return self.quit(ctl);
+                }
+            }
+            (_, 1..) => return,
+            (Hit::Tab(i), _) => drop(self.switch(i)),
+            (Hit::NewTab, _) => {
+                if let Err(e) = self.open("about:blank", true) {
+                    self.say(e);
+                }
+            }
+            (Hit::Back, _) => self.act(Act::Back, ctl),
+            (Hit::Forward, _) => self.act(Act::Forward, ctl),
+            (Hit::Reload, _) => self.act(Act::Reload, ctl),
+            (Hit::Field, _) => self.act(Act::OpenCurrent, ctl),
+        }
+        self.sync(ctl, true);
+    }
+
     /// The overlay for the frame now.
     fn overlay(&mut self) -> Overlay {
         let mut o = Overlay { insert: self.keys.mode == Mode::Insert, ..Overlay::default() };
@@ -592,6 +618,7 @@ impl App for Shell {
         if self.chrome {
             let top = shell_chrome::TOP as f64;
             match &mut event {
+                Event::PointerButton { x, y, button, pressed: true, .. } if *y < top => return self.band_click(*x, *y, *button, ctl),
                 Event::PointerMove { y, .. } | Event::PointerButton { y, .. } | Event::Wheel { y, .. } if *y < top => return,
                 Event::PointerMove { y, .. } | Event::PointerButton { y, .. } | Event::Wheel { y, .. } => *y -= top,
                 _ => {}
