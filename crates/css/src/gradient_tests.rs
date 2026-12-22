@@ -98,3 +98,22 @@ fn a_mask_gradient_stays_none() {
 fn the_box_keeps_grid_small() {
     assert!(std::mem::size_of::<Grid>() <= 64, "{}", std::mem::size_of::<Grid>());
 }
+
+/// A host keeps its picture when two cascades are `Same`. A `:hover` that only changes a gradient (or a shadow) has to be seen.
+#[test]
+fn a_new_cascade_with_another_gradient_is_a_paint_change() {
+    use crate::cascade::{Change, Origin, RuleSet};
+    let style = |css: &str| {
+        let mut doc = bare_html::tree::parse("<div>a</div>");
+        let mut rules = RuleSet::new((800.0, 600.0));
+        rules.add(&mut doc, css, Origin::Author);
+        rules.compute(&doc)
+    };
+    for (a, b) in [
+        ("background-image: linear-gradient(red, blue)", "background-image: linear-gradient(blue, red)"),
+        ("box-shadow: 0 0 1px red", "box-shadow: 0 0 1px blue"),
+    ] {
+        let (before, same, after) = (style(&format!("div {{ {a} }}")), style(&format!("div {{ {a} }}")), style(&format!("div {{ {b} }}")));
+        assert_eq!((before.change(&same), before.change(&after)), (Change::Same, Change::Paint), "{a}");
+    }
+}
