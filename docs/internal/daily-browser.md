@@ -96,8 +96,8 @@ Steps:
 
 Facts (2026-12-22): `revoked.badssl.com` has no OCSP URL, only a CRL (148,740 bytes, 3,287 serials). The Chromium preload list has 98,069 entries.
 
-Done: step 1 (this PR).
+Done: step 1 (#1346), step 2 (this PR: HSTS in memory; the profile file is the next PR).
 
 Open question for the owner: the sandbox shape (design, part 3).
 
-Next step: step 2.
+Next step: step 2, the HSTS profile file.

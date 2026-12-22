@@ -386,6 +386,8 @@ pub struct Client {
     pub(crate) workers: Arc<parallel::Workers>,
     // The worker threads of this client and its forks (see `parallel.rs`).
     pub(crate) jar: Arc<Mutex<Jar>>,
+    // The hosts that asked for HTTPS only (`hsts.rs`). A fork shares them.
+    pub(crate) hsts: Arc<Mutex<crate::hsts::Hsts>>,
     // The cookies. In memory only. A fork shares it, so a new document of the same session keeps its cookies; a new client starts empty.
     big: bool,
     // A download client (`allow_big`): a `Content-Length` over `MAX_REPLY` does not fail the request. A fork does not copy it.
@@ -497,7 +499,7 @@ impl Client {
 
     /// A second client that shares the connections, certificates, workers and reply cache.
     pub fn fork(&self) -> Client {
-        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), capture: self.capture.clone(), routes: self.routes.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false }
+        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), hsts: self.hsts.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), capture: self.capture.clone(), routes: self.routes.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false }
     }
 
     /// Give this client, and the forks that it makes from now on, a body capture (see `capture.rs`). It is off until `arm`.
@@ -1193,8 +1195,30 @@ impl Client {
         Ok((stream, head.response, rest))
     }
 
+    /// Mark `host` as HTTPS only, as if it sent `Strict-Transport-Security: value` over HTTPS now.
+    pub fn note_hsts(&self, host: &str, value: &str) {
+        self.hsts.lock().unwrap_or_else(|e| e.into_inner()).note(host, value, crate::hsts::now());
+    }
+
     /// One try. A try that fails leaves a record with its cause (only when tracing is on): no body exists to carry it.
+    /// An `http://` URL of an HSTS host gets a `307` to `https://` with no request, as Chrome does.
     fn attempt(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<(Response, Body), Error> {
+        if url.scheme == Scheme::Http && self.hsts.lock().unwrap_or_else(|e| e.into_inner()).wants_https(&url.host, crate::hsts::now()) {
+            let port = if url.port == 80 { String::new() } else { format!(":{}", url.port) };
+            let to = format!("https://{}{port}{}", url.host, url.path);
+            let r = Arc::new(Response { status: 307, headers: vec![("location".into(), to)], body: Vec::new(), close: false });
+            return Ok(((*r).clone(), Body::new(Source::Memory(r, 0))));
+        }
+        let result = self.attempt_net(url, plan, conditions);
+        if let (Ok((r, _)), Scheme::Https) = (&result, url.scheme)
+            && let Some(v) = r.header("strict-transport-security")
+        {
+            self.note_hsts(&url.host, v);
+        }
+        result
+    }
+
+    fn attempt_net(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<(Response, Body), Error> {
         let mut rec = trace::begin(|| format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path));
         let result = self.attempt_on(url, plan, conditions, &mut rec);
         if let (Err(e), Some(mut r)) = (&result, rec) {
