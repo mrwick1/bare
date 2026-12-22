@@ -182,3 +182,23 @@ fn var_and_style_attribute_gradients_keep_their_own_colors() {
     );
     assert_eq!([c.pixel(50, 5), c.pixel(50, 15), c.pixel(50, 25), c.pixel(50, 35), c.pixel(50, 45)], [RED, BLUE, BLUE, 0xff_000000, RED]);
 }
+
+/// Angled stripes read a strip of colors: an edge is off by less than a quarter of a pixel.
+#[test]
+fn angled_stripes_are_exact_away_from_the_edges() {
+    let c = one("background: repeating-linear-gradient(45deg, red 0 7px, blue 7px 14px)");
+    // The line at 45deg of an 80 by 40 box, and the place of a pixel center on it.
+    let (d, half) = (std::f32::consts::FRAC_1_SQRT_2, 60.0 * std::f32::consts::FRAC_1_SQRT_2);
+    let mut checked = 0;
+    for x in 0..80 {
+        for y in 0..40 {
+            let at = ((x as f32 + 0.5 - 40.0) * d - (y as f32 + 0.5 - 20.0) * d + half).rem_euclid(14.0);
+            if [0.0f32, 7.0, 14.0].iter().any(|e| (at - e).abs() < 0.25) {
+                continue;
+            }
+            assert_eq!(c.pixel(10 + x, 10 + y), if at < 7.0 { RED } else { BLUE }, "({x}, {y}) at {at}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 2500, "{checked}");
+}

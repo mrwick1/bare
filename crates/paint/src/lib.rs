@@ -71,6 +71,9 @@ const KEPT_BACKDROP: usize = 16 << 10;
 /// The pixels of the bitmap of a turned box that a `Painter` keeps between two draws (1 MiB).
 const KEPT_TURN: usize = 256 << 10;
 
+/// The colors of a gradient row and strip that a `Painter` keeps between two draws (64 KiB).
+const KEPT_ROW: usize = 16 << 10;
+
 /// Draws pages. Keep one for many frames: the buffers and the glyph cache stay, so the next paint allocates nothing.
 #[derive(Default)]
 pub struct Painter {
@@ -177,6 +180,8 @@ impl Painter {
         let mut st = State { glyphs, list, clips, layers, saved, offsets, scaled, row, spare, view, scale: s };
         items(&mut st, canvas, &list.items, off);
         st.saved.shrink_to(KEPT_BACKDROP);
+        st.row.clear();
+        st.row.shrink_to(KEPT_ROW);
         // A bitmap of a turned box: keep one small one for the next frame.
         st.spare.truncate(1);
         for bitmap in st.spare.iter_mut() {

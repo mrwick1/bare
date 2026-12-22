@@ -1,5 +1,5 @@
-//! Draw a CSS gradient (`docs/internal/design-css-gradients.md`). No bitmap and no color table: each pixel takes the color at its center
-//! from the stops. `Gradient::new` turns the computed value and the size of one tile into numbers. `Canvas::draw_gradient` draws them.
+//! Draw a CSS gradient (`docs/internal/design-css-gradients.md`). No bitmap. A gradient along x or y takes the color at each pixel center
+//! from the stops. The others read a strip of colors along `t`, four for each device pixel, made for the draw. `Gradient::new` turns the computed value and the size of one tile into numbers. `Canvas::draw_gradient` draws them.
 
 use crate::canvas::{Canvas, IRect, Shape, blend};
 use bare_css::calc::Linear;
@@ -36,6 +36,8 @@ pub struct Paint {
     /// The place of the round corners in `DisplayList::shapes`, or `u32::MAX`.
     pub shape: u32,
     field: Field,
+    /// The CSS pixels that are 1 in `t`, at most: it sets the number of colors in the strip.
+    reach: f32,
     /// The entries in `DisplayList::ramp`.
     ramp: (u32, u32),
     /// The first place and the length of one period, for a repeating gradient.
@@ -227,8 +229,14 @@ impl Paint {
                 ramp.push(end);
             }
         }
+        let reach = match field {
+            Field::Line { .. } => length,
+            Field::Round { kx, ky, .. } => (1.0 / kx).max(1.0 / ky),
+            // A turn at the far side of the tile.
+            Field::Turn { .. } => std::f32::consts::TAU * w.max(h),
+        };
         let opaque = ramp[start..].iter().all(|e| e.packed >> 24 == 255);
-        Paint { tile, origin, repeat, shape: u32::MAX, field, ramp: (start as u32, ramp.len() as u32), period, opaque }
+        Paint { tile, origin, repeat, shape: u32::MAX, field, reach, ramp: (start as u32, ramp.len() as u32), period, opaque }
     }
 }
 
@@ -256,7 +264,7 @@ fn radii(circle: bool, size: bare_css::gradient::Size, (cx, cy): (f32, f32), (w,
 #[inline]
 fn color_at(ramp: &[Entry], period: Option<(f32, f32)>, mut t: f32, k: &mut usize) -> u32 {
     if let Some((first, size)) = period {
-        t -= ((t - first) / size).floor() * size;
+        t = first + frac((t - first) / size) * size;
     }
     if t < ramp[*k].pos || ramp.get(*k + 1).is_some_and(|e| t >= e.pos) {
         // Two entries at one place (a hard stop): the later one counts.
@@ -266,6 +274,56 @@ fn color_at(ramp: &[Entry], period: Option<(f32, f32)>, mut t: f32, k: &mut usiz
     match ramp.get(*k + 1) {
         Some(b) if t > a.pos && a.packed != b.packed => pack(mix(a.pre, b.pre, (t - a.pos) / (b.pos - a.pos))),
         _ => a.packed,
+    }
+}
+
+/// The part of `x` above the whole number below it. (`f32::floor` is a call to libm on x86-64.)
+#[inline]
+fn frac(x: f32) -> f32 {
+    let f = x - x as i32 as f32;
+    if f < 0.0 { f + 1.0 } else { f }
+}
+
+/// The most colors of a strip (256 KiB).
+const MAX_STRIP: f32 = 65536.0;
+
+/// The colors of a gradient at equal steps of `t`, so that a pixel costs one multiply and one read.
+#[derive(Clone, Copy)]
+struct Strip<'a> {
+    /// One period. Else the color before the first stop, the colors between the ends, and the color after the last one.
+    colors: &'a [u32],
+    first: f32,
+    /// Colors for 1 in `t`, or periods for 1 in `t` when it repeats.
+    scale: f32,
+    repeats: bool,
+}
+
+impl<'a> Strip<'a> {
+    /// The number of steps for `g` at `s` device pixels for each CSS pixel, and the part of `t` that they cover.
+    fn size(g: &Paint, ramp: &[Entry], s: f32) -> (usize, f32) {
+        let span = g.period.map_or_else(|| ramp[ramp.len() - 1].pos - ramp[0].pos, |p| p.1).max(1e-6);
+        ((span * g.reach * s * 4.0).clamp(1.0, MAX_STRIP - 2.0).ceil() as usize, span)
+    }
+
+    fn new(colors: &'a mut [u32], g: &Paint, ramp: &[Entry], span: f32) -> Strip<'a> {
+        let repeats = g.period.is_some();
+        let n = colors.len() - if repeats { 0 } else { 2 };
+        let (first, step, mut k) = (ramp[0].pos, span / n as f32, 0);
+        let skip = usize::from(!repeats);
+        for (i, c) in colors[skip..skip + n].iter_mut().enumerate() {
+            *c = color_at(ramp, None, first + (i as f32 + 0.5) * step, &mut k);
+        }
+        if !repeats {
+            (colors[0], colors[n + 1]) = (ramp[0].packed, ramp[ramp.len() - 1].packed);
+        }
+        Strip { colors, first, scale: if repeats { 1.0 / span } else { 1.0 / step }, repeats }
+    }
+
+    #[inline(always)]
+    fn at(self, t: f32) -> u32 {
+        let x = (t - self.first) * self.scale;
+        let i = if self.repeats { (frac(x) * self.colors.len() as f32) as usize } else { (x + 1.0).max(0.0) as usize };
+        self.colors[i.min(self.colors.len() - 1)]
     }
 }
 
@@ -322,31 +380,37 @@ impl Canvas<'_> {
             }
             return;
         }
+        let width = (vis.x1 - vis.x0) as usize;
         row.clear();
-        row.resize((vis.x1 - vis.x0) as usize, 0);
-        // Along x only: each row is the same.
-        let along_x = matches!(g.field, Field::Line { b: 0.0, .. });
+        // Along x only: each row is the same, and there is no strip.
+        if let Field::Line { a, b: 0.0, c } = g.field {
+            row.extend((vis.x0..vis.x1).map(|x| color_at(ramp, g.period, xs.at(x) * a + c, &mut k)));
+            for y in vis.y0..vis.y1 {
+                self.put_row(y, vis.x0, row, g.opaque, shape.as_ref());
+            }
+            return;
+        }
+        let (steps, span) = Strip::size(g, ramp, s);
+        let len = steps + if g.period.is_some() { 0 } else { 2 };
+        row.resize(len + width, 0);
+        let (colors, row) = row.split_at_mut(len);
+        let strip = Strip::new(colors, g, ramp, span);
         for y in vis.y0..vis.y1 {
-            if !along_x || y == vis.y0 {
-                let v = ys.at(y);
-                let columns = row.iter_mut().zip(vis.x0..);
-                match g.field {
-                    Field::Line { a, b, c } => {
-                        let base = v * b + c;
-                        columns.for_each(|(p, x)| *p = color_at(ramp, g.period, xs.at(x) * a + base, &mut k));
-                    }
-                    Field::Round { cx, cy, kx, ky } => {
-                        let dy = (v - cy) * ky;
-                        columns.for_each(|(p, x)| {
-                            let dx = (xs.at(x) - cx) * kx;
-                            *p = color_at(ramp, g.period, (dx * dx + dy * dy).sqrt(), &mut k);
-                        });
-                    }
-                    Field::Turn { cx, cy, from } => columns.for_each(|(p, x)| {
-                        let t = turns(xs.at(x) - cx, v - cy) - from;
-                        *p = color_at(ramp, g.period, t - t.floor(), &mut k);
-                    }),
+            let v = ys.at(y);
+            let columns = row.iter_mut().zip(vis.x0..);
+            match g.field {
+                Field::Line { a, b, c } => {
+                    let base = v * b + c;
+                    columns.for_each(|(p, x)| *p = strip.at(xs.at(x) * a + base));
                 }
+                Field::Round { cx, cy, kx, ky } => {
+                    let dy = (v - cy) * ky;
+                    columns.for_each(|(p, x)| {
+                        let dx = (xs.at(x) - cx) * kx;
+                        *p = strip.at((dx * dx + dy * dy).sqrt());
+                    });
+                }
+                Field::Turn { cx, cy, from } => columns.for_each(|(p, x)| *p = strip.at(frac(turns(xs.at(x) - cx, v - cy) - from))),
             }
             self.put_row(y, vis.x0, row, g.opaque, shape.as_ref());
         }
