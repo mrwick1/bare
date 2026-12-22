@@ -170,6 +170,12 @@ impl Shell {
         (self.size.0, self.size.1.saturating_sub(self.band()).max(1))
     }
 
+    /// What the loading bar shows now.
+    #[cfg(test)]
+    pub(crate) fn loading_bar(&self) -> shell_chrome::Load {
+        self.load
+    }
+
     /// The load state of the current page, for the loading bar.
     fn load_now(&mut self) -> shell_chrome::Load {
         let page = &mut self.pages[self.cur].page;
@@ -177,7 +183,8 @@ impl Shell {
             return shell_chrome::Load::Doc;
         }
         match page.browser() {
-            Some(b) if b.loaded() && b.pending_fetches() == 0 => shell_chrome::Load::Done,
+            // As in other browsers, the bar ends at the load event: a fetch after it does not count.
+            Some(b) if b.loaded() => shell_chrome::Load::Done,
             Some(_) => shell_chrome::Load::Rest,
             None => shell_chrome::Load::Doc,
         }
