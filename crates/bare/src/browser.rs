@@ -1598,6 +1598,8 @@ impl<E: Eng> Dom<E> {
         let chardata = self.obj_s(s, node)?;
         let text = self.obj_s(s, chardata)?;
         let comment = self.obj_s(s, chardata)?;
+        let cdata = self.obj_s(s, text)?;
+        let pi = self.obj_s(s, chardata)?;
         let document = self.obj_s(s, node)?;
         let fragment = self.obj_s(s, node)?;
         let shadow = self.obj_s(s, fragment)?;
@@ -1623,7 +1625,7 @@ impl<E: Eng> Dom<E> {
             st.owners.win
         };
         s.set_host_owner(g, wkey)?;
-        let mut fixed = vec![win, et, node, element, html, svg, input, iframe, link, form, button, submit, toggle, chardata, text, comment, document, fragment, shadow, event, custom, focus, mouse, pointer, keyboard, inputev, domexc];
+        let mut fixed = vec![win, et, node, element, html, svg, input, iframe, link, form, button, submit, toggle, chardata, text, comment, cdata, pi, document, fragment, shadow, event, custom, focus, mouse, pointer, keyboard, inputev, domexc];
 
         // methods and accessors. One function object serves every target of a row (`Element.prototype.append === DocumentFragment.prototype.append`,
         // unlike Chrome): a realm pays for each function it makes, and most rows of the table have 2 or 3 targets.
@@ -1631,7 +1633,7 @@ impl<E: Eng> Dom<E> {
         self.install_rows(s, &targets, &defs::T::<E>::V)?;
 
         // interface objects
-        let ifaces: [(&str, E::Obj, Option<HS<E>>); 26] = [
+        let ifaces: [(&str, E::Obj, Option<HS<E>>); 28] = [
             ("EventTarget", et, None),
             ("Window", win, None),
             ("Node", node, None),
@@ -1646,6 +1648,8 @@ impl<E: Eng> Dom<E> {
             ("CharacterData", chardata, None),
             ("Text", text, None),
             ("Comment", comment, None),
+            ("CDATASection", cdata, None),
+            ("ProcessingInstruction", pi, None),
             ("Document", document, None),
             ("DocumentFragment", fragment, None),
             ("ShadowRoot", shadow, None),

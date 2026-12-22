@@ -179,6 +179,8 @@ mod browser_nodelist_tests;
 #[cfg(test)]
 mod browser_dataset_tests;
 #[cfg(test)]
+mod browser_chardata_ifaces_tests;
+#[cfg(test)]
 mod browser_abort_tests;
 #[cfg(test)]
 mod browser_editing_tests;
