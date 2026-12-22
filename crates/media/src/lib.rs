@@ -374,6 +374,7 @@ impl Drop for AudioDecoder {
     }
 }
 
+pub mod mp4;
 mod audio_out;
 pub use audio_out::AudioOut;
 
@@ -381,3 +382,5 @@ pub use audio_out::AudioOut;
 mod video_decode_tests;
 #[cfg(test)]
 mod audio_decode_tests;
+#[cfg(test)]
+mod mp4_tests;
