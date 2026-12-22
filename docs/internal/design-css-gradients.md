@@ -116,3 +116,4 @@ The byte counts are estimates from the field types. Step 2 checks the sizes with
 
 - Two cascades can give one picture set number to two different lists. `Styles::change` then said `Same`, so a `:hover` that changed only a gradient was not drawn again. `box-shadow` had the same fault. `differ` now compares the lists too.
 - A color hint becomes seven entries of the ramp. The drawing loop then mixes two colors in a straight line only.
+- Option C alone took 15 to 51 ms for a 1920x1080 box that is not along x or y. These gradients now read a strip of colors along `t`, four for each device pixel, made for each draw (at most 256 KiB). A hard stop moves less than a quarter of a pixel. Gradients along x or y still take each pixel from the stops.
