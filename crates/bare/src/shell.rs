@@ -115,6 +115,8 @@ impl Slot {
 struct Session {
     saved: u64,
     last: Option<Instant>,
+    /// The revision of the HSTS hosts that is in the profile.
+    hsts: u64,
 }
 
 pub struct Shell {
@@ -169,7 +171,11 @@ impl Shell {
         let profile = saver.as_ref().map(|s| s.profile().clone());
         let history = profile.as_ref().map_or_else(crate::visit_log::History::in_memory, crate::visit_log::History::open);
         let bookmarks = profile.as_ref().map(crate::profile::Profile::load_bookmarks).unwrap_or_default();
-        Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, suggest: Default::default(), picker: Picker { open: bare_os::portal::open_files, wait: None }, bookmarks, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
+        let mut s = Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, suggest: Default::default(), picker: Picker { open: bare_os::portal::open_files, wait: None }, bookmarks, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() };
+        if let Some(p) = s.profile.clone() {
+            s.load_hsts(&p);
+        }
+        s
     }
 
     /// Every page calls `wake` when a job ends, so the window loop sleeps until then (`Page::wake_on_done`).
@@ -260,6 +266,7 @@ impl Shell {
     #[cfg(test)]
     pub(crate) fn use_profile(&mut self, profile: crate::profile::Profile) {
         self.bookmarks = profile.load_bookmarks();
+        self.load_hsts(&profile);
         self.profile = Some(profile);
     }
 
@@ -309,6 +316,27 @@ impl Shell {
             self.say(format!("upload: {e:?}"));
         }
         true
+    }
+
+    /// Add the HSTS hosts of the profile to the client.
+    fn load_hsts(&mut self, profile: &crate::profile::Profile) {
+        let mut h = self.net.hsts();
+        h.import(profile.load_hsts());
+        self.session.hsts = h.rev();
+    }
+
+    /// Write the HSTS hosts when they changed.
+    fn save_hsts(&mut self) {
+        let Some(p) = &self.profile else { return };
+        let (rev, list) = {
+            let h = self.net.hsts();
+            (h.rev(), (h.rev() != self.session.hsts).then(|| h.export(bare_net::hsts::now())))
+        };
+        let Some(list) = list else { return };
+        if let Err(e) = p.save_hsts(&list) {
+            eprintln!("bare: {e}");
+        }
+        self.session.hsts = rev;
     }
 
     /// The current page is a bookmark.
@@ -456,7 +484,7 @@ impl Shell {
         if let Some(Err(e)) = self.profile.as_ref().map(|p| p.save_tabs(&t)) {
             eprintln!("bare: {e}");
         }
-        self.session = Session { saved: key, last: Some(now) };
+        self.session = Session { saved: key, last: Some(now), ..self.session };
         None
     }
 
@@ -985,6 +1013,7 @@ impl App for Shell {
             redraw |= ran && i == self.cur;
             next = [next, due, page.idle_wake()].into_iter().flatten().min();
         }
+        self.save_hsts();
         if let Some(due) = self.save_tabs(Instant::now(), false) {
             next = Some(next.map_or(due, |n| n.min(due)));
         }
@@ -1030,6 +1059,7 @@ impl Drop for Shell {
     /// The last tabs go to the profile before the saver and its lock go.
     fn drop(&mut self) {
         self.save_tabs(Instant::now(), true);
+        self.save_hsts();
     }
 }
 

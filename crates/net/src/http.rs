@@ -1195,6 +1195,11 @@ impl Client {
         Ok((stream, head.response, rest))
     }
 
+    /// The HSTS hosts that this client and its forks share.
+    pub fn hsts(&self) -> std::sync::MutexGuard<'_, crate::hsts::Hsts> {
+        self.hsts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Mark `host` as HTTPS only, as if it sent `Strict-Transport-Security: value` over HTTPS now.
     pub fn note_hsts(&self, host: &str, value: &str) {
         self.hsts.lock().unwrap_or_else(|e| e.into_inner()).note(host, value, crate::hsts::now());
