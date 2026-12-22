@@ -1,6 +1,6 @@
-//! The history of visits (`history.rs`): the log in the profile, its index in memory, the search.
+//! The history of visits (`visit_log.rs`): the log in the profile, its index in memory, the search.
 
-use crate::history::History;
+use crate::visit_log::History;
 use crate::profile::Profile;
 use std::path::PathBuf;
 

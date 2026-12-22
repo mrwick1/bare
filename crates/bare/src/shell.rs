@@ -143,8 +143,8 @@ pub struct Shell {
     /// The profile that keeps the tabs (`session.bin`), and what was written there.
     profile: Option<crate::profile::Profile>,
     session: Session,
-    /// The visits of all tabs (`history.rs`).
-    history: crate::history::History,
+    /// The visits of all tabs (`visit_log.rs`).
+    history: crate::visit_log::History,
     /// Is the chrome band shown, and the load state that it shows?
     chrome: bool,
     load: shell_chrome::Load,
@@ -161,7 +161,7 @@ impl Shell {
         // The pages ask for tabs, and answer the dialogs as with no policy.
         crate::agent::set_policy(false, None);
         let profile = saver.as_ref().map(|s| s.profile().clone());
-        let history = profile.as_ref().map_or_else(crate::history::History::in_memory, crate::history::History::open);
+        let history = profile.as_ref().map_or_else(crate::visit_log::History::in_memory, crate::visit_log::History::open);
         Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
     }
 
@@ -255,7 +255,7 @@ impl Shell {
     }
 
     /// The visits of all tabs.
-    pub fn history(&self) -> &crate::history::History {
+    pub fn history(&self) -> &crate::visit_log::History {
         &self.history
     }
 
@@ -422,7 +422,7 @@ impl Shell {
                 // first document is in.
                 if let Some(url) = page.url() {
                     if key.0 != s.named.0 {
-                        self.history.visit(&url, &title, crate::history::now());
+                        self.history.visit(&url, &title, crate::visit_log::now());
                     } else {
                         self.history.retitle(&url, &title);
                     }
