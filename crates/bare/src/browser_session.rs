@@ -503,8 +503,29 @@ enum Hop {
 /// The text of a failed load: `network error` and the kind of the cause (`dns`, `connect refused`, `read timeout`...). Not the error text:
 /// it may name a host or a URL.
 fn cause(e: &(dyn std::error::Error + 'static)) -> String {
-    let d = bare_net::cause::describe(e);
-    format!("network error: {}", d.split(':').next().unwrap_or("io"))
+    load_error_text(&bare_net::cause::describe(e))
+}
+
+/// `cause` on the described text. A rejected certificate says so, because the user must know why the page is refused.
+pub(crate) fn load_error_text(d: &str) -> String {
+    let kind = if d.contains("the certificate is revoked") {
+        "the certificate is revoked"
+    } else if d.starts_with("tls: certificate rejected") {
+        "the certificate is not valid"
+    } else {
+        d.split(':').next().unwrap_or("io")
+    };
+    format!("network error: {kind}")
+}
+
+/// The document that a live session (the window) shows for a failed load, in place of a blank page.
+fn error_page(url: &str, why: &str) -> String {
+    let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    format!(
+        "<!doctype html><title>This page did not load</title><body style=\"font:16px sans-serif;margin:3em\"><h1>This page did not load</h1><p>{}</p><p style=\"color:#555\">{}</p>",
+        esc(why),
+        esc(url)
+    )
 }
 
 /// One request of a load that may be a download. A response that is one goes on to its own threads (`downloads::Start`); any other is read
@@ -1143,6 +1164,11 @@ impl Session {
                         b.take_navigation_request();
                     }
                     return SessionStop::Page(Stop::Settled);
+                }
+                // The window shows why, as an error page at the failed URL. It has no script.
+                Err(why) if self.cfg.live && !why.is_empty() => {
+                    fetched = Some(Ok((n.url.clone(), tree::parse(&error_page(&n.url, &why)), None, false)));
+                    next = Some(n);
                 }
                 Err(why) => {
                     fetched = Some(Err(why));
