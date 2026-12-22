@@ -6,6 +6,21 @@
 pub mod cold;
 #[cfg(target_os = "linux")]
 pub mod dl;
+/// Run-time libraries: see the Linux `dl.rs`. Other systems open none yet, so media is not supported there.
+#[cfg(not(target_os = "linux"))]
+pub mod dl {
+    pub struct Lib;
+
+    impl Lib {
+        pub fn open(_: &str) -> Option<Lib> {
+            None
+        }
+
+        pub fn sym(&self, _: &str) -> Option<*mut std::ffi::c_void> {
+            None
+        }
+    }
+}
 pub mod dns;
 pub mod fs;
 pub mod metrics;
