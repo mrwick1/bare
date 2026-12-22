@@ -58,3 +58,22 @@ fn the_client_sends_an_hsts_host_to_https_without_a_request() {
     let url = Url::parse("http://hsts.test/").unwrap();
     assert_eq!(f.send_once(&Request::get(&url), 1024).unwrap().status, 307);
 }
+
+#[test]
+fn the_preload_list_marks_its_hosts() {
+    let h = Hsts::default();
+    // From Chromium's list: github.com and the dev TLD with subdomains, gmail.com without.
+    for host in ["github.com", "gist.github.com", "web.dev", "a.b.app", "gmail.com", "WIKIPEDIA.org", "en.wikipedia.org"] {
+        assert!(h.wants_https(host, NOW), "{host}");
+    }
+    for host in ["mail.gmail.com", "example.com", "com", "hubgithub.com", "badssl.com", "127.0.0.1", ""] {
+        assert!(!h.wants_https(host, NOW), "{host}");
+    }
+}
+
+#[test]
+fn every_block_of_the_preload_table_is_sorted() {
+    let keys = crate::hsts::preload_keys();
+    assert_eq!(keys.len(), 98_069);
+    assert!(keys.windows(2).all(|w| w[0] < w[1]));
+}
