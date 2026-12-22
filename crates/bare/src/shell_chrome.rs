@@ -1,0 +1,122 @@
+//! The chrome band of the window: the tab row and the tool row above the page (`design-chrome.md`). The page draws in the rows below
+//! the band and gets the rest of the window as its viewport. Places here are CSS pixels; `Out` scales them to the buffer.
+
+use crate::shell_draw::{Out, put, width};
+use bare_layout::font::{Face, Metrics};
+use bare_paint::canvas::IRect;
+use bare_paint::glyphs::Glyphs;
+
+/// The height of the band in CSS pixels.
+pub const TOP: u32 = 66;
+/// The height of the tab row; the tool row is the rest.
+const TABS: i32 = 30;
+const TAB_MAX: i32 = 220;
+const BUTTON: i32 = 32;
+const SIZE: f32 = 13.0;
+
+const BG: u32 = 0xFFDE_E1E6;
+const TOOLS: u32 = 0xFFFF_FFFF;
+const FIELD: u32 = 0xFFF1_F3F4;
+const INK: u32 = 0xFF20_2124;
+const DIM: u32 = 0xFF5F_6368;
+const LINE: u32 = 0xFFDA_DCE0;
+const LOAD: u32 = 0xFF1A_73E8;
+
+/// How far the current page has loaded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Load {
+    #[default]
+    Done,
+    /// The document is on its way.
+    Doc,
+    /// The document shows; requests wait.
+    Rest,
+}
+
+/// What the band shows.
+pub struct Bar<'a> {
+    pub tabs: &'a [String],
+    pub cur: usize,
+    pub url: &'a str,
+    pub load: Load,
+}
+
+/// The places of the parts of the band in a window `w` CSS pixels wide.
+pub struct Places {
+    pub tabs: Vec<IRect>,
+    pub new_tab: IRect,
+    /// Back, forward, reload.
+    pub buttons: [IRect; 3],
+    pub field: IRect,
+}
+
+pub fn places(w: i32, n: usize) -> Places {
+    let tw = ((w - 8 - BUTTON) / n.max(1) as i32).clamp(1, TAB_MAX);
+    let tabs = (0..n as i32).map(|i| IRect { x0: 4 + i * tw, y0: 4, x1: 4 + (i + 1) * tw, y1: TABS }).collect();
+    let x = 4 + n as i32 * tw;
+    let new_tab = IRect { x0: x, y0: 4, x1: x + BUTTON, y1: TABS };
+    let b = |i: i32| IRect { x0: 4 + i * BUTTON, y0: TABS + 2, x1: 4 + (i + 1) * BUTTON, y1: TOP as i32 - 4 };
+    let field = IRect { x0: 8 + 3 * BUTTON, y0: TABS + 4, x1: (w - 8).max(8 + 3 * BUTTON), y1: TOP as i32 - 6 };
+    Places { tabs, new_tab, buttons: [b(0), b(1), b(2)], field }
+}
+
+/// A closed contour of `Out` CSS points in device pixels, for `fill_poly`.
+fn poly(out: &mut Out, pts: &[(f32, f32)], color: u32) {
+    let s = out.scale;
+    let pts: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x * s, y * s)).collect();
+    let clip = out.canvas.bounds();
+    out.canvas.fill_poly(&pts, color, clip);
+}
+
+/// An arrow in button `r`, pointing left (`dir` 1) or right (-1).
+fn arrow(out: &mut Out, r: IRect, dir: f32) {
+    let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0);
+    let (h, t) = (6.0 * dir, 1.0);
+    poly(out, &[(cx - h, cy), (cx, cy - 6.0), (cx, cy - 2.0 * t), (cx + h, cy - t), (cx + h, cy + t), (cx, cy + 2.0 * t), (cx, cy + 6.0)], DIM);
+}
+
+/// A circle open at the top right with a head at its end: reload.
+fn reload(out: &mut Out, r: IRect) {
+    let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0);
+    let (ro, ri) = (6.5, 4.5);
+    let a = |i: i32| (-40.0 + i as f32 * 25.0f32).to_radians();
+    let mut pts: Vec<(f32, f32)> = (0..=12).map(|i| (cx + ro * a(i).cos(), cy + ro * a(i).sin())).collect();
+    pts.extend((0..=12).rev().map(|i| (cx + ri * a(i).cos(), cy + ri * a(i).sin())));
+    poly(out, &pts, DIM);
+    let (ex, ey) = (cx + 5.5 * a(0).cos(), cy + 5.5 * a(0).sin());
+    poly(out, &[(ex - 4.0, ey - 1.0), (ex + 3.0, ey - 5.0), (ex + 2.0, ey + 3.0)], DIM);
+}
+
+/// Draw the band into `out`, which is the band only: `TOP` CSS pixels high.
+pub fn draw(out: &mut Out, glyphs: &mut Glyphs, bar: &Bar) {
+    let w = (out.canvas.width as f32 / out.scale).round() as i32;
+    let m = Metrics::new(SIZE, Face::Sans);
+    let p = places(w, bar.tabs.len());
+    out.fill(IRect { x0: 0, y0: 0, x1: w, y1: TABS }, BG);
+    out.fill(IRect { x0: 0, y0: TABS, x1: w, y1: TOP as i32 }, TOOLS);
+    let row = |r: IRect| r.y0 + ((r.y1 - r.y0) as f32 - m.normal_line_height()).max(0.0) as i32 / 2;
+    for (i, (r, t)) in p.tabs.iter().zip(bar.tabs).enumerate() {
+        if i == bar.cur {
+            out.fill(IRect { y1: TABS, ..*r }, TOOLS);
+        } else if i + 1 != bar.cur {
+            out.fill(IRect { x0: r.x1 - 1, y0: r.y0 + 5, y1: r.y1 - 5, ..*r }, LINE);
+        }
+        let x = IRect { x0: r.x1 - 20, ..*r };
+        let text = IRect { x1: x.x0, ..*r };
+        put(out, glyphs, IRect { x0: text.x0 + 8, ..text }, (text.x0 + 8) as f32, row(text), &m, INK, t);
+        put(out, glyphs, x, x.x0 as f32 + 5.0, row(x), &m, DIM, "×");
+    }
+    put(out, glyphs, p.new_tab, p.new_tab.x0 as f32 + (BUTTON as f32 - width(&m, "+")) / 2.0, row(p.new_tab), &m, INK, "+");
+    arrow(out, p.buttons[0], 1.0);
+    arrow(out, p.buttons[1], -1.0);
+    reload(out, p.buttons[2]);
+    out.fill(p.field, FIELD);
+    put(out, glyphs, p.field, (p.field.x0 + 10) as f32, row(p.field), &m, INK, bar.url);
+    out.fill(IRect { x0: 0, y0: TOP as i32 - 1, x1: w, y1: TOP as i32 }, LINE);
+    let part = match bar.load {
+        Load::Done => 0,
+        Load::Doc => w / 3,
+        Load::Rest => w * 2 / 3,
+    };
+    out.fill(IRect { x0: 0, y0: TOP as i32 - 2, x1: part, y1: TOP as i32 }, LOAD);
+}

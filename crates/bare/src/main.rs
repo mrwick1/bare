@@ -10,6 +10,7 @@
 //! `--paint=out.png page.html` paints a local file into a PNG of the window size, with no network (see `paint_file`).
 //! `--window page.html` opens a Wayland window that shows the painted page (see `show_window`). `--window http://...` opens an
 //! interactive one: scripts run, and the pointer and the keyboard work (see `page.rs`).
+//! The interactive window shows tabs, back, forward, reload and an address bar above the page; `--no-chrome` hides them.
 //! `--width=900` sets the width of the window (1280 if not given).
 //! `--profile NAME` (or a path): the interactive window keeps its cookies and `localStorage` in that profile (`profile.rs`). The
 //! default is the profile `default`; when another process holds it, the window runs in memory and says so on stderr.
@@ -399,6 +400,8 @@ fn show_interactive(url: &str, viewport: (f32, f32), profile: Option<&str>) -> i
             }
         };
         let mut shell = bare::shell::Shell::new(page, &url, net, size);
+        // `--no-chrome`: the keyboard-only window, with no band of tabs and tools.
+        shell.set_chrome(!std::env::args().any(|a| a == "--no-chrome"));
         let config = bare_window::Config { title: format!("bare: {url}"), app_id: "bare".into(), size };
         let opened = bare_window::Window::open(&config).inspect(|w| {
             let waker = w.waker();
