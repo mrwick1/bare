@@ -117,3 +117,12 @@ fn a_new_cascade_with_another_gradient_is_a_paint_change() {
         assert_eq!((before.change(&same), before.change(&after)), (Change::Same, Change::Paint), "{a}");
     }
 }
+
+#[test]
+fn a_negative_radius_is_not_read() {
+    for value in ["radial-gradient(-10% 20%, red, blue)", "radial-gradient(20px -5%, red, blue)", "radial-gradient(-4px, red, blue)"] {
+        assert_eq!(image(value), None, "{value}");
+    }
+    // A sum with both signs is known only at the size of the box.
+    assert!(image("radial-gradient(calc(50% - 10px) 20%, red, blue)").is_some());
+}

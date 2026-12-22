@@ -119,6 +119,9 @@ pub const MASK: Props = Props {
     repeat: Property::MaskRepeat,
 };
 
+/// The longest side of a tile, in pixels.
+const MAX_SIDE: f32 = 16_777_216.0;
+
 /// The size, the start and the repeat of a tile.
 pub type Tile = ((u32, u32), (i32, i32), (bool, bool));
 
@@ -156,7 +159,8 @@ pub fn geometry(set: &Pictures, p: Props, image: (u32, u32), area: IRect, natura
             (None, None) => (iw, ih),
         },
     };
-    let (tw, th) = (w.round(), h.round());
+    // A gradient has no size limit of its own. The clamp keeps the pixel math inside `i32`.
+    let (tw, th) = (w.round().clamp(0.0, MAX_SIDE), h.round().clamp(0.0, MAX_SIDE));
     if !(tw >= 1.0 && th >= 1.0) || natural && ((tw as u64) * (th as u64) > MAX_TILE || tw > 65536.0 || th > 65536.0) {
         return None;
     }

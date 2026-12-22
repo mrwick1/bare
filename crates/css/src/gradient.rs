@@ -286,7 +286,8 @@ fn form(kind: Kind, mut atoms: Vec<Atom>) -> Option<Form> {
             let (mut circle, mut keyword, mut radii) = (None, None, Vec::new());
             for atom in &atoms {
                 match atom {
-                    Atom::Pos(l) if l.0.iter().take(7).all(|&x| x >= 0.0) => radii.push(*l),
+                    // A negative radius is not valid. A `calc()` with both signs is known only at the size of the box.
+                    Atom::Pos(l) if l.0.iter().any(|&x| x > 0.0) || l.0.iter().all(|&x| x == 0.0) => radii.push(*l),
                     Atom::Zero => radii.push(Linear::default()),
                     Atom::Word(w) => match w.as_str() {
                         "circle" if circle.is_none() => circle = Some(true),
