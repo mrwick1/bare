@@ -10,7 +10,7 @@ Each milestone is done only when its check passes. The check output goes in the 
 | M2 Minimal chrome       | Address bar (URL or search), tab strip, back, forward, reload, loading bar, mouse. Vim keys stay                | Open 5 sites with the mouse only                                                | Done        |
 | M3 Profile              | History with search, bookmarks, tab restore after a restart or a crash, file upload picker (XDG portal)         | `kill -9`, restart: the tabs come back                                          | Done        |
 | M4 Safety               | HSTS with the preload list, certificate revocation checks, seccomp and Landlock sandbox around the page process | The HSTS and revoked badssl.com pages fail; the sandbox blocks a test file read | Done        |
-| M5 Audio and video      | H.264, VP9 and AV1 with AAC and Opus, MSE, audio through PipeWire                                               | A YouTube video plays 60 s with sound; seek works. CPU and RSS against Chrome   | Not started |
+| M5 Audio and video      | H.264, VP9 and AV1 with AAC and Opus, MSE, audio through PipeWire                                               | A YouTube video plays 60 s with sound; seek works. CPU and RSS against Chrome   | In progress |
 | M6 Ad and tracker block | EasyList-style rules                                                                                            | Fewer requests and lower RSS on 5 news sites                                    | Not started |
 | M7 Ship                 | AppImage and AUR package, update check, crash report file                                                       | Install on a clean user account, then do the M2 check                           | Not started |
 
@@ -113,3 +113,11 @@ M4 is done. Limits: the sandbox covers the whole process, not a page process (ow
 Bug "Ctrl+L then Ctrl+V appends the paste to the old URL instead of replacing it": fixed in [progress/2026-12-22-address-paste.md](progress/2026-12-22-address-paste.md).
 
 Next step: M5.
+
+## M5 Audio and video
+
+Design: [design-media.md](design-media.md). The owner chose the FFmpeg of the system, loaded at run time (2026-12-22).
+
+Done: step 1, the design (this PR).
+
+Next step: step 2, the `bare-media` crate with the video decode.
