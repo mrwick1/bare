@@ -6,7 +6,11 @@
 //! nextUpdate. A revoked leaf fails the connection.
 //!
 //! Soft fail: no URL, a failed fetch, a slow fetch or a list that does not verify lets the
-//! connection go on. A failed shard is not asked again for [`RETRY_SECS`], and other
+//! connection go on.
+//!
+//! Disk: a list that verifies is also written to `<cache dir>/crl/<hash of the URL>.crl` as the
+//! DER the server sent. A restart reads it before it asks the network, and verifies it again,
+//! so a changed file is not trusted. A file past its nextUpdate is fetched again. A failed shard is not asked again for [`RETRY_SECS`], and other
 //! connections do not wait while a fetch runs. An attacker who can block the CRL server can
 //! hide a revocation. Chrome and Firefox accept the same limit.
 
@@ -14,7 +18,10 @@ use crate::http::{Client, Request};
 use bare_tls::crl::{self, Crl};
 use bare_tls::x509::{self, Certificate};
 use bare_url::Url;
+use bare_tls::sha256::sha256;
 use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -39,12 +46,20 @@ enum Entry {
 #[derive(Default)]
 pub(crate) struct Lists {
     map: Mutex<HashMap<String, Entry>>,
+    /// The disk store. Unset: memory only.
+    dir: OnceLock<PathBuf>,
 }
+
+static LISTS: OnceLock<Lists> = OnceLock::new();
 
 /// The check that TLS runs: the shared lists, the real network.
 pub(crate) fn check(leaf: &Certificate<'_>, issuer: &Certificate<'_>, now: i64) -> Result<(), String> {
-    static LISTS: OnceLock<Lists> = OnceLock::new();
     LISTS.get_or_init(Lists::default).check(leaf, issuer, now, fetch)
+}
+
+/// Keep the shared lists on disk in this directory. The first call wins.
+pub(crate) fn use_dir(dir: PathBuf) {
+    LISTS.get_or_init(Lists::default).use_dir(dir);
 }
 
 /// GET the CRL over plain HTTP. No redirect is followed, so no TLS runs here.
@@ -58,6 +73,31 @@ fn fetch(url: &str) -> Option<Vec<u8>> {
 }
 
 impl Lists {
+    pub(crate) fn use_dir(&self, dir: PathBuf) {
+        let _ = self.dir.set(dir);
+    }
+
+    fn file(&self, url: &str) -> Option<PathBuf> {
+        let h = sha256(url.as_bytes());
+        let name: String = h[..16].iter().map(|b| format!("{b:02x}")).collect();
+        Some(self.dir.get()?.join(name + ".crl"))
+    }
+
+    /// The disk copy if it verifies and is fresh, else the network. A fetched list that
+    /// verifies is written to disk (temp file, then rename). Disk errors are a miss.
+    fn read(&self, url: &str, issuer: &Certificate<'_>, now: i64, fetch: fn(&str) -> Option<Vec<u8>>) -> Option<Crl> {
+        let file = self.file(url);
+        if let Some(list) = file.as_ref().and_then(|f| fs::read(f).ok()).and_then(|b| crl::parse(&b, issuer, url, now).ok()) {
+            return Some(list);
+        }
+        let bytes = fetch(url)?;
+        let list = crl::parse(&bytes, issuer, url, now).ok()?;
+        if let Some(file) = file {
+            let temp = file.with_extension("tmp");
+            let _ = fs::create_dir_all(file.parent()?).and_then(|_| fs::write(&temp, &bytes)).and_then(|_| fs::rename(&temp, &file));
+        }
+        Some(list)
+    }
     pub(crate) fn check(&'static self, leaf: &Certificate<'_>, issuer: &Certificate<'_>, now: i64, fetch: fn(&str) -> Option<Vec<u8>>) -> Result<(), String> {
         let Some(url) = crl::distribution_point(leaf) else { return Ok(()) };
         let cached = {
@@ -86,7 +126,7 @@ impl Lists {
         let (tx, rx) = mpsc::channel();
         let (url, der) = (url.to_string(), issuer.der.to_vec());
         let job = move || {
-            let list = fetch(&url).and_then(|bytes| crl::parse(&bytes, &x509::parse(&der).ok()?, &url, now).ok()).map(Arc::new);
+            let list = x509::parse(&der).ok().and_then(|issuer| self.read(&url, &issuer, now, fetch)).map(Arc::new);
             let entry = list.clone().map_or(Entry::Skip(now + RETRY_SECS), Entry::List);
             self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(url, entry);
             let _ = tx.send(list);

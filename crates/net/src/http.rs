@@ -466,7 +466,12 @@ impl Client {
     }
 
     /// Enable the shared disk tier in this directory. With no directory the cache stays in memory.
+    /// The first directory also places the CRL store in a sibling `crl` directory.
     pub fn with_disk_cache(mut self, dir: Option<PathBuf>) -> Client {
+        if let Some(dir) = &dir {
+            // CRLs go next to the HTTP cache: `<cache>/http` gives `<cache>/crl`.
+            crate::revocation::use_dir(dir.with_file_name("crl"));
+        }
         self.disk = dir.map(|dir| Arc::new(disk_cache::Disk::new(dir)));
         self
     }
