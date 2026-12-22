@@ -99,8 +99,11 @@ pub struct Page {
     pub(crate) source: Source,
     pub(crate) frame: Option<Frame>,
     painter: Painter,
-    /// The size of the window, or the viewport of a headless page.
+    /// The size of the window in CSS pixels, or the viewport of a headless page.
     size: (u32, u32),
+    /// A window page: the device pixels for each CSS pixel, and the size of the window buffer in device pixels.
+    scale: f32,
+    dev: (u32, u32),
     /// The pixels of a headless page (`paint`), made at its first paint. A window page draws into the buffer of the window
     /// (`App::frame`) and keeps none: this stays empty unless a capture or `check_frames` asks for one.
     pub(crate) canvas: Canvas<'static>,
@@ -201,6 +204,16 @@ fn offset_at(text: &str, x: f32, m: &Metrics) -> u32 {
 }
 
 /// The geometry of the text of one field.
+impl Field {
+    /// The field at `s` device pixels for each CSS pixel.
+    fn scaled(&self, s: f32) -> Field {
+        let c = self.clip;
+        let px = |v: i32| (v as f32 * s).round() as i32;
+        let m = Metrics { size: self.m.size * s, ascent: self.m.ascent * s, descent: self.m.descent * s, ..self.m };
+        Field { x: self.x * s, baseline: px(self.baseline), clip: IRect { x0: px(c.x0), y0: px(c.y0), x1: px(c.x1), y1: px(c.y1) }, m, scroll: self.scroll * s, w: self.w * s, h: self.h * s, text: self.text.clone(), ..*self }
+    }
+}
+
 #[derive(Clone)]
 struct Field {
     /// The left of the content box.
@@ -428,6 +441,8 @@ impl Page {
             frame: None,
             painter: Painter::new(),
             size,
+            scale: 1.0,
+            dev: size,
             canvas,
             windowed: false,
             pointer: Pointer::default(),
@@ -555,9 +570,10 @@ impl Page {
         }
         let s = Page::live_session(cfg, self.viewport())?;
         let canvas = std::mem::replace(&mut self.canvas, Canvas::new(0, 0));
-        let (ticks, woken, quiet, windowed) = (self.ticks, self.woken.take(), self.quiet, self.windowed);
+        let (ticks, woken, quiet, windowed, scale, dev) = (self.ticks, self.woken.take(), self.quiet, self.windowed, self.scale, self.dev);
         *self = Page::with_canvas(Source::Session(Box::new(s)), self.size, canvas);
-        (self.ticks, self.woken, self.quiet, self.windowed) = (ticks, woken, quiet, windowed);
+        (self.ticks, self.woken, self.quiet, self.windowed, self.dev) = (ticks, woken, quiet, windowed, dev);
+        App::scale(self, scale);
         self.saver = saver;
         Ok(())
     }
@@ -1434,7 +1450,7 @@ impl Page {
         self.rehover();
         self.frame_now();
         let mut drew = true;
-        let Page { source, frame, painter, built, listed, controls, inputs, band, ext, whole, area_top, .. } = self;
+        let Page { source, frame, painter, built, listed, controls, inputs, band, ext, whole, area_top, size, .. } = self;
         let b = source.browser();
         if let (Some(b), Some(f)) = (b, frame.as_ref()) {
             let focus = b.active_element().ok().flatten();
@@ -1442,7 +1458,7 @@ impl Page {
             let doc = b.document();
             let doc = doc.borrow();
             // What the window shows, in page pixels. The list holds a band around it: a scroll that leaves the band builds it again.
-            let (w, h) = (canvas.width as i32, canvas.height as i32);
+            let (w, h) = (size.0 as i32, size.1 as i32);
             let shown = IRect { x0: scroll.x.round() as i32, y0: scroll.y.round() as i32, x1: scroll.x.round() as i32 + w, y1: scroll.y.round() as i32 + h };
             if shown.intersect(*band) != shown {
                 (*built, *listed) = (false, false);
@@ -1505,9 +1521,9 @@ impl Page {
                 }
                 drawn.push((n, fld, sel.filter(|_| focused)));
             }
-            let fields = |n: NodeId, canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, off: (i32, i32)| {
+            let fields = |n: NodeId, canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, off: (i32, i32), s: f32| {
                 for (_, fld, sel) in drawn.iter().filter(|d| d.0 == n) {
-                    let mut fld = fld.clone();
+                    let mut fld = if s == 1.0 { fld.clone() } else { fld.scaled(s) };
                     fld.x += off.0 as f32;
                     fld.baseline += off.1;
                     fld.clip = IRect { x0: fld.clip.x0 + off.0, y0: fld.clip.y0 + off.1, x1: fld.clip.x1 + off.0, y1: fld.clip.y1 + off.1 }.intersect(clip);
@@ -1620,7 +1636,16 @@ impl Page {
 }
 
 impl App for Page {
+    fn scale(&mut self, scale: f32) {
+        self.scale = scale;
+        self.painter.set_scale(scale);
+    }
+
+    /// `width` and `height` are device pixels. The page viewport is that size in CSS pixels.
     fn resize(&mut self, width: u32, height: u32) {
+        self.dev = (width, height);
+        let css = |v: u32| ((v as f32 / self.scale).round() as u32).max(1);
+        let (width, height) = (css(width), css(height));
         self.size = (width, height);
         let r = self.browser().map(|b| b.set_viewport(width as f32, height as f32));
         if let Some(Err(e)) = r {
@@ -1632,7 +1657,7 @@ impl App for Page {
 
     fn frame(&mut self, _: &mut Control, out: &mut [u32]) -> bool {
         self.windowed = true;
-        self.paint_into(&mut Canvas::over(self.size.0, self.size.1, out))
+        self.paint_into(&mut Canvas::over(self.dev.0, self.dev.1, out))
     }
 
     fn tick(&mut self, ctl: &mut Control) -> Option<Instant> {
