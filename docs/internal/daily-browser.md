@@ -7,8 +7,8 @@ Each milestone is done only when its check passes. The check output goes in the 
 | Milestone               | Scope                                                                                                           | Check                                                                           | Status      |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ----------- |
 | M1 HiDPI                | Sharp text at scale 2 and 1.5 (`wp_fractional_scale_v1`)                                                        | A screenshot at each scale; the glyph edges are not blurred                     | Done        |
-| M2 Minimal chrome       | Address bar (URL or search), tab strip, back, forward, reload, loading bar, mouse. Vim keys stay                | Open 5 sites with the mouse only                                                | In progress |
-| M3 Profile              | History with search, bookmarks, tab restore after a restart or a crash, file upload picker (XDG portal)         | `kill -9`, restart: the tabs come back                                          | Not started |
+| M2 Minimal chrome       | Address bar (URL or search), tab strip, back, forward, reload, loading bar, mouse. Vim keys stay                | Open 5 sites with the mouse only                                                | Done        |
+| M3 Profile              | History with search, bookmarks, tab restore after a restart or a crash, file upload picker (XDG portal)         | `kill -9`, restart: the tabs come back                                          | In progress |
 | M4 Safety               | HSTS with the preload list, certificate revocation checks, seccomp and Landlock sandbox around the page process | The HSTS and revoked badssl.com pages fail; the sandbox blocks a test file read | Not started |
 | M5 Audio and video      | H.264, VP9 and AV1 with AAC and Opus, MSE, audio through PipeWire                                               | A YouTube video plays 60 s with sound; seek works. CPU and RSS against Chrome   | Not started |
 | M6 Ad and tracker block | EasyList-style rules                                                                                            | Fewer requests and lower RSS on 5 news sites                                    | Not started |
@@ -45,8 +45,33 @@ Steps:
 4. Address bar editing and the common keys (Ctrl+L, Ctrl+T, Ctrl+W, Ctrl+Tab, F5).
 5. Real-window check: 5 sites with the mouse only.
 
+Done: step 1 (#1333), step 2 (#1334), step 3 (#1335), step 4 (#1336), step 5 (#1337).
+
+Check (offstage screen, mouse only, the keyboard typed only URL text): example.com, wikipedia.org (then a link and back), news.ycombinator.com in a new tab, github.com, a search, then rust-lang.org from a search result; a tab closed with its cross. See [2026-12-22-chrome-check.md](progress/2026-12-22-chrome-check.md). Idle RSS on example.com: 20,324 kB with the band, 20,428 kB without (median of 3).
+
+Open bugs (Bare, filed with `report_issue`): Hacker News titles are centered (quirks-mode table `text-align`); the github.com hero is empty.
+
+Known limits: back and forward are not grey when there is no history; no hand cursor over the band.
+
+## M3 Profile
+
+Design: [design-profile-daily.md](design-profile-daily.md).
+
+Steps:
+
+1. Design (this PR).
+2. Session restore with lazy tabs; `bare --window` with no URL.
+3. The history log and its index.
+4. Suggestions in the address bar.
+5. Bookmarks: the file, Ctrl+D, the star.
+6. A small D-Bus client and the portal call in `bare-os`.
+7. A click on a file input opens the portal.
+8. Real-window check.
+
+Done: step 1 (#1338), step 2 (this PR).
+
+Check, tab restore (offstage screen): 3 tabs opened with the mouse, the second one current, `kill -9`, then `bare --window` with no URL. The same 3 tabs came back with the second one current; the tab strip was pixel-identical. A click on a restored tab loaded it. See [2026-12-22-session-restore.md](progress/2026-12-22-session-restore.md).
+
 Open bugs: none yet.
 
-Done: step 1 (#1333), step 2 (#1334), step 3 (#1335), step 4 (this PR).
-
-Next step: step 5.
+Next step: step 3.

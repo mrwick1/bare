@@ -11,6 +11,7 @@
 //! `--window page.html` opens a Wayland window that shows the painted page (see `show_window`). `--window http://...` opens an
 //! interactive one: scripts run, and the pointer and the keyboard work (see `page.rs`).
 //! The interactive window shows tabs, back, forward, reload and an address bar above the page; `--no-chrome` hides them.
+//! `--window` with no URL opens the tabs of the last window of the profile; with a URL, the URL opens after them in a new tab.
 //! `--width=900` sets the width of the window (1280 if not given).
 //! `--profile NAME` (or a path): the interactive window keeps its cookies and `localStorage` in that profile (`profile.rs`). The
 //! default is the profile `default`; when another process holds it, the window runs in memory and says so on stderr.
@@ -65,6 +66,8 @@ fn run_main() -> i32 {
         // `match` is like `switch`, but it must handle every case.
         Some(a) => a,
         // The URL is there. Call it `a` and keep it.
+        // `--window` with no URL: the tabs of the last window come back.
+        None if window && paint.is_none() => return show_interactive(None, viewport, profile),
         None => {
             // The URL is missing.
             eprintln!("usage: bare <http://url>");
@@ -337,7 +340,7 @@ impl bare_window::App for Page {
 /// the frame, buffer and wake-up counts and the time of the first frame to stderr when the window closes.
 fn show_window(arg: &str, viewport: (f32, f32), profile: Option<&str>) -> i32 {
     if arg.starts_with("http://") || arg.starts_with("https://") {
-        return show_interactive(arg, viewport, profile);
+        return show_interactive(Some(arg), viewport, profile);
     }
     let started = std::time::Instant::now();
     let (doc, styles) = match load_page(arg, viewport) {
@@ -366,9 +369,9 @@ fn show_window(arg: &str, viewport: (f32, f32), profile: Option<&str>) -> i32 {
 
 /// `--window URL`: the page runs in a session (scripts, `fetch`, navigation), and the window sends pointer and keyboard
 /// input to it (see `page.rs`). The VM needs a big stack, as for `--run`. With `BARE_WINDOW_STATS` set, print the counts.
-fn show_interactive(url: &str, viewport: (f32, f32), profile: Option<&str>) -> i32 {
+fn show_interactive(url: Option<&str>, viewport: (f32, f32), profile: Option<&str>) -> i32 {
     bare_css::at_rules::set_prefers_dark(bare_os::scheme::prefers_dark());
-    let url = url.to_string();
+    let url = url.map(str::to_string);
     let profile = match bare::profile::Profile::choose(profile) {
         Ok((p, note)) => {
             if !note.is_empty() {
@@ -391,6 +394,13 @@ fn show_interactive(url: &str, viewport: (f32, f32), profile: Option<&str>) -> i
                 return 1;
             }
         };
+        // The tabs of the last window: a URL opens after them, as a new tab; with no URL the last current tab shows again.
+        let mut tabs = profile.as_ref().and_then(|p| p.load_tabs()).unwrap_or_default();
+        let (url, at) = match url {
+            Some(u) => (u, tabs.tabs.len()),
+            None if !tabs.tabs.is_empty() => (tabs.tabs.remove(tabs.cur).0, tabs.cur),
+            None => ("about:blank".to_string(), 0),
+        };
         let net = session_client();
         let page = match bare::page::Page::open_in_with(&url, size, &net, state.as_ref(), None, profile, None) {
             Ok(p) => p,
@@ -400,6 +410,10 @@ fn show_interactive(url: &str, viewport: (f32, f32), profile: Option<&str>) -> i
             }
         };
         let mut shell = bare::shell::Shell::new(page, &url, net, size);
+        shell.restore(tabs.tabs, at);
+        if url == "about:blank" {
+            shell.ask_address();
+        }
         // `--no-chrome`: the keyboard-only window, with no band of tabs and tools.
         shell.set_chrome(!std::env::args().any(|a| a == "--no-chrome"));
         let config = bare_window::Config { title: format!("bare: {url}"), app_id: "bare".into(), size };
