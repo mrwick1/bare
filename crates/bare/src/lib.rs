@@ -17,6 +17,8 @@ mod browser_dom_old;
 mod browser_fragment;
 mod browser_idb;
 pub mod profile;
+#[cfg(target_os = "linux")]
+pub mod sandbox;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
@@ -104,6 +106,10 @@ mod shell_bookmark_tests;
 mod shell_file_input_tests;
 #[cfg(test)]
 mod shell_hsts_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod sandbox_paths_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod sandbox_dirs_tests;
 #[cfg(test)]
 mod browser_session_load_error_tests;
 #[cfg(test)]
