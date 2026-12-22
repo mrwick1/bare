@@ -1,0 +1,30 @@
+# Daily browser: tracker
+
+Goal (owner, 2026-12-22): make Bare a lean daily browser for the owner and a few friends, on Linux and Wayland. Keep it fast and light. No extensions, sync, password manager, PDF viewer or GPU renderer.
+
+Each milestone is done only when its check passes. The check output goes in the milestone entry.
+
+| Milestone               | Scope                                                                                                           | Check                                                                           | Status      |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ----------- |
+| M1 HiDPI                | Sharp text at scale 2 and 1.5 (`wp_fractional_scale_v1`)                                                        | A screenshot at each scale; the glyph edges are not blurred                     | In progress |
+| M2 Minimal chrome       | Address bar (URL or search), tab strip, back, forward, reload, loading bar, mouse. Vim keys stay                | Open 5 sites with the mouse only                                                | Not started |
+| M3 Profile              | History with search, bookmarks, tab restore after a restart or a crash, file upload picker (XDG portal)         | `kill -9`, restart: the tabs come back                                          | Not started |
+| M4 Safety               | HSTS with the preload list, certificate revocation checks, seccomp and Landlock sandbox around the page process | The HSTS and revoked badssl.com pages fail; the sandbox blocks a test file read | Not started |
+| M5 Audio and video      | H.264, VP9 and AV1 with AAC and Opus, MSE, audio through PipeWire                                               | A YouTube video plays 60 s with sound; seek works. CPU and RSS against Chrome   | Not started |
+| M6 Ad and tracker block | EasyList-style rules                                                                                            | Fewer requests and lower RSS on 5 news sites                                    | Not started |
+| M7 Ship                 | AppImage and AUR package, update check, crash report file                                                       | Install on a clean user account, then do the M2 check                           | Not started |
+
+## M1 HiDPI
+
+Design: [design-hidpi.md](design-hidpi.md).
+
+Steps:
+
+1. Design and tracker (this file).
+2. Paint: draw the display list at a device scale.
+3. Window: `wp_fractional_scale_v1` and `wp_viewporter`; the shell and the page take the scale.
+4. `devicePixelRatio` and the `resolution` media feature follow the scale.
+
+Open bugs: none yet.
+
+Next step: step 2.
