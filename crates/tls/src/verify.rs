@@ -26,7 +26,7 @@
 //!   to 4096 bits, see [`crate::rsa`]). The hash is the one the certificate's own algorithm
 //!   names. An EC issuer cannot sign with an RSA algorithm, and the reverse.
 //!
-//! NOT done: revocation (CRL, OCSP, stapling), certificate transparency, policy
+//! NOT done here: revocation (see [`crate::crl`] for CRLs; no OCSP or stapling), certificate transparency, policy
 //! processing, name normalisation, RSA-PSS or SHA-512 certificate signatures, Ed25519, trust-anchor constraints other than the
 //! anchor certificate's own extensions, a leaf that is itself an anchor. An unparsable
 //! UNUSED peer certificate is ignored; an unparsable leaf or anchor-store entry is not used.
@@ -216,14 +216,19 @@ fn verify_ecdsa_der(curve: x509::Curve, point: &[u8], digest: &[u8], sig_der: &[
 
 /// Is `c`'s signature made by `issuer`'s key, with the hash that `c`'s algorithm names?
 fn check_sig(c: &Certificate<'_>, issuer: &Certificate<'_>) -> Result<(), Error> {
+    check_signed(c.tbs, c.sig_alg, c.signature, issuer.public_key)
+}
+
+/// Is `signature` over `signed` made by `key`, with the hash that `alg` names?
+pub(crate) fn check_signed(signed: &[u8], alg: SigAlg<'_>, signature: &[u8], key: PublicKey<'_>) -> Result<(), Error> {
     let rsa = |k: rsa::PublicKey<'_>, hash: rsa::Hash, digest: &[u8]| {
-        k.verify_pkcs1(hash, digest, c.signature).map_err(|_| Error::BadSignature)
+        k.verify_pkcs1(hash, digest, signature).map_err(|_| Error::BadSignature)
     };
-    match (issuer.public_key, c.sig_alg) {
-        (PublicKey::Ec { curve, point }, SigAlg::EcdsaSha256) => verify_ecdsa_der(curve, point, &sha256(c.tbs), c.signature),
-        (PublicKey::Ec { curve, point }, SigAlg::EcdsaSha384) => verify_ecdsa_der(curve, point, &sha384(c.tbs), c.signature),
-        (PublicKey::Rsa(k), SigAlg::RsaPkcs1Sha256) => rsa(k, rsa::Hash::Sha256, &sha256(c.tbs)),
-        (PublicKey::Rsa(k), SigAlg::RsaPkcs1Sha384) => rsa(k, rsa::Hash::Sha384, &sha384(c.tbs)),
+    match (key, alg) {
+        (PublicKey::Ec { curve, point }, SigAlg::EcdsaSha256) => verify_ecdsa_der(curve, point, &sha256(signed), signature),
+        (PublicKey::Ec { curve, point }, SigAlg::EcdsaSha384) => verify_ecdsa_der(curve, point, &sha384(signed), signature),
+        (PublicKey::Rsa(k), SigAlg::RsaPkcs1Sha256) => rsa(k, rsa::Hash::Sha256, &sha256(signed)),
+        (PublicKey::Rsa(k), SigAlg::RsaPkcs1Sha384) => rsa(k, rsa::Hash::Sha384, &sha384(signed)),
         _ => Err(Error::UnsupportedAlgorithm),
     }
 }

@@ -13,6 +13,7 @@ pub mod client;
 pub mod ecc;
 pub mod der;
 pub mod x509;
+pub mod crl;
 pub mod hkdf;
 pub mod hmac;
 pub mod hello;
@@ -30,3 +31,5 @@ pub mod x25519;
 pub mod random;
 #[cfg(all(target_arch = "x86_64", not(feature = "force-portable")))]
 mod sha256_x86;
+#[cfg(test)]
+mod crl_tests;

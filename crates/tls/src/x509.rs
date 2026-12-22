@@ -359,7 +359,7 @@ fn parse_with(der: &[u8], anchor: bool) -> Result<Certificate<'_>> {
     })
 }
 
-fn sig_alg(t: Tlv<'_>) -> Result<SigAlg<'_>> {
+pub(crate) fn sig_alg(t: Tlv<'_>) -> Result<SigAlg<'_>> {
     let mut r = Reader::new(t.content);
     let oid = r.read_tag(der::OID)?.content;
     der::check_oid(oid)?;
@@ -380,7 +380,7 @@ fn sig_alg(t: Tlv<'_>) -> Result<SigAlg<'_>> {
 }
 
 /// Name ::= SEQUENCE OF RelativeDistinguishedName; RDN ::= SET SIZE (1..) OF { OID, ANY }.
-fn check_name(name: Tlv<'_>) -> Result<()> {
+pub(crate) fn check_name(name: Tlv<'_>) -> Result<()> {
     let mut rdns = Reader::new(name.content);
     while !rdns.is_empty() {
         let set = rdns.read_tag(der::SET).map_err(|_| Error::Name)?;
@@ -408,7 +408,7 @@ fn check_name(name: Tlv<'_>) -> Result<()> {
 
 /// RFC 5280 4.1.2.5: UTCTime `YYMMDDHHMMSSZ` for 1950-2049, GeneralizedTime
 /// `YYYYMMDDHHMMSSZ` from 2050. No fractions, no offsets, seconds required, no leap second.
-fn time(t: Tlv<'_>, lax: bool) -> Result<Time> {
+pub(crate) fn time(t: Tlv<'_>, lax: bool) -> Result<Time> {
     let c = t.content;
     let (year, rest) = match (t.tag, c.len()) {
         (der::UTC_TIME, 13) => {
@@ -503,7 +503,7 @@ fn public_key(spki: Tlv<'_>) -> Result<PublicKey<'_>> {
     Ok(PublicKey::Ec { curve, point })
 }
 
-fn read_extension<'a>(r: &mut Reader<'a>) -> Result<Extension<'a>> {
+pub(crate) fn read_extension<'a>(r: &mut Reader<'a>) -> Result<Extension<'a>> {
     let e = r.read_tag(der::SEQUENCE)?;
     let mut x = Reader::new(e.content);
     let oid = x.read_tag(der::OID)?.content;
