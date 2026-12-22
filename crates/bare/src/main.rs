@@ -384,6 +384,13 @@ fn show_interactive(url: Option<&str>, viewport: (f32, f32), profile: Option<&st
             return 2;
         }
     };
+    // The sandbox goes on before the page thread starts, so that every later thread is limited too.
+    #[cfg(target_os = "linux")]
+    match bare::sandbox::enter(profile.as_ref().map(|p| p.dir())) {
+        Ok(note) if note.is_empty() => {}
+        Ok(note) => eprintln!("bare: {note}"),
+        Err(e) => eprintln!("bare: {e}; the window runs without a sandbox"),
+    }
     let stack = if cfg!(debug_assertions) { 64 << 20 } else { 8 << 20 };
     let worker = std::thread::Builder::new().stack_size(stack).spawn(move || {
         let size = (viewport.0 as u32, viewport.1 as u32);
