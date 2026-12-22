@@ -983,7 +983,7 @@ impl<E: Eng> Browser<E> {
 
     /// `live_work`; with `streams` false an open event stream is not work: it can stay open for as long as the page lives.
     pub(crate) fn live_work_of(&self, streams: bool) -> Option<bool> {
-        if self.dom.popup.pending() {
+        if self.dom.popup.pending() || self.dom.storage_pending() {
             return Some(true);
         }
         let s = &self.dom.scripts;
@@ -1979,7 +1979,7 @@ impl<E: Eng> Run<'_, E> {
                 self.b.collect(&[]).map_err(fatal_of)?;
             }
             // The child pages run when this page has no task of its own in the round (`browser_child.rs`).
-            if did == 0 && (self.dom.kids.any() || self.dom.popup.pending()) {
+            if did == 0 && (self.dom.kids.any() || self.dom.popup.pending() || self.dom.storage_pending()) {
                 did += self.kids_round(false, false)?;
             }
             // A child page: one pass, no wait. The page that holds it waits and moves the clock.

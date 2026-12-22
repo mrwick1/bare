@@ -26,7 +26,10 @@
 //!
 //! Gates: `key(n)` and the order of the names are the insertion order; Chrome uses the order of a hash table, which the Standard leaves
 //! open. `Object.keys` and `for in` do not list a name that the prototype chain hides (Chrome lists it, except an accessor such as
-//! `length`). There is no `storage` event, and no sharing of a live area between two `Browser`s except through a shared `WebStorage`.
+//! `length`). Two `Browser`s share a live area only through a shared `WebStorage` (`new_session`, `share`). A write of a script to
+//! `localStorage` queues a `storage` event in every other page that shares the area (`notify`); the page fires it on `window` at its
+//! next turn (`Dom::deliver_storage`). The event is a plain `Event` with own `key`, `oldValue`, `newValue`, `url` and `storageArea`
+//! (no `StorageEvent` class). `sessionStorage` fires none.
 //! Without a document URL a read finds nothing and a write is `Unsupported`.
 
 use crate::eng::{Eng, Fault, Ops};
@@ -64,8 +67,25 @@ struct Area {
     units: usize,
 }
 
+/// How many `storage` events wait for one page. Later ones are dropped: a page that never runs a turn costs no more memory.
+const MAX_CHANGES: usize = 256;
+
+/// A change of `localStorage` that a script of another page made: a `storage` event. `key` `None`: a `clear`.
+struct Change {
+    origin: String,
+    key: Option<Box<[u16]>>,
+    old: Option<Box<[u16]>>,
+    new: Option<Box<[u16]>>,
+    url: String,
+}
+
+/// The `storage` events that wait for the page of one `WebStorage`.
+type Inbox = Mutex<Vec<Change>>;
+
 #[derive(Default)]
 struct Areas {
+    /// The inboxes of the pages that share this area (`localStorage` only).
+    subs: Vec<std::sync::Weak<Inbox>>,
     by_origin: HashMap<String, Area>,
     total: usize,
     /// Moves at each change of an item (`WebStorage::revisions`).
@@ -97,13 +117,32 @@ pub struct StorageState {
     pub service_workers: Vec<crate::sw_hub::SavedReg>,
     /// The Cache API caches of each origin (`cache_store.rs`).
     pub caches: Vec<crate::cache_store::SavedCache>,
+    /// The live `localStorage`, cookies, `indexedDB` and caches of the page that opened a tab (`WebStorage::share`). A page that starts
+    /// from this state uses them, not a copy.
+    pub shared: Option<SharedStorage>,
+}
+
+/// The parts of a `WebStorage` that a tab on another thread shares with its opener.
+#[derive(Clone)]
+pub struct SharedStorage {
+    local: Arc<Mutex<Areas>>,
+    cookies: Arc<Mutex<bare_net::cookie::Jar>>,
+    idb: Arc<Mutex<Idbs>>,
+    caches: Arc<Mutex<crate::cache_store::Caches>>,
+}
+
+impl std::fmt::Debug for SharedStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedStorage").finish_non_exhaustive()
+    }
 }
 
 /// The `localStorage` and `sessionStorage` data of all origins. Clones share the data.
 #[derive(Clone)]
 pub struct WebStorage {
-    local: Rc<RefCell<Areas>>,
-    session: Rc<RefCell<Areas>>,
+    /// A tab on another thread shares it too (`WebStorage::share`).
+    local: Arc<Mutex<Areas>>,
+    session: Arc<Mutex<Areas>>,
     /// The cookie jar: the one of the network client (`Client::jar`) and of `document.cookie` (`browser_cookie.rs`). A new tab shares it, as it
     /// shares `localStorage`. It is in memory only.
     cookies: Arc<Mutex<bare_net::cookie::Jar>>,
@@ -116,6 +155,8 @@ pub struct WebStorage {
     /// The Cache API caches of each origin (`cache_store.rs`). A new tab and a worker thread share them.
     caches: Arc<Mutex<crate::cache_store::Caches>>,
     lim: StorageLimits,
+    /// The `storage` events for the page of this store. A clone shares it: it is the same page.
+    inbox: Arc<Inbox>,
 }
 
 /// A decision of the user for one permission of one origin. No decision is `None`.
@@ -162,12 +203,65 @@ impl Default for WebStorage {
 
 impl WebStorage {
     pub fn new(lim: StorageLimits) -> WebStorage {
-        WebStorage { local: Default::default(), session: Default::default(), cookies: Default::default(), idb: Default::default(), perms: Default::default(), sw: Default::default(), caches: Default::default(), lim }
+        WebStorage { local: Default::default(), session: Default::default(), cookies: Default::default(), idb: Default::default(), perms: Default::default(), sw: Default::default(), caches: Default::default(), lim, inbox: Default::default() }.listen()
+    }
+
+    /// Get the `storage` events of the pages that share this `localStorage`.
+    fn listen(self) -> WebStorage {
+        self.areas(false).subs.push(Arc::downgrade(&self.inbox));
+        self
+    }
+
+    /// Does another live page share this `localStorage`? Only then a write reads the old value and queues events.
+    pub(crate) fn watched(&self) -> bool {
+        self.areas(false).subs.iter().any(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(&self.inbox)))
+    }
+
+    /// Queue a `storage` event in every other page that shares this `localStorage`, and wake the thread that waits for work.
+    fn notify(&self, origin: &str, key: Option<&[u16]>, old: Option<Box<[u16]>>, new: Option<&[u16]>, url: String) {
+        let mut a = self.areas(false);
+        a.subs.retain(|w| w.strong_count() > 0);
+        let mut woke = false;
+        for w in &a.subs {
+            let Some(inbox) = w.upgrade().filter(|i| !Arc::ptr_eq(i, &self.inbox)) else { continue };
+            let mut q = inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() < MAX_CHANGES {
+                q.push(Change { origin: origin.into(), key: key.map(Into::into), old: old.clone(), new: new.map(Into::into), url: url.clone() });
+                woke = true;
+            }
+        }
+        drop(a);
+        if woke {
+            bare_net::parallel::wake();
+        }
+    }
+
+    pub(crate) fn changes_pending(&self) -> bool {
+        !self.inbox.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    fn take_changes(&self) -> Vec<Change> {
+        std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// A store for a page that starts from `st`: the shared parts of `st` when it has them (`share`), empty ones otherwise.
+    pub(crate) fn for_state(st: Option<&StorageState>) -> WebStorage {
+        match st.and_then(|st| st.shared.clone()) {
+            Some(SharedStorage { local, cookies, idb, caches }) => WebStorage { local, cookies, idb, caches, inbox: Default::default(), ..WebStorage::default() }.listen(),
+            None => WebStorage::default(),
+        }
+    }
+
+    /// The state of a tab that this page opens on another thread: the live `localStorage`, cookies, `indexedDB` and caches, and a copy of
+    /// the `sessionStorage`, the permissions and the service workers.
+    pub fn share(&self) -> StorageState {
+        let shared = SharedStorage { local: self.local.clone(), cookies: self.cookies.clone(), idb: self.idb.clone(), caches: self.caches.clone() };
+        StorageState { session: self.export_area(true), permissions: self.export_permissions(), service_workers: self.sw.borrow().export(), shared: Some(shared), ..StorageState::default() }
     }
 
     /// The same `localStorage` data with a new, empty `sessionStorage` (a new tab).
     pub fn new_session(&self) -> WebStorage {
-        WebStorage { local: self.local.clone(), session: Default::default(), cookies: self.cookies.clone(), idb: self.idb.clone(), perms: self.perms.clone(), sw: self.sw.clone(), caches: self.caches.clone(), lim: self.lim }
+        WebStorage { local: self.local.clone(), session: Default::default(), cookies: self.cookies.clone(), idb: self.idb.clone(), perms: self.perms.clone(), sw: self.sw.clone(), caches: self.caches.clone(), lim: self.lim, inbox: Default::default() }.listen()
     }
 
     /// The service workers of this session.
@@ -250,29 +344,29 @@ impl WebStorage {
         self.cookies = jar;
     }
 
-    fn areas(&self, session: bool) -> &RefCell<Areas> {
-        if session { &self.session } else { &self.local }
+    fn areas(&self, session: bool) -> std::sync::MutexGuard<'_, Areas> {
+        if session { &self.session } else { &self.local }.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn get(&self, session: bool, origin: &str, key: &[u16]) -> Option<Box<[u16]>> {
-        let a = self.areas(session).borrow();
+        let a = self.areas(session);
         a.by_origin.get(origin)?.items.iter().find(|(k, _)| **k == *key).map(|(_, v)| v.clone())
     }
 
     pub(crate) fn len(&self, session: bool, origin: &str) -> usize {
-        self.areas(session).borrow().by_origin.get(origin).map_or(0, |a| a.items.len())
+        self.areas(session).by_origin.get(origin).map_or(0, |a| a.items.len())
     }
 
     pub(crate) fn keys(&self, session: bool, origin: &str) -> Vec<Box<[u16]>> {
-        self.areas(session).borrow().by_origin.get(origin).map_or_else(Vec::new, |a| a.items.iter().map(|(k, _)| k.clone()).collect())
+        self.areas(session).by_origin.get(origin).map_or_else(Vec::new, |a| a.items.iter().map(|(k, _)| k.clone()).collect())
     }
 
     pub(crate) fn key_at(&self, session: bool, origin: &str, i: usize) -> Option<Box<[u16]>> {
-        self.areas(session).borrow().by_origin.get(origin)?.items.get(i).map(|(k, _)| k.clone())
+        self.areas(session).by_origin.get(origin)?.items.get(i).map(|(k, _)| k.clone())
     }
 
     pub(crate) fn set(&self, session: bool, origin: &str, key: &[u16], value: &[u16]) -> Result<(), StoreError> {
-        let mut areas = self.areas(session).borrow_mut();
+        let mut areas = self.areas(session);
         let areas = &mut *areas;
         let lim = self.lim;
         let (pos, old_units, area_units, n) = match areas.by_origin.get(origin) {
@@ -313,7 +407,7 @@ impl WebStorage {
     }
 
     pub(crate) fn remove(&self, session: bool, origin: &str, key: &[u16]) {
-        let mut areas = self.areas(session).borrow_mut();
+        let mut areas = self.areas(session);
         let areas = &mut *areas;
         let Some(a) = areas.by_origin.get_mut(origin) else { return };
         let Some(p) = a.items.iter().position(|(k, _)| **k == *key) else { return };
@@ -327,7 +421,7 @@ impl WebStorage {
     }
 
     pub(crate) fn clear(&self, session: bool, origin: &str) {
-        let mut areas = self.areas(session).borrow_mut();
+        let mut areas = self.areas(session);
         if let Some(a) = areas.by_origin.remove(origin) {
             areas.total -= a.units;
             areas.rev += 1;
@@ -338,7 +432,7 @@ impl WebStorage {
 
     /// A copy of the cookies (an expired one is skipped) and of both storage areas. Origins are sorted.
     pub fn export(&self) -> StorageState {
-        StorageState { cookies: self.export_cookies(), local: self.export_area(false), session: self.export_area(true), permissions: self.export_permissions(), service_workers: self.sw.borrow().export(), caches: self.caches().export() }
+        StorageState { cookies: self.export_cookies(), local: self.export_area(false), session: self.export_area(true), permissions: self.export_permissions(), service_workers: self.sw.borrow().export(), caches: self.caches().export(), shared: None }
     }
 
     /// The cookies of `export`.
@@ -350,7 +444,7 @@ impl WebStorage {
 
     /// One storage area of `export`.
     pub(crate) fn export_area(&self, session: bool) -> OriginItems {
-        let a = self.areas(session).borrow();
+        let a = self.areas(session);
         let mut out: OriginItems = a
             .by_origin
             .iter()
@@ -370,7 +464,7 @@ impl WebStorage {
     /// The revisions of the cookie jar, of `localStorage` and of the permissions: each moves at a change. A profile saves a part
     /// when its number moved.
     pub(crate) fn revisions(&self) -> (u64, u64, u64) {
-        (self.cookies.lock().unwrap_or_else(|e| e.into_inner()).revision(), self.local.borrow().rev, self.perms.borrow().rev)
+        (self.cookies.lock().unwrap_or_else(|e| e.into_inner()).revision(), self.areas(false).rev, self.perms.borrow().rev)
     }
 
     /// Add a saved state to this storage. Items go through `set`, so the limits hold; the first error stops the import (what was added stays).
@@ -414,11 +508,11 @@ impl WebStorage {
 
     /// Origins that hold at least one item, and the UTF-16 units kept over all of them.
     pub fn origin_count(&self, session: bool) -> usize {
-        self.areas(session).borrow().by_origin.len()
+        self.areas(session).by_origin.len()
     }
 
     pub fn total_units(&self, session: bool) -> usize {
-        self.areas(session).borrow().total
+        self.areas(session).total
     }
 }
 
@@ -496,6 +590,53 @@ impl<E: Eng> Dom<E> {
     }
 }
 
+/// `removeItem` and the named deleter: the removal, and its `storage` event in the other pages.
+fn store_remove<E: Eng>(d: &Dom<E>, store: &WebStorage, session: bool, origin: &str, key: &[u16]) {
+    let old = if !session && store.watched() { store.get(false, origin, key) } else { None };
+    store.remove(session, origin, key);
+    if old.is_some() {
+        store.notify(origin, Some(key), old, None, doc_url(d));
+    }
+}
+
+/// The URL of the document, the `url` of the `storage` events that its writes queue.
+fn doc_url<E: Eng>(d: &Dom<E>) -> String {
+    let n = d.nav.s.borrow();
+    n.entries.get(n.cur).map(|e| e.url.href()).unwrap_or_default()
+}
+
+impl<E: Eng> Dom<E> {
+    /// Do `storage` events wait for this page?
+    pub(crate) fn storage_pending(&self) -> bool {
+        self.nav.s.try_borrow().is_ok_and(|n| n.store.changes_pending())
+    }
+
+    /// Fire the waiting `storage` events of the origin of the document on `window`. Events of another origin are dropped.
+    pub(crate) fn deliver_storage(&self, it: &mut E::Vm, turn: &mut crate::browser_child::Turn) {
+        let changes = self.nav.s.borrow().store.take_changes();
+        if changes.is_empty() || self.opaque_origin() {
+            return;
+        }
+        let origin = self.window_origin();
+        for c in changes.into_iter().filter(|c| c.origin == origin) {
+            let r = it.host_scope_o(|it| {
+                let mut text = |v: &Option<Box<[u16]>>| match v {
+                    Some(u) => self.js_str(it, &lossy(u)),
+                    None => Ok(E::null()),
+                };
+                let (key, old, new) = (text(&c.key)?, text(&c.old)?, text(&c.new)?);
+                let url = self.js_str(it, &c.url)?;
+                let area = run::<E, _>(it, |s| { let l = area_get(self, s, false)?; Ok(obj_id::<E>(s, l)) })?.map_or(E::null(), E::obj_raw);
+                self.fire_window(it, "storage", &[("key", key), ("oldValue", old), ("newValue", new), ("url", url), ("storageArea", area)])
+            });
+            match r {
+                Ok(()) => turn.work += 1,
+                Err(e) => turn.diags.push(format!("a storage event was dropped: {e:?}")),
+            }
+        }
+    }
+}
+
 /// The text of a key for a message (lone surrogates become U+FFFD).
 fn lossy(u: &[u16]) -> String {
     String::from_utf16_lossy(u)
@@ -521,7 +662,7 @@ pub(crate) fn write<E: Eng>(d: &Dom<E>, it: &mut E::Vm, owner: E::Obj, key: &[u1
         NamedOp::Delete => {
             let origin = origin_of(d)?;
             let store = d.nav.s.borrow().store.clone();
-            store.remove(session, &origin, &key);
+            store_remove(d, &store, session, &origin, key);
             return Ok(true);
         }
     };
@@ -546,8 +687,15 @@ fn over<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, k: &[u16], who: &str, bound: 
 fn store_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, session: bool, origin: &str, k: &[u16], v: &[u16], who: &str) -> Res<'s, ()> {
     let store = d.nav.s.borrow().store.clone();
     s.charge(1 + store.len(session, origin) as u64 / 16)?;
+    let watched = !session && store.watched();
+    let old = if watched { store.get(false, origin, k) } else { None };
     match store.set(session, origin, k, v) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if watched && old.as_deref() != Some(v) {
+                store.notify(origin, Some(k), old, Some(v), doc_url(d));
+            }
+            Ok(())
+        }
         Err(StoreError::Quota) => Err(over(d, s, k, who, "")),
         Err(StoreError::Limit(w)) => Err(over(d, s, k, who, w)),
     }
@@ -627,14 +775,18 @@ pub(crate) fn remove_item<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local
     let origin = lift::<E, _>(s, origin_of(d))?;
     let store = d.nav.s.borrow().store.clone();
     s.charge(1 + store.len(session, &origin) as u64 / 16)?;
-    store.remove(session, &origin, &k);
+    store_remove(d, &store, session, &origin, &k);
     Ok(s.undefined())
 }
 
 pub(crate) fn clear<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let (session, origin) = target(d, s, this)?;
     let store = d.nav.s.borrow().store.clone();
+    let fire = !session && store.len(false, &origin) > 0 && store.watched();
     store.clear(session, &origin);
+    if fire {
+        store.notify(&origin, None, None, None, doc_url(d));
+    }
     Ok(s.undefined())
 }
 

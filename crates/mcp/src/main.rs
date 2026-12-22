@@ -1868,13 +1868,13 @@ impl Server {
         Ok(live.red.clean(&lines.join("\n")))
     }
 
-    /// A new live session `BASE~N` for a tab that the page of session `from` opened: the same size, secrets and variables, and a copy of
-    /// its cookies and storage. The load starts at once, on the thread of the new session, and this call waits for its first result.
+    /// A new live session `BASE~N` for a tab that the page of session `from` opened: the same size, secrets and variables, the live
+    /// cookies and `localStorage` of the opener, and a copy of its `sessionStorage`. The load starts at once, on the thread of the new session, and this call waits for its first result.
     /// Gives the name.
     fn open_tab(&mut self, from: &str, url: &str, opener: Option<bare_drive::run::PopupOpener>) -> Result<String, String> {
         let base = from.split('~').next().unwrap_or(from);
         let l = self.live.get_mut(from).ok_or("the opener is gone")?;
-        let (size, timeout, window, red, vars, state) = (l.opt.size, l.opt.timeout, l.opt.window, l.red.clone(), l.vars.clone(), l.session.export_state());
+        let (size, timeout, window, red, vars, state) = (l.opt.size, l.opt.timeout, l.opt.window, l.red.clone(), l.vars.clone(), l.session.tab_state());
         let (mut opt, _, _) = self.options(&json!({"width": size.0, "height": size.1, "timeout_ms": timeout.as_millis() as u64, "window": window}))?;
         opt.progress = false;
         let (done, wait) = mpsc::channel();
