@@ -22,6 +22,8 @@ pub mod replay;
 mod revocation;
 #[cfg(test)]
 mod revocation_tests;
+#[cfg(test)]
+mod revocation_disk_tests;
 pub mod routes;
 #[cfg(test)]
 mod routes_tests;
