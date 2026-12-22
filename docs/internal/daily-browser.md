@@ -7,7 +7,7 @@ Each milestone is done only when its check passes. The check output goes in the 
 | Milestone               | Scope                                                                                                           | Check                                                                           | Status      |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ----------- |
 | M1 HiDPI                | Sharp text at scale 2 and 1.5 (`wp_fractional_scale_v1`)                                                        | A screenshot at each scale; the glyph edges are not blurred                     | Done        |
-| M2 Minimal chrome       | Address bar (URL or search), tab strip, back, forward, reload, loading bar, mouse. Vim keys stay                | Open 5 sites with the mouse only                                                | Not started |
+| M2 Minimal chrome       | Address bar (URL or search), tab strip, back, forward, reload, loading bar, mouse. Vim keys stay                | Open 5 sites with the mouse only                                                | In progress |
 | M3 Profile              | History with search, bookmarks, tab restore after a restart or a crash, file upload picker (XDG portal)         | `kill -9`, restart: the tabs come back                                          | Not started |
 | M4 Safety               | HSTS with the preload list, certificate revocation checks, seccomp and Landlock sandbox around the page process | The HSTS and revoked badssl.com pages fail; the sandbox blocks a test file read | Not started |
 | M5 Audio and video      | H.264, VP9 and AV1 with AAC and Opus, MSE, audio through PipeWire                                               | A YouTube video plays 60 s with sound; seek works. CPU and RSS against Chrome   | Not started |
@@ -27,10 +27,24 @@ Steps:
 
 Open bugs: none yet.
 
-Done: step 1 (#1329), step 2 (#1330), step 3 (#1331), step 4 (this PR).
+Done: step 1 (#1329), step 2 (#1330), step 3 (#1331), step 4 (#1332).
 
 Check (nested Hyprland 0.57.2, `grim`): the share of blurred ink pixels in the text fell from 0.969 to 0.516 at scale 1.5, and from 0.960 to 0.431 at scale 2. See [2026-12-22-hidpi-window.md](progress/2026-12-22-hidpi-window.md). A page in the real window reads `dpr=2 2dppx=true` at scale 2 and `dpr=1.5 2dppx=false` at scale 1.5. See [2026-12-22-hidpi-dpr.md](progress/2026-12-22-hidpi-dpr.md).
 
 Known limits: the first script of a page reads `devicePixelRatio` 1 when it runs before the compositor sends the scale. The scroll bar arrows and thumb use fixed pixel sizes. A scale change while the window is open is not tested.
 
-Next step: M2.
+## M2 Minimal chrome
+
+Design: [design-chrome.md](design-chrome.md).
+
+Steps:
+
+1. Design (this PR).
+2. Band: the page draws below the chrome; the tab row, the tool row and the loading bar.
+3. Mouse on the chrome: tabs, close, new page, back, forward, reload.
+4. Address bar editing and the common keys (Ctrl+L, Ctrl+T, Ctrl+W, Ctrl+Tab, F5).
+5. Real-window check: 5 sites with the mouse only.
+
+Open bugs: none yet.
+
+Next step: step 2.
