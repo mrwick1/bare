@@ -110,6 +110,6 @@ Real-window check, part 2 (offstage screen, 2026-12-22): `file:///…/secret.htm
 
 M4 is done. Limits: the sandbox covers the whole process, not a page process (owner's choice). Uploads work only from `Documents`, `Pictures`, `Desktop`, `Videos`, `Music` and the download folder.
 
-Open bug: "Ctrl+L then Ctrl+V appends the paste to the old URL instead of replacing it".
+Bug "Ctrl+L then Ctrl+V appends the paste to the old URL instead of replacing it": fixed in [progress/2026-12-22-address-paste.md](progress/2026-12-22-address-paste.md).
 
 Next step: M5.
