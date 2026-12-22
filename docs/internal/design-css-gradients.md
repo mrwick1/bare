@@ -1,6 +1,6 @@
 # CSS gradients
 
-Status: approved plan (owner, 2026-12-22). Issue #1210.
+Status: built (2026-12-22). Issue #1210. Numbers: [progress/2026-12-22-css-gradients.md](progress/2026-12-22-css-gradients.md).
 
 ## Scope
 
@@ -112,15 +112,7 @@ Page with gradients:
 
 The byte counts are estimates from the field types. Step 2 checks the sizes with `size_of`.
 
-## To verify during the build
+## Found during the build
 
-- `ComputedStyle` compare after a full new cascade: two styles can have the same picture set number and different `Styles::grids` content. `box-shadow` has the same shape. Test a change of the gradient from script.
-- `smooth.rs` (turned boxes) draws the new item through `items`.
-
-## Steps
-
-1. This document.
-2. Parser, computed value, `getComputedStyle`. Tests in `gradient_tests.rs`.
-3. Linear and repeating linear paint, with the #1210 case as the first test.
-4. Radial and conic paint.
-5. Measure: instruction counts for the affected cost rows, and paint time of a full window for each kind. Record them in `docs/internal/progress/`. Update the gap list in `decisions.md`.
+- Two cascades can give one picture set number to two different lists. `Styles::change` then said `Same`, so a `:hover` that changed only a gradient was not drawn again. `box-shadow` had the same fault. `differ` now compares the lists too.
+- A color hint becomes seven entries of the ramp. The drawing loop then mixes two colors in a straight line only.
