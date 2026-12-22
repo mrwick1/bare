@@ -13,6 +13,12 @@ type P = *mut c_void;
 /// Field offsets in FFmpeg 9.
 mod off {
     pub const FRAME_LINESIZE: usize = 64;
+    pub const FRAME_EXTENDED_DATA: usize = 96;
+    pub const FRAME_NB_SAMPLES: usize = 112;
+    pub const FRAME_SAMPLE_RATE: usize = 180;
+    pub const FRAME_CH_LAYOUT: usize = 384;
+    /// `AVChannelLayout.nb_channels`; the struct is 24 bytes.
+    pub const LAYOUT_NB_CHANNELS: usize = 4;
     pub const FRAME_WIDTH: usize = 104;
     pub const FRAME_HEIGHT: usize = 108;
     pub const FRAME_FORMAT: usize = 116;
@@ -31,6 +37,11 @@ const EAGAIN: c_int = -11;
 const EOF: c_int = -541_478_725;
 const PIX_BGRA: c_int = 28;
 const SWS_BILINEAR: c_int = 2;
+const SAMPLE_FLT: c_int = 3;
+
+/// The audio format after decode: interleaved `f32`.
+pub const OUT_RATE: u32 = 48_000;
+pub const OUT_CHANNELS: u32 = 2;
 
 /// The functions of FFmpeg that Bare calls.
 pub struct Ffmpeg {
@@ -49,6 +60,12 @@ pub struct Ffmpeg {
     sws_get: unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_int, c_int, c_int, P, P, *const f64) -> P,
     sws_scale: unsafe extern "C" fn(P, *const *const u8, *const c_int, c_int, c_int, *const *mut u8, *const c_int) -> c_int,
     sws_free: unsafe extern "C" fn(P),
+    layout_default: unsafe extern "C" fn(P, c_int),
+    swr_alloc_set_opts2: unsafe extern "C" fn(*mut P, P, c_int, c_int, P, c_int, c_int, c_int, P) -> c_int,
+    swr_init: unsafe extern "C" fn(P) -> c_int,
+    swr_convert: unsafe extern "C" fn(P, *const *mut u8, c_int, *const *const u8, c_int) -> c_int,
+    swr_get_delay: unsafe extern "C" fn(P, i64) -> i64,
+    swr_free: unsafe extern "C" fn(*mut P),
 }
 
 /// FFmpeg 9, opened once. `None` when it is missing or of another major version.
@@ -59,6 +76,7 @@ pub fn ffmpeg() -> Option<&'static Ffmpeg> {
 
 fn load() -> Option<Ffmpeg> {
     let (codec, util, sws) = (Lib::open("libavcodec.so.63")?, Lib::open("libavutil.so.61")?, Lib::open("libswscale.so.10")?);
+    let swr = Lib::open("libswresample.so.7")?;
     // SAFETY: each symbol is cast to the type of its declaration in the FFmpeg 9 headers.
     unsafe {
         macro_rules! f {
@@ -70,6 +88,9 @@ fn load() -> Option<Ffmpeg> {
         if version() >> 16 != 63 {
             return None;
         }
+        // Only errors go to standard error (`AV_LOG_ERROR`), not the warnings of each stream.
+        let log_level: unsafe extern "C" fn(c_int) = f!(util, "av_log_set_level");
+        log_level(16);
         Some(Ffmpeg {
             find_decoder: f!(codec, "avcodec_find_decoder"),
             alloc_context: f!(codec, "avcodec_alloc_context3"),
@@ -86,6 +107,12 @@ fn load() -> Option<Ffmpeg> {
             sws_get: f!(sws, "sws_getContext"),
             sws_scale: f!(sws, "sws_scale"),
             sws_free: f!(sws, "sws_freeContext"),
+            layout_default: f!(util, "av_channel_layout_default"),
+            swr_alloc_set_opts2: f!(swr, "swr_alloc_set_opts2"),
+            swr_init: f!(swr, "swr_init"),
+            swr_convert: f!(swr, "swr_convert"),
+            swr_get_delay: f!(swr, "swr_get_delay"),
+            swr_free: f!(swr, "swr_free"),
         })
     }
 }
@@ -267,5 +294,90 @@ impl Drop for VideoDecoder {
     }
 }
 
+/// Decoded sound: interleaved `f32`, `OUT_CHANNELS` channels at `OUT_RATE`.
+pub struct Audio {
+    pub pts: i64,
+    pub samples: Vec<f32>,
+}
+
+/// An audio decoder that gives `f32` stereo at 48 kHz.
+pub struct AudioDecoder {
+    c: Ctx,
+    /// The resampler and the input format, rate and channel count it was made for.
+    swr: P,
+    swr_key: [c_int; 3],
+}
+
+// SAFETY: as `VideoDecoder`.
+unsafe impl Send for AudioDecoder {}
+
+impl AudioDecoder {
+    /// Open a decoder. `extra` is the codec configuration (`esds` AudioSpecificConfig, `OpusHead`), or empty.
+    pub fn new(codec: Codec, extra: &[u8]) -> Result<AudioDecoder, String> {
+        Ok(AudioDecoder { c: Ctx::new(codec, extra)?, swr: null_mut(), swr_key: [0; 3] })
+    }
+
+    pub fn send(&mut self, data: &[u8], pts: i64) -> Result<(), String> {
+        self.c.send(data, pts)
+    }
+
+    pub fn flush(&mut self) {
+        // SAFETY: a null packet starts draining.
+        unsafe { (self.c.f.send_packet)(self.c.ctx, null_mut()) };
+    }
+
+    pub fn reset(&mut self) {
+        // SAFETY: an open context.
+        unsafe { (self.c.f.flush_buffers)(self.c.ctx) };
+    }
+
+    /// The next decoded block, or `None` when the codec needs more input.
+    pub fn receive(&mut self) -> Result<Option<Audio>, String> {
+        if !self.c.receive()? {
+            return Ok(None);
+        }
+        let (f, fr) = (self.c.f, self.c.frame);
+        // SAFETY: a decoded audio frame; its fields are read at the FFmpeg 9 offsets, and `out` holds `cap` frames of stereo `f32`.
+        unsafe {
+            let layout = field::<u8>(fr, off::FRAME_CH_LAYOUT).cast::<c_void>();
+            let (fmt, rate, n) = (*field::<c_int>(fr, off::FRAME_FORMAT), *field::<c_int>(fr, off::FRAME_SAMPLE_RATE), *field::<c_int>(fr, off::FRAME_NB_SAMPLES));
+            let key = [fmt, rate, *field::<c_int>(layout, off::LAYOUT_NB_CHANNELS)];
+            if self.swr.is_null() || self.swr_key != key {
+                (f.swr_free)(&mut self.swr);
+                let mut stereo = [0u64; 3];
+                (f.layout_default)(stereo.as_mut_ptr().cast(), OUT_CHANNELS as c_int);
+                let r = (f.swr_alloc_set_opts2)(&mut self.swr, stereo.as_mut_ptr().cast(), SAMPLE_FLT, OUT_RATE as c_int, layout, fmt, rate, 0, null_mut());
+                if r < 0 || (f.swr_init)(self.swr) < 0 {
+                    (f.swr_free)(&mut self.swr);
+                    return Err(format!("swr_init failed for format {fmt} at {rate} Hz"));
+                }
+                self.swr_key = key;
+            }
+            let cap = ((f.swr_get_delay)(self.swr, rate as i64) + n as i64) * OUT_RATE as i64 / rate.max(1) as i64 + 32;
+            let mut out = vec![0f32; cap as usize * OUT_CHANNELS as usize];
+            let dst = [out.as_mut_ptr().cast::<u8>()];
+            let src = *field::<*const *const u8>(fr, off::FRAME_EXTENDED_DATA);
+            let got = (f.swr_convert)(self.swr, dst.as_ptr(), cap as c_int, src, n);
+            if got < 0 {
+                return Err(format!("swr_convert failed ({got})"));
+            }
+            out.truncate(got as usize * OUT_CHANNELS as usize);
+            Ok(Some(Audio { pts: *field::<i64>(fr, off::FRAME_PTS), samples: out }))
+        }
+    }
+}
+
+impl Drop for AudioDecoder {
+    fn drop(&mut self) {
+        // SAFETY: the resampler came from `swr_alloc_set_opts2` or is null.
+        unsafe { (self.c.f.swr_free)(&mut self.swr) };
+    }
+}
+
+mod audio_out;
+pub use audio_out::AudioOut;
+
 #[cfg(test)]
 mod video_decode_tests;
+#[cfg(test)]
+mod audio_decode_tests;
