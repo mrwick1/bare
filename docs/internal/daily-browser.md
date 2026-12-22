@@ -6,7 +6,7 @@ Each milestone is done only when its check passes. The check output goes in the 
 
 | Milestone               | Scope                                                                                                           | Check                                                                           | Status      |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ----------- |
-| M1 HiDPI                | Sharp text at scale 2 and 1.5 (`wp_fractional_scale_v1`)                                                        | A screenshot at each scale; the glyph edges are not blurred                     | In progress |
+| M1 HiDPI                | Sharp text at scale 2 and 1.5 (`wp_fractional_scale_v1`)                                                        | A screenshot at each scale; the glyph edges are not blurred                     | Done        |
 | M2 Minimal chrome       | Address bar (URL or search), tab strip, back, forward, reload, loading bar, mouse. Vim keys stay                | Open 5 sites with the mouse only                                                | Not started |
 | M3 Profile              | History with search, bookmarks, tab restore after a restart or a crash, file upload picker (XDG portal)         | `kill -9`, restart: the tabs come back                                          | Not started |
 | M4 Safety               | HSTS with the preload list, certificate revocation checks, seccomp and Landlock sandbox around the page process | The HSTS and revoked badssl.com pages fail; the sandbox blocks a test file read | Not started |
@@ -27,6 +27,10 @@ Steps:
 
 Open bugs: none yet.
 
-Done: step 1 (#1329), step 2 (#1330), step 3 (this PR). The real-window check passes at 1.5 and 2: see [2026-12-22-hidpi-window.md](progress/2026-12-22-hidpi-window.md).
+Done: step 1 (#1329), step 2 (#1330), step 3 (#1331), step 4 (this PR).
 
-Next step: step 4.
+Check (nested Hyprland 0.57.2, `grim`): the share of blurred ink pixels in the text fell from 0.969 to 0.516 at scale 1.5, and from 0.960 to 0.431 at scale 2. See [2026-12-22-hidpi-window.md](progress/2026-12-22-hidpi-window.md). A page in the real window reads `dpr=2 2dppx=true` at scale 2 and `dpr=1.5 2dppx=false` at scale 1.5. See [2026-12-22-hidpi-dpr.md](progress/2026-12-22-hidpi-dpr.md).
+
+Known limits: the first script of a page reads `devicePixelRatio` 1 when it runs before the compositor sends the scale. The scroll bar arrows and thumb use fixed pixel sizes. A scale change while the window is open is not tested.
+
+Next step: M2.

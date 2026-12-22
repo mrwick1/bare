@@ -63,6 +63,10 @@ mod page_tests;
 #[cfg(test)]
 mod page_scale_tests;
 #[cfg(test)]
+mod session_viewport_tests;
+#[cfg(test)]
+mod session_window_scale_tests;
+#[cfg(test)]
 mod page_textarea_wrap_tests;
 #[cfg(test)]
 mod page_textarea_scroll_tests;

@@ -1637,8 +1637,13 @@ impl Page {
 
 impl App for Page {
     fn scale(&mut self, scale: f32) {
-        self.scale = scale;
+        let old = std::mem::replace(&mut self.scale, scale);
         self.painter.set_scale(scale);
+        if let Source::Session(s) = &mut self.source
+            && let Err(e) = s.set_window_scale(scale, old)
+        {
+            self.note(format!("scale: {e}"));
+        }
     }
 
     /// `width` and `height` are device pixels. The page viewport is that size in CSS pixels.
@@ -1647,9 +1652,12 @@ impl App for Page {
         let css = |v: u32| ((v as f32 / self.scale).round() as u32).max(1);
         let (width, height) = (css(width), css(height));
         self.size = (width, height);
-        let r = self.browser().map(|b| b.set_viewport(width as f32, height as f32));
-        if let Some(Err(e)) = r {
-            self.note(format!("viewport: {e:?}"));
+        let r = match &mut self.source {
+            Source::Session(s) => s.set_viewport(width as f32, height as f32),
+            Source::Browser(_) => self.browser().map_or(Ok(()), |b| b.set_viewport(width as f32, height as f32).map(drop).map_err(|e| format!("{e:?}"))),
+        };
+        if let Err(e) = r {
+            self.note(format!("viewport: {e}"));
         }
         // The window size is in the render key: the next frame cascades (`@media`, `vw`) and lays out again.
         self.settle();

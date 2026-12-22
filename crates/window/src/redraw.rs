@@ -25,6 +25,11 @@ impl Redraw {
         self.configured = true;
     }
 
+    /// Did the first configure come?
+    pub fn configured(&self) -> bool {
+        self.configured
+    }
+
     /// The program wants a new picture.
     pub fn request(&mut self) {
         self.dirty = true;
