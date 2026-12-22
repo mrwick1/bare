@@ -85,11 +85,45 @@ pub struct Painter {
     offsets: Vec<(i32, i32)>,
     /// The pictures of `background-image` and `mask-image` at the size they are drawn (`layer.rs`).
     pub scaled: layer::Scaled,
+    /// Device pixels for each CSS pixel (`set_scale`).
+    scale: Scale,
+}
+
+/// Device pixels for each CSS pixel: 1 by default, 2 or 1.5 on a HiDPI screen (`docs/internal/design-hidpi.md`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Scale(f32);
+
+impl Default for Scale {
+    fn default() -> Scale {
+        Scale(1.0)
+    }
+}
+
+/// `v` CSS pixels in device pixels at the scale `s`.
+#[inline]
+fn px(v: i32, s: f32) -> i32 {
+    if s == 1.0 { v } else { (v as f32 * s).round() as i32 }
+}
+
+/// `r` in device pixels. Two boxes that touch in CSS pixels touch in device pixels too: each edge goes through `px`.
+#[inline]
+fn dev(r: IRect, s: f32) -> IRect {
+    if s == 1.0 { r } else { IRect { x0: px(r.x0, s), y0: px(r.y0, s), x1: px(r.x1, s), y1: px(r.y1, s) } }
+}
+
+/// `sh` in device pixels.
+fn dev_shape(sh: &canvas::Shape, s: f32) -> canvas::Shape {
+    canvas::Shape { r: dev(sh.r, s), rad: sh.rad.map(|v| v * s) }
 }
 
 impl Painter {
     pub fn new() -> Painter {
         Painter::default()
+    }
+
+    /// Draw `scale` device pixels for each CSS pixel. The canvas is in device pixels; the display list stays in CSS pixels.
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = Scale(scale);
     }
 
     /// Paint a page into `canvas`. The whole canvas is drawn again: no part of the old picture stays.
@@ -126,7 +160,8 @@ impl Painter {
     /// Draw the display list with the scroll offsets of `view`, and the scrollbars of the page.
     pub fn draw_view(&mut self, canvas: &mut Canvas, view: Option<&View>) {
         let _observe = bare_observe::process::span("paint", "draw");
-        let Painter { glyphs, list, clips, layers, saved, offsets, scaled, spare } = self;
+        let Painter { glyphs, list, clips, layers, saved, offsets, scaled, spare, scale } = self;
+        let s = scale.0;
         canvas.pixels.fill(list.background);
         clips.clear();
         layers.clear();
@@ -134,8 +169,8 @@ impl Painter {
         offsets.clear();
         clips.push(canvas.bounds());
         // The translation of what is drawn now: the scroll offsets of the page and of the containers around it.
-        let off = view.map_or((0, 0), |v| (-(v.scroll.x.round() as i32), -(v.scroll.y.round() as i32)));
-        let mut st = State { glyphs, list, clips, layers, saved, offsets, scaled, spare, view };
+        let off = view.map_or((0, 0), |v| (-((v.scroll.x * s).round() as i32), -((v.scroll.y * s).round() as i32)));
+        let mut st = State { glyphs, list, clips, layers, saved, offsets, scaled, spare, view, scale: s };
         items(&mut st, canvas, &list.items, off);
         st.saved.shrink_to(KEPT_BACKDROP);
         // A bitmap of a turned box: keep one small one for the next frame.
@@ -146,7 +181,7 @@ impl Painter {
         if let Some(v) = view {
             let (w, h) = (canvas.width as i32, canvas.height as i32);
             let all = canvas.bounds();
-            let bar = bars::WIDTH as i32;
+            let bar = px(bars::WIDTH as i32, s);
             if v.bars.0 && v.bars.1 {
                 canvas.fill(IRect { x0: w - bar, y0: h - bar, x1: w, y1: h }, 0xfffc_fcfc);
             }
@@ -174,34 +209,51 @@ struct State<'a, 'v> {
     scaled: &'a mut layer::Scaled,
     spare: &'a mut Vec<Vec<u32>>,
     view: Option<&'a View<'v>>,
+    /// Device pixels for each CSS pixel.
+    scale: f32,
 }
 
-/// Draw `items` into `canvas`, moved by `off`. The first clip of `st` is the one of `canvas`. A turned box calls it again for its own bitmap.
+/// Draw `items` into `canvas`, moved by `off` device pixels. The items are in CSS pixels, and go to device pixels at `st.scale`. The
+/// first clip of `st` is the one of `canvas`. A turned box calls it again for its own bitmap.
 fn items(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32)) {
-    let (list, view) = (st.list, st.view);
+    let (list, view, s) = (st.list, st.view, st.scale);
     let bounds = canvas.bounds();
     let mut spacing = (0.0, 0.0);
     let mut each = items.iter();
     while let Some(&item) = each.next() {
         let clip = *st.clips.last().expect("the first clip is the canvas");
         let (tx, ty) = off;
-        let at = |r: IRect| IRect { x0: r.x0 + tx, y0: r.y0 + ty, x1: r.x1 + tx, y1: r.y1 + ty };
+        let at = |r: IRect| {
+            let r = dev(r, s);
+            IRect { x0: r.x0 + tx, y0: r.y0 + ty, x1: r.x1 + tx, y1: r.y1 + ty }
+        };
+        let shape = |k: u32| moved(&dev_shape(&list.shapes[k as usize], s), off);
         match item {
             Item::Rect { r, color } => canvas.fill(at(r).intersect(clip), color),
-            Item::Fill { shape, color } => canvas.fill_shape(&moved(&list.shapes[shape as usize], off), color, clip),
-            Item::Ring { shape, color } => canvas.fill_ring(&moved(&list.shapes[shape as usize], off), &moved(&list.shapes[shape as usize + 1], off), color, clip),
+            Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
+            Item::Ring { shape: k, color } => canvas.fill_ring(&shape(k), &shape(k + 1), color, clip),
             Item::Stroke { at: from, n, width, color } => {
-                if off == (0, 0) {
+                if off == (0, 0) && s == 1.0 {
                     canvas.stroke(&list.points[from as usize..(from + n) as usize], width, color, clip);
                 } else {
-                    let pts: Vec<(f32, f32)> = list.points[from as usize..(from + n) as usize].iter().map(|&(x, y)| (x + tx as f32, y + ty as f32)).collect();
-                    canvas.stroke(&pts, width, color, clip);
+                    let pts: Vec<(f32, f32)> = list.points[from as usize..(from + n) as usize].iter().map(|&(x, y)| (x * s + tx as f32, y * s + ty as f32)).collect();
+                    canvas.stroke(&pts, width * s, color, clip);
                 }
             }
-            Item::Poly { at: from, n, color } => canvas.fill_poly_at(&list.points[from as usize..(from + n) as usize], off, color, clip),
+            Item::Poly { at: from, n, color } if s == 1.0 => canvas.fill_poly_at(&list.points[from as usize..(from + n) as usize], off, color, clip),
+            Item::Poly { at: from, n, color } => {
+                let pts: Vec<(f32, f32)> = list.points[from as usize..(from + n) as usize].iter().map(|&(x, y)| (x * s + tx as f32, y * s + ty as f32)).collect();
+                canvas.fill_poly(&pts, color, clip);
+            }
             Item::Image { r, at: k } => canvas.draw_image(at(r), clip, &list.images[k as usize]),
-            Item::Layer { r, at: k } => canvas.draw_layer(at(r), clip, off, &list.layers[k as usize], st.scaled),
-            Item::Backdrop { r, sigma } => canvas.blur(at(r).intersect(clip), sigma),
+            Item::Layer { r, at: k } if s == 1.0 => canvas.draw_layer(at(r), clip, off, &list.layers[k as usize], st.scaled),
+            Item::Layer { r, at: k } => {
+                let l = &list.layers[k as usize];
+                let tile = (((l.tile.0 as f32 * s).round() as u32).max(1), ((l.tile.1 as f32 * s).round() as u32).max(1));
+                let l = layer::Layer { tile, origin: (px(l.origin.0, s), px(l.origin.1, s)), ..l.clone() };
+                canvas.draw_layer(at(r), clip, off, &l, st.scaled)
+            }
+            Item::Backdrop { r, sigma } => canvas.blur(at(r).intersect(clip), sigma * s),
             Item::PushLayer { r, alpha } => {
                 let r = at(r).intersect(clip).intersect(bounds);
                 st.layers.push((r, alpha, st.saved.len()));
@@ -222,13 +274,14 @@ fn items(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32
             }
             Item::Spacing { letter, word } => spacing = (letter, word),
             Item::Text { x, baseline, size, color, at: from, len, face } => {
-                text(canvas, &mut *st.glyphs, clip, x + tx as f32, baseline + ty, size, color, face, std::mem::take(&mut spacing), &list.text[from as usize..(from + len) as usize]);
+                let sp = std::mem::take(&mut spacing);
+                text(canvas, &mut *st.glyphs, clip, x * s + tx as f32, px(baseline, s) + ty, size * s, color, face, (sp.0 * s, sp.1 * s), &list.text[from as usize..(from + len) as usize]);
             }
             Item::PushScroll(node) => {
                 st.offsets.push(off);
                 if let Some(v) = view {
                     let (sx, sy) = v.scroll.of(node);
-                    off = (off.0 - sx.round() as i32, off.1 - sy.round() as i32);
+                    off = (off.0 - (sx * s).round() as i32, off.1 - (sy * s).round() as i32);
                 }
             }
             Item::PopScroll | Item::PopSticky => off = st.offsets.pop().expect("a scroll container or a sticky box is open"),
@@ -236,7 +289,7 @@ fn items(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32
                 st.offsets.push(off);
                 if let Some(v) = view {
                     let (own, _) = v.areas.stuck(k as usize, (v.scroll.x, v.scroll.y), &|n| v.scroll.of(n));
-                    off = (off.0 + own.0.round() as i32, off.1 + own.1.round() as i32);
+                    off = (off.0 + (own.0 * s).round() as i32, off.1 + (own.1 * s).round() as i32);
                 }
             }
             Item::PushFixed => {
@@ -253,17 +306,17 @@ fn items(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32
                 if let Some(a) = view.and_then(|v| v.areas.get(node).map(|a| (v, a))) {
                     let (v, a) = a;
                     let (client, (sx, sy)) = (a.client(), v.scroll.of(node));
-                    let r = at(r);
+                    let (r, bw) = (at(r), px(bars::WIDTH as i32, s));
                     // The corner, when both bars show.
                     if a.bars.0 && a.bars.1 {
-                        canvas.fill(IRect { x0: r.x1 - bars::WIDTH as i32, y0: r.y1 - bars::WIDTH as i32, ..r }.intersect(clip), 0xfffc_fcfc);
+                        canvas.fill(IRect { x0: r.x1 - bw, y0: r.y1 - bw, ..r }.intersect(clip), 0xfffc_fcfc);
                     }
                     if a.bars.0 {
-                        let strip = IRect { x0: r.x1 - bars::WIDTH as i32, y1: r.y1 - if a.bars.1 { bars::WIDTH as i32 } else { 0 }, ..r };
+                        let strip = IRect { x0: r.x1 - bw, y1: r.y1 - if a.bars.1 { bw } else { 0 }, ..r };
                         bars::draw(canvas, clip, strip, true, client.1, a.content.1, sy);
                     }
                     if a.bars.1 {
-                        let strip = IRect { y0: r.y1 - bars::WIDTH as i32, x1: r.x1 - if a.bars.0 { bars::WIDTH as i32 } else { 0 }, ..r };
+                        let strip = IRect { y0: r.y1 - bw, x1: r.x1 - if a.bars.0 { bw } else { 0 }, ..r };
                         bars::draw(canvas, clip, strip, false, client.0, a.content.0, sx);
                     }
                 }
@@ -290,6 +343,9 @@ fn items(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32
 /// `canvas` outside `clip` stay as they are.
 #[allow(clippy::too_many_arguments)]
 fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: [f32; 6], off: (i32, i32), clip: IRect, bounds: IRect) {
+    // In device pixels: the box, and the move of the matrix. The turn part does not change with the scale.
+    let s = st.scale;
+    let (r, m) = if s == 1.0 { (r, m) } else { (dev(r, s), [m[0], m[1], m[2], m[3], m[4] * s, m[5] * s]) };
     if !bare_css::transform::is_turn(m) {
         return smooth::smooth(st, canvas, body, r, m, off, clip, bounds);
     }
