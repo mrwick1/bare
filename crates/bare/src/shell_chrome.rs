@@ -39,6 +39,8 @@ pub struct Bar<'a> {
     pub tabs: &'a [String],
     pub cur: usize,
     pub url: &'a str,
+    /// The page is a bookmark: the star is filled.
+    pub marked: bool,
     pub load: Load,
     /// The field is being edited: the caret (a char index), and whether the whole text is selected (the first key replaces it).
     pub edit: Option<(usize, bool)>,
@@ -51,6 +53,8 @@ pub struct Places {
     /// Back, forward, reload.
     pub buttons: [IRect; 3],
     pub field: IRect,
+    /// The star at the right end of the field.
+    pub star: IRect,
 }
 
 pub fn places(w: i32, n: usize) -> Places {
@@ -60,7 +64,8 @@ pub fn places(w: i32, n: usize) -> Places {
     let new_tab = IRect { x0: x, y0: 4, x1: x + BUTTON, y1: TABS };
     let b = |i: i32| IRect { x0: 4 + i * BUTTON, y0: TABS + 2, x1: 4 + (i + 1) * BUTTON, y1: TOP as i32 - 4 };
     let field = IRect { x0: 8 + 3 * BUTTON, y0: TABS + 4, x1: (w - 8).max(8 + 3 * BUTTON), y1: TOP as i32 - 6 };
-    Places { tabs, new_tab, buttons: [b(0), b(1), b(2)], field }
+    let star = IRect { x0: field.x1 - BUTTON, ..field };
+    Places { tabs, new_tab, buttons: [b(0), b(1), b(2)], field, star }
 }
 
 /// A part of the band under the pointer.
@@ -73,6 +78,7 @@ pub enum Hit {
     Forward,
     Reload,
     Field,
+    Star,
 }
 
 /// The width of the close cross at the right of a tab.
@@ -86,7 +92,7 @@ impl Places {
         if let Some(i) = self.tabs.iter().position(on) {
             return Some(if x >= self.tabs[i].x1 - CROSS { Hit::Close(i) } else { Hit::Tab(i) });
         }
-        let parts = [(self.new_tab, Hit::NewTab), (self.buttons[0], Hit::Back), (self.buttons[1], Hit::Forward), (self.buttons[2], Hit::Reload), (self.field, Hit::Field)];
+        let parts = [(self.new_tab, Hit::NewTab), (self.buttons[0], Hit::Back), (self.buttons[1], Hit::Forward), (self.buttons[2], Hit::Reload), (self.star, Hit::Star), (self.field, Hit::Field)];
         parts.into_iter().find(|(r, _)| on(r)).map(|(_, h)| h)
     }
 }
@@ -148,6 +154,21 @@ fn reload(out: &mut Out, r: IRect) {
     poly(out, &[(ex - 4.0, ey - 1.0), (ex + 3.0, ey - 5.0), (ex + 2.0, ey + 3.0)], DIM);
 }
 
+/// A five-point star: filled for a bookmark, an outline otherwise.
+fn star(out: &mut Out, r: IRect, filled: bool) {
+    let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0 + 0.5);
+    let pts = |ro: f32| -> Vec<(f32, f32)> {
+        (0..10).map(|i| {
+            let (a, d) = ((-90.0 + i as f32 * 36.0f32).to_radians(), if i % 2 == 0 { ro } else { ro * 0.45 });
+            (cx + d * a.cos(), cy + d * a.sin())
+        }).collect()
+    };
+    poly(out, &pts(7.5), if filled { LOAD } else { DIM });
+    if !filled {
+        poly(out, &pts(5.5), FIELD);
+    }
+}
+
 /// Draw the band into `out`, which is the band only: `TOP` CSS pixels high.
 pub fn draw(out: &mut Out, glyphs: &mut Glyphs, bar: &Bar) {
     let w = (out.canvas.width as f32 / out.scale).round() as i32;
@@ -185,7 +206,9 @@ pub fn draw(out: &mut Out, glyphs: &mut Glyphs, bar: &Bar) {
         }
         None => {}
     }
-    put(out, glyphs, p.field, tx as f32, row(p.field), &m, INK, bar.url);
+    let text = IRect { x1: p.star.x0, ..p.field };
+    put(out, glyphs, text, tx as f32, row(text), &m, INK, bar.url);
+    star(out, p.star, bar.marked);
     out.fill(IRect { x0: 0, y0: TOP as i32 - 1, x1: w, y1: TOP as i32 }, LINE);
     let part = match bar.load {
         Load::Done => 0,

@@ -10,6 +10,7 @@
 //! <profile>/caches.bin    the Cache API caches of all origins (`cache_store.rs`)
 //! <profile>/idb/*.log      the IndexedDB log of each origin (`browser_idb_log.rs`)
 //! <profile>/session.bin    the tabs of the window (`shell.rs`), for a restore after a restart or a crash
+//! <profile>/bookmarks.bin  the bookmarks: URL and title of each
 //!
 //! file    = 8 bytes magic, payload, u32 CRC-32 of the bytes before it
 //! cookies = u32 count, (str name, str value, str domain, str path, u8 flags, u8 same site, f64 expires ms or NaN)*
@@ -53,6 +54,7 @@ const PERMS: (&str, &[u8; 8]) = ("permissions.bin", b"barepm01");
 const SW: (&str, &[u8; 8]) = ("sw.bin", b"baresw01");
 const CACHES: (&str, &[u8; 8]) = ("caches.bin", b"barecs01");
 const SESSION: (&str, &[u8; 8]) = ("session.bin", b"baress01");
+const BOOKMARKS: (&str, &[u8; 8]) = ("bookmarks.bin", b"barebm01");
 
 /// The tabs of a window: the index of the current tab, and the URL and the name of each tab.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -195,6 +197,19 @@ impl Profile {
         let mut out = (t.cur as u32).to_le_bytes().to_vec();
         put_pairs(&mut out, &t.tabs);
         self.write(SESSION, out)
+    }
+
+    /// The bookmarks: URL and title. A missing or damaged file gives none.
+    pub fn load_bookmarks(&self) -> Vec<(String, String)> {
+        let Some(b) = self.read(BOOKMARKS).ok().flatten() else { return Vec::new() };
+        let mut r = Reader(&b);
+        r.pairs().filter(|_| r.0.is_empty()).unwrap_or_default()
+    }
+
+    pub fn save_bookmarks(&self, list: &[(String, String)]) -> Result<(), String> {
+        let mut out = Vec::new();
+        put_pairs(&mut out, list);
+        self.write(BOOKMARKS, out)
     }
 
     fn damaged(&self, name: &str) -> String {
