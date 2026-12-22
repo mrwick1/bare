@@ -453,6 +453,8 @@ fn alive(stream: &Stream) -> bool {
 
 impl Client {
     pub fn new() -> Client {
+        // Every verified TLS chain asks the CRL of its leaf from now on (`revocation.rs`).
+        bare_tls::crl::set_check(crate::revocation::check);
         Client { tape: replay::Tape::from_env(), ..Client::default() }
     }
 
