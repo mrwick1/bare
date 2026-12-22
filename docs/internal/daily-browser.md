@@ -9,8 +9,8 @@ Each milestone is done only when its check passes. The check output goes in the 
 | M1 HiDPI                | Sharp text at scale 2 and 1.5 (`wp_fractional_scale_v1`)                                                        | A screenshot at each scale; the glyph edges are not blurred                     | Done        |
 | M2 Minimal chrome       | Address bar (URL or search), tab strip, back, forward, reload, loading bar, mouse. Vim keys stay                | Open 5 sites with the mouse only                                                | Done        |
 | M3 Profile              | History with search, bookmarks, tab restore after a restart or a crash, file upload picker (XDG portal)         | `kill -9`, restart: the tabs come back                                          | Done        |
-| M4 Safety               | HSTS with the preload list, certificate revocation checks, seccomp and Landlock sandbox around the page process | The HSTS and revoked badssl.com pages fail; the sandbox blocks a test file read | In progress |
-| M5 Audio and video      | H.264, VP9 and AV1 with AAC and Opus, MSE, audio through PipeWire                                               | A YouTube video plays 60 s with sound; seek works. CPU and RSS against Chrome   | Not started |
+| M4 Safety               | HSTS with the preload list, certificate revocation checks, seccomp and Landlock sandbox around the page process | The HSTS and revoked badssl.com pages fail; the sandbox blocks a test file read | Done        |
+| M5 Audio and video      | H.264, VP9 and AV1 with AAC and Opus, MSE, audio through PipeWire                                               | A YouTube video plays 60 s with sound; seek works. CPU and RSS against Chrome   | In progress |
 | M6 Ad and tracker block | EasyList-style rules                                                                                            | Fewer requests and lower RSS on 5 news sites                                    | Not started |
 | M7 Ship                 | AppImage and AUR package, update check, crash report file                                                       | Install on a clean user account, then do the M2 check                           | Not started |
 
@@ -78,7 +78,7 @@ Check, file picker (offstage screen, a private session bus with `xdg-desktop-por
 
 Open bugs: a file input draws as an empty box, with no button and no file name (filed).
 
-Next step: M4.
+Next step: M5.
 
 ## M4 Safety
 
@@ -102,8 +102,22 @@ Real-window check, part 1 (nested Hyprland, 2026-12-22):
 
 - HSTS: a window opened `https://hsts.badssl.com/`. The next window opened `http://hsts.badssl.com/`, was upgraded to `https://` and showed "HSTS is working." This needed the fix #1354: the first page of a window did not have the saved hosts.
 - Revocation: `https://revoked.badssl.com/` shows "This page did not load / network error: the certificate is revoked". Before this PR the window was blank (bug filed: "A failed page load in the window shows a blank page with no reason").
-- Sandbox: not built.
+- Sandbox: see part 2.
 
-The owner chose sandbox A, the whole process (2026-12-22). Step 6a: the Landlock call (#1356). Step 6b: seccomp (this PR).
+The owner chose sandbox A, the whole process (2026-12-22). Step 6a: the Landlock call (#1356). Step 6b: seccomp (#1357). Step 6c: the call in `main` (this PR).
 
-Next step: step 6c, the call in `main` and the real-window check.
+Real-window check, part 2 (offstage screen, 2026-12-22): `file:///…/secret.html` outside the sandbox shows "This page did not load / the file cannot be opened". A file in `~/Documents` loads. With `BARE_NO_SANDBOX=1` the same secret file loads. `NoNewPrivs: 1`, `Seccomp: 2`. The CRL and HTTP caches are written under the sandbox. Detail: [progress/2026-12-22-sandbox-window.md](progress/2026-12-22-sandbox-window.md).
+
+M4 is done. Limits: the sandbox covers the whole process, not a page process (owner's choice). Uploads work only from `Documents`, `Pictures`, `Desktop`, `Videos`, `Music` and the download folder.
+
+Bug "Ctrl+L then Ctrl+V appends the paste to the old URL instead of replacing it": fixed in [progress/2026-12-22-address-paste.md](progress/2026-12-22-address-paste.md).
+
+Next step: M5.
+
+## M5 Audio and video
+
+Design: [design-media.md](design-media.md). The owner chose the FFmpeg of the system, loaded at run time (2026-12-22).
+
+Done: step 1, the design (#1361). Step 2, video decode in `bare-media` (#1362). Step 3, audio decode and output (#1363). Step 4, the fMP4 parser (this PR).
+
+Next step: step 5, the WebM parser.

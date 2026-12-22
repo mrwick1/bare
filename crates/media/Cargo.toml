@@ -1,0 +1,9 @@
+# Audio and video: the decoders of the system FFmpeg, opened at run time (`docs/internal/design-media.md`).
+[package]
+name = "bare-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bare-os = { path = "../os" }
