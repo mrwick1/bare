@@ -309,6 +309,7 @@ mod browser_web_navigator_tests;
 #[cfg(test)]
 mod resources_fetch_metadata_tests;
 mod browser_broadcast;
+mod browser_mse;
 mod browser_perf;
 mod browser_html;
 mod browser_html_members;
@@ -496,6 +497,8 @@ mod images_blob_url_tests;
 mod browser_media_tests;
 #[cfg(test)]
 mod browser_chardata_ifaces_tests;
+#[cfg(test)]
+mod browser_mse_source_tests;
 #[cfg(test)]
 mod browser_elements_tests;
 #[cfg(test)]

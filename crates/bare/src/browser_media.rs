@@ -122,11 +122,13 @@ struct M<E: Eng> {
     pending: Vec<bare_js_api::Persistent>,
     /// Promises that a `pause()` took and a task rejects.
     aborting: Vec<bare_js_api::Persistent>,
+    /// The attached `MediaSource` (`browser_mse.rs`). A root.
+    source: Option<E::Obj>,
 }
 
 impl<E: Eng> M<E> {
     fn new(muted: bool) -> M<E> {
-        M { ns: EMPTY_NS, paused: true, suspended: false, eager: false, muted, volume: 1.0, rate: 1.0, default_rate: 1.0, time: 0.0, epoch: 0, current_src: String::new(), message: FORMAT, error: None, pending: Vec::new(), aborting: Vec::new() }
+        M { ns: EMPTY_NS, paused: true, suspended: false, eager: false, muted, volume: 1.0, rate: 1.0, default_rate: 1.0, time: 0.0, epoch: 0, current_src: String::new(), message: FORMAT, error: None, pending: Vec::new(), aborting: Vec::new(), source: None }
     }
 }
 
@@ -153,6 +155,7 @@ pub(crate) fn roots<E: Eng>(d: &Dom<E>, out: &mut Roots<'_, '_, E>) {
         out.extend([m.media, m.audio, m.video, m.ranges, m.error].into_iter().chain(m.ctors).map(E::obj_raw));
         for s in d.media.st.borrow().values() {
             out.extend(s.error.map(E::obj_raw));
+            out.extend(s.source.map(E::obj_raw));
         }
     }
 }
@@ -823,6 +826,9 @@ fn load_algorithm<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, n: NodeId) -> Res<'
             with(d, n, |m| m.rate = m.default_rate);
             queue_event_s(d, s, n, RATECHANGE)?;
         }
+        if let Some(o) = with(d, n, |m| m.source.take()) {
+            lift::<E, _>(s, crate::browser_mse::detach(d, o))?;
+        }
         with(d, n, |m| {
             m.error = None;
             m.ns = NO_SOURCE_NS;
@@ -1000,9 +1006,17 @@ fn start<E: Eng>(d: &Dom<E>, it: &mut E::Vm, n: NodeId, epoch: u32) -> R<E, ()> 
     d.media_fire(it, n, LOADSTART)?;
     let idle = with(d, n, |m| m.suspended);
     // A handler of `loadstart` may have run the load algorithm: the failure belongs to the old load.
-    if with(d, n, |m| m.epoch) == epoch {
-        queue(d, n, if idle { SUSPEND } else { FAIL }, 0.0)?;
+    if with(d, n, |m| m.epoch) != epoch {
+        return Ok(());
     }
+    // A `MediaSource` URL attaches the object: the load goes on.
+    if !idle && let Some(o) = crate::browser_web::blob_url_obj(d, &with(d, n, |m| m.current_src.clone()))
+        && crate::browser_mse::attach(d, o)?
+    {
+        with(d, n, |m| m.source = Some(o));
+        return Ok(());
+    }
+    queue(d, n, if idle { SUSPEND } else { FAIL }, 0.0)?;
     Ok(())
 }
 
