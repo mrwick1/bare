@@ -147,6 +147,8 @@ pub struct Shell {
     history: crate::visit_log::History,
     /// The suggestions of the address bar: the text they are for, the URL and the title of each, and the pick.
     suggest: (String, Vec<(String, String)>, Option<usize>),
+    /// The bookmarks (`bookmarks.bin`): URL and title, in the order they were added.
+    bookmarks: Vec<(String, String)>,
     /// Is the chrome band shown, and the load state that it shows?
     chrome: bool,
     load: shell_chrome::Load,
@@ -164,7 +166,8 @@ impl Shell {
         crate::agent::set_policy(false, None);
         let profile = saver.as_ref().map(|s| s.profile().clone());
         let history = profile.as_ref().map_or_else(crate::visit_log::History::in_memory, crate::visit_log::History::open);
-        Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, suggest: Default::default(), size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
+        let bookmarks = profile.as_ref().map(crate::profile::Profile::load_bookmarks).unwrap_or_default();
+        Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, suggest: Default::default(), bookmarks, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
     }
 
     /// Every page calls `wake` when a job ends, so the window loop sleeps until then (`Page::wake_on_done`).
@@ -223,7 +226,8 @@ impl Shell {
         let url = self.pages[self.cur].url();
         let edit = (self.keys.bar && self.keys.mode == Mode::Command).then_some((self.keys.caret, self.keys.fresh));
         let url = if edit.is_some() { self.keys.line.clone() } else { url };
-        let bar = shell_chrome::Bar { tabs: &tabs, cur: self.cur, url: &url, load: self.load, edit };
+        let marked = self.is_bookmark();
+        let bar = shell_chrome::Bar { tabs: &tabs, cur: self.cur, url: &url, marked, load: self.load, edit };
         let canvas = &mut bare_paint::canvas::Canvas::over(self.size.0, self.band(), out);
         shell_chrome::draw(&mut shell_draw::Out { canvas, scale: self.scale }, &mut self.painter.glyphs, &bar);
     }
@@ -253,7 +257,33 @@ impl Shell {
     /// Keep the tabs in `profile` (the shell takes the profile of the saver of its first page; a test gives one).
     #[cfg(test)]
     pub(crate) fn use_profile(&mut self, profile: crate::profile::Profile) {
+        self.bookmarks = profile.load_bookmarks();
         self.profile = Some(profile);
+    }
+
+    /// The current page is a bookmark.
+    pub(crate) fn is_bookmark(&mut self) -> bool {
+        let url = self.pages[self.cur].url();
+        self.bookmarks.iter().any(|b| b.0 == url)
+    }
+
+    /// Add the current page to the bookmarks, or remove it, and write the file.
+    fn toggle_bookmark(&mut self) {
+        let url = self.pages[self.cur].url();
+        if !url.starts_with("http") {
+            return self.say("only web pages can be bookmarks".to_string());
+        }
+        let n = self.bookmarks.len();
+        self.bookmarks.retain(|b| b.0 != url);
+        if self.bookmarks.len() == n {
+            let title = self.page().title();
+            self.bookmarks.push((url, title));
+        }
+        if let Some(p) = &self.profile
+            && let Err(e) = p.save_bookmarks(&self.bookmarks)
+        {
+            self.say(e);
+        }
     }
 
     /// The visits of all tabs.
@@ -266,7 +296,13 @@ impl Shell {
         let open = self.chrome && self.keys.bar && self.keys.mode == Mode::Command && !self.keys.fresh;
         let line = if open { self.keys.line.as_str() } else { "" };
         if line != self.suggest.0 {
-            let list = self.history.search(line, 8).into_iter().map(|e| (e.url.clone(), e.title.clone())).collect();
+            // Bookmarks first, then the history without them.
+            let words: Vec<String> = line.split_whitespace().map(str::to_lowercase).collect();
+            let hit = |b: &&(String, String)| !words.is_empty() && words.iter().all(|w| b.0.to_lowercase().contains(w) || b.1.to_lowercase().contains(w));
+            let mut list: Vec<(String, String)> = self.bookmarks.iter().filter(hit).take(8).cloned().collect();
+            let rest: Vec<_> = self.history.search(line, 8).into_iter().filter(|e| !list.iter().any(|b| b.0 == e.url)).map(|e| (e.url.clone(), e.title.clone())).collect();
+            list.extend(rest);
+            list.truncate(8);
             self.suggest = (line.to_string(), list, None);
         }
     }
@@ -709,6 +745,7 @@ impl Shell {
                 let url = self.page().url().unwrap_or_else(|| self.pages[self.cur].asked.clone());
                 self.keys.address(if url == "about:blank" { "" } else { &url });
             }
+            Act::Bookmark => self.toggle_bookmark(),
             Act::NewTab => match self.open("about:blank", true) {
                 Ok(()) => self.keys.address(""),
                 Err(e) => self.say(e),
@@ -738,6 +775,7 @@ impl Shell {
             (Hit::Forward, _) => self.act(Act::Forward, ctl),
             (Hit::Reload, _) => self.act(Act::Reload, ctl),
             (Hit::Field, _) => self.act(Act::Address, ctl),
+            (Hit::Star, _) => self.act(Act::Bookmark, ctl),
         }
         self.sync(ctl, true);
     }

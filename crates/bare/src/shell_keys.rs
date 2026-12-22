@@ -98,6 +98,8 @@ pub enum Act {
     Address,
     /// Open a blank page and start the address bar (Ctrl+T).
     NewTab,
+    /// Add the current page to the bookmarks, or remove it (Ctrl+D).
+    Bookmark,
     /// Move the pick in the suggestions of the address bar: down (`1`) or up (`-1`).
     Suggest(i32),
     /// The find line ended with Enter.
@@ -210,6 +212,7 @@ impl Keys {
         Some(match k.key {
             "l" | "L" => Act::Address,
             "t" | "T" => Act::NewTab,
+            "d" | "D" => Act::Bookmark,
             "w" | "W" => Act::ClosePage,
             "r" | "R" => Act::Reload,
             "Tab" | "PageDown" => Act::NextPage,

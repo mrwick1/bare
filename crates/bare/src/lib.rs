@@ -99,6 +99,8 @@ mod visit_log_tests;
 #[cfg(test)]
 mod shell_suggest_tests;
 #[cfg(test)]
+mod shell_bookmark_tests;
+#[cfg(test)]
 mod shell_keys_tests;
 #[cfg(test)]
 mod shell_modes_tests;
