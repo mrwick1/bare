@@ -5,6 +5,8 @@
 //! the browser's sheet. `of` gives the declarations as text, like a `style=""` attribute, and the cascade reads them
 //! the same way. A cell reads `cellpadding` and `border` of the table around it (the table, and up to three levels
 //! above the cell: `td`, `tr`, `tbody`). `<img width height>` gives its size, `<iframe width height>` gives its size (300 by 150 with no attribute), and `<canvas width height>` the size of its box. Only elements of a page that has a `<table>` are looked at.
+//! A page with no doctype is in quirks mode (the same test as `document.compatMode`): there a `table` resets `text-align`, so a
+//! `<center>` around a table does not center the text of its cells (HTML standard, "Rendering", tables in quirks mode).
 //! An `<svg>` gives its size (`width`, `height`, `viewBox`), and the shapes of an SVG give `fill` and `stroke`: only elements of a page that has an `<svg>` are looked at.
 
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
@@ -34,6 +36,7 @@ pub struct Hints {
     align: Option<Atom>,
     valign: Option<Atom>,
     nowrap: Option<Atom>,
+    quirks: bool,
 }
 
 impl Hints {
@@ -72,6 +75,7 @@ impl Hints {
             align: a("align"),
             valign: a("valign"),
             nowrap: a("nowrap"),
+            quirks: !doc.children(doc.root()).any(|n| matches!(doc.data(n), NodeData::Doctype(_))),
         })
     }
 
@@ -127,6 +131,9 @@ impl Hints {
                 Some("left") => out.push_str("float:left;"),
                 Some("right") => out.push_str("float:right;"),
                 _ => {}
+            }
+            if self.quirks {
+                out.push_str("text-align:start;");
             }
         } else if Some(name) == self.td || Some(name) == self.th {
             size(&mut out, "width", attr(self.width, node));
@@ -247,9 +254,9 @@ mod tests {
     use super::*;
     use bare_html::tree::parse;
 
-    /// The hint of the element with this `id`.
+    /// The hint of the element with this `id`, in a page with a doctype (no quirks mode).
     fn hint(html: &str, id: &str) -> Option<String> {
-        let doc = parse(html);
+        let doc = parse(&format!("<!DOCTYPE html>{html}"));
         let hints = Hints::new(&doc)?;
         let mut stack = vec![doc.root()];
         while let Some(n) = stack.pop() {

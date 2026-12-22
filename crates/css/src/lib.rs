@@ -22,6 +22,8 @@ mod calc_infinity_tests;
 #[cfg(test)]
 mod env_tests;
 #[cfg(test)]
+mod hints_quirks_tests;
+#[cfg(test)]
 mod shadow_tests;
 #[cfg(test)]
 mod transform_origin_tests;
