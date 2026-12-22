@@ -40,7 +40,7 @@ use crate::record::{self, Record, RecordLayer};
 use crate::sha256::sha256;
 use crate::sha384::sha384;
 use crate::trust_store::{self, TrustStore};
-use crate::{ecc, random, rsa, verify, x25519, x509};
+use crate::{crl, ecc, random, rsa, verify, x25519, x509};
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::{Arc, Mutex};
@@ -264,8 +264,15 @@ struct Roots<'a>(&'a TrustStore);
 
 impl ChainVerifier for Roots<'_> {
     fn verify_chain(&self, chain: &[&[u8]], host: &str, now: i64) -> Result<(), String> {
-        verify::verify_server_chain(chain, self.0, host, now).map(|_| ()).map_err(|e| e.to_string())
+        revocation(verify::verify_server_chain(chain, self.0, host, now), now)
     }
+}
+
+/// Map a path result to the verifier answer, and ask the revocation check of [`crl::set_check`]
+/// about a verified leaf.
+fn revocation(r: Result<verify::VerifiedPeer<'_>, verify::Error>, now: i64) -> Result<(), String> {
+    let peer = r.map_err(|e| e.to_string())?;
+    crl::run_check(&peer, now)
 }
 
 /// `Roots` for the roots of the OS. A root can be missing because the OS has not downloaded it yet
@@ -280,23 +287,23 @@ static REFRESHED: Mutex<Option<Arc<TrustStore>>> = Mutex::new(None);
 
 impl ChainVerifier for OsRoots<'_> {
     fn verify_chain(&self, chain: &[&[u8]], host: &str, now: i64) -> Result<(), String> {
-        let first = verify::verify_server_chain(chain, self.0, host, now).map(|_| ());
+        let first = verify::verify_server_chain(chain, self.0, host, now);
         if !matches!(first, Err(verify::Error::NoIssuer)) {
-            return first.map_err(|e| e.to_string());
+            return revocation(first, now);
         }
         let cached = REFRESHED.lock().ok().and_then(|g| g.clone());
         if let Some(r) = cached {
-            let second = verify::verify_server_chain(chain, &r, host, now).map(|_| ());
+            let second = verify::verify_server_chain(chain, &r, host, now);
             if !matches!(second, Err(verify::Error::NoIssuer)) {
-                return second.map_err(|e| e.to_string());
+                return revocation(second, now);
             }
         }
         if bare_os::trust::fetch_missing_root(chain).is_err() {
-            return first.map_err(|e| e.to_string());
+            return revocation(first, now);
         }
-        let Ok((fresh, _)) = trust_store::load_system() else { return first.map_err(|e| e.to_string()) };
+        let Ok((fresh, _)) = trust_store::load_system() else { return revocation(first, now) };
         let fresh = Arc::new(fresh);
-        let r = verify::verify_server_chain(chain, &fresh, host, now).map(|_| ()).map_err(|e| e.to_string());
+        let r = revocation(verify::verify_server_chain(chain, &fresh, host, now), now);
         if let Ok(mut g) = REFRESHED.lock() {
             *g = Some(fresh);
         }

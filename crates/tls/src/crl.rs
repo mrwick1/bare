@@ -224,3 +224,22 @@ pub fn distribution_point<'a>(c: &Certificate<'a>) -> Option<&'a str> {
     }
     None
 }
+
+/// A revocation check for a verified leaf and the certificate that signed it, at Unix time
+/// `now`. `Err` is the reason to refuse the connection.
+pub type Check = fn(leaf: &Certificate<'_>, issuer: &Certificate<'_>, now: i64) -> Result<(), String>;
+
+static CHECK: std::sync::OnceLock<Check> = std::sync::OnceLock::new();
+
+/// Set the revocation check that every verified chain runs (the network layer sets one that
+/// fetches CRLs). The first call wins. With no check set, no chain is checked.
+pub fn set_check(f: Check) {
+    let _ = CHECK.set(f);
+}
+
+/// Run the check of [`set_check`]. A leaf that an anchor signed is not checked.
+pub(crate) fn run_check(peer: &verify::VerifiedPeer<'_>, now: i64) -> Result<(), String> {
+    let (Some(check), Some(der)) = (CHECK.get(), peer.leaf_issuer()) else { return Ok(()) };
+    let issuer = x509::parse(der).map_err(|_| "the issuer did not parse".to_string())?;
+    check(peer.leaf(), &issuer, now)
+}

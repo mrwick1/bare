@@ -19,6 +19,9 @@ pub mod parallel;
 #[cfg(test)]
 mod parallel_wake_tests;
 pub mod replay;
+mod revocation;
+#[cfg(test)]
+mod revocation_tests;
 pub mod routes;
 #[cfg(test)]
 mod routes_tests;

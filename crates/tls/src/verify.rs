@@ -105,6 +105,8 @@ pub struct VerifiedPeer<'a> {
     /// `PublicKey::Ec`, checked to be on the curve, or `PublicKey::Rsa`.
     key: PublicKey<'a>,
     path_certs: usize,
+    /// The peer certificate that signed the leaf. `None` when an anchor signed it.
+    leaf_issuer: Option<&'a [u8]>,
 }
 
 impl<'a> VerifiedPeer<'a> {
@@ -118,6 +120,11 @@ impl<'a> VerifiedPeer<'a> {
     /// Certificates on the path, leaf and anchor included.
     pub fn path_certs(&self) -> usize {
         self.path_certs
+    }
+    /// The DER of the peer certificate whose signature on the leaf was checked on the path.
+    /// `None` when a trust anchor signed the leaf.
+    pub fn leaf_issuer(&self) -> Option<&'a [u8]> {
+        self.leaf_issuer
     }
 }
 
@@ -256,6 +263,8 @@ struct Search<'a, 'r> {
     sigs: usize,
     /// The most recent reason a candidate was rejected.
     why: Error,
+    /// The chain index of the peer certificate that signed the leaf on the found path.
+    leaf_issuer: Option<usize>,
 }
 
 impl<'a> Search<'a, '_> {
@@ -309,6 +318,9 @@ impl<'a> Search<'a, '_> {
                 && self.link(cur, &c, depth)
                 && let Some(n) = self.find(&c, j, depth + 1)
             {
+                if depth == 0 {
+                    self.leaf_issuer = Some(j);
+                }
                 return Some(n);
             }
         }
@@ -355,10 +367,11 @@ pub fn verify_server_chain<'a>(
         now,
         sigs: 0,
         why: Error::NoIssuer,
+        leaf_issuer: None,
     };
     s.parsed[0] = Some(Some(leaf));
     match s.find(&leaf, 0, 0) {
-        Some(path_certs) => Ok(VerifiedPeer { leaf, key: leaf.public_key, path_certs }),
+        Some(path_certs) => Ok(VerifiedPeer { leaf, key: leaf.public_key, path_certs, leaf_issuer: s.leaf_issuer.map(|j| chain[j]) }),
         None => Err(s.why),
     }
 }
@@ -781,7 +794,7 @@ mod tests {
         for key in ["rsa2048", "rsa4096"] {
             let der = unhex(fields("key", key, None)[2]);
             let k = rsa::PublicKey::from_pkcs1(&der).unwrap();
-            let peer = VerifiedPeer { leaf, key: PublicKey::Rsa(k), path_certs: 2 };
+            let peer = VerifiedPeer { leaf, key: PublicKey::Rsa(k), path_certs: 2, leaf_issuer: None };
             for (scheme, code) in [("0804", hello::RSA_PSS_RSAE_SHA256), ("0805", hello::RSA_PSS_RSAE_SHA384)] {
                 let f = fields("cv", key, Some(scheme));
                 let (th, sig) = (unhex(f[3]).try_into().unwrap(), unhex(f[4]));

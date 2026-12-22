@@ -33,3 +33,5 @@ pub mod random;
 mod sha256_x86;
 #[cfg(test)]
 mod crl_tests;
+#[cfg(test)]
+mod crl_peer_tests;
