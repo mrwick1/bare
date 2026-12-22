@@ -256,6 +256,20 @@ impl<E: Eng> Dom<E> {
 
     /// The activation behavior of `t`, reading its state now.
     pub(crate) fn activate(&self, it: &mut E::Vm, t: NodeId) -> R<E, ()> {
+        let ask = {
+            let doc = self.doc.borrow();
+            (tag_is(&doc, t, &["input"]) && nd::input_kind(&doc, t) == "file").then(|| crate::agent::FileAsk {
+                node: t,
+                multiple: doc.find_atom("multiple").is_some_and(|a| doc.attr(t, a).is_some()),
+                accept: doc.find_atom("accept").and_then(|a| doc.attr(t, a)).unwrap_or_default().to_string(),
+            })
+        };
+        if let Some(ask) = ask {
+            if !self.is_disabled_control(it, t)? {
+                crate::agent::ask_files(ask);
+            }
+            return Ok(());
+        }
         // 0: nothing, 1: submit, 2: reset
         let act = {
             let doc = self.doc.borrow();

@@ -10,6 +10,20 @@ pub mod metrics;
 pub mod pages;
 #[cfg(target_os = "linux")]
 pub mod portal;
+/// The file dialog: see the Linux `portal.rs`. Other systems have none yet.
+#[cfg(not(target_os = "linux"))]
+pub mod portal {
+    #[derive(Debug, Clone, Default)]
+    pub struct Pick {
+        pub title: String,
+        pub multiple: bool,
+        pub filters: Vec<(String, Vec<(u32, String)>)>,
+    }
+
+    pub fn open_files(_: &Pick) -> Result<Vec<std::path::PathBuf>, String> {
+        Err("no file dialog on this system".into())
+    }
+}
 pub mod random;
 pub mod scheme;
 pub mod slab;
