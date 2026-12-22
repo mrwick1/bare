@@ -48,6 +48,7 @@ pub mod agent;
 pub mod page;
 mod page_frame;
 pub mod shell;
+pub mod visit_log;
 pub mod shell_keys;
 mod shell_page;
 mod shell_draw;
@@ -93,6 +94,8 @@ mod shell_chrome_tests;
 mod shell_address_tests;
 #[cfg(test)]
 mod shell_session_tests;
+#[cfg(test)]
+mod visit_log_tests;
 #[cfg(test)]
 mod shell_keys_tests;
 #[cfg(test)]

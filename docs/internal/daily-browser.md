@@ -68,10 +68,10 @@ Steps:
 7. A click on a file input opens the portal.
 8. Real-window check.
 
-Done: step 1 (#1338), step 2 (this PR).
+Done: step 1 (#1338), step 2 (#1340), step 3 (this PR).
 
 Check, tab restore (offstage screen): 3 tabs opened with the mouse, the second one current, `kill -9`, then `bare --window` with no URL. The same 3 tabs came back with the second one current; the tab strip was pixel-identical. A click on a restored tab loaded it. See [2026-12-22-session-restore.md](progress/2026-12-22-session-restore.md).
 
 Open bugs: none yet.
 
-Next step: step 3.
+Next step: step 4.
