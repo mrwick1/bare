@@ -91,6 +91,36 @@ impl Places {
     }
 }
 
+/// The height of a row of the suggestions.
+const ROW: i32 = 30;
+
+/// Row `i` of the suggestions, in window CSS pixels: under the address field, over the page.
+pub fn suggest_rect(field: IRect, i: usize) -> IRect {
+    let y = TOP as i32 + i as i32 * ROW;
+    IRect { x0: field.x0, y0: y, x1: field.x1, y1: y + ROW }
+}
+
+/// Draw the suggestions (URL and title) under the field, on the page canvas (its top is at `TOP`). `pick` is filled.
+pub fn draw_suggest(out: &mut Out, glyphs: &mut Glyphs, field: IRect, list: &[(String, String)], pick: Option<usize>) {
+    let m = Metrics::new(SIZE, Face::Sans);
+    for (i, (url, title)) in list.iter().enumerate() {
+        let r = suggest_rect(field, i);
+        let r = IRect { y0: r.y0 - TOP as i32, y1: r.y1 - TOP as i32, ..r };
+        out.fill(r, if pick == Some(i) { SELECT } else { TOOLS });
+        out.fill(IRect { y0: r.y1 - 1, ..r }, LINE);
+        let y = r.y0 + ((ROW as f32 - m.normal_line_height()) / 2.0) as i32;
+        let tw = if title.is_empty() { 0 } else { (width(&m, title).ceil() as i32).min((r.x1 - r.x0) / 2) };
+        put(out, glyphs, IRect { x1: r.x0 + 10 + tw, ..r }, (r.x0 + 10) as f32, y, &m, INK, title);
+        let ux = r.x0 + 10 + tw + if tw > 0 { 16 } else { 0 };
+        put(out, glyphs, IRect { x0: ux, ..r }, ux as f32, y, &m, LOAD, url);
+    }
+    if !list.is_empty() {
+        let y1 = suggest_rect(field, list.len() - 1).y1 - TOP as i32;
+        out.fill(IRect { x0: field.x0, y0: 0, x1: field.x0 + 1, y1 }, LINE);
+        out.fill(IRect { x0: field.x1 - 1, y0: 0, x1: field.x1, y1 }, LINE);
+    }
+}
+
 /// A closed contour of `Out` CSS points in device pixels, for `fill_poly`.
 fn poly(out: &mut Out, pts: &[(f32, f32)], color: u32) {
     let s = out.scale;

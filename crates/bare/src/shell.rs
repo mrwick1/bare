@@ -145,6 +145,8 @@ pub struct Shell {
     session: Session,
     /// The visits of all tabs (`visit_log.rs`).
     history: crate::visit_log::History,
+    /// The suggestions of the address bar: the text they are for, the URL and the title of each, and the pick.
+    suggest: (String, Vec<(String, String)>, Option<usize>),
     /// Is the chrome band shown, and the load state that it shows?
     chrome: bool,
     load: shell_chrome::Load,
@@ -162,7 +164,7 @@ impl Shell {
         crate::agent::set_policy(false, None);
         let profile = saver.as_ref().map(|s| s.profile().clone());
         let history = profile.as_ref().map_or_else(crate::visit_log::History::in_memory, crate::visit_log::History::open);
-        Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
+        Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, suggest: Default::default(), size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
     }
 
     /// Every page calls `wake` when a job ends, so the window loop sleeps until then (`Page::wake_on_done`).
@@ -257,6 +259,39 @@ impl Shell {
     /// The visits of all tabs.
     pub fn history(&self) -> &crate::visit_log::History {
         &self.history
+    }
+
+    /// Search the history again when the text of the address bar changed. The URL that the bar starts with lists nothing.
+    fn update_suggest(&mut self) {
+        let open = self.chrome && self.keys.bar && self.keys.mode == Mode::Command && !self.keys.fresh;
+        let line = if open { self.keys.line.as_str() } else { "" };
+        if line != self.suggest.0 {
+            let list = self.history.search(line, 8).into_iter().map(|e| (e.url.clone(), e.title.clone())).collect();
+            self.suggest = (line.to_string(), list, None);
+        }
+    }
+
+    /// The URLs that the address bar suggests now.
+    #[cfg(test)]
+    pub(crate) fn suggestions(&mut self) -> Vec<String> {
+        self.update_suggest();
+        self.suggest.1.iter().map(|s| s.0.clone()).collect()
+    }
+
+    /// The place of suggestion `i` in the window, in CSS pixels.
+    pub(crate) fn suggestion_rect(&mut self, i: usize) -> Option<bare_paint::canvas::IRect> {
+        self.update_suggest();
+        let field = shell_chrome::places((self.size.0 as f32 / self.scale).round() as i32, self.pages.len()).field;
+        (i < self.suggest.1.len()).then(|| shell_chrome::suggest_rect(field, i))
+    }
+
+    /// Open suggestion `i` in the current tab and end the bar.
+    fn take_suggestion(&mut self, i: usize) {
+        let url = self.suggest.1[i].0.clone();
+        self.keys.reset();
+        self.keys.bar = false;
+        self.update_suggest();
+        self.navigate(Some(&url));
     }
 
     /// Start the address bar, empty (a window that opens on a blank page).
@@ -656,6 +691,18 @@ impl Shell {
                 self.page().touched();
             }
             Act::Run(line) => self.run(&line, ctl),
+            Act::Go(_) if self.suggest.2.is_some() => {
+                let i = self.suggest.2.unwrap_or(0);
+                self.take_suggestion(i);
+            }
+            Act::Suggest(d) => {
+                self.update_suggest();
+                let n = self.suggest.1.len() as i32;
+                // The pick walks the rows and the typed text (none), around.
+                let at = self.suggest.2.map_or(n, |i| i as i32);
+                let next = (at + d).rem_euclid(n + 1);
+                self.suggest.2 = (next < n).then_some(next as usize);
+            }
             Act::Go(text) if text.trim().is_empty() => {}
             Act::Go(text) => self.navigate(Some(&shell_keys::url_of(&text))),
             Act::Address => {
@@ -747,6 +794,12 @@ impl App for Shell {
                 drew = true;
             }
             self.draw_band(band);
+            self.update_suggest();
+            if !self.suggest.1.is_empty() {
+                let field = shell_chrome::places((w as f32 / self.scale).round() as i32, self.pages.len()).field;
+                let mut out = shell_draw::Out { canvas: &mut bare_paint::canvas::Canvas::over(w, h, rest), scale: self.scale };
+                shell_chrome::draw_suggest(&mut out, &mut self.painter.glyphs, field, &self.suggest.1, self.suggest.2);
+            }
         }
         if drew && (self.keys.mode != Mode::Normal || self.message.is_some() || self.search.as_ref().is_some_and(|s| s.mark.is_some()) || self.listing) {
             let o = self.overlay();
@@ -763,6 +816,20 @@ impl App for Shell {
             let top = shell_chrome::TOP as f64;
             match &mut event {
                 Event::PointerButton { x, y, button, pressed: true, .. } if *y < top => return self.band_click(*x, *y, *button, ctl),
+                Event::PointerButton { x, y, pressed, .. } if !self.suggest.1.is_empty() => {
+                    let (x, y) = (*x as i32, *y as i32);
+                    let hit = (0..self.suggest.1.len()).find(|&i| self.suggestion_rect(i).is_some_and(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1));
+                    if let Some(i) = hit {
+                        if *pressed {
+                            self.take_suggestion(i);
+                            self.sync(ctl, true);
+                        }
+                        return;
+                    }
+                    if let Event::PointerButton { y, .. } = &mut event {
+                        *y -= top;
+                    }
+                }
                 Event::PointerMove { y, .. } | Event::PointerButton { y, .. } | Event::Wheel { y, .. } if *y < top => return,
                 Event::PointerMove { y, .. } | Event::PointerButton { y, .. } | Event::Wheel { y, .. } => *y -= top,
                 _ => {}
