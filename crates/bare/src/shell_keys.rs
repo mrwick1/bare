@@ -223,6 +223,9 @@ impl Keys {
 
     /// Text that arrived from the clipboard for the line (`Act::PasteLine`). Line breaks go: the line has one line.
     pub fn insert_text(&mut self, text: &str) {
+        if std::mem::take(&mut self.fresh) {
+            (self.line, self.caret) = (String::new(), 0);
+        }
         for c in text.chars().filter(|c| !c.is_control()) {
             self.put(c);
         }
@@ -336,8 +339,9 @@ impl Keys {
     /// COMMAND and FIND: every key is eaten.
     fn edit(&mut self, k: Key) -> Out {
         let mut acts = vec![Act::Redraw];
-        // The first key in the address bar: a typed character or a delete replaces the URL; a move keeps it.
-        if std::mem::take(&mut self.fresh) && !k.mods() {
+        // The first key in the address bar: a typed character, a delete or a paste replaces the URL; a move keeps it.
+        let paste = k.ctrl && !k.alt && !k.meta && k.key == "v";
+        if !paste && std::mem::take(&mut self.fresh) && !k.mods() {
             if k.ch().is_some() || matches!(k.key, "Backspace" | "Delete") {
                 (self.line, self.caret) = (String::new(), 0);
             }

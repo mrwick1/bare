@@ -95,6 +95,8 @@ mod shell_chrome_tests;
 #[cfg(test)]
 mod shell_address_tests;
 #[cfg(test)]
+mod shell_address_paste_tests;
+#[cfg(test)]
 mod shell_session_tests;
 #[cfg(test)]
 mod visit_log_tests;
