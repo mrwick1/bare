@@ -97,6 +97,8 @@ mod shell_session_tests;
 #[cfg(test)]
 mod visit_log_tests;
 #[cfg(test)]
+mod shell_suggest_tests;
+#[cfg(test)]
 mod shell_keys_tests;
 #[cfg(test)]
 mod shell_modes_tests;

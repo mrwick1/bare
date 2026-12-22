@@ -98,6 +98,8 @@ pub enum Act {
     Address,
     /// Open a blank page and start the address bar (Ctrl+T).
     NewTab,
+    /// Move the pick in the suggestions of the address bar: down (`1`) or up (`-1`).
+    Suggest(i32),
     /// The find line ended with Enter.
     Find(String),
     /// The next (`1`) or previous (`-1`) match.
@@ -403,6 +405,7 @@ impl Keys {
             "ArrowRight" => self.caret = (self.caret + 1).min(len),
             "Home" => self.caret = 0,
             "End" => self.caret = len,
+            "ArrowUp" | "ArrowDown" if self.bar => acts = vec![Act::Suggest(if k.key == "ArrowUp" { -1 } else { 1 })],
             "ArrowUp" | "ArrowDown" if self.mode == Mode::Command => self.walk_history(k.key == "ArrowUp"),
             "Tab" if self.mode == Mode::Command => self.complete(),
             _ => {
