@@ -103,6 +103,8 @@ mod shell_bookmark_tests;
 #[cfg(test)]
 mod shell_file_input_tests;
 #[cfg(test)]
+mod shell_hsts_tests;
+#[cfg(test)]
 mod shell_keys_tests;
 #[cfg(test)]
 mod shell_modes_tests;

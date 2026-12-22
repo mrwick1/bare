@@ -11,6 +11,7 @@
 //! <profile>/idb/*.log      the IndexedDB log of each origin (`browser_idb_log.rs`)
 //! <profile>/session.bin    the tabs of the window (`shell.rs`), for a restore after a restart or a crash
 //! <profile>/bookmarks.bin  the bookmarks: URL and title of each
+//! <profile>/hsts.bin       the hosts that asked for HTTPS only: host, end in Unix seconds, subdomains
 //!
 //! file    = 8 bytes magic, payload, u32 CRC-32 of the bytes before it
 //! cookies = u32 count, (str name, str value, str domain, str path, u8 flags, u8 same site, f64 expires ms or NaN)*
@@ -55,6 +56,7 @@ const SW: (&str, &[u8; 8]) = ("sw.bin", b"baresw01");
 const CACHES: (&str, &[u8; 8]) = ("caches.bin", b"barecs01");
 const SESSION: (&str, &[u8; 8]) = ("session.bin", b"baress01");
 const BOOKMARKS: (&str, &[u8; 8]) = ("bookmarks.bin", b"barebm01");
+const HSTS: (&str, &[u8; 8]) = ("hsts.bin", b"barehs01");
 
 /// The tabs of a window: the index of the current tab, and the URL and the name of each tab.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -210,6 +212,33 @@ impl Profile {
         let mut out = Vec::new();
         put_pairs(&mut out, list);
         self.write(BOOKMARKS, out)
+    }
+
+    /// The HSTS hosts: host, end in Unix seconds, subdomains. A missing or damaged file gives none.
+    pub fn load_hsts(&self) -> Vec<(String, u64, bool)> {
+        let Some(b) = self.read(HSTS).ok().flatten() else { return Vec::new() };
+        let mut r = Reader(&b);
+        let read = |r: &mut Reader| -> Option<Vec<(String, u64, bool)>> {
+            let n = r.u32()?;
+            let mut out = Vec::with_capacity(n.min(4096) as usize);
+            for _ in 0..n {
+                let host = r.str()?;
+                let end = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+                out.push((host, end, r.take(1)?[0] != 0));
+            }
+            Some(out)
+        };
+        read(&mut r).filter(|_| r.0.is_empty()).unwrap_or_default()
+    }
+
+    pub fn save_hsts(&self, list: &[(String, u64, bool)]) -> Result<(), String> {
+        let mut out = (list.len() as u32).to_le_bytes().to_vec();
+        for (host, end, subs) in list {
+            put_str(&mut out, host);
+            out.extend(end.to_le_bytes());
+            out.push(u8::from(*subs));
+        }
+        self.write(HSTS, out)
     }
 
     fn damaged(&self, name: &str) -> String {
