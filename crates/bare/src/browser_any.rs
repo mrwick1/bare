@@ -152,6 +152,7 @@ fwd! {
     (&) fn describe(node: NodeId) -> String;
     (&mut) fn inline_rects(node: NodeId) -> Vec<Rect>;
     (&) fn input_checked(n: NodeId) -> bool;
+    (&) fn input_file_text(n: NodeId) -> Option<String>;
     (&) fn input_selection(input: NodeId) -> Option<(u32, u32, &'static str)>;
     (&) fn input_value(input: NodeId) -> Option<String>;
     (&) fn is_editing_host(node: NodeId) -> bool;

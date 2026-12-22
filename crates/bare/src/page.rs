@@ -1480,7 +1480,7 @@ impl Page {
                         }
                     });
                 }
-                let (mut chosen, mut ticked) = (Vec::new(), Vec::new());
+                let (mut chosen, mut ticked, mut files) = (Vec::new(), Vec::new(), Vec::new());
                 inputs.clear();
                 for &(n, j) in controls.iter() {
                     if doc.is_html(n, "select") {
@@ -1489,12 +1489,14 @@ impl Page {
                         inputs.push((n, j));
                     } else if matches!(input_kind(&doc, n), "checkbox" | "radio") {
                         ticked.push((n, b.input_checked(n)));
+                    } else if let Some(t) = b.input_file_text(n) {
+                        files.push((n, t));
                     }
                 }
                 let hosted: Vec<_> = inputs.iter().map(|&(n, _)| (n, b.input_value(n).is_some_and(|v| !v.is_empty()))).collect();
                 let list = &mut painter.list;
-                if !*listed || hosted != list.hosted || chosen != list.chosen || ticked != list.ticked {
-                    (list.hosted, list.chosen, list.ticked) = (hosted, chosen, ticked);
+                if !*listed || hosted != list.hosted || chosen != list.chosen || ticked != list.ticked || files != list.files {
+                    (list.hosted, list.chosen, list.ticked, list.files) = (hosted, chosen, ticked, files);
                     painter.build_band(&doc, &f.styles, &f.layout, &f.areas, *band, ext);
                     *listed = true;
                 }

@@ -2523,4 +2523,9 @@ impl<E: Eng> Browser<E> {
     pub fn input_checked(&self, input: NodeId) -> bool {
         self.dom.input_checked(input)
     }
+
+    /// What a file input shows after its button: the name of its file, the count of its files, or `None` when it has none.
+    pub fn input_file_text(&self, input: NodeId) -> Option<String> {
+        self.dom.input_file_text(input)
+    }
 }
