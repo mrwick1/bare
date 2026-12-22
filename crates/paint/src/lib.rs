@@ -216,8 +216,13 @@ struct State<'a, 'v> {
 
 /// Draw `items` into `canvas`, moved by `off` device pixels. The items are in CSS pixels, and go to device pixels at `st.scale`. The
 /// first clip of `st` is the one of `canvas`. A turned box calls it again for its own bitmap.
-fn items(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32)) {
-    let (list, view, s) = (st.list, st.view, st.scale);
+fn items(st: &mut State, canvas: &mut Canvas, list: &[Item], off: (i32, i32)) {
+    if st.scale == 1.0 { items_at::<false>(st, canvas, list, off) } else { items_at::<true>(st, canvas, list, off) }
+}
+
+/// `items`. With `SCALED` false the scale is the constant 1, so each map to device pixels folds away.
+fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32)) {
+    let (list, view, s) = (st.list, st.view, if SCALED { st.scale } else { 1.0 });
     let bounds = canvas.bounds();
     let mut spacing = (0.0, 0.0);
     let mut each = items.iter();
