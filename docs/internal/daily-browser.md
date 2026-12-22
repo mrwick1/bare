@@ -96,8 +96,14 @@ Steps:
 
 Facts (2026-12-22): `revoked.badssl.com` has no OCSP URL, only a CRL (148,740 bytes, 3,287 serials). The Chromium preload list has 98,069 entries.
 
-Done: step 1 (#1346), step 2 (#1347 in memory, #1348 the profile file), step 3 (#1350), step 4 (#1351), step 5 (#1352 fetch and memory cache, this PR the disk store).
+Done: step 1 (#1346), step 2 (#1347 in memory, #1348 the profile file), step 3 (#1350), step 4 (#1351), step 5 (#1352 fetch and memory cache, #1353 the disk store).
+
+Real-window check, part 1 (nested Hyprland, 2026-12-22):
+
+- HSTS: a window opened `https://hsts.badssl.com/`. The next window opened `http://hsts.badssl.com/`, was upgraded to `https://` and showed "HSTS is working." This needed the fix #1354: the first page of a window did not have the saved hosts.
+- Revocation: `https://revoked.badssl.com/` shows "This page did not load / network error: the certificate is revoked". Before this PR the window was blank (bug filed: "A failed page load in the window shows a blank page with no reason").
+- Sandbox: not built.
 
 Open question for the owner: the sandbox shape (design, part 3).
 
-Next step: step 4.
+Next step: step 6, after the owner's answer.
