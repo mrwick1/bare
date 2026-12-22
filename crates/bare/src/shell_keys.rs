@@ -221,8 +221,12 @@ impl Keys {
         })
     }
 
-    /// Text that arrived from the clipboard for the line (`Act::PasteLine`). Line breaks go: the line has one line.
+    /// Text that arrived from the clipboard for the line (`Act::PasteLine`). Line breaks go: the line has one line. While the
+    /// whole URL is selected (`fresh`), the text replaces it.
     pub fn insert_text(&mut self, text: &str) {
+        if text.chars().any(|c| !c.is_control()) && std::mem::take(&mut self.fresh) {
+            (self.line, self.caret) = (String::new(), 0);
+        }
         for c in text.chars().filter(|c| !c.is_control()) {
             self.put(c);
         }
@@ -335,9 +339,14 @@ impl Keys {
 
     /// COMMAND and FIND: every key is eaten.
     fn edit(&mut self, k: Key) -> Out {
+        // A modifier key alone (the Ctrl of Ctrl+V, the Shift of a capital) changes nothing, and the URL stays selected.
+        if matches!(k.key, "Shift" | "Control" | "Alt" | "Meta" | "AltGraph" | "CapsLock") {
+            return Out { eat: true, acts: Vec::new() };
+        }
         let mut acts = vec![Act::Redraw];
         // The first key in the address bar: a typed character or a delete replaces the URL; a move keeps it.
-        if std::mem::take(&mut self.fresh) && !k.mods() {
+        let fresh = std::mem::take(&mut self.fresh);
+        if fresh && !k.mods() {
             if k.ch().is_some() || matches!(k.key, "Backspace" | "Delete") {
                 (self.line, self.caret) = (String::new(), 0);
             }
@@ -362,7 +371,13 @@ impl Keys {
                     self.line.replace_range(from..to, "");
                     self.caret = cut;
                 }
-                "v" => acts.push(Act::PasteLine),
+                // The paste replaces a selected URL when the text arrives (`insert_text`).
+                "v" => {
+                    self.fresh = fresh;
+                    acts.push(Act::PasteLine);
+                }
+                // Select the whole URL again.
+                "a" if self.bar => self.fresh = true,
                 _ => {}
             }
             return Out { eat: true, acts };
