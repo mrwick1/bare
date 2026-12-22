@@ -803,6 +803,11 @@ impl Session {
         self.host.run(|p| p.storage().map(|s| s.export())).ok().flatten()
     }
 
+    /// The state of a tab that the open page opened: it shares the live `localStorage` and cookies of the page (`WebStorage::share`).
+    pub fn tab_state(&mut self) -> Option<StorageState> {
+        self.host.run(|p| p.storage().map(|s| s.share())).ok().flatten()
+    }
+
     /// A recording or a replay (`bare_net::replay`) is a benchmark: the pictures that the page started to load finish before the next step, and at the
     /// end (`Page::settle_images`: no timer or script of the page runs for it). Without it the work of a run depends on a race between a step (a click
     /// that leaves the page) and the queue of pictures. One look at a document that has no picture costs nothing.

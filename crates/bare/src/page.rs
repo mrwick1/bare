@@ -525,7 +525,7 @@ impl Page {
         cfg.emulation = emulation.map(std::sync::Arc::new);
         let mut saver = None;
         if state.is_some() || profile.is_some() {
-            let store = crate::browser_navigation::WebStorage::default();
+            let store = crate::browser_navigation::WebStorage::for_state(state);
             if let Some(st) = state {
                 store.import(st).map_err(|e| format!("session state: {e:?}"))?;
             }

@@ -850,6 +850,7 @@ impl<E: Eng> Browser<E> {
         let mut t = Turn::default();
         let Some(cfg) = self.dom.kids.cfg() else { return t };
         self.dom.popup.deliver(&self.dom, &mut self.it, &mut t);
+        self.dom.deliver_storage(&mut self.it, &mut t);
         let block = wait || !self.live();
         // The service workers of this page first: its jobs, its inbox, and the workers that it starts (they get a slot).
         if self.dom.kids.sw_on.get() {
