@@ -32,7 +32,16 @@ struct Policy {
     text: Option<String>,
 }
 
+/// A file input that asked for files (a click in the window, or `click()` from a script): the input, `multiple` and `accept`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileAsk {
+    pub node: bare_html::dom::NodeId,
+    pub multiple: bool,
+    pub accept: String,
+}
+
 thread_local! {
+    static FILES: RefCell<Option<FileAsk>> = const { RefCell::new(None) };
     static POPUP_CALLBACKS: Cell<bool> = const { Cell::new(false) };
     static POLICY: RefCell<Option<Policy>> = const { RefCell::new(None) };
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
@@ -68,6 +77,18 @@ pub(crate) fn dialog(kind: &'static str, message: &str, default: &str) -> Option
     let text = (kind == "prompt" && p.accept).then(|| p.text.unwrap_or_else(|| default.to_string()));
     push(Event::Dialog { kind, message: cut(message), accepted: p.accept, text: text.as_deref().map(cut) });
     Some((p.accept, text))
+}
+
+/// A file input asks for files. Kept only under a policy, and only the last ask: the window shows one file dialog at a time.
+pub(crate) fn ask_files(ask: FileAsk) {
+    if POLICY.with(|p| p.borrow().is_some()) {
+        FILES.with(|f| *f.borrow_mut() = Some(ask));
+    }
+}
+
+/// The last file input that asked for files since the last call.
+pub fn take_files() -> Option<FileAsk> {
+    FILES.with(|f| f.borrow_mut().take())
 }
 
 /// Enable popup callbacks on a headless MCP session thread.
