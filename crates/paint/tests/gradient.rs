@@ -123,3 +123,50 @@ fn a_device_scale_and_a_turned_box() {
     let c = one("transform: rotate(180deg); background: linear-gradient(to right, red 50%, blue 50%)");
     assert_eq!([c.pixel(12, 30), c.pixel(87, 30)], [BLUE, RED]);
 }
+
+#[test]
+fn radial_shapes_and_sizes() {
+    // A circle of 20 px at the center of the 80 by 40 box.
+    let c = one("background: radial-gradient(20px, red 100%, blue 100%)");
+    assert_eq!([c.pixel(50, 30), c.pixel(68, 30), c.pixel(71, 30), c.pixel(50, 11), c.pixel(64, 44)], [RED, RED, BLUE, RED, BLUE]);
+    // The default ellipse goes through the corners; `closest-side` touches the sides.
+    let c = one("background: radial-gradient(red 95%, blue 95%)");
+    assert_eq!([c.pixel(12, 12), c.pixel(10, 10)], [RED, BLUE]);
+    let c = one("background: radial-gradient(closest-side, red 99%, blue 99%)");
+    assert_eq!([c.pixel(12, 30), c.pixel(50, 12), c.pixel(20, 15)], [RED, RED, BLUE]);
+    let c = one("background: radial-gradient(circle closest-side at left 20px top 0, red, blue)");
+    let c2 = one("background: radial-gradient(circle farthest-side at 20px 0, red 99%, blue 99%)");
+    assert_eq!([c.pixel(30, 10), c2.pixel(30, 10), c2.pixel(30, 49)], [WHITE, RED, RED]);
+    let c = one("background: repeating-radial-gradient(circle, red 0 5px, blue 5px 10px)");
+    assert_eq!([c.pixel(52, 30), c.pixel(57, 30), c.pixel(62, 30), c.pixel(50, 37)], [RED, BLUE, RED, BLUE]);
+}
+
+#[test]
+fn conic_turns_clockwise_from_the_top() {
+    let c = one("background: conic-gradient(red 25%, blue 0 50%, lime 0 75%, black 0)");
+    let lime = 0xff_00ff00;
+    assert_eq!([c.pixel(60, 20), c.pixel(60, 40), c.pixel(40, 40), c.pixel(40, 20)], [RED, BLUE, lime, 0xff_000000]);
+    let c = one("background: conic-gradient(from 90deg at 0 0, red 45deg, blue 45deg)");
+    assert_eq!([c.pixel(50, 12), c.pixel(12, 40)], [RED, BLUE]);
+    let c = one("background: repeating-conic-gradient(red 0 25%, blue 0 50%)");
+    assert_eq!([c.pixel(60, 20), c.pixel(60, 40), c.pixel(40, 40), c.pixel(40, 20)], [RED, BLUE, RED, BLUE]);
+}
+
+#[test]
+fn hostile_values_draw_something_and_end() {
+    for background in [
+        "repeating-linear-gradient(red, blue 0)",
+        "repeating-linear-gradient(red 5px, blue 5px)",
+        "repeating-radial-gradient(red 0, blue 0.001px)",
+        "linear-gradient(red 1e30px, blue -1e30px)",
+        "linear-gradient(1e30deg, red, blue)",
+        "radial-gradient(circle 0px, red, blue)",
+        "radial-gradient(0px 0px at 1e30px 0, red, blue)",
+        "repeating-conic-gradient(from 1e30deg, red 0 0.0001%, blue 0 0.0002%)",
+        "linear-gradient(red, 0%, blue, 100%, lime)",
+        "linear-gradient(red 50%, 50%, blue 50%)",
+    ] {
+        one(&format!("background: {background}; background-size: 0.4px 3000000px"));
+        one(&format!("background: {background}"));
+    }
+}
