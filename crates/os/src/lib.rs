@@ -30,6 +30,8 @@ pub mod scheme;
 pub mod sandbox;
 #[cfg(all(test, target_os = "linux"))]
 mod sandbox_tests;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod sandbox_seccomp_tests;
 pub mod slab;
 pub mod spill;
 pub mod trust;

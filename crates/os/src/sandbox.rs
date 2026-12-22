@@ -91,3 +91,61 @@ pub fn landlock(read: &[&Path], write: &[&Path]) -> io::Result<u32> {
     }
     Ok(abi)
 }
+
+/// System calls that a browser does not need, denied with `EPERM` (x86_64 numbers): starting a program, tracing another
+/// process, mounts and namespaces, eBPF, kernel modules and `kexec`, reading the memory of another process, `perf`,
+/// `userfaultfd`, the kernel key store and `io_uring` (its operations skip this filter).
+#[cfg(target_arch = "x86_64")]
+const DENY: &[u32] = &[59, 322, 101, 165, 166, 155, 161, 321, 175, 313, 176, 246, 320, 272, 308, 310, 311, 298, 323, 250, 248, 249, 425, 426, 427];
+
+/// Deny the calls of [`DENY`]. `all_threads`: on every thread of the process (`SECCOMP_FILTER_FLAG_TSYNC`), else on the calling
+/// thread and its later threads. Only on x86_64; other systems get `Unsupported`.
+#[cfg(target_arch = "x86_64")]
+pub fn seccomp(all_threads: bool) -> io::Result<()> {
+    #[repr(C)]
+    struct Insn {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+    #[repr(C)]
+    struct Prog {
+        len: u16,
+        filter: *const Insn,
+    }
+    const LD_W_ABS: u16 = 0x20;
+    const JEQ_K: u16 = 0x15;
+    const JGE_K: u16 = 0x35;
+    const RET_K: u16 = 0x06;
+    const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+    const X32_BIT: u32 = 0x4000_0000;
+    const RET_ALLOW: u32 = 0x7fff_0000;
+    const RET_EPERM: u32 = 0x0005_0000 | 1;
+    let insn = |code, jt, jf, k| Insn { code, jt, jf, k };
+    let n = DENY.len() as u8;
+    // seccomp_data: nr at offset 0, arch at offset 4. A call from another ABI (x32 or i386) is denied whole.
+    let mut f = vec![insn(LD_W_ABS, 0, 0, 4), insn(JEQ_K, 1, 0, AUDIT_ARCH_X86_64), insn(RET_K, 0, 0, RET_EPERM), insn(LD_W_ABS, 0, 0, 0), insn(JGE_K, n + 1, 0, X32_BIT)];
+    for (i, nr) in DENY.iter().enumerate() {
+        f.push(insn(JEQ_K, n - i as u8, 0, *nr));
+    }
+    f.push(insn(RET_K, 0, 0, RET_ALLOW));
+    f.push(insn(RET_K, 0, 0, RET_EPERM));
+    let prog = Prog { len: f.len() as u16, filter: f.as_ptr() };
+    const SYS_SECCOMP: i64 = 317;
+    const SET_MODE_FILTER: u32 = 1;
+    let flags: u32 = if all_threads { 1 } else { 0 };
+    // SAFETY: `prog` points to `f`, which lives to the end of this function; the kernel copies it.
+    let r = unsafe {
+        if prctl(PR_SET_NO_NEW_PRIVS, 1u64, 0u64, 0u64, 0u64) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        syscall(SYS_SECCOMP, SET_MODE_FILTER, flags, &prog as *const Prog)
+    };
+    if r == 0 { Ok(()) } else if r > 0 { Err(io::Error::other(format!("thread {r} could not take the filter"))) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn seccomp(_all_threads: bool) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
