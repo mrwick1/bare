@@ -119,6 +119,8 @@ mod profile_hsts_first_tests;
 #[cfg(test)]
 mod shell_keys_tests;
 #[cfg(test)]
+mod shell_keys_paste_tests;
+#[cfg(test)]
 mod shell_modes_tests;
 #[cfg(test)]
 mod paint_trace_tests;
