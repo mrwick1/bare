@@ -4,6 +4,8 @@
 //! with one implementation per OS behind `cfg`.
 
 pub mod cold;
+#[cfg(target_os = "linux")]
+pub mod dl;
 pub mod dns;
 pub mod fs;
 pub mod metrics;

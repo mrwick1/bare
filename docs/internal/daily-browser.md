@@ -118,6 +118,6 @@ Next step: M5.
 
 Design: [design-media.md](design-media.md). The owner chose the FFmpeg of the system, loaded at run time (2026-12-22).
 
-Done: step 1, the design (this PR).
+Done: step 1, the design (#1361). Step 2, video decode in `bare-media` (this PR).
 
-Next step: step 2, the `bare-media` crate with the video decode.
+Next step: step 3, the audio decode and the PulseAudio output.
