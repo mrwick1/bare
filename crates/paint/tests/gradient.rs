@@ -170,3 +170,15 @@ fn hostile_values_draw_something_and_end() {
         one(&format!("background: {background}"));
     }
 }
+
+/// The lists of `var()` and of `style=""` go to other places than the ones of the sheets: each box finds its own.
+#[test]
+fn var_and_style_attribute_gradients_keep_their_own_colors() {
+    let c = render_at(
+        "<style>body { margin: 0 } :root { --c: red } div { --stops: to right, var(--c) var(--at, 0%), var(--c); width: 100px; height: 10px; box-shadow: 0 0 0 0 black } \
+         #a { background: linear-gradient(var(--stops)) } #b { --c: blue; background-image: linear-gradient(var(--stops)) } #d { background-image: linear-gradient(black, black) }</style>\
+         <div id=a></div><div id=b></div><div style='box-shadow: 0 0 0 0 red; background-image: linear-gradient(blue, blue)'></div><div id=d></div><div id=a></div>",
+        1.0,
+    );
+    assert_eq!([c.pixel(50, 5), c.pixel(50, 15), c.pixel(50, 25), c.pixel(50, 35), c.pixel(50, 45)], [RED, BLUE, BLUE, 0xff_000000, RED]);
+}
