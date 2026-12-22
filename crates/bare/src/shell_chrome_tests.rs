@@ -216,3 +216,20 @@ fn until(s: &mut Shell, what: &str, done: impl Fn(&mut Shell) -> bool) {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+#[test]
+fn the_loading_bar_ends_at_the_load_event() {
+    big(|| {
+        let server = serve(|path| match path {
+            "/slow" => {
+                std::thread::sleep(Duration::from_secs(3));
+                Reply::new(200, Some("text/plain"), "late")
+            }
+            _ => Reply::new(200, Some("text/html"), "<!DOCTYPE html><title>Late</title><script>addEventListener('load', () => fetch('/slow'))</script>"),
+        });
+        let mut s = shell(&server.url("/"));
+        until(&mut s, "the fetch after load did not start", |s| s.page().browser().is_some_and(|b| b.pending_fetches() > 0));
+        s.tick(&mut Control::default());
+        assert_eq!(s.loading_bar(), crate::shell_chrome::Load::Done);
+    });
+}

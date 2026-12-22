@@ -30,7 +30,7 @@ pub enum Load {
     Done,
     /// The document is on its way.
     Doc,
-    /// The document shows; requests wait.
+    /// The document shows; its `load` event has not run.
     Rest,
 }
 
