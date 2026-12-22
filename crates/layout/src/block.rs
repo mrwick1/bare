@@ -464,8 +464,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         }
         done.baseline = done.baseline.map(|b| b + dy);
     }
-    // The text line of a field, a button made from an `<input>` or a select is not a box: its baseline is computed.
-    if matches!(control, Some(crate::controls::Control::Field | crate::controls::Control::Label | crate::controls::Control::Select)) {
+    // The text line of a field, a button made from an `<input>`, a file input or a select is not a box: its baseline is computed.
+    if matches!(control, Some(crate::controls::Control::Field | crate::controls::Control::Label | crate::controls::Control::Select | crate::controls::Control::File)) {
         done.baseline = Some(bp.top + crate::controls::baseline(&cx.tree, node, content_height));
     }
     // A checkbox or a radio sits on its bottom border edge; a button with no line in it, on the bottom of its content box.
