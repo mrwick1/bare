@@ -92,11 +92,29 @@ struct Search {
 
 /// One page of the list, with the URL that it was asked to load (the page has no document yet while it loads).
 struct Slot {
-    page: Page,
+    /// `None`: a restored tab that has not been shown yet. The current slot always has its page.
+    page: Option<Page>,
     asked: String,
     /// The name of its tab: the title, or the URL. `names` sets it again when the document key moved from `named`.
     name: String,
     named: (usize, u64, u64),
+}
+
+impl Slot {
+    fn new(page: Option<Page>, url: &str, name: &str) -> Slot {
+        Slot { page, asked: url.to_string(), name: name.to_string(), named: (usize::MAX, 0, 0) }
+    }
+
+    fn url(&mut self) -> String {
+        self.page.as_mut().and_then(|p| p.url()).unwrap_or_else(|| self.asked.clone())
+    }
+}
+
+/// The writes of the tabs: the key of what is on disk, and when the last write was.
+#[derive(Default)]
+struct Session {
+    saved: u64,
+    last: Option<Instant>,
 }
 
 pub struct Shell {
@@ -122,6 +140,9 @@ pub struct Shell {
     listing: bool,
     want: Option<Paste>,
     painter: bare_paint::Painter,
+    /// The profile that keeps the tabs (`session.bin`), and what was written there.
+    profile: Option<crate::profile::Profile>,
+    session: Session,
     /// Is the chrome band shown, and the load state that it shows?
     chrome: bool,
     load: shell_chrome::Load,
@@ -137,14 +158,15 @@ impl Shell {
         let root = first.storage().unwrap_or_default();
         // The pages ask for tabs, and answer the dialogs as with no policy.
         crate::agent::set_policy(false, None);
-        Shell { pages: vec![Slot { page: first, asked: url.to_string(), name: url.to_string(), named: (usize::MAX, 0, 0) }], cur: 0, net, root, saver, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
+        let profile = saver.as_ref().map(|s| s.profile().clone());
+        Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
     }
 
     /// Every page calls `wake` when a job ends, so the window loop sleeps until then (`Page::wake_on_done`).
     pub fn wake_on_done(&mut self, wake: impl Fn() + Send + Sync + 'static) {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
-        for s in &mut self.pages {
-            Shell::hook(&mut s.page, &wake);
+        for p in self.pages.iter_mut().filter_map(|s| s.page.as_mut()) {
+            Shell::hook(p, &wake);
         }
         self.wake = Some(wake);
     }
@@ -178,7 +200,7 @@ impl Shell {
 
     /// The load state of the current page, for the loading bar.
     fn load_now(&mut self) -> shell_chrome::Load {
-        let page = &mut self.pages[self.cur].page;
+        let page = self.page();
         if page.loading() {
             return shell_chrome::Load::Doc;
         }
@@ -193,8 +215,7 @@ impl Shell {
     /// Draw the band into the first rows of `out`.
     fn draw_band(&mut self, out: &mut [u32]) {
         let tabs = self.tab_names();
-        let s = &mut self.pages[self.cur];
-        let url = s.page.url().unwrap_or_else(|| s.asked.clone());
+        let url = self.pages[self.cur].url();
         let edit = (self.keys.bar && self.keys.mode == Mode::Command).then_some((self.keys.caret, self.keys.fresh));
         let url = if edit.is_some() { self.keys.line.clone() } else { url };
         let bar = shell_chrome::Bar { tabs: &tabs, cur: self.cur, url: &url, load: self.load, edit };
@@ -209,13 +230,105 @@ impl Shell {
 
     /// The current page.
     pub fn page(&mut self) -> &mut Page {
-        &mut self.pages[self.cur].page
+        self.pages[self.cur].page.as_mut().expect("the current tab has its page")
     }
 
     /// Page `i`.
     #[cfg(test)]
     pub(crate) fn page_at(&mut self, i: usize) -> &mut Page {
-        &mut self.pages[i].page
+        self.pages[i].page.as_mut().expect("tab i has its page")
+    }
+
+    /// Has tab `i` its page (it is not a restored tab that waits)?
+    #[cfg(test)]
+    pub(crate) fn loaded(&self, i: usize) -> bool {
+        self.pages[i].page.is_some()
+    }
+
+    /// Keep the tabs in `profile` (the shell takes the profile of the saver of its first page; a test gives one).
+    #[cfg(test)]
+    pub(crate) fn use_profile(&mut self, profile: crate::profile::Profile) {
+        self.profile = Some(profile);
+    }
+
+    /// Start the address bar, empty (a window that opens on a blank page).
+    pub fn ask_address(&mut self) {
+        self.keys.address("");
+    }
+
+    /// Put restored tabs around the current one, which goes to index `at`. A restored tab loads when it is shown.
+    pub fn restore(&mut self, tabs: Vec<(String, String)>, at: usize) {
+        let at = at.min(tabs.len());
+        let mut tabs: Vec<Slot> = tabs.iter().map(|(u, n)| Slot::new(None, u, if n.is_empty() { u } else { n })).collect();
+        let after = tabs.split_off(at);
+        let cur = self.pages.remove(self.cur);
+        self.pages = tabs.into_iter().chain([cur]).chain(after).collect();
+        self.cur = at;
+    }
+
+    /// A page at the size of the window, with the wake of the shell.
+    fn new_page(&self, url: &str) -> Result<Page, String> {
+        let css = |v: u32| ((v as f32 / self.scale).round() as u32).max(1);
+        let (w, h) = self.page_size();
+        let mut page = Page::open_shared(url, (css(w), css(h)), &self.net, &self.root)?;
+        if self.scale != 1.0 {
+            page.scale(self.scale);
+            page.resize(w, h);
+        }
+        if let Some(w) = &self.wake {
+            Shell::hook(&mut page, w);
+        }
+        Ok(page)
+    }
+
+    /// Load tab `i` if it waits. A URL that does not open gives a blank page, so the tab can show.
+    fn wake_tab(&mut self, i: usize) {
+        if self.pages[i].page.is_some() {
+            return;
+        }
+        let url = self.pages[i].asked.clone();
+        let page = self.new_page(&url).or_else(|e| {
+            self.say(e);
+            self.new_page("about:blank")
+        });
+        match page {
+            Ok(p) => self.pages[i].page = Some(p),
+            Err(e) => panic!("about:blank did not open: {e}"),
+        }
+    }
+
+    /// The key of the tabs: the current tab, and the URL or the document of each. Cheap: no URL is built.
+    fn tabs_key(&mut self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.cur.hash(&mut h);
+        for s in &mut self.pages {
+            match &mut s.page {
+                Some(p) => p.doc_key().hash(&mut h),
+                None => s.asked.hash(&mut h),
+            }
+        }
+        h.finish()
+    }
+
+    /// Write the tabs to the profile when they changed, at most once per second (`force`: now). Gives when to call again.
+    fn save_tabs(&mut self, now: Instant, force: bool) -> Option<Instant> {
+        self.profile.as_ref()?;
+        let key = self.tabs_key();
+        if key == self.session.saved {
+            return None;
+        }
+        if let Some(due) = self.session.last.map(|t| t + Duration::from_secs(1)).filter(|&due| now < due && !force) {
+            return Some(due);
+        }
+        self.names();
+        let tabs = self.pages.iter_mut().map(|s| (s.url(), s.name.clone())).collect();
+        let t = crate::profile::Tabs { cur: self.cur, tabs };
+        if let Some(Err(e)) = self.profile.as_ref().map(|p| p.save_tabs(&t)) {
+            eprintln!("bare: {e}");
+        }
+        self.session = Session { saved: key, last: Some(now) };
+        None
     }
 
     /// How many pages there are.
@@ -230,17 +343,7 @@ impl Shell {
     /// Open `url` in a new page and switch to it (`new_page`), or in the current page. A new page has its own `sessionStorage`; the
     /// current page that loads another URL ends its document (its history and its `sessionStorage` go with it).
     pub fn open(&mut self, url: &str, new_page: bool) -> Result<(), String> {
-        let css = |v: u32| ((v as f32 / self.scale).round() as u32).max(1);
-        let (w, h) = self.page_size();
-        let mut page = Page::open_shared(url, (css(w), css(h)), &self.net, &self.root)?;
-        if self.scale != 1.0 {
-            page.scale(self.scale);
-            page.resize(w, h);
-        }
-        if let Some(w) = &self.wake {
-            Shell::hook(&mut page, w);
-        }
-        let slot = Slot { page, asked: url.to_string(), name: url.to_string(), named: (usize::MAX, 0, 0) };
+        let slot = Slot::new(Some(self.new_page(url)?), url, url);
         if new_page {
             self.pages.push(slot);
             self.cur = self.pages.len() - 1;
@@ -254,6 +357,7 @@ impl Shell {
     pub fn switch(&mut self, i: usize) -> bool {
         let moved = i < self.pages.len() && i != self.cur;
         if moved {
+            self.wake_tab(i);
             self.cur = i;
         }
         moved
@@ -282,12 +386,13 @@ impl Shell {
         if i < self.cur || self.cur == self.pages.len() {
             self.cur -= 1;
         }
+        self.wake_tab(self.cur);
         false
     }
 
     /// The index, the title and the URL of each page.
     pub fn list(&mut self) -> Vec<(usize, String, String)> {
-        self.pages.iter_mut().enumerate().map(|(i, s)| (i, s.page.title(), s.page.url().unwrap_or_else(|| s.asked.clone()))).collect()
+        self.pages.iter_mut().enumerate().map(|(i, s)| (i, s.page.as_mut().map_or_else(|| s.name.clone(), |p| p.title()), s.url())).collect()
     }
 
     /// The title for the window: `[i/n] <document.title or URL> — bare`.
@@ -301,10 +406,11 @@ impl Shell {
     fn names(&mut self) -> bool {
         let mut changed = false;
         for s in &mut self.pages {
-            let key = s.page.doc_key();
+            let Some(page) = s.page.as_mut() else { continue };
+            let key = page.doc_key();
             if key != s.named {
                 s.named = key;
-                let name = Some(s.page.title()).filter(|t| !t.is_empty()).or_else(|| s.page.url()).unwrap_or_else(|| s.asked.clone());
+                let name = Some(page.title()).filter(|t| !t.is_empty()).or_else(|| page.url()).unwrap_or_else(|| s.asked.clone());
                 changed |= name != s.name;
                 s.name = name;
             }
@@ -325,7 +431,7 @@ impl Shell {
             if let crate::agent::Event::Tab(url, _) = e {
                 match self.open(&url, true) {
                     Ok(()) => opened = true,
-                    Err(e) => self.pages[self.cur].page.errors.push(format!("tab {url}: {e}")),
+                    Err(e) => self.page().errors.push(format!("tab {url}: {e}")),
                 }
             }
         }
@@ -338,7 +444,7 @@ impl Shell {
         if changed {
             ctl.redraw();
         }
-        let key = (self.cur, self.pages.len(), self.pages[self.cur].page.doc_key());
+        let key = (self.cur, self.pages.len(), self.page().doc_key());
         if self.chrome && self.names() {
             ctl.redraw();
         }
@@ -597,16 +703,16 @@ impl Shell {
 impl App for Shell {
     fn scale(&mut self, scale: f32) {
         self.scale = scale;
-        for s in &mut self.pages {
-            s.page.scale(scale);
+        for p in self.pages.iter_mut().filter_map(|s| s.page.as_mut()) {
+            p.scale(scale);
         }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
         self.size = (width, height);
         let (w, h) = self.page_size();
-        for s in &mut self.pages {
-            s.page.resize(w, h);
+        for p in self.pages.iter_mut().filter_map(|s| s.page.as_mut()) {
+            p.resize(w, h);
         }
     }
 
@@ -614,7 +720,7 @@ impl App for Shell {
         let (w, h) = self.page_size();
         let (band, rest) = out.split_at_mut(self.band() as usize * w as usize);
         let rest = &mut rest[..w as usize * h as usize];
-        let mut drew = self.pages[self.cur].page.frame(ctl, rest);
+        let mut drew = self.page().frame(ctl, rest);
         if self.chrome {
             // The band changes while the next document is on its way: show it over a blank page.
             if !drew {
@@ -657,7 +763,7 @@ impl App for Shell {
                 let out = self.keys.key(Key { key, ctrl: mods.ctrl, alt: mods.alt, meta: mods.meta }, pressed, Instant::now());
                 ui |= !out.acts.is_empty() || (out.eat && self.keys.mode != Mode::Normal);
                 if !out.eat {
-                    self.pages[self.cur].page.event(event, ctl);
+                    self.page().event(event, ctl);
                 }
                 for act in out.acts {
                     self.act(act, ctl);
@@ -681,9 +787,9 @@ impl App for Shell {
                     ui = true;
                 }
                 focus = matches!(event, Event::PointerButton { .. });
-                self.pages[self.cur].page.event(event, ctl);
+                self.page().event(event, ctl);
             }
-            _ => self.pages[self.cur].page.event(event, ctl),
+            _ => self.page().event(event, ctl),
         }
         if focus {
             self.follow_focus();
@@ -697,9 +803,13 @@ impl App for Shell {
         let mut next: Option<Instant> = None;
         let mut redraw = false;
         for (i, s) in self.pages.iter_mut().enumerate() {
-            let (ran, due) = s.page.tick();
+            let Some(page) = s.page.as_mut() else { continue };
+            let (ran, due) = page.tick();
             redraw |= ran && i == self.cur;
-            next = [next, due, s.page.idle_wake()].into_iter().flatten().min();
+            next = [next, due, page.idle_wake()].into_iter().flatten().min();
+        }
+        if let Some(due) = self.save_tabs(Instant::now(), false) {
+            next = Some(next.map_or(due, |n| n.min(due)));
         }
         if redraw {
             self.follow_focus();
@@ -723,7 +833,8 @@ impl App for Shell {
                 redraw = true;
             }
         }
-        if self.search.as_ref().is_some_and(|s| s.mark.is_some() && s.doc != self.pages[self.cur].page.doc_key().0) {
+        let doc = self.page().doc_key().0;
+        if self.search.as_ref().is_some_and(|s| s.mark.is_some() && s.doc != doc) {
             self.search = self.search.take().map(|s| Search { mark: None, ..s });
             redraw = true;
         }
@@ -734,5 +845,12 @@ impl App for Shell {
         }
         self.sync(ctl, redraw || changed);
         next
+    }
+}
+
+impl Drop for Shell {
+    /// The last tabs go to the profile before the saver and its lock go.
+    fn drop(&mut self) {
+        self.save_tabs(Instant::now(), true);
     }
 }

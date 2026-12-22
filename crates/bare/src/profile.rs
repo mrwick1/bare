@@ -9,6 +9,7 @@
 //! <profile>/sw.bin        the service worker registrations with an active worker, and their script text (`sw_hub.rs`)
 //! <profile>/caches.bin    the Cache API caches of all origins (`cache_store.rs`)
 //! <profile>/idb/*.log      the IndexedDB log of each origin (`browser_idb_log.rs`)
+//! <profile>/session.bin    the tabs of the window (`shell.rs`), for a restore after a restart or a crash
 //!
 //! file    = 8 bytes magic, payload, u32 CRC-32 of the bytes before it
 //! cookies = u32 count, (str name, str value, str domain, str path, u8 flags, u8 same site, f64 expires ms or NaN)*
@@ -18,6 +19,7 @@
 //! caches  = u32 count, (str origin, str name, u32 entries, entry*)*
 //! entry   = str URL, pairs vary, u16 status, str status text, pairs headers, bytes body, str response URL
 //! pairs   = u32 count, (str name, str value)*
+//! session = u32 current tab, pairs of (URL, tab name)
 //! bytes   = u32 length, bytes
 //! str     = u32 length, UTF-8 bytes
 //! ```
@@ -50,6 +52,14 @@ const LOCAL: (&str, &[u8; 8]) = ("local.bin", b"barels01");
 const PERMS: (&str, &[u8; 8]) = ("permissions.bin", b"barepm01");
 const SW: (&str, &[u8; 8]) = ("sw.bin", b"baresw01");
 const CACHES: (&str, &[u8; 8]) = ("caches.bin", b"barecs01");
+const SESSION: (&str, &[u8; 8]) = ("session.bin", b"baress01");
+
+/// The tabs of a window: the index of the current tab, and the URL and the name of each tab.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tabs {
+    pub cur: usize,
+    pub tabs: Vec<(String, String)>,
+}
 
 /// An open profile: its directory and its lock. Clones share the lock, which ends with the last clone.
 #[derive(Clone)]
@@ -172,6 +182,21 @@ impl Profile {
         Ok(st)
     }
 
+    /// The tabs of the last window. A missing or damaged file, or a file with no tab, gives `None`: the window starts empty.
+    pub fn load_tabs(&self) -> Option<Tabs> {
+        let b = self.read(SESSION).ok().flatten()?;
+        let mut r = Reader(&b);
+        let cur = r.u32()? as usize;
+        let tabs = r.pairs()?;
+        (r.0.is_empty() && cur < tabs.len()).then_some(Tabs { cur, tabs })
+    }
+
+    pub fn save_tabs(&self, t: &Tabs) -> Result<(), String> {
+        let mut out = (t.cur as u32).to_le_bytes().to_vec();
+        put_pairs(&mut out, &t.tabs);
+        self.write(SESSION, out)
+    }
+
     fn damaged(&self, name: &str) -> String {
         format!("{}: the profile file is damaged; delete it to start that part empty", self.dir.join(name).display())
     }
@@ -250,6 +275,10 @@ impl Saver {
         self.last = Some(now);
         self.write(rev);
         None
+    }
+
+    pub fn profile(&self) -> &Profile {
+        &self.profile
     }
 
     /// Write what changed now, and `fsync` the IndexedDB logs.

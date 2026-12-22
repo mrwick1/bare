@@ -33,7 +33,7 @@ C. **Keep the session in the page processes.** Bare has one process. Not applica
 
 ### Lazy tabs
 
-Restoring 20 live pages costs 20 documents of RAM and CPU at start. Firefox loads a restored tab only when it is shown (`restore_on_demand`). Bare does the same: a slot holds `Option<Page>`. A restored tab has its URL and its name only. It loads when it becomes the current tab. A lazy tab costs a few hundred bytes.
+Restoring 20 live pages costs 20 documents of RAM and CPU at start. Firefox loads a restored tab only when it is shown (`restore_on_demand`). Bare does the same: a slot holds `Option<Page>`. A restored tab has its URL and its name only (the name is in the session file, so the tab strip shows it before the load). It loads when it becomes the current tab. A lazy tab costs a few hundred bytes.
 
 ### Start
 
@@ -43,7 +43,7 @@ Restoring 20 live pages costs 20 documents of RAM and CPU at start. Firefox load
 ### Format
 
 ```text
-session = u32 current, u32 count, (str URL)*
+session = u32 current, u32 count, (str URL, str tab name)*
 ```
 
 `about:blank` tabs are kept. A file with a bad CRC is ignored, as for the other profile files.
