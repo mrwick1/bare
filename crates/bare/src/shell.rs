@@ -98,7 +98,9 @@ pub struct Shell {
     net: Client,
     root: WebStorage,
     saver: Option<crate::profile::Saver>,
+    /// The window buffer in device pixels, and the device pixels for each CSS pixel.
     size: (u32, u32),
+    scale: f32,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The title that the window shows, and what it was made from (the page, the count, the document key).
     shown: String,
@@ -125,7 +127,7 @@ impl Shell {
         let root = first.storage().unwrap_or_default();
         // The pages ask for tabs, and answer the dialogs as with no policy.
         crate::agent::set_policy(false, None);
-        Shell { pages: vec![Slot { page: first, asked: url.to_string() }], cur: 0, net, root, saver, size, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), #[cfg(test)] sent: Vec::new() }
+        Shell { pages: vec![Slot { page: first, asked: url.to_string() }], cur: 0, net, root, saver, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), #[cfg(test)] sent: Vec::new() }
     }
 
     /// Every page calls `wake` when a job ends, so the window loop sleeps until then (`Page::wake_on_done`).
@@ -170,7 +172,12 @@ impl Shell {
     /// Open `url` in a new page and switch to it (`new_page`), or in the current page. A new page has its own `sessionStorage`; the
     /// current page that loads another URL ends its document (its history and its `sessionStorage` go with it).
     pub fn open(&mut self, url: &str, new_page: bool) -> Result<(), String> {
-        let mut page = Page::open_shared(url, self.size, &self.net, &self.root)?;
+        let css = |v: u32| ((v as f32 / self.scale).round() as u32).max(1);
+        let mut page = Page::open_shared(url, (css(self.size.0), css(self.size.1)), &self.net, &self.root)?;
+        if self.scale != 1.0 {
+            page.scale(self.scale);
+            page.resize(self.size.0, self.size.1);
+        }
         if let Some(w) = &self.wake {
             Shell::hook(&mut page, w);
         }
@@ -470,6 +477,13 @@ impl Shell {
 }
 
 impl App for Shell {
+    fn scale(&mut self, scale: f32) {
+        self.scale = scale;
+        for s in &mut self.pages {
+            s.page.scale(scale);
+        }
+    }
+
     fn resize(&mut self, width: u32, height: u32) {
         self.size = (width, height);
         for s in &mut self.pages {
@@ -483,7 +497,7 @@ impl App for Shell {
             let o = self.overlay();
             let (w, h) = self.size;
             if !o.is_empty() {
-                shell_draw::draw(&mut bare_paint::canvas::Canvas::over(w, h, out), &mut self.painter.glyphs, &o);
+                shell_draw::draw(&mut bare_paint::canvas::Canvas::over(w, h, out), &mut self.painter.glyphs, &o, self.scale);
             }
         }
         drew

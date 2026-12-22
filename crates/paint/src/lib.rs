@@ -60,8 +60,9 @@ pub struct View<'a> {
     pub scroll: &'a Scroll,
     pub areas: &'a Areas,
     pub bars: (bool, bool),
-    /// Draws the text of the field `NodeId` at its `Item::Field` into the canvas: with the glyphs, the clip, and the offset of the page pixels.
-    pub fields: Option<&'a dyn Fn(NodeId, &mut Canvas, &mut Glyphs, IRect, (i32, i32))>,
+    /// Draws the text of the field `NodeId` at its `Item::Field` into the canvas: with the glyphs, the clip and the offset in device pixels,
+    /// and the device scale.
+    pub fields: Option<&'a dyn Fn(NodeId, &mut Canvas, &mut Glyphs, IRect, (i32, i32), f32)>,
 }
 
 /// The pixels of the layer backdrop that a `Painter` keeps between two draws (64 KiB).
@@ -329,7 +330,7 @@ fn items(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32
             Item::PopTransform => {}
             Item::Field(node) => {
                 if let Some(draw) = view.and_then(|v| v.fields) {
-                    draw(node, canvas, &mut *st.glyphs, clip, off);
+                    draw(node, canvas, &mut *st.glyphs, clip, off, s);
                 }
             }
             Item::Later(_) => unreachable!("`Later` stays in the scratch lists"),

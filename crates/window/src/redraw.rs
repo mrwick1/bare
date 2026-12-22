@@ -59,6 +59,13 @@ pub fn next_size(configure: (Option<NonZeroU32>, Option<NonZeroU32>), current: (
     (side(configure.0, current.0), side(configure.1, current.1))
 }
 
+/// The buffer size for the logical size `logical` at `scale` 120ths (`wp_fractional_scale_v1`: 120 is 1x, 180 is 1.5x). Each
+/// side is rounded half away from zero, as the protocol asks, and stays inside 1 and `MAX_SIDE`.
+pub fn device_size(logical: (u32, u32), scale: u32) -> (u32, u32) {
+    let side = |v: u32| ((u64::from(v) * u64::from(scale) + 60) / 120).clamp(1, u64::from(MAX_SIDE)) as u32;
+    (side(logical.0), side(logical.1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

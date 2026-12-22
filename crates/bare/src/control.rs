@@ -1030,6 +1030,9 @@ struct Hosted {
 }
 
 impl App for Hosted {
+    fn scale(&mut self, scale: f32) {
+        self.page.scale(scale);
+    }
     fn resize(&mut self, w: u32, h: u32) {
         self.page.resize(w, h);
     }

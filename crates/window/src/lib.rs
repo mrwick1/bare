@@ -24,12 +24,17 @@
 //! Timers (S5): `App::tick` runs the work that is due and gives the time of the next work. The loop sleeps in `poll` until that
 //! time at the latest, so page timers and `fetch` tasks run between input events. With no work due, the timeout is none.
 //!
-//! Not here yet: a fractional or integer HiDPI scale (paint draws one pixel for each CSS pixel, see `docs/internal/resources.md`,
-//! "Wayland window"), scroll events, touch, a text input method (IME), the primary selection and drag and drop.
+//! Scale: the buffer has one pixel for each device pixel. With `wp_fractional_scale_v1` and `wp_viewporter`, the buffer is the logical
+//! size times the scale (`redraw::device_size`), and the viewport shows it at the logical size. Else the scale is a whole number and
+//! goes to `wl_surface.set_buffer_scale`. `App::scale` gives the scale. Pointer positions stay in logical pixels.
+//!
+//! Not here yet: scroll events, touch, a text input method (IME), the primary selection and drag and drop.
 
 pub mod clipboard;
 pub mod input;
 pub mod redraw;
+#[cfg(test)]
+mod redraw_scale_tests;
 pub mod slots;
 #[cfg(test)]
 mod clipboard_tests;
@@ -104,8 +109,14 @@ impl Control {
 
 /// The program that the window shows.
 pub trait App {
-    /// The window is `width` by `height` pixels now. Called before `frame`, once for each new size (and for the first).
+    /// The window is `width` by `height` buffer pixels now. Called before `frame`, once for each new size (and for the first).
     fn resize(&mut self, width: u32, height: u32);
+
+    /// The output has `scale` buffer pixels for each logical pixel now (1, 1.5, 2). Called before the `resize` that follows the change.
+    /// The logical size is the buffer size divided by `scale`. A program that ignores it draws at the buffer size, small and sharp.
+    fn scale(&mut self, scale: f32) {
+        let _ = scale;
+    }
 
     /// Draw the picture at the size of the last `resize` into `out`: `width * height` pixels, row by row from the top. `out` is the
     /// free buffer of the window. It holds an older frame or nothing, so draw all of it. Give `false` to keep the frame on screen

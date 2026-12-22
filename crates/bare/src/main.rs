@@ -300,15 +300,22 @@ struct Page {
     styled: (f32, f32),
     layout: Option<bare_layout::fragment::Layout>,
     painter: bare_paint::Painter,
+    /// The window buffer in device pixels, and the device pixels for each CSS pixel.
     size: (u32, u32),
+    scale: f32,
     /// For `BARE_WINDOW_STATS`: when the program started, and the time that the first frame was made.
     started: std::time::Instant,
     first_frame: Option<std::time::Duration>,
 }
 
 impl bare_window::App for Page {
+    fn scale(&mut self, scale: f32) {
+        self.scale = scale;
+        self.painter.set_scale(scale);
+    }
+
     fn resize(&mut self, width: u32, height: u32) {
-        let vp = (width as f32, height as f32);
+        let vp = ((width as f32 / self.scale).round(), (height as f32 / self.scale).round());
         if vp != self.styled {
             self.styles = computed_styles(&mut self.doc, None, vp);
             self.styled = vp;
@@ -340,7 +347,7 @@ fn show_window(arg: &str, viewport: (f32, f32), profile: Option<&str>) -> i32 {
         }
     };
     let config = bare_window::Config { title: format!("bare: {arg}"), app_id: "bare".into(), size: (viewport.0 as u32, viewport.1 as u32) };
-    let mut page = Page { doc, styles, styled: viewport, layout: None, painter: bare_paint::Painter::new(), size: (1, 1), started, first_frame: None };
+    let mut page = Page { doc, styles, styled: viewport, layout: None, painter: bare_paint::Painter::new(), size: (1, 1), scale: 1.0, started, first_frame: None };
     let result = bare_window::Window::open(&config).and_then(|w| w.run(&mut page));
     match result {
         Ok(stats) => {

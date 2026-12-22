@@ -46,18 +46,39 @@ fn width(m: &Metrics, text: &str) -> f32 {
     m.px(font::width(m.face, text))
 }
 
-fn put(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, x: f32, top: i32, m: &Metrics, color: u32, text: &str) {
-    bare_paint::text(canvas, glyphs, clip, x, top + m.ascent as i32, m.size, color, m.face, (0.0, 0.0), text);
+/// The window buffer, drawn in CSS pixels at `scale` device pixels for each.
+struct Out<'c, 'a> {
+    canvas: &'c mut Canvas<'a>,
+    scale: f32,
 }
 
-fn outline(canvas: &mut Canvas, r: IRect, t: i32, color: u32) {
-    for e in [IRect { x1: r.x1, y1: r.y0 + t, ..r }, IRect { y0: r.y1 - t, ..r }, IRect { x1: r.x0 + t, ..r }, IRect { x0: r.x1 - t, ..r }] {
-        canvas.fill(e.intersect(r), color);
+impl Out<'_, '_> {
+    fn dev(&self, r: IRect) -> IRect {
+        let px = |v: i32| (v as f32 * self.scale).round() as i32;
+        IRect { x0: px(r.x0), y0: px(r.y0), x1: px(r.x1), y1: px(r.y1) }
+    }
+
+    fn fill(&mut self, r: IRect, color: u32) {
+        let r = self.dev(r).intersect(self.canvas.bounds());
+        self.canvas.fill(r, color);
     }
 }
 
-pub fn draw(canvas: &mut Canvas, glyphs: &mut Glyphs, o: &Overlay) {
-    let (w, h) = (canvas.width as i32, canvas.height as i32);
+fn put(out: &mut Out, glyphs: &mut Glyphs, clip: IRect, x: f32, top: i32, m: &Metrics, color: u32, text: &str) {
+    let (s, clip) = (out.scale, out.dev(clip));
+    bare_paint::text(out.canvas, glyphs, clip, x * s, ((top as f32 + m.ascent.trunc()) * s).round() as i32, m.size * s, color, m.face, (0.0, 0.0), text);
+}
+
+fn outline(out: &mut Out, r: IRect, t: i32, color: u32) {
+    for e in [IRect { x1: r.x1, y1: r.y0 + t, ..r }, IRect { y0: r.y1 - t, ..r }, IRect { x1: r.x0 + t, ..r }, IRect { x0: r.x1 - t, ..r }] {
+        out.fill(e.intersect(r), color);
+    }
+}
+
+/// Draw `o` over the frame in `canvas`, at `scale` device pixels for each CSS pixel. The places in `o` are CSS pixels.
+pub fn draw(canvas: &mut Canvas, glyphs: &mut Glyphs, o: &Overlay, scale: f32) {
+    let (w, h) = ((canvas.width as f32 / scale).round() as i32, (canvas.height as f32 / scale).round() as i32);
+    let canvas = &mut Out { canvas, scale };
     let all = IRect { x0: 0, y0: 0, x1: w, y1: h };
     let m = Metrics::new(SIZE, Face::Sans);
     let row = m.normal_line_height().ceil() as i32 + 4;

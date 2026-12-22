@@ -25,7 +25,7 @@
 
 use crate::clipboard::{ReadJob, offer_for};
 use crate::input::{self, Cursor, Event, Mods, Repeat};
-use crate::redraw::{Redraw, next_size};
+use crate::redraw::{Redraw, device_size, next_size};
 use crate::slots::{Pick, Slots};
 use crate::{App, Config, Control, Error, Stats};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -62,6 +62,10 @@ use smithay_client_toolkit::{
         },
     },
     shm::{Shm, ShmHandler, raw::RawPool},
+};
+use smithay_client_toolkit::reexports::protocols::wp::{
+    fractional_scale::v1::client::{wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1::{self, WpFractionalScaleV1}},
+    viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -158,8 +162,15 @@ struct State {
     slots: Slots,
     bufs: [Option<Buf>; 2],
     redraw: Redraw,
-    /// The size of the last frame that the program was asked for.
+    /// The size of the last frame that the program was asked for, in buffer pixels, and its scale.
     drawn: (u32, u32),
+    drawn_scale: u32,
+    /// The scale of the output, in 120ths (`wp_fractional_scale_v1`): 120 is 1x, 180 is 1.5x. The buffer is `device_size(want, scale)`.
+    scale: u32,
+    /// With a fractional scale: the viewport that shows the buffer at the logical size, and the object that sends the scale.
+    /// Without: the scale is a whole number, and the surface gets it with `set_buffer_scale`.
+    viewport: Option<WpViewport>,
+    fractional: Option<WpFractionalScaleV1>,
     /// The size of the frame that the last commit showed.
     shown: Option<(u32, u32)>,
     /// When the last frame was committed, until the free buffer is dropped (`IDLE`).
@@ -189,6 +200,11 @@ impl Window {
         let xdg = XdgShell::bind(&globals, &qh).map_err(|e| err("xdg_wm_base", e))?;
         let shm = Shm::bind(&globals, &qh).map_err(|e| err("wl_shm", e))?;
         let window = xdg.create_window(compositor.create_surface(&qh), WindowDecorations::RequestServer, &qh);
+        // A fractional scale needs both globals. A compositor with neither gives a whole-number scale (`scale_factor_changed`).
+        let (fractional, viewport) = match (globals.bind::<WpFractionalScaleManagerV1, State, Proto>(&qh, 1..=1, Proto), globals.bind::<WpViewporter, State, Proto>(&qh, 1..=1, Proto)) {
+            (Ok(f), Ok(v)) => (Some(f.get_fractional_scale(window.wl_surface(), &qh, Proto)), Some(v.get_viewport(window.wl_surface(), &qh, Proto))),
+            _ => (None, None),
+        };
         window.set_title(config.title.clone());
         window.set_app_id(config.app_id.clone());
         // The first commit has no buffer. It asks the compositor for the first configure.
@@ -226,6 +242,10 @@ impl Window {
             bufs: [None, None],
             redraw: Redraw::default(),
             drawn: (0, 0),
+            drawn_scale: 120,
+            scale: 120,
+            viewport,
+            fractional,
             shown: None,
             drawn_at: None,
             want: config.size,
@@ -531,10 +551,18 @@ impl State {
         if !self.redraw.should_draw(self.slots.any_free()) {
             return;
         }
-        let size = self.want;
-        if size != self.drawn {
+        let size = device_size(self.want, self.scale);
+        if (size, self.scale) != (self.drawn, self.drawn_scale) {
+            if self.scale != self.drawn_scale {
+                app.scale(self.scale as f32 / 120.0);
+                self.drawn_scale = self.scale;
+            }
             app.resize(size.0, size.1);
             self.drawn = size;
+            match &self.viewport {
+                Some(v) => v.set_destination(self.want.0 as i32, self.want.1 as i32),
+                None => self.window.wl_surface().set_buffer_scale((self.scale / 120) as i32),
+            }
         }
         let i = match self.slots.pick(size) {
             Pick::Reuse(i) => i,
@@ -606,6 +634,36 @@ fn make_buf(shm: &Shm, (w, h): (u32, u32), slot: usize, qh: &QueueHandle<State>)
     Ok(Buf { pool, buffer })
 }
 
+impl State {
+    /// The output scale is `scale` 120ths now. The next frame is drawn at it.
+    fn set_scale(&mut self, scale: u32) {
+        if scale != self.scale {
+            self.scale = scale;
+            self.redraw.request();
+        }
+    }
+}
+
+/// The user data of the scale and viewport objects.
+struct Proto;
+
+impl Dispatch2<WpFractionalScaleV1, State> for Proto {
+    fn event(&self, state: &mut State, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &Connection, _: &QueueHandle<State>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.set_scale(scale.max(1));
+        }
+    }
+}
+
+macro_rules! no_events {
+    ($($t:ty),*) => {$(
+        impl Dispatch2<$t, State> for Proto {
+            fn event(&self, _: &mut State, _: &$t, _: <$t as smithay_client_toolkit::reexports::client::Proxy>::Event, _: &Connection, _: &QueueHandle<State>) {}
+        }
+    )*};
+}
+no_events!(WpFractionalScaleManagerV1, WpViewporter, WpViewport);
+
 /// The user data of a `wl_buffer`: the slot that it belongs to.
 struct Slot(usize);
 
@@ -618,8 +676,12 @@ impl Dispatch2<wl_buffer::WlBuffer, State> for Slot {
 }
 
 impl CompositorHandler for State {
-    // Paint draws one pixel for each CSS pixel, so the buffer scale stays 1 and the compositor scales the picture.
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    // A whole-number scale. With a fractional scale, `Proto` takes the scale instead.
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, factor: i32) {
+        if self.fractional.is_none() {
+            self.set_scale(factor.max(1) as u32 * 120);
+        }
+    }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.redraw.frame_done();
@@ -636,7 +698,7 @@ impl WindowHandler for State {
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &XdgWindow, configure: WindowConfigure, _: u32) {
         self.stats.configures += 1;
         self.want = next_size(configure.new_size, self.want);
-        self.redraw.configure(self.want != self.drawn);
+        self.redraw.configure(device_size(self.want, self.scale) != self.drawn);
     }
 }
 
