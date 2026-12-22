@@ -104,6 +104,6 @@ Real-window check, part 1 (nested Hyprland, 2026-12-22):
 - Revocation: `https://revoked.badssl.com/` shows "This page did not load / network error: the certificate is revoked". Before this PR the window was blank (bug filed: "A failed page load in the window shows a blank page with no reason").
 - Sandbox: not built.
 
-Open question for the owner: the sandbox shape (design, part 3).
+The owner chose sandbox A, the whole process (2026-12-22). Step 6a: the Landlock call (this PR).
 
-Next step: step 6, after the owner's answer.
+Next step: step 6b, seccomp.

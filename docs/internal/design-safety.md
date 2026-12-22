@@ -59,6 +59,14 @@ C. **Run the page code in a thread with a per-thread Landlock domain.** Landlock
 
 A meets the check and costs no RSS. B is the real page isolation, at a large cost in work and memory. The owner chooses: A now and B later, or B now.
 
+**Chosen: A (owner, 2026-12-22).** The window mode only. Steps:
+
+- 6a. `bare_os::sandbox::landlock(read, write)`: raw Landlock calls, no new crate. Execution is denied everywhere.
+- 6b. seccomp: a deny list (`execve`, `execveat`, `ptrace`, `mount`, `umount2`, `pivot_root`, `chroot`, `bpf`, module and `kexec` calls, `unshare`, `setns`, `process_vm_readv`, `process_vm_writev`, `perf_event_open`, `userfaultfd`, key calls), with `EPERM`, on all threads.
+- 6c. `main` calls both before the first thread of a window starts. Read: `/usr`, `/etc`, `/lib`, `/lib64`, `/proc`, `/sys`, `/dev`, `$XDG_RUNTIME_DIR`, and the XDG user folders (Downloads, Documents, Pictures, Desktop, Videos, Music) for file uploads. Read and write: the data folder, the cache folder, the download folder and `/tmp`. `BARE_NO_SANDBOX=1` turns it off.
+
+Limits of A: a file upload from a folder that is not in the list fails, and so does a `file://` page there. The error page says so.
+
 ## Plan
 
 Steps of about 300 lines or fewer, one PR each:
