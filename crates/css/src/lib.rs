@@ -9,6 +9,9 @@ pub mod content;
 pub mod modern_color;
 pub mod form;
 pub mod generated;
+pub mod gradient;
+#[cfg(test)]
+mod gradient_tests;
 pub mod grid;
 pub mod hints;
 pub mod matching;
