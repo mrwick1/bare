@@ -264,6 +264,12 @@ impl Window {
     pub fn run(mut self, app: &mut dyn App) -> Result<Stats, Error> {
         let qh = self.queue.handle();
         let fail = |e: WaylandError| Error(format!("wayland: {e}"));
+        // Wait for the first size and the scale that comes with it, so the app knows both before its first `tick` runs a script.
+        while !self.state.redraw.configured() && !self.state.exit {
+            self.queue.blocking_dispatch(&mut self.state).map_err(|e| Error(format!("wayland: {e}")))?;
+        }
+        self.queue.roundtrip(&mut self.state).map_err(|e| Error(format!("wayland: {e}")))?;
+        self.state.sync_size(app);
         let mut woke = Instant::now();
         while !self.state.exit {
             self.queue.dispatch_pending(&mut self.state).map_err(|e| Error(format!("wayland: {e}")))?;
@@ -547,10 +553,8 @@ impl State {
         }
     }
 
-    fn maybe_draw(&mut self, app: &mut dyn App, qh: &QueueHandle<State>) {
-        if !self.redraw.should_draw(self.slots.any_free()) {
-            return;
-        }
+    /// Tell the app the buffer size and the scale when either changed since it last heard. Gives the buffer size.
+    fn sync_size(&mut self, app: &mut dyn App) -> (u32, u32) {
         let size = device_size(self.want, self.scale);
         if (size, self.scale) != (self.drawn, self.drawn_scale) {
             if self.scale != self.drawn_scale {
@@ -564,6 +568,14 @@ impl State {
                 None => self.window.wl_surface().set_buffer_scale((self.scale / 120) as i32),
             }
         }
+        size
+    }
+
+    fn maybe_draw(&mut self, app: &mut dyn App, qh: &QueueHandle<State>) {
+        if !self.redraw.should_draw(self.slots.any_free()) {
+            return;
+        }
+        let size = self.sync_size(app);
         let i = match self.slots.pick(size) {
             Pick::Reuse(i) => i,
             Pick::Recreate(i) => {

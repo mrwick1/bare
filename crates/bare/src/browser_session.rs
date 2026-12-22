@@ -747,6 +747,26 @@ impl Session {
         }
     }
 
+    /// The viewport is `w` by `h` CSS pixels now: for the live document, and for each document that loads later.
+    pub fn set_viewport(&mut self, w: f32, h: f32) -> Result<(), String> {
+        self.cfg.viewport = Some((w, h));
+        match &mut self.browser {
+            Some(b) => b.set_viewport(w, h).map(drop).map_err(|e| format!("{e:?}")),
+            None => Ok(()),
+        }
+    }
+
+    /// The window has `scale` device pixels for each CSS pixel now, and had `old`: `devicePixelRatio` and the `resolution` media feature give
+    /// it. An emulation that set another device scale keeps its own.
+    pub fn set_window_scale(&mut self, scale: f32, old: f32) -> Result<usize, String> {
+        let mut e = self.cfg.emulation.as_deref().cloned().unwrap_or_default();
+        if e.device_scale_factor.is_some_and(|d| d != old) {
+            return Ok(0);
+        }
+        e.device_scale_factor = (scale != 1.0).then_some(scale);
+        self.set_emulation(Some(e).filter(|e| *e != crate::emulation::Emulation::default()))
+    }
+
     /// A client that shares the connections of the session.
     pub(crate) fn fork(&mut self) -> Client {
         let (make, store, emu) = (&mut self.cfg.client, &self.store, self.cfg.emulation.as_deref());
