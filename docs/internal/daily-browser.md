@@ -27,4 +27,6 @@ Steps:
 
 Open bugs: none yet.
 
-Next step: step 2.
+Done: step 1 (#1329), step 2 (#1330), step 3 (this PR). The real-window check passes at 1.5 and 2: see [2026-12-22-hidpi-window.md](progress/2026-12-22-hidpi-window.md).
+
+Next step: step 4.
