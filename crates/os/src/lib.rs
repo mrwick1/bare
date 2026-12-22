@@ -8,6 +8,8 @@ pub mod dns;
 pub mod fs;
 pub mod metrics;
 pub mod pages;
+#[cfg(target_os = "linux")]
+pub mod portal;
 pub mod random;
 pub mod scheme;
 pub mod slab;
