@@ -10,7 +10,7 @@ Issue #1210. Design: [../design-css-gradients.md](../design-css-gradients.md).
 
 ## Cost
 
-Instruction counts: `tools/js/cost_matrix.sh`, 222 rows (`bare-stress` and the `style`, `cssom`, `sheets`, `browser` and `geometry` load rows), base a579b25b, 3 runs for each row. No row is over +0.5%. Mean +0.014%. The largest is +0.379% (`bare-stress run block-deep-over-limit 20000`).
+Instruction counts: `tools/js/cost_matrix.sh`, 222 rows (`bare-stress` and the `style`, `cssom`, `sheets`, `browser` and `geometry` load rows), 3 runs for each row. Measured on 2026-12-23. Base: origin/main 33807030. New: the tree of this branch merged with that commit (`git merge-tree`; the branch itself is not merged). No row is over +0.5%. Mean -0.005%. The largest is +0.228% (`bare-stress run boxes-list-items 200000`). jemalloc did not run, because no row was over the limit under glibc. No paint or Vex row exists for this change.
 
 Draw time of one 1920x1080 box, `Painter::draw`, release, 21 draws, AMD Ryzen 9 5900HX. The machine was loaded (load average 17 to 43), so these wall times are only a guide.
 
@@ -31,12 +31,12 @@ Memory: no pixel memory. A draw makes a strip of at most 64 Ki colors (256 KiB).
 
 ## Tests
 
-`crates/css/src/gradient_tests.rs`, `crates/bare/src/browser_gradient_tests.rs`, `crates/paint/tests/gradient.rs`. A page with each kind was painted with `bare --paint` and looked at.
+`crates/css/src/gradient_tests.rs`, `crates/bare/src/browser_gradient_tests.rs`, `crates/paint/tests/gradient.rs`. `crates/bare/tests/gradient_paint.rs` paints `tools/fixtures/gradient/page.html` with `bare --paint` and checks the colors of each kind at known points.
 
 ## Not tested, gaps
 
 - No pixel compare with Chrome. This machine has no Chrome.
-- Not tested in a window, on a real site, on Windows, or after a rebase on the newest main.
+- Not tested in a window, on a real site or on Windows. After the merge with origin/main only the cost rows ran, not the tests. The draw times are from before that merge.
 - Peak memory and time to ready were not measured.
 - Not drawn: a gradient as `mask-image`, `-webkit-` gradients, `min()` or `max()` in a stop, layers after the first. `in <color space>` mixes in sRGB.
 - Conic is the slowest kind: the angle of each pixel is not vectorized.
