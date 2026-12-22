@@ -92,6 +92,12 @@ pub enum Act {
     Blur,
     /// The command line ended with Enter.
     Run(String),
+    /// The address bar ended with Enter: open its text (`url_of`) in the page.
+    Go(String),
+    /// Start the address bar with the URL of the page (Ctrl+L, a click on the field).
+    Address,
+    /// Open a blank page and start the address bar (Ctrl+T).
+    NewTab,
     /// The find line ended with Enter.
     Find(String),
     /// The next (`1`) or previous (`-1`) match.
@@ -118,6 +124,10 @@ pub struct Keys {
     pub line: String,
     pub caret: usize,
     pub prompt: char,
+    /// COMMAND is the address bar of the chrome band, not the `:` line. `fresh`: no key has touched the URL yet, so the first typed
+    /// key replaces it.
+    pub bar: bool,
+    pub fresh: bool,
     history: Vec<String>,
     /// The place in `history` while Up and Down walk it, and the line that the walk left.
     walk: Option<(usize, String)>,
@@ -131,7 +141,7 @@ pub struct Keys {
 
 impl Default for Keys {
     fn default() -> Keys {
-        Keys { mode: Mode::Normal, pending: None, line: String::new(), caret: 0, prompt: ':', history: Vec::new(), walk: None, labels: Vec::new(), typed: String::new(), new_page: false, eaten: Vec::new() }
+        Keys { mode: Mode::Normal, pending: None, line: String::new(), caret: 0, prompt: ':', bar: false, fresh: false, history: Vec::new(), walk: None, labels: Vec::new(), typed: String::new(), new_page: false, eaten: Vec::new() }
     }
 }
 
@@ -176,8 +186,34 @@ impl Keys {
         self.begin(Mode::Command, ':', text);
     }
 
+    /// Start the address bar with `url` in it.
+    pub fn address(&mut self, url: &str) {
+        self.begin(Mode::Command, ':', url);
+        (self.bar, self.fresh) = (true, true);
+    }
+
     fn begin(&mut self, mode: Mode, prompt: char, text: &str) {
         (self.mode, self.prompt, self.line, self.caret, self.walk) = (mode, prompt, text.to_string(), text.chars().count(), None);
+        (self.bar, self.fresh) = (false, false);
+    }
+
+    /// The keys of other browsers, in NORMAL and INSERT. They do not clash with the vim keys, which have no Ctrl.
+    fn browser_key(k: &Key) -> Option<Act> {
+        if k.key == "F5" && !k.mods() {
+            return Some(Act::Reload);
+        }
+        if !k.ctrl || k.alt || k.meta {
+            return None;
+        }
+        Some(match k.key {
+            "l" | "L" => Act::Address,
+            "t" | "T" => Act::NewTab,
+            "w" | "W" => Act::ClosePage,
+            "r" | "R" => Act::Reload,
+            "Tab" | "PageDown" => Act::NextPage,
+            "PageUp" => Act::PrevPage,
+            _ => return None,
+        })
     }
 
     /// Text that arrived from the clipboard for the line (`Act::PasteLine`). Line breaks go: the line has one line.
@@ -193,7 +229,12 @@ impl Keys {
             let at = self.eaten.iter().position(|e| e == k.key);
             return Out { eat: at.map(|i| self.eaten.remove(i)).is_some(), acts: Vec::new() };
         }
+        let browser = matches!(self.mode, Mode::Insert | Mode::Normal).then(|| Keys::browser_key(&k)).flatten();
         let out = match self.mode {
+            _ if browser.is_some() => {
+                self.pending = None;
+                Out { eat: true, acts: browser.into_iter().collect() }
+            }
             Mode::Insert => self.insert(k),
             Mode::Normal => self.normal(k, now),
             Mode::Command | Mode::Find => self.edit(k),
@@ -290,6 +331,15 @@ impl Keys {
     /// COMMAND and FIND: every key is eaten.
     fn edit(&mut self, k: Key) -> Out {
         let mut acts = vec![Act::Redraw];
+        // The first key in the address bar: a typed character or a delete replaces the URL; a move keeps it.
+        if std::mem::take(&mut self.fresh) && !k.mods() {
+            if k.ch().is_some() || matches!(k.key, "Backspace" | "Delete") {
+                (self.line, self.caret) = (String::new(), 0);
+            }
+            if matches!(k.key, "Backspace" | "Delete") {
+                return Out { eat: true, acts };
+            }
+        }
         let len = self.line.chars().count();
         if k.ctrl && !k.alt && !k.meta {
             match k.key {
@@ -318,7 +368,13 @@ impl Keys {
         match k.key {
             "Escape" => {
                 self.mode = Mode::Normal;
+                self.bar = false;
                 acts = vec![Act::Cancel];
+            }
+            "Enter" if std::mem::take(&mut self.bar) => {
+                self.mode = Mode::Normal;
+                self.caret = 0;
+                acts = vec![Act::Go(std::mem::take(&mut self.line))];
             }
             "Enter" => {
                 let text = std::mem::take(&mut self.line);

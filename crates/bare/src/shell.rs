@@ -20,7 +20,10 @@
 //! | `/` `n` `N` | find; next match; previous match |
 //! | `:` | command line |
 //!
-//! Any other key, and any key with Ctrl, Alt or Meta, goes to the page (Alt+Left still goes back).
+//! In NORMAL and INSERT, the keys of other browsers act too: Ctrl+L (address bar), Ctrl+T (new page and address bar), Ctrl+W (close),
+//! Ctrl+Tab and Ctrl+PageDown (next page), Ctrl+PageUp (previous page), Ctrl+R and F5 (reload).
+//!
+//! Any other key, and any other key with Ctrl, Alt or Meta, goes to the page (Alt+Left still goes back).
 //!
 //! INSERT starts by itself when an editable element has the focus, and ends when the focus leaves. Every key goes to the page there.
 //! Escape goes to the page, then takes the focus off the element and returns to NORMAL.
@@ -185,7 +188,9 @@ impl Shell {
         let tabs = self.tab_names();
         let s = &mut self.pages[self.cur];
         let url = s.page.url().unwrap_or_else(|| s.asked.clone());
-        let bar = shell_chrome::Bar { tabs: &tabs, cur: self.cur, url: &url, load: self.load };
+        let edit = (self.keys.bar && self.keys.mode == Mode::Command).then_some((self.keys.caret, self.keys.fresh));
+        let url = if edit.is_some() { self.keys.line.clone() } else { url };
+        let bar = shell_chrome::Bar { tabs: &tabs, cur: self.cur, url: &url, load: self.load, edit };
         let canvas = &mut bare_paint::canvas::Canvas::over(self.size.0, self.band(), out);
         shell_chrome::draw(&mut shell_draw::Out { canvas, scale: self.scale }, &mut self.painter.glyphs, &bar);
     }
@@ -519,6 +524,16 @@ impl Shell {
                 self.page().touched();
             }
             Act::Run(line) => self.run(&line, ctl),
+            Act::Go(text) if text.trim().is_empty() => {}
+            Act::Go(text) => self.navigate(Some(&shell_keys::url_of(&text))),
+            Act::Address => {
+                let url = self.page().url().unwrap_or_else(|| self.pages[self.cur].asked.clone());
+                self.keys.address(if url == "about:blank" { "" } else { &url });
+            }
+            Act::NewTab => match self.open("about:blank", true) {
+                Ok(()) => self.keys.address(""),
+                Err(e) => self.say(e),
+            },
             Act::Find(text) => self.find(&text),
             Act::FindStep(d) => self.step(d),
             Act::Cancel => self.cands.clear(),
@@ -539,15 +554,11 @@ impl Shell {
             }
             (_, 1..) => return,
             (Hit::Tab(i), _) => drop(self.switch(i)),
-            (Hit::NewTab, _) => {
-                if let Err(e) = self.open("about:blank", true) {
-                    self.say(e);
-                }
-            }
+            (Hit::NewTab, _) => self.act(Act::NewTab, ctl),
             (Hit::Back, _) => self.act(Act::Back, ctl),
             (Hit::Forward, _) => self.act(Act::Forward, ctl),
             (Hit::Reload, _) => self.act(Act::Reload, ctl),
-            (Hit::Field, _) => self.act(Act::OpenCurrent, ctl),
+            (Hit::Field, _) => self.act(Act::Address, ctl),
         }
         self.sync(ctl, true);
     }
@@ -556,6 +567,7 @@ impl Shell {
     fn overlay(&mut self) -> Overlay {
         let mut o = Overlay { insert: self.keys.mode == Mode::Insert, ..Overlay::default() };
         o.line = match self.keys.mode {
+            Mode::Command if self.keys.bar => None,
             Mode::Command | Mode::Find => Some((format!("{}{}", self.keys.prompt, self.keys.line), Some(1 + self.keys.caret))),
             Mode::Hint => Some((format!("-- HINT -- {}", self.keys.typed), None)),
             _ => self.message.as_ref().map(|m| (m.0.clone(), None)),
@@ -656,7 +668,7 @@ impl App for Shell {
             }
             // A click or the wheel moves the page under the labels.
             Event::PointerButton { .. } | Event::Wheel { .. } => {
-                if self.keys.mode == Mode::Hint {
+                if self.keys.mode == Mode::Hint || (self.keys.bar && matches!(event, Event::PointerButton { .. })) {
                     self.keys.reset();
                     self.cands.clear();
                     ui = true;

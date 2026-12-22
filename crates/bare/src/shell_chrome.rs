@@ -21,6 +21,7 @@ const INK: u32 = 0xFF20_2124;
 const DIM: u32 = 0xFF5F_6368;
 const LINE: u32 = 0xFFDA_DCE0;
 const LOAD: u32 = 0xFF1A_73E8;
+const SELECT: u32 = 0xFFC2_DBFF;
 
 /// How far the current page has loaded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -39,6 +40,8 @@ pub struct Bar<'a> {
     pub cur: usize,
     pub url: &'a str,
     pub load: Load,
+    /// The field is being edited: the caret (a char index), and whether the whole text is selected (the first key replaces it).
+    pub edit: Option<(usize, bool)>,
 }
 
 /// The places of the parts of the band in a window `w` CSS pixels wide.
@@ -139,7 +142,20 @@ pub fn draw(out: &mut Out, glyphs: &mut Glyphs, bar: &Bar) {
     arrow(out, p.buttons[1], -1.0);
     reload(out, p.buttons[2]);
     out.fill(p.field, FIELD);
-    put(out, glyphs, p.field, (p.field.x0 + 10) as f32, row(p.field), &m, INK, bar.url);
+    let tx = p.field.x0 + 10;
+    match bar.edit {
+        Some((_, true)) if !bar.url.is_empty() => {
+            let r = IRect { x0: tx, y0: p.field.y0 + 4, x1: tx + width(&m, bar.url).ceil() as i32, y1: p.field.y1 - 4 }.intersect(p.field);
+            out.fill(r, SELECT);
+        }
+        Some((caret, _)) => {
+            let head: String = bar.url.chars().take(caret).collect();
+            let x = tx + width(&m, &head).round() as i32;
+            out.fill(IRect { x0: x, y0: p.field.y0 + 4, x1: x + 1, y1: p.field.y1 - 4 }.intersect(p.field), INK);
+        }
+        None => {}
+    }
+    put(out, glyphs, p.field, tx as f32, row(p.field), &m, INK, bar.url);
     out.fill(IRect { x0: 0, y0: TOP as i32 - 1, x1: w, y1: TOP as i32 }, LINE);
     let part = match bar.load {
         Load::Done => 0,

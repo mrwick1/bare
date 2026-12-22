@@ -47,6 +47,6 @@ Steps:
 
 Open bugs: none yet.
 
-Done: step 1 (#1333), step 2 (#1334), step 3 (this PR).
+Done: step 1 (#1333), step 2 (#1334), step 3 (#1335), step 4 (this PR).
 
-Next step: step 4.
+Next step: step 5.

@@ -90,6 +90,8 @@ mod shell_pages_tests;
 #[cfg(test)]
 mod shell_chrome_tests;
 #[cfg(test)]
+mod shell_address_tests;
+#[cfg(test)]
 mod shell_keys_tests;
 #[cfg(test)]
 mod shell_modes_tests;
