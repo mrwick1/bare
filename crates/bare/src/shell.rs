@@ -143,6 +143,8 @@ pub struct Shell {
     /// The profile that keeps the tabs (`session.bin`), and what was written there.
     profile: Option<crate::profile::Profile>,
     session: Session,
+    /// The visits of all tabs (`history.rs`).
+    history: crate::history::History,
     /// Is the chrome band shown, and the load state that it shows?
     chrome: bool,
     load: shell_chrome::Load,
@@ -159,7 +161,8 @@ impl Shell {
         // The pages ask for tabs, and answer the dialogs as with no policy.
         crate::agent::set_policy(false, None);
         let profile = saver.as_ref().map(|s| s.profile().clone());
-        Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
+        let history = profile.as_ref().map_or_else(crate::history::History::in_memory, crate::history::History::open);
+        Shell { pages: vec![Slot::new(Some(first), url, url)], cur: 0, net, root, saver, profile, session: Session::default(), history, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
     }
 
     /// Every page calls `wake` when a job ends, so the window loop sleeps until then (`Page::wake_on_done`).
@@ -249,6 +252,11 @@ impl Shell {
     #[cfg(test)]
     pub(crate) fn use_profile(&mut self, profile: crate::profile::Profile) {
         self.profile = Some(profile);
+    }
+
+    /// The visits of all tabs.
+    pub fn history(&self) -> &crate::history::History {
+        &self.history
     }
 
     /// Start the address bar, empty (a window that opens on a blank page).
@@ -409,8 +417,18 @@ impl Shell {
             let Some(page) = s.page.as_mut() else { continue };
             let key = page.doc_key();
             if key != s.named {
+                let title = page.title();
+                // A new document is a visit; a new title of the same document renames the visit. The page has no URL until its
+                // first document is in.
+                if let Some(url) = page.url() {
+                    if key.0 != s.named.0 {
+                        self.history.visit(&url, &title, crate::history::now());
+                    } else {
+                        self.history.retitle(&url, &title);
+                    }
+                }
                 s.named = key;
-                let name = Some(page.title()).filter(|t| !t.is_empty()).or_else(|| page.url()).unwrap_or_else(|| s.asked.clone());
+                let name = Some(title).filter(|t| !t.is_empty()).or_else(|| page.url()).unwrap_or_else(|| s.asked.clone());
                 changed |= name != s.name;
                 s.name = name;
             }
@@ -445,7 +463,8 @@ impl Shell {
             ctl.redraw();
         }
         let key = (self.cur, self.pages.len(), self.page().doc_key());
-        if self.chrome && self.names() {
+        // Each tick names the tabs again whose document changed: the history sees each document, also in a background tab.
+        if self.names() && self.chrome {
             ctl.redraw();
         }
         if key == self.made {
