@@ -51,6 +51,7 @@ pub mod shell;
 pub mod shell_keys;
 mod shell_page;
 mod shell_draw;
+mod shell_chrome;
 mod images;
 pub mod control;
 pub mod force;
@@ -86,6 +87,8 @@ mod page_live_iframe_tests;
 mod page_live_slow_script_tests;
 #[cfg(test)]
 mod shell_pages_tests;
+#[cfg(test)]
+mod shell_chrome_tests;
 #[cfg(test)]
 mod shell_keys_tests;
 #[cfg(test)]

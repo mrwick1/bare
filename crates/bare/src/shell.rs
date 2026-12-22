@@ -60,6 +60,7 @@
 use crate::browser_navigation::WebStorage;
 use crate::page::Page;
 use bare_net::http::Client;
+use crate::shell_chrome;
 use crate::shell_draw::{self, Label, Overlay};
 use crate::shell_keys::{self, Act, Cmd, Key, Keys, Mode};
 use crate::shell_page::{self, Cand, Found, Move};
@@ -90,6 +91,9 @@ struct Search {
 struct Slot {
     page: Page,
     asked: String,
+    /// The name of its tab: the title, or the URL. `names` sets it again when the document key moved from `named`.
+    name: String,
+    named: (usize, u64, u64),
 }
 
 pub struct Shell {
@@ -115,6 +119,9 @@ pub struct Shell {
     listing: bool,
     want: Option<Paste>,
     painter: bare_paint::Painter,
+    /// Is the chrome band shown, and the load state that it shows?
+    chrome: bool,
+    load: shell_chrome::Load,
     /// What the shell asked of the window (a `Control` cannot be read outside its crate): for the tests.
     #[cfg(test)]
     pub(crate) sent: Vec<String>,
@@ -127,7 +134,7 @@ impl Shell {
         let root = first.storage().unwrap_or_default();
         // The pages ask for tabs, and answer the dialogs as with no policy.
         crate::agent::set_policy(false, None);
-        Shell { pages: vec![Slot { page: first, asked: url.to_string() }], cur: 0, net, root, saver, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), #[cfg(test)] sent: Vec::new() }
+        Shell { pages: vec![Slot { page: first, asked: url.to_string(), name: url.to_string(), named: (usize::MAX, 0, 0) }], cur: 0, net, root, saver, size, scale: 1.0, wake: None, shown: String::new(), made: (usize::MAX, 0, (0, 0, 0)), keys: Keys::new(), message: None, cands: Vec::new(), search: None, listing: false, want: None, painter: bare_paint::Painter::new(), chrome: false, load: shell_chrome::Load::Done, #[cfg(test)] sent: Vec::new() }
     }
 
     /// Every page calls `wake` when a job ends, so the window loop sleeps until then (`Page::wake_on_done`).
@@ -142,6 +149,45 @@ impl Shell {
     fn hook(page: &mut Page, wake: &Arc<dyn Fn() + Send + Sync>) {
         let wake = wake.clone();
         page.wake_on_done(move || wake());
+    }
+
+    /// Show the chrome band above the page.
+    pub fn set_chrome(&mut self, on: bool) {
+        self.chrome = on;
+        self.resize(self.size.0, self.size.1);
+    }
+
+    /// The rows of the band in buffer pixels.
+    fn band(&self) -> u32 {
+        if self.chrome { (shell_chrome::TOP as f32 * self.scale).round() as u32 } else { 0 }
+    }
+
+    /// The size of a page in buffer pixels: the window less the band.
+    fn page_size(&self) -> (u32, u32) {
+        (self.size.0, self.size.1.saturating_sub(self.band()).max(1))
+    }
+
+    /// The load state of the current page, for the loading bar.
+    fn load_now(&mut self) -> shell_chrome::Load {
+        let page = &mut self.pages[self.cur].page;
+        if page.loading() {
+            return shell_chrome::Load::Doc;
+        }
+        match page.browser() {
+            Some(b) if b.loaded() && b.pending_fetches() == 0 => shell_chrome::Load::Done,
+            Some(_) => shell_chrome::Load::Rest,
+            None => shell_chrome::Load::Doc,
+        }
+    }
+
+    /// Draw the band into the first rows of `out`.
+    fn draw_band(&mut self, out: &mut [u32]) {
+        let tabs = self.tab_names();
+        let s = &mut self.pages[self.cur];
+        let url = s.page.url().unwrap_or_else(|| s.asked.clone());
+        let bar = shell_chrome::Bar { tabs: &tabs, cur: self.cur, url: &url, load: self.load };
+        let canvas = &mut bare_paint::canvas::Canvas::over(self.size.0, self.band(), out);
+        shell_chrome::draw(&mut shell_draw::Out { canvas, scale: self.scale }, &mut self.painter.glyphs, &bar);
     }
 
     /// The index of the current page.
@@ -173,15 +219,16 @@ impl Shell {
     /// current page that loads another URL ends its document (its history and its `sessionStorage` go with it).
     pub fn open(&mut self, url: &str, new_page: bool) -> Result<(), String> {
         let css = |v: u32| ((v as f32 / self.scale).round() as u32).max(1);
-        let mut page = Page::open_shared(url, (css(self.size.0), css(self.size.1)), &self.net, &self.root)?;
+        let (w, h) = self.page_size();
+        let mut page = Page::open_shared(url, (css(w), css(h)), &self.net, &self.root)?;
         if self.scale != 1.0 {
             page.scale(self.scale);
-            page.resize(self.size.0, self.size.1);
+            page.resize(w, h);
         }
         if let Some(w) = &self.wake {
             Shell::hook(&mut page, w);
         }
-        let slot = Slot { page, asked: url.to_string() };
+        let slot = Slot { page, asked: url.to_string(), name: url.to_string(), named: (usize::MAX, 0, 0) };
         if new_page {
             self.pages.push(slot);
             self.cur = self.pages.len() - 1;
@@ -234,9 +281,29 @@ impl Shell {
     /// The title for the window: `[i/n] <document.title or URL> — bare`.
     pub fn title(&mut self) -> String {
         let (i, n) = (self.cur + 1, self.pages.len());
-        let s = &mut self.pages[self.cur];
-        let name = Some(s.page.title()).filter(|t| !t.is_empty()).or_else(|| s.page.url()).unwrap_or_else(|| s.asked.clone());
-        format!("[{i}/{n}] {name} — bare")
+        self.names();
+        format!("[{i}/{n}] {} — bare", self.pages[self.cur].name)
+    }
+
+    /// Name each tab again whose document changed. The key is cheap; the title walks the tree.
+    fn names(&mut self) -> bool {
+        let mut changed = false;
+        for s in &mut self.pages {
+            let key = s.page.doc_key();
+            if key != s.named {
+                s.named = key;
+                let name = Some(s.page.title()).filter(|t| !t.is_empty()).or_else(|| s.page.url()).unwrap_or_else(|| s.asked.clone());
+                changed |= name != s.name;
+                s.name = name;
+            }
+        }
+        changed
+    }
+
+    /// The names of the tabs.
+    pub(crate) fn tab_names(&mut self) -> Vec<String> {
+        self.names();
+        self.pages.iter().map(|s| s.name.clone()).collect()
     }
 
     /// Open a page for each tab that a page asked for, and switch to the last one. The policy ends with the read: set it again.
@@ -260,8 +327,14 @@ impl Shell {
             ctl.redraw();
         }
         let key = (self.cur, self.pages.len(), self.pages[self.cur].page.doc_key());
+        if self.chrome && self.names() {
+            ctl.redraw();
+        }
         if key == self.made {
             return;
+        }
+        if self.chrome {
+            ctl.redraw();
         }
         self.made = key;
         let t = self.title();
@@ -486,24 +559,44 @@ impl App for Shell {
 
     fn resize(&mut self, width: u32, height: u32) {
         self.size = (width, height);
+        let (w, h) = self.page_size();
         for s in &mut self.pages {
-            s.page.resize(width, height);
+            s.page.resize(w, h);
         }
     }
 
     fn frame(&mut self, ctl: &mut Control, out: &mut [u32]) -> bool {
-        let drew = self.pages[self.cur].page.frame(ctl, out);
+        let (w, h) = self.page_size();
+        let (band, rest) = out.split_at_mut(self.band() as usize * w as usize);
+        let rest = &mut rest[..w as usize * h as usize];
+        let mut drew = self.pages[self.cur].page.frame(ctl, rest);
+        if self.chrome {
+            // The band changes while the next document is on its way: show it over a blank page.
+            if !drew {
+                rest.fill(0xFFFF_FFFF);
+                drew = true;
+            }
+            self.draw_band(band);
+        }
         if drew && (self.keys.mode != Mode::Normal || self.message.is_some() || self.search.as_ref().is_some_and(|s| s.mark.is_some()) || self.listing) {
             let o = self.overlay();
-            let (w, h) = self.size;
             if !o.is_empty() {
-                shell_draw::draw(&mut bare_paint::canvas::Canvas::over(w, h, out), &mut self.painter.glyphs, &o, self.scale);
+                shell_draw::draw(&mut bare_paint::canvas::Canvas::over(w, h, rest), &mut self.painter.glyphs, &o, self.scale);
             }
         }
         drew
     }
 
-    fn event(&mut self, event: Event, ctl: &mut Control) {
+    fn event(&mut self, mut event: Event, ctl: &mut Control) {
+        // The page sees the pointer in its own place, below the band. The band takes the events over it.
+        if self.chrome {
+            let top = shell_chrome::TOP as f64;
+            match &mut event {
+                Event::PointerMove { y, .. } | Event::PointerButton { y, .. } | Event::Wheel { y, .. } if *y < top => return,
+                Event::PointerMove { y, .. } | Event::PointerButton { y, .. } | Event::Wheel { y, .. } => *y -= top,
+                _ => {}
+            }
+        }
         let before = self.keys.mode;
         let mut ui = false;
         let mut focus = false;
@@ -576,6 +669,13 @@ impl App for Shell {
             }
             Some((_, until)) => next = Some(next.map_or(until, |n| n.min(until))),
             None => {}
+        }
+        if self.chrome {
+            let load = self.load_now();
+            if load != self.load {
+                self.load = load;
+                redraw = true;
+            }
         }
         if self.search.as_ref().is_some_and(|s| s.mark.is_some() && s.doc != self.pages[self.cur].page.doc_key().0) {
             self.search = self.search.take().map(|s| Search { mark: None, ..s });

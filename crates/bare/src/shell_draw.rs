@@ -42,29 +42,29 @@ impl Overlay {
     }
 }
 
-fn width(m: &Metrics, text: &str) -> f32 {
+pub(crate) fn width(m: &Metrics, text: &str) -> f32 {
     m.px(font::width(m.face, text))
 }
 
 /// The window buffer, drawn in CSS pixels at `scale` device pixels for each.
-struct Out<'c, 'a> {
-    canvas: &'c mut Canvas<'a>,
-    scale: f32,
+pub(crate) struct Out<'c, 'a> {
+    pub canvas: &'c mut Canvas<'a>,
+    pub scale: f32,
 }
 
 impl Out<'_, '_> {
-    fn dev(&self, r: IRect) -> IRect {
+    pub fn dev(&self, r: IRect) -> IRect {
         let px = |v: i32| (v as f32 * self.scale).round() as i32;
         IRect { x0: px(r.x0), y0: px(r.y0), x1: px(r.x1), y1: px(r.y1) }
     }
 
-    fn fill(&mut self, r: IRect, color: u32) {
+    pub fn fill(&mut self, r: IRect, color: u32) {
         let r = self.dev(r).intersect(self.canvas.bounds());
         self.canvas.fill(r, color);
     }
 }
 
-fn put(out: &mut Out, glyphs: &mut Glyphs, clip: IRect, x: f32, top: i32, m: &Metrics, color: u32, text: &str) {
+pub(crate) fn put(out: &mut Out, glyphs: &mut Glyphs, clip: IRect, x: f32, top: i32, m: &Metrics, color: u32, text: &str) {
     let (s, clip) = (out.scale, out.dev(clip));
     bare_paint::text(out.canvas, glyphs, clip, x * s, ((top as f32 + m.ascent.trunc()) * s).round() as i32, m.size * s, color, m.face, (0.0, 0.0), text);
 }
