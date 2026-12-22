@@ -124,6 +124,9 @@ pub struct DisplayList {
     /// The checkedness of a checkbox or a radio, when the host knows it (a click or a script changes it): the input and whether it is
     /// checked. An input that is not here is checked when it has the `checked` attribute. The host sets it before `build`.
     pub ticked: Vec<(NodeId, bool)>,
+    /// The text after the button of a file input that holds files, when the host knows them: the input, and the name of its file or
+    /// the count of its files. An input that is not here shows "No file chosen". The host sets it before `build`.
+    pub files: Vec<(NodeId, String)>,
     // The scratch lists of `build`. They keep their memory from one frame to the next.
     lines: Vec<Item>,
     floats: Vec<u32>,
@@ -1273,6 +1276,8 @@ impl Builder<'_> {
                 self.fill(false, s, 0xffef_efef);
                 self.ring(s, 1, GRAY);
             }
+            // The button is drawn with the text (`file_input`), also when the page styles the box.
+            Control::File => {}
             Control::Check { radio: false } => {
                 let s = Shape::new(b, [2.9; 8]);
                 if checked {
@@ -1299,6 +1304,9 @@ impl Builder<'_> {
 
     /// The text of a control, then the mark of a field whose text the host draws.
     fn control(&mut self, f: &Fragment, style: &ComputedStyle, c: Control) {
+        if c == Control::File {
+            return self.file_input(f, style);
+        }
         self.control_text(f, style, c);
         if matches!(c, Control::Field | Control::TextArea) && self.list.hosted.iter().any(|h| h.0 == f.node) {
             self.list.items.push(Item::Field(f.node));
@@ -1366,6 +1374,38 @@ impl Builder<'_> {
         let len = value.len() as u32;
         self.list.items.push(Item::PushClip(content));
         self.list.items.push(Item::Text { x, baseline, size: m.size, color, at, len, face: m.face });
+        self.list.items.push(Item::PopClip);
+    }
+
+    /// A file input: a button at the left of the content box, centered in the height, then the name of the chosen file or "No file
+    /// chosen". The content box clips both.
+    fn file_input(&mut self, f: &Fragment, style: &ComputedStyle) {
+        let content = content_box(f, style);
+        if content.intersect(self.view).is_empty() {
+            return;
+        }
+        let m = Metrics::of(style);
+        let (button, gap) = controls::file_button(&m);
+        let h = (content.y1 - content.y0) as f32;
+        let tall = (m.line_height(style) + 6.0).min(h);
+        let top = content.y0 as f32 + ((h - tall) / 2.0).floor();
+        let x = content.x0 as f32;
+        let face = IRect { x0: content.x0, y0: snap(top), x1: snap(x + button), y1: snap(top + tall) }.intersect(content);
+        self.list.items.push(Item::PushClip(content));
+        let s = Shape::new(face, [2.9; 8]);
+        self.fill(false, s, 0xffef_efef);
+        self.ring(s, 1, 0xff76_7676);
+        let color = argb(style.color(Property::TextColor));
+        if color >> 24 != 0 {
+            let baseline = snap(content.y0 as f32 + controls::baseline(&self.tree, f.node, h));
+            let after = self.list.files.iter().find(|e| e.0 == f.node).map_or(controls::NO_FILE.to_string(), |e| e.1.clone());
+            let label_x = x + ((button - controls::text_width(&m, controls::FILE_BUTTON)) / 2.0).max(0.0);
+            for (tx, t) in [(label_x, controls::FILE_BUTTON.to_string()), (x + button + gap, after)] {
+                let at = self.list.text.len() as u32;
+                self.list.text.push_str(&t);
+                self.list.items.push(Item::Text { x: tx, baseline, size: m.size, color, at, len: t.len() as u32, face: m.face });
+            }
+        }
         self.list.items.push(Item::PopClip);
     }
 
@@ -1595,7 +1635,7 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
         Control::Field => (0xffff_ffff, 2.0, K::Inset),
         Control::Label | Control::Button => (0xffef_efef, 2.0, K::Outset),
         Control::TextArea | Control::Select => (0xffff_ffff, 1.0, K::Solid),
-        Control::Check { .. } => (0, 0.0, K::None),
+        Control::Check { .. } | Control::File => (0, 0.0, K::None),
     };
     if argb(style.color(Property::BackgroundColor)) != bg {
         return false;

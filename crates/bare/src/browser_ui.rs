@@ -804,6 +804,15 @@ impl<E: Eng> Dom<E> {
         Ok(true)
     }
 
+    /// What a file input shows after its button: the name of its one file, the count of its files, or `None` when it has none.
+    pub(crate) fn input_file_text(&self, n: NodeId) -> Option<String> {
+        match self.st.borrow().inputs.get(&n).map(|i| &i.files[..]).unwrap_or_default() {
+            [] => None,
+            [one] => Some(one.name.clone()),
+            all => Some(format!("{} files", all.len())),
+        }
+    }
+
     pub(crate) fn input_checked(&self, n: NodeId) -> bool {
         self.st.borrow().inputs.get(&n).and_then(|i| i.checked).unwrap_or_else(|| attr(&self.doc.borrow(), n, "checked").is_some())
     }

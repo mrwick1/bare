@@ -74,9 +74,11 @@ pub enum Control {
     TextArea,
     /// `<button>`: content like an inline-block, centered in the height.
     Button,
+    /// `<input type=file>`: a button, then the name of the file. The width does not follow the name: a long one is cut.
+    File,
 }
 
-/// The control that `node` is, if it is one. Types that draw something we do not have (`file`, `color`, `range`, `date`,
+/// The control that `node` is, if it is one. Types that draw something we do not have (`color`, `range`, `date`,
 /// `image`) are no control: they keep the box of the style sheet.
 pub fn of(tree: &Tree, node: NodeId) -> Option<Control> {
     let NodeData::Element { name, .. } = *tree.doc.data(node) else { return None };
@@ -89,7 +91,8 @@ pub fn of(tree: &Tree, node: NodeId) -> Option<Control> {
             _ if is("checkbox") => Some(Control::Check { radio: false }),
             _ if is("radio") => Some(Control::Check { radio: true }),
             _ if is("submit") || is("reset") || is("button") => Some(Control::Label),
-            _ if ["file", "color", "range", "date", "datetime-local", "time", "month", "week", "image", "hidden"].iter().any(|t| is(t)) => None,
+            _ if is("file") => Some(Control::File),
+            _ if ["color", "range", "date", "datetime-local", "time", "month", "week", "image", "hidden"].iter().any(|t| is(t)) => None,
             _ => Some(Control::Field),
         };
     }
@@ -133,6 +136,15 @@ pub fn label<'a>(tree: &Tree<'a>, node: NodeId) -> &'a str {
     } else {
         ""
     }
+}
+
+/// The label of the button of a file input, and the text after it when it holds no file (Chrome's words).
+pub const FILE_BUTTON: &str = "Choose File";
+pub const NO_FILE: &str = "No file chosen";
+
+/// The width of the button of a file input (padding 6 and border 2 on each side, as a button), and the room after it.
+pub fn file_button(m: &Metrics) -> (f32, f32) {
+    (text_width(m, FILE_BUTTON) + 16.0, 4.0)
 }
 
 /// The width of a text, in pixels, in a font of `m`.
@@ -194,6 +206,11 @@ pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
             Some(((chars * avg).ceil() + max_width(m.size) - avg, line))
         }
         Control::Label => Some((text_width(&m, label(tree, node)), line)),
+        // The button is as tall as a button (padding 1 and border 2, above and below).
+        Control::File => {
+            let (button, gap) = file_button(&m);
+            Some((button + gap + text_width(&m, NO_FILE), line + 6.0))
+        }
         Control::Select => {
             let widest = options(tree, node).iter().map(|&o| text_width(&m, &option_text(tree, o))).fold(0.0f32, f32::max);
             Some((widest, line))
