@@ -524,4 +524,10 @@ impl<E: Eng> Browser<E> {
         // No JS caller, so no step budget: see `Dom::effective` for the bound.
         self.dom.effective(None, input).ok().flatten().map(|(s, _)| (s.start, s.end, s.dir.name()))
     }
+
+    /// The selection that the window draws in a field: as `input_selection`, but also in a field that selection does not apply to
+    /// (`email`, `number`), which still has a caret. `None`: not a field that the user can edit.
+    pub fn edit_selection(&self, input: NodeId) -> Option<(u32, u32, &'static str)> {
+        self.dom.edit_sel(input).ok().flatten().map(|s| (s.start, s.end, s.dir.name()))
+    }
 }
