@@ -1233,6 +1233,340 @@
       }
     }
 
+    // Web Audio: the graph that a call page builds. A node records its links and plays no sound. The call thread sends the
+    // microphone itself, so the track of a `MediaStreamAudioDestinationNode` is a microphone track. An `AnalyserNode` reads
+    // silence. `AudioWorklet` has no processors yet.
+    class BaseAudioContext extends EventTarget {
+      constructor(k, o) {
+        if (k !== MAKE) throw new TypeError("Illegal constructor");
+        super();
+        o = o || {};
+        var rate = o.sampleRate === undefined ? 48000 : Number(o.sampleRate);
+        if (!(rate >= 3000 && rate <= 768000))
+          throw err("NotSupportedError", "The sample rate is not supported");
+        P.set(this, { rate: rate, state: "running", t0: performance.now(), sink: "" });
+        st(this).dest = node(AudioDestinationNode, this, 1, 0, { maxChannelCount: 2 });
+        st(this).worklet = new AudioWorklet(MAKE);
+      }
+      get sampleRate() {
+        return st(this).rate;
+      }
+      get state() {
+        return st(this).state;
+      }
+      get currentTime() {
+        var s = st(this);
+        if (s.state !== "running") return s.frozen || 0;
+        var q = 128 / s.rate;
+        return Math.floor((performance.now() - s.t0) / 1000 / q) * q;
+      }
+      get destination() {
+        return st(this).dest;
+      }
+      get audioWorklet() {
+        return st(this).worklet;
+      }
+      get listener() {
+        return null;
+      }
+      createGain() {
+        var n = node(GainNode, this, 1, 1);
+        st(n).gain = param(1);
+        return n;
+      }
+      createAnalyser() {
+        var n = node(AnalyserNode, this, 1, 1);
+        Object.assign(st(n), { fft: 2048, smooth: 0.8, min: -100, max: -30 });
+        return n;
+      }
+      createBuffer(channels, length, rate) {
+        return new AudioBuffer({ numberOfChannels: channels, length: length, sampleRate: rate });
+      }
+      createBufferSource() {
+        var n = node(AudioBufferSourceNode, this, 0, 1);
+        Object.assign(st(n), { buffer: null, loop: false, playbackRate: param(1) });
+        return n;
+      }
+      decodeAudioData(data, ok, fail) {
+        var e = err("EncodingError", "Unable to decode audio data");
+        if (typeof fail === "function") setTimeout(fail, 0, e);
+        return Promise.reject(e);
+      }
+    }
+    handlers(BaseAudioContext, ["statechange"]);
+    function setCtx(c, state) {
+      var s = st(c);
+      if (s.state === state || s.state === "closed") return Promise.resolve();
+      if (state !== "running") s.frozen = c.currentTime;
+      else s.t0 = performance.now() - (s.frozen || 0) * 1000;
+      s.state = state;
+      setTimeout(function () {
+        c.dispatchEvent(new Event("statechange"));
+      }, 0);
+      return Promise.resolve();
+    }
+    class AudioContext extends BaseAudioContext {
+      constructor(o) {
+        super(MAKE, o);
+      }
+      get baseLatency() {
+        return 128 / st(this).rate;
+      }
+      get outputLatency() {
+        return 0.02;
+      }
+      get sinkId() {
+        return st(this).sink;
+      }
+      resume() {
+        return setCtx(this, "running");
+      }
+      suspend() {
+        return setCtx(this, "suspended");
+      }
+      close() {
+        return setCtx(this, "closed");
+      }
+      setSinkId(id) {
+        st(this).sink = typeof id === "string" ? id : "";
+        return Promise.resolve();
+      }
+      createMediaStreamSource(stream) {
+        if (!(stream instanceof MediaStream) || !stream.getAudioTracks().length)
+          throw err("InvalidStateError", "The stream has no audio track");
+        var n = node(MediaStreamAudioSourceNode, this, 0, 1);
+        st(n).stream = stream;
+        return n;
+      }
+      createMediaStreamDestination() {
+        var n = node(MediaStreamAudioDestinationNode, this, 1, 0);
+        st(n).stream = new MediaStream([track("audio", "MediaStreamAudioDestinationNode", false)]);
+        return n;
+      }
+    }
+    function param(v) {
+      var p = new AudioParam(MAKE);
+      P.set(p, { v: v, d: v });
+      return p;
+    }
+    class AudioParam {
+      constructor(k) {
+        if (k !== MAKE) throw new TypeError("Illegal constructor");
+      }
+      get value() {
+        return st(this).v;
+      }
+      set value(v) {
+        st(this).v = Number(v);
+      }
+      get defaultValue() {
+        return st(this).d;
+      }
+      setValueAtTime(v) {
+        st(this).v = Number(v);
+        return this;
+      }
+      linearRampToValueAtTime(v) {
+        return this.setValueAtTime(v);
+      }
+      exponentialRampToValueAtTime(v) {
+        return this.setValueAtTime(v);
+      }
+      setTargetAtTime(v) {
+        return this.setValueAtTime(v);
+      }
+      cancelScheduledValues() {
+        return this;
+      }
+    }
+    function node(C, ctx, ins, outs, more) {
+      var n = Reflect.construct(AudioNode, [MAKE], C);
+      P.set(n, Object.assign({ ctx: ctx, ins: ins, outs: outs, to: [], channels: 2 }, more));
+      return n;
+    }
+    class AudioNode extends EventTarget {
+      constructor(k) {
+        if (k !== MAKE) throw new TypeError("Illegal constructor");
+        super();
+      }
+      get context() {
+        return st(this).ctx;
+      }
+      get numberOfInputs() {
+        return st(this).ins;
+      }
+      get numberOfOutputs() {
+        return st(this).outs;
+      }
+      get channelCount() {
+        return st(this).channels;
+      }
+      set channelCount(v) {
+        st(this).channels = v >>> 0;
+      }
+      connect(to, out, input) {
+        var s = st(this);
+        if (to instanceof AudioParam) return undefined;
+        if (!(to instanceof AudioNode)) throw new TypeError("The target is not an AudioNode");
+        if (st(to).ctx !== s.ctx) throw err("InvalidAccessError", "The nodes are in different contexts");
+        if ((out || 0) >= s.outs || (input || 0) >= st(to).ins) throw err("IndexSizeError", "The output or input index is out of range");
+        if (s.to.indexOf(to) < 0) s.to.push(to);
+        return to;
+      }
+      disconnect(to) {
+        var s = st(this);
+        s.to = to === undefined ? [] : s.to.filter(function (x) {
+          return x !== to;
+        });
+      }
+    }
+    class AudioDestinationNode extends AudioNode {
+      get maxChannelCount() {
+        return st(this).maxChannelCount;
+      }
+    }
+    class GainNode extends AudioNode {
+      constructor(ctx, o) {
+        if (!(ctx instanceof BaseAudioContext)) throw new TypeError("The context is not an AudioContext");
+        var n = ctx.createGain();
+        if (o && o.gain !== undefined) n.gain.value = o.gain;
+        return n;
+      }
+      get gain() {
+        return st(this).gain;
+      }
+    }
+    class AnalyserNode extends AudioNode {
+      constructor(ctx) {
+        if (!(ctx instanceof BaseAudioContext)) throw new TypeError("The context is not an AudioContext");
+        return ctx.createAnalyser();
+      }
+      get fftSize() {
+        return st(this).fft;
+      }
+      set fftSize(v) {
+        if (v < 32 || v > 32768 || v & (v - 1)) throw err("IndexSizeError", "The FFT size must be a power of two from 32 to 32768");
+        st(this).fft = v;
+      }
+      get frequencyBinCount() {
+        return st(this).fft / 2;
+      }
+      get smoothingTimeConstant() {
+        return st(this).smooth;
+      }
+      set smoothingTimeConstant(v) {
+        st(this).smooth = Number(v);
+      }
+      get minDecibels() {
+        return st(this).min;
+      }
+      set minDecibels(v) {
+        st(this).min = Number(v);
+      }
+      get maxDecibels() {
+        return st(this).max;
+      }
+      set maxDecibels(v) {
+        st(this).max = Number(v);
+      }
+      getFloatTimeDomainData(a) {
+        a.fill(0);
+      }
+      getByteTimeDomainData(a) {
+        a.fill(128);
+      }
+      getFloatFrequencyData(a) {
+        a.fill(-Infinity);
+      }
+      getByteFrequencyData(a) {
+        a.fill(0);
+      }
+    }
+    class AudioBufferSourceNode extends AudioNode {
+      get buffer() {
+        return st(this).buffer;
+      }
+      set buffer(b) {
+        st(this).buffer = b;
+      }
+      get loop() {
+        return st(this).loop;
+      }
+      set loop(v) {
+        st(this).loop = !!v;
+      }
+      get playbackRate() {
+        return st(this).playbackRate;
+      }
+      start() {
+        var n = this,
+          b = st(this).buffer;
+        if (!st(this).loop)
+          setTimeout(function () {
+            n.dispatchEvent(new Event("ended"));
+          }, b ? b.duration * 1000 : 0);
+      }
+      stop() {}
+    }
+    handlers(AudioBufferSourceNode, ["ended"]);
+    class MediaStreamAudioSourceNode extends AudioNode {
+      get mediaStream() {
+        return st(this).stream;
+      }
+    }
+    class MediaStreamAudioDestinationNode extends AudioNode {
+      get stream() {
+        return st(this).stream;
+      }
+    }
+    class AudioBuffer {
+      constructor(o) {
+        var c = o.numberOfChannels === undefined ? 1 : o.numberOfChannels >>> 0;
+        if (c < 1 || c > 32 || !(o.length >= 1) || !(o.sampleRate >= 3000 && o.sampleRate <= 768000))
+          throw err("NotSupportedError", "The buffer options are not supported");
+        var d = [];
+        for (var i = 0; i < c; i++) d.push(new Float32Array(o.length >>> 0));
+        P.set(this, { d: d, rate: Number(o.sampleRate) });
+      }
+      get numberOfChannels() {
+        return st(this).d.length;
+      }
+      get length() {
+        return st(this).d[0].length;
+      }
+      get sampleRate() {
+        return st(this).rate;
+      }
+      get duration() {
+        return this.length / this.sampleRate;
+      }
+      getChannelData(i) {
+        var d = st(this).d[i];
+        if (!d) throw err("IndexSizeError", "The channel index is out of range");
+        return d;
+      }
+      copyToChannel(src, i, at) {
+        this.getChannelData(i).set(src.subarray(0, this.length - (at || 0)), at || 0);
+      }
+      copyFromChannel(dst, i, at) {
+        dst.set(this.getChannelData(i).subarray(at || 0, (at || 0) + dst.length));
+      }
+    }
+    class AudioWorklet {
+      constructor(k) {
+        if (k !== MAKE) throw new TypeError("Illegal constructor");
+      }
+      addModule() {
+        return Promise.reject(err("NotSupportedError", "AudioWorklet is not supported"));
+      }
+    }
+    class AudioWorkletNode extends AudioNode {
+      constructor(ctx, name) {
+        if (!(ctx instanceof BaseAudioContext)) throw new TypeError("The context is not an AudioContext");
+        throw err("InvalidStateError", "No processor is registered with the name '" + name + "'");
+      }
+    }
+
     class MediaDevices extends EventTarget {
       constructor(k) {
         if (k !== MAKE) throw new TypeError("Illegal constructor");
@@ -1317,6 +1651,19 @@
       [RTCDataChannel, "RTCDataChannel"],
       [MediaDevices, "MediaDevices"],
       [RTCStatsReport, "RTCStatsReport"],
+      [BaseAudioContext, "BaseAudioContext"],
+      [AudioContext, "AudioContext"],
+      [AudioNode, "AudioNode"],
+      [AudioParam, "AudioParam"],
+      [AudioDestinationNode, "AudioDestinationNode"],
+      [GainNode, "GainNode"],
+      [AnalyserNode, "AnalyserNode"],
+      [AudioBufferSourceNode, "AudioBufferSourceNode"],
+      [MediaStreamAudioSourceNode, "MediaStreamAudioSourceNode"],
+      [MediaStreamAudioDestinationNode, "MediaStreamAudioDestinationNode"],
+      [AudioBuffer, "AudioBuffer"],
+      [AudioWorklet, "AudioWorklet"],
+      [AudioWorkletNode, "AudioWorkletNode"],
     ].forEach(function (c) {
       tag(c[0], c[1]);
       Object.defineProperty(globalThis, c[1], {
