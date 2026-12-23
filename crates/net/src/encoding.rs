@@ -1,4 +1,4 @@
-//! `Content-Encoding`: the body of a reply is undone as it is read. gzip, deflate and br.
+//! `Content-Encoding`: the body of a reply is undone as it is read. gzip, deflate, br and zstd.
 //!
 //! The client asks for them (`Accept-Encoding`, in `http.rs`; not of a loopback host, where they save no byte) and a `Body` gives the decoded bytes, as `fetch` and XHR show them. The
 //! headers of the reply stay as the server sent them: `content-encoding` and `content-length` (the length on the wire).
@@ -14,8 +14,9 @@
 //! - Bytes after the end of the compressed stream are read and dropped. The body ends where its framing ends, so the connection
 //!   is given back to the pool.
 //!
-//! Decoders: `flate2` (pure Rust `miniz_oxide`, which `png` already builds) for gzip and deflate, `brotli-decompressor` for br.
-//! `zstd` is not offered: its decoder is C (`zstd`) or slower pure Rust (`ruzstd`), and servers have gzip and br.
+//! Decoders: `flate2` (pure Rust `miniz_oxide`, which `png` already builds) for gzip and deflate, `brotli-decompressor` for br,
+//! `ruzstd` (pure Rust) for zstd. Chrome offers zstd over https. A bot manager treats a Chrome identity without it as a bot
+//! (a site answered 503), so we offer it too. `ruzstd` decodes one frame with a window of 8 MiB at most, as Chrome does.
 
 use crate::http::{MAX_REPLY, Response};
 use flate2::bufread::{DeflateDecoder, GzDecoder, ZlibDecoder};
@@ -31,6 +32,7 @@ pub(crate) enum Coding {
     Gzip,
     Deflate,
     Brotli,
+    Zstd,
 }
 
 /// The codings that a `Content-Encoding` value names, in header order, without `identity`. `None` when one is unknown or there are too many.
@@ -42,6 +44,7 @@ pub(crate) fn codings(value: &str) -> Option<Vec<Coding>> {
             "gzip" | "x-gzip" => Coding::Gzip,
             "deflate" => Coding::Deflate,
             "br" => Coding::Brotli,
+            "zstd" => Coding::Zstd,
             _ => return None,
         });
     }
@@ -236,6 +239,7 @@ fn stage(coding: Coding, mut input: Box<dyn Read + Send>) -> io::Result<Box<dyn 
         Coding::Deflate if n == 2 && zlib_header(first) => Box::new(ZlibDecoder::new(input)),
         Coding::Deflate => Box::new(DeflateDecoder::new(input)),
         Coding::Brotli => Box::new(brotli_decompressor::Decompressor::new(input, 8192)),
+        Coding::Zstd => Box::new(ruzstd::decoding::StreamingDecoder::new(input).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?),
     })
 }
 
@@ -403,7 +407,7 @@ mod tests {
 
     #[test]
     fn a_coding_we_do_not_know_is_left_as_it_is_and_marked() {
-        let (port, _) = serve(vec![reply("Content-Encoding: zstd\r\n", b"zzz"), reply("Content-Encoding: gzip, gzip, gzip, gzip, gzip, gzip\r\n", b"zzz"), reply("Content-Encoding: identity\r\n", b"ok")]);
+        let (port, _) = serve(vec![reply("Content-Encoding: compress\r\n", b"zzz"), reply("Content-Encoding: gzip, gzip, gzip, gzip, gzip, gzip\r\n", b"zzz"), reply("Content-Encoding: identity\r\n", b"ok")]);
         let mut client = Client::new();
         let first = client.get(&url(port)).unwrap();
         assert_eq!(first.body, b"zzz");

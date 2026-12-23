@@ -1640,7 +1640,7 @@ fn accept_language<'a>(url: &Url, plan: &'a Plan) -> Option<&'a str> {
 }
 
 fn accept_encoding(scheme: Scheme, host: &str) -> Option<&'static str> {
-    (!loopback(host)).then_some(if scheme == Scheme::Https { "gzip, deflate, br" } else { "gzip, deflate" })
+    (!loopback(host)).then_some(if scheme == Scheme::Https { "gzip, deflate, br, zstd" } else { "gzip, deflate" })
 }
 
 /// The headers of an HTTP/2 request: the four pseudo headers first, then what `request_head` writes for HTTP/1.1, with no `Host`.
@@ -2624,7 +2624,7 @@ mod tests {
             let plan = Plan { method: Method::Get, headers: Cow::Borrowed(headers), body: b"", cookies: Default::default(), ident: None };
             String::from_utf8(request_head(&Url::parse(input).unwrap(), &plan, "", 0)).unwrap()
         };
-        assert!(ask("https://a.com/", &[]).contains("\r\nAccept-Encoding: gzip, deflate, br\r\n"));
+        assert!(ask("https://a.com/", &[]).contains("\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n"));
         assert!(ask("http://a.com/", &[]).contains("\r\nAccept-Encoding: gzip, deflate\r\n"));
         // A name that only starts with 127. is a remote host.
         assert!(ask("http://127.example.com/", &[]).contains("ccept-Encoding"));
@@ -2673,7 +2673,7 @@ mod tests {
                 (":authority", "example.com:8443"),
                 (":path", "/a/b?q=1"),
                 ("user-agent", "bare/0.1"),
-                ("accept-encoding", "gzip, deflate, br"),
+                ("accept-encoding", "gzip, deflate, br, zstd"),
                 ("accept-language", "en-US,en;q=0.9"),
                 ("X-Token", "t"),
                 ("content-length", "3"),
