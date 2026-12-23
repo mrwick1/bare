@@ -38,7 +38,7 @@ fn negotiate(calls: &Calls) -> Vec<Event> {
     let mut seen = Vec::new();
     for (id, ssrc) in [(1, 1111), (2, 2222)] {
         calls.send(Cmd::Open { id, config: Config { loopback: true, ..Config::default() } });
-        calls.send(Cmd::AddTransceiver { id, kind: "audio".into(), direction: "sendrecv".into(), ssrc, stream: "s".into(), track: format!("t{id}") });
+        calls.send(Cmd::AddTransceiver { id, kind: "audio".into(), direction: "sendrecv".into(), ssrc, stream: "s".into(), track: format!("t{id}"), remote: false });
     }
     calls.send(Cmd::CreateChannel { id: 1, dc: 7, label: "main-channel".into(), ordered: true, max_retransmits: None, max_packet_life_time: None, protocol: String::new(), negotiated: None });
     let (kind, offer) = sdp(ask(calls, 1, 1, Op::CreateOffer { ice_restart: false }, &mut seen));
@@ -124,7 +124,7 @@ fn two_peers_connect_and_send_audio_and_data_both_ways() {
 fn an_edited_offer_that_changes_ice_is_refused() {
     let calls = Calls::new(Filter { allow_all: true, ..Filter::default() }, || {}).unwrap();
     calls.send(Cmd::Open { id: 1, config: Config { loopback: true, ..Config::default() } });
-    calls.send(Cmd::AddTransceiver { id: 1, kind: "audio".into(), direction: "sendrecv".into(), ssrc: 1, stream: "s".into(), track: "t".into() });
+    calls.send(Cmd::AddTransceiver { id: 1, kind: "audio".into(), direction: "sendrecv".into(), ssrc: 1, stream: "s".into(), track: "t".into(), remote: false });
     let mut seen = Vec::new();
     let (kind, offer) = sdp(ask(&calls, 1, 1, Op::CreateOffer { ice_restart: false }, &mut seen));
     let edited: String = offer.lines().map(|l| if l.starts_with("a=ice-pwd:") { "a=ice-pwd:changedchangedchangedchanged\r\n".to_owned() } else { format!("{l}\r\n") }).collect();

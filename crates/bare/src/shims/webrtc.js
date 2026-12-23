@@ -430,7 +430,7 @@
         });
       }
     }
-    function transceiver(pc, kind, dir, t, streams) {
+    function transceiver(pc, kind, dir, t, streams, remote) {
       var x = Object.create(RTCRtpTransceiver.prototype),
         snd = Object.create(RTCRtpSender.prototype),
         rcv = Object.create(RTCRtpReceiver.prototype);
@@ -449,7 +449,16 @@
         stopped: false,
       });
       pc.xs.push(x);
-      rtc(2, pc.id, kind, dir, (Math.random() * 0xffffffff) >>> 0, streams && streams[0] ? streams[0].id : "-", t ? t.id : uuid());
+      rtc(
+        2,
+        pc.id,
+        kind,
+        dir,
+        (Math.random() * 0xffffffff) >>> 0,
+        streams && streams[0] ? streams[0].id : "-",
+        t ? t.id : uuid(),
+        remote ? 1 : 0,
+      );
       return x;
     }
 
@@ -571,7 +580,12 @@
             kind: b.split(" ")[0],
             mid: mid ? mid[1] : null,
             dir: dir ? dir[1] : "sendrecv",
-            msid: (/\r?\na=msid:(\S+) (\S+)/.exec(b) || []).slice(1),
+            // Chrome reads `a=ssrc:N msid:` when the section has no `a=msid:` line (Teams sends only that form).
+            msid: (
+              /\r?\na=msid:(\S+) (\S+)/.exec(b) ||
+              /\r?\na=ssrc:\d+ msid:(\S+) (\S+)/.exec(b) ||
+              []
+            ).slice(1),
           };
         });
     }
@@ -593,14 +607,19 @@
             var t = st(x);
             return t.mid === null && t.kind === m.kind && !t.stopped;
           });
-        if (!x && remote) x = transceiver(s, m.kind, "recvonly");
+        if (!x && remote)
+          x = transceiver(s, m.kind, "recvonly", null, null, true);
         if (!x) return;
         var t = st(x);
         t.mid = m.mid;
         if (remote) t.remoteDir = FLIP[m.dir];
         else t.cur = s.remote ? m.dir : null;
         // The far side sends on this section: the page gets its track now, as a browser gives it at the remote description.
-        if (remote && !t.fired && (m.dir === "sendrecv" || m.dir === "sendonly")) {
+        if (
+          remote &&
+          !t.fired &&
+          (m.dir === "sendrecv" || m.dir === "sendonly")
+        ) {
           t.fired = true;
           var ids = m.msid[0] && m.msid[0] !== "-" ? [m.msid[0]] : [];
           setTimeout(function () {
@@ -1306,8 +1325,15 @@
         var rate = o.sampleRate === undefined ? 48000 : Number(o.sampleRate);
         if (!(rate >= 3000 && rate <= 768000))
           throw err("NotSupportedError", "The sample rate is not supported");
-        P.set(this, { rate: rate, state: "running", t0: performance.now(), sink: "" });
-        st(this).dest = node(AudioDestinationNode, this, 1, 0, { maxChannelCount: 2 });
+        P.set(this, {
+          rate: rate,
+          state: "running",
+          t0: performance.now(),
+          sink: "",
+        });
+        st(this).dest = node(AudioDestinationNode, this, 1, 0, {
+          maxChannelCount: 2,
+        });
         st(this).worklet = new AudioWorklet(MAKE);
       }
       get sampleRate() {
@@ -1342,11 +1368,19 @@
         return n;
       }
       createBuffer(channels, length, rate) {
-        return new AudioBuffer({ numberOfChannels: channels, length: length, sampleRate: rate });
+        return new AudioBuffer({
+          numberOfChannels: channels,
+          length: length,
+          sampleRate: rate,
+        });
       }
       createBufferSource() {
         var n = node(AudioBufferSourceNode, this, 0, 1);
-        Object.assign(st(n), { buffer: null, loop: false, playbackRate: param(1) });
+        Object.assign(st(n), {
+          buffer: null,
+          loop: false,
+          playbackRate: param(1),
+        });
         return n;
       }
       decodeAudioData(data, ok, fail) {
@@ -1402,7 +1436,9 @@
       }
       createMediaStreamDestination() {
         var n = node(MediaStreamAudioDestinationNode, this, 1, 0);
-        st(n).stream = new MediaStream([track("audio", "MediaStreamAudioDestinationNode", false)]);
+        st(n).stream = new MediaStream([
+          track("audio", "MediaStreamAudioDestinationNode", false),
+        ]);
         return n;
       }
     }
@@ -1443,7 +1479,13 @@
     }
     function node(C, ctx, ins, outs, more) {
       var n = Reflect.construct(AudioNode, [MAKE], C);
-      P.set(n, Object.assign({ ctx: ctx, ins: ins, outs: outs, to: [], channels: 2 }, more));
+      P.set(
+        n,
+        Object.assign(
+          { ctx: ctx, ins: ins, outs: outs, to: [], channels: 2 },
+          more,
+        ),
+      );
       return n;
     }
     class AudioNode extends EventTarget {
@@ -1469,17 +1511,29 @@
       connect(to, out, input) {
         var s = st(this);
         if (to instanceof AudioParam) return undefined;
-        if (!(to instanceof AudioNode)) throw new TypeError("The target is not an AudioNode");
-        if (st(to).ctx !== s.ctx) throw err("InvalidAccessError", "The nodes are in different contexts");
-        if ((out || 0) >= s.outs || (input || 0) >= st(to).ins) throw err("IndexSizeError", "The output or input index is out of range");
+        if (!(to instanceof AudioNode))
+          throw new TypeError("The target is not an AudioNode");
+        if (st(to).ctx !== s.ctx)
+          throw err(
+            "InvalidAccessError",
+            "The nodes are in different contexts",
+          );
+        if ((out || 0) >= s.outs || (input || 0) >= st(to).ins)
+          throw err(
+            "IndexSizeError",
+            "The output or input index is out of range",
+          );
         if (s.to.indexOf(to) < 0) s.to.push(to);
         return to;
       }
       disconnect(to) {
         var s = st(this);
-        s.to = to === undefined ? [] : s.to.filter(function (x) {
-          return x !== to;
-        });
+        s.to =
+          to === undefined
+            ? []
+            : s.to.filter(function (x) {
+                return x !== to;
+              });
       }
     }
     class AudioDestinationNode extends AudioNode {
@@ -1489,7 +1543,8 @@
     }
     class GainNode extends AudioNode {
       constructor(ctx, o) {
-        if (!(ctx instanceof BaseAudioContext)) throw new TypeError("The context is not an AudioContext");
+        if (!(ctx instanceof BaseAudioContext))
+          throw new TypeError("The context is not an AudioContext");
         var n = ctx.createGain();
         if (o && o.gain !== undefined) n.gain.value = o.gain;
         return n;
@@ -1500,14 +1555,19 @@
     }
     class AnalyserNode extends AudioNode {
       constructor(ctx) {
-        if (!(ctx instanceof BaseAudioContext)) throw new TypeError("The context is not an AudioContext");
+        if (!(ctx instanceof BaseAudioContext))
+          throw new TypeError("The context is not an AudioContext");
         return ctx.createAnalyser();
       }
       get fftSize() {
         return st(this).fft;
       }
       set fftSize(v) {
-        if (v < 32 || v > 32768 || v & (v - 1)) throw err("IndexSizeError", "The FFT size must be a power of two from 32 to 32768");
+        if (v < 32 || v > 32768 || v & (v - 1))
+          throw err(
+            "IndexSizeError",
+            "The FFT size must be a power of two from 32 to 32768",
+          );
         st(this).fft = v;
       }
       get frequencyBinCount() {
@@ -1564,9 +1624,12 @@
         var n = this,
           b = st(this).buffer;
         if (!st(this).loop)
-          setTimeout(function () {
-            n.dispatchEvent(new Event("ended"));
-          }, b ? b.duration * 1000 : 0);
+          setTimeout(
+            function () {
+              n.dispatchEvent(new Event("ended"));
+            },
+            b ? b.duration * 1000 : 0,
+          );
       }
       stop() {}
     }
@@ -1584,8 +1647,16 @@
     class AudioBuffer {
       constructor(o) {
         var c = o.numberOfChannels === undefined ? 1 : o.numberOfChannels >>> 0;
-        if (c < 1 || c > 32 || !(o.length >= 1) || !(o.sampleRate >= 3000 && o.sampleRate <= 768000))
-          throw err("NotSupportedError", "The buffer options are not supported");
+        if (
+          c < 1 ||
+          c > 32 ||
+          !(o.length >= 1) ||
+          !(o.sampleRate >= 3000 && o.sampleRate <= 768000)
+        )
+          throw err(
+            "NotSupportedError",
+            "The buffer options are not supported",
+          );
         var d = [];
         for (var i = 0; i < c; i++) d.push(new Float32Array(o.length >>> 0));
         P.set(this, { d: d, rate: Number(o.sampleRate) });
@@ -1604,14 +1675,20 @@
       }
       getChannelData(i) {
         var d = st(this).d[i];
-        if (!d) throw err("IndexSizeError", "The channel index is out of range");
+        if (!d)
+          throw err("IndexSizeError", "The channel index is out of range");
         return d;
       }
       copyToChannel(src, i, at) {
-        this.getChannelData(i).set(src.subarray(0, this.length - (at || 0)), at || 0);
+        this.getChannelData(i).set(
+          src.subarray(0, this.length - (at || 0)),
+          at || 0,
+        );
       }
       copyFromChannel(dst, i, at) {
-        dst.set(this.getChannelData(i).subarray(at || 0, (at || 0) + dst.length));
+        dst.set(
+          this.getChannelData(i).subarray(at || 0, (at || 0) + dst.length),
+        );
       }
     }
     class AudioWorklet {
@@ -1619,13 +1696,19 @@
         if (k !== MAKE) throw new TypeError("Illegal constructor");
       }
       addModule() {
-        return Promise.reject(err("NotSupportedError", "AudioWorklet is not supported"));
+        return Promise.reject(
+          err("NotSupportedError", "AudioWorklet is not supported"),
+        );
       }
     }
     class AudioWorkletNode extends AudioNode {
       constructor(ctx, name) {
-        if (!(ctx instanceof BaseAudioContext)) throw new TypeError("The context is not an AudioContext");
-        throw err("InvalidStateError", "No processor is registered with the name '" + name + "'");
+        if (!(ctx instanceof BaseAudioContext))
+          throw new TypeError("The context is not an AudioContext");
+        throw err(
+          "InvalidStateError",
+          "No processor is registered with the name '" + name + "'",
+        );
       }
     }
 
@@ -1686,7 +1769,8 @@
           info("audioinput", "default", "Default"),
           info("audiooutput", "default", "Default"),
         ];
-        if (typeof cam === "string") list.push(info("videoinput", "camera", cam));
+        if (typeof cam === "string")
+          list.push(info("videoinput", "camera", cam));
         return Promise.resolve(list);
       }
       getSupportedConstraints() {
@@ -1722,7 +1806,13 @@
       function pic(t) {
         var q = t && st(t),
           x = q && q.x && st(q.x);
-        return !q ? "" : q.cam ? "camera" : x && x.mid !== null ? x.pc.id + ":" + x.mid : "";
+        return !q
+          ? ""
+          : q.cam
+            ? "camera"
+            : x && x.mid !== null
+              ? x.pc.id + ":" + x.mid
+              : "";
       }
       // The camera gives its size; a remote video has the size of its newest picture.
       function size(el, k) {
@@ -1734,7 +1824,9 @@
         return +wh[k === "width" ? 0 : 1] || 0;
       }
       function own(name, get, base) {
-        var h = Object.getOwnPropertyDescriptor(E, name) ? E : HTMLVideoElement.prototype,
+        var h = Object.getOwnPropertyDescriptor(E, name)
+            ? E
+            : HTMLVideoElement.prototype,
           d = Object.getOwnPropertyDescriptor(h, name) || {};
         Object.defineProperty(h, name, {
           configurable: true,
@@ -1758,9 +1850,36 @@
             return so.set.call(this, v);
           }
           so.set.call(this, null);
-          on.set(this, { stream: v, paused: !this.autoplay });
+          var m = { stream: v, paused: !this.autoplay };
+          on.set(this, m);
           rtc(11, this, pic(v.getVideoTracks()[0]));
-          fire(this, ["loadstart", "durationchange", "loadedmetadata", "resize", "loadeddata", "canplay", "canplaythrough"].concat(this.autoplay ? ["play", "playing"] : []));
+          var rest = [
+            "durationchange",
+            "loadedmetadata",
+            "resize",
+            "loadeddata",
+            "canplay",
+            "canplaythrough",
+          ].concat(this.autoplay ? ["play", "playing"] : []);
+          var t = v.getVideoTracks()[0];
+          if (!t || st(t).cam) return fire(this, ["loadstart"].concat(rest));
+          // A remote video has a size at its first picture: a page reads `videoWidth` at `loadedmetadata` and `resize`. Look each
+          // 200 ms while this stream is shown, and fire `resize` when the size changes.
+          fire(this, ["loadstart"]);
+          var el = this,
+            w = 0,
+            h = 0;
+          (function look() {
+            if (on.get(el) !== m) return;
+            var nw = size(el, "width"),
+              nh = size(el, "height");
+            if (nw && (nw !== w || nh !== h)) {
+              fire(el, w ? ["resize"] : rest);
+              w = nw;
+              h = nh;
+            }
+            setTimeout(look, 200);
+          })();
         },
       });
       E.play = function () {
@@ -1780,21 +1899,41 @@
           fire(this, ["pause"]);
         }
       };
-      own("paused", function (el) {
-        return on.get(el).paused;
-      }, true);
-      own("readyState", function () {
-        return 4;
-      }, 0);
-      own("duration", function () {
-        return Infinity;
-      }, NaN);
-      own("videoWidth", function (el) {
-        return size(el, "width");
-      }, 0);
-      own("videoHeight", function (el) {
-        return size(el, "height");
-      }, 0);
+      own(
+        "paused",
+        function (el) {
+          return on.get(el).paused;
+        },
+        true,
+      );
+      own(
+        "readyState",
+        function () {
+          return 4;
+        },
+        0,
+      );
+      own(
+        "duration",
+        function () {
+          return Infinity;
+        },
+        NaN,
+      );
+      own(
+        "videoWidth",
+        function (el) {
+          return size(el, "width");
+        },
+        0,
+      );
+      own(
+        "videoHeight",
+        function (el) {
+          return size(el, "height");
+        },
+        0,
+      );
     })();
     var md = new MediaDevices(MAKE);
     P.set(md, {});

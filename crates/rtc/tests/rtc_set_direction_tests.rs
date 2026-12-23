@@ -23,8 +23,8 @@ fn offer(calls: &Calls, req: u32) -> String {
 fn a_new_direction_changes_the_offer() {
     let calls = Calls::new(Filter { allow_all: true, ..Filter::default() }, || {}).unwrap();
     calls.send(Cmd::Open { id: 1, config: Config { loopback: true, ..Config::default() } });
-    calls.send(Cmd::AddTransceiver { id: 1, kind: "audio".into(), direction: "inactive".into(), ssrc: 7, stream: "s".into(), track: "t".into() });
-    calls.send(Cmd::AddTransceiver { id: 1, kind: "video".into(), direction: "inactive".into(), ssrc: 8, stream: "s".into(), track: "v".into() });
+    calls.send(Cmd::AddTransceiver { id: 1, kind: "audio".into(), direction: "inactive".into(), ssrc: 7, stream: "s".into(), track: "t".into(), remote: false });
+    calls.send(Cmd::AddTransceiver { id: 1, kind: "video".into(), direction: "inactive".into(), ssrc: 8, stream: "s".into(), track: "v".into(), remote: false });
     calls.send(Cmd::SetDirection { id: 1, index: 0, direction: "sendrecv".into() });
     let sdp = offer(&calls, 1);
     let audio = sdp.split("m=").nth(1).unwrap();

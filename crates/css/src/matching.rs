@@ -12,9 +12,10 @@
 //! ```
 //!
 //! A descendant (`a b`) or later-sibling (`a ~ b`) step may have more than one place to go. If the first
-//! choice fails further on, the matcher tries the next one. (JS: like a regex that backtracks.) The cost is the
-//! depth of the tree for each such step, and nothing else is stored. The ancestor filter of the cascade
-//! (topic 5) skips most of these walks.
+//! choice fails further on, the matcher tries the next one. (JS: like a regex that backtracks.) A failure tells
+//! how far back to go (`Walk`), so each ancestor search runs at most once and a match costs about the depth
+//! times the compounds, not the depth to the power of the combinators. Nothing else is stored. The ancestor
+//! filter of the cascade (topic 5) skips most of these walks.
 //!
 //! Only elements count. A text node or a comment is never a parent, a sibling, or an element for `:first-child`.
 //! The parent of the `html` element is the document node, and that is not an element, so `* > html` does not match.
@@ -74,38 +75,66 @@ fn next_element(doc: &Document, mut id: NodeId) -> Option<NodeId> {
 /// of `:not()` and `:is()` (`complex_matches`). That copy calls itself back through `simple_matches`. The `false` copy stays out of that
 /// loop, so the compiler still inlines the compound tests into it: one shared copy made every `:not()` about 6% slower.
 fn matches_from<const ARG: bool>(doc: &Document, el: NodeId, compounds: &[Compound]) -> bool {
-    let Some((first, rest)) = compounds.split_first() else { return true };
+    walk::<ARG>(doc, el, compounds) == Walk::Matched
+}
+
+/// The result of one step of the matcher. A failure says where a search further right can go on (the rule of Servo's `selectors` crate,
+/// from WebKit). Without it a chain of `n` descendant combinators tries each ancestor again for each choice on its right: depth to the
+/// power `n`. With it each ancestor search runs once: when the search for the compound left of a descendant combinator reaches the root,
+/// no other choice on the right can help, so the whole match fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    Matched,
+    /// The compound did not match: a later-sibling search tries its next sibling.
+    TryLaterSibling,
+    /// A sibling or a child search failed: a descendant search tries its next ancestor.
+    TryAncestor,
+    /// No other choice on the right can match.
+    Failed,
+}
+
+fn walk<const ARG: bool>(doc: &Document, el: NodeId, compounds: &[Compound]) -> Walk {
+    let Some((first, rest)) = compounds.split_first() else { return Walk::Matched };
     if !compound_matches(doc, el, &first.simples) {
-        return false;
+        return Walk::TryLaterSibling;
     }
     if rest.is_empty() {
-        return true;
+        return Walk::Matched;
     }
     match first.combinator {
         Combinator::Child => match parent_element(doc, el) {
-            Some(p) => matches_from::<ARG>(doc, p, rest),
-            None => host_above(doc, el, rest),
+            Some(p) => match walk::<ARG>(doc, p, rest) {
+                r @ (Walk::Matched | Walk::Failed) => r,
+                _ => Walk::TryAncestor,
+            },
+            None if host_above(doc, el, rest) => Walk::Matched,
+            None => Walk::Failed,
         },
-        Combinator::Next => prev_element(doc, el).is_some_and(|p| matches_from::<ARG>(doc, p, rest)),
+        Combinator::Next => match prev_element(doc, el) {
+            Some(p) => walk::<ARG>(doc, p, rest),
+            None => Walk::TryAncestor,
+        },
         Combinator::Descendant => {
             let (mut top, mut up) = (el, parent_element(doc, el));
             while let Some(a) = up {
-                if matches_from::<ARG>(doc, a, rest) {
-                    return true;
+                match walk::<ARG>(doc, a, rest) {
+                    r @ (Walk::Matched | Walk::Failed) => return r,
+                    _ => {}
                 }
                 (top, up) = (a, parent_element(doc, a));
             }
-            host_above(doc, top, rest)
+            if host_above(doc, top, rest) { Walk::Matched } else { Walk::Failed }
         }
         Combinator::Later => {
             let mut before = prev_element(doc, el);
             while let Some(s) = before {
-                if matches_from::<ARG>(doc, s, rest) {
-                    return true;
+                match walk::<ARG>(doc, s, rest) {
+                    Walk::TryLaterSibling => {}
+                    r => return r,
                 }
                 before = prev_element(doc, s);
             }
-            false
+            Walk::TryAncestor
         }
     }
 }
