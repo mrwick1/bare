@@ -376,6 +376,7 @@ impl Drop for AudioDecoder {
 
 pub mod mime;
 pub mod source;
+pub mod player;
 pub mod mp4;
 pub mod webm;
 mod audio_out;
@@ -393,3 +394,5 @@ mod webm_tests;
 mod mime_tests;
 #[cfg(test)]
 mod source_tests;
+#[cfg(test)]
+mod player_tests;
