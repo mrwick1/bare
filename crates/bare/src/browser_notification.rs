@@ -703,10 +703,16 @@ fn state<E: Eng>(d: &Dom<E>, name: &str) -> &'static str {
             None => "prompt",
         };
     }
+    let origin = crate::browser_basics::doc_origin(d);
+    // With WebRTC on, `getUserMedia` grants the microphone when the origin has no decision (`browser_webrtc::mic`). Teams starts a
+    // call muted when this state is not "granted".
+    if name == "microphone" && crate::browser_webrtc::on() {
+        let denied = d.nav.s.borrow().store.permission(&origin, name).is_some_and(|p| p != crate::browser_navigation::Permission::Granted);
+        return if denied || !crate::browser_basics::secure(d) { "denied" } else { "granted" };
+    }
     if name != "notifications" {
         return "prompt";
     }
-    let origin = crate::browser_basics::doc_origin(d);
     let granted = d.nav.s.borrow().store.permission(&origin, name) == Some(crate::browser_navigation::Permission::Granted);
     if granted && crate::browser_basics::secure(d) { "granted" } else { "denied" }
 }
