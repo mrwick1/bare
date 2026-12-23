@@ -9,6 +9,7 @@
 //!   test connection gets a loopback candidate instead. STUN and TURN come later.
 
 pub mod audio;
+pub mod camera;
 pub mod filter;
 pub mod opus;
 pub mod ring;
@@ -17,18 +18,19 @@ use bytes::{Bytes, BytesMut};
 use filter::Filter;
 use rtc::data_channel::RTCDataChannelInit;
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine};
+use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine};
 use rtc::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceServer, RTCIceTransportPolicy};
 use rtc::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
 use rtc::peer_connection::message::RTCMessage;
 use rtc::peer_connection::transport::{CandidateConfig, CandidateHostConfig, RTCIceCandidate};
 use rtc::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
-use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind};
+use rtc::rtp_transceiver::rtp_sender::{RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind};
 use rtc::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtc::sansio::Protocol;
 use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -86,6 +88,8 @@ pub enum Cmd {
     CreateChannel { id: Id, dc: u32, label: String, ordered: bool, max_retransmits: Option<u16>, max_packet_life_time: Option<u16>, protocol: String, negotiated: Option<u16> },
     ChannelSend { id: Id, dc: u32, data: Vec<u8>, text: bool },
     ChannelClose { id: Id, dc: u32 },
+    /// The sender of transceiver `index` carries (or no longer carries) the live camera track.
+    Camera { id: Id, index: usize, on: bool },
     /// Send one encoded audio frame on the first audio sender.
     SendRtp { id: Id, seq: u16, ts: u32, payload: Bytes },
     /// The user allowed (or revoked) the microphone: private addresses pass the filter.
@@ -131,7 +135,7 @@ impl Calls {
         let wake = rx_wake.try_clone()?;
         let (tx, rx) = mpsc::channel();
         let (etx, events) = mpsc::channel();
-        let t = CallThread { rx, wake: rx_wake, events: etx, notify, filter, conns: Vec::new(), sent: false, media: None, no_media: false };
+        let t = CallThread { rx, wake: rx_wake, events: etx, notify, filter, conns: Vec::new(), sent: false, media: None, no_media: false, camera: None, no_camera: false };
         let thread = std::thread::Builder::new().name("bare-call".into()).spawn(move || t.run())?;
         Ok(Calls { tx: Some(tx), wake, events, thread: Some(thread) })
     }
@@ -172,6 +176,12 @@ struct Conn {
     decoders: Vec<(u32, opus::Decoder)>,
     /// The transceivers that `AddTransceiver` added, in order (`SetDirection`).
     added: Vec<usize>,
+    /// The indexes in `added` whose sender carries the camera track (`Cmd::Camera`).
+    cams: Vec<usize>,
+    /// The RTP sequence number of the next video packet.
+    vseq: u16,
+    /// The ids of the remote video tracks: their packets are not Opus.
+    video: Vec<String>,
 }
 
 /// The microphone and the speaker of the call thread: open while a connection with an audio sender is connected and the user allowed
@@ -214,6 +224,26 @@ fn send_rtp(c: &mut Conn, now: Instant, seq: u16, ts: u32, payload: Bytes) -> Re
     s.write_rtp(now, rtc::rtp::packet::Packet { header, payload }).map_err(|e| e.to_string())
 }
 
+/// Send one H.264 access unit on the sender of transceiver `index`, cut to packets of at most 1200 bytes, with the payload type that
+/// the far side chose for H.264 in packetization mode 1.
+fn send_video(c: &mut Conn, index: usize, now: Instant, ts: u32, au: &Bytes) -> Result<(), String> {
+    use rtc::rtp::packetizer::Payloader;
+    let sid = c.added.get(index).and_then(|&t| c.pc.rtp_transceiver(t)).and_then(|t| t.sender()).ok_or("no video sender")?;
+    let Some(mut s) = c.pc.rtp_sender(sid) else { return Err("no video sender".into()) };
+    let p = s.get_parameters();
+    let ssrc = p.encodings.first().and_then(|e| e.rtp_coding_parameters.ssrc).unwrap_or(0);
+    let h264 = |c: &&RTCRtpCodecParameters| c.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264);
+    let payload_type = p.rtp_parameters.codecs.iter().filter(h264).find(|c| c.rtp_codec.sdp_fmtp_line.contains("packetization-mode=1")).map_or(H264_PT, |c| c.payload_type);
+    let parts = rtc::rtp::codec::h264::H264Payloader::default().payload(1200, au).map_err(|e| e.to_string())?;
+    let last = parts.len().saturating_sub(1);
+    for (k, payload) in parts.into_iter().enumerate() {
+        let header = rtc::rtp::header::Header { version: 2, marker: k == last, payload_type, sequence_number: c.vseq, timestamp: ts, ssrc, ..Default::default() };
+        c.vseq = c.vseq.wrapping_add(1);
+        s.write_rtp(now, rtc::rtp::packet::Packet { header, payload }).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 struct CallThread {
     rx: Receiver<Cmd>,
     wake: UdpSocket,
@@ -226,10 +256,31 @@ struct CallThread {
     media: Option<Media>,
     /// Opening the sound failed once: do not try again.
     no_media: bool,
+    /// The camera: running while a connected call sends the camera track.
+    camera: Option<camera::Camera>,
+    /// Opening the camera failed once: do not try again.
+    no_camera: bool,
 }
 
 fn vp8() -> RTCRtpCodec {
     RTCRtpCodec { mime_type: MIME_TYPE_VP8.to_owned(), clock_rate: 90000, channels: 0, sdp_fmtp_line: String::new(), rtcp_feedback: vec![] }
+}
+
+/// The H.264 payload type that Bare offers. Teams sends and takes video in H.264 only.
+const H264_PT: u8 = 102;
+
+fn h264() -> RTCRtpCodec {
+    let fb = ["nack", "nack pli", "ccm fir", "goog-remb"].map(|t| {
+        let (typ, parameter) = t.split_once(' ').unwrap_or((t, ""));
+        RTCPFeedback { typ: typ.to_owned(), parameter: parameter.to_owned() }
+    });
+    RTCRtpCodec {
+        mime_type: MIME_TYPE_H264.to_owned(),
+        clock_rate: 90000,
+        channels: 0,
+        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+        rtcp_feedback: fb.to_vec(),
+    }
 }
 
 fn opus() -> RTCRtpCodec {
@@ -305,6 +356,7 @@ impl CallThread {
             }
             while self.wake.recv(&mut buf).is_ok() {}
             self.media_step();
+            self.video_step();
             for i in 0..self.conns.len() {
                 self.flush(i);
             }
@@ -383,6 +435,37 @@ impl CallThread {
         }
     }
 
+    /// Open or close the camera as the calls need it, and send each encoded frame on every sender of the camera track.
+    fn video_step(&mut self) {
+        let want = self.filter.permitted && !self.filter.allow_all && self.conns.iter().any(|c| c.connected && !c.cams.is_empty());
+        if !want {
+            self.camera = None;
+            return;
+        }
+        if self.camera.is_none() && !self.no_camera {
+            let w = self.wake.try_clone();
+            match w.map_err(|e| e.to_string()).and_then(|w| camera::Camera::start(Arc::new(move || drop(w.send(&[0]))))) {
+                Ok(cam) => self.camera = Some(cam),
+                Err(e) => {
+                    self.no_camera = true;
+                    let id = self.conns[0].id;
+                    self.send(Event::Error { id, error: format!("camera: {e}") });
+                }
+            }
+        }
+        let Some(cam) = &self.camera else { return };
+        let now = Instant::now();
+        while let Ok(f) = cam.frames.try_recv() {
+            let ts = (f.at.saturating_duration_since(cam.start).as_micros() * 9 / 100) as u32;
+            let au = Bytes::from(f.data);
+            for c in self.conns.iter_mut().filter(|c| c.connected) {
+                for k in c.cams.clone() {
+                    let _ = send_video(c, k, now, ts, &au);
+                }
+            }
+        }
+    }
+
     fn command(&mut self, cmd: Cmd) {
         let now = Instant::now();
         let filter = self.filter;
@@ -393,12 +476,12 @@ impl CallThread {
             }
             Cmd::Open { id, config } => {
                 match open(config, filter.permitted) {
-                    Ok((pc, socket, local)) => self.conns.push(Conn { id: *id, pc, socket, local, channels: Vec::new(), made: None, connected: false, seq: 0, ts: 0, decoders: Vec::new(), added: Vec::new() }),
+                    Ok((pc, socket, local)) => self.conns.push(Conn { id: *id, pc, socket, local, channels: Vec::new(), made: None, connected: false, seq: 0, ts: 0, decoders: Vec::new(), added: Vec::new(), cams: Vec::new(), vseq: 0, video: Vec::new() }),
                     Err(e) => self.send(Event::Error { id: *id, error: e }),
                 }
                 return;
             }
-            Cmd::Op { id, .. } | Cmd::AddTransceiver { id, .. } | Cmd::SetDirection { id, .. } | Cmd::CreateChannel { id, .. } | Cmd::ChannelSend { id, .. } | Cmd::ChannelClose { id, .. } | Cmd::SendRtp { id, .. } | Cmd::Close { id } => *id,
+            Cmd::Op { id, .. } | Cmd::AddTransceiver { id, .. } | Cmd::SetDirection { id, .. } | Cmd::Camera { id, .. } | Cmd::CreateChannel { id, .. } | Cmd::ChannelSend { id, .. } | Cmd::ChannelClose { id, .. } | Cmd::SendRtp { id, .. } | Cmd::Close { id } => *id,
         };
         let Some(i) = self.conns.iter().position(|c| c.id == id) else {
             if let Cmd::Op { req, .. } = cmd {
@@ -450,7 +533,7 @@ impl CallThread {
                 // Every transceiver gets a track, so that a later `SetDirection` can make it send. A video track sends nothing: Bare has
                 // no camera. `rtc` adds a transceiver with a track only with a direction that sends; the page's direction is set after.
                 let direction = RTCRtpTransceiverDirection::from(direction.as_str());
-                let (k, codec) = if kind == "audio" { (RtpCodecKind::Audio, opus()) } else { (RtpCodecKind::Video, vp8()) };
+                let (k, codec) = if kind == "audio" { (RtpCodecKind::Audio, opus()) } else { (RtpCodecKind::Video, h264()) };
                 let enc = RTCRtpEncodingParameters { rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() }, codec, ..Default::default() };
                 let track = MediaStreamTrack::new(stream, track, kind.clone(), k, vec![enc]);
                 let init = RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Sendrecv, streams: vec![], send_encodings: vec![] };
@@ -465,6 +548,13 @@ impl CallThread {
             Cmd::SetDirection { index, direction, .. } => {
                 if let Some(mut x) = c.added.get(index).and_then(|&t| c.pc.rtp_transceiver(t)) {
                     x.set_direction(RTCRtpTransceiverDirection::from(direction.as_str()));
+                }
+                Ok(())
+            }
+            Cmd::Camera { index, on, .. } => {
+                c.cams.retain(|&k| k != index);
+                if on {
+                    c.cams.push(index);
                 }
                 Ok(())
             }
@@ -509,6 +599,7 @@ impl CallThread {
     fn flush(&mut self, i: usize) {
         let mut out = Vec::new();
         let media = &mut self.media;
+        let key = self.camera.as_ref().map(|c| &c.key);
         let c = &mut self.conns[i];
         let id = c.id;
         while let Some(m) = c.pc.poll_write() {
@@ -531,6 +622,9 @@ impl CallThread {
                 },
                 RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnOpen(init)) => {
                     let ids: Vec<_> = c.pc.get_transceivers().collect();
+                    if c.pc.rtp_receiver(init.receiver_id).is_some_and(|r| r.track().kind() == RtpCodecKind::Video) {
+                        c.video.push(init.track_id.to_string());
+                    }
                     let mid = ids.into_iter().find_map(|t| c.pc.rtp_transceiver(t).filter(|t| t.receiver() == Some(init.receiver_id)).and_then(|t| t.mid().clone())).unwrap_or_default();
                     Event::Track { id, track: init.track_id.to_string(), mid, streams: init.stream_ids.iter().map(ToString::to_string).collect() }
                 }
@@ -549,6 +643,16 @@ impl CallThread {
         }
         while let Some(m) = c.pc.poll_read() {
             match m.message {
+                RTCMessage::RtpPacket(t, _) if c.video.contains(&t) => {}
+                // A PLI or a FIR on a sender of ours: the far side lost the picture and needs a key frame.
+                RTCMessage::RtcpPacket(_, ps) => {
+                    use rtc::rtcp::header::{FORMAT_FIR, FORMAT_PLI, PacketType};
+                    if ps.iter().any(|p| p.header().packet_type == PacketType::PayloadSpecificFeedback && [FORMAT_PLI, FORMAT_FIR].contains(&p.header().count))
+                        && let Some(k) = key
+                    {
+                        k.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 RTCMessage::RtpPacket(_, p) => match media.as_mut() {
                     // The sound is open: play the frame. A full speaker ring drops it (the drift limit).
                     Some(m) => {
@@ -607,7 +711,7 @@ fn open(config: &Config, permitted: bool) -> Result<(RTCPeerConnection, Option<U
     let s = |e: &dyn std::fmt::Display| e.to_string();
     let mut me = MediaEngine::default();
     me.register_codec(RTCRtpCodecParameters { rtp_codec: opus(), payload_type: OPUS_PT }, RtpCodecKind::Audio).map_err(|e| s(&e))?;
-    // Video is negotiated so that a page can add video transceivers. Bare sends and decodes no video.
+    me.register_codec(RTCRtpCodecParameters { rtp_codec: h264(), payload_type: H264_PT }, RtpCodecKind::Video).map_err(|e| s(&e))?;
     me.register_codec(RTCRtpCodecParameters { rtp_codec: vp8(), payload_type: 96 }, RtpCodecKind::Video).map_err(|e| s(&e))?;
     let servers = config.ice_servers.iter().map(|(urls, username, credential)| RTCIceServer { urls: urls.clone(), username: username.clone(), credential: credential.clone() }).collect();
     let policy = if config.relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All };

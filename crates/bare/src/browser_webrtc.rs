@@ -11,6 +11,9 @@
 //!   protocol, negotiatedId)` makes a data channel (`-1`: none). `rtc(4, id, chan, data)` sends a string or bytes on a channel,
 //!   `rtc(5, id, chan)` closes it, `rtc(6, id)` closes the connection.
 //! - `rtc(7)` asks for the microphone: gives 0 granted, 1 denied, 2 not a secure context.
+//! - `rtc(8, id, index, direction)` sets the direction of a transceiver. `rtc(9, id, index, on)`: its sender carries the live camera
+//!   track (1) or not (0).
+//! - `rtc(10)` asks for the camera: gives its name, or 1 denied, 2 not a secure context, 3 no camera.
 //! - Events, each in its own task with a microtask checkpoint: 0 reply (req, error or null, type, sdp), 1 candidate (candidate,
 //!   sdpMid, sdpMLineIndex; null when gathering ends), 2 state (kind, state), 3 track (track id, mid, stream ids joined by spaces),
 //!   4 channel (page number or -1, channel id, label, protocol, ordered), 5 channel open (id), 6 channel message (id, data), 7
@@ -80,6 +83,12 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
     if op == 7 {
         return Ok(s.number(mic(d)));
     }
+    if op == 10 {
+        return match camera(d) {
+            Ok(name) => s.string(&name),
+            Err(n) => Ok(s.number(n)),
+        };
+    }
     let permitted = op == 0 && mic(d) == 0.0;
     let mut page = d.fetch.webrtc.borrow_mut();
     if op == 0 {
@@ -133,6 +142,7 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
             Cmd::ChannelSend { id, dc: num(s, 2) as u32, data, text }
         }
         5 => Cmd::ChannelClose { id, dc: num(s, 2) as u32 },
+        9 => Cmd::Camera { id, index: num(s, 2) as usize, on: num(s, 3) == 1.0 },
         8 => Cmd::SetDirection { id, index: num(s, 2) as usize, direction: d.arg_str_s(s, a, 3)? },
         _ => {
             page.cbs.retain(|c| c.0 != id);
@@ -160,6 +170,19 @@ fn mic<E: Eng>(d: &Dom<E>) -> f64 {
         c.send(Cmd::Permit(true));
     }
     if granted { 0.0 } else { 1.0 }
+}
+
+/// The camera of this document: its name, or 1 denied, 2 not a secure context, 3 no camera. The call thread opens it only for a
+/// granted microphone (`Cmd::Permit`), as there is no prompt.
+fn camera<E: Eng>(d: &Dom<E>) -> Result<String, f64> {
+    if !crate::browser_basics::secure(d) {
+        return Err(2.0);
+    }
+    let origin = crate::browser_basics::doc_origin(d);
+    if d.nav.s.borrow().store.permission(&origin, "camera").is_some_and(|p| p != crate::browser_navigation::Permission::Granted) || mic(d) != 0.0 {
+        return Err(1.0);
+    }
+    bare_rtc::camera::find().map(|c| c.1).ok_or(3.0)
 }
 
 /// Give the page what the call thread sent: one task for each event, with a microtask checkpoint. `Browser::run_streams` calls it.
