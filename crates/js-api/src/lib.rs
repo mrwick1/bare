@@ -856,6 +856,8 @@ pub trait Engine: Sized {
     /// The `import()` calls since the last call, oldest first. The engine gives up its root: each promise is the host's
     /// [`Persistent`].
     fn take_dynamic_imports(&mut self) -> Vec<ImportRequest>;
+    /// Is an `import()` call waiting for [`Engine::take_dynamic_imports`]?
+    fn has_dynamic_imports(&self) -> bool;
     /// The host loaded the graph of `m` for the `import()` of `p`: link and evaluate it, and settle `p` with the namespace. A link or
     /// evaluation error rejects `p`.
     fn finish_dynamic_import<'s>(&mut self, p: &Persistent, m: u32) -> Result<(), Error<'s>>;

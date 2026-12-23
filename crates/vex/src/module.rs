@@ -136,6 +136,10 @@ impl Realm {
         std::mem::take(&mut self.md.pending)
     }
 
+    pub(crate) fn md_has_requests(&self) -> bool {
+        !self.md.pending.is_empty()
+    }
+
     // ---- ResolveExport ----
 
     fn resolve_export(&self, m: u32, name: &str, seen: &mut Vec<(u32, Box<str>)>) -> Rx {

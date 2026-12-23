@@ -139,6 +139,7 @@ fwd! {
     (&) fn fetches_since(t: std::time::Instant) -> usize;
     (&) fn has_children(node: NodeId) -> bool;
     (&) fn has_download_request() -> bool;
+    (&) fn has_dynamic_imports() -> bool;
     (&) fn img_requested() -> bool;
     (&) fn media_frames() -> (bool, bool);
     (&) fn img_requests() -> Vec<NodeId>;

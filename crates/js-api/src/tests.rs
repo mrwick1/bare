@@ -194,6 +194,9 @@ impl Engine for Toy {
     fn take_dynamic_imports(&mut self) -> Vec<ImportRequest> {
         Vec::new()
     }
+    fn has_dynamic_imports(&self) -> bool {
+        false
+    }
     fn finish_dynamic_import<'s>(&mut self, _p: &Persistent, _m: u32) -> Result<(), Error<'s>> {
         Err(Error::Abort(Abort::Unsupported("modules")))
     }
