@@ -600,19 +600,21 @@ fn absolute(cx: &mut Cx, node: NodeId, sx: f32, sy: f32, cb: Rect) {
     let (mx, my) = ((get(Property::MarginLeft, cb.w), get(Property::MarginRight, cb.w)), (get(Property::MarginTop, cb.w), get(Property::MarginBottom, cb.w)));
     let (left, right) = (get(Property::Left, cb.w), get(Property::Right, cb.w));
     let (top, bottom) = (get(Property::Top, cb.h), get(Property::Bottom, cb.h));
-    let width = size(Property::Width, cb.w, bp_x).map(|w| w.min(hi).max(lo));
     let height = size(Property::Height, cb.h, bp_y);
     let shrink = |cx: &mut Cx, room: f32| {
         let (min, max) = intrinsic::sizes(cx, node);
         max.min(min.max(room)).min(hi).max(lo)
     };
+    let width = size(Property::Width, cb.w, bp_x).map(|w| w.min(hi).max(lo));
     let (x, w, ml, mr) = axis(cx, cb.w, left, right, width, mx, bp_x, sx, shrink);
-    let w = w.min(hi).max(lo);
+    // `max-width` or `min-width` changed the width: solve again with it, so `auto` margins centre the box (CSS 2.1, 10.4).
+    let (x, w, ml, mr) = if w.min(hi).max(lo) == w { (x, w, ml, mr) } else { axis(cx, cb.w, left, right, Some(w.min(hi).max(lo)), mx, bp_x, sx, shrink) };
 
     // The height: known before the layout if it is fixed, or if `top` and `bottom` fix it. Else from the content.
     // `min-height` and `max-height` apply in `sized`.
     let fill = match (top, bottom, height) {
-        (Some(t), Some(b), None) => Some((cb.h - t - b - my.0.unwrap_or(0.0) - my.1.unwrap_or(0.0) - bp_y).max(0.0)),
+        // `height: fit-content` (and the other content sizes) takes the content height, also between two fixed sides.
+        (Some(t), Some(b), None) if !matches!(style.get(Property::Height), Value::Keyword(Keyword::MinContent | Keyword::MaxContent | Keyword::FitContent)) => Some((cb.h - t - b - my.0.unwrap_or(0.0) - my.1.unwrap_or(0.0) - bp_y).max(0.0)),
         _ => None,
     };
     let marker = cx.marker.take();
