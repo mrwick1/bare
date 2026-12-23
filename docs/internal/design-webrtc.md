@@ -1,6 +1,6 @@
 # Design: WebRTC for Teams calls
 
-Status: draft 4, for the owner's review. Council rounds 1 to 3 reviewed drafts 1 to 3. No browser code is built yet. Two prototypes are built and measured (`tools/webrtc-proto/`).
+Status: draft 5, for the owner's review. Council rounds 1 to 4 reviewed drafts 1 to 4. Round 4 found it solid enough to approve step 1. No browser code is built yet. Two prototypes are built and measured (`tools/webrtc-proto/`).
 
 Date: 2026-12-23.
 
@@ -85,18 +85,18 @@ What the numbers say:
 
 ## Design
 
-### Core: `rtc` 0.21.5 with `ring`, with a small patch set
+### Core: `rtc` 0.21.5 with `ring`, from crates.io
 
 Chosen because it measured cheapest, and because it has the API Teams calls: offer and answer as separate steps, `rollback`, `setCodecPreferences`, capabilities, `replaceTrack`, `getStats`, data channels, ICE restart, and a sans-IO TURN client (`rtc-turn`) that already drives its own allocation, permission and channel refresh timers. With `str0m` we would write our own `RTCPeerConnection` signaling state, SDP layer and TURN client. Its README says it is "deliberately not a standard `RTCPeerConnection` API".
 
 What `rtc` does not do, so Bare writes it: candidate gathering (the README: it "does no candidate gathering"), the sockets, the name lookup for ICE servers, and the stream framing for TURN over TCP and TLS.
 
-Bare keeps the `rtc` crates in `vendor/rtc` through `[patch.crates-io]`, with one file that lists each patch and why. Each patch is small and has a test. The patches:
+Bare uses `rtc` from crates.io, with no patch. Two problems looked like they needed a patch. Neither does for now:
 
-1. **Edited local descriptions.** `setLocalDescription` rejects any SDP that is not the exact string from `createOffer` or `createAnswer` (`peer_connection/internal.rs:595, 613, 651`). The patch parses the page's SDP and compares it with the last offer field by field. It applies the changes that we support: codec removal and order, `a=fmtp` parameters, `b=` lines, `rtcp-fb` removal, `a=rtcp-rsize` removal, header extension removal. Any other change gives `InvalidModificationError`. Bare offers `CN/48000` in its own offer, so the Teams edit `bL` finds it and adds nothing. A received CN packet is decoded as silence. Step 2 logs every edit that Teams makes on a real start, before we fix the list.
-2. **Video with no codecs.** An offer with a video sender and no video codec fails with `ErrSenderWithNoCodecs` (`sdp/mod.rs:700`). The patch writes such a section as rejected (`m=video 0`).
+1. **Edited local descriptions.** `setLocalDescription` in `rtc` rejects any SDP that is not the exact string from `createOffer` or `createAnswer` (`peer_connection/internal.rs:595, 613, 651`). It only compares the strings. So Bare checks the page's edit itself, gives `rtc` its own original string, and keeps the page's edited text as `localDescription`. The far side gets the edited text from Teams anyway. Bare writes raw RTP, so it picks the send payload type itself. Allowed edits: codec removal and order, `a=fmtp` parameters, `b=` lines, `rtcp-fb` removal, `a=rtcp-rsize` removal, header extension removal, and an added `CN/48000`. Bare offers `CN/48000` itself, so the Teams edit `bL` adds nothing to an offer. In an answer to an offer with no CN, `bL` adds it: Bare accepts the line and never sends CN. A received CN packet is decoded as silence. For a codec edit in an answer, Bare calls `set_codec_preferences` and `create_answer` again. Any other edit gives `InvalidModificationError`.
+2. **Video with no codecs.** An offer with a video sender and no video codec fails with `ErrSenderWithNoCodecs` (`sdp/mod.rs:700`). We vendor `rtc` with a patch only if the step 2 trace shows that Teams takes this path.
 
-No patch for the DTLS certificate. `rtc` makes a certificate in the `RTCPeerConnection` constructor (`internal.rs:151`) unless the configuration gives one. Bare gives one: one ECDSA P-256 certificate per origin, made on the first use in the process and kept in memory until exit. Teams makes probe connections that close at once; they pay no key generation. A certificate never crosses origins, so it cannot link a user across sites. Chrome makes one per connection. This is cheaper and gives the same privacy across sites. Inside one origin, the connections of one run share a fingerprint (the site knows the user then anyway).
+No patch for the DTLS certificate either. `rtc` makes a certificate in the `RTCPeerConnection` constructor (`internal.rs:151`) unless the configuration gives one. Bare gives one, kept in memory per run and keyed by the top-level site and the frame origin. A frame of one origin embedded in two sites gets two certificates, so the fingerprint cannot link the user across sites. Teams makes probe connections that close at once; with the cache they pay no key generation. Step 1 measures the cost of one key generation. If it is small, Bare drops the cache and makes one per connection, as Chrome does.
 
 Binary size. Stripped `rtc-loop` minus `base-loop`, archMachine, `RTCP=1`, 3 runs of 30 s:
 
@@ -114,11 +114,16 @@ Later, to remove `ring` (to verify): `rtc` takes a crypto provider through a tra
 
 - The page thread never sees a media packet. JS holds handles. Commands go to the call thread as messages. Events come back as tasks on the page queue, as `WebSocket` events do.
 - One call thread per process owns all `RTCPeerConnection` cores, all UDP and TCP sockets, the TLS state of `turns:` connections, Opus, SRTP, the jitter buffers and the mixer. It blocks in one `poll()` call on all its sockets and one wake socket, with the timeout set to the next timer of any core, including the `rtc-turn` refresh timers. It does not spin. `rustix::event::poll` is already in the tree (`crates/window/src/wayland.rs`). `decisions.md` says "not a poll loop": that rule is about an async runtime and busy waiting. One blocking `poll()` is the smallest way to wait on more than one socket, and it adds no dependency.
-- No blocking call runs on the call thread. Name lookups for ICE servers and TCP connects run as one job on the existing network workers (`Client::spawn`). The job gives back a numeric address or a connected socket. The `rtc-turn` client gets the numeric address, so its own `lookup_host` (`client/mod.rs:217`) never runs.
-- Audio uses the `pa_threaded_mainloop` of `libpulse.so`, not a thread of our own and not `pa_simple`. PulseAudio calls our read and write callbacks on its thread. The callbacks only copy 20 ms frames into or out of two fixed rings, and write one byte to the wake socket per capture frame. The call thread fills the playback ring on the same wake. No allocation per frame. 20 ms frames match Opus, so the call thread wakes 50 times a second for audio, not 200. The device list uses the same `pa_context`.
+- No blocking call runs on the call thread. Name lookups for ICE servers and TCP connects run as one job on the existing network workers (`Client::spawn`). The job applies the address filter to the resolved address, then gives back a numeric address or a connected socket. The `rtc-turn` client gets the numeric address, so its own `lookup_host` (`client/mod.rs:217`) never runs.
+- Audio uses the `pa_threaded_mainloop` of `libpulse.so`, not a thread of our own and not `pa_simple`. PulseAudio calls our read and write callbacks on its thread. The callbacks only copy samples into or out of two lock-free single-producer rings, and write one byte to the non-blocking wake socket. The call thread drains the wake socket fully on each wake. No allocation per frame. The device list uses the same `pa_context`.
+- PulseAudio can give more or less than one fragment per read, and holes with no data (`stream.h`). The capture ring takes any sample count; a hole is silence. On each wake the call thread encodes every full 20 ms frame in the ring.
+- The playback stream is the only clock, muted or not. Its callback wakes the call thread when the playback ring falls below its mark. 20 ms frames match Opus. Hypothesis: about 50 wakes a second; step 5 counts them.
+- Clock drift: the microphone, the speaker and the far side's sender each have a clock. 100 ppm is 360 ms per hour, which fills or empties a 60 ms buffer in about 10 minutes. The call thread drops or adds one 20 ms frame during DTX silence when a buffer moves past its mark, and crossfades over one frame during long speech. Step 9 tests one hour of drift.
+- Capture and encode are mono at 48 kHz (the USB microphone on arjun-e16 is `s16le 1ch`). The SDP still says `opus/48000/2`, as the Opus RTP format needs.
 - Buffer sizes are set on each stream (`pa_buffer_attr`: `fragsize` and `tlength` of 20 ms, with `PA_STREAM_ADJUST_LATENCY`). Both machines set the PipeWire default to 2 s (`pulse.default.tlength = 96000/48000` in `pipewire-pulse.conf`), and `audio_out.rs` passes no attributes today. Step 5 measures the delay.
-- When the microphone track is muted, the capture stream is corked, and the playback stream is the clock.
-- The code stays cold. Nothing starts until a page makes its first `RTCPeerConnection` or calls `getUserMedia`. The call thread and the PulseAudio context end 30 s after the last call ends.
+- When the microphone track is muted, the capture stream is corked.
+- PulseAudio context lifetime: Teams sets `ondevicechange` and polls the device list (`pollingIntervalIdle:1e4`). While a page with microphone permission has a `devicechange` listener, Bare keeps one subscribed `pa_context` with a cached device list, and answers polls from the cache. The call thread is not kept for this.
+- The code stays cold. Nothing starts until a page makes its first `RTCPeerConnection` or calls `getUserMedia`. The call thread ends 30 s after the last call ends. The PulseAudio context ends then too, unless the device-list rule above keeps it.
 
 ### Work we remove
 
@@ -134,24 +139,25 @@ Each item takes a whole kind of work away. A usual browser does that work.
 8. **No mDNS.** A usual browser hides host addresses behind mDNS names. That needs a socket on port 5353, a responder and a lookup for each remote `.local` name. Bare gathers no host candidate before permission instead (see "IP privacy"). No mDNS socket, no responder, no query. Remote `.local` candidates are ignored.
 9. **Few candidates.** With `iceTransportPolicy: "relay"`, Bare gathers only relay candidates: no interface list, no STUN. Otherwise Bare gathers at most one IPv4 host candidate on the default-route interface (after permission), plus server-reflexive and relay candidates. No Docker or VPN bridges.
 10. **No SCTP until a data channel is made.** Teams makes `"main-channel"` on the call connection, so a call pays for it. A probe connection that makes no channel does not.
-11. **No video code paths** in the first version. `getCapabilities("video")` returns no codecs, and a video section is rejected (patch 2). Hypothesis: Teams accepts that and keeps audio. Step 2 checks it.
+11. **No video code paths** in the first version. `getCapabilities("video")` returns no codecs, and a video section is rejected (see "Core", item 2). Hypothesis: Teams accepts that and keeps audio. Step 2 checks it.
 12. **RTCP reports only.** We register only the RTCP sender and receiver report interceptors. No NACK: `configure_nack` registers feedback for video only. No TWCC and no simulcast header extensions without video.
 13. **Opus at the cheapest setting that keeps quality**: 20 ms frames, complexity 5 or 10. The complexity also changes how often DTX stops packets: on −50 dBFS noise, complexity 5 sent 258 of 500 frames and complexity 10 sent all 500 (council probe, round 3). Step 6 measures CPU, quality and the DTX share for both.
 
 ### IP privacy
 
-- Before the user allows the microphone, Bare gathers no host candidate. Server-reflexive and relay candidates carry `0.0.0.0` port 9 as the related address (RFC 8839 §5.1). `rtc-ice` does that for server-reflexive candidates (`candidate/mod.rs:345`). Bare makes the relay candidates itself, so it sets the related address of each one. Hypothesis: the Teams probes need only server-reflexive or relay candidates. Step 2 checks it.
+- Before the user allows the microphone, Bare gathers no host candidate. Server-reflexive and relay candidates show `0.0.0.0` port 9 as the related address (RFC 8839 §5.1). `rtc-ice` conceals the related address only when mDNS is on (`agent/mod.rs:566-576`), and its sends use the real base (`candidate/mod.rs:427`). So `rtc-ice` keeps the real address inside, and Bare rewrites the related address where the page can see it: the local SDP, the candidate events and `getStats`. Hypothesis: the Teams probes need only server-reflexive or relay candidates. Step 2 checks it.
 - After permission, Bare adds one host candidate with the real default-route IPv4 address, as Chrome does.
-- `getStats` `local-candidate` entries show the same addresses as the candidate events. Step 3 tests the SDP, the candidate events and the stats for leaks, with a real interface address.
-- Address filter: Bare refuses ICE servers and remote candidates with loopback, link-local (`169.254.0.0/16`, `fe80::/10`), unspecified and multicast addresses, and private addresses (RFC 1918, `fc00::/7`) before permission. So a page cannot use WebRTC to probe the local network or a cloud metadata address. `rtc` has `SettingEngineBuilder::with_ip_filter` for local interfaces. Bare checks remote addresses in `addIceCandidate` and in the ICE server list.
-- With `BARE_PROXY` set, Bare makes no UDP socket and does no name lookup of its own. It gathers only relay candidates over TURN TCP or TLS, through the proxy with `CONNECT host:port`, as `crates/net/src/http.rs` does. The `rtc-turn` client gets a placeholder numeric address for the tunnel. Before step 9, ICE with a proxy set gathers nothing and the call fails.
+- Step 3 tests the SDP, the candidate events and the stats for leaks, with a real interface address, and tests that the call still connects.
+- Address filter: one check for every remote address: `a=candidate` lines in a remote SDP (`setRemoteDescription` adds them with no `addIceCandidate`; `peer_connection/mod.rs:1521`), `addIceCandidate`, and ICE server addresses after name lookup (so a name that resolves to a local address is caught). Refused always: loopback, link-local (`169.254.0.0/16`, `fe80::/10`), unspecified, multicast, and IPv4-mapped IPv6 forms of these. Held until permission: private ranges (RFC 1918, `100.64.0.0/10`, `fc00::/7`). A held candidate is added when permission comes, so an incoming call keeps its LAN path. So a page cannot use WebRTC to probe the local network or a cloud metadata address.
+- With `BARE_PROXY` set, Bare makes no UDP socket and does no name lookup of its own. It gathers only relay candidates over TURN TCP or TLS. A network worker connects to the proxy and sends `CONNECT <host>:<port>` with the real host name, as `crates/net/src/http.rs` does. Before permission, a literal private target is refused. The `rtc-turn` client gets a placeholder numeric address for the tunnel. Before step 8, ICE with a proxy set gathers nothing and the call fails.
 
 ### Echo cancellation
 
 Bare opens the default source and sink, or the devices that the page picks. It checks if they are one echo-cancel pair: PipeWire gives both nodes of `libpipewire-module-echo-cancel` the same `node.link-group` property (arjun-e16: `echo-cancel-3486971-29` on `echo-cancel-source` and `echo-cancel-sink`).
 
 - If the source and the sink have the same link group, the system cancels echo. Bare pays nothing.
-- If the page asks for the default input, and the default sink is in a link group that also has a source, Bare uses that source. This is not what Chrome does. On arjun-e16 today the default sink is `echo-cancel-sink` but the default source is the raw USB microphone (`alsa_input.usb-Generic_AB13X…`), so Chrome would record with no echo cancellation. A device id from the page always wins.
+- Monitor sources are left out before the match (`echo-cancel-sink.monitor` is in the same link group). A link group alone does not show which microphone feeds the pair, so Bare also reads the source outputs: the pair counts only when its capture stream (`echo-cancel-capture` on arjun-e16) reads the current default source.
+- If the page asks for the default input, and the default sink is such a pair, Bare uses the pair's source. This is not what Chrome does. On arjun-e16 today the default sink is `echo-cancel-sink` but the default source is the raw USB microphone (`alsa_input.usb-Generic_AB13X…`), so Chrome would record with no echo cancellation. A device id from the page always wins.
 - Else the call page shows a note: "Use headphones: no echo cancellation."
 
 Later, a separate note: in-process AEC through `libspa-aec-webrtc.so` (both machines have it). It needs `spa_handle_factory_enum`, `get_size`, `init`, `get_interface`, a `spa_dict`, an audio format, playback and capture frames that are aligned in time, and `libstdc++`. We check that it works with no PipeWire daemon support objects before we plan it.
@@ -171,12 +177,13 @@ Later, a separate note: in-process AEC through `libspa-aec-webrtc.so` (both mach
 - UDP and TCP sockets on the call thread, non-blocking, in the one `poll()`. Seccomp denies no socket call that we need, and Landlock limits only files (`crates/os/src/sandbox.rs`).
 - TURN over UDP: the `rtc-turn` client, sans-IO. Its own timers drive allocation, permission and channel refresh. The call thread only gives it packets and deadlines.
 - TURN over TCP and TLS: the `rtc-turn` client takes whole STUN and ChannelData messages. Bare writes the stream framer (RFC 8656: the length field, ChannelData padding to 4 bytes). Tests: a message split over reads, two messages in one read.
-- TURN over TLS (`turns:`) uses `rustls`, which `rtc-dtls` already links with its `ring` provider (`rtc-dtls` feature `crypto-ring` turns on `rustls/ring`). `rustls` is sans-IO (`read_tls`, `process_new_packets`, `write_tls`), so the TLS state lives on the call thread with the non-blocking socket, and no thread is added. `bare-tls` stays as it is: it does not support non-blocking sockets (`crates/tls/src/record.rs:52`). The root certificates come from the same system trust store that `bare-tls` reads. ALPN is not sent (or `stun.turn`). Tests: a bad certificate is refused, and a call works with TLS on port 443 only.
+- TURN over TLS (`turns:`) uses `rustls`, which `rtc-dtls` already links with its `ring` provider (`rtc-dtls` feature `crypto-ring` turns on `rustls/ring`). `rustls` is sans-IO (`read_tls`, `process_new_packets`, `write_tls`), so the TLS state lives on the call thread with the non-blocking socket, and no thread is added. `bare-tls` stays as it is: it does not support non-blocking sockets (`crates/tls/src/record.rs:52`). The root certificates come from the system trust store, parsed by `bare-tls` (`trust_store.rs`), and handed to `rustls` as DER. The server name is the host of the `turns:` URL, or an IP address name for a literal. The `rustls` build has no `tls12` feature now (`cargo tree -e features -i rustls`: `ring`, `std`), so `turns:` would be TLS 1.3 only. Step 8 turns on `tls12` and measures the size again. ALPN is not sent (or `stun.turn`). Tests: a bad certificate is refused, and a call works with TLS on port 443 only.
 - DTLS: the certificate per origin (above). The remote fingerprint in the SDP is always checked.
 
 ### JS objects
 
 - `RTCPeerConnection`, `RTCRtpTransceiver`, `RTCRtpSender`, `RTCRtpReceiver`, `RTCDataChannel`, `RTCIceCandidate`, `RTCSessionDescription`, `MediaStream`, `MediaStreamTrack`, `navigator.mediaDevices`. Later `AudioContext` and its nodes. Each is a host object with a handle. Its state lives on the call thread. The JS side keeps only what the spec says JS can read at once (`signalingState`, `localDescription`), updated by the event tasks.
+- `navigator.mediaDevices.getSupportedConstraints()` (Teams calls it in `toTrackConstraints`), `MediaStreamTrack.getSettings()` (`deviceId`, 28 uses), and an `RTCStatsReport` that is map-like (`forEach`, `values`, `get`), with `media-source` stats (`audioLevel`, `totalAudioEnergy`, `totalSamplesDuration`).
 - `createOffer` accepts the old options `offerToReceiveAudio` and `offerToReceiveVideo`: they add a receive-only transceiver.
 - `HTMLMediaElement.srcObject` takes a `MediaStream`. Today `browser_media.rs` throws a `TypeError` for any value that is not `null`. The element adds its volume to the mixer (0 when muted). `setSinkId` is on `HTMLMediaElement.prototype`.
 - Not exposed in the first version: `createEncodedStreams`, `RTCRtpScriptTransform`, `AudioWorklet`, `setHeaderExtensionsToNegotiate`.
@@ -187,15 +194,17 @@ Later, a separate note: in-process AEC through `libspa-aec-webrtc.so` (both mach
 
 Each step has its own tests and progress file. Most steps are about 300 lines. The first live call comes at step 7, before the slow paths are built.
 
-1. Crate `bare-rtc` on the vendored `rtc`: the call thread with `poll()`, the command and event messages, the certificate per origin, and a Rust test of two peers on loopback (the prototype as a test). Binary growth measured against the limit. No JS.
-2. JS signaling behind the flag: `RTCPeerConnection` offer, answer, `rollback`, transceivers, `addTrack`, `replaceTrack`, `setCodecPreferences`, both `getCapabilities`, ICE events, `createDataChannel`, patches 1 and 2, a loopback host candidate for tests only, basic `getStats` from the counters of `rtc`, a `getUserMedia` that says no. Test: a local page connects two `RTCPeerConnection` objects in one Bare page and sends a data channel message. Then a trace of Teams with the flag on: the SDP edits, the renderer, the H.264 check, the video probe, the header extension check, the probes before permission.
+0. Optional, by the owner: one normal Teams audio call in Chromium, with the `chrome://webrtc-internals` dump saved. It shows the created and the applied SDP, the candidates, the ICE configuration and the stats. Before it goes in the repo, TURN credentials, addresses and ICE passwords are removed. With it, step 2 checks only what is new in Bare.
+
+1. Crate `bare-rtc` on `rtc` from crates.io: the call thread with `poll()`, the command and event messages, and a Rust test of two peers on loopback (the prototype as a test). The cost of one certificate key generation. No JS.
+2. JS signaling behind the flag: `RTCPeerConnection` offer, answer, `rollback`, transceivers, `addTrack`, `replaceTrack`, `setCodecPreferences`, both `getCapabilities`, ICE events, `createDataChannel`, the SDP edit check, a loopback host candidate for tests only, basic `getStats` from the counters of `rtc`, a `getUserMedia` that says no. `getSupportedConstraints`, `getSettings`. Tests: a local page connects two `RTCPeerConnection` objects in one Bare page and sends a data channel message; an offline fixture runs the Teams signaling order for an outgoing and an incoming call, with the edited SDP of both. Binary growth is measured here, when the code is reachable, against the limit. Then a trace of Teams with the flag on: the SDP edits, the renderer, the H.264 check, the video probe, the header extension check, the probes before permission.
 3. Gathering: STUN, TURN over UDP, the host candidate after permission, the related-address rule, the address filter, the `relay` policy. Test: an in-process TURN server (`rtc-turn` has a server module) with the direct path blocked by the test, and a leak test of SDP, events and stats. No daemon.
-4. Devices and permission: `enumerateDevices`, `devicechange`, monitor sources left out, `PA_STREAM_DONT_MOVE`, the link-group check, ids per origin, the shell prompt, `permissions.query` and `change`, revoke and teardown, the `bare-drive` policy flag.
-5. Audio: `pa_threaded_mainloop`, 20 ms frames and buffers, the rings, cork on mute, `getUserMedia({audio})`, with the sandbox on. Test: the delay from playback to capture on a loopback device.
+4. Devices and permission: `enumerateDevices`, `devicechange` with the cached list, monitor sources left out, `PA_STREAM_DONT_MOVE`, the echo pair check, ids per origin, the shell prompt, `permissions.query` and `change`, revoke and teardown, the `bare-drive` policy flag.
+5. Audio: `pa_threaded_mainloop`, 20 ms frames and buffers, mono capture, the rings, playback as the clock, cork on mute, `getUserMedia({audio})`, with the sandbox on. Test: the delay from playback to capture on a loopback device.
 6. Opus and media: `libopus` through `dlopen`, DTX, the cached DTX packet on mute, CN as silence, decode, RTP send and receive, a fixed 60 ms jitter buffer, `srcObject` playback. Test: an offline audio call, Bare page to Bare page, with a tone each way.
 7. First live call: a private 1:1 Teams audio call between Bare on arjun-e16 and Teams on a phone, with the flag on, on a network where UDP works.
-8. TURN over TCP and TLS: the stream framer, `rustls` on the call thread, connects on a network worker, `CONNECT` through `BARE_PROXY`.
-9. The adaptive jitter buffer, PLC (decode with no packet) for lost frames, the stats fields that Bare adds.
+8. TURN over TCP and TLS: the stream framer, `rustls` on the call thread with `tls12`, connects on a network worker, `CONNECT` through `BARE_PROXY`.
+9. The adaptive jitter buffer, PLC (decode with no packet) for lost frames, drift correction with a one-hour drift test, the stats fields that Bare adds.
 10. `AudioContext` with graph folding, lazy analysers, `setSinkId` on the context (the new renderer).
 11. Offline call test: a local page runs the same call order as Teams (offer from the remote, an edited local SDP, codec preferences, answer, trickle ICE through TURN over TLS). Bare to Bare, with 5% packet loss and 40 ms jitter added by the test relay. It checks that audio arrives, that DTX stops packets in silence, and that `getStats` fields move. Then a second live call, and the flag goes away.
 12. Measure (below), then decide on the crypto provider.
@@ -211,9 +220,9 @@ Each step has its own tests and progress file. Most steps are about 300 lines. T
 ## Risks
 
 - Teams may change the bundle. The gate and the API list come from one build of 2026-12-23.
-- Teams may need video capabilities to place an audio call (item 9 above). Step 2 checks it.
-- Teams may make an SDP edit that we cannot apply (patch 1). Then the call fails with `InvalidModificationError`. Step 2 finds these edits before any audio work.
-- Patches to the vendored `rtc` must be carried to each new `rtc` release. We keep them few (two) and each one tested.
+- Teams may need video capabilities to place an audio call (item 11 above). Step 2 checks it.
+- Teams may make an SDP edit that is not on the allowed list. Then the call fails with `InvalidModificationError`. Step 2 finds these edits before any audio work.
+- If the step 2 trace needs the video patch, the vendored `rtc` must be carried to each new release.
 - The server config of Teams can turn on the new renderer, the H.264 check or `wasmvqe`. Step 2 logs the values that the live config sets.
 - The link-group choice of the echo-cancel source differs from Chrome. A user who wants the raw microphone picks it in Teams, and the page's device id wins.
 - The Chrome user agent of Bare (`Chrome/155.0.0.0`, `browser_web.rs`) may send Teams down Chromium-only paths. Step 2 traces the paths that Teams takes.
@@ -221,14 +230,15 @@ Each step has its own tests and progress file. Most steps are about 300 lines. T
 
 ## Questions for the owner
 
-1. Core `rtc` with `ring`, vendored with two patches (edited local SDP, video with no codecs)?
-2. Binary growth: +5.0 MB limit for step 1 with today's profile? And a separate test of fat LTO on the whole Bare binary (in the prototype: -1.1 MB and -15% instructions)?
+1. Core `rtc` with `ring` from crates.io, with no patch (the SDP edit check is in Bare)?
+2. Binary growth: a +5.0 MB limit (prototype: 5,005,432 bytes), measured in step 2 with today's profile? And a separate test of fat LTO on the whole Bare binary (in the prototype: -1.1 MB and -15% instructions)?
 3. One call thread with `poll()` for all calls, PulseAudio's own thread for audio, and `rustls` on the call thread for `turns:`?
 4. Echo: use the echo-cancel source that is linked to the default sink when the page asks for the default input (not what Chrome does)?
 5. No mDNS: no host candidate before permission?
-6. One DTLS certificate per origin per run, not one per connection?
+6. A DTLS certificate cache per top-level site and frame origin, kept only if step 1 shows that key generation costs enough?
 7. With `BARE_PROXY` set: no UDP, no own name lookup, relay over TCP or TLS through the proxy only?
 8. The flag `BARE_WEBRTC=1` until the offline test and the second live call pass?
+9. Step 0: will you make one Teams call in Chromium and save the `webrtc-internals` dump?
 
 ## Change log
 
@@ -236,3 +246,4 @@ Each step has its own tests and progress file. Most steps are about 300 lines. T
 - Draft 2: council round 1 (Opus 6/10, GPT 5/10, Gemini 6/10). Changed: `rtc` measured and chosen; `pactl` removed (the sandbox denies `execve`); TURN over TLS, `rollback`, data channel probes, capabilities and stats fields added; IP privacy rule; one call thread; the flag; an offline test step; the "work we remove" list.
 - Draft 3: council round 2 (Opus 7/10, GPT 7/10, Gemini 7.5/10). Changed: a vendored `rtc` with patches for edited local SDP and video with no codecs; one `poll()` on the call thread, blocking setup on network workers; `pa_threaded_mainloop` with 20 ms buffers instead of an audio thread and `pa_simple`; Opus DTX decides silence (no energy gate); the remote audio chain of Teams and graph folding into gains; analysers sized on demand; monitor sources left out; `permissions.query`; mDNS rule fixed to one IPv4 host candidate; `BARE_PROXY` rule; TURN stream framing and ALPN; SPA AEC moved to a later note; the RTCP interceptor cost measured; the first live call moved to step 8.
 - Draft 4: council round 3 (Opus 7.5/10, GPT 7/10, Gemini 8/10). Changed: the old renderer (plain `srcObject`) is the default, so `AudioContext` moves after the first call; `CN/48000` offered natively and `rtcp-rsize` removal allowed; echo pair found by `node.link-group` (the draft 3 fact about the default source on arjun-e16 was wrong); mDNS removed: no host candidate before permission; related addresses of relay candidates hidden; an address filter against local network probes; no name lookup under `BARE_PROXY`; `turns:` through `rustls` on the call thread (`bare-tls` does not support non-blocking sockets); one DTLS certificate per origin; `PA_STREAM_DONT_MOVE`; 20 ms audio frames; cork on mute with a cached DTX packet; no FFT for time-domain reads; no NACK for audio; `rtc-turn` refresh timers used as they are; step order fixed (loopback candidate and basic stats in step 2, an offline audio test before the first live call).
+- Draft 5: council round 4 (Opus 8/10, GPT 8/10, Gemini 8.5/10; all three: approve step 1). Changed: no vendored `rtc` (Bare checks SDP edits and gives `rtc` its own string); an added CN in an answer is accepted; the certificate cache is keyed by top-level site and frame origin and kept only if it pays; related addresses rewritten where the page sees them (`rtc-ice` conceals them only with mDNS); one address filter for SDP candidates, trickle candidates and resolved server addresses, with `100.64.0.0/10` and held private candidates; playback as the only clock, drift correction, partial PulseAudio reads, mono capture; the PulseAudio context kept for `devicechange` polls; the echo pair checked against the current default source; `rustls` `tls12`; `getSupportedConstraints`, `getSettings`, a map-like `RTCStatsReport`; an optional step 0 with a Chromium trace; binary growth measured in step 2.

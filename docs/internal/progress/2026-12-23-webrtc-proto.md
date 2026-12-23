@@ -49,3 +49,14 @@ Stripped sizes, archMachine. `RTCP=1`, 3 runs of 30 s.
 | release (no LTO) | 391,800 | 5,397,232 | +5.0 MB | 115.3M, 115.4M, 115.8M | 6.6 MiB |
 | fat LTO, cgu 1, opt 3 | 351,512 | 4,288,616 | +3.9 MB | 97.7M, 97.8M, 97.7M | 6.2 MiB |
 | fat LTO, cgu 1, opt s | 333,272 | 3,332,984 | +3.0 MB | 108.0M, 108.1M, 107.9M | 5.4 MiB |
+
+## Council scores
+
+| Round | Draft | Opus 5.6 | GPT-6.3 | Gemini 4 | Result |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 1 | 6 | 5 | 6 | echo plan blocked by the sandbox; `rtc` not compared |
+| 2 | 2 | 7 | 7 | 7.5 | edited SDP, one-socket wait, audio delay, remote audio path |
+| 3 | 3 | 7.5 | 7 | 8 | CN edit, old renderer, echo source fact, `turns:` TLS |
+| 4 | 4 | 8 | 8 | 8.5 | all three: approve step 1 |
+
+Draft 5 has the round 4 fixes. No browser code is built.
