@@ -345,6 +345,8 @@ mod browser_selection_tests;
 #[cfg(test)]
 mod browser_scheduler_tests;
 #[cfg(test)]
+mod browser_scheduler_string_tests;
+#[cfg(test)]
 mod browser_worker_tests;
 #[cfg(test)]
 mod browser_date_tests;
