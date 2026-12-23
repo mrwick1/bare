@@ -6,6 +6,7 @@
 //! and remote candidates reach `rtc`. Gathering, TURN, audio and Opus come in later steps.
 
 pub mod filter;
+pub mod ring;
 
 use bytes::{Bytes, BytesMut};
 use filter::Filter;
