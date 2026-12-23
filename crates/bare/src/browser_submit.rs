@@ -24,8 +24,8 @@
 //!
 //! Gates and differences (recorded, none is faked)
 //! - No message bubble is drawn for an invalid field. The window focuses the first invalid field and scrolls to it.
-//! - `enctype="text/plain"` with `POST` is `Unsupported`; `multipart/form-data` with `POST` sends the files of a file input (a driver sets them: `Page::upload`; script cannot). `GET` ignores `enctype` and sends the file name. `target` is ignored (the
-//!   document is replaced). `form.elements`, `form.action` and `form.method` are absent. `new FormData(form)` (`browser_web.rs`) uses the same entry list, and keeps a file input as an empty File.
+//! - `enctype="text/plain"` with `POST` is `Unsupported`; `multipart/form-data` with `POST` sends the files of a file input (a driver sets them: `Page::upload`; script cannot). `GET` ignores `enctype` and sends the file name. `target` that names an iframe of the page loads the reply in
+//!   that frame (`Kids::submit_to`). Any other `target` is ignored (the document is replaced). `form.elements`, `form.action` and `form.method` are absent. `new FormData(form)` (`browser_web.rs`) uses the same entry list, and keeps a file input as an empty File.
 //! - A form with a `javascript:` or other non-http(s) action does nothing.
 
 use crate::eng::{Eng, Fault, Ops, Val};
@@ -285,13 +285,14 @@ impl<E: Eng> Dom<E> {
     }
 
     fn navigate_form(&self, it: &mut E::Vm, form: NodeId, submitter: Option<NodeId>) -> R<E, ()> {
-        let (action, method, enc) = {
+        let (action, method, enc, target) = {
             let doc = self.doc.borrow();
             let pick = |sub: &str, own: &str| submitter.and_then(|s| attr(&doc, s, sub)).or_else(|| attr(&doc, form, own)).map(str::to_string);
             (
                 pick("formaction", "action").unwrap_or_default(),
                 pick("formmethod", "method").unwrap_or_default().to_ascii_lowercase(),
                 pick("formenctype", "enctype").unwrap_or_default().to_ascii_lowercase(),
+                pick("formtarget", "target").unwrap_or_default(),
             )
         };
         if method == "dialog" {
@@ -307,7 +308,7 @@ impl<E: Eng> Dom<E> {
             let fd = crate::browser_web::form_from_entries(self, it, list)?;
             let (bytes, ct) = self.web_body(it, fd, 256 << 20)?;
             let body = crate::browser_navigation::Body { content_type: ct.expect("multipart has a type"), bytes };
-            return self.submit_navigation(it, action.trim(), post, "", Some(body));
+            return self.submit_navigation(it, action.trim(), post, "", Some(body), &target);
         }
         let entries: Vec<(String, String)> = self
             .entry_list(it, form, submitter)?
@@ -319,7 +320,7 @@ impl<E: Eng> Dom<E> {
             })
             .collect();
         it.charge_o(entries.len() as u64 + 1)?;
-        self.submit_navigation(it, action.trim(), post, &encode_entries(&entries), None)
+        self.submit_navigation(it, action.trim(), post, &encode_entries(&entries), None, &target)
     }
 
     /// Is `n` a submit button (the kind that `requestSubmit` accepts)?

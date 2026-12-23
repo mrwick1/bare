@@ -179,6 +179,8 @@ struct Slot<E: Eng> {
     dirty: bool,
     /// The `RemoteWindow` of this child, once a script read it.
     win: Option<E::Obj>,
+    /// The body of a form POST that targets this frame, sent with the next load.
+    body: Option<crate::browser_navigation::Body>,
 }
 
 type Fetched = Task<Result<crate::browser_session::DocumentResponse, String>>;
@@ -308,13 +310,13 @@ fn base_url<E: Eng>(d: &Dom<E>) -> String {
     d.cur_rec().map(|r| r.href()).unwrap_or_default().split('#').next().unwrap_or("").to_string()
 }
 
-fn start_load(cfg: &Cfg, url: String, from: String) -> Fetched {
+fn start_load(cfg: &Cfg, url: String, from: String, body: Option<crate::browser_navigation::Body>) -> Fetched {
     let lim = cfg.env.session.clone();
     let deadline = deadline_after(lim.max_time);
     let grab = cfg.env.downloads.clone().map(|dl| Grab { initiated: std::time::Instant::now(), dl, force: false, name: None, id: None, only: false });
     let mut c = cfg.client.fork();
     c.set_site(cfg.top_site.clone());
-    c.spawn(move |c| load_document(c, &url, Some(&from), None, &lim, deadline, grab.as_ref(), false, None, true))
+    c.spawn(move |c| load_document(c, &url, Some(&from), body.as_ref(), &lim, deadline, grab.as_ref(), false, None, true))
 }
 
 impl<E: Eng> Kids<E> {
@@ -526,7 +528,7 @@ impl<E: Eng> Kids<E> {
             return None;
         }
         let mut slots = self.slots.borrow_mut();
-        slots.push(Some(Slot { of: Of::Worker(o, module), url, dirty: true, win: None }));
+        slots.push(Some(Slot { of: Of::Worker(o, module), url, dirty: true, win: None, body: None }));
         Some((slots.len() - 1) as FrameId)
     }
 
@@ -539,7 +541,7 @@ impl<E: Eng> Kids<E> {
             return None;
         }
         let mut slots = self.slots.borrow_mut();
-        slots.push(Some(Slot { of: Of::Service(ver), url, dirty: true, win: None }));
+        slots.push(Some(Slot { of: Of::Service(ver), url, dirty: true, win: None, body: None }));
         Some((slots.len() - 1) as FrameId)
     }
 
@@ -581,6 +583,7 @@ impl<E: Eng> Kids<E> {
                 if let Some(s) = slots[i].as_mut() {
                     s.url = url;
                     s.dirty = true;
+                    s.body = None;
                 }
             }
             (Some(i), None) => {
@@ -593,7 +596,7 @@ impl<E: Eng> Kids<E> {
                     crate::browser_console::push_text(d, it, ConsoleLevel::Warn, "An iframe was not loaded: the limit of child pages or of their nesting depth is reached");
                     return;
                 }
-                slots.push(Some(Slot { of: Of::Frame(n), url, dirty: true, win: None }));
+                slots.push(Some(Slot { of: Of::Frame(n), url, dirty: true, win: None, body: None }));
             }
             (None, None) => {}
         }
@@ -606,7 +609,21 @@ impl<E: Eng> Kids<E> {
         if let Some(Some(s)) = self.slots.borrow_mut().get_mut(id as usize) {
             s.url = url;
             s.dirty = true;
+            s.body = None;
         }
+    }
+
+    /// A form submitted to the frame with the name `name` (its `target`): the frame of this page with that name loads `url`, a POST with
+    /// `body`. Gives false when no frame of this page has the name.
+    pub(crate) fn submit_to(&self, d: &Dom<E>, name: &str, url: String, body: Option<crate::browser_navigation::Body>) -> bool {
+        let doc = d.doc.borrow();
+        let Some(atom) = doc.find_atom("name") else { return false };
+        let mut slots = self.slots.borrow_mut();
+        let Some(s) = slots.iter_mut().flatten().find(|s| matches!(s.of, Of::Frame(n) if connected(&doc, n) && doc.attr(n, atom) == Some(name))) else { return false };
+        s.url = url;
+        s.dirty = true;
+        s.body = body;
+        true
     }
 
     /// The iframe nodes that slots keep: the arena must not reuse them.
@@ -644,7 +661,7 @@ impl<E: Eng> Kids<E> {
                     let url = from.clone();
                     (State::Loading(cfg.client.fork().spawn(move |_| doc.and_then(|(b, ty)| crate::browser_session::blob_document(&url, &b, &ty)))), false)
                 }
-                Of::Frame(_) => (State::Loading(start_load(cfg, s.url.clone(), from.clone())), false),
+                Of::Frame(_) => (State::Loading(start_load(cfg, s.url.clone(), from.clone(), s.body.take())), false),
                 Of::Worker(..) | Of::Service(_) => (State::Start, true),
             };
             // A worker has no element that waits for a `load` event.
@@ -1056,7 +1073,7 @@ impl<E: Eng> Browser<E> {
                             ch.started = false;
                             ch.notified = false;
                             ch.label = Url::parse(url.split('#').next().unwrap_or("")).map_or_else(|_| "?".to_string(), |u| label(&u));
-                            State::Loading(start_load(&cfg, url, from))
+                            State::Loading(start_load(&cfg, url, from, None))
                         }
                         stop => {
                             t.work += 1;
