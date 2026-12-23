@@ -375,7 +375,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
                 Context::Flow => children(cx, node, inner, top_open, bp.top, bp.left, here, stop, next),
                 Context::Flex => crate::flex::layout(cx, node, inner, bp, (min, max.unwrap_or(f32::INFINITY))),
                 Context::Grid => crate::grid::layout(cx, node, inner, bp),
-                Context::Table => crate::table::layout(cx, node, inner, bp, plan.as_ref().expect("a table has a plan")),
+                // A table resolves its own `height` (`table.rs`), so it gets the height of the containing block.
+                Context::Table => crate::table::layout(cx, node, Space { height: space.height, ..inner }, bp, plan.as_ref().expect("a table has a plan")),
             };
             cx.depth -= 1;
             kids
@@ -1262,8 +1263,8 @@ pub(crate) mod tests {
         assert_eq!(at("transform:none", "d"), r(8.0, 8.0, 200.0, 50.0));
         // The later rule wins: the drawer is shown with `none`.
         assert_eq!(at("transform:translateX(-100%);transform:none", "d"), r(8.0, 8.0, 200.0, 50.0));
-        // Other functions are good values that do nothing.
-        assert_eq!(at("transform:translateX(10px) rotate(45deg)", "d"), r(18.0, 8.0, 200.0, 50.0));
+        // A matrix that turns the box goes to paint and the hit test (`Layout::turns`): the layout box does not move.
+        assert_eq!(at("transform:translateX(10px) rotate(45deg)", "d"), r(8.0, 8.0, 200.0, 50.0));
         // The box of a fixed box moves too, and the layout of the next box does not change.
         let html = "<div id=f style='position:fixed;left:0;top:0;width:200px;height:200px;transform:translateX(-100%)'></div><div id=n style='height:10px'></div>";
         assert_eq!(rect(html, "", "f"), r(-200.0, 0.0, 200.0, 200.0));
