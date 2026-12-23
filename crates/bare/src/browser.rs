@@ -1738,6 +1738,7 @@ impl<E: Eng> Dom<E> {
         crate::browser_range::install(self, s)?;
         crate::browser_handlers::install(self, s)?;
         crate::browser_error_event::install(self, s)?;
+        crate::browser_anim_event::install(self, s)?;
         crate::browser_canvas::install(self, s)?;
         crate::browser_rejection::install(self, s)?;
         crate::browser_perf_observer::install(self, s)?;

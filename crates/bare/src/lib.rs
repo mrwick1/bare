@@ -27,6 +27,7 @@ mod profile_record;
 mod browser_shadow;
 mod browser_events;
 mod browser_error_event;
+mod browser_anim_event;
 mod browser_rejection;
 #[cfg(test)]
 mod browser_rejection_tests;
@@ -506,6 +507,8 @@ mod browser_chardata_ifaces_tests;
 mod browser_mse_source_tests;
 #[cfg(test)]
 mod browser_mse_buffer_tests;
+#[cfg(test)]
+mod browser_anim_event_tests;
 #[cfg(test)]
 mod browser_elements_tests;
 #[cfg(test)]

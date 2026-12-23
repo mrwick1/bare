@@ -23,8 +23,8 @@
 //!   timer: an infinite animation never ends, so it must not keep a session from settling.
 //!
 //! Deviations from Chrome
-//! - The event objects are plain `Event` objects with own data properties (`propertyName`, `animationName`, `elapsedTime`,
-//!   `pseudoElement`). `TransitionEvent` and `AnimationEvent` do not exist. They bubble, are not cancelable, and `pseudoElement` is `""`.
+//! - The events are `TransitionEvent` and `AnimationEvent` objects (`browser_anim_event.rs`) with own data properties (`propertyName`,
+//!   `animationName`, `elapsedTime`, `pseudoElement`). They bubble, are not cancelable, and `pseudoElement` is `""`.
 //! - A change on an element that had no style in the last cascade starts no transition (no before-change style); a transition that
 //!   the same change adds to an element that had none counts, as the standard says.
 //! - Timing functions, `animation-direction`, `-fill-mode` and `-play-state` are read and ignored. No pseudo-element is animated.
@@ -510,14 +510,9 @@ impl<E: Eng> Dom<E> {
         if !listens {
             return Ok(());
         }
-        let e = self.new_event(it, ty, true, false, false, None)?;
+        let i = usize::from(key != "animationName");
+        let e = crate::browser_anim_event::build(self, it, i, ty, [true, false, false], name, elapsed, "")?;
         self.st.borrow_mut().events.get_mut(&e).expect("just made").trusted = true;
-        let s = self.js_str(it, name)?;
-        let empty = self.js_str(it, "")?;
-        for (k, v) in [(key, s), ("elapsedTime", E::num(elapsed)), ("pseudoElement", empty)] {
-            let k = self.key(it, k)?;
-            it.define_data(e, k, v, false, true, true)?;
-        }
         self.dispatch(it, Target::Node(n), e).map(|_| ())
     }
 }
