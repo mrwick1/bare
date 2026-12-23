@@ -112,6 +112,8 @@ mod shell_hsts_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod sandbox_paths_tests;
 #[cfg(all(test, target_os = "linux"))]
+mod sandbox_links_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod sandbox_dirs_tests;
 #[cfg(test)]
 mod browser_session_load_error_tests;
