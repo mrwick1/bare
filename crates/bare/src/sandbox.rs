@@ -35,10 +35,16 @@ pub fn paths(d: &Dirs) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (read, write)
 }
 
+/// System files that can be links out of `/etc`. openSUSE links the trust store to `/var/lib/ca-certificates`.
+pub const LINKS: [&str; 7] = {
+    let pem = bare_os::trust::UNIX_PEM_PATHS;
+    ["/etc/resolv.conf", "/etc/hosts", "/etc/localtime", pem[0], pem[1], pem[2], pem[3]]
+};
+
 /// The dirs of this process.
 pub fn dirs(profile: Option<&Path>) -> Dirs {
     let env = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let links = ["/etc/resolv.conf", "/etc/hosts", "/etc/localtime"].iter().filter_map(|f| std::fs::canonicalize(f).ok()).collect();
+    let links = LINKS.iter().filter_map(|f| std::fs::canonicalize(f).ok()).collect();
     Dirs { home: env("HOME"), runtime: env("XDG_RUNTIME_DIR"), data: bare_os::data_dir(), cache: bare_os::cache_dir(), profile: profile.map(Path::to_path_buf), download: env("XDG_DOWNLOAD_DIR"), links }
 }
 
