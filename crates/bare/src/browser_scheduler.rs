@@ -26,7 +26,8 @@
 //! - Ids are numbers from 1, never reused. `clearTimeout` and `clearInterval` share the cancellation algorithm. An interval
 //!   that is cleared while its callback runs is not queued again. An interval is queued again after each run, at
 //!   `clock when the run started + interval`, even when its callback throws.
-//! - A string callback (it would be `eval`) and any other non-function is `Unsupported`.
+//! - A handler that is not a function is converted to a string at once. When the timer fires, the string runs as global code through
+//!   the realm's `eval`. Extra arguments are not passed. There is no CSP check: Bare enforces no `unsafe-eval`.
 //!
 //! Recurring timers and the settle rule (rule: header of `browser_session.rs`). A `Timer` has `period` (the delay of an interval, or of a
 //!   timeout that was set while its own callback ran; 0 if it is a one-shot or the delay is under 16 ms) and `idle` (its last run was
@@ -1221,15 +1222,11 @@ fn set_timer<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args
     let Some(cb) = a.get(0) else {
         return Err(s.type_error(&format!("Failed to execute '{name}' on 'Window': 1 argument required, but only 0 present.")));
     };
+    // A handler that is not a function is converted to a string and runs as global code (the realm's `eval`), without the extra arguments.
+    let raw = bare_js_api::Engine::raw(s.engine(), cb);
+    let src = if s.engine().is_callable_value(raw) { None } else { Some(s.to_string(cb)?) };
+    let cb = if src.is_some() { s.eval_function()? } else { cb };
     let cbv = bare_js_api::Engine::raw(s.engine(), cb);
-    if !s.engine().is_callable_value(cbv) {
-        return Err(unsupp(match (repeat, s.type_of(cb) == Type::String) {
-            (false, true) => "setTimeout with a string callback (eval)",
-            (true, true) => "setInterval with a string callback (eval)",
-            (false, false) => "setTimeout with a non-function callback",
-            (true, false) => "setInterval with a non-function callback",
-        }));
-    }
     let n = match a.get(1) {
         Some(dl) => match E::kind(bare_js_api::Engine::raw(s.engine(), dl)) {
             Val::Number(n) => n,
@@ -1238,7 +1235,7 @@ fn set_timer<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args
         None => f64::NAN,
     };
     let mut delay = to_int32(n).max(0) as u32;
-    let argc = a.len().saturating_sub(2);
+    let argc = if src.is_some() { 1 } else { a.len().saturating_sub(2) };
     let now = d.now_ms();
     let (id, level) = {
         let sc = d.sched.borrow();
@@ -1258,7 +1255,11 @@ fn set_timer<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args
         delay = 4;
     }
     s.charge(1 + argc as u64)?;
-    let args = if argc == 0 { Vec::new() } else { (2..a.len()).map(|i| TimerArg::new(s, a.get(i).expect("in range"))).collect() };
+    let args = match src {
+        Some(src) => vec![TimerArg::new(s, src)],
+        None if argc == 0 => Vec::new(),
+        None => (2..a.len()).map(|i| TimerArg::new(s, a.get(i).expect("in range"))).collect(),
+    };
     let call = TimerCall { cb: s.engine().persist_value(cbv), args };
     let key = lift::<E, _>(s, d.schedule(now + delay as f64, Task::Timer(id)))?;
     let cb_obj = if let Val::Object(o) = E::kind(cbv) { Some(o) } else { None };
