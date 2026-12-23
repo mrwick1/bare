@@ -1682,6 +1682,10 @@ impl<E: Eng> Run<'_, E> {
     /// Always an `Err`: the reason to stop.
     fn resume(&mut self, steps: &[Input]) -> Flow {
         self.feed_styles()?;
+        // An `import()` that a script outside a task (an agent `eval`) called: no task runs `after_js` for it.
+        if self.b.has_dynamic_imports() {
+            self.after_js()?;
+        }
         for (i, step) in steps.iter().enumerate() {
             self.budget()?;
             let sel = match *step { Input::Click(s) | Input::Type(s, _) | Input::Submit(s) | Input::Key(s, _) => s };
