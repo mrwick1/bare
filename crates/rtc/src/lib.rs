@@ -5,6 +5,7 @@
 //! Step 1 of the design: the thread, the messages, a loopback host candidate for tests, and the address filter where packets
 //! and remote candidates reach `rtc`. Gathering, TURN, audio and Opus come in later steps.
 
+pub mod audio;
 pub mod filter;
 pub mod opus;
 pub mod ring;
