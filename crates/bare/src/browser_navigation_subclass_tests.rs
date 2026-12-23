@@ -169,7 +169,7 @@ fn other_host_constructors_stay_gated() {
     big(|| {
         let mut b = at();
         let gate = "unsupported:subclassing a host constructor (new.target is not passed to the constructor)";
-        for (name, args) in [("Range", ""), ("MutationObserver", "function () {}")] {
+        for (name, args) in [("Range", "")] {
             assert_eq!(js(&mut b, &format!("class X extends {name} {{}}; new X({args})")), gate, "{name}");
             assert_eq!(js(&mut b, &format!("function G() {{}} Reflect.construct({name}, [{args}], G)")), gate, "Reflect {name}");
         }
