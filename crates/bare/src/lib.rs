@@ -28,6 +28,7 @@ mod browser_shadow;
 mod browser_events;
 mod browser_error_event;
 mod browser_anim_event;
+mod browser_storage_event;
 mod browser_rejection;
 #[cfg(test)]
 mod browser_rejection_tests;
@@ -527,6 +528,8 @@ mod browser_media_play_tests;
 mod browser_media_frame_tests;
 #[cfg(test)]
 mod browser_anim_event_tests;
+#[cfg(test)]
+mod browser_storage_event_tests;
 #[cfg(test)]
 mod browser_elements_tests;
 #[cfg(test)]

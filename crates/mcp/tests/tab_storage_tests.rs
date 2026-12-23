@@ -39,7 +39,7 @@ impl Drop for Server {
 
 fn pages(_: &str, _: &str, _: &str, _: Option<&str>) -> (u16, &'static str, Vec<u8>) {
     (200, "text/html", br#"<p>tab</p><button id="open" onclick="open('/')">Open</button>
-<script>window.seen = []; addEventListener('storage', e => seen.push([e.key, e.oldValue, e.newValue, e.url === location.href, e.storageArea === localStorage].join(',')))</script>"#.to_vec())
+<script>window.seen = []; addEventListener('storage', e => seen.push([e.key, e.oldValue, e.newValue, e.url === location.href, e.storageArea === localStorage, e instanceof StorageEvent].join(',')))</script>"#.to_vec())
 }
 
 /// The `storage` events that session `session` got, read after its page ran its turns for a while.
@@ -70,8 +70,8 @@ fn a_write_in_one_tab_fires_storage_events_in_the_other() {
     s.call("open", json!({"url":origin}));
     assert!(s.call("act", json!({"session":"main","op":"click","loc":"css=\"#open\"","snapshot":false})).contains("opened tab: main~2"));
     s.eval("main", "localStorage.setItem('k', 'a'); localStorage.setItem('k', 'a'); localStorage.setItem('k', 'b'); sessionStorage.setItem('s', '1')");
-    assert_eq!(seen(&mut s, "main~2"), "k,,a,true,true k,a,b,true,true");
+    assert_eq!(seen(&mut s, "main~2"), "k,,a,true,true,true k,a,b,true,true,true");
     s.eval("main~2", "localStorage.removeItem('k'); localStorage.removeItem('nope'); localStorage.setItem('j', '1'); localStorage.clear(); localStorage.clear()");
-    assert_eq!(seen(&mut s, "main"), "k,b,,true,true j,,1,true,true ,,,true,true");
-    assert_eq!(seen(&mut s, "main~2"), "k,,a,true,true k,a,b,true,true");
+    assert_eq!(seen(&mut s, "main"), "k,b,,true,true,true j,,1,true,true,true ,,,true,true,true");
+    assert_eq!(seen(&mut s, "main~2"), "k,,a,true,true,true k,a,b,true,true,true");
 }
