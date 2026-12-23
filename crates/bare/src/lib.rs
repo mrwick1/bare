@@ -84,6 +84,8 @@ mod page_caret_tests;
 #[cfg(test)]
 mod browser_abs_table_tests;
 #[cfg(test)]
+mod browser_abs_center_tests;
+#[cfg(test)]
 mod browser_rects_pseudo_tests;
 #[cfg(test)]
 mod browser_rects_fixed_tests;

@@ -356,6 +356,7 @@ macro_rules! keywords {
 
 keywords! {
     Auto => "auto", None => "none", Normal => "normal", CurrentColor => "currentcolor",
+    MinContent => "min-content", MaxContent => "max-content", FitContent => "fit-content",
     Block => "block", Inline => "inline", InlineBlock => "inline-block", ListItem => "list-item",
     Table => "table", TableRow => "table-row", TableCell => "table-cell", TableRowGroup => "table-row-group",
     TableHeaderGroup => "table-header-group", TableFooterGroup => "table-footer-group", TableColumn => "table-column", TableColumnGroup => "table-column-group",
@@ -2058,7 +2059,12 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
             Part::Percent(_) => Option::None,
             _ => length(part).map(Value::Length),
         },
-        Width | Height => match part {
+        // A content size of a height is its `auto` height. Only an absolute box with two fixed sides tells them apart (`block.rs`).
+        Height => match part {
+            Part::Keyword(k @ (K::Auto | K::MinContent | K::MaxContent | K::FitContent)) => Some(Value::Keyword(k)),
+            _ => positive(part).map(Value::Length),
+        },
+        Width => match part {
             Part::Keyword(K::Auto) => Some(Value::Keyword(K::Auto)),
             _ => positive(part).map(Value::Length),
         },
