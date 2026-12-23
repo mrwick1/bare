@@ -80,6 +80,8 @@ pub enum Cmd {
     /// `addTransceiver(kind, {direction})` or the transceiver of `addTrack`. `kind` is "audio" or "video". An audio transceiver that
     /// sends gets a send encoding with `ssrc`, and its track gets `stream` and `track` as its `msid`.
     AddTransceiver { id: Id, kind: String, direction: String, ssrc: u32, stream: String, track: String },
+    /// `transceiver.direction = direction`. `index` counts the transceivers that `AddTransceiver` added, from 0.
+    SetDirection { id: Id, index: usize, direction: String },
     /// `createDataChannel`. `dc` is the page's number for the channel; the thread answers with `Event::Channel`.
     CreateChannel { id: Id, dc: u32, label: String, ordered: bool, max_retransmits: Option<u16>, max_packet_life_time: Option<u16>, protocol: String, negotiated: Option<u16> },
     ChannelSend { id: Id, dc: u32, data: Vec<u8>, text: bool },
@@ -168,6 +170,8 @@ struct Conn {
     ts: u32,
     /// One Opus decoder per remote SSRC.
     decoders: Vec<(u32, opus::Decoder)>,
+    /// The transceivers that `AddTransceiver` added, in order (`SetDirection`).
+    added: Vec<usize>,
 }
 
 /// The microphone and the speaker of the call thread: open while a connection with an audio sender is connected and the user allowed
@@ -389,12 +393,12 @@ impl CallThread {
             }
             Cmd::Open { id, config } => {
                 match open(config, filter.permitted) {
-                    Ok((pc, socket, local)) => self.conns.push(Conn { id: *id, pc, socket, local, channels: Vec::new(), made: None, connected: false, seq: 0, ts: 0, decoders: Vec::new() }),
+                    Ok((pc, socket, local)) => self.conns.push(Conn { id: *id, pc, socket, local, channels: Vec::new(), made: None, connected: false, seq: 0, ts: 0, decoders: Vec::new(), added: Vec::new() }),
                     Err(e) => self.send(Event::Error { id: *id, error: e }),
                 }
                 return;
             }
-            Cmd::Op { id, .. } | Cmd::AddTransceiver { id, .. } | Cmd::CreateChannel { id, .. } | Cmd::ChannelSend { id, .. } | Cmd::ChannelClose { id, .. } | Cmd::SendRtp { id, .. } | Cmd::Close { id } => *id,
+            Cmd::Op { id, .. } | Cmd::AddTransceiver { id, .. } | Cmd::SetDirection { id, .. } | Cmd::CreateChannel { id, .. } | Cmd::ChannelSend { id, .. } | Cmd::ChannelClose { id, .. } | Cmd::SendRtp { id, .. } | Cmd::Close { id } => *id,
         };
         let Some(i) = self.conns.iter().position(|c| c.id == id) else {
             if let Cmd::Op { req, .. } = cmd {
@@ -443,25 +447,26 @@ impl CallThread {
                 Ok(())
             }
             Cmd::AddTransceiver { kind, direction, ssrc, stream, track, .. } => {
+                // Every transceiver gets a track, so that a later `SetDirection` can make it send. A video track sends nothing: Bare has
+                // no camera. `rtc` adds a transceiver with a track only with a direction that sends; the page's direction is set after.
                 let direction = RTCRtpTransceiverDirection::from(direction.as_str());
                 let (k, codec) = if kind == "audio" { (RtpCodecKind::Audio, opus()) } else { (RtpCodecKind::Video, vp8()) };
-                if direction.has_send() {
-                    // A sender needs a track. A video track sends nothing: Bare has no camera.
-                    let enc = RTCRtpEncodingParameters { rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() }, codec, ..Default::default() };
-                    let track = MediaStreamTrack::new(stream, track, kind.clone(), k, vec![enc]);
-                    c.pc.add_transceiver_from_track(track, Some(RTCRtpTransceiverInit { direction, streams: vec![], send_encodings: vec![] })).map(drop).map_err(|e| e.to_string())
-                } else {
-                    // `rtc` adds a transceiver with no track as `recvonly` only. An `inactive` one is set after.
-                    c.pc.add_transceiver_from_kind(k, Some(RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Recvonly, streams: vec![], send_encodings: vec![] }))
-                        .map(|t| {
-                            if direction != RTCRtpTransceiverDirection::Recvonly
-                                && let Some(mut t) = c.pc.rtp_transceiver(t)
-                            {
-                                t.set_direction(direction);
-                            }
-                        })
-                        .map_err(|e| e.to_string())
+                let enc = RTCRtpEncodingParameters { rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() }, codec, ..Default::default() };
+                let track = MediaStreamTrack::new(stream, track, kind.clone(), k, vec![enc]);
+                let init = RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Sendrecv, streams: vec![], send_encodings: vec![] };
+                c.pc.add_transceiver_from_track(track, Some(init)).map(|t| {
+                    c.added.push(t);
+                    if let Some(mut x) = c.pc.rtp_transceiver(t) {
+                        x.set_direction(direction);
+                    }
+                })
+                .map_err(|e| e.to_string())
+            }
+            Cmd::SetDirection { index, direction, .. } => {
+                if let Some(mut x) = c.added.get(index).and_then(|&t| c.pc.rtp_transceiver(t)) {
+                    x.set_direction(RTCRtpTransceiverDirection::from(direction.as_str()));
                 }
+                Ok(())
             }
             Cmd::CreateChannel { dc, label, ordered, max_retransmits, max_packet_life_time, protocol, negotiated, .. } => {
                 let init = RTCDataChannelInit { ordered, max_retransmits, max_packet_life_time, protocol: protocol.clone(), negotiated };

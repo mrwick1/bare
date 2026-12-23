@@ -423,6 +423,8 @@ mod browser_webrtc_tests;
 mod browser_webaudio_tests;
 #[cfg(test)]
 mod browser_permissions_mic_tests;
+#[cfg(test)]
+mod browser_webrtc_direction_tests;
 mod browser_gaps;
 pub use browser_loader::{CssStats, Fatal, Input, Intercept, NavStop, PageConfig, PageLimits, PageResult, Stop};
 pub mod browser_session;
