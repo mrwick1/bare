@@ -63,6 +63,8 @@ pub enum Item {
     Poly { at: u32, n: u32, color: u32 },
     /// The picture `DisplayList::images[at]`, scaled to fill `r`: an `<img>`.
     Image { r: IRect, at: u32 },
+    /// The gradient `DisplayList::gradients[at]` inside `r`.
+    Gradient { r: IRect, at: u32 },
     /// The image `DisplayList::layers[at]` inside `r`: a `background-image`, or a `mask-image` over a background color.
     Layer { r: IRect, at: u32 },
     /// Draw nothing outside `IRect` (and outside the clips before it) until the matching `PopClip`.
@@ -113,6 +115,9 @@ pub struct DisplayList {
     pub images: Vec<bare_html::dom::Bitmap>,
     /// The layers of `Item::Layer`.
     pub layers: Vec<crate::layer::Layer>,
+    /// The gradients of `Item::Gradient`, and the colors of their stops.
+    pub gradients: Vec<crate::gradient::Paint>,
+    pub ramp: Vec<crate::gradient::Entry>,
     /// The matrices of `Item::PushTransform`.
     pub mats: Vec<[f32; 6]>,
     /// Text fields that the host draws the text of: the field, and whether it has text now. Paint draws only the
@@ -245,6 +250,8 @@ impl DisplayList {
         self.points.clear();
         self.images.clear();
         self.layers.clear();
+        self.gradients.clear();
+        self.ramp.clear();
         self.mats.clear();
         self.background = 0xffff_ffff;
         let tree = Tree::new(doc, styles);
@@ -257,7 +264,10 @@ impl DisplayList {
         let root_bg = tree.style(root).color(Property::BackgroundColor);
         let mut propagated = root;
         let mut canvas = root_bg;
-        if root_bg.a == 0
+        let has_gradient = |n: NodeId| {
+            styles.style(n).is_some_and(|s| s.picture_set() != 0 && matches!(s.picture(Property::BackgroundImage), Value::Grid(_)))
+        };
+        if root_bg.a == 0 && !has_gradient(root)
             && let Some(body) = doc.children(root).find(|&n| matches!(doc.data(n), NodeData::Element { .. }) && doc.element_name(n) == "body")
             && let Some(style) = styles.style(body)
         {
@@ -275,6 +285,9 @@ impl DisplayList {
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
         let mut b = Builder { tree, doc, frags: &layout.fragments, lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext };
+        if b.page.layers {
+            b.canvas_gradient(root);
+        }
         b.context(0);
     }
 }
@@ -900,7 +913,7 @@ impl Builder<'_> {
             if let Some(set) = &set
                 && !masked
             {
-                self.background_image(f, set, line, b, padding_box(f, style));
+                self.background_image(f, set, line, b, style, round);
             }
             if let Value::Grid(i) = shadow {
                 self.shadows(line, i, style, b, round, true);
@@ -915,7 +928,7 @@ impl Builder<'_> {
     /// The layer for the picture number `id` of the style, if it has arrived and has a size to draw.
     fn box_layer(&self, set: &bare_css::cascade::Pictures, props: crate::layer::Props, id: f32, area: IRect, color: u32) -> Option<crate::layer::Layer> {
         let bitmap = self.doc.css_image(id as u32)?.clone();
-        let (tile, origin, repeat) = crate::layer::geometry(set, props, (bitmap.0, bitmap.1), area)?;
+        let (tile, origin, repeat) = crate::layer::geometry(set, props, (bitmap.0, bitmap.1), area, true)?;
         Some(crate::layer::Layer { bitmap, tile, origin, repeat, color })
     }
 
@@ -938,13 +951,55 @@ impl Builder<'_> {
 
     /// `background-image`: the picture over the background color, positioned in the padding box and cut by the border box.
     #[inline(never)]
-    fn background_image(&mut self, _f: &Fragment, set: &bare_css::cascade::Pictures, line: bool, b: IRect, area: IRect) {
-        let Value::Number(id) = set[Property::BackgroundImage as usize - Property::CORE] else { return };
+    fn background_image(&mut self, f: &Fragment, set: &bare_css::cascade::Pictures, line: bool, b: IRect, style: &ComputedStyle, round: Option<Shape>) {
+        let area = padding_box(f, style);
+        let id = match set[Property::BackgroundImage as usize - Property::CORE] {
+            Value::Number(id) => id,
+            // The canvas has the gradient of its element already (`canvas_gradient`).
+            Value::Grid(i) if f.node != self.propagated => return self.gradient(line, i, set, style, b, area, round),
+            _ => return,
+        };
         if let Some(layer) = self.box_layer(set, crate::layer::BACKGROUND, id, area, 0) {
             let at = self.list.layers.len() as u32;
             self.list.layers.push(layer);
             self.push(line, Item::Layer { r: b, at });
         }
+    }
+
+    /// The gradient `Grid::Gradient` at `i`, painted in `b` with its tiles placed in `area`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn gradient(&mut self, line: bool, i: u32, set: &bare_css::cascade::Pictures, style: &ComputedStyle, b: IRect, area: IRect, round: Option<Shape>) {
+        let bare_css::grid::Grid::Gradient(css) = self.tree.styles.grid(i) else { return };
+        if b.intersect(self.view).is_empty() {
+            return;
+        }
+        let size = ((area.x1 - area.x0).max(0) as u32, (area.y1 - area.y0).max(0) as u32);
+        let Some((tile, origin, repeat)) = crate::layer::geometry(set, crate::layer::BACKGROUND, size, area, false) else { return };
+        let mut paint = crate::gradient::Paint::new(css, tile, origin, repeat, style.color(Property::TextColor), &mut self.list.ramp);
+        if let Some(shape) = round {
+            paint.shape = self.list.shapes.len() as u32;
+            self.list.shapes.push(shape);
+        }
+        let at = self.list.gradients.len() as u32;
+        self.list.gradients.push(paint);
+        self.push(line, Item::Gradient { r: b, at });
+    }
+
+    /// The gradient of the element whose background is the canvas: it covers the whole page, under all the boxes. Its tiles are placed in
+    /// the box of the root element (CSS Backgrounds 3, 2.11).
+    #[inline(never)]
+    fn canvas_gradient(&mut self, root: NodeId) {
+        let Some(style) = self.tree.styles.style(self.propagated) else { return };
+        if style.picture_set() == 0 {
+            return;
+        }
+        let set = style.pictures();
+        let Value::Grid(i) = set[Property::BackgroundImage as usize - Property::CORE] else { return };
+        let Some(f) = self.frags.iter().find(|f| f.node == root) else { return };
+        let (Some(root_style), view) = (self.tree.styles.style(root), self.view) else { return };
+        let area = padding_box(f, root_style);
+        self.gradient(false, i, &set, style, view, area, None);
     }
 
     /// `box-shadow` (the list `Grid::Shadows` at `i`): the outer shadows under the background, outside the border box (`inset` false), or the
@@ -1629,6 +1684,10 @@ pub fn svg_area(f: &Fragment, style: &ComputedStyle) -> (f32, f32, f32, f32) {
 fn is_native(style: &ComputedStyle, c: Control) -> bool {
     use Keyword as K;
     if style.get(Property::Appearance) == Value::Keyword(K::None) {
+        return false;
+    }
+    // A background image takes the native look away. Only a gradient does it here.
+    if style.picture_set() != 0 && matches!(style.picture(Property::BackgroundImage), Value::Grid(_)) {
         return false;
     }
     let (bg, width, kind) = match c {

@@ -134,6 +134,8 @@ pub enum Grid {
     Origin(crate::transform::Func),
     /// `box-shadow`, in the order of the page: the first one paints on top.
     Shadows(Vec<Shadow>),
+    /// `linear-gradient()` and the other gradients of `background-image` (`gradient.rs`). The box keeps `Grid` small.
+    Gradient(Box<crate::gradient::Gradient>),
 }
 
 /// One shadow of `box-shadow`. The lengths are `px` after the cascade. `color` is `None` for `currentcolor`.
@@ -189,6 +191,7 @@ impl Grid {
                 }
             }
             Grid::Origin(crate::transform::Func::Translate(x, y)) => (*x, *y) = (f(*x), f(*y)),
+            Grid::Gradient(gradient) => gradient.map_lengths(f),
             Grid::Shadows(list) => {
                 for s in list {
                     (s.x, s.y, s.blur, s.spread) = (f(s.x), f(s.y), f(s.blur), f(s.spread));

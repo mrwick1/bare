@@ -365,12 +365,62 @@ impl Snap {
                 bare_css::grid::Grid::Shadows(list) => shadows_text(list, self.style.color(Property::TextColor)),
                 _ => return Err(NO_TEXT),
             },
+            Cv::Grid(i) if p == Property::BackgroundImage => match self.styles.grid(i) {
+                bare_css::grid::Grid::Gradient(g) => gradient_text(g, self.style.color(Property::TextColor)),
+                _ => return Err(NO_TEXT),
+            },
             Cv::Grid(i) => grid_text(&self.styles, self.styles.grid(i)),
             Cv::Color(c) if c.a == 255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),
             Cv::Color(c) => format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)),
             _ => return Err(NO_TEXT),
         })
     }
+}
+
+/// The computed text of a gradient: the shape when it is not the default one, then the stops. A stop with two places is two stops.
+fn gradient_text(g: &bare_css::gradient::Gradient, current: bare_css::color::Color) -> String {
+    use bare_css::gradient::{Form, Size};
+    let len = |l: &bare_css::calc::Linear| match (l.px(), l.pct()) {
+        (px, 0.0) => format!("{}px", num(px)),
+        (0.0, pct) => format!("{}%", num(pct)),
+        (px, pct) => format!("calc({}% {} {}px)", num(pct), if px < 0.0 { '-' } else { '+' }, num(px.abs())),
+    };
+    // A place of 0 is `left` or `top`, which Chrome writes as `0%`.
+    let place = |l: &bare_css::calc::Linear| if (l.px(), l.pct()) == (0.0, 0.0) { "0%".to_string() } else { len(l) };
+    let at = |at: &[bare_css::calc::Linear; 2]| (at.map(|l| l.pct()) != [50.0, 50.0] || at.iter().any(|l| l.px() != 0.0)).then(|| format!("at {} {}", place(&at[0]), place(&at[1])));
+    let (name, head) = match g.form {
+        Form::Linear(a) => ("linear", (a != 180.0).then(|| format!("{}deg", num(a)))),
+        Form::Corner { right, bottom } => ("linear", Some(format!("to {} {}", if right { "right" } else { "left" }, if bottom { "bottom" } else { "top" }))),
+        Form::Radial { circle, size, at: center } => {
+            let word = match size {
+                Size::ClosestSide => Some("closest-side".to_string()),
+                Size::ClosestCorner => Some("closest-corner".to_string()),
+                Size::FarthestSide => Some("farthest-side".to_string()),
+                Size::FarthestCorner => None,
+                Size::Circle(r) => Some(len(&r)),
+                Size::Ellipse(x, y) => Some(format!("{} {}", len(&x), len(&y))),
+            };
+            let shape = (circle && !matches!(size, Size::Circle(_))).then(|| "circle".to_string());
+            let parts: Vec<String> = [shape, word, at(&center)].into_iter().flatten().collect();
+            ("radial", (!parts.is_empty()).then(|| parts.join(" ")))
+        }
+        Form::Conic { from, at: center } => {
+            let parts: Vec<String> = [(from != 0.0).then(|| format!("from {}deg", num(from))), at(&center)].into_iter().flatten().collect();
+            ("conic", (!parts.is_empty()).then(|| parts.join(" ")))
+        }
+    };
+    let conic = matches!(g.form, Form::Conic { .. });
+    let stops = g.stops.iter().map(|s| {
+        let place = s.at.map(|l| if conic { format!("{}deg", num(l.pct() * 3.6)) } else { len(&l) });
+        if s.hint {
+            return place.unwrap_or_default();
+        }
+        let c = s.color.unwrap_or(current);
+        let color = if c.a == 255 { format!("rgb({}, {}, {})", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)) };
+        place.map_or(color.clone(), |p| format!("{color} {p}"))
+    });
+    let body: Vec<String> = head.into_iter().chain(stops).collect();
+    format!("{}{name}-gradient({})", if g.repeating { "repeating-" } else { "" }, body.join(", "))
 }
 
 /// The computed text of `box-shadow`, as Chrome writes it: the color first (`current` for `currentcolor`), the four lengths, then `inset`.

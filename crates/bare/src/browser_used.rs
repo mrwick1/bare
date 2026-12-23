@@ -582,6 +582,8 @@ pub(crate) fn grid_text(styles: &Styles, g: &Grid) -> String {
         Grid::Origin(_) => "50% 50%".to_string(),
         // `box-shadow` is written by `Snap::text`, with the color of the element for `currentcolor`.
         Grid::Shadows(_) => "none".to_string(),
+        // A gradient is written by `Snap::text`.
+        Grid::Gradient(_) => "none".to_string(),
     }
 }
 

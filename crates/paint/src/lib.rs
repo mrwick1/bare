@@ -14,6 +14,7 @@ pub mod canvas;
 mod canvas_radius_tests;
 pub mod display;
 pub mod glyphs;
+pub mod gradient;
 pub mod hit;
 #[cfg(test)]
 mod hit_generated_tests;
@@ -70,6 +71,9 @@ const KEPT_BACKDROP: usize = 16 << 10;
 /// The pixels of the bitmap of a turned box that a `Painter` keeps between two draws (1 MiB).
 const KEPT_TURN: usize = 256 << 10;
 
+/// The colors of a gradient row and strip that a `Painter` keeps between two draws (64 KiB).
+const KEPT_ROW: usize = 16 << 10;
+
 /// Draws pages. Keep one for many frames: the buffers and the glyph cache stay, so the next paint allocates nothing.
 #[derive(Default)]
 pub struct Painter {
@@ -86,6 +90,8 @@ pub struct Painter {
     offsets: Vec<(i32, i32)>,
     /// The pictures of `background-image` and `mask-image` at the size they are drawn (`layer.rs`).
     pub scaled: layer::Scaled,
+    /// The colors of one row of a gradient (`gradient.rs`).
+    row: Vec<u32>,
     /// Device pixels for each CSS pixel (`set_scale`).
     scale: Scale,
 }
@@ -161,7 +167,7 @@ impl Painter {
     /// Draw the display list with the scroll offsets of `view`, and the scrollbars of the page.
     pub fn draw_view(&mut self, canvas: &mut Canvas, view: Option<&View>) {
         let _observe = bare_observe::process::span("paint", "draw");
-        let Painter { glyphs, list, clips, layers, saved, offsets, scaled, spare, scale } = self;
+        let Painter { glyphs, list, clips, layers, saved, offsets, scaled, row, spare, scale } = self;
         let s = scale.0;
         canvas.pixels.fill(list.background);
         clips.clear();
@@ -171,9 +177,11 @@ impl Painter {
         clips.push(canvas.bounds());
         // The translation of what is drawn now: the scroll offsets of the page and of the containers around it.
         let off = view.map_or((0, 0), |v| (-((v.scroll.x * s).round() as i32), -((v.scroll.y * s).round() as i32)));
-        let mut st = State { glyphs, list, clips, layers, saved, offsets, scaled, spare, view, scale: s };
+        let mut st = State { glyphs, list, clips, layers, saved, offsets, scaled, row, spare, view, scale: s };
         items(&mut st, canvas, &list.items, off);
         st.saved.shrink_to(KEPT_BACKDROP);
+        st.row.clear();
+        st.row.shrink_to(KEPT_ROW);
         // A bitmap of a turned box: keep one small one for the next frame.
         st.spare.truncate(1);
         for bitmap in st.spare.iter_mut() {
@@ -208,6 +216,7 @@ struct State<'a, 'v> {
     saved: &'a mut Vec<u32>,
     offsets: &'a mut Vec<(i32, i32)>,
     scaled: &'a mut layer::Scaled,
+    row: &'a mut Vec<u32>,
     spare: &'a mut Vec<Vec<u32>>,
     view: Option<&'a View<'v>>,
     /// Device pixels for each CSS pixel.
@@ -258,6 +267,11 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 let tile = (((l.tile.0 as f32 * s).round() as u32).max(1), ((l.tile.1 as f32 * s).round() as u32).max(1));
                 let l = layer::Layer { tile, origin: (px(l.origin.0, s), px(l.origin.1, s)), ..l.clone() };
                 canvas.draw_layer(at(r), clip, off, &l, st.scaled)
+            }
+            Item::Gradient { r, at: k } => {
+                let g = &list.gradients[k as usize];
+                let round = (g.shape != u32::MAX).then(|| shape(g.shape));
+                canvas.draw_gradient(at(r), clip, off, s, g, &list.ramp, round, st.row)
             }
             Item::Backdrop { r, sigma } => canvas.blur(at(r).intersect(clip), sigma * s),
             Item::PushLayer { r, alpha } => {
