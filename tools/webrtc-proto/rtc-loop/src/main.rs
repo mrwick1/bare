@@ -29,7 +29,12 @@ fn opus() -> RTCRtpCodec {
 fn peer(ssrc: u32) -> (RTCPeerConnection, UdpSocket, RTCRtpSenderId) {
     let mut me = MediaEngine::default();
     me.register_codec(RTCRtpCodecParameters { rtp_codec: opus(), payload_type: 111, ..Default::default() }, RtpCodecKind::Audio).unwrap();
-    let mut pc = RTCPeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_media_engine(me).build(Instant::now()).unwrap();
+    // `RTCP=1` adds the default interceptors (NACK, TWCC, RTCP reports), as a browser call has.
+    let mut reg = rtc::interceptor::Registry::new();
+    if std::env::var("RTCP").as_deref() == Ok("1") {
+        reg = rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors(reg, &mut me).unwrap();
+    }
+    let mut pc = RTCPeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_media_engine(me).with_interceptor_registry(reg).build(Instant::now()).unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     let c = CandidateHostConfig {

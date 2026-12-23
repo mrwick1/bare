@@ -28,3 +28,14 @@ Machine: archMachine, load average about 12 during the runs. 3 runs of 30 s each
 - Real Opus, audio devices and echo cancellation. The prototypes send fixed bytes.
 - TURN and packet loss.
 - Wall time on an idle machine.
+
+## Draft 3: RTCP interceptors
+
+`rtc-loop` now reads `RTCP=1` to add `register_default_interceptors`. archMachine, load average under 1.7, 3 runs of 30 s, `perf stat -e instructions:u`.
+
+| Build | 30 s call | `SECS=0` | Per second | Peak |
+| --- | --- | --- | --- | --- |
+| `rtc` + `ring`, no RTCP | 95.4M, 95.5M, 96.0M | 6.8M | 3.0M | 6.6 MiB |
+| `rtc` + `ring`, `RTCP=1` | 115.3M, 115.4M, 115.8M | 7.2M | 3.6M | 6.6 MiB |
+
+`str0m` sends RTCP by default and costs 4.7M per second. `rtc` with RTCP stays cheaper.
