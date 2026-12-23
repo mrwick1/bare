@@ -73,6 +73,11 @@ pub fn editable_focus(p: &mut Page) -> bool {
     b.active_element().ok().flatten().is_some_and(|n| b.is_text_input(n) || b.is_editing_host(n))
 }
 
+/// The focused element. With none, the body is the active element.
+pub fn focused(p: &mut Page) -> Option<NodeId> {
+    p.browser().and_then(|b| b.active_element().ok().flatten())
+}
+
 /// The clickable elements that show in the window, in tree order (`fields`: only the text fields).
 pub fn candidates(p: &mut Page, fields: bool) -> Vec<Cand> {
     let (w, h) = p.viewport();
