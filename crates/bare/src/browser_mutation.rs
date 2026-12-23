@@ -21,7 +21,7 @@
 //!
 //! Deviations (recorded, none is silent)
 //! - `MutationRecord` fields are own read-only data properties, not prototype getters (like `ResizeObserverEntry`): `Object.keys(record)` lists them.
-//!   `addedNodes` and `removedNodes` are plain arrays (snapshots), not `NodeList`.
+//!   `addedNodes` and `removedNodes` are snapshot arrays with `item` (`wrap_coll`), not `NodeList`.
 //! - An observer that has a registration or a queued record is a GC root until `disconnect` (the standard holds the observer weakly from the node).
 //! - `replaceChild(new, old)` where `new` has another parent queues the removal record of that parent after the record of `old`, not before. Only a
 //!   page that observes both parents can see it.
@@ -474,14 +474,8 @@ impl<E: Eng> Dom<E> {
             let o = self.obj(it, proto)?;
             let ty = self.js_str(it, match r.ty { Ty::Child => "childList", Ty::Attrs => "attributes", Ty::Chars => "characterData" })?;
             let target = self.wrap(it, r.target)?;
-            let list = |it: &mut E::Vm, ids: &[NodeId]| -> R<E, E::Raw> {
-                let mut v = Vec::with_capacity(ids.len());
-                for &n in ids {
-                    v.push(self.wrap(it, n)?);
-                }
-                it.array_from(&v)
-            };
-            let (added, removed) = (list(it, &r.added)?, list(it, &r.removed)?);
+            let added = crate::browser_gaps::wrap_coll(self, it, &r.added)?;
+            let removed = crate::browser_gaps::wrap_coll(self, it, &r.removed)?;
             let (prev, next) = (self.wrap_opt(it, r.prev)?, self.wrap_opt(it, r.next)?);
             let (name, ns) = match &r.name {
                 Some((n, ns)) => (self.js_str(it, n)?, match ns { Some(u) => self.js_str(it, u)?, None => E::null() }),

@@ -410,6 +410,10 @@ mod browser_webrtc;
 #[cfg(test)]
 mod browser_child_form_target_tests;
 #[cfg(test)]
+mod browser_css_has_tests;
+#[cfg(test)]
+mod browser_mutation_nodelist_tests;
+#[cfg(test)]
 mod browser_webrtc_tests;
 mod browser_gaps;
 pub use browser_loader::{CssStats, Fatal, Input, Intercept, NavStop, PageConfig, PageLimits, PageResult, Stop};

@@ -33,13 +33,14 @@
 //!
 //! Left out for now:
 //! - One bad argument of `:is()` or `:where()` throws the whole rule away (Chrome drops only that argument).
-//! - `:has()`, the `of S` part of `:nth-child()`, and `:only-of-type`. A rule that
+//! - The `of S` part of `:nth-child()`, and `:only-of-type`. A rule that
 //!   uses them is thrown away, like an unknown pseudo-class. (Chrome also throws away `:-moz-placeholder` and
 //!   the other prefixed ones that it does not know. So do we.)
 //! - Pseudo-elements style a part that is not in the DOM. They are valid at the end of a selector, but they match no element, so
 //!   `li::before, p` styles only `p` (as in Chrome). `::before` and `::after` (and the old `:before` and `:after`) become `Simple::Gen`:
 //!   the cascade uses those rules for the boxes that they make. The others never match.
 //! - Namespaces (`svg|a`).
+//! - `:has()` inside `:has()` is valid here (Chrome throws the rule away).
 //! - The form pseudo-classes (`:disabled`, `:checked`, ...) are in `form.rs`.
 //! - `:visited`, `:target`, `:valid` and `:invalid` are valid, but they never match. The user action pseudo-classes (`:hover`,
 //!   `:active`, `:focus`, `:focus-within`, `:focus-visible`) match what the host stored in the document (`Document::user`).
@@ -102,6 +103,7 @@ fn simple_bytes(s: &Simple) -> usize {
         Simple::Not(l) | Simple::Is(l) => lists(l),
         Simple::Complex(c) => size_of::<Complex>() + c.args.capacity() * size_of::<Vec<Compound>>() + c.args.iter().map(compounds_bytes).sum::<usize>(),
         Simple::Host(h) => size_of::<Host>() + lists(&h.args),
+        Simple::Has(h) => size_of::<Has>() + h.args.capacity() * size_of::<Vec<Compound>>() + h.args.iter().map(compounds_bytes).sum::<usize>(),
         _ => 0,
     }
 }
@@ -196,6 +198,18 @@ pub enum Simple {
     Complex(Box<Complex>),
     /// `:host`, `:host(.a)` and `:host-context(.a)`. One variant: an arm for each in `simple_matches` slows every other test.
     Host(Box<Host>),
+    /// `:has(> .a, .b)`: an element after it or below it matches one relative selector.
+    Has(Box<Has>),
+}
+
+/// The arguments of `Simple::Has`. Each one is a complex selector from the right to the left, and its last compound is `Simple::Scope` of
+/// `anchor`: the element that `:has()` tests. The matcher sets `anchor` and tries each element below it (and after it, with `sibling`).
+#[derive(Debug, PartialEq)]
+pub struct Has {
+    pub args: Vec<Vec<Compound>>,
+    pub anchor: std::rc::Rc<std::cell::Cell<Option<bare_html::dom::NodeId>>>,
+    /// An argument starts with `+` or `~`: it reads the siblings after the element.
+    pub sibling: bool,
 }
 
 /// `:host` (no compound) and `:host(.a)`: the host of the shadow tree that the sheet belongs to. The cascade offers the rule only to the host.
@@ -728,6 +742,42 @@ impl Parser<'_, '_> {
                 // Compounds only. (JS: `args.map(a => a.pop().simples)`; `into_iter` takes the vectors, so nothing is copied.)
                 let args = args.into_iter().filter_map(|mut a| a.pop()).map(|c| c.simples).collect();
                 Some(if not { Simple::Not(args) } else { Simple::Is(args) })
+            }
+            Token::Function(name) if name.eq_ignore_ascii_case("has") => {
+                if depth >= MAX_DEPTH {
+                    return None;
+                }
+                let anchor = std::rc::Rc::new(std::cell::Cell::new(None));
+                let (mut args, mut best, mut sibling) = (Vec::new(), [0u32; 3], false);
+                loop {
+                    // A relative selector: a combinator may come first. None is a space (a descendant).
+                    self.skip_space();
+                    let lead = match self.tokens.peek() {
+                        Some(Token::Delim('>')) => Combinator::Child,
+                        Some(Token::Delim('+')) => Combinator::Next,
+                        Some(Token::Delim('~')) => Combinator::Later,
+                        _ => Combinator::Descendant,
+                    };
+                    if lead != Combinator::Descendant {
+                        self.tokens.next();
+                    }
+                    sibling |= matches!(lead, Combinator::Next | Combinator::Later);
+                    let mut c = [0u32; 3];
+                    let mut arg = self.complex(depth + 1, &mut c)?;
+                    best = best.max(c);
+                    arg.last_mut()?.combinator = lead;
+                    arg.push(Compound { simples: vec![Simple::Scope(Some(anchor.clone()))], combinator: Combinator::Descendant });
+                    args.push(arg);
+                    match self.tokens.next()? {
+                        Token::Comma => {}
+                        Token::CloseParen => break,
+                        _ => return None,
+                    }
+                }
+                for (total, add) in counts.iter_mut().zip(best) {
+                    *total += add;
+                }
+                Some(Simple::Has(Box::new(Has { args, anchor, sibling })))
             }
             Token::Function(name) if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("host-context") => {
                 // The argument is one compound. It counts like the argument of `:is()`, and the pseudo-class like a class.

@@ -721,6 +721,8 @@ pub struct Scopes {
     pub structure: Scope,
     /// `:empty`: the children of the element.
     pub empty: Scope,
+    /// `:has()`: the elements below the element (`Siblings`: also after it). A change there restyles the ancestors of the change.
+    pub has: Scope,
 }
 
 impl Scopes {
@@ -761,6 +763,11 @@ impl Scopes {
                     Simple::Id(_) | Simple::Class(_) | Simple::Attr { .. } | Simple::Link => &mut me.attr,
                     Simple::FirstChild | Simple::LastChild | Simple::OnlyChild | Simple::Nth(_) => &mut me.structure,
                     Simple::Empty => &mut me.empty,
+                    // `roots` restyles the ancestors of any change, so what the arguments read needs no scope of its own.
+                    Simple::Has(h) => {
+                        me.has = me.has.max(if h.sibling { Scope::Siblings } else { at });
+                        continue;
+                    }
                     Simple::Not(args) | Simple::Is(args) => {
                         for a in args {
                             simples(me, a, at);
@@ -866,6 +873,20 @@ impl RuleSet {
             Scopes::at(sc.empty, parent, doc, out);
         };
         out.extend(slot_host(doc, mark).map(|h| (h, true)));
+        if sc.has != Scope::None {
+            // `:has()` reads the elements below the element: a change can move each ancestor of it in or out. Only a subject compound with
+            // `:has()` (`Own`) keeps the restyle to the ancestors themselves.
+            if sc.has != Scope::Own {
+                return false;
+            }
+            let at = match mark {
+                Mark::Link { parent, .. } | Mark::Unlink { parent, .. } => Some(parent),
+                Mark::Text { node } => doc.parent(node),
+                Mark::Attr { el, .. } | Mark::Ui { el } => doc.parent(el),
+                Mark::Image { .. } => None,
+            };
+            out.extend(std::iter::successors(at, |&n| doc.parent_or_host(n)).filter(|&n| matches!(*doc.data(n), NodeData::Element { .. })).map(|n| (n, false)));
+        }
         match mark {
             Mark::Link { parent, node } => {
                 out.push((node, true));
