@@ -13,6 +13,8 @@ pub mod camera;
 pub mod filter;
 pub mod opus;
 pub mod ring;
+#[cfg(test)]
+mod video_receive_tests;
 
 use bytes::{Bytes, BytesMut};
 use filter::Filter;
@@ -97,6 +99,33 @@ pub enum Cmd {
     Close { id: Id },
 }
 
+/// The newest decoded picture of each video: `(key, count, frame)`. The key of a remote video is `"<connection id>:<mid>"`. The
+/// page side paints a picture when its count changed.
+pub type Pictures = Arc<std::sync::Mutex<Vec<(String, u64, Arc<bare_media::Frame>)>>>;
+
+/// Put a new picture under `key`.
+fn publish(pictures: &Pictures, key: &str, f: bare_media::Frame) {
+    let mut p = pictures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match p.iter_mut().find(|e| e.0 == key) {
+        Some(e) => {
+            e.1 += 1;
+            e.2 = Arc::new(f);
+        }
+        None => p.push((key.to_owned(), 1, Arc::new(f))),
+    }
+}
+
+/// The receiving side of a remote video: RTP packets become access units, access units become pictures.
+struct Remote {
+    track: String,
+    receiver: rtc::rtp_transceiver::RTCRtpReceiverId,
+    key: String,
+    depack: rtc::rtp::codec::h264::H264Packet,
+    au: Vec<u8>,
+    /// Made at the first packet: a call has many video receivers, and most get nothing.
+    dec: Option<bare_media::VideoDecoder>,
+}
+
 /// An event from the call thread to the page side.
 #[derive(Debug)]
 pub enum Event {
@@ -122,6 +151,7 @@ pub struct Calls {
     tx: Option<Sender<Cmd>>,
     wake: UdpSocket,
     pub events: Receiver<Event>,
+    pub pictures: Pictures,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -135,9 +165,10 @@ impl Calls {
         let wake = rx_wake.try_clone()?;
         let (tx, rx) = mpsc::channel();
         let (etx, events) = mpsc::channel();
-        let t = CallThread { rx, wake: rx_wake, events: etx, notify, filter, conns: Vec::new(), sent: false, media: None, no_media: false, camera: None, no_camera: false };
+        let pictures = Pictures::default();
+        let t = CallThread { rx, wake: rx_wake, events: etx, notify, filter, conns: Vec::new(), sent: false, media: None, no_media: false, camera: None, no_camera: false, pictures: pictures.clone() };
         let thread = std::thread::Builder::new().name("bare-call".into()).spawn(move || t.run())?;
-        Ok(Calls { tx: Some(tx), wake, events, thread: Some(thread) })
+        Ok(Calls { tx: Some(tx), wake, events, pictures, thread: Some(thread) })
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -180,8 +211,8 @@ struct Conn {
     cams: Vec<usize>,
     /// The RTP sequence number of the next video packet.
     vseq: u16,
-    /// The ids of the remote video tracks: their packets are not Opus.
-    video: Vec<String>,
+    /// The remote video tracks: their packets are not Opus.
+    video: Vec<Remote>,
 }
 
 /// The microphone and the speaker of the call thread: open while a connection with an audio sender is connected and the user allowed
@@ -224,6 +255,31 @@ fn send_rtp(c: &mut Conn, now: Instant, seq: u16, ts: u32, payload: Bytes) -> Re
     s.write_rtp(now, rtc::rtp::packet::Packet { header, payload }).map_err(|e| e.to_string())
 }
 
+/// Add one RTP packet of a remote video. The packet with the marker bit ends an access unit: it goes to the decoder, and each picture
+/// that comes out is published. Gives `false` when the far side should send a key frame: the video starts, or a unit did not decode.
+fn receive_video(v: &mut Remote, p: &rtc::rtp::packet::Packet, pictures: &Pictures) -> bool {
+    use rtc::rtp::packetizer::Depacketizer;
+    if let Ok(b) = v.depack.depacketize(&p.payload) {
+        v.au.extend_from_slice(&b);
+    }
+    if !p.header.marker || v.au.is_empty() {
+        return true;
+    }
+    let first = v.dec.is_none();
+    if first {
+        v.dec = bare_media::VideoDecoder::live(bare_media::Codec::H264).ok();
+    }
+    let au = std::mem::take(&mut v.au);
+    let Some(d) = v.dec.as_mut() else { return true };
+    if d.send(&au, i64::from(p.header.timestamp)).is_err() {
+        return false;
+    }
+    while let Ok(Some(f)) = d.receive((0, 0)) {
+        publish(pictures, &v.key, f);
+    }
+    !first
+}
+
 /// Send one H.264 access unit on the sender of transceiver `index`, cut to packets of at most 1200 bytes, with the payload type that
 /// the far side chose for H.264 in packetization mode 1.
 fn send_video(c: &mut Conn, index: usize, now: Instant, ts: u32, au: &Bytes) -> Result<(), String> {
@@ -260,6 +316,7 @@ struct CallThread {
     camera: Option<camera::Camera>,
     /// Opening the camera failed once: do not try again.
     no_camera: bool,
+    pictures: Pictures,
 }
 
 fn vp8() -> RTCRtpCodec {
@@ -444,7 +501,7 @@ impl CallThread {
         }
         if self.camera.is_none() && !self.no_camera {
             let w = self.wake.try_clone();
-            match w.map_err(|e| e.to_string()).and_then(|w| camera::Camera::start(Arc::new(move || drop(w.send(&[0]))))) {
+            match w.map_err(|e| e.to_string()).and_then(|w| camera::Camera::start(Arc::new(move || drop(w.send(&[0]))), self.pictures.clone())) {
                 Ok(cam) => self.camera = Some(cam),
                 Err(e) => {
                     self.no_camera = true;
@@ -600,6 +657,7 @@ impl CallThread {
         let mut out = Vec::new();
         let media = &mut self.media;
         let key = self.camera.as_ref().map(|c| &c.key);
+        let pictures = &self.pictures;
         let c = &mut self.conns[i];
         let id = c.id;
         while let Some(m) = c.pc.poll_write() {
@@ -622,10 +680,11 @@ impl CallThread {
                 },
                 RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnOpen(init)) => {
                     let ids: Vec<_> = c.pc.get_transceivers().collect();
-                    if c.pc.rtp_receiver(init.receiver_id).is_some_and(|r| r.track().kind() == RtpCodecKind::Video) {
-                        c.video.push(init.track_id.to_string());
-                    }
                     let mid = ids.into_iter().find_map(|t| c.pc.rtp_transceiver(t).filter(|t| t.receiver() == Some(init.receiver_id)).and_then(|t| t.mid().clone())).unwrap_or_default();
+                    if c.pc.rtp_receiver(init.receiver_id).is_some_and(|r| r.track().kind() == RtpCodecKind::Video) {
+                        let depack = rtc::rtp::codec::h264::H264Packet::default();
+                        c.video.push(Remote { track: init.track_id.to_string(), receiver: init.receiver_id, key: format!("{id}:{mid}"), depack, au: Vec::new(), dec: None });
+                    }
                     Event::Track { id, track: init.track_id.to_string(), mid, streams: init.stream_ids.iter().map(ToString::to_string).collect() }
                 }
                 RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(chan)) => {
@@ -643,7 +702,15 @@ impl CallThread {
         }
         while let Some(m) = c.pc.poll_read() {
             match m.message {
-                RTCMessage::RtpPacket(t, _) if c.video.contains(&t) => {}
+                RTCMessage::RtpPacket(t, p) if c.video.iter().any(|v| v.track == t) => {
+                    let v = c.video.iter_mut().find(|v| v.track == t).expect("checked");
+                    if !receive_video(v, &p, pictures)
+                        && let Some(mut r) = c.pc.rtp_receiver(v.receiver)
+                    {
+                        let pli = rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication { sender_ssrc: 0, media_ssrc: p.header.ssrc };
+                        let _ = r.write_rtcp(Instant::now(), vec![Box::new(pli)]);
+                    }
+                }
                 // A PLI or a FIR on a sender of ours: the far side lost the picture and needs a key frame.
                 RTCMessage::RtcpPacket(_, ps) => {
                     use rtc::rtcp::header::{FORMAT_FIR, FORMAT_PLI, PacketType};

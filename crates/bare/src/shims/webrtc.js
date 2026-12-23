@@ -436,6 +436,7 @@
         rcv = Object.create(RTCRtpReceiver.prototype);
       P.set(snd, { pc: pc, track: t || null, streams: streams || [] });
       P.set(rcv, { pc: pc, track: track(kind, "remote " + kind, true) });
+      st(st(rcv).track).x = x;
       P.set(x, {
         pc: pc,
         kind: kind,
@@ -1717,10 +1718,20 @@
           });
         }, 0);
       }
+      // The key of the picture of a video track: `camera`, or `<connection>:<mid>` of a remote track.
+      function pic(t) {
+        var q = t && st(t),
+          x = q && q.x && st(q.x);
+        return !q ? "" : q.cam ? "camera" : x && x.mid !== null ? x.pc.id + ":" + x.mid : "";
+      }
+      // The camera gives its size; a remote video has the size of its newest picture.
       function size(el, k) {
         var m = on.get(el),
           t = m && m.stream.getVideoTracks()[0];
-        return t ? t.getSettings()[k] || 0 : 0;
+        if (!t) return 0;
+        if (st(t).cam) return t.getSettings()[k] || 0;
+        var wh = rtc(12, pic(t)).split(" ");
+        return +wh[k === "width" ? 0 : 1] || 0;
       }
       function own(name, get, base) {
         var h = Object.getOwnPropertyDescriptor(E, name) ? E : HTMLVideoElement.prototype,
@@ -1743,11 +1754,12 @@
         },
         set: function (v) {
           if (!(v instanceof MediaStream)) {
-            on.delete(this);
+            if (on.delete(this)) rtc(11, this, "");
             return so.set.call(this, v);
           }
           so.set.call(this, null);
           on.set(this, { stream: v, paused: !this.autoplay });
+          rtc(11, this, pic(v.getVideoTracks()[0]));
           fire(this, ["loadstart", "durationchange", "loadedmetadata", "resize", "loadeddata", "canplay", "canplaythrough"].concat(this.autoplay ? ["play", "playing"] : []));
         },
       });

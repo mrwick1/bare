@@ -13,6 +13,8 @@
 //! - `rtc(7)` asks for the microphone: gives 0 granted, 1 denied, 2 not a secure context.
 //! - `rtc(8, id, index, direction)` sets the direction of a transceiver. `rtc(9, id, index, on)`: its sender carries the live camera
 //!   track (1) or not (0).
+//! - `rtc(11, element, key)`: the `<video>` shows the picture with this key (`bare_rtc::Pictures`), or none for "".
+//! - `rtc(12, key)` gives the size of the newest picture with this key as "width height", or "".
 //! - `rtc(10)` asks for the camera: gives its name, or 1 denied, 2 not a secure context, 3 no camera.
 //! - Events, each in its own task with a microtask checkpoint: 0 reply (req, error or null, type, sdp), 1 candidate (candidate,
 //!   sdpMid, sdpMLineIndex; null when gathering ends), 2 state (kind, state), 3 track (track id, mid, stream ids joined by spaces),
@@ -53,6 +55,27 @@ pub(crate) struct Page {
     pub(crate) md: Option<Persistent>,
     /// The microphone is granted: the call thread knows it.
     permitted: bool,
+    /// Each `<video>` that shows a call video: the key of its picture (`bare_rtc::Pictures`) and the count of the picture it shows.
+    pub(crate) shown: Vec<(bare_html::dom::NodeId, String, u64)>,
+}
+
+impl Page {
+    /// Give each `<video>` of a call its newest picture. Gives whether a picture changed and whether a call video shows.
+    pub(crate) fn frames(&mut self, doc: &mut bare_html::dom::Document) -> (bool, bool) {
+        let Some(c) = &self.calls else { return (false, false) };
+        let pictures = c.pictures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changed = false;
+        for (n, key, shown) in &mut self.shown {
+            let Some((_, count, f)) = pictures.iter().find(|p| p.0 == *key) else { continue };
+            if count != shown {
+                *shown = *count;
+                let px: std::sync::Arc<[u32]> = f.bgra.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                doc.set_image(*n, Some((f.width, f.height, px.into())));
+                changed = true;
+            }
+        }
+        (changed, !self.shown.is_empty())
+    }
 }
 
 impl Page {
@@ -82,6 +105,26 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
     let op = num(s, 0) as u8;
     if op == 7 {
         return Ok(s.number(mic(d)));
+    }
+    if op == 12 {
+        let key = d.arg_str_s(s, a, 1)?;
+        let page = d.fetch.webrtc.borrow();
+        let size = page.calls.as_ref().and_then(|c| {
+            let p = c.pictures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            p.iter().find(|e| e.0 == key).map(|e| (e.2.width, e.2.height))
+        });
+        return Ok(s.string(&size.map_or(String::new(), |(w, h)| format!("{w} {h}")))?);
+    }
+    if op == 11 {
+        let v = arg_s::<E>(s, a, 1);
+        let n = d.el_s(s, v)?;
+        let key = d.arg_str_s(s, a, 2)?;
+        let mut page = d.fetch.webrtc.borrow_mut();
+        page.shown.retain(|e| e.0 != n);
+        if !key.is_empty() {
+            page.shown.push((n, key, 0));
+        }
+        return Ok(s.undefined());
     }
     if op == 10 {
         return match camera(d) {
