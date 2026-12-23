@@ -35,7 +35,7 @@ const ADD: &str = "var ADD = w(HEAD + '0107 0160027f7f017f 030201 00 070701 0361
 fn the_namespace_is_lazy_and_has_its_members() {
     let got = go("out.push(typeof WebAssembly, Object.prototype.toString.call(WebAssembly), typeof WebAssembly.Module, typeof WebAssembly.CompileError,
         Object.keys(WebAssembly).join(), WebAssembly === WebAssembly, new WebAssembly.CompileError('x') instanceof Error, WebAssembly.RuntimeError.prototype.name);");
-    assert_eq!(got, "object|[object WebAssembly]|function|function|validate,compile,instantiate|true|true|RuntimeError");
+    assert_eq!(got, "object|[object WebAssembly]|function|function|validate,compile,instantiate,compileStreaming,instantiateStreaming|true|true|RuntimeError");
 }
 
 #[test]

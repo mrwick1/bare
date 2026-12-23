@@ -15,7 +15,8 @@
 //! - `Memory.buffer` is an external `ArrayBuffer` over the wasmi bytes, with no copy (`Engine::new_external_buffer`). A grow can move
 //!   the bytes, so the buffer is detached and made again ("refresh the memory buffer"): at once for `Memory.grow`, and for a grow in
 //!   wasm code before any JS runs again (`refresh`: before a JS import, after a call into wasm).
-//! - Not here: `Tag`, `Exception`, a shared memory, `compileStreaming`, `instantiateStreaming`, a step limit in wasm code, SIMD.
+//! - `compileStreaming` and `instantiateStreaming` take a `Response` (or its promise) with the type `application/wasm`. SIMD and relaxed SIMD compile (the `simd` feature of wasmi).
+//! - Not here: `Tag`, `Exception`, a shared memory, a step limit in wasm code.
 
 use crate::browser::*;
 use crate::browser_scoped::*;
@@ -865,6 +866,9 @@ fn call_export<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Ar
 // ------------------------------------------------------------------------------------------ install
 
 /// The classes of the namespace, as a script: the error classes are ordinary subclasses of `Error`.
+/// `compileStreaming` and `instantiateStreaming` (WebAssembly Web API): wait for the `Response`, check its MIME type and status, then compile its bytes.
+const STREAMING: &str = "(function (ns) { function bytes(src) { return Promise.resolve(src).then(function (r) { if (typeof Response !== 'function' || !(r instanceof Response)) throw new TypeError('WebAssembly: the source is not a Response'); var t = (r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase(); if (t !== 'application/wasm') throw new TypeError(\"WebAssembly: the Response has the MIME type '\" + t + \"', not 'application/wasm'\"); if (!r.ok) throw new TypeError('WebAssembly: the Response has the status ' + r.status); return r.arrayBuffer(); }); } var c = ns.compile, i = ns.instantiate; Object.defineProperties(ns, { compileStreaming: { value: function compileStreaming(src) { return bytes(src).then(function (b) { return c(b); }); }, writable: true, enumerable: true, configurable: true }, instantiateStreaming: { value: function instantiateStreaming(src, imports) { return bytes(src).then(function (b) { return i(b, imports); }); }, writable: true, enumerable: true, configurable: true } }); })";
+
 const ERRORS: &str = "(function () { var out = []; for (var name of ['CompileError', 'LinkError', 'RuntimeError']) { var C = ({ [name]: class extends Error {} })[name]; Object.defineProperty(C.prototype, 'name', { value: name, writable: true, configurable: true }); out.push(C); } return out; })()";
 
 #[cold]
@@ -910,6 +914,9 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Local<'s>> {
     for (name, h, len) in [("validate", validate as HS<E>, 1), ("compile", compile as HS<E>, 1), ("instantiate", instantiate_fn as HS<E>, 1)] {
         d.def_method_l(s, ns, name, len, h, true)?;
     }
+    let streaming = s.run_script(STREAMING)?;
+    let undef = s.undefined();
+    s.call(streaming, undef, &[ns])?;
     let errors = s.run_script(ERRORS)?;
     let mut errs = Vec::new();
     for (i, name) in ["CompileError", "LinkError", "RuntimeError"].into_iter().enumerate() {
