@@ -310,7 +310,7 @@ pub fn parse_selector_list_in(text: &str, doc: &mut Document, mode: Mode) -> Opt
 
 /// Parse a script selector with its reference element.
 pub fn parse_scoped(text: &str, doc: &mut Document, mode: Mode, scope: Option<std::rc::Rc<std::cell::Cell<Option<bare_html::dom::NodeId>>>>) -> Option<Vec<Selector>> {
-    let mut parser = Parser { tokens: Peek { tokens: tokenize(text), peeked: None }, doc, mode, scope, pseudo: None, host: false, simples: Vec::new() };
+    let mut parser = Parser { tokens: Peek { tokens: tokenize(text), peeked: None, open: (mode == Mode::Script).then(Vec::new) }, doc, mode, scope, pseudo: None, host: false, simples: Vec::new() };
     let mut list = Vec::new();
     loop {
         list.push(parser.selector(0)?);
@@ -351,21 +351,38 @@ struct Parser<'a, 'd> {
 
 /// The tokens, and a way to look at the next one without taking it (JS: like an iterator with a `peek()`).
 /// It is the same as `std::iter::Peekable`, but we need `Tokens::rest` too, and `Peekable` hides the iterator.
+/// `open` is kept for a script selector only (`querySelector`): the closers of the `[` and `(` blocks that are still open. At the end of the
+/// input it gives them, as CSS Syntax 3 closes every open block there (Chrome matches `a[href*="x"` like `a[href*="x"]`).
 struct Peek<'a> {
     tokens: Tokens<'a>,
     peeked: Option<Token<'a>>,
+    open: Option<Vec<Token<'a>>>,
 }
 
 impl<'a> Peek<'a> {
+    fn pull(&mut self) -> Option<Token<'a>> {
+        let Some(open) = &mut self.open else { return self.tokens.next() };
+        let Some(t) = self.tokens.next() else { return open.pop() };
+        match t {
+            Token::OpenSquare => open.push(Token::CloseSquare),
+            Token::OpenParen | Token::Function(_) => open.push(Token::CloseParen),
+            Token::CloseSquare | Token::CloseParen if open.last() == Some(&t) => {
+                open.pop();
+            }
+            _ => {}
+        }
+        Some(t)
+    }
+
     fn peek(&mut self) -> Option<&Token<'a>> {
         if self.peeked.is_none() {
-            self.peeked = self.tokens.next();
+            self.peeked = self.pull();
         }
         self.peeked.as_ref()
     }
 
     fn next(&mut self) -> Option<Token<'a>> {
-        self.peeked.take().or_else(|| self.tokens.next())
+        self.peeked.take().or_else(|| self.pull())
     }
 
     fn next_if(&mut self, f: impl Fn(&Token<'a>) -> bool) -> Option<Token<'a>> {
@@ -753,7 +770,7 @@ impl Parser<'_, '_> {
                 counts[1] += 1;
                 // The tokens lose the sign of `+1` in `2n+1`, and a number that is not signed is wrong there. So read the text.
                 let rest = self.tokens.tokens.rest();
-                let end = rest.find(')')?;
+                let end = rest.find(')').or(self.tokens.open.is_some().then_some(rest.len()))?;
                 let (a, b) = an_plus_b(&rest[..end])?;
                 while self.tokens.next()? != Token::CloseParen {}
                 Some(Simple::Nth(Nth { a, b, from_end, of_type }))
@@ -1050,9 +1067,9 @@ mod tests {
     fn a_wrong_selector_throws_away_the_list() {
         for text in [
             "", " ", ",", "a,", ",a", "a,,b", ">", "a >", "a > > b", ".", ". a", "#", "#1", "a#1",
-            "[", "[a", "[a=", "[a=]", "[=a]", "[a=b c]", "[a=b i j]", "[a=b x]", "[a!=b]", "[a ~ = b]", "[1]",
-            ":", "a:", ":unknown", "::x", ":x::before", "a::before b", "a::before.c", "a::before > b", ":not(::before)", ":is(a::after)", "::", "::before(", ":nth-child()", ":nth-child(2 n)", ":nth-child(n 1)", ":nth-child(1.5)", ":nth-child(a)", ":nth-child(2n+)", ":nth-child(2n+1", ":is()", ":not()", ":not(a >)", ":not(> a)", ":not(a > > b)", ":is(a b,)", ":not(a ::before)", ":where(a::after b)",
-            ":not(a", ":not(a,)", "a)", "a b)", "a(", "a\"b\"", "svg|a", "|a", "a{", "a;b", "!", "a!b",
+            "[", "[a=", "[a=]", "[=a]", "[a=b c]", "[a=b i j]", "[a=b x]", "[a!=b]", "[a ~ = b]", "[1]",
+            ":", "a:", ":unknown", "::x", ":x::before", "a::before b", "a::before.c", "a::before > b", ":not(::before)", ":is(a::after)", "::", "::before(", ":nth-child()", ":nth-child(2 n)", ":nth-child(n 1)", ":nth-child(1.5)", ":nth-child(a)", ":nth-child(2n+)", ":is()", ":not()", ":not(a >)", ":not(> a)", ":not(a > > b)", ":is(a b,)", ":not(a ::before)", ":where(a::after b)",
+            ":not(a,)", "a)", "a b)", "a(", "a\"b\"", "svg|a", "|a", "a{", "a;b", "!", "a!b",
         ] {
             assert!(parse(text).is_none(), "{text:?} should not parse");
         }

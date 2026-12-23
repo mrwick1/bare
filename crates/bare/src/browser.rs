@@ -851,6 +851,7 @@ pub struct Dom<E: Eng = New> {
     pub(crate) sel: crate::browser_select::SelHost<E>,
     /// `HTMLElement.dataset` and `DOMStringMap` (`browser_dataset.rs`).
     pub(crate) dataset: crate::browser_dataset::DatasetHost<E>,
+    pub(crate) form_names: crate::browser_form_names::FormNames<E>,
     /// `AbortController` and `AbortSignal` (`browser_abort.rs`).
     pub(crate) abort: crate::browser_abort::AbortHost<E>,
     /// `XMLHttpRequest` and `ProgressEvent` (`browser_xhr.rs`).
@@ -1485,6 +1486,9 @@ impl<E: Eng> Dom<E> {
             };
             let o = self.obj(it, proto)?;
             self.set_wrapper(&mut self.st.borrow_mut(), it, n, o);
+            if self.doc.borrow().is_html(n, "form") {
+                crate::browser_form_names::attach(self, it, n, o, proto)?;
+            }
             first.get_or_insert(o);
         }
         Ok(E::obj_raw(first.expect("chain has the node")))
@@ -2146,6 +2150,7 @@ impl<E: Eng> Browser<E> {
             nl: Default::default(),
             sel: Default::default(),
             dataset: Default::default(),
+            form_names: Default::default(),
             abort: Default::default(),
             web: Default::default(),
             els: Default::default(),

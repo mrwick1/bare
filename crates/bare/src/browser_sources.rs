@@ -33,6 +33,8 @@ pub(crate) enum Source {
     Media,
     /// A `ValidityState` (`browser_controls.rs`): a plain object that is an owner for its table entries only.
     Validity,
+    /// The named properties of a form (`browser_form_names.rs`).
+    FormNames,
 }
 
 impl Source {
@@ -53,6 +55,7 @@ impl Source {
             11 => Source::Sheet,
             12 => Source::Media,
             13 => Source::Validity,
+            14 => Source::FormNames,
             _ => return None,
         })
     }
@@ -76,7 +79,7 @@ impl<E: Eng> Dom<E> {
         let key = if k.owns() { self.st.borrow_mut().owners.key(Owner::Reserved) | k as u32 } else { k as u32 };
         let made = match k {
             Source::Dataset => it.h_new_named(proto, key),
-            Source::Storage | Source::Frames => it.h_new_named_open(proto, key),
+            Source::Storage | Source::Frames | Source::FormNames => it.h_new_named_open(proto, key),
             _ => it.h_new_indexed(proto, key),
         };
         match made {
@@ -158,6 +161,7 @@ pub(crate) fn trace<E: Eng>(d: &Dom<E>, key: u32, o: E::Obj, t: &mut Tracer<'_, 
         Some(Source::Sheet) => crate::browser_cssom::trace_sheet(d, o, t),
         Some(Source::Media) => crate::browser_cssom::trace_media(d, o, t),
         Some(Source::Dataset) => crate::browser_dataset::trace_obj(d, o, t),
+        Some(Source::FormNames) => crate::browser_form_names::trace(d, o, t),
         // A node list holds no reference. Captions, storage and frames are not owners.
         _ => {}
     }
@@ -199,6 +203,7 @@ pub(crate) fn prune<E: Eng>(d: &Dom<E>, key: u32, o: E::Obj) {
         Some(Source::Media) => crate::browser_cssom::prune_media(d, o),
         Some(Source::Dataset) => crate::browser_dataset::prune_obj(d, o),
         Some(Source::Validity) => crate::browser_controls::prune_validity(d, o),
+        Some(Source::FormNames) => crate::browser_form_names::prune(d, o),
         _ => {}
     }
 }
@@ -232,7 +237,7 @@ pub(crate) fn indexed_len<E: Eng>(d: &Dom<E>, object: &E::Raw, key: u32) -> Resu
         Source::AttrMap => Some(crate::browser_attr::len(d, o)),
         Source::Captions => crate::browser_media::caption_len(d, o),
         Source::RuleList => crate::browser_cssom::len(d, o),
-        Source::Dataset | Source::Storage | Source::Frames | Source::Rule | Source::Sheet | Source::Media | Source::Validity => None,
+        Source::Dataset | Source::Storage | Source::Frames | Source::Rule | Source::Sheet | Source::Media | Source::Validity | Source::FormNames => None,
     };
     r.unwrap_or(Ok(0))
 }
@@ -247,7 +252,7 @@ pub(crate) fn indexed_item<E: Eng>(d: &Dom<E>, object: &E::Raw, key: u32, index:
         Source::AttrMap => Some(crate::browser_attr::item(d, o, index)),
         Source::Captions => crate::browser_media::caption_item(d, o, index),
         Source::RuleList => crate::browser_cssom::item(d, o, index),
-        Source::Dataset | Source::Storage | Source::Frames | Source::Rule | Source::Sheet | Source::Media | Source::Validity => None,
+        Source::Dataset | Source::Storage | Source::Frames | Source::Rule | Source::Sheet | Source::Media | Source::Validity | Source::FormNames => None,
     };
     r.unwrap_or(Ok(Slot::Absent)).map(item::<E>)
 }
@@ -274,6 +279,7 @@ pub(crate) fn named_has<E: Eng>(d: &Dom<E>, object: &E::Raw, key: u32, name: &[u
         Some((Source::Storage, o)) => d.storage_area(o).map_or(Ok(false), |s| d.storage_get(s, name).map(|v| v.is_some())),
         Some((Source::Dataset, o)) => crate::browser_dataset::has(d, o, name),
         Some((Source::Frames, o)) => crate::browser_frames::has(d, o, name).map(|v| v.unwrap_or(false)),
+        Some((Source::FormNames, o)) => crate::browser_form_names::has(d, o, name),
         _ => Ok(false),
     };
     r
@@ -285,6 +291,7 @@ pub(crate) fn named_get<E: Eng>(d: &Dom<E>, object: &E::Raw, key: u32, name: &[u
         Some((Source::Storage, o)) => d.storage_area(o).map_or(Ok(None), |s| d.storage_get(s, name).map(|v| v.map(Named::Text))),
         Some((Source::Dataset, o)) => crate::browser_dataset::get(d, o, name),
         Some((Source::Frames, o)) => Ok(crate::browser_frames::value(d, o, name).map(Named::Value)),
+        Some((Source::FormNames, o)) => crate::browser_form_names::get(d, o, name),
         _ => Ok(None),
     };
     r
@@ -296,6 +303,7 @@ pub(crate) fn named_len<E: Eng>(d: &Dom<E>, object: &E::Raw, key: u32) -> Result
         Some((Source::Storage, o)) => d.storage_area(o).map_or(Ok(0), |s| d.storage_len(s)),
         Some((Source::Dataset, o)) => crate::browser_dataset::len(d, o),
         Some((Source::Frames, o)) => crate::browser_frames::len(d, o).map(|v| v.unwrap_or(0)),
+        Some((Source::FormNames, o)) => crate::browser_form_names::len(d, o),
         _ => Ok(0),
     };
     r
@@ -307,6 +315,7 @@ pub(crate) fn named_keys<E: Eng>(d: &Dom<E>, object: &E::Raw, key: u32) -> Resul
         Some((Source::Storage, o)) => d.storage_area(o).map_or(Ok(Vec::new()), |s| d.storage_keys(s)),
         Some((Source::Dataset, o)) => crate::browser_dataset::keys(d, o),
         Some((Source::Frames, o)) => Ok(crate::browser_frames::keys(d, o).unwrap_or_default()),
+        Some((Source::FormNames, o)) => crate::browser_form_names::keys(d, o),
         _ => Ok(Vec::new()),
     };
     r
@@ -321,6 +330,7 @@ pub(crate) fn fill<E: Eng>(d: &Dom<E>, it: &mut E::Vm, owner: E::Obj, index: u32
         Some(Source::Dataset) => crate::browser_dataset::fill(d, it, owner),
         Some(Source::RuleList) => crate::browser_cssom::fill(d, it, owner, index),
         Some(Source::Captions) => crate::browser_media::caption_fill(d, it, owner, index),
+        Some(Source::FormNames) => crate::browser_form_names::fill(d, it, owner),
         Some(Source::AttrMap | Source::Storage | Source::Frames | Source::Rule | Source::Sheet | Source::Media | Source::Validity) | None => Ok(false),
     }
 }
