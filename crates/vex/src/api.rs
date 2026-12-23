@@ -989,6 +989,10 @@ impl Engine for Realm {
         self.api_take_imports()
     }
 
+    fn has_dynamic_imports(&self) -> bool {
+        self.md_has_requests()
+    }
+
     fn finish_dynamic_import<'s>(&mut self, p: &bare_js_api::Persistent, m: u32) -> Result<(), Error<'s>> {
         self.api_finish_import(p, m)
     }

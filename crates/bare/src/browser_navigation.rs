@@ -1109,6 +1109,11 @@ impl<E: Eng> Browser<E> {
         !self.dom.nav.s.borrow().downloads.is_empty()
     }
 
+    /// An `import()` waits for the loader (an agent `eval` ran it outside a task).
+    pub fn has_dynamic_imports(&self) -> bool {
+        bare_js_api::Engine::has_dynamic_imports(&self.it)
+    }
+
     pub fn take_download_request(&mut self) -> Option<crate::downloads::DownloadRequest> {
         self.dom.nav.s.borrow_mut().downloads.pop_front()
     }

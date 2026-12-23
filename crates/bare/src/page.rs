@@ -988,8 +988,8 @@ impl Page {
         }
         let images = self.images.pending();
         let Some(b) = self.browser().filter(|_| !stopped) else { return (false, images.then(look)) };
-        // A script that ran outside a task (an agent `eval`) can leave promise jobs queued: they are work for now.
-        if b.has_download_request() || b.pending_jobs() > 0 {
+        // A script that ran outside a task (an agent `eval`) can leave promise jobs or `import()` calls queued: they are work for now.
+        if b.has_download_request() || b.pending_jobs() > 0 || b.has_dynamic_imports() {
             return (true, Some(bare_net::vclock::instant()));
         }
         let (due, now) = (b.next_scheduled_due(), b.now());
