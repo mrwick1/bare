@@ -384,6 +384,7 @@ fn show_interactive(url: Option<&str>, viewport: (f32, f32), profile: Option<&st
             return 2;
         }
     };
+    bare::MEDIA_SOUND.store(true, std::sync::atomic::Ordering::Relaxed);
     // The sandbox goes on before the page thread starts, so that every later thread is limited too.
     #[cfg(target_os = "linux")]
     match bare::sandbox::enter(profile.as_ref().map(|p| p.dir())) {

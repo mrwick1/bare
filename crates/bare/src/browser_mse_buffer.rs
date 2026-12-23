@@ -338,7 +338,9 @@ pub(crate) fn task<E: Eng>(d: &Dom<E>, it: &mut E::Vm, o: E::Obj) -> R<E, ()> {
     sb(d, o, |b| b.updating = false);
     if r.is_ok() {
         d.mse_fire(it, o, UPDATE)?;
-        return d.mse_fire(it, o, UPDATEEND);
+        d.mse_fire(it, o, UPDATEEND)?;
+        let el = d.mse.all.borrow().get(&ms).and_then(|m| m.el);
+        return el.map_or(Ok(()), |n| crate::browser_media::mse_progress(d, it, n));
     }
     d.mse_fire(it, o, ERROR)?;
     d.mse_fire(it, o, UPDATEEND)?;
