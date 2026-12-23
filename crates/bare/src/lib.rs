@@ -421,6 +421,8 @@ mod browser_mutation_nodelist_tests;
 mod browser_webrtc_tests;
 #[cfg(test)]
 mod browser_webaudio_tests;
+#[cfg(test)]
+mod browser_permissions_mic_tests;
 mod browser_gaps;
 pub use browser_loader::{CssStats, Fatal, Input, Intercept, NavStop, PageConfig, PageLimits, PageResult, Stop};
 pub mod browser_session;
