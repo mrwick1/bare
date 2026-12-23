@@ -118,6 +118,6 @@ Next step: M5.
 
 Design: [design-media.md](design-media.md). The owner chose the FFmpeg of the system, loaded at run time (2026-12-22).
 
-Done: step 1, the design (#1361). Step 2, video decode in `bare-media` (#1362). Step 3, audio decode and output (#1363). Step 4, the fMP4 parser (#1364). Step 5, the WebM parser (#1366). Step 10, part 1: `CDATASection` and `ProcessingInstruction` for YouTube's Shady DOM polyfill (#1367). Step 6a, `MediaSource`: the object, `isTypeSupported`, the object URL and the attachment to a media element (#1369). Step 6b, part 1: the `SourceBuffer` model in `bare-media` (#1373). Step 6b, part 2: the JavaScript `SourceBuffer` (#1374). Step 10, part 2: `AnimationEvent` and `TransitionEvent` (#1375). Step 7a, the player in `bare-media` (this PR).
+Done: step 1, the design (#1361). Step 2, video decode in `bare-media` (#1362). Step 3, audio decode and output (#1363). Step 4, the fMP4 parser (#1364). Step 5, the WebM parser (#1366). Step 10, part 1: `CDATASection` and `ProcessingInstruction` for YouTube's Shady DOM polyfill (#1367). Step 6a, `MediaSource`: the object, `isTypeSupported`, the object URL and the attachment to a media element (#1369). Step 6b, part 1: the `SourceBuffer` model in `bare-media` (#1373). Step 6b, part 2: the JavaScript `SourceBuffer` (#1374). Step 10, part 2: `AnimationEvent` and `TransitionEvent` (#1375). Step 7a, the player in `bare-media` (#1376). Step 7b, the media element on the player (this PR).
 
-Next step: step 7b, the media element on the player.
+Next step: step 8, the video frames in paint.

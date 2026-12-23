@@ -494,6 +494,8 @@ mod browser_canvas;
 mod browser_svg;
 mod browser_slot;
 mod browser_media;
+/// The window turns it on: media elements play their sound.
+pub use browser_media::SOUND as MEDIA_SOUND;
 mod browser_img;
 #[cfg(test)]
 mod browser_img_tests;
@@ -507,6 +509,8 @@ mod browser_chardata_ifaces_tests;
 mod browser_mse_source_tests;
 #[cfg(test)]
 mod browser_mse_buffer_tests;
+#[cfg(test)]
+mod browser_media_play_tests;
 #[cfg(test)]
 mod browser_anim_event_tests;
 #[cfg(test)]

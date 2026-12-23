@@ -1,7 +1,11 @@
 //! `HTMLMediaElement`, `HTMLAudioElement`, `HTMLVideoElement`, the `Audio` constructor, `TimeRanges` and `MediaError`.
 //!
-//! This engine has no decoder and no audio output. A media element is honest about it: it acts as a browser that supports no media format.
-//! Every source fails with `MEDIA_ERR_SRC_NOT_SUPPORTED` (code 4), `canPlayType()` gives `""`, `readyState` stays 0, `duration` stays `NaN`, and
+//! Playback: a `MediaSource` source plays (`bare_media::player`). The player is made when every `SourceBuffer` has its init segment
+//! (`HAVE_METADATA`: `durationchange`, `resize`, `loadedmetadata`). `readyState` is `HAVE_ENOUGH_DATA` while the buffered ranges hold the play
+//! position (`loadeddata`, `canplay`, `playing`, `canplaythrough`), else `HAVE_METADATA` (`waiting`). While it plays, a task every 250 ms fires
+//! `timeupdate` and ends the playback at the end of an ended stream (`pause`, `ended`). `SOUND` sends the sound to the sound server (the window).
+//!
+//! Every other source has no decoder. For it the element acts as a browser that supports no media format. Every source fails with `MEDIA_ERR_SRC_NOT_SUPPORTED` (code 4), `canPlayType()` gives `""`, `readyState` stays 0, `duration` stays `NaN`, and
 //! `play()` rejects with `NotSupportedError`. Nothing plays and no time passes. Chrome 155 is the model for the rest: the events, their order, the
 //! error texts and the member list were recorded (`tools/fixtures/ui/media-cases.txt`, 77 cases, `BARE_MEDIA=1 node tools/ui/chrome_topic.mjs media`).
 //!
@@ -57,7 +61,10 @@ use bare_js_api::{Args, Error as AErr, HostFn, Local, Pending, Type};
 use std::cell::{Cell, RefCell};
 
 /// The events that this file fires. The index is the step of a queued task (and the `N` of a handler).
-const EVENTS: [&str; 11] = ["abort", "emptied", "error", "loadstart", "pause", "play", "ratechange", "suspend", "timeupdate", "volumechange", "waiting"];
+const EVENTS: [&str; 21] = [
+    "abort", "emptied", "error", "loadstart", "pause", "play", "ratechange", "suspend", "timeupdate", "volumechange", "waiting", "durationchange",
+    "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "playing", "ended", "seeking", "seeked", "resize",
+];
 const ABORT: u8 = 0;
 const EMPTIED: u8 = 1;
 const LOADSTART: u8 = 3;
@@ -68,11 +75,28 @@ const SUSPEND: u8 = 7;
 const TIMEUPDATE: u8 = 8;
 const VOLUMECHANGE: u8 = 9;
 const WAITING: u8 = 10;
+const DURATIONCHANGE: u8 = 11;
+const LOADEDMETADATA: u8 = 12;
+const LOADEDDATA: u8 = 13;
+const CANPLAY: u8 = 14;
+const CANPLAYTHROUGH: u8 = 15;
+/// Fires `playing`, then resolves the pending promises of `play()`.
+const PLAYING: u8 = 16;
+const ENDED: u8 = 17;
+const SEEKING: u8 = 18;
+const SEEKED: u8 = 19;
+const RESIZE: u8 = 20;
 /// Steps that are not an event.
 const SELECT: u8 = 100;
 const FAIL: u8 = 101;
 const REJECT: u8 = 102;
 const START: u8 = 103;
+/// The clock of a playing element: `currentTime`, `timeupdate`, `readyState` and the end (every `TICK_MS`).
+const TICK: u8 = 105;
+const TICK_MS: f64 = 250.0;
+
+/// The sound goes to the sound server. Off by default: only the window turns it on, so tests and the headless drivers make no sound.
+pub static SOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `networkState`.
 const EMPTY_NS: u8 = 0;
@@ -124,11 +148,19 @@ struct M<E: Eng> {
     aborting: Vec<bare_js_api::Persistent>,
     /// The attached `MediaSource` (`browser_mse.rs`). A root.
     source: Option<E::Obj>,
+    /// Made when every `SourceBuffer` has its init segment (`HAVE_METADATA`).
+    player: Option<bare_media::player::Player>,
+    ready: u8,
+    /// `videoWidth`, `videoHeight`.
+    size: (u32, u32),
+    ended: bool,
+    /// A `TICK` is queued.
+    ticking: bool,
 }
 
 impl<E: Eng> M<E> {
     fn new(muted: bool) -> M<E> {
-        M { ns: EMPTY_NS, paused: true, suspended: false, eager: false, muted, volume: 1.0, rate: 1.0, default_rate: 1.0, time: 0.0, epoch: 0, current_src: String::new(), message: FORMAT, error: None, pending: Vec::new(), aborting: Vec::new(), source: None }
+        M { ns: EMPTY_NS, paused: true, suspended: false, eager: false, muted, volume: 1.0, rate: 1.0, default_rate: 1.0, time: 0.0, epoch: 0, current_src: String::new(), message: FORMAT, error: None, pending: Vec::new(), aborting: Vec::new(), source: None, player: None, ready: 0, size: (0, 0), ended: false, ticking: false }
     }
 }
 
@@ -274,8 +306,8 @@ fn make<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, Made<E>> {
         ("crossOrigin", cross_origin, Some(set_cross_origin)),
         ("networkState", network_state, None),
         ("preload", preload, Some(set_preload)),
-        ("buffered", empty_ranges, None),
-        ("readyState", zero, None),
+        ("buffered", buffered, None),
+        ("readyState", ready_state, None),
         ("seeking", no, None),
         ("currentTime", current_time, Some(set_current_time)),
         ("duration", duration, None),
@@ -284,7 +316,7 @@ fn make<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, Made<E>> {
         ("playbackRate", playback_rate, Some(set_playback_rate)),
         ("played", empty_ranges, None),
         ("seekable", empty_ranges, None),
-        ("ended", no, None),
+        ("ended", ended, None),
         ("autoplay", flag_get::<0, _>, Some(flag_set::<0, _> as HS<E>)),
         ("loop", flag_get::<1, _>, Some(flag_set::<1, _>)),
         ("controls", flag_get::<2, _>, Some(flag_set::<2, _>)),
@@ -300,7 +332,7 @@ fn make<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, Made<E>> {
     method(d, it, media, "play", 0, play)?;
     method(d, it, media, "pause", 0, pause)?;
     method(d, it, media, "canPlayType", 1, can_play_type)?;
-    let on: [(HS<E>, HS<E>); 11] = [
+    let on: [(HS<E>, HS<E>); 21] = [
         (on_get::<0, _>, on_set::<0, _>),
         (on_get::<1, _>, on_set::<1, _>),
         (on_get::<2, _>, on_set::<2, _>),
@@ -312,6 +344,16 @@ fn make<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, Made<E>> {
         (on_get::<8, _>, on_set::<8, _>),
         (on_get::<9, _>, on_set::<9, _>),
         (on_get::<10, _>, on_set::<10, _>),
+        (on_get::<11, _>, on_set::<11, _>),
+        (on_get::<12, _>, on_set::<12, _>),
+        (on_get::<13, _>, on_set::<13, _>),
+        (on_get::<14, _>, on_set::<14, _>),
+        (on_get::<15, _>, on_set::<15, _>),
+        (on_get::<16, _>, on_set::<16, _>),
+        (on_get::<17, _>, on_set::<17, _>),
+        (on_get::<18, _>, on_set::<18, _>),
+        (on_get::<19, _>, on_set::<19, _>),
+        (on_get::<20, _>, on_set::<20, _>),
     ];
     for (i, (g, s)) in on.into_iter().enumerate() {
         let name = format!("on{}", EVENTS[i]);
@@ -320,8 +362,8 @@ fn make<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, Made<E>> {
     for (name, g, s) in [
         ("width", video_size::<0, _> as HS<E>, Some(set_video_size::<0, _> as HS<E>)),
         ("height", video_size::<1, _>, Some(set_video_size::<1, _>)),
-        ("videoWidth", zero_video, None),
-        ("videoHeight", zero_video, None),
+        ("videoWidth", video_px::<0, _>, None),
+        ("videoHeight", video_px::<1, _>, None),
         ("poster", poster, Some(set_poster)),
         ("playsInline", flag_get::<4, _>, Some(flag_set::<4, _>)),
     ] {
@@ -374,24 +416,62 @@ fn with<T, E: Eng>(d: &Dom<E>, n: NodeId, f: impl FnOnce(&mut M<E>) -> T) -> T {
     f(d.media.st.borrow_mut().get_mut(&n).expect("state made with the wrapper"))
 }
 
-fn zero<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
-    media_el(d, s, this, None)?;
-    Ok(s.number(0.0))
-}
-
 fn no<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     media_el(d, s, this, None)?;
     Ok(s.boolean(false))
 }
 
-fn zero_video<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
-    media_el(d, s, this, Some("video"))?;
-    Ok(s.number(0.0))
+/// `videoWidth` (`I` 0) and `videoHeight`.
+fn video_px<'s, const I: usize, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = media_el(d, s, this, Some("video"))?;
+    let (w, h) = with(d, n, |m| m.size);
+    Ok(s.number(if I == 0 { w } else { h } as f64))
 }
 
+fn ready_state<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = media_el(d, s, this, None)?;
+    Ok(s.number(with(d, n, |m| m.ready) as f64))
+}
+
+fn ended<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = media_el(d, s, this, None)?;
+    Ok(s.boolean(with(d, n, |m| m.ended)))
+}
+
+/// The duration of the attached `MediaSource` from `HAVE_METADATA` on, else NaN.
 fn duration<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
-    media_el(d, s, this, None)?;
-    Ok(s.number(f64::NAN))
+    let n = media_el(d, s, this, None)?;
+    Ok(s.number(source_of(d, n).map_or(f64::NAN, |o| crate::browser_mse::with(d, o, |m| m.duration))))
+}
+
+/// The attached `MediaSource` once the element has `HAVE_METADATA`.
+fn source_of<E: Eng>(d: &Dom<E>, n: NodeId) -> Option<E::Obj> {
+    with(d, n, |m| m.source.filter(|_| m.ready > 0))
+}
+
+/// The ranges that every `SourceBuffer` of the attached `MediaSource` has, in microseconds.
+fn buffered_us<E: Eng>(d: &Dom<E>, n: NodeId) -> Vec<(i64, i64)> {
+    let Some(o) = with(d, n, |m| m.source) else { return Vec::new() };
+    let bufs = crate::browser_mse::with(d, o, |m| m.bufs.clone());
+    let all = d.mse.bufs.borrow();
+    let mut out: Option<Vec<(i64, i64)>> = None;
+    for b in bufs.iter().filter_map(|b| all.get(b)) {
+        let r = b.model.lock().expect("not poisoned").buffered();
+        out = Some(match out {
+            None => r,
+            Some(o) => bare_media::source::intersect(&o, &r),
+        });
+    }
+    out.unwrap_or_default()
+}
+
+fn buffered<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let n = media_el(d, s, this, None)?;
+    let v = buffered_us(d, n);
+    if v.is_empty() {
+        return d.obj_with_s(s, d.media.made.get().expect("made").ranges);
+    }
+    new_ranges(d, s, v.into_iter().map(|(a, b)| (a as f64 / 1e6, b as f64 / 1e6)).collect())
 }
 
 fn network_state<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
@@ -449,6 +529,7 @@ fn set_muted<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args
     let v = arg_s::<E>(s, a, 0);
     let v = s.to_boolean(v);
     if with(d, n, |m| std::mem::replace(&mut m.muted, v)) != v {
+        set_gain(d, n);
         queue_event_s(d, s, n, VOLUMECHANGE)?;
     }
     Ok(s.undefined())
@@ -649,21 +730,43 @@ fn set_volume<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Arg
         return Err(d.dom_err_s(s, "IndexSizeError", &format!("Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided ({v}) is outside the range [0, 1].")));
     }
     if with(d, n, |m| std::mem::replace(&mut m.volume, v)) != v {
+        set_gain(d, n);
         queue_event_s(d, s, n, VOLUMECHANGE)?;
     }
     Ok(s.undefined())
 }
 
+/// While the element plays, the clock of the player.
 fn current_time<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = media_el(d, s, this, None)?;
-    Ok(s.number(with(d, n, |m| m.time)))
+    Ok(s.number(with(d, n, |m| match &m.player {
+        Some(p) if !m.paused && m.ready >= 3 => p.clock() as f64 / 1e6,
+        _ => m.time,
+    })))
+}
+
+fn set_gain<E: Eng>(d: &Dom<E>, n: NodeId) {
+    with(d, n, |m| {
+        if let Some(p) = &m.player {
+            p.set_volume(if m.muted { 0.0 } else { m.volume as f32 });
+        }
+    });
 }
 
 fn set_current_time<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = media_el(d, s, this, None)?;
     let a0 = arg_s::<E>(s, a, 0);
     let v = finite::<E>(s, "currentTime", a0)?;
-    with(d, n, |m| m.time = v);
+    let seek = with(d, n, |m| {
+        m.time = v;
+        m.ended = false;
+        m.player.as_ref().map(|p| p.seek((v * 1e6) as i64)).is_some()
+    });
+    if seek {
+        queue_event_s(d, s, n, SEEKING)?;
+        queue_event_s(d, s, n, TIMEUPDATE)?;
+        queue_event_s(d, s, n, SEEKED)?;
+    }
     Ok(s.undefined())
 }
 
@@ -852,6 +955,13 @@ fn load_algorithm<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, n: NodeId) -> Res<'
             with(d, n, |m| m.rate = m.default_rate);
             queue_event_s(d, s, n, RATECHANGE)?;
         }
+        with(d, n, |m| {
+            m.player = None;
+            m.ready = 0;
+            m.size = (0, 0);
+            m.ended = false;
+            m.ticking = false;
+        });
         if let Some(o) = with(d, n, |m| m.source.take()) {
             lift::<E, _>(s, crate::browser_mse::detach(d, o))?;
         }
@@ -883,6 +993,12 @@ fn pause<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>
     if with(d, n, |m| std::mem::replace(&mut m.paused, true)) {
         return Ok(s.undefined());
     }
+    with(d, n, |m| {
+        if let Some(p) = &m.player {
+            p.pause();
+            m.time = p.clock() as f64 / 1e6;
+        }
+    });
     queue_event_s(d, s, n, TIMEUPDATE)?;
     queue_event_s(d, s, n, PAUSE)?;
     if with(d, n, |m| {
@@ -921,9 +1037,18 @@ fn play<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>)
         if select {
             queue_s(d, s, n, SELECT, 0.0)?;
         }
+        let ready = with(d, n, |m| {
+            m.ended = false;
+            m.ready
+        });
         if was_paused {
             queue_event_s(d, s, n, PLAY)?;
-            queue_event_s(d, s, n, WAITING)?;
+            queue_event_s(d, s, n, if ready >= 3 { PLAYING } else { WAITING })?;
+            if ready >= 3 {
+                lift::<E, _>(s, run_player(d, n))?;
+            }
+        } else if ready >= 3 {
+            queue_event_s(d, s, n, PLAYING)?;
         }
         if resume {
             queue_s(d, s, n, FAIL, 0.0)?;
@@ -1000,6 +1125,18 @@ impl<E: Eng> Dom<E> {
             SELECT => select(self, n),
             START => start(self, it, n, epoch),
             FAIL => fail(self, it, n),
+            TICK => tick(self, it, n),
+            PLAYING => {
+                self.media_fire(it, n, PLAYING)?;
+                let list = with(self, n, |m| std::mem::take(&mut m.pending));
+                run::<E, _>(it, |s| {
+                    for p in list {
+                        let (p, u) = (s.local(&p), s.undefined());
+                        s.resolve_promise(p, u)?;
+                    }
+                    Ok(())
+                })
+            }
             REJECT => {
                 let list = with(self, n, |m| std::mem::take(&mut m.aborting));
                 reject(self, it, list, "AbortError", "The play() request was interrupted by a call to pause(). https://goo.gl/LdLk22")
@@ -1383,4 +1520,110 @@ pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
         out.push(l.node);
         out.extend(l.ids.iter().copied());
     }
+}
+
+// ------------------------------------------------------------------------------------------ playback
+
+/// The player plays and the clock task runs.
+fn run_player<E: Eng>(d: &Dom<E>, n: NodeId) -> R<E, ()> {
+    let tick = with(d, n, |m| {
+        if let Some(p) = &m.player {
+            p.play();
+        }
+        !std::mem::replace(&mut m.ticking, true)
+    });
+    if tick { queue(d, n, TICK, TICK_MS) } else { Ok(()) }
+}
+
+/// An append or the end of the stream of the `MediaSource` of `n` changed the data: the player is made at the first init segments, and
+/// `readyState` follows the data at the play position.
+pub(crate) fn mse_progress<E: Eng>(d: &Dom<E>, it: &mut E::Vm, n: NodeId) -> R<E, ()> {
+    let Some(o) = with(d, n, |m| m.source) else { return Ok(()) };
+    if with(d, n, |m| m.ready) == 0 {
+        let models: Vec<_> = {
+            let bufs = crate::browser_mse::with(d, o, |m| m.bufs.clone());
+            let all = d.mse.bufs.borrow();
+            bufs.iter().filter_map(|b| all.get(b)).map(|b| b.model.clone()).collect()
+        };
+        if models.is_empty() || models.iter().any(|b| b.lock().expect("not poisoned").tracks.is_empty()) {
+            return Ok(());
+        }
+        let size = models.iter().find_map(|b| {
+            let b = b.lock().expect("not poisoned");
+            b.tracks.iter().find(|t| t.track.kind == bare_media::mp4::Kind::Video).map(|t| (t.track.width, t.track.height))
+        });
+        let sink = if SOUND.load(std::sync::atomic::Ordering::Relaxed) { bare_media::player::Sink::Pulse } else { bare_media::player::Sink::Silent };
+        let p = bare_media::player::Player::new(models, sink);
+        p.seek((with(d, n, |m| m.time) * 1e6) as i64);
+        with(d, n, |m| {
+            m.player = Some(p);
+            m.ready = 1;
+            m.size = size.unwrap_or_default();
+        });
+        set_gain(d, n);
+        d.media_fire(it, n, DURATIONCHANGE)?;
+        if size.is_some() {
+            d.media_fire(it, n, RESIZE)?;
+        }
+        d.media_fire(it, n, LOADEDMETADATA)?;
+    }
+    update_ready(d, it, n)
+}
+
+/// Data at the play position: `HAVE_ENOUGH_DATA` when a range holds it (or starts within `GAP` after it), else `HAVE_METADATA`. The events of
+/// each change.
+fn update_ready<E: Eng>(d: &Dom<E>, it: &mut E::Vm, n: NodeId) -> R<E, ()> {
+    const GAP: i64 = 500_000;
+    let t = with(d, n, |m| m.player.as_ref().map_or(0, |p| p.clock()));
+    let ended = with(d, n, |m| m.source).is_some_and(|o| crate::browser_mse::with(d, o, |m| m.state == crate::browser_mse::ENDED));
+    let have = buffered_us(d, n).iter().any(|&(a, b)| a <= t + GAP && (t + 100_000 < b || ended && t < b));
+    let (old, paused) = with(d, n, |m| (m.ready, m.paused));
+    let new = if have { 4 } else { old.min(2) };
+    if new == old {
+        return Ok(());
+    }
+    with(d, n, |m| m.ready = new);
+    if old < 2 && new >= 2 {
+        d.media_fire(it, n, LOADEDDATA)?;
+    }
+    if old < 3 && new >= 3 {
+        d.media_fire(it, n, CANPLAY)?;
+        if !paused {
+            run_player(d, n)?;
+            d.media_task(it, n, with(d, n, |m| m.epoch), PLAYING)?;
+        }
+        d.media_fire(it, n, CANPLAYTHROUGH)?;
+    } else if old >= 3 && new < 3 && !paused {
+        d.media_fire(it, n, WAITING)?;
+    }
+    Ok(())
+}
+
+/// The clock task of a playing element: `timeupdate`, `readyState`, and the end of the stream.
+fn tick<E: Eng>(d: &Dom<E>, it: &mut E::Vm, n: NodeId) -> R<E, ()> {
+    let Some(t) = with(d, n, |m| {
+        let p = m.player.as_ref().filter(|_| !m.paused);
+        m.ticking = p.is_some();
+        p.map(|p| p.clock())
+    }) else {
+        return Ok(());
+    };
+    with(d, n, |m| m.time = t as f64 / 1e6);
+    d.media_fire(it, n, TIMEUPDATE)?;
+    update_ready(d, it, n)?;
+    let end = with(d, n, |m| m.source).filter(|&o| crate::browser_mse::with(d, o, |m| m.state == crate::browser_mse::ENDED)).and_then(|_| buffered_us(d, n).last().map(|r| r.1));
+    if end.is_some_and(|e| t + 50_000 >= e) {
+        with(d, n, |m| {
+            m.ended = true;
+            m.paused = true;
+            m.ticking = false;
+            if let Some(p) = &m.player {
+                p.pause();
+            }
+        });
+        d.media_fire(it, n, TIMEUPDATE)?;
+        d.media_fire(it, n, PAUSE)?;
+        return d.media_fire(it, n, ENDED);
+    }
+    if with(d, n, |m| m.ticking) { queue(d, n, TICK, TICK_MS) } else { Ok(()) }
 }
