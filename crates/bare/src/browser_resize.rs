@@ -128,7 +128,7 @@ pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> 
         ("ResizeObserverEntry", entry, None, 0),
         ("ResizeObserverSize", size, None, 0),
     ] {
-        d.interface_s(s, proto, name, ctor.unwrap_or(illegal_ctor), len, HostFn::Ctor)?;
+        d.interface_s(s, proto, name, ctor.unwrap_or(illegal_ctor), len, if ctor.is_some() { HostFn::CtorNewTarget } else { HostFn::Ctor })?;
     }
     table!(rows1 = [
         Row::method(1, "observe", 1, observe),
@@ -144,12 +144,15 @@ fn illegal_ctor<'s, E: Eng>(_: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args
 }
 
 fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let default = d.resize.s.borrow().protos.expect("installed").observer;
+    let default = d.obj_local(s, default);
+    let proto = s.proto_from_new_target(default)?;
+    let proto = obj_id::<E>(s, proto).expect("a prototype is an object");
     let cb = arg_s::<E>(s, a, 0);
     if !s.is_callable(cb) {
         return Err(s.type_error("Failed to construct 'ResizeObserver': parameter 1 is not of type 'Function'."));
     }
     let cb = s.engine().raw(cb);
-    let proto = d.resize.s.borrow().protos.expect("installed").observer;
     if d.resize.s.borrow().observers.len() >= d.resize.lim.get().max_observers {
         return Err(d.lim_s(s, "resize-observers"));
     }
