@@ -1021,7 +1021,7 @@ impl Client {
                 result => result,
             },
         };
-        let (response, mut body) = match result {
+        let (mut response, mut body) = match result {
             Ok(ok) => ok,
             Err(e) => {
                 if let Some(tape) = tape.as_ref().filter(|t| t.writes() && !replayed) {
@@ -1040,6 +1040,16 @@ impl Client {
         self.store_cookies(url, plan, &response);
         if let Some(capture) = self.capture.as_ref().filter(|c| c.on()) {
             body = Self::captured(capture, url, plan, &response, body);
+        }
+        // YouTube player data: the ads are cut (`adprune.rs`). The body is read whole first.
+        if response.status == 200 && crate::adprune::wanted(url) {
+            let mut bytes = Vec::with_capacity(body.size_hint());
+            body.read_to_end(&mut bytes)?;
+            if let Some(cut) = crate::adprune::prune(&bytes) {
+                bytes = cut;
+                response.headers.retain(|(n, _)| n != "content-length");
+            }
+            body = Body::new(Source::Memory(Arc::new(Response { body: bytes, ..response.clone() }), 0));
         }
         if let (Some(feed), Some(initiated)) = (&self.completions, initiated) {
             body.1 = Some(Box::new((feed.clone(), Completion { initiated, method: plan.method, url: url.to_string(), status: response.status })));

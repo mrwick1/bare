@@ -48,7 +48,7 @@ impl fmt::Display for Blocked {
 
 impl Error for Blocked {}
 
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("BARE_TRACKERS").map_or(true, |v| v != "allow"))
 }
