@@ -284,7 +284,7 @@ impl DisplayList {
             page.layers |= style.picture_set() != 0;
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
-        let mut b = Builder { tree, doc, frags: &layout.fragments, lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext };
+        let mut b = Builder { tree, doc, frags: &layout.fragments, lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext };
         if b.page.layers {
             b.canvas_gradient(root);
         }
@@ -384,6 +384,7 @@ struct Builder<'a> {
     img: Option<bare_html::dom::Atom>,
     /// The atom of `canvas` on a page with a picture: a canvas that a script drew on shows its bitmap like an `<img>`.
     canvas: Option<bare_html::dom::Atom>,
+    video: Option<bare_html::dom::Atom>,
     /// The clips that are open now (the same as the ones of `Painter::draw`).
     clips: Vec<IRect>,
     /// The clipping box with `text-overflow: ellipsis` that is open now: its node and the right edge of its content box, not rounded, so that
@@ -634,7 +635,7 @@ impl Builder<'_> {
         if self.svg.is_some() {
             self.svg_of(&f, style, i);
         }
-        if self.img.is_some() || self.canvas.is_some() {
+        if self.img.is_some() || self.canvas.is_some() || self.video.is_some() {
             self.picture(&f, style, i);
         }
         // A box that clips, with its inside outside the canvas, has nothing more to show.
@@ -692,7 +693,7 @@ impl Builder<'_> {
                             if self.svg.is_some() {
                                 self.svg_of(&g, style, j);
                             }
-                            if self.img.is_some() || self.canvas.is_some() {
+                            if self.img.is_some() || self.canvas.is_some() || self.video.is_some() {
                                 self.picture(&g, style, j);
                             }
                             j += 1;
@@ -1245,10 +1246,12 @@ impl Builder<'_> {
         }
     }
 
-    /// The picture of the box, if it is an `<img>` or a `<canvas>` that has one and shows. Not inline: it runs for each box of a page that has a picture.
+    /// The picture of the box, if it is an `<img>`, a `<canvas>` or a `<video>` (its current frame) that has one and shows. Not inline: it runs
+    /// for each box of a page that has a picture.
     #[inline(never)]
     fn picture(&mut self, f: &Fragment, style: &ComputedStyle, i: usize) {
-        if i == 0 || !matches!(self.doc.data(f.node), NodeData::Element { name, .. } if Some(*name) == self.img || Some(*name) == self.canvas) || style.get(Property::Visibility) != Value::Keyword(Keyword::Visible) {
+        let video = matches!(self.doc.data(f.node), NodeData::Element { name, .. } if Some(*name) == self.video);
+        if i == 0 || !(video || matches!(self.doc.data(f.node), NodeData::Element { name, .. } if Some(*name) == self.img || Some(*name) == self.canvas)) || style.get(Property::Visibility) != Value::Keyword(Keyword::Visible) {
             return;
         }
         let Some(bitmap) = self.doc.image(f.node) else { return };
@@ -1259,7 +1262,12 @@ impl Builder<'_> {
         }
         let at = self.list.images.len() as u32;
         self.list.images.push(bitmap.clone());
-        let fitted = fitted_image(r, bitmap.0, bitmap.1, style.get(Property::ObjectFit));
+        // A video keeps its aspect ratio: `object-fit: contain` is its default (HTML, the rendering section).
+        let fit = match style.get(Property::ObjectFit) {
+            Value::Keyword(Keyword::Fill) if video => Value::Keyword(Keyword::Contain),
+            v => v,
+        };
+        let fitted = fitted_image(r, bitmap.0, bitmap.1, fit);
         if fitted != r { self.list.items.push(Item::PushClip(r)); }
         self.list.items.push(Item::Image { r: fitted, at });
         if fitted != r { self.list.items.push(Item::PopClip); }

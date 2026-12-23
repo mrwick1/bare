@@ -62,6 +62,9 @@ pub enum Source {
     Browser(Box<AnyBrowser>),
 }
 
+/// The ticks of a page with a playing video: about 120 per second, so a frame shows within 8 ms of its time.
+const VIDEO_TICK: Duration = Duration::from_millis(8);
+
 impl Source {
     pub(crate) fn browser(&mut self) -> Option<&mut AnyBrowser> {
         match self {
@@ -930,6 +933,9 @@ impl Page {
         // A picture that arrived is a change of the page: the next call (a capture waits for the pictures) sees it.
         let (arrived, finished) = self.images_step();
         self.stale |= arrived;
+        // A playing video: its newest frame is a change, and the next tick comes at the frame rate.
+        let (frame, playing) = self.browser().map_or((false, false), |b| b.media_frames());
+        self.stale |= frame;
         let ran = self.work().0;
         if ran {
             self.settle();
@@ -953,7 +959,9 @@ impl Page {
         }
         // A change of the profile that waits for its second is due work too, so an idle loop calls again.
         let due = self.saver.as_mut().and_then(|s| s.tick(bare_net::vclock::instant()));
-        (ran || finished, if let (Some(n), Some(d)) = (next, due) { Some(n.min(d)) } else { next.or(due) })
+        let next = if let (Some(n), Some(d)) = (next, due) { Some(n.min(d)) } else { next.or(due) };
+        let next = if playing { Some(next.map_or(Instant::now() + VIDEO_TICK, |n| n.min(Instant::now() + VIDEO_TICK))) } else { next };
+        (ran || finished || frame, next)
     }
 
     /// Write the changes of the profile now (`open_in_with`).

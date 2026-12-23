@@ -140,6 +140,7 @@ fwd! {
     (&) fn has_children(node: NodeId) -> bool;
     (&) fn has_download_request() -> bool;
     (&) fn img_requested() -> bool;
+    (&) fn media_frames() -> (bool, bool);
     (&) fn img_requests() -> Vec<NodeId>;
     (&) fn img_settled(n: NodeId, ok: bool);
     (&) fn img_started(n: NodeId);
