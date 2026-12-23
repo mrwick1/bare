@@ -156,11 +156,13 @@ struct M<E: Eng> {
     ended: bool,
     /// A `TICK` is queued.
     ticking: bool,
+    /// The `frame_count` of the player when the document got its last frame.
+    shown: u64,
 }
 
 impl<E: Eng> M<E> {
     fn new(muted: bool) -> M<E> {
-        M { ns: EMPTY_NS, paused: true, suspended: false, eager: false, muted, volume: 1.0, rate: 1.0, default_rate: 1.0, time: 0.0, epoch: 0, current_src: String::new(), message: FORMAT, error: None, pending: Vec::new(), aborting: Vec::new(), source: None, player: None, ready: 0, size: (0, 0), ended: false, ticking: false }
+        M { ns: EMPTY_NS, paused: true, suspended: false, eager: false, muted, volume: 1.0, rate: 1.0, default_rate: 1.0, time: 0.0, epoch: 0, current_src: String::new(), message: FORMAT, error: None, pending: Vec::new(), aborting: Vec::new(), source: None, player: None, ready: 0, size: (0, 0), ended: false, ticking: false, shown: 0 }
     }
 }
 
@@ -1626,4 +1628,28 @@ fn tick<E: Eng>(d: &Dom<E>, it: &mut E::Vm, n: NodeId) -> R<E, ()> {
         return d.media_fire(it, n, ENDED);
     }
     if with(d, n, |m| m.ticking) { queue(d, n, TICK, TICK_MS) } else { Ok(()) }
+}
+
+impl<E: Eng> Browser<E> {
+    /// Give each `<video>` with a player its newest frame as its picture. Gives whether a picture changed and whether a video plays (the
+    /// window then paints at the frame rate).
+    pub(crate) fn media_frames(&self) -> (bool, bool) {
+        let (mut changed, mut playing) = (false, false);
+        let mut doc = self.dom.doc.borrow_mut();
+        for (&n, m) in self.dom.media.st.borrow_mut().iter_mut() {
+            let Some(p) = m.player.as_ref().filter(|p| p.has_video()) else { continue };
+            playing |= !m.paused;
+            let count = p.frame_count();
+            if count == m.shown {
+                continue;
+            }
+            m.shown = count;
+            if let Some(f) = p.frame() {
+                let px: std::sync::Arc<[u32]> = f.bgra.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                doc.set_image(n, Some((f.width, f.height, px.into())));
+                changed = true;
+            }
+        }
+        (changed, playing)
+    }
 }

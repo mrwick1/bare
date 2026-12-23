@@ -512,6 +512,8 @@ mod browser_mse_buffer_tests;
 #[cfg(test)]
 mod browser_media_play_tests;
 #[cfg(test)]
+mod browser_media_frame_tests;
+#[cfg(test)]
 mod browser_anim_event_tests;
 #[cfg(test)]
 mod browser_elements_tests;
