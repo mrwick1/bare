@@ -809,8 +809,9 @@ enum Part {
     Slash,
     /// `url(...)`: the number of the address (`urls::intern`; 0 when it was not kept).
     Url(u32),
-    /// An image that we do not draw: `linear-gradient(...)`, `image-set(...)`. It is `none` for the image properties.
-    Gradient,
+    /// A gradient: the place of its `Grid::Gradient` in `Side::grids`. `None` is an image that we do not draw (`image-set(...)`, or a
+    /// gradient that we cannot read): it is `none` for the image properties.
+    Gradient(Option<u32>),
     /// Something that is wrong in every property: a bad color (`#ff`, `rgb(1,2)`), or a `!` or other mark with no meaning.
     Bad,
     /// Anything else that may be good: a string, a url, a comma, a name that we do not know, a function that we do not know.
@@ -849,7 +850,7 @@ impl Parts {
                     Some(expr) => { let i = side.deferred.len() as u32; side.deferred.push(Deferred::Color(expr)); Part::ColorExpr(i) }
                 },
                 Token::Function(name) if calc::is_calc(&name) || calc::is_math(&name) => read_calc(&name, &mut tokens, &mut side.calcs),
-                Token::Function(name) => picture_function(&name, &mut tokens),
+                Token::Function(name) => picture_function(&name, &mut tokens, side),
                 Token::Url(address) => Part::Url(crate::urls::intern(address.trim())),
                 Token::Comma => {
                     parts.layer = parts.layer.min(parts.len);
@@ -941,12 +942,43 @@ fn read_url(tokens: &mut Tokens<'_>) -> Part {
 
 /// A function that no other property reads: `url(...)`, a gradient or `image-set(...)` are pictures, the others are skipped.
 #[inline(never)]
-fn picture_function(name: &str, tokens: &mut Tokens<'_>) -> Part {
+fn picture_function(name: &str, tokens: &mut Tokens<'_>, side: &mut Side) -> Part {
     if name.eq_ignore_ascii_case("url") {
         return read_url(tokens);
     }
-    skip_block(tokens);
-    if is_gradient(name) { Part::Gradient } else { Part::Other }
+    if !is_gradient(name) {
+        skip_block(tokens);
+        return Part::Other;
+    }
+    Part::Gradient(crate::gradient::read(name, tokens).map(|g| {
+        side.grids.push(crate::grid::Grid::Gradient(Box::new(g)));
+        side.grids.len() as u32 - 1
+    }))
+}
+
+/// `calc()`, `min()` and the like as a sum of units. `None` for a number, or for a `min()` or `max()` that waits for layout.
+pub(crate) fn read_linear(name: &str, tokens: &mut Tokens<'_>) -> Option<Linear> {
+    let mut calcs = Vec::new();
+    let length = match read_calc(name, tokens, &mut calcs) {
+        Part::Length(Length::Calc(i)) => return calcs.get(i as usize).copied().filter(|l| !calc::is_tree(*l)),
+        Part::Length(l) => l,
+        Part::Percent(p) => Length::Percent(p),
+        _ => return None,
+    };
+    let mut out = [0.0; 8];
+    let (slot, x) = match length {
+        Length::Px(x) => (0, x),
+        Length::Em(x) => (1, x),
+        Length::Rem(x) => (2, x),
+        Length::Vw(x) => (3, x),
+        Length::Vh(x) => (4, x),
+        Length::Vmin(x) => (5, x),
+        Length::Vmax(x) => (6, x),
+        Length::Percent(x) => (7, x),
+        Length::Calc(_) => return None,
+    };
+    out[slot] = x;
+    Some(Linear(out))
 }
 
 /// `linear-gradient`, `radial-gradient`, `conic-gradient`, their `repeating-` forms, and `image-set`.
@@ -957,7 +989,7 @@ fn is_gradient(name: &str) -> bool {
 }
 
 /// Read to the end of the block that was just opened. A stack of depth only: a deep `((((` cannot overflow the call stack.
-fn skip_block(tokens: &mut Tokens<'_>) {
+pub(crate) fn skip_block(tokens: &mut Tokens<'_>) {
     let mut depth = 1u32;
     while depth > 0 {
         match tokens.next() {
@@ -1474,10 +1506,11 @@ const MASK: Layer = Layer {
     color: None,
 };
 
-/// The image of a layer: a `url()` is its number, `none` and an image that we do not draw (a gradient) are `none`.
+/// The image of a layer: a `url()` is its number, a gradient is its list, `none` and an image that we do not draw are `none`.
 fn image(part: Part) -> Option<Value> {
     match part {
-        Part::Keyword(Keyword::None) | Part::Gradient | Part::Url(0) => Some(Value::Keyword(Keyword::None)),
+        Part::Keyword(Keyword::None) | Part::Gradient(None) | Part::Url(0) => Some(Value::Keyword(Keyword::None)),
+        Part::Gradient(Some(i)) => Some(Value::Grid(i)),
         Part::Url(id) => Some(Value::Number(id as f32)),
         _ => Option::None,
     }
@@ -1595,7 +1628,7 @@ fn layer_shorthand(slice: &[Part], later: &[Part], l: &Layer, emit: &mut dyn FnM
             Part::Color(c) if color.is_some() => color = Some(Value::Color(c)),
             Part::ColorExpr(i) if color.is_some() => color = Some(Value::ColorExpr(i)),
             Part::Keyword(K::CurrentColor) if color.is_some() => color = Some(Value::Keyword(K::CurrentColor)),
-            Part::Keyword(K::None) | Part::Gradient | Part::Url(_) => img = image(part).unwrap_or(img),
+            Part::Keyword(K::None) | Part::Gradient(_) | Part::Url(_) => img = image(part).unwrap_or(img),
             Part::Keyword(K::Repeat | K::NoRepeat | K::RepeatX | K::RepeatY) => {
                 if rep_len == 2 {
                     return false;
@@ -1637,6 +1670,8 @@ fn layer_shorthand(slice: &[Part], later: &[Part], l: &Layer, emit: &mut dyn FnM
     if let (Some(p), Some(c)) = (l.color, color) {
         emit(p, c);
     }
+    // A gradient as a mask is not drawn yet.
+    let img = if l.color.is_none() && matches!(img, Value::Grid(_)) { Value::Keyword(K::None) } else { img };
     emit(l.image, img);
     {
         let [px, py] = pos.unwrap_or([Value::Length(Length::Percent(0.0)); 2]);
@@ -1904,7 +1939,9 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
             Part::Keyword(k @ (K::None | K::CurrentColor)) => Some(Value::Keyword(k)),
             _ => Option::None,
         },
-        BackgroundImage | MaskImage => image(part),
+        BackgroundImage => image(part),
+        // A gradient as a mask is not drawn yet.
+        MaskImage => image(if let Part::Gradient(_) = part { Part::Gradient(None) } else { part }),
         BackgroundSizeX | MaskSizeX => size_values(&[part]).map(|v| v[0]),
         BackgroundSizeY | MaskSizeY => match part {
             Part::Keyword(K::Auto) => Some(Value::Keyword(K::Auto)),
@@ -2529,7 +2566,7 @@ mod tests {
         assert_eq!(parse("background", "#ff"), vec![]);
         assert_eq!(parse("background", "1px solid red"), vec![]);
         assert_eq!(parse("background", "red 10"), vec![]);
-        assert_eq!(parse("background", "linear-gradient(red, blue)")[..2], [(BackgroundColor, Value::Color(Color::TRANSPARENT)), (BackgroundImage, none)]);
+        assert_eq!(parse("background", "image-set(a.png 1x)")[..2], [(BackgroundColor, Value::Color(Color::TRANSPARENT)), (BackgroundImage, none)]);
     }
 
     #[test]
@@ -2542,8 +2579,8 @@ mod tests {
         assert_eq!(parse("background-image", "url('data:image/svg+xml,<svg a=\"1\"/>')"), [(BackgroundImage, id("data:image/svg+xml,<svg a=\"1\"/>"))]);
         assert_eq!(parse("background-image", "none"), [(BackgroundImage, none)]);
         // An image that is not drawn is `none`, and the other declarations stay.
-        assert_eq!(parse("background-image", "linear-gradient(red, blue)"), [(BackgroundImage, none)]);
-        assert_eq!(parse("background-image", "repeating-radial-gradient(red 0, blue 10px), url(a.png)"), [(BackgroundImage, none)]);
+        assert_eq!(parse("background-image", "image-set(a.png 1x)"), [(BackgroundImage, none)]);
+        assert_eq!(parse("background-image", "image-set(a.png 1x), url(a.png)"), [(BackgroundImage, none)]);
         assert_eq!(parse("background-image", "url(a.png), url(b.png)"), [(BackgroundImage, id("a.png"))]);
         assert_eq!(parse("background-image", "url(\"a,b.png\"), none"), [(BackgroundImage, id("a,b.png"))]);
         assert_eq!(parse("background-image", "bold"), vec![]);

@@ -119,12 +119,16 @@ pub const MASK: Props = Props {
     repeat: Property::MaskRepeat,
 };
 
+/// The longest side of a tile, in pixels.
+const MAX_SIDE: f32 = 16_777_216.0;
+
 /// The size, the start and the repeat of a tile.
 pub type Tile = ((u32, u32), (i32, i32), (bool, bool));
 
 /// The size of the tile, the start of the first tile and the repeat of a picture of `image` pixels in `area` (the positioning area), from
 /// the style. `None` when the tile is empty or too large to draw.
-pub fn geometry(set: &Pictures, p: Props, image: (u32, u32), area: IRect) -> Option<Tile> {
+/// `natural`: the picture has a size of its own. A gradient does not: `image` is the area, and a side that is `auto` is the side of the area.
+pub fn geometry(set: &Pictures, p: Props, image: (u32, u32), area: IRect, natural: bool) -> Option<Tile> {
     let (iw, ih) = (image.0 as f32, image.1 as f32);
     let (aw, ah) = ((area.x1 - area.x0) as f32, (area.y1 - area.y0) as f32);
     if iw < 1.0 || ih < 1.0 {
@@ -143,20 +147,21 @@ pub fn geometry(set: &Pictures, p: Props, image: (u32, u32), area: IRect) -> Opt
     let get = |p: Property| set[p as usize - Property::CORE];
     let (sx, sy) = (get(p.size[0]), get(p.size[1]));
     let (w, h) = match sx {
-        Value::Keyword(k @ (Keyword::Cover | Keyword::Contain)) => {
+        Value::Keyword(k @ (Keyword::Cover | Keyword::Contain)) if natural => {
             let (kx, ky) = (aw / iw, ah / ih);
             let s = if k == Keyword::Cover { kx.max(ky) } else { kx.min(ky) };
             (iw * s, ih * s)
         }
         _ => match (len(sx, aw), len(sy, ah)) {
             (Some(w), Some(h)) => (w, h),
-            (Some(w), None) => (w, w * ih / iw),
-            (None, Some(h)) => (h * iw / ih, h),
+            (Some(w), None) => (w, if natural { w * ih / iw } else { ih }),
+            (None, Some(h)) => (if natural { h * iw / ih } else { iw }, h),
             (None, None) => (iw, ih),
         },
     };
-    let (tw, th) = (w.round(), h.round());
-    if !(tw >= 1.0 && th >= 1.0) || (tw as u64) * (th as u64) > MAX_TILE || tw > 65536.0 || th > 65536.0 {
+    // A gradient has no size limit of its own. The clamp keeps the pixel math inside `i32`.
+    let (tw, th) = (w.round().clamp(0.0, MAX_SIDE), h.round().clamp(0.0, MAX_SIDE));
+    if !(tw >= 1.0 && th >= 1.0) || natural && ((tw as u64) * (th as u64) > MAX_TILE || tw > 65536.0 || th > 65536.0) {
         return None;
     }
     let at = |v: Value, free: f32| len(v, free).unwrap_or(0.0).round() as i32;

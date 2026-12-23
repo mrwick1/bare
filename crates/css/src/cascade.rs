@@ -2898,8 +2898,9 @@ impl Styles {
             // The one picture property that layout reads: a bar takes room.
             return Change::Layout;
         }
-        // The other picture properties are paint only, and a set has the same number when its values are equal.
-        let mut out = if p == q { Change::Same } else { Change::Paint };
+        // The other picture properties are paint only, and a set has the same number when its values are equal. A list in a set (a
+        // gradient, shadows) is a number too, so two cascades can give one number to two lists.
+        let mut out = if p != q || (p != 0 && picture_values(p).iter().any(|&v| matches!(v, Value::Grid(i) if self.grids[i as usize] != new.grids[i as usize]))) { Change::Paint } else { Change::Same };
         for (i, &p) in Property::ALL[..Property::CORE].iter().enumerate() {
             let (u, v) = (x[i], y[i]);
             let same = match (u, v) {

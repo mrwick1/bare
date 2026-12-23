@@ -1,0 +1,13 @@
+<!doctype html>
+<style>
+body { margin: 0; background: #fff }
+div { position: absolute; width: 100px; height: 100px }
+#linear { left: 0; top: 0; background: linear-gradient(to right, red, blue) }
+#repeating-linear { left: 100px; top: 0; background: repeating-linear-gradient(90deg, red 0 10px, blue 10px 20px) }
+#radial { left: 200px; top: 0; background: radial-gradient(circle closest-side, red 50%, blue 50%) }
+#repeating-radial { left: 300px; top: 0; background: repeating-radial-gradient(circle, red 0 10px, blue 10px 20px) }
+#conic { left: 400px; top: 0; background: conic-gradient(red 25%, lime 0 50%, blue 0 75%, black 0) }
+#repeating-conic { left: 500px; top: 0; background: repeating-conic-gradient(red 0 45deg, blue 45deg 90deg) }
+</style>
+<div id=linear></div><div id=repeating-linear></div><div id=radial></div>
+<div id=repeating-radial></div><div id=conic></div><div id=repeating-conic></div>
