@@ -14,7 +14,10 @@
 //! stroke is one quad for each segment, plus a join (a disc, a bevel or a miter) at each corner and a cap at each end, all with the same
 //! winding, so that the non-zero rule makes their union. A dashed stroke is cut into open polylines first, and each one gets its caps.
 //!
-//! Not built: `fill-rule`, `fill-opacity`, `stroke-opacity`, `opacity` on a shape, `transform` from a style sheet, `use`, `textPath`, a style on a `tspan`, `image`,
+//! `opacity` (the attribute or the cascade) of each element from the shape up to the `<svg>`, and `fill-opacity` or `stroke-opacity` (the
+//! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity` fades each of its shapes apart, not as one layer.
+//!
+//! Not built: `fill-rule`, `transform` from a style sheet, `use`, `textPath`, a style on a `tspan`, `image`,
 //! paint servers (`url(#a)`), `preserveAspectRatio` other than the default, `stroke-width` from a style sheet, a unit other than `px` or none.
 
 use crate::display::argb;
@@ -95,7 +98,24 @@ type Out<'a> = &'a mut dyn FnMut(Shape<'_>);
 pub fn draw(doc: &Document, styles: &Styles, root: NodeId, area: (f32, f32, f32, f32), out: Out<'_>) {
     let map = root_map(doc, root, area);
     let mut buf = Vec::new();
-    walk(doc, styles, root, root, map, out, &mut buf);
+    walk(doc, styles, root, root, map, 1.0, out, &mut buf);
+}
+
+/// An `<alpha-value>`: a number or a percentage, clamped to `0..=1`.
+fn alpha(v: &str) -> Option<f32> {
+    let v = v.trim();
+    let n = match v.strip_suffix('%') {
+        Some(p) => p.trim_end().parse::<f32>().ok()? / 100.0,
+        None => v.parse::<f32>().ok()?,
+    };
+    n.is_finite().then(|| n.clamp(0.0, 1.0))
+}
+
+/// The color `c` (`0xAARRGGBB`) with its alpha times `k`, or `None` when nothing shows.
+fn fade(c: Option<u32>, k: f32) -> Option<u32> {
+    let c = c?;
+    let a = ((c >> 24) as f32 * k).round() as u32;
+    (a > 0).then_some(a << 24 | c & 0xff_ffff)
 }
 
 /// Where the user space of the `<svg>` `root` is in the pixel box `(x, y, w, h)`: the `viewBox` fitted in the box.
@@ -257,18 +277,25 @@ fn winding<I: Iterator<Item = (f32, f32)>>(polys: impl Iterator<Item = I>, p: (f
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, map: Map, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
+fn walk(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
     for child in doc.children(node) {
         if !matches!(doc.data(child), NodeData::Element { .. }) {
             continue;
         }
         // A `display:none` element has no style, and nothing inside it is drawn.
         let Some(style) = styles.style(child) else { continue };
-        let paint = paint_of(style);
+        let opacity = opacity
+            * match style.get(Property::Opacity) {
+                Value::Number(n) if n < 1.0 => n,
+                _ => attr(doc, child, "opacity").and_then(alpha).unwrap_or(1.0),
+            };
+        let (fill, stroke) = paint_of(style);
+        let of = |name| nearest(doc, root, child, name).and_then(alpha).unwrap_or(1.0) * opacity;
+        let paint = (fade(fill, of("fill-opacity")), fade(stroke, of("stroke-opacity")));
         let map = attr(doc, child, "transform").and_then(transform).map_or(map, |t| map.then(t));
         let name = doc.element_name(child);
         if name == "g" {
-            walk(doc, styles, root, child, map, out, buf);
+            walk(doc, styles, root, child, map, opacity, out, buf);
             continue;
         }
         if name == "text" {
@@ -839,19 +866,22 @@ fn dash_array(v: &str) -> Vec<f32> {
     list
 }
 
+/// The value of `name` in the `style` attribute or the attributes of `node`, or of the nearest element above it that has it, up to the `<svg>` `root`.
+fn nearest<'a>(doc: &'a Document, root: NodeId, node: NodeId, name: &str) -> Option<&'a str> {
+    let mut n = Some(node);
+    while let Some(e) = n {
+        if let Some(v) = inline(doc, e, name).or_else(|| attr(doc, e, name)) {
+            return Some(v);
+        }
+        n = if e == root { None } else { doc.parent(e) };
+    }
+    None
+}
+
 impl Stroke {
     /// Read the `style` attribute or the attributes of the shape, or of the nearest element above it that has them, up to the `<svg>`.
     fn of(doc: &Document, root: NodeId, node: NodeId, s: f32) -> Stroke {
-        let find = |name: &str| {
-            let mut n = Some(node);
-            while let Some(e) = n {
-                if let Some(v) = inline(doc, e, name).or_else(|| attr(doc, e, name)) {
-                    return Some(v);
-                }
-                n = if e == root { None } else { doc.parent(e) };
-            }
-            None
-        };
+        let find = |name: &str| nearest(doc, root, node, name);
         let word = |name: &str, list: &[&str]| find(name).and_then(|v| list.iter().position(|w| v.trim() == *w)).unwrap_or(0) as u8;
         Stroke {
             half: find("stroke-width").and_then(num).filter(|w| *w >= 0.0).unwrap_or(1.0) * s / 2.0,
