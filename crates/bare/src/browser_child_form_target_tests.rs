@@ -21,8 +21,12 @@ fn lines(url: String) -> Vec<String> {
 }
 
 fn run(method: &str) -> Vec<String> {
+    run_with(method, " src=/empty")
+}
+
+fn run_with(method: &str, src: &str) -> Vec<String> {
     let page = format!(
-        "<iframe name=preview src=/empty></iframe><form method={method} target=preview action=/sink><input name=token value=t1></form>
+        "<iframe name=preview{src}></iframe><form method={method} target=preview action=/sink><input name=token value=t1></form>
          <script>onload = function () {{ document.forms[0].submit(); setTimeout(function () {{ console.log('top ' + location.pathname) }}, 50) }}</script>"
     );
     let srv = serve(move |path| match path.split('?').next().unwrap() {
@@ -42,4 +46,9 @@ fn a_post_to_a_named_iframe_loads_in_the_iframe() {
 #[test]
 fn a_get_to_a_named_iframe_loads_in_the_iframe() {
     assert_eq!(run("get"), ["sink false ?token=t1", "top /"].map(String::from).to_vec());
+}
+
+#[test]
+fn a_post_to_a_blank_named_iframe_loads_in_the_iframe() {
+    assert_eq!(run_with("post", ""), ["sink false ", "top /"].map(String::from).to_vec());
 }
