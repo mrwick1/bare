@@ -619,11 +619,27 @@ impl<E: Eng> Kids<E> {
         let doc = d.doc.borrow();
         let Some(atom) = doc.find_atom("name") else { return false };
         let mut slots = self.slots.borrow_mut();
-        let Some(s) = slots.iter_mut().flatten().find(|s| matches!(s.of, Of::Frame(n) if connected(&doc, n) && doc.attr(n, atom) == Some(name))) else { return false };
-        s.url = url;
-        s.dirty = true;
-        s.body = body;
-        true
+        if let Some(s) = slots.iter_mut().flatten().find(|s| matches!(s.of, Of::Frame(n) if connected(&doc, n) && doc.attr(n, atom) == Some(name))) {
+            s.url = url;
+            s.dirty = true;
+            s.body = body;
+            return true;
+        }
+        // A blank iframe has no slot yet: the reply makes its child page.
+        let mut stack = vec![doc.root()];
+        while let Some(n) = stack.pop() {
+            if doc.is_html(n, "iframe") && doc.attr(n, atom) == Some(name) {
+                let Some(cfg) = self.cfg() else { return false };
+                let lim = cfg.browser;
+                if cfg.depth as usize >= lim.max_child_depth || !cfg.reserve(lim.max_child_pages) {
+                    return false;
+                }
+                slots.push(Some(Slot { of: Of::Frame(n), url, dirty: true, win: None, body }));
+                return true;
+            }
+            stack.extend(doc.children(n));
+        }
+        false
     }
 
     /// The iframe nodes that slots keep: the arena must not reuse them.
