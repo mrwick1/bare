@@ -1515,7 +1515,7 @@ impl Page {
             let mut drawn = Vec::with_capacity(inputs.len());
             for &(n, j) in inputs.iter() {
                 let value = b.input_value(n).unwrap_or_default();
-                let sel = b.input_selection(n);
+                let sel = b.edit_selection(n);
                 let focused = focus == Some(n);
                 let end = sel.filter(|_| focused).map(|s| if s.2 == "backward" { s.0 } else { s.1 });
                 let frag = &f.layout.fragments[j as usize];
