@@ -40,6 +40,12 @@ fn react_prefix_probe_shape() {
     assert_eq!(js(&mut b, "var sb = document.createElement('div').style; ('WebkitAnimation' in sb) + ',' + ('animationend' in sb)"), "false,false");
 }
 
+/// The longhands of a shorthand that `CSSStyleDeclaration` shows: the `background` sizes have no name of their own.
+fn shown(name: &str) -> Option<Vec<bare_css::values::Property>> {
+    use bare_css::values::Property::{BackgroundSizeX, BackgroundSizeY};
+    Some(bare_css::values::all_longhands(name)?.iter().copied().filter(|p| !matches!(p, BackgroundSizeX | BackgroundSizeY)).collect())
+}
+
 fn lim(name: &'static str) -> String {
     format!("limit:{:?}", crate::js_limits::LimitKind::Host(name))
 }
@@ -266,7 +272,7 @@ fn every_property_has_its_own_slot() {
             let r = js(&mut b, &format!("s.cssText = ''; s['{camel}'] = 'inherit'; s.cssText + '|' + s['{camel}'] + '|' + s.getPropertyValue('{css}')"));
             assert_eq!(r, format!("{css}: inherit;|inherit|inherit"), "{camel}");
             let r = js(&mut b, &format!("s.cssText = ''; s.setProperty('{css}', 'initial'); s['{camel}'] + '|' + s.length"));
-            let n = bare_css::values::shorthand_longhands(css).map_or(1, |l| l.len());
+            let n = shown(css).map_or(1, |l| l.len());
             assert_eq!(r, format!("initial|{n}"), "{css}");
         }
     });
@@ -615,7 +621,7 @@ fn lone_surrogates_are_refused_at_every_entry() {
 /// the engine reads back to the same value, and nothing is `Unsupported`.
 #[test]
 fn every_shorthand_splits_into_readable_longhands() {
-    use bare_css::values::{Property, shorthand_longhands};
+    use bare_css::values::Property;
     big(|| {
         let samples: &[(&str, &[&str])] = &[
             ("margin", &["1px", "1px 2px", "1px 2px 3px", "1px 2px 3px 4px", "auto 1em", "inherit", "calc(1px + 2%) 0", "-1cm 2pt"]),
@@ -647,12 +653,12 @@ fn every_shorthand_splits_into_readable_longhands() {
         js(&mut b, A);
         let mut seen = 0;
         for &(name, values) in samples {
-            let longs = shorthand_longhands(name).unwrap_or_else(|| panic!("{name}"));
+            let longs = shown(name).unwrap_or_else(|| panic!("{name}"));
             for v in values {
                 js(&mut b, "s.cssText = ''");
                 let r = js(&mut b, &format!("s.setProperty({name:?}, {v:?}); s.length"));
                 assert_eq!(r, longs.len().to_string(), "{name}: {v}");
-                for p in longs {
+                for p in &longs {
                     let r = js(&mut b, &format!("s.getPropertyValue({:?})", p.name()));
                     assert!(!r.is_empty() && !r.starts_with("unsupported") && !r.starts_with("limit"), "{name}: {v} -> {} = [{r}]", p.name());
                     // The text reads back to a declaration of that one longhand.
@@ -882,3 +888,20 @@ fn prototype_key_order() {
 }
 const EXPECTED_NAMES: usize = 268;
 const COMPUTED_NAMES: usize = 270;
+
+/// OFS-129: the `background` shorthand owns its image longhands too, so a later `backgroundColor` keeps the image.
+#[test]
+fn background_color_after_background_keeps_the_image() {
+    let mut b = at(PAGE);
+    js(&mut b, A);
+    js(&mut b, "s.cssText = ''; s.background = 'url(a.png)'");
+    assert_eq!(js(&mut b, "s.getPropertyValue('background-image') + '|' + s.length"), "url(a.png)|5");
+    js(&mut b, "s.backgroundColor = 'lime'");
+    let cs = "var c = getComputedStyle(a); c.getPropertyValue('background-image') + '|' + c.backgroundColor";
+    assert_eq!(js(&mut b, cs), "url(\"a.png\")|rgb(0, 255, 0)");
+    let css = js(&mut b, "s.cssText");
+    assert!(css.contains("background-image: url(a.png)") && css.contains("background-color: lime") && !css.contains("size"), "{css}");
+    // A size has no longhand text, so the cascade keeps it from the shorthand.
+    js(&mut b, "s.cssText = ''; s.background = 'url(b.png) 0 0 / 10px 20px'; s.backgroundColor = 'red'");
+    assert_eq!(js(&mut b, "getComputedStyle(a).getPropertyValue('background-image') + '|' + s.length"), "url(\"b.png\")|5");
+}

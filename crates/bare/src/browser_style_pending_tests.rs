@@ -96,3 +96,17 @@ fn wrapping_style_changes_relayout_the_real_element() {
     run(&mut b, "var a = document.getElementById('a'); a.style.cssText = 'width:200px;font-size:14px;line-height:20px;font-family:monospace'; a.textContent = 'x'.repeat(120); var before = a.getBoundingClientRect().height; a.style.overflowWrap = 'anywhere'; before + '|' + a.getBoundingClientRect().height", "20|120");
     run(&mut b, "a.style.overflowWrap = 'normal'; a.style.wordBreak = 'break-all'; a.getBoundingClientRect().height", "120");
 }
+
+/// OFS-129: a `background` that loses its color keeps its sizes for the cascade, though they have no text.
+#[test]
+fn background_keeps_its_hidden_sizes() {
+    let lim = Lim { bytes: 10000, decls: 100 };
+    let mut charge = |_| Ok::<(), crate::eng::Fault<crate::eng_new::New>>(());
+    let mut list = parse("background: url(b.png) 0 0 / 10px 20px", lim, &mut charge).ok().unwrap();
+    let mut out = String::new();
+    assert!(matches!(set(&mut list, "background-color", "red", false, lim, &mut out, &mut charge), Ok(true)));
+    let s = serialize(&list, lim, &mut out, &mut charge).ok().unwrap();
+    assert!(s.pending && !out.contains("size"), "{out}");
+    let bg = inputs(&list).into_iter().find(|d| d.name == "background").expect("the shorthand stays");
+    assert!(!(bg.mask & bit(Property::BackgroundSizeX)).is_empty() && (bg.mask & bit(Property::BackgroundColor)).is_empty());
+}
