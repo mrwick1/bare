@@ -188,9 +188,9 @@ impl Media {
         let wake: audio::Wake = std::sync::Arc::new(move || {
             let _ = w.send(&[0]);
         });
-        // 200 ms of each: the call thread takes 20 ms frames as they come; a full ring drops samples.
-        let (mic_tx, mic) = ring::Ring::new(9600);
-        let (speaker, play_rx) = ring::Ring::new(9600);
+        // About 340 ms each (a power of two): the call thread takes 20 ms frames as they come; a full ring drops samples.
+        let (mic_tx, mic) = ring::Ring::new(16_384);
+        let (speaker, play_rx) = ring::Ring::new(16_384);
         let capture = a.capture(None, mic_tx, wake.clone())?;
         let playback = a.playback(None, play_rx, wake)?;
         Ok(Media { _audio: a, _capture: capture, _playback: playback, mic, speaker, encoder: opus::Encoder::new()? })
@@ -340,7 +340,8 @@ impl CallThread {
 
     /// Open or close the sound as the calls need it, and send each captured 20 ms frame on every connected call.
     fn media_step(&mut self) {
-        let want = self.filter.permitted && self.conns.iter_mut().any(|c| c.connected && c.pc.get_senders().next().is_some());
+        // A test filter (`allow_all`) never opens the sound of the machine.
+        let want = self.filter.permitted && !self.filter.allow_all && self.conns.iter_mut().any(|c| c.connected && c.pc.get_senders().next().is_some());
         if !want {
             self.media = None;
             return;
