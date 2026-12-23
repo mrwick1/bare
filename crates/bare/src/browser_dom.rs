@@ -83,6 +83,7 @@ fn chain_backtracking(compounds: &[Compound]) -> u32 {
     let own = compounds.iter().take(n.saturating_sub(1)).filter(|c| matches!(c.combinator, Combinator::Descendant | Combinator::Later)).count() as u32;
     let inner = compounds.iter().flat_map(|c| &c.simples).map(|x| match x {
         Simple::Complex(c) => c.args.iter().map(|a| chain_backtracking(a)).max().unwrap_or(0),
+        Simple::Has(h) => 1 + h.args.iter().map(|a| chain_backtracking(a)).max().unwrap_or(0),
         _ => 0,
     });
     own + inner.max().unwrap_or(0)
@@ -112,6 +113,12 @@ fn chain_work(doc: &Document, depth: usize, compounds: &[Compound]) -> u64 {
                 inner = inner.saturating_add(chain_work(doc, depth, a));
             }
         }
+        // `:has()` tries each argument on each element below (or after) the element.
+        if let Simple::Has(h) = x {
+            for a in &h.args {
+                inner = inner.saturating_add((doc.len() as u64).saturating_mul(chain_work(doc, depth, a)));
+            }
+        }
     }
     cost.saturating_mul(inner)
 }
@@ -122,6 +129,7 @@ fn needs_places(s: &Selector) -> bool {
             Simple::Nth(_) => true,
             Simple::Not(v) | Simple::Is(v) => v.iter().flatten().any(simple),
             Simple::Complex(c) => c.args.iter().flatten().flat_map(|c| &c.simples).any(simple),
+            Simple::Has(h) => h.args.iter().flatten().flat_map(|c| &c.simples).any(simple),
             _ => false,
         }
     }

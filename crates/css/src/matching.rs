@@ -187,7 +187,30 @@ fn simple_matches(doc: &Document, el: NodeId, simple: &Simple) -> bool {
         Simple::Is(args) => args.iter().any(|simples| compound_matches(doc, el, simples)),
         Simple::Not(args) => !args.iter().any(|simples| compound_matches(doc, el, simples)),
         Simple::Complex(c) => complex_matches(doc, el, c),
+        Simple::Has(h) => has_matches(doc, el, h),
     }
+}
+
+/// `:has()`: an element below `el` (or after it, for `+` and `~`) matches an argument whose last compound is `el` itself (`Has::anchor`).
+/// It walks the subtree of `el`: the cost is the size of the subtree for each element that reaches this test.
+#[cold]
+#[inline(never)]
+fn has_matches(doc: &Document, el: NodeId, h: &crate::selector::Has) -> bool {
+    let old = h.anchor.replace(Some(el));
+    let mut stack: Vec<NodeId> = doc.children(el).collect();
+    if h.sibling {
+        stack.extend(std::iter::successors(doc.next_sibling(el), |&n| doc.next_sibling(n)));
+    }
+    let mut found = false;
+    while let Some(n) = stack.pop() {
+        if is_element(doc, n) && h.args.iter().any(|a| matches_from::<true>(doc, n, a)) {
+            found = true;
+            break;
+        }
+        stack.extend(doc.children(n));
+    }
+    h.anchor.set(old);
+    found
 }
 
 /// `:not()` or `:is()` with complex arguments. Each argument tests `el` with its first compound, then walks up or back from it, as in `matches`.

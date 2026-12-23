@@ -42,3 +42,5 @@ pub mod urls;
 pub mod values;
 pub mod var;
 // `pub mod` makes the module visible to other crates: `bare_css::tokenizer`.
+#[cfg(test)]
+mod matching_has_tests;
