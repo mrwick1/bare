@@ -886,7 +886,7 @@ pub(crate) fn create_object_url<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Lo
     need::<E>(s, a, 1, "createObjectURL' on 'URL")?;
     let v = arg_s::<E>(s, a, 0);
     let blob = match obj_id::<E>(s, v) {
-        Some(o) if d.web.s.borrow().blobs.contains_key(&o) => o,
+        Some(o) if d.web.s.borrow().blobs.contains_key(&o) || crate::browser_mse::is_ms(d, o) => o,
         _ => return Err(s.type_error("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.")),
     };
     if d.web.s.borrow().urls.len() >= MAX_URLS {
@@ -923,6 +923,11 @@ pub(crate) fn blob_url_read<E: Eng>(d: &Dom<E>, url: &str) -> Option<(Vec<u8>, S
     let s = d.web.s.borrow();
     let b = s.blobs.get(s.urls.get(url.trim_matches(|c: char| c <= ' ').split('#').next()?)?)?;
     Some((b.bytes.to_vec(), b.ty.clone()))
+}
+
+/// The object under the `blob:` URL `url`: a Blob or a `MediaSource`.
+pub(crate) fn blob_url_obj<E: Eng>(d: &Dom<E>, url: &str) -> Option<E::Obj> {
+    d.web.s.borrow().urls.get(url.trim_matches(|c: char| c <= ' ').split('#').next()?).copied()
 }
 
 /// The shared bytes of the Blob under the `blob:` URL `url` (no copy). For a picture (`browser_img.rs`, `images.rs`).

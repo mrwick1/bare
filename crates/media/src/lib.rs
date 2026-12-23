@@ -374,6 +374,7 @@ impl Drop for AudioDecoder {
     }
 }
 
+pub mod mime;
 pub mod mp4;
 pub mod webm;
 mod audio_out;
@@ -387,3 +388,5 @@ mod audio_decode_tests;
 mod mp4_tests;
 #[cfg(test)]
 mod webm_tests;
+#[cfg(test)]
+mod mime_tests;

@@ -119,6 +119,8 @@ mod profile_hsts_first_tests;
 #[cfg(test)]
 mod shell_keys_tests;
 #[cfg(test)]
+mod shell_keys_paste_tests;
+#[cfg(test)]
 mod shell_modes_tests;
 #[cfg(test)]
 mod paint_trace_tests;
@@ -309,6 +311,7 @@ mod browser_web_navigator_tests;
 #[cfg(test)]
 mod resources_fetch_metadata_tests;
 mod browser_broadcast;
+mod browser_mse;
 mod browser_perf;
 mod browser_html;
 mod browser_html_members;
@@ -496,6 +499,10 @@ mod browser_img_tests;
 mod images_blob_url_tests;
 #[cfg(test)]
 mod browser_media_tests;
+#[cfg(test)]
+mod browser_chardata_ifaces_tests;
+#[cfg(test)]
+mod browser_mse_source_tests;
 #[cfg(test)]
 mod browser_elements_tests;
 #[cfg(test)]
