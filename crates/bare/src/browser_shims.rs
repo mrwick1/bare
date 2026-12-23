@@ -40,7 +40,7 @@ const SHIMS: [(&[&str], &str, &str); 15] = [
 ];
 
 /// The globals of `shims/webrtc.js`, with `BARE_WEBRTC=1` only (`browser_webrtc.rs`).
-const WEBRTC_NAMES: [&str; 11] = ["RTCPeerConnection", "RTCSessionDescription", "RTCIceCandidate", "MediaStream", "MediaStreamTrack", "RTCRtpSender", "RTCRtpReceiver", "RTCRtpTransceiver", "RTCDataChannel", "MediaDevices", "RTCStatsReport"];
+const WEBRTC_NAMES: [&str; 24] = ["RTCPeerConnection", "RTCSessionDescription", "RTCIceCandidate", "MediaStream", "MediaStreamTrack", "RTCRtpSender", "RTCRtpReceiver", "RTCRtpTransceiver", "RTCDataChannel", "MediaDevices", "RTCStatsReport", "BaseAudioContext", "AudioContext", "AudioNode", "AudioParam", "AudioDestinationNode", "GainNode", "AnalyserNode", "AudioBufferSourceNode", "MediaStreamAudioSourceNode", "MediaStreamAudioDestinationNode", "AudioBuffer", "AudioWorklet", "AudioWorkletNode"];
 
 /// The globals of `shims/streams.js`. `crates/js/src/heap.rs` (`browser_name`) lists the same names.
 const STREAM_NAMES: [&str; 9] = ["WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController", "TextDecoderStream", "TextEncoderStream", "ByteLengthQueuingStrategy", "CountQueuingStrategy"];
