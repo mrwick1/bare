@@ -322,6 +322,8 @@ mod browser_wasm_tests;
 #[cfg(test)]
 mod browser_wasm_streaming_tests;
 #[cfg(test)]
+mod browser_string_index_tests;
+#[cfg(test)]
 mod browser_wasm_memory_tests;
 #[cfg(test)]
 mod browser_wasm_clone_tests;
