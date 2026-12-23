@@ -297,6 +297,7 @@ dependencies = [
 name = "bare-rtc"
 version = "0.1.0"
 dependencies = [
+ "bare-os",
  "bytes",
  "rtc",
  "rustix",
