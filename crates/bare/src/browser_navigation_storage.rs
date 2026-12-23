@@ -29,8 +29,7 @@
 //! open. `Object.keys` and `for in` do not list a name that the prototype chain hides (Chrome lists it, except an accessor such as
 //! `length`). Two `Browser`s share a live area only through a shared `WebStorage` (`new_session`, `share`). A write of a script to
 //! `localStorage` queues a `storage` event in every other page that shares the area (`notify`); the page fires it on `window` at its
-//! next turn (`Dom::deliver_storage`). The event is a plain `Event` with own `key`, `oldValue`, `newValue`, `url` and `storageArea`
-//! (no `StorageEvent` class). `sessionStorage` fires none.
+//! next turn (`Dom::deliver_storage`). The event is a `StorageEvent` (`browser_storage_event.rs`). `sessionStorage` fires none.
 //! Without a document URL a read finds nothing and a write is `Unsupported`.
 
 use crate::eng::{Eng, Fault, Ops};
@@ -636,7 +635,8 @@ impl<E: Eng> Dom<E> {
                 let (key, old, new) = (text(&c.key)?, text(&c.old)?, text(&c.new)?);
                 let url = self.js_str(it, &c.url)?;
                 let area = run::<E, _>(it, |s| { let l = area_get(self, s, false)?; Ok(obj_id::<E>(s, l)) })?.map_or(E::null(), E::obj_raw);
-                self.fire_window(it, "storage", &[("key", key), ("oldValue", old), ("newValue", new), ("url", url), ("storageArea", area)])
+                let e = crate::browser_storage_event::build(self, it, "storage", [false; 3], [key, old, new, url, area])?;
+                self.dispatch(it, Target::Window, e).map(|_| ())
             });
             match r {
                 Ok(()) => turn.work += 1,
