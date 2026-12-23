@@ -25,6 +25,8 @@ struct Opus {
     decoder_destroy: unsafe extern "C" fn(P),
 }
 
+// The field of each `transmute` gives its target type.
+#[allow(clippy::missing_transmute_annotations)]
 fn opus() -> Option<&'static Opus> {
     static L: OnceLock<Option<Opus>> = OnceLock::new();
     L.get_or_init(|| {
