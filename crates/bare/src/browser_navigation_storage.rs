@@ -11,8 +11,9 @@
 //! Caps (`StorageLimits`), all checked before anything grows:
 //! - one origin may hold `max_origin_units` UTF-16 units (keys plus values): `QuotaExceededError`, which a script can
 //!   catch, as in a browser. The write is not done;
-//! - `max_origins`, `max_entries` per origin and `max_total_units` over all origins: `Limit` (a sandbox bound, not a
-//!   browser behavior).
+//! - `max_entries` per origin and `max_total_units` over all origins: `Limit` (a sandbox bound, not a browser behavior);
+//! - `max_origins`: a new origin evicts the origin written least recently, as a browser evicts under storage pressure. A
+//!   profile loads its origins in name order, so after a load that order is the write order.
 //!
 //! Named properties (WebIDL `getter`, `setter`, `deleter` of `Storage`; checked against Chrome 155 in
 //! `tools/fixtures/ui/storage-cases.txt`): `localStorage.token` is `getItem('token')`, `localStorage.token = v` is `setItem`, `delete`
@@ -65,6 +66,8 @@ type Item = (Box<[u16]>, Box<[u16]>);
 struct Area {
     items: Vec<Item>,
     units: usize,
+    /// The `rev` of the last write. The least recent origin goes first when a new origin needs a slot.
+    used: u64,
 }
 
 /// How many `storage` events wait for one page. Later ones are dropped: a page that never runs a turn costs no more memory.
@@ -374,12 +377,7 @@ impl WebStorage {
                 let pos = a.items.iter().position(|(k, _)| **k == *key);
                 (pos, pos.map_or(0, |p| a.items[p].0.len() + a.items[p].1.len()), a.units, a.items.len())
             }
-            None => {
-                if areas.by_origin.len() >= lim.max_origins {
-                    return Err(StoreError::Limit("storage-origins"));
-                }
-                (None, 0, 0, 0)
-            }
+            None => (None, 0, 0, 0),
         };
         if let Some(p) = pos {
             if *areas.by_origin[origin].items[p].1 == *value {
@@ -395,7 +393,18 @@ impl WebStorage {
         if areas.total - old_units + new_units > lim.max_total_units {
             return Err(StoreError::Limit("storage-total"));
         }
+        // A full store evicts the origin written least recently, as a browser evicts under storage pressure. A long-lived
+        // profile must not refuse every new site.
+        if !areas.by_origin.contains_key(origin) && areas.by_origin.len() >= lim.max_origins {
+            let Some(old) = areas.by_origin.iter().min_by_key(|(_, a)| a.used).map(|(o, _)| o.clone()) else {
+                return Err(StoreError::Limit("storage-origins"));
+            };
+            let gone = areas.by_origin.remove(&old).map_or(0, |a| a.units);
+            areas.total -= gone;
+        }
+        let used = areas.rev + 1;
         let a = areas.by_origin.entry(origin.to_string()).or_default();
+        a.used = used;
         match pos {
             Some(p) => a.items[p].1 = value.into(),
             None => a.items.push((key.into(), value.into())),
@@ -838,11 +847,29 @@ mod state_tests {
     }
 
     #[test]
-    fn storage_state_import_over_the_limit_is_an_error() {
+    fn storage_state_import_over_the_origin_limit_keeps_the_last_origins() {
         let t = WebStorage::new(StorageLimits { max_origins: 1, ..StorageLimits::default() });
         let f = filled();
         f.set_item(false, "https://c.test", "k", "v").unwrap();
         let st = f.export();
-        assert_eq!(t.import(&st), Err(StoreError::Limit("storage-origins")));
+        assert_eq!(t.import(&st), Ok(()));
+        assert_eq!(t.export().local, vec![("https://c.test".to_string(), vec![("k".to_string(), "v".to_string())])]);
+    }
+
+    #[test]
+    fn a_new_origin_in_a_full_store_evicts_the_least_recently_written_one() {
+        let t = WebStorage::new(StorageLimits { max_origins: 2, ..StorageLimits::default() });
+        t.set_item(false, "https://a.test", "k", "1").unwrap();
+        t.set_item(false, "https://b.test", "k", "1").unwrap();
+        t.set_item(false, "https://a.test", "k", "2").unwrap();
+        assert_eq!(t.set_item(false, "https://c.test", "k", "1"), Ok(()));
+        assert_eq!(t.get_item(false, "https://b.test", "k"), None);
+        assert_eq!(t.get_item(false, "https://a.test", "k").as_deref(), Some("2"));
+        assert_eq!((t.origin_count(false), t.total_units(false)), (2, 4));
+        // A write that fails for another bound evicts nothing.
+        let u = WebStorage::new(StorageLimits { max_origins: 1, max_origin_units: 4, ..StorageLimits::default() });
+        u.set_item(false, "https://a.test", "k", "1").unwrap();
+        assert_eq!(u.set_item(false, "https://b.test", "k", "12345"), Err(StoreError::Quota));
+        assert_eq!(u.get_item(false, "https://a.test", "k").as_deref(), Some("1"));
     }
 }
