@@ -39,3 +39,13 @@ Machine: archMachine, load average about 12 during the runs. 3 runs of 30 s each
 | `rtc` + `ring`, `RTCP=1` | 115.3M, 115.4M, 115.8M | 7.2M | 3.6M | 6.6 MiB |
 
 `str0m` sends RTCP by default and costs 4.7M per second. `rtc` with RTCP stays cheaper.
+
+## Draft 4: binary size with LTO
+
+Stripped sizes, archMachine. `RTCP=1`, 3 runs of 30 s.
+
+| Profile | `base-loop` | `rtc-loop` | Growth | Instructions | Peak |
+| --- | --- | --- | --- | --- | --- |
+| release (no LTO) | 391,800 | 5,397,232 | +5.0 MB | 115.3M, 115.4M, 115.8M | 6.6 MiB |
+| fat LTO, cgu 1, opt 3 | 351,512 | 4,288,616 | +3.9 MB | 97.7M, 97.8M, 97.7M | 6.2 MiB |
+| fat LTO, cgu 1, opt s | 333,272 | 3,332,984 | +3.0 MB | 108.0M, 108.1M, 107.9M | 5.4 MiB |
