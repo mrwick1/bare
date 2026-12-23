@@ -1,5 +1,8 @@
 //! Networking: turn a URL into the bytes of a page.
 
+pub mod adprune;
+#[cfg(test)]
+mod adprune_tests;
 pub mod blocklist;
 pub mod capture;
 #[cfg(test)]
