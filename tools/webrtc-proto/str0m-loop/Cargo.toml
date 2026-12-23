@@ -1,0 +1,20 @@
+[package]
+name = "str0m-loop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Not a member of the Bare workspace.
+[workspace]
+
+[features]
+default = ["rust-crypto"]
+rust-crypto = ["str0m/rust-crypto"]
+openssl = ["str0m/openssl"]
+aws-lc = ["str0m/aws-lc-rs"]
+
+[dependencies]
+str0m = { version = "=0.26.0", default-features = false }
+
+[profile.release]
+strip = true
