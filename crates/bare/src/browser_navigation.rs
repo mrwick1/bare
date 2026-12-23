@@ -496,7 +496,8 @@ impl<E: Eng> Dom<E> {
 
     /// A form submission: load `action` (an empty one is the document URL) with `query` in the URL (`GET`) or as the body (`POST`).
     /// An action that is not an http(s) URL does nothing.
-    pub(crate) fn submit_navigation(&self, it: &mut E::Vm, action: &str, post: bool, query: &str, body: Option<Body>) -> R<E, ()> {
+    /// `target` is the browsing context name of the form: a frame of this page with that name loads the reply (`Kids::submit_to`).
+    pub(crate) fn submit_navigation(&self, it: &mut E::Vm, action: &str, post: bool, query: &str, body: Option<Body>, target: &str) -> R<E, ()> {
         let cur = self.cur_rec()?;
         let rec = if action.is_empty() {
             cur.clone()
@@ -513,17 +514,24 @@ impl<E: Eng> Dom<E> {
         }
         let mut href = rec.href();
         href.truncate(href.find('#').unwrap_or(href.len()));
+        let frame = !target.is_empty() && !target.starts_with('_');
         if post {
+            let body = body.unwrap_or_else(|| Body { content_type: "application/x-www-form-urlencoded".into(), bytes: query.as_bytes().to_vec() });
+            if frame && self.kids.submit_to(self, target, href.clone(), Some(Body { content_type: body.content_type.clone(), bytes: body.bytes.clone() })) {
+                return Ok(());
+            }
             if self.nav.s.borrow().requests.len() >= self.nav.lim.get().max_requests {
                 return Err(self.lim("nav-requests"));
             }
-            let body = body.unwrap_or_else(|| Body { content_type: "application/x-www-form-urlencoded".into(), bytes: query.as_bytes().to_vec() });
             self.nav.s.borrow_mut().requests.push_back(NavigationRequest { kind: NavigationKind::Assign, url: href, from: cur.href(), body: Some(body) });
             return Ok(());
         }
         href.truncate(href.find('?').unwrap_or(href.len()));
         href.push('?');
         href.push_str(query);
+        if frame && self.kids.submit_to(self, target, href.clone(), None) {
+            return Ok(());
+        }
         match nu::parse(&href, None) {
             Ok(new) => self.navigate(it, new, false),
             Err(UErr::Gate(w)) => Err(Fault::Unsupported(w)),
