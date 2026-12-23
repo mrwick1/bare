@@ -2489,3 +2489,11 @@ Design: `docs/internal/iframe-snapshot.md`, option C. Trigger: a same-origin fra
 - After an `act` on a ref of a frame, the reply holds the diff of that frame, not of the top page.
 - Choices that the design left open: refs and frame names as above; the full child outline (no diff) under an iframe line; one temporary `Page` for each call (no layout cache). A click goes to the child page in the coordinates of the child viewport. It does not check that the iframe is in view in the parent.
 - Not built: a `display:none` frame has no line (the walk skips it, as any hidden element), so it cannot be named; the line of a frame over the limit; the hit test through the parent and the scroll of the iframe into view; a note on the top diff when a frame changed.
+
+## A full localStorage evicts the least recently written origin (2026-12-23)
+Trigger: the beta ticket OFS-131. A profile keeps `localStorage` across runs. After 64 origins, the first write of each new site failed with `QuotaExceededError` (`storage-origins`). A site that does not catch it showed its error page.
+- A new origin in a full store now evicts the origin with the oldest write. A browser evicts under storage pressure too. The write of the new origin then succeeds.
+- An origin that fails for another bound (`storage-entries`, the origin quota, `storage-total`) evicts nothing.
+- Only a write counts as a use. A read does not move an origin.
+- A profile loads its origins in name order. After a load, that order is the write order until the next write.
+- This changes the `storage-origins` part of the entry of 2026-11-12. `sessionStorage` follows the same rule.

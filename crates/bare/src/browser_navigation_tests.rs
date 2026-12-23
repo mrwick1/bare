@@ -697,24 +697,28 @@ fn storage_quota_and_bounds() {
         assert_eq!(js(&mut b, "localStorage.setItem('c', '1'); try { localStorage.setItem('d', '2') } catch (e) { e.name + ':' + e.message }"), "QuotaExceededError:Failed to execute 'setItem' on 'Storage': Setting the value of 'd' exceeded the quota (bare bound storage-entries).");
         assert_eq!(js(&mut b, "try { localStorage.d = '2' } catch (e) { e.name }"), "QuotaExceededError");
         assert_eq!(js(&mut b, "localStorage.length"), "3");
-        // origins: a second origin is fine, a third is a Limit
+        // origins: a second origin is fine, a third evicts the origin written least recently (a.test), as a browser evicts
         let mut c = at("https://b.test/");
         c.attach_storage(store.clone());
         assert_eq!(js(&mut c, "sessionStorage.setItem('s', '1'); localStorage.setItem('l', '1'); 1"), "1");
         let mut d = at("https://c.test/");
         d.attach_storage(store.clone());
-        assert_eq!(js(&mut d, "try { localStorage.setItem('l', '1') } catch (e) { e.name }"), "QuotaExceededError");
+        assert_eq!(js(&mut d, "localStorage.setItem('l', '1'); localStorage.length"), "1");
         assert_eq!(store.origin_count(false), 2);
+        assert_eq!(js(&mut b, "localStorage.length"), "0");
         // total across origins
         js(&mut c, "function rep(s, n) { var o = ''; while (n-- > 0) o += s; return o; }");
+        js(&mut d, "function rep(s, n) { var o = ''; while (n-- > 0) o += s; return o; }");
+        js(&mut c, "localStorage.setItem('big', rep('z', 45))");
         let before = store.total_units(false);
         assert!(before <= 70);
-        assert_eq!(js(&mut c, "try { localStorage.setItem('big', rep('z', 45)) } catch (e) { e.name }"), "QuotaExceededError");
+        assert_eq!(js(&mut d, "try { localStorage.setItem('big', rep('z', 45)) } catch (e) { e.name }"), "QuotaExceededError");
         assert_eq!(store.total_units(false), before, "nothing was written");
-        // removing the last item of an origin frees the origin slot
+        // removing the last item of an origin frees the origin slot: a new origin evicts nothing
         js(&mut c, "localStorage.clear()");
         assert_eq!(store.origin_count(false), 1);
-        assert_eq!(js(&mut d, "localStorage.setItem('l', '1'); localStorage.length"), "1");
+        assert_eq!(js(&mut b, "localStorage.setItem('l', '1'); localStorage.length"), "1");
+        assert_eq!(js(&mut d, "localStorage.length"), "1");
         // one item cap
         let mut e = at("https://a.test/");
         e.set_navigation_limits(NavLimits { max_item_units: 10, ..Default::default() });
