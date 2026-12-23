@@ -659,9 +659,14 @@ impl Shell {
         self.message = Some((text.into(), Instant::now() + MESSAGE));
     }
 
-    /// The page may have given or taken the focus of an editable element: NORMAL and INSERT follow it.
-    fn follow_focus(&mut self) {
+    /// The page may have given or taken the focus of an editable element: NORMAL and INSERT follow it. `script`: a script moved
+    /// the focus, not the user. When a script moves it from a field to another element (a dialog that focuses its button),
+    /// INSERT stays, so the letters the user types go to the page and do not run as shell keys. Only the body ends INSERT then.
+    fn follow_focus(&mut self, script: bool) {
         let editable = shell_page::editable_focus(self.page());
+        if script && !editable && self.keys.mode == Mode::Insert && shell_page::focused(self.page()).is_some() {
+            return;
+        }
         self.keys.focus(editable);
     }
 
@@ -965,6 +970,7 @@ impl App for Shell {
                 if pressed && key == "Escape" && self.keys.mode == Mode::Normal && self.search.as_mut().is_some_and(|s| s.mark.take().is_some()) {
                     ui = true;
                 }
+                let was = shell_page::focused(self.page());
                 let out = self.keys.key(Key { key, ctrl: mods.ctrl, alt: mods.alt, meta: mods.meta }, pressed, Instant::now());
                 ui |= !out.acts.is_empty() || (out.eat && self.keys.mode != Mode::Normal);
                 if !out.eat {
@@ -973,7 +979,8 @@ impl App for Shell {
                 for act in out.acts {
                     self.act(act, ctl);
                 }
-                focus = pressed;
+                // Follow the focus only when the key moved it (Tab, Escape, `i`). A key that leaves it on a button keeps INSERT.
+                focus = pressed && shell_page::focused(self.page()) != was;
             }
             Event::Clipboard { ref items } if self.want.is_some() => {
                 let text = Shell::text_of(items).unwrap_or_default();
@@ -997,7 +1004,7 @@ impl App for Shell {
             _ => self.page().event(event, ctl),
         }
         if focus {
-            self.follow_focus();
+            self.follow_focus(false);
         }
         ui |= before != self.keys.mode;
         let changed = self.tabs();
@@ -1018,7 +1025,7 @@ impl App for Shell {
             next = Some(next.map_or(due, |n| n.min(due)));
         }
         if redraw {
-            self.follow_focus();
+            self.follow_focus(true);
         }
         if let Some(due) = self.saver.as_mut().and_then(|s| s.tick(bare_net::vclock::instant())) {
             next = Some(next.map_or(due, |n| n.min(due)));

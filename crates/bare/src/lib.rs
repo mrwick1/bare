@@ -132,6 +132,8 @@ mod shell_keys_paste_tests;
 #[cfg(test)]
 mod shell_modes_tests;
 #[cfg(test)]
+mod shell_focus_grab_tests;
+#[cfg(test)]
 mod paint_trace_tests;
 #[cfg(test)]
 mod browser_ui_tests;
