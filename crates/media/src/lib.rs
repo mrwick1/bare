@@ -396,3 +396,5 @@ mod mime_tests;
 mod source_tests;
 #[cfg(test)]
 mod player_tests;
+#[cfg(test)]
+mod webm_duration_tests;
