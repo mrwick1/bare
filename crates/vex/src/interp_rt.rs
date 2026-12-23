@@ -2262,6 +2262,10 @@ impl Realm {
 
     pub fn has_prop(&mut self, recv: Value, key: Key) -> R<bool> {
         let Some(mut o) = Realm::obj(recv) else { return self.type_error("cannot use 'in' on a primitive") };
+        // The characters of a `String` object are own properties that no shape holds: the host walk below does not see them.
+        if self.has_string_own(o, key) {
+            return Ok(true);
+        }
         if self.api.hs.active {
             match self.hs_walk(o, key, false)? {
                 crate::api_host::Walk::Hit(_) => return Ok(true),
