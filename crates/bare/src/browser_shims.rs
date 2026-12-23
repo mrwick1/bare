@@ -21,7 +21,7 @@ use crate::browser_scoped::*;
 use bare_js_api::{Args, HostFn, Local, Type};
 
 /// `(names that ask for it, the global that the source defines first, source)`.
-const SHIMS: [(&[&str], &str, &str); 14] = [
+const SHIMS: [(&[&str], &str, &str); 15] = [
     (&["animate", "Animation", "getAnimations"], "Animation", include_str!("shims/animation.js")),
     (&["Path2D"], "Path2D", include_str!("shims/path2d.js")),
     (&["EventSource"], "EventSource", include_str!("shims/eventsource.js")),
@@ -36,7 +36,11 @@ const SHIMS: [(&[&str], &str, &str); 14] = [
     (&["DataTransfer", "DataTransferItem", "DataTransferItemList", "ClipboardEvent", "DragEvent"], "DataTransfer", include_str!("shims/clipboard.js")),
     (&["Touch", "TouchEvent"], "TouchEvent", include_str!("shims/touch.js")),
     (&["Geolocation", "GeolocationPosition", "GeolocationCoordinates", "GeolocationPositionError"], "Geolocation", include_str!("shims/geolocation.js")),
+    (&WEBRTC_NAMES, "RTCPeerConnection", include_str!("shims/webrtc.js")),
 ];
+
+/// The globals of `shims/webrtc.js`, with `BARE_WEBRTC=1` only (`browser_webrtc.rs`).
+const WEBRTC_NAMES: [&str; 11] = ["RTCPeerConnection", "RTCSessionDescription", "RTCIceCandidate", "MediaStream", "MediaStreamTrack", "RTCRtpSender", "RTCRtpReceiver", "RTCRtpTransceiver", "RTCDataChannel", "MediaDevices", "RTCStatsReport"];
 
 /// The globals of `shims/streams.js`. `crates/js/src/heap.rs` (`browser_name`) lists the same names.
 const STREAM_NAMES: [&str; 9] = ["WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController", "TextDecoderStream", "TextEncoderStream", "ByteLengthQueuingStrategy", "CountQueuingStrategy"];
@@ -46,7 +50,7 @@ const STREAM_NAMES: [&str; 9] = ["WritableStream", "WritableStreamDefaultWriter"
 pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, name: &str) -> R<E, bool> {
     let Some(&(_, sentinel, src)) = SHIMS.iter().find(|s| s.0.contains(&name) || (name.starts_with("IDB") && s.1 == "indexedDB")) else { return Ok(false) };
     // `Touch` and `TouchEvent` exist with touch emulation only (`emulation.rs`).
-    if sentinel == "TouchEvent" && !crate::browser_handlers::touch_on() {
+    if sentinel == "TouchEvent" && !crate::browser_handlers::touch_on() || sentinel == "RTCPeerConnection" && !crate::browser_webrtc::on() {
         return Ok(false);
     }
     let g = it.global_object();
@@ -84,6 +88,12 @@ pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, name: &str) -> R<E, boo
             let o = it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
             let p = it.persist_value(o);
             d.st.borrow_mut().ui.geo = Some(p);
+        } else if sentinel == "RTCPeerConnection" {
+            // The source gives its install function. It takes the native of `browser_webrtc.rs` and gives the object of `navigator.mediaDevices`.
+            let f = d.add_fn_s_obj(it, crate::browser_webrtc::host, "rtc", 9, HostFn::Method)?;
+            let o = it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
+            let p = it.persist_value(o);
+            d.fetch.webrtc.borrow_mut().md = Some(p);
         } else if sentinel == "FileReaderSync" {
             let f = d.add_fn_s_obj(it, blob_bytes, "bytes", 1, HostFn::Method)?;
             it.call_o(made, E::undef(), &[E::obj_raw(f)])?;

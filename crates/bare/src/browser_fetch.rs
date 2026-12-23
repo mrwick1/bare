@@ -583,13 +583,15 @@ pub(crate) struct Fetch<E: Eng> {
     /// Open WebSockets (`browser_websocket.rs`), and the id of the next one.
     pub(crate) sockets: RefCell<Vec<crate::browser_websocket::Socket>>,
     pub(crate) next_socket: Cell<u32>,
+    /// WebRTC connections of the page (`browser_webrtc.rs`).
+    pub(crate) webrtc: RefCell<crate::browser_webrtc::Page>,
 }
 
 impl<E: Eng> Default for Fetch<E> {
     fn default() -> Fetch<E> {
         let mut client = Client::new();
         client.set_identity(crate::browser_web::wire_identity(None));
-        Fetch { st: RefCell::default(), lim: Cell::new(FetchLimits::default()), client: RefCell::new(client), protos: OnceCell::new(), fixed: RefCell::default(), json_parse: OnceCell::new(), json_stringify: OnceCell::new(), drain: OnceCell::new(), live: Cell::new(false), sockets: RefCell::default(), next_socket: Cell::new(0) }
+        Fetch { st: RefCell::default(), lim: Cell::new(FetchLimits::default()), client: RefCell::new(client), protos: OnceCell::new(), fixed: RefCell::default(), json_parse: OnceCell::new(), json_stringify: OnceCell::new(), drain: OnceCell::new(), live: Cell::new(false), sockets: RefCell::default(), next_socket: Cell::new(0), webrtc: RefCell::default() }
     }
 }
 
@@ -2889,6 +2891,9 @@ impl<E: Eng> Browser<E> {
     /// Event streams and WebSockets: `Some(true)` when one has a message for the page, `Some(false)` when some are open and none has,
     /// `None` when none is open.
     pub(crate) fn streams_ready(&self) -> Option<bool> {
+        if self.dom.fetch.webrtc.borrow_mut().pull() {
+            return Some(true);
+        }
         let mut socks = self.dom.fetch.sockets.borrow_mut();
         if !socks.is_empty() {
             let mut any = false;
@@ -2926,6 +2931,7 @@ impl<E: Eng> Browser<E> {
             return Ok(0);
         }
         let sockets = if self.dom.fetch.sockets.borrow().is_empty() { 0 } else { crate::browser_websocket::run_sockets(&self.dom, &mut self.it)? };
+        let sockets = sockets + if self.dom.fetch.webrtc.borrow().open() { crate::browser_webrtc::run(&self.dom, &mut self.it)? } else { 0 };
         let dom = self.dom.clone();
         let lim = dom.fl();
         let msgs: Vec<((E::Obj, u64), StreamMsg)> = {

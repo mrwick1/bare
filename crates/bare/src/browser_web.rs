@@ -20,7 +20,7 @@
 //! `architecture` "x86", `bitness` "64", `model` "", `platformVersion` "", `uaFullVersion` and `fullVersionList` (from `CHROME`),
 //! `wow64` false and `formFactors` ["Desktop"]. It ignores other hints. `userAgent` and `userAgentData` report the same data.
 //! The requests of the page send the same `User-Agent` and the low-entropy hints (`wire_identity`).
-//! `cookieEnabled` is true, as asked. `document.cookie` and the network share one jar (`bare_net::cookie`, `browser_cookie.rs`). There is no `mediaDevices`.
+//! `cookieEnabled` is true, as asked. `document.cookie` and the network share one jar (`bare_net::cookie`, `browser_cookie.rs`). `mediaDevices` exists with `BARE_WEBRTC=1` only (`browser_webrtc.rs`).
 //!
 //! `Blob`: `new Blob(parts, {type})` with strings, `ArrayBuffer`s, views and Blobs, `size`, `type`, `text()`,
 //! `arrayBuffer()`, `slice()`, `stream()` (the `body` of a hidden byte response, `browser_fetch::bytes_stream`). `File extends Blob` adds `name` and `lastModified`. A Blob keeps its bytes in a side table
@@ -424,7 +424,7 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Made<E>> {
 
     // navigator
     let np = proto(d, s, op_, "Navigator")?;
-    let getters: [(&str, HS<E>); 11] = [
+    let getters: [(&str, HS<E>); 12] = [
         ("userAgent", nav_user_agent),
         ("userAgentData", nav_uad),
         ("language", nav_language),
@@ -436,6 +436,7 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Made<E>> {
         ("serviceWorker", nav_sw),
         ("permissions", nav_permissions),
         ("geolocation", nav_geolocation),
+        ("mediaDevices", nav_media_devices),
     ];
     for (name, h) in getters {
         getter(d, s, np, name, h)?;
@@ -775,6 +776,20 @@ fn nav_sw<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s
 fn nav_geolocation<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     nav(d, s, this)?;
     crate::browser_geolocation::getter(d, s)
+}
+
+/// `navigator.mediaDevices` (`shims/webrtc.js`): undefined without `BARE_WEBRTC=1`, as in an insecure context.
+fn nav_media_devices<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    nav(d, s, this)?;
+    if !crate::browser_webrtc::on() || !crate::browser_basics::secure(d) {
+        return Ok(s.undefined());
+    }
+    old_v::<E>(s, |it| {
+        if d.fetch.webrtc.borrow().md.is_none() {
+            crate::browser_shims::define(d, it, "RTCPeerConnection")?;
+        }
+        Ok(d.fetch.webrtc.borrow().md.as_ref().map_or(E::undef(), |p| it.persistent_value(p)))
+    })
 }
 
 fn nav_permissions<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {

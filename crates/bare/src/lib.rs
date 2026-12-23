@@ -406,6 +406,9 @@ pub mod browser_doc_file;
 pub mod browser_doc_url;
 mod browser_shims;
 mod browser_websocket;
+mod browser_webrtc;
+#[cfg(test)]
+mod browser_webrtc_tests;
 mod browser_gaps;
 pub use browser_loader::{CssStats, Fatal, Input, Intercept, NavStop, PageConfig, PageLimits, PageResult, Stop};
 pub mod browser_session;
