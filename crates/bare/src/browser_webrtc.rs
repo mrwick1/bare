@@ -133,6 +133,7 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
             Cmd::ChannelSend { id, dc: num(s, 2) as u32, data, text }
         }
         5 => Cmd::ChannelClose { id, dc: num(s, 2) as u32 },
+        8 => Cmd::SetDirection { id, index: num(s, 2) as usize, direction: d.arg_str_s(s, a, 3)? },
         _ => {
             page.cbs.retain(|c| c.0 != id);
             Cmd::Close { id }

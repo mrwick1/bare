@@ -415,6 +415,7 @@
         kind: kind,
         mid: null,
         dir: dir,
+        nat: dir,
         cur: null,
         sender: snd,
         receiver: rcv,
@@ -617,6 +618,16 @@
           s.self.dispatchEvent(new Event("negotiationneeded"));
       }, 0);
     }
+    // Give the call thread each direction that changed since the last offer or answer (`direction`, `addTrack`, `removeTrack`).
+    function sync(s) {
+      s.xs.forEach(function (x, i) {
+        var q = st(x);
+        if (q.dir !== q.nat && !q.stopped) {
+          q.nat = q.dir;
+          rtc(8, s.id, i, q.dir);
+        }
+      });
+    }
     function ask(s, op, a, b, c) {
       return new Promise(function (resolve, reject) {
         if (s.closed)
@@ -810,6 +821,7 @@
               return st(x).kind === "audio";
             }) &&
             transceiver(s, "audio", "recvonly");
+          sync(s);
           return ask(s, 0, opts && opts.iceRestart ? "true" : "").then(
             function (r) {
               return new RTCSessionDescription({ type: r[0], sdp: r[1] });
@@ -822,6 +834,7 @@
         var s = st(this);
         return legacy(
           chain(s, function () {
+            sync(s);
             return ask(s, 1).then(function (r) {
               return new RTCSessionDescription({ type: r[0], sdp: r[1] });
             });
