@@ -36,6 +36,8 @@ const PADDING: usize = 64;
 const EAGAIN: c_int = -11;
 const EOF: c_int = -541_478_725;
 const PIX_BGRA: c_int = 28;
+/// `AVCodecContext.flags` in FFmpeg 9.
+const CTX_FLAGS: usize = 64;
 const SWS_BILINEAR: c_int = 2;
 const SAMPLE_FLT: c_int = 3;
 
@@ -184,6 +186,11 @@ struct Ctx {
 
 impl Ctx {
     fn new(codec: Codec, extra: &[u8]) -> Result<Ctx, String> {
+        Ctx::open(codec, extra, false)
+    }
+
+    /// `live`: a frame comes out as soon as it is decoded (one thread, `AV_CODEC_FLAG_LOW_DELAY`), as a call needs.
+    fn open(codec: Codec, extra: &[u8], live: bool) -> Result<Ctx, String> {
         let f = ffmpeg().ok_or("no FFmpeg 9")?;
         // SAFETY: FFmpeg calls with the pointers it gave; the fields are written at their FFmpeg 9 offsets.
         unsafe {
@@ -199,8 +206,11 @@ impl Ctx {
                 *field::<*mut u8>(ctx.ctx, off::CTX_EXTRADATA) = e;
                 *field::<c_int>(ctx.ctx, off::CTX_EXTRADATA_SIZE) = extra.len() as c_int;
             }
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            let threads = if live { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) };
             *field::<c_int>(ctx.ctx, off::CTX_THREAD_COUNT) = threads as c_int;
+            if live {
+                *field::<c_int>(ctx.ctx, CTX_FLAGS) |= 1 << 19;
+            }
             let r = (f.open)(ctx.ctx, c, null_mut());
             if r < 0 {
                 return Err(format!("{codec:?}: avcodec_open2 failed ({r})"));
@@ -263,6 +273,11 @@ impl VideoDecoder {
         Ok(VideoDecoder { c: Ctx::new(codec, extra)?, sws: null_mut(), sws_key: [0; 5] })
     }
 
+    /// A decoder of a call video: each frame comes out at once, with no frame of delay.
+    pub fn live(codec: Codec) -> Result<VideoDecoder, String> {
+        Ok(VideoDecoder { c: Ctx::open(codec, &[], true)?, sws: null_mut(), sws_key: [0; 5] })
+    }
+
     /// Give one coded frame.
     pub fn send(&mut self, data: &[u8], pts: i64) -> Result<(), String> {
         self.c.send(data, pts)
@@ -280,7 +295,7 @@ impl VideoDecoder {
         unsafe { (self.c.f.flush_buffers)(self.c.ctx) };
     }
 
-    /// The next frame, scaled to `size`, or `None` when the codec needs more input.
+    /// The next frame, scaled to `size` (`(0, 0)`: the size of the frame), or `None` when the codec needs more input.
     pub fn receive(&mut self, size: (u32, u32)) -> Result<Option<Frame>, String> {
         if !self.c.receive()? {
             return Ok(None);
@@ -289,6 +304,7 @@ impl VideoDecoder {
         // SAFETY: a decoded frame; its planes and strides are read at the FFmpeg 9 offsets, and `out` holds `size` in BGRA.
         unsafe {
             let (w, h, fmt) = (*field::<c_int>(fr, off::FRAME_WIDTH), *field::<c_int>(fr, off::FRAME_HEIGHT), *field::<c_int>(fr, off::FRAME_FORMAT));
+            let size = if size == (0, 0) { (w as u32, h as u32) } else { size };
             let key = [w, h, fmt, size.0 as c_int, size.1 as c_int];
             if self.sws.is_null() || self.sws_key != key {
                 (f.sws_free)(self.sws);

@@ -30,6 +30,9 @@ pub struct H264Encoder {
     yuv: P,
     sws: P,
     sws_key: [c_int; 3],
+    /// The scaler of `preview` and the size it was made for.
+    view: P,
+    view_size: (c_int, c_int),
     size: (c_int, c_int),
     pts: i64,
 }
@@ -52,7 +55,7 @@ impl H264Encoder {
             if c.is_null() {
                 return Err("FFmpeg has no libopenh264 or libx264 encoder".into());
             }
-            let e = H264Encoder { f, jpeg, enc: (f.alloc_context)(c), pkt: (f.packet_alloc)(), yuv: (f.frame_alloc)(), sws: null_mut(), sws_key: [0; 3], size, pts: 0 };
+            let e = H264Encoder { f, jpeg, enc: (f.alloc_context)(c), pkt: (f.packet_alloc)(), yuv: (f.frame_alloc)(), sws: null_mut(), sws_key: [0; 3], view: null_mut(), view_size: (0, 0), size, pts: 0 };
             *field::<i64>(e.enc, enc::CTX_BIT_RATE) = i64::from(bit_rate);
             *field::<[c_int; 2]>(e.enc, enc::CTX_TIME_BASE) = [1, fps as c_int];
             *field::<[c_int; 2]>(e.enc, enc::CTX_FRAMERATE) = [fps as c_int, 1];
@@ -129,11 +132,36 @@ impl H264Encoder {
     }
 }
 
+impl H264Encoder {
+    /// The last frame that `encode_jpeg` took, scaled to `width` x `height` in BGRA: the picture of the local preview.
+    pub fn preview(&mut self, width: u32, height: u32) -> Result<crate::Frame, String> {
+        let f = self.f;
+        let to = (width as c_int, height as c_int);
+        let mut out = vec![0u8; (width * height * 4) as usize];
+        // SAFETY: `yuv` is an allocated 4:2:0 frame of `size`; `out` holds `to` in BGRA.
+        unsafe {
+            if self.view.is_null() || self.view_size != to {
+                (f.sws_free)(self.view);
+                self.view = (f.sws_get)(self.size.0, self.size.1, PIX_YUV420P, to.0, to.1, crate::PIX_BGRA, SWS_BILINEAR, null_mut(), null_mut(), std::ptr::null());
+                self.view_size = to;
+                if self.view.is_null() {
+                    return Err("sws_getContext failed for the preview".into());
+                }
+            }
+            let dst = [out.as_mut_ptr(), null_mut(), null_mut(), null_mut()];
+            let stride = [to.0 * 4, 0, 0, 0];
+            (f.sws_scale)(self.view, self.yuv.cast::<*const u8>(), field::<c_int>(self.yuv, off::FRAME_LINESIZE), 0, self.size.1, dst.as_ptr(), stride.as_ptr());
+        }
+        Ok(crate::Frame { width, height, pts: self.pts, bgra: out })
+    }
+}
+
 impl Drop for H264Encoder {
     fn drop(&mut self) {
         // SAFETY: each pointer came from its FFmpeg allocator and is freed once.
         unsafe {
             (self.f.sws_free)(self.sws);
+            (self.f.sws_free)(self.view);
             (self.f.frame_free)(&mut self.yuv);
             (self.f.packet_free)(&mut self.pkt);
             (self.f.free_context)(&mut self.enc);

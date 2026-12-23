@@ -4,6 +4,7 @@
 //! - [`find`] picks `BARE_CAMERA` or the first device that captures video and is not a v4l2loopback device.
 //! - The device gives 640x360 MJPEG at 15 frames a second. The encoder of `bare-media` turns each frame into one H.264 access unit.
 //! - [`Camera::key`] asks for a key frame: the far side sent a PLI or a FIR.
+//! - Each frame is also published at 320x180 under the key `camera`: the picture of the local preview.
 
 use crate::audio::Wake;
 use std::sync::Arc;
@@ -151,7 +152,7 @@ pub fn find() -> Option<(String, String)> {
 impl Camera {
     /// Open the camera of [`find`] and start its thread. `wake` runs after each frame.
     #[cfg(target_os = "linux")]
-    pub fn start(wake: Wake) -> Result<Camera, String> {
+    pub fn start(wake: Wake, pictures: crate::Pictures) -> Result<Camera, String> {
         use v4l2::*;
         let s = |e: std::io::Error| e.to_string();
         let (path, _) = find().ok_or("no camera")?;
@@ -218,6 +219,9 @@ impl Camera {
                     }
                     last = Some(at);
                     let Ok(data) = enc.encode_jpeg(&jpeg, key2.swap(false, Ordering::Relaxed)) else { continue };
+                    if let Ok(p) = enc.preview(320, 180) {
+                        crate::publish(&pictures, "camera", p);
+                    }
                     if !data.is_empty() {
                         if tx.send(Frame { data, at }).is_err() {
                             break;
@@ -233,7 +237,7 @@ impl Camera {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn start(_: Wake) -> Result<Camera, String> {
+    pub fn start(_: Wake, _: crate::Pictures) -> Result<Camera, String> {
         Err("no camera".into())
     }
 }

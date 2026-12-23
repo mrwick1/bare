@@ -1650,6 +1650,7 @@ impl<E: Eng> Browser<E> {
                 changed = true;
             }
         }
-        (changed, playing)
+        let (c, p) = self.dom.fetch.webrtc.borrow_mut().frames(&mut doc);
+        (changed || c, playing || p)
     }
 }
