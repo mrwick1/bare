@@ -207,6 +207,10 @@ fn init_member<'s, E: Eng>(s: &mut Sc<'s, E>, opts: Option<Local<'s>>, name: &st
 }
 
 fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let default = state(d).borrow().protos.expect("made").observer;
+    let default = d.obj_local(s, default);
+    let proto = s.proto_from_new_target(default)?;
+    let proto = obj_id::<E>(s, proto).expect("a prototype is an object");
     let Some(cb) = a.get(0) else {
         return Err(s.type_error(&format!("{CTOR}: 1 argument required, but only 0 present.")));
     };
@@ -251,7 +255,6 @@ fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s
     let list: Vec<Local<'s>> = thresholds.iter().map(|&t| s.number(t as f64)).collect();
     let thresholds_array = s.new_array(&list)?;
     let thresholds_array = s.engine().raw(thresholds_array);
-    let proto = st.borrow().protos.expect("made").observer;
     let o = d.obj_s(s, proto)?;
     let margin_text = margin_text(&margin);
     let mut m = st.borrow_mut();
@@ -363,7 +366,7 @@ fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     let (kc, kp) = (d.key(it, "constructor")?, d.key(it, "prototype")?);
     let mut ctors = Vec::new();
     for (name, proto, ctor, len) in [("IntersectionObserver", observer, construct as HS<E>, 1), ("IntersectionObserverEntry", entry, illegal_entry, 0)] {
-        let f = d.add_fn_s_obj(it, ctor, name, len, HostFn::Ctor)?;
+        let f = d.add_fn_s_obj(it, ctor, name, len, if len == 1 { HostFn::CtorNewTarget } else { HostFn::Ctor })?;
         it.define_data(f, kp, E::obj_raw(proto), false, false, false)?;
         it.define_data(proto, kc, E::obj_raw(f), true, false, true)?;
         crate::browser_lazy::tag(d, it, proto, name)?;
