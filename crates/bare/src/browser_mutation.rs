@@ -307,6 +307,10 @@ fn illegal<'s, E: Eng>(_: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>)
 }
 
 fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let default = state(d).borrow().observer.expect("made");
+    let default = d.obj_local(s, default);
+    let proto = s.proto_from_new_target(default)?;
+    let proto = obj_id::<E>(s, proto).expect("a prototype is an object");
     let Some(cb) = a.get(0) else {
         return Err(s.type_error("Failed to construct 'MutationObserver': 1 argument required, but only 0 present."));
     };
@@ -318,7 +322,6 @@ fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s
     if st.borrow().obs.len() >= MAX_OBSERVERS {
         return Err(d.lim_s(s, "mutation-observers"));
     }
-    let proto = st.borrow().observer.expect("made");
     let o = d.obj_s(s, proto)?;
     let mut s2 = st.borrow_mut();
     s2.obs.insert(o, Obs { cb, recs: Vec::new(), regs: 0 });
@@ -647,7 +650,7 @@ fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     let op = it.object_prototype();
     let (observer, record) = (d.obj(it, op)?, d.obj(it, op)?);
     let (kc, kp) = (d.key(it, "constructor")?, d.key(it, "prototype")?);
-    let (co, cr) = (d.add_fn_s_obj(it, construct, "MutationObserver", 1, HostFn::Ctor)?, d.add_fn_s_obj(it, illegal, "MutationRecord", 0, HostFn::Ctor)?);
+    let (co, cr) = (d.add_fn_s_obj(it, construct, "MutationObserver", 1, HostFn::CtorNewTarget)?, d.add_fn_s_obj(it, illegal, "MutationRecord", 0, HostFn::Ctor)?);
     for (f, proto) in [(co, observer), (cr, record)] {
         it.define_data(f, kp, E::obj_raw(proto), false, false, false)?;
         it.define_data(proto, kc, E::obj_raw(f), true, false, true)?;
