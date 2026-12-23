@@ -155,6 +155,7 @@ fwd! {
     (&) fn input_checked(n: NodeId) -> bool;
     (&) fn input_file_text(n: NodeId) -> Option<String>;
     (&) fn input_selection(input: NodeId) -> Option<(u32, u32, &'static str)>;
+    (&) fn edit_selection(input: NodeId) -> Option<(u32, u32, &'static str)>;
     (&) fn input_value(input: NodeId) -> Option<String>;
     (&) fn is_editing_host(node: NodeId) -> bool;
     (&) fn is_text_input(node: NodeId) -> bool;
