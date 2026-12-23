@@ -25,11 +25,13 @@ pub struct Parser {
     cluster: i64,
     /// The tracks: number and default duration in microseconds.
     tracks: Vec<(u32, i64)>,
+    /// Per track: the time of its last block.
+    prev: Vec<(u32, i64)>,
 }
 
 impl Default for Parser {
     fn default() -> Parser {
-        Parser { buf: Vec::new(), scale: 1_000_000, cluster: 0, tracks: Vec::new() }
+        Parser { buf: Vec::new(), scale: 1_000_000, cluster: 0, tracks: Vec::new(), prev: Vec::new() }
     }
 }
 
@@ -141,10 +143,40 @@ impl Parser {
             at = end;
         }
         self.buf.drain(..at);
+        self.fill_durations(&mut media);
         if !media.samples.is_empty() {
             out.push(Event::Media(media));
         }
         Ok(out)
+    }
+
+    /// A block with no duration (no `DefaultDuration` and no `BlockDuration`, as in YouTube's Opus) lasts until the next block of its track. The
+    /// last one of a push takes the time since the block before it.
+    fn fill_durations(&mut self, media: &mut Media) {
+        // From the end: the time of the next block of each track.
+        let mut next: Vec<(u32, i64)> = Vec::new();
+        for s in media.samples.iter_mut().rev() {
+            match next.iter_mut().find(|n| n.0 == s.track) {
+                Some(n) => {
+                    if s.dur == 0 {
+                        s.dur = n.1 - s.pts;
+                    }
+                    n.1 = s.pts;
+                }
+                None => next.push((s.track, s.pts)),
+            }
+        }
+        for s in &mut media.samples {
+            match self.prev.iter_mut().find(|p| p.0 == s.track) {
+                Some(p) => {
+                    if s.dur == 0 {
+                        s.dur = s.pts - p.1;
+                    }
+                    p.1 = s.pts;
+                }
+                None => self.prev.push((s.track, s.pts)),
+            }
+        }
     }
 
     /// One block. `group`: the duration and key flag of a `BlockGroup`.
