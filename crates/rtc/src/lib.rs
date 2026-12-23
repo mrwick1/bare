@@ -17,7 +17,7 @@ use bytes::{Bytes, BytesMut};
 use filter::Filter;
 use rtc::data_channel::RTCDataChannelInit;
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MediaEngine};
+use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine};
 use rtc::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceServer, RTCIceTransportPolicy};
 use rtc::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
 use rtc::peer_connection::message::RTCMessage;
@@ -197,13 +197,15 @@ impl Media {
     }
 }
 
-/// Send one Opus frame on the first sender of a connection, with the payload type that the far side chose for Opus.
+/// Send one Opus frame on the first audio sender of a connection, with the payload type that the far side chose for Opus.
 fn send_rtp(c: &mut Conn, now: Instant, seq: u16, ts: u32, payload: Bytes) -> Result<(), String> {
-    let sender: Option<RTCRtpSenderId> = c.pc.get_senders().next();
-    let Some(mut s) = sender.and_then(|s| c.pc.rtp_sender(s)) else { return Err("no audio sender".into()) };
+    let senders: Vec<RTCRtpSenderId> = c.pc.get_senders().collect();
+    let is_opus = |c: &RTCRtpCodecParameters| c.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS);
+    let audio = senders.into_iter().find(|&s| c.pc.rtp_sender(s).is_some_and(|mut s| s.get_parameters().encodings.first().is_some_and(|e| e.codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS))));
+    let Some(mut s) = audio.and_then(|s| c.pc.rtp_sender(s)) else { return Err("no audio sender".into()) };
     let p = s.get_parameters();
     let ssrc = p.encodings.first().and_then(|e| e.rtp_coding_parameters.ssrc).unwrap_or(0);
-    let payload_type = p.rtp_parameters.codecs.iter().find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS)).map_or(OPUS_PT, |c| c.payload_type);
+    let payload_type = p.rtp_parameters.codecs.iter().find(|c| is_opus(c)).map_or(OPUS_PT, |c| c.payload_type);
     let header = rtc::rtp::header::Header { version: 2, payload_type, sequence_number: seq, timestamp: ts, ssrc, ..Default::default() };
     s.write_rtp(now, rtc::rtp::packet::Packet { header, payload }).map_err(|e| e.to_string())
 }
@@ -220,6 +222,10 @@ struct CallThread {
     media: Option<Media>,
     /// Opening the sound failed once: do not try again.
     no_media: bool,
+}
+
+fn vp8() -> RTCRtpCodec {
+    RTCRtpCodec { mime_type: MIME_TYPE_VP8.to_owned(), clock_rate: 90000, channels: 0, sdp_fmtp_line: String::new(), rtcp_feedback: vec![] }
 }
 
 fn opus() -> RTCRtpCodec {
@@ -438,13 +444,23 @@ impl CallThread {
             }
             Cmd::AddTransceiver { kind, direction, ssrc, stream, track, .. } => {
                 let direction = RTCRtpTransceiverDirection::from(direction.as_str());
-                if kind == "audio" && direction.has_send() {
-                    let enc = RTCRtpEncodingParameters { rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() }, codec: opus(), ..Default::default() };
-                    let track = MediaStreamTrack::new(stream, track, "audio".to_owned(), RtpCodecKind::Audio, vec![enc]);
+                let (k, codec) = if kind == "audio" { (RtpCodecKind::Audio, opus()) } else { (RtpCodecKind::Video, vp8()) };
+                if direction.has_send() {
+                    // A sender needs a track. A video track sends nothing: Bare has no camera.
+                    let enc = RTCRtpEncodingParameters { rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() }, codec, ..Default::default() };
+                    let track = MediaStreamTrack::new(stream, track, kind.clone(), k, vec![enc]);
                     c.pc.add_transceiver_from_track(track, Some(RTCRtpTransceiverInit { direction, streams: vec![], send_encodings: vec![] })).map(drop).map_err(|e| e.to_string())
                 } else {
-                    let k = if kind == "audio" { RtpCodecKind::Audio } else { RtpCodecKind::Video };
-                    c.pc.add_transceiver_from_kind(k, Some(RTCRtpTransceiverInit { direction, streams: vec![], send_encodings: vec![] })).map(drop).map_err(|e| e.to_string())
+                    // `rtc` adds a transceiver with no track as `recvonly` only. An `inactive` one is set after.
+                    c.pc.add_transceiver_from_kind(k, Some(RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Recvonly, streams: vec![], send_encodings: vec![] }))
+                        .map(|t| {
+                            if direction != RTCRtpTransceiverDirection::Recvonly
+                                && let Some(mut t) = c.pc.rtp_transceiver(t)
+                            {
+                                t.set_direction(direction);
+                            }
+                        })
+                        .map_err(|e| e.to_string())
                 }
             }
             Cmd::CreateChannel { dc, label, ordered, max_retransmits, max_packet_life_time, protocol, negotiated, .. } => {
@@ -586,6 +602,8 @@ fn open(config: &Config, permitted: bool) -> Result<(RTCPeerConnection, Option<U
     let s = |e: &dyn std::fmt::Display| e.to_string();
     let mut me = MediaEngine::default();
     me.register_codec(RTCRtpCodecParameters { rtp_codec: opus(), payload_type: OPUS_PT }, RtpCodecKind::Audio).map_err(|e| s(&e))?;
+    // Video is negotiated so that a page can add video transceivers. Bare sends and decodes no video.
+    me.register_codec(RTCRtpCodecParameters { rtp_codec: vp8(), payload_type: 96 }, RtpCodecKind::Video).map_err(|e| s(&e))?;
     let servers = config.ice_servers.iter().map(|(urls, username, credential)| RTCIceServer { urls: urls.clone(), username: username.clone(), credential: credential.clone() }).collect();
     let policy = if config.relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All };
     let configuration = RTCConfigurationBuilder::new().with_ice_servers(servers).with_ice_transport_policy(policy).build();
