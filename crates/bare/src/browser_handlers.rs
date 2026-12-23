@@ -192,11 +192,13 @@ pub(crate) struct Hh<E: Eng> {
     pub chars: [Cell<Option<[<E as Eng>::Obj; 2]>>; 2],
     /// `AnimationEvent` and `TransitionEvent` (`browser_anim_event.rs`): `[prototype, constructor]`.
     pub anim: [Cell<Option<[<E as Eng>::Obj; 2]>>; 2],
+    /// `StorageEvent` (`browser_storage_event.rs`): `[prototype, constructor]`.
+    pub storage: Cell<Option<[<E as Eng>::Obj; 2]>>,
 }
 
 pub(crate) fn roots<E: Eng>(d: &Dom<E>, out: &mut Roots<'_, '_, E>) {
     out.extend(d.st.borrow().hd.running.iter().map(|&o| E::obj_raw(o)));
-    for c in d.hh.body.iter().chain(&d.hh.chars).chain(&d.hh.anim).chain([&d.hh.err, &d.hh.rej]) {
+    for c in d.hh.body.iter().chain(&d.hh.chars).chain(&d.hh.anim).chain([&d.hh.err, &d.hh.rej, &d.hh.storage]) {
         if let Some(o) = c.get() {
             out.extend(o.map(E::obj_raw));
         }
