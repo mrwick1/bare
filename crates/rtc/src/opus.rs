@@ -10,7 +10,7 @@ type P = *mut c_void;
 
 const RATE: i32 = 48_000;
 /// Samples in one 20 ms frame.
-const FRAME: usize = 960;
+pub const FRAME: usize = 960;
 const OPUS_APPLICATION_VOIP: c_int = 2048;
 const OPUS_SET_COMPLEXITY_REQUEST: c_int = 4010;
 const OPUS_SET_DTX_REQUEST: c_int = 4016;

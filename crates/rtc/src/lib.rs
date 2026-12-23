@@ -2,8 +2,11 @@
 //! sockets. It sleeps in one blocking `poll()` on all sockets and a wake socket, with the timeout set to the next timer of any
 //! connection. The page side sends [`Cmd`] messages and reads [`Event`] messages; it never sees a packet.
 //!
-//! Step 1 of the design: the thread, the messages, a loopback host candidate for tests, and the address filter where packets
-//! and remote candidates reach `rtc`. Gathering, TURN, audio and Opus come in later steps.
+//! - A request that the page awaits (`Cmd::Op`) carries a number. The call thread answers it with one `Event::Reply`.
+//! - The page keeps its own edited local SDP. `rtc` gets its own string (`check_edit`).
+//! - The address filter runs where packets and remote candidates reach `rtc` (`filter.rs`).
+//! - Gathering: one host candidate on the default-route address, made when the connection opens with microphone permission. A
+//!   test connection gets a loopback candidate instead. STUN and TURN come later.
 
 pub mod audio;
 pub mod filter;
@@ -12,27 +15,25 @@ pub mod ring;
 
 use bytes::{Bytes, BytesMut};
 use filter::Filter;
+use rtc::data_channel::RTCDataChannelInit;
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MediaEngine};
-use rtc::peer_connection::event::RTCPeerConnectionEvent;
+use rtc::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceServer, RTCIceTransportPolicy};
+use rtc::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
 use rtc::peer_connection::message::RTCMessage;
 use rtc::peer_connection::transport::{CandidateConfig, CandidateHostConfig, RTCIceCandidate};
 use rtc::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
-use rtc::rtp_transceiver::RTCRtpSenderId;
-use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-    RtpCodecKind,
-};
+use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind};
+use rtc::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtc::sansio::Protocol;
 use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-pub use rtc::peer_connection::sdp::RTCSessionDescription;
+pub use rtc::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
 pub use rtc::peer_connection::state::RTCPeerConnectionState;
 pub use rtc::peer_connection::transport::RTCIceCandidateInit;
 
@@ -42,75 +43,72 @@ pub type Id = u32;
 /// The Opus payload type that Bare offers.
 const OPUS_PT: u8 = 111;
 
+/// The settings of a new connection (`RTCConfiguration`).
+#[derive(Clone, Debug, Default)]
+pub struct Config {
+    /// `(urls, username, credential)` of each ICE server.
+    pub ice_servers: Vec<(Vec<String>, String, String)>,
+    /// `iceTransportPolicy: "relay"`.
+    pub relay_only: bool,
+    /// Tests only: one host candidate on 127.0.0.1, with or without permission.
+    pub loopback: bool,
+}
+
+/// A request that the page awaits. The call thread answers with `Event::Reply` and the same `req`.
+#[derive(Debug)]
+pub enum Op {
+    CreateOffer { ice_restart: bool },
+    CreateAnswer,
+    /// `kind` is "offer", "answer", "pranswer" or "rollback". `sdp` is the page's text, maybe edited.
+    SetLocal { kind: String, sdp: String },
+    SetRemote { kind: String, sdp: String },
+    AddCandidate(RTCIceCandidateInit),
+}
+
+/// What a request gives back.
+#[derive(Debug)]
+pub enum Answer {
+    Done,
+    /// The SDP that `rtc` made: `(type, sdp)`.
+    Sdp(String, String),
+}
+
 /// A command from the page side to the call thread.
 pub enum Cmd {
-    /// A new peer connection. `loopback`: tests only, one host candidate on 127.0.0.1.
-    Open {
-        id: Id,
-        loopback: bool,
-    },
-    /// Add an Opus audio track that sends with `ssrc`.
-    AddAudio {
-        id: Id,
-        ssrc: u32,
-    },
-    CreateOffer {
-        id: Id,
-    },
-    CreateAnswer {
-        id: Id,
-    },
-    SetLocal {
-        id: Id,
-        desc: RTCSessionDescription,
-    },
-    SetRemote {
-        id: Id,
-        desc: RTCSessionDescription,
-    },
-    AddCandidate {
-        id: Id,
-        init: RTCIceCandidateInit,
-    },
-    /// Send one encoded audio frame on the first audio track.
-    SendRtp {
-        id: Id,
-        seq: u16,
-        ts: u32,
-        payload: Bytes,
-    },
+    Open { id: Id, config: Config },
+    Op { id: Id, req: u32, op: Op },
+    /// `addTransceiver(kind, {direction})` or the transceiver of `addTrack`. `kind` is "audio" or "video". An audio transceiver that
+    /// sends gets a send encoding with `ssrc`, and its track gets `stream` and `track` as its `msid`.
+    AddTransceiver { id: Id, kind: String, direction: String, ssrc: u32, stream: String, track: String },
+    /// `createDataChannel`. `dc` is the page's number for the channel; the thread answers with `Event::Channel`.
+    CreateChannel { id: Id, dc: u32, label: String, ordered: bool, max_retransmits: Option<u16>, max_packet_life_time: Option<u16>, protocol: String, negotiated: Option<u16> },
+    ChannelSend { id: Id, dc: u32, data: Vec<u8>, text: bool },
+    ChannelClose { id: Id, dc: u32 },
+    /// Send one encoded audio frame on the first audio sender.
+    SendRtp { id: Id, seq: u16, ts: u32, payload: Bytes },
     /// The user allowed (or revoked) the microphone: private addresses pass the filter.
     Permit(bool),
-    Close {
-        id: Id,
-    },
+    Close { id: Id },
 }
 
 /// An event from the call thread to the page side.
 #[derive(Debug)]
 pub enum Event {
-    /// The result of `CreateOffer` or `CreateAnswer`.
-    Description {
-        id: Id,
-        desc: Box<RTCSessionDescription>,
-    },
-    Candidate {
-        id: Id,
-        init: RTCIceCandidateInit,
-    },
-    State {
-        id: Id,
-        state: RTCPeerConnectionState,
-    },
+    Reply { id: Id, req: u32, result: Result<Answer, String> },
+    /// A gathered local candidate. `None`: gathering is complete.
+    Candidate { id: Id, candidate: Option<RTCIceCandidateInit> },
+    /// `kind` is "connection", "ice", "gathering" or "signaling"; `state` is the state as the spec names it.
+    State { id: Id, kind: &'static str, state: String },
+    /// A remote track: its id, the `mid` of its transceiver and its stream ids.
+    Track { id: Id, track: String, mid: String, streams: Vec<String> },
+    /// The thread's number of a channel: `dc` is the page's number, `None` for a channel that the far side made.
+    Channel { id: Id, dc: Option<u32>, chan: usize, label: String, protocol: String, ordered: bool },
+    ChannelOpen { id: Id, chan: usize },
+    ChannelMessage { id: Id, chan: usize, data: Vec<u8>, text: bool },
+    ChannelClose { id: Id, chan: usize },
     /// An RTP packet arrived, with this payload size.
-    Rtp {
-        id: Id,
-        len: usize,
-    },
-    Error {
-        id: Id,
-        error: String,
-    },
+    Rtp { id: Id, len: usize },
+    Error { id: Id, error: String },
 }
 
 /// The page side's handle to the call thread. Dropping it ends the thread.
@@ -122,7 +120,8 @@ pub struct Calls {
 }
 
 impl Calls {
-    pub fn new(filter: Filter) -> std::io::Result<Calls> {
+    /// `notify` runs on the call thread after it sends events, so a page that sleeps can wake.
+    pub fn new(filter: Filter, notify: fn()) -> std::io::Result<Calls> {
         // A UDP socket connected to itself is the wake socket: it works the same on every OS that has `poll`.
         let rx_wake = UdpSocket::bind("127.0.0.1:0")?;
         rx_wake.connect(rx_wake.local_addr()?)?;
@@ -130,24 +129,9 @@ impl Calls {
         let wake = rx_wake.try_clone()?;
         let (tx, rx) = mpsc::channel();
         let (etx, events) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("bare-call".into())
-            .spawn(move || {
-                CallThread {
-                    rx,
-                    wake: rx_wake,
-                    events: etx,
-                    filter,
-                    conns: Vec::new(),
-                }
-                .run()
-            })?;
-        Ok(Calls {
-            tx: Some(tx),
-            wake,
-            events,
-            thread: Some(thread),
-        })
+        let t = CallThread { rx, wake: rx_wake, events: etx, notify, filter, conns: Vec::new(), sent: false, media: None, no_media: false };
+        let thread = std::thread::Builder::new().name("bare-call".into()).spawn(move || t.run())?;
+        Ok(Calls { tx: Some(tx), wake, events, thread: Some(thread) })
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -172,38 +156,133 @@ struct Conn {
     id: Id,
     pc: RTCPeerConnection,
     socket: Option<UdpSocket>,
-    senders: Vec<RTCRtpSenderId>,
+    /// The address of the host candidate. A datagram is read with the local address that `rtc` knows.
+    local: Option<SocketAddr>,
+    /// The page's number of each channel that the page made: `(page number, rtc id)`.
+    channels: Vec<(u32, usize)>,
+    /// The last SDP that `create_offer` or `create_answer` gave, for `check_edit`.
+    made: Option<RTCSessionDescription>,
+    connected: bool,
+    /// The RTP sequence number and timestamp of the next captured frame.
+    seq: u16,
+    ts: u32,
+    /// One Opus decoder per remote SSRC.
+    decoders: Vec<(u32, opus::Decoder)>,
+}
+
+/// The microphone and the speaker of the call thread: open while a connection with an audio sender is connected and the user allowed
+/// the microphone.
+struct Media {
+    _audio: audio::Audio,
+    _capture: audio::Stream,
+    _playback: audio::Stream,
+    mic: ring::Consumer,
+    speaker: ring::Producer,
+    encoder: opus::Encoder,
+}
+
+impl Media {
+    fn open(wake: &UdpSocket) -> Result<Media, String> {
+        let a = audio::Audio::open("Bare")?;
+        let w = wake.try_clone().map_err(|e| e.to_string())?;
+        let wake: audio::Wake = std::sync::Arc::new(move || {
+            let _ = w.send(&[0]);
+        });
+        // About 340 ms each (a power of two): the call thread takes 20 ms frames as they come; a full ring drops samples.
+        let (mic_tx, mic) = ring::Ring::new(16_384);
+        let (speaker, play_rx) = ring::Ring::new(16_384);
+        let capture = a.capture(None, mic_tx, wake.clone())?;
+        let playback = a.playback(None, play_rx, wake)?;
+        Ok(Media { _audio: a, _capture: capture, _playback: playback, mic, speaker, encoder: opus::Encoder::new()? })
+    }
+}
+
+/// Send one Opus frame on the first sender of a connection, with the payload type that the far side chose for Opus.
+fn send_rtp(c: &mut Conn, now: Instant, seq: u16, ts: u32, payload: Bytes) -> Result<(), String> {
+    let sender: Option<RTCRtpSenderId> = c.pc.get_senders().next();
+    let Some(mut s) = sender.and_then(|s| c.pc.rtp_sender(s)) else { return Err("no audio sender".into()) };
+    let p = s.get_parameters();
+    let ssrc = p.encodings.first().and_then(|e| e.rtp_coding_parameters.ssrc).unwrap_or(0);
+    let payload_type = p.rtp_parameters.codecs.iter().find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS)).map_or(OPUS_PT, |c| c.payload_type);
+    let header = rtc::rtp::header::Header { version: 2, payload_type, sequence_number: seq, timestamp: ts, ssrc, ..Default::default() };
+    s.write_rtp(now, rtc::rtp::packet::Packet { header, payload }).map_err(|e| e.to_string())
 }
 
 struct CallThread {
     rx: Receiver<Cmd>,
     wake: UdpSocket,
     events: Sender<Event>,
+    notify: fn(),
     filter: Filter,
     conns: Vec<Conn>,
+    /// An event went out since the last `notify`.
+    sent: bool,
+    media: Option<Media>,
+    /// Opening the sound failed once: do not try again.
+    no_media: bool,
 }
 
 fn opus() -> RTCRtpCodec {
-    RTCRtpCodec {
-        mime_type: MIME_TYPE_OPUS.to_owned(),
-        clock_rate: 48000,
-        channels: 2,
-        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-        rtcp_feedback: vec![],
-    }
+    RTCRtpCodec { mime_type: MIME_TYPE_OPUS.to_owned(), clock_rate: 48000, channels: 2, sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(), rtcp_feedback: vec![] }
 }
 
 /// The address in a candidate line (`candidate:<foundation> <component> <transport> <priority> <address> <port> typ ...`).
 /// `None` for a name (mDNS `.local`): Bare does not resolve those.
 fn candidate_ip(line: &str) -> Option<IpAddr> {
-    line.trim_start_matches("candidate:")
-        .split_whitespace()
-        .nth(4)?
-        .parse()
-        .ok()
+    line.trim_start_matches("candidate:").split_whitespace().nth(4)?.parse().ok()
+}
+
+/// Remove the `a=candidate` lines of refused addresses from a remote SDP, so `set_remote_description` never adds them.
+fn filter_sdp(sdp: &str, filter: Filter) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.split_inclusive('\n') {
+        if let Some(c) = line.strip_prefix("a=")
+            && c.starts_with("candidate:")
+            && !candidate_ip(c.trim_end()).is_some_and(|ip| filter.allows(ip))
+        {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// The lines of an SDP that the page may not change: ICE credentials, the DTLS fingerprint and setup role, the media sections and
+/// their `mid`.
+fn fixed_lines(sdp: &str) -> Vec<&str> {
+    sdp.lines().map(str::trim_end).filter(|l| ["a=ice-ufrag:", "a=ice-pwd:", "a=fingerprint:", "a=setup:", "a=mid:", "m="].iter().any(|p| l.starts_with(p))).map(|l| if l.starts_with("m=") { l.split(' ').next().unwrap_or(l) } else { l }).collect()
+}
+
+/// The SDP that `rtc` gets for the page's `setLocalDescription`: its own string when the page's text equals it or only edits what
+/// the design allows (codecs, formats, bandwidth and attributes of a media section). Else `InvalidModificationError`.
+fn check_edit(made: Option<&RTCSessionDescription>, kind: &str, sdp: &str) -> Result<RTCSessionDescription, String> {
+    let Some(made) = made.filter(|m| m.sdp_type.to_string() == kind) else { return Err("InvalidStateError: no local description was made of this type".into()) };
+    if sdp.is_empty() || sdp == made.sdp || fixed_lines(sdp) == fixed_lines(&made.sdp) {
+        return Ok(made.clone());
+    }
+    Err("InvalidModificationError: the SDP changes ICE, DTLS or media sections".into())
+}
+
+/// The address of the interface that routes to the internet. No packet is sent: a UDP `connect` only picks the route.
+fn default_route_ip() -> Option<IpAddr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
+}
+
+fn description(kind: &str, sdp: String) -> RTCSessionDescription {
+    let mut d = RTCSessionDescription::default();
+    d.sdp_type = RTCSdpType::from(kind);
+    d.sdp = sdp;
+    d
 }
 
 impl CallThread {
+    fn send(&mut self, e: Event) {
+        self.sent = true;
+        let _ = self.events.send(e);
+    }
+
     fn run(mut self) {
         let mut buf = vec![0u8; 2048];
         loop {
@@ -215,29 +294,22 @@ impl CallThread {
                 }
             }
             while self.wake.recv(&mut buf).is_ok() {}
+            self.media_step();
             for i in 0..self.conns.len() {
                 self.flush(i);
             }
+            if std::mem::take(&mut self.sent) {
+                (self.notify)();
+            }
             let now = Instant::now();
-            let next = self
-                .conns
-                .iter_mut()
-                .filter_map(|c| c.pc.poll_timeout())
-                .min();
+            let next = self.conns.iter_mut().filter_map(|c| c.pc.poll_timeout()).min();
             let timeout = next.map(|t| {
                 let d = t.saturating_duration_since(now);
-                Timespec {
-                    tv_sec: d.as_secs() as _,
-                    tv_nsec: d.subsec_nanos() as _,
-                }
+                Timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ }
             });
             let ready: Vec<bool> = {
                 let mut fds = vec![PollFd::new(&self.wake, PollFlags::IN)];
-                let socks: Vec<&UdpSocket> = self
-                    .conns
-                    .iter()
-                    .filter_map(|c| c.socket.as_ref())
-                    .collect();
+                let socks: Vec<&UdpSocket> = self.conns.iter().filter_map(|c| c.socket.as_ref()).collect();
                 fds.extend(socks.iter().map(|s| PollFd::new(*s, PollFlags::IN)));
                 match poll(&mut fds, timeout.as_ref()) {
                     Ok(_) | Err(rustix::io::Errno::INTR) => {}
@@ -256,138 +328,147 @@ impl CallThread {
             }
             let now = Instant::now();
             for i in 0..self.conns.len() {
-                if self.conns[i].pc.poll_timeout().is_some_and(|t| t <= now) {
-                    let r = self.conns[i].pc.handle_timeout(now);
-                    self.report(i, r);
+                if self.conns[i].pc.poll_timeout().is_some_and(|t| t <= now)
+                    && let Err(e) = self.conns[i].pc.handle_timeout(now)
+                {
+                    let id = self.conns[i].id;
+                    self.send(Event::Error { id, error: e.to_string() });
                 }
             }
         }
     }
 
-    fn find(&self, id: Id) -> Option<usize> {
-        self.conns.iter().position(|c| c.id == id)
-    }
-
-    fn error(&self, id: Id, error: String) {
-        let _ = self.events.send(Event::Error { id, error });
-    }
-
-    fn report<T, E: std::fmt::Display>(&self, i: usize, r: Result<T, E>) -> Option<T> {
-        r.map_err(|e| self.error(self.conns[i].id, e.to_string()))
-            .ok()
+    /// Open or close the sound as the calls need it, and send each captured 20 ms frame on every connected call.
+    fn media_step(&mut self) {
+        // A test filter (`allow_all`) never opens the sound of the machine.
+        let want = self.filter.permitted && !self.filter.allow_all && self.conns.iter_mut().any(|c| c.connected && c.pc.get_senders().next().is_some());
+        if !want {
+            self.media = None;
+            return;
+        }
+        if self.media.is_none() && !self.no_media {
+            match Media::open(&self.wake) {
+                Ok(m) => self.media = Some(m),
+                Err(e) => {
+                    self.no_media = true;
+                    let id = self.conns[0].id;
+                    self.send(Event::Error { id, error: format!("audio: {e}") });
+                }
+            }
+        }
+        let Some(m) = &mut self.media else { return };
+        let (mut pcm, mut pkt) = ([0i16; opus::FRAME], [0u8; 1500]);
+        let now = Instant::now();
+        while m.mic.len() >= opus::FRAME {
+            m.mic.pop(&mut pcm);
+            // A failed frame is skipped; the timestamp still moves, as a lost frame does.
+            let n = m.encoder.encode(&pcm, &mut pkt).unwrap_or(0);
+            for c in self.conns.iter_mut().filter(|c| c.connected) {
+                // 2 bytes or less is a DTX frame: nothing is sent, and the far side fills the gap.
+                if n > 2 && send_rtp(c, now, c.seq, c.ts, Bytes::copy_from_slice(&pkt[..n])).is_ok() {
+                    c.seq = c.seq.wrapping_add(1);
+                }
+                c.ts = c.ts.wrapping_add(opus::FRAME as u32);
+            }
+        }
     }
 
     fn command(&mut self, cmd: Cmd) {
         let now = Instant::now();
+        let filter = self.filter;
         let id = match &cmd {
             Cmd::Permit(p) => {
                 self.filter.permitted = *p;
                 return;
             }
-            Cmd::Open { id, loopback } => {
-                match open(*loopback) {
-                    Ok((pc, socket)) => self.conns.push(Conn {
-                        id: *id,
-                        pc,
-                        socket,
-                        senders: Vec::new(),
-                    }),
-                    Err(e) => self.error(*id, e),
+            Cmd::Open { id, config } => {
+                match open(config, filter.permitted) {
+                    Ok((pc, socket, local)) => self.conns.push(Conn { id: *id, pc, socket, local, channels: Vec::new(), made: None, connected: false, seq: 0, ts: 0, decoders: Vec::new() }),
+                    Err(e) => self.send(Event::Error { id: *id, error: e }),
                 }
                 return;
             }
-            Cmd::AddAudio { id, .. }
-            | Cmd::CreateOffer { id }
-            | Cmd::CreateAnswer { id }
-            | Cmd::SetLocal { id, .. }
-            | Cmd::SetRemote { id, .. }
-            | Cmd::AddCandidate { id, .. }
-            | Cmd::SendRtp { id, .. }
-            | Cmd::Close { id } => *id,
+            Cmd::Op { id, .. } | Cmd::AddTransceiver { id, .. } | Cmd::CreateChannel { id, .. } | Cmd::ChannelSend { id, .. } | Cmd::ChannelClose { id, .. } | Cmd::SendRtp { id, .. } | Cmd::Close { id } => *id,
         };
-        let Some(i) = self.find(id) else {
-            return self.error(id, "no such connection".into());
+        let Some(i) = self.conns.iter().position(|c| c.id == id) else {
+            if let Cmd::Op { req, .. } = cmd {
+                self.send(Event::Reply { id, req, result: Err("InvalidStateError: the connection is closed".into()) });
+            }
+            return;
         };
         let c = &mut self.conns[i];
+        let mut out = Vec::new();
         let r: Result<(), String> = match cmd {
-            Cmd::AddAudio { ssrc, .. } => {
-                let enc = RTCRtpEncodingParameters {
-                    rtp_coding_parameters: RTCRtpCodingParameters {
-                        ssrc: Some(ssrc),
-                        ..Default::default()
+            Cmd::Op { req, op, .. } => {
+                let result = match op {
+                    Op::CreateOffer { ice_restart } => {
+                        if ice_restart {
+                            c.pc.restart_ice();
+                        }
+                        c.pc.create_offer(None).map(|d| {
+                            let a = Answer::Sdp(d.sdp_type.to_string(), d.sdp.clone());
+                            c.made = Some(d);
+                            a
+                        })
+                    }
+                    .map_err(|e| e.to_string()),
+                    Op::CreateAnswer => c
+                        .pc
+                        .create_answer(None)
+                        .map(|d| {
+                            let a = Answer::Sdp(d.sdp_type.to_string(), d.sdp.clone());
+                            c.made = Some(d);
+                            a
+                        })
+                        .map_err(|e| e.to_string()),
+                    Op::SetLocal { kind, sdp } => {
+                        let d = if kind == "rollback" { Ok(description("rollback", String::new())) } else { check_edit(c.made.as_ref(), &kind, &sdp) };
+                        d.and_then(|d| c.pc.set_local_description(now, d).map(|_| Answer::Done).map_err(|e| e.to_string()))
+                    }
+                    Op::SetRemote { kind, sdp } => c.pc.set_remote_description(now, description(&kind, filter_sdp(&sdp, filter))).map(|_| Answer::Done).map_err(|e| e.to_string()),
+                    Op::AddCandidate(init) => match candidate_ip(&init.candidate) {
+                        Some(ip) if filter.allows(ip) => c.pc.add_remote_candidate(init).map(|_| Answer::Done).map_err(|e| e.to_string()),
+                        // An empty candidate ends the remote candidates. A refused one is dropped with no error, as a browser drops an
+                        // unreachable one.
+                        _ => Ok(Answer::Done),
                     },
-                    codec: opus(),
-                    ..Default::default()
                 };
-                let track = MediaStreamTrack::new(
-                    format!("s{id}"),
-                    format!("a{ssrc}"),
-                    "audio".to_owned(),
-                    RtpCodecKind::Audio,
-                    vec![enc],
-                );
-                c.pc.add_track(track)
-                    .map(|s| c.senders.push(s))
-                    .map_err(|e| e.to_string())
+                out.push(Event::Reply { id, req, result });
+                Ok(())
             }
-            Cmd::CreateOffer { .. } => {
-                c.pc.create_offer(None)
-                    .map(|desc| {
-                        drop(self.events.send(Event::Description {
-                            id,
-                            desc: Box::new(desc),
-                        }))
-                    })
-                    .map_err(|e| e.to_string())
-            }
-            Cmd::CreateAnswer { .. } => {
-                c.pc.create_answer(None)
-                    .map(|desc| {
-                        drop(self.events.send(Event::Description {
-                            id,
-                            desc: Box::new(desc),
-                        }))
-                    })
-                    .map_err(|e| e.to_string())
-            }
-            Cmd::SetLocal { desc, .. } => {
-                c.pc.set_local_description(now, desc)
-                    .map_err(|e| e.to_string())
-            }
-            Cmd::SetRemote { desc, .. } => {
-                c.pc.set_remote_description(now, desc)
-                    .map_err(|e| e.to_string())
-            }
-            Cmd::AddCandidate { init, .. } => match candidate_ip(&init.candidate) {
-                Some(ip) if self.filter.allows(ip) => {
-                    c.pc.add_remote_candidate(init).map_err(|e| e.to_string())
+            Cmd::AddTransceiver { kind, direction, ssrc, stream, track, .. } => {
+                let direction = RTCRtpTransceiverDirection::from(direction.as_str());
+                if kind == "audio" && direction.has_send() {
+                    let enc = RTCRtpEncodingParameters { rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() }, codec: opus(), ..Default::default() };
+                    let track = MediaStreamTrack::new(stream, track, "audio".to_owned(), RtpCodecKind::Audio, vec![enc]);
+                    c.pc.add_transceiver_from_track(track, Some(RTCRtpTransceiverInit { direction, streams: vec![], send_encodings: vec![] })).map(drop).map_err(|e| e.to_string())
+                } else {
+                    let k = if kind == "audio" { RtpCodecKind::Audio } else { RtpCodecKind::Video };
+                    c.pc.add_transceiver_from_kind(k, Some(RTCRtpTransceiverInit { direction, streams: vec![], send_encodings: vec![] })).map(drop).map_err(|e| e.to_string())
                 }
-                // A refused candidate is dropped without an error, as a browser drops an unreachable one.
-                _ => Ok(()),
-            },
-            Cmd::SendRtp {
-                seq, ts, payload, ..
-            } => match c.senders.first().and_then(|s| c.pc.rtp_sender(*s)) {
-                Some(mut s) => {
-                    let ssrc = s
-                        .get_parameters()
-                        .encodings
-                        .first()
-                        .and_then(|e| e.rtp_coding_parameters.ssrc)
-                        .unwrap_or(0);
-                    let header = rtc::rtp::header::Header {
-                        version: 2,
-                        payload_type: OPUS_PT,
-                        sequence_number: seq,
-                        timestamp: ts,
-                        ssrc,
-                        ..Default::default()
-                    };
-                    s.write_rtp(now, rtc::rtp::packet::Packet { header, payload })
-                        .map_err(|e| e.to_string())
+            }
+            Cmd::CreateChannel { dc, label, ordered, max_retransmits, max_packet_life_time, protocol, negotiated, .. } => {
+                let init = RTCDataChannelInit { ordered, max_retransmits, max_packet_life_time, protocol: protocol.clone(), negotiated };
+                match c.pc.create_data_channel(&label, Some(init)) {
+                    Ok(ch) => {
+                        let chan = ch.id();
+                        c.channels.push((dc, chan));
+                        out.push(Event::Channel { id, dc: Some(dc), chan, label, protocol, ordered });
+                        Ok(())
+                    }
+                    Err(e) => Err(e.to_string()),
                 }
-                None => Err("no audio track".into()),
+            }
+            Cmd::ChannelSend { dc, data, text, .. } => match c.pc.data_channel(dc as usize) {
+                Some(mut ch) if text => ch.send_text(now, String::from_utf8_lossy(&data).into_owned()).map_err(|e| e.to_string()),
+                Some(mut ch) => ch.send(now, BytesMut::from(&data[..])).map_err(|e| e.to_string()),
+                None => Err("no such channel".into()),
             },
+            Cmd::ChannelClose { dc, .. } => match c.pc.data_channel(dc as usize) {
+                Some(mut ch) => ch.close().map_err(|e| e.to_string()),
+                None => Ok(()),
+            },
+            Cmd::SendRtp { seq, ts, payload, .. } => send_rtp(c, now, seq, ts, payload),
             Cmd::Close { .. } => {
                 let _ = c.pc.close();
                 self.conns.remove(i);
@@ -395,14 +476,20 @@ impl CallThread {
             }
             Cmd::Open { .. } | Cmd::Permit(_) => unreachable!(),
         };
-        if let Err(e) = r {
-            self.error(id, e);
+        if let Err(error) = r {
+            out.push(Event::Error { id, error });
+        }
+        for e in out {
+            self.send(e);
         }
     }
 
     /// Send what the connection has to send, and pass its events and media to the page side.
     fn flush(&mut self, i: usize) {
+        let mut out = Vec::new();
+        let media = &mut self.media;
         let c = &mut self.conns[i];
+        let id = c.id;
         while let Some(m) = c.pc.poll_write() {
             if let Some(s) = &c.socket {
                 let _ = s.send_to(&m.message, m.transport.peer_addr);
@@ -410,98 +497,122 @@ impl CallThread {
         }
         while let Some(e) = c.pc.poll_event() {
             let ev = match e {
-                RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
-                    Event::State { id: c.id, state }
+                RTCPeerConnectionEvent::OnConnectionStateChangeEvent(s) => {
+                    c.connected = s == RTCPeerConnectionState::Connected;
+                    Event::State { id, kind: "connection", state: s.to_string() }
                 }
+                RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(s) => Event::State { id, kind: "ice", state: s.to_string() },
+                RTCPeerConnectionEvent::OnIceGatheringStateChangeEvent(s) => Event::State { id, kind: "gathering", state: s.to_string() },
+                RTCPeerConnectionEvent::OnSignalingStateChangeEvent(s) => Event::State { id, kind: "signaling", state: s.to_string() },
                 RTCPeerConnectionEvent::OnIceCandidateEvent(ice) => match ice.candidate.to_json() {
-                    Ok(init) => Event::Candidate { id: c.id, init },
+                    Ok(init) => Event::Candidate { id, candidate: Some(init) },
                     Err(_) => continue,
                 },
+                RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnOpen(init)) => {
+                    let ids: Vec<_> = c.pc.get_transceivers().collect();
+                    let mid = ids.into_iter().find_map(|t| c.pc.rtp_transceiver(t).filter(|t| t.receiver() == Some(init.receiver_id)).and_then(|t| t.mid().clone())).unwrap_or_default();
+                    Event::Track { id, track: init.track_id.to_string(), mid, streams: init.stream_ids.iter().map(ToString::to_string).collect() }
+                }
+                RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(chan)) => {
+                    if !c.channels.iter().any(|&(_, k)| k == chan)
+                        && let Some(ch) = c.pc.data_channel(chan)
+                    {
+                        out.push(Event::Channel { id, dc: None, chan, label: ch.label().to_owned(), protocol: ch.protocol().to_owned(), ordered: ch.ordered() });
+                    }
+                    Event::ChannelOpen { id, chan }
+                }
+                RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnClose(chan)) => Event::ChannelClose { id, chan },
                 _ => continue,
             };
-            let _ = self.events.send(ev);
+            out.push(ev);
         }
         while let Some(m) = c.pc.poll_read() {
-            if let RTCMessage::RtpPacket(_, p) = m.message {
-                let _ = self.events.send(Event::Rtp {
-                    id: c.id,
-                    len: p.payload.len(),
-                });
+            match m.message {
+                RTCMessage::RtpPacket(_, p) => match media.as_mut() {
+                    // The sound is open: play the frame. A full speaker ring drops it (the drift limit).
+                    Some(m) => {
+                        let ssrc = p.header.ssrc;
+                        let i = match c.decoders.iter().position(|d| d.0 == ssrc) {
+                            Some(i) => i,
+                            None => match opus::Decoder::new() {
+                                Ok(d) => {
+                                    c.decoders.push((ssrc, d));
+                                    c.decoders.len() - 1
+                                }
+                                Err(_) => continue,
+                            },
+                        };
+                        let mut pcm = [0i16; opus::FRAME];
+                        if let Ok(n) = c.decoders[i].1.decode(Some(&p.payload), &mut pcm)
+                            && m.speaker.free() >= n
+                        {
+                            m.speaker.push(&pcm[..n]);
+                        }
+                    }
+                    None => out.push(Event::Rtp { id, len: p.payload.len() }),
+                },
+                RTCMessage::DataChannelMessage(chan, msg) => out.push(Event::ChannelMessage { id, chan, data: msg.data.to_vec(), text: msg.is_string }),
+                _ => {}
             }
+        }
+        for e in out {
+            self.send(e);
         }
     }
 
-    /// Read every waiting datagram of one connection. A datagram from a refused address never reaches `rtc`, so `rtc-ice`
-    /// cannot learn a peer-reflexive candidate from it.
+    /// Read every waiting datagram of one connection. A datagram from a refused address never reaches `rtc`, so `rtc-ice` cannot learn
+    /// a peer-reflexive candidate from it.
     fn read(&mut self, i: usize, buf: &mut [u8]) {
         let filter = self.filter;
         let c = &mut self.conns[i];
-        let Some(socket) = &c.socket else { return };
-        let Ok(local_addr) = socket.local_addr() else {
-            return;
-        };
+        let (Some(socket), Some(local_addr)) = (&c.socket, c.local) else { return };
         // `WouldBlock` ends the batch; another error drops this wake's reads and the next `poll` tries again.
         while let Ok((n, peer_addr)) = socket.recv_from(buf) {
             if !filter.allows(peer_addr.ip()) {
                 continue;
             }
-            let t = TransportContext {
-                local_addr,
-                peer_addr,
-                ecn: None,
-                transport_protocol: TransportProtocol::UDP,
-            };
-            if let Err(e) = c.pc.handle_read(TaggedBytesMut {
-                now: Instant::now(),
-                transport: t,
-                message: BytesMut::from(&buf[..n]),
-            }) {
-                let _ = self.events.send(Event::Error {
-                    id: c.id,
-                    error: e.to_string(),
-                });
+            let t = TransportContext { local_addr, peer_addr, ecn: None, transport_protocol: TransportProtocol::UDP };
+            if let Err(e) = c.pc.handle_read(TaggedBytesMut { now: Instant::now(), transport: t, message: BytesMut::from(&buf[..n]) }) {
+                self.sent = true;
+                let _ = self.events.send(Event::Error { id: c.id, error: e.to_string() });
             }
         }
     }
 }
 
-/// A new peer connection that offers Opus, with a loopback host candidate when `loopback` is set.
-fn open(loopback: bool) -> Result<(RTCPeerConnection, Option<UdpSocket>), String> {
+/// A new peer connection that offers Opus. It gets a host candidate on the default-route address when the user allowed the
+/// microphone, or a loopback candidate for tests.
+fn open(config: &Config, permitted: bool) -> Result<(RTCPeerConnection, Option<UdpSocket>, Option<SocketAddr>), String> {
     let s = |e: &dyn std::fmt::Display| e.to_string();
     let mut me = MediaEngine::default();
-    me.register_codec(
-        RTCRtpCodecParameters {
-            rtp_codec: opus(),
-            payload_type: OPUS_PT,
-        },
-        RtpCodecKind::Audio,
-    )
-    .map_err(|e| s(&e))?;
-    let mut pc = RTCPeerConnectionBuilder::new()
-        .with_configuration(RTCConfigurationBuilder::new().build())
-        .with_media_engine(me)
-        .build(Instant::now())
-        .map_err(|e| s(&e))?;
-    if !loopback {
-        return Ok((pc, None));
-    }
-    let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| s(&e))?;
+    me.register_codec(RTCRtpCodecParameters { rtp_codec: opus(), payload_type: OPUS_PT }, RtpCodecKind::Audio).map_err(|e| s(&e))?;
+    let servers = config.ice_servers.iter().map(|(urls, username, credential)| RTCIceServer { urls: urls.clone(), username: username.clone(), credential: credential.clone() }).collect();
+    let policy = if config.relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All };
+    let configuration = RTCConfigurationBuilder::new().with_ice_servers(servers).with_ice_transport_policy(policy).build();
+    let mut pc = RTCPeerConnectionBuilder::new().with_configuration(configuration).with_media_engine(me).build(Instant::now()).map_err(|e| s(&e))?;
+    let ip = if config.loopback {
+        IpAddr::from([127, 0, 0, 1])
+    } else if permitted && !config.relay_only {
+        match default_route_ip() {
+            Some(ip) => ip,
+            None => {
+                pc.add_local_candidate(RTCIceCandidateInit::default()).map_err(|e| s(&e))?;
+                return Ok((pc, None, None));
+            }
+        }
+    } else {
+        // No address to give: gathering ends at once.
+        pc.add_local_candidate(RTCIceCandidateInit::default()).map_err(|e| s(&e))?;
+        return Ok((pc, None, None));
+    };
+    let socket = UdpSocket::bind(SocketAddr::new(ip, 0)).map_err(|e| s(&e))?;
     socket.set_nonblocking(true).map_err(|e| s(&e))?;
     let addr = socket.local_addr().map_err(|e| s(&e))?;
-    let base_config = CandidateConfig {
-        network: "udp".to_owned(),
-        address: addr.ip().to_string(),
-        port: addr.port(),
-        component: 1,
-        ..Default::default()
-    };
-    let c = CandidateHostConfig {
-        base_config,
-        ..Default::default()
-    }
-    .new_candidate_host()
-    .map_err(|e| s(&e))?;
+    let base_config = CandidateConfig { network: "udp".to_owned(), address: addr.ip().to_string(), port: addr.port(), component: 1, ..Default::default() };
+    let c = CandidateHostConfig { base_config, ..Default::default() }.new_candidate_host().map_err(|e| s(&e))?;
     let init = RTCIceCandidate::from(&c).to_json().map_err(|e| s(&e))?;
     pc.add_local_candidate(init).map_err(|e| s(&e))?;
-    Ok((pc, Some(socket)))
+    // The host candidate is the only one until STUN and TURN come: gathering ends now.
+    pc.add_local_candidate(RTCIceCandidateInit::default()).map_err(|e| s(&e))?;
+    Ok((pc, Some(socket), Some(addr)))
 }

@@ -1,0 +1,1330 @@
+// WebRTC (W3C WebRTC 1.0, Media Capture and Streams). Made at the first read of one of its names, with `BARE_WEBRTC=1` only
+// (`browser_shims.rs`). The source gives a function; the host calls it with `rtc(op, ...)`, the native side (`browser_webrtc.rs`).
+// It gives the object of `navigator.mediaDevices`. The call thread of `bare-rtc` does ICE, DTLS, SCTP and RTP; this file keeps the
+// state that the page sees: descriptions, transceivers, channels and the events.
+(function () {
+  "use strict";
+  return function (rtc) {
+    var P = new WeakMap(),
+      PCS = {},
+      MAKE = {};
+    function st(o) {
+      var s = P.get(o);
+      if (!s) throw new TypeError("Illegal invocation");
+      return s;
+    }
+    function uuid() {
+      return crypto.randomUUID();
+    }
+    function err(name, text) {
+      return new DOMException(text, name);
+    }
+    // An error text of the call thread starts with the DOMException name when it has one.
+    function rtcErr(e) {
+      var m = /^(\w+Error): (.*)$/.exec(e);
+      return m ? err(m[1], m[2]) : err("OperationError", e);
+    }
+    function ev(type, fields, init) {
+      var e = new Event(type, init);
+      for (var k in fields)
+        Object.defineProperty(e, k, {
+          value: fields[k],
+          enumerable: true,
+          configurable: true,
+        });
+      return e;
+    }
+    function handlers(C, types) {
+      types.forEach(function (t) {
+        var k = "_on" + t;
+        Object.defineProperty(C.prototype, "on" + t, {
+          get: function () {
+            return this[k] || null;
+          },
+          set: function (f) {
+            if (this[k]) this.removeEventListener(t, this[k]);
+            this[k] = typeof f === "function" ? f : null;
+            if (this[k]) this.addEventListener(t, this[k]);
+          },
+          enumerable: true,
+          configurable: true,
+        });
+      });
+    }
+    function tag(C, name) {
+      Object.defineProperty(C.prototype, Symbol.toStringTag, {
+        value: name,
+        configurable: true,
+      });
+    }
+
+    class RTCSessionDescription {
+      constructor(init) {
+        init = init || {};
+        this.type = init.type === undefined ? "" : String(init.type);
+        this.sdp =
+          init.sdp === undefined || init.sdp === null ? "" : String(init.sdp);
+      }
+      toJSON() {
+        return { type: this.type, sdp: this.sdp };
+      }
+    }
+    class RTCIceCandidate {
+      constructor(init) {
+        init = init || {};
+        if (init.sdpMid == null && init.sdpMLineIndex == null)
+          throw new TypeError(
+            "Failed to construct 'RTCIceCandidate': sdpMid and sdpMLineIndex are both null.",
+          );
+        var c = String(init.candidate || "");
+        this.candidate = c;
+        this.sdpMid = init.sdpMid == null ? null : String(init.sdpMid);
+        this.sdpMLineIndex =
+          init.sdpMLineIndex == null ? null : init.sdpMLineIndex | 0;
+        this.usernameFragment =
+          init.usernameFragment == null ? null : String(init.usernameFragment);
+        var f = c.replace(/^candidate:/, "").split(" ");
+        var ty = f.indexOf("typ");
+        this.foundation = f[0] || null;
+        this.component = f[1] === "1" ? "rtp" : f[1] === "2" ? "rtcp" : null;
+        this.protocol = f[2] ? f[2].toLowerCase() : null;
+        this.priority = f[3] ? +f[3] : null;
+        this.address = f[4] || null;
+        this.port = f[5] ? +f[5] : null;
+        this.type = ty > 0 ? f[ty + 1] : null;
+        this.tcpType = null;
+        this.relatedAddress = null;
+        this.relatedPort = null;
+      }
+      toJSON() {
+        return {
+          candidate: this.candidate,
+          sdpMid: this.sdpMid,
+          sdpMLineIndex: this.sdpMLineIndex,
+          usernameFragment: this.usernameFragment,
+        };
+      }
+    }
+
+    class MediaStreamTrack extends EventTarget {
+      constructor(k) {
+        if (k !== MAKE) throw new TypeError("Illegal constructor");
+        super();
+      }
+      get id() {
+        return st(this).id;
+      }
+      get kind() {
+        return st(this).kind;
+      }
+      get label() {
+        return st(this).label;
+      }
+      get enabled() {
+        return st(this).enabled;
+      }
+      set enabled(v) {
+        st(this).enabled = !!v;
+      }
+      get muted() {
+        return st(this).muted;
+      }
+      get readyState() {
+        return st(this).state;
+      }
+      get contentHint() {
+        return st(this).hint;
+      }
+      set contentHint(v) {
+        st(this).hint = String(v);
+      }
+      stop() {
+        st(this).state = "ended";
+      }
+      clone() {
+        var s = st(this);
+        return track(s.kind, s.label, s.remote);
+      }
+      getSettings() {
+        var s = st(this);
+        return s.kind === "audio"
+          ? {
+              deviceId: "default",
+              groupId: "default",
+              sampleRate: 48000,
+              channelCount: 1,
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            }
+          : {};
+      }
+      getConstraints() {
+        return {};
+      }
+      getCapabilities() {
+        return st(this).kind === "audio"
+          ? {
+              deviceId: "default",
+              groupId: "default",
+              channelCount: { min: 1, max: 2 },
+              sampleRate: { min: 48000, max: 48000 },
+              echoCancellation: [true, false],
+              noiseSuppression: [true, false],
+              autoGainControl: [true, false],
+            }
+          : {};
+      }
+      applyConstraints() {
+        return Promise.resolve();
+      }
+    }
+    handlers(MediaStreamTrack, ["mute", "unmute", "ended"]);
+    function track(kind, label, remote, id) {
+      var t = new MediaStreamTrack(MAKE);
+      P.set(t, {
+        id: id || uuid(),
+        kind: kind,
+        label: label,
+        enabled: true,
+        muted: !!remote,
+        state: "live",
+        hint: "",
+        remote: !!remote,
+      });
+      return t;
+    }
+
+    class MediaStream extends EventTarget {
+      constructor(arg) {
+        super();
+        var tracks =
+          arg instanceof MediaStream
+            ? st(arg).tracks.slice()
+            : Array.isArray(arg)
+              ? arg.slice()
+              : [];
+        P.set(this, { id: uuid(), tracks: tracks });
+      }
+      get id() {
+        return st(this).id;
+      }
+      get active() {
+        return st(this).tracks.some(function (t) {
+          return t.readyState === "live";
+        });
+      }
+      getTracks() {
+        return st(this).tracks.slice();
+      }
+      getAudioTracks() {
+        return st(this).tracks.filter(function (t) {
+          return t.kind === "audio";
+        });
+      }
+      getVideoTracks() {
+        return st(this).tracks.filter(function (t) {
+          return t.kind === "video";
+        });
+      }
+      getTrackById(id) {
+        return (
+          st(this).tracks.find(function (t) {
+            return t.id === id;
+          }) || null
+        );
+      }
+      addTrack(t) {
+        var s = st(this);
+        if (s.tracks.indexOf(t) < 0) s.tracks.push(t);
+      }
+      removeTrack(t) {
+        var s = st(this),
+          i = s.tracks.indexOf(t);
+        if (i >= 0) s.tracks.splice(i, 1);
+      }
+      clone() {
+        return new MediaStream(
+          this.getTracks().map(function (t) {
+            return t.clone();
+          }),
+        );
+      }
+    }
+    handlers(MediaStream, ["addtrack", "removetrack"]);
+    function stream(id) {
+      var m = new MediaStream();
+      if (id) st(m).id = id;
+      return m;
+    }
+
+    var AUDIO = {
+      codecs: [
+        {
+          mimeType: "audio/opus",
+          clockRate: 48000,
+          channels: 2,
+          sdpFmtpLine: "minptime=10;useinbandfec=1",
+        },
+      ],
+      headerExtensions: [],
+    };
+    function caps(kind) {
+      return kind === "audio"
+        ? JSON.parse(JSON.stringify(AUDIO))
+        : kind === "video"
+          ? { codecs: [], headerExtensions: [] }
+          : null;
+    }
+    function stats() {
+      return Promise.resolve(new RTCStatsReport());
+    }
+    class RTCStatsReport extends Map {}
+    class RTCRtpSender {
+      constructor() {
+        throw new TypeError("Illegal constructor");
+      }
+      get track() {
+        return st(this).track;
+      }
+      get transport() {
+        return null;
+      }
+      get dtmf() {
+        return null;
+      }
+      replaceTrack(t) {
+        st(this).track = t || null;
+        return Promise.resolve();
+      }
+      getParameters() {
+        var s = st(this);
+        return {
+          transactionId: uuid(),
+          encodings: [{ active: true }],
+          codecs: [],
+          headerExtensions: [],
+          rtcp: { cname: s.pc.cname, reducedSize: true },
+        };
+      }
+      setParameters() {
+        return Promise.resolve();
+      }
+      setStreams() {}
+      getStats() {
+        return stats();
+      }
+      static getCapabilities(kind) {
+        return caps(kind);
+      }
+    }
+    class RTCRtpReceiver {
+      constructor() {
+        throw new TypeError("Illegal constructor");
+      }
+      get track() {
+        return st(this).track;
+      }
+      get transport() {
+        return null;
+      }
+      get jitterBufferTarget() {
+        return null;
+      }
+      set jitterBufferTarget(v) {}
+      getParameters() {
+        return { codecs: [], headerExtensions: [], rtcp: {} };
+      }
+      getContributingSources() {
+        return [];
+      }
+      getSynchronizationSources() {
+        return [];
+      }
+      getStats() {
+        return stats();
+      }
+      static getCapabilities(kind) {
+        return caps(kind);
+      }
+    }
+    var DIRS = ["sendrecv", "sendonly", "recvonly", "inactive"];
+    class RTCRtpTransceiver {
+      constructor() {
+        throw new TypeError("Illegal constructor");
+      }
+      get mid() {
+        return st(this).mid;
+      }
+      get sender() {
+        return st(this).sender;
+      }
+      get receiver() {
+        return st(this).receiver;
+      }
+      get direction() {
+        return st(this).dir;
+      }
+      set direction(v) {
+        v = String(v);
+        if (DIRS.indexOf(v) < 0)
+          throw new TypeError(
+            "The provided value '" +
+              v +
+              "' is not a valid enum value of type RTCRtpTransceiverDirection.",
+          );
+        var s = st(this);
+        if (s.stopped)
+          throw err("InvalidStateError", "The transceiver is stopped.");
+        if (s.dir !== v) {
+          s.dir = v;
+          need(s.pc);
+        }
+      }
+      get currentDirection() {
+        return st(this).cur;
+      }
+      stop() {
+        var s = st(this);
+        s.stopped = true;
+        s.dir = "stopped";
+        s.cur = "stopped";
+      }
+      setCodecPreferences(codecs) {
+        (codecs || []).forEach(function (c) {
+          if (
+            !/^audio\/(opus|red|telephone-event|cn)$/i.test(c.mimeType) &&
+            !/^video\//i.test(c.mimeType) &&
+            !/^audio\//i.test(c.mimeType)
+          )
+            throw err(
+              "InvalidModificationError",
+              "The codec is not supported.",
+            );
+        });
+      }
+    }
+    function transceiver(pc, kind, dir, t, streams) {
+      var x = Object.create(RTCRtpTransceiver.prototype),
+        snd = Object.create(RTCRtpSender.prototype),
+        rcv = Object.create(RTCRtpReceiver.prototype);
+      P.set(snd, { pc: pc, track: t || null, streams: streams || [] });
+      P.set(rcv, { pc: pc, track: track(kind, "remote " + kind, true) });
+      P.set(x, {
+        pc: pc,
+        kind: kind,
+        mid: null,
+        dir: dir,
+        cur: null,
+        sender: snd,
+        receiver: rcv,
+        stopped: false,
+      });
+      pc.xs.push(x);
+      rtc(2, pc.id, kind, dir, (Math.random() * 0xffffffff) >>> 0, streams && streams[0] ? streams[0].id : "-", t ? t.id : uuid());
+      return x;
+    }
+
+    class RTCDataChannel extends EventTarget {
+      constructor(k) {
+        if (k !== MAKE) throw new TypeError("Illegal constructor");
+        super();
+      }
+      get label() {
+        return st(this).label;
+      }
+      get ordered() {
+        return st(this).ordered;
+      }
+      get maxPacketLifeTime() {
+        return st(this).life;
+      }
+      get maxRetransmits() {
+        return st(this).rex;
+      }
+      get protocol() {
+        return st(this).protocol;
+      }
+      get negotiated() {
+        return st(this).negotiated;
+      }
+      get id() {
+        return st(this).chan;
+      }
+      get readyState() {
+        return st(this).state;
+      }
+      get bufferedAmount() {
+        return 0;
+      }
+      get bufferedAmountLowThreshold() {
+        return st(this).low;
+      }
+      set bufferedAmountLowThreshold(v) {
+        st(this).low = v >>> 0;
+      }
+      get binaryType() {
+        return st(this).bt;
+      }
+      set binaryType(v) {
+        if (v === "blob" || v === "arraybuffer") st(this).bt = v;
+      }
+      send(data) {
+        var s = st(this);
+        if (s.state !== "open")
+          throw err(
+            "InvalidStateError",
+            "Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'",
+          );
+        if (data instanceof Blob) {
+          var q = (s.q = (s.q || Promise.resolve())
+            .then(function () {
+              return data.arrayBuffer();
+            })
+            .then(function (b) {
+              rtc(4, s.pc.id, s.chan, new Uint8Array(b));
+            }));
+          return void q;
+        }
+        var v = ArrayBuffer.isView(data)
+          ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+          : data instanceof ArrayBuffer
+            ? new Uint8Array(data)
+            : String(data);
+        if (s.q)
+          s.q = s.q.then(function () {
+            rtc(4, s.pc.id, s.chan, v);
+          });
+        else rtc(4, s.pc.id, s.chan, v);
+      }
+      close() {
+        var s = st(this);
+        if (s.state === "closing" || s.state === "closed") return;
+        s.state = "closing";
+        if (s.chan !== null) rtc(5, s.pc.id, s.chan);
+      }
+    }
+    handlers(RTCDataChannel, [
+      "open",
+      "bufferedamountlow",
+      "error",
+      "closing",
+      "close",
+      "message",
+    ]);
+    function channel(pc, label, o) {
+      var c = new RTCDataChannel(MAKE);
+      P.set(c, {
+        pc: pc,
+        label: label,
+        ordered: o.ordered !== false,
+        life: o.maxPacketLifeTime == null ? null : o.maxPacketLifeTime,
+        rex: o.maxRetransmits == null ? null : o.maxRetransmits,
+        protocol: String(o.protocol || ""),
+        negotiated: !!o.negotiated,
+        chan: o.id == null ? null : o.id,
+        state: "connecting",
+        low: 0,
+        bt: "arraybuffer",
+        q: null,
+      });
+      return c;
+    }
+
+    // The `m=` sections of an SDP: `[{kind, mid, dir}]`.
+    function sections(sdp) {
+      return sdp
+        .split(/\r?\nm=/)
+        .slice(1)
+        .map(function (b) {
+          var mid = /\r?\na=mid:(\S+)/.exec(b),
+            dir = /\r?\na=(sendrecv|sendonly|recvonly|inactive)/.exec(b);
+          return {
+            kind: b.split(" ")[0],
+            mid: mid ? mid[1] : null,
+            dir: dir ? dir[1] : "sendrecv",
+            msid: (/\r?\na=msid:(\S+) (\S+)/.exec(b) || []).slice(1),
+          };
+        });
+    }
+    var FLIP = {
+      sendonly: "recvonly",
+      recvonly: "sendonly",
+      sendrecv: "sendrecv",
+      inactive: "inactive",
+    };
+    // Give the transceivers the `mid` of their section, in order of kind. A remote offer makes a transceiver for a section that none has.
+    function bind(s, sdp, remote) {
+      sections(sdp).forEach(function (m) {
+        if (m.kind !== "audio" && m.kind !== "video") return;
+        var x =
+          s.xs.find(function (x) {
+            return st(x).mid === m.mid;
+          }) ||
+          s.xs.find(function (x) {
+            var t = st(x);
+            return t.mid === null && t.kind === m.kind && !t.stopped;
+          });
+        if (!x && remote) x = transceiver(s, m.kind, "recvonly");
+        if (!x) return;
+        var t = st(x);
+        t.mid = m.mid;
+        if (remote) t.remoteDir = FLIP[m.dir];
+        else t.cur = s.remote ? m.dir : null;
+        // The far side sends on this section: the page gets its track now, as a browser gives it at the remote description.
+        if (remote && !t.fired && (m.dir === "sendrecv" || m.dir === "sendonly")) {
+          t.fired = true;
+          var ids = m.msid[0] && m.msid[0] !== "-" ? [m.msid[0]] : [];
+          setTimeout(function () {
+            on(s.self, s, 3, 0, m.mid, ids.join(" "));
+          }, 0);
+        }
+      });
+    }
+    // The local description that the page sees: its own text, with the candidates gathered so far in their sections.
+    function withCandidates(s) {
+      if (!s.local) return null;
+      var parts = s.local.sdp.split(/(?=\r?\nm=)/);
+      s.cands.forEach(function (c) {
+        var i = c[1] + 1,
+          line = "\r\na=" + c[0];
+        if (parts[i] && parts[i].indexOf(line) < 0)
+          parts[i] = parts[i].replace(/\r?\n?$/, "") + line + "\r\n";
+      });
+      if (s.gather === "complete") {
+        for (var i = 1; i < parts.length; i++)
+          if (parts[i].indexOf("a=end-of-candidates") < 0)
+            parts[i] =
+              parts[i].replace(/\r?\n?$/, "") + "\r\na=end-of-candidates\r\n";
+      }
+      return new RTCSessionDescription({
+        type: s.local.type,
+        sdp: parts.join(""),
+      });
+    }
+    function setState(o, s, key, v, type) {
+      if (s[key] === v || s.closed) return;
+      s[key] = v;
+      o.dispatchEvent(new Event(type));
+    }
+    // `negotiationneeded` once, in a task, when the connection is stable.
+    function need(s) {
+      if (s.needQueued || s.closed) return;
+      s.needQueued = true;
+      setTimeout(function () {
+        s.needQueued = false;
+        if (!s.closed && s.signaling === "stable")
+          s.self.dispatchEvent(new Event("negotiationneeded"));
+      }, 0);
+    }
+    function ask(s, op, a, b, c) {
+      return new Promise(function (resolve, reject) {
+        if (s.closed)
+          return reject(
+            err("InvalidStateError", "The RTCPeerConnection is closed."),
+          );
+        var req = s.req++;
+        s.wait[req] = [resolve, reject];
+        rtc(
+          1,
+          s.id,
+          req,
+          op,
+          a === undefined ? "" : a,
+          b === undefined ? "" : b,
+          c === undefined ? -1 : c,
+        );
+      });
+    }
+    // Run the operations of a connection one at a time, as the spec's operations chain does.
+    function chain(s, f) {
+      var p = s.ops.then(f);
+      s.ops = p.catch(function () {});
+      return p;
+    }
+    // Candidates come before the page set its local description: they wait for it.
+    function flushCands(o, s) {
+      if (!s.local || s.closed) return;
+      var q = s.pend;
+      s.pend = [];
+      q.forEach(function (c) {
+        if (c === null) {
+          setState(o, s, "gather", "complete", "icegatheringstatechange");
+          o.dispatchEvent(ev("icecandidate", { candidate: null, url: null }));
+          return;
+        }
+        setState(o, s, "gather", "gathering", "icegatheringstatechange");
+        s.cands.push(c);
+        o.dispatchEvent(
+          ev("icecandidate", {
+            candidate: new RTCIceCandidate({
+              candidate: c[0],
+              sdpMid: c[2],
+              sdpMLineIndex: c[1],
+            }),
+            url: null,
+          }),
+        );
+      });
+    }
+    function legacy(p, ok, fail) {
+      if (typeof ok !== "function") return p;
+      return p
+        .then(ok, typeof fail === "function" ? fail : undefined)
+        .then(function () {});
+    }
+
+    class RTCPeerConnection extends EventTarget {
+      constructor(config) {
+        super();
+        config = config || {};
+        var servers = config.iceServers || [];
+        var lines = [config.iceTransportPolicy === "relay" ? "relay" : "all"];
+        servers.forEach(function (sv) {
+          var urls =
+            typeof sv.urls === "string"
+              ? [sv.urls]
+              : Array.from(sv.urls || sv.url || [], String);
+          urls.forEach(function (u) {
+            if (!/^(stuns?|turns?):/.test(u))
+              throw err(
+                "SyntaxError",
+                "Failed to construct 'RTCPeerConnection': '" +
+                  u +
+                  "' is not a valid URL.",
+              );
+          });
+          lines.push(
+            urls.join(" ") +
+              "\t" +
+              (sv.username || "") +
+              "\t" +
+              (sv.credential || ""),
+          );
+        });
+        var o = this;
+        var s = {
+          self: o,
+          id: -1,
+          config: Object.assign(
+            {
+              iceServers: [],
+              iceTransportPolicy: "all",
+              bundlePolicy: "balanced",
+              rtcpMuxPolicy: "require",
+              iceCandidatePoolSize: 0,
+              certificates: [],
+            },
+            config,
+          ),
+          signaling: "stable",
+          gather: "new",
+          ice: "new",
+          conn: "new",
+          closed: false,
+          local: null,
+          remote: null,
+          pendLocal: null,
+          pendRemote: null,
+          curLocal: null,
+          curRemote: null,
+          xs: [],
+          chans: {},
+          mine: {},
+          req: 0,
+          wait: {},
+          ops: Promise.resolve(),
+          pend: [],
+          cands: [],
+          needQueued: false,
+          dcs: 0,
+          cname: uuid(),
+        };
+        P.set(this, s);
+        s.id = rtc(0, lines.join("\n"), function (kind, a, b, c, d, e) {
+          on(o, s, kind, a, b, c, d, e);
+        });
+        PCS[s.id] = s;
+      }
+      get localDescription() {
+        return withCandidates(st(this));
+      }
+      get currentLocalDescription() {
+        var s = st(this);
+        return s.signaling === "stable" ? withCandidates(s) : null;
+      }
+      get pendingLocalDescription() {
+        var s = st(this);
+        return s.signaling === "stable" ? null : withCandidates(s);
+      }
+      get remoteDescription() {
+        var s = st(this);
+        return s.remote ? new RTCSessionDescription(s.remote) : null;
+      }
+      get currentRemoteDescription() {
+        var s = st(this);
+        return s.remote && s.signaling === "stable"
+          ? new RTCSessionDescription(s.remote)
+          : null;
+      }
+      get pendingRemoteDescription() {
+        var s = st(this);
+        return s.remote && s.signaling !== "stable"
+          ? new RTCSessionDescription(s.remote)
+          : null;
+      }
+      get signalingState() {
+        return st(this).signaling;
+      }
+      get iceGatheringState() {
+        return st(this).gather;
+      }
+      get iceConnectionState() {
+        return st(this).ice;
+      }
+      get connectionState() {
+        return st(this).conn;
+      }
+      get canTrickleIceCandidates() {
+        return st(this).remote ? true : null;
+      }
+      get sctp() {
+        return null;
+      }
+      getConfiguration() {
+        return Object.assign({}, st(this).config);
+      }
+      setConfiguration(c) {
+        var s = st(this);
+        if (s.closed)
+          throw err("InvalidStateError", "The RTCPeerConnection is closed.");
+        Object.assign(s.config, c || {});
+      }
+      createOffer(a, b, c) {
+        var s = st(this),
+          opts = typeof a === "function" ? c : a;
+        var p = chain(s, function () {
+          opts &&
+            opts.offerToReceiveAudio &&
+            !s.xs.some(function (x) {
+              return st(x).kind === "audio";
+            }) &&
+            transceiver(s, "audio", "recvonly");
+          return ask(s, 0, opts && opts.iceRestart ? "true" : "").then(
+            function (r) {
+              return new RTCSessionDescription({ type: r[0], sdp: r[1] });
+            },
+          );
+        });
+        return legacy(p, a, b);
+      }
+      createAnswer(a, b) {
+        var s = st(this);
+        return legacy(
+          chain(s, function () {
+            return ask(s, 1).then(function (r) {
+              return new RTCSessionDescription({ type: r[0], sdp: r[1] });
+            });
+          }),
+          a,
+          b,
+        );
+      }
+      setLocalDescription(desc, a, b) {
+        var s = st(this),
+          o = this;
+        var p = chain(s, function () {
+          var type =
+            desc && desc.type
+              ? String(desc.type)
+              : s.signaling === "have-remote-offer" ||
+                  s.signaling === "have-local-pranswer"
+                ? "answer"
+                : "offer";
+          var sdp = desc && desc.sdp ? String(desc.sdp) : "";
+          var made = sdp
+            ? Promise.resolve([type, sdp])
+            : type === "rollback"
+              ? Promise.resolve(["rollback", ""])
+              : ask(s, type === "offer" ? 0 : 1);
+          return made
+            .then(function (r) {
+              // An empty SDP is the last one made: the call thread keeps it.
+              return ask(s, 2, r[0], sdp ? r[1] : "").then(function () {
+                return r[1] || "";
+              });
+            })
+            .then(function (text) {
+              if (type === "rollback") {
+                s.local = s.curLocal;
+                setState(o, s, "signaling", "stable", "signalingstatechange");
+                return;
+              }
+              if (!text && sdp === "") text = s.lastMade || "";
+              s.local = { type: type, sdp: text };
+              bind(s, text, false);
+              if (type === "answer") {
+                s.curLocal = s.local;
+                s.curRemote = s.remote;
+              }
+              setState(
+                o,
+                s,
+                "signaling",
+                type === "offer"
+                  ? "have-local-offer"
+                  : type === "pranswer"
+                    ? "have-local-pranswer"
+                    : "stable",
+                "signalingstatechange",
+              );
+              setTimeout(function () {
+                flushCands(o, s);
+              }, 0);
+            });
+        });
+        return legacy(p, a, b);
+      }
+      setRemoteDescription(desc, a, b) {
+        var s = st(this),
+          o = this;
+        var p = chain(s, function () {
+          if (!desc || !desc.type)
+            return Promise.reject(
+              new TypeError(
+                "Failed to execute 'setRemoteDescription' on 'RTCPeerConnection': The provided value is not a valid description.",
+              ),
+            );
+          var type = String(desc.type),
+            sdp = String(desc.sdp || "");
+          return ask(s, 3, type, sdp).then(function () {
+            if (type === "rollback") {
+              s.remote = s.curRemote;
+              setState(o, s, "signaling", "stable", "signalingstatechange");
+              return;
+            }
+            s.remote = { type: type, sdp: sdp };
+            bind(s, sdp, true);
+            if (type === "answer") {
+              s.curLocal = s.local;
+              s.curRemote = s.remote;
+            }
+            s.xs.forEach(function (x) {
+              var t = st(x);
+              if (t.mid !== null && s.local && type === "answer")
+                t.cur = t.remoteDir || t.dir;
+            });
+            setState(
+              o,
+              s,
+              "signaling",
+              type === "offer"
+                ? "have-remote-offer"
+                : type === "pranswer"
+                  ? "have-remote-pranswer"
+                  : "stable",
+              "signalingstatechange",
+            );
+          });
+        });
+        return legacy(p, a, b);
+      }
+      addIceCandidate(c, a, b) {
+        var s = st(this);
+        var p = chain(s, function () {
+          if (!s.remote)
+            return Promise.reject(
+              err(
+                "InvalidStateError",
+                "Failed to execute 'addIceCandidate' on 'RTCPeerConnection': The remote description was null",
+              ),
+            );
+          if (!c || !c.candidate) return;
+          var idx = c.sdpMLineIndex == null ? -1 : c.sdpMLineIndex;
+          return ask(
+            s,
+            4,
+            String(c.candidate),
+            c.sdpMid == null ? "" : String(c.sdpMid),
+            idx,
+          ).then(function () {});
+        });
+        return legacy(p, a, b);
+      }
+      restartIce() {
+        need(st(this));
+      }
+      getSenders() {
+        return st(this)
+          .xs.filter(function (x) {
+            return !st(x).stopped;
+          })
+          .map(function (x) {
+            return st(x).sender;
+          });
+      }
+      getReceivers() {
+        return st(this)
+          .xs.filter(function (x) {
+            return !st(x).stopped;
+          })
+          .map(function (x) {
+            return st(x).receiver;
+          });
+      }
+      getTransceivers() {
+        return st(this).xs.slice();
+      }
+      addTrack(t) {
+        var s = st(this);
+        if (s.closed)
+          throw err("InvalidStateError", "The RTCPeerConnection is closed.");
+        if (!(t instanceof MediaStreamTrack))
+          throw new TypeError(
+            "Failed to execute 'addTrack' on 'RTCPeerConnection': parameter 1 is not of type 'MediaStreamTrack'.",
+          );
+        if (
+          this.getSenders().some(function (x) {
+            return x.track === t;
+          })
+        )
+          throw err(
+            "InvalidAccessError",
+            "A sender already exists for the track.",
+          );
+        var free = s.xs.find(function (x) {
+          var q = st(x);
+          return (
+            q.kind === t.kind &&
+            !q.stopped &&
+            !st(q.sender).track &&
+            q.mid !== null
+          );
+        });
+        if (free) {
+          var q = st(free);
+          st(q.sender).track = t;
+          if (q.dir === "recvonly") q.dir = "sendrecv";
+          if (q.dir === "inactive") q.dir = "sendonly";
+          need(s);
+          return q.sender;
+        }
+        var x = transceiver(
+          s,
+          t.kind,
+          "sendrecv",
+          t,
+          Array.prototype.slice.call(arguments, 1),
+        );
+        need(s);
+        return st(x).sender;
+      }
+      removeTrack(sender) {
+        var x = st(this).xs.find(function (x) {
+          return st(x).sender === sender;
+        });
+        if (!x) return;
+        var q = st(x);
+        st(sender).track = null;
+        q.dir =
+          q.dir === "sendrecv"
+            ? "recvonly"
+            : q.dir === "sendonly"
+              ? "inactive"
+              : q.dir;
+        need(st(this));
+      }
+      addTransceiver(what, init) {
+        var s = st(this);
+        if (s.closed)
+          throw err("InvalidStateError", "The RTCPeerConnection is closed.");
+        var kind = typeof what === "string" ? what : what && what.kind;
+        if (kind !== "audio" && kind !== "video")
+          throw new TypeError(
+            "Failed to execute 'addTransceiver' on 'RTCPeerConnection': The provided value '" +
+              kind +
+              "' is not a valid enum value of type MediaStreamTrackKind.",
+          );
+        var dir = init && init.direction ? String(init.direction) : "sendrecv";
+        if (DIRS.indexOf(dir) < 0)
+          throw new TypeError(
+            "The provided value '" +
+              dir +
+              "' is not a valid enum value of type RTCRtpTransceiverDirection.",
+          );
+        var x = transceiver(
+          s,
+          kind,
+          dir,
+          typeof what === "string" ? null : what,
+          init && init.streams,
+        );
+        need(s);
+        return x;
+      }
+      createDataChannel(label, o) {
+        var s = st(this);
+        if (s.closed)
+          throw err("InvalidStateError", "The RTCPeerConnection is closed.");
+        o = o || {};
+        if (o.maxPacketLifeTime != null && o.maxRetransmits != null)
+          throw new TypeError(
+            "Failed to execute 'createDataChannel' on 'RTCPeerConnection': Cannot set both maxPacketLifeTime and maxRetransmits.",
+          );
+        if (o.negotiated && o.id == null)
+          throw new TypeError(
+            "Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannelInit.negotiated is true, but RTCDataChannelInit.id is null.",
+          );
+        var c = channel(s, String(label === undefined ? "" : label), o),
+          n = s.dcs++;
+        s.mine[n] = c;
+        rtc(
+          3,
+          s.id,
+          n,
+          st(c).label,
+          o.ordered === false ? 0 : 1,
+          o.maxRetransmits == null ? -1 : o.maxRetransmits,
+          o.maxPacketLifeTime == null ? -1 : o.maxPacketLifeTime,
+          st(c).protocol,
+          o.negotiated ? o.id : -1,
+        );
+        if (n === 0) need(s);
+        return c;
+      }
+      getStats() {
+        return stats();
+      }
+      close() {
+        var s = st(this);
+        if (s.closed) return;
+        s.signaling = "closed";
+        s.ice = "closed";
+        s.conn = "closed";
+        s.closed = true;
+        rtc(6, s.id);
+        delete PCS[s.id];
+        for (var k in s.chans) {
+          var c = st(s.chans[k]);
+          c.state = "closed";
+        }
+        s.xs.forEach(function (x) {
+          var q = st(x);
+          q.stopped = true;
+          q.cur = "stopped";
+          st(q.receiver.track).state = "ended";
+        });
+        for (var r in s.wait)
+          s.wait[r][1](
+            err("InvalidStateError", "The RTCPeerConnection is closed."),
+          );
+        s.wait = {};
+      }
+      static generateCertificate() {
+        return Promise.resolve({
+          expires: Date.now() + 2592000000,
+          getFingerprints: function () {
+            return [];
+          },
+        });
+      }
+    }
+    handlers(RTCPeerConnection, [
+      "negotiationneeded",
+      "icecandidate",
+      "icecandidateerror",
+      "signalingstatechange",
+      "iceconnectionstatechange",
+      "icegatheringstatechange",
+      "connectionstatechange",
+      "track",
+      "datachannel",
+    ]);
+
+    // Events of the call thread for one connection (see `browser_webrtc.rs`).
+    function on(o, s, kind, a, b, c, d, e) {
+      if (s.closed) return;
+      if (kind === 0) {
+        var w = s.wait[a];
+        delete s.wait[a];
+        if (!w) return;
+        if (b !== null) w[1](rtcErr(b));
+        else {
+          if (d) s.lastMade = d;
+          w[0]([c, d]);
+        }
+      } else if (kind === 1) {
+        s.pend.push(a === null ? null : [a, c < 0 ? 0 : c, b || null]);
+        flushCands(o, s);
+      } else if (kind === 2) {
+        if (a === "gathering" && b === "complete") {
+          s.pend.push(null);
+          flushCands(o, s);
+        } else if (a === "ice")
+          setState(o, s, "ice", b, "iceconnectionstatechange");
+        else if (a === "connection") {
+          setState(o, s, "conn", b, "connectionstatechange");
+          if (b === "connected")
+            s.xs.forEach(function (x) {
+              var t = st(st(x).receiver.track);
+              if (t.muted) {
+                t.muted = false;
+              }
+            });
+        }
+      } else if (kind === 3) {
+        var x = s.xs.find(function (x) {
+          return st(x).mid === b;
+        });
+        if (!x || (a !== 0 && st(x).fired)) return;
+        st(x).fired = true;
+        var t = st(x).receiver.track;
+        var ids = c ? c.split(" ") : [];
+        var streams = ids.map(function (id) {
+          var m =
+            (s.streams = s.streams || {})[id] || (s.streams[id] = stream(id));
+          m.addTrack(t);
+          return m;
+        });
+        o.dispatchEvent(
+          ev("track", {
+            track: t,
+            streams: Object.freeze(streams),
+            receiver: st(x).receiver,
+            transceiver: x,
+          }),
+        );
+      } else if (kind === 4) {
+        var dc =
+          a >= 0 ? s.mine[a] : channel(s, c, { ordered: e, protocol: d });
+        if (!dc) return;
+        st(dc).chan = b;
+        s.chans[b] = dc;
+        if (a < 0) o.dispatchEvent(ev("datachannel", { channel: dc }));
+      } else if (kind === 5 || kind === 7) {
+        var ch = s.chans[a];
+        if (!ch) return;
+        var cs = st(ch);
+        if (kind === 5) {
+          cs.state = "open";
+          ch.dispatchEvent(new Event("open"));
+        } else if (cs.state !== "closed") {
+          cs.state = "closed";
+          ch.dispatchEvent(new Event("close"));
+        }
+      } else if (kind === 6) {
+        var ch2 = s.chans[a];
+        if (!ch2) return;
+        var data =
+          typeof b === "string" || st(ch2).bt === "arraybuffer"
+            ? b
+            : new Blob([b]);
+        ch2.dispatchEvent(
+          ev("message", {
+            data: data,
+            origin: location.origin,
+            lastEventId: "",
+            source: null,
+            ports: Object.freeze([]),
+          }),
+        );
+      } else if (kind === 8) {
+        console.error("RTCPeerConnection: " + a);
+      }
+    }
+
+    class MediaDevices extends EventTarget {
+      constructor(k) {
+        if (k !== MAKE) throw new TypeError("Illegal constructor");
+        super();
+      }
+      getUserMedia(c) {
+        c = c || {};
+        if (!c.audio && !c.video)
+          return Promise.reject(
+            new TypeError(
+              "Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested",
+            ),
+          );
+        if (c.video && !c.audio)
+          return Promise.reject(
+            err("NotFoundError", "Requested device not found"),
+          );
+        var r = rtc(7);
+        if (r !== 0)
+          return Promise.reject(
+            err(
+              "NotAllowedError",
+              r === 2 ? "Permission denied" : "Permission denied",
+            ),
+          );
+        if (c.video)
+          return Promise.reject(
+            err("NotFoundError", "Requested device not found"),
+          );
+        return Promise.resolve(
+          new MediaStream([track("audio", "Default", false)]),
+        );
+      }
+      getDisplayMedia() {
+        return Promise.reject(err("NotAllowedError", "Permission denied"));
+      }
+      enumerateDevices() {
+        var on = rtc(7) === 0;
+        function info(kind) {
+          return {
+            deviceId: on ? "default" : "",
+            kind: kind,
+            label: on ? "Default" : "",
+            groupId: on ? "default" : "",
+            toJSON: function () {
+              return {
+                deviceId: this.deviceId,
+                kind: this.kind,
+                label: this.label,
+                groupId: this.groupId,
+              };
+            },
+          };
+        }
+        return Promise.resolve([info("audioinput"), info("audiooutput")]);
+      }
+      getSupportedConstraints() {
+        return {
+          deviceId: true,
+          groupId: true,
+          sampleRate: true,
+          channelCount: true,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        };
+      }
+    }
+    handlers(MediaDevices, ["devicechange"]);
+    var md = new MediaDevices(MAKE);
+    P.set(md, {});
+
+    [
+      [RTCPeerConnection, "RTCPeerConnection"],
+      [RTCSessionDescription, "RTCSessionDescription"],
+      [RTCIceCandidate, "RTCIceCandidate"],
+      [MediaStream, "MediaStream"],
+      [MediaStreamTrack, "MediaStreamTrack"],
+      [RTCRtpSender, "RTCRtpSender"],
+      [RTCRtpReceiver, "RTCRtpReceiver"],
+      [RTCRtpTransceiver, "RTCRtpTransceiver"],
+      [RTCDataChannel, "RTCDataChannel"],
+      [MediaDevices, "MediaDevices"],
+      [RTCStatsReport, "RTCStatsReport"],
+    ].forEach(function (c) {
+      tag(c[0], c[1]);
+      Object.defineProperty(globalThis, c[1], {
+        value: c[0],
+        writable: true,
+        configurable: true,
+      });
+    });
+    return md;
+  };
+})();
