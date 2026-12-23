@@ -38,6 +38,7 @@ mod browser_handler_tests;
 mod browser_listener_per_target_tests;
 mod browser_focus;
 mod browser_form;
+mod browser_form_names;
 mod browser_details;
 mod browser_submit;
 #[cfg(test)]
@@ -146,6 +147,8 @@ mod browser_scroll;
 mod browser_scroll_tests;
 #[cfg(test)]
 mod browser_form_tests;
+#[cfg(test)]
+mod browser_form_names_tests;
 #[cfg(test)]
 mod browser_focus_tests;
 mod browser_namespace;
