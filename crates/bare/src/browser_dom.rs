@@ -71,41 +71,20 @@ pub(crate) fn next_composed(doc: &Document, root: NodeId, cur: NodeId, depth: us
     }
 }
 
-/// Descendant and later-sibling combinators of `s`: each is a search with a place to go back to. `Dom::selectors` refuses more than 5. The
-/// step charge of `match_work` is the real guard: it is made before a match and a chain that is too long ends at the budget.
-/// A complex argument of `:not()` or `:is()` (`Simple::Complex`) runs inside the search, so its count adds: the most that one argument adds.
-pub(crate) fn backtracking(s: &Selector) -> u32 {
-    chain_backtracking(&s.compounds)
-}
-
-fn chain_backtracking(compounds: &[Compound]) -> u32 {
-    let n = compounds.len();
-    let own = compounds.iter().take(n.saturating_sub(1)).filter(|c| matches!(c.combinator, Combinator::Descendant | Combinator::Later)).count() as u32;
-    let inner = compounds.iter().flat_map(|c| &c.simples).map(|x| match x {
-        Simple::Complex(c) => c.args.iter().map(|a| chain_backtracking(a)).max().unwrap_or(0),
-        Simple::Has(h) => 1 + h.args.iter().map(|a| chain_backtracking(a)).max().unwrap_or(0),
-        _ => 0,
-    });
-    own + inner.max().unwrap_or(0)
-}
-
 /// Conservative bound for each combinator search, including skipped non-element siblings.
 fn match_work(doc: &Document, depth: usize, sels: &[Selector]) -> u64 {
     sels.iter().fold(0u64, |total, s| total.saturating_add(chain_work(doc, depth, &s.compounds)))
 }
 
-/// The bound for one chain of compounds: the product of its searches, times the work of the complex arguments of `:not()` and `:is()`,
-/// which run again on each element that the searches visit. (`Simple::Not` and `Simple::Is` have compounds only: no search.)
+/// The bound for one chain of compounds, times the work of the complex arguments of `:not()` and `:is()`, which run again on each element
+/// that the searches visit. (`Simple::Not` and `Simple::Is` have compounds only: no search.) The matcher runs each ancestor search once
+/// (`bare_css::matching`, `Walk`): one loop over the ancestors, plus one terminal search above it, each step a compound test. A
+/// later-sibling search can visit each element once for each ancestor. So the bound is the compounds times twice the depth, plus the
+/// document size when the chain has a later-sibling combinator.
 fn chain_work(doc: &Document, depth: usize, compounds: &[Compound]) -> u64 {
-    let mut cost = 1u64;
-    for c in compounds.iter().take(compounds.len().saturating_sub(1)) {
-        let factor = match c.combinator {
-            Combinator::Later | Combinator::Next => doc.len() as u64 + 1,
-            Combinator::Descendant => depth as u64 + 1,
-            _ => 1,
-        };
-        cost = cost.saturating_mul(factor);
-    }
+    let later = compounds.iter().any(|c| matches!(c.combinator, Combinator::Later));
+    let reach = 2 * (depth as u64 + 1) + if later { doc.len() as u64 + 1 } else { 0 };
+    let cost = (compounds.len() as u64).saturating_mul(reach);
     let mut inner = 1u64;
     for x in compounds.iter().flat_map(|c| &c.simples) {
         if let Simple::Complex(c) = x {

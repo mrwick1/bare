@@ -10,7 +10,7 @@ fn every_kind_and_direction_makes_a_media_section() {
     calls.send(Cmd::Open { id: 1, config: Config { loopback: true, ..Config::default() } });
     let all = [("audio", "sendrecv"), ("audio", "inactive"), ("audio", "recvonly"), ("video", "inactive"), ("video", "sendrecv"), ("video", "sendonly"), ("video", "recvonly")];
     for (i, (kind, direction)) in all.iter().enumerate() {
-        calls.send(Cmd::AddTransceiver { id: 1, kind: kind.to_string(), direction: direction.to_string(), ssrc: 100 + i as u32, stream: "s".into(), track: format!("t{i}") });
+        calls.send(Cmd::AddTransceiver { id: 1, kind: kind.to_string(), direction: direction.to_string(), ssrc: 100 + i as u32, stream: "s".into(), track: format!("t{i}"), remote: false });
     }
     calls.send(Cmd::Op { id: 1, req: 1, op: Op::CreateOffer { ice_restart: false } });
     let sdp = loop {

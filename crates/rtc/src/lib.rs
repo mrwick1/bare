@@ -14,6 +14,8 @@ pub mod filter;
 pub mod opus;
 pub mod ring;
 #[cfg(test)]
+mod reflexive_tests;
+#[cfg(test)]
 mod video_receive_tests;
 
 use bytes::{Bytes, BytesMut};
@@ -27,7 +29,7 @@ use rtc::peer_connection::message::RTCMessage;
 use rtc::peer_connection::transport::{CandidateConfig, CandidateHostConfig, RTCIceCandidate};
 use rtc::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtc::rtp_transceiver::rtp_sender::{RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind};
-use rtc::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+use rtc::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverId, RTCRtpTransceiverInit};
 use rtc::sansio::Protocol;
 use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -82,8 +84,9 @@ pub enum Cmd {
     Open { id: Id, config: Config },
     Op { id: Id, req: u32, op: Op },
     /// `addTransceiver(kind, {direction})` or the transceiver of `addTrack`. `kind` is "audio" or "video". An audio transceiver that
-    /// sends gets a send encoding with `ssrc`, and its track gets `stream` and `track` as its `msid`.
-    AddTransceiver { id: Id, kind: String, direction: String, ssrc: u32, stream: String, track: String },
+    /// sends gets a send encoding with `ssrc`, and its track gets `stream` and `track` as its `msid`. `remote` is true for the
+    /// transceiver that the page makes for a section of a remote offer: the track then goes to the transceiver that the offer made.
+    AddTransceiver { id: Id, kind: String, direction: String, ssrc: u32, stream: String, track: String, remote: bool },
     /// `transceiver.direction = direction`. `index` counts the transceivers that `AddTransceiver` added, from 0.
     SetDirection { id: Id, index: usize, direction: String },
     /// `createDataChannel`. `dc` is the page's number for the channel; the thread answers with `Event::Channel`.
@@ -124,6 +127,10 @@ struct Remote {
     au: Vec<u8>,
     /// Made at the first packet: a call has many video receivers, and most get nothing.
     dec: Option<bare_media::VideoDecoder>,
+    /// A picture came out of the decoder.
+    shown: bool,
+    /// When the last PLI went out.
+    pli: Option<Instant>,
 }
 
 /// An event from the call thread to the page side.
@@ -211,6 +218,8 @@ struct Conn {
     cams: Vec<usize>,
     /// The RTP sequence number of the next video packet.
     vseq: u16,
+    /// The camera made a key frame for this connection: its first frame must be one, and the camera may have run for another call.
+    keyed: bool,
     /// The remote video tracks: their packets are not Opus.
     video: Vec<Remote>,
 }
@@ -275,6 +284,7 @@ fn receive_video(v: &mut Remote, p: &rtc::rtp::packet::Packet, pictures: &Pictur
         return false;
     }
     while let Ok(Some(f)) = d.receive((0, 0)) {
+        v.shown = true;
         publish(pictures, &v.key, f);
     }
     !first
@@ -350,7 +360,8 @@ fn candidate_ip(line: &str) -> Option<IpAddr> {
     line.trim_start_matches("candidate:").split_whitespace().nth(4)?.parse().ok()
 }
 
-/// Remove the `a=candidate` lines of refused addresses from a remote SDP, so `set_remote_description` never adds them.
+/// Remove the `a=candidate` lines of refused addresses from a remote SDP, so `set_remote_description` never adds them, and the
+/// simulcast lines.
 fn filter_sdp(sdp: &str, filter: Filter) -> String {
     let mut out = String::with_capacity(sdp.len());
     for line in sdp.split_inclusive('\n') {
@@ -358,6 +369,11 @@ fn filter_sdp(sdp: &str, filter: Filter) -> String {
             && c.starts_with("candidate:")
             && !candidate_ip(c.trim_end()).is_some_and(|ip| filter.allows(ip))
         {
+            continue;
+        }
+        // Bare sends one layer. A section with `a=ssrc` lines and simulcast makes `rtc` wait for rid packets, and Teams sends the
+        // plain SSRC: `rtc` drops the stream.
+        if line.starts_with("a=rid:") || line.starts_with("a=simulcast:") {
             continue;
         }
         out.push_str(line);
@@ -511,6 +527,10 @@ impl CallThread {
             }
         }
         let Some(cam) = &self.camera else { return };
+        for c in self.conns.iter_mut().filter(|c| c.connected && !c.cams.is_empty() && !c.keyed) {
+            c.keyed = true;
+            cam.key.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let now = Instant::now();
         while let Ok(f) = cam.frames.try_recv() {
             let ts = (f.at.saturating_duration_since(cam.start).as_micros() * 9 / 100) as u32;
@@ -533,7 +553,7 @@ impl CallThread {
             }
             Cmd::Open { id, config } => {
                 match open(config, filter.permitted) {
-                    Ok((pc, socket, local)) => self.conns.push(Conn { id: *id, pc, socket, local, channels: Vec::new(), made: None, connected: false, seq: 0, ts: 0, decoders: Vec::new(), added: Vec::new(), cams: Vec::new(), vseq: 0, video: Vec::new() }),
+                    Ok((pc, socket, local)) => self.conns.push(Conn { id: *id, pc, socket, local, channels: Vec::new(), made: None, connected: false, seq: 0, ts: 0, decoders: Vec::new(), added: Vec::new(), cams: Vec::new(), vseq: 0, keyed: false, video: Vec::new() }),
                     Err(e) => self.send(Event::Error { id: *id, error: e }),
                 }
                 return;
@@ -586,7 +606,7 @@ impl CallThread {
                 out.push(Event::Reply { id, req, result });
                 Ok(())
             }
-            Cmd::AddTransceiver { kind, direction, ssrc, stream, track, .. } => {
+            Cmd::AddTransceiver { kind, direction, ssrc, stream, track, remote, .. } => {
                 // Every transceiver gets a track, so that a later `SetDirection` can make it send. A video track sends nothing: Bare has
                 // no camera. `rtc` adds a transceiver with a track only with a direction that sends; the page's direction is set after.
                 let direction = RTCRtpTransceiverDirection::from(direction.as_str());
@@ -594,7 +614,9 @@ impl CallThread {
                 let enc = RTCRtpEncodingParameters { rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() }, codec, ..Default::default() };
                 let track = MediaStreamTrack::new(stream, track, kind.clone(), k, vec![enc]);
                 let init = RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Sendrecv, streams: vec![], send_encodings: vec![] };
-                c.pc.add_transceiver_from_track(track, Some(init)).map(|t| {
+                // `add_track` takes the first transceiver of the kind with no sender: the one that the offer made for the section.
+                let added = if remote { c.pc.add_track(track).map(RTCRtpTransceiverId::from) } else { c.pc.add_transceiver_from_track(track, Some(init)) };
+                added.map(|t| {
                     c.added.push(t);
                     if let Some(mut x) = c.pc.rtp_transceiver(t) {
                         x.set_direction(direction);
@@ -683,7 +705,7 @@ impl CallThread {
                     let mid = ids.into_iter().find_map(|t| c.pc.rtp_transceiver(t).filter(|t| t.receiver() == Some(init.receiver_id)).and_then(|t| t.mid().clone())).unwrap_or_default();
                     if c.pc.rtp_receiver(init.receiver_id).is_some_and(|r| r.track().kind() == RtpCodecKind::Video) {
                         let depack = rtc::rtp::codec::h264::H264Packet::default();
-                        c.video.push(Remote { track: init.track_id.to_string(), receiver: init.receiver_id, key: format!("{id}:{mid}"), depack, au: Vec::new(), dec: None });
+                        c.video.push(Remote { track: init.track_id.to_string(), receiver: init.receiver_id, key: format!("{id}:{mid}"), depack, au: Vec::new(), dec: None, shown: false, pli: None });
                     }
                     Event::Track { id, track: init.track_id.to_string(), mid, streams: init.stream_ids.iter().map(ToString::to_string).collect() }
                 }
@@ -701,14 +723,35 @@ impl CallThread {
             out.push(ev);
         }
         while let Some(m) = c.pc.poll_read() {
+            // A video stream can start with no `OnTrack` event (Teams to the organizer): it is still a video, not Opus.
+            if let RTCMessage::RtpPacket(t, _) = &m.message
+                && !c.video.iter().any(|v| v.track == *t)
+            {
+                let ids: Vec<_> = c.pc.get_transceivers().collect();
+                let found = ids.into_iter().find_map(|x| {
+                    let x = c.pc.rtp_transceiver(x)?;
+                    let (r, mid) = (x.receiver()?, x.mid().clone().unwrap_or_default());
+                    let rk = c.pc.rtp_receiver(r)?;
+                    (rk.track().track_id() == t && rk.track().kind() == RtpCodecKind::Video).then_some((r, mid))
+                });
+                if let Some((receiver, mid)) = found {
+                    let depack = rtc::rtp::codec::h264::H264Packet::default();
+                    c.video.push(Remote { track: t.to_string(), receiver, key: format!("{id}:{mid}"), depack, au: Vec::new(), dec: None, shown: false, pli: None });
+                }
+            }
             match m.message {
                 RTCMessage::RtpPacket(t, p) if c.video.iter().any(|v| v.track == t) => {
                     let v = c.video.iter_mut().find(|v| v.track == t).expect("checked");
-                    if !receive_video(v, &p, pictures)
+                    // Until the first picture, ask again each second: a media server can drop a PLI, and a sender makes a key frame
+                    // only when it is asked.
+                    let now = Instant::now();
+                    let again = !v.shown && v.pli.is_none_or(|at| now.duration_since(at) >= std::time::Duration::from_secs(1));
+                    if (!receive_video(v, &p, pictures) || again)
                         && let Some(mut r) = c.pc.rtp_receiver(v.receiver)
                     {
+                        v.pli = Some(now);
                         let pli = rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication { sender_ssrc: 0, media_ssrc: p.header.ssrc };
-                        let _ = r.write_rtcp(Instant::now(), vec![Box::new(pli)]);
+                        let _ = r.write_rtcp(now, vec![Box::new(pli)]);
                     }
                 }
                 // A PLI or a FIR on a sender of ours: the far side lost the picture and needs a key frame.
@@ -774,6 +817,44 @@ impl CallThread {
 
 /// A new peer connection that offers Opus. It gets a host candidate on the default-route address when the user allowed the
 /// microphone, or a loopback candidate for tests.
+/// The public address of `socket`: the answer of the first UDP STUN or TURN server of `servers` to a binding request. `None` when
+/// no server answers in about 1 s.
+fn reflexive(socket: &UdpSocket, servers: &[(Vec<String>, String, String)]) -> Option<SocketAddr> {
+    use rtc::stun::message::{BINDING_REQUEST, BINDING_SUCCESS, Getter, Message, TransactionId};
+    use std::net::ToSocketAddrs;
+    let host = servers.iter().flat_map(|s| &s.0).find_map(|u| {
+        let rest = u.strip_prefix("stun:").or_else(|| u.strip_prefix("turn:"))?;
+        let (hostport, query) = rest.split_once('?').unwrap_or((rest, ""));
+        (!query.contains("transport=tcp")).then_some(hostport)
+    })?;
+    let to = if host.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) { host.to_owned() } else { format!("{host}:3478") };
+    let to = to.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4)?;
+    let mut req = Message::new();
+    req.build(&[Box::new(BINDING_REQUEST), Box::new(TransactionId::new())]).ok()?;
+    socket.set_nonblocking(false).ok()?;
+    socket.set_read_timeout(Some(std::time::Duration::from_millis(500))).ok()?;
+    let mut found = None;
+    let mut buf = [0u8; 1500];
+    'tries: for _ in 0..2 {
+        if socket.send_to(&req.raw, to).is_err() {
+            break;
+        }
+        while let Ok((n, from)) = socket.recv_from(&mut buf) {
+            let mut res = Message::new();
+            if from == to && res.unmarshal_binary(&buf[..n]).is_ok() && res.typ == BINDING_SUCCESS && res.transaction_id == req.transaction_id {
+                let mut a = rtc::stun::xoraddr::XorMappedAddress::default();
+                if a.get_from(&res).is_ok() {
+                    found = Some(SocketAddr::new(a.ip, a.port));
+                }
+                break 'tries;
+            }
+        }
+    }
+    let _ = socket.set_read_timeout(None);
+    let _ = socket.set_nonblocking(true);
+    found
+}
+
 fn open(config: &Config, permitted: bool) -> Result<(RTCPeerConnection, Option<UdpSocket>, Option<SocketAddr>), String> {
     let s = |e: &dyn std::fmt::Display| e.to_string();
     let mut me = MediaEngine::default();
@@ -806,7 +887,13 @@ fn open(config: &Config, permitted: bool) -> Result<(RTCPeerConnection, Option<U
     let c = CandidateHostConfig { base_config, ..Default::default() }.new_candidate_host().map_err(|e| s(&e))?;
     let init = RTCIceCandidate::from(&c).to_json().map_err(|e| s(&e))?;
     pc.add_local_candidate(init).map_err(|e| s(&e))?;
-    // The host candidate is the only one until STUN and TURN come: gathering ends now.
+    // Behind a NAT, the peer can reach the host candidate only through its public address (a TURN relay of the peer lets in
+    // only the addresses that it knows).
+    if let Some(public) = reflexive(&socket, &config.ice_servers).filter(|p| *p != addr) {
+        let line = format!("candidate:2 1 udp 1694498815 {} {} typ srflx raddr {} rport {}", public.ip(), public.port(), addr.ip(), addr.port());
+        pc.add_local_candidate(RTCIceCandidateInit { candidate: line, ..Default::default() }).map_err(|e| s(&e))?;
+    }
+    // No relay candidate: gathering ends now.
     pc.add_local_candidate(RTCIceCandidateInit::default()).map_err(|e| s(&e))?;
     Ok((pc, Some(socket), Some(addr)))
 }

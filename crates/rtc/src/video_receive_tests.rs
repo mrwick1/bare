@@ -13,7 +13,7 @@ fn rtp_packets_of_a_frame_become_a_picture() {
     let parts = rtc::rtp::codec::h264::H264Payloader::default().payload(100, &Bytes::from(au)).unwrap();
     assert!(parts.len() > 2);
     let pictures = Pictures::default();
-    let mut v = Remote { track: "t".into(), receiver: Default::default(), key: "1:2".into(), depack: Default::default(), au: Vec::new(), dec: None };
+    let mut v = Remote { track: "t".into(), receiver: Default::default(), key: "1:2".into(), depack: Default::default(), au: Vec::new(), dec: None, shown: false, pli: None };
     let mut asked = Vec::new();
     let last = parts.len() - 1;
     for (k, payload) in parts.into_iter().enumerate() {

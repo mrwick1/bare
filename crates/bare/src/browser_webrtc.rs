@@ -173,7 +173,7 @@ pub(crate) fn host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: A
             };
             Cmd::Op { id, req, op }
         }
-        2 => Cmd::AddTransceiver { id, kind: d.arg_str_s(s, a, 2)?, direction: d.arg_str_s(s, a, 3)?, ssrc: num(s, 4) as u32, stream: d.arg_str_s(s, a, 5)?, track: d.arg_str_s(s, a, 6)? },
+        2 => Cmd::AddTransceiver { id, kind: d.arg_str_s(s, a, 2)?, direction: d.arg_str_s(s, a, 3)?, ssrc: num(s, 4) as u32, stream: d.arg_str_s(s, a, 5)?, track: d.arg_str_s(s, a, 6)?, remote: num(s, 7) == 1.0 },
         3 => {
             let neg = opt(s, 8);
             Cmd::CreateChannel { id, dc: num(s, 2) as u32, label: d.arg_str_s(s, a, 3)?, ordered: num(s, 4) != 0.0, max_retransmits: opt(s, 5), max_packet_life_time: opt(s, 6), protocol: d.arg_str_s(s, a, 7)?, negotiated: neg }

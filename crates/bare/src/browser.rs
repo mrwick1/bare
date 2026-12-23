@@ -1538,11 +1538,6 @@ impl<E: Eng> Dom<E> {
             bare_css::selector::parse_scoped(text, &mut doc, bare_css::selector::Mode::Script, Some(self.selector_scope.clone()))
         };
         let Some(list) = parsed else { return Err(self.dom_err(it, "SyntaxError", &format!("'{text}' is not a valid selector"))) };
-        // `a b c d e f g` can backtrack a lot: refuse more than five descendant or later-sibling combinators. A shorter chain is charged
-        // before it runs (`nd::match_work`).
-        if list.iter().any(|s| nd::backtracking(s) > 5) {
-            return Err(self.lim("dom-selector-complexity"));
-        }
         let list = Rc::new(list);
         let mut st = self.st.borrow_mut();
         if st.sel_cache.len() >= 256 || st.sel_cache_bytes + text.len() > SEL_CACHE_BYTES {
