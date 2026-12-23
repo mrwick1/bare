@@ -139,6 +139,8 @@ pub(crate) struct Media<E: Eng> {
     tracks: RefCell<IdMap<NodeId, CaptionTrack<E>>>,
     lists: RefCell<IdMap<<E as Eng>::Obj, CaptionList>>,
     track_proto: Cell<Option<<E as Eng>::Obj>>,
+    /// The ranges of a `TimeRanges` that is not empty, in seconds (`browser_mse.rs` makes them, with `Owner::Mse`).
+    range_data: RefCell<IdMap<<E as Eng>::Obj, Vec<(f64, f64)>>>,
 }
 
 pub(crate) fn roots<E: Eng>(d: &Dom<E>, out: &mut Roots<'_, '_, E>) {
@@ -724,7 +726,27 @@ fn empty_ranges<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: A
 
 fn ranges_length<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     ranges_this(d, s, this)?;
-    Ok(s.number(0.0))
+    let n = obj_id::<E>(s, this).and_then(|o| d.media.range_data.borrow().get(&o).map(Vec::len)).unwrap_or(0);
+    Ok(s.number(n as f64))
+}
+
+/// A new `TimeRanges` with `v` (seconds, in order).
+pub(crate) fn new_ranges<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Vec<(f64, f64)>) -> Res<'s, Local<'s>> {
+    let r = ens(d, s.engine());
+    lift::<E, _>(s, r)?;
+    let o = d.obj_s(s, d.media.made.get().expect("made").ranges)?;
+    d.own_obj(s.engine(), o, Owner::Mse(o));
+    d.media.range_data.borrow_mut().insert(o, v);
+    Ok(d.obj_local(s, o))
+}
+
+pub(crate) fn forget_ranges<E: Eng>(d: &Dom<E>, o: E::Obj) {
+    d.media.range_data.borrow_mut().remove(&o);
+}
+
+/// The current playback position of the element `n`, in seconds.
+pub(crate) fn time_of<E: Eng>(d: &Dom<E>, n: NodeId) -> f64 {
+    d.media.st.borrow().get(&n).map_or(0.0, |m| m.time)
 }
 
 /// `end(i)` (`END`) and `start(i)`.
@@ -735,7 +757,11 @@ fn range_at<'s, const END: bool, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Lo
         return Err(s.type_error(&format!("Failed to execute '{name}' on 'TimeRanges': 1 argument required, but only 0 present.")));
     };
     let i = crate::js_num::to_uint32(s.to_number(a0)?);
-    Err(d.dom_err_s(s, "IndexSizeError", &format!("Failed to execute '{name}' on 'TimeRanges': The index provided ({i}) is greater than {}the maximum bound (0).", if i == 0 { "or equal to " } else { "" })))
+    let v = obj_id::<E>(s, this).and_then(|o| d.media.range_data.borrow().get(&o).cloned()).unwrap_or_default();
+    match v.get(i as usize) {
+        Some(r) => Ok(s.number(if END { r.1 } else { r.0 })),
+        None => Err(d.dom_err_s(s, "IndexSizeError", &format!("Failed to execute '{name}' on 'TimeRanges': The index provided ({i}) is greater than {}the maximum bound ({}).", if i as usize == v.len() { "or equal to " } else { "" }, v.len()))),
+    }
 }
 
 fn error_of<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
@@ -1011,7 +1037,7 @@ fn start<E: Eng>(d: &Dom<E>, it: &mut E::Vm, n: NodeId, epoch: u32) -> R<E, ()> 
     }
     // A `MediaSource` URL attaches the object: the load goes on.
     if !idle && let Some(o) = crate::browser_web::blob_url_obj(d, &with(d, n, |m| m.current_src.clone()))
-        && crate::browser_mse::attach(d, o)?
+        && crate::browser_mse::attach(d, o, n)?
     {
         with(d, n, |m| m.source = Some(o));
         return Ok(());
