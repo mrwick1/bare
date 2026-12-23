@@ -125,6 +125,7 @@
       }
       set enabled(v) {
         st(this).enabled = !!v;
+        if (st(this).cam) camAll();
       }
       get muted() {
         return st(this).muted;
@@ -140,10 +141,11 @@
       }
       stop() {
         st(this).state = "ended";
+        if (st(this).cam) camAll();
       }
       clone() {
         var s = st(this);
-        return track(s.kind, s.label, s.remote);
+        return track(s.kind, s.label, s.remote, undefined, s.cam);
       }
       getSettings() {
         var s = st(this);
@@ -157,7 +159,18 @@
               noiseSuppression: true,
               autoGainControl: true,
             }
-          : {};
+          : s.cam
+            ? {
+                deviceId: "camera",
+                groupId: "camera",
+                width: 640,
+                height: 360,
+                aspectRatio: 640 / 360,
+                frameRate: 15,
+                facingMode: "user",
+                resizeMode: "none",
+              }
+            : {};
       }
       getConstraints() {
         return {};
@@ -180,9 +193,10 @@
       }
     }
     handlers(MediaStreamTrack, ["mute", "unmute", "ended"]);
-    function track(kind, label, remote, id) {
+    function track(kind, label, remote, id, cam) {
       var t = new MediaStreamTrack(MAKE);
       P.set(t, {
+        cam: !!cam,
         id: id || uuid(),
         kind: kind,
         label: label,
@@ -273,7 +287,18 @@
       return kind === "audio"
         ? JSON.parse(JSON.stringify(AUDIO))
         : kind === "video"
-          ? { codecs: [], headerExtensions: [] }
+          ? {
+              codecs: [
+                {
+                  mimeType: "video/H264",
+                  clockRate: 90000,
+                  sdpFmtpLine:
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+                },
+                { mimeType: "video/VP8", clockRate: 90000 },
+              ],
+              headerExtensions: [],
+            }
           : null;
     }
     function stats() {
@@ -295,6 +320,7 @@
       }
       replaceTrack(t) {
         st(this).track = t || null;
+        camSync(st(this).pc);
         return Promise.resolve();
       }
       getParameters() {
@@ -627,6 +653,28 @@
           rtc(8, s.id, i, q.dir);
         }
       });
+      camSync(s);
+    }
+    // Tell the call thread which senders carry a live, enabled camera track that they may send.
+    function camSync(s) {
+      if (s.closed) return;
+      s.xs.forEach(function (x, i) {
+        var q = st(x),
+          t = st(q.sender).track,
+          on =
+            !!t &&
+            st(t).cam &&
+            t.readyState === "live" &&
+            t.enabled &&
+            (q.dir === "sendrecv" || q.dir === "sendonly");
+        if (on !== !!q.cam) {
+          q.cam = on;
+          rtc(9, s.id, i, on ? 1 : 0);
+        }
+      });
+    }
+    function camAll() {
+      for (var k in PCS) camSync(PCS[k]);
     }
     function ask(s, op, a, b, c) {
       return new Promise(function (resolve, reject) {
@@ -1593,37 +1641,36 @@
               "Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested",
             ),
           );
-        if (c.video && !c.audio)
-          return Promise.reject(
-            err("NotFoundError", "Requested device not found"),
-          );
-        var r = rtc(7);
-        if (r !== 0)
-          return Promise.reject(
-            err(
-              "NotAllowedError",
-              r === 2 ? "Permission denied" : "Permission denied",
-            ),
-          );
-        if (c.video)
-          return Promise.reject(
-            err("NotFoundError", "Requested device not found"),
-          );
-        return Promise.resolve(
-          new MediaStream([track("audio", "Default", false)]),
-        );
+        var tracks = [];
+        if (c.audio) {
+          if (rtc(7) !== 0)
+            return Promise.reject(err("NotAllowedError", "Permission denied"));
+          tracks.push(track("audio", "Default", false));
+        }
+        if (c.video) {
+          var cam = rtc(10);
+          if (cam === 3)
+            return Promise.reject(
+              err("NotFoundError", "Requested device not found"),
+            );
+          if (typeof cam !== "string")
+            return Promise.reject(err("NotAllowedError", "Permission denied"));
+          tracks.push(track("video", cam, false, undefined, true));
+        }
+        return Promise.resolve(new MediaStream(tracks));
       }
       getDisplayMedia() {
         return Promise.reject(err("NotAllowedError", "Permission denied"));
       }
       enumerateDevices() {
-        var on = rtc(7) === 0;
-        function info(kind) {
+        var on = rtc(7) === 0,
+          cam = rtc(10);
+        function info(kind, id, name) {
           return {
-            deviceId: on ? "default" : "",
+            deviceId: on ? id : "",
             kind: kind,
-            label: on ? "Default" : "",
-            groupId: on ? "default" : "",
+            label: on ? name : "",
+            groupId: on ? id : "",
             toJSON: function () {
               return {
                 deviceId: this.deviceId,
@@ -1634,7 +1681,12 @@
             },
           };
         }
-        return Promise.resolve([info("audioinput"), info("audiooutput")]);
+        var list = [
+          info("audioinput", "default", "Default"),
+          info("audiooutput", "default", "Default"),
+        ];
+        if (typeof cam === "string") list.push(info("videoinput", "camera", cam));
+        return Promise.resolve(list);
       }
       getSupportedConstraints() {
         return {
@@ -1649,6 +1701,89 @@
       }
     }
     handlers(MediaDevices, ["devicechange"]);
+    // `srcObject` takes a `MediaStream`: the element reports the size of the camera and plays at once. It paints no frame yet.
+    (function () {
+      var E = globalThis.HTMLMediaElement && HTMLMediaElement.prototype,
+        so = E && Object.getOwnPropertyDescriptor(E, "srcObject");
+      if (!so || !so.set) return;
+      var on = new WeakMap(),
+        play = E.play,
+        pause = E.pause;
+      function fire(el, names) {
+        setTimeout(function () {
+          if (!on.has(el)) return;
+          names.forEach(function (n) {
+            el.dispatchEvent(new Event(n));
+          });
+        }, 0);
+      }
+      function size(el, k) {
+        var m = on.get(el),
+          t = m && m.stream.getVideoTracks()[0];
+        return t ? t.getSettings()[k] || 0 : 0;
+      }
+      function own(name, get, base) {
+        var h = Object.getOwnPropertyDescriptor(E, name) ? E : HTMLVideoElement.prototype,
+          d = Object.getOwnPropertyDescriptor(h, name) || {};
+        Object.defineProperty(h, name, {
+          configurable: true,
+          enumerable: true,
+          get: function () {
+            return on.has(this) ? get(this) : d.get ? d.get.call(this) : base;
+          },
+          set: d.set,
+        });
+      }
+      Object.defineProperty(E, "srcObject", {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          var m = on.get(this);
+          return m ? m.stream : so.get.call(this);
+        },
+        set: function (v) {
+          if (!(v instanceof MediaStream)) {
+            on.delete(this);
+            return so.set.call(this, v);
+          }
+          so.set.call(this, null);
+          on.set(this, { stream: v, paused: !this.autoplay });
+          fire(this, ["loadstart", "durationchange", "loadedmetadata", "resize", "loadeddata", "canplay", "canplaythrough"].concat(this.autoplay ? ["play", "playing"] : []));
+        },
+      });
+      E.play = function () {
+        var m = on.get(this);
+        if (!m) return play.apply(this, arguments);
+        if (m.paused) {
+          m.paused = false;
+          fire(this, ["play", "playing"]);
+        }
+        return Promise.resolve();
+      };
+      E.pause = function () {
+        var m = on.get(this);
+        if (!m) return pause.apply(this, arguments);
+        if (!m.paused) {
+          m.paused = true;
+          fire(this, ["pause"]);
+        }
+      };
+      own("paused", function (el) {
+        return on.get(el).paused;
+      }, true);
+      own("readyState", function () {
+        return 4;
+      }, 0);
+      own("duration", function () {
+        return Infinity;
+      }, NaN);
+      own("videoWidth", function (el) {
+        return size(el, "width");
+      }, 0);
+      own("videoHeight", function (el) {
+        return size(el, "height");
+      }, 0);
+    })();
     var md = new MediaDevices(MAKE);
     P.set(md, {});
 

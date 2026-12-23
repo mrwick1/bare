@@ -66,6 +66,13 @@ pub struct Ffmpeg {
     swr_convert: unsafe extern "C" fn(P, *const *mut u8, c_int, *const *const u8, c_int) -> c_int,
     swr_get_delay: unsafe extern "C" fn(P, i64) -> i64,
     swr_free: unsafe extern "C" fn(*mut P),
+    find_encoder_by_name: unsafe extern "C" fn(*const std::ffi::c_char) -> P,
+    send_frame: unsafe extern "C" fn(P, P) -> c_int,
+    receive_packet: unsafe extern "C" fn(P, P) -> c_int,
+    packet_unref: unsafe extern "C" fn(P),
+    frame_get_buffer: unsafe extern "C" fn(P, c_int) -> c_int,
+    dict_set: unsafe extern "C" fn(*mut P, *const std::ffi::c_char, *const std::ffi::c_char, c_int) -> c_int,
+    dict_free: unsafe extern "C" fn(*mut P),
 }
 
 /// FFmpeg 9, opened once. `None` when it is missing or of another major version.
@@ -113,6 +120,13 @@ fn load() -> Option<Ffmpeg> {
             swr_convert: f!(swr, "swr_convert"),
             swr_get_delay: f!(swr, "swr_get_delay"),
             swr_free: f!(swr, "swr_free"),
+            find_encoder_by_name: f!(codec, "avcodec_find_encoder_by_name"),
+            send_frame: f!(codec, "avcodec_send_frame"),
+            receive_packet: f!(codec, "avcodec_receive_packet"),
+            packet_unref: f!(codec, "av_packet_unref"),
+            frame_get_buffer: f!(util, "av_frame_get_buffer"),
+            dict_set: f!(util, "av_dict_set"),
+            dict_free: f!(util, "av_dict_free"),
         })
     }
 }
@@ -125,6 +139,8 @@ pub enum Codec {
     Av1,
     Aac,
     Opus,
+    /// Motion JPEG: the frames of a camera.
+    Mjpeg,
 }
 
 impl Codec {
@@ -135,9 +151,13 @@ impl Codec {
             Codec::Av1 => 222,
             Codec::Aac => 86018,
             Codec::Opus => 86076,
+            Codec::Mjpeg => 7,
         }
     }
 }
+
+mod encode;
+pub use encode::H264Encoder;
 
 /// A decoded picture in BGRA, at the size that `receive` asked for.
 pub struct Frame {
@@ -398,3 +418,5 @@ mod source_tests;
 mod player_tests;
 #[cfg(test)]
 mod webm_duration_tests;
+#[cfg(test)]
+mod encode_h264_tests;
