@@ -167,7 +167,8 @@ fn click<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>
         return Ok(s.undefined());
     }
     // A link (`a` with `href`): after a click that no listener canceled, follow it as the window does.
-    let mut link = None;
+    // A checkbox or a radio: it takes its new state before the click event, as for a click of the window.
+    let (mut link, mut check) = (None, None);
     if let Some(t) = old::<E, _>(s, |it| d.activation_target(it, n))? {
         let doc = d.doc.borrow();
         let kind = match html_name(&doc, t) {
@@ -178,15 +179,27 @@ fn click<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>
             "area" => attr(&doc, t, "href").map(|_| "an area link"),
             "label" => Some("a label"),
             "summary" => Some("a summary"),
-            "input" if matches!(nd::input_kind(&doc, t), "checkbox" | "radio") => Some("a checkbox or a radio"),
+            "input" => {
+                check = matches!(nd::input_kind(&doc, t), "checkbox" | "radio").then_some(t);
+                None
+            }
             _ => None,
         };
         if kind.is_some() {
-            return Err(lift_err::<E>(s, Dom::<E>::gate("HTMLElement.click() on an area link, a label, a summary, a checkbox or a radio (the default action is built for the window only)")));
+            return Err(lift_err::<E>(s, Dom::<E>::gate("HTMLElement.click() on an area link, a label or a summary (the default action is built for the window only)")));
         }
     }
     d.clicking.borrow_mut().push(n);
-    let r = old::<E, _>(s, |it| d.user_click(it, n, None));
+    let r = old::<E, _>(s, |it| match check {
+        Some(t) => {
+            let undo = d.pre_activate(it, t)?;
+            let e = d.new_event(it, "click", true, true, true, None)?;
+            let not_canceled = d.dispatch(it, Target::Node(n), e)?;
+            d.ui_activate(it, t, !not_canceled, undo, &Default::default())?;
+            Ok(not_canceled)
+        }
+        None => d.user_click(it, n, None),
+    });
     d.clicking.borrow_mut().retain(|&c| c != n);
     if let (Some(t), Ok(true)) = (link, &r) {
         old::<E, _>(s, |it| d.follow_link(it, t))?;
