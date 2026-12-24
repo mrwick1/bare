@@ -255,10 +255,10 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                     canvas.stroke(&pts, width * s, color, clip);
                 }
             }
-            Item::Poly { at: from, n, color } if s == 1.0 => canvas.fill_poly_at(&list.points[from as usize..(from + n) as usize], off, color, clip),
-            Item::Poly { at: from, n, color } => {
+            Item::Poly { at: from, n, color, evenodd } if s == 1.0 => canvas.fill_poly_at(&list.points[from as usize..(from + n) as usize], off, evenodd, color, clip),
+            Item::Poly { at: from, n, color, evenodd } => {
                 let pts: Vec<(f32, f32)> = list.points[from as usize..(from + n) as usize].iter().map(|&(x, y)| (x * s + tx as f32, y * s + ty as f32)).collect();
-                canvas.fill_poly(&pts, color, clip);
+                canvas.fill_poly_rule(&pts, evenodd, color, clip);
             }
             Item::Image { r, at: k } => canvas.draw_image(at(r), clip, &list.images[k as usize]),
             Item::Layer { r, at: k } if s == 1.0 => canvas.draw_layer(at(r), clip, off, &list.layers[k as usize], st.scaled),

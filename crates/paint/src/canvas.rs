@@ -393,14 +393,19 @@ impl<'a> Canvas<'a> {
 
     /// `fill_poly` of the points moved by `(tx, ty)`. Not inline: the loop that draws a display list is hot, and a page with no `<svg>` never gets here.
     #[inline(never)]
-    pub fn fill_poly_at(&mut self, pts: &[(f32, f32)], (tx, ty): (i32, i32), color: u32, clip: IRect) {
+    pub fn fill_poly_at(&mut self, pts: &[(f32, f32)], (tx, ty): (i32, i32), evenodd: bool, color: u32, clip: IRect) {
         let pts: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x + tx as f32, y + ty as f32)).collect();
-        self.fill_poly(&pts, color, clip);
+        self.fill_poly_rule(&pts, evenodd, color, clip);
     }
 
-    /// Fill polygons, anti-aliased, with the non-zero rule. `pts` has the contours apart by a NaN point; each is closed. Each row is
-    /// looked at on `SUB` lines: a line gives exact horizontal coverage, so the coverage of a pixel is exact to 1/`SUB` high.
+    /// Fill polygons, anti-aliased, with the non-zero rule. `pts` has the contours apart by a NaN point; each is closed.
     pub fn fill_poly(&mut self, pts: &[(f32, f32)], color: u32, clip: IRect) {
+        self.fill_poly_rule(pts, false, color, clip);
+    }
+
+    /// `fill_poly` with the even-odd rule when `evenodd`. Each row is looked at on `SUB` lines: a line gives exact horizontal coverage, so
+    /// the coverage of a pixel is exact to 1/`SUB` high.
+    pub fn fill_poly_rule(&mut self, pts: &[(f32, f32)], evenodd: bool, color: u32, clip: IRect) {
         const SUB: usize = 8;
         // The edges (top to bottom) with their direction, and the box of the polygons.
         let mut edges: Vec<(f32, f32, f32, f32, i32)> = Vec::new();
@@ -436,7 +441,7 @@ impl<'a> Canvas<'a> {
                 let mut wind = 0;
                 for w in 0..cross.len() {
                     wind += cross[w].1;
-                    if wind == 0 || w + 1 == cross.len() {
+                    if (if evenodd { wind & 1 == 0 } else { wind == 0 }) || w + 1 == cross.len() {
                         continue;
                     }
                     // The span from this crossing to the next is inside.

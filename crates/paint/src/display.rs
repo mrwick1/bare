@@ -59,8 +59,9 @@ pub enum Item {
     Ring { shape: u32, color: u32 },
     /// A line of `width` pixels through `n` points from `DisplayList::points[at]`. One point is a dot.
     Stroke { at: u32, n: u32, width: f32, color: u32 },
-    /// The polygons in `DisplayList::points[at..at + n]` (contours apart by a NaN point), filled: a shape of an `<svg>`.
-    Poly { at: u32, n: u32, color: u32 },
+    /// The polygons in `DisplayList::points[at..at + n]` (contours apart by a NaN point), filled with the non-zero rule, or the even-odd rule
+    /// when `evenodd`: a shape of an `<svg>`.
+    Poly { at: u32, n: u32, color: u32, evenodd: bool },
     /// The picture `DisplayList::images[at]`, scaled to fill `r`: an `<img>`.
     Image { r: IRect, at: u32 },
     /// The gradient `DisplayList::gradients[at]` inside `r`.
@@ -1172,7 +1173,7 @@ impl Builder<'_> {
             self.list.points.extend(outer.iter().map(|p| (p[0] - h * p[2], p[1] - h * p[3])));
             self.list.points.extend(outer.iter().rev().map(|p| (p[0] + h * p[2], p[1] + h * p[3])));
             let n = self.list.points.len() as u32 - at;
-            self.push(line, Item::Poly { at, n, color });
+            self.push(line, Item::Poly { at, n, color, evenodd: false });
         }
         true
     }
@@ -1282,10 +1283,10 @@ impl Builder<'_> {
         let (doc, styles, list) = (self.doc, self.tree.styles, &mut *self.list);
         list.items.push(Item::PushClip(b));
         crate::svg::draw(doc, styles, f.node, (b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32), &mut |shape| match shape {
-            crate::svg::Shape::Poly(pts, color) => {
+            crate::svg::Shape::Poly(pts, color, evenodd) => {
                 let at = list.points.len() as u32;
                 list.points.extend_from_slice(pts);
-                list.items.push(Item::Poly { at, n: pts.len() as u32, color });
+                list.items.push(Item::Poly { at, n: pts.len() as u32, color, evenodd });
             }
             crate::svg::Shape::Text { x, baseline, size, color, face, text } => {
                 let at = list.text.len() as u32;
