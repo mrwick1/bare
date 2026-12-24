@@ -469,35 +469,37 @@ fn transform_declaration(name: &str, value: &str, important: bool, side: &mut Si
         return Some(true);
     }
     // One argument: a length, a percent or `0`.
+    fn part(p: Part) -> Option<Length> {
+        match p {
+            Part::Length(l) => Some(l),
+            Part::Percent(p) => Some(Length::Percent(p)),
+            Part::Number { value: 0.0, .. } => Some(Length::Px(0.0)),
+            _ => Option::None,
+        }
+    }
     fn arg(t: &str, side: &mut Side) -> Option<Length> {
         match *Parts::read(t, side)?.as_slice() {
-            [Part::Length(l)] => Some(l),
-            [Part::Percent(p)] => Some(Length::Percent(p)),
-            [Part::Number { value: 0.0, .. }] => Some(Length::Px(0.0)),
+            [p] => part(p),
             _ => Option::None,
         }
     }
     let (mut x, mut y) = (Length::Px(0.0), Length::Px(0.0));
     let (mut pure, mut steps) = (true, Vec::new());
     if name == "translate" {
-        // `translate: x y z`: one to three parts.
-        let parts: Vec<&str> = text.split_whitespace().collect();
-        if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| p.contains('(')) && parts.len() > 1 {
+        // `translate: x y z`: one to three parts. A `calc()` is one part, spaces and all.
+        let Some(parts) = Parts::read(text, side).filter(|p| !p.more) else { return Some(false) };
+        let parts = parts.as_slice();
+        if let [Part::Wide(w)] = parts {
+            // `inherit`, `initial` and `unset`.
+            emit(*w, *w);
+            return Some(true);
+        }
+        if parts.len() > 3 {
             return Some(false);
         }
-        let Some(a) = arg(parts[0], side) else {
-            // `inherit`, `initial` and `unset`.
-            return Some(match Parts::read(text, side).as_ref().map(Parts::as_slice) {
-                Some([Part::Wide(w)]) => {
-                    emit(*w, *w);
-                    true
-                }
-                _ => false,
-            });
-        };
-        x = a;
-        for (i, p) in parts.iter().enumerate().skip(1) {
-            match (arg(p, side), i) {
+        for (i, &p) in parts.iter().enumerate() {
+            match (part(p), i) {
+                (Some(l), 0) => x = l,
                 (Some(l), 1) => y = l,
                 (Some(_), _) => {}
                 _ => return Some(false),
