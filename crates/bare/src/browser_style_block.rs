@@ -25,7 +25,7 @@
 
 use crate::eng::{Eng, Fault};
 use bare_css::parser::{components, parse_declarations_capped};
-use bare_css::values::{Declared, Mask, Property, SHORTHANDS, Side, Value, parse_declaration, shorthand_longhands};
+use bare_css::values::{Declared, Mask, Property, SHORTHANDS, Side, Value, all_longhands, parse_declaration};
 use bare_css::var::has_var;
 use std::borrow::Cow;
 
@@ -123,8 +123,9 @@ fn named(k: Kind) -> bool {
 }
 
 /// The longhands a supported name sets, in the order of the standard. Empty for anything else.
+/// `background` owns its image longhands too, so a later `background-color` keeps them.
 fn longs(name: &str) -> &'static [Property] {
-    if let Some(l) = shorthand_longhands(name) {
+    if let Some(l) = all_longhands(name) {
         return l;
     }
     match Property::from_name(name) {
@@ -137,13 +138,18 @@ fn mask_of(name: &str) -> Mask {
     longs(name).iter().fold(Mask::NONE, |m, &p| m | bit(p))
 }
 
-/// The longhands that a declaration owns, in the order of its shorthand.
+/// A longhand with no name of its own in CSS (the two sizes of `background-size`). The block owns it, but never shows it.
+fn hidden(p: Property) -> bool {
+    matches!(p, Property::BackgroundSizeX | Property::BackgroundSizeY)
+}
+
+/// The longhands that a declaration owns and shows, in the order of its shorthand.
 fn owned(d: &Decl) -> impl Iterator<Item = Property> + '_ {
     let list: &'static [Property] = match d.kind {
         Kind::Long | Kind::Short => longs(&d.name),
         _ => &[],
     };
-    list.iter().copied().filter(|&p| !(d.mask & bit(p)).is_empty())
+    list.iter().copied().filter(|&p| !hidden(p) && !(d.mask & bit(p)).is_empty())
 }
 
 fn wide(t: &str) -> bool {
@@ -218,7 +224,7 @@ fn texts<'a, E: Eng>(d: &'a Decl, charge: Charge<E>) -> F<Texts<'a>, E> {
     if !parse_declaration(&d.name, &d.value, false, &mut side, &mut out) {
         return Err(Fail::Unsupported("a style shorthand that the engine no longer reads"));
     }
-    let want: Vec<&Declared> = out.iter().filter(|x| !(d.mask & bit(x.property)).is_empty()).collect();
+    let want: Vec<&Declared> = out.iter().filter(|x| !hidden(x.property) && !(d.mask & bit(x.property)).is_empty()).collect();
     if has_var(&d.value) {
         return Ok(want.iter().map(|x| (x.property, Some(Cow::Borrowed("")))).collect());
     }
@@ -373,7 +379,7 @@ pub(crate) fn parse<E: Eng>(text: &str, lim: Lim, charge: Charge<E>) -> F<Vec<De
 // ------------------------------------------------------------------------------------------------ reads
 
 pub(crate) fn length(list: &[Decl]) -> usize {
-    list.iter().map(|d| if named(d.kind) { 1 } else { d.mask.count_ones() as usize }).sum()
+    list.iter().map(|d| if named(d.kind) { 1 } else { owned(d).count() }).sum()
 }
 
 /// The `i`-th longhand or custom property name, in the order of the list.
@@ -479,7 +485,7 @@ pub(crate) fn get<E: Eng>(list: &[Decl], name: &str, max: usize, charge: Charge<
     if by_name(name) {
         return Ok(list.iter().find(|d| named(d.kind) && d.name == name).map(|d| d.value.clone()));
     }
-    if let Some(p) = Property::from_name(name) {
+    if let Some(p) = Property::from_name(name).filter(|&p| !hidden(p)) {
         return match owner(list, p) {
             None => Ok(None),
             Some(i) => {
@@ -655,6 +661,8 @@ pub(crate) fn serialize<E: Eng>(list: &[Decl], lim: Lim, s: &mut String, charge:
                 done |= d.mask;
             }
             Kind::Long | Kind::Short => {
+                // A hidden longhand has no text: the cascade reads it from the kept source of the shorthand.
+                pending |= longs(&d.name).iter().any(|&p| hidden(p) && !(d.mask & bit(p)).is_empty());
                 for p in owned(d) {
                     if !(done & bit(p)).is_empty() {
                         continue;
