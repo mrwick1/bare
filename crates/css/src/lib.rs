@@ -36,6 +36,8 @@ mod transform_origin_tests;
 mod values_clip_tests;
 #[cfg(test)]
 mod values_cap_tests;
+#[cfg(test)]
+mod values_translate_calc_tests;
 pub mod tokenizer;
 pub mod transform;
 pub mod urls;
