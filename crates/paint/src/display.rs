@@ -28,7 +28,8 @@
 //!
 //! Gaps, on purpose: `double`, `groove`, `ridge`, `inset` and `outset` borders draw as `solid`. A rounded
 //! box draws its border in one color (with four colors the sides are square), `dashed` and `dotted` borders that are
-//! rounded draw as `solid` unless the four sides have the same style, width and color, and `overflow` clips to the square padding box, also when the box is rounded. An inline box
+//! rounded draw as `solid` unless the four sides have the same style, width and color, and a box with a `z-index` that waits in `hoist` is cut by the
+//! square padding box of a rounded box that clips, not by its round corners. An inline box
 //! cut over two lines draws the borders of all four sides on each piece. `z-index` of an inline box does nothing.
 
 use crate::canvas::{IRect, Shape};
@@ -71,6 +72,10 @@ pub enum Item {
     /// Draw nothing outside `IRect` (and outside the clips before it) until the matching `PopClip`.
     PushClip(IRect),
     PopClip,
+    /// Draw nothing outside the round shape `DisplayList::shapes[shape]` until the matching `PopRound`: `overflow` of a box with `border-radius`.
+    /// It comes inside the `PushClip` of the padding box.
+    PushRound(u32),
+    PopRound,
     /// Blur what is drawn already inside `r` (`backdrop-filter: blur()`), with this standard deviation in pixels.
     Backdrop { r: IRect, sigma: f32 },
     /// Everything up to the matching `PopLayer` shows with `alpha` (0 to 255) of its strength, inside `IRect`.
@@ -641,6 +646,7 @@ impl Builder<'_> {
         }
         // A box that clips, with its inside outside the canvas, has nothing more to show.
         let outer_view = self.view;
+        let mut round = false;
         if let Some(c) = clip {
             if c.intersect(self.view).is_empty() {
                 if let Some((at, _)) = turn {
@@ -654,6 +660,15 @@ impl Builder<'_> {
             }
             self.list.items.push(Item::PushClip(c));
             self.clips.push(c);
+            if let Some(sh) = radii(style, border_box(&f)) {
+                let w = |p| style.px(p).max(0.0).floor() as i32;
+                let inner = sh.inset(w(Property::BorderTopWidth), w(Property::BorderRightWidth), w(Property::BorderBottomWidth), w(Property::BorderLeftWidth));
+                if !inner.is_square() {
+                    round = true;
+                    self.list.items.push(Item::PushRound(self.list.shapes.len() as u32));
+                    self.list.shapes.push(inner);
+                }
+            }
             if style.picture_set() != 0 && style.picture(Property::TextOverflow) == Value::Keyword(Keyword::Ellipsis) {
                 let inset = style.px(Property::BorderRightWidth).max(0.0) + style.px(Property::PaddingRight).max(0.0);
                 self.ellipsis = Some((f.node, f.rect.x + f.rect.w - inset));
@@ -787,6 +802,9 @@ impl Builder<'_> {
                 if self.areas.and_then(|a| a.get(f.node)).is_some_and(|a| a.bars != (false, false)) {
                     self.list.items.push(Item::Bars { node: f.node, r: clip });
                 }
+            }
+            if round {
+                self.list.items.push(Item::PopRound);
             }
             self.list.items.push(Item::PopClip);
             self.clips.pop();
