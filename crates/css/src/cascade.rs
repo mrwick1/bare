@@ -2226,6 +2226,12 @@ impl RuleSet {
                 winners[p] = Some(self.read_var(i, named, custom, cx));
             }
         }
+        // An `<svg>` that fills its container (`hints::SVG_FILL`) and gets a height from a rule: the width is `auto` again.
+        let (w, h) = (Property::Width as usize, Property::Height as usize);
+        if keys[w] == 1 << 98 && hint.is_some_and(|t| t.starts_with(crate::hints::SVG_FILL)) && winners[h].is_some_and(|v| v != Value::Keyword(Keyword::Auto)) {
+            winners[w] = None;
+            set &= !(1 << w);
+        }
         let mut style = compute(&winners, set, parent, cx);
         style.1 = custom;
         // 1: a rule or the attribute has a picture declaration, and `style_of` asks `picture_pass` for the set. The style is not borrowed here.
