@@ -10,14 +10,15 @@
 //! starts. The spaces collapse as in HTML. A run under a uniform scale and a move stays text. Under any other matrix (a turn, a skew, an unequal scale or a flip) its letters are filled as outlines (polygons).
 //! `dominant-baseline` (and `alignment-baseline` on the element of a run) moves the baseline by Chrome's offsets for Noto Sans.
 //!
-//! A shape becomes polygons in pixels, and `Canvas::fill_poly` fills them with the non-zero rule. A fill is the outline of the shape. A
+//! A shape becomes polygons in pixels, and `Canvas::fill_poly_rule` fills them. A fill is the outline of the shape, with `fill-rule` (the
+//! `style` attribute or the attribute, from the shape or the nearest element above it): the non-zero rule, or the even-odd rule. A
 //! stroke is one quad for each segment, plus a join (a disc, a bevel or a miter) at each corner and a cap at each end, all with the same
 //! winding, so that the non-zero rule makes their union. A dashed stroke is cut into open polylines first, and each one gets its caps.
 //!
 //! `opacity` (the attribute or the cascade) of each element from the shape up to the `<svg>`, and `fill-opacity` or `stroke-opacity` (the
 //! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity` fades each of its shapes apart, not as one layer.
 //!
-//! Not built: `fill-rule`, `transform` from a style sheet, `use`, `textPath`, a style on a `tspan`, `image`,
+//! Not built: `fill-rule` from a style sheet, `transform` from a style sheet, `use`, `textPath`, a style on a `tspan`, `image`,
 //! paint servers (`url(#a)`), `preserveAspectRatio` other than the default, `stroke-width` from a style sheet, a unit other than `px` or none.
 
 use crate::display::argb;
@@ -84,9 +85,9 @@ fn len(doc: &Document, node: NodeId, name: &str) -> f32 {
     attr(doc, node, name).and_then(num).unwrap_or(0.0)
 }
 
-/// What `draw` makes: a polygon list (contours apart by a NaN point) and its color, or a run of text.
+/// What `draw` makes: a polygon list (contours apart by a NaN point), its color and whether it fills with the even-odd rule, or a run of text.
 pub enum Shape<'a> {
-    Poly(&'a [(f32, f32)], u32),
+    Poly(&'a [(f32, f32)], u32, bool),
     /// `x` is the left edge of the first letter and `baseline` its baseline, in pixels.
     Text { x: f32, baseline: f32, size: f32, color: u32, face: Face, text: &'a str },
 }
@@ -242,7 +243,8 @@ fn hit_walk<M: GeometryMath>(doc: &Document, styles: &Styles, root: NodeId, node
             fill.is_some() && span.is_some_and(|b| at.0 >= b[0] && at.0 <= b[2] && at.1 >= b[1] && at.1 <= b[3])
         } else {
             let subs = shape::<M>(doc, child, name, map.s);
-            let filled = fill.is_some() && winding(subs.iter().map(|s| s.pts.iter().map(|&p| map.at(p))), at) != 0;
+            let wind = winding(subs.iter().map(|s| s.pts.iter().map(|&p| map.at(p))), at);
+            let filled = fill.is_some() && if evenodd(doc, root, child) { wind & 1 != 0 } else { wind != 0 };
             filled || stroke.is_some() && {
                 let half = Stroke::of(doc, root, child, map.s).half;
                 let mut span = None;
@@ -316,7 +318,7 @@ fn walk(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, map: Map, o
                 }
             }
             if !buf.is_empty() {
-                out(Shape::Poly(buf, color));
+                out(Shape::Poly(buf, color, evenodd(doc, root, child)));
             }
         }
         if let Some(color) = paint.1 {
@@ -326,10 +328,15 @@ fn walk(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, map: Map, o
                 st.add(sub, map, buf);
             }
             if !buf.is_empty() {
-                out(Shape::Poly(buf, color));
+                out(Shape::Poly(buf, color, false));
             }
         }
     }
+}
+
+/// Whether the `fill-rule` of the shape `node` is `evenodd`.
+fn evenodd(doc: &Document, root: NodeId, node: NodeId) -> bool {
+    nearest(doc, root, node, "fill-rule").is_some_and(|v| v.trim() == "evenodd")
 }
 
 impl Map {
@@ -549,7 +556,7 @@ fn text(doc: &Document, root: NodeId, node: NodeId, m: Metrics, color: u32, map:
             pen += bare_layout::controls::text_width(&m, c.encode_utf8(&mut [0; 4]));
         }
         if !buf.is_empty() {
-            out(Shape::Poly(&buf, color));
+            out(Shape::Poly(&buf, color, false));
         }
     }
 }
