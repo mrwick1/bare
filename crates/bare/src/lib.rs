@@ -240,6 +240,8 @@ mod browser_xhr_charset_tests;
 #[cfg(test)]
 mod browser_eventsource_tests;
 #[cfg(test)]
+mod browser_fetch_stream_tests;
+#[cfg(test)]
 mod browser_websocket_tests;
 #[cfg(test)]
 mod browser_websocket_net_tests;

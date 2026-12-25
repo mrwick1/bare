@@ -868,6 +868,46 @@ fn can_close_or_enqueue<E: Eng>(st: &State<E>, c: &Ctl<E>) -> bool {
     !c.close_requested && st.streams.get(&oid::<E>(&c.stream)).is_some_and(|x| matches!(x.st, St::Readable))
 }
 
+/// A stream with no source, for the host to fill (`browser_fetch.rs`: the body of a `text/event-stream` reply). Gives the stream and
+/// its controller.
+pub(crate) fn host_stream<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, (Local<'s>, E::Obj)> {
+    let u = s.undefined();
+    let strm = call_hs(d, s, ctor, u, &[])?;
+    let o = obj_id::<E>(s, strm).expect("a new stream");
+    let ctl = oid::<E>(&d.streams.st.borrow().streams.get(&o).expect("a new stream").ctl);
+    Ok((strm, ctl))
+}
+
+/// Give the stream of the host controller `ctl` a chunk (`Some(Ok)`), an error (`Some(Err)`, a `TypeError`) or its end (`None`). Gives
+/// false when the stream takes nothing more: it was cancelled or closed, or its queue is full (the stream then errors). The host then
+/// stops reading.
+pub(crate) fn host_push<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, ctl: E::Obj, msg: Option<Result<Vec<u8>, &str>>) -> Res<'s, bool> {
+    let full = {
+        let st = d.streams.st.borrow();
+        let Some(c) = st.ctls.get(&ctl).filter(|c| can_close_or_enqueue(&st, c)) else { return Ok(false) };
+        let l = lim(d);
+        matches!(&msg, Some(Ok(b)) if c.queue.len() >= l.max_queue_chunks || st.queued_bytes.saturating_add(b.len()) > l.max_queued_bytes)
+    };
+    let c = d.obj_local(s, ctl);
+    match msg {
+        _ if full => {
+            let e = type_value::<E>(s, "the stream queue is full: the page does not read the response body")?;
+            call_hs(d, s, ctl_error, c, &[e])?;
+            return Ok(false);
+        }
+        Some(Ok(bytes)) => {
+            let v = s.new_uint8_array(bytes)?;
+            call_hs(d, s, ctl_enqueue, c, &[v])?
+        }
+        Some(Err(text)) => {
+            let e = type_value::<E>(s, text)?;
+            call_hs(d, s, ctl_error, c, &[e])?
+        }
+        None => call_hs(d, s, ctl_close, c, &[])?,
+    };
+    Ok(true)
+}
+
 fn ctl_enqueue<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     enter(d, s, |s| {
         let ctl = brand_ctl(d, s, this)?;
