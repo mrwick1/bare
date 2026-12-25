@@ -207,7 +207,7 @@ impl Big {
     /// Split `rules`, in their order. `None` when fewer than half of them have a key: the split would not remove much.
     fn split(rules: &[u32], entries: &[Entry]) -> Option<Big> {
         // How many rules each hash could be the key of: the rarest one is the key.
-        let hashes: Vec<[u32; 4]> = rules.iter().map(|&r| ancestor_hashes(&entries[r as usize].selector, true)).collect();
+        let hashes: Vec<[u32; 4]> = rules.iter().map(|&r| ancestor_hashes(&entries[r as usize].selector)).collect();
         let mut seen: HashMap<u32, u32, BuildHasherDefault<Fnv>> = HashMap::default();
         for h in hashes.iter().flatten().filter(|&&h| h != 0) {
             *seen.entry(*h).or_default() += 1;
@@ -1248,7 +1248,7 @@ impl RuleSet {
         let index = self.entries.len() as u32;
         if let Some(which) = generated {
             self.generated.get_or_insert_with(Default::default)[which].push(index, &selector);
-            let ancestors = ancestor_hashes(&selector, false);
+            let ancestors = ancestor_hashes(&selector);
             self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx: OWN });
             return;
         }
@@ -1275,7 +1275,7 @@ impl RuleSet {
                 (None, false) => tree.index.push(index, &selector),
             }
         }
-        let ancestors = ancestor_hashes(&selector, false);
+        let ancestors = ancestor_hashes(&selector);
         self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx });
     }
 
@@ -3240,7 +3240,7 @@ fn initial(p: Property) -> Value {
         BoxSizing => Value::Keyword(K::ContentBox),
         TextColor => Value::Color(Color::BLACK),
         BackgroundColor => Value::Color(Color::TRANSPARENT),
-        BackgroundImage | MaskImage | BackdropFilter | BoxShadow => Value::Keyword(K::None),
+        BackgroundImage | MaskImage | BackdropFilter | BoxShadow | StrokeDasharray => Value::Keyword(K::None),
         Content => Value::Keyword(K::Normal),
         BackgroundSizeX | BackgroundSizeY | MaskSizeX | MaskSizeY => Value::Keyword(K::Auto),
         BackgroundPositionX | BackgroundPositionY | MaskPositionX | MaskPositionY => Value::Length(Length::Percent(0.0)),
@@ -3277,7 +3277,7 @@ fn initial(p: Property) -> Value {
         TransformOrigin => Value::Keyword(K::Center),
         BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius => px(0.0),
         BorderSpacingH | BorderSpacingV => px(0.0),
-        TranslateX | TranslateY => px(0.0),
+        TranslateX | TranslateY | StrokeDashoffset => px(0.0),
         MarginTop | MarginRight | MarginBottom | MarginLeft | PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => px(0.0),
         BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => px(3.0),
         // `medium`. With the style `none` it is 0: `compute` does that.
@@ -3661,20 +3661,14 @@ fn element_hashes(doc: &Document, el: NodeId, f: &mut dyn FnMut(u32)) {
 }
 
 /// The hashes that the ancestors of a matching element must have: from each compound that is an ancestor of the element,
-/// one tag, id or class. A compound is an ancestor when a space or `>` comes anywhere on its right. In `.list > :not([hidden]) ~
-/// :not([hidden])` the middle compound is a sibling, and `.list` is the parent of both, so an ancestor.
-///
-/// With `exact`, a compound is an ancestor only when a space or `>` joins it to the compound on its right. The other rule also takes `.a` of
-/// `.a ~ .b > .c`, a sibling of the parent: the ancestor filter then rejects the rule for every element, which Chrome does not
-/// (to verify: `rust-book-chapters` depends on it). The filter keeps that rule (a style would change); the split lists use `exact`.
-fn ancestor_hashes(selector: &Selector, exact: bool) -> [u32; 4] {
+/// one tag, id or class. A compound is an ancestor when a space or `>` joins it to the compound on its right. In `.list > :not([hidden]) ~
+/// :not([hidden])` the middle compound is a sibling, and `.list` is the parent of both, so an ancestor. In `p ~ div span` the `p` is a
+/// sibling of an ancestor, not an ancestor.
+fn ancestor_hashes(selector: &Selector) -> [u32; 4] {
     let mut out = [0; 4];
     let mut n = 0;
-    let mut up = false;
     for pair in selector.compounds.windows(2) {
-        let joined = matches!(pair[0].combinator, Combinator::Descendant | Combinator::Child);
-        up |= joined;
-        if !(if exact { joined } else { up }) {
+        if !matches!(pair[0].combinator, Combinator::Descendant | Combinator::Child) {
             continue;
         }
         let hash = pair[1].simples.iter().find_map(|s| match s {
@@ -5364,7 +5358,7 @@ mod tests {
     fn an_ancestor_after_a_sibling_combinator_still_filters() {
         let mut doc = parse("");
         let list = crate::selector::parse_selector_list(".list > :not([hidden]) ~ :not([hidden])", &mut doc).expect("a selector");
-        assert_eq!(ancestor_hashes(&list[0], false), [class_hash(doc.class_id("list")), 0, 0, 0]);
+        assert_eq!(ancestor_hashes(&list[0]), [class_hash(doc.class_id("list")), 0, 0, 0]);
         let html = "<div class=list><b id=a></b><b id=b></b><b id=c hidden></b><b id=d></b></div><div><b id=x></b><b id=y></b></div>";
         let css = ".list > :not([hidden]) ~ :not([hidden]) { margin-top: 7px }";
         let m = |id: &str| get(html, &[css], id, Property::MarginTop);

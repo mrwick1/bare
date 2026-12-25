@@ -584,6 +584,8 @@ pub(crate) fn grid_text(styles: &Styles, g: &Grid) -> String {
         Grid::Shadows(_) => "none".to_string(),
         // A gradient is written by `Snap::text`.
         Grid::Gradient(_) => "none".to_string(),
+        // `stroke-dasharray` is written by `computed_dash`.
+        Grid::Dash(_) => "none".to_string(),
     }
 }
 

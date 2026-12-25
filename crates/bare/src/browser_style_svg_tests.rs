@@ -23,6 +23,6 @@ fn stroke_dash_properties_write_the_style_attribute() {
     assert_eq!(js(&mut b, "s.strokeDasharray = '-1'; s.strokeDashoffset = 'x'; c.getAttribute('style')"), "stroke-dasharray: 10px, 5; stroke-dashoffset: 188.5;");
     assert_eq!(js(&mut b, "s.strokeDasharray = 'none'; s.removeProperty('stroke-dashoffset'); c.getAttribute('style')"), "stroke-dasharray: none;");
     assert_eq!(js(&mut b, "c.setAttribute('style', 'stroke-dashoffset: 3'); s.strokeDashoffset"), "3");
-    // Not built: the cascade does not compute them, so the computed value is empty (Chrome gives `3px`).
-    assert_eq!(js(&mut b, "JSON.stringify(getComputedStyle(c).strokeDashoffset)"), "\"\"");
+    // The computed value, as in Chrome.
+    assert_eq!(js(&mut b, "JSON.stringify(getComputedStyle(c).strokeDashoffset)"), "\"3px\"");
 }

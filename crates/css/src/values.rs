@@ -229,6 +229,8 @@ properties! {
     TransformOrigin => "transform-origin",
     BoxShadow => "box-shadow",
     Isolation => "isolation",
+    StrokeDasharray => "stroke-dasharray",
+    StrokeDashoffset => "stroke-dashoffset",
 }
 
 impl Property {
@@ -627,6 +629,9 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
     if name == "box-shadow" && let Some(ok) = shadow_declaration(value, important, side, out) {
         return ok;
     }
+    if name == "stroke-dasharray" && let Some(ok) = dash_declaration(value, important, side, out) {
+        return ok;
+    }
     if let Some(ok) = crate::grid::declaration(name, value, important, side, out) {
         return ok;
     }
@@ -785,6 +790,29 @@ fn shadow_declaration(value: &str, important: bool, side: &mut Side, out: &mut V
     }
     side.grids.push(crate::grid::Grid::Shadows(list));
     out.push(Declared { property: Property::BoxShadow, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: false });
+    Some(true)
+}
+
+/// `stroke-dasharray`: lengths or numbers (user units, kept as `px`), apart by commas or spaces, none negative. The value is a
+/// `Grid::Dash`. `None`: the value is one word that is not a length (`none`, `inherit`), for the usual path.
+fn dash_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> Option<bool> {
+    let parts = Parts::read(&value.replace(',', " "), side)?;
+    if let [Part::Keyword(_) | Part::Wide(_)] = parts.as_slice() {
+        return None;
+    }
+    let mut list = Vec::with_capacity(parts.as_slice().len());
+    for part in parts.as_slice() {
+        list.push(match *part {
+            Part::Number { value, .. } if value >= 0.0 => Length::Px(value),
+            Part::Length(l) if !matches!(l, Length::Percent(_) | Length::Calc(_)) && crate::grid::len_value(l) >= 0.0 => l,
+            _ => return Some(false),
+        });
+    }
+    if parts.more {
+        return Some(false);
+    }
+    side.grids.push(crate::grid::Grid::Dash(crate::grid::Dash(list)));
+    out.push(Declared { property: Property::StrokeDasharray, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: false });
     Some(true)
 }
 
@@ -1340,7 +1368,7 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
         "mask-position" => position(slice, [MaskPositionX, MaskPositionY], emit),
         "background-repeat" => repeat(slice, BackgroundRepeat, emit),
         "mask-repeat" => repeat(slice, MaskRepeat, emit),
-        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" | "-webkit-line-clamp" | "box-shadow" | "isolation" => {
+        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" | "-webkit-line-clamp" | "box-shadow" | "isolation" | "stroke-dasharray" | "stroke-dashoffset" => {
             let ([one], Some(p)) = (slice, Property::from_name(name)) else { return Some(false) };
             return Some(longhand(p, *one).map(|v| emit(p, v)).is_some());
         }
@@ -2014,6 +2042,14 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         BackdropFilter => one_of(part, &[K::None]),
         // A list of shadows is read by `shadow_declaration`.
         BoxShadow => one_of(part, &[K::None]),
+        // A list of lengths is read by `dash_declaration`.
+        StrokeDasharray => one_of(part, &[K::None]),
+        // A number is in user units: `px`.
+        StrokeDashoffset => match part {
+            Part::Number { value, .. } => Some(Value::Length(Length::Px(value))),
+            Part::Length(l) if !matches!(l, Length::Percent(_)) => Some(Value::Length(l)),
+            _ => Option::None,
+        },
         // A list, read by `family` from the text of the value. It is no one part.
         FontFamily => Option::None,
         UserSelect => one_of(part, &[K::Auto, K::Text, K::None, K::Contain, K::All]),
