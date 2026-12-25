@@ -435,15 +435,19 @@ pub struct Declared {
 /// this runs only after the value was not good, so a good declaration never pays for it.
 pub fn parse_declaration(mut name: &str, value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
     let written = name;
-    // `-webkit-mask-image` is `mask-image`: the same property with the prefix taken off. The second round runs only after a name or a value
-    // was not good, so a good declaration never pays for it. (One call of `parse_known`, so that it is inlined once.)
+    // `-webkit-mask-image` is `mask-image`: the same property with the prefix taken off. So is `grid-gap` for `gap`, and the same for
+    // `grid-row-gap` and `grid-column-gap`. The second round runs only after a name or a value was not good, so a good declaration never pays
+    // for it. (One call of `parse_known`, so that it is inlined once.)
     loop {
         if parse_known(name, value, important, side, out) {
             return true;
         }
         match name.strip_prefix("-webkit-") {
             Some(n) if n.starts_with("mask") || n == "user-select" || n == "backdrop-filter" => name = n,
-            _ => return with_env(written, value, important, side, out),
+            _ => match name.strip_prefix("grid-") {
+                Some(n @ ("gap" | "row-gap" | "column-gap")) => name = n,
+                _ => return with_env(written, value, important, side, out),
+            },
         }
     }
 }
