@@ -701,6 +701,7 @@ pub(crate) fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     props.push("-webkit-line-clamp");
     props.push("transform-origin");
     props.push("box-shadow");
+    props.push("isolation");
     let mut nm = String::new();
     // One scope for the 500 functions: a scope for each of them cost more than the functions.
     bare_js_api::enter(it, |s| {
