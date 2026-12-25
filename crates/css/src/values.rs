@@ -228,6 +228,7 @@ properties! {
     LineClamp => "-webkit-line-clamp",
     TransformOrigin => "transform-origin",
     BoxShadow => "box-shadow",
+    Isolation => "isolation",
 }
 
 impl Property {
@@ -392,6 +393,7 @@ keywords! {
     Contain => "contain", Cover => "cover", ScaleDown => "scale-down", Repeat => "repeat", NoRepeat => "no-repeat",
     RepeatX => "repeat-x", RepeatY => "repeat-y", Default => "default", Pointer => "pointer",
     WebkitBox => "-webkit-box", Ellipsis => "ellipsis", Monospace => "monospace", SansSerif => "sans-serif", Serif => "serif",
+    Isolate => "isolate",
 }
 
 /// The value of one property. It does not say which property: a `Declared` has that.
@@ -1321,7 +1323,7 @@ fn logical(name: &str) -> Option<&'static [Property]> {
 #[inline(never)]
 fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Value)) -> Option<bool> {
     use Property::*;
-    if !matches!(name.as_bytes().first(), Some(b'b' | b'm' | b's' | b't' | b'-')) {
+    if !matches!(name.as_bytes().first(), Some(b'b' | b'i' | b'm' | b's' | b't' | b'-')) {
         return None;
     }
     let slice = parts.first_layer();
@@ -1334,7 +1336,7 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
         "mask-position" => position(slice, [MaskPositionX, MaskPositionY], emit),
         "background-repeat" => repeat(slice, BackgroundRepeat, emit),
         "mask-repeat" => repeat(slice, MaskRepeat, emit),
-        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" | "-webkit-line-clamp" | "box-shadow" => {
+        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" | "-webkit-line-clamp" | "box-shadow" | "isolation" => {
             let ([one], Some(p)) = (slice, Property::from_name(name)) else { return Some(false) };
             return Some(longhand(p, *one).map(|v| emit(p, v)).is_some());
         }
@@ -1994,6 +1996,8 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         // `thin` draws as `auto` (a gap). `none`: the box still scrolls, with no bar.
         ScrollbarWidth => one_of(part, &[K::Auto, K::Thin, K::None]),
         TextOverflow => one_of(part, &[K::Clip, K::Ellipsis]),
+        // `isolate` makes a stacking context (paint).
+        Isolation => one_of(part, &[K::Auto, K::Isolate]),
         // Read by `origin_declaration`, never here.
         TransformOrigin => Option::None,
         // The number of lines to show: a whole number over 0, or `none`.

@@ -655,10 +655,19 @@ impl Client {
     /// `max_body` bytes at most: a bigger `Content-Length` fails before a byte is read, and a chunked or
     /// close-ended body fails when it passes the limit. The error names no header value and no body byte.
     pub fn send_once(&mut self, req: &Request, max_body: usize) -> Result<Arc<Response>, Error> {
+        Ok(self.send_once_or_stream(req, max_body, |_| false)?.0)
+    }
+
+    /// `send_once`, but a reply that `stream` picks comes back with its body still on the connection, for the caller to read as it
+    /// comes (a `text/event-stream` reply of `fetch` never ends).
+    pub fn send_once_or_stream(&mut self, req: &Request, max_body: usize, stream: impl FnOnce(&Response) -> bool) -> Result<(Arc<Response>, Option<Body>), Error> {
         check_request(req)?;
         let plan = Plan { cookies: req.cookies, method: req.method, headers: Cow::Borrowed(req.headers), body: req.body, ident: self.identity.clone() };
         let (mut response, mut body, _) = self.start(req.url, &plan, "")?;
         self.check_embedder_response(req.url, &plan, &response)?;
+        if stream(&response) {
+            return Ok((Arc::new(response), Some(body)));
+        }
         if body.size_hint() > max_body {
             body.note(&io::Error::new(ErrorKind::InvalidData, "the reply is too big"));
             return Err("the reply is too big".into());
@@ -676,7 +685,7 @@ impl Client {
             return Err("the reply is too big".into());
         }
         response.body = bytes;
-        Ok(Arc::new(response))
+        Ok((Arc::new(response), None))
     }
 
     /// Send one checked request without cache or redirects. The caller reads the body and checks each redirect.
