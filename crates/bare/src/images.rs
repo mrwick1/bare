@@ -86,9 +86,22 @@ fn first(srcset: &str) -> Option<&str> {
     srcset.split_whitespace().next().map(|u| u.trim_end_matches(',')).filter(|u| !u.is_empty())
 }
 
-/// The text that an `<img>` loads from, see the module comment.
+/// Is `n` an `<img>`, or a `<video>` with a `poster` (drawn while the video has no frame)?
+fn pictured(doc: &Document, n: NodeId) -> bool {
+    matches!(doc.data(n), NodeData::Element { .. })
+        && match doc.element_name(n) {
+            "img" => true,
+            "video" => doc.find_atom("poster").and_then(|a| doc.attr(n, a)).is_some_and(|p| !p.trim().is_empty()),
+            _ => false,
+        }
+}
+
+/// The text that an `<img>` loads from, see the module comment. A `<video>` loads its `poster`.
 fn source_of(doc: &Document, img: NodeId) -> Option<String> {
     let attr = |n: NodeId, name: &str| doc.find_atom(name).and_then(|a| doc.attr(n, a));
+    if doc.element_name(img) == "video" {
+        return attr(img, "poster").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    }
     if let Some(p) = doc.parent(img).filter(|&p| doc.element_name(p) == "picture") {
         for s in doc.children(p).take_while(|&c| c != img) {
             if matches!(doc.data(s), NodeData::Element { .. })
@@ -241,7 +254,10 @@ fn want(images: &mut Images, b: &crate::browser_any::AnyBrowser, doc: &Document,
         }
         None => return false,
     }
-    b.img_started(n);
+    // A poster has no `complete` and no `load` event.
+    if doc.element_name(n) == "img" {
+        b.img_started(n);
+    }
     true
 }
 
@@ -309,7 +325,7 @@ impl Page {
                 let doc = doc.borrow();
                 let mut stack = vec![doc.root()];
                 while let Some(n) = stack.pop() {
-                    if matches!(doc.data(n), NodeData::Element { .. }) && doc.element_name(n) == "img" {
+                    if pictured(&doc, n) {
                         return true;
                     }
                     stack.extend(doc.children(n));
@@ -343,7 +359,7 @@ impl Page {
             let mut by_url: HashMap<String, usize> = HashMap::new();
             let mut stack = vec![doc.root()];
             while let Some(n) = stack.pop() {
-                if matches!(doc.data(n), NodeData::Element { .. }) && doc.element_name(n) == "img" && self.images.known.insert(n) {
+                if pictured(&doc, n) && self.images.known.insert(n) {
                     b.pin(n);
                     want(&mut self.images, b, &doc, n, &mut by_url);
                 }
@@ -402,8 +418,17 @@ impl Page {
             let bitmap = task.wait().flatten();
             if let Some(b) = self.source.browser() {
                 let doc = b.document();
+                let mut imgs = Vec::with_capacity(nodes.len());
                 for &n in &nodes {
                     let mut doc = doc.borrow_mut();
+                    // A poster shows only until the video has a frame, and a poster that failed leaves the box as it is.
+                    if doc.element_name(n) == "video" {
+                        if let Some(bitmap) = bitmap.as_ref().filter(|_| doc.image(n).is_none()) {
+                            doc.set_image(n, Some(bitmap.clone()));
+                        }
+                        continue;
+                    }
+                    imgs.push(n);
                     match &bitmap {
                         Some(bitmap) => doc.set_image(n, Some(bitmap.clone())),
                         // The new `src` failed: the old picture goes.
@@ -411,7 +436,7 @@ impl Page {
                         None => {}
                     }
                 }
-                for n in nodes {
+                for n in imgs {
                     b.img_settled(n, bitmap.is_some());
                 }
             }
