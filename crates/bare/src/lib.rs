@@ -636,6 +636,8 @@ mod browser_rects_warp_tests;
 #[cfg(test)]
 mod browser_computed_transform_origin_tests;
 #[cfg(test)]
+mod browser_computed_isolation_tests;
+#[cfg(test)]
 mod browser_computed_pseudo_tests;
 #[cfg(test)]
 mod browser_computed_dash_tests;

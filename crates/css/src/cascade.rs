@@ -3271,7 +3271,7 @@ fn initial(p: Property) -> Value {
         Stroke => Value::Keyword(K::None),
         Opacity => Value::Number(1.0),
         Appearance => Value::Keyword(K::None),
-        PointerEvents | Cursor | UserSelect | ScrollbarWidth => Value::Keyword(K::Auto),
+        PointerEvents | Cursor | UserSelect | ScrollbarWidth | Isolation => Value::Keyword(K::Auto),
         TextOverflow => Value::Keyword(K::Clip),
         LineClamp => Value::Keyword(K::None),
         TransformOrigin => Value::Keyword(K::Center),
