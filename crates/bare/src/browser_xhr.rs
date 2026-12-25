@@ -804,7 +804,8 @@ impl<E: Eng> Browser<E> {
         let (status, url, headers, body) = match outcome {
             Outcome::TooBig => return Err(dom.lim("fetch-response-body")),
             _ if late => return self.step(|it| dom.request_error(it, x, "timeout")),
-            Outcome::Failed(_) | Outcome::Net(_) | Outcome::Blocked(_) => return self.step(|it| dom.request_error(it, x, "error")),
+            // An XHR never gets a `Stream` (only `fetch` does).
+            Outcome::Failed(_) | Outcome::Net(_) | Outcome::Blocked(_) | Outcome::Stream { .. } => return self.step(|it| dom.request_error(it, x, "error")),
             Outcome::Done { status, url, headers, body, .. } => (status, url, headers, body),
         };
         {

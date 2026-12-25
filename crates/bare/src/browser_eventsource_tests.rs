@@ -66,7 +66,7 @@ fn a_bad_url_throws_syntax_error() {
 
 /// A loopback server whose `/live` reply is a chunked `text/event-stream` that sends `parts` with a pause before each, then stays open
 /// for `hold`. `/x` answers a POST with `done`. Gives the port.
-fn live_server(parts: &'static [&'static str], pause: std::time::Duration, hold: std::time::Duration) -> u16 {
+pub(crate) fn live_server(parts: &'static [&'static str], pause: std::time::Duration, hold: std::time::Duration) -> u16 {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
