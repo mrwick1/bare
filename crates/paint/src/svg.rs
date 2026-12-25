@@ -1,6 +1,6 @@
 //! The drawing of an inline `<svg>` (SVG 2): `path`, `line`, `polyline`, `polygon`, `rect`, `circle`, `ellipse` and `g`, with
 //! `fill` and `stroke` (colors, from the cascade) and `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`,
-//! `stroke-dasharray` and `stroke-dashoffset` (the `style` attribute or the attributes, taken from the shape or the nearest element above it). The `viewBox` maps to the box of the
+//! `stroke-dasharray` and `stroke-dashoffset` (a style sheet, the `style` attribute or the attributes, taken from the shape or the nearest element above it). The `viewBox` maps to the box of the
 //! element with `preserveAspectRatio` at its default (`xMidYMid meet`). The `transform` attribute (`matrix`, `translate`, `scale`,
 //! `rotate`, `skewX`, `skewY`) applies to an element and all inside it. A stroke under a skew or an unequal scale keeps one width: the
 //! square root of the area scale.
@@ -23,7 +23,7 @@
 
 use crate::display::argb;
 use bare_css::cascade::{ComputedStyle, Styles};
-use bare_css::values::{Property, Value};
+use bare_css::values::{Length, Property, Value};
 use bare_html::dom::{Document, NodeData, NodeId};
 use bare_layout::font::{Face, Metrics};
 
@@ -246,7 +246,7 @@ fn hit_walk<M: GeometryMath>(doc: &Document, styles: &Styles, root: NodeId, node
             let wind = winding(subs.iter().map(|s| s.pts.iter().map(|&p| map.at(p))), at);
             let filled = fill.is_some() && if evenodd(doc, root, child) { wind & 1 != 0 } else { wind != 0 };
             filled || stroke.is_some() && {
-                let half = Stroke::of(doc, root, child, map.s).half;
+                let half = Stroke::of(doc, styles, root, child, map.s).half;
                 let mut span = None;
                 subs.iter().flat_map(|s| s.pts.iter()).for_each(|&p| grow(&mut span, map.at(p)));
                 span.is_some_and(|b| at.0 >= b[0] - half && at.0 <= b[2] + half && at.1 >= b[1] - half && at.1 <= b[3] + half)
@@ -322,7 +322,7 @@ fn walk(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, map: Map, o
             }
         }
         if let Some(color) = paint.1 {
-            let st = Stroke::of(doc, root, child, map.s);
+            let st = Stroke::of(doc, styles, root, child, map.s);
             buf.clear();
             for sub in &subs {
                 st.add(sub, map, buf);
@@ -863,7 +863,11 @@ fn inline<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
 /// `stroke-dasharray` in user units: the list twice when its count is odd. Empty for `none`, a bad value, a negative length or a zero sum (SVG 2).
 fn dash_array(v: &str) -> Vec<f32> {
     let parts: Option<Vec<f32>> = v.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| num(t).filter(|n| *n >= 0.0)).collect();
-    let mut list = parts.unwrap_or_default();
+    even(parts.unwrap_or_default())
+}
+
+/// A dash list as the painter takes it: the list twice when its count is odd, and empty for a zero sum.
+fn even(mut list: Vec<f32>) -> Vec<f32> {
     if list.iter().sum::<f32>() <= 0.0 {
         return Vec::new();
     }
@@ -885,18 +889,49 @@ fn nearest<'a>(doc: &'a Document, root: NodeId, node: NodeId, name: &str) -> Opt
     None
 }
 
+/// `stroke-dasharray` (user units) and `stroke-dashoffset` of `node`, each from the nearest element up to the `<svg>` `root` that has it in the
+/// cascade (a style sheet or the `style` attribute) or as an attribute. The cascade beats the attribute of the same element. An offset of 0
+/// in the cascade is its starting value, so the attribute is read then.
+fn dash(doc: &Document, styles: &Styles, root: NodeId, node: NodeId) -> (Vec<f32>, f32) {
+    let (mut array, mut offset, mut n) = (None, None, Some(node));
+    while let Some(e) = n {
+        let style = styles.style(e).filter(|st| st.picture_set() != 0);
+        let cascade = |p| style.map_or(Value::Initial, |st| st.picture(p));
+        let own = |name| inline(doc, e, name).or_else(|| attr(doc, e, name));
+        if array.is_none() {
+            array = match cascade(Property::StrokeDasharray) {
+                Value::Grid(i) => match styles.grid(i) {
+                    bare_css::grid::Grid::Dash(d) => Some(even(d.0.iter().map(|l| if let Length::Px(x) = *l { x } else { 0.0 }).collect())),
+                    _ => None,
+                },
+                _ => own("stroke-dasharray").map(dash_array),
+            };
+        }
+        if offset.is_none() {
+            offset = match cascade(Property::StrokeDashoffset) {
+                Value::Length(Length::Px(x)) if x != 0.0 => Some(x),
+                _ => own("stroke-dashoffset").and_then(num),
+            };
+        }
+        n = if e == root || array.is_some() && offset.is_some() { None } else { doc.parent(e) };
+    }
+    (array.unwrap_or_default(), offset.unwrap_or(0.0))
+}
+
 impl Stroke {
     /// Read the `style` attribute or the attributes of the shape, or of the nearest element above it that has them, up to the `<svg>`.
-    fn of(doc: &Document, root: NodeId, node: NodeId, s: f32) -> Stroke {
+    /// The dash comes from `dash`.
+    fn of(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, s: f32) -> Stroke {
         let find = |name: &str| nearest(doc, root, node, name);
         let word = |name: &str, list: &[&str]| find(name).and_then(|v| list.iter().position(|w| v.trim() == *w)).unwrap_or(0) as u8;
+        let (dash, offset) = dash(doc, styles, root, node);
         Stroke {
             half: find("stroke-width").and_then(num).filter(|w| *w >= 0.0).unwrap_or(1.0) * s / 2.0,
             cap: word("stroke-linecap", &["butt", "round", "square"]),
             join: word("stroke-linejoin", &["miter", "round", "bevel"]),
             miter: find("stroke-miterlimit").and_then(num).filter(|m| *m >= 1.0).unwrap_or(4.0),
-            dash: find("stroke-dasharray").map(dash_array).unwrap_or_default().into_iter().map(|d| d * s).collect(),
-            offset: find("stroke-dashoffset").and_then(num).unwrap_or(0.0) * s,
+            dash: dash.into_iter().map(|d| d * s).collect(),
+            offset: offset * s,
         }
     }
 

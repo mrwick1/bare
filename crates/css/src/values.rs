@@ -228,6 +228,9 @@ properties! {
     LineClamp => "-webkit-line-clamp",
     TransformOrigin => "transform-origin",
     BoxShadow => "box-shadow",
+    Isolation => "isolation",
+    StrokeDasharray => "stroke-dasharray",
+    StrokeDashoffset => "stroke-dashoffset",
 }
 
 impl Property {
@@ -392,6 +395,7 @@ keywords! {
     Contain => "contain", Cover => "cover", ScaleDown => "scale-down", Repeat => "repeat", NoRepeat => "no-repeat",
     RepeatX => "repeat-x", RepeatY => "repeat-y", Default => "default", Pointer => "pointer",
     WebkitBox => "-webkit-box", Ellipsis => "ellipsis", Monospace => "monospace", SansSerif => "sans-serif", Serif => "serif",
+    Isolate => "isolate",
 }
 
 /// The value of one property. It does not say which property: a `Declared` has that.
@@ -433,15 +437,19 @@ pub struct Declared {
 /// this runs only after the value was not good, so a good declaration never pays for it.
 pub fn parse_declaration(mut name: &str, value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
     let written = name;
-    // `-webkit-mask-image` is `mask-image`: the same property with the prefix taken off. The second round runs only after a name or a value
-    // was not good, so a good declaration never pays for it. (One call of `parse_known`, so that it is inlined once.)
+    // `-webkit-mask-image` is `mask-image`: the same property with the prefix taken off. So is `grid-gap` for `gap`, and the same for
+    // `grid-row-gap` and `grid-column-gap`. The second round runs only after a name or a value was not good, so a good declaration never pays
+    // for it. (One call of `parse_known`, so that it is inlined once.)
     loop {
         if parse_known(name, value, important, side, out) {
             return true;
         }
         match name.strip_prefix("-webkit-") {
             Some(n) if n.starts_with("mask") || n == "user-select" || n == "backdrop-filter" => name = n,
-            _ => return with_env(written, value, important, side, out),
+            _ => match name.strip_prefix("grid-") {
+                Some(n @ ("gap" | "row-gap" | "column-gap")) => name = n,
+                _ => return with_env(written, value, important, side, out),
+            },
         }
     }
 }
@@ -621,6 +629,9 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
     if name == "box-shadow" && let Some(ok) = shadow_declaration(value, important, side, out) {
         return ok;
     }
+    if name == "stroke-dasharray" && let Some(ok) = dash_declaration(value, important, side, out) {
+        return ok;
+    }
     if let Some(ok) = crate::grid::declaration(name, value, important, side, out) {
         return ok;
     }
@@ -779,6 +790,29 @@ fn shadow_declaration(value: &str, important: bool, side: &mut Side, out: &mut V
     }
     side.grids.push(crate::grid::Grid::Shadows(list));
     out.push(Declared { property: Property::BoxShadow, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: false });
+    Some(true)
+}
+
+/// `stroke-dasharray`: lengths or numbers (user units, kept as `px`), apart by commas or spaces, none negative. The value is a
+/// `Grid::Dash`. `None`: the value is one word that is not a length (`none`, `inherit`), for the usual path.
+fn dash_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> Option<bool> {
+    let parts = Parts::read(&value.replace(',', " "), side)?;
+    if let [Part::Keyword(_) | Part::Wide(_)] = parts.as_slice() {
+        return None;
+    }
+    let mut list = Vec::with_capacity(parts.as_slice().len());
+    for part in parts.as_slice() {
+        list.push(match *part {
+            Part::Number { value, .. } if value >= 0.0 => Length::Px(value),
+            Part::Length(l) if !matches!(l, Length::Percent(_) | Length::Calc(_)) && crate::grid::len_value(l) >= 0.0 => l,
+            _ => return Some(false),
+        });
+    }
+    if parts.more {
+        return Some(false);
+    }
+    side.grids.push(crate::grid::Grid::Dash(crate::grid::Dash(list)));
+    out.push(Declared { property: Property::StrokeDasharray, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: false });
     Some(true)
 }
 
@@ -1321,7 +1355,7 @@ fn logical(name: &str) -> Option<&'static [Property]> {
 #[inline(never)]
 fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Value)) -> Option<bool> {
     use Property::*;
-    if !matches!(name.as_bytes().first(), Some(b'b' | b'm' | b's' | b't' | b'-')) {
+    if !matches!(name.as_bytes().first(), Some(b'b' | b'i' | b'm' | b's' | b't' | b'-')) {
         return None;
     }
     let slice = parts.first_layer();
@@ -1334,7 +1368,7 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
         "mask-position" => position(slice, [MaskPositionX, MaskPositionY], emit),
         "background-repeat" => repeat(slice, BackgroundRepeat, emit),
         "mask-repeat" => repeat(slice, MaskRepeat, emit),
-        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" | "-webkit-line-clamp" | "box-shadow" => {
+        "background-image" | "mask-image" | "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" | "backdrop-filter" | "scrollbar-width" | "text-overflow" | "-webkit-line-clamp" | "box-shadow" | "isolation" | "stroke-dasharray" | "stroke-dashoffset" => {
             let ([one], Some(p)) = (slice, Property::from_name(name)) else { return Some(false) };
             return Some(longhand(p, *one).map(|v| emit(p, v)).is_some());
         }
@@ -1994,6 +2028,8 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         // `thin` draws as `auto` (a gap). `none`: the box still scrolls, with no bar.
         ScrollbarWidth => one_of(part, &[K::Auto, K::Thin, K::None]),
         TextOverflow => one_of(part, &[K::Clip, K::Ellipsis]),
+        // `isolate` makes a stacking context (paint).
+        Isolation => one_of(part, &[K::Auto, K::Isolate]),
         // Read by `origin_declaration`, never here.
         TransformOrigin => Option::None,
         // The number of lines to show: a whole number over 0, or `none`.
@@ -2006,6 +2042,14 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         BackdropFilter => one_of(part, &[K::None]),
         // A list of shadows is read by `shadow_declaration`.
         BoxShadow => one_of(part, &[K::None]),
+        // A list of lengths is read by `dash_declaration`.
+        StrokeDasharray => one_of(part, &[K::None]),
+        // A number is in user units: `px`.
+        StrokeDashoffset => match part {
+            Part::Number { value, .. } => Some(Value::Length(Length::Px(value))),
+            Part::Length(l) if !matches!(l, Length::Percent(_)) => Some(Value::Length(l)),
+            _ => Option::None,
+        },
         // A list, read by `family` from the text of the value. It is no one part.
         FontFamily => Option::None,
         UserSelect => one_of(part, &[K::Auto, K::Text, K::None, K::Contain, K::All]),
