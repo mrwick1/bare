@@ -50,7 +50,8 @@
 //!
 //! Streams: `response.body` is a facade over a response that is fully buffered in memory. `getReader().read()` hands out real
 //! bytes of that response in `Uint8Array` chunks of `chunk_bytes`, then `{done: true}`. There is no live socket streaming and no
-//! backpressure. The one exception is an XHR event stream (`queue_xhr_stream`): it is not queued, and its own thread reads the body as it comes. `cancel`, `releaseLock`, `locked`, `bodyUsed` and the one-consumer rules work. `tee`, `pipeTo`, `pipeThrough`,
+//! backpressure. The exceptions are an XHR event stream (`queue_xhr_stream`): it is not queued, and its own thread reads the body as it comes; and a `fetch`
+//! reply of type `text/event-stream` (`stream_response`): the promise resolves at the head, and `body` is a ReadableStream that a thread fills. `cancel`, `releaseLock`, `locked`, `bodyUsed` and the one-consumer rules work. `tee`, `pipeTo`, `pipeThrough`,
 //! BYOB readers, `reader.closed` and transfer are `Unsupported`. `new ReadableStream(...)` with a script source is in
 //! `browser_streams.rs`; the stream and reader methods there dispatch on which kind of object `this` is.
 //!
@@ -528,12 +529,13 @@ pub(crate) enum StreamMsg {
     End(Option<String>),
 }
 
-/// An event stream: an `XMLHttpRequest` whose body is read on its own thread and given to the page as it comes. Dropping it drops
-/// the receiver, so the thread ends at its next chunk (or at the read timeout of the connection).
+/// An event stream: an `XMLHttpRequest` or a `fetch` reply whose body is read on its own thread and given to the page as it comes.
+/// Dropping it drops the receiver, so the thread ends at its next chunk (or at the read timeout of the connection).
 struct OpenStream<E: Eng> {
-    x: (E::Obj, u64),
-    /// Keeps the `XMLHttpRequest` object alive while the stream is open.
-    _root: Persistent,
+    /// The `XMLHttpRequest`, or `None` for a `fetch`.
+    x: Option<(E::Obj, u64)>,
+    /// Keeps the `XMLHttpRequest` object alive while the stream is open. For a `fetch`: the controller of its `response.body`.
+    root: Rc<Persistent>,
     url: Url,
     rx: std::sync::mpsc::Receiver<StreamMsg>,
     /// Messages taken from `rx` and not delivered yet.
@@ -2357,28 +2359,34 @@ pub(crate) fn queue_xhr_stream<E: Eng>(d: &Dom<E>, it: &mut E::Vm, x: (E::Obj, u
             let _ = fail.send(StreamMsg::Head(Outcome::Failed("no thread for the event stream")));
         }
     }
-    st.streams.push(OpenStream { x, _root: it.persist_value(E::obj_raw(x.0)), url, rx, got: VecDeque::new(), since: std::time::Instant::now() });
+    st.streams.push(OpenStream { x: Some(x), root: Rc::new(it.persist_value(E::obj_raw(x.0))), url, rx, got: VecDeque::new(), since: std::time::Instant::now() });
     Ok(())
 }
 
 /// The thread of an event stream: send the request, then each chunk of the body as it is read.
 fn run_stream(client: &mut Client, lim: &FetchLimits, wire: &Wire, tx: &std::sync::mpsc::Sender<StreamMsg>) {
-    use std::io::Read;
     let mut body = None;
     let head = run_hops(client, lim, wire.parts(), &mut Vec::new(), Some(&mut body));
     let ok = matches!(head, Outcome::Done { .. });
     if tx.send(StreamMsg::Head(head)).is_err() || !ok {
         return;
     }
-    let Some(mut body) = body else {
-        let _ = tx.send(StreamMsg::End(None));
-        return;
-    };
+    match body {
+        Some(body) => pump(body, STREAM_BYTES, tx),
+        None => {
+            let _ = tx.send(StreamMsg::End(None));
+        }
+    }
+}
+
+/// Send each chunk of `body` as it is read, then its end. A body over `cap` bytes ends with an error.
+fn pump(mut body: bare_net::http::Body, cap: usize, tx: &std::sync::mpsc::Sender<StreamMsg>) {
+    use std::io::Read;
     let (mut buf, mut total) = (vec![0u8; 16 << 10], 0usize);
     loop {
         let msg = match body.read(&mut buf) {
             Ok(0) => StreamMsg::End(None),
-            Ok(n) if total + n > STREAM_BYTES => StreamMsg::End(Some("the event stream passed its byte cap".into())),
+            Ok(n) if total + n > cap => StreamMsg::End(Some("the event stream passed its byte cap".into())),
             Ok(n) => {
                 total += n;
                 StreamMsg::Chunk(buf[..n].to_vec())
@@ -2396,7 +2404,7 @@ fn run_stream(client: &mut Client, lim: &FetchLimits, wire: &Wire, tx: &std::syn
 /// Take the request of an `XMLHttpRequest` out of the queue, if it is still there.
 pub(crate) fn dequeue_xhr<E: Eng>(d: &Dom<E>, x: E::Obj) {
     let mut st = d.fetch.st.borrow_mut();
-    st.streams.retain(|s| s.x.0 != x);
+    st.streams.retain(|s| s.x.is_none_or(|v| v.0 != x));
     st.detached.retain(|t| t.xhr.is_none_or(|(o, _)| o != x));
     if let Some(i) = st.queue.iter().position(|t| t.xhr.is_some_and(|(o, _)| o == x)) {
         let t = st.queue.remove(i).expect("position");
@@ -2429,6 +2437,9 @@ pub(crate) enum Outcome {
     Net(String),
     /// The reply is bigger than the cap: a resource error, not a JS error.
     TooBig,
+    /// A `text/event-stream` reply of `fetch`: the head, and the body still on the connection. The promise resolves at once, and
+    /// `response.body` gives each chunk as it comes (`run_stream`).
+    Stream { status: u16, url: Url, redirected: bool, headers: Vec<(String, String)>, taint: Taint, body: bare_net::http::Body },
 }
 
 
@@ -2490,8 +2501,14 @@ fn run_hops(client: &mut Client, lim: &FetchLimits, first: Parts<'_>, diag: &mut
         // document, `omit` never. The same rule decides if the reply may set one.
         let cookies = Cookies { on: cors.include || !cors.omit && doc.same_origin(&url), ctx: Ctx::Embedded };
         let req = NetRequest { cookies, method, url: &url, headers: &wire, body: body.unwrap_or(&[]) };
+        // A `fetch` whose reply is a `text/event-stream` keeps its body on the connection: such a reply may never end.
+        let sniff = stream.is_none() && cors.api == "fetch" && cors.integrity.is_none() && matches!(taint, Taint::Basic | Taint::Cors);
+        let mut live = None;
         let sent = match stream.as_deref_mut() {
-            None => client.send_once(&req, lim.max_response_body),
+            None => client.send_once_or_stream(&req, lim.max_response_body, |r| sniff && event_stream(r)).map(|(r, b)| {
+                live = b;
+                r
+            }),
             Some(out) => client.send_stream_once(&req).map(|s| {
                 *out = Some(s.body);
                 s.response
@@ -2556,6 +2573,10 @@ fn run_hops(client: &mut Client, lim: &FetchLimits, first: Parts<'_>, diag: &mut
             diag.push(format!("blocked: compressed response from {} (not supported)", origin(&url)));
             return Outcome::Failed("compressed response");
         }
+        if let Some(body) = live {
+            let headers = if taint == Taint::Cors { expose(resp.headers, cors.include) } else { resp.headers };
+            return Outcome::Stream { status: resp.status, url, redirected, headers, taint, body };
+        }
         // Subresource Integrity: an opaque reply cannot be checked, so it fails.
         if let Some(m) = &cors.integrity && !(matches!(taint, Taint::Basic | Taint::Cors) && sri_match(m, &resp.body)) {
             diag.push(format!("blocked: the integrity of {url} does not match"));
@@ -2568,6 +2589,11 @@ fn run_hops(client: &mut Client, lim: &FetchLimits, first: Parts<'_>, diag: &mut
         };
     }
     Outcome::Failed("too many redirects")
+}
+
+/// A 2xx reply whose media type is `text/event-stream`.
+fn event_stream(r: &bare_net::http::Response) -> bool {
+    (200..300).contains(&r.status) && r.header("content-type").and_then(|v| v.split(';').next()).is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 /// Subresource Integrity, "do bytes match metadataList": the metadata is a list of `sha256-`, `sha384-` or `sha512-` and a base64
@@ -2741,9 +2767,35 @@ fn finish<E: Eng>(d: &Dom<E>, it: &mut E::Vm, promise: E::Raw, outcome: Outcome)
             Err(e)
         }
         Outcome::TooBig => return Err(d.lim("fetch-response-body")),
-        Outcome::Done { status, url, redirected, headers, body, taint } => build_response(d, it, status, url, redirected, headers, body, taint),
+        Outcome::Done { status, url, redirected, headers, body, taint } => build_response(d, it, status, url, redirected, headers, body, taint, None),
+        Outcome::Stream { status, url, redirected, headers, taint, body } => stream_response(d, it, status, url, redirected, headers, taint, body),
     };
     settle(it, promise, r).map(|_| ())
+}
+
+/// The response of a `text/event-stream` reply: its `body` is a ReadableStream that a thread fills as the bytes come (`pump`,
+/// `Browser::run_streams`), at most `max_response_body` bytes. It does not hold the page, as an `EventSource` does not.
+#[allow(clippy::too_many_arguments)]
+fn stream_response<E: Eng>(d: &Dom<E>, it: &mut E::Vm, status: u16, url: Url, redirected: bool, headers: Vec<(String, String)>, taint: Taint, body: bare_net::http::Body) -> R<E, E::Raw> {
+    let (src, ctl) = run::<E, _>(it, |s| {
+        let (strm, ctl) = streams::host_stream(d, s)?;
+        Ok((s.engine().raw(strm), ctl))
+    })?;
+    let Val::Object(src) = E::kind(src) else { return Err(Fault::Unsupported("a host stream that is not an object")) };
+    let r = build_response(d, it, status, dup(&url), redirected, headers, Vec::new(), taint, Some(src))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cap = d.fl().max_response_body;
+    let mut st = d.fetch.st.borrow_mut();
+    if st.streams.len() >= MAX_STREAMS {
+        let _ = tx.send(StreamMsg::End(Some("too many event streams".into())));
+    } else {
+        let fail = tx.clone();
+        if std::thread::Builder::new().name("bare-fetch-stream".into()).spawn(move || pump(body, cap, &tx)).is_err() {
+            let _ = fail.send(StreamMsg::End(Some("no thread for the event stream".into())));
+        }
+    }
+    st.streams.push(OpenStream { x: None, root: Rc::new(it.persist_value(E::obj_raw(ctl))), url, rx, got: VecDeque::new(), since: std::time::Instant::now() });
+    Ok(r)
 }
 
 /// The text of a `fetch` input that is a string or a `URL` object, when it is a `data:` or a `blob:` URL.
@@ -2805,7 +2857,8 @@ fn plain_response<E: Eng>(d: &Dom<E>, it: &mut E::Vm, url: &str, mime: Option<St
 
 // Each argument is a field of the response; a bundle struct would only move the copies.
 #[allow(clippy::too_many_arguments)]
-fn build_response<E: Eng>(d: &Dom<E>, it: &mut E::Vm, status: u16, url: Url, redirected: bool, headers: Vec<(String, String)>, body: Vec<u8>, taint: Taint) -> R<E, E::Raw> {
+/// `stream`: the ReadableStream of a body that is still on the connection (`stream_response`).
+fn build_response<E: Eng>(d: &Dom<E>, it: &mut E::Vm, status: u16, url: Url, redirected: bool, headers: Vec<(String, String)>, body: Vec<u8>, taint: Taint, stream: Option<E::Obj>) -> R<E, E::Raw> {
     let lim = d.fl();
     let mut list = HeaderList::new(Guard::Response);
     for (n, v) in headers {
@@ -2813,10 +2866,11 @@ fn build_response<E: Eng>(d: &Dom<E>, it: &mut E::Vm, status: u16, url: Url, red
         list.append(&lim, n.to_ascii_lowercase(), v).map_err(|e| d.herr(it, e))?;
     }
     list.guard = Guard::Immutable;
-    let body = (!status_null_body(status) && !matches!(taint, Taint::Opaque | Taint::OpaqueRedirect)).then(|| Rc::new(body));
+    let body = (stream.is_none() && !status_null_body(status) && !matches!(taint, Taint::Opaque | Taint::OpaqueRedirect)).then(|| Rc::new(body));
     d.reserve(it, 2, body.as_ref().map_or(0, |b| b.len()))?;
     let h = d.headers_obj(it, list)?;
-    let r = RespData { c: Common { headers: edge::<E>(it, h), body: Body::new(body) }, status, status_text: String::new(), url: if taint == Taint::Opaque { String::new() } else { url.to_string() }, redirected, ty: ["basic", "cors", "opaque", "opaqueredirect"][taint as usize], stream: None };
+    let stream = stream.map(|o| edge::<E>(it, o));
+    let r = RespData { c: Common { headers: edge::<E>(it, h), body: Body::new(body) }, status, status_text: String::new(), url: if taint == Taint::Opaque { String::new() } else { url.to_string() }, redirected, ty: ["basic", "cors", "opaque", "opaqueredirect"][taint as usize], stream };
     Ok(E::obj_raw(d.add_obj(it, Pr::Response, F::Response(r))?))
 }
 
@@ -2934,7 +2988,8 @@ impl<E: Eng> Browser<E> {
         let sockets = sockets + if self.dom.fetch.webrtc.borrow().open() { crate::browser_webrtc::run(&self.dom, &mut self.it)? } else { 0 };
         let dom = self.dom.clone();
         let lim = dom.fl();
-        let msgs: Vec<((E::Obj, u64), StreamMsg)> = {
+        #[allow(clippy::type_complexity)] // A one-off tuple: a named alias would add nothing.
+        let msgs: Vec<(Option<(E::Obj, u64)>, Rc<Persistent>, StreamMsg)> = {
             let mut st = dom.fetch.st.borrow_mut();
             let st = &mut *st;
             let (mut msgs, mut diag) = (Vec::new(), Vec::new());
@@ -2953,7 +3008,7 @@ impl<E: Eng> Browser<E> {
                         }
                         _ => open = false,
                     }
-                    msgs.push((s.x, m));
+                    msgs.push((s.x, s.root.clone(), m));
                 }
                 open
             });
@@ -2963,10 +3018,30 @@ impl<E: Eng> Browser<E> {
             msgs
         };
         let n = msgs.len();
-        for ((x, seq), m) in msgs {
+        for (x, root, m) in msgs {
             if let StreamMsg::Head(Outcome::Blocked(text)) = &m {
                 crate::browser_console::push_text(&dom, &mut self.it, crate::browser_console::ConsoleLevel::Error, text);
             }
+            let Some((x, seq)) = x else {
+                // A `fetch` body: the response resolved at its head, so only the chunks and the end go to its stream.
+                let msg = match &m {
+                    StreamMsg::Head(_) => continue,
+                    StreamMsg::Chunk(b) => Some(Ok(b.clone())),
+                    StreamMsg::End(None) => None,
+                    StreamMsg::End(Some(_)) => Some(Err("network error")),
+                };
+                let open = self.it.host_scope_o(|it| {
+                    let ctl = it.persistent_value(&root);
+                    let Val::Object(ctl) = E::kind(ctl) else { return Ok(false) };
+                    let open = run::<E, _>(it, |s| streams::host_push(&dom, s, ctl, msg))?;
+                    it.host_checkpoint()?;
+                    Ok(open)
+                })?;
+                if !open {
+                    dom.fetch.st.borrow_mut().streams.retain(|s| !Rc::ptr_eq(&s.root, &root));
+                }
+                continue;
+            };
             self.xhr_stream_deliver(x, seq, m)?;
         }
         Ok(n + sockets)
