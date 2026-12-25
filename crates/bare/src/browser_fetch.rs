@@ -2395,7 +2395,10 @@ fn pump(mut body: bare_net::http::Body, cap: usize, tx: &std::sync::mpsc::Sender
             Err(e) => StreamMsg::End(Some(bare_net::cause::describe(&e))),
         };
         let end = matches!(msg, StreamMsg::End(_));
-        if tx.send(msg).is_err() || end {
+        let gone = tx.send(msg).is_err();
+        // A live page sleeps until a thread wakes it (`Page::work`): the chunk must not wait for the next poll.
+        bare_net::parallel::wake();
+        if gone || end {
             return;
         }
     }
