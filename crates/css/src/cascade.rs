@@ -3240,7 +3240,7 @@ fn initial(p: Property) -> Value {
         BoxSizing => Value::Keyword(K::ContentBox),
         TextColor => Value::Color(Color::BLACK),
         BackgroundColor => Value::Color(Color::TRANSPARENT),
-        BackgroundImage | MaskImage | BackdropFilter | BoxShadow => Value::Keyword(K::None),
+        BackgroundImage | MaskImage | BackdropFilter | BoxShadow | StrokeDasharray => Value::Keyword(K::None),
         Content => Value::Keyword(K::Normal),
         BackgroundSizeX | BackgroundSizeY | MaskSizeX | MaskSizeY => Value::Keyword(K::Auto),
         BackgroundPositionX | BackgroundPositionY | MaskPositionX | MaskPositionY => Value::Length(Length::Percent(0.0)),
@@ -3277,7 +3277,7 @@ fn initial(p: Property) -> Value {
         TransformOrigin => Value::Keyword(K::Center),
         BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius => px(0.0),
         BorderSpacingH | BorderSpacingV => px(0.0),
-        TranslateX | TranslateY => px(0.0),
+        TranslateX | TranslateY | StrokeDashoffset => px(0.0),
         MarginTop | MarginRight | MarginBottom | MarginLeft | PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => px(0.0),
         BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => px(3.0),
         // `medium`. With the style `none` it is 0: `compute` does that.
