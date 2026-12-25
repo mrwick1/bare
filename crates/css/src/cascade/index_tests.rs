@@ -228,10 +228,10 @@ fn random_trees_and_sheets_match_the_same_rules_with_every_split() {
 fn a_sibling_of_an_ancestor_is_not_a_key() {
     // `.a` is before the parent of `p`, not above it: it must not be the key of the rule, or the rule would not be offered to `p`.
     check_flat("<div class=a></div><div class=b><p class=c id=p>x</p></div>", ".a ~ .b > .c { margin-left: 1px } .a ~ .b .c, .a + .b p { margin-left: 2px }", "sibling of the parent");
-    // The ancestor filter still takes `.a` as an ancestor, so these rules do not match (as before the split: `found` compares with that list).
+    // The ancestor filter does not take `.a` as an ancestor either, so all three rules match `p`, as in Chrome.
     let mut doc = parse("<div class=a></div><div class=b><p class=c id=p>x</p></div>");
     let rules = rules_of(&mut doc, &[".a ~ .b > .c { margin-left: 1px } .a + .b p { margin-left: 3px } .b > .c { margin-left: 4px }"], 0);
-    assert!(found(&rules, &doc).iter().any(|(_, m)| m == &[2]));
+    assert!(found(&rules, &doc).iter().any(|(_, m)| m == &[0, 1, 2]));
 }
 
 #[test]

@@ -240,6 +240,8 @@ mod browser_xhr_charset_tests;
 #[cfg(test)]
 mod browser_eventsource_tests;
 #[cfg(test)]
+mod browser_fetch_stream_tests;
+#[cfg(test)]
 mod browser_websocket_tests;
 #[cfg(test)]
 mod browser_websocket_net_tests;
@@ -587,6 +589,8 @@ mod browser_ratio_width_tests;
 #[cfg(test)]
 mod browser_svg_flex_ratio_tests;
 #[cfg(test)]
+mod browser_svg_em_size_tests;
+#[cfg(test)]
 mod browser_cssfix_tests;
 #[cfg(test)]
 mod browser_storage_tests;
@@ -637,6 +641,8 @@ mod browser_rects_turn_tests;
 mod browser_rects_warp_tests;
 #[cfg(test)]
 mod browser_computed_transform_origin_tests;
+#[cfg(test)]
+mod browser_computed_isolation_tests;
 #[cfg(test)]
 mod browser_computed_pseudo_tests;
 #[cfg(test)]
