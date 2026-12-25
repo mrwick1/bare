@@ -200,7 +200,7 @@ impl Hints {
     /// from the other side and the ratio of the `viewBox`, so the box has that ratio. A `%` side is of the containing block.
     fn svg_size(&self, doc: &Document, node: NodeId, out: &mut String) {
         let attr = |n: Option<Atom>| n.and_then(|n| doc.attr(node, n));
-        let (w, h) = (attr(self.width).and_then(dimension), attr(self.height).and_then(dimension));
+        let (w, h) = (attr(self.width).and_then(svg_length), attr(self.height).and_then(svg_length));
         let ratio = attr(self.view_box).and_then(|v| {
             let mut n = v.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| t.parse::<f32>().ok());
             let (_, _, w, h) = (n.next()??, n.next()??, n.next()??, n.next()??);
@@ -213,6 +213,7 @@ impl Hints {
                 let px: f32 = h.trim_end_matches("px").parse().unwrap_or(0.0);
                 out.push_str(&format!("width:{}px;height:{h};", px * vw / vh));
             }
+            (None, Some(h), Some(_)) if !h.ends_with('%') => out.push_str(&format!("height:{h};")),
             (None, None, Some(_)) => out.push_str(SVG_FILL),
             (w, h, _) => out.push_str(&format!("width:{};height:{};", w.as_deref().unwrap_or("300px"), h.as_deref().unwrap_or("150px"))),
         }
@@ -252,6 +253,18 @@ fn dimension(v: &str) -> Option<String> {
     let digits = v.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(v.len());
     let n: f32 = v[..digits].parse().ok().filter(|n: &f32| n.is_finite())?;
     Some(if v[digits..].starts_with('%') { format!("{n}%") } else { format!("{n}px") })
+}
+
+/// A length from the `width` or `height` of an `<svg>`: a CSS length (SVG 2, "geometry properties"), so `1em` is the font
+/// size. A number alone is in pixels. Other text after the number is read as an HTML dimension, as before.
+fn svg_length(v: &str) -> Option<String> {
+    let t = v.trim().to_ascii_lowercase();
+    let digits = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+    const UNITS: [&str; 15] = ["px", "em", "rem", "ex", "ch", "vw", "vh", "vmin", "vmax", "cm", "mm", "q", "in", "pt", "pc"];
+    match t[..digits].parse::<f32>() {
+        Ok(n) if n.is_finite() && UNITS.contains(&&t[digits..]) => Some(format!("{n}{}", &t[digits..])),
+        _ => dimension(v),
+    }
 }
 
 #[cfg(test)]
