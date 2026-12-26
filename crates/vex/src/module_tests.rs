@@ -36,7 +36,7 @@ impl Host<'_> {
 }
 
 /// Load the graph of `root`, link it and evaluate it. `Err` is the text of the first error (a parse, a link or an evaluation).
-fn run_in(vm: &mut Vm, files: &[(&str, &str)], root: &str) -> Result<u32, String> {
+pub(super) fn run_in(vm: &mut Vm, files: &[(&str, &str)], root: &str) -> Result<u32, String> {
     let r = &mut vm.realm;
     let mut h = Host { files, done: Vec::new() };
     let m = h.load(r, root)?;
@@ -48,14 +48,14 @@ fn run_in(vm: &mut Vm, files: &[(&str, &str)], root: &str) -> Result<u32, String
     }
 }
 
-fn run(files: &[(&str, &str)]) -> Result<Vm, String> {
+pub(super) fn run(files: &[(&str, &str)]) -> Result<Vm, String> {
     let mut vm = script::load("globalThis.out = [];").map_err(|e| e.to_string())?;
     vm.run_main(0).map_err(|e| format!("{e:?}"))?;
     run_in(&mut vm, files, files[0].0)?;
     Ok(vm)
 }
 
-fn out(files: &[(&str, &str)]) -> String {
+pub(super) fn out(files: &[(&str, &str)]) -> String {
     let mut vm = run(files).unwrap_or_else(|e| panic!("{e}"));
     vm.global_text("out").replace('"', "")
 }
