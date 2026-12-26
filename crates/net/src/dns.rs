@@ -20,8 +20,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, mpsc};
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const TYPE_A: u16 = 1; // an IPv4 address
@@ -104,47 +103,24 @@ pub fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
 
 /// Ask the servers for the A and AAAA records of `name`. Follow aliases when needed.
 ///
-/// A and AAAA go out at the same time, each in its own thread. When one of them has addresses and the other
-/// fails or is late by more than `GRACE`, we use the addresses we have (RFC 8305 section 3). Some routers drop AAAA questions.
-/// Then the page would wait 10 s for an answer that never comes, although the IPv4 address was there at once.
-fn lookup(health: &'static Mutex<Silent>, servers: &[SocketAddr], name: &str) -> Result<(Vec<IpAddr>, u32), String> {
+/// Both questions go out together. When one family has addresses and the other fails or is late by more than `GRACE`, we
+/// use the addresses we have (RFC 8305 section 3). Some routers drop AAAA questions. Then the page would wait 10 s for an
+/// answer that never comes, although the IPv4 address was there at once.
+fn lookup(health: &Mutex<Silent>, servers: &[SocketAddr], name: &str) -> Result<(Vec<IpAddr>, u32), String> {
     let mut name = name.to_string();
     for _ in 0..MAX_ALIASES {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-        for (i, qtype) in [TYPE_A, TYPE_AAAA].into_iter().enumerate() {
-            let (tx, servers, name, stop) = (tx.clone(), servers.to_vec(), name.clone(), stop.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send((i, ask(health, &servers, &name, qtype, &stop)));
-            });
-        }
-        drop(tx);
-        let mut res: [Option<Result<Option<Answer>, String>>; 2] = [None, None]; // [A, AAAA]
-        let mut grace_end = None;
-        while res.iter().any(Option::is_none) {
-            let msg = match grace_end {
-                None => rx.recv().ok(),
-                Some(end) => rx.recv_timeout(end - Instant::now().min(end)).ok(),
-            };
-            let Some((i, r)) = msg else { break };
-            if has_addrs(&r) {
-                grace_end.get_or_insert(Instant::now() + GRACE);
-            }
-            res[i] = Some(r);
-        }
-        stop.store(true, Relaxed); // a thread that is still waiting does not start another try
-        let usable = res.iter().flatten().any(has_addrs);
+        let res = exchange(health, servers, &name);
+        let usable = res.iter().any(has_addrs);
         let (mut addrs, mut ttl, mut alias) = (Vec::new(), u32::MAX, None);
         for r in res {
             let answer = match r {
-                Some(Ok(Some(answer))) => answer,
-                Some(Ok(None)) => return Err(format!("no such host: {name}")), // the name does not exist
-                Some(Err(_)) | None if usable => {
-                    ttl = ttl.min(PARTIAL_TTL);
+                Ok(Some(answer)) => answer,
+                Ok(None) => return Err(format!("no such host: {name}")), // the name does not exist
+                Err(_) if usable => {
+                    ttl = ttl.min(PARTIAL_TTL); // one family is missing: keep the answer for a short time only
                     continue;
                 }
-                Some(Err(e)) => return Err(e),
-                None => return Err("DNS thread failed".to_string()),
+                Err(e) => return Err(e),
             };
             addrs.extend(answer.addrs);
             ttl = ttl.min(answer.ttl);
@@ -162,8 +138,16 @@ fn lookup(health: &'static Mutex<Silent>, servers: &[SocketAddr], name: &str) ->
     Err(format!("too many aliases for {name}"))
 }
 
-fn has_addrs(r: &Result<Option<Answer>, String>) -> bool {
+type Res = Result<Option<Answer>, String>;
+
+fn has_addrs(r: &Res) -> bool {
     matches!(r, Ok(Some(a)) if !a.addrs.is_empty())
+}
+
+const QTYPES: [u16; 2] = [TYPE_A, TYPE_AAAA];
+
+fn qi(qtype: u16) -> usize {
+    usize::from(qtype == TYPE_AAAA)
 }
 
 /// The servers that were silent while another one answered. We ask them last for `SILENT_FOR`.
@@ -204,162 +188,317 @@ impl Silent {
     }
 }
 
-/// Ask until a server answers. Two rounds. `Ok(None)` means the name does not exist.
-fn ask(health: &Mutex<Silent>, servers: &[SocketAddr], name: &str, qtype: u16, stop: &AtomicBool) -> Result<Option<Answer>, String> {
-    let mut error = String::from("no DNS servers");
-    for _ in 0..2 {
-        if stop.load(Relaxed) {
-            break;
-        }
-        let order = if servers.len() > 1 { health.lock().unwrap().order(servers, Instant::now()) } else { servers.to_vec() };
-        match round(health, servers, &order, name, qtype, stop) {
-            Ok(answer) => return Ok(answer),
-            Err(e) => error = e,
-            // A lost packet, a server error or a silent server. Try again.
-        }
-    }
-    Err(error)
+/// What one round has so far: the result of each question, `[A, AAAA]`.
+struct Round {
+    res: [Option<Res>; 2],
+    errs: [String; 2], // the last error of each question that has no result yet
+    grace_end: Option<Instant>, // when we stop waiting for the family that is still missing
 }
 
-/// One round over the servers in `order`. With one server: one try that waits `TIMEOUT`.
+impl Round {
+    /// Keep the first valid answer of each question. Give `true` if this one is valid.
+    fn take(&mut self, qtype: u16, r: Res) -> bool {
+        let i = qi(qtype);
+        match r {
+            Ok(_) if self.res[i].is_some() => true,
+            Ok(answer) => {
+                if answer.as_ref().is_some_and(|a| !a.addrs.is_empty()) {
+                    self.grace_end.get_or_insert(Instant::now() + GRACE);
+                }
+                self.res[i] = Some(Ok(answer));
+                true
+            }
+            Err(e) => {
+                self.errs[i] = e;
+                false
+            }
+        }
+    }
+
+    fn broke(&mut self, e: &str) {
+        for i in 0..2 {
+            if self.res[i].is_none() {
+                self.errs[i] = e.to_string();
+            }
+        }
+    }
+
+    fn missing(&self) -> Vec<u16> {
+        QTYPES.into_iter().filter(|&t| self.res[qi(t)].is_none()).collect()
+    }
+
+    /// No need to wait more: all questions have a result, or one family has addresses and its grace time is over.
+    fn over(&self) -> bool {
+        self.res.iter().all(Option::is_some) || self.grace_end.is_some_and(|g| Instant::now() >= g)
+    }
+}
+
+/// Ask the servers for `name`. Two rounds, for the questions that have no valid answer.
+fn exchange(health: &Mutex<Silent>, servers: &[SocketAddr], name: &str) -> [Res; 2] {
+    let mut r = Round { res: [None, None], errs: ["no DNS servers".into(), "no DNS servers".into()], grace_end: None };
+    for _ in 0..2 {
+        for i in 0..2 {
+            if !matches!(r.res[i], Some(Ok(_))) {
+                r.res[i] = None;
+            }
+        }
+        r.grace_end = None;
+        let order = if servers.len() > 1 { health.lock().unwrap().order(servers, Instant::now()) } else { servers.to_vec() };
+        round(health, servers, &order, name, &mut r);
+        for i in 0..2 {
+            if r.res[i].is_none() {
+                r.res[i] = Some(Err(r.errs[i].clone()));
+            }
+        }
+        if r.res.iter().flatten().any(has_addrs) || r.res.iter().all(|x| matches!(x, Some(Ok(_)))) {
+            break; // an answer we can use, or an answer to each question
+        }
+    }
+    r.res.map(Option::unwrap)
+}
+
+/// One round over the servers in `order`, for the questions that have no result yet.
+///
+/// With one server: one UDP socket, both questions, and we wait `TIMEOUT`. No thread.
 ///
 /// With more servers we hedge. The first server gets `HEDGE` to answer alone, in this thread. Then we ask the next one
-/// and keep listening to the first, and so on, a new server each `HEDGE` or at once when one fails. The first valid answer
-/// wins. A server that did not answer for `HEDGE` while another one did goes to the end of the order for a while.
-/// Each try ends after `TIMEOUT` at most, so no thread lives longer than that.
-fn round(health: &Mutex<Silent>, servers: &[SocketAddr], order: &[SocketAddr], name: &str, qtype: u16, stop: &AtomicBool) -> Result<Option<Answer>, String> {
-    if order.len() == 1 {
-        return query(order[0], name, qtype);
-    }
+/// and keep listening to the first, and so on: a new server each `HEDGE`, or at once when one fails. Each server after the
+/// first, and the first after `HEDGE`, is listened to by its own thread. The first valid answer of each question wins.
+/// A server that did not answer for `HEDGE` while another one did goes to the end of the order for a while.
+/// Each server is listened to for `TIMEOUT` at most, so no thread lives longer than that.
+fn round(health: &Mutex<Silent>, servers: &[SocketAddr], order: &[SocketAddr], name: &str, r: &mut Round) {
+    let Some(&first) = order.first() else { return };
+    let hedge = order.len() > 1;
+    let t0 = Instant::now();
     let timed_out = |server: SocketAddr| format!("DNS query to {server} failed: timed out");
-    let (tx, rx) = mpsc::channel();
-    let spawn = |i: usize, t: Try, limit: Duration| {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send((i, t.wait(limit)));
-        });
-    };
-    let mut error = String::from("no DNS servers");
-    let (mut started, mut replied, mut live) = (vec![Instant::now()], vec![true], 0);
-    match Try::start(order[0], name, qtype) {
-        Err(e) => error = e,
-        Ok(t) => match t.wait(HEDGE) {
-            Some(Ok(answer)) => return Ok(answer),
-            Some(Err(e)) => error = e,
-            None => {
-                // Still silent. A thread keeps listening for the rest of its `TIMEOUT`.
-                replied[0] = false;
-                live = 1;
-                spawn(0, t, TIMEOUT - HEDGE);
-            }
-        },
+    for t in r.missing() {
+        r.errs[qi(t)] = timed_out(first);
     }
-    let mut next = 1;
-    loop {
-        if next < order.len() && !stop.load(Relaxed) {
-            started.push(Instant::now());
-            replied.push(false);
-            match Try::start(order[next], name, qtype) {
-                Ok(t) => {
-                    live += 1;
-                    spawn(next, t, TIMEOUT);
+    let (mut started, mut heard, mut valid) = (vec![t0], vec![false], vec![false]);
+    let mut pending = None;
+    match Try::start(first, name, &r.missing()) {
+        Err(e) => {
+            r.broke(&e);
+            heard[0] = true;
+        }
+        Ok(mut t) => {
+            let end = t0 + if hedge { HEDGE } else { TIMEOUT };
+            loop {
+                let stop_at = r.grace_end.map_or(end, |g| g.min(end));
+                let Some(left) = stop_at.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { break };
+                match t.wait(left) {
+                    Event::Answer(qtype, res) => {
+                        heard[0] = true;
+                        valid[0] |= r.take(qtype, res);
+                    }
+                    Event::Silent => break,
+                    Event::Broken(e) => {
+                        heard[0] = true;
+                        r.broke(&e);
+                        t.open.clear();
+                    }
                 }
-                Err(e) => (error, replied[next]) = (e, true),
+                if r.over() || t.open.is_empty() {
+                    break;
+                }
             }
-            next += 1;
-            if replied[next - 1] {
-                continue; // it failed at once: ask the next one
+            if !t.open.is_empty() {
+                pending = Some(t);
             }
         }
-        let more = next < order.len() && !stop.load(Relaxed);
-        if live == 0 {
+    }
+    if !hedge || r.over() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    let spawn = |i: usize, t: Try, start: Instant| {
+        let tx = tx.clone();
+        std::thread::spawn(move || listen(i, t, start, &tx));
+    };
+    let mut live = 0;
+    if let Some(t) = pending {
+        live = 1;
+        spawn(0, t, t0);
+    }
+    let (mut next, mut start_next) = (1, true);
+    while !r.over() {
+        if live == 0 && next >= order.len() {
             break;
         }
-        match rx.recv_timeout(if more { HEDGE } else { TIMEOUT + HEDGE }) {
-            Ok((i, reply)) => {
-                live -= 1;
-                replied[i] = true;
-                match reply {
-                    Some(Ok(answer)) => {
-                        let now = Instant::now();
-                        let silent: Vec<SocketAddr> = (0..started.len())
-                            .filter(|&j| j != i && !replied[j] && now.duration_since(started[j]) >= HEDGE)
-                            .map(|j| order[j])
-                            .collect();
-                        let mut health = health.lock().unwrap();
-                        health.clear(order[i]);
-                        health.mark(servers, &silent, now);
-                        return Ok(answer);
-                    }
-                    Some(Err(e)) => error = e,
-                    None => error = timed_out(order[i]),
+        if (start_next || live == 0) && next < order.len() {
+            start_next = false;
+            let (i, now) = (next, Instant::now());
+            next += 1;
+            started.push(now);
+            heard.push(false);
+            valid.push(false);
+            match Try::start(order[i], name, &r.missing()) {
+                Ok(t) => {
+                    live += 1;
+                    spawn(i, t, now);
+                }
+                Err(e) => {
+                    r.broke(&e);
+                    heard[i] = true;
+                    start_next = true;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) if more => {} // the next server gets its turn
+            continue;
+        }
+        let more = next < order.len();
+        let mut wait = if more { HEDGE } else { TIMEOUT + HEDGE };
+        if let Some(g) = r.grace_end {
+            wait = wait.min(g.saturating_duration_since(Instant::now()));
+        }
+        match rx.recv_timeout(wait.max(Duration::from_millis(1))) {
+            Ok((i, event, finished)) => {
+                if finished {
+                    live -= 1;
+                    start_next = true;
+                }
+                match event {
+                    Event::Answer(qtype, res) => {
+                        heard[i] = true;
+                        let ok = r.take(qtype, res);
+                        valid[i] |= ok;
+                        start_next |= !ok;
+                    }
+                    Event::Silent => {}
+                    Event::Broken(e) => {
+                        heard[i] = true;
+                        r.broke(&e);
+                        start_next = true;
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if more => start_next = true, // the next server gets its turn
+            Err(mpsc::RecvTimeoutError::Timeout) if r.grace_end.is_some() => {}
             Err(_) => break,
         }
     }
-    Err(error)
+    if r.res.iter().flatten().any(Result::is_ok) {
+        let now = Instant::now();
+        let mut health = health.lock().unwrap();
+        for i in (0..started.len()).filter(|&i| valid[i]) {
+            health.clear(order[i]);
+        }
+        let silent: Vec<SocketAddr> = (0..started.len()).filter(|&i| !heard[i] && now.duration_since(started[i]) >= HEDGE).map(|i| order[i]).collect();
+        health.mark(servers, &silent, now);
+    }
 }
 
-/// One question to one server: send it, and wait for the answer. Over UDP, or over TCP when the answer is truncated.
+/// The thread of one server: pass on what it says until its questions have answers or `TIMEOUT` is over.
+/// The last message of a thread has `true`.
+fn listen(i: usize, mut t: Try, start: Instant, tx: &mpsc::Sender<(usize, Event, bool)>) {
+    let end = start + TIMEOUT;
+    loop {
+        let event = match end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+            Some(left) => t.wait(left),
+            None => Event::Silent,
+        };
+        let finished = !matches!(event, Event::Answer(..)) || t.open.is_empty();
+        if tx.send((i, event, finished)).is_err() || finished {
+            return;
+        }
+    }
+}
+
+/// What a server said.
+enum Event {
+    Answer(u16, Res), // the answer to the question of this type
+    Silent,           // nothing in the time we waited
+    Broken(String),   // an error of the socket, or a packet that is not the answer to any question
+}
+
+/// One question, sent to one server.
+struct Query {
+    qtype: u16,
+    id: u16,
+    packet: Vec<u8>,
+}
+
+/// Questions to one server over one UDP socket, and the wait for the answers. A truncated answer goes to TCP.
 struct Try {
     udp: UdpSocket,
     server: SocketAddr,
-    packet: Vec<u8>,
-    id: u16,
     name: String,
-    qtype: u16,
+    open: Vec<Query>, // the questions without an answer
+    seen: Vec<u16>,   // the IDs of the answered questions
+    buf: Vec<u8>,
 }
 
 impl Try {
-    fn start(server: SocketAddr, name: &str, qtype: u16) -> Result<Try, String> {
-        let id = RandomState::new().hash_one(0u8) as u16;
-        // A random ID for this question. The answer must carry the same ID.
-        // Someone who wants to send us a fake answer must guess it.
-        // Rust's standard library has no simple random function, so we borrow the randomness
-        // that `HashMap` uses inside. You can read this line as `Math.random()`.
-        let packet = build_query(id, name, qtype)?;
+    fn start(server: SocketAddr, name: &str, qtypes: &[u16]) -> Result<Try, String> {
         let err = |e: std::io::Error| format!("DNS query to {server} failed: {e}");
         // A small arrow function that turns a network error into our error text.
-
         let local = if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
         let udp = UdpSocket::bind(local).map_err(err)?;
         // Port 0 means "any free port". The OS picks a random one.
         udp.connect(server).map_err(err)?;
         // UDP has no real connection. Here `connect` only means "talk to this server",
         // and ignore messages from anyone else.
-        udp.send(&packet).map_err(err)?;
-        Ok(Try { udp, server, packet, id, name: name.to_string(), qtype })
+        let mut open: Vec<Query> = Vec::new();
+        for &qtype in qtypes {
+            let id = loop {
+                let id = RandomState::new().hash_one(0u8) as u16;
+                // A random ID for each question. The answer must carry the same ID.
+                // Someone who wants to send us a fake answer must guess it.
+                // Rust's standard library has no simple random function, so we borrow the randomness
+                // that `HashMap` uses inside. You can read this line as `Math.random()`.
+                if open.iter().all(|q| q.id != id) {
+                    break id;
+                }
+            };
+            let packet = build_query(id, name, qtype)?;
+            udp.send(&packet).map_err(err)?;
+            open.push(Query { qtype, id, packet });
+        }
+        Ok(Try { udp, server, name: name.to_string(), open, seen: Vec::new(), buf: vec![0; 4096] })
     }
 
-    /// Wait up to `limit` for the answer. `None`: no answer yet. A packet with a wrong ID or a wrong question is an error,
-    /// never an answer: this keeps a forged packet as hard to place as before.
-    fn wait(&self, limit: Duration) -> Option<Result<Option<Answer>, String>> {
+    /// Wait up to `limit` for the next answer. A packet with a wrong ID or a wrong question is an error, never an answer.
+    /// So a forged packet is no easier to place than with one socket for each question: it needs the port and an ID.
+    fn wait(&mut self, limit: Duration) -> Event {
         let server = self.server;
         let err = |e: std::io::Error| format!("DNS query to {server} failed: {e}");
-        if let Err(e) = self.udp.set_read_timeout(Some(limit)) {
-            return Some(Err(err(e)));
+        if let Err(e) = self.udp.set_read_timeout(Some(limit.max(Duration::from_millis(1)))) {
+            return Event::Broken(err(e));
         }
-        let mut buf = vec![0; 4096];
-        let n = match self.udp.recv(&mut buf) {
-            Ok(n) => n,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return None,
-            Err(e) => return Some(Err(err(e))),
-        };
-        let reply = &buf[..n];
-        if reply.len() > 2 && reply[2] & 0x02 != 0 {
-            // The "truncated" flag is on: the answer did not fit. Ask again over TCP.
-            return Some(query_tcp(server, &self.packet, self.id, &self.name, self.qtype).map_err(err).and_then(|r| r));
+        loop {
+            let n = match self.udp.recv(&mut self.buf) {
+                Ok(n) => n,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Event::Silent,
+                Err(e) => return Event::Broken(err(e)),
+            };
+            let reply = &self.buf[..n];
+            let id = reply.get(..2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+            let Some(at) = self.open.iter().position(|q| Some(q.id) == id) else {
+                if id.is_some_and(|id| self.seen.contains(&id)) {
+                    continue; // a second copy of an answer that we have
+                }
+                return Event::Broken("DNS answer has the wrong ID".to_string());
+            };
+            let q = self.open.swap_remove(at);
+            self.seen.push(q.id);
+            let res = if reply.len() > 2 && reply[2] & 0x02 != 0 {
+                // The "truncated" flag is on: the answer did not fit. Ask again over TCP.
+                query_tcp(server, &q.packet, q.id, &self.name, q.qtype).map_err(err).and_then(|r| r)
+            } else {
+                parse_response(reply, q.id, &self.name, q.qtype)
+            };
+            return Event::Answer(q.qtype, res);
         }
-        Some(parse_response(reply, self.id, &self.name, self.qtype))
     }
 }
 
 /// Send one question to one server and read the answer. One try: `TIMEOUT`.
-fn query(server: SocketAddr, name: &str, qtype: u16) -> Result<Option<Answer>, String> {
-    let t = Try::start(server, name, qtype)?;
-    t.wait(TIMEOUT).unwrap_or_else(|| Err(format!("DNS query to {server} failed: timed out")))
+#[cfg(test)]
+fn query(server: SocketAddr, name: &str, qtype: u16) -> Res {
+    match Try::start(server, name, &[qtype])?.wait(TIMEOUT) {
+        Event::Answer(_, res) => res,
+        Event::Silent => Err(format!("DNS query to {server} failed: timed out")),
+        Event::Broken(e) => Err(e),
+    }
 }
 
 /// Ask over TCP. TCP is one long stream of bytes, so each message starts with its length.
