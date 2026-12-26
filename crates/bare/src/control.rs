@@ -736,7 +736,7 @@ impl Page {
             if meta.len() > crate::browser_web::MAX_UPLOAD {
                 return Err(bad(format!("{} bytes is over the {} MiB limit", meta.len(), crate::browser_web::MAX_UPLOAD >> 20)));
             }
-            let path = std::path::PathBuf::from(p);
+            let path = bare_os::ipc::absolute(std::path::Path::new(p));
             let name = path.file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned());
             let modified_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_millis() as f64);
             files.push(crate::browser::FileRef { path, name, modified_ms });

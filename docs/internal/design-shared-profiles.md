@@ -172,7 +172,7 @@ Limit: a live session does not see a registration of another live session until 
 setting, output, secrets and temp folders (`bare-mcp-<pid>-<client>-...`). `sessions` lists only the sessions of the caller.
 
 Relative paths must work from the folder of the agent. On Linux each session thread calls `unshare(CLONE_FS)` and then `chdir`. The folder is then
-its own, and no path code changes. A test must prove it for downloads, uploads, secrets files and `run_suite`.
+its own. This is not enough alone: a pool thread keeps the folder of the thread that started it, and a download, a route `body_file` or an upload reads its path later, on another thread. So a path that outlives the call becomes absolute on the folder of the client (`bare_os::ipc::absolute`), and a pool thread in a host starts in `/`: a path that was missed fails, and never lands in the folder of another agent. A test must prove it for downloads, uploads, routes, secrets files, state files and `run_suite`.
 
 When a client goes, its calls are cancelled, its pages close and its temp folders are removed. Profiles that others use stay open.
 
