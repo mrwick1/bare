@@ -51,7 +51,7 @@ impl Linear {
         v[PX] + v[EM] * font_size + v[REM] * root + v[VW] * w / 100.0 + v[VH] * h / 100.0 + v[VMIN] * w.min(h) / 100.0 + v[VMAX] * w.max(h) / 100.0
     }
 
-    fn from_length(l: Length) -> Linear {
+    pub fn from_length(l: Length) -> Linear {
         let mut v = [0.0; 8];
         match l {
             Length::Px(x) => v[PX] = x,
@@ -65,6 +65,18 @@ impl Linear {
             Length::Calc(_) => {}
         }
         Linear(v)
+    }
+
+    pub fn of(px: f32, pct: f32) -> Linear {
+        let mut v = [0.0; 8];
+        (v[PX], v[PCT]) = (px, pct);
+        Linear(v)
+    }
+
+    /// The parts that are not 0, each with its unit.
+    pub fn parts(self) -> impl Iterator<Item = Length> {
+        let make = [Length::Px, Length::Em, Length::Rem, Length::Vw, Length::Vh, Length::Vmin, Length::Vmax, Length::Percent];
+        self.0.into_iter().zip(make).filter(|(x, _)| *x != 0.0).map(|(x, f)| f(x))
     }
 
     fn map(self, f: impl Fn(f32) -> f32) -> Linear {

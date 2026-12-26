@@ -1405,7 +1405,7 @@ impl RuleSet {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
         let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
-        let mut cx = Cx { viewport: self.viewport, root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default() };
+        let mut cx = Cx { viewport: self.viewport, root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)) };
         let style_atom = doc.find_atom("style");
         let hints = crate::hints::Hints::new(doc);
         let mut filter = AncestorFilter::new(TRACK);
@@ -1693,6 +1693,7 @@ impl RuleSet {
             }),
             customs: RefCell::new(std::mem::replace(&mut styles.customs, var::Sets::moved_out())),
             merges: RefCell::default(),
+            zoom: std::cell::Cell::new((1.0, 1.0)),
         }
     }
 
@@ -2035,6 +2036,9 @@ impl RuleSet {
         } else if styles.styles[parent as usize].2 != 0 {
             style.2 = inherited_pictures(styles.styles[parent as usize].2);
         }
+        if style.has(crate::rare::groups::ZOOM) {
+            style = self.zoomed::<PENDING>(matched, (inline, hint), style, &styles.styles[parent as usize], cx, input);
+        }
         // Two different rule lists may give the same style (`div div` inside `div`). Then they share it, and the children of both
         // have the same parent style, so they find each other in the cache.
         let hash = style_hash(&style);
@@ -2237,6 +2241,9 @@ impl RuleSet {
             winners[w] = None;
             set &= !(1 << w);
         }
+        if cx.zoom.get() != (1.0, 1.0) {
+            cx.zoom_winners(&mut winners, &mut set, parent);
+        }
         let mut style = compute(&winners, set, parent, cx);
         style.1 = custom;
         // 1: a rule or the attribute has a picture declaration, and `style_of` asks `picture_pass` for the set. The style is not borrowed here.
@@ -2346,6 +2353,17 @@ impl RuleSet {
         let fs = style.px(Property::FontSize);
         // The set starts with what the parent gives. Each winner then takes its place.
         let mut set: Vec<(Property, Value)> = pictures_of(inherited_pictures(parent.2)).0.to_vec();
+        let (zoom, own) = cx.zoom.get();
+        if own != 1.0 {
+            for (_, v) in &mut set {
+                if let Value::Length(Length::Px(x)) = v {
+                    *x *= own;
+                }
+            }
+            set.retain(|e| e.0 != Property::ZoomUsed);
+            let at = set.partition_point(|e| (e.0 as u16) < Property::ZoomUsed as u16);
+            set.insert(at, (Property::ZoomUsed, Value::Number(zoom)));
+        }
         for (k, winner) in winners.iter().enumerate() {
             let Some(mut v) = *winner else { continue };
             let p = Property::ALL[Property::CORE + k];
@@ -2357,6 +2375,9 @@ impl RuleSet {
                     style.0[Property::WhiteSpace as usize] = white_space(p, v, style.get(Property::WhiteSpace), parent.get(Property::WhiteSpace));
                 }
                 continue;
+            }
+            if zoom != 1.0 && p != Property::Zoom {
+                v = cx.zoom_value(v, 1.0);
             }
             let v = match v {
                 Value::Inherit => parent.picture(p),
@@ -2387,7 +2408,7 @@ impl RuleSet {
                         rare.compute(
                             &|l| match l {
                                 Length::Percent(_) => l,
-                                l => Length::Px(length_to_px(l, fs, cx)),
+                                l => Length::Px(length_to_px(zoom::scaled(l, zoom), fs, cx)),
                             },
                             &|list| {
                                 if calc::is_tree(list[0]) {
@@ -2522,6 +2543,8 @@ struct Cx<'a> {
     customs: RefCell<var::Sets>,
     /// The set of custom properties for a parent set and the rules with custom properties that an element matched.
     merges: RefCell<Merges>,
+    /// The `zoom` of the element that is computed now: with the ones around it, and its own (`zoom.rs`).
+    zoom: std::cell::Cell<(f32, f32)>,
 }
 
 /// The computed `calc()` values, each one once. Two elements with the same value get the same number, so that their styles can be shared.
@@ -3724,7 +3747,7 @@ fn resolve(p: Property, v: Value, out: &[Value; Property::CORE], parent: &Comput
             let mut grid = cx.declared_grid(i);
             grid.map_lengths(&mut |l| match l {
                 Length::Percent(_) => l,
-                l => Length::Px(length_to_px(l, fs, cx)),
+                l => Length::Px(length_to_px(zoom::scaled(l, cx.zoom.get().0), fs, cx)),
             });
             Value::Grid(cx.grids.borrow_mut().keep(grid))
         }
@@ -3993,6 +4016,7 @@ fn walk(doc: &Document, shadows: bool, mut f: impl FnMut(NodeId)) {
     }
 }
 
+mod zoom;
 #[cfg(test)]
 mod index_tests;
 

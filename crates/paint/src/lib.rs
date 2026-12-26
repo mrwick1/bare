@@ -408,10 +408,10 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
 /// draws over its own backdrop as usual, with no alpha in the bitmap, and each pixel goes to one pixel (`transform::is_turn`). The pixels of
 /// `canvas` outside `clip` stay as they are.
 #[allow(clippy::too_many_arguments)]
-fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: [f32; 6], off: (i32, i32), clip: IRect, bounds: IRect) {
+fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_css::transform::Mat, off: (i32, i32), clip: IRect, bounds: IRect) {
     // In device pixels: the box, and the move of the matrix. The turn part does not change with the scale.
     let s = st.scale;
-    let (r, m) = if s == 1.0 { (r, m) } else { (dev(r, s), [m[0], m[1], m[2], m[3], m[4] * s, m[5] * s]) };
+    let (r, m) = if s == 1.0 { (r, m) } else { (dev(r, s), [m[0], m[1], m[2], m[3], m[4] * s, m[5] * s, m[6] / s, m[7] / s, m[8]]) };
     if !bare_css::transform::is_turn(m) {
         return smooth::smooth(st, canvas, body, r, m, off, clip, bounds);
     }

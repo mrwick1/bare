@@ -574,12 +574,11 @@ pub(crate) fn grid_text(styles: &Styles, g: &Grid) -> String {
         // `transform` is written by `computed_transform`, with the box.
         Grid::Transform(_) => "none".to_string(),
         // The specified places, not the used pixels (a gap: Chrome gives `50px 25px`).
-        Grid::Origin(bare_css::transform::Func::Translate(x, y)) => [x, y].map(|l| match *l {
+        Grid::Origin(o) => o.0[..if o.0[2] == Length::Px(0.0) { 2 } else { 3 }].iter().map(|l| match *l {
             Length::Percent(p) => format!("{}%", num(p)),
             Length::Px(p) => format!("{}px", num(p)),
             _ => "0px".to_string(),
-        }).join(" "),
-        Grid::Origin(_) => "50% 50%".to_string(),
+        }).collect::<Vec<_>>().join(" "),
         // `box-shadow` is written by `Snap::text`, with the color of the element for `currentcolor`.
         Grid::Shadows(_) => "none".to_string(),
         // A gradient is written by `Snap::text`.

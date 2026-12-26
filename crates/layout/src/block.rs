@@ -139,6 +139,14 @@ pub fn resolve(cx: &Cx, v: Value, base: Option<f32>) -> Option<f32> {
     px.map(|px| px.clamp(-MAX_PX, MAX_PX))
 }
 
+/// The size of the picture of a replaced element.
+pub fn natural(cx: &Cx, node: NodeId) -> Option<(f32, f32)> {
+    cx.tree.doc.image(node).map(|&(w, h, _)| {
+        let k = cx.tree.style(node).zoom();
+        (w as f32 * k, h as f32 * k)
+    })
+}
+
 /// `resolve` for a width that can be `min-content`, `max-content` or `fit-content`: the size of the content, for the box that `box-sizing` names.
 /// `cb`: the width of the containing block.
 #[inline(always)]
@@ -330,8 +338,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     let (width, margin_left, margin_right) = match &plan {
         Some(p) => p.widths(cx, forced, space.width, bp.horizontal()),
         None => forced.unwrap_or_else(|| {
-            let auto = own.map(|s| s.0).or_else(|| cx.tree.doc.image(node).map(|&(w, h, _)| {
-            resolve(cx, style.get(Property::Height), space.height).filter(|_| h > 0).map_or(w as f32, |height| height * w as f32 / h as f32)
+            let auto = own.map(|s| s.0).or_else(|| natural(cx, node).map(|(w, h)| {
+            resolve(cx, style.get(Property::Height), space.height).filter(|_| h > 0.0).map_or(w, |height| height * w / h)
         })).or_else(|| ratio_width(cx, style, space.height, space.width));
             widths_or(cx, node, style, space.width, bp.horizontal(), auto)
         }),
@@ -351,7 +359,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         Value::Number(r) if height.is_none() && plan.is_none() && sides.is_none() => Some(content((width + if border_box { bp.horizontal() } else { 0.0 }) / r)),
         _ => None,
     };
-    let height = height.or(by_ratio).or_else(|| cx.tree.doc.image(node).filter(|&&(w, _, _)| w > 0).map(|&(w, h, _)| width * h as f32 / w as f32));
+    let height = height.or(by_ratio).or_else(|| natural(cx, node).filter(|&(w, _)| w > 0.0).map(|(w, h)| width * h / w));
     let min = resolve(cx, style.get(Property::MinHeight), space.height).map_or(0.0, content);
     let max = resolve(cx, style.get(Property::MaxHeight), space.height).map(content);
     let clamp = |h: f32| max.map_or(h, |m| h.min(m)).max(min);

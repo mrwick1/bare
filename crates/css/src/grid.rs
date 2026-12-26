@@ -130,8 +130,8 @@ pub enum Grid {
     Motion(crate::motion::Motion),
     /// `transform` that is not a plain move (`transform.rs`). Shares this table for the same reason.
     Transform(Vec<crate::transform::Func>),
-    /// `transform-origin`: a `Func::Translate` of the x and the y (a length or a percent of the border box). `center` is a keyword, not this.
-    Origin(crate::transform::Func),
+    /// `transform-origin`: the x, the y (a length or a percent of the border box) and the z. `center` is a keyword, not this.
+    Origin(Origin),
     /// `box-shadow`, in the order of the page: the first one paints on top.
     Shadows(Vec<Shadow>),
     /// `linear-gradient()` and the other gradients of `background-image` (`gradient.rs`). The box keeps `Grid` small.
@@ -140,6 +140,19 @@ pub enum Grid {
     Dash(Dash),
     /// A list of the properties of `rare.rs`.
     Rare(crate::rare::Rare),
+}
+
+/// The place of `Grid::Origin`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Origin(pub [Length; 3]);
+
+// The numbers come from the parser, so they are never NaN: `==` is a good equality.
+impl Eq for Origin {}
+
+impl Hash for Origin {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.0.map(|l| (len_tag(l), len_value(l).to_bits())).hash(h);
+    }
 }
 
 /// The list of `Grid::Dash`.
@@ -203,13 +216,9 @@ impl Grid {
         match self {
             Grid::Tracks(list) => parts(list, f),
             Grid::Transform(list) => {
-                for step in list {
-                    if let crate::transform::Func::Translate(x, y) = step {
-                        (*x, *y) = (f(*x), f(*y));
-                    }
-                }
+                list.iter_mut().for_each(|step| step.map_lengths(f));
             }
-            Grid::Origin(crate::transform::Func::Translate(x, y)) => (*x, *y) = (f(*x), f(*y)),
+            Grid::Origin(o) => o.0.iter_mut().for_each(|l| *l = f(*l)),
             Grid::Gradient(gradient) => gradient.map_lengths(f),
             Grid::Rare(rare) => rare.0.iter_mut().for_each(|a| {
                 // Only the corners of a box come here: two lengths. The picture pass computes the other lists (`Rare::compute`).

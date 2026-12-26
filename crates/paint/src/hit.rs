@@ -266,7 +266,9 @@ impl Hit<'_> {
         let mut live = live;
         let mut p = p;
         // A turned box and all that it holds are hit where the matrix took them: the point goes back through it.
-        if i > 0 && !self.lay.turns.is_empty() && let Some(t) = self.lay.turn_of(f.node).filter(|t| t.frag as usize == i) && let Some(back) = bare_css::transform::invert(t.m) {
+        if i > 0 && !self.lay.turns.is_empty() && let Some(t) = self.lay.turn_of(f.node).filter(|t| t.frag as usize == i) {
+            // Nothing shows of a box whose matrix cannot be undone.
+            let Some(back) = bare_css::transform::invert(t.m) else { return };
             p = bare_css::transform::apply(back, p.0, p.1);
         }
         // `clip-path`: nothing of the box is hit out of the shape.

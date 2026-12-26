@@ -319,6 +319,7 @@ properties! {
     BackfaceVisibility => "backface-visibility",
     TransformBox => "transform-box",
     TransformStyle => "transform-style",
+    Translate => "translate",
     Rotate => "rotate",
     Scale => "scale",
     OffsetAnchor => "offset-anchor",
@@ -350,6 +351,7 @@ properties! {
     ShapeMargin => "shape-margin",
     ShapeOutside => "shape-outside",
     Zoom => "zoom",
+    ZoomUsed => "-bare-zoom",
     OverscrollBehaviorX => "overscroll-behavior-x",
     OverscrollBehaviorY => "overscroll-behavior-y",
     ScrollBehavior => "scroll-behavior",
@@ -707,11 +709,9 @@ fn with_env(name: &str, value: &str, important: bool, side: &mut Side, out: &mut
     var::has_env(value) && var::substitute_env(value).is_some_and(|text| parse_declaration(name, &text, important, side, out))
 }
 
-/// `transform` and `translate`: the move of the box, as `TranslateX` and `TranslateY`. `Some(false)`: the value is not good.
-/// Only the translation counts: `translate()`, `translateX()`, `translateY()` and `translate3d()` (its z is read and dropped), and the
-/// `translate` property. The other functions (`rotate`, `scale`, `skew`, `matrix`, `perspective`) are good values and do nothing. Several
-/// translations add up when their units agree (two `px`, two `%`); a mix of units is not good (it needs `calc()`).
-fn transform_declaration(name: &str, value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> Option<bool> {
+/// `transform`: a plain move as `TranslateX` and `TranslateY`, any other list as a `Grid::Transform` in `TranslateX`. `Some(false)`: the value is
+/// not good. Several moves add up when their units agree (two `px`, two `%`).
+fn transform_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> Option<bool> {
     let text = value.trim();
     let zero = Value::Length(Length::Px(0.0));
     let mut emit = |x: Value, y: Value| {
@@ -739,29 +739,6 @@ fn transform_declaration(name: &str, value: &str, important: bool, side: &mut Si
     }
     let (mut x, mut y) = (Length::Px(0.0), Length::Px(0.0));
     let (mut pure, mut steps) = (true, Vec::new());
-    if name == "translate" {
-        // `translate: x y z`: one to three parts. A `calc()` is one part, spaces and all.
-        let Some(parts) = Parts::read(text, side).filter(|p| !p.more) else { return Some(false) };
-        let parts = parts.as_slice();
-        if let [Part::Wide(w)] = parts {
-            // `inherit`, `initial` and `unset`.
-            emit(*w, *w);
-            return Some(true);
-        }
-        if parts.len() > 3 {
-            return Some(false);
-        }
-        for (i, &p) in parts.iter().enumerate() {
-            match (part(p), i) {
-                (Some(l), 0) => x = l,
-                (Some(l), 1) => y = l,
-                (Some(_), _) => {}
-                _ => return Some(false),
-            }
-        }
-        emit(Value::Length(x), Value::Length(y));
-        return Some(true);
-    }
     if let Some(Part::Wide(w)) = Parts::read(text, side).as_ref().and_then(|p| p.as_slice().first().copied().filter(|_| p.len == 1)) {
         emit(w, w);
         return Some(true);
@@ -814,12 +791,27 @@ fn transform_declaration(name: &str, value: &str, important: bool, side: &mut Si
             _ => pure = false,
         }
         steps.push(step);
+        if func == "translate3d" && let Some(z) = arg(args[2], side) && z != Length::Px(0.0) {
+            pure = false;
+            steps.push(crate::transform::Func::Deep(z));
+        }
     }
     if !pure || (!steps.is_empty() && (x, y) == (Length::Px(0.0), Length::Px(0.0))) {
-        // Not a plain move, or a move of 0: Chrome gives a matrix (`translate(0, 0)` is not `none`). A `calc()` cannot go in the list.
-        let steps = crate::transform::fold(steps);
-        if steps.iter().any(|f| matches!(f, crate::transform::Func::Translate(Length::Calc(_), _) | crate::transform::Func::Translate(_, Length::Calc(_)))) {
-            return Some(false);
+        // Not a plain move, or a move of 0: Chrome gives a matrix (`translate(0, 0)` is not `none`). A `calc()` goes in the list as its sum, a `min()` cannot.
+        let mut steps = crate::transform::fold(steps);
+        for step in &mut steps {
+            match step {
+                crate::transform::Func::Translate(x, y) if matches!(x, Length::Calc(_)) || matches!(y, Length::Calc(_)) => {
+                    let sum = |l: Length| match l {
+                        Length::Calc(i) => Some(side.calcs[i as usize]).filter(|l| !crate::calc::is_tree(*l)),
+                        l => Some(crate::calc::Linear::from_length(l)),
+                    };
+                    let (Some(x), Some(y)) = (sum(*x), sum(*y)) else { return Some(false) };
+                    *step = crate::transform::Func::Sum(Box::new([x, y]));
+                }
+                crate::transform::Func::Deep(Length::Calc(_)) | crate::transform::Func::Perspective(Length::Calc(_)) => return Some(false),
+                _ => {}
+            }
         }
         side.grids.push(crate::grid::Grid::Transform(steps));
         emit(Value::Grid(side.grids.len() as u32 - 1), zero);
@@ -860,7 +852,7 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
         out.extend(list.iter().map(|&property| Declared { property, value: Value::Var(index), important, mirror }));
         return true;
     }
-    if (name == "transform" || name == "translate") && let Some(ok) = transform_declaration(name, value, important, side, out) {
+    if name == "transform" && let Some(ok) = transform_declaration(value, important, side, out) {
         return ok;
     }
     if name == "transform-origin" {
@@ -896,14 +888,19 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
     ok
 }
 
-/// `transform-origin`: one or two places (`left`, `50% 0`, `10px bottom`), and a z offset that is read and dropped. The value is a `Grid::Origin`
-/// with the two lengths. It has one slot: a second property would pass the 128 bits of a declaration (`browser_style_block.rs`). The initial
+/// `transform-origin`: one or two places (`left`, `50% 0`, `10px bottom`), and a z offset. The value is a `Grid::Origin`
+/// with the three lengths. It has one slot: a second property would pass the 128 bits of a declaration (`browser_style_block.rs`). The initial
 /// value is the keyword `center`.
 fn origin_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
     let Some(parts) = Parts::read(value, side) else { return false };
     let mut emit = |value| out.push(Declared { property: Property::TransformOrigin, value, important, mirror: false });
+    let mut z = Length::Px(0.0);
     let slice = match parts.as_slice() {
-        [a, b, Part::Length(_) | Part::Number { value: 0.0, .. }] => &[*a, *b][..],
+        [a, b, Part::Number { value: 0.0, .. }] => &[*a, *b][..],
+        [a, b, Part::Length(l)] if !matches!(l, Length::Calc(_)) => {
+            z = *l;
+            &[*a, *b][..]
+        }
         s => s,
     };
     if let [Part::Wide(w)] = slice {
@@ -912,7 +909,7 @@ fn origin_declaration(value: &str, important: bool, side: &mut Side, out: &mut V
     }
     match position_values(slice) {
         Some([Value::Length(x), Value::Length(y)]) if !matches!((x, y), (Length::Calc(_), _) | (_, Length::Calc(_))) => {
-            side.grids.push(crate::grid::Grid::Origin(crate::transform::Func::Translate(x, y)));
+            side.grids.push(crate::grid::Grid::Origin(crate::grid::Origin([x, y, z])));
             emit(Value::Grid(side.grids.len() as u32 - 1));
             true
         }
@@ -1630,7 +1627,7 @@ pub const SHORTHANDS: &[&str] = &[
 pub fn all_longhands(name: &str) -> Option<&'static [Property]> {
     use Property::*;
     Some(match name {
-        "transform" | "translate" => &[TranslateX, TranslateY],
+        "transform" => &[TranslateX, TranslateY],
         _ => return shorthand_longhands(name),
     })
 }
@@ -2361,9 +2358,9 @@ mod tests {
         assert_eq!(parse("transform", "translateX(5px) translateX(7px)"), vec![(TranslateX, px(12.0)), (TranslateY, px(0.0))]);
         assert_eq!(parse("transform", "none"), vec![(TranslateX, px(0.0)), (TranslateY, px(0.0))]);
         assert_eq!(parse("transform", "inherit"), vec![(TranslateX, Value::Inherit), (TranslateY, Value::Inherit)]);
-        assert_eq!(parse("translate", "10px 20px"), vec![(TranslateX, px(10.0)), (TranslateY, px(20.0))]);
-        assert_eq!(parse("translate", "-100%"), vec![(TranslateX, pct(-100.0)), (TranslateY, px(0.0))]);
-        assert_eq!(parse("translate", "none"), vec![(TranslateX, px(0.0)), (TranslateY, px(0.0))]);
+        assert_eq!(parse("translate", "-100%"), vec![(Translate, pct(-100.0))]);
+        assert!(matches!(parse("translate", "10px 20px")[..], [(Translate, Value::Grid(_))]));
+        assert!(parse("translate", "10px 20px 30%").is_empty() && parse("translate", "10").is_empty());
         // Any other list is a matrix (`Value::Grid`) in `TranslateX`, and `TranslateY` is 0: a turn, a scale, a zero move, a mix of units.
         for list in ["rotate(90deg)", "scale(2)", "translate(0, 0)", "translateX(5px) translateX(-5px)", "translateX(5px) translateX(7%)", "skewX(10deg) matrix(1, 0, 0, 1, 2, 3)", "translateX(2em) rotate(1turn)"] {
             let got = parse("transform", list);
@@ -2372,7 +2369,8 @@ mod tests {
         // Not good: a name that is not a transform, a bare number, a bad angle, a `calc()` in a matrix.
         assert!(parse("transform", "rotate(90)").is_empty());
         assert!(parse("transform", "scale(2px)").is_empty());
-        assert!(parse("transform", "translateX(calc(1px + 2%)) rotate(1deg)").is_empty());
+        assert!(parse("transform", "translateX(min(1px, 2%)) rotate(1deg)").is_empty());
+        assert_eq!(parse("transform", "translateX(calc(1px + 2%)) rotate(1deg)").len(), 2);
         assert!(parse("transform", "wobble(1px)").is_empty());
         assert!(parse("transform", "translateX(5)").is_empty());
         assert!(parse("translate", "5").is_empty());

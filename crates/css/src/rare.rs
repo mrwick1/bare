@@ -953,6 +953,8 @@ pub mod groups {
     pub const MOTION: u32 = FIRST << 9;
     /// Counters.
     pub const COUNT: u32 = FIRST << 10;
+    /// The element, or one around it, has a `zoom`.
+    pub const ZOOM: u32 = FIRST << 11;
 }
 
 /// The group of a property. 0: nothing but a script reads it.
@@ -965,10 +967,10 @@ pub(crate) fn group(p: Property) -> u32 {
         TabSize => groups::TAB,
         ListStyleImage | ListStylePosition => groups::LIST,
         WritingMode | ColumnCount | ColumnWidth | ColumnFill | ColumnSpan | Contain | ContainIntrinsicWidth | ContainIntrinsicHeight | ContentVisibility | ContainerType | ShapeOutside | ShapeMargin
-        | ShapeImageThreshold | Zoom | ColumnRuleWidth | ColumnRuleStyle | ColumnRuleColor => if p == Contain || p == ColumnRuleStyle { groups::LAYOUT | groups::BOX } else { groups::LAYOUT },
+        | ShapeImageThreshold | ColumnRuleWidth | ColumnRuleStyle | ColumnRuleColor => if p == Contain || p == ColumnRuleStyle { groups::LAYOUT | groups::BOX } else { groups::LAYOUT },
         ScrollBehavior | ScrollMarginTop | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft | ScrollPaddingTop | ScrollPaddingRight | ScrollPaddingBottom | ScrollPaddingLeft | ScrollSnapAlign
         | ScrollSnapStop | ScrollSnapType | OverscrollBehaviorX | OverscrollBehaviorY => groups::SCROLL,
-        Rotate | Scale | Perspective | OffsetPath => groups::TURN | groups::BOX,
+        Translate | Rotate | Scale | Perspective | OffsetPath => groups::TURN | groups::BOX,
         TransformOrigin | PerspectiveOrigin | TransformBox | TransformStyle | BackfaceVisibility | OffsetAnchor | OffsetDistance | OffsetPosition | OffsetRotate => groups::TURN,
         ClipRule | Cx | Cy | R | Rx | Ry | X | Y | DominantBaseline | FillOpacity | FillRule | MarkerStart | MarkerMid | MarkerEnd | PaintOrder | StopColor | StopOpacity | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit
         | StrokeOpacity | StrokeWidth | Stroke | Fill | StrokeDasharray | StrokeDashoffset | TextAnchor | VectorEffect => groups::SVG,
@@ -977,6 +979,7 @@ pub(crate) fn group(p: Property) -> u32 {
         | TextDecorationSkipInk | CaretColor | AccentColor | ColorScheme | MathStyle | ImageOrientation | ImageRendering | PrintColorAdjust | ScrollbarColor | Resize | TouchAction | ShapeRendering | ColorInterpolation
         | ColorInterpolationFilters | FloodColor | FloodOpacity | LightingColor | Page | BreakAfter | BreakBefore | BreakInside | ContainerName => 0,
         CounterIncrement | CounterReset | CounterSet => groups::COUNT,
+        Zoom | ZoomUsed => groups::ZOOM,
         _ => groups::BOX,
     }
 }
@@ -1363,6 +1366,11 @@ fn intrinsic(l: &[Atom]) -> bool {
     matches!(l, [a] if a.is("none") || is_length(a, false, false))
 }
 
+/// `10px 50% 3px`: the z has no percent.
+fn moves(l: &[Atom]) -> bool {
+    (1..=3).contains(&l.len()) && l.iter().enumerate().all(|(i, a)| is_length(a, true, i < 2))
+}
+
 /// `45deg`, `x 45deg`, `1 1 0 45deg`: the axis first or last.
 fn rotation(l: &[Atom]) -> bool {
     let angle = |a: &Atom| matches!(a, Atom::Angle(_) | Atom::Num(0.0));
@@ -1540,6 +1548,7 @@ pub(crate) static SPECS: &[Spec] = {
         s(BackfaceVisibility, false, true, "visible", W(&["visible", "hidden"])),
         s(TransformBox, false, false, "view-box", W(&["content-box", "border-box", "fill-box", "stroke-box", "view-box"])),
         s(TransformStyle, false, true, "flat", W(&["flat", "preserve-3d"])),
+        s(Translate, false, false, "none", F(&["none"], moves)),
         s(Rotate, false, false, "none", F(&["none"], rotation)),
         s(Scale, false, false, "none", F(&["none"], scales)),
         s(OffsetAnchor, false, false, "auto", F(&["auto"], position)),
@@ -1572,6 +1581,7 @@ pub(crate) static SPECS: &[Spec] = {
         s(ShapeMargin, false, false, "0px", L(&[], false, true)),
         s(ShapeOutside, false, false, "none", F(&["none"], shape_or_image)),
         s(Zoom, false, false, "1", F(&["normal"], margin_or_percent)),
+        s(ZoomUsed, true, false, "1", N(&[], 0.0)),
         // Scrolling and input.
         s(OverscrollBehaviorX, false, true, "auto", W(&["auto", "contain", "none"])),
         s(OverscrollBehaviorY, false, true, "auto", W(&["auto", "contain", "none"])),
@@ -1624,7 +1634,6 @@ pub(crate) static SPECS: &[Spec] = {
 
 /// The properties that are read and have a computed value, and that change nothing here.
 pub const NO_EFFECT: &[(&str, &str)] = &[
-    ("backface-visibility", "a box that is turned away is hidden only by a 3D transform of its own"),
     ("break-after, break-before, break-inside, page", "there are no pages; columns read `break-inside: avoid` and `break-before: column`"),
     ("color-interpolation, color-interpolation-filters, flood-color, flood-opacity, lighting-color", "SVG filters are not built"),
     ("content-visibility: auto", "all of the page is laid out"),

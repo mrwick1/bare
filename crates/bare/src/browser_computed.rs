@@ -1201,9 +1201,9 @@ impl<E: Eng> Dom<E> {
     }
 
     /// `transform`: `none`, or the 2D matrix of the list (`bare_css::transform`). A percent is of the border box, so a list with one runs the layout.
-    /// A real 3D step (`rotateX`, `perspective`, a z move) has a `matrix3d(...)` in Chrome: it is gated.
+    /// A real 3D step (`rotateX`, `perspective`, a z move) gives a `matrix3d(...)`.
     fn computed_transform(&self, it: &mut E::Vm, el: NodeId, kind: u8) -> R<E, String> {
-        use bare_css::{grid::Grid, transform::{Func, resolve, text}};
+        use bare_css::{grid::Grid, transform::{Func, resolve, solid, solid_text, text}};
         // `transform` is not inherited: a pseudo-element here has the initial value.
         if kind == PSEUDO {
             return Ok("none".into());
@@ -1226,7 +1226,7 @@ impl<E: Eng> Dom<E> {
                 vec![Func::Translate(l(x).ok_or_else(|| Self::gate(NO_MOVE))?, l(y).ok_or_else(|| Self::gate(NO_MOVE))?)]
             }
         };
-        let percent = list.iter().any(|f| matches!(f, Func::Translate(Length::Percent(_), _) | Func::Translate(_, Length::Percent(_))));
+        let percent = list.iter().any(Func::percent);
         let (mut w, mut h) = (0.0, 0.0);
         if percent && !s.hidden {
             if s.partial {
@@ -1237,10 +1237,7 @@ impl<E: Eng> Dom<E> {
                 (w, h) = (r.w, r.h);
             }
         }
-        match resolve(&list, w, h) {
-            Some(m) => Ok(text(m)),
-            None => Err(Self::gate("a computed transform with a 3D step (Chrome writes matrix3d)")),
-        }
+        Ok(resolve(&list, w, h).map_or_else(|| solid_text(&solid(&list, w, h)), text))
     }
 
     /// 0 for the element, `PSEUDO` or `EMPTY` (see `computed_value`). Call it after `computed_el_s` accepted `this`.

@@ -54,7 +54,7 @@ fn unit_of(styles: &Styles, style: &ComputedStyle) -> bool {
     let set = style.pictures();
     let words = |v: Value, list: &[&str]| atoms(styles, v).is_some_and(|l| l.iter().any(|a| list.contains(&a.word())));
     set.iter().any(|(p, v)| match p {
-        P::BackdropFilter | P::Isolation | P::Filter | P::ClipPath | P::MixBlendMode | P::Perspective | P::OffsetPath | P::Scale | P::Rotate => true,
+        P::BackdropFilter | P::Isolation | P::Filter | P::ClipPath | P::MixBlendMode | P::Perspective | P::OffsetPath | P::Translate | P::Scale | P::Rotate => true,
         P::TransformStyle => true,
         P::MaskImage => !icon(set, style),
         P::Contain => matches!(v, Value::Keyword(Keyword::Paint | Keyword::Layout | Keyword::Strict | Keyword::Content)) || words(v, &["paint", "layout"]),

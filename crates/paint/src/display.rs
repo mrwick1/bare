@@ -149,7 +149,7 @@ pub struct DisplayList {
     pub gradients: Vec<crate::gradient::Paint>,
     pub ramp: Vec<crate::gradient::Entry>,
     /// The matrices of `Item::PushTransform`.
-    pub mats: Vec<[f32; 6]>,
+    pub mats: Vec<bare_css::transform::Mat>,
     /// The effects of `Item::PushEffect` and `Item::BackdropEffect`, and the items that only their masks draw.
     pub effects: Vec<crate::effect::Effect>,
     pub hidden: Vec<Item>,
@@ -648,6 +648,11 @@ impl<'a> Builder<'a> {
         let sc = i == 0 || self.stack(&f, style).is_some();
         // `clip: rect()` with no area on an absolute or fixed box: nothing of the box paints (the hiding of screen reader text).
         if i > 0 && matches!(style.get(Property::Clip), Value::Keyword(Keyword::None)) && matches!(style.get(Property::Position), Value::Keyword(Keyword::Absolute | Keyword::Fixed)) {
+            self.release(&mine);
+            return;
+        }
+        // A matrix that cannot be undone leaves nothing to see.
+        if self.page.stack && i > 0 && let Some(t) = self.lay.turn_of(f.node) && bare_css::transform::invert(t.m).is_none() {
             self.release(&mine);
             return;
         }
