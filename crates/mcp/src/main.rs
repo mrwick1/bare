@@ -2434,8 +2434,8 @@ fn tools() -> Value {
         },
         {
             "name": "open",
-            "description": "Start a live session: load URL: http(s), about:blank, data: (write %23 for #) or file: (needs --file-root or BARE_FILE_ROOT on the server). A new open starts a new session with only its own options; the old one ends. state= with no profile: memory; with a profile another session uses: error. Emulation options: see emulate. Returns a receipt: ok or the failure, time, script errors, failed requests.",
-            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (file: needs --file-root or BARE_FILE_ROOT)."}, "profile": {"type": "string", "description": "Profile name or path. Default: default."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: nothing read or saved."}, "state": {"type": "string", "description": "Saved session name to start from."}, "file": {"type": "string", "description": "With state: read the session from this file."}, "snapshot": {"type": "boolean", "description": "Add the snapshot after the receipt."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "report": {"type": "boolean", "description": "The full JSON report instead of the receipt."}, "fresh": {"type": "boolean", "description": "No cache or connections from earlier opens."}})), &["url"]),
+            "description": "Start a live session: load URL: http(s), about:blank, data: (write %23 for #) or file: (needs --file-root or BARE_FILE_ROOT on the server). A new open starts a new session with only its own options; the old one ends. state= with no profile: memory. Emulation options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals). Returns a receipt: ok or the failure, time, script errors, failed requests.",
+            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string"}, "profile": {"type": "string", "description": "Profile name or path. Default: default."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: nothing read or saved."}, "state": {"type": "string", "description": "Saved session name to start from."}, "file": {"type": "string", "description": "With state: read the session from this file."}, "snapshot": {"type": "boolean", "description": "Add the snapshot after the receipt."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "report": {"type": "boolean", "description": "The full JSON report instead of the receipt."}, "fresh": {"type": "boolean", "description": "No cache or connections from earlier opens."}})), &["url"]),
         },
         {
             "name": "step",
@@ -2519,7 +2519,7 @@ fn tools() -> Value {
         },
         {
             "name": "emulate",
-            "description": "Change the device of the live session: the emulation fields of open and the size (width, height). Fields you leave out stay; null clears one; reset clears all first. If the reply names user_agent, is_mobile or has_touch in reload_to_apply, reload the page. A new open does not keep it.",
+            "description": "Change the device of the live session: the emulation fields of open (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals) and the size (width, height). Fields you leave out stay; null clears one; reset clears all first. If the reply has reload_to_apply, reload the page. A new open does not keep it.",
             "inputSchema": {"type": "object", "properties": extend(emulation::emulate_schema(), json!({"session": S})).as_object().expect("object").clone()},
         },
         {
@@ -2554,7 +2554,7 @@ fn tools() -> Value {
         },
         {
             "name": "profiles",
-            "description": "Disk profiles: name, sites with an unexpired cookie, last use, sessions using it. No cookie values.",
+            "description": "Disk profiles: name, sites with a live cookie, last use, sessions.",
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
@@ -2564,7 +2564,7 @@ fn tools() -> Value {
         },
         {
             "name": "storage",
-            "description": "Read, set or clear cookies, localStorage or sessionStorage. Without key, get lists all and clear removes all. clear of local or cookies fails while another session uses the profile. Known secrets show as [secret].",
+            "description": "Read, set or clear cookies, localStorage or sessionStorage. Without key, get lists all and clear removes all. Known secrets show as [secret].",
             "inputSchema": {"type": "object", "properties": {"session": S, "area": {"type": "string", "enum": ["local", "session", "cookies"], "description": "Default local."}, "action": {"type": "string", "enum": ["get", "set", "clear"], "description": "Default get."}, "key": {"type": "string"}, "value": {"type": "string"}}},
         },
     ])
