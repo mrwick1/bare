@@ -6,8 +6,8 @@
 //!   center of the part of the border box of `node` that is in the window ((0, 0) when the element has no box or the page cannot be laid out yet:
 //!   then the events go to `node`). The events go to the top element at that point (`elementsFromPoint`: `z-index`, overlays, `pointer-events`,
 //!   `visibility`), as for a user, and not to `node`. When that element is not `node` or a child of it, `UiOutcome::intercepted` says what it
-//!   was (`Input::Click` puts it in `PageResult::intercepted`). A hit inside a shadow tree goes to its outermost host (events do not cross a
-//!   shadow root here). The pointer then stays there, so the next click sends `pointerout` and `mouseout` to that element. A `pointerdown` or
+//!   was (`Input::Click` puts it in `PageResult::intercepted`). A hit inside a shadow tree goes to the innermost element (the events cross the
+//!   shadow roots, composed). The pointer then stays there, so the next click sends `pointerout` and `mouseout` to that element. A `pointerdown` or
 //!   `mousedown` that a listener cancels has the effects of Chrome (no focus change, no mouse events), and a disabled control gets only the
 //!   pointer events. The `scroll` events of the reveal come with the next scheduler turn.
 //!   In a text field the press puts the caret where the layout says (`caret_at`; a fresh field has its caret at 0, so a click without it would
@@ -111,7 +111,7 @@ impl<E: Eng> Browser<E> {
     /// Where a user clicks on `node`, and the element that is on top there. The page scrolls so that `node` shows (if needed, as Chrome's
     /// `DOM.scrollIntoViewIfNeeded`), and the point is the center of the part of the border box that is in the window. `(0, 0)` and no
     /// element when `node` has no box, or when the page cannot be laid out yet (a style sheet that was not supplied): the click still
-    /// happens, at `node`, as it did before layout was used. A hit inside a shadow tree is its outermost host: the events do not cross a shadow root here.
+    /// happens, at `node`, as it did before layout was used. A hit inside a shadow tree is the innermost element; the events cross the shadow roots.
     fn click_point(&mut self, node: NodeId) -> R<E, ((f64, f64), Option<NodeId>)> {
         let _caller = crate::force::tag("drive click_point");
         let dom = self.dom.clone();
@@ -125,7 +125,7 @@ impl<E: Eng> Browser<E> {
                 let (w, h) = g.view();
                 let (x0, y0, x1, y1) = (r.x.max(0.0), r.y.max(0.0), (r.x + r.w).min(w), (r.y + r.h).min(h));
                 let (x, y) = if x0 < x1 && y0 < y1 { ((x0 + x1) / 2.0, (y0 + y1) / 2.0) } else { (r.x + r.w / 2.0, r.y + r.h / 2.0) };
-                let top = bare_paint::hit::hits_scrolled(g.doc, g.styles, g.layout, g.areas, s, x, y).first().map(|&n| crate::browser_point::retarget(g.doc, n, &[g.doc.root()]));
+                let top = bare_paint::hit::hits_scrolled(g.doc, g.styles, g.layout, g.areas, s, x, y).first().copied();
                 Some(((x as f64, y as f64), top))
             })
         });
@@ -211,7 +211,7 @@ impl<E: Eng> Browser<E> {
         let covered = intercepted && {
             let doc = doc.borrow();
             while let Some(c) = cur.filter(|&c| c != node) {
-                cur = doc.parent(c);
+                cur = doc.parent_or_host(c);
             }
             cur.is_none()
         };

@@ -51,7 +51,7 @@ const press = async (spec) => {
 // A click scrolls the element into view as `DOM.scrollIntoViewIfNeeded` does (centered when none of it shows), then aims at the center of the part of its
 // border box that is in the window (the window without the bars). The mouse goes to that point: Chrome sends the events to the top element there.
 const center = async (sel) => c.eval(`(function () {
-  var e = document.querySelector(${JSON.stringify(sel)}); e.scrollIntoViewIfNeeded(true);
+  var e = (window.__q ? __q(${JSON.stringify(sel)}) : document.querySelector(${JSON.stringify(sel)})); e.scrollIntoViewIfNeeded(true);
   var r = e.getBoundingClientRect(), v = document.documentElement;
   var x0 = Math.max(0, r.left), x1 = Math.min(v.clientWidth, r.right), y0 = Math.max(0, r.top), y1 = Math.min(v.clientHeight, r.bottom);
   return x0 < x1 && y0 < y1 ? [(x0 + x1) / 2, (y0 + y1) / 2] : [r.x + r.width / 2, r.y + r.height / 2];
@@ -67,7 +67,7 @@ const click = async (sel) => {
 };
 // The point of a text control at the boundary `a` of its text, or the middle between the boundaries `a` and `b`.
 const textPoint = async (sel, a, b) => c.eval(`(function () {
-  var e = document.querySelector(${JSON.stringify(sel)}), cs = getComputedStyle(e), cv = document.createElement('canvas').getContext('2d'), r = e.getBoundingClientRect();
+  var e = (window.__q ? __q(${JSON.stringify(sel)}) : document.querySelector(${JSON.stringify(sel)})), cs = getComputedStyle(e), cv = document.createElement('canvas').getContext('2d'), r = e.getBoundingClientRect();
   cv.font = cs.font;
   var w = function (n) { return cv.measureText(e.value.slice(0, n)).width };
   var top = r.top + parseFloat(cs.borderTopWidth) + parseFloat(cs.paddingTop);
@@ -103,19 +103,19 @@ const run = async (step) => {
     await sleep(100);
   }
   else if (verb === 'key') {
-    if (sel !== '-') await c.eval(`document.querySelector(${JSON.stringify(sel)}).focus()`);
+    if (sel !== '-') await c.eval(`(window.__q ? __q(${JSON.stringify(sel)}) : document.querySelector(${JSON.stringify(sel)})).focus()`);
     await sleep(50);
     await press(text);
   } else if (verb === 'type') {
-    await c.eval(`(function () { var e = document.querySelector(${JSON.stringify(sel)}); e.focus(); if (e.value) e.select() })()`);
+    await c.eval(`(function () { var e = (window.__q ? __q(${JSON.stringify(sel)}) : document.querySelector(${JSON.stringify(sel)})); e.focus(); if (e.value) e.select() })()`);
     const t = text.replace(/\\n/g, '\n');
-    if (t === '' && await c.eval(`document.querySelector(${JSON.stringify(sel)}).value !== ''`)) await press('Backspace');
+    if (t === '' && await c.eval(`(window.__q ? __q(${JSON.stringify(sel)}) : document.querySelector(${JSON.stringify(sel)})).value !== ''`)) await press('Backspace');
     for (const ch of t) await press(ch === '\n' ? 'Enter' : ch);
   } else if (verb === 'fill') {
     // What `Page::type_text` (bare::control) does: a click, Control+A when the field has text (and Backspace for empty text), then the keys.
     await click(sel);
     const t = text.replace(/\\n/g, '\n');
-    if (await c.eval(`document.querySelector(${JSON.stringify(sel)}).value !== ''`)) {
+    if (await c.eval(`(window.__q ? __q(${JSON.stringify(sel)}) : document.querySelector(${JSON.stringify(sel)})).value !== ''`)) {
       await press('Control+a');
       if (t === '') await press('Backspace');
     }

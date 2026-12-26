@@ -1,0 +1,210 @@
+== click_inner_button
+pointerout @blank path0=blank len=5 related=h1 composed=true bubbles=true
+pointerleave @blank path0=blank len=5 related=h1 composed=false bubbles=false
+pointerover @h1 path0=inner len=7 related=blank composed=true bubbles=true
+pointerenter @h1 path0=h1 len=5 related=blank composed=false bubbles=false
+mouseout @blank path0=blank len=5 related=h1 composed=true bubbles=true
+mouseleave @blank path0=blank len=5 related=h1 composed=false bubbles=false
+mouseover @h1 path0=inner len=7 related=blank composed=true bubbles=true
+mouseenter @h1 path0=h1 len=5 related=blank composed=false bubbles=false
+pointermove @h1 path0=inner len=7 related=null composed=true bubbles=true
+mousemove @h1 path0=inner len=7 related=null composed=true bubbles=true
+pointerdown @h1 path0=inner len=7 related=null composed=true bubbles=true
+mousedown @h1 path0=inner len=7 related=null composed=true bubbles=true
+focus @h1 path0=inner len=7 related=null composed=true bubbles=false
+app inner focus inner phase=2
+app h1 focus h1 phase=2
+focusin @h1 path0=inner len=7 related=null composed=true bubbles=true
+pointerup @h1 path0=inner len=7 related=null composed=true bubbles=true
+mouseup @h1 path0=inner len=7 related=null composed=true bubbles=true
+click @h1 path0=inner len=7 related=null composed=true bubbles=true
+app inner click target=inner phase=2
+app h1 click target=h1 phase=2
+app active=h1 h1root=inner
+== click_checkbox
+pointerout @blank path0=blank len=5 related=h1 composed=true bubbles=true
+pointerleave @blank path0=blank len=5 related=h1 composed=false bubbles=false
+pointerover @h1 path0=cb len=7 related=blank composed=true bubbles=true
+pointerenter @h1 path0=h1 len=5 related=blank composed=false bubbles=false
+mouseout @blank path0=blank len=5 related=h1 composed=true bubbles=true
+mouseleave @blank path0=blank len=5 related=h1 composed=false bubbles=false
+mouseover @h1 path0=cb len=7 related=blank composed=true bubbles=true
+mouseenter @h1 path0=h1 len=5 related=blank composed=false bubbles=false
+pointermove @h1 path0=cb len=7 related=null composed=true bubbles=true
+mousemove @h1 path0=cb len=7 related=null composed=true bubbles=true
+pointerdown @h1 path0=cb len=7 related=null composed=true bubbles=true
+mousedown @h1 path0=cb len=7 related=null composed=true bubbles=true
+focus @h1 path0=cb len=7 related=null composed=true bubbles=false
+app h1 focus h1 phase=2
+focusin @h1 path0=cb len=7 related=null composed=true bubbles=true
+pointerup @h1 path0=cb len=7 related=null composed=true bubbles=true
+mouseup @h1 path0=cb len=7 related=null composed=true bubbles=true
+click @h1 path0=cb len=7 related=null composed=true bubbles=true
+app h1 click target=h1 phase=2
+input @h1 path0=cb len=7 composed=true bubbles=true
+app h1 input h1
+== click_label_for
+pointerout @blank path0=blank len=5 related=h1 composed=true bubbles=true
+pointerleave @blank path0=blank len=5 related=h1 composed=false bubbles=false
+pointerover @h1 path0=lbl len=7 related=blank composed=true bubbles=true
+pointerenter @h1 path0=h1 len=5 related=blank composed=false bubbles=false
+mouseout @blank path0=blank len=5 related=h1 composed=true bubbles=true
+mouseleave @blank path0=blank len=5 related=h1 composed=false bubbles=false
+mouseover @h1 path0=lbl len=7 related=blank composed=true bubbles=true
+mouseenter @h1 path0=h1 len=5 related=blank composed=false bubbles=false
+pointermove @h1 path0=lbl len=7 related=null composed=true bubbles=true
+mousemove @h1 path0=lbl len=7 related=null composed=true bubbles=true
+pointerdown @h1 path0=lbl len=7 related=null composed=true bubbles=true
+mousedown @h1 path0=lbl len=7 related=null composed=true bubbles=true
+pointerup @h1 path0=lbl len=7 related=null composed=true bubbles=true
+mouseup @h1 path0=lbl len=7 related=null composed=true bubbles=true
+click @h1 path0=lbl len=7 related=null composed=true bubbles=true
+app h1 click target=h1 phase=2
+focus @h1 path0=cb2 len=7 related=null composed=true bubbles=false
+app h1 focus h1 phase=2
+focusin @h1 path0=cb2 len=7 related=null composed=true bubbles=true
+click @h1 path0=cb2 len=7 related=null composed=true bubbles=true
+app h1 click target=h1 phase=2
+input @h1 path0=cb2 len=7 composed=true bubbles=true
+app h1 input h1
+app active=h1 h1root=cb2
+== click_link
+pointerout @blank path0=blank len=5 related=h1 composed=true bubbles=true
+pointerleave @blank path0=blank len=5 related=h1 composed=false bubbles=false
+pointerover @h1 path0=lnk len=7 related=blank composed=true bubbles=true
+pointerenter @h1 path0=h1 len=5 related=blank composed=false bubbles=false
+mouseout @blank path0=blank len=5 related=h1 composed=true bubbles=true
+mouseleave @blank path0=blank len=5 related=h1 composed=false bubbles=false
+mouseover @h1 path0=lnk len=7 related=blank composed=true bubbles=true
+mouseenter @h1 path0=h1 len=5 related=blank composed=false bubbles=false
+pointermove @h1 path0=lnk len=7 related=null composed=true bubbles=true
+mousemove @h1 path0=lnk len=7 related=null composed=true bubbles=true
+pointerdown @h1 path0=lnk len=7 related=null composed=true bubbles=true
+mousedown @h1 path0=lnk len=7 related=null composed=true bubbles=true
+focus @h1 path0=lnk len=7 related=null composed=true bubbles=false
+app h1 focus h1 phase=2
+focusin @h1 path0=lnk len=7 related=null composed=true bubbles=true
+pointerup @h1 path0=lnk len=7 related=null composed=true bubbles=true
+mouseup @h1 path0=lnk len=7 related=null composed=true bubbles=true
+click @h1 path0=lnk len=7 related=null composed=true bubbles=true
+app h1 click target=h1 phase=2
+hash=#clicked
+== click_nested_deep
+pointerout @blank path0=blank len=5 related=h2 composed=true bubbles=true
+pointerleave @blank path0=blank len=5 related=h2 composed=false bubbles=false
+pointerover @h2 path0=deep len=9 related=blank composed=true bubbles=true
+pointerenter @h2 path0=h2 len=5 related=blank composed=false bubbles=false
+mouseout @blank path0=blank len=5 related=h2 composed=true bubbles=true
+mouseleave @blank path0=blank len=5 related=h2 composed=false bubbles=false
+mouseover @h2 path0=deep len=9 related=blank composed=true bubbles=true
+mouseenter @h2 path0=h2 len=5 related=blank composed=false bubbles=false
+pointermove @h2 path0=deep len=9 related=null composed=true bubbles=true
+mousemove @h2 path0=deep len=9 related=null composed=true bubbles=true
+pointerdown @h2 path0=deep len=9 related=null composed=true bubbles=true
+mousedown @h2 path0=deep len=9 related=null composed=true bubbles=true
+focus @h2 path0=deep len=9 related=null composed=true bubbles=false
+focusin @h2 path0=deep len=9 related=null composed=true bubbles=true
+pointerup @h2 path0=deep len=9 related=null composed=true bubbles=true
+mouseup @h2 path0=deep len=9 related=null composed=true bubbles=true
+click @h2 path0=deep len=9 related=null composed=true bubbles=true
+== click_slotted
+pointerout @blank path0=blank len=5 related=slotted composed=true bubbles=true
+pointerleave @blank path0=blank len=5 related=slotted composed=false bubbles=false
+pointerover @slotted path0=slotted len=9 related=blank composed=true bubbles=true
+pointerenter @h4 path0=h4 len=5 related=blank composed=false bubbles=false
+pointerenter @slotted path0=slotted len=9 related=blank composed=false bubbles=false
+mouseout @blank path0=blank len=5 related=slotted composed=true bubbles=true
+mouseleave @blank path0=blank len=5 related=slotted composed=false bubbles=false
+mouseover @slotted path0=slotted len=9 related=blank composed=true bubbles=true
+mouseenter @h4 path0=h4 len=5 related=blank composed=false bubbles=false
+mouseenter @slotted path0=slotted len=9 related=blank composed=false bubbles=false
+pointermove @slotted path0=slotted len=9 related=null composed=true bubbles=true
+mousemove @slotted path0=slotted len=9 related=null composed=true bubbles=true
+pointerdown @slotted path0=slotted len=9 related=null composed=true bubbles=true
+mousedown @slotted path0=slotted len=9 related=null composed=true bubbles=true
+focus @slotted path0=slotted len=9 related=null composed=true bubbles=false
+focusin @slotted path0=slotted len=9 related=null composed=true bubbles=true
+pointerup @slotted path0=slotted len=9 related=null composed=true bubbles=true
+mouseup @slotted path0=slotted len=9 related=null composed=true bubbles=true
+click @slotted path0=slotted len=9 related=null composed=true bubbles=true
+== move_between_components
+pointerout @h1 path0=inner len=7 related=h2 composed=true bubbles=true
+pointerleave @h1 path0=h1 len=5 related=h2 composed=false bubbles=false
+pointerover @h2 path0=deep len=9 related=h1 composed=true bubbles=true
+pointerenter @h2 path0=h2 len=5 related=h1 composed=false bubbles=false
+mouseout @h1 path0=inner len=7 related=h2 composed=true bubbles=true
+mouseleave @h1 path0=h1 len=5 related=h2 composed=false bubbles=false
+mouseover @h2 path0=deep len=9 related=h1 composed=true bubbles=true
+mouseenter @h2 path0=h2 len=5 related=h1 composed=false bubbles=false
+pointermove @h2 path0=deep len=9 related=null composed=true bubbles=true
+mousemove @h2 path0=deep len=9 related=null composed=true bubbles=true
+pointerdown @h2 path0=deep len=9 related=null composed=true bubbles=true
+mousedown @h2 path0=deep len=9 related=null composed=true bubbles=true
+blur @h1 path0=inner len=7 related=h2 composed=true bubbles=false
+focusout @h1 path0=inner len=7 related=h2 composed=true bubbles=true
+focus @h2 path0=deep len=9 related=h1 composed=true bubbles=false
+focusin @h2 path0=deep len=9 related=h1 composed=true bubbles=true
+pointerup @h2 path0=deep len=9 related=null composed=true bubbles=true
+mouseup @h2 path0=deep len=9 related=null composed=true bubbles=true
+click @h2 path0=deep len=9 related=null composed=true bubbles=true
+== key_enter_in_component
+keydown @h1 path0=inner len=7 composed=true bubbles=true
+click @h1 path0=inner len=7 related=null composed=true bubbles=true
+app inner click target=inner phase=2
+app h1 click target=h1 phase=2
+keyup @h1 path0=inner len=7 composed=true bubbles=true
+== key_tab_in_component
+keydown @h1 path0=inner len=7 composed=true bubbles=true
+keyup @h1 path0=cb len=7 composed=true bubbles=true
+app active=h1 h1root=cb
+== focus_move_between_trees
+pointermove @h1 path0=cb len=7 related=null composed=true bubbles=true
+mousemove @h1 path0=cb len=7 related=null composed=true bubbles=true
+pointerdown @h1 path0=cb len=7 related=null composed=true bubbles=true
+mousedown @h1 path0=cb len=7 related=null composed=true bubbles=true
+pointerup @h1 path0=cb len=7 related=null composed=true bubbles=true
+mouseup @h1 path0=cb len=7 related=null composed=true bubbles=true
+click @h1 path0=cb len=7 related=null composed=true bubbles=true
+app h1 click target=h1 phase=2
+input @h1 path0=cb len=7 composed=true bubbles=true
+app h1 input h1
+pointerout @h1 path0=cb len=7 related=slotted composed=true bubbles=true
+pointerleave @h1 path0=h1 len=5 related=slotted composed=false bubbles=false
+pointerover @slotted path0=slotted len=9 related=h1 composed=true bubbles=true
+pointerenter @h4 path0=h4 len=5 related=h1 composed=false bubbles=false
+pointerenter @slotted path0=slotted len=9 related=h1 composed=false bubbles=false
+mouseout @h1 path0=cb len=7 related=slotted composed=true bubbles=true
+mouseleave @h1 path0=h1 len=5 related=slotted composed=false bubbles=false
+mouseover @slotted path0=slotted len=9 related=h1 composed=true bubbles=true
+mouseenter @h4 path0=h4 len=5 related=h1 composed=false bubbles=false
+mouseenter @slotted path0=slotted len=9 related=h1 composed=false bubbles=false
+pointermove @slotted path0=slotted len=9 related=null composed=true bubbles=true
+mousemove @slotted path0=slotted len=9 related=null composed=true bubbles=true
+pointerdown @slotted path0=slotted len=9 related=null composed=true bubbles=true
+mousedown @slotted path0=slotted len=9 related=null composed=true bubbles=true
+blur @h1 path0=cb len=7 related=slotted composed=true bubbles=false
+focusout @h1 path0=cb len=7 related=slotted composed=true bubbles=true
+focus @slotted path0=slotted len=9 related=h1 composed=true bubbles=false
+focusin @slotted path0=slotted len=9 related=h1 composed=true bubbles=true
+pointerup @slotted path0=slotted len=9 related=null composed=true bubbles=true
+mouseup @slotted path0=slotted len=9 related=null composed=true bubbles=true
+click @slotted path0=slotted len=9 related=null composed=true bubbles=true
+pointerout @slotted path0=slotted len=9 related=blank composed=true bubbles=true
+pointerleave @slotted path0=slotted len=9 related=blank composed=false bubbles=false
+pointerleave @h4 path0=h4 len=5 related=blank composed=false bubbles=false
+pointerover @blank path0=blank len=5 related=slotted composed=true bubbles=true
+pointerenter @blank path0=blank len=5 related=slotted composed=false bubbles=false
+mouseout @slotted path0=slotted len=9 related=blank composed=true bubbles=true
+mouseleave @slotted path0=slotted len=9 related=blank composed=false bubbles=false
+mouseleave @h4 path0=h4 len=5 related=blank composed=false bubbles=false
+mouseover @blank path0=blank len=5 related=slotted composed=true bubbles=true
+mouseenter @blank path0=blank len=5 related=slotted composed=false bubbles=false
+pointermove @blank path0=blank len=5 related=null composed=true bubbles=true
+mousemove @blank path0=blank len=5 related=null composed=true bubbles=true
+pointerdown @blank path0=blank len=5 related=null composed=true bubbles=true
+mousedown @blank path0=blank len=5 related=null composed=true bubbles=true
+blur @slotted path0=slotted len=9 related=null composed=true bubbles=false
+focusout @slotted path0=slotted len=9 related=null composed=true bubbles=true
+pointerup @blank path0=blank len=5 related=null composed=true bubbles=true
+mouseup @blank path0=blank len=5 related=null composed=true bubbles=true
+click @blank path0=blank len=5 related=null composed=true bubbles=true

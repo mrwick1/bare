@@ -374,7 +374,8 @@ impl<E: Eng> Dom<E> {
         self.ensure_ui_ext(it)?;
         let sc = self.page_offset();
         (ui.screen, ui.page, ui.view) = ((ui.x, ui.y), (ui.x + sc.0, ui.y + sc.1), true);
-        let ev = self.new_event_proto(it, ty, bubbles, cancelable, true, proto)?;
+        // `mouseenter`, `mouseleave` and their pointer twins are not composed (they stop at the shadow root); all other window events are.
+        let ev = self.new_event_proto(it, ty, bubbles, cancelable, !(ty.ends_with("enter") || ty.ends_with("leave")), proto)?;
         let rel = match related {
             Some(r) => self.wrap(it, r)?,
             None => E::null(),
@@ -417,7 +418,11 @@ impl<E: Eng> Dom<E> {
     /// `n` and its ancestors, inner first.
     fn chain(&self, n: Option<NodeId>) -> Vec<NodeId> {
         let doc = self.doc.borrow();
-        std::iter::successors(n, |&c| doc.parent(c)).collect()
+        if !doc.has_shadow_roots() {
+            return std::iter::successors(n, |&c| doc.parent(c)).collect();
+        }
+        // Through a slot, and from a shadow root to its host (a root is not an element: it is left out).
+        std::iter::successors(n, |&c| crate::browser_event_path::event_parent(&doc, c, true, c)).filter(|&c| !matches!(doc.data(c), NodeData::ShadowRoot)).collect()
     }
 
     fn body_or_root(&self, it: &mut E::Vm) -> R<E, NodeId> {
@@ -697,7 +702,8 @@ impl<E: Eng> Dom<E> {
 
     /// A trusted plain `Event` that bubbles (`input` of a checkbox, `change`).
     pub(crate) fn fire_plain(&self, it: &mut E::Vm, n: NodeId, ty: &str) -> R<E, bool> {
-        let ev = self.new_event(it, ty, true, false, true, None)?;
+        // `change` is not composed (Chrome): it stops at the shadow root of the control. `input` is.
+        let ev = self.new_event(it, ty, true, false, ty != "change", None)?;
         self.st.borrow_mut().events.get_mut(&ev).expect("just made").trusted = true;
         self.dispatch(it, Target::Node(n), ev)
     }
@@ -1176,12 +1182,26 @@ impl<E: Eng> Dom<E> {
         let root = self.doc.borrow().root();
         let nodes: Vec<NodeId> = {
             let doc = self.doc.borrow();
-            let (mut cur, mut depth, mut out) = (root, 0, Vec::new());
-            while let Some((c, d)) = nd::next_in(&doc, root, cur, depth) {
-                (cur, depth) = (c, d);
-                let candidate = ["a", "button", "input", "select", "textarea", "summary"].iter().any(|t| is_tag(&doc, c, t)) || attr(&doc, c, "tabindex").is_some() || attr(&doc, c, "contenteditable").is_some();
-                if candidate {
-                    out.push(c);
+            let candidate = |c| ["a", "button", "input", "select", "textarea", "summary"].iter().any(|t| is_tag(&doc, c, t)) || attr(&doc, c, "tabindex").is_some() || attr(&doc, c, "contenteditable").is_some();
+            let mut out = Vec::new();
+            if doc.has_shadow_roots() {
+                // Tab order follows the flat tree: a host gives its shadow tree, a slot the nodes that it takes.
+                let mut stack = vec![root];
+                while let Some(c) = stack.pop() {
+                    if candidate(c) {
+                        out.push(c);
+                    }
+                    let at = stack.len();
+                    stack.extend(doc.flat_children(c));
+                    stack[at..].reverse();
+                }
+            } else {
+                let (mut cur, mut depth) = (root, 0);
+                while let Some((c, d)) = nd::next_in(&doc, root, cur, depth) {
+                    (cur, depth) = (c, d);
+                    if candidate(c) {
+                        out.push(c);
+                    }
                 }
             }
             out

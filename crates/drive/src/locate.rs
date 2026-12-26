@@ -13,7 +13,10 @@
 //! `aria-hidden="true"`); `Found::hidden` counts them, so a failure can say "it is there, but hidden". A CSS locator keeps them: the
 //! action then refuses them as hidden.
 //!
-//! Gaps: locators do not look into shadow roots (the text of a shadow tree counts for its host); no `aria-owns`, no CSS `content`.
+//! Shadow trees: every locator looks into them (open and closed, as a snapshot does), a CSS selector too (`Page::query_all`), and the text of a
+//! shadow tree counts for its host. A `<label for>` finds its control in the tree of the control.
+//!
+//! Gaps: no `aria-owns`, no CSS `content`; `aria-labelledby` ids are looked up in the document tree only.
 
 use bare::control::Handle;
 use bare::page::Page;
@@ -146,9 +149,9 @@ pub(crate) fn find_in(page: &mut Page, loc: &Locator, css_scope: Option<&str>, r
             // The smallest elements only: drop each match that has a match inside it.
             let mut outer = HashSet::new();
             for (h, _) in &hits {
-                let mut up = doc.parent(h.node);
+                let mut up = doc.parent_or_host(h.node);
                 while let Some(p) = up.filter(|p| outer.insert(*p)) {
-                    up = doc.parent(p);
+                    up = doc.parent_or_host(p);
                 }
             }
             hits.into_iter().filter(|(h, _)| !outer.contains(&h.node)).collect()
@@ -555,7 +558,7 @@ impl<'a> Cx<'a> {
     fn labels(&self, n: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         if let Some(id) = self.attr(n, "id").filter(|id| !id.is_empty()) {
-            self.walk(self.doc.root(), &mut |c| {
+            self.walk(self.doc.tree_root(n), &mut |c| {
                 if self.tag(c) == "label" && self.attr(c, "for") == Some(id) {
                     out.push(c);
                 }

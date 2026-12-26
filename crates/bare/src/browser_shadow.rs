@@ -20,7 +20,7 @@
 //! `createElementNS` is not a host. A definition can disable shadow roots (`static disabledFeatures`); this is not built.
 //!
 //! `clonable`, `serializable` and `delegatesFocus` are stored and read back by their getters, and do nothing else: `cloneNode` of a host does not
-//! copy its root, there is no `getHTML`, and a shadow tree has no focus. Gate (`Error::Unsupported`, before anything changes): `slotAssignment: "manual"`;
+//! copy its root, and there is no `getHTML`. Gate (`Error::Unsupported`, before anything changes): `slotAssignment: "manual"`;
 //! its getter is fixed at `"named"`. Inserting a root as a node
 //! (`appendChild(root)` and so on) is `Unsupported` after the other insertion checks (the standard moves the children of a fragment).
 //!
@@ -29,17 +29,17 @@
 //! `HTMLSlotElement`, `assignedSlot` and `assignedNodes` are in `browser_slot.rs`. In a script, `:host`, `:host()` and `::slotted()` are good
 //! selectors that match nothing.
 //!
-//! What a shadow tree is NOT here (none of this is faked): no `getHTML`, `activeElement` or
-//! `styleSheets` on `ShadowRoot`, no declarative shadow DOM, no `slotchange` event, no focus in a shadow tree (its elements are not focusable areas) and no
+//! What a shadow tree is NOT here (none of this is faked): no `getHTML` or
+//! `styleSheets` on `ShadowRoot`, no declarative shadow DOM, no `slotchange` event, no `delegatesFocus` behavior and no
 //! script run from a shadow tree (the loader prepares only scripts whose light ancestors reach the document). `new ShadowRoot()` is an illegal constructor.
 //! Deviation: Chrome inserts a shadow root like a fragment (its children move); here it is `Unsupported`.
 //!
 //! Constructable style sheets and `adoptedStyleSheets` (document and shadow root) are in `browser_cssom.rs`.
 //!
-//! Events: a path walks the parent links, so an event that is not composed and starts in a shadow tree ends at its root, which is exactly the
-//! standard path. A COMPOSED event whose path would reach a root (the standard continues at the host and retargets `target`) is refused with
-//! `Unsupported` before any listener runs. This includes the events of the test driver (`Browser::dispatch`, `click`, ...), which are composed.
-//! Events that start in the light tree are unchanged.
+//! Events: a document with shadow roots uses the path of the DOM Standard (`browser_event_path.rs`): through an assigned slot, and from a
+//! shadow root to its host when the event is composed, with `target`, `relatedTarget` and `composedPath` for each entry. An event that is not
+//! composed and starts in a shadow tree ends at its root. The input of the window and the driver start at the innermost element, and focus
+//! works in a shadow tree (`activeElement` of the document and of a root retarget).
 
 use crate::eng::Eng;
 use crate::browser::*;
