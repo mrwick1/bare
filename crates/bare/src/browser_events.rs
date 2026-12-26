@@ -1,7 +1,8 @@
 //! Events of the browser host: `Event`, `EventTarget` and dispatch. See `browser.rs` for the design and the caps.
 //!
 //! Dispatch follows the DOM Standard: the path is the target, its ancestors, and `window` (when the tree root is the
-//! document and the type is not `load`). Capturing listeners run from the outside in, then the target (capturing
+//! document and the type is not `load`). A document that has shadow roots takes the path of `browser_event_path.rs` instead (slots, hosts,
+//! `target` and `relatedTarget` for each entry); a document without them keeps this plain path and makes no per-entry data. Capturing listeners run from the outside in, then the target (capturing
 //! listeners first, then the others), then bubbling listeners from the inside out when the event bubbles.
 //! `stopPropagation` is checked before each step, `stopImmediatePropagation` before each listener. The listener list
 //! is copied when a node's turn starts: a listener added during that turn waits, and one removed during it is skipped.
@@ -64,6 +65,7 @@ impl<E: Eng> Dom<E> {
             current: it.trace_value(E::null()),
             detail: it.trace_value(E::null()),
             path: Vec::new(),
+            shadow: None,
             time: self.now_ms(),
             related: it.trace_value(E::null()),
             is_focus: false,
@@ -102,32 +104,44 @@ impl<E: Eng> Dom<E> {
         (e.dispatching, e.stop, e.stop_imm, e.in_passive, e.phase) = (false, false, false, false, 0);
         it.store_value(&mut e.current, E::null());
         e.path.clear();
+        if let Some(sp) = e.shadow.take()
+            && sp.clear
+        {
+            it.store_value(&mut e.target, E::null());
+            it.store_value(&mut e.related, E::null());
+        }
         r.map(|_| not_canceled)
     }
 
     fn dispatch_inner(&self, it: &mut E::Vm, target: Target<E>, ev: E::Obj, ty: &str) -> R<E, ()> {
         let mut path = vec![target];
         let mut quiet = false;
+        let mut shadow = false;
         if let Target::Node(n) = target {
-            let doc = self.doc.borrow();
-            let mut cur = n;
-            while let Some(p) = doc.parent(cur) {
-                it.charge_o(1)?;
-                if path.len() > self.lim.max_tree_depth + 2 {
-                    return Err(self.lim("dom-path"));
+            let doc_ref = self.doc.borrow();
+            // A document with shadow roots takes the path of the standard (`browser_event_path.rs`); this one is the plain path.
+            if doc_ref.has_shadow_roots() {
+                drop(doc_ref);
+                let Some((p, ents, clear)) = self.shadow_path(it, n, ev, ty)? else { return Ok(()) };
+                path = p;
+                self.st.borrow_mut().events.get_mut(&ev).expect("event is registered").shadow = Some(Box::new(crate::browser_event_path::ShadowPath { ents, clear, cur: 0 }));
+                shadow = true;
+            } else {
+                let doc = doc_ref;
+                let mut cur = n;
+                while let Some(p) = doc.parent(cur) {
+                    it.charge_o(1)?;
+                    if path.len() > self.lim.max_tree_depth + 2 {
+                        return Err(self.lim("dom-path"));
+                    }
+                    path.push(Target::Node(p));
+                    cur = p;
                 }
-                path.push(Target::Node(p));
-                cur = p;
+                if cur == doc.root() && ty != "load" {
+                    path.push(Target::Window);
+                }
             }
-            if cur == doc.root() && ty != "load" {
-                path.push(Target::Window);
-            }
-            // The path ends at a shadow root. Not composed: that is the standard path. Composed: the standard goes on at the host and retargets, which
-            // this host does not do, so the event is refused before any listener runs (never a wrong path).
-            if doc.shadow_host(cur).is_some() && self.st.borrow().events[&ev].composed {
-                return Err(Fault::Unsupported("dispatch of a composed event across a shadow root (retargeting is not implemented)"));
-            }
-            quiet = !doc.has_on_name();
+            quiet = !self.doc.borrow().has_on_name();
         }
         let tv = self.target_value(it, target)?;
         let bubbles = {
@@ -142,6 +156,9 @@ impl<E: Eng> Dom<E> {
         if !quiet {
             crate::browser_handlers::sync_path_of(self, &path, ty);
         }
+        if shadow {
+            return self.fire_shadow(it, ev, ty, &path, bubbles);
+        }
         for &t in path[1..].iter().rev() {
             self.fire(it, ev, ty, t, 1, true)?;
         }
@@ -153,6 +170,27 @@ impl<E: Eng> Dom<E> {
             }
         }
         Ok(())
+    }
+
+    /// The capture pass and the bubble pass over a path with entry data. An entry with no listener is skipped before `target` is set for it.
+    #[inline(never)]
+    fn fire_shadow(&self, it: &mut E::Vm, ev: E::Obj, ty: &str, path: &[Target<E>], bubbles: bool) -> R<E, ()> {
+        let ats: Vec<bool> = self.st.borrow().events[&ev].shadow.as_ref().expect("a shadow path").ents.iter().map(|x| x.at).collect();
+        for i in (0..path.len()).rev() {
+            if self.st.borrow().listeners.contains_key(&path[i]) {
+                self.enter_entry(it, ev, i)?;
+                self.fire(it, ev, ty, path[i], if ats[i] { 2 } else { 1 }, true)?;
+            }
+        }
+        for i in 0..path.len() {
+            if !ats[i] && !bubbles || !self.st.borrow().listeners.contains_key(&path[i]) {
+                continue;
+            }
+            self.enter_entry(it, ev, i)?;
+            self.fire(it, ev, ty, path[i], if ats[i] { 2 } else { 3 }, false)?;
+        }
+        // The standard sets `target` for the entries with no listener too, so after the dispatch it is the outermost one (never a hidden node).
+        self.enter_entry(it, ev, path.len() - 1)
     }
 
     /// The listeners of `t` for this event, capturing or not, one turn.
@@ -681,7 +719,10 @@ pub(crate) fn stop_immediate_propagation<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, 
 }
 
 pub(crate) fn composed_path<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
-    let path = with_event(d, s, this, |e| e.path.clone())?;
+    let path = with_event(d, s, this, |e| match &e.shadow {
+        Some(sp) if !e.path.is_empty() => crate::browser_event_path::composed_path_of(&e.path, &sp.ents, sp.cur),
+        _ => e.path.clone(),
+    })?;
     let mut vals = Vec::with_capacity(path.len());
     for t in path {
         vals.push(d.target_local(s, t)?);

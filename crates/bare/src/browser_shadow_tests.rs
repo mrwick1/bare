@@ -612,39 +612,37 @@ fn events_that_are_not_composed_stop_at_the_root_and_never_reach_the_host() {
 }
 
 #[test]
-fn composed_dispatch_that_would_cross_a_root_is_refused_before_any_listener_runs() {
+fn composed_dispatch_crosses_a_root_and_retargets() {
     let mut b = browser();
     js(&mut b, "var host = document.createElement('div'), root = host.attachShadow({mode: 'open'}), leaf = root.appendChild(document.createElement('b')), log = []; document.body.appendChild(host);
-         ['leaf', 'root', 'host', 'document'].forEach(function (n) { var t = {leaf: leaf, root: root, host: host, document: document}[n]; t.addEventListener('c', function () { log.push(n); }); });");
-    for target in ["leaf", "root"] {
-        assert_eq!(js(&mut b, &format!("{target}.dispatchEvent(new Event('c', {{bubbles: true, composed: true}}))")), "unsupported", "{target}");
-        assert_eq!(js(&mut b, "log.length"), "0", "{target}");
-    }
-    // The event is not left dispatching, and an event that stays inside is fine; a composed event from the host (no root crossing) works.
-    assert_eq!(js(&mut b, "var e = new Event('c', {composed: true}); host.dispatchEvent(e); [log.join(), e.eventPhase, e.composedPath().length].join()"), "host,0,0");
-    assert_eq!(js(&mut b, "var e2 = new Event('c', {composed: true}); try { leaf.dispatchEvent(e2); } catch (x) {} 1"), "1");
+         ['leaf', 'root', 'host', 'document'].forEach(function (n) { var t = {leaf: leaf, root: root, host: host, document: document}[n]; t.addEventListener('c', function (e) { log.push(n + ':' + (e.target === host ? 'host' : e.target === leaf ? 'leaf' : e.target === root ? 'root' : '?')); }); });");
+    assert_eq!(js(&mut b, "leaf.dispatchEvent(new Event('c', {bubbles: true, composed: true})); log.join()"), "leaf:leaf,root:leaf,host:host,document:host");
+    // From the root itself the path goes on at the host too. A composed event from the host is the plain path.
+    assert_eq!(js(&mut b, "log = []; root.dispatchEvent(new Event('c', {bubbles: true, composed: true})); log.join()"), "root:root,host:host,document:host");
+    assert_eq!(js(&mut b, "log = []; var e = new Event('c', {composed: true}); host.dispatchEvent(e); [log.join(), e.eventPhase, e.composedPath().length].join()"), "host:host,0,0");
 }
 
 #[test]
-fn driver_dispatch_into_a_shadow_tree_is_refused_because_its_events_are_composed() {
+fn driver_click_into_a_shadow_tree_reaches_the_inner_element() {
     let mut b = browser();
-    js(&mut b, "var host = document.createElement('div'), root = host.attachShadow({mode: 'open'}), leaf = root.appendChild(document.createElement('button')); document.body.appendChild(host);");
+    js(&mut b, "var host = document.createElement('div'), root = host.attachShadow({mode: 'open'}), leaf = root.appendChild(document.createElement('button')), log = []; document.body.appendChild(host);
+         leaf.addEventListener('click', function () { log.push('leaf'); }); host.addEventListener('click', function (e) { log.push('host:' + (e.target === host)); });");
     let v = b.run_script("leaf").unwrap();
     let leaf = b.node(v).unwrap();
-    assert!(matches!(b.click(leaf), Err(Error::Unsupported(_))));
-    assert_eq!(js(&mut b, "document.activeElement === document.body"), "true");
+    b.click(leaf).unwrap();
+    assert_eq!(js(&mut b, "log.join()"), "leaf,host:true");
 }
 
 #[test]
-fn elements_in_a_shadow_tree_are_not_focusable() {
+fn elements_in_a_shadow_tree_are_focusable_and_active_element_retargets() {
     let mut b = browser();
     let out = js(
         &mut b,
         "var host = document.createElement('div'), root = host.attachShadow({mode: 'open'}), btn = root.appendChild(document.createElement('button')), log = [];
          document.body.appendChild(host); btn.addEventListener('focus', function () { log.push('focus'); }); btn.focus();
-         [document.activeElement === document.body, log.length].join()",
+         [document.activeElement === host, root.activeElement === btn, log.length].join()",
     );
-    assert_eq!(out, "true,0");
+    assert_eq!(out, "true,true,1");
 }
 
 #[test]

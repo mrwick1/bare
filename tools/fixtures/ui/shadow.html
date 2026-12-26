@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+body { margin: 0; font-size: 16px; }
+.h { position: absolute; left: 10px; width: 220px; display: block; }
+</style>
+</head>
+<body>
+<!-- Components with shadow trees: a button, a checkbox, a label, a link, a nested component, a slot. The log is taken at `window` (capture), so it
+     shows what a page sees: `target` is the host, `path0` is the innermost node of the open path. -->
+<x-one id="h1" class="h" style="top:10px; height:160px"></x-one>
+<x-two id="h2" class="h" style="top:200px; height:30px"></x-two>
+<x-three id="h4" class="h" style="top:250px; height:40px"><button id="slotted" type="button" style="width:200px; height:30px; margin:0; padding:0; box-sizing:border-box">Slotted</button></x-three>
+<div id="blank" style="position:absolute; left:10px; top:400px; width:200px; height:30px"></div>
+<script>
+window.__log = [];
+var types = ['pointerover','pointerenter','pointerdown','pointermove','pointerup','pointerout','pointerleave',
+  'mouseover','mouseenter','mousemove','mousedown','mouseup','mouseout','mouseleave','click',
+  'focus','blur','focusin','focusout','keydown','keyup','input','change'];
+function id(t) { return t === window ? 'window' : t === document ? 'document' : (t.id || t.nodeName.toLowerCase()); }
+types.forEach(function (t) {
+  window.addEventListener(t, function (e) {
+    var p = e.composedPath();
+    var s = t + ' @' + id(e.target) + ' path0=' + id(p[0]) + ' len=' + p.length;
+    if (e.relatedTarget !== undefined) s += ' related=' + (e.relatedTarget ? id(e.relatedTarget) : 'null');
+    window.__log.push(s + ' composed=' + e.composed + ' bubbles=' + e.bubbles);
+  }, true);
+});
+var c = 'position:absolute; left:0; margin:0; box-sizing:border-box; padding:0; width:200px;';
+function root(host, html) { var r = host.attachShadow({mode: 'open'}); r.innerHTML = html; return r; }
+root(document.getElementById('h1'),
+  '<button id="inner" type="button" style="' + c + ' top:0; height:30px">Inner</button>' +
+  '<input id="cb" type="checkbox" style="position:absolute; left:0; top:40px; margin:0; width:20px; height:20px">' +
+  '<label id="lbl" for="cb2" style="' + c + ' top:70px; height:20px; display:block">Label</label>' +
+  '<input id="cb2" type="checkbox" style="position:absolute; left:0; top:100px; margin:0; width:20px; height:20px">' +
+  '<a id="lnk" href="#clicked" style="' + c + ' top:130px; height:20px; display:block">Link</a>');
+var inner2 = root(document.getElementById('h2'), '<x-two id="h3" style="position:absolute; left:0; top:0; width:200px; height:30px; display:block"></x-two>');
+root(inner2.getElementById ? inner2.getElementById('h3') : inner2.querySelector('#h3'), '<button id="deep" type="button" style="' + c + ' top:0; height:30px">Deep</button>');
+root(document.getElementById('h4'), '<div id="wrap" style="padding:5px; background:#ccc"><slot></slot></div>');
+// Chrome sends `enter` and `leave` events only to elements that have a listener for them, so put one on every element, in every open tree.
+function deep(n) {
+  Array.prototype.forEach.call(n.querySelectorAll('*'), function (el) {
+    ['pointerenter','pointerleave','mouseenter','mouseleave'].forEach(function (t) { el.addEventListener(t, function () {}); });
+    if (el.shadowRoot) deep(el.shadowRoot);
+  });
+}
+deep(document);
+function q(sel) { var p = sel.split('>>>'), e = document.querySelector(p[0]); for (var i = 1; i < p.length; i++) e = e.shadowRoot.querySelector(p[i]); return e; }
+window.__q = q;
+function app(s) { window.__log.push('app ' + s); }
+q('#h1').addEventListener('click', function (e) { app('h1 click target=' + id(e.target) + ' phase=' + e.eventPhase); });
+q('#h1>>>#inner').addEventListener('click', function (e) { app('inner click target=' + id(e.target) + ' phase=' + e.eventPhase); });
+q('#h1>>>#inner').addEventListener('focus', function (e) { app('inner focus ' + id(e.target) + ' phase=' + e.eventPhase); });
+q('#h1').addEventListener('focus', function (e) { app('h1 focus ' + id(e.target) + ' phase=' + e.eventPhase); });
+q('#h1').addEventListener('change', function (e) { app('h1 change'); });
+q('#h1').addEventListener('input', function (e) { app('h1 input ' + id(e.target)); });
+function st() { var r = q('#h1').shadowRoot; app('active=' + id(document.activeElement) + ' h1root=' + (r.activeElement ? id(r.activeElement) : 'null')); }
+window.__st = st;
+</script>
+</body>
+</html>

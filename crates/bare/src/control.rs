@@ -170,6 +170,43 @@ impl<E: Eng> Browser<E> {
     }
 }
 
+impl<E: Eng> Browser<E> {
+    /// `query_all` that also looks into the shadow trees (open and closed: an agent sees what a snapshot shows). The list is in tree order,
+    /// where the shadow tree of a host comes before its light children. A page without shadow roots gives the plain answer.
+    pub fn query_all_deep(&mut self, selector: &str) -> crate::browser::R<E, Vec<NodeId>> {
+        let dom = self.dom.clone();
+        self.it.host_scope_o(|it| {
+            let root = dom.doc.borrow().root();
+            if !dom.doc.borrow().has_shadow_roots() {
+                return dom.query(it, root, selector, true);
+            }
+            let (mut roots, mut order) = (Vec::new(), std::collections::HashMap::new());
+            {
+                let doc = dom.doc.borrow();
+                let mut stack = vec![root];
+                while let Some(n) = stack.pop() {
+                    order.insert(n, order.len());
+                    let at = stack.len();
+                    stack.extend(doc.children(n));
+                    stack[at..].reverse();
+                    // The shadow tree is popped first: it comes before the light children of its host.
+                    if let Some(r) = doc.shadow_root(n) {
+                        roots.push(r);
+                        stack.push(r);
+                    }
+                }
+            }
+            let mut all = dom.query(it, root, selector, true)?;
+            for r in roots {
+                all.extend(dom.query(it, r, selector, true)?);
+            }
+            all.sort_by_key(|n| order.get(n).copied().unwrap_or(usize::MAX));
+            all.dedup();
+            Ok(all)
+        })
+    }
+}
+
 impl Page {
     /// The size of the window in pixels.
     pub fn size(&self) -> (u32, u32) {
@@ -237,14 +274,14 @@ impl Page {
         if self.history_go(delta) { Ok(()) } else { Err("no history to go to".into()) }
     }
 
-    /// The elements that match `selector` now.
+    /// The elements that match `selector` now, in the document and in its shadow trees (a locator reaches into components).
     pub fn query_all(&mut self, selector: &str) -> Result<Vec<Handle>, String> {
         let doc = self.doc_id();
         if self.browser().is_none() {
             return Err(self.no_document());
         }
         let b = self.browser().expect("checked");
-        match b.query_all(selector) {
+        match b.query_all_deep(selector) {
             Ok(list) => Ok(list.into_iter().map(|node| Handle { doc, node }).collect()),
             Err(AnyFault::New(Fault::Throw(_))) => Err(format!("the selector is not valid: {selector}")),
             Err(e) => Err(format!("the query failed: {e:?}")),
@@ -299,7 +336,7 @@ impl Page {
             if aria.and_then(|a| doc.attr(c, a)).is_some_and(|v| v.eq_ignore_ascii_case("true")) {
                 return true;
             }
-            cur = doc.parent(c);
+            cur = doc.parent_or_host(c);
         }
         false
     }
@@ -438,7 +475,7 @@ impl Page {
     fn reveal(&mut self, h: Handle, align: Align) -> bool {
         let moved = self.scroll_with(|g, s| {
             let mut n = h.node;
-            while g.client_rect(s, n).is_none() && let Some(p) = g.doc.parent(n) {
+            while g.client_rect(s, n).is_none() && let Some(p) = g.doc.parent_or_host(n) {
                 n = p;
             }
             g.reveal(s, n, align, align)

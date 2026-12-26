@@ -26,14 +26,18 @@ const SEL_STEPS: &str = include_str!("../../../tools/fixtures/ui/sel-steps.txt")
 const SEL_CHROME: &str = include_str!("../../../tools/fixtures/ui/chrome-sel.txt");
 const REACT_CHROME: &str = include_str!("../../../tools/fixtures/ui/chrome-react.txt");
 
-fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap()
 }
 
-fn browser(html: &str) -> Browser {
+pub(crate) fn browser(html: &str) -> Browser {
     let mut b = Browser::new(tree::parse(html), BrowserLimits::default(), EvalLimits { max_steps: 50_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
     b.use_virtual_clock_at(1000.0).unwrap();
     b.set_viewport(400.0, 800.0).unwrap();
+    // A page with links needs a document URL (the shadow page defines `__q`).
+    if html.contains("window.__q") {
+        b.set_document_url("http://localhost/shadow.html").unwrap();
+    }
     // The parser does not run scripts: run the one inline script of the page.
     if let Some((_, rest)) = html.split_once("<script>") {
         b.run_script(rest.split_once("</script>").unwrap().0).unwrap();
@@ -46,7 +50,12 @@ fn log(b: &mut Browser) -> String {
     b.it.display(v)
 }
 
+/// `A>>>B` is `document.querySelector(A).shadowRoot.querySelector(B)` (the page defines `__q`), so a step can name an element of a shadow tree.
 fn node(b: &mut Browser, sel: &str) -> bare_html::dom::NodeId {
+    if sel.contains(">>>") {
+        let v = b.run_script(&format!("__q({sel:?})")).unwrap();
+        return b.node(v).unwrap_or_else(|| panic!("no {sel}"));
+    }
     b.query(sel).unwrap().unwrap_or_else(|| panic!("no {sel}"))
 }
 
@@ -99,7 +108,7 @@ fn scenario(page: &str, steps: &[&str]) -> String {
 }
 
 /// Run every scenario of `steps` on `page` and compare each log with the Chrome one. Gives the number of scenarios.
-fn compare(page: &str, steps_src: &str, chrome_src: &str) -> usize {
+pub(crate) fn compare(page: &str, steps_src: &str, chrome_src: &str) -> usize {
     let mut chrome = std::collections::HashMap::new();
     let mut cur = String::new();
     for l in chrome_src.lines() {

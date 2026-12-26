@@ -18,6 +18,10 @@
 //! `focusin` is skipped when the element lost focus in its own `focus` listener. A transition that nests deeper than
 //! `MAX_DEPTH` ends the call with `Limit("dom-focus-depth")`. A fatal error stops the transition: no later event runs.
 //!
+//! Shadow trees: an element of a shadow tree is a focusable area when its host is connected (the walk goes through the hosts). The focus events
+//! cross the roots (`browser_event_path.rs`: hosts get `focus` and `blur` at target, `relatedTarget` retargets). `document.activeElement` and
+//! `ShadowRoot.activeElement` retarget the focused element.
+//!
 //! Focus fixup (HTML "focus fixup rule"): when the focused element is no longer a focusable area (removed from the
 //! document, disabled, `hidden`, `inert`, ...), the focused area is the viewport and `activeElement` is the body. No
 //! `blur` or `focusout` is fired. (Only the move of focus that follows, while the element is still connected, sends them to it: Chrome does.) The check runs when the focus state is read (`activeElement`, `focus`, `blur`, the
@@ -35,7 +39,7 @@
 //!
 //! Not modeled (gaps, none is faked): CSS-dependent rendering (`display:none`, `visibility:hidden`, `content-visibility`,
 //! zero-size boxes): the browser host has no cascade access, so author stylesheets and inline `style` never make an
-//! element unfocusable. Also absent: `iframe`, `area`, `audio`/`video` controls, scroll containers, shadow hosts and
+//! element unfocusable. Also absent: `iframe`, `area`, `audio`/`video` controls, scroll containers, the focus of a shadow host and
 //! `delegatesFocus`, `<dialog>` modality, `autofocus`, the `change` event of an uncommitted edit on blur, window
 //! `focus`/`blur`, `:focus` and `:focus-visible` matching, `FocusEvent.view`, selection and caret
 //! effects, Tab navigation, and focus following a click.
@@ -120,7 +124,8 @@ impl<E: Eng> Dom<E> {
                     _ => {}
                 }
             }
-            match doc.parent(cur) {
+            // A node of a shadow tree is a focusable area when its host is connected (the shadow-including ancestors).
+            match doc.parent_or_host(cur) {
                 Some(p) => (cur, below) = (p, Some(cur)),
                 None => break,
             }
@@ -275,11 +280,19 @@ pub(crate) fn blur<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _
 
 pub(crate) fn active_element<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.nd_s(s, this)?;
+    // `ShadowRoot.activeElement`: the focused element retargeted against the root, `null` when it is not in this tree.
+    if d.doc.borrow().shadow_host(n).is_some() {
+        let f = old::<E, _>(s, |it| d.current_focus(it))?;
+        let hit = f.map(|f| crate::browser_event_path::retarget(&d.doc.borrow(), f, Some(n))).filter(|&r| d.doc.borrow().tree_root(r) == n);
+        return d.wrap_opt_s(s, hit);
+    }
     // A frame document has no focus of its own: its body is the active element.
     if n != d.doc.borrow().root() && !matches!(d.data(n), bare_html::dom::NodeData::Document) {
         return Err(s.type_error("Illegal invocation"));
     }
     if n == d.doc.borrow().root() && let Some(f) = old::<E, _>(s, |it| d.current_focus(it))? {
+        // The host of the shadow tree that holds the focus, as the document sees it.
+        let f = crate::browser_event_path::retarget(&d.doc.borrow(), f, Some(n));
         return d.wrap_s(s, f);
     }
     let body = nd::body_s(d, s, this, a)?;

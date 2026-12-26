@@ -1,0 +1,52 @@
+# Scenarios of tools/fixtures/ui/shadow.html: real input on elements inside shadow trees. `==` starts a scenario; each runs on a fresh page.
+# `click A>>>B` clicks the element that `document.querySelector(A).shadowRoot.querySelector(B)` gives. Every scenario first clicks the blank area.
+== click_inner_button
+click #blank
+reset
+click #h1>>>#inner
+eval - __st()
+== click_checkbox
+click #blank
+reset
+click #h1>>>#cb
+== click_label_for
+click #blank
+reset
+click #h1>>>#lbl
+eval - __st()
+== click_link
+click #blank
+reset
+click #h1>>>#lnk
+eval - window.__log.push('hash=' + location.hash)
+== click_nested_deep
+click #blank
+reset
+click #h2>>>#h3>>>#deep
+== click_slotted
+click #blank
+reset
+click #slotted
+== move_between_components
+click #blank
+click #h1>>>#inner
+reset
+click #h2>>>#h3>>>#deep
+== key_enter_in_component
+click #blank
+eval - q('#h1>>>#inner').focus()
+reset
+key - Enter
+== key_tab_in_component
+click #blank
+eval - q('#h1>>>#inner').focus()
+reset
+key - Tab
+eval - __st()
+== focus_move_between_trees
+click #blank
+click #h1>>>#inner
+reset
+click #h1>>>#cb
+click #slotted
+click #blank
