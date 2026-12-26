@@ -14,6 +14,8 @@ mod analytic_tests;
 pub mod bars;
 pub mod canvas;
 #[cfg(test)]
+mod canvas_blur_tests;
+#[cfg(test)]
 mod canvas_radius_tests;
 pub mod display;
 pub mod effect;

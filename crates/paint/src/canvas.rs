@@ -178,34 +178,133 @@ fn mix(src: u32, dst: u32, a: u32) -> u32 {
     div255(src * a + dst * (255 - a))
 }
 
-/// `color` (`0xAARRGGBB`, not premultiplied) over the opaque pixel `d`.
-#[inline]
-/// Three box blurs of radius `h` over `line`, in place. `out` is a buffer for the result of each one.
-fn box3(line: &mut Vec<u32>, out: &mut Vec<u32>, h: usize) {
-    let n = line.len();
+/// Lanes of a band: the blur walks `BAND` lines (rows or columns) at once, so the sums of the lanes are one vector and a column pass reads memory in rows.
+const BAND: usize = 8;
+
+/// One sample of a band: four planes (one for each channel) of `BAND` lanes, each a value from 0 to 255 in 16 bits. Channel `k` of lane `b` is at `k * BAND + b`.
+const SAMPLE: usize = 4 * BAND;
+type Sample = [u16; SAMPLE];
+
+/// Three box blurs of radius `h` over the `n` samples of `line`, in place. `out` has the same length. A box is a running sum, with the sample past the
+/// edge counted as the edge sample. The result of a box is the sum, rounded, over the width: `reciprocal` makes the division a multiplication. A channel
+/// sum is below 2^26, so it fits 32 bits.
+fn box3(line: &mut Vec<Sample>, out: &mut Vec<Sample>, n: usize, h: usize) {
+    // The sums of a width up to 255 fit 16 bits (eight lanes in a vector); past that, they are 32 bits. A shift that the compiler knows makes the
+    // division a vector multiplication; the width past 4095 has a shift of its own.
+    if h < 128 {
+        box3_small(line, out, n, h)
+    } else if reciprocal((2 * h + 1) as u32).1 == 32 {
+        box3_by::<32>(line, out, n, h)
+    } else {
+        box3_by::<0>(line, out, n, h)
+    }
+}
+
+/// `box3` with the shift of `reciprocal` as `S`, or `0` when it is not 32.
+#[inline(always)]
+fn box3_by<const S: u32>(line: &mut Vec<Sample>, out: &mut Vec<Sample>, n: usize, h: usize) {
     let width = (2 * h + 1) as u32;
+    let (m, s) = reciprocal(width);
+    let s = if S == 0 { s } else { S };
     for _ in 0..3 {
-        out.clear();
-        let get = |i: isize| line[i.clamp(0, n as isize - 1) as usize];
-        let mut sum = [0u32; 4];
-        let add = |sum: &mut [u32; 4], p: u32, sign: bool| {
-            for (k, s) in sum.iter_mut().enumerate() {
-                let c = (p >> (8 * k)) & 0xff;
-                *s = if sign { *s + c } else { *s - c };
+        // The sums of the window at sample 0, with the rounding half already in: the edge sample counts `h + 1` times, and past the end the last one.
+        let mut sum = [width / 2; SAMPLE];
+        let mut add = |i: usize, times: usize| {
+            for j in 0..SAMPLE {
+                sum[j] += line[i][j] as u32 * times as u32;
             }
         };
-        for i in -(h as isize)..=h as isize {
-            add(&mut sum, get(i), true);
+        add(0, h + 1);
+        for i in 1..=h.min(n - 1) {
+            add(i, 1);
         }
-        for i in 0..n as isize {
-            out.push((0..4).fold(0, |p, k| p | ((sum[k] + width / 2) / width) << (8 * k)));
-            add(&mut sum, get(i + h as isize + 1), true);
-            add(&mut sum, get(i - h as isize), false);
+        if h >= n {
+            add(n - 1, h + 1 - n);
+        }
+        for i in 0..n {
+            let o = &mut out[i];
+            for j in 0..SAMPLE {
+                o[j] = ((sum[j] as u64 * m as u64) >> s) as u16;
+            }
+            let (new, old) = (&line[(i + h + 1).min(n - 1)], &line[i.saturating_sub(h)]);
+            for j in 0..SAMPLE {
+                sum[j] = sum[j] + new[j] as u32 - old[j] as u32;
+            }
         }
         std::mem::swap(line, out);
     }
 }
 
+/// The sums of the window at sample 0, with the rounding half already in: the edge sample counts `h + 1` times, and past the end the last one. Apart from
+/// `box3_small` so that the compiler keeps the sums as vectors in its loop.
+#[inline(never)]
+fn start_sums(line: &[Sample], n: usize, h: usize) -> Sample {
+    let mut sum = [h as u16; SAMPLE];
+    let mut add = |i: usize, times: usize| {
+        for j in 0..SAMPLE {
+            sum[j] += line[i][j] * times as u16;
+        }
+    };
+    add(0, h + 1);
+    for i in 1..=h.min(n - 1) {
+        add(i, 1);
+    }
+    if h >= n {
+        add(n - 1, h + 1 - n);
+    }
+    sum
+}
+
+/// The sums go up by `new` and down by `old`. Modulo 2^16 it is one step, with the same result as two. Apart from `box3_small` for the same reason as `start_sums`.
+#[inline(never)]
+fn slide(sum: &mut Sample, new: &Sample, old: &Sample) {
+    for j in 0..SAMPLE {
+        sum[j] = sum[j].wrapping_add(new[j].wrapping_sub(old[j]));
+    }
+}
+
+/// `box3` for a width up to 255 (`h` below 128): a sum, with the rounding half, is below 2^16 (`255 * 256 + 127`). The division is `small_reciprocal`:
+/// 16-bit lanes, so a vector has eight of them.
+#[inline(never)]
+fn box3_small(line: &mut Vec<Sample>, out: &mut Vec<Sample>, n: usize, h: usize) {
+    let width = (2 * h + 1) as u16;
+    let (m, l) = small_reciprocal(width);
+    for _ in 0..3 {
+        let mut sum = start_sums(line, n, h);
+        for i in 0..n {
+            for (o, &x) in out[i].iter_mut().zip(&sum) {
+                let t = ((x as u32 * m as u32) >> 16) as u16;
+                *o = (t + ((x - t) >> 1)) >> (l - 1);
+            }
+            let (new, old) = (&line[(i + h + 1).min(n - 1)], &line[i.saturating_sub(h)]);
+            slide(&mut sum, new, old);
+        }
+        std::mem::swap(line, out);
+    }
+}
+
+/// `(m, l)` so that `(t + ((x - t) >> 1)) >> (l - 1)`, with `t = x * m >> 16`, is `x / width` for every 16-bit `x`, `width` odd from 3 to 255. `l` is
+/// `ceil(log2(width))`, and `m` is `ceil(2^(16 + l) / width) - 2^16` (Granlund and Montgomery, "Division by invariant integers using multiplication", figure 4.1).
+/// A test checks every `x` for each width.
+pub(crate) fn small_reciprocal(width: u16) -> (u16, u32) {
+    let l = 16 - (width - 1).leading_zeros();
+    ((((1u32 << (16 + l)) + width as u32 - 1) / width as u32 - (1 << 16)) as u16, l)
+}
+
+/// `(m, s)` so that `x * m >> s` is `x / width` for every `x` below `256 * width`, `width` odd from 3 to 2^17 + 1. A sum of `width` bytes and half of
+/// `width` is below that. Let `m * width = 2^s + e`, with `0 <= e < width`: `m` is `ceil(2^s / width)`. Then `x * m / 2^s = x / width + x * e / (width * 2^s)`.
+/// The fraction of `x / width` is at most `(width - 1) / width`, so the result is right when the last term is below `1 / width`, that is `x * e < 2^s`.
+/// - Up to width 4095, `s` is 32 and `m` fits 32 bits: `x * e < 256 * width * width < 2^32`.
+/// - Above, `l` is `ceil(log2(width))` and `s` is `26 + l`: `x * e < 2^26 * 2^l`, and `x < 2^26`, `e < width <= 2^l` give `x * e < 2^s`. `m` is below 2^28.
+/// A test checks every threshold (each multiple of the width, and the value before it) for each width.
+#[inline]
+pub(crate) fn reciprocal(width: u32) -> (u32, u32) {
+    let s = if width < 4096 { 32 } else { 26 + (32 - (width - 1).leading_zeros()) };
+    ((((1u64 << s) + width as u64 - 1) / width as u64) as u32, s)
+}
+
+/// `color` (`0xAARRGGBB`, not premultiplied) over the opaque pixel `d`.
+#[inline]
 pub fn blend(color: u32, d: u32, a: u32) -> u32 {
     let r = mix(color >> 16 & 255, d >> 16 & 255, a);
     let g = mix(color >> 8 & 255, d >> 8 & 255, a);
@@ -536,22 +635,52 @@ impl<'a> Canvas<'a> {
         if r.is_empty() || h == 0 {
             return;
         }
-        let (w, stride) = ((r.x1 - r.x0) as usize, self.width as usize);
-        let mut line = Vec::new();
-        let mut out = Vec::new();
-        for y in r.y0..r.y1 {
-            let at = y as usize * stride + r.x0 as usize;
-            line.clear();
-            line.extend_from_slice(&self.pixels[at..at + w]);
-            box3(&mut line, &mut out, h);
-            self.pixels[at..at + w].copy_from_slice(&line);
+        let (w, hh, stride) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize, self.width as usize);
+        let mut line = vec![[0u16; SAMPLE]; w.max(hh)];
+        let mut out = line.clone();
+        // Channel `k` of the pixel `p` into lane `b`, and back.
+        let split = |sample: &mut Sample, b: usize, p: u32| (0..4).for_each(|k| sample[k * BAND + b] = (p >> (8 * k) & 0xff) as u16);
+        let join = |sample: &Sample, b: usize| (0..4).fold(0, |p, k| p | (sample[k * BAND + b] as u32) << (8 * k));
+        // A band of `BAND` rows: row `b` of the band is lane `b`.
+        for y0 in (r.y0..r.y1).step_by(BAND) {
+            let rows = BAND.min((r.y1 - y0) as usize);
+            for b in 0..rows {
+                let at = (y0 as usize + b) * stride + r.x0 as usize;
+                for (sample, &p) in line.iter_mut().zip(&self.pixels[at..at + w]) {
+                    split(sample, b, p);
+                }
+            }
+            box3(&mut line, &mut out, w, h);
+            for b in 0..rows {
+                let at = (y0 as usize + b) * stride + r.x0 as usize;
+                for (p, sample) in self.pixels[at..at + w].iter_mut().zip(&line) {
+                    *p = join(sample, b);
+                }
+            }
         }
-        for x in r.x0..r.x1 {
-            line.clear();
-            line.extend((r.y0..r.y1).map(|y| self.pixels[y as usize * stride + x as usize]));
-            box3(&mut line, &mut out, h);
-            for (y, &p) in (r.y0..r.y1).zip(&line) {
-                self.pixels[y as usize * stride + x as usize] = p;
+        // A band of `BAND` columns: sample `i` is the row `i`, lane `b` the column.
+        for x0 in (r.x0..r.x1).step_by(BAND) {
+            let cols = BAND.min((r.x1 - x0) as usize);
+            for (sample, y) in line.iter_mut().zip(r.y0..r.y1) {
+                let at = y as usize * stride + x0 as usize;
+                let mut px = [0u32; BAND];
+                px[..cols].copy_from_slice(&self.pixels[at..at + cols]);
+                for k in 0..4 {
+                    for b in 0..BAND {
+                        sample[k * BAND + b] = (px[b] >> (8 * k) & 0xff) as u16;
+                    }
+                }
+            }
+            box3(&mut line, &mut out, hh, h);
+            for (sample, y) in line.iter().zip(r.y0..r.y1) {
+                let at = y as usize * stride + x0 as usize;
+                let mut px = [0u32; BAND];
+                for k in 0..4 {
+                    for b in 0..BAND {
+                        px[b] |= (sample[k * BAND + b] as u32) << (8 * k);
+                    }
+                }
+                self.pixels[at..at + cols].copy_from_slice(&px[..cols]);
             }
         }
     }
