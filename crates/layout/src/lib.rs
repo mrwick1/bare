@@ -29,6 +29,10 @@ mod grid_subgrid_tests;
 pub mod shape_outside;
 #[cfg(test)]
 mod shape_outside_tests;
+pub mod face_tables;
+mod face_analysis;
+#[cfg(test)]
+mod face_analysis_work_tests;
 pub mod floats;
 // `pub mod` makes the module visible to other crates: `bare_layout::boxes`.
 pub mod font;
