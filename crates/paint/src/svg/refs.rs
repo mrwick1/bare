@@ -23,8 +23,8 @@ pub struct Server {
 pub enum Along {
     /// `x * a + y * b + c`.
     Line { a: f32, b: f32, c: f32 },
-    /// The distance from `(cx, cy)`, by the radii.
-    Round { cx: f32, cy: f32, rx: f32, ry: f32 },
+    /// The length of `(x - cx, y - cy)` times the matrix `m`.
+    Round { cx: f32, cy: f32, m: [f32; 4] },
 }
 
 impl<'a> On<'a> {
@@ -47,7 +47,7 @@ impl<'a> On<'a> {
         let top = self.find(url.strip_prefix('#')?, &["linearGradient", "radialGradient"])?;
         // A gradient takes what it does not say from the one that its `href` names.
         let mut chain = vec![top];
-        while let Some(next) = chain.last().and_then(|&n| attr(self.doc, n, "href").or_else(|| attr(self.doc, n, "xlink:href"))).and_then(|h| h.trim().strip_prefix('#')) {
+        while let Some(next) = chain.last().and_then(|&n| super::href(self.doc, n)).and_then(|h| h.trim().strip_prefix('#')) {
             match self.find(next, &["linearGradient", "radialGradient"]) {
                 Some(n) if !chain.contains(&n) && chain.len() < 8 => chain.push(n),
                 _ => break,
@@ -102,9 +102,13 @@ impl<'a> On<'a> {
         } else {
             let r = of("r", ((view.0 * view.0 + view.1 * view.1) / 2.0).sqrt(), 0.5);
             let (cx, cy) = map.at((of("cx", view.0, 0.5), of("cy", view.1, 0.5)));
-            // Exact for a scale along the axes, or a turn of a circle.
             let m = map.m;
-            Along::Round { cx, cy, rx: r * m[0].hypot(m[2]), ry: r * m[1].hypot(m[3]) }
+            let det = (m[0] * m[3] - m[1] * m[2]) * r;
+            if det == 0.0 {
+                Along::Line { a: 0.0, b: 0.0, c: 2.0 }
+            } else {
+                Along::Round { cx, cy, m: [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det] }
+            }
         };
         Some(Server { field, stops, repeat: get("spreadMethod").is_some_and(|v| v.trim() == "repeat") })
     }

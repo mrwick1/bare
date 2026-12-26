@@ -59,7 +59,7 @@ fn content(doc: &Document, styles: &Styles, layout: &Layout, n: NodeId, r: Rect)
         _ => 0.0,
     }.max(0.0));
     let bars = layout.bars.get(&(n.index() as u32)).copied().unwrap_or_default();
-    let bar = |on| if on { crate::block::SCROLLBAR } else { 0.0 };
+    let bar = |on| if on { crate::scroll::thickness(style) } else { 0.0 };
     (
         (r.w - border(Property::BorderLeftWidth) - border(Property::BorderRightWidth) - pad[1] - pad[3] - bar(bars.0)).max(0.0),
         (r.h - border(Property::BorderTopWidth) - border(Property::BorderBottomWidth) - pad[0] - pad[2] - bar(bars.1)).max(0.0),

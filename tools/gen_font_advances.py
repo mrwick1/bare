@@ -70,7 +70,8 @@ def advances(path):
     def advance(glyph):
         return struct.unpack_from(">H", data, hmtx + 4 * min(glyph, metrics - 1))[0]
 
-    return {cp: advance(g) for cp, g in sorted(cmap(data, t["cmap"][0]).items())}
+    # The invisible marks (word joiner, invisible operators) have no width, whatever the font says, as in Chrome.
+    return {cp: 0 if 0x2060 <= cp <= 0x2064 else advance(g) for cp, g in sorted(cmap(data, t["cmap"][0]).items())}
 
 
 def table(name, adv):

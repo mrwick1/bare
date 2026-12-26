@@ -74,6 +74,8 @@ pub enum Item {
     Fill { shape: u32, color: u32 },
     /// What is in `shapes[shape]` and not in `shapes[shape + 1]`: a round border.
     Ring { shape: u32, color: u32 },
+    /// A line of 1 px on the circle that fits in `r`: the marker of a list item.
+    Circle { r: IRect, color: u32 },
     /// The blurred shadow of a box. Outside: the shadow is `shapes[shape]`, and nothing goes inside `shapes[shape + 1]`. `inset`: the box is
     /// `shapes[shape]`, and the shadow is around the hole `shapes[shape + 1]`.
     Shadow { shape: u32, color: u32, sigma: f32, inset: bool },
@@ -147,7 +149,8 @@ pub struct DisplayList {
     /// The points of `Item::Stroke`.
     pub points: Vec<(f32, f32)>,
     /// The pictures of `Item::Image`. They are shared with the document: the list holds a count, not a copy.
-    pub images: Vec<bare_html::dom::Bitmap>,
+    /// True: its pixels stay sharp (`image-rendering: pixelated`).
+    pub images: Vec<(bare_html::dom::Bitmap, bool)>,
     /// The layers of `Item::Layer`.
     pub layers: Vec<crate::layer::Layer>,
     /// The gradients of `Item::Gradient`, and the colors of their stops.
@@ -245,8 +248,9 @@ enum Layer {
 /// (`bare_layout::block::MAX_DEPTH`). It keeps the recursion of `Builder::context` small.
 const MAX_DEPTH: usize = 400;
 
-/// The image in its content box. `place` gives the offset for the room that is left across and down (`object-position`).
-fn fitted_image(r: IRect, w: u32, h: u32, fit: Value, place: impl Fn(i32, i32) -> (i32, i32)) -> IRect {
+/// The image in its content box. `place` gives the offset for the room that is left across and down (`object-position`). Its sides go to
+/// the nearest pixels at the end, so that an image in the middle can be a pixel larger than its size.
+fn fitted_image(r: IRect, w: u32, h: u32, fit: Value, place: impl Fn(f32, f32) -> (f32, f32)) -> IRect {
     if w == 0 || h == 0 { return r; }
     let (bw, bh) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
     let contain = (bw / w as f32).min(bh / h as f32);
@@ -257,10 +261,13 @@ fn fitted_image(r: IRect, w: u32, h: u32, fit: Value, place: impl Fn(i32, i32) -
         Value::Keyword(Keyword::ScaleDown) => contain.min(1.0),
         _ => return r,
     };
-    let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
-    let (dx, dy) = place(bw as i32 - w, bh as i32 - h);
-    let (x, y) = (r.x0 + dx, r.y0 + dy);
-    IRect { x0: x, y0: y, x1: x + w, y1: y + h }
+    // Chrome keeps lengths in 1/64 pixel.
+    let unit = |v: f32| (v * 64.0 + 0.01).floor() / 64.0;
+    let (w, h) = (unit(w as f32 * scale), unit(h as f32 * scale));
+    let (dx, dy) = place(bw - w, bh - h);
+    let side = |v: f32| (v + 0.5).floor() as i32;
+    let (dx, dy) = (unit(dx), unit(dy));
+    IRect { x0: r.x0 + side(dx), y0: r.y0 + side(dy), x1: r.x0 + side(dx + w), y1: r.y0 + side(dy + h) }
 }
 
 impl DisplayList {
@@ -1516,7 +1523,8 @@ impl<'a> Builder<'a> {
             return;
         }
         let at = self.list.images.len() as u32;
-        self.list.images.push(bitmap.clone());
+        let sharp = matches!(style.picture(Property::ImageRendering), Value::Keyword(Keyword::Pixelated | Keyword::CrispEdges));
+        self.list.images.push((bitmap.clone(), sharp));
         // A video keeps its aspect ratio: `object-fit: contain` is its default (HTML, the rendering section).
         let fit = match style.get(Property::ObjectFit) {
             Value::Keyword(Keyword::Fill) if video => Value::Keyword(Keyword::Contain),
@@ -1525,7 +1533,7 @@ impl<'a> Builder<'a> {
         let at_place = if style.has(groups::BOX) { style.pictures().find(Property::ObjectPosition) } else { None };
         let fitted = fitted_image(r, bitmap.0, bitmap.1, fit, |w, h| match at_place {
             Some(v) => effects::placed(self.tree.styles, v, w, h),
-            None => (w / 2, h / 2),
+            None => (w / 2.0, h / 2.0),
         });
         // The corners of the box cut its content.
         let round = radii(self.tree.styles, style, border_box(f)).map(|s| {
@@ -1631,8 +1639,8 @@ impl<'a> Builder<'a> {
             Control::Check { radio: true } => {
                 let s = Shape::new(b, [(b.x1 - b.x0) as f32 / 2.0; 8]);
                 if checked {
-                    self.fill(false, s, blue);
-                    self.fill(false, s.inset(1, 1, 1, 1), light);
+                    self.fill(false, s, light);
+                    self.ring(s, 1, blue);
                     self.stroke(&[((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0)], 7.8 * k, blue);
                 } else {
                     self.fill(false, s, 0xffff_ffff);
@@ -1928,9 +1936,41 @@ impl<'a> Builder<'a> {
             return self.list.lines.push(Item::Layer { r: IRect { x0: x, y0: y, x1: x + w, y1: y + h }, at });
         }
         let Some((style, text)) = boxes::marker_of(&self.tree, f.node, number) else { return };
+        if let Some(symbol) = boxes::Symbol::of(&self.tree, f.node) {
+            return self.symbol(f, symbol, style);
+        }
         let at = self.list.text.len();
         self.list.text.push_str(&text);
         self.run(f, style, Metrics::of(style), at);
+    }
+
+    /// The shape of a list marker, as `TextFragmentPainter::PaintSymbol` of Chrome draws it.
+    fn symbol(&mut self, f: &Fragment, symbol: boxes::Symbol, style: &ComputedStyle) {
+        let color = match style.picture(Property::TextFillColor) {
+            Value::Color(c) => c,
+            _ => style.color(Property::TextColor),
+        };
+        let color = self.ink.unwrap_or(argb(color));
+        let (x, y, side) = symbol.ink(&Metrics::of(style));
+        let (x, y) = (f.rect.x + x, f.rect.y + y);
+        let r = IRect { x0: snap(x), y0: snap(y), x1: snap(x + side), y1: snap(y + side) };
+        if color >> 24 == 0 || r.is_empty() || (IRect { x0: r.x0 - 1, y0: r.y0 - 1, x1: r.x1 + 1, y1: r.y1 + 1 }).intersect(self.view).is_empty() {
+            return;
+        }
+        let at = self.list.points.len() as u32;
+        match symbol {
+            boxes::Symbol::Disc => self.fill(true, Shape::new(r, [side; 8]), color),
+            boxes::Symbol::Square => self.push(true, Item::Rect { r, color }),
+            boxes::Symbol::Circle => self.push(true, Item::Circle { r, color }),
+            boxes::Symbol::Open => {
+                self.list.points.extend([(x, y + 0.07 * side), (x + 0.5 * side, y + 0.93 * side), (x + side, y + 0.07 * side)]);
+                self.push(true, Item::Poly { at, n: 3, color, evenodd: false });
+            }
+            boxes::Symbol::Closed => {
+                self.list.points.extend([(x, y), (x + 0.86 * side, y + 0.5 * side), (x, y + side)]);
+                self.push(true, Item::Poly { at, n: 3, color, evenodd: false });
+            }
+        }
     }
 
     /// The item for the text that was just added at `at`. It drops the text again if nothing of it is on the canvas.
@@ -2176,9 +2216,11 @@ mod image_fit_tests {
     #[test]
     fn a_wide_image_is_centered_and_preserves_its_ratio() {
         let box_ = IRect { x0: 10, y0: 20, x1: 110, y1: 120 };
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Contain), |w, h| (w / 2, h / 2)), IRect { x0: 10, y0: 45, x1: 110, y1: 95 });
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Cover), |w, h| (w / 2, h / 2)), IRect { x0: -40, y0: 20, x1: 160, y1: 120 });
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Fill), |w, h| (w / 2, h / 2)), box_);
-        assert_eq!(fitted_image(box_, 20, 10, Value::Keyword(Keyword::ScaleDown), |w, h| (w / 2, h / 2)), IRect { x0: 50, y0: 65, x1: 70, y1: 75 });
+        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Contain), |w, h| (w / 2.0, h / 2.0)), IRect { x0: 10, y0: 45, x1: 110, y1: 95 });
+        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Cover), |w, h| (w / 2.0, h / 2.0)), IRect { x0: -40, y0: 20, x1: 160, y1: 120 });
+        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Fill), |w, h| (w / 2.0, h / 2.0)), box_);
+        assert_eq!(fitted_image(box_, 20, 10, Value::Keyword(Keyword::ScaleDown), |w, h| (w / 2.0, h / 2.0)), IRect { x0: 50, y0: 65, x1: 70, y1: 75 });
+        // 700 x 513.37 at -106.69 in Chrome: from -107 to 407.
+        assert_eq!(fitted_image(IRect { x0: 0, y0: 0, x1: 700, y1: 300 }, 1024, 751, Value::Keyword(Keyword::Cover), |w, h| (w / 2.0, h / 2.0)), IRect { x0: 0, y0: -107, x1: 700, y1: 407 });
     }
 }

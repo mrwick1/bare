@@ -1071,7 +1071,7 @@ fn collect(cx: &Cx, node: NodeId, lines: &[Lines; 2]) -> (Vec<Item>, Vec<NodeId>
                 // A run of text is an item, unless it is only spaces that go away. Its absolute boxes go on the lines.
                 let (mut real, mut at) = (false, Some(first));
                 while let Some(n) = at {
-                    real |= tree.kind(n) == Kind::Text && !tree.is_collapsible_space(n);
+                    real |= tree.kind(n) == Kind::Text && !tree.is_space(n);
                     at = if n == last { None } else { tree.box_next(n) };
                 }
                 if real {
@@ -1103,7 +1103,9 @@ fn fit_width(cx: &mut Cx, node: NodeId, area_w: f32, how: Align) -> (f32, f32, f
     let (ml, mr) = (margin(cx, Property::MarginLeft), margin(cx, Property::MarginRight));
     let (l0, r0) = (ml.unwrap_or(0.0), mr.unwrap_or(0.0));
     let fixed = style.get(Property::Width) != Value::Keyword(Keyword::Auto);
-    let w = if fixed || (how == Align::Stretch && ml.is_some() && mr.is_some()) {
+    let w = if !fixed && let Some(w) = block::picture_width(cx, node, (Some(area_w), None)) {
+        w
+    } else if fixed || (how == Align::Stretch && ml.is_some() && mr.is_some()) {
         widths(cx, node, style, area_w, bp).0
     } else {
         // Fit the content: its max-content width, but between its min-content width and the room.
@@ -1328,7 +1330,7 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
                 w = max.min(min.max(area_w));
                 l.x += (area_w - w) * shift_of(justify_items);
             }
-            let lines = inline::lines(cx, node, first, last, w, (0.0, 0.0));
+            let lines = inline::lines(cx, node, first, last, (w, None), (0.0, 0.0));
             l.h = lines.height;
             l.base = lines.baseline.filter(|_| lines.any);
         } else {
@@ -1508,13 +1510,13 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
     tmp.clear();
     cx.spare.push(tmp);
 
-    // 6. The absolute children that are no part of a run of text: at the start of the content box.
+    // 6. The absolute children that are no part of a run of text: in the content box (`flex::rest`).
     for &n in &g.statics {
         cx.fixed |= tree.position(n) == Keyword::Fixed;
         cx.waiting += 1;
         cx.statics += 1;
         let at = cx.out.len() as u32;
-        cx.out.push(Fragment { rect: crate::fragment::Rect { x: bp.left, y: bp.top, w: 0.0, h: 0.0 }, node: n, kind: FragmentKind::Static, end: at + 1 });
+        cx.out.push(Fragment { rect: crate::fragment::Rect { x: bp.left, y: bp.top, w: space.width, h: room.unwrap_or(total) }, node: n, kind: FragmentKind::Static, end: at + 1 });
     }
     Kids::of(total, baseline)
 }

@@ -4,6 +4,7 @@ use crate::{
     color::Color,
     tokenizer::{Token, Tokens, tokenize},
 };
+use crate::relative_color::{self, Channels};
 use color::{ColorSpaceTag as Space, DynamicColor, HueDirection};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -17,9 +18,44 @@ enum Node {
     Absolute(DynamicColor),
     Current,
     Mix { left: usize, right: usize, space: Space, hue: HueDirection, t: f32, alpha: f32 },
+    /// A color function with math in it. `from`: its origin color.
+    Channels { from: Option<usize>, channels: Channels },
 }
 
-pub fn is_function(name: &str) -> bool {
+const SPACES: [(&str, Space); 15] = [
+    ("srgb", Space::Srgb),
+    ("srgb-linear", Space::LinearSrgb),
+    ("lab", Space::Lab),
+    ("lch", Space::Lch),
+    ("oklab", Space::Oklab),
+    ("oklch", Space::Oklch),
+    ("hsl", Space::Hsl),
+    ("hwb", Space::Hwb),
+    ("display-p3", Space::DisplayP3),
+    ("a98-rgb", Space::A98Rgb),
+    ("prophoto-rgb", Space::ProphotoRgb),
+    ("rec2020", Space::Rec2020),
+    ("xyz-d65", Space::XyzD65),
+    ("xyz", Space::XyzD65),
+    ("xyz-d50", Space::XyzD50),
+];
+
+/// The color space with this name in lowercase.
+pub(crate) fn space(name: &str) -> Option<Space> {
+    SPACES.iter().find(|s| s.0 == name).map(|s| s.1)
+}
+
+pub fn name(space: Space) -> &'static str {
+    SPACES.iter().find(|s| s.1 == space).map_or("srgb", |s| s.0)
+}
+
+/// Is `name(` the start of a color that this file reads? `rest`: the text after the `(`. An `rgb()` or `hsl()` is one only with an origin
+/// color or with math in it.
+pub fn starts(name: &str, rest: &str) -> bool {
+    is_function(name) || (crate::color::is_function(name) && rest.bytes().find(|&b| matches!(b, b'(' | b')' | b'f' | b'F')).is_some_and(|b| b != b')'))
+}
+
+pub(crate) fn is_function(name: &str) -> bool {
     ["hwb", "lab", "lch", "oklab", "oklch", "color", "color-mix"].iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
@@ -72,6 +108,7 @@ fn parse(text: &str) -> Option<Expression> {
     enum Work {
         Parse(usize, usize),
         Mix(Space, HueDirection, f32, f32),
+        Channels(Channels),
     }
     let mut work = vec![Work::Parse(0, ts.len())];
     let mut roots = Vec::new();
@@ -85,6 +122,11 @@ fn parse(text: &str) -> Option<Expression> {
                 roots.push(nodes.len());
                 nodes.push(Node::Mix { left, right, space, hue, t, alpha });
             }
+            Work::Channels(channels) => {
+                let from = Some(roots.pop()?);
+                roots.push(nodes.len());
+                nodes.push(Node::Channels { from, channels });
+            }
             Work::Parse(start, end) => {
                 if start >= end {
                     return None;
@@ -96,6 +138,23 @@ fn parse(text: &str) -> Option<Expression> {
                     continue;
                 }
                 if !matches!(&ts[start].0, Token::Function(s) if s.eq_ignore_ascii_case("color-mix")) {
+                    if let Token::Function(name) = &ts[start].0
+                        && ends[start] + 1 == end
+                    {
+                        if matches!(&ts[start + 1].0, Token::Ident(s) if s.eq_ignore_ascii_case("from")) {
+                            let origin = start + 2;
+                            let rest = ends.get(origin)? + 1;
+                            work.push(Work::Channels(relative_color::read(name, true, ts.get(rest..end - 1)?)?));
+                            work.push(Work::Parse(origin, rest));
+                            continue;
+                        }
+                        if ts[start + 1..end - 1].iter().any(|t| matches!(t.0, Token::Function(_))) {
+                            let channels = relative_color::read(name, false, &ts[start + 1..end - 1])?;
+                            roots.push(nodes.len());
+                            nodes.push(Node::Channels { from: None, channels });
+                            continue;
+                        }
+                    }
                     let absolute = color::parse_color(&text[ts[start].1..ts[end - 1].2]).ok()?;
                     if !absolute.components.iter().all(|v| v.is_finite()) || !absolute.convert(Space::Oklch).components.iter().all(|v| v.is_finite()) {
                         return None;
@@ -131,23 +190,7 @@ fn parse(text: &str) -> Option<Expression> {
                 if intro != "in" {
                     return None;
                 }
-                let space = match space_name.as_str() {
-                    "srgb" => Space::Srgb,
-                    "srgb-linear" => Space::LinearSrgb,
-                    "lab" => Space::Lab,
-                    "lch" => Space::Lch,
-                    "oklab" => Space::Oklab,
-                    "oklch" => Space::Oklch,
-                    "hsl" => Space::Hsl,
-                    "hwb" => Space::Hwb,
-                    "display-p3" => Space::DisplayP3,
-                    "a98-rgb" => Space::A98Rgb,
-                    "prophoto-rgb" => Space::ProphotoRgb,
-                    "rec2020" => Space::Rec2020,
-                    "xyz" | "xyz-d65" => Space::XyzD65,
-                    "xyz-d50" => Space::XyzD50,
-                    _ => return None,
-                };
+                let space = space(space_name)?;
                 let hue = match tail {
                     [] => HueDirection::Shorter,
                     [direction, suffix] if suffix == "hue" && matches!(space, Space::Lch | Space::Oklch | Space::Hsl | Space::Hwb) => {
@@ -215,14 +258,11 @@ impl Expression {
     pub fn resolve(&self, current: Color) -> Color {
         let mut values = Vec::<DynamicColor>::with_capacity(self.nodes.len());
         for node in &self.nodes {
-            let value = match *node {
-                Node::Absolute(c) => c,
-                Node::Current => DynamicColor {
-                    cs: Space::Srgb,
-                    flags: Default::default(),
-                    components: [current.r as f32 / 255.0, current.g as f32 / 255.0, current.b as f32 / 255.0, current.a as f32 / 255.0],
-                },
-                Node::Mix { left, right, space, hue, t, alpha } => {
+            let value = match node {
+                &Node::Absolute(c) => c,
+                Node::Current => srgb(current),
+                Node::Channels { from, channels } => channels.color(from.map(|i| values[i])),
+                &Node::Mix { left, right, space, hue, t, alpha } => {
                     let mut mixed = values[left].interpolate(values[right], space, hue).eval(t);
                     mixed.components[3] *= alpha;
                     mixed
@@ -234,61 +274,19 @@ impl Expression {
     }
 }
 
-fn in_gamut(c: DynamicColor) -> bool {
-    c.components[..3].iter().all(|v| (0.0..=1.0).contains(v))
-}
-fn clipped(mut c: DynamicColor) -> DynamicColor {
-    for v in &mut c.components[..3] {
-        *v = v.clamp(0.0, 1.0);
-    }
-    c
+fn srgb(c: Color) -> DynamicColor {
+    DynamicColor { cs: Space::Srgb, flags: Default::default(), components: [c.r, c.g, c.b, c.a].map(|v| f32::from(v) / 255.0) }
 }
 
-fn delta(a: DynamicColor, b: DynamicColor) -> f32 {
-    let a = a.convert(Space::Oklab);
-    let b = b.convert(Space::Oklab);
-    a.components[..3].iter().zip(&b.components[..3]).map(|(x, y)| (x - y).powi(2)).sum::<f32>().sqrt()
+/// The colors between `a` and `b` in the space of a gradient, at equal steps, without `a` and `b`.
+pub fn between(a: Color, b: Color, mix: crate::gradient::Mix, steps: usize) -> impl Iterator<Item = Color> {
+    let line = srgb(a).interpolate(srgb(b), mix.0, mix.1);
+    (1..steps).map(move |i| paint(line.eval(i as f32 / steps as f32)))
 }
 
-// CSS Color 4 local-MINDE binary search in OKLCH. Delta E uses Euclidean Oklab.
+/// Chrome cuts what is out of sRGB channel by channel. The mapping of CSS Color 4 (less chroma) gives other pixels.
 fn paint(color: DynamicColor) -> Color {
-    let mut rgb = color.convert(Space::Srgb);
-    if !in_gamut(rgb) {
-        let origin = color.convert(Space::Oklch);
-        let light = origin.components[0];
-        if light >= 1.0 {
-            rgb.components[..3].fill(1.0);
-        } else if light <= 0.0 {
-            rgb.components[..3].fill(0.0);
-        } else {
-            let (mut min, mut max, mut min_in_gamut) = (0.0, origin.components[1], true);
-            let mut mapped = clipped(rgb);
-            if delta(mapped, origin) >= 0.02 {
-                while max - min > 0.0001 {
-                    let chroma = (min + max) / 2.0;
-                    let mut candidate = origin;
-                    candidate.components[1] = chroma;
-                    let candidate_rgb = candidate.convert(Space::Srgb);
-                    if min_in_gamut && in_gamut(candidate_rgb) {
-                        min = chroma;
-                        continue;
-                    }
-                    mapped = clipped(candidate_rgb);
-                    let delta = delta(mapped, candidate);
-                    if delta < 0.02 {
-                        if 0.02 - delta < 0.0001 {
-                            break;
-                        }
-                        min_in_gamut = false;
-                        min = chroma;
-                    } else {
-                        max = chroma;
-                    }
-                }
-            }
-            rgb = mapped;
-        }
-    }
+    let rgb = color.convert(Space::Srgb);
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     Color { r: byte(rgb.components[0]), g: byte(rgb.components[1]), b: byte(rgb.components[2]), a: byte(rgb.components[3]) }
 }

@@ -11,8 +11,10 @@ head, link, meta, script, style, title, base, template, area, datalist, param, s
 noscript { display: none !important }
 
 li { display: list-item }
+details > summary:first-of-type { display: list-item; list-style: disclosure-closed inside }
+details[open] > summary:first-of-type { list-style-type: disclosure-open }
 table { display: table; box-sizing: border-box; border-spacing: 2px; border-color: gray }
-caption { display: table-caption; text-align: center }
+caption { display: table-caption; text-align: -webkit-center }
 colgroup { display: table-column-group }
 col { display: table-column }
 thead { display: table-header-group }
@@ -57,7 +59,7 @@ pre, code, kbd, samp, tt, listing, plaintext, xmp { font-family: monospace }
 b, strong, th { font-weight: bold }
 i, em, cite, var, dfn, address { font-style: italic }
 th { text-align: center }
-center { text-align: center }
+center { text-align: -webkit-center }
 u, ins { text-decoration-line: underline }
 s, strike, del { text-decoration-line: line-through }
 a:link { color: #0000ee; text-decoration-line: underline }

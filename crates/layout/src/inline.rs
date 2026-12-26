@@ -455,13 +455,13 @@ fn inline_box(cx: &Cx, node: NodeId, width: f32) -> Inline {
 
 /// Lay out the run `first..=last` of the children of `block` in lines `width` pixels wide. The fragments are relative to
 /// the top-left of the first line: the caller moves them. `bfc`: where that top-left is in the BFC, for the floats.
-pub fn lines(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, bfc: (f32, f32)) -> Lines {
+pub fn lines(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, (width, height): (f32, Option<f32>), bfc: (f32, f32)) -> Lines {
     let mut narrow = 0.0;
     if cx.tree.style(block).has(groups::FLOW) {
         narrow = balance(cx, block, first, last, width, bfc);
     }
-    if cx.tree.styles.wrapping() { lines_with::<true>(cx, block, first, last, width, bfc, narrow) }
-    else { lines_with::<false>(cx, block, first, last, width, bfc, narrow) }
+    if cx.tree.styles.wrapping() { lines_with::<true>(cx, block, first, last, (width, height), bfc, narrow) }
+    else { lines_with::<false>(cx, block, first, last, (width, height), bfc, narrow) }
 }
 
 /// The most lines of a block that `text-wrap: balance` makes even. Chrome stops at 6 for a block that it can not do faster.
@@ -481,7 +481,7 @@ fn balance(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, 
     }
     let (marker, at) = (cx.marker.take(), cx.out.len());
     let mut count = |narrow: f32| {
-        let l = if tree.styles.wrapping() { lines_with::<true>(cx, block, first, last, width, bfc, narrow) } else { lines_with::<false>(cx, block, first, last, width, bfc, narrow) };
+        let l = if tree.styles.wrapping() { lines_with::<true>(cx, block, first, last, (width, None), bfc, narrow) } else { lines_with::<false>(cx, block, first, last, (width, None), bfc, narrow) };
         cx.out.truncate(at);
         l.count
     };
@@ -498,7 +498,7 @@ fn balance(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, 
     lo
 }
 
-fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, bfc: (f32, f32), narrow: f32) -> Lines {
+fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, (width, height): (f32, Option<f32>), bfc: (f32, f32), narrow: f32) -> Lines {
     let tree = cx.tree;
     let strut = reach(cx, block);
     let own = tree.style(block);
@@ -507,6 +507,9 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         Value::Keyword(side @ (Keyword::Start | Keyword::End)) => {
             if (side == Keyword::End) != (own.get(Property::Direction) == Value::Keyword(Keyword::Rtl)) { Keyword::Right } else { Keyword::Left }
         }
+        Value::Keyword(Keyword::WebkitCenter) => Keyword::Center,
+        Value::Keyword(Keyword::WebkitRight) => Keyword::Right,
+        Value::Keyword(Keyword::WebkitLeft) => Keyword::Left,
         Value::Keyword(k) => k,
         _ => Keyword::Left,
     };
@@ -654,7 +657,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
             }
             Event::Atomic(node) => {
                 b.commit();
-                let item = atomic(b.cx, node, b.width);
+                let item = atomic(b.cx, node, b.width, height);
                 b.pending_w += item.w;
                 b.pending.push(Item::Atomic(Box::new(item)));
                 b.pending_content = true;
@@ -664,7 +667,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
             }
             Event::Float(node) => {
                 // Not a break opportunity: the unit that waits stays as it is.
-                let item = atomic(b.cx, node, b.width);
+                let item = atomic(b.cx, node, b.width, height);
                 let left = tree.style(node).get(Property::Float) == Value::Keyword(Keyword::Left);
                 let used = b.x + b.pending_w;
                 if used == 0.0 || item.w <= b.avail - used + 0.01 {
@@ -694,6 +697,11 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 b.commit();
                 b.content = true;
                 b.end_line();
+                // A `<br>` with `clear` puts the next line below the floats.
+                if let (l, r) = clear_sides(b.cx.tree.style(node)) && (l || r) && let Some(y) = b.cx.floats.clear(l, r) && y > b.bfc.1 + b.y {
+                    b.y = y - b.bfc.1;
+                    b.band();
+                }
                 flow = Flow::new();
                 if WRAPS { b.pending_word_start = true; }
             }
@@ -815,12 +823,12 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         }
         self.cx.marker = None;
         let number = self.cx.number;
-        let Some((w, style)) = marker_size(self.cx, item, number) else { return };
+        let Some((w, _, (before, after), style)) = marker_size(self.cx, item, number) else { return };
         let m = Metrics::of(style);
         let h = m.ascent + m.descent;
         let fragment = Fragment { rect: Rect { x: 0.0, y: 0.0, w, h }, node: item, kind: FragmentKind::Marker { number }, end: 1 };
-        self.pending.push(Item::Atomic(Box::new(Atomic { fragments: vec![fragment], x: self.pending_w, w, h, baseline: m.ascent, margin_left: 0.0, margin_top: 0.0, align: Align::Shift(0.0), shift: 0.0, root: NONE })));
-        self.pending_w += w;
+        self.pending.push(Item::Atomic(Box::new(Atomic { fragments: vec![fragment], x: self.pending_w, w: before + w + after, h, baseline: m.ascent, margin_left: before, margin_top: 0.0, align: Align::Shift(0.0), shift: 0.0, root: NONE })));
+        self.pending_w += before + w + after;
         self.pending_content = true;
         self.commit();
     }
@@ -1517,7 +1525,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
 
 /// Lay out an atomic inline (`inline-block`) for a line `cb` pixels wide. With `width: auto` it is as wide as its content,
 /// but not wider than the line: "shrink to fit" (CSS 2.1, 10.3.9).
-fn atomic(cx: &mut Cx, node: NodeId, cb: f32) -> Atomic {
+fn atomic(cx: &mut Cx, node: NodeId, cb: f32, height: Option<f32>) -> Atomic {
     let style = cx.tree.style(node);
     let (border, padding) = border_padding(cx, style, cb);
     let bp = border.horizontal() + padding.horizontal();
@@ -1525,8 +1533,10 @@ fn atomic(cx: &mut Cx, node: NodeId, cb: f32) -> Atomic {
     let (ml, mr) = (margin(Property::MarginLeft), margin(Property::MarginRight));
     let (w, _, _) = block::widths(cx, node, style, cb, bp);
     let width = if style.get(Property::Width) == Value::Keyword(Keyword::Auto) {
-        let (min, max) = intrinsic::sizes(cx, node);
-        let fit = max.min(min.max(cb - ml - mr - bp));
+        let fit = block::picture_width(cx, node, (Some(cb), height)).unwrap_or_else(|| {
+            let (min, max) = intrinsic::sizes(cx, node);
+            max.min(min.max(cb - ml - mr - bp))
+        });
         // `min-width` and `max-width` still apply.
         let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
         let content = |v: f32| if border_box { (v - bp).max(0.0) } else { v };
@@ -1543,7 +1553,7 @@ fn atomic(cx: &mut Cx, node: NodeId, cb: f32) -> Atomic {
     // A marker of a list item around this inline-block goes on the line, not inside the inline-block.
     let done = if cx.depth < MAX_DEPTH {
         cx.depth += 1;
-        let done = block::sized(cx, node, Space { width: cb, height: None }, Some((width, ml, mr)), None, Pos::default());
+        let done = block::sized(cx, node, Space { width: cb, height }, Some((width, ml, mr)), None, Pos::default());
         cx.depth -= 1;
         done
     } else {
@@ -1587,26 +1597,33 @@ fn moved(cx: &Cx, block: NodeId, mut node: NodeId) -> (f32, f32) {
     (x, y)
 }
 
-/// How wide the marker of a list item is, with the space after it, and its style. `None` when it has none.
-fn marker_size<'a>(cx: &Cx<'a>, item: NodeId, number: i32) -> Option<(f32, &'a bare_css::cascade::ComputedStyle)> {
+/// How wide the marker of a list item is, how far its left edge is from the text when it is outside, the room before and after it when it is
+/// inside, and its style. `None` when it has none.
+fn marker_size<'a>(cx: &Cx<'a>, item: NodeId, number: i32) -> Option<(f32, f32, (f32, f32), &'a bare_css::cascade::ComputedStyle)> {
     let style = cx.tree.style(item);
     if style.has(groups::LIST)
         && let Some((_, (w, _))) = crate::boxes::marker_image(&cx.tree, style)
     {
-        return Some((w as f32 + 7.0, style));
+        let w = w as f32;
+        return Some((w, w + 7.0, (0.0, 7.0), style));
     }
     let (style, text) = crate::boxes::marker_of(&cx.tree, item, number)?;
     let m = Metrics::of(style);
-    Some((m.px(font::width(m.face, &text)), style))
+    if let Some(symbol) = crate::boxes::Symbol::of(&cx.tree, item) {
+        let (w, left, inside) = symbol.room(&m);
+        return Some((w, left, inside, style));
+    }
+    let w = m.px(font::width(m.face, &text));
+    Some((w, w, (0.0, 0.0), style))
 }
 
 /// The marker of a list item, on the first line inside it: outside the line, to its left, on the baseline.
 fn marker(cx: &mut Cx, item: NodeId, x: f32, baseline: f32) {
-    let Some((w, style)) = marker_size(cx, item, cx.number) else { return };
+    let Some((w, left, _, style)) = marker_size(cx, item, cx.number) else { return };
     let m = Metrics::of(style);
     // In an `rtl` item it is at the right. `x` is the left of the line: the width of the item is not known here, so it stays at the left.
     let at = cx.out.len() as u32;
-    cx.out.push(Fragment { rect: Rect { x: x - w, y: baseline - m.ascent, w, h: m.ascent + m.descent }, node: item, kind: FragmentKind::Marker { number: cx.number }, end: at + 1 });
+    cx.out.push(Fragment { rect: Rect { x: x - left, y: baseline - m.ascent, w, h: m.ascent + m.descent }, node: item, kind: FragmentKind::Marker { number: cx.number }, end: at + 1 });
 }
 
 /// The marker of a list item with no line inside: at the top, outside the content box. `dx`, `dy`: the border and padding.
@@ -1890,8 +1907,8 @@ mod tests {
     fn list_marker_on_the_first_line() {
         let (_, layout) = run("<ul><li>x</li></ul>", "");
         let marker = layout.fragments.iter().find(|f| matches!(f.kind, Kind::Marker { .. })).unwrap();
-        // `• ` is two letters (19.2px), left of the content box of the `li` (8 + 40), on the first line.
-        assert_eq!(marker.rect, Rect { x: 48.0 - 19.2, y: 16.0, w: 19.2, h: 22.0 });
+        // The disc has a box of 8 px with 11 px after it, left of the content box of the `li` (8 + 40), on the first line, as in Chrome.
+        assert_eq!(marker.rect, Rect { x: 29.0, y: 16.0, w: 8.0, h: 22.0 });
     }
 
     #[test]

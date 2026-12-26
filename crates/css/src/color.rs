@@ -13,7 +13,7 @@
 //!   Saturation and lightness are percents.
 //!
 //! Modern absolute colors and two-operand mixes use `modern_color`.
-//! Relative colors and system colors are not supported.
+//! `relative_color` reads the functions with math or an origin color. System colors are not supported.
 //! A style that uses them is dropped like any value that we do not know.
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
@@ -165,7 +165,7 @@ fn to_byte(v: f32) -> u8 {
 }
 
 /// `120deg`, `0.5turn`, `1rad`, `100grad` in degrees.
-fn angle_degrees(value: f32, unit: &str) -> Option<f32> {
+pub(crate) fn angle_degrees(value: f32, unit: &str) -> Option<f32> {
     let k = match &*unit.to_ascii_lowercase() {
         "deg" => 1.0,
         "grad" => 0.9,
@@ -353,9 +353,8 @@ mod modern_tests {
     }
 
     #[test]
-    fn gamut_mapping_matches_css_reference_instead_of_channel_clipping() {
-        // CSS Color 4 canvas-srgb-gamut-mapping WPT: local-MINDE results, within one byte.
-        for (text, expected) in [("oklch(90% 0.35 0)", [255u8, 200, 220]), ("oklch(40% 0.35 210)", [0, 84, 98])] {
+    fn a_color_out_of_srgb_is_cut_as_in_chrome() {
+        for (text, expected) in [("oklch(90% 0.35 0)", [255u8, 50, 213]), ("oklch(40% 0.35 210)", [0, 95, 172]), ("color(display-p3 0 1 0)", [0, 255, 0]), ("oklch(0.75 0.25 60)", [255, 119, 0])] {
             let c = parsed(text).unwrap();
             for (actual, expected) in [c.r, c.g, c.b].into_iter().zip(expected) {
                 assert!(actual.abs_diff(expected) <= 1, "{text}: {c:?}");
@@ -391,7 +390,7 @@ mod modern_tests {
 
     #[test]
     fn malformed_modern_colors_do_not_become_transparent() {
-        for text in ["color-mix(in srgb, red -1%, blue)", "color-mix(in srgb, red 101%, blue)", "color-mix(in srgb longer hue, red, blue)", "oklch(from red l c h)", "color(--profile 1 0 0)"] {
+        for text in ["color-mix(in srgb, red -1%, blue)", "color-mix(in srgb, red 101%, blue)", "color-mix(in srgb longer hue, red, blue)", "color(--profile 1 0 0)"] {
             assert_eq!(parsed(text), None, "{text}");
         }
     }

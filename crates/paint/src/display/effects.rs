@@ -22,7 +22,7 @@ pub(crate) fn atoms(styles: &Styles, v: Value) -> Option<&[Atom]> {
 
 /// The offset of `object-position` in the room of `w` by `h` pixels that is left.
 #[inline(never)]
-pub(super) fn placed(styles: &Styles, v: Value, w: i32, h: i32) -> (i32, i32) {
+pub(super) fn placed(styles: &Styles, v: Value, w: f32, h: f32) -> (f32, f32) {
     let one;
     let list = match v {
         Value::Length(l) => {
@@ -35,10 +35,10 @@ pub(super) fn placed(styles: &Styles, v: Value, w: i32, h: i32) -> (i32, i32) {
         }
         v => atoms(styles, v).unwrap_or(&[]),
     };
-    let Some([x, y]) = bare_css::rare::place(list) else { return (w / 2, h / 2) };
-    let at = |(a, end): (Atom, bool), room: i32| {
-        let d = a.px(room as f32).unwrap_or(0.0);
-        (if end { room as f32 - d } else { d }).round() as i32
+    let Some([x, y]) = bare_css::rare::place(list) else { return (w / 2.0, h / 2.0) };
+    let at = |(a, end): (Atom, bool), room: f32| {
+        let d = a.px(room).unwrap_or(0.0);
+        if end { room - d } else { d }
     };
     (at(x, w), at(y, h))
 }

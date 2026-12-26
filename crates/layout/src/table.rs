@@ -830,7 +830,7 @@ fn run_layout(cx: &mut Cx, parent: NodeId, first: NodeId, last: NodeId, width: f
     let (mut y, mut baseline) = (0.0f32, None);
     let lines = |cx: &mut Cx, a: NodeId, b: NodeId, y: &mut f32, baseline: &mut Option<f32>| {
         let from = cx.out.len();
-        let l = inline::lines(cx, parent, a, b, width, (0.0, *y));
+        let l = inline::lines(cx, parent, a, b, (width, None), (0.0, *y));
         if l.any {
             fragment::shift(&mut cx.out, from, 0.0, *y);
             if baseline.is_none() {

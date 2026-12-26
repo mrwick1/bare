@@ -573,7 +573,7 @@ keywords! {
     TableHeaderGroup => "table-header-group", TableFooterGroup => "table-footer-group", TableColumn => "table-column", TableColumnGroup => "table-column-group",
     TableCaption => "table-caption", Flex => "flex", InlineFlex => "inline-flex", Grid => "grid",
     InlineGrid => "inline-grid", Left => "left", Right => "right", Both => "both",
-    Center => "center", Justify => "justify", Start => "start", End => "end", InlineStart => "inline-start", InlineEnd => "inline-end",
+    Center => "center", WebkitLeft => "-webkit-left", WebkitRight => "-webkit-right", WebkitCenter => "-webkit-center", Justify => "justify", Start => "start", End => "end", InlineStart => "inline-start", InlineEnd => "inline-end",
     Visible => "visible", Hidden => "hidden", Collapse => "collapse", Solid => "solid",
     Dashed => "dashed", Dotted => "dotted", Double => "double", Groove => "groove",
     Ridge => "ridge", Inset => "inset", Outset => "outset", Pre => "pre",
@@ -1140,12 +1140,12 @@ impl Parts {
                 Token::Percentage(v) => Part::Percent(v),
                 Token::Dimension { value, unit, .. } => length(value, &unit).map_or(Part::Bad, Part::Length),
                 Token::Delim('/') => Part::Slash,
-                Token::Function(name) if color::is_function(&name) => color::parse_function(&name, &mut tokens).map_or(Part::Bad, Part::Color),
-                Token::Function(name) if crate::modern_color::is_function(&name) => match crate::modern_color::read(&name, &mut tokens) {
+                Token::Function(name) if crate::modern_color::starts(&name, tokens.rest()) => match crate::modern_color::read(&name, &mut tokens) {
                     None => Part::Bad,
                     Some(expr) if !expr.dependent() => Part::Color(expr.resolve(Color::BLACK)),
                     Some(expr) => { let i = side.deferred.len() as u32; side.deferred.push(Deferred::Color(expr)); Part::ColorExpr(i) }
                 },
+                Token::Function(name) if color::is_function(&name) => color::parse_function(&name, &mut tokens).map_or(Part::Bad, Part::Color),
                 Token::Function(name) if calc::is_calc(&name) || calc::is_math(&name) => read_calc(&name, &mut tokens, &mut side.calcs),
                 Token::Function(name) => picture_function(&name, &mut tokens, side),
                 Token::Url(address) => Part::Url(crate::urls::intern(address.trim())),
@@ -1361,7 +1361,8 @@ pub(crate) fn length(value: f32, unit: &str) -> Option<Length> {
         // The cap height of the same fonts (`OS/2` `sCapHeight` 714 of 1000).
         Some(Length::Em(value * 0.714))
     } else if is("ch") {
-        Some(Length::Em(value * 0.5))
+        // The `0` of Noto Sans is 572 of 1000 wide.
+        Some(Length::Em(value * 0.572))
     } else {
         Option::None
     }
@@ -2173,7 +2174,7 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         WhiteSpace => one_of(part, &[K::Normal, K::Nowrap, K::Pre, K::PreWrap, K::PreLine, K::BreakSpaces]),
         OverflowWrap => one_of(part, &[K::Normal, K::Anywhere, K::BreakWord]),
         WordBreak => one_of(part, &[K::Normal, K::BreakAll]),
-        TextAlign => one_of(part, &[K::Left, K::Right, K::Center, K::Justify, K::Start, K::End]),
+        TextAlign => one_of(part, &[K::Left, K::Right, K::Center, K::Justify, K::Start, K::End, K::WebkitLeft, K::WebkitRight, K::WebkitCenter]),
         TextDecoration => one_of(part, &[K::None, K::Underline, K::Overline, K::LineThrough]),
         TextTransform => one_of(part, &[K::None, K::Uppercase, K::Lowercase, K::Capitalize]),
         ListStyleType => one_of(part, &[K::None, K::Disc, K::Circle, K::Square, K::Decimal]),

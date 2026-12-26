@@ -1,7 +1,7 @@
 //! The drawing of an inline `<svg>` (SVG 2): `path`, `line`, `polyline`, `polygon`, `rect`, `circle`, `ellipse` and `g`, with
 //! `fill` and `stroke` (colors, from the cascade) and `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`,
 //! `stroke-dasharray` and `stroke-dashoffset` (a style sheet, the `style` attribute or the attributes, taken from the shape or the nearest element above it). The `viewBox` maps to the box of the
-//! element with `preserveAspectRatio` at its default (`xMidYMid meet`). The `transform` attribute (`matrix`, `translate`, `scale`,
+//! element as its `preserveAspectRatio` says. The `transform` attribute (`matrix`, `translate`, `scale`,
 //! `rotate`, `skewX`, `skewY`) applies to an element and all inside it. A stroke under a skew or an unequal scale keeps one width: the
 //! square root of the area scale.
 //!
@@ -20,11 +20,13 @@
 //!
 //! `look.rs` says where a value comes from, and `refs.rs` has the gradients, the markers, the clips and the masks.
 //!
-//! Not built: `use`, `textPath`, a style on a `tspan`, `image`, `pattern`, SVG filters, `preserveAspectRatio` other than the default, a unit
-//! other than `px`, `%` or none.
+//! `uses.rs` has `use` and an inner `<svg>`.
+//!
+//! Not built: `textPath`, a style on a `tspan`, `image`, `pattern`, SVG filters, a unit other than `px`, `%` or none.
 
 mod look;
 mod refs;
+mod uses;
 
 use crate::display::argb;
 pub(crate) use look::{id_of, id_of_number, order_of};
@@ -72,10 +74,19 @@ fn attr<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
     doc.find_atom(name).and_then(|a| doc.attr(node, a))
 }
 
-/// A number with an optional `px`.
+/// The address of an element. `xlink:href` is in a namespace when the parser of a page or of XML made it.
+fn href(doc: &Document, node: NodeId) -> Option<&str> {
+    attr(doc, node, "href").or_else(|| doc.find_attr_qname(node, "xlink:href").and_then(|a| doc.attr(node, a)))
+}
+
+/// The absolute units, in pixels.
+const UNITS: [(&str, f32); 6] = [("px", 1.0), ("mm", 96.0 / 25.4), ("cm", 96.0 / 2.54), ("in", 96.0), ("pt", 96.0 / 72.0), ("pc", 16.0)];
+
+/// A number with an optional absolute unit, in pixels.
 fn num(v: &str) -> Option<f32> {
     let v = v.trim();
-    v.strip_suffix("px").unwrap_or(v).trim_end().parse::<f32>().ok().filter(|n| n.is_finite())
+    let (v, k) = UNITS.iter().find_map(|&(u, k)| Some((v.strip_suffix(u)?, k))).unwrap_or((v, 1.0));
+    v.trim_end().parse::<f32>().ok().map(|n| n * k).filter(|n| n.is_finite())
 }
 
 /// A length attribute. `of`: what a percent is of.
@@ -125,12 +136,18 @@ fn fade(c: u32, k: f32) -> Option<u32> {
     (a > 0).then_some(a << 24 | c & 0xff_ffff)
 }
 
-/// Where the user space of the `<svg>` `root` is in the pixel box `(x, y, w, h)`: the `viewBox` fitted in the box.
+/// Where the user space of the `<svg>` `root` is in the pixel box `(x, y, w, h)`: the `viewBox` fitted in the box as `preserveAspectRatio` says.
 fn root_map(doc: &Document, root: NodeId, (x, y, w, h): (f32, f32, f32, f32)) -> Map {
     match view_box(doc, root) {
         Some((vx, vy, vw, vh)) => {
-            let s = (w / vw).min(h / vh);
-            Map::new([s, 0.0, 0.0, s, x + (w - vw * s) / 2.0 - vx * s, y + (h - vh * s) / 2.0 - vy * s])
+            let (sx, sy) = (w / vw, h / vh);
+            let how = attr(doc, root, "preserveAspectRatio").map_or("", str::trim);
+            if how == "none" {
+                return Map::new([sx, 0.0, 0.0, sy, x - vx * sx, y - vy * sy]);
+            }
+            let s = if how.ends_with("slice") { sx.max(sy) } else { sx.min(sy) };
+            let part = |min: &str, max: &str| if how.contains(min) { 0.0 } else if how.contains(max) { 1.0 } else { 0.5 };
+            Map::new([s, 0.0, 0.0, s, x + (w - vw * s) * part("xMin", "xMax") - vx * s, y + (h - vh * s) * part("YMin", "YMax") - vy * s])
         }
         None => Map::new([1.0, 0.0, 0.0, 1.0, x, y]),
     }
@@ -299,7 +316,7 @@ fn walk(on: &On<'_>, node: NodeId, map: Map, opacity: f32, out: Out<'_>, buf: &m
             continue;
         }
         // A `display:none` element has no style, and nothing inside it is drawn.
-        let Some(style) = on.style(child) else { continue };
+        let Some(style) = on.look(child) else { continue };
         let map = on.matrix::<NativeMath>(child, map);
         let ends = if cut { on.open(child, map, out) } else { Some(0) };
         let Some(ends) = ends else { continue };
@@ -315,14 +332,17 @@ fn element(on: &On<'_>, child: NodeId, style: &ComputedStyle, map: Map, opacity:
     let doc = on.doc;
     let opacity = opacity
         * match style.get(Property::Opacity) {
-            Value::Number(n) if n < 1.0 => n,
+            Value::Number(n) if n < 1.0 && on.via[0].is_none() => n,
             _ => attr(doc, child, "opacity").and_then(alpha).unwrap_or(1.0),
         };
     let name = doc.element_name(child);
-    if name == "g" {
-        return walk(on, child, map, opacity, out, buf);
+    match name {
+        "g" | "a" => return walk(on, child, map, opacity, out, buf),
+        "use" => return uses::draw(on, child, map, opacity, out, buf),
+        "svg" => return uses::nested(on, child, map, opacity, out, buf),
+        _ => {}
     }
-    let (fill, stroke) = paint_of(style);
+    let (fill, stroke) = on.paint(child, style);
     let of = |name, p| on.nearest(child, name, p).and_then(Given::alpha).unwrap_or(1.0) * opacity;
     // A uniform scale and a move keep letters in one color as text: the glyph cache draws them, crisp. Any other matrix and any other paint
     // draws their outlines.
@@ -1097,36 +1117,48 @@ fn file_size(doc: &Document, root: NodeId) -> Option<(u32, u32)> {
 /// `<svg>` (see above), at the size of the file. The file is put in a page and painted twice, on white and on black: the difference of
 /// the two gives the alpha of each pixel. `None` for a file that is too long, has no `<svg>` or has a side over `MAX_SIDE`.
 pub fn bitmap(text: &str) -> Option<(u32, u32, Vec<u32>)> {
-    let (doc, size) = parse_file(text)?;
+    let (doc, size, _) = parse_file(text)?;
     Some((size.0, size.1, raster(doc, size)))
+}
+
+/// The pixels of `bitmap` at another size. A file with no `viewBox` stretches; one with a `viewBox` fits as its `preserveAspectRatio` says.
+pub fn bitmap_at(text: &str, (w, h): (u32, u32)) -> Vec<u32> {
+    let Some((mut doc, size, root)) = parse_file(text) else { return Vec::new() };
+    if (w, h) != size {
+        if view_box(&doc, root).is_none() {
+            doc.set_attr(root, "viewBox", &format!("0 0 {} {}", size.0, size.1));
+            doc.set_attr(root, "preserveAspectRatio", "none");
+        }
+        let style = format!("{};width:{w}px!important;height:{h}px!important", attr(&doc, root, "style").unwrap_or(""));
+        doc.set_attr(root, "style", &style);
+    }
+    raster(doc, (w, h))
 }
 
 /// `bitmap` without its pixels: the size, and whether the file is one that `bitmap` accepts. The pixels come from `bitmap` when they are read.
 pub fn bitmap_size(text: &str) -> Option<(u32, u32)> {
-    parse_file(text).map(|(_, size)| size)
+    parse_file(text).map(|(_, size, _)| size)
 }
 
-/// The page of an SVG file, and the size of its picture.
-fn parse_file(text: &str) -> Option<(Document, (u32, u32))> {
+/// The page of an SVG file, the size of its picture and its `<svg>`.
+fn parse_file(text: &str) -> Option<(Document, (u32, u32), NodeId)> {
     if text.len() > MAX_FILE {
         return None;
     }
     // The XML prolog and the doctype are not HTML: the page starts at the element.
     let svg = &text[text.find("<svg")?..];
     let doc = bare_html::tree::parse(&format!("<body style=\"margin:0;font-size:0;line-height:0\">{svg}"));
-    let size = {
-        let svg = doc.find_atom("svg")?;
-        let mut stack = vec![doc.root()];
-        let root = loop {
-            let n = stack.pop()?;
-            if matches!(doc.data(n), NodeData::Element { name, .. } if *name == svg) {
-                break n;
-            }
-            stack.extend(doc.children(n));
-        };
-        file_size(&doc, root)?
+    let svg = doc.find_atom("svg")?;
+    let mut stack = vec![doc.root()];
+    let root = loop {
+        let n = stack.pop()?;
+        if matches!(doc.data(n), NodeData::Element { name, .. } if *name == svg) {
+            break n;
+        }
+        stack.extend(doc.children(n));
     };
-    Some((doc, size))
+    let size = file_size(&doc, root)?;
+    Some((doc, size, root))
 }
 
 /// The pixels of the page of an SVG file. One page for both pictures: style, layout and display list are made once. Only the color under the shapes changes.

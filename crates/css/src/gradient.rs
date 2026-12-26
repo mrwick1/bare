@@ -7,12 +7,18 @@ use crate::calc::{self, Linear};
 use crate::color::{self, Color};
 use crate::tokenizer::{Token, Tokens};
 use crate::values::Length;
+use ::color::{ColorSpaceTag as Space, HueDirection};
 use std::hash::{Hash, Hasher};
+
+/// `in oklch longer hue`.
+pub type Mix = (Space, HueDirection);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gradient {
     pub form: Form,
     pub repeating: bool,
+    /// The color space of the mix. `None`: sRGB.
+    pub mix: Option<Mix>,
     /// Two or more colors, with the hints between them.
     pub stops: Vec<Stop>,
 }
@@ -73,7 +79,7 @@ impl Hash for Gradient {
                 at.iter().for_each(|l| lin(l, h));
             }
         }
-        self.repeating.hash(h);
+        (self.repeating, self.mix.map(|m| (m.0 as u8, m.1 as u8))).hash(h);
         for s in &self.stops {
             (s.at.is_some(), s.color.map(|c| [c.r, c.g, c.b, c.a]), s.hint).hash(h);
             if let Some(l) = &s.at {
@@ -163,6 +169,8 @@ pub(crate) fn read(name: &str, tokens: &mut Tokens<'_>) -> Option<Gradient> {
         return None;
     };
     let (mut args, mut arg, mut ok) = (Vec::<Vec<Atom>>::new(), Vec::new(), true);
+    // With a modern color, the mix is in Oklab (CSS Color 4, 12.1).
+    let mut mix = None;
     while let Some(token) = tokens.next() {
         let atom = match token {
             Token::Whitespace => continue,
@@ -185,11 +193,14 @@ pub(crate) fn read(name: &str, tokens: &mut Tokens<'_>) -> Option<Gradient> {
                 "turn" => Some(Atom::Angle(value * 360.0)),
                 _ => crate::values::length(value, &unit).map(|l| Atom::Pos(linear(l))),
             },
-            Token::Function(f) if color::is_function(&f) => color::parse_function(&f, tokens).map(|c| Atom::Color(Some(c))),
-            Token::Function(f) if crate::modern_color::is_function(&f) => {
+            Token::Function(f) if crate::modern_color::starts(&f, tokens.rest()) => {
+                if crate::modern_color::is_function(&f) && !f.eq_ignore_ascii_case("hwb") {
+                    mix = Some((Space::Oklab, HueDirection::Shorter));
+                }
                 // A color that needs the element (`color-mix()` with `currentcolor`) is `currentcolor` (a gap, as in `box-shadow`).
                 crate::modern_color::read(&f, tokens).map(|e| Atom::Color((!e.dependent()).then(|| e.resolve(Color::BLACK))))
             }
+            Token::Function(f) if color::is_function(&f) => color::parse_function(&f, tokens).map(|c| Atom::Color(Some(c))),
             Token::Function(f) if calc::is_calc(&f) || calc::is_math(&f) => crate::values::read_linear(&f, tokens).map(Atom::Pos),
             Token::Function(_) | Token::OpenParen | Token::OpenSquare | Token::OpenCurly => {
                 crate::values::skip_block(tokens);
@@ -207,22 +218,33 @@ pub(crate) fn read(name: &str, tokens: &mut Tokens<'_>) -> Option<Gradient> {
         return None;
     }
     // The first argument is the direction or the shape when it has no color.
-    let prelude = if args[0].iter().any(|a| matches!(a, Atom::Color(_))) { Vec::new() } else { args.remove(0) };
+    let mut prelude = if args[0].iter().any(|a| matches!(a, Atom::Color(_))) { Vec::new() } else { args.remove(0) };
+    mix = space(&mut prelude)?.or(mix).filter(|m| m.0 != Space::Srgb);
     let form = form(kind, prelude)?;
     let stops = stops(kind, &args)?;
-    Some(Gradient { form, repeating, stops })
+    Some(Gradient { form, repeating, mix, stops })
+}
+
+/// Take `in oklab` or `in oklch longer hue` out of the prelude. The outer `None`: not valid.
+fn space(atoms: &mut Vec<Atom>) -> Option<Option<Mix>> {
+    let word = |a: Option<&Atom>| if let Some(Atom::Word(w)) = a { w.clone() } else { String::new() };
+    let Some(i) = atoms.iter().position(|a| matches!(a, Atom::Word(w) if w == "in")) else { return Some(None) };
+    let space = crate::modern_color::space(&word(atoms.get(i + 1)))?;
+    let hue = match word(atoms.get(i + 2)).as_str() {
+        "shorter" => Some(HueDirection::Shorter),
+        "longer" => Some(HueDirection::Longer),
+        "increasing" => Some(HueDirection::Increasing),
+        "decreasing" => Some(HueDirection::Decreasing),
+        _ => None,
+    };
+    if hue.is_some() && !(word(atoms.get(i + 3)) == "hue" && matches!(space, Space::Lch | Space::Oklch | Space::Hsl | Space::Hwb)) {
+        return None;
+    }
+    atoms.drain(i..if hue.is_some() { i + 4 } else { i + 2 });
+    Some(Some((space, hue.unwrap_or_default())))
 }
 
 fn form(kind: Kind, mut atoms: Vec<Atom>) -> Option<Form> {
-    // `in oklab`, `in oklch longer hue`: the color space of the mix. We mix in sRGB (a gap).
-    if let Some(i) = atoms.iter().position(|a| matches!(a, Atom::Word(w) if w == "in")) {
-        let hue = |a: Option<&Atom>| matches!(a, Some(Atom::Word(w)) if matches!(w.as_str(), "shorter" | "longer" | "increasing" | "decreasing"));
-        if !matches!(atoms.get(i + 1), Some(Atom::Word(_))) {
-            return None;
-        }
-        let end = if hue(atoms.get(i + 2)) { i + 4 } else { i + 2 };
-        atoms.drain(i..end.min(atoms.len()));
-    }
     let word = |a: &Atom| if let Atom::Word(w) = a { Some(w.clone()) } else { None };
     let middle = [percent(50.0), percent(50.0)];
     // `at x y` ends the prelude of a radial and of a conic gradient.

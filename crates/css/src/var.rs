@@ -33,6 +33,30 @@ pub struct CustomDecl {
     pub important: bool,
 }
 
+impl CustomDecl {
+    /// A `var()` that names no custom property (`var(-x)`) makes the declaration not valid, so an earlier one stays.
+    #[inline]
+    pub(crate) fn add(list: &mut Vec<CustomDecl>, name: &str, text: &str, important: bool) {
+        if !text.contains("var(") || named(text) {
+            list.push(CustomDecl { name: name.into(), text: text.into(), important });
+        }
+    }
+}
+
+/// Does each `var(` in the text have a name that starts with `--`?
+fn named(text: &str) -> bool {
+    let mut at = 0;
+    while let Some(i) = find_fn(text.as_bytes(), at, b"var(") {
+        at = i + 4;
+        let rest = text[at..].trim_start();
+        // A comment before the name is rare: it is not looked into.
+        if !rest.starts_with("--") && !rest.starts_with("/*") {
+            return false;
+        }
+    }
+    true
+}
+
 /// The most that a value can have after the `var()` are replaced. A value that is longer is not good. This keeps
 /// `--a: var(--b) var(--b); --b: var(--c) var(--c); ...` from using all the memory.
 const MAX_LEN: usize = 64 * 1024;

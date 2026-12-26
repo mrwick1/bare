@@ -1121,16 +1121,36 @@ pub fn bounds(segs: &[Seg]) -> Option<[f32; 4]> {
 
 /// Fill `segs` into `mask` (`w` by `h` bytes, all 0). Every point is inside the mask.
 pub fn fill(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
+    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: false });
+}
+
+/// Does Skia fill a mask of this size at once? A bigger one it fills row by row, with a little other rounding.
+pub fn is_small(w: usize, h: usize) -> bool {
+    w <= 32 && w.next_multiple_of(4) * h <= 1024
+}
+
+/// What is known about a shape when its mask leaves out equal rows and columns.
+pub struct Whole {
+    /// The rows of the shape.
+    pub h: usize,
+    /// `is_small` of the shape.
+    pub small: bool,
+    /// The outline turns only one way.
+    pub convex: bool,
+}
+
+/// `fill`, with the numbers of the whole shape.
+pub fn fill_as(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Whole) {
+    let Whole { h: rows, small, convex } = whole;
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return;
     }
-    let small = w <= 32 && w.next_multiple_of(4) * h <= 1024;
     if small && w >= 3 {
         if let Some(r) = as_rect(segs) {
             return fill_rect(r, mask, w, h);
         }
     }
-    let convex = is_convex(segs);
+    let convex = convex || is_convex(segs);
     let mut list: Vec<Edge> = Vec::with_capacity(segs.len() * 2 + 2);
     let mut points = 0;
     for s in segs {
@@ -1165,7 +1185,7 @@ pub fn fill(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
     if convex && n >= 4 {
         walk_convex(&mut walker, &mut o, h as i32, right);
     } else {
-        walk(&mut walker, &mut o, h as i32, right, points > h * 2);
+        walk(&mut walker, &mut o, h as i32, right, points > rows * 2);
     }
     if !small {
         o.flush();

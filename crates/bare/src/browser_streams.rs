@@ -23,7 +23,7 @@
 //! callback runs. Objects count until the embedder collects them (`Browser::collect`): the VM never collects by itself.
 //!
 //! Gates (explicit `Unsupported`, nothing is faked): `type: "bytes"`, `autoAllocateChunkSize`,
-//! BYOB readers, `tee`, async iteration and subclassing. `pipeTo` and `pipeThrough` are in `shims/streams.js`, with
+//! BYOB readers and subclassing. Async iteration is absent. `pipeTo`, `pipeThrough` and `tee` are in `shims/streams.js`, with
 //! `WritableStream` and `TransformStream`. `new ReadableStreamDefaultReader(stream)` is an
 //! illegal constructor (use `getReader()`). A stream whose `highWaterMark` is not 1 works (any number from 0 up to `Infinity`).
 //! Deviation: a stream made without `pull` never starts a pull cycle (nothing could observe it).
@@ -1096,12 +1096,8 @@ pub(crate) fn reader_closed<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Loc
     })
 }
 
-pub(crate) fn gate<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
-    enter(d, s, |_| Err(unsupp("ReadableStream tee and async iteration")))
-}
-
-/// `pipeTo` and `pipeThrough` are JavaScript (`shims/streams.js`), as `WritableStream` and `TransformStream` are. The first call makes
-/// the shim, which replaces both methods on the prototype. This method then calls the method that the prototype now has.
+/// `pipeTo`, `pipeThrough` and `tee` are JavaScript (`shims/streams.js`), as `WritableStream` and `TransformStream` are. The first call makes
+/// the shim, which replaces the methods on the prototype. This method then calls the method that the prototype now has.
 fn pipe<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>, name: &str) -> Res<'s, Local<'s>> {
     enter(d, s, |s| {
         old::<E, _>(s, |it| crate::browser_shims::define(d, it, "WritableStream"))?;
@@ -1121,6 +1117,10 @@ pub(crate) fn pipe_to<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>
 
 pub(crate) fn pipe_through<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     pipe(d, s, this, a, "pipeThrough")
+}
+
+pub(crate) fn tee<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    pipe(d, s, this, a, "tee")
 }
 
 // ---------------------------------------------------------------------------------------------- install

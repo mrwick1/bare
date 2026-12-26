@@ -33,10 +33,8 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
         let min = if c == crate::controls::Control::TextArea && crate::controls::fits(cx.tree.style(node)) { crate::controls::fitted_min(&cx.tree, node) } else { w };
         return (min, w);
     }
-    if let Some((w, h)) = crate::block::natural(cx, node) {
-        let height = resolve(cx, cx.tree.style(node).get(Property::Height), None);
-        let width = height.filter(|_| h > 0.0).map_or(w, |height| height * w / h);
-        return (width, width);
+    if let Some(w) = crate::block::picture_width(cx, node, (None, block_height(cx, node))) {
+        return (w, w);
     }
     if let Some(w) = crate::block::ratio_width(cx, cx.tree.style(node), None, 0.0) {
         return (w, w);
@@ -74,9 +72,10 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
         (min, max) = (min * n as f32 + gaps, max.max(one) * n as f32 + gaps);
     }
     // A scrollbar that is always there takes room in the content box. An `auto` one is not known yet: layout adds it.
-    if tree.overflow(node).1 == Keyword::Scroll && !tree.no_bars(node) {
-        min += crate::block::SCROLLBAR;
-        max += crate::block::SCROLLBAR;
+    if tree.overflow(node).1 == Keyword::Scroll {
+        let bar = tree.bar(node);
+        min += bar;
+        max += bar;
     }
     // A flex item too: each flex container measures its items, so nested rows would measure the same content once for
     // each level above it.
@@ -87,6 +86,27 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
         cx.sizes.insert(node.index() as u32, (min, max));
     }
     (min, max)
+}
+
+/// The height of the block around a picture with a percent height, if it is a length.
+fn block_height(cx: &Cx, node: NodeId) -> Option<f32> {
+    let tree = cx.tree;
+    let known = |n| resolve(cx, tree.style(n).get(Property::Height), None);
+    if matches!(tree.style(node).get(Property::Height), Value::Keyword(_)) || known(node).is_some() {
+        return None;
+    }
+    let mut at = tree.box_parent(node)?;
+    while tree.kind(at) == crate::boxes::Kind::Inline {
+        at = tree.box_parent(at)?;
+    }
+    let style = tree.style(at);
+    let bp = if style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox) {
+        let (border, padding) = border_padding(cx, style, 0.0);
+        border.vertical() + padding.vertical()
+    } else {
+        0.0
+    };
+    known(at).map(|h| (h - bp).max(0.0))
 }
 
 /// The min-content and max-content widths of the content of a block container laid out as blocks and lines: the widest
@@ -103,6 +123,12 @@ pub(crate) fn flow(cx: &mut Cx, node: NodeId) -> (f32, f32) {
         max = max.max(b);
     }
     (min, max)
+}
+
+/// A picture with a percent width can be as small as its container (CSS Sizing 3, "compressible").
+#[inline(never)]
+fn percent_wide(cx: &Cx, style: &bare_css::cascade::ComputedStyle) -> bool {
+    [Property::Width, Property::MaxWidth].into_iter().any(|p| !matches!(style.get(p), Value::Keyword(_)) && resolve(cx, style.get(p), None).is_none())
 }
 
 /// The min-content and max-content widths of the margin box of a block or an inline-block. A percent counts as 0: it
@@ -131,6 +157,9 @@ pub(crate) fn outer(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     }
     if let Some(lo) = resolve(cx, style.get(Property::MinWidth), None).map(content) {
         (min, max) = (min.max(lo), max.max(lo));
+    }
+    if crate::block::natural(cx, node).is_some() && percent_wide(cx, style) {
+        min = 0.0;
     }
     (min + bp + margins, max + bp + margins)
 }

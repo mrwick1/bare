@@ -27,6 +27,10 @@ pub mod layer;
 pub mod jpeg;
 pub mod png;
 pub mod raster2d;
+mod resize;
+#[cfg(test)]
+mod resize_tests;
+mod round;
 mod shadow;
 mod smooth;
 #[cfg(test)]
@@ -199,17 +203,18 @@ impl Painter {
         if let Some(v) = view {
             let (w, h) = (canvas.width as i32, canvas.height as i32);
             let all = canvas.bounds();
-            let bar = px(bars::WIDTH as i32, s);
+            let look = bars::Look::new(&v.areas.page_bar, s);
+            let bar = look.width;
             if v.bars.0 && v.bars.1 {
-                canvas.fill(IRect { x0: w - bar, y0: h - bar, x1: w, y1: h }, 0xfffc_fcfc);
+                canvas.fill(IRect { x0: w - bar, y0: h - bar, x1: w, y1: h }, look.track);
             }
             if v.bars.0 {
                 let strip = IRect { x0: w - bar, y0: 0, x1: w, y1: h - if v.bars.1 { bar } else { 0 } };
-                bars::draw(canvas, all, strip, true, (h - if v.bars.1 { bar } else { 0 }) as f32, v.areas.page.1.max((h - if v.bars.1 { bar } else { 0 }) as f32), v.scroll.y);
+                look.draw(canvas, all, strip, true, (h - if v.bars.1 { bar } else { 0 }) as f32, v.areas.page.1.max((h - if v.bars.1 { bar } else { 0 }) as f32), v.scroll.y);
             }
             if v.bars.1 {
                 let strip = IRect { x0: 0, y0: h - bar, x1: w - if v.bars.0 { bar } else { 0 }, y1: h };
-                bars::draw(canvas, all, strip, false, (w - if v.bars.0 { bar } else { 0 }) as f32, v.areas.page.0.max((w - if v.bars.0 { bar } else { 0 }) as f32), v.scroll.x);
+                look.draw(canvas, all, strip, false, (w - if v.bars.0 { bar } else { 0 }) as f32, v.areas.page.0.max((w - if v.bars.0 { bar } else { 0 }) as f32), v.scroll.x);
             }
         }
     }
@@ -258,6 +263,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
         match item {
             Item::Rect { r, color } => canvas.fill(at(r).intersect(clip), color),
             Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
+            Item::Circle { r, color } => canvas.stroke_circle(at(r), color, clip),
             Item::Ring { shape: k, color } => canvas.fill_ring(&shape(k), &shape(k + 1), color, clip),
             Item::Shadow { shape: k, color, sigma, inset } => {
                 let (soft, edge) = if inset { (k + 1, k) } else { (k, k + 1) };
@@ -276,7 +282,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 let pts: Vec<(f32, f32)> = list.points[from as usize..(from + n) as usize].iter().map(|&(x, y)| (x * s + tx as f32, y * s + ty as f32)).collect();
                 canvas.fill_poly_rule(&pts, evenodd, color, clip);
             }
-            Item::Image { r, at: k } => canvas.draw_image(at(r), clip, &list.images[k as usize]),
+            Item::Image { r, at: k } => canvas.draw_image(at(r), clip, &list.images[k as usize], st.scaled),
             Item::Layer { r, at: k } if s == 1.0 => canvas.draw_layer(at(r), clip, off, &list.layers[k as usize], st.scaled),
             Item::Layer { r, at: k } => {
                 let l = &list.layers[k as usize];
@@ -371,18 +377,19 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 if let Some(a) = view.and_then(|v| v.areas.get(node).map(|a| (v, a))) {
                     let (v, a) = a;
                     let (client, (sx, sy)) = (a.client(), v.scroll.of(node));
-                    let (r, bw) = (at(r), px(bars::WIDTH as i32, s));
+                    let look = bars::Look::new(&a.bar, s);
+                    let (r, bw) = (at(r), look.width);
                     // The corner, when both bars show.
                     if a.bars.0 && a.bars.1 {
-                        canvas.fill(IRect { x0: r.x1 - bw, y0: r.y1 - bw, ..r }.intersect(clip), 0xfffc_fcfc);
+                        canvas.fill(IRect { x0: r.x1 - bw, y0: r.y1 - bw, ..r }.intersect(clip), look.track);
                     }
                     if a.bars.0 {
                         let strip = IRect { x0: r.x1 - bw, y1: r.y1 - if a.bars.1 { bw } else { 0 }, ..r };
-                        bars::draw(canvas, clip, strip, true, client.1, a.content.1, sy);
+                        look.draw(canvas, clip, strip, true, client.1, a.content.1, sy);
                     }
                     if a.bars.1 {
                         let strip = IRect { y0: r.y1 - bw, x1: r.x1 - if a.bars.0 { bw } else { 0 }, ..r };
-                        bars::draw(canvas, clip, strip, false, client.0, a.content.0, sx);
+                        look.draw(canvas, clip, strip, false, client.0, a.content.0, sx);
                     }
                 }
             }

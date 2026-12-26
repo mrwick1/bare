@@ -1,7 +1,7 @@
 //! Quirks mode: a page with no doctype resets `text-align` on `table` (HTML standard, "Rendering", tables in quirks mode).
 
 use crate::cascade::{Origin, RuleSet, UA_CSS};
-use crate::values::{Property, Value};
+use crate::values::{Keyword, Property, Value};
 use bare_html::dom::{Atom, Document, NodeId};
 use bare_html::tree::parse;
 
@@ -38,6 +38,5 @@ fn a_page_with_no_doctype_does_not_center_the_cells_of_a_table_in_center() {
 
 #[test]
 fn a_style_of_the_page_beats_the_quirks_reset() {
-    let center = align(&format!("<!DOCTYPE html>{TABLE}"), "p");
-    assert_eq!(align(&TABLE.replace("<table>", "<table style=text-align:center>"), "c"), center);
+    assert_eq!(align(&TABLE.replace("<table>", "<table style=text-align:center>"), "c"), Value::Keyword(Keyword::Center));
 }

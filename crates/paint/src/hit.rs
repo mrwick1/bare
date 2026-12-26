@@ -288,7 +288,7 @@ impl Hit<'_> {
             }
             // A point on one of its scrollbars is the container's.
             if live && let Some((areas, _)) = self.scrolled && let Some(a) = areas.get(f.node) {
-                let bar = bare_layout::block::SCROLLBAR;
+                let bar = a.bar.width;
                 if (a.bars.0 && p.0 >= a.pad.x + a.pad.w - bar) || (a.bars.1 && p.1 >= a.pad.y + a.pad.h - bar) {
                     return;
                 }

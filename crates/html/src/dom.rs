@@ -596,12 +596,32 @@ pub struct Pixels(std::sync::Arc<LazyPixels>);
 struct LazyPixels {
     px: std::sync::OnceLock<std::sync::Arc<[u32]>>,
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
+    draw: Option<Draw>,
 }
+
+/// Draws a vector picture at a width and a height.
+type Draw = Box<dyn Fn(u32, u32) -> Vec<u32> + Send + Sync>;
 
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)) }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), draw: None }))
+    }
+
+    /// `lazy` for a picture of shapes: `draw` gives its pixels at any size, and `(w, h)` is its own size.
+    pub fn vector((w, h): (u32, u32), draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
+        let make = draw.clone();
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), draw: Some(Box::new(draw)) }))
+    }
+
+    /// Is it a picture of shapes (`vector`)?
+    pub fn is_vector(&self) -> bool {
+        self.0.draw.is_some()
+    }
+
+    /// The pixels of a picture of shapes at another size.
+    pub fn at(&self, w: u32, h: u32) -> Option<Vec<u32>> {
+        self.0.draw.as_ref().map(|d| d(w, h))
     }
 
     /// The pixels as a shared slice (made now if they were not).
@@ -622,7 +642,7 @@ impl Pixels {
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None }))
     }
 }
 

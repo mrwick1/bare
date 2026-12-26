@@ -235,6 +235,9 @@ pub struct Host {
 pub struct Complex {
     /// `:not()`: true when no argument matches. Else `:is()` or `:where()`: true when one matches.
     pub not: bool,
+    /// `:lang()` and `:dir()`: `args` is `[lang][lang|=en i]...` and a space, so that a change of the attribute reaches the elements below it.
+    /// The matcher tests the nearest `lang` only (`matching::nearest_matches`).
+    pub nearest: bool,
     pub args: Vec<Vec<Compound>>,
 }
 
@@ -692,6 +695,15 @@ impl Parser<'_, '_> {
         Some(Simple::Attr { name, test })
     }
 
+    /// `:lang()` and `:dir()`: the nearest attribute `name` has one of the `values` (`Complex::nearest`).
+    fn nearest(&mut self, name: &str, values: Vec<Box<str>>) -> Simple {
+        let name = self.doc.intern(name);
+        let tests = values.into_iter().map(|v| AttrTest::Dash(v, Case::Insensitive));
+        let simples = std::iter::once(AttrTest::Exists).chain(tests).map(|test| Simple::Attr { name, test }).collect();
+        let args = vec![vec![Compound { simples: Vec::new(), combinator: Combinator::Descendant }, Compound { simples, combinator: Combinator::Descendant }]];
+        Simple::Complex(Box::new(Complex { not: false, nearest: true, args }))
+    }
+
     /// After the `:`.
     fn pseudo(&mut self, depth: u32, counts: &mut [u32; 3]) -> Option<Simple> {
         match self.tokens.next()? {
@@ -724,7 +736,17 @@ impl Parser<'_, '_> {
                     "focus" => Simple::User(User::Focus),
                     "focus-within" => Simple::User(User::FocusWithin),
                     "focus-visible" => Simple::User(User::FocusVisible),
-                    "visited" | "target" | "invalid" | "valid" => Simple::Never,
+                    "-webkit-any-link" => Simple::Link,
+                    "open" => {
+                        let open = self.doc.intern("open");
+                        let tags = ["details", "dialog"].map(|t| vec![Simple::Tag(self.doc.intern(t)), Simple::Attr { name: open, test: AttrTest::Exists }]);
+                        Simple::Is(tags.into())
+                    }
+                    // Standard ones for a state that no element has here. They are valid, so they do not drop the other selectors of a list, and
+                    // `matches()` does not throw.
+                    "visited" | "target" | "invalid" | "valid" | "popover-open" | "modal" | "fullscreen" | "-webkit-full-screen" | "autofill"
+                    | "-webkit-autofill" | "in-range" | "out-of-range" | "user-valid" | "user-invalid" | "picture-in-picture" | "playing" | "paused"
+                    | "seeking" | "buffering" | "stalled" | "muted" | "volume-locked" | "active-view-transition" => Simple::Never,
                     _ => return None,
                 })
             }
@@ -755,7 +777,7 @@ impl Parser<'_, '_> {
                 }
                 let not = kind == "not";
                 if args.iter().any(|a| a.len() > 1) {
-                    return Some(Simple::Complex(Box::new(Complex { not, args })));
+                    return Some(Simple::Complex(Box::new(Complex { not, nearest: false, args })));
                 }
                 // Compounds only. (JS: `args.map(a => a.pop().simples)`; `into_iter` takes the vectors, so nothing is copied.)
                 let args = args.into_iter().filter_map(|mut a| a.pop()).map(|c| c.simples).collect();
@@ -819,6 +841,36 @@ impl Parser<'_, '_> {
                     (false, _) => Simple::Never,
                     (true, context) => Simple::Host(Box::new(Host { context, args: vec![arg] })),
                 })
+            }
+            Token::Function(name) if name.eq_ignore_ascii_case("lang") => {
+                counts[1] += 1;
+                let mut ranges = Vec::new();
+                loop {
+                    self.skip_space();
+                    let (Token::Ident(range) | Token::String(range)) = self.tokens.next()? else { return None };
+                    ranges.push(range.to_ascii_lowercase().into());
+                    self.skip_space();
+                    match self.tokens.next()? {
+                        Token::Comma => {}
+                        Token::CloseParen => break,
+                        _ => return None,
+                    }
+                }
+                Some(self.nearest("lang", ranges))
+            }
+            Token::Function(name) if name.eq_ignore_ascii_case("dir") => {
+                // `dir=auto` counts as `ltr`.
+                counts[1] += 1;
+                self.skip_space();
+                let Token::Ident(dir) = self.tokens.next()? else { return None };
+                let rtl = dir.eq_ignore_ascii_case("rtl");
+                let known = rtl || dir.eq_ignore_ascii_case("ltr");
+                self.skip_space();
+                if self.tokens.next()? != Token::CloseParen {
+                    return None;
+                }
+                let right = self.nearest("dir", vec!["rtl".into()]);
+                Some(if rtl { right } else if known { Simple::Not(vec![vec![right]]) } else { Simple::Never })
             }
             Token::Function(name) if name.eq_ignore_ascii_case("state") => {
                 counts[1] += 1;

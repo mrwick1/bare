@@ -3295,7 +3295,7 @@ table!(defs = [
     gs(Stream, "locked", streams::locked),
     ms(Stream, "getReader", 0, streams::get_reader),
     ms(Stream, "cancel", 1, streams::cancel),
-    ms(Stream, "tee", 0, streams::gate),
+    ms(Stream, "tee", 0, streams::tee),
     ms(Stream, "pipeTo", 1, streams::pipe_to),
     ms(Stream, "pipeThrough", 1, streams::pipe_through),
     ms(Reader, "read", 0, streams::read),

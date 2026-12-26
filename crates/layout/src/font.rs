@@ -33,7 +33,7 @@ pub const WIDE: Units = 1000;
 pub enum Face {
     /// Noto Sans Regular: any family that is not a monospace one, and the initial value.
     Sans,
-    /// Noto Sans Bold: the same, with `font-weight` 600 or more (paint chooses bold in the same way).
+    /// Noto Sans Bold: the same, with `font-weight` 550 or more, as Chrome does for a font of the system (paint chooses bold in the same way).
     SansBold,
     /// Noto Sans Mono Regular: `monospace` and the common monospace names.
     Mono,
@@ -49,7 +49,7 @@ pub enum Face {
 
 impl Face {
     pub fn of(style: &ComputedStyle) -> Face {
-        let bold = matches!(style.get(Property::FontWeight), Value::Number(w) if w >= 600.0);
+        let bold = matches!(style.get(Property::FontWeight), Value::Number(w) if w >= 550.0);
         match (bare_css::families::generic(style.get(Property::FontFamily)), bold) {
             (Keyword::Monospace, false) => Face::Mono,
             (Keyword::Monospace, true) => Face::MonoBold,

@@ -210,7 +210,7 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
     reads_as(property, &t, value, side).then_some(t)
 }
 
-/// The longhand texts of one declaration. `None`: no faithful text. Longhands of a shorthand with `var()` are `""`.
+/// The longhand texts of one declaration. `None`: no faithful text. Longhands of a shorthand with `var()` or `light-dark()` are `""`.
 type Texts<'a> = Vec<(Property, Option<Cow<'a, str>>)>;
 
 /// The most top-level pieces of a shorthand value that we look at to find longhand text.
@@ -225,7 +225,7 @@ fn texts<'a, E: Eng>(d: &'a Decl, charge: Charge<E>) -> F<Texts<'a>, E> {
         return Err(Fail::Unsupported("a style shorthand that the engine no longer reads"));
     }
     let want: Vec<&Declared> = out.iter().filter(|x| !(d.mask & bit(x.property)).is_empty()).collect();
-    if has_var(&d.value) {
+    if has_var(&d.value) || d.value.to_ascii_lowercase().contains("light-dark(") {
         return Ok(want.iter().map(|x| (x.property, Some(Cow::Borrowed("")))).collect());
     }
     // The candidates: each top-level piece, and each run of pieces between `/` (`span 3` in `2 / span 3`).

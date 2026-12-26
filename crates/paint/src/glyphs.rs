@@ -513,7 +513,8 @@ mod tests {
         ] {
             let font = FontRef::try_from_slice(data).unwrap();
             assert_eq!(font.units_per_em().unwrap(), 1000.0);
-            let advance = |c: char| font.h_advance_unscaled(font.glyph_id(c));
+            // The invisible marks have no width, whatever the font says.
+            let advance = |c: char| if matches!(c, '\u{2060}'..='\u{2064}') { 0.0 } else { font.h_advance_unscaled(font.glyph_id(c)) };
             // Each letter of the font is in the tables with its advance.
             let mut found = 0;
             for (id, c) in font.codepoint_ids() {

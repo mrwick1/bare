@@ -21,12 +21,70 @@ use crate::boxes::Tree;
 use crate::fragment::{Kind, Layout, Rect};
 use crate::sticky::{self, Sticky};
 use bare_css::cascade::Styles;
-use bare_css::values::{Keyword, Property};
+use bare_css::cascade::ComputedStyle;
+use bare_css::color::Color;
+use bare_css::grid::Grid;
+use bare_css::rare::{Atom, Rare, groups};
+use bare_css::values::{Keyword, Property, Value};
 use bare_html::dom::{Document, NodeData, NodeId};
 use std::collections::HashMap;
 
 /// The place in the list of the stand-in for a fixed box in `areas`.
 const FIXED: usize = usize::MAX;
+
+/// How thick the scrollbars of a box with this style are: `scrollbar-width`. `thin` is two thirds, as in Chrome.
+pub fn thickness(style: &ComputedStyle) -> f32 {
+    if !style.has(groups::BOX) {
+        return SCROLLBAR;
+    }
+    match style.picture(Property::ScrollbarWidth) {
+        Value::Keyword(Keyword::None) => 0.0,
+        Value::Keyword(Keyword::Thin) => 10.0,
+        _ => SCROLLBAR,
+    }
+}
+
+/// How the scrollbars of a box look: `scrollbar-width`, and the colors of `scrollbar-color` or of the scheme.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bar {
+    pub width: f32,
+    pub track: Color,
+    pub thumb: Color,
+}
+
+impl Bar {
+    fn new(width: f32, track: u8, thumb: u8) -> Bar {
+        let gray = |v| Color { r: v, g: v, b: v, a: 255 };
+        Bar { width, track: gray(track), thumb: gray(thumb) }
+    }
+
+    pub fn of(styles: &Styles, style: &ComputedStyle) -> Bar {
+        let width = thickness(style);
+        if style.picture_set() == 0 {
+            return Bar::new(width, 0xfc, 0x8b);
+        }
+        let set = style.pictures();
+        if let Some(Value::Grid(i)) = set.find(Property::ScrollbarColor)
+            && let Grid::Rare(Rare(l)) = styles.grid(i)
+            && let [thumb, track] = &l[..]
+        {
+            let current = style.color(Property::TextColor);
+            let color = |a: &Atom| match a {
+                Atom::Color(c) => c.unwrap_or(current),
+                Atom::Mix(e) => e.resolve(current),
+                _ => current,
+            };
+            return Bar { width, track: color(track), thumb: color(thumb) };
+        }
+        if styles.dark(style) { Bar::new(width, 0x2c, 0x9f) } else { Bar::new(width, 0xfc, 0x8b) }
+    }
+
+    /// The bars of the window. The root element gives their look.
+    pub fn page(doc: &Document, styles: &Styles) -> Bar {
+        let root = doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }));
+        root.and_then(|n| styles.style(n)).map_or(Bar::new(SCROLLBAR, 0xfc, 0x8b), |s| Bar::of(styles, s))
+    }
+}
 
 /// One scroll container.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +96,7 @@ pub struct Area {
     pub pad: Rect,
     /// A scrollbar on the right (vertical) and at the bottom (horizontal).
     pub bars: (bool, bool),
+    pub bar: Bar,
     /// The size of the scrollable overflow: `scrollWidth` and `scrollHeight`.
     pub content: (f32, f32),
 }
@@ -45,7 +104,7 @@ pub struct Area {
 impl Area {
     /// The size that the content sees: the padding box without the scrollbars (`clientWidth` and `clientHeight`).
     pub fn client(&self) -> (f32, f32) {
-        ((self.pad.w - if self.bars.0 { SCROLLBAR } else { 0.0 }).max(0.0), (self.pad.h - if self.bars.1 { SCROLLBAR } else { 0.0 }).max(0.0))
+        ((self.pad.w - if self.bars.0 { self.bar.width } else { 0.0 }).max(0.0), (self.pad.h - if self.bars.1 { self.bar.width } else { 0.0 }).max(0.0))
     }
 
     /// The most that it can scroll along each axis.
@@ -65,6 +124,8 @@ pub struct Areas {
     pub page: (f32, f32),
     /// What the root element or the first `body` gives to the window: `overflow-x` and `overflow-y`.
     pub page_overflow: (Keyword, Keyword),
+    /// How the scrollbars of the window look.
+    pub page_bar: Bar,
     /// The boxes with `position: sticky`, in the order of the fragments (`sticky.rs`). Empty for most pages.
     pub sticky: Vec<Sticky>,
     /// The fragments of the `position: fixed` boxes that no other fixed box holds, in order. A hit test uses them to know that a clipped
@@ -103,7 +164,7 @@ pub fn page_overflow(doc: &Document, styles: &Styles) -> (Keyword, Keyword) {
 pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
     let tree = Tree::new(doc, styles);
     let frags = &layout.fragments;
-    let mut out = Areas { list: Vec::new(), index: HashMap::new(), page: (layout.width, layout.height), page_overflow: page_overflow(doc, styles), sticky: Vec::new(), fixed: Vec::new(), sticky_index: HashMap::new() };
+    let mut out = Areas { list: Vec::new(), index: HashMap::new(), page: (layout.width, layout.height), page_overflow: page_overflow(doc, styles), page_bar: Bar::page(doc, styles), sticky: Vec::new(), fixed: Vec::new(), sticky_index: HashMap::new() };
     // The sticky boxes that are open: (their end, their place in `out.sticky`).
     let mut sticks: Vec<(u32, u32)> = Vec::new();
     // The open containers: where they end, their place in `out.list`, the corner that their content reaches, and the padding
@@ -167,7 +228,8 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
                 let w = |p| style.px(p).max(0.0);
                 let (l, t, r, b) = (w(Property::BorderLeftWidth), w(Property::BorderTopWidth), w(Property::BorderRightWidth), w(Property::BorderBottomWidth));
                 let pad = Rect { x: f.rect.x + l, y: f.rect.y + t, w: (f.rect.w - l - r).max(0.0), h: (f.rect.h - t - b).max(0.0) };
-                let none = tree.no_bars(f.node);
+                let bar = Bar::of(styles, style);
+                let none = bar.width == 0.0;
                 let auto = |k, at| match k {
                     Keyword::Scroll => !none,
                     Keyword::Auto => at,
@@ -177,7 +239,7 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
                 let bars = (auto(oy, found.0), auto(ox, found.1));
                 let k = out.list.len();
                 out.index.insert(f.node.index() as u32, k as u32);
-                out.list.push(Area { node: f.node, frag: i as u32, pad, bars, content: (pad.w, pad.h) });
+                out.list.push(Area { node: f.node, frag: i as u32, pad, bars, bar, content: (pad.w, pad.h) });
                 open.push((f.end, k, pad.x, pad.y, w(Property::PaddingRight), w(Property::PaddingBottom)));
             }
         }
