@@ -258,6 +258,7 @@ impl Document {
         self.places = Default::default();
         *self.slots.get_mut() = None;
         self.revision += 1;
+        self.sheet_revision += 1;
         self.mark_full();
         trees
     }

@@ -439,6 +439,8 @@ pub struct Document {
     text_revision: u64,
     // Moves at every edit of the text of an existing node. See `text_revision`.
     name_revision: u64,
+    // Moves at every attribute write on a `link`, `style` or `base`, and every child that joins or leaves one. See `sheet_revision`.
+    sheet_revision: u64,
     // Moves at every change that can alter the `id` or `name` of an element in the tree. See `name_revision`.
     seen_names: HashSet<u64, BuildHasherDefault<Fnv>>,
     // The hash of every non-empty value that an `id` or `name` attribute of this document ever had. It only grows. See `may_have_name`.
@@ -988,6 +990,7 @@ impl Document {
             animations: 0,
             text_revision: 0,
             name_revision: 0,
+            sheet_revision: 0,
             seen_names: HashSet::default(),
             shadow_of: HashMap::default(),
             shadow_host: HashMap::default(),
@@ -1052,6 +1055,14 @@ impl Document {
     /// leaves the tree without moving it. A host that caches named elements builds them again when the number is not the same.
     pub fn name_revision(&self) -> u64 {
         self.name_revision
+    }
+
+    /// A number that moves at every change of what a style sheet scan reads that `sheet_nodes` does not tell: an attribute of a `link`, `style` or
+    /// `base` is set or removed, a node joins or leaves one as a child (its text), or `reclaim` freed nodes (a node number can be used again).
+    /// With the list of `sheet_nodes` it tells if the style sources of the tree are the same. A change that moves `revision` only (any other
+    /// element, the text of a node that is not in a `style`) leaves it alone. It only grows.
+    pub fn sheet_revision(&self) -> u64 {
+        self.sheet_revision
     }
 
     /// Is `name` the `id` or the `name` attribute?
@@ -2006,6 +2017,12 @@ impl Document {
         name.0 == a || name.0 == b || name.0 == c
     }
 
+    /// Is `node` a `link`, `style` or `base` element?
+    #[inline(always)]
+    fn is_sheet_el(&self, node: NodeId) -> bool {
+        matches!(self.nodes[node.index()].data, NodeData::Element { name, .. } if self.is_sheet_name(name))
+    }
+
     /// Can `node` (with its subtree) change `sheet_nodes` when it joins or leaves the tree? A `link`, `style` or `base` can, and so can a node
     /// that has children. A node with no children that is none of the three cannot. A list that is not made (no read yet) has nothing to drop, so a page that never reads it pays one test.
     fn may_hold_sheet(&mut self, node: NodeId) -> bool {
@@ -2023,6 +2040,7 @@ impl Document {
         self.places = Default::default();
         self.revision += 1;
         self.name_revision += u64::from(self.may_name(node));
+        self.sheet_revision += u64::from(self.is_sheet_el(parent));
         if self.may_hold_sheet(node) {
             self.sheets_moved();
         }
@@ -2055,6 +2073,7 @@ impl Document {
         self.places = Default::default();
         self.revision += 1;
         self.name_revision += u64::from(self.may_name(node));
+        self.sheet_revision += u64::from(self.is_sheet_el(parent));
         if self.may_hold_sheet(node) {
             self.sheets_moved();
         }
@@ -2437,6 +2456,7 @@ impl Document {
         let span = self.push_text(value);
         self.revision += 1;
         self.name_revision += u64::from(self.names_attr(name));
+        self.sheet_revision += u64::from(self.is_sheet_name(tag));
         self.note_name(name, value);
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
@@ -2482,6 +2502,7 @@ impl Document {
         let Some(at) = self.attrs[start..start + len].iter().position(|a| a.name == name) else { return false };
         self.revision += 1;
         self.name_revision += u64::from(self.names_attr(name));
+        self.sheet_revision += u64::from(self.is_sheet_name(tag));
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
             self.class_cache.get_mut().forget(el.index());
@@ -3647,6 +3668,44 @@ mod tests {
         assert!(!has(&doc, "copied"));
         doc.import_node(&other, src).unwrap();
         assert!(has(&doc, "copied"));
+    }
+
+    #[test]
+    fn sheet_revision_moves_only_for_the_attributes_and_children_of_sheet_elements() {
+        let mut doc = crate::tree::parse("<!doctype html><head><style>a{}</style></head><body><p>x</p></body>");
+        let find = |doc: &Document, name: &str| doc.sheet_nodes().iter().map(|s| s.node).find(|&n| doc.element_name(n) == name);
+        let style = find(&doc, "style").unwrap();
+        let body = doc.children(doc.children(doc.root()).last().unwrap()).last().unwrap();
+        let p = doc.children(body).next().unwrap();
+        let r = doc.sheet_revision();
+        // Any other element: attributes, children and moves leave it alone.
+        let i = doc.create_element("i");
+        doc.move_to(i, body, None);
+        doc.set_attr(p, "class", "x");
+        doc.set_attr(p, "href", "y");
+        doc.remove_attr(p, "class");
+        doc.set_text(doc.children(p).next().unwrap(), "z");
+        doc.detach(i);
+        assert_eq!(doc.sheet_revision(), r);
+        // The attributes of a `style`, a `link` and a `base`, and a child that joins or leaves a `style`.
+        doc.set_attr(style, "media", "print");
+        let r1 = doc.sheet_revision();
+        assert!(r1 > r);
+        doc.remove_attr(style, "media");
+        let r2 = doc.sheet_revision();
+        assert!(r2 > r1);
+        let t = doc.create_text("b{}");
+        doc.move_to(t, style, None);
+        let r3 = doc.sheet_revision();
+        assert!(r3 > r2);
+        doc.detach(t);
+        assert!(doc.sheet_revision() > r3);
+        for name in ["link", "base"] {
+            let el = doc.create_element(name);
+            let r = doc.sheet_revision();
+            doc.set_attr(el, "href", "/x");
+            assert!(doc.sheet_revision() > r, "{name}");
+        }
     }
 
     #[test]

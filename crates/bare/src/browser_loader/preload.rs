@@ -6,7 +6,7 @@
 //!
 //! When it runs: in each style pass (`feed_styles`), so at the same driver boundaries as style sheets (before a script, at the
 //! start of a round, and again after any event it fires). It never runs inside `appendChild`: the event is a task of the driver.
-//! A pass reads the document only when `Document::revision` moved since the last pass.
+//! A pass reads the list of the style sources (`Document::sheet_nodes`) only when `Document::revision` moved since the last pass.
 //!
 //! Which links: HTML `link` elements in the tree (not in a `template`) whose `rel` has the token `preload`, with a non-empty `href`
 //! that resolves to an http(s) URL and a `media` that matches. The `as` value decides, as the HTML Standard says:
@@ -157,27 +157,16 @@ impl<E: Eng> Run<'_, E> {
             p.rev = Some(doc.revision());
             let atoms = [doc.find_atom("rel"), doc.find_atom("href"), doc.find_atom("as"), doc.find_atom("media")];
             let vp = self.dom.plat.s.borrow().viewport;
-            let (link, template) = (doc.find_atom("link"), doc.find_atom("template"));
+            let link = doc.find_atom("link");
+            // The `link` elements of the light tree that no `template` covers, in the order of the page: the list of the sheet code, not a walk.
             let mut out = Vec::new();
-            let mut stack = vec![doc.root()];
-            while let Some(n) = stack.pop() {
-                if let NodeData::Element { name, .. } = *doc.data(n)
-                    && !doc.is_foreign(n)
+            for sn in doc.sheet_nodes().iter().filter(|sn| sn.html) {
+                if let NodeData::Element { name, .. } = *doc.data(sn.node)
+                    && Some(name) == link
+                    && let Some((raw, kind)) = probe(&doc, sn.node, vp, &atoms)
+                    && p.done.get(&sn.node) != Some(&raw)
                 {
-                    if Some(name) == template {
-                        continue;
-                    }
-                    if Some(name) == link
-                        && let Some((raw, kind)) = probe(&doc, n, vp, &atoms)
-                        && p.done.get(&n) != Some(&raw)
-                    {
-                        out.push((n, raw, kind));
-                    }
-                }
-                let mut c = doc.last_child(n);
-                while let Some(k) = c {
-                    stack.push(k);
-                    c = doc.prev_sibling(k);
+                    out.push((sn.node, raw, kind));
                 }
             }
             // The links of the parsed document are only marked (see the module comment).

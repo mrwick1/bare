@@ -480,6 +480,8 @@ mod browser_stream_tests;
 #[cfg(test)]
 mod browser_loader_feed_tests;
 #[cfg(test)]
+mod browser_loader_feed_source_tests;
+#[cfg(test)]
 mod browser_loader_tests;
 #[cfg(test)]
 mod browser_perf_nav_fields_tests;
