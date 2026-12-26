@@ -86,7 +86,7 @@ impl Hash for Gradient {
 /// The units of a `Linear`, in the order of its numbers. The percent is the last one and is not here.
 const UNITS: [fn(f32) -> Length; 7] = [Length::Px, Length::Em, Length::Rem, Length::Vw, Length::Vh, Length::Vmin, Length::Vmax];
 
-fn linear(l: Length) -> Linear {
+pub(crate) fn linear(l: Length) -> Linear {
     let mut out = [0.0; 8];
     match l {
         Length::Px(x) => out[0] = x,

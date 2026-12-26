@@ -29,7 +29,6 @@ use bare_css::values::{Declared, Mask, Property, SHORTHANDS, Side, Value, parse_
 use bare_css::var::has_var;
 use std::borrow::Cow;
 
-const _: () = assert!(Property::COUNT <= 256, "a declaration owns its longhands as bits of a Mask");
 
 /// Why an operation stopped. The caller turns it into an error (a cap is `Limit(Host(..))`, never catchable).
 pub(crate) enum Fail<E: Eng> {

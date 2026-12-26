@@ -138,6 +138,8 @@ pub enum Grid {
     Gradient(Box<crate::gradient::Gradient>),
     /// `stroke-dasharray`: the lengths of the dashes and the gaps, `px` after the cascade.
     Dash(Dash),
+    /// A list of the properties of `rare.rs`.
+    Rare(crate::rare::Rare),
 }
 
 /// The list of `Grid::Dash`.
@@ -209,6 +211,12 @@ impl Grid {
             }
             Grid::Origin(crate::transform::Func::Translate(x, y)) => (*x, *y) = (f(*x), f(*y)),
             Grid::Gradient(gradient) => gradient.map_lengths(f),
+            Grid::Rare(rare) => rare.0.iter_mut().for_each(|a| {
+                // Only the corners of a box come here: two lengths. The picture pass computes the other lists (`Rare::compute`).
+                if let crate::rare::Atom::Len(l) = a {
+                    *l = f(*l);
+                }
+            }),
             Grid::Dash(Dash(list)) => list.iter_mut().for_each(|l| *l = f(*l)),
             Grid::Shadows(list) => {
                 for s in list {

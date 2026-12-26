@@ -485,7 +485,7 @@ impl Page {
         for style in f.styles.each().filter(|s| s.picture_set() != 0) {
             let set = style.pictures();
             for p in [bare_css::values::Property::BackgroundImage, bare_css::values::Property::MaskImage] {
-                if let bare_css::values::Value::Number(x) = set[p as usize - bare_css::values::Property::CORE] {
+                if let bare_css::values::Value::Number(x) = set.get(p) {
                     ids.push(x as u32);
                 }
             }

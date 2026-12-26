@@ -586,6 +586,7 @@ pub(crate) fn grid_text(styles: &Styles, g: &Grid) -> String {
         Grid::Gradient(_) => "none".to_string(),
         // `stroke-dasharray` is written by `computed_dash`.
         Grid::Dash(_) => "none".to_string(),
+        Grid::Rare(r) => bare_css::rare::text(&r.0, None, &|_| "none".to_string()),
     }
 }
 

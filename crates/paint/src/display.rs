@@ -85,6 +85,16 @@ pub enum Item {
     /// They are drawn as usual into a bitmap of `r` (page pixels), and the bitmap goes back on the canvas under the matrix `DisplayList::mats[at]`.
     PushTransform { r: IRect, at: u32, len: u32 },
     PopTransform,
+    /// The `len` items after this one, up to the matching `PopEffect`, go on the canvas through `DisplayList::effects[at]` (`effect.rs`): a filter, a
+    /// clip path, masks, a blend mode. `r` holds all that they paint, in page pixels.
+    PushEffect { r: IRect, at: u32, len: u32 },
+    PopEffect,
+    /// Filter what is drawn already inside `r` with `DisplayList::effects[at]`: a `backdrop-filter` that is more than a plain blur.
+    BackdropEffect { r: IRect, at: u32 },
+    /// The items until `PopAttach` stay where they are when the page scrolls, and the clips around still cut them: a background with
+    /// `background-attachment: fixed`.
+    PushAttach,
+    PopAttach,
     /// The items until `PopScroll` are the content of the scroll container `node`: they move with its scroll offset.
     /// The offset is read when the list is drawn, so a scroll does not build the list again.
     PushScroll(NodeId),
@@ -126,6 +136,9 @@ pub struct DisplayList {
     pub ramp: Vec<crate::gradient::Entry>,
     /// The matrices of `Item::PushTransform`.
     pub mats: Vec<[f32; 6]>,
+    /// The effects of `Item::PushEffect` and `Item::BackdropEffect`, and the items that only their masks draw.
+    pub effects: Vec<crate::effect::Effect>,
+    pub hidden: Vec<Item>,
     /// Text fields that the host draws the text of: the field, and whether it has text now. Paint draws only the
     /// placeholder of an empty one, and nothing for the others. The host sets it before `build`.
     pub hosted: Vec<(NodeId, bool)>,
@@ -259,6 +272,8 @@ impl DisplayList {
         self.gradients.clear();
         self.ramp.clear();
         self.mats.clear();
+        self.effects.clear();
+        self.hidden.clear();
         self.background = 0xffff_ffff;
         let tree = Tree::new(doc, styles);
         let Some(root) = tree.root() else { return };
@@ -959,7 +974,7 @@ impl Builder<'_> {
     /// layer). The border, the text and the children are not masked.
     #[inline(never)]
     fn mask(&mut self, f: &Fragment, set: &bare_css::cascade::Pictures, line: bool, b: IRect, bg: u32) -> bool {
-        let Value::Number(id) = set[Property::MaskImage as usize - Property::CORE] else { return false };
+        let Value::Number(id) = set.get(Property::MaskImage) else { return false };
         if bg >> 24 != 0
             && f.node != self.propagated
             && let Some(layer) = self.box_layer(set, crate::layer::MASK, id, b, bg)
@@ -975,7 +990,7 @@ impl Builder<'_> {
     #[inline(never)]
     fn background_image(&mut self, f: &Fragment, set: &bare_css::cascade::Pictures, line: bool, b: IRect, style: &ComputedStyle, round: Option<Shape>) {
         let area = padding_box(f, style);
-        let id = match set[Property::BackgroundImage as usize - Property::CORE] {
+        let id = match set.get(Property::BackgroundImage) {
             Value::Number(id) => id,
             // The canvas has the gradient of its element already (`canvas_gradient`).
             Value::Grid(i) if f.node != self.propagated => return self.gradient(line, i, set, style, b, area, round),
@@ -1017,7 +1032,7 @@ impl Builder<'_> {
             return;
         }
         let set = style.pictures();
-        let Value::Grid(i) = set[Property::BackgroundImage as usize - Property::CORE] else { return };
+        let Value::Grid(i) = set.get(Property::BackgroundImage) else { return };
         let Some(f) = self.frags.iter().find(|f| f.node == root) else { return };
         let (Some(root_style), view) = (self.tree.styles.style(root), self.view) else { return };
         let area = padding_box(f, root_style);

@@ -13,6 +13,7 @@ pub mod canvas;
 #[cfg(test)]
 mod canvas_radius_tests;
 pub mod display;
+pub mod effect;
 pub mod glyphs;
 pub mod gradient;
 pub mod hit;
@@ -180,7 +181,7 @@ impl Painter {
         clips.push(canvas.bounds());
         // The translation of what is drawn now: the scroll offsets of the page and of the containers around it.
         let off = view.map_or((0, 0), |v| (-((v.scroll.x * s).round() as i32), -((v.scroll.y * s).round() as i32)));
-        let mut st = State { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, view, scale: s };
+        let mut st = State { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, view, scale: s, base: (0, 0) };
         items(&mut st, canvas, &list.items, off);
         st.saved.shrink_to(KEPT_BACKDROP);
         st.row.clear();
@@ -225,6 +226,8 @@ struct State<'a, 'v> {
     view: Option<&'a View<'v>>,
     /// Device pixels for each CSS pixel.
     scale: f32,
+    /// Where the corner of the window is on the canvas: not (0, 0) in the bitmap of an effect.
+    base: (i32, i32),
 }
 
 /// Draw `items` into `canvas`, moved by `off` device pixels. The items are in CSS pixels, and go to device pixels at `st.scale`. The
@@ -324,7 +327,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                     off = (off.0 - (sx * s).round() as i32, off.1 - (sy * s).round() as i32);
                 }
             }
-            Item::PopScroll | Item::PopSticky => off = st.offsets.pop().expect("a scroll container or a sticky box is open"),
+            Item::PopScroll | Item::PopSticky | Item::PopAttach => off = st.offsets.pop().expect("a scroll container or a sticky box is open"),
             Item::PushSticky(k) => {
                 st.offsets.push(off);
                 if let Some(v) = view {
@@ -340,7 +343,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                     }
                 }
                 st.offsets.push(off);
-                off = (0, 0);
+                off = st.base;
                 st.clips.push(bounds);
             }
             Item::PopFixed => {
@@ -377,7 +380,17 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 each.nth(len as usize);
                 turned(st, canvas, body, r, list.mats[k as usize], off, clip, bounds);
             }
-            Item::PopTransform => {}
+            Item::PopTransform | Item::PopEffect => {}
+            Item::PushEffect { r, at: k, len } => {
+                let body = &each.as_slice()[..len as usize];
+                each.nth(len as usize);
+                effect::draw(st, canvas, body, r, k, off, clip);
+            }
+            Item::BackdropEffect { r, at: k } => effect::backdrop(st, canvas, at(r), k, off, clip),
+            Item::PushAttach => {
+                st.offsets.push(off);
+                off = st.base;
+            }
             Item::Field(node) => {
                 if let Some(draw) = view.and_then(|v| v.fields) {
                     draw(node, canvas, &mut *st.glyphs, clip, off, s);

@@ -2032,6 +2032,8 @@ impl RuleSet {
         let mut style = self.cascade_as::<0, PENDING>(matched, inline, hint, &styles.styles[parent as usize], cx, input);
         if style.2 != 0 {
             self.picture_pass::<PENDING>(matched, (inline, hint), &mut style, &styles.styles[parent as usize], cx, input);
+        } else if styles.styles[parent as usize].2 != 0 {
+            style.2 = inherited_pictures(styles.styles[parent as usize].2);
         }
         // Two different rule lists may give the same style (`div div` inside `div`). Then they share it, and the children of both
         // have the same parent style, so they find each other in the cache.
@@ -2225,6 +2227,9 @@ impl RuleSet {
                 let named = if PASS == 2 && swapped >> p & 1 == 1 { mirror(Property::ALL[p]) } else { Property::ALL[p] };
                 winners[p] = Some(self.read_var(i, named, custom, cx));
             }
+            if let Some(Value::Keyword(Keyword::Revert | Keyword::RevertLayer)) = winners[p] {
+                winners[p] = Some(self.reverted(matched, Property::ALL[p], cx));
+            }
         }
         // An `<svg>` that fills its container (`hints::SVG_FILL`) and gets a height from a rule: the width is `auto` again.
         let (w, h) = (Property::Width as usize, Property::Height as usize);
@@ -2244,6 +2249,31 @@ impl RuleSet {
         style
     }
 
+    /// `revert`: the value that the UA style sheet gives. `revert-layer` is the same here (a gap: the layers under it are not looked at).
+    #[cold]
+    #[inline(never)]
+    fn reverted(&self, matched: &[u32], p: Property, cx: &Cx<'_>) -> Value {
+        let all_decls = self.decls.borrow();
+        let mut best = (0, Value::Unset);
+        for &i in matched {
+            let e = &self.entries[i as usize];
+            if e.origin != Origin::UserAgent {
+                continue;
+            }
+            let decls = self.bodies[e.body as usize].decls.get();
+            for d in all_decls[decls.0 as usize..decls.1 as usize].iter().filter(|d| d.property == p) {
+                let key = cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i);
+                if key >= best.0 {
+                    best = (key, d.value);
+                }
+            }
+        }
+        match best.1 {
+            Value::Var(_) | Value::Keyword(Keyword::Revert | Keyword::RevertLayer) => Value::Unset,
+            v => v,
+        }
+    }
+
     /// The number of the set of picture values of an element (`ComputedStyle::2`), put in `style`. It does for the picture properties what
     /// `cascade_as` and `compute` do for the others: the winner of each one by its key, then `inherit`, `initial`, `var()` and the units.
     /// `cascade_as` says that it must run (`style.2` is 1: a rule or a `style=""` declaration has a picture property, `Entry::pics`). For
@@ -2256,8 +2286,18 @@ impl RuleSet {
         let custom = style.1;
         let mut winners = [None::<Value>; Property::COUNT - Property::CORE];
         let mut keys = [0u128; Property::COUNT - Property::CORE];
+        let rtl = style.get(Property::Direction) == Value::Keyword(Keyword::Rtl);
+        // The key of the `white-space` that wins: `text-wrap` and `white-space-collapse` are parts of it (`white_space`).
+        let mut space = 0u128;
         let mut apply = |d: &Declared, origin: Origin, ctx: u8, layer: Option<u32>, specificity: u32, order: u32| {
-            let (k, key) = (d.property as usize - Property::CORE, cascade_key(cx, d.important, origin, ctx, layer, specificity, order));
+            let key = cascade_key(cx, d.important, origin, ctx, layer, specificity, order);
+            if !d.property.is_picture() {
+                if d.property == Property::WhiteSpace {
+                    space = space.max(key);
+                }
+                return;
+            }
+            let k = if rtl && d.mirror { mirror(d.property) } else { d.property } as usize - Property::CORE;
             if winners[k].is_none() || key >= keys[k] {
                 (winners[k], keys[k]) = (Some(d.value), key);
             }
@@ -2266,8 +2306,8 @@ impl RuleSet {
         for &i in matched {
             let e = &self.entries[i as usize];
             let body = &self.bodies[e.body as usize];
-            let end = body.decls.get().1 as usize;
-            for d in &all_decls[end..end + usize::from(body.pics.get())] {
+            let (start, end) = body.decls.get();
+            for d in &all_decls[start as usize..end as usize + usize::from(body.pics.get())] {
                 apply(d, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i);
             }
         }
@@ -2292,7 +2332,7 @@ impl RuleSet {
                 }
             }
             let (calc_base, var_base, grid_base) = cx.declared_len();
-            for d in decls.iter_mut().filter(|d| d.property.is_picture()) {
+            for d in &mut decls {
                 match &mut d.value {
                     Value::Length(Length::Calc(i)) => *i += calc_base,
                     Value::Var(i) => *i += var_base,
@@ -2304,30 +2344,74 @@ impl RuleSet {
             }
         }
         let fs = style.px(Property::FontSize);
-        let mut set = picture_start();
+        // The set starts with what the parent gives. Each winner then takes its place.
+        let mut set: Vec<(Property, Value)> = pictures_of(inherited_pictures(parent.2)).0.to_vec();
         for (k, winner) in winners.iter().enumerate() {
             let Some(mut v) = *winner else { continue };
             let p = Property::ALL[Property::CORE + k];
             if let Value::Var(i) = v {
                 v = self.read_var(i, p, custom, cx);
             }
-            set[k] = match v {
+            if matches!(p, Property::TextWrapMode | Property::WhiteSpaceCollapse) {
+                if keys[k] >= space {
+                    style.0[Property::WhiteSpace as usize] = white_space(p, v, style.get(Property::WhiteSpace), parent.get(Property::WhiteSpace));
+                }
+                continue;
+            }
+            let v = match v {
                 Value::Inherit => parent.picture(p),
-                Value::Initial | Value::Unset => initial(p),
+                Value::Unset | Value::Keyword(Keyword::Revert | Keyword::RevertLayer) if inherits(p) => parent.picture(p),
+                Value::Initial | Value::Unset | Value::Keyword(Keyword::Revert | Keyword::RevertLayer) => initial(p),
+                // `currentcolor` stays a word where it is the starting value: a child that inherits it takes its own color.
+                Value::Keyword(Keyword::CurrentColor) if initial(p) == v => v,
                 // A mix of units is kept in the table of the sets, because the set outlives the styles of this page. A `min()`, `max()` or
-                // `clamp()` is not read: the starting value.
+                // `clamp()` with a percent is not read: the starting value.
                 Value::Length(Length::Calc(i)) => {
                     let lin = cx.linear(i);
-                    let (x, pct) = (lin.to_px(fs, cx.root_font_size, cx.viewport), lin.pct());
-                    match (calc::is_tree(lin), x, pct) {
-                        (true, ..) => initial(p),
-                        (_, x, 0.0) => Value::Length(Length::Px(x)),
-                        (_, 0.0, pct) => Value::Length(Length::Percent(pct)),
+                    let (x, pct) = if calc::is_tree(lin) {
+                        let m = cx.expr(i).map(&|l: &Linear| [l.to_px(fs, cx.root_font_size, cx.viewport), l.pct()]);
+                        if m.any(&|l| l[1] != 0.0) { (f32::NAN, 0.0) } else { (m.eval(&|l| l[0]), 0.0) }
+                    } else {
+                        (lin.to_px(fs, cx.root_font_size, cx.viewport), lin.pct())
+                    };
+                    match (x, pct) {
+                        (x, _) if x.is_nan() => initial(p),
+                        (x, 0.0) => Value::Length(Length::Px(x)),
+                        (0.0, pct) => Value::Length(Length::Percent(pct)),
                         _ => keep_picture_calc(x, pct).map_or(initial(p), |i| Value::Length(Length::Calc(i))),
                     }
                 }
+                Value::Grid(i) => match cx.declared_grid(i) {
+                    Grid::Rare(mut rare) => {
+                        let current = as_color(style.0[Property::TextColor as usize]);
+                        rare.compute(
+                            &|l| match l {
+                                Length::Percent(_) => l,
+                                l => Length::Px(length_to_px(l, fs, cx)),
+                            },
+                            &|list| {
+                                if calc::is_tree(list[0]) {
+                                    let m = calc::decode(&|i| list[i], 0).0;
+                                    return (m.eval(&|l: &Linear| l.to_px(fs, cx.root_font_size, cx.viewport)), 0.0);
+                                }
+                                (list[0].to_px(fs, cx.root_font_size, cx.viewport), list[0].pct())
+                            },
+                            current,
+                        );
+                        Value::Grid(cx.grids.borrow_mut().keep(Grid::Rare(rare)))
+                    }
+                    _ => resolve(p, v, &style.0, parent, fs, cx),
+                },
                 v => resolve(p, v, &style.0, parent, fs, cx),
             };
+            let at = set.partition_point(|e| (e.0 as u16) < p as u16);
+            let there = set.get(at).is_some_and(|e| e.0 == p);
+            match (v == initial(p), there) {
+                (true, true) => drop(set.remove(at)),
+                (false, true) => set[at].1 = v,
+                (false, false) => set.insert(at, (p, v)),
+                _ => {}
+            }
         }
         style.2 = keep_pictures(&set);
     }
@@ -2921,13 +3005,12 @@ impl Styles {
     fn differ(&self, a: u32, new: &Styles, b: u32) -> Change {
         let (x, y) = (&self.styles[a as usize].0, &new.styles[b as usize].0);
         let (p, q) = (self.styles[a as usize].2, new.styles[b as usize].2);
-        if p != q && picture_value(p, Property::ScrollbarWidth) != picture_value(q, Property::ScrollbarWidth) {
-            // The one picture property that layout reads: a bar takes room.
-            return Change::Layout;
+        // A list in a set (a gradient, shadows) is a number, so two cascades can give one number to two lists: a set is compared also when the
+        // number is the same.
+        let mut out = if p != 0 || q != 0 { self.pictures_differ(p, new, q) } else { Change::Same };
+        if out == Change::Layout {
+            return out;
         }
-        // The other picture properties are paint only, and a set has the same number when its values are equal. A list in a set (a
-        // gradient, shadows) is a number too, so two cascades can give one number to two lists.
-        let mut out = if p != q || (p != 0 && picture_values(p).iter().any(|&v| matches!(v, Value::Grid(i) if self.grids[i as usize] != new.grids[i as usize]))) { Change::Paint } else { Change::Same };
         for (i, &p) in Property::ALL[..Property::CORE].iter().enumerate() {
             let (u, v) = (x[i], y[i]);
             let same = match (u, v) {
@@ -2937,6 +3020,27 @@ impl Styles {
             };
             if !same {
                 if !Change::paint_only(p, u, v, y[Property::Display as usize]) {
+                    return Change::Layout;
+                }
+                out = Change::Paint;
+            }
+        }
+        out
+    }
+
+    /// How the picture set `q` of `new` differs from the set `p` of these styles.
+    #[cold]
+    #[inline(never)]
+    fn pictures_differ(&self, p: u32, new: &Styles, q: u32) -> Change {
+        let (a, b) = (pictures_of(p), pictures_of(q));
+        let mut out = Change::Same;
+        for &(property, _) in a.0.iter().chain(b.0) {
+            let same = match (a.get(property), b.get(property)) {
+                (Value::Grid(i), Value::Grid(j)) => self.grids[i as usize] == new.grids[j as usize],
+                (u, v) => u == v,
+            };
+            if !same {
+                if !crate::rare::paint_only(property) {
                     return Change::Layout;
                 }
                 out = Change::Paint;
@@ -3059,9 +3163,9 @@ impl ComputedStyle {
         picture_value(self.2, property)
     }
 
-    /// The 15 picture values at once, in the order of `Property::ALL[CORE..]`: one lookup, for the code that reads many of them (paint).
+    /// The picture values at once: one lookup, for the code that reads many of them (paint).
     pub fn pictures(&self) -> Pictures {
-        picture_values(self.2)
+        pictures_of(self.2)
     }
 
     /// The value of any property.
@@ -3105,15 +3209,39 @@ thread_local! {
     static PICTURE_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// The values of the picture properties of one element: `Property::ALL[CORE..]`, in that order.
-pub type Pictures = [Value; Property::COUNT - Property::CORE];
+/// The picture values of one element that are not at the starting value, in the order of `Property`. Most sets have one to five of the 180.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pictures(&'static [(Property, Value)]);
 
-/// The sets of picture values, each one once, for the whole process. A style holds the number of its set (`ComputedStyle::2`): the 12
-/// values would make each style 96 bytes larger and each compare slower, for a few elements of a page. Set 0 is the starting values: it is
-/// not in the list. A `Length::Calc` in a set points to `PictureTable::calcs`, not to `Styles::calcs`: a set is shared by pages.
+impl Pictures {
+    #[inline]
+    pub fn get(self, p: Property) -> Value {
+        self.find(p).unwrap_or_else(|| initial(p))
+    }
+
+    /// The value of `p` when it is not the starting value.
+    #[inline]
+    pub fn find(self, p: Property) -> Option<Value> {
+        self.0.iter().find(|e| e.0 == p).map(|e| e.1)
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = (Property, Value)> {
+        self.0.iter().copied()
+    }
+}
+
+/// A set, and the number of the set that a child with no picture declaration has: the inherited properties of it.
+struct PictureSet {
+    values: &'static [(Property, Value)],
+    inherited: u32,
+}
+
+/// The sets of picture values, each one once, for the whole process. A style holds the number of its set (`ComputedStyle::2`): the values
+/// would make each style larger and each compare slower, for a few elements of a page. Set 0 is the starting values: it is not in the list.
+/// A `Length::Calc` in a set points to `PictureTable::calcs`, not to `Styles::calcs`: a set is shared by pages.
 #[derive(Default)]
 struct PictureTable {
-    sets: Vec<Pictures>,
+    sets: Vec<PictureSet>,
     by_hash: HashMap<u64, Vec<u32>, BuildHasherDefault<Fnv>>,
     calcs: Vec<[f32; 2]>,
 }
@@ -3122,29 +3250,30 @@ static PICTURES: std::sync::Mutex<Option<PictureTable>> = std::sync::Mutex::new(
 /// The most sets, and the most `calc()` values, that the table keeps. A page that makes more gets the starting values.
 const MAX_PICTURES: usize = 1 << 16;
 
-fn picture_start() -> Pictures {
-    std::array::from_fn(|k| initial(Property::ALL[Property::CORE + k]))
-}
-
 /// The value of a picture property in the set `id`.
 #[cold]
 #[inline(never)]
 fn picture_value(id: u32, p: Property) -> Value {
-    if id == 0 {
-        return initial(p);
-    }
-    let guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().map_or_else(|| initial(p), |t| t.sets[id as usize - 1][p as usize - Property::CORE])
+    pictures_of(id).get(p)
 }
 
+fn pictures_of(id: u32) -> Pictures {
+    if id == 0 {
+        return Pictures(&[]);
+    }
+    let guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+    Pictures(guard.as_ref().map_or(&[], |t| t.sets[id as usize - 1].values))
+}
+
+/// The number of the set of a child of an element with the set `id`, when the child has no picture declaration.
 #[cold]
 #[inline(never)]
-fn picture_values(id: u32) -> Pictures {
-    let guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
-    match (id, guard.as_ref()) {
-        (1.., Some(t)) => t.sets[id as usize - 1],
-        _ => picture_start(),
+fn inherited_pictures(id: u32) -> u32 {
+    if id == 0 {
+        return 0;
     }
+    let guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map_or(0, |t| t.sets[id as usize - 1].inherited)
 }
 
 /// The pixels and the percent of a `Length::Calc` in the picture values of a style.
@@ -3169,23 +3298,58 @@ fn keep_picture_calc(px: f32, pct: f32) -> Option<u32> {
 }
 
 /// The number of the set `set`. 0 when it is the starting values, or the table is full.
-fn keep_pictures(set: &Pictures) -> u32 {
-    if *set == picture_start() {
+fn keep_pictures(set: &[(Property, Value)]) -> u32 {
+    if set.is_empty() {
         return 0;
     }
-    let hash = hash_values(0xcbf2_9ce4_8422_2325, set);
+    let inherited: Vec<(Property, Value)> = set.iter().copied().filter(|e| inherits(e.0)).collect();
+    let inherited = if inherited.len() == set.len() { None } else { Some(keep_pictures(&inherited)) };
+    let hash = set.iter().fold(0xcbf2_9ce4_8422_2325, |h, &(p, v)| hash_values(h ^ p as u64, &[v]));
     let mut guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
     let t = guard.get_or_insert_with(PictureTable::default);
-    if let Some(&id) = t.by_hash.get(&hash).and_then(|list| list.iter().find(|&&i| t.sets[i as usize - 1] == *set)) {
+    if let Some(&id) = t.by_hash.get(&hash).and_then(|list| list.iter().find(|&&i| t.sets[i as usize - 1].values == set)) {
         return id;
     }
     if t.sets.len() >= MAX_PICTURES {
         return 0;
     }
-    t.sets.push(*set);
-    let id = t.sets.len() as u32;
+    let id = t.sets.len() as u32 + 1;
+    t.sets.push(PictureSet { values: Box::leak(set.into()), inherited: inherited.unwrap_or(id) });
     t.by_hash.entry(hash).or_default().push(id);
     id
+}
+
+/// `white-space` when `text-wrap-mode` or `white-space-collapse` (`p`) is `v`: the two are its parts.
+fn white_space(p: Property, v: Value, now: Value, parent: Value) -> Value {
+    use Keyword as K;
+    let split = |v: Value| match v {
+        Value::Keyword(K::Nowrap) => (K::Collapse, K::Nowrap),
+        Value::Keyword(K::Pre) => (K::Preserve, K::Nowrap),
+        Value::Keyword(K::PreWrap) => (K::Preserve, K::Wrap),
+        Value::Keyword(K::PreLine) => (K::PreserveBreaks, K::Wrap),
+        Value::Keyword(K::BreakSpaces) => (K::BreakSpaces, K::Wrap),
+        _ => (K::Collapse, K::Wrap),
+    };
+    let (mut collapse, mut wrap) = split(now);
+    let given = match v {
+        Value::Inherit | Value::Unset => {
+            let (c, w) = split(parent);
+            if p == Property::TextWrapMode { w } else { c }
+        }
+        Value::Keyword(k) => k,
+        _ if p == Property::TextWrapMode => K::Wrap,
+        _ => K::Collapse,
+    };
+    *if p == Property::TextWrapMode { &mut wrap } else { &mut collapse } = given;
+    Value::Keyword(match (collapse, wrap) {
+        (K::Preserve | K::PreserveSpaces | K::BreakSpaces, K::Nowrap) => K::Pre,
+        (K::Preserve | K::PreserveSpaces, _) => K::PreWrap,
+        // A line break that stays, with no wrap, has no word of its own: the text wraps (a gap).
+        (K::PreserveBreaks, _) => K::PreLine,
+        (K::BreakSpaces, _) => K::BreakSpaces,
+        (_, K::Nowrap) => K::Nowrap,
+        _ => K::Normal,
+    })
 }
 
 /// Can the text of a block have a declaration? A declaration has a name in front of its `:`. This says `false` only when no `:` has one
@@ -3226,7 +3390,7 @@ fn split_pictures(decls: &mut Vec<Declared>, start: usize) -> (usize, u16) {
 }
 
 /// The starting value of a property. `currentcolor` for the border colors: `resolve` turns it into the color of the element.
-fn initial(p: Property) -> Value {
+pub fn initial(p: Property) -> Value {
     use Keyword as K;
     use Property::*;
     let px = |v| Value::Length(Length::Px(v));
@@ -3282,6 +3446,7 @@ fn initial(p: Property) -> Value {
         BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => px(3.0),
         // `medium`. With the style `none` it is 0: `compute` does that.
         BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => Value::Keyword(K::CurrentColor),
+        _ => crate::rare::initial(p),
     }
 }
 
@@ -3291,10 +3456,18 @@ pub const fn inherited(p: Property) -> bool {
     matches!(p, TextColor | FontSize | FontWeight | FontStyle | FontFamily | LineHeight | LetterSpacing | WordSpacing | TextAlign | TextTransform | WhiteSpace | OverflowWrap | WordBreak | ListStyleType | Visibility | PointerEvents | Cursor | Fill | Stroke | BorderCollapse | BorderSpacingH | BorderSpacingV | CaptionSide | Direction)
 }
 
+/// `inherited` for any property.
+pub fn inherits(p: Property) -> bool {
+    match crate::rare::spec(p) {
+        Some(s) => s.inherited,
+        None => inherited(p) || matches!(p, Property::StrokeDasharray | Property::StrokeDashoffset),
+    }
+}
+
 /// The properties that `inherited` names, as bits.
 const INHERITED: u128 = {
     let (mut bits, mut i) = (0, 0);
-    while i < Property::COUNT {
+    while i < Property::CORE {
         if inherited(Property::ALL[i]) {
             bits |= 1 << i;
         }
@@ -3858,8 +4031,9 @@ mod tests {
         let get = |id, p| all.style(by_id(&doc, id)).unwrap().picture(p);
         // The id beats the class and the tag; a later rule of the same weight wins; the attribute beats all but `!important`.
         assert_eq!([get("a", BackgroundImage), get("b", BackgroundImage), get("c", BackgroundImage)], [url("y.png"), url("i.png"), url("imp.png")]);
-        // The list uses its first layer; the color is the one of the last layer; `var()` is read with the custom properties of the element.
-        assert_eq!([get("d", BackgroundImage), get("d", BackgroundRepeat), get("d", MaskImage)], [url("first.png"), Value::Keyword(Keyword::NoRepeat), url("v.png")]);
+        // Two layers are a list; the color is the one of the last layer; `var()` is read with the custom properties of the element.
+        assert!(matches!([get("d", BackgroundImage), get("d", BackgroundRepeat)], [Value::Grid(_), Value::Grid(_)]));
+        assert_eq!(get("d", MaskImage), url("v.png"));
         assert_eq!(all.style(by_id(&doc, "d")).unwrap().get(BackgroundColor), Value::Color(Color { r: 255, g: 0, b: 0, a: 255 }));
     }
 

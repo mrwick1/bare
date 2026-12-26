@@ -17,6 +17,9 @@ pub mod hints;
 pub mod matching;
 pub mod motion;
 pub mod parser;
+pub mod rare;
+#[cfg(test)]
+mod rare_tests;
 pub mod rule_cache;
 mod scan;
 pub mod selector;

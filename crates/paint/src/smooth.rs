@@ -20,7 +20,7 @@ fn lerp(p: u32, q: u32, t: u32) -> u32 {
 }
 
 /// `p` times `k` of 255 (each channel, rounded).
-fn scale(p: u32, k: u32) -> u32 {
+pub(crate) fn scale(p: u32, k: u32) -> u32 {
     let rb = (p & LANES) * k + 0x0080_0080;
     let ag = ((p >> 8) & LANES) * k + 0x0080_0080;
     let rb = ((rb + ((rb >> 8) & LANES)) >> 8) & LANES;
@@ -28,11 +28,26 @@ fn scale(p: u32, k: u32) -> u32 {
     rb | ag
 }
 
-fn take(st: &mut State, n: usize, fill: u32) -> Vec<u32> {
+pub(crate) fn take(st: &mut State, n: usize, fill: u32) -> Vec<u32> {
     let mut v = st.spare.pop().unwrap_or_default();
     v.clear();
     v.resize(n, fill);
     v
+}
+
+/// `map` is a box drawn over white, and `black` the same box over black. Make `map` its premultiplied pixels with their alpha: the alpha comes from the
+/// difference, and the color over black is right as it is. A color is never over its alpha.
+pub(crate) fn alpha(map: &mut [u32], black: &[u32]) {
+    for (p, &k) in map.iter_mut().zip(black) {
+        let o = *p;
+        if o == k {
+            continue;
+        }
+        let d = |s: u32| ((o >> s) & 255).saturating_sub((k >> s) & 255);
+        let a = 255 - ((d(16) + d(8) + d(0)) / 3).min(255);
+        let c = |s: u32| ((k >> s) & 255).min(a) << s;
+        *p = a << 24 | c(16) | c(8) | c(0);
+    }
 }
 
 /// Draw `body`, the items of the box `r` (page pixels), on `canvas` under the matrix `m`. `clip` and `bounds` are as for `turned`.
@@ -51,17 +66,7 @@ pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRec
         *px = sub.pixels.into_vec();
     }
     let [(_, mut map), (_, black)] = both;
-    // The alpha from the difference, and the color over black as it is. A color is never over its alpha.
-    for (p, &k) in map.iter_mut().zip(&black) {
-        let o = *p;
-        if o == k {
-            continue;
-        }
-        let d = |s: u32| ((o >> s) & 255).saturating_sub((k >> s) & 255);
-        let a = 255 - ((d(16) + d(8) + d(0)) / 3).min(255);
-        let c = |s: u32| ((k >> s) & 255).min(a) << s;
-        *p = a << 24 | c(16) | c(8) | c(0);
-    }
+    alpha(&mut map, &black);
     st.spare.push(black);
     map[..w].fill(0);
     map[(h - 1) * w..].fill(0);

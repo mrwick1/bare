@@ -144,7 +144,7 @@ pub fn geometry(set: &Pictures, p: Props, image: (u32, u32), area: IRect, natura
         }
         _ => None,
     };
-    let get = |p: Property| set[p as usize - Property::CORE];
+    let get = |p: Property| set.get(p);
     let (sx, sy) = (get(p.size[0]), get(p.size[1]));
     let (w, h) = match sx {
         Value::Keyword(k @ (Keyword::Cover | Keyword::Contain)) if natural => {

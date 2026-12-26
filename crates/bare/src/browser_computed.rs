@@ -69,7 +69,7 @@
 //!
 //! Pseudo-elements (`getComputedStyle(el, '::before')`): `::before` and `::after` (and the old one-colon forms) read the style that their
 //! rules give, with `content` (`RuleSet::style_pseudo`), also when they make no box. A pseudo-element with no rule, and the other ones,
-//! read as one that no rule matches: the inherited properties (`bare_css::cascade::inherited`, and custom properties) are the element's,
+//! read as one that no rule matches: the inherited properties (`bare_css::cascade::inherits`, and custom properties) are the element's,
 //! every other property is initial (`display` is `inline`, `width` is `auto`), and `content` is `normal`. It throws nothing. Valid names:
 //! `::before`, `::after`, `::first-line`, `::first-letter` (and the old one-colon forms), `::marker`, `::placeholder`, `::selection`,
 //! `::backdrop`, `::file-selector-button`, `::-webkit-*`. Another string that starts with
@@ -83,14 +83,14 @@ use crate::browser_sources::Roots;
 use crate::browser::*;
 use crate::browser_geom::illegal_s;
 use crate::browser_scoped::*;
-use crate::browser_style::{current, keys_of, null_empty_s, required_s, to_u32_s};
-use bare_js_api::{Args, HostFn, Local, Type};
+use crate::browser_style::{current, null_empty_s, required_s, to_u32_s};
+use bare_js_api::{Args, Local, Type};
 use crate::browser_style_block::{self as blk, Fail, Lim, custom};
 use crate::browser_used::{Ctx, calc_of, calc_text, flow_text, grid_text};
 use crate::browser_ui::chains;
-use bare_css::cascade::{self, ComputedStyle, Origin, RuleSet, Scopes, Source, StyleChain, Styles, UA_CSS, inherited};
+use bare_css::cascade::{self, ComputedStyle, Origin, RuleSet, Scopes, Source, StyleChain, Styles, UA_CSS, inherits};
 use bare_css::rule_cache::{self, Part};
-use bare_css::values::{Keyword, Length, Property, SHORTHANDS, Value as Cv, shorthand_longhands};
+use bare_css::values::{Keyword, Length, Property, Value as Cv, all_longhands};
 use bare_html::dom::{DAMAGE_STYLE, Mark, NodeData, NodeId};
 use crate::js_limits::LimitKind;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -207,7 +207,7 @@ pub(crate) struct Computed<E: Eng> {
     objs: RefCell<IdMap<<E as Eng>::Obj, NodeId>>,
     /// The declarations that are not of the element itself: `PSEUDO` (a pseudo-element) or `EMPTY` (a colon string that is no pseudo-element).
     pub(crate) kinds: RefCell<IdMap<<E as Eng>::Obj, u8>>,
-    proto: OnceCell<<E as Eng>::Obj>,
+    pub(crate) proto: OnceCell<<E as Eng>::Obj>,
     fixed: RefCell<Vec<<E as Eng>::Obj>>,
     pub(crate) ext: RefCell<HashMap<String, Vec<SheetPart>>>,
     ext_bytes: Cell<usize>,
@@ -341,7 +341,24 @@ impl Snap {
                 });
             }
         }
+        let current = self.style.color(Property::TextColor);
         Ok(match v {
+            // The two parts of `white-space` are not kept on their own.
+            _ if p == Property::TextWrapMode => match self.style.get(Property::WhiteSpace) {
+                Cv::Keyword(Keyword::Nowrap | Keyword::Pre) => "nowrap",
+                _ => "wrap",
+            }.to_string(),
+            _ if p == Property::WhiteSpaceCollapse => match self.style.get(Property::WhiteSpace) {
+                Cv::Keyword(Keyword::Pre | Keyword::PreWrap) => "preserve",
+                Cv::Keyword(Keyword::PreLine) => "preserve-breaks",
+                Cv::Keyword(Keyword::BreakSpaces) => "break-spaces",
+                _ => "collapse",
+            }.to_string(),
+            Cv::Initial => match bare_css::rare::initial_text(p) {
+                Some("rgb(0, 0, 0)") | None => return Err(NO_TEXT),
+                Some(t) => t.to_string(),
+            },
+            Cv::Keyword(Keyword::CurrentColor) => color_text(current),
             // Chrome gives `normal` for `letter-spacing` and `0px` for `word-spacing`.
             Cv::Keyword(Keyword::Normal) if p == Property::WordSpacing => "0px".to_string(),
             Cv::Keyword(Keyword::None) if bare_css::motion::is_motion(p) => bare_css::motion::initial_text(p).to_string(),
@@ -361,20 +378,24 @@ impl Snap {
             Cv::Length(Length::Percent(x)) => format!("{}%", num(x)),
             Cv::Length(Length::Calc(i)) if p.is_picture() => calc_of(bare_css::cascade::picture_calc(i)),
             Cv::Length(Length::Calc(i)) => calc_text(&self.styles, i),
+            Cv::Grid(i) if let bare_css::grid::Grid::Rare(r) = self.styles.grid(i) => bare_css::rare::text(&r.0, Some(current), &|g| gradient_text(g, current)),
             Cv::Grid(i) if p == Property::BoxShadow => match self.styles.grid(i) {
                 bare_css::grid::Grid::Shadows(list) => shadows_text(list, self.style.color(Property::TextColor)),
                 _ => return Err(NO_TEXT),
             },
-            Cv::Grid(i) if p == Property::BackgroundImage => match self.styles.grid(i) {
+            Cv::Grid(i) if matches!(p, Property::BackgroundImage | Property::MaskImage) => match self.styles.grid(i) {
                 bare_css::grid::Grid::Gradient(g) => gradient_text(g, self.style.color(Property::TextColor)),
                 _ => return Err(NO_TEXT),
             },
             Cv::Grid(i) => grid_text(&self.styles, self.styles.grid(i)),
-            Cv::Color(c) if c.a == 255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),
-            Cv::Color(c) => format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)),
+            Cv::Color(c) => color_text(c),
             _ => return Err(NO_TEXT),
         })
     }
+}
+
+fn color_text(c: bare_css::color::Color) -> String {
+    if c.a == 255 { format!("rgb({}, {}, {})", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)) }
 }
 
 /// The computed text of a gradient: the shape when it is not the default one, then the stops. A stop with two places is two stops.
@@ -1039,13 +1060,15 @@ impl<E: Eng> Dom<E> {
             return self.computed_dash(it, el, &key);
         }
         let long = Property::from_name(&key);
-        if !is_custom && long.is_none() && !SHORTHANDS.contains(&key.as_str()) {
-            return Ok(String::new());
+        if !is_custom && long.is_none() && all_longhands(&key).is_none() {
+            // `-webkit-filter` is `filter`.
+            let real = bare_css::rare::alias(&key);
+            return if real == key { Ok(String::new()) } else { self.computed_value(it, el, real, kind) };
         }
         if long == Some(Property::Direction) && self.connected(it, el)? && self.direction_needs_text(it, el)? {
             return Err(Self::gate(AUTO_DIR));
         }
-        let longs = long.as_ref().map(std::slice::from_ref).or_else(|| shorthand_longhands(&key));
+        let longs = long.as_ref().map(std::slice::from_ref).or_else(|| all_longhands(&key));
         // The chain of `el` has the styles of `el` and its ancestors. A value that layout decides needs those of the whole page.
         let ruled = generated.is_some();
         let snap = match generated {
@@ -1071,14 +1094,20 @@ impl<E: Eng> Dom<E> {
         let used = if kind == PSEUDO { None } else { self.used_for(it, &s, el, longs)? };
         let init = (kind == PSEUDO && !ruled).then(|| Snap { styles: s.styles.clone(), style: ComputedStyle::initial(), hidden: true, partial: s.partial });
         let pick = |p: Property| match &init {
-            Some(i) if !inherited(p) => i,
+            Some(i) if !inherits(p) => i,
             _ => &s,
         };
         let doc = self.doc.borrow();
         let ctx = used.as_ref().map(|u| Ctx::new(&doc, &s.styles, u, el));
-        // The engine keeps only the line of `text-decoration`; Chrome writes the shorthand as that line when the style and the color are the defaults.
-        if long.is_some() || key == "text-decoration" {
+        if long.is_some() {
             return pick(longs[0]).text(longs[0], ctx.as_ref()).map_err(Self::gate);
+        }
+        if key == "all" {
+            return Ok(String::new());
+        }
+        if bare_css::rare::joins(&key) {
+            let list = longs.iter().map(|&p| pick(p).text(p, ctx.as_ref()).map_err(Self::gate)).collect::<R<E, Vec<_>>>()?;
+            return Ok(bare_css::rare::join(&key, &list).unwrap_or_default());
         }
         if key == "grid-row" || key == "grid-column" {
             let (a, b) = (pick(longs[0]).text(longs[0], ctx.as_ref()).map_err(Self::gate)?, pick(longs[1]).text(longs[1], ctx.as_ref()).map_err(Self::gate)?);
@@ -1452,8 +1481,13 @@ pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> 
     Ok(())
 }
 
-/// The computed prototype, made with the style prototype `sproto` (`browser_style::ensure`). `props` are its property names.
-pub(crate) fn fill<E: Eng>(d: &Dom<E>, it: &mut E::Vm, sproto: E::Obj, props: &[&'static str]) -> R<E, ()> {
+/// The getter and the setter of the property `css`. The computed `transform` is the matrix of the list (`computed_transform`).
+pub(crate) fn accessors<E: Eng>(css: &str) -> (HS<E>, HS<E>) {
+    (if matches!(css, "transform" | "-webkit-transform") { transform_get } else { named_get }, named_set)
+}
+
+/// The computed prototype, made with the style prototype `sproto` (`browser_style::ensure`).
+pub(crate) fn fill<E: Eng>(d: &Dom<E>, it: &mut E::Vm, sproto: E::Obj) -> R<E, ()> {
     let proto = d.obj(it, sproto)?;
     d.def_get_s(it, proto, "cssText", css_text, Some(set_css_text))?;
     d.def_get_s(it, proto, "length", length, None)?;
@@ -1463,34 +1497,7 @@ pub(crate) fn fill<E: Eng>(d: &Dom<E>, it: &mut E::Vm, sproto: E::Obj, props: &[
     d.def_method_s(it, proto, "getPropertyPriority", 1, get_property_priority)?;
     d.def_method_s(it, proto, "setProperty", 2, set_property)?;
     d.def_method_s(it, proto, "removeProperty", 1, remove_property)?;
-    let mut nm = String::new();
-    bare_js_api::enter(it, |s| {
-        for (i, css) in props.iter().enumerate() {
-            let keys = keys_of(css);
-            let (gid, sid) = (d.scoped.borrow().len() as u32, d.scoped.borrow().len() as u32 + 1);
-            nm.clear();
-            nm.push_str("get ");
-            nm.push_str(&keys[0]);
-            let gf = d.add_fn_s_raw(s, named_get, &nm, 0, HostFn::Method)?;
-            nm.replace_range(..3, "set");
-            let sf = d.add_fn_s_raw(s, named_set, &nm, 1, HostFn::Method)?;
-            d.style.fns.borrow_mut().extend([(gid, i), (sid, i)]);
-            let it = s.engine();
-            for k in &keys {
-                let key = d.key(it, k)?;
-                d.define_accessor(it, proto, key, gf, Some(sf))?;
-            }
-        }
-        Ok(())
-    })?;
-    // The computed `transform` is the matrix of the list (`computed_transform`), so the computed object has its own accessor.
-    for css in ["transform", "-webkit-transform"] {
-        let gf = d.add_fn_s_obj(it, transform_get, &format!("get {}", keys_of(css)[0]), 0, HostFn::Method)?;
-        for k in keys_of(css) {
-            let key = d.key(it, &k)?;
-            d.define_accessor(it, proto, key, gf, None)?;
-        }
-    }
+    it.h_set_lazy_on(proto)?;
     d.computed.fixed.borrow_mut().push(proto);
     let _ = d.computed.proto.set(proto);
     Ok(())
