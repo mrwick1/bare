@@ -3,7 +3,7 @@
 // `c.eval(js)` runs JS in the page and returns the value. `c.shot(path)` writes a PNG. `c.wheel(x, y, dx, dy)`, `c.key(name)`,
 // `c.mouse(type, x, y, extra)` use the same input pipeline as a device. `c.close()` stops Chrome.
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -11,13 +11,13 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function open(file, width, height, { bars = false, args = [], url = '' } = {}) {
   const dir = mkdtempSync(join(process.env.BARE_TMP ?? tmpdir(), 'chrome-cdp-'));
-  const port = 9400 + Math.floor(Math.random() * 400);
-  const flags = ['--headless=new', '--no-sandbox', '--disable-gpu', '--force-device-scale-factor=1', `--window-size=${width},${height}`, `--user-data-dir=${dir}`, `--remote-debugging-port=${port}`, ...args];
+  const flags = ['--headless=new', '--no-sandbox', '--disable-gpu', '--force-device-scale-factor=1', `--window-size=${width},${height}`, `--user-data-dir=${dir}`, '--remote-debugging-port=0', ...args];
   if (!bars) flags.push('--hide-scrollbars');
   const chrome = spawn('google-chrome-stable', [...flags, 'about:blank'], { stdio: 'ignore' });
+  // Chrome picks a free port and writes it to this file, so many runs at once never share one.
   let targets;
   for (let i = 0; i < 100; i++) {
-    try { targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json(); if (targets.some((t) => t.type === 'page')) break; } catch {}
+    try { targets = await (await fetch(`http://127.0.0.1:${readFileSync(join(dir, 'DevToolsActivePort'), 'utf8').split('\n')[0]}/json`)).json(); if (targets.some((t) => t.type === 'page')) break; } catch {}
     await sleep(100);
   }
   const ws = new WebSocket(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
