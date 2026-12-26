@@ -30,7 +30,10 @@ pub mod raster2d;
 mod resize;
 #[cfg(test)]
 mod resize_tests;
+mod hair;
 mod round;
+#[cfg(test)]
+mod round_tests;
 mod shadow;
 mod smooth;
 #[cfg(test)]
@@ -265,6 +268,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
             Item::Circle { r, color } => canvas.stroke_circle(at(r), color, clip),
             Item::Ring { shape: k, color } => canvas.fill_ring(&shape(k), &shape(k + 1), color, clip),
+            Item::Shadow { shape: k, color, sigma: 0.0, .. } => canvas.fill_beside(&shape(k), &shape(k + 1), color, clip),
             Item::Shadow { shape: k, color, sigma, inset } => {
                 let (soft, edge) = if inset { (k + 1, k) } else { (k, k + 1) };
                 canvas.fill_shadow(&shape(soft), &shape(edge), sigma * s, inset, color, clip);

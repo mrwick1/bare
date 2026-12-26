@@ -966,29 +966,7 @@ pub(crate) fn children(cx: &mut Cx, node: NodeId, space: Space, top_open: bool, 
                 let pos = next(&kids, here);
                 let (forced, moved) = if cx.floats.is_empty() { (None, None) } else { avoid_floats(cx, b, space, pos) };
                 if let Some(y) = moved {
-                    // Clearance: the block goes down to `y`, below the floats. Its top margin no longer collapses with
-                    // the margins above it: they are resolved here.
-                    if kids.open {
-                        kids.top_y = here.y + here.strut.with(kids.bottom).sum();
-                        kids.open = false;
-                        kids.top = kids.bottom;
-                    }
-                    kids.bottom = Strut::default();
-                    let mt = resolve(cx, cx.tree.style(b).get(Property::MarginTop), Some(space.width)).unwrap_or(0.0);
-                    let done = sized(cx, b, space, forced, None, Pos { x: here.x, y: y - mt, strut: Strut::default() });
-                    let top = Strut { positive: mt.max(0.0), negative: mt.min(0.0) }.with(done.top);
-                    let y = y - mt - kids.top_y + top.sum();
-                    cx.out[done.fragment].rect.y = y + dy;
-                    cx.out[done.fragment].rect.x += dx;
-                    if part > 0.0 {
-                        align(cx, b, space, done.fragment, part);
-                    }
-                    kids.y = y + done.height;
-                    if let Some(b) = done.baseline {
-                        kids.baseline = Some(y + b);
-                    }
-                    kids.bottom.add(done.margin_bottom);
-                    kids.bottom.merge(done.bottom);
+                    cleared(cx, b, space, forced, &mut kids, here, y, (dx, dy), part);
                     continue;
                 }
                 let done = if stable && cx.floats.is_empty() {
@@ -1043,6 +1021,35 @@ pub(crate) fn children(cx: &mut Cx, node: NodeId, space: Space, top_open: bool, 
         }
     }
     kids
+}
+
+/// Lay out the block `b` that goes down to `y`, below the floats (see `children`, whose frame must stay small).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn cleared(cx: &mut Cx, b: NodeId, space: Space, forced: Option<(f32, f32, f32)>, kids: &mut Kids, here: Pos, y: f32, (dx, dy): (f32, f32), part: f32) {
+    // Clearance: the block goes down to `y`, below the floats. Its top margin no longer collapses with
+    // the margins above it: they are resolved here.
+    if kids.open {
+        kids.top_y = here.y + here.strut.with(kids.bottom).sum();
+        kids.open = false;
+        kids.top = kids.bottom;
+    }
+    kids.bottom = Strut::default();
+    let mt = resolve(cx, cx.tree.style(b).get(Property::MarginTop), Some(space.width)).unwrap_or(0.0);
+    let done = sized(cx, b, space, forced, None, Pos { x: here.x, y: y - mt, strut: Strut::default() });
+    let top = Strut { positive: mt.max(0.0), negative: mt.min(0.0) }.with(done.top);
+    let y = y - mt - kids.top_y + top.sum();
+    cx.out[done.fragment].rect.y = y + dy;
+    cx.out[done.fragment].rect.x += dx;
+    if part > 0.0 {
+        align(cx, b, space, done.fragment, part);
+    }
+    kids.y = y + done.height;
+    if let Some(b) = done.baseline {
+        kids.baseline = Some(y + b);
+    }
+    kids.bottom.add(done.margin_bottom);
+    kids.bottom.merge(done.bottom);
 }
 
 /// `<center>` and `align` move the blocks too: the part of the room beside a block that goes to its left.

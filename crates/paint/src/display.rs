@@ -76,7 +76,7 @@ pub enum Item {
     Ring { shape: u32, color: u32 },
     /// A line of 1 px on the circle that fits in `r`: the marker of a list item.
     Circle { r: IRect, color: u32 },
-    /// The blurred shadow of a box. Outside: the shadow is `shapes[shape]`, and nothing goes inside `shapes[shape + 1]`. `inset`: the box is
+    /// The shadow of a box, or (with a `sigma` of 0 only) a part of a round border. Outside: the shadow is `shapes[shape]`, and nothing goes inside `shapes[shape + 1]`. `inset`: the box is
     /// `shapes[shape]`, and the shadow is around the hole `shapes[shape + 1]`.
     Shadow { shape: u32, color: u32, sigma: f32, inset: bool },
     /// A line of `width` pixels through `n` points from `DisplayList::points[at]`. One point is a dot.
@@ -1291,7 +1291,7 @@ impl<'a> Builder<'a> {
             let at = self.list.shapes.len() as u32;
             self.list.shapes.push(outer);
             self.list.shapes.push(inner);
-            self.push(line, if sigma > 0.0 { Item::Shadow { shape: at, color, sigma, inset } } else { Item::Ring { shape: at, color } });
+            self.push(line, Item::Shadow { shape: at, color, sigma, inset });
         }
     }
 

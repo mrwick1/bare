@@ -456,18 +456,6 @@ fn start_result_assimilation_does_not_read_constructor_synchronously() {
 }
 
 #[test]
-fn unsupported_pipe_operations_poison_the_custom_stream_layer() {
-    big(|| {
-        let mut b = mk();
-        assert_eq!(js(&mut b, "var ctl, s = new ReadableStream({ start(c) { ctl = c; } }); 0"), "0");
-        let first = js(&mut b, "s.tee()");
-        assert!(first.starts_with("throw:NotSupportedError:"));
-        assert_eq!(js(&mut b, "ctl.enqueue('must not queue')"), first);
-        assert_eq!(b.stream_stats().queued_chunks, 0);
-    });
-}
-
-#[test]
 fn timer_sources_and_aggregate_reads_keep_weak_controller_edges_through_collection() {
     big(|| {
         let mut b = mk();

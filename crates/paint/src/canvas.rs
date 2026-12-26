@@ -352,17 +352,19 @@ impl<'a> Canvas<'a> {
         if vis.is_empty() || color >> 24 == 0 {
             return;
         }
-        let hole = inner.r.intersect(outer.r);
-        if hole != inner.r && !inner.r.is_empty() {
-            return self.fill_beside(outer, inner, hole, vis, color);
-        }
         self.fill_round(outer, Some(inner), vis, color);
     }
 
-    /// `fill_ring` for an `inner` that goes out of `outer` (`box-shadow: inset 0 -1px`). `hole`: the part in both boxes.
-    #[cold]
+    /// Fill `outer`, with `inner` clipped out: a `box-shadow` with no blur. Chrome multiplies the two coverages here, and draws a border as a line.
+    /// `inner` may go out of `outer` (`box-shadow: inset 0 -1px`).
     #[inline(never)]
-    fn fill_beside(&mut self, outer: &Shape, inner: &Shape, hole: IRect, vis: IRect, color: u32) {
+    pub fn fill_beside(&mut self, outer: &Shape, inner: &Shape, color: u32, clip: IRect) {
+        let vis = outer.r.intersect(clip).intersect(self.bounds());
+        if vis.is_empty() || color >> 24 == 0 {
+            return;
+        }
+        // The part in both boxes.
+        let hole = inner.r.intersect(outer.r);
         if hole.is_empty() {
             return self.fill_shape(outer, color, vis);
         }
