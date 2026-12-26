@@ -6,6 +6,8 @@ pub mod cascade;
 pub mod color;
 mod colors;
 pub mod content;
+pub mod families;
+pub mod font_face;
 pub mod modern_color;
 pub mod form;
 pub mod generated;
@@ -24,6 +26,10 @@ pub mod selector;
 mod calc_infinity_tests;
 #[cfg(test)]
 mod env_tests;
+#[cfg(test)]
+mod families_tests;
+#[cfg(test)]
+mod font_face_tests;
 #[cfg(test)]
 mod hints_quirks_tests;
 #[cfg(test)]
