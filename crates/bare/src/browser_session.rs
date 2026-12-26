@@ -127,6 +127,8 @@ pub struct SessionConfig {
     /// one stays. `run` and `navigate` also return at once: the document downloads on a worker, and the turns of `resume` load it.
     /// See `docs/internal/decisions.md` ("Input that does not wait").
     pub live: bool,
+    /// The window: a failed load of a live session shows an error page. Else the session ends with `LoadFailed`, so a driver sees the failure.
+    pub(crate) error_page: bool,
     /// Where downloads go (see `downloads.rs`). `None`: a response that the page cannot show is a failed load.
     pub downloads: Option<downloads::Downloads>,
 }
@@ -147,6 +149,7 @@ impl SessionConfig {
             virtual_clock: bare_net::vclock::on(),
             storage: None,
             live: false,
+            error_page: false,
             downloads: None,
         }
     }
@@ -518,7 +521,7 @@ pub(crate) fn load_error_text(d: &str) -> String {
     format!("network error: {kind}")
 }
 
-/// The document that a live session (the window) shows for a failed load, in place of a blank page.
+/// The document that the window shows for a failed load, in place of a blank page.
 fn error_page(url: &str, why: &str) -> String {
     let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     format!(
@@ -753,6 +756,11 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
 }
 
 impl Session {
+    /// See `SessionConfig::error_page`.
+    pub(crate) fn show_load_errors(&mut self) {
+        self.cfg.error_page = true;
+    }
+
     pub fn new(mut cfg: SessionConfig) -> Session {
         let store = cfg.storage.take().unwrap_or_default();
         Session { cfg, store, browser: None, used: Used::default(), hist: Vec::new(), at: 0, client: None, loading: None, load_at: Instant::now(), parsing: None, status: 0, isolation_requested: None, popup_opener: None }
@@ -1170,7 +1178,7 @@ impl Session {
                     return SessionStop::Page(Stop::Settled);
                 }
                 // The window shows why, as an error page at the failed URL. It has no script.
-                Err(why) if self.cfg.live && !why.is_empty() => {
+                Err(why) if self.cfg.error_page && !why.is_empty() => {
                     fetched = Some(Ok((n.url.clone(), tree::parse(&error_page(&n.url, &why)), None, false)));
                     next = Some(n);
                 }

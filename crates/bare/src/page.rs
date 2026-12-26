@@ -515,6 +515,13 @@ impl Page {
         Ok(page)
     }
 
+    /// Show an error page when a load fails (the window). Without it, `load_error` gives the cause.
+    pub(crate) fn show_load_errors(&mut self) {
+        if let Source::Session(s) = &mut self.source {
+            s.show_load_errors();
+        }
+    }
+
     /// Give the first loaded document a candidate opener, before any script runs.
     pub fn set_popup_opener(&mut self, opener: crate::agent::PopupOpener) {
         if let Source::Session(s) = &mut self.source {

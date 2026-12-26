@@ -11,7 +11,7 @@ Step 3 of `design-shared-profiles.md`.
 - `profiles` reads files only (`profile::summarize`). It takes no lock and makes no file or directory. A profile that this process has open gives its live cookies (`Profile::joined`).
 - The receipt of `open` says `profile NAME (shared with N sessions)` or `profile NAME (new, empty)`. N counts the other sessions. "New" means the directory holds nothing but `profile.lock`. The line of `close` stays `profile NAME`.
 - A process-wide count of sessions by profile directory (`ProfileUse`) backs the rules. A claim ends with its session. The check and the claim happen under one lock.
-- Tool descriptions and the module comment are updated. To stay inside the 24500-character budget, the `open` and `emulate` descriptions no longer list the emulation fields (the input schema still does).
+- Tool descriptions and the module comment are updated. To stay inside the 24500-character budget, texts that repeat the schema or an error message are shorter.
 
 ## Tests
 
