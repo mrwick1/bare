@@ -1052,6 +1052,49 @@ impl<'a> Builder<'a> {
         if set.find(Property::BorderImageSource).is_none() || !self.border_image(line, set, b, style) {
             self.borders(line, b, style, round);
         }
+        if set.find(Property::ColumnRuleStyle).is_some() {
+            self.column_rules(f, i, set, style, line);
+        }
+    }
+
+    /// `column-rule`: a line in the middle of each gap that has a column after it.
+    #[cold]
+    fn column_rules(&mut self, f: &Fragment, i: usize, set: Pictures, style: &ComputedStyle, line: bool) {
+        let Value::Keyword(kind) = set.get(Property::ColumnRuleStyle) else { return };
+        let width = effects::width_of(set, Property::ColumnRuleWidth).round() as i32;
+        let color = match set.find(Property::ColumnRuleColor) {
+            Some(Value::Color(c)) => argb(c),
+            _ => argb(style.color(Property::TextColor)),
+        };
+        let area = content_box(f, style);
+        let Some((_, w, gap)) = bare_layout::columns::used(&self.tree, style, (area.x1 - area.x0) as f32) else { return };
+        if width <= 0 || matches!(kind, Keyword::None | Keyword::Hidden) {
+            return;
+        }
+        // A box that spans the columns ends the lines, and new ones start below it. A run: its top, its bottom and its last column.
+        let frags = self.frags;
+        let (mut run, mut j) = ((area.y0 as f32, area.y0 as f32, 0), i + 1);
+        while j <= f.end as usize {
+            let kid = frags.get(j).filter(|_| j < f.end as usize);
+            let spans = kid.is_some_and(|k| k.kind == FragmentKind::Box && self.tree.style(k.node).has(groups::LAYOUT) && self.tree.style(k.node).pictures().find(Property::ColumnSpan).is_some());
+            if spans || kid.is_none() {
+                let bottom = if kid.is_none() { area.y1 as f32 } else { run.1 };
+                for k in 1..=run.2 {
+                    let x = snap(area.x0 as f32 + k as f32 * (w + gap) - gap / 2.0 - width as f32 / 2.0);
+                    let r = IRect { x0: x, y0: snap(run.0), x1: x + width, y1: snap(bottom) };
+                    let none = frames::Side { w: 0, style: Keyword::None, color: 0 };
+                    self.frame(line, r, None, [none, none, none, frames::Side { w: width, style: kind, color }]);
+                }
+            }
+            let Some(k) = kid else { break };
+            if spans {
+                run = (k.rect.y + k.rect.h, k.rect.y + k.rect.h, 0);
+            } else {
+                run.1 = run.1.max(k.rect.y + k.rect.h);
+                run.2 = run.2.max(((k.rect.x - area.x0 as f32 + 0.5) / (w + gap)).max(0.0) as i32);
+            }
+            j = k.end as usize;
+        }
     }
 
     /// The layer for the picture number `id` of the style, if it has arrived and has a size to draw.

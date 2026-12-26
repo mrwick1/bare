@@ -46,6 +46,13 @@ pub fn own_context(styles: &Styles, style: &ComputedStyle) -> bool {
         || multicol(style)
 }
 
+/// Does nothing of the content show outside the padding box (`contain: paint`)?
+#[cold]
+pub fn cuts(styles: &Styles, style: &ComputedStyle) -> bool {
+    let set = style.pictures();
+    ["paint", "strict", "content"].iter().any(|w| set.find(Property::Contain).is_some_and(|v| has_word(styles, v, w))) || matches!(set.find(Property::ContentVisibility), Some(Value::Keyword(_)))
+}
+
 fn multicol(style: &ComputedStyle) -> bool {
     let set = style.pictures();
     set.find(Property::ColumnCount).is_some() || set.find(Property::ColumnWidth).is_some()

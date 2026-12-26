@@ -50,11 +50,53 @@ pub struct Floats {
     /// The bottom of the lowest left float and right float, for `clear`.
     bottom_left: Option<f32>,
     bottom_right: Option<f32>,
+    /// The same as `steps`, but for lines, once a float has a `shape-outside`.
+    lines: Option<Box<Vec<Step>>>,
 }
 
 impl Default for Floats {
     fn default() -> Floats {
-        Floats { steps: Vec::new(), last_top: f32::NEG_INFINITY, bottom_left: None, bottom_right: None }
+        Floats { steps: Vec::new(), last_top: f32::NEG_INFINITY, bottom_left: None, bottom_right: None, lines: None }
+    }
+}
+
+/// The index of the step that holds `y`.
+fn at(steps: &[Step], y: f32) -> usize {
+    // `partition_point`: the number of steps that start at or above `y` (a binary search). The last of them holds `y`.
+    steps.partition_point(|s| s.y <= y).saturating_sub(1)
+}
+
+/// The room inside `left..right` in the steps that a box from `y` to `y + h` covers. A box with no height still meets a float that starts at its `y`.
+fn band(steps: &[Step], y: f32, h: f32, left: f32, right: f32) -> (f32, f32) {
+    let end = y + h.max(EPS);
+    let (mut l, mut r) = (left, right);
+    for s in steps[at(steps, y)..].iter().take_while(|s| s.y < end) {
+        l = l.max(s.l);
+        r = r.min(s.r);
+    }
+    (l, r.max(l))
+}
+
+/// Make a step start at `y`, and give its index.
+fn split(steps: &mut Vec<Step>, y: f32) -> usize {
+    let i = at(steps, y);
+    if steps[i].y == y {
+        return i;
+    }
+    let step = Step { y, ..steps[i] };
+    steps.insert(i + 1, step);
+    i + 1
+}
+
+/// A float takes the room up to `x` (a left one) or from `x` (a right one), between `from` and `to`.
+fn narrow(steps: &mut Vec<Step>, is_left: bool, from: f32, to: f32, x: f32) {
+    let (from, to) = (split(steps, from), split(steps, to));
+    for s in &mut steps[from..to] {
+        if is_left {
+            s.l = s.l.max(x);
+        } else {
+            s.r = s.r.min(x);
+        }
     }
 }
 
@@ -63,27 +105,22 @@ impl Floats {
         self.steps.is_empty()
     }
 
-    /// The index of the step that holds `y`.
-    fn at(&self, y: f32) -> usize {
-        // `partition_point`: the number of steps that start at or above `y` (a binary search). The last of them holds `y`.
-        self.steps.partition_point(|s| s.y <= y).saturating_sub(1)
+
+    /// `band` for a line: it goes around the shapes of the floats, and not around their boxes.
+    pub fn line_band(&self, y: f32, h: f32, left: f32, right: f32) -> (f32, f32) {
+        band(self.lines.as_deref().unwrap_or(&self.steps), y, h, left, right)
     }
 
-    /// The steps that a box from `y` to `y + h` covers. A box with no height still meets a float that starts at its `y`.
-    fn covered(&self, y: f32, h: f32) -> impl Iterator<Item = &Step> {
-        let end = y + h.max(EPS);
-        self.steps[self.at(y)..].iter().take_while(move |s| s.y < end)
+    /// `next_bottom` for a line.
+    pub fn next_line(&self, y: f32) -> Option<f32> {
+        let steps = self.lines.as_deref().unwrap_or(&self.steps);
+        steps.get(at(steps, y) + 1).map(|s| s.y)
     }
 
     /// The room between the floats for a box from `y` to `y + h`, inside the edges `left..right`: (left, right) of the
     /// free part. With no float there, it is `(left, right)`.
     pub fn band(&self, y: f32, h: f32, left: f32, right: f32) -> (f32, f32) {
-        let (mut l, mut r) = (left, right);
-        for s in self.covered(y, h) {
-            l = l.max(s.l);
-            r = r.min(s.r);
-        }
-        (l, r.max(l))
+        band(&self.steps, y, h, left, right)
     }
 
     /// The first place below `y` where the room for a box from `y` to `y + h` can get wider: the end of the first step it
@@ -91,7 +128,7 @@ impl Floats {
     /// the same place as if it went to the next bottom of a float at once: no float that covers the box ends before it.)
     /// `None` if no step ends below `y`.
     pub fn next_bottom(&self, y: f32, _h: f32) -> Option<f32> {
-        self.steps.get(self.at(y) + 1).map(|s| s.y)
+        self.steps.get(at(&self.steps, y) + 1).map(|s| s.y)
     }
 
     /// The bottom of the lowest float on the given sides: where a box with `clear` starts. `None` if there is none.
@@ -101,20 +138,15 @@ impl Floats {
         l.into_iter().chain(r).reduce(f32::max)
     }
 
-    /// Make a step start at `y`, and give its index.
-    fn split(&mut self, y: f32) -> usize {
-        let i = self.at(y);
-        if self.steps[i].y == y {
-            return i;
-        }
-        let step = Step { y, ..self.steps[i] };
-        self.steps.insert(i + 1, step);
-        i + 1
-    }
-
     /// Place a float with a margin box of `w` by `h`, not higher than `y`, inside the edges `left..right`. Gives the
     /// top-left corner of its margin box.
     pub fn place(&mut self, is_left: bool, w: f32, h: f32, y: f32, left: f32, right: f32) -> (f32, f32) {
+        self.place_shaped(is_left, w, h, y, left, right, None)
+    }
+
+    /// `place` for a float with a `shape-outside`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_shaped(&mut self, is_left: bool, w: f32, h: f32, y: f32, left: f32, right: f32, shape: Option<&crate::shape_outside::Rows>) -> (f32, f32) {
         let mut y = y.max(self.last_top);
         let (l, r) = loop {
             let (l, r) = self.band(y, h, left, right);
@@ -132,12 +164,19 @@ impl Floats {
             self.steps.push(Step { y: f32::NEG_INFINITY, l: f32::NEG_INFINITY, r: f32::INFINITY });
         }
         // A margin box can have a negative height (negative margins): then it takes no room.
-        let (from, to) = (self.split(y), self.split(y + h.max(0.0)));
-        for s in &mut self.steps[from..to] {
-            if is_left {
-                s.l = s.l.max(x + w);
-            } else {
-                s.r = s.r.min(x);
+        if shape.is_some() && self.lines.is_none() {
+            self.lines = Some(Box::new(self.steps.clone()));
+        }
+        narrow(&mut self.steps, is_left, y, y + h.max(0.0), if is_left { x + w } else { x });
+        if let Some(lines) = &mut self.lines {
+            match shape {
+                None => narrow(lines, is_left, y, y + h.max(0.0), if is_left { x + w } else { x }),
+                Some(rows) => {
+                    for (k, &(a, b)) in rows.ends.iter().enumerate().filter(|(_, e)| e.0 < e.1) {
+                        let top = y + k as f32 * rows.step;
+                        narrow(lines, is_left, top, (top + rows.step).min(y + h.max(0.0)), if is_left { x + b } else { x + a });
+                    }
+                }
             }
         }
         let side = if is_left { &mut self.bottom_left } else { &mut self.bottom_right };

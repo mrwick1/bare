@@ -372,6 +372,10 @@ impl<'a> Tree<'a> {
         if is_body(node) && self.doc.parent(parent) == Some(self.doc.root()) && get(parent) == visible && self.doc.children(parent).find(|&c| is_body(c)) == Some(node) {
             return visible;
         }
+        let style = self.style(node);
+        if style.has(bare_css::rare::groups::LAYOUT) && get(node) == visible && crate::columns::cuts(self.styles, style) {
+            return (Keyword::Clip, Keyword::Clip);
+        }
         get(node)
     }
 

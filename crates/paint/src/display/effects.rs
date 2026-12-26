@@ -6,7 +6,8 @@ use crate::effect::{Effect, Op, color_matrix};
 use bare_css::cascade::Pictures;
 use bare_css::grid::Grid;
 use bare_css::rare::Atom;
-use bare_css::shapes::{Boxes, Outline, outline};
+use bare_css::shapes::{Outline, outline};
+use bare_layout::shape_outside::boxes_of;
 
 /// The atoms of a value that is a list.
 pub(crate) fn atoms(styles: &Styles, v: Value) -> Option<&[Atom]> {
@@ -73,17 +74,6 @@ pub(super) fn icon(set: Pictures, style: &ComputedStyle) -> bool {
         _ => true,
     };
     set.iter().all(plain) && matches!(set.get(Property::MaskImage), Value::Number(_)) && set.find(Property::BackgroundImage).is_none() && style.color(Property::BackgroundColor).a > 0
-}
-
-/// The boxes of the fragment for a shape.
-fn boxes_of(r: bare_layout::fragment::Rect, style: &ComputedStyle) -> Boxes {
-    let w = |p| style.px(p).max(0.0);
-    let border = [r.x, r.y, r.x + r.w, r.y + r.h];
-    let cut = |b: [f32; 4], [t, r, bo, l]: [f32; 4]| [b[0] + l, b[1] + t, b[2] - r, b[3] - bo];
-    let padding = cut(border, [Property::BorderTopWidth, Property::BorderRightWidth, Property::BorderBottomWidth, Property::BorderLeftWidth].map(w));
-    let content = cut(padding, [Property::PaddingTop, Property::PaddingRight, Property::PaddingBottom, Property::PaddingLeft].map(w));
-    let margin = cut(border, [Property::MarginTop, Property::MarginRight, Property::MarginBottom, Property::MarginLeft].map(|p| -style.px(p)));
-    Boxes { border, padding, content, margin }
 }
 
 /// The shape of `clip-path` in page pixels. `None` for no clip.

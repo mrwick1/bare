@@ -1132,7 +1132,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         }
         // An empty line next to floats, and the unit does not fit: the line goes down below the floats until it fits.
         while !self.content && self.x + self.pending_w > self.avail + 0.01 && self.avail < self.width {
-            let Some(next) = self.cx.floats.next_bottom(self.bfc.1 + self.y, self.strut.0 + self.strut.1) else { break };
+            let Some(next) = self.cx.floats.next_line(self.bfc.1 + self.y) else { break };
             self.y = next - self.bfc.1;
             self.band();
         }
@@ -1272,7 +1272,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
     /// The room for the line at `y`, next to the floats.
     fn band(&mut self) {
         let h = self.strut.0 + self.strut.1;
-        let (l, r) = self.cx.floats.band(self.bfc.1 + self.y, h, self.bfc.0, self.bfc.0 + self.width);
+        let (l, r) = self.cx.floats.line_band(self.bfc.1 + self.y, h, self.bfc.0, self.bfc.0 + self.width);
         self.left = l - self.bfc.0;
         self.avail = r - l;
         if self.indent.is_some() || self.narrow != 0.0 {
@@ -1285,7 +1285,14 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         let (cl, cr) = clear_sides(self.cx.tree.style(node));
         let top = self.bfc.1 + self.y;
         let top = self.cx.floats.clear(cl, cr).map_or(top, |c| top.max(c));
-        let (x, y) = self.cx.floats.place(left, item.w, item.h, top, self.bfc.0, self.bfc.0 + self.width);
+        let style = self.cx.tree.style(node);
+        let shape = if style.has(groups::LAYOUT) && item.fragments[0].kind == FragmentKind::Box {
+            let r = item.fragments[0].rect;
+            crate::shape_outside::rows(self.cx.tree.styles, style, Rect { x: item.margin_left, y: item.margin_top, w: r.w, h: r.h }, (item.w, item.h))
+        } else {
+            None
+        };
+        let (x, y) = self.cx.floats.place_shaped(left, item.w, item.h, top, self.bfc.0, self.bfc.0 + self.width, shape.as_ref());
         let Atomic { mut fragments, margin_left, margin_top, .. } = item;
         let base = self.cx.out.len() as u32;
         for f in &mut fragments {
