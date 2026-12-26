@@ -1,4 +1,4 @@
-//! Shaping of Malayalam (U+0D00 to U+0D7F) with rustybuzz, the Rust port of HarfBuzz.
+//! Shaping of Malayalam (U+0D00 to U+0D7F) with harfrust, the Rust port of HarfBuzz.
 //!
 //! Malayalam needs shaping: a virama between two consonants makes one conjunct glyph (ക്ക), a vowel sign can go before its consonant
 //! (കെ), and some vowel signs split in two parts around it (കൊ). The rest of `bare` has no shaping: the width of a text is the sum of
@@ -69,10 +69,22 @@ pub fn cluster_end(text: &str, start: usize) -> usize {
     text.len()
 }
 
-fn face(bold: bool) -> &'static rustybuzz::Face<'static> {
-    static FACES: OnceLock<[rustybuzz::Face<'static>; 2]> = OnceLock::new();
+/// A built-in face: the font for shaping, one plan for every call, and the parsed tables for the advance of a letter.
+struct Face {
+    font: harfrust::Font,
+    plan: harfrust::ShapePlan,
+    tables: ttf_parser::Face<'static>,
+}
+
+fn face(bold: bool) -> &'static Face {
+    static FACES: OnceLock<[Face; 2]> = OnceLock::new();
     let faces = FACES.get_or_init(|| {
-        let face = |data| rustybuzz::Face::from_slice(data, 0).expect("the built-in Malayalam font is a valid TrueType file");
+        let face = |data: &'static [u8]| {
+            let font = harfrust::Font::new(data, 0).expect("the built-in Malayalam font is a valid TrueType file");
+            let plan = harfrust::ShapePlan::new(&font, harfrust::Direction::LeftToRight, Some(harfrust::Script::MALAYALAM), None, &[]);
+            let tables = ttf_parser::Face::parse(data, 0).expect("the built-in Malayalam font is a valid TrueType file");
+            Face { font, plan, tables }
+        };
         [face(REGULAR), face(BOLD)]
     });
     &faces[bold as usize]
@@ -80,8 +92,20 @@ fn face(bold: bool) -> &'static rustybuzz::Face<'static> {
 
 /// The advance of one letter, as `hmtx` has it, with no shaping. 0 for a letter that the face lacks.
 pub fn advance(bold: bool, c: char) -> Units {
-    let f = face(bold);
+    let f = &face(bold).tables;
     f.glyph_index(c).and_then(|g| f.glyph_hor_advance(g)).unwrap_or(0) as Units
+}
+
+/// Runs `f` with the empty shaping buffer of this thread. The buffer is kept for the next call.
+pub(crate) fn with_buffer<R>(f: impl FnOnce(&mut harfrust::Buffer) -> R) -> R {
+    thread_local! {
+        static BUFFER: RefCell<Option<harfrust::Buffer>> = const { RefCell::new(None) };
+    }
+    let mut buffer = BUFFER.with_borrow_mut(Option::take).unwrap_or_default();
+    buffer.clear();
+    let out = f(&mut buffer);
+    BUFFER.with_borrow_mut(|slot| *slot = Some(buffer));
+    out
 }
 
 /// The glyphs and the width of one cluster (`cluster_end`).
@@ -97,23 +121,26 @@ pub fn shape(bold: bool, cluster: &str) -> Rc<Shaped> {
         if cache.len() >= MAX_CACHED {
             cache.clear();
         }
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
-        buffer.push_str(cluster);
-        buffer.set_script(rustybuzz::script::MALAYALAM);
-        buffer.set_direction(rustybuzz::Direction::LeftToRight);
-        let out = rustybuzz::shape(face(bold), &[], buffer);
-        let mut pen = 0;
-        let glyphs = out
-            .glyph_infos()
-            .iter()
-            .zip(out.glyph_positions())
-            .map(|(info, pos)| {
-                let g = Glyph { id: info.glyph_id as u16, x: pen + pos.x_offset, y: pos.y_offset };
-                pen += pos.x_advance;
-                g
-            })
-            .collect();
-        let s = Rc::new(Shaped { glyphs, width: pen.max(0) as Units });
+        let f = face(bold);
+        let s = with_buffer(|buffer| {
+            buffer.push_str(cluster);
+            buffer.set_script(Some(harfrust::Script::MALAYALAM));
+            buffer.set_direction(harfrust::Direction::LeftToRight);
+            let font = harfrust::ShaperFont::new(&f.font);
+            // A broken font gives no glyphs and no width.
+            let ok = harfrust::shape(&font, buffer, harfrust::ShapeOptions::new().plan(Some(&f.plan))).is_ok();
+            let mut pen = 0;
+            let glyphs = if ok { buffer.glyph_infos() } else { &[] }
+                .iter()
+                .zip(buffer.glyph_positions())
+                .map(|(info, pos)| {
+                    let g = Glyph { id: info.glyph_id as u16, x: pen + pos.x_offset, y: pos.y_offset };
+                    pen += pos.x_advance;
+                    g
+                })
+                .collect();
+            Rc::new(Shaped { glyphs, width: pen.max(0) as Units })
+        });
         cache.insert(cluster.into(), s.clone());
         s
     })

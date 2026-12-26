@@ -1,4 +1,4 @@
-//! Malayalam is shaped with rustybuzz, one cluster at a time: a consonant, the consonants it joins with a virama, and its signs.
+//! Malayalam is shaped with harfrust, one cluster at a time: a consonant, the consonants it joins with a virama, and its signs.
 //! A conjunct is one glyph, a vowel sign that comes before its consonant is drawn before it, and bold text has its own face.
 
 use bare_css::cascade::{Origin, RuleSet, Source, UA_CSS};
