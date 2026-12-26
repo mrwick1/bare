@@ -354,3 +354,36 @@ fn the_memory_orders_expires_and_follows_the_server_list() {
     m.mark(&[a, b, c], &[a], now); // a late mark for an old list is dropped
     assert!(m.until.is_empty());
 }
+
+/// The threads of this process now. Linux only.
+fn threads() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    status.lines().find_map(|l| l.strip_prefix("Threads:")).unwrap().trim().parse().unwrap()
+}
+
+/// 30 new names at the same time. Give the most threads that the lookups add to the 30 threads of their callers,
+/// seen in `window`. The callers stay alive until their lookup ends, so the fake servers must be slow or silent.
+fn burst_extra_threads(servers: &[&Fake], window: Duration) -> usize {
+    let addrs: Vec<SocketAddr> = servers.iter().map(|f| f.addr).collect();
+    let h = health();
+    let base = threads();
+    for i in 0..30 {
+        let addrs = addrs.clone();
+        std::thread::spawn(move || drop(lookup(h, &addrs, &format!("n{i}.test"))));
+    }
+    let (end, mut peak) = (Instant::now() + window, 0);
+    while Instant::now() < end {
+        peak = peak.max(threads());
+        std::thread::sleep(ms(2));
+    }
+    peak.saturating_sub(base + 30)
+}
+
+#[test]
+#[ignore = "counts the threads of the whole process: run it alone, with --test-threads=1 --nocapture"]
+fn threads_of_a_burst_of_30_new_names() {
+    let silent = both(Act::Drop, 1);
+    println!("one silent server, first 1.5 s: {} extra threads", burst_extra_threads(&[&silent], ms(1500)));
+    let (silent, good) = (both(Act::Drop, 1), both(Act::Answer, 2));
+    println!("silent + good server, first 3 s: {} extra threads", burst_extra_threads(&[&silent, &good], ms(3000)));
+}

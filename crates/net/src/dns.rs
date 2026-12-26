@@ -216,9 +216,9 @@ impl Round {
     }
 
     fn broke(&mut self, e: &str) {
-        for i in 0..2 {
-            if self.res[i].is_none() {
-                self.errs[i] = e.to_string();
+        for (res, err) in self.res.iter().zip(&mut self.errs) {
+            if res.is_none() {
+                *err = e.to_string();
             }
         }
     }
@@ -237,18 +237,16 @@ impl Round {
 fn exchange(health: &Mutex<Silent>, servers: &[SocketAddr], name: &str) -> [Res; 2] {
     let mut r = Round { res: [None, None], errs: ["no DNS servers".into(), "no DNS servers".into()], grace_end: None };
     for _ in 0..2 {
-        for i in 0..2 {
-            if !matches!(r.res[i], Some(Ok(_))) {
-                r.res[i] = None;
+        for res in &mut r.res {
+            if !matches!(res, Some(Ok(_))) {
+                *res = None;
             }
         }
         r.grace_end = None;
         let order = if servers.len() > 1 { health.lock().unwrap().order(servers, Instant::now()) } else { servers.to_vec() };
         round(health, servers, &order, name, &mut r);
-        for i in 0..2 {
-            if r.res[i].is_none() {
-                r.res[i] = Some(Err(r.errs[i].clone()));
-            }
+        for (res, err) in r.res.iter_mut().zip(&r.errs) {
+            res.get_or_insert_with(|| Err(err.clone()));
         }
         if r.res.iter().flatten().any(has_addrs) || r.res.iter().all(|x| matches!(x, Some(Ok(_)))) {
             break; // an answer we can use, or an answer to each question
