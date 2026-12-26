@@ -103,8 +103,9 @@ pub(crate) struct Geometry {
     pub(crate) shared: RefCell<Option<Shared>>,
 }
 
-/// The inputs of a layout: the styles (by address), `style_revision`, `layout_revision`, `text_revision`, and length of the document, and the window.
-pub(crate) type SharedKey = (usize, u64, u64, u64, usize, (u32, u32));
+/// The inputs of a layout: the styles (by address), `style_revision`, `layout_revision`, `text_revision`, and length of the document, the window, and the web
+/// faces (`web::generation` and `web::version`).
+pub(crate) type SharedKey = (usize, u64, u64, u64, usize, (u32, u32), (u32, u32));
 
 /// The layout of the last read. `attrs`: a `content` of the styles reads an attribute, so the layout follows `style_revision`, not `layout_revision`.
 pub(crate) struct Shared {
@@ -116,7 +117,7 @@ pub(crate) struct Shared {
 impl Shared {
     pub(crate) fn is(&self, k: &SharedKey) -> bool {
         let (a, b) = (&self.key, k);
-        (a.0, a.3, a.4, a.5) == (b.0, b.3, b.4, b.5) && if self.attrs { a.1 == b.1 } else { a.2 == b.2 }
+        (a.0, a.3, a.4, a.5, a.6) == (b.0, b.3, b.4, b.5, b.6) && if self.attrs { a.1 == b.1 } else { a.2 == b.2 }
     }
 }
 

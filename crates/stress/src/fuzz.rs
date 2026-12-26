@@ -139,6 +139,10 @@ const FONT_SEEDS: &[&[u8]] = &[
     include_bytes!("../../bare/testdata/fonts/noto-sans-ab.ttf"),
     include_bytes!("../../bare/testdata/fonts/noto-sans-ab.woff"),
     include_bytes!("../../bare/testdata/fonts/noto-sans-ab.woff2"),
+    // Full subsets with layout and variation tables: most mutations of these still pass the check, so `FaceTables` and the shaper run.
+    include_bytes!("../../layout/tests/fonts/Lato-Regular-subset.ttf"),
+    include_bytes!("../../layout/tests/fonts/Roboto-Regular-subset.ttf"),
+    include_bytes!("../../layout/tests/fonts/FiraCode-var-subset.ttf"),
 ];
 
 const FONT_WORDS: &[&str] = &[
@@ -415,6 +419,17 @@ fn fuzz_font(input: &[u8]) -> Result<(), String> {
     }
     for c in ['a', 'A', ' ', '\u{e9}', '\u{4e2d}', '\u{10ffff}'] {
         std::hint::black_box(face.glyph_index(c));
+    }
+    // The shaper tables of layout and paint (`FaceTables`): the default instance and one at a weight, a word on the table path or the
+    // shaper, and its glyph list. A font that fails here fails the face: no panic and no hang.
+    for coords in [&[][..], &[(*b"wght", 700.0), (*b"wdth", 75.0), (*b"opsz", 16.0)][..]] {
+        let Ok(tables) = bare_layout::face_tables::FaceTables::new(font.clone(), coords) else { continue };
+        let mut glyphs = Vec::new();
+        for word in ["Hamburgefonstiv", "AVATAR fi fl", "caf\u{e9} \u{4e2d}\u{10ffff}", ""] {
+            std::hint::black_box((tables.word_width(word), tables.unit_width(word, 0..word.len()), tables.has('a')));
+            glyphs.clear();
+            let _ = tables.glyphs(word, &mut glyphs);
+        }
     }
     Ok(())
 }
