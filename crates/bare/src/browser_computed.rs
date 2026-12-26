@@ -104,8 +104,11 @@ pub struct ComputedLimits {
     pub max_objects: usize,
     /// Document nodes at a read. `computed-nodes`.
     pub max_nodes: usize,
-    /// Sheets of one read (the `<style>`, `<link>` and parts), and supplied parts of one external sheet. `computed-sources`.
+    /// Different sheets of one read (the `<style>`, `<link>` and parts), and supplied parts of one external sheet. `computed-sources`.
+    /// A sheet that a cap drops is counted in `ComputedStats::dropped_sheets`.
     pub max_sources: usize,
+    /// Sheets of one read with their repeats: the same text in many shadow trees counts once in `max_sources` and in the bytes, and each time here.
+    pub max_occurrences: usize,
     /// Bytes of one read: `<style>` text, `href` text and the parts. Also the bytes of one supplied sheet. `computed-sources`.
     pub max_sheet_bytes: usize,
     /// Selectors of the built rule set. `computed-rules`.
@@ -125,6 +128,7 @@ impl Default for ComputedLimits {
             max_objects: 1 << 16,
             max_nodes: 1 << 17,
             max_sources: 1024,
+            max_occurrences: 1 << 16,
             max_sheet_bytes: 32 << 20,
             max_rules: 1 << 18,
             max_work: 1 << 30,
@@ -165,6 +169,8 @@ pub struct ComputedStats {
     pub restyles: u64,
     /// Reads that styled only the elements from the root down to the one asked about (`RuleSet::style_chain`). They are not in `computes`.
     pub chains: u64,
+    /// Sheets that the last plan dropped because of `max_sources`, `max_sheet_bytes` or `max_occurrences`.
+    pub dropped_sheets: u64,
 }
 
 /// The key of `Built::last`.
@@ -172,7 +178,7 @@ type LastKey = (u64, u64, usize, [u64; 3], Option<NodeId>);
 
 pub(crate) struct Built {
     vp: (f32, f32),
-    pub(crate) key: Vec<(NodeId, Option<String>, String)>,
+    pub(crate) key: Vec<PlanPart>,
     // Boxed on purpose: the field is one pointer wide, and most documents have none.
     #[allow(clippy::box_collection)]
     inputs: Option<Box<HashMap<usize, bare_css::cascade::InputSheet>>>,
@@ -228,6 +234,7 @@ pub(crate) struct Computed<E: Eng> {
     computes: Cell<u64>,
     restyles: Cell<u64>,
     chains: Cell<u64>,
+    dropped: Cell<u64>,
 }
 
 const MISSING: &str = "computed style needs an external stylesheet that the embedder has not supplied (Browser::style_availability lists them)";
@@ -271,9 +278,18 @@ const CSS_TEXT: &str = "computed cssText (CSSOM and browsers differ; not faked)"
 const NO_TEXT: &str = "this computed value has no text (an unresolved value)";
 const NO_SHORT: &str = "this shorthand has no single computed text (sides differ, or it needs more than the engine keeps)";
 
+/// A sheet of a plan: its tree, its layer and its text. Equal texts share one allocation.
+pub(crate) type PlanPart = (NodeId, Option<String>, Rc<str>);
+
 struct Plan {
     /// The tree of the sheet (the document node, or a shadow root), its layer and its text.
-    parts: Vec<(NodeId, Option<String>, String)>,
+    parts: Vec<PlanPart>,
+    /// The texts of `parts`, by `cascade::text_key`: the same text is one allocation, and counts once in the caps of the bytes and of the sheets.
+    texts: HashMap<u64, Vec<Rc<str>>>,
+    distinct: usize,
+    dropped: u64,
+    /// Does the page have shadow trees: then equal texts are found and shared.
+    share: bool,
     // Boxed on purpose: the field is one pointer wide, and most documents have none.
     #[allow(clippy::box_collection)]
     inputs: Option<Box<HashMap<usize, bare_css::cascade::InputSheet>>>,
@@ -282,6 +298,52 @@ struct Plan {
     more: bool,
     /// A missing sheet that a read must not take as "no rules" (see the header).
     strict: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: build a private tree for each scope, and all of them at each change, to compare with the shared build.
+    pub(crate) static NO_SHARING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The shadow trees of a plan with the same list of sheets as an earlier tree: which parts to skip, and the pairs (tree, tree that holds the rules).
+/// Texts are shared (`Plan::texts`), so equal text is the same address.
+fn shared_trees(plan: &Plan, root: NodeId) -> (Vec<bool>, Vec<(NodeId, NodeId)>) {
+    let mut skip = vec![false; plan.parts.len()];
+    #[cfg(test)]
+    if NO_SHARING.get() {
+        return (skip, Vec::new());
+    }
+    if plan.parts.iter().all(|p| p.0 == root) {
+        return (skip, Vec::new());
+    }
+    let mut lists: Vec<(NodeId, Vec<usize>)> = Vec::new();
+    let mut at: HashMap<NodeId, usize> = HashMap::new();
+    for (i, p) in plan.parts.iter().enumerate().filter(|(_, p)| p.0 != root) {
+        let k = *at.entry(p.0).or_insert_with(|| {
+            lists.push((p.0, Vec::new()));
+            lists.len() - 1
+        });
+        lists[k].1.push(i);
+    }
+    let mut seen: HashMap<Vec<(Option<&str>, *const u8)>, NodeId> = HashMap::new();
+    let mut same = Vec::new();
+    for (scope, list) in lists {
+        if plan.inputs.as_ref().is_some_and(|inputs| list.iter().any(|i| inputs.contains_key(i))) {
+            continue;
+        }
+        let sig = list.iter().map(|&i| (plan.parts[i].1.as_deref(), plan.parts[i].2.as_ptr())).collect();
+        match seen.get(&sig) {
+            Some(&with) => {
+                same.push((scope, with));
+                list.iter().for_each(|&i| skip[i] = true);
+            }
+            None => {
+                seen.insert(sig, scope);
+            }
+        }
+    }
+    (skip, same)
 }
 
 /// A layer of an imported piece: `outer` is the layer of the `@import`, `inner` the layer the piece had (as `main.rs` joins them).
@@ -446,19 +508,37 @@ impl<E: Eng> Dom<E> {
     /// With `record`, each `<link>` is bound to the sheet that it has now (`Computed::bound`).
     fn plan(&self, doc: &mut bare_html::dom::Document, vp: (f32, f32), record: bool) -> R<E, Plan> {
         let l = self.computed.lim.get();
-        let sources = cascade::sources_capped(doc, vp, l.max_sources, l.max_sheet_bytes, doc.has_shadow_roots());
+        let (sources, cut) = cascade::sources_capped(doc, vp, (l.max_sources, l.max_sheet_bytes, l.max_occurrences), doc.has_shadow_roots());
         let ext = self.computed.ext.borrow();
-        let mut p = Plan { parts: Vec::new(), inputs: None, bytes: 0, missing: Vec::new(), more: false, strict: false };
+        let mut p = Plan { parts: Vec::new(), texts: HashMap::new(), distinct: 0, dropped: cut as u64, share: doc.has_shadow_roots(), inputs: None, bytes: 0, missing: Vec::new(), more: false, strict: false };
         let (pending_ok, bound) = (self.computed.pending_ok.get(), self.computed.bound.borrow());
         // With `record`: the links of this plan, and the bindings that change.
         let (mut seen, mut changes) = (Vec::new(), Vec::new());
         fn add<E: Eng>(d: &Dom<E>, p: &mut Plan, scope: NodeId, layer: Option<String>, text: &str) -> R<E, ()> {
             let l = d.computed.lim.get();
-            if text.len() > l.max_sheet_bytes.saturating_sub(p.bytes) || p.parts.len() >= l.max_sources {
+            // Only a page with shadow trees repeats texts: the other pages pay for no key.
+            let h = if p.share { cascade::text_key(text) } else { 0 };
+            let text = match p.share.then(|| p.texts.get(&h)).flatten().and_then(|v| v.iter().find(|t| &***t == text)) {
+                Some(t) => t.clone(),
+                None if text.len() > l.max_sheet_bytes.saturating_sub(p.bytes) || p.distinct >= l.max_sources => {
+                    p.dropped += 1;
+                    return Ok(());
+                }
+                None => {
+                    p.bytes += text.len();
+                    p.distinct += 1;
+                    let t: Rc<str> = text.into();
+                    if p.share {
+                        p.texts.entry(h).or_default().push(t.clone());
+                    }
+                    t
+                }
+            };
+            if p.parts.len() >= l.max_occurrences {
+                p.dropped += 1;
                 return Ok(());
             }
-            p.bytes += text.len();
-            p.parts.push((scope, layer, text.to_string()));
+            p.parts.push((scope, layer, text));
             Ok(())
         }
         fn miss(p: &mut Plan, href: &str) {
@@ -546,6 +626,7 @@ impl<E: Eng> Dom<E> {
             add(self, &mut p, doc.root(), None, &registered)?;
         }
         drop(bound);
+        self.computed.dropped.set(p.dropped);
         if record {
             let media = doc.find_atom("media");
             *self.computed.off.borrow_mut() = doc.sheet_nodes().iter().map(|s| s.node)
@@ -680,7 +761,7 @@ impl<E: Eng> Dom<E> {
                 let root = doc.root();
                 // The rules of a list that has no shadow tree sheet and no retained CSSOM input depend on the list and the window only.
                 let share = !self.style.has_pending.get() && plan.inputs.is_none() && plan.parts.iter().all(|p| p.0 == root);
-                let parts: Vec<Part<'_>> = if share { plan.parts.iter().map(|p| (p.1.as_deref(), p.2.as_str())).collect() } else { Vec::new() };
+                let parts: Vec<Part<'_>> = if share { plan.parts.iter().map(|p| (p.1.as_deref(), &*p.2)).collect() } else { Vec::new() };
                 let key = share.then(|| rule_cache::key(vp, &parts));
                 let rules = match key.and_then(|k| rule_cache::lookup_key(k, vp, &parts)) {
                     Some(rules) => {
@@ -691,7 +772,18 @@ impl<E: Eng> Dom<E> {
                         // Sheets only added at the end (a script appends a `<link>` or `<style>`): add them to the rules of the last build.
                         // Adding in order gives the same rules as a new build, without parsing the sheets again. Rules that other documents
                         // use cannot grow: they are taken back only when this document and the cache are their only holders.
-                        let old = cache.take().filter(|b| b.vp == vp && plan.parts.starts_with(&b.key) && b.inputs.is_none() && plan.inputs.is_none());
+                        // A shadow tree that had sheets and gets one more builds again: its list may be equal to another one now, or no longer.
+                        let trees = doc.has_shadow_roots();
+                        #[cfg(test)]
+                        if NO_SHARING.get() {
+                            cache.take();
+                        }
+                        let old = cache.take().filter(|b| {
+                            b.vp == vp && plan.parts.starts_with(&b.key) && b.inputs.is_none() && plan.inputs.is_none() && (!trees || {
+                                let had: std::collections::HashSet<NodeId> = b.key.iter().map(|p| p.0).filter(|&t| t != root).collect();
+                                plan.parts[b.key.len()..].iter().all(|p| !had.contains(&p.0))
+                            })
+                        });
                         let kept = old.and_then(|b| rule_cache::unshare(b.rules).map(|r| (r, b.key.len())));
                         let (mut rules, from) = match kept {
                             Some(kept) => kept,
@@ -701,7 +793,13 @@ impl<E: Eng> Dom<E> {
                                 (rules, 0)
                             }
                         };
+                        // Trees with the same list of sheets (same layers and same texts) share the rules of the first: the cost is the number of
+                        // different lists. A tree with a retained CSSOM input has rules of its own.
+                        let (skip, same) = if trees { shared_trees(&plan, root) } else { (Vec::new(), Vec::new()) };
                         for (index, (scope, layer, text)) in plan.parts.iter().enumerate().skip(from) {
+                            if skip.get(index) == Some(&true) {
+                                continue;
+                            }
                             if let Some(inputs) = plan.inputs.as_ref().and_then(|all| all.get(&index)) {
                                 rules.add_inputs(&mut doc, text, Origin::Author, layer.as_deref(), *scope, inputs);
                                 continue;
@@ -711,6 +809,9 @@ impl<E: Eng> Dom<E> {
                             } else {
                                 rules.add_scoped(&mut doc, text, Origin::Author, layer.as_deref(), *scope);
                             }
+                        }
+                        for (scope, with) in same {
+                            rules.share_scope(scope, with);
                         }
                         let rules = Rc::new(rules);
                         // The check of the limits is below: a set that is over one is not kept for the next document.
@@ -1538,6 +1639,7 @@ impl<E: Eng> Browser<E> {
             computes: c.computes.get(),
             restyles: c.restyles.get(),
             chains: c.chains.get(),
+            dropped_sheets: c.dropped.get(),
         }
     }
 
@@ -1573,8 +1675,10 @@ impl<E: Eng> Browser<E> {
     /// never calls it) a missing sheet is `Unsupported`.
     pub fn set_pending_sheets(&mut self, on: bool) {
         let c = &self.dom.computed;
-        c.pending_ok.set(on);
-        c.sheet_gen.set(c.sheet_gen.get() + 1);
+        // The loader says it after each pass: only a change makes a new plan of the sheets.
+        if c.pending_ok.replace(on) != on {
+            c.sheet_gen.set(c.sheet_gen.get() + 1);
+        }
     }
 
     /// Forget a supplied sheet: a `<link>` to it is missing again. False when there was none.

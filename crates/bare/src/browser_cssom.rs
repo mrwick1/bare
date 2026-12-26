@@ -1335,6 +1335,10 @@ fn adopted_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Ar
     }
     {
         let mut st = state(d).borrow_mut();
+        // The list that is there already changes nothing: the styles stay, and no frame is needed.
+        if st.adopted.get(&n).map_or(&[][..], |old| &old[..]) == next {
+            return Ok(s.undefined());
+        }
         if next.is_empty() {
             st.adopted.remove(&n);
         } else {
