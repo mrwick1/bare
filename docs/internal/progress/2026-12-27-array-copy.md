@@ -101,3 +101,6 @@ expected values come from the old code: all cases pass on both.
 - Over 50 instructions for each element and not changed (other code paths): `[...a]` 183 to 650, `Array.from` 310 to 1,100,
   `toSpliced`, `with`, `toReversed` 110 to 780, `join` 200 to 880, `fill` 157 to 590, `reverse` 349 to 660, `lastIndexOf` 228 to 443.
   `lastIndexOf` could use the same scan with a backward loop.
+
+## Miri
+`cargo +nightly miri test -p bare-vex --lib -- --exact script::array_copy_tests::<name>`, one process for each test. All 6 pass with no Undefined Behavior. The sparse arrays in the tests went from 100,001 to 1,501 elements first, because Miri needs too long for the larger ones.
