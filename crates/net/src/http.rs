@@ -75,6 +75,9 @@ const MAX_REDIRECTS: usize = 20;
 // We follow at most 20 redirects. Chrome and Firefox use 20 too. Without a limit,
 // two pages that point at each other would send us around forever.
 
+/// How many times a request runs again when the server did not start it.
+const MAX_UNPROCESSED_RETRIES: usize = 3;
+
 /// An open connection that waits for a next request, and the time it became idle.
 type IdleConnection = (Stream, Instant);
 
@@ -1036,14 +1039,19 @@ impl Client {
             },
             Some(Some(entry)) => self.replayed(entry, url, plan, 0),
             Some(None) if !tape.as_ref().is_some_and(|t| t.writes()) => Err(format!("replay: no recorded reply for {}", Self::label(url, plan)).into()),
-            _ => match self.attempt(url, plan, conditions) {
-                // The server did not start the request (`GOAWAY`, a refused stream): any method may run again, once, on a new connection.
-                Err(e) if e.is::<h2::Unprocessed>() => {
+            _ => {
+                let mut result = self.attempt(url, plan, conditions);
+                // The server did not start the request (`GOAWAY`, a refused stream): any method may run again on a new connection. Requests
+                // share one connection, so a server that closes a few in a row hits the same request more than once.
+                for _ in 0..MAX_UNPROCESSED_RETRIES {
+                    if !matches!(&result, Err(e) if e.is::<h2::Unprocessed>()) {
+                        break;
+                    }
                     retried = true;
-                    self.attempt(url, plan, conditions)
+                    result = self.attempt(url, plan, conditions);
                 }
-                result => result,
-            },
+                result
+            }
         };
         let (mut response, mut body) = match result {
             Ok(ok) => ok,
