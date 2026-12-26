@@ -669,6 +669,11 @@ impl Pixels {
         Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)) }))
     }
 
+    /// Does the list of kept pixels have room for `n` more pixels?
+    pub fn room(n: usize) -> bool {
+        kept().bytes + n * 4 <= KEPT
+    }
+
     /// The pixels as a shared slice (made now if they were not).
     pub fn shared(&self) -> std::sync::Arc<[u32]> {
         let Some(decode) = &self.0.file else {

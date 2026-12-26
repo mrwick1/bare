@@ -21,6 +21,8 @@ needs 0.12 MB of them.
   drops. The 32 MiB file limit and the 16 M pixel limit stay.
 - A decode takes a transient reservation of 4*w*h from `DECODING` (64 MiB, process wide). A decode alone never waits, so no
   picture can starve. Four workers on 12 MB pictures wait for each other.
+- A load decodes the picture in full while the `KEPT` list has room (`Pixels::room`), and the painter finds the pixels. So a page with a few photos
+  paints as fast as before. When the list is full, the load only proves that the file is good (`verify`, below).
 - Load must give the same `load` or `error` event as before. The header check is not enough: a cut PNG, GIF or WebP has a good
   size and a failing decode. `bare_image::verify` does this:
   - A baseline sequential JPEG with a plain marker walk (`tables_end`) is proved by decoding the file cut at the end of the scan
@@ -53,33 +55,26 @@ instruction count). Tool: `bare-mcp` (open, screenshot), release build with symb
 screenshot; peak: VmHWM. Instructions: `perf stat -e instructions:u` of the `bare-mcp` process, billions. 3 runs per cell.
 Spread: RSS up to 2 MB, instructions up to 0.02 G, except where given. Page and scripts: `~/.cache/10wh/fix/image-memory/`.
 
-| page | loaded before | loaded after | RSS MB before | RSS MB after | peak MB before | peak MB after | G instr before | G instr after | screenshot s before | after |
+| page | loaded before | loaded after | RSS MB before | RSS MB after | peak MB before | peak MB after | G instr before | G instr after | first screenshot s before | after |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 5 photos | 5 | 5 | 96.3 | 41.3 | 96.3 | 76.2 | 1.36 | 1.61 | 0.15 | 0.20 |
-| 10 photos | 5 | 10 | 96.1 | 50.3 | 96.2 | 82.9 | 1.37 | 3.16 | 0.17 | 0.44 |
-| 40 photos | 5 | 40 | 96.7 | 100.8 | 97.9 | 131.4 | 1.41 | 11.43 | 0.37 | 1.75 |
-| 100 photos | 5 | 41 | 98.3 | 107.6 | 98.6 | 133.6 | 1.50 | 11.54 | 0.76 | 1.50 |
-| 200 photos | 5 | 41 | 99.5 | 107.9 | 101.3 | 133.6 | 1.65 | 11.63 | 1.69 | 1.98 |
-| 40 photos, scroll to 4000 | 5 | 40 | 98.4 | 100.8 | 99.8 | 133.5 | 1.42 | 11.41 | 0.35 | 1.12 |
-| 5 progressive JPEG | 5 | 5 | 122.5 | 65.9 | 124.0 | 122.3 | 2.55 | 2.55 | 0.25 | 0.18 |
-| 20 PNG 100x100, 1:1 | 20 | 20 | 32.7 | 33.6 | 32.8 | 33.6 | 0.16 | 0.15 | 0.22 | 0.01 |
+| 5 photos | 5 | 5 | 97 | 42 | 97 | 94 | 1.36 | 1.37 | 0.10 | 0.10 to 0.15 |
+| 40 photos | 5 | 40 | 99 | 102 | 99 | 189 | 1.41 | 11.83 | 0.26 to 0.30 | 1.08 to 1.19 |
+| 20 PNG 100x100, 1:1 | 20 | 20 | 33 | 34 | 33 | 34 | 0.15 | 0.14 | 0.01 to 0.02 | 0.01 to 0.02 |
 
 Reading it:
 
-- Like for like (5 photos): memory after the screenshot is 2.3 times lower (96 to 41 MB). The peak is 1.3 times lower (96 to 76
-  MB): at load, up to four workers decode at once. Instructions are 18% higher: the proof decode at load (7 ms per photo) comes on
-  top of the decode at the paint. The first screenshot is not faster.
-- The behavior change: 5 of 40 photos become 40 of 40. Each shown photo costs one decode (0.25 G instructions, 25 ms), so a
-  page with 40 photos costs 11.4 G instead of 1.4 G. Before, 35 of them failed and cost nothing.
-- 100 and 200 photos: only 41 load. The file bytes of 41 photos fill the 64 MiB page budget. The rest fail as before.
-- The progressive JPEG pages get 1.9 times lower memory after the screenshot and the same instructions: the decode at load decides
-  the event, then drops the pixels.
-- The small page (20 PNG 1:1) is not slower or larger (instructions 0.16 to 0.15, RSS +0.9 MB).
+- 5 photos: the same time and instructions. Memory after the screenshot is 2.3 times lower. The peak is the same.
+- 40 photos: all of them show now. Each shown photo costs one decode (0.25 G instructions), so the page costs 8 times more than when 35 of
+  them failed. The peak is about 90 MB higher for a short time: the kept pixels and the decodes that run at once are each up to 64 MiB.
 
-Old device (`CPUQuota=25%`, wall time of the first screenshot, 3 runs, spread under 0.05 s): 5 photos 0.96 s before and 1.25 s after
-(1.38 and 1.62 G). 40 photos 1.28 s before (5 shown) and 8.9 to 9.2 s after (40 shown, 11.5 G).
+An earlier version proved each file at the load and never kept those pixels. It decoded 5 photos later than needed (first screenshot 0.11 to 0.24 s). With it,
+these cells were measured and are not measured again: 100 and 200 photos load 41 (the file bytes fill the 64 MiB page budget; the rest fail as before);
+5 progressive JPEG photos have 1.9 times less memory after the screenshot; a scroll to 4000 px on 40 photos gives the same as no scroll; at
+`CPUQuota=25%` the first screenshot of 40 photos took 8.9 to 9.2 s (before: 1.28 s with 5 shown).
 
-Slow network (loopback server, 1 MB/s per photo, 1 run): 5 photos, 5 of 5 before and after, screenshot 3.39 s and 3.56 s; peak 96
+A photo whose drawn width changes at each frame: 19 ms for each frame before, 20 to 23 ms after (the second size decodes once more, 55 ms).
+
+With the earlier version too: slow network (loopback server, 1 MB/s per photo, 1 run): 5 photos, 5 of 5 before and after, screenshot 3.39 s and 3.56 s; peak 96
 and 53 MB (the decodes spread over the download). 10 photos: 5 of 10 before and 10 of 10 after.
 
 A connection that drops in the middle of photo 3 (5 photos): 4 of 5 before and after, no hang, screenshot 0.13 s and 0.24 s.

@@ -21,8 +21,8 @@
 //! A raster picture is kept as its file (`Pixels::file`) and decodes when something reads its pixels: the painter, a canvas. A picture that
 //! is never on the screen is never decoded for the screen. The painter keeps its own copy at the size that it draws, and the decoded pixels
 //! go (`bare_html::dom::KEPT` bounds the ones that stay). The load must still say whether the file is good, as it did when it decoded the
-//! picture: `bare_image::verify` decodes once on the worker, into a buffer that it drops (it offers the pixels to the list of kept pixels
-//! first). A baseline JPEG is proved from its tables, without a decode of its scan (a quarter of the time). `DECODING` bounds the buffers of
+//! picture: the worker decodes it once and offers the pixels to the list of kept pixels. When the list is full, `bare_image::verify`
+//! does it: a baseline JPEG is proved from its tables, without a decode of its scan (a quarter of the time). `DECODING` bounds the buffers of
 //! the decodes that run at once.
 
 use crate::page::{Page, Source};
@@ -273,7 +273,8 @@ pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &A
     // A file that is cut or damaged must fail here, as it did when the picture decoded at the load.
     let first = {
         let _room = hold(w as usize * h as usize * 4);
-        bare_image::verify(&bytes).ok()?
+        // With room for the pixels, decode now, beside the other workers: the painter finds them. Else only prove that the file is good.
+        if Pixels::room(w as usize * h as usize) { Some(bare_image::decode(&bytes).ok()?.pixels) } else { bare_image::verify(&bytes).ok()? }
     };
     let px = Pixels::file(move || {
         let _held = &held;
