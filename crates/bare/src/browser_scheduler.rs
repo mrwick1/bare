@@ -89,6 +89,10 @@ use bare_js_api::{Args, Attrs, Engine, HostFn, Iter, Local, Type};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+/// Tasks that `idle_left` visited on this thread. Tests only: they check that a live turn does not walk the tasks.
+#[cfg(test)]
+thread_local! { pub(crate) static IDLE_VISITS: Cell<usize> = const { Cell::new(0) }; }
+
 /// Bounds of the scheduler. Each one is checked before the thing grows and ends with `Limit(Host(name))`.
 #[derive(Clone, Copy, Debug)]
 pub struct SchedLimits {
@@ -1865,6 +1869,8 @@ impl<E: Eng> Browser<E> {
         let mut frames = false;
         let mut idle = 0;
         for t in s.tasks.values() {
+            #[cfg(test)]
+            IDLE_VISITS.with(|n| n.set(n.get() + 1));
             match t {
                 Task::Timer(id) if s.skips(t) => timers.extend(s.timers.get(id).map(|t| t.period)),
                 Task::Render => frames = s.frame_idle,

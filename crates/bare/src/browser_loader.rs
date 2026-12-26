@@ -141,6 +141,8 @@ pub struct PageLimits {
     pub max_diagnostics: usize,
     /// Live: the most work that one turn does before it gives the thread back (`SLICE`).
     pub slice: Duration,
+    /// Fill `PageResult::idle_timers`, `idle_frames` and `idle_callbacks` at a settled stop. Off: a settled turn walks no task.
+    pub report_idle: bool,
 }
 
 impl Default for PageLimits {
@@ -156,6 +158,7 @@ impl Default for PageLimits {
             collect_every: 32,
             max_diagnostics: 64,
             slice: SLICE,
+            report_idle: false,
         }
     }
 }
@@ -857,6 +860,7 @@ impl<E: Eng> Browser<E> {
             waiting: false,
             held: false,
         };
+        let report_idle = run.lim.report_idle;
         let stop = run.go();
         let mut res = run.park();
         res.css = dom.scripts.sheets.borrow().stats;
@@ -866,7 +870,7 @@ impl<E: Eng> Browser<E> {
         if let Stop::Fatal(f) = &stop {
             *dom.scripts.fatal.borrow_mut() = Some(f.clone());
         }
-        if stop == Stop::Settled {
+        if stop == Stop::Settled && report_idle {
             (res.idle_timers, res.idle_frames, res.idle_callbacks) = self.idle_left();
         }
         res.stop = stop;
@@ -938,6 +942,7 @@ impl<E: Eng> Browser<E> {
             waiting: p.waiting,
             held: false,
         };
+        let report_idle = run.lim.report_idle;
         let stop = run.resume(steps).err().unwrap_or(Stop::Settled);
         let mut res = run.park();
         res.css = dom.scripts.sheets.borrow().stats;
@@ -947,7 +952,7 @@ impl<E: Eng> Browser<E> {
         if let Stop::Fatal(f) = &stop {
             *dom.scripts.fatal.borrow_mut() = Some(f.clone());
         }
-        if stop == Stop::Settled {
+        if stop == Stop::Settled && report_idle {
             (res.idle_timers, res.idle_frames, res.idle_callbacks) = self.idle_left();
         }
         res.stop = stop;

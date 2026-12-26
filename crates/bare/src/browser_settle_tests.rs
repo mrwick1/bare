@@ -25,6 +25,7 @@ fn cfg(url: String) -> SessionConfig {
     c.virtual_clock = true;
     c.eval = EvalLimits { max_steps: 5_000_000, ..Default::default() };
     c.page.quiet = Duration::from_secs(1);
+    c.page.report_idle = true;
     c
 }
 

@@ -719,6 +719,8 @@ mod browser_task_aborts_tests;
 mod browser_survive_vex_tests;
 #[cfg(test)]
 mod browser_settle_tests;
+#[cfg(test)]
+mod browser_scheduler_idle_tests;
 
 mod browser_cssom;
 #[cfg(test)]
