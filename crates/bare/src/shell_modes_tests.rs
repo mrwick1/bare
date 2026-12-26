@@ -187,6 +187,20 @@ fn slash_finds_and_selects_the_text_and_n_goes_on() {
 }
 
 #[test]
+fn a_failed_load_shows_an_error_page_in_this_page_and_in_a_new_one() {
+    big(|| {
+        let server = site();
+        let mut s = shell(&server);
+        // Port 1: the connection is refused.
+        for command in ["open http://127.0.0.1:1/", "t http://127.0.0.1:1/"] {
+            line(&mut s, command);
+            until(&mut s, command, |s| s.page().title() == "This page did not load");
+        }
+        assert_eq!(s.len(), 2);
+    });
+}
+
+#[test]
 fn the_command_line_opens_a_url_in_this_page_and_in_a_new_one() {
     big(|| {
         let server = site();
