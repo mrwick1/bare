@@ -8,12 +8,16 @@
 //!
 //! The design, the measurements behind the crates, and the gaps are in `docs/internal/resources.md`, "Paint and pixel capture".
 
+mod analytic;
+#[cfg(test)]
+mod analytic_tests;
 pub mod bars;
 pub mod canvas;
 #[cfg(test)]
 mod canvas_radius_tests;
 pub mod display;
 pub mod effect;
+mod glyf;
 pub mod glyphs;
 pub mod gradient;
 pub mod hit;
@@ -493,6 +497,7 @@ fn moved(s: &canvas::Shape, (dx, dy): (i32, i32)) -> canvas::Shape {
 /// em, added up, so a line of 1,000 letters ends where layout says. A Malayalam cluster is drawn with its shaped glyphs (`shape.rs`).
 #[allow(clippy::too_many_arguments)]
 pub fn text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, x: f32, baseline: i32, size: f32, color: u32, face: Face, spacing: (f32, f32), run: &str) {
+    glyphs.color(color);
     // A run with no spacing (nearly all of them) takes the loop that has no spacing in it.
     if spacing == (0.0, 0.0) {
         letters::<false>(canvas, glyphs, clip, x, baseline, size, color, face, spacing, run);
@@ -559,9 +564,10 @@ fn glyph(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (at, baseline): 
     if id == 0 {
         return;
     }
+    // To the nearest quarter of a pixel: Skia adds 1/8 and cuts.
+    let at = at + 0.5 / SUBPIXELS;
     let whole = at.floor();
-    let sub = ((at - whole) * SUBPIXELS) as u8;
-    let e = glyphs.get(face_id, id, size, sub.min(SUBPIXELS as u8 - 1));
+    let e = glyphs.get(face_id, id, size, ((at - whole) * SUBPIXELS) as u8);
     if e.w > 0 {
         canvas.mask((whole as i32 + e.left as i32, baseline + e.top as i32), (e.w as usize, e.h as usize), glyphs.mask(e), color, clip);
     }

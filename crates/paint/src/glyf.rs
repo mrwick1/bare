@@ -1,0 +1,80 @@
+//! The points of a TrueType glyph that are in the font file and on the outline.
+//!
+//! `ab_glyph` gives the curves. It does not say if the end of a curve is a point of the file or the implied one, halfway between
+//! two control points. Chrome rounds the two in different ways, so `glyphs::fill` asks here. Each read is checked: a broken
+//! file gives fewer points.
+
+fn u16_at(d: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(d.get(at..at + 2)?.try_into().ok()?))
+}
+fn i16_at(d: &[u8], at: usize) -> Option<i16> {
+    u16_at(d, at).map(|v| v as i16)
+}
+fn u32_at(d: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_be_bytes(d.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+fn table<'a>(d: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+    let at = d.get(12..)?.chunks_exact(16).take(u16_at(d, 4)? as usize).find(|r| &r[..4] == tag)?;
+    d.get(u32_at(at, 8)?..)
+}
+
+/// Add the points of the glyph `id` that are on the outline, in font units, each moved by (dx, dy).
+pub fn real_points(font: &[u8], id: u16, (dx, dy): (i32, i32), depth: u8, out: &mut Vec<(i32, i32)>) -> Option<()> {
+    let (loca, id) = (table(font, b"loca")?, id as usize);
+    let (from, to) = if u16_at(table(font, b"head")?, 50)? == 0 {
+        (u16_at(loca, id * 2)? as usize * 2, u16_at(loca, id * 2 + 2)? as usize * 2)
+    } else {
+        (u32_at(loca, id * 4)?, u32_at(loca, id * 4 + 4)?)
+    };
+    let g = table(font, b"glyf")?.get(from..to)?;
+    let contours = i16_at(g, 0)?;
+    let mut at = 10;
+    if contours < 0 {
+        loop {
+            let (flags, part) = (u16_at(g, at)?, u16_at(g, at + 2)?);
+            let words = flags & 1 != 0;
+            let (x, y) = if words { (i16_at(g, at + 4)?, i16_at(g, at + 6)?) } else { (*g.get(at + 4)? as i8 as i16, *g.get(at + 5)? as i8 as i16) };
+            // Not a part that is placed by point numbers (bit 1 is 0) or that is scaled (bits 3, 6 and 7).
+            if flags & 2 != 0 && flags & 0xc8 == 0 && depth < 4 {
+                real_points(font, part, (dx + x as i32, dy + y as i32), depth + 1, out);
+            }
+            if flags & 0x20 == 0 {
+                return Some(());
+            }
+            at += if words { 8 } else { 6 };
+            at += if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 };
+        }
+    }
+    at += contours as usize * 2;
+    let count = u16_at(g, at.checked_sub(2).filter(|&a| a >= 10)?)? as usize + 1;
+    at += 2 + u16_at(g, at)? as usize;
+    let mut flags = Vec::with_capacity(count.min(g.len()));
+    while flags.len() < count {
+        let f = *g.get(at)?;
+        at += 1;
+        let mut n = 1;
+        if f & 8 != 0 {
+            n += *g.get(at)? as usize;
+            at += 1;
+        }
+        flags.extend(std::iter::repeat_n(f, n.min(count - flags.len())));
+    }
+    // All x steps, then all y steps: a byte with its sign in the flags, or two bytes, or no step.
+    let mut steps = |short: u8, same: u8, mut v: i32| {
+        flags.iter().map(|&f| {
+            if f & short != 0 {
+                let d = *g.get(at)? as i32;
+                at += 1;
+                v += if f & same != 0 { d } else { -d };
+            } else if f & same == 0 {
+                v += i16_at(g, at)? as i32;
+                at += 2;
+            }
+            Some(v)
+        }).collect::<Option<Vec<_>>>()
+    };
+    let (xs, ys) = (steps(2, 16, dx)?, steps(4, 32, dy)?);
+    out.extend(flags.iter().zip(xs.into_iter().zip(ys)).filter(|(f, _)| **f & 1 != 0).map(|(_, p)| p));
+    Some(())
+}
