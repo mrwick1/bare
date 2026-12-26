@@ -956,7 +956,7 @@ code nregs=6 nparams=0 words=35 sites=6
 0000  CheckLex    s0
 0001  LoadHole    r0
 0002  PushCtx     1
-0003  DefaultCtor r2, 0
+0003  DefaultCtor r2, 0, 1
 0004  LoadAtom    r3, a0
 0005  SetFnName   r2, r3, 0
 0006  MakeClass   r2
@@ -1103,7 +1103,7 @@ code nregs=6 nparams=0 words=24 sites=6
 0000  CheckLex    s0
 0001  LoadHole    r0
 0002  GetGlobal   r2, s1
-0003  DefaultCtor r3, 1
+0003  DefaultCtor r3, 1, 1
 0004  LoadAtom    r4, a0
 0005  SetFnName   r3, r4, 0
 0006  MakeDerived r3, r2
@@ -1172,7 +1172,7 @@ code nregs=6 nparams=0 words=41 sites=5
 0008  InitCtx     r2, 0, 2
 0009  NewPrivateName r2, a4
 0010  InitCtx     r2, 0, 4
-0011  DefaultCtor r2, 0
+0011  DefaultCtor r2, 0, 1
 0012  LoadAtom    r3, a0
 0013  SetFnName   r2, r3, 0
 0014  MakeClass   r2
@@ -1309,7 +1309,7 @@ fn a_class_expression_name_is_a_binding_of_the_class() {
 code nregs=4 nparams=0 words=14 sites=4
 0000  DeclGlobal  s0
 0001  PushCtx     1
-0002  DefaultCtor r1, 0
+0002  DefaultCtor r1, 0, 1
 0003  LoadAtom    r2, a1
 0004  SetFnName   r1, r2, 0
 0005  MakeClass   r1

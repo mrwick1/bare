@@ -37,7 +37,7 @@ fn methods_and_prelude_built_ins_keep_the_native_text() {
     check(&[
         ("var o = { m(x) { return x; }, get g() { return 1; } }; var r = String(o.m) + '|' + String(Object.getOwnPropertyDescriptor(o, 'g').get);", "r",
          "function m() { [native code] }|function get g() { [native code] }"),
-        ("class K { constructor() {} } var r = String(K) + '|' + String([].forEach);", "r", "function K() { [native code] }|function forEach() { [native code] }"),
+        ("var r = String([].forEach);", "r", "function forEach() { [native code] }"),
     ]);
 }
 
@@ -46,5 +46,18 @@ fn natives_and_bound_functions_keep_the_native_text() {
     check(&[
         ("var t = Function.prototype.toString; var r = [t.call(Object), t.call(Math.max), t.call((function B() {}).bind(null))].join('|');", "r",
          "function Object() { [native code] }|function max() { [native code] }|function () { [native code] }"),
+    ]);
+}
+
+#[test]
+fn a_class_gives_its_text() {
+    check(&[
+        ("var r = /\\bclass\\b/.test(class{}.toString()) + '|' + class { x = 1 };", "r", "true|class { x = 1 }"),
+        ("class K { constructor() { this.a = 1; } m() {} } var r = String(K); new K(); r += String(K) === r;", "r", "class K { constructor() { this.a = 1; } m() {} }true"),
+        ("class A {} class B extends A { /* b */ } var r = [A, B, new B().constructor].join('|');", "r", "class A {}|class B extends A { /* b */ }|class B extends A { /* b */ }"),
+        ("class A {} class B extends A { constructor() { super(); } } var r = String(B);", "r", "class B extends A { constructor() { super(); } }"),
+        ("function f() { return class Q { static s = 1; }; } f(); var r = String(f());", "r", "class Q { static s = 1; }"),
+        ("var r = eval('(class { y = 2 })').toString();", "r", "class { y = 2 }"),
+        ("/*[native code]*/class W { constructor() {} } class V {} function f() {} var r = [W, V, f].join('|');", "r", "function W() { [native code] }|function V() { [native code] }|function f() { [native code] }"),
     ]);
 }

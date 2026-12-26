@@ -1917,7 +1917,8 @@ impl Vm {
                         Op::DefaultCtor => {
                             std::hint::cold_path();
                             gate!();
-                            r!(a!()) = realm.new_function(realm.dctor[b!() & 1], undef);
+                            // Its code uses no context: the slot holds the place of this instruction, for `toString` (`Realm::class_text`).
+                            r!(a!()) = realm.new_function(realm.dctor[b!() & 1], Value::number((ci as u64 * (1 << 26) + pc as u64) as f64));
                             pc = next;
                         }
                         Op::SetFields => {
