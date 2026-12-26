@@ -11,7 +11,7 @@ use crate::bi_object::{Desc, H_SEARCH};
 use crate::bi_symbol::{ITERATOR, SPECIES};
 use crate::builtins::{HIDDEN, NativeFn, arg};
 use crate::interp_rt::{ErrKind, Key, R, Realm};
-use crate::object::{F_ARGS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZYM, F_LEN_RO, F_NOEXT, F_SLOWIDX, Obj};
+use crate::object::{F_ARGS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZYM, F_LEN_RO, F_NOEXT, F_SLOWIDX, MAX_DENSE, Obj};
 use crate::string::Str;
 use crate::value::Value;
 
@@ -649,17 +649,26 @@ fn concat(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let o = this_val(rt, this)?;
     let a = species_create(rt, o, 0.0)?;
     if takes_block(rt, a) {
-        // Only arrays with a dense record and no hole, and plain values: no user code runs, so one block is the result.
-        let mut buf: Vec<Value> = Vec::new();
-        let all = std::iter::once(o).chain(args.iter().copied()).all(|e| {
-            if !Realm::obj(e).is_some_and(|x| rt.is_array(x)) {
-                buf.push(e);
-                return true;
+        // Only arrays with a dense record and no hole, and plain values: no user code runs, so one block is the result. Not when the result is
+        // one of the sources (a species can do that): the loop below reads what it wrote.
+        let all = || std::iter::once(o).chain(args.iter().copied());
+        let len = |e: Value| match Realm::obj(e).filter(|x| rt.is_array(*x)) {
+            None => Some(1),
+            Some(_) if e == a.value() => None,
+            Some(s) => dense_src(e)?.with_dense(|v| (v.len() == s.len() as usize && !v.contains(&Value::HOLE)).then_some(v.len()))?,
+        };
+        // The size comes first, so a result that is too long makes no buffer.
+        if let Some(n) = all().try_fold(0usize, |n, e| n.checked_add(len(e)?).filter(|&n| n <= MAX_DENSE)) {
+            let mut buf: Vec<Value> = Vec::with_capacity(n);
+            for e in all() {
+                match dense_src(e).filter(|x| rt.is_array(*x)) {
+                    Some(s) => _ = s.with_dense(|v| buf.extend_from_slice(v)),
+                    None => buf.push(e),
+                }
             }
-            dense_src(e).and_then(|s| s.with_dense(|v| (v.len() == s.len() as usize && !v.contains(&Value::HOLE)).then(|| buf.extend_from_slice(v)))) == Some(Some(()))
-        });
-        if all && a.set_dense(&mut rt.heap, &buf).is_some() {
-            return Ok(a.value());
+            if a.set_dense(&mut rt.heap, &buf).is_some() {
+                return Ok(a.value());
+            }
         }
     }
     let mut n = 0.0;

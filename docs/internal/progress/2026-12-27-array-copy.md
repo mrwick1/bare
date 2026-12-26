@@ -20,6 +20,8 @@
   that position, so the prototype chain still decides. A string or BigInt that needs the heap (a rope that must flatten) stops the
   scan too; the caller does `strict_eq` on that one element and restarts the scan after it. Two flat strings are compared without
   the heap after a check of length, form and hash.
+- `concat` adds up the sizes first, so its buffer has the exact size and a result over `MAX_DENSE` makes none. When a species gives one of the
+  sources as the result, the old loop runs, because it reads what it wrote.
 - Complexity: O(n) as before, with 10 to 70 instructions for each element at 100 elements and more (was 130 to 880).
 - Rejected: a loop over `get_element` with `strict_eq` for each element. It is shorter, but it keeps a call and an element lookup
   for each element (not measured).
@@ -39,12 +41,12 @@ Instructions for each element:
 | slice 1000 | 414.0 (414.0-414.0) | 14.2 (14.2-14.2) | 29.1x |
 | slice 10000 | 508.7 (508.7-508.7) | 20.2 (20.2-20.2) | 25.2x |
 | slice 100000 | 390.1 (390.1-390.1) | 9.8 (9.8-9.8) | 39.7x |
-| concat 3 | 1952.1 (1952.1-1952.1) | 1492.0 (1492.0-1492.0) | 1.3x |
-| concat 10 | 1158.6 (1158.6-1158.6) | 479.2 (479.0-479.2) | 2.4x |
-| concat 100 | 770.1 (770.1-770.1) | 71.9 (71.1-72.0) | 10.7x |
-| concat 1000 | 851.2 (851.2-851.2) | 55.5 (55.5-55.5) | 15.3x |
-| concat 10000 | 876.4 (876.4-876.4) | 37.5 (37.5-37.5) | 23.4x |
-| concat 100000 | 738.0 (738.0-738.0) | 34.1 (34.1-34.1) | 21.6x |
+| concat 3 | 1952.1 (1952.1-1952.1) | 1270.5 | 1.5x |
+| concat 10 | 1158.6 (1158.6-1158.6) | 398.6 | 2.9x |
+| concat 100 | 770.1 (770.1-770.1) | 64.9 | 11.9x |
+| concat 1000 | 851.2 (851.2-851.2) | 54.6 | 15.6x |
+| concat 10000 | 876.4 (876.4-876.4) | 37.5 | 23.4x |
+| concat 100000 | 738.0 (738.0-738.0) | 34.1 | 21.6x |
 | includes_miss 3 | 359.3 (359.3-359.3) | 309.0 (309.0-309.0) | 1.2x |
 | includes_miss 10 | 198.1 (198.1-198.1) | 104.6 (104.6-104.6) | 1.9x |
 | includes_miss 100 | 135.9 (135.9-135.9) | 25.8 (25.8-25.8) | 5.3x |
@@ -72,14 +74,21 @@ Instructions for each element:
 
 Unchanged (control): `lastIndexOf` (228 to 443), `[...a]` (183 to 650). Not changed: this task did not touch them.
 
-Small arrays (3 and 10 elements) are faster too, for every method. Peak memory is the same, except `slice` and `concat` of 100,000
-elements: the copy is one exact block, so peak RSS is 29.6 MB to 38.9 MB for `slice` and 30.0 MB to 42.9 MB for `concat`. The cause is a
-hypothesis (not checked): the exact-size block and the old loop allocate in different ways.
+Small arrays (3 and 10 elements) are faster too, for every method. Peak memory is the same, except `slice` and `concat` of 100,000 elements: peak RSS is 29.6 MB to 38.9 MB for `slice` and 30.1 MB
+to 43.0 MB for `concat`. The `concat` buffer is exact (the sizes are added first), and the peak stayed the same, so the buffer growth
+is not the cause. Hypothesis (not checked): the collector starts late, because the copies are few large blocks, and the old loop made
+many small steps.
 
 Old device (CPUQuota=25%, 10,000 elements, wall seconds, one run each): `slice` 1.15 to 0.18, `concat` 1.97 to 0.32, `indexOf` 0.37 to
 0.07, `includes` of a string 0.19 to 0.06.
 
 Slow network and a dropped connection: not on this path.
+
+Cost rows (`interp_load` loopfn, calls, fib, closures, objects; `object_load` new, add, slot, over, loop, push, get), base 2b0c4784 against
+this branch, instructions of `tools/js/instr.sh` (minimum of 3), glibc only: every row is within 0.001% of the base (largest: +0.0001%).
+The rows are not in `cost_rows.txt`, so `cost_matrix.sh` did not run them. The script `rows.sh` is in `~/.cache/10wh/fix/array-copy/`.
+
+Page compare against the base binary (`cmp.sh`): `v_args.html` SAME, `fz_arr.html` SAME.
 
 ## Tests
 `crates/vex/src/script_array_copy_tests.rs` (6 tests, 89 cases): holes with and without `Array.prototype[1]`, species subclass,

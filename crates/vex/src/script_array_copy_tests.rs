@@ -79,6 +79,8 @@ fn concat_copies_arrays_and_values() {
         ("function f(){ return Array.prototype.concat.call(arguments, [9]); } var r = d(f(1,2));", "2:[object Arguments],9"),
         ("class A extends Array {} var a = A.from([1,2]); var b = a.concat([3]); var r = (b instanceof A) + d(b);", "true3:1,2,3"),
         ("var a = [1,2]; a.constructor = {[Symbol.species]: function(n){ var x = [5,6,7,8]; return x; }}; var r = d(a.concat([3]));", "3:1,2,3"),
+        ("var a = [1,2,3]; a.constructor = {[Symbol.species]: function(n){ return a; }}; var r = d(a.concat([7], a));", "8:1,2,3,7,1,2,3,7"),
+        ("var a = [1,2], b = [5,6]; a.constructor = {[Symbol.species]: function(n){ return b; }}; var r = d(a.concat(b, 9));", "5:1,2,1,2,9"),
         ("var a = [1,2]; a.constructor = {[Symbol.species]: function(n){ a.length = 0; return {}; }}; var b = a.concat([3]); var r = b.length + ':' + b[0] + b[1];", "1:3undefined"),
     ]);
 }
