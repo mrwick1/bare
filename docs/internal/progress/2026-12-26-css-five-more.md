@@ -33,7 +33,17 @@ smallest stack for the test of 400 levels is 2032 KB, and 2044 KB on main (debug
 
 ## Cost
 
-COSTS
+Ryzen 9 5900HX, instruction counts, `0f42ade8` against this change on the same base. 64 rows of `style_load`, `sheets_load`, `scroll_load`,
+`cssom_load`, `geometry_load`, `platform_load`, `select_load` and `browser_load`: mean +0.06% (glibc). 61 rows are in the rule. The other
+three, with one run per allocator in the matrix, and 3 runs per side at `codegen-units=1` (spread below 0.04%):
+
+| Row | Matrix | `codegen-units=1` | |
+|---|---|---|---|
+| `platform_load query 10` | +2.17% | -0.12% | in the rule |
+| `platform_load query 1` | +0.76% | +0.74% | over: 0.44 million instructions, once |
+| `scroll_load 10000 300` | +0.67% | +0.86% | over |
+
+A profile of `scroll_load` shows no single cause: the difference is spread over many functions of the layout. Hypothesis: other inlining choices.
 
 ## Not tested
 
