@@ -361,7 +361,7 @@ impl<E: Eng> Run<'_, E> {
         if st.bytes > MAX_FLAT {
             return Err(limit("css-flat-bytes"));
         }
-        parts.push(SheetPart { text: absolute_urls(text, url).into_owned(), layer });
+        parts.push(SheetPart { text: Rc::new(absolute_urls(text, url).into_owned()), layer });
         Ok(())
     }
 

@@ -20,6 +20,12 @@
 #![recursion_limit = "256"]
 
 mod client;
+#[cfg(target_os = "linux")]
+mod host_server;
+#[cfg(target_os = "linux")]
+mod hostmode;
+#[cfg(target_os = "linux")]
+mod thin;
 mod devices;
 mod emulation;
 mod host;
@@ -47,7 +53,7 @@ use bare_drive::run::{Event, Options, Redactor, Report, Session, StorageState, c
 use bare_drive::snap::{self, Mode};
 use bare_drive::steps;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 mod ranking;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -126,6 +132,10 @@ struct Shared {
     /// Session workers and one-shot calls, joined at shutdown.
     threads: Mutex<Vec<JoinHandle<()>>>,
     closing: AtomicBool,
+    wayland: Option<String>,
+    host_note: Option<String>,
+    /// Names of sessions that ended with a dead host: `no live session` says so for them, until they are opened again.
+    lost: Mutex<HashSet<String>>,
 }
 
 enum Out {
@@ -206,20 +216,40 @@ fn guarded(f: impl FnOnce() -> Value) -> Value {
 }
 
 fn main() {
-    let _monitor = bare_observe::process::Process::from_env(false).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
     if std::env::args().nth(1).as_deref() == Some("--stats") {
+        let _monitor = bare_observe::process::Process::from_env(false).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
         return metrics::stats(std::env::args().nth(2));
     }
     // `--file-root DIR` turns on `file:` pages for the files under DIR. Only the user sets it, in the configuration of the server: no tool argument does.
     let mut args = std::env::args().skip(1);
+    let mut host = false;
     match (args.next().as_deref(), args.next(), args.next()) {
         (None, ..) => {}
         (Some("--file-root"), Some(dir), None) => bare_drive::set_file_root(dir),
-        _ => return eprintln!("usage: bare-mcp [--stats [FILE]] [--file-root DIR]"),
+        #[cfg(target_os = "linux")]
+        (Some("--host"), None, None) => host = true,
+        #[cfg(target_os = "linux")]
+        (Some(flag @ ("--host-status" | "--host-stop")), None, None) => std::process::exit(thin::control(&flag[7..])),
+        _ => return eprintln!("usage: bare-mcp [--stats [FILE]] [--file-root DIR] [--host] [--host-status] [--host-stop]"),
     }
+    let mut opts = client::ClientOpts::from_env();
+    // `BARE_MCP_HOST=1`: pipe to the host (section 8). The thin client reads no request before it has a host, so a failure here costs nothing.
+    #[cfg(target_os = "linux")]
+    if !host && std::env::args().len() == 1 && hostmode::eligible() {
+        match thin::run() {
+            Err(why) => opts.host_note = Some(why),
+            Ok(never) => match never {},
+        }
+    }
+    let _monitor = bare_observe::process::Process::from_env(false).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+    #[cfg(target_os = "linux")]
+    if host {
+        return host_server::run().unwrap_or_else(|e| { eprintln!("bare-mcp --host: {e}"); std::process::exit(1) });
+    }
+    let _ = host;
     bare_net::parallel::limit_malloc_arenas(false);
     scratch::remove_stale();
-    client::serve(Host::new(), std::io::BufReader::new(std::io::stdin()), std::io::stdout(), client::ClientOpts::from_env());
+    client::serve(Host::new(), std::io::BufReader::new(std::io::stdin()), std::io::stdout(), opts);
 }
 
 impl Shared {
@@ -238,6 +268,9 @@ impl Shared {
             all_tools: AtomicBool::new(opts.all_tools),
             threads: Mutex::new(Vec::new()),
             closing: AtomicBool::new(false),
+            wayland: opts.wayland.clone(),
+            host_note: opts.host_note.clone(),
+            lost: Mutex::new(opts.lost.iter().cloned().collect()),
         }
     }
 
@@ -252,6 +285,11 @@ impl Shared {
     }
 
     /// Make the working folder of this thread the folder of the agent. A thread of a session or of a one-shot call does this first.
+    /// The failure for a session that does not exist: when it ended with a dead host, it says so.
+    fn no_session(&self, name: &str) -> Failure {
+        if lock(&self.lost).contains(name) { Failure::lost_session(name) } else { Failure::no_session(name) }
+    }
+
     fn enter_folder(&self) {
         if let Some(dir) = &self.cwd
             && let Err(e) = bare_os::ipc::own_folder(dir)
@@ -663,7 +701,7 @@ impl Server {
         if matches!(name, "step" | "close" | "snapshot" | "find" | "read" | "links" | "act" | "downloads" | "eval" | "console" | "network" | "route" | "diagnose" | "screenshot" | "storage" | "save_state" | "notifications" | "emulate")
             && !self.live.contains_key(&session_name(&args))
         {
-            return fail(Failure::no_session(&session_name(&args)), &red);
+            return fail(self.shared.no_session(&session_name(&args)), &red);
         }
         // The failure of a step that did not make the call an error: it is only in the structured part, from this call's own report.
         let mut step_failure = None;
@@ -833,8 +871,16 @@ impl Server {
     /// (and closes its window). Gives the report of the open step and its typed failure, if any.
     fn start(&mut self, args: &Value, url: &str, state: Option<StorageState>, saved: bool) -> Result<(String, Option<Failure>), String> {
         let name = session_name(args);
+        // A host holds the pages of every agent: one page that takes all memory ends all of them. A new page waits until memory is free.
+        if !self.shared.tag.is_empty() {
+            let free = host_mem_kib();
+            if free < LOW_MEMORY_KIB {
+                return Err(format!("free memory is low: {free} KiB available, and a shared browser opens no page under {LOW_MEMORY_KIB} KiB: close sessions, or try again later"));
+            }
+        }
         let _ = self.close(args);
         let (opt, red, vars) = self.options(args)?;
+        lock(&self.shared.lost).remove(&name);
         // The old session of this name ended above, so its profile is free again.
         let named = args.get("profile").and_then(Value::as_str);
         let mode = args.get("profile_mode").and_then(Value::as_str);
@@ -903,6 +949,13 @@ impl Server {
                 rep.push_str(&format!("\n{note}"));
             } else {
                 rep.insert_str(rep.len() - 1, &format!(",\"profile\":{}", json!(note)));
+            }
+        }
+        if let Some(why) = &self.shared.host_note {
+            if args.get("compact").and_then(Value::as_bool) == Some(true) {
+                rep.push_str(&format!("\nhost: not used: {why}"));
+            } else {
+                rep.insert_str(rep.len() - 1, &format!(",\"host\":{}", json!(format!("not used: {why}"))));
             }
         }
         Ok((rep, failure))
@@ -1508,7 +1561,7 @@ impl Server {
         let mut outcome = ActionOutcome { action_status: "not_started", page_status: "unknown", verification: if args.get("expect").is_some() { "not_run" } else { "not_requested" }, changes: None };
         let result = known_args("act", args).map_err(Failure::args).and_then(|_| {
             if !self.live.contains_key(&session_name(args)) {
-                return Err(Failure::no_session(&session_name(args)));
+                return Err(self.shared.no_session(&session_name(args)));
             }
             let target = ref_arg(args, "ref").map_err(Failure::args)?;
             let correction = ref_arg(args, "corrects").map_err(Failure::args)?;
@@ -2033,13 +2086,18 @@ impl Server {
         if size.0 == 0 || size.1 == 0 {
             return Err("width and height must be over 0".into());
         }
+        let window = args.get("window").and_then(Value::as_bool).unwrap_or(false);
+        // The host shows a window on its own display, which is the display of its first client.
+        if window && self.shared.wayland.as_deref().is_some_and(|w| std::env::var("WAYLAND_DISPLAY").ok().as_deref() != Some(w)) {
+            return Err("window: the shared browser shows windows on another display than yours; open without window".into());
+        }
         let out = self.shared.tmp(&self.shared.run_no().to_string());
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         let opt = Options {
             size,
             timeout: Duration::from_millis(num("timeout_ms").unwrap_or(10_000)),
             out: Some(out),
-            window: args.get("window").and_then(Value::as_bool).unwrap_or(false),
+            window,
             progress: false,
         };
         let mut vars = HashMap::new();
@@ -2189,6 +2247,14 @@ fn ref_arg(args: &Value, k: &str) -> Result<Option<u32>, String> {
 
 /// A short receipt of step lines for an agent: ok or the failure with a hint, then new console errors and failed requests.
 /// `MemAvailable` in KiB, or 0 when `/proc/meminfo` is not there (the worker rule then has no memory limit).
+/// Below this much free memory a host refuses `open` (section 8.5 of `design-shared-profiles.md`).
+const LOW_MEMORY_KIB: u64 = 512 << 10;
+
+/// The free memory of the host. `BARE_MCP_HOST_MEM_KIB` gives a number in its place, for tests.
+fn host_mem_kib() -> u64 {
+    std::env::var("BARE_MCP_HOST_MEM_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or_else(mem_available_kib)
+}
+
 fn mem_available_kib() -> u64 {
     let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse().ok()).unwrap_or(0)

@@ -20,6 +20,8 @@ mod hsts_tests;
 pub mod http;
 pub mod parallel;
 #[cfg(test)]
+mod parallel_folder_tests;
+#[cfg(test)]
 mod parallel_wake_tests;
 pub mod replay;
 mod revocation;
