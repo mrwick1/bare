@@ -16,7 +16,7 @@ Base: 2b0c4784. 4,000 `<label for>` + `<input id>` pairs: a snapshot took 700 to
 - Rejected: a document-wide index kept across calls. It needs invalidation on each DOM change. The per-`Cx` map needs none.
 
 ## Result
-Machine: this box under shared load, `bare-mcp` release build with symbols, one snapshot or find through MCP. 3 runs each; the range is min to max, wall ms (cpu ms is the same within 10 ms).
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds, `bare-mcp` release build with symbols, one snapshot or find through MCP. 3 runs each; the range is min to max, wall ms (cpu ms is the same within 10 ms).
 
 | page | call | fields | before | after |
 | --- | --- | --- | --- | --- |
