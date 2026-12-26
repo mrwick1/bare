@@ -501,6 +501,14 @@ pub(crate) fn tree_order<T>(doc: &Document, tree: &Tree, frags: &[Fragment], v: 
     });
 }
 
+/// Put the boxes with a `z-index` of a context (`v`) in the order of painting: by `z-index`, and in tree order for the same one.
+pub(crate) fn z_order<T>(doc: &Document, tree: &Tree, frags: &[Fragment], v: &mut [T], key: impl Fn(&T) -> (i32, usize)) {
+    v.sort_by_key(&key);
+    for same in v.chunk_by_mut(|a, b| key(a).0 == key(b).0) {
+        tree_order(doc, tree, frags, same, |t| key(t).1);
+    }
+}
+
 /// After `tree_order`: how many boxes right after `v[k]` are fixed boxes inside the tree of `v[k]`. Layout puts the fragment of a
 /// fixed box under the root, not under its parent, so its context would paint after the whole of that parent, over a later
 /// positioned box inside it. The parent adopts these boxes and paints them in tree order with its own, as Ladybird does
@@ -1018,7 +1026,7 @@ impl<'a> Builder<'a> {
         if end == hoist {
             return;
         }
-        self.list.hoist[hoist..].sort_by_key(|h| (h.z, h.frag));
+        z_order(self.doc, &self.tree, self.frags, &mut self.list.hoist[hoist..], |h| (h.z, h.frag as usize));
         let negative = self.list.hoist[hoist..].partition_point(|h| h.z < 0) + hoist;
         let before = self.list.items.len();
         for k in hoist..end {

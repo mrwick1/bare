@@ -435,7 +435,7 @@ impl Hit<'_> {
         }
         if sc && !own.is_empty() {
             // The negative ones go behind the blocks of the context, the others over everything it painted.
-            own.sort_by_key(|w| (w.z, w.frag));
+            crate::display::z_order(self.doc, &self.tree, self.frags, &mut own, |w| (w.z, w.frag));
             let mut behind = Vec::new();
             for w in &own {
                 let to = if w.z < 0 { &mut behind } else { &mut *out };
