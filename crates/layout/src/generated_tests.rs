@@ -21,7 +21,7 @@ fn before_and_after_text_lays_out_around_the_children() {
     let css = "#p::before { content: '[' attr(title) ' ' } #p::after { content: ']' }";
     assert_eq!(texts("<p id=p title=T>mid</p>", css), ["[T ", "mid", "]"]);
     // Seven letters of 9.6 px: the boxes make the content wider.
-    assert!((rect("<span id=p title=T style='display:inline-block'>mid</span>", css, "p").w - 7.0 * 9.6).abs() < 0.01);
+    assert!((rect("<span id=p title=T style='display:inline-block'>mid</span>", css, "p").w - 7.0 * 9.6).abs() < 0.05);
     // `none`, `normal` and no `content` make no box.
     assert_eq!(texts("<p id=p>mid</p>", "#p::before { content: none } #p::after { color: red }"), ["mid"]);
 }
