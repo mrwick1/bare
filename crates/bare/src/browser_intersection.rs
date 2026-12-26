@@ -25,11 +25,12 @@
 //! - Thresholds are kept as `f32`, as Chrome does (`0.1` reads back `0.10000000149011612`).
 //!
 //! Gates (`Unsupported`, none is faked)
-//! - `trackVisibility: true` (it needs occlusion, opacity and transforms). The gates of the cascade and the layout (a missing sheet, a connected shadow tree).
+//! - The gates of the cascade and the layout (a missing sheet, a connected shadow tree).
 //!
 //! Deviations (on purpose)
-//! - Entries and rectangles are own read-only data properties and plain objects with the eight fields, not prototype getters and `DOMRectReadOnly`.
-//!   `thresholds` is an ordinary array, not frozen. `delay` and `scrollMargin` are not read. Called without `new`, a constructor gives the generic
+//! - Entries and rectangles are own read-only data properties and plain objects with their fields, not prototype getters and `DOMRectReadOnly`.
+//!   `thresholds` is an ordinary array, not frozen. `delay` and `scrollMargin` are not read. `trackVisibility` is accepted, but
+//!   `isVisible` is always false: the spec wants false when an implementation cannot guarantee that nothing covers the target. Called without `new`, a constructor gives the generic
 //!   message of the host. An observer that observes anything is a GC root, like `ResizeObserver`.
 //! - A nested same-origin frame is not modelled (the page is one top-level document), so a `rootMargin` of the implicit root reaches outside the
 //!   window; Chrome inside an iframe cuts it at the iframe. Chrome could not check that case here.
@@ -244,10 +245,6 @@ fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s
     };
     let threshold = init_member::<E>(s, opts, "threshold")?;
     let thresholds = threshold_list(d, s, threshold)?;
-    let track = init_member::<E>(s, opts, "trackVisibility")?;
-    if s.to_boolean(track) {
-        return Err(s.engine().api_err(Dom::gate("IntersectionObserver trackVisibility (it needs occlusion, opacity and transforms)")));
-    }
     let st = state(d);
     if st.borrow().observers.len() >= MAX_OBSERVERS {
         return Err(d.lim_s(s, "intersection-observers"));
@@ -606,6 +603,8 @@ impl<E: Eng> Dom<E> {
                 ("boundingClientRect", self.rect_obj(it, shot.bounding)?),
                 ("intersectionRect", self.rect_obj(it, shot.inter)?),
                 ("isIntersecting", E::bool_raw(shot.inside)),
+                // Never true: occlusion, opacity and transforms are not computed, and the spec wants false when visibility is not sure.
+                ("isVisible", E::bool_raw(false)),
                 ("intersectionRatio", E::num(shot.ratio as f64)),
                 ("target", E::obj_raw(wrapper)),
             ];

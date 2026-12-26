@@ -407,6 +407,8 @@ pub enum Value {
     Initial,
     /// `unset`: `inherit` for a property that is inherited, `initial` for the others.
     Unset,
+    /// `revert-layer`: the declarations of this cascade layer do not count (`RuleSet::roll_back`). A computed value is never this.
+    RevertLayer,
     Color(Color),
     ColorExpr(u32),
     Length(Length),
@@ -1050,6 +1052,7 @@ fn ident(name: &str) -> Part {
         "inherit" => return Part::Wide(Value::Inherit),
         "initial" => return Part::Wide(Value::Initial),
         "unset" => return Part::Wide(Value::Unset),
+        "revert-layer" => return Part::Wide(Value::RevertLayer),
         _ => {}
     }
     if let Some(keyword) = Keyword::from_name(lower) {

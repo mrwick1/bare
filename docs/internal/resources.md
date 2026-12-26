@@ -3513,7 +3513,7 @@ Checks: 46 cases in `element-cases.txt` match Chrome. 4 Rust tests run besides t
 
 What runs: `new IntersectionObserver(cb, {root, rootMargin, threshold})`, `observe`, `unobserve`, `disconnect`, `takeRecords`, and the entry with `time`, `rootBounds`, `boundingClientRect`, `intersectionRect`, `intersectionRatio`, `isIntersecting`, `target`. One cascade and one bounded layout compute all observations in a frame. An observation reports when its threshold index or `isIntersecting` changes, and the first frame always reports. A `Task::Notify` task delivers the entries. The rectangle is cut by the `overflow` clip of each box on the containing block chain. `rootMargin` px values are floored, as in Chrome, and thresholds are `f32`, as in Chrome.
 
-Gates: `trackVisibility: true`, `position: sticky` on the target or its chain, and the gates of the cascade and layout (a missing sheet, a connected shadow tree). Deviations: entries are plain objects with own data properties, `thresholds` is not frozen, `delay` and `scrollMargin` are not read. Bounds: `intersection-observers`, `intersection-observations`.
+Gates: `position: sticky` on the target or its chain, and the gates of the cascade and layout (a missing sheet, a connected shadow tree). Deviations: entries are plain objects with own data properties, `thresholds` is not frozen, `delay` and `scrollMargin` are not read, `isVisible` is always `false` (also with `trackVisibility: true`: bare cannot be sure that nothing covers the target). Bounds: `intersection-observers`, `intersection-observations`.
 
 Checks: 48 cases in `intersection-cases.txt` match Chrome. 8 Rust tests run besides the Chrome cases.
 
@@ -3841,7 +3841,7 @@ Rules found in Chrome (52 cases):
 Cases: `top: 0` page header, `th` in a scrolling table container, bottom sticky, percent inset, end of the containing block, nested sticky, `overflow: auto` container, CSS-variable inset, sticky `thead`/`tr`/`td`, left and right, and both insets. Each case reads rects at several scroll offsets in Chrome and in the engine. The pixel test (`the_window_draws_the_stuck_boxes_as_chrome_does`) compares the window with a Chrome screenshot at scroll offsets 0, 40, 380 and 500.
 
 Gaps:
-- A sticky inline box that is not atomic: `Unsupported` (`Areas::gate`, made into `Dom::gate` in `layout_areas`).
+- A sticky inline box that is not atomic stays at its normal place. Before 2026-12-26 it was `Unsupported`, and the whole page was blank.
 - Transformed ancestor: no gate is needed, the engine has no `transform`.
 - A sticky box inside `position: fixed` is skipped by `areas()` and not moved.
 - Percent padding and margin of the box and of its containing block count as 0 (as in `scroll.rs`). `scroll-padding`, `writing-mode` and the wider edge of a collapsed table border are not modelled.
