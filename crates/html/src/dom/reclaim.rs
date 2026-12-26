@@ -241,6 +241,7 @@ impl Document {
         let mut memo = (Keep(vec![0; words]), Keep(vec![0; words]));
         let mut gone = |k: u32| dead_memo(nodes, &mut memo, k);
         self.foreign.retain(|&k, _| !gone(k));
+        ids::retain(self.ids.get_mut(), &mut gone);
         self.class_sets.get_mut().retain(|&k, _| !gone(k as u32));
         self.template_content.retain(|&k, _| !gone(k));
         self.shadow_of.retain(|&k, _| !gone(k));
@@ -362,6 +363,13 @@ impl Document {
         self.dead_text = 0;
         self.dead_attrs = 0;
     }
+}
+
+/// A test of many slots: is the slot dead? It keeps a memo of the climbs.
+pub(super) fn dead_tester(nodes: &[Node]) -> impl FnMut(u32) -> bool + '_ {
+    let words = nodes.len().div_ceil(64);
+    let mut memo = (Keep(vec![0; words]), Keep(vec![0; words]));
+    move |k| dead_memo(nodes, &mut memo, k)
 }
 
 /// `dead_in` for many nodes: `memo` holds the nodes known to be live (`.0`) and dead (`.1`), which a climb adds and stops at.

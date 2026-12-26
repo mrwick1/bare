@@ -258,6 +258,13 @@ impl<E: Eng> Dom<E> {
 
     /// Match the ID directly. The walk and each match use the same charges as a selector query.
     fn query_id_s<'s>(&self, s: &mut Sc<'s, E>, doc: &Document, scope: NodeId, id: &str, all: bool) -> Res<'s, Vec<NodeId>> {
+        let mut work = 0;
+        let found = doc.find_id(scope, id, &mut work);
+        s.charge(work)?;
+        if let Some(found) = found {
+            s.charge(u64::from(found.is_some()))?;
+            return Ok(found.into_iter().collect());
+        }
         let mut out = Vec::new();
         let (mut cur, mut depth) = (scope, 0);
         while let Some((node, next_depth)) = next_in(doc, scope, cur, depth) {
@@ -1629,16 +1636,24 @@ pub(crate) fn get_element_by_id<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this:
     }
     let found = {
         let doc = d.doc.borrow();
-        let (mut cur, mut depth, mut found) = (root, 0, None);
-        while let Some((c, cd)) = next_in(&doc, root, cur, depth) {
-            s.charge(1)?;
-            (cur, depth) = (c, cd);
-            if doc.attr(c, Atom::ID) == Some(want.as_str()) {
-                found = Some(c);
-                break;
+        let mut work = 0;
+        let hit = doc.find_id(root, &want, &mut work);
+        s.charge(work)?;
+        match hit {
+            Some(hit) => hit,
+            None => {
+                let (mut cur, mut depth, mut found) = (root, 0, None);
+                while let Some((c, cd)) = next_in(&doc, root, cur, depth) {
+                    s.charge(1)?;
+                    (cur, depth) = (c, cd);
+                    if doc.attr(c, Atom::ID) == Some(want.as_str()) {
+                        found = Some(c);
+                        break;
+                    }
+                }
+                found
             }
         }
-        found
     };
     d.wrap_opt_s(s, found)
 }
