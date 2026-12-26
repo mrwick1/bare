@@ -100,11 +100,25 @@ pub(crate) struct Geometry {
     /// The counts of the last window walk.
     sums: RefCell<Sums>,
     /// The layout of the last read, with the inputs it came from (`Dom::layout_shared`).
-    pub(crate) shared: RefCell<Option<(SharedKey, Rc<Lay>)>>,
+    pub(crate) shared: RefCell<Option<Shared>>,
 }
 
-/// The inputs of a layout: the styles (by address), `revision`, `text_revision`, and length of the document, and the window.
-pub(crate) type SharedKey = (usize, u64, u64, usize, (u32, u32));
+/// The inputs of a layout: the styles (by address), `style_revision`, `layout_revision`, `text_revision`, and length of the document, and the window.
+pub(crate) type SharedKey = (usize, u64, u64, u64, usize, (u32, u32));
+
+/// The layout of the last read. `attrs`: a `content` of the styles reads an attribute, so the layout follows `style_revision`, not `layout_revision`.
+pub(crate) struct Shared {
+    pub(crate) key: SharedKey,
+    pub(crate) lay: Rc<Lay>,
+    pub(crate) attrs: bool,
+}
+
+impl Shared {
+    pub(crate) fn is(&self, k: &SharedKey) -> bool {
+        let (a, b) = (&self.key, k);
+        (a.0, a.3, a.4, a.5) == (b.0, b.3, b.4, b.5) && if self.attrs { a.1 == b.1 } else { a.2 == b.2 }
+    }
+}
 
 /// One layout of the page with its scroll containers and its bars (`Dom::layout_areas`).
 pub(crate) struct Lay {

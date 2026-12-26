@@ -434,6 +434,8 @@ pub struct Document {
     revision: u64,
     // Moves when an animation shows other values. See `style_revision`.
     animations: u64,
+    // The attribute changes counted in `revision` that layout reads only through the styles. See `layout_revision`.
+    quiet: u64,
     // Moves at every change that can alter a tree query: a node joins or leaves the tree, an attribute is set or removed, an
     // element gets a namespace. See `revision`.
     text_revision: u64,
@@ -986,6 +988,7 @@ impl Document {
             removed: Vec::new(),
             revision: 0,
             animations: 0,
+            quiet: 0,
             text_revision: 0,
             name_revision: 0,
             seen_names: HashSet::default(),
@@ -1039,6 +1042,25 @@ impl Document {
     /// sheet, so those keep to `revision`.
     pub fn style_revision(&self) -> u64 {
         self.revision + self.animations
+    }
+
+    /// `style_revision` without the attribute changes that layout reads only through the styles (`quiet_attr`): `data-*`, `aria-*`, `class`, `id`,
+    /// `style`, `title`, `role` and `tabindex` of an HTML element. A host that keeps a layout looks at the styles too: such a change moves a size only
+    /// when the styles say so. Any other change of the tree, an attribute or a text moves it as `style_revision` does.
+    pub fn layout_revision(&self) -> u64 {
+        self.revision - self.quiet + self.animations
+    }
+
+    /// Can layout read the attribute `name` of `el` only through the styles (never by itself, as it reads `width` of an `img`)? The list is short on
+    /// purpose: a name that is not in it moves `layout_revision`. `content: attr(x)` reads any attribute: a host that has one keeps to `style_revision`.
+    fn quiet_attr(&self, el: NodeId, name: Atom) -> bool {
+        if self.is_foreign(el) {
+            return false;
+        }
+        name == Atom::ID || name == Atom::CLASS || {
+            let n = self.atom_str(name);
+            matches!(n, "style" | "title" | "role" | "tabindex") || n.starts_with("data-") || n.starts_with("aria-")
+        }
     }
 
     /// An animation came to its end: what looks at the page after a change (an observer) looks again.
@@ -2436,6 +2458,7 @@ impl Document {
         let NodeData::Element { name: tag, attrs } = self.nodes[el.index()].data else { return };
         let span = self.push_text(value);
         self.revision += 1;
+        self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.note_name(name, value);
         self.class_sets.get_mut().remove(&el.index());
@@ -2481,6 +2504,7 @@ impl Document {
         }
         let Some(at) = self.attrs[start..start + len].iter().position(|a| a.name == name) else { return false };
         self.revision += 1;
+        self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {

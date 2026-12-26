@@ -420,19 +420,19 @@ impl<E: Eng> Dom<E> {
             let g = &self.geometry;
             let vp = self.plat.s.borrow().viewport;
             (g.probe.get().is_none() && !g.uncull.get())
-                .then(|| (Rc::as_ptr(styles) as usize, doc.style_revision(), doc.text_revision(), doc.len(), (vp.0.to_bits(), vp.1.to_bits())))
+                .then(|| (Rc::as_ptr(styles) as usize, doc.style_revision(), doc.layout_revision(), doc.text_revision(), doc.len(), (vp.0.to_bits(), vp.1.to_bits())))
         };
         if let Some(k) = key
-            && let Some((c, lay)) = self.geometry.shared.borrow().as_ref()
-            && *c == k
+            && let Some(s) = self.geometry.shared.borrow().as_ref()
+            && s.is(&k)
         {
             it.charge_o(1)?;
             crate::force::layout("hit", crate::force::start(), 0);
-            return Ok(lay.clone());
+            return Ok(s.lay.clone());
         }
         let (layout, areas, bars) = self.layout_areas(it, styles, None)?;
         let lay = Rc::new(Lay { layout, areas, bars });
-        *self.geometry.shared.borrow_mut() = key.map(|k| (k, lay.clone()));
+        *self.geometry.shared.borrow_mut() = key.map(|key| crate::browser_geometry::Shared { key, lay: lay.clone(), attrs: bare_css::generated::reads_attrs(styles) });
         Ok(lay)
     }
 

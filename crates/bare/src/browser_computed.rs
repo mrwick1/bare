@@ -980,8 +980,10 @@ impl<E: Eng> Dom<E> {
             let new = chains(&doc);
             if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new)? {
                 crate::force::style("restyle", t0, changed.len() as u64);
-                // The styles change in place and keep their address: a layout made from them stays only if no size changed.
-                if changed.iter().any(|&(n, was)| st.change_of(was, n) == Change::Layout) {
+                // The styles change in place and keep their address: a layout made from them stays only if no size changed. With a `::first-line` rule
+                // a color counts too (`Tree::line_style`).
+                let lines = built.rules.has_first_line();
+                if changed.iter().any(|&(n, was)| st.change_of(was, n) >= if lines { Change::Paint } else { Change::Layout }) {
                     self.geometry.shared.borrow_mut().take();
                 }
                 *k = key;

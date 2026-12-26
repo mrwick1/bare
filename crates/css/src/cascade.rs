@@ -859,6 +859,11 @@ impl RuleSet {
         RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
     }
 
+    /// Does a rule style `::first-line`? Layout then reads the color of a text too: a text with a color of its own gets no first-line style.
+    pub fn has_first_line(&self) -> bool {
+        self.generated.iter().any(|l| l.0 == crate::selector::LINE)
+    }
+
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
     /// A host that keeps styles must compute them again when one of those states changes.
     /// Does a rule set one of the `transition-*` or `animation-*` properties, or is a `@keyframes` rule here?
