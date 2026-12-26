@@ -424,6 +424,8 @@ mod browser_form_origin_tests;
 #[cfg(test)]
 mod browser_link_button_tests;
 #[cfg(test)]
+mod browser_observer_enumerable_tests;
+#[cfg(test)]
 mod browser_child_form_target_tests;
 #[cfg(test)]
 mod browser_css_has_tests;

@@ -70,6 +70,10 @@
       fire(this, 'loadend');
     }
   }
+  // A WebIDL operation is enumerable: zone.js finds the methods to forward with `for (prop in instance)`.
+  ['readAsArrayBuffer', 'readAsText', 'readAsDataURL', 'readAsBinaryString', 'abort'].forEach(function (m) {
+    Object.defineProperty(FileReader.prototype, m, { enumerable: true });
+  });
   TYPES.forEach(function (t) {
     Object.defineProperty(FileReader.prototype, 'on' + t, {
       get: function () { return st(this).on[t] || null; },

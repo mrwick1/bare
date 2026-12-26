@@ -131,9 +131,9 @@ pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> 
         d.interface_s(s, proto, name, ctor.unwrap_or(illegal_ctor), len, if ctor.is_some() { HostFn::CtorNewTarget } else { HostFn::Ctor })?;
     }
     table!(rows1 = [
-        Row::method(1, "observe", 1, observe),
-        Row::method(1, "unobserve", 1, unobserve),
-        Row::method(1, "disconnect", 0, disconnect),
+        Row::method(1, "observe", 1, observe).enumerable(),
+        Row::method(1, "unobserve", 1, unobserve).enumerable(),
+        Row::method(1, "disconnect", 0, disconnect).enumerable(),
     ]);
     let targets = [d.obj_local(s, observer)];
     d.install_rows(s, &targets, &rows1::T::<E>::V)

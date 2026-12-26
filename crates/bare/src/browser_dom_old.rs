@@ -41,9 +41,14 @@ impl<E: Eng> Dom<E> {
 
     /// `def_method` for a function of the new form.
     pub(crate) fn def_method_s(&self, it: &mut E::Vm, target: E::Obj, name: &str, len: u32, h: HS<E>) -> R<E, E::Obj> {
+        self.def_method_enum_s(it, target, name, len, h, false)
+    }
+
+    /// `def_method_s` with the `enumerable` flag: a WebIDL operation is enumerable (`for...in` over an instance lists it).
+    pub(crate) fn def_method_enum_s(&self, it: &mut E::Vm, target: E::Obj, name: &str, len: u32, h: HS<E>, enumerable: bool) -> R<E, E::Obj> {
         let key = self.key(it, name)?;
         let f = self.add_fn_s_obj(it, h, name, len, bare_js_api::HostFn::Method)?;
-        it.define_data(target, key, E::obj_raw(f), true, false, true)?;
+        it.define_data(target, key, E::obj_raw(f), true, enumerable, true)?;
         Ok(f)
     }
 }

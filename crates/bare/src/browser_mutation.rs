@@ -649,9 +649,9 @@ fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
         it.define_data(f, kp, E::obj_raw(proto), false, false, false)?;
         it.define_data(proto, kc, E::obj_raw(f), true, false, true)?;
     }
-    d.def_method_s(it, observer, "observe", 1, observe)?;
-    d.def_method_s(it, observer, "disconnect", 0, disconnect)?;
-    d.def_method_s(it, observer, "takeRecords", 0, take_records)?;
+    d.def_method_enum_s(it, observer, "observe", 1, observe, true)?;
+    d.def_method_enum_s(it, observer, "disconnect", 0, disconnect, true)?;
+    d.def_method_enum_s(it, observer, "takeRecords", 0, take_records, true)?;
     let mut s = state(d).borrow_mut();
     s.observer = Some(observer);
     s.record = Some(record);
