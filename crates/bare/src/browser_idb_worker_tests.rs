@@ -25,8 +25,9 @@ fn dir(name: &str) -> PathBuf {
 fn page(html: &str, isolated: bool, profile: Option<&Path>) -> String {
     let (html, profile) = (html.to_string(), profile.map(Path::to_path_buf));
     std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
-        let store = WebStorage::default();
-        let saver = profile.map(|d| Saver::new(Profile::open(&d).unwrap(), store.clone()));
+        let profile = profile.map(|d| Profile::open(&d).unwrap());
+        let store = profile.as_ref().map_or_else(WebStorage::default, |p| p.storage().unwrap());
+        let saver = profile.map(|p| Saver::new(p, store.clone()));
         let eval = EvalLimits { max_steps: 50_000_000, ..Default::default() };
         let mut b = Browser::new(bare_html::tree::parse(&html), BrowserLimits::default(), eval, HeapLimits::default()).unwrap();
         b.set_document_url(URL).unwrap();

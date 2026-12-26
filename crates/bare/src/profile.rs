@@ -32,17 +32,25 @@
 //! one, never a part. The directory has mode 0700. The files hold live credentials: no message here holds a value.
 //!
 //! The lock is an OS lock (`File::try_lock`), so the OS frees it when the holder ends, also after a crash or a kill: a stale
-//! `profile.lock` file is taken over. A second holder in the same process is refused too.
+//! `profile.lock` file is taken over. Another process is refused.
 //!
-//! A `Saver` (one per page) writes a file when its revision moved (`WebStorage::revisions`), at most once per second
-//! (`Page::tick`), and at drop. The IndexedDB logs follow the same timing; at drop and at `flush` they get an `fsync` too.
-//! sessionStorage is not saved, as in all browsers.
+//! One process has one `Owner` for each open profile (`docs/internal/design-shared-profiles.md`, section 7). The first `open` takes
+//! the lock; a later `open` of the same directory joins the live owner. The owner holds the live cookies, `localStorage`, IndexedDB,
+//! caches and permissions (`SharedStorage`), the saved service worker registrations and the one writer. A `Profile` is a handle to the
+//! owner. The last handle writes the rest, then frees the lock; `open` of the same directory waits for that end, so it reads
+//! everything that the old owner wrote.
+//!
+//! A `Saver` (one per page) calls the owner: it writes a file when its revision moved, at most once per second (`Page::tick`), and at
+//! drop. A tick that finds the writer busy asks to be called again. The IndexedDB logs follow the same timing; at drop and at `flush`
+//! they get an `fsync` too. sessionStorage is not saved, as in all browsers.
 
-use crate::browser_navigation_storage::{OriginItems, Permission, StorageState, WebStorage};
+use crate::browser_navigation_storage::{OriginItems, Permission, SharedStorage, StorageState, WebStorage};
 use bare_net::cookie::{Cookie, SameSite};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// The name of the profile that an entry point opens when it is given none.
@@ -65,25 +73,73 @@ pub struct Tabs {
     pub tabs: Vec<(String, String)>,
 }
 
-/// An open profile: its directory and its lock. Clones share the lock, which ends with the last clone.
+/// An open profile: a handle to the owner of its directory. Clones share the owner, which ends with the last clone.
 #[derive(Clone)]
 pub struct Profile {
-    dir: PathBuf,
-    _lock: Arc<Lock>,
+    owner: Arc<Owner>,
 }
 
-/// The lock files that this process holds. On Windows the OS lock blocks reads of the file by another handle, so a refused
-/// open finds a holder in this process here, not in the file.
-static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// The owners that this process has, by the canonical path of `profile.lock`. A dead entry is an owner that is writing its rest: `open`
+/// waits on `GONE` until its `Lock` removes the entry.
+static OWNERS: Mutex<Option<HashMap<PathBuf, Weak<Owner>>>> = Mutex::new(None);
+static GONE: Condvar = Condvar::new();
 
+/// The OS lock of a profile. It is the last field of `Owner`: it frees the lock after the owner wrote its rest, then removes the entry.
 struct Lock {
-    _file: std::fs::File,
+    file: Option<std::fs::File>,
     path: PathBuf,
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != self.path);
+        let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        // The file closes, and the OS frees the lock, while no `open` of this path can start: it waits for the entry to go.
+        drop(self.file.take());
+        if let Some(map) = owners.as_mut() {
+            map.remove(&self.path);
+        }
+        GONE.notify_all();
+    }
+}
+
+/// The service worker registrations that the profile keeps, and the revision that moves at each change.
+#[derive(Default)]
+struct Workers {
+    list: Vec<crate::sw_hub::SavedReg>,
+    rev: u64,
+}
+
+/// What the writer knows: the revisions that are on disk, and the state of the writes.
+struct Core {
+    /// The cookies, `localStorage`, permissions, IndexedDB commits, service workers and caches that are on disk.
+    saved: (u64, u64, u64, u64, u64, u64),
+    last: Option<Instant>,
+    /// A write failed: the first failure goes to stderr, the next ones are quiet.
+    failed: bool,
+    /// The files written so far (for tests).
+    writes: u32,
+}
+
+/// The live state of one open profile in this process. Pages hold it through `Profile`.
+pub(crate) struct Owner {
+    dir: PathBuf,
+    /// The live parts, made from the files at the first `storage`. A profile that no page used (a window that only keeps tabs) has none.
+    live: OnceLock<SharedStorage>,
+    /// Makes `live`: one thread reads the files.
+    init: Mutex<()>,
+    idb: Arc<crate::browser_idb::log::Disk>,
+    workers: Mutex<Workers>,
+    core: Mutex<Core>,
+    /// Last: it ends after the final write.
+    _lock: Lock,
+}
+
+impl Drop for Owner {
+    /// The last handle is gone: write the rest, `fsync` the IndexedDB logs, and stop the logs. Then `_lock` frees the lock. Nothing else
+    /// writes: no page is left, a log that a worker thread still holds is closed (`Disk::close`), and the lock stays until this ends.
+    fn drop(&mut self) {
+        self.flush();
+        self.idb.close();
     }
 }
 
@@ -98,7 +154,6 @@ pub enum OpenError {
 impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            OpenError::Locked(Some(pid)) if *pid == std::process::id() => f.write_str("the profile is in use by another session of this process"),
             OpenError::Locked(Some(pid)) => write!(f, "the profile is in use by process {pid}"),
             OpenError::Locked(None) => write!(f, "the profile is in use by another process"),
             OpenError::Other(e) => f.write_str(e),
@@ -119,25 +174,61 @@ impl Profile {
         Ok(data.join("profiles").join(name))
     }
 
-    /// Open the profile in `dir`: make the directory (mode 0700) and take the lock.
+    /// Open the profile in `dir`: make the directory (mode 0700). When this process has the profile open, join its owner. Else take the
+    /// lock. A profile that another process holds is `Locked`.
     pub fn open(dir: &Path) -> Result<Profile, OpenError> {
         let err = |what: &str, e: io::Error| OpenError::Other(format!("{}: cannot {what} ({})", dir.display(), e.kind()));
         bare_os::fs::create_private_dir(dir).map_err(|e| err("make the profile directory", e))?;
         let path = dir.join("profile.lock");
+        let path = std::fs::canonicalize(dir).map_or(path, |d| d.join("profile.lock"));
+        let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        // The registry is held from here to the insert: no other `open` of this process makes an owner for the same path in between.
+        loop {
+            match owners.get_or_insert_with(HashMap::new).get(&path).map(Weak::upgrade) {
+                Some(Some(owner)) => return Ok(Profile { owner }),
+                // The owner is ending. Its `Lock` removes the entry after it freed the OS lock.
+                Some(None) => owners = GONE.wait(owners).unwrap_or_else(|e| e.into_inner()),
+                None => break,
+            }
+        }
         let mut f = bare_os::fs::open_private(&path).map_err(|e| err("open profile.lock", e))?;
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
-        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         match f.try_lock() {
             Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) if held.contains(&path) => return Err(OpenError::Locked(Some(std::process::id()))),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(OpenError::Locked(std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse().ok())));
-            }
+            Err(std::fs::TryLockError::WouldBlock) => return Err(OpenError::Locked(std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse().ok()))),
             Err(std::fs::TryLockError::Error(e)) => return Err(err("lock profile.lock", e)),
         }
         f.set_len(0).and_then(|_| f.write_all(std::process::id().to_string().as_bytes())).map_err(|e| err("write profile.lock", e))?;
-        held.push(path.clone());
-        Ok(Profile { dir: dir.to_path_buf(), _lock: Arc::new(Lock { _file: f, path }) })
+        let idb = crate::browser_idb::log::Disk::new(dir);
+        let core = Core { saved: (0, 0, 0, 0, 0, 0), last: None, failed: false, writes: 0 };
+        let owner = Arc::new(Owner { dir: dir.to_path_buf(), live: OnceLock::new(), init: Mutex::new(()), idb, workers: Mutex::default(), core: Mutex::new(core), _lock: Lock { file: Some(f), path: path.clone() } });
+        owners.get_or_insert_with(HashMap::new).insert(path, Arc::downgrade(&owner));
+        Ok(Profile { owner })
+    }
+
+    /// A new store over the live state of this profile: the cookies, `localStorage`, IndexedDB, caches and permissions that every session
+    /// of the profile shares, and an own `sessionStorage` and service worker hub (it starts with the saved registrations). The first call
+    /// reads the files; a damaged file is an error that names it, and the next call reads again.
+    pub fn storage(&self) -> Result<WebStorage, String> {
+        let o = &self.owner;
+        if o.live.get().is_none() {
+            let _one = o.init.lock().unwrap_or_else(|e| e.into_inner());
+            if o.live.get().is_none() {
+                let mut st = self.load()?;
+                let regs = std::mem::take(&mut st.service_workers);
+                let store = WebStorage::default();
+                store.import(&st).map_err(|e| format!("{}: profile files: {e:?}", o.dir.display()))?;
+                let live = store.parts();
+                live.use_idb_disk(o.idb.clone());
+                o.workers.lock().unwrap_or_else(|e| e.into_inner()).list = regs;
+                let mut core = o.core.lock().unwrap_or_else(|e| e.into_inner());
+                core.saved = o.revisions(&live);
+                drop(core);
+                let _ = o.live.set(live);
+            }
+        }
+        let store = o.live.get().expect("made above").join(self.clone());
+        store.sw_hub().borrow_mut().import(&o.workers.lock().unwrap_or_else(|e| e.into_inner()).list);
+        Ok(store)
     }
 
     /// What an entry point opens for `name` (`None`: `default`). The profile `default`, when it is locked or cannot open, gives
@@ -161,8 +252,20 @@ impl Profile {
         Profile::pick(name, bare_os::data_dir().as_deref())
     }
 
+    /// Do both handles belong to one owner?
+    #[cfg(test)]
+    pub(crate) fn same(&self, other: &Profile) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+    }
+
+    /// Hold the writer, as a page that writes does (for tests).
+    #[cfg(test)]
+    pub(crate) fn hold_writer(&self) -> impl Sized + '_ {
+        self.owner.core.lock().unwrap()
+    }
+
     pub fn dir(&self) -> &Path {
-        &self.dir
+        &self.owner.dir
     }
 
     /// The saved cookies, `localStorage` and permissions (no file: nothing). A damaged file is an error that names it.
@@ -184,6 +287,11 @@ impl Profile {
             st.caches = decode_caches(&b).ok_or_else(|| self.damaged(CACHES.0))?;
         }
         Ok(st)
+    }
+
+    /// The cookies that the profile holds now (live, not the file). An unreadable profile has none.
+    pub fn cookies(&self) -> Vec<Cookie> {
+        self.storage().map(|s| s.export_cookies()).unwrap_or_default()
     }
 
     /// The tabs of the last window. A missing or damaged file, or a file with no tab, gives `None`: the window starts empty.
@@ -247,12 +355,12 @@ impl Profile {
     }
 
     fn damaged(&self, name: &str) -> String {
-        format!("{}: the profile file is damaged; delete it to start that part empty", self.dir.join(name).display())
+        format!("{}: the profile file is damaged; delete it to start that part empty", self.owner.dir.join(name).display())
     }
 
     /// The payload of a file whose magic and CRC are right. `None`: no file.
     fn read(&self, (name, magic): (&str, &[u8; 8])) -> Result<Option<Vec<u8>>, String> {
-        let path = self.dir.join(name);
+        let path = self.owner.dir.join(name);
         let b = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -265,65 +373,170 @@ impl Profile {
         ok.then(|| b[8..b.len() - 4].to_vec()).map(Some).ok_or_else(|| self.damaged(name))
     }
 
-    /// Write a file: magic, payload and CRC to a temporary file (mode 0600), `fsync`, then a rename over the old one.
-    fn write(&self, (name, magic): (&str, &[u8; 8]), payload: Vec<u8>) -> Result<(), String> {
-        let (path, tmp) = (self.dir.join(name), self.dir.join(format!(".{name}.tmp")));
-        let mut b = Vec::with_capacity(payload.len() + 12);
-        b.extend_from_slice(magic);
-        b.extend(payload);
-        b.extend(crc32fast::hash(&b).to_le_bytes());
-        // A crash during an earlier write can leave the temporary file; only this holder of the lock writes it.
-        let _ = std::fs::remove_file(&tmp);
-        let done = bare_os::fs::create_private(&tmp).and_then(|mut f| f.write_all(&b).and_then(|_| f.sync_all())).and_then(|_| std::fs::rename(&tmp, &path));
-        done.map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("{}: cannot write ({})", path.display(), e.kind())
-        })
+    fn write(&self, file: (&str, &[u8; 8]), payload: Vec<u8>) -> Result<(), String> {
+        write_file(&self.owner.dir, file, payload)
     }
 }
 
-/// Saves the storage of one page to its profile.
+/// Write a file: magic, payload and CRC to a temporary file (mode 0600), `fsync`, then a rename over the old one.
+fn write_file(dir: &Path, (name, magic): (&str, &[u8; 8]), payload: Vec<u8>) -> Result<(), String> {
+    let (path, tmp) = (dir.join(name), dir.join(format!(".{name}.tmp")));
+    let mut b = Vec::with_capacity(payload.len() + 12);
+    b.extend_from_slice(magic);
+    b.extend(payload);
+    b.extend(crc32fast::hash(&b).to_le_bytes());
+    // A crash during an earlier write can leave the temporary file; only the holder of the lock writes it.
+    let _ = std::fs::remove_file(&tmp);
+    let done = bare_os::fs::create_private(&tmp).and_then(|mut f| f.write_all(&b).and_then(|_| f.sync_all())).and_then(|_| std::fs::rename(&tmp, &path));
+    done.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: cannot write ({})", path.display(), e.kind())
+    })
+}
+
+/// How long a page waits before it asks the writer again, when another page was writing.
+const BUSY: Duration = Duration::from_millis(20);
+
+impl Owner {
+    fn revisions(&self, live: &SharedStorage) -> (u64, u64, u64, u64, u64, u64) {
+        let (c, l, p, k) = live.revisions();
+        (c, l, p, self.idb.rev.load(Relaxed), self.workers.lock().unwrap_or_else(|e| e.into_inner()).rev, k)
+    }
+
+    /// Write what changed, unless the last write was less than a second ago, and unless another page is writing. Gives when to call
+    /// again: a change waits for that time.
+    fn tick(&self, now: Instant) -> Option<Instant> {
+        let live = self.live.get()?;
+        let mut core = match self.core.try_lock() {
+            Ok(c) => c,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            // The writer is busy. This page does not wait for it: it asks again soon, so that no change stays unsaved.
+            Err(std::sync::TryLockError::WouldBlock) => return Some(now + BUSY),
+        };
+        let rev = self.revisions(live);
+        if rev == core.saved {
+            return None;
+        }
+        if let Some(due) = core.last.map(|t| t + EVERY).filter(|&due| now < due) {
+            return Some(due);
+        }
+        core.last = Some(now);
+        self.write(&mut core, live, rev);
+        None
+    }
+
+    /// Write what changed now, and `fsync` the IndexedDB logs.
+    fn flush(&self) {
+        if self.live.get().is_some() {
+            let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            self.flush_with(&mut core);
+        }
+    }
+
+    fn flush_with(&self, core: &mut Core) {
+        let Some(live) = self.live.get() else { return };
+        let rev = self.revisions(live);
+        if rev != core.saved {
+            self.write(core, live, rev);
+        }
+        live.flush_idb(true);
+    }
+
+    fn write(&self, core: &mut Core, live: &SharedStorage, rev: (u64, u64, u64, u64, u64, u64)) {
+        let (dir, saved) = (&self.dir, core.saved);
+        let store = live.view();
+        let mut done = Ok(());
+        if rev.0 != saved.0 {
+            done = write_file(dir, COOKIES, encode_cookies(&store.export_cookies()));
+            core.writes += 1;
+        }
+        if rev.1 != saved.1 && done.is_ok() {
+            done = write_file(dir, LOCAL, encode_local(&store.export_area(false)));
+            core.writes += 1;
+        }
+        if rev.2 != saved.2 && done.is_ok() {
+            done = write_file(dir, PERMS, encode_perms(&store.export_permissions()));
+            core.writes += 1;
+        }
+        if rev.4 != saved.4 && done.is_ok() {
+            let list = self.workers.lock().unwrap_or_else(|e| e.into_inner()).list.clone();
+            done = write_file(dir, SW, encode_sw(&list));
+            core.writes += 1;
+        }
+        if rev.5 != saved.5 && done.is_ok() {
+            let list = store.caches().export();
+            done = write_file(dir, CACHES, encode_caches(&list));
+            core.writes += 1;
+        }
+        if rev.3 != saved.3 {
+            // A log reports its own write failure.
+            live.flush_idb(false);
+        }
+        match done {
+            Ok(()) => core.saved = rev,
+            Err(e) if !core.failed => {
+                core.failed = true;
+                eprintln!("bare: {e}");
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Apply the change of one session's service workers to the saved list, by scope: `was` is what the session last gave, `now` what it
+    /// has. A registration that is new or changed replaces the one of its scope; one that is gone leaves. The others stay.
+    fn apply_workers(&self, was: &[crate::sw_hub::SavedReg], now: &[crate::sw_hub::SavedReg]) {
+        let mut w = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for r in now.iter().filter(|r| !was.contains(r)) {
+            match w.list.iter_mut().find(|o| o.scope == r.scope) {
+                Some(o) if o == r => {}
+                Some(o) => *o = r.clone(),
+                None => w.list.push(r.clone()),
+            }
+            changed = true;
+        }
+        for r in was.iter().filter(|r| !now.iter().any(|n| n.scope == r.scope)) {
+            let before = w.list.len();
+            w.list.retain(|o| o.scope != r.scope);
+            changed |= w.list.len() != before;
+        }
+        if changed {
+            w.rev += 1;
+        }
+    }
+}
+
+/// One page's way to save its profile: it calls the owner. It holds the profile open, and writes the rest when it drops.
 pub struct Saver {
     profile: Profile,
     store: WebStorage,
-    /// The revisions that are on disk: the cookies, `localStorage`, the permissions, the IndexedDB commits, the service workers and
-    /// the caches.
-    saved: (u64, u64, u64, u64, u64, u64),
-    idb: Arc<crate::browser_idb::log::Disk>,
-    last: Option<Instant>,
-    /// A write failed: the first failure goes to stderr, the next ones are quiet.
-    failed: bool,
-    /// The files written so far (for tests).
-    pub(crate) writes: u32,
+    /// The service worker registrations that this page's hub gave last, and its revision then.
+    sw: (Vec<crate::sw_hub::SavedReg>, u64),
 }
 
 impl Saver {
-    /// A saver for `store`, which holds what the profile holds now.
+    /// A saver for `store`, which `profile.storage()` made (or a store that shares its parts: a tab, a new window page).
     pub fn new(profile: Profile, store: WebStorage) -> Saver {
-        let idb = crate::browser_idb::log::Disk::new(&profile);
-        store.use_idb_disk(idb.clone());
-        let (c, l, p) = store.revisions();
-        let (w, k) = (store.sw_rev(), store.caches().rev);
-        Saver { saved: (c, l, p, 0, w, k), profile, store, idb, last: None, failed: false, writes: 0 }
+        let hub = store.sw_hub();
+        let sw = (hub.borrow().export(), hub.borrow().rev);
+        Saver { profile, store, sw }
     }
 
-    fn revisions(&self) -> (u64, u64, u64, u64, u64, u64) {
-        let (c, l, p) = self.store.revisions();
-        (c, l, p, self.idb.rev.load(std::sync::atomic::Ordering::Relaxed), self.store.sw_rev(), self.store.caches().rev)
+    /// Give the owner the service worker changes of this page.
+    fn sync_workers(&mut self) {
+        let hub = self.store.sw_hub();
+        let rev = hub.borrow().rev;
+        if rev != self.sw.1 {
+            let now = hub.borrow().export();
+            self.profile.owner.apply_workers(&self.sw.0, &now);
+            self.sw = (now, rev);
+        }
     }
 
     /// Write what changed, unless the last write was less than a second ago. Gives when to call again: a change waits for that time.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
-        let rev = self.revisions();
-        if rev == self.saved {
-            return None;
-        }
-        if let Some(due) = self.last.map(|t| t + EVERY).filter(|&due| now < due) {
-            return Some(due);
-        }
-        self.last = Some(now);
-        self.write(rev);
-        None
+        self.sync_workers();
+        self.profile.owner.tick(now)
     }
 
     pub fn profile(&self) -> &Profile {
@@ -332,56 +545,20 @@ impl Saver {
 
     /// Write what changed now, and `fsync` the IndexedDB logs.
     pub(crate) fn flush(&mut self) {
-        let rev = self.revisions();
-        if rev != self.saved {
-            self.write(rev);
-        }
-        self.store.flush_idb(true);
+        self.sync_workers();
+        self.profile.owner.flush();
     }
 
-    fn write(&mut self, rev: (u64, u64, u64, u64, u64, u64)) {
-        let mut done = Ok(());
-        if rev.0 != self.saved.0 {
-            done = self.profile.write(COOKIES, encode_cookies(&self.store.export_cookies()));
-            self.writes += 1;
-        }
-        if rev.1 != self.saved.1 && done.is_ok() {
-            done = self.profile.write(LOCAL, encode_local(&self.store.export_area(false)));
-            self.writes += 1;
-        }
-        if rev.2 != self.saved.2 && done.is_ok() {
-            done = self.profile.write(PERMS, encode_perms(&self.store.export_permissions()));
-            self.writes += 1;
-        }
-        if rev.4 != self.saved.4 && done.is_ok() {
-            done = self.profile.write(SW, encode_sw(&self.store.sw_hub().borrow().export()));
-            self.writes += 1;
-        }
-        if rev.5 != self.saved.5 && done.is_ok() {
-            let list = self.store.caches().export();
-            done = self.profile.write(CACHES, encode_caches(&list));
-            self.writes += 1;
-        }
-        if rev.3 != self.saved.3 {
-            // A log reports its own write failure.
-            self.store.flush_idb(false);
-        }
-        match done {
-            Ok(()) => self.saved = rev,
-            Err(e) if !self.failed => {
-                self.failed = true;
-                eprintln!("bare: {e}");
-            }
-            Err(_) => {}
-        }
+    /// The files written so far (for tests).
+    #[cfg(test)]
+    pub(crate) fn writes(&self) -> u32 {
+        self.profile.owner.core.lock().unwrap_or_else(|e| e.into_inner()).writes
     }
 }
 
 impl Drop for Saver {
     fn drop(&mut self) {
         self.flush();
-        // The lock ends with this saver: the IndexedDB logs write nothing more.
-        self.idb.closed.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

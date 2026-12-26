@@ -857,7 +857,7 @@ impl Server {
             session.preload(st);
         }
         if let Some(p) = profile {
-            p.load().iter().flat_map(|st| &st.cookies).for_each(|c| _ = keep(c));
+            p.cookies().iter().for_each(|c| _ = keep(c));
             session.use_profile(p);
         }
         let profile = if note.starts_with("profile ") && !note.contains(" not used") { note.clone() } else { "in memory".into() };
