@@ -208,7 +208,7 @@ pub fn signals(p: &mut bare::page::Page, full: bool) -> (usize, usize, bool, boo
         (false, false)
     } else {
         p.inspect(|d, frame| {
-            let cx = crate::locate::Cx { doc: d, styles: &frame.styles };
+            let cx = crate::locate::Cx::new(d, &frame.styles);
             let (mut challenge, mut password) = (false, false);
             let mut stack = vec![d.root()];
             while let Some(n) = stack.pop() {

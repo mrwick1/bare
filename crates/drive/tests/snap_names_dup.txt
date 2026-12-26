@@ -1,0 +1,12 @@
+title: t
+"First Second"
+[e] textbox "First"
+[e] textbox "One Two Three Outer"
+"One Two Three"
+[e] textbox "Outer"
+"Outer Empty"
+[e] textbox "Empty"
+[e] textbox "First"
+[e] textbox
+[e] button "Go"
+"Press"

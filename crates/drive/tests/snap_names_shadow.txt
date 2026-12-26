@@ -1,0 +1,5 @@
+title: t
+[e] textbox "Light"
+[e] textbox "Shadow"
+[e] textbox "InShadow"
+[e] textbox

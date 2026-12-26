@@ -1,0 +1,6 @@
+title: t
+"Named"
+[e] textbox "Other"
+[e] textbox "Named Other"
+[e] textbox "Plain"
+[e] textbox

@@ -891,14 +891,19 @@ fn outline(rows: &[Row], mark: bool, fold: bool) -> (Vec<String>, Vec<std::ops::
                 end += 1;
             }
         }
-        let root = rows[..i].iter().rev().find(|r| r.depth < rows[i].depth).and_then(|r| r.text.strip_prefix("[e")).and_then(|t| t.split(']').next());
-        if let (true, Some(root)) = (end - i >= FOLD, root) {
+        // Only a run of `FOLD` or more looks for its `root`. A run with no row above it that has a ref has no `root` to open it: every row of
+        // it stays in the outline, and the next rows of the run would find the same `root`, so they are not tried again.
+        let root = (end - i >= FOLD).then(|| rows[..i].iter().rev().find(|r| r.depth < rows[i].depth).and_then(|r| r.text.strip_prefix("[e")).and_then(|t| t.split(']').next())).flatten();
+        if let Some(root) = root {
             let first: Vec<&str> = rows[i..i + 3].iter().map(|r| r.text.split_once(" \"").map_or("\"\"", |(_, n)| n)).collect();
             lines.push(format!("{}links x{} (first 3: {}) -> snapshot root=e{root}", indent(rows[i].depth), end - i, first.iter().map(|n| format!("\"{n}")).collect::<Vec<_>>().join(", ")));
         } else {
-            // A run with no row above it that has a ref has no `root` to open it: it stays in the outline.
-            end = i + 1;
-            lines.push(rows[i].render(mark));
+            for j in i..end {
+                lines.push(rows[j].render(mark));
+                spans.push(j..j + 1);
+            }
+            i = end;
+            continue;
         }
         spans.push(i..end);
         i = end;
@@ -1073,7 +1078,7 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
     let mut items = Vec::new();
     let mut text = Vec::new();
     p.inspect(|d, frame| {
-        let cx = Cx { doc: d, styles: &frame.styles };
+        let cx = Cx::new(d, &frame.styles);
         walk(&cx, start.map_or(d.root(), |h| h.node), mode, &clicks, &mut items);
         // The rendered text of the whole page, for the text lines of the next diff. One more walk, without names or roles.
         if root.is_none() {
@@ -1418,7 +1423,7 @@ fn match_info(p: &mut Page, refs: &mut Refs, q: &Query, sorted: &[Cand], total: 
         if status == "ambiguous" {
             let leading: Vec<(u32, &Cand)> = sorted.iter().enumerate().filter(|(i, c)| *i < 2 || best - c.score < lead).map(|(_, c)| (refs.mint(p, c.node), c)).collect();
             let places = p.inspect(|d, frame| {
-                let cx = Cx { doc: d, styles: &frame.styles };
+                let cx = Cx::new(d, &frame.styles);
                 leading.iter().map(|(_, c)| place(&cx, c.node)).collect::<Vec<_>>()
             });
             candidates = leading.iter().zip(places.unwrap_or_default().into_iter().chain(std::iter::repeat(String::new()))).map(|((r, c), place)| (*r, short(&c.name, 60), place)).collect();
@@ -1467,7 +1472,7 @@ pub fn find(p: &mut Page, refs: &mut Refs, loc: &crate::locate::Locator, css_sco
     let clicks = p.browser().map(|b| b.listened(CLICKS)).unwrap_or_default();
     let mut candidates = Vec::new();
     p.inspect(|d, frame| {
-        let cx = Cx { doc: d, styles: &frame.styles };
+        let cx = Cx::new(d, &frame.styles);
         let mut contexts = HashMap::new();
         for h in &found.shown {
             let role = role_of(&cx, h.node, &clicks).unwrap_or("generic");
@@ -1589,7 +1594,7 @@ pub fn read(p: &mut Page, refs: &mut Refs, root: Option<u32>, offset: usize, max
     let start = root.map(|r| refs.get(r, doc)).transpose()?;
     let mut items = Vec::new();
     p.inspect(|d, frame| {
-        let cx = Cx { doc: d, styles: &frame.styles };
+        let cx = Cx::new(d, &frame.styles);
         walk_text(&cx, start.map_or(d.root(), |h| h.node), &mut items);
     })
     .ok_or_else(|| p.errors.last().cloned().unwrap_or_else(|| "the page has no document or no layout yet".into()))?;
@@ -1711,7 +1716,7 @@ pub fn links(p: &mut Page, refs: &mut Refs, max: usize, text: Option<&str>, root
     let origin = base.as_ref().map(|b| b.to_string()).and_then(|u| u.find("://").map(|i| u[..u[i + 3..].find('/').map_or(u.len(), |j| i + 3 + j)].to_string())).unwrap_or_default();
     let mut found = Vec::new();
     p.inspect(|d, frame| {
-        let cx = Cx { doc: d, styles: &frame.styles };
+        let cx = Cx::new(d, &frame.styles);
         let mut items = Vec::new();
         walk(&cx, start.map_or(d.root(), |h| h.node), Mode::Interactive, &HashSet::new(), &mut items);
         for it in items {
@@ -1763,7 +1768,7 @@ pub fn links(p: &mut Page, refs: &mut Refs, max: usize, text: Option<&str>, root
 /// How big the page is: its DOM nodes, and the snapshot lines of a walk that shows text (none: the page shows no text and no control).
 pub fn size(p: &mut Page) -> Option<(usize, usize)> {
     p.inspect(|d, frame| {
-        let cx = Cx { doc: d, styles: &frame.styles };
+        let cx = Cx::new(d, &frame.styles);
         let mut items = Vec::new();
         walk(&cx, d.root(), Mode::All, &HashSet::new(), &mut items);
         (d.len(), items.len())

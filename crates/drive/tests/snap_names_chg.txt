@@ -1,0 +1,18 @@
+title: t
+"Old Lab"
+[e] textbox "Old"
+[e] link "L1"
+[e] link "L2"
+[e] link "L3"
+[e] link "L4"
+[e] link "L5"
+[e] link "L6"
+[e] link "L7"
+[e] link "L8"
+[e] link "L9"
+[e] link "L10"
+--
+"New Lab"
+*[e] textbox "New"
+*[e] link "Changed"
+(3 of 12 lines changed)
