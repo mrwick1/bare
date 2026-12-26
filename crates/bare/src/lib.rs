@@ -206,6 +206,8 @@ mod browser_web_upload_types_tests;
 #[cfg(test)]
 mod browser_attr_tests;
 #[cfg(test)]
+mod browser_id_index_tests;
+#[cfg(test)]
 mod browser_nodelist_tests;
 #[cfg(test)]
 mod browser_dataset_tests;
