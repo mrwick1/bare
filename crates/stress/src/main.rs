@@ -7,7 +7,7 @@
 //!   the input to `crash-*.txt`.
 //!
 //! Usage: `cargo run --release -p bare-stress -- scale [filter]`
-//!        `cargo run --release -p bare-stress -- fuzz <html|css|url> [iterations] [seed]`
+//!        `cargo run --release -p bare-stress -- fuzz <html|css|url|layout|font> [iterations] [seed]`
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
 
@@ -79,7 +79,7 @@ fn main() {
         Some("scale") => scale(args.get(1).map(String::as_str).unwrap_or("")),
         Some("run") => run_one(&args[1], args[2].parse().unwrap()),
         Some("fuzz") => fuzz::run(&args[1..]),
-        _ => eprintln!("usage: scale [filter] | fuzz <html|css|url> [iterations] [seed]"),
+        _ => eprintln!("usage: scale [filter] | fuzz <html|css|url|layout|font> [iterations] [seed]"),
     }
 }
 

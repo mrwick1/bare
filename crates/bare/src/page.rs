@@ -175,6 +175,8 @@ pub struct Page {
     pub ticks: crate::control::Ticks,
     /// The pictures of the document (`images.rs`).
     pub(crate) images: crate::images::Images,
+    /// The font faces of the document (`fonts.rs`).
+    pub(crate) fonts: crate::fonts::Fonts,
     /// A page that wraps a child page of another page (`in_frame`): the number of its document, and its frame path (`f1>f0`). A top page: `(0, "")`.
     pub(crate) kid: (usize, String),
 }
@@ -486,6 +488,7 @@ impl Page {
             first_frame: None,
             ticks: Default::default(),
             images: Default::default(),
+            fonts: Default::default(),
             kid: (0, String::new()),
         }
     }
@@ -731,6 +734,7 @@ impl Page {
             b.waiting_loads(&mut out);
         }
         self.images.waiting(&mut out);
+        self.fonts.waiting(&mut out);
         // `sort_by` takes a compare function, like `arr.sort((a, b) => ...)` in JavaScript; `then` breaks ties.
         out.sort_by(|a, b| b.holds.cmp(&a.holds).then(b.age.cmp(&a.age)));
         out
@@ -1019,7 +1023,7 @@ impl Page {
         if let Some(done) = loading {
             return (done, Some(look()));
         }
-        let images = self.images.pending();
+        let images = self.images.pending() || self.fonts.pending();
         let Some(b) = self.browser().filter(|_| !stopped) else { return (false, images.then(look)) };
         // A script that ran outside a task (an agent `eval`) can leave promise jobs or `import()` calls queued: they are work for now.
         if b.has_download_request() || b.pending_jobs() > 0 || b.has_dynamic_imports() {

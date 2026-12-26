@@ -1013,6 +1013,11 @@ impl<E: Eng> Dom<E> {
         self.computed.cache.borrow().as_ref().map(|b| Rc::as_ptr(&b.rules) as usize)
     }
 
+    /// The rules that the document styles with, once it has styled (the `@font-face` rules are in them; the font loader reads them).
+    pub(crate) fn font_rules(&self) -> Option<Rc<RuleSet>> {
+        self.computed.cache.borrow().as_ref().map(|b| b.rules.clone())
+    }
+
     /// How many times the rule set was built. Styles from one build can be updated with the rules of the same build only.
     pub(crate) fn rule_builds(&self) -> u64 {
         self.computed.builds.get()

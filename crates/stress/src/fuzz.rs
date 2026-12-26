@@ -134,9 +134,20 @@ const URL_WORDS: &[&str] = &[
     "http://", "https://", "//", "/", "..", ".", "%", "%2e", "%00", "%zz", "?", "#", "@", ":", "[", "]", "::", "\\", " ", "\t", "\n", "xn--", "\u{fc}", "\u{200b}", "\u{3002}", "\u{ff0e}", "0", "65536", "99999999999", ".", "-", "_", "\0",
 ];
 
+/// A TrueType, a WOFF and a WOFF 2 file: the test font of the font loader (Noto Sans, OFL), cut to a few letters.
+const FONT_SEEDS: &[&[u8]] = &[
+    include_bytes!("../../bare/testdata/fonts/noto-sans-ab.ttf"),
+    include_bytes!("../../bare/testdata/fonts/noto-sans-ab.woff"),
+    include_bytes!("../../bare/testdata/fonts/noto-sans-ab.woff2"),
+];
+
+const FONT_WORDS: &[&str] = &[
+    "wOFF", "wOF2", "OTTO", "true", "ttcf", "\0\u{1}\0\0", "cmap", "glyf", "loca", "head", "hhea", "hmtx", "maxp", "name", "post", "CFF ", "CFF2", "GPOS", "GSUB", "fvar", "gvar", "HVAR", "\0\0\0\0", "\u{ffff}", "\u{7f}\u{ff}", "\0\u{1}", "\u{80}\0\0\0",
+];
+
 /// Make one input: pick a seed, and break it in a few ways.
-fn mutate(rng: &mut Rng, seeds: &[&str], words: &[&str]) -> Vec<u8> {
-    let mut data = seeds[rng.below(seeds.len())].as_bytes().to_vec();
+fn mutate(rng: &mut Rng, seeds: &[&[u8]], words: &[&str]) -> Vec<u8> {
+    let mut data = seeds[rng.below(seeds.len())].to_vec();
     for _ in 0..1 + rng.below(8) {
         let at = rng.below(data.len() + 1);
         match rng.below(8) {
@@ -171,7 +182,7 @@ fn mutate(rng: &mut Rng, seeds: &[&str], words: &[&str]) -> Vec<u8> {
             }
             7 => {
                 // Mix in another seed.
-                let other = seeds[rng.below(seeds.len())].as_bytes();
+                let other = seeds[rng.below(seeds.len())];
                 data.splice(at..at, other.iter().copied());
             }
             _ => data.truncate(at),
@@ -187,12 +198,14 @@ pub fn run(args: &[String]) {
     let target = args.first().map(String::as_str).unwrap_or("");
     let iterations: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(10_000);
     let seed: u64 = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(1);
-    let (seeds, words, work): (&[&str], &[&str], Work) = match target {
-        "html" => (HTML_SEEDS, HTML_WORDS, fuzz_html),
-        "css" => (CSS_SEEDS, CSS_WORDS, fuzz_css),
-        "url" => (URL_SEEDS, URL_WORDS, fuzz_url),
-        "layout" => (LAYOUT_SEEDS, LAYOUT_WORDS, fuzz_layout),
-        _ => return eprintln!("targets: html css url layout"),
+    let text = |s: &'static [&'static str]| s.iter().map(|s| s.as_bytes()).collect::<Vec<&[u8]>>();
+    let (seeds, words, work): (Vec<&[u8]>, &[&str], Work) = match target {
+        "html" => (text(HTML_SEEDS), HTML_WORDS, fuzz_html),
+        "css" => (text(CSS_SEEDS), CSS_WORDS, fuzz_css),
+        "url" => (text(URL_SEEDS), URL_WORDS, fuzz_url),
+        "layout" => (text(LAYOUT_SEEDS), LAYOUT_WORDS, fuzz_layout),
+        "font" => (FONT_SEEDS.to_vec(), FONT_WORDS, fuzz_font),
+        _ => return eprintln!("targets: html css url layout font"),
     };
 
     // The watchdog: a thread that stops the program when one input takes more than 5 seconds.
@@ -213,7 +226,7 @@ pub fn run(args: &[String]) {
     let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
     let (mut failures, mut slowest) = (0, Duration::ZERO);
     for i in 0..iterations {
-        let input = mutate(&mut rng, seeds, words);
+        let input = mutate(&mut rng, &seeds, words);
         {
             let mut cur = CURRENT.lock().unwrap();
             cur.0 = target.to_string();
@@ -375,6 +388,33 @@ fn fuzz_url(input: &[u8]) -> Result<(), String> {
             && (!joined.path.starts_with('/') || joined.host.is_empty()) {
                 return Err(format!("bad join: {joined:?}"));
             }
+    }
+    Ok(())
+}
+
+/// Decode and check a font file, then read the glyphs of the face that comes out. A file may fail, and may not panic or hang.
+/// A face that passes the check gives no more than the limit of bytes, and its first glyphs can be read.
+fn fuzz_font(input: &[u8]) -> Result<(), String> {
+    let Some(font) = bare::fonts::decode(input) else { return Ok(()) };
+    if font.len() > bare::fonts::MAX_FILE {
+        return Err(format!("a font of {} bytes is over the limit", font.len()));
+    }
+    let face = ttf_parser::Face::parse(&font, 0).map_err(|e| format!("a checked font does not parse: {e}"))?;
+    struct Sink(u32);
+    impl ttf_parser::OutlineBuilder for Sink {
+        fn move_to(&mut self, _: f32, _: f32) { self.0 += 1 }
+        fn line_to(&mut self, _: f32, _: f32) { self.0 += 1 }
+        fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) { self.0 += 1 }
+        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) { self.0 += 1 }
+        fn close(&mut self) {}
+    }
+    let mut sink = Sink(0);
+    for g in 0..face.number_of_glyphs().min(256) {
+        let g = ttf_parser::GlyphId(g);
+        std::hint::black_box((face.glyph_hor_advance(g), face.outline_glyph(g, &mut sink)));
+    }
+    for c in ['a', 'A', ' ', '\u{e9}', '\u{4e2d}', '\u{10ffff}'] {
+        std::hint::black_box(face.glyph_index(c));
     }
     Ok(())
 }

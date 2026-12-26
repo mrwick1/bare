@@ -10,6 +10,7 @@ pub mod content;
 pub mod counters;
 pub mod families;
 pub mod font_face;
+pub mod font_set;
 pub mod modern_color;
 pub mod form;
 pub mod generated;
@@ -42,6 +43,8 @@ mod env_tests;
 mod families_tests;
 #[cfg(test)]
 mod font_face_tests;
+#[cfg(test)]
+mod font_set_tests;
 #[cfg(test)]
 mod hints_quirks_tests;
 #[cfg(test)]

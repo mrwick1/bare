@@ -133,6 +133,7 @@ fwd! {
     (&) fn document() -> Rc<RefCell<Document>>;
     (&) fn document_url() -> Option<String>;
     (&) fn document_origin() -> String;
+    (&) fn font_rules() -> Option<Rc<bare_css::cascade::RuleSet>>;
     (&) fn notifications() -> Vec<crate::NotificationInfo>;
     (&) fn notification_event_count() -> usize;
     (&mut) fn take_notification_events() -> Vec<crate::NotificationEvent>;

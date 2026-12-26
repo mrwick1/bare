@@ -23,6 +23,8 @@ bare-url = { path = "../url" }
 bare-window = { path = "../window" }
 # `CompressionStream` (`browser_shims.rs`). `bare-net` already builds both.
 crc32fast = "1"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+wuff = "0.2"
 miniz_oxide = "0.9"
 psl = "=2.1.253"
 # `WebAssembly` (`browser_wasm.rs`, `docs/internal/design-webassembly.md`). No text format (`wat`).

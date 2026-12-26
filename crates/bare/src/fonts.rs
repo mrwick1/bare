@@ -1,0 +1,332 @@
+//! `@font-face`: download and decode the font files of a loaded document, on the shared workers, as `images.rs` does for pictures.
+//!
+//! The face set (`bare_css::font_set::FontSet`) is built from the `@font-face` rules of the document. Nothing is downloaded until a caller
+//! asks for a face with `Page::font_request`. Layout will ask for the faces that its text needs (build step 4: `Layout::font_requests`),
+//! and a face that no text needs is never fetched. Until then no page downloads a font.
+//!
+//! One job loads one face. It tries the sources in order and stops at the first file that decodes and passes the check:
+//! - `local()` is never used: no system font is read.
+//! - A `url()` with a `format()` or a `tech()` that we do not support is skipped with no download.
+//! - A `data:` URL is decoded here. A `blob:` URL is read from the blob store when the job starts. Any other URL is downloaded with the
+//!   client of the session (cache, TLS, limits). A `file:` document may read a `file:` URL under the file root, as for pictures.
+//! - A font is fetched in CORS mode: a response from another origin needs `Access-Control-Allow-Origin` (the check of `fetch()`), else
+//!   the source fails and the next one is tried.
+//! - WOFF and WOFF 2 are decoded with `wuff`. TrueType and OpenType files are used as they are. A collection (`ttcf`) fails.
+//! - The check: `ttf-parser` must open the file and find `cmap`, `hmtx` and outlines (`glyf` or `CFF`/`CFF2`).
+//!
+//! A broken or hostile file fails one face and never the page. The decode runs under `catch_unwind`, so a bug in a parser fails the face too.
+//!
+//! Limits: 16 MiB for a file on the wire and after the decode (a WOFF header says the decoded size, and a file that says more is not
+//! decoded), 64 faces fetched for one document, and `BUDGET` of decoded bytes for the faces of one document. The numbers are first guesses
+//! (design-web-fonts.md, decision 3). A face over a limit fails.
+//!
+//! The bytes of a face are one `Arc<[u8]>`. The state of the set holds it, and the layout and the painter will clone it. The set belongs to
+//! the document: its bytes go when the document goes. Two documents do not share them: the client cache keeps the download only.
+//!
+//! A screenshot or a snapshot waits for the faces on their way, for at most `WAIT` after the first request (`Page::fonts_pending`).
+
+use crate::page::{Page, Source};
+use bare_css::font_face::Source as Src;
+use bare_css::font_set::{FontSet, State};
+use bare_net::http::{Client, Request};
+use bare_net::parallel::Task;
+use bare_url::Url;
+use std::collections::VecDeque;
+use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// The most bytes of one font file, as sent and as decoded.
+pub const MAX_FILE: usize = 16 << 20;
+/// The faces that one document may fetch.
+pub const MAX_FETCHED: usize = 64;
+/// Decoded bytes of all faces of one document.
+pub const BUDGET: usize = 64 << 20;
+/// Downloads at once for one document. The workers are shared with the scripts and the pictures of the page.
+const INFLIGHT: usize = 4;
+/// A driver that takes a capture waits this long, after the first request, for the faces that are still on their way.
+pub const WAIT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+pub(crate) struct Fonts {
+    /// The document that the set is for (`Page::doc_id` + 1; 0 is none yet), and the rule set that it was built from. The `Weak`
+    /// keeps the address in use, so a later rule set cannot have the same one.
+    doc: usize,
+    rules: std::rc::Weak<bare_css::cascade::RuleSet>,
+    pub(crate) set: FontSet,
+    /// The faces that wait for a worker, and the ones on their way (with their first source, for `Page::pending`).
+    queue: VecDeque<(u16, Instant)>,
+    jobs: Vec<(u16, Task<Option<Arc<[u8]>>>, Instant)>,
+    used: Arc<AtomicUsize>,
+    /// Faces that were asked for (they count against `MAX_FETCHED`), loaded, and failed.
+    fetched: usize,
+    pub(crate) done: usize,
+    pub(crate) failed: usize,
+    /// When the faces that are on their way were first asked for.
+    since: Option<Instant>,
+}
+
+impl Fonts {
+    pub(crate) fn pending(&self) -> bool {
+        !self.queue.is_empty() || !self.jobs.is_empty()
+    }
+
+    /// Add the faces on their way to `out` (`Page::pending`). A face never holds the page (`Page::idle`).
+    pub(crate) fn waiting(&self, out: &mut Vec<crate::page::Waiting>) {
+        for (&face, t) in self.jobs.iter().map(|j| (&j.0, j.2)) {
+            let url = self.set.face(face).and_then(|w| w.face.sources.iter().find_map(|s| if let Src::Url { url, .. } = s { Some(url.to_string()) } else { None })).unwrap_or_default();
+            out.push(crate::page::Waiting { kind: "font", method: "GET", url, age: t.elapsed(), holds: false, state: "" });
+        }
+    }
+}
+
+/// Where the bytes of one source come from, resolved on the page thread.
+pub(crate) enum Cand {
+    Url(String),
+    Blob(Arc<[u8]>),
+}
+
+/// Do we read a `url()` source with this `format()` and `tech()`? A source that says no is skipped with no download.
+pub fn supported(format: Option<&str>, tech: Option<&str>) -> bool {
+    format.is_none_or(|f| matches!(f, "woff2" | "woff" | "truetype" | "opentype" | "woff2-variations" | "woff-variations" | "truetype-variations" | "opentype-variations"))
+        && tech.is_none_or(|t| t.split(',').all(|t| matches!(t, "variations" | "features-opentype")))
+}
+
+/// The decoded size that a WOFF or WOFF 2 header says (`totalSfntSize`, at byte 16 in both).
+fn sfnt_size(raw: &[u8]) -> Option<usize> {
+    raw.get(16..20).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+}
+
+/// Decode a font file to TrueType or OpenType bytes and check it. `None` when the file is not a font that we can use. It never panics.
+pub fn decode(raw: &[u8]) -> Option<Arc<[u8]>> {
+    if raw.len() > MAX_FILE {
+        return None;
+    }
+    std::panic::catch_unwind(|| decode_inner(raw)).ok().flatten()
+}
+
+/// The inflater for the tables of a WOFF 1 file. `wuff` reserves the size that a table says (up to 4 GiB) before it reads a byte, so the
+/// sizes are checked here: one table and all tables together stay under `MAX_FILE`, and a table that inflates to more than it says fails.
+fn inflate_tables() -> impl FnMut(&[u8], usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut total = 0usize;
+    move |data, size| {
+        total = total.saturating_add(size);
+        if total > MAX_FILE {
+            return Err("the tables are over the limit".into());
+        }
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, size).map_err(|_| "a table does not inflate".into())
+    }
+}
+
+fn decode_inner(raw: &[u8]) -> Option<Arc<[u8]>> {
+    let font: Arc<[u8]> = match raw.get(..4)? {
+        b"wOFF" if sfnt_size(raw)? <= MAX_FILE => wuff::decompress_woff1_with_custom_z(raw, &mut inflate_tables()).ok()?.into(),
+        b"wOF2" if sfnt_size(raw)? <= MAX_FILE => wuff::decompress_woff2(raw).ok()?.into(),
+        [0, 1, 0, 0] | b"OTTO" | b"true" => raw.into(),
+        _ => return None,
+    };
+    if font.len() > MAX_FILE {
+        return None;
+    }
+    let face = ttf_parser::Face::parse(&font, 0).ok()?;
+    let t = face.tables();
+    (face.number_of_glyphs() > 0 && t.cmap.is_some() && t.hmtx.is_some() && (t.glyf.is_some() || t.cff.is_some() || t.cff2.is_some())).then_some(font)
+}
+
+/// The body of `url`, with the cache of the client. At most `MAX_FILE`. `doc` is the document URL, for `Referer`, and `origin` its origin:
+/// a URL of another origin is a CORS request (`Origin` is sent and the reply must allow it).
+fn download(client: &mut Client, url: &str, doc: Option<&Url>, origin: &str) -> Option<Vec<u8>> {
+    if crate::browser_doc_file::is_file(url) {
+        return doc.is_some_and(|d| d.host == bare_url::FILE_HOST).then(|| crate::browser_doc_file::read(url, MAX_FILE).ok()).flatten().map(|(b, _)| b);
+    }
+    let mut url = Url::parse(url).ok()?;
+    for _ in 0..5 {
+        let referer = doc.and_then(|d| crate::resources::referrer(d, &url));
+        let cross = crate::browser_fetch::origin(&url) != origin;
+        let mut headers: Vec<(&str, &str)> = referer.iter().map(|r| ("referer", r.as_str())).collect();
+        if cross {
+            headers.push(("origin", origin));
+        }
+        let mut req = Request::get(&url);
+        req.headers = &headers;
+        let mut s = client.send_stream_cached(&req).ok()?;
+        if matches!(s.response.status, 301 | 302 | 303 | 307 | 308) {
+            let next = url.join(s.response.header("location")?).ok()?;
+            if url.scheme == bare_url::Scheme::Https && next.scheme == bare_url::Scheme::Http {
+                return None;
+            }
+            url = next;
+            continue;
+        }
+        if !(200..300).contains(&s.response.status) || (cross && crate::browser_fetch::cors_check(&s.response.headers, origin, false).is_err()) {
+            return None;
+        }
+        let declared = s.response.header("content-length").and_then(|v| v.trim().parse::<usize>().ok());
+        if declared.is_some_and(|d| d > MAX_FILE) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(declared.unwrap_or(0).min(MAX_FILE));
+        (&mut s.body).take(MAX_FILE as u64 + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > MAX_FILE {
+            return None;
+        }
+        client.keep(&s, &bytes);
+        return Some(bytes);
+    }
+    None
+}
+
+/// Load one face: the first source that gives a good font. Runs on a worker thread.
+pub(crate) fn load(client: &mut Client, cands: &[Cand], doc: Option<&Url>, origin: &str, used: &AtomicUsize) -> Option<Arc<[u8]>> {
+    for c in cands {
+        let raw: std::borrow::Cow<[u8]> = match c {
+            Cand::Blob(b) => (&**b).into(),
+            Cand::Url(u) if u.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) => match crate::images::data_url(u) {
+                Some(b) => b.into(),
+                None => continue,
+            },
+            Cand::Url(u) => match download(client, u, doc, origin) {
+                Some(b) => b.into(),
+                None => continue,
+            },
+        };
+        let Some(font) = decode(&raw) else { continue };
+        drop(raw);
+        if used.fetch_add(font.len(), Ordering::Relaxed) + font.len() > BUDGET {
+            used.fetch_sub(font.len(), Ordering::Relaxed);
+            continue;
+        }
+        return Some(font);
+    }
+    None
+}
+
+impl Page {
+    /// Make the set match the rules of the document. Gives false when there is no document yet.
+    #[allow(dead_code)] // `font_request` calls it, and layout calls that in build step 4.
+    fn fonts_sync(&mut self) -> bool {
+        let id = self.doc_id() + 1;
+        if self.fonts.doc != id {
+            self.fonts = Fonts { doc: id, ..Fonts::default() };
+        }
+        let Some(rules) = self.source.browser().and_then(|b| b.font_rules()) else { return false };
+        let at = std::rc::Rc::downgrade(&rules);
+        if !self.fonts.rules.ptr_eq(&at) {
+            // New rules (a sheet came or went). A face that is the same keeps its file. The ones on their way start again.
+            let mut set = FontSet::new(rules.font_faces());
+            for i in 0..set.len() as u16 {
+                let new = &set.face(i).expect("in range").face;
+                if let Some(State::Loaded(bytes)) = self.fonts.set.faces().iter().find(|o| o.face == *new && matches!(o.state, State::Loaded(_))).map(|o| o.state.clone()) {
+                    set.set_state(i, State::Loaded(bytes));
+                }
+            }
+            set.version = self.fonts.set.version.wrapping_add(1);
+            self.fonts.set = set;
+            self.fonts.rules = at;
+            self.fonts.queue.clear();
+            self.fonts.jobs.clear();
+        }
+        true
+    }
+
+    /// Ask for the face `face` of the set (a number in `Fonts::set`): download it if it was not asked for. The state of the face tells
+    /// what happened (`Loading` now, then `Loaded` or `Failed` after a tick). Layout will call this for the faces that its text needs.
+    #[allow(dead_code)] // Layout calls it in build step 4. The tests call it now.
+    pub(crate) fn font_request(&mut self, face: u16) {
+        if !self.fonts_sync() || !matches!(self.fonts.set.face(face).map(|w| &w.state), Some(State::Unloaded)) {
+            return;
+        }
+        let f = &mut self.fonts;
+        if f.fetched >= MAX_FETCHED {
+            f.set.set_state(face, State::Failed);
+            f.failed += 1;
+            return;
+        }
+        f.fetched += 1;
+        f.set.set_state(face, State::Loading);
+        let now = bare_net::vclock::instant();
+        if !f.pending() {
+            f.since = Some(now);
+        }
+        f.queue.push_back((face, now));
+    }
+
+    /// Do the faces still load, for less than `WAIT`? A driver waits for them before a capture, and not before an `expect`.
+    pub fn fonts_pending(&mut self) -> bool {
+        if self.fonts_step().0 {
+            self.touched();
+        }
+        self.fonts.pending() && self.fonts.since.is_some_and(|t| bare_net::vclock::since(t) < WAIT)
+    }
+
+    /// Start the downloads of the faces that wait, and take the finished ones. Gives whether a face loaded or failed (the set `version`
+    /// moved: the page needs a new layout), and whether a job ended. A page that asked for no face pays two compares.
+    pub(crate) fn fonts_step(&mut self) -> (bool, bool) {
+        if self.fonts.doc != self.doc_id() + 1 {
+            self.fonts = Fonts { doc: self.doc_id() + 1, ..Fonts::default() };
+        }
+        if !self.fonts.pending() {
+            return (false, false);
+        }
+        let (mut moved, mut finished) = (false, false);
+        let doc = self.source.browser().and_then(|b| b.document_url());
+        let origin = self.source.browser().map(|b| b.document_origin()).unwrap_or_default();
+        while self.fonts.jobs.len() < INFLIGHT {
+            let Some((face, queued)) = self.fonts.queue.pop_front() else { break };
+            let Some(b) = self.source.browser() else { break };
+            let mut cands = Vec::new();
+            for s in self.fonts.set.face(face).map(|w| &w.face.sources[..]).unwrap_or_default() {
+                let Src::Url { url, format, tech } = s else { continue };
+                if !supported(format.as_deref(), tech.as_deref()) {
+                    continue;
+                }
+                if crate::browser_web::is_blob_url(url) {
+                    // Read now: the page can revoke the URL once the load has started. A URL that is not in the store fails.
+                    cands.extend(b.blob_bytes(url).map(Cand::Blob));
+                } else if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+                    cands.push(Cand::Url(url.to_string()));
+                } else if let Ok(u) = b.resolve_url(url) {
+                    cands.push(Cand::Url(u));
+                }
+            }
+            if cands.is_empty() {
+                self.fonts.set.set_state(face, State::Failed);
+                self.fonts.failed += 1;
+                (moved, finished) = (true, true);
+                continue;
+            }
+            let used = self.fonts.used.clone();
+            let client = match &mut self.source {
+                Source::Session(s) => s.resource_client(),
+                Source::Browser(_) => Client::new(),
+            };
+            let (doc, origin) = (doc.clone(), origin.clone());
+            let task = client.spawn_at(Some(queued), move |c| {
+                bare_net::trace::wanted(queued);
+                load(c, &cands, doc.as_deref().and_then(|d| crate::browser_doc_url::doc_url(d).ok()).as_ref(), &origin, &used)
+            });
+            self.fonts.jobs.push((face, task, bare_net::vclock::instant()));
+        }
+        let mut k = 0;
+        while k < self.fonts.jobs.len() {
+            if !self.fonts.jobs[k].1.done() {
+                k += 1;
+                continue;
+            }
+            let (face, task, _) = self.fonts.jobs.swap_remove(k);
+            (moved, finished) = (true, true);
+            match task.wait().flatten() {
+                Some(bytes) => {
+                    self.fonts.set.set_state(face, State::Loaded(bytes));
+                    self.fonts.done += 1;
+                }
+                None => {
+                    self.fonts.set.set_state(face, State::Failed);
+                    self.fonts.failed += 1;
+                }
+            }
+        }
+        (moved, finished)
+    }
+}
