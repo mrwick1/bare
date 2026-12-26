@@ -411,7 +411,8 @@ impl<E: Eng> Dom<E> {
     /// `layout_areas` for a read (`offsetWidth`, `scrollWidth`, `getBoundingClientRect`): the layout of the last read is used again while its
     /// inputs are the same, so a loop of reads over a page that does not change lays it out once and charges one step for each later read.
     /// The styles are compared by address: the cascade hands out the same `Rc` while it is valid, and a new cascade drops this entry (so a new
-    /// `Styles` on the address of a freed one is never read with the old layout). Not used with a probe or `uncull`
+    /// `Styles` on the address of a freed one is never read with the old layout), as a restyle in place that changes a size does. The hover,
+    /// active and focus state is not an input: it changes a layout only through a style. Not used with a probe or `uncull`
     /// (they change what the layout holds).
     pub(crate) fn layout_shared(&self, it: &mut E::Vm, styles: &Rc<Styles>) -> R<E, Rc<Lay>> {
         let key = {
@@ -419,7 +420,7 @@ impl<E: Eng> Dom<E> {
             let g = &self.geometry;
             let vp = self.plat.s.borrow().viewport;
             (g.probe.get().is_none() && !g.uncull.get())
-                .then(|| (Rc::as_ptr(styles) as usize, doc.style_revision(), doc.text_revision(), doc.len(), doc.user().revision, (vp.0.to_bits(), vp.1.to_bits())))
+                .then(|| (Rc::as_ptr(styles) as usize, doc.style_revision(), doc.text_revision(), doc.len(), (vp.0.to_bits(), vp.1.to_bits())))
         };
         if let Some(k) = key
             && let Some((c, lay)) = self.geometry.shared.borrow().as_ref()

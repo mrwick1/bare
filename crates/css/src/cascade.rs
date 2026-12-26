@@ -1799,8 +1799,9 @@ impl RuleSet {
                 let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
                 let boxes = if !self.generated.is_empty() && !hidden { self.style_generated::<PENDING>(doc, node, id, styles, &mut k.memo, &cx, &filter) } else { styles.generated.remove(&(node.index() as u32)).is_some() };
                 if old != id || boxes {
-                    // A new `::before` or `::after` box changes the layout of the element as a new style does.
-                    changed.push((node, old));
+                    // A new `::before` or `::after` box changes the layout of the element as a new style does: `change_of` tells it from
+                    // the old number `NONE`, because the style of the element itself can be the same.
+                    changed.push((node, if boxes { NONE } else { old }));
                 }
                 if hidden {
                     // Nothing inside has a style now.
