@@ -74,6 +74,9 @@ pub enum Item {
     Fill { shape: u32, color: u32 },
     /// What is in `shapes[shape]` and not in `shapes[shape + 1]`: a round border.
     Ring { shape: u32, color: u32 },
+    /// The blurred shadow of a box. Outside: the shadow is `shapes[shape]`, and nothing goes inside `shapes[shape + 1]`. `inset`: the box is
+    /// `shapes[shape]`, and the shadow is around the hole `shapes[shape + 1]`.
+    Shadow { shape: u32, color: u32, sigma: f32, inset: bool },
     /// A line of `width` pixels through `n` points from `DisplayList::points[at]`. One point is a dot.
     Stroke { at: u32, n: u32, width: f32, color: u32 },
     /// The polygons in `DisplayList::points[at..at + n]` (contours apart by a NaN point), filled with the non-zero rule, or the even-odd rule
@@ -1239,8 +1242,7 @@ impl<'a> Builder<'a> {
     }
 
     /// `box-shadow` (the list `Grid::Shadows` at `i`): the outer shadows under the background, outside the border box (`inset` false), or the
-    /// inset ones over the background, inside the padding box (`inset` true). A blur is a few rings that fade out, 2 px apart: close to the
-    /// Gaussian of the standard, not equal to it (a gap).
+    /// inset ones over the background, inside the padding box (`inset` true). A blur is one `Item::Shadow`.
     #[inline(never)]
     fn shadows(&mut self, line: bool, i: u32, style: &ComputedStyle, b: IRect, round: Option<Shape>, inset: bool) {
         let bare_css::grid::Grid::Shadows(list) = self.tree.styles.grid(i) else { return };
@@ -1253,29 +1255,24 @@ impl<'a> Builder<'a> {
         for s in list.iter().rev().filter(|s| s.inset == inset) {
             let c = s.color.unwrap_or(style.color(Property::TextColor));
             let (blur, spread, dx, dy) = (px(s.blur).max(0.0), px(s.spread), px(s.x).round() as i32, px(s.y).round() as i32);
-            let steps = (blur / 2.0).ceil().clamp(1.0, 8.0) as i32;
-            let a = c.a as f32 / 255.0;
-            for k in 0..steps {
-                // Ring `k` grows the box by `e`: from `spread + blur` (the faint edge) down to `spread - blur`. Where `k + 1` rings overlap
-                // the alpha adds up to `(k + 1) / steps` of the color's alpha.
-                let e = if blur > 0.0 { spread + blur * (1.0 - (2 * k + 1) as f32 / steps as f32) } else { spread };
-                let (done, next) = (a * k as f32 / steps as f32, a * (k + 1) as f32 / steps as f32);
-                let alpha = if done >= 1.0 { 1.0 } else { 1.0 - (1.0 - next) / (1.0 - done) };
-                let color = argb(Color { a: (alpha * 255.0).round() as u8, ..c });
-                let e = if inset { -e } else { e }.round() as i32;
-                let r = edge.r;
-                let grown = IRect { x0: r.x0 - e + dx, y0: r.y0 - e + dy, x1: r.x1 + e + dx, y1: r.y1 + e + dy };
-                let rad = edge.rad.map(|q| if q > 0.0 { (q + e as f32).max(0.0) } else { 0.0 });
-                let shape = if grown.is_empty() { Shape { r: IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, rad: [0.0; 8] } } else { Shape::new(grown, rad) };
-                let (outer, inner) = if inset { (edge, shape) } else { (shape, edge) };
-                if color >> 24 == 0 || outer.r.is_empty() || outer.r.intersect(self.view).is_empty() {
-                    continue;
-                }
-                let at = self.list.shapes.len() as u32;
-                self.list.shapes.push(outer);
-                self.list.shapes.push(inner);
-                self.push(line, Item::Ring { shape: at, color });
+            let color = argb(c);
+            let e = if inset { -spread } else { spread }.round() as i32;
+            let r = edge.r;
+            let grown = IRect { x0: r.x0 - e + dx, y0: r.y0 - e + dy, x1: r.x1 + e + dx, y1: r.y1 + e + dy };
+            let rad = edge.rad.map(|q| if q > 0.0 { (q + e as f32).max(0.0) } else { 0.0 });
+            let shape = if grown.is_empty() { Shape { r: IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, rad: [0.0; 8] } } else { Shape::new(grown, rad) };
+            let (outer, inner) = if inset { (edge, shape) } else { (shape, edge) };
+            // The deviation of the blur is half of its length (CSS Backgrounds 3, 7.1.1).
+            let sigma = blur / 2.0;
+            let far = if inset { 0 } else { (sigma * crate::shadow::REACH).ceil() as i32 };
+            let seen = IRect { x0: outer.r.x0 - far, y0: outer.r.y0 - far, x1: outer.r.x1 + far, y1: outer.r.y1 + far };
+            if color >> 24 == 0 || outer.r.is_empty() || seen.intersect(self.view).is_empty() {
+                continue;
             }
+            let at = self.list.shapes.len() as u32;
+            self.list.shapes.push(outer);
+            self.list.shapes.push(inner);
+            self.push(line, if sigma > 0.0 { Item::Shadow { shape: at, color, sigma, inset } } else { Item::Ring { shape: at, color } });
         }
     }
 

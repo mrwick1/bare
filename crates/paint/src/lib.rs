@@ -23,6 +23,7 @@ pub mod layer;
 pub mod jpeg;
 pub mod png;
 pub mod raster2d;
+mod shadow;
 mod smooth;
 #[cfg(test)]
 mod raster2d_tests;
@@ -254,6 +255,10 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::Rect { r, color } => canvas.fill(at(r).intersect(clip), color),
             Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
             Item::Ring { shape: k, color } => canvas.fill_ring(&shape(k), &shape(k + 1), color, clip),
+            Item::Shadow { shape: k, color, sigma, inset } => {
+                let (soft, edge) = if inset { (k + 1, k) } else { (k, k + 1) };
+                canvas.fill_shadow(&shape(soft), &shape(edge), sigma * s, inset, color, clip);
+            }
             Item::Stroke { at: from, n, width, color } => {
                 if off == (0, 0) && s == 1.0 {
                     canvas.stroke(&list.points[from as usize..(from + n) as usize], width, color, clip);

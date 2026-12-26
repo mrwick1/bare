@@ -143,7 +143,7 @@ impl Builder<'_> {
                     Value::Grid(i) => match self.tree.styles.grid(i) {
                         Grid::Shadows(l) => l.iter().filter(|s| !s.inset).map(|s| {
                             let px = |l| if let Length::Px(x) = l { x } else { 0.0 };
-                            px(s.x).abs().max(px(s.y).abs()) + px(s.blur) + px(s.spread).max(0.0)
+                            px(s.x).abs().max(px(s.y).abs()) + px(s.blur) * 1.5 + px(s.spread).max(0.0)
                         }).fold(0.0, f32::max),
                         _ => 0.0,
                     },
