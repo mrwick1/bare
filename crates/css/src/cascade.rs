@@ -1489,7 +1489,7 @@ impl RuleSet {
     #[inline(never)]
     fn walk<const WANT: bool, const PENDING: bool, const TRACK: bool>(&self, doc: &Document, want: Option<NodeId>, keep: bool) -> Styles {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
-        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
+        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, used: 0, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
         let mut cx = Cx { view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)), flow: Cell::default() };
         let style_atom = doc.find_atom("style");
@@ -2150,6 +2150,7 @@ impl RuleSet {
             styles.contents |= style.get(Property::Display) == Value::Keyword(Keyword::Contents);
             styles.wrapping |= matches!(style.get(Property::OverflowWrap), Value::Keyword(Keyword::Anywhere | Keyword::BreakWord))
                 || style.get(Property::WordBreak) == Value::Keyword(Keyword::BreakAll);
+            styles.used |= style.2;
             styles.styles.push(style);
             memo.by_hash.entry(hash).or_default().push(id);
             id
@@ -2962,6 +2963,8 @@ pub struct Styles {
     wrapping: bool,
     /// Does any style have `display: contents`? Layout walks past such elements only then (`boxes.rs`, `Tree::box_next`).
     contents: bool,
+    /// The groups (`rare::groups`) of all the styles.
+    used: u32,
     /// The cache of the cascade, for `RuleSet::restyle`. Only `RuleSet::compute_kept` keeps it.
     kept: Option<Box<StyleKeep>>,
     /// Made by `RuleSet::style_chain`: only the elements that were asked for, and their ancestors, have a style. Layout needs the styles of a whole page.
@@ -3007,7 +3010,7 @@ impl StyleChain {
     /// No element has a style yet. It is the size of `doc`: the document must not change while the chain is used.
     pub fn new(rules: &RuleSet, doc: &Document) -> StyleChain {
         let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), rem: 16.0, base: 1 };
-        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
+        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, used: 0, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         StyleChain {
             styles: Rc::new(styles),
             filter: AncestorFilter::new(rules.tracks()),
@@ -3044,7 +3047,7 @@ impl StyleMap {
     /// The copy as styles, to read the text of a value. Only the values of the elements are in it.
     #[cold]
     pub fn into_styles(self) -> Styles {
-        Styles { styles: self.styles, of_node: self.of_node, calcs: self.calcs, grids: self.grids, customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, kept: None, partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() }
+        Styles { styles: self.styles, of_node: self.of_node, calcs: self.calcs, grids: self.grids, customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, used: !0, kept: None, partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() }
     }
 
     /// The pixels and the percent of a `Length::Calc`.
@@ -3084,6 +3087,7 @@ impl Styles {
             spaced: self.spaced,
             wrapping: self.wrapping,
             contents: self.contents,
+            used: self.used,
             kept: None,
             partial: self.partial,
             generated: self.generated.clone(),
@@ -3094,11 +3098,11 @@ impl Styles {
 
     /// The groups (`rare::groups`) that any style has.
     pub fn groups(&self) -> u32 {
-        self.styles.iter().fold(0, |g, s| g | s.2)
+        self.used
     }
 
     pub fn any(&self, groups: u32) -> bool {
-        self.styles.iter().any(|s| s.has(groups))
+        self.used & groups != 0
     }
 
     /// The style of the `::before` (`selector::BEFORE`) or `::after` (`AFTER`) box of `el`. `None` when it makes no box: no rule, a

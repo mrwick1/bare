@@ -33,6 +33,7 @@
 //! Comments compare Rust with JavaScript, because you know JS.
 
 use bare_css::rare::groups;
+use std::borrow::Cow;
 use bare_css::cascade::{ComputedStyle, Styles};
 use bare_css::values::{Keyword, Property, Value};
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
@@ -106,12 +107,14 @@ pub struct Tree<'a> {
     pub(crate) contents: bool,
     /// Does some element have a `::first-letter` or a `::first-line`?
     pub split: bool,
+    /// The groups of rare properties (`rare::groups`) that some element has. A page without a group pays one test, and reads no style for it.
+    pub used: u32,
     // The atoms of these names, if the page has them. A page with no `<br>` has no atom for `br`.
 }
 
 impl<'a> Tree<'a> {
     pub fn new(doc: &'a Document, styles: &'a Styles) -> Tree<'a> {
-        Tree { doc, styles, br: doc.find_atom("br"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split() }
+        Tree { doc, styles, br: doc.find_atom("br"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), used: styles.groups() }
     }
 
     /// The `html` element: the root of the boxes. `None` if it is not shown.
@@ -364,6 +367,11 @@ impl<'a> Tree<'a> {
             (k(Property::OverflowX), k(Property::OverflowY))
         };
         let visible = (Keyword::Visible, Keyword::Visible);
+        // Nearly all boxes: the rest of the rules only turn another value into this one.
+        let own = get(node);
+        if own == visible && self.used & groups::LAYOUT == 0 {
+            return visible;
+        }
         let Some(parent) = self.doc.flat_parent(node) else { return visible };
         if parent == self.doc.root() {
             return visible;
@@ -373,10 +381,10 @@ impl<'a> Tree<'a> {
             return visible;
         }
         let style = self.style(node);
-        if style.has(bare_css::rare::groups::LAYOUT) && get(node) == visible && crate::columns::cuts(self.styles, style) {
+        if style.has(groups::LAYOUT) && own == visible && crate::columns::cuts(self.styles, style) {
             return (Keyword::Clip, Keyword::Clip);
         }
-        get(node)
+        own
     }
 
     /// Is this element a flex or a grid container? Its children are then items, not blocks or inlines.
@@ -448,23 +456,23 @@ pub struct Counter {
 
 /// The text of a list marker, with the space after it, as Chrome draws it: `• `, `◦ `, `▪ `, `3. `. `None` for
 /// `list-style-type: none`.
-pub fn marker_text(styles: &Styles, style: &ComputedStyle, number: i32) -> Option<String> {
+pub fn marker_text(styles: &Styles, style: &ComputedStyle, number: i32) -> Option<Cow<'static, str>> {
     match style.get(Property::ListStyleType) {
         Value::Keyword(Keyword::None) => None,
-        Value::Keyword(Keyword::Disc) => Some("\u{2022} ".to_string()),
-        Value::Keyword(Keyword::Circle) => Some("\u{25e6} ".to_string()),
-        Value::Keyword(Keyword::Square) => Some("\u{25aa} ".to_string()),
-        Value::Keyword(Keyword::Decimal) => Some(format!("{number}. ")),
+        Value::Keyword(Keyword::Disc) => Some("\u{2022} ".into()),
+        Value::Keyword(Keyword::Circle) => Some("\u{25e6} ".into()),
+        Value::Keyword(Keyword::Square) => Some("\u{25aa} ".into()),
+        Value::Keyword(Keyword::Decimal) => Some(format!("{number}. ").into()),
         v => Some(match bare_css::counters::style_name(styles, v) {
-            Ok(name) if name.starts_with("disclosure") => format!("{} ", bare_css::counters::format(&name, number)),
-            Ok(name) => format!("{}. ", bare_css::counters::format(&name, number)),
-            Err(text) => text.to_string(),
+            Ok(name) if name.starts_with("disclosure") => format!("{} ", bare_css::counters::format(&name, number)).into(),
+            Ok(name) => format!("{}. ", bare_css::counters::format(&name, number)).into(),
+            Err(text) => text.to_string().into(),
         }),
     }
 }
 
 /// The marker of the list item `item`: its style (`::marker`) and its text. `None` when it has none.
-pub fn marker_of<'a>(tree: &Tree<'a>, item: NodeId, number: i32) -> Option<(&'a ComputedStyle, String)> {
+pub fn marker_of<'a>(tree: &Tree<'a>, item: NodeId, number: i32) -> Option<(&'a ComputedStyle, Cow<'static, str>)> {
     let own = tree.style(item);
     let Some(style) = tree.styles.generated(item, bare_css::selector::MARKER) else { return Some((own, marker_text(tree.styles, own, number)?)) };
     let v = style.picture(Property::Content);
@@ -472,7 +480,7 @@ pub fn marker_of<'a>(tree: &Tree<'a>, item: NodeId, number: i32) -> Option<(&'a 
         Value::Keyword(Keyword::None) => return None,
         Value::Number(_) => {
             let attr = |name: &str| tree.doc.find_atom(name).and_then(|a| tree.doc.attr(item, a)).map(str::to_string);
-            bare_css::content::text(v, &bare_css::content::Ask { attr: &attr, counter: &|_| vec![number], quotes: Some(bare_css::content::english()) }, &mut 0)?
+            bare_css::content::text(v, &bare_css::content::Ask { attr: &attr, counter: &|_| vec![number], quotes: Some(bare_css::content::english()) }, &mut 0)?.into()
         }
         _ => marker_text(tree.styles, own, number)?,
     };

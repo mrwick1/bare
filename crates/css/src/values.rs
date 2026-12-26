@@ -445,7 +445,8 @@ impl Mask {
     }
 
     pub fn count_ones(self) -> u32 {
-        self.0.iter().map(|w| w.count_ones()).sum()
+        // Nearly all masks are one property: no count of the bits then.
+        self.0.iter().map(|&w| if w & w.wrapping_sub(1) == 0 { u32::from(w != 0) } else { w.count_ones() }).sum()
     }
 }
 
@@ -649,7 +650,7 @@ keywords! {
 }
 
 /// The value of one property. It does not say which property: a `Declared` has that.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub enum Value {
     /// `inherit`: take the value of the parent.
     Inherit,
@@ -668,6 +669,33 @@ pub enum Value {
     Var(u32),
     /// A track list, a line or area names: the place of a `grid::Grid` in `Side::grids` (declared) or `Styles::grids` (computed).
     Grid(u32),
+}
+
+impl PartialEq for Value {
+    /// Nearly each compare is with a keyword: that one is a test in place. Layout does it a few times for each box.
+    #[inline(always)]
+    fn eq(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Keyword(a), Value::Keyword(b)) => a == b,
+            (Value::Keyword(_), _) | (_, Value::Keyword(_)) => false,
+            _ => self.same(other),
+        }
+    }
+}
+
+impl Value {
+    #[inline(never)]
+    fn same(&self, other: &Value) -> bool {
+        use Value::*;
+        match (self, other) {
+            (Inherit, Inherit) | (Initial, Initial) | (Unset, Unset) => true,
+            (Color(a), Color(b)) => a == b,
+            (Length(a), Length(b)) => a == b,
+            (Number(a), Number(b)) => a == b,
+            (ColorExpr(a), ColorExpr(b)) | (Var(a), Var(b)) | (Grid(a), Grid(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// One property with its value, after the shorthands are split.
@@ -706,7 +734,7 @@ pub fn parse_declaration(mut name: &str, value: &str, important: bool, side: &mu
                         name = real;
                         continue;
                     }
-                    return crate::rare::declaration(name, value, important, side, out) || with_env(written, value, important, side, out) || with_scheme(written, value, important, side, out);
+                    return crate::rare::declaration(name, value, important, side, out) || value.contains('(') && (with_env(written, value, important, side, out) || with_scheme(written, value, important, side, out));
                 }
             },
         }
@@ -1629,13 +1657,20 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
 
 /// `Declared::mirror` of a name. The sizes and the block axis are the same in an `rtl` element, so they are 2.
 pub(crate) fn mirrors(name: &str) -> u8 {
-    if (name.contains("-inline") && !name.ends_with("-size")) || name.starts_with("border-start-") || name.starts_with("border-end-") {
-        1
-    } else if name.contains("-block") || name.contains("inline-size") || name.starts_with("block-size") {
-        2
-    } else {
-        0
+    // Each declaration with a shorthand or a logical name asks this, so it is one walk over the dashes and no text search.
+    let b = name.as_bytes();
+    if b.starts_with(b"inline-size") || b.starts_with(b"block-size") {
+        return 2;
     }
+    for (i, _) in b.iter().enumerate().filter(|e| *e.1 == b'-') {
+        match b.get(i + 1) {
+            Some(b'i') if b[i..].starts_with(b"-inline") => return if b.ends_with(b"-size") { 2 } else { 1 },
+            Some(b'b') if b[i..].starts_with(b"-block") => return 2,
+            Some(b's' | b'e') if i == 6 && (b.starts_with(b"border-start-") || b.starts_with(b"border-end-")) => return 1,
+            _ => {}
+        }
+    }
+    0
 }
 
 /// The property on the other side: left for right, `border-top-left-radius` for `border-top-right-radius`. The others stay.

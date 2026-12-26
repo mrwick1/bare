@@ -152,10 +152,12 @@ pub fn natural(cx: &Cx, node: NodeId) -> Option<(f32, f32)> {
 /// `cb`: the width of the containing block.
 #[inline(always)]
 pub fn wide(cx: &mut Cx, node: NodeId, v: Value, base: Option<f32>, cb: f32) -> Option<f32> {
-    if let Value::Keyword(k @ (Keyword::MinContent | Keyword::MaxContent | Keyword::FitContent)) = v {
-        return Some(content_width(cx, node, k, cb));
+    match v {
+        Value::Keyword(k @ (Keyword::MinContent | Keyword::MaxContent | Keyword::FitContent)) => Some(content_width(cx, node, k, cb)),
+        // `auto` and `none`.
+        Value::Keyword(_) => None,
+        _ => resolve(cx, v, base),
     }
-    resolve(cx, v, base)
 }
 
 #[cold]
@@ -205,16 +207,22 @@ pub fn border_padding(cx: &Cx, style: &ComputedStyle, cb_width: f32) -> (Sides, 
 
 /// Does this block make its own block formatting context? Then the margins of its children do not collapse with its own.
 pub fn own_context(cx: &Cx, node: NodeId) -> bool {
+    owns_context(cx, node, cx.tree.overflow(node).0)
+}
+
+/// `own_context` for a caller that knows the `overflow-x`.
+fn owns_context(cx: &Cx, node: NodeId, overflow: Keyword) -> bool {
+    if matches!(overflow, Keyword::Hidden | Keyword::Scroll | Keyword::Auto) {
+        return true;
+    }
+    let style = cx.tree.style(node);
+    if matches!(style.get(Property::Display), Value::Keyword(Keyword::Table | Keyword::TableCell | Keyword::TableCaption | Keyword::Flex | Keyword::Grid | Keyword::FlowRoot)) {
+        return true;
+    }
     if matches!(cx.tree.kind(node), Kind::Atomic | Kind::Float | Kind::OutOfFlow) || Some(node) == cx.tree.root() || cx.tree.is_flex_or_grid(cx.tree.box_parent(node)) {
         return true;
     }
-    cx.tree.scrolls(node)
-        || cx.flows.is_some() && crate::flow::differs(cx, node)
-        || cx.tree.style(node).has(groups::LAYOUT) && crate::columns::own_context(cx.tree.styles, cx.tree.style(node))
-        || matches!(
-        cx.tree.style(node).get(Property::Display),
-        Value::Keyword(Keyword::Table | Keyword::TableCell | Keyword::TableCaption | Keyword::Flex | Keyword::Grid | Keyword::FlowRoot)
-    )
+    cx.flows.is_some() && crate::flow::differs(cx, node) || style.has(groups::LAYOUT) && crate::columns::own_context(cx.tree.styles, style)
 }
 
 /// What lays out the content of a block container: its formatting context.
@@ -371,10 +379,10 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     let max = resolve(cx, style.get(Property::MaxHeight), space.height).map(content);
     let clamp = |h: f32| max.map_or(h, |m| h.min(m)).max(min);
 
-    let own = own_context(cx, node);
+    let (ox, oy) = cx.tree.overflow(node);
+    let own = owns_context(cx, node, ox);
     let top_open = !own && bp.top == 0.0;
     let bottom_open = !own && bp.bottom == 0.0 && height.is_none();
-    let (ox, oy) = cx.tree.overflow(node);
     // The scrollbars: (right, bottom). They take room inside the content box. `scroll` always has one. `auto` has one
     // only if the content does not fit, so the layout below runs again when it does not. In a layout that runs again,
     // the boxes inside keep what they found the first time: else each level of `auto` boxes would double the work.

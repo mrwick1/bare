@@ -82,8 +82,9 @@ impl Face {
     }
 
     /// The advances of the letters 0 to 127.
-    fn ascii(self) -> &'static [u16; 128] {
+    pub(crate) fn ascii(self) -> &'static [u16; 128] {
         match self {
+            Face::Mono | Face::MonoBold => &[LETTER as u16; 128],
             Face::SansBold => &advances::BOLD_ASCII,
             Face::Serif => &advances::SERIF_ASCII,
             Face::SerifBold => &advances::SERIF_BOLD_ASCII,
@@ -179,6 +180,9 @@ pub fn lu(px: f32) -> f32 {
 /// Noto Sans has the letters of its table. The others have the width that they have in Noto Sans Mono: 0.6 em, 0 or 1 em. (Paint draws the
 /// arrows, math signs and shapes that Noto Sans lacks with the Noto Sans Mono glyph.)
 pub fn width_of(face: Face, c: char) -> Units {
+    if face == Face::Upright {
+        return if has_width(c) { STANDING } else { 0 };
+    }
     match raw_width_of(face, c) {
         MALAYALAM => malayalam_width_of(face, c),
         w => w,
@@ -188,16 +192,13 @@ pub fn width_of(face: Face, c: char) -> Units {
 /// `raw_width_of` gives this for a Malayalam letter: its width needs the shaper.
 const MALAYALAM: Units = Units::MAX;
 
-/// `width_of`, but `MALAYALAM` for a Malayalam letter.
+/// `width_of`, but `MALAYALAM` for a Malayalam letter. Not for `Face::Upright`.
 #[inline(always)]
 fn raw_width_of(face: Face, c: char) -> Units {
     let cp = c as u32;
     if !face.is_mono() {
         if cp < 0x80 {
             return face.ascii()[cp as usize] as Units;
-        }
-        if face == Face::Upright {
-            return if has_width(c) { STANDING } else { 0 };
         }
         let table: &[(u32, u16)] = match face {
             Face::SansBold => &advances::BOLD,
@@ -249,6 +250,9 @@ fn is_wide(cp: u32) -> bool {
 pub fn width(face: Face, text: &str) -> Units {
     if text.is_ascii() {
         return ascii_width(face, text.as_bytes());
+    }
+    if face == Face::Upright {
+        return text.chars().map(|c| width_of(face, c)).sum();
     }
     let mut sum: Units = 0;
     for c in text.chars() {

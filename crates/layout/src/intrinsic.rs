@@ -148,7 +148,8 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
     let (mut min, mut max) = (0.0f32, 0.0f32);
     let (mut unit, mut line, mut hang) = (0.0f32, 0.0f32, 0.0f32);
     // `text-indent` is on the first line.
-    if let Some(p) = tree.box_parent(first)
+    if tree.used & bare_css::rare::groups::FLOW != 0
+        && let Some(p) = tree.box_parent(first)
         && tree.style(p).has(bare_css::rare::groups::FLOW)
     {
         unit = crate::inline::Indent::of(tree.styles, tree.style(p), 0.0).amount;

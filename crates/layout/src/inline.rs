@@ -562,7 +562,9 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         line_statics: Vec::new(),
     };
     b.band();
-    if let Some(item) = b.cx.marker {
+    if tree.used & groups::LIST != 0
+        && let Some(item) = b.cx.marker
+    {
         b.inside(item);
     }
     let mut flow = Flow::new();
@@ -1371,13 +1373,15 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         if let Some(item) = self.cx.marker.take() {
             marker(self.cx, item, dx, y + baseline);
         }
-        for item in std::mem::take(&mut self.line) {
+        let shifted = !self.cx.rel.is_empty();
+        let mut line = std::mem::take(&mut self.line);
+        for item in line.drain(..) {
             match item {
                 Item::Place { shift, root } => lift = at_root(root) - shift,
                 Item::Text { node, start, end, x, w } if end > start => {
                     let m = Metrics::of(if tree.split { self.first(node, start) } else { tree.style(node) });
                     let at = self.cx.out.len() as u32;
-                    let (rx, ry) = moved(self.cx, self.block, tree.box_parent(node).expect("a text node has a parent"));
+                    let (rx, ry) = if shifted { moved(self.cx, self.block, tree.box_parent(node).expect("a text node has a parent")) } else { (0.0, 0.0) };
                     self.cx.out.push(Fragment {
                         rect: Rect { x: dx + x + rx, y: y + lift - m.ascent + ry, w, h: m.ascent + m.descent },
                         node,
@@ -1400,6 +1404,8 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                 _ => {}
             }
         }
+        // The list goes back empty, to keep its room for the next line.
+        self.line = line;
         self.y += above + below;
         if self.clamp != 0 {
             self.clamp -= 1;

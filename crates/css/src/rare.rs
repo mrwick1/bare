@@ -488,6 +488,10 @@ const CURSORS: &[&str] = &[
 /// The values of a property that has a fast path, and that the fast path does not take.
 fn common(name: &str, text: &str, side: &mut Side, emit: &mut dyn FnMut(Property, Value)) -> Option<()> {
     use Property::*;
+    // The names below. A bad value of any other name (`color: nonsense`) is not read again.
+    if !matches!(name, "text-decoration" | "text-decoration-line" | "list-style" | "list-style-type" | "cursor" | "display" | "font-style" | "word-break" | "backdrop-filter") && !(name.starts_with("border-") && name.ends_with("radius")) {
+        return None;
+    }
     let list = read(text, name.starts_with("list-style"))?;
     match name {
         "text-decoration" => {
@@ -604,7 +608,6 @@ fn common(name: &str, text: &str, side: &mut Side, emit: &mut dyn FnMut(Property
                 _ => emit(BackdropFilter, value(list, side)),
             }
         }
-        "border-image" => return None,
         _ => return None,
     }
     Some(())
