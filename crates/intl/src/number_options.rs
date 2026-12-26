@@ -6,6 +6,7 @@ use fixed_decimal::SignDisplay;
 pub const NOTATIONS: [&str; 4] = ["standard", "scientific", "engineering", "compact"];
 pub const CURRENCY_DISPLAYS: [&str; 4] = ["symbol", "narrowSymbol", "code", "name"];
 pub const SIGN_DISPLAYS: [&str; 5] = ["auto", "never", "always", "exceptZero", "negative"];
+pub const UNIT_DISPLAYS: [&str; 3] = ["short", "narrow", "long"];
 const ROUNDING_PRIORITIES: [&str; 3] = ["auto", "morePrecision", "lessPrecision"];
 const GROUPINGS: [&str; 5] = ["min2", "auto", "always", "true", "false"];
 const ROUNDING_INCREMENTS: [u16; 15] = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000];
@@ -124,6 +125,24 @@ pub trait Options {
     }
 }
 
+/// The `signDisplay` value of `f`.
+pub fn sign_name(f: &icu::NumFmt) -> &'static str {
+    SIGN_DISPLAYS[match f.sign {
+        SignDisplay::Never => 1,
+        SignDisplay::Always => 2,
+        SignDisplay::ExceptZero => 3,
+        SignDisplay::Negative => 4,
+        _ => 0,
+    }]
+}
+
+/// The `unit` value of `f`, if its style is `unit`.
+pub fn unit_name(f: &icu::NumFmt) -> Option<String> {
+    let name = |i: u8| icu::UNIT_NAMES.get(i as usize);
+    let unit = name(f.unit)?;
+    Some(name(f.per_unit).map_or_else(|| unit.to_string(), |per| format!("{unit}-per-{per}")))
+}
+
 /// The default decimal format of locale `loc`, before any option.
 #[inline]
 fn decimal(loc: u8) -> icu::NumFmt {
@@ -181,7 +200,7 @@ pub fn initialize<A: Options>(
         None if style == 3 => return Err(options.type_error("Invalid unit argument for Intl.NumberFormat() ''")),
         _ => {}
     }
-    f.unit_display = options.choice(who, "unitDisplay", &["short", "narrow", "long"])?.unwrap_or(0) as u8;
+    f.unit_display = options.choice(who, "unitDisplay", &UNIT_DISPLAYS)?.unwrap_or(0) as u8;
     f.style = [icu::Style::Decimal, icu::Style::Percent, icu::Style::Currency, icu::Style::Decimal][style];
     if style == 3 {
         let mut parts = unit.as_deref().expect("required unit").split("-per-");
