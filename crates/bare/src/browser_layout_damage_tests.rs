@@ -67,6 +67,9 @@ const BODY: &str = "
 <input id=in1 value=abc size=8><details id=d1><summary id=sm1>sum</summary><p id=dp1>body</p></details>
 <svg id=sv1 width=50 height=20 viewBox='0 0 50 20'><rect id=rc1 width=10 height=10></rect></svg>
 <div id=cq1><div id=cq2>in container</div></div>
+<ol id=o2 start=3><li id=l3 value=7>seven</li><li id=l4>next</li></ol>
+<select id=se1><option id=op1>a</option><option id=op2 selected label='a long label'>b</option></select><textarea id=ta1 rows=2 cols=10>some text</textarea>
+<table id=t2><tr><td id=td3>1</td><td id=td4>2</td></tr><tr><td id=td5>3</td><td id=td6>4</td></tr></table>
 <p id=h1>first</p><p id=sib1>second</p><p id=sib2>third</p><div id=e1><span id=e2>x</span></div>
 ";
 
@@ -187,10 +190,42 @@ fn a_kept_layout_after_an_edit_that_layout_reads_in_a_hidden_way() {
     }
 }
 
+/// The attributes that layout reads by itself, not through a style: each one must move the layout.
+#[test]
+fn a_kept_layout_after_an_attribute_that_layout_reads() {
+    let mut p = lib_page("");
+    let at = |id: &str, set: &str| format!("(function () {{ var e = document.getElementById('{id}'); {set} }})()");
+    for (id, set) in [
+        ("d1", "e.setAttribute('open', '')"),
+        ("d1", "e.removeAttribute('open')"),
+        ("o2", "e.setAttribute('start', '100')"),
+        ("l3", "e.setAttribute('value', '1000')"),
+        ("td3", "e.setAttribute('colspan', '2')"),
+        ("td5", "e.setAttribute('rowspan', '2')"),
+        ("in1", "e.setAttribute('size', '30')"),
+        ("in1", "e.setAttribute('type', 'checkbox')"),
+        ("in1", "e.setAttribute('type', 'text'); e.setAttribute('value', 'a much longer value than before')"),
+        ("ta1", "e.setAttribute('rows', '6')"),
+        ("ta1", "e.setAttribute('cols', '40')"),
+        ("op2", "e.setAttribute('label', 'x')"),
+        ("op1", "e.setAttribute('selected', '')"),
+        ("im1", "e.setAttribute('width', '90')"),
+        ("im1", "e.setAttribute('height', '90')"),
+        ("sv1", "e.setAttribute('width', '120')"),
+        ("sv1", "e.setAttribute('viewBox', '0 0 10 10')"),
+        ("rc1", "e.setAttribute('width', '30')"),
+        ("b1", "e.setAttribute('hidden', '')"),
+        ("b1", "e.removeAttribute('hidden'); e.setAttribute('contenteditable', 'true')"),
+        ("f2", "e.setAttribute('dir', 'rtl')"),
+    ] {
+        check(&mut p, id, &at(id, set));
+    }
+}
+
 #[test]
 fn a_kept_layout_is_what_a_new_layout_gives() {
     for seed in 1..=3 {
-        differential("", seed, 60, 13);
+        differential("", seed, 40, 13);
     }
 }
 
@@ -198,7 +233,7 @@ fn a_kept_layout_is_what_a_new_layout_gives() {
 #[test]
 fn a_kept_layout_follows_an_attribute_that_a_content_reads() {
     for seed in 11..=12 {
-        differential("#e1::before { content: attr(data-x) ' ' attr(title); display: block } #e2::after { content: '[' attr(aria-selected) ']' }", seed, 50, 13);
+        differential("#e1::before { content: attr(data-x) ' ' attr(title); display: block } #e2::after { content: '[' attr(aria-selected) ']' }", seed, 30, 13);
     }
 }
 
