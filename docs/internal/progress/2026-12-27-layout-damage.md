@@ -27,7 +27,7 @@ The key of `Dom::layout_shared` held `Document::style_revision`. It moves at eac
 
 ## Cost
 
-Ryzen 9 5900HX, release build with symbols, `perf stat -e instructions:u`, 3 runs for each cell. The spread is below 0.1% in each cell. Base is `2b0c4784`. A page is a list of N `li`, then 100 times (20 at 16,000) "edit row 7, read `u.offsetHeight`". Pages and scripts: `~/.cache/10wh/fix/layout-damage/`.
+archMachine (Ryzen 9 5900HX), shared with other builds, release build with symbols, `perf stat -e instructions:u`, 3 runs for each cell. The spread is below 0.1% in each cell. Base is `2b0c4784`. A page is a list of N `li`, then 100 times (20 at 16,000) "edit row 7, read `u.offsetHeight`". Pages and scripts: `~/.cache/10wh/fix/layout-damage/`.
 
 Instructions of the whole run, in millions:
 
