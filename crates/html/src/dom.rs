@@ -558,7 +558,7 @@ pub enum Mark {
     Attr { el: NodeId, name: Atom, old: Option<Span> },
     /// The text of `node` changed.
     Text { node: NodeId },
-    /// The form state of `el` changed (`set_ui`).
+    /// The form state of `el` changed (`set_ui`), or only the focus ring of it (`set_focus`).
     Ui { el: NodeId },
     /// The picture of the `<img>` `el` came or went (`set_image`), or what an animation shows on `el` moved (`set_animated`).
     Image { el: NodeId },
@@ -1358,6 +1358,10 @@ impl Document {
     pub fn set_focus(&mut self, n: Option<NodeId>, visible: bool) -> bool {
         if self.user.focus == n && self.user.focus_visible == visible {
             return false;
+        }
+        if let Some(el) = n.filter(|_| self.user.focus == n) {
+            // Only the ring came or went. A host compares the focused elements, so it does not see this change for `:has(:focus-visible)`.
+            self.mark(Mark::Ui { el });
         }
         self.user.focus = n;
         self.user.focus_visible = visible;

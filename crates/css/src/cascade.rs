@@ -567,6 +567,8 @@ struct Reach {
     attr: HashMap<Atom, Scope, BuildHasherDefault<Fnv>>,
     /// `:link` and `:any-link` read `href`.
     link: Scope,
+    /// What the arguments of `:has()` read.
+    has: crate::has_names::HasNames,
 }
 
 impl Reach {
@@ -578,6 +580,10 @@ impl Reach {
                     Simple::Class(class) => me.class.entry(*class).or_default(),
                     Simple::Attr { name, .. } => me.attr.entry(*name).or_default(),
                     Simple::Link => &mut me.link,
+                    Simple::Has(h) => {
+                        me.has.add(h);
+                        continue;
+                    }
                     Simple::Not(args) | Simple::Is(args) => {
                         for a in args {
                             simples(me, a, at);
@@ -677,7 +683,7 @@ fn pseudo_args(selector: &Selector, mut f: impl FnMut(&[Simple])) -> Scope {
 /// Which elements a change of the attribute `name` of `el` can move in or out of a form pseudo-class (`form.rs`). `Scope::None`:
 /// none. `Own`: `el` only. `Subtree`: `el` and the elements inside it. `None`: others too (the radio group, the default button of a
 /// form, the options of a `select`).
-fn form_reach(doc: &Document, el: NodeId, name: &str) -> Option<Scope> {
+pub(crate) fn form_reach(doc: &Document, el: NodeId, name: &str) -> Option<Scope> {
     let is = |tags: &[&str]| tags.iter().any(|t| doc.is_html(el, t));
     Some(match name {
         // `:read-write` of the elements inside reads it.
@@ -693,6 +699,12 @@ fn form_reach(doc: &Document, el: NodeId, name: &str) -> Option<Scope> {
         "type" | "checked" | "selected" => return None,
         _ => Scope::None,
     })
+}
+
+/// The classes that are in only one of two `class` values.
+pub(crate) fn changed_classes<'a>(old: &'a str, new: &'a str) -> impl Iterator<Item = &'a str> {
+    let missing = |from: &'a str, list: &'a str| from.split_ascii_whitespace().filter(move |c| !list.split_ascii_whitespace().any(|n| n == *c));
+    missing(old, new).chain(missing(new, old))
 }
 
 /// Is `el` a radio button? Its checkedness and its `name` move its group in or out of `:indeterminate`.
@@ -731,8 +743,10 @@ pub struct Scopes {
     pub structure: Scope,
     /// `:empty`: the children of the element.
     pub empty: Scope,
-    /// `:has()`: the elements below the element (`Siblings`: also after it). A change there restyles the ancestors of the change.
+    /// `:has()`: the elements below the element (`Siblings`: also after it or above it). A change there restyles the ancestors of the change.
     pub has: Scope,
+    /// The user states that an argument of `:has()` reads (`selector::USES_*`). See `RuleSet::has_user_roots`.
+    pub has_user: u8,
 }
 
 impl Scopes {
@@ -773,9 +787,10 @@ impl Scopes {
                     Simple::Id(_) | Simple::Class(_) | Simple::Attr { .. } | Simple::Link => &mut me.attr,
                     Simple::FirstChild | Simple::LastChild | Simple::OnlyChild | Simple::Nth(_) => &mut me.structure,
                     Simple::Empty => &mut me.empty,
-                    // `roots` restyles the ancestors of any change, so what the arguments read needs no scope of its own.
+                    // `roots` restyles the ancestors of a change that the arguments read (`Reach::has`), so it needs no scope of its own.
                     Simple::Has(h) => {
-                        me.has = me.has.max(if h.sibling { Scope::Siblings } else { at });
+                        me.has = me.has.max(if h.sibling || crate::has_names::reads_above(h) { Scope::Siblings } else { at });
+                        me.has_user |= h.args.iter().flatten().fold(0, |f, c| f | crate::selector::flags_of(&c.simples));
                         continue;
                     }
                     Simple::Not(args) | Simple::Is(args) => {
@@ -936,11 +951,21 @@ impl RuleSet {
             Scopes::at(sc.empty, parent, doc, out);
         };
         out.extend(slot_host(doc, mark).map(|h| (h, true)));
-        if sc.has != Scope::None {
+        // An unlinked element can have changed after the unlink: the mark of that change does not lead to the ancestors that it had. So with `Own`
+        // each unlink counts.
+        if sc.has != Scope::None && (sc.has == Scope::Own && matches!(mark, Mark::Unlink { .. }) || self.reach().has.read(doc, mark)) {
             // `:has()` reads the elements below the element: a change can move each ancestor of it in or out. Only a subject compound with
             // `:has()` (`Own`) keeps the restyle to the ancestors themselves.
             if sc.has != Scope::Own {
                 return false;
+            }
+            // The state of a form element that is not below the ancestors of the change can move too (a `fieldset` above, the radio group).
+            if sc.has_user & crate::selector::USES_FORM != 0 {
+                match mark {
+                    Mark::Attr { el, name, .. } if matches!(form_reach(doc, el, doc.atom_str(name)), None | Some(Scope::Subtree)) => return !Self::connected(doc, el),
+                    Mark::Ui { el } if radio(doc, el) => return !Self::connected(doc, el),
+                    _ => {}
+                }
             }
             let at = match mark {
                 Mark::Link { parent, .. } | Mark::Unlink { parent, .. } => Some(parent),
@@ -968,13 +993,7 @@ impl RuleSet {
                     return true;
                 }
                 let named = |list: &[&str]| list.iter().any(|&n| doc.find_atom(n) == Some(name));
-                let r = self.reach.get_or_init(|| {
-                    let mut r = Reach::default();
-                    for e in &self.entries {
-                        r.add(&e.selector);
-                    }
-                    r
-                });
+                let r = self.reach();
                 let mut scope = r.attr.get(&name).copied().unwrap_or_default();
                 if sc.form != Scope::None {
                     // The elements whose form state changes, and then what the selectors that read it reach from them.
@@ -997,8 +1016,7 @@ impl RuleSet {
                 let (old, new) = (old.unwrap_or(""), new.unwrap_or(""));
                 if name == Atom::CLASS {
                     // Only the classes that were added or removed.
-                    let (old, new) = (|| old.split_ascii_whitespace(), || new.split_ascii_whitespace());
-                    for c in old().filter(|c| !new().any(|n| n == *c)).chain(new().filter(|c| !old().any(|o| o == *c))) {
+                    for c in changed_classes(old, new) {
                         if let Some(class) = doc.class_lookup(c) {
                             scope = scope.max(r.class.get(&class).copied().unwrap_or_default());
                         }
@@ -1024,6 +1042,26 @@ impl RuleSet {
             Mark::Container { el } => out.push((el, true)),
         }
         true
+    }
+
+    fn reach(&self) -> &Reach {
+        self.reach.get_or_init(|| {
+            let mut r = Reach::default();
+            for e in &self.entries {
+                r.add(&e.selector);
+            }
+            r
+        })
+    }
+
+    /// The roots for the `:has()` arguments that read the user state `uses` (`selector::USES_*`), which moved from the chain `old` to `new`
+    /// (`Scopes::user_roots`). `false`: restyle the whole page.
+    pub fn has_user_roots(&self, uses: u8, old: &[NodeId], new: &[NodeId], out: &mut Vec<(NodeId, bool)>) -> bool {
+        if self.scopes.has_user & uses == 0 || old == new {
+            return true;
+        }
+        out.extend(old.iter().chain(new).map(|&n| (n, false)));
+        self.scopes.has == Scope::Own
     }
 
     /// Is `el` in the document (also through a shadow root)?
@@ -1058,7 +1096,7 @@ impl RuleSet {
                 + b.other.as_ref().map_or(0, one)
         });
         let side = self.side.borrow();
-        let reach = self.reach.get().map_or(0, |r| slots(&r.class) + slots(&r.id) + slots(&r.attr) + r.id.keys().map(|k| k.len()).sum::<usize>());
+        let reach = self.reach.get().map_or(0, |r| slots(&r.class) + slots(&r.id) + slots(&r.attr) + r.id.keys().map(|k| k.len()).sum::<usize>() + r.has.heap_bytes());
         self.entries.capacity() * size_of::<Entry>()
             + self.entries.iter().map(|e| e.selector.heap_bytes()).sum::<usize>()
             + self.bodies.capacity() * size_of::<Body>()

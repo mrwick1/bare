@@ -660,6 +660,8 @@ mod browser_resize_tests;
 #[cfg(test)]
 mod browser_live_sites_tests;
 #[cfg(test)]
+mod browser_has_state_tests;
+#[cfg(test)]
 mod browser_resize_device_box_tests;
 #[cfg(test)]
 mod browser_geometry_tests;

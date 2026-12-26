@@ -36,6 +36,9 @@ mod rare_tests;
 pub mod rule_cache;
 pub mod shapes;
 mod scan;
+mod has_names;
+#[cfg(test)]
+mod has_names_tests;
 pub mod selector;
 #[cfg(test)]
 mod calc_infinity_tests;
