@@ -180,7 +180,7 @@ fn a_sheet_that_a_cap_drops_is_counted() {
 #[test]
 fn a_link_in_many_trees_counts_once_in_the_sheet_cap() {
     let mut b = browser("<!doctype html><html><body></body></html>");
-    b.set_external_stylesheet("a.css", vec![crate::browser_computed::SheetPart { text: "p { color: red }".into(), layer: None }]).unwrap();
+    b.set_external_stylesheet("a.css", vec![crate::browser_computed::SheetPart { text: std::rc::Rc::new("p { color: red }".into()), layer: None }]).unwrap();
     b.set_computed_limits(crate::browser_computed::ComputedLimits { max_sources: 2, ..Default::default() });
     js(&mut b, "for (let i = 0; i < 9; i++) { const h = document.createElement('x-a'); document.body.appendChild(h); h.attachShadow({ mode: 'open' }).innerHTML = '<link rel=stylesheet href=a.css><p></p>'; } getComputedStyle(document.body).color");
     assert_eq!(b.computed_stats().dropped_sheets, 0);

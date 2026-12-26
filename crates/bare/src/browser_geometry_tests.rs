@@ -124,7 +124,7 @@ fn held_elements_follow_class_id_style_and_style_text_changes() {
 }
 
 fn part(t: &str) -> SheetPart {
-    SheetPart { text: t.into(), layer: None }
+    SheetPart { text: std::rc::Rc::new(t.into()), layer: None }
 }
 
 #[test]

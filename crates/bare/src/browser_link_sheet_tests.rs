@@ -16,7 +16,7 @@ fn run(b: &mut Browser, source: &str) -> String {
 fn a_parsed_link_with_a_loaded_sheet_has_it() {
     let html = "<html><head><link id=l rel=stylesheet href='/a.css?v=1'></head><body><p>x</p></body></html>";
     let mut b = Browser::new(bare_html::tree::parse(html), BrowserLimits::default(), Default::default(), Default::default()).unwrap();
-    b.set_external_stylesheet("/a.css?v=1", vec![SheetPart { text: "p { color: red }".into(), layer: None }]).unwrap();
+    b.set_external_stylesheet("/a.css?v=1", vec![SheetPart { text: std::rc::Rc::new("p { color: red }".into()), layer: None }]).unwrap();
     b.set_pending_sheets(true);
     // Teams waits for `load` when `sheet` is null; the `load` already ran, so the wait never ends.
     // The first read of `sheet` defines the member; it must give the sheet too.

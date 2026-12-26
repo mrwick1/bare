@@ -12,7 +12,7 @@ const GATE: &str = "throw:NotSupportedError:computed style needs an external sty
 
 fn ready() -> Browser {
     let mut b = Browser::new(tree::parse(PAGE), BrowserLimits::default(), EvalLimits { max_steps: 20_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
-    b.set_external_stylesheet("a.css", vec![SheetPart { text: "#a { color: blue }".into(), layer: None }]).unwrap();
+    b.set_external_stylesheet("a.css", vec![SheetPart { text: std::rc::Rc::new("#a { color: blue }".into()), layer: None }]).unwrap();
     assert_eq!(b.style_availability().unwrap(), StyleAvailability::Ready);
     b.set_pending_sheets(true);
     b

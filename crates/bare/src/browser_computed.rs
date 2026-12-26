@@ -141,7 +141,8 @@ impl Default for ComputedLimits {
 /// One flattened piece of a supplied sheet, in cascade order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetPart {
-    pub text: String,
+    /// Shared: each plan of the sheets holds the text and does not copy it.
+    pub text: Rc<String>,
     /// `Some("x")` or `Some("x.y")` when the piece was imported into a layer, `Some("")` for an unnamed layer, else `None`.
     pub layer: Option<String>,
 }
@@ -279,13 +280,13 @@ const NO_TEXT: &str = "this computed value has no text (an unresolved value)";
 const NO_SHORT: &str = "this shorthand has no single computed text (sides differ, or it needs more than the engine keeps)";
 
 /// A sheet of a plan: its tree, its layer and its text. Equal texts share one allocation.
-pub(crate) type PlanPart = (NodeId, Option<String>, Rc<str>);
+pub(crate) type PlanPart = (NodeId, Option<String>, Rc<String>);
 
 struct Plan {
     /// The tree of the sheet (the document node, or a shadow root), its layer and its text.
     parts: Vec<PlanPart>,
     /// The texts of `parts`, by `cascade::text_key`: the same text is one allocation, and counts once in the caps of the bytes and of the sheets.
-    texts: HashMap<u64, Vec<Rc<str>>>,
+    texts: HashMap<u64, Vec<Rc<String>>>,
     distinct: usize,
     dropped: u64,
     /// Does the page have shadow trees: then equal texts are found and shared.
@@ -514,11 +515,11 @@ impl<E: Eng> Dom<E> {
         let (pending_ok, bound) = (self.computed.pending_ok.get(), self.computed.bound.borrow());
         // With `record`: the links of this plan, and the bindings that change.
         let (mut seen, mut changes) = (Vec::new(), Vec::new());
-        fn add<E: Eng>(d: &Dom<E>, p: &mut Plan, scope: NodeId, layer: Option<String>, text: &str) -> R<E, ()> {
+        fn add<E: Eng>(d: &Dom<E>, p: &mut Plan, scope: NodeId, layer: Option<String>, text: Rc<String>) -> R<E, ()> {
             let l = d.computed.lim.get();
             // Only a page with shadow trees repeats texts: the other pages pay for no key.
-            let h = if p.share { cascade::text_key(text) } else { 0 };
-            let text = match p.share.then(|| p.texts.get(&h)).flatten().and_then(|v| v.iter().find(|t| &***t == text)) {
+            let h = if p.share { cascade::text_key(&text) } else { 0 };
+            let text = match p.share.then(|| p.texts.get(&h)).flatten().and_then(|v| v.iter().find(|t| **t == text)) {
                 Some(t) => t.clone(),
                 None if text.len() > l.max_sheet_bytes.saturating_sub(p.bytes) || p.distinct >= l.max_sources => {
                     p.dropped += 1;
@@ -527,11 +528,10 @@ impl<E: Eng> Dom<E> {
                 None => {
                     p.bytes += text.len();
                     p.distinct += 1;
-                    let t: Rc<str> = text.into();
                     if p.share {
-                        p.texts.entry(h).or_default().push(t.clone());
+                        p.texts.entry(h).or_default().push(text.clone());
                     }
-                    t
+                    text
                 }
             };
             if p.parts.len() >= l.max_occurrences {
@@ -559,7 +559,7 @@ impl<E: Eng> Dom<E> {
                             match ext.get(&imp.href) {
                                 Some(parts) => {
                                     for part in parts {
-                                        add(self, &mut p, scope, join_layer(imp.layer.as_deref(), part.layer.as_deref()), &part.text)?;
+                                        add(self, &mut p, scope, join_layer(imp.layer.as_deref(), part.layer.as_deref()), part.text.clone())?;
                                     }
                                 }
                                 None => {
@@ -569,8 +569,8 @@ impl<E: Eng> Dom<E> {
                             }
                         }
                     }
-                    let before = p.parts.len();
-                    add(self, &mut p, scope, None, &text)?;
+                    let (before, text) = (p.parts.len(), Rc::new(text));
+                    add(self, &mut p, scope, None, text.clone())?;
                     if p.parts.len() > before
                         && let Some(inputs) = crate::browser_cssom::sheet_inputs(self, doc, el, &text)
                     {
@@ -584,7 +584,7 @@ impl<E: Eng> Dom<E> {
                 Source::Link(href) => match ext.get(&href) {
                     Some(parts) => {
                         for part in parts {
-                            add(self, &mut p, scope, part.layer.clone(), &part.text)?;
+                            add(self, &mut p, scope, part.layer.clone(), part.text.clone())?;
                         }
                         if record {
                             seen.push(el);
@@ -600,7 +600,7 @@ impl<E: Eng> Dom<E> {
                         match old.and_then(|k| ext.get(k)) {
                             Some(parts) => {
                                 for part in parts {
-                                    add(self, &mut p, scope, part.layer.clone(), &part.text)?;
+                                    add(self, &mut p, scope, part.layer.clone(), part.text.clone())?;
                                 }
                             }
                             // The link had a sheet that is gone, or its `media` was off at the last pass (Chrome loaded it before).
@@ -619,11 +619,11 @@ impl<E: Eng> Dom<E> {
         let mut adopted = Vec::new();
         crate::browser_cssom::adopted(self, &mut adopted);
         for (scope, text) in adopted {
-            add(self, &mut p, scope, None, &text)?;
+            add(self, &mut p, scope, None, Rc::new(text))?;
         }
         let registered: String = self.computed.registered.borrow().iter().map(|r| r.1.as_str()).collect();
         if !registered.is_empty() {
-            add(self, &mut p, doc.root(), None, &registered)?;
+            add(self, &mut p, doc.root(), None, Rc::new(registered))?;
         }
         drop(bound);
         self.computed.dropped.set(p.dropped);
@@ -761,7 +761,7 @@ impl<E: Eng> Dom<E> {
                 let root = doc.root();
                 // The rules of a list that has no shadow tree sheet and no retained CSSOM input depend on the list and the window only.
                 let share = !self.style.has_pending.get() && plan.inputs.is_none() && plan.parts.iter().all(|p| p.0 == root);
-                let parts: Vec<Part<'_>> = if share { plan.parts.iter().map(|p| (p.1.as_deref(), &*p.2)).collect() } else { Vec::new() };
+                let parts: Vec<Part<'_>> = if share { plan.parts.iter().map(|p| (p.1.as_deref(), p.2.as_str())).collect() } else { Vec::new() };
                 let key = share.then(|| rule_cache::key(vp, &parts));
                 let rules = match key.and_then(|k| rule_cache::lookup_key(k, vp, &parts)) {
                     Some(rules) => {
