@@ -461,7 +461,7 @@ fn a_computed_object_keeps_a_detached_element_and_a_reused_key_answers_for_its_n
 use crate::browser_computed::{SheetPart, StyleAvailability};
 
 fn part(text: &str) -> SheetPart {
-    SheetPart { text: text.into(), layer: None }
+    SheetPart { text: std::rc::Rc::new(text.into()), layer: None }
 }
 
 fn missing(b: &Browser) -> Vec<String> {
@@ -495,7 +495,7 @@ fn external_sheets_are_ordered_and_missing_ones_are_gated() {
     b.set_external_stylesheet("a.css", vec![part("#a { color: red; display: inline }")]).unwrap();
     assert_eq!(js(&mut b, "cs.display"), "inline");
     // A layered part loses to an unlayered rule, whatever the order.
-    b.set_external_stylesheet("b.css", vec![SheetPart { text: "#a { color: blue }".into(), layer: Some("x".into()) }]).unwrap();
+    b.set_external_stylesheet("b.css", vec![SheetPart { text: std::rc::Rc::new("#a { color: blue }".into()), layer: Some("x".into()) }]).unwrap();
     assert_eq!(js(&mut b, "h.appendChild(h.children[1]); cs.color"), "rgb(0, 128, 0)");
     // Removing a supplied sheet makes the link missing again, never "no rules".
     assert!(b.remove_external_stylesheet("a.css"));

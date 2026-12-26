@@ -587,6 +587,8 @@ mod browser_storage_event_tests;
 #[cfg(test)]
 mod browser_elements_tests;
 #[cfg(test)]
+mod browser_font_family_tests;
+#[cfg(test)]
 mod browser_mutation_tests;
 #[cfg(test)]
 mod browser_intersection_tests;

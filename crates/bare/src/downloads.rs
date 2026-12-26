@@ -76,7 +76,7 @@ pub struct Downloads(Arc<Mutex<Inner>>);
 
 impl Downloads {
     pub fn new(dir: PathBuf) -> Downloads {
-        Downloads(Arc::new(Mutex::new(Inner { dir, list: Vec::new(), jobs: Default::default(), waiting: Default::default(), active: 0 })))
+        Downloads(Arc::new(Mutex::new(Inner { dir: bare_os::ipc::absolute(&dir), list: Vec::new(), jobs: Default::default(), waiting: Default::default(), active: 0 })))
     }
 
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {

@@ -50,12 +50,12 @@ pub enum Face {
 impl Face {
     pub fn of(style: &ComputedStyle) -> Face {
         let bold = matches!(style.get(Property::FontWeight), Value::Number(w) if w >= 600.0);
-        match (style.get(Property::FontFamily), bold) {
-            (Value::Keyword(Keyword::Monospace), false) => Face::Mono,
-            (Value::Keyword(Keyword::Monospace), true) => Face::MonoBold,
-            (Value::Keyword(Keyword::Serif), false) => Face::Serif,
-            (Value::Keyword(Keyword::Serif), true) => Face::SerifBold,
-            (Value::Keyword(Keyword::Upright), _) => Face::Upright,
+        match (bare_css::families::generic(style.get(Property::FontFamily)), bold) {
+            (Keyword::Monospace, false) => Face::Mono,
+            (Keyword::Monospace, true) => Face::MonoBold,
+            (Keyword::Serif, false) => Face::Serif,
+            (Keyword::Serif, true) => Face::SerifBold,
+            (Keyword::Upright, _) => Face::Upright,
             (_, false) => Face::Sans,
             (_, true) => Face::SansBold,
         }

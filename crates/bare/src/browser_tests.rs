@@ -1162,8 +1162,8 @@ fn cssom_does_not_expose_flattened_imports() {
         let mut b = browser_with("<link rel=stylesheet href='/s.css'>", BrowserLimits::default());
         b.set_document_url("https://same.test/").unwrap();
         b.set_external_stylesheet("/s.css", vec![
-            crate::browser_computed::SheetPart { text: "p { color: red }".into(), layer: None },
-            crate::browser_computed::SheetPart { text: "div { color: blue }".into(), layer: None },
+            crate::browser_computed::SheetPart { text: std::rc::Rc::new("p { color: red }".into()), layer: None },
+            crate::browser_computed::SheetPart { text: std::rc::Rc::new("div { color: blue }".into()), layer: None },
         ]).unwrap();
         assert!(js(&mut b,"document.styleSheets[0].cssRules.length").starts_with("throw:NotSupportedError:CSSOM of flattened imported sheets"));
     });
