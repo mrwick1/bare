@@ -84,6 +84,8 @@ pub enum Item {
     /// The polygons in `DisplayList::points[at..at + n]` (contours apart by a NaN point), filled with the non-zero rule, or the even-odd rule
     /// when `evenodd`: a shape of an `<svg>`.
     Poly { at: u32, n: u32, color: u32, evenodd: bool },
+    /// A shape of an `<svg>`: the curves `at` to `at + n` in `DisplayList::segs`.
+    Path { at: u32, n: u32, color: u32, how: crate::svg::How },
     /// The picture `DisplayList::images[at]`, scaled to fill `r`: an `<img>`.
     Image { r: IRect, at: u32 },
     /// The gradient `DisplayList::gradients[at]` inside `r`.
@@ -148,6 +150,8 @@ pub struct DisplayList {
     pub shapes: Vec<Shape>,
     /// The points of `Item::Stroke`.
     pub points: Vec<(f32, f32)>,
+    /// The curves of `Item::Path`.
+    pub segs: Vec<crate::analytic::Seg>,
     /// The pictures of `Item::Image`. They are shared with the document: the list holds a count, not a copy.
     /// True: its pixels stay sharp (`image-rendering: pixelated`).
     pub images: Vec<(bare_html::dom::Bitmap, bool)>,
@@ -309,6 +313,7 @@ impl DisplayList {
         self.hoist.clear();
         self.shapes.clear();
         self.points.clear();
+        self.segs.clear();
         self.images.clear();
         self.layers.clear();
         self.gradients.clear();

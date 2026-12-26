@@ -2,11 +2,12 @@
 //!
 //! Skia draws a smooth line that is at most 1 px wide as a "hairline" and not as a filled outline: a curve becomes a few straight lines, and
 //! each line covers two pixels in each column (or row, when it is steep). This is a port of the parts of `SkScan_Antihair.cpp` and
-//! `SkScan_Hairline.cpp` for lines with no caps.
+//! `SkScan_Hairline.cpp`.
 //!
 //! Skia: Copyright 2011 Google Inc. Its BSD 3-clause license is `data/licenses/skia.txt`.
 
 use crate::analytic::{Pt, Seg};
+use bare_css::path::Verb;
 
 const HALF: i32 = 1 << 15;
 
@@ -103,5 +104,71 @@ pub fn draw(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
             mask.line(from, to);
             from = to;
         }
+    }
+}
+
+/// Make the ends of each open line longer by its cap (1 round, 2 square): `extend_pts`. A part that is one point becomes a short line.
+pub fn caps(path: &mut Vec<Verb>, cap: u8) {
+    if cap == 0 {
+        return;
+    }
+    let by = if cap == 2 { 0.5 } else { std::f32::consts::PI / 8.0 };
+    // Move the first point, and the ones on it, away from the next one.
+    let longer = |p: &mut [Pt], or: f32| {
+        let (n, v) = match p[1..].iter().position(|q| *q != p[0]) {
+            Some(i) => {
+                let v = (p[0].0 - p[i + 1].0, p[0].1 - p[i + 1].1);
+                let len = v.0.hypot(v.1);
+                (i + 1, (v.0 / len, v.1 / len))
+            }
+            None => (p.len() - 1, (or, 0.0)),
+        };
+        p[..n].iter_mut().for_each(|q| *q = (q.0 + v.0 * by, q.1 + v.1 * by));
+    };
+    let (mut i, mut start) = (0, (0.0, 0.0));
+    while i < path.len() {
+        if let Verb::Move(p) = path[i] {
+            start = p;
+        } else {
+            path.insert(i, Verb::Move(start));
+        }
+        let end = path[i + 1..].iter().position(|v| matches!(v, Verb::Move(_) | Verb::Close)).map_or(path.len(), |n| i + 1 + n);
+        let closed = path.get(end) == Some(&Verb::Close);
+        if closed && end == i + 1 {
+            path[end] = Verb::Line(start);
+            i = end - 1;
+            continue;
+        }
+        for (k, first) in [(i + 1, true), (end - 1, false)] {
+            if end == i + 1 {
+                break;
+            }
+            let from = path[k - 1].end().unwrap_or(start);
+            let (mut p, n) = match path[k] {
+                Verb::Line(b) => ([from, b, b, b], 2),
+                Verb::Quad(b, c) | Verb::Conic(b, c, _) => ([from, b, c, c], 3),
+                Verb::Cubic(b, c, d) => ([from, b, c, d], 4),
+                _ => continue,
+            };
+            let p = &mut p[..n];
+            if closed && p.iter().any(|q| *q != p[0]) {
+                continue;
+            }
+            if first {
+                longer(p, 1.0);
+                path[k - 1] = Verb::Move(p[0]);
+            } else {
+                p.reverse();
+                longer(p, -1.0);
+                p.reverse();
+            }
+            path[k] = match path[k] {
+                Verb::Line(_) => Verb::Line(p[1]),
+                Verb::Quad(..) => Verb::Quad(p[1], p[2]),
+                Verb::Conic(_, _, w) => Verb::Conic(p[1], p[2], w),
+                _ => Verb::Cubic(p[1], p[2], p[3]),
+            };
+        }
+        i = end + closed as usize;
     }
 }
