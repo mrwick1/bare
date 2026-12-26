@@ -31,7 +31,7 @@ So N reads cost N x F (F = fragments).
 - The logic that decides when the shared layout is kept (`browser_scroll.rs`) is not changed.
 
 ## Measurements
-Machine: this box (shared with other builds, so wall times are upper bounds). Instruction counts: `perf stat -e instructions:u`,
+Machine: archMachine (Ryzen 9 5900HX, shared with other builds, so wall times are upper bounds). Instruction counts: `perf stat -e instructions:u`,
 `bare --run`, 3 runs for each cell (spread under 0.3%). Page: N links (`a`, or `div` for the block row) and one script that reads the
 rect of each in one loop. Baseline: 2b0c4784 build; new: this branch (same flags: symbols, frame pointers).
 
