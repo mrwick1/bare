@@ -318,7 +318,7 @@ impl<E: Eng> Dom<E> {
         Ok(())
     }
 
-    fn style_set(&self, it: &mut E::Vm, el: NodeId, name: &str, value: &str, priority: &str) -> R<E, ()> {
+    pub(crate) fn style_set(&self, it: &mut E::Vm, el: NodeId, name: &str, value: &str, priority: &str) -> R<E, ()> {
         let name = key(name);
         if value.is_empty() {
             return self.style_remove(it, el, &name).map(|_| ());

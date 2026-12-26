@@ -32,7 +32,8 @@ use crate::browser_ui::{Frame, KeyInput, Mods, Pointer, UiOutcome};
 use bare_css::cascade::Change;
 use bare_css::values::Property;
 use bare_html::dom::{Document, NodeId};
-use bare_layout::font::{self, Metrics};
+use bare_layout::controls::{Vline, offset_at, wrap, x_of};
+use bare_layout::font::Metrics;
 use bare_layout::fragment::{Fragment, Kind};
 use bare_paint::canvas::{Canvas, IRect};
 use bare_paint::glyphs::Glyphs;
@@ -185,33 +186,6 @@ fn mods(m: bare_window::Mods) -> Mods {
     Mods { shift: m.shift, ctrl: m.ctrl, alt: m.alt, meta: m.meta }
 }
 
-/// Where UTF-16 offset `u` of `text` starts, in pixels from the left of the text.
-fn x_of(text: &str, u: u32, m: &Metrics) -> f32 {
-    let (mut units, mut n) = (0, 0);
-    for (c, w) in font::widths(m.face, text) {
-        if n >= u {
-            break;
-        }
-        n += c.len_utf16() as u32;
-        units += w;
-    }
-    m.px(units)
-}
-
-/// The UTF-16 offset of the boundary that is nearest to `x` pixels from the left of the text.
-fn offset_at(text: &str, x: f32, m: &Metrics) -> u32 {
-    let (mut left, mut n) = (0.0, 0);
-    for (c, w) in font::widths(m.face, text) {
-        let w = m.px(w);
-        if x < left + w / 2.0 {
-            break;
-        }
-        left += w;
-        n += c.len_utf16() as u32;
-    }
-    n
-}
-
 /// The geometry of the text of one field.
 impl Field {
     /// The field at `s` device pixels for each CSS pixel.
@@ -241,58 +215,6 @@ struct Field {
     /// The size of the content box (a textarea: without the scrollbar that layout reserves).
     w: f32,
     h: f32,
-}
-
-/// One visual line of a textarea: the UTF-16 offsets `start..end` of its text and the byte range `from..to` of the same text. A space
-/// where the line wraps stays at the end of its line. `last`: a line feed or the end of the value follows it.
-pub(crate) struct Vline {
-    start: u32,
-    end: u32,
-    from: usize,
-    to: usize,
-    last: bool,
-}
-
-impl Vline {
-    /// The caret offset in this line that is nearest to `x` pixels from its left. On a wrapped line it stays before the space that wraps.
-    fn stop(&self, text: &str, x: f32, m: &Metrics) -> u32 {
-        (self.start + offset_at(&text[self.from..self.to], x, m)).min(self.last_stop(text))
-    }
-
-    /// The last caret offset of this line: its `end`, or the one before a space that wraps.
-    fn last_stop(&self, text: &str) -> u32 {
-        self.end - (!self.last && text[self.from..self.to].ends_with(' ')) as u32
-    }
-}
-
-/// The visual lines of a textarea text: each line feed ends a line, and a line that is wider than `w` breaks after its last space that
-/// fits, or else before the character that does not fit. Each line holds at least one character.
-pub(crate) fn wrap(text: &str, w: f32, m: &Metrics) -> Vec<Vline> {
-    let mut out = Vec::new();
-    let (mut u, mut b) = (0u32, 0usize);
-    for hard in text.split('\n') {
-        let ((mut ls, mut lb), (mut cu, mut cb)) = ((u, b), (u, b));
-        let (mut x, mut brk) = (0.0, None);
-        for (c, cw) in font::widths(m.face, hard) {
-            let cw = m.px(cw);
-            // A space that does not fit hangs at the end of its line.
-            if c != ' ' && x + cw > w && cu > ls {
-                let (bu, bb) = brk.take().unwrap_or((cu, cb));
-                out.push(Vline { start: ls, end: bu, from: lb, to: bb, last: false });
-                (ls, lb) = (bu, bb);
-                x = x_of(&text[lb..cb], u32::MAX, m);
-            }
-            x += cw;
-            cu += c.len_utf16() as u32;
-            cb += c.len_utf8();
-            if c == ' ' {
-                brk = Some((cu, cb));
-            }
-        }
-        out.push(Vline { start: ls, end: cu, from: lb, to: cb, last: true });
-        (u, b) = (cu + 1, cb + 1);
-    }
-    out
 }
 
 /// How far a textarea is scrolled, after its caret may have moved: from the scroll `top` and the caret `seen` last, the new pair. The caret

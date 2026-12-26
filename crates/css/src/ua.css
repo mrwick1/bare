@@ -91,5 +91,5 @@ input[type=checkbox i], input[type=radio i] {
   background-color: transparent; appearance: checkbox;
 }
 input[type=radio i] { margin: 3px 3px 0 5px; appearance: radio }
-textarea { padding: 2px; border: 1px solid #767676; background-color: white; white-space: pre-wrap; overflow: auto; appearance: textarea }
+textarea { padding: 2px; border: 1px solid #767676; background-color: white; white-space: pre-wrap; overflow: auto; appearance: textarea; resize: both }
 select { padding: 1px 16px 1px 4px; border: 1px solid #767676; background-color: white; box-sizing: border-box; appearance: menulist }

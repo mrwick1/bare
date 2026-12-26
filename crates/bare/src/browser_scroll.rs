@@ -759,7 +759,7 @@ fn sizes<E: Eng>(d: &Dom<E>, it: &mut E::Vm, el: NodeId) -> R<E, [f32; 6]> {
         if let (Some(v), Some(st)) = (area.as_deref(), style) {
             let m = bare_layout::font::Metrics::of(st);
             let w = (out[2] - px(Property::PaddingLeft) - px(Property::PaddingRight)).max(0.0);
-            let text = crate::page::wrap(v, w, &m).len() as f32 * m.line_height(st) + px(Property::PaddingTop) + px(Property::PaddingBottom);
+            let text = bare_layout::controls::wrap(v, w, &m).len() as f32 * m.line_height(st) + px(Property::PaddingTop) + px(Property::PaddingBottom);
             out[1] = out[3].max(round(text));
         }
         out

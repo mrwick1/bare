@@ -180,10 +180,13 @@ pub(crate) struct UiState {
     pub(crate) paste_dt: Option<bare_js_api::Persistent>,
     /// The HTML drag that runs (`browser_ui/drag.rs`).
     pub(crate) drag: Option<drag::Drag>,
+    /// The drag of a `resize` grip that runs (`browser_ui/resize.rs`).
+    resize: Option<resize::Resize>,
 }
 
 mod clipboard;
 pub(crate) mod drag;
+mod resize;
 mod touch;
 
 // ------------------------------------------------------------------------------------------ getters
@@ -450,6 +453,7 @@ impl<E: Eng> Dom<E> {
             st.ui.mv = last.map_or((0.0, 0.0), |l| (p.x - l.0, p.y - l.1));
             (st.ui.capture, st.ui.hover)
         };
+        self.resize_to(it, p)?;
         self.capture_events(it, p, -1)?;
         // A captured pointer has no boundary events: the moves go to the element that holds it.
         let to = if captured.is_some() { captured } else { to };
@@ -547,7 +551,8 @@ impl<E: Eng> Dom<E> {
     pub(crate) fn ui_button(&self, it: &mut E::Vm, target: Option<NodeId>, p: &Pointer, button: u8, pressed: bool, caret: Option<u32>) -> R<E, ()> {
         self.st.borrow_mut().ui.held = p.buttons;
         if !pressed && button == 0 {
-            self.st.borrow_mut().ui.sel_drag = None;
+            let mut st = self.st.borrow_mut();
+            (st.ui.sel_drag, st.ui.resize) = (None, None);
             self.doc.borrow_mut().set_active(None);
         }
         if pressed {
@@ -577,6 +582,10 @@ impl<E: Eng> Dom<E> {
             if button == 0 && !disabled {
                 self.doc.borrow_mut().set_active(Some(t));
             }
+            if button == 0 {
+                let grip = self.grip_at(it, t, (p.x, p.y))?;
+                self.st.borrow_mut().ui.resize = grip;
+            }
             self.capture_events(it, p, b)?;
             let go = self.mouse_ev(it, t, "pointerdown", p, b, p.buttons, 0, None)?;
             self.st.borrow_mut().ui.nomouse = !go;
@@ -585,7 +594,7 @@ impl<E: Eng> Dom<E> {
             }
             // The mouse events of a press go to the holder of the capture, if a listener of `pointerdown` set one.
             let t = self.st.borrow().ui.capture.unwrap_or(t);
-            if self.mouse_ev(it, t, "mousedown", p, b, p.buttons, count, None)? && button == 0 {
+            if self.mouse_ev(it, t, "mousedown", p, b, p.buttons, count, None)? && button == 0 && self.st.borrow().ui.resize.is_none() {
                 self.focus_by_press(it, t, caret, count, (p.x, p.y))?;
             }
         } else {
@@ -1631,7 +1640,7 @@ fn line_at(text: &str, c: u32, area: bool) -> (u32, u32) {
 /// The nodes that the pointer state names.
 pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
     let u = &d.st.borrow().ui;
-    out.extend([u.hover, u.down, u.last.map(|l| l.0), u.capture, u.captured, u.sel_drag.map(|s| s.0)].into_iter().flatten());
+    out.extend([u.hover, u.down, u.last.map(|l| l.0), u.capture, u.captured, u.sel_drag.map(|s| s.0), u.resize.as_ref().map(|r| r.el)].into_iter().flatten());
     if let Some(g) = &u.drag {
         out.extend(g.nodes());
     }

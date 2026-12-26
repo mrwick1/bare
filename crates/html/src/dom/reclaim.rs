@@ -251,6 +251,9 @@ impl Document {
         self.states.retain(|&k, _| !gone(k));
         self.ui.retain(|&k, _| !gone(k));
         self.images.retain(|&k, _| !gone(k));
+        if let Some(m) = self.fitted.get_mut() {
+            m.retain(|&k, _| !gone(k));
+        }
         self.sheet_made.get_mut().retain(|n| !gone(n.index() as u32));
         self.places = Default::default();
         *self.slots.get_mut() = None;

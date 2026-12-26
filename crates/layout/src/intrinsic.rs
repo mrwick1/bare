@@ -28,8 +28,10 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
         return sizes;
     }
     // A form control with a text line has a width of its own (`controls.rs`).
-    if let Some((w, _)) = crate::controls::of(&cx.tree, node).and_then(|c| crate::controls::size(&cx.tree, node, c)) {
-        return (w, w);
+    if let Some((c, (w, _))) = crate::controls::of(&cx.tree, node).and_then(|c| Some((c, crate::controls::size(&cx.tree, node, c)?))) {
+        // The text of a textarea with `field-sizing: content` wraps.
+        let min = if c == crate::controls::Control::TextArea && crate::controls::fits(cx.tree.style(node)) { crate::controls::fitted_min(&cx.tree, node) } else { w };
+        return (min, w);
     }
     if let Some((w, h)) = crate::block::natural(cx, node) {
         let height = resolve(cx, cx.tree.style(node).get(Property::Height), None);

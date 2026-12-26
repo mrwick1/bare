@@ -389,6 +389,9 @@ fn known_name(name: &str, text: &str, important: bool, side: &mut Side, out: &mu
     if name.starts_with("background") || name.starts_with("mask") && name != "mask-type" {
         return layers(name, read(text, false)?, side, &mut emit);
     }
+    if let Some(sides) = inset_sides(name) {
+        return insets(sides, text, side, &mut emit);
+    }
     if let Some(longs) = longhands(name) {
         return shorthand(name, longs, read(text, name == "container")?, side, &mut emit);
     }
@@ -459,6 +462,109 @@ fn rewritten(name: &str, text: &str, important: bool, side: &mut Side, out: &mut
     also("grid-auto-flow", flow)?;
     also("grid-auto-rows", &auto_rows)?;
     also("grid-auto-columns", &auto_columns)
+}
+
+/// The sides that `name` sets, for a value with `anchor()`.
+fn inset_sides(name: &str) -> Option<&'static [Property]> {
+    use Property::*;
+    Some(match name {
+        "left" | "inset-inline-start" => &[Left],
+        "right" | "inset-inline-end" => &[Right],
+        "top" | "inset-block-start" => &[Top],
+        "bottom" | "inset-block-end" => &[Bottom],
+        "inset-inline" => &[Left, Right],
+        "inset-block" => &[Top, Bottom],
+        "inset" => &[Top, Right, Bottom, Left],
+        _ => return None,
+    })
+}
+
+/// `left`, `inset` and the like with an `anchor()` (CSS Anchor Positioning 1): the fast path takes all their other values. The value is a list:
+/// the `anchor()` and the lengths to add to it. Layout reads it (`block.rs`).
+fn insets(sides: &[Property], text: &str, side: &mut Side, emit: &mut dyn FnMut(Property, Value)) -> Option<()> {
+    if !text.to_ascii_lowercase().contains("anchor(") {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let (mut depth, mut from) = (0, 0);
+    for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if c.is_whitespace() && depth == 0 => {
+                if from < i {
+                    parts.push(&text[from..i]);
+                }
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() || parts.len() > sides.len() {
+        return None;
+    }
+    for (i, &p) in sides.iter().enumerate() {
+        let part = parts.get(i).or(if i == 3 { parts.get(1) } else { None }).unwrap_or(&parts[0]);
+        let mut read = Vec::new();
+        if part.to_ascii_lowercase().contains("anchor(") {
+            emit(p, value(anchored(part)?, side));
+        } else if parse_declaration(p.name(), part, false, side, &mut read) && let [d] = read[..] {
+            emit(p, d.value);
+        } else {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// `anchor(...)`, or a `calc()` of one with lengths added or taken off.
+fn anchored(text: &str) -> Option<Vec<Atom>> {
+    let inner = text.get(..5).filter(|c| c.eq_ignore_ascii_case("calc(")).and_then(|_| text[5..].strip_suffix(')'));
+    let mut out = Vec::new();
+    let (mut depth, mut from, mut minus) = (0, 0, false);
+    let text = inner.unwrap_or(text);
+    for (i, c) in text.char_indices().chain([(text.len(), '+')]) {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            // An operator has spaces around it. The end of the text closes the last term.
+            '+' | '-' if depth == 0 && (i == text.len() || text[..i].ends_with(char::is_whitespace) && text[i + 1..].starts_with(char::is_whitespace)) => {
+                let [atom] = &mut read(&text[from..i], true)?[..] else { return None };
+                match atom {
+                    Atom::Func(n, args) if &**n == "anchor" && !minus => {
+                        if !anchor_args(args) {
+                            return None;
+                        }
+                    }
+                    Atom::Len(l) if minus => {
+                        let mut lin = crate::gradient::linear(*l);
+                        lin.0 = lin.0.map(|x| -x);
+                        *l = lin.single()?;
+                    }
+                    Atom::Len(_) => {}
+                    _ => return None,
+                }
+                out.push(atom.clone());
+                (from, minus) = (i + 1, c == '-');
+            }
+            _ => {}
+        }
+    }
+    (out.iter().filter(|a| matches!(a, Atom::Func(..))).count() == 1).then_some(out)
+}
+
+/// `[--name]? && [a side or a percent]`, then a length or percent after a comma for when there is no anchor.
+fn anchor_args(args: &mut [Atom]) -> bool {
+    const SIDES: &[&str] = &["left", "right", "top", "bottom", "start", "end", "self-start", "self-end", "center", "inside", "outside"];
+    let cut = args.iter().position(|a| *a == Atom::Comma).unwrap_or(args.len());
+    let (place, rest) = args.split_at_mut(cut);
+    let (names, sides): (Vec<_>, Vec<_>) = place.iter_mut().partition(|a| a.word().starts_with("--"));
+    let mut sides = sides;
+    let good = match &mut sides[..] {
+        [a] => matches!(a, Atom::Len(Length::Percent(_))) || known(std::slice::from_mut(*a), SIDES),
+        _ => false,
+    };
+    good && names.len() <= 1 && (rest.is_empty() || matches!(rest, [_, a] if is_length(a, true, true)))
 }
 
 /// The lines of `text-decoration-line`: one word, or a keyword for two or three of them.
@@ -923,6 +1029,7 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("-webkit-hyphens", "hyphens"),
     ("-webkit-text-emphasis", "text-emphasis"),
     ("-webkit-shape-outside", "shape-outside"),
+    ("-webkit-initial-letter", "initial-letter"),
     ("-moz-tab-size", "tab-size"),
     ("-webkit-print-color-adjust", "print-color-adjust"),
     ("-webkit-text-decoration-color", "text-decoration-color"),
@@ -981,6 +1088,8 @@ pub(crate) fn group(p: Property) -> u32 {
         | FontPalette | FontStretch | FontSynthesisWeight | FontSynthesisStyle | FontSynthesisSmallCaps | FontVariantAlternates | FontVariantEastAsian | FontVariantLigatures | FontVariantNumeric | FontVariationSettings
         | TextDecorationSkipInk | CaretColor | AccentColor | ColorScheme | MathStyle | ImageOrientation | ImageRendering | PrintColorAdjust | ScrollbarColor | Resize | TouchAction | ShapeRendering | ColorInterpolation
         | AnimationTimingFunction | AnimationDirection | AnimationFillMode | AnimationPlayState | AnimationComposition | ColorInterpolationFilters | FloodColor | FloodOpacity | LightingColor | Page | BreakAfter | BreakBefore | BreakInside | ContainerName => 0,
+        // The few places that read them look at the set of the style: an anchored box, a control, a first letter.
+        PositionAnchor | FieldSizing | InitialLetter => 0,
         CounterIncrement | CounterReset | CounterSet => groups::COUNT,
         Zoom | ZoomUsed => groups::ZOOM,
         _ => groups::BOX,
@@ -1593,6 +1702,10 @@ pub(crate) static SPECS: &[Spec] = {
         s(ShapeImageThreshold, false, false, "0", Share),
         s(ShapeMargin, false, false, "0px", L(&[], false, true)),
         s(ShapeOutside, false, false, "none", F(&["none"], shape_or_image)),
+        s(AnchorName, false, false, "none", F(&["none"], anchor_names)),
+        s(PositionAnchor, false, false, "normal", F(&["normal", "auto", "none"], anchor_name)),
+        s(FieldSizing, false, false, "fixed", W(&["fixed", "content"])),
+        s(InitialLetter, false, false, "normal", F(&["normal"], initial_letter)),
         s(Zoom, false, false, "1", F(&["normal"], margin_or_percent)),
         s(ZoomUsed, true, false, "1", N(&[], 0.0)),
         // Scrolling and input.
@@ -1696,6 +1809,25 @@ pub(crate) fn paint_only(p: Property) -> bool {
         Some(s) => s.paint,
         // A scrollbar takes room.
         None => !matches!(p, Property::ScrollbarWidth | Property::LineClamp | Property::TransformOrigin),
+    }
+}
+
+fn anchor_name(l: &[Atom]) -> bool {
+    matches!(l, [a] if a.word().starts_with("--"))
+}
+
+fn anchor_names(l: &[Atom]) -> bool {
+    l.split(|a| *a == Atom::Comma).all(anchor_name)
+}
+
+/// `initial-letter: <number> [<integer> | drop | raise]?`: how many lines the letter is tall, and how many it sinks.
+fn initial_letter(l: &[Atom]) -> bool {
+    let size = |a: &Atom| matches!(a, Atom::Num(n) if *n >= 1.0);
+    match l {
+        [a] => size(a),
+        [a, Atom::Num(n)] => size(a) && *n >= 1.0 && n.fract() == 0.0,
+        [a, b] => size(a) && (b.is("drop") || b.is("raise")),
+        _ => false,
     }
 }
 

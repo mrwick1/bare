@@ -32,6 +32,7 @@
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
 
+use crate::font::Metrics;
 use bare_css::rare::groups;
 use std::borrow::Cow;
 use bare_css::cascade::{ComputedStyle, Styles};
@@ -112,6 +113,19 @@ pub struct Tree<'a> {
     // The atoms of these names, if the page has them. A page with no `<br>` has no atom for `br`.
 }
 
+/// How tall the capital letters of the built-in fonts are, for a font size of 1.
+const CAPITAL: f32 = 0.714;
+
+/// A letter with `initial-letter`: its font, the font and the height of the lines around it, how many of them it is tall, and how many it sinks.
+#[derive(Clone, Copy)]
+pub struct Initial {
+    pub m: Metrics,
+    pub around: Metrics,
+    pub line: f32,
+    pub size: f32,
+    pub sink: f32,
+}
+
 impl<'a> Tree<'a> {
     pub fn new(doc: &'a Document, styles: &'a Styles) -> Tree<'a> {
         Tree { doc, styles, br: doc.find_atom("br"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), used: styles.groups() }
@@ -150,6 +164,35 @@ impl<'a> Tree<'a> {
             return style;
         }
         self.style(node)
+    }
+
+    /// The `initial-letter` of the `::first-letter` that has the byte `at` of the text `node`. `None` for any other text, and for `normal`.
+    #[cold]
+    pub fn initial_letter(&self, node: NodeId, at: u32) -> Option<Initial> {
+        let (_, style) = self.styles.letter(node).filter(|(r, _)| r.contains(&at))?;
+        let (size, sink) = match style.pictures().find(Property::InitialLetter)? {
+            Value::Number(n) => (n, n.floor()),
+            Value::Grid(i) => match self.styles.grid(i) {
+                bare_css::grid::Grid::Rare(r) => match r.0[..] {
+                    [ref n, bare_css::rare::Atom::Num(sink)] => (n.num()?, sink),
+                    [ref n, ref w] => (n.num()?, if w.word() == "raise" { 1.0 } else { n.num()?.floor() }),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // The lines of the block around the letter.
+        let mut block = self.box_parent(node)?;
+        while self.kind(block) == Kind::Inline {
+            block = self.box_parent(block)?;
+        }
+        let own = self.style(block);
+        let around = Metrics::of(own);
+        let line = around.line_height(own);
+        // The top of the letter is at the top of the capitals of the first line, and it stands on the baseline of the last one.
+        let m = Metrics::new(((size - 1.0) * line + CAPITAL * around.size) / CAPITAL, crate::font::Face::of(style));
+        Some(Initial { m, around, line, size, sink })
     }
 
     /// The style of `::first-line` for a text in `block`: `None` when the text has a style of its own, that wins.

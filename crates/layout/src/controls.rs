@@ -19,7 +19,8 @@
 use crate::block::SCROLLBAR;
 use crate::boxes::Tree;
 use crate::font::{self, Metrics};
-use bare_css::values::Keyword;
+use bare_css::cascade::ComputedStyle;
+use bare_css::values::{Keyword, Property};
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
 
 /// The atoms of the names that controls use. A page with no `<input>` has no atom for it, so the test is one compare.
@@ -194,12 +195,142 @@ pub fn selected_text(tree: &Tree, select: NodeId) -> String {
     chosen.map(|&o| option_text(tree, o)).unwrap_or_default()
 }
 
+/// Has the control the size of its text (`field-sizing: content`)?
+pub fn fits(style: &ComputedStyle) -> bool {
+    style.pictures().find(Property::FieldSizing).is_some()
+}
+
+/// The text that gives a control with `field-sizing: content` its size: what it holds now (the host knows it, `Document::fitted_text`), else what the
+/// attributes and the children say, and the placeholder of an empty field.
+fn fitted(tree: &Tree, node: NodeId, control: Control) -> String {
+    let a = &tree.controls;
+    let get = |name: Option<Atom>| name.and_then(|at| tree.doc.attr(node, at)).unwrap_or("");
+    let live = tree.doc.fitted_text(node);
+    let text = match control {
+        Control::Select => live.unwrap_or_else(|| selected_text(tree, node)),
+        Control::TextArea => live.unwrap_or_else(|| tree.doc.children(node).filter_map(|c| if let NodeData::Text(t) = *tree.doc.data(c) { Some(tree.doc.text(t)) } else { None }).collect()),
+        _ => {
+            let v = live.unwrap_or_else(|| get(a.value).to_string());
+            if get(a.kind).eq_ignore_ascii_case("password") { "\u{2022}".repeat(v.chars().count()) } else { v }
+        }
+    };
+    if text.is_empty() && control != Control::Select { get(a.placeholder).to_string() } else { text }
+}
+
+/// The size of the content box of a control with `field-sizing: content`. An empty field has room for its caret.
+#[cold]
+fn fitted_size(tree: &Tree, node: NodeId, control: Control, m: &Metrics, line: f32) -> (f32, f32) {
+    let text = fitted(tree, node, control);
+    let w = text.split('\n').map(|l| text_width(m, l)).fold(0.0f32, f32::max);
+    match control {
+        Control::Select => (w, if options(tree, node).is_empty() { 0.0 } else { line }),
+        _ => (w.max(1.0), line * text.split('\n').count() as f32),
+    }
+}
+
+/// The widest word of a `<textarea>` with `field-sizing: content`: it gets no narrower to fit its container.
+#[cold]
+pub fn fitted_min(tree: &Tree, node: NodeId) -> f32 {
+    let m = Metrics::of(tree.style(node));
+    fitted(tree, node, Control::TextArea).split_whitespace().map(|w| text_width(&m, w)).fold(1.0, f32::max)
+}
+
+/// The height of the content box of a `<textarea>` with `field-sizing: content` that is `width` wide.
+#[cold]
+pub fn fitted_height(tree: &Tree, node: NodeId, width: f32) -> f32 {
+    let style = tree.style(node);
+    let m = Metrics::of(style);
+    wrap(&fitted(tree, node, Control::TextArea), width, &m).len() as f32 * m.line_height(style)
+}
+
+/// Where UTF-16 offset `u` of `text` starts, in pixels from the left of the text.
+pub fn x_of(text: &str, u: u32, m: &Metrics) -> f32 {
+    let (mut units, mut n) = (0, 0);
+    for (c, w) in font::widths(m.face, text) {
+        if n >= u {
+            break;
+        }
+        n += c.len_utf16() as u32;
+        units += w;
+    }
+    m.px(units)
+}
+
+/// The UTF-16 offset of the boundary that is nearest to `x` pixels from the left of the text.
+pub fn offset_at(text: &str, x: f32, m: &Metrics) -> u32 {
+    let (mut left, mut n) = (0.0, 0);
+    for (c, w) in font::widths(m.face, text) {
+        let w = m.px(w);
+        if x < left + w / 2.0 {
+            break;
+        }
+        left += w;
+        n += c.len_utf16() as u32;
+    }
+    n
+}
+
+/// One visual line of a textarea: the UTF-16 offsets `start..end` of its text and the byte range `from..to` of the same text. A space
+/// where the line wraps stays at the end of its line. `last`: a line feed or the end of the value follows it.
+pub struct Vline {
+    pub start: u32,
+    pub end: u32,
+    pub from: usize,
+    pub to: usize,
+    pub last: bool,
+}
+
+impl Vline {
+    /// The caret offset in this line that is nearest to `x` pixels from its left. On a wrapped line it stays before the space that wraps.
+    pub fn stop(&self, text: &str, x: f32, m: &Metrics) -> u32 {
+        (self.start + offset_at(&text[self.from..self.to], x, m)).min(self.last_stop(text))
+    }
+
+    /// The last caret offset of this line: its `end`, or the one before a space that wraps.
+    pub fn last_stop(&self, text: &str) -> u32 {
+        self.end - (!self.last && text[self.from..self.to].ends_with(' ')) as u32
+    }
+}
+
+/// The visual lines of a textarea text: each line feed ends a line, and a line that is wider than `w` breaks after its last space that
+/// fits, or else before the character that does not fit. Each line holds at least one character.
+pub fn wrap(text: &str, w: f32, m: &Metrics) -> Vec<Vline> {
+    let mut out = Vec::new();
+    let (mut u, mut b) = (0u32, 0usize);
+    for hard in text.split('\n') {
+        let ((mut ls, mut lb), (mut cu, mut cb)) = ((u, b), (u, b));
+        let (mut x, mut brk) = (0.0, None);
+        for (c, cw) in font::widths(m.face, hard) {
+            let cw = m.px(cw);
+            // A space that does not fit hangs at the end of its line. The sums of the same widths in another order differ a little.
+            if c != ' ' && x + cw > w + 0.01 && cu > ls {
+                let (bu, bb) = brk.take().unwrap_or((cu, cb));
+                out.push(Vline { start: ls, end: bu, from: lb, to: bb, last: false });
+                (ls, lb) = (bu, bb);
+                x = x_of(&text[lb..cb], u32::MAX, m);
+            }
+            x += cw;
+            cu += c.len_utf16() as u32;
+            cb += c.len_utf8();
+            if c == ' ' {
+                brk = Some((cu, cb));
+            }
+        }
+        out.push(Vline { start: ls, end: cu, from: lb, to: cb, last: true });
+        (u, b) = (cu + 1, cb + 1);
+    }
+    out
+}
+
 /// The size of the content box when `width` and `height` are `auto`: (width, height). `None` for a control that has no size
 /// of its own (a checkbox, a `<button>`).
 pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
     let style = tree.style(node);
     let m = Metrics::of(style);
     let line = m.line_height(style);
+    if matches!(control, Control::Field | Control::Select | Control::TextArea) && fits(style) {
+        return Some(fitted_size(tree, node, control, &m, line));
+    }
     match control {
         Control::Field => {
             let (avg, chars) = (avg_width(m.size), count(tree, node, tree.controls.size, 20) as f32);

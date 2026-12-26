@@ -300,6 +300,7 @@ impl<E: Eng> Dom<E> {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
             bare_css::generated::sync(&mut doc, styles);
         }
+        self.fit_controls(styles);
         let doc = self.doc.borrow();
         it.charge_o(doc.len() as u64)?;
         let incremental = keep.is_some();
@@ -330,6 +331,17 @@ impl<E: Eng> Dom<E> {
         self.geometry.stats.set(s);
         crate::force::layout(if incremental { "kept" } else { "full" }, t0, layout.fragments.len() as u64);
         Ok(layout)
+    }
+
+    /// Tell layout what the controls with `field-sizing: content` hold now. Only a control with a state of its own can hold another text than its
+    /// attributes and children say.
+    fn fit_controls(&self, styles: &Styles) {
+        let fits = |n: &NodeId| styles.style(*n).is_some_and(bare_layout::controls::fits);
+        let mut texts: Vec<_> = self.st.borrow().inputs.iter().filter(|(n, _)| fits(n)).filter_map(|(n, i)| Some((*n, i.value.clone()?))).collect();
+        for n in self.sel_known().into_iter().filter(fits) {
+            texts.extend(self.sel_labels(n).map(|l| (n, l.into_iter().next().unwrap_or_default())));
+        }
+        self.doc.borrow().set_fitted(texts);
     }
 
     /// The border-box size of `el` in whole CSS pixels (width, height), zero when it has no box.
