@@ -36,7 +36,13 @@ static SERIF_BOLD: &[u8] = include_bytes!("../../../data/fonts/NotoSerif-Bold-su
 static ARABIC: &[u8] = include_bytes!("../../../data/fonts/NotoSansArabic-subset.ttf");
 
 /// The face of a glyph: 0 Mono regular, 1 Mono bold, 2 symbols, 3 Arabic, 4 Sans regular, 5 Sans bold, 6 Serif regular, 7 Serif bold, 8 Malayalam regular, 9 Malayalam bold.
-pub type FaceId = u8;
+///
+/// A web face is `WEB + n` for the instance number `n` of the page (`bare_layout::web`). The cache key has 9 bits for it (4 bits at 4 and
+/// 5 bits at 27), so `web::MAX_INSTANCES` fit.
+pub type FaceId = u16;
+
+/// The first face id of a web instance.
+pub const WEB: FaceId = 16;
 
 /// How many places a glyph can take between two pixels. Skia uses 4 as well.
 pub const SUBPIXELS: f32 = 4.0;
@@ -120,18 +126,44 @@ pub struct Glyphs {
     masks: Vec<u8>,
     /// `SLANT` while text with `font-style: italic` is drawn, else 0. It is a part of the key of a mask.
     slant: u64,
+    /// `HEAVY` while a face with no bold is drawn heavier. It is a part of the key of a mask.
+    bold: u64,
     /// How bright the text is, 0 to 7, at `INK`. It is a part of the key of a mask.
     ink: u64,
+    /// The set of web instances that the masks are of (`bare_layout::web::generation`).
+    web: u32,
 }
 
 /// The bit of the key of a mask that is slanted.
-const SLANT: u64 = 1 << 24;
+const SLANT: u64 = 1 << 2;
+/// The bit of the key of a mask that is emboldened.
+const HEAVY: u64 = 1 << 3;
 /// Where the brightness of the text is in the key of a mask: three bits.
-const INK: u32 = 25;
+const INK: u32 = 24;
 /// How far a slanted letter leans: a quarter of its height, as Chrome does for a face with no italic.
 pub const LEAN: f32 = 0.25;
 
 impl Glyphs {
+    /// Are the next letters slanted?
+    pub fn leaning(&self) -> bool {
+        self.slant != 0
+    }
+
+    /// Before text of a web face: the masks of another set of faces go, as the numbers of the instances start again with each set.
+    pub fn web_faces(&mut self) {
+        let now = bare_layout::web::generation();
+        if self.web != now {
+            self.web = now;
+            self.entries.clear();
+            self.masks.clear();
+        }
+    }
+
+    /// Draw the next letters with a heavier outline, or not (`synthetic_bold`).
+    pub fn embolden(&mut self, on: bool) {
+        self.bold = if on { HEAVY } else { 0 };
+    }
+
     /// Draw the next letters slanted, or not. The faces have no italic.
     pub fn lean(&mut self, on: bool) {
         self.slant = if on { SLANT } else { 0 };
@@ -139,7 +171,11 @@ impl Glyphs {
 
     /// The next letters have this color. The mask depends on how bright it is, as in Chrome (`contrast`).
     pub fn color(&mut self, color: u32) {
-        let [b, g, r, _] = color.to_le_bytes().map(u32::from);
+        // Three bits of each channel, spread over 0 to 255 again: Skia does this first (`SkMaskGamma::CanonicalColor`).
+        let [b, g, r, _] = color.to_le_bytes().map(|c| {
+            let c = c as u32 >> 5;
+            c << 5 | c << 2 | c >> 1
+        });
         self.ink = (((r * 54 + g * 183 + b * 19) >> 8 >> 5) as u64) << INK;
     }
 
@@ -148,7 +184,9 @@ impl Glyphs {
             faces: [Face::new(REGULAR), Face::new(BOLD), Face::new(SYMBOLS)],
             sans: [Face::new(SANS_REGULAR), Face::new(SANS_BOLD)],
             slant: 0,
+            bold: 0,
             ink: 0,
+            web: 0,
             entries: HashMap::default(), masks: Vec::new() }
     }
 
@@ -167,6 +205,7 @@ impl Glyphs {
     /// The glyph 0 is the "missing" glyph: no face has an outline for it.
     pub fn glyph(&self, face: bare_layout::font::Face, c: char) -> (FaceId, u16) {
         use bare_layout::font::Face as F;
+        let face = face.built_in();
         let main: FaceId = match face {
             F::Mono => 0,
             F::MonoBold => 1,
@@ -174,6 +213,7 @@ impl Glyphs {
             F::SansBold => 5,
             F::Serif => 6,
             F::SerifBold => 7,
+            _ => 4,
         };
         let font = self.font(main);
         let id = match c as usize {
@@ -208,7 +248,7 @@ impl Glyphs {
 
     /// The mask of a glyph at `size` pixels and a place `sub` quarters of a pixel right of a whole pixel. Made on the first call.
     pub fn get(&mut self, face: FaceId, id: u16, size: f32, sub: u8) -> Entry {
-        let key = (size.to_bits() as u64) << 32 | (id as u64) << 8 | (face as u64) << 4 | sub as u64 | self.slant | self.ink;
+        let key = (size.to_bits() as u64) << 32 | (face as u64 >> 4) << 27 | (id as u64) << 8 | (face as u64 & 15) << 4 | sub as u64 | self.slant | self.bold | self.ink;
         if let Some(&e) = self.entries.get(&key) {
             return e;
         }
@@ -222,6 +262,9 @@ impl Glyphs {
     }
 
     fn fill(&mut self, face: FaceId, id: u16, size: f32, sub: u8) -> Entry {
+        if face >= WEB {
+            return self.fill_web(face - WEB, id, size, sub);
+        }
         // Not `self.font(face)`: that would borrow all of `self`, and `masks` changes below.
         let face = match face {
             3 => arabic_face(),
@@ -234,14 +277,14 @@ impl Glyphs {
         let none = Entry { at, w: 0, h: 0, left: 0, top: 0 };
         // A space has no outline.
         let Some(outline) = face.font.outline(GlyphId(id)) else { return none };
-        let k = size / face.font.units_per_em().unwrap_or(1000.0);
+        let k = bare_layout::font::lu(size) / face.font.units_per_em().unwrap_or(1000.0);
         let lean = if self.slant == 0 { 0.0 } else { LEAN };
         let dx = sub as f32 / SUBPIXELS;
         // Chrome gets a point from FreeType in 1/64 pixel. The end of a curve that is halfway between two control points is not in the
         // font file: it is halfway between the rounded ones.
         let to = |p: ab_glyph::Point| {
             let (x, y) = ((p.x * k * 64.0).round(), (p.y * k * 64.0).round());
-            ((x + (y * lean).round()) / 64.0 + dx, -y / 64.0)
+            (x / 64.0, -y / 64.0)
         };
         let mut segs: Vec<Seg> = outline.curves.iter().map(|c| match *c {
             OutlineCurve::Line(a, b) => Seg::Line(to(a), to(b)),
@@ -265,6 +308,8 @@ impl Glyphs {
                 if let Seg::Quad(start, ..) = &mut segs[next] { *start = mid; }
             }
         }
+        // A slanted letter leans after the points are rounded: its points are not on the 1/64 grid.
+        segs.iter_mut().for_each(|s| s.each(|p| p.0 += dx - p.1 * lean));
         let Some([x0, y0, x1, y1]) = analytic::bounds(&segs) else { return none };
         // A glyph of 10,000 px (the biggest font size) would make a mask of 100 MB: draw nothing at that size.
         let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
@@ -272,7 +317,7 @@ impl Glyphs {
             return none;
         }
         for s in &mut segs {
-            s.shift(-x0, -y0);
+            s.each(|p| *p = (p.0 - x0, p.1 - y0));
         }
         self.masks.resize(self.masks.len() + w * h, 0);
         let mask = &mut self.masks[at as usize..];
@@ -282,6 +327,76 @@ impl Glyphs {
             *c = table[*c as usize];
         }
         Entry { at, w: w as u16, h: h as u16, left: x0 as i16, top: y0 as i16 }
+    }
+
+    /// The mask of a glyph of the web instance `n`, filled as a built-in glyph is (`analytic::fill`). The file is read from the set of the
+    /// page on each miss: `FontRef` borrows it, and the parse reads only the table directory, so no copy of a file of up to 16 MiB is kept here.
+    fn fill_web(&mut self, n: FaceId, id: u16, size: f32, sub: u8) -> Entry {
+        let at = self.masks.len() as u32;
+        let empty = Entry { at, w: 0, h: 0, left: 0, top: 0 };
+        let (slant, bold) = (self.slant != 0, self.bold != 0);
+        let table = contrast((self.ink >> INK) as usize);
+        let masks = &mut self.masks;
+        bare_layout::web::instance_of(n, |inst, bytes| {
+            use ab_glyph::VariableFont;
+            let Ok(mut font) = FontRef::try_from_slice(bytes) else { return empty };
+            for (tag, v) in &inst.coords {
+                font.set_variation(tag, *v);
+            }
+            let Some(upem) = font.units_per_em() else { return empty };
+            let Some(outline) = font.outline(GlyphId(id)) else { return empty };
+            let k = bare_layout::font::lu(size) * inst.adjust / upem;
+            let to = |p: ab_glyph::Point| (((p.x * k * 64.0).round()) / 64.0, -((p.y * k * 64.0).round()) / 64.0);
+            let base: Vec<Seg> = outline.curves.iter().map(|c| match *c {
+                OutlineCurve::Line(a, b) => Seg::Line(to(a), to(b)),
+                OutlineCurve::Quad(a, b, c) => Seg::Quad(to(a), to(b), to(c)),
+                OutlineCurve::Cubic(a, b, c, d) => Seg::Cubic(to(a), to(b), to(c), to(d)),
+            }).collect();
+            // Skia grows the outline by `extra` / 2 on each side: `extra` is 1/32 of the size up to 9 px and 1/24 from 36 px. The copies
+            // of the outline that are moved by that much, and drawn over each other, make the heavier outline.
+            let r = if bold { size * (1.0 / 32.0 + (size.clamp(9.0, 36.0) - 9.0) / 27.0 * (1.0 / 24.0 - 1.0 / 32.0)) / 2.0 } else { 0.0 };
+            let d = r * 0.7;
+            let shifts: &[(f32, f32)] = if bold { &[(0.0, 0.0), (-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r), (-d, -d), (d, -d), (-d, d), (d, d)] } else { &[(0.0, 0.0)] };
+            let lean = if slant { LEAN } else { 0.0 };
+            let dx = sub as f32 / SUBPIXELS;
+            let copies: Vec<Vec<Seg>> = shifts.iter().map(|&(sx, sy)| {
+                let mut segs = base.clone();
+                segs.iter_mut().for_each(|s| s.each(|p| *p = (p.0 + dx + sx - p.1 * lean, p.1 + sy)));
+                segs
+            }).collect();
+            let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for c in &copies {
+                if let Some(c) = analytic::bounds(c) {
+                    b = [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[2]), b[3].max(c[3])];
+                }
+            }
+            if b[0] > b[2] {
+                return empty;
+            }
+            let [x0, y0, x1, y1] = b;
+            let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+            if w > analytic::MAX_SIDE || h > analytic::MAX_SIDE || w * h > 1 << 20 {
+                return empty;
+            }
+            masks.resize(masks.len() + w * h, 0);
+            let mask = &mut masks[at as usize..];
+            let mut part = vec![0u8; if copies.len() > 1 { w * h } else { 0 }];
+            for mut segs in copies {
+                segs.iter_mut().for_each(|s| s.each(|p| *p = (p.0 - x0, p.1 - y0)));
+                if part.is_empty() {
+                    analytic::fill(&segs, mask, w, h);
+                } else {
+                    part.fill(0);
+                    analytic::fill(&segs, &mut part, w, h);
+                    mask.iter_mut().zip(&part).for_each(|(m, p)| *m = (*m).max(*p));
+                }
+            }
+            for c in mask.iter_mut() {
+                *c = table[*c as usize];
+            }
+            Entry { at, w: w as u16, h: h as u16, left: x0 as i16, top: y0 as i16 }
+        })
+        .unwrap_or(empty)
     }
 
     pub fn mask(&self, e: Entry) -> &[u8] {
@@ -328,13 +443,74 @@ fn contrast(ink: usize) -> &'static [u8; 256] {
     })
 }
 
+/// The first and the last x, from the pen, where the letter `c` meets the rows `band` (y down from the baseline): an underline leaves a gap there.
+/// The points of the outline in the band count, and the places where the outline crosses its two edges, as in Skia (`calculate_path_gap`).
+/// The answers are kept: a page asks for the same few letters.
+pub fn gap(face: bare_layout::font::Face, c: char, size: f32, slant: bool, band: (f32, f32)) -> Option<(f32, f32)> {
+    type Key = (bare_layout::font::Face, char, u32, bool, u32, u32);
+    thread_local!(static GAPS: std::cell::RefCell<HashMap<Key, Option<(f32, f32)>>> = Default::default());
+    GAPS.with_borrow_mut(|gaps| {
+        if gaps.len() > 4096 {
+            gaps.clear();
+        }
+        *gaps.entry((face, c, size.to_bits(), slant, band.0.to_bits(), band.1.to_bits())).or_insert_with(|| {
+            let (mut x0, mut x1) = (f32::MAX, f32::MIN);
+            let mut add = |x: f32| (x0, x1) = (x0.min(x), x1.max(x));
+            let g = shared();
+            let (id, glyph) = g.glyph(face, c);
+            let font = &g.font(id).font;
+            let k = bare_layout::font::lu(size) / font.units_per_em().unwrap_or(1000.0);
+            let lean = if slant { LEAN } else { 0.0 };
+            let to = |p: ab_glyph::Point| ((p.x + p.y * lean) * k, -p.y * k);
+            for curve in font.outline(GlyphId(glyph))?.curves {
+                // The points, and x and y as polynomials of the third degree.
+                let (points, n) = match curve {
+                    OutlineCurve::Line(a, b) => ([to(a), to(b), (0.0, 0.0), (0.0, 0.0)], 2),
+                    OutlineCurve::Quad(a, b, c) => ([to(a), to(b), to(c), (0.0, 0.0)], 3),
+                    OutlineCurve::Cubic(a, b, c, d) => ([to(a), to(b), to(c), to(d)], 4),
+                };
+                let points = &points[..n];
+                points.iter().filter(|p| band.0 < p.1 && p.1 < band.1).for_each(|p| add(p.0));
+                let at = |t: f32| {
+                    let mut p = [(0.0, 0.0); 4];
+                    p[..n].copy_from_slice(points);
+                    for end in (1..n).rev() {
+                        for i in 0..end {
+                            p[i] = (p[i].0 + (p[i + 1].0 - p[i].0) * t, p[i].1 + (p[i + 1].1 - p[i].1) * t);
+                        }
+                    }
+                    p[0]
+                };
+                // A line crosses in one place. A curve is cut in short lines.
+                let steps = if n == 2 { 1 } else { 16 };
+                let mut from = points[0];
+                for i in 1..=steps {
+                    let end = at(i as f32 / steps as f32);
+                    for y in [band.0, band.1] {
+                        let t = (y - from.1) / (end.1 - from.1);
+                        if (0.0..1.0).contains(&t) {
+                            add(from.0 + t * (end.0 - from.0));
+                        }
+                    }
+                    from = end;
+                }
+            }
+            (x0 < x1).then_some((x0, x1))
+        })
+    })
+}
+
+/// The faces for a letter that is drawn from its outline. They are read on the first call: a page with no such text never pays for them.
+fn shared() -> &'static Glyphs {
+    static SHARED: std::sync::OnceLock<Glyphs> = std::sync::OnceLock::new();
+    SHARED.get_or_init(Glyphs::new)
+}
+
 /// Add the outline of the letter `c` to `out` as contours (apart by a NaN point), each curve cut in `steps` lines. A point goes through `to`,
-/// given in ems from the pen, with y down. A letter with no outline (a space) adds nothing. Rotated SVG text draws with this. The faces are
-/// read on the first call: a page with no such text never pays for them.
+/// given in ems from the pen, with y down. A letter with no outline (a space) adds nothing. Rotated SVG text draws with this.
 pub fn flatten(face: bare_layout::font::Face, c: char, steps: usize, to: impl Fn(f32, f32) -> (f32, f32), out: &mut Vec<(f32, f32)>) {
     use ab_glyph::{OutlineCurve as C, Point};
-    static SHARED: std::sync::OnceLock<Glyphs> = std::sync::OnceLock::new();
-    let g = SHARED.get_or_init(Glyphs::new);
+    let g = shared();
     let (id, glyph) = g.glyph(face, c);
     let font = &g.font(id).font;
     let Some(outline) = font.outline(GlyphId(glyph)) else { return };
