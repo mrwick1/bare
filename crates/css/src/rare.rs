@@ -749,6 +749,9 @@ fn layers(name: &str, list: Vec<Atom>, side: &mut Side, emit: &mut dyn FnMut(Pro
         "position-x" => &[1],
         "position-y" => &[2],
         "size" => &[3, 4],
+        // Not CSS: the names of the two halves, which `cssText` and `item()` write.
+        "size-x" => &[3],
+        "size-y" => &[4],
         "repeat" => &[5],
         _ => return None,
     };
@@ -778,7 +781,12 @@ fn layers(name: &str, list: Vec<Atom>, side: &mut Side, emit: &mut dyn FnMut(Pro
                     put(3, vec![x], first);
                     put(4, vec![y], first);
                 }
-                _ => put(5, layer_repeat(l)?, first),
+                [k @ (3 | 4)] if l.len() == 1 => {
+                    let [x, _] = layer_size(l)?;
+                    put(*k, vec![x], first);
+                }
+                [5] => put(5, layer_repeat(l)?, first),
+                _ => return None,
             }
             continue;
         }
@@ -922,6 +930,9 @@ pub const ALIASES: &[(&str, &str)] = &[
 
 /// The name of the property that `name` stands for: `name` itself for nearly all of them.
 pub fn alias(name: &str) -> &str {
+    if !name.starts_with('-') && !name.starts_with("page-") {
+        return name;
+    }
     ALIASES.iter().find(|a| a.0 == name).map_or(name, |a| a.1)
 }
 

@@ -284,6 +284,26 @@ fn frac(x: f32) -> f32 {
     if f < 0.0 { f + 1.0 } else { f }
 }
 
+/// The pixels of `css` over a box of `size` pixels, for a picture that is cut in parts (`border-image`).
+pub(crate) fn raster(css: &Css, size: (u32, u32), current: Color) -> Vec<u32> {
+    let mut ramp = Vec::new();
+    let g = Paint::new(css, size, (0, 0), (false, false), current, &mut ramp);
+    let mut k = 0;
+    let mut out = Vec::with_capacity(size.0 as usize * size.1 as usize);
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            let (u, v) = (x as f32 + 0.5, y as f32 + 0.5);
+            let t = match g.field {
+                Field::Line { a, b, c } => u * a + v * b + c,
+                Field::Round { cx, cy, kx, ky } => ((u - cx) * kx).hypot((v - cy) * ky),
+                Field::Turn { cx, cy, from } => frac(turns(u - cx, v - cy) - from),
+            };
+            out.push(color_at(&ramp, g.period, t, &mut k));
+        }
+    }
+    out
+}
+
 /// The most colors of a strip (256 KiB).
 const MAX_STRIP: f32 = 65536.0;
 

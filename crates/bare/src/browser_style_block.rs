@@ -244,6 +244,12 @@ fn texts<'a, E: Eng>(d: &'a Decl, charge: Charge<E>) -> F<Texts<'a>, E> {
         };
         list.push((x.property, t));
     }
+    // A short form of the shorthand (`text-decoration: none`) says nothing of the other longhands: they start again.
+    for p in owned(d) {
+        if !out.iter().any(|x| x.property == p) {
+            list.push((p, Some(Cow::Borrowed("initial"))));
+        }
+    }
     Ok(list)
 }
 

@@ -36,6 +36,7 @@ use crate::canvas::{IRect, Shape};
 use bare_css::cascade::{ComputedStyle, Styles};
 use bare_css::color::Color;
 use bare_css::values::{Keyword, Length, Property, Value};
+
 use bare_html::dom::{Document, NodeData, NodeId};
 use bare_layout::boxes::{self, Kind, Tree};
 use bare_layout::controls::{self, Control};
@@ -43,6 +44,16 @@ use bare_layout::fragment::{Fragment, Kind as FragmentKind, Layout};
 use bare_layout::scroll::Areas;
 use bare_layout::font::{self, Face, Metrics};
 use bare_layout::text::{self, Transform, WhiteSpace};
+
+mod backgrounds;
+mod effects;
+mod frames;
+mod ink;
+
+use backgrounds::{Boxed, layered};
+use bare_css::cascade::Pictures;
+use effects::{Open, icon};
+pub(crate) use effects::{clip_shape, unit};
 
 /// One thing to draw.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -185,8 +196,10 @@ struct Page {
     flex: bool,
     /// The page has an `<input>`, `<select>`, `<textarea>` or `<button>`.
     controls: bool,
-    /// A `background-image` or a `mask-image` is used.
+    /// A property that few elements use has a value (`ComputedStyle::picture_set`).
     layers: bool,
+    /// A `text-decoration` is used.
+    deco: bool,
 }
 
 /// `Color` as `0xAARRGGBB`.
@@ -211,8 +224,8 @@ enum Layer {
 /// (`bare_layout::block::MAX_DEPTH`). It keeps the recursion of `Builder::context` small.
 const MAX_DEPTH: usize = 400;
 
-/// Center the image in its content box. Object position defaults to 50% 50%.
-fn fitted_image(r: IRect, w: u32, h: u32, fit: Value) -> IRect {
+/// The image in its content box. `place` gives the offset for the room that is left across and down (`object-position`).
+fn fitted_image(r: IRect, w: u32, h: u32, fit: Value, place: impl Fn(i32, i32) -> (i32, i32)) -> IRect {
     if w == 0 || h == 0 { return r; }
     let (bw, bh) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
     let contain = (bw / w as f32).min(bh / h as f32);
@@ -224,7 +237,8 @@ fn fitted_image(r: IRect, w: u32, h: u32, fit: Value) -> IRect {
         _ => return r,
     };
     let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
-    let (x, y) = (r.x0 + ((bw as i32 - w) / 2), r.y0 + ((bh as i32 - h) / 2));
+    let (dx, dy) = place(bw as i32 - w, bh as i32 - h);
+    let (x, y) = (r.x0 + dx, r.y0 + dy);
     IRect { x0: x, y0: y, x1: x + w, y1: y + h }
 }
 
@@ -285,10 +299,10 @@ impl DisplayList {
         let root_bg = tree.style(root).color(Property::BackgroundColor);
         let mut propagated = root;
         let mut canvas = root_bg;
-        let has_gradient = |n: NodeId| {
-            styles.style(n).is_some_and(|s| s.picture_set() != 0 && matches!(s.picture(Property::BackgroundImage), Value::Grid(_)))
+        let has_picture = |n: NodeId| {
+            styles.style(n).is_some_and(|s| s.picture_set() != 0 && s.pictures().find(Property::BackgroundImage).is_some())
         };
-        if root_bg.a == 0 && !has_gradient(root)
+        if root_bg.a == 0 && !has_picture(root)
             && let Some(body) = doc.children(root).find(|&n| matches!(doc.data(n), NodeData::Element { .. }) && doc.element_name(n) == "body")
             && let Some(style) = styles.style(body)
         {
@@ -301,13 +315,14 @@ impl DisplayList {
         }
         let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
         for style in styles.each() {
-            page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || backdrop(style) > 0.0 || moved(style) || isolated(style);
+            page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || moved(style) || unit(styles, style);
             page.layers |= style.picture_set() != 0;
+            page.deco |= style.get(Property::TextDecoration) != Value::Keyword(Keyword::None);
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
-        let mut b = Builder { tree, doc, frags: &layout.fragments, lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext };
+        let mut b = Builder { tree, doc, frags: &layout.fragments, lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext, ink: None, deco: (None, Vec::new()), outlines: Vec::new() };
         if b.page.layers {
-            b.canvas_gradient(root);
+            b.canvas_picture(root);
         }
         b.context(0);
     }
@@ -420,6 +435,12 @@ struct Builder<'a> {
     /// The `extents` of the fragments, for a list of a band (`build_band`): a box whose bounds miss the view is left out with all
     /// that it holds.
     ext: Option<&'a [[f32; 4]]>,
+    /// All the text gets this color: the letters of `background-clip: text`.
+    ink: Option<u32>,
+    /// The boxes whose `text-decoration` runs through the text of this parent (`ink.rs`).
+    deco: (Option<NodeId>, Vec<NodeId>),
+    /// The boxes in the flow of the contexts that are open, with an outline to draw.
+    outlines: Vec<u32>,
 }
 
 /// Put the positioned boxes of a context (`v`) in tree order, for the painter and the hit test. The fragment of an absolute
@@ -520,10 +541,8 @@ impl Builder<'_> {
         };
         match style.get(Property::Opacity) {
             Value::Number(o) if o < 1.0 => Some(z.unwrap_or(0)),
-            // A backdrop filter makes a stacking context too: the box paints as one unit over what is behind it.
-            _ if backdrop(style) > 0.0 => Some(z.unwrap_or(0)),
-            // So does `isolation: isolate`.
-            _ if isolated(style) => Some(z.unwrap_or(0)),
+            // A filter, a mask, a clip path, a blend mode and the like: the box paints as one unit.
+            _ if unit(self.tree.styles, style) => Some(z.unwrap_or(0)),
             // So does any transform: one that turns or flips the box, or one that only moves it (not an inline box: it has none).
             _ if self.lay.turn_of(f.node).is_some() || (moved(style) && self.tree.kind(f.node) != Kind::Inline) => Some(z.unwrap_or(0)),
             _ => z,
@@ -556,8 +575,16 @@ impl Builder<'_> {
     /// The border boxes of the fragments `i..end`, together, in whole pixels: what a layer must hold.
     fn extent(&self, i: usize) -> IRect {
         let mut r = IRect { x0: i32::MAX, y0: i32::MAX, x1: i32::MIN, y1: i32::MIN };
+        let mut last = (0, 0);
         for f in &self.frags[i..self.frags[i].end as usize] {
-            let (x0, y0, x1, y1) = (f.rect.x.floor() as i32, f.rect.y.floor() as i32, (f.rect.x + f.rect.w).ceil() as i32, (f.rect.y + f.rect.h).ceil() as i32);
+            let (mut x0, mut y0, mut x1, mut y1) = (f.rect.x.floor() as i32, f.rect.y.floor() as i32, (f.rect.x + f.rect.w).ceil() as i32, (f.rect.y + f.rect.h).ceil() as i32);
+            if self.page.layers && let style = self.tree.style(f.node) && style.picture_set() != 0 {
+                // Shadows, outlines and filters paint outside the box.
+                if last.0 != style.picture_set() {
+                    last = (style.picture_set(), self.spill(style));
+                }
+                (x0, y0, x1, y1) = (x0 - last.1, y0 - last.1, x1 + last.1, y1 + last.1);
+            }
             r = IRect { x0: r.x0.min(x0), y0: r.y0.min(y0), x1: r.x1.max(x1), y1: r.y1.max(y1) };
         }
         r
@@ -650,11 +677,22 @@ impl Builder<'_> {
         let turn = if i > 0 { self.turn(i, &f) } else { None };
         let outer = turn.map(|(_, r)| (std::mem::replace(&mut self.view, r), std::mem::take(&mut self.clips)));
         let clip = if i > 0 && clips(&self.tree, f.node) { Some(padding_box(&f, style)) } else { None };
-        let sigma = if i > 0 { backdrop(style) } else { 0.0 };
-        if sigma > 0.0 {
-            self.list.items.push(Item::Backdrop { r: border_box(&f), sigma });
+        let mut effect = Open::Nothing;
+        if self.page.layers && i > 0 && style.picture_set() != 0 {
+            effect = self.effect(i, &f, style);
+            if let Open::Hidden = effect {
+                if let Some((at, _)) = turn {
+                    self.end_turn(at, outer);
+                }
+                if layer {
+                    self.list.items.push(Item::PopLayer);
+                }
+                self.release(&mine);
+                return;
+            }
+            self.backdrop(&f, style);
         }
-        self.decor(&f, style, false);
+        self.decor(&f, i, style, false);
         if self.svg.is_some() {
             self.svg_of(&f, style, i);
         }
@@ -666,6 +704,7 @@ impl Builder<'_> {
         let mut round = false;
         if let Some(c) = clip {
             if c.intersect(self.view).is_empty() {
+                self.end_effect(effect);
                 if let Some((at, _)) = turn {
                     self.end_turn(at, outer);
                 }
@@ -677,7 +716,7 @@ impl Builder<'_> {
             }
             self.list.items.push(Item::PushClip(c));
             self.clips.push(c);
-            if let Some(sh) = radii(style, border_box(&f)) {
+            if let Some(sh) = radii(self.tree.styles, style, border_box(&f)) {
                 let w = |p| style.px(p).max(0.0).floor() as i32;
                 let inner = sh.inset(w(Property::BorderTopWidth), w(Property::BorderRightWidth), w(Property::BorderBottomWidth), w(Property::BorderLeftWidth));
                 if !inner.is_square() {
@@ -706,6 +745,7 @@ impl Builder<'_> {
         let hoist = self.list.hoist.len();
         let inside = self.list.items.len();
         let (lines, floats, positioned) = (self.list.lines.len(), self.list.floats.len(), self.list.positioned.len());
+        let outlines = self.outlines.len();
         let end = f.end as usize;
         let mut j = i + 1;
         while j < end {
@@ -721,7 +761,8 @@ impl Builder<'_> {
                     let style = self.tree.style(g.node);
                     match self.layer(&g, style) {
                         Layer::Block => {
-                            self.decor(&g, style, false);
+                            self.decor(&g, j, style, false);
+                            self.outlined(j, style);
                             // A block box (`display: block` on an `<img>` or an `<svg>`) has its picture too.
                             if self.svg.is_some() {
                                 self.svg_of(&g, style, j);
@@ -732,7 +773,8 @@ impl Builder<'_> {
                             j += 1;
                         }
                         Layer::Inline => {
-                            self.decor(&g, style, true);
+                            self.decor(&g, j, style, true);
+                            self.outlined(j, style);
                             j += 1;
                         }
                         Layer::Atomic => {
@@ -791,6 +833,11 @@ impl Builder<'_> {
             }
         }
         self.list.lines.truncate(lines);
+        // The outlines go over all that is in the flow.
+        while self.outlines.len() > outlines {
+            let g = self.frags[self.outlines.remove(outlines) as usize];
+            self.outline(&g, self.tree.style(g.node));
+        }
         self.list.positioned.extend(mine);
         let end = self.list.positioned.len();
         tree_order(self.doc, &self.tree, self.frags, &mut self.list.positioned[positioned..end], |&j| j as usize);
@@ -825,6 +872,10 @@ impl Builder<'_> {
             }
             self.list.items.push(Item::PopClip);
             self.clips.pop();
+        }
+        if self.page.layers && style.picture_set() != 0 {
+            self.outline(&f, style);
+            self.end_effect(effect);
         }
         if let Some((at, _)) = turn {
             self.end_turn(at, outer);
@@ -917,14 +968,24 @@ impl Builder<'_> {
         self.list.hoist.truncate(hoist);
     }
 
-    /// The background and the borders of one box. `line`: it goes in the lines, not in the blocks.
-    fn decor(&mut self, f: &Fragment, style: &ComputedStyle, line: bool) {
+    /// The box at the fragment `j` is in the flow of the context: its outline waits for the end of the lines.
+    fn outlined(&mut self, j: usize, style: &ComputedStyle) {
+        if self.page.layers && style.picture_set() != 0 && style.pictures().find(Property::OutlineStyle).is_some() {
+            self.outlines.push(j as u32);
+        }
+    }
+
+    /// The background and the borders of the box at the fragment `i`. `line`: it goes in the lines, not in the blocks.
+    fn decor(&mut self, f: &Fragment, i: usize, style: &ComputedStyle, line: bool) {
         if style.get(Property::Visibility) != Value::Keyword(Keyword::Visible) {
             return;
         }
         let b = border_box(f);
-        // A box outside the canvas has nothing to draw: no shape, no dash, no text of its own.
-        if b.intersect(self.view).is_empty() {
+        // The properties that few elements use.
+        let set = if self.page.layers && style.picture_set() != 0 { Some(style.pictures()) } else { None };
+        // A box outside the canvas has nothing to draw: no shape, no dash, no text of its own. A shadow or an outline can reach in.
+        let by = if set.is_some() { self.spill(style) } else { 0 };
+        if (IRect { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by }).intersect(self.view).is_empty() {
             return;
         }
         let control = if !line && self.page.controls { controls::of(&self.tree, f.node) } else { None };
@@ -932,40 +993,63 @@ impl Builder<'_> {
         if let Some(c) = native {
             self.native(f, b, c);
         } else {
-            let round = radii(style, b);
+            let round = radii(self.tree.styles, style, b);
             let bg = argb(style.color(Property::BackgroundColor));
-            // A mask draws the color itself, and a mask that is not here (yet) hides it.
-            let set = if self.page.layers && style.picture_set() != 0 { Some(style.pictures()) } else { None };
-            let masked = set.as_ref().is_some_and(|set| self.mask(f, set, line, b, bg));
-            let shadow = if style.picture_set() != 0 { style.picture(Property::BoxShadow) } else { Value::Keyword(Keyword::None) };
-            if let Value::Grid(i) = shadow {
-                self.shadows(line, i, style, b, round, false);
-            }
-            if bg >> 24 != 0 && f.node != self.propagated && !masked {
-                match round {
-                    Some(s) => self.fill(line, s, bg),
-                    None => self.rect(line, b, bg),
+            match set {
+                Some(set) => self.rare_decor(f, i, set, style, line, (b, round, bg)),
+                None => {
+                    if bg >> 24 != 0 && f.node != self.propagated {
+                        match round {
+                            Some(s) => self.fill(line, s, bg),
+                            None => self.rect(line, b, bg),
+                        }
+                    }
+                    self.borders(line, b, style, round);
                 }
             }
-            if let Some(set) = &set
-                && !masked
-            {
-                self.background_image(f, set, line, b, style, round);
-            }
-            if let Value::Grid(i) = shadow {
-                self.shadows(line, i, style, b, round, true);
-            }
-            self.borders(line, b, style, round);
         }
         if let Some(c) = control {
             self.control(f, style, c);
         }
     }
 
+    /// `decor` of a box with a property that few elements use: a shadow, a picture, a mask, a border image.
+    #[inline(never)]
+    fn rare_decor(&mut self, f: &Fragment, i: usize, set: Pictures, style: &ComputedStyle, line: bool, (b, round, bg): (IRect, Option<Shape>, u32)) {
+        // A table cell with nothing in it.
+        if set.find(Property::EmptyCells).is_some() && style.get(Property::Display) == Value::Keyword(Keyword::TableCell) && f.end as usize == i + 1 && style.get(Property::BorderCollapse) != Value::Keyword(Keyword::Collapse) {
+            return;
+        }
+        // A mask over a plain color draws the color itself, and a mask that is not here (yet) hides it.
+        let masked = icon(set, style) && self.mask(f, set, line, b, bg);
+        let shadow = set.get(Property::BoxShadow);
+        if let Value::Grid(i) = shadow {
+            self.shadows(line, i, style, b, round, false);
+        }
+        let own = f.node != self.propagated;
+        if own && !masked && layered(self.tree.styles, set) {
+            self.layers(line, set, Boxed { f, i, style, b, round, canvas: None }, bg);
+        } else if own && !masked {
+            if bg >> 24 != 0 {
+                match round {
+                    Some(s) => self.fill(line, s, bg),
+                    None => self.rect(line, b, bg),
+                }
+            }
+            self.background_image(f, set, line, b, style, round);
+        }
+        if let Value::Grid(i) = shadow {
+            self.shadows(line, i, style, b, round, true);
+        }
+        if set.find(Property::BorderImageSource).is_none() || !self.border_image(line, set, b, style) {
+            self.borders(line, b, style, round);
+        }
+    }
+
     /// The layer for the picture number `id` of the style, if it has arrived and has a size to draw.
-    fn box_layer(&self, set: &bare_css::cascade::Pictures, props: crate::layer::Props, id: f32, area: IRect, color: u32) -> Option<crate::layer::Layer> {
+    fn box_layer(&self, set: Pictures, props: crate::layer::Props, id: f32, area: IRect, color: u32) -> Option<crate::layer::Layer> {
         let bitmap = self.doc.css_image(id as u32)?.clone();
-        let (tile, origin, repeat) = crate::layer::geometry(set, props, (bitmap.0, bitmap.1), area, true)?;
+        let (tile, origin, repeat) = crate::layer::geometry(&set, props, (bitmap.0, bitmap.1), area, true)?;
         Some(crate::layer::Layer { bitmap, tile, origin, repeat, color })
     }
 
@@ -973,7 +1057,7 @@ impl Builder<'_> {
     /// color and the background image are not drawn. A mask whose picture has not arrived hides the color (CSS Masking: it is a transparent
     /// layer). The border, the text and the children are not masked.
     #[inline(never)]
-    fn mask(&mut self, f: &Fragment, set: &bare_css::cascade::Pictures, line: bool, b: IRect, bg: u32) -> bool {
+    fn mask(&mut self, f: &Fragment, set: Pictures, line: bool, b: IRect, bg: u32) -> bool {
         let Value::Number(id) = set.get(Property::MaskImage) else { return false };
         if bg >> 24 != 0
             && f.node != self.propagated
@@ -988,31 +1072,33 @@ impl Builder<'_> {
 
     /// `background-image`: the picture over the background color, positioned in the padding box and cut by the border box.
     #[inline(never)]
-    fn background_image(&mut self, f: &Fragment, set: &bare_css::cascade::Pictures, line: bool, b: IRect, style: &ComputedStyle, round: Option<Shape>) {
+    fn background_image(&mut self, f: &Fragment, set: Pictures, line: bool, b: IRect, style: &ComputedStyle, round: Option<Shape>) {
         let area = padding_box(f, style);
         let id = match set.get(Property::BackgroundImage) {
             Value::Number(id) => id,
-            // The canvas has the gradient of its element already (`canvas_gradient`).
-            Value::Grid(i) if f.node != self.propagated => return self.gradient(line, i, set, style, b, area, round),
+            Value::Grid(i) => return self.gradient(line, i, set, style, b, area, round),
             _ => return,
         };
         if let Some(layer) = self.box_layer(set, crate::layer::BACKGROUND, id, area, 0) {
             let at = self.list.layers.len() as u32;
             self.list.layers.push(layer);
+            let Some(s) = round else { return self.push(line, Item::Layer { r: b, at }) };
+            self.cut(line, s);
             self.push(line, Item::Layer { r: b, at });
+            self.uncut(line, s);
         }
     }
 
     /// The gradient `Grid::Gradient` at `i`, painted in `b` with its tiles placed in `area`.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn gradient(&mut self, line: bool, i: u32, set: &bare_css::cascade::Pictures, style: &ComputedStyle, b: IRect, area: IRect, round: Option<Shape>) {
+    fn gradient(&mut self, line: bool, i: u32, set: Pictures, style: &ComputedStyle, b: IRect, area: IRect, round: Option<Shape>) {
         let bare_css::grid::Grid::Gradient(css) = self.tree.styles.grid(i) else { return };
         if b.intersect(self.view).is_empty() {
             return;
         }
         let size = ((area.x1 - area.x0).max(0) as u32, (area.y1 - area.y0).max(0) as u32);
-        let Some((tile, origin, repeat)) = crate::layer::geometry(set, crate::layer::BACKGROUND, size, area, false) else { return };
+        let Some((tile, origin, repeat)) = crate::layer::geometry(&set, crate::layer::BACKGROUND, size, area, false) else { return };
         let mut paint = crate::gradient::Paint::new(css, tile, origin, repeat, style.color(Property::TextColor), &mut self.list.ramp);
         if let Some(shape) = round {
             paint.shape = self.list.shapes.len() as u32;
@@ -1023,20 +1109,34 @@ impl Builder<'_> {
         self.push(line, Item::Gradient { r: b, at });
     }
 
-    /// The gradient of the element whose background is the canvas: it covers the whole page, under all the boxes. Its tiles are placed in
+    /// The pictures of the element whose background is the canvas: they cover the whole page, under all the boxes. The tiles are placed in
     /// the box of the root element (CSS Backgrounds 3, 2.11).
     #[inline(never)]
-    fn canvas_gradient(&mut self, root: NodeId) {
+    fn canvas_picture(&mut self, root: NodeId) {
         let Some(style) = self.tree.styles.style(self.propagated) else { return };
-        if style.picture_set() == 0 {
+        let set = style.pictures();
+        if set.find(Property::BackgroundImage).is_none() {
             return;
         }
-        let set = style.pictures();
-        let Value::Grid(i) = set.get(Property::BackgroundImage) else { return };
-        let Some(f) = self.frags.iter().find(|f| f.node == root) else { return };
-        let (Some(root_style), view) = (self.tree.styles.style(root), self.view) else { return };
-        let area = padding_box(f, root_style);
-        self.gradient(false, i, &set, style, view, area, None);
+        let Some(i) = self.frags.iter().position(|f| f.node == root) else { return };
+        let (f, view) = (self.frags[i], self.view);
+        let Some(root_style) = self.tree.styles.style(root) else { return };
+        if layered(self.tree.styles, set) {
+            let boxed = Boxed { f: &f, i, style: root_style, b: border_box(&f), round: None, canvas: Some(view) };
+            return self.layers(false, set, boxed, 0);
+        }
+        let area = padding_box(&f, root_style);
+        match set.get(Property::BackgroundImage) {
+            Value::Grid(i) => self.gradient(false, i, set, style, view, area, None),
+            Value::Number(id) => {
+                if let Some(layer) = self.box_layer(set, crate::layer::BACKGROUND, id, area, 0) {
+                    let at = self.list.layers.len() as u32;
+                    self.list.layers.push(layer);
+                    self.push(false, Item::Layer { r: view, at });
+                }
+            }
+            _ => {}
+        }
     }
 
     /// `box-shadow` (the list `Grid::Shadows` at `i`): the outer shadows under the background, outside the border box (`inset` false), or the
@@ -1086,6 +1186,8 @@ impl Builder<'_> {
             Solid,
             Dashed,
             Dotted,
+            /// Two tones, or two lines (`frames.rs`).
+            Relief,
         }
         let side = |w: Property, s: Property, c: Property| -> (i32, u32, Dash) {
             let w = style.px(w);
@@ -1095,6 +1197,7 @@ impl Builder<'_> {
                 // The computed width is a whole number already (`Styles` snaps it, as Chrome does).
                 Value::Keyword(Keyword::Dashed) => (w as i32, argb(style.color(c)), Dash::Dashed),
                 Value::Keyword(Keyword::Dotted) => (w as i32, argb(style.color(c)), Dash::Dotted),
+                Value::Keyword(Keyword::Double | Keyword::Groove | Keyword::Ridge | Keyword::Inset | Keyword::Outset) => (w as i32, argb(style.color(c)), Dash::Relief),
                 _ => (w as i32, argb(style.color(c)), Dash::Solid),
             }
         };
@@ -1104,6 +1207,14 @@ impl Builder<'_> {
         let (left, lc, ld) = side(Property::BorderLeftWidth, Property::BorderLeftStyle, Property::BorderLeftColor);
         if top + right + bottom + left == 0 {
             return;
+        }
+        // Two sides of different colors meet in a miter. One pixel shows none.
+        let miter = |a: i32, ac: u32, b: i32, bc: u32| ac != bc && a > 0 && b > 0 && (a > 1 || b > 1);
+        let mixed = (tc != rc || rc != bc || bc != lc) && (round.is_some() || miter(top, tc, right, rc) || miter(right, rc, bottom, bc) || miter(bottom, bc, left, lc) || miter(left, lc, top, tc));
+        if mixed || [td, rd, bd, ld].contains(&Dash::Relief) {
+            let all = [(top, tc, Property::BorderTopStyle), (right, rc, Property::BorderRightStyle), (bottom, bc, Property::BorderBottomStyle), (left, lc, Property::BorderLeftStyle)];
+            let sides = all.map(|(w, color, p)| frames::Side { w, style: if let Value::Keyword(k) = style.get(p) { k } else { Keyword::None }, color });
+            return self.frame(line, b, round, sides);
         }
         let (w, h) = (b.x1 - b.x0, b.y1 - b.y0);
         // The sides cannot be thicker than the box.
@@ -1303,10 +1414,25 @@ impl Builder<'_> {
             Value::Keyword(Keyword::Fill) if video => Value::Keyword(Keyword::Contain),
             v => v,
         };
-        let fitted = fitted_image(r, bitmap.0, bitmap.1, fit);
-        if fitted != r { self.list.items.push(Item::PushClip(r)); }
+        let at_place = if style.picture_set() != 0 { style.pictures().find(Property::ObjectPosition) } else { None };
+        let fitted = fitted_image(r, bitmap.0, bitmap.1, fit, |w, h| match at_place {
+            Some(v) => effects::placed(self.tree.styles, v, w, h),
+            None => (w / 2, h / 2),
+        });
+        // The corners of the box cut its content.
+        let round = radii(self.tree.styles, style, border_box(f)).map(|s| {
+            let b = border_box(f);
+            s.inset(r.y0 - b.y0, b.x1 - r.x1, b.y1 - r.y1, r.x0 - b.x0)
+        }).filter(|s| !s.is_square());
+        let cut = fitted != r || round.is_some();
+        if cut { self.list.items.push(Item::PushClip(r)); }
+        if let Some(s) = round {
+            self.list.items.push(Item::PushRound(self.list.shapes.len() as u32));
+            self.list.shapes.push(s);
+        }
         self.list.items.push(Item::Image { r: fitted, at });
-        if fitted != r { self.list.items.push(Item::PopClip); }
+        if round.is_some() { self.list.items.push(Item::PopRound); }
+        if cut { self.list.items.push(Item::PopClip); }
     }
 
     /// The shapes of an `<svg>`, clipped to its content box.
@@ -1563,7 +1689,14 @@ impl Builder<'_> {
 
     /// The item for the text that was just added at `at`. It drops the text again if nothing of it is on the canvas.
     fn run(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize) {
-        let color = argb(style.color(Property::TextColor));
+        let mut color = argb(style.color(Property::TextColor));
+        let set = if self.page.layers && style.picture_set() != 0 { Some(style.pictures()) } else { None };
+        if let Some(set) = set {
+            if let Value::Color(c) = set.get(Property::TextFillColor) {
+                color = argb(c);
+            }
+        }
+        color = self.ink.unwrap_or(color);
         let len = self.list.text.len() - at;
         let baseline = snap(f.rect.y + m.ascent);
         let (x0, x1) = (f.rect.x, f.rect.x + f.rect.w);
@@ -1571,29 +1704,35 @@ impl Builder<'_> {
             || (baseline as f32 + m.descent) <= 0.0
             || x0 >= self.view.x1 as f32
             || x1 <= 0.0
-            || color >> 24 == 0
             || len == 0;
-        if outside {
+        if outside || (color >> 24 == 0 && set.is_none() && !self.page.deco) {
             self.list.text.truncate(at);
             return;
         }
-        let (letter, word) = font::spacing(self.tree.styles.spaced(), style);
-        if (letter, word) != (0.0, 0.0) {
-            self.list.lines.push(Item::Spacing { letter, word });
+        let spacing = font::spacing(self.tree.styles.spaced(), style);
+        let run = ink::Run { x: (x0, x1), baseline, m, at: at as u32, len: len as u32, spacing };
+        if self.ink.is_none() && let Some(v) = set.and_then(|set| set.find(Property::TextShadow)) {
+            self.text_shadows(&run, v, style);
         }
-        self.list.lines.push(Item::Text { x: x0, baseline, size: m.size, color, at: at as u32, len: len as u32, face: m.face });
-        // Lines, drawn after the text, with the font's numbers (Noto Sans Mono: the underline is 0.1 em below the
-        // baseline and 0.05 em thick, the strike-through is 0.322 em above it).
-        let thick = snap(m.size * 0.05).max(1);
-        let (a, b) = (snap(x0), snap(x1));
-        let line = match style.get(Property::TextDecoration) {
-            Value::Keyword(Keyword::Underline) => Some(baseline + snap(m.size * 0.1)),
-            Value::Keyword(Keyword::LineThrough) => Some(baseline - snap(m.size * 0.322) - thick / 2),
-            Value::Keyword(Keyword::Overline) => Some(baseline - snap(m.ascent)),
-            _ => None,
-        };
-        if let Some(y) = line {
-            self.rect(true, IRect { x0: a, y0: y, x1: b, y1: y + thick }, color);
+        if color >> 24 != 0 {
+            if spacing != (0.0, 0.0) {
+                self.list.lines.push(Item::Spacing { letter: spacing.0, word: spacing.1 });
+            }
+            self.list.lines.push(Item::Text { x: x0, baseline, size: m.size, color, at: at as u32, len: len as u32, face: m.face });
+        }
+        if let Some(set) = set {
+            if set.find(Property::TextStrokeWidth).is_some() {
+                self.text_stroke(&run, style);
+            }
+            if let Some(v) = set.find(Property::TextEmphasisStyle) {
+                self.emphasis(&run, v, style);
+            }
+        }
+        if self.page.deco {
+            self.decorations(f.node);
+            if !self.deco.1.is_empty() {
+                self.deco_lines(&run);
+            }
         }
     }
 }
@@ -1689,19 +1828,11 @@ pub(crate) fn moved(style: &ComputedStyle) -> bool {
     style.get(Property::TranslateX) != zero || style.get(Property::TranslateY) != zero
 }
 
-/// Has the box `isolation: isolate`? Then it makes a stacking context.
-fn isolated(style: &ComputedStyle) -> bool {
-    style.picture_set() != 0 && style.picture(Property::Isolation) == Value::Keyword(Keyword::Isolate)
-}
-
-/// The blur of `backdrop-filter`, in pixels: 0 for none. Round corners do not cut it (a gap).
-fn backdrop(style: &ComputedStyle) -> f32 {
-    match style.picture_set() {
-        0 => 0.0,
-        _ => match style.picture(Property::BackdropFilter) {
-            Value::Length(Length::Px(s)) => s,
-            _ => 0.0,
-        },
+/// `caret-color`: the color of the text unless the page gives one.
+pub fn caret_color(style: &ComputedStyle) -> u32 {
+    match if style.picture_set() != 0 { style.pictures().find(Property::CaretColor) } else { None } {
+        Some(Value::Color(c)) => argb(c),
+        _ => argb(style.color(Property::TextColor)),
     }
 }
 
@@ -1735,8 +1866,8 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
     if style.get(Property::Appearance) == Value::Keyword(K::None) {
         return false;
     }
-    // A background image takes the native look away. Only a gradient does it here.
-    if style.picture_set() != 0 && matches!(style.picture(Property::BackgroundImage), Value::Grid(_)) {
+    // A background image takes the native look away.
+    if style.picture_set() != 0 && style.pictures().find(Property::BackgroundImage).is_some() {
         return false;
     }
     let (bg, width, kind) = match c {
@@ -1760,9 +1891,14 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
 }
 
 /// The shape of a box with `border-radius`, or `None` if all four corners are square.
-fn radii(style: &ComputedStyle, b: IRect) -> Option<Shape> {
+fn radii(styles: &Styles, style: &ComputedStyle, b: IRect) -> Option<Shape> {
     let (w, h) = ((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
     let corner = |p| match style.get(p) {
+        // An ellipse: the radius across and the radius down.
+        v @ Value::Grid(_) => match effects::atoms(styles, v) {
+            Some([x, y]) => (x.px(w).unwrap_or(0.0).max(0.0), y.px(h).unwrap_or(0.0).max(0.0)),
+            _ => (0.0, 0.0),
+        },
         Value::Length(Length::Px(x)) if x > 0.0 => (x, x),
         Value::Length(Length::Percent(x)) if x > 0.0 => (x / 100.0 * w, x / 100.0 * h),
         _ => (0.0, 0.0),
@@ -1781,9 +1917,9 @@ mod image_fit_tests {
     #[test]
     fn a_wide_image_is_centered_and_preserves_its_ratio() {
         let box_ = IRect { x0: 10, y0: 20, x1: 110, y1: 120 };
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Contain)), IRect { x0: 10, y0: 45, x1: 110, y1: 95 });
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Cover)), IRect { x0: -40, y0: 20, x1: 160, y1: 120 });
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Fill)), box_);
-        assert_eq!(fitted_image(box_, 20, 10, Value::Keyword(Keyword::ScaleDown)), IRect { x0: 50, y0: 65, x1: 70, y1: 75 });
+        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Contain), |w, h| (w / 2, h / 2)), IRect { x0: 10, y0: 45, x1: 110, y1: 95 });
+        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Cover), |w, h| (w / 2, h / 2)), IRect { x0: -40, y0: 20, x1: 160, y1: 120 });
+        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Fill), |w, h| (w / 2, h / 2)), box_);
+        assert_eq!(fitted_image(box_, 20, 10, Value::Keyword(Keyword::ScaleDown), |w, h| (w / 2, h / 2)), IRect { x0: 50, y0: 65, x1: 70, y1: 75 });
     }
 }

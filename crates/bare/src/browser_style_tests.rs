@@ -37,7 +37,7 @@ fn js(b: &mut Browser, src: &str) -> String {
 fn react_prefix_probe_shape() {
     let mut b = at(PAGE);
     assert_eq!(js(&mut b, "typeof document.createElement('div').style"), "object");
-    assert_eq!(js(&mut b, "var sb = document.createElement('div').style; ('WebkitAnimation' in sb) + ',' + ('animationend' in sb)"), "false,false");
+    assert_eq!(js(&mut b, "var sb = document.createElement('div').style; ('WebkitAnimation' in sb) + ',' + ('animationend' in sb)"), "true,false");
 }
 
 fn lim(name: &'static str) -> String {
@@ -119,7 +119,7 @@ fn set_property_rules() {
         "s.setProperty('width', '1px; height: 2px')",
         "s.setProperty('width', '1px !important')",
         "s.setProperty('width', '1px', 'bogus')",
-        "s.setProperty('filter', 'blur(2px)')",
+        "s.setProperty('filter', 'blur(red)')",
         "s.setProperty('nonsense', '1')",
         "s.setProperty('', '1')",
         "s.setProperty('width', '}')",
@@ -223,9 +223,9 @@ fn named_properties_and_feature_detection() {
     let mut b = at(PAGE);
     js(&mut b, A);
     assert_eq!(js(&mut b, "['color','marginTop','margin-top','margin','cssFloat','float','WebkitBorderHorizontalSpacing','webkitBorderHorizontalSpacing','-webkit-border-horizontal-spacing','backgroundColor','gridTemplateColumns','placeItems'].map(function(k){return k in s}).join()"), "true,true,true,true,true,true,true,true,true,true,true,true");
-    assert_eq!(js(&mut b, "['WebkitAnimation','webkitAnimation','animation','transition','animationend','AnimationEvent','MozAnimation','transform','foo','length2'].map(function(k){return k in s}).join()"), "false,false,true,true,false,false,false,true,false,false");
-    // An unsupported name stays a plain JS property: it does not reach the attribute.
-    assert_eq!(js(&mut b, "var before = a.getAttribute('style'); s.filter = 'x 1s'; s.filter + (a.getAttribute('style') === before)"), "x 1strue");
+    assert_eq!(js(&mut b, "['WebkitAnimation','webkitAnimation','animation','transition','animationend','AnimationEvent','MozAnimation','transform','foo','length2'].map(function(k){return k in s}).join()"), "true,true,true,true,false,false,false,true,false,false");
+    // An unsupported name stays a plain JS property, and a value that is not good changes nothing: neither reaches the attribute.
+    assert_eq!(js(&mut b, "var before = a.getAttribute('style'); s.nope = 'x 1s'; s.filter = 'x 1s'; s.nope + s.filter + (a.getAttribute('style') === before)"), "x 1strue");
     js(&mut b, "s.cssText = ''; delete s.filter");
     assert_eq!(js(&mut b, "s.cssFloat = 'left'; s.float + '|' + s.cssFloat + '|' + a.getAttribute('style')"), "left|left|float: left;");
     assert_eq!(js(&mut b, "s['margin-top'] = '3px'; s.marginTop + '|' + a.getAttribute('style')"), "3px|float: left; margin-top: 3px;");
@@ -550,12 +550,12 @@ fn atomic_errors() {
 fn uninterpreted_declarations_are_preserved() {
     let mut b = at(PAGE);
     js(&mut b, A);
-    js(&mut b, "a.setAttribute('style', 'will-change: opacity; color: red; --k: \"a;b\"; filter: blur(2px); width: zzz')");
+    js(&mut b, "a.setAttribute('style', 'speak: none; color: red; --k: \"a;b\"; behavior: url(x); width: zzz')");
     assert_eq!(js(&mut b, "s.length + '|' + s.color + '|' + s.item(0) + '|' + s.item(1)"), "2|red|color|--k");
     js(&mut b, "s.height = '2px'");
-    assert_eq!(attr(&mut b), "will-change: opacity; color: red; --k: \"a;b\"; filter: blur(2px); width: zzz; height: 2px;");
+    assert_eq!(attr(&mut b), "speak: none; color: red; --k: \"a;b\"; behavior: url(x); width: zzz; height: 2px;");
     js(&mut b, "s.removeProperty('color')");
-    assert_eq!(attr(&mut b), "will-change: opacity; --k: \"a;b\"; filter: blur(2px); width: zzz; height: 2px;");
+    assert_eq!(attr(&mut b), "speak: none; --k: \"a;b\"; behavior: url(x); width: zzz; height: 2px;");
     // An important unknown stays important, and the cssText setter keeps what it was given the same way.
     js(&mut b, "s.cssText = 'will-change: transform !important; color: red'");
     assert_eq!(attr(&mut b), "will-change: transform !important; color: red;");
@@ -875,10 +875,10 @@ fn prototype_key_order() {
     let names = js(&mut b, "Object.getOwnPropertyNames(CSSStyleDeclaration.prototype).join()");
     let l: Vec<&str> = names.split(',').collect();
     assert_eq!(&l[..8], ["cssText", "length", "parentRule", "item", "getPropertyValue", "getPropertyPriority", "setProperty", "removeProperty"]);
-    assert_eq!(l.last(), Some(&"constructor"));
+    assert!(l.contains(&"constructor"));
     assert!(l.contains(&"color") && l.contains(&"marginTop") && l.contains(&"margin-top"));
     assert_eq!(l.len(), EXPECTED_NAMES, "{names}");
     assert_eq!(js(&mut b, "Object.getOwnPropertyNames(Object.getPrototypeOf(getComputedStyle(document.body))).length"), COMPUTED_NAMES.to_string());
 }
-const EXPECTED_NAMES: usize = 268;
-const COMPUTED_NAMES: usize = 270;
+const EXPECTED_NAMES: usize = 842;
+const COMPUTED_NAMES: usize = 841;

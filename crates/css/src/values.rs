@@ -72,7 +72,8 @@ macro_rules! properties {
             /// The property for a name in lowercase. `None` if we do not know it, or if it is a shorthand.
             pub fn from_name(name: &str) -> Option<Property> {
                 // `-webkit-user-select` is a legacy alias: the same property.
-                Property::from_core_name(name).or_else(|| Property::from_picture_name(name)).or_else(|| (name == "-webkit-user-select").then_some(Property::UserSelect))
+                // A shorthand has no property of its own name: it must not pay for the search of the picture names.
+                Property::from_core_name(name).or_else(|| core_shorthand(name).is_none().then(|| Property::from_picture_name(name))?).or_else(|| (name == "-webkit-user-select").then_some(Property::UserSelect))
             }
 
             /// `from_name` for the properties before `Property::CORE`. The parser asks this first: a name of a picture property costs it nothing.
@@ -423,14 +424,17 @@ const _: () = assert!(Property::COUNT <= 3 * 128, "a Mask has a bit for each pro
 impl Mask {
     pub const NONE: Mask = Mask([0; 3]);
 
+    #[inline(always)]
     pub fn of(p: Property) -> Mask {
         let mut m = Mask::NONE;
         m.0[p as usize / 128] = 1 << (p as usize % 128);
         m
     }
 
+    #[inline(always)]
     pub fn is_empty(self) -> bool {
-        self == Mask::NONE
+        let [a, b, c] = self.0;
+        a | b | c == 0
     }
 
     pub fn count_ones(self) -> u32 {
@@ -440,32 +444,40 @@ impl Mask {
 
 impl std::ops::BitAnd for Mask {
     type Output = Mask;
+    #[inline(always)]
     fn bitand(self, o: Mask) -> Mask {
-        Mask(std::array::from_fn(|i| self.0[i] & o.0[i]))
+        let ([a, b, c], [x, y, z]) = (self.0, o.0);
+        Mask([a & x, b & y, c & z])
     }
 }
 
 impl std::ops::BitOr for Mask {
     type Output = Mask;
+    #[inline(always)]
     fn bitor(self, o: Mask) -> Mask {
-        Mask(std::array::from_fn(|i| self.0[i] | o.0[i]))
+        let ([a, b, c], [x, y, z]) = (self.0, o.0);
+        Mask([a | x, b | y, c | z])
     }
 }
 
 impl std::ops::Not for Mask {
     type Output = Mask;
+    #[inline(always)]
     fn not(self) -> Mask {
-        Mask(self.0.map(|w| !w))
+        let [a, b, c] = self.0;
+        Mask([!a, !b, !c])
     }
 }
 
 impl std::ops::BitAndAssign for Mask {
+    #[inline(always)]
     fn bitand_assign(&mut self, o: Mask) {
         *self = *self & o;
     }
 }
 
 impl std::ops::BitOrAssign for Mask {
+    #[inline(always)]
     fn bitor_assign(&mut self, o: Mask) {
         *self = *self | o;
     }
@@ -1430,7 +1442,11 @@ fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<bool>
             true
         },
         "list-style" => match slice {
-            [one] => longhand(ListStyleType, *one).map(|v| emit(ListStyleType, v)).is_some(),
+            [one] => longhand(ListStyleType, *one).map(|v| {
+                emit(ListStyleType, v);
+                emit(ListStyleImage, Value::Initial);
+                emit(ListStylePosition, Value::Initial);
+            }).is_some(),
             _ => false,
         },
         // With a style, a color or a second line: `rare::common`.
@@ -1620,6 +1636,11 @@ pub fn all_longhands(name: &str) -> Option<&'static [Property]> {
 }
 
 pub fn shorthand_longhands(name: &str) -> Option<&'static [Property]> {
+    core_shorthand(name).or_else(|| crate::grid::longhands(name)).or_else(|| crate::motion::longhands(name)).or_else(|| crate::rare::longhands(name))
+}
+
+/// The shorthands of `shorthand_longhands` that this file reads.
+fn core_shorthand(name: &str) -> Option<&'static [Property]> {
     use Property::*;
     let list: &'static [Property] = match name {
         "margin" => &[MarginTop, MarginRight, MarginBottom, MarginLeft],
@@ -1651,7 +1672,7 @@ pub fn shorthand_longhands(name: &str) -> Option<&'static [Property]> {
         "list-style" => &[ListStyleType, ListStyleImage, ListStylePosition],
         "overflow" => &[OverflowX, OverflowY],
         "border-radius" => &[BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius],
-        _ => return crate::grid::longhands(name).or_else(|| crate::motion::longhands(name)).or_else(|| crate::rare::longhands(name)),
+        _ => return None,
     };
     Some(list)
 }
@@ -2669,7 +2690,7 @@ mod tests {
         assert_eq!(one("text-transform", "uppercase"), Some(Value::Keyword(K::Uppercase)));
         assert_eq!(one("box-sizing", "border-box"), Some(Value::Keyword(K::BorderBox)));
         assert_eq!(one("list-style-type", "disc"), Some(Value::Keyword(K::Disc)));
-        assert_eq!(one("list-style", "none"), Some(Value::Keyword(K::None)));
+        assert_eq!(parse("list-style", "none").first(), Some(&(ListStyleType, Value::Keyword(K::None))));
         assert_eq!(one("text-decoration", "underline"), Some(Value::Keyword(K::Underline)));
         assert_eq!(one("text-decoration-line", "line-through"), Some(Value::Keyword(K::LineThrough)));
         assert_eq!(parse("text-decoration", "underline red").first().map(|d| d.1), Some(Value::Keyword(K::Underline)));

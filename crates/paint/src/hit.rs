@@ -33,7 +33,7 @@
 //! still goes into the boxes that `Areas::fixed` lists inside it, and only those can be hit. A point on a scrollbar of a container hits the
 //! container, not what is behind.
 //!
-//! Gaps: no transforms (the engine has none), no `clip-path` or border radius (a point in the rounded-off corner still hits), no
+//! Gaps: no transforms (the engine has none), no border radius (a point in the rounded-off corner still hits), no
 //! `pointer-events` words of SVG that differ from `auto`.
 
 use bare_css::cascade::{ComputedStyle, Styles};
@@ -94,7 +94,7 @@ fn hit(doc: &Document, styles: &Styles, layout: &Layout, scrolled: Option<(&Area
     // Most pages have no `z-index`, `opacity` or flex container: one pass over the styles (as `display.rs` makes) spares the checks of each box.
     let (mut stacks, mut flex) = (!layout.turns.is_empty(), false);
     for style in styles.each() {
-        stacks |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || crate::display::moved(style);
+        stacks |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || crate::display::moved(style) || crate::display::unit(styles, style);
         flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         if stacks && flex {
             break;
@@ -206,6 +206,7 @@ impl Hit<'_> {
         };
         match style.get(Property::Opacity) {
             Value::Number(o) if o < 1.0 => Some(z.unwrap_or(0)),
+            _ if crate::display::unit(self.tree.styles, style) => Some(z.unwrap_or(0)),
             _ if self.lay.turn_of(f.node).is_some() || (crate::display::moved(style) && kind != Kind::Inline) => Some(z.unwrap_or(0)),
             _ => z,
         }
@@ -266,6 +267,13 @@ impl Hit<'_> {
         // A turned box and all that it holds are hit where the matrix took them: the point goes back through it.
         if i > 0 && !self.lay.turns.is_empty() && let Some(t) = self.lay.turn_of(f.node).filter(|t| t.frag as usize == i) && let Some(back) = bare_css::transform::invert(t.m) {
             p = bare_css::transform::apply(back, p.0, p.1);
+        }
+        // `clip-path`: nothing of the box is hit out of the shape.
+        if live && self.stacks && i > 0 && style.picture_set() != 0 && crate::display::clip_shape(self.tree.styles, style, f.rect).is_some_and(|s| !s.holds(p)) {
+            live = false;
+            if adopted.is_empty() && !self.fixed_inside(i, f.end as usize) {
+                return;
+            }
         }
         if live && self.inside(p, f.rect) && self.hittable(style) {
             self.push(out, &f, style, p);

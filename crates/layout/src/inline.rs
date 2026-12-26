@@ -369,6 +369,14 @@ fn align(cx: &Cx, node: NodeId, above: f32, below: f32) -> Align {
     })
 }
 
+/// Does a property that few elements use make the inline box draw something, or draw its content in another way?
+#[inline(never)]
+fn decorated(style: &bare_css::cascade::ComputedStyle) -> bool {
+    use Property::*;
+    let set = style.pictures();
+    set.iter().any(|(p, _)| matches!(p, BoxShadow | OutlineStyle | BackgroundImage | MaskImage | Filter | BackdropFilter | ClipPath | MixBlendMode | Isolation))
+}
+
 /// What an inline box needs on a line. `width`: the width of the block, for percent margins and padding.
 fn inline_box(cx: &Cx, node: NodeId, width: f32) -> Inline {
     let style = cx.tree.style(node);
@@ -378,7 +386,7 @@ fn inline_box(cx: &Cx, node: NodeId, width: f32) -> Inline {
     let edges = (border.left + padding.left, border.right + padding.right);
     let m = Metrics::of(style);
     let line_height = m.line_height(style);
-    let paint = style.color(Property::BackgroundColor).a != 0 || border.horizontal() + border.vertical() != 0.0;
+    let paint = style.color(Property::BackgroundColor).a != 0 || border.horizontal() + border.vertical() != 0.0 || style.picture_set() != 0 && decorated(style);
     let parent = cx.tree.box_parent(node).expect("an inline box has a parent");
     let parent_style = cx.tree.style(parent);
     let parent_metrics = Metrics::of(parent_style);

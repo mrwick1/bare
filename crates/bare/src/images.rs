@@ -484,9 +484,17 @@ impl Page {
         let mut ids = Vec::new();
         for style in f.styles.each().filter(|s| s.picture_set() != 0) {
             let set = style.pictures();
-            for p in [bare_css::values::Property::BackgroundImage, bare_css::values::Property::MaskImage] {
-                if let bare_css::values::Value::Number(x) = set.get(p) {
-                    ids.push(x as u32);
+            use bare_css::values::{Property as P, Value};
+            for (p, v) in set.iter() {
+                match v {
+                    Value::Number(x) if matches!(p, P::BackgroundImage | P::MaskImage) => ids.push(x as u32),
+                    // Several layers, or the picture of a border or of a list marker.
+                    Value::Grid(g) if matches!(p, P::BackgroundImage | P::MaskImage | P::BorderImageSource | P::ListStyleImage) => {
+                        if let bare_css::grid::Grid::Rare(r) = f.styles.grid(g) {
+                            ids.extend(r.0.iter().filter_map(|a| if let bare_css::rare::Atom::Url(x) = a { Some(*x) } else { None }));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

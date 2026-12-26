@@ -17,10 +17,12 @@ pub mod hints;
 pub mod matching;
 pub mod motion;
 pub mod parser;
+pub mod path;
 pub mod rare;
 #[cfg(test)]
 mod rare_tests;
 pub mod rule_cache;
+pub mod shapes;
 mod scan;
 pub mod selector;
 #[cfg(test)]

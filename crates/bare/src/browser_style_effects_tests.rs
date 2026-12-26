@@ -24,7 +24,7 @@ fn backdrop_filter_is_supported_and_computed() {
     assert_eq!(js(&mut b, "CSS.supports('-webkit-backdrop-filter', 'blur(2px)')"), "true");
     // A picture property has no camel-case accessor (`Property::LISTED`), so read it by name.
     let computed = "['h', 's', 'p'].map(i => getComputedStyle(document.getElementById(i)).getPropertyValue('backdrop-filter')).join()";
-    assert_eq!(js(&mut b, computed), "blur(12px),blur(20px),none");
+    assert_eq!(js(&mut b, computed), "blur(12px),saturate(180%) blur(20px),none");
 }
 
 #[test]
