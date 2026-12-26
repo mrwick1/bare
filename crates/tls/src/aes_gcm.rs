@@ -349,7 +349,7 @@ fn ghash_portable(h: u128, aad: &[u8], ct: &[u8]) -> [u8; 16] {
 // ------------------------------------------------------------------- x86_64 HW
 
 #[cfg(all(target_arch = "x86_64", not(feature = "force-portable")))]
-mod hw {
+pub(crate) mod hw {
     use std::arch::x86_64::*;
 
     pub fn available() -> bool {
@@ -359,14 +359,14 @@ mod hw {
             && is_x86_feature_detected!("sse4.1")
     }
 
-    /// 8 blocks at once hide the latency of AESENC.
+    /// 8 blocks at once hide the latency of AESENC. `N` is the number of round keys: 11, 13 or 15.
     ///
     /// # Safety
     /// The CPU must have the features in `available`.
     #[target_feature(enable = "aes,ssse3,sse4.1")]
-    pub unsafe fn ctr_xor(rk: &[[u8; 16]; 11], nonce: &[u8; 12], ctr: u32, buf: &mut [u8]) {
-        let mut k = [_mm_setzero_si128(); 11];
-        for i in 0..11 {
+    pub unsafe fn ctr_xor<const N: usize>(rk: &[[u8; 16]; N], nonce: &[u8; 12], ctr: u32, buf: &mut [u8]) {
+        let mut k = [_mm_setzero_si128(); N];
+        for i in 0..N {
             // SAFETY: `rk[i]` is 16 readable bytes; loadu has no alignment need.
             k[i] = unsafe { _mm_loadu_si128(rk[i].as_ptr().cast()) };
         }
@@ -383,13 +383,13 @@ mod hw {
             for (j, block) in s.iter_mut().enumerate() {
                 *block = _mm_xor_si128(counter_block(ctr.wrapping_add(j as u32)), k[0]);
             }
-            for rkey in &k[1..10] {
+            for rkey in &k[1..N - 1] {
                 for b in s.iter_mut() {
                     *b = _mm_aesenc_si128(*b, *rkey);
                 }
             }
             for j in 0..8 {
-                let ks = _mm_aesenclast_si128(s[j], k[10]);
+                let ks = _mm_aesenclast_si128(s[j], k[N - 1]);
                 let p = c[16 * j..].as_mut_ptr().cast::<__m128i>();
                 // SAFETY: `c` has 128 bytes, so block j is in range.
                 unsafe { _mm_storeu_si128(p, _mm_xor_si128(ks, _mm_loadu_si128(p))) };
@@ -398,10 +398,10 @@ mod hw {
         }
         for c in chunks.into_remainder().chunks_mut(16) {
             let mut s = _mm_xor_si128(counter_block(ctr), k[0]);
-            for rkey in &k[1..10] {
+            for rkey in &k[1..N - 1] {
                 s = _mm_aesenc_si128(s, *rkey);
             }
-            s = _mm_aesenclast_si128(s, k[10]);
+            s = _mm_aesenclast_si128(s, k[N - 1]);
             let mut ks = [0u8; 16];
             // SAFETY: `ks` is 16 bytes.
             unsafe { _mm_storeu_si128(ks.as_mut_ptr().cast(), s) };
