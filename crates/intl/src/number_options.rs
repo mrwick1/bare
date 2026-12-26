@@ -219,7 +219,12 @@ pub fn initialize<A: Options>(
     };
     let notation = options.choice(who, "notation", &NOTATIONS)?.unwrap_or(0);
     f.notation = notation as u8;
-    gate = gate.or(options.digits(who, &mut f, if notation == 3 { (0, 0) } else { defaults })?);
+    gate = gate.or(options.digits(who, &mut f, match notation {
+        3 => (0, 0),
+        // The digits of the currency are for the standard notation only.
+        1 | 2 if style == 2 => (0, 3),
+        _ => defaults,
+    })?);
     f.compact_long = options.choice(who, "compactDisplay", &["short", "long"])?.unwrap_or(0) == 1;
     f.grouping = options.grouping(who, notation == 3)?;
     f.sign = match options.choice(who, "signDisplay", &SIGN_DISPLAYS)?.unwrap_or(0) {

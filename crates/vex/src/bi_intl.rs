@@ -50,6 +50,9 @@ mod resolved_tests;
 #[path = "bi_intl_supported_values_tests.rs"]
 mod supported_values_tests;
 #[cfg(test)]
+#[path = "bi_intl_live_sites_tests.rs"]
+mod live_sites_tests;
+#[cfg(test)]
 #[path = "bi_intl_number_locale_tests.rs"]
 mod number_locale_tests;
 #[cfg(test)]
@@ -142,8 +145,16 @@ fn namespace(rt: &mut Realm) -> Value {
         factory("ListFormat", constructor::<LIST>),
         factory("PluralRules", constructor::<PLURAL>),
         m("supportedValuesOf", 1, supported_values),
+        m("getCanonicalLocales", 1, canonical_locales),
     ]);
     object.value()
+}
+
+/// `Intl.getCanonicalLocales(locales)`.
+fn canonical_locales(rt: &mut Realm, _: Value, args: &[Value]) -> R<Value> {
+    let tags = locales(rt, arg(args, 0))?;
+    let values: Vec<_> = tags.iter().map(|s| rt.string(s)).collect();
+    Ok(rt.new_array(&values))
 }
 
 /// `Intl.supportedValuesOf(key)`: the values that the constructors accept, sorted. The time zones include the IANA links, because

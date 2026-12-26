@@ -252,7 +252,8 @@ impl<'a> Fc<'a> {
                     self.op(Op::LoadUndef, r, 0, 0);
                     self.set_live(r);
                 }
-                (VK::Var, Home::Ctx { .. }, None) if inited.contains(&d.name) => {}
+                // A function declaration can run before that text and read the captured variable.
+                (VK::Var, Home::Ctx { .. }, None) if h.funcs.is_empty() && inited.contains(&d.name) => {}
                 (VK::Var, Home::Ctx { level, slot }, None) if &*d.name != "this" => {
                     let t = self.alloc();
                     self.op(Op::LoadUndef, t, 0, 0);

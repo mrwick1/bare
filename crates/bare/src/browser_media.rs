@@ -1300,11 +1300,18 @@ fn text_tracks<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Ar
     s.charge(d.media.lists.borrow().len() as u64 + 1)?;
     let found = d.media.lists.borrow().iter().find(|(_, l)| l.node == n).map(|(&o, _)| o);
     if let Some(o) = found { return Ok(d.obj_local(s, o)); }
-    let p = s.new_object()?;
-    let pid = obj_id::<E>(s, p).expect("an object");
+    let pid = d.obj_s(s, d.p().et)?;
+    let p = d.obj_local(s, pid);
     old::<E, _>(s, |it| crate::browser_lazy::tag(d, it, pid, "TextTrackList"))?;
     d.def_get_l(s, p, "length", caption_list_length, None)?;
     let o = d.new_source_s(s, crate::browser_sources::Source::Captions, Some(pid))?;
+    // The host key of the list says that it is a source, so its prototype (one for each list) is the event target that holds the listeners.
+    // No event fires on a list yet.
+    {
+        let mut st = d.st.borrow_mut();
+        st.add_target(s.engine(), pid, crate::browser::Owner::Target(Target::Obj(pid)));
+        st.by_obj.insert(o, Target::Obj(pid));
+    }
     d.media.lists.borrow_mut().insert(o, CaptionList { node: n, revision: None, ids: Vec::new() });
     Ok(d.obj_local(s, o))
 }

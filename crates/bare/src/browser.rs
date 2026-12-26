@@ -1685,6 +1685,11 @@ impl<E: Eng> Dom<E> {
             let f = self.link_s(s, f, proto, name)?;
             fixed.push(f);
             ctors.push((name, f));
+            if name == "Document" {
+                // Every document is an HTML document here, so `HTMLDocument` is the same interface (Chrome: a subclass of `Document`).
+                let f = self.obj_local(s, f);
+                s.define_str(g, "HTMLDocument", f, Attrs { writable: true, enumerable: false, configurable: true })?;
+            }
         }
         // constants
         for (iface, consts) in [

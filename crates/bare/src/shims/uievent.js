@@ -6,6 +6,9 @@
   var U = new WeakMap();
   var W = new WeakMap();
   function get(map, o) { var s = map.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; }
+  // An event that this constructor did not make (a `FocusEvent`, or an event of the window) has no entry. The getter of `type` throws for no event.
+  var type = Object.getOwnPropertyDescriptor(Event.prototype, 'type').get;
+  function ui(o) { var s = U.get(o); if (!s) { type.call(o); s = { view: o.isTrusted ? window : null, detail: 0 }; } return s; }
   function need(name, n) { if (n < 1) throw new TypeError("Failed to construct '" + name + "': 1 argument required, but only 0 present."); }
   class UIEvent extends Event {
     constructor(type, init = null) {
@@ -15,10 +18,10 @@
       if (v != null && v !== window) throw new TypeError("Failed to construct 'UIEvent': Failed to read the 'view' property from 'UIEventInit': Failed to convert value to 'Window'.");
       U.set(this, { view: v == null ? null : v, detail: i.detail | 0 });
     }
-    get view() { return get(U, this).view; }
-    get detail() { return get(U, this).detail; }
-    get which() { get(U, this); return 0; }
-    get sourceCapabilities() { get(U, this); return null; }
+    get view() { return ui(this).view; }
+    get detail() { return ui(this).detail; }
+    get which() { ui(this); return 0; }
+    get sourceCapabilities() { ui(this); return null; }
   }
   function num(i, k) {
     var v = i[k];
