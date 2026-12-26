@@ -6,6 +6,9 @@
 //! - `run_steps`: run a whole step file and give its report.
 //! - `run_suite`: run a directory of step files with one shared login in K worker processes (`bare-drive --suite`) and give a short summary.
 //! - `ensure_session`, `save_state`: a logged-in live page from a saved session (in memory by default), or a new login when it is no longer valid.
+//! - `profiles`: the disk profiles with their sites and the sessions that use each. Several sessions of this server may use one profile at once;
+//!   `open state=` with no profile and `ensure_session` run in memory; `open state=` with a profile that another session uses fails, as does `storage action=clear`
+//!   of `local` or `cookies` (`profile_mode=memory` is the way out).
 //! - `open`, `step`, `close`: a live session. `open profile=NAME` keeps its cookies and `localStorage` on disk (`bare::profile`); the
 //!   default is the profile `default`, or memory when another process holds it. `open profile_mode=memory` is a clean session with no profile. `open` loads a page, each `step` call runs more step lines on the same page, and `close`
 //!   ends it. Each call gives the report of its own steps only, so the server keeps no old records.
@@ -70,6 +73,47 @@ struct Live {
     profile: String,
     /// The last full `snapshot` reply: the arguments, the document and a hash of the text without the rev line.
     last_snap: Option<(String, String, u64)>,
+    /// The claim of this session on its disk profile. Ends with the session.
+    uses: Option<ProfileUse>,
+}
+
+/// The sessions of this process that use each disk profile, by directory.
+static PROFILE_USERS: Mutex<Vec<(std::path::PathBuf, usize)>> = Mutex::new(Vec::new());
+
+/// One session that uses a disk profile. The claim ends on drop.
+struct ProfileUse(std::path::PathBuf);
+
+impl ProfileUse {
+    /// Claim `dir`. With `alone`, it is refused while another session uses it. Gives the claim and the number of other sessions.
+    fn take(dir: &std::path::Path, alone: bool) -> Result<(ProfileUse, usize), ()> {
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut all = lock(&PROFILE_USERS);
+        let at = all.iter().position(|(d, _)| *d == dir).unwrap_or_else(|| { all.push((dir.clone(), 0)); all.len() - 1 });
+        let others = all[at].1;
+        if alone && others > 0 {
+            return Err(());
+        }
+        all[at].1 += 1;
+        Ok((ProfileUse(dir), others))
+    }
+}
+
+impl Drop for ProfileUse {
+    fn drop(&mut self) {
+        let mut all = lock(&PROFILE_USERS);
+        if let Some(at) = all.iter().position(|(d, _)| *d == self.0) {
+            all[at].1 -= 1;
+            if all[at].1 == 0 {
+                all.swap_remove(at);
+            }
+        }
+    }
+}
+
+/// The number of sessions of this process that use `dir`.
+fn profile_users(dir: &std::path::Path) -> usize {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    lock(&PROFILE_USERS).iter().find(|(d, _)| *d == dir).map_or(0, |(_, n)| *n)
 }
 
 /// What is known independently of the text receipt, including errors after dispatch.
@@ -320,7 +364,7 @@ impl Shared {
             return self.finish(job, result);
         }
         match tool.as_str() {
-            "run_steps" | "run_suite" | "sessions" => self.oneshot(job),
+            "run_steps" | "run_suite" | "sessions" | "profiles" => self.oneshot(job),
             _ => self.route(job),
         }
     }
@@ -685,6 +729,7 @@ impl Server {
             "emulate" => self.emulate(&args).map_err(Failure::from),
             "diagnose" => self.diagnose(&args).map_err(Failure::from),
             "sessions" => Ok(self.sessions()),
+            "profiles" => Ok(profiles()),
             "sessions_probe" => self.live_mut(&args).and_then(|l| l.session.collect()).and_then(|_| self.late(&args)).map_err(Failure::from),
             "storage" => self.storage(&args).map_err(Failure::from),
             "screenshot" => return self.screenshot(&args).unwrap_or_else(|e| fail(Failure::from(e), &red)),
@@ -800,15 +845,16 @@ impl Server {
             },
             None => None,
         };
+        let saved = state.is_some();
         // The JSON step report only on request: on a large site it has tens of thousands of characters (#398).
         if args.get("report").and_then(Value::as_bool) == Some(true) {
-            let (rep, failure) = self.start(args, url, state)?;
+            let (rep, failure) = self.start(args, url, state, saved)?;
             self.arm(args)?;
             return if failure.is_none() { Ok(rep) } else { Err(rep) };
         }
         let mut a = args.clone();
         a["compact"] = json!(true);
-        let (rep, failure) = self.start(&a, url, state)?;
+        let (rep, failure) = self.start(&a, url, state, saved)?;
         let rep = rep + &self.state_line(args);
         if failure.is_some() {
             return Err(rep);
@@ -825,13 +871,16 @@ impl Server {
 
     /// Start a live session on URL, from a saved session or with an empty profile. One live session at a time: this ends the old one
     /// (and closes its window). Gives the report of the open step and its typed failure, if any.
-    fn start(&mut self, args: &Value, url: &str, state: Option<StorageState>) -> Result<(String, Option<Failure>), String> {
+    fn start(&mut self, args: &Value, url: &str, state: Option<StorageState>, saved: bool) -> Result<(String, Option<Failure>), String> {
         let name = session_name(args);
         let _ = self.close(args);
         let (opt, red, vars) = self.options(args)?;
         // The old session of this name ended above, so its profile is free again.
         let named = args.get("profile").and_then(Value::as_str);
-        let (profile, note) = match args.get("profile_mode").and_then(Value::as_str) {
+        let mode = args.get("profile_mode").and_then(Value::as_str);
+        // A saved state or a login replaces tokens: with no profile named, such a session is in memory and never touches `default`.
+        let (profile, mut note) = match mode {
+            None if saved && named.is_none() => (None, "profile memory (nothing saved)".to_string()),
             // A locked profile: the agent needs the way out, not only the holder.
             None | Some("disk") => bare_drive::profile::Profile::choose(named)
                 .map_err(|e| if e.contains(" is in use ") { e + ": close the session that holds it (sessions lists them), open another profile, or use profile_mode memory" } else { e })?,
@@ -839,6 +888,20 @@ impl Server {
             Some("memory") => (None, "profile memory (nothing saved)".to_string()),
             Some(other) => return Err(format!("profile_mode {other:?}: allowed values are disk and memory")),
         };
+        let named_note = note.clone();
+        let mut uses = None;
+        if let Some(p) = &profile {
+            // A saved state would replace the live tokens of the session that holds the profile.
+            let Ok((claim, others)) = ProfileUse::take(p.dir(), saved && named.is_some()) else {
+                return Err(format!("{note}: another session uses this profile, and a saved state would replace its tokens: open it with profile_mode=memory, or close the other session"));
+            };
+            uses = Some(claim);
+            if others > 0 {
+                note += &format!(" (shared with {others} {})", if others == 1 { "session" } else { "sessions" });
+            } else if std::fs::read_dir(p.dir()).is_ok_and(|d| d.flatten().all(|e| e.file_name() == "profile.lock")) {
+                note += " (new, empty)";
+            }
+        }
         // One client for the server: a script or a style sheet that an earlier `open` loaded is in its reply cache, and its connections stay
         // open. `fresh` gives this open a clean client. Cookies and storage are the document's own either way.
         let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { lock(&self.shared.net).fork() };
@@ -860,8 +923,8 @@ impl Server {
             p.cookies().iter().for_each(|c| _ = keep(c));
             session.use_profile(p);
         }
-        let profile = if note.starts_with("profile ") && !note.contains(" not used") { note.clone() } else { "in memory".into() };
-        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base, profile, last_snap: None });
+        let profile = if note.starts_with("profile ") && !note.contains(" not used") { named_note } else { "in memory".into() };
+        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base, profile, last_snap: None, uses });
         let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {}", step_url(url)))?;
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
@@ -932,7 +995,7 @@ impl Server {
         };
         let had = found.is_some();
         if had {
-            let (_, open_failure) = self.start(args, url, found)?;
+            let (_, open_failure) = self.start(args, url, found, true)?;
             if expired.is_some() && let Some(failure) = open_failure {
                 return Err(failure);
             }
@@ -947,7 +1010,7 @@ impl Server {
             }
         }
         // The open of a profile with no state, then the login and the check; a failure gives the report of the failing step.
-        let (r, failure) = self.start(args, url, None)?;
+        let (r, failure) = self.start(args, url, None, true)?;
         if failure.is_some() {
             return Err(r.into());
         }
@@ -1906,7 +1969,7 @@ impl Server {
         self.wake_on_done(&mut session);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())));
         session.set_downloads(dl.clone());
-        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into(), last_snap: None });
+        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into(), last_snap: None, uses: None });
         let args = json!({"session": name, "compact": true});
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
@@ -1932,6 +1995,10 @@ impl Server {
         }
         let cap = |v: &str| if v.chars().count() > 300 { format!("{}...", v.chars().take(300).collect::<String>()) } else { v.to_string() };
         let live = self.live_mut(args)?;
+        // A clear removes logins that the other sessions of the profile use too.
+        if action == "clear" && area != "session" && let Some(u) = &live.uses && profile_users(&u.0) > 1 {
+            return Err(format!("another session uses this profile: clearing {area} would remove its tokens too. Use profile_mode=memory for a session that clears. area=session is allowed"));
+        }
         let out = match (area, action) {
             ("cookies", "get") => {
                 let st = live.session.export_state().ok_or("the page has no session")?;
@@ -2054,9 +2121,34 @@ fn with_out(mut json: String, opt: &Options, end: bool) -> String {
     json
 }
 
+/// The disk profiles of this machine: name, the sites with a live cookie, the last use, and the sessions of this process that use it.
+/// It reads files only: no lock, no new directory, no cookie name or value.
+fn profiles() -> String {
+    let list = bare_drive::profile::list();
+    if list.is_empty() {
+        return "no profiles".into();
+    }
+    let now = std::time::SystemTime::now();
+    let mut out: Vec<String> = list.iter().map(|(name, dir)| match bare_drive::profile::summarize(dir) {
+        Err(e) => format!("{name}: error: {e}"),
+        Ok(s) => {
+            let last = s.last_use.and_then(|t| now.duration_since(t).ok()).map_or("unknown".to_string(), |d| match d.as_secs() {
+                0..=119 => "just now".into(),
+                120..=7199 => format!("{} min ago", d.as_secs() / 60),
+                7200..=172_799 => format!("{} h ago", d.as_secs() / 3600),
+                n => format!("{} days ago", n / 86400),
+            });
+            let sites = if s.sites.is_empty() { "no sites with a cookie".to_string() } else { format!("sites {}", s.sites.join(", ")) };
+            format!("{name}: {sites}; last use {last}; sessions here: {}", profile_users(dir))
+        }
+    }).collect();
+    out.push("A site with a cookie is not proof of a valid login: the site may have ended the login.".into());
+    out.join("\n")
+}
+
 /// The tools that `tools/list` shows until `more_tools` runs (or with `BARE_MCP_TOOLS=all`): those an agent uses on most pages. A host
 /// sends the whole list to the model with each request, so the other tools wait behind `more_tools`. Every tool can be called by name.
-const CORE: [&str; 12] = ["open", "step", "save_state", "ensure_session", "close", "snapshot", "act", "find", "read", "links", "eval", "downloads"];
+const CORE: [&str; 13] = ["open", "step", "save_state", "ensure_session", "close", "snapshot", "act", "find", "read", "links", "eval", "downloads", "profiles"];
 
 /// The tool list, built once on the first call and kept: like a module-level `const` that is computed lazily in JS.
 fn tool_list() -> &'static Value {
@@ -2342,7 +2434,7 @@ fn tools() -> Value {
         },
         {
             "name": "open",
-            "description": "Start a live session: load URL: http(s), about:blank, data: (write %23 for #) or file: (needs --file-root or BARE_FILE_ROOT on the server). A new open starts a new session with only its own options; the old one ends. Emulation options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals). Returns a receipt: ok or the failure, time, script errors, failed requests.",
+            "description": "Start a live session: load URL: http(s), about:blank, data: (write %23 for #) or file: (needs --file-root or BARE_FILE_ROOT on the server). A new open starts a new session with only its own options; the old one ends. state= with no profile: memory; with a profile another session uses: error. Emulation options: see emulate. Returns a receipt: ok or the failure, time, script errors, failed requests.",
             "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (file: needs --file-root or BARE_FILE_ROOT)."}, "profile": {"type": "string", "description": "Profile name or path. Default: default."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: nothing read or saved."}, "state": {"type": "string", "description": "Saved session name to start from."}, "file": {"type": "string", "description": "With state: read the session from this file."}, "snapshot": {"type": "boolean", "description": "Add the snapshot after the receipt."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "report": {"type": "boolean", "description": "The full JSON report instead of the receipt."}, "fresh": {"type": "boolean", "description": "No cache or connections from earlier opens."}})), &["url"]),
         },
         {
@@ -2357,7 +2449,7 @@ fn tools() -> Value {
         },
         {
             "name": "ensure_session",
-            "description": "Get a logged-in live page. Restores the session saved under name (memory, else file), opens url and runs check. If none is saved or check fails, opens url with an empty profile, runs login, runs check, and saves the session. With expired, a failed restored check must also pass those steps before login runs. The page stays open: go on with step. Returns session: restored, created or recreated. Use ${NAME} with secrets_file for credentials.",
+            "description": "Get a logged-in live page. Restores the session saved under name (memory, else file), opens url and runs check. If none is saved or check fails, opens url with an empty session, runs login, runs check, and saves the session. With expired, a failed restored check must also pass those steps before login. The page stays open: go on with step. Returns session: restored, created or recreated. Use ${NAME} with secrets_file for credentials. Runs in memory.",
             "inputSchema": with(json!({
                 "name": {"type": "string"},
                 "url": {"type": "string", "description": "The page to open."},
@@ -2427,7 +2519,7 @@ fn tools() -> Value {
         },
         {
             "name": "emulate",
-            "description": "Change the device of the live session: the emulation fields of open (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals) and the size (width, height). Fields you leave out stay; null clears one; reset clears all first. If the reply names user_agent, is_mobile or has_touch in reload_to_apply, reload the page. A new open does not keep it.",
+            "description": "Change the device of the live session: the emulation fields of open and the size (width, height). Fields you leave out stay; null clears one; reset clears all first. If the reply names user_agent, is_mobile or has_touch in reload_to_apply, reload the page. A new open does not keep it.",
             "inputSchema": {"type": "object", "properties": extend(emulation::emulate_schema(), json!({"session": S})).as_object().expect("object").clone()},
         },
         {
@@ -2461,13 +2553,18 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {"session": S, "op": {"type": "string", "enum": ["list", "pause", "resume", "cancel", "limit"]}, "id": {"type": "integer"}, "bytes_per_second": {"type": "integer"}}},
         },
         {
+            "name": "profiles",
+            "description": "Disk profiles: name, sites with an unexpired cookie, last use, sessions using it. No cookie values.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
             "name": "sessions",
             "description": "The live sessions and their URLs. A tab that a page opened is listed, also when no reply named it yet.",
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
             "name": "storage",
-            "description": "Read, set or clear cookies, localStorage or sessionStorage. Without key, get lists all and clear removes all. Known secrets show as [secret].",
+            "description": "Read, set or clear cookies, localStorage or sessionStorage. Without key, get lists all and clear removes all. clear of local or cookies fails while another session uses the profile. Known secrets show as [secret].",
             "inputSchema": {"type": "object", "properties": {"session": S, "area": {"type": "string", "enum": ["local", "session", "cookies"], "description": "Default local."}, "action": {"type": "string", "enum": ["get", "set", "clear"], "description": "Default get."}, "key": {"type": "string"}, "value": {"type": "string"}}},
         },
     ])
@@ -2543,7 +2640,7 @@ mod dispatch_tests {
         let opt = Options { size: (1280, 800), timeout: Duration::from_secs(1), out: None, window: false, progress: false };
         let session = Session::new(&opt);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-cancel-unit-{}", std::process::id())));
-        let live = Live { last_snap: None, ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() };
+        let live = Live { last_snap: None, ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into(), uses: None };
         let mut server = Server { shared: test_shared(), live: HashMap::from([("main".into(), live)]), queue: Weak::new() };
         set_cancel(Some(Arc::new(AtomicBool::new(true))));
         let result = server.run_live_typed(&json!({}), "cookie set should_not_run yes");

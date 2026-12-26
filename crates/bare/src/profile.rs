@@ -205,6 +205,13 @@ impl Profile {
         Ok(Profile { owner })
     }
 
+    /// The handle of the owner that this process has open for `dir`, if any. It takes no lock and makes no file.
+    pub fn joined(dir: &Path) -> Option<Profile> {
+        let path = std::fs::canonicalize(dir).ok()?.join("profile.lock");
+        let owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        owners.as_ref()?.get(&path)?.upgrade().map(|owner| Profile { owner })
+    }
+
     /// A new store over the live state of this profile: the cookies, `localStorage`, IndexedDB, caches and permissions that every session
     /// of the profile shares, and an own `sessionStorage` and service worker hub (it starts with the saved registrations). The first call
     /// reads the files; a damaged file is an error that names it, and the next call reads again.
@@ -355,27 +362,70 @@ impl Profile {
     }
 
     fn damaged(&self, name: &str) -> String {
-        format!("{}: the profile file is damaged; delete it to start that part empty", self.owner.dir.join(name).display())
+        damaged_in(&self.owner.dir, name)
     }
 
     /// The payload of a file whose magic and CRC are right. `None`: no file.
-    fn read(&self, (name, magic): (&str, &[u8; 8])) -> Result<Option<Vec<u8>>, String> {
-        let path = self.owner.dir.join(name);
-        let b = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("{}: cannot read ({})", path.display(), e.kind())),
-        };
-        let ok = b.len() >= 12 && b.starts_with(magic) && {
-            let (body, crc) = b.split_at(b.len() - 4);
-            crc32fast::hash(body).to_le_bytes() == crc
-        };
-        ok.then(|| b[8..b.len() - 4].to_vec()).map(Some).ok_or_else(|| self.damaged(name))
+    fn read(&self, file: (&str, &[u8; 8])) -> Result<Option<Vec<u8>>, String> {
+        read_in(&self.owner.dir, file)
     }
 
     fn write(&self, file: (&str, &[u8; 8]), payload: Vec<u8>) -> Result<(), String> {
         write_file(&self.owner.dir, file, payload)
     }
+}
+
+fn damaged_in(dir: &Path, name: &str) -> String {
+    format!("{}: the profile file is damaged; delete it to start that part empty", dir.join(name).display())
+}
+
+/// The payload of a file in `dir` whose magic and CRC are right. `None`: no file. It changes nothing.
+fn read_in(dir: &Path, (name, magic): (&str, &[u8; 8])) -> Result<Option<Vec<u8>>, String> {
+    let path = dir.join(name);
+    let b = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: cannot read ({})", path.display(), e.kind())),
+    };
+    let ok = b.len() >= 12 && b.starts_with(magic) && {
+        let (body, crc) = b.split_at(b.len() - 4);
+        crc32fast::hash(body).to_le_bytes() == crc
+    };
+    ok.then(|| b[8..b.len() - 4].to_vec()).map(Some).ok_or_else(|| damaged_in(dir, name))
+}
+
+/// What `profiles` tells about a profile directory.
+pub struct Summary {
+    /// The cookie domains with a cookie that has not expired (or is a session cookie), sorted.
+    pub sites: Vec<String>,
+    /// The newest change of a file in the directory (an open writes `profile.lock`).
+    pub last_use: Option<std::time::SystemTime>,
+}
+
+/// The directories in the profiles folder of this machine, by name. No folder, or no data directory: none. It makes nothing.
+pub fn list() -> Vec<(String, PathBuf)> {
+    let Some(data) = bare_os::data_dir() else { return Vec::new() };
+    let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(data.join("profiles")).into_iter().flatten().flatten().filter(|e| e.path().is_dir()).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect();
+    out.sort();
+    out
+}
+
+/// Read a profile directory for `profiles`: no lock, no new file, no new directory. A profile that this process has open gives its live
+/// cookies. A damaged file is an error.
+pub fn summarize(dir: &Path) -> Result<Summary, String> {
+    let cookies = match Profile::joined(dir) {
+        Some(p) => p.cookies(),
+        None => match read_in(dir, COOKIES)? {
+            Some(b) => decode_cookies(&b).ok_or_else(|| damaged_in(dir, COOKIES.0))?,
+            None => Vec::new(),
+        },
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64);
+    let mut sites: Vec<String> = cookies.iter().filter(|c| c.expires.is_none_or(|e| e > now)).map(|c| c.domain.clone()).collect();
+    sites.sort();
+    sites.dedup();
+    let last_use = std::fs::read_dir(dir).ok().and_then(|d| d.flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).max());
+    Ok(Summary { sites, last_use })
 }
 
 /// Write a file: magic, payload and CRC to a temporary file (mode 0600), `fsync`, then a rename over the old one.
