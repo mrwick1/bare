@@ -25,9 +25,11 @@
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
 
+use crate::advances;
 use crate::font::{self, Face, Units};
 use bare_css::cascade::ComputedStyle;
 use bare_css::values::{Keyword, Property, Value};
+use icu_segmenter::{LineSegmenter, options::LineBreakOptions};
 
 /// The `white-space` rules of a box, as three switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +164,8 @@ impl Transform {
 pub enum Piece {
     /// Letters with no space between them. The word may go on in the next text node: `a<b>b</b>` is one word.
     Word { start: u32, end: u32, width: Units },
+    /// The start of a word, up to a place where a line may break with no space: `line-` of `line-height`.
+    Part { start: u32, end: u32, width: Units },
     /// Spaces. With `collapse`, the whole run of spaces, tabs and newlines is one space wide. A line may break after it.
     Space { start: u32, end: u32, width: Units },
     /// A newline that ends the line (`pre`, `pre-wrap`, `pre-line`).
@@ -197,8 +201,8 @@ pub struct Pieces<'t> {
     ws: WhiteSpace,
     transform: Transform,
     face: Face,
-    /// The advances of the letters 0 to 127, and is a word of them as wide as their sum? Not when `text-transform` changes the letters.
-    table: &'static [u16; 128],
+    /// The advances of the letters (`stops`), and is a word of them as wide as their sum? Not when `text-transform` changes the letters.
+    table: &'static [u16; 256],
     plain: bool,
     flow: &'t mut Flow,
     // `&mut`: the iterator changes the `Flow` of its caller, so the next text node sees where this one ended.
@@ -206,12 +210,94 @@ pub struct Pieces<'t> {
 
 /// Cut the text of a node into pieces.
 pub fn pieces<'t>(text: &'t str, ws: WhiteSpace, transform: Transform, face: Face, flow: &'t mut Flow) -> Pieces<'t> {
-    Pieces { text, pos: 0, ws, transform, face, table: face.ascii(), plain: transform == Transform::None, flow }
+    Pieces { text, pos: 0, ws, transform, face, table: stops_of(face), plain: transform == Transform::None, flow }
 }
 
 fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n')
     // The HTML parser already turned `\r` into `\n`. The form feed (`\x0c`) stays a letter, as in Chrome.
+}
+
+/// The advance of each ASCII letter, with `STOP` on a byte that ends the word, that a line may break next to, or that is not
+/// ASCII. So a word needs one look at each letter.
+const STOP: u16 = 0x8000;
+
+const fn stops(advances: &[u16; 128]) -> [u16; 256] {
+    let mut t = [STOP; 256];
+    let mut i = 0;
+    while i < 128 {
+        t[i] = advances[i] | if matches!(i as u8, b' ' | b'\t' | b'\n' | b'-' | b'?' | b'(' | b'<' | b'[' | b'{') { STOP } else { 0 };
+        i += 1;
+    }
+    t
+}
+
+#[inline(always)]
+fn stops_of(face: Face) -> &'static [u16; 256] {
+    static MONO: [u16; 256] = stops(&[font::LETTER as u16; 128]);
+    static BOLD: [u16; 256] = stops(&advances::BOLD_ASCII);
+    static SERIF: [u16; 256] = stops(&advances::SERIF_ASCII);
+    static SERIF_BOLD: [u16; 256] = stops(&advances::SERIF_BOLD_ASCII);
+    static UPRIGHT: [u16; 256] = stops(&[font::STANDING as u16; 128]);
+    static REGULAR: [u16; 256] = stops(&advances::REGULAR_ASCII);
+    match face {
+        Face::Mono | Face::MonoBold => &MONO,
+        Face::SansBold => &BOLD,
+        Face::Serif => &SERIF,
+        Face::SerifBold => &SERIF_BOLD,
+        Face::Upright => &UPRIGHT,
+        _ => &REGULAR,
+    }
+}
+
+/// May a line break between two ASCII letters? The table of Chrome 159, asked for each pair (`kFastLineBreakTable`). It is
+/// not the table of Unicode: no break after a `/`. A digit after a `-` also needs a letter or a digit before the `-`.
+fn breaks_between(a: u8, b: u8) -> bool {
+    match a {
+        b'-' => !matches!(b, b'!' | b'$' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'>' | b'?' | b']' | b'}' | 0..=b' ' | 127),
+        b'?' => !matches!(b, b'!' | b'"' | b'\'' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'?' | b']' | b'}' | 0..=b' ' | 127),
+        b'(' | b'<' | b'[' | b'{' | b'$' | b'\'' | b'/' | b'@' | b'^' | b'_' | b'`' | 0..=b' ' | 127.. => false,
+        _ => !a.is_ascii_alphanumeric() && matches!(b, b'(' | b'<' | b'[' | b'{'),
+    }
+}
+
+/// May a line break between the text of a node and the text of the next one? `foo-<b>bar</b>`.
+#[inline(always)]
+pub fn breaks(before: &str, text: &str) -> bool {
+    match (before.as_bytes().last(), text.as_bytes().first()) {
+        (Some(&a), Some(&b)) if (a | b) >= 0x80 => breaks_wide(before, text),
+        (Some(&a), Some(&b)) => !a.is_ascii_alphanumeric() && breaks_between(a, b),
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn breaks_wide(before: &str, text: &str) -> bool {
+    let (Some(a), Some(b)) = (before.chars().next_back(), text.chars().next()) else { return false };
+    let pair = String::from_iter([a, b]);
+    wide_break(&pair, 0) == Some(a.len_utf8())
+}
+
+/// The first place in `text` after `from` where Unicode lets a line break (UAX 14), up to the first space. Chrome asks ICU
+/// too for a pair with a letter outside Latin-1.
+#[cold]
+#[inline(never)]
+fn wide_break(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut seen = from;
+    for b in LineSegmenter::new_for_non_complex_scripts(LineBreakOptions::default()).segment_str(&text[from..]) {
+        let at = from + b;
+        if bytes[seen..at].iter().any(|&b| is_space(b)) || at == bytes.len() || is_space(bytes[at]) {
+            return None;
+        }
+        seen = at;
+        // A soft hyphen is not shown yet when a line breaks there, so no line breaks there.
+        if at > from && !text[..at].ends_with('\u{ad}') && (bytes[at] >= 0x80 || bytes[at - 1] >= 0x80 || breaks_between(bytes[at - 1], bytes[at])) {
+            return Some(at);
+        }
+    }
+    None
 }
 
 impl Iterator for Pieces<'_> {
@@ -223,26 +309,23 @@ impl Iterator for Pieces<'_> {
             let start = self.pos;
             let &b = bytes.get(start)?;
             if !is_space(b) {
-                // A word: up to the next space. A byte of a letter outside ASCII is never a space byte, so the end is
-                // always between two letters.
-                // One pass finds the end and adds up the widths, up to the first letter outside ASCII (a byte of 0x80 or more).
+                // A word: up to the next space, or to a place where a line may break.
+                // One pass finds the end and adds up the widths, up to a byte that needs a closer look.
                 let table = self.table;
-                let (mut ascii, mut sum, mut end) = (true, 0u64, start);
+                let (mut sum, mut end) = (0u64, start);
                 while let Some(&b) = bytes.get(end)
-                    && !is_space(b)
+                    && let w = table[b as usize]
+                    && w & STOP == 0
                 {
-                    if b >= 0x80 {
-                        ascii = false;
-                        end += bytes[end..].iter().position(|&b| is_space(b)).unwrap_or(bytes.len() - end);
-                        break;
-                    }
-                    sum += table[b as usize] as u64;
+                    sum += w as u64;
                     end += 1;
                 }
+                if !self.plain || bytes.get(end).is_some_and(|&b| !is_space(b)) {
+                    return Some(self.word(start, end, sum));
+                }
                 self.pos = end;
-                let width = if ascii && self.plain { sum.min(Units::MAX as u64) as Units } else { self.width(&self.text[start..end]) };
                 self.flow.after_space = false;
-                return Some(Piece::Word { start: start as u32, end: end as u32, width });
+                return Some(Piece::Word { start: start as u32, end: end as u32, width: sum.min(Units::MAX as u64) as Units });
             }
             if !self.ws.collapse {
                 // Spaces are kept: each space is one space wide, each tab and newline is a piece of its own.
@@ -280,6 +363,60 @@ impl Iterator for Pieces<'_> {
 }
 
 impl Pieces<'_> {
+    /// The rest of the word from `start`, with a byte at `end` that is not a plain letter. `sum`: the width up to there.
+    #[inline(never)]
+    fn word(&mut self, start: usize, mut end: usize, mut sum: u64) -> Piece {
+        let bytes = self.text.as_bytes();
+        let mut ascii = true;
+        let part = loop {
+            let Some(&b) = bytes.get(end).filter(|&&b| !is_space(b)) else { break false };
+            let w = self.table[b as usize];
+            let (to, part) = if w & STOP == 0 { (end + 1, false) } else { self.look(start, end, b) };
+            if to > end {
+                sum += (w & !STOP) as u64;
+            }
+            // The letters outside ASCII have no width in the table.
+            ascii &= b < 0x80;
+            end = to;
+            if part {
+                break true;
+            }
+        };
+        self.pos = end;
+        let width = if ascii && self.plain { sum.min(Units::MAX as u64) as Units } else { self.width(&self.text[start..end]) };
+        self.flow.after_space = false;
+        let (start, end) = (start as u32, end as u32);
+        if part { Piece::Part { start, end, width } } else { Piece::Word { start, end, width } }
+    }
+
+    /// A byte of the word from `start` that is not a plain letter: where the word goes on, and if a line may break there.
+    fn look(&self, start: usize, end: usize, b: u8) -> (usize, bool) {
+        let bytes = self.text.as_bytes();
+        if b >= 0x80 {
+            // The letters of Latin, Greek, Cyrillic, Hebrew and Arabic, and the quotes of English: no break.
+            let quote = b == 0xe2 && bytes[end + 1] == 0x80 && matches!(bytes[end + 2], 0x98..=0x9d);
+            if self.ws.wrap && b >= 0xdb && !quote {
+                return match wide_break(self.text, start) {
+                    Some(at) => (at, true),
+                    None => (bytes[end..].iter().position(|&b| is_space(b)).map_or(bytes.len(), |i| end + i), false),
+                };
+            }
+            return (end + if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }, false);
+        }
+        if !self.ws.wrap {
+            return (end + 1, false);
+        }
+        if !matches!(b, b'-' | b'?') {
+            let before = end > start && breaks_between(bytes[end - 1], b);
+            return if before { (end, true) } else { (end + 1, false) };
+        }
+        let next = bytes.get(end + 1).copied().unwrap_or(0);
+        let minus = b == b'-' && next.is_ascii_digit() && !(end > 0 && bytes[end - 1].is_ascii_alphanumeric());
+        // `-\u{2013}`: Unicode has the answer. The other letters are as in ASCII.
+        let breaks = !minus && if next >= 0xdb { wide_break(self.text, end) == Some(end + 1) } else { next >= 0x80 || breaks_between(b, next) };
+        (end + 1, breaks)
+    }
+
     /// The width of a word, after `text-transform`. A change of case can change the number of letters: `ß` becomes `SS`.
     fn width(&self, word: &str) -> Units {
         let face = self.face;
@@ -345,7 +482,7 @@ mod tests {
     fn cut(text: &str, ws: WhiteSpace, transform: Transform, flow: &mut Flow) -> Vec<String> {
         pieces(text, ws, transform, Face::Mono, flow)
             .map(|p| match p {
-                Piece::Word { start, end, width } => format!("{}:{}", &text[start as usize..end as usize], width),
+                Piece::Word { start, end, width } | Piece::Part { start, end, width } => format!("{}:{}", &text[start as usize..end as usize], width),
                 Piece::Space { width, .. } => format!("s{}", width / LETTER),
                 Piece::Newline { .. } => "n".to_string(),
                 Piece::Tab { .. } => "t".to_string(),
