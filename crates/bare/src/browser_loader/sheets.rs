@@ -101,7 +101,7 @@ pub(crate) struct Sheets {
     /// `tasks` of the run at the last pass: a pass is skipped when no task ran since.
     fed_tasks: usize,
     /// What a finished pass saw: the stamp that `still` compares. A task that leaves it as it is does not start another pass.
-    fed_stamp: Option<(u64, usize, (u32, u32), String)>,
+    fed_stamp: Option<(u64, usize, (u32, u32, u64), String)>,
     /// `(link, url)` pairs that got their `load` or `error`.
     notified: HashSet<(NodeId, String)>,
 }
@@ -144,7 +144,13 @@ impl<E: Eng> Run<'_, E> {
         Ok(())
     }
 
-    /// The tree, the downloads, the viewport and the page URL are the same as at the end of the last finished pass.
+    /// The pass at the start of a turn. It is skipped when the last pass left no download open and `still` holds: a page with an open
+    /// request or a child page turns many times in a second, and a pass copies the text of every sheet.
+    pub(super) fn feed_turn(&mut self) -> Flow {
+        if self.net.waits.is_empty() && self.still() { Ok(()) } else { self.feed_styles() }
+    }
+
+    /// The tree, the downloads, the viewport, the media features and the page URL are the same as at the end of the last finished pass.
     /// Then a pass would find the same links, the same base and the same sheets: it would only walk the tree again.
     /// The URL is read last: it costs a string, and most checks end before it.
     fn still(&self) -> bool {
@@ -153,9 +159,9 @@ impl<E: Eng> Run<'_, E> {
         (*rev, *fetched, *vp) == self.stamp(&s) && self.b.document_url().as_ref() == Some(url)
     }
 
-    fn stamp(&self, s: &Sheets) -> (u64, usize, (u32, u32)) {
+    fn stamp(&self, s: &Sheets) -> (u64, usize, (u32, u32, u64)) {
         let vp = self.dom.plat.s.borrow().viewport;
-        (self.dom.doc.borrow().revision(), s.fetched.len(), (vp.0.to_bits(), vp.1.to_bits()))
+        (self.dom.doc.borrow().revision(), s.fetched.len(), (vp.0.to_bits(), vp.1.to_bits(), bare_css::at_rules::prefs().key()))
     }
 
     /// One pass: supply every active sheet that the document needs. See the module comment.

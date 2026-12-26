@@ -1,6 +1,6 @@
 # Web fonts
 
-Status: approved (2026-12-26), with full text shaping (S2). The owner asked for the method with the lowest memory and the best performance. Beta reports OFS-61, OFS-71 and OFS-140 asked for this.
+Status: approved (2026-12-26), with full text shaping (S2). The method is chosen: `harfrust` and a table path for Latin ([progress/2026-12-26-font-shaping-method.md](progress/2026-12-26-font-shaping-method.md)). The owner asked for the method with the lowest memory and the best performance. Beta reports OFS-61, OFS-71 and OFS-140 asked for this.
 
 This design changes the "Fonts" decision in [decisions.md](decisions.md#fonts). That decision says: there is no `@font-face`, and `getComputedStyle(x).fontFamily` gives a generic family only. The rule "no system font is read, and the pixels do not depend on the machine" stays. A web font comes from the page, not from the machine.
 
@@ -97,20 +97,76 @@ enum Face { Sans, SansBold, Mono, MonoBold, Serif, SerifBold, Web(u16) }
 - A face that is not loaded yet measures with the fallback face. Layout adds `(face, range)` to `Layout::font_requests`. Layout stays a pure function: it does not start downloads.
 - When faces load, the loader raises `FontSet::version` once for each batch of the same tick. The next frame lays out all nodes again (`dirty: None`), as Chrome does. Most pages load one to four faces, so this is one to four extra full layouts. The progress file measures it.
 
-#### Shaping: the owner chose S2 (2026-12-26)
+#### Shaping: S2, built as "table path plus harfrust" (owner, 2026-12-26)
 
-- **S1. Advances only.** The same model as today: no kerning and no ligatures. Cheapest. Word widths differ from Chrome by the kerning of the font, often 0.5 to 2 % of a line (to verify on target pages). Line breaks can then differ from Chrome.
-- **S2. Shape each word with rustybuzz, with a word cache (proposed).** `rustybuzz` is already built for Malayalam. The cache key is (instance, word text). The value is the glyphs and the width. This is the Firefox `gfxShapedWord` model. Widths and glyphs then match Chrome, with kerning and the default ligatures. Cost: one shaping for each distinct word for each instance. The cache is shared by the layouts of one thread and starts again past a limit, like `shape.rs`.
-- **S3. Shape only faces that have a `kern` table or a `GPOS` kerning feature.** S2 with a filter. It saves time only for faces without kerning, which are rare on the web.
+The owner chose full shaping (S2): kerning, ligatures, widths and line breaks as in Chrome. He asked for the least memory and the best performance. The measurements are in [progress/2026-12-26-font-shaping-method.md](progress/2026-12-26-font-shaping-method.md). Numbers below are millions of instructions (`instructions:u`) for 12,879 words of English, one face, first layout (cold) and repeat layout (warm), on Inter. Other fonts: see the progress file.
 
-S2 is proposed because the goal of web fonts is to match what users see in Chrome. The progress file must show the layout time of a text-heavy journey with and without web fonts before S2 is merged. A comparison of ways to build S2 (memory and instructions) comes before step 4.
+| Option | Setup | Cold | Warm | Exact? |
+| --- | --- | --- | --- | --- |
+| S1. Advances only | 1.0 | 11.5 | 10.8 | No kerning. Not Chrome. |
+| A. `rustybuzz`, a plan for each face, word cache | 0.5 | 254.5 | 3.0 | Wrong at non-default variable instances (Inter, Roboto at `wght=700`). Archived. |
+| A'. `rustybuzz::shape` for each word (the call `shape.rs` makes today, for a cluster) | 0 | 531.4 | 2.7 | Same as A. |
+| B. `harfrust`, a plan for each face, word cache | 1.0 | 53.8 | 2.7 | Equals `hb-shape` on all words. |
+| C. Table path for Latin (cmap, advances, pair kerning), `harfrust` for the rest, cache of slow words only | 6.9 | 18.7 | 5.3 | Equals B. |
+| C'. Same, with a matrix of all pairs compiled at setup | 63.2 | 14.8 | 2.7 | Equals B. Rejected: setup is 63 M, and a variable instance costs about 600 M. |
+| D. `harfrust` on each whole paragraph, no cache | 1.0 | 138.3 | 137.5 | Exact. Rejected as the main path: a relayout costs 50 times option B. |
+
+Choice: **C**, with `harfrust` as the shaper in place of `rustybuzz`.
+
+- `harfrust` 0.16.2 is a port of HarfBuzz 15.2 with `#![forbid(unsafe_code)]`, and the project is active. `rustybuzz` is archived. `harfrust` is also 3 to 5 times cheaper on cold layout (Inter 54 M against 255 M). Replacing `rustybuzz` with `harfrust` adds 456 KB to the binary. Malayalam in `shape.rs` moves to `harfrust` in step 4, so one shaper stays. Then the net binary change is +456 KB and no second shaper. To verify: the Malayalam tests pass unchanged.
+- The table path reads `cmap` and the advances, and takes pair kerning from `GPOS`. It does the same sum as the shaper for a word of plain Latin letters. A word with a character outside the set, or one that holds a ligature or a contextual `GSUB` sequence, goes to `harfrust`. 91 to 97 % of the distinct words of the test pages stay on the table path. The table path equals `harfrust` on every tested word (62 checks, difference 0). It adds about 35 KB of code.
+- The table path costs 18.7 M against 53.8 M on a first page (Inter), and 5.3 M against 2.7 M on a repeat layout. Chrome and Firefox choose the opposite point: they cache every word. We cache only the slow words, because the table path is nearly as cheap as a cache hit and a cache entry costs memory.
+- Layout keeps widths only. Glyphs come from a second shaping at paint, for the runs that are visible. A width-only cache entry is about 37 bytes plus the word. A cache of glyphs is about 3 times larger (373 KB against 130 KB for the 3,545 distinct words of one article).
+
+##### Data structures
+
+```
+FaceTables {                       // one for each (font file), built once, shared in the process: Arc, read-only
+    cmap: Box<[(u32, u16)]>,       // only the set below, sorted: 8 bytes for each character, about 2.6 KB
+    adv: Box<[u16]>,               // advances of the set, default instance
+    set: [u32; 11],                // bitmap of the 300 to 330 characters that the table path may do (44 bytes)
+    forb: Box<[Box<[u16]>]>,       // forbidden glyph sequences (ligatures), for each first glyph
+    space_kern: bool,              // the font kerns the space: use space units
+    kern: Mutex<Vec<Option<Box<[i16]>>>>,   // lazy pair rows, one row of n i16 for each left glyph
+    // harfrust font, shape plan: made on the first slow word
+}
+```
+
+- A pair row has one `i16` for each glyph of the set (about 330, so 660 bytes) and is made when its left glyph first appears. 44 KB held all rows of one page of Inter. The cap is `n * n * 2` = 218 KB for 330 glyphs.
+- A variable instance has its own advances and its own rows. The advances come from `HVAR`, the pairs from `GPOS` with the coordinates. One instance holds about 3 KB of advances and cmap, plus rows. Compiled tables are not shared between instances, only the parsed font bytes.
+- Unit of measure for a face that kerns the space (`space_kern`): the word plus the single spaces next to it, minus the space advances. This gives 0 differences against whole-paragraph shaping in 170 of 170 paragraphs of English and German. Chrome (`ComputeCanShapeWordByWord`) and Firefox (`SpaceFeatures`) detect the same case.
+- Gate: a face where the analysis drops more than 2 ASCII letters from the set uses `harfrust` and the word cache for every word. Fira Code (many ligatures and `calt` rules) drops 5 letters, and the table path costs it 37 % more on a first page (52 M against 38 M). The value 2 is a hypothesis from 7 fonts.
+- Per-letter widths. `font::widths()` returns one width for each letter. The kern of a pair is added to the left letter, so sums stay exact. A ligature gives its width to the first letter and 0 to the others, as Malayalam clusters do.
+
+##### Word cache: limit and eviction
+
+- Key: (instance id, word text, up to 32 characters). Value: width in 1/1000 em (`u32`). Hash: `FxHasher` (40 % cheaper than SipHash for warm lookups). No glyphs.
+- Words longer than 32 characters are not cached (Firefox uses 32, Chrome 30).
+- Limit: 4,096 entries for each thread, cleared when full. It is the same limit and the same rule as `shape.rs` today. Chrome uses 2,048 and Firefox 10,000. A cache of 4,096 width entries is under 200 KB. Only slow words enter it: 308 of 12,879 words on the Inter test page (17.9 KB).
+- The cache lives in a `thread_local`, as the Malayalam cache does. The compiled `FaceTables` live in the process and are shared.
+- The limit is a guess. The first real page that clears the cache twice in a layout shows that it is too low. To verify on the 18 live sites of plan D.
+
+##### When a font loads
+
+- `FontSet::version` goes up. The version is part of the key in `keep.rs`, so no kept layout result survives it.
+- The word cache has instance ids. A new instance has a new id. Old entries are never read again and leave at the next clear. A layout that finds the face missing measures with the fallback face, so its entries belong to the fallback instance.
+- `FaceTables` are built when the face loads, off the layout path, on the loader worker: one pass over `cmap`, `GSUB` and `GPOS`. It costs 0.5 to 17 M instructions with lazy rows. The cost of a load that was never used is the same.
+- Every layout after a load is a warm layout for the faces that did not change, and a cold layout for the new face. A cold first page of 12,879 words costs 19 M instructions (Inter). So the relayout after a load does not need a budget of its own.
+
+##### Effect on step 4
+
+- Add `harfrust` and remove `rustybuzz`: `shape.rs` moves to the `harfrust` API (`Font`, `ShaperFont`, `ShapePlan`). One plan for each face and script. Today `shape.rs` builds a plan on each call.
+- Add `FaceTables` and the table path to `layout/src/font.rs`. The shaper is called only from there and from paint.
+- Step 4 gets one more test: for each test font, the table path equals `harfrust` on the words of the test pages.
+- `harfrust` brings `read-fonts` next to `ttf-parser` (through `ab_glyph`). Two parsers read the same bytes. A face is checked by `ttf-parser` in step 3 and read by `read-fonts` in the shaper. To decide in step 4: check with `read-fonts` and drop the check by `ttf-parser`.
+- Not measured: Arabic, Indic and CJK text through `harfrust`. They never take the table path.
 
 ### 5. Paint
 
 - `glyphs.rs` gets the face instances of the frame. `Glyphs::glyph` resolves a `Face::Web` first, then falls back as today.
-- The cache key gets a 16-bit face field: built-in faces keep 0 to 9, and a web instance is 16 plus its index. The key becomes a `u128`, or the size goes to a 16-bit index. To decide in the build. The mask arena and its size limit do not change.
+- The cache key gets a 12-bit face field: built-in faces keep 0 to 9, and a web instance is 16 plus its index. The key stays a `u64`: the field uses the 4 bits of today and the free bits 24 to 31 (`glyphs.rs` key: `size << 32 | id << 8 | face << 4 | sub`). 4,080 web instances fit. The mask arena and its size limit do not change.
 - A variable instance is an `ab_glyph::FontRef` with `set_variation` for each axis. `ab_glyph` 0.2.32 has `VariableFont`, and its default features turn on variable fonts in `owned_ttf_parser`. Each instance is about the size of a `FontRef` plus its coordinates. The font bytes are shared (`Arc`).
-- A run that S2 shaped is drawn from its glyph list, as Malayalam clusters are today (`crate::text`).
+- A run is shaped again at paint, for visible runs only, and drawn from its glyph list, as Malayalam clusters are today (`crate::text`). Layout keeps widths only.
 
 ### 6. Script API
 
@@ -138,7 +194,8 @@ Page with web fonts:
 | `WebFace`          | about 120 bytes + the ranges and sources                                                 |
 | Font data          | the decoded file (a Latin subset is 20 to 100 KB; a full variable font up to about 1 MB) |
 | Face instance      | about 100 bytes; the font bytes are shared                                               |
-| Word cache (S2)    | the glyphs of each distinct word, bounded                                                |
+| Word cache (S2)    | width of each slow word, about 37 bytes + the word, at most 4,096 entries for each thread |
+| `FaceTables`       | about 3 KB for each instance, plus lazy pair rows (about 44 KB on a page of English); shared in the process |
 | Network            | one download for each face that the text needs                                           |
 | Layout             | one full layout again for each batch of loaded faces                                     |
 
@@ -157,8 +214,17 @@ Each step is one pull request with its own tests. Each step is tested on Linux a
 1. Family table and `getComputedStyle().fontFamily`. No change to the drawn text.
 2. `@font-face` in the rule set, `FontSet` and matching, with unit tests. No fetch yet.
 3. Loader: fetch, CORS, decode, check, limits, and the wait for screenshots. A `bare-stress` fuzz target for font files.
-4. Layout and paint with web faces, variable instances and relayout on load. Shaping is S2.
+4. Layout and paint with web faces, variable instances and relayout on load. Shaping is S2: `harfrust` and the table path, in place of `rustybuzz`. The font version goes into the `keep.rs` key.
 5. `document.fonts` and `FontFace` on the real face set.
 6. Update `decisions.md`, `docs/rendering.md` and the offstage skill text that says Bare has no web fonts. Record the numbers in `docs/internal/progress/`.
 
 The check for the whole design: a set of local test pages with OFL fonts (static and variable, WOFF 2, with `unicode-range` subsets) served on 127.0.0.1. Chrome 155 on a hyprcage screen and Bare read the rectangles of each element. Word widths and line breaks must be within 0.5 px, the same bar as the table tests in resources.md.
+
+## Build steps checked against main (2026-12-26)
+
+- Step 1: still right. `Value` is 8 bytes (a test in `values.rs` asserts it). `css/src/urls.rs` has `intern` and `get`, the model for `families.rs`.
+- Step 2: the cascade has no arm for `@font-face`. Add a `font-face` arm in `css/src/cascade.rs`, modelled on the `@property` arm (`Rule::At(at) if &*at.name == "property"`, about lines 1168 to 1185). `parser.rs` already parses the body as `AtBody::Declarations`.
+- Step 3: `bare/src/images.rs` has `images_pending`. `drive/src/run.rs` waits on it in two places (about lines 1499 and 1758). The font loader hooks the same two waits. `wuff` 0.2.10 exists (updated 2026-11-05). `harfrust` forbids `unsafe`. `read-fonts` is not checked for `unsafe` (to verify).
+- Step 4: `Face::of` and the `font::width*` functions have about 60 call sites in `layout` (`inline.rs` 16, `text.rs` 15, `block.rs`, `controls.rs`, `intrinsic.rs`), `paint/display.rs` and `bare/browser_rects.rs`. The size of the `cx.face(style)` change is larger than "one function". The glyph key does not need a `u128`. The font version joins the key of `keep.rs`. `harfrust` replaces `rustybuzz`.
+- Step 5: `browser_fontface.rs` (42 lines) and `browser_fonts.rs` (105 lines) are as described.
+- Step 6: `decisions.md`, section "Fonts" (about lines 358 to 362), says Malayalam is shaped with `rustybuzz`. Change it to `harfrust`.
