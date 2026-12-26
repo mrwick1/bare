@@ -520,6 +520,8 @@ pub struct RuleSet {
     customs: RefCell<Vec<CustomDecl>>,
     /// `@property` and `CSS.registerProperty`: name, initial value, inherits. Not rules: `var::Sets` reads it at lookup.
     registered: HashMap<Box<str>, (Option<Box<str>>, bool)>,
+    /// The faces of the `@font-face` rules of the page, in the order of the sheets. A shadow sheet adds none: Chrome 159 ignores `@font-face` there.
+    fonts: Vec<crate::font_face::FontFace>,
     /// The rules of the document (and the browser's), found by what the last compound reads.
     index: Index,
     /// The rules of each shadow tree that has any, by `NodeId::index` of its root.
@@ -836,7 +838,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: None, user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: None, user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
     }
 
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
@@ -1074,6 +1076,11 @@ impl RuleSet {
         }
     }
 
+    /// The faces of the `@font-face` rules, in the order of the sheets.
+    pub fn font_faces(&self) -> &[crate::font_face::FontFace] {
+        &self.fonts
+    }
+
     /// The rules of the shadow tree `scope` (the root of the tree), if it has any.
     #[inline]
     fn tree(&self, scope: u32) -> Option<&Shadowed> {
@@ -1200,6 +1207,14 @@ impl RuleSet {
                         continue;
                     }
                     self.registered.insert(name.into(), (initial.map(Box::from), inherits.eq_ignore_ascii_case("true")));
+                    continue;
+                }
+                // `@font-face` adds a face for the page. A sheet of a shadow tree (`scope` is not 0) adds none, as in Chrome 159: the face does not work
+                // in that tree, in the page, or in `document.fonts`. Sharing the rules of equal trees is no concern: such a sheet adds nothing.
+                Rule::At(at) if &*at.name == "font-face" => {
+                    if let (0, Origin::Author, AtBody::Declarations(ds)) = (scope, origin, &at.body) {
+                        self.fonts.extend(crate::font_face::parse(ds, self.source));
+                    }
                     continue;
                 }
                 Rule::At(at) => {
@@ -4196,11 +4211,16 @@ mod tests {
         Value::Color(Color { r, g, b, a: 255 })
     }
 
+    /// The built-in face of a `font-family` value, as a keyword.
+    fn bare_font(v: Value) -> Value {
+        Value::Keyword(crate::families::generic(v))
+    }
+
     /// `font-family` is inherited. The first entry of the list decides: a monospace name gives Noto Sans Mono, a serif name Noto Serif, anything else Noto Sans.
     #[test]
     fn font_family_is_inherited_and_the_first_entry_decides() {
         use Keyword::{Monospace as M, SansSerif as S, Serif as F};
-        let family = |html: &str, sheets: &[&str], id: &str| get(html, sheets, id, Property::FontFamily);
+        let family = |html: &str, sheets: &[&str], id: &str| bare_font(get(html, sheets, id, Property::FontFamily));
         assert_eq!(family("<p id=p>", &[], "p"), Value::Keyword(S), "the initial value");
         assert_eq!(family("<p id=p style='font-family: Verdana, sans-serif'>", &[], "p"), Value::Keyword(S));
         assert_eq!(family("<p style='font-family: Courier New, monospace'><b id=c>x", &[], "c"), Value::Keyword(M), "a child inherits");
@@ -4227,12 +4247,12 @@ mod tests {
     fn the_font_shorthand_sets_the_family() {
         use Keyword::{Monospace as M, SansSerif as S};
         let html = "<p id=p style='font: 12px/1.5 \"Courier New\", monospace'>";
-        assert_eq!(get(html, &[], "p", Property::FontFamily), Value::Keyword(M));
+        assert_eq!(bare_font(get(html, &[], "p", Property::FontFamily)), Value::Keyword(M));
         assert_eq!(get(html, &[], "p", Property::FontSize), px(12.0));
-        assert_eq!(get("<p id=p style='font: bold 12px Verdana, monospace'>", &[], "p", Property::FontFamily), Value::Keyword(S));
-        assert_eq!(get("<p style='font-family: monospace'><b id=c style='font: 12px serif'>", &[], "c", Property::FontFamily), Value::Keyword(Keyword::Serif), "the shorthand resets it");
-        assert_eq!(get("<p style='font-family: monospace'><b id=c style='font: 12px Verdana, serif'>", &[], "c", Property::FontFamily), Value::Keyword(S), "the shorthand resets it");
-        assert_eq!(get("<p style='font-family: monospace'><b id=c style='font: inherit'>", &[], "c", Property::FontFamily), Value::Keyword(M));
+        assert_eq!(bare_font(get("<p id=p style='font: bold 12px Verdana, monospace'>", &[], "p", Property::FontFamily)), Value::Keyword(S));
+        assert_eq!(bare_font(get("<p style='font-family: monospace'><b id=c style='font: 12px serif'>", &[], "c", Property::FontFamily)), Value::Keyword(Keyword::Serif), "the shorthand resets it");
+        assert_eq!(bare_font(get("<p style='font-family: monospace'><b id=c style='font: 12px Verdana, serif'>", &[], "c", Property::FontFamily)), Value::Keyword(S), "the shorthand resets it");
+        assert_eq!(bare_font(get("<p style='font-family: monospace'><b id=c style='font: inherit'>", &[], "c", Property::FontFamily)), Value::Keyword(M));
     }
 
     /// The UA sheet makes `pre`, `code` and its relatives monospace.
@@ -4241,11 +4261,11 @@ mod tests {
         use Keyword::{Monospace as M, SansSerif as S};
         let html = "<p id=p>a <code id=c>b</code> <kbd id=k>k</kbd><samp id=s>s</samp><tt id=t>t</tt></p><pre id=r>x</pre><xmp id=x>x</xmp><listing id=l>x</listing><plaintext id=n>x";
         for id in ["c", "k", "s", "t", "r", "x", "l", "n"] {
-            assert_eq!(get(html, &[], id, Property::FontFamily), Value::Keyword(M), "{id}");
+            assert_eq!(bare_font(get(html, &[], id, Property::FontFamily)), Value::Keyword(M), "{id}");
         }
-        assert_eq!(get(html, &[], "p", Property::FontFamily), Value::Keyword(S));
-        assert_eq!(get("<p style='font-family: Arial'><code id=c>x", &[], "c", Property::FontFamily), Value::Keyword(M), "the UA rule beats inheritance");
-        assert_eq!(get("<code id=c style='font-family: Arial'>x", &[], "c", Property::FontFamily), Value::Keyword(S), "a page rule beats the UA rule");
+        assert_eq!(bare_font(get(html, &[], "p", Property::FontFamily)), Value::Keyword(S));
+        assert_eq!(bare_font(get("<p style='font-family: Arial'><code id=c>x", &[], "c", Property::FontFamily)), Value::Keyword(M), "the UA rule beats inheritance");
+        assert_eq!(bare_font(get("<code id=c style='font-family: Arial'>x", &[], "c", Property::FontFamily)), Value::Keyword(S), "a page rule beats the UA rule");
     }
 
     #[test]

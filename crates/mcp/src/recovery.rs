@@ -30,6 +30,10 @@ impl Failure {
     pub fn no_session(name: &str) -> Failure {
         Failure { text: format!("no live session {name}: call open first"), code: Some("missing_session"), detail: None, scope_refs: Vec::new(), input: "no" }
     }
+    /// A session that ended with the host, which died.
+    pub fn lost_session(name: &str) -> Failure {
+        Failure { text: format!("no live session {name}: the session ended with the browser; open it again"), code: Some("missing_session"), detail: None, scope_refs: Vec::new(), input: "no" }
+    }
     /// A failed step of the driver: `kind` is `Fail.kind`. The input may have run before the failure, so that stays unknown.
     pub fn driver(kind: &'static str, detail: String, receipt: String) -> Failure {
         Failure { text: receipt, code: Some(kind), detail: Some(detail), scope_refs: Vec::new(), input: "unknown" }

@@ -271,7 +271,15 @@ impl Client {
             st.running += 1;
             let mut worker = self.fork();
             // 8 MiB of address space, as the thread of the page: the TLS code needs room. The pages are not used until they are needed.
-            let started = std::thread::Builder::new().stack_size(8 << 20).spawn(move || worker.work());
+            // A host serves several agents, each with its own working folder. A pool thread is the thread of no agent: it leaves the folder
+            // that it got from the thread that started it. A path that was not made absolute then fails, and never lands in another agent's folder.
+            let host = bare_os::ipc::has_own_folder();
+            let started = std::thread::Builder::new().stack_size(8 << 20).spawn(move || {
+                if host {
+                    let _ = bare_os::ipc::own_folder(std::path::Path::new("/"));
+                }
+                worker.work()
+            });
             if started.is_err() {
                 st.running -= 1;
                 if st.running == 0 {
