@@ -1,5 +1,5 @@
 //! `shot` on a page whose script runs on every look (an animation frame loop, a 16 ms interval, a 0 ms timeout loop): the page is ready
-//! `IDLE_GRACE` after the first quiet look, as for `open`. A page that still loads something, or has no content yet, is waited for.
+//! `IDLE_GRACE` after its last change, and 1 s after the first quiet look at the latest. A page that still loads something, or has no content yet, is waited for.
 
 mod common;
 
@@ -23,6 +23,8 @@ fn route(_: &str, target: &str, _: &str, _: Option<&str>) -> (u16, &'static str,
         "/picture" => page(format!("<p>x</p><img src=/slow.png width=5 height=5><script>{RAF}</script>")),
         "/fetch" => page(format!("<p>x</p><div id=a></div><script>{RAF};fetch('/data').then(function(r){{return r.text()}}).then(function(){{var a=document.getElementById('a');a.style.background='#000';a.style.height='40px'}})</script>")),
         "/late" => page(format!("<script>{RAF};setTimeout(function(){{var a=document.createElement('div');a.style.background='#000';a.style.height='40px';a.textContent='hi';document.body.appendChild(a)}},500)</script>")),
+        "/intro" => page("<p>x</p><div id=a style=\"background:#000;height:0\"></div><script>var a=document.getElementById('a'),t=performance.now();function f(){a.style.height=Math.min(40,(performance.now()-t)/15)+'px';requestAnimationFrame(f)}f()</script>".into()),
+        "/counter" => page("<p id=a>0</p><script>var n=0;function f(){document.getElementById('a').textContent=++n;requestAnimationFrame(f)}f()</script>".into()),
         "/static" => page("<p>x</p>".into()),
         _ => page(format!("<p>x</p><script>{RAF}</script>")),
     }
@@ -68,6 +70,18 @@ fn a_16_ms_interval_ends_the_shot_after_the_grace() {
 #[test]
 fn a_0_ms_timeout_loop_ends_the_shot_after_the_grace() {
     fast("/timeout");
+}
+
+#[test]
+fn a_counter_that_never_stops_ends_the_shot() {
+    fast("/counter");
+}
+
+#[test]
+fn an_entrance_animation_of_600_ms_is_done_in_the_picture() {
+    let (w, px, json, _) = run("/intro");
+    // The box starts under the paragraph and is 40 px high at the end.
+    assert_eq!((0..120).filter(|y| px[y * w + 150] == 0).count(), 40, "{json}");
 }
 
 #[test]

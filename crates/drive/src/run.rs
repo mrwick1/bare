@@ -1253,6 +1253,9 @@ const COVER_WAIT: Duration = Duration::from_secs(1);
 /// timer that always runs never gives two such looks; it was held to the time limit of the step.
 const IDLE_GRACE: Duration = Duration::from_millis(150);
 
+/// How long a `shot` waits for a page whose scripts keep changing it (an entrance animation ends in this time; a counter never does).
+const MOVING_GRACE: Duration = Duration::from_secs(1);
+
 /// How long a navigation waits after `load` for the requests that the page started after it. A page that is idle sooner ends sooner.
 const LOAD_GRACE: Duration = Duration::from_millis(50);
 
@@ -1484,8 +1487,9 @@ fn ready(p: &mut Page, at_end: bool) -> Look {
 /// in a row. Stops at `end`. Gives a `not ready` note when it stopped before, and the logs of the page that the looks took.
 fn settle(p: &mut Page, end: Instant) -> (Option<String>, Vec<Log>) {
     let (t0, mut calm, mut logs) = (Instant::now(), 0u8, Vec::new());
-    // When a look first found the page quiet. A page whose timers always run is ready `IDLE_GRACE` after that look, as for `open`.
-    let mut idle_since: Option<Instant> = None;
+    // When a look first found the page quiet, when its document last changed after that, and the revisions of that change. A page whose
+    // timers always run is ready `IDLE_GRACE` after the last change, and `MOVING_GRACE` after the first quiet look at the latest.
+    let mut quiet_since: Option<(Instant, Instant, (u64, u64))> = None;
     let note = loop {
         let at_end = bare_net::vclock::instant() >= end;
         let r = ready(p, at_end);
@@ -1501,15 +1505,19 @@ fn settle(p: &mut Page, end: Instant) -> (Option<String>, Vec<Log>) {
         let quiet = r.idle.is_ok() && !p.images_pending() && !p.fonts_pending();
         if quiet && !r.text.is_empty() {
             calm = if r.ran { 0 } else { calm + 1 };
-            let since = *idle_since.get_or_insert_with(bare_net::vclock::instant);
-            if calm >= 2 || bare_net::vclock::instant() >= since + IDLE_GRACE {
+            let (now, seen) = (bare_net::vclock::instant(), (p.revision(), p.text_revision()));
+            let (first, last, rev) = quiet_since.get_or_insert((now, now, seen));
+            if *rev != seen {
+                (*last, *rev) = (now, seen);
+            }
+            if calm >= 2 || now >= *last + IDLE_GRACE || now >= *first + MOVING_GRACE {
                 break None;
             }
         } else if quiet && !r.ran && r.next.is_none() {
             // Empty and nothing can change it: no task, no request, no timer.
             break Some(format!("not ready: body empty after {ms} ms, 0 requests pending"));
         } else {
-            (calm, idle_since) = (0, None);
+            (calm, quiet_since) = (0, None);
             if at_end {
                 break Some(format!("not ready: {} after {ms} ms, {}", if r.text.is_empty() { "body empty" } else { "still loading" }, if r.waits.is_empty() { waits(&p.pending()) } else { r.waits }));
             }
