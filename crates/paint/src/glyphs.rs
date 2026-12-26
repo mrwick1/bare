@@ -139,7 +139,11 @@ impl Glyphs {
 
     /// The next letters have this color. The mask depends on how bright it is, as in Chrome (`contrast`).
     pub fn color(&mut self, color: u32) {
-        let [b, g, r, _] = color.to_le_bytes().map(u32::from);
+        // Three bits of each channel, spread over 0 to 255 again: Skia does this first (`SkMaskGamma::CanonicalColor`).
+        let [b, g, r, _] = color.to_le_bytes().map(|c| {
+            let c = c as u32 >> 5;
+            c << 5 | c << 2 | c >> 1
+        });
         self.ink = (((r * 54 + g * 183 + b * 19) >> 8 >> 5) as u64) << INK;
     }
 
@@ -234,14 +238,14 @@ impl Glyphs {
         let none = Entry { at, w: 0, h: 0, left: 0, top: 0 };
         // A space has no outline.
         let Some(outline) = face.font.outline(GlyphId(id)) else { return none };
-        let k = size / face.font.units_per_em().unwrap_or(1000.0);
+        let k = bare_layout::font::lu(size) / face.font.units_per_em().unwrap_or(1000.0);
         let lean = if self.slant == 0 { 0.0 } else { LEAN };
         let dx = sub as f32 / SUBPIXELS;
         // Chrome gets a point from FreeType in 1/64 pixel. The end of a curve that is halfway between two control points is not in the
         // font file: it is halfway between the rounded ones.
         let to = |p: ab_glyph::Point| {
             let (x, y) = ((p.x * k * 64.0).round(), (p.y * k * 64.0).round());
-            ((x + (y * lean).round()) / 64.0 + dx, -y / 64.0)
+            (x / 64.0, -y / 64.0)
         };
         let mut segs: Vec<Seg> = outline.curves.iter().map(|c| match *c {
             OutlineCurve::Line(a, b) => Seg::Line(to(a), to(b)),
@@ -265,6 +269,8 @@ impl Glyphs {
                 if let Seg::Quad(start, ..) = &mut segs[next] { *start = mid; }
             }
         }
+        // A slanted letter leans after the points are rounded: its points are not on the 1/64 grid.
+        segs.iter_mut().for_each(|s| s.each(|p| p.0 += dx - p.1 * lean));
         let Some([x0, y0, x1, y1]) = analytic::bounds(&segs) else { return none };
         // A glyph of 10,000 px (the biggest font size) would make a mask of 100 MB: draw nothing at that size.
         let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
@@ -272,7 +278,7 @@ impl Glyphs {
             return none;
         }
         for s in &mut segs {
-            s.shift(-x0, -y0);
+            s.each(|p| *p = (p.0 - x0, p.1 - y0));
         }
         self.masks.resize(self.masks.len() + w * h, 0);
         let mask = &mut self.masks[at as usize..];
@@ -328,13 +334,74 @@ fn contrast(ink: usize) -> &'static [u8; 256] {
     })
 }
 
+/// The first and the last x, from the pen, where the letter `c` meets the rows `band` (y down from the baseline): an underline leaves a gap there.
+/// The points of the outline in the band count, and the places where the outline crosses its two edges, as in Skia (`calculate_path_gap`).
+/// The answers are kept: a page asks for the same few letters.
+pub fn gap(face: bare_layout::font::Face, c: char, size: f32, slant: bool, band: (f32, f32)) -> Option<(f32, f32)> {
+    type Key = (bare_layout::font::Face, char, u32, bool, u32, u32);
+    thread_local!(static GAPS: std::cell::RefCell<HashMap<Key, Option<(f32, f32)>>> = Default::default());
+    GAPS.with_borrow_mut(|gaps| {
+        if gaps.len() > 4096 {
+            gaps.clear();
+        }
+        *gaps.entry((face, c, size.to_bits(), slant, band.0.to_bits(), band.1.to_bits())).or_insert_with(|| {
+            let (mut x0, mut x1) = (f32::MAX, f32::MIN);
+            let mut add = |x: f32| (x0, x1) = (x0.min(x), x1.max(x));
+            let g = shared();
+            let (id, glyph) = g.glyph(face, c);
+            let font = &g.font(id).font;
+            let k = bare_layout::font::lu(size) / font.units_per_em().unwrap_or(1000.0);
+            let lean = if slant { LEAN } else { 0.0 };
+            let to = |p: ab_glyph::Point| ((p.x + p.y * lean) * k, -p.y * k);
+            for curve in font.outline(GlyphId(glyph))?.curves {
+                // The points, and x and y as polynomials of the third degree.
+                let (points, n) = match curve {
+                    OutlineCurve::Line(a, b) => ([to(a), to(b), (0.0, 0.0), (0.0, 0.0)], 2),
+                    OutlineCurve::Quad(a, b, c) => ([to(a), to(b), to(c), (0.0, 0.0)], 3),
+                    OutlineCurve::Cubic(a, b, c, d) => ([to(a), to(b), to(c), to(d)], 4),
+                };
+                let points = &points[..n];
+                points.iter().filter(|p| band.0 < p.1 && p.1 < band.1).for_each(|p| add(p.0));
+                let at = |t: f32| {
+                    let mut p = [(0.0, 0.0); 4];
+                    p[..n].copy_from_slice(points);
+                    for end in (1..n).rev() {
+                        for i in 0..end {
+                            p[i] = (p[i].0 + (p[i + 1].0 - p[i].0) * t, p[i].1 + (p[i + 1].1 - p[i].1) * t);
+                        }
+                    }
+                    p[0]
+                };
+                // A line crosses in one place. A curve is cut in short lines.
+                let steps = if n == 2 { 1 } else { 16 };
+                let mut from = points[0];
+                for i in 1..=steps {
+                    let end = at(i as f32 / steps as f32);
+                    for y in [band.0, band.1] {
+                        let t = (y - from.1) / (end.1 - from.1);
+                        if (0.0..1.0).contains(&t) {
+                            add(from.0 + t * (end.0 - from.0));
+                        }
+                    }
+                    from = end;
+                }
+            }
+            (x0 < x1).then_some((x0, x1))
+        })
+    })
+}
+
+/// The faces for a letter that is drawn from its outline. They are read on the first call: a page with no such text never pays for them.
+fn shared() -> &'static Glyphs {
+    static SHARED: std::sync::OnceLock<Glyphs> = std::sync::OnceLock::new();
+    SHARED.get_or_init(Glyphs::new)
+}
+
 /// Add the outline of the letter `c` to `out` as contours (apart by a NaN point), each curve cut in `steps` lines. A point goes through `to`,
-/// given in ems from the pen, with y down. A letter with no outline (a space) adds nothing. Rotated SVG text draws with this. The faces are
-/// read on the first call: a page with no such text never pays for them.
+/// given in ems from the pen, with y down. A letter with no outline (a space) adds nothing. Rotated SVG text draws with this.
 pub fn flatten(face: bare_layout::font::Face, c: char, steps: usize, to: impl Fn(f32, f32) -> (f32, f32), out: &mut Vec<(f32, f32)>) {
     use ab_glyph::{OutlineCurve as C, Point};
-    static SHARED: std::sync::OnceLock<Glyphs> = std::sync::OnceLock::new();
-    let g = SHARED.get_or_init(Glyphs::new);
+    let g = shared();
     let (id, glyph) = g.glyph(face, c);
     let font = &g.font(id).font;
     let Some(outline) = font.outline(GlyphId(glyph)) else { return };
