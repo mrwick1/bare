@@ -15,8 +15,15 @@
 //! the same client) and gives each to the document (`Document::set_css_image`). The display list is then made again. A `url()` in a linked
 //! style sheet was made absolute against the address of that sheet when the sheet was read (`browser_loader/sheets.rs`).
 //!
-//! Limits (`bare_image`): 32 MiB of file, 16 M pixels. `BUDGET` bounds the decoded pixels of the pictures of one page: a worker reserves
-//! `4 * width * height` bytes from the header size before it allocates, and a picture over the budget fails.
+//! Limits (`bare_image`): 32 MiB of file, 16 M pixels. `BUDGET` bounds the file bytes that the pictures of one page keep: a picture over the
+//! budget fails.
+//!
+//! A raster picture is kept as its file (`Pixels::file`) and decodes when something reads its pixels: the painter, a canvas. A picture that
+//! is never on the screen is never decoded for the screen. The painter keeps its own copy at the size that it draws, and the decoded pixels
+//! go (`bare_html::dom::KEPT` bounds the ones that stay). The load must still say whether the file is good, as it did when it decoded the
+//! picture: `bare_image::verify` decodes once on the worker, into a buffer that it drops (it offers the pixels to the list of kept pixels
+//! first). A baseline JPEG is proved from its tables, without a decode of its scan (a quarter of the time). `DECODING` bounds the buffers of
+//! the decodes that run at once.
 
 use crate::page::{Page, Source};
 use bare_html::dom::{Bitmap, Document, NodeData, NodeId, Pixels};
@@ -28,8 +35,11 @@ use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Decoded bytes of all pictures of one page.
+/// File bytes of all raster pictures of one page, and the raster of its SVG pictures.
 pub const BUDGET: usize = 64 << 20;
+/// Bytes of the pixel buffers of the decodes that run at once, in the whole process. A decode that does not fit waits (one that is alone
+/// never waits, so the largest picture, 16 M pixels, decodes).
+const DECODING: usize = 64 << 20;
 /// Pictures that one page asks for. More are ignored.
 pub const MAX_PICTURES: usize = 512;
 /// Downloads at once for one page. The workers are shared with the scripts and the `fetch` calls of the page.
@@ -199,8 +209,40 @@ fn download(client: &mut Client, url: &str, doc: Option<&Url>) -> Option<Vec<u8>
     None
 }
 
-/// Download (or read) and decode one picture. Runs on a worker thread. `blob` is the Blob of a `blob:` URL.
-pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &AtomicUsize, doc: Option<&Url>) -> Option<Bitmap> {
+/// The bytes of the pixel buffers of the decodes that run now (`hold`), and the decodes that wait for room.
+static DECODING_NOW: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// Room for the buffer of one decode: wait until it fits in `DECODING`. It gives the room back when it drops.
+struct Hold(usize);
+
+fn hold(n: usize) -> Hold {
+    let (now, free) = &DECODING_NOW;
+    let mut now = now.lock().unwrap_or_else(|e| e.into_inner());
+    while *now > 0 && *now + n > DECODING {
+        now = free.wait(now).unwrap_or_else(|e| e.into_inner());
+    }
+    *now += n;
+    Hold(n)
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        *DECODING_NOW.0.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+        DECODING_NOW.1.notify_all();
+    }
+}
+
+/// Bytes of a page budget that a picture holds. It gives them back when the picture goes.
+struct Held(Arc<AtomicUsize>, usize);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
+/// Download (or read) one picture, and say whether it is good. Runs on a worker thread. `blob` is the Blob of a `blob:` URL.
+pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &Arc<AtomicUsize>, doc: Option<&Url>) -> Option<Bitmap> {
     let bytes: std::borrow::Cow<[u8]> = match blob {
         Some(b) => b.into(),
         None if url.starts_with("data:") => data_url(url)?.into(),
@@ -220,20 +262,28 @@ pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &A
         return Some((w, h, Pixels::lazy(move || bare_paint::svg::bitmap(&text).map_or_else(Vec::new, |b| b.2))));
     }
     let (w, h) = bare_image::size(&bytes).ok()?;
-    let need = w as usize * h as usize * 4;
+    let need = bytes.len();
     if used.fetch_add(need, Ordering::Relaxed) + need > BUDGET {
         used.fetch_sub(need, Ordering::Relaxed);
         return None;
     }
-    let i = bare_image::decode(&bytes);
-    drop(bytes);
-    match i {
-        Ok(i) => Some((i.width, i.height, i.pixels.into())),
-        Err(_) => {
-            used.fetch_sub(need, Ordering::Relaxed);
-            None
-        }
+    let held = Held(used.clone(), need);
+    let mut bytes = bytes.into_owned();
+    bytes.shrink_to_fit();
+    // A file that is cut or damaged must fail here, as it did when the picture decoded at the load.
+    let first = {
+        let _room = hold(w as usize * h as usize * 4);
+        bare_image::verify(&bytes).ok()?
+    };
+    let px = Pixels::file(move || {
+        let _held = &held;
+        let _room = hold(w as usize * h as usize * 4);
+        bare_image::decode(&bytes).map_or_else(|_| Arc::default(), |i| i.pixels)
+    });
+    if let Some(first) = first {
+        px.offer(&first);
     }
+    Some((w, h, px))
 }
 
 /// A driver that takes a capture waits this long for the pictures that are still on their way.
@@ -530,10 +580,11 @@ mod tests {
     #[test]
     fn an_svg_picture_has_its_size_and_no_raster_until_its_pixels_are_read() {
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"12\"><rect width=\"12\" height=\"12\" fill=\"#f00\"/></svg>";
-        let (w, h, px) = load(&mut Client::new(), &format!("data:image/svg+xml,{svg}"), None, &AtomicUsize::new(0), None).expect("a picture");
+        let (w, h, px) = load(&mut Client::new(), &format!("data:image/svg+xml,{svg}"), None, &Arc::default(), None).expect("a picture");
         assert_eq!((w, h, px.is_ready()), (24, 12, false));
-        assert_eq!((px.len(), px[5 * 24 + 3], px[5 * 24 + 20] >> 24, px.is_ready()), (288, 0xffff_0000, 0, true));
+        let px = px.shared();
+        assert_eq!((px.len(), px[5 * 24 + 3], px[5 * 24 + 20] >> 24), (288, 0xffff_0000, 0));
         // A file that is not an SVG picture fails at once, as it did when the raster was made at the load.
-        assert!(load(&mut Client::new(), "data:image/svg+xml,<svg width=\"5000\" height=\"5\"></svg>", None, &AtomicUsize::new(0), None).is_none());
+        assert!(load(&mut Client::new(), "data:image/svg+xml,<svg width=\"5000\" height=\"5\"></svg>", None, &Arc::default(), None).is_none());
     }
 }

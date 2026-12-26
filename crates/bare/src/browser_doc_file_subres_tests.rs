@@ -158,7 +158,7 @@ fn a_picture_loads_from_a_file_page_and_only_from_one() {
     let url = url_of(&dir.join("pic.png"));
     let file_doc = bare_url::Url { path: dir_path(&url_of(&dir.join("index.html"))).into(), ..bare_url::Url::parse("http://file.invalid/").unwrap() };
     let http_doc = bare_url::Url::parse("http://example.com/").unwrap();
-    let used = AtomicUsize::new(0);
+    let used = std::sync::Arc::<AtomicUsize>::default();
     let mut client = bare_net::http::Client::new();
     let got = crate::images::load(&mut client, &url, None, &used, Some(&file_doc)).expect("a picture");
     assert_eq!((got.0, got.1), (3, 2));

@@ -245,6 +245,7 @@ impl Builder<'_> {
         if pw < 1.0 || ph < 1.0 {
             return false;
         }
+        let pixels = picture.2.shared();
         let side = |i: usize, across: f32, down: f32| if i % 2 == 0 { down } else { across };
         let cut = four(P::BorderImageSlice);
         let cut: [f32; 4] = std::array::from_fn(|i| match &cut[i] {
@@ -281,7 +282,7 @@ impl Builder<'_> {
                 if r.is_empty() || size.0 == 0 || size.1 == 0 {
                     continue;
                 }
-                let part: Vec<u32> = (0..size.1).flat_map(|y| &picture.2[(from.1 + y) * picture.0 as usize + from.0..][..size.0]).copied().collect();
+                let part: Vec<u32> = (0..size.1).flat_map(|y| &pixels[(from.1 + y) * picture.0 as usize + from.0..][..size.0]).copied().collect();
                 let (rw, rh) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
                 let kx = match row {
                     0 => grow(wide[0], cut[0]),

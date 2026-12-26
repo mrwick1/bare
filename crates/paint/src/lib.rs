@@ -23,6 +23,8 @@ pub mod gradient;
 pub mod hit;
 #[cfg(test)]
 mod hit_generated_tests;
+#[cfg(test)]
+mod image_cache_tests;
 pub mod layer;
 pub mod jpeg;
 pub mod png;
@@ -276,7 +278,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 let pts: Vec<(f32, f32)> = list.points[from as usize..(from + n) as usize].iter().map(|&(x, y)| (x * s + tx as f32, y * s + ty as f32)).collect();
                 canvas.fill_poly_rule(&pts, evenodd, color, clip);
             }
-            Item::Image { r, at: k } => canvas.draw_image(at(r), clip, &list.images[k as usize]),
+            Item::Image { r, at: k } => canvas.draw_image(at(r), clip, &list.images[k as usize], st.scaled),
             Item::Layer { r, at: k } if s == 1.0 => canvas.draw_layer(at(r), clip, off, &list.layers[k as usize], st.scaled),
             Item::Layer { r, at: k } => {
                 let l = &list.layers[k as usize];

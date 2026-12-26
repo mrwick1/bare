@@ -7,6 +7,9 @@
 //! The picture is scaled to the size of the tile once. `Scaled` keeps the result by (picture, size), so a frame that draws the same icon
 //! again scales nothing. Scaling averages the source pixels that a pixel covers (alpha weighted), so a large icon that is made small
 //! keeps its edges soft. The cache holds at most `MAX_BYTES`; it is emptied when it is full.
+//!
+//! The picture of an `<img>` drawn smaller than its source is kept the same way (`Scaled::nearest`), and so the source pixels are not
+//! needed after the first frame: a picture that is kept as its file (`Pixels::file`) lets them go (`Pixels::release`).
 
 use crate::canvas::{Canvas, IRect, blend};
 use bare_css::cascade::Pictures;
@@ -36,12 +39,12 @@ pub struct Layer {
     pub color: u32,
 }
 
-/// The pictures that were scaled, by (the pixels of the picture, width, height).
+/// The pictures that were scaled, by (the pixels of the picture, width, height, nearest or averaged).
 type ScaledEntry = (bare_html::dom::Pixels, Arc<[u32]>);
 
 #[derive(Default)]
 pub struct Scaled {
-    map: HashMap<(usize, u32, u32), ScaledEntry>,
+    map: HashMap<(usize, u32, u32, bool), ScaledEntry>,
     bytes: usize,
     /// How many pictures were scaled (not found in `map`): a test reads it.
     pub made: usize,
@@ -53,11 +56,28 @@ impl Scaled {
         if (w, h) == (bitmap.0, bitmap.1) {
             return bitmap.2.shared();
         }
-        let key = (bitmap.2.addr(), w, h);
+        self.make(bitmap, w, h, false)
+    }
+
+    /// The pixels of `bitmap` at `w` by `h`, each the nearest source pixel (`Canvas::draw_image`). Empty when the source is not `bitmap.0` by
+    /// `bitmap.1` pixels, and then nothing is kept.
+    pub fn nearest(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Arc<[u32]> {
+        self.make(bitmap, w, h, true)
+    }
+
+    fn make(&mut self, bitmap: &Bitmap, w: u32, h: u32, nearest: bool) -> Arc<[u32]> {
+        let key = (bitmap.2.addr(), w, h, nearest);
         if let Some((_, px)) = self.map.get(&key) {
             return px.clone();
         }
-        let px: Arc<[u32]> = scale(&bitmap.2, bitmap.0, bitmap.1, w, h).into();
+        let src = bitmap.2.shared();
+        let px: Arc<[u32]> = if nearest { pick(&src, bitmap.0, bitmap.1, w, h) } else { scale(&src, bitmap.0, bitmap.1, w, h).into() };
+        // The result is all that this size needs: a picture kept as its file lets the source go.
+        drop(src);
+        bitmap.2.release();
+        if px.is_empty() {
+            return px;
+        }
         if self.map.len() >= MAX_ENTRIES || self.bytes + px.len() * 4 > MAX_BYTES {
             self.map.clear();
             self.bytes = 0;
@@ -68,6 +88,21 @@ impl Scaled {
         self.map.insert(key, (bitmap.2.clone(), px.clone()));
         px
     }
+}
+
+/// `src` (`sw` by `sh`) at `dw` by `dh`, each pixel the one that `Canvas::draw_image` takes: the source pixel at the middle of it.
+fn pick(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Arc<[u32]> {
+    if src.len() != sw as usize * sh as usize {
+        return Arc::default();
+    }
+    let col = |x: u32| ((u64::from(x) * 2 + 1) * u64::from(sw) / (u64::from(dw) * 2)) as usize;
+    let mut out = Vec::with_capacity(dw as usize * dh as usize);
+    for y in 0..dh {
+        let sy = ((u64::from(y) * 2 + 1) * u64::from(sh) / (u64::from(dh) * 2)) as usize;
+        let row = &src[sy * sw as usize..(sy + 1) * sw as usize];
+        out.extend((0..dw).map(|x| row[col(x)]));
+    }
+    out.into()
 }
 
 /// `src` (`sw` by `sh`) at `dw` by `dh`: each pixel is the average of the source pixels that it covers, weighted by their alpha.
@@ -238,8 +273,8 @@ mod tests {
     fn scaling_averages_and_a_cache_hit_scales_nothing() {
         // 2 by 1: one opaque red pixel and one clear pixel. At 1 by 1 the color stays red and the alpha is half.
         let b: Bitmap = (2, 1, vec![0xffff_0000, 0].into());
-        assert_eq!(scale(&b.2, 2, 1, 1, 1), [0x7fff_0000]);
-        assert_eq!(scale(&b.2, 2, 1, 4, 1), [0xffff_0000, 0xffff_0000, 0, 0]);
+        assert_eq!(scale(&b.2.shared(), 2, 1, 1, 1), [0x7fff_0000]);
+        assert_eq!(scale(&b.2.shared(), 2, 1, 4, 1), [0xffff_0000, 0xffff_0000, 0, 0]);
         let mut cache = Scaled::default();
         let first = cache.get(&b, 4, 1);
         let again = cache.get(&b, 4, 1);

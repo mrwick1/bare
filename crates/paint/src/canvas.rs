@@ -373,19 +373,39 @@ impl<'a> Canvas<'a> {
 
     /// Draw the picture scaled to fill `r`, inside `clip`: the nearest pixel of the picture for each pixel of the canvas. Not inline: the loop that
     /// draws a display list is hot, and a page with no picture never gets here.
+    /// A picture drawn smaller than its source is drawn from `scaled`, which keeps the nearest pixels of the whole box (`Scaled::nearest`): the
+    /// source pixels are not kept. It is the same picture as drawing from the source: the pixel of the box that a pixel of the canvas shows does
+    /// not depend on the clip.
     #[inline(never)]
-    pub fn draw_image(&mut self, r: IRect, clip: IRect, (sw, sh, px): &bare_html::dom::Bitmap) {
+    pub fn draw_image(&mut self, r: IRect, clip: IRect, bitmap: &bare_html::dom::Bitmap, scaled: &mut crate::layer::Scaled) {
+        let (sw, sh, px) = bitmap;
         let vis = r.intersect(clip).intersect(self.bounds());
         let (dw, dh) = ((r.x1 - r.x0) as u64, (r.y1 - r.y0) as u64);
-        if vis.is_empty() || dw == 0 || dh == 0 || px.len() != *sw as usize * *sh as usize {
+        if vis.is_empty() || dw == 0 || dh == 0 {
             return;
         }
+        if dw * dh < u64::from(*sw) * u64::from(*sh) && dw * dh <= crate::layer::MAX_TILE {
+            let small = scaled.nearest(bitmap, dw as u32, dh as u32);
+            if small.len() as u64 == dw * dh {
+                self.draw_pixels(r, vis, (dw as u32, dh as u32), &small);
+            }
+            return;
+        }
+        let px = px.shared();
+        if px.len() == *sw as usize * *sh as usize {
+            self.draw_pixels(r, vis, (*sw, *sh), &px);
+        }
+    }
+
+    /// The pixels `src` of `(sw, sh)`, scaled to fill `r` (nearest), in `vis`.
+    fn draw_pixels(&mut self, r: IRect, vis: IRect, (sw, sh): (u32, u32), px: &[u32]) {
+        let (dw, dh) = ((r.x1 - r.x0) as u64, (r.y1 - r.y0) as u64);
         // The source column of each canvas column, taken at the middle of the pixel.
-        let cols: Vec<u32> = (vis.x0..vis.x1).map(|x| ((((x - r.x0) as u64 * 2 + 1) * u64::from(*sw)) / (dw * 2)) as u32).collect();
+        let cols: Vec<u32> = (vis.x0..vis.x1).map(|x| ((((x - r.x0) as u64 * 2 + 1) * u64::from(sw)) / (dw * 2)) as u32).collect();
         let w = self.width as usize;
         for y in vis.y0..vis.y1 {
-            let sy = ((((y - r.y0) as u64 * 2 + 1) * u64::from(*sh)) / (dh * 2)) as usize;
-            let src = &px[sy * *sw as usize..(sy + 1) * *sw as usize];
+            let sy = ((((y - r.y0) as u64 * 2 + 1) * u64::from(sh)) / (dh * 2)) as usize;
+            let src = &px[sy * sw as usize..(sy + 1) * sw as usize];
             let row = &mut self.pixels[y as usize * w + vis.x0 as usize..y as usize * w + vis.x1 as usize];
             for (d, &c) in row.iter_mut().zip(&cols) {
                 let p = src[c as usize];

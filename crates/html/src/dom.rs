@@ -47,6 +47,8 @@
 mod pseudo;
 #[cfg(test)]
 mod pseudo_tests;
+#[cfg(test)]
+mod pixels_file_tests;
 mod reclaim;
 pub use reclaim::Free;
 mod slots;
@@ -588,30 +590,121 @@ pub type Bitmap = (u32, u32, Pixels);
 type ClassSets = HashMap<usize, HashSet<Box<str>, BuildHasherDefault<Fnv>>, BuildHasherDefault<Fnv>>;
 type UpMap = HashMap<NodeId, (Option<NodeId>, HashSet<NodeId, BuildHasherDefault<Fnv>>), BuildHasherDefault<Fnv>>;
 
-/// The pixels of a picture. A vector makes them at once. `lazy` makes them at the first read (`Deref`, `shared`): an SVG file gives its size
-/// without a raster, and a page that nobody paints or reads never pays for one. Clones share the pixels.
+/// The pixels of a picture. A vector makes them at once. `lazy` makes them at the first read (`shared`): an SVG file gives its size
+/// without a raster, and a page that nobody paints or reads never pays for one. `file` keeps the file of a raster picture and decodes it at
+/// a read: the pixels stay in a bounded list (`KEPT`) and go when a read needs room, or when the painter has made its own copy at the size
+/// that it draws (`release`). The next read decodes again. Clones share the pixels.
 #[derive(Clone)]
 pub struct Pixels(std::sync::Arc<LazyPixels>);
 
 struct LazyPixels {
     px: std::sync::OnceLock<std::sync::Arc<[u32]>>,
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
+    /// Decodes the file of a picture that is kept as its file (the closure owns the file).
+    file: Option<Box<dyn Fn() -> std::sync::Arc<[u32]> + Send + Sync>>,
+}
+
+/// What the decoded pictures of all `Pixels::file` hold, at most, in bytes: the largest picture (16 M pixels) fits.
+pub const KEPT: usize = 64 << 20;
+
+/// The decoded pixels that `Pixels::file` pictures hold: the picture (the address of its `LazyPixels`), when it was read last, the pixels.
+struct Kept {
+    bytes: usize,
+    clock: u64,
+    list: Vec<(usize, u64, std::sync::Arc<[u32]>)>,
+}
+
+static KEPT_PIXELS: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept { bytes: 0, clock: 0, list: Vec::new() });
+
+fn kept() -> std::sync::MutexGuard<'static, Kept> {
+    KEPT_PIXELS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Kept {
+    fn get(&mut self, owner: usize) -> Option<std::sync::Arc<[u32]>> {
+        self.clock += 1;
+        let e = self.list.iter_mut().find(|e| e.0 == owner)?;
+        e.1 = self.clock;
+        Some(e.2.clone())
+    }
+
+    fn remove(&mut self, owner: usize) {
+        if let Some(i) = self.list.iter().position(|e| e.0 == owner) {
+            self.bytes -= self.list.swap_remove(i).2.len() * 4;
+        }
+    }
+
+    /// Keep `px` for `owner`. The pixels that were read longest ago go first, when `evict`; without it a full list keeps what it has.
+    fn put(&mut self, owner: usize, px: &std::sync::Arc<[u32]>, evict: bool) {
+        let n = px.len() * 4;
+        if n > KEPT || self.list.iter().any(|e| e.0 == owner) {
+            return;
+        }
+        while self.bytes + n > KEPT {
+            let Some(i) = self.list.iter().enumerate().min_by_key(|(_, e)| e.1).map(|(i, _)| i).filter(|_| evict) else { return };
+            self.bytes -= self.list.swap_remove(i).2.len() * 4;
+        }
+        self.clock += 1;
+        self.bytes += n;
+        self.list.push((owner, self.clock, px.clone()));
+    }
+}
+
+impl Drop for LazyPixels {
+    fn drop(&mut self) {
+        if self.file.is_some() {
+            kept().remove(self as *const LazyPixels as usize);
+        }
+    }
 }
 
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)) }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), file: None }))
+    }
+
+    /// A picture that is kept as its file. `decode` makes the pixels at a read, and again after they went from the list.
+    pub fn file(decode: impl Fn() -> std::sync::Arc<[u32]> + Send + Sync + 'static) -> Pixels {
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)) }))
     }
 
     /// The pixels as a shared slice (made now if they were not).
     pub fn shared(&self) -> std::sync::Arc<[u32]> {
-        self.0.px.get_or_init(|| self.0.make.as_ref().map_or_else(Default::default, |m| m().into())).clone()
+        let Some(decode) = &self.0.file else {
+            return self.0.px.get_or_init(|| self.0.make.as_ref().map_or_else(Default::default, |m| m().into())).clone();
+        };
+        // The decode runs outside the lock.
+        let found = kept().get(self.addr());
+        found.unwrap_or_else(|| {
+            let px = decode();
+            kept().put(self.addr(), &px, true);
+            px
+        })
     }
 
-    /// Were the pixels made already?
+    /// Keep these pixels, which were decoded for another reason, if the list has room (nothing goes for them).
+    pub fn offer(&self, px: &std::sync::Arc<[u32]>) {
+        if self.0.file.is_some() {
+            kept().put(self.addr(), px, false);
+        }
+    }
+
+    /// Let the pixels of a picture that is kept as its file go: the reader has made what it needs from them.
+    pub fn release(&self) {
+        if self.0.file.is_some() {
+            kept().remove(self.addr());
+        }
+    }
+
+    /// Were the pixels made already (and kept, for a picture kept as its file)?
     pub fn is_ready(&self) -> bool {
-        self.0.px.get().is_some()
+        if self.0.file.is_some() { kept().list.iter().any(|e| e.0 == self.addr()) } else { self.0.px.get().is_some() }
+    }
+
+    /// The bytes of decoded pixels that all pictures kept as their file hold now.
+    pub fn kept_bytes() -> usize {
+        kept().bytes
     }
 
     /// The identity of the pixels: equal for clones, and not for another picture.
@@ -622,20 +715,13 @@ impl Pixels {
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None }))
     }
 }
 
 impl From<Vec<u32>> for Pixels {
     fn from(v: Vec<u32>) -> Pixels {
         std::sync::Arc::<[u32]>::from(v).into()
-    }
-}
-
-impl std::ops::Deref for Pixels {
-    type Target = [u32];
-    fn deref(&self) -> &[u32] {
-        self.0.px.get_or_init(|| self.0.make.as_ref().map_or_else(Default::default, |m| m().into()))
     }
 }
 
@@ -3740,7 +3826,7 @@ mod pixels_tests {
         });
         let clone = px.clone();
         assert!(!px.is_ready() && MADE.load(Ordering::Relaxed) == 0, "nothing is made before a read");
-        assert_eq!((&*px, clone.addr() == px.addr(), clone.is_ready()), (&[1, 2, 3][..], true, true));
+        assert_eq!((&*px.shared(), clone.addr() == px.addr(), clone.is_ready()), (&[1, 2, 3][..], true, true));
         assert_eq!(clone.shared()[..], [1, 2, 3]);
         assert_eq!(MADE.load(Ordering::Relaxed), 1);
         assert!(Pixels::from(vec![7]).is_ready());
