@@ -513,7 +513,7 @@ fn letters<const SPACED: bool>(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: I
     if (baseline as f32 + size * 0.4) < clip.y0 as f32 || (baseline as f32 - size * 1.2) > clip.y1 as f32 {
         return;
     }
-    let px = size / 1000.0;
+    let px = font::lu(size) / 1000.0;
     let (mut units, mut extra): (Units, f32) = (0, 0.0);
     // The end of the Malayalam cluster that was drawn last: its other letters were drawn with it.
     let mut cluster = 0;

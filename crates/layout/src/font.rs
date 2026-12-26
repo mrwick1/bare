@@ -29,7 +29,7 @@ pub const LETTER: Units = 600;
 pub const WIDE: Units = 1000;
 
 /// The face that measures and draws the text of an element: `font-family` and `font-weight` choose it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Face {
     /// Noto Sans Regular: any family that is not a monospace one, and the initial value.
     Sans,
@@ -131,9 +131,16 @@ impl Metrics {
         Metrics::new(style.px(Property::FontSize), Face::of(style))
     }
 
-    /// Pixels for a width in 1/1000 em.
+    /// Pixels for a width in 1/1000 em. The letters have the size cut down to 1/64 px, as in Chrome.
     pub fn px(&self, units: Units) -> f32 {
-        units as f32 * self.size / 1000.0
+        self.scale()(units)
+    }
+
+    /// `px` for many pieces of text: the size is cut once.
+    #[inline(always)]
+    pub fn scale(&self) -> impl Fn(Units) -> f32 + Copy + use<> {
+        let size = lu(self.size);
+        move |units| units as f32 * size / 1000.0
     }
 
     /// Half the x-height (`0.536` em in Noto Sans Mono) as Chrome keeps it: the height in 1/64 px, rounded, and halved in
@@ -159,21 +166,43 @@ impl Metrics {
     }
 }
 
+/// The whole part of a length. `as` has extra steps for NaN and for numbers that do not fit: the processor gives `i64::MIN` for them, and a
+/// length is never one.
+#[inline(always)]
+pub fn whole(x: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cvttss_si64, _mm_set_ss};
+        // SAFETY: every x86-64 processor has SSE.
+        unsafe { _mm_cvttss_si64(_mm_set_ss(x)) as f32 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        x as i64 as f32
+    }
+}
+
 /// `f32::round` for a length that is not negative. Like `floor`, the method is a call into the C library.
 pub fn round(x: f32) -> f32 {
-    let t = x as i64 as f32;
+    let t = whole(x);
     if x - t >= 0.5 { t + 1.0 } else { t }
 }
 
 /// `f32::floor` for lengths. The plain method is a call into the C library on a build without SSE4.1, and a line calls it often.
 pub fn floor(x: f32) -> f32 {
-    let t = x as i64 as f32;
+    let t = whole(x);
     if t > x { t - 1.0 } else { t }
 }
 
 /// A length cut down to 1/64 px, as Chrome's `LayoutUnit` does for line heights and `vertical-align`.
 pub fn lu(px: f32) -> f32 {
     floor(px * 64.0) / 64.0
+}
+
+/// The end of a piece of text on the 1/64 px grid: Chrome rounds the width of each text item up (`ShapeResult::SnappedWidth`).
+/// A sum of `f32` that is on the grid can end a little above it: that does not count.
+pub fn lu_up(px: f32) -> f32 {
+    -floor(0.01 - px * 64.0) / 64.0
 }
 
 /// The width of one letter in a face. An accent that sits on the letter before it is 0. Zero-width spaces and joiners are 0.
@@ -344,7 +373,7 @@ mod tests {
     #[test]
     fn sans_serif_text_uses_the_advances_of_noto_sans() {
         let sans = width_of_text("font-family: sans-serif", "Wil");
-        assert!((sans - (930 + 258 + 258) as f32 * 16.0 / 1000.0).abs() < 0.001, "{sans}");
+        assert!((sans - (930 + 258 + 258) as f32 * 16.0 / 1000.0).abs() < 1.0 / 64.0, "{sans}");
         assert!((sans - 3.0 * 0.6 * 16.0).abs() > 1.0, "not three letters of 0.6 em");
         assert_eq!(width_of_text("", "Wil"), sans, "the initial family is sans-serif");
         assert_eq!(width_of_text("font-family: Verdana, Geneva, sans-serif", "Wil"), sans);
@@ -354,9 +383,9 @@ mod tests {
     fn monospace_text_keeps_0_6_em_a_letter() {
         for family in ["monospace", "Courier New", "Menlo, sans-serif"] {
             let w = width_of_text(&format!("font-family: {family}"), "Wil");
-            assert!((w - 3.0 * 0.6 * 16.0).abs() < 0.001, "{family}: {w}");
+            assert!((w - 3.0 * 0.6 * 16.0).abs() < 1.0 / 64.0, "{family}: {w}");
         }
-        assert!((width_of_text("", "<code>Wil</code>") - 3.0 * 0.6 * 16.0).abs() < 0.001, "the UA sheet: `code` is monospace");
+        assert!((width_of_text("", "<code>Wil</code>") - 3.0 * 0.6 * 16.0).abs() < 1.0 / 64.0, "the UA sheet: `code` is monospace");
     }
 
     #[test]
@@ -369,11 +398,11 @@ mod tests {
     #[test]
     fn bold_sans_uses_the_bold_advances() {
         let bold = width_of_text("font-family: sans-serif; font-weight: bold", "Wil");
-        assert!((bold - (967 + 299 + 298) as f32 * 16.0 / 1000.0).abs() < 0.001, "{bold}");
+        assert!((bold - (967 + 299 + 298) as f32 * 16.0 / 1000.0).abs() < 1.0 / 64.0, "{bold}");
         assert_eq!(width_of_text("font-weight: 600", "Wil"), bold, "600 is bold, as in paint");
         assert_eq!(width_of_text("font-weight: 500", "Wil"), width_of_text("", "Wil"), "500 is regular, as in paint");
         let mono = width_of_text("font-family: monospace; font-weight: bold", "Wil");
-        assert!((mono - 3.0 * 0.6 * 16.0).abs() < 0.001, "bold mono has the same advance: {mono}");
+        assert!((mono - 3.0 * 0.6 * 16.0).abs() < 1.0 / 64.0, "bold mono has the same advance: {mono}");
     }
 
     #[test]
@@ -409,8 +438,8 @@ mod tests {
     fn serif_families_choose_the_serif_face() {
         let w = |css: &str| width_of_text(css, "Wil");
         let (regular, bold) = (w("font-family: Georgia, serif"), w("font-family: serif; font-weight: bold"));
-        assert!((regular - (1047 + 320 + 310) as f32 * 16.0 / 1000.0).abs() < 0.001, "{regular}");
-        assert!((bold - (1067 + 352 + 352) as f32 * 16.0 / 1000.0).abs() < 0.001, "{bold}");
+        assert!((regular - (1047 + 320 + 310) as f32 * 16.0 / 1000.0).abs() < 1.0 / 64.0, "{regular}");
+        assert!((bold - (1067 + 352 + 352) as f32 * 16.0 / 1000.0).abs() < 1.0 / 64.0, "{bold}");
         assert_eq!(w("font-family: Verdana, serif"), w(""), "the first entry decides");
         assert_eq!(Metrics::new(16.0, Face::Serif), Metrics::new(16.0, Face::Sans), "the line numbers are the same");
     }
