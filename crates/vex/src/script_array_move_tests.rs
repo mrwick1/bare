@@ -100,3 +100,10 @@ fn splice_species_user_code_is_seen() {
     run("var p=new Proxy([1,2,3],{}); var x=p.splice(0,1); r=p.length+'|'+p[0]+'|'+x;", "2|2|1");
     run("Array.prototype[2]='P'; var a=[1,2,,4]; var x=a.splice(0,1); r=d(a); delete Array.prototype[2];", "3:2,P,4");
 }
+
+#[test]
+fn new_indexes_still_ask_the_prototype_chain() {
+    run("var seen=[]; Object.defineProperty(Object.prototype,'2',{set(v){seen.push(v)},configurable:true}); var a=[1,2]; a.unshift(9); r=seen.join()+'|'+d(a); delete Object.prototype[2];", "2|3:9,1,");
+    run("var seen=[]; Object.defineProperty(Object.prototype,'3',{set(v){seen.push(v)},configurable:true}); var a=[1,2,3]; a.splice(0,1,'x','y'); r=seen.join()+'|'+d(a); delete Object.prototype[3];", "3|4:x,y,2,");
+    run("var c=0; Object.defineProperty(Object.prototype,'1',{set(v){c++},configurable:true}); var a=[1,,3]; a.shift(); r=c+'|'+d(a); delete Object.prototype[1];", "1|2:undefined,");
+}

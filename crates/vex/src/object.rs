@@ -941,34 +941,22 @@ impl Obj {
         Some(n)
     }
 
-    /// Replace the `del` elements at `start` of a dense array by `items`: the tail moves once (`ptr::copy`). The caller has checked the
-    /// property rules and `start + del <= len`. A hole moves as a hole. The slots that the move frees become holes. The copy moves
-    /// existing edges inside one record, so it needs no barrier. `None`, with the array unchanged, when the record is sparse, the new
-    /// length is above [`MAX_DENSE`], `items` would start in a gap above the capacity, or memory is out.
-    pub(crate) fn splice_dense(self, heap: &mut Heap, start: u32, del: u32, items: &[Value]) -> Option<()> {
-        let (s, d, m) = (start as usize, del as usize, items.len());
-        let r = match self.elems() {
-            Some(r) => r,
-            None => self.regrow(heap, None, 0)?,
-        };
-        let (len, cap) = (r.len() as usize, r.cap());
-        let nlen = (len - d).checked_add(m)?;
-        if r.sparse() || nlen > MAX_DENSE || (m > 0 && s > cap) {
-            return None;
+    /// Copy `cnt` elements from `src` to `dst` in one `ptr::copy` (the ranges may overlap), when the elements `lo..hi` of a dense array
+    /// are all present and `src..src + cnt` and `dst..dst + cnt` are inside them. Returns false, with the array unchanged, in every other
+    /// case. The copy moves existing edges inside one record, so it needs no write barrier. A hole is not moved: the caller keeps
+    /// the element-by-element path for it, which looks at the prototype chain.
+    pub(crate) fn move_dense(self, src: usize, dst: usize, cnt: usize, lo: usize, hi: usize) -> bool {
+        let Some(r) = self.elems() else { return false };
+        if r.sparse() || hi > r.cap() || src < lo || dst < lo || src + cnt > hi || dst + cnt > hi {
+            return false;
         }
-        // Slots at or above `cap` are holes, so only `eff` slots hold data.
-        let eff = len.min(cap);
-        let t = eff.saturating_sub(s + d);
-        let end = s + m + t;
-        let r = if m + t > 0 && end > cap { self.regrow(heap, Some(r), (cap + cap / 2).max(MIN_ELEMS).min(MAX_DENSE).max(end))? } else { r };
-        if t > 0 && d != m {
-            // SAFETY: `s + d + t <= eff <= cap` and `s + m + t = end <= cap`; `ptr::copy` handles the overlap.
-            unsafe { ptr::copy(r.vals().add(s + d), r.vals().add(s + m), t) };
+        // SAFETY: `lo..hi` is inside the capacity, and every value is initialized.
+        if unsafe { std::slice::from_raw_parts(r.vals().add(lo), hi - lo) }.iter().any(|v| v.is_hole()) {
+            return false;
         }
-        (end..eff).for_each(|k| r.put(k, Value::HOLE));
-        items.iter().enumerate().for_each(|(j, &v)| r.put(s + j, v));
-        r.set_len(nlen as u32);
-        Some(())
+        // SAFETY: both ranges are inside `lo..hi`.
+        unsafe { ptr::copy(r.vals().add(src), r.vals().add(dst), cnt) };
+        true
     }
 
     /// Set element `i` (not `u32::MAX`, which is no array index); the length becomes at least `i + 1`.
