@@ -20,6 +20,12 @@
 #![recursion_limit = "256"]
 
 mod client;
+#[cfg(target_os = "linux")]
+mod host_server;
+#[cfg(target_os = "linux")]
+mod hostmode;
+#[cfg(target_os = "linux")]
+mod thin;
 mod devices;
 mod emulation;
 mod host;
@@ -48,7 +54,6 @@ use bare_drive::snap::{self, Mode};
 use bare_drive::steps;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
 mod ranking;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -127,6 +132,8 @@ struct Shared {
     /// Session workers and one-shot calls, joined at shutdown.
     threads: Mutex<Vec<JoinHandle<()>>>,
     closing: AtomicBool,
+    wayland: Option<String>,
+    host_note: Option<String>,
 }
 
 enum Out {
@@ -207,20 +214,38 @@ fn guarded(f: impl FnOnce() -> Value) -> Value {
 }
 
 fn main() {
-    let _monitor = bare_observe::process::Process::from_env(false).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
     if std::env::args().nth(1).as_deref() == Some("--stats") {
+        let _monitor = bare_observe::process::Process::from_env(false).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
         return metrics::stats(std::env::args().nth(2));
     }
     // `--file-root DIR` turns on `file:` pages for the files under DIR. Only the user sets it, in the configuration of the server: no tool argument does.
     let mut args = std::env::args().skip(1);
+    let mut host = false;
     match (args.next().as_deref(), args.next(), args.next()) {
         (None, ..) => {}
         (Some("--file-root"), Some(dir), None) => bare_drive::set_file_root(dir),
-        _ => return eprintln!("usage: bare-mcp [--stats [FILE]] [--file-root DIR]"),
+        #[cfg(target_os = "linux")]
+        (Some("--host"), None, None) => host = true,
+        _ => return eprintln!("usage: bare-mcp [--stats [FILE]] [--file-root DIR] [--host]"),
     }
+    let mut opts = client::ClientOpts::from_env();
+    // `BARE_MCP_HOST=1`: pipe to the host (section 8). The thin client reads no request before it has a host, so a failure here costs nothing.
+    #[cfg(target_os = "linux")]
+    if !host && std::env::args().len() == 1 && hostmode::eligible() {
+        match thin::run() {
+            Err(why) => opts.host_note = Some(why),
+            Ok(never) => match never {},
+        }
+    }
+    let _monitor = bare_observe::process::Process::from_env(false).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+    #[cfg(target_os = "linux")]
+    if host {
+        return host_server::run().unwrap_or_else(|e| { eprintln!("bare-mcp --host: {e}"); std::process::exit(1) });
+    }
+    let _ = host;
     bare_net::parallel::limit_malloc_arenas(false);
     scratch::remove_stale();
-    client::serve(Host::new(), std::io::BufReader::new(std::io::stdin()), std::io::stdout(), client::ClientOpts::from_env());
+    client::serve(Host::new(), std::io::BufReader::new(std::io::stdin()), std::io::stdout(), opts);
 }
 
 impl Shared {
@@ -239,6 +264,8 @@ impl Shared {
             all_tools: AtomicBool::new(opts.all_tools),
             threads: Mutex::new(Vec::new()),
             closing: AtomicBool::new(false),
+            wayland: opts.wayland.clone(),
+            host_note: opts.host_note.clone(),
         }
     }
 
@@ -904,6 +931,13 @@ impl Server {
                 rep.push_str(&format!("\n{note}"));
             } else {
                 rep.insert_str(rep.len() - 1, &format!(",\"profile\":{}", json!(note)));
+            }
+        }
+        if let Some(why) = &self.shared.host_note {
+            if args.get("compact").and_then(Value::as_bool) == Some(true) {
+                rep.push_str(&format!("\nhost: not used: {why}"));
+            } else {
+                rep.insert_str(rep.len() - 1, &format!(",\"host\":{}", json!(format!("not used: {why}"))));
             }
         }
         Ok((rep, failure))
@@ -2034,13 +2068,18 @@ impl Server {
         if size.0 == 0 || size.1 == 0 {
             return Err("width and height must be over 0".into());
         }
+        let window = args.get("window").and_then(Value::as_bool).unwrap_or(false);
+        // The host shows a window on its own display, which is the display of its first client.
+        if window && self.shared.wayland.as_deref().is_some_and(|w| std::env::var("WAYLAND_DISPLAY").ok().as_deref() != Some(w)) {
+            return Err("window: the shared browser shows windows on another display than yours; open without window".into());
+        }
         let out = self.shared.tmp(&self.shared.run_no().to_string());
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         let opt = Options {
             size,
             timeout: Duration::from_millis(num("timeout_ms").unwrap_or(10_000)),
             out: Some(out),
-            window: args.get("window").and_then(Value::as_bool).unwrap_or(false),
+            window,
             progress: false,
         };
         let mut vars = HashMap::new();

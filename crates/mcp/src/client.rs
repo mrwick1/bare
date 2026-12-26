@@ -19,6 +19,10 @@ pub(crate) struct ClientOpts {
     pub snapshot_all: bool,
     /// Each reply line starts with the request id and a tab (empty for a notification): the host protocol.
     pub framed: bool,
+    /// `WAYLAND_DISPLAY` of the agent (host only): a window opens on the display of the host, so another display is refused.
+    pub wayland: Option<String>,
+    /// Why this stdio server runs in its own process although `BARE_MCP_HOST=1` asked for the host: the `open` receipt says it.
+    pub host_note: Option<String>,
 }
 
 impl ClientOpts {
