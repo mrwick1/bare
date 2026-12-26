@@ -92,6 +92,7 @@ pub struct Tree<'a> {
     // A `&'a` is a reference that must not outlive `'a`: the `Tree` cannot live longer than the DOM and the styles.
     // JS has no such rule: the garbage collector keeps the objects alive.
     br: Option<Atom>,
+    wbr: Option<Atom>,
     /// `svg`: a replaced element is an atomic inline, also with `display: inline`.
     svg: Option<Atom>,
     ol: Option<Atom>,
@@ -128,7 +129,13 @@ pub struct Initial {
 
 impl<'a> Tree<'a> {
     pub fn new(doc: &'a Document, styles: &'a Styles) -> Tree<'a> {
-        Tree { doc, styles, br: doc.find_atom("br"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), used: styles.groups() }
+        Tree { doc, styles, br: doc.find_atom("br"), wbr: doc.find_atom("wbr"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), used: styles.groups() }
+    }
+
+    /// A line may break at a `<wbr>`.
+    #[inline(always)]
+    pub fn is_wbr(&self, node: NodeId) -> bool {
+        self.wbr.is_some() && matches!(self.doc.data(node), NodeData::Element { name, .. } if Some(*name) == self.wbr)
     }
 
     /// The `html` element: the root of the boxes. `None` if it is not shown.

@@ -1974,7 +1974,7 @@ impl<'a> Builder<'a> {
         }
         let spacing = font::spacing(self.tree.styles.spaced(), style);
         let slant = style.get(Property::FontStyle) != Value::Keyword(Keyword::Normal) && style.pictures().find(Property::FontSynthesisStyle).is_none();
-        let run = ink::Run { slant, x: (x0, x1), baseline, m, at: at as u32, len: len as u32, spacing };
+        let run = ink::Run { slant, x: (x0, x1), top: f.rect.y, baseline, m, at: at as u32, len: len as u32, spacing };
         if self.ink.is_none() && let Some(v) = set.and_then(|set| set.find(Property::TextShadow)) {
             self.text_shadows(&run, v, style);
         }
