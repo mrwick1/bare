@@ -635,8 +635,11 @@ fn odd_rules(doc: &mut Document, key: &[(NodeId, Option<String>, String)]) -> Op
                         *found += 1;
                     }
                     if hidden || auto {
-                        let sels = bare_css::selector::parse_selector_list_in(s.prelude, doc, bare_css::selector::Mode::Document);
+                        let sels = bare_css::selector::parse_selector_list_in(&s.prelude, doc, bare_css::selector::Mode::Document);
                         out.push(OddRule { sels, hidden, auto });
+                    }
+                    if let Some(nested) = &s.nested {
+                        walk(doc, &nested.rules, out, found);
                     }
                 }
                 Rule::At(a) => {

@@ -310,7 +310,7 @@ impl Builder<'_> {
         self.uncut(line, s);
     }
 
-    /// The layers of `mask-*` of the box at the fragment `i`, the bottom one first. An address inside the page (an SVG `<mask>`) is no layer.
+    /// The layers of `mask-*` of the box at the fragment `i`, the bottom one first. `url(#id)` is an SVG `<mask>`.
     #[inline(never)]
     pub(super) fn masks(&mut self, i: usize, f: &Fragment, set: Pictures, style: &ComputedStyle) -> Vec<Mask> {
         let styles = self.tree.styles;
@@ -321,11 +321,20 @@ impl Builder<'_> {
         let x = Boxed { f, i, style, b, round: radii(styles, style, b), canvas: None };
         let mut out = Vec::new();
         for i in (0..images.len()).rev() {
-            if let [Atom::Url(id)] = images[i][..] && bare_css::urls::get(id).is_some_and(|u| u.starts_with('#')) {
+            let at = self.list.items.len();
+            let op = Keyword::from_rare_name(word(&op, i)).unwrap_or(Keyword::Add);
+            if let [Atom::Url(id)] = images[i][..] && let Some(id) = bare_css::urls::get(id).as_deref().and_then(|u| u.strip_prefix('#')) {
+                let (doc, list, r, mut open) = (self.doc, &mut *self.list, f.rect, Vec::new());
+                let found = crate::svg::html_mask(doc, styles, id, [r.x, r.y, r.x + r.w, r.y + r.h], &mut |s| list.svg_shape(s, b, &mut open));
+                if let Some(luminance) = found {
+                    let from = self.list.hidden.len() as u32;
+                    let DisplayList { hidden, items, .. } = &mut *self.list;
+                    hidden.extend(items.drain(at..));
+                    out.push(Mask { from, to: hidden.len() as u32, luminance: luminance && word(&mode, i) != "alpha", op });
+                }
                 continue;
             }
             let from = self.list.hidden.len() as u32;
-            let at = self.list.items.len();
             let s = match word(&clip, i) {
                 "no-clip" => Shape { r: ALL, rad: [0.0; 8] },
                 w => named(w, b, style, x.round),
@@ -333,7 +342,6 @@ impl Builder<'_> {
             self.picture_layer(false, set, crate::layer::MASK, &images[i], i, x, s);
             let DisplayList { hidden, items, .. } = &mut *self.list;
             hidden.extend(items.drain(at..));
-            let op = Keyword::from_rare_name(word(&op, i)).unwrap_or(Keyword::Add);
             out.push(Mask { from, to: hidden.len() as u32, luminance: word(&mode, i) == "luminance", op });
         }
         out

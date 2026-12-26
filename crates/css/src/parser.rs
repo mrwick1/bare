@@ -51,9 +51,20 @@ pub enum Rule<'a> {
 /// `p.big { margin: 10px }`.
 #[derive(Debug, PartialEq)]
 pub struct StyleRule<'a> {
-    /// The text before the `{`, without the spaces at the ends: `p.big`. Not parsed yet.
-    pub prelude: &'a str,
+    /// The text before the `{`, without the spaces at the ends: `p.big`. Not parsed yet. A rule nested in a style rule has the
+    /// selector that it means: `.a { &:hover { } }` gives `.a:hover`.
+    pub prelude: Cow<'a, str>,
     body: Body<'a>,
+    /// CSS nesting: what goes after the declarations. A lazy rule has none: a block with a `{` in it is read at once.
+    pub nested: Option<Box<Nested<'a>>>,
+}
+
+/// The rules in the block of a style rule: the nested ones, and one for the declarations after each nested one.
+#[derive(Debug, PartialEq)]
+pub struct Nested<'a> {
+    pub rules: Vec<Rule<'a>>,
+    /// The text of the block from the first nested rule.
+    pub text: &'a str,
 }
 
 /// The block of a style rule.
@@ -82,6 +93,95 @@ impl<'a> StyleRule<'a> {
             Body::Parsed(_) => None,
         }
     }
+}
+
+/// The block of a style rule, or of a conditional rule in one, while we read it.
+struct Nest<'a> {
+    parent: Cow<'a, str>,
+    depth: usize,
+    /// The rules that go after the rule of the block: the nested ones, and the declarations after a nested one.
+    after: Vec<Rule<'a>>,
+    late: Vec<Declaration<'a>>,
+    /// The bytes from the first nested rule to the end of the block.
+    span: (usize, usize),
+}
+
+impl<'a> Nest<'a> {
+    fn new(parent: Cow<'a, str>, depth: usize) -> Nest<'a> {
+        Nest { parent, depth, after: Vec::new(), late: Vec::new(), span: (0, 0) }
+    }
+
+    fn push(&mut self, rule: Rule<'a>, start: usize) {
+        self.flush();
+        if self.after.is_empty() {
+            self.span.0 = start;
+        }
+        self.after.push(rule);
+    }
+
+    fn flush(&mut self) {
+        if !self.late.is_empty() {
+            self.after.push(Rule::Style(StyleRule { prelude: self.parent.clone(), body: Body::Parsed(std::mem::take(&mut self.late)), nested: None }));
+        }
+    }
+}
+
+/// The longest selector that a nested rule may get. Each `&` is a copy of the parent, so the length can double at each level.
+const MAX_NESTED: usize = 1 << 14;
+
+/// The selector that a nested rule means: `&` is the parent, and a selector with no `&` starts with one. `None` when it is empty or too
+/// long. The parent goes in `:is()`, but not where its plain text means the same: a rule with plain text is found by its class.
+fn nested_selector(parent: &str, child: &str) -> Option<String> {
+    let mut depth = 0usize;
+    let list = tokenize(parent).any(|t| {
+        depth = if block_start(&t).is_some() { depth + 1 } else if block_end(&t).is_some() { depth.saturating_sub(1) } else { depth };
+        depth == 0 && t == Token::Comma
+    });
+    let wrapped = format!(":is({parent})");
+    let mut out = String::new();
+    let mut one = |part: &str| {
+        let part = part.trim_matches(SPACES);
+        let mut tokens = tokenize(part);
+        let mut spans = Vec::new();
+        while let Some(s) = tokens.next_spanned() {
+            spans.push(s);
+        }
+        let first = &spans.first()?.0;
+        if !out.is_empty() {
+            out.push(',');
+        }
+        let amp = |t: &Token<'_>| *t == Token::Delim('&');
+        if matches!(first, Token::Delim('>' | '+' | '~')) || !spans.iter().any(|s| amp(&s.0)) {
+            out.push_str(if list { &wrapped } else { parent });
+            out.push(' ');
+        }
+        let mut done = 0;
+        for (i, (token, start, end)) in spans.iter().enumerate() {
+            if amp(token) {
+                out.push_str(&part[done..*start]);
+                // `&-x` is not the name of the parent with `-x` after it.
+                let plain = i == 0 && !list && !matches!(spans.get(1), Some((Token::Ident(_) | Token::Function(_), ..)));
+                out.push_str(if plain { parent } else { &wrapped });
+                done = *end;
+            }
+        }
+        out.push_str(&part[done..]);
+        (out.len() <= MAX_NESTED).then_some(())
+    };
+    let (mut depth, mut from) = (0usize, 0);
+    let mut tokens = tokenize(child);
+    while let Some((t, start, end)) = tokens.next_spanned() {
+        if block_start(&t).is_some() {
+            depth += 1;
+        } else if block_end(&t).is_some() {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && t == Token::Comma {
+            one(&child[from..start])?;
+            from = end;
+        }
+    }
+    one(&child[from..])?;
+    Some(out)
 }
 
 /// The declarations of the block of a style rule, from its text (what is between the `{` and the `}`).
@@ -179,6 +279,14 @@ enum Block {
 
 /// A token, with the byte where it starts and the byte where it ends.
 type Spanned<'a> = (Token<'a>, usize, usize);
+
+/// What `Parser::declaration` found.
+enum Read<'a> {
+    Yes(Declaration<'a>),
+    No,
+    /// Not a declaration: the start of a nested rule.
+    Rule,
+}
 
 struct Parser<'a> {
     input: &'a str,
@@ -281,19 +389,17 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A style rule: the prelude up to `{`, and then the declarations. Adds it to `rules`, and after it the conditional rules nested in
-    /// it. Adds nothing when the rule is broken.
+    /// A style rule: the prelude up to `{`, and then the declarations. Adds it to `rules`. Adds nothing when the rule
+    /// is broken.
     fn qualified_rule(&mut self, nested: bool, depth: usize, rules: &mut Vec<Rule<'a>>) {
-        let mut groups = Vec::new();
-        if let Some(rule) = self.style_rule(nested, depth, &mut groups) {
-            rules.push(Rule::Style(rule));
-            rules.extend(groups.into_iter().map(Rule::At));
-        }
+        rules.extend(self.style_rule(nested, depth, None).map(Rule::Style));
     }
 
-    fn style_rule(&mut self, nested: bool, depth: usize, groups: &mut Vec<AtRule<'a>>) -> Option<StyleRule<'a>> {
+    /// `parent` is the selector of the style rule that we are in: then a `;` ends a
+    /// rule with no block.
+    fn style_rule(&mut self, nested: bool, depth: usize, parent: Option<&str>) -> Option<StyleRule<'a>> {
         let start = self.next_start();
-        if self.lazy && depth < MAX_DEPTH {
+        if self.lazy && depth < MAX_DEPTH && parent.is_none() {
             match scan::rule(self.input, start, nested) {
                 scan::Found::Bail => {}
                 scan::Found::Cut { at } => {
@@ -304,7 +410,7 @@ impl<'a> Parser<'a> {
                     self.resume(next);
                     let prelude = self.input[start..prelude_end].trim_matches(SPACES);
                     let text = &self.input[body_start..body_end];
-                    return (!prelude.is_empty()).then_some(StyleRule { prelude, body: Body::Lazy { text, start: body_start, motion } });
+                    return (!prelude.is_empty()).then(|| StyleRule { prelude: prelude.into(), body: Body::Lazy { text, start: body_start, motion }, nested: None });
                 }
             }
         }
@@ -314,6 +420,7 @@ impl<'a> Parser<'a> {
                 None => return None,
                 // The style sheet ended before the `{`. The standard says to throw the rule away.
                 Some(Token::CloseCurly) if nested => return None,
+                Some(Token::Semicolon) if parent.is_some() => return None,
                 // The block that holds us ends. The rule is cut: we throw it away, and the caller reads the `}`.
                 Some(Token::OpenCurly) => break,
                 Some(_) => {
@@ -331,15 +438,25 @@ impl<'a> Parser<'a> {
             self.skip_block(Block::Curly);
             return None;
         }
-        let declarations = self.declarations_in(true, usize::MAX, Some((prelude, depth, groups))).0;
-        // We read the block even if the prelude is empty, so that we are after its `}`.
-        (!prelude.is_empty()).then_some(StyleRule { prelude, body: Body::Parsed(declarations) })
+        let prelude = match parent {
+            Some(parent) => nested_selector(parent, prelude).unwrap_or_default().into(),
+            None => Cow::Borrowed(prelude),
+        };
+        if prelude.is_empty() {
+            self.skip_block(Block::Curly);
+            return None;
+        }
+        let mut nest = Nest::new(prelude, depth);
+        let declarations = self.declarations_in(true, usize::MAX, Some(&mut nest)).0;
+        nest.flush();
+        let nested = (!nest.after.is_empty()).then(|| Box::new(Nested { rules: nest.after, text: &self.input[nest.span.0..nest.span.1] }));
+        Some(StyleRule { prelude: nest.parent, body: Body::Parsed(declarations), nested })
     }
 
     /// An at-rule. We are at the `@name` token.
     /// In the block of the style rule `parent`, only a conditional rule is read. Its block has declarations: they go in a rule
     /// `parent { ... }`.
-    fn at_rule(&mut self, nested: bool, depth: usize, parent: Option<&'a str>) -> Option<AtRule<'a>> {
+    fn at_rule(&mut self, nested: bool, depth: usize, parent: Option<&Cow<'a, str>>) -> Option<AtRule<'a>> {
         let (Token::AtKeyword(name), _, _) = self.bump()? else { return None };
         let name = lowercase(name);
         let start = self.next_start();
@@ -374,10 +491,11 @@ impl<'a> Parser<'a> {
             AtBody::Skipped
         } else if let Some(parent) = parent {
             if matches!(&*name, "media" | "supports" | "layer" | "container" | "scope" | "starting-style") {
-                let mut groups = Vec::new();
-                let declarations = self.declarations_in(true, usize::MAX, Some((parent, depth + 1, &mut groups))).0;
-                let style = (!declarations.is_empty()).then(|| Rule::Style(StyleRule { prelude: parent, body: Body::Parsed(declarations) }));
-                AtBody::Rules(style.into_iter().chain(groups.into_iter().map(Rule::At)).collect())
+                let mut nest = Nest::new(parent.clone(), depth + 1);
+                let declarations = self.declarations_in(true, usize::MAX, Some(&mut nest)).0;
+                nest.flush();
+                let style = (!declarations.is_empty()).then(|| Rule::Style(StyleRule { prelude: nest.parent, body: Body::Parsed(declarations), nested: None }));
+                AtBody::Rules(style.into_iter().chain(nest.after).collect())
             } else {
                 self.skip_block(Block::Curly);
                 AtBody::Skipped
@@ -404,60 +522,92 @@ impl<'a> Parser<'a> {
         self.declarations_in(nested, cap, None)
     }
 
-    /// `declaration_list`. With `nest`, the block is the block of a style rule (its prelude and depth): the conditional rules in it
-    /// go to the list.
-    fn declarations_in(&mut self, nested: bool, cap: usize, mut nest: Option<(&'a str, usize, &mut Vec<AtRule<'a>>)>) -> (Vec<Declaration<'a>>, bool) {
+    /// `declaration_list`. With `nest`, the block is the block of a style rule: the rules in it go there.
+    fn declarations_in(&mut self, nested: bool, cap: usize, mut nest: Option<&mut Nest<'a>>) -> (Vec<Declaration<'a>>, bool) {
         let mut declarations = Vec::new();
         loop {
             match self.peek() {
-                None => return (declarations, false),
+                None => {
+                    if let Some(nest) = nest {
+                        nest.span.1 = self.input.len();
+                    }
+                    return (declarations, false);
+                }
                 Some(Token::Whitespace | Token::Semicolon) => {
                     self.bump();
                 }
                 Some(Token::CloseCurly) if nested => {
+                    if let Some(nest) = nest {
+                        nest.span.1 = self.next_start();
+                    }
                     self.bump();
                     return (declarations, false);
                 }
                 Some(Token::AtKeyword(_)) => match &mut nest {
-                    Some((parent, depth, groups)) => {
-                        if let Some(at) = self.at_rule(nested, *depth, Some(parent)) && matches!(at.body, AtBody::Rules(_)) {
-                            groups.push(at);
+                    Some(nest) => {
+                        let start = self.next_start();
+                        if let Some(at) = self.at_rule(nested, nest.depth, Some(&nest.parent)) && matches!(at.body, AtBody::Rules(_)) {
+                            nest.push(Rule::At(at), start);
                         }
                     }
                     None => self.skip_statement(nested, true),
                     // An at-rule inside a block: we do not use it. We skip it, with its block.
                 },
                 Some(Token::Ident(_)) => {
-                    if let Some(d) = self.declaration(nested) {
-                        if declarations.len() == cap { return (declarations, true); }
-                        declarations.push(d);
+                    let start = self.next_start();
+                    match self.declaration(nested, nest.is_some()) {
+                        Read::Yes(d) => match &mut nest {
+                            Some(nest) if !nest.after.is_empty() => nest.late.push(d),
+                            _ if declarations.len() == cap => return (declarations, true),
+                            _ => declarations.push(d),
+                        },
+                        Read::No => {}
+                        Read::Rule => {
+                            self.resume(start);
+                            self.nested_rule(&mut nest);
+                        }
                     }
                 }
-                Some(_) => self.skip_statement(nested, nest.is_some()),
                 // Something that cannot start a declaration. The standard says: skip to the next `;`. In the block of a style rule
-                // it is a nested rule (`&:hover { ... }`): it ends with its block.
+                // it is a nested rule (`&:hover { ... }`).
+                Some(_) if nest.is_some() => self.nested_rule(&mut nest),
+                Some(_) => self.skip_statement(nested, false),
             }
         }
     }
 
-    /// `name: value`. We are at the name. Gives `None` and skips to the next `;` when it is broken.
-    fn declaration(&mut self, nested: bool) -> Option<Declaration<'a>> {
-        let Some((Token::Ident(name), _, _)) = self.bump() else { return None };
+    /// A rule in the block of a style rule: `&:hover { ... }`.
+    fn nested_rule(&mut self, nest: &mut Option<&mut Nest<'a>>) {
+        let Some(nest) = nest else { return };
+        let start = self.next_start();
+        if let Some(rule) = self.style_rule(true, nest.depth + 1, Some(&nest.parent)) {
+            nest.push(Rule::Style(rule), start);
+        }
+    }
+
+    /// `name: value`. We are at the name. Gives `No` and skips to the next `;` when it is broken. With `rules`, it can be a rule.
+    fn declaration(&mut self, nested: bool, rules: bool) -> Read<'a> {
+        let Some((Token::Ident(name), _, _)) = self.bump() else { return Read::No };
         self.skip_whitespace();
         if !matches!(self.peek(), Some(Token::Colon)) {
+            if rules {
+                return Read::Rule;
+            }
             self.skip_statement(nested, false);
-            return None;
+            return Read::No;
         }
         self.bump();
-        let (start, end, important) = self.value(nested);
+        let rules = rules && !name.starts_with("--");
+        let Some((start, end, important)) = self.value(nested, rules) else { return Read::Rule };
         let name = if name.starts_with("--") { name } else { lowercase(name) };
         // The name of a custom property is case sensitive. The others are not.
-        Some(Declaration { name, value: &self.input[start..end], important })
+        Read::Yes(Declaration { name, value: &self.input[start..end], important })
     }
 
     /// Read the value of a declaration: everything up to the next `;`, or the end of the block, or the end of the
-    /// style sheet. Gives where it starts and ends, and if it ends with `!important`.
-    fn value(&mut self, nested: bool) -> (usize, usize, bool) {
+    /// style sheet. Gives where it starts and ends, and if it ends with `!important`. With `rules`, a `{` gives `None`: it is the
+    /// block of a rule (`a:hover { ... }`).
+    fn value(&mut self, nested: bool, rules: bool) -> Option<(usize, usize, bool)> {
         let mut start = None;
         let mut end = 0;
         // `end` is where the last token that counts ends. White space does not count.
@@ -468,6 +618,7 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 None | Some(Token::Semicolon) => break,
                 Some(Token::CloseCurly) if nested => break,
+                Some(Token::OpenCurly) if rules => return None,
                 Some(Token::Whitespace) => {
                     self.bump();
                     continue;
@@ -501,7 +652,7 @@ impl<'a> Parser<'a> {
             end = before;
             // The `!important` is not part of the value.
         }
-        (start.unwrap_or(end).min(end), end, important)
+        Some((start.unwrap_or(end).min(end), end, important))
     }
 
     /// Skip tokens up to the next `;` (we do not read it), or up to the `}` of our block (we do not read it either),

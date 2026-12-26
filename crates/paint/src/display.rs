@@ -47,6 +47,7 @@ use bare_layout::font::{self, Face, Metrics};
 use bare_layout::text::{self, Transform, WhiteSpace};
 
 mod backgrounds;
+mod drawn;
 mod effects;
 mod frames;
 mod ink;
@@ -206,6 +207,8 @@ struct Page {
     deco: bool,
     /// An element can have vertical text (`display/vertical.rs`).
     vertical: bool,
+    /// `Styles::groups` of a page with an `<svg>`.
+    used: u32,
 }
 
 /// `Color` as `0xAARRGGBB`.
@@ -326,6 +329,9 @@ impl DisplayList {
             page.vertical |= style.has(groups::LAYOUT);
             page.deco |= style.get(Property::TextDecoration) != Value::Keyword(Keyword::None);
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
+        }
+        if doc.has_foreign() {
+            page.used = styles.groups();
         }
         let mut b = Builder { tree, doc, frags: &layout.fragments, lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext, ink: None, deco: (None, Vec::new()), outlines: Vec::new() };
         if b.page.layers {
@@ -1534,20 +1540,10 @@ impl<'a> Builder<'a> {
         if b.intersect(self.view).is_empty() {
             return;
         }
-        let (doc, styles, list) = (self.doc, self.tree.styles, &mut *self.list);
+        let (doc, styles, used, list) = (self.doc, self.tree.styles, self.page.used, &mut *self.list);
         list.items.push(Item::PushClip(b));
-        crate::svg::draw(doc, styles, f.node, (b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32), &mut |shape| match shape {
-            crate::svg::Shape::Poly(pts, color, evenodd) => {
-                let at = list.points.len() as u32;
-                list.points.extend_from_slice(pts);
-                list.items.push(Item::Poly { at, n: pts.len() as u32, color, evenodd });
-            }
-            crate::svg::Shape::Text { x, baseline, size, color, face, text } => {
-                let at = list.text.len() as u32;
-                list.text.push_str(text);
-                list.items.push(Item::Text { x, baseline: snap(baseline), size, color, at, len: text.len() as u32, face });
-            }
-        });
+        let mut open = Vec::new();
+        crate::svg::draw(doc, styles, used, f.node, (b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32), &mut |shape| list.svg_shape(shape, b, &mut open));
         list.items.push(Item::PopClip);
     }
 
@@ -1938,6 +1934,15 @@ impl<'a> Builder<'a> {
         if self.ink.is_none() && let Some(v) = set.and_then(|set| set.find(Property::TextShadow)) {
             self.text_shadows(&run, v, style);
         }
+        let stroked = set.is_some_and(|s| s.find(Property::TextStrokeWidth).is_some());
+        // `paint-order: stroke`: the letters cover the inner half of the line.
+        let under = stroked && set.and_then(|s| s.find(Property::PaintOrder)).is_some_and(|v| {
+            let o = crate::svg::order_of(self.tree.styles, v);
+            o.iter().position(|&p| p == 1) < o.iter().position(|&p| p == 0)
+        });
+        if under {
+            self.text_stroke(&run, style);
+        }
         if color >> 24 != 0 {
             if spacing != (0.0, 0.0) {
                 self.list.lines.push(Item::Spacing { letter: spacing.0, word: spacing.1 });
@@ -1948,7 +1953,7 @@ impl<'a> Builder<'a> {
             self.list.lines.push(Item::Text { x: x0, baseline, size: m.size, color, at: at as u32, len: len as u32, face: m.face });
         }
         if let Some(set) = set {
-            if set.find(Property::TextStrokeWidth).is_some() {
+            if stroked && !under {
                 self.text_stroke(&run, style);
             }
             if let Some(v) = set.find(Property::TextEmphasisStyle) {

@@ -73,7 +73,7 @@ pub(super) fn icon(set: Pictures, style: &ComputedStyle) -> bool {
         P::MaskClip | P::MaskOrigin | P::MaskMode => false,
         _ => true,
     };
-    set.iter().all(plain) && matches!(set.get(Property::MaskImage), Value::Number(_)) && set.find(Property::BackgroundImage).is_none() && style.color(Property::BackgroundColor).a > 0
+    set.iter().all(plain) && matches!(set.get(Property::MaskImage), Value::Number(_)) && crate::svg::id_of_number(set.get(Property::MaskImage)).is_none() && set.find(Property::BackgroundImage).is_none() && style.color(Property::BackgroundColor).a > 0
 }
 
 /// The shape of `clip-path` in page pixels. `None` for no clip.
@@ -181,7 +181,7 @@ impl Builder<'_> {
             Value::Keyword(k) => k,
             _ => Keyword::Normal,
         };
-        let shape = clip_shape(styles, style, f.rect);
+        let shape = clip_shape(styles, style, f.rect).or_else(|| self.clip_ref(set, f));
         let masked = set.find(Property::MaskImage).is_some() && !icon(set, style);
         if ops.is_empty() && blend == Keyword::Normal && !masked {
             let Some(shape) = &shape else { return Open::Nothing };
@@ -221,6 +221,15 @@ impl Builder<'_> {
         self.list.effects.push(Effect { ops, clip, masks, blend });
         self.list.items.push(Item::PushEffect { r, at, len: 0 });
         Open::Effect(self.list.items.len() - 1)
+    }
+
+    /// The shape of `clip-path: url(#id)`. An address with no `<clipPath>` clips nothing.
+    fn clip_ref(&self, set: Pictures, f: &Fragment) -> Option<Outline> {
+        let id = crate::svg::id_of(self.tree.styles, set.find(Property::ClipPath)?)?;
+        let r = f.rect;
+        let (pts, evenodd) = crate::svg::html_clip(self.doc, self.tree.styles, &id, [r.x, r.y, r.x + r.w, r.y + r.h])?;
+        let subs = pts.split(|p| p.0.is_nan()).filter(|s| !s.is_empty()).map(|s| bare_css::path::Sub { pts: s.to_vec(), closed: true }).collect();
+        Some(Outline { subs, evenodd })
     }
 
     pub(super) fn end_effect(&mut self, open: Open) {

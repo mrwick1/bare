@@ -8,7 +8,7 @@
 use crate::boxes::Kind;
 use crate::fragment::{Fragment, Kind as Frag, Rect, Turn};
 use crate::{Cx, Fast, block};
-use bare_css::cascade::ComputedStyle;
+use bare_css::cascade::{ComputedStyle, Pictures, Styles};
 use bare_css::grid::Grid;
 use bare_css::rare::{Atom, groups, place};
 use bare_css::shapes::{Boxes, outline};
@@ -72,33 +72,9 @@ fn matrix(cx: &Cx, i: usize, f: &Fragment, style: &ComputedStyle) -> Option<Soli
         any = true;
         m = tf::mul_solid(&m, &step);
     };
+    singles(styles, set, w, h, &mut then);
     let word;
     let mut one = [Atom::Num(0.0)];
-    if let Some(v) = set.find(P::Translate) {
-        let l = list(cx, v, &mut one);
-        let at = |i: usize, base: f32| l.get(i).and_then(|a: &Atom| a.px(base)).map_or(0.0, f64::from);
-        then(tf::shift(at(0, w), at(1, h), at(2, 0.0)));
-    }
-    if let Some(v) = set.find(P::Rotate) {
-        let l = list(cx, v, &mut one);
-        let deg = l.iter().find_map(|a| if let Atom::Angle(d) = a { Some(f64::from(*d)) } else { None }).unwrap_or(0.0);
-        let n: Vec<f64> = l.iter().filter_map(|a| if let Atom::Num(n) = a { Some(f64::from(*n)) } else { None }).collect();
-        let axis = match (l.iter().map(Atom::word).find(|w| !w.is_empty()), &n[..]) {
-            (Some("x"), _) => (1.0, 0.0, 0.0),
-            (Some("y"), _) => (0.0, 1.0, 0.0),
-            (_, &[x, y, z]) => (x, y, z),
-            _ => (0.0, 0.0, 1.0),
-        };
-        then(tf::turn(axis, deg));
-    }
-    if let Some(v) = set.find(P::Scale) {
-        let n: Vec<f64> = list(cx, v, &mut one).iter().filter_map(|a| a.num().map(f64::from)).collect();
-        if let Some(&x) = n.first() {
-            let mut s = tf::SOLID_ID;
-            (s[0], s[5], s[10]) = (x, n.get(1).copied().unwrap_or(x), n.get(2).copied().unwrap_or(1.0));
-            then(s);
-        }
-    }
     let origin = match style.picture(P::TransformOrigin) {
         Value::Grid(o) => match styles.grid(o) {
             Grid::Origin(o) => Some(o.0),
@@ -113,7 +89,7 @@ fn matrix(cx: &Cx, i: usize, f: &Fragment, style: &ComputedStyle) -> Option<Soli
             Value::Keyword(k) => [Atom::Word(k.name().into())],
             _ => [Atom::Num(0.0)],
         };
-        let l = if let Value::Keyword(_) = v { &word[..] } else { list(cx, v, &mut one) };
+        let l = if let Value::Keyword(_) = v { &word[..] } else { list(styles, v, &mut one) };
         if let Some(step) = along(cx, i, f, style, l, (ox, oy)) {
             then(step);
         }
@@ -138,10 +114,41 @@ fn matrix(cx: &Cx, i: usize, f: &Fragment, style: &ComputedStyle) -> Option<Soli
     Some(tf::about_solid(&m, (ox.into(), oy.into(), oz.into())))
 }
 
+/// The steps of `translate`, `rotate` and `scale`, in their order, for a box of `w` by `h`.
+pub fn singles(styles: &Styles, set: Pictures, w: f32, h: f32, then: &mut dyn FnMut(Solid)) {
+    use Property as P;
+    let mut one = [Atom::Num(0.0)];
+    if let Some(v) = set.find(P::Translate) {
+        let l = list(styles, v, &mut one);
+        let at = |i: usize, base: f32| l.get(i).and_then(|a: &Atom| a.px(base)).map_or(0.0, f64::from);
+        then(tf::shift(at(0, w), at(1, h), at(2, 0.0)));
+    }
+    if let Some(v) = set.find(P::Rotate) {
+        let l = list(styles, v, &mut one);
+        let deg = l.iter().find_map(|a| if let Atom::Angle(d) = a { Some(f64::from(*d)) } else { None }).unwrap_or(0.0);
+        let n: Vec<f64> = l.iter().filter_map(|a| if let Atom::Num(n) = a { Some(f64::from(*n)) } else { None }).collect();
+        let axis = match (l.iter().map(Atom::word).find(|w| !w.is_empty()), &n[..]) {
+            (Some("x"), _) => (1.0, 0.0, 0.0),
+            (Some("y"), _) => (0.0, 1.0, 0.0),
+            (_, &[x, y, z]) => (x, y, z),
+            _ => (0.0, 0.0, 1.0),
+        };
+        then(tf::turn(axis, deg));
+    }
+    if let Some(v) = set.find(P::Scale) {
+        let n: Vec<f64> = list(styles, v, &mut one).iter().filter_map(|a| a.num().map(f64::from)).collect();
+        if let Some(&x) = n.first() {
+            let mut s = tf::SOLID_ID;
+            (s[0], s[5], s[10]) = (x, n.get(1).copied().unwrap_or(x), n.get(2).copied().unwrap_or(1.0));
+            then(s);
+        }
+    }
+}
+
 /// The atoms of a value. A value of one atom goes in `one`.
-fn list<'a>(cx: &Cx<'a>, v: Value, one: &'a mut [Atom; 1]) -> &'a [Atom] {
+fn list<'a>(styles: &'a Styles, v: Value, one: &'a mut [Atom; 1]) -> &'a [Atom] {
     match v {
-        Value::Grid(g) => match cx.tree.styles.grid(g) {
+        Value::Grid(g) => match styles.grid(g) {
             Grid::Rare(r) => &r.0,
             _ => &[],
         },
@@ -150,7 +157,7 @@ fn list<'a>(cx: &Cx<'a>, v: Value, one: &'a mut [Atom; 1]) -> &'a [Atom] {
             one
         }
         Value::Length(Length::Calc(i)) => {
-            let at = |b| cx.tree.styles.calc_at(i, b);
+            let at = |b| styles.calc_at(i, b);
             let px = at(0.0);
             one[0] = Atom::Calc(vec![bare_css::calc::Linear::of(px, at(100.0) - px)]);
             one
@@ -172,7 +179,7 @@ fn along(cx: &Cx, i: usize, f: &Fragment, style: &ComputedStyle, path: &[Atom], 
     let r = [-f.rect.x, -f.rect.y, around.w - f.rect.x, around.h - f.rect.y];
     let mut one = [Atom::Num(0.0)];
     let position = match set.find(P::OffsetPosition) {
-        Some(v @ Value::Grid(_)) => place(list(cx, v, &mut one)).map(|[x, y]| {
+        Some(v @ Value::Grid(_)) => place(list(cx.tree.styles, v, &mut one)).map(|[x, y]| {
             let of = |(a, far): (Atom, bool), lo: f32, hi: f32| a.px(hi - lo).map_or((lo + hi) / 2.0, |v| if far { hi - v } else { lo + v });
             (of(x, r[0], r[2]), of(y, r[1], r[3]))
         }),
@@ -236,7 +243,7 @@ fn along(cx: &Cx, i: usize, f: &Fragment, style: &ComputedStyle, path: &[Atom], 
         None => deg,
         Some(Value::Keyword(k)) => if k.name() == "reverse" { deg + 180.0 } else { deg },
         Some(v) => {
-            let l = list(cx, v, &mut one);
+            let l = list(cx.tree.styles, v, &mut one);
             let own = l.iter().find_map(|a| if let Atom::Angle(d) = a { Some(*d) } else { None }).unwrap_or(0.0);
             own + match l.iter().map(Atom::word).find(|w| !w.is_empty()) {
                 Some("auto") => deg,
@@ -247,7 +254,7 @@ fn along(cx: &Cx, i: usize, f: &Fragment, style: &ComputedStyle, path: &[Atom], 
     };
     let mut one = [Atom::Num(0.0)];
     let anchor = match set.find(P::OffsetAnchor) {
-        Some(v @ Value::Grid(_)) => place(list(cx, v, &mut one)).map_or(origin, |[x, y]| {
+        Some(v @ Value::Grid(_)) => place(list(cx.tree.styles, v, &mut one)).map_or(origin, |[x, y]| {
             let of = |(a, far): (Atom, bool), base: f32| a.px(base).map_or(base / 2.0, |v| if far { base - v } else { v });
             (of(x, f.rect.w), of(y, f.rect.h))
         }),
@@ -298,7 +305,7 @@ impl Space<'_, '_> {
                     Grid::Rare(r) => place(&r.0).map_or((w / 2.0, h / 2.0), |[a, b]| (of(a, w), of(b, h))),
                     _ => (w / 2.0, h / 2.0),
                 },
-                Some(v) => place(list(self.cx, v, &mut one)).map_or((w / 2.0, h / 2.0), |[a, b]| (of(a, w), of(b, h))),
+                Some(v) => place(list(self.cx.tree.styles, v, &mut one)).map_or((w / 2.0, h / 2.0), |[a, b]| (of(a, w), of(b, h))),
                 None => (w / 2.0, h / 2.0),
             };
             m = tf::mul_solid(&m, &tf::about_solid(&tf::perspective(d), (f64::from(x + ox), f64::from(y + oy), 0.0)));

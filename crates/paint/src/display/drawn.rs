@@ -1,0 +1,80 @@
+//! The shapes of an `<svg>` (`svg::Shape`) as items of the display list.
+
+use super::{DisplayList, Item, snap};
+use crate::canvas::IRect;
+use crate::effect::{Effect, Mask};
+use crate::svg::Shape;
+use bare_css::values::Keyword;
+
+/// The box of points in page pixels, in `b`.
+fn around(pts: &[(f32, f32)], b: IRect) -> IRect {
+    let r = pts.iter().filter(|p| !p.0.is_nan()).fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |r, p| [r[0].min(p.0), r[1].min(p.1), r[2].max(p.0), r[3].max(p.1)]);
+    IRect { x0: r[0].floor() as i32, y0: r[1].floor() as i32, x1: r[2].ceil() as i32, y1: r[3].ceil() as i32 }.intersect(b)
+}
+
+impl DisplayList {
+    fn points_of(&mut self, pts: &[(f32, f32)]) -> (u32, u32) {
+        let at = self.points.len() as u32;
+        self.points.extend_from_slice(pts);
+        (at, pts.len() as u32)
+    }
+
+    fn open_effect(&mut self, r: IRect, e: Effect) -> usize {
+        self.items.push(Item::PushEffect { r, at: self.effects.len() as u32, len: 0 });
+        self.effects.push(e);
+        self.items.len() - 1
+    }
+
+    fn close_effect(&mut self, from: usize) {
+        let n = (self.items.len() - from - 1) as u32;
+        if let Item::PushEffect { len, .. } = &mut self.items[from] {
+            *len = n;
+        }
+        self.items.push(Item::PopEffect);
+    }
+
+    /// Add a shape of the `<svg>` that draws in the box `b`. `open`: the places of the clips and the masks that are open.
+    pub(super) fn svg_shape(&mut self, shape: Shape<'_>, b: IRect, open: &mut Vec<usize>) {
+        match shape {
+            Shape::Poly(pts, color, evenodd) => {
+                let (at, n) = self.points_of(pts);
+                self.items.push(Item::Poly { at, n, color, evenodd });
+            }
+            Shape::Text { x, baseline, size, color, face, text } => {
+                let at = self.text.len() as u32;
+                self.text.push_str(text);
+                self.items.push(Item::Text { x, baseline: snap(baseline), size, color, at, len: text.len() as u32, face });
+            }
+            Shape::Shade(pts, evenodd, server) => {
+                let r = around(pts, b);
+                if r.is_empty() {
+                    return;
+                }
+                let (at, n) = self.points_of(pts);
+                let from = self.open_effect(r, Effect { clip: Some((at, n, evenodd)), ..Effect::default() });
+                let paint = crate::gradient::Paint::of_svg(&server, r, &mut self.ramp);
+                self.items.push(Item::Gradient { r, at: self.gradients.len() as u32 });
+                self.gradients.push(paint);
+                self.close_effect(from);
+            }
+            Shape::Clip(pts, evenodd) => {
+                let r = around(pts, b);
+                let (at, n) = self.points_of(pts);
+                open.push(self.open_effect(r, Effect { clip: Some((at, n, evenodd)), ..Effect::default() }));
+            }
+            Shape::Mask => open.push(self.items.len()),
+            Shape::Masked { luminance } => {
+                let Some(at) = open.pop() else { return };
+                let from = self.hidden.len() as u32;
+                self.hidden.extend(self.items.drain(at..));
+                let mask = Mask { from, to: self.hidden.len() as u32, luminance, op: Keyword::Add };
+                open.push(self.open_effect(b, Effect { masks: vec![mask], ..Effect::default() }));
+            }
+            Shape::End => {
+                if let Some(at) = open.pop() {
+                    self.close_effect(at);
+                }
+            }
+        }
+    }
+}

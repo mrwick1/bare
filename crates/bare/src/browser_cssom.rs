@@ -760,11 +760,11 @@ fn rule_from_chunk<E: Eng>(d: &Dom<E>, it: &mut E::Vm, sheet: E::Obj, parent: Op
     };
     Ok(Some(match r {
         bare_css::parser::Rule::Style(r) if parent.is_some_and(|p| state(d).borrow().rules[&p].kind == Kind::Keyframes) => {
-            let rule = Rule { kind: Kind::Keyframe, prelude: r.prelude.to_owned(), raw: String::new(), ..base };
+            let rule = Rule { kind: Kind::Keyframe, prelude: r.prelude.to_string(), raw: String::new(), ..base };
             new_rule(d, it, rule, Some(declaration_text(&r.declarations())))?
         }
         bare_css::parser::Rule::Style(r) => {
-            let rule = Rule { kind: Kind::Style, selector: Some(r.prelude.to_owned()), raw: String::new(), ..base };
+            let rule = Rule { kind: Kind::Style, selector: Some(r.prelude.to_string()), raw: r.nested.as_ref().map_or(String::new(), |n| n.text.to_owned()), ..base };
             new_rule(d, it, rule, Some(declaration_text(&r.declarations())))?
         }
         bare_css::parser::Rule::At(a) => {
@@ -944,7 +944,7 @@ fn insert<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, t: Local<'s>, a: Args<'s>) 
         return Err(d.dom_err_s(s, "SyntaxError", "Expected one CSS rule"));
     }
     if let bare_css::parser::Rule::Style(r) = &parsed[0] {
-        old::<E, _>(s, |it| d.selectors(it, r.prelude))?;
+        old::<E, _>(s, |it| d.selectors(it, &r.prelude))?;
     }
     // The new rule is a span of its text like the rules that no script has read: its object is made when a script reads its index.
     // Keep the chunk as a span. If it covers the whole input, the parse above already validated it.
@@ -1031,7 +1031,8 @@ fn rule_string<E: Eng>(d: &Dom<E>, it: &mut E::Vm, o: E::Obj) -> R<E, String> {
         (Some(sel), Some(style)) => {
             let k = d.key(it, "cssText")?;
             let v = it.get_value(E::obj_raw(style), k)?;
-            Ok(format!("{} {{ {} }}", sel, d.string_arg(it, v)?))
+            let nested = if r.raw.is_empty() { String::new() } else { format!("{} ", r.raw.trim_end()) };
+            Ok(format!("{} {{ {} {nested}}}", sel, d.string_arg(it, v)?))
         }
         (None, Some(style)) if matches!(r.kind, Kind::Keyframe | Kind::FontFace) => {
             let k = d.key(it, "cssText")?;
@@ -1184,7 +1185,7 @@ fn group_insert<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, t: Local<'s>, a: Args
         return Err(d.dom_err_s(s, "SyntaxError", "Expected one CSS rule"));
     }
     if let bare_css::parser::Rule::Style(r) = &parsed[0] {
-        old::<E, _>(s, |it| d.selectors(it, r.prelude))?;
+        old::<E, _>(s, |it| d.selectors(it, &r.prelude))?;
     }
     let sheet = state(d).borrow().rules[&o].sheet;
     let rules = old::<E, _>(s, |it| parsed_rules(d, it, sheet, Some(o), &text, 1))?;

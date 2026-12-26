@@ -9,7 +9,8 @@ fn show(rules: &[Rule<'_>]) -> String {
         .map(|r| match r {
             Rule::Style(s) => {
                 let d: String = s.declarations().iter().map(|d| format!("{}:{};", d.name, d.value)).collect();
-                format!("{}{{{d}}}", s.prelude)
+                let own = format!("{}{{{d}}}", s.prelude);
+                s.nested.as_ref().map_or(own.clone(), |n| format!("{own} {}", show(&n.rules)))
             }
             Rule::At(a) => match &a.body {
                 AtBody::Rules(inner) => format!("@{} {}{{{}}}", a.name, a.prelude, show(inner)),
@@ -38,7 +39,7 @@ fn a_media_rule_in_a_style_rule_applies_to_the_parent_selector() {
 fn the_declarations_around_the_nested_rule_stay_on_the_parent() {
     assert_eq!(
         both(".c { display: block; @media (min-width: 1024px) { display: none } color: red } .d { margin: 0 }"),
-        ".c{display:block;color:red;} @media (min-width: 1024px){.c{display:none;}} .d{margin:0;}"
+        ".c{display:block;} @media (min-width: 1024px){.c{display:none;}} .c{color:red;} .d{margin:0;}"
     );
 }
 
@@ -56,9 +57,9 @@ fn other_at_rules_in_a_style_rule_are_still_skipped() {
 }
 
 #[test]
-fn a_nested_style_rule_is_skipped_and_the_media_rule_after_it_still_applies() {
+fn a_nested_style_rule_and_the_media_rule_after_it_apply() {
     assert_eq!(
         both(".e { &:hover { color: red } @media (width >= 64rem) { display: none } margin: 0 }"),
-        ".e{margin:0;} @media (width >= 64rem){.e{display:none;}}"
+        ".e{} .e:hover{color:red;} @media (width >= 64rem){.e{display:none;}} .e{margin:0;}"
     );
 }

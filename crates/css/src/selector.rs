@@ -517,6 +517,11 @@ impl Parser<'_, '_> {
                     self.simples.push(Simple::Id(value.into()));
                     counts[0] += 1;
                 }
+                // Outside a style rule, `&` is `:scope`. In one, the parser has put the parent in its place.
+                Some(Token::Delim('&')) => {
+                    self.tokens.next();
+                    self.simples.push(Simple::Scope(self.scope.clone()));
+                }
                 Some(Token::Delim('.')) => {
                     self.tokens.next();
                     let Some(Token::Ident(name)) = self.tokens.next() else { return None };

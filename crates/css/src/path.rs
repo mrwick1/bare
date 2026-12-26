@@ -100,6 +100,14 @@ impl Scan<'_> {
 
 /// The polylines of a path (`d`). A mistake ends the path: what came before it is drawn (SVG 2, "error handling").
 pub fn path<M: GeometryMath>(d: &str, s: f32) -> Vec<Sub> {
+    let mut subs = segments::<M>(d, s, |_| ());
+    // A lone point (an `M` with nothing after it) draws nothing. A closed one (`M x y z`) draws a dot with a round or a square cap.
+    subs.retain(|s| s.pts.len() > 1 || s.closed);
+    subs
+}
+
+/// The polylines of a path, a lone point too. `each` gets them after each segment: the last point is then a vertex (a place for a marker).
+pub fn segments<M: GeometryMath>(d: &str, s: f32, mut each: impl FnMut(&[Sub])) -> Vec<Sub> {
     let mut sc = Scan { s: d.as_bytes(), i: 0 };
     let mut subs: Vec<Sub> = Vec::new();
     let (mut cur, mut start, mut ctl) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 0.0f32));
@@ -174,9 +182,8 @@ pub fn path<M: GeometryMath>(d: &str, s: f32) -> Vec<Sub> {
             break;
         }
         prev = kind;
+        each(&subs);
     }
-    // A lone point (an `M` with nothing after it) draws nothing. A closed one (`M x y z`) draws a dot with a round or a square cap.
-    subs.retain(|s| s.pts.len() > 1 || s.closed);
     subs
 }
 

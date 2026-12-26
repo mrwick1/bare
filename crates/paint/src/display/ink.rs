@@ -175,7 +175,7 @@ impl Builder<'_> {
         }
     }
 
-    /// `-webkit-text-stroke`: a line along the outline of each letter, over its fill.
+    /// `-webkit-text-stroke`: a line along the outline of each letter.
     #[inline(never)]
     pub(super) fn text_stroke(&mut self, r: &Run, style: &ComputedStyle) {
         let set = style.pictures();

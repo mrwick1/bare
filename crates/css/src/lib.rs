@@ -17,6 +17,8 @@ mod gradient_tests;
 pub mod flow;
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod light_dark_tests;
 pub mod grid;
 pub mod hints;
 pub mod matching;

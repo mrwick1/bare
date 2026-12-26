@@ -973,7 +973,7 @@ pub(crate) fn group(p: Property) -> u32 {
         Translate | Rotate | Scale | Perspective | OffsetPath => groups::TURN | groups::BOX,
         TransformOrigin | PerspectiveOrigin | TransformBox | TransformStyle | BackfaceVisibility | OffsetAnchor | OffsetDistance | OffsetPosition | OffsetRotate => groups::TURN,
         ClipRule | Cx | Cy | R | Rx | Ry | X | Y | DominantBaseline | FillOpacity | FillRule | MarkerStart | MarkerMid | MarkerEnd | PaintOrder | StopColor | StopOpacity | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit
-        | StrokeOpacity | StrokeWidth | Stroke | Fill | StrokeDasharray | StrokeDashoffset | TextAnchor | VectorEffect => groups::SVG,
+        | StrokeOpacity | StrokeWidth | Stroke | Fill | StrokeDasharray | StrokeDashoffset | TextAnchor | VectorEffect | MaskType => groups::SVG,
         TextWrapMode | WhiteSpaceCollapse | TextCombineUpright | TextOrientation | TextRendering | UnicodeBidi | Hyphens | HyphenateCharacter | LineBreak | Quotes | FontFeatureSettings | FontKerning | FontOpticalSizing
         | FontPalette | FontStretch | FontSynthesisWeight | FontSynthesisStyle | FontSynthesisSmallCaps | FontVariantAlternates | FontVariantEastAsian | FontVariantLigatures | FontVariantNumeric | FontVariationSettings
         | TextDecorationSkipInk | CaretColor | AccentColor | ColorScheme | MathStyle | ImageOrientation | ImageRendering | PrintColorAdjust | ScrollbarColor | Resize | TouchAction | ShapeRendering | ColorInterpolation

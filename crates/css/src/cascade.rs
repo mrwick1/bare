@@ -65,7 +65,7 @@ use crate::calc::{self, Linear, Node};
 use crate::color::Color;
 use crate::grid::{self, Grid};
 use crate::matching::{compound_match, matches};
-use crate::parser::{AtBody, Rule, parse_block, parse_declarations, parse_stylesheet, parse_stylesheet_lazy};
+use crate::parser::{AtBody, Rule, StyleRule, parse_block, parse_declarations, parse_stylesheet, parse_stylesheet_lazy};
 use crate::selector::{Combinator, Mode, Selector, ShadowPseudo, Simple, parse_selector_list_in};
 use crate::flow::Flow;
 use crate::values::{Declared, Keyword, Length, Mask, Property, Side, Value, mirror, parse_declaration};
@@ -1221,34 +1221,42 @@ impl RuleSet {
                     continue;
                 }
             };
-            // A rule with a selector that is not valid is dropped, with all its selectors (the standard says so).
-            let Some(selectors) = parse_selector_list_in(rule.prelude, doc, if scope == 0 { Mode::Document } else { Mode::Shadow }) else { continue };
-            let body = if let Some(Some(input)) = blocks.and_then(|b| b.get(rule_index)) {
-                self.read_block(|side, decls, customs| input_declarations(input, side, decls, customs))
-            } else if let Some((text, motion)) = rule.lazy_block() {
-                // Not read now. A block that cannot have a declaration (`a{}`, `a{;;}`, `a{:red}`) makes no entry, as a block that was read.
-                if !may_declare(&self.sources[self.source as usize][text.clone()]) {
-                    continue;
-                }
-                self.motion.set(self.motion.get() | motion);
-                Some(Body { decls: Cell::new((text.start as u32, text.end as u32)), customs: Cell::default(), pics: Cell::default(), unread: Cell::new(true), motion, source: self.source })
-            } else {
-                self.read_block(|side, decls, customs| {
-                    for d in rule.declarations().iter() {
-                        if d.name.starts_with("--") {
-                            customs.push(CustomDecl { name: (*d.name).into(), text: d.value.into(), important: d.important });
-                        } else {
-                            parse_declaration(&d.name, d.value, d.important, side, decls);
-                        }
-                    }
-                })
-            };
-            let Some(body) = body else { continue };
-            self.bodies.push(body);
-            let body = self.bodies.len() as u32 - 1;
-            for selector in selectors {
-                self.push(selector, body, layer, origin, scope);
+            let input = blocks.and_then(|b| b.get(rule_index)).and_then(|b| b.as_deref());
+            self.add_style(doc, &rule, origin, layer, scope, input);
+            if let Some(nested) = rule.nested {
+                self.add_rules(doc, nested.rules, origin, layer, scope, depth + 1, None);
             }
+        }
+    }
+
+    fn add_style(&mut self, doc: &mut Document, rule: &StyleRule<'_>, origin: Origin, layer: u32, scope: u32, input: Option<&[InputDeclaration]>) {
+        // A rule with a selector that is not valid is dropped, with all its selectors (the standard says so).
+        let Some(selectors) = parse_selector_list_in(&rule.prelude, doc, if scope == 0 { Mode::Document } else { Mode::Shadow }) else { return };
+        let body = if let Some(input) = input {
+            self.read_block(|side, decls, customs| input_declarations(input, side, decls, customs))
+        } else if let Some((text, motion)) = rule.lazy_block() {
+            // Not read now. A block that cannot have a declaration (`a{}`, `a{;;}`, `a{:red}`) makes no entry, as a block that was read.
+            if !may_declare(&self.sources[self.source as usize][text.clone()]) {
+                return;
+            }
+            self.motion.set(self.motion.get() | motion);
+            Some(Body { decls: Cell::new((text.start as u32, text.end as u32)), customs: Cell::default(), pics: Cell::default(), unread: Cell::new(true), motion, source: self.source })
+        } else {
+            self.read_block(|side, decls, customs| {
+                for d in rule.declarations().iter() {
+                    if d.name.starts_with("--") {
+                        customs.push(CustomDecl { name: (*d.name).into(), text: d.value.into(), important: d.important });
+                    } else {
+                        parse_declaration(&d.name, d.value, d.important, side, decls);
+                    }
+                }
+            })
+        };
+        let Some(body) = body else { return };
+        self.bodies.push(body);
+        let body = self.bodies.len() as u32 - 1;
+        for selector in selectors {
+            self.push(selector, body, layer, origin, scope);
         }
     }
 
@@ -2299,7 +2307,7 @@ impl RuleSet {
                     3 if swapped >> p & 1 == 1 => cx.flow.get().back(Property::ALL[p]),
                     _ => Property::ALL[p],
                 };
-                winners[p] = Some(self.read_var(i, named, custom, cx));
+                winners[p] = Some(self.read_var(i, named, custom, cx, &|| self.scheme_of(matched, &inline_decls[inline_core..], parent, cx)));
             }
             if let Some(Value::Keyword(Keyword::Revert | Keyword::RevertLayer)) = winners[p] {
                 winners[p] = Some(self.reverted(matched, Property::ALL[p], cx));
@@ -2438,7 +2446,7 @@ impl RuleSet {
             let Some(mut v) = *winner else { continue };
             let p = Property::ALL[Property::CORE + k];
             if let Value::Var(i) = v {
-                v = self.read_var(i, p, custom, cx);
+                v = self.read_var(i, p, custom, cx, &|| dark_scheme(winners[Property::ColorScheme as usize - Property::CORE], parent, cx));
             }
             if matches!(p, Property::TextWrapMode | Property::WhiteSpaceCollapse) {
                 if keys[k] >= space {
@@ -2507,9 +2515,35 @@ impl RuleSet {
         style.2 = keep_pictures(&set);
     }
 
+    /// Is the scheme of the element dark, before its picture properties are read? `inline`: its `style=""` declarations.
+    #[cold]
+    #[inline(never)]
+    fn scheme_of(&self, matched: &[u32], inline: &[Declared], parent: &ComputedStyle, cx: &Cx<'_>) -> bool {
+        let all_decls = self.decls.borrow();
+        let mut best = (0, None);
+        let mut apply = |d: &Declared, key: u128| {
+            if d.property == Property::ColorScheme && key >= best.0 {
+                best = (key, Some(d.value));
+            }
+        };
+        for &i in matched {
+            let e = &self.entries[i as usize];
+            let body = &self.bodies[e.body as usize];
+            let (start, end) = body.decls.get();
+            for d in &all_decls[start as usize..end as usize + usize::from(body.pics.get())] {
+                apply(d, cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i));
+            }
+        }
+        for d in inline {
+            apply(d, cascade_key(cx, d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1));
+        }
+        dark_scheme(best.1, parent, cx)
+    }
+
     /// The value of `property` for the declaration `i` that has `var()`. `unset` when it does not work: a custom property that is not set,
     /// or a text that is not good for the property (the standard calls it "invalid at computed-value time").
-    fn read_var(&self, i: u32, property: Property, custom: u32, cx: &Cx<'_>) -> Value {
+    /// `dark` says if the scheme of the element is dark: only a value with `light-dark()` asks.
+    fn read_var(&self, i: u32, property: Property, custom: u32, cx: &Cx<'_>, dark: &dyn Fn() -> bool) -> Value {
         let decl = cx.var(i);
         let sets = cx.customs.borrow();
         let text = var::substitute(&decl.text, &mut |name| sets.get(custom, name).map(str::to_string));
@@ -2521,6 +2555,14 @@ impl RuleSet {
         }
         let Some(found) = out.iter().find(|d| d.property == property) else { return Value::Unset };
         let mut value = found.value;
+        if let Value::Var(_) = value {
+            // No `var()` is left: the text has a `light-dark()`.
+            let Some(text) = var::pick_scheme(&text, dark()) else { return Value::Unset };
+            (side, out) = (Side::default(), Vec::new());
+            parse_declaration(&decl.name, &text, false, &mut side, &mut out);
+            let Some(found) = out.iter().find(|d| d.property == property) else { return Value::Unset };
+            value = found.value;
+        }
         if let Value::Length(Length::Calc(c)) = &mut value {
             // A mix of units: keep it with the others of this element, after the ones that are there.
             let mut shared = cx.inline.borrow_mut();
@@ -2542,6 +2584,22 @@ impl RuleSet {
             v => v,
         }
     }
+}
+
+/// Is the scheme dark, with this winner for `color-scheme`? A `var()` in it is not read: the scheme of the parent.
+fn dark_scheme(winner: Option<Value>, parent: &ComputedStyle, cx: &Cx<'_>) -> bool {
+    let value = match winner {
+        Some(Value::Keyword(k)) => return k == Keyword::Dark,
+        Some(Value::Grid(i)) => Some(cx.declared_grid(i)),
+        None | Some(Value::Inherit | Value::Unset | Value::Var(_)) => match parent.picture(Property::ColorScheme) {
+            Value::Grid(i) => Some(cx.grids.borrow().list[i as usize].clone()),
+            v => return v == Value::Keyword(Keyword::Dark),
+        },
+        _ => None,
+    };
+    let Some(Grid::Rare(crate::rare::Rare(atoms))) = value else { return false };
+    let has = |w: &str| atoms.iter().any(|a| a.word() == w);
+    has("dark") && (!has("light") || crate::at_rules::color_scheme() == "dark")
 }
 
 /// What one element in the cache is. Two elements with the same parent style and the same rules have the same style.
@@ -2966,6 +3024,11 @@ impl Styles {
             pseudo_nodes: self.pseudo_nodes.clone(),
             letters: self.letters.clone(),
         }
+    }
+
+    /// The groups (`rare::groups`) that any style has.
+    pub fn groups(&self) -> u32 {
+        self.styles.iter().fold(0, |g, s| g | s.2)
     }
 
     pub fn any(&self, groups: u32) -> bool {

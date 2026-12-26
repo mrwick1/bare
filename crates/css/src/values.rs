@@ -701,7 +701,7 @@ pub fn parse_declaration(mut name: &str, value: &str, important: bool, side: &mu
                         name = real;
                         continue;
                     }
-                    return crate::rare::declaration(name, value, important, side, out) || with_env(written, value, important, side, out);
+                    return crate::rare::declaration(name, value, important, side, out) || with_env(written, value, important, side, out) || with_scheme(written, value, important, side, out);
                 }
             },
         }
@@ -713,6 +713,22 @@ pub fn parse_declaration(mut name: &str, value: &str, important: bool, side: &mu
 #[inline(never)]
 fn with_env(name: &str, value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
     var::has_env(value) && var::substitute_env(value).is_some_and(|text| parse_declaration(name, &text, important, side, out))
+}
+
+/// `parse_declaration` again, for a value with `light-dark()`. Its two sides must be good. The value waits for the scheme of the element, like a
+/// value with `var()` waits for the custom properties (`RuleSet::read_var`).
+#[cold]
+#[inline(never)]
+fn with_scheme(name: &str, value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
+    let (Some(light), Some(dark)) = (var::pick_scheme(value, false), var::pick_scheme(value, true)) else { return false };
+    let mut read = Vec::new();
+    if !parse_declaration(name, &light, important, &mut Side::default(), &mut Vec::new()) || !parse_declaration(name, &dark, important, &mut Side::default(), &mut read) {
+        return false;
+    }
+    side.deferred.push(Deferred::Variable(VarDecl { name: name.into(), text: value.trim().into() }));
+    let index = side.deferred.len() as u32 - 1;
+    out.extend(read.iter().map(|d| Declared { value: Value::Var(index), ..*d }));
+    true
 }
 
 /// `transform`: a plain move as `TranslateX` and `TranslateY`, any other list as a `Grid::Transform` in `TranslateX`. `Some(false)`: the value is
@@ -2181,11 +2197,12 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         AspectRatio => Option::None,
         // `auto`, or `none` for a `rect()` with no area: `clip_declaration` reads it.
         Clip => one_of(part, &[K::Auto]),
-        // The paint of an SVG shape: a color or `none`. A paint server (`url(#a)`) is not built, so it is not good.
+        // The paint of an SVG shape: a color, `none` or a gradient (`url(#a)`, the number of the address).
         Fill | Stroke => match part {
             Part::Color(c) => Some(Value::Color(c)),
             Part::ColorExpr(i) => Some(Value::ColorExpr(i)),
             Part::Keyword(k @ (K::None | K::CurrentColor)) => Some(Value::Keyword(k)),
+            Part::Url(id) => Some(Value::Number(id as f32)),
             _ => Option::None,
         },
         BackgroundImage => image(part),

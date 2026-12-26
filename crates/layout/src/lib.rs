@@ -6,7 +6,7 @@
 pub mod advances;
 pub mod block;
 pub mod boxes;
-mod turns;
+pub mod turns;
 pub mod columns;
 pub mod containers;
 #[cfg(test)]
