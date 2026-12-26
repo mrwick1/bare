@@ -476,6 +476,8 @@ pub struct Document {
     containers: Option<Box<Containers>>,
     /// See `set_animated`.
     animated: Option<Box<HashMap<u32, Box<str>, BuildHasherDefault<Fnv>>>>,
+    /// See `fitted_text`.
+    fitted: RefCell<Option<Box<HashMap<u32, Option<String>, BuildHasherDefault<Fnv>>>>>,
     // The size containers and their sizes in the last layout. `None` on a page with none. See `set_containers`.
     user: UserState,
     // What the user points at, presses and focuses: the user action pseudo-classes. See `user`.
@@ -1004,6 +1006,7 @@ impl Document {
             css_images: HashMap::default(),
             containers: None,
             animated: None,
+            fitted: RefCell::new(None),
             user: UserState::default(),
             on_name: false,
             sheet_names: [u32::MAX; 3],
@@ -1180,6 +1183,31 @@ impl Document {
         };
         self.revision += 1;
         self.mark(Mark::Image { el });
+    }
+
+    /// The text that the control `el` holds now, when it is not the one of its attributes or children (`set_fitted`). Layout asks it for a control that is
+    /// as big as its text (`field-sizing: content`), and the ask is kept: from then on `refit` lays the control out again.
+    pub fn fitted_text(&self, el: NodeId) -> Option<String> {
+        self.fitted.borrow_mut().get_or_insert_default().entry(el.index() as u32).or_default().clone()
+    }
+
+    /// Before a layout: the texts of the controls that are as big as their text, for those whose text the host keeps outside the tree.
+    pub fn set_fitted(&self, texts: Vec<(NodeId, String)>) {
+        let mut fitted = self.fitted.borrow_mut();
+        if texts.is_empty() && fitted.is_none() {
+            return;
+        }
+        let map = fitted.get_or_insert_default();
+        map.values_mut().for_each(|t| *t = None);
+        map.extend(texts.into_iter().map(|(n, t)| (n.index() as u32, Some(t))));
+    }
+
+    /// The text of the control `el` changed. When its size follows the text, its box is laid out again.
+    pub fn refit(&mut self, el: NodeId) {
+        if self.fitted.get_mut().as_ref().is_some_and(|m| m.contains_key(&(el.index() as u32))) {
+            self.revision += 1;
+            self.mark(Mark::Image { el });
+        }
     }
 
     /// Give `el` declarations that come after the ones of its `style` attribute (`own_style`): what an animation shows now. The page does not see

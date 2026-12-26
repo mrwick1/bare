@@ -402,6 +402,10 @@ properties! {
     AnimationFillMode => "animation-fill-mode",
     AnimationPlayState => "animation-play-state",
     AnimationComposition => "animation-composition",
+    AnchorName => "anchor-name",
+    PositionAnchor => "position-anchor",
+    FieldSizing => "field-sizing",
+    InitialLetter => "initial-letter",
 }
 
 impl Property {

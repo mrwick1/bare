@@ -337,7 +337,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     let style = cx.tree.style(node);
     // A form control that has no size of its own in the style sheet: the size of its content when `auto` (`controls.rs`).
     let control = crate::controls::of(&cx.tree, node);
-    let own = control.and_then(|c| crate::controls::size(&cx.tree, node, c));
+    let mut natural_size = control.and_then(|c| crate::controls::size(&cx.tree, node, c));
+    let fits = control == Some(crate::controls::Control::TextArea) && crate::controls::fits(style);
     let plan = (context(cx, node) == Context::Table).then(|| crate::table::Plan::new(cx, node, space.width));
     let (border, padding) = match (&plan, sides) {
         (Some(p), _) => p.sides(),
@@ -350,15 +351,21 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         bottom: border.bottom + padding.bottom,
         left: border.left + padding.left,
     };
+    if fits {
+        fit_width(&mut natural_size, space.width - bp.horizontal());
+    }
     let (width, margin_left, margin_right) = match &plan {
         Some(p) => p.widths(cx, forced, space.width, bp.horizontal()),
         None => forced.unwrap_or_else(|| {
-            let auto = own.map(|s| s.0).or_else(|| natural(cx, node).map(|(w, h)| {
+            let auto = natural_size.map(|s| s.0).or_else(|| natural(cx, node).map(|(w, h)| {
             resolve(cx, style.get(Property::Height), space.height).filter(|_| h > 0.0).map_or(w, |height| height * w / h)
         })).or_else(|| ratio_width(cx, style, space.height, space.width));
             widths_or(cx, node, style, space.width, bp.horizontal(), auto)
         }),
     };
+    if fits {
+        fit_height(cx, node, width, &mut natural_size);
+    }
     let margin = |p| resolve(cx, style.get(p), Some(space.width)).unwrap_or(0.0);
     let (margin_top, margin_bottom) = (margin(Property::MarginTop), margin(Property::MarginBottom));
 
@@ -368,12 +375,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
 
     let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
     let content = |v: f32| if border_box { (v - bp.vertical()).max(0.0) } else { v };
-    let height = tall.or_else(|| if plan.is_some() || sides.is_some() { None } else { resolve(cx, style.get(Property::Height), space.height).map(content) }).or(own.map(|s| s.1));
-    // `aspect-ratio` with an `auto` height: the height comes from the width, for the content box or the border box (CSS Sizing 4).
-    let by_ratio = match style.get(Property::AspectRatio) {
-        Value::Number(r) if height.is_none() && plan.is_none() && sides.is_none() => Some(content((width + if border_box { bp.horizontal() } else { 0.0 }) / r)),
-        _ => None,
-    };
+    let height = tall.or_else(|| if plan.is_some() || sides.is_some() { None } else { resolve(cx, style.get(Property::Height), space.height).map(content) }).or(natural_size.map(|s| s.1));
+    let by_ratio = if height.is_none() && plan.is_none() && sides.is_none() { ratio_height(style, width, &bp) } else { None };
     let height = height.or(by_ratio).or_else(|| natural(cx, node).filter(|&(w, _)| w > 0.0).map(|(w, h)| width * h / w));
     let min = resolve(cx, style.get(Property::MinHeight), space.height).map_or(0.0, content);
     let max = resolve(cx, style.get(Property::MaxHeight), space.height).map(content);
@@ -391,9 +394,9 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     let auto = (shown && oy == Keyword::Auto, shown && ox == Keyword::Auto);
     let mut bars = (shown && oy == Keyword::Scroll, shown && ox == Keyword::Scroll);
     // Chrome reserves the scrollbar of a `<textarea>` that scrolls, whether it is there or not: the text wraps at `cols`.
-    let reserve = control == Some(crate::controls::Control::TextArea) && auto.0;
+    let reserve = control == Some(crate::controls::Control::TextArea) && auto.0 && (!fits || taller(&natural_size, &height, min, max));
     bars.0 |= reserve;
-    let mut retry = (auto.0 || auto.1) && !reserve;
+    let mut retry = (auto.0 || auto.1) && !reserve && !fits;
     cx.scrolls += retry as u32;
     // In vertical text the known ones are for the page, not for this flow.
     if retry && cx.again > 0 && !cx.flow.vertical() && let Some(&known) = cx.bars.get(&(node.index() as u32)) {
@@ -582,6 +585,7 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
     let mut inlines: HashMap<u32, (Rect, Rect)> = HashMap::new();
     // The open fragments: (their end, their corner from the border box of `at`, a positioned block is open).
     let mut open: Vec<(u32, f32, f32, bool)> = Vec::new();
+    let mut anchors = crate::anchors::Anchors::new(at);
     let top = cx.out[at].node;
     let mut i = at + 1;
     // The window lays out its absolute boxes after the walk. Their fragments go at the end of the list, so the walk
@@ -634,7 +638,7 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
                 }
                 up = cx.tree.box_parent(n);
             }
-            absolute(cx, node, sx + pad.x - cb.x, sy + pad.y - cb.y, cb);
+            absolute(cx, node, sx + pad.x - cb.x, sy + pad.y - cb.y, cb, &mut anchors);
         }
         if !(fixed && cx.fixed) || i == cx.out.len() {
             break;
@@ -643,9 +647,38 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
     }
 }
 
+/// `aspect-ratio` with an `auto` height: the height comes from the width, for the content box or the border box (CSS Sizing 4).
+#[inline]
+fn ratio_height(style: &ComputedStyle, width: f32, bp: &Sides) -> Option<f32> {
+    let Value::Number(r) = style.get(Property::AspectRatio) else { return None };
+    let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
+    Some(if border_box { ((width + bp.horizontal()) / r - bp.vertical()).max(0.0) } else { width / r })
+}
+
+/// A textarea with `field-sizing: content` is no wider than the `room` in its container.
+#[cold]
+#[inline(never)]
+fn fit_width(own: &mut Option<(f32, f32)>, room: f32) {
+    *own = own.map(|(w, h)| (w.min(room.max(0.0)), h));
+}
+
+/// It is as tall as its text is at `width`.
+#[cold]
+#[inline(never)]
+fn fit_height(cx: &Cx, node: NodeId, width: f32, own: &mut Option<(f32, f32)>) {
+    *own = Some((width, crate::controls::fitted_height(&cx.tree, node, width)));
+}
+
+/// Is its text taller than its box, with the limits `min` and `max`?
+#[cold]
+#[inline(never)]
+fn taller(own: &Option<(f32, f32)>, height: &Option<f32>, min: f32, max: Option<f32>) -> bool {
+    own.zip(*height).is_some_and(|(o, h)| o.1 > max.map_or(h, |m| h.min(m)).max(min) + 0.01)
+}
+
 /// Lay out one absolutely positioned box in the containing block `cb`, with its static position `sx`, `sy` (both from
 /// the corner of `cb`). Its fragment goes at the end of the list, placed from the border box around `cb`.
-fn absolute(cx: &mut Cx, node: NodeId, sx: f32, sy: f32, cb: Rect) {
+fn absolute(cx: &mut Cx, node: NodeId, sx: f32, sy: f32, cb: Rect, anchors: &mut crate::anchors::Anchors) {
     cx.waiting = cx.waiting.saturating_sub(1);
     let style = cx.tree.style(node);
     let (border, padding) = border_padding(cx, style, cb.w);
@@ -659,8 +692,12 @@ fn absolute(cx: &mut Cx, node: NodeId, sx: f32, sy: f32, cb: Rect) {
     let size = |p, base: f32, bp: f32| get(p, base).map(|v| if border_box { (v - bp).max(0.0) } else { v });
     // Percent margins are of the width of the containing block, on all four sides.
     let (mx, my) = ((get(Property::MarginLeft, cb.w), get(Property::MarginRight, cb.w)), (get(Property::MarginTop, cb.w), get(Property::MarginBottom, cb.w)));
-    let (left, right) = (get(Property::Left, cb.w), get(Property::Right, cb.w));
-    let (top, bottom) = (get(Property::Top, cb.h), get(Property::Bottom, cb.h));
+    let mut inset = |p, base: f32| match style.get(p) {
+        Value::Grid(i) => anchors.inset(cx, style, p, i, cb),
+        v => resolve(cx, v, Some(base)),
+    };
+    let (left, right) = (inset(Property::Left, cb.w), inset(Property::Right, cb.w));
+    let (top, bottom) = (inset(Property::Top, cb.h), inset(Property::Bottom, cb.h));
     let height = size(Property::Height, cb.h, bp_y);
     let shrink = |cx: &mut Cx, room: f32| {
         let (min, max) = intrinsic::sizes(cx, node);

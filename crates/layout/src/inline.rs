@@ -424,7 +424,7 @@ fn align(cx: &Cx, node: NodeId, above: f32, below: f32) -> Align {
 fn decorated(style: &bare_css::cascade::ComputedStyle) -> bool {
     use Property::*;
     let set = style.pictures();
-    set.iter().any(|(p, _)| matches!(p, BoxShadow | OutlineStyle | BackgroundImage | MaskImage | Filter | BackdropFilter | ClipPath | MixBlendMode | Isolation))
+    set.iter().any(|(p, _)| matches!(p, BoxShadow | OutlineStyle | BackgroundImage | MaskImage | Filter | BackdropFilter | ClipPath | MixBlendMode | Isolation | AnchorName))
 }
 
 /// What an inline box needs on a line. `width`: the width of the block, for percent margins and padding.
@@ -831,20 +831,28 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         let ws = WhiteSpace::of(own);
         let mut from = 0;
         if let Some((r, style)) = letter {
-            let m = Metrics::of(style);
+            let initial = tree.initial_letter(node, r.start);
+            let m = initial.map_or_else(|| Metrics::of(style), |i| i.m);
             let (transform, sp) = (Transform::of(style), font::spacing(tree.styles.spaced(), style));
             let part = &text[r.start as usize..r.end as usize];
             let w: f32 = text::pieces(part, ws, transform, m.face, &mut Flow::new()).map(|p| if let Piece::Word { width, .. } = p { m.px(width) } else { 0.0 }).sum::<f32>() + font::extra(part, sp);
-            if matches!(style.get(Property::Float), Value::Keyword(Keyword::Left | Keyword::Right)) {
+            if initial.is_some() || matches!(style.get(Property::Float), Value::Keyword(Keyword::Left | Keyword::Right)) {
                 let side = |p| resolve(self.cx, style.get(p), Some(self.width)).unwrap_or(0.0);
                 use Property::*;
                 let (l, right) = (side(MarginLeft) + side(PaddingLeft), side(MarginRight) + side(PaddingRight));
                 let (top, bottom) = (side(MarginTop) + side(PaddingTop), side(MarginBottom) + side(PaddingBottom));
-                let line = m.line_height(style);
-                let (up, _) = reach_of(&m, line);
+                let line = initial.map_or_else(|| m.line_height(style), |i| i.size.max(i.sink) * i.line);
+                // From the top of the content to the baseline of the letter: the one of the last line that it reaches.
+                let up = initial.map_or_else(|| reach_of(&m, line).0, |i| line - i.line + reach_of(&i.around, i.line).0);
                 let fragment = Fragment { rect: Rect { x: 0.0, y: 0.0, w, h: m.ascent + m.descent }, node, kind: FragmentKind::Text { start: r.start, end: r.end }, end: 1 };
                 let item = Atomic { fragments: vec![fragment], x: 0.0, w: l + w + right, h: top + line + bottom, baseline: 0.0, margin_left: l, margin_top: top + up - m.ascent, align: Align::Shift(0.0), shift: 0.0, root: NONE };
-                self.float(node, style.get(Float) == Value::Keyword(Keyword::Left), item);
+                let left = if initial.is_some() { self.align_start() == Keyword::Left } else { style.get(Float) == Value::Keyword(Keyword::Left) };
+                self.float(node, left, item);
+                if let Some(i) = initial.filter(|i| i.size > i.sink) {
+                    // The letter stands above the first line: the lines start lower.
+                    self.y += (i.size - i.sink) * i.line;
+                    self.band();
+                }
             } else {
                 self.add_text(node, r.start, r.end, w);
                 // The letters after it stay in an item of their own.

@@ -1,3 +1,4 @@
 /target
 crash-*.txt
 /dist
+__pycache__/

@@ -4,6 +4,7 @@
 //! list of fragments (`fragment.rs`): one rectangle for each box and each piece of text on a line.
 
 pub mod advances;
+pub mod anchors;
 pub mod block;
 pub mod boxes;
 pub mod turns;

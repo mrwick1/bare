@@ -214,6 +214,15 @@ struct Page {
     used: u32,
 }
 
+/// The relative luminance of a color (WCAG 2): 0 for black, 1 for white.
+fn luminance(c: Color) -> f32 {
+    let [r, g, b] = [c.r, c.g, c.b].map(|v| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
 /// `Color` as `0xAARRGGBB`.
 pub fn argb(c: Color) -> u32 {
     (c.a as u32) << 24 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32
@@ -931,6 +940,9 @@ impl<'a> Builder<'a> {
             }
             self.list.items.push(Item::PopClip);
             self.clips.pop();
+            if style.pictures().find(Property::Resize).is_some_and(|v| v != Value::Keyword(Keyword::None)) && self.tree.overflow(f.node).0 != Keyword::Clip {
+                self.grip(clip);
+            }
         }
         if self.page.layers && style.has(groups::BOX) {
             self.outline(&f, style);
@@ -1550,6 +1562,20 @@ impl<'a> Builder<'a> {
         self.list.items.push(Item::Stroke { at, n: points.len() as u32, width, color });
     }
 
+    /// The mark of `resize` in the corner of the padding box `r`: two slanted lines, dark with a light edge.
+    #[cold]
+    fn grip(&mut self, r: IRect) {
+        for (n, up) in [(7, 9), (3, 5)] {
+            for i in 0..n {
+                let (x, y) = (r.x1 - 3 - i, r.y1 - up + i);
+                self.rect(false, IRect { x0: x, y0: y, x1: x + 1, y1: y + 1 }, 0x9900_0000);
+                if i > 0 {
+                    self.rect(false, IRect { x0: x + 1, y0: y, x1: x + 2, y1: y + 1 }, 0x99ff_ffff);
+                }
+            }
+        }
+    }
+
     /// The look of Chrome's own form controls, for a control whose style is the one of the UA style sheet (`is_native`).
     fn native(&mut self, f: &Fragment, b: IRect, c: Control) {
         let a = &self.tree.controls;
@@ -1558,8 +1584,16 @@ impl<'a> Builder<'a> {
             None => a.checked.is_some_and(|at| self.doc.attr(f.node, at).is_some()),
         };
         const GRAY: u32 = 0xff76_7676;
-        const BLUE: u32 = 0xff00_75ff;
+        // `accent-color`, and the color of the mark on it: white, or dark gray where white is hard to see.
+        let accent = match self.tree.style(f.node).pictures().find(Property::AccentColor) {
+            Some(Value::Color(a)) if checked => a,
+            Some(Value::Keyword(Keyword::CurrentColor)) if checked => self.tree.style(f.node).color(Property::TextColor),
+            _ => Color { r: 0, g: 0x75, b: 0xff, a: 255 },
+        };
+        let (blue, light) = (argb(accent), if luminance(accent) <= 0.3 { 0xffff_ffff } else { 0xff3b_3b3b });
         let (x, y) = (b.x0 as f32, b.y0 as f32);
+        // The numbers of the marks are for the normal size, 13 px.
+        let k = (b.x1 - b.x0) as f32 / 13.0;
         match c {
             Control::Field | Control::TextArea | Control::Select => {
                 // A 1 px border with the corner pixels left out: Chrome draws no more of the corner.
@@ -1570,12 +1604,6 @@ impl<'a> Builder<'a> {
                 self.rect(false, IRect { y0: b.y1 - 1, ..m }, GRAY);
                 self.rect(false, IRect { x1: b.x0 + 1, ..e }, GRAY);
                 self.rect(false, IRect { x0: b.x1 - 1, ..e }, GRAY);
-                if c == Control::TextArea {
-                    // The grip: two short slanted lines in the corner.
-                    let (gx, gy) = (b.x1 as f32, b.y1 as f32);
-                    self.stroke(&[(gx - 3.0, gy - 1.5), (gx - 1.5, gy - 3.0)], 1.0, 0xff76_7676);
-                    self.stroke(&[(gx - 6.5, gy - 1.5), (gx - 1.5, gy - 6.5)], 1.0, 0xff76_7676);
-                }
                 if c == Control::Select {
                     // The arrow: a "v" 8.6 px wide at the right.
                     let (cx, cy) = (b.x1 as f32 - 7.8, (b.y0 + b.y1) as f32 / 2.0);
@@ -1592,8 +1620,9 @@ impl<'a> Builder<'a> {
             Control::Check { radio: false } => {
                 let s = Shape::new(b, [2.9; 8]);
                 if checked {
-                    self.fill(false, Shape::new(b, [2.0; 8]), BLUE);
-                    self.stroke(&[(x + 3.2, y + 5.9), (x + 5.7, y + 9.0), (x + 10.3, y + 3.3)], 1.9, 0xffff_ffff);
+                    self.fill(false, Shape::new(b, [2.0; 8]), blue);
+                    let v = (b.y1 - b.y0) as f32 / 13.0;
+                    self.stroke(&[(x + 3.2 * k, y + 5.9 * v), (x + 5.7 * k, y + 9.0 * v), (x + 10.3 * k, y + 3.3 * v)], 1.9 * k.min(v), light);
                 } else {
                     self.fill(false, s, 0xffff_ffff);
                     self.ring(s, 1, GRAY);
@@ -1602,9 +1631,9 @@ impl<'a> Builder<'a> {
             Control::Check { radio: true } => {
                 let s = Shape::new(b, [(b.x1 - b.x0) as f32 / 2.0; 8]);
                 if checked {
-                    self.fill(false, s, BLUE);
-                    self.fill(false, s.inset(1, 1, 1, 1), 0xffff_ffff);
-                    self.stroke(&[((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0)], 6.0, BLUE);
+                    self.fill(false, s, blue);
+                    self.fill(false, s.inset(1, 1, 1, 1), light);
+                    self.stroke(&[((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0)], 7.8 * k, blue);
                 } else {
                     self.fill(false, s, 0xffff_ffff);
                     self.ring(s, 1, GRAY);
@@ -1747,7 +1776,7 @@ impl<'a> Builder<'a> {
         let raw = &full[start..end];
         let ws = WhiteSpace::of(style);
         let transform = Transform::of(style);
-        let m = Metrics::of(style);
+        let m = if self.tree.split { self.tree.initial_letter(f.node, start as u32).map_or_else(|| Metrics::of(style), |i| i.m) } else { Metrics::of(style) };
         let at = self.list.text.len();
         if transform == Transform::None && !(ws.collapse && needs_collapse(raw)) {
             // The common case: the text goes in as it is.

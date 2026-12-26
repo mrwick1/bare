@@ -461,6 +461,11 @@ impl<E: Eng> Dom<E> {
         Some(c.sel.iter().map(|&i| c.opts[i as usize]).map(|o| get(&doc, o, "label").map_or_else(|| text_of(&doc, o), str::to_string)).collect())
     }
 
+    /// The selects whose selection was read or set.
+    pub(crate) fn sel_known(&self) -> Vec<NodeId> {
+        self.sel.st.borrow().cache.keys().copied().collect()
+    }
+
     /// The option that a closed select shows: the selected one. The painter reads it.
     pub(crate) fn selected_option(&self, select: NodeId) -> Option<NodeId> {
         if !self.doc.borrow().is_html(select, "select") || self.sel_sync(None, select).is_err() {

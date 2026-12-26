@@ -30,6 +30,8 @@ pub mod parser;
 pub mod path;
 pub mod rare;
 #[cfg(test)]
+mod anchor_values_tests;
+#[cfg(test)]
 mod rare_tests;
 pub mod rule_cache;
 pub mod shapes;

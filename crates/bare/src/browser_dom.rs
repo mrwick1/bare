@@ -620,7 +620,9 @@ impl<E: Eng> Dom<E> {
                 | i.value.as_ref().map_or(0, |v| UI_VALUE_DIRTY | if v.is_empty() { 0 } else { UI_VALUE_SET })
                 | if i.indeterminate { UI_INDETERMINATE } else { 0 }
         });
-        self.doc.borrow_mut().set_ui(n, bits);
+        let mut doc = self.doc.borrow_mut();
+        doc.set_ui(n, bits);
+        doc.refit(n);
     }
 
     /// The test driver sets native input state (no event). `text` for text-like inputs, `checked` for checkbox and radio.

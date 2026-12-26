@@ -174,6 +174,8 @@ mod browser_textarea;
 #[cfg(test)]
 mod browser_controls_tests;
 #[cfg(test)]
+mod browser_css_five_tests;
+#[cfg(test)]
 mod browser_idtab_tests;
 mod browser_dataset;
 mod browser_sources;
