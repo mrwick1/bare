@@ -484,6 +484,8 @@ mod browser_current_script_tests;
 #[cfg(test)]
 mod browser_canvas_tests;
 #[cfg(test)]
+mod browser_canvas_textmetrics_tests;
+#[cfg(test)]
 mod browser_gradient_tests;
 #[cfg(test)]
 mod browser_canvas_size_tests;
