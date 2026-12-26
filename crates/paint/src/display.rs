@@ -908,15 +908,32 @@ impl<'a> Builder<'a> {
         }
         self.list.positioned.extend(mine);
         let end = self.list.positioned.len();
-        tree_order(self.doc, &self.tree, self.frags, &mut self.list.positioned[positioned..end], |&j| j as usize);
-        let mut k = positioned;
-        while k < end {
-            let n = adopted(self.doc, &self.tree, self.frags, &self.list.positioned[positioned..end], k - positioned, |&j| j as usize);
-            self.list.adopted = self.list.positioned[k + 1..k + 1 + n].to_vec();
-            self.context(self.list.positioned[k] as usize);
-            k += 1 + n;
+        // A box that makes no stacking context (a float, or a positioned box with `z-index: auto`) does not hold its positioned
+        // descendants (with `z-index` auto or 0): they belong to the context of its nearest stacking ancestor, and paint there in
+        // tree order with its own, over an earlier positioned sibling such as a `::before` overlay (CSS 2.1, Appendix E, step 8).
+        // So this box leaves them in `positioned` for that ancestor to drain, as the ones with another `z-index` already wait in
+        // `hoist`. A box that clips or paints as one unit (an inline-block) keeps them: it draws its inside as a whole.
+        let unit = matches!(self.tree.kind(f.node), Kind::Atomic) || self.item(f.node);
+        let bubble = i > 0 && !sc && clip.is_none() && !unit;
+        if !bubble {
+            tree_order(self.doc, &self.tree, self.frags, &mut self.list.positioned[positioned..end], |&j| j as usize);
+            let mut k = positioned;
+            let mut end = end;
+            while k < end {
+                let n = adopted(self.doc, &self.tree, self.frags, &self.list.positioned[positioned..end], k - positioned, |&j| j as usize);
+                self.list.adopted = self.list.positioned[k + 1..k + 1 + n].to_vec();
+                self.context(self.list.positioned[k] as usize);
+                k += 1 + n;
+                // A box that waits here can bubble up positioned descendants of its own (a `z-index: auto` box inside it). They are
+                // its descendants, so they sort after it; put the ones still to paint back in tree order so a later sibling stays over them.
+                let grown = self.list.positioned.len();
+                if grown != end {
+                    tree_order(self.doc, &self.tree, self.frags, &mut self.list.positioned[k..grown], |&j| j as usize);
+                    end = grown;
+                }
+            }
+            self.list.positioned.truncate(positioned);
         }
-        self.list.positioned.truncate(positioned);
         if sc {
             self.hoisted(hoist, inside, depth_here);
         }
