@@ -176,10 +176,11 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 if BREAKS && runs.is_empty() { word_start = flow.after_space; }
                 let template = Run { item:0, start:0, text:"", x:0.0, before:Point {item:0, byte:None, x:0.0}, metrics:m, transform, spacing:sp, tab:if BREAKS { font::tab(style, &m, sp) } else { 0.0 },
                     policy:if BREAKS { Wrap::of(style, ws) } else { Wrap::Normal } };
+                let px = m.scale();
                 for piece in text::pieces(text, ws, transform, m.face, &mut flow) {
                     match piece {
                         Piece::Word { start, end, width } => {
-                            let w = m.px(width) + if spaced { font::extra(&text[start as usize..end as usize], sp) } else { 0.0 };
+                            let w = px(width) + if spaced { font::extra(&text[start as usize..end as usize], sp) } else { 0.0 };
                             if BREAKS {
                                 runs.push(Run {item:runs.len(), start, text:&text[start as usize..end as usize], x:unit,
                                     before:before.take().unwrap_or(Point {item:runs.len(), byte:Some(start), x:unit}), ..template});
@@ -189,7 +190,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                             hang = 0.0;
                         }
                         Piece::Space { width, .. } if ws.wrap => {
-                            let w = m.px(width) + if spaced { font::extra_spaces(m.face, width, sp) } else { 0.0 };
+                            let w = px(width) + if spaced { font::extra_spaces(m.face, width, sp) } else { 0.0 };
                             min = min.max(minimum(&runs, unit, word_start));
                             unit = 0.0;
                             if BREAKS { runs.clear(); before = None; word_start = true; }
@@ -197,7 +198,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                             hang = w;
                         }
                         Piece::Space { start, end, width } => {
-                            let w = m.px(width) + if spaced { font::extra_spaces(m.face, width, sp) } else { 0.0 };
+                            let w = px(width) + if spaced { font::extra_spaces(m.face, width, sp) } else { 0.0 };
                             if BREAKS {
                                 runs.push(Run {item:runs.len(), start, text:&text[start as usize..end as usize], x:unit,
                                     before:before.take().unwrap_or(Point {item:runs.len(), byte:Some(start), x:unit}), ..template});
@@ -223,6 +224,8 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                         }
                     }
                 }
+                // Text ends on the 1/64 px grid.
+                (unit, line) = (font::lu_up(unit), font::lu_up(line));
             }
             Event::Open(node) | Event::Close(node) => {
                 let style = tree.style(node);
@@ -271,5 +274,5 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
             }
         }
     }
-    (min.max(minimum(&runs, unit, word_start)), max.max(line - hang))
+    (font::lu_up(min.max(minimum(&runs, unit, word_start))), font::lu_up(max.max(line - hang)))
 }
