@@ -602,7 +602,7 @@ impl<'a> Builder<'a> {
             self.list.items.push(Item::PushFixed);
         }
         // A sticky box and what is in it move together (one more offset, read when the list is drawn).
-        let sticky = self.areas.filter(|a| i > 0 && !a.sticky.is_empty() && self.tree.kind(f.node) != Kind::Inline).and_then(|a| a.sticky_of(f.node));
+        let sticky = self.areas.filter(|a| i > 0 && !a.sticky.is_empty()).and_then(|a| a.sticky_of(f.node));
         if let Some(k) = sticky {
             self.list.items.push(Item::PushSticky(k as u32));
         }
@@ -1736,6 +1736,9 @@ impl<'a> Builder<'a> {
         if matches!(transform, Transform::Small | Transform::AllSmall) {
             return self.small_caps(f, style, m, at, (raw, ws, transform));
         }
+        if !ws.collapse && raw.contains('\t') {
+            return self.tabs(f, style, m, at);
+        }
         self.run(f, style, m, at);
     }
 
@@ -1763,6 +1766,37 @@ impl<'a> Builder<'a> {
         let first = self.frags[k..].iter().find(|t| matches!(t.kind, FragmentKind::Text { .. }));
         // A text of the first line starts above the bottom of the first text.
         if first.is_some_and(|t| f.rect.y + f.rect.h / 2.0 < t.rect.y + t.rect.h) { line } else { own }
+    }
+
+    /// The text at `at`, which has tabs: a run for each part between them. Layout knows where the line starts, and here only the width of the
+    /// whole text is known. After the first tab all the places follow from the tab stops, so the first tab has the width that is left.
+    #[cold]
+    fn tabs(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize) {
+        let shown = self.list.text.split_off(at);
+        let spacing = font::spacing(self.tree.styles.spaced(), style);
+        let stop = font::tab(style, &m, spacing);
+        let wide = |s: &str| m.px(font::width(m.face, s)) + font::extra(s, spacing);
+        let mut x = 0.0;
+        let mut places = Vec::new();
+        for (k, part) in shown.split('\t').enumerate() {
+            if k > 1 && stop > 0.0 {
+                x = ((x / stop).floor() + 1.0) * stop;
+            }
+            let w = wide(part);
+            places.push((part, x, w));
+            x = if k == 0 { 0.0 } else { x + w };
+        }
+        let mut part = *f;
+        let shift = f.rect.x + f.rect.w - x;
+        for (k, (text, x, w)) in places.into_iter().enumerate() {
+            if text.is_empty() {
+                continue;
+            }
+            (part.rect.x, part.rect.w) = (if k == 0 { f.rect.x } else { shift + x }, w);
+            let at = self.list.text.len();
+            self.list.text.push_str(text);
+            self.run(&part, style, m, at);
+        }
     }
 
     /// The text at `at` in small capitals: a run for each part of one size. `raw` is the text as the page has it.
@@ -1810,12 +1844,20 @@ impl<'a> Builder<'a> {
             return;
         }
         if style.has(groups::LIST)
-            && let Some(id) = boxes::marker_image(&self.tree, style)
-            && let Some(b) = self.doc.css_image(id)
+            && let Some((image, size)) = boxes::marker_image(&self.tree, style)
         {
             // At its own size, on the baseline.
-            let (w, h) = (b.0 as i32, b.1 as i32);
+            let (w, h) = (size.0 as i32, size.1 as i32);
             let (x, y) = (snap(f.rect.x), snap(f.rect.y + Metrics::of(style).ascent) - h);
+            let b = match image {
+                boxes::MarkerImage::Bitmap(b) => b,
+                boxes::MarkerImage::Gradient(g) => {
+                    let paint = crate::gradient::Paint::new(g, size, (x, y), (false, false), style.color(Property::TextColor), &mut self.list.ramp);
+                    let at = self.list.gradients.len() as u32;
+                    self.list.gradients.push(paint);
+                    return self.list.lines.push(Item::Gradient { r: IRect { x0: x, y0: y, x1: x + w, y1: y + h }, at });
+                }
+            };
             let at = self.list.layers.len() as u32;
             self.list.layers.push(crate::layer::Layer { bitmap: b.clone(), tile: (b.0, b.1), origin: (x, y), repeat: (false, false), color: 0 });
             return self.list.lines.push(Item::Layer { r: IRect { x0: x, y0: y, x1: x + w, y1: y + h }, at });

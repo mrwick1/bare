@@ -351,7 +351,6 @@ impl Hit<'_> {
                             let mut at = if fixed { self.window } else { p };
                             // A sticky box is drawn moved: the point is in its place when it is moved back.
                             if let Some((areas, scroll)) = self.scrolled.filter(|(a, _)| !a.sticky.is_empty())
-                                && kind != Kind::Inline
                                 && let Some(k) = areas.sticky_of(g.node)
                             {
                                 let (own, _) = areas.stuck(k, (scroll.x, scroll.y), &|n| scroll.of(n));

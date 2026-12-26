@@ -1,4 +1,4 @@
-//! `position: sticky` on an inline box that is not atomic: it stays at its normal place, and the page around it is drawn.
+//! `position: sticky` on an inline box that is not atomic: it sticks as one box, and the page around it is drawn.
 
 use crate::browser::*;
 use crate::eng_new::Peek;
@@ -37,4 +37,16 @@ fn a_sticky_inline_box_has_the_place_of_a_static_one() {
         b.it.display(v)
     };
     assert_eq!(read(HTML), read(&HTML.replace("position:sticky;top:0", "")));
+}
+
+#[test]
+fn a_sticky_inline_box_sticks() {
+    let mut b = browser("<!doctype html><style>body,p{margin:0}</style><p style='height:500px'><b id=a style='position:sticky;top:30px'>two<br>lines</b></p>");
+    let mut top = |src: &str| {
+        let v = b.run_script(&format!("{src}; document.getElementById('a').getBoundingClientRect().top")).expect("a rect");
+        b.it.display(v).parse::<f32>().expect("a number")
+    };
+    assert_eq!(top(""), 30.0, "it is pushed down to the inset");
+    assert_eq!(top("scrollTo(0, 200)"), 30.0);
+    assert!(top("document.getElementById('a').style.position='static'") < -190.0);
 }

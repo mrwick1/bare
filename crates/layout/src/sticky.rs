@@ -16,7 +16,7 @@
 //! - A sticky box inside a sticky box moves with it: the inner box is constrained in the place that the outer one has now.
 //! - Everything inside a sticky box moves with it. A sticky box is a stacking context (`bare-paint`).
 //!
-//! Not modelled: a sticky inline box that is not atomic (it has one piece for each line, and it stays at its normal place), `scroll-padding`, a percent padding or margin of the box and of its containing block (they count as 0, as in `scroll.rs`), the
+//! Not modelled: `scroll-padding`, a percent padding or margin of the box and of its containing block (they count as 0, as in `scroll.rs`), the
 //! wider edge of a collapsed table border (the table border counts, not the cells), `writing-mode`, transforms (the engine has none).
 
 use crate::boxes::{Kind as BoxKind, Tree};
@@ -181,6 +181,12 @@ pub(crate) fn finish(areas: &mut Areas, tree: &Tree, layout: &Layout) {
             let s = &mut areas.sticky[k];
             s.view = view;
             s.rect = f.rect;
+            if tree.kind(f.node) == BoxKind::Inline {
+                for g in frags[i + 1..].iter().filter(|g| g.node == f.node && g.kind == Kind::Box) {
+                    let (x, y) = (s.rect.x.min(g.rect.x), s.rect.y.min(g.rect.y));
+                    s.rect = Rect { x, y, w: (s.rect.x + s.rect.w).max(g.rect.x + g.rect.w) - x, h: (s.rect.y + s.rect.h).max(g.rect.y + g.rect.h) - y };
+                }
+            }
             s.cb = cb;
             s.margin = [m(Property::MarginTop), m(Property::MarginRight), m(Property::MarginBottom), m(Property::MarginLeft)];
             s.inset = [inset(style, Property::Top, view.h, tree), inset(style, Property::Right, view.w, tree), inset(style, Property::Bottom, view.h, tree), inset(style, Property::Left, view.w, tree)];

@@ -1504,7 +1504,7 @@ fn moved(cx: &Cx, block: NodeId, mut node: NodeId) -> (f32, f32) {
 fn marker_size<'a>(cx: &Cx<'a>, item: NodeId, number: i32) -> Option<(f32, &'a bare_css::cascade::ComputedStyle)> {
     let style = cx.tree.style(item);
     if style.has(groups::LIST)
-        && let Some((w, _)) = crate::boxes::marker_image(&cx.tree, style).and_then(|id| cx.tree.doc.css_image(id).map(|b| (b.0, b.1)))
+        && let Some((_, (w, _))) = crate::boxes::marker_image(&cx.tree, style)
     {
         return Some((w as f32 + 7.0, style));
     }

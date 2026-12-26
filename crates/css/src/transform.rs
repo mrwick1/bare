@@ -192,7 +192,8 @@ pub fn only_moves(m: &Solid) -> Option<(f32, f32)> {
 
 /// What the matrix does to the plane of the box.
 pub fn project(m: &Solid) -> Mat {
-    let k = if m[15] == 0.0 { 1.0 } else { m[15] };
+    // The sign stays: it says which side of the reader the origin of the page is on, and it is behind for a box far from it.
+    let k = if m[15] == 0.0 { 1.0 } else { m[15].abs() };
     [m[0], m[1], m[4], m[5], m[12], m[13], m[3], m[7], m[15]].map(|x| (x / k) as f32)
 }
 
@@ -505,6 +506,10 @@ mod solid_tests {
             let q = apply(back, p.0, p.1);
             assert!((q.1 - 10.0).abs() < 1e-3 && (q.0.abs() - 20.0).abs() < 1e-3, "{q:?}");
         }
+        // Far from the left edge, the origin of the page is behind the reader: the box itself is still in front.
+        let far = project(&about_solid(&mul_solid(&perspective(100.0), &turn((0.0, 1.0, 0.0), 40.0)), (500.0, 0.0, 0.0)));
+        let b = bounds(far, [480.0, 0.0, 520.0, 10.0]);
+        assert!(b[0] > 470.0 && b[2] < 530.0 && b[2] > b[0], "{b:?}");
         assert!(!shows_back(&turn((0.0, 1.0, 0.0), 60.0)) && shows_back(&turn((0.0, 1.0, 0.0), 120.0)));
         assert!(!shows_back(&lift([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0])));
         let two = mul_mat(&back, &m);

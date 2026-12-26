@@ -60,7 +60,9 @@ impl Builder<'_> {
             let style = self.tree.style(self.deco.1[k]);
             let [under, over, through] = lines_of(style.get(Property::TextDecoration));
             let size = Metrics::of(style).size;
-            let auto = snap(size * 0.05).max(1);
+            // As in Chrome: a tenth of the font size, cut down to whole pixels. A wave keeps the fraction.
+            let mut exact = (size / 10.0).max(1.0);
+            let auto = exact as i32;
             let (mut color, mut thick, mut kind, mut offset, mut below) = (argb(style.color(Property::TextColor)), auto, Keyword::Solid, None, false);
             if style.has(groups::TEXT) {
                 let set = style.pictures();
@@ -79,7 +81,10 @@ impl Builder<'_> {
                 if let Value::Keyword(k) = set.get(Property::TextDecorationStyle) {
                     kind = k;
                 }
-                thick = px(set.get(Property::TextDecorationThickness)).map_or(auto, |t| (t.round() as i32).max(1));
+                if let Some(t) = px(set.get(Property::TextDecorationThickness)) {
+                    thick = (t.round() as i32).max(1);
+                    exact = t.max(1.0);
+                }
                 offset = px(set.get(Property::TextUnderlineOffset)).map(snap);
                 below = match set.get(Property::TextUnderlinePosition) {
                     Value::Keyword(k) => k == Keyword::Under,
@@ -87,22 +92,22 @@ impl Builder<'_> {
                 };
             }
             color = self.ink.unwrap_or(color);
-            // The font's numbers (Noto Sans Mono): the underline is 0.1 em below the baseline, the strike-through is 0.322 em above it.
+            // The underline starts half its thickness below the baseline. The strike-through is 0.322 em above it (Noto Sans Mono).
             if under {
-                let from = if below { snap(r.m.descent) } else { offset.map_or(snap(size * 0.1), |_| 0) };
-                self.deco_line(r, r.baseline + from + offset.unwrap_or(0), thick, kind, color, 1);
+                let from = if below { snap(r.m.descent) } else { offset.map_or((exact / 2.0).ceil() as i32, |_| 0) };
+                self.deco_line(r, r.baseline + from + offset.unwrap_or(0), (thick, exact), kind, color, 1);
             }
             if through {
-                self.deco_line(r, r.baseline - snap(size * 0.322) - thick / 2, thick, kind, color, 0);
+                self.deco_line(r, r.baseline - snap(size * 0.322) - thick / 2, (thick, exact), kind, color, 0);
             }
             if over {
-                self.deco_line(r, r.baseline - snap(r.m.ascent), thick, kind, color, -1);
+                self.deco_line(r, r.baseline - snap(r.m.ascent), (thick, exact), kind, color, -1);
             }
         }
     }
 
     /// One line at the row `y`. `side`: where the second one of a `double` line goes.
-    fn deco_line(&mut self, r: &Run, y: i32, thick: i32, kind: Keyword, color: u32, side: i32) {
+    fn deco_line(&mut self, r: &Run, y: i32, (thick, exact): (i32, f32), kind: Keyword, color: u32, side: i32) {
         let line = IRect { x0: snap(r.x.0), y0: y, x1: snap(r.x.1), y1: y + thick };
         match kind {
             Keyword::Double => {
@@ -112,18 +117,21 @@ impl Builder<'_> {
             }
             Keyword::Dotted | Keyword::Dashed => self.dashes(true, line, true, thick, color, kind == Keyword::Dotted),
             Keyword::Wavy => {
-                // A wave is 4 lines long and 2 high on each side, and at least 6 pixels long.
+                // The curve of Blink (`decoration_line_painter.cc`): one cubic for each wave, both control points in its middle, one under the
+                // line and one over it.
                 if color >> 24 == 0 || line.intersect(self.view).is_empty() {
                     return;
                 }
-                let t = thick as f32;
-                let (long, high) = ((t * 4.0).max(6.0), (t * 1.25).max(1.5));
-                let mid = y as f32 + t / 2.0 + side as f32 * high;
+                let t = exact;
+                let (step, control) = (0.5 + (2.0 * t + 0.5).round(), 0.5 + (3.0 * t + 0.5).round());
+                let long = 2.0 * step;
+                let mid = y as f32 + if side == 0 { t / 2.0 } else { side as f32 * (t + 1.0) };
                 let at = self.list.points.len();
                 let n = (((r.x.1 - r.x.0) / long * 8.0).ceil() as usize).clamp(1, 20_000);
                 self.list.points.extend((0..=n).map(|i| {
-                    let part = [0.0, 0.707, 1.0, 0.707, 0.0, -0.707, -1.0, -0.707][i % 8];
-                    ((r.x.0 + i as f32 * long / 8.0).min(r.x.1), mid - part * high)
+                    let (wave, u) = ((i / 8) as f32, (i % 8) as f32 / 8.0);
+                    let x = 3.0 * u * (1.0 - u) * step + long * u * u * u;
+                    ((r.x.0 + wave * long + x).min(r.x.1), mid + 3.0 * u * (1.0 - u) * (1.0 - 2.0 * u) * control)
                 }));
                 // Short pieces: a stroke looks at each of its points for each pixel of its box.
                 for from in (0..n).step_by(8) {
