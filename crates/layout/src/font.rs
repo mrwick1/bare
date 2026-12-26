@@ -70,22 +70,24 @@ impl Face {
 impl Face {
     #[inline(always)]
     pub fn of(style: &ComputedStyle) -> Face {
-        let family = style.get(Property::FontFamily);
-        let built = Face::built_with(style, family);
-        // A list of names can name a web family. A keyword (`sans-serif`) and a page with no `@font-face` stop here.
-        if matches!(family, Value::Number(_)) && web::active() {
-            return web::face_of(style, built).unwrap_or(built);
+        // The test comes before any read of the style: with no web font, what is left has no call, so a caller that does not use the face
+        // does not pay for it.
+        if web::any() {
+            return Face::of_web(style);
         }
-        built
-    }
-
-    /// `of` for the built-in faces only. It has no side effect, so a caller that does not read the face does not pay for it.
-    #[inline(always)]
-    pub(crate) fn built_of(style: &ComputedStyle) -> Face {
         Face::built_with(style, style.get(Property::FontFamily))
     }
 
-    /// `built_of`, for a caller that has read `font-family` already.
+    /// `of` while some page has web fonts. Only a list of names (`Value::Number`) can name a web family.
+    #[cold]
+    #[inline(never)]
+    fn of_web(style: &ComputedStyle) -> Face {
+        let family = style.get(Property::FontFamily);
+        let built = Face::built_with(style, family);
+        if matches!(family, Value::Number(_)) && web::active() { web::face_of(style, built).unwrap_or(built) } else { built }
+    }
+
+    /// The built-in face for a style with this `font-family`.
     #[inline(always)]
     fn built_with(style: &ComputedStyle, family: Value) -> Face {
         let bold = matches!(style.get(Property::FontWeight), Value::Number(w) if w >= 600.0);
@@ -185,40 +187,29 @@ impl Metrics {
     #[inline(always)]
     pub fn new(size: f32, face: Face) -> Metrics {
         let size = size.clamp(0.0, MAX_SIZE);
-        if let Some(c) = face.chain() {
-            return Metrics::web(size, face, c);
-        }
-        Metrics::built(size, face)
+        let (ascent, descent) = if let Some(c) = face.chain() { Metrics::web(size, c) } else { Metrics::built(size) };
+        Metrics { size, face, ascent, descent }
     }
 
-    /// `new` for a built-in face: it calls nothing, so a caller that does not read the face does not pay for it.
     #[inline(always)]
-    fn built(size: f32, face: Face) -> Metrics {
-        Metrics { size, face, ascent: round(size * 1.069), descent: round(size * 0.293) }
+    fn built(size: f32) -> (f32, f32) {
+        (round(size * 1.069), round(size * 0.293))
     }
 
+    /// The ascent and the descent of a web face. A pair comes back in registers. A `Metrics` would come back in memory, and then each caller
+    /// of `new` and `of` would work out all fields, also the ones that it does not use.
     #[cold]
     #[inline(never)]
-    fn web(size: f32, face: Face, chain: u16) -> Metrics {
-        match web::line_numbers(chain) {
-            Some((a, d, g)) => {
-                let (a, d, g) = (round(size * a), round(size * d), round(size * g));
-                let above = (g / 2.0).floor();
-                Metrics { size, face, ascent: a + above, descent: d + g - above }
-            }
-            None => Metrics { size, face, ascent: round(size * 1.069), descent: round(size * 0.293) },
-        }
+    fn web(size: f32, chain: u16) -> (f32, f32) {
+        let Some((a, d, g)) = web::line_numbers(chain) else { return Metrics::built(size) };
+        let (a, d, g) = (round(size * a), round(size * d), round(size * g));
+        let above = (g / 2.0).floor();
+        (a + above, d + g - above)
     }
 
     #[inline(always)]
     pub fn of(style: &ComputedStyle) -> Metrics {
-        let size = style.px(Property::FontSize);
-        // Only a list of names (`Value::Number`) can name a web family.
-        let family = style.get(Property::FontFamily);
-        if matches!(family, Value::Number(_)) && web::active() {
-            return Metrics::new(size, Face::of(style));
-        }
-        Metrics::built(size.clamp(0.0, MAX_SIZE), Face::built_with(style, family))
+        Metrics::new(style.px(Property::FontSize), Face::of(style))
     }
 
     /// Pixels for a width in 1/1000 em. The letters have the size cut down to 1/64 px, as in Chrome.

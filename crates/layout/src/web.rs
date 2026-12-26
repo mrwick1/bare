@@ -40,10 +40,16 @@ thread_local! {
 /// How many threads have a registry with faces. A page with no web font reads only this, one load of a word, and never its thread-local.
 static THREADS: AtomicUsize = AtomicUsize::new(0);
 
+/// Is a registry with faces installed on any thread? One load of a word.
+#[inline(always)]
+pub fn any() -> bool {
+    THREADS.load(Ordering::Relaxed) != 0
+}
+
 /// Is a registry with faces installed on this thread?
 #[inline(always)]
 pub fn active() -> bool {
-    THREADS.load(Ordering::Relaxed) != 0 && ACTIVE.with(Cell::get)
+    any() && ACTIVE.with(Cell::get)
 }
 
 fn set_active(on: bool) {
