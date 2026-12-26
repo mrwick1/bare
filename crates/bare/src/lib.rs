@@ -779,6 +779,8 @@ mod browser_sandbox_tests;
 #[cfg(test)]
 mod browser_transition_tests;
 #[cfg(test)]
+mod browser_scroll_snap_tests;
+#[cfg(test)]
 mod browser_motion_draw_tests;
 
 #[cfg(test)]

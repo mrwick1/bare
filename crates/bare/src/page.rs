@@ -847,9 +847,10 @@ impl Page {
     pub fn frame_now(&mut self) -> Option<&Frame> {
         let _caller = crate::force::tag_at(std::panic::Location::caller());
         crate::force::frame(self.frame.is_none() || self.stale);
+        let window = self.moving;
         if let Some(b) = self.browser() {
             // What an animation shows now is a change of the page.
-            self.stale |= b.motion_step();
+            self.stale |= b.motion_step(window);
         }
         if self.frame.is_none() || self.stale {
             self.stale = false;
@@ -971,7 +972,7 @@ impl Page {
         // A change of the profile that waits for its second is due work too, so an idle loop calls again.
         let due = self.saver.as_mut().and_then(|s| s.tick(bare_net::vclock::instant()));
         let next = if let (Some(n), Some(d)) = (next, due) { Some(n.min(d)) } else { next.or(due) };
-        let next = if self.moving && self.browser().is_some_and(|b| b.motion_step()) {
+        let next = if self.moving && self.browser().is_some_and(|b| b.motion_step(true)) {
             self.stale = true;
             let at = bare_net::vclock::instant() + MOTION_TICK;
             Some(next.map_or(at, |n| n.min(at)))
