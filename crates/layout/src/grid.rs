@@ -1057,17 +1057,17 @@ fn fit_width(cx: &mut Cx, node: NodeId, area_w: f32, how: Align) -> (f32, f32, f
     let margin = |cx: &Cx, p| resolve(cx, style.get(p), Some(area_w));
     let (ml, mr) = (margin(cx, Property::MarginLeft), margin(cx, Property::MarginRight));
     let (l0, r0) = (ml.unwrap_or(0.0), mr.unwrap_or(0.0));
-    let fixed = resolve(cx, style.get(Property::Width), Some(area_w)).is_some();
+    let fixed = style.get(Property::Width) != Value::Keyword(Keyword::Auto);
     let w = if fixed || (how == Align::Stretch && ml.is_some() && mr.is_some()) {
-        widths(cx, style, area_w, bp).0
+        widths(cx, node, style, area_w, bp).0
     } else {
         // Fit the content: its max-content width, but between its min-content width and the room.
         let (min, max) = intrinsic::sizes(cx, node);
         let mut w = max.min(min.max((area_w - l0 - r0 - bp).max(0.0)));
-        if let Some(hi) = resolve(cx, style.get(Property::MaxWidth), Some(area_w)).map(content) {
+        if let Some(hi) = block::wide(cx, node, style.get(Property::MaxWidth), Some(area_w), area_w).map(content) {
             w = w.min(hi);
         }
-        if let Some(lo) = resolve(cx, style.get(Property::MinWidth), Some(area_w)).map(content) {
+        if let Some(lo) = block::wide(cx, node, style.get(Property::MinWidth), Some(area_w), area_w).map(content) {
             w = w.max(lo);
         }
         w

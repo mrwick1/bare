@@ -6,6 +6,7 @@
 pub mod advances;
 pub mod block;
 pub mod boxes;
+pub mod columns;
 #[cfg(test)]
 mod boxes_contents_tests;
 mod breaks;
@@ -17,6 +18,8 @@ pub mod flex;
 mod generated_tests;
 #[cfg(test)]
 mod text_css_tests;
+#[cfg(test)]
+mod columns_tests;
 pub mod floats;
 // `pub mod` makes the module visible to other crates: `bare_layout::boxes`.
 pub mod font;

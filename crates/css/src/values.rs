@@ -2292,15 +2292,15 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
             _ => positive(part).map(Value::Length),
         },
         Width => match part {
-            Part::Keyword(K::Auto) => Some(Value::Keyword(K::Auto)),
+            Part::Keyword(k @ (K::Auto | K::MinContent | K::MaxContent | K::FitContent)) => Some(Value::Keyword(k)),
             _ => positive(part).map(Value::Length),
         },
         MinWidth | MinHeight => match part {
-            Part::Keyword(K::Auto) => Some(Value::Keyword(K::Auto)),
+            Part::Keyword(k @ (K::Auto | K::MinContent | K::MaxContent | K::FitContent)) => Some(Value::Keyword(k)),
             _ => positive(part).map(Value::Length),
         },
         MaxWidth | MaxHeight => match part {
-            Part::Keyword(K::None) => Some(Value::Keyword(K::None)),
+            Part::Keyword(k @ (K::None | K::MinContent | K::MaxContent | K::FitContent)) => Some(Value::Keyword(k)),
             _ => positive(part).map(Value::Length),
         },
         MarginTop | MarginRight | MarginBottom | MarginLeft => match part {

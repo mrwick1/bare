@@ -1437,15 +1437,15 @@ fn atomic(cx: &mut Cx, node: NodeId, cb: f32) -> Atomic {
     let bp = border.horizontal() + padding.horizontal();
     let margin = |p| resolve(cx, style.get(p), Some(cb)).unwrap_or(0.0);
     let (ml, mr) = (margin(Property::MarginLeft), margin(Property::MarginRight));
-    let (w, _, _) = block::widths(cx, style, cb, bp);
+    let (w, _, _) = block::widths(cx, node, style, cb, bp);
     let width = if style.get(Property::Width) == Value::Keyword(Keyword::Auto) {
         let (min, max) = intrinsic::sizes(cx, node);
         let fit = max.min(min.max(cb - ml - mr - bp));
         // `min-width` and `max-width` still apply.
         let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
         let content = |v: f32| if border_box { (v - bp).max(0.0) } else { v };
-        let hi = resolve(cx, style.get(Property::MaxWidth), Some(cb)).map(content).unwrap_or(f32::INFINITY);
-        let lo = resolve(cx, style.get(Property::MinWidth), Some(cb)).map(content).unwrap_or(0.0);
+        let hi = block::wide(cx, node, style.get(Property::MaxWidth), Some(cb), cb).map(content).unwrap_or(f32::INFINITY);
+        let lo = block::wide(cx, node, style.get(Property::MinWidth), Some(cb), cb).map(content).unwrap_or(0.0);
         fit.min(hi).max(lo)
     } else {
         w

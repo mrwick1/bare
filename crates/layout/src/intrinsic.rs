@@ -40,6 +40,12 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     if cx.depth >= MAX_DEPTH {
         return (0.0, 0.0);
     }
+    let style = cx.tree.style(node);
+    let rare = style.has(bare_css::rare::groups::LAYOUT);
+    if rare && crate::columns::size_contained(cx.tree.styles, style).0 {
+        let w = crate::columns::placeholder(cx.tree.styles, style, Property::ContainIntrinsicWidth);
+        return (w, w);
+    }
     cx.depth += 1;
     cx.measuring += 1;
     let tree = cx.tree;
@@ -51,6 +57,15 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     };
     cx.depth -= 1;
     cx.measuring -= 1;
+    if rare && let Some((n, w, gap)) = crate::columns::used(&tree, style, 0.0) {
+        // `column-width` alone asks for one column of that width.
+        let gaps = gap * (n - 1) as f32;
+        let one = match style.pictures().find(Property::ColumnWidth) {
+            Some(Value::Length(bare_css::values::Length::Px(x))) => x,
+            _ => w,
+        };
+        (min, max) = (min * n as f32 + gaps, max.max(one) * n as f32 + gaps);
+    }
     // A scrollbar that is always there takes room in the content box. An `auto` one is not known yet: layout adds it.
     if tree.overflow(node).1 == Keyword::Scroll && !tree.no_bars(node) {
         min += crate::block::SCROLLBAR;
@@ -95,7 +110,14 @@ pub(crate) fn outer(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     let content = |v: f32| if border_box { (v - bp).max(0.0) } else { v };
     let (mut min, mut max) = match resolve(cx, style.get(Property::Width), None).map(content) {
         Some(w) => (w, w),
-        None => sizes(cx, node),
+        None => {
+            let (min, max) = sizes(cx, node);
+            match style.get(Property::Width) {
+                Value::Keyword(Keyword::MinContent) => (min, min),
+                Value::Keyword(Keyword::MaxContent) => (max, max),
+                _ => (min, max),
+            }
+        }
     };
     if let Some(hi) = resolve(cx, style.get(Property::MaxWidth), None).map(content) {
         (min, max) = (min.min(hi), max.min(hi));
