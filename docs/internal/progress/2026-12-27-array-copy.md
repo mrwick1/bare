@@ -27,7 +27,7 @@
   for each element (not measured).
 
 ## Measurements
-Machine archmachine (Ryzen 9 5900HX), release build with symbols, base 2b0c4784 against this branch. Page: `array.method()` in a
+Machine archMachine (Ryzen 9 5900HX), shared with other builds, release build with symbols, base 2b0c4784 against this branch. Page: `array.method()` in a
 loop, instructions of the whole `bare --run` minus the same page with an empty loop, divided by calls times elements. 3 runs for each
 cell; instruction counts are deterministic, so the spread is 0 to 0.2%. Pages and scripts: `~/.cache/10wh/fix/array-copy/`.
 
