@@ -23,7 +23,7 @@ Behavior change: a caller that reads the three fields must set `report_idle`. No
 
 ## Measurements
 
-Machine: this box, idle except for the other agents' builds. Build: release, frame pointers, symbols.
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Build: release, frame pointers, symbols.
 Base: commit 2b0c4784. New: commit fa1be82f (this branch).
 
 ### Per-turn repro (`bare-mcp`, 12 s, `instructions:u` per second, 3 runs)
@@ -39,6 +39,8 @@ Page: N timers of one hour and `setInterval(() => {}, 16)`.
 | 20,000 | 287.22 M / 288.03 M / 288.37 M       | 4.15 M / 4.18 M / 4.18 M       |
 
 The new column is flat. Base grows with N.
+
+A second run by the reviewer (8 s, 3 runs) gave 144.3 M / 4.17 M at 10,000 timers and 5.61 M / 4.16 M at 100 (medians).
 
 ### One load (`bare --run`, `instructions:u`, 3 runs)
 

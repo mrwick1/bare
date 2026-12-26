@@ -55,7 +55,7 @@
 //! The skipped tasks stay queued and keep their due times. The loader waits for the next task of any kind, so a skipped timer
 //! runs on time while the page waits for a blocking one, and a `resume` runs it when its time comes (the virtual clock moves only
 //! while a blocking task is near). `PageResult::idle_timers` (the period in ms of each skipped timer) and `idle_frames` say what a
-//! settled page left running. Not detected: a timeout that arms a new closure each time (`setTimeout(() => tick(), 1000)`)
+//! settled page left running, only with `PageLimits::report_idle`. Not detected: a timeout that arms a new closure each time (`setTimeout(() => tick(), 1000)`)
 //! is a chain of one-shots and blocks while it is within the window. A timer beyond the window never blocks, as before.
 //! Results and diagnostics name `scheme://host:port/path` only: no query, fragment, header, body or source.
 
