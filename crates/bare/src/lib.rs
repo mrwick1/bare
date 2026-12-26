@@ -96,6 +96,8 @@ mod browser_rects_fixed_tests;
 #[cfg(test)]
 mod page_live_events_tests;
 #[cfg(test)]
+mod page_child_collect_tests;
+#[cfg(test)]
 mod page_live_iframe_tests;
 #[cfg(test)]
 mod page_live_slow_script_tests;
@@ -456,6 +458,8 @@ mod browser_routes_tests;
 #[cfg(test)]
 mod browser_stream_tests;
 #[cfg(test)]
+mod browser_loader_feed_tests;
+#[cfg(test)]
 mod browser_loader_tests;
 #[cfg(test)]
 mod browser_perf_nav_fields_tests;
@@ -697,6 +701,8 @@ mod browser_notification_show_tests;
 mod browser_notification_click_tests;
 #[cfg(test)]
 mod browser_notification_actions_tests;
+#[cfg(test)]
+mod sw_hub_gone_tests;
 #[cfg(test)]
 mod browser_sw_register_tests;
 #[cfg(test)]
