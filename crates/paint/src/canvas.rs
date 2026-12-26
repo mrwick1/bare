@@ -213,6 +213,13 @@ pub fn blend(color: u32, d: u32, a: u32) -> u32 {
     0xff00_0000 | r << 16 | g << 8 | b
 }
 
+/// Each channel of `c` times `a / 255`, as Skia rounds it for the pixels of a letter: `(c * a + c) / 256`, cut.
+#[inline]
+fn part(c: u32, a: u32) -> u32 {
+    let a = a + 1;
+    ((c & 0xff_00ff) * a >> 8 & 0xff_00ff) | ((c >> 8 & 0xff_00ff) * a & 0xff00_ff00)
+}
+
 impl Canvas<'static> {
     /// A white canvas, the color of a page with no background.
     pub fn new(width: u32, height: u32) -> Canvas<'static> {
@@ -555,7 +562,9 @@ impl<'a> Canvas<'a> {
         if r.is_empty() {
             return;
         }
+        // The color times its alpha.
         let ca = color >> 24;
+        let color = [0, 8, 16].iter().fold(ca << 24, |c, &i| c | div255((color >> i & 255) * ca) << i);
         let stride = self.width as usize;
         let skip = (r.x0 - x) as usize;
         let n = (r.x1 - r.x0) as usize;
@@ -566,8 +575,8 @@ impl<'a> Canvas<'a> {
                 if cov == 0 {
                     continue;
                 }
-                let a = if ca == 255 { cov as u32 } else { div255(cov as u32 * ca) };
-                *p = if a == 255 { color | 0xff00_0000 } else if a == 0 { *p } else { blend(color, *p, a) };
+                let s = part(color, cov as u32);
+                *p = (s + part(*p, 255 - (s >> 24))) | 0xff00_0000;
             }
         }
     }

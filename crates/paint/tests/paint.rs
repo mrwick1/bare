@@ -271,7 +271,7 @@ fn text_fixture() {
         }
     }
     assert!(best >= 9 * 9, "an underline and a strike-through are rows of ink: {best}");
-    assert_eq!(c.hash(), 0x2e5e_5155_721a_270d);
+    assert_eq!(c.hash(), 0xeb0d_774f_57fe_8e96);
 }
 
 #[test]
@@ -293,7 +293,7 @@ fn login_fixture() {
     assert!(ink(&c, 63, 104, 150, 116, WHITE).is_some(), "the value of the email field");
     // The error message is red: its ink has the color of the text where the coverage is full.
     assert!(c.pixels.contains(&rgb(0xb9, 0x1c, 0x1c)));
-    assert_eq!(c.hash(), 0xcf33_7a28_1189_34f9);
+    assert_eq!(c.hash(), 0xebc8_22b0_c9cd_386b);
 }
 
 #[test]
@@ -314,7 +314,7 @@ fn painting_order() {
     // The absolute box is black with white text.
     assert_eq!(c.pixel(110, 170), rgb(0, 0, 0));
     assert!(ink(&c, 20, 150, 120, 180, rgb(0, 0, 0)).is_some(), "white text on the black box");
-    assert_eq!(c.hash(), 0x4c8d_d952_005f_7797);
+    assert_eq!(c.hash(), 0xcfb2_c25a_569c_f546);
 }
 
 #[test]

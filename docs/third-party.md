@@ -36,6 +36,7 @@ This file lists the third-party components that `bare` uses, adapts or ships as 
 
 | Component | Where it is used | License | Link |
 | --- | --- | --- | --- |
+| Skia `SkScan_AAAPath.cpp`, `SkAnalyticEdge.cpp`, `SkEdgeBuilder.cpp`: the fill of an outline with smooth edges | `crates/paint/src/analytic.rs` | BSD-3-Clause (`data/licenses/skia.txt`) | [Skia](https://skia.googlesource.com/skia/) |
 | HPACK Huffman table (RFC 7541, appendix B, 257 entries) from the `h2` crate | `crates/net/src/hpack.rs`. The rest of HTTP/2 is our own code. | MIT | [hyperium/h2](https://github.com/hyperium/h2) |
 | Ladybird `Libraries/LibWeb/Editing/` (commit 2e2af354), in the shape of its code: `execCommand`, `queryCommand*` and the editing actions | `crates/bare/src/browser_editing.rs` | BSD-2-Clause (`crates/bare/LICENSE-LADYBIRD`) | [LadybirdBrowser/ladybird](https://github.com/LadybirdBrowser/ladybird) |
 | Ladybird `Libraries/LibWeb/Selection/Selection.cpp`: the steps of `setBaseAndExtent`, `extend` and `containsNode` | `crates/bare/src/browser_range.rs` | BSD-2-Clause (`crates/bare/LICENSE-LADYBIRD`) | [LadybirdBrowser/ladybird](https://github.com/LadybirdBrowser/ladybird) |
