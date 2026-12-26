@@ -72,7 +72,7 @@ Not on this path: slow network, dropped connection. The change touches no networ
 - `t`: 195 passed, 1 ignored.
 - test262, `built-ins/Array/prototype/{shift,unshift,splice}`, 123 files, runner `test262_run` with `test262-js2-skip.txt`, suite checkout `3bdf15a` (not the pinned `e4fbf577`: the pinned checkout was not on this machine): base 117 PASS, 6 SKIP, 0 FAIL; new 117 PASS, 6 SKIP, 0 FAIL; the result lines are identical.
 - Cost rows: `interp_load` runs bytecode micro loops with no array method. Counts of `instructions:u`, minimum of 3 runs, base against new: loopfn 1000000 281,385,712 / 281,385,029; calls 300000 175,774,746 / 175,775,548; fib 27 253,609,198 / 253,609,223; closures 300000 536,132,279 / 536,132,878; objects 300000 217,799,008 / 217,799,224. All within +-0.001%. `cost_rows.txt` has no row of `interp_load`, so `cost_matrix.sh -g interp_load` has nothing to run; the counts above are direct.
-- Miri: see the section at the end of this file for the result of each test.
+- Miri: all 7 tests pass, one process per test (section "Miri" below).
 
 ## Not tested
 
@@ -86,3 +86,17 @@ Not on this path: slow network, dropped connection. The change touches no networ
 
 - `set_len` on `Obj` (`object.rs`) writes a hole into every slot from the new length to the capacity. A queue that drains one item at a time pays that loop on each `set_len`. It is about 1 store for each slot. Hypothesis: it is a large part of the 7 instructions for each moved element above. It was not measured alone.
 - `shift` still calls `del_at`, `set_len` and `get_at` through the generic helpers (O(1) each).
+
+## Miri
+
+`cargo +nightly miri test -p bare-vex --lib -- --exact script::array_move_tests::<name>`, one process per test, on the commit before this file. All 7 pass with no Undefined Behavior. Hypothesis: the only warning is "integer-to-pointer cast", which comes from code that this change does not touch.
+
+| Test | Result | Time |
+| --- | --- | --- |
+| shift_moves_values_and_holes | ok | 281 s |
+| shift_other_receivers_keep_the_generic_path | ok | 306 s |
+| unshift_moves_values_and_grows | ok | 300 s |
+| splice_moves_values_and_holes | ok | 385 s |
+| splice_checks_the_array_after_user_code | ok | 44 s |
+| splice_species_user_code_is_seen | ok | 141 s |
+| new_indexes_still_ask_the_prototype_chain | ok | 36 s |
