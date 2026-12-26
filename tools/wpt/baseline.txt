@@ -675,10 +675,10 @@ FAIL css/selectors/invalidation/has-with-pseudo-class.html # 28/41
 FAIL css/selectors/invalidation/heading-pseudo-class-in-has-with-headingoffset.html # 33/56
 FAIL css/selectors/invalidation/heading-pseudo-class-in-has-with-slot-reassignment.html # 0/0
 FAIL css/selectors/invalidation/heading-pseudo-class-in-has.html # 55/72
-FAIL css/selectors/invalidation/host-context-pseudo-class-in-has.html # 4/6
+PASS css/selectors/invalidation/host-context-pseudo-class-in-has.html # 6/6
 FAIL css/selectors/invalidation/host-has-shadow-tree-element-at-nonsubject-position.html # 0/0
 FAIL css/selectors/invalidation/host-has-shadow-tree-element-at-subject-position.html # 1/1
-FAIL css/selectors/invalidation/host-pseudo-class-in-has.html # 2/4
+PASS css/selectors/invalidation/host-pseudo-class-in-has.html # 4/4
 SKIP css/selectors/invalidation/hover-active-pseudo-classes-when-ancestor-changes.html # needs server feature: testdriver
 FAIL css/selectors/invalidation/id-added-and-removed.html # 4/8
 PASS css/selectors/invalidation/input-children-changed.html # 3/3

@@ -272,7 +272,7 @@ fn nth_matches(doc: &Document, el: NodeId, nth: Nth) -> bool {
 }
 
 /// The value of the attribute against the test.
-fn test_value(test: &AttrTest, value: &str) -> bool {
+pub(crate) fn test_value(test: &AttrTest, value: &str) -> bool {
     match test {
         AttrTest::Exists => true,
         AttrTest::Equals(v, case) => with_case(value, *case, |value| value == &**v),

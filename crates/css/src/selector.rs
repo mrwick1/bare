@@ -264,22 +264,25 @@ pub const USES_FOCUS: u8 = 4;
 /// `:checked`, `:placeholder-shown` and the other form pseudo-classes, which read `Document::ui`.
 pub const USES_FORM: u8 = 8;
 
-/// Which user action or form state the selector reads (`USES_*`), also inside `:not()` and `:is()`.
+/// Which user action or form state the selector reads (`USES_*`), also inside `:not()`, `:is()` and `:has()`.
 pub fn user_flags(selector: &Selector) -> u8 {
-    fn of(simples: &[Simple]) -> u8 {
-        simples.iter().fold(0, |f, s| {
-            f | match s {
-                Simple::User(User::Hover) => USES_HOVER,
-                Simple::User(User::Active) => USES_ACTIVE,
-                Simple::User(_) => USES_FOCUS,
-                Simple::Form(_) => USES_FORM,
-                Simple::Not(args) | Simple::Is(args) => args.iter().fold(0, |f, a| f | of(a)),
-                Simple::Complex(c) => c.args.iter().flatten().fold(0, |f, c| f | of(&c.simples)),
-                _ => 0,
-            }
-        })
-    }
-    selector.compounds.iter().fold(0, |f, c| f | of(&c.simples))
+    selector.compounds.iter().fold(0, |f, c| f | flags_of(&c.simples))
+}
+
+/// `user_flags` of one compound.
+pub(crate) fn flags_of(simples: &[Simple]) -> u8 {
+    simples.iter().fold(0, |f, s| {
+        f | match s {
+            Simple::User(User::Hover) => USES_HOVER,
+            Simple::User(User::Active) => USES_ACTIVE,
+            Simple::User(_) => USES_FOCUS,
+            Simple::Form(_) => USES_FORM,
+            Simple::Not(args) | Simple::Is(args) => args.iter().fold(0, |f, a| f | flags_of(a)),
+            Simple::Complex(c) => c.args.iter().flatten().fold(0, |f, c| f | flags_of(&c.simples)),
+            Simple::Has(h) => h.args.iter().flatten().fold(0, |f, c| f | flags_of(&c.simples)),
+            _ => 0,
+        }
+    })
 }
 
 /// `:nth-child(an+b)`: the place of the element among its siblings (the first is 1) must be `a*n + b` for some `n >= 0`.
@@ -295,7 +298,7 @@ pub struct Nth {
 }
 
 /// What `[name...]` asks about the value.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AttrTest {
     /// `[a]`: the attribute is there.
     Exists,

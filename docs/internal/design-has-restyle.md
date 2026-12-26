@@ -1,6 +1,6 @@
 # Design: partial restyle on pages with `:has()`
 
-Status: waits for the owner. No code is built.
+Status: the owner approved it on 2026-12-26. Option 1 is built (`crates/css/src/has_names.rs`). Option 2 is not needed now: see `progress/2026-12-26-has-names.md`.
 
 ## The problem
 
@@ -73,7 +73,7 @@ Upper bound of the gain: 45% of the instructions on Stripe, 25% on GitHub, 16% o
 ## Checks
 
 - Random pages with random `:has()` rules and random edits: each partial restyle must equal a full compute. This is the guard against a missed name.
-- `browser_computed` and cascade tests. The `:has()` invalidation tests of WPT are not in the pinned set (to verify). Add them.
+- `browser_computed` and cascade tests. The `:has()` invalidation tests of WPT are in the pinned set (`css/selectors/invalidation`).
 - Cost rows of the style groups: no row over +0.5%.
 - The table above again.
 
