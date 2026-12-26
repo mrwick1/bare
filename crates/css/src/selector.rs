@@ -42,7 +42,8 @@
 //! - Namespaces (`svg|a`).
 //! - `:has()` inside `:has()` is valid here (Chrome throws the rule away).
 //! - The form pseudo-classes (`:disabled`, `:checked`, ...) are in `form.rs`.
-//! - `:visited`, `:target`, `:valid` and `:invalid` are valid, but they never match. The user action pseudo-classes (`:hover`,
+//! - `:visited`, `:target`, `:valid`, `:invalid` and the states that no element has here (`:popover-open`, `:modal`, `:fullscreen`, `:autofill`
+//!   and more, see `pseudo`) are valid, but they never match. The user action pseudo-classes (`:hover`,
 //!   `:active`, `:focus`, `:focus-within`, `:focus-visible`) match what the host stored in the document (`Document::user`).
 //!
 //! Comments compare Rust with JavaScript, because you know JS.

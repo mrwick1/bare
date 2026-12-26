@@ -703,6 +703,10 @@ pub(crate) fn serialize<E: Eng>(list: &[Decl], lim: Lim, s: &mut String, charge:
 mod pending_reduction;
 
 #[cfg(test)]
+#[path = "browser_style_light_dark_tests.rs"]
+mod light_dark;
+
+#[cfg(test)]
 mod modern_colors {
     use super::*;
 
