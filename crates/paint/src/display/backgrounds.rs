@@ -26,7 +26,7 @@ fn each(styles: &Styles, v: Value) -> List {
         Value::Number(n) => Atom::Url(n as u32),
         Value::Length(Length::Calc(i)) => {
             let (px, pct) = bare_css::cascade::picture_calc(i);
-            Atom::Calc(vec![bare_css::calc::Linear([px, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, pct])])
+            Atom::Calc(vec![bare_css::calc::Linear::of(px, pct)])
         }
         Value::Length(l) => Atom::Len(l),
         Value::Grid(i) => match styles.grid(i) {

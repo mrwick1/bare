@@ -100,7 +100,7 @@ impl Rare {
                         *a = match (px, pct) {
                             (px, 0.0) => Atom::Len(Length::Px(px)),
                             (0.0, pct) => Atom::Len(Length::Percent(pct)),
-                            _ => Atom::Calc(vec![Linear([px, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, pct])]),
+                            _ => Atom::Calc(vec![Linear::of(px, pct)]),
                         };
                     }
                     Atom::Mix(e) => *a = Atom::Color(Some(e.resolve(current))),
@@ -679,7 +679,7 @@ fn places(l: &[Atom]) -> Option<[Atom; 2]> {
             _ => return None,
         };
         lin.0 = lin.0.map(|x| -x);
-        lin.0[7] += 100.0;
+        lin.0[calc::SLOTS - 1] += 100.0;
         Some(lin.single().map_or_else(|| Atom::Calc(vec![lin]), Atom::Len))
     };
     let [x, y] = place(l)?;
@@ -1717,6 +1717,10 @@ pub fn text(list: &[Atom], current: Option<Color>, gradient: &dyn Fn(&Gradient) 
                     Length::Vh(_) => "vh",
                     Length::Vmin(_) => "vmin",
                     Length::Vmax(_) => "vmax",
+                    Length::Cqw(_) => "cqw",
+                    Length::Cqh(_) => "cqh",
+                    Length::Cqmin(_) => "cqmin",
+                    Length::Cqmax(_) => "cqmax",
                     Length::Calc(_) => "",
                 };
                 out.push_str(&n(crate::grid::len_value(*l)));

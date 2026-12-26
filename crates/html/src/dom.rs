@@ -471,6 +471,8 @@ pub struct Document {
     // The decoded pictures of the `<img>` elements that have one, by `NodeId::index`. See `set_image`.
     css_images: HashMap<u32, Bitmap, BuildHasherDefault<Fnv>>,
     // The decoded pictures of `background-image` and `mask-image`, by the number of their address (`bare_css::urls`). See `set_css_image`.
+    containers: Option<Box<Containers>>,
+    // The size containers and their sizes in the last layout. `None` on a page with none. See `set_containers`.
     user: UserState,
     // What the user points at, presses and focuses: the user action pseudo-classes. See `user`.
     sheet_names: [u32; 3],
@@ -551,7 +553,26 @@ pub enum Mark {
     Ui { el: NodeId },
     /// The picture of the `<img>` `el` came or went (`set_image`).
     Image { el: NodeId },
+    /// The size of the container `el` moved, or it became one or is none now (`set_containers`).
+    Container { el: NodeId },
 }
+
+/// A box with a `container-type`, as `@container` and the units `cqw`, `cqh` see it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerBox {
+    /// The size of the content box.
+    pub w: f32,
+    pub h: f32,
+    /// The sides that a query can ask for: 1 is the width (`inline-size`), 3 is both (`size`).
+    pub axes: u8,
+    /// Its font size, and the font size of the root: what `em` and `rem` mean in a condition.
+    pub em: f32,
+    pub rem: f32,
+    /// `container-name`.
+    pub names: Box<[Box<str>]>,
+}
+
+pub type Containers = HashMap<NodeId, ContainerBox, BuildHasherDefault<Fnv>>;
 
 /// A decoded picture: its size and its pixels, `0xAARRGGBB` not premultiplied. Shared, so that one download serves many elements.
 pub type Bitmap = (u32, u32, Pixels);
@@ -973,6 +994,7 @@ impl Document {
             ui_revision: 0,
             images: HashMap::default(),
             css_images: HashMap::default(),
+            containers: None,
             user: UserState::default(),
             on_name: false,
             sheet_names: [u32::MAX; 3],
@@ -1138,6 +1160,31 @@ impl Document {
         };
         self.revision += 1;
         self.mark(Mark::Image { el });
+    }
+
+    /// Give the containers of the last layout. `true` when one moved: the styles inside it can be others now.
+    pub fn set_containers(&mut self, new: Containers) -> bool {
+        let old = self.containers.take().map_or_else(Containers::default, |c| *c);
+        let mut moved: Vec<NodeId> = new.iter().filter(|(n, b)| old.get(n) != Some(b)).map(|(n, _)| *n).collect();
+        moved.extend(old.keys().filter(|n| !new.contains_key(n)));
+        // In the order of the page: a map has none.
+        moved.sort_unstable_by_key(|n| n.index());
+        self.containers = (!new.is_empty()).then(|| Box::new(new));
+        for &el in &moved {
+            self.revision += 1;
+            self.mark(Mark::Container { el });
+        }
+        !moved.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn has_containers(&self) -> bool {
+        self.containers.is_some()
+    }
+
+    /// The size of the container `el`, see `set_containers`.
+    pub fn container(&self, el: NodeId) -> Option<&ContainerBox> {
+        self.containers.as_ref()?.get(&el)
     }
 
     /// The picture of `el`, see `set_image`. A page with no picture pays one `is_empty` check.

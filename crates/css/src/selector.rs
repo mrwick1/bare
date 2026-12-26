@@ -205,6 +205,8 @@ pub enum Simple {
     Complex(Box<Complex>),
     /// `:host`, `:host(.a)` and `:host-context(.a)`. One variant: an arm for each in `simple_matches` slows every other test.
     Host(Box<Host>),
+    /// Not a selector: the condition of the `@container` around the rule (`container.rs`).
+    Container(std::rc::Rc<crate::container::Query>),
     /// `:has(> .a, .b)`: an element after it or below it matches one relative selector.
     Has(Box<Has>),
 }

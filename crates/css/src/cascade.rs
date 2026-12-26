@@ -542,6 +542,9 @@ pub struct RuleSet {
     motion: Cell<bool>,
     /// The names of the `@keyframes` rules (`has_keyframes`). Their steps are not read: an animation only needs to know that the name exists.
     keyframes: std::collections::HashSet<Box<str>>,
+    /// The `@container` rules around the rule that is added now, and whether the sheets had one (`asks_containers`).
+    within: Vec<Rc<crate::container::Query>>,
+    queries: bool,
     // Boxed on purpose: the field stays one pointer wide, and most sheets have no pending declarations.
     #[allow(clippy::box_collection)]
     pending: Option<Box<HashMap<NodeId, Vec<InputDeclaration>>>>,
@@ -831,7 +834,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new(), within: Vec::new(), queries: false }
     }
 
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
@@ -844,6 +847,17 @@ impl RuleSet {
             }
         }
         !self.keyframes.is_empty() || self.decls.borrow().iter().any(|d| crate::motion::is_motion(d.property))
+    }
+
+    fn view(&self) -> Cell<calc::View> {
+        let (w, h) = self.viewport;
+        Cell::new((w, h, w, h))
+    }
+
+    /// Can a style depend on the size of a container (`@container`, `cqw`)? Then the host gives the sizes of the layout to the document
+    /// (`Document::set_containers`) and styles again until they stay. `false` for almost every page.
+    pub fn asks_containers(&self) -> bool {
+        self.queries || crate::values::CONTAINER_UNITS.get()
     }
 
     pub fn has_keyframes(&self, name: &str) -> bool {
@@ -883,7 +897,7 @@ impl RuleSet {
                 Mark::Link { parent, .. } | Mark::Unlink { parent, .. } => Some(parent),
                 Mark::Text { node } => doc.parent(node),
                 Mark::Attr { el, .. } | Mark::Ui { el } => doc.parent(el),
-                Mark::Image { .. } => None,
+                Mark::Image { .. } | Mark::Container { .. } => None,
             };
             out.extend(std::iter::successors(at, |&n| doc.parent_or_host(n)).filter(|&n| matches!(*doc.data(n), NodeData::Element { .. })).map(|n| (n, false)));
         }
@@ -957,6 +971,8 @@ impl RuleSet {
             Mark::Ui { .. } => {}
             // The size of the picture is in the hints of the element.
             Mark::Image { el } => Scopes::at(Scope::Own, el, doc, out),
+            // The conditions and the units of what is inside read it.
+            Mark::Container { el } => out.push((el, true)),
         }
         true
     }
@@ -1137,7 +1153,7 @@ impl RuleSet {
     }
 
     /// Add the rules. A `@media` or `@supports` block that says yes adds the rules inside it, and so does a `@layer` block (in its layer). Other at-rules add nothing:
-    /// `@import` is for the app (see `imports`), and `@container` waits for layout.
+    /// `@import` is for the app (see `imports`) and `@container` becomes a test of the selector (`container.rs`).
     /// `scope` is the root of the shadow tree that the sheet belongs to, or 0 for the document.
     // Recursive walker; a context struct would add a copy per nested rule.
     #[allow(clippy::too_many_arguments)]
@@ -1183,6 +1199,15 @@ impl RuleSet {
                         continue;
                     }
                     let AtBody::Rules(inner) = at.body else { continue };
+                    if &*at.name == "container" && depth < 32 {
+                        if let Some(q) = crate::container::Query::parse(at.prelude) {
+                            self.queries = true;
+                            self.within.push(Rc::new(q));
+                            self.add_rules(doc, inner, origin, layer, scope, depth + 1, None);
+                            self.within.pop();
+                        }
+                        continue;
+                    }
                     let yes = match &*at.name {
                         "media" => at_rules::media_matches(at.prelude, self.viewport),
                         "supports" => at_rules::supports_matches(doc, at.prelude),
@@ -1242,6 +1267,7 @@ impl RuleSet {
             }
             selector.compounds[0].simples.pop();
         }
+        selector.compounds[0].simples.extend(self.within.iter().cloned().map(Simple::Container));
         self.user |= crate::selector::user_flags(&selector);
         self.scopes.add(&selector);
         self.reach.take();
@@ -1405,7 +1431,7 @@ impl RuleSet {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
         let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
-        let mut cx = Cx { viewport: self.viewport, root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)) };
+        let mut cx = Cx { view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)) };
         let style_atom = doc.find_atom("style");
         let hints = crate::hints::Hints::new(doc);
         let mut filter = AncestorFilter::new(TRACK);
@@ -1446,6 +1472,7 @@ impl RuleSet {
                     let inline = style_atom.and_then(|a| doc.attr(node, a));
                     let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
                     let hint = hints.as_ref().and_then(|h| h.of(doc, node));
+                    cx.enter(doc, node);
                     let id = self.style_of::<PENDING>(&mut styles, &mut memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
                     styles.of_node[node.index()] = id;
                     let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
@@ -1608,6 +1635,7 @@ impl RuleSet {
                 let inline = style_atom.and_then(|a| doc.attr(node, a));
                 let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
                 let hint = hints.as_ref().and_then(|h| h.of(doc, node));
+                cx.enter(doc, node);
                 let id = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
                 if Some(node) == html && styles.styles[id as usize].px(Property::FontSize) != k.rem {
                     // `rem` changes: the cache of the cascade does not see it. The root element is the first root, so no node has a new style yet.
@@ -1680,7 +1708,8 @@ impl RuleSet {
 
     fn kept_cx_in(&self, styles: &mut Styles, k: &mut StyleKeep, layer_order: Vec<u32>) -> Cx<'_> {
         Cx {
-            viewport: self.viewport,
+            view: self.view(),
+            boxed: Cell::new(false),
             root_font_size: k.rem,
             layer_order,
             declared: &self.side,
@@ -1768,6 +1797,7 @@ impl RuleSet {
             let inline = style_atom.and_then(|a| doc.attr(node, a));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
             let hint = hints.as_ref().and_then(|h| h.of(doc, node));
+            cx.enter(doc, node);
             parent = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
             filter.add_element(doc, node);
         }
@@ -1825,6 +1855,7 @@ impl RuleSet {
             let inline = style_atom.and_then(|a| doc.attr(node, a));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
             let hint = hints.and_then(|h| h.of(doc, node));
+            cx.enter(doc, node);
             parent = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
             styles.of_node[node.index()] = parent;
             if doc.parent(node) == Some(doc.root()) {
@@ -2008,6 +2039,7 @@ impl RuleSet {
         }
         let mut k = styles.kept.take()?;
         let cx = self.kept_cx(styles, &mut k);
+        cx.enter(doc, el);
         let id = if self.pending.is_some() { self.style_of::<true>(styles, &mut k.memo, parent, &matched, (None, None), &cx, None) } else { self.style_of::<false>(styles, &mut k.memo, parent, &matched, (None, None), &cx, None) };
         Self::put_back(cx, styles, k);
         Some(styles.styles[id as usize].clone())
@@ -2023,7 +2055,8 @@ impl RuleSet {
         if let Some(h) = hint {
             key = h.bytes().fold(key, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         }
-        if inline.is_none() {
+        let shared = inline.is_none() && !cx.boxed.get();
+        if shared {
             let found = memo.cache.get(&key).and_then(|list| list.iter().find(|c| c.parent == parent && *c.rules == *matched && c.hint.as_deref() == hint));
             if let Some(found) = found {
                 return found.style;
@@ -2053,7 +2086,7 @@ impl RuleSet {
             memo.by_hash.entry(hash).or_default().push(id);
             id
         });
-        if inline.is_none() {
+        if shared {
             memo.cache.entry(key).or_default().push(CacheEntry { parent, rules: matched.into(), hint: hint.map(Into::into), style: id });
         }
         id
@@ -2390,10 +2423,10 @@ impl RuleSet {
                 Value::Length(Length::Calc(i)) => {
                     let lin = cx.linear(i);
                     let (x, pct) = if calc::is_tree(lin) {
-                        let m = cx.expr(i).map(&|l: &Linear| [l.to_px(fs, cx.root_font_size, cx.viewport), l.pct()]);
+                        let m = cx.expr(i).map(&|l: &Linear| [l.to_px(fs, cx.root_font_size, cx.view.get()), l.pct()]);
                         if m.any(&|l| l[1] != 0.0) { (f32::NAN, 0.0) } else { (m.eval(&|l| l[0]), 0.0) }
                     } else {
-                        (lin.to_px(fs, cx.root_font_size, cx.viewport), lin.pct())
+                        (lin.to_px(fs, cx.root_font_size, cx.view.get()), lin.pct())
                     };
                     match (x, pct) {
                         (x, _) if x.is_nan() => initial(p),
@@ -2413,9 +2446,9 @@ impl RuleSet {
                             &|list| {
                                 if calc::is_tree(list[0]) {
                                     let m = calc::decode(&|i| list[i], 0).0;
-                                    return (m.eval(&|l: &Linear| l.to_px(fs, cx.root_font_size, cx.viewport)), 0.0);
+                                    return (m.eval(&|l: &Linear| l.to_px(fs, cx.root_font_size, cx.view.get())), 0.0);
                                 }
-                                (list[0].to_px(fs, cx.root_font_size, cx.viewport), list[0].pct())
+                                (list[0].to_px(fs, cx.root_font_size, cx.view.get()), list[0].pct())
                             },
                             current,
                         );
@@ -2525,7 +2558,10 @@ pub(crate) fn hash_values(mut h: u64, values: &[Value]) -> u64 {
 type Merges = HashMap<(u32, Vec<u32>), u32, BuildHasherDefault<Fnv>>;
 
 struct Cx<'a> {
-    viewport: (f32, f32),
+    /// The window, and the container of the element that is computed now.
+    view: Cell<calc::View>,
+    /// The document has containers: a style can depend on the place of the element, so it is not found by its rules (`style_of`).
+    boxed: Cell<bool>,
     /// The font size of the `html` element, for `rem`. 16 until we know it.
     root_font_size: f32,
     /// The `calc()` of the style sheets (`RuleSet::calcs`).
@@ -2555,6 +2591,17 @@ struct Computed {
 }
 
 impl Cx<'_> {
+    /// The next style is the one of `el`.
+    #[inline(always)]
+    fn enter(&self, doc: &Document, el: NodeId) {
+        if doc.has_containers() {
+            self.boxed.set(true);
+            let (w, h, ..) = self.view.get();
+            let (cw, ch) = crate::container::units(doc, el, (w, h));
+            self.view.set((w, h, cw, ch));
+        }
+    }
+
     /// How many `calc()`, `var()` and grid lists the style sheets have: the numbers of the ones of the `style=""` attribute start there.
     fn declared_len(&self) -> (u32, u32, u32) {
         let d = self.declared.borrow();
@@ -2861,6 +2908,11 @@ fn has_part(doc: &Document, node: NodeId, style: &ComputedStyle, which: u8) -> b
 }
 
 impl Styles {
+    /// Does a style have a value of these groups (`rare::groups`)?
+    pub fn any(&self, groups: u32) -> bool {
+        self.styles.iter().any(|s| s.has(groups))
+    }
+
     /// The style of the `::before` (`selector::BEFORE`) or `::after` (`AFTER`) box of `el`. `None` when it makes no box: no rule, a
     /// `content` of `normal` or `none`, or `display: none`.
     pub fn generated(&self, el: NodeId, which: u8) -> Option<&ComputedStyle> {
@@ -3564,7 +3616,7 @@ fn start() -> &'static [Value; Property::CORE] {
 #[cold]
 #[inline(never)]
 fn font_size_math(i: u32, parent_size: f32, cx: &Cx<'_>) -> f32 {
-    cx.expr(i).eval(&|l: &Linear| l.to_px(parent_size, cx.root_font_size, cx.viewport) + l.pct() * parent_size / 100.0)
+    cx.expr(i).eval(&|l: &Linear| l.to_px(parent_size, cx.root_font_size, cx.view.get()) + l.pct() * parent_size / 100.0)
 }
 
 /// The font size of the element, in pixels. It is first, because `em` in the other properties needs it.
@@ -3582,7 +3634,7 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
             if calc::is_tree(lin) {
                 return font_size_math(i, parent_size, cx);
             }
-            lin.to_px(parent_size, cx.root_font_size, cx.viewport) + lin.pct() * parent_size / 100.0
+            lin.to_px(parent_size, cx.root_font_size, cx.view.get()) + lin.pct() * parent_size / 100.0
         }
         Some(Value::Length(l)) => length_to_px(l, parent_size, cx),
         _ => parent_size,
@@ -3591,7 +3643,7 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
 
 /// A length in pixels, for a length that is not a percent. `em` is a multiple of `font_size`.
 fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
-    let (w, h) = cx.viewport;
+    let (w, h, cw, ch) = cx.view.get();
     match l {
         Length::Px(x) => x,
         Length::Em(x) => x * font_size,
@@ -3600,6 +3652,10 @@ fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
         Length::Vh(x) => x * h / 100.0,
         Length::Vmin(x) => x * w.min(h) / 100.0,
         Length::Vmax(x) => x * w.max(h) / 100.0,
+        Length::Cqw(x) => x * cw / 100.0,
+        Length::Cqh(x) => x * ch / 100.0,
+        Length::Cqmin(x) => x * cw.min(ch) / 100.0,
+        Length::Cqmax(x) => x * cw.max(ch) / 100.0,
         Length::Percent(x) => x,
         // Callers keep a percent as a percent, and they do the `calc()` themselves. This is not reached for them.
         Length::Calc(_) => 0.0,
@@ -3709,7 +3765,7 @@ fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &Co
 #[cold]
 #[inline(never)]
 fn resolve_math(p: Property, i: u32, fs: f32, cx: &Cx<'_>) -> Value {
-    let m = cx.expr(i).map(&|l: &Linear| [l.to_px(fs, cx.root_font_size, cx.viewport), l.pct()]);
+    let m = cx.expr(i).map(&|l: &Linear| [l.to_px(fs, cx.root_font_size, cx.view.get()), l.pct()]);
     if p == Property::LineHeight || !m.any(&|l| l[1] != 0.0) {
         Value::Length(Length::Px(m.eval(&|l| l[0] + l[1] * fs / 100.0)))
     } else {
@@ -3732,7 +3788,7 @@ fn resolve(p: Property, v: Value, out: &[Value; Property::CORE], parent: &Comput
             if calc::is_tree(lin) {
                 return resolve_math(p, i, fs, cx);
             }
-            let (x, pct) = (lin.to_px(fs, cx.root_font_size, cx.viewport), lin.pct());
+            let (x, pct) = (lin.to_px(fs, cx.root_font_size, cx.view.get()), lin.pct());
             if p == Property::LineHeight {
                 px(x + pct * fs / 100.0)
             } else if pct == 0.0 {
@@ -4799,7 +4855,6 @@ mod tests {
                 "@media screen { @supports (color: nonsense) { p { color: red } } }",
                 false,
             ),
-            ("@container (min-width: 1px) { p { color: red } }", false),
             (
                 "@font-face { color: red } @keyframes k { from { color: red } }",
                 false,

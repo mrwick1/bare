@@ -76,7 +76,7 @@
 //! `:` is an empty declaration (CSSOM). The values are read live. No layout runs for a pseudo-element.
 //!
 //! Not done: `document.styleSheets` does not exist (when it does, a pending sheet must not be in it, as in Chrome), no cache of `Styles` between reads (each read costs one pass over the document), no rule-based `getComputedStyle` of a
-//! pseudo-element other than `::before` and `::after` (see above), no `@container`, `@import` inside a supplied part (the embedder flattens), `<style disabled>`.
+//! pseudo-element other than `::before` and `::after` (see above), `@import` inside a supplied part (the embedder flattens), `<style disabled>`.
 
 use crate::eng::{Eng, Fault, Ops};
 use crate::browser_sources::Roots;
@@ -96,6 +96,9 @@ use crate::js_limits::LimitKind;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::collections::HashMap;
+
+/// The most layouts for the sizes of the containers. Each one settles at least one more level of containers in containers.
+pub(crate) const CONTAINER_ROUNDS: usize = 8;
 
 /// Bounds of the computed-style module (see the header). Each is checked before the thing grows.
 #[derive(Clone, Copy, Debug)]
@@ -617,6 +620,18 @@ impl<E: Eng> Dom<E> {
         self.cascade_for(it, None)
     }
 
+    /// Does a rule of the last cascade read the size of a container (`RuleSet::asks_containers`)?
+    pub(crate) fn asks_containers(&self) -> bool {
+        self.computed.cache.borrow().as_ref().is_some_and(|b| b.rules.asks_containers())
+    }
+
+    /// Give the document the containers of `layout`, made with `styles`. `true` when one moved: the page needs its styles again.
+    pub(crate) fn contain(&self, styles: &Styles, layout: &bare_layout::fragment::Layout) -> bool {
+        let mut doc = self.doc.borrow_mut();
+        let new = bare_layout::containers::of(&doc, styles, layout);
+        doc.set_containers(new)
+    }
+
     /// `cascade_now` for a window frame: the styles keep what `restyle_frame` needs (`RuleSet::compute_kept`).
     pub(crate) fn cascade_frame(&self, it: &mut E::Vm) -> R<E, Rc<Styles>> {
         self.cascade_with(it, None, true)
@@ -645,7 +660,17 @@ impl<E: Eng> Dom<E> {
     }
 
     fn cascade_with(&self, it: &mut E::Vm, want: Option<NodeId>, keep: bool) -> R<E, Rc<Styles>> {
-        let styles = self.cascade_inner(it, want, keep, None)?;
+        let mut styles = self.cascade_inner(it, want, keep, None)?;
+        // The rules read the sizes of the containers: lay out and style again until they stay. A window frame does it with its own layout.
+        if want.is_none() && !keep && self.asks_containers() {
+            for _ in 0..CONTAINER_ROUNDS {
+                let lay = self.layout_shared(it, &styles)?;
+                if !self.contain(&styles, &lay.layout) {
+                    break;
+                }
+                styles = self.cascade_inner(it, None, false, None)?;
+            }
+        }
         if want.is_none() {
             let key = self.motion_key();
             // A cascade that the last one answered again has nothing new to show.
@@ -660,6 +685,9 @@ impl<E: Eng> Dom<E> {
     /// the chain cannot be used), else only the elements from the root down to `el` (`Styles::partial`).
     fn cascade_lazy(&self, it: &mut E::Vm, el: NodeId) -> R<E, Rc<Styles>> {
         let styles = self.cascade_inner(it, None, false, Some(el))?;
+        if self.asks_containers() {
+            return self.cascade_now(it);
+        }
         if !styles.partial() {
             let key = self.motion_key();
             if self.motion_key_changed(key) {
@@ -1287,7 +1315,7 @@ fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::
             }
             Mark::Text { node } => doc.parent(node).is_some_and(sheet),
             Mark::Attr { el, .. } => sheet(el),
-            Mark::Ui { .. } | Mark::Image { .. } => false,
+            Mark::Ui { .. } | Mark::Image { .. } | Mark::Container { .. } => false,
         };
         if touched || !rules.roots(doc, m, &mut roots) {
             return Ok(None);

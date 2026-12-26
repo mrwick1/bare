@@ -502,6 +502,11 @@ pub enum Length {
     /// 1% of the smaller side of the window, and of the larger side.
     Vmin(f32),
     Vmax(f32),
+    /// 1% of the width and of the height of the container (`container.rs`), and of its smaller and larger side.
+    Cqw(f32),
+    Cqh(f32),
+    Cqmin(f32),
+    Cqmax(f32),
     /// A `calc()` that mixes units, like `100% - 20px`. The number is the place of its `Linear` in a list. In a declared value
     /// that is the list that `parse_declaration` fills. In a computed value it is the list of the `Styles`: a pair of pixels and percent.
     /// A `min()`, `max()` or `clamp()` is also a `Calc`: its place holds a tree (`calc::encode`, `calc::flatten`), and the first entry has NaN pixels.
@@ -1196,20 +1201,7 @@ pub(crate) fn read_linear(name: &str, tokens: &mut Tokens<'_>) -> Option<Linear>
         Part::Percent(p) => Length::Percent(p),
         _ => return None,
     };
-    let mut out = [0.0; 8];
-    let (slot, x) = match length {
-        Length::Px(x) => (0, x),
-        Length::Em(x) => (1, x),
-        Length::Rem(x) => (2, x),
-        Length::Vw(x) => (3, x),
-        Length::Vh(x) => (4, x),
-        Length::Vmin(x) => (5, x),
-        Length::Vmax(x) => (6, x),
-        Length::Percent(x) => (7, x),
-        Length::Calc(_) => return None,
-    };
-    out[slot] = x;
-    Some(Linear(out))
+    (!matches!(length, Length::Calc(_))).then(|| Linear::from_length(length))
 }
 
 /// `linear-gradient`, `radial-gradient`, `conic-gradient`, their `repeating-` forms, and `image-set`.
@@ -1254,6 +1246,25 @@ fn ident(name: &str) -> Part {
     Color::named(lower).map_or(Part::Other, Part::Color)
 }
 
+thread_local! {
+    /// Did a style sheet of this thread have a container unit? Then the styles can need the sizes of a layout (`container.rs`).
+    pub static CONTAINER_UNITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cold]
+fn container_length(value: f32, unit: &str) -> Option<Length> {
+    // The inline axis is the width: the container units do not follow `writing-mode`.
+    let make = match &*unit.to_ascii_lowercase() {
+        "cqw" | "cqi" => Length::Cqw,
+        "cqh" | "cqb" => Length::Cqh,
+        "cqmin" => Length::Cqmin,
+        "cqmax" => Length::Cqmax,
+        _ => return None,
+    };
+    CONTAINER_UNITS.set(true);
+    Some(make(value))
+}
+
 /// A number with a unit. `None` for a unit that we do not know.
 pub(crate) fn length(value: f32, unit: &str) -> Option<Length> {
     // 96 px in an inch: this is fixed by the CSS standard, for every screen.
@@ -1273,6 +1284,8 @@ pub(crate) fn length(value: f32, unit: &str) -> Option<Length> {
         Some(Length::Vmin(value))
     } else if is("vmax") {
         Some(Length::Vmax(value))
+    } else if unit.len() > 2 && unit.as_bytes()[..2].eq_ignore_ascii_case(b"cq") {
+        container_length(value, unit)
     } else if is("pt") {
         px(96.0 / 72.0)
     } else if is("pc") {
@@ -1773,7 +1786,7 @@ fn image(part: Part) -> Option<Value> {
 /// A length or percent that is not negative (`0` is a length).
 fn non_negative(part: Part) -> Option<Length> {
     match part {
-        Part::Length(Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v)) if v < 0.0 => Option::None,
+        Part::Length(Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v)) if v < 0.0 => Option::None,
         Part::Length(l) => Some(l),
         Part::Percent(p) if p >= 0.0 => Some(Length::Percent(p)),
         Part::Number { value: 0.0, .. } => Some(Length::Px(0.0)),
@@ -2092,7 +2105,7 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
     // A length that is not negative.
     let positive = |part: Part| {
         length(part).filter(|l| match *l {
-            Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Percent(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) => v >= 0.0,
+            Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Percent(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v) => v >= 0.0,
             Length::Calc(_) => true,
         })
     };

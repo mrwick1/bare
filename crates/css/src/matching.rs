@@ -217,6 +217,7 @@ fn simple_matches(doc: &Document, el: NodeId, simple: &Simple) -> bool {
         Simple::Not(args) => !args.iter().any(|simples| compound_matches(doc, el, simples)),
         Simple::Complex(c) => complex_matches(doc, el, c),
         Simple::Has(h) => has_matches(doc, el, h),
+        Simple::Container(q) => q.matches(doc, el),
     }
 }
 

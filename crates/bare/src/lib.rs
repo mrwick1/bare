@@ -630,6 +630,8 @@ mod browser_geom_tests;
 #[cfg(test)]
 mod browser_computed_tests;
 #[cfg(test)]
+mod browser_container_tests;
+#[cfg(test)]
 mod browser_computed_chain_tests;
 #[cfg(test)]
 mod browser_computed_radius_tests;

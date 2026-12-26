@@ -10,7 +10,7 @@
 //! - `@supports`: `(property: value)`, `selector(...)`, `not`, `and`, `or`, and groups in `( )`.
 //! - `@import`: the address, `layer`, `supports(...)` and a media query.
 //!
-//! Left out: `@container` (it needs the size of a box, so it waits for layout), and a `@layer` statement before an `@import` (it comes after the layers of the imports).
+//! Left out: a `@layer` statement before an `@import` (it comes after the layers of the imports).
 //!
 //! The window is the one the caller gives. The page is a screen with a mouse, unless the thread has other `Prefs`. `em` is 16 pixels.
 
