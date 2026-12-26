@@ -44,7 +44,7 @@ impl<'a> Fc<'a> {
         }
         self.inline.push(code);
         self.funcs.push(id);
-        self.children.push(Child { id, chain: self.cur_ctx.clone(), self_name: false, name: None, ready: Some(self.inline.len() as u32 - 1) });
+        self.children.push(Child { id, chain: self.cur_ctx.clone(), self_name: false, name: None, ready: Some(self.inline.len() as u32 - 1), text: None });
         if self.funcs.len() > u16::MAX as usize {
             return Err(CompileError::Limit("more than 65,535 child functions"));
         }
@@ -137,11 +137,14 @@ impl<'a> Fc<'a> {
         match elems.iter().find(|e| is_ctor(e)).map(|e| e.kind) {
             Some(ElemKind::Method(f)) => {
                 let i = self.child(f, false, cname.clone())?;
+                self.children[i as usize].text = Some((c.span.start, c.span.end));
                 self.op(Op::Closure, ctor, i, 0);
                 self.set_live(ctor);
             }
             _ => {
-                self.op(Op::DefaultCtor, ctor, sup.is_some() as u32, 0);
+                // The span of the class, for `toString`. A function with too many numbers for the operand goes without.
+                let span = self.number(c.span.start as f64 * SPAN_END + c.span.end as f64) + 1;
+                self.op(Op::DefaultCtor, ctor, sup.is_some() as u32, if span <= u16::MAX as u32 { span } else { 0 });
                 self.set_live(ctor);
                 if let Some(n) = &cname {
                     let t = self.alloc();

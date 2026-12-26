@@ -9,6 +9,9 @@
 pub const NOT_READY: &str = "the new JavaScript engine (bare-vex) cannot run scripts yet; use BARE_JS_EXEC=tree, auto or byte";
 
 
+/// A page script that starts with this text is a part of the host: its functions print as `[native code]`. `browser_shims.rs` puts it there.
+pub const NATIVE_SOURCE: &str = "/*[native code]*/";
+
 mod error_names;
 #[allow(unsafe_code)]
 mod error_stack;

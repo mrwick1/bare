@@ -5,7 +5,8 @@
 //! `speechSynthesis` and the `SpeechSynthesis*` interfaces (`shims/speech.js`, no voices),
 //! `WritableStream`, `TransformStream`, `TextDecoderStream`, `TextEncoderStream`, `ByteLengthQueuingStrategy`, `CountQueuingStrategy` and `ReadableStream.prototype.pipeTo` and `pipeThrough`
 //! (`shims/streams.js`), `CompressionStream` and `DecompressionStream` (`shims/compression.js`, with the native `codec` here), `DataTransfer`, `DataTransferItem`, `DataTransferItemList` and `ClipboardEvent`
-//! (`shims/clipboard.js`; the copy, cut and paste keys use it, see `browser_ui/clipboard.rs`).
+//! (`shims/clipboard.js`; the copy, cut and paste keys use it, see `browser_ui/clipboard.rs`),
+//! `UIEvent` and `WheelEvent` (`shims/uievent.js`).
 //!
 //! A read of the name finds nothing, so the heap asks the host once (`Heap::browser_name`, `browser_handlers::lazy_key`). The host runs the
 //! source as an indirect eval; the source defines the globals itself. A realm that never reads the names pays nothing: no object, no
@@ -20,23 +21,31 @@ use crate::browser::*;
 use crate::browser_scoped::*;
 use bare_js_api::{Args, HostFn, Local, Type};
 
+/// The source of a shim. Its functions print as `[native code]`, as those of a browser do.
+macro_rules! shim {
+    ($file:literal) => {
+        concat!("/*[native code]*/", include_str!($file))
+    };
+}
+
 /// `(names that ask for it, the global that the source defines first, source)`.
-const SHIMS: [(&[&str], &str, &str); 15] = [
-    (&["animate", "Animation", "getAnimations"], "Animation", include_str!("shims/animation.js")),
-    (&["Path2D"], "Path2D", include_str!("shims/path2d.js")),
-    (&["EventSource"], "EventSource", include_str!("shims/eventsource.js")),
-    (&["WebSocket", "CloseEvent"], "WebSocket", include_str!("shims/websocket.js")),
-    (&["FileReader"], "FileReader", include_str!("shims/filereader.js")),
-    (&["FileReaderSync"], "FileReaderSync", include_str!("shims/filereadersync.js")),
-    (&["speechSynthesis", "SpeechSynthesis", "SpeechSynthesisUtterance", "SpeechSynthesisEvent", "SpeechSynthesisErrorEvent"], "speechSynthesis", include_str!("shims/speech.js")),
-    (&["indexedDB"], "indexedDB", include_str!("shims/idb.js")),
-    (&STREAM_NAMES, "WritableStream", include_str!("shims/streams.js")),
-    (&["CompressionStream", "DecompressionStream"], "CompressionStream", include_str!("shims/compression.js")),
-    (&["caches", "CacheStorage", "Cache"], "caches", include_str!("shims/caches.js")),
-    (&["DataTransfer", "DataTransferItem", "DataTransferItemList", "ClipboardEvent", "DragEvent"], "DataTransfer", include_str!("shims/clipboard.js")),
-    (&["Touch", "TouchEvent"], "TouchEvent", include_str!("shims/touch.js")),
-    (&["Geolocation", "GeolocationPosition", "GeolocationCoordinates", "GeolocationPositionError"], "Geolocation", include_str!("shims/geolocation.js")),
-    (&WEBRTC_NAMES, "RTCPeerConnection", include_str!("shims/webrtc.js")),
+const SHIMS: [(&[&str], &str, &str); 16] = [
+    (&["animate", "Animation", "getAnimations"], "Animation", shim!("shims/animation.js")),
+    (&["Path2D"], "Path2D", shim!("shims/path2d.js")),
+    (&["EventSource"], "EventSource", shim!("shims/eventsource.js")),
+    (&["WebSocket", "CloseEvent"], "WebSocket", shim!("shims/websocket.js")),
+    (&["FileReader"], "FileReader", shim!("shims/filereader.js")),
+    (&["FileReaderSync"], "FileReaderSync", shim!("shims/filereadersync.js")),
+    (&["speechSynthesis", "SpeechSynthesis", "SpeechSynthesisUtterance", "SpeechSynthesisEvent", "SpeechSynthesisErrorEvent"], "speechSynthesis", shim!("shims/speech.js")),
+    (&["indexedDB"], "indexedDB", shim!("shims/idb.js")),
+    (&STREAM_NAMES, "WritableStream", shim!("shims/streams.js")),
+    (&["CompressionStream", "DecompressionStream"], "CompressionStream", shim!("shims/compression.js")),
+    (&["caches", "CacheStorage", "Cache"], "caches", shim!("shims/caches.js")),
+    (&["DataTransfer", "DataTransferItem", "DataTransferItemList", "ClipboardEvent", "DragEvent"], "DataTransfer", shim!("shims/clipboard.js")),
+    (&["UIEvent", "WheelEvent"], "UIEvent", shim!("shims/uievent.js")),
+    (&["Touch", "TouchEvent"], "TouchEvent", shim!("shims/touch.js")),
+    (&["Geolocation", "GeolocationPosition", "GeolocationCoordinates", "GeolocationPositionError"], "Geolocation", shim!("shims/geolocation.js")),
+    (&WEBRTC_NAMES, "RTCPeerConnection", shim!("shims/webrtc.js")),
 ];
 
 /// The globals of `shims/webrtc.js`, with `BARE_WEBRTC=1` only (`browser_webrtc.rs`).
