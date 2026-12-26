@@ -17,7 +17,7 @@ Order against other tasks. The scheduler has one queue ordered by (due time, seq
 `tasks` (the queue of `task`) holds one entry for each pending message. It is short: one entry for each transaction that waits to commit, plus one step task for each transaction that runs a long batch. `Array.prototype.shift` on it is cheap for the chains here.
 
 ## Numbers
-Machine: this box, idle for the instruction counts. Pages: `~/.cache/10wh/probe/p/idbtx_N.html` (N transactions in a chain, one `put` each). 3 runs each. Instructions are identical in the 3 runs (spread under 0.1%).
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds, so wall times are upper bounds. Pages: `~/.cache/10wh/probe/p/idbtx_N.html` (N transactions in a chain, one `put` each). 3 runs each. Instructions are identical in the 3 runs (spread under 0.1%).
 
 | Page | Before wall | After wall | Before instr | After instr | Before CPU | After CPU |
 |---|---|---|---|---|---|---|
