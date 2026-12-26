@@ -7,7 +7,7 @@
 //! <profile>/local.bin      the `localStorage` items of all origins
 //! <profile>/permissions.bin the permission decisions of all origins (`browser_notification.rs`)
 //! <profile>/sw.bin        the service worker registrations with an active worker, and their script text (`sw_hub.rs`)
-//! <profile>/caches.bin    the Cache API caches of all origins (`cache_store.rs`)
+//! <profile>/caches/*.log   the Cache API log of each origin (`cache_log.rs`); an old `caches.bin` is split into these at the first use
 //! <profile>/idb/*.log      the IndexedDB log of each origin (`browser_idb_log.rs`)
 //! <profile>/session.bin    the tabs of the window (`shell.rs`), for a restore after a restart or a crash
 //! <profile>/bookmarks.bin  the bookmarks: URL and title of each
@@ -18,7 +18,7 @@
 //! local   = u32 origins, (str origin, u32 items, (str key, str value)*)*
 //! perms   = u32 count, (str origin, str name, u8 decision)*      decision: 1 granted, 2 denied
 //! sw      = u32 count, (str scope, str script URL, u8 updateViaCache, u8 module, str script text)*
-//! caches  = u32 count, (str origin, str name, u32 entries, entry*)*
+//! caches  = the old `caches.bin` only: u32 count, (str origin, str name, u32 entries, entry*)*
 //! entry   = str URL, pairs vary, u16 status, str status text, pairs headers, bytes body, str response URL
 //! pairs   = u32 count, (str name, str value)*
 //! session = u32 current tab, pairs of (URL, tab name)

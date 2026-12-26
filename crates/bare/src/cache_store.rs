@@ -1,6 +1,6 @@
 //! The Cache API store of a session (`caches`, step 6 of `docs/internal/design-service-workers.md`). It holds data only, no heap
 //! object: the caches of each origin, in creation order, and the entries of each cache, in insertion order. Pages, dedicated workers
-//! on a thread and service workers of the session share it (`WebStorage`). A profile keeps it in `caches.bin` (`profile.rs`).
+//! on a thread and service workers of the session share it (`WebStorage`). A profile keeps it in a log for each origin (`cache_log.rs`): an origin is read at its first use, and a body stays in the file until a `match`.
 //! `shims/caches.js` is the realm side; `browser_caches.rs` is the native op.
 //!
 //! - An entry is a GET request (its URL with no fragment, and the request headers that its response's `Vary` names) and a response

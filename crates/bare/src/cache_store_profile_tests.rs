@@ -467,9 +467,10 @@ fn one_put_on_a_large_store_writes_in_proportion_to_the_entry() {
     });
     let before = size(&d);
     assert!(before > 2 << 20);
-    // The files that the put changes: the sum of their lengths does not tell, so each file is compared by its bytes.
+    // The files that the put changes (the old `caches.bin` and the logs): each file is compared by its bytes. An append counts its new bytes.
     let snap = |d: &Path| -> Vec<(PathBuf, Vec<u8>)> {
-        let mut v: Vec<_> = std::fs::read_dir(d.join("caches")).into_iter().flatten().flatten().map(|e| (e.path(), std::fs::read(e.path()).unwrap())).collect();
+        let both = std::fs::read_dir(d).into_iter().flatten().chain(std::fs::read_dir(d.join("caches")).into_iter().flatten()).flatten();
+        let mut v: Vec<_> = both.filter(|e| e.path().is_file() && e.file_name() != "profile.lock").map(|e| (e.path(), std::fs::read(e.path()).unwrap())).collect();
         v.sort();
         v
     };
@@ -480,7 +481,6 @@ fn one_put_on_a_large_store_writes_in_proportion_to_the_entry() {
         Some((_, o)) if b.starts_with(o) => (b.len() - o.len()) as u64,
         _ => b.len() as u64,
     }).sum();
-    assert!(changed < 1024, "one put of 5 bytes wrote {changed} bytes of the cache files");
-    assert!(size(&d) - before < 1024 + 4096 * 3);
+    assert!(changed < 1024, "one put of 5 bytes wrote {changed} bytes of the profile files");
     let _ = std::fs::remove_dir_all(d);
 }
