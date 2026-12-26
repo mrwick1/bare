@@ -220,9 +220,9 @@ log tests fail as they must (no log). `one_put_on_a_large_store...` was not run 
 
 ## Not tested
 
-- A real power cut. The cut at every byte, the CRC rules and the `fsync` order are tested; the disk is not.
+- A real power cut. The stops are modeled (see Round 2); the disk is not. A file system that keeps the size but loses the data is
+  modeled with zeros; one that reorders unsynced writes is modeled by zeros at any byte of a write, with the later bytes kept.
 - Compaction of an origin above 4 MiB during a long session (it waits for the end of the session by design).
-- A profile that an older bare opens after the upgrade (the text above comes from the code).
 - The cost matrix rows (`cost_matrix.sh`): the task names none; the change is in storage code, not in Vex.
 - Windows: `sync_dir` does nothing there; `read_at` is the one of the IndexedDB log.
 - Bodies above 4 GiB (the format has a `u32` length for a body, as the old file had).
@@ -234,3 +234,91 @@ log tests fail as they must (no log). `one_put_on_a_large_store...` was not run 
 - The first `match` in a 690-entry cache costs about 20 Minstr more than a match in a 16-entry cache: the replay of the meta data and
   the check of the last frame, which holds up to one second of puts.
 - `Profile::load()` and `StorageState::caches` keep the full-copy API for tests.
+
+## Round 2: risk of the file format
+
+Goal: bring the risk of the new profile files down. Method: a test hook, compatibility runs with the older bare, failure runs, a random run.
+
+### The hook and the crash test
+
+`cache_log.rs` has a `#[cfg(test)]` hook that sees each file operation (create, set_len, write, sync_data, sync_all, rename,
+remove, sync_dir) and can fail it. The release build has no hook. `cache_log_crash_tests.rs` records a scenario (9 steps: puts, a
+replace, a delete of an entry, a delete of a cache, four puts of 600 KB of one URL that end in a compaction, a put after it) with a
+copy of the profile folder before each operation. Then:
+
+- each copy (a stop between two operations) must open with the state before or after the flush that it cuts, and the log must take a
+  new write and give it back;
+- for each append (first write to `sync_data`) the region of new bytes is cut at a byte, filled with zeros from a byte to its end (the
+  later bytes are lost, or the size is kept and the data is not), and one byte is flipped. Small regions: every byte. Large regions:
+  the first and last bytes and ten between;
+- the same for the upgrade of `caches.bin` (its stops: temporary file, rename of each log, directory syncs, removal of the old file);
+- each file operation fails once (EIO), in the log scenario and in the upgrade: the flush gives an error or goes on, the disk holds
+  the state before or after, a new flush writes the state, and a reopen holds everything.
+
+Each origin has its own log, so a stop between two origins gives the state after for one and before for the other. That is a
+valid state: no page sees two origins.
+
+Result: 5256 stops in the log scenario (before the last sampling change) and 596 in the upgrade. All pass. A flipped byte that
+damages a head or a length gives a refused origin (empty in memory, message, file not changed): 34 and 2 stops. Only flipped bytes
+do that, never a cut or zeros.
+
+### Bugs found and fixed
+
+1. A first write that a power cut left as zeros (the size kept, the data not; also a head that is right up to a byte and zeros after)
+   was refused as "not the file of this origin". Now `head_of` reads it as a torn first write (empty log, cut at the next write).
+   The rule: the file equals the expected head up to a byte and has only zeros from there to its end.
+2. A last frame whose head was cut by zeros (a length is zero, so the frame seems to end before the end of the file) was refused as
+   damage. Now a frame with a wrong CRC is torn when the rest of the file after its computed end is only zeros. A bad frame that is
+   followed by data stays damage.
+3. After a failed directory sync of a new file (the file was written and synced), the next flush did not sync the directory again,
+   so the name of the log could stay unsafe. Now the failed first write is undone (`set_len`) and the next flush is a first write again.
+
+The crash test found 1 and 2 on the head `32651c7c`. Bug 3 came from reading the code, and the failing-operation test covers it.
+
+### Older bare and the new one (`compat/compat.sh`, my own profile folder)
+
+One origin, LocalStorage, a cookie, IndexedDB and 17 cache entries (16 x 64 KiB). Old (`2b0c4784`), new, old, new, old, new:
+
+- The old bare opens the upgraded profile without a crash. LocalStorage, cookies and IndexedDB are all there, and it keeps writing
+  them; the new bare sees every one of them. It sees no Cache API data (it looks for `caches.bin`, which is gone), and its own
+  cache writes go to a new `caches.bin`.
+- The new bare finds that `caches.bin` and takes over only the origins that have no log. Here the origin has a log, so the cache
+  entries that the old bare wrote (step 3 and 4) are dropped when the file is removed. Nothing else is lost.
+- The new bare never failed after the old one. The `caches/*.log` files were not changed by the old bare.
+
+So an older bare loses only the cache entries that it writes itself, and only for origins that already have a log. The old code
+cannot damage anything, so the design does not change. (To keep those entries too, the upgrade would have to merge into an
+existing log: not done.)
+
+### Failures (real files, `compat/../multi.sh`, `fulldisk.sh`)
+
+| case | old (`2b0c4784`) | new |
+|---|---|---|
+| profile folder read-only (no `profile.lock`) | refuses the profile: "cannot open profile.lock" | the same |
+| folders read-only, files writable, put on a new origin | message "cannot write (permission denied)", page goes on, old data stays | the same, names the log |
+| 3 MB tmpfs, 200 puts of 256 KiB | message "cannot write (no storage space)", old data stays | the same; leaves an empty log of the failed origin |
+| lock held by another process (`flock`) | "the profile is in use by another process" | the same |
+| two real processes, the first holds a page 6 s | the second: "in use by process N"; the first ends ok; its data is kept | the same |
+
+A failed `fsync` of a log and of the directory: tested with the hook (above). No panic in any case.
+
+### Seeded random run
+
+`cache_store_profile_random_tests.rs`: 40 seeds x 120 steps of put (small, empty, 300 to 700 KB), delete of an entry, delete of a
+cache, open, flush, and reopen (with or without the last-flush rule), on two origins, against a plain model (ordered list of
+caches with ordered entries). Large bodies make the log pass its floor, so compactions run. All pass.
+
+### Numbers
+
+The write path did not change (the hook is compiled out; the changed code runs on error paths and at open). Start 45 MB profile,
+one 5-byte put on another origin, 3 runs on the new head: 16 Minstr, 11 to 18 ms, 6 to 9 ms longest block, 19 MB RSS, 32 KB written.
+This equals the first measurement.
+
+### Risk that is left
+
+- A real power cut and a real file system that reorders writes in a way that the models do not cover (for example, a rename that
+  survives while the synced data of the file does not: the code syncs the data first, so this is a file system bug).
+- A damaged byte in a head or a length (bit rot) refuses one origin until the file is deleted. The old code refused the whole profile.
+- A failed upgrade (cannot write) leaves the old `caches.bin` and gives that session an empty Cache API in memory (message names the
+  file).
+- The older bare loses the cache entries it writes itself (above).
