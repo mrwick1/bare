@@ -160,3 +160,18 @@ fn a_request_after_the_commit_throws() {
     );
     assert_eq!(out, "TransactionInactiveError");
 }
+
+#[test]
+fn a_chain_of_commits_with_a_profile_survives_a_restart() {
+    use crate::browser_idb_worker_tests::{dir, page};
+    let d = dir("commit-chain");
+    let write = "<script>var done = ''; var r = indexedDB.open('d', 1); r.onupgradeneeded = function () { r.result.createObjectStore('s') };
+      r.onsuccess = function () { var db = r.result, i = 0; (function f() {
+        if (i >= 300) { db.close(); done = 'wrote'; return }
+        var tx = db.transaction('s', 'readwrite'); tx.objectStore('s').put(i, i++); tx.oncomplete = f })() }</script>";
+    assert_eq!(page(write, false, Some(&d)), "wrote");
+    let read = "<script>var done = ''; var r = indexedDB.open('d'); r.onsuccess = function () {
+      r.result.transaction('s').objectStore('s').count().onsuccess = function (e) { done = 'rows ' + e.target.result } }</script>";
+    assert_eq!(page(read, false, Some(&d)), "rows 300");
+    let _ = std::fs::remove_dir_all(d);
+}
