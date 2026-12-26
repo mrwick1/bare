@@ -44,7 +44,7 @@ pub(super) fn placed(styles: &Styles, v: Value, w: i32, h: i32) -> (i32, i32) {
 
 /// Does a property that few elements use make the box paint as one unit (a stacking context)? `hit.rs` asks the same.
 pub(crate) fn unit(styles: &Styles, style: &ComputedStyle) -> bool {
-    style.picture_set() != 0 && unit_of(styles, style)
+    style.has(groups::BOX) && unit_of(styles, style)
 }
 
 /// A mask that is one picture over a plain color is an icon: only its color is masked, and it stays in the flow of painting.

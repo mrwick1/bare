@@ -523,7 +523,7 @@ pub struct RuleSet {
     parts: Vec<u32>,
     /// The `::before` and `::after` rules of the document, by `selector::BEFORE` and `AFTER`, without their `Simple::Gen`. `None` when the
     /// sheets have none: an element then pays one test for them.
-    generated: Option<Box<[Index; 2]>>,
+    generated: Vec<(u8, Index)>,
     /// The user action state that some selector reads (`selector::USES_*`).
     user: u8,
     /// Where the selectors read each kind of state (`Scopes`).
@@ -831,7 +831,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: None, user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
     }
 
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
@@ -1232,7 +1232,7 @@ impl RuleSet {
             // `a:hover` never matches. Keep it out of the index: it only costs time.
         }
         let generated = match selector.compounds[0].simples.last() {
-            Some(&Simple::Gen(which)) => Some(which as usize),
+            Some(&Simple::Gen(which)) => Some(which),
             _ => None,
         };
         if generated.is_some() {
@@ -1247,7 +1247,11 @@ impl RuleSet {
         self.reach.take();
         let index = self.entries.len() as u32;
         if let Some(which) = generated {
-            self.generated.get_or_insert_with(Default::default)[which].push(index, &selector);
+            let at = self.generated.iter().position(|l| l.0 == which).unwrap_or_else(|| {
+                self.generated.push((which, Index::default()));
+                self.generated.len() - 1
+            });
+            self.generated[at].1.push(index, &selector);
             let ancestors = ancestor_hashes(&selector);
             self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx: OWN });
             return;
@@ -1399,7 +1403,7 @@ impl RuleSet {
     #[inline(never)]
     fn walk<const WANT: bool, const PENDING: bool, const TRACK: bool>(&self, doc: &Document, want: Option<NodeId>, keep: bool) -> Styles {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
-        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default() };
+        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
         let mut cx = Cx { viewport: self.viewport, root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default() };
         let style_atom = doc.find_atom("style");
@@ -1445,10 +1449,8 @@ impl RuleSet {
                     let id = self.style_of::<PENDING>(&mut styles, &mut memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
                     styles.of_node[node.index()] = id;
                     let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
-                    if let Some(lists) = self.generated.as_deref()
-                        && !hidden
-                    {
-                        self.style_generated::<PENDING>(lists, doc, node, id, &mut styles, &mut memo, &cx, &filter);
+                    if !self.generated.is_empty() && !hidden {
+                        self.style_generated::<PENDING>(doc, node, id, &mut styles, &mut memo, &cx, &filter);
                     }
                     if hidden {
                         // No style for what is inside, and no filter work. `compute_for` goes on only to the node on the way to `want`.
@@ -1614,10 +1616,7 @@ impl RuleSet {
                 }
                 let old = std::mem::replace(&mut styles.of_node[node.index()], id);
                 let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
-                let boxes = match self.generated.as_deref() {
-                    Some(lists) if !hidden => self.style_generated::<PENDING>(lists, doc, node, id, styles, &mut k.memo, &cx, &filter),
-                    _ => styles.generated.remove(&(node.index() as u32)).is_some(),
-                };
+                let boxes = if !self.generated.is_empty() && !hidden { self.style_generated::<PENDING>(doc, node, id, styles, &mut k.memo, &cx, &filter) } else { styles.generated.remove(&(node.index() as u32)).is_some() };
                 if old != id || boxes {
                     // A new `::before` or `::after` box changes the layout of the element as a new style does.
                     changed.push((node, old));
@@ -1953,22 +1952,23 @@ impl RuleSet {
     /// changed. A pseudo-element inherits from its element, and has no `style` attribute.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn style_generated<const PENDING: bool>(&self, lists: &[Index; 2], doc: &Document, node: NodeId, id: u32, styles: &mut Styles, memo: &mut Memo, cx: &Cx<'_>, filter: &AncestorFilter) -> bool {
+    fn style_generated<const PENDING: bool>(&self, doc: &Document, node: NodeId, id: u32, styles: &mut Styles, memo: &mut Memo, cx: &Cx<'_>, filter: &AncestorFilter) -> bool {
         let mut matched = Vec::new();
-        let mut pair = [NONE; 2];
-        for (index, slot) in lists.iter().zip(&mut pair) {
-            if !self.match_generated(index, doc, node, filter, &mut matched) {
+        let mut pair = [NONE; crate::selector::PARTS.len()];
+        for (which, index) in &self.generated {
+            if *which > crate::selector::AFTER && !has_part(doc, node, &styles.styles[id as usize], *which) || !self.match_generated(index, doc, node, filter, &mut matched) {
                 continue;
             }
             let s = self.style_of::<PENDING>(styles, memo, id, &matched, (None, None), cx, None);
             let style = &styles.styles[s as usize];
-            if matches!(style.picture(Property::Content), Value::Number(_)) && style.get(Property::Display) != Value::Keyword(Keyword::None) {
-                *slot = s;
+            if *which > crate::selector::AFTER || matches!(style.picture(Property::Content), Value::Number(_)) && style.get(Property::Display) != Value::Keyword(Keyword::None) {
+                pair[*which as usize] = s;
             }
         }
         let key = node.index() as u32;
-        let old = if pair == [NONE; 2] { styles.generated.remove(&key) } else { styles.generated.insert(key, pair) };
-        old.unwrap_or([NONE; 2]) != pair
+        let none = [NONE; crate::selector::PARTS.len()];
+        let old = if pair == none { styles.generated.remove(&key) } else { styles.generated.insert(key, pair) };
+        old.unwrap_or(none) != pair
     }
 
     /// The rules of `index` (a list of `generated`) that match `node`, sorted, in `out`. Gives `false` when none does.
@@ -1990,7 +1990,7 @@ impl RuleSet {
     /// `doc`, also when it makes no box: what `getComputedStyle(el, '::before')` reads. A new style goes at the end of the list and no node
     /// points to it, as in `style_hidden`. `None` when no rule matches it, `el` has no style in `styles`, or the styles keep no cache.
     pub fn style_pseudo(&self, doc: &Document, styles: &mut Styles, el: NodeId, which: u8) -> Option<ComputedStyle> {
-        let index = self.generated.as_deref()?.get(which as usize)?;
+        let index = &self.generated.iter().find(|l| l.0 == which)?.1;
         let parent = *styles.of_node.get(el.index())?;
         if parent == NONE {
             return None;
@@ -2744,10 +2744,12 @@ pub struct Styles {
     partial: bool,
     /// The styles of the `::before` and `::after` boxes, by `NodeId::index` of the element: `[before, after]`, `NONE` for no box. Only an
     /// element with a box is here (`RuleSet::style_generated`).
-    generated: HashMap<u32, [u32; 2], BuildHasherDefault<Fnv>>,
+    generated: HashMap<u32, [u32; crate::selector::PARTS.len()], BuildHasherDefault<Fnv>>,
     /// The style of each `::before` and `::after` node of the document, by `NodeId::index`. `generated::sync` fills it before a layout:
     /// the nodes are made after the cascade, and the styles may be shared then.
     pseudo_nodes: RefCell<HashMap<u32, u32, BuildHasherDefault<Fnv>>>,
+    /// The first letters that `::first-letter` styles, by `NodeId::index` of the text node: the bytes, and the style. `generated::sync` fills it.
+    letters: RefCell<HashMap<u32, (u32, u32, u32), BuildHasherDefault<Fnv>>>,
 }
 
 /// What `RuleSet::restyle` needs from the cascade that made the styles: the style cache and the indexes of the value lists, so
@@ -2781,7 +2783,7 @@ impl StyleChain {
     /// No element has a style yet. It is the size of `doc`: the document must not change while the chain is used.
     pub fn new(rules: &RuleSet, doc: &Document) -> StyleChain {
         let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), rem: 16.0, base: 1 };
-        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default() };
+        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         StyleChain {
             styles: Rc::new(styles),
             filter: AncestorFilter::new(rules.tracks()),
@@ -2820,6 +2822,18 @@ impl StyleMap {
     /// The grid list that a `Value::Grid` points to.
     pub fn grid(&self, i: u32) -> Option<&Grid> {
         self.grids.get(i as usize)
+    }
+}
+
+/// Can `node` have the part `which` (`::marker` and the ones after it)? A reset sheet gives `::placeholder` a style with no tag before it: only the
+/// fields may pay for it.
+fn has_part(doc: &Document, node: NodeId, style: &ComputedStyle, which: u8) -> bool {
+    use crate::selector::{MARKER, PLACEHOLDER};
+    let display = style.get(Property::Display);
+    match which {
+        MARKER => display == Value::Keyword(Keyword::ListItem),
+        PLACEHOLDER => matches!(doc.data(node), NodeData::Element { name, .. } if matches!(doc.atom_str(*name), "input" | "textarea")),
+        _ => matches!(display, Value::Keyword(Keyword::Block | Keyword::ListItem | Keyword::InlineBlock | Keyword::FlowRoot | Keyword::TableCell | Keyword::TableCaption)),
     }
 }
 
@@ -2928,6 +2942,30 @@ impl Styles {
                 map.insert(node.index() as u32, s);
             }
         }
+    }
+
+    /// The style of the first letter in the text node `text`, and its bytes, if a `::first-letter` styles it.
+    #[cold]
+    pub fn letter(&self, text: NodeId) -> Option<(std::ops::Range<u32>, &ComputedStyle)> {
+        let &(a, b, s) = self.letters.borrow().get(&(text.index() as u32))?;
+        Some((a..b, self.styles.get(s as usize)?))
+    }
+
+    /// Does any element have a `::first-letter` or a `::first-line`? Then the style of a text can differ from the style of its parent.
+    pub fn split(&self) -> bool {
+        use crate::selector::{LETTER, LINE};
+        !self.generated.is_empty() && self.generated.values().any(|p| p[LETTER as usize] != NONE || p[LINE as usize] != NONE)
+    }
+
+    /// The elements with a style for the part `which`.
+    pub(crate) fn with_part(&self, which: u8) -> Vec<(u32, u32)> {
+        self.generated.iter().filter(|(_, p)| p[which as usize] != NONE).map(|(&el, p)| (el, p[which as usize])).collect()
+    }
+
+    pub(crate) fn set_letters(&self, list: impl IntoIterator<Item = (NodeId, (u32, u32, u32))>) {
+        let mut map = self.letters.borrow_mut();
+        map.clear();
+        map.extend(list.into_iter().map(|(n, l)| (n.index() as u32, l)));
     }
 
     /// Does any element have a `::before` or `::after` box?
@@ -3173,6 +3211,13 @@ impl ComputedStyle {
         if property.is_picture() { self.picture(property) } else { self.get(property) }
     }
 
+    /// Has the style a value of one of these groups (`rare::groups`) that is not the starting one? One test of bits: a page that gives
+    /// `html` an inherited property that paint does not read must not make each box ask for its set.
+    #[inline(always)]
+    pub fn has(&self, groups: u32) -> bool {
+        self.2 & groups != 0
+    }
+
     /// The number of the set of picture values: 0 for the starting values, and then `picture` has nothing to look up.
     pub fn picture_set(&self) -> u32 {
         self.2
@@ -3257,12 +3302,17 @@ fn picture_value(id: u32, p: Property) -> Value {
     pictures_of(id).get(p)
 }
 
+/// The place in `PictureTable::sets` of the set with the number `id`. The bits over `rare::groups::FIRST` say what is in the set.
+fn place(id: u32) -> usize {
+    (id & (crate::rare::groups::FIRST - 1)) as usize - 1
+}
+
 fn pictures_of(id: u32) -> Pictures {
     if id == 0 {
         return Pictures(&[]);
     }
     let guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
-    Pictures(guard.as_ref().map_or(&[], |t| t.sets[id as usize - 1].values))
+    Pictures(guard.as_ref().map_or(&[], |t| t.sets[place(id)].values))
 }
 
 /// The number of the set of a child of an element with the set `id`, when the child has no picture declaration.
@@ -3273,7 +3323,7 @@ fn inherited_pictures(id: u32) -> u32 {
         return 0;
     }
     let guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().map_or(0, |t| t.sets[id as usize - 1].inherited)
+    guard.as_ref().map_or(0, |t| t.sets[place(id)].inherited)
 }
 
 /// The pixels and the percent of a `Length::Calc` in the picture values of a style.
@@ -3307,13 +3357,13 @@ fn keep_pictures(set: &[(Property, Value)]) -> u32 {
     let hash = set.iter().fold(0xcbf2_9ce4_8422_2325, |h, &(p, v)| hash_values(h ^ p as u64, &[v]));
     let mut guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
     let t = guard.get_or_insert_with(PictureTable::default);
-    if let Some(&id) = t.by_hash.get(&hash).and_then(|list| list.iter().find(|&&i| t.sets[i as usize - 1].values == set)) {
+    if let Some(&id) = t.by_hash.get(&hash).and_then(|list| list.iter().find(|&&i| t.sets[place(i)].values == set)) {
         return id;
     }
     if t.sets.len() >= MAX_PICTURES {
         return 0;
     }
-    let id = t.sets.len() as u32 + 1;
+    let id = (t.sets.len() as u32 + 1) | set.iter().fold(0, |m, e| m | crate::rare::group(e.0));
     t.sets.push(PictureSet { values: Box::leak(set.into()), inherited: inherited.unwrap_or(id) });
     t.by_hash.entry(hash).or_default().push(id);
     id

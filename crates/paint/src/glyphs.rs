@@ -116,13 +116,26 @@ pub struct Glyphs {
     entries: HashMap<u64, Entry, BuildHasherDefault<Fx>>,
     /// All masks, one after the other: no allocation for each glyph.
     masks: Vec<u8>,
+    /// `SLANT` while text with `font-style: italic` is drawn, else 0. It is a part of the key of a mask.
+    slant: u64,
 }
 
+/// The bit of the key of a mask that is slanted.
+const SLANT: u64 = 1 << 24;
+/// How far a slanted letter leans: a quarter of its height, as Chrome does for a face with no italic.
+pub const LEAN: f32 = 0.25;
+
 impl Glyphs {
+    /// Draw the next letters slanted, or not. The faces have no italic.
+    pub fn lean(&mut self, on: bool) {
+        self.slant = if on { SLANT } else { 0 };
+    }
+
     pub fn new() -> Glyphs {
         Glyphs {
             faces: [Face::new(REGULAR), Face::new(BOLD), Face::new(SYMBOLS)],
             sans: [Face::new(SANS_REGULAR), Face::new(SANS_BOLD)],
+            slant: 0,
             entries: HashMap::default(), masks: Vec::new() }
     }
 
@@ -182,7 +195,7 @@ impl Glyphs {
 
     /// The mask of a glyph at `size` pixels and a place `sub` quarters of a pixel right of a whole pixel. Made on the first call.
     pub fn get(&mut self, face: FaceId, id: u16, size: f32, sub: u8) -> Entry {
-        let key = (size.to_bits() as u64) << 32 | (id as u64) << 8 | (face as u64) << 4 | sub as u64;
+        let key = (size.to_bits() as u64) << 32 | (id as u64) << 8 | (face as u64) << 4 | sub as u64 | self.slant;
         if let Some(&e) = self.entries.get(&key) {
             return e;
         }
@@ -206,7 +219,8 @@ impl Glyphs {
         };
         let glyph = Glyph { id: GlyphId(id), scale: PxScale::from(size * face.scale), position: point(sub as f32 / SUBPIXELS, 0.0) };
         let at = self.masks.len() as u32;
-        let Some(outline) = face.font.outline_glyph(glyph) else {
+        let outline = if self.slant == 0 { face.font.outline_glyph(glyph) } else { slanted(&face.font, glyph) };
+        let Some(outline) = outline else {
             // A space has no outline.
             return Entry { at, w: 0, h: 0, left: 0, top: 0 };
         };
@@ -230,6 +244,29 @@ impl Glyphs {
     pub fn stats(&self) -> (usize, usize) {
         (self.entries.len(), self.masks.len())
     }
+}
+
+/// `outline_glyph` with each point moved right by `LEAN` of its height.
+#[cold]
+#[inline(never)]
+fn slanted(font: &impl ab_glyph::Font, glyph: Glyph) -> Option<ab_glyph::OutlinedGlyph> {
+    use ab_glyph::OutlineCurve as C;
+    let mut outline = font.outline(glyph.id)?;
+    let lean = |p: ab_glyph::Point| point(p.x + p.y * LEAN, p.y);
+    for c in &mut outline.curves {
+        *c = match *c {
+            C::Line(a, b) => C::Line(lean(a), lean(b)),
+            C::Quad(a, b, c) => C::Quad(lean(a), lean(b), lean(c)),
+            C::Cubic(a, b, c, d) => C::Cubic(lean(a), lean(b), lean(c), lean(d)),
+        };
+    }
+    // The bounds: the corners of the box lean too.
+    let (lo, hi) = (outline.bounds.min, outline.bounds.max);
+    let (y0, y1) = (lo.y.min(hi.y), lo.y.max(hi.y));
+    outline.bounds.min.x += y0 * LEAN;
+    outline.bounds.max.x += y1 * LEAN;
+    let scale = ab_glyph::ScaleFont::scale_factor(&font.as_scaled(glyph.scale));
+    Some(ab_glyph::OutlinedGlyph::new(glyph, outline, scale))
 }
 
 /// Add the outline of the letter `c` to `out` as contours (apart by a NaN point), each curve cut in `steps` lines. A point goes through `to`,

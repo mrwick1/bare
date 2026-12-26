@@ -36,6 +36,7 @@
 //! Gaps: no transforms (the engine has none), no border radius (a point in the rounded-off corner still hits), no
 //! `pointer-events` words of SVG that differ from `auto`.
 
+use bare_css::rare::groups;
 use bare_css::cascade::{ComputedStyle, Styles};
 use bare_css::values::{Keyword, Property, Value};
 use bare_html::dom::{Document, NodeData, NodeId};
@@ -269,7 +270,7 @@ impl Hit<'_> {
             p = bare_css::transform::apply(back, p.0, p.1);
         }
         // `clip-path`: nothing of the box is hit out of the shape.
-        if live && self.stacks && i > 0 && style.picture_set() != 0 && crate::display::clip_shape(self.tree.styles, style, f.rect).is_some_and(|s| !s.holds(p)) {
+        if live && self.stacks && i > 0 && style.has(groups::BOX) && crate::display::clip_shape(self.tree.styles, style, f.rect).is_some_and(|s| !s.holds(p)) {
             live = false;
             if adopted.is_empty() && !self.fixed_inside(i, f.end as usize) {
                 return;

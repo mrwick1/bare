@@ -43,7 +43,8 @@ use crate::font::{self, Metrics};
 use crate::fragment::{Fragment, Kind as FragmentKind, Rect};
 use crate::intrinsic;
 use crate::text::{self, Flow, Piece, Transform, WhiteSpace};
-use bare_css::values::{Keyword, Property, Value};
+use bare_css::rare::groups;
+use bare_css::values::{Keyword, Length, Property, Value};
 use bare_html::dom::{NodeData, NodeId};
 
 /// One thing in the content of a run, in order.
@@ -135,6 +136,8 @@ pub struct Lines {
     pub any: bool,
     /// The baseline of the last line, from the top of the first one.
     pub baseline: Option<f32>,
+    /// How many lines have content.
+    count: u32,
 }
 
 /// Something on a line, before its fragments are written. `x` is from the start of the line (or of `pending`).
@@ -233,6 +236,7 @@ struct Aligned {
 #[cold]
 #[inline(never)]
 fn spaced_pieces<const WRAPS: bool>(b: &mut Breaker<'_, '_, WRAPS>, node: NodeId, text: &str, (ws, transform, metrics): (WhiteSpace, Transform, Metrics), (sp, wrap): ((f32, f32), Wrap), flow: &mut Flow) {
+    let tree = b.cx.tree;
     for piece in text::pieces(text, ws, transform, metrics.face, flow) {
         match piece {
             Piece::Word { start, end, width } => {
@@ -246,7 +250,7 @@ fn spaced_pieces<const WRAPS: bool>(b: &mut Breaker<'_, '_, WRAPS>, node: NodeId
             Piece::Space { start, end, width } => b.add_text(node, start, end, metrics.px(width) + font::extra_spaces(metrics.face, width, sp)),
             Piece::Tab { at } => {
                 if WRAPS { b.pending_wrap |= wrap != Wrap::Normal; }
-                let stop = metrics.px(8 * metrics.face.space()) + 8.0 * (sp.0 + sp.1);
+                let stop = font::tab(tree.style(node), &metrics, sp);
                 let x = b.x + b.pending_w;
                 b.add_text(node, at, at + 1, if stop > 0.0 { ((x / stop).floor() + 1.0) * stop - x } else { 0.0 });
             }
@@ -254,10 +258,46 @@ fn spaced_pieces<const WRAPS: bool>(b: &mut Breaker<'_, '_, WRAPS>, node: NodeId
                 b.add_text(node, at, at, 0.0);
                 b.commit();
                 b.content = true;
-                b.finish();
+                b.end_line();
                 if WRAPS { b.pending_word_start = true; }
             }
         }
+    }
+}
+
+/// `text-indent`: how far a line starts from the edge.
+pub(crate) struct Indent {
+    pub amount: f32,
+    /// All the lines but the first.
+    hanging: bool,
+    /// Also the line after a forced break.
+    each: bool,
+}
+
+impl Indent {
+    #[inline(never)]
+    pub(crate) fn of(styles: &bare_css::cascade::Styles, style: &bare_css::cascade::ComputedStyle, width: f32) -> Indent {
+        let mut out = Indent { amount: 0.0, hanging: false, each: false };
+        match style.pictures().find(Property::TextIndent) {
+            Some(Value::Length(l)) => out.amount = match l {
+                Length::Px(x) => x,
+                Length::Percent(p) => p * width / 100.0,
+                Length::Calc(i) => {
+                    let (px, pct) = bare_css::cascade::picture_calc(i);
+                    px + pct * width / 100.0
+                }
+                _ => 0.0,
+            },
+            Some(Value::Grid(i)) => if let bare_css::grid::Grid::Rare(r) = styles.grid(i) {
+                for a in &r.0 {
+                    out.hanging |= a.word() == "hanging";
+                    out.each |= a.word() == "each-line";
+                    out.amount += a.px(width).unwrap_or(0.0);
+                }
+            },
+            _ => {}
+        }
+        out
     }
 }
 
@@ -267,6 +307,16 @@ struct Breaker<'c, 'a, const WRAPS: bool> {
     block: NodeId,
     /// `text-align` of the block, with `start` and `end` turned into `left` and `right` by its direction.
     align: Keyword,
+    /// The same for a last line (`text-align-last`): the end of the block, or before a forced break.
+    align_last: Keyword,
+    /// The line that is being made is a last line.
+    last: bool,
+    /// `text-indent`, `None` for most blocks, and whether the line that is being made is a first line.
+    indent: Option<Indent>,
+    fresh: bool,
+    /// `text-wrap: balance`: how much shorter than its room each line is made.
+    narrow: f32,
+    count: u32,
     width: f32,
     /// The line so far, and where it ends.
     line: Vec<Item>,
@@ -386,7 +436,7 @@ fn inline_box(cx: &Cx, node: NodeId, width: f32) -> Inline {
     let edges = (border.left + padding.left, border.right + padding.right);
     let m = Metrics::of(style);
     let line_height = m.line_height(style);
-    let paint = style.color(Property::BackgroundColor).a != 0 || border.horizontal() + border.vertical() != 0.0 || style.picture_set() != 0 && decorated(style);
+    let paint = style.color(Property::BackgroundColor).a != 0 || border.horizontal() + border.vertical() != 0.0 || style.has(groups::BOX) && decorated(style);
     let parent = cx.tree.box_parent(node).expect("an inline box has a parent");
     let parent_style = cx.tree.style(parent);
     let parent_metrics = Metrics::of(parent_style);
@@ -405,15 +455,53 @@ fn inline_box(cx: &Cx, node: NodeId, width: f32) -> Inline {
 /// Lay out the run `first..=last` of the children of `block` in lines `width` pixels wide. The fragments are relative to
 /// the top-left of the first line: the caller moves them. `bfc`: where that top-left is in the BFC, for the floats.
 pub fn lines(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, bfc: (f32, f32)) -> Lines {
-    if cx.tree.styles.wrapping() { lines_with::<true>(cx, block, first, last, width, bfc) }
-    else { lines_with::<false>(cx, block, first, last, width, bfc) }
+    let mut narrow = 0.0;
+    if cx.tree.style(block).has(groups::FLOW) {
+        narrow = balance(cx, block, first, last, width, bfc);
+    }
+    if cx.tree.styles.wrapping() { lines_with::<true>(cx, block, first, last, width, bfc, narrow) }
+    else { lines_with::<false>(cx, block, first, last, width, bfc, narrow) }
 }
 
-fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, bfc: (f32, f32)) -> Lines {
+/// The most lines of a block that `text-wrap: balance` makes even. Chrome stops at 6 for a block that it can not do faster.
+const MAX_BALANCED: u32 = 10;
+
+/// `text-wrap: balance`: how much shorter the lines can be with the same number of lines. The lines are made again at each step of a search: at most
+/// `MAX_BALANCED` lines, and only text (a box in the lines would be laid out again).
+#[cold]
+#[inline(never)]
+fn balance(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, bfc: (f32, f32)) -> f32 {
+    let tree = cx.tree;
+    if tree.style(block).pictures().find(Property::TextWrapStyle) != Some(Value::Keyword(Keyword::Balance))
+        || !cx.floats.is_empty()
+        || Events::new(&tree, first, last).any(|e| !matches!(e, Event::Text(_) | Event::Open(_) | Event::Close(_) | Event::Break(_)))
+    {
+        return 0.0;
+    }
+    let (marker, at) = (cx.marker.take(), cx.out.len());
+    let mut count = |narrow: f32| {
+        let l = if tree.styles.wrapping() { lines_with::<true>(cx, block, first, last, width, bfc, narrow) } else { lines_with::<false>(cx, block, first, last, width, bfc, narrow) };
+        cx.out.truncate(at);
+        l.count
+    };
+    let all = count(0.0);
+    let mut lo = 0.0;
+    if (2..=MAX_BALANCED).contains(&all) {
+        let mut hi = width;
+        while hi - lo > 1.0 {
+            let mid = (lo + hi) / 2.0;
+            if count(mid) == all { lo = mid } else { hi = mid }
+        }
+    }
+    cx.marker = marker;
+    lo
+}
+
+fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, bfc: (f32, f32), narrow: f32) -> Lines {
     let tree = cx.tree;
     let strut = reach(cx, block);
     let own = tree.style(block);
-    let align = match own.get(Property::TextAlign) {
+    let side = |v: Value| match v {
         // `start` is the right edge in an `rtl` block, and `end` the left edge.
         Value::Keyword(side @ (Keyword::Start | Keyword::End)) => {
             if (side == Keyword::End) != (own.get(Property::Direction) == Value::Keyword(Keyword::Rtl)) { Keyword::Right } else { Keyword::Left }
@@ -421,10 +509,27 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         Value::Keyword(k) => k,
         _ => Keyword::Left,
     };
+    let align = side(own.get(Property::TextAlign));
+    // The last line of justified text starts at the start edge.
+    let mut align_last = if align == Keyword::Justify { side(Value::Keyword(Keyword::Start)) } else { align };
+    let mut indent = None;
+    if own.has(groups::FLOW) {
+        if let Some(v) = own.pictures().find(Property::TextAlignLast) {
+            align_last = side(v);
+        }
+        indent = Some(Indent::of(tree.styles, own, width)).filter(|i| i.amount != 0.0);
+    }
     let mut b = Breaker::<WRAPS> {
         cx,
         block,
         align,
+        align_last,
+        last: false,
+        // The lines after a block in this block have no first line.
+        fresh: indent.is_some() && first_line(&tree, block, first),
+        indent,
+        narrow,
+        count: 0,
         width,
         line: Vec::new(),
         x: 0.0,
@@ -447,7 +552,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         y: 0.0,
         any: false,
         baseline: None,
-        clamp: if own.picture_set() != 0 { match own.picture(Property::LineClamp) { Value::Number(n) => n as u32, _ => 0 } } else { 0 },
+        clamp: if own.has(groups::BOX) { match own.picture(Property::LineClamp) { Value::Number(n) => n as u32, _ => 0 } } else { 0 },
         clamp_y: None,
         bfc,
         left: 0.0,
@@ -457,6 +562,9 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         line_statics: Vec::new(),
     };
     b.band();
+    if let Some(item) = b.cx.marker {
+        b.inside(item);
+    }
     let mut flow = Flow::new();
     for event in Events::new(&tree, first, last) {
         match event {
@@ -465,6 +573,9 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 let style = tree.style(node);
                 let (ws, transform, metrics) = (WhiteSpace::of(style), Transform::of(style), Metrics::of(style));
                 let text = tree.doc.text(span);
+                if tree.split && b.split(node, text, &mut flow) {
+                    continue;
+                }
                 let wrap = if WRAPS { Wrap::of(style, ws) } else { Wrap::Normal };
                 if tree.styles.spaced() {
                     let sp = font::spacing(true, style);
@@ -486,8 +597,8 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                         }
                         Piece::Space { start, end, width } => b.add_text(node, start, end, metrics.px(width)),
                         Piece::Tab { at } => {
-                            // The next tab stop: every 8 letters.
-                            let stop = metrics.px(8 * metrics.face.space());
+                            // The next tab stop: every 8 letters, or `tab-size`.
+                            let stop = font::tab(style, &metrics, (0.0, 0.0));
                             let x = b.x + b.pending_w;
                             let w = if stop > 0.0 { ((x / stop).floor() + 1.0) * stop - x } else { 0.0 };
                             // A font size of 0 puts the tab stops 0 pixels apart: no width, and no division by 0.
@@ -497,7 +608,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                             b.add_text(node, at, at, 0.0);
                             b.commit();
                             b.content = true;
-                            b.finish();
+                            b.end_line();
                             if WRAPS { b.pending_word_start = true; }
                         }
                     }
@@ -566,13 +677,13 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 }
                 b.commit();
                 b.content = true;
-                b.finish();
+                b.end_line();
                 flow = Flow::new();
                 if WRAPS { b.pending_word_start = true; }
             }
             Event::Block(node) => {
                 b.commit();
-                b.finish();
+                b.end_line();
                 b.block_in_inline(node);
                 flow = Flow::new();
                 if WRAPS { b.pending_word_start = true; }
@@ -580,12 +691,218 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         }
     }
     b.commit();
-    b.finish();
+    b.end_line();
     let any = b.any;
-    Lines { height: if any { b.clamp_y.unwrap_or(b.y) } else { 0.0 }, any, baseline: b.baseline }
+    Lines { height: if any { b.clamp_y.unwrap_or(b.y) } else { 0.0 }, any, baseline: b.baseline, count: b.count }
 }
 
-impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
+/// Is there no box in `block` before the content that starts at `first`?
+#[cold]
+fn first_line(tree: &crate::boxes::Tree, block: NodeId, first: NodeId) -> bool {
+    tree.doc.flat_children(block).take_while(|&c| c != first).all(|c| matches!(tree.kind(c), Kind::None | Kind::OutOfFlow | Kind::Float) || tree.kind(c) == Kind::Text)
+}
+
+impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
+    /// The end of a paragraph or a forced break: the line is a last line.
+    fn end_line(&mut self) {
+        self.last = true;
+        self.finish();
+        self.last = false;
+    }
+
+    /// Put the room that is left on the line between its words. Each word goes in an item of its own, with the space after it.
+    #[cold]
+    #[inline(never)]
+    fn justify(&mut self, free: f32) {
+        let tree = self.cx.tree;
+        // The pieces of an item: (end, width, has a space at its end).
+        let cut = |node: NodeId, start: u32, end: u32| {
+            let NodeData::Text(span) = *tree.doc.data(node) else { return Vec::new() };
+            let style = tree.style(node);
+            let (ws, transform, m, sp) = (WhiteSpace::of(style), Transform::of(style), Metrics::of(style), font::spacing(tree.styles.spaced(), style));
+            let text = &tree.doc.text(span)[start as usize..end as usize];
+            let mut out: Vec<(u32, f32, bool)> = Vec::new();
+            for p in text::pieces(text, ws, transform, m.face, &mut Flow { after_space: false }) {
+                let (to, w, space) = match p {
+                    Piece::Word { start, end, width } => (end, m.px(width) + font::extra(&text[start as usize..end as usize], sp), false),
+                    Piece::Space { end, width, .. } => (end, m.px(width) + font::extra_spaces(m.face, width, sp), true),
+                    Piece::Tab { at } | Piece::Newline { at } => (at + 1, 0.0, false),
+                };
+                match out.last_mut() {
+                    Some(last) if !last.2 => (last.0, last.1, last.2) = (start + to, last.1 + w, space),
+                    _ => out.push((start + to, w, space)),
+                }
+            }
+            out
+        };
+        let line = std::mem::take(&mut self.line);
+        let mut cuts: Vec<Vec<(u32, f32, bool)>> = line.iter().map(|i| if let Item::Text { node, start, end, .. } = *i { cut(node, start, end) } else { Vec::new() }).collect();
+        let n = cuts.iter().flatten().filter(|c| c.2).count();
+        if n == 0 {
+            self.line = line;
+            return;
+        }
+        let gap = free / n as f32;
+        // Where each space ends, from the start of the line.
+        let mut ends = Vec::with_capacity(n);
+        for (mut item, cuts) in line.into_iter().zip(cuts.drain(..)) {
+            let dx = gap * ends.len() as f32;
+            if let Item::Text { node, start, end, x, w } = item && !cuts.is_empty() {
+                let (mut from, mut at, count) = (start, x, cuts.len());
+                for (i, (to, cw, space)) in cuts.into_iter().enumerate() {
+                    // The last piece takes the rest: a tab has no width in the pieces.
+                    let (to, cw) = if i + 1 == count { (end, x + w - at) } else { (to, cw) };
+                    let dx = gap * ends.len() as f32;
+                    self.line.push(Item::Text { node, start: from, end: to, x: at + dx, w: cw + if space { gap } else { 0.0 } });
+                    (from, at) = (to, at + cw);
+                    if space {
+                        ends.push(at);
+                    }
+                }
+                continue;
+            }
+            item.shift(dx);
+            self.line.push(item);
+        }
+        let shift = |x: f32| gap * ends.iter().filter(|&&e| e <= x + 0.01).count() as f32;
+        for seg in &mut self.segments {
+            seg.2 += shift(seg.2);
+            seg.3 += shift(seg.3);
+        }
+    }
+
+    /// The room of the line without its `text-indent` and what `text-wrap: balance` takes.
+    #[cold]
+    #[inline(never)]
+    fn tighten(&mut self) {
+        if let Some(i) = &self.indent
+            && self.fresh != i.hanging
+        {
+            if self.align_start() == Keyword::Left {
+                self.left += i.amount;
+            }
+            self.avail -= i.amount;
+        }
+        self.avail -= self.narrow;
+    }
+
+    /// `list-style-position: inside`: the marker is the first thing on the line.
+    #[inline(never)]
+    fn inside(&mut self, item: NodeId) {
+        let tree = self.cx.tree;
+        let own = tree.style(item);
+        if !own.has(groups::LIST) || own.pictures().find(Property::ListStylePosition) != Some(Value::Keyword(Keyword::Inside)) {
+            return;
+        }
+        self.cx.marker = None;
+        let number = self.cx.number;
+        let Some((w, style)) = marker_size(self.cx, item, number) else { return };
+        let m = Metrics::of(style);
+        let h = m.ascent + m.descent;
+        let fragment = Fragment { rect: Rect { x: 0.0, y: 0.0, w, h }, node: item, kind: FragmentKind::Marker { number }, end: 1 };
+        self.pending.push(Item::Atomic(Box::new(Atomic { fragments: vec![fragment], x: self.pending_w, w, h, baseline: m.ascent, margin_left: 0.0, margin_top: 0.0, align: Align::Shift(0.0), shift: 0.0, root: NONE })));
+        self.pending_w += w;
+        self.pending_content = true;
+        self.commit();
+    }
+
+    /// The style of the text at `start` on the line that is being made.
+    #[cold]
+    fn first(&self, node: NodeId, start: u32) -> &'a bare_css::cascade::ComputedStyle {
+        let tree = self.cx.tree;
+        if tree.styles.letter(node).is_some_and(|(r, _)| r.contains(&start)) {
+            return tree.text_style(node, start);
+        }
+        if self.count == 0 && !self.any && let Some(s) = tree.line_style(self.block, node) { s } else { tree.style(node) }
+    }
+
+    /// The text of a page with `::first-letter` or `::first-line`. `false`: nothing of it is in `node`, and nothing was done.
+    #[cold]
+    fn split(&mut self, node: NodeId, text: &str, flow: &mut Flow) -> bool {
+        let tree = self.cx.tree;
+        let letter = tree.styles.letter(node);
+        let line = tree.line_style(self.block, node).filter(|_| self.count == 0 && !self.any);
+        if letter.is_none() && line.is_none() {
+            return false;
+        }
+        let own = tree.style(node);
+        let ws = WhiteSpace::of(own);
+        let mut from = 0;
+        if let Some((r, style)) = letter {
+            let m = Metrics::of(style);
+            let (transform, sp) = (Transform::of(style), font::spacing(tree.styles.spaced(), style));
+            let part = &text[r.start as usize..r.end as usize];
+            let w: f32 = text::pieces(part, ws, transform, m.face, &mut Flow::new()).map(|p| if let Piece::Word { width, .. } = p { m.px(width) } else { 0.0 }).sum::<f32>() + font::extra(part, sp);
+            if matches!(style.get(Property::Float), Value::Keyword(Keyword::Left | Keyword::Right)) {
+                let side = |p| resolve(self.cx, style.get(p), Some(self.width)).unwrap_or(0.0);
+                use Property::*;
+                let (l, right) = (side(MarginLeft) + side(PaddingLeft), side(MarginRight) + side(PaddingRight));
+                let (top, bottom) = (side(MarginTop) + side(PaddingTop), side(MarginBottom) + side(PaddingBottom));
+                let line = m.line_height(style);
+                let (up, _) = reach_of(&m, line);
+                let fragment = Fragment { rect: Rect { x: 0.0, y: 0.0, w, h: m.ascent + m.descent }, node, kind: FragmentKind::Text { start: r.start, end: r.end }, end: 1 };
+                let item = Atomic { fragments: vec![fragment], x: 0.0, w: l + w + right, h: top + line + bottom, baseline: 0.0, margin_left: l, margin_top: top + up - m.ascent, align: Align::Shift(0.0), shift: 0.0, root: NONE };
+                self.float(node, style.get(Float) == Value::Keyword(Keyword::Left), item);
+            } else {
+                self.add_text(node, r.start, r.end, w);
+                // The letters after it stay in an item of their own.
+                self.pending.push(Item::Place { shift: 0.0, root: NONE });
+            }
+            flow.after_space = false;
+            from = r.end as usize;
+        }
+        // One word at a time: the line that it is on decides its size.
+        while from < text.len() {
+            let style = if self.count == 0 && !self.any { line.unwrap_or(own) } else { own };
+            let (transform, m, sp) = (Transform::of(style), Metrics::of(style), font::spacing(tree.styles.spaced(), style));
+            let mut done = text.len();
+            for piece in text::pieces(&text[from..], ws, transform, m.face, flow) {
+                let at = from as u32;
+                match piece {
+                    Piece::Word { start, end, width } => {
+                        let w = m.px(width) + font::extra(&text[from + start as usize..from + end as usize], sp);
+                        if self.count == 0 && line.is_some() && self.content && self.pending.is_empty() && self.x + w > self.avail + 0.01 {
+                            // It goes on the second line, in the style of that line.
+                            self.finish();
+                            done = from + start as usize;
+                            break;
+                        }
+                        self.add_text(node, at + start, at + end, w);
+                    }
+                    Piece::Space { start, end, width } => {
+                        let w = m.px(width) + font::extra_spaces(m.face, width, sp);
+                        if ws.wrap {
+                            self.commit();
+                            self.add_space(node, at + start, at + end, w);
+                        } else {
+                            self.add_text(node, at + start, at + end, w);
+                        }
+                    }
+                    Piece::Tab { at: t } => {
+                        let stop = font::tab(style, &m, sp);
+                        let x = self.x + self.pending_w;
+                        self.add_text(node, at + t, at + t + 1, if stop > 0.0 { ((x / stop).floor() + 1.0) * stop - x } else { 0.0 });
+                    }
+                    Piece::Newline { at: t } => {
+                        self.add_text(node, at + t, at + t, 0.0);
+                        self.commit();
+                        self.content = true;
+                        self.end_line();
+                        done = from + t as usize + 1;
+                        break;
+                    }
+                }
+            }
+            from = done;
+        }
+        true
+    }
+
+    /// The edge where the lines start.
+    fn align_start(&self) -> Keyword {
+        if self.cx.tree.style(self.block).get(Property::Direction) == Value::Keyword(Keyword::Rtl) { Keyword::Right } else { Keyword::Left }
+    }
+
     /// Add text to the unit that waits. Text of the same node right after it joins the same item.
     #[inline(always)]
     fn add_text(&mut self, node: NodeId, start: u32, end: u32, w: f32) {
@@ -686,8 +1003,15 @@ impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
     /// reaches as far as its font with a `normal` line height. Its own `line-height` does not count (WPT
     /// `display-contents-text-line-height.html`, `display-contents-line-height.html`).
     #[cold]
-    fn reach_text(&mut self, node: NodeId) {
+    fn reach_text(&mut self, node: NodeId, start: u32) {
         let tree = self.cx.tree;
+        if tree.split {
+            let style = self.first(node, start);
+            let m = Metrics::of(style);
+            let (above, below) = reach_of(&m, m.line_height(style));
+            let (shift, root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root));
+            self.reach_in(root, above, below, shift, true);
+        }
         if tree.doc.flat_parent(node).is_some_and(|p| tree.kind(p) == Kind::Contents)
             && let Some(parent) = tree.box_parent(node)
             && tree.style(parent).get(Property::LineHeight) == Value::Keyword(Keyword::Normal)
@@ -745,6 +1069,7 @@ impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
                         before:before.take().unwrap_or(Point {item:i, byte:Some(start), x}),
                         metrics:Metrics::of(style), transform:Transform::of(style),
                         spacing:font::spacing(tree.styles.spaced(), style),
+                        tab:font::tab(style, &Metrics::of(style), font::spacing(tree.styles.spaced(), style)),
                         policy:Wrap::of(style, WhiteSpace::of(style)),
                     });
                 }
@@ -851,12 +1176,12 @@ impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
                     self.below = self.below.max(a.h - a.baseline);
                 }
                 Item::Atomic(ref mut a) => self.place_atomic(a),
-                Item::Place { .. } => {}
+                Item::Place { ref mut shift, ref mut root } => (*shift, *root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root)),
             }
-            if let Item::Text { node, .. } = item {
+            if let Item::Text { node, start, .. } = item {
                 self.mark();
-                if self.cx.tree.contents {
-                    self.reach_text(node);
+                if self.cx.tree.contents || self.cx.tree.split {
+                    self.reach_text(node, start);
                 }
             }
             self.line.push(item);
@@ -889,6 +1214,7 @@ impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
         }
         if self.content {
             self.write();
+            self.fresh = self.last && self.indent.as_ref().is_some_and(|i| i.each);
         }
         self.line_statics.clear();
         // The next line. The boxes that are still open go on to it: they start at its left edge, and they reach as far
@@ -949,6 +1275,9 @@ impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
         let (l, r) = self.cx.floats.band(self.bfc.1 + self.y, h, self.bfc.0, self.bfc.0 + self.width);
         self.left = l - self.bfc.0;
         self.avail = r - l;
+        if self.indent.is_some() || self.narrow != 0.0 {
+            self.tighten();
+        }
     }
 
     /// Place a float, not higher than the top of this line, and write its fragments.
@@ -995,6 +1324,19 @@ impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
             }
         }
         let baseline = above;
+        // `text-align`: move the whole line.
+        let free = (self.avail + self.narrow - self.x).max(0.0);
+        let dx = self.left
+            + match if self.last { self.align_last } else { self.align } {
+                Keyword::Right => free,
+                Keyword::Center => free / 2.0,
+                Keyword::Justify if free > 0.0 => {
+                    self.justify(free);
+                    0.0
+                }
+                _ => 0.0,
+            };
+
         // The baseline of a box in `root`: of the line, or of the `top` or `bottom` box.
         let at_root = |root: u32| match self.aligned.get(root as usize) {
             None => baseline,
@@ -1003,16 +1345,6 @@ impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
         };
         // How far up the text sits from the top of the line, until the next `Item::Place`.
         let mut lift = baseline;
-
-        // `text-align`: move the whole line.
-        let free = (self.avail - self.x).max(0.0);
-        let dx = self.left
-            + match self.align {
-                Keyword::Right => free,
-                Keyword::Center => free / 2.0,
-                _ => 0.0,
-                // `left` and `justify` (not built: see `docs/internal/progress.md`).
-            };
 
         for &i in &self.line_statics {
             self.cx.out[i].rect.x += dx - self.left;
@@ -1032,11 +1364,11 @@ impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
         if let Some(item) = self.cx.marker.take() {
             marker(self.cx, item, dx, y + baseline);
         }
-        for item in self.line.drain(..) {
+        for item in std::mem::take(&mut self.line) {
             match item {
                 Item::Place { shift, root } => lift = at_root(root) - shift,
                 Item::Text { node, start, end, x, w } if end > start => {
-                    let m = Metrics::of(tree.style(node));
+                    let m = Metrics::of(if tree.split { self.first(node, start) } else { tree.style(node) });
                     let at = self.cx.out.len() as u32;
                     let (rx, ry) = moved(self.cx, self.block, tree.box_parent(node).expect("a text node has a parent"));
                     self.cx.out.push(Fragment {
@@ -1070,6 +1402,7 @@ impl<const WRAPS: bool> Breaker<'_, '_, WRAPS> {
         }
         self.baseline = Some(y + baseline);
         self.any = true;
+        self.count += 1;
     }
 
     /// A block inside an inline box: it goes under the line before, as wide as the lines, and the next line goes under it.
@@ -1160,12 +1493,24 @@ fn moved(cx: &Cx, block: NodeId, mut node: NodeId) -> (f32, f32) {
     (x, y)
 }
 
+/// How wide the marker of a list item is, with the space after it, and its style. `None` when it has none.
+fn marker_size<'a>(cx: &Cx<'a>, item: NodeId, number: i32) -> Option<(f32, &'a bare_css::cascade::ComputedStyle)> {
+    let style = cx.tree.style(item);
+    if style.has(groups::LIST)
+        && let Some((w, _)) = crate::boxes::marker_image(&cx.tree, style).and_then(|id| cx.tree.doc.css_image(id).map(|b| (b.0, b.1)))
+    {
+        return Some((w as f32 + 7.0, style));
+    }
+    let (style, text) = crate::boxes::marker_of(&cx.tree, item, number)?;
+    let m = Metrics::of(style);
+    Some((m.px(font::width(m.face, &text)), style))
+}
+
 /// The marker of a list item, on the first line inside it: outside the line, to its left, on the baseline.
 fn marker(cx: &mut Cx, item: NodeId, x: f32, baseline: f32) {
-    let style = cx.tree.style(item);
-    let Some(text) = crate::boxes::marker_text(style, cx.number) else { return };
+    let Some((w, style)) = marker_size(cx, item, cx.number) else { return };
     let m = Metrics::of(style);
-    let w = m.px(font::width(m.face, &text));
+    // In an `rtl` item it is at the right. `x` is the left of the line: the width of the item is not known here, so it stays at the left.
     let at = cx.out.len() as u32;
     cx.out.push(Fragment { rect: Rect { x: x - w, y: baseline - m.ascent, w, h: m.ascent + m.descent }, node: item, kind: FragmentKind::Marker { number: cx.number }, end: at + 1 });
 }

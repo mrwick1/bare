@@ -482,7 +482,7 @@ impl Page {
         }
         self.images.css_read = read;
         let mut ids = Vec::new();
-        for style in f.styles.each().filter(|s| s.picture_set() != 0) {
+        for style in f.styles.each().filter(|s| s.has(bare_css::rare::groups::BOX | bare_css::rare::groups::LIST)) {
             let set = style.pictures();
             use bare_css::values::{Property as P, Value};
             for (p, v) in set.iter() {

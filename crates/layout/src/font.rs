@@ -287,6 +287,16 @@ pub fn spacing(spaced: bool, style: &ComputedStyle) -> (f32, f32) {
     if spaced { (style.px(Property::LetterSpacing), style.px(Property::WordSpacing)) } else { (0.0, 0.0) }
 }
 
+/// The distance between two tab stops, in pixels (`tab-size`: 8 spaces, or a length).
+pub fn tab(style: &ComputedStyle, m: &Metrics, (letter, word): (f32, f32)) -> f32 {
+    let count = match if style.has(bare_css::rare::groups::TAB) { style.pictures().find(Property::TabSize) } else { None } {
+        Some(Value::Length(bare_css::values::Length::Px(x))) => return x,
+        Some(Value::Number(n)) => n,
+        _ => 8.0,
+    };
+    m.px(m.face.space()) * count + count * (letter + word)
+}
+
 /// The width that `letter-spacing` and `word-spacing` add to a piece of text: `letter` after each letter (also the last one,
 /// as in Chrome), and `word` more after each space. An accent that sits on a letter is no letter of its own.
 pub fn extra(text: &str, (letter, word): (f32, f32)) -> f32 {

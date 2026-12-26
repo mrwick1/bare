@@ -120,6 +120,13 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
     let tree = cx.tree;
     let (mut min, mut max) = (0.0f32, 0.0f32);
     let (mut unit, mut line, mut hang) = (0.0f32, 0.0f32, 0.0f32);
+    // `text-indent` is on the first line.
+    if let Some(p) = tree.box_parent(first)
+        && tree.style(p).has(bare_css::rare::groups::FLOW)
+    {
+        unit = crate::inline::Indent::of(tree.styles, tree.style(p), 0.0).amount;
+        line = unit;
+    }
     let mut flow = Flow::new();
     let mut runs = Vec::<Run<'_>>::new();
     let mut before = None;
@@ -137,7 +144,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 let sp = font::spacing(tree.styles.spaced(), style);
                 let spaced = sp != (0.0, 0.0);
                 if BREAKS && runs.is_empty() { word_start = flow.after_space; }
-                let template = Run { item:0, start:0, text:"", x:0.0, before:Point {item:0, byte:None, x:0.0}, metrics:m, transform, spacing:sp,
+                let template = Run { item:0, start:0, text:"", x:0.0, before:Point {item:0, byte:None, x:0.0}, metrics:m, transform, spacing:sp, tab:if BREAKS { font::tab(style, &m, sp) } else { 0.0 },
                     policy:if BREAKS { Wrap::of(style, ws) } else { Wrap::Normal } };
                 for piece in text::pieces(text, ws, transform, m.face, &mut flow) {
                     match piece {
@@ -169,7 +176,8 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                             line += w;
                         }
                         Piece::Tab { at } => {
-                            let w = m.px(8 * m.face.space()) + 8.0 * (sp.0 + sp.1);
+                            let stop = font::tab(style, &m, sp);
+                            let w = if stop > 0.0 { ((line / stop).floor() + 1.0) * stop - line } else { 0.0 };
                             if BREAKS {
                                 runs.push(Run {item:runs.len(), start:at, text:&text[at as usize..at as usize + 1], x:unit,
                                     before:before.take().unwrap_or(Point {item:runs.len(), byte:Some(at), x:unit}), ..template});

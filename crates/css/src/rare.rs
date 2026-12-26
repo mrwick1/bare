@@ -928,6 +928,59 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("page-break-inside", "break-inside"),
 ];
 
+/// What the code that draws and lays out asks a style (`ComputedStyle::has`), each group a bit of the number of its set.
+pub mod groups {
+    pub const FIRST: u32 = 1 << 20;
+    /// The painting of a box: backgrounds, masks, effects, outlines, `text-overflow`.
+    pub const BOX: u32 = FIRST;
+    /// The painting of text.
+    pub const TEXT: u32 = FIRST << 1;
+    /// The lines of text: indent, small capitals, balance.
+    pub const FLOW: u32 = FIRST << 2;
+    /// `tab-size`: the reset sheets put it on `html`, and only a tab asks for it.
+    pub const TAB: u32 = FIRST << 3;
+    /// List markers.
+    pub const LIST: u32 = FIRST << 4;
+    /// The layout of a box: columns, containment, zoom, writing mode.
+    pub const LAYOUT: u32 = FIRST << 5;
+    /// The painting of SVG shapes.
+    pub const SVG: u32 = FIRST << 6;
+    /// Scrolling.
+    pub const SCROLL: u32 = FIRST << 7;
+    /// Transforms.
+    pub const TURN: u32 = FIRST << 8;
+    /// The times of animations.
+    pub const MOTION: u32 = FIRST << 9;
+    /// Counters.
+    pub const COUNT: u32 = FIRST << 10;
+}
+
+/// The group of a property. 0: nothing but a script reads it.
+pub(crate) fn group(p: Property) -> u32 {
+    use Property::*;
+    match p {
+        TextFillColor | TextStrokeColor | TextStrokeWidth | TextShadow | TextDecorationColor | TextDecorationStyle | TextDecorationThickness | TextUnderlineOffset | TextUnderlinePosition | TextEmphasisStyle | TextEmphasisColor
+        | TextEmphasisPosition => groups::TEXT,
+        TextIndent | TextAlignLast | TextWrapStyle | FontVariantCaps | FontVariantPosition => groups::FLOW,
+        TabSize => groups::TAB,
+        ListStyleImage | ListStylePosition => groups::LIST,
+        WritingMode | ColumnCount | ColumnWidth | ColumnFill | ColumnSpan | Contain | ContainIntrinsicWidth | ContainIntrinsicHeight | ContentVisibility | ContainerType | ShapeOutside | ShapeMargin
+        | ShapeImageThreshold | Zoom | ColumnRuleWidth | ColumnRuleStyle | ColumnRuleColor => if p == Contain || p == ColumnRuleStyle { groups::LAYOUT | groups::BOX } else { groups::LAYOUT },
+        ScrollBehavior | ScrollMarginTop | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft | ScrollPaddingTop | ScrollPaddingRight | ScrollPaddingBottom | ScrollPaddingLeft | ScrollSnapAlign
+        | ScrollSnapStop | ScrollSnapType | OverscrollBehaviorX | OverscrollBehaviorY => groups::SCROLL,
+        Rotate | Scale | Perspective | OffsetPath => groups::TURN | groups::BOX,
+        TransformOrigin | PerspectiveOrigin | TransformBox | TransformStyle | BackfaceVisibility | OffsetAnchor | OffsetDistance | OffsetPosition | OffsetRotate => groups::TURN,
+        ClipRule | Cx | Cy | R | Rx | Ry | X | Y | DominantBaseline | FillOpacity | FillRule | MarkerStart | MarkerMid | MarkerEnd | PaintOrder | StopColor | StopOpacity | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit
+        | StrokeOpacity | StrokeWidth | Stroke | Fill | StrokeDasharray | StrokeDashoffset | TextAnchor | VectorEffect => groups::SVG,
+        TextWrapMode | WhiteSpaceCollapse | TextCombineUpright | TextOrientation | TextRendering | UnicodeBidi | Hyphens | HyphenateCharacter | LineBreak | Quotes | FontFeatureSettings | FontKerning | FontOpticalSizing
+        | FontPalette | FontStretch | FontSynthesisWeight | FontSynthesisStyle | FontSynthesisSmallCaps | FontVariantAlternates | FontVariantEastAsian | FontVariantLigatures | FontVariantNumeric | FontVariationSettings
+        | TextDecorationSkipInk | CaretColor | AccentColor | ColorScheme | MathStyle | ImageOrientation | ImageRendering | PrintColorAdjust | ScrollbarColor | Resize | TouchAction | ShapeRendering | ColorInterpolation
+        | ColorInterpolationFilters | FloodColor | FloodOpacity | LightingColor | Page | BreakAfter | BreakBefore | BreakInside | ContainerName => 0,
+        CounterIncrement | CounterReset | CounterSet => groups::COUNT,
+        _ => groups::BOX,
+    }
+}
+
 /// The name of the property that `name` stands for: `name` itself for nearly all of them.
 pub fn alias(name: &str) -> &str {
     if !name.starts_with('-') && !name.starts_with("page-") {

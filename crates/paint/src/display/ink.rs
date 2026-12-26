@@ -8,6 +8,8 @@ use bare_css::rare::Atom;
 /// A run that `Builder::run` made: its left and right edge, the baseline, and the letters in `DisplayList::text`.
 #[derive(Clone, Copy)]
 pub(super) struct Run {
+    /// `font-style: italic`.
+    pub slant: bool,
     pub x: (f32, f32),
     pub baseline: i32,
     pub m: Metrics,
@@ -60,7 +62,7 @@ impl Builder<'_> {
             let size = Metrics::of(style).size;
             let auto = snap(size * 0.05).max(1);
             let (mut color, mut thick, mut kind, mut offset, mut below) = (argb(style.color(Property::TextColor)), auto, Keyword::Solid, None, false);
-            if style.picture_set() != 0 {
+            if style.has(groups::TEXT) {
                 let set = style.pictures();
                 let px = |v: Value| match v {
                     Value::Length(Length::Px(x)) => Some(x),
@@ -137,6 +139,9 @@ impl Builder<'_> {
         if r.spacing != (0.0, 0.0) {
             self.list.lines.push(Item::Spacing { letter: r.spacing.0, word: r.spacing.1 });
         }
+        if r.slant {
+            self.list.lines.push(Item::Slant);
+        }
         self.list.lines.push(Item::Text { x: r.x.0 + dx, baseline: r.baseline + snap(dy), size: r.m.size, color, at: r.at, len: r.len, face: r.m.face });
     }
 
@@ -178,7 +183,7 @@ impl Builder<'_> {
         let mut x = r.x.0;
         for (c, wide) in letters(&text, r) {
             let mut out = Vec::new();
-            crate::glyphs::flatten(r.m.face, c, 6, |u, v| (x + u * r.m.size, r.baseline as f32 + v * r.m.size), &mut out);
+            crate::glyphs::flatten(r.m.face, c, 6, |u, v| (x + (u - if r.slant { v * crate::glyphs::LEAN } else { 0.0 }) * r.m.size, r.baseline as f32 + v * r.m.size), &mut out);
             for line in out.split(|p| p.0.is_nan()).filter(|l| l.len() > 1) {
                 let at = self.list.points.len() as u32;
                 self.list.points.extend_from_slice(line);

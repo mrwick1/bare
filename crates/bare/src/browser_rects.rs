@@ -36,7 +36,7 @@ use bare_html::dom::{Document, NodeData, NodeId};
 use bare_layout::boxes::{Kind, Tree};
 use bare_layout::font::{self, Metrics};
 use bare_layout::fragment::{Fragment, Kind as Frag, Layout, Rect};
-use bare_layout::text::WhiteSpace;
+use bare_layout::text::{Transform, WhiteSpace};
 use bare_layout::Fast;
 use bare_paint::Scroll;
 use std::cell::OnceCell;
@@ -253,8 +253,11 @@ impl<'a> Pass<'a> {
         let collapse = style.is_some_and(|st| WhiteSpace::of(st).collapse);
         let spacing = style.map_or((0.0, 0.0), |s| font::spacing(true, s));
         let (mut units, mut prev, mut extra) = (0, false, 0.0);
+        let transform = style.map_or(Transform::None, Transform::of);
+        let mut fresh = text[..s].chars().next_back().is_none_or(is_space);
         for (c, w) in font::widths(m.face, &text[s..o]) {
             let sp = is_space(c);
+            let w = if transform == Transform::None { w } else { bare_layout::text::transformed_width(m.face, c, transform, &mut fresh) };
             if !(collapse && sp && prev) {
                 units += w;
                 if w != 0 {
@@ -507,8 +510,11 @@ pub(crate) fn text_at(g: &Geo, s: &Scroll, x: f32, y: f32) -> Option<(NodeId, u3
     let style = g.styles.style(doc.flat_parent(f.node)?)?;
     let (m, collapse, spacing) = (Metrics::of(style), WhiteSpace::of(style).collapse, font::spacing(true, style));
     let (mut units, mut prev, mut extra, mut at) = (0, false, 0.0, start as usize);
+    let transform = Transform::of(style);
+    let mut fresh = text[..at].chars().next_back().is_none_or(is_space);
     for ((i, c), (_, w)) in text[start as usize..end as usize].char_indices().zip(font::widths(m.face, &text[start as usize..end as usize])) {
         let sp = is_space(c);
+        let w = if transform == Transform::None { w } else { bare_layout::text::transformed_width(m.face, c, transform, &mut fresh) };
         let w = if collapse && sp && prev { 0 } else { w };
         let more = if w != 0 { spacing.0 } else { 0.0 } + if !(collapse && sp && prev) && (c == ' ' || c == '\u{a0}') { spacing.1 } else { 0.0 };
         let width = m.px(w) + more;

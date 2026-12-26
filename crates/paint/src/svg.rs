@@ -22,6 +22,7 @@
 //! paint servers (`url(#a)`), `preserveAspectRatio` other than the default, `stroke-width` from a style sheet, a unit other than `px` or none.
 
 use crate::display::argb;
+use bare_css::rare::groups;
 use bare_css::cascade::{ComputedStyle, Styles};
 pub use bare_css::path::GeometryMath;
 pub(crate) use bare_css::path::NativeMath;
@@ -650,7 +651,7 @@ fn nearest<'a>(doc: &'a Document, root: NodeId, node: NodeId, name: &str) -> Opt
 fn dash(doc: &Document, styles: &Styles, root: NodeId, node: NodeId) -> (Vec<f32>, f32) {
     let (mut array, mut offset, mut n) = (None, None, Some(node));
     while let Some(e) = n {
-        let style = styles.style(e).filter(|st| st.picture_set() != 0);
+        let style = styles.style(e).filter(|st| st.has(groups::SVG));
         let cascade = |p| style.map_or(Value::Initial, |st| st.picture(p));
         let own = |name| inline(doc, e, name).or_else(|| attr(doc, e, name));
         if array.is_none() {

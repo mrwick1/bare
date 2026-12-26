@@ -316,9 +316,11 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 st.clips.pop();
             }
             Item::Spacing { letter, word } => spacing = (letter, word),
+            Item::Slant => st.glyphs.lean(true),
             Item::Text { x, baseline, size, color, at: from, len, face } => {
                 let sp = std::mem::take(&mut spacing);
                 text(canvas, &mut *st.glyphs, clip, x * s + tx as f32, px(baseline, s) + ty, size * s, color, face, (sp.0 * s, sp.1 * s), &list.text[from as usize..(from + len) as usize]);
+                st.glyphs.lean(false);
             }
             Item::PushScroll(node) => {
                 st.offsets.push(off);

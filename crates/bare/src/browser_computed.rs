@@ -259,8 +259,7 @@ fn pseudo_kind(s: &str) -> u8 {
     let new = matches!(name, "marker" | "placeholder" | "selection" | "backdrop" | "file-selector-button")
         || name.strip_prefix("-webkit-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
     match name {
-        "before" => GENERATED + bare_css::selector::BEFORE,
-        "after" => GENERATED + bare_css::selector::AFTER,
+        _ if (old || double) && bare_css::selector::PARTS.contains(&name) => GENERATED + bare_css::selector::PARTS.iter().position(|p| *p == name).unwrap_or(0) as u8,
         _ if old || (double && new) => PSEUDO,
         _ => EMPTY,
     }

@@ -33,6 +33,7 @@
 //! cut over two lines draws the borders of all four sides on each piece. `z-index` of an inline box does nothing.
 
 use crate::canvas::{IRect, Shape};
+use bare_css::rare::groups;
 use bare_css::cascade::{ComputedStyle, Styles};
 use bare_css::color::Color;
 use bare_css::values::{Keyword, Length, Property, Value};
@@ -65,6 +66,8 @@ pub enum Item {
     Text { x: f32, baseline: i32, size: f32, color: u32, at: u32, len: u32, face: Face },
     /// The `letter-spacing` and the `word-spacing`, in pixels, of the `Text` that comes next. Only a run that has spacing has this item.
     Spacing { letter: f32, word: f32 },
+    /// The `Text` that comes next is slanted (`font-style: italic`).
+    Slant,
     /// A rectangle with round corners: `DisplayList::shapes[shape]`.
     Fill { shape: u32, color: u32 },
     /// What is in `shapes[shape]` and not in `shapes[shape + 1]`: a round border.
@@ -300,7 +303,7 @@ impl DisplayList {
         let mut propagated = root;
         let mut canvas = root_bg;
         let has_picture = |n: NodeId| {
-            styles.style(n).is_some_and(|s| s.picture_set() != 0 && s.pictures().find(Property::BackgroundImage).is_some())
+            styles.style(n).is_some_and(|s| s.has(groups::BOX) && s.pictures().find(Property::BackgroundImage).is_some())
         };
         if root_bg.a == 0 && !has_picture(root)
             && let Some(body) = doc.children(root).find(|&n| matches!(doc.data(n), NodeData::Element { .. }) && doc.element_name(n) == "body")
@@ -316,7 +319,7 @@ impl DisplayList {
         let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
         for style in styles.each() {
             page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || moved(style) || unit(styles, style);
-            page.layers |= style.picture_set() != 0;
+            page.layers |= style.has(groups::BOX | groups::TEXT);
             page.deco |= style.get(Property::TextDecoration) != Value::Keyword(Keyword::None);
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
@@ -513,7 +516,7 @@ pub(crate) fn within(doc: &Document, n: NodeId, owner: NodeId) -> bool {
     false
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
     fn push(&mut self, line: bool, item: Item) {
         if line {
             self.list.lines.push(item);
@@ -578,7 +581,7 @@ impl Builder<'_> {
         let mut last = (0, 0);
         for f in &self.frags[i..self.frags[i].end as usize] {
             let (mut x0, mut y0, mut x1, mut y1) = (f.rect.x.floor() as i32, f.rect.y.floor() as i32, (f.rect.x + f.rect.w).ceil() as i32, (f.rect.y + f.rect.h).ceil() as i32);
-            if self.page.layers && let style = self.tree.style(f.node) && style.picture_set() != 0 {
+            if self.page.layers && let style = self.tree.style(f.node) && style.has(groups::BOX | groups::TEXT) {
                 // Shadows, outlines and filters paint outside the box.
                 if last.0 != style.picture_set() {
                     last = (style.picture_set(), self.spill(style));
@@ -678,7 +681,7 @@ impl Builder<'_> {
         let outer = turn.map(|(_, r)| (std::mem::replace(&mut self.view, r), std::mem::take(&mut self.clips)));
         let clip = if i > 0 && clips(&self.tree, f.node) { Some(padding_box(&f, style)) } else { None };
         let mut effect = Open::Nothing;
-        if self.page.layers && i > 0 && style.picture_set() != 0 {
+        if self.page.layers && i > 0 && style.has(groups::BOX) {
             effect = self.effect(i, &f, style);
             if let Open::Hidden = effect {
                 if let Some((at, _)) = turn {
@@ -725,11 +728,11 @@ impl Builder<'_> {
                     self.list.shapes.push(inner);
                 }
             }
-            if style.picture_set() != 0 && style.picture(Property::TextOverflow) == Value::Keyword(Keyword::Ellipsis) {
+            if style.has(groups::BOX) && style.picture(Property::TextOverflow) == Value::Keyword(Keyword::Ellipsis) {
                 let inset = style.px(Property::BorderRightWidth).max(0.0) + style.px(Property::PaddingRight).max(0.0);
                 self.ellipsis = Some((f.node, f.rect.x + f.rect.w - inset));
             }
-            if style.picture_set() != 0 && matches!(style.picture(Property::LineClamp), Value::Number(_)) {
+            if style.has(groups::BOX) && matches!(style.picture(Property::LineClamp), Value::Number(_)) {
                 self.clamp = clamped(self.frags, i, content_box(&f, style));
             }
             if self.areas.is_some() {
@@ -873,7 +876,7 @@ impl Builder<'_> {
             self.list.items.push(Item::PopClip);
             self.clips.pop();
         }
-        if self.page.layers && style.picture_set() != 0 {
+        if self.page.layers && style.has(groups::BOX) {
             self.outline(&f, style);
             self.end_effect(effect);
         }
@@ -970,7 +973,7 @@ impl Builder<'_> {
 
     /// The box at the fragment `j` is in the flow of the context: its outline waits for the end of the lines.
     fn outlined(&mut self, j: usize, style: &ComputedStyle) {
-        if self.page.layers && style.picture_set() != 0 && style.pictures().find(Property::OutlineStyle).is_some() {
+        if self.page.layers && style.has(groups::BOX) && style.pictures().find(Property::OutlineStyle).is_some() {
             self.outlines.push(j as u32);
         }
     }
@@ -982,7 +985,7 @@ impl Builder<'_> {
         }
         let b = border_box(f);
         // The properties that few elements use.
-        let set = if self.page.layers && style.picture_set() != 0 { Some(style.pictures()) } else { None };
+        let set = if self.page.layers && style.has(groups::BOX) { Some(style.pictures()) } else { None };
         // A box outside the canvas has nothing to draw: no shape, no dash, no text of its own. A shadow or an outline can reach in.
         let by = if set.is_some() { self.spill(style) } else { 0 };
         if (IRect { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by }).intersect(self.view).is_empty() {
@@ -1414,7 +1417,7 @@ impl Builder<'_> {
             Value::Keyword(Keyword::Fill) if video => Value::Keyword(Keyword::Contain),
             v => v,
         };
-        let at_place = if style.picture_set() != 0 { style.pictures().find(Property::ObjectPosition) } else { None };
+        let at_place = if style.has(groups::BOX) { style.pictures().find(Property::ObjectPosition) } else { None };
         let fitted = fitted_image(r, bitmap.0, bitmap.1, fit, |w, h| match at_place {
             Some(v) => effects::placed(self.tree.styles, v, w, h),
             None => (w / 2, h / 2),
@@ -1544,6 +1547,15 @@ impl Builder<'_> {
         let a = self.tree.controls;
         let get = |name: Option<_>| name.and_then(|at| self.doc.attr(f.node, at)).unwrap_or("");
         let m = Metrics::of(style);
+        let faint = || match self.tree.styles.generated(f.node, bare_css::selector::PLACEHOLDER) {
+            Some(s) => (argb(s.color(Property::TextColor)), s.get(Property::Opacity)),
+            None => (0xff75_7575, Value::Number(1.0)),
+        };
+        let ghost = |text: &str| {
+            let (color, share) = faint();
+            let share = if let Value::Number(n) = share { n.clamp(0.0, 1.0) } else { 1.0 };
+            (text.to_string(), (color & 0xff_ffff) | ((((color >> 24) as f32) * share).round() as u32) << 24)
+        };
         let (value, color): (String, u32) = match c {
             Control::Field => {
                 let hosted = self.list.hosted.iter().find(|h| h.0 == f.node).map(|h| h.1);
@@ -1553,7 +1565,7 @@ impl Builder<'_> {
                 let v = if hosted.is_some() { "" } else { get(a.value) };
                 let is_password = a.kind.and_then(|k| self.doc.attr(f.node, k)).is_some_and(|k| k.eq_ignore_ascii_case("password"));
                 if v.is_empty() {
-                    (get(a.placeholder).to_string(), 0xff75_7575)
+                    ghost(get(a.placeholder))
                 } else if is_password {
                     ("\u{2022}".repeat(v.chars().count()), argb(style.color(Property::TextColor)))
                 } else {
@@ -1575,7 +1587,7 @@ impl Builder<'_> {
                 if hosted == Some(true) || (hosted.is_none() && self.doc.children(f.node).next().is_some()) {
                     return;
                 }
-                (get(a.placeholder).to_string(), 0xff75_7575)
+                ghost(get(a.placeholder))
             }
             _ => return,
         };
@@ -1643,7 +1655,7 @@ impl Builder<'_> {
     /// A run of text in the lines. The text is what layout measured: the spaces collapsed and the case changed, as
     /// `text::shown` does.
     fn text(&mut self, f: &Fragment, j: usize, start: usize, end: usize) {
-        let style = self.tree.style(f.node);
+        let style = if self.tree.split { self.part_style(f, j, start) } else { self.tree.style(f.node) };
         if style.get(Property::Visibility) != Value::Keyword(Keyword::Visible) {
             return;
         }
@@ -1673,7 +1685,75 @@ impl Builder<'_> {
         {
             ellipsize(&mut self.list.text, at, (limit - f.rect.x, m.size, m.face));
         }
+        if matches!(transform, Transform::Small | Transform::AllSmall) {
+            return self.small_caps(f, style, m, at, (raw, ws, transform));
+        }
         self.run(f, style, m, at);
+    }
+
+    /// The style of a text on a page with a `::first-letter` or a `::first-line`.
+    #[cold]
+    fn part_style(&self, f: &Fragment, j: usize, start: usize) -> &'a ComputedStyle {
+        let own = self.tree.style(f.node);
+        let of = self.tree.text_style(f.node, start as u32);
+        if !std::ptr::eq(own, of) {
+            return of;
+        }
+        // The block around the text, and the first text in it.
+        let mut n = f.node;
+        while let Some(p) = self.tree.box_parent(n) {
+            n = p;
+            if self.tree.kind(p) != boxes::Kind::Inline {
+                break;
+            }
+        }
+        let Some(line) = self.tree.line_style(n, f.node) else { return own };
+        let mut k = j;
+        while k > 0 && !(self.frags[k].node == n && self.frags[k].kind == FragmentKind::Box) {
+            k -= 1;
+        }
+        let first = self.frags[k..].iter().find(|t| matches!(t.kind, FragmentKind::Text { .. }));
+        // A text of the first line starts above the bottom of the first text.
+        if first.is_some_and(|t| f.rect.y + f.rect.h / 2.0 < t.rect.y + t.rect.h) { line } else { own }
+    }
+
+    /// The text at `at` in small capitals: a run for each part of one size. `raw` is the text as the page has it.
+    #[cold]
+    fn small_caps(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize, (raw, ws, transform): (&str, WhiteSpace, Transform)) {
+        let shown = self.list.text.split_off(at);
+        let spacing = font::spacing(self.tree.styles.spaced(), style);
+        let mut part = *f;
+        let (mut from, mut prev) = (0, false);
+        // The letters of `raw`, with the end of each in `shown`.
+        let mut to = 0;
+        let mut ends = Vec::new();
+        for c in raw.chars() {
+            let space = matches!(c, ' ' | '\t' | '\n');
+            if ws.collapse && space && prev {
+                continue;
+            }
+            prev = space;
+            let is = bare_layout::text::is_small(c, transform);
+            to += if space && ws.collapse { 1 } else { c.to_uppercase().map(char::len_utf8).sum() };
+            ends.push((is, to));
+        }
+        let mut k = 0;
+        while k < ends.len() {
+            let small = ends[k].0;
+            while k < ends.len() && ends[k].0 == small {
+                k += 1;
+            }
+            // An ellipsis can have cut the text.
+            let end = ends[k - 1].1.min(shown.len());
+            let Some(text) = shown.get(from..end).filter(|t| !t.is_empty()) else { break };
+            let m2 = if small { Metrics { size: m.size * text::SMALL as f32 / 10.0, ..m } } else { m };
+            part.rect.w = m2.px(font::width(m2.face, text)) + font::extra(text, spacing);
+            let at = self.list.text.len();
+            self.list.text.push_str(text);
+            self.run(&part, style, m2, at);
+            part.rect.x += part.rect.w;
+            from = end;
+        }
     }
 
     fn marker(&mut self, f: &Fragment, number: i32) {
@@ -1681,7 +1761,18 @@ impl Builder<'_> {
         if style.get(Property::Visibility) != Value::Keyword(Keyword::Visible) {
             return;
         }
-        let Some(text) = boxes::marker_text(style, number) else { return };
+        if style.has(groups::LIST)
+            && let Some(id) = boxes::marker_image(&self.tree, style)
+            && let Some(b) = self.doc.css_image(id)
+        {
+            // At its own size, on the baseline.
+            let (w, h) = (b.0 as i32, b.1 as i32);
+            let (x, y) = (snap(f.rect.x), snap(f.rect.y + Metrics::of(style).ascent) - h);
+            let at = self.list.layers.len() as u32;
+            self.list.layers.push(crate::layer::Layer { bitmap: b.clone(), tile: (b.0, b.1), origin: (x, y), repeat: (false, false), color: 0 });
+            return self.list.lines.push(Item::Layer { r: IRect { x0: x, y0: y, x1: x + w, y1: y + h }, at });
+        }
+        let Some((style, text)) = boxes::marker_of(&self.tree, f.node, number) else { return };
         let at = self.list.text.len();
         self.list.text.push_str(&text);
         self.run(f, style, Metrics::of(style), at);
@@ -1690,7 +1781,7 @@ impl Builder<'_> {
     /// The item for the text that was just added at `at`. It drops the text again if nothing of it is on the canvas.
     fn run(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize) {
         let mut color = argb(style.color(Property::TextColor));
-        let set = if self.page.layers && style.picture_set() != 0 { Some(style.pictures()) } else { None };
+        let set = if self.page.layers && style.has(groups::TEXT) { Some(style.pictures()) } else { None };
         if let Some(set) = set {
             if let Value::Color(c) = set.get(Property::TextFillColor) {
                 color = argb(c);
@@ -1710,13 +1801,17 @@ impl Builder<'_> {
             return;
         }
         let spacing = font::spacing(self.tree.styles.spaced(), style);
-        let run = ink::Run { x: (x0, x1), baseline, m, at: at as u32, len: len as u32, spacing };
+        let slant = style.get(Property::FontStyle) != Value::Keyword(Keyword::Normal) && style.pictures().find(Property::FontSynthesisStyle).is_none();
+        let run = ink::Run { slant, x: (x0, x1), baseline, m, at: at as u32, len: len as u32, spacing };
         if self.ink.is_none() && let Some(v) = set.and_then(|set| set.find(Property::TextShadow)) {
             self.text_shadows(&run, v, style);
         }
         if color >> 24 != 0 {
             if spacing != (0.0, 0.0) {
                 self.list.lines.push(Item::Spacing { letter: spacing.0, word: spacing.1 });
+            }
+            if slant {
+                self.list.lines.push(Item::Slant);
             }
             self.list.lines.push(Item::Text { x: x0, baseline, size: m.size, color, at: at as u32, len: len as u32, face: m.face });
         }
@@ -1867,7 +1962,7 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
         return false;
     }
     // A background image takes the native look away.
-    if style.picture_set() != 0 && style.pictures().find(Property::BackgroundImage).is_some() {
+    if style.has(groups::BOX) && style.pictures().find(Property::BackgroundImage).is_some() {
         return false;
     }
     let (bg, width, kind) = match c {

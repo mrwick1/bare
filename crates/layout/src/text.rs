@@ -87,11 +87,12 @@ pub(crate) fn grapheme_breaks<'a>(parts: impl Iterator<Item = &'a str>) -> Vec<u
 
 /// The same case conversion as Pieces::width, with word-start state across sources.
 /// Spacing still counts source letters, as font::extra does.
-pub(crate) fn transformed_width(face: Face, c: char, transform: Transform, word_start: &mut bool) -> Units {
+pub fn transformed_width(face: Face, c: char, transform: Transform, word_start: &mut bool) -> Units {
     let width = match transform {
         Transform::Upper => c.to_uppercase().map(|u| font::width_of(face, u)).sum(),
         Transform::Lower => c.to_lowercase().map(|l| font::width_of(face, l)).sum(),
         Transform::Capitalize if *word_start => c.to_uppercase().map(|u| font::width_of(face, u)).sum(),
+        Transform::Small | Transform::AllSmall => small_width(face, c, transform),
         _ => font::width_of(face, c),
     };
     *word_start = matches!(c, ' ' | '\t' | '\n');
@@ -106,15 +107,52 @@ pub enum Transform {
     Lower,
     /// The first letter of each word.
     Capitalize,
+    /// `font-variant-caps: small-caps`: the small letters are capitals at `SMALL` of the size.
+    Small,
+    /// `all-small-caps`: all letters are.
+    AllSmall,
+}
+
+/// The size of the small capitals, in tenths. The fonts have none of their own: Chrome makes them the same way.
+pub const SMALL: u32 = 7;
+
+/// Is `c` drawn as a small capital?
+pub fn is_small(c: char, transform: Transform) -> bool {
+    c.is_lowercase() || transform == Transform::AllSmall && c.is_uppercase()
+}
+
+fn small_width(face: Face, c: char, transform: Transform) -> Units {
+    if is_small(c, transform) { c.to_uppercase().map(|u| font::width_of(face, u) * SMALL / 10).sum() } else { font::width_of(face, c) }
 }
 
 impl Transform {
     pub fn of(style: &ComputedStyle) -> Transform {
+        if style.has(bare_css::rare::groups::FLOW)
+            && let Some(t) = Transform::caps(style)
+        {
+            return t;
+        }
         match style.get(Property::TextTransform) {
             Value::Keyword(Keyword::Uppercase) => Transform::Upper,
             Value::Keyword(Keyword::Lowercase) => Transform::Lower,
             Value::Keyword(Keyword::Capitalize) => Transform::Capitalize,
             _ => Transform::None,
+        }
+    }
+
+    /// `font-variant-caps`, if it changes a letter.
+    #[inline(never)]
+    fn caps(style: &ComputedStyle) -> Option<Transform> {
+        let all = match style.pictures().find(Property::FontVariantCaps)? {
+            Value::Keyword(Keyword::SmallCaps | Keyword::PetiteCaps) => false,
+            Value::Keyword(Keyword::AllSmallCaps | Keyword::AllPetiteCaps | Keyword::Unicase) => true,
+            _ => return None,
+        };
+        // Capitals from `text-transform` have no small letter left.
+        match style.get(Property::TextTransform) {
+            Value::Keyword(Keyword::Uppercase) if !all => Some(Transform::Upper),
+            Value::Keyword(Keyword::Lowercase) => Some(Transform::AllSmall),
+            _ => Some(if all { Transform::AllSmall } else { Transform::Small }),
         }
     }
 }
@@ -193,7 +231,7 @@ impl Iterator for Pieces<'_> {
                 }
                 self.pos = end;
                 let word = &self.text[start..end];
-                let width = if high < 0x80 { font::ascii_width(self.face, word.as_bytes()) } else { self.width(word) };
+                let width = if high < 0x80 && self.transform == Transform::None { font::ascii_width(self.face, word.as_bytes()) } else { self.width(word) };
                 self.flow.after_space = false;
                 return Some(Piece::Word { start: start as u32, end: end as u32, width });
             }
@@ -235,11 +273,14 @@ impl Iterator for Pieces<'_> {
 impl Pieces<'_> {
     /// The width of a word, after `text-transform`. A change of case can change the number of letters: `ß` becomes `SS`.
     fn width(&self, word: &str) -> Units {
-        if word.is_ascii() || self.transform == Transform::None {
-            return font::width(self.face, word);
-            // In ASCII, a change of case never changes the number of letters.
-        }
         let face = self.face;
+        match self.transform {
+            Transform::None => return font::width(face, word),
+            // In Noto Sans Mono, all letters of ASCII have one width.
+            _ if face.is_mono() && word.is_ascii() && !matches!(self.transform, Transform::Small | Transform::AllSmall) => return font::width(face, word),
+            Transform::Small | Transform::AllSmall => return word.chars().map(|c| small_width(face, c, self.transform)).sum(),
+            _ => {}
+        }
         let upper = |c: char| c.to_uppercase().fold(0, |sum: Units, u| sum + font::width_of(face, u));
         let lower = |c: char| c.to_lowercase().fold(0, |sum: Units, l| sum + font::width_of(face, l));
         let mut chars = word.chars();
@@ -272,6 +313,7 @@ pub fn shown(text: &str, ws: WhiteSpace, transform: Transform, mut word_start: b
                 Transform::Upper => out.extend(c.to_uppercase()),
                 Transform::Lower => out.extend(c.to_lowercase()),
                 Transform::Capitalize if word_start && !space => out.extend(c.to_uppercase()),
+                Transform::Small | Transform::AllSmall => out.extend(c.to_uppercase()),
                 _ => out.push(c),
             }
         }

@@ -4,8 +4,7 @@
 //! the sheets), as for `background-image`. The text is the value as `getComputedStyle` gives it: `"a" attr(title)`. `text` reads it again
 //! to make the text of the box. `normal` and `none` are keywords, and they make no box.
 //!
-//! Known: strings, `attr(name)`, `open-quote` and `close-quote` (the English quotes), `no-open-quote` and `no-close-quote` (no text).
-//! Left out: `counter()` and `counters()` give no text, `url()` and the other images give no text, and the quotes do not nest.
+//! Known: strings, `attr(name)`, the quotes, `counter()` and `counters()`. Left out: `url()` and the other images give no text.
 
 use std::borrow::Cow;
 
@@ -125,18 +124,79 @@ pub fn serialize(v: Value) -> String {
     }
 }
 
-/// The text of the box, or `None` when the value makes no box (`normal`, `none`). `attr` gives the value of an attribute of the element.
-pub fn text(v: Value, attr: impl Fn(&str) -> Option<String>) -> Option<String> {
+/// What the text of a box can ask for.
+pub struct Ask<'a> {
+    /// The value of an attribute of the element.
+    pub attr: &'a dyn Fn(&str) -> Option<String>,
+    /// The values of a counter, the outer one first.
+    pub counter: &'a dyn Fn(&str) -> Vec<i32>,
+    /// `quotes`: the open and the close mark of each depth, or `None` for `quotes: none`.
+    pub quotes: Option<Vec<(String, String)>>,
+}
+
+/// The marks of `quotes: auto`.
+pub fn english() -> Vec<(String, String)> {
+    vec![("\u{201c}".into(), "\u{201d}".into()), ("\u{2018}".into(), "\u{2019}".into())]
+}
+
+/// Does the value ask for a counter?
+pub fn counts(v: Value) -> bool {
+    matches!(v, Value::Number(id) if crate::urls::get(id as u32).is_some_and(|t| t.contains("counter")))
+}
+
+/// The text of `counter(name, style)` or `counters(name, "joint", style)`.
+fn counted(word: &str, ask: &Ask<'_>) -> Option<String> {
+    let mut tokens = tokenize(word).filter(|t| !matches!(t, Token::Whitespace | Token::Comma | Token::CloseParen));
+    let Token::Function(f) = tokens.next()? else { return None };
+    let Token::Ident(name) = tokens.next()? else { return None };
+    let values = (ask.counter)(&name);
+    let joint = match &*f {
+        "counter" => None,
+        "counters" => match tokens.next()? {
+            Token::String(s) => Some(s),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let style = match tokens.next() {
+        Some(Token::Ident(s)) => s.to_ascii_lowercase(),
+        _ => "decimal".into(),
+    };
+    let one = |&n: &i32| crate::counters::format(&style, n);
+    Some(match joint {
+        Some(j) => values.iter().map(one).collect::<Vec<_>>().join(&j),
+        None => one(values.last()?),
+    })
+}
+
+/// The text of the box, or `None` when the value makes no box (`normal`, `none`). `depth`: how many quotes are open.
+pub fn text(v: Value, ask: &Ask<'_>, depth: &mut usize) -> Option<String> {
     let Value::Number(id) = v else { return None };
     let source = crate::urls::get(id as u32)?;
     let mut out = String::new();
+    let mark = |depth: usize| ask.quotes.as_ref().and_then(|q| q.get(depth).or(q.last()));
     for item in items(&source)? {
         match item {
             Item::Text(s) => out.push_str(&s),
-            Item::Attr(n) => out.push_str(&attr(&n).unwrap_or_default()),
-            Item::Word(w) if w == "open-quote" => out.push('\u{201c}'),
-            Item::Word(w) if w == "close-quote" => out.push('\u{201d}'),
-            Item::Word(_) => {}
+            Item::Attr(n) => out.push_str(&(ask.attr)(&n).unwrap_or_default()),
+            Item::Word(w) => match w.as_str() {
+                "open-quote" | "no-open-quote" => {
+                    if w == "open-quote" {
+                        out.push_str(mark(*depth).map_or("", |q| &q.0));
+                    }
+                    *depth += 1;
+                }
+                "close-quote" | "no-close-quote" => {
+                    // A close with no open: the first pair is not used (CSS Generated Content 3, 3.2).
+                    if *depth > 0 {
+                        *depth -= 1;
+                        if w == "close-quote" {
+                            out.push_str(mark(*depth).map_or("", |q| &q.1));
+                        }
+                    }
+                }
+                _ => out.push_str(&counted(&w, ask).unwrap_or_default()),
+            },
         }
     }
     Some(out)
@@ -166,11 +226,14 @@ mod tests {
 
     #[test]
     fn text_reads_strings_attributes_and_quotes() {
-        let attr = |n: &str| (n == "title").then(|| "T".to_string());
-        assert_eq!(text(parse("'a' attr(title) attr(nope) 'b'").unwrap(), attr).as_deref(), Some("aTb"));
-        assert_eq!(text(parse("''").unwrap(), attr).as_deref(), Some(""));
-        assert_eq!(text(parse("open-quote 'x' close-quote counter(n)").unwrap(), attr).as_deref(), Some("\u{201c}x\u{201d}"));
-        assert_eq!(text(parse("none").unwrap(), attr), None);
-        assert_eq!(text(parse("normal").unwrap(), attr), None);
+        let ask = Ask { attr: &|n: &str| (n == "title").then(|| "T".to_string()), counter: &|_| vec![1, 4], quotes: Some(english()) };
+        let text = |v: Value, ask: &Ask| text(v, ask, &mut 0);
+        assert_eq!(text(parse("'a' attr(title) attr(nope) 'b'").unwrap(), &ask).as_deref(), Some("aTb"));
+        assert_eq!(text(parse("''").unwrap(), &ask).as_deref(), Some(""));
+        assert_eq!(text(parse("open-quote 'x' close-quote counter(n)").unwrap(), &ask).as_deref(), Some("\u{201c}x\u{201d}4"));
+        assert_eq!(text(parse("open-quote open-quote close-quote close-quote close-quote").unwrap(), &ask).as_deref(), Some("\u{201c}\u{2018}\u{2019}\u{201d}"));
+        assert_eq!(text(parse("counters(n, '.') counter(n, upper-roman) counters(n, '-', lower-alpha)").unwrap(), &ask).as_deref(), Some("1.4IVa-d"));
+        assert_eq!(text(parse("none").unwrap(), &ask), None);
+        assert_eq!(text(parse("normal").unwrap(), &ask), None);
     }
 }

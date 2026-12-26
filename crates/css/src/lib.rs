@@ -6,6 +6,7 @@ pub mod cascade;
 pub mod color;
 mod colors;
 pub mod content;
+pub mod counters;
 pub mod modern_color;
 pub mod form;
 pub mod generated;
