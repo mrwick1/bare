@@ -1,5 +1,7 @@
 //! `light-dark()` in a shorthand of a `style`: the longhands have no text of their own, as with `var()`.
 
+use crate::eng_new::Peek;
+
 #[test]
 fn a_shorthand_with_light_dark_works_from_a_script() {
     let doc = bare_html::tree::parse("<!doctype html><body style='color-scheme:dark'><div id=a></div></body>");
