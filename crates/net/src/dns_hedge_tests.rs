@@ -160,8 +160,13 @@ fn both(act: Act, n: u8) -> Fake {
 fn look(servers: &[&Fake], name: &str) -> (Result<(Vec<IpAddr>, u32), String>, Duration) {
     let addrs: Vec<SocketAddr> = servers.iter().map(|f| f.addr).collect();
     let t = Instant::now();
-    let r = lookup(&addrs, name);
+    let r = lookup(health(), &addrs, name);
     (r, t.elapsed())
+}
+
+/// A memory of silent servers for one test. The tests run at the same time, so they do not share the real one.
+fn health() -> &'static Mutex<Silent> {
+    Box::leak(Box::new(Mutex::new(Silent::new())))
 }
 
 fn ms(n: u64) -> Duration {
@@ -314,6 +319,38 @@ fn a_dead_port_gives_an_error_at_once() {
         s.local_addr().unwrap()
     };
     let t = Instant::now();
-    assert!(lookup(&[addr], "a.test").is_err());
+    assert!(lookup(health(), &[addr], "a.test").is_err());
     assert!(t.elapsed() < ms(1000));
+}
+
+#[test]
+fn a_silent_server_goes_last_for_a_while_and_then_first_again() {
+    let (silent, good) = (both(Act::Drop, 1), both(Act::Answer, 2));
+    let (h, servers) = (health(), [silent.addr, good.addr]);
+    assert_eq!(lookup(h, &servers, "a.test").unwrap().0, vec![good.v4(), good.v6()]); // pays the hedge time once
+    let before = silent.seen.load(Relaxed);
+    assert_eq!(before, 2);
+    let t = Instant::now();
+    assert_eq!(lookup(h, &servers, "b.test").unwrap().0, vec![good.v4(), good.v6()]);
+    assert!(t.elapsed() < ms(500), "the second name took {:?}", t.elapsed());
+    assert_eq!(silent.seen.load(Relaxed), before); // the silent server got no question
+    assert_eq!(h.lock().unwrap().until.len(), 1);
+}
+
+#[test]
+fn the_memory_orders_expires_and_follows_the_server_list() {
+    let (a, b, c): (SocketAddr, SocketAddr, SocketAddr) = ("127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap(), "127.0.0.1:3".parse().unwrap());
+    let (now, mut m) = (Instant::now(), Silent::new());
+    assert_eq!(m.order(&[a, b, c], now), [a, b, c]);
+    m.mark(&[a, b, c], &[a, b], now);
+    assert_eq!(m.order(&[a, b, c], now + ms(1)), [c, a, b]); // silent ones last, in their old order
+    assert_eq!(m.order(&[a, b, c], now + SILENT_FOR + ms(1)), [a, b, c]); // the memory ends
+    m.mark(&[a, b, c], &[a], now);
+    m.clear(a); // a answered
+    assert_eq!(m.order(&[a, b, c], now + ms(1)), [a, b, c]);
+    m.mark(&[a, b, c], &[a], now);
+    assert_eq!(m.order(&[b, a], now + ms(1)), [b, a]); // another list: the memory is gone
+    assert!(m.until.is_empty());
+    m.mark(&[a, b, c], &[a], now); // a late mark for an old list is dropped
+    assert!(m.until.is_empty());
 }
