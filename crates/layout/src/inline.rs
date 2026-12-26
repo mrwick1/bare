@@ -1477,6 +1477,14 @@ fn atomic(cx: &mut Cx, node: NodeId, cb: f32) -> Atomic {
     // 10.8.1). An `inline-flex` or `inline-grid` takes its baseline from its items, scroll container or not, as Chrome does.
     let items = || matches!(style.get(Property::Display), Value::Keyword(Keyword::InlineFlex | Keyword::InlineGrid));
     let baseline = done.baseline.filter(|_| !cx.tree.scrolls(node) || items()).map_or(h, |b| done.margin_top + b);
+    // The letters of vertical text have their middle on the middle of the line, and so does the box.
+    let baseline = match cx.tree.box_parent(node) {
+        Some(p) if cx.flow == bare_css::flow::Flow::Rl || cx.flow == bare_css::flow::Flow::Lr => {
+            let m = Metrics::of(cx.tree.style(p));
+            (h + m.ascent - m.descent) / 2.0
+        }
+        _ => baseline,
+    };
     // The width can grow by a scrollbar in layout: the fragment has the final one.
     let width = fragments[done.fragment].rect.w - bp;
     let align = if matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) { Align::Shift(0.0) } else { align(cx, node, baseline, h - baseline) };

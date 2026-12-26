@@ -185,6 +185,7 @@ type Fnv = std::hash::BuildHasherDefault<bare_html::dom::Fnv>;
 /// with a number. A set is a list of text numbers, one for each name number, and 0 is "not set". JS: like `texts[set[nameNumber]]`.
 /// A new set is a copy of plain numbers, and two sets are equal when their numbers are. Each set is kept once, and an element keeps
 /// its number. Set 0 is the empty one.
+#[derive(Clone)]
 pub struct Sets {
     names: Vec<Box<str>>,
     name_at: HashMap<Box<str>, u32, Fnv>,

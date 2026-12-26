@@ -157,7 +157,7 @@ impl Glyphs {
         let main: FaceId = match face {
             F::Mono => 0,
             F::MonoBold => 1,
-            F::Sans => 4,
+            F::Sans | F::Upright => 4,
             F::SansBold => 5,
             F::Serif => 6,
             F::SerifBold => 7,

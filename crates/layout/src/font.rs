@@ -43,6 +43,8 @@ pub enum Face {
     Serif,
     /// Noto Serif Bold: the same, with `font-weight` 600 or more.
     SerifBold,
+    /// Only in layout: letters that stand one below the other (`text-orientation: upright`). Each takes the height of a line.
+    Upright,
 }
 
 impl Face {
@@ -53,6 +55,7 @@ impl Face {
             (Value::Keyword(Keyword::Monospace), true) => Face::MonoBold,
             (Value::Keyword(Keyword::Serif), false) => Face::Serif,
             (Value::Keyword(Keyword::Serif), true) => Face::SerifBold,
+            (Value::Keyword(Keyword::Upright), _) => Face::Upright,
             (_, false) => Face::Sans,
             (_, true) => Face::SansBold,
         }
@@ -68,7 +71,9 @@ impl Face {
 
     /// The width of a space. A tab goes to the next stop of 8 of them.
     pub fn space(self) -> Units {
-        if self.is_mono() {
+        if self == Face::Upright {
+            STANDING
+        } else if self.is_mono() {
             LETTER
         } else {
             260
@@ -82,10 +87,14 @@ impl Face {
             Face::SansBold => &advances::BOLD_ASCII,
             Face::Serif => &advances::SERIF_ASCII,
             Face::SerifBold => &advances::SERIF_BOLD_ASCII,
+            Face::Upright => &[STANDING as u16; 128],
             _ => &advances::REGULAR_ASCII,
         }
     }
 }
+
+/// The advance down of a letter that stands in vertical text: the ascent and the descent of the font.
+pub const STANDING: Units = 1362;
 
 /// The biggest font size, in pixels. Chrome has the same limit (`kMaximumAllowedFontSize`).
 pub const MAX_SIZE: f32 = 10_000.0;
@@ -186,6 +195,9 @@ fn raw_width_of(face: Face, c: char) -> Units {
     if !face.is_mono() {
         if cp < 0x80 {
             return face.ascii()[cp as usize] as Units;
+        }
+        if face == Face::Upright {
+            return if has_width(c) { STANDING } else { 0 };
         }
         let table: &[(u32, u16)] = match face {
             Face::SansBold => &advances::BOLD,

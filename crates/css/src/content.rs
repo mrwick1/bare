@@ -111,7 +111,7 @@ pub(crate) fn declaration(value: &str, important: bool, out: &mut Vec<Declared>)
         }),
     };
     let Some(value) = found else { return false };
-    out.push(Declared { property: Property::Content, value, important, mirror: false });
+    out.push(Declared { property: Property::Content, value, important, mirror: 0 });
     true
 }
 

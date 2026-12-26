@@ -143,7 +143,8 @@ pub fn resolve(cx: &Cx, v: Value, base: Option<f32>) -> Option<f32> {
 pub fn natural(cx: &Cx, node: NodeId) -> Option<(f32, f32)> {
     cx.tree.doc.image(node).map(|&(w, h, _)| {
         let k = cx.tree.style(node).zoom();
-        (w as f32 * k, h as f32 * k)
+        let (w, h) = (w as f32 * k, h as f32 * k);
+        if cx.flow.vertical() { (h, w) } else { (w, h) }
     })
 }
 
@@ -208,6 +209,7 @@ pub fn own_context(cx: &Cx, node: NodeId) -> bool {
         return true;
     }
     cx.tree.scrolls(node)
+        || cx.flows.is_some() && crate::flow::differs(cx, node)
         || cx.tree.style(node).has(groups::LAYOUT) && crate::columns::own_context(cx.tree.styles, cx.tree.style(node))
         || matches!(
         cx.tree.style(node).get(Property::Display),
@@ -319,6 +321,11 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     {
         k.forget(node);
     }
+    if cx.flows.is_some()
+        && let Some(done) = crate::flow::sized(cx, node, space, forced, tall, sides)
+    {
+        return done;
+    }
     let style = cx.tree.style(node);
     // A form control that has no size of its own in the style sheet: the size of its content when `auto` (`controls.rs`).
     let control = crate::controls::of(&cx.tree, node);
@@ -380,7 +387,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     bars.0 |= reserve;
     let mut retry = (auto.0 || auto.1) && !reserve;
     cx.scrolls += retry as u32;
-    if retry && cx.again > 0 && let Some(&known) = cx.bars.get(&(node.index() as u32)) {
+    // In vertical text the known ones are for the page, not for this flow.
+    if retry && cx.again > 0 && !cx.flow.vertical() && let Some(&known) = cx.bars.get(&(node.index() as u32)) {
         bars = known;
         retry = false;
     }

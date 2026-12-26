@@ -67,6 +67,7 @@ use crate::grid::{self, Grid};
 use crate::matching::{compound_match, matches};
 use crate::parser::{AtBody, Rule, parse_block, parse_declarations, parse_stylesheet, parse_stylesheet_lazy};
 use crate::selector::{Combinator, Mode, Selector, ShadowPseudo, Simple, parse_selector_list_in};
+use crate::flow::Flow;
 use crate::values::{Declared, Keyword, Length, Mask, Property, Side, Value, mirror, parse_declaration};
 use crate::var::{self, CustomDecl, VarDecl};
 use crate::values::Deferred;
@@ -1431,7 +1432,7 @@ impl RuleSet {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
         let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
-        let mut cx = Cx { view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)) };
+        let mut cx = Cx { view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)), flow: Cell::default() };
         let style_atom = doc.find_atom("style");
         let hints = crate::hints::Hints::new(doc);
         let mut filter = AncestorFilter::new(TRACK);
@@ -1723,6 +1724,7 @@ impl RuleSet {
             customs: RefCell::new(std::mem::replace(&mut styles.customs, var::Sets::moved_out())),
             merges: RefCell::default(),
             zoom: std::cell::Cell::new((1.0, 1.0)),
+            flow: Cell::default(),
         }
     }
 
@@ -2069,6 +2071,9 @@ impl RuleSet {
         } else if styles.styles[parent as usize].2 != 0 {
             style.2 = inherited_pictures(styles.styles[parent as usize].2);
         }
+        if (style.2 | styles.styles[parent as usize].2) & crate::rare::groups::LAYOUT != 0 {
+            style = self.turned::<PENDING>(matched, (inline, hint), style, &styles.styles[parent as usize], cx, input);
+        }
         if style.has(crate::rare::groups::ZOOM) {
             style = self.zoomed::<PENDING>(matched, (inline, hint), style, &styles.styles[parent as usize], cx, input);
         }
@@ -2103,11 +2108,35 @@ impl RuleSet {
         if matches!(style.0[Property::Direction as usize], Value::Keyword(Keyword::Rtl)) {
             style = self.cascade_as::<2, PENDING>(matched, inline, hint, parent, cx, input);
         }
-        if let Value::Keyword(side @ (Keyword::InlineStart | Keyword::InlineEnd)) = style.0[Property::Float as usize] {
-            let parent_rtl = parent.get(Property::Direction) == Value::Keyword(Keyword::Rtl);
-            style.0[Property::Float as usize] = Value::Keyword(if (side == Keyword::InlineStart) != parent_rtl { Keyword::Left } else { Keyword::Right });
-        }
+        style.float_side(parent);
         style
+    }
+
+    /// Make the style of an element with vertical text again: the logical declarations go to the sides of its flow (`flow.rs`).
+    #[cold]
+    #[inline(never)]
+    fn turned<const PENDING: bool>(&self, matched: &[u32], attrs: (Option<&str>, Option<&str>), style: ComputedStyle, parent: &ComputedStyle, cx: &Cx<'_>, input: Option<&[InputDeclaration]>) -> ComputedStyle {
+        let (own, around) = (Flow::of(&style), Flow::of(parent));
+        // An inline box with other lines than the text around it is an `inline-block` (CSS Writing Modes 3, 3.2).
+        let blockify = |mut style: ComputedStyle| {
+            if own != around && style.get(Property::Display) == Value::Keyword(Keyword::Inline) {
+                style.0[Property::Display as usize] = Value::Keyword(Keyword::InlineBlock);
+            }
+            style
+        };
+        if own == Flow::Horizontal {
+            return blockify(style);
+        }
+        cx.flow.set(if style.get(Property::Direction) == Value::Keyword(Keyword::Rtl) { own.rtl() } else { own });
+        let mut style = self.cascade_as::<3, PENDING>(matched, attrs.0, attrs.1, parent, cx, input);
+        style.float_side(parent);
+        if style.2 != 0 {
+            self.picture_pass::<PENDING>(matched, attrs, &mut style, parent, cx, input);
+        } else {
+            style.2 = inherited_pictures(parent.2);
+        }
+        cx.flow.set(Flow::Horizontal);
+        blockify(style)
     }
 
     /// Pick the winning declaration for each property, then compute the values. `PASS` 0 is the first pass, 1 the same without the check, 2 the one for `rtl` (`logical_pass`).
@@ -2146,13 +2175,17 @@ impl RuleSet {
         // The logical declarations of the inline axis wait here, with their keys, until the direction of the element is known.
         let mut apply = |d: &Declared, origin: Origin, ctx: u8, layer: Option<u32>, specificity: u32, order: u32| {
             let key = key(d.important, origin, ctx, layer, specificity, order);
-            let p = if PASS == 2 && d.mirror { mirror(d.property) } else { d.property } as usize;
+            let p = match PASS {
+                2 if d.mirror == 1 => mirror(d.property),
+                3 => cx.flow.get().place(d, origin),
+                _ => d.property,
+            } as usize;
             if winners[p].is_none() || key >= keys[p] {
                 winners[p] = Some(d.value);
                 keys[p] = key;
                 set |= 1 << p;
-                if PASS == 2 {
-                    swapped = swapped & !(1 << p) | u128::from(d.mirror) << p;
+                if PASS >= 2 {
+                    swapped = swapped & !(1 << p) | u128::from(p != d.property as usize) << p;
                 }
             }
         };
@@ -2261,7 +2294,11 @@ impl RuleSet {
             rest &= rest - 1;
             if let Some(Value::Var(i)) = winners[p] {
                 // A swapped declaration reads `var()` as the property that its text names, not the one that it landed on.
-                let named = if PASS == 2 && swapped >> p & 1 == 1 { mirror(Property::ALL[p]) } else { Property::ALL[p] };
+                let named = match PASS {
+                    2 if swapped >> p & 1 == 1 => mirror(Property::ALL[p]),
+                    3 if swapped >> p & 1 == 1 => cx.flow.get().back(Property::ALL[p]),
+                    _ => Property::ALL[p],
+                };
                 winners[p] = Some(self.read_var(i, named, custom, cx));
             }
             if let Some(Value::Keyword(Keyword::Revert | Keyword::RevertLayer)) = winners[p] {
@@ -2337,7 +2374,7 @@ impl RuleSet {
                 }
                 return;
             }
-            let k = if rtl && d.mirror { mirror(d.property) } else { d.property } as usize - Property::CORE;
+            let k = if cx.flow.get() != Flow::Horizontal { cx.flow.get().place(d, origin) } else if rtl && d.mirror == 1 { mirror(d.property) } else { d.property } as usize - Property::CORE;
             if winners[k].is_none() || key >= keys[k] {
                 (winners[k], keys[k]) = (Some(d.value), key);
             }
@@ -2581,6 +2618,8 @@ struct Cx<'a> {
     merges: RefCell<Merges>,
     /// The `zoom` of the element that is computed now: with the ones around it, and its own (`zoom.rs`).
     zoom: std::cell::Cell<(f32, f32)>,
+    /// The flow of the element when it has vertical text and is computed again for it (`RuleSet::turned`).
+    flow: Cell<Flow>,
 }
 
 /// The computed `calc()` values, each one once. Two elements with the same value get the same number, so that their styles can be shared.
@@ -2909,6 +2948,26 @@ fn has_part(doc: &Document, node: NodeId, style: &ComputedStyle, which: u8) -> b
 
 impl Styles {
     /// Does a style have a value of these groups (`rare::groups`)?
+    /// These styles as the layout of `flow` reads them: its inline axis is x and its block axis is y (`flow.rs`).
+    #[cold]
+    pub fn turned(&self, flow: Flow) -> Styles {
+        Styles {
+            styles: self.styles.iter().map(|s| flow.logical(s)).collect(),
+            of_node: self.of_node.clone(),
+            calcs: self.calcs.clone(),
+            grids: self.grids.clone(),
+            customs: self.customs.clone(),
+            spaced: self.spaced,
+            wrapping: self.wrapping,
+            contents: self.contents,
+            kept: None,
+            partial: self.partial,
+            generated: self.generated.clone(),
+            pseudo_nodes: self.pseudo_nodes.clone(),
+            letters: self.letters.clone(),
+        }
+    }
+
     pub fn any(&self, groups: u32) -> bool {
         self.styles.iter().any(|s| s.has(groups))
     }
@@ -3244,7 +3303,7 @@ fn show(v: Value, calcs: &[[f32; 2]], grids: &[Grid]) -> String {
 /// The style of one element: one value for each property before `Property::CORE`, in the order of `Property::ALL`, the number of its set
 /// of custom properties, and the number of its set of picture values (0: all at the starting value, nearly every element).
 #[derive(Debug, Clone, PartialEq)]
-pub struct ComputedStyle([Value; Property::CORE], u32, u32);
+pub struct ComputedStyle(pub(crate) [Value; Property::CORE], u32, u32);
 
 const _: () = assert!(std::mem::size_of::<ComputedStyle>() == 8 * Property::CORE + 8, "a style gets one `u32` for the picture set and no more");
 
@@ -3263,6 +3322,14 @@ impl ComputedStyle {
             values[Property::BorderTopWidth as usize + side] = Value::Length(Length::Px(0.0));
         }
         ComputedStyle(values, 0, 0)
+    }
+
+    /// `float: inline-start` goes to the side of the start of the container: the direction of the parent.
+    fn float_side(&mut self, parent: &ComputedStyle) {
+        if let Value::Keyword(side @ (Keyword::InlineStart | Keyword::InlineEnd)) = self.0[Property::Float as usize] {
+            let parent_rtl = parent.get(Property::Direction) == Value::Keyword(Keyword::Rtl);
+            self.0[Property::Float as usize] = Value::Keyword(if (side == Keyword::InlineStart) != parent_rtl { Keyword::Left } else { Keyword::Right });
+        }
     }
 
     /// The value of a property before `Property::CORE`. A picture property is not here: ask `value` or `picture`.
@@ -3492,7 +3559,7 @@ fn read_block(decls: &mut Vec<Declared>, customs: &mut Vec<CustomDecl>, side: &m
     // The picture declarations go after the others (`Body::pics`). One pass tests each declaration, here, not in the cascade.
     let (mut logical, mut picture) = (false, false);
     for d in &decls[start..] {
-        logical |= d.mirror || matches!(d.value, Value::Keyword(Keyword::InlineStart | Keyword::InlineEnd));
+        logical |= d.mirror == 1 || matches!(d.value, Value::Keyword(Keyword::InlineStart | Keyword::InlineEnd));
         picture |= d.property as usize >= Property::CORE;
     }
     let (core_end, pics) = if picture { split_pictures(decls, start) } else { (decls.len(), 0) };

@@ -50,6 +50,7 @@ mod backgrounds;
 mod effects;
 mod frames;
 mod ink;
+mod vertical;
 
 use backgrounds::{Boxed, layered};
 use bare_css::cascade::Pictures;
@@ -203,6 +204,8 @@ struct Page {
     layers: bool,
     /// A `text-decoration` is used.
     deco: bool,
+    /// An element can have vertical text (`display/vertical.rs`).
+    vertical: bool,
 }
 
 /// `Color` as `0xAARRGGBB`.
@@ -320,6 +323,7 @@ impl DisplayList {
         for style in styles.each() {
             page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || moved(style) || unit(styles, style);
             page.layers |= style.has(groups::BOX | groups::TEXT);
+            page.vertical |= style.has(groups::LAYOUT);
             page.deco |= style.get(Property::TextDecoration) != Value::Keyword(Keyword::None);
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
@@ -816,12 +820,16 @@ impl<'a> Builder<'a> {
                 FragmentKind::Text { start, end } => {
                     // The host draws the text of a textarea that it hosts (the value, not the text children).
                     if self.list.hosted.is_empty() || !self.doc.parent(g.node).is_some_and(|p| self.list.hosted.iter().any(|h| h.0 == p)) {
-                        self.text(&g, j, start as usize, end as usize);
+                        if !(self.page.vertical && self.vertical(&g, j)) {
+                            self.text(&g, j, start as usize, end as usize);
+                        }
                     }
                     j += 1;
                 }
                 FragmentKind::Marker { number } => {
-                    self.marker(&g, number);
+                    if !(self.page.vertical && self.vertical(&g, j)) {
+                        self.marker(&g, number);
+                    }
                     j += 1;
                 }
                 FragmentKind::Static => j += 1,

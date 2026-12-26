@@ -378,7 +378,7 @@ fn known_name(name: &str, text: &str, important: bool, side: &mut Side, out: &mu
         && let Some(s) = spec(p)
     {
         let v = single(p, read(text, matches!(s.grammar, G::Names(..)))?, side)?;
-        out.push(Declared { property: p, value: v, important, mirror: false });
+        out.push(Declared { property: p, value: v, important, mirror: 0 });
         return Some(());
     }
     if name == "font" || name == "grid" {

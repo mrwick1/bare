@@ -22,6 +22,11 @@ use bare_html::dom::{NodeData, NodeId};
 
 /// The min-content and max-content widths of the content box of a block container.
 pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
+    if cx.flows.is_some()
+        && let Some(sizes) = crate::flow::sizes(cx, node)
+    {
+        return sizes;
+    }
     // A form control with a text line has a width of its own (`controls.rs`).
     if let Some((w, _)) = crate::controls::of(&cx.tree, node).and_then(|c| crate::controls::size(&cx.tree, node, c)) {
         return (w, w);

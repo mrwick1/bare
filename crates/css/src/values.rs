@@ -671,8 +671,9 @@ pub struct Declared {
     pub property: Property,
     pub value: Value,
     pub important: bool,
-    /// A logical declaration of the inline axis (`margin-inline-start`). `property` is the one for `ltr`: the cascade swaps left and right in an `rtl` element.
-    pub mirror: bool,
+    /// 0 for a physical name. 1 for a logical one of the inline axis (`margin-inline-start`), 2 for one of the block axis and for a size. `property`
+    /// is the one for horizontal text and `ltr`: the cascade swaps left and right in an `rtl` element, and turns all of them in vertical text (`flow.rs`).
+    pub mirror: u8,
 }
 
 /// Read one declaration, and add what it means to `out`: one item for a longhand, more for a shorthand.
@@ -720,8 +721,8 @@ fn transform_declaration(value: &str, important: bool, side: &mut Side, out: &mu
     let text = value.trim();
     let zero = Value::Length(Length::Px(0.0));
     let mut emit = |x: Value, y: Value| {
-        out.push(Declared { property: Property::TranslateX, value: x, important, mirror: false });
-        out.push(Declared { property: Property::TranslateY, value: y, important, mirror: false });
+        out.push(Declared { property: Property::TranslateX, value: x, important, mirror: 0 });
+        out.push(Declared { property: Property::TranslateY, value: y, important, mirror: 0 });
     };
     if text.eq_ignore_ascii_case("none") {
         emit(zero, zero);
@@ -884,7 +885,7 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
     let Some(parts) = Parts::read(value, side) else { return false };
     let start = out.len();
     // `expand` says so when `name` is a logical property of the inline axis. It is the last arm there: a physical name never pays for it.
-    let mirror = std::cell::Cell::new(false);
+    let mirror = std::cell::Cell::new(0);
     let ok = expand(name, value, &parts, &mirror, &mut |property, value| out.push(Declared { property, value, important, mirror: mirror.get() }));
     if !ok {
         out.truncate(start);
@@ -898,7 +899,7 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
 /// value is the keyword `center`.
 fn origin_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
     let Some(parts) = Parts::read(value, side) else { return false };
-    let mut emit = |value| out.push(Declared { property: Property::TransformOrigin, value, important, mirror: false });
+    let mut emit = |value| out.push(Declared { property: Property::TransformOrigin, value, important, mirror: 0 });
     let mut z = Length::Px(0.0);
     let slice = match parts.as_slice() {
         [a, b, Part::Number { value: 0.0, .. }] => &[*a, *b][..],
@@ -932,7 +933,7 @@ fn clip_declaration(value: &str, important: bool, out: &mut Vec<Declared>) -> Op
     let v: Vec<&str> = inner.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).collect();
     let [t, r, b, l] = v[..] else { return Some(false) };
     let empty = matches!((px(t), px(b)), (Some(t), Some(b)) if b <= t) || matches!((px(r), px(l)), (Some(r), Some(l)) if r <= l);
-    out.push(Declared { property: Property::Clip, value: Value::Keyword(if empty { Keyword::None } else { Keyword::Auto }), important, mirror: false });
+    out.push(Declared { property: Property::Clip, value: Value::Keyword(if empty { Keyword::None } else { Keyword::Auto }), important, mirror: 0 });
     Some(true)
 }
 
@@ -993,7 +994,7 @@ fn shadow_declaration(value: &str, important: bool, side: &mut Side, out: &mut V
         list.push(s);
     }
     side.grids.push(crate::grid::Grid::Shadows(list));
-    out.push(Declared { property: Property::BoxShadow, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: false });
+    out.push(Declared { property: Property::BoxShadow, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: 0 });
     Some(true)
 }
 
@@ -1016,7 +1017,7 @@ fn dash_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec
         return Some(false);
     }
     side.grids.push(crate::grid::Grid::Dash(crate::grid::Dash(list)));
-    out.push(Declared { property: Property::StrokeDasharray, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: false });
+    out.push(Declared { property: Property::StrokeDasharray, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: 0 });
     Some(true)
 }
 
@@ -1313,7 +1314,7 @@ pub(crate) fn length(value: f32, unit: &str) -> Option<Length> {
 
 /// Give each longhand of the declaration `name` to `emit`. `false` if the name or the value is not good.
 #[inline(always)]
-fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<bool>, emit: &mut dyn FnMut(Property, Value)) -> bool {
+fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<u8>, emit: &mut dyn FnMut(Property, Value)) -> bool {
     use Property::*;
     let slice = parts.as_slice();
     // `inherit`, `initial` and `unset` are the whole value, for a longhand and for a shorthand.
@@ -1413,20 +1414,29 @@ fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<bool>
         "border-bottom" => border(slice, &[(BorderBottomWidth, BorderBottomStyle, BorderBottomColor)], emit),
         "border-left" => border(slice, &[(BorderLeftWidth, BorderLeftStyle, BorderLeftColor)], emit),
         "border-inline-start" => {
-            mirror.set(true);
+            mirror.set(1);
             border(slice, &[(BorderLeftWidth, BorderLeftStyle, BorderLeftColor)], emit)
         }
         "border-inline-end" => {
-            mirror.set(true);
+            mirror.set(1);
             border(slice, &[(BorderRightWidth, BorderRightStyle, BorderRightColor)], emit)
         }
-        "border-block-start" => border(slice, &[(BorderTopWidth, BorderTopStyle, BorderTopColor)], emit),
-        "border-block-end" => border(slice, &[(BorderBottomWidth, BorderBottomStyle, BorderBottomColor)], emit),
+        "border-block-start" => {
+            mirror.set(2);
+            border(slice, &[(BorderTopWidth, BorderTopStyle, BorderTopColor)], emit)
+        }
+        "border-block-end" => {
+            mirror.set(2);
+            border(slice, &[(BorderBottomWidth, BorderBottomStyle, BorderBottomColor)], emit)
+        }
         "border-inline" => {
-            mirror.set(true);
+            mirror.set(1);
             border(slice, &[(BorderLeftWidth, BorderLeftStyle, BorderLeftColor), (BorderRightWidth, BorderRightStyle, BorderRightColor)], emit)
         }
-        "border-block" => border(slice, &[(BorderTopWidth, BorderTopStyle, BorderTopColor), (BorderBottomWidth, BorderBottomStyle, BorderBottomColor)], emit),
+        "border-block" => {
+            mirror.set(2);
+            border(slice, &[(BorderTopWidth, BorderTopStyle, BorderTopColor), (BorderBottomWidth, BorderBottomStyle, BorderBottomColor)], emit)
+        }
         // With a `/` the corners are ellipses: `rare::common`.
         "border-radius" => {
             sides(slice, [BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius], emit)
@@ -1596,9 +1606,15 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
     })
 }
 
-/// Does the logical `name` follow the inline axis, so that the cascade swaps its left and right in an `rtl` element? The sizes and the block axis do not.
-pub(crate) fn mirrors(name: &str) -> bool {
-    (name.contains("-inline") && !name.ends_with("-size")) || name.starts_with("border-start-") || name.starts_with("border-end-")
+/// `Declared::mirror` of a name. The sizes and the block axis are the same in an `rtl` element, so they are 2.
+pub(crate) fn mirrors(name: &str) -> u8 {
+    if (name.contains("-inline") && !name.ends_with("-size")) || name.starts_with("border-start-") || name.starts_with("border-end-") {
+        1
+    } else if name.contains("-block") || name.contains("inline-size") || name.starts_with("block-size") {
+        2
+    } else {
+        0
+    }
 }
 
 /// The property on the other side: left for right, `border-top-left-radius` for `border-top-right-radius`. The others stay.
@@ -1621,6 +1637,10 @@ pub fn mirror(p: Property) -> Property {
         BorderTopRightRadius => BorderTopLeftRadius,
         BorderBottomLeftRadius => BorderBottomRightRadius,
         BorderBottomRightRadius => BorderBottomLeftRadius,
+        ScrollMarginLeft => ScrollMarginRight,
+        ScrollMarginRight => ScrollMarginLeft,
+        ScrollPaddingLeft => ScrollPaddingRight,
+        ScrollPaddingRight => ScrollPaddingLeft,
         other => other,
     }
 }

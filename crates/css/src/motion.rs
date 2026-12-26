@@ -118,7 +118,7 @@ pub fn declaration(name: &str, value: &str, important: bool, side: &mut Side, ou
         _ => longhands(name)?,
     };
     let text = value.trim();
-    let mut emit = |p: Property, v: Value| out.push(Declared { property: p, value: v, important, mirror: false });
+    let mut emit = |p: Property, v: Value| out.push(Declared { property: p, value: v, important, mirror: 0 });
     if let Some(w) = wide(text) {
         one.iter().for_each(|&p| emit(p, w));
         return Some(true);
