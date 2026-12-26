@@ -393,6 +393,9 @@ fn array_like_len(rt: &mut Realm, v: Value) -> R<usize> {
 }
 
 fn iterable(rt: &mut Realm, v: Value) -> R<Option<Vec<Value>>> {
+    if Realm::obj(v).is_some_and(|o| rt.plain_array_iterator(o)) {
+        return rt.iter_values(v).map(Some);
+    }
     let m = rt.get_prop(v, Key::Name(rt.wk[ITERATOR]))?;
     if m.is_undefined() || m.is_null() {
         return Ok(None);

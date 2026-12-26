@@ -194,3 +194,7 @@ impl Realm {
         Ok((r, YS_YIELD))
     }
 }
+
+#[cfg(test)]
+#[path = "iter_native_step_tests.rs"]
+mod native_step_tests;
