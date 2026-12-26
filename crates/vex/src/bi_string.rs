@@ -211,61 +211,113 @@ pub(crate) fn pattern(rt: &mut Realm, v: Value) -> R<Vec<u16>> {
     Ok(rt.units(s))
 }
 
+/// What to look for in a text, with the position already clamped to `0..=len`.
+#[derive(Clone, Copy)]
+enum Probe {
+    /// The first match at or after the position.
+    First(usize),
+    /// The last match that starts at or before the position.
+    Last(usize),
+    /// A match at the position.
+    At(usize),
+    /// A match that ends at the position.
+    EndsAt(usize),
+}
+
+fn probe<T: Copy + PartialEq>(h: &[T], n: &[T], op: Probe) -> Option<usize> {
+    let (len, m) = (h.len(), n.len());
+    match op {
+        Probe::First(from) => {
+            if m > len - from {
+                return None;
+            }
+            let (mut i, last) = (from, len - m);
+            let Some(&first) = n.first() else { return Some(from) };
+            while i <= last {
+                i += h[i..=last].iter().position(|&c| c == first)?;
+                if h[i..i + m] == *n {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            None
+        }
+        Probe::Last(start) => {
+            if m > len {
+                return None;
+            }
+            (0..=start.min(len - m)).rev().find(|&i| h[i..i + m] == *n)
+        }
+        Probe::At(from) => h[from..].starts_with(n).then_some(from),
+        Probe::EndsAt(end) => h[..end].ends_with(n).then_some(end - m.min(end)),
+    }
+}
+
+/// `probe` on two flat strings of any forms, without a copy of the text. A wide needle with a unit above 0xFF is not in a narrow text.
+fn probe_str(h: Str, n: Str, op: Probe) -> Option<usize> {
+    let (h, n) = (h.chars().unwrap_or(Chars::One(&[])), n.chars().unwrap_or(Chars::One(&[])));
+    match (h, n) {
+        (Chars::One(h), Chars::One(n)) => probe(h, n, op),
+        (Chars::Two(h), Chars::Two(n)) => probe(h, n, op),
+        (Chars::Two(h), Chars::One(n)) => probe(h, &n.iter().map(|&c| c as u16).collect::<Vec<_>>(), op),
+        (Chars::One(h), Chars::Two(n)) => probe(h, &n.iter().map(|&c| u8::try_from(c).ok()).collect::<Option<Vec<_>>>()?, op),
+    }
+}
+
+/// The text and the needle as flat strings. Flatten here, after every argument is converted: nothing allocates in the probe.
+fn flat_pair(rt: &mut Realm, s: Str, n: Str) -> (Str, Str) {
+    (rt.flat(s), rt.flat(n))
+}
+
 fn index_of(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let s = rt.this_str(this, "indexOf")?;
-    let n = pattern(rt, arg(args, 0))?;
-    let h = rt.units(s);
-    let from = rel_index(rt, arg(args, 1), 0.0, h.len() as f64, false)?;
-    Ok(Value::int(find(&h, &n, from).map_or(-1, |i| i as i32)))
+    let n = rt.to_str(arg(args, 0))?;
+    let from = rel_index(rt, arg(args, 1), 0.0, s.len() as f64, false)?;
+    let (h, n) = flat_pair(rt, s, n);
+    Ok(Value::int(probe_str(h, n, Probe::First(from)).map_or(-1, |i| i as i32)))
 }
 
 fn last_index_of(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let s = rt.this_str(this, "lastIndexOf")?;
-    let n = pattern(rt, arg(args, 0))?;
-    let h = rt.units(s);
+    let n = rt.to_str(arg(args, 0))?;
     let p = rt.to_number(arg(args, 1))?;
-    let start = if p.is_nan() { h.len() } else { p.max(0.0).min(h.len() as f64) as usize };
-    if n.len() > h.len() {
-        return Ok(Value::int(-1));
+    let len = s.len();
+    let start = if p.is_nan() { len } else { p.max(0.0).min(len as f64) as usize };
+    let (h, n) = flat_pair(rt, s, n);
+    Ok(Value::int(probe_str(h, n, Probe::Last(start)).map_or(-1, |i| i as i32)))
+}
+
+/// `ToString` of the search value of `includes`, `startsWith` and `endsWith`: a RegExp throws.
+fn search_str(rt: &mut Realm, search: Value) -> R<Str> {
+    if rt.is_regexp(search)? {
+        return rt.type_error("the search value is a regular expression");
     }
-    let last = start.min(h.len() - n.len());
-    Ok(Value::int((0..=last).rev().find(|&i| h[i..i + n.len()] == *n).map_or(-1, |i| i as i32)))
+    rt.to_str(search)
 }
 
 fn includes(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let s = rt.this_str(this, "includes")?;
-    let search = arg(args, 0);
-    if rt.is_regexp(search)? {
-        return rt.type_error("the search value is a regular expression");
-    }
-    let n = pattern(rt, search)?;
-    let h = rt.units(s);
-    let from = rel_index(rt, arg(args, 1), 0.0, h.len() as f64, false)?;
-    Ok(Value::bool(find(&h, &n, from).is_some()))
+    let n = search_str(rt, arg(args, 0))?;
+    let from = rel_index(rt, arg(args, 1), 0.0, s.len() as f64, false)?;
+    let (h, n) = flat_pair(rt, s, n);
+    Ok(Value::bool(probe_str(h, n, Probe::First(from)).is_some()))
 }
 
 fn starts_with(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let s = rt.this_str(this, "startsWith")?;
-    let search = arg(args, 0);
-    if rt.is_regexp(search)? {
-        return rt.type_error("the search value is a regular expression");
-    }
-    let n = pattern(rt, search)?;
-    let h = rt.units(s);
-    let from = rel_index(rt, arg(args, 1), 0.0, h.len() as f64, false)?;
-    Ok(Value::bool(h[from..].starts_with(&n)))
+    let n = search_str(rt, arg(args, 0))?;
+    let from = rel_index(rt, arg(args, 1), 0.0, s.len() as f64, false)?;
+    let (h, n) = flat_pair(rt, s, n);
+    Ok(Value::bool(probe_str(h, n, Probe::At(from)).is_some()))
 }
 
 fn ends_with(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let s = rt.this_str(this, "endsWith")?;
-    let search = arg(args, 0);
-    if rt.is_regexp(search)? {
-        return rt.type_error("the search value is a regular expression");
-    }
-    let n = pattern(rt, search)?;
-    let h = rt.units(s);
-    let end = if arg(args, 1).is_undefined() { h.len() } else { rel_index(rt, arg(args, 1), 0.0, h.len() as f64, false)? };
-    Ok(Value::bool(h[..end].ends_with(&n)))
+    let n = search_str(rt, arg(args, 0))?;
+    let len = s.len();
+    let end = if arg(args, 1).is_undefined() { len } else { rel_index(rt, arg(args, 1), 0.0, len as f64, false)? };
+    let (h, n) = flat_pair(rt, s, n);
+    Ok(Value::bool(probe_str(h, n, Probe::EndsAt(end)).is_some()))
 }
 
 fn string_range(rt: &mut Realm, s: Str, start: usize, end: usize) -> Value {
@@ -363,13 +415,25 @@ pub(crate) fn is_space(c: u16) -> bool {
 
 fn trim_with(rt: &mut Realm, this: Value, name: &str, start: bool, end: bool) -> R<Value> {
     let s = rt.this_str(this, name)?;
-    let u = rt.units(s);
-    let a = if start { u.iter().position(|&c| !is_space(c)).unwrap_or(u.len()) } else { 0 };
-    let b = if end { u.iter().rposition(|&c| !is_space(c)).map_or(a, |i| i + 1) } else { u.len() };
-    if a == 0 && b == u.len() {
+    let s = rt.flat(s);
+    let c = s.chars().unwrap_or(Chars::One(&[]));
+    let n = c.len();
+    let bounds = |at: &dyn Fn(usize) -> u16| {
+        let a = if start { (0..n).find(|&i| !is_space(at(i))).unwrap_or(n) } else { 0 };
+        let b = if end { (a..n).rev().find(|&i| !is_space(at(i))).map_or(a, |i| i + 1) } else { n };
+        (a, b)
+    };
+    let (a, b) = match c {
+        Chars::One(x) => bounds(&|i| x[i] as u16),
+        Chars::Two(x) => bounds(&|i| x[i]),
+    };
+    if a == 0 && b == n {
         return Ok(s.value());
     }
-    Ok(rt.make_units(&u[a..b.max(a)]))
+    if a >= b {
+        return Ok(rt.string(""));
+    }
+    Ok(rt.substring(s, a, b))
 }
 
 fn trim(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
@@ -444,3 +508,7 @@ fn to_string(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
 #[cfg(test)]
 #[path = "bi_string_range_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bi_string_search_tests.rs"]
+mod search_tests;
