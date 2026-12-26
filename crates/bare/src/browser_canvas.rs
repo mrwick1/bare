@@ -61,6 +61,7 @@ pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> 
     table!(lazy = [
         Row::both(1, "ImageData", lazy_image_data),
         Row::both(1, "ImageBitmap", lazy_image_bitmap),
+        Row::both(1, "TextMetrics", lazy_text_metrics),
         Row::method(1, "createImageBitmap", 1, create_image_bitmap),
     ]);
     let g = s.global();
@@ -293,14 +294,53 @@ fn canvas_font(v: &str) -> bare_layout::font::Metrics {
     })
 }
 
-/// `measureText(text)`: the width of the text in the font of `this.font`, with the metrics that page text uses.
+/// The `TextMetrics` interface: made on first use, kept in a hidden property of the global. Not constructible; `measureText` makes the
+/// instances. pspdfkit (qilin.keka.com) references the `TextMetrics` global and threw `ReferenceError: TextMetrics is not defined`.
+#[cold]
+#[inline(never)]
+fn ensure_text_metrics<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Local<'s>> {
+    let g = s.global();
+    let f = s.get_str(g, "__bareTextMetrics")?;
+    if is_object::<E>(s, f) {
+        return Ok(f);
+    }
+    let proto = s.new_object()?;
+    let f = d.add_fn_s(s, text_metrics_ctor, "TextMetrics", 0, HostFn::Ctor)?;
+    let fixed = Attrs { writable: false, enumerable: false, configurable: false };
+    s.define_str(f, "prototype", proto, fixed)?;
+    s.define_str(proto, "constructor", f, Attrs { writable: true, enumerable: false, configurable: true })?;
+    let p = obj_id::<E>(s, proto).expect("an object");
+    old::<E, _>(s, |it| crate::browser_lazy::tag(d, it, p, "TextMetrics"))?;
+    s.define_str(g, "__bareTextMetrics", f, fixed)?;
+    Ok(f)
+}
+
+fn text_metrics_ctor<'s, E: Eng>(_: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    Err(s.type_error("Illegal constructor"))
+}
+
+fn lazy_text_metrics<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let v = match a.get(0) {
+        Some(v) => v,
+        None => ensure_text_metrics(d, s)?,
+    };
+    let g = s.global();
+    s.define_str(g, "TextMetrics", v, Attrs { writable: true, enumerable: false, configurable: true })?;
+    Ok(if a.is_empty() { v } else { s.undefined() })
+}
+
+/// `measureText(text)`: the width of the text in the font of `this.font`, with the metrics that page text uses. The result is a
+/// `TextMetrics` instance so that pages that read `instanceof TextMetrics` (pspdfkit) do not throw.
 fn measure<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let a0 = arg_s::<E>(s, a, 0);
     let text = d.string_arg_s(s, a0)?;
     let v = s.get_str(this, "font")?;
     let font = if matches!(s.type_of(v), bare_js_api::Type::Undefined) { String::new() } else { d.string_arg_s(s, v)? };
     let width = bare_layout::controls::text_width(&canvas_font(&font), &text);
-    let o = s.new_object()?;
+    let f = ensure_text_metrics(d, s)?;
+    let proto = s.get_str(f, "prototype")?;
+    let p = obj_id::<E>(s, proto).expect("made");
+    let o = d.obj_with_s(s, p)?;
     let w = s.number(width as f64);
     s.define_str(o, "width", w, Attrs { writable: false, enumerable: true, configurable: true })?;
     Ok(o)
