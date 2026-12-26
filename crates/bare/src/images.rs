@@ -469,7 +469,8 @@ impl Page {
             // Layout does not read a CSS picture: only the display list is made again.
             self.relist();
         }
-        (arrived || css_arrived, finished)
+        let (font_moved, font_ended) = self.fonts_step();
+        (arrived || css_arrived || font_moved, finished || font_ended)
     }
 
     /// Ask for the CSS pictures that the styles of the frame use and that were not asked for yet. The unique styles are read when the

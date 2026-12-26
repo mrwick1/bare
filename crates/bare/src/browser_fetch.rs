@@ -2641,7 +2641,7 @@ fn combined(headers: &[(String, String)], name: &str) -> Option<String> {
 
 /// The CORS check of the Fetch Standard. `origin` is the serialized request origin (`null` when tainted). The error is the text after
 /// "blocked by CORS policy: " in Chrome.
-fn cors_check(headers: &[(String, String)], origin: &str, include: bool) -> Result<(), String> {
+pub(crate) fn cors_check(headers: &[(String, String)], origin: &str, include: bool) -> Result<(), String> {
     let Some(allow) = combined(headers, "access-control-allow-origin") else {
         return Err("No 'Access-Control-Allow-Origin' header is present on the requested resource.".into());
     };

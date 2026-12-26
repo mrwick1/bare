@@ -62,6 +62,11 @@ mod shell_page;
 mod shell_draw;
 mod shell_chrome;
 mod images;
+pub mod fonts;
+#[cfg(test)]
+mod fonts_decode_tests;
+#[cfg(test)]
+mod fonts_load_tests;
 pub mod control;
 pub mod force;
 #[cfg(test)]
