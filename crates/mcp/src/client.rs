@@ -23,6 +23,8 @@ pub(crate) struct ClientOpts {
     pub wayland: Option<String>,
     /// Why this stdio server runs in its own process although `BARE_MCP_HOST=1` asked for the host: the `open` receipt says it.
     pub host_note: Option<String>,
+    /// Sessions of this agent that ended with a host that died (host only).
+    pub lost: Vec<String>,
 }
 
 impl ClientOpts {

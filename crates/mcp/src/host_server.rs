@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 struct State {
     clients: u32,
+    /// The connection of each client, to end them on `--host-stop`.
+    conns: std::collections::HashMap<u32, UnixStream>,
     next: u32,
     ending: bool,
     last_left: Instant,
@@ -45,7 +47,7 @@ pub(crate) fn run() -> Result<(), String> {
     let server = Arc::new(Server {
         host: Host::new(),
         paths,
-        state: Mutex::new(State { clients: 0, next: 1, ending: false, last_left: Instant::now() }),
+        state: Mutex::new(State { clients: 0, conns: Default::default(), next: 1, ending: false, last_left: Instant::now() }),
         changed: Condvar::new(),
         idle,
     });
@@ -110,24 +112,6 @@ impl Server {
         if !bare_os::ipc::peer_uid(&conn).is_ok_and(|u| u == bare_os::ipc::euid()) {
             return;
         }
-        // Count the client before anything else, under the lock that decides the end.
-        let n = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if s.ending {
-                return;
-            }
-            s.clients += 1;
-            s.next += 1;
-            s.next - 1
-        };
-        self.serve_one(conn, n);
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.clients -= 1;
-        s.last_left = Instant::now();
-        self.changed.notify_all();
-    }
-
-    fn serve_one(&self, conn: UnixStream, n: u32) {
         let Ok(read) = conn.try_clone() else { return };
         let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
         let mut input = BufReader::new(read);
@@ -144,6 +128,39 @@ impl Server {
         if hello["protocol"] != hostmode::PROTOCOL {
             return refuse(&mut out, format!("the host speaks protocol {}, the client {}", hostmode::PROTOCOL, hello["protocol"]));
         }
+        match hello["control"].as_str() {
+            Some("status") => return self.status(&conn),
+            Some("stop") => return self.stop(&conn),
+            Some(other) => return refuse(&mut out, format!("unknown control {other:?}")),
+            None => {}
+        }
+        // Count the client before anything is answered, under the lock that decides the end.
+        let n = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.ending {
+                return;
+            }
+            s.clients += 1;
+            let n = s.next;
+            s.next += 1;
+            if let Ok(c) = conn.try_clone() {
+                s.conns.insert(n, c);
+            }
+            n
+        };
+        self.serve_one(conn, input, &hello, n);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.clients -= 1;
+        s.conns.remove(&n);
+        s.last_left = Instant::now();
+        self.changed.notify_all();
+    }
+
+    fn serve_one(&self, conn: UnixStream, input: BufReader<UnixStream>, hello: &Value, n: u32) {
+        let mut out = &conn;
+        let refuse = |out: &mut &UnixStream, why: String| {
+            let _ = writeln!(out, "{}", json!({"ok": false, "error": why}));
+        };
         // The time zone is process-wide. A client with another one gets an own process, where its `TZ` is the zone.
         if hello["tz"].as_str() != std::env::var("TZ").ok().as_deref() {
             return refuse(&mut out, "the time zone (TZ) of this client is not the one of the host".into());
@@ -162,11 +179,51 @@ impl Server {
             framed: true,
             wayland: hello["wayland"].as_str().map(str::to_string),
             host_note: None,
+            lost: hello["lost"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect(),
         };
         let ok = json!({"ok": true, "protocol": hostmode::PROTOCOL, "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "client": n});
         if writeln!(out, "{ok}").and_then(|_| out.flush()).is_err() {
             return;
         }
         client::serve(self.host.clone(), input, conn, opts);
+    }
+
+    /// `--host-status`: one text, then the end of the connection. It is no client: it does not keep the host alive.
+    fn status(&self, conn: &UnixStream) {
+        let clients = self.state.lock().unwrap_or_else(|e| e.into_inner()).clients;
+        let kib = |key: &str, file: &str| std::fs::read_to_string(file).unwrap_or_default().lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).unwrap_or(0);
+        let text = format!(
+            "version: {}\npid: {}\nclients: {clients}\nmemory: {} MiB in use, {} MiB available\nstarted: {}",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            kib("VmRSS:", "/proc/self/status") >> 10,
+            crate::mem_available_kib() >> 10,
+            std::env::var("BARE_MCP_HOST_START").unwrap_or_else(|_| "by hand".into()),
+        );
+        let _ = writeln!(&*conn, "{}", json!({"ok": true, "text": text}));
+    }
+
+    /// `--host-stop`: no new client, tell the thin clients, end every connection, wait until the clients have closed their pages (each profile
+    /// is written when its last page closes), then end the process. The answer goes out before the process ends.
+    fn stop(&self, conn: &UnixStream) {
+        let conns: Vec<UnixStream> = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.ending = true;
+            let _ = std::fs::remove_file(&self.paths.sock);
+            s.conns.values().filter_map(|c| c.try_clone().ok()).collect()
+        };
+        for c in &conns {
+            let _ = writeln!(&mut &*c, "!stop\t{{}}");
+            let _ = c.shutdown(std::net::Shutdown::Both);
+        }
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let end = Instant::now() + Duration::from_secs(20);
+        while s.clients > 0 && Instant::now() < end {
+            s = self.changed.wait_timeout(s, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        let left = s.clients;
+        drop(s);
+        let _ = writeln!(&*conn, "{}", json!({"ok": left == 0, "text": if left == 0 { "the host ended".to_string() } else { format!("{left} clients did not end in 20 s") }}));
+        std::process::exit(0);
     }
 }

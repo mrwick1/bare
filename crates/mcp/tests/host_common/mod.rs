@@ -154,6 +154,20 @@ impl Client {
         (r["content"][0]["text"].as_str().unwrap_or_default().to_string(), r["isError"] == true)
     }
 
+    /// Write a call and do not wait for the reply: `reply` reads it.
+    pub fn send_call(&mut self, id: u64, name: &str, arguments: Value) {
+        writeln!(self.input, "{}", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})).unwrap();
+    }
+
+    /// The next line of the client, as a call result: its text and whether it is an error.
+    pub fn reply(&mut self) -> (u64, String, bool) {
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        assert!(!line.is_empty(), "the client closed its output");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        (v["id"].as_u64().unwrap_or(0), v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string(), v["result"]["isError"] == true)
+    }
+
     pub fn try_call(&mut self, name: &str, arguments: Value) -> (String, bool) {
         self.id += 1;
         self.call_id(self.id, name, arguments)
@@ -253,4 +267,13 @@ pub fn site() -> Site {
         }
     });
     Site { origin, cookies, private_hits: hits }
+}
+
+/// `kill -9` of a process that the test started.
+pub fn kill9(pid: u32) {
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while alive(pid) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }

@@ -55,19 +55,21 @@ pub(crate) fn eligible() -> bool {
         return false;
     }
     // Settings of one client (`hello` carries them) and of the host itself.
-    const KNOWN: [&str; 5] = ["BARE_MCP_TOOLS", "BARE_MCP_SNAPSHOT_MODE", "BARE_DATA_DIR", "BARE_MCP_HOST_IDLE_MS", "BARE_MCP_HOST_SYSTEMD_XDG"];
+    const KNOWN: [&str; 6] = ["BARE_MCP_TOOLS", "BARE_MCP_SNAPSHOT_MODE", "BARE_DATA_DIR", "BARE_MCP_HOST_IDLE_MS", "BARE_MCP_HOST_SYSTEMD_XDG", "BARE_MCP_HOST_MEM_KIB"];
     std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).all(|k| !k.starts_with("BARE_") || k == "BARE_MCP_HOST" || KNOWN.contains(&k.as_str()))
 }
 
 /// The first line of a connection, from the client.
-pub(crate) fn hello() -> Value {
+/// `lost` names the sessions that ended with a host that died. `all_tools`: the agent called `more_tools` before.
+pub(crate) fn hello(lost: &[String], all_tools: bool) -> Value {
     json!({
         "protocol": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
         "cwd": std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned()),
         "wayland": std::env::var("WAYLAND_DISPLAY").ok(),
         "tz": std::env::var("TZ").ok(),
-        "tools": std::env::var("BARE_MCP_TOOLS").ok().filter(|v| v == "all"),
+        "tools": (all_tools || std::env::var("BARE_MCP_TOOLS").is_ok_and(|v| v == "all")).then_some("all"),
+        "lost": lost,
         "snapshot_mode": std::env::var("BARE_MCP_SNAPSHOT_MODE").ok().filter(|v| v == "all"),
     })
 }
