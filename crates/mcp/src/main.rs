@@ -48,7 +48,6 @@ use bare_drive::snap::{self, Mode};
 use bare_drive::steps;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
 mod ranking;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
