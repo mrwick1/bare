@@ -32,7 +32,7 @@ Two linear scans for each name:
 
 ## Results
 
-Machine: this box, 3 runs per cell, median shown, spread in the raw files. Instructions of `bare --run` (`perf stat -e instructions:u`).
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds, 3 runs per cell, median shown, spread in the raw files. Instructions of `bare --run` (`perf stat -e instructions:u`).
 Pages and scripts: `~/.cache/10wh/fix/module-names/` (`mk.py`, `run.py`, `base.txt`, `new.txt`).
 
 | Page | Base (M) | New (M) | Gain |
