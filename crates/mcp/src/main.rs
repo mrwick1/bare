@@ -19,11 +19,15 @@
 //! lines from `process.stdin` and writes `JSON.stringify(reply)` lines to `process.stdout`.
 #![recursion_limit = "256"]
 
+mod client;
 mod devices;
 mod emulation;
+mod host;
 mod metrics;
 mod recovery;
 mod scratch;
+#[cfg(test)]
+mod client_tests;
 
 #[cfg(all(feature = "jemalloc", target_os = "linux"))]
 #[global_allocator]
@@ -36,6 +40,7 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 static MALLOC_CONF: &[u8; 26] = b"narenas:2,tcache_max:1024\0";
 
 use bare_drive::{DownloadState, Downloads};
+use host::{Host, ProfileUse, profile_users};
 use recovery::Failure;
 use bare_drive::locate::{Locator, Text};
 use bare_drive::run::{Event, Options, Redactor, Report, Session, StorageState, cancelled, set_cancel};
@@ -43,7 +48,6 @@ use bare_drive::snap::{self, Mode};
 use bare_drive::steps;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
 mod ranking;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -77,45 +81,6 @@ struct Live {
     uses: Option<Arc<ProfileUse>>,
 }
 
-/// The sessions of this process that use each disk profile, by directory.
-static PROFILE_USERS: Mutex<Vec<(std::path::PathBuf, usize)>> = Mutex::new(Vec::new());
-
-/// One session that uses a disk profile. The claim ends on drop.
-struct ProfileUse(std::path::PathBuf);
-
-impl ProfileUse {
-    /// Claim `dir`. With `alone`, it is refused while another session uses it. Gives the claim and the number of other sessions.
-    fn take(dir: &std::path::Path, alone: bool) -> Result<(ProfileUse, usize), ()> {
-        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let mut all = lock(&PROFILE_USERS);
-        let at = all.iter().position(|(d, _)| *d == dir).unwrap_or_else(|| { all.push((dir.clone(), 0)); all.len() - 1 });
-        let others = all[at].1;
-        if alone && others > 0 {
-            return Err(());
-        }
-        all[at].1 += 1;
-        Ok((ProfileUse(dir), others))
-    }
-}
-
-impl Drop for ProfileUse {
-    fn drop(&mut self) {
-        let mut all = lock(&PROFILE_USERS);
-        if let Some(at) = all.iter().position(|(d, _)| *d == self.0) {
-            all[at].1 -= 1;
-            if all[at].1 == 0 {
-                all.swap_remove(at);
-            }
-        }
-    }
-}
-
-/// The number of sessions of this process that use `dir`.
-fn profile_users(dir: &std::path::Path) -> usize {
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    lock(&PROFILE_USERS).iter().find(|(d, _)| *d == dir).map_or(0, |(_, n)| *n)
-}
-
 /// What is known independently of the text receipt, including errors after dispatch.
 struct ActionOutcome {
     action_status: &'static str,
@@ -135,14 +100,21 @@ struct Server {
     queue: Weak<SyncSender<Job>>,
 }
 
-/// What every thread shares. No lock is held while a page runs: each lock guards a short read or write of a map.
+/// What the threads of one client share. No lock is held while a page runs: each lock guards a short read or write of a map. What all clients
+/// of the process share is in `host` (`Host`).
 struct Shared {
+    /// What all clients of this process share: the network client.
+    host: Arc<Host>,
+    /// The tag of this client in its temp folders: empty for the one client of a stdio server, `<n>-` for client n of a host.
+    tag: String,
+    /// The working folder of the agent. Each thread of this client enters it (`enter_folder`). `None`: the folder of the process.
+    cwd: Option<std::path::PathBuf>,
+    /// `BARE_MCP_SNAPSHOT_MODE=all` for this client: the default mode of `snapshot`.
+    snapshot_all: bool,
     /// Saved sessions by name: cookies and storage, in this process only. A file is written only when a call gives `file`.
     saved: Mutex<HashMap<String, StorageState>>,
-    /// A counter for the capture folders of this process.
+    /// A counter for the capture folders of this client.
     runs: AtomicU32,
-    /// The network client that every `open` forks (see `start`): the connections and the reply cache outlive a session.
-    net: Mutex<bare_net::http::Client>,
     /// The writer thread: one complete JSON line at a time.
     out: mpsc::Sender<Out>,
     /// The session workers by name. The only holders of a queue sender, so removing a slot closes its queue.
@@ -157,7 +129,8 @@ struct Shared {
 }
 
 enum Out {
-    Line(String),
+    /// One reply or notification: `id` is the request id as JSON text (empty for a notification), `text` the JSON line.
+    Line { id: String, text: String },
     /// Answer when every line before is written.
     Flush(mpsc::Sender<()>),
 }
@@ -246,63 +219,45 @@ fn main() {
     }
     bare_net::parallel::limit_malloc_arenas(false);
     scratch::remove_stale();
-    // This thread only reads requests and routes them (`Shared::handle_line`), so `ping`, `tools/list` and `notifications/cancelled` are
-    // answered while pages work. A thread writes the replies, one whole line at a time. Each live session has a thread of its own that runs
-    // its calls in order and its page between calls (#471): timers, replies and the requests that they start, as in a browser tab. A page
-    // with work due now runs again after 1 ms at the earliest, so it does not spin a core.
-    let (otx, orx) = mpsc::channel::<Out>();
-    let (itx, irx) = mpsc::channel::<Input>();
-    let gone = itx.clone();
-    std::thread::spawn(move || {
-        let mut out = std::io::stdout().lock();
-        for m in orx {
-            match m {
-                Out::Line(l) => {
-                    if writeln!(out, "{l}").and_then(|_| out.flush()).is_err() {
-                        let _ = gone.send(Input::WriterGone);
-                        return;
-                    }
-                }
-                Out::Flush(ack) => {
-                    let _ = ack.send(());
-                }
-            }
-        }
-    });
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            match line {
-                Ok(l) => {
-                    if itx.send(Input::Line(l)).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = itx.send(Input::Eof);
-    });
-    let shared = Arc::new(Shared {
-        saved: Mutex::new(HashMap::new()),
-        runs: AtomicU32::new(0),
-        net: Mutex::new(bare_net::http::Client::new()),
-        out: otx,
-        sessions: Mutex::new(HashMap::new()),
-        inflight: Mutex::new(HashMap::new()),
-        all_tools: AtomicBool::new(std::env::var_os("BARE_MCP_TOOLS").is_some_and(|v| v == "all")),
-        threads: Mutex::new(Vec::new()),
-        closing: AtomicBool::new(false),
-    });
-    while let Ok(Input::Line(line)) = irx.recv() {
-        shared.handle_line(&line);
-    }
-    shared.shutdown();
-    scratch::remove_own();
+    client::serve(Host::new(), std::io::BufReader::new(std::io::stdin()), std::io::stdout(), client::ClientOpts::from_env());
 }
 
 impl Shared {
+    /// The state of a new client. `out` takes the lines to write.
+    fn new(host: Arc<Host>, out: mpsc::Sender<Out>, opts: &client::ClientOpts) -> Shared {
+        Shared {
+            host,
+            tag: opts.tag.clone(),
+            cwd: opts.cwd.clone(),
+            snapshot_all: opts.snapshot_all,
+            saved: Mutex::new(HashMap::new()),
+            runs: AtomicU32::new(0),
+            out,
+            sessions: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+            all_tools: AtomicBool::new(opts.all_tools),
+            threads: Mutex::new(Vec::new()),
+            closing: AtomicBool::new(false),
+        }
+    }
+
     fn send(&self, v: Value) {
-        let _ = self.out.send(Out::Line(v.to_string()));
+        let id = v.get("id").map(Value::to_string).unwrap_or_default();
+        let _ = self.out.send(Out::Line { id, text: v.to_string() });
+    }
+
+    /// A path in the temp folder that belongs to this client: `bare-mcp-<pid>-<tag><what>`.
+    fn tmp(&self, what: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("bare-mcp-{}-{}{what}", std::process::id(), self.tag))
+    }
+
+    /// Make the working folder of this thread the folder of the agent. A thread of a session or of a one-shot call does this first.
+    fn enter_folder(&self) {
+        if let Some(dir) = &self.cwd
+            && let Err(e) = bare_os::ipc::own_folder(dir)
+        {
+            eprintln!("bare-mcp: cannot enter the working folder {}: {e}", dir.display());
+        }
     }
 
     /// Read one line of input. A request gets one reply, except a cancelled one (see `finish`); a notification gets none.
@@ -493,6 +448,7 @@ impl Shared {
         let moved = slot.clone();
         match std::thread::Builder::new().name("bare-mcp call".into()).spawn(move || {
             if let Some(job) = lock(&moved).take() {
+                sh.enter_folder();
                 Server { shared: sh, live: HashMap::new(), queue: Weak::new() }.run_job(job, None);
             }
         }) {
@@ -584,6 +540,7 @@ impl Shared {
 /// The thread of one live session: it runs the calls of its queue in order, and the page between calls. It ends when its session is gone
 /// (`close`, or a failed open) or when the queue closes. A tab starts with `tab`: it opens its page first and reports to its opener.
 fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<SyncSender<Job>>, url: Arc<Mutex<String>>, busy: Arc<AtomicUsize>, tab: Option<Tab>) {
+    shared.enter_folder();
     bare_drive::run::enable_popup_callbacks();
     let mut server = Server { shared: shared.clone(), live: HashMap::new(), queue };
     if let Some(t) = tab {
@@ -798,7 +755,7 @@ impl Server {
             Some(w) => Some(w.as_u64().filter(|&n| n > 0).ok_or("workers: a number over 0, or \"auto\"")? as usize),
         };
         let num = |k: &str| args.get(k).and_then(Value::as_u64);
-        let out = std::env::temp_dir().join(format!("bare-mcp-{}-{}", std::process::id(), self.shared.run_no()));
+        let out = self.shared.tmp(&self.shared.run_no().to_string());
         let mut pass: Vec<String> = vec!["--out".into(), out.display().to_string(), "--var".into(), format!("STATE={}", out.join("state.json").display())];
         pass.extend(["--size".into(), format!("{}x{}", num("width").unwrap_or(1280), num("height").unwrap_or(800)), "--timeout".into(), num("timeout_ms").unwrap_or(10_000).to_string()]);
         if let Some(v) = args.get("vars").and_then(Value::as_object) {
@@ -907,13 +864,13 @@ impl Server {
         }
         // One client for the server: a script or a style sheet that an earlier `open` loaded is in its reply cache, and its connections stay
         // open. `fresh` gives this open a clean client. Cookies and storage are the document's own either way.
-        let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { lock(&self.shared.net).fork() };
+        let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { lock(&self.shared.host.net).fork() };
         let mut session = Session::with_client(&opt, net);
         session.ready_wait = true;
         let (emu, _) = emulation::from_args(args, Default::default(), opt.size)?;
         session.set_emulation(Some(emu))?;
         self.wake_on_done(&mut session);
-        let dir = args.get("downloads_dir").and_then(Value::as_str).map_or_else(|| std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())), std::path::PathBuf::from);
+        let dir = args.get("downloads_dir").and_then(Value::as_str).map_or_else(|| self.shared.tmp("downloads"), std::path::PathBuf::from);
         let dl = Downloads::new(dir);
         session.set_downloads(dl.clone());
         let mut base = std::collections::HashSet::new();
@@ -1219,9 +1176,8 @@ impl Server {
     /// With `diff`: only what changed since the last snapshot, and its parents.
     fn snapshot_diff(&mut self, args: &Value, diff: bool, summarize: bool, card: bool) -> Result<(String, Option<snap::Changes>), String> {
         if cancelled() { return Err("cancelled".into()); }
-        // A `mode` in the call wins; else BARE_MCP_SNAPSHOT_MODE (read once) sets the default for the run.
-        static DEFAULT_MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let all = *DEFAULT_MODE.get_or_init(|| std::env::var("BARE_MCP_SNAPSHOT_MODE").is_ok_and(|v| v == "all"));
+        // A `mode` in the call wins; else BARE_MCP_SNAPSHOT_MODE of this client (read at its start) sets the default.
+        let all = self.shared.snapshot_all;
         let mode = match args.get("mode").and_then(Value::as_str) {
             Some("all") => Mode::All,
             Some(_) => Mode::Interactive,
@@ -1971,7 +1927,7 @@ impl Server {
         }
         session.ready_wait = true;
         self.wake_on_done(&mut session);
-        let dl = Downloads::new(std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())));
+        let dl = Downloads::new(self.shared.tmp("downloads"));
         session.set_downloads(dl.clone());
         self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile, last_snap: None, uses });
         let args = json!({"session": name, "compact": true});
@@ -2051,7 +2007,7 @@ impl Server {
         let full = args.get("full_page").and_then(Value::as_bool) == Some(true);
         let inline = args.get("inline").and_then(Value::as_bool) == Some(true);
         let run = self.shared.run_no();
-        let dir = std::env::temp_dir().join(format!("bare-mcp-{}-shots", std::process::id()));
+        let dir = self.shared.tmp("shots");
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = match args.get("path").and_then(Value::as_str) {
             Some(p) => std::path::PathBuf::from(p),
@@ -2077,7 +2033,7 @@ impl Server {
         if size.0 == 0 || size.1 == 0 {
             return Err("width and height must be over 0".into());
         }
-        let out = std::env::temp_dir().join(format!("bare-mcp-{}-{}", std::process::id(), self.shared.run_no()));
+        let out = self.shared.tmp(&self.shared.run_no().to_string());
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         let opt = Options {
             size,
@@ -2603,12 +2559,7 @@ mod dispatch_tests {
 
     pub(super) fn test_shared() -> Arc<Shared> {
         let (out, _output) = mpsc::channel();
-        Arc::new(Shared {
-            saved: Mutex::new(HashMap::new()), runs: AtomicU32::new(0),
-            net: Mutex::new(bare_net::http::Client::new()), out,
-            sessions: Mutex::new(HashMap::new()), inflight: Mutex::new(HashMap::new()), all_tools: AtomicBool::new(false),
-            threads: Mutex::new(Vec::new()), closing: AtomicBool::new(false),
-        })
+        Arc::new(Shared::new(Host::new(), out, &client::ClientOpts::default()))
     }
 
     #[test]
