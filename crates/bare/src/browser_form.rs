@@ -218,11 +218,33 @@ impl<E: Eng> Dom<E> {
         while let Some(c) = cur {
             it.charge_o(1)?;
             if tag_is(&doc, c, &["a", "area", "label", "input", "button", "summary", "textarea", "select"]) {
+                // A button with no behavior of its own (type button, or a submit or reset with no form) hands the click to the link around it:
+                // the nearest ancestor with an activation behavior, when it is a link. A label or a summary does not take it.
+                if self.plain_button(it, &doc, c)?
+                    && let Some(link) = std::iter::successors(doc.parent(c), |&p| doc.parent(p)).find(|&p| tag_is(&doc, p, &["a", "area", "label", "input", "button", "summary", "textarea", "select"]))
+                    && tag_is(&doc, link, &["a", "area"])
+                {
+                    return Ok(Some(link));
+                }
                 return Ok(Some(c));
             }
             cur = doc.parent(c);
         }
         Ok(None)
+    }
+
+    /// Is `c` an enabled `button` or `input type=button` whose click does nothing: no submit or reset of a form?
+    fn plain_button(&self, it: &mut E::Vm, doc: &Document, c: NodeId) -> R<E, bool> {
+        let plain = if tag_is(doc, c, &["button"]) {
+            match button_state(doc, c) {
+                (false, "button") => true,
+                (_, "submit" | "reset") => self.form_owner(it, c)?.is_none(),
+                _ => false,
+            }
+        } else {
+            tag_is(doc, c, &["input"]) && nd::input_kind(doc, c) == "button"
+        };
+        Ok(plain && !self.is_disabled_control(it, c)?)
     }
 
     /// The driver's click: dispatch, then the activation behavior if the click was not canceled. Gives whether the click was
