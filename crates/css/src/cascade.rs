@@ -431,6 +431,8 @@ struct Shadowed {
     slotted: Vec<u32>,
     /// The `::part()` rules for the parts of the shadow trees of the hosts that this tree holds.
     parts: Vec<u32>,
+    /// The number of all of these rules.
+    len: usize,
 }
 
 fn slots_set<K>(m: &std::collections::HashSet<K>) -> usize {
@@ -1042,6 +1044,16 @@ impl RuleSet {
         self.entries.is_empty()
     }
 
+    /// The number of rules that the sheets of the shadow tree `scope` hold.
+    pub fn len_in(&self, scope: NodeId) -> usize {
+        self.tree(scope.index() as u32).map_or(0, |t| t.len)
+    }
+
+    /// The number of rules that no shadow tree holds: those of the document and of the browser.
+    pub fn len_outside(&self) -> usize {
+        self.entries.len() - self.shadows.values().map(|t| t.len).sum::<usize>()
+    }
+
     /// Replace retained inline CSSOM state. An empty map disables the extra source lookup.
     pub fn set_inline_inputs(&mut self, inputs: HashMap<NodeId, Vec<InputDeclaration>>) -> bool {
         let changed = self.pending.as_deref().is_some_and(|old| old != &inputs) || self.pending.is_none() && !inputs.is_empty();
@@ -1308,6 +1320,7 @@ impl RuleSet {
             }
         } else {
             let tree = self.shadows.entry(scope).or_default();
+            tree.len += 1;
             match (selector.pseudo.as_deref(), host) {
                 (Some(ShadowPseudo::Part { .. }), _) => tree.parts.push(index),
                 (Some(ShadowPseudo::Slotted(_)), _) => tree.slotted.push(index),

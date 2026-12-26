@@ -63,7 +63,7 @@
 //! `RuleSet::compute` cannot be interrupted: `computed-objects` (live objects), `computed-nodes` (document nodes at a read: the
 //! engine makes one `u32` per node and up to one style (about 700 bytes) per different style, so this bounds its memory), `computed-sources`
 //! (sheets, and bytes of `<style>` text, `href` and supplied parts that one read uses), `computed-rules` (selectors after the build:
-//! the build is bounded by the bytes), `computed-work` (for the cascade of the whole document: nodes times rules, or if that is over `STYLED_FROM` the styled elements times rules: a loose upper
+//! the build is bounded by the bytes), `computed-work` (for the cascade of the whole document: nodes times rules, or if that is over `STYLED_FROM` the sum over the styled elements of the rules that their tree can meet: a loose upper
 //! bound, the real work is far smaller because rules are indexed; see `styled_work`. For a chain read of one element: the length of its path times rules), `computed-external` and `computed-external-bytes` (stored external sheets). Steps are charged before the
 //! build. A full compute charges one step per node before the work, then its tested candidates (`RuleSet::tested_candidates`). A restyle charges `STEPS_PER_RESTYLED_ELEMENT` for each element that it styles (`RuleSet::styled_elements`), and its tested candidates; a read that finds the last styles right charges 1. Names that the sheets add to the document table are bounded by the sheet bytes.
 //!
@@ -113,7 +113,7 @@ pub struct ComputedLimits {
     pub max_sheet_bytes: usize,
     /// Selectors of the built rule set. `computed-rules`.
     pub max_rules: usize,
-    /// Nodes times (selectors + 1), or the styled elements times (selectors + 1) when the first is over, for the cascade of the whole
+    /// Nodes times (selectors + 1), or the sum over the styled elements of (selectors of the document and of its tree) when the first is over, for the cascade of the whole
     /// document. The elements of the path from the root times (selectors + 1), for a chain read of one element. `computed-work`.
     pub max_work: u64,
     /// Supplied external sheets. `computed-external`.
@@ -229,8 +229,8 @@ pub(crate) struct Computed<E: Eng> {
     /// `CSS.registerProperty`: the name and the `@property` text of each call. They make a last sheet part (`plan`).
     pub(crate) registered: RefCell<Vec<(String, String)>>,
     pub(crate) cache: RefCell<Option<Built>>,
-    /// Styled elements of the last tree that `styled_work` counted, and its key (`revision`, length).
-    elements: Cell<Option<((u64, usize), u64)>>,
+    /// The last answer of `styled_work`, and its key (`revision`, length, builds of the rules).
+    work: Cell<Option<((u64, usize, u64), u64)>>,
     builds: Cell<u64>,
     computes: Cell<u64>,
     restyles: Cell<u64>,
@@ -684,21 +684,34 @@ impl<E: Eng> Dom<E> {
         self.cascade_with(it, None, true)
     }
 
-    /// The work bound of a page that the cheap bound (nodes x (rules + 1)) refuses: only an element is styled, so the text and the
-    /// comments do not count. It walks the tree like the cascade does (the shadow tree of a host and its light children, which
-    /// is more than the cascade reaches). The count is kept while the tree does not change.
+    /// The work bound of a page that the cheap bound (nodes x (rules + 1)) refuses. Only an element is styled, so the text and the
+    /// comments do not count. An element meets the rules of the document and the rules of its own shadow tree, not those of the other trees. A
+    /// host and its light children meet the rules of the shadow tree too (`:host`, `::slotted()`). It walks the tree like the cascade does
+    /// (the shadow tree of a host and its light children, which is more than the cascade reaches). The count is kept while the tree and the
+    /// rules do not change.
     #[cold]
-    fn styled_work(&self, doc: &bare_html::dom::Document, rules: usize) -> u64 {
-        let key = (doc.revision(), doc.len());
-        let elements = match self.computed.elements.get() {
-            Some((k, n)) if k == key => n,
-            _ => {
-                let n = elements_under(doc, doc.root(), u64::MAX);
-                self.computed.elements.set(Some((key, n)));
-                n
+    fn styled_work(&self, doc: &bare_html::dom::Document, rules: &RuleSet) -> u64 {
+        let key = (doc.revision(), doc.len(), self.computed.builds.get());
+        if let Some((k, n)) = self.computed.work.get()
+            && k == key
+        {
+            return n;
+        }
+        let outside = rules.len_outside() as u64 + 1;
+        // Each node with the number of rules that its tree holds.
+        let (mut work, mut stack) = (0u64, vec![(doc.root(), 0u64)]);
+        while let Some((node, own)) = stack.pop() {
+            let inside = doc.shadow_root(node).map(|root| (root, rules.len_in(root) as u64));
+            let met = inside.map_or(0, |(_, n)| n);
+            if matches!(doc.data(node), NodeData::Element { .. }) {
+                let slotted = doc.parent(node).and_then(|p| doc.shadow_root(p)).map_or(0, |root| rules.len_in(root) as u64);
+                work = work.saturating_add(outside + own + met + slotted);
             }
-        };
-        elements.saturating_mul(rules as u64 + 1)
+            stack.extend(inside);
+            stack.extend(doc.children(node).map(|c| (c, own)));
+        }
+        self.computed.work.set(Some((key, work)));
+        work
     }
 
     /// The same, and `want` is styled even inside `display:none` (`RuleSet::compute_for`).
@@ -896,11 +909,11 @@ impl<E: Eng> Dom<E> {
                 return Ok(styles);
             }
         }
-        // The bound of the whole cascade (a full compute or a restyle): nodes x (rules + 1), or styled elements x (rules + 1) when that is over
+        // The bound of the whole cascade (a full compute or a restyle): nodes x (rules + 1), or `styled_work` when that is over
         // `STYLED_FROM`. It is the cap check. The full compute charges nodes and tested candidates. A restyle charges the elements that it styles.
         let mut work = (doc.len() as u64).saturating_mul(built.rules.len() as u64 + 1);
         if work > STYLED_FROM {
-            work = self.styled_work(&doc, built.rules.len());
+            work = self.styled_work(&doc, &built.rules);
         }
         if work > l.max_work {
             return Err(self.lim("computed-work"));
