@@ -887,6 +887,12 @@ impl Obj {
         self.elems().map_or(0, Rec::cap)
     }
 
+    /// Test helper: in a dense record, every value at or above `len` is a hole.
+    #[cfg(test)]
+    pub(crate) fn holes_above_len(self) -> bool {
+        self.elems().is_none_or(|r| r.sparse() || (r.len() as usize..r.cap()).all(|k| r.get(k).is_hole()))
+    }
+
     /// A new `Indexed` object with the elements `values`, in a record of exactly that capacity. `None` when out of memory or when
     /// there are more than [`MAX_DENSE`] values.
     pub fn array(heap: &mut Heap, shapes: &Shapes, id: ShapeId, values: &[Value]) -> Option<Obj> {
@@ -1048,7 +1054,7 @@ impl Obj {
                 (2 * p..2 * r.count()).for_each(|k| r.put(k, Value::HOLE));
                 r.set_count(p);
             } else {
-                (n as usize..r.cap()).for_each(|k| r.put(k, Value::HOLE));
+                (n as usize..(r.len() as usize).min(r.cap())).for_each(|k| r.put(k, Value::HOLE));
             }
         }
         r.set_len(n);
@@ -1173,3 +1179,7 @@ mod tests;
 #[cfg(test)]
 #[path = "object_large_elements_tests.rs"]
 mod large_elements_tests;
+
+#[cfg(test)]
+#[path = "object_set_len_tests.rs"]
+mod set_len_tests;
