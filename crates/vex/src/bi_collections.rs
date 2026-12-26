@@ -706,32 +706,49 @@ fn set_entries(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
 
 // ---- iterators ----
 
-/// `next` of a `Map` or `Set` iterator: the cursor is the table and the packed index (`index << 2 | mode`) in the two slots.
+/// One step of a `Map` or `Set` iterator: the cursor is the table and the packed index (`index << 2 | mode`) in the two slots.
 fn iter_next(rt: &mut Realm, this: Value, kind: u32, what: &str) -> R<Value> {
     let Some(o) = Realm::obj(this).filter(|o| o.is_kind(kind)) else {
         return rt.type_error(&format!("{what} called on incompatible receiver"));
     };
-    let Some(c) = Realm::ctx(o.slot(&rt.shapes, 0)) else {
-        // Done: the iterator dropped its table.
-        return Ok(rt.iter_result(Value::UNDEFINED, true));
-    };
-    let packed = o.slot(&rt.shapes, 1).as_int().expect("a cursor") as usize;
-    let mut cur = Cur { t: Tab { c, w: if kind == K_MITER { 3 } else { 2 } }, i: packed >> 2 };
-    match cur.next() {
-        None => {
-            o.set_slot(&rt.shapes, 0, Value::UNDEFINED);
-            Ok(rt.iter_result(Value::UNDEFINED, true))
+    Ok(match rt.coll_next(o, kind) {
+        Some(v) => rt.iter_result(v, false),
+        None => rt.iter_result(Value::UNDEFINED, true),
+    })
+}
+
+impl Realm {
+    fn coll_next(&mut self, o: Obj, kind: u32) -> Option<Value> {
+        let c = Realm::ctx(o.slot(&self.shapes, 0))?;
+        let packed = o.slot(&self.shapes, 1).as_int().expect("a cursor") as usize;
+        let mut cur = Cur { t: Tab { c, w: if kind == K_MITER { 3 } else { 2 } }, i: packed >> 2 };
+        let Some((k, v)) = cur.next() else {
+            o.set_slot(&self.shapes, 0, Value::UNDEFINED);
+            return None;
+        };
+        o.set_slot(&self.shapes, 0, cur.t.c.value());
+        o.set_slot(&self.shapes, 1, Value::int((cur.i << 2 | packed & 3) as i32));
+        Some(match packed & 3 {
+            0 => k,
+            1 => v,
+            _ => self.new_array(&[k, v]),
+        })
+    }
+}
+
+/// The step of `iter_step` for the built-in iterators: `Some` when `next` is the original `next` of the iterator, which then runs with no result object.
+impl Realm {
+    pub(crate) fn coll_step(&mut self, it: Value, next: Value) -> Option<Option<Value>> {
+        let o = Realm::obj(it)?;
+        let kind = o.kind();
+        if kind != K_MITER && kind != K_SITER {
+            return None;
         }
-        Some((k, v)) => {
-            o.set_slot(&rt.shapes, 0, cur.t.c.value());
-            o.set_slot(&rt.shapes, 1, Value::int((cur.i << 2 | packed & 3) as i32));
-            let r = match packed & 3 {
-                0 => k,
-                1 => v,
-                _ => rt.new_array(&[k, v]),
-            };
-            Ok(rt.iter_result(r, false))
+        let f = self.natives[self.native_id(next)?].f as usize;
+        if f != if kind == K_MITER { map_iter_next as NativeFn as usize } else { set_iter_next as NativeFn as usize } {
+            return None;
         }
+        Some(self.coll_next(o, kind))
     }
 }
 
