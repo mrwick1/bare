@@ -918,6 +918,38 @@ impl Obj {
         (!v.is_hole()).then_some(v)
     }
 
+    /// Run `f` on the stored values of a dense array: positions `0..min(len, cap)`, a hole is [`Value::HOLE`]; positions from there to
+    /// `len` are holes that are not stored. `None` for a sparse array. `f` must not write or free the record.
+    pub(crate) fn with_dense<T>(self, f: impl FnOnce(&[Value]) -> T) -> Option<T> {
+        match self.elems() {
+            None => Some(f(&[])),
+            Some(r) if r.sparse() => None,
+            // SAFETY: a dense record has `cap` initialized values, and `n <= cap`.
+            Some(r) => Some(f(unsafe { std::slice::from_raw_parts(r.vals(), (r.len() as usize).min(r.cap())) })),
+        }
+    }
+
+    /// Replace the elements of the array with a copy of `values` in a record of exactly that size; the length becomes `values.len()`.
+    /// The caller has checked the property rules. On a miss (no memory, or more than [`MAX_DENSE`] values) the array stays as it was.
+    pub(crate) fn set_dense(self, heap: &mut Heap, values: &[Value]) -> Option<()> {
+        if values.len() > MAX_DENSE {
+            return None;
+        }
+        if values.is_empty() {
+            return self.set_len(heap, 0);
+        }
+        let old = self.elems();
+        // SAFETY: `values` has `values.len()` values; the new cell is not the one that holds them.
+        let r = unsafe { make_record(heap, Layout::Elements, 0, values.len(), Value::HOLE, values.as_ptr(), values.len())? };
+        r.set_len(values.len() as u32);
+        self.set_elems(r);
+        if let Some(old) = old {
+            // SAFETY: The elements record is private to this array and has been replaced; `values` is not read again.
+            unsafe { heap.release_large(old.0) };
+        }
+        Some(())
+    }
+
     /// Append to a dense array whose caller has checked the property rules. On a miss the elements and length stay unchanged.
     pub(crate) fn append_dense(self, heap: &mut Heap, v: Value) -> Option<u32> {
         let old = self.elems();
