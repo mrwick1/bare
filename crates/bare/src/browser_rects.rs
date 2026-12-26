@@ -26,7 +26,7 @@
 //! - A tab in `white-space: pre`, a `text-transform` that changes the number of letters, and the margin of an atomic box in a culled
 //!   inline are not measured as Chrome does: the tab counts as one letter and the margin as 0.
 
-use crate::eng::{Eng, Fault};
+use crate::eng::{Eng, Fault, Ops};
 use crate::browser::*;
 use crate::browser_range::{bounds, utf16_len};
 use crate::browser_scoped::*;
@@ -37,39 +37,25 @@ use bare_layout::boxes::{Kind, Tree};
 use bare_layout::font::{self, Metrics};
 use bare_layout::fragment::{Fragment, Kind as Frag, Layout, Rect};
 use bare_layout::text::{Transform, WhiteSpace};
-use bare_layout::Fast;
 use bare_paint::Scroll;
-use std::cell::OnceCell;
 use std::collections::HashSet;
 
 use crate::browser_scroll::Geo;
 
 const ZERO: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
 
-/// The fragments by node, built when a read needs them.
+/// The fragments by node: the index of the layout (`Layout::of`).
 struct Idx<'a> {
     layout: &'a Layout,
-    by: OnceCell<Fast<Vec<u32>>>,
 }
 
 impl<'a> Idx<'a> {
-    fn new(layout: &'a Layout) -> Idx<'a> {
-        Idx { layout, by: OnceCell::new() }
-    }
-
     /// The fragments of `n`, in layout order, with their places in the list.
-    fn of(&self, n: NodeId) -> impl Iterator<Item = (usize, &'a Fragment)> + '_ {
-        let by = self.by.get_or_init(|| {
-            let mut m = Fast::<Vec<u32>>::default();
-            for (i, f) in self.layout.fragments.iter().enumerate() {
-                m.entry(f.node.index() as u32).or_default().push(i as u32);
-            }
-            m
-        });
-        by.get(&(n.index() as u32)).into_iter().flatten().map(move |&i| (i as usize, &self.layout.fragments[i as usize]))
+    fn of(&self, n: NodeId) -> impl Iterator<Item = (usize, &'a Fragment)> + 'a {
+        self.layout.of(n)
     }
 
-    fn boxes(&self, n: NodeId) -> impl Iterator<Item = &'a Fragment> + '_ {
+    fn boxes(&self, n: NodeId) -> impl Iterator<Item = &'a Fragment> + 'a {
         self.of(n).map(|(_, f)| f).filter(|f| f.kind == Frag::Box)
     }
 }
@@ -405,17 +391,28 @@ fn union(rects: &[Rect]) -> Rect {
 /// Run `f` on the layout as it is, and again on the layout that keeps every inline box when `f` asks for it.
 fn with_pass<E: Eng>(d: &Dom<E>, it: &mut E::Vm, g: &Geo, s: &Scroll, f: impl Fn(&Pass) -> Rs) -> R<E, Vec<Rect>> {
     fn pass<'a>(g: &'a Geo<'a>, s: &'a Scroll, plain: Option<&'a Layout>) -> Pass<'a> {
-        Pass { g, s, tree: Tree::new(g.doc, g.styles), main: Idx::new(g.layout), plain: plain.map(Idx::new) }
+        Pass { g, s, tree: Tree::new(g.doc, g.styles), main: Idx { layout: g.layout }, plain: plain.map(|layout| Idx { layout }) }
     }
     match f(&pass(g, s, None)) {
         Ok(v) => return Ok(v),
         Err(Need::Foreign) => return Err(gate::<E>(FOREIGN)),
         Err(Need::Plain) => {}
     }
-    d.geometry.uncull.set(true);
-    let plain = d.layout_at(it, g.styles, g.view(), None);
-    d.geometry.uncull.set(false);
-    f(&pass(g, s, Some(&plain?))).or_else(|n| if matches!(n, Need::Foreign) { Err(gate::<E>(FOREIGN)) } else { Ok(Vec::new()) })
+    // The second layout belongs to the layout of the read: later reads of the same layout use it again (and charge one step, as `layout_shared` does).
+    let plain = match g.layout.plain.get() {
+        Some(p) => {
+            it.charge_o(1)?;
+            p
+        }
+        None => {
+            d.geometry.uncull.set(true);
+            let plain = d.layout_at(it, g.styles, g.view(), None);
+            d.geometry.uncull.set(false);
+            let plain = plain?;
+            g.layout.plain.get_or_init(|| Box::new(plain))
+        }
+    };
+    f(&pass(g, s, Some(plain))).or_else(|n| if matches!(n, Need::Foreign) { Err(gate::<E>(FOREIGN)) } else { Ok(Vec::new()) })
 }
 
 const FOREIGN: &str = "getClientRects of a MathML element, or of a range that holds an SVG or MathML element (no layout for it)";
@@ -443,9 +440,9 @@ pub(crate) fn element_rects<E: Eng>(d: &Dom<E>, it: &mut E::Vm, el: NodeId) -> R
     d.with_geo_it(it, |g, s, it| {
         let one: Vec<Rect> = g
             .layout
-            .fragments
-            .iter()
-            .filter(|f| f.node == el && f.kind == Frag::Box)
+            .of(el)
+            .map(|(_, f)| f)
+            .filter(|f| f.kind == Frag::Box)
             .map(|f| {
                 let (dx, dy) = g.shift(s, el);
                 let r = g.turned(el, f.rect);

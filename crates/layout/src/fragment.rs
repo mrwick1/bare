@@ -69,6 +69,49 @@ pub struct Layout {
     /// The boxes that `transform` turns, flips, scales or skews (`turns.rs`), by `NodeId::index`. Empty on most pages. The fragments of such
     /// a box and of what it holds stay where they are without the transform; paint and the hit test apply the matrix.
     pub turns: Vec<Turn>,
+    /// The places of the fragments by node, built by the first `of` (so a layout that is not asked has none, and a new layout never has an old one).
+    pub(crate) by_node: std::sync::OnceLock<ByNode>,
+    /// The layout of the same page that keeps every inline box (`layout_uncull`), made by the first read that needs it (`getClientRects` of a `br`).
+    pub plain: std::sync::OnceLock<Box<Layout>>,
+}
+
+/// The places of the fragments of each node, in layout order: `places[starts[n]..starts[n + 1]]`. Two flat arrays (4 bytes for each
+/// fragment and for each node up to the last one that has a fragment), built by a counting sort in two passes.
+pub(crate) struct ByNode {
+    starts: Vec<u32>,
+    places: Vec<u32>,
+}
+
+thread_local! {
+    /// How many `ByNode` this thread built (for tests: N reads of one layout build one).
+    static BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The `ByNode` that this thread built so far.
+pub fn index_builds() -> u64 {
+    BUILDS.with(|b| b.get())
+}
+
+impl ByNode {
+    fn new(fragments: &[Fragment]) -> ByNode {
+        BUILDS.with(|b| b.set(b.get() + 1));
+        let nodes = fragments.iter().map(|f| f.node.index() + 1).max().unwrap_or(0);
+        let mut starts = vec![0u32; nodes + 1];
+        for f in fragments {
+            starts[f.node.index() + 1] += 1;
+        }
+        for i in 0..nodes {
+            starts[i + 1] += starts[i];
+        }
+        let mut next = starts.clone();
+        let mut places = vec![0u32; fragments.len()];
+        for (i, f) in fragments.iter().enumerate() {
+            let at = &mut next[f.node.index()];
+            places[*at as usize] = i as u32;
+            *at += 1;
+        }
+        ByNode { starts, places }
+    }
 }
 
 /// A box that a matrix warps. `m` maps a point of the page (as the fragments have it, before this transform and those around the box)
@@ -83,6 +126,16 @@ pub struct Turn {
 }
 
 impl Layout {
+    /// The fragments of `node`, in layout order, with their places in `fragments`. The first call builds the index in O(fragments); each
+    /// later call costs O(fragments of the node).
+    pub fn of(&self, node: NodeId) -> impl Iterator<Item = (usize, &Fragment)> + '_ {
+        let by = self.by_node.get_or_init(|| ByNode::new(&self.fragments));
+        debug_assert_eq!(by.places.len(), self.fragments.len(), "the fragments changed after the first read");
+        let n = node.index();
+        let range = by.starts.get(n..n + 2).map_or(0..0, |s| s[0] as usize..s[1] as usize);
+        by.places[range].iter().map(|&i| (i as usize, &self.fragments[i as usize]))
+    }
+
     /// The turn of the box `node`, if it has one.
     #[inline]
     pub fn turn_of(&self, node: NodeId) -> Option<&Turn> {

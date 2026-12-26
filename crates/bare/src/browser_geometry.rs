@@ -381,7 +381,7 @@ impl<E: Eng> Dom<E> {
 /// The union of the border-box fragments of `el`: its border box (CSSOM View). `None` when layout made no box fragment for it.
 pub(crate) fn border_box(layout: &bare_layout::fragment::Layout, el: NodeId) -> Option<bare_layout::fragment::Rect> {
     let (mut x0, mut x1, mut y0, mut y1, mut any) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, false);
-    for f in layout.fragments.iter().filter(|f| f.node == el && f.kind == bare_layout::fragment::Kind::Box) {
+    for f in layout.of(el).map(|(_, f)| f).filter(|f| f.kind == bare_layout::fragment::Kind::Box) {
         any = true;
         x0 = x0.min(f.rect.x);
         x1 = x1.max(f.rect.x + f.rect.w);
