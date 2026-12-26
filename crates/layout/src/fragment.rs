@@ -73,6 +73,9 @@ pub struct Layout {
     pub(crate) by_node: std::sync::OnceLock<ByNode>,
     /// The layout of the same page that keeps every inline box (`layout_uncull`), made by the first read that needs it (`getClientRects` of a `br`).
     pub plain: std::sync::OnceLock<Box<Layout>>,
+    /// The faces of the page's `@font-face` rules that text needed and that were not loaded: numbers of the face set. Empty on a page with no
+    /// web font. The page asks the loader for them (`Page::font_request`). Layout starts no download itself.
+    pub font_requests: Vec<u16>,
 }
 
 /// The places of the fragments of each node, in layout order: `places[starts[n]..starts[n + 1]]`. Two flat arrays (4 bytes for each
