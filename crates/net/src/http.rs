@@ -83,7 +83,7 @@ type IdleConnection = (Stream, Instant);
 // The port and route share one hash input: bit 16 identifies the proxy route.
 // BARE_PROXY is fixed process-wide, so there is only one proxy route. Rotation
 // must key both pools by proxy endpoint AND credentials.
-type Server = (Scheme, String, u32);
+pub(crate) type Server = (Scheme, String, u32);
 
 /// The idle connections of a client, by server, the last one that went idle at the end. A `Body` that is read to the end gives its
 /// connection back to it. A server keeps at most `MAX_IDLE_PER_SERVER`: the number of connections that one page uses at once.
@@ -941,16 +941,19 @@ impl Client {
     /// Send a request and read the status and the headers. The body is not read: the `Body` reads it from the
     /// connection when the caller asks. Reuse an idle connection when there is one.
     /// A new connection, and a session of its own when the server chose `h2`: the session goes in the map for the next request.
-    /// The gate lets only `parallel::MAX_CONNECTING` connections open at once. A request that waited at the gate looks again for a session,
-    /// because one that was dialed meanwhile serves it: this is why a page of 40 assets opens one connection, not six.
+    /// The gate lets only `parallel::MAX_CONNECTING` connections open at once to one server. Another server does not wait for it, so a host
+    /// that never answers holds only its own slots. A request that waited at the gate looks again for a session, because one that was
+    /// dialed meanwhile serves it: this is why a page of 40 assets opens one connection, not six. The first set-up to a new https server runs
+    /// alone (`Gate`, `lone`), so a server that chooses `h2` gets one connection and not two.
+    /// With a proxy, the server is the target of the tunnel, and `open` also gates the proxy itself while it sets up the TCP connection.
     fn dial(&self, url: &Url, server: &Server, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>) -> Result<Dialed, Error> {
-        let _inside = self.workers.connecting.enter();
+        let _inside = self.workers.connecting.enter(server, url.scheme == Scheme::Https);
         if url.scheme == Scheme::Https
             && let Some(conn) = self.sessions.lock().unwrap().get(server).filter(|c| c.usable())
         {
             return Ok(Dialed::H2(conn.clone()));
         }
-        Ok(match open(url, &self.roots, proxy, rec, false)? {
+        Ok(match open(url, &self.roots, proxy, rec, false, Some(&self.workers.connecting))? {
             Stream::Tls(tls) if tls.alpn_h2() => {
                 let conn = h2::Conn::start(*tls)?;
                 let mut sessions = self.sessions.lock().unwrap();
@@ -1227,7 +1230,7 @@ impl Client {
         }
         let plan = Plan { cookies: Cookies::default(), method: Method::Get, headers: Cow::Borrowed(headers), body: &[], ident: self.identity.clone() };
         let cookie = self.cookie_line(url, &plan).map(|line| format!("Cookie: {line}\r\n")).unwrap_or_default();
-        let mut stream = open(url, &self.roots, proxy, &mut None, true)?;
+        let mut stream = open(url, &self.roots, proxy, &mut None, true, None)?;
         let (head, rest) = send(&mut stream, url, &plan, &cookie)?;
         self.store_cookies(url, &plan, &head.response);
         Ok((stream, head.response, rest))
@@ -1413,7 +1416,10 @@ pub struct Streamed {
 /// `https`: TCP, then a TLS 1.3 handshake with the host name checked against `roots` (loaded from the OS on first use).
 /// The handshake runs under the read and write time limits that `tcp::connect` sets.
 /// `h1`: offer only HTTP/1.1 in ALPN (a WebSocket, `ws.rs`).
-fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>, h1: bool) -> Result<Stream, Error> {
+/// `burst`: with a proxy, every connection goes to the proxy, which sees the burst of SYN packets. The proxy gets its own slots in this gate
+/// while DNS and TCP run. They go back before the tunnel and TLS: a target that never answers must not hold them.
+fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>, h1: bool, burst: Option<&parallel::Gate>) -> Result<Stream, Error> {
+    let at_proxy = proxy.zip(burst).map(|(p, gate)| gate.enter(&(Scheme::Http, p.host.clone(), u32::from(p.port) | (1 << 17)), false));
     let dns_observe = bare_observe::process::span("network", "dns");
     let mut clock = trace::Clock::new();
     let (host, port) = proxy.map_or((url.host.as_str(), url.port), |p| (p.host.as_str(), p.port));
@@ -1431,6 +1437,7 @@ fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: 
         r.tcp = clock.lap();
     }
     drop(tcp_observe);
+    drop(at_proxy);
     if url.scheme == Scheme::Http {
         return Ok(match proxy { Some(p) => Stream::ProxyTcp(Box::new((tcp, p))), None => Stream::Tcp(tcp) });
     }
