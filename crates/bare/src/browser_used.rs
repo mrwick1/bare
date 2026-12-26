@@ -522,6 +522,7 @@ fn parts_text(styles: &Styles, parts: &[Part]) -> String {
     let mut out: Vec<String> = Vec::with_capacity(parts.len());
     for part in parts {
         out.push(match part {
+            Part::Subgrid => "subgrid".into(),
             Part::Names(names) => format!("[{}]", names.join(" ")),
             Part::Track(t) => track_text(styles, t),
             Part::Repeat(count, inner) => {

@@ -23,6 +23,8 @@ mod text_css_tests;
 mod columns_tests;
 #[cfg(test)]
 mod turns_tests;
+#[cfg(test)]
+mod grid_subgrid_tests;
 pub mod floats;
 // `pub mod` makes the module visible to other crates: `bare_layout::boxes`.
 pub mod font;
@@ -105,6 +107,8 @@ pub struct Cx<'a> {
     /// How many static positions layout wrote so far, and how many offsets and scrollbars it wrote by node (`keep.rs`).
     pub(crate) statics: u32,
     pub(crate) sets: u32,
+    /// What a grid gives to a subgrid, and gets back (`grid/subgrid.rs`).
+    pub(crate) subs: grid::Subs,
 }
 
 /// A table by `NodeId::index`. The page picks the keys, and it can only slow down its own layout, so the fast hash of `Document` is enough.
@@ -145,7 +149,7 @@ pub fn layout_uncull(doc: &Document, styles: &Styles, viewport: (f32, f32), budg
 fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), budget: u64, probe: Option<NodeId>, uncull: bool, mut keep: Option<keep::Keep<'a>>) -> Layout {
         let _observe = bare_observe::process::span("layout", "layout");
     let out = keep.as_mut().map_or_else(|| Vec::with_capacity(doc.len()), |k| k.kept.room(doc.len()));
-    let mut cx = Cx { tree: boxes::Tree::new(doc, styles), out, depth: 0, marker: None, number: 0, sizes: Fast::default(), measuring: 0, spare: Vec::new(), floats: Default::default(), bars: Fast::default(), again: 0, rel: Fast::default(), fixed: false, waiting: 0, unknown: Default::default(), work: 0, budget, scrolls: 0, items: 0, memo_from: if probe.is_some() { u64::MAX } else { memo::start().min(budget) }, open: 0, fx: Vec::new(), memo: Default::default(), probe, tracks: None, uncull, keep, next: keep::Next::No, statics: 0, sets: 0 };
+    let mut cx = Cx { tree: boxes::Tree::new(doc, styles), out, depth: 0, marker: None, number: 0, sizes: Fast::default(), measuring: 0, spare: Vec::new(), floats: Default::default(), bars: Fast::default(), again: 0, rel: Fast::default(), fixed: false, waiting: 0, unknown: Default::default(), work: 0, budget, scrolls: 0, items: 0, memo_from: if probe.is_some() { u64::MAX } else { memo::start().min(budget) }, open: 0, fx: Vec::new(), memo: Default::default(), probe, tracks: None, uncull, keep, next: keep::Next::No, statics: 0, sets: 0, subs: Default::default() };
     // Most pages make about one fragment for each DOM node: one for each element and each text on one line, none for
     // the `head` and for the spaces between blocks. Room for that many at once saves the copies of a `Vec` that grows.
     let mut height = 0.0;
