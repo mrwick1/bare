@@ -431,7 +431,7 @@ ops! {
     MakeClass Abc "r" "`a` is the constructor of a class that has no `extends`: give it a new prototype object (its `constructor` is `a`, its home object is that object).",
     MakeDerived Abc "r r" "As `MakeClass` for a class with `extends`: `a` is the constructor, `b` the value of the `extends` clause. Throws a TypeError when it is no constructor and no `null`.",
     SetFnName Abc "r r u" "Define the `name` of the function `a` from the key `b` (already a key, see `ToKey`; for a number key, its text): with the prefix `get ` for `c` 1, `set ` for `c` 2 (`SetFunctionName`).",
-    DefaultCtor Abc "w u" "`a` = the default constructor of a class (`b` 1: a derived class, which calls `super(...args)`).",
+    DefaultCtor Abc "w u u" "`a` = the default constructor of a class (`b` 1: a derived class, which calls `super(...args)`). `c` - 1 is the number with the span of the class (`compile::SPAN_END`), 0 is none.",
     SetFields Abc "r r" "The function `b` makes the fields of an instance of the class `a`. The constructor calls it with `this` (when it has no `super()`, at its start; else right after `super()` returns).",
     NewPrivateName Abx "w A" "`a` = a new private name, whose description is `atoms[bx]` (one for each class evaluation).",
     GetPrivate Abc "w r r" "`a = b.#name` where the register `c` holds the private name. A TypeError when `b` does not have it.",

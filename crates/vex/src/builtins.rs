@@ -640,13 +640,27 @@ fn bound_call(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
     Ok(Value::UNDEFINED)
 }
 
+/// The source text of a class with no constructor: the code that made it and the span. See `Op::DefaultCtor`.
+fn default_ctor_text(rt: &Realm, ci: usize, ctx: Value) -> Option<(usize, u32, u32)> {
+    if !rt.dctor.contains(&ci) {
+        return None;
+    }
+    let at = ctx.as_f64()? as u64;
+    let (ci, pc) = ((at >> 26) as usize, (at & ((1 << 26) - 1)) as usize);
+    let code = rt.prog.get(ci)?;
+    let (ins, _) = crate::bytecode::decode(&code.words, pc).ok().filter(|(i, _)| i.op == crate::bytecode::Op::DefaultCtor)?;
+    let n = *code.numbers.get((ins.c as usize).checked_sub(1)?)?;
+    let start = (n / crate::compile::SPAN_END).floor();
+    Some((ci, start as u32, (n - start * crate::compile::SPAN_END) as u32))
+}
+
 fn fn_to_string(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
     callable_this(rt, this, "toString")?;
     // The name tells functions apart: libraries compare this text with that of `Object` to find plain objects. A bound function has none.
     let bound = rt.native_id(this) == Some(rt.bound_id as usize);
     // A script function gives its source text: the bytes of its span in the text that its code came from.
-    if let Some((ci, _)) = rt.function_new(this)
-        && let Some((start, end)) = rt.prog.span(ci).filter(|&(s, e)| e > s)
+    if let Some((ci, ctx)) = rt.function_new(this)
+        && let Some((ci, start, end)) = default_ctor_text(rt, ci, ctx).or_else(|| rt.prog.span(ci).map(|(s, e)| (ci, s, e))).filter(|&(_, s, e)| e > s)
         && let Some(mut text) = rt.lazy.as_ref().and_then(|l| l.page_source_of(ci)).and_then(|s| s.get(start as usize..end as usize)).map(str::to_string)
     {
         // A dynamic function's text is `KEYWORD (`: the spec's source text names it `anonymous`.

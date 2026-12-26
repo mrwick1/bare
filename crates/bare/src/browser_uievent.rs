@@ -14,8 +14,8 @@
 //!   Element.prototype` is false.
 //! - Pointer capture (`setPointerCapture`, `hasPointerCapture`, `releasePointerCapture`): only the pointer 1 (the mouse) exists. The call
 //!   does nothing while no button is down. The events and the retargeting are in `browser_ui.rs`.
-//! - `UIEvent` and `WheelEvent` are not built: `view` and `detail` live on the four interfaces. `initMouseEvent` and the other `init*Event`
-//!   methods are not built. A `PointerEvent` of the window has `width`, `height` 1 and `pressure` 0.5 while a button is down.
+//! - `UIEvent` and `WheelEvent` are made at the first read of their name (`shims/uievent.js`): `view` and `detail` live on the four
+//!   interfaces. `initMouseEvent` is built, the other `init*Event` methods are not. A `PointerEvent` of the window has `width`, `height` 1 and `pressure` 0.5 while a button is down.
 
 use crate::eng::{Eng, Ops, Val};
 use crate::browser::*;

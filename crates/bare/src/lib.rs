@@ -541,6 +541,8 @@ mod browser_point_tests;
 #[cfg(test)]
 mod browser_uievent_tests;
 #[cfg(test)]
+mod browser_uievent_wheel_tests;
+#[cfg(test)]
 mod browser_mouse_legacy_tests;
 #[cfg(test)]
 mod browser_raf_tests;
