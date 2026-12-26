@@ -1496,7 +1496,7 @@ fn settle(p: &mut Page, end: Instant) -> (Option<String>, Vec<Log>) {
         if r.stopped.is_some() {
             break Some(format!("not ready: the page stopped after {ms} ms ({}), body {}", r.stopped.as_deref().unwrap_or(""), if r.text.is_empty() { "empty" } else { "has content" }));
         }
-        let quiet = r.idle.is_ok() && !p.images_pending();
+        let quiet = r.idle.is_ok() && !p.images_pending() && !p.fonts_pending();
         if quiet && !r.text.is_empty() {
             calm = if r.ran { 0 } else { calm + 1 };
             if calm >= 2 {
@@ -1757,6 +1757,9 @@ fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &
                 }
                 if p.images_pending() {
                     return Err(Try::Again(fail("shot", "pictures are loading")));
+                }
+                if p.fonts_pending() {
+                    return Err(Try::Again(fail("shot", "fonts are loading")));
                 }
                 if !shown(p, red) {
                     return Ok(Some("withheld: a secret is on the page".into()));

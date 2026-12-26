@@ -6,8 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bare = { path = "../bare" }
 bare-css = { path = "../css" }
 bare-html = { path = "../html" }
 bare-layout = { path = "../layout" }
 bare-net = { path = "../net" }
 bare-url = { path = "../url" }
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }

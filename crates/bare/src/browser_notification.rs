@@ -918,6 +918,11 @@ impl<E: Eng> crate::browser::Browser<E> {
         self.dom.notification.notes.borrow().len()
     }
 
+    /// The rules that the document styles with (the font loader reads the `@font-face` rules in them). `None` before the first cascade.
+    pub fn font_rules(&self) -> Option<std::rc::Rc<bare_css::cascade::RuleSet>> {
+        self.dom.font_rules()
+    }
+
     /// The origin of the document, serialized ("null" with no URL).
     pub fn document_origin(&self) -> String {
         crate::browser_basics::doc_origin(&self.dom)
