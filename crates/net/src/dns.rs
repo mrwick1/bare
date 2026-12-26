@@ -27,6 +27,8 @@ const TYPE_AAAA: u16 = 28; // an IPv6 address
 const CLASS_IN: u16 = 1; // "Internet". DNS was designed for other networks too.
 // glibc waits 5 s for each try (`RES_TIMEOUT`). A local resolver can take more than 2 s on a cold name.
 const TIMEOUT: Duration = Duration::from_secs(5);
+// How long we keep an answer that has one address family only, because the other one failed or came late.
+const PARTIAL_TTL: u32 = 30;
 const MAX_ALIASES: usize = 8; // stop alias chains that never end
 
 /// The answer to one question.
@@ -85,13 +87,14 @@ pub fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
         // No server known: ask this machine, like other programs do.
     }
 
+    let servers: Vec<SocketAddr> = servers.iter().map(|&ip| SocketAddr::new(ip, 53)).collect();
     let (addrs, ttl) = lookup(&servers, &name)?;
     CACHE.lock().unwrap().insert(name, (addrs.clone(), Instant::now() + Duration::from_secs(ttl.into())));
     Ok(addrs)
 }
 
 /// Ask the servers for the A and AAAA records of `name`. Follow aliases when needed.
-fn lookup(servers: &[IpAddr], name: &str) -> Result<(Vec<IpAddr>, u32), String> {
+fn lookup(servers: &[SocketAddr], name: &str) -> Result<(Vec<IpAddr>, u32), String> {
     let mut name = name.to_string();
     for _ in 0..MAX_ALIASES {
         let mut addrs = Vec::new();
@@ -124,11 +127,11 @@ fn lookup(servers: &[IpAddr], name: &str) -> Result<(Vec<IpAddr>, u32), String> 
 
 /// Ask each server in turn, two tries each, until one answers.
 /// `Ok(None)` means the name does not exist.
-fn ask(servers: &[IpAddr], name: &str, qtype: u16) -> Result<Option<Answer>, String> {
+fn ask(servers: &[SocketAddr], name: &str, qtype: u16) -> Result<Option<Answer>, String> {
     let mut error = String::from("no DNS servers");
     for &server in servers {
         for _ in 0..2 {
-            match query(SocketAddr::new(server, 53), name, qtype) {
+            match query(server, name, qtype) {
                 Ok(answer) => return Ok(answer),
                 Err(e) => error = e,
                 // A lost packet or a slow server. Try again.
@@ -343,6 +346,10 @@ fn hosts_lookup(text: &str, name: &str) -> Vec<IpAddr> {
 #[cfg(test)]
 #[path = "dns_slow_tests.rs"]
 mod slow_tests;
+
+#[cfg(test)]
+#[path = "dns_hedge_tests.rs"]
+mod hedge_tests;
 
 #[cfg(test)]
 mod tests {
