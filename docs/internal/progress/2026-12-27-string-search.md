@@ -15,7 +15,7 @@
 - Rejected: `memchr` (not a dependency of bare-vex; no new dependency). Rejected: a two-way or Boyer-Moore search (the cost is the copy, not the compare; needles are short).
 
 ## Measurements
-Machine: this box (arjun-e16 class, perf `instructions:u`). 3 runs per cell. Base 2b0c4784 against this branch. Page: `~/.cache/10wh/fix/string-search/`. Spread: under 1% in every cell except base `inc_short` (2367M to 2417M).
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds, `perf` `instructions:u`. 3 runs per cell. Base 2b0c4784 against this branch. Page: `~/.cache/10wh/fix/string-search/`. Spread: under 1% in every cell except base `inc_short` (2367M to 2417M).
 
 | Case | Base (M instr) | New (M instr) |
 |---|---|---|
