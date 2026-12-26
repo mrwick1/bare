@@ -38,33 +38,25 @@ impl Edge {
     }
 }
 
-/// The darker and the lighter color of a border in relief, as Blink makes them (`Color::Dark`, `Color::Light` and `CalculateBorderStyleColor`).
+/// The darker and the lighter color of a border in relief, as Chrome 143 draws them (measured on 13 colors): a third of the full light is taken off
+/// or added. A color that is nearly black gets lighter first.
 fn relief(c: u32, dark: bool) -> u32 {
-    let of = |k: u32| (c >> k & 255) as f32 / 255.0;
-    let v = of(16).max(of(8)).max(of(0));
-    let times = |m: f32| {
-        let p = |k: u32| ((of(k) * m * 255.996) as u32).min(255) << k;
+    let of = |c: u32, k: u32| (c >> k & 255) as f32 / 255.0;
+    let top = |c: u32| of(c, 16).max(of(c, 8)).max(of(c, 0));
+    let times = |c: u32, m: f32| {
+        let p = |k: u32| ((of(c, k) * m * 255.996) as u32).min(255) << k;
         c & 0xff00_0000 | p(16) | p(8) | p(0)
     };
-    let darker = match c & 0xff_ffff {
-        0xff_ffff => c & 0xff00_0000 | 0xab_abab,
-        0 => c,
-        _ => times(((v - 0.33) / v).max(0.0)),
-    };
-    if dark {
-        return darker;
+    let light = |c: u32| if c & 0xff_ffff == 0 { c | 0x54_5454 } else { times(c, (top(c) + 0.33).min(1.0) / top(c)) };
+    let far = |c: u32| [16, 8, 0].iter().map(|&k| (1.0 - of(c, k)).powi(2)).sum::<f32>();
+    let black = far(c) >= far(0x20_2020);
+    match (dark, black) {
+        (true, true) => light(c),
+        (false, true) => light(light(c)),
+        (false, false) => light(c),
+        (true, false) if c & 0xff_ffff == 0xff_ffff => c & 0xff00_0000 | 0xab_abab,
+        (true, false) => times(c, ((top(c) - 0.33) / top(c)).max(0.0)),
     }
-    let lum = |c: u32| {
-        let f = |k: u32| {
-            let v = (c >> k & 255) as f32 / 255.0;
-            if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * f(16) + 0.7152 * f(8) + 0.0722 * f(0)
-    };
-    if (lum(c) + 0.05) / (lum(darker) + 0.05) >= 1.75 {
-        return c;
-    }
-    if c & 0xff_ffff == 0 { c | 0x54_5454 } else { times((v + 0.33).min(1.0) / v) }
 }
 
 /// The bands of a side, the outer first. `first`: the top or the left side.

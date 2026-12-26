@@ -563,7 +563,7 @@ impl<'a> Builder<'a> {
             Kind::Float => return Layer::Float,
             _ => {}
         }
-        // `relative` and `sticky` boxes paint over the flow. An inline box stays in its line (a gap).
+        // `relative` and `sticky` boxes paint over the flow. An inline box stays in its line, also with a `z-index` (a gap).
         if kind != Kind::Inline {
             let stack = self.stack(f, style);
             if stack.is_some() || style.get(Property::Position) != Value::Keyword(Keyword::Static) {
@@ -571,6 +571,8 @@ impl<'a> Builder<'a> {
             }
         }
         match kind {
+            // One that moves or fades as a unit: each piece paints on its own, in the place of the line.
+            Kind::Inline if self.stack(f, style).is_some() => Layer::Atomic,
             Kind::Inline => Layer::Inline,
             Kind::Atomic => Layer::Atomic,
             _ if self.item(f.node) => Layer::Atomic,
@@ -579,11 +581,34 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The inline box that paints as one unit, when the fragment `i` is a piece of it, and the place after the last fragment that paints with `i`.
+    /// The boxes of a line come first in the list, then its text. So what belongs to the piece is up to the next piece, with other text between.
+    fn unit(&self, i: usize) -> (Option<NodeId>, usize) {
+        let f = &self.frags[i];
+        let mut end = f.end as usize;
+        if !self.page.stack || self.tree.kind(f.node) != Kind::Inline {
+            return (None, end);
+        }
+        let mut k = end;
+        // A fragment under the piece is on the next line (in vertical text we look at all of them).
+        while k < self.frags.len() && self.frags[k].node != f.node && (self.page.vertical || self.frags[k].rect.y < f.rect.y + f.rect.h) {
+            if within(self.doc, self.frags[k].node, f.node) {
+                end = self.frags[k].end as usize;
+            }
+            k = self.frags[k].end as usize;
+        }
+        (Some(f.node), end)
+    }
+
     /// The border boxes of the fragments `i..end`, together, in whole pixels: what a layer must hold.
     fn extent(&self, i: usize) -> IRect {
         let mut r = IRect { x0: i32::MAX, y0: i32::MAX, x1: i32::MIN, y1: i32::MIN };
         let mut last = (0, 0);
-        for f in &self.frags[i..self.frags[i].end as usize] {
+        let (owner, end) = self.unit(i);
+        for f in &self.frags[i..end] {
+            if owner.is_some_and(|o| f.node != o && !within(self.doc, f.node, o)) {
+                continue;
+            }
             let (mut x0, mut y0, mut x1, mut y1) = (f.rect.x.floor() as i32, f.rect.y.floor() as i32, (f.rect.x + f.rect.w).ceil() as i32, (f.rect.y + f.rect.h).ceil() as i32);
             if self.page.layers && let style = self.tree.style(f.node) && style.has(groups::BOX | groups::TEXT) {
                 // Shadows, outlines and filters paint outside the box.
@@ -758,13 +783,19 @@ impl<'a> Builder<'a> {
         let inside = self.list.items.len();
         let (lines, floats, positioned) = (self.list.lines.len(), self.list.floats.len(), self.list.positioned.len());
         let outlines = self.outlines.len();
-        let end = f.end as usize;
+        let (owner, end) = self.unit(i);
+        // The inline boxes of this context that paint as units of their own: their text is not painted here.
+        let mut units: Vec<NodeId> = Vec::new();
         let mut j = i + 1;
         while j < end {
             let g = self.frags[j];
             if let Some(e) = self.ext
                 && !meets(e[j], self.view)
             {
+                j = g.end as usize;
+                continue;
+            }
+            if (owner.is_some() || !units.is_empty()) && (owner.is_some_and(|o| !within(self.doc, g.node, o)) || units.iter().any(|&u| within(self.doc, g.node, u))) {
                 j = g.end as usize;
                 continue;
             }
@@ -791,6 +822,9 @@ impl<'a> Builder<'a> {
                         }
                         Layer::Atomic => {
                             self.list.lines.push(Item::Later(j as u32));
+                            if self.page.stack && self.tree.kind(g.node) == Kind::Inline {
+                                units.push(g.node);
+                            }
                             j = g.end as usize;
                         }
                         Layer::Float => {

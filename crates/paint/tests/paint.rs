@@ -137,7 +137,7 @@ fn borders() {
     assert_eq!(c.pixel(17, 120), rgb(0x99, 0, 0x99));
     assert_eq!(c.pixel(18, 120), WHITE);
     assert_eq!(c.pixel(60, 102), WHITE);
-    assert_eq!(c.hash(), 0x91f6_b033_d5cf_7d87);
+    assert_eq!(c.hash(), 0x9a3b_3f0e_8d81_86b6);
 }
 
 /// 50 bars at 16 px in a wide window: lay out the page, draw it, and give the layout rectangle of the run and the columns of ink of each bar.
@@ -271,7 +271,7 @@ fn text_fixture() {
         }
     }
     assert!(best >= 9 * 9, "an underline and a strike-through are rows of ink: {best}");
-    assert_eq!(c.hash(), 0x9eb7_1cfb_b8b9_148d);
+    assert_eq!(c.hash(), 0x2e5e_5155_721a_270d);
 }
 
 #[test]
@@ -440,7 +440,7 @@ fn a_page_that_styles_the_control_gets_a_css_box() {
     assert_eq!(c.pixel(30, 1), rgb(255, 0, 0));
     assert_eq!(c.pixel(30, 5), rgb(0, 255, 0));
     let none = bare("<input value='x' style='appearance:none;width:60px'>");
-    assert_eq!(none.pixel(30, 0), rgb(0x76, 0x76, 0x76), "appearance:none keeps the 2 px inset border as a solid one");
+    assert_eq!(none.pixel(30, 0), rgb(0x21, 0x21, 0x21), "appearance:none keeps the 2 px inset border, dark at the top");
 }
 
 #[test]
