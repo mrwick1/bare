@@ -1319,11 +1319,33 @@ impl<E: Eng> Browser<E> {
             k.recycle(f.layout.fragments);
             Some(k)
         });
-        self.it.host_scope_o(|it| {
+        let mut f = self.it.host_scope_o(|it| {
             let (layout, areas, bars) = dom.layout_areas(it, &styles, Some((kept, None)))?;
             dom.clamp_scroll(&styles, &layout, &areas, bars);
             Ok(Frame { styles, layout, areas, bars, since })
-        })
+        })?;
+        if self.dom.asks_containers() && !self.settle(&mut f)? {
+            // The frame cannot be updated: a new one, with the sizes that are known now.
+            let styles = self.restyle()?;
+            let (layout, areas, bars) = self.it.host_scope_o(|it| self.dom.layout_areas(it, &styles, Some((f.layout.kept.take(), None))))?;
+            self.dom.clamp_scroll(&styles, &layout, &areas, bars);
+            let since = Some((self.dom.rule_builds(), chains(&self.dom.doc.borrow())));
+            f = Frame { styles, layout, areas, bars, since };
+        }
+        Ok(f)
+    }
+
+    /// Update `f` until the sizes of its containers stay (`Dom::contain`). `false` when an update cannot be made.
+    fn settle(&mut self, f: &mut Frame) -> R<E, bool> {
+        for _ in 0..crate::browser_computed::CONTAINER_ROUNDS {
+            if !self.dom.contain(&f.styles, &f.layout) {
+                break;
+            }
+            if self.refresh_once(f)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The window frame `f` keeps `styles` (a new `restyle`), with the same layout: the new styles differ from the old ones only in
@@ -1340,6 +1362,14 @@ impl<E: Eng> Browser<E> {
     /// (`Dom::restyle_frame`), and layout lays out again only the changed boxes and their ancestors (`bare_layout::layout_kept`).
     /// `None` when it cannot: `f` is as it was, and the caller makes a new frame. On an error `f` is not usable.
     pub fn refresh(&mut self, f: &mut Frame) -> R<E, Option<Change>> {
+        let out = self.refresh_once(f)?;
+        if out == Some(Change::Layout) && self.dom.asks_containers() && !self.settle(f)? {
+            return Ok(None);
+        }
+        Ok(out)
+    }
+
+    fn refresh_once(&mut self, f: &mut Frame) -> R<E, Option<Change>> {
         let Some((builds, old)) = f.since.take() else { return Ok(None) };
         let dom = self.dom.clone();
         let Some(marks) = dom.doc.borrow_mut().take_damage(bare_html::dom::DAMAGE_FRAME) else { return Ok(None) };
@@ -1390,7 +1420,7 @@ impl<E: Eng> Browser<E> {
                     Mark::Text { node } => seed(node),
                     Mark::Attr { el, .. } => seed(el),
                     // Only selectors read the form state.
-                    Mark::Ui { .. } => {}
+                    Mark::Ui { .. } | Mark::Container { .. } => {}
                     Mark::Image { el } => seed(el),
                 }
             }
@@ -1430,7 +1460,7 @@ impl<E: Eng> Browser<E> {
         use bare_css::selector::{USES_ACTIVE, USES_FOCUS, USES_FORM, USES_HOVER};
         let vp = u64::from(vp.0.to_bits()) << 32 | u64::from(vp.1.to_bits());
         let form = if rules & USES_FORM != 0 { doc.ui_revision() } else { 0 };
-        [doc.revision() - doc.ui_revision(), doc.text_revision(), vp, dom.computed.sheet_gen.get(), used(USES_HOVER, 0), used(USES_ACTIVE, 1), used(USES_FOCUS, 2), form]
+        [doc.style_revision() - doc.ui_revision(), doc.text_revision(), vp, dom.computed.sheet_gen.get(), used(USES_HOVER, 0), used(USES_ACTIVE, 1), used(USES_FOCUS, 2), form]
     }
 
     pub(crate) fn ui_call(&mut self, always: bool, f: impl FnOnce(&Dom<E>, &mut E::Vm) -> R<E, ()>) -> R<E, UiOutcome> {

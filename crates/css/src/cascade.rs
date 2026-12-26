@@ -58,15 +58,16 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
-use bare_html::dom::{Atom, ClassId, Document, Fnv, Mark, NodeData, NodeId};
+use bare_html::dom::{ANIMATED, Atom, ClassId, Document, Fnv, Mark, NodeData, NodeId};
 
 use crate::at_rules;
 use crate::calc::{self, Linear, Node};
 use crate::color::Color;
 use crate::grid::{self, Grid};
 use crate::matching::{compound_match, matches};
-use crate::parser::{AtBody, Rule, parse_block, parse_declarations, parse_stylesheet, parse_stylesheet_lazy};
+use crate::parser::{AtBody, Rule, StyleRule, parse_block, parse_declarations, parse_stylesheet, parse_stylesheet_lazy};
 use crate::selector::{Combinator, Mode, Selector, ShadowPseudo, Simple, parse_selector_list_in};
+use crate::flow::Flow;
 use crate::values::{Declared, Keyword, Length, Mask, Property, Side, Value, mirror, parse_declaration};
 use crate::var::{self, CustomDecl, VarDecl};
 use crate::values::Deferred;
@@ -435,10 +436,6 @@ struct Shadowed {
     len: usize,
 }
 
-fn slots_set<K>(m: &std::collections::HashSet<K>) -> usize {
-    m.capacity() * 8 / 7 * (std::mem::size_of::<K>() + 1)
-}
-
 /// The rules for each class, found by the class number: one bounds check and one load, no hash. `slot[class - base]` is the place of the
 /// list in `lists` plus one, or 0. The table covers the atoms from the smallest to the largest class number of the rules.
 #[derive(Default)]
@@ -532,7 +529,7 @@ pub struct RuleSet {
     parts: Vec<u32>,
     /// The `::before` and `::after` rules of the document, by `selector::BEFORE` and `AFTER`, without their `Simple::Gen`. `None` when the
     /// sheets have none: an element then pays one test for them.
-    generated: Option<Box<[Index; 2]>>,
+    generated: Vec<(u8, Index)>,
     /// The user action state that some selector reads (`selector::USES_*`).
     user: u8,
     /// Where the selectors read each kind of state (`Scopes`).
@@ -549,8 +546,12 @@ pub struct RuleSet {
     /// Does a block that is not read yet have a declaration that may be a `transition` or an `animation`? (`scan::Found::Rule`)
     /// `has_motion` reads those blocks, and then this is `false`.
     motion: Cell<bool>,
-    /// The names of the `@keyframes` rules (`has_keyframes`). Their steps are not read: an animation only needs to know that the name exists.
-    keyframes: std::collections::HashSet<Box<str>>,
+    /// The `@keyframes` rules by name: the sheet, and each step with its place (0 to 1) and where its block is. The blocks are read when an
+    /// animation starts (`frames`).
+    keyframes: HashMap<Box<str>, Keyframes>,
+    /// The `@container` rules around the rule that is added now, and whether the sheets had one (`asks_containers`).
+    within: Vec<Rc<crate::container::Query>>,
+    queries: bool,
     // Boxed on purpose: the field stays one pointer wide, and most sheets have no pending declarations.
     #[allow(clippy::box_collection)]
     pending: Option<Box<HashMap<NodeId, Vec<InputDeclaration>>>>,
@@ -840,7 +841,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: None, user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
     }
 
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
@@ -855,8 +856,61 @@ impl RuleSet {
         !self.keyframes.is_empty() || self.decls.borrow().iter().any(|d| crate::motion::is_motion(d.property))
     }
 
+    fn view(&self) -> Cell<calc::View> {
+        let (w, h) = self.viewport;
+        Cell::new((w, h, w, h))
+    }
+
+    /// Can a style depend on the size of a container (`@container`, `cqw`)? Then the host gives the sizes of the layout to the document
+    /// (`Document::set_containers`) and styles again until they stay. `false` for almost every page.
+    pub fn asks_containers(&self) -> bool {
+        self.queries || crate::values::CONTAINER_UNITS.get()
+    }
+
     pub fn has_keyframes(&self, name: &str) -> bool {
-        self.keyframes.contains(name)
+        self.keyframes.contains_key(name)
+    }
+
+    /// The steps of the `@keyframes` rule `name` in the order of their places: the place, from 0 to 1, and the text of the declarations.
+    pub fn frames(&self, name: &str) -> Vec<(f32, &str)> {
+        let Some((source, steps)) = self.keyframes.get(name) else { return Vec::new() };
+        let mut out: Vec<(f32, &str)> = steps.iter().map(|(at, text)| (*at, &self.sources[*source as usize][text.start as usize..text.end as usize])).collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    }
+
+    /// The styles that `el` would have with each of `texts` after its own declarations, from `styles` of `compute_kept` (or `restyle`) of this
+    /// `doc`: the values of the steps of an animation. No node points to them, as in `style_hidden`. `None` when `el` has no style in `styles`, or
+    /// the styles keep no cache.
+    pub fn style_steps(&self, doc: &Document, styles: &mut Styles, el: NodeId, texts: &[&str]) -> Option<Vec<ComputedStyle>> {
+        if *styles.of_node.get(el.index())? == NONE {
+            return None;
+        }
+        let parent = doc.style_parent(el).map_or(0, |p| styles.of_node[p.index()]);
+        let parent = if parent == NONE { 0 } else { parent };
+        let mut filter = AncestorFilter::new(self.tracks());
+        let mut up = doc.style_parent(el);
+        while let Some(a) = up.filter(|&a| a != doc.root()) {
+            filter.add_element(doc, a);
+            up = doc.style_parent(a);
+        }
+        let (mut candidates, mut matched) = (Vec::new(), Vec::new());
+        self.match_shadowed(doc, el, if doc.has_shadow_roots() { scope_of(doc, el) } else { 0 }, &filter, &mut (&mut candidates, &mut matched));
+        matched.sort_unstable();
+        let own = doc.find_atom("style").and_then(|a| doc.attr(el, a)).unwrap_or("");
+        let hint = crate::hints::Hints::new(doc).and_then(|h| h.of(doc, el));
+        let input = self.pending.as_ref().and_then(|all| all.get(&el)).map(Vec::as_slice);
+        let mut k = styles.kept.take()?;
+        let cx = self.kept_cx(styles, &mut k);
+        cx.enter(doc, el);
+        let mut out = Vec::new();
+        for text in texts {
+            let inline = format!("{own}{ANIMATED}{text}");
+            let id = if input.is_some() { self.style_of::<true>(styles, &mut k.memo, parent, &matched, (Some(&inline), hint.as_deref()), &cx, input) } else { self.style_of::<false>(styles, &mut k.memo, parent, &matched, (Some(&inline), hint.as_deref()), &cx, None) };
+            out.push(styles.styles[id as usize].clone());
+        }
+        Self::put_back(cx, styles, k);
+        Some(out)
     }
 
     pub fn user_flags(&self) -> u8 {
@@ -892,7 +946,7 @@ impl RuleSet {
                 Mark::Link { parent, .. } | Mark::Unlink { parent, .. } => Some(parent),
                 Mark::Text { node } => doc.parent(node),
                 Mark::Attr { el, .. } | Mark::Ui { el } => doc.parent(el),
-                Mark::Image { .. } => None,
+                Mark::Image { .. } | Mark::Container { .. } => None,
             };
             out.extend(std::iter::successors(at, |&n| doc.parent_or_host(n)).filter(|&n| matches!(*doc.data(n), NodeData::Element { .. })).map(|n| (n, false)));
         }
@@ -966,6 +1020,8 @@ impl RuleSet {
             Mark::Ui { .. } => {}
             // The size of the picture is in the hints of the element.
             Mark::Image { el } => Scopes::at(Scope::Own, el, doc, out),
+            // The conditions and the units of what is inside read it.
+            Mark::Container { el } => out.push((el, true)),
         }
         true
     }
@@ -1031,8 +1087,7 @@ impl RuleSet {
             + slots(&self.shadows)
             + self.parts.capacity() * 4
             + reach
-            + slots_set(&self.keyframes)
-            + self.keyframes.iter().map(|k| k.len()).sum::<usize>()
+            + self.keyframes.iter().map(|(k, v)| k.len() + std::mem::size_of_val(v) + std::mem::size_of_val(&v.1[..])).sum::<usize>()
     }
 
     /// The number of selectors in the set.
@@ -1181,7 +1236,7 @@ impl RuleSet {
     }
 
     /// Add the rules. A `@media` or `@supports` block that says yes adds the rules inside it, and so does a `@layer` block (in its layer). Other at-rules add nothing:
-    /// `@import` is for the app (see `imports`), and `@container` waits for layout.
+    /// `@import` is for the app (see `imports`) and `@container` becomes a test of the selector (`container.rs`).
     /// `scope` is the root of the shadow tree that the sheet belongs to, or 0 for the document.
     // Recursive walker; a context struct would add a copy per nested rule.
     #[allow(clippy::too_many_arguments)]
@@ -1230,11 +1285,33 @@ impl RuleSet {
                     continue;
                 }
                 Rule::At(at) => {
-                    if at.name.ends_with("keyframes") && matches!(at.body, AtBody::Rules(_)) {
-                        self.keyframes.insert(at.prelude.trim().trim_matches(['"', '\'']).into());
+                    if at.name.ends_with("keyframes") && let AtBody::Rules(steps) = &at.body {
+                        let mut list = Vec::new();
+                        for step in steps {
+                            let Rule::Style(rule) = step else { continue };
+                            let Some((text, _)) = rule.lazy_block() else { continue };
+                            for key in rule.prelude.split(',') {
+                                let place = match key.trim().to_ascii_lowercase().as_str() {
+                                    "from" => Some(0.0),
+                                    "to" => Some(1.0),
+                                    k => k.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()).map(|n| n / 100.0).filter(|n| (0.0..=1.0).contains(n)),
+                                };
+                                list.extend(place.map(|p| (p, text.start as u32..text.end as u32)));
+                            }
+                        }
+                        self.keyframes.insert(at.prelude.trim().trim_matches(['"', '\'']).into(), (self.source, list));
                         continue;
                     }
                     let AtBody::Rules(inner) = at.body else { continue };
+                    if &*at.name == "container" && depth < 32 {
+                        if let Some(q) = crate::container::Query::parse(at.prelude) {
+                            self.queries = true;
+                            self.within.push(Rc::new(q));
+                            self.add_rules(doc, inner, origin, layer, scope, depth + 1, None);
+                            self.within.pop();
+                        }
+                        continue;
+                    }
                     let yes = match &*at.name {
                         "media" => at_rules::media_matches(at.prelude, self.viewport),
                         "supports" => at_rules::supports_matches(doc, at.prelude),
@@ -1247,34 +1324,42 @@ impl RuleSet {
                     continue;
                 }
             };
-            // A rule with a selector that is not valid is dropped, with all its selectors (the standard says so).
-            let Some(selectors) = parse_selector_list_in(rule.prelude, doc, if scope == 0 { Mode::Document } else { Mode::Shadow }) else { continue };
-            let body = if let Some(Some(input)) = blocks.and_then(|b| b.get(rule_index)) {
-                self.read_block(|side, decls, customs| input_declarations(input, side, decls, customs))
-            } else if let Some((text, motion)) = rule.lazy_block() {
-                // Not read now. A block that cannot have a declaration (`a{}`, `a{;;}`, `a{:red}`) makes no entry, as a block that was read.
-                if !may_declare(&self.sources[self.source as usize][text.clone()]) {
-                    continue;
-                }
-                self.motion.set(self.motion.get() | motion);
-                Some(Body { decls: Cell::new((text.start as u32, text.end as u32)), customs: Cell::default(), pics: Cell::default(), unread: Cell::new(true), motion, source: self.source })
-            } else {
-                self.read_block(|side, decls, customs| {
-                    for d in rule.declarations().iter() {
-                        if d.name.starts_with("--") {
-                            customs.push(CustomDecl { name: (*d.name).into(), text: d.value.into(), important: d.important });
-                        } else {
-                            parse_declaration(&d.name, d.value, d.important, side, decls);
-                        }
-                    }
-                })
-            };
-            let Some(body) = body else { continue };
-            self.bodies.push(body);
-            let body = self.bodies.len() as u32 - 1;
-            for selector in selectors {
-                self.push(selector, body, layer, origin, scope);
+            let input = blocks.and_then(|b| b.get(rule_index)).and_then(|b| b.as_deref());
+            self.add_style(doc, &rule, origin, layer, scope, input);
+            if let Some(nested) = rule.nested {
+                self.add_rules(doc, nested.rules, origin, layer, scope, depth + 1, None);
             }
+        }
+    }
+
+    fn add_style(&mut self, doc: &mut Document, rule: &StyleRule<'_>, origin: Origin, layer: u32, scope: u32, input: Option<&[InputDeclaration]>) {
+        // A rule with a selector that is not valid is dropped, with all its selectors (the standard says so).
+        let Some(selectors) = parse_selector_list_in(&rule.prelude, doc, if scope == 0 { Mode::Document } else { Mode::Shadow }) else { return };
+        let body = if let Some(input) = input {
+            self.read_block(|side, decls, customs| input_declarations(input, side, decls, customs))
+        } else if let Some((text, motion)) = rule.lazy_block() {
+            // Not read now. A block that cannot have a declaration (`a{}`, `a{;;}`, `a{:red}`) makes no entry, as a block that was read.
+            if !may_declare(&self.sources[self.source as usize][text.clone()]) {
+                return;
+            }
+            self.motion.set(self.motion.get() | motion);
+            Some(Body { decls: Cell::new((text.start as u32, text.end as u32)), customs: Cell::default(), pics: Cell::default(), unread: Cell::new(true), motion, source: self.source })
+        } else {
+            self.read_block(|side, decls, customs| {
+                for d in rule.declarations().iter() {
+                    if d.name.starts_with("--") {
+                        customs.push(CustomDecl { name: (*d.name).into(), text: d.value.into(), important: d.important });
+                    } else {
+                        parse_declaration(&d.name, d.value, d.important, side, decls);
+                    }
+                }
+            })
+        };
+        let Some(body) = body else { return };
+        self.bodies.push(body);
+        let body = self.bodies.len() as u32 - 1;
+        for selector in selectors {
+            self.push(selector, body, layer, origin, scope);
         }
     }
 
@@ -1284,7 +1369,7 @@ impl RuleSet {
             // `a:hover` never matches. Keep it out of the index: it only costs time.
         }
         let generated = match selector.compounds[0].simples.last() {
-            Some(&Simple::Gen(which)) => Some(which as usize),
+            Some(&Simple::Gen(which)) => Some(which),
             _ => None,
         };
         if generated.is_some() {
@@ -1294,12 +1379,17 @@ impl RuleSet {
             }
             selector.compounds[0].simples.pop();
         }
+        selector.compounds[0].simples.extend(self.within.iter().cloned().map(Simple::Container));
         self.user |= crate::selector::user_flags(&selector);
         self.scopes.add(&selector);
         self.reach.take();
         let index = self.entries.len() as u32;
         if let Some(which) = generated {
-            self.generated.get_or_insert_with(Default::default)[which].push(index, &selector);
+            let at = self.generated.iter().position(|l| l.0 == which).unwrap_or_else(|| {
+                self.generated.push((which, Index::default()));
+                self.generated.len() - 1
+            });
+            self.generated[at].1.push(index, &selector);
             let ancestors = ancestor_hashes(&selector);
             self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx: OWN });
             return;
@@ -1452,9 +1542,9 @@ impl RuleSet {
     #[inline(never)]
     fn walk<const WANT: bool, const PENDING: bool, const TRACK: bool>(&self, doc: &Document, want: Option<NodeId>, keep: bool) -> Styles {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
-        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default() };
+        let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, used: 0, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
-        let mut cx = Cx { viewport: self.viewport, root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default() };
+        let mut cx = Cx { view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)), flow: Cell::default() };
         let style_atom = doc.find_atom("style");
         let hints = crate::hints::Hints::new(doc);
         let mut filter = AncestorFilter::new(TRACK);
@@ -1492,16 +1582,16 @@ impl RuleSet {
                     }
                     matched.sort_unstable();
                     // The order of the rules is their place in the list, so the key of the cache and the result do not depend on the buckets.
-                    let inline = style_atom.and_then(|a| doc.attr(node, a));
+                    let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
+                    let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
                     let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
                     let hint = hints.as_ref().and_then(|h| h.of(doc, node));
+                    cx.enter(doc, node);
                     let id = self.style_of::<PENDING>(&mut styles, &mut memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
                     styles.of_node[node.index()] = id;
                     let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
-                    if let Some(lists) = self.generated.as_deref()
-                        && !hidden
-                    {
-                        self.style_generated::<PENDING>(lists, doc, node, id, &mut styles, &mut memo, &cx, &filter);
+                    if !self.generated.is_empty() && !hidden {
+                        self.style_generated::<PENDING>(doc, node, id, &mut styles, &mut memo, &cx, &filter);
                     }
                     if hidden {
                         // No style for what is inside, and no filter work. `compute_for` goes on only to the node on the way to `want`.
@@ -1656,9 +1746,11 @@ impl RuleSet {
                     }
                 }
                 matched.sort_unstable();
-                let inline = style_atom.and_then(|a| doc.attr(node, a));
+                let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
+                let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
                 let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
                 let hint = hints.as_ref().and_then(|h| h.of(doc, node));
+                cx.enter(doc, node);
                 let id = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
                 if Some(node) == html && styles.styles[id as usize].px(Property::FontSize) != k.rem {
                     // `rem` changes: the cache of the cascade does not see it. The root element is the first root, so no node has a new style yet.
@@ -1667,10 +1759,7 @@ impl RuleSet {
                 }
                 let old = std::mem::replace(&mut styles.of_node[node.index()], id);
                 let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
-                let boxes = match self.generated.as_deref() {
-                    Some(lists) if !hidden => self.style_generated::<PENDING>(lists, doc, node, id, styles, &mut k.memo, &cx, &filter),
-                    _ => styles.generated.remove(&(node.index() as u32)).is_some(),
-                };
+                let boxes = if !self.generated.is_empty() && !hidden { self.style_generated::<PENDING>(doc, node, id, styles, &mut k.memo, &cx, &filter) } else { styles.generated.remove(&(node.index() as u32)).is_some() };
                 if old != id || boxes {
                     // A new `::before` or `::after` box changes the layout of the element as a new style does.
                     changed.push((node, old));
@@ -1734,7 +1823,8 @@ impl RuleSet {
 
     fn kept_cx_in(&self, styles: &mut Styles, k: &mut StyleKeep, layer_order: Vec<u32>) -> Cx<'_> {
         Cx {
-            viewport: self.viewport,
+            view: self.view(),
+            boxed: Cell::new(false),
             root_font_size: k.rem,
             layer_order,
             declared: &self.side,
@@ -1747,6 +1837,8 @@ impl RuleSet {
             }),
             customs: RefCell::new(std::mem::replace(&mut styles.customs, var::Sets::moved_out())),
             merges: RefCell::default(),
+            zoom: std::cell::Cell::new((1.0, 1.0)),
+            flow: Cell::default(),
         }
     }
 
@@ -1818,9 +1910,11 @@ impl RuleSet {
                 }
             }
             matched.sort_unstable();
-            let inline = style_atom.and_then(|a| doc.attr(node, a));
+            let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
+            let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
             let hint = hints.as_ref().and_then(|h| h.of(doc, node));
+            cx.enter(doc, node);
             parent = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
             filter.add_element(doc, node);
         }
@@ -1875,9 +1969,11 @@ impl RuleSet {
                 }
             }
             matched.sort_unstable();
-            let inline = style_atom.and_then(|a| doc.attr(node, a));
+            let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
+            let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
             let hint = hints.and_then(|h| h.of(doc, node));
+            cx.enter(doc, node);
             parent = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
             styles.of_node[node.index()] = parent;
             if doc.parent(node) == Some(doc.root()) {
@@ -2006,22 +2102,23 @@ impl RuleSet {
     /// changed. A pseudo-element inherits from its element, and has no `style` attribute.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn style_generated<const PENDING: bool>(&self, lists: &[Index; 2], doc: &Document, node: NodeId, id: u32, styles: &mut Styles, memo: &mut Memo, cx: &Cx<'_>, filter: &AncestorFilter) -> bool {
+    fn style_generated<const PENDING: bool>(&self, doc: &Document, node: NodeId, id: u32, styles: &mut Styles, memo: &mut Memo, cx: &Cx<'_>, filter: &AncestorFilter) -> bool {
         let mut matched = Vec::new();
-        let mut pair = [NONE; 2];
-        for (index, slot) in lists.iter().zip(&mut pair) {
-            if !self.match_generated(index, doc, node, filter, &mut matched) {
+        let mut pair = [NONE; crate::selector::PARTS.len()];
+        for (which, index) in &self.generated {
+            if *which > crate::selector::AFTER && !has_part(doc, node, &styles.styles[id as usize], *which) || !self.match_generated(index, doc, node, filter, &mut matched) {
                 continue;
             }
             let s = self.style_of::<PENDING>(styles, memo, id, &matched, (None, None), cx, None);
             let style = &styles.styles[s as usize];
-            if matches!(style.picture(Property::Content), Value::Number(_)) && style.get(Property::Display) != Value::Keyword(Keyword::None) {
-                *slot = s;
+            if *which > crate::selector::AFTER || matches!(style.picture(Property::Content), Value::Number(_)) && style.get(Property::Display) != Value::Keyword(Keyword::None) {
+                pair[*which as usize] = s;
             }
         }
         let key = node.index() as u32;
-        let old = if pair == [NONE; 2] { styles.generated.remove(&key) } else { styles.generated.insert(key, pair) };
-        old.unwrap_or([NONE; 2]) != pair
+        let none = [NONE; crate::selector::PARTS.len()];
+        let old = if pair == none { styles.generated.remove(&key) } else { styles.generated.insert(key, pair) };
+        old.unwrap_or(none) != pair
     }
 
     /// The rules of `index` (a list of `generated`) that match `node`, sorted, in `out`. Gives `false` when none does.
@@ -2043,7 +2140,7 @@ impl RuleSet {
     /// `doc`, also when it makes no box: what `getComputedStyle(el, '::before')` reads. A new style goes at the end of the list and no node
     /// points to it, as in `style_hidden`. `None` when no rule matches it, `el` has no style in `styles`, or the styles keep no cache.
     pub fn style_pseudo(&self, doc: &Document, styles: &mut Styles, el: NodeId, which: u8) -> Option<ComputedStyle> {
-        let index = self.generated.as_deref()?.get(which as usize)?;
+        let index = &self.generated.iter().find(|l| l.0 == which)?.1;
         let parent = *styles.of_node.get(el.index())?;
         if parent == NONE {
             return None;
@@ -2060,6 +2157,7 @@ impl RuleSet {
         }
         let mut k = styles.kept.take()?;
         let cx = self.kept_cx(styles, &mut k);
+        cx.enter(doc, el);
         let id = if self.pending.is_some() { self.style_of::<true>(styles, &mut k.memo, parent, &matched, (None, None), &cx, None) } else { self.style_of::<false>(styles, &mut k.memo, parent, &matched, (None, None), &cx, None) };
         Self::put_back(cx, styles, k);
         Some(styles.styles[id as usize].clone())
@@ -2075,7 +2173,8 @@ impl RuleSet {
         if let Some(h) = hint {
             key = h.bytes().fold(key, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         }
-        if inline.is_none() {
+        let shared = inline.is_none() && !cx.boxed.get();
+        if shared {
             let found = memo.cache.get(&key).and_then(|list| list.iter().find(|c| c.parent == parent && *c.rules == *matched && c.hint.as_deref() == hint));
             if let Some(found) = found {
                 return found.style;
@@ -2085,6 +2184,14 @@ impl RuleSet {
         let mut style = self.cascade_as::<0, PENDING>(matched, inline, hint, &styles.styles[parent as usize], cx, input);
         if style.2 != 0 {
             self.picture_pass::<PENDING>(matched, (inline, hint), &mut style, &styles.styles[parent as usize], cx, input);
+        } else if styles.styles[parent as usize].2 != 0 {
+            style.2 = inherited_pictures(styles.styles[parent as usize].2);
+        }
+        if (style.2 | styles.styles[parent as usize].2) & crate::rare::groups::LAYOUT != 0 {
+            style = self.turned::<PENDING>(matched, (inline, hint), style, &styles.styles[parent as usize], cx, input);
+        }
+        if style.has(crate::rare::groups::ZOOM) {
+            style = self.zoomed::<PENDING>(matched, (inline, hint), style, &styles.styles[parent as usize], cx, input);
         }
         // Two different rule lists may give the same style (`div div` inside `div`). Then they share it, and the children of both
         // have the same parent style, so they find each other in the cache.
@@ -2096,11 +2203,12 @@ impl RuleSet {
             styles.contents |= style.get(Property::Display) == Value::Keyword(Keyword::Contents);
             styles.wrapping |= matches!(style.get(Property::OverflowWrap), Value::Keyword(Keyword::Anywhere | Keyword::BreakWord))
                 || style.get(Property::WordBreak) == Value::Keyword(Keyword::BreakAll);
+            styles.used |= style.2;
             styles.styles.push(style);
             memo.by_hash.entry(hash).or_default().push(id);
             id
         });
-        if inline.is_none() {
+        if shared {
             memo.cache.entry(key).or_default().push(CacheEntry { parent, rules: matched.into(), hint: hint.map(Into::into), style: id });
         }
         id
@@ -2117,11 +2225,35 @@ impl RuleSet {
         if matches!(style.0[Property::Direction as usize], Value::Keyword(Keyword::Rtl)) {
             style = self.cascade_as::<2, PENDING>(matched, inline, hint, parent, cx, input);
         }
-        if let Value::Keyword(side @ (Keyword::InlineStart | Keyword::InlineEnd)) = style.0[Property::Float as usize] {
-            let parent_rtl = parent.get(Property::Direction) == Value::Keyword(Keyword::Rtl);
-            style.0[Property::Float as usize] = Value::Keyword(if (side == Keyword::InlineStart) != parent_rtl { Keyword::Left } else { Keyword::Right });
-        }
+        style.float_side(parent);
         style
+    }
+
+    /// Make the style of an element with vertical text again: the logical declarations go to the sides of its flow (`flow.rs`).
+    #[cold]
+    #[inline(never)]
+    fn turned<const PENDING: bool>(&self, matched: &[u32], attrs: (Option<&str>, Option<&str>), style: ComputedStyle, parent: &ComputedStyle, cx: &Cx<'_>, input: Option<&[InputDeclaration]>) -> ComputedStyle {
+        let (own, around) = (Flow::of(&style), Flow::of(parent));
+        // An inline box with other lines than the text around it is an `inline-block` (CSS Writing Modes 3, 3.2).
+        let blockify = |mut style: ComputedStyle| {
+            if own != around && style.get(Property::Display) == Value::Keyword(Keyword::Inline) {
+                style.0[Property::Display as usize] = Value::Keyword(Keyword::InlineBlock);
+            }
+            style
+        };
+        if own == Flow::Horizontal {
+            return blockify(style);
+        }
+        cx.flow.set(if style.get(Property::Direction) == Value::Keyword(Keyword::Rtl) { own.rtl() } else { own });
+        let mut style = self.cascade_as::<3, PENDING>(matched, attrs.0, attrs.1, parent, cx, input);
+        style.float_side(parent);
+        if style.2 != 0 {
+            self.picture_pass::<PENDING>(matched, attrs, &mut style, parent, cx, input);
+        } else {
+            style.2 = inherited_pictures(parent.2);
+        }
+        cx.flow.set(Flow::Horizontal);
+        blockify(style)
     }
 
     /// Pick the winning declaration for each property, then compute the values. `PASS` 0 is the first pass, 1 the same without the check, 2 the one for `rtl` (`logical_pass`).
@@ -2158,16 +2290,22 @@ impl RuleSet {
                 set |= 1 << p;
             }
         }
+        // The property that a declaration sets, as a number.
+        let land = |d: &Declared, origin: Origin| match PASS {
+            2 if d.mirror == 1 => mirror(d.property),
+            3 => cx.flow.get().place(d, origin),
+            _ => d.property,
+        } as usize;
         // The logical declarations of the inline axis wait here, with their keys, until the direction of the element is known.
         let mut apply = |d: &Declared, origin: Origin, ctx: u8, layer: Option<u32>, specificity: u32, order: u32| {
             let key = key(d.important, origin, ctx, layer, specificity, order);
-            let p = if PASS == 2 && d.mirror { mirror(d.property) } else { d.property } as usize;
+            let p = land(d, origin);
             if winners[p].is_none() || key >= keys[p] {
                 winners[p] = Some(d.value);
                 keys[p] = key;
                 set |= 1 << p;
-                if PASS == 2 {
-                    swapped = swapped & !(1 << p) | u128::from(d.mirror) << p;
+                if PASS >= 2 {
+                    swapped = swapped & !(1 << p) | u128::from(p != d.property as usize) << p;
                 }
             }
         };
@@ -2224,7 +2362,9 @@ impl RuleSet {
         if let Some(text) = inline {
             if PENDING && let Some(input) = input {
                 input_declarations(input, &mut inline_side, &mut inline_decls, &mut inline_customs);
-            } else {
+            }
+            let text = if PENDING && input.is_some() { text.split_once(ANIMATED).map_or("", |t| t.1) } else { text };
+            {
                 for d in parse_declarations(text) {
                     if d.name.starts_with("--") {
                         inline_customs.push(CustomDecl { name: (*d.name).into(), text: d.value.into(), important: d.important });
@@ -2276,20 +2416,24 @@ impl RuleSet {
             rest &= rest - 1;
             if let Some(Value::Var(i)) = winners[p] {
                 // A swapped declaration reads `var()` as the property that its text names, not the one that it landed on.
-                let named = if PASS == 2 && swapped >> p & 1 == 1 { mirror(Property::ALL[p]) } else { Property::ALL[p] };
-                winners[p] = Some(self.read_var(i, named, custom, cx));
+                let named = match PASS {
+                    2 if swapped >> p & 1 == 1 => mirror(Property::ALL[p]),
+                    3 if swapped >> p & 1 == 1 => cx.flow.get().back(Property::ALL[p]),
+                    _ => Property::ALL[p],
+                };
+                winners[p] = Some(self.read_var(i, named, custom, cx, &|| self.scheme_of(matched, &inline_decls[inline_core..], parent, cx)));
             }
-            if winners[p] == Some(Value::RevertLayer) {
-                let lands = |d: &Declared| (if PASS == 2 && d.mirror { mirror(d.property) } else { d.property }) as usize == p;
+            if matches!(winners[p], Some(Value::RevertLayer | Value::Keyword(Keyword::Revert))) {
+                let lands = |d: &Declared, origin: Origin| land(d, origin) == p;
                 let mut list = Vec::new();
-                list.extend(hints.iter().filter(|d| lands(d)).map(|d| (1 << 98, *d)));
+                list.extend(hints.iter().filter(|d| lands(d, Origin::Author)).map(|d| (1 << 98, *d)));
                 for &i in matched {
                     let (e, decls) = (&self.entries[i as usize], body_of(i).decls.get());
-                    let own = all_decls[decls.0 as usize..decls.1 as usize].iter().filter(|d| lands(d));
+                    let own = all_decls[decls.0 as usize..decls.1 as usize].iter().filter(|d| lands(d, e.origin));
                     list.extend(own.map(|d| (key(d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i), *d)));
                 }
-                list.extend(inline_decls[..inline_core].iter().filter(|d| lands(d)).map(|d| (key(d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
-                winners[p] = self.roll_back(list, custom, cx).map(|(k, v)| {
+                list.extend(inline_decls[..inline_core].iter().filter(|d| lands(d, Origin::Author)).map(|d| (key(d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
+                winners[p] = self.roll_back(list, custom, cx, &|| self.scheme_of(matched, &inline_decls[inline_core..], parent, cx)).map(|(k, v)| {
                     keys[p] = k;
                     v
                 });
@@ -2303,6 +2447,9 @@ impl RuleSet {
         if keys[w] == 1 << 98 && hint.is_some_and(|t| t.starts_with(crate::hints::SVG_FILL)) && winners[h].is_some_and(|v| v != Value::Keyword(Keyword::Auto)) {
             winners[w] = None;
             set &= !(1 << w);
+        }
+        if cx.zoom.get() != (1.0, 1.0) {
+            cx.zoom_winners(&mut winners, &mut set, parent);
         }
         let mut style = compute(&winners, set, parent, cx);
         style.1 = custom;
@@ -2328,8 +2475,19 @@ impl RuleSet {
         let custom = style.1;
         let mut winners = [None::<Value>; Property::COUNT - Property::CORE];
         let mut keys = [0u128; Property::COUNT - Property::CORE];
+        let rtl = style.get(Property::Direction) == Value::Keyword(Keyword::Rtl);
+        let land = |d: &Declared, origin: Origin| if cx.flow.get() != Flow::Horizontal { cx.flow.get().place(d, origin) } else if rtl && d.mirror == 1 { mirror(d.property) } else { d.property } as usize;
+        // The key of the `white-space` that wins: `text-wrap` and `white-space-collapse` are parts of it (`white_space`).
+        let mut space = 0u128;
         let mut apply = |d: &Declared, origin: Origin, ctx: u8, layer: Option<u32>, specificity: u32, order: u32| {
-            let (k, key) = (d.property as usize - Property::CORE, cascade_key(cx, d.important, origin, ctx, layer, specificity, order));
+            let key = cascade_key(cx, d.important, origin, ctx, layer, specificity, order);
+            if !d.property.is_picture() {
+                if d.property == Property::WhiteSpace {
+                    space = space.max(key);
+                }
+                return;
+            }
+            let k = land(d, origin) - Property::CORE;
             if winners[k].is_none() || key >= keys[k] {
                 (winners[k], keys[k]) = (Some(d.value), key);
             }
@@ -2338,8 +2496,8 @@ impl RuleSet {
         for &i in matched {
             let e = &self.entries[i as usize];
             let body = &self.bodies[e.body as usize];
-            let end = body.decls.get().1 as usize;
-            for d in &all_decls[end..end + usize::from(body.pics.get())] {
+            let (start, end) = body.decls.get();
+            for d in &all_decls[start as usize..end as usize + usize::from(body.pics.get())] {
                 apply(d, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i);
             }
         }
@@ -2365,7 +2523,7 @@ impl RuleSet {
                 }
             }
             let (calc_base, var_base, grid_base) = cx.declared_len();
-            for d in decls.iter_mut().filter(|d| d.property.is_picture()) {
+            for d in &mut decls {
                 match &mut d.value {
                     Value::Length(Length::Calc(i)) => *i += calc_base,
                     Value::Var(i) => *i += var_base,
@@ -2377,53 +2535,136 @@ impl RuleSet {
             }
         }
         let fs = style.px(Property::FontSize);
-        let mut set = picture_start();
+        // The set starts with what the parent gives. Each winner then takes its place.
+        let mut set: Vec<(Property, Value)> = pictures_of(inherited_pictures(parent.2)).0.to_vec();
+        let (zoom, own) = cx.zoom.get();
+        if own != 1.0 {
+            for (_, v) in &mut set {
+                if let Value::Length(Length::Px(x)) = v {
+                    *x *= own;
+                }
+            }
+            set.retain(|e| e.0 != Property::ZoomUsed);
+            let at = set.partition_point(|e| (e.0 as u16) < Property::ZoomUsed as u16);
+            set.insert(at, (Property::ZoomUsed, Value::Number(zoom)));
+        }
         for (k, winner) in winners.iter().enumerate() {
             let Some(mut v) = *winner else { continue };
             let p = Property::ALL[Property::CORE + k];
             if let Value::Var(i) = v {
-                v = self.read_var(i, p, custom, cx);
+                v = self.read_var(i, p, custom, cx, &|| dark_scheme(winners[Property::ColorScheme as usize - Property::CORE], parent, cx));
             }
-            if v == Value::RevertLayer {
+            if matches!(v, Value::RevertLayer | Value::Keyword(Keyword::Revert)) {
                 let mut list = Vec::new();
                 let all_decls = self.decls.borrow();
                 for &i in matched {
                     let e = &self.entries[i as usize];
                     let body = &self.bodies[e.body as usize];
                     let end = body.decls.get().1 as usize;
-                    let own = all_decls[end..end + usize::from(body.pics.get())].iter().filter(|d| d.property == p);
+                    let own = all_decls[end..end + usize::from(body.pics.get())].iter().filter(|d| d.property.is_picture() && land(d, e.origin) == Property::CORE + k);
                     list.extend(own.map(|d| (cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i), *d)));
                 }
-                list.extend(decls.iter().filter(|d| d.property == p).map(|d| (cascade_key(cx, d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
-                let Some((_, back)) = self.roll_back(list, custom, cx) else { continue };
+                list.extend(decls.iter().filter(|d| d.property.is_picture() && land(d, Origin::Author) == Property::CORE + k).map(|d| (cascade_key(cx, d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
+                let Some((_, back)) = self.roll_back(list, custom, cx, &|| false) else { continue };
                 v = back;
             }
-            set[k] = match v {
+            if matches!(p, Property::TextWrapMode | Property::WhiteSpaceCollapse) {
+                if keys[k] >= space {
+                    style.0[Property::WhiteSpace as usize] = white_space(p, v, style.get(Property::WhiteSpace), parent.get(Property::WhiteSpace));
+                }
+                continue;
+            }
+            if zoom != 1.0 && p != Property::Zoom {
+                v = cx.zoom_value(v, 1.0);
+            }
+            let v = match v {
                 Value::Inherit => parent.picture(p),
+                Value::Unset if inherits(p) => parent.picture(p),
                 Value::Initial | Value::Unset => initial(p),
+                // `currentcolor` stays a word where it is the starting value: a child that inherits it takes its own color.
+                Value::Keyword(Keyword::CurrentColor) if initial(p) == v => v,
                 // A mix of units is kept in the table of the sets, because the set outlives the styles of this page. A `min()`, `max()` or
-                // `clamp()` is not read: the starting value.
+                // `clamp()` with a percent is not read: the starting value.
                 Value::Length(Length::Calc(i)) => {
                     let lin = cx.linear(i);
-                    let (x, pct) = (lin.to_px(fs, cx.root_font_size, cx.viewport), lin.pct());
-                    match (calc::is_tree(lin), x, pct) {
-                        (true, ..) => initial(p),
-                        (_, x, 0.0) => Value::Length(Length::Px(x)),
-                        (_, 0.0, pct) => Value::Length(Length::Percent(pct)),
+                    let (x, pct) = if calc::is_tree(lin) {
+                        let m = cx.expr(i).map(&|l: &Linear| [l.to_px(fs, cx.root_font_size, cx.view.get()), l.pct()]);
+                        if m.any(&|l| l[1] != 0.0) { (f32::NAN, 0.0) } else { (m.eval(&|l| l[0]), 0.0) }
+                    } else {
+                        (lin.to_px(fs, cx.root_font_size, cx.view.get()), lin.pct())
+                    };
+                    match (x, pct) {
+                        (x, _) if x.is_nan() => initial(p),
+                        (x, 0.0) => Value::Length(Length::Px(x)),
+                        (0.0, pct) => Value::Length(Length::Percent(pct)),
                         _ => keep_picture_calc(x, pct).map_or(initial(p), |i| Value::Length(Length::Calc(i))),
                     }
                 }
+                Value::Grid(i) => match cx.declared_grid(i) {
+                    Grid::Rare(mut rare) => {
+                        let current = as_color(style.0[Property::TextColor as usize]);
+                        rare.compute(
+                            &|l| match l {
+                                Length::Percent(_) => l,
+                                l => Length::Px(length_to_px(zoom::scaled(l, zoom), fs, cx)),
+                            },
+                            &|list| {
+                                if calc::is_tree(list[0]) {
+                                    let m = calc::decode(&|i| list[i], 0).0;
+                                    return (m.eval(&|l: &Linear| l.to_px(fs, cx.root_font_size, cx.view.get())), 0.0);
+                                }
+                                (list[0].to_px(fs, cx.root_font_size, cx.view.get()), list[0].pct())
+                            },
+                            current,
+                        );
+                        Value::Grid(cx.grids.borrow_mut().keep(Grid::Rare(rare)))
+                    }
+                    _ => resolve(p, v, &style.0, parent, fs, cx),
+                },
                 v => resolve(p, v, &style.0, parent, fs, cx),
             };
+            let at = set.partition_point(|e| (e.0 as u16) < p as u16);
+            let there = set.get(at).is_some_and(|e| e.0 == p);
+            match (v == initial(p), there) {
+                (true, true) => drop(set.remove(at)),
+                (false, true) => set[at].1 = v,
+                (false, false) => set.insert(at, (p, v)),
+                _ => {}
+            }
         }
         style.2 = keep_pictures(&set);
     }
 
-    /// The winner of one property when `revert-layer` won. `list`: all its declarations with their keys, in the order of the page. The best one is
-    /// taken again and again: a `revert-layer` takes out all the declarations of its layer, normal and important. `None`: nothing is left.
+    /// Is the scheme of the element dark, before its picture properties are read? `inline`: its `style=""` declarations.
     #[cold]
     #[inline(never)]
-    fn roll_back(&self, mut list: Vec<(u128, Declared)>, custom: u32, cx: &Cx<'_>) -> Option<(u128, Value)> {
+    fn scheme_of(&self, matched: &[u32], inline: &[Declared], parent: &ComputedStyle, cx: &Cx<'_>) -> bool {
+        let all_decls = self.decls.borrow();
+        let mut best = (0, None);
+        let mut apply = |d: &Declared, key: u128| {
+            if d.property == Property::ColorScheme && key >= best.0 {
+                best = (key, Some(d.value));
+            }
+        };
+        for &i in matched {
+            let e = &self.entries[i as usize];
+            let body = &self.bodies[e.body as usize];
+            let (start, end) = body.decls.get();
+            for d in &all_decls[start as usize..end as usize + usize::from(body.pics.get())] {
+                apply(d, cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i));
+            }
+        }
+        for d in inline {
+            apply(d, cascade_key(cx, d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1));
+        }
+        dark_scheme(best.1, parent, cx)
+    }
+
+    /// The winner of one property when `revert-layer` or `revert` won. `list`: all its declarations with their keys, in the order of the page. The best one is
+    /// taken again and again: a `revert-layer` takes out all the declarations of its layer, normal and important, and a `revert` those of its origin. `None`: nothing is left.
+    #[cold]
+    #[inline(never)]
+    fn roll_back(&self, mut list: Vec<(u128, Declared)>, custom: u32, cx: &Cx<'_>, dark: &dyn Fn() -> bool) -> Option<(u128, Value)> {
         // The origin, the tree and the layer of a key, the same for a normal and an important declaration (`cascade_key`).
         let layer_of = |key: u128, important: bool| {
             let (rank, tree, layer) = ((key >> 98) as u32, (key >> 96) as u32 & 3, (key >> 64) as u32);
@@ -2435,21 +2676,24 @@ impl RuleSet {
         list.sort_by_key(|d| d.0);
         while let Some((key, d)) = list.pop() {
             let value = match d.value {
-                Value::Var(i) => self.read_var(i, d.property, custom, cx),
+                Value::Var(i) => self.read_var(i, d.property, custom, cx, dark),
                 v => v,
             };
-            if value != Value::RevertLayer {
-                return Some((key, value));
-            }
             let out = layer_of(key, d.important);
-            list.retain(|(k, d)| layer_of(*k, d.important) != out);
+            match value {
+                Value::RevertLayer => list.retain(|(k, d)| layer_of(*k, d.important) != out),
+                // The whole origin goes: the page, with the hints and `style=""`.
+                Value::Keyword(Keyword::Revert) => list.retain(|(k, d)| layer_of(*k, d.important).0 != out.0),
+                _ => return Some((key, value)),
+            }
         }
         None
     }
 
     /// The value of `property` for the declaration `i` that has `var()`. `unset` when it does not work: a custom property that is not set,
     /// or a text that is not good for the property (the standard calls it "invalid at computed-value time").
-    fn read_var(&self, i: u32, property: Property, custom: u32, cx: &Cx<'_>) -> Value {
+    /// `dark` says if the scheme of the element is dark: only a value with `light-dark()` asks.
+    fn read_var(&self, i: u32, property: Property, custom: u32, cx: &Cx<'_>, dark: &dyn Fn() -> bool) -> Value {
         let decl = cx.var(i);
         let sets = cx.customs.borrow();
         let text = var::substitute(&decl.text, &mut |name| sets.get(custom, name).map(str::to_string));
@@ -2461,6 +2705,14 @@ impl RuleSet {
         }
         let Some(found) = out.iter().find(|d| d.property == property) else { return Value::Unset };
         let mut value = found.value;
+        if let Value::Var(_) = value {
+            // No `var()` is left: the text has a `light-dark()`.
+            let Some(text) = var::pick_scheme(&text, dark()) else { return Value::Unset };
+            (side, out) = (Side::default(), Vec::new());
+            parse_declaration(&decl.name, &text, false, &mut side, &mut out);
+            let Some(found) = out.iter().find(|d| d.property == property) else { return Value::Unset };
+            value = found.value;
+        }
         if let Value::Length(Length::Calc(c)) = &mut value {
             // A mix of units: keep it with the others of this element, after the ones that are there.
             let mut shared = cx.inline.borrow_mut();
@@ -2482,6 +2734,22 @@ impl RuleSet {
             v => v,
         }
     }
+}
+
+/// Is the scheme dark, with this winner for `color-scheme`? A `var()` in it is not read: the scheme of the parent.
+fn dark_scheme(winner: Option<Value>, parent: &ComputedStyle, cx: &Cx<'_>) -> bool {
+    let value = match winner {
+        Some(Value::Keyword(k)) => return k == Keyword::Dark,
+        Some(Value::Grid(i)) => Some(cx.declared_grid(i)),
+        None | Some(Value::Inherit | Value::Unset | Value::Var(_)) => match parent.picture(Property::ColorScheme) {
+            Value::Grid(i) => Some(cx.grids.borrow().list[i as usize].clone()),
+            v => return v == Value::Keyword(Keyword::Dark),
+        },
+        _ => None,
+    };
+    let Some(Grid::Rare(crate::rare::Rare(atoms))) = value else { return false };
+    let has = |w: &str| atoms.iter().any(|a| a.word() == w);
+    has("dark") && (!has("light") || crate::at_rules::color_scheme() == "dark")
 }
 
 /// What one element in the cache is. Two elements with the same parent style and the same rules have the same style.
@@ -2535,7 +2803,10 @@ pub(crate) fn hash_values(mut h: u64, values: &[Value]) -> u64 {
 type Merges = HashMap<(u32, Vec<u32>), u32, BuildHasherDefault<Fnv>>;
 
 struct Cx<'a> {
-    viewport: (f32, f32),
+    /// The window, and the container of the element that is computed now.
+    view: Cell<calc::View>,
+    /// The document has containers: a style can depend on the place of the element, so it is not found by its rules (`style_of`).
+    boxed: Cell<bool>,
     /// The font size of the `html` element, for `rem`. 16 until we know it.
     root_font_size: f32,
     /// The `calc()` of the style sheets (`RuleSet::calcs`).
@@ -2553,6 +2824,10 @@ struct Cx<'a> {
     customs: RefCell<var::Sets>,
     /// The set of custom properties for a parent set and the rules with custom properties that an element matched.
     merges: RefCell<Merges>,
+    /// The `zoom` of the element that is computed now: with the ones around it, and its own (`zoom.rs`).
+    zoom: std::cell::Cell<(f32, f32)>,
+    /// The flow of the element when it has vertical text and is computed again for it (`RuleSet::turned`).
+    flow: Cell<Flow>,
 }
 
 /// The computed `calc()` values, each one once. Two elements with the same value get the same number, so that their styles can be shared.
@@ -2563,6 +2838,17 @@ struct Computed {
 }
 
 impl Cx<'_> {
+    /// The next style is the one of `el`.
+    #[inline(always)]
+    fn enter(&self, doc: &Document, el: NodeId) {
+        if doc.has_containers() {
+            self.boxed.set(true);
+            let (w, h, ..) = self.view.get();
+            let (cw, ch) = crate::container::units(doc, el, (w, h));
+            self.view.set((w, h, cw, ch));
+        }
+    }
+
     /// How many `calc()`, `var()` and grid lists the style sheets have: the numbers of the ones of the `style=""` attribute start there.
     fn declared_len(&self) -> (u32, u32, u32) {
         let d = self.declared.borrow();
@@ -2769,16 +3055,20 @@ pub struct Styles {
     wrapping: bool,
     /// Does any style have `display: contents`? Layout walks past such elements only then (`boxes.rs`, `Tree::box_next`).
     contents: bool,
+    /// The groups (`rare::groups`) of all the styles.
+    used: u32,
     /// The cache of the cascade, for `RuleSet::restyle`. Only `RuleSet::compute_kept` keeps it.
     kept: Option<Box<StyleKeep>>,
     /// Made by `RuleSet::style_chain`: only the elements that were asked for, and their ancestors, have a style. Layout needs the styles of a whole page.
     partial: bool,
     /// The styles of the `::before` and `::after` boxes, by `NodeId::index` of the element: `[before, after]`, `NONE` for no box. Only an
     /// element with a box is here (`RuleSet::style_generated`).
-    generated: HashMap<u32, [u32; 2], BuildHasherDefault<Fnv>>,
+    generated: HashMap<u32, [u32; crate::selector::PARTS.len()], BuildHasherDefault<Fnv>>,
     /// The style of each `::before` and `::after` node of the document, by `NodeId::index`. `generated::sync` fills it before a layout:
     /// the nodes are made after the cascade, and the styles may be shared then.
     pseudo_nodes: RefCell<HashMap<u32, u32, BuildHasherDefault<Fnv>>>,
+    /// The first letters that `::first-letter` styles, by `NodeId::index` of the text node: the bytes, and the style. `generated::sync` fills it.
+    letters: RefCell<HashMap<u32, (u32, u32, u32), BuildHasherDefault<Fnv>>>,
 }
 
 /// What `RuleSet::restyle` needs from the cascade that made the styles: the style cache and the indexes of the value lists, so
@@ -2812,7 +3102,7 @@ impl StyleChain {
     /// No element has a style yet. It is the size of `doc`: the document must not change while the chain is used.
     pub fn new(rules: &RuleSet, doc: &Document) -> StyleChain {
         let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), rem: 16.0, base: 1 };
-        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default() };
+        let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, used: 0, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         StyleChain {
             styles: Rc::new(styles),
             filter: AncestorFilter::new(rules.tracks()),
@@ -2825,6 +3115,9 @@ impl StyleChain {
         }
     }
 }
+
+/// The number of a sheet, and the steps of a `@keyframes` rule in it.
+type Keyframes = (u32, Vec<(f32, std::ops::Range<u32>)>);
 
 /// A copy of the styles of the elements, for a host that compares two cascades (`bare/src/browser_motion.rs`). It holds the
 /// values, the `calc()` numbers and the grid lists (a transform that is not a plain move is a `Value::Grid`), nothing else.
@@ -2843,6 +3136,12 @@ impl StyleMap {
         }
     }
 
+    /// The copy as styles, to read the text of a value. Only the values of the elements are in it.
+    #[cold]
+    pub fn into_styles(self) -> Styles {
+        Styles { styles: self.styles, of_node: self.of_node, calcs: self.calcs, grids: self.grids, customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, used: !0, kept: None, partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() }
+    }
+
     /// The pixels and the percent of a `Length::Calc`.
     pub fn calc(&self, i: u32) -> (f32, f32) {
         self.calcs.get(i as usize).map_or((0.0, 0.0), |c| (c[0], c[1]))
@@ -2854,7 +3153,50 @@ impl StyleMap {
     }
 }
 
+/// Can `node` have the part `which` (`::marker` and the ones after it)? A reset sheet gives `::placeholder` a style with no tag before it: only the
+/// fields may pay for it.
+fn has_part(doc: &Document, node: NodeId, style: &ComputedStyle, which: u8) -> bool {
+    use crate::selector::{MARKER, PLACEHOLDER};
+    let display = style.get(Property::Display);
+    match which {
+        MARKER => display == Value::Keyword(Keyword::ListItem),
+        PLACEHOLDER => matches!(doc.data(node), NodeData::Element { name, .. } if matches!(doc.atom_str(*name), "input" | "textarea")),
+        _ => matches!(display, Value::Keyword(Keyword::Block | Keyword::ListItem | Keyword::InlineBlock | Keyword::FlowRoot | Keyword::TableCell | Keyword::TableCaption)),
+    }
+}
+
 impl Styles {
+    /// Does a style have a value of these groups (`rare::groups`)?
+    /// These styles as the layout of `flow` reads them: its inline axis is x and its block axis is y (`flow.rs`).
+    #[cold]
+    pub fn turned(&self, flow: Flow) -> Styles {
+        Styles {
+            styles: self.styles.iter().map(|s| flow.logical(s)).collect(),
+            of_node: self.of_node.clone(),
+            calcs: self.calcs.clone(),
+            grids: self.grids.clone(),
+            customs: self.customs.clone(),
+            spaced: self.spaced,
+            wrapping: self.wrapping,
+            contents: self.contents,
+            used: self.used,
+            kept: None,
+            partial: self.partial,
+            generated: self.generated.clone(),
+            pseudo_nodes: self.pseudo_nodes.clone(),
+            letters: self.letters.clone(),
+        }
+    }
+
+    /// The groups (`rare::groups`) that any style has.
+    pub fn groups(&self) -> u32 {
+        self.used
+    }
+
+    pub fn any(&self, groups: u32) -> bool {
+        self.used & groups != 0
+    }
+
     /// The style of the `::before` (`selector::BEFORE`) or `::after` (`AFTER`) box of `el`. `None` when it makes no box: no rule, a
     /// `content` of `normal` or `none`, or `display: none`.
     pub fn generated(&self, el: NodeId, which: u8) -> Option<&ComputedStyle> {
@@ -2961,6 +3303,30 @@ impl Styles {
         }
     }
 
+    /// The style of the first letter in the text node `text`, and its bytes, if a `::first-letter` styles it.
+    #[cold]
+    pub fn letter(&self, text: NodeId) -> Option<(std::ops::Range<u32>, &ComputedStyle)> {
+        let &(a, b, s) = self.letters.borrow().get(&(text.index() as u32))?;
+        Some((a..b, self.styles.get(s as usize)?))
+    }
+
+    /// Does any element have a `::first-letter` or a `::first-line`? Then the style of a text can differ from the style of its parent.
+    pub fn split(&self) -> bool {
+        use crate::selector::{LETTER, LINE};
+        !self.generated.is_empty() && self.generated.values().any(|p| p[LETTER as usize] != NONE || p[LINE as usize] != NONE)
+    }
+
+    /// The elements with a style for the part `which`.
+    pub(crate) fn with_part(&self, which: u8) -> Vec<(u32, u32)> {
+        self.generated.iter().filter(|(_, p)| p[which as usize] != NONE).map(|(&el, p)| (el, p[which as usize])).collect()
+    }
+
+    pub(crate) fn set_letters(&self, list: impl IntoIterator<Item = (NodeId, (u32, u32, u32))>) {
+        let mut map = self.letters.borrow_mut();
+        map.clear();
+        map.extend(list.into_iter().map(|(n, l)| (n.index() as u32, l)));
+    }
+
     /// Does any element have a `::before` or `::after` box?
     pub fn has_generated(&self) -> bool {
         !self.generated.is_empty()
@@ -3036,13 +3402,12 @@ impl Styles {
     fn differ(&self, a: u32, new: &Styles, b: u32) -> Change {
         let (x, y) = (&self.styles[a as usize].0, &new.styles[b as usize].0);
         let (p, q) = (self.styles[a as usize].2, new.styles[b as usize].2);
-        if p != q && picture_value(p, Property::ScrollbarWidth) != picture_value(q, Property::ScrollbarWidth) {
-            // The one picture property that layout reads: a bar takes room.
-            return Change::Layout;
+        // A list in a set (a gradient, shadows) is a number, so two cascades can give one number to two lists: a set is compared also when the
+        // number is the same.
+        let mut out = if p != 0 || q != 0 { self.pictures_differ(p, new, q) } else { Change::Same };
+        if out == Change::Layout {
+            return out;
         }
-        // The other picture properties are paint only, and a set has the same number when its values are equal. A list in a set (a
-        // gradient, shadows) is a number too, so two cascades can give one number to two lists.
-        let mut out = if p != q || (p != 0 && picture_values(p).iter().any(|&v| matches!(v, Value::Grid(i) if self.grids[i as usize] != new.grids[i as usize]))) { Change::Paint } else { Change::Same };
         for (i, &p) in Property::ALL[..Property::CORE].iter().enumerate() {
             let (u, v) = (x[i], y[i]);
             let same = match (u, v) {
@@ -3052,6 +3417,27 @@ impl Styles {
             };
             if !same {
                 if !Change::paint_only(p, u, v, y[Property::Display as usize]) {
+                    return Change::Layout;
+                }
+                out = Change::Paint;
+            }
+        }
+        out
+    }
+
+    /// How the picture set `q` of `new` differs from the set `p` of these styles.
+    #[cold]
+    #[inline(never)]
+    fn pictures_differ(&self, p: u32, new: &Styles, q: u32) -> Change {
+        let (a, b) = (pictures_of(p), pictures_of(q));
+        let mut out = Change::Same;
+        for &(property, _) in a.0.iter().chain(b.0) {
+            let same = match (a.get(property), b.get(property)) {
+                (Value::Grid(i), Value::Grid(j)) => self.grids[i as usize] == new.grids[j as usize],
+                (u, v) => u == v,
+            };
+            if !same {
+                if !crate::rare::paint_only(property) {
                     return Change::Layout;
                 }
                 out = Change::Paint;
@@ -3142,7 +3528,7 @@ fn show(v: Value, calcs: &[[f32; 2]], grids: &[Grid]) -> String {
 /// The style of one element: one value for each property before `Property::CORE`, in the order of `Property::ALL`, the number of its set
 /// of custom properties, and the number of its set of picture values (0: all at the starting value, nearly every element).
 #[derive(Debug, Clone, PartialEq)]
-pub struct ComputedStyle([Value; Property::CORE], u32, u32);
+pub struct ComputedStyle(pub(crate) [Value; Property::CORE], u32, u32);
 
 const _: () = assert!(std::mem::size_of::<ComputedStyle>() == 8 * Property::CORE + 8, "a style gets one `u32` for the picture set and no more");
 
@@ -3163,6 +3549,14 @@ impl ComputedStyle {
         ComputedStyle(values, 0, 0)
     }
 
+    /// `float: inline-start` goes to the side of the start of the container: the direction of the parent.
+    fn float_side(&mut self, parent: &ComputedStyle) {
+        if let Value::Keyword(side @ (Keyword::InlineStart | Keyword::InlineEnd)) = self.0[Property::Float as usize] {
+            let parent_rtl = parent.get(Property::Direction) == Value::Keyword(Keyword::Rtl);
+            self.0[Property::Float as usize] = Value::Keyword(if (side == Keyword::InlineStart) != parent_rtl { Keyword::Left } else { Keyword::Right });
+        }
+    }
+
     /// The value of a property before `Property::CORE`. A picture property is not here: ask `value` or `picture`.
     pub fn get(&self, property: Property) -> Value {
         self.0[property as usize]
@@ -3174,14 +3568,21 @@ impl ComputedStyle {
         picture_value(self.2, property)
     }
 
-    /// The 15 picture values at once, in the order of `Property::ALL[CORE..]`: one lookup, for the code that reads many of them (paint).
+    /// The picture values at once: one lookup, for the code that reads many of them (paint).
     pub fn pictures(&self) -> Pictures {
-        picture_values(self.2)
+        pictures_of(self.2)
     }
 
     /// The value of any property.
     pub fn value(&self, property: Property) -> Value {
         if property.is_picture() { self.picture(property) } else { self.get(property) }
+    }
+
+    /// Has the style a value of one of these groups (`rare::groups`) that is not the starting one? One test of bits: a page that gives
+    /// `html` an inherited property that paint does not read must not make each box ask for its set.
+    #[inline(always)]
+    pub fn has(&self, groups: u32) -> bool {
+        self.2 & groups != 0
     }
 
     /// The number of the set of picture values: 0 for the starting values, and then `picture` has nothing to look up.
@@ -3220,15 +3621,39 @@ thread_local! {
     static PICTURE_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// The values of the picture properties of one element: `Property::ALL[CORE..]`, in that order.
-pub type Pictures = [Value; Property::COUNT - Property::CORE];
+/// The picture values of one element that are not at the starting value, in the order of `Property`. Most sets have one to five of the 180.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pictures(&'static [(Property, Value)]);
 
-/// The sets of picture values, each one once, for the whole process. A style holds the number of its set (`ComputedStyle::2`): the 12
-/// values would make each style 96 bytes larger and each compare slower, for a few elements of a page. Set 0 is the starting values: it is
-/// not in the list. A `Length::Calc` in a set points to `PictureTable::calcs`, not to `Styles::calcs`: a set is shared by pages.
+impl Pictures {
+    #[inline]
+    pub fn get(self, p: Property) -> Value {
+        self.find(p).unwrap_or_else(|| initial(p))
+    }
+
+    /// The value of `p` when it is not the starting value.
+    #[inline]
+    pub fn find(self, p: Property) -> Option<Value> {
+        self.0.iter().find(|e| e.0 == p).map(|e| e.1)
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = (Property, Value)> {
+        self.0.iter().copied()
+    }
+}
+
+/// A set, and the number of the set that a child with no picture declaration has: the inherited properties of it.
+struct PictureSet {
+    values: &'static [(Property, Value)],
+    inherited: u32,
+}
+
+/// The sets of picture values, each one once, for the whole process. A style holds the number of its set (`ComputedStyle::2`): the values
+/// would make each style larger and each compare slower, for a few elements of a page. Set 0 is the starting values: it is not in the list.
+/// A `Length::Calc` in a set points to `PictureTable::calcs`, not to `Styles::calcs`: a set is shared by pages.
 #[derive(Default)]
 struct PictureTable {
-    sets: Vec<Pictures>,
+    sets: Vec<PictureSet>,
     by_hash: HashMap<u64, Vec<u32>, BuildHasherDefault<Fnv>>,
     calcs: Vec<[f32; 2]>,
 }
@@ -3237,29 +3662,35 @@ static PICTURES: std::sync::Mutex<Option<PictureTable>> = std::sync::Mutex::new(
 /// The most sets, and the most `calc()` values, that the table keeps. A page that makes more gets the starting values.
 const MAX_PICTURES: usize = 1 << 16;
 
-fn picture_start() -> Pictures {
-    std::array::from_fn(|k| initial(Property::ALL[Property::CORE + k]))
-}
-
 /// The value of a picture property in the set `id`.
 #[cold]
 #[inline(never)]
 fn picture_value(id: u32, p: Property) -> Value {
-    if id == 0 {
-        return initial(p);
-    }
-    let guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().map_or_else(|| initial(p), |t| t.sets[id as usize - 1][p as usize - Property::CORE])
+    pictures_of(id).get(p)
 }
 
+/// The place in `PictureTable::sets` of the set with the number `id`. The bits over `rare::groups::FIRST` say what is in the set.
+fn place(id: u32) -> usize {
+    (id & (crate::rare::groups::FIRST - 1)) as usize - 1
+}
+
+fn pictures_of(id: u32) -> Pictures {
+    if id == 0 {
+        return Pictures(&[]);
+    }
+    let guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+    Pictures(guard.as_ref().map_or(&[], |t| t.sets[place(id)].values))
+}
+
+/// The number of the set of a child of an element with the set `id`, when the child has no picture declaration.
 #[cold]
 #[inline(never)]
-fn picture_values(id: u32) -> Pictures {
-    let guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
-    match (id, guard.as_ref()) {
-        (1.., Some(t)) => t.sets[id as usize - 1],
-        _ => picture_start(),
+fn inherited_pictures(id: u32) -> u32 {
+    if id == 0 {
+        return 0;
     }
+    let guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map_or(0, |t| t.sets[place(id)].inherited)
 }
 
 /// The pixels and the percent of a `Length::Calc` in the picture values of a style.
@@ -3284,23 +3715,58 @@ fn keep_picture_calc(px: f32, pct: f32) -> Option<u32> {
 }
 
 /// The number of the set `set`. 0 when it is the starting values, or the table is full.
-fn keep_pictures(set: &Pictures) -> u32 {
-    if *set == picture_start() {
+fn keep_pictures(set: &[(Property, Value)]) -> u32 {
+    if set.is_empty() {
         return 0;
     }
-    let hash = hash_values(0xcbf2_9ce4_8422_2325, set);
+    let inherited: Vec<(Property, Value)> = set.iter().copied().filter(|e| inherits(e.0)).collect();
+    let inherited = if inherited.len() == set.len() { None } else { Some(keep_pictures(&inherited)) };
+    let hash = set.iter().fold(0xcbf2_9ce4_8422_2325, |h, &(p, v)| hash_values(h ^ p as u64, &[v]));
     let mut guard = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
     let t = guard.get_or_insert_with(PictureTable::default);
-    if let Some(&id) = t.by_hash.get(&hash).and_then(|list| list.iter().find(|&&i| t.sets[i as usize - 1] == *set)) {
+    if let Some(&id) = t.by_hash.get(&hash).and_then(|list| list.iter().find(|&&i| t.sets[place(i)].values == set)) {
         return id;
     }
     if t.sets.len() >= MAX_PICTURES {
         return 0;
     }
-    t.sets.push(*set);
-    let id = t.sets.len() as u32;
+    let id = (t.sets.len() as u32 + 1) | set.iter().fold(0, |m, e| m | crate::rare::group(e.0));
+    t.sets.push(PictureSet { values: Box::leak(set.into()), inherited: inherited.unwrap_or(id) });
     t.by_hash.entry(hash).or_default().push(id);
     id
+}
+
+/// `white-space` when `text-wrap-mode` or `white-space-collapse` (`p`) is `v`: the two are its parts.
+fn white_space(p: Property, v: Value, now: Value, parent: Value) -> Value {
+    use Keyword as K;
+    let split = |v: Value| match v {
+        Value::Keyword(K::Nowrap) => (K::Collapse, K::Nowrap),
+        Value::Keyword(K::Pre) => (K::Preserve, K::Nowrap),
+        Value::Keyword(K::PreWrap) => (K::Preserve, K::Wrap),
+        Value::Keyword(K::PreLine) => (K::PreserveBreaks, K::Wrap),
+        Value::Keyword(K::BreakSpaces) => (K::BreakSpaces, K::Wrap),
+        _ => (K::Collapse, K::Wrap),
+    };
+    let (mut collapse, mut wrap) = split(now);
+    let given = match v {
+        Value::Inherit | Value::Unset => {
+            let (c, w) = split(parent);
+            if p == Property::TextWrapMode { w } else { c }
+        }
+        Value::Keyword(k) => k,
+        _ if p == Property::TextWrapMode => K::Wrap,
+        _ => K::Collapse,
+    };
+    *if p == Property::TextWrapMode { &mut wrap } else { &mut collapse } = given;
+    Value::Keyword(match (collapse, wrap) {
+        (K::Preserve | K::PreserveSpaces | K::BreakSpaces, K::Nowrap) => K::Pre,
+        (K::Preserve | K::PreserveSpaces, _) => K::PreWrap,
+        // A line break that stays, with no wrap, has no word of its own: the text wraps (a gap).
+        (K::PreserveBreaks, _) => K::PreLine,
+        (K::BreakSpaces, _) => K::BreakSpaces,
+        (_, K::Nowrap) => K::Nowrap,
+        _ => K::Normal,
+    })
 }
 
 /// Can the text of a block have a declaration? A declaration has a name in front of its `:`. This says `false` only when no `:` has one
@@ -3318,7 +3784,7 @@ fn read_block(decls: &mut Vec<Declared>, customs: &mut Vec<CustomDecl>, side: &m
     // The picture declarations go after the others (`Body::pics`). One pass tests each declaration, here, not in the cascade.
     let (mut logical, mut picture) = (false, false);
     for d in &decls[start..] {
-        logical |= d.mirror || matches!(d.value, Value::Keyword(Keyword::InlineStart | Keyword::InlineEnd));
+        logical |= d.mirror == 1 || matches!(d.value, Value::Keyword(Keyword::InlineStart | Keyword::InlineEnd));
         picture |= d.property as usize >= Property::CORE;
     }
     let (core_end, pics) = if picture { split_pictures(decls, start) } else { (decls.len(), 0) };
@@ -3341,7 +3807,7 @@ fn split_pictures(decls: &mut Vec<Declared>, start: usize) -> (usize, u16) {
 }
 
 /// The starting value of a property. `currentcolor` for the border colors: `resolve` turns it into the color of the element.
-fn initial(p: Property) -> Value {
+pub fn initial(p: Property) -> Value {
     use Keyword as K;
     use Property::*;
     let px = |v| Value::Length(Length::Px(v));
@@ -3397,6 +3863,7 @@ fn initial(p: Property) -> Value {
         BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => px(3.0),
         // `medium`. With the style `none` it is 0: `compute` does that.
         BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => Value::Keyword(K::CurrentColor),
+        _ => crate::rare::initial(p),
     }
 }
 
@@ -3406,10 +3873,18 @@ pub const fn inherited(p: Property) -> bool {
     matches!(p, TextColor | FontSize | FontWeight | FontStyle | FontFamily | LineHeight | LetterSpacing | WordSpacing | TextAlign | TextTransform | WhiteSpace | OverflowWrap | WordBreak | ListStyleType | Visibility | PointerEvents | Cursor | Fill | Stroke | BorderCollapse | BorderSpacingH | BorderSpacingV | CaptionSide | Direction)
 }
 
+/// `inherited` for any property.
+pub fn inherits(p: Property) -> bool {
+    match crate::rare::spec(p) {
+        Some(s) => s.inherited,
+        None => inherited(p) || matches!(p, Property::StrokeDasharray | Property::StrokeDashoffset),
+    }
+}
+
 /// The properties that `inherited` names, as bits.
 const INHERITED: u128 = {
     let (mut bits, mut i) = (0, 0);
-    while i < Property::COUNT {
+    while i < Property::CORE {
         if inherited(Property::ALL[i]) {
             bits |= 1 << i;
         }
@@ -3433,7 +3908,7 @@ fn start() -> &'static [Value; Property::CORE] {
 #[cold]
 #[inline(never)]
 fn font_size_math(i: u32, parent_size: f32, cx: &Cx<'_>) -> f32 {
-    cx.expr(i).eval(&|l: &Linear| l.to_px(parent_size, cx.root_font_size, cx.viewport) + l.pct() * parent_size / 100.0)
+    cx.expr(i).eval(&|l: &Linear| l.to_px(parent_size, cx.root_font_size, cx.view.get()) + l.pct() * parent_size / 100.0)
 }
 
 /// The font size of the element, in pixels. It is first, because `em` in the other properties needs it.
@@ -3451,7 +3926,7 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
             if calc::is_tree(lin) {
                 return font_size_math(i, parent_size, cx);
             }
-            lin.to_px(parent_size, cx.root_font_size, cx.viewport) + lin.pct() * parent_size / 100.0
+            lin.to_px(parent_size, cx.root_font_size, cx.view.get()) + lin.pct() * parent_size / 100.0
         }
         Some(Value::Length(l)) => length_to_px(l, parent_size, cx),
         _ => parent_size,
@@ -3460,7 +3935,7 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
 
 /// A length in pixels, for a length that is not a percent. `em` is a multiple of `font_size`.
 fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
-    let (w, h) = cx.viewport;
+    let (w, h, cw, ch) = cx.view.get();
     match l {
         Length::Px(x) => x,
         Length::Em(x) => x * font_size,
@@ -3469,6 +3944,10 @@ fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
         Length::Vh(x) => x * h / 100.0,
         Length::Vmin(x) => x * w.min(h) / 100.0,
         Length::Vmax(x) => x * w.max(h) / 100.0,
+        Length::Cqw(x) => x * cw / 100.0,
+        Length::Cqh(x) => x * ch / 100.0,
+        Length::Cqmin(x) => x * cw.min(ch) / 100.0,
+        Length::Cqmax(x) => x * cw.max(ch) / 100.0,
         Length::Percent(x) => x,
         // Callers keep a percent as a percent, and they do the `calc()` themselves. This is not reached for them.
         Length::Calc(_) => 0.0,
@@ -3578,7 +4057,7 @@ fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &Co
 #[cold]
 #[inline(never)]
 fn resolve_math(p: Property, i: u32, fs: f32, cx: &Cx<'_>) -> Value {
-    let m = cx.expr(i).map(&|l: &Linear| [l.to_px(fs, cx.root_font_size, cx.viewport), l.pct()]);
+    let m = cx.expr(i).map(&|l: &Linear| [l.to_px(fs, cx.root_font_size, cx.view.get()), l.pct()]);
     if p == Property::LineHeight || !m.any(&|l| l[1] != 0.0) {
         Value::Length(Length::Px(m.eval(&|l| l[0] + l[1] * fs / 100.0)))
     } else {
@@ -3601,7 +4080,7 @@ fn resolve(p: Property, v: Value, out: &[Value; Property::CORE], parent: &Comput
             if calc::is_tree(lin) {
                 return resolve_math(p, i, fs, cx);
             }
-            let (x, pct) = (lin.to_px(fs, cx.root_font_size, cx.viewport), lin.pct());
+            let (x, pct) = (lin.to_px(fs, cx.root_font_size, cx.view.get()), lin.pct());
             if p == Property::LineHeight {
                 px(x + pct * fs / 100.0)
             } else if pct == 0.0 {
@@ -3616,7 +4095,7 @@ fn resolve(p: Property, v: Value, out: &[Value; Property::CORE], parent: &Comput
             let mut grid = cx.declared_grid(i);
             grid.map_lengths(&mut |l| match l {
                 Length::Percent(_) => l,
-                l => Length::Px(length_to_px(l, fs, cx)),
+                l => Length::Px(length_to_px(zoom::scaled(l, cx.zoom.get().0), fs, cx)),
             });
             Value::Grid(cx.grids.borrow_mut().keep(grid))
         }
@@ -3929,6 +4408,7 @@ fn walk(doc: &Document, shadows: bool, mut f: impl FnMut(NodeId)) {
     }
 }
 
+mod zoom;
 #[cfg(test)]
 mod index_tests;
 
@@ -4020,8 +4500,9 @@ mod tests {
         let get = |id, p| all.style(by_id(&doc, id)).unwrap().picture(p);
         // The id beats the class and the tag; a later rule of the same weight wins; the attribute beats all but `!important`.
         assert_eq!([get("a", BackgroundImage), get("b", BackgroundImage), get("c", BackgroundImage)], [url("y.png"), url("i.png"), url("imp.png")]);
-        // The list uses its first layer; the color is the one of the last layer; `var()` is read with the custom properties of the element.
-        assert_eq!([get("d", BackgroundImage), get("d", BackgroundRepeat), get("d", MaskImage)], [url("first.png"), Value::Keyword(Keyword::NoRepeat), url("v.png")]);
+        // Two layers are a list; the color is the one of the last layer; `var()` is read with the custom properties of the element.
+        assert!(matches!([get("d", BackgroundImage), get("d", BackgroundRepeat)], [Value::Grid(_), Value::Grid(_)]));
+        assert_eq!(get("d", MaskImage), url("v.png"));
         assert_eq!(all.style(by_id(&doc, "d")).unwrap().get(BackgroundColor), Value::Color(Color { r: 255, g: 0, b: 0, a: 255 }));
     }
 
@@ -4718,7 +5199,6 @@ mod tests {
                 "@media screen { @supports (color: nonsense) { p { color: red } } }",
                 false,
             ),
-            ("@container (min-width: 1px) { p { color: red } }", false),
             (
                 "@font-face { color: red } @keyframes k { from { color: red } }",
                 false,

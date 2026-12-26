@@ -655,6 +655,8 @@ mod browser_geom_tests;
 #[cfg(test)]
 mod browser_computed_tests;
 #[cfg(test)]
+mod browser_container_tests;
+#[cfg(test)]
 mod browser_computed_chain_tests;
 #[cfg(test)]
 mod browser_shared_shadow_tests;
@@ -805,6 +807,10 @@ mod browser_rellist_tests;
 mod browser_sandbox_tests;
 #[cfg(test)]
 mod browser_transition_tests;
+#[cfg(test)]
+mod browser_scroll_snap_tests;
+#[cfg(test)]
+mod browser_motion_draw_tests;
 
 #[cfg(test)]
 mod browser_shared_wait_tests;

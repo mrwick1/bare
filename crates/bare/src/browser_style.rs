@@ -141,15 +141,13 @@ pub(crate) struct Style<E: Eng> {
     fixed: RefCell<Vec<<E as Eng>::Obj>>,
     /// The host function id of the call in progress (set by `Dom::call`; the named accessors read it first).
     pub(crate) cur: Cell<u32>,
-    /// Function id of a named getter or setter -> index in `props`.
-    pub(crate) fns: RefCell<HashMap<u32, usize>>,
+    /// Function id of a named getter or setter -> its property.
+    pub(crate) fns: RefCell<HashMap<u32, &'static str>>,
     /// The text buffer of a call: the probe of `setProperty` and the output of the serializer.
     buf: RefCell<String>,
     hits: Cell<usize>,
     /// Writes of a block. A pending block can change the names while the attribute text stays the same.
     writes: Cell<u64>,
-    /// The supported property names, in CSS form.
-    pub(crate) props: OnceCell<Vec<&'static str>>,
 }
 
 /// `-webkit-x-y` -> `WebkitXY`, `margin-top` -> `marginTop` (CSSOM "CSS property to IDL attribute").
@@ -192,7 +190,15 @@ fn eq_important(s: &str) -> bool {
 
 /// The name as the block keeps it: a custom property as written, anything else in lowercase.
 fn key(name: &str) -> Cow<'_, str> {
-    if custom(name) || !name.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Borrowed(name) } else { Cow::Owned(name.to_ascii_lowercase()) }
+    if custom(name) {
+        return Cow::Borrowed(name);
+    }
+    // `-webkit-filter` is `filter`.
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Borrowed(alias(name)) } else { Cow::Owned(alias(&name.to_ascii_lowercase()).into()) }
+}
+
+fn alias(name: &str) -> &str {
+    if name.starts_with('-') { bare_css::rare::alias(name) } else { name }
 }
 
 impl<E: Eng> Dom<E> {
@@ -627,11 +633,8 @@ fn remove_property<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a
 
 /// The property of the named accessor that is running.
 pub(crate) fn current<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, &'static str> {
-    let i = d.style.fns.borrow().get(&(d.style.cur.get() & !CUR_NEW)).copied();
-    match (i, d.style.props.get()) {
-        (Some(i), Some(p)) => Ok(p[i]),
-        _ => Err(illegal_s::<E>(s)),
-    }
+    let name = d.style.fns.borrow().get(&(d.style.cur.get() & !CUR_NEW)).copied();
+    name.ok_or_else(|| illegal_s::<E>(s))
 }
 
 fn named_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
@@ -689,51 +692,91 @@ pub(crate) fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
     let values = it.get_value(E::obj_raw(it.array_prototype()), sym)?;
     it.define_data(proto, sym, values, true, false, true)?;
 
-    let mut props: Vec<&'static str> = Property::LISTED.iter().map(|p| p.name()).collect();
-    props.extend(SHORTHANDS);
-    props.extend(blk::WHOLE);
-    // Legacy aliases have their own accessor names and share the canonical property.
-    props.extend(["-webkit-user-select", "word-wrap"]);
-    // `content` is a picture property (not listed), but pages read it on `::before` and `::after`.
-    props.push("content");
-    // `text-overflow` is a picture property too: pages read it from `getComputedStyle`.
-    props.push("text-overflow");
-    props.push("-webkit-line-clamp");
-    props.push("transform-origin");
-    props.push("box-shadow");
-    props.push("isolation");
-    let mut nm = String::new();
-    // One scope for the 500 functions: a scope for each of them cost more than the functions.
-    bare_js_api::enter(it, |s| {
-        for (i, css) in props.iter().enumerate() {
-            let keys = keys_of(css);
-            let (gid, sid) = (d.scoped.borrow().len() as u32, d.scoped.borrow().len() as u32 + 1);
-            // One buffer for both names (a `format!` for each of the 250 names cost more than the functions).
-            nm.clear();
-            nm.push_str("get ");
-            nm.push_str(&keys[0]);
-            let gf = d.add_fn_s_raw(s, named_get, &nm, 0, HostFn::Method)?;
-            nm.replace_range(..3, "set");
-            let sf = d.add_fn_s_raw(s, named_set, &nm, 1, HostFn::Method)?;
-            d.style.fns.borrow_mut().extend([(gid, i), (sid, i)]);
-            let it = s.engine();
-            for k in &keys {
-                let key = d.key(it, k)?;
-                d.define_accessor(it, proto, key, gf, Some(sf))?;
-            }
-        }
-        Ok(())
-    })?;
-
-    // `constructor` comes after the accessors, as in `getOwnPropertyNames`.
+    // An accessor is made at the first use of its name (`lazy`): a page uses a few of the 450 names.
     let (kp, kc) = (d.key(it, "prototype")?, d.key(it, "constructor")?);
     let f = d.add_fn_s_obj(it, illegal_constructor, "CSSStyleDeclaration", 0, bare_js_api::HostFn::Method)?;
     it.define_data(f, kp, E::obj_raw(proto), false, false, false)?;
     it.define_data(proto, kc, E::obj_raw(f), true, false, true)?;
-    crate::browser_computed::fill(d, it, proto, &props)?;
+    crate::browser_computed::fill(d, it, proto)?;
+    it.h_set_lazy_on(proto)?;
     *d.style.fixed.borrow_mut() = vec![proto, f];
-    let _ = d.style.props.set(props);
     let _ = d.style.proto.set(proto);
+    Ok(())
+}
+
+/// Every name that has an accessor.
+fn names() -> impl Iterator<Item = &'static str> {
+    let core = Property::LISTED.iter().map(|p| p.name()).chain(SHORTHANDS.iter().copied()).chain(blk::WHOLE);
+    // Legacy aliases have their own accessor names and share the canonical property. The picture properties are not in the list of
+    // `getComputedStyle`, and pages read and write them by name.
+    let pictures = Property::ALL[Property::CORE..].iter().map(|p| p.name()).filter(|n| !blk::WHOLE.contains(n) && !n.starts_with("-bare-"));
+    core.chain(ALIASES).chain(bare_css::rare::ALIASES.iter().map(|a| a.0)).chain(pictures)
+}
+
+const ALIASES: [&str; 4] = ["-webkit-user-select", "word-wrap", "-webkit-mask-image", "-webkit-mask-size"];
+
+/// The property that the member `name` of a style object is for: `marginTop`, `margin-top`, `webkitFilter`, `cssFloat`.
+fn property_of(name: &str) -> Option<&'static str> {
+    let mut css = String::with_capacity(name.len() + 4);
+    match name {
+        "cssFloat" => css.push_str("float"),
+        _ if name.contains('-') => css.push_str(name),
+        _ => {
+            let rest = name.strip_prefix("webkit").filter(|r| r.starts_with(|c: char| c.is_ascii_uppercase()));
+            css.push_str(if rest.is_some() { "-webkit" } else { "" });
+            for c in rest.unwrap_or(name).chars() {
+                if c.is_ascii_uppercase() {
+                    css.push('-');
+                }
+                css.push(c.to_ascii_lowercase());
+            }
+        }
+    }
+    let css = &*css;
+    let known = ALIASES.into_iter().chain(blk::WHOLE).chain(SHORTHANDS.iter().copied()).chain(bare_css::rare::ALIASES.iter().map(|a| a.0)).find(|n| *n == css).or_else(|| Property::from_name(css).map(|p| p.name()).filter(|n| *n == css))?;
+    // `-webkit-x` has a name with a small and one with a large first letter; no other name starts with a large one.
+    (keys_of(known).iter().any(|k| k == name)).then_some(known)
+}
+
+/// `Host::lazy_member` for the prototype of `el.style` and the one of `getComputedStyle`: false when `owner` is another object.
+pub(crate) fn lazy<E: Eng>(d: &Dom<E>, it: &mut E::Vm, owner: E::Obj, what: bare_js_api::Lazy<'_>) -> R<E, bool> {
+    let computed = d.computed.proto.get().is_some_and(|&p| p == owner);
+    if !computed && d.style.proto.get().is_none_or(|&p| p != owner) {
+        return Ok(false);
+    }
+    match what {
+        bare_js_api::Lazy::Name(n) => {
+            if let Some(css) = property_of(n) {
+                accessor(d, it, owner, css, computed)?;
+            }
+        }
+        bare_js_api::Lazy::All => {
+            it.h_clear_lazy_on(owner);
+            for css in names() {
+                accessor(d, it, owner, css, computed)?;
+            }
+        }
+        bare_js_api::Lazy::Symbols => {}
+    }
+    Ok(true)
+}
+
+/// Define the accessor of `css` under all its names, unless it is there.
+fn accessor<E: Eng>(d: &Dom<E>, it: &mut E::Vm, proto: E::Obj, css: &'static str, computed: bool) -> R<E, ()> {
+    let keys = keys_of(css);
+    let first = d.key(it, &keys[0])?;
+    if it.h_has_own(proto, first)? {
+        return Ok(());
+    }
+    let (get, set) = if computed { crate::browser_computed::accessors(css) } else { (named_get as HS<E>, named_set as HS<E>) };
+    let id = d.scoped.borrow().len() as u32;
+    let gf = d.add_fn_s_obj(it, get, &format!("get {}", keys[0]), 0, HostFn::Method)?;
+    let sf = d.add_fn_s_obj(it, set, &format!("set {}", keys[0]), 1, HostFn::Method)?;
+    d.style.fns.borrow_mut().extend([(id, css), (id + 1, css)]);
+    for k in &keys {
+        let key = d.key(it, k)?;
+        d.define_accessor(it, proto, key, gf, Some(sf))?;
+    }
     Ok(())
 }
 

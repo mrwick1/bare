@@ -540,13 +540,13 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
         // The width of a column item: stretched to the container, or as wide as its content. With more than one line,
         // it stretches to its line, once the lines are known.
         let cross_auto = it.margins[2].is_none() || it.margins[3].is_none();
-        let (w, _, _) = block::widths(cx, style, space.width, bpx);
+        let (w, _, _) = block::widths(cx, node, style, space.width, bpx);
         it.width = if auto(P::Width) && (it.align != K::Stretch || cross_auto || wrap) {
             let (min, max) = intrinsic::sizes(cx, node);
             let room = space.width - it.margin(2) - it.margin(3) - bpx;
             let cb = |v: f32| if border_box { (v - bpx).max(0.0) } else { v };
-            let lo = resolve(cx, style.get(P::MinWidth), Some(space.width)).map_or(0.0, cb);
-            let hi = resolve(cx, style.get(P::MaxWidth), Some(space.width)).map_or(f32::INFINITY, cb);
+            let lo = block::wide(cx, node, style.get(P::MinWidth), Some(space.width), space.width).map_or(0.0, cb);
+            let hi = block::wide(cx, node, style.get(P::MaxWidth), Some(space.width), space.width).map_or(f32::INFINITY, cb);
             max.min(min.max(room)).min(hi).max(lo)
         } else {
             w
@@ -554,8 +554,11 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
         let w = it.width;
         lay(cx, container, &mut it, space, w, None);
     }
-    let size = resolve(cx, style.get(size_p), main_base).map(content);
-    it.max = resolve(cx, style.get(max_p), main_base).map_or(f32::INFINITY, content);
+    // The content sizes of a height are its `auto` height: only a width has them.
+    let sized = |p, cx: &mut Cx| if row { block::wide(cx, node, style.get(p), main_base, space.width) } else { resolve(cx, style.get(p), main_base) };
+    let size = sized(size_p, cx).map(content);
+    let least = sized(min_p, cx);
+    it.max = sized(max_p, cx).map_or(f32::INFINITY, content);
     // The content size: the max-content width of a row item, the height of a column item laid out at its width.
     let mut measured = (!row).then_some((it.content, it.content));
     let mut measure = |cx: &mut Cx| *measured.get_or_insert_with(|| intrinsic::sizes(cx, node));
@@ -565,7 +568,7 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
         v => resolve(cx, v, main_base).map(content).or(size),
     };
     it.base = basis.unwrap_or_else(|| measure(cx).1);
-    it.min = match resolve(cx, style.get(min_p), main_base) {
+    it.min = match least {
         Some(v) => content(v),
         // The automatic minimum size (4.5): the min-content size, but not more than `width` or `max-width`. A scroll
         // container can be as small as it likes.

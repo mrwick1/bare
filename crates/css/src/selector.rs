@@ -111,6 +111,13 @@ fn simple_bytes(s: &Simple) -> usize {
 /// `Simple::Gen` of `::before`, and of `::after`.
 pub const BEFORE: u8 = 0;
 pub const AFTER: u8 = 1;
+/// The others style a part of the element that is there in any case. They make no node.
+pub const MARKER: u8 = 2;
+pub const PLACEHOLDER: u8 = 3;
+pub const LETTER: u8 = 4;
+pub const LINE: u8 = 5;
+/// The names, by number.
+pub const PARTS: [&str; 6] = ["before", "after", "marker", "placeholder", "first-letter", "first-line"];
 
 /// The two pseudo-elements that reach into a shadow tree (CSS Scoping).
 #[derive(Debug, PartialEq)]
@@ -198,6 +205,8 @@ pub enum Simple {
     Complex(Box<Complex>),
     /// `:host`, `:host(.a)` and `:host-context(.a)`. One variant: an arm for each in `simple_matches` slows every other test.
     Host(Box<Host>),
+    /// Not a selector: the condition of the `@container` around the rule (`container.rs`).
+    Container(std::rc::Rc<crate::container::Query>),
     /// `:has(> .a, .b)`: an element after it or below it matches one relative selector.
     Has(Box<Has>),
 }
@@ -508,6 +517,11 @@ impl Parser<'_, '_> {
                     self.simples.push(Simple::Id(value.into()));
                     counts[0] += 1;
                 }
+                // Outside a style rule, `&` is `:scope`. In one, the parser has put the parent in its place.
+                Some(Token::Delim('&')) => {
+                    self.tokens.next();
+                    self.simples.push(Simple::Scope(self.scope.clone()));
+                }
                 Some(Token::Delim('.')) => {
                     self.tokens.next();
                     let Some(Token::Ident(name)) = self.tokens.next() else { return None };
@@ -576,7 +590,8 @@ impl Parser<'_, '_> {
         let known = KNOWN.iter().any(|k| name.eq_ignore_ascii_case(k)) || name.starts_with("-webkit-");
         self.skip_space();
         let end = matches!(self.tokens.peek(), None | Some(Token::Comma));
-        let generated = [BEFORE, AFTER].into_iter().find(|&w| name.eq_ignore_ascii_case(OLD[w as usize]));
+        let name = if name.eq_ignore_ascii_case("-webkit-input-placeholder") { "placeholder" } else { &*name };
+        let generated = PARTS.iter().position(|p| name.eq_ignore_ascii_case(p)).map(|w| w as u8);
         (known && end && depth == 0).then_some(generated.map_or(Pe::Never, Pe::Gen))
     }
 
@@ -1134,7 +1149,8 @@ mod tests {
         assert_eq!(parse("li::before, p").unwrap().len(), 2);
         assert_eq!(parse("a::after").unwrap()[0].compounds[0].simples.last(), Some(&Simple::Gen(AFTER)));
         assert_eq!(parse("li:BEFORE").unwrap()[0].compounds[0].simples.last(), Some(&Simple::Gen(BEFORE)));
-        assert_eq!(parse("p::first-line").unwrap()[0].compounds[0].simples.last(), Some(&Simple::Never));
+        assert_eq!(parse("p::first-line").unwrap()[0].compounds[0].simples.last(), Some(&Simple::Gen(LINE)));
+        assert_eq!(parse("p::selection").unwrap()[0].compounds[0].simples.last(), Some(&Simple::Never));
         // A pseudo-element counts like a tag.
         assert_eq!(parse("a::before").unwrap()[0].specificity, 2);
     }

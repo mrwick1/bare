@@ -20,7 +20,7 @@
 //!
 //! Known gaps (see `docs/internal/decisions.md`):
 //! - Baseline alignment on the block axis shares a baseline for each row (`join`). On the inline axis, `baseline` is `start` and `last baseline`
-//!   is `end`. A `percent` height that lays an item out again does not change its group. There is no subgrid and no masonry.
+//!   is `end`. A `percent` height that lays an item out again does not change its group. There is no masonry.
 //! - Names of lines work in the track lists and in the areas. `span name` counts as `span 1` if the name is not found, and
 //!   finds the name only when the start line is known.
 //! - An absolute child sits at the start of the content box, and not in the grid area that its lines name.
@@ -36,6 +36,9 @@ use bare_css::grid::{Areas, Bound, Count, FLOW_COLUMN, FLOW_DENSE, Grid, Line, M
 use bare_css::values::{Keyword, Length, Property, Value};
 use bare_html::dom::NodeId;
 use std::collections::HashMap;
+
+mod subgrid;
+pub(crate) use subgrid::Subs;
 
 const INF: f32 = f32::INFINITY;
 /// A line that is not set yet.
@@ -109,7 +112,7 @@ fn emit<'a>(parts: &'a [Part], reps: usize, base: Option<f32>, t: &mut Template<
         match part {
             Part::Names(names) => t.names.extend(names.iter().map(|n| (&**n, t.defs.len() as i32 + 1))),
             Part::Track(track) if t.defs.len() < MAX_TRACKS => t.defs.push(def(track, base)),
-            Part::Track(_) => {}
+            Part::Track(_) | Part::Subgrid => {}
             Part::Repeat(count, inner) => {
                 let n = match count {
                     Count::Times(n) => *n as usize,
@@ -163,7 +166,7 @@ fn auto_count(parts: &[Part], avail: Option<f32>, gap: f32) -> usize {
                     per += 1.0;
                 }
             }
-            Part::Names(_) => {}
+            Part::Names(_) | Part::Subgrid => {}
         }
     }
     if !has_auto {
@@ -232,6 +235,8 @@ struct Item {
     area: [(u32, u32); 2],
     /// The contributions to the tracks of each side.
     contrib: [[f32; 3]; 2],
+    /// The item is a subgrid: it takes the tracks of this grid for its rows, for its columns (`subgrid.rs`).
+    sub: [bool; 2],
 }
 
 /// What is known about the lines of one side while the places are read.
@@ -261,6 +266,11 @@ impl Lines<'_> {
                 }
                 let mut hits = self.names.iter().filter(|(n, _)| *n == &**name);
                 let found = if *k > 0 { hits.nth(*k as usize - 1) } else { hits.collect::<Vec<_>>().into_iter().rev().nth((-*k) as usize - 1) };
+                // The lines that a parent grid gives have the names of its areas, with `-start` and `-end`.
+                let edge = || self.names.iter().find(|(n, _)| n.strip_prefix(&**name) == Some(if end { "-end" } else { "-start" })).map(|h| h.1);
+                if found.is_none() && *k == 1 && let Some(l) = edge() {
+                    return Some(l);
+                }
                 // A line that is not there: the lines of the implicit grid all have this name.
                 Some(found.map_or(if *k > 0 { self.explicit + 1 + k } else { 1 + k }, |h| h.1))
             }
@@ -892,6 +902,9 @@ struct Setup {
     /// The names of the explicit lines and the implicit tracks before the explicit ones. Kept only for the probed container.
     names: [Vec<(String, i32)>; 2],
     before: [usize; 2],
+    gaps: [f32; 2],
+    /// With a subgrid in the grid: the names of the lines, with those that the areas make.
+    lines: [Vec<(String, i32)>; 2],
 }
 
 static AUTO_LINE: Line = Line::Auto;
@@ -916,7 +929,9 @@ fn setup(cx: &mut Cx, node: NodeId, avail: [Option<f32>; 2]) -> Setup {
         Value::Length(_) => resolve(cx, style.get(p), base).unwrap_or(0.0).clamp(0.0, MAX_PX),
         _ => 0.0,
     };
-    let gaps = [gap(Property::RowGap, avail[0]), gap(Property::ColumnGap, avail[1])];
+    let mut gaps = [gap(Property::RowGap, avail[0]), gap(Property::ColumnGap, avail[1])];
+    let given = cx.subs.of(node);
+    let side = |a: usize| given.as_ref().and_then(|g| g.sides[a].as_ref());
     let parts = |p: Property| match style.get(p) {
         Value::Grid(i) => match tree.styles.grid(i) {
             Grid::Tracks(parts) => parts.as_slice(),
@@ -924,7 +939,7 @@ fn setup(cx: &mut Cx, node: NodeId, avail: [Option<f32>; 2]) -> Setup {
         },
         _ => &[],
     };
-    let templates = [expand(parts(Property::GridTemplateRows), avail[0], gaps[0]), expand(parts(Property::GridTemplateColumns), avail[1], gaps[1])];
+    let mut templates = [expand(parts(Property::GridTemplateRows), avail[0], gaps[0]), expand(parts(Property::GridTemplateColumns), avail[1], gaps[1])];
     let areas = match style.get(Property::GridTemplateAreas) {
         Value::Grid(i) => match tree.styles.grid(i) {
             Grid::Areas(a) => Some(a),
@@ -932,7 +947,16 @@ fn setup(cx: &mut Cx, node: NodeId, avail: [Option<f32>; 2]) -> Setup {
         },
         _ => None,
     };
-    let explicit = [templates[0].defs.len().max(areas.map_or(0, |a| a.rows as usize)), templates[1].defs.len().max(areas.map_or(0, |a| a.columns as usize))];
+    let mut explicit = [templates[0].defs.len().max(areas.map_or(0, |a| a.rows as usize)), templates[1].defs.len().max(areas.map_or(0, |a| a.columns as usize))];
+    for a in 0..2 {
+        if let Some(side) = side(a) {
+            templates[a] = subgrid::template(parts([Property::GridTemplateRows, Property::GridTemplateColumns][a]), side);
+            explicit[a] = side.count;
+            if !matches!(style.get([Property::RowGap, Property::ColumnGap][a]), Value::Length(_)) {
+                gaps[a] = side.gap;
+            }
+        }
+    }
     let lines = [Lines { explicit: explicit[0] as i32, names: &templates[0].names, areas }, Lines { explicit: explicit[1] as i32, names: &templates[1].names, areas }];
     let autos: [Vec<Def>; 2] = [Property::GridAutoRows, Property::GridAutoColumns].map(|p| {
         let a = usize::from(p == Property::GridAutoColumns);
@@ -949,7 +973,19 @@ fn setup(cx: &mut Cx, node: NodeId, avail: [Option<f32>; 2]) -> Setup {
     }
     let Value::Number(flow) = style.get(Property::GridAutoFlow) else { unreachable!("grid-auto-flow is a number") };
     let flow = flow as u32;
-    let (lo, n) = place(&mut items, explicit, usize::from(flow & FLOW_COLUMN as u32 != 0), flow & FLOW_DENSE as u32 != 0);
+    for a in 0..2 {
+        if side(a).is_some() {
+            items.iter_mut().for_each(|it| subgrid::keep_inside(&mut it.place[a], explicit[a]));
+        }
+    }
+    let (lo, mut n) = place(&mut items, explicit, usize::from(flow & FLOW_COLUMN as u32 != 0), flow & FLOW_DENSE as u32 != 0);
+    for a in 0..2 {
+        if side(a).is_some() && n[a] > explicit[a] {
+            n[a] = explicit[a];
+            let last = n[a] as u32;
+            items.iter_mut().for_each(|it| it.area[a] = (it.area[a].0.min(last - 1), it.area[a].1.min(last)));
+        }
+    }
 
     let mut defs: [Vec<Def>; 2] = [Vec::new(), Vec::new()];
     let mut lead: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
@@ -1001,7 +1037,16 @@ fn setup(cx: &mut Cx, node: NodeId, avail: [Option<f32>; 2]) -> Setup {
     let probed = cx.probe == Some(node);
     let before = [(1 - lo[0]) as usize, (1 - lo[1]) as usize];
     let names = if probed { [0, 1].map(|a| templates[a].names.iter().map(|&(n, l)| (n.to_string(), l)).collect()) } else { Default::default() };
-    Setup { items, statics, defs, lead, collapsed, names, before }
+    let lines = if items.iter().any(|it| it.sub != [false; 2]) {
+        [0, 1].map(|a| {
+            let named = templates[a].names.iter().map(|&(n, l)| (n.to_string(), l));
+            let of_areas = areas.iter().flat_map(|x| &x.names).flat_map(|(n, b)| [(format!("{n}-start"), b[a * 2] as i32), (format!("{n}-end"), b[a * 2 + 1] as i32)]);
+            named.chain(of_areas).collect()
+        })
+    } else {
+        Default::default()
+    };
+    Setup { items, statics, defs, lead, collapsed, names, before, gaps, lines }
 }
 
 /// The items of the container, in the order of the document, and the absolute children that are not in a run of text.
@@ -1020,7 +1065,7 @@ fn collect(cx: &Cx, node: NodeId, lines: &[Lines; 2]) -> (Vec<Item>, Vec<NodeId>
                     Value::Number(n) => n.clamp(-1e9, 1e9) as i32,
                     _ => 0,
                 };
-                items.push(Item { node: b, run: None, order, number, place, area: [(0, 0); 2], contrib: [[0.0; 3]; 2] });
+                items.push(Item { node: b, run: None, order, number, place, area: [(0, 0); 2], contrib: [[0.0; 3]; 2], sub: subgrid::sides(cx, tree.style(b)) });
             }
             Child::Lines(first, last) => {
                 // A run of text is an item, unless it is only spaces that go away. Its absolute boxes go on the lines.
@@ -1030,7 +1075,7 @@ fn collect(cx: &Cx, node: NodeId, lines: &[Lines; 2]) -> (Vec<Item>, Vec<NodeId>
                     at = if n == last { None } else { tree.box_next(n) };
                 }
                 if real {
-                    items.push(Item { node, run: Some((first, last)), order: 0, number: 0, place: [auto; 2], area: [(0, 0); 2], contrib: [[0.0; 3]; 2] });
+                    items.push(Item { node, run: Some((first, last)), order: 0, number: 0, place: [auto; 2], area: [(0, 0); 2], contrib: [[0.0; 3]; 2], sub: [false; 2] });
                 } else {
                     let mut at = Some(first);
                     while let Some(n) = at {
@@ -1057,17 +1102,17 @@ fn fit_width(cx: &mut Cx, node: NodeId, area_w: f32, how: Align) -> (f32, f32, f
     let margin = |cx: &Cx, p| resolve(cx, style.get(p), Some(area_w));
     let (ml, mr) = (margin(cx, Property::MarginLeft), margin(cx, Property::MarginRight));
     let (l0, r0) = (ml.unwrap_or(0.0), mr.unwrap_or(0.0));
-    let fixed = resolve(cx, style.get(Property::Width), Some(area_w)).is_some();
+    let fixed = style.get(Property::Width) != Value::Keyword(Keyword::Auto);
     let w = if fixed || (how == Align::Stretch && ml.is_some() && mr.is_some()) {
-        widths(cx, style, area_w, bp).0
+        widths(cx, node, style, area_w, bp).0
     } else {
         // Fit the content: its max-content width, but between its min-content width and the room.
         let (min, max) = intrinsic::sizes(cx, node);
         let mut w = max.min(min.max((area_w - l0 - r0 - bp).max(0.0)));
-        if let Some(hi) = resolve(cx, style.get(Property::MaxWidth), Some(area_w)).map(content) {
+        if let Some(hi) = block::wide(cx, node, style.get(Property::MaxWidth), Some(area_w), area_w).map(content) {
             w = w.min(hi);
         }
-        if let Some(lo) = resolve(cx, style.get(Property::MinWidth), Some(area_w)).map(content) {
+        if let Some(lo) = block::wide(cx, node, style.get(Property::MinWidth), Some(area_w), area_w).map(content) {
             w = w.max(lo);
         }
         w
@@ -1080,6 +1125,14 @@ fn fit_width(cx: &mut Cx, node: NodeId, area_w: f32, how: Align) -> (f32, f32, f
         (Some(_), Some(_)) => (l0, free * shift_of(how)),
     };
     (w, left, area_w - w - bp - left - shift, shift)
+}
+
+/// The same for a subgrid of columns: it always fills its area.
+fn sub_width(cx: &Cx, node: NodeId, area_w: f32) -> (f32, f32, f32, f32) {
+    let style = cx.tree.style(node);
+    let (first, last) = subgrid::edges(cx, node, 1, area_w);
+    let margin = |p| resolve(cx, style.get(p), Some(area_w)).unwrap_or(0.0);
+    ((area_w - first - last).max(0.0), margin(Property::MarginLeft), margin(Property::MarginRight), 0.0)
 }
 
 /// How much of the free room goes before the box.
@@ -1237,14 +1290,16 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
     let (justify_items, align_items) = (align(style.get(Property::JustifyItems), Align::Stretch), align_y(style.get(Property::AlignItems), Align::Stretch));
 
     // 1. The columns.
-    for it in g.items.iter_mut() {
-        if needs(&g.defs[1], it, 1, true) {
-            it.contrib[1] = column_contrib(cx, it);
-        }
-    }
-    let cols = size_tracks(&g.defs[1], &g.lead[1], &g.items, 1, Mode::Fixed(space.width), stretches(justify));
-    let free = space.width - cols.iter().sum::<f32>() - g.lead[1].iter().sum::<f32>();
-    let col_at = positions(&cols, &g.lead[1], &g.collapsed[1], free, justify);
+    let given = cx.subs.of(node);
+    let fixed = |a: usize| given.as_ref().and_then(|g| g.sides[a].as_ref()?.tracks.clone());
+    let across = fixed(1).unwrap_or_else(|| {
+        let n = subgrid::columns(cx, &mut g, true);
+        let sizes = size_tracks(&g.defs[1], &g.lead[1], &g.items, 1, Mode::Fixed(space.width), stretches(justify));
+        g.items.truncate(n);
+        let free = space.width - sizes.iter().sum::<f32>() - g.lead[1].iter().sum::<f32>();
+        subgrid::Tracks { at: positions(&sizes, &g.lead[1], &g.collapsed[1], free, justify), sizes }
+    });
+    let (cols, col_at) = (&across.sizes, &across.at);
 
     // 2. Each item at the width of its columns, in a list of its own. The height of the rows is not known yet.
     let mut tmp = cx.spare.pop().unwrap_or_default();
@@ -1254,7 +1309,10 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
     // The baseline groups: for each row, the biggest distance from the top margin edge to the shared baseline and from it to the
     // bottom margin edge, for the first baselines and for the last ones. Empty if no item is aligned by baseline.
     let mut groups = Groups::new();
-    for (it, l) in g.items.iter_mut().zip(lays.iter_mut()) {
+    // The items of the subgrids of rows.
+    let mut deep: Vec<Item> = Vec::new();
+    let mut items = std::mem::take(&mut g.items);
+    for (it, l) in items.iter_mut().zip(lays.iter_mut()) {
         let (s, e) = (it.area[1].0 as usize, it.area[1].1 as usize);
         let area_w = col_at[e - 1] + cols[e - 1] - col_at[s];
         let before = cx.waiting;
@@ -1278,8 +1336,13 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
                 cx.number = it.number;
             }
             let how = align(style.get(Property::JustifySelf), justify_items);
-            let (w, ml, mr, shift) = fit_width(cx, it.node, area_w, how);
+            let (w, ml, mr, shift) = if it.sub[1] { sub_width(cx, it.node, area_w) } else { fit_width(cx, it.node, area_w, how) };
+            let sub = it.sub != [false; 2];
+            let old = if sub { subgrid::give(cx, &g, it, [None, Some(&across)], area_w) } else { None };
             let done = cx.lay_item(it.node, Space { width: area_w, height: None }, (w, ml, mr), None, &mut l.laid);
+            if sub {
+                cx.subs.given = old;
+            }
             (l.h, l.mt, l.mb, l.base, l.w, l.ml, l.mr) = (done.height, done.margin_top, done.margin_bottom, done.baseline, w, ml, mr);
             l.x += ml + shift;
         }
@@ -1289,11 +1352,16 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
         // An item that scrolls has no automatic minimum height.
         let least = if it.run.is_none() && matches!(tree.overflow(it.node).1, Keyword::Hidden | Keyword::Scroll | Keyword::Auto) { 0.0 } else { h };
         it.contrib[0] = [h, h, least];
-        l.how = if it.run.is_some() { align_items } else { align_y(style.get(Property::AlignSelf), align_items) };
+        if it.sub[0] {
+            subgrid::rows(cx, &g, it, area_w, &mut deep);
+            it.contrib[0] = [0.0; 3];
+        }
+        l.how = if it.run.is_some() { align_items } else if it.sub[0] { Align::Stretch } else { align_y(style.get(Property::AlignSelf), align_items) };
         if matches!(l.how, Align::First | Align::Last) {
             join(cx, it, l, style, area_w, &mut groups, g.lead[0].len());
         }
     }
+    g.items = items;
     if !groups.is_empty() {
         // An item aligned by baseline asks for the room that its group needs: its own size and the shift to the shared baseline.
         for (it, l) in g.items.iter_mut().zip(&lays).filter(|(_, l)| l.kind != 0) {
@@ -1302,6 +1370,13 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
             it.contrib[0] = it.contrib[0].map(|c| c + extra);
         }
     }
+
+    if given.as_ref().is_some_and(|g| g.sides[0].is_some()) {
+        cx.subs.wants.clear();
+        cx.subs.wants.extend(g.items.iter().chain(&deep).map(|it| (it.area[0], it.contrib[0])));
+    }
+    let own = g.items.len();
+    g.items.append(&mut deep);
 
     // 3. The rows. With no height, each row is as high as its items; a `min-height` that is more makes the room known.
     let mut room = space.height;
@@ -1318,12 +1393,18 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
             rows = size_tracks(&g.defs[0], &g.lead[0], &g.items, 0, Mode::Fixed(min), stretch_rows);
         }
     }
-    let total = run_height(&rows) + gutters;
+    let mut total = run_height(&rows) + gutters;
+    g.items.truncate(own);
     if cx.probe == Some(node) {
         cx.tracks = Some(crate::fragment::Tracks { sizes: [rows.clone(), cols.clone()], before: g.before, names: std::mem::take(&mut g.names) });
     }
     let free = room.map_or(0.0, |h| h - total);
     let row_at = positions(&rows, &g.lead[0], &g.collapsed[0], free, align_content);
+    let down = fixed(0).unwrap_or(subgrid::Tracks { at: row_at, sizes: rows });
+    let (rows, row_at) = (&down.sizes, &down.at);
+    if given.as_ref().is_some_and(|g| g.sides[0].as_ref().is_some_and(|s| s.tracks.is_some())) {
+        total = row_at.last().zip(rows.last()).map_or(0.0, |(a, s)| a + s);
+    }
 
     // 4. Each item in its area. An item that stretches, and has boxes inside, is laid out again at its height.
     // The item that gives the baseline of the container: in the first row, one aligned by baseline, else the first.
@@ -1351,7 +1432,9 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
             let stretch = how == Align::Stretch && height == Value::Keyword(Keyword::Auto) && mt.is_some() && mb.is_some();
             let percent = matches!(height, Value::Length(Length::Percent(_) | Length::Calc(_)));
             let target = (area_h - t0 - b0 - bpv).max(0.0);
-            let again = if stretch && (area_h - t0 - b0 - l.h).abs() > 0.01 {
+            let again = if it.sub[0] {
+                Some(Some(target))
+            } else if stretch && (area_h - t0 - b0 - l.h).abs() > 0.01 {
                 if tree.doc.flat_children(it.node).any(|c| matches!(tree.doc.data(c), bare_html::dom::NodeData::Element { .. })) {
                     Some(Some(target))
                 } else {
@@ -1380,7 +1463,12 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
                 if let Some(laid) = l.laid.take() {
                     memo::keep(&mut cx.memo, &laid, &cx.out[l.frag..l.end as usize]);
                 }
+                let sub = it.sub != [false; 2];
+                let old = if sub { subgrid::give(cx, &g, it, [Some(&down), Some(&across)], l.area_w) } else { None };
                 let done = cx.lay_item(it.node, Space { width: l.area_w, height: Some(area_h) }, (l.w, l.ml, l.mr), tall, &mut None);
+                if sub {
+                    cx.subs.given = old;
+                }
                 (l.frag, l.end, l.waited, l.h, l.base) = (done.fragment, cx.out.len() as u32, cx.waiting - before, done.height, done.baseline);
             }
             let free = area_h - l.h - t0 - b0;
@@ -1434,11 +1522,7 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
 /// The min-content and max-content widths of the content box of a grid container.
 pub(crate) fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     let mut g = setup(cx, node, [None, None]);
-    for it in g.items.iter_mut() {
-        if needs(&g.defs[1], it, 1, false) {
-            it.contrib[1] = column_contrib(cx, it);
-        }
-    }
+    subgrid::columns(cx, &mut g, false);
     let gutters: f32 = g.lead[1].iter().sum();
     let total = |mode| size_tracks(&g.defs[1], &g.lead[1], &g.items, 1, mode, false).iter().sum::<f32>() + gutters;
     (total(Mode::Min), total(Mode::Max))

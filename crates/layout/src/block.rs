@@ -44,6 +44,7 @@ use crate::boxes::{Child, Kind};
 use crate::fragment::{self, Fragment, Rect};
 use crate::{Cx, inline, intrinsic};
 use bare_css::cascade::ComputedStyle;
+use bare_css::rare::groups;
 use bare_css::values::{Keyword, Length, Property, Value};
 use bare_html::dom::NodeId;
 use std::collections::HashMap;
@@ -138,6 +139,45 @@ pub fn resolve(cx: &Cx, v: Value, base: Option<f32>) -> Option<f32> {
     px.map(|px| px.clamp(-MAX_PX, MAX_PX))
 }
 
+/// The size of the picture of a replaced element.
+pub fn natural(cx: &Cx, node: NodeId) -> Option<(f32, f32)> {
+    cx.tree.doc.image(node).map(|&(w, h, _)| {
+        let k = cx.tree.style(node).zoom();
+        let (w, h) = (w as f32 * k, h as f32 * k);
+        if cx.flow.vertical() { (h, w) } else { (w, h) }
+    })
+}
+
+/// `resolve` for a width that can be `min-content`, `max-content` or `fit-content`: the size of the content, for the box that `box-sizing` names.
+/// `cb`: the width of the containing block.
+#[inline(always)]
+pub fn wide(cx: &mut Cx, node: NodeId, v: Value, base: Option<f32>, cb: f32) -> Option<f32> {
+    match v {
+        Value::Keyword(k @ (Keyword::MinContent | Keyword::MaxContent | Keyword::FitContent)) => Some(content_width(cx, node, k, cb)),
+        // `auto` and `none`.
+        Value::Keyword(_) => None,
+        _ => resolve(cx, v, base),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn content_width(cx: &mut Cx, node: NodeId, k: Keyword, cb: f32) -> f32 {
+    let style = cx.tree.style(node);
+    let (border, padding) = border_padding(cx, style, cb);
+    let bp = border.horizontal() + padding.horizontal();
+    let (min, max) = intrinsic::sizes(cx, node);
+    let w = match k {
+        Keyword::MinContent => min,
+        Keyword::MaxContent => max,
+        _ => {
+            let margin = |p| resolve(cx, style.get(p), Some(cb)).unwrap_or(0.0);
+            max.min(min.max(cb - margin(Property::MarginLeft) - margin(Property::MarginRight) - bp))
+        }
+    };
+    if style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox) { w + bp } else { w }
+}
+
 /// The four sides of something: margins, borders or padding.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Sides {
@@ -167,14 +207,22 @@ pub fn border_padding(cx: &Cx, style: &ComputedStyle, cb_width: f32) -> (Sides, 
 
 /// Does this block make its own block formatting context? Then the margins of its children do not collapse with its own.
 pub fn own_context(cx: &Cx, node: NodeId) -> bool {
+    owns_context(cx, node, cx.tree.overflow(node).0)
+}
+
+/// `own_context` for a caller that knows the `overflow-x`.
+fn owns_context(cx: &Cx, node: NodeId, overflow: Keyword) -> bool {
+    if matches!(overflow, Keyword::Hidden | Keyword::Scroll | Keyword::Auto) {
+        return true;
+    }
+    let style = cx.tree.style(node);
+    if matches!(style.get(Property::Display), Value::Keyword(Keyword::Table | Keyword::TableCell | Keyword::TableCaption | Keyword::Flex | Keyword::Grid | Keyword::FlowRoot)) {
+        return true;
+    }
     if matches!(cx.tree.kind(node), Kind::Atomic | Kind::Float | Kind::OutOfFlow) || Some(node) == cx.tree.root() || cx.tree.is_flex_or_grid(cx.tree.box_parent(node)) {
         return true;
     }
-    cx.tree.scrolls(node)
-        || matches!(
-        cx.tree.style(node).get(Property::Display),
-        Value::Keyword(Keyword::Table | Keyword::TableCell | Keyword::TableCaption | Keyword::Flex | Keyword::Grid | Keyword::FlowRoot)
-    )
+    cx.flows.is_some() && crate::flow::differs(cx, node) || style.has(groups::LAYOUT) && crate::columns::own_context(cx.tree.styles, style)
 }
 
 /// What lays out the content of a block container: its formatting context.
@@ -281,6 +329,11 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     {
         k.forget(node);
     }
+    if cx.flows.is_some()
+        && let Some(done) = crate::flow::sized(cx, node, space, forced, tall, sides)
+    {
+        return done;
+    }
     let style = cx.tree.style(node);
     // A form control that has no size of its own in the style sheet: the size of its content when `auto` (`controls.rs`).
     let control = crate::controls::of(&cx.tree, node);
@@ -299,9 +352,12 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     };
     let (width, margin_left, margin_right) = match &plan {
         Some(p) => p.widths(cx, forced, space.width, bp.horizontal()),
-        None => forced.unwrap_or_else(|| widths_or(cx, style, space.width, bp.horizontal(), own.map(|s| s.0).or_else(|| cx.tree.doc.image(node).map(|&(w, h, _)| {
-            resolve(cx, style.get(Property::Height), space.height).filter(|_| h > 0).map_or(w as f32, |height| height * w as f32 / h as f32)
-        })).or_else(|| ratio_width(cx, style, space.height, space.width)))),
+        None => forced.unwrap_or_else(|| {
+            let auto = own.map(|s| s.0).or_else(|| natural(cx, node).map(|(w, h)| {
+            resolve(cx, style.get(Property::Height), space.height).filter(|_| h > 0.0).map_or(w, |height| height * w / h)
+        })).or_else(|| ratio_width(cx, style, space.height, space.width));
+            widths_or(cx, node, style, space.width, bp.horizontal(), auto)
+        }),
     };
     let margin = |p| resolve(cx, style.get(p), Some(space.width)).unwrap_or(0.0);
     let (margin_top, margin_bottom) = (margin(Property::MarginTop), margin(Property::MarginBottom));
@@ -318,15 +374,15 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         Value::Number(r) if height.is_none() && plan.is_none() && sides.is_none() => Some(content((width + if border_box { bp.horizontal() } else { 0.0 }) / r)),
         _ => None,
     };
-    let height = height.or(by_ratio).or_else(|| cx.tree.doc.image(node).filter(|&&(w, _, _)| w > 0).map(|&(w, h, _)| width * h as f32 / w as f32));
+    let height = height.or(by_ratio).or_else(|| natural(cx, node).filter(|&(w, _)| w > 0.0).map(|(w, h)| width * h / w));
     let min = resolve(cx, style.get(Property::MinHeight), space.height).map_or(0.0, content);
     let max = resolve(cx, style.get(Property::MaxHeight), space.height).map(content);
     let clamp = |h: f32| max.map_or(h, |m| h.min(m)).max(min);
 
-    let own = own_context(cx, node);
+    let (ox, oy) = cx.tree.overflow(node);
+    let own = owns_context(cx, node, ox);
     let top_open = !own && bp.top == 0.0;
     let bottom_open = !own && bp.bottom == 0.0 && height.is_none();
-    let (ox, oy) = cx.tree.overflow(node);
     // The scrollbars: (right, bottom). They take room inside the content box. `scroll` always has one. `auto` has one
     // only if the content does not fit, so the layout below runs again when it does not. In a layout that runs again,
     // the boxes inside keep what they found the first time: else each level of `auto` boxes would double the work.
@@ -339,7 +395,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     bars.0 |= reserve;
     let mut retry = (auto.0 || auto.1) && !reserve;
     cx.scrolls += retry as u32;
-    if retry && cx.again > 0 && let Some(&known) = cx.bars.get(&(node.index() as u32)) {
+    // In vertical text the known ones are for the page, not for this flow.
+    if retry && cx.again > 0 && !cx.flow.vertical() && let Some(&known) = cx.bars.get(&(node.index() as u32)) {
         bars = known;
         retry = false;
     }
@@ -372,6 +429,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
             cx.depth += 1;
             // Flex, grid and table containers are their own BFC, so `top_open` is false for them.
             let kids = match context(cx, node) {
+                Context::Flow if style.has(groups::LAYOUT) => crate::columns::flow(cx, node, inner, top_open, bp, here, stop, next, (inner.height, max.unwrap_or(f32::INFINITY))),
                 Context::Flow => children(cx, node, inner, top_open, bp.top, bp.left, here, stop, next),
                 Context::Flex => crate::flex::layout(cx, node, inner, bp, (min, max.unwrap_or(f32::INFINITY))),
                 Context::Grid => crate::grid::layout(cx, node, inner, bp),
@@ -379,7 +437,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
                 Context::Table => crate::table::layout(cx, node, Space { height: space.height, ..inner }, bp, plan.as_ref().expect("a table has a plan")),
             };
             cx.depth -= 1;
-            kids
+            if style.has(groups::LAYOUT) && crate::columns::size_contained(cx.tree.styles, style).1 { Kids { y: crate::columns::placeholder(cx.tree.styles, style, Property::ContainIntrinsicHeight), open: false, bottom: Strut::default(), baseline: None, ..kids } } else { kids }
         } else {
             Kids { y: 0.0, top: Strut::default(), bottom: Strut::default(), open: top_open, baseline: None, top_y: here.y }
         };
@@ -593,9 +651,12 @@ fn absolute(cx: &mut Cx, node: NodeId, sx: f32, sy: f32, cb: Rect) {
     let (border, padding) = border_padding(cx, style, cb.w);
     let (bp_x, bp_y) = (border.horizontal() + padding.horizontal(), border.vertical() + padding.vertical());
     let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
+    let content = |v: f32| if border_box { (v - bp_x).max(0.0) } else { v };
+    let lo = wide(cx, node, style.get(Property::MinWidth), Some(cb.w), cb.w).map_or(0.0, content);
+    let hi = wide(cx, node, style.get(Property::MaxWidth), Some(cb.w), cb.w).map_or(f32::INFINITY, content);
+    let fixed = wide(cx, node, style.get(Property::Width), Some(cb.w), cb.w).map(content);
     let get = |p, base: f32| resolve(cx, style.get(p), Some(base));
     let size = |p, base: f32, bp: f32| get(p, base).map(|v| if border_box { (v - bp).max(0.0) } else { v });
-    let (lo, hi) = (size(Property::MinWidth, cb.w, bp_x).unwrap_or(0.0), size(Property::MaxWidth, cb.w, bp_x).unwrap_or(f32::INFINITY));
     // Percent margins are of the width of the containing block, on all four sides.
     let (mx, my) = ((get(Property::MarginLeft, cb.w), get(Property::MarginRight, cb.w)), (get(Property::MarginTop, cb.w), get(Property::MarginBottom, cb.w)));
     let (left, right) = (get(Property::Left, cb.w), get(Property::Right, cb.w));
@@ -605,7 +666,7 @@ fn absolute(cx: &mut Cx, node: NodeId, sx: f32, sy: f32, cb: Rect) {
         let (min, max) = intrinsic::sizes(cx, node);
         max.min(min.max(room)).min(hi).max(lo)
     };
-    let width = size(Property::Width, cb.w, bp_x).map(|w| w.min(hi).max(lo));
+    let width = fixed.map(|w| w.min(hi).max(lo));
     let (x, w, ml, mr) = axis(cx, cb.w, left, right, width, mx, bp_x, sx, shrink);
     // `max-width` or `min-width` changed the width: solve again with it, so `auto` margins centre the box (CSS 2.1, 10.4).
     let (x, w, ml, mr) = if w.min(hi).max(lo) == w { (x, w, ml, mr) } else { axis(cx, cb.w, left, right, Some(w.min(hi).max(lo)), mx, bp_x, sx, shrink) };
@@ -709,8 +770,8 @@ pub(crate) fn solve_margins(ml: Option<f32>, mr: Option<f32>, cb: f32, bp: f32, 
 
 /// The content width and the left and right margins of a block (CSS 2.1, 10.3.3, with `box-sizing`, `min-width` and
 /// `max-width`). `bp`: the borders and padding of both sides.
-pub fn widths(cx: &Cx, style: &ComputedStyle, cb: f32, bp: f32) -> (f32, f32, f32) {
-    widths_or(cx, style, cb, bp, None)
+pub fn widths(cx: &mut Cx, node: NodeId, style: &ComputedStyle, cb: f32, bp: f32) -> (f32, f32, f32) {
+    widths_or(cx, node, style, cb, bp, None)
 }
 
 /// The content width of a box with `width: auto`, a definite `height` and an `aspect-ratio` (CSS Sizing 4, 5.1): an `<svg>`
@@ -727,19 +788,19 @@ pub(crate) fn ratio_width(cx: &Cx, style: &ComputedStyle, cb_height: Option<f32>
 
 /// `widths`, with `auto`: the width of a box that is not as wide as its container when `width` is `auto` (a form
 /// control, `controls.rs`). `None` is the block rule: fill the container.
-pub fn widths_or(cx: &Cx, style: &ComputedStyle, cb: f32, bp: f32, auto: Option<f32>) -> (f32, f32, f32) {
+pub fn widths_or(cx: &mut Cx, node: NodeId, style: &ComputedStyle, cb: f32, bp: f32, auto: Option<f32>) -> (f32, f32, f32) {
     let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
     let content = |v: f32| if border_box { (v - bp).max(0.0) } else { v };
     let ml = resolve(cx, style.get(Property::MarginLeft), Some(cb));
     let mr = resolve(cx, style.get(Property::MarginRight), Some(cb));
     let solve = |width: Option<f32>| solve_margins(ml, mr, cb, bp, width);
-    let (mut w, mut l, mut r) = solve(resolve(cx, style.get(Property::Width), Some(cb)).map(content).or(auto));
-    if let Some(max) = resolve(cx, style.get(Property::MaxWidth), Some(cb)).map(content)
+    let (mut w, mut l, mut r) = solve(wide(cx, node, style.get(Property::Width), Some(cb), cb).map(content).or(auto));
+    if let Some(max) = wide(cx, node, style.get(Property::MaxWidth), Some(cb), cb).map(content)
         && w > max
     {
         (w, l, r) = solve(Some(max));
     }
-    if let Some(min) = resolve(cx, style.get(Property::MinWidth), Some(cb)).map(content)
+    if let Some(min) = wide(cx, node, style.get(Property::MinWidth), Some(cb), cb).map(content)
         && w < min
     {
         (w, l, r) = solve(Some(min));
@@ -766,6 +827,15 @@ pub(crate) struct Kids {
 
 impl Kids {
     /// The result of a layout that is its own BFC: the height of the content box, and its first baseline from its top.
+    /// The bottom of the content with the last margin.
+    pub(crate) fn bottom(&self) -> f32 {
+        self.y + self.bottom.sum()
+    }
+
+    pub(crate) fn baseline(&self) -> Option<f32> {
+        self.baseline
+    }
+
     pub(crate) fn of(height: f32, baseline: Option<f32>) -> Kids {
         Kids { y: height, top: Strut::default(), bottom: Strut::default(), open: false, baseline, top_y: 0.0 }
     }
@@ -776,7 +846,7 @@ impl Kids {
 /// border and padding. `here`: where the content box starts in the BFC (see `Pos`).
 /// `stop`: stop after the child that ends below this, from the top of the content box (see `sized`).
 #[allow(clippy::too_many_arguments)]
-fn children(cx: &mut Cx, node: NodeId, space: Space, top_open: bool, dy: f32, dx: f32, here: Pos, stop: f32, from: crate::keep::Next) -> Kids {
+pub(crate) fn children(cx: &mut Cx, node: NodeId, space: Space, top_open: bool, dy: f32, dx: f32, here: Pos, stop: f32, from: crate::keep::Next) -> Kids {
     // A stable block: its block children are stable too, and may come from the last layout (`keep.rs`).
     let stable = from != crate::keep::Next::No;
     let mut cursor = cx.cursor(from);
@@ -891,7 +961,7 @@ fn avoid_floats(cx: &mut Cx, node: NodeId, space: Space, pos: Pos) -> (Option<(f
     if own_context(cx, node) {
         let (border, padding) = border_padding(cx, style, space.width);
         let bp = border.horizontal() + padding.horizontal();
-        let (w, _, _) = widths(cx, style, space.width, bp);
+        let (w, _, _) = widths(cx, node, style, space.width, bp);
         // The margins as they are written: `widths` gives a fixed width an over-constrained right margin that fills the line.
         let margin = |p| resolve(cx, style.get(p), Some(space.width)).unwrap_or(0.0);
         let (ml, mr) = (margin(Property::MarginLeft), margin(Property::MarginRight));
@@ -979,7 +1049,7 @@ pub(crate) mod tests {
         layout.fragments.iter().find(|f| f.node == node).unwrap_or_else(|| panic!("no fragment for {id}")).rect
     }
 
-    fn find(doc: &Document, id: &str) -> NodeId {
+    pub fn find(doc: &Document, id: &str) -> NodeId {
         let mut stack = vec![doc.root()];
         while let Some(n) = stack.pop() {
             if doc.attr(n, Atom::ID) == Some(id) {

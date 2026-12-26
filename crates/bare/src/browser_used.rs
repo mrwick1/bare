@@ -522,6 +522,7 @@ fn parts_text(styles: &Styles, parts: &[Part]) -> String {
     let mut out: Vec<String> = Vec::with_capacity(parts.len());
     for part in parts {
         out.push(match part {
+            Part::Subgrid => "subgrid".into(),
             Part::Names(names) => format!("[{}]", names.join(" ")),
             Part::Track(t) => track_text(styles, t),
             Part::Repeat(count, inner) => {
@@ -574,18 +575,18 @@ pub(crate) fn grid_text(styles: &Styles, g: &Grid) -> String {
         // `transform` is written by `computed_transform`, with the box.
         Grid::Transform(_) => "none".to_string(),
         // The specified places, not the used pixels (a gap: Chrome gives `50px 25px`).
-        Grid::Origin(bare_css::transform::Func::Translate(x, y)) => [x, y].map(|l| match *l {
+        Grid::Origin(o) => o.0[..if o.0[2] == Length::Px(0.0) { 2 } else { 3 }].iter().map(|l| match *l {
             Length::Percent(p) => format!("{}%", num(p)),
             Length::Px(p) => format!("{}px", num(p)),
             _ => "0px".to_string(),
-        }).join(" "),
-        Grid::Origin(_) => "50% 50%".to_string(),
+        }).collect::<Vec<_>>().join(" "),
         // `box-shadow` is written by `Snap::text`, with the color of the element for `currentcolor`.
         Grid::Shadows(_) => "none".to_string(),
         // A gradient is written by `Snap::text`.
         Grid::Gradient(_) => "none".to_string(),
         // `stroke-dasharray` is written by `computed_dash`.
         Grid::Dash(_) => "none".to_string(),
+        Grid::Rare(r) => bare_css::rare::text(&r.0, None, &|_| "none".to_string()),
     }
 }
 

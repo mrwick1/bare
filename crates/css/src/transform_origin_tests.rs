@@ -18,7 +18,7 @@ fn read(value: &str) -> Option<Value> {
     assert_eq!(out[0].property, Property::TransformOrigin);
     Some(match out[0].value {
         Value::Grid(i) => {
-            let Grid::Origin(Func::Translate(x, y)) = &side.grids[i as usize] else { panic!("not an origin") };
+            let Grid::Origin(crate::grid::Origin([x, y, _])) = &side.grids[i as usize] else { panic!("not an origin") };
             Value::Grid(((place(*x) as u32) << 16) | place(*y) as u32)
         }
         v => v,
@@ -87,7 +87,7 @@ fn the_cascade_keeps_it_and_the_default_is_the_center() {
     let of = |id| st.style(find(&doc, id)).unwrap().picture(Property::TransformOrigin);
     let origin = |v: Value| match v {
         Value::Grid(i) => match st.grid(i) {
-            Grid::Origin(Func::Translate(x, y)) => (*x, *y),
+            Grid::Origin(crate::grid::Origin([x, y, _])) => (*x, *y),
             g => panic!("{g:?}"),
         },
         v => panic!("{v:?}"),

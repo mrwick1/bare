@@ -43,6 +43,8 @@ pub enum Face {
     Serif,
     /// Noto Serif Bold: the same, with `font-weight` 600 or more.
     SerifBold,
+    /// Only in layout: letters that stand one below the other (`text-orientation: upright`). Each takes the height of a line.
+    Upright,
 }
 
 impl Face {
@@ -53,6 +55,7 @@ impl Face {
             (Keyword::Monospace, true) => Face::MonoBold,
             (Keyword::Serif, false) => Face::Serif,
             (Keyword::Serif, true) => Face::SerifBold,
+            (Keyword::Upright, _) => Face::Upright,
             (_, false) => Face::Sans,
             (_, true) => Face::SansBold,
         }
@@ -68,7 +71,9 @@ impl Face {
 
     /// The width of a space. A tab goes to the next stop of 8 of them.
     pub fn space(self) -> Units {
-        if self.is_mono() {
+        if self == Face::Upright {
+            STANDING
+        } else if self.is_mono() {
             LETTER
         } else {
             260
@@ -77,15 +82,20 @@ impl Face {
     }
 
     /// The advances of the letters 0 to 127.
-    fn ascii(self) -> &'static [u16; 128] {
+    pub(crate) fn ascii(self) -> &'static [u16; 128] {
         match self {
+            Face::Mono | Face::MonoBold => &[LETTER as u16; 128],
             Face::SansBold => &advances::BOLD_ASCII,
             Face::Serif => &advances::SERIF_ASCII,
             Face::SerifBold => &advances::SERIF_BOLD_ASCII,
+            Face::Upright => &[STANDING as u16; 128],
             _ => &advances::REGULAR_ASCII,
         }
     }
 }
+
+/// The advance down of a letter that stands in vertical text: the ascent and the descent of the font.
+pub const STANDING: Units = 1362;
 
 /// The biggest font size, in pixels. Chrome has the same limit (`kMaximumAllowedFontSize`).
 pub const MAX_SIZE: f32 = 10_000.0;
@@ -170,6 +180,9 @@ pub fn lu(px: f32) -> f32 {
 /// Noto Sans has the letters of its table. The others have the width that they have in Noto Sans Mono: 0.6 em, 0 or 1 em. (Paint draws the
 /// arrows, math signs and shapes that Noto Sans lacks with the Noto Sans Mono glyph.)
 pub fn width_of(face: Face, c: char) -> Units {
+    if face == Face::Upright {
+        return if has_width(c) { STANDING } else { 0 };
+    }
     match raw_width_of(face, c) {
         MALAYALAM => malayalam_width_of(face, c),
         w => w,
@@ -179,7 +192,7 @@ pub fn width_of(face: Face, c: char) -> Units {
 /// `raw_width_of` gives this for a Malayalam letter: its width needs the shaper.
 const MALAYALAM: Units = Units::MAX;
 
-/// `width_of`, but `MALAYALAM` for a Malayalam letter.
+/// `width_of`, but `MALAYALAM` for a Malayalam letter. Not for `Face::Upright`.
 #[inline(always)]
 fn raw_width_of(face: Face, c: char) -> Units {
     let cp = c as u32;
@@ -238,6 +251,9 @@ pub fn width(face: Face, text: &str) -> Units {
     if text.is_ascii() {
         return ascii_width(face, text.as_bytes());
     }
+    if face == Face::Upright {
+        return text.chars().map(|c| width_of(face, c)).sum();
+    }
     let mut sum: Units = 0;
     for c in text.chars() {
         match raw_width_of(face, c) {
@@ -285,6 +301,16 @@ pub fn ascii_width(face: Face, text: &[u8]) -> Units {
 /// `letter-spacing` and `word-spacing` of a style, in pixels. `spaced`: `Styles::spaced`, false for most pages.
 pub fn spacing(spaced: bool, style: &ComputedStyle) -> (f32, f32) {
     if spaced { (style.px(Property::LetterSpacing), style.px(Property::WordSpacing)) } else { (0.0, 0.0) }
+}
+
+/// The distance between two tab stops, in pixels (`tab-size`: 8 spaces, or a length).
+pub fn tab(style: &ComputedStyle, m: &Metrics, (letter, word): (f32, f32)) -> f32 {
+    let count = match if style.has(bare_css::rare::groups::TAB) { style.pictures().find(Property::TabSize) } else { None } {
+        Some(Value::Length(bare_css::values::Length::Px(x))) => return x,
+        Some(Value::Number(n)) => n,
+        _ => 8.0,
+    };
+    m.px(m.face.space()) * count + count * (letter + word)
 }
 
 /// The width that `letter-spacing` and `word-spacing` add to a piece of text: `letter` after each letter (also the last one,

@@ -13,7 +13,7 @@
 //!
 //! Left out:
 //! - `calc()` inside a track size: the declaration is dropped.
-//! - `subgrid` and `masonry`: the declaration is dropped.
+//! - `masonry`: the declaration is dropped.
 //! - The `grid` shorthand. (`grid-template` reads `rows / columns`, `none` and the form with area strings.)
 //! - `grid-template-areas` also does not read `repeat()`, as nothing does.
 
@@ -67,7 +67,7 @@ pub(crate) fn len_tag(l: Length) -> u8 {
 
 pub(crate) fn len_value(l: Length) -> f32 {
     match l {
-        Length::Px(x) | Length::Percent(x) | Length::Em(x) | Length::Rem(x) | Length::Vw(x) | Length::Vh(x) | Length::Vmin(x) | Length::Vmax(x) => x,
+        Length::Px(x) | Length::Percent(x) | Length::Em(x) | Length::Rem(x) | Length::Vw(x) | Length::Vh(x) | Length::Vmin(x) | Length::Vmax(x) | Length::Cqw(x) | Length::Cqh(x) | Length::Cqmin(x) | Length::Cqmax(x) => x,
         Length::Calc(_) => 0.0,
     }
 }
@@ -94,6 +94,8 @@ pub enum Part {
     /// `[a b]`: names for the line at this place.
     Names(Box<[Box<str>]>),
     Track(Track),
+    /// `subgrid`: the tracks of the parent grid. It is the first part, and after it each `Names` is for the next line.
+    Subgrid,
     /// `repeat(count, ...)`. Inside are only `Names` and `Track`.
     Repeat(Count, Vec<Part>),
 }
@@ -130,14 +132,29 @@ pub enum Grid {
     Motion(crate::motion::Motion),
     /// `transform` that is not a plain move (`transform.rs`). Shares this table for the same reason.
     Transform(Vec<crate::transform::Func>),
-    /// `transform-origin`: a `Func::Translate` of the x and the y (a length or a percent of the border box). `center` is a keyword, not this.
-    Origin(crate::transform::Func),
+    /// `transform-origin`: the x, the y (a length or a percent of the border box) and the z. `center` is a keyword, not this.
+    Origin(Origin),
     /// `box-shadow`, in the order of the page: the first one paints on top.
     Shadows(Vec<Shadow>),
     /// `linear-gradient()` and the other gradients of `background-image` (`gradient.rs`). The box keeps `Grid` small.
     Gradient(Box<crate::gradient::Gradient>),
     /// `stroke-dasharray`: the lengths of the dashes and the gaps, `px` after the cascade.
     Dash(Dash),
+    /// A list of the properties of `rare.rs`.
+    Rare(crate::rare::Rare),
+}
+
+/// The place of `Grid::Origin`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Origin(pub [Length; 3]);
+
+// The numbers come from the parser, so they are never NaN: `==` is a good equality.
+impl Eq for Origin {}
+
+impl Hash for Origin {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.0.map(|l| (len_tag(l), len_value(l).to_bits())).hash(h);
+    }
 }
 
 /// The list of `Grid::Dash`.
@@ -194,21 +211,23 @@ impl Grid {
                         bound(&mut t.max, f);
                     }
                     Part::Repeat(_, inner) => parts(inner, f),
-                    Part::Names(_) => {}
+                    Part::Names(_) | Part::Subgrid => {}
                 }
             }
         }
         match self {
             Grid::Tracks(list) => parts(list, f),
             Grid::Transform(list) => {
-                for step in list {
-                    if let crate::transform::Func::Translate(x, y) = step {
-                        (*x, *y) = (f(*x), f(*y));
-                    }
-                }
+                list.iter_mut().for_each(|step| step.map_lengths(f));
             }
-            Grid::Origin(crate::transform::Func::Translate(x, y)) => (*x, *y) = (f(*x), f(*y)),
+            Grid::Origin(o) => o.0.iter_mut().for_each(|l| *l = f(*l)),
             Grid::Gradient(gradient) => gradient.map_lengths(f),
+            Grid::Rare(rare) => rare.0.iter_mut().for_each(|a| {
+                // Only the corners of a box come here: two lengths. The picture pass computes the other lists (`Rare::compute`).
+                if let crate::rare::Atom::Len(l) = a {
+                    *l = f(*l);
+                }
+            }),
             Grid::Dash(Dash(list)) => list.iter_mut().for_each(|l| *l = f(*l)),
             Grid::Shadows(list) => {
                 for s in list {
@@ -260,6 +279,10 @@ pub fn text(g: &Grid) -> Option<String> {
             Length::Vh(x) => (x, "vh"),
             Length::Vmin(x) => (x, "vmin"),
             Length::Vmax(x) => (x, "vmax"),
+            Length::Cqw(x) => (x, "cqw"),
+            Length::Cqh(x) => (x, "cqh"),
+            Length::Cqmin(x) => (x, "cqmin"),
+            Length::Cqmax(x) => (x, "cqmax"),
             Length::Calc(_) => return None,
         };
         Some(format!("{x}{u}"))
@@ -278,6 +301,7 @@ pub fn text(g: &Grid) -> Option<String> {
         let mut out = Vec::with_capacity(list.len());
         for p in list {
             out.push(match p {
+                Part::Subgrid => "subgrid".into(),
                 Part::Names(n) => format!("[{}]", n.join(" ")),
                 Part::Track(t) => match (t.min, t.max) {
                     (a, b) if a == b => bound(a)?,
@@ -357,11 +381,11 @@ pub fn declaration(name: &str, value: &str, important: bool, side: &mut Side, ou
         _ => longhands(name)?,
     };
     if let Some(w) = wide(text) {
-        out.extend(list.iter().map(|&property| Declared { property, value: w, important, mirror: false }));
+        out.extend(list.iter().map(|&property| Declared { property, value: w, important, mirror: 0 }));
         return Some(true);
     }
     let start = out.len();
-    let mut emit = |property, value| out.push(Declared { property, value, important, mirror: false });
+    let mut emit = |property, value| out.push(Declared { property, value, important, mirror: 0 });
     let ok = read(name, text, side, &mut emit);
     if !ok {
         out.truncate(start);
@@ -496,6 +520,11 @@ fn template(tokens: &[Token]) -> Option<Option<Grid>> {
     {
         return Some(None);
     }
+    if let [Token::Ident(w), rest @ ..] = tokens
+        && w.eq_ignore_ascii_case("subgrid")
+    {
+        return sub_names(rest).map(|names| Some(Grid::Tracks(std::iter::once(Part::Subgrid).chain(names).collect())));
+    }
     let mut at = 0;
     let (parts, auto) = track_list(tokens, &mut at, false)?;
     // An auto repeat needs all the other tracks to be fixed.
@@ -503,6 +532,30 @@ fn template(tokens: &[Token]) -> Option<Option<Grid>> {
         return None;
     }
     (at == tokens.len() && parts.iter().any(|p| !matches!(p, Part::Names(_)))).then_some(Some(Grid::Tracks(parts)))
+}
+
+/// The names after `subgrid`: one list for each line, also in a `repeat()`.
+fn sub_names(mut tokens: &[Token]) -> Option<Vec<Part>> {
+    let mut parts = Vec::new();
+    let mut auto = false;
+    while let Some(first) = tokens.first() {
+        let end = tokens.iter().position(|t| *t == if *first == Token::OpenSquare { Token::CloseSquare } else { Token::CloseParen })?;
+        match first {
+            Token::OpenSquare => parts.extend(track_list(&tokens[..=end], &mut 0, false)?.0),
+            Token::Function(f) if f.eq_ignore_ascii_case("repeat") => {
+                let count = match tokens.get(1)? {
+                    Token::Number { value, is_int: true } if *value >= 1.0 => Count::Times(value.min(MAX_TRACKS as f32) as u32),
+                    Token::Ident(w) if w.eq_ignore_ascii_case("auto-fill") && !std::mem::replace(&mut auto, true) => Count::Fill,
+                    _ => return None,
+                };
+                let inner = tokens.get(3..end).filter(|l| l.first() == Some(&Token::OpenSquare) && tokens[2] == Token::Comma)?;
+                parts.push(Part::Repeat(count, sub_names(inner)?));
+            }
+            _ => return None,
+        }
+        tokens = &tokens[end + 1..];
+    }
+    Some(parts)
 }
 
 /// The rows of the areas form of `grid-template`: `[names]? "string" size? [names]?`, again and again. Gives the row tracks
@@ -624,6 +677,7 @@ fn fixed_only(parts: &[Part]) -> bool {
         // A length at the start (`minmax(100px, 1fr)` is fixed), or at the end with no flexible start.
         Part::Track(t) => matches!(t.min, Bound::Len(_)) || (matches!(t.max, Bound::Len(_)) && !matches!(t.min, Bound::Fr(_) | Bound::Fit(_))),
         Part::Repeat(_, inner) => fixed_only(inner),
+        Part::Subgrid => false,
     })
 }
 
@@ -817,7 +871,7 @@ mod tests {
         assert_eq!(tracks("1in 2em"), Some(vec![t(px(96.0), px(96.0)), t(Bound::Len(Length::Em(2.0)), Bound::Len(Length::Em(2.0)))]));
         let (out, _) = read("grid-template-columns", "none");
         assert_eq!(out, vec![(Property::GridTemplateColumns, Value::Keyword(Keyword::None))]);
-        for bad in ["", "1", "-1px", "-1fr", "minmax(1fr, 2px)", "minmax(1px)", "fit-content(1fr)", "fit-content(auto)", "repeat(0, 1px)", "repeat(2)", "calc(1px + 1%)", "subgrid", "none 1px", "[a]", "1px 2px 3", "minmax(1px, 2px", "repeat(auto-fill, 1fr)", "repeat(auto-fill, auto)", "repeat(auto-fill, 1px) repeat(auto-fit, 1px)", "1fr repeat(auto-fill, 1px)", "repeat(2, repeat(2, 1px))", "repeat(2, [a])"] {
+        for bad in ["", "1", "-1px", "-1fr", "minmax(1fr, 2px)", "minmax(1px)", "fit-content(1fr)", "fit-content(auto)", "repeat(0, 1px)", "repeat(2)", "calc(1px + 1%)", "subgrid 1px", "subgrid repeat(auto-fit, [a])", "none 1px", "[a]", "1px 2px 3", "minmax(1px, 2px", "repeat(auto-fill, 1fr)", "repeat(auto-fill, auto)", "repeat(auto-fill, 1px) repeat(auto-fit, 1px)", "1fr repeat(auto-fill, 1px)", "repeat(2, repeat(2, 1px))", "repeat(2, [a])"] {
             assert_eq!(tracks(bad), None, "{bad}");
         }
     }

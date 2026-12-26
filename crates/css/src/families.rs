@@ -208,10 +208,10 @@ struct ListRef {
     names: Box<[Name]>,
 }
 
-/// The built-in face of a `font-family` value: `Monospace`, `Serif` or `SansSerif`. It needs no table.
+/// The built-in face of a `font-family` value: `Monospace`, `Serif`, `SansSerif`, or `Upright` for the letters of vertical text (`flow.rs`). It needs no table.
 pub fn generic(v: Value) -> Keyword {
     match v {
-        Value::Keyword(k @ (Keyword::Monospace | Keyword::Serif)) => k,
+        Value::Keyword(k @ (Keyword::Monospace | Keyword::Serif | Keyword::Upright)) => k,
         Value::Number(n) => match n as u32 & 3 {
             2 => Keyword::Monospace,
             1 => Keyword::Serif,

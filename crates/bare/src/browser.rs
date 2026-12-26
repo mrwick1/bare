@@ -1171,6 +1171,10 @@ impl<'p, E: Eng> bare_js_api::Host<E::Vm> for Dom<E> {
     fn lazy_member<'s>(&self, s: &mut bare_js_api::Scope<'s, E::Vm>, object: bare_js_api::Local<'s>, what: bare_js_api::Lazy<'_>) -> Result<(), bare_js_api::Error<'s>> {
         let it = s.engine();
         let Val::Object(owner) = E::kind(bare_js_api::Engine::raw(it, object)) else { return Ok(()) };
+        match crate::browser_style::lazy(self, it, owner, what) {
+            Ok(false) => {}
+            r => return r.map(|_| ()).map_err(|e| it.api_err(e)),
+        }
         let r = match what {
             bare_js_api::Lazy::Name(n) => crate::browser_handlers::lazy_key(self, it, owner, n),
             bare_js_api::Lazy::All => crate::browser_handlers::lazy_all(self, it, owner),

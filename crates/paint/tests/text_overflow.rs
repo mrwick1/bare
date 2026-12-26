@@ -46,3 +46,13 @@ fn clip_and_a_visible_box_keep_the_whole_text() {
 fn a_line_that_fits_has_no_ellipsis() {
     assert_eq!(shown("overflow: hidden; white-space: nowrap; text-overflow: ellipsis", "short"), "short");
 }
+
+#[test]
+fn text_in_a_link_or_a_span_of_the_line_gets_the_ellipsis_too() {
+    const CUT: &str = "overflow: hidden; white-space: nowrap; text-overflow: ellipsis";
+    let direct = shown(CUT, LONG);
+    assert_eq!(shown(CUT, &format!("<a>{LONG}</a>")), direct);
+    assert_eq!(shown(CUT, &format!("<span><a>{LONG}</a></span> <b>more</b>")), direct);
+    // The line of a block in the box is not a line of the box.
+    assert_eq!(shown(CUT, &format!("<div>{LONG}</div>")), LONG);
+}

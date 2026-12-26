@@ -131,9 +131,6 @@ pub type Tile = ((u32, u32), (i32, i32), (bool, bool));
 pub fn geometry(set: &Pictures, p: Props, image: (u32, u32), area: IRect, natural: bool) -> Option<Tile> {
     let (iw, ih) = (image.0 as f32, image.1 as f32);
     let (aw, ah) = ((area.x1 - area.x0) as f32, (area.y1 - area.y0) as f32);
-    if iw < 1.0 || ih < 1.0 {
-        return None;
-    }
     // A length against `base`; `None` for `auto`.
     let len = |v: Value, base: f32| match v {
         Value::Length(Length::Px(x)) => Some(x),
@@ -144,26 +141,14 @@ pub fn geometry(set: &Pictures, p: Props, image: (u32, u32), area: IRect, natura
         }
         _ => None,
     };
-    let get = |p: Property| set[p as usize - Property::CORE];
+    let get = |p: Property| set.get(p);
     let (sx, sy) = (get(p.size[0]), get(p.size[1]));
-    let (w, h) = match sx {
-        Value::Keyword(k @ (Keyword::Cover | Keyword::Contain)) if natural => {
-            let (kx, ky) = (aw / iw, ah / ih);
-            let s = if k == Keyword::Cover { kx.max(ky) } else { kx.min(ky) };
-            (iw * s, ih * s)
-        }
-        _ => match (len(sx, aw), len(sy, ah)) {
-            (Some(w), Some(h)) => (w, h),
-            (Some(w), None) => (w, if natural { w * ih / iw } else { ih }),
-            (None, Some(h)) => (if natural { h * iw / ih } else { iw }, h),
-            (None, None) => (iw, ih),
-        },
+    let cover = match sx {
+        Value::Keyword(Keyword::Cover) if natural => Some(true),
+        Value::Keyword(Keyword::Contain) if natural => Some(false),
+        _ => None,
     };
-    // A gradient has no size limit of its own. The clamp keeps the pixel math inside `i32`.
-    let (tw, th) = (w.round().clamp(0.0, MAX_SIDE), h.round().clamp(0.0, MAX_SIDE));
-    if !(tw >= 1.0 && th >= 1.0) || natural && ((tw as u64) * (th as u64) > MAX_TILE || tw > 65536.0 || th > 65536.0) {
-        return None;
-    }
+    let (tw, th) = fit(cover, (len(sx, aw), len(sy, ah)), (iw, ih), (aw, ah), natural)?;
     let at = |v: Value, free: f32| len(v, free).unwrap_or(0.0).round() as i32;
     let origin = (area.x0 + at(get(p.position[0]), aw - tw), area.y0 + at(get(p.position[1]), ah - th));
     let repeat = match get(p.repeat) {
@@ -173,6 +158,29 @@ pub fn geometry(set: &Pictures, p: Props, image: (u32, u32), area: IRect, natura
         _ => (true, true),
     };
     Some(((tw as u32, th as u32), origin, repeat))
+}
+
+/// The size of a tile, in whole pixels: `cover` (true) or `contain` (false), or the two `sides` (`None` for `auto`), of a picture of `image` pixels in
+/// an area of `area` pixels. `None` when it is empty or too large to draw.
+pub(crate) fn fit(cover: Option<bool>, sides: (Option<f32>, Option<f32>), (iw, ih): (f32, f32), (aw, ah): (f32, f32), natural: bool) -> Option<(f32, f32)> {
+    if iw < 1.0 || ih < 1.0 {
+        return None;
+    }
+    let (w, h) = match (cover, sides) {
+        (Some(cover), _) => {
+            let (kx, ky) = (aw / iw, ah / ih);
+            let s = if cover { kx.max(ky) } else { kx.min(ky) };
+            (iw * s, ih * s)
+        }
+        (_, (Some(w), Some(h))) => (w, h),
+        (_, (Some(w), None)) => (w, if natural { w * ih / iw } else { ih }),
+        (_, (None, Some(h))) => (if natural { h * iw / ih } else { iw }, h),
+        _ => (iw, ih),
+    };
+    // A gradient has no size limit of its own. The clamp keeps the pixel math inside `i32`.
+    let (tw, th) = (w.round().clamp(0.0, MAX_SIDE), h.round().clamp(0.0, MAX_SIDE));
+    let small = !natural || (tw as u64) * (th as u64) <= MAX_TILE && tw <= 65536.0 && th <= 65536.0;
+    (tw >= 1.0 && th >= 1.0 && small).then_some((tw, th))
 }
 
 impl Canvas<'_> {

@@ -156,9 +156,9 @@ fn text_and_a_clip_go_with_the_turn() {
 }
 
 #[test]
-fn a_matrix_that_cannot_be_undone_paints_as_before() {
+fn a_matrix_that_cannot_be_undone_paints_nothing() {
     let (c, _) = page(&box_with("transform: scale(0)")).paint();
-    assert_eq!(at(&c, 60, 60), RED);
+    assert_eq!(at(&c, 60, 60), WHITE);
 }
 
 #[test]

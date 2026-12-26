@@ -182,7 +182,7 @@ fn main() {
             "sel" => {
                 let mut doc = bare_html::tree::parse("");
                 let rules = parse_stylesheet(&text);
-                walk(&rules, &mut |r| sink += parse_selector_list_in(r.prelude, &mut doc, Mode::Document).map_or(0, |l| l.len()));
+                walk(&rules, &mut |r| sink += parse_selector_list_in(&r.prelude, &mut doc, Mode::Document).map_or(0, |l| l.len()));
             }
             "decl" => {
                 let rules = parse_stylesheet(&text);

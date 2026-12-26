@@ -16,6 +16,8 @@ pub struct Hints {
     table: Option<Atom>,
     svg: Option<Atom>,
     shapes: [Option<Atom>; 9],
+    /// The elements that hold what other elements use: like a `g`, they keep a style for what is in them.
+    holders: [Option<Atom>; 6],
     fonts: [Option<Atom>; 3],
     view_box: Option<Atom>,
     fill: Option<Atom>,
@@ -36,6 +38,7 @@ pub struct Hints {
     align: Option<Atom>,
     valign: Option<Atom>,
     nowrap: Option<Atom>,
+    bgcolor: Option<Atom>,
     quirks: bool,
 }
 
@@ -55,6 +58,7 @@ impl Hints {
             table,
             svg,
             shapes: ["g", "path", "line", "polyline", "polygon", "rect", "circle", "ellipse", "text"].map(|n| svg.and_then(|_| a(n))),
+            holders: ["defs", "marker", "mask", "clipPath", "linearGradient", "radialGradient"].map(|n| svg.and_then(|_| a(n))),
             fonts: ["font-size", "font-family", "font-weight"].map(|n| svg.and_then(|_| a(n))),
             view_box: svg.and_then(|_| a("viewBox")),
             fill: svg.and_then(|_| a("fill")),
@@ -75,6 +79,7 @@ impl Hints {
             align: a("align"),
             valign: a("valign"),
             nowrap: a("nowrap"),
+            bgcolor: a("bgcolor"),
             quirks: !doc.children(doc.root()).any(|n| matches!(doc.data(n), NodeData::Doctype(_))),
         })
     }
@@ -105,15 +110,22 @@ impl Hints {
                 out.push_str(&format!("vertical-align:{v};"));
             }
         };
+        let color = |out: &mut String| {
+            if let Some(c) = attr(self.bgcolor, node).and_then(legacy_color) {
+                out.push_str(&format!("background-color:{c};"));
+            }
+        };
         // The shapes of an SVG have no box: paint draws them from their attributes. A `g` keeps a style, for the shapes in it, and has nothing to show.
-        // Only the children of an `svg` or a `g` need the hint: a box with `display: none` gets no style for its children.
-        let hidden = self.svg.is_some() && Some(name) != self.shapes[0] && doc.parent(node).is_some_and(|p| matches!(*doc.data(p), NodeData::Element { name: n, .. } if Some(n) == self.svg || Some(n) == self.shapes[0]));
+        // Only the children of an `svg`, a `g` or a holder need the hint: a box with `display: none` gets no style for its children.
+        let holds = |n: Atom| Some(n) == self.shapes[0] || self.holders.contains(&Some(n));
+        let hidden = self.svg.is_some() && !holds(name) && doc.parent(node).is_some_and(|p| matches!(*doc.data(p), NodeData::Element { name: n, .. } if Some(n) == self.svg || holds(n)));
         if Some(name) == self.svg {
             self.svg_size(doc, node, &mut out);
             self.paint(doc, node, &mut out);
         } else if self.svg.is_some() && self.shapes.contains(&Some(name)) {
             self.paint(doc, node, &mut out);
         } else if Some(name) == self.table {
+            color(&mut out);
             size(&mut out, "width", attr(self.width, node));
             size(&mut out, "height", attr(self.height, node));
             if let Some(v) = attr(self.spacing, node).and_then(number) {
@@ -136,6 +148,7 @@ impl Hints {
                 out.push_str("text-align:start;");
             }
         } else if Some(name) == self.td || Some(name) == self.th {
+            color(&mut out);
             size(&mut out, "width", attr(self.width, node));
             size(&mut out, "height", attr(self.height, node));
             align(&mut out, attr(self.align, node));
@@ -154,6 +167,7 @@ impl Hints {
                 }
             }
         } else if Some(name) == self.tr || self.group.contains(&Some(name)) {
+            color(&mut out);
             align(&mut out, attr(self.align, node));
             valign(&mut out, attr(self.valign, node));
         } else if self.col.contains(&Some(name)) {
@@ -239,6 +253,16 @@ impl Hints {
     }
 }
 
+/// The CSS color of a `bgcolor`: a name, or 3 or 6 hex digits with or without the `#`. The other old forms give no color (a gap).
+fn legacy_color(v: &str) -> Option<String> {
+    let v = v.trim();
+    let hex = v.strip_prefix('#').unwrap_or(v);
+    if matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("#{hex}"));
+    }
+    (!v.is_empty() && !v.eq_ignore_ascii_case("transparent") && v.bytes().all(|b| b.is_ascii_alphabetic())).then(|| v.to_string())
+}
+
 /// A whole number at the start of an attribute value (`"3"`, `" 12px"`): `None` if there is none.
 fn number(v: &str) -> Option<u32> {
     let v = v.trim_start();
@@ -284,6 +308,14 @@ mod tests {
             stack.extend(doc.children(n));
         }
         panic!("no element {id}")
+    }
+
+    #[test]
+    fn bgcolor_colors_a_table_a_row_and_a_cell() {
+        assert_eq!(hint("<table id=t bgcolor=#ff6600>", "t").unwrap(), "background-color:#ff6600;");
+        assert_eq!(hint("<table><tr id=r bgcolor=ff6600><td>", "r").unwrap(), "background-color:#ff6600;");
+        assert_eq!(hint("<table><tr><td id=c bgcolor=Red>", "c").unwrap(), "background-color:Red;");
+        assert_eq!(hint("<table><tr><td id=c bgcolor='red;color:blue'>", "c"), None);
     }
 
     #[test]
@@ -360,6 +392,8 @@ mod tests {
         // Children of an `svg` or a `g` have no box, except a `g`.
         assert_eq!(h("<svg><g id=s fill=red>"), "fill:red;");
         assert_eq!(h("<svg><g><text id=s>"), "display:none;");
+        assert_eq!(h("<svg><defs id=s>"), "");
+        assert_eq!(h("<svg><defs><marker><path id=s>"), "display:none;");
         // A page with no `<table>` and no `<svg>` has no hints.
         assert!(Hints::new(&parse("<p id=s>")).is_none());
     }

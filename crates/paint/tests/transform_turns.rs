@@ -141,8 +141,8 @@ fn the_identity_and_a_plain_move_make_no_bitmap() {
 }
 
 #[test]
-fn a_matrix_that_only_moves_or_cannot_be_undone_is_not_a_turn() {
-    for style in ["transform: translate(10px, 5px)", "transform: scale(1)", "transform: rotate(0deg)", "transform: scale(0)"] {
+fn a_matrix_that_only_moves_is_not_a_turn() {
+    for style in ["transform: translate(10px, 5px)", "transform: scale(1)", "transform: rotate(0deg)"] {
         assert!(page(&box_with(style)).layout.turns.is_empty(), "{style}");
     }
 }

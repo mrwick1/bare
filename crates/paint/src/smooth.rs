@@ -20,7 +20,7 @@ fn lerp(p: u32, q: u32, t: u32) -> u32 {
 }
 
 /// `p` times `k` of 255 (each channel, rounded).
-fn scale(p: u32, k: u32) -> u32 {
+pub(crate) fn scale(p: u32, k: u32) -> u32 {
     let rb = (p & LANES) * k + 0x0080_0080;
     let ag = ((p >> 8) & LANES) * k + 0x0080_0080;
     let rb = ((rb + ((rb >> 8) & LANES)) >> 8) & LANES;
@@ -28,16 +28,31 @@ fn scale(p: u32, k: u32) -> u32 {
     rb | ag
 }
 
-fn take(st: &mut State, n: usize, fill: u32) -> Vec<u32> {
+pub(crate) fn take(st: &mut State, n: usize, fill: u32) -> Vec<u32> {
     let mut v = st.spare.pop().unwrap_or_default();
     v.clear();
     v.resize(n, fill);
     v
 }
 
+/// `map` is a box drawn over white, and `black` the same box over black. Make `map` its premultiplied pixels with their alpha: the alpha comes from the
+/// difference, and the color over black is right as it is. A color is never over its alpha.
+pub(crate) fn alpha(map: &mut [u32], black: &[u32]) {
+    for (p, &k) in map.iter_mut().zip(black) {
+        let o = *p;
+        if o == k {
+            continue;
+        }
+        let d = |s: u32| ((o >> s) & 255).saturating_sub((k >> s) & 255);
+        let a = 255 - ((d(16) + d(8) + d(0)) / 3).min(255);
+        let c = |s: u32| ((k >> s) & 255).min(a) << s;
+        *p = a << 24 | c(16) | c(8) | c(0);
+    }
+}
+
 /// Draw `body`, the items of the box `r` (page pixels), on `canvas` under the matrix `m`. `clip` and `bounds` are as for `turned`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: [f32; 6], off: (i32, i32), clip: IRect, bounds: IRect) {
+pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_css::transform::Mat, off: (i32, i32), clip: IRect, bounds: IRect) {
     let Some(inv) = bare_css::transform::invert(m) else { return };
     // The bitmap has one clear pixel all around.
     let (w, h) = ((r.x1 - r.x0) as usize + 2, (r.y1 - r.y0) as usize + 2);
@@ -51,17 +66,7 @@ pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRec
         *px = sub.pixels.into_vec();
     }
     let [(_, mut map), (_, black)] = both;
-    // The alpha from the difference, and the color over black as it is. A color is never over its alpha.
-    for (p, &k) in map.iter_mut().zip(&black) {
-        let o = *p;
-        if o == k {
-            continue;
-        }
-        let d = |s: u32| ((o >> s) & 255).saturating_sub((k >> s) & 255);
-        let a = 255 - ((d(16) + d(8) + d(0)) / 3).min(255);
-        let c = |s: u32| ((k >> s) & 255).min(a) << s;
-        *p = a << 24 | c(16) | c(8) | c(0);
-    }
+    alpha(&mut map, &black);
     st.spare.push(black);
     map[..w].fill(0);
     map[(h - 1) * w..].fill(0);
@@ -79,11 +84,33 @@ pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRec
         let (x, y) = (x + 0.5 - px, y + 0.5 - py);
         (inv[0] * x + inv[2] * y + inv[4] - r.x0 as f32 + 0.5, inv[1] * x + inv[3] * y + inv[5] - r.y0 as f32 + 0.5)
     };
+    let flat = bare_css::transform::is_flat(&m);
     // A point is `1 + u` pixels in from the left edge of the padded bitmap (`u` from -1). Only a point that is in the bitmap is drawn.
     let (wf, hf) = (w as f32 - 1.0, h as f32 - 1.0);
     for y in reach.y0..reach.y1 {
         let (mut u, mut v) = at(reach.x0 as f32, y as f32);
         let row = &mut canvas.pixels[y as usize * cw..(y as usize + 1) * cw];
+        if !flat {
+            // Far things are small: a division for each pixel.
+            for x in reach.x0..reach.x1 {
+                let (sx, sy) = (x as f32 + 0.5 - px, y as f32 + 0.5 - py);
+                let k = inv[6] * sx + inv[7] * sy + inv[8];
+                if k <= 0.0 {
+                    continue;
+                }
+                let u = (inv[0] * sx + inv[2] * sy + inv[4]) / k - r.x0 as f32 + 0.5;
+                let v = (inv[1] * sx + inv[3] * sy + inv[5]) / k - r.y0 as f32 + 0.5;
+                if u >= 0.0 && u < wf && v >= 0.0 && v < hf {
+                    let (iu, iv) = (u as usize, v as usize);
+                    let i = iv * w + iu;
+                    let tu = ((u - iu as f32) * 256.0) as u32;
+                    let s = lerp(lerp(map[i], map[i + 1], tu), lerp(map[i + w], map[i + w + 1], tu), ((v - iv as f32) * 256.0) as u32);
+                    let d = &mut row[x as usize];
+                    *d = s + scale(*d, 255 - (s >> 24));
+                }
+            }
+            continue;
+        }
         for d in &mut row[reach.x0 as usize..reach.x1 as usize] {
             // `u` and `v` are 0 or more for a point that is inside, and the whole part is the pixel (no `floor`: it is a call).
             if u >= 0.0 && u < wf && v >= 0.0 && v < hf {

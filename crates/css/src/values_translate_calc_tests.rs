@@ -1,24 +1,41 @@
 //! `translate` with `calc()` in a list of two or three parts, as Tailwind v4 writes it (`translate: calc(var(--spacing) * 5) 0`).
-use crate::values::{parse_declaration, Length, Property, Side, Value};
+use crate::grid::Grid;
+use crate::rare::Atom;
+use crate::values::{Length, Property, Side, Value, parse_declaration};
 
-fn translate(value: &str) -> Vec<(Property, Value)> {
-    let mut out = Vec::new();
-    parse_declaration("translate", value, false, &mut Side::default(), &mut out);
-    out.into_iter().map(|d| (d.property, d.value)).collect()
+/// The parts of the value, or nothing for a value that is not good.
+fn translate(value: &str) -> Vec<Atom> {
+    let (mut out, mut side) = (Vec::new(), Side::default());
+    parse_declaration("translate", value, false, &mut side, &mut out);
+    match out[..] {
+        [] => Vec::new(),
+        [d] => {
+            assert_eq!(d.property, Property::Translate);
+            match d.value {
+                Value::Grid(i) => match &side.grids[i as usize] {
+                    Grid::Rare(r) => r.0.clone(),
+                    g => panic!("{g:?}"),
+                },
+                Value::Length(Length::Calc(i)) => vec![Atom::Calc(vec![side.calcs[i as usize]])],
+                Value::Length(l) => vec![Atom::Len(l)],
+                v => panic!("{v:?}"),
+            }
+        }
+        _ => panic!("{out:?}"),
+    }
 }
 
 #[test]
 fn a_calc_part_in_a_list_is_good() {
-    let x = translate("calc(4px*5)")[0];
-    let zero = (Property::TranslateY, Value::Length(Length::Px(0.0)));
+    let px = |x: f32| Atom::Len(Length::Px(x));
+    assert_eq!(translate("calc(4px*5)"), [px(20.0)]);
     for v in ["calc(4px*5) 0", "calc(4px * 5) 0", "calc( 4px * 5 )  0px", "calc(4px * 5) 0 0"] {
-        assert_eq!(translate(v), vec![x, zero], "{v}");
+        let l = translate(v);
+        assert_eq!((l[0].px(0.0), l[1].px(0.0)), (Some(20.0), Some(0.0)), "{v}");
     }
-    let y = translate("calc(2px * 5)")[0].1;
-    assert_eq!(translate("0 calc(2px * 5)"), vec![(Property::TranslateX, Value::Length(Length::Px(0.0))), (Property::TranslateY, y)]);
+    assert_eq!(translate("0 calc(2px * 5)")[1].px(0.0), Some(10.0));
     let mixed = translate("calc(1px + 2%) calc(3px + 4%)");
-    assert_eq!(mixed.len(), 2);
-    assert!(matches!(mixed[0].1, Value::Length(Length::Calc(_))) && matches!(mixed[1].1, Value::Length(Length::Calc(_))), "{mixed:?}");
+    assert_eq!((mixed[0].px(100.0), mixed[1].px(100.0)), (Some(3.0), Some(7.0)));
 }
 
 #[test]

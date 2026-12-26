@@ -47,10 +47,10 @@ use crate::tokenizer::{Token, Tokens, tokenize};
 /// and back, but made when we build the program, so it costs nothing when it runs.
 macro_rules! properties {
     ($($variant:ident => $name:literal,)* ; $($pic:ident => $pic_name:literal,)*) => {
-        /// A property that we know. `repr(u8)`: it is one byte, and `property as usize` is its place in `Property::ALL`.
+        /// A property that we know. `repr(u16)`: `property as usize` is its place in `Property::ALL`.
         /// The cascade can keep the style of an element as an array with one place for each property.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        #[repr(u8)]
+        #[repr(u16)]
         pub enum Property {
             $($variant,)*
             $($pic,)*
@@ -72,7 +72,8 @@ macro_rules! properties {
             /// The property for a name in lowercase. `None` if we do not know it, or if it is a shorthand.
             pub fn from_name(name: &str) -> Option<Property> {
                 // `-webkit-user-select` is a legacy alias: the same property.
-                Property::from_core_name(name).or_else(|| Property::from_picture_name(name)).or_else(|| (name == "-webkit-user-select").then_some(Property::UserSelect))
+                // A shorthand has no property of its own name: it must not pay for the search of the picture names.
+                Property::from_core_name(name).or_else(|| core_shorthand(name).is_none().then(|| Property::from_picture_name(name))?).or_else(|| (name == "-webkit-user-select").then_some(Property::UserSelect))
             }
 
             /// `from_name` for the properties before `Property::CORE`. The parser asks this first: a name of a picture property costs it nothing.
@@ -85,13 +86,16 @@ macro_rules! properties {
                 }
             }
 
+            /// There are 200 of these, and a page has many names that we do not know: a sorted list, so a miss is 8 compares.
             #[cold]
             #[inline(never)]
             fn from_picture_name(name: &str) -> Option<Property> {
-                match name {
-                    $($pic_name => Some(Property::$pic),)*
-                    _ => None,
-                }
+                static SORTED: std::sync::LazyLock<Vec<(&str, Property)>> = std::sync::LazyLock::new(|| {
+                    let mut list = vec![$(($pic_name, Property::$pic),)*];
+                    list.sort_unstable_by_key(|e| e.0);
+                    list
+                });
+                SORTED.binary_search_by_key(&name, |e| e.0).ok().map(|i| SORTED[i].1)
             }
         }
     };
@@ -231,6 +235,173 @@ properties! {
     Isolation => "isolation",
     StrokeDasharray => "stroke-dasharray",
     StrokeDashoffset => "stroke-dashoffset",
+    // The table of `rare.rs`.
+    TextFillColor => "-webkit-text-fill-color",
+    TextStrokeColor => "-webkit-text-stroke-color",
+    TextStrokeWidth => "-webkit-text-stroke-width",
+    TextIndent => "text-indent",
+    TabSize => "tab-size",
+    TextAlignLast => "text-align-last",
+    TextShadow => "text-shadow",
+    TextDecorationColor => "text-decoration-color",
+    TextDecorationStyle => "text-decoration-style",
+    TextDecorationThickness => "text-decoration-thickness",
+    TextDecorationSkipInk => "text-decoration-skip-ink",
+    TextUnderlineOffset => "text-underline-offset",
+    TextUnderlinePosition => "text-underline-position",
+    TextEmphasisStyle => "text-emphasis-style",
+    TextEmphasisColor => "text-emphasis-color",
+    TextEmphasisPosition => "text-emphasis-position",
+    TextWrapMode => "text-wrap-mode",
+    TextWrapStyle => "text-wrap-style",
+    WhiteSpaceCollapse => "white-space-collapse",
+    TextCombineUpright => "text-combine-upright",
+    TextOrientation => "text-orientation",
+    TextRendering => "text-rendering",
+    WritingMode => "writing-mode",
+    UnicodeBidi => "unicode-bidi",
+    Hyphens => "hyphens",
+    HyphenateCharacter => "hyphenate-character",
+    LineBreak => "line-break",
+    ListStyleImage => "list-style-image",
+    ListStylePosition => "list-style-position",
+    Quotes => "quotes",
+    FontFeatureSettings => "font-feature-settings",
+    FontKerning => "font-kerning",
+    FontOpticalSizing => "font-optical-sizing",
+    FontPalette => "font-palette",
+    FontStretch => "font-stretch",
+    FontSynthesisWeight => "font-synthesis-weight",
+    FontSynthesisStyle => "font-synthesis-style",
+    FontSynthesisSmallCaps => "font-synthesis-small-caps",
+    FontVariantAlternates => "font-variant-alternates",
+    FontVariantCaps => "font-variant-caps",
+    FontVariantEastAsian => "font-variant-east-asian",
+    FontVariantLigatures => "font-variant-ligatures",
+    FontVariantNumeric => "font-variant-numeric",
+    FontVariantPosition => "font-variant-position",
+    FontVariationSettings => "font-variation-settings",
+    CaretColor => "caret-color",
+    AccentColor => "accent-color",
+    ColorScheme => "color-scheme",
+    MathStyle => "math-style",
+    BackgroundAttachment => "background-attachment",
+    BackgroundBlendMode => "background-blend-mode",
+    BackgroundClip => "background-clip",
+    BackgroundOrigin => "background-origin",
+    BorderImageSource => "border-image-source",
+    BorderImageSlice => "border-image-slice",
+    BorderImageWidth => "border-image-width",
+    BorderImageOutset => "border-image-outset",
+    BorderImageRepeat => "border-image-repeat",
+    OutlineColor => "outline-color",
+    OutlineStyle => "outline-style",
+    OutlineWidth => "outline-width",
+    OutlineOffset => "outline-offset",
+    ClipPath => "clip-path",
+    Filter => "filter",
+    MixBlendMode => "mix-blend-mode",
+    MaskClip => "mask-clip",
+    MaskComposite => "mask-composite",
+    MaskMode => "mask-mode",
+    MaskOrigin => "mask-origin",
+    MaskType => "mask-type",
+    ObjectPosition => "object-position",
+    ImageOrientation => "image-orientation",
+    ImageRendering => "image-rendering",
+    EmptyCells => "empty-cells",
+    PrintColorAdjust => "print-color-adjust",
+    Resize => "resize",
+    ScrollbarColor => "scrollbar-color",
+    WillChange => "will-change",
+    Perspective => "perspective",
+    PerspectiveOrigin => "perspective-origin",
+    BackfaceVisibility => "backface-visibility",
+    TransformBox => "transform-box",
+    TransformStyle => "transform-style",
+    Translate => "translate",
+    Rotate => "rotate",
+    Scale => "scale",
+    OffsetAnchor => "offset-anchor",
+    OffsetDistance => "offset-distance",
+    OffsetPath => "offset-path",
+    OffsetPosition => "offset-position",
+    OffsetRotate => "offset-rotate",
+    BreakAfter => "break-after",
+    BreakBefore => "break-before",
+    BreakInside => "break-inside",
+    ColumnCount => "column-count",
+    ColumnWidth => "column-width",
+    ColumnFill => "column-fill",
+    ColumnSpan => "column-span",
+    ColumnRuleWidth => "column-rule-width",
+    ColumnRuleStyle => "column-rule-style",
+    ColumnRuleColor => "column-rule-color",
+    Contain => "contain",
+    ContainIntrinsicWidth => "contain-intrinsic-width",
+    ContainIntrinsicHeight => "contain-intrinsic-height",
+    ContentVisibility => "content-visibility",
+    ContainerName => "container-name",
+    ContainerType => "container-type",
+    CounterIncrement => "counter-increment",
+    CounterReset => "counter-reset",
+    CounterSet => "counter-set",
+    Page => "page",
+    ShapeImageThreshold => "shape-image-threshold",
+    ShapeMargin => "shape-margin",
+    ShapeOutside => "shape-outside",
+    Zoom => "zoom",
+    ZoomUsed => "-bare-zoom",
+    OverscrollBehaviorX => "overscroll-behavior-x",
+    OverscrollBehaviorY => "overscroll-behavior-y",
+    ScrollBehavior => "scroll-behavior",
+    ScrollMarginTop => "scroll-margin-top",
+    ScrollMarginRight => "scroll-margin-right",
+    ScrollMarginBottom => "scroll-margin-bottom",
+    ScrollMarginLeft => "scroll-margin-left",
+    ScrollPaddingTop => "scroll-padding-top",
+    ScrollPaddingRight => "scroll-padding-right",
+    ScrollPaddingBottom => "scroll-padding-bottom",
+    ScrollPaddingLeft => "scroll-padding-left",
+    ScrollSnapAlign => "scroll-snap-align",
+    ScrollSnapStop => "scroll-snap-stop",
+    ScrollSnapType => "scroll-snap-type",
+    TouchAction => "touch-action",
+    ClipRule => "clip-rule",
+    ColorInterpolation => "color-interpolation",
+    ColorInterpolationFilters => "color-interpolation-filters",
+    Cx => "cx",
+    Cy => "cy",
+    R => "r",
+    Rx => "rx",
+    Ry => "ry",
+    X => "x",
+    Y => "y",
+    DominantBaseline => "dominant-baseline",
+    FillOpacity => "fill-opacity",
+    FillRule => "fill-rule",
+    FloodColor => "flood-color",
+    FloodOpacity => "flood-opacity",
+    LightingColor => "lighting-color",
+    MarkerStart => "marker-start",
+    MarkerMid => "marker-mid",
+    MarkerEnd => "marker-end",
+    PaintOrder => "paint-order",
+    ShapeRendering => "shape-rendering",
+    StopColor => "stop-color",
+    StopOpacity => "stop-opacity",
+    StrokeLinecap => "stroke-linecap",
+    StrokeLinejoin => "stroke-linejoin",
+    StrokeMiterlimit => "stroke-miterlimit",
+    StrokeOpacity => "stroke-opacity",
+    StrokeWidth => "stroke-width",
+    TextAnchor => "text-anchor",
+    VectorEffect => "vector-effect",
+    AnimationTimingFunction => "animation-timing-function",
+    AnimationDirection => "animation-direction",
+    AnimationFillMode => "animation-fill-mode",
+    AnimationPlayState => "animation-play-state",
+    AnimationComposition => "animation-composition",
 }
 
 impl Property {
@@ -251,56 +422,70 @@ impl Property {
     }
 }
 
-/// A set of properties, one bit for each: what a CSSOM declaration owns (`cascade::InputDeclaration`). Two words, as `Property::COUNT` is over 128.
+/// A set of properties, one bit for each: what a CSSOM declaration owns (`cascade::InputDeclaration`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Mask([u128; 2]);
+pub struct Mask([u128; 3]);
+
+const _: () = assert!(Property::COUNT <= 3 * 128, "a Mask has a bit for each property");
 
 impl Mask {
-    pub const NONE: Mask = Mask([0; 2]);
+    pub const NONE: Mask = Mask([0; 3]);
 
+    #[inline(always)]
     pub fn of(p: Property) -> Mask {
         let mut m = Mask::NONE;
         m.0[p as usize / 128] = 1 << (p as usize % 128);
         m
     }
 
+    #[inline(always)]
     pub fn is_empty(self) -> bool {
-        self == Mask::NONE
+        let [a, b, c] = self.0;
+        a | b | c == 0
     }
 
     pub fn count_ones(self) -> u32 {
-        self.0[0].count_ones() + self.0[1].count_ones()
+        // Nearly all masks are one property: no count of the bits then.
+        self.0.iter().map(|&w| if w & w.wrapping_sub(1) == 0 { u32::from(w != 0) } else { w.count_ones() }).sum()
     }
 }
 
 impl std::ops::BitAnd for Mask {
     type Output = Mask;
+    #[inline(always)]
     fn bitand(self, o: Mask) -> Mask {
-        Mask([self.0[0] & o.0[0], self.0[1] & o.0[1]])
+        let ([a, b, c], [x, y, z]) = (self.0, o.0);
+        Mask([a & x, b & y, c & z])
     }
 }
 
 impl std::ops::BitOr for Mask {
     type Output = Mask;
+    #[inline(always)]
     fn bitor(self, o: Mask) -> Mask {
-        Mask([self.0[0] | o.0[0], self.0[1] | o.0[1]])
+        let ([a, b, c], [x, y, z]) = (self.0, o.0);
+        Mask([a | x, b | y, c | z])
     }
 }
 
 impl std::ops::Not for Mask {
     type Output = Mask;
+    #[inline(always)]
     fn not(self) -> Mask {
-        Mask([!self.0[0], !self.0[1]])
+        let [a, b, c] = self.0;
+        Mask([!a, !b, !c])
     }
 }
 
 impl std::ops::BitAndAssign for Mask {
+    #[inline(always)]
     fn bitand_assign(&mut self, o: Mask) {
         *self = *self & o;
     }
 }
 
 impl std::ops::BitOrAssign for Mask {
+    #[inline(always)]
     fn bitor_assign(&mut self, o: Mask) {
         *self = *self | o;
     }
@@ -323,6 +508,11 @@ pub enum Length {
     /// 1% of the smaller side of the window, and of the larger side.
     Vmin(f32),
     Vmax(f32),
+    /// 1% of the width and of the height of the container (`container.rs`), and of its smaller and larger side.
+    Cqw(f32),
+    Cqh(f32),
+    Cqmin(f32),
+    Cqmax(f32),
     /// A `calc()` that mixes units, like `100% - 20px`. The number is the place of its `Linear` in a list. In a declared value
     /// that is the list that `parse_declaration` fills. In a computed value it is the list of the `Styles`: a pair of pixels and percent.
     /// A `min()`, `max()` or `clamp()` is also a `Calc`: its place holds a tree (`calc::encode`, `calc::flatten`), and the first entry has NaN pixels.
@@ -332,10 +522,11 @@ pub enum Length {
 
 /// Every word that a value can be, for all the properties. One list makes the enum, the name of each word, and the way back.
 macro_rules! keywords {
-    ($($variant:ident => $name:literal,)*) => {
+    ($($variant:ident => $name:literal,)* ; $($rare:ident => $rare_name:literal,)*) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum Keyword {
             $($variant,)*
+            $($rare,)*
         }
 
         impl Keyword {
@@ -343,7 +534,20 @@ macro_rules! keywords {
             pub fn name(self) -> &'static str {
                 match self {
                     $(Keyword::$variant => $name,)*
+                    $(Keyword::$rare => $rare_name,)*
                 }
+            }
+
+            /// The keyword for a word of the properties of `rare.rs`: `from_name` runs for each word of a style sheet and does not know these.
+            #[cold]
+            #[inline(never)]
+            pub fn from_rare_name(word: &str) -> Option<Keyword> {
+                static SORTED: std::sync::LazyLock<Vec<(&str, Keyword)>> = std::sync::LazyLock::new(|| {
+                    let mut list = vec![$(($rare_name, Keyword::$rare),)*];
+                    list.sort_unstable_by_key(|e| e.0);
+                    list
+                });
+                SORTED.binary_search_by_key(&word, |e| e.0).ok().map(|i| SORTED[i].1)
             }
 
             /// The keyword for a word in lowercase.
@@ -396,10 +600,57 @@ keywords! {
     RepeatX => "repeat-x", RepeatY => "repeat-y", Default => "default", Pointer => "pointer",
     WebkitBox => "-webkit-box", Ellipsis => "ellipsis", Monospace => "monospace", SansSerif => "sans-serif", Serif => "serif",
     Isolate => "isolate",
+    ;
+    Multiply => "multiply", Screen => "screen", Overlay => "overlay", Darken => "darken", Lighten => "lighten",
+    ColorDodge => "color-dodge", ColorBurn => "color-burn", HardLight => "hard-light", SoftLight => "soft-light", Difference => "difference",
+    Exclusion => "exclusion", Hue => "hue", Saturation => "saturation", Color => "color", Luminosity => "luminosity",
+    PlusLighter => "plus-lighter", Avoid => "avoid", Always => "always", AvoidPage => "avoid-page", Page => "page",
+    Recto => "recto", Verso => "verso", AvoidColumn => "avoid-column", Nonzero => "nonzero", Evenodd => "evenodd",
+    PaddingBox => "padding-box", MarginBox => "margin-box", FillBox => "fill-box", StrokeBox => "stroke-box", ViewBox => "view-box",
+    ClosestSide => "closest-side", FarthestSide => "farthest-side", ClosestCorner => "closest-corner", FarthestCorner => "farthest-corner", Round => "round",
+    Space => "space", X => "x", Y => "y", Z => "z", Reverse => "reverse",
+    Filled => "filled", Open => "open", Dot => "dot", DoubleCircle => "double-circle", Triangle => "triangle",
+    Sesame => "sesame", Mandatory => "mandatory", Proximity => "proximity", Hanging => "hanging", EachLine => "each-line",
+    Markers => "markers", Wavy => "wavy", FromFont => "from-font", Under => "under", Over => "over",
+    Balance => "balance", Pretty => "pretty", Stable => "stable", Preserve => "preserve", PreserveBreaks => "preserve-breaks",
+    PreserveSpaces => "preserve-spaces", Mixed => "mixed", Upright => "upright", Sideways => "sideways", Optimizespeed => "optimizespeed",
+    Optimizelegibility => "optimizelegibility", Geometricprecision => "geometricprecision", HorizontalTb => "horizontal-tb", VerticalRl => "vertical-rl", VerticalLr => "vertical-lr",
+    SidewaysRl => "sideways-rl", SidewaysLr => "sideways-lr", Embed => "embed", BidiOverride => "bidi-override", IsolateOverride => "isolate-override",
+    Plaintext => "plaintext", Manual => "manual", Loose => "loose", Strict => "strict", Outside => "outside",
+    Inside => "inside", Light => "light", Dark => "dark", UltraCondensed => "ultra-condensed", ExtraCondensed => "extra-condensed",
+    Condensed => "condensed", SemiCondensed => "semi-condensed", SemiExpanded => "semi-expanded", Expanded => "expanded", ExtraExpanded => "extra-expanded",
+    UltraExpanded => "ultra-expanded", HistoricalForms => "historical-forms", SmallCaps => "small-caps", AllSmallCaps => "all-small-caps", PetiteCaps => "petite-caps",
+    AllPetiteCaps => "all-petite-caps", Unicase => "unicase", TitlingCaps => "titling-caps", Jis78 => "jis78", Jis83 => "jis83",
+    Jis90 => "jis90", Jis04 => "jis04", Simplified => "simplified", Traditional => "traditional", FullWidth => "full-width",
+    ProportionalWidth => "proportional-width", Ruby => "ruby", CommonLigatures => "common-ligatures", NoCommonLigatures => "no-common-ligatures", DiscretionaryLigatures => "discretionary-ligatures",
+    NoDiscretionaryLigatures => "no-discretionary-ligatures", HistoricalLigatures => "historical-ligatures", NoHistoricalLigatures => "no-historical-ligatures", Contextual => "contextual", NoContextual => "no-contextual",
+    LiningNums => "lining-nums", OldstyleNums => "oldstyle-nums", ProportionalNums => "proportional-nums", TabularNums => "tabular-nums", DiagonalFractions => "diagonal-fractions",
+    StackedFractions => "stacked-fractions", Ordinal => "ordinal", SlashedZero => "slashed-zero", Compact => "compact", Local => "local",
+    BorderArea => "border-area", NoClip => "no-clip", Add => "add", Subtract => "subtract", Intersect => "intersect",
+    Exclude => "exclude", MatchSource => "match-source", Alpha => "alpha", Luminance => "luminance", FromImage => "from-image",
+    Smooth => "smooth", CrispEdges => "crisp-edges", Pixelated => "pixelated", WebkitOptimizeContrast => "-webkit-optimize-contrast", Show => "show",
+    Hide => "hide", Economy => "economy", Exact => "exact", Horizontal => "horizontal", Vertical => "vertical",
+    Flat => "flat", Preserve3d => "preserve-3d", Size => "size", InlineSize => "inline-size", Layout => "layout",
+    Style => "style", Paint => "paint", ScrollState => "scroll-state", Manipulation => "manipulation", PanX => "pan-x",
+    PanY => "pan-y", PanLeft => "pan-left", PanRight => "pan-right", PanUp => "pan-up", PanDown => "pan-down",
+    PinchZoom => "pinch-zoom", Srgb => "srgb", Linearrgb => "linearrgb", Alphabetic => "alphabetic", Central => "central",
+    Ideographic => "ideographic", Mathematical => "mathematical", TextAfterEdge => "text-after-edge", TextBeforeEdge => "text-before-edge", Crispedges => "crispedges",
+    Butt => "butt", Miter => "miter", Bevel => "bevel", NonScalingStroke => "non-scaling-stroke", LowerRoman => "lower-roman",
+    UpperRoman => "upper-roman", LowerAlpha => "lower-alpha", UpperAlpha => "upper-alpha", LowerLatin => "lower-latin", UpperLatin => "upper-latin",
+    LowerGreek => "lower-greek", DecimalLeadingZero => "decimal-leading-zero", Armenian => "armenian", Georgian => "georgian", DisclosureOpen => "disclosure-open",
+    DisclosureClosed => "disclosure-closed", Help => "help", Wait => "wait", Crosshair => "crosshair", Move => "move",
+    NotAllowed => "not-allowed", Grab => "grab", Grabbing => "grabbing", ColResize => "col-resize", RowResize => "row-resize",
+    NResize => "n-resize", EResize => "e-resize", SResize => "s-resize", WResize => "w-resize", NeResize => "ne-resize",
+    NwResize => "nw-resize", SeResize => "se-resize", SwResize => "sw-resize", EwResize => "ew-resize", NsResize => "ns-resize",
+    NeswResize => "nesw-resize", NwseResize => "nwse-resize", ZoomIn => "zoom-in", ZoomOut => "zoom-out", ContextMenu => "context-menu",
+    Progress => "progress", Cell => "cell", VerticalText => "vertical-text", Alias => "alias", Copy => "copy",
+    NoDrop => "no-drop", AllScroll => "all-scroll", KeepAll => "keep-all", UnderlineOverline => "underline overline", UnderlineLineThrough => "underline line-through",
+    OverlineLineThrough => "overline line-through", UnderlineOverlineLineThrough => "underline overline line-through", BoundingBox => "bounding-box",
+    Revert => "revert",
 }
 
 /// The value of one property. It does not say which property: a `Declared` has that.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub enum Value {
     /// `inherit`: take the value of the parent.
     Inherit,
@@ -422,14 +673,42 @@ pub enum Value {
     Grid(u32),
 }
 
+impl PartialEq for Value {
+    /// Nearly each compare is with a keyword: that one is a test in place. Layout does it a few times for each box.
+    #[inline(always)]
+    fn eq(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Keyword(a), Value::Keyword(b)) => a == b,
+            (Value::Keyword(_), _) | (_, Value::Keyword(_)) => false,
+            _ => self.same(other),
+        }
+    }
+}
+
+impl Value {
+    #[inline(never)]
+    fn same(&self, other: &Value) -> bool {
+        use Value::*;
+        match (self, other) {
+            (Inherit, Inherit) | (Initial, Initial) | (Unset, Unset) | (RevertLayer, RevertLayer) => true,
+            (Color(a), Color(b)) => a == b,
+            (Length(a), Length(b)) => a == b,
+            (Number(a), Number(b)) => a == b,
+            (ColorExpr(a), ColorExpr(b)) | (Var(a), Var(b)) | (Grid(a), Grid(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// One property with its value, after the shorthands are split.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Declared {
     pub property: Property,
     pub value: Value,
     pub important: bool,
-    /// A logical declaration of the inline axis (`margin-inline-start`). `property` is the one for `ltr`: the cascade swaps left and right in an `rtl` element.
-    pub mirror: bool,
+    /// 0 for a physical name. 1 for a logical one of the inline axis (`margin-inline-start`), 2 for one of the block axis and for a size. `property`
+    /// is the one for horizontal text and `ltr`: the cascade swaps left and right in an `rtl` element, and turns all of them in vertical text (`flow.rs`).
+    pub mirror: u8,
 }
 
 /// Read one declaration, and add what it means to `out`: one item for a longhand, more for a shorthand.
@@ -450,7 +729,15 @@ pub fn parse_declaration(mut name: &str, value: &str, important: bool, side: &mu
             Some(n) if n.starts_with("mask") || n == "user-select" || n == "backdrop-filter" => name = n,
             _ => match name.strip_prefix("grid-") {
                 Some(n @ ("gap" | "row-gap" | "column-gap")) => name = n,
-                _ => return with_env(written, value, important, side, out),
+                _ => {
+                    // The other names and values: `rare.rs`. An alias goes around once more, for `var()` and `inherit`.
+                    let real = crate::rare::alias(name);
+                    if real != name {
+                        name = real;
+                        continue;
+                    }
+                    return crate::rare::declaration(name, value, important, side, out) || value.contains('(') && (with_env(written, value, important, side, out) || with_scheme(written, value, important, side, out));
+                }
             },
         }
     }
@@ -463,16 +750,30 @@ fn with_env(name: &str, value: &str, important: bool, side: &mut Side, out: &mut
     var::has_env(value) && var::substitute_env(value).is_some_and(|text| parse_declaration(name, &text, important, side, out))
 }
 
-/// `transform` and `translate`: the move of the box, as `TranslateX` and `TranslateY`. `Some(false)`: the value is not good.
-/// Only the translation counts: `translate()`, `translateX()`, `translateY()` and `translate3d()` (its z is read and dropped), and the
-/// `translate` property. The other functions (`rotate`, `scale`, `skew`, `matrix`, `perspective`) are good values and do nothing. Several
-/// translations add up when their units agree (two `px`, two `%`); a mix of units is not good (it needs `calc()`).
-fn transform_declaration(name: &str, value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> Option<bool> {
+/// `parse_declaration` again, for a value with `light-dark()`. Its two sides must be good. The value waits for the scheme of the element, like a
+/// value with `var()` waits for the custom properties (`RuleSet::read_var`).
+#[cold]
+#[inline(never)]
+fn with_scheme(name: &str, value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
+    let (Some(light), Some(dark)) = (var::pick_scheme(value, false), var::pick_scheme(value, true)) else { return false };
+    let mut read = Vec::new();
+    if !parse_declaration(name, &light, important, &mut Side::default(), &mut Vec::new()) || !parse_declaration(name, &dark, important, &mut Side::default(), &mut read) {
+        return false;
+    }
+    side.deferred.push(Deferred::Variable(VarDecl { name: name.into(), text: value.trim().into() }));
+    let index = side.deferred.len() as u32 - 1;
+    out.extend(read.iter().map(|d| Declared { value: Value::Var(index), ..*d }));
+    true
+}
+
+/// `transform`: a plain move as `TranslateX` and `TranslateY`, any other list as a `Grid::Transform` in `TranslateX`. `Some(false)`: the value is
+/// not good. Several moves add up when their units agree (two `px`, two `%`).
+fn transform_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> Option<bool> {
     let text = value.trim();
     let zero = Value::Length(Length::Px(0.0));
     let mut emit = |x: Value, y: Value| {
-        out.push(Declared { property: Property::TranslateX, value: x, important, mirror: false });
-        out.push(Declared { property: Property::TranslateY, value: y, important, mirror: false });
+        out.push(Declared { property: Property::TranslateX, value: x, important, mirror: 0 });
+        out.push(Declared { property: Property::TranslateY, value: y, important, mirror: 0 });
     };
     if text.eq_ignore_ascii_case("none") {
         emit(zero, zero);
@@ -495,29 +796,6 @@ fn transform_declaration(name: &str, value: &str, important: bool, side: &mut Si
     }
     let (mut x, mut y) = (Length::Px(0.0), Length::Px(0.0));
     let (mut pure, mut steps) = (true, Vec::new());
-    if name == "translate" {
-        // `translate: x y z`: one to three parts. A `calc()` is one part, spaces and all.
-        let Some(parts) = Parts::read(text, side).filter(|p| !p.more) else { return Some(false) };
-        let parts = parts.as_slice();
-        if let [Part::Wide(w)] = parts {
-            // `inherit`, `initial` and `unset`.
-            emit(*w, *w);
-            return Some(true);
-        }
-        if parts.len() > 3 {
-            return Some(false);
-        }
-        for (i, &p) in parts.iter().enumerate() {
-            match (part(p), i) {
-                (Some(l), 0) => x = l,
-                (Some(l), 1) => y = l,
-                (Some(_), _) => {}
-                _ => return Some(false),
-            }
-        }
-        emit(Value::Length(x), Value::Length(y));
-        return Some(true);
-    }
     if let Some(Part::Wide(w)) = Parts::read(text, side).as_ref().and_then(|p| p.as_slice().first().copied().filter(|_| p.len == 1)) {
         emit(w, w);
         return Some(true);
@@ -570,12 +848,27 @@ fn transform_declaration(name: &str, value: &str, important: bool, side: &mut Si
             _ => pure = false,
         }
         steps.push(step);
+        if func == "translate3d" && let Some(z) = arg(args[2], side) && z != Length::Px(0.0) {
+            pure = false;
+            steps.push(crate::transform::Func::Deep(z));
+        }
     }
     if !pure || (!steps.is_empty() && (x, y) == (Length::Px(0.0), Length::Px(0.0))) {
-        // Not a plain move, or a move of 0: Chrome gives a matrix (`translate(0, 0)` is not `none`). A `calc()` cannot go in the list.
-        let steps = crate::transform::fold(steps);
-        if steps.iter().any(|f| matches!(f, crate::transform::Func::Translate(Length::Calc(_), _) | crate::transform::Func::Translate(_, Length::Calc(_)))) {
-            return Some(false);
+        // Not a plain move, or a move of 0: Chrome gives a matrix (`translate(0, 0)` is not `none`). A `calc()` goes in the list as its sum, a `min()` cannot.
+        let mut steps = crate::transform::fold(steps);
+        for step in &mut steps {
+            match step {
+                crate::transform::Func::Translate(x, y) if matches!(x, Length::Calc(_)) || matches!(y, Length::Calc(_)) => {
+                    let sum = |l: Length| match l {
+                        Length::Calc(i) => Some(side.calcs[i as usize]).filter(|l| !crate::calc::is_tree(*l)),
+                        l => Some(crate::calc::Linear::from_length(l)),
+                    };
+                    let (Some(x), Some(y)) = (sum(*x), sum(*y)) else { return Some(false) };
+                    *step = crate::transform::Func::Sum(Box::new([x, y]));
+                }
+                crate::transform::Func::Deep(Length::Calc(_)) | crate::transform::Func::Perspective(Length::Calc(_)) => return Some(false),
+                _ => {}
+            }
         }
         side.grids.push(crate::grid::Grid::Transform(steps));
         emit(Value::Grid(side.grids.len() as u32 - 1), zero);
@@ -616,16 +909,13 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
         out.extend(list.iter().map(|&property| Declared { property, value: Value::Var(index), important, mirror }));
         return true;
     }
-    if (name == "transform" || name == "translate") && let Some(ok) = transform_declaration(name, value, important, side, out) {
+    if name == "transform" && let Some(ok) = transform_declaration(value, important, side, out) {
         return ok;
     }
     if name == "transform-origin" {
         return origin_declaration(value, important, side, out);
     }
     if name == "clip" && let Some(ok) = clip_declaration(value, important, out) {
-        return ok;
-    }
-    if name == "backdrop-filter" && let Some(ok) = filter_declaration(value, important, side, out) {
         return ok;
     }
     if name == "box-shadow" && let Some(ok) = shadow_declaration(value, important, side, out) {
@@ -646,7 +936,7 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
     let Some(parts) = Parts::read(value, side) else { return false };
     let start = out.len();
     // `expand` says so when `name` is a logical property of the inline axis. It is the last arm there: a physical name never pays for it.
-    let mirror = std::cell::Cell::new(false);
+    let mirror = std::cell::Cell::new(0);
     let ok = expand(name, value, &parts, &mirror, &mut |property, value| out.push(Declared { property, value, important, mirror: mirror.get() }));
     if !ok {
         out.truncate(start);
@@ -655,14 +945,19 @@ fn parse_known(name: &str, value: &str, important: bool, side: &mut Side, out: &
     ok
 }
 
-/// `transform-origin`: one or two places (`left`, `50% 0`, `10px bottom`), and a z offset that is read and dropped. The value is a `Grid::Origin`
-/// with the two lengths. It has one slot: a second property would pass the 128 bits of a declaration (`browser_style_block.rs`). The initial
+/// `transform-origin`: one or two places (`left`, `50% 0`, `10px bottom`), and a z offset. The value is a `Grid::Origin`
+/// with the three lengths. It has one slot: a second property would pass the 128 bits of a declaration (`browser_style_block.rs`). The initial
 /// value is the keyword `center`.
 fn origin_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> bool {
     let Some(parts) = Parts::read(value, side) else { return false };
-    let mut emit = |value| out.push(Declared { property: Property::TransformOrigin, value, important, mirror: false });
+    let mut emit = |value| out.push(Declared { property: Property::TransformOrigin, value, important, mirror: 0 });
+    let mut z = Length::Px(0.0);
     let slice = match parts.as_slice() {
-        [a, b, Part::Length(_) | Part::Number { value: 0.0, .. }] => &[*a, *b][..],
+        [a, b, Part::Number { value: 0.0, .. }] => &[*a, *b][..],
+        [a, b, Part::Length(l)] if !matches!(l, Length::Calc(_)) => {
+            z = *l;
+            &[*a, *b][..]
+        }
         s => s,
     };
     if let [Part::Wide(w)] = slice {
@@ -671,7 +966,7 @@ fn origin_declaration(value: &str, important: bool, side: &mut Side, out: &mut V
     }
     match position_values(slice) {
         Some([Value::Length(x), Value::Length(y)]) if !matches!((x, y), (Length::Calc(_), _) | (_, Length::Calc(_))) => {
-            side.grids.push(crate::grid::Grid::Origin(crate::transform::Func::Translate(x, y)));
+            side.grids.push(crate::grid::Grid::Origin(crate::grid::Origin([x, y, z])));
             emit(Value::Grid(side.grids.len() as u32 - 1));
             true
         }
@@ -689,48 +984,7 @@ fn clip_declaration(value: &str, important: bool, out: &mut Vec<Declared>) -> Op
     let v: Vec<&str> = inner.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).collect();
     let [t, r, b, l] = v[..] else { return Some(false) };
     let empty = matches!((px(t), px(b)), (Some(t), Some(b)) if b <= t) || matches!((px(r), px(l)), (Some(r), Some(l)) if r <= l);
-    out.push(Declared { property: Property::Clip, value: Value::Keyword(if empty { Keyword::None } else { Keyword::Auto }), important, mirror: false });
-    Some(true)
-}
-
-/// `backdrop-filter` with a list of filter functions. `None`: the value is one word (`none`, `inherit`), for the usual path. Only the blur
-/// counts: the value is the radius of all `blur()` together (`sqrt` of the sum of the squares, as blurs in a row add up), in `px`, or `none`
-/// when there is no blur. The other functions (`saturate()`, `brightness()`, `drop-shadow()`, `url()`, ...) are good values that do nothing
-/// (a gap). A blur radius in another unit than `px` is good and draws no blur (a gap).
-fn filter_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec<Declared>) -> Option<bool> {
-    const KNOWN: [&str; 11] = ["blur", "brightness", "contrast", "drop-shadow", "grayscale", "hue-rotate", "invert", "opacity", "saturate", "sepia", "url"];
-    let mut rest = value.trim();
-    if !rest.contains('(') {
-        return None;
-    }
-    let mut square = 0.0f32;
-    while !rest.is_empty() {
-        let Some(open) = rest.find('(') else { return Some(false) };
-        let func = rest[..open].trim().to_ascii_lowercase();
-        let mut depth = 0;
-        let Some(close) = rest[open..].char_indices().find_map(|(i, c)| {
-            depth += match c { '(' => 1, ')' => -1, _ => 0 };
-            (depth == 0).then_some(open + i)
-        }) else { return Some(false) };
-        let arg = rest[open + 1..close].trim();
-        rest = rest[close + 1..].trim_start();
-        if !KNOWN.contains(&func.as_str()) {
-            return Some(false);
-        }
-        if func == "url" || arg.is_empty() {
-            continue;
-        }
-        let Some(parts) = Parts::read(arg, side) else { return Some(false) };
-        match (func.as_str(), parts.as_slice()) {
-            ("blur", [Part::Length(Length::Px(r))]) if *r >= 0.0 => square += r * r,
-            ("blur", [Part::Length(_)] | [Part::Number { value: 0.0, .. }]) => {}
-            ("blur", _) => return Some(false),
-            (_, p) if p.iter().any(|p| matches!(p, Part::Bad | Part::Wide(_))) => return Some(false),
-            _ => {}
-        }
-    }
-    let value = if square > 0.0 { Value::Length(Length::Px(square.sqrt())) } else { Value::Keyword(Keyword::None) };
-    out.push(Declared { property: Property::BackdropFilter, value, important, mirror: false });
+    out.push(Declared { property: Property::Clip, value: Value::Keyword(if empty { Keyword::None } else { Keyword::Auto }), important, mirror: 0 });
     Some(true)
 }
 
@@ -791,7 +1045,7 @@ fn shadow_declaration(value: &str, important: bool, side: &mut Side, out: &mut V
         list.push(s);
     }
     side.grids.push(crate::grid::Grid::Shadows(list));
-    out.push(Declared { property: Property::BoxShadow, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: false });
+    out.push(Declared { property: Property::BoxShadow, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: 0 });
     Some(true)
 }
 
@@ -814,7 +1068,7 @@ fn dash_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec
         return Some(false);
     }
     side.grids.push(crate::grid::Grid::Dash(crate::grid::Dash(list)));
-    out.push(Declared { property: Property::StrokeDasharray, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: false });
+    out.push(Declared { property: Property::StrokeDasharray, value: Value::Grid(side.grids.len() as u32 - 1), important, mirror: 0 });
     Some(true)
 }
 
@@ -916,11 +1170,6 @@ impl Parts {
     fn as_slice(&self) -> &[Part] {
         &self.items[..self.len]
     }
-
-    /// The parts of the first layer of a list: up to the first comma.
-    fn first_layer(&self) -> &[Part] {
-        &self.items[..self.layer.min(self.len)]
-    }
 }
 
 /// After `calc(`: read to the matching `)` and compute. A number is a number. One unit is a plain length. A mix goes in `calcs`.
@@ -1004,20 +1253,7 @@ pub(crate) fn read_linear(name: &str, tokens: &mut Tokens<'_>) -> Option<Linear>
         Part::Percent(p) => Length::Percent(p),
         _ => return None,
     };
-    let mut out = [0.0; 8];
-    let (slot, x) = match length {
-        Length::Px(x) => (0, x),
-        Length::Em(x) => (1, x),
-        Length::Rem(x) => (2, x),
-        Length::Vw(x) => (3, x),
-        Length::Vh(x) => (4, x),
-        Length::Vmin(x) => (5, x),
-        Length::Vmax(x) => (6, x),
-        Length::Percent(x) => (7, x),
-        Length::Calc(_) => return None,
-    };
-    out[slot] = x;
-    Some(Linear(out))
+    (!matches!(length, Length::Calc(_))).then(|| Linear::from_length(length))
 }
 
 /// `linear-gradient`, `radial-gradient`, `conic-gradient`, their `repeating-` forms, and `image-set`.
@@ -1052,6 +1288,7 @@ fn ident(name: &str) -> Part {
         "inherit" => return Part::Wide(Value::Inherit),
         "initial" => return Part::Wide(Value::Initial),
         "unset" => return Part::Wide(Value::Unset),
+        "revert" => return Part::Wide(Value::Keyword(Keyword::Revert)),
         "revert-layer" => return Part::Wide(Value::RevertLayer),
         _ => {}
     }
@@ -1059,6 +1296,25 @@ fn ident(name: &str) -> Part {
         return Part::Keyword(keyword);
     }
     Color::named(lower).map_or(Part::Other, Part::Color)
+}
+
+thread_local! {
+    /// Did a style sheet of this thread have a container unit? Then the styles can need the sizes of a layout (`container.rs`).
+    pub static CONTAINER_UNITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cold]
+fn container_length(value: f32, unit: &str) -> Option<Length> {
+    // The inline axis is the width: the container units do not follow `writing-mode`.
+    let make = match &*unit.to_ascii_lowercase() {
+        "cqw" | "cqi" => Length::Cqw,
+        "cqh" | "cqb" => Length::Cqh,
+        "cqmin" => Length::Cqmin,
+        "cqmax" => Length::Cqmax,
+        _ => return None,
+    };
+    CONTAINER_UNITS.set(true);
+    Some(make(value))
 }
 
 /// A number with a unit. `None` for a unit that we do not know.
@@ -1080,6 +1336,8 @@ pub(crate) fn length(value: f32, unit: &str) -> Option<Length> {
         Some(Length::Vmin(value))
     } else if is("vmax") {
         Some(Length::Vmax(value))
+    } else if unit.len() > 2 && unit.as_bytes()[..2].eq_ignore_ascii_case(b"cq") {
+        container_length(value, unit)
     } else if is("pt") {
         px(96.0 / 72.0)
     } else if is("pc") {
@@ -1107,7 +1365,7 @@ pub(crate) fn length(value: f32, unit: &str) -> Option<Length> {
 
 /// Give each longhand of the declaration `name` to `emit`. `false` if the name or the value is not good.
 #[inline(always)]
-fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<bool>, emit: &mut dyn FnMut(Property, Value)) -> bool {
+fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<u8>, emit: &mut dyn FnMut(Property, Value)) -> bool {
     use Property::*;
     let slice = parts.as_slice();
     // `inherit`, `initial` and `unset` are the whole value, for a longhand and for a shorthand.
@@ -1207,24 +1465,32 @@ fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<bool>
         "border-bottom" => border(slice, &[(BorderBottomWidth, BorderBottomStyle, BorderBottomColor)], emit),
         "border-left" => border(slice, &[(BorderLeftWidth, BorderLeftStyle, BorderLeftColor)], emit),
         "border-inline-start" => {
-            mirror.set(true);
+            mirror.set(1);
             border(slice, &[(BorderLeftWidth, BorderLeftStyle, BorderLeftColor)], emit)
         }
         "border-inline-end" => {
-            mirror.set(true);
+            mirror.set(1);
             border(slice, &[(BorderRightWidth, BorderRightStyle, BorderRightColor)], emit)
         }
-        "border-block-start" => border(slice, &[(BorderTopWidth, BorderTopStyle, BorderTopColor)], emit),
-        "border-block-end" => border(slice, &[(BorderBottomWidth, BorderBottomStyle, BorderBottomColor)], emit),
+        "border-block-start" => {
+            mirror.set(2);
+            border(slice, &[(BorderTopWidth, BorderTopStyle, BorderTopColor)], emit)
+        }
+        "border-block-end" => {
+            mirror.set(2);
+            border(slice, &[(BorderBottomWidth, BorderBottomStyle, BorderBottomColor)], emit)
+        }
         "border-inline" => {
-            mirror.set(true);
+            mirror.set(1);
             border(slice, &[(BorderLeftWidth, BorderLeftStyle, BorderLeftColor), (BorderRightWidth, BorderRightStyle, BorderRightColor)], emit)
         }
-        "border-block" => border(slice, &[(BorderTopWidth, BorderTopStyle, BorderTopColor), (BorderBottomWidth, BorderBottomStyle, BorderBottomColor)], emit),
-        // The vertical radii after a `/` are dropped: a corner is a circle here.
+        "border-block" => {
+            mirror.set(2);
+            border(slice, &[(BorderTopWidth, BorderTopStyle, BorderTopColor), (BorderBottomWidth, BorderBottomStyle, BorderBottomColor)], emit)
+        }
+        // With a `/` the corners are ellipses: `rare::common`.
         "border-radius" => {
-            let end = slice.iter().position(|p| matches!(p, Part::Slash)).unwrap_or(slice.len());
-            sides(&slice[..end], [BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius], emit)
+            sides(slice, [BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius], emit)
         }
         // `auto`, `<w> / <h>` or both words. The value is `auto` or the ratio as a number. A ratio with a 0 is `auto` (CSS Sizing 4).
         "aspect-ratio" => {
@@ -1244,10 +1510,18 @@ fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<bool>
         "font" => font(slice, value, emit),
         "font-family" => is_family(slice) && family(value, 0).map(|v| emit(FontFamily, v)).is_some(),
         "list-style" => match slice {
-            [one] => longhand(ListStyleType, *one).map(|v| emit(ListStyleType, v)).is_some(),
+            [one] => longhand(ListStyleType, *one).map(|v| {
+                emit(ListStyleType, v);
+                emit(ListStyleImage, Value::Initial);
+                emit(ListStylePosition, Value::Initial);
+            }).is_some(),
             _ => false,
         },
-        "text-decoration" => text_decoration(slice, emit),
+        // With a style, a color or a second line: `rare::common`.
+        "text-decoration" => match slice {
+            [one] => longhand(TextDecoration, *one).map(|v| emit(TextDecoration, v)).is_some(),
+            _ => false,
+        },
         // `overflow: x y`. With one value, both are the same.
         "overflow" => match *slice {
             [x] | [x, _] => {
@@ -1350,7 +1624,7 @@ fn logical(name: &str) -> Option<&'static [Property]> {
 
 /// `expand` for the picture properties and the shorthands of `background` and `mask`. `None` for any other name. Only a name that is not a
 /// core property comes here (`expand`), so a declaration of the other properties pays for none of this. A value with a comma is a list of
-/// layers: the first layer is read (the color of `background` is the one of the last layer).
+/// layers: `rare::layers` reads it.
 #[cold]
 #[inline(never)]
 fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Value)) -> Option<bool> {
@@ -1358,10 +1632,14 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
     if !matches!(name.as_bytes().first(), Some(b'b' | b'i' | b'm' | b's' | b't' | b'-')) {
         return None;
     }
-    let slice = parts.first_layer();
+    // More than one layer: `rare::layers`.
+    if parts.layer < parts.len {
+        return Some(false);
+    }
+    let slice = parts.as_slice();
     Some(match name {
-        "background" => layer_shorthand(slice, &parts.as_slice()[slice.len()..], &BACKGROUND, emit),
-        "mask" => layer_shorthand(slice, &[], &MASK, emit),
+        "background" => layer_shorthand(slice, &BACKGROUND, emit),
+        "mask" => layer_shorthand(slice, &MASK, emit),
         "background-size" => size(slice, [BackgroundSizeX, BackgroundSizeY], emit),
         "mask-size" => size(slice, [MaskSizeX, MaskSizeY], emit),
         "background-position" => position(slice, [BackgroundPositionX, BackgroundPositionY], emit),
@@ -1376,9 +1654,22 @@ fn picture_expand(name: &str, parts: &Parts, emit: &mut dyn FnMut(Property, Valu
     })
 }
 
-/// Does the logical `name` follow the inline axis, so that the cascade swaps its left and right in an `rtl` element? The sizes and the block axis do not.
-fn mirrors(name: &str) -> bool {
-    (name.contains("-inline") && !name.ends_with("-size")) || name.starts_with("border-start-") || name.starts_with("border-end-")
+/// `Declared::mirror` of a name. The sizes and the block axis are the same in an `rtl` element, so they are 2.
+pub(crate) fn mirrors(name: &str) -> u8 {
+    // Each declaration with a shorthand or a logical name asks this, so it is one walk over the dashes and no text search.
+    let b = name.as_bytes();
+    if b.starts_with(b"inline-size") || b.starts_with(b"block-size") {
+        return 2;
+    }
+    for (i, _) in b.iter().enumerate().filter(|e| *e.1 == b'-') {
+        match b.get(i + 1) {
+            Some(b'i') if b[i..].starts_with(b"-inline") => return if b.ends_with(b"-size") { 2 } else { 1 },
+            Some(b'b') if b[i..].starts_with(b"-block") => return 2,
+            Some(b's' | b'e') if i == 6 && (b.starts_with(b"border-start-") || b.starts_with(b"border-end-")) => return 1,
+            _ => {}
+        }
+    }
+    0
 }
 
 /// The property on the other side: left for right, `border-top-left-radius` for `border-top-right-radius`. The others stay.
@@ -1401,6 +1692,10 @@ pub fn mirror(p: Property) -> Property {
         BorderTopRightRadius => BorderTopLeftRadius,
         BorderBottomLeftRadius => BorderBottomRightRadius,
         BorderBottomRightRadius => BorderBottomLeftRadius,
+        ScrollMarginLeft => ScrollMarginRight,
+        ScrollMarginRight => ScrollMarginLeft,
+        ScrollPaddingLeft => ScrollPaddingRight,
+        ScrollPaddingRight => ScrollPaddingLeft,
         other => other,
     }
 }
@@ -1409,27 +1704,28 @@ pub fn mirror(p: Property) -> Property {
 pub const SHORTHANDS: &[&str] = &[
     "margin", "padding", "inset", "flex", "flex-flow", "gap", "border-spacing", "border-width", "border-style", "border-color",
     "border", "border-top", "border-right", "border-bottom", "border-left", "background", "font", "list-style", "text-decoration",
-    "overflow", "border-radius", "grid-row", "grid-column", "grid-area", "grid-template", "place-items", "place-self", "place-content", "transition", "animation",
+    "overflow", "border-radius", "grid-row", "grid-column", "grid-area", "grid-template", "place-items", "place-self", "place-content", "transition", "animation", "background-size", "background-position", "mask", "mask-size", "mask-position",
+    // The shorthands of `rare.rs`.
+    "outline", "column-rule", "columns", "text-emphasis", "-webkit-text-stroke", "border-image", "container", "contain-intrinsic-size", "offset", "font-variant", "font-synthesis",
+    "marker", "text-wrap", "scroll-margin", "scroll-margin-block", "scroll-margin-inline", "scroll-padding", "scroll-padding-block", "scroll-padding-inline", "overscroll-behavior", "grid", "all",
 ];
 
-/// The longhands of a shorthand, for `inherit` and the like. `None` if `name` is not a shorthand.
-/// `shorthand_longhands`, and for the shorthands of the background and mask properties all the longhands that the parser sets. (The object
-/// model lists only `background-color` for `background`: see `Property::LISTED`.)
+/// The longhands of a shorthand, for `inherit` and the like. `None` if `name` is not a shorthand. `transform` and `translate` are one property for
+/// the object model, and two for the cascade.
 pub fn all_longhands(name: &str) -> Option<&'static [Property]> {
     use Property::*;
     Some(match name {
-        "background" => &[BackgroundColor, BackgroundImage, BackgroundSizeX, BackgroundSizeY, BackgroundPositionX, BackgroundPositionY, BackgroundRepeat],
-        "mask" => &[MaskImage, MaskSizeX, MaskSizeY, MaskPositionX, MaskPositionY, MaskRepeat],
-        "background-size" => &[BackgroundSizeX, BackgroundSizeY],
-        "mask-size" => &[MaskSizeX, MaskSizeY],
-        "background-position" => &[BackgroundPositionX, BackgroundPositionY],
-        "mask-position" => &[MaskPositionX, MaskPositionY],
-        "transform" | "translate" => &[TranslateX, TranslateY],
+        "transform" => &[TranslateX, TranslateY],
         _ => return shorthand_longhands(name),
     })
 }
 
 pub fn shorthand_longhands(name: &str) -> Option<&'static [Property]> {
+    core_shorthand(name).or_else(|| crate::grid::longhands(name)).or_else(|| crate::motion::longhands(name)).or_else(|| crate::rare::longhands(name))
+}
+
+/// The shorthands of `shorthand_longhands` that this file reads.
+fn core_shorthand(name: &str) -> Option<&'static [Property]> {
     use Property::*;
     let list: &'static [Property] = match name {
         "margin" => &[MarginTop, MarginRight, MarginBottom, MarginLeft],
@@ -1450,13 +1746,18 @@ pub fn shorthand_longhands(name: &str) -> Option<&'static [Property]> {
         "border-right" => &[BorderRightWidth, BorderRightStyle, BorderRightColor],
         "border-bottom" => &[BorderBottomWidth, BorderBottomStyle, BorderBottomColor],
         "border-left" => &[BorderLeftWidth, BorderLeftStyle, BorderLeftColor],
-        "background" => &[BackgroundColor],
         "font" => &[FontStyle, FontWeight, FontSize, LineHeight, FontFamily],
-        "list-style" => &[ListStyleType],
-        "text-decoration" => &[TextDecoration],
+        "background" => &[BackgroundColor, BackgroundImage, BackgroundSizeX, BackgroundSizeY, BackgroundPositionX, BackgroundPositionY, BackgroundRepeat, BackgroundOrigin, BackgroundClip, BackgroundAttachment],
+        "mask" => &[MaskImage, MaskSizeX, MaskSizeY, MaskPositionX, MaskPositionY, MaskRepeat, MaskOrigin, MaskClip, MaskMode, MaskComposite],
+        "background-size" => &[BackgroundSizeX, BackgroundSizeY],
+        "mask-size" => &[MaskSizeX, MaskSizeY],
+        "background-position" => &[BackgroundPositionX, BackgroundPositionY],
+        "mask-position" => &[MaskPositionX, MaskPositionY],
+        "text-decoration" => &[TextDecoration, TextDecorationStyle, TextDecorationColor, TextDecorationThickness],
+        "list-style" => &[ListStyleType, ListStyleImage, ListStylePosition],
         "overflow" => &[OverflowX, OverflowY],
         "border-radius" => &[BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius],
-        _ => return crate::grid::longhands(name).or_else(|| crate::motion::longhands(name)),
+        _ => return None,
     };
     Some(list)
 }
@@ -1525,6 +1826,8 @@ struct Layer {
     repeat: Property,
     /// `background` has a color, and `mask` does not.
     color: Option<Property>,
+    /// The other longhands: the fast path gives them their starting value.
+    reset: &'static [Property],
 }
 
 const BACKGROUND: Layer = Layer {
@@ -1533,6 +1836,7 @@ const BACKGROUND: Layer = Layer {
     position: [Property::BackgroundPositionX, Property::BackgroundPositionY],
     repeat: Property::BackgroundRepeat,
     color: Some(Property::BackgroundColor),
+    reset: &[Property::BackgroundOrigin, Property::BackgroundClip, Property::BackgroundAttachment],
 };
 
 const MASK: Layer = Layer {
@@ -1541,12 +1845,13 @@ const MASK: Layer = Layer {
     position: [Property::MaskPositionX, Property::MaskPositionY],
     repeat: Property::MaskRepeat,
     color: None,
+    reset: &[Property::MaskOrigin, Property::MaskClip, Property::MaskMode, Property::MaskComposite],
 };
 
 /// The image of a layer: a `url()` is its number, a gradient is its list, `none` and an image that we do not draw are `none`.
 fn image(part: Part) -> Option<Value> {
     match part {
-        Part::Keyword(Keyword::None) | Part::Gradient(None) | Part::Url(0) => Some(Value::Keyword(Keyword::None)),
+        Part::Keyword(Keyword::None) | Part::Url(0) => Some(Value::Keyword(Keyword::None)),
         Part::Gradient(Some(i)) => Some(Value::Grid(i)),
         Part::Url(id) => Some(Value::Number(id as f32)),
         _ => Option::None,
@@ -1556,7 +1861,7 @@ fn image(part: Part) -> Option<Value> {
 /// A length or percent that is not negative (`0` is a length).
 fn non_negative(part: Part) -> Option<Length> {
     match part {
-        Part::Length(Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v)) if v < 0.0 => Option::None,
+        Part::Length(Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v)) if v < 0.0 => Option::None,
         Part::Length(l) => Some(l),
         Part::Percent(p) if p >= 0.0 => Some(Length::Percent(p)),
         Part::Number { value: 0.0, .. } => Some(Length::Px(0.0)),
@@ -1655,7 +1960,7 @@ fn repeat(slice: &[Part], to: Property, emit: &mut dyn FnMut(Property, Value)) -
 /// This is not the whole grammar, and so some wrong values pass. We checked 2,600 values against Chrome: see `docs/internal/progress.md`.
 /// All the longhands are set, so that `background: red` takes an image, a size, a position and a repeat away.
 /// `slice` is the first layer. `later` is what follows it (`, ...`): the color of `background` is the one of the last layer.
-fn layer_shorthand(slice: &[Part], later: &[Part], l: &Layer, emit: &mut dyn FnMut(Property, Value)) -> bool {
+fn layer_shorthand(slice: &[Part], l: &Layer, emit: &mut dyn FnMut(Property, Value)) -> bool {
     use Keyword as K;
     let mut color = l.color.map(|_| Value::Color(Color::TRANSPARENT));
     let (mut img, mut rep, mut rep_len) = (Value::Keyword(K::None), [Part::Other; 2], 0);
@@ -1665,7 +1970,7 @@ fn layer_shorthand(slice: &[Part], later: &[Part], l: &Layer, emit: &mut dyn FnM
             Part::Color(c) if color.is_some() => color = Some(Value::Color(c)),
             Part::ColorExpr(i) if color.is_some() => color = Some(Value::ColorExpr(i)),
             Part::Keyword(K::CurrentColor) if color.is_some() => color = Some(Value::Keyword(K::CurrentColor)),
-            Part::Keyword(K::None) | Part::Gradient(_) | Part::Url(_) => img = image(part).unwrap_or(img),
+            Part::Keyword(K::None) | Part::Gradient(Some(_)) | Part::Url(_) => img = image(part).unwrap_or(img),
             Part::Keyword(K::Repeat | K::NoRepeat | K::RepeatX | K::RepeatY) => {
                 if rep_len == 2 {
                     return false;
@@ -1673,7 +1978,6 @@ fn layer_shorthand(slice: &[Part], later: &[Part], l: &Layer, emit: &mut dyn FnM
                 rep[rep_len] = part;
                 rep_len += 1;
             }
-            Part::Keyword(K::Scroll | K::Fixed | K::ContentBox | K::BorderBox) | Part::Other => {}
             Part::Slash if !slash && at_len > 0 => slash = true,
             Part::Keyword(K::Auto | K::Cover | K::Contain) | Part::Length(_) | Part::Percent(_) | Part::Number { value: 0.0, .. } if slash => {
                 if by_len == 2 {
@@ -1692,14 +1996,6 @@ fn layer_shorthand(slice: &[Part], later: &[Part], l: &Layer, emit: &mut dyn FnM
             _ => return false,
         }
     }
-    for &part in later {
-        match part {
-            Part::Color(c) if color.is_some() => color = Some(Value::Color(c)),
-            Part::ColorExpr(i) if color.is_some() => color = Some(Value::ColorExpr(i)),
-            Part::Keyword(K::CurrentColor) if color.is_some() => color = Some(Value::Keyword(K::CurrentColor)),
-            _ => {}
-        }
-    }
     let (pos, sz) = (position_values(&at[..at_len]), size_values(&by[..by_len]));
     if (at_len > 0 && pos.is_none()) || (by_len > 0 && sz.is_none()) || (slash && by_len == 0) || (rep_len > 0 && repeat_value(&rep[..rep_len]).is_none()) {
         return false;
@@ -1707,8 +2003,6 @@ fn layer_shorthand(slice: &[Part], later: &[Part], l: &Layer, emit: &mut dyn FnM
     if let (Some(p), Some(c)) = (l.color, color) {
         emit(p, c);
     }
-    // A gradient as a mask is not drawn yet.
-    let img = if l.color.is_none() && matches!(img, Value::Grid(_)) { Value::Keyword(K::None) } else { img };
     emit(l.image, img);
     {
         let [px, py] = pos.unwrap_or([Value::Length(Length::Percent(0.0)); 2]);
@@ -1718,35 +2012,8 @@ fn layer_shorthand(slice: &[Part], later: &[Part], l: &Layer, emit: &mut dyn FnM
         emit(l.size[0], sx);
         emit(l.size[1], sy);
         emit(l.repeat, repeat_value(&rep[..rep_len]).unwrap_or(Value::Keyword(K::Repeat)));
+        l.reset.iter().for_each(|&p| emit(p, Value::Initial));
     }
-    true
-}
-
-/// `text-decoration: underline red wavy 2px`. We use only the line. The style, the color and the thickness are checked a
-/// little and ignored. Two lines, like `underline overline`, are not kept: the first one wins.
-fn text_decoration(slice: &[Part], emit: &mut dyn FnMut(Property, Value)) -> bool {
-    use Keyword as K;
-    let mut line = Value::Keyword(K::None);
-    let mut seen = false;
-    for &part in slice {
-        match part {
-            Part::Keyword(K::None | K::Underline | K::Overline | K::LineThrough) => {
-                if !seen {
-                    line = longhand(Property::TextDecoration, part).unwrap();
-                    seen = true;
-                }
-            }
-            Part::Keyword(K::Solid | K::Dashed | K::Dotted | K::Double | K::Auto | K::CurrentColor)
-            | Part::Color(_)
-            | Part::ColorExpr(_)
-            | Part::Length(_)
-            | Part::Percent(_)
-            | Part::Number { value: 0.0, .. }
-            | Part::Other => {}
-            _ => return false,
-        }
-    }
-    emit(Property::TextDecoration, line);
     true
 }
 
@@ -1877,7 +2144,7 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
     // A length that is not negative.
     let positive = |part: Part| {
         length(part).filter(|l| match *l {
-            Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Percent(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) => v >= 0.0,
+            Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Percent(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v) => v >= 0.0,
             Length::Calc(_) => true,
         })
     };
@@ -1933,16 +2200,16 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
         AspectRatio => Option::None,
         // `auto`, or `none` for a `rect()` with no area: `clip_declaration` reads it.
         Clip => one_of(part, &[K::Auto]),
-        // The paint of an SVG shape: a color or `none`. A paint server (`url(#a)`) is not built, so it is not good.
+        // The paint of an SVG shape: a color, `none` or a gradient (`url(#a)`, the number of the address).
         Fill | Stroke => match part {
             Part::Color(c) => Some(Value::Color(c)),
             Part::ColorExpr(i) => Some(Value::ColorExpr(i)),
             Part::Keyword(k @ (K::None | K::CurrentColor)) => Some(Value::Keyword(k)),
+            Part::Url(id) => Some(Value::Number(id as f32)),
             _ => Option::None,
         },
         BackgroundImage => image(part),
-        // A gradient as a mask is not drawn yet.
-        MaskImage => image(if let Part::Gradient(_) = part { Part::Gradient(None) } else { part }),
+        MaskImage => image(part),
         BackgroundSizeX | MaskSizeX => size_values(&[part]).map(|v| v[0]),
         BackgroundSizeY | MaskSizeY => match part {
             Part::Keyword(K::Auto) => Some(Value::Keyword(K::Auto)),
@@ -2075,15 +2342,15 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
             _ => positive(part).map(Value::Length),
         },
         Width => match part {
-            Part::Keyword(K::Auto) => Some(Value::Keyword(K::Auto)),
+            Part::Keyword(k @ (K::Auto | K::MinContent | K::MaxContent | K::FitContent)) => Some(Value::Keyword(k)),
             _ => positive(part).map(Value::Length),
         },
         MinWidth | MinHeight => match part {
-            Part::Keyword(K::Auto) => Some(Value::Keyword(K::Auto)),
+            Part::Keyword(k @ (K::Auto | K::MinContent | K::MaxContent | K::FitContent)) => Some(Value::Keyword(k)),
             _ => positive(part).map(Value::Length),
         },
         MaxWidth | MaxHeight => match part {
-            Part::Keyword(K::None) => Some(Value::Keyword(K::None)),
+            Part::Keyword(k @ (K::None | K::MinContent | K::MaxContent | K::FitContent)) => Some(Value::Keyword(k)),
             _ => positive(part).map(Value::Length),
         },
         MarginTop | MarginRight | MarginBottom | MarginLeft => match part {
@@ -2091,6 +2358,8 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
             _ => length(part).map(Value::Length),
         },
         PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => positive(part).map(Value::Length),
+        // The properties of `rare.rs`.
+        _ => Option::None,
     }
 }
 
@@ -2142,9 +2411,9 @@ mod tests {
         assert_eq!(parse("transform", "translateX(5px) translateX(7px)"), vec![(TranslateX, px(12.0)), (TranslateY, px(0.0))]);
         assert_eq!(parse("transform", "none"), vec![(TranslateX, px(0.0)), (TranslateY, px(0.0))]);
         assert_eq!(parse("transform", "inherit"), vec![(TranslateX, Value::Inherit), (TranslateY, Value::Inherit)]);
-        assert_eq!(parse("translate", "10px 20px"), vec![(TranslateX, px(10.0)), (TranslateY, px(20.0))]);
-        assert_eq!(parse("translate", "-100%"), vec![(TranslateX, pct(-100.0)), (TranslateY, px(0.0))]);
-        assert_eq!(parse("translate", "none"), vec![(TranslateX, px(0.0)), (TranslateY, px(0.0))]);
+        assert_eq!(parse("translate", "-100%"), vec![(Translate, pct(-100.0))]);
+        assert!(matches!(parse("translate", "10px 20px")[..], [(Translate, Value::Grid(_))]));
+        assert!(parse("translate", "10px 20px 30%").is_empty() && parse("translate", "10").is_empty());
         // Any other list is a matrix (`Value::Grid`) in `TranslateX`, and `TranslateY` is 0: a turn, a scale, a zero move, a mix of units.
         for list in ["rotate(90deg)", "scale(2)", "translate(0, 0)", "translateX(5px) translateX(-5px)", "translateX(5px) translateX(7%)", "skewX(10deg) matrix(1, 0, 0, 1, 2, 3)", "translateX(2em) rotate(1turn)"] {
             let got = parse("transform", list);
@@ -2153,7 +2422,8 @@ mod tests {
         // Not good: a name that is not a transform, a bare number, a bad angle, a `calc()` in a matrix.
         assert!(parse("transform", "rotate(90)").is_empty());
         assert!(parse("transform", "scale(2px)").is_empty());
-        assert!(parse("transform", "translateX(calc(1px + 2%)) rotate(1deg)").is_empty());
+        assert!(parse("transform", "translateX(min(1px, 2%)) rotate(1deg)").is_empty());
+        assert_eq!(parse("transform", "translateX(calc(1px + 2%)) rotate(1deg)").len(), 2);
         assert!(parse("transform", "wobble(1px)").is_empty());
         assert!(parse("transform", "translateX(5)").is_empty());
         assert!(parse("translate", "5").is_empty());
@@ -2178,7 +2448,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Value>(), 8);
         assert_eq!(std::mem::size_of::<Side>(), 3 * std::mem::size_of::<Vec<()>>());
         assert_eq!(std::mem::size_of::<Declared>(), 12);
-        assert_eq!(std::mem::size_of::<Property>(), 1);
+        assert_eq!(std::mem::size_of::<Property>(), 2);
     }
 
     #[test]
@@ -2358,7 +2628,7 @@ mod tests {
         let two = parse("border-radius", "1px 2px");
         assert_eq!(two.iter().map(|&(_, v)| v).collect::<Vec<_>>(), [1.0, 2.0, 1.0, 2.0].map(|v| Value::Length(Length::Px(v))));
         let four = parse("border-radius", "1px 2px 3px 4px / 9px");
-        assert_eq!(four.iter().map(|&(_, v)| v).collect::<Vec<_>>(), [1.0, 2.0, 3.0, 4.0].map(|v| Value::Length(Length::Px(v))));
+        assert_eq!(four.iter().map(|&(_, v)| v).collect::<Vec<_>>(), [0, 1, 2, 3].map(Value::Grid));
         assert_eq!(parse("border-radius", "1px 2px 3px 4px 5px"), vec![]);
         assert_eq!(parse("border-radius", "50%")[0].1, Value::Length(Length::Percent(50.0)));
         assert_eq!(parse("position", "auto"), vec![]);
@@ -2383,7 +2653,7 @@ mod tests {
 
     #[test]
     fn wrapping_properties_and_the_legacy_alias_parse() {
-        for (name, words) in [("overflow-wrap", &["normal", "anywhere", "break-word"][..]), ("word-wrap", &["normal", "anywhere", "break-word"][..]), ("word-break", &["normal", "break-all"][..])] {
+        for (name, words) in [("overflow-wrap", &["normal", "anywhere", "break-word"][..]), ("word-wrap", &["normal", "anywhere", "break-word"][..]), ("word-break", &["normal", "break-all", "keep-all"][..])] {
             for word in words {
                 let parsed = parse(name, word);
                 assert_eq!(parsed.len(), 1, "{name}: {word}");
@@ -2392,7 +2662,7 @@ mod tests {
             }
         }
         assert_eq!(Property::from_name("word-wrap"), Property::from_name("overflow-wrap"));
-        for (name, bad) in [("overflow-wrap", "break-all"), ("word-break", "anywhere"), ("word-break", "keep-all"), ("overflow-wrap", "anywhere normal")] {
+        for (name, bad) in [("overflow-wrap", "break-all"), ("word-break", "anywhere"), ("overflow-wrap", "anywhere normal")] {
             assert!(parse(name, bad).is_empty());
         }
     }
@@ -2475,10 +2745,10 @@ mod tests {
         assert_eq!(one("text-transform", "uppercase"), Some(Value::Keyword(K::Uppercase)));
         assert_eq!(one("box-sizing", "border-box"), Some(Value::Keyword(K::BorderBox)));
         assert_eq!(one("list-style-type", "disc"), Some(Value::Keyword(K::Disc)));
-        assert_eq!(one("list-style", "none"), Some(Value::Keyword(K::None)));
+        assert_eq!(parse("list-style", "none").first(), Some(&(ListStyleType, Value::Keyword(K::None))));
         assert_eq!(one("text-decoration", "underline"), Some(Value::Keyword(K::Underline)));
         assert_eq!(one("text-decoration-line", "line-through"), Some(Value::Keyword(K::LineThrough)));
-        assert_eq!(one("text-decoration", "underline red"), Some(Value::Keyword(K::Underline)));
+        assert_eq!(parse("text-decoration", "underline red").first().map(|d| d.1), Some(Value::Keyword(K::Underline)));
     }
 
     #[test]
@@ -2562,7 +2832,7 @@ mod tests {
         assert_eq!(line("underline"), Some(Value::Keyword(K::Underline)));
         assert_eq!(line("underline red wavy 2px"), Some(Value::Keyword(K::Underline)));
         assert_eq!(line("red"), Some(Value::Keyword(K::None)));
-        assert_eq!(line("underline overline"), Some(Value::Keyword(K::Underline)));
+        assert_eq!(line("underline overline"), Some(Value::Keyword(K::UnderlineOverline)));
         assert_eq!(line("1px solid red"), Some(Value::Keyword(K::None)));
         assert_eq!(line("bold"), None);
         assert_eq!(line("#ff"), None);
@@ -2579,15 +2849,15 @@ mod tests {
     fn background_shorthand() {
         let red = Value::Color(Color { r: 255, g: 0, b: 0, a: 255 });
         let none = Value::Keyword(K::None);
-        assert_eq!(parse("background", "red").len(), 7);
+        assert_eq!(parse("background", "red").len(), 10);
         assert_eq!(parse("background", "red")[..2], [(BackgroundColor, red), (BackgroundImage, none)]);
-        assert_eq!(parse("background", "#f00 url(a.png)").len(), 7);
+        assert_eq!(parse("background", "#f00 url(a.png)").len(), 10);
         assert_eq!(parse("background", "none")[..2], [(BackgroundColor, Value::Color(Color::TRANSPARENT)), (BackgroundImage, none)]);
         assert_eq!(parse("background", "bold"), vec![]);
         assert_eq!(parse("background", "#ff"), vec![]);
         assert_eq!(parse("background", "1px solid red"), vec![]);
         assert_eq!(parse("background", "red 10"), vec![]);
-        assert_eq!(parse("background", "image-set(a.png 1x)")[..2], [(BackgroundColor, Value::Color(Color::TRANSPARENT)), (BackgroundImage, none)]);
+        assert_eq!(parse("background", "image-set(a.png 1x)"), vec![]);
     }
 
     #[test]
@@ -2599,11 +2869,11 @@ mod tests {
         assert_eq!(parse("background-image", "URL( \"b.png\" )"), [(BackgroundImage, id("b.png"))]);
         assert_eq!(parse("background-image", "url('data:image/svg+xml,<svg a=\"1\"/>')"), [(BackgroundImage, id("data:image/svg+xml,<svg a=\"1\"/>"))]);
         assert_eq!(parse("background-image", "none"), [(BackgroundImage, none)]);
-        // An image that is not drawn is `none`, and the other declarations stay.
-        assert_eq!(parse("background-image", "image-set(a.png 1x)"), [(BackgroundImage, none)]);
-        assert_eq!(parse("background-image", "image-set(a.png 1x), url(a.png)"), [(BackgroundImage, none)]);
-        assert_eq!(parse("background-image", "url(a.png), url(b.png)"), [(BackgroundImage, id("a.png"))]);
-        assert_eq!(parse("background-image", "url(\"a,b.png\"), none"), [(BackgroundImage, id("a,b.png"))]);
+        assert_eq!(parse("background-image", "image-set(a.png 1x)"), vec![]);
+        assert_eq!(parse("background-image", "image-set('a2.png' 2x, 'a1.png' 1x)"), [(BackgroundImage, id("a1.png"))]);
+        // Two layers are a list.
+        assert_eq!(parse("background-image", "url(a.png), url(b.png)"), [(BackgroundImage, Value::Grid(0))]);
+        assert_eq!(parse("background-image", "url(\"a,b.png\"), none"), [(BackgroundImage, Value::Grid(0))]);
         assert_eq!(parse("background-image", "bold"), vec![]);
         assert_eq!(parse("background-image", "url(a.png) url(b.png)"), vec![]);
         assert_eq!(parse("background-size", "cover"), [(BackgroundSizeX, Value::Keyword(K::Cover)), (BackgroundSizeY, auto)]);
@@ -2620,7 +2890,7 @@ mod tests {
         assert_eq!(parse("background-position", "bottom left"), [(BackgroundPositionX, pct(0.0)), (BackgroundPositionY, pct(100.0))]);
         assert_eq!(parse("background-position", "right 5px"), [(BackgroundPositionX, pct(100.0)), (BackgroundPositionY, px(5.0))]);
         assert_eq!(parse("background-position", "left right"), vec![]);
-        assert_eq!(parse("background-position", "right 10px bottom 5px"), vec![]);
+        assert_eq!(parse("background-position", "right 10px bottom 5px"), [(BackgroundPositionX, Value::Length(Length::Calc(0))), (BackgroundPositionY, Value::Length(Length::Calc(1)))]);
         assert_eq!(parse("background-position-x", "right"), [(BackgroundPositionX, pct(100.0))]);
         assert_eq!(parse("background-position-y", "right"), vec![]);
         assert_eq!(parse("background-repeat", "no-repeat"), [(BackgroundRepeat, Value::Keyword(K::NoRepeat))]);
@@ -2631,18 +2901,18 @@ mod tests {
         assert_eq!(parse("background-repeat", "repeat-x repeat"), vec![]);
         // The shorthand.
         let all = parse("background", "#f00 url(a.png) no-repeat 10px 20% / 30px auto");
-        assert_eq!(all.len(), 7);
+        assert_eq!(all.len(), 10);
         assert!(all.contains(&(BackgroundImage, id("a.png"))));
         assert!(all.contains(&(BackgroundPositionX, px(10.0))) && all.contains(&(BackgroundPositionY, pct(20.0))));
         assert!(all.contains(&(BackgroundSizeX, px(30.0))) && all.contains(&(BackgroundSizeY, auto)));
         assert!(all.contains(&(BackgroundRepeat, Value::Keyword(K::NoRepeat))));
-        assert_eq!(parse("background", "url(a.png) center / cover").len(), 7);
+        assert_eq!(parse("background", "url(a.png) center / cover").len(), 10);
         assert_eq!(parse("background", "url(a.png) / cover"), vec![]);
         assert_eq!(parse("background", "center cover"), vec![]);
         assert_eq!(parse("background", "url(a.png) top left right bottom 1px"), vec![]);
         // `mask` has the same parts and no color; `-webkit-mask` is the same property.
         let mask = parse("mask", "url(m.svg) no-repeat center / 20px");
-        assert_eq!(mask.len(), 6);
+        assert_eq!(mask.len(), 10);
         assert!(mask.contains(&(MaskImage, id("m.svg"))) && mask.contains(&(MaskSizeX, px(20.0))) && mask.contains(&(MaskRepeat, Value::Keyword(K::NoRepeat))));
         assert_eq!(parse("mask", "red url(m.svg)"), vec![]);
         assert_eq!(parse("-webkit-mask", "url(m.svg) no-repeat"), parse("mask", "url(m.svg) no-repeat"));
@@ -2650,7 +2920,7 @@ mod tests {
         assert_eq!(parse("-webkit-mask-size", "contain"), parse("mask-size", "contain"));
         assert_eq!(parse("mask-position", "center"), [(MaskPositionX, pct(50.0)), (MaskPositionY, pct(50.0))]);
         assert_eq!(parse("mask-repeat", "repeat-y"), [(MaskRepeat, Value::Keyword(K::RepeatY))]);
-        assert_eq!(parse("mask", "none").len(), 6);
+        assert_eq!(parse("mask", "none").len(), 10);
         // A `calc()` that mixes units keeps its place in the list.
         let mut side = Side::default();
         let mut out = Vec::new();
@@ -2666,8 +2936,8 @@ mod tests {
         assert_eq!(parse("margin", "inherit").len(), 4);
         assert_eq!(parse("border", "initial").len(), 12);
         assert_eq!(parse("font", "inherit").len(), 5);
-        assert_eq!(parse("background", "inherit").len(), 7);
-        assert_eq!(parse("mask", "initial").len(), 6);
+        assert_eq!(parse("background", "inherit").len(), 10);
+        assert_eq!(parse("mask", "initial").len(), 10);
         assert_eq!(parse("margin", "inherit auto"), vec![]);
         assert_eq!(parse("nope", "inherit"), vec![]);
     }
