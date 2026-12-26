@@ -80,10 +80,13 @@ fn start_host(paths: &Paths) {
     };
     pass("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR"));
     pass("BARE_DATA_DIR", std::env::var_os("BARE_DATA_DIR").or_else(|| bare_os::data_dir().map(Into::into)));
-    for name in ["BARE_MCP_HOST_IDLE_MS", "WAYLAND_DISPLAY", "TMPDIR"] {
+    // Every variable that the crates read, without the `BARE_` prefix (section "Environment of the host" of `2026-12-26-host-socket.md`).
+    for name in ["BARE_MCP_HOST_IDLE_MS", "WAYLAND_DISPLAY", "TMPDIR", "TZ", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "DBUS_SESSION_BUS_ADDRESS"] {
         pass(name, std::env::var_os(name));
     }
-    unit.arg(&exe).arg("--host").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    // The host has no agent's folder: `/`, not the folder of the client that starts it.
+    pass("BARE_MCP_HOST_START", Some("systemd".into()));
+    unit.arg("--working-directory=/").arg(&exe).arg("--host").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let refused = match unit.output() {
         Ok(o) if o.status.success() => return,
         // The unit exists already: another client started the host.
@@ -92,7 +95,7 @@ fn start_host(paths: &Paths) {
     };
     if refused {
         let mut host = Command::new(exe);
-        host.arg("--host").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        host.arg("--host").current_dir("/").env("BARE_MCP_HOST_START", "session").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         bare_os::ipc::detach(&mut host);
         let _ = host.spawn();
     }

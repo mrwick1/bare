@@ -12,6 +12,8 @@ fn the_scope_of_the_client_that_started_the_host_stops_and_the_host_goes_on() {
     // `systemd-run --scope` talks to the real user manager, so it keeps the real environment. `env` gives the private one to bare-mcp.
     let inner = env.command(None);
     let mut cmd = Command::new("systemd-run");
+    let real = std::env::var_os("BARE_MCP_HOST_SYSTEMD_XDG").or_else(|| std::env::var_os("XDG_RUNTIME_DIR")).unwrap();
+    cmd.env("XDG_RUNTIME_DIR", real).env("DBUS_SESSION_BUS_ADDRESS", std::env::var_os("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default());
     cmd.args(["--user", "--scope", "--quiet", "--collect", &format!("--unit={scope}"), "--", "env"]);
     for (k, v) in inner.get_envs() {
         match v {
@@ -28,7 +30,8 @@ fn the_scope_of_the_client_that_started_the_host_stops_and_the_host_goes_on() {
     let mut b = env.client(None);
     assert!(b.open("main", None, "data:text/html,<title>b</title>").starts_with("ok"));
     // The scope stops: A and everything in its group end.
-    let stop = Command::new("systemctl").args(["--user", "stop", &format!("{scope}.scope")]).output().unwrap();
+    let real = std::env::var_os("BARE_MCP_HOST_SYSTEMD_XDG").or_else(|| std::env::var_os("XDG_RUNTIME_DIR")).unwrap();
+    let stop = Command::new("systemctl").env("XDG_RUNTIME_DIR", real).args(["--user", "stop", &format!("{scope}.scope")]).output().unwrap();
     assert!(stop.status.success(), "{}", String::from_utf8_lossy(&stop.stderr));
     assert!(a.child.wait().is_ok());
     assert!(alive(host), "the host died with the scope of its first client");

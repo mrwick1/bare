@@ -112,3 +112,35 @@ fn two_agents_with_one_session_name_and_one_request_id_have_their_own_pages() {
     assert!(b.call_id(5, "eval", json!({"session": "main", "js": "document.title"})).0.contains('B'));
     assert_eq!(env.host_pids().len(), 1);
 }
+
+#[test]
+fn a_route_body_file_with_a_relative_path_is_the_file_of_its_agent() {
+    let (env, site) = (Env::new("route"), site());
+    let (da, db, mut a, mut b) = two(&env);
+    std::fs::write(da.join("m.txt"), "mock of A").unwrap();
+    std::fs::write(db.join("m.txt"), "mock of B").unwrap();
+    for c in [&mut a, &mut b] {
+        let (r, err) = c.call_id(1, "open", json!({"url": format!("{}/page", site.origin), "session": "main", "profile_mode": "memory", "timeout_ms": 5000}));
+        assert!(!err, "{r}");
+        let (r, err) = c.call_id(2, "route", json!({"session": "main", "op": "add", "url": format!("{}/mocked*", site.origin), "body_file": "m.txt"}));
+        assert!(!err, "{r}");
+    }
+    // Many requests at once: some of them run on pool threads.
+    let js = format!("Promise.all(Array.from({{length: 24}}, (_, i) => fetch('{}/mocked?' + i).then(r => r.text()))).then(a => [...new Set(a)].join('|'))", site.origin);
+    assert!(a.eval("main", &js).contains("mock of A") && !a.eval("main", &js).contains("mock of B"));
+    assert!(b.eval("main", &js).contains("mock of B") && !b.eval("main", &js).contains("mock of A"));
+    assert_eq!(env.host_pids().len(), 1, "one host must serve both agents");
+}
+
+#[test]
+fn a_screenshot_path_is_in_the_folder_of_its_agent() {
+    let (env, site) = (Env::new("shot"), site());
+    let (da, db, mut a, mut b) = two(&env);
+    for (c, who) in [(&mut a, "a"), (&mut b, "b")] {
+        let (r, err) = c.call_id(1, "open", json!({"url": format!("{}/page", site.origin), "session": "main", "profile_mode": "memory", "timeout_ms": 5000}));
+        assert!(!err, "{who}: {r}");
+        let (r, err) = c.call_id(2, "screenshot", json!({"session": "main", "path": "shot.png"}));
+        assert!(!err, "{who}: {r}");
+    }
+    assert!(da.join("shot.png").is_file() && db.join("shot.png").is_file());
+}

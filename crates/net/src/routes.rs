@@ -113,7 +113,7 @@ impl Parts {
                 let body = match (self.body, self.body_file) {
                     (Some(_), Some(_)) => return Err("give body or body_file, not both".into()),
                     (Some(t), None) => Body::Text(t.into_bytes()),
-                    (None, Some(f)) => Body::File(f.into()),
+                    (None, Some(f)) => Body::File(bare_os::ipc::absolute(std::path::Path::new(&f))),
                     (None, None) => Body::Text(Vec::new()),
                 };
                 let mut headers = self.headers;

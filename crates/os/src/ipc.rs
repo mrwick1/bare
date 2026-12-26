@@ -10,6 +10,36 @@ use std::{io, path::Path};
 pub fn own_folder(dir: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
+        let r = own_folder_linux(dir);
+        OWN.with(|o| o.set(r.is_ok()));
+        r
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "a working folder for each client needs Linux"))
+    }
+}
+
+thread_local! {
+    /// Set on a thread that called `own_folder`. A path that this thread keeps for later use must not stay relative: another thread has another folder.
+    static OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread has its own folder (`own_folder`).
+pub fn has_own_folder() -> bool {
+    OWN.with(std::cell::Cell::get)
+}
+
+/// `p` as an absolute path when this thread has its own folder (`own_folder`), else `p` as it is. Use it for a path that outlives the
+/// call or that another thread opens: a download folder, a file that a route serves, a file that an upload reads.
+pub fn absolute(p: &Path) -> std::path::PathBuf {
+    if OWN.with(std::cell::Cell::get) { std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()) } else { p.to_path_buf() }
+}
+
+#[cfg(target_os = "linux")]
+fn own_folder_linux(dir: &Path) -> io::Result<()> {
+    {
         unsafe extern "C" {
             fn unshare(flags: i32) -> i32;
         }
@@ -19,11 +49,6 @@ pub fn own_folder(dir: &Path) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         std::env::set_current_dir(dir)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = dir;
-        Err(io::Error::new(io::ErrorKind::Unsupported, "a working folder for each client needs Linux"))
     }
 }
 

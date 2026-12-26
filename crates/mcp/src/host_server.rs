@@ -144,6 +144,10 @@ impl Server {
         if hello["protocol"] != hostmode::PROTOCOL {
             return refuse(&mut out, format!("the host speaks protocol {}, the client {}", hostmode::PROTOCOL, hello["protocol"]));
         }
+        // The time zone is process-wide. A client with another one gets an own process, where its `TZ` is the zone.
+        if hello["tz"].as_str() != std::env::var("TZ").ok().as_deref() {
+            return refuse(&mut out, "the time zone (TZ) of this client is not the one of the host".into());
+        }
         let cwd = hello["cwd"].as_str().map(std::path::PathBuf::from);
         if let Some(c) = &cwd
             && !c.is_dir()

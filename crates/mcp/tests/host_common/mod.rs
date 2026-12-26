@@ -51,7 +51,7 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &self.xdg)
             .env("BARE_MCP_HOST_IDLE_MS", self.idle_ms.to_string())
             .env("BARE_MCP_TOOLS", "all")
-            .env("BARE_MCP_HOST_SYSTEMD_XDG", std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+            .env("BARE_MCP_HOST_SYSTEMD_XDG", std::env::var_os("BARE_MCP_HOST_SYSTEMD_XDG").or_else(|| std::env::var_os("XDG_RUNTIME_DIR")).unwrap());
         if let Some(d) = cwd {
             c.current_dir(d);
         }

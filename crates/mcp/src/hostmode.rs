@@ -66,6 +66,7 @@ pub(crate) fn hello() -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "cwd": std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned()),
         "wayland": std::env::var("WAYLAND_DISPLAY").ok(),
+        "tz": std::env::var("TZ").ok(),
         "tools": std::env::var("BARE_MCP_TOOLS").ok().filter(|v| v == "all"),
         "snapshot_mode": std::env::var("BARE_MCP_SNAPSHOT_MODE").ok().filter(|v| v == "all"),
     })
