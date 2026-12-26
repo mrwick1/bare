@@ -242,8 +242,8 @@ impl Client {
         // another device.
         let (jar, site, identity) = (self.jar.clone(), self.site.clone(), self.identity.clone());
         let (require_corp, worker_entry) = (self.require_corp.clone(), self.worker_entry.clone());
-        // Its timing records go to the list of the client that spawned it, not to the list of the first fork.
-        let log = self.log.clone();
+        // The timing records, the body capture and the mock rules belong to the session that spawned the job, not to the first fork.
+        let (log, capture, routes) = (self.log.clone(), self.capture.clone(), self.routes.clone());
         let completions = self.completions.clone();
         let queued_at = completions.as_ref().map(|_| self.queued_at.or(initiated).unwrap_or_else(Instant::now));
         let observe_ids = bare_observe::process::context();
@@ -257,6 +257,8 @@ impl Client {
             client.require_corp = require_corp;
             client.worker_entry = worker_entry;
             client.log = log;
+            client.capture = capture;
+            client.routes = routes;
             let r = job(client);
             finish.set(Slot::Done(r));
         });

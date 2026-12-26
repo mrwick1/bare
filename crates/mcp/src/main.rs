@@ -73,8 +73,8 @@ struct Live {
     profile: String,
     /// The last full `snapshot` reply: the arguments, the document and a hash of the text without the rev line.
     last_snap: Option<(String, String, u64)>,
-    /// The claim of this session on its disk profile. Ends with the session.
-    uses: Option<ProfileUse>,
+    /// The claim of this session on its disk profile. The tabs that it opened share it: it ends with the last of them.
+    uses: Option<Arc<ProfileUse>>,
 }
 
 /// The sessions of this process that use each disk profile, by directory.
@@ -630,6 +630,9 @@ struct Tab {
     red: Redactor,
     vars: HashMap<String, String>,
     state: Option<StorageState>,
+    /// The profile of the opener, as `sessions` shows it, and the claim on it.
+    profile: String,
+    uses: Option<Arc<ProfileUse>>,
     url: String,
     opener: Option<bare_drive::run::PopupOpener>,
     done: mpsc::Sender<Result<(), String>>,
@@ -895,7 +898,7 @@ impl Server {
             let Ok((claim, others)) = ProfileUse::take(p.dir(), saved && named.is_some()) else {
                 return Err(format!("{note}: another session uses this profile, and a saved state would replace its tokens: open it with profile_mode=memory, or close the other session"));
             };
-            uses = Some(claim);
+            uses = Some(Arc::new(claim));
             if others > 0 {
                 note += &format!(" (shared with {others} {})", if others == 1 { "session" } else { "sessions" });
             } else if std::fs::read_dir(p.dir()).is_ok_and(|d| d.flatten().all(|e| e.file_name() == "profile.lock")) {
@@ -1938,10 +1941,11 @@ impl Server {
         let base = from.split('~').next().unwrap_or(from);
         let l = self.live.get_mut(from).ok_or("the opener is gone")?;
         let (size, timeout, window, red, vars, state) = (l.opt.size, l.opt.timeout, l.opt.window, l.red.clone(), l.vars.clone(), l.session.tab_state());
+        let (profile, uses) = (l.profile.clone(), l.uses.clone());
         let (mut opt, _, _) = self.options(&json!({"width": size.0, "height": size.1, "timeout_ms": timeout.as_millis() as u64, "window": window}))?;
         opt.progress = false;
         let (done, wait) = mpsc::channel();
-        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, url: url.to_string(), opener, done })?;
+        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, profile, uses, url: url.to_string(), opener, done })?;
         loop {
             if cancelled() {
                 return Err("cancelled".into());
@@ -1957,7 +1961,7 @@ impl Server {
 
     /// The first load of a tab, on its own thread. Gives the result for the opener, and where to send it. A failed load leaves no session.
     fn begin_tab(&mut self, name: &str, t: Tab) -> (mpsc::Sender<Result<(), String>>, Result<(), String>) {
-        let Tab { opt, red, vars, state, url, opener, done } = t;
+        let Tab { opt, red, vars, state, profile, uses, url, opener, done } = t;
         let mut session = Session::new(&opt);
         if let Some(opener) = opener {
             session.set_popup_opener(opener);
@@ -1969,7 +1973,7 @@ impl Server {
         self.wake_on_done(&mut session);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())));
         session.set_downloads(dl.clone());
-        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into(), last_snap: None, uses: None });
+        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile, last_snap: None, uses });
         let args = json!({"session": name, "compact": true});
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
@@ -2435,7 +2439,7 @@ fn tools() -> Value {
         {
             "name": "open",
             "description": "Start a live session: load URL: http(s), about:blank, data: (write %23 for #) or file: (needs --file-root or BARE_FILE_ROOT on the server). A new open starts a new session with only its own options; the old one ends. state= with no profile: memory. Emulation options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals). Returns a receipt: ok or the failure, time, script errors, failed requests.",
-            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string"}, "profile": {"type": "string", "description": "Profile name or path. Default: default."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: nothing read or saved."}, "state": {"type": "string", "description": "Saved session name to start from."}, "file": {"type": "string", "description": "With state: read the session from this file."}, "snapshot": {"type": "boolean", "description": "Add the snapshot after the receipt."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "report": {"type": "boolean", "description": "The full JSON report instead of the receipt."}, "fresh": {"type": "boolean", "description": "No cache or connections from earlier opens."}})), &["url"]),
+            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (needs BARE_FILE_ROOT)."}, "profile": {"type": "string", "description": "Name or path. Default: default."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: nothing read or saved."}, "state": {"type": "string", "description": "Saved session to start from."}, "file": {"type": "string", "description": "With state: read it from this file."}, "snapshot": {"type": "boolean", "description": "Add the snapshot."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "report": {"type": "boolean", "description": "Full JSON report, not a receipt."}, "fresh": {"type": "boolean", "description": "No cache or connections from earlier opens."}})), &["url"]),
         },
         {
             "name": "step",
@@ -2449,7 +2453,7 @@ fn tools() -> Value {
         },
         {
             "name": "ensure_session",
-            "description": "Get a logged-in live page. Restores the session saved under name (memory, else file), opens url and runs check. If none is saved or check fails, opens url with an empty session, runs login, runs check, and saves the session. With expired, a failed restored check must also pass those steps before login. The page stays open: go on with step. Returns session: restored, created or recreated. Use ${NAME} with secrets_file for credentials. Runs in memory.",
+            "description": "Get a logged-in live page. Restores the session saved under name (memory, else file), opens url and runs check. If none is saved or check fails, opens url with an empty session, runs login, runs check, and saves the session. With expired, a failed restored check must also pass those steps before login. The page stays open: go on with step. Returns session: restored, created or recreated. Use ${NAME} with secrets_file for credentials.",
             "inputSchema": with(json!({
                 "name": {"type": "string"},
                 "url": {"type": "string", "description": "The page to open."},

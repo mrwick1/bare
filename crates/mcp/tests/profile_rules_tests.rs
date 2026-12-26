@@ -51,7 +51,7 @@ fn site() -> String {
                 let n = s.read(&mut buf).unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]).to_string();
                 let set = if head.starts_with("GET /set") { "Set-Cookie: sessiontok=s3cr3t-value-77; Path=/; Max-Age=3600\r\n" } else { "" };
-                let body = r#"<!doctype html><title>Login</title><button onclick="localStorage.setItem('in','yes'); location.reload()">Sign in</button>
+                let body = r#"<!doctype html><title>Login</title><button onclick="localStorage.setItem('in','yes'); location.reload()">Sign in</button><button id=tab onclick="open('/')">Tab</button>
                     <script>if (localStorage.getItem('in')) document.body.innerHTML = '<h1>Welcome</h1>';</script>"#;
                 let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n{set}\r\n{body}", body.len()).as_bytes());
             });
@@ -132,6 +132,28 @@ fn clearing_local_or_cookies_is_refused_while_another_session_uses_the_profile()
     s.call("close", json!({"session": "b"}));
     s.call("storage", json!({"session": "a", "area": "local", "action": "clear"}));
     s.call("storage", json!({"session": "a", "area": "cookies", "action": "clear"}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tab that the page opened uses the profile with its opener: the two are one use, which ends with the last of them.
+#[test]
+fn a_tab_holds_the_profile_of_its_opener() {
+    let (url, dir) = (site(), data_dir("tab"));
+    let mut s = Server::start(&dir);
+    s.open("a", &url, json!({"profile": "work"}));
+    let r = s.call("act", json!({"session": "a", "op": "click", "loc": "css=\"#tab\"", "snapshot": false}));
+    assert!(r.contains("opened tab: a~2"), "{r}");
+    s.open("b", &url, json!({"profile": "work"}));
+    let (r, err) = s.try_call("storage", json!({"session": "a~2", "area": "cookies", "action": "clear"}));
+    assert!(err && r.contains("another session uses"), "{r}");
+    s.call("close", json!({"session": "b"}));
+    s.call("storage", json!({"session": "a~2", "area": "cookies", "action": "clear"}));
+    s.call("close", json!({"session": "a"}));
+    let r = s.call("profiles", json!({}));
+    assert!(r.contains("sessions here: 1"), "{r}");
+    let r = s.call("close", json!({"session": "a~2"}));
+    assert!(r.contains("profile work"), "{r}");
+    assert!(s.call("profiles", json!({})).contains("sessions here: 0"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

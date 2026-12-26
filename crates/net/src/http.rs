@@ -399,9 +399,9 @@ pub struct Client {
     // The identity that every request of this client sends (see `set_identity`). A fork shares it.
     tape: Option<Arc<replay::Tape>>,
     // Record or replay of replies (see `replay.rs`). Off unless `BARE_NET_RECORD` or `BARE_NET_REPLAY` is set, or a test sets it. A fork shares it.
-    capture: Option<Arc<capture::Capture>>,
+    pub(crate) capture: Option<Arc<capture::Capture>>,
     // The bodies that an agent reads back (see `capture.rs`). `None`, or off: a request costs one load. A fork shares it.
-    routes: Option<Arc<routes::Routes>>,
+    pub(crate) routes: Option<Arc<routes::Routes>>,
     // The rules that mock requests for an agent (see `routes.rs`). `None`, or no rule: a request costs one load. A fork shares it.
     pub(crate) log: Option<Arc<trace::Log>>,
     // The timing records of this client (see `trace.rs`). `None`: the process-wide list. A fork shares it.
