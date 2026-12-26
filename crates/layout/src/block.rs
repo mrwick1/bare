@@ -111,6 +111,8 @@ pub struct Pos {
 #[inline(always)]
 pub fn resolve(cx: &Cx, v: Value, base: Option<f32>) -> Option<f32> {
     let px = match v {
+        // Most margins and paddings: nothing to cut.
+        Value::Length(Length::Px(0.0)) => return Some(0.0),
         Value::Length(Length::Px(x)) => Some(x),
         Value::Length(Length::Percent(p)) => {
             if base.is_none() {
@@ -136,7 +138,8 @@ pub fn resolve(cx: &Cx, v: Value, base: Option<f32>) -> Option<f32> {
         }
         _ => None,
     };
-    px.map(|px| px.clamp(-MAX_PX, MAX_PX))
+    // Cut to 1/64 px towards 0: the `LayoutUnit` of Chrome.
+    px.map(|px| crate::font::whole(px.clamp(-MAX_PX, MAX_PX) * 64.0) / 64.0)
 }
 
 /// The size of the picture of a replaced element.
@@ -1070,7 +1073,17 @@ pub(crate) mod tests {
         let styles = rules.compute(&doc);
         // As the host does before a layout: the `::before` and `::after` nodes.
         bare_css::generated::sync(&mut doc, &styles);
-        let layout = crate::layout(&doc, &styles, (800.0, 600.0));
+        let mut layout = crate::layout(&doc, &styles, (800.0, 600.0));
+        // A letter is 9.6 px wide, and layout keeps lengths in 1/64 px: 28.8 becomes 28.8125. The tests name the tenth that is so near.
+        // `text_grid_tests.rs` checks the exact numbers.
+        for f in &mut layout.fragments {
+            for v in [&mut f.rect.x, &mut f.rect.w] {
+                let tenth = (*v * 10.0).round() / 10.0;
+                if (*v - tenth).abs() <= 1.0 / 64.0 {
+                    *v = tenth;
+                }
+            }
+        }
         (doc, layout)
     }
 
@@ -1198,7 +1211,7 @@ pub(crate) mod tests {
         let css = "#d { width: 100px; height: 50px; padding: 10px; border: 5px solid; box-sizing: border-box }";
         assert_eq!(rect("<div id=d></div>", css, "d"), r(8.0, 8.0, 100.0, 50.0));
         // Percent padding is of the parent's width, also on top.
-        assert_eq!(rect("<div id=d style='padding-top:10%'></div>", "", "d").h, 78.4);
+        assert_eq!(rect("<div id=d style='padding-top:10%'></div>", "", "d").h, 78.390625);
     }
 
     #[test]

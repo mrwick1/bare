@@ -1768,7 +1768,7 @@ pub const NO_EFFECT: &[(&str, &str)] = &[
     ("math-style", "MathML is not laid out"),
     ("overscroll-behavior, touch-action", "there is no overscroll effect and no touch panning to stop"),
     ("print-color-adjust", "there is no print"),
-    ("text-rendering, shape-rendering, text-decoration-skip-ink", "one quality of drawing"),
+    ("text-rendering, shape-rendering", "one quality of drawing"),
     ("unicode-bidi", "the bidi rules of the text are used"),
     ("will-change", "it is a hint"),
 ];
