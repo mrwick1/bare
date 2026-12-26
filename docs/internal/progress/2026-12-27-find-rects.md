@@ -77,12 +77,17 @@ code. The 2 count tests check that N reads of one layout build the index once, a
 Byte-for-byte: `find` output of the old and the new `bare-mcp`, 11 queries on 13 pages (the table page and the fixtures of
 `tools/fixtures/agent-eval` and `crates/paint/tests/fixtures`): 143 of 143 equal.
 
+## Cost rows
+`tools/js/cost_matrix.sh -g 'layout|rect|session_load'`, both trees at default release flags, glibc, minimum of 3 runs. The grep
+matches 6 rows. Limit +0.5%. All rows pass under glibc (jemalloc skipped by the script): `table-fixed-layout` 20000 +0.023%, 200000
++0.024%; `session_load` chain 1 -0.021%, chain 10 -0.067%, heavy 1 -0.018%, heavy 10 +0.005%. No row is over the rule, so nothing
+goes to `cost-debt.md`. (`perf` needs root here: a wrapper ran `sudo -n perf`.)
+
 ## Not tested
 - Miri (no unsafe code changed).
 - The second layout now charges 1 step on a repeat read (the full charge before). This follows `layout_shared`. A script that
   reads many `br` rects spends less of its step budget than before.
 - Real sites. Only generated pages and the repo fixtures.
-- Cost rows: see below.
 
 ## Noticed, not changed
 - `text_at` (`browser_rects.rs`) still scans the fragments for the first box of an ancestor: one scan for each call, not one for each element.
