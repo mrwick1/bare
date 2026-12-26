@@ -38,6 +38,9 @@ DNS (2026-10-29, real network, so the numbers move with the resolver):
 | --- | --- | --- | --- |
 | Cold lookup (cache of the OS resolver flushed) | about 113 ms (2 round trips of 56 ms) | about 56 ms | The A and AAAA questions go out at the same time. The noise of the upstream resolver is large (55 ms to 2 s), so only a run with a steady network shows the gain |
 | Lookup that hits our cache | 47 µs | 0.4 µs | The cache comes before the read of `/etc/hosts` |
+| Cold lookup with a silent first server (2026-12-27, fake servers, 3 runs) | 10.5 s for 1 new name, 51.4 s for 9 | 1.04 s for 1 new name, 1.09 s for 9 | After 1 s without an answer we ask the next server too and keep listening to the first. A server that was silent goes last for 60 s |
+| Server that drops AAAA (2026-12-27) | the page fails after 10.5 s | the page loads in 75 ms | One family with addresses and no answer of the other after 50 ms: we use the addresses. Such an answer is cached for 30 s at most |
+| Cold lookups, `ok` case (2026-12-27, instructions of the whole page) | 5.47M, 8.88M and 17.9M for 1, 9 and 31 new names | 5.40M, 7.76M and 13.9M | A and AAAA share one socket, and the lookup makes no thread when the first server answers |
 
 HTTP body (2026-10-29, `bare-stress scale net-body`, a server on 127.0.0.1, so only our own time and memory count):
 

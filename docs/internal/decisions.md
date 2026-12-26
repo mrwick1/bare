@@ -2505,3 +2505,11 @@ Trigger: `snapshot`, `find`, `read` and `act` could not reach the content of a `
 - `sandbox` counts for `srcdoc` frames only. Pages put HTML that they do not trust in `<iframe sandbox srcdoc>`, and that HTML did not run before this change. Without `allow-same-origin` the page is at `about:blank` (opaque origin). Without `allow-scripts` its script elements and `on*` attributes are removed before it runs, also in nested `srcdoc` frames.
 - Known deviations: `location.href` is the URL of the parent, not `about:srcdoc`. `contentDocument` is `null`. `contentWindow` is a `RemoteWindow`, so a read of another key (`contentWindow.chrome`) throws `SecurityError`; before this change it gave `undefined`. A `<base>` of the parent is not used. In an opaque frame a relative URL does not load. `noscript` content does not show in a frame with no scripts. `removeAttributeNS`, `removeAttributeNode` and `toggleAttribute` do not load `src` again.
 - Not built: the other `sandbox` tokens, and `sandbox` for http(s) and `blob:` frames. A sandboxed `srcdoc` frame that navigates away is a plain frame.
+
+## A silent DNS server costs about a second once (2026-12-27)
+Trigger: with a dead first server in `resolv.conf`, each new name waited 10 s, and a server that drops AAAA made the whole lookup fail. Code: `dns.rs`. Progress: `progress/2026-12-27-dns-servers.md`.
+- One server: nothing changes (5 s for each try, two rounds). More servers: the first one gets 1 s alone, then each next server is asked too, and every server stays under its own 5 s. The first valid answer of each question wins. A slow server that is alive still answers.
+- A and AAAA go over one socket with two random IDs. The first server needs no thread. Threads only listen to servers that are late.
+- One family with addresses and the other late (50 ms, RFC 8305 section 3) or failed: the addresses are used and kept for 30 s at most. NXDOMAIN and alias answers keep their meaning.
+- A server that sent nothing for 1 s while another one answered goes last for 60 s. The list of servers is the key: a change drops the memory.
+- A wrong ID or a wrong question is never an answer and ends that try, as before. SERVFAIL or REFUSED now moves to the next server at once.
