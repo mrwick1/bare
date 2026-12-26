@@ -114,7 +114,7 @@ fn hit(doc: &Document, styles: &Styles, layout: &Layout, scrolled: Option<(&Area
     }
     // From the bottom to the top, as painted.
     let mut painted = Vec::with_capacity(8);
-    h.context(0, 0, page, true, &mut painted, &mut Vec::new());
+    h.context(0, 0, page, true, &mut painted, &mut Vec::new(), &mut Vec::new());
     let mut top_first: Vec<NodeId> = Vec::with_capacity(painted.len() + 1);
     let pseudo = doc.has_pseudo();
     for &n in painted.iter().rev() {
@@ -248,13 +248,15 @@ impl Hit<'_> {
     /// Put the elements under the point `p` inside the context that starts at the fragment `i` on `out`, from the bottom to the top.
     /// `live` is false while the point is outside a clipping box around: then only a fixed box can be hit. `hoist` is the list of
     /// the stacking context around: the boxes with a `z-index` wait there.
-    fn context(&self, i: usize, depth: usize, p: Point, live: bool, out: &mut Vec<NodeId>, hoist: &mut Vec<Waiting>) {
-        self.context_with(i, depth, p, live, out, hoist, Vec::new());
+    fn context(&self, i: usize, depth: usize, p: Point, live: bool, out: &mut Vec<NodeId>, hoist: &mut Vec<Waiting>, pos: &mut Vec<(usize, Point, bool)>) {
+        self.context_with(i, depth, p, live, out, hoist, Vec::new(), pos);
     }
 
     /// `adopted`: fixed boxes that the box holds in the tree, with their points. See `display::adopted`.
+    /// `pos` is the shared list of the `z-index` 0 or `auto` positioned boxes on their way up to the nearest stacking context: a box
+    /// that makes no stacking context (a float or a `z-index: auto` positioned box) leaves its own there for that ancestor to drain.
     #[allow(clippy::too_many_arguments)]
-    fn context_with(&self, i: usize, depth: usize, p: Point, live: bool, out: &mut Vec<NodeId>, hoist: &mut Vec<Waiting>, adopted: Vec<(usize, Point, bool)>) {
+    fn context_with(&self, i: usize, depth: usize, p: Point, live: bool, out: &mut Vec<NodeId>, hoist: &mut Vec<Waiting>, adopted: Vec<(usize, Point, bool)>, pos: &mut Vec<(usize, Point, bool)>) {
         if depth >= MAX_DEPTH {
             return;
         }
@@ -305,7 +307,7 @@ impl Hit<'_> {
         let inside = out.len();
         let mut floats: Vec<(usize, Point, bool)> = Vec::new();
         let mut lines: Vec<Line> = Vec::new();
-        let mut positioned: Vec<(usize, Point, bool)> = Vec::new();
+        let base = pos.len();
         let end = f.end as usize;
         let mut j = i + 1;
         while j < end {
@@ -361,7 +363,7 @@ impl Hit<'_> {
                                 if z != 0 {
                                     hoist.push(Waiting { z, frag: j, at, live });
                                 } else if !self.taken.borrow().contains(&(j as u32)) {
-                                    positioned.push((j, at, live));
+                                    pos.push((j, at, live));
                                 }
                             }
                             j = g.end as usize;
@@ -373,7 +375,7 @@ impl Hit<'_> {
                                 crate::display::fixed_under(self.doc, self.frags, &self.fixed_root, &mut taken, g.node).into_iter().map(|j| (j as usize, self.window, true)).collect()
                             };
                             if live || !mine.is_empty() || self.fixed_inside(j, g.end as usize) {
-                                self.context_with(j, depth + 1, p, live, out, hoist, mine);
+                                self.context_with(j, depth + 1, p, live, out, hoist, mine, pos);
                             }
                             j = g.end as usize;
                         }
@@ -396,22 +398,40 @@ impl Hit<'_> {
             }
         }
         for (j, at, live) in floats {
-            self.context(j, depth + 1, at, live, out, hoist);
+            self.context(j, depth + 1, at, live, out, hoist, pos);
         }
         for line in lines {
             match line {
                 Line::Node(n) => out.push(n),
-                Line::Context(j, at, live) => self.context(j, depth + 1, at, live, out, hoist),
+                Line::Context(j, at, live) => self.context(j, depth + 1, at, live, out, hoist, pos),
             }
         }
-        positioned.extend(adopted);
-        crate::display::tree_order(self.doc, &self.tree, self.frags, &mut positioned, |p| p.0);
-        let mut k = 0;
-        while k < positioned.len() {
-            let n = crate::display::adopted(self.doc, &self.tree, self.frags, &positioned, k, |p| p.0);
-            let (j, at, live) = positioned[k];
-            self.context_with(j, depth + 1, at, live, out, hoist, positioned[k + 1..k + 1 + n].to_vec());
-            k += 1 + n;
+        pos.extend(adopted);
+        let end = pos.len();
+        // A box that makes no stacking context (a float or a `z-index: auto` positioned box) does not hold its positioned descendants
+        // (with `z-index` auto or 0): they belong to the context of its nearest stacking ancestor, and are hit there in tree order with
+        // its own, over an earlier positioned sibling such as a `::before` overlay (CSS 2.1, Appendix E, step 8). So this box leaves them
+        // in `pos` for that ancestor to drain. A box that clips or paints as one unit (an inline-block) keeps them (the twin of `display.rs`).
+        let unit = matches!(self.tree.kind(f.node), Kind::Atomic) || self.item(f.node, self.tree.kind(f.node));
+        let bubble = i > 0 && !sc && !clips(&self.tree, f.node) && !unit;
+        if !bubble {
+            crate::display::tree_order(self.doc, &self.tree, self.frags, &mut pos[base..end], |p| p.0);
+            let mut k = base;
+            let mut end = end;
+            while k < end {
+                let n = crate::display::adopted(self.doc, &self.tree, self.frags, &pos[base..end], k - base, |p| p.0);
+                let (j, at, live) = pos[k];
+                let more = pos[k + 1..k + 1 + n].to_vec();
+                self.context_with(j, depth + 1, at, live, out, hoist, more, pos);
+                k += 1 + n;
+                // A box drained here can bubble up positioned descendants of its own; sort the ones still to drain back into tree order.
+                let grown = pos.len();
+                if grown != end {
+                    crate::display::tree_order(self.doc, &self.tree, self.frags, &mut pos[k..grown], |p| p.0);
+                    end = grown;
+                }
+            }
+            pos.truncate(base);
         }
         if sc && !own.is_empty() {
             // The negative ones go behind the blocks of the context, the others over everything it painted.
@@ -419,7 +439,7 @@ impl Hit<'_> {
             let mut behind = Vec::new();
             for w in &own {
                 let to = if w.z < 0 { &mut behind } else { &mut *out };
-                self.context(w.frag, depth + 1, w.at, w.live, to, &mut Vec::new());
+                self.context(w.frag, depth + 1, w.at, w.live, to, &mut Vec::new(), pos);
             }
             out.splice(inside..inside, behind);
         }
@@ -582,6 +602,22 @@ mod tests {
             let (x, y) = (p.layout.fragments.iter().find(|f| f.node == p.id("next")).map(|f| (f.rect.x + 2.0, f.rect.y + 2.0))).expect("button");
             assert_eq!(p.at(x, y), "next", "card style {card:?}");
         }
+    }
+
+    /// The Gmail toolbar: a `z-index: 3` toolbar with an absolute `::before` overlay holds a float, then a `z-index: auto`
+    /// relative box, then the "Labels" button as a `z-index: 0` box. The float does not hold the button for stacking; it bubbles
+    /// to the toolbar's context and is hit over the `::before`, an earlier positioned sibling there (CSS 2.1 Appendix E, step 8).
+    #[test]
+    fn a_zero_index_button_in_a_float_is_hit_over_the_toolbar_before() {
+        let p = page(
+            "<style>body{margin:0} \
+             #t{position:relative;z-index:3;height:60px} \
+             #t::before{content:\"\";position:absolute;top:0;left:0;right:0;bottom:0} \
+             .f{float:left} .m{position:relative} \
+             #b{position:relative;z-index:0;width:60px;height:60px}</style>\
+             <div id=t><div class=f><div class=m><div id=b></div></div></div></div>",
+        );
+        assert_eq!(p.at(30.0, 30.0), "b", "the z-index:0 button in the float is hit over the toolbar ::before");
     }
 
     #[test]
