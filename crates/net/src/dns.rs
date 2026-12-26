@@ -33,9 +33,11 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const PARTIAL_TTL: u32 = 30;
 // A silent first server gets this long to answer alone. Then we ask the next server too and keep listening to the first.
 const HEDGE: Duration = Duration::from_secs(1);
-// When one family has addresses, the other family gets this long (RFC 8305 section 3: "Resolution Delay", 50 ms).
+// When one family has addresses, the other family gets twice the time that the first one took, but at least this long
+// (RFC 8305 section 3: "Resolution Delay", 50 ms) and at most `GRACE_MAX`.
 const GRACE: Duration = Duration::from_millis(50);
-// How long a silent server goes last.
+const GRACE_MAX: Duration = Duration::from_millis(500);
+// How long we remember that a server was silent.
 const SILENT_FOR: Duration = Duration::from_secs(60);
 const MAX_ALIASES: usize = 8; // stop alias chains that never end
 
@@ -106,7 +108,7 @@ pub fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
 /// Both questions go out together. When one family has addresses and the other fails or is late by more than `GRACE`, we
 /// use the addresses we have (RFC 8305 section 3). Some routers drop AAAA questions. Then the page would wait 10 s for an
 /// answer that never comes, although the IPv4 address was there at once.
-fn lookup(health: &Mutex<Silent>, servers: &[SocketAddr], name: &str) -> Result<(Vec<IpAddr>, u32), String> {
+fn lookup(health: &'static Mutex<Silent>, servers: &[SocketAddr], name: &str) -> Result<(Vec<IpAddr>, u32), String> {
     let mut name = name.to_string();
     for _ in 0..MAX_ALIASES {
         let res = exchange(health, servers, &name);
@@ -150,8 +152,9 @@ fn qi(qtype: u16) -> usize {
     usize::from(qtype == TYPE_AAAA)
 }
 
-/// The servers that were silent while another one answered. We ask them last for `SILENT_FOR`.
-/// The memory belongs to one list of servers. When the list changes, the memory is gone.
+/// The servers that sent no packet for a whole `TIMEOUT`. A silent server keeps its place in the order: the first server
+/// may know names that the others do not, so an answer of the first server always counts first. We only do not wait `HEDGE`
+/// after a silent server for `SILENT_FOR`. The memory belongs to one list of servers. When the list changes, the memory is gone.
 struct Silent {
     list: Vec<SocketAddr>,
     until: Vec<(SocketAddr, Instant)>,
@@ -164,22 +167,20 @@ impl Silent {
         Silent { list: Vec::new(), until: Vec::new() }
     }
 
-    /// `servers`, with the silent ones moved to the end. The other order stays as it is.
-    fn order(&mut self, servers: &[SocketAddr], now: Instant) -> Vec<SocketAddr> {
+    /// For each of `servers`: is it silent now?
+    fn flags(&mut self, servers: &[SocketAddr], now: Instant) -> Vec<bool> {
         if self.list != servers {
             self.list = servers.to_vec();
             self.until.clear();
         }
         self.until.retain(|&(_, end)| end > now);
-        let (quiet, mut order): (Vec<_>, Vec<_>) = servers.iter().copied().partition(|s| self.until.iter().any(|(u, _)| u == s));
-        order.extend(quiet);
-        order
+        servers.iter().map(|s| self.until.iter().any(|(u, _)| u == s)).collect()
     }
 
-    fn mark(&mut self, servers: &[SocketAddr], silent: &[SocketAddr], now: Instant) {
+    fn mark(&mut self, servers: &[SocketAddr], server: SocketAddr, now: Instant) {
         if self.list == servers {
-            self.until.retain(|(u, _)| !silent.contains(u));
-            self.until.extend(silent.iter().map(|&s| (s, now + SILENT_FOR)));
+            self.clear(server);
+            self.until.push((server, now + SILENT_FOR));
         }
     }
 
@@ -192,6 +193,7 @@ impl Silent {
 struct Round {
     res: [Option<Res>; 2],
     errs: [String; 2], // the last error of each question that has no result yet
+    start: Instant,
     grace_end: Option<Instant>, // when we stop waiting for the family that is still missing
 }
 
@@ -203,7 +205,10 @@ impl Round {
             Ok(_) if self.res[i].is_some() => true,
             Ok(answer) => {
                 if answer.as_ref().is_some_and(|a| !a.addrs.is_empty()) {
-                    self.grace_end.get_or_insert(Instant::now() + GRACE);
+                    // The other family gets as long as this one took, twice, but at least 50 ms and at most 500 ms. A resolver
+                    // that asks the upstream servers for a cold name answers both families at about the same time.
+                    let wait = (self.start.elapsed() * 2).clamp(GRACE, GRACE_MAX);
+                    self.grace_end.get_or_insert(Instant::now() + wait);
                 }
                 self.res[i] = Some(Ok(answer));
                 true
@@ -234,17 +239,17 @@ impl Round {
 }
 
 /// Ask the servers for `name`. Two rounds, for the questions that have no valid answer.
-fn exchange(health: &Mutex<Silent>, servers: &[SocketAddr], name: &str) -> [Res; 2] {
-    let mut r = Round { res: [None, None], errs: ["no DNS servers".into(), "no DNS servers".into()], grace_end: None };
+fn exchange(health: &'static Mutex<Silent>, servers: &[SocketAddr], name: &str) -> [Res; 2] {
+    let mut r = Round { res: [None, None], errs: ["no DNS servers".into(), "no DNS servers".into()], start: Instant::now(), grace_end: None };
     for _ in 0..2 {
         for res in &mut r.res {
             if !matches!(res, Some(Ok(_))) {
                 *res = None;
             }
         }
-        r.grace_end = None;
-        let order = if servers.len() > 1 { health.lock().unwrap().order(servers, Instant::now()) } else { servers.to_vec() };
-        round(health, servers, &order, name, &mut r);
+        (r.start, r.grace_end) = (Instant::now(), None);
+        let marked = if servers.len() > 1 { health.lock().unwrap().flags(servers, r.start) } else { vec![false; servers.len()] };
+        round(health, servers, &marked, name, &mut r);
         for (res, err) in r.res.iter_mut().zip(&r.errs) {
             res.get_or_insert_with(|| Err(err.clone()));
         }
@@ -255,43 +260,42 @@ fn exchange(health: &Mutex<Silent>, servers: &[SocketAddr], name: &str) -> [Res;
     r.res.map(Option::unwrap)
 }
 
-/// One round over the servers in `order`, for the questions that have no result yet.
+/// One round over the servers, in the order of the list, for the questions that have no result yet.
 ///
 /// With one server: one UDP socket, both questions, and we wait `TIMEOUT`. No thread.
 ///
 /// With more servers we hedge. The first server gets `HEDGE` to answer alone, in this thread. Then we ask the next one
 /// and keep listening to the first, and so on: a new server each `HEDGE`, or at once when one fails. Each server after the
-/// first, and the first after `HEDGE`, is listened to by its own thread. The first valid answer of each question wins.
-/// A server that did not answer for `HEDGE` while another one did goes to the end of the order for a while.
-/// Each server is listened to for `TIMEOUT` at most, so no thread lives longer than that.
-fn round(health: &Mutex<Silent>, servers: &[SocketAddr], order: &[SocketAddr], name: &str, r: &mut Round) {
-    let Some(&first) = order.first() else { return };
-    let hedge = order.len() > 1;
+/// first, and the first after `HEDGE`, is listened to by its own thread. Each server is listened to for `TIMEOUT` at most,
+/// so no thread lives longer than that.
+///
+/// The first valid answer with addresses wins, also when it comes from a later server: that is what the hedge is for. A later
+/// server may not know a name that an earlier one knows, so its "no such host" counts only when all earlier servers are
+/// finished (they answered, failed or used their `TIMEOUT`). This is the answer that the servers one after the other gave before.
+fn round(health: &'static Mutex<Silent>, servers: &[SocketAddr], marked: &[bool], name: &str, r: &mut Round) {
+    let Some(&first) = servers.first() else { return };
+    let hedge = servers.len() > 1;
     let t0 = Instant::now();
-    let timed_out = |server: SocketAddr| format!("DNS query to {server} failed: timed out");
     for t in r.missing() {
-        r.errs[qi(t)] = timed_out(first);
+        r.errs[qi(t)] = format!("DNS query to {first} failed: timed out");
     }
-    let (mut started, mut heard, mut valid) = (vec![t0], vec![false], vec![false]);
+    let mut done = vec![false]; // for each server asked: no question of it is open (answered, failed or timed out)
     let mut pending = None;
     match Try::start(first, name, &r.missing()) {
         Err(e) => {
             r.broke(&e);
-            heard[0] = true;
+            done[0] = true;
         }
         Ok(mut t) => {
-            let end = t0 + if hedge { HEDGE } else { TIMEOUT };
+            // A server that was silent a moment ago gets no `HEDGE`: the next one is asked at once.
+            let end = t0 + if !hedge { TIMEOUT } else if marked[0] { Duration::ZERO } else { HEDGE };
             loop {
                 let stop_at = r.grace_end.map_or(end, |g| g.min(end));
                 let Some(left) = stop_at.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { break };
                 match t.wait(left) {
-                    Event::Answer(qtype, res) => {
-                        heard[0] = true;
-                        valid[0] |= r.take(qtype, res);
-                    }
+                    Event::Answer(qtype, res) => drop(r.take(qtype, res)),
                     Event::Silent => break,
                     Event::Broken(e) => {
-                        heard[0] = true;
                         r.broke(&e);
                         t.open.clear();
                     }
@@ -300,7 +304,9 @@ fn round(health: &Mutex<Silent>, servers: &[SocketAddr], order: &[SocketAddr], n
                     break;
                 }
             }
-            if !t.open.is_empty() {
+            if t.open.is_empty() {
+                done[0] = true;
+            } else {
                 pending = Some(t);
             }
         }
@@ -310,8 +316,8 @@ fn round(health: &Mutex<Silent>, servers: &[SocketAddr], order: &[SocketAddr], n
     }
     let (tx, rx) = mpsc::channel();
     let spawn = |i: usize, t: Try, start: Instant| {
-        let tx = tx.clone();
-        std::thread::spawn(move || listen(i, t, start, &tx));
+        let (tx, servers, marked) = (tx.clone(), servers.to_vec(), marked[i]);
+        std::thread::spawn(move || listen(health, &servers, marked, i, t, start, &tx));
     };
     let mut live = 0;
     if let Some(t) = pending {
@@ -319,31 +325,38 @@ fn round(health: &Mutex<Silent>, servers: &[SocketAddr], order: &[SocketAddr], n
         spawn(0, t, t0);
     }
     let (mut next, mut start_next) = (1, true);
+    let mut held: Vec<(usize, u16)> = Vec::new(); // "no such host" of a later server, while an earlier server is not finished
     while !r.over() {
-        if live == 0 && next >= order.len() {
+        held.retain(|&(i, qtype)| {
+            let release = done[..i].iter().all(|&d| d);
+            if release {
+                r.take(qtype, Ok(None));
+            }
+            !release
+        });
+        if live == 0 && next >= servers.len() {
             break;
         }
-        if (start_next || live == 0) && next < order.len() {
-            start_next = false;
+        if (start_next || live == 0) && next < servers.len() {
             let (i, now) = (next, Instant::now());
             next += 1;
-            started.push(now);
-            heard.push(false);
-            valid.push(false);
-            match Try::start(order[i], name, &r.missing()) {
+            done.push(false);
+            match Try::start(servers[i], name, &r.missing()) {
                 Ok(t) => {
                     live += 1;
                     spawn(i, t, now);
+                    start_next = marked[i]; // after a silent server we do not wait `HEDGE`
                 }
                 Err(e) => {
                     r.broke(&e);
-                    heard[i] = true;
+                    done[i] = true;
                     start_next = true;
                 }
             }
             continue;
         }
-        let more = next < order.len();
+        start_next = false;
+        let more = next < servers.len();
         let mut wait = if more { HEDGE } else { TIMEOUT + HEDGE };
         if let Some(g) = r.grace_end {
             wait = wait.min(g.saturating_duration_since(Instant::now()));
@@ -352,18 +365,14 @@ fn round(health: &Mutex<Silent>, servers: &[SocketAddr], order: &[SocketAddr], n
             Ok((i, event, finished)) => {
                 if finished {
                     live -= 1;
+                    done[i] = true;
                     start_next = true;
                 }
                 match event {
-                    Event::Answer(qtype, res) => {
-                        heard[i] = true;
-                        let ok = r.take(qtype, res);
-                        valid[i] |= ok;
-                        start_next |= !ok;
-                    }
+                    Event::Answer(qtype, Ok(None)) if done[..i].contains(&false) => held.push((i, qtype)),
+                    Event::Answer(qtype, res) => start_next |= !r.take(qtype, res),
                     Event::Silent => {}
                     Event::Broken(e) => {
-                        heard[i] = true;
                         r.broke(&e);
                         start_next = true;
                     }
@@ -374,26 +383,29 @@ fn round(health: &Mutex<Silent>, servers: &[SocketAddr], order: &[SocketAddr], n
             Err(_) => break,
         }
     }
-    if r.res.iter().flatten().any(Result::is_ok) {
-        let now = Instant::now();
-        let mut health = health.lock().unwrap();
-        for i in (0..started.len()).filter(|&i| valid[i]) {
-            health.clear(order[i]);
+    if !r.over() {
+        // No server is left to wait for: every earlier server is finished.
+        for (_, qtype) in held {
+            r.take(qtype, Ok(None));
         }
-        let silent: Vec<SocketAddr> = (0..started.len()).filter(|&i| !heard[i] && now.duration_since(started[i]) >= HEDGE).map(|i| order[i]).collect();
-        health.mark(servers, &silent, now);
     }
 }
 
 /// The thread of one server: pass on what it says until its questions have answers or `TIMEOUT` is over.
-/// The last message of a thread has `true`.
-fn listen(i: usize, mut t: Try, start: Instant, tx: &mpsc::Sender<(usize, Event, bool)>) {
-    let end = start + TIMEOUT;
+/// The last message of a thread has `true`. A server that sends nothing for the whole `TIMEOUT` is marked silent.
+fn listen(health: &Mutex<Silent>, servers: &[SocketAddr], marked: bool, i: usize, mut t: Try, start: Instant, tx: &mpsc::Sender<(usize, Event, bool)>) {
+    let (end, mut heard) = (start + TIMEOUT, false);
     loop {
         let event = match end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
             Some(left) => t.wait(left),
             None => Event::Silent,
         };
+        match &event {
+            Event::Silent if !heard => health.lock().unwrap().mark(servers, t.server, Instant::now()),
+            Event::Answer(_, Ok(_)) if marked => health.lock().unwrap().clear(t.server),
+            _ => {}
+        }
+        heard |= !matches!(event, Event::Silent);
         let finished = !matches!(event, Event::Answer(..)) || t.open.is_empty();
         if tx.send((i, event, finished)).is_err() || finished {
             return;
