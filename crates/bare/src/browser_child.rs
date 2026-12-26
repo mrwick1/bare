@@ -1089,7 +1089,7 @@ impl<E: Eng> Browser<E> {
                             ch.started = false;
                             ch.notified = false;
                             ch.label = Url::parse(url.split('#').next().unwrap_or("")).map_or_else(|_| "?".to_string(), |u| label(&u));
-                            State::Loading(start_load(&cfg, url, from, None))
+                            State::Loading(start_load(&cfg, url, from, nav.0.body.clone()))
                         }
                         stop => {
                             t.work += 1;

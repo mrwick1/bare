@@ -669,10 +669,13 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
         // navigation that the user started.
         let t = [("Upgrade-Insecure-Requests", "1"), ("Sec-Fetch-Dest", if frame { "iframe" } else { "document" }), ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Site", site), ("Sec-Fetch-User", "?1")];
         let n = if !potentially_trustworthy(&cur) { 1 } else if site == "none" { 5 } else { 4 };
-        let referer = page.as_ref().filter(|_| frame).and_then(|p| crate::resources::referrer(p, &cur));
+        // A form POST sends `Origin` (`null` from a page with no http(s) origin) and, like a frame, `Referer`. A link or a GET form sends neither.
+        let referer = page.as_ref().filter(|_| frame || body.is_some()).and_then(|p| crate::resources::referrer(p, &cur));
+        let origin = (body.is_some() && from.is_some()).then(|| page.as_ref().map_or_else(|| "null".to_string(), crate::browser_fetch::origin));
         let mut headers = vec![accept];
         headers.extend(body.map(|b| ("Content-Type", b.content_type.as_str())));
         headers.extend(referer.as_deref().map(|r| ("Referer", r)));
+        headers.extend(origin.as_deref().map(|o| ("Origin", o)));
         headers.extend(&t[..n]);
         let req = match body {
             Some(b) => Request { cookies, ..Request::post(&cur, &headers, &b.bytes) },

@@ -422,6 +422,12 @@ mod browser_webrtc;
 #[cfg(test)]
 mod browser_child_referer_tests;
 #[cfg(test)]
+mod browser_form_origin_tests;
+#[cfg(test)]
+mod browser_link_button_tests;
+#[cfg(test)]
+mod browser_observer_enumerable_tests;
+#[cfg(test)]
 mod browser_child_form_target_tests;
 #[cfg(test)]
 mod browser_css_has_tests;
@@ -641,6 +647,8 @@ mod browser_geom_tests;
 mod browser_computed_tests;
 #[cfg(test)]
 mod browser_computed_chain_tests;
+#[cfg(test)]
+mod browser_shared_shadow_tests;
 #[cfg(test)]
 mod browser_computed_radius_tests;
 #[cfg(test)]

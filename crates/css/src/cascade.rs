@@ -509,8 +509,13 @@ pub struct RuleSet {
     side: RefCell<Side>,
     /// The layers (`@layer`), in the order that we first saw them. Layer 0 is "no layer", the parent of the top layers.
     layers: Vec<Layer>,
-    /// The layer for a parent and a name, to find a layer without a scan of all of them.
-    layer_by_name: HashMap<(u32, Box<str>), u32>,
+    /// The layer for a tree, a parent and a name, to find a layer without a scan of all of them. Each shadow tree has its own names: two
+    /// trees may order the same names in other ways.
+    layer_by_name: HashMap<(u32, u32, Box<str>), u32>,
+    /// The tree whose sheet `add_rules` reads (the key of `layer_by_name`): 0 for the document.
+    layer_scope: u32,
+    /// The trees that use the rules of another tree: the same list of sheets. `scope` -> the tree that holds the rules (`share_scope`).
+    shared: HashMap<u32, u32, BuildHasherDefault<Fnv>>,
     /// The custom properties of all rules (`--gap: 8px`), one after the other.
     customs: RefCell<Vec<CustomDecl>>,
     /// `@property` and `CSS.registerProperty`: name, initial value, inherits. Not rules: `var::Sets` reads it at lookup.
@@ -831,7 +836,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: None, user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: None, user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new() }
     }
 
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
@@ -1011,7 +1016,8 @@ impl RuleSet {
             + self.customs.borrow().iter().map(|c| c.name.len() + c.text.len()).sum::<usize>()
             + self.layers.capacity() * size_of::<Layer>()
             + slots(&self.layer_by_name)
-            + self.layer_by_name.keys().map(|(_, n)| n.len()).sum::<usize>()
+            + self.layer_by_name.keys().map(|(_, _, n)| n.len()).sum::<usize>()
+            + slots(&self.shared)
             + lists(&index.by_id, |k| k.len())
             + index.by_class.heap_bytes()
             + lists(&index.by_tag, |_| 0)
@@ -1043,9 +1049,11 @@ impl RuleSet {
 
     /// Add a published CSSOM sheet with retained blocks for its top-level style rules.
     pub fn add_inputs(&mut self, doc: &mut Document, text: &str, origin: Origin, layer: Option<&str>, scope: NodeId, blocks: &[Option<Vec<InputDeclaration>>]) {
+        self.layer_scope = if scope == doc.root() { 0 } else { scope.index() as u32 };
         let layer = layer.map_or(Some(0), |path| self.layer_path(0, path));
         if let Some(layer) = layer {
             let scope = if scope == doc.root() { 0 } else { scope.index() as u32 };
+            self.layer_scope = scope;
             let rules = self.parse_sheet(text);
             self.add_rules(doc, rules, origin, layer, scope, 0, Some(blocks));
         }
@@ -1057,8 +1065,24 @@ impl RuleSet {
         self.add_in_layer(doc, text, origin, None);
     }
 
+    /// The shadow tree `scope` has the same list of sheets as `with`, which holds the rules: add no sheet for `scope`. A tree that has
+    /// rules of its own cannot share. The order between trees that share is the order of the tree that holds the rules.
+    pub fn share_scope(&mut self, scope: NodeId, with: NodeId) {
+        let (scope, with) = (scope.index() as u32, with.index() as u32);
+        if scope != with && !self.shadows.contains_key(&scope) {
+            self.shared.insert(scope, with);
+        }
+    }
+
+    /// The rules of the shadow tree `scope` (the root of the tree), if it has any.
+    #[inline]
+    fn tree(&self, scope: u32) -> Option<&Shadowed> {
+        self.shadows.get(self.shared.get(&scope).unwrap_or(&scope))
+    }
+
     /// The same, for a style sheet of the shadow tree `scope` (a shadow root).
     pub fn add_scoped(&mut self, doc: &mut Document, text: &str, origin: Origin, layer: Option<&str>, scope: NodeId) {
+        self.layer_scope = scope.index() as u32;
         let layer = layer.map_or(Some(0), |path| self.layer_path(0, path));
         if let Some(layer) = layer {
             let rules = self.parse_sheet(text);
@@ -1069,6 +1093,7 @@ impl RuleSet {
     /// The same, for a style sheet that is in a layer: `@import url(a.css) layer(x)`. `layer` is the name (`x`, or `x.y`).
     /// An empty name is a layer with no name.
     pub fn add_in_layer(&mut self, doc: &mut Document, text: &str, origin: Origin, layer: Option<&str>) {
+        self.layer_scope = 0;
         let layer = layer.map_or(Some(0), |path| self.layer_path(0, path));
         if let Some(layer) = layer {
             let rules = self.parse_sheet(text);
@@ -1094,11 +1119,11 @@ impl RuleSet {
             if depth >= 32 || name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == ',') {
                 return None;
             }
-            parent = match self.layer_by_name.get(&(parent, Box::from(name))) {
+            parent = match self.layer_by_name.get(&(self.layer_scope, parent, Box::from(name))) {
                 Some(&i) => i,
                 None => {
                     let i = self.new_layer(parent);
-                    self.layer_by_name.insert((parent, name.into()), i);
+                    self.layer_by_name.insert((self.layer_scope, parent, name.into()), i);
                     i
                 }
             };
@@ -1852,7 +1877,7 @@ impl RuleSet {
         self.candidates(doc, node, candidates, filter);
         if scope != 0 {
             candidates.retain(|&i| self.entries[i as usize].origin == Origin::UserAgent);
-            if let Some(tree) = self.shadows.get(&scope) {
+            if let Some(tree) = self.tree(scope) {
                 tree.index.collect(doc, node, candidates, &self.entries, filter);
             }
         }
@@ -1868,12 +1893,12 @@ impl RuleSet {
             return;
         }
         if let Some(root) = doc.shadow_root(node)
-            && let Some(tree) = self.shadows.get(&(root.index() as u32))
+            && let Some(tree) = self.tree(root.index() as u32)
         {
             matched.extend(tree.host.iter().copied().filter(|&i| matches(doc, node, &self.entries[i as usize].selector)));
         }
         if let Some(slot) = doc.assigned_slot(node)
-            && let Some(tree) = self.shadows.get(&(doc.tree_root(slot).index() as u32))
+            && let Some(tree) = self.tree(doc.tree_root(slot).index() as u32)
         {
             for &i in &tree.slotted {
                 let e = &self.entries[i as usize];
@@ -1902,7 +1927,7 @@ impl RuleSet {
             && let Some(host) = doc.shadow_host(root)
         {
             let outer = doc.tree_root(host);
-            let rules = if outer == doc.root() { Some(&self.parts) } else { self.shadows.get(&(outer.index() as u32)).map(|t| &t.parts) };
+            let rules = if outer == doc.root() { Some(&self.parts) } else { self.tree(outer.index() as u32).map(|t| &t.parts) };
             for &i in rules.into_iter().flatten() {
                 let e = &self.entries[i as usize];
                 if let Some(ShadowPseudo::Part { names: want, then }) = e.selector.pseudo.as_deref()
@@ -3767,30 +3792,49 @@ pub enum Source {
 /// is left out, and so is an alternate style sheet (`rel="alternate stylesheet"`): a browser does not use it unless the user asks.
 /// An empty `media` is good.
 pub fn sources(doc: &Document, viewport: (f32, f32)) -> Vec<Source> {
-    sources_capped(doc, viewport, usize::MAX, usize::MAX, false).into_iter().map(|(s, _)| s).collect()
+    sources_capped(doc, viewport, (usize::MAX, usize::MAX, usize::MAX), false).0.into_iter().map(|(s, _)| s).collect()
 }
 
-/// Each source comes with its element. Keep the prefix within `max_sources` and `max_bytes`.
+/// A cheap key to find equal sheet texts: the length and 16 words spread over the text. A caller compares the texts of an equal key. A hash
+/// of the whole text costs more than that compare, and a page with hundreds of shadow trees asks for each text in each plan.
+pub fn text_key(text: &str) -> u64 {
+    let b = text.as_bytes();
+    let last = b.len().saturating_sub(8);
+    (0..16).fold(b.len() as u64, |h, i| {
+        let at = last * i / 15;
+        let word = b[at..b.len().min(at + 8)].iter().fold(0u64, |w, &c| w << 8 | u64::from(c));
+        (h ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23)
+    })
+}
+
+/// Each source comes with its element. Keep the prefix within the caps `(max_sources, max_bytes, max_occurrences)`. Equal texts count once
+/// in `max_sources` and in `max_bytes` (the same component in many shadow trees), and each time in `max_occurrences`.
 /// Drop later sources before copying their text. With `shadows`, the sources in shadow trees come too: the tree of an
 /// element is `Document::tree_root`, and the caller adds its sheet with `RuleSet::add_scoped`.
-pub fn sources_capped(doc: &Document, viewport: (f32, f32), max_sources: usize, max_bytes: usize, shadows: bool) -> Vec<(Source, NodeId)> {
+pub fn sources_capped(doc: &Document, viewport: (f32, f32), (max_sources, max_bytes, max_occurrences): (usize, usize, usize), shadows: bool) -> (Vec<(Source, NodeId)>, usize) {
     // A name that no node in the page has cannot be on any element, so `None` is a good answer for a name that is not in the table.
     let (style, link, media, rel, href, disabled) = (doc.find_atom("style"), doc.find_atom("link"), doc.find_atom("media"), doc.find_atom("rel"), doc.find_atom("href"), doc.find_atom("disabled"));
     let attr = |el, name: Option<Atom>| name.and_then(|n| doc.attr(el, n));
-    let mut out = Vec::new();
-    let (mut bytes, mut over) = (0usize, false);
+    let mut out: Vec<(Source, NodeId)> = Vec::new();
+    let (mut bytes, mut distinct, mut over, mut dropped) = (0usize, 0usize, false, 0usize);
+    // The texts that were kept, by `text_key`: the first place in `out` of each.
+    let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut links: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for sheet in doc.sheet_nodes().iter().filter(|s| shadows || s.light) {
         let el = sheet.node;
         let NodeData::Element { name, .. } = *doc.data(el) else { continue };
         let (is_style, is_link) = (Some(name) == style, Some(name) == link);
-        if over || !(is_style || is_link) || !attr(el, media).is_none_or(|m| at_rules::media_matches(m, viewport)) {
+        if !(is_style || is_link) || !attr(el, media).is_none_or(|m| at_rules::media_matches(m, viewport)) {
+            continue;
+        }
+        if over {
+            dropped += 1;
             continue;
         }
         if is_style {
             let size: usize = doc.children(el).map(|c| if let NodeData::Text(span) = *doc.data(c) { doc.text(span).len() } else { 0 }).sum();
-            bytes = bytes.saturating_add(size);
-            over = out.len() >= max_sources || bytes > max_bytes;
-            if over {
+            if out.len() >= max_occurrences || size > max_bytes {
+                (over, dropped) = (true, dropped + 1);
                 continue;
             }
             let mut text = String::with_capacity(size);
@@ -3799,19 +3843,44 @@ pub fn sources_capped(doc: &Document, viewport: (f32, f32), max_sources: usize, 
                     text.push_str(doc.text(span));
                 }
             }
+            // Only a page with shadow trees repeats its texts.
+            let h = if shadows { text_key(&text) } else { 0 };
+            let repeat = shadows && seen.get(&h).is_some_and(|list| list.iter().any(|&at| matches!(&out[at].0, Source::Inline(t) if *t == text)));
+            if !repeat && (distinct >= max_sources || bytes.saturating_add(size) > max_bytes) {
+                (over, dropped) = (true, dropped + 1);
+                continue;
+            }
+            if !repeat {
+                bytes += size;
+                distinct += 1;
+                if shadows {
+                    seen.entry(h).or_default().push(out.len());
+                }
+            }
             out.push((Source::Inline(text), el));
         } else if let Some(rel) = attr(el, rel) {
             let has = |word: &str| rel.split_ascii_whitespace().any(|w| w.eq_ignore_ascii_case(word));
             if let (true, false, Some(h)) = (has("stylesheet"), has("alternate") || attr(el, disabled).is_some(), attr(el, href)) {
-                bytes = bytes.saturating_add(h.len());
-                over = out.len() >= max_sources || bytes > max_bytes;
-                if !over {
+                let repeat = shadows && links.contains(h);
+                if !repeat {
+                    bytes = bytes.saturating_add(h.len());
+                }
+                over = out.len() >= max_occurrences || !repeat && (distinct >= max_sources || bytes > max_bytes);
+                if over {
+                    dropped += 1;
+                } else {
+                    if !repeat {
+                        distinct += 1;
+                    }
+                    if shadows {
+                        links.insert(h);
+                    }
                     out.push((Source::Link(h.to_string()), el));
                 }
             }
         }
     }
-    out
+    (out, dropped)
 }
 
 /// Call `f` for each node of the tree, in the order of the page. A loop with a stack. With `shadows`, the shadow tree of a host comes
