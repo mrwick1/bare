@@ -977,7 +977,7 @@ pub(crate) fn group(p: Property) -> u32 {
         TextWrapMode | WhiteSpaceCollapse | TextCombineUpright | TextOrientation | TextRendering | UnicodeBidi | Hyphens | HyphenateCharacter | LineBreak | Quotes | FontFeatureSettings | FontKerning | FontOpticalSizing
         | FontPalette | FontStretch | FontSynthesisWeight | FontSynthesisStyle | FontSynthesisSmallCaps | FontVariantAlternates | FontVariantEastAsian | FontVariantLigatures | FontVariantNumeric | FontVariationSettings
         | TextDecorationSkipInk | CaretColor | AccentColor | ColorScheme | MathStyle | ImageOrientation | ImageRendering | PrintColorAdjust | ScrollbarColor | Resize | TouchAction | ShapeRendering | ColorInterpolation
-        | ColorInterpolationFilters | FloodColor | FloodOpacity | LightingColor | Page | BreakAfter | BreakBefore | BreakInside | ContainerName => 0,
+        | AnimationTimingFunction | AnimationDirection | AnimationFillMode | AnimationPlayState | AnimationComposition | ColorInterpolationFilters | FloodColor | FloodOpacity | LightingColor | Page | BreakAfter | BreakBefore | BreakInside | ContainerName => 0,
         CounterIncrement | CounterReset | CounterSet => groups::COUNT,
         Zoom | ZoomUsed => groups::ZOOM,
         _ => groups::BOX,
@@ -1195,6 +1195,10 @@ const WIDTHS: &[&str] = &["thin", "medium", "thick"];
 const BLENDS: &[&str] = &["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"];
 const BREAKS: &[&str] = &["auto", "avoid", "always", "all", "avoid-page", "page", "left", "right", "recto", "verso", "avoid-column", "column"];
 const RULES: &[&str] = &["nonzero", "evenodd"];
+
+fn timings(l: &[Atom]) -> bool {
+    l.split(|a| *a == Atom::Comma).all(|i| i.len() == 1 && crate::mix::Ease::read(&text(i, None, &|_| String::new())).is_some())
+}
 
 fn position(l: &[Atom]) -> bool {
     place(l).is_some()
@@ -1540,6 +1544,12 @@ pub(crate) static SPECS: &[Spec] = {
         s(ImageRendering, true, true, "auto", W(&["auto", "smooth", "crisp-edges", "pixelated", "-webkit-optimize-contrast"])),
         s(EmptyCells, true, true, "show", W(&["show", "hide"])),
         s(PrintColorAdjust, true, true, "economy", W(&["economy", "exact"])),
+        // Read by the host (`browser_motion.rs`): one word or timing function for each name of `animation-name`.
+        s(AnimationTimingFunction, false, true, "ease", F(&[], timings)),
+        s(AnimationDirection, false, true, "normal", Layers(&["normal", "reverse", "alternate", "alternate-reverse"])),
+        s(AnimationFillMode, false, true, "none", Layers(&["none", "forwards", "backwards", "both"])),
+        s(AnimationPlayState, false, true, "running", Layers(&["running", "paused"])),
+        s(AnimationComposition, false, true, "replace", Layers(&["replace", "add", "accumulate"])),
         s(Resize, false, true, "none", W(&["none", "both", "horizontal", "vertical", "block", "inline"])),
         s(ScrollbarColor, true, true, "auto", F(&["auto"], color_pair)),
         s(WillChange, false, true, "auto", Names(&["auto"], true)),

@@ -1,9 +1,9 @@
 //! `transition-*` and `animation-*`: the lists that the page asks for. They are read here and kept as `Grid::Motion` values; the
-//! engine (`bare/src/browser_motion.rs`) reads them to time the events. Values are not interpolated.
+//! engine (`bare/src/browser_motion.rs`) reads them to time the events and to find the values between (`mix.rs`).
 //!
 //! - Longhands kept: `transition-property`, `-duration`, `-delay`, `-timing-function`; `animation-name`, `-duration`, `-delay`,
-//!   `-iteration-count`. The shorthands `transition` and `animation` read every part of the grammar. Of `animation`, the timing function,
-//!   direction, fill mode and play state are checked and dropped (no longhand keeps them).
+//!   `-iteration-count`. The shorthands `transition` and `animation` read every part of the grammar. The timing function,
+//!   direction, fill mode, play state and composition of `animation` are properties of `rare.rs`: most animations keep their starting value.
 //! - A time is kept in microseconds (`1.5s` is 1_500_000). An iteration count is kept in thousandths (`infinite` is `i64::MAX`).
 //! - The initial value of each of the eight properties is `Value::Keyword(None)`: the engine reads it as the initial list
 //!   (`all`, `0s`, `0s`, `ease`; `none`, `0s`, `0s`, `1`).
@@ -27,7 +27,7 @@ pub fn longhands(name: &str) -> Option<&'static [Property]> {
     use Property::*;
     Some(match name {
         "transition" => &[TransitionProperty, TransitionDuration, TransitionDelay, TransitionTimingFunction],
-        "animation" => &[AnimationName, AnimationDuration, AnimationDelay, AnimationIterationCount],
+        "animation" => &[AnimationName, AnimationDuration, AnimationDelay, AnimationIterationCount, AnimationTimingFunction, AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationComposition],
         _ => return None,
     })
 }
@@ -131,6 +131,7 @@ pub fn declaration(name: &str, value: &str, important: bool, side: &mut Side, ou
     if items.is_empty() {
         return Some(false);
     }
+    let mut rest = None;
     let ok = match name {
         "transition-property" => items.iter().all(|i| ident(i.trim())).then(|| emit(TransitionProperty, keep(Motion::Names(items.iter().map(|i| i.trim().to_string()).collect())))),
         "animation-name" => items.iter().all(|i| ident(i.trim())).then(|| emit(AnimationName, keep(Motion::Names(items.iter().map(|i| i.trim().to_string()).collect())))),
@@ -144,35 +145,47 @@ pub fn declaration(name: &str, value: &str, important: bool, side: &mut Side, ou
             let times: Option<Vec<i64>> = items.iter().map(|i| count(i.trim())).collect();
             times.map(|t| emit(AnimationIterationCount, keep(Motion::Times(t))))
         }
-        "transition" => shorthand(&items, false).map(|(n, d, l, t)| {
+        "transition" => shorthand(&items, false).map(|(n, d, l, t, _)| {
             emit(TransitionProperty, keep(Motion::Names(n)));
             emit(TransitionDuration, keep(Motion::Times(d)));
             emit(TransitionDelay, keep(Motion::Times(l)));
             emit(TransitionTimingFunction, keep(Motion::Names(t)));
         }),
-        "animation" => shorthand(&items, true).map(|(n, d, l, c)| {
+        "animation" => shorthand(&items, true).map(|(n, d, l, c, more)| {
             emit(AnimationName, keep(Motion::Names(n)));
             emit(AnimationDuration, keep(Motion::Times(d)));
             emit(AnimationDelay, keep(Motion::Times(l)));
             emit(AnimationIterationCount, keep(Motion::Times(c.iter().map(|s| s.parse().unwrap_or(1000)).collect())));
+            emit(AnimationComposition, Value::Initial);
+            rest = Some(more);
         }),
         _ => return None,
     };
+    for (p, list) in [AnimationTimingFunction, AnimationDirection, AnimationFillMode, AnimationPlayState].into_iter().zip(rest.into_iter().flatten()) {
+        let start = initial_text(p);
+        if list.iter().all(|t| t == start) {
+            out.push(Declared { property: p, value: Value::Initial, important, mirror: 0 });
+        } else {
+            crate::values::parse_declaration(p.name(), &list.join(","), important, side, out);
+        }
+    }
     Some(ok.is_some())
 }
 
-type Lists = (Vec<String>, Vec<i64>, Vec<i64>, Vec<String>);
+type Lists = (Vec<String>, Vec<i64>, Vec<i64>, Vec<String>, [Vec<String>; 4]);
 
-/// `transition` (names, durations, delays, timing functions) or `animation` (names, durations, delays, counts as text).
+/// `transition` (names, durations, delays, timing functions) or `animation` (names, durations, delays, counts as text). The last part is for
+/// `animation`: its timing functions, directions, fill modes and play states.
 fn shorthand(items: &[&str], animation: bool) -> Option<Lists> {
     let (mut names, mut durations, mut delays, mut extra) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut more: [Vec<String>; 4] = Default::default();
     for item in items {
         let parts = split(item.trim(), char::is_whitespace);
         if parts.is_empty() {
             return None;
         }
         let (mut name, mut dur, mut delay, mut tf, mut cnt) = (None, None, None, None, None);
-        let (mut dir, mut fill, mut state) = (false, false, false);
+        let (mut dir, mut fill, mut state) = (None, None, None);
         for p in parts {
             let dup = if let Some(t) = time(p) {
                 if dur.is_none() {
@@ -186,11 +199,11 @@ fn shorthand(items: &[&str], animation: bool) -> Option<Lists> {
             } else if animation && count(p).is_some() {
                 cnt.replace(count(p)?).is_some()
             } else if animation && is_in(&DIRECTIONS, p) {
-                std::mem::replace(&mut dir, true)
+                dir.replace(p.to_ascii_lowercase()).is_some()
             } else if animation && is_in(&FILLS, p) && !p.eq_ignore_ascii_case("none") {
-                std::mem::replace(&mut fill, true)
+                fill.replace(p.to_ascii_lowercase()).is_some()
             } else if animation && is_in(&STATES, p) {
-                std::mem::replace(&mut state, true)
+                state.replace(p.to_ascii_lowercase()).is_some()
             } else if ident(p) && wide(p).is_none() && !p.eq_ignore_ascii_case("default") {
                 name.replace(p.to_string()).is_some()
             } else {
@@ -204,13 +217,21 @@ fn shorthand(items: &[&str], animation: bool) -> Option<Lists> {
         names.push(name.unwrap_or_else(|| if animation { "none" } else { "all" }.to_string()));
         durations.push(dur.unwrap_or(0));
         delays.push(delay.unwrap_or(0));
-        extra.push(if animation { cnt.unwrap_or(1000).to_string() } else { tf.unwrap_or_else(|| "ease".into()) });
+        let tf = tf.unwrap_or_else(|| "ease".into());
+        if animation {
+            extra.push(cnt.unwrap_or(1000).to_string());
+            for (list, v) in more.iter_mut().zip([tf, dir.unwrap_or_else(|| "normal".into()), fill.unwrap_or_else(|| "none".into()), state.unwrap_or_else(|| "running".into())]) {
+                list.push(v);
+            }
+        } else {
+            extra.push(tf);
+        }
     }
     // `none` is the only item, or no item at all.
     if names.len() > 1 && names.iter().any(|n| n.eq_ignore_ascii_case("none")) && !animation {
         return None;
     }
-    Some((names, durations, delays, extra))
+    Some((names, durations, delays, extra, more))
 }
 
 /// The text of a value, as `getComputedStyle` gives it.
@@ -232,8 +253,10 @@ pub fn initial_text(p: Property) -> &'static str {
     match p {
         TransitionProperty => "all",
         TransitionDuration | TransitionDelay | AnimationDuration | AnimationDelay => "0s",
-        TransitionTimingFunction => "ease",
-        AnimationName => "none",
+        TransitionTimingFunction | AnimationTimingFunction => "ease",
+        AnimationDirection => "normal",
+        AnimationPlayState => "running",
+        AnimationName | AnimationFillMode => "none",
         AnimationIterationCount => "1",
         _ => "",
     }

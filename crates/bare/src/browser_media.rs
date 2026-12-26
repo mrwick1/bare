@@ -1631,6 +1631,11 @@ fn tick<E: Eng>(d: &Dom<E>, it: &mut E::Vm, n: NodeId) -> R<E, ()> {
 }
 
 impl<E: Eng> Browser<E> {
+    /// See `Dom::motion_step`.
+    pub(crate) fn motion_step(&self) -> bool {
+        self.dom.motion_step()
+    }
+
     /// Give each `<video>` with a player its newest frame as its picture. Gives whether a picture changed and whether a video plays (the
     /// window then paints at the frame rate).
     pub(crate) fn media_frames(&self) -> (bool, bool) {

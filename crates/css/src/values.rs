@@ -397,6 +397,11 @@ properties! {
     StrokeWidth => "stroke-width",
     TextAnchor => "text-anchor",
     VectorEffect => "vector-effect",
+    AnimationTimingFunction => "animation-timing-function",
+    AnimationDirection => "animation-direction",
+    AnimationFillMode => "animation-fill-mode",
+    AnimationPlayState => "animation-play-state",
+    AnimationComposition => "animation-composition",
 }
 
 impl Property {

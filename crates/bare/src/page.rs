@@ -64,6 +64,8 @@ pub enum Source {
 
 /// The ticks of a page with a playing video: about 120 per second, so a frame shows within 8 ms of its time.
 const VIDEO_TICK: Duration = Duration::from_millis(8);
+/// The ticks of a page with a running animation.
+const MOTION_TICK: Duration = Duration::from_millis(16);
 
 impl Source {
     pub(crate) fn browser(&mut self) -> Option<&mut AnyBrowser> {
@@ -163,6 +165,8 @@ pub struct Page {
     pub force_aria: bool,
     /// The hook of `wake_on_done`: a wake tells the loop that a job ended.
     woken: Option<bare_net::parallel::EndHook>,
+    /// A window shows the page: a running animation makes a frame every `MOTION_TICK`. Else a frame shows the animations when one is asked for.
+    pub(crate) moving: bool,
     /// Saves the cookies and `localStorage` of the session to a profile (`open_in_with`): in `tick`, and when the page drops.
     pub(crate) saver: Option<crate::profile::Saver>,
     pub(crate) started: Instant,
@@ -476,6 +480,7 @@ impl Page {
             quiet: false,
             force_aria: false,
             woken: None,
+            moving: false,
             saver: None,
             started: bare_net::vclock::instant(),
             first_frame: None,
@@ -842,6 +847,10 @@ impl Page {
     pub fn frame_now(&mut self) -> Option<&Frame> {
         let _caller = crate::force::tag_at(std::panic::Location::caller());
         crate::force::frame(self.frame.is_none() || self.stale);
+        if let Some(b) = self.browser() {
+            // What an animation shows now is a change of the page.
+            self.stale |= b.motion_step();
+        }
         if self.frame.is_none() || self.stale {
             self.stale = false;
             self.built = false;
@@ -962,6 +971,13 @@ impl Page {
         // A change of the profile that waits for its second is due work too, so an idle loop calls again.
         let due = self.saver.as_mut().and_then(|s| s.tick(bare_net::vclock::instant()));
         let next = if let (Some(n), Some(d)) = (next, due) { Some(n.min(d)) } else { next.or(due) };
+        let next = if self.moving && self.browser().is_some_and(|b| b.motion_step()) {
+            self.stale = true;
+            let at = bare_net::vclock::instant() + MOTION_TICK;
+            Some(next.map_or(at, |n| n.min(at)))
+        } else {
+            next
+        };
         let next = if playing { Some(next.map_or(Instant::now() + VIDEO_TICK, |n| n.min(Instant::now() + VIDEO_TICK))) } else { next };
         (ran || finished || frame, next)
     }

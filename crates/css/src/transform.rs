@@ -24,6 +24,8 @@ pub enum Func {
     Translate(Length, Length),
     /// `a b c d e f` as in CSS `matrix()`: x' = a x + c y + e, y' = b x + d y + f.
     Matrix([f32; 6]),
+    /// A turn in the plane, in degrees. It is not a `Matrix`: a transition needs the angle.
+    Turn(f64),
     /// A move with a `calc()` of more than one unit.
     Sum(Box<[Linear; 2]>),
     /// A move along z.
@@ -84,7 +86,7 @@ impl Func {
                     *l = Linear::of(px, pct);
                 }
             }
-            Func::Matrix(_) | Func::Solid(_) => {}
+            Func::Matrix(_) | Func::Solid(_) | Func::Turn(_) => {}
         }
     }
 
@@ -100,6 +102,7 @@ impl Func {
             Func::Translate(x, y) => [1.0, 0.0, 0.0, 1.0, px(*x, w), px(*y, h)],
             Func::Sum(l) => [1.0, 0.0, 0.0, 1.0, sum(l[0], w), sum(l[1], h)],
             Func::Matrix(a) => a.map(f64::from),
+            Func::Turn(deg) => rotate(*deg),
             Func::Deep(_) | Func::Perspective(_) | Func::Solid(_) => return None,
         })
     }
@@ -416,7 +419,7 @@ pub fn function(name: &str, args: &[&str], len: &mut dyn FnMut(&str) -> Option<L
         ("scaley", 1) => nums(1).and_then(|n| flat([1.0, 0.0, 0.0, n[0], 0.0, 0.0])),
         ("scalez", 1) => nums(1).and_then(|n| size(1.0, 1.0, n[0])),
         ("scale3d", 3) => nums(3).and_then(|n| size(n[0], n[1], n[2])),
-        ("rotate" | "rotatez", 1) => flat(rotate(angle(args[0])?)),
+        ("rotate" | "rotatez", 1) => Some(Func::Turn(angle(args[0])?)),
         ("rotatex" | "rotatey", 1) => match angle(args[0])? {
             a if a % 360.0 == 0.0 => Some(none),
             a => deep(turn(if name == "rotatex" { (1.0, 0.0, 0.0) } else { (0.0, 1.0, 0.0) }, a)),
@@ -424,7 +427,7 @@ pub fn function(name: &str, args: &[&str], len: &mut dyn FnMut(&str) -> Option<L
         ("rotate3d", 4) => {
             let (x, y, z) = (number(args[0])?, number(args[1])?, number(args[2])?);
             let deg = angle(args[3])?;
-            if x == 0.0 && y == 0.0 && z != 0.0 { flat(rotate(deg * z.signum())) } else { deep(turn((x, y, z), deg)) }
+            if x == 0.0 && y == 0.0 && z != 0.0 { Some(Func::Turn(deg * z.signum())) } else { deep(turn((x, y, z), deg)) }
         }
         ("skew", 1) => flat([1.0, 0.0, sin_cos_tan(angle(args[0])?)?, 1.0, 0.0, 0.0]),
         ("skew", 2) => flat([1.0, sin_cos_tan(angle(args[1])?)?, sin_cos_tan(angle(args[0])?)?, 1.0, 0.0, 0.0]),
@@ -444,6 +447,26 @@ pub fn function(name: &str, args: &[&str], len: &mut dyn FnMut(&str) -> Option<L
         },
         _ => None,
     }
+}
+
+/// The list as functions that `function` reads again, with its angles and percents: what a transition mixes.
+pub fn list_text(list: &[Func]) -> String {
+    let len = |l: &Length| match l {
+        Length::Px(x) => format!("{x}px"),
+        Length::Percent(p) => format!("{p}%"),
+        _ => "0px".to_string(),
+    };
+    let sum = |l: &Linear| if l.pct() == 0.0 { format!("{}px", l.px()) } else { format!("calc({}% + {}px)", l.pct(), l.px()) };
+    let step = |f: &Func| match f {
+        Func::Translate(x, y) => format!("translate({}, {})", len(x), len(y)),
+        Func::Sum(l) => format!("translate({}, {})", sum(&l[0]), sum(&l[1])),
+        Func::Matrix(m) => format!("matrix({})", m.map(|x| x.to_string()).join(", ")),
+        Func::Turn(d) => format!("rotate({d}deg)"),
+        Func::Deep(z) => format!("translateZ({})", len(z)),
+        Func::Perspective(d) => format!("perspective({})", len(d)),
+        Func::Solid(m) => format!("matrix3d({})", m.map(|x| x.to_string()).join(", ")),
+    };
+    list.iter().map(step).collect::<Vec<_>>().join(" ")
 }
 
 /// `tan` of an angle in degrees, or `None` when it is not finite (`skew(90deg)`).

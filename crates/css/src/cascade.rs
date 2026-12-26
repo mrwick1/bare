@@ -58,7 +58,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
-use bare_html::dom::{Atom, ClassId, Document, Fnv, Mark, NodeData, NodeId};
+use bare_html::dom::{ANIMATED, Atom, ClassId, Document, Fnv, Mark, NodeData, NodeId};
 
 use crate::at_rules;
 use crate::calc::{self, Linear, Node};
@@ -434,10 +434,6 @@ struct Shadowed {
     parts: Vec<u32>,
 }
 
-fn slots_set<K>(m: &std::collections::HashSet<K>) -> usize {
-    m.capacity() * 8 / 7 * (std::mem::size_of::<K>() + 1)
-}
-
 /// The rules for each class, found by the class number: one bounds check and one load, no hash. `slot[class - base]` is the place of the
 /// list in `lists` plus one, or 0. The table covers the atoms from the smallest to the largest class number of the rules.
 #[derive(Default)]
@@ -541,8 +537,9 @@ pub struct RuleSet {
     /// Does a block that is not read yet have a declaration that may be a `transition` or an `animation`? (`scan::Found::Rule`)
     /// `has_motion` reads those blocks, and then this is `false`.
     motion: Cell<bool>,
-    /// The names of the `@keyframes` rules (`has_keyframes`). Their steps are not read: an animation only needs to know that the name exists.
-    keyframes: std::collections::HashSet<Box<str>>,
+    /// The `@keyframes` rules by name: the sheet, and each step with its place (0 to 1) and where its block is. The blocks are read when an
+    /// animation starts (`frames`).
+    keyframes: HashMap<Box<str>, Keyframes>,
     /// The `@container` rules around the rule that is added now, and whether the sheets had one (`asks_containers`).
     within: Vec<Rc<crate::container::Query>>,
     queries: bool,
@@ -835,7 +832,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: std::collections::HashSet::new(), within: Vec::new(), queries: false }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
     }
 
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
@@ -862,7 +859,49 @@ impl RuleSet {
     }
 
     pub fn has_keyframes(&self, name: &str) -> bool {
-        self.keyframes.contains(name)
+        self.keyframes.contains_key(name)
+    }
+
+    /// The steps of the `@keyframes` rule `name` in the order of their places: the place, from 0 to 1, and the text of the declarations.
+    pub fn frames(&self, name: &str) -> Vec<(f32, &str)> {
+        let Some((source, steps)) = self.keyframes.get(name) else { return Vec::new() };
+        let mut out: Vec<(f32, &str)> = steps.iter().map(|(at, text)| (*at, &self.sources[*source as usize][text.start as usize..text.end as usize])).collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    }
+
+    /// The styles that `el` would have with each of `texts` after its own declarations, from `styles` of `compute_kept` (or `restyle`) of this
+    /// `doc`: the values of the steps of an animation. No node points to them, as in `style_hidden`. `None` when `el` has no style in `styles`, or
+    /// the styles keep no cache.
+    pub fn style_steps(&self, doc: &Document, styles: &mut Styles, el: NodeId, texts: &[&str]) -> Option<Vec<ComputedStyle>> {
+        if *styles.of_node.get(el.index())? == NONE {
+            return None;
+        }
+        let parent = doc.style_parent(el).map_or(0, |p| styles.of_node[p.index()]);
+        let parent = if parent == NONE { 0 } else { parent };
+        let mut filter = AncestorFilter::new(self.tracks());
+        let mut up = doc.style_parent(el);
+        while let Some(a) = up.filter(|&a| a != doc.root()) {
+            filter.add_element(doc, a);
+            up = doc.style_parent(a);
+        }
+        let (mut candidates, mut matched) = (Vec::new(), Vec::new());
+        self.match_shadowed(doc, el, if doc.has_shadow_roots() { scope_of(doc, el) } else { 0 }, &filter, &mut (&mut candidates, &mut matched));
+        matched.sort_unstable();
+        let own = doc.find_atom("style").and_then(|a| doc.attr(el, a)).unwrap_or("");
+        let hint = crate::hints::Hints::new(doc).and_then(|h| h.of(doc, el));
+        let input = self.pending.as_ref().and_then(|all| all.get(&el)).map(Vec::as_slice);
+        let mut k = styles.kept.take()?;
+        let cx = self.kept_cx(styles, &mut k);
+        cx.enter(doc, el);
+        let mut out = Vec::new();
+        for text in texts {
+            let inline = format!("{own}{ANIMATED}{text}");
+            let id = if input.is_some() { self.style_of::<true>(styles, &mut k.memo, parent, &matched, (Some(&inline), hint.as_deref()), &cx, input) } else { self.style_of::<false>(styles, &mut k.memo, parent, &matched, (Some(&inline), hint.as_deref()), &cx, None) };
+            out.push(styles.styles[id as usize].clone());
+        }
+        Self::put_back(cx, styles, k);
+        Some(out)
     }
 
     pub fn user_flags(&self) -> u8 {
@@ -1038,8 +1077,7 @@ impl RuleSet {
             + slots(&self.shadows)
             + self.parts.capacity() * 4
             + reach
-            + slots_set(&self.keyframes)
-            + self.keyframes.iter().map(|k| k.len()).sum::<usize>()
+            + self.keyframes.iter().map(|(k, v)| k.len() + std::mem::size_of_val(v) + std::mem::size_of_val(&v.1[..])).sum::<usize>()
     }
 
     /// The number of selectors in the set.
@@ -1195,8 +1233,21 @@ impl RuleSet {
                     continue;
                 }
                 Rule::At(at) => {
-                    if at.name.ends_with("keyframes") && matches!(at.body, AtBody::Rules(_)) {
-                        self.keyframes.insert(at.prelude.trim().trim_matches(['"', '\'']).into());
+                    if at.name.ends_with("keyframes") && let AtBody::Rules(steps) = &at.body {
+                        let mut list = Vec::new();
+                        for step in steps {
+                            let Rule::Style(rule) = step else { continue };
+                            let Some((text, _)) = rule.lazy_block() else { continue };
+                            for key in rule.prelude.split(',') {
+                                let place = match key.trim().to_ascii_lowercase().as_str() {
+                                    "from" => Some(0.0),
+                                    "to" => Some(1.0),
+                                    k => k.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()).map(|n| n / 100.0).filter(|n| (0.0..=1.0).contains(n)),
+                                };
+                                list.extend(place.map(|p| (p, text.start as u32..text.end as u32)));
+                            }
+                        }
+                        self.keyframes.insert(at.prelude.trim().trim_matches(['"', '\'']).into(), (self.source, list));
                         continue;
                     }
                     let AtBody::Rules(inner) = at.body else { continue };
@@ -1478,7 +1529,8 @@ impl RuleSet {
                     }
                     matched.sort_unstable();
                     // The order of the rules is their place in the list, so the key of the cache and the result do not depend on the buckets.
-                    let inline = style_atom.and_then(|a| doc.attr(node, a));
+                    let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
+                    let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
                     let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
                     let hint = hints.as_ref().and_then(|h| h.of(doc, node));
                     cx.enter(doc, node);
@@ -1641,7 +1693,8 @@ impl RuleSet {
                     }
                 }
                 matched.sort_unstable();
-                let inline = style_atom.and_then(|a| doc.attr(node, a));
+                let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
+                let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
                 let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
                 let hint = hints.as_ref().and_then(|h| h.of(doc, node));
                 cx.enter(doc, node);
@@ -1804,7 +1857,8 @@ impl RuleSet {
                 }
             }
             matched.sort_unstable();
-            let inline = style_atom.and_then(|a| doc.attr(node, a));
+            let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
+            let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
             let hint = hints.as_ref().and_then(|h| h.of(doc, node));
             cx.enter(doc, node);
@@ -1862,7 +1916,8 @@ impl RuleSet {
                 }
             }
             matched.sort_unstable();
-            let inline = style_atom.and_then(|a| doc.attr(node, a));
+            let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
+            let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
             let hint = hints.and_then(|h| h.of(doc, node));
             cx.enter(doc, node);
@@ -2250,7 +2305,9 @@ impl RuleSet {
         if let Some(text) = inline {
             if PENDING && let Some(input) = input {
                 input_declarations(input, &mut inline_side, &mut inline_decls, &mut inline_customs);
-            } else {
+            }
+            let text = if PENDING && input.is_some() { text.split_once(ANIMATED).map_or("", |t| t.1) } else { text };
+            {
                 for d in parse_declarations(text) {
                     if d.name.starts_with("--") {
                         inline_customs.push(CustomDecl { name: (*d.name).into(), text: d.value.into(), important: d.important });
@@ -2964,6 +3021,9 @@ impl StyleChain {
     }
 }
 
+/// The number of a sheet, and the steps of a `@keyframes` rule in it.
+type Keyframes = (u32, Vec<(f32, std::ops::Range<u32>)>);
+
 /// A copy of the styles of the elements, for a host that compares two cascades (`bare/src/browser_motion.rs`). It holds the
 /// values, the `calc()` numbers and the grid lists (a transform that is not a plain move is a `Value::Grid`), nothing else.
 pub struct StyleMap {
@@ -2979,6 +3039,12 @@ impl StyleMap {
             Some(&i) if i != NONE => self.styles.get(i as usize),
             _ => None,
         }
+    }
+
+    /// The copy as styles, to read the text of a value. Only the values of the elements are in it.
+    #[cold]
+    pub fn into_styles(self) -> Styles {
+        Styles { styles: self.styles, of_node: self.of_node, calcs: self.calcs, grids: self.grids, customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, kept: None, partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() }
     }
 
     /// The pixels and the percent of a `Length::Calc`.

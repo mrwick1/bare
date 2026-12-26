@@ -401,7 +401,7 @@ impl<E: Eng> Dom<E> {
             let g = &self.geometry;
             let vp = self.plat.s.borrow().viewport;
             (g.probe.get().is_none() && !g.uncull.get())
-                .then(|| (Rc::as_ptr(styles) as usize, doc.revision(), doc.text_revision(), doc.len(), doc.user().revision, (vp.0.to_bits(), vp.1.to_bits())))
+                .then(|| (Rc::as_ptr(styles) as usize, doc.style_revision(), doc.text_revision(), doc.len(), doc.user().revision, (vp.0.to_bits(), vp.1.to_bits())))
         };
         if let Some(k) = key
             && let Some((c, lay)) = self.geometry.shared.borrow().as_ref()

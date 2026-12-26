@@ -432,6 +432,8 @@ pub struct Document {
     removed: Vec<RemovedAttr>,
     // The watched attributes that were removed since the host last took the list. See `take_removed_attrs`.
     revision: u64,
+    // Moves when an animation shows other values. See `style_revision`.
+    animations: u64,
     // Moves at every change that can alter a tree query: a node joins or leaves the tree, an attribute is set or removed, an
     // element gets a namespace. See `revision`.
     text_revision: u64,
@@ -472,6 +474,8 @@ pub struct Document {
     css_images: HashMap<u32, Bitmap, BuildHasherDefault<Fnv>>,
     // The decoded pictures of `background-image` and `mask-image`, by the number of their address (`bare_css::urls`). See `set_css_image`.
     containers: Option<Box<Containers>>,
+    /// See `set_animated`.
+    animated: Option<Box<HashMap<u32, Box<str>, BuildHasherDefault<Fnv>>>>,
     // The size containers and their sizes in the last layout. `None` on a page with none. See `set_containers`.
     user: UserState,
     // What the user points at, presses and focuses: the user action pseudo-classes. See `user`.
@@ -537,6 +541,9 @@ pub enum Change {
     Text { node: NodeId, old: Span },
 }
 
+/// What stands between the text of a `style` attribute and the declarations of `Document::set_animated` (`own_style`).
+pub const ANIMATED: &str = ";/*animated*/";
+
 /// A change of the tree in the log of `Document::track_damage`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mark {
@@ -551,7 +558,7 @@ pub enum Mark {
     Text { node: NodeId },
     /// The form state of `el` changed (`set_ui`).
     Ui { el: NodeId },
-    /// The picture of the `<img>` `el` came or went (`set_image`).
+    /// The picture of the `<img>` `el` came or went (`set_image`), or what an animation shows on `el` moved (`set_animated`).
     Image { el: NodeId },
     /// The size of the container `el` moved, or it became one or is none now (`set_containers`).
     Container { el: NodeId },
@@ -976,6 +983,7 @@ impl Document {
             watched: HashSet::default(),
             removed: Vec::new(),
             revision: 0,
+            animations: 0,
             text_revision: 0,
             name_revision: 0,
             seen_names: HashSet::default(),
@@ -995,6 +1003,7 @@ impl Document {
             images: HashMap::default(),
             css_images: HashMap::default(),
             containers: None,
+            animated: None,
             user: UserState::default(),
             on_name: false,
             sheet_names: [u32::MAX; 3],
@@ -1021,6 +1030,17 @@ impl Document {
     /// alone: a new node with no parent, a text edit, a new name, a new span. It only grows, and it is not a count of changes.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The same, and it moves with `set_animated` too: for what is made from the styles. A step of an animation changes no list, no form and no
+    /// sheet, so those keep to `revision`.
+    pub fn style_revision(&self) -> u64 {
+        self.revision + self.animations
+    }
+
+    /// An animation came to its end: what looks at the page after a change (an observer) looks again.
+    pub fn animation_ended(&mut self) {
+        self.revision += 1;
     }
 
     /// A number that moves at every change that can alter which elements of the tree have an `id` or a `name`, or their tag or
@@ -1160,6 +1180,44 @@ impl Document {
         };
         self.revision += 1;
         self.mark(Mark::Image { el });
+    }
+
+    /// Give `el` declarations that come after the ones of its `style` attribute (`own_style`): what an animation shows now. The page does not see
+    /// them in the attribute. `None` takes them away. `true` when they changed.
+    pub fn set_animated(&mut self, el: NodeId, text: Option<&str>) -> bool {
+        let key = el.index() as u32;
+        let old = self.animated.as_ref().and_then(|m| m.get(&key)).map(|t| &**t);
+        if old == text {
+            return false;
+        }
+        let map = self.animated.get_or_insert_default();
+        match text {
+            Some(t) => map.insert(key, t.into()),
+            None => map.remove(&key),
+        };
+        if map.is_empty() {
+            self.animated = None;
+        }
+        self.animations += 1;
+        // Only its own style changed, as with a picture. A mark of the attribute would say that the text is the same as before.
+        self.mark(Mark::Image { el });
+        true
+    }
+
+    /// Does an element have the declarations of an animation?
+    #[inline(always)]
+    pub fn has_animated(&self) -> bool {
+        self.animated.is_some()
+    }
+
+    /// The text of the `style` attribute of `el` (`style`: its atom), and the declarations of `set_animated` after `ANIMATED`.
+    #[cold]
+    pub fn own_style(&self, el: NodeId, style: Option<Atom>) -> Option<String> {
+        let own = style.and_then(|a| self.attr(el, a));
+        match self.animated.as_ref().and_then(|m| m.get(&(el.index() as u32))) {
+            Some(more) => Some(format!("{}{ANIMATED}{more}", own.unwrap_or(""))),
+            None => own.map(str::to_string),
+        }
     }
 
     /// Give the containers of the last layout. `true` when one moved: the styles inside it can be others now.

@@ -709,7 +709,7 @@ fn names() -> impl Iterator<Item = &'static str> {
     let core = Property::LISTED.iter().map(|p| p.name()).chain(SHORTHANDS.iter().copied()).chain(blk::WHOLE);
     // Legacy aliases have their own accessor names and share the canonical property. The picture properties are not in the list of
     // `getComputedStyle`, and pages read and write them by name.
-    let pictures = Property::ALL[Property::CORE..].iter().map(|p| p.name()).filter(|n| !blk::WHOLE.contains(n));
+    let pictures = Property::ALL[Property::CORE..].iter().map(|p| p.name()).filter(|n| !blk::WHOLE.contains(n) && !n.starts_with("-bare-"));
     core.chain(ALIASES).chain(bare_css::rare::ALIASES.iter().map(|a| a.0)).chain(pictures)
 }
 

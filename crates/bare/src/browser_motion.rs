@@ -5,7 +5,7 @@
 //! the `elapsedTime` of each event) and Servo `components/style/animation.rs` (the choice of the properties that start a transition).
 //!
 //! How it works
-//! - Nothing is drawn, so values are not interpolated: the new value applies at once. Only the events keep the timing of the page.
+//! - The values between are in `browser_motion_draw.rs`.
 //! - A new cascade of the whole document (`Dom::cascade_with`) calls `motion_seen`. It compares the new styles with the copy (`StyleMap`)
 //!   of the last cascade. That copy is the "before-change style". A property that changes and that the new `transition-property` covers,
 //!   with `transition-duration` + `transition-delay` > 0, starts a transition. An element that gets an `animation-name` for which
@@ -27,13 +27,19 @@
 //!   `animationName`, `elapsedTime`, `pseudoElement`). They bubble, are not cancelable, and `pseudoElement` is `""`.
 //! - A change on an element that had no style in the last cascade starts no transition (no before-change style); a transition that
 //!   the same change adds to an element that had none counts, as the standard says.
-//! - Timing functions, `animation-direction`, `-fill-mode` and `-play-state` are read and ignored. No pseudo-element is animated.
+//! - No pseudo-element is animated.
 //! - The elements of a shadow tree are not visited.
 //! - `transitionrun` and `transitionstart` have `elapsedTime` 0 for a positive delay and the part of a negative delay otherwise.
 //!
 //! Bound (`Limit(Host(name))`): `motion-live` (transitions and animations that live, finished animations included).
 
+#[path = "browser_motion_draw.rs"]
+mod draw;
+
 use crate::eng::{Eng, Fault, Ops};
+use bare_css::mix::Ease;
+use draw::{Fill, Track, Way, nth, text_of};
+use std::rc::Rc;
 use crate::browser::*;
 use bare_css::cascade::{ComputedStyle, RuleSet, StyleMap, Styles};
 use bare_css::grid::Grid;
@@ -70,6 +76,15 @@ struct Live {
     /// Iterations that ended (animations).
     iter: i64,
     cancelled: bool,
+    tracks: Vec<Track>,
+    way: Way,
+    fill: Fill,
+    /// When `animation-play-state` stopped it.
+    paused: Option<f64>,
+    /// `animationstart` was fired.
+    started: bool,
+    /// It ended, and shows its last value.
+    done: bool,
 }
 
 #[derive(Default)]
@@ -80,6 +95,9 @@ struct State {
     pending: bool,
     last_key: Option<Key>,
     prev: Option<StyleMap>,
+    /// The elements that have declarations of `motion_sample`, and the time of the last one.
+    shown: Vec<NodeId>,
+    sampled: f64,
     next: u64,
     live: HashMap<u64, Live>,
     /// The transition of a property of an element, and the animation of a name (`None`: it finished).
@@ -92,6 +110,8 @@ pub(crate) type Key = (u64, u64, (u32, u32), u64, [u64; 3]);
 #[derive(Default)]
 pub(crate) struct MotionState {
     s: RefCell<State>,
+    /// The styles that `motion_tracks` works in, for the animations that one cascade starts.
+    steps: RefCell<Option<Rc<Styles>>>,
 }
 
 /// Properties that `transition-property: all` does not cover: they cannot be interpolated.
@@ -144,13 +164,16 @@ struct Item {
     props: Vec<Property>,
     dur: i64,
     delay: i64,
+    ease: String,
 }
 
 /// The transitions that `s` asks for, with duration + delay above 0. Each name once (the last item wins, as in the standard).
-fn transition_items(styles: &Styles, s: &ComputedStyle) -> Vec<Item> {
+/// `old`: the style before.
+fn transition_items(styles: &Styles, s: &ComputedStyle, old: Option<&ComputedStyle>) -> Vec<Item> {
     let props = names(styles, s, Property::TransitionProperty).unwrap_or_else(|| vec!["all".into()]);
     let durs = times(styles, s, Property::TransitionDuration).unwrap_or_else(|| vec![0]);
     let delays = times(styles, s, Property::TransitionDelay).unwrap_or_else(|| vec![0]);
+    let eases = names(styles, s, Property::TransitionTimingFunction).unwrap_or_else(|| vec!["ease".into()]);
     let mut out: Vec<Item> = Vec::new();
     for (i, n) in props.iter().enumerate() {
         let (dur, delay) = (durs[i % durs.len()], delays[i % delays.len()]);
@@ -161,7 +184,7 @@ fn transition_items(styles: &Styles, s: &ComputedStyle) -> Vec<Item> {
         let mut found: Vec<(String, Vec<Property>)> = Vec::new();
         match lower.as_str() {
             "none" => {}
-            "all" => found.extend(Property::ALL[..Property::CORE].iter().filter(|&&p| !discrete(p)).map(|&p| (display_name(p).to_string(), vec![p]))),
+            "all" => found.extend(Property::ALL[..Property::CORE].iter().copied().chain(s.pictures().iter().map(|p| p.0)).chain(old.into_iter().flat_map(|o| o.pictures().iter().map(|p| p.0))).filter(|&p| !discrete(p)).map(|p| (display_name(p).to_string(), vec![p]))),
             _ => match (Property::from_name(&lower), all_longhands(&lower)) {
                 (Some(p), _) => found.push((display_name(p).to_string(), vec![p])),
                 (None, Some(list)) => found.extend(list.iter().map(|&p| (display_name(p).to_string(), vec![p]))),
@@ -169,11 +192,12 @@ fn transition_items(styles: &Styles, s: &ComputedStyle) -> Vec<Item> {
             },
         }
         for (name, props) in found {
-            let item = Item { name, props, dur, delay };
+            let item = Item { name, props, dur, delay, ease: eases[i % eases.len()].clone() };
             match out.iter_mut().find(|o| o.name == item.name) {
                 Some(o) => {
                     o.dur = dur;
                     o.delay = delay;
+                    o.ease = item.ease;
                 }
                 None => out.push(item),
             }
@@ -215,19 +239,26 @@ struct Anim {
     dur: i64,
     delay: i64,
     count: i64,
+    /// Its place in the list.
+    place: usize,
+    paused: bool,
 }
 
-fn animation_items(styles: &Styles, rules: &RuleSet, s: &ComputedStyle) -> Vec<Anim> {
+fn animation_items(styles: &Rc<Styles>, rules: &RuleSet, s: &ComputedStyle) -> Vec<Anim> {
     let Some(list) = names(styles, s, Property::AnimationName) else { return Vec::new() };
     let durs = times(styles, s, Property::AnimationDuration).unwrap_or_else(|| vec![0]);
     let delays = times(styles, s, Property::AnimationDelay).unwrap_or_else(|| vec![0]);
     let counts = times(styles, s, Property::AnimationIterationCount).unwrap_or_else(|| vec![1000]);
+    let play = match s.pictures().find(Property::AnimationPlayState) {
+        Some(_) => text_of(styles, s, Property::AnimationPlayState).unwrap_or_default(),
+        None => String::new(),
+    };
     let mut out: Vec<Anim> = Vec::new();
     for (i, name) in list.iter().enumerate() {
         if name == "none" || !rules.has_keyframes(name) || out.iter().any(|a| &a.name == name) {
             continue;
         }
-        out.push(Anim { name: name.clone(), dur: durs[i % durs.len()], delay: delays[i % delays.len()], count: counts[i % counts.len()] });
+        out.push(Anim { name: name.clone(), dur: durs[i % durs.len()], delay: delays[i % delays.len()], count: counts[i % counts.len()], place: i, paused: nth(&play, i) == "paused" });
     }
     out
 }
@@ -274,23 +305,27 @@ impl<E: Eng> Dom<E> {
         }
     }
 
-    /// A cascade of the whole document is done: start and cancel what the change asks for.
-    pub(crate) fn motion_seen(&self, it: &mut E::Vm, styles: &Styles) -> R<E, ()> {
+    /// A cascade of the whole document is done: does the page have something for `motion_seen`?
+    pub(crate) fn motion_armed(&self, styles: &Styles) -> bool {
         let (keyframes, any) = {
             let cache = self.computed.cache.borrow();
-            let Some(built) = cache.as_ref() else { return Ok(()) };
+            let Some(built) = cache.as_ref() else { return false };
             (built.rules.has_motion(), styles.any_style(has_motion))
         };
         let key = self.motion_key();
-        {
-            let mut s = self.motion.s.borrow_mut();
-            s.last_key = Some(key);
-            s.armed = keyframes || any || !s.live.is_empty() || !s.animations.is_empty();
-            if !s.armed {
-                s.prev = None;
-                return Ok(());
-            }
+        let mut s = self.motion.s.borrow_mut();
+        s.last_key = Some(key);
+        s.armed = keyframes || any || !s.live.is_empty() || !s.animations.is_empty();
+        if !s.armed {
+            s.prev = None;
         }
+        s.armed
+    }
+
+    /// Start and cancel what the change asks for. `styles`: the cascade of the page, with no value of an animation in it.
+    pub(crate) fn motion_seen(&self, it: &mut E::Vm, styles: Rc<Styles>) -> R<E, ()> {
+        let styles = &styles;
+        self.motion.steps.borrow_mut().take();
         let cache = self.computed.cache.borrow();
         let rules = &cache.as_ref().expect("checked").rules;
         let now = self.now_ms();
@@ -298,7 +333,7 @@ impl<E: Eng> Dom<E> {
         let doc = self.doc.borrow();
         let mut seen_anims: HashSet<(NodeId, String)> = HashSet::new();
         let mut seen_props: HashSet<(NodeId, String)> = HashSet::new();
-        let mut starts: Vec<(NodeId, Item, String)> = Vec::new();
+        let mut starts: Vec<(NodeId, Item)> = Vec::new();
         let mut begins: Vec<(NodeId, Anim)> = Vec::new();
         let mut stack = vec![doc.root()];
         while let Some(n) = stack.pop() {
@@ -319,14 +354,19 @@ impl<E: Eng> Dom<E> {
             }
             let new_calc = |i: u32| styles.calc(i);
             let new_grid = |i: u32| Some(styles.grid(i));
-            for item in transition_items(styles, s) {
+            let before = old.as_ref().and_then(|o| o.style(n));
+            for item in transition_items(styles, s, before) {
                 seen_props.insert((n, item.name.clone()));
-                let Some(before) = old.as_ref().and_then(|o| o.style(n)) else { continue };
+                let Some(before) = before else { continue };
+                // The same plain values: nothing changed.
+                if item.props.iter().all(|&p| s.value(p) == before.value(p) && !matches!(s.value(p), Cv::Grid(_) | Cv::Length(Length::Calc(_)))) {
+                    continue;
+                }
                 let old_calc = |i: u32| old.as_ref().map_or((0.0, 0.0), |o| o.calc(i));
                 let old_grid = |i: u32| old.as_ref().and_then(|o| o.grid(i));
                 let (Some(a), Some(b)) = (read(&item, before, &old_calc, &old_grid), read(&item, s, &new_calc, &new_grid)) else { continue };
                 if a != b {
-                    starts.push((n, item, b));
+                    starts.push((n, item));
                 }
             }
             for a in animation_items(styles, rules, s) {
@@ -357,26 +397,95 @@ impl<E: Eng> Dom<E> {
         for id in gone {
             self.motion_cancel(id)?;
         }
-        for (n, item, to) in starts {
+        let old = if starts.is_empty() { None } else { old.map(|o| Rc::new(o.into_styles())) };
+        for (n, item) in starts {
+            let end = |styles: &Rc<Styles>| styles.style(n).and_then(|s| text_of(styles, s, item.props[0]));
+            let (Some(mut from), Some(to)) = (old.as_ref().and_then(end), end(styles)) else { continue };
+            let mut part = 1.0;
             let existing = self.motion.s.borrow().transitions.get(&(n, item.name.clone())).copied();
             if let Some(id) = existing {
                 let same = self.motion.s.borrow().live.get(&id).is_some_and(|l| matches!(&l.kind, Kind::Transition { to: t, .. } if *t == to));
                 if same {
                     continue;
                 }
+                // It goes on from what it shows. A way back takes as long as the way there took.
+                if let Some(l) = self.motion.s.borrow().live.get(&id)
+                    && let Some((value, done)) = l.now(now)
+                {
+                    if matches!(&l.tracks[0].points[0], p if p.1 == to) {
+                        part = done.clamp(0.0, 1.0);
+                    }
+                    from = value;
+                }
                 self.motion.s.borrow_mut().transitions.remove(&(n, item.name.clone()));
                 self.motion_cancel(id)?;
             }
-            self.motion_start_transition(n, &item, to, now)?;
-        }
-        for (n, a) in begins {
-            if self.motion.s.borrow().animations.contains_key(&(n, a.name.clone())) {
+            // Two values with nothing between them: no transition.
+            if from == to || bare_css::mix::mix(&item.name, &from, &to, 0.5, 0.5).is_none() {
                 continue;
             }
-            self.motion_start_animation(n, &a, now)?;
+            self.motion_start_transition(n, &item, from, to, part, now)?;
+        }
+        for (n, a) in begins {
+            let known = self.motion.s.borrow().animations.get(&(n, a.name.clone())).copied();
+            match known {
+                Some(id) => id.map_or(Ok(()), |id| self.motion_pause(id, a.paused, now))?,
+                None => {
+                    let tracks = self.motion_tracks(it, n, &a, styles)?;
+                    self.motion_start_animation(n, &a, tracks, now)?;
+                }
+            }
         }
         self.motion.s.borrow_mut().prev = Some(styles.map());
         Ok(())
+    }
+
+    /// The values of the animation `a` of `n`, with its direction and its fill mode. `styles`: the cascade of the page.
+    fn motion_tracks(&self, it: &mut E::Vm, n: NodeId, a: &Anim, styles: &Rc<Styles>) -> R<E, (Vec<Track>, Way, Fill)> {
+        let none = (Vec::new(), Way::default(), Fill::default());
+        let Some(base) = styles.style(n) else { return Ok(none) };
+        let word = |p: Property| base.pictures().find(p).and_then(|_| text_of(styles, base, p)).unwrap_or_default();
+        let get = |p: Property| nth(&word(p), a.place).to_string();
+        let (way, fill) = (get(Property::AnimationDirection), get(Property::AnimationFillMode));
+        let way = Way { reverse: way.ends_with("reverse"), alternate: way.starts_with("alternate") };
+        let fill = Fill { before: matches!(&*fill, "backwards" | "both"), after: matches!(&*fill, "forwards" | "both") };
+        let ease = Ease::read(&get(Property::AnimationTimingFunction)).unwrap_or(Ease::EASE);
+        let add = matches!(&*get(Property::AnimationComposition), "add" | "accumulate");
+        let cache = self.computed.cache.borrow();
+        let Some(built) = cache.as_ref() else { return Ok(none) };
+        let steps: Vec<draw::Step> = built.rules.frames(&a.name).into_iter().map(|(at, text)| draw::step(at, text)).filter(|s| !s.text.is_empty()).collect();
+        if steps.is_empty() {
+            return Ok((Vec::new(), way, fill));
+        }
+        // The steps are styled in styles of their own: the ones of the page are in use.
+        let mut own = self.motion.steps.borrow_mut();
+        let doc = self.doc.borrow();
+        let own = own.get_or_insert_with(|| Rc::new(built.rules.compute_kept(&doc)));
+        it.charge_o(steps.len() as u64 * 32)?;
+        let texts: Vec<&str> = steps.iter().map(|s| &*s.text).collect();
+        let Some(with) = Rc::get_mut(own).and_then(|s| built.rules.style_steps(&doc, s, n, &texts)) else { return Ok((Vec::new(), way, fill)) };
+        let base = own.style(n).expect("styled above");
+        Ok((draw::tracks(own, base, &steps, &with, &ease, add), way, fill))
+    }
+
+    /// `animation-play-state` of a running animation.
+    fn motion_pause(&self, id: u64, paused: bool, now: f64) -> R<E, ()> {
+        let next = {
+            let mut s = self.motion.s.borrow_mut();
+            let Some(l) = s.live.get_mut(&id).filter(|l| l.paused.is_some() != paused && !l.done) else { return Ok(()) };
+            match l.paused.take() {
+                None => {
+                    l.paused = Some(now);
+                    return Ok(());
+                }
+                Some(at) => l.start += now - at,
+            }
+            (!l.started).then_some(l.start)
+        };
+        match next {
+            Some(start) => self.schedule(start.max(now), Task::Motion(id, START)).map(|_| ()),
+            None => self.motion_next_iteration(id),
+        }
     }
 
     fn motion_new(&self, live: Live) -> R<E, u64> {
@@ -390,10 +499,12 @@ impl<E: Eng> Dom<E> {
         Ok(id)
     }
 
-    fn motion_start_transition(&self, node: NodeId, item: &Item, to: String, now: f64) -> R<E, ()> {
-        let (dur_ms, delay_ms) = (item.dur as f64 / 1000.0, item.delay as f64 / 1000.0);
+    fn motion_start_transition(&self, node: NodeId, item: &Item, from: String, to: String, part: f64, now: f64) -> R<E, ()> {
+        let (dur_ms, delay_ms) = (item.dur as f64 / 1000.0 * part, item.delay as f64 / 1000.0);
+        let delay_ms = if delay_ms < 0.0 { delay_ms * part } else { delay_ms };
+        let tracks = vec![Track::between(&item.name, from, to.clone(), Ease::read(&item.ease).unwrap_or(Ease::EASE))];
         let start = now + delay_ms.max(0.0);
-        let id = self.motion_new(Live { node, kind: Kind::Transition { name: item.name.clone(), to }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false })?;
+        let id = self.motion_new(Live { node, kind: Kind::Transition { name: item.name.clone(), to }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way: Way::default(), fill: Fill::default(), paused: None, started: false, done: false })?;
         self.motion.s.borrow_mut().transitions.insert((node, item.name.clone()), id);
         self.schedule(now, Task::Motion(id, RUN))?;
         self.schedule(start, Task::Motion(id, START))?;
@@ -401,9 +512,9 @@ impl<E: Eng> Dom<E> {
         Ok(())
     }
 
-    fn motion_start_animation(&self, node: NodeId, a: &Anim, now: f64) -> R<E, ()> {
+    fn motion_start_animation(&self, node: NodeId, a: &Anim, (tracks, way, fill): (Vec<Track>, Way, Fill), now: f64) -> R<E, ()> {
         let (dur_ms, delay_ms) = (a.dur.max(0) as f64 / 1000.0, a.delay as f64 / 1000.0);
-        let id = self.motion_new(Live { node, kind: Kind::Animation { name: a.name.clone(), dur_ms, count: a.count }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false })?;
+        let id = self.motion_new(Live { node, kind: Kind::Animation { name: a.name.clone(), dur_ms, count: a.count }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way, fill, paused: a.paused.then_some(now), started: false, done: false })?;
         self.motion.s.borrow_mut().animations.insert((node, a.name.clone()), Some(id));
         self.schedule(now + delay_ms.max(0.0), Task::Motion(id, START))?;
         Ok(())
@@ -414,6 +525,10 @@ impl<E: Eng> Dom<E> {
         {
             let mut s = self.motion.s.borrow_mut();
             let Some(l) = s.live.get_mut(&id) else { return Ok(()) };
+            if l.done {
+                s.live.remove(&id);
+                return Ok(());
+            }
             if l.cancelled {
                 return Ok(());
             }
@@ -453,8 +568,20 @@ impl<E: Eng> Dom<E> {
         let (node, ty, name, elapsed, last) = {
             let mut s = self.motion.s.borrow_mut();
             let Some(l) = s.live.get_mut(&id) else { return Ok(()) };
-            if l.cancelled != (step == CANCEL) {
+            if l.cancelled != (step == CANCEL) || l.done {
                 return Ok(());
+            }
+            if step != CANCEL && matches!(l.kind, Kind::Animation { .. }) {
+                // The task of a time before a pause: the end of the pause made a new one.
+                let due = match step {
+                    START => l.start,
+                    END => l.start + l.total(),
+                    _ => l.start + l.dur_ms * (l.iter + 1) as f64,
+                };
+                if l.paused.unwrap_or_else(|| self.now_ms()) + 0.01 < due || step == START && l.started {
+                    return Ok(());
+                }
+                l.started = true;
             }
             let sec = |ms: f64| (ms / 1000.0 * 1e6).round() / 1e6;
             let active = |ms: f64| ms.clamp(0.0, l.dur_ms);
@@ -476,7 +603,10 @@ impl<E: Eng> Dom<E> {
         if last {
             let mut s = self.motion.s.borrow_mut();
             let key = (node, name.clone());
-            if animation {
+            if animation && step == END && s.live.get(&id).is_some_and(|l| l.fill.after && !l.tracks.is_empty()) {
+                // It shows its last value while the element has the name.
+                s.live.get_mut(&id).expect("checked").done = true;
+            } else if animation {
                 // It stays "finished" while the element has the name; a cancelled one is forgotten.
                 if step == END {
                     s.animations.insert(key, None);
@@ -486,7 +616,12 @@ impl<E: Eng> Dom<E> {
             } else if s.transitions.get(&key) == Some(&id) {
                 s.transitions.remove(&key);
             }
-            s.live.remove(&id);
+            if !s.live.get(&id).is_some_and(|l| l.done) {
+                s.live.remove(&id);
+            }
+            drop(s);
+            self.motion_sample(true);
+            self.doc.borrow_mut().animation_ended();
         } else if animation {
             self.motion_next_iteration(id)?;
         }

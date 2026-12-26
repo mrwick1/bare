@@ -322,7 +322,7 @@ pub(crate) fn num(n: f32) -> String {
 impl Snap {
     /// The computed text of a longhand, or the reason that there is none. `used` is the layout for the values that CSSOM
     /// resolves to the used value (`browser_used.rs`).
-    fn text(&self, p: Property, used: Option<&Ctx>) -> Result<String, &'static str> {
+    pub(crate) fn text(&self, p: Property, used: Option<&Ctx>) -> Result<String, &'static str> {
         if let Some(t) = used.map(|c| c.text(self, p)).transpose()?.flatten() {
             return Ok(t);
         }
@@ -660,6 +660,9 @@ impl<E: Eng> Dom<E> {
     }
 
     fn cascade_with(&self, it: &mut E::Vm, want: Option<NodeId>, keep: bool) -> R<E, Rc<Styles>> {
+        if want.is_none() {
+            self.motion_before();
+        }
         let mut styles = self.cascade_inner(it, want, keep, None)?;
         // The rules read the sizes of the containers: lay out and style again until they stay. A window frame does it with its own layout.
         if want.is_none() && !keep && self.asks_containers() {
@@ -674,8 +677,11 @@ impl<E: Eng> Dom<E> {
         if want.is_none() {
             let key = self.motion_key();
             // A cascade that the last one answered again has nothing new to show.
-            if self.motion_key_changed(key) {
-                self.motion_seen(it, &styles)?;
+            if self.motion_key_changed(key) && self.motion_armed(&styles) {
+                self.motion_seen(it, styles)?;
+                self.motion_sample(true);
+                // With what the animations show now.
+                return self.cascade_inner(it, None, keep, None);
             }
         }
         Ok(styles)
@@ -685,14 +691,10 @@ impl<E: Eng> Dom<E> {
     /// the chain cannot be used), else only the elements from the root down to `el` (`Styles::partial`).
     fn cascade_lazy(&self, it: &mut E::Vm, el: NodeId) -> R<E, Rc<Styles>> {
         let styles = self.cascade_inner(it, None, false, Some(el))?;
-        if self.asks_containers() {
+        // The whole page: its containers and its animations count too.
+        if self.asks_containers() || !styles.partial() {
+            drop(styles);
             return self.cascade_now(it);
-        }
-        if !styles.partial() {
-            let key = self.motion_key();
-            if self.motion_key_changed(key) {
-                self.motion_seen(it, &styles)?;
-            }
         }
         Ok(styles)
     }
@@ -792,8 +794,8 @@ impl<E: Eng> Dom<E> {
         }
         // The cascade reads only the tree, the attributes, the text, the `set_ui` and `set_states` state (they move
         // `revision`), the hover, active and focus state (`UserState::revision`) and the custom element state (`set_custom_state`
-        // moves `revision` too). `attach_shadow` adds a node, so the length moves.
-        let key = (doc.revision(), doc.text_revision(), doc.len(), doc.user().revision, want);
+        // moves `revision` too), and what an animation shows now (`style_revision`). `attach_shadow` adds a node, so the length moves.
+        let key = (doc.style_revision(), doc.text_revision(), doc.len(), doc.user().revision, want);
         let slot = usize::from(want.is_some());
         if let Some((k, kept, styles)) = &built.last[slot]
             && *k == key

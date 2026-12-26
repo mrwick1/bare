@@ -1440,7 +1440,7 @@ impl<E: Eng> Browser<E> {
         use bare_css::selector::{USES_ACTIVE, USES_FOCUS, USES_FORM, USES_HOVER};
         let vp = u64::from(vp.0.to_bits()) << 32 | u64::from(vp.1.to_bits());
         let form = if rules & USES_FORM != 0 { doc.ui_revision() } else { 0 };
-        [doc.revision() - doc.ui_revision(), doc.text_revision(), vp, dom.computed.sheet_gen.get(), used(USES_HOVER, 0), used(USES_ACTIVE, 1), used(USES_FOCUS, 2), form]
+        [doc.style_revision() - doc.ui_revision(), doc.text_revision(), vp, dom.computed.sheet_gen.get(), used(USES_HOVER, 0), used(USES_ACTIVE, 1), used(USES_FOCUS, 2), form]
     }
 
     pub(crate) fn ui_call(&mut self, always: bool, f: impl FnOnce(&Dom<E>, &mut E::Vm) -> R<E, ()>) -> R<E, UiOutcome> {
