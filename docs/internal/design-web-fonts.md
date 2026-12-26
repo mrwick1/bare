@@ -1,6 +1,6 @@
 # Web fonts
 
-Status: proposed (2026-12-24). The owner reviews this document before any code is built. Beta reports OFS-61, OFS-71 and OFS-140 asked for this.
+Status: approved (2026-12-26), with full text shaping (S2). The owner asked for the method with the lowest memory and the best performance. Beta reports OFS-61, OFS-71 and OFS-140 asked for this.
 
 This design changes the "Fonts" decision in [decisions.md](decisions.md#fonts). That decision says: there is no `@font-face`, and `getComputedStyle(x).fontFamily` gives a generic family only. The rule "no system font is read, and the pixels do not depend on the machine" stays. A web font comes from the page, not from the machine.
 
@@ -97,13 +97,13 @@ enum Face { Sans, SansBold, Mono, MonoBold, Serif, SerifBold, Web(u16) }
 - A face that is not loaded yet measures with the fallback face. Layout adds `(face, range)` to `Layout::font_requests`. Layout stays a pure function: it does not start downloads.
 - When faces load, the loader raises `FontSet::version` once for each batch of the same tick. The next frame lays out all nodes again (`dirty: None`), as Chrome does. Most pages load one to four faces, so this is one to four extra full layouts. The progress file measures it.
 
-#### Shaping: an open question for the owner
+#### Shaping: the owner chose S2 (2026-12-26)
 
 - **S1. Advances only.** The same model as today: no kerning and no ligatures. Cheapest. Word widths differ from Chrome by the kerning of the font, often 0.5 to 2 % of a line (to verify on target pages). Line breaks can then differ from Chrome.
 - **S2. Shape each word with rustybuzz, with a word cache (proposed).** `rustybuzz` is already built for Malayalam. The cache key is (instance, word text). The value is the glyphs and the width. This is the Firefox `gfxShapedWord` model. Widths and glyphs then match Chrome, with kerning and the default ligatures. Cost: one shaping for each distinct word for each instance. The cache is shared by the layouts of one thread and starts again past a limit, like `shape.rs`.
 - **S3. Shape only faces that have a `kern` table or a `GPOS` kerning feature.** S2 with a filter. It saves time only for faces without kerning, which are rare on the web.
 
-S2 is proposed because the goal of web fonts is to match what users see in Chrome. The progress file must show the layout time of a text-heavy journey with and without web fonts before S2 is merged. If the cost is too high, S1 ships first and S2 follows.
+S2 is proposed because the goal of web fonts is to match what users see in Chrome. The progress file must show the layout time of a text-heavy journey with and without web fonts before S2 is merged. A comparison of ways to build S2 (memory and instructions) comes before step 4.
 
 ### 5. Paint
 
@@ -157,7 +157,7 @@ Each step is one pull request with its own tests. Each step is tested on Linux a
 1. Family table and `getComputedStyle().fontFamily`. No change to the drawn text.
 2. `@font-face` in the rule set, `FontSet` and matching, with unit tests. No fetch yet.
 3. Loader: fetch, CORS, decode, check, limits, and the wait for screenshots. A `bare-stress` fuzz target for font files.
-4. Layout and paint with web faces, variable instances and relayout on load. The shaping choice of the owner (S1 or S2).
+4. Layout and paint with web faces, variable instances and relayout on load. Shaping is S2.
 5. `document.fonts` and `FontFace` on the real face set.
 6. Update `decisions.md`, `docs/rendering.md` and the offstage skill text that says Bare has no web fonts. Record the numbers in `docs/internal/progress/`.
 
