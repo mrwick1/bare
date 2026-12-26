@@ -48,6 +48,8 @@ pub mod flow;
 #[cfg(test)]
 mod text_grid_tests;
 #[cfg(test)]
+mod text_break_tests;
+#[cfg(test)]
 mod flow_tests;
 pub mod shape;
 pub mod sticky;
