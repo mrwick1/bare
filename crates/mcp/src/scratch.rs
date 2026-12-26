@@ -27,6 +27,16 @@ pub fn remove_own() {
     });
 }
 
+/// Remove the folders of one client of this process: `bare-mcp-<pid>-<tag>...`.
+pub fn remove_client(tag: &str) {
+    let prefix = format!("bare-mcp-{}-{tag}", std::process::id());
+    for e in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// Remove the folders of a dead pid that this user owns.
 #[cfg(unix)]
 pub fn remove_stale() {
