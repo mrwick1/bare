@@ -113,7 +113,8 @@ impl<E: Eng> Dom<E> {
     pub(crate) fn is_connected_node(&self, it: &mut E::Vm, n: NodeId) -> R<E, bool> {
         let doc = self.doc.borrow();
         let mut cur = n;
-        while let Some(p) = doc.parent(cur) {
+        // The shadow-including ancestors: a node of a shadow tree is connected when its host is.
+        while let Some(p) = doc.parent_or_host(cur) {
             it.charge_o(1)?;
             cur = p;
         }
@@ -228,7 +229,8 @@ impl<E: Eng> Dom<E> {
                 }
                 return Ok(Some(c));
             }
-            cur = doc.parent(c);
+            // The path of the click: through a slot, and from a shadow root to its host (the click is composed).
+            cur = if doc.has_shadow_roots() { crate::browser_event_path::event_parent(&doc, c, true, c) } else { doc.parent(c) };
         }
         Ok(None)
     }

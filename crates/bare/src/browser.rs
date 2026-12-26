@@ -595,6 +595,8 @@ pub(crate) struct EventState<E: Eng> {
     pub current: bare_js_api::Traced<E::Raw>,
     pub detail: bare_js_api::Traced<E::Raw>,
     pub path: Vec<Target<E>>,
+    /// The data of each path entry, when the document has shadow roots (`browser_event_path.rs`). `None` for a plain path.
+    pub shadow: Option<Box<crate::browser_event_path::ShadowPath<E>>>,
     pub time: f64,
     /// `FocusEvent.relatedTarget` (null for other events). Traced, so a saved event keeps the node.
     pub related: bare_js_api::Traced<E::Raw>,
@@ -1993,7 +1995,7 @@ table!(defs = [
     gs(&[Custom], "detail", ev::custom_detail),
     ms(&[Html], "focus", 0, crate::browser_focus::focus),
     ms(&[Html], "blur", 0, crate::browser_focus::blur),
-    gs(&[Document], "activeElement", crate::browser_focus::active_element),
+    gs(&[Document, Shadow], "activeElement", crate::browser_focus::active_element),
     gs(&[Focus], "relatedTarget", crate::browser_focus::related_target),
     gs(&[Mouse], "clientX", ui::client_x),
     gs(&[Mouse], "clientY", ui::client_y),

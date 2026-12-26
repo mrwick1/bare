@@ -203,6 +203,7 @@ fwd_try! {
     (&mut) fn navigate_same_document(url: &str) -> bool;
     (&mut) fn query(selector: &str) -> Option<NodeId>;
     (&mut) fn query_all(selector: &str) -> Vec<NodeId>;
+    (&mut) fn query_all_deep(selector: &str) -> Vec<NodeId>;
     (&mut) fn refresh(f: &mut Frame) -> Option<Change>;
     (&mut) fn render_with(styles: Rc<Styles>, old: Option<Frame>) -> Frame;
     (&mut) fn restyle() -> Rc<Styles>;

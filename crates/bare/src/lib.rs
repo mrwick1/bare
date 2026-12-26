@@ -28,6 +28,7 @@ mod profile_permissions_tests;
 mod profile_record;
 mod browser_shadow;
 mod browser_events;
+mod browser_event_path;
 mod browser_error_event;
 mod browser_anim_event;
 mod browser_storage_event;
@@ -300,6 +301,8 @@ mod browser_link_tests;
 mod browser_root_node_tests;
 #[cfg(test)]
 mod browser_shadow_tests;
+#[cfg(test)]
+mod browser_shadow_event_tests;
 #[cfg(test)]
 mod browser_fragment_tests;
 #[cfg(test)]
