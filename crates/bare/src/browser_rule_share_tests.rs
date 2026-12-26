@@ -131,7 +131,7 @@ fn a_set_that_only_one_document_holds_grows_and_is_found_under_its_new_sheets() 
 const LINKED: &str = "<!doctype html><html><head><link rel=stylesheet href='a.css'><style>.m { color: green }</style></head><body><div id=a class=m></div></body></html>";
 
 fn part(text: &str) -> SheetPart {
-    SheetPart { text: text.into(), layer: None }
+    SheetPart { text: std::rc::Rc::new(text.into()), layer: None }
 }
 
 #[test]
@@ -167,7 +167,7 @@ fn a_layered_part_is_another_list_than_the_same_text_with_no_layer() {
     rule_cache::clear();
     let (mut plain, mut layered) = (at(LINKED), at(LINKED));
     plain.set_external_stylesheet("a.css", vec![part("#a { color: red }")]).unwrap();
-    layered.set_external_stylesheet("a.css", vec![SheetPart { text: "#a { color: red }".into(), layer: Some("x".into()) }]).unwrap();
+    layered.set_external_stylesheet("a.css", vec![SheetPart { text: std::rc::Rc::new("#a { color: red }".into()), layer: Some("x".into()) }]).unwrap();
     // The unlayered inline `.m` beats a layered `#a`; it loses to an unlayered one.
     assert_eq!(color(&mut plain), RED);
     assert_eq!(color(&mut layered), "rgb(0, 128, 0)");
