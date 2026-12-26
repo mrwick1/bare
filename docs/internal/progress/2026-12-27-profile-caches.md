@@ -31,7 +31,8 @@ log (`browser_idb_log.rs`): frames with CRC, replay at first use, snapshot as co
   (new argument of the shim op).
 - **Crash safety.** A flush is one frame; `fsync` ends it before the next one starts. After a crash the file has all finished
   frames and maybe a part of one. The replay drops a frame that does not end inside the file, a last frame with a wrong meta CRC,
-  and a last frame with a body that has a wrong CRC (a size that was written before its data). That is the same as the old
+  a last frame with a body that has a wrong CRC (a size that was written before its data), and a tail of zeros (a power cut can
+  leave the length of the file without its bytes). That is the same as the old
   rule: each cache has the state before or after a finished write. The file is cut when the origin writes next, not at the read.
 - **Damage.** A wrong meta CRC in the middle of the file, a head of another origin, or a file that cannot be read: the origin works in
   memory only for the session, the file stays as it is, and one message names it. Other origins and files are not touched.
@@ -186,13 +187,14 @@ data works. Old code behaves the same way (message, `caches.bin` unchanged).
 
 ## Tests
 
-New file `crates/bare/src/cache_store_profile_tests.rs` (16 tests), all pass with the new code:
+New file `crates/bare/src/cache_store_profile_tests.rs` (17 tests), all pass with the new code:
 
 - round trip of names with non-ASCII text, headers (repeated names), binary bodies, `vary` data, an empty body, status text, response URL;
 - order of `keys()`, replace, delete of an entry, delete of a cache, reopen after each step, compared with a memory store;
 - two sessions on one profile share the caches; a match after a reopen (vary, `ignoreSearch`);
 - a log cut at every byte of the last record (and of the first record) opens with the state before it, and a reader does not
   change the file; a write after a cut starts at the last good record;
+- zeros after the last record are dropped, and the next write works;
 - a changed byte in the middle gives the origin in memory only and keeps the file; a changed byte in the last body drops that
   record; a changed byte in an old body is a miss for that entry; an unrelated origin never reads the log of another;
 - upgrade of a `caches.bin` that the test builds with its own encoder; a session without the Cache API leaves it alone; a crash
