@@ -225,7 +225,6 @@ fn explicit_gates_are_unsupported_and_nothing_is_ignored() {
             ("new ReadableStream({ type: 'bytes' })", "ReadableStream type: \"bytes\" (byte streams and BYOB)"),
             ("new ReadableStream({ autoAllocateChunkSize: 10 })", "ReadableStream autoAllocateChunkSize (byte streams)"),
             ("new ReadableStream({}).getReader({ mode: 'byob' })", "ReadableStream BYOB reader"),
-            ("new ReadableStream({}).getReader().closed", "ReadableStreamDefaultReader.closed"),
             ("new ReadableStream({}).tee()", "ReadableStream tee and async iteration"),
         ] {
             let mut b2 = mk();

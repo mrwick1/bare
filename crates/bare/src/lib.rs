@@ -226,6 +226,8 @@ mod browser_streams_shim_tests;
 #[cfg(test)]
 mod browser_streams_strategy_tests;
 #[cfg(test)]
+mod browser_streams_closed_tests;
+#[cfg(test)]
 mod browser_datatransfer_tests;
 #[cfg(test)]
 mod browser_clipboard_keys_tests;
@@ -483,6 +485,8 @@ mod browser_loader_trackers_tests;
 mod browser_current_script_tests;
 #[cfg(test)]
 mod browser_canvas_tests;
+#[cfg(test)]
+mod browser_canvas_textmetrics_tests;
 #[cfg(test)]
 mod browser_gradient_tests;
 #[cfg(test)]
