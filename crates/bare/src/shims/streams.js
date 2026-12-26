@@ -1,4 +1,4 @@
-// `WritableStream`, `TransformStream`, `ReadableStream.prototype.pipeTo` and `pipeThrough`, `TextDecoderStream`, `TextEncoderStream`,
+// `WritableStream`, `TransformStream`, `ReadableStream.prototype.pipeTo`, `pipeThrough` and `tee`, `TextDecoderStream`, `TextEncoderStream`,
 // `ByteLengthQueuingStrategy` and `CountQueuingStrategy`
 // (Streams Standard, Encoding Standard). Made at the first read of one of these names, or at the first call of `pipeTo` or
 // `pipeThrough` (`browser_shims.rs`). The readable side is the host `ReadableStream` (`browser_streams.rs`), so its limits hold for
@@ -476,8 +476,59 @@
     return o;
   }
 
+  // ------------------------------------------------------------------------------------------------ tee
+
+  // `ReadableStreamDefaultTee`: each branch gets every chunk. The source is read when one of the branches wants a chunk, and it is
+  // cancelled when both are. A chunk is shared, not copied.
+  function tee(source) {
+    var reader = source.getReader();
+    var reading = false, again = false, ended = false;
+    var ctl = [], gone = [false, false], reasons = [], cancelled = defer();
+    function each(f) { for (var i = 0; i < 2; i++) if (!gone[i]) f(ctl[i]); }
+    function pull() {
+      if (reading) { again = true; return; }
+      reading = true;
+      reader.read().then(function (r) {
+        again = false;
+        if (r.done) {
+          reading = false;
+          ended = true;
+          each(function (c) { c.close(); });
+          if (!gone[0] || !gone[1]) cancelled.res();
+          return;
+        }
+        each(function (c) { c.enqueue(r.value); });
+        reading = false;
+        if (again && !ended) pull();
+      }, function (e) {
+        reading = false;
+        ended = true;
+        each(function (c) { c.error(e); });
+        if (!gone[0] || !gone[1]) cancelled.res();
+      });
+    }
+    function branch(i) {
+      return new RS({
+        start: function (c) { ctl[i] = c; },
+        pull: pull,
+        cancel: function (reason) {
+          gone[i] = true;
+          reasons[i] = reason;
+          if (gone[0] && gone[1]) reader.cancel(reasons).then(cancelled.res, cancelled.rej);
+          return cancelled.p;
+        }
+      });
+    }
+    return [branch(0), branch(1)];
+  }
+
   var proto = RS.prototype;
   var pipes = {
+    tee: function () {
+      if (!(this instanceof RS)) throw new TypeError('Illegal invocation');
+      if (this.locked) throw new TypeError("Failed to execute 'tee' on 'ReadableStream': Cannot tee a locked stream");
+      return tee(this);
+    },
     pipeTo: function (dest, opts) {
       if (!(this instanceof RS)) return rejected(new TypeError('Illegal invocation'));
       var s = WS.get(dest);

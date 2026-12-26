@@ -4,11 +4,11 @@
 //! whether it repeats along each axis. `Canvas::draw_layer` draws it. A layer with a `color` is a mask: the color shows through the alpha
 //! of the picture. A layer with no color draws the picture.
 //!
-//! The picture is scaled to the size of the tile once. `Scaled` keeps the result by (picture, size), so a frame that draws the same icon
-//! again scales nothing. Scaling averages the source pixels that a pixel covers (alpha weighted), so a large icon that is made small
-//! keeps its edges soft. The cache holds at most `MAX_BYTES`; it is emptied when it is full.
+//! The picture is scaled to the size of the tile once (`resize.rs`). `Scaled` keeps the result by (picture, size), so a frame that draws the
+//! same icon again scales nothing. The cache holds at most `MAX_BYTES`; it is emptied when it is full.
 
-use crate::canvas::{Canvas, IRect, blend};
+use crate::canvas::{Canvas, IRect, lay, part, premul};
+use crate::resize::{pre, resize};
 use bare_css::cascade::Pictures;
 use bare_css::values::{Keyword, Length, Property, Value};
 use bare_html::dom::Bitmap;
@@ -48,16 +48,19 @@ pub struct Scaled {
 }
 
 impl Scaled {
-    /// The pixels of `bitmap` at `w` by `h` (`0xAARRGGBB`, not premultiplied). The pictures of the same size are not copied.
+    /// The pixels of `bitmap` at `w` by `h`, premultiplied. For another size than its own: that one needs no copy.
     pub fn get(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Arc<[u32]> {
-        if (w, h) == (bitmap.0, bitmap.1) {
-            return bitmap.2.shared();
-        }
         let key = (bitmap.2.addr(), w, h);
         if let Some((_, px)) = self.map.get(&key) {
             return px.clone();
         }
-        let px: Arc<[u32]> = scale(&bitmap.2, bitmap.0, bitmap.1, w, h).into();
+        let px: Arc<[u32]> = match bitmap.2.at(w, h) {
+            Some(mut px) => {
+                px.iter_mut().for_each(|p| *p = pre(*p));
+                px.into()
+            }
+            None => resize(&bitmap.2, (bitmap.0, bitmap.1), (w, h)).into(),
+        };
         if self.map.len() >= MAX_ENTRIES || self.bytes + px.len() * 4 > MAX_BYTES {
             self.map.clear();
             self.bytes = 0;
@@ -68,35 +71,6 @@ impl Scaled {
         self.map.insert(key, (bitmap.2.clone(), px.clone()));
         px
     }
-}
-
-/// `src` (`sw` by `sh`) at `dw` by `dh`: each pixel is the average of the source pixels that it covers, weighted by their alpha.
-fn scale(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
-    let mut out = Vec::with_capacity(dw as usize * dh as usize);
-    let span = |i: u32, d: u32, s: u32| {
-        let from = (u64::from(i) * u64::from(s) / u64::from(d)) as u32;
-        let to = ((u64::from(i) + 1) * u64::from(s)).div_ceil(u64::from(d)) as u32;
-        (from.min(s - 1), to.clamp(from + 1, s))
-    };
-    for y in 0..dh {
-        let (y0, y1) = span(y, dh, sh);
-        for x in 0..dw {
-            let (x0, x1) = span(x, dw, sw);
-            let (mut a, mut r, mut g, mut b) = (0u64, 0u64, 0u64, 0u64);
-            for sy in y0..y1 {
-                for &p in &src[(sy * sw + x0) as usize..(sy * sw + x1) as usize] {
-                    let pa = u64::from(p >> 24);
-                    a += pa;
-                    r += pa * u64::from(p >> 16 & 255);
-                    g += pa * u64::from(p >> 8 & 255);
-                    b += pa * u64::from(p & 255);
-                }
-            }
-            let n = u64::from((y1 - y0) * (x1 - x0));
-            out.push(if a == 0 { 0 } else { ((a / n) as u32) << 24 | ((r / a) as u32) << 16 | ((g / a) as u32) << 8 | (b / a) as u32 });
-        }
-    }
-    out
 }
 
 /// The properties of a kind of layer.
@@ -194,33 +168,24 @@ impl Canvas<'_> {
         // Without a repeat, the picture is the one tile.
         let xs = if l.repeat.0 { (vis.x0, vis.x1) } else { (vis.x0.max(ox), vis.x1.min(ox + tw)) };
         let ys = if l.repeat.1 { (vis.y0, vis.y1) } else { (vis.y0.max(oy), vis.y1.min(oy + th)) };
-        if vis.is_empty() || xs.0 >= xs.1 || ys.0 >= ys.1 {
+        let own = l.tile == (l.bitmap.0, l.bitmap.1);
+        let whole = || l.bitmap.2.len() == l.bitmap.0 as usize * l.bitmap.1 as usize;
+        if vis.is_empty() || xs.0 >= xs.1 || ys.0 >= ys.1 || !(!own && l.bitmap.2.is_vector() || whole()) {
             return;
         }
-        let px = scaled.get(&l.bitmap, l.tile.0, l.tile.1);
-        if px.len() != tw as usize * th as usize {
-            return;
-        }
+        let px = if own { l.bitmap.2.shared() } else { scaled.get(&l.bitmap, l.tile.0, l.tile.1) };
         let w = self.width as usize;
-        let ca = l.color >> 24;
         // The tile column of the first pixel; it goes up by one for each pixel and wraps.
-        let tx0 = (xs.0 - ox).rem_euclid(tw);
+        let tx0 = (xs.0 - ox).rem_euclid(tw) as usize;
+        let color = premul(l.color);
         for y in ys.0..ys.1 {
             let row = &px[((y - oy).rem_euclid(th) * tw) as usize..][..tw as usize];
             let dst = &mut self.pixels[y as usize * w + xs.0 as usize..y as usize * w + xs.1 as usize];
-            let mut tx = tx0 as usize;
-            for d in dst {
-                let p = row[tx];
-                tx += 1;
-                if tx == tw as usize {
-                    tx = 0;
-                }
-                let (src, a) = if l.color == 0 { (p, p >> 24) } else { (l.color, ((p >> 24) * ca + 127) / 255) };
-                *d = match a {
-                    255 => src | 0xff00_0000,
-                    0 => *d,
-                    a => blend(src, *d, a),
-                };
+            let src = row[tx0..].iter().chain(row.iter().cycle()).copied();
+            match (l.color, own) {
+                (0, true) => lay(dst, src.map(pre)),
+                (0, false) => lay(dst, src),
+                _ => lay(dst, src.map(|p| part(color, p >> 24))),
             }
         }
     }
@@ -235,18 +200,12 @@ mod tests {
     }
 
     #[test]
-    fn scaling_averages_and_a_cache_hit_scales_nothing() {
-        // 2 by 1: one opaque red pixel and one clear pixel. At 1 by 1 the color stays red and the alpha is half.
+    fn a_cache_hit_scales_nothing() {
         let b: Bitmap = (2, 1, vec![0xffff_0000, 0].into());
-        assert_eq!(scale(&b.2, 2, 1, 1, 1), [0x7fff_0000]);
-        assert_eq!(scale(&b.2, 2, 1, 4, 1), [0xffff_0000, 0xffff_0000, 0, 0]);
         let mut cache = Scaled::default();
         let first = cache.get(&b, 4, 1);
         let again = cache.get(&b, 4, 1);
         assert_eq!((cache.made, Arc::ptr_eq(&first, &again)), (1, true));
-        // The natural size is the picture itself.
-        assert!(Arc::ptr_eq(&cache.get(&b, 2, 1), &b.2.shared()));
-        assert_eq!(cache.made, 1);
     }
 
     #[test]

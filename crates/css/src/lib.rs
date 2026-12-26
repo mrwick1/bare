@@ -12,6 +12,13 @@ pub mod families;
 pub mod font_face;
 pub mod font_set;
 pub mod modern_color;
+mod relative_color;
+#[cfg(test)]
+mod relative_color_tests;
+#[cfg(test)]
+mod lang_tests;
+#[cfg(test)]
+mod var_names_tests;
 pub mod form;
 pub mod generated;
 pub mod gradient;

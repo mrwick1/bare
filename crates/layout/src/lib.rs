@@ -11,6 +11,12 @@ pub mod turns;
 pub mod columns;
 pub mod containers;
 #[cfg(test)]
+mod align_clear_tests;
+#[cfg(test)]
+mod align_rest_tests;
+#[cfg(test)]
+mod chrome_sizes_tests;
+#[cfg(test)]
 mod boxes_contents_tests;
 mod breaks;
 #[cfg(test)]
