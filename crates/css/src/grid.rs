@@ -338,6 +338,7 @@ pub fn declaration(name: &str, value: &str, important: bool, side: &mut Side, ou
         t if t.eq_ignore_ascii_case("inherit") => Some(Value::Inherit),
         t if t.eq_ignore_ascii_case("initial") => Some(Value::Initial),
         t if t.eq_ignore_ascii_case("unset") => Some(Value::Unset),
+        t if t.eq_ignore_ascii_case("revert-layer") => Some(Value::RevertLayer),
         _ => Option::None,
     };
     let list: &[Property] = match name {

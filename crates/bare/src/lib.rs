@@ -418,6 +418,8 @@ mod browser_shims;
 mod browser_websocket;
 mod browser_webrtc;
 #[cfg(test)]
+mod browser_child_referer_tests;
+#[cfg(test)]
 mod browser_child_form_target_tests;
 #[cfg(test)]
 mod browser_css_has_tests;
@@ -580,6 +582,8 @@ mod browser_intersection_tests;
 mod browser_vitals_tests;
 #[cfg(test)]
 mod browser_sticky_tests;
+#[cfg(test)]
+mod browser_sticky_inline_tests;
 #[cfg(test)]
 mod browser_baseline_tests;
 #[cfg(test)]

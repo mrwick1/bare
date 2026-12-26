@@ -376,9 +376,6 @@ impl<E: Eng> Dom<E> {
             let at = (vp.0 - if bars.0 { BAR } else { 0.0 }, vp.1 - if bars.1 { BAR } else { 0.0 });
             let mut layout = self.layout_at(it, styles, at, keep.take())?;
             let areas = scroll::areas(&self.doc.borrow(), styles, &layout);
-            if let Some(why) = areas.gate {
-                return Err(Self::gate(why));
-            }
             let need = need_bars(&areas, vp, bars);
             n += 1;
             if need == bars || n >= 3 {

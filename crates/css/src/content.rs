@@ -98,6 +98,7 @@ pub(crate) fn declaration(value: &str, important: bool, out: &mut Vec<Declared>)
         "inherit" => Some(Value::Inherit),
         "initial" => Some(Value::Initial),
         "unset" => Some(Value::Unset),
+        "revert-layer" => Some(Value::RevertLayer),
         _ => items(v).map(|list| {
             let text: Vec<String> = list
                 .into_iter()

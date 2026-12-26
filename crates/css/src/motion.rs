@@ -88,6 +88,7 @@ fn wide(t: &str) -> Option<Value> {
         "inherit" => Some(Value::Inherit),
         "initial" => Some(Value::Initial),
         "unset" => Some(Value::Unset),
+        "revert-layer" => Some(Value::RevertLayer),
         _ => None,
     }
 }
