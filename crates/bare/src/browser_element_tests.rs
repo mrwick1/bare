@@ -25,7 +25,7 @@ fn unsupported(body: &str, src: &str) -> bool {
 
 #[test]
 fn click_gates_default_actions_that_are_not_built() {
-    for html in ["<input id=x type=checkbox>", "<input id=x type=radio>", "<map><area id=x href=y></map>", "<label id=x></label>", "<details><summary id=x>s</summary></details>"] {
+    for html in ["<map><area id=x href=y></map>", "<label id=x></label>", "<details><summary id=x>s</summary></details>"] {
         assert!(unsupported(html, "document.getElementById('x').click()"), "{html}");
     }
     // A link with no href has no default action; a plain element has none.
@@ -34,7 +34,7 @@ fn click_gates_default_actions_that_are_not_built() {
 
 #[test]
 fn click_gate_comes_before_any_event() {
-    let mut b = page("<input id=x type=checkbox>");
+    let mut b = page("<label id=x></label>");
     b.run_script("var n = 0; document.addEventListener('click', function () { n++ })").unwrap();
     let r = b.run_script("document.getElementById('x').click()");
     assert!(crate::browser_unsupported_throws_tests::is_gate(&mut b, r));

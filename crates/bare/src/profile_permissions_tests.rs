@@ -14,12 +14,13 @@ fn dir(name: &str) -> PathBuf {
 #[test]
 fn a_grant_is_saved_in_the_profile_and_loads_again() {
     let d = dir("round");
-    let s = WebStorage::default();
-    let mut saver = Saver::new(Profile::open(&d).unwrap(), s.clone());
+    let p = Profile::open(&d).unwrap();
+    let s = p.storage().unwrap();
+    let mut saver = Saver::new(p, s.clone());
     s.set_permission("https://a.test", "notifications", Some(Permission::Granted));
     s.set_permission("https://b.test", "notifications", Some(Permission::Denied));
     assert_eq!(saver.tick(Instant::now()), None);
-    assert_eq!(saver.writes, 1, "only permissions.bin is written");
+    assert_eq!(saver.writes(), 1, "only permissions.bin is written");
     assert!(d.join("permissions.bin").is_file());
     drop(saver);
     let st = Profile::open(&d).unwrap().load().unwrap();

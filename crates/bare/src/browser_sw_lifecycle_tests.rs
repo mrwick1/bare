@@ -40,6 +40,15 @@ fn session(srv: &Server) -> Session {
     Session::new(c)
 }
 
+fn session_on(srv: &Server, store: WebStorage) -> Session {
+    let mut c = SessionConfig::new(&srv.url("/"));
+    c.virtual_clock = true;
+    c.eval = EvalLimits { max_steps: 5_000_000, ..Default::default() };
+    c.page.quiet = Duration::from_millis(100);
+    c.storage = Some(store);
+    Session::new(c)
+}
+
 fn log(s: &Session, srv: &Server) -> Option<String> {
     s.storage().get_item(false, &srv.url(""), "log")
 }
@@ -135,8 +144,10 @@ fn the_profile_keeps_an_active_registration_and_a_new_session_is_controlled() {
         let dir = std::env::temp_dir().join(format!("bare-profile-sw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let srv = server("navigator.serviceWorker.register('/sw.js');", "var c = navigator.serviceWorker.controller; log('ctrl:' + (c && c.state));", vec!["// v1"]);
-        let mut s = session(&srv);
-        let saver = Saver::new(Profile::open(&dir).unwrap(), s.storage());
+        let profile = Profile::open(&dir).unwrap();
+        let store = profile.storage().unwrap();
+        let mut s = session_on(&srv, store.clone());
+        let saver = Saver::new(profile, store);
         s.run();
         drop(saver);
         drop(s);

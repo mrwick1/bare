@@ -28,7 +28,8 @@
 //!
 //! Gaps, on purpose: `double`, `groove`, `ridge`, `inset` and `outset` borders draw as `solid`. A rounded
 //! box draws its border in one color (with four colors the sides are square), `dashed` and `dotted` borders that are
-//! rounded draw as `solid` unless the four sides have the same style, width and color, and `overflow` clips to the square padding box, also when the box is rounded. An inline box
+//! rounded draw as `solid` unless the four sides have the same style, width and color, and a box with a `z-index` that waits in `hoist` is cut by the
+//! square padding box of a rounded box that clips, not by its round corners. An inline box
 //! cut over two lines draws the borders of all four sides on each piece. `z-index` of an inline box does nothing.
 
 use crate::canvas::{IRect, Shape};
@@ -59,8 +60,9 @@ pub enum Item {
     Ring { shape: u32, color: u32 },
     /// A line of `width` pixels through `n` points from `DisplayList::points[at]`. One point is a dot.
     Stroke { at: u32, n: u32, width: f32, color: u32 },
-    /// The polygons in `DisplayList::points[at..at + n]` (contours apart by a NaN point), filled: a shape of an `<svg>`.
-    Poly { at: u32, n: u32, color: u32 },
+    /// The polygons in `DisplayList::points[at..at + n]` (contours apart by a NaN point), filled with the non-zero rule, or the even-odd rule
+    /// when `evenodd`: a shape of an `<svg>`.
+    Poly { at: u32, n: u32, color: u32, evenodd: bool },
     /// The picture `DisplayList::images[at]`, scaled to fill `r`: an `<img>`.
     Image { r: IRect, at: u32 },
     /// The gradient `DisplayList::gradients[at]` inside `r`.
@@ -70,6 +72,10 @@ pub enum Item {
     /// Draw nothing outside `IRect` (and outside the clips before it) until the matching `PopClip`.
     PushClip(IRect),
     PopClip,
+    /// Draw nothing outside the round shape `DisplayList::shapes[shape]` until the matching `PopRound`: `overflow` of a box with `border-radius`.
+    /// It comes inside the `PushClip` of the padding box.
+    PushRound(u32),
+    PopRound,
     /// Blur what is drawn already inside `r` (`backdrop-filter: blur()`), with this standard deviation in pixels.
     Backdrop { r: IRect, sigma: f32 },
     /// Everything up to the matching `PopLayer` shows with `alpha` (0 to 255) of its strength, inside `IRect`.
@@ -280,7 +286,7 @@ impl DisplayList {
         }
         let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
         for style in styles.each() {
-            page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || backdrop(style) > 0.0 || moved(style);
+            page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || backdrop(style) > 0.0 || moved(style) || isolated(style);
             page.layers |= style.picture_set() != 0;
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
@@ -501,6 +507,8 @@ impl Builder<'_> {
             Value::Number(o) if o < 1.0 => Some(z.unwrap_or(0)),
             // A backdrop filter makes a stacking context too: the box paints as one unit over what is behind it.
             _ if backdrop(style) > 0.0 => Some(z.unwrap_or(0)),
+            // So does `isolation: isolate`.
+            _ if isolated(style) => Some(z.unwrap_or(0)),
             // So does any transform: one that turns or flips the box, or one that only moves it (not an inline box: it has none).
             _ if self.lay.turn_of(f.node).is_some() || (moved(style) && self.tree.kind(f.node) != Kind::Inline) => Some(z.unwrap_or(0)),
             _ => z,
@@ -640,6 +648,7 @@ impl Builder<'_> {
         }
         // A box that clips, with its inside outside the canvas, has nothing more to show.
         let outer_view = self.view;
+        let mut round = false;
         if let Some(c) = clip {
             if c.intersect(self.view).is_empty() {
                 if let Some((at, _)) = turn {
@@ -653,6 +662,15 @@ impl Builder<'_> {
             }
             self.list.items.push(Item::PushClip(c));
             self.clips.push(c);
+            if let Some(sh) = radii(style, border_box(&f)) {
+                let w = |p| style.px(p).max(0.0).floor() as i32;
+                let inner = sh.inset(w(Property::BorderTopWidth), w(Property::BorderRightWidth), w(Property::BorderBottomWidth), w(Property::BorderLeftWidth));
+                if !inner.is_square() {
+                    round = true;
+                    self.list.items.push(Item::PushRound(self.list.shapes.len() as u32));
+                    self.list.shapes.push(inner);
+                }
+            }
             if style.picture_set() != 0 && style.picture(Property::TextOverflow) == Value::Keyword(Keyword::Ellipsis) {
                 let inset = style.px(Property::BorderRightWidth).max(0.0) + style.px(Property::PaddingRight).max(0.0);
                 self.ellipsis = Some((f.node, f.rect.x + f.rect.w - inset));
@@ -786,6 +804,9 @@ impl Builder<'_> {
                 if self.areas.and_then(|a| a.get(f.node)).is_some_and(|a| a.bars != (false, false)) {
                     self.list.items.push(Item::Bars { node: f.node, r: clip });
                 }
+            }
+            if round {
+                self.list.items.push(Item::PopRound);
             }
             self.list.items.push(Item::PopClip);
             self.clips.pop();
@@ -1172,7 +1193,7 @@ impl Builder<'_> {
             self.list.points.extend(outer.iter().map(|p| (p[0] - h * p[2], p[1] - h * p[3])));
             self.list.points.extend(outer.iter().rev().map(|p| (p[0] + h * p[2], p[1] + h * p[3])));
             let n = self.list.points.len() as u32 - at;
-            self.push(line, Item::Poly { at, n, color });
+            self.push(line, Item::Poly { at, n, color, evenodd: false });
         }
         true
     }
@@ -1282,10 +1303,10 @@ impl Builder<'_> {
         let (doc, styles, list) = (self.doc, self.tree.styles, &mut *self.list);
         list.items.push(Item::PushClip(b));
         crate::svg::draw(doc, styles, f.node, (b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32), &mut |shape| match shape {
-            crate::svg::Shape::Poly(pts, color) => {
+            crate::svg::Shape::Poly(pts, color, evenodd) => {
                 let at = list.points.len() as u32;
                 list.points.extend_from_slice(pts);
-                list.items.push(Item::Poly { at, n: pts.len() as u32, color });
+                list.items.push(Item::Poly { at, n: pts.len() as u32, color, evenodd });
             }
             crate::svg::Shape::Text { x, baseline, size, color, face, text } => {
                 let at = list.text.len() as u32;
@@ -1651,6 +1672,11 @@ fn sample(path: &[[f32; 5]], s: f32) -> [f32; 5] {
 pub(crate) fn moved(style: &ComputedStyle) -> bool {
     let zero = Value::Length(Length::Px(0.0));
     style.get(Property::TranslateX) != zero || style.get(Property::TranslateY) != zero
+}
+
+/// Has the box `isolation: isolate`? Then it makes a stacking context.
+fn isolated(style: &ComputedStyle) -> bool {
+    style.picture_set() != 0 && style.picture(Property::Isolation) == Value::Keyword(Keyword::Isolate)
 }
 
 /// The blur of `backdrop-filter`, in pixels: 0 for none. Round corners do not cut it (a gap).

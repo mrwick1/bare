@@ -44,13 +44,12 @@
 
 use super::{Db, IdbStore, Index, Key, Kp, Row, Store, Value};
 use bare_js_api::clone::Cloned;
-use crate::profile::Profile;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const MAGIC: &[u8; 8] = b"bareidb1";
 /// The smallest log that becomes a snapshot. A smaller one costs less to read than a snapshot costs to write.
@@ -72,18 +71,24 @@ pub(super) const CLEAR: u8 = 9;
 pub(super) const FILL: u8 = 10;
 const NEXT: u8 = 11;
 
-/// The IndexedDB part of a profile, shared by the logs of its origins and by the `Saver`. The `Saver` holds the lock of the profile;
-/// when it ends, it flushes the logs and closes the disk, so no log writes after the lock is free.
+/// The IndexedDB part of a profile, shared by the logs of its origins and by the owner of the profile. The owner holds the lock of the
+/// profile; when it ends, it flushes the logs and closes the disk, so no log writes after the lock is free.
 pub(crate) struct Disk {
     dir: PathBuf,
-    /// Moves at each commit with ops. The `Saver` flushes the logs when it moved.
+    /// Moves at each commit with ops. The owner flushes the logs when it moved.
     pub(crate) rev: AtomicU64,
-    pub(crate) closed: AtomicBool,
+    /// A log holds the read side while it writes. `close` takes the write side: it waits for the writes that run, and no later one starts.
+    closed: RwLock<bool>,
 }
 
 impl Disk {
-    pub(crate) fn new(profile: &Profile) -> Arc<Disk> {
-        Arc::new(Disk { dir: profile.dir().join("idb"), rev: AtomicU64::new(0), closed: AtomicBool::new(false) })
+    pub(crate) fn new(profile_dir: &Path) -> Arc<Disk> {
+        Arc::new(Disk { dir: profile_dir.join("idb"), rev: AtomicU64::new(0), closed: RwLock::new(false) })
+    }
+
+    /// No log writes any more, and none is writing now.
+    pub(crate) fn close(&self) {
+        *self.closed.write().unwrap_or_else(|e| e.into_inner()) = true;
     }
 }
 
@@ -233,7 +238,9 @@ impl Log {
     /// Write the pending frames, or a snapshot when the log is long and no write transaction is live (`dbs`, `busy`). `sync`:
     /// `fsync` the file too (a close).
     pub(super) fn flush(&mut self, dbs: &mut HashMap<String, Db>, busy: bool, sync: bool) {
-        if self.failed || self.disk.closed.load(Relaxed) {
+        let disk = self.disk.clone();
+        let open = disk.closed.read().unwrap_or_else(|e| e.into_inner());
+        if self.failed || *open {
             return;
         }
         let end = self.len + self.pending.len() as u64;
@@ -612,3 +619,6 @@ fn apply(st: &mut IdbStore, p: &[u8], base: u64) -> Option<()> {
 #[cfg(test)]
 #[path = "browser_idb_log_shrink_tests.rs"]
 mod shrink_tests;
+#[cfg(test)]
+#[path = "browser_idb_log_closed_tests.rs"]
+mod closed_tests;

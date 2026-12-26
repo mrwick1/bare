@@ -136,6 +136,23 @@ pub enum Grid {
     Shadows(Vec<Shadow>),
     /// `linear-gradient()` and the other gradients of `background-image` (`gradient.rs`). The box keeps `Grid` small.
     Gradient(Box<crate::gradient::Gradient>),
+    /// `stroke-dasharray`: the lengths of the dashes and the gaps, `px` after the cascade.
+    Dash(Dash),
+}
+
+/// The list of `Grid::Dash`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dash(pub Vec<Length>);
+
+// The numbers come from the parser, so they are never NaN: `==` is a good equality.
+impl Eq for Dash {}
+
+impl Hash for Dash {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        for &l in &self.0 {
+            (len_tag(l), len_value(l).to_bits()).hash(h);
+        }
+    }
 }
 
 /// One shadow of `box-shadow`. The lengths are `px` after the cascade. `color` is `None` for `currentcolor`.
@@ -192,6 +209,7 @@ impl Grid {
             }
             Grid::Origin(crate::transform::Func::Translate(x, y)) => (*x, *y) = (f(*x), f(*y)),
             Grid::Gradient(gradient) => gradient.map_lengths(f),
+            Grid::Dash(Dash(list)) => list.iter_mut().for_each(|l| *l = f(*l)),
             Grid::Shadows(list) => {
                 for s in list {
                     (s.x, s.y, s.blur, s.spread) = (f(s.x), f(s.y), f(s.blur), f(s.spread));
@@ -320,6 +338,7 @@ pub fn declaration(name: &str, value: &str, important: bool, side: &mut Side, ou
         t if t.eq_ignore_ascii_case("inherit") => Some(Value::Inherit),
         t if t.eq_ignore_ascii_case("initial") => Some(Value::Initial),
         t if t.eq_ignore_ascii_case("unset") => Some(Value::Unset),
+        t if t.eq_ignore_ascii_case("revert-layer") => Some(Value::RevertLayer),
         _ => Option::None,
     };
     let list: &[Property] = match name {

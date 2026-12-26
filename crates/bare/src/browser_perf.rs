@@ -11,6 +11,7 @@
 //!   are lazy globals (`install_interfaces`). Each is an illegal constructor. A mark or a measure is an instance of its interface, and
 //!   `toJSON` gives the plain copy. A resource entry is never made. Gap: `new PerformanceMark(name)` throws.
 //! - The navigation entry is made on each read. Its times are the ones the loader stamps in `LoadTimes`. A phase not reached is `0`.
+//!   The loader does not stamp the network phases, so `fetchStart` to `responseEnd`, the sizes and `redirectCount` are `0`.
 //!   A document without a URL has no navigation entry.
 //! - A `measure` argument that names a mark uses the last mark of that name. `navigationStart` is 0. An unknown name is a `SyntaxError`.
 //! - After `MAX_ENTRIES` entries, a new one is returned but not kept.
@@ -135,13 +136,34 @@ fn object<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, proto: E::Obj, props: &[(&s
 fn nav_entry<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, url: &str) -> Res<'s, Local<'s>> {
     let i = old::<E, _>(s, |it| ensure(d, it))?;
     let t = *d.load_times.borrow();
-    let (name, ty, nav) = (d.js_str_s(s, url)?, d.js_str_s(s, "navigation")?, d.js_str_s(s, "navigate")?);
+    let (name, ty, nav, empty) = (d.js_str_s(s, url)?, d.js_str_s(s, "navigation")?, d.js_str_s(s, "navigate")?, d.js_str_s(s, "")?);
     let n = |s: &mut Sc<'s, E>, v: f64| s.number(v);
+    let zero = n(s, 0.0);
     let props = [
         ("name", name),
         ("entryType", ty),
-        ("startTime", n(s, 0.0)),
+        ("startTime", zero),
         ("duration", n(s, t.load_end)),
+        ("initiatorType", ty),
+        ("nextHopProtocol", empty),
+        ("workerStart", zero),
+        ("redirectStart", zero),
+        ("redirectEnd", zero),
+        ("fetchStart", zero),
+        ("domainLookupStart", zero),
+        ("domainLookupEnd", zero),
+        ("connectStart", zero),
+        ("connectEnd", zero),
+        ("secureConnectionStart", zero),
+        ("requestStart", zero),
+        ("responseStart", zero),
+        ("responseEnd", zero),
+        ("transferSize", zero),
+        ("encodedBodySize", zero),
+        ("decodedBodySize", zero),
+        ("unloadEventStart", zero),
+        ("unloadEventEnd", zero),
+        ("redirectCount", zero),
         ("type", nav),
         ("domInteractive", n(s, t.interactive)),
         ("domContentLoadedEventStart", n(s, t.dcl_start)),

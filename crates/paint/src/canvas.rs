@@ -393,14 +393,19 @@ impl<'a> Canvas<'a> {
 
     /// `fill_poly` of the points moved by `(tx, ty)`. Not inline: the loop that draws a display list is hot, and a page with no `<svg>` never gets here.
     #[inline(never)]
-    pub fn fill_poly_at(&mut self, pts: &[(f32, f32)], (tx, ty): (i32, i32), color: u32, clip: IRect) {
+    pub fn fill_poly_at(&mut self, pts: &[(f32, f32)], (tx, ty): (i32, i32), evenodd: bool, color: u32, clip: IRect) {
         let pts: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x + tx as f32, y + ty as f32)).collect();
-        self.fill_poly(&pts, color, clip);
+        self.fill_poly_rule(&pts, evenodd, color, clip);
     }
 
-    /// Fill polygons, anti-aliased, with the non-zero rule. `pts` has the contours apart by a NaN point; each is closed. Each row is
-    /// looked at on `SUB` lines: a line gives exact horizontal coverage, so the coverage of a pixel is exact to 1/`SUB` high.
+    /// Fill polygons, anti-aliased, with the non-zero rule. `pts` has the contours apart by a NaN point; each is closed.
     pub fn fill_poly(&mut self, pts: &[(f32, f32)], color: u32, clip: IRect) {
+        self.fill_poly_rule(pts, false, color, clip);
+    }
+
+    /// `fill_poly` with the even-odd rule when `evenodd`. Each row is looked at on `SUB` lines: a line gives exact horizontal coverage, so
+    /// the coverage of a pixel is exact to 1/`SUB` high.
+    pub fn fill_poly_rule(&mut self, pts: &[(f32, f32)], evenodd: bool, color: u32, clip: IRect) {
         const SUB: usize = 8;
         // The edges (top to bottom) with their direction, and the box of the polygons.
         let mut edges: Vec<(f32, f32, f32, f32, i32)> = Vec::new();
@@ -436,7 +441,7 @@ impl<'a> Canvas<'a> {
                 let mut wind = 0;
                 for w in 0..cross.len() {
                     wind += cross[w].1;
-                    if wind == 0 || w + 1 == cross.len() {
+                    if (if evenodd { wind & 1 == 0 } else { wind == 0 }) || w + 1 == cross.len() {
                         continue;
                     }
                     // The span from this crossing to the next is inside.
@@ -472,6 +477,14 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// `save` into the start of `into`, over what is there.
+    pub fn save_over(&self, r: IRect, into: &mut [u32]) {
+        let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
+        for (k, y) in (r.y0..r.y1).enumerate() {
+            into[k * n..][..n].copy_from_slice(&self.pixels[y as usize * w + r.x0 as usize..][..n]);
+        }
+    }
+
     /// The end of a layer: each pixel of `r` is the pixel now, with `alpha` of its strength, over the pixel that `save` kept.
     pub fn restore(&mut self, r: IRect, saved: &[u32], alpha: u8) {
         let w = self.width as usize;
@@ -481,6 +494,27 @@ impl<'a> Canvas<'a> {
             for (p, &s) in row.iter_mut().zip(&saved[k * n..][..n]) {
                 if *p != s {
                     *p = blend(*p, s, alpha as u32);
+                }
+            }
+        }
+    }
+
+    /// The end of a round clip: each pixel of `r` outside the shape `s` gets back the pixel that `save` kept, and a pixel on the curve
+    /// gets back the part of it that is outside. Only the corner boxes of each row are looked at.
+    pub fn restore_outside(&mut self, r: IRect, saved: &[u32], s: &Shape) {
+        let w = self.width as usize;
+        let n = (r.x1 - r.x0) as usize;
+        for (k, y) in (r.y0..r.y1).enumerate() {
+            let (l, rr) = s.zone(y);
+            let (xl, xr) = (s.r.x0 + l, s.r.x1 - rr);
+            let row = &mut self.pixels[y as usize * w + r.x0 as usize..][..n];
+            for ((x, p), &old) in (r.x0..).zip(row.iter_mut()).zip(&saved[k * n..][..n]) {
+                if (xl..xr).contains(&x) {
+                    continue;
+                }
+                let a = (s.cov(x, y) * 255.0 + 0.5) as u32;
+                if a < 255 && *p != old {
+                    *p = blend(*p, old, a);
                 }
             }
         }

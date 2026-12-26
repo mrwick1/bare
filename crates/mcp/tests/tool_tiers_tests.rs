@@ -47,7 +47,7 @@ impl Drop for Server {
     }
 }
 
-const CORE: [&str; 13] = ["open", "step", "save_state", "ensure_session", "close", "snapshot", "act", "find", "read", "links", "eval", "downloads", "more_tools"];
+const CORE: [&str; 14] = ["open", "step", "save_state", "ensure_session", "close", "snapshot", "act", "find", "read", "links", "eval", "downloads", "profiles", "more_tools"];
 
 #[test]
 fn the_list_starts_with_the_core_tools_and_more_tools() {
@@ -72,14 +72,14 @@ fn more_tools_sends_list_changed_then_names_and_lists_every_tool() {
     let names = s.names(2);
     assert!(names.contains(&"route".to_string()) && names.contains(&"open".to_string()), "{names:?}");
     assert!(!names.contains(&"more_tools".to_string()), "{names:?}");
-    assert_eq!(names.len(), 23);
+    assert_eq!(names.len(), 24);
 }
 
 #[test]
 fn with_bare_mcp_tools_all_the_list_has_every_tool_from_the_start() {
     let mut s = Server::start(true);
     let names = s.names(1);
-    assert_eq!(names.len(), 23);
+    assert_eq!(names.len(), 24);
     assert!(!names.contains(&"more_tools".to_string()), "{names:?}");
 }
 

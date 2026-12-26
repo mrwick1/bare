@@ -23,7 +23,7 @@
 //! 404 page is not run), `Content-Type` `text/html` (XML/XHTML is unsupported), no `Content-Encoding` that `bare_net` cannot undo, at most
 //! `max_document_bytes`. The text is decoded by `bare_html::encoding`. A form `POST` sends its body once; a 301, 302 or 303
 //! redirect of it is a `GET` without the body, a 307 or 308 is refused (a body is never sent twice). Gates: no cookies
-//! (the client has none); no `Referer`; a failed load ends the session (the old page stays gone, as a browser error page would).
+//! (the client has none); `Referer` only for the document of a frame; a failed load ends the session (the old page stays gone, as a browser error page would).
 //!
 //! Streamed document (live, real clock). The worker gives an HTML body to the page thread as it reads it (`Feed`): `encoding::Decoder` makes
 //! the text, `Parsing` takes each piece, the preload scan (`Scan`) starts the fetches of the scripts and sheets that it finds, and
@@ -127,6 +127,8 @@ pub struct SessionConfig {
     /// one stays. `run` and `navigate` also return at once: the document downloads on a worker, and the turns of `resume` load it.
     /// See `docs/internal/decisions.md` ("Input that does not wait").
     pub live: bool,
+    /// The window: a failed load of a live session shows an error page. Else the session ends with `LoadFailed`, so a driver sees the failure.
+    pub(crate) error_page: bool,
     /// Where downloads go (see `downloads.rs`). `None`: a response that the page cannot show is a failed load.
     pub downloads: Option<downloads::Downloads>,
 }
@@ -147,6 +149,7 @@ impl SessionConfig {
             virtual_clock: bare_net::vclock::on(),
             storage: None,
             live: false,
+            error_page: false,
             downloads: None,
         }
     }
@@ -518,7 +521,7 @@ pub(crate) fn load_error_text(d: &str) -> String {
     format!("network error: {kind}")
 }
 
-/// The document that a live session (the window) shows for a failed load, in place of a blank page.
+/// The document that the window shows for a failed load, in place of a blank page.
 fn error_page(url: &str, why: &str) -> String {
     let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     format!(
@@ -650,7 +653,8 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
         (Some(_), Some(_)) => "same-origin",
         (Some(_), None) => "cross-site",
     };
-    let doc = page.or_else(|| Url::parse(bare).ok());
+    let own = Url::parse(bare).ok();
+    let doc = page.as_ref().or(own.as_ref());
     for hop in 0..=lim.max_redirects {
         if Instant::now() >= deadline {
             return Err("the time limit passed".into());
@@ -658,18 +662,21 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
         // A frame load is an embedded request of the top page's site (`browser_child.rs`); a top-level load is a navigation.
         let cookies = Cookies { on: true, ctx: if frame { Ctx::Embedded } else { Ctx::Navigation(from) } };
         let accept = ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-        if let Some(doc) = &doc {
+        if let Some(doc) = doc {
             site = metadata_site(doc, &cur, site);
         }
         // Chrome sends `Upgrade-Insecure-Requests` on every navigation, the Fetch Metadata only to a trustworthy target, and `Sec-Fetch-User` for a
         // navigation that the user started.
         let t = [("Upgrade-Insecure-Requests", "1"), ("Sec-Fetch-Dest", if frame { "iframe" } else { "document" }), ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Site", site), ("Sec-Fetch-User", "?1")];
         let n = if !potentially_trustworthy(&cur) { 1 } else if site == "none" { 5 } else { 4 };
-        let get_headers = [accept, t[0], t[1], t[2], t[3], t[4]];
-        let post_headers = [accept, ("Content-Type", body.map_or("", |b| b.content_type.as_str())), t[0], t[1], t[2], t[3], t[4]];
+        let referer = page.as_ref().filter(|_| frame).and_then(|p| crate::resources::referrer(p, &cur));
+        let mut headers = vec![accept];
+        headers.extend(body.map(|b| ("Content-Type", b.content_type.as_str())));
+        headers.extend(referer.as_deref().map(|r| ("Referer", r)));
+        headers.extend(&t[..n]);
         let req = match body {
-            Some(b) => Request { cookies, ..Request::post(&cur, &post_headers[..2 + n], &b.bytes) },
-            None => Request { cookies, headers: &get_headers[..1 + n], ..Request::get(&cur) },
+            Some(b) => Request { cookies, ..Request::post(&cur, &headers, &b.bytes) },
+            None => Request { cookies, headers: &headers, ..Request::get(&cur) },
         };
         let resp = match (grab, feed) {
             (None, None) => bare_net::trace::blocked(|| client.send_once(&req, lim.max_document_bytes)).map_err(|_| "network error".to_string())?,
@@ -749,6 +756,11 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
 }
 
 impl Session {
+    /// See `SessionConfig::error_page`.
+    pub(crate) fn show_load_errors(&mut self) {
+        self.cfg.error_page = true;
+    }
+
     pub fn new(mut cfg: SessionConfig) -> Session {
         let store = cfg.storage.take().unwrap_or_default();
         Session { cfg, store, browser: None, used: Used::default(), hist: Vec::new(), at: 0, client: None, loading: None, load_at: Instant::now(), parsing: None, status: 0, isolation_requested: None, popup_opener: None }
@@ -1166,7 +1178,7 @@ impl Session {
                     return SessionStop::Page(Stop::Settled);
                 }
                 // The window shows why, as an error page at the failed URL. It has no script.
-                Err(why) if self.cfg.live && !why.is_empty() => {
+                Err(why) if self.cfg.error_page && !why.is_empty() => {
                     fetched = Some(Ok((n.url.clone(), tree::parse(&error_page(&n.url, &why)), None, false)));
                     next = Some(n);
                 }

@@ -164,6 +164,7 @@ pub struct Shell {
 impl Shell {
     /// A shell over its first page. The shell takes the saver of the page, and opens the next pages in `net`.
     pub fn new(mut first: Page, url: &str, net: Client, size: (u32, u32)) -> Shell {
+        first.show_load_errors();
         let saver = first.saver.take();
         let root = first.storage().unwrap_or_default();
         // The pages ask for tabs, and answer the dialogs as with no policy.
@@ -428,6 +429,7 @@ impl Shell {
         let css = |v: u32| ((v as f32 / self.scale).round() as u32).max(1);
         let (w, h) = self.page_size();
         let mut page = Page::open_shared(url, (css(w), css(h)), &self.net, &self.root)?;
+        page.show_load_errors();
         if self.scale != 1.0 {
             page.scale(self.scale);
             page.resize(w, h);

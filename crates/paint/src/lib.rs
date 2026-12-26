@@ -84,6 +84,8 @@ pub struct Painter {
     /// The layers that are open: the box, the alpha and where the kept backdrop starts in `saved`.
     layers: Vec<(IRect, u8, usize)>,
     saved: Vec<u32>,
+    /// The round clips that are open: the pixels they keep, the shape in device pixels, and where the kept pixels start in `saved`.
+    rounds: Vec<(IRect, canvas::Shape, usize)>,
     /// The bitmaps of turned boxes, to use again (`turned`).
     spare: Vec<Vec<u32>>,
     /// The translations that are open: what to go back to at `PopScroll` and `PopFixed`.
@@ -167,17 +169,18 @@ impl Painter {
     /// Draw the display list with the scroll offsets of `view`, and the scrollbars of the page.
     pub fn draw_view(&mut self, canvas: &mut Canvas, view: Option<&View>) {
         let _observe = bare_observe::process::span("paint", "draw");
-        let Painter { glyphs, list, clips, layers, saved, offsets, scaled, row, spare, scale } = self;
+        let Painter { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, scale } = self;
         let s = scale.0;
         canvas.pixels.fill(list.background);
         clips.clear();
         layers.clear();
+        rounds.clear();
         saved.clear();
         offsets.clear();
         clips.push(canvas.bounds());
         // The translation of what is drawn now: the scroll offsets of the page and of the containers around it.
         let off = view.map_or((0, 0), |v| (-((v.scroll.x * s).round() as i32), -((v.scroll.y * s).round() as i32)));
-        let mut st = State { glyphs, list, clips, layers, saved, offsets, scaled, row, spare, view, scale: s };
+        let mut st = State { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, view, scale: s };
         items(&mut st, canvas, &list.items, off);
         st.saved.shrink_to(KEPT_BACKDROP);
         st.row.clear();
@@ -214,6 +217,7 @@ struct State<'a, 'v> {
     clips: &'a mut Vec<IRect>,
     layers: &'a mut Vec<(IRect, u8, usize)>,
     saved: &'a mut Vec<u32>,
+    rounds: &'a mut Vec<(IRect, canvas::Shape, usize)>,
     offsets: &'a mut Vec<(i32, i32)>,
     scaled: &'a mut layer::Scaled,
     row: &'a mut Vec<u32>,
@@ -255,10 +259,10 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                     canvas.stroke(&pts, width * s, color, clip);
                 }
             }
-            Item::Poly { at: from, n, color } if s == 1.0 => canvas.fill_poly_at(&list.points[from as usize..(from + n) as usize], off, color, clip),
-            Item::Poly { at: from, n, color } => {
+            Item::Poly { at: from, n, color, evenodd } if s == 1.0 => canvas.fill_poly_at(&list.points[from as usize..(from + n) as usize], off, evenodd, color, clip),
+            Item::Poly { at: from, n, color, evenodd } => {
                 let pts: Vec<(f32, f32)> = list.points[from as usize..(from + n) as usize].iter().map(|&(x, y)| (x * s + tx as f32, y * s + ty as f32)).collect();
-                canvas.fill_poly(&pts, color, clip);
+                canvas.fill_poly_rule(&pts, evenodd, color, clip);
             }
             Item::Image { r, at: k } => canvas.draw_image(at(r), clip, &list.images[k as usize]),
             Item::Layer { r, at: k } if s == 1.0 => canvas.draw_layer(at(r), clip, off, &list.layers[k as usize], st.scaled),
@@ -288,6 +292,22 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 }
                 st.saved.truncate(from);
             }
+            Item::PushRound(k) => {
+                // The pixels under the shape are kept; at `PopRound` the ones outside the curve get them back.
+                let sh = shape(k);
+                let r = sh.r.intersect(clip).intersect(bounds);
+                st.rounds.push((r, sh, st.saved.len()));
+                if !r.is_empty() {
+                    canvas.save(r, st.saved);
+                }
+            }
+            Item::PopRound => {
+                let (r, sh, from) = st.rounds.pop().expect("a round clip is open");
+                if !r.is_empty() {
+                    canvas.restore_outside(r, &st.saved[from..], &sh);
+                }
+                st.saved.truncate(from);
+            }
             Item::PushClip(r) => st.clips.push(at(r).intersect(clip)),
             Item::PopClip => {
                 st.clips.pop();
@@ -313,12 +333,23 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 }
             }
             Item::PushFixed => {
-                // A fixed box is cut by the window only, and does not move.
+                // A fixed box is cut by the window only, and does not move. The round clips that are open cut what they hold up to here.
+                for &(r, sh, from) in st.rounds.iter().rev() {
+                    if !r.is_empty() {
+                        canvas.restore_outside(r, &st.saved[from..], &sh);
+                    }
+                }
                 st.offsets.push(off);
                 off = (0, 0);
                 st.clips.push(bounds);
             }
             Item::PopFixed => {
+                // The fixed box is now part of what the open round clips keep outside their curve.
+                for &(r, _, from) in st.rounds.iter() {
+                    if !r.is_empty() {
+                        canvas.save_over(r, &mut st.saved[from..]);
+                    }
+                }
                 st.clips.pop();
                 off = st.offsets.pop().expect("a fixed box is open");
             }

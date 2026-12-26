@@ -190,12 +190,17 @@ impl Hints {
     }
 }
 
+/// The start of the hint of an `<svg>` with a `viewBox` and no `width` or `height` attribute: its width fills the container. The cascade
+/// drops this width when a rule gives the `<svg>` a height: then the width is `auto` and comes from the height and the ratio (Chrome).
+/// The custom property is only the mark: the hint sets no custom property.
+pub(crate) const SVG_FILL: &str = "--svg-fill:1;width:100%;";
+
 impl Hints {
     /// The size of an `<svg>` from `width`, `height` and `viewBox` (SVG 2, "sizing"): 300 by 150 with no attribute, the width of the container with a `viewBox` alone. A missing side comes
     /// from the other side and the ratio of the `viewBox`, so the box has that ratio. A `%` side is of the containing block.
     fn svg_size(&self, doc: &Document, node: NodeId, out: &mut String) {
         let attr = |n: Option<Atom>| n.and_then(|n| doc.attr(node, n));
-        let (w, h) = (attr(self.width).and_then(dimension), attr(self.height).and_then(dimension));
+        let (w, h) = (attr(self.width).and_then(svg_length), attr(self.height).and_then(svg_length));
         let ratio = attr(self.view_box).and_then(|v| {
             let mut n = v.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| t.parse::<f32>().ok());
             let (_, _, w, h) = (n.next()??, n.next()??, n.next()??, n.next()??);
@@ -208,7 +213,8 @@ impl Hints {
                 let px: f32 = h.trim_end_matches("px").parse().unwrap_or(0.0);
                 out.push_str(&format!("width:{}px;height:{h};", px * vw / vh));
             }
-            (None, None, Some(_)) => out.push_str("width:100%;"),
+            (None, Some(h), Some(_)) if !h.ends_with('%') => out.push_str(&format!("height:{h};")),
+            (None, None, Some(_)) => out.push_str(SVG_FILL),
             (w, h, _) => out.push_str(&format!("width:{};height:{};", w.as_deref().unwrap_or("300px"), h.as_deref().unwrap_or("150px"))),
         }
         if let Some((vw, vh)) = ratio {
@@ -247,6 +253,18 @@ fn dimension(v: &str) -> Option<String> {
     let digits = v.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(v.len());
     let n: f32 = v[..digits].parse().ok().filter(|n: &f32| n.is_finite())?;
     Some(if v[digits..].starts_with('%') { format!("{n}%") } else { format!("{n}px") })
+}
+
+/// A length from the `width` or `height` of an `<svg>`: a CSS length (SVG 2, "geometry properties"), so `1em` is the font
+/// size. A number alone is in pixels. Other text after the number is read as an HTML dimension, as before.
+fn svg_length(v: &str) -> Option<String> {
+    let t = v.trim().to_ascii_lowercase();
+    let digits = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+    const UNITS: [&str; 15] = ["px", "em", "rem", "ex", "ch", "vw", "vh", "vmin", "vmax", "cm", "mm", "q", "in", "pt", "pc"];
+    match t[..digits].parse::<f32>() {
+        Ok(n) if n.is_finite() && UNITS.contains(&&t[digits..]) => Some(format!("{n}{}", &t[digits..])),
+        _ => dimension(v),
+    }
 }
 
 #[cfg(test)]
@@ -330,7 +348,7 @@ mod tests {
         assert_eq!(h("<svg id=s width=24 height=24 viewBox='0 0 24 24' fill=none stroke=currentColor>"), "width:24px;height:24px;aspect-ratio:24/24;fill:none;stroke:currentColor;");
         // No attribute: 300 by 150. A viewBox alone: the width of the box. One side and a viewBox: the other side follows the ratio.
         assert_eq!(h("<svg id=s>"), "width:300px;height:150px;");
-        assert_eq!(h("<svg id=s viewBox='0 0 20 10'>"), "width:100%;aspect-ratio:20/10;");
+        assert_eq!(h("<svg id=s viewBox='0 0 20 10'>"), "--svg-fill:1;width:100%;aspect-ratio:20/10;");
         assert_eq!(h("<svg id=s viewBox='0,0,20,10' width=40>"), "width:40px;aspect-ratio:20/10;");
         assert_eq!(h("<svg id=s viewBox='0 0 20 10' height=40>"), "width:80px;height:40px;aspect-ratio:20/10;");
         // A view box with a zero side, or with text in it, is no ratio.

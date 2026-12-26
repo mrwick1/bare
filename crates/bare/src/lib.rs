@@ -22,6 +22,8 @@ pub mod sandbox;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
+mod profile_owner_tests;
+#[cfg(test)]
 mod profile_permissions_tests;
 mod profile_record;
 mod browser_shadow;
@@ -240,6 +242,8 @@ mod browser_xhr_charset_tests;
 #[cfg(test)]
 mod browser_eventsource_tests;
 #[cfg(test)]
+mod browser_fetch_stream_tests;
+#[cfg(test)]
 mod browser_websocket_tests;
 #[cfg(test)]
 mod browser_websocket_net_tests;
@@ -414,6 +418,8 @@ mod browser_shims;
 mod browser_websocket;
 mod browser_webrtc;
 #[cfg(test)]
+mod browser_child_referer_tests;
+#[cfg(test)]
 mod browser_child_form_target_tests;
 #[cfg(test)]
 mod browser_css_has_tests;
@@ -451,6 +457,8 @@ mod browser_routes_tests;
 mod browser_stream_tests;
 #[cfg(test)]
 mod browser_loader_tests;
+#[cfg(test)]
+mod browser_perf_nav_fields_tests;
 #[cfg(test)]
 mod browser_loader_trackers_tests;
 #[cfg(test)]
@@ -531,6 +539,8 @@ mod browser_idle_tests;
 #[cfg(test)]
 mod browser_element_tests;
 #[cfg(test)]
+mod browser_element_click_check_tests;
+#[cfg(test)]
 mod browser_textarea_autosize_tests;
 #[cfg(test)]
 mod browser_element_nonce_tests;
@@ -573,6 +583,8 @@ mod browser_vitals_tests;
 #[cfg(test)]
 mod browser_sticky_tests;
 #[cfg(test)]
+mod browser_sticky_inline_tests;
+#[cfg(test)]
 mod browser_baseline_tests;
 #[cfg(test)]
 mod browser_valign_tests;
@@ -580,6 +592,10 @@ mod browser_valign_tests;
 mod browser_aspect_tests;
 #[cfg(test)]
 mod browser_ratio_width_tests;
+#[cfg(test)]
+mod browser_svg_flex_ratio_tests;
+#[cfg(test)]
+mod browser_svg_em_size_tests;
 #[cfg(test)]
 mod browser_cssfix_tests;
 #[cfg(test)]
@@ -631,6 +647,8 @@ mod browser_rects_turn_tests;
 mod browser_rects_warp_tests;
 #[cfg(test)]
 mod browser_computed_transform_origin_tests;
+#[cfg(test)]
+mod browser_computed_isolation_tests;
 #[cfg(test)]
 mod browser_computed_pseudo_tests;
 #[cfg(test)]

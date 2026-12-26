@@ -1,6 +1,6 @@
 //! The drawing of an inline `<svg>` (SVG 2): `path`, `line`, `polyline`, `polygon`, `rect`, `circle`, `ellipse` and `g`, with
 //! `fill` and `stroke` (colors, from the cascade) and `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`,
-//! `stroke-dasharray` and `stroke-dashoffset` (the `style` attribute or the attributes, taken from the shape or the nearest element above it). The `viewBox` maps to the box of the
+//! `stroke-dasharray` and `stroke-dashoffset` (a style sheet, the `style` attribute or the attributes, taken from the shape or the nearest element above it). The `viewBox` maps to the box of the
 //! element with `preserveAspectRatio` at its default (`xMidYMid meet`). The `transform` attribute (`matrix`, `translate`, `scale`,
 //! `rotate`, `skewX`, `skewY`) applies to an element and all inside it. A stroke under a skew or an unequal scale keeps one width: the
 //! square root of the area scale.
@@ -10,19 +10,20 @@
 //! starts. The spaces collapse as in HTML. A run under a uniform scale and a move stays text. Under any other matrix (a turn, a skew, an unequal scale or a flip) its letters are filled as outlines (polygons).
 //! `dominant-baseline` (and `alignment-baseline` on the element of a run) moves the baseline by Chrome's offsets for Noto Sans.
 //!
-//! A shape becomes polygons in pixels, and `Canvas::fill_poly` fills them with the non-zero rule. A fill is the outline of the shape. A
+//! A shape becomes polygons in pixels, and `Canvas::fill_poly_rule` fills them. A fill is the outline of the shape, with `fill-rule` (the
+//! `style` attribute or the attribute, from the shape or the nearest element above it): the non-zero rule, or the even-odd rule. A
 //! stroke is one quad for each segment, plus a join (a disc, a bevel or a miter) at each corner and a cap at each end, all with the same
 //! winding, so that the non-zero rule makes their union. A dashed stroke is cut into open polylines first, and each one gets its caps.
 //!
 //! `opacity` (the attribute or the cascade) of each element from the shape up to the `<svg>`, and `fill-opacity` or `stroke-opacity` (the
 //! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity` fades each of its shapes apart, not as one layer.
 //!
-//! Not built: `fill-rule`, `transform` from a style sheet, `use`, `textPath`, a style on a `tspan`, `image`,
+//! Not built: `fill-rule` from a style sheet, `transform` from a style sheet, `use`, `textPath`, a style on a `tspan`, `image`,
 //! paint servers (`url(#a)`), `preserveAspectRatio` other than the default, `stroke-width` from a style sheet, a unit other than `px` or none.
 
 use crate::display::argb;
 use bare_css::cascade::{ComputedStyle, Styles};
-use bare_css::values::{Property, Value};
+use bare_css::values::{Length, Property, Value};
 use bare_html::dom::{Document, NodeData, NodeId};
 use bare_layout::font::{Face, Metrics};
 
@@ -84,9 +85,9 @@ fn len(doc: &Document, node: NodeId, name: &str) -> f32 {
     attr(doc, node, name).and_then(num).unwrap_or(0.0)
 }
 
-/// What `draw` makes: a polygon list (contours apart by a NaN point) and its color, or a run of text.
+/// What `draw` makes: a polygon list (contours apart by a NaN point), its color and whether it fills with the even-odd rule, or a run of text.
 pub enum Shape<'a> {
-    Poly(&'a [(f32, f32)], u32),
+    Poly(&'a [(f32, f32)], u32, bool),
     /// `x` is the left edge of the first letter and `baseline` its baseline, in pixels.
     Text { x: f32, baseline: f32, size: f32, color: u32, face: Face, text: &'a str },
 }
@@ -242,9 +243,10 @@ fn hit_walk<M: GeometryMath>(doc: &Document, styles: &Styles, root: NodeId, node
             fill.is_some() && span.is_some_and(|b| at.0 >= b[0] && at.0 <= b[2] && at.1 >= b[1] && at.1 <= b[3])
         } else {
             let subs = shape::<M>(doc, child, name, map.s);
-            let filled = fill.is_some() && winding(subs.iter().map(|s| s.pts.iter().map(|&p| map.at(p))), at) != 0;
+            let wind = winding(subs.iter().map(|s| s.pts.iter().map(|&p| map.at(p))), at);
+            let filled = fill.is_some() && if evenodd(doc, root, child) { wind & 1 != 0 } else { wind != 0 };
             filled || stroke.is_some() && {
-                let half = Stroke::of(doc, root, child, map.s).half;
+                let half = Stroke::of(doc, styles, root, child, map.s).half;
                 let mut span = None;
                 subs.iter().flat_map(|s| s.pts.iter()).for_each(|&p| grow(&mut span, map.at(p)));
                 span.is_some_and(|b| at.0 >= b[0] - half && at.0 <= b[2] + half && at.1 >= b[1] - half && at.1 <= b[3] + half)
@@ -316,20 +318,25 @@ fn walk(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, map: Map, o
                 }
             }
             if !buf.is_empty() {
-                out(Shape::Poly(buf, color));
+                out(Shape::Poly(buf, color, evenodd(doc, root, child)));
             }
         }
         if let Some(color) = paint.1 {
-            let st = Stroke::of(doc, root, child, map.s);
+            let st = Stroke::of(doc, styles, root, child, map.s);
             buf.clear();
             for sub in &subs {
                 st.add(sub, map, buf);
             }
             if !buf.is_empty() {
-                out(Shape::Poly(buf, color));
+                out(Shape::Poly(buf, color, false));
             }
         }
     }
+}
+
+/// Whether the `fill-rule` of the shape `node` is `evenodd`.
+fn evenodd(doc: &Document, root: NodeId, node: NodeId) -> bool {
+    nearest(doc, root, node, "fill-rule").is_some_and(|v| v.trim() == "evenodd")
 }
 
 impl Map {
@@ -549,7 +556,7 @@ fn text(doc: &Document, root: NodeId, node: NodeId, m: Metrics, color: u32, map:
             pen += bare_layout::controls::text_width(&m, c.encode_utf8(&mut [0; 4]));
         }
         if !buf.is_empty() {
-            out(Shape::Poly(&buf, color));
+            out(Shape::Poly(&buf, color, false));
         }
     }
 }
@@ -856,7 +863,11 @@ fn inline<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
 /// `stroke-dasharray` in user units: the list twice when its count is odd. Empty for `none`, a bad value, a negative length or a zero sum (SVG 2).
 fn dash_array(v: &str) -> Vec<f32> {
     let parts: Option<Vec<f32>> = v.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| num(t).filter(|n| *n >= 0.0)).collect();
-    let mut list = parts.unwrap_or_default();
+    even(parts.unwrap_or_default())
+}
+
+/// A dash list as the painter takes it: the list twice when its count is odd, and empty for a zero sum.
+fn even(mut list: Vec<f32>) -> Vec<f32> {
     if list.iter().sum::<f32>() <= 0.0 {
         return Vec::new();
     }
@@ -878,18 +889,49 @@ fn nearest<'a>(doc: &'a Document, root: NodeId, node: NodeId, name: &str) -> Opt
     None
 }
 
+/// `stroke-dasharray` (user units) and `stroke-dashoffset` of `node`, each from the nearest element up to the `<svg>` `root` that has it in the
+/// cascade (a style sheet or the `style` attribute) or as an attribute. The cascade beats the attribute of the same element. An offset of 0
+/// in the cascade is its starting value, so the attribute is read then.
+fn dash(doc: &Document, styles: &Styles, root: NodeId, node: NodeId) -> (Vec<f32>, f32) {
+    let (mut array, mut offset, mut n) = (None, None, Some(node));
+    while let Some(e) = n {
+        let style = styles.style(e).filter(|st| st.picture_set() != 0);
+        let cascade = |p| style.map_or(Value::Initial, |st| st.picture(p));
+        let own = |name| inline(doc, e, name).or_else(|| attr(doc, e, name));
+        if array.is_none() {
+            array = match cascade(Property::StrokeDasharray) {
+                Value::Grid(i) => match styles.grid(i) {
+                    bare_css::grid::Grid::Dash(d) => Some(even(d.0.iter().map(|l| if let Length::Px(x) = *l { x } else { 0.0 }).collect())),
+                    _ => None,
+                },
+                _ => own("stroke-dasharray").map(dash_array),
+            };
+        }
+        if offset.is_none() {
+            offset = match cascade(Property::StrokeDashoffset) {
+                Value::Length(Length::Px(x)) if x != 0.0 => Some(x),
+                _ => own("stroke-dashoffset").and_then(num),
+            };
+        }
+        n = if e == root || array.is_some() && offset.is_some() { None } else { doc.parent(e) };
+    }
+    (array.unwrap_or_default(), offset.unwrap_or(0.0))
+}
+
 impl Stroke {
     /// Read the `style` attribute or the attributes of the shape, or of the nearest element above it that has them, up to the `<svg>`.
-    fn of(doc: &Document, root: NodeId, node: NodeId, s: f32) -> Stroke {
+    /// The dash comes from `dash`.
+    fn of(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, s: f32) -> Stroke {
         let find = |name: &str| nearest(doc, root, node, name);
         let word = |name: &str, list: &[&str]| find(name).and_then(|v| list.iter().position(|w| v.trim() == *w)).unwrap_or(0) as u8;
+        let (dash, offset) = dash(doc, styles, root, node);
         Stroke {
             half: find("stroke-width").and_then(num).filter(|w| *w >= 0.0).unwrap_or(1.0) * s / 2.0,
             cap: word("stroke-linecap", &["butt", "round", "square"]),
             join: word("stroke-linejoin", &["miter", "round", "bevel"]),
             miter: find("stroke-miterlimit").and_then(num).filter(|m| *m >= 1.0).unwrap_or(4.0),
-            dash: find("stroke-dasharray").map(dash_array).unwrap_or_default().into_iter().map(|d| d * s).collect(),
-            offset: find("stroke-dashoffset").and_then(num).unwrap_or(0.0) * s,
+            dash: dash.into_iter().map(|d| d * s).collect(),
+            offset: offset * s,
         }
     }
 

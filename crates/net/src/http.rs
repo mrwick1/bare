@@ -399,10 +399,12 @@ pub struct Client {
     // The identity that every request of this client sends (see `set_identity`). A fork shares it.
     tape: Option<Arc<replay::Tape>>,
     // Record or replay of replies (see `replay.rs`). Off unless `BARE_NET_RECORD` or `BARE_NET_REPLAY` is set, or a test sets it. A fork shares it.
-    capture: Option<Arc<capture::Capture>>,
+    pub(crate) capture: Option<Arc<capture::Capture>>,
     // The bodies that an agent reads back (see `capture.rs`). `None`, or off: a request costs one load. A fork shares it.
-    routes: Option<Arc<routes::Routes>>,
+    pub(crate) routes: Option<Arc<routes::Routes>>,
     // The rules that mock requests for an agent (see `routes.rs`). `None`, or no rule: a request costs one load. A fork shares it.
+    pub(crate) log: Option<Arc<trace::Log>>,
+    // The timing records of this client (see `trace.rs`). `None`: the process-wide list. A fork shares it.
 }
 
 /// Check a request before any DNS lookup or socket. The messages name no header value and no body byte.
@@ -506,7 +508,7 @@ impl Client {
 
     /// A second client that shares the connections, certificates, workers and reply cache.
     pub fn fork(&self) -> Client {
-        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), hsts: self.hsts.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), capture: self.capture.clone(), routes: self.routes.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false }
+        Client { idle: self.idle.clone(), sessions: self.sessions.clone(), slots: self.slots.clone(), cache: self.cache.clone(), disk: self.disk.clone(), roots: self.roots.clone(), workers: self.workers.clone(), jar: self.jar.clone(), hsts: self.hsts.clone(), site: self.site.clone(), require_corp: self.require_corp.clone(), worker_entry: self.worker_entry.clone(), identity: self.identity.clone(), tape: self.tape.clone(), capture: self.capture.clone(), routes: self.routes.clone(), log: self.log.clone(), completions: self.completions.clone(), queued_at: self.queued_at, big: false }
     }
 
     /// Give this client, and the forks that it makes from now on, a body capture (see `capture.rs`). It is off until `arm`.
@@ -517,6 +519,16 @@ impl Client {
     /// Give this client, and the forks that it makes from now on, the rules of a session (see `routes.rs`).
     pub fn use_routes(&mut self, routes: Arc<routes::Routes>) {
         self.routes = Some(routes);
+    }
+
+    /// Give this client, and the forks that it makes from now on, a list of timing records of its own (see `trace::Log`).
+    pub fn use_log(&mut self, log: Arc<trace::Log>) {
+        self.log = Some(log);
+    }
+
+    /// The timing records of this client, if it has a list of its own.
+    pub fn log(&self) -> Option<&Arc<trace::Log>> {
+        self.log.as_ref()
     }
 
     /// The rules of this client, if it has any set.
@@ -655,10 +667,19 @@ impl Client {
     /// `max_body` bytes at most: a bigger `Content-Length` fails before a byte is read, and a chunked or
     /// close-ended body fails when it passes the limit. The error names no header value and no body byte.
     pub fn send_once(&mut self, req: &Request, max_body: usize) -> Result<Arc<Response>, Error> {
+        Ok(self.send_once_or_stream(req, max_body, |_| false)?.0)
+    }
+
+    /// `send_once`, but a reply that `stream` picks comes back with its body still on the connection, for the caller to read as it
+    /// comes (a `text/event-stream` reply of `fetch` never ends).
+    pub fn send_once_or_stream(&mut self, req: &Request, max_body: usize, stream: impl FnOnce(&Response) -> bool) -> Result<(Arc<Response>, Option<Body>), Error> {
         check_request(req)?;
         let plan = Plan { cookies: req.cookies, method: req.method, headers: Cow::Borrowed(req.headers), body: req.body, ident: self.identity.clone() };
         let (mut response, mut body, _) = self.start(req.url, &plan, "")?;
         self.check_embedder_response(req.url, &plan, &response)?;
+        if stream(&response) {
+            return Ok((Arc::new(response), Some(body)));
+        }
         if body.size_hint() > max_body {
             body.note(&io::Error::new(ErrorKind::InvalidData, "the reply is too big"));
             return Err("the reply is too big".into());
@@ -676,7 +697,7 @@ impl Client {
             return Err("the reply is too big".into());
         }
         response.body = bytes;
-        Ok(Arc::new(response))
+        Ok((Arc::new(response), None))
     }
 
     /// Send one checked request without cache or redirects. The caller reads the body and checks each redirect.
@@ -1007,7 +1028,7 @@ impl Client {
         let result = match found {
             _ if mocked.is_some() => match mocked {
                 Some(routes::Answer::Fulfill { id, status, headers, body }) => self.replayed(replay::Entry { status, headers, body, complete: true, ..replay::Entry::default() }, url, plan, id),
-                Some(routes::Answer::Abort { id, fail }) => Err(Self::aborted(url, id, fail)),
+                Some(routes::Answer::Abort { id, fail }) => Err(self.aborted(url, id, fail)),
                 _ => unreachable!("a delay is done in `mocked`"),
             },
             Some(Some(entry)) => self.replayed(entry, url, plan, 0),
@@ -1078,7 +1099,7 @@ impl Client {
     }
 
     /// The failure that an `abort` rule gives, of the kind that `cause::kind` names. It leaves a timing record, as a failed try does.
-    fn aborted(url: &Url, id: u64, fail: routes::Fail) -> Error {
+    fn aborted(&self, url: &Url, id: u64, fail: routes::Fail) -> Error {
         use routes::Fail::*;
         let text = format!("route #{id} ended the request");
         let io = |k| io::Error::new(k, text.clone());
@@ -1089,7 +1110,7 @@ impl Client {
             Dns => Box::new(cause::Phase("dns", Box::new(io(ErrorKind::NotFound)))),
             Reset => Box::new(io(ErrorKind::ConnectionReset)),
         };
-        if let Some(mut rec) = trace::begin(|| format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path)) {
+        if let Some(mut rec) = trace::begin(self.log.as_ref(), || format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path)) {
             (rec.error, rec.mock) = (Some(cause::describe(&*e)), id);
             trace::push(*rec);
         }
@@ -1128,7 +1149,7 @@ impl Client {
             self.forget(&cache_key(url));
         }
         // The reply shows in the timing records (`BARE_NET_TRACE`, the `network` list of a driver report) with no time: nothing was waited for.
-        if let Some(mut rec) = trace::begin(|| format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path)) {
+        if let Some(mut rec) = trace::begin(self.log.as_ref(), || format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path)) {
             (rec.status, rec.bytes, rec.mock) = (entry.status, entry.body.len() as u64, mock);
             trace::push(*rec);
         }
@@ -1241,7 +1262,7 @@ impl Client {
     }
 
     fn attempt_net(&mut self, url: &Url, plan: &Plan, conditions: &str) -> Result<(Response, Body), Error> {
-        let mut rec = trace::begin(|| format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path));
+        let mut rec = trace::begin(self.log.as_ref(), || format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path));
         let result = self.attempt_on(url, plan, conditions, &mut rec);
         if let (Err(e), Some(mut r)) = (&result, rec) {
             r.error = Some(cause::describe(&**e));

@@ -97,7 +97,7 @@ pub(crate) fn supported(name: &str) -> bool {
     Property::from_name(name).is_some() || SHORTHANDS.contains(&name) || WHOLE.contains(&name)
 }
 
-/// The supported names of `Kind::Whole`. `bare_css` does not know the `stroke-dash*` ones: the SVG painter reads their text (`dash_ok`).
+/// The supported names of `Kind::Whole`. The `stroke-dash*` ones keep their text as written: the SVG painter reads it (`dash_ok`).
 pub(crate) const WHOLE: [&str; 3] = ["transform", "stroke-dasharray", "stroke-dashoffset"];
 
 /// A value of `stroke-dashoffset` (one length) or `stroke-dasharray` (`none`, or lengths of 0 or more apart by commas or spaces).
@@ -147,7 +147,7 @@ fn owned(d: &Decl) -> impl Iterator<Item = Property> + '_ {
 }
 
 fn wide(t: &str) -> bool {
-    ["inherit", "initial", "unset"].iter().any(|w| t.eq_ignore_ascii_case(w))
+    ["inherit", "initial", "unset", "revert-layer"].iter().any(|w| t.eq_ignore_ascii_case(w))
 }
 
 /// Does `value` of `property` mean `text`? Typed values point into a `Side`, so those are compared through it.
@@ -176,6 +176,7 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
         Value::Inherit => "inherit".to_string(),
         Value::Initial => "initial".to_string(),
         Value::Unset => "unset".to_string(),
+        Value::RevertLayer => "revert-layer".to_string(),
         Value::Keyword(k) => k.name().to_string(),
         Value::Number(n) => format!("{n}"),
         Value::Length(l) => match l {

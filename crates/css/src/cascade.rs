@@ -207,7 +207,7 @@ impl Big {
     /// Split `rules`, in their order. `None` when fewer than half of them have a key: the split would not remove much.
     fn split(rules: &[u32], entries: &[Entry]) -> Option<Big> {
         // How many rules each hash could be the key of: the rarest one is the key.
-        let hashes: Vec<[u32; 4]> = rules.iter().map(|&r| ancestor_hashes(&entries[r as usize].selector, true)).collect();
+        let hashes: Vec<[u32; 4]> = rules.iter().map(|&r| ancestor_hashes(&entries[r as usize].selector)).collect();
         let mut seen: HashMap<u32, u32, BuildHasherDefault<Fnv>> = HashMap::default();
         for h in hashes.iter().flatten().filter(|&&h| h != 0) {
             *seen.entry(*h).or_default() += 1;
@@ -1248,7 +1248,7 @@ impl RuleSet {
         let index = self.entries.len() as u32;
         if let Some(which) = generated {
             self.generated.get_or_insert_with(Default::default)[which].push(index, &selector);
-            let ancestors = ancestor_hashes(&selector, false);
+            let ancestors = ancestor_hashes(&selector);
             self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx: OWN });
             return;
         }
@@ -1275,7 +1275,7 @@ impl RuleSet {
                 (None, false) => tree.index.push(index, &selector),
             }
         }
-        let ancestors = ancestor_hashes(&selector, false);
+        let ancestors = ancestor_hashes(&selector);
         self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx });
     }
 
@@ -2084,12 +2084,12 @@ impl RuleSet {
         let key = |important: bool, origin: Origin, ctx: u8, layer: Option<u32>, specificity: u32, order: u32| cascade_key(cx, important, origin, ctx, layer, specificity, order);
         // The presentational hints (`hints.rs`): author declarations that any rule beats. Their key is the least of the author origin.
         let mut inline_side = Side::default();
+        let mut hints = Vec::new();
         if let Some(text) = hint {
-            let mut out = Vec::new();
             for d in parse_declarations(text) {
-                parse_declaration(&d.name, d.value, false, &mut inline_side, &mut out);
+                parse_declaration(&d.name, d.value, false, &mut inline_side, &mut hints);
             }
-            for d in out.iter().filter(|d| !d.property.is_picture()) {
+            for d in hints.iter_mut().filter(|d| !d.property.is_picture()) {
                 let p = d.property as usize;
                 let (calcs, vars, grids) = cx.declared_len();
                 let v = match d.value {
@@ -2099,6 +2099,7 @@ impl RuleSet {
                     Value::ColorExpr(i) => Value::ColorExpr(i + vars),
                     v => v,
                 };
+                d.value = v;
                 winners[p] = Some(v);
                 keys[p] = 1 << 98;
                 set |= 1 << p;
@@ -2225,6 +2226,30 @@ impl RuleSet {
                 let named = if PASS == 2 && swapped >> p & 1 == 1 { mirror(Property::ALL[p]) } else { Property::ALL[p] };
                 winners[p] = Some(self.read_var(i, named, custom, cx));
             }
+            if winners[p] == Some(Value::RevertLayer) {
+                let lands = |d: &Declared| (if PASS == 2 && d.mirror { mirror(d.property) } else { d.property }) as usize == p;
+                let mut list = Vec::new();
+                list.extend(hints.iter().filter(|d| lands(d)).map(|d| (1 << 98, *d)));
+                for &i in matched {
+                    let (e, decls) = (&self.entries[i as usize], body_of(i).decls.get());
+                    let own = all_decls[decls.0 as usize..decls.1 as usize].iter().filter(|d| lands(d));
+                    list.extend(own.map(|d| (key(d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i), *d)));
+                }
+                list.extend(inline_decls[..inline_core].iter().filter(|d| lands(d)).map(|d| (key(d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
+                winners[p] = self.roll_back(list, custom, cx).map(|(k, v)| {
+                    keys[p] = k;
+                    v
+                });
+                if winners[p].is_none() {
+                    set &= !(1 << p);
+                }
+            }
+        }
+        // An `<svg>` that fills its container (`hints::SVG_FILL`) and gets a height from a rule: the width is `auto` again.
+        let (w, h) = (Property::Width as usize, Property::Height as usize);
+        if keys[w] == 1 << 98 && hint.is_some_and(|t| t.starts_with(crate::hints::SVG_FILL)) && winners[h].is_some_and(|v| v != Value::Keyword(Keyword::Auto)) {
+            winners[w] = None;
+            set &= !(1 << w);
         }
         let mut style = compute(&winners, set, parent, cx);
         style.1 = custom;
@@ -2267,8 +2292,9 @@ impl RuleSet {
         }
         drop(all_decls);
         // The declarations of the attribute again: `cascade_as` left the side of their values in `cx.inline`, the same for this parse.
+        let mut decls = Vec::new();
         if let Some(text) = inline {
-            let (mut side, mut decls) = (Side::default(), Vec::new());
+            let mut side = Side::default();
             // Match the prefix that cascade_as retained before inline declarations.
             if let Some(hint) = hint {
                 let mut ignored = Vec::new();
@@ -2305,6 +2331,20 @@ impl RuleSet {
             if let Value::Var(i) = v {
                 v = self.read_var(i, p, custom, cx);
             }
+            if v == Value::RevertLayer {
+                let mut list = Vec::new();
+                let all_decls = self.decls.borrow();
+                for &i in matched {
+                    let e = &self.entries[i as usize];
+                    let body = &self.bodies[e.body as usize];
+                    let end = body.decls.get().1 as usize;
+                    let own = all_decls[end..end + usize::from(body.pics.get())].iter().filter(|d| d.property == p);
+                    list.extend(own.map(|d| (cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i), *d)));
+                }
+                list.extend(decls.iter().filter(|d| d.property == p).map(|d| (cascade_key(cx, d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
+                let Some((_, back)) = self.roll_back(list, custom, cx) else { continue };
+                v = back;
+            }
             set[k] = match v {
                 Value::Inherit => parent.picture(p),
                 Value::Initial | Value::Unset => initial(p),
@@ -2324,6 +2364,34 @@ impl RuleSet {
             };
         }
         style.2 = keep_pictures(&set);
+    }
+
+    /// The winner of one property when `revert-layer` won. `list`: all its declarations with their keys, in the order of the page. The best one is
+    /// taken again and again: a `revert-layer` takes out all the declarations of its layer, normal and important. `None`: nothing is left.
+    #[cold]
+    #[inline(never)]
+    fn roll_back(&self, mut list: Vec<(u128, Declared)>, custom: u32, cx: &Cx<'_>) -> Option<(u128, Value)> {
+        // The origin, the tree and the layer of a key, the same for a normal and an important declaration (`cascade_key`).
+        let layer_of = |key: u128, important: bool| {
+            let (rank, tree, layer) = ((key >> 98) as u32, (key >> 96) as u32 & 3, (key >> 64) as u32);
+            match important {
+                false => (rank, tree, layer),
+                true => (3 - rank, 3 - tree, if layer == u32::MAX { layer } else { u32::MAX - 1 - layer }),
+            }
+        };
+        list.sort_by_key(|d| d.0);
+        while let Some((key, d)) = list.pop() {
+            let value = match d.value {
+                Value::Var(i) => self.read_var(i, d.property, custom, cx),
+                v => v,
+            };
+            if value != Value::RevertLayer {
+                return Some((key, value));
+            }
+            let out = layer_of(key, d.important);
+            list.retain(|(k, d)| layer_of(*k, d.important) != out);
+        }
+        None
     }
 
     /// The value of `property` for the declaration `i` that has `var()`. `unset` when it does not work: a custom property that is not set,
@@ -3234,7 +3302,7 @@ fn initial(p: Property) -> Value {
         BoxSizing => Value::Keyword(K::ContentBox),
         TextColor => Value::Color(Color::BLACK),
         BackgroundColor => Value::Color(Color::TRANSPARENT),
-        BackgroundImage | MaskImage | BackdropFilter | BoxShadow => Value::Keyword(K::None),
+        BackgroundImage | MaskImage | BackdropFilter | BoxShadow | StrokeDasharray => Value::Keyword(K::None),
         Content => Value::Keyword(K::Normal),
         BackgroundSizeX | BackgroundSizeY | MaskSizeX | MaskSizeY => Value::Keyword(K::Auto),
         BackgroundPositionX | BackgroundPositionY | MaskPositionX | MaskPositionY => Value::Length(Length::Percent(0.0)),
@@ -3265,13 +3333,13 @@ fn initial(p: Property) -> Value {
         Stroke => Value::Keyword(K::None),
         Opacity => Value::Number(1.0),
         Appearance => Value::Keyword(K::None),
-        PointerEvents | Cursor | UserSelect | ScrollbarWidth => Value::Keyword(K::Auto),
+        PointerEvents | Cursor | UserSelect | ScrollbarWidth | Isolation => Value::Keyword(K::Auto),
         TextOverflow => Value::Keyword(K::Clip),
         LineClamp => Value::Keyword(K::None),
         TransformOrigin => Value::Keyword(K::Center),
         BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius => px(0.0),
         BorderSpacingH | BorderSpacingV => px(0.0),
-        TranslateX | TranslateY => px(0.0),
+        TranslateX | TranslateY | StrokeDashoffset => px(0.0),
         MarginTop | MarginRight | MarginBottom | MarginLeft | PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => px(0.0),
         BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => px(3.0),
         // `medium`. With the style `none` it is 0: `compute` does that.
@@ -3655,20 +3723,14 @@ fn element_hashes(doc: &Document, el: NodeId, f: &mut dyn FnMut(u32)) {
 }
 
 /// The hashes that the ancestors of a matching element must have: from each compound that is an ancestor of the element,
-/// one tag, id or class. A compound is an ancestor when a space or `>` comes anywhere on its right. In `.list > :not([hidden]) ~
-/// :not([hidden])` the middle compound is a sibling, and `.list` is the parent of both, so an ancestor.
-///
-/// With `exact`, a compound is an ancestor only when a space or `>` joins it to the compound on its right. The other rule also takes `.a` of
-/// `.a ~ .b > .c`, a sibling of the parent: the ancestor filter then rejects the rule for every element, which Chrome does not
-/// (to verify: `rust-book-chapters` depends on it). The filter keeps that rule (a style would change); the split lists use `exact`.
-fn ancestor_hashes(selector: &Selector, exact: bool) -> [u32; 4] {
+/// one tag, id or class. A compound is an ancestor when a space or `>` joins it to the compound on its right. In `.list > :not([hidden]) ~
+/// :not([hidden])` the middle compound is a sibling, and `.list` is the parent of both, so an ancestor. In `p ~ div span` the `p` is a
+/// sibling of an ancestor, not an ancestor.
+fn ancestor_hashes(selector: &Selector) -> [u32; 4] {
     let mut out = [0; 4];
     let mut n = 0;
-    let mut up = false;
     for pair in selector.compounds.windows(2) {
-        let joined = matches!(pair[0].combinator, Combinator::Descendant | Combinator::Child);
-        up |= joined;
-        if !(if exact { joined } else { up }) {
+        if !matches!(pair[0].combinator, Combinator::Descendant | Combinator::Child) {
             continue;
         }
         let hash = pair[1].simples.iter().find_map(|s| match s {
@@ -3775,6 +3837,9 @@ mod index_tests;
 
 #[cfg(test)]
 mod generated_tests;
+
+#[cfg(test)]
+mod revert_layer_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5358,7 +5423,7 @@ mod tests {
     fn an_ancestor_after_a_sibling_combinator_still_filters() {
         let mut doc = parse("");
         let list = crate::selector::parse_selector_list(".list > :not([hidden]) ~ :not([hidden])", &mut doc).expect("a selector");
-        assert_eq!(ancestor_hashes(&list[0], false), [class_hash(doc.class_id("list")), 0, 0, 0]);
+        assert_eq!(ancestor_hashes(&list[0]), [class_hash(doc.class_id("list")), 0, 0, 0]);
         let html = "<div class=list><b id=a></b><b id=b></b><b id=c hidden></b><b id=d></b></div><div><b id=x></b><b id=y></b></div>";
         let css = ".list > :not([hidden]) ~ :not([hidden]) { margin-top: 7px }";
         let m = |id: &str| get(html, &[css], id, Property::MarginTop);

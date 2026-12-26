@@ -515,6 +515,13 @@ impl Page {
         Ok(page)
     }
 
+    /// Show an error page when a load fails (the window). Without it, `load_error` gives the cause.
+    pub(crate) fn show_load_errors(&mut self) {
+        if let Source::Session(s) = &mut self.source {
+            s.show_load_errors();
+        }
+    }
+
     /// Give the first loaded document a candidate opener, before any script runs.
     pub fn set_popup_opener(&mut self, opener: crate::agent::PopupOpener) {
         if let Source::Session(s) = &mut self.source {
@@ -542,8 +549,15 @@ impl Page {
         cfg.downloads = downloads;
         cfg.emulation = emulation.map(std::sync::Arc::new);
         let mut saver = None;
+        // A tab that a page opened holds the profile of its opener, so it keeps it open and saves its changes.
+        let profile = profile.or_else(|| state.and_then(|st| st.shared.as_ref()).and_then(|sh| sh.profile().cloned()));
         if state.is_some() || profile.is_some() {
-            let store = crate::browser_navigation::WebStorage::for_state(state);
+            // A profile gives the live store that all its sessions share: the page never copies the files over it. A state that the caller
+            // gives (a saved login) is added to that store.
+            let store = match (state.is_some_and(|st| st.shared.is_some()), &profile) {
+                (false, Some(p)) => p.storage()?,
+                _ => crate::browser_navigation::WebStorage::for_state(state),
+            };
             if let Some(st) = state {
                 store.import(st).map_err(|e| format!("session state: {e:?}"))?;
             }
