@@ -113,7 +113,7 @@ The instruction counts say the new code does less work.
 
 ## Tests
 
-New file `dns_hedge_tests.rs`, 19 tests with fake UDP servers on loopback (the code takes `SocketAddr`, so the tests need no port 53 and no root):
+New file `dns_hedge_tests.rs`, 20 tests with fake UDP servers on loopback (the code takes `SocketAddr`, so the tests need no port 53 and no root):
 both answers in time (order and TTL); two good servers send no extra packet; silent first server; slow server alone (2.5 s); fast second server
 beats a slow first one; A only; AAAA only; AAAA error; late A with AAAA there; two answers in the same window; short cache time of a partial answer;
 NXDOMAIN with silence (both orders); an alias with no address; SERVFAIL from the first server; a server that always fails; wrong ID and wrong question;
