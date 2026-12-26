@@ -33,8 +33,9 @@ fn log(d: &Path) -> PathBuf {
 fn session(d: &Path, src: &str) -> String {
     let (d, src) = (d.to_path_buf(), src.to_string());
     big(move || {
-        let store = WebStorage::default();
-        let saver = Saver::new(Profile::open(&d).unwrap(), store.clone());
+        let profile = Profile::open(&d).unwrap();
+        let store = profile.storage().unwrap();
+        let saver = Saver::new(profile, store.clone());
         let mut b = Browser::new(tree::parse("<body></body>"), BrowserLimits::default(), EvalLimits { max_steps: 50_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
         b.use_virtual_clock_at(1000.0).unwrap();
         // `crypto.subtle` comes with the fetch setup.

@@ -31,8 +31,9 @@ fn fill(s: &WebStorage) {
 #[test]
 fn a_saved_profile_loads_its_cookies_and_local_storage() {
     let d = dir("round");
-    let s = WebStorage::default();
-    let saver = Saver::new(Profile::open(&d).unwrap(), s.clone());
+    let p = Profile::open(&d).unwrap();
+    let s = p.storage().unwrap();
+    let saver = Saver::new(p, s.clone());
     fill(&s);
     drop(saver);
     let st = Profile::open(&d).unwrap().load().unwrap();
@@ -47,15 +48,20 @@ fn a_saved_profile_loads_its_cookies_and_local_storage() {
 }
 
 #[test]
-fn the_lock_refuses_a_second_holder_and_ends_with_the_last_clone() {
+fn a_second_open_in_this_process_joins_and_the_lock_ends_with_the_last_handle() {
     let d = dir("lock");
     let p = Profile::open(&d).unwrap();
-    let pid = std::process::id();
-    assert!(matches!(Profile::open(&d), Err(OpenError::Locked(Some(x))) if x == pid));
-    let q = p.clone();
+    let q = Profile::open(&d).unwrap();
+    assert!(p.same(&q), "one owner for one directory");
     drop(p);
-    assert!(matches!(Profile::open(&d), Err(OpenError::Locked(_))), "a clone keeps the lock");
+    assert!(Profile::open(&d).unwrap().same(&q), "a handle keeps the owner");
     drop(q);
+    // Another process holds the OS lock (a second file description in this process behaves the same) and the owner is gone.
+    let mut other = bare_os::fs::open_private(&d.join("profile.lock")).unwrap();
+    other.try_lock().unwrap();
+    std::io::Write::write_all(&mut other, b"4194999").unwrap();
+    assert!(matches!(Profile::open(&d), Err(OpenError::Locked(Some(4194999)))));
+    drop(other);
     Profile::open(&d).unwrap();
     let _ = std::fs::remove_dir_all(d);
 }
@@ -72,27 +78,36 @@ fn a_stale_lock_file_is_taken_over() {
 }
 
 #[test]
-fn a_holder_in_this_process_is_named_when_the_lock_file_cannot_be_read() {
+fn a_join_does_not_read_the_lock_file() {
     let d = dir("unreadable");
-    let _p = Profile::open(&d).unwrap();
-    // On Windows the OS lock blocks reads by another handle. The same happens here when the file does not name a pid.
+    let p = Profile::open(&d).unwrap();
     let _ = std::fs::write(d.join("profile.lock"), "");
-    let e = Profile::open(&d).err().unwrap();
-    assert!(matches!(e, OpenError::Locked(Some(pid)) if pid == std::process::id()), "{e}");
+    assert!(Profile::open(&d).unwrap().same(&p));
     let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]
-fn a_locked_default_profile_gives_memory_and_another_profile_an_error() {
+fn default_is_memory_when_another_process_holds_it_and_a_named_profile_is_an_error() {
     let data = dir("pick");
     let (held, note) = Profile::pick(None, Some(&data)).unwrap();
     assert!(held.is_some() && note == "profile default", "{note}");
     assert!(data.join("profiles/default/profile.lock").exists());
+    // A second session of this process joins the live profile.
     let (p, note) = Profile::pick(None, Some(&data)).unwrap();
-    assert!(p.is_none() && note.contains("in use by another session of this process") && note.contains("in memory"), "{note}");
-    let (_work, _) = Profile::pick(Some("work"), Some(&data)).unwrap();
+    assert!(p.as_ref().is_some_and(|p| p.same(held.as_ref().unwrap())) && note == "profile default", "{note}");
+    // Another process holds `work`.
+    let work = data.join("profiles/work");
+    bare_os::fs::create_private_dir(&work).unwrap();
+    let other = bare_os::fs::open_private(&work.join("profile.lock")).unwrap();
+    other.try_lock().unwrap();
     let e = Profile::pick(Some("work"), Some(&data)).err().unwrap();
     assert!(e.contains("profile work") && e.contains("in use"), "{e}");
+    // It holds `default` too, once this process let go of it.
+    drop((held, p));
+    let other_default = bare_os::fs::open_private(&data.join("profiles/default/profile.lock")).unwrap();
+    other_default.try_lock().unwrap();
+    let (p, note) = Profile::pick(None, Some(&data)).unwrap();
+    assert!(p.is_none() && note.contains("in use by") && note.contains("in memory"), "{note}");
     // No data directory (BARE_DATA_DIR is empty): `default` is in memory, a name is an error, a path still works.
     assert!(matches!(Profile::pick(None, None), Ok((None, n)) if n.is_empty()));
     assert!(Profile::pick(Some("work"), None).is_err());
@@ -104,22 +119,23 @@ fn a_locked_default_profile_gives_memory_and_another_profile_an_error() {
 #[test]
 fn a_write_waits_a_second_and_no_change_writes_nothing() {
     let d = dir("throttle");
-    let s = WebStorage::default();
-    let mut saver = Saver::new(Profile::open(&d).unwrap(), s.clone());
+    let p = Profile::open(&d).unwrap();
+    let s = p.storage().unwrap();
+    let mut saver = Saver::new(p, s.clone());
     let t0 = Instant::now();
     assert_eq!(saver.tick(t0), None);
-    assert_eq!(saver.writes, 0, "nothing changed");
+    assert_eq!(saver.writes(), 0, "nothing changed");
     s.set_item(false, "https://a.test", "k", "1").unwrap();
     assert_eq!(saver.tick(t0), None);
-    assert_eq!(saver.writes, 1, "the first change writes local.bin at once");
+    assert_eq!(saver.writes(), 1, "the first change writes local.bin at once");
     s.set_item(false, "https://a.test", "k", "2").unwrap();
     assert_eq!(saver.tick(t0 + Duration::from_millis(400)), Some(t0 + Duration::from_secs(1)));
-    assert_eq!(saver.writes, 1, "a second change waits for its second");
+    assert_eq!(saver.writes(), 1, "a second change waits for its second");
     assert_eq!(saver.tick(t0 + Duration::from_secs(1)), None);
-    assert_eq!(saver.writes, 2);
+    assert_eq!(saver.writes(), 2);
     s.set_item(false, "https://a.test", "k", "2").unwrap();
     assert_eq!(saver.tick(t0 + Duration::from_secs(5)), None);
-    assert_eq!(saver.writes, 2, "a set to the same value is no change");
+    assert_eq!(saver.writes(), 2, "a set to the same value is no change");
     s.set_item(false, "https://a.test", "k", "3").unwrap();
     drop(saver);
     let st = Profile::open(&d).unwrap().load().unwrap();
@@ -131,8 +147,8 @@ fn a_write_waits_a_second_and_no_change_writes_nothing() {
 #[test]
 fn a_torn_write_never_replaces_the_good_file_and_a_damaged_file_is_an_error() {
     let d = dir("torn");
-    let s = WebStorage::default();
     let p = Profile::open(&d).unwrap();
+    let s = p.storage().unwrap();
     let mut saver = Saver::new(p.clone(), s.clone());
     fill(&s);
     saver.flush();
@@ -161,7 +177,7 @@ fn the_directory_is_0700_and_the_files_0600() {
     use std::os::unix::fs::PermissionsExt;
     let d = dir("modes");
     let p = Profile::open(&d).unwrap();
-    let s = WebStorage::default();
+    let s = p.storage().unwrap();
     let mut saver = Saver::new(p, s.clone());
     fill(&s);
     saver.flush();

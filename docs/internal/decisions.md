@@ -930,7 +930,7 @@ wise.com crashes in Mixpanel on `document.referrer.search(...)`, because `docume
 
 ### Document
 
-- `referrer` is `""`. A page opens in bare from a typed URL or a drive step, not from a link on another page. The standard gives `""` for a document with no referrer. A `Referer` header is not tracked.
+- `referrer` is `""`. A page opens in bare from a typed URL or a drive step, not from a link on another page. The standard gives `""` for a document with no referrer. The document request of a frame sends `Referer`, but `referrer` stays `""` there too.
 - `visibilityState` is `"visible"` and `hidden` is `false`. The page is always shown to a user.
 - `characterSet`, `charset` and `inputEncoding` read the first `<meta charset>` or `<meta http-equiv="content-type">` in `<head>` (first 64 `meta` elements). `windows-1252` and its aliases map to `windows-1252`. All else gives `UTF-8`. The HTTP `Content-Type` header is not used, because `load_document` does not pass headers to the document.
 - `contentType` is `"text/html"`.

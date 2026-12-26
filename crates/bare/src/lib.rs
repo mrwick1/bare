@@ -22,6 +22,8 @@ pub mod sandbox;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
+mod profile_owner_tests;
+#[cfg(test)]
 mod profile_permissions_tests;
 mod profile_record;
 mod browser_shadow;
@@ -93,6 +95,8 @@ mod browser_rects_pseudo_tests;
 mod browser_rects_fixed_tests;
 #[cfg(test)]
 mod page_live_events_tests;
+#[cfg(test)]
+mod page_child_collect_tests;
 #[cfg(test)]
 mod page_live_iframe_tests;
 #[cfg(test)]
@@ -416,6 +420,14 @@ mod browser_shims;
 mod browser_websocket;
 mod browser_webrtc;
 #[cfg(test)]
+mod browser_child_referer_tests;
+#[cfg(test)]
+mod browser_form_origin_tests;
+#[cfg(test)]
+mod browser_link_button_tests;
+#[cfg(test)]
+mod browser_observer_enumerable_tests;
+#[cfg(test)]
 mod browser_child_form_target_tests;
 #[cfg(test)]
 mod browser_css_has_tests;
@@ -451,6 +463,8 @@ mod browser_session_tests;
 mod browser_routes_tests;
 #[cfg(test)]
 mod browser_stream_tests;
+#[cfg(test)]
+mod browser_loader_feed_tests;
 #[cfg(test)]
 mod browser_loader_tests;
 #[cfg(test)]
@@ -526,6 +540,8 @@ mod browser_drive_tests;
 mod browser_point_tests;
 #[cfg(test)]
 mod browser_uievent_tests;
+#[cfg(test)]
+mod browser_uievent_wheel_tests;
 #[cfg(test)]
 mod browser_mouse_legacy_tests;
 #[cfg(test)]
@@ -634,6 +650,8 @@ mod browser_container_tests;
 #[cfg(test)]
 mod browser_computed_chain_tests;
 #[cfg(test)]
+mod browser_shared_shadow_tests;
+#[cfg(test)]
 mod browser_computed_radius_tests;
 #[cfg(test)]
 mod browser_computed_text_overflow_tests;
@@ -695,6 +713,8 @@ mod browser_notification_show_tests;
 mod browser_notification_click_tests;
 #[cfg(test)]
 mod browser_notification_actions_tests;
+#[cfg(test)]
+mod sw_hub_gone_tests;
 #[cfg(test)]
 mod browser_sw_register_tests;
 #[cfg(test)]

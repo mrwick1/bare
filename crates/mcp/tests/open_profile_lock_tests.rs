@@ -1,4 +1,4 @@
-//! `open` on a profile that another session of the same server holds: the error says so and gives the next step.
+//! `open` on a profile that another session of the same server holds joins it. Another process is refused, and the error gives the next step.
 #[path = "../../drive/tests/common/mod.rs"]
 mod common;
 use serde_json::{Value, json};
@@ -32,7 +32,7 @@ fn page(_: &str, _: &str, _: &str, _: Option<&str>) -> (u16, &'static str, Vec<u
 }
 
 #[test]
-fn a_profile_held_by_another_session_names_this_process_and_the_next_step() {
+fn a_second_session_joins_the_profile_and_another_process_is_refused_with_the_next_step() {
     let url = common::serve_route(page);
     let dir = std::env::temp_dir().join(format!("bare-mcp-lock-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -40,9 +40,14 @@ fn a_profile_held_by_another_session_names_this_process_and_the_next_step() {
     let mut s = Server::start(&dir);
     let (r, err) = s.call("open", json!({"url": format!("{url}/"), "session": "a", "profile": "work", "timeout_ms": 2000}));
     assert!(!err, "{r}");
+    // A session of the same process shares the profile.
     let (r, err) = s.call("open", json!({"url": format!("{url}/"), "session": "b", "profile": "work", "timeout_ms": 2000}));
+    assert!(!err, "{r}");
+    // Another process does not: the error names the holder and the way out.
+    let mut other = Server::start(&dir);
+    let (r, err) = other.call("open", json!({"url": format!("{url}/"), "session": "c", "profile": "work", "timeout_ms": 2000}));
     assert!(err, "{r}");
-    assert!(r.contains("in use by another session of this process") && r.contains("profile_mode memory"), "{r}");
+    assert!(r.contains("in use by process") && r.contains("profile_mode memory"), "{r}");
     let (r, err) = s.call("snapshot", json!({"session": "a"}));
     assert!(!err, "{r}");
     let _ = std::fs::remove_dir_all(&dir);

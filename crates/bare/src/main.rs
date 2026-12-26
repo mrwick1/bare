@@ -395,13 +395,6 @@ fn show_interactive(url: Option<&str>, viewport: (f32, f32), profile: Option<&st
     let stack = if cfg!(debug_assertions) { 64 << 20 } else { 8 << 20 };
     let worker = std::thread::Builder::new().stack_size(stack).spawn(move || {
         let size = (viewport.0 as u32, viewport.1 as u32);
-        let state = match profile.as_ref().map(|p| p.load()).transpose() {
-            Ok(st) => st,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        };
         // The tabs of the last window: a URL opens after them, as a new tab; with no URL the last current tab shows again.
         let mut tabs = profile.as_ref().and_then(|p| p.load_tabs()).unwrap_or_default();
         let (url, at) = match url {
@@ -414,7 +407,7 @@ fn show_interactive(url: Option<&str>, viewport: (f32, f32), profile: Option<&st
         if let Some(p) = &profile {
             p.prime(&net);
         }
-        let page = match bare::page::Page::open_in_with(&url, size, &net, state.as_ref(), None, profile, None) {
+        let page = match bare::page::Page::open_in_with(&url, size, &net, None, None, profile, None) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("error: {e}");

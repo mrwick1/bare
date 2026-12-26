@@ -223,7 +223,7 @@ impl LazyCompile for Lazy {
         c.done[i / 64] |= bit;
         let name = codes.name_len(ci).0.map(atom_text);
         let self_name = c.self_name[i / 64] & bit != 0;
-        let ch = Child { id: c.id[i], chain: c.chain[i].take(), self_name, name, ready: None };
+        let ch = Child { id: c.id[i], chain: c.chain[i].take(), self_name, name, ready: None, text: None };
         let u = c.unit[i] as usize;
         let base = codes.len();
         let unit = &mut self.units[u];
@@ -239,6 +239,8 @@ impl LazyCompile for Lazy {
         l.children(&mut sub)?;
         let mut code = sub.code;
         code.noctor |= codes[ci].noctor;
+        // The stub of a class constructor has the span of the class.
+        code.span = codes.span(ci).unwrap_or(code.span);
         debug_assert!(code.flags & CF_LINK == 0, "a lazy function must not use super");
         debug_assert_eq!(codes.len(), base, "nothing else adds codes during a compile");
         if VERIFY_COMPILED {
@@ -278,7 +280,7 @@ impl LazyCompile for Lazy {
 
     fn page_source_of(&self, ci: usize) -> Option<&str> {
         let u = &self.units[self.unit_of(ci)?];
-        if u.pre { None } else { u.source.as_deref() }
+        if u.pre { None } else { u.source.as_deref().filter(|s| !s.starts_with(crate::NATIVE_SOURCE)) }
     }
 
     /// A stub for the top-level function `top` of `prelude.js`, added at the end of `codes`. The unit of the prelude is made here, at the first
@@ -448,7 +450,9 @@ impl Loader<'_> {
                     let at = self.base + self.codes.len();
                     c.code.funcs[i] = at as u32;
                     self.lazy.as_mut().expect("lazy").push((at, ch.clone()));
-                    self.codes.push(stub(self.atoms, self.facts.get(ch.id), ch.name.as_deref())?);
+                    let mut code = stub(self.atoms, self.facts.get(ch.id), ch.name.as_deref())?;
+                    code.span = ch.text.unwrap_or(code.span);
+                    self.codes.push(code);
                     continue;
                 }
                 None => {
@@ -457,6 +461,9 @@ impl Loader<'_> {
                 }
             };
             let at = self.add(sub)?;
+            if let Some(text) = ch.text {
+                self.codes[at - self.base].span = text;
+            }
             c.code.flags |= self.codes[at - self.base].flags & CF_LINK;
             c.code.funcs[i] = at as u32;
         }

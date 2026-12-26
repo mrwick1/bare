@@ -100,7 +100,7 @@ fn exec(scale: usize) {
     let mut saver = std::env::var_os("BARE_IDB_LOAD_PROFILE").map(|dir| {
         let _ = std::fs::remove_dir_all(&dir);
         let p = bare::profile::Profile::open(dir.as_ref()).unwrap_or_else(|e| die(format!("profile: {e}")));
-        let store = bare::browser_navigation::WebStorage::default();
+        let store = p.storage().unwrap_or_else(|e| die(format!("profile: {e}")));
         let saver = bare::profile::Saver::new(p, store.clone());
         b.attach_storage(store);
         saver

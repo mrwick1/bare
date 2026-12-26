@@ -6,7 +6,7 @@ use super::*;
 fn log(name: &str, check: u64) -> Log {
     let dir = std::env::temp_dir().join(format!("bare-idb-shrink-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let disk = Arc::new(Disk { dir: dir.clone(), rev: AtomicU64::new(0), closed: AtomicBool::new(false) });
+    let disk = Arc::new(Disk { dir: dir.clone(), rev: AtomicU64::new(0), closed: std::sync::RwLock::new(false) });
     let path = dir.join("origin.log");
     Log { disk, origin: "https://web.example".into(), path, txs: HashMap::new(), pending: Vec::new(), puts: Vec::new(), len: 0, file: None, unsynced: false, check, failed: false }
 }

@@ -23,6 +23,7 @@ pub mod dl {
 }
 pub mod dns;
 pub mod fs;
+pub mod ipc;
 pub mod metrics;
 pub mod pages;
 #[cfg(target_os = "linux")]

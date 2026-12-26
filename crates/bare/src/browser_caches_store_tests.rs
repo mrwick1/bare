@@ -3,6 +3,7 @@
 //! (`ignoreSearch`, `ignoreMethod`, `Vary`, `ignoreVary`, `cacheName`), the errors of `put` as Chrome gives them, and the profile.
 //! Time is the virtual clock.
 
+use crate::browser_navigation_storage::WebStorage;
 use crate::browser_session::*;
 use crate::js_limits::EvalLimits;
 use crate::profile::{Profile, Saver};
@@ -30,6 +31,15 @@ fn session(srv: &Server) -> Session {
     c.virtual_clock = true;
     c.eval = EvalLimits { max_steps: 5_000_000, ..Default::default() };
     c.page.quiet = Duration::from_millis(100);
+    Session::new(c)
+}
+
+fn session_on(srv: &Server, store: WebStorage) -> Session {
+    let mut c = SessionConfig::new(&srv.url("/"));
+    c.virtual_clock = true;
+    c.eval = EvalLimits { max_steps: 5_000_000, ..Default::default() };
+    c.page.quiet = Duration::from_millis(100);
+    c.storage = Some(store);
     Session::new(c)
 }
 
@@ -94,8 +104,10 @@ fn the_profile_keeps_the_caches() {
         let dir = std::env::temp_dir().join(format!("bare-profile-caches-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let srv = server("if (!localStorage.getItem('log')) caches.open('v').then(function(c){ return c.put('/a', new Response('kept', {status: 201, statusText: 'Made'})) }).then(function(){ log('put') });", "");
-        let mut s = session(&srv);
-        let saver = Saver::new(Profile::open(&dir).unwrap(), s.storage());
+        let profile = Profile::open(&dir).unwrap();
+        let store = profile.storage().unwrap();
+        let mut s = session_on(&srv, store.clone());
+        let saver = Saver::new(profile, store);
         s.run();
         drop(saver);
         drop(s);

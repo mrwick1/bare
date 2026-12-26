@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static ON: OnceLock<bool> = OnceLock::new();
@@ -29,6 +29,21 @@ pub fn take() -> Vec<Rec> {
     let mut recs = std::mem::take(&mut *RECS.lock().unwrap());
     recs.sort_by_key(|r| r.at);
     recs
+}
+
+/// The records of one session. A client that has one (`Client::use_log`) and its forks write here, not in the process-wide list, so
+/// a session reads only its own requests.
+#[derive(Default, Debug)]
+pub struct Log(Mutex<Vec<Rec>>);
+
+impl Log {
+    /// The records so far, oldest first. Clears them and the marks, as `take` does.
+    pub fn take(&self) -> Vec<Rec> {
+        MARKS.lock().unwrap().clear();
+        let mut recs = std::mem::take(&mut *self.0.lock().unwrap());
+        recs.sort_by_key(|r| r.at);
+        recs
+    }
 }
 
 fn epoch() -> Instant {
@@ -58,6 +73,8 @@ pub struct Rec {
     pub h2: bool,
     /// Why the request failed (`cause::describe`), when it did. A record of a failed try has no status.
     pub error: Option<String>,
+    /// The list that `push` writes this record to: the log of the client that made the request. `None`: the process-wide list.
+    pub sink: Option<Arc<Log>>,
 }
 
 thread_local! {
@@ -119,8 +136,8 @@ impl Default for Clock {
     }
 }
 
-/// A record that starts now (None when tracing is off). It takes the wait of `wanted`.
-pub fn begin(url: impl FnOnce() -> String) -> Option<Box<Rec>> {
+/// A record that starts now (None when tracing is off). It takes the wait of `wanted`, and goes to `log` when it is pushed.
+pub fn begin(log: Option<&Arc<Log>>, url: impl FnOnce() -> String) -> Option<Box<Rec>> {
     if !on() {
         return None;
     }
@@ -128,7 +145,7 @@ pub fn begin(url: impl FnOnce() -> String) -> Option<Box<Rec>> {
     let wait = WANTED.with(|w| w.take()).or(*PAGE.lock().unwrap()).map_or(0, |t| now.saturating_duration_since(t).as_micros() as u64);
     let id = alloc_id();
     LAST.with(|l| l.set(id));
-    Some(Box::new(Rec { id, url: url(), at: now.duration_since(epoch()).as_micros() as u64, wait, ..Rec::default() }))
+    Some(Box::new(Rec { id, sink: log.cloned(), url: url(), at: now.duration_since(epoch()).as_micros() as u64, wait, ..Rec::default() }))
 }
 
 static PAGE: Mutex<Option<Instant>> = Mutex::new(None);
@@ -169,8 +186,11 @@ static RECS: Mutex<Vec<Rec>> = Mutex::new(Vec::new());
 static BLOCKED: AtomicU64 = AtomicU64::new(0);
 static SLEPT: AtomicU64 = AtomicU64::new(0);
 
-pub fn push(rec: Rec) {
-    RECS.lock().unwrap().push(rec);
+pub fn push(mut rec: Rec) {
+    match rec.sink.take() {
+        Some(log) => log.0.lock().unwrap().push(rec),
+        None => RECS.lock().unwrap().push(rec),
+    }
 }
 
 /// Run `f` and count its time as blocked in the network. Call it on the thread that would otherwise run page code.

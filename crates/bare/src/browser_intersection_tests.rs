@@ -66,11 +66,13 @@ fn a_scroll_moves_the_target_and_reports() {
     assert_eq!(js(&mut b, "out.join()"), "false,true");
 }
 
+/// The Google sign-in button asks for it. "If the implementation cannot guarantee that the target is completely unoccluded, return false."
 #[test]
-fn gates_are_unsupported() {
-    let mut b = page(BOX);
-    let r = b.run_script("new IntersectionObserver(function () {}, { trackVisibility: true, delay: 100 })");
-    assert!(crate::browser_unsupported_throws_tests::is_gate(&mut b, r));
+fn track_visibility_reports_an_entry_that_is_not_visible() {
+    let mut b = page("<div id=a style='width:50px;height:50px'></div>");
+    js(&mut b, "var out = []; new IntersectionObserver(function (es) { out.push(es[0].isIntersecting, es[0].isVisible) }, { trackVisibility: true, delay: 100 }).observe(document.getElementById('a'))");
+    b.advance_time(100.0, 10_000).unwrap();
+    assert_eq!(js(&mut b, "out.join()"), "true,false");
 }
 
 #[test]

@@ -646,7 +646,7 @@ keywords! {
     Progress => "progress", Cell => "cell", VerticalText => "vertical-text", Alias => "alias", Copy => "copy",
     NoDrop => "no-drop", AllScroll => "all-scroll", KeepAll => "keep-all", UnderlineOverline => "underline overline", UnderlineLineThrough => "underline line-through",
     OverlineLineThrough => "overline line-through", UnderlineOverlineLineThrough => "underline overline line-through", BoundingBox => "bounding-box",
-    Revert => "revert", RevertLayer => "revert-layer",
+    Revert => "revert",
 }
 
 /// The value of one property. It does not say which property: a `Declared` has that.
@@ -658,6 +658,8 @@ pub enum Value {
     Initial,
     /// `unset`: `inherit` for a property that is inherited, `initial` for the others.
     Unset,
+    /// `revert-layer`: the declarations of this cascade layer do not count (`RuleSet::roll_back`). A computed value is never this.
+    RevertLayer,
     Color(Color),
     ColorExpr(u32),
     Length(Length),
@@ -688,7 +690,7 @@ impl Value {
     fn same(&self, other: &Value) -> bool {
         use Value::*;
         match (self, other) {
-            (Inherit, Inherit) | (Initial, Initial) | (Unset, Unset) => true,
+            (Inherit, Inherit) | (Initial, Initial) | (Unset, Unset) | (RevertLayer, RevertLayer) => true,
             (Color(a), Color(b)) => a == b,
             (Length(a), Length(b)) => a == b,
             (Number(a), Number(b)) => a == b,
@@ -1287,7 +1289,7 @@ fn ident(name: &str) -> Part {
         "initial" => return Part::Wide(Value::Initial),
         "unset" => return Part::Wide(Value::Unset),
         "revert" => return Part::Wide(Value::Keyword(Keyword::Revert)),
-        "revert-layer" => return Part::Wide(Value::Keyword(Keyword::RevertLayer)),
+        "revert-layer" => return Part::Wide(Value::RevertLayer),
         _ => {}
     }
     if let Some(keyword) = Keyword::from_name(lower) {

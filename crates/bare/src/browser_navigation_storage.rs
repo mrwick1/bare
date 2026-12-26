@@ -3,7 +3,8 @@
 //! The data lives in a `WebStorage`, not in the browser. A test (or the future loader) can keep one `WebStorage` and
 //! attach it to a new `Browser` (`Browser::attach_storage`), so a "reload" keeps the same session. The store is only
 //! memory. It never writes a file. A profile (`profile.rs`) saves the cookies and `localStorage` to disk; it reads `revisions`
-//! to see a change.
+//! to see a change. The stores of all sessions that use one open profile share their cookies, `localStorage`, `indexedDB`, caches and
+//! permissions (`SharedStorage`); each has its own `sessionStorage` and service worker hub.
 //!
 //! Keys and values are UTF-16 (`Box<[u16]>`, lone surrogates included). Items keep insertion order, which is the order of
 //! `key(n)`. The origin is `scheme://host[:port]` of the document URL. Two origins never see each other's items.
@@ -42,6 +43,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use crate::profile::Profile;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StorageLimits {
@@ -124,13 +126,55 @@ pub struct StorageState {
     pub shared: Option<SharedStorage>,
 }
 
-/// The parts of a `WebStorage` that a tab on another thread shares with its opener.
+/// The parts of a `WebStorage` that a tab on another thread, or another session of the same profile, shares.
 #[derive(Clone)]
 pub struct SharedStorage {
     local: Arc<Mutex<Areas>>,
     cookies: Arc<Mutex<bare_net::cookie::Jar>>,
     idb: Arc<Mutex<Idbs>>,
     caches: Arc<Mutex<crate::cache_store::Caches>>,
+    perms: Arc<Mutex<Perms>>,
+    /// The open profile that keeps these parts: a store made from them holds it, so a tab keeps the profile open and saves its changes
+    /// after its opener ends. `None` in the profile's own copy (it would hold itself).
+    profile: Option<Profile>,
+}
+
+impl SharedStorage {
+    /// The revisions that a profile saves by: cookies, `localStorage`, permissions, caches. Each moves at a change.
+    pub(crate) fn revisions(&self) -> (u64, u64, u64, u64) {
+        let c = self.cookies.lock().unwrap_or_else(|e| e.into_inner()).revision();
+        let l = self.local.lock().unwrap_or_else(|e| e.into_inner()).rev;
+        let p = self.perms.lock().unwrap_or_else(|e| e.into_inner()).rev;
+        (c, l, p, self.caches.lock().unwrap_or_else(|e| e.into_inner()).rev)
+    }
+
+    /// The profile that keeps these parts, if one does.
+    pub(crate) fn profile(&self) -> Option<&Profile> {
+        self.profile.as_ref()
+    }
+
+    /// A store over these parts, with no `storage` inbox and no profile. For the saver of the profile, which only exports.
+    pub(crate) fn view(&self) -> WebStorage {
+        WebStorage { local: self.local.clone(), session: Default::default(), cookies: self.cookies.clone(), idb: self.idb.clone(), perms: self.perms.clone(), sw: Default::default(), caches: self.caches.clone(), lim: StorageLimits::default(), inbox: Default::default(), profile: None }
+    }
+
+    /// Save the `indexedDB` stores of the origins opened from now on to `disk`.
+    pub(crate) fn use_idb_disk(&self, disk: Arc<crate::browser_idb::log::Disk>) {
+        self.idb.lock().unwrap_or_else(|e| e.into_inner()).disk = Some(disk);
+    }
+
+    /// Write the `indexedDB` logs. `sync`: `fsync` too.
+    pub(crate) fn flush_idb(&self, sync: bool) {
+        let list: Vec<_> = self.idb.lock().unwrap_or_else(|e| e.into_inner()).stores.values().cloned().collect();
+        for st in list {
+            st.lock().unwrap_or_else(|e| e.into_inner()).flush(sync);
+        }
+    }
+
+    /// A new store of one more session over these parts, held by `profile`: its own `sessionStorage` and service worker hub.
+    pub(crate) fn join(&self, profile: Profile) -> WebStorage {
+        WebStorage { profile: Some(profile), ..self.view() }.listen()
+    }
 }
 
 impl std::fmt::Debug for SharedStorage {
@@ -151,7 +195,7 @@ pub struct WebStorage {
     /// The `indexedDB` data of each origin (`browser_idb.rs`). A new tab shares it, as it shares `localStorage`.
     idb: Arc<Mutex<Idbs>>,
     /// The permission decisions of each origin (`browser_notification.rs`). A new tab shares them.
-    perms: Rc<RefCell<Perms>>,
+    perms: Arc<Mutex<Perms>>,
     /// The service workers of the session (`sw_hub.rs`). A new tab shares them.
     sw: Rc<RefCell<crate::sw_hub::Hub>>,
     /// The Cache API caches of each origin (`cache_store.rs`). A new tab and a worker thread share them.
@@ -159,6 +203,8 @@ pub struct WebStorage {
     lim: StorageLimits,
     /// The `storage` events for the page of this store. A clone shares it: it is the same page.
     inbox: Arc<Inbox>,
+    /// The open profile that saves this store (`SharedStorage::join`). The store keeps it open.
+    profile: Option<Profile>,
 }
 
 /// A decision of the user for one permission of one origin. No decision is `None`.
@@ -205,7 +251,7 @@ impl Default for WebStorage {
 
 impl WebStorage {
     pub fn new(lim: StorageLimits) -> WebStorage {
-        WebStorage { local: Default::default(), session: Default::default(), cookies: Default::default(), idb: Default::default(), perms: Default::default(), sw: Default::default(), caches: Default::default(), lim, inbox: Default::default() }.listen()
+        WebStorage { local: Default::default(), session: Default::default(), cookies: Default::default(), idb: Default::default(), perms: Default::default(), sw: Default::default(), caches: Default::default(), lim, inbox: Default::default(), profile: None }.listen()
     }
 
     /// Get the `storage` events of the pages that share this `localStorage`.
@@ -249,7 +295,7 @@ impl WebStorage {
     /// A store for a page that starts from `st`: the shared parts of `st` when it has them (`share`), empty ones otherwise.
     pub(crate) fn for_state(st: Option<&StorageState>) -> WebStorage {
         match st.and_then(|st| st.shared.clone()) {
-            Some(SharedStorage { local, cookies, idb, caches }) => WebStorage { local, cookies, idb, caches, inbox: Default::default(), ..WebStorage::default() }.listen(),
+            Some(SharedStorage { local, cookies, idb, caches, perms, profile }) => WebStorage { local, cookies, idb, caches, perms, profile, inbox: Default::default(), ..WebStorage::default() }.listen(),
             None => WebStorage::default(),
         }
     }
@@ -257,13 +303,13 @@ impl WebStorage {
     /// The state of a tab that this page opens on another thread: the live `localStorage`, cookies, `indexedDB` and caches, and a copy of
     /// the `sessionStorage`, the permissions and the service workers.
     pub fn share(&self) -> StorageState {
-        let shared = SharedStorage { local: self.local.clone(), cookies: self.cookies.clone(), idb: self.idb.clone(), caches: self.caches.clone() };
+        let shared = self.parts();
         StorageState { session: self.export_area(true), permissions: self.export_permissions(), service_workers: self.sw.borrow().export(), shared: Some(shared), ..StorageState::default() }
     }
 
     /// The same `localStorage` data with a new, empty `sessionStorage` (a new tab).
     pub fn new_session(&self) -> WebStorage {
-        WebStorage { local: self.local.clone(), session: Default::default(), cookies: self.cookies.clone(), idb: self.idb.clone(), perms: self.perms.clone(), sw: self.sw.clone(), caches: self.caches.clone(), lim: self.lim, inbox: Default::default() }.listen()
+        WebStorage { local: self.local.clone(), session: Default::default(), cookies: self.cookies.clone(), idb: self.idb.clone(), perms: self.perms.clone(), sw: self.sw.clone(), caches: self.caches.clone(), lim: self.lim, inbox: Default::default(), profile: self.profile.clone() }.listen()
     }
 
     /// The service workers of this session.
@@ -274,11 +320,6 @@ impl WebStorage {
     /// The Cache API caches of this session.
     pub(crate) fn caches(&self) -> std::sync::MutexGuard<'_, crate::cache_store::Caches> {
         self.caches.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The revision of the saved service worker registrations: it moves at each change.
-    pub(crate) fn sw_rev(&self) -> u64 {
-        self.sw.borrow().rev
     }
 
     /// The `indexedDB` stores of this session, for a worker on another thread (`WebStorage` is not `Send`).
@@ -300,22 +341,20 @@ impl WebStorage {
             .clone()
     }
 
-    /// Save the `indexedDB` stores of the origins opened from now on to `disk`.
-    pub(crate) fn use_idb_disk(&self, disk: Arc<crate::browser_idb::log::Disk>) {
-        self.idb.lock().unwrap_or_else(|e| e.into_inner()).disk = Some(disk);
+    /// Write the `indexedDB` logs (a profile only). `sync`: `fsync` too.
+    #[cfg(test)]
+    pub(crate) fn flush_idb(&self, sync: bool) {
+        self.parts().flush_idb(sync);
     }
 
-    /// Write the `indexedDB` logs (a profile only). `sync`: `fsync` too.
-    pub(crate) fn flush_idb(&self, sync: bool) {
-        let list: Vec<_> = self.idb.lock().unwrap_or_else(|e| e.into_inner()).stores.values().cloned().collect();
-        for st in list {
-            st.lock().unwrap_or_else(|e| e.into_inner()).flush(sync);
-        }
+    /// The shared parts of this store.
+    pub(crate) fn parts(&self) -> SharedStorage {
+        SharedStorage { local: self.local.clone(), cookies: self.cookies.clone(), idb: self.idb.clone(), caches: self.caches.clone(), perms: self.perms.clone(), profile: self.profile.clone() }
     }
 
     /// The decision for permission `name` of `origin`.
     pub fn permission(&self, origin: &str, name: &str) -> Option<Permission> {
-        self.perms.borrow().list.iter().find(|(o, n, _)| o == origin && n == name).map(|e| e.2)
+        self.perms.lock().unwrap_or_else(|e| e.into_inner()).list.iter().find(|(o, n, _)| o == origin && n == name).map(|e| e.2)
     }
 
     /// Set (or with `None`, remove) the decision for permission `name` of `origin`. Gives `true` when it changed.
@@ -324,7 +363,7 @@ impl WebStorage {
         if origin == "null" {
             return false;
         }
-        let mut p = self.perms.borrow_mut();
+        let mut p = self.perms.lock().unwrap_or_else(|e| e.into_inner());
         let at = p.list.iter().position(|(o, n, _)| o == origin && n == name);
         match (at, to) {
             (Some(i), Some(v)) if p.list[i].2 == v => return false,
@@ -464,15 +503,9 @@ impl WebStorage {
 
     /// The permission decisions of `export`, sorted.
     pub(crate) fn export_permissions(&self) -> Vec<(String, String, Permission)> {
-        let mut out = self.perms.borrow().list.clone();
+        let mut out = self.perms.lock().unwrap_or_else(|e| e.into_inner()).list.clone();
         out.sort_by(|x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1)));
         out
-    }
-
-    /// The revisions of the cookie jar, of `localStorage` and of the permissions: each moves at a change. A profile saves a part
-    /// when its number moved.
-    pub(crate) fn revisions(&self) -> (u64, u64, u64) {
-        (self.cookies.lock().unwrap_or_else(|e| e.into_inner()).revision(), self.areas(false).rev, self.perms.borrow().rev)
     }
 
     /// Add a saved state to this storage. Items go through `set`, so the limits hold; the first error stops the import (what was added stays).

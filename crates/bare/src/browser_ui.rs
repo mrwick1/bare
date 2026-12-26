@@ -47,7 +47,7 @@
 //!
 //! Gaps (none is faked): in a `contenteditable` host, Up and Down do not follow soft wraps and skip a paragraph with no text; `navigator.clipboard` and a menu or mouse paste (the clipboard keys are in `browser_ui/clipboard.rs`); IME and `compositionstart`; `readonly` is honored but
 //! `type=number` does not filter text; `contextmenu`; `:hover`/`:focus` styling; radio groups in the Tab order (every
-//! radio is a stop); `<summary>` toggling; `<label>` click coordinates of the second click; `UIEvent` and `WheelEvent`.
+//! radio is a stop); `<summary>` toggling; `<label>` click coordinates of the second click; the `wheel` event.
 //!
 //! The four constructors (`new MouseEvent(...)` and the others) are in `browser_uievent.rs`. The user-like driver inputs (`Input::Click`,
 //! `Input::Type`, `Input::Key`) call this file through `browser_drive.rs`. A canceled `pointerdown` also skips the `mouseup`. A disabled

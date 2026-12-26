@@ -506,8 +506,13 @@ pub struct RuleSet {
     side: RefCell<Side>,
     /// The layers (`@layer`), in the order that we first saw them. Layer 0 is "no layer", the parent of the top layers.
     layers: Vec<Layer>,
-    /// The layer for a parent and a name, to find a layer without a scan of all of them.
-    layer_by_name: HashMap<(u32, Box<str>), u32>,
+    /// The layer for a tree, a parent and a name, to find a layer without a scan of all of them. Each shadow tree has its own names: two
+    /// trees may order the same names in other ways.
+    layer_by_name: HashMap<(u32, u32, Box<str>), u32>,
+    /// The tree whose sheet `add_rules` reads (the key of `layer_by_name`): 0 for the document.
+    layer_scope: u32,
+    /// The trees that use the rules of another tree: the same list of sheets. `scope` -> the tree that holds the rules (`share_scope`).
+    shared: HashMap<u32, u32, BuildHasherDefault<Fnv>>,
     /// The custom properties of all rules (`--gap: 8px`), one after the other.
     customs: RefCell<Vec<CustomDecl>>,
     /// `@property` and `CSS.registerProperty`: name, initial value, inherits. Not rules: `var::Sets` reads it at lookup.
@@ -832,7 +837,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
     }
 
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
@@ -1067,7 +1072,8 @@ impl RuleSet {
             + self.customs.borrow().iter().map(|c| c.name.len() + c.text.len()).sum::<usize>()
             + self.layers.capacity() * size_of::<Layer>()
             + slots(&self.layer_by_name)
-            + self.layer_by_name.keys().map(|(_, n)| n.len()).sum::<usize>()
+            + self.layer_by_name.keys().map(|(_, _, n)| n.len()).sum::<usize>()
+            + slots(&self.shared)
             + lists(&index.by_id, |k| k.len())
             + index.by_class.heap_bytes()
             + lists(&index.by_tag, |_| 0)
@@ -1098,9 +1104,11 @@ impl RuleSet {
 
     /// Add a published CSSOM sheet with retained blocks for its top-level style rules.
     pub fn add_inputs(&mut self, doc: &mut Document, text: &str, origin: Origin, layer: Option<&str>, scope: NodeId, blocks: &[Option<Vec<InputDeclaration>>]) {
+        self.layer_scope = if scope == doc.root() { 0 } else { scope.index() as u32 };
         let layer = layer.map_or(Some(0), |path| self.layer_path(0, path));
         if let Some(layer) = layer {
             let scope = if scope == doc.root() { 0 } else { scope.index() as u32 };
+            self.layer_scope = scope;
             let rules = self.parse_sheet(text);
             self.add_rules(doc, rules, origin, layer, scope, 0, Some(blocks));
         }
@@ -1112,8 +1120,24 @@ impl RuleSet {
         self.add_in_layer(doc, text, origin, None);
     }
 
+    /// The shadow tree `scope` has the same list of sheets as `with`, which holds the rules: add no sheet for `scope`. A tree that has
+    /// rules of its own cannot share. The order between trees that share is the order of the tree that holds the rules.
+    pub fn share_scope(&mut self, scope: NodeId, with: NodeId) {
+        let (scope, with) = (scope.index() as u32, with.index() as u32);
+        if scope != with && !self.shadows.contains_key(&scope) {
+            self.shared.insert(scope, with);
+        }
+    }
+
+    /// The rules of the shadow tree `scope` (the root of the tree), if it has any.
+    #[inline]
+    fn tree(&self, scope: u32) -> Option<&Shadowed> {
+        self.shadows.get(self.shared.get(&scope).unwrap_or(&scope))
+    }
+
     /// The same, for a style sheet of the shadow tree `scope` (a shadow root).
     pub fn add_scoped(&mut self, doc: &mut Document, text: &str, origin: Origin, layer: Option<&str>, scope: NodeId) {
+        self.layer_scope = scope.index() as u32;
         let layer = layer.map_or(Some(0), |path| self.layer_path(0, path));
         if let Some(layer) = layer {
             let rules = self.parse_sheet(text);
@@ -1124,6 +1148,7 @@ impl RuleSet {
     /// The same, for a style sheet that is in a layer: `@import url(a.css) layer(x)`. `layer` is the name (`x`, or `x.y`).
     /// An empty name is a layer with no name.
     pub fn add_in_layer(&mut self, doc: &mut Document, text: &str, origin: Origin, layer: Option<&str>) {
+        self.layer_scope = 0;
         let layer = layer.map_or(Some(0), |path| self.layer_path(0, path));
         if let Some(layer) = layer {
             let rules = self.parse_sheet(text);
@@ -1149,11 +1174,11 @@ impl RuleSet {
             if depth >= 32 || name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == ',') {
                 return None;
             }
-            parent = match self.layer_by_name.get(&(parent, Box::from(name))) {
+            parent = match self.layer_by_name.get(&(self.layer_scope, parent, Box::from(name))) {
                 Some(&i) => i,
                 None => {
                     let i = self.new_layer(parent);
-                    self.layer_by_name.insert((parent, name.into()), i);
+                    self.layer_by_name.insert((self.layer_scope, parent, name.into()), i);
                     i
                 }
             };
@@ -1948,7 +1973,7 @@ impl RuleSet {
         self.candidates(doc, node, candidates, filter);
         if scope != 0 {
             candidates.retain(|&i| self.entries[i as usize].origin == Origin::UserAgent);
-            if let Some(tree) = self.shadows.get(&scope) {
+            if let Some(tree) = self.tree(scope) {
                 tree.index.collect(doc, node, candidates, &self.entries, filter);
             }
         }
@@ -1964,12 +1989,12 @@ impl RuleSet {
             return;
         }
         if let Some(root) = doc.shadow_root(node)
-            && let Some(tree) = self.shadows.get(&(root.index() as u32))
+            && let Some(tree) = self.tree(root.index() as u32)
         {
             matched.extend(tree.host.iter().copied().filter(|&i| matches(doc, node, &self.entries[i as usize].selector)));
         }
         if let Some(slot) = doc.assigned_slot(node)
-            && let Some(tree) = self.shadows.get(&(doc.tree_root(slot).index() as u32))
+            && let Some(tree) = self.tree(doc.tree_root(slot).index() as u32)
         {
             for &i in &tree.slotted {
                 let e = &self.entries[i as usize];
@@ -1998,7 +2023,7 @@ impl RuleSet {
             && let Some(host) = doc.shadow_host(root)
         {
             let outer = doc.tree_root(host);
-            let rules = if outer == doc.root() { Some(&self.parts) } else { self.shadows.get(&(outer.index() as u32)).map(|t| &t.parts) };
+            let rules = if outer == doc.root() { Some(&self.parts) } else { self.tree(outer.index() as u32).map(|t| &t.parts) };
             for &i in rules.into_iter().flatten() {
                 let e = &self.entries[i as usize];
                 if let Some(ShadowPseudo::Part { names: want, then }) = e.selector.pseudo.as_deref()
@@ -2216,12 +2241,12 @@ impl RuleSet {
         let key = |important: bool, origin: Origin, ctx: u8, layer: Option<u32>, specificity: u32, order: u32| cascade_key(cx, important, origin, ctx, layer, specificity, order);
         // The presentational hints (`hints.rs`): author declarations that any rule beats. Their key is the least of the author origin.
         let mut inline_side = Side::default();
+        let mut hints = Vec::new();
         if let Some(text) = hint {
-            let mut out = Vec::new();
             for d in parse_declarations(text) {
-                parse_declaration(&d.name, d.value, false, &mut inline_side, &mut out);
+                parse_declaration(&d.name, d.value, false, &mut inline_side, &mut hints);
             }
-            for d in out.iter().filter(|d| !d.property.is_picture()) {
+            for d in hints.iter_mut().filter(|d| !d.property.is_picture()) {
                 let p = d.property as usize;
                 let (calcs, vars, grids) = cx.declared_len();
                 let v = match d.value {
@@ -2231,19 +2256,22 @@ impl RuleSet {
                     Value::ColorExpr(i) => Value::ColorExpr(i + vars),
                     v => v,
                 };
+                d.value = v;
                 winners[p] = Some(v);
                 keys[p] = 1 << 98;
                 set |= 1 << p;
             }
         }
+        // The property that a declaration sets, as a number.
+        let land = |d: &Declared, origin: Origin| match PASS {
+            2 if d.mirror == 1 => mirror(d.property),
+            3 => cx.flow.get().place(d, origin),
+            _ => d.property,
+        } as usize;
         // The logical declarations of the inline axis wait here, with their keys, until the direction of the element is known.
         let mut apply = |d: &Declared, origin: Origin, ctx: u8, layer: Option<u32>, specificity: u32, order: u32| {
             let key = key(d.important, origin, ctx, layer, specificity, order);
-            let p = match PASS {
-                2 if d.mirror == 1 => mirror(d.property),
-                3 => cx.flow.get().place(d, origin),
-                _ => d.property,
-            } as usize;
+            let p = land(d, origin);
             if winners[p].is_none() || key >= keys[p] {
                 winners[p] = Some(d.value);
                 keys[p] = key;
@@ -2367,8 +2395,23 @@ impl RuleSet {
                 };
                 winners[p] = Some(self.read_var(i, named, custom, cx, &|| self.scheme_of(matched, &inline_decls[inline_core..], parent, cx)));
             }
-            if let Some(Value::Keyword(Keyword::Revert | Keyword::RevertLayer)) = winners[p] {
-                winners[p] = Some(self.reverted(matched, Property::ALL[p], cx));
+            if matches!(winners[p], Some(Value::RevertLayer | Value::Keyword(Keyword::Revert))) {
+                let lands = |d: &Declared, origin: Origin| land(d, origin) == p;
+                let mut list = Vec::new();
+                list.extend(hints.iter().filter(|d| lands(d, Origin::Author)).map(|d| (1 << 98, *d)));
+                for &i in matched {
+                    let (e, decls) = (&self.entries[i as usize], body_of(i).decls.get());
+                    let own = all_decls[decls.0 as usize..decls.1 as usize].iter().filter(|d| lands(d, e.origin));
+                    list.extend(own.map(|d| (key(d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i), *d)));
+                }
+                list.extend(inline_decls[..inline_core].iter().filter(|d| lands(d, Origin::Author)).map(|d| (key(d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
+                winners[p] = self.roll_back(list, custom, cx, &|| self.scheme_of(matched, &inline_decls[inline_core..], parent, cx)).map(|(k, v)| {
+                    keys[p] = k;
+                    v
+                });
+                if winners[p].is_none() {
+                    set &= !(1 << p);
+                }
             }
         }
         // An `<svg>` that fills its container (`hints::SVG_FILL`) and gets a height from a rule: the width is `auto` again.
@@ -2392,31 +2435,6 @@ impl RuleSet {
         style
     }
 
-    /// `revert`: the value that the UA style sheet gives. `revert-layer` is the same here (a gap: the layers under it are not looked at).
-    #[cold]
-    #[inline(never)]
-    fn reverted(&self, matched: &[u32], p: Property, cx: &Cx<'_>) -> Value {
-        let all_decls = self.decls.borrow();
-        let mut best = (0, Value::Unset);
-        for &i in matched {
-            let e = &self.entries[i as usize];
-            if e.origin != Origin::UserAgent {
-                continue;
-            }
-            let decls = self.bodies[e.body as usize].decls.get();
-            for d in all_decls[decls.0 as usize..decls.1 as usize].iter().filter(|d| d.property == p) {
-                let key = cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i);
-                if key >= best.0 {
-                    best = (key, d.value);
-                }
-            }
-        }
-        match best.1 {
-            Value::Var(_) | Value::Keyword(Keyword::Revert | Keyword::RevertLayer) => Value::Unset,
-            v => v,
-        }
-    }
-
     /// The number of the set of picture values of an element (`ComputedStyle::2`), put in `style`. It does for the picture properties what
     /// `cascade_as` and `compute` do for the others: the winner of each one by its key, then `inherit`, `initial`, `var()` and the units.
     /// `cascade_as` says that it must run (`style.2` is 1: a rule or a `style=""` declaration has a picture property, `Entry::pics`). For
@@ -2430,6 +2448,7 @@ impl RuleSet {
         let mut winners = [None::<Value>; Property::COUNT - Property::CORE];
         let mut keys = [0u128; Property::COUNT - Property::CORE];
         let rtl = style.get(Property::Direction) == Value::Keyword(Keyword::Rtl);
+        let land = |d: &Declared, origin: Origin| if cx.flow.get() != Flow::Horizontal { cx.flow.get().place(d, origin) } else if rtl && d.mirror == 1 { mirror(d.property) } else { d.property } as usize;
         // The key of the `white-space` that wins: `text-wrap` and `white-space-collapse` are parts of it (`white_space`).
         let mut space = 0u128;
         let mut apply = |d: &Declared, origin: Origin, ctx: u8, layer: Option<u32>, specificity: u32, order: u32| {
@@ -2440,7 +2459,7 @@ impl RuleSet {
                 }
                 return;
             }
-            let k = if cx.flow.get() != Flow::Horizontal { cx.flow.get().place(d, origin) } else if rtl && d.mirror == 1 { mirror(d.property) } else { d.property } as usize - Property::CORE;
+            let k = land(d, origin) - Property::CORE;
             if winners[k].is_none() || key >= keys[k] {
                 (winners[k], keys[k]) = (Some(d.value), key);
             }
@@ -2456,8 +2475,9 @@ impl RuleSet {
         }
         drop(all_decls);
         // The declarations of the attribute again: `cascade_as` left the side of their values in `cx.inline`, the same for this parse.
+        let mut decls = Vec::new();
         if let Some(text) = inline {
-            let (mut side, mut decls) = (Side::default(), Vec::new());
+            let mut side = Side::default();
             // Match the prefix that cascade_as retained before inline declarations.
             if let Some(hint) = hint {
                 let mut ignored = Vec::new();
@@ -2506,6 +2526,20 @@ impl RuleSet {
             if let Value::Var(i) = v {
                 v = self.read_var(i, p, custom, cx, &|| dark_scheme(winners[Property::ColorScheme as usize - Property::CORE], parent, cx));
             }
+            if matches!(v, Value::RevertLayer | Value::Keyword(Keyword::Revert)) {
+                let mut list = Vec::new();
+                let all_decls = self.decls.borrow();
+                for &i in matched {
+                    let e = &self.entries[i as usize];
+                    let body = &self.bodies[e.body as usize];
+                    let end = body.decls.get().1 as usize;
+                    let own = all_decls[end..end + usize::from(body.pics.get())].iter().filter(|d| d.property.is_picture() && land(d, e.origin) == Property::CORE + k);
+                    list.extend(own.map(|d| (cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i), *d)));
+                }
+                list.extend(decls.iter().filter(|d| d.property.is_picture() && land(d, Origin::Author) == Property::CORE + k).map(|d| (cascade_key(cx, d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
+                let Some((_, back)) = self.roll_back(list, custom, cx, &|| false) else { continue };
+                v = back;
+            }
             if matches!(p, Property::TextWrapMode | Property::WhiteSpaceCollapse) {
                 if keys[k] >= space {
                     style.0[Property::WhiteSpace as usize] = white_space(p, v, style.get(Property::WhiteSpace), parent.get(Property::WhiteSpace));
@@ -2517,8 +2551,8 @@ impl RuleSet {
             }
             let v = match v {
                 Value::Inherit => parent.picture(p),
-                Value::Unset | Value::Keyword(Keyword::Revert | Keyword::RevertLayer) if inherits(p) => parent.picture(p),
-                Value::Initial | Value::Unset | Value::Keyword(Keyword::Revert | Keyword::RevertLayer) => initial(p),
+                Value::Unset if inherits(p) => parent.picture(p),
+                Value::Initial | Value::Unset => initial(p),
                 // `currentcolor` stays a word where it is the starting value: a child that inherits it takes its own color.
                 Value::Keyword(Keyword::CurrentColor) if initial(p) == v => v,
                 // A mix of units is kept in the table of the sets, because the set outlives the styles of this page. A `min()`, `max()` or
@@ -2596,6 +2630,36 @@ impl RuleSet {
             apply(d, cascade_key(cx, d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1));
         }
         dark_scheme(best.1, parent, cx)
+    }
+
+    /// The winner of one property when `revert-layer` or `revert` won. `list`: all its declarations with their keys, in the order of the page. The best one is
+    /// taken again and again: a `revert-layer` takes out all the declarations of its layer, normal and important, and a `revert` those of its origin. `None`: nothing is left.
+    #[cold]
+    #[inline(never)]
+    fn roll_back(&self, mut list: Vec<(u128, Declared)>, custom: u32, cx: &Cx<'_>, dark: &dyn Fn() -> bool) -> Option<(u128, Value)> {
+        // The origin, the tree and the layer of a key, the same for a normal and an important declaration (`cascade_key`).
+        let layer_of = |key: u128, important: bool| {
+            let (rank, tree, layer) = ((key >> 98) as u32, (key >> 96) as u32 & 3, (key >> 64) as u32);
+            match important {
+                false => (rank, tree, layer),
+                true => (3 - rank, 3 - tree, if layer == u32::MAX { layer } else { u32::MAX - 1 - layer }),
+            }
+        };
+        list.sort_by_key(|d| d.0);
+        while let Some((key, d)) = list.pop() {
+            let value = match d.value {
+                Value::Var(i) => self.read_var(i, d.property, custom, cx, dark),
+                v => v,
+            };
+            let out = layer_of(key, d.important);
+            match value {
+                Value::RevertLayer => list.retain(|(k, d)| layer_of(*k, d.important) != out),
+                // The whole origin goes: the page, with the hints and `style=""`.
+                Value::Keyword(Keyword::Revert) => list.retain(|(k, d)| layer_of(*k, d.important).0 != out.0),
+                _ => return Some((key, value)),
+            }
+        }
+        None
     }
 
     /// The value of `property` for the declaration `i` that has `var()`. `unset` when it does not work: a custom property that is not set,
@@ -4207,30 +4271,49 @@ pub enum Source {
 /// is left out, and so is an alternate style sheet (`rel="alternate stylesheet"`): a browser does not use it unless the user asks.
 /// An empty `media` is good.
 pub fn sources(doc: &Document, viewport: (f32, f32)) -> Vec<Source> {
-    sources_capped(doc, viewport, usize::MAX, usize::MAX, false).into_iter().map(|(s, _)| s).collect()
+    sources_capped(doc, viewport, (usize::MAX, usize::MAX, usize::MAX), false).0.into_iter().map(|(s, _)| s).collect()
 }
 
-/// Each source comes with its element. Keep the prefix within `max_sources` and `max_bytes`.
+/// A cheap key to find equal sheet texts: the length and 16 words spread over the text. A caller compares the texts of an equal key. A hash
+/// of the whole text costs more than that compare, and a page with hundreds of shadow trees asks for each text in each plan.
+pub fn text_key(text: &str) -> u64 {
+    let b = text.as_bytes();
+    let last = b.len().saturating_sub(8);
+    (0..16).fold(b.len() as u64, |h, i| {
+        let at = last * i / 15;
+        let word = b[at..b.len().min(at + 8)].iter().fold(0u64, |w, &c| w << 8 | u64::from(c));
+        (h ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23)
+    })
+}
+
+/// Each source comes with its element. Keep the prefix within the caps `(max_sources, max_bytes, max_occurrences)`. Equal texts count once
+/// in `max_sources` and in `max_bytes` (the same component in many shadow trees), and each time in `max_occurrences`.
 /// Drop later sources before copying their text. With `shadows`, the sources in shadow trees come too: the tree of an
 /// element is `Document::tree_root`, and the caller adds its sheet with `RuleSet::add_scoped`.
-pub fn sources_capped(doc: &Document, viewport: (f32, f32), max_sources: usize, max_bytes: usize, shadows: bool) -> Vec<(Source, NodeId)> {
+pub fn sources_capped(doc: &Document, viewport: (f32, f32), (max_sources, max_bytes, max_occurrences): (usize, usize, usize), shadows: bool) -> (Vec<(Source, NodeId)>, usize) {
     // A name that no node in the page has cannot be on any element, so `None` is a good answer for a name that is not in the table.
     let (style, link, media, rel, href, disabled) = (doc.find_atom("style"), doc.find_atom("link"), doc.find_atom("media"), doc.find_atom("rel"), doc.find_atom("href"), doc.find_atom("disabled"));
     let attr = |el, name: Option<Atom>| name.and_then(|n| doc.attr(el, n));
-    let mut out = Vec::new();
-    let (mut bytes, mut over) = (0usize, false);
+    let mut out: Vec<(Source, NodeId)> = Vec::new();
+    let (mut bytes, mut distinct, mut over, mut dropped) = (0usize, 0usize, false, 0usize);
+    // The texts that were kept, by `text_key`: the first place in `out` of each.
+    let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut links: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for sheet in doc.sheet_nodes().iter().filter(|s| shadows || s.light) {
         let el = sheet.node;
         let NodeData::Element { name, .. } = *doc.data(el) else { continue };
         let (is_style, is_link) = (Some(name) == style, Some(name) == link);
-        if over || !(is_style || is_link) || !attr(el, media).is_none_or(|m| at_rules::media_matches(m, viewport)) {
+        if !(is_style || is_link) || !attr(el, media).is_none_or(|m| at_rules::media_matches(m, viewport)) {
+            continue;
+        }
+        if over {
+            dropped += 1;
             continue;
         }
         if is_style {
             let size: usize = doc.children(el).map(|c| if let NodeData::Text(span) = *doc.data(c) { doc.text(span).len() } else { 0 }).sum();
-            bytes = bytes.saturating_add(size);
-            over = out.len() >= max_sources || bytes > max_bytes;
-            if over {
+            if out.len() >= max_occurrences || size > max_bytes {
+                (over, dropped) = (true, dropped + 1);
                 continue;
             }
             let mut text = String::with_capacity(size);
@@ -4239,19 +4322,44 @@ pub fn sources_capped(doc: &Document, viewport: (f32, f32), max_sources: usize, 
                     text.push_str(doc.text(span));
                 }
             }
+            // Only a page with shadow trees repeats its texts.
+            let h = if shadows { text_key(&text) } else { 0 };
+            let repeat = shadows && seen.get(&h).is_some_and(|list| list.iter().any(|&at| matches!(&out[at].0, Source::Inline(t) if *t == text)));
+            if !repeat && (distinct >= max_sources || bytes.saturating_add(size) > max_bytes) {
+                (over, dropped) = (true, dropped + 1);
+                continue;
+            }
+            if !repeat {
+                bytes += size;
+                distinct += 1;
+                if shadows {
+                    seen.entry(h).or_default().push(out.len());
+                }
+            }
             out.push((Source::Inline(text), el));
         } else if let Some(rel) = attr(el, rel) {
             let has = |word: &str| rel.split_ascii_whitespace().any(|w| w.eq_ignore_ascii_case(word));
             if let (true, false, Some(h)) = (has("stylesheet"), has("alternate") || attr(el, disabled).is_some(), attr(el, href)) {
-                bytes = bytes.saturating_add(h.len());
-                over = out.len() >= max_sources || bytes > max_bytes;
-                if !over {
+                let repeat = shadows && links.contains(h);
+                if !repeat {
+                    bytes = bytes.saturating_add(h.len());
+                }
+                over = out.len() >= max_occurrences || !repeat && (distinct >= max_sources || bytes > max_bytes);
+                if over {
+                    dropped += 1;
+                } else {
+                    if !repeat {
+                        distinct += 1;
+                    }
+                    if shadows {
+                        links.insert(h);
+                    }
                     out.push((Source::Link(h.to_string()), el));
                 }
             }
         }
     }
-    out
+    (out, dropped)
 }
 
 /// Call `f` for each node of the tree, in the order of the page. A loop with a stack. With `shadows`, the shadow tree of a host comes
@@ -4278,6 +4386,9 @@ mod index_tests;
 
 #[cfg(test)]
 mod generated_tests;
+
+#[cfg(test)]
+mod revert_layer_tests;
 
 #[cfg(test)]
 mod tests {

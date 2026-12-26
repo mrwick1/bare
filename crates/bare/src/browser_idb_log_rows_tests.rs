@@ -32,8 +32,9 @@ type Step = (String, usize, usize);
 fn session(d: &Path, srcs: &[&str]) -> Vec<Step> {
     let (d, srcs): (PathBuf, Vec<String>) = (d.to_path_buf(), srcs.iter().map(|s| s.to_string()).collect());
     big(move || {
-        let store = WebStorage::default();
-        let saver = Saver::new(Profile::open(&d).unwrap(), store.clone());
+        let profile = Profile::open(&d).unwrap();
+        let store = profile.storage().unwrap();
+        let saver = Saver::new(profile, store.clone());
         let mut b = Browser::new(tree::parse("<body></body>"), BrowserLimits::default(), EvalLimits { max_steps: 200_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
         b.use_virtual_clock_at(1000.0).unwrap();
         b.set_document_url("https://web.example/").unwrap();

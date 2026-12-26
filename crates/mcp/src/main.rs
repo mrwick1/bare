@@ -6,6 +6,9 @@
 //! - `run_steps`: run a whole step file and give its report.
 //! - `run_suite`: run a directory of step files with one shared login in K worker processes (`bare-drive --suite`) and give a short summary.
 //! - `ensure_session`, `save_state`: a logged-in live page from a saved session (in memory by default), or a new login when it is no longer valid.
+//! - `profiles`: the disk profiles with their sites and the sessions that use each. Several sessions of this server may use one profile at once;
+//!   `open state=` with no profile and `ensure_session` run in memory; `open state=` with a profile that another session uses fails, as does `storage action=clear`
+//!   of `local` or `cookies` (`profile_mode=memory` is the way out).
 //! - `open`, `step`, `close`: a live session. `open profile=NAME` keeps its cookies and `localStorage` on disk (`bare::profile`); the
 //!   default is the profile `default`, or memory when another process holds it. `open profile_mode=memory` is a clean session with no profile. `open` loads a page, each `step` call runs more step lines on the same page, and `close`
 //!   ends it. Each call gives the report of its own steps only, so the server keeps no old records.
@@ -16,11 +19,15 @@
 //! lines from `process.stdin` and writes `JSON.stringify(reply)` lines to `process.stdout`.
 #![recursion_limit = "256"]
 
+mod client;
 mod devices;
 mod emulation;
+mod host;
 mod metrics;
 mod recovery;
 mod scratch;
+#[cfg(test)]
+mod client_tests;
 
 #[cfg(all(feature = "jemalloc", target_os = "linux"))]
 #[global_allocator]
@@ -33,6 +40,7 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 static MALLOC_CONF: &[u8; 26] = b"narenas:2,tcache_max:1024\0";
 
 use bare_drive::{DownloadState, Downloads};
+use host::{Host, ProfileUse, profile_users};
 use recovery::Failure;
 use bare_drive::locate::{Locator, Text};
 use bare_drive::run::{Event, Options, Redactor, Report, Session, StorageState, cancelled, set_cancel};
@@ -40,7 +48,6 @@ use bare_drive::snap::{self, Mode};
 use bare_drive::steps;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
 mod ranking;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -70,6 +77,8 @@ struct Live {
     profile: String,
     /// The last full `snapshot` reply: the arguments, the document and a hash of the text without the rev line.
     last_snap: Option<(String, String, u64)>,
+    /// The claim of this session on its disk profile. The tabs that it opened share it: it ends with the last of them.
+    uses: Option<Arc<ProfileUse>>,
 }
 
 /// What is known independently of the text receipt, including errors after dispatch.
@@ -91,14 +100,21 @@ struct Server {
     queue: Weak<SyncSender<Job>>,
 }
 
-/// What every thread shares. No lock is held while a page runs: each lock guards a short read or write of a map.
+/// What the threads of one client share. No lock is held while a page runs: each lock guards a short read or write of a map. What all clients
+/// of the process share is in `host` (`Host`).
 struct Shared {
+    /// What all clients of this process share: the network client.
+    host: Arc<Host>,
+    /// The tag of this client in its temp folders: empty for the one client of a stdio server, `<n>-` for client n of a host.
+    tag: String,
+    /// The working folder of the agent. Each thread of this client enters it (`enter_folder`). `None`: the folder of the process.
+    cwd: Option<std::path::PathBuf>,
+    /// `BARE_MCP_SNAPSHOT_MODE=all` for this client: the default mode of `snapshot`.
+    snapshot_all: bool,
     /// Saved sessions by name: cookies and storage, in this process only. A file is written only when a call gives `file`.
     saved: Mutex<HashMap<String, StorageState>>,
-    /// A counter for the capture folders of this process.
+    /// A counter for the capture folders of this client.
     runs: AtomicU32,
-    /// The network client that every `open` forks (see `start`): the connections and the reply cache outlive a session.
-    net: Mutex<bare_net::http::Client>,
     /// The writer thread: one complete JSON line at a time.
     out: mpsc::Sender<Out>,
     /// The session workers by name. The only holders of a queue sender, so removing a slot closes its queue.
@@ -113,7 +129,8 @@ struct Shared {
 }
 
 enum Out {
-    Line(String),
+    /// One reply or notification: `id` is the request id as JSON text (empty for a notification), `text` the JSON line.
+    Line { id: String, text: String },
     /// Answer when every line before is written.
     Flush(mpsc::Sender<()>),
 }
@@ -202,63 +219,45 @@ fn main() {
     }
     bare_net::parallel::limit_malloc_arenas(false);
     scratch::remove_stale();
-    // This thread only reads requests and routes them (`Shared::handle_line`), so `ping`, `tools/list` and `notifications/cancelled` are
-    // answered while pages work. A thread writes the replies, one whole line at a time. Each live session has a thread of its own that runs
-    // its calls in order and its page between calls (#471): timers, replies and the requests that they start, as in a browser tab. A page
-    // with work due now runs again after 1 ms at the earliest, so it does not spin a core.
-    let (otx, orx) = mpsc::channel::<Out>();
-    let (itx, irx) = mpsc::channel::<Input>();
-    let gone = itx.clone();
-    std::thread::spawn(move || {
-        let mut out = std::io::stdout().lock();
-        for m in orx {
-            match m {
-                Out::Line(l) => {
-                    if writeln!(out, "{l}").and_then(|_| out.flush()).is_err() {
-                        let _ = gone.send(Input::WriterGone);
-                        return;
-                    }
-                }
-                Out::Flush(ack) => {
-                    let _ = ack.send(());
-                }
-            }
-        }
-    });
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            match line {
-                Ok(l) => {
-                    if itx.send(Input::Line(l)).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = itx.send(Input::Eof);
-    });
-    let shared = Arc::new(Shared {
-        saved: Mutex::new(HashMap::new()),
-        runs: AtomicU32::new(0),
-        net: Mutex::new(bare_net::http::Client::new()),
-        out: otx,
-        sessions: Mutex::new(HashMap::new()),
-        inflight: Mutex::new(HashMap::new()),
-        all_tools: AtomicBool::new(std::env::var_os("BARE_MCP_TOOLS").is_some_and(|v| v == "all")),
-        threads: Mutex::new(Vec::new()),
-        closing: AtomicBool::new(false),
-    });
-    while let Ok(Input::Line(line)) = irx.recv() {
-        shared.handle_line(&line);
-    }
-    shared.shutdown();
-    scratch::remove_own();
+    client::serve(Host::new(), std::io::BufReader::new(std::io::stdin()), std::io::stdout(), client::ClientOpts::from_env());
 }
 
 impl Shared {
+    /// The state of a new client. `out` takes the lines to write.
+    fn new(host: Arc<Host>, out: mpsc::Sender<Out>, opts: &client::ClientOpts) -> Shared {
+        Shared {
+            host,
+            tag: opts.tag.clone(),
+            cwd: opts.cwd.clone(),
+            snapshot_all: opts.snapshot_all,
+            saved: Mutex::new(HashMap::new()),
+            runs: AtomicU32::new(0),
+            out,
+            sessions: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+            all_tools: AtomicBool::new(opts.all_tools),
+            threads: Mutex::new(Vec::new()),
+            closing: AtomicBool::new(false),
+        }
+    }
+
     fn send(&self, v: Value) {
-        let _ = self.out.send(Out::Line(v.to_string()));
+        let id = v.get("id").map(Value::to_string).unwrap_or_default();
+        let _ = self.out.send(Out::Line { id, text: v.to_string() });
+    }
+
+    /// A path in the temp folder that belongs to this client: `bare-mcp-<pid>-<tag><what>`.
+    fn tmp(&self, what: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("bare-mcp-{}-{}{what}", std::process::id(), self.tag))
+    }
+
+    /// Make the working folder of this thread the folder of the agent. A thread of a session or of a one-shot call does this first.
+    fn enter_folder(&self) {
+        if let Some(dir) = &self.cwd
+            && let Err(e) = bare_os::ipc::own_folder(dir)
+        {
+            eprintln!("bare-mcp: cannot enter the working folder {}: {e}", dir.display());
+        }
     }
 
     /// Read one line of input. A request gets one reply, except a cancelled one (see `finish`); a notification gets none.
@@ -320,7 +319,7 @@ impl Shared {
             return self.finish(job, result);
         }
         match tool.as_str() {
-            "run_steps" | "run_suite" | "sessions" => self.oneshot(job),
+            "run_steps" | "run_suite" | "sessions" | "profiles" => self.oneshot(job),
             _ => self.route(job),
         }
     }
@@ -449,6 +448,7 @@ impl Shared {
         let moved = slot.clone();
         match std::thread::Builder::new().name("bare-mcp call".into()).spawn(move || {
             if let Some(job) = lock(&moved).take() {
+                sh.enter_folder();
                 Server { shared: sh, live: HashMap::new(), queue: Weak::new() }.run_job(job, None);
             }
         }) {
@@ -540,6 +540,7 @@ impl Shared {
 /// The thread of one live session: it runs the calls of its queue in order, and the page between calls. It ends when its session is gone
 /// (`close`, or a failed open) or when the queue closes. A tab starts with `tab`: it opens its page first and reports to its opener.
 fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<SyncSender<Job>>, url: Arc<Mutex<String>>, busy: Arc<AtomicUsize>, tab: Option<Tab>) {
+    shared.enter_folder();
     bare_drive::run::enable_popup_callbacks();
     let mut server = Server { shared: shared.clone(), live: HashMap::new(), queue };
     if let Some(t) = tab {
@@ -586,6 +587,9 @@ struct Tab {
     red: Redactor,
     vars: HashMap<String, String>,
     state: Option<StorageState>,
+    /// The profile of the opener, as `sessions` shows it, and the claim on it.
+    profile: String,
+    uses: Option<Arc<ProfileUse>>,
     url: String,
     opener: Option<bare_drive::run::PopupOpener>,
     done: mpsc::Sender<Result<(), String>>,
@@ -685,6 +689,7 @@ impl Server {
             "emulate" => self.emulate(&args).map_err(Failure::from),
             "diagnose" => self.diagnose(&args).map_err(Failure::from),
             "sessions" => Ok(self.sessions()),
+            "profiles" => Ok(profiles()),
             "sessions_probe" => self.live_mut(&args).and_then(|l| l.session.collect()).and_then(|_| self.late(&args)).map_err(Failure::from),
             "storage" => self.storage(&args).map_err(Failure::from),
             "screenshot" => return self.screenshot(&args).unwrap_or_else(|e| fail(Failure::from(e), &red)),
@@ -750,7 +755,7 @@ impl Server {
             Some(w) => Some(w.as_u64().filter(|&n| n > 0).ok_or("workers: a number over 0, or \"auto\"")? as usize),
         };
         let num = |k: &str| args.get(k).and_then(Value::as_u64);
-        let out = std::env::temp_dir().join(format!("bare-mcp-{}-{}", std::process::id(), self.shared.run_no()));
+        let out = self.shared.tmp(&self.shared.run_no().to_string());
         let mut pass: Vec<String> = vec!["--out".into(), out.display().to_string(), "--var".into(), format!("STATE={}", out.join("state.json").display())];
         pass.extend(["--size".into(), format!("{}x{}", num("width").unwrap_or(1280), num("height").unwrap_or(800)), "--timeout".into(), num("timeout_ms").unwrap_or(10_000).to_string()]);
         if let Some(v) = args.get("vars").and_then(Value::as_object) {
@@ -800,15 +805,16 @@ impl Server {
             },
             None => None,
         };
+        let saved = state.is_some();
         // The JSON step report only on request: on a large site it has tens of thousands of characters (#398).
         if args.get("report").and_then(Value::as_bool) == Some(true) {
-            let (rep, failure) = self.start(args, url, state)?;
+            let (rep, failure) = self.start(args, url, state, saved)?;
             self.arm(args)?;
             return if failure.is_none() { Ok(rep) } else { Err(rep) };
         }
         let mut a = args.clone();
         a["compact"] = json!(true);
-        let (rep, failure) = self.start(&a, url, state)?;
+        let (rep, failure) = self.start(&a, url, state, saved)?;
         let rep = rep + &self.state_line(args);
         if failure.is_some() {
             return Err(rep);
@@ -825,13 +831,16 @@ impl Server {
 
     /// Start a live session on URL, from a saved session or with an empty profile. One live session at a time: this ends the old one
     /// (and closes its window). Gives the report of the open step and its typed failure, if any.
-    fn start(&mut self, args: &Value, url: &str, state: Option<StorageState>) -> Result<(String, Option<Failure>), String> {
+    fn start(&mut self, args: &Value, url: &str, state: Option<StorageState>, saved: bool) -> Result<(String, Option<Failure>), String> {
         let name = session_name(args);
         let _ = self.close(args);
         let (opt, red, vars) = self.options(args)?;
         // The old session of this name ended above, so its profile is free again.
         let named = args.get("profile").and_then(Value::as_str);
-        let (profile, note) = match args.get("profile_mode").and_then(Value::as_str) {
+        let mode = args.get("profile_mode").and_then(Value::as_str);
+        // A saved state or a login replaces tokens: with no profile named, such a session is in memory and never touches `default`.
+        let (profile, mut note) = match mode {
+            None if saved && named.is_none() => (None, "profile memory (nothing saved)".to_string()),
             // A locked profile: the agent needs the way out, not only the holder.
             None | Some("disk") => bare_drive::profile::Profile::choose(named)
                 .map_err(|e| if e.contains(" is in use ") { e + ": close the session that holds it (sessions lists them), open another profile, or use profile_mode memory" } else { e })?,
@@ -839,15 +848,29 @@ impl Server {
             Some("memory") => (None, "profile memory (nothing saved)".to_string()),
             Some(other) => return Err(format!("profile_mode {other:?}: allowed values are disk and memory")),
         };
+        let named_note = note.clone();
+        let mut uses = None;
+        if let Some(p) = &profile {
+            // A saved state would replace the live tokens of the session that holds the profile.
+            let Ok((claim, others)) = ProfileUse::take(p.dir(), saved && named.is_some()) else {
+                return Err(format!("{note}: another session uses this profile, and a saved state would replace its tokens: open it with profile_mode=memory, or close the other session"));
+            };
+            uses = Some(Arc::new(claim));
+            if others > 0 {
+                note += &format!(" (shared with {others} {})", if others == 1 { "session" } else { "sessions" });
+            } else if std::fs::read_dir(p.dir()).is_ok_and(|d| d.flatten().all(|e| e.file_name() == "profile.lock")) {
+                note += " (new, empty)";
+            }
+        }
         // One client for the server: a script or a style sheet that an earlier `open` loaded is in its reply cache, and its connections stay
         // open. `fresh` gives this open a clean client. Cookies and storage are the document's own either way.
-        let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { lock(&self.shared.net).fork() };
+        let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { lock(&self.shared.host.net).fork() };
         let mut session = Session::with_client(&opt, net);
         session.ready_wait = true;
         let (emu, _) = emulation::from_args(args, Default::default(), opt.size)?;
         session.set_emulation(Some(emu))?;
         self.wake_on_done(&mut session);
-        let dir = args.get("downloads_dir").and_then(Value::as_str).map_or_else(|| std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())), std::path::PathBuf::from);
+        let dir = args.get("downloads_dir").and_then(Value::as_str).map_or_else(|| self.shared.tmp("downloads"), std::path::PathBuf::from);
         let dl = Downloads::new(dir);
         session.set_downloads(dl.clone());
         let mut base = std::collections::HashSet::new();
@@ -857,11 +880,11 @@ impl Server {
             session.preload(st);
         }
         if let Some(p) = profile {
-            p.load().iter().flat_map(|st| &st.cookies).for_each(|c| _ = keep(c));
+            p.cookies().iter().for_each(|c| _ = keep(c));
             session.use_profile(p);
         }
-        let profile = if note.starts_with("profile ") && !note.contains(" not used") { note.clone() } else { "in memory".into() };
-        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base, profile, last_snap: None });
+        let profile = if note.starts_with("profile ") && !note.contains(" not used") { named_note } else { "in memory".into() };
+        self.live.insert(name, Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base, profile, last_snap: None, uses });
         let (mut rep, ok, failure) = self.run_live_typed(args, &format!("open {}", step_url(url)))?;
         // A redirect to another address: the agent must see where the page really is.
         let end = self.live_mut(args)?.session.url().unwrap_or_default();
@@ -932,7 +955,7 @@ impl Server {
         };
         let had = found.is_some();
         if had {
-            let (_, open_failure) = self.start(args, url, found)?;
+            let (_, open_failure) = self.start(args, url, found, true)?;
             if expired.is_some() && let Some(failure) = open_failure {
                 return Err(failure);
             }
@@ -947,7 +970,7 @@ impl Server {
             }
         }
         // The open of a profile with no state, then the login and the check; a failure gives the report of the failing step.
-        let (r, failure) = self.start(args, url, None)?;
+        let (r, failure) = self.start(args, url, None, true)?;
         if failure.is_some() {
             return Err(r.into());
         }
@@ -1153,9 +1176,8 @@ impl Server {
     /// With `diff`: only what changed since the last snapshot, and its parents.
     fn snapshot_diff(&mut self, args: &Value, diff: bool, summarize: bool, card: bool) -> Result<(String, Option<snap::Changes>), String> {
         if cancelled() { return Err("cancelled".into()); }
-        // A `mode` in the call wins; else BARE_MCP_SNAPSHOT_MODE (read once) sets the default for the run.
-        static DEFAULT_MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let all = *DEFAULT_MODE.get_or_init(|| std::env::var("BARE_MCP_SNAPSHOT_MODE").is_ok_and(|v| v == "all"));
+        // A `mode` in the call wins; else BARE_MCP_SNAPSHOT_MODE of this client (read at its start) sets the default.
+        let all = self.shared.snapshot_all;
         let mode = match args.get("mode").and_then(Value::as_str) {
             Some("all") => Mode::All,
             Some(_) => Mode::Interactive,
@@ -1875,10 +1897,11 @@ impl Server {
         let base = from.split('~').next().unwrap_or(from);
         let l = self.live.get_mut(from).ok_or("the opener is gone")?;
         let (size, timeout, window, red, vars, state) = (l.opt.size, l.opt.timeout, l.opt.window, l.red.clone(), l.vars.clone(), l.session.tab_state());
+        let (profile, uses) = (l.profile.clone(), l.uses.clone());
         let (mut opt, _, _) = self.options(&json!({"width": size.0, "height": size.1, "timeout_ms": timeout.as_millis() as u64, "window": window}))?;
         opt.progress = false;
         let (done, wait) = mpsc::channel();
-        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, url: url.to_string(), opener, done })?;
+        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, profile, uses, url: url.to_string(), opener, done })?;
         loop {
             if cancelled() {
                 return Err("cancelled".into());
@@ -1894,7 +1917,7 @@ impl Server {
 
     /// The first load of a tab, on its own thread. Gives the result for the opener, and where to send it. A failed load leaves no session.
     fn begin_tab(&mut self, name: &str, t: Tab) -> (mpsc::Sender<Result<(), String>>, Result<(), String>) {
-        let Tab { opt, red, vars, state, url, opener, done } = t;
+        let Tab { opt, red, vars, state, profile, uses, url, opener, done } = t;
         let mut session = Session::new(&opt);
         if let Some(opener) = opener {
             session.set_popup_opener(opener);
@@ -1904,9 +1927,9 @@ impl Server {
         }
         session.ready_wait = true;
         self.wake_on_done(&mut session);
-        let dl = Downloads::new(std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())));
+        let dl = Downloads::new(self.shared.tmp("downloads"));
         session.set_downloads(dl.clone());
-        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into(), last_snap: None });
+        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile, last_snap: None, uses });
         let args = json!({"session": name, "compact": true});
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
@@ -1932,6 +1955,10 @@ impl Server {
         }
         let cap = |v: &str| if v.chars().count() > 300 { format!("{}...", v.chars().take(300).collect::<String>()) } else { v.to_string() };
         let live = self.live_mut(args)?;
+        // A clear removes logins that the other sessions of the profile use too.
+        if action == "clear" && area != "session" && let Some(u) = &live.uses && profile_users(&u.0) > 1 {
+            return Err(format!("another session uses this profile: clearing {area} would remove its tokens too. Use profile_mode=memory for a session that clears. area=session is allowed"));
+        }
         let out = match (area, action) {
             ("cookies", "get") => {
                 let st = live.session.export_state().ok_or("the page has no session")?;
@@ -1980,7 +2007,7 @@ impl Server {
         let full = args.get("full_page").and_then(Value::as_bool) == Some(true);
         let inline = args.get("inline").and_then(Value::as_bool) == Some(true);
         let run = self.shared.run_no();
-        let dir = std::env::temp_dir().join(format!("bare-mcp-{}-shots", std::process::id()));
+        let dir = self.shared.tmp("shots");
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = match args.get("path").and_then(Value::as_str) {
             Some(p) => std::path::PathBuf::from(p),
@@ -2006,7 +2033,7 @@ impl Server {
         if size.0 == 0 || size.1 == 0 {
             return Err("width and height must be over 0".into());
         }
-        let out = std::env::temp_dir().join(format!("bare-mcp-{}-{}", std::process::id(), self.shared.run_no()));
+        let out = self.shared.tmp(&self.shared.run_no().to_string());
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         let opt = Options {
             size,
@@ -2054,9 +2081,34 @@ fn with_out(mut json: String, opt: &Options, end: bool) -> String {
     json
 }
 
+/// The disk profiles of this machine: name, the sites with a live cookie, the last use, and the sessions of this process that use it.
+/// It reads files only: no lock, no new directory, no cookie name or value.
+fn profiles() -> String {
+    let list = bare_drive::profile::list();
+    if list.is_empty() {
+        return "no profiles".into();
+    }
+    let now = std::time::SystemTime::now();
+    let mut out: Vec<String> = list.iter().map(|(name, dir)| match bare_drive::profile::summarize(dir) {
+        Err(e) => format!("{name}: error: {e}"),
+        Ok(s) => {
+            let last = s.last_use.and_then(|t| now.duration_since(t).ok()).map_or("unknown".to_string(), |d| match d.as_secs() {
+                0..=119 => "just now".into(),
+                120..=7199 => format!("{} min ago", d.as_secs() / 60),
+                7200..=172_799 => format!("{} h ago", d.as_secs() / 3600),
+                n => format!("{} days ago", n / 86400),
+            });
+            let sites = if s.sites.is_empty() { "no sites with a cookie".to_string() } else { format!("sites {}", s.sites.join(", ")) };
+            format!("{name}: {sites}; last use {last}; sessions here: {}", profile_users(dir))
+        }
+    }).collect();
+    out.push("A site with a cookie is not proof of a valid login: the site may have ended the login.".into());
+    out.join("\n")
+}
+
 /// The tools that `tools/list` shows until `more_tools` runs (or with `BARE_MCP_TOOLS=all`): those an agent uses on most pages. A host
 /// sends the whole list to the model with each request, so the other tools wait behind `more_tools`. Every tool can be called by name.
-const CORE: [&str; 12] = ["open", "step", "save_state", "ensure_session", "close", "snapshot", "act", "find", "read", "links", "eval", "downloads"];
+const CORE: [&str; 13] = ["open", "step", "save_state", "ensure_session", "close", "snapshot", "act", "find", "read", "links", "eval", "downloads", "profiles"];
 
 /// The tool list, built once on the first call and kept: like a module-level `const` that is computed lazily in JS.
 fn tool_list() -> &'static Value {
@@ -2342,8 +2394,8 @@ fn tools() -> Value {
         },
         {
             "name": "open",
-            "description": "Start a live session: load URL: http(s), about:blank, data: (write %23 for #) or file: (needs --file-root or BARE_FILE_ROOT on the server). A new open starts a new session with only its own options; the old one ends. Emulation options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals). Returns a receipt: ok or the failure, time, script errors, failed requests.",
-            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (file: needs --file-root or BARE_FILE_ROOT)."}, "profile": {"type": "string", "description": "Profile name or path. Default: default."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: nothing read or saved."}, "state": {"type": "string", "description": "Saved session name to start from."}, "file": {"type": "string", "description": "With state: read the session from this file."}, "snapshot": {"type": "boolean", "description": "Add the snapshot after the receipt."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "report": {"type": "boolean", "description": "The full JSON report instead of the receipt."}, "fresh": {"type": "boolean", "description": "No cache or connections from earlier opens."}})), &["url"]),
+            "description": "Start a live session: load URL: http(s), about:blank, data: (write %23 for #) or file: (needs --file-root or BARE_FILE_ROOT on the server). A new open starts a new session with only its own options; the old one ends. state= with no profile: memory. Emulation options (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals). Returns a receipt: ok or the failure, time, script errors, failed requests.",
+            "inputSchema": with(extend(emulation::schema(), json!({"url": {"type": "string", "description": "http(s), about:blank, data: or file: (needs BARE_FILE_ROOT)."}, "profile": {"type": "string", "description": "Name or path. Default: default."}, "profile_mode": {"type": "string", "enum": ["disk", "memory"], "description": "memory: nothing read or saved."}, "state": {"type": "string", "description": "Saved session to start from."}, "file": {"type": "string", "description": "With state: read it from this file."}, "snapshot": {"type": "boolean", "description": "Add the snapshot."}, "on_nav": {"type": "string", "enum": ["card", "outline"], "description": "On a new document: card (default) or outline."}, "report": {"type": "boolean", "description": "Full JSON report, not a receipt."}, "fresh": {"type": "boolean", "description": "No cache or connections from earlier opens."}})), &["url"]),
         },
         {
             "name": "step",
@@ -2357,7 +2409,7 @@ fn tools() -> Value {
         },
         {
             "name": "ensure_session",
-            "description": "Get a logged-in live page. Restores the session saved under name (memory, else file), opens url and runs check. If none is saved or check fails, opens url with an empty profile, runs login, runs check, and saves the session. With expired, a failed restored check must also pass those steps before login runs. The page stays open: go on with step. Returns session: restored, created or recreated. Use ${NAME} with secrets_file for credentials.",
+            "description": "Get a logged-in live page. Restores the session saved under name (memory, else file), opens url and runs check. If none is saved or check fails, opens url with an empty session, runs login, runs check, and saves the session. With expired, a failed restored check must also pass those steps before login. The page stays open: go on with step. Returns session: restored, created or recreated. Use ${NAME} with secrets_file for credentials.",
             "inputSchema": with(json!({
                 "name": {"type": "string"},
                 "url": {"type": "string", "description": "The page to open."},
@@ -2427,7 +2479,7 @@ fn tools() -> Value {
         },
         {
             "name": "emulate",
-            "description": "Change the device of the live session: the emulation fields of open (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals) and the size (width, height). Fields you leave out stay; null clears one; reset clears all first. If the reply names user_agent, is_mobile or has_touch in reload_to_apply, reload the page. A new open does not keep it.",
+            "description": "Change the device of the live session: the emulation fields of open (device, color_scheme, reduced_motion, user_agent, device_scale_factor, is_mobile, has_touch, locale, timezone, geolocation, geolocation_permission, vitals) and the size (width, height). Fields you leave out stay; null clears one; reset clears all first. If the reply has reload_to_apply, reload the page. A new open does not keep it.",
             "inputSchema": {"type": "object", "properties": extend(emulation::emulate_schema(), json!({"session": S})).as_object().expect("object").clone()},
         },
         {
@@ -2459,6 +2511,11 @@ fn tools() -> Value {
             "name": "downloads",
             "description": "The files the live session downloaded: #number, path, size, type, source URL, or queued, running, paused, failed or cancelled. A download does not replace the page. op: cancel removes the file; limit takes bytes_per_second (0 or absent: none); id = the #number. Only a server that allows ranges lets a download pause.",
             "inputSchema": {"type": "object", "properties": {"session": S, "op": {"type": "string", "enum": ["list", "pause", "resume", "cancel", "limit"]}, "id": {"type": "integer"}, "bytes_per_second": {"type": "integer"}}},
+        },
+        {
+            "name": "profiles",
+            "description": "Disk profiles: name, sites with a live cookie, last use, sessions.",
+            "inputSchema": {"type": "object", "properties": {}},
         },
         {
             "name": "sessions",
@@ -2502,12 +2559,7 @@ mod dispatch_tests {
 
     pub(super) fn test_shared() -> Arc<Shared> {
         let (out, _output) = mpsc::channel();
-        Arc::new(Shared {
-            saved: Mutex::new(HashMap::new()), runs: AtomicU32::new(0),
-            net: Mutex::new(bare_net::http::Client::new()), out,
-            sessions: Mutex::new(HashMap::new()), inflight: Mutex::new(HashMap::new()), all_tools: AtomicBool::new(false),
-            threads: Mutex::new(Vec::new()), closing: AtomicBool::new(false),
-        })
+        Arc::new(Shared::new(Host::new(), out, &client::ClientOpts::default()))
     }
 
     #[test]
@@ -2543,7 +2595,7 @@ mod dispatch_tests {
         let opt = Options { size: (1280, 800), timeout: Duration::from_secs(1), out: None, window: false, progress: false };
         let session = Session::new(&opt);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-cancel-unit-{}", std::process::id())));
-        let live = Live { last_snap: None, ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into() };
+        let live = Live { last_snap: None, ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into(), uses: None };
         let mut server = Server { shared: test_shared(), live: HashMap::from([("main".into(), live)]), queue: Weak::new() };
         set_cancel(Some(Arc::new(AtomicBool::new(true))));
         let result = server.run_live_typed(&json!({}), "cookie set should_not_run yes");
