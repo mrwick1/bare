@@ -226,6 +226,8 @@ mod browser_streams_shim_tests;
 #[cfg(test)]
 mod browser_streams_strategy_tests;
 #[cfg(test)]
+mod browser_streams_closed_tests;
+#[cfg(test)]
 mod browser_datatransfer_tests;
 #[cfg(test)]
 mod browser_clipboard_keys_tests;

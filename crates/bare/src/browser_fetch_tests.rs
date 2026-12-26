@@ -395,7 +395,6 @@ fn response_constructor_request_and_clone() {
             ("fetch('/x', {method:'patch'})", "fetch method other than GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS"),
             ("new Request('/x').body", "Request.body (a request body stream)"),
             ("new Response('x').body.tee()", "ReadableStream tee and async iteration"),
-            ("new Response('x').body.getReader().closed", "ReadableStreamDefaultReader.closed"),
             ("new Response('x').body.getReader({mode: 'byob'})", "ReadableStream BYOB reader"),
         ] {
             // Stream gates are fatal for that layer. Check each independent gate in its own realm.
@@ -519,7 +518,7 @@ fn failures_are_type_errors_with_fixed_text_and_clean_diagnostics() {
         let srv = serve(|r| match r.path.as_str() {
             p if p.starts_with("/truncated") => Reply { raw: b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec(), close: true },
             p if p.starts_with("/garbage") => Reply { raw: b"not http\r\n\r\n".to_vec(), close: true },
-            p if p.starts_with("/gzip") => reply(200, &[("Content-Encoding", "zstd")], b"\x1f\x8b"),
+            p if p.starts_with("/gzip") => reply(200, &[("Content-Encoding", "compress")], b"\x1f\x8b"),
             p if p.starts_with("/loop") => reply(302, &[("Location", "/loop?token=SECRET-QUERY")], b""),
             p if p.starts_with("/chunk") => Reply { raw: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".to_vec(), close: true },
             p if p.starts_with("/err") => reply(302, &[("Location", "/ok")], b""),
