@@ -64,6 +64,8 @@ pub enum Source {
 
 /// The ticks of a page with a playing video: about 120 per second, so a frame shows within 8 ms of its time.
 const VIDEO_TICK: Duration = Duration::from_millis(8);
+/// The ticks of a page with a running animation.
+const MOTION_TICK: Duration = Duration::from_millis(16);
 
 impl Source {
     pub(crate) fn browser(&mut self) -> Option<&mut AnyBrowser> {
@@ -163,6 +165,8 @@ pub struct Page {
     pub force_aria: bool,
     /// The hook of `wake_on_done`: a wake tells the loop that a job ended.
     woken: Option<bare_net::parallel::EndHook>,
+    /// A window shows the page: a running animation makes a frame every `MOTION_TICK`. Else a frame shows the animations when one is asked for.
+    pub(crate) moving: bool,
     /// Saves the cookies and `localStorage` of the session to a profile (`open_in_with`): in `tick`, and when the page drops.
     pub(crate) saver: Option<crate::profile::Saver>,
     pub(crate) started: Instant,
@@ -225,6 +229,8 @@ struct Field {
     clip: IRect,
     m: Metrics,
     color: u32,
+    /// `caret-color`.
+    caret: u32,
     /// What is drawn: the value, or bullets for a password.
     text: String,
     scroll: f32,
@@ -332,7 +338,7 @@ fn field(f: &Frame, doc: &Document, n: NodeId, frag: &Fragment, text: &str, focu
     let shown = if !area && input_kind(doc, n) == "password" { "•".repeat(text.chars().count()) } else { text.to_string() };
     let scroll = focus_end.filter(|_| !area).map_or(0.0, |e| (x_of(&shown, e, &m) - w + 1.0).max(0.0));
     let clip = IRect { x0: x.floor() as i32, y0: y0.floor() as i32, x1: (x + w).ceil() as i32, y1: (y0 + h).ceil() as i32 };
-    Some(Field { x, baseline, clip, m, color: argb(style.color(Property::TextColor)), text: shown, scroll, area, w, h })
+    Some(Field { x, baseline, clip, m, color: argb(style.color(Property::TextColor)), caret: bare_paint::display::caret_color(style), text: shown, scroll, area, w, h })
 }
 
 /// Move the geometry of field `n` to where it is drawn now: the page and the scroll containers around it have offsets, and
@@ -474,6 +480,7 @@ impl Page {
             quiet: false,
             force_aria: false,
             woken: None,
+            moving: false,
             saver: None,
             started: bare_net::vclock::instant(),
             first_frame: None,
@@ -854,6 +861,11 @@ impl Page {
     pub fn frame_now(&mut self) -> Option<&Frame> {
         let _caller = crate::force::tag_at(std::panic::Location::caller());
         crate::force::frame(self.frame.is_none() || self.stale);
+        let window = self.moving;
+        if let Some(b) = self.browser() {
+            // What an animation shows now is a change of the page.
+            self.stale |= b.motion_step(window);
+        }
         if self.frame.is_none() || self.stale {
             self.stale = false;
             self.built = false;
@@ -974,6 +986,13 @@ impl Page {
         // A change of the profile that waits for its second is due work too, so an idle loop calls again.
         let due = self.saver.as_mut().and_then(|s| s.tick(bare_net::vclock::instant()));
         let next = if let (Some(n), Some(d)) = (next, due) { Some(n.min(d)) } else { next.or(due) };
+        let next = if self.moving && self.browser().is_some_and(|b| b.motion_step(true)) {
+            self.stale = true;
+            let at = bare_net::vclock::instant() + MOTION_TICK;
+            Some(next.map_or(at, |n| n.min(at)))
+        } else {
+            next
+        };
         let next = if playing { Some(next.map_or(Instant::now() + VIDEO_TICK, |n| n.min(Instant::now() + VIDEO_TICK))) } else { next };
         (ran || finished || frame, next)
     }
@@ -1633,7 +1652,7 @@ impl Page {
                 if lo < hi {
                     canvas.fill(IRect { x0: at(lo), y0: top, x1: at(hi), y1: top + line as i32 }.intersect(f.clip), 0xFFB3_D7FF);
                 } else if caret == Some(i) {
-                    canvas.fill(IRect { x0: at(s), y0: top, x1: at(s) + 1, y1: top + line as i32 }.intersect(f.clip), f.color);
+                    canvas.fill(IRect { x0: at(s), y0: top, x1: at(s) + 1, y1: top + line as i32 }.intersect(f.clip), f.caret);
                 }
             }
             bare_paint::text(canvas, glyphs, f.clip, f.x, baseline, f.m.size, f.color, f.m.face, (0.0, 0.0), text);
@@ -1654,7 +1673,7 @@ impl Page {
         bare_paint::text(canvas, glyphs, f.clip, x0, f.baseline, f.m.size, f.color, f.m.face, (0.0, 0.0), &f.text);
         if let Some((s, _, _)) = sel.filter(|s| s.0 == s.1) {
             let cx = (x0 + x_of(&f.text, s, &f.m)).round() as i32;
-            canvas.fill(IRect { x0: cx, y0: top, x1: cx + 1, y1: top + line as i32 }.intersect(f.clip), f.color);
+            canvas.fill(IRect { x0: cx, y0: top, x1: cx + 1, y1: top + line as i32 }.intersect(f.clip), f.caret);
         }
     }
 }

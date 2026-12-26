@@ -25,12 +25,16 @@
 //!   scrolled. The page's event is sent to the document and bubbles to the window; an element's does not bubble.
 //!
 //! Gates and differences (recorded, none is faked)
-//! - `position: sticky` is modelled (`bare_layout::sticky`): the reads below give the stuck place for the offsets of that moment. `scroll-behavior`, `scroll-snap` and `overscroll-behavior` are
-//!   ignored; every scroll is instant (Chrome animates a key scroll, then ends at the same place).
+//! - `position: sticky` is modelled (`bare_layout::sticky`): the reads below give the stuck place for the offsets of that moment. `scroll-snap`, `scroll-behavior`,
+//!   `scroll-padding` and `scroll-margin` are in `browser_scroll_snap.rs`. A scroll of the user is instant (Chrome animates a key scroll, then
+//!   ends at the same place).
 //! - `scrollWidth` and `scrollHeight` of an element that does not clip are its padding box (its overflow is not counted).
 //! - The keys scroll the page only, not the container that holds the focus. A script `focus()` does not scroll; Tab does.
 //! - `getBoundingClientRect` is a plain object with the eight fields, like `ResizeObserver` entries. Transforms are not in the engine.
 //! - `100vh` and `vw` use the window minus the bars; Chrome uses the window.
+
+#[path = "browser_scroll_snap.rs"]
+mod snap;
 
 use crate::eng::{Eng, Ops};
 use crate::browser::*;
@@ -76,6 +80,9 @@ struct Inner {
     key: Option<ScrollKey>,
     /// Counts the changes of an offset: a key for `IntersectionObserver` (`browser_intersection.rs`).
     epoch: u64,
+    /// The smooth scroll that runs, and whether a window shows the page (only then a scroll is smooth).
+    glide: Option<snap::Glide>,
+    window: bool,
 }
 
 #[derive(Default)]
@@ -169,8 +176,8 @@ impl Geo<'_> {
                 let (mx, my) = (moves(o.0, m.0, dx, u.0), moves(o.1, m.1, dy, u.1));
                 if mx || my {
                     let to = (if mx { (o.0 + dx).clamp(0.0, m.0) } else { o.0 }, if my { (o.1 + dy).clamp(0.0, m.1) } else { o.1 });
-                    s.nodes.insert(n, (round(to.0), round(to.1)));
-                    return true;
+                    s.nodes.insert(n, self.snap(Some(n), o, (round(to.0), round(to.1)), true));
+                    return s.of(n) != o;
                 }
             }
             cur = self.doc.parent(n);
@@ -180,13 +187,15 @@ impl Geo<'_> {
         if !(mx || my) {
             return false;
         }
+        let old = (s.x, s.y);
         if mx {
             s.x = round((s.x + dx).clamp(0.0, m.0));
         }
         if my {
             s.y = round((s.y + dy).clamp(0.0, m.1));
         }
-        true
+        (s.x, s.y) = self.snap(None, old, (s.x, s.y), true);
+        (s.x, s.y) != old
     }
 
     /// Scroll the page by a key. Gives whether it moved.
@@ -207,7 +216,7 @@ impl Geo<'_> {
             ScrollKey::Home => s.y = 0.0,
             ScrollKey::End => s.y = m.1,
         }
-        (s.x, s.y) = (s.x.clamp(0.0, m.0), s.y.clamp(0.0, m.1));
+        (s.x, s.y) = self.snap(None, (x, y), (s.x.clamp(0.0, m.0), s.y.clamp(0.0, m.1)), true);
         (s.x, s.y) != (x, y)
     }
 
@@ -273,7 +282,10 @@ impl Geo<'_> {
     pub fn reveal(&self, s: &mut Scroll, n: NodeId, ax: Align, ay: Align) -> bool {
         let Some(mut r) = self.box_of(n) else { return false };
         let (sx, sy) = self.stuck(s, n);
-        (r.x, r.y) = (r.x + sx, r.y + sy);
+        let m = self.margins(n);
+        r = Rect { x: r.x + sx - m[3], y: r.y + sy - m[0], w: r.w + m[1] + m[3], h: r.h + m[0] + m[2] };
+        // The focus and a driver want to see the box: it does not snap away.
+        let snaps = ay != Align::IfNeeded;
         let before = s.clone();
         let mut path = Vec::new();
         let mut cur = self.doc.parent(n);
@@ -288,19 +300,25 @@ impl Geo<'_> {
         for a in path {
             let area = self.areas.get(a).expect("listed");
             let (o, m, c) = (s.of(a), self.max_of(a), area.client());
+            let p = self.paddings(Some(a), c);
             let to = (
-                (align(r.x, r.w, area.pad.x + o.0, c.0, ax) - area.pad.x).clamp(0.0, m.0),
-                (align(r.y, r.h, area.pad.y + o.1, c.1, ay) - area.pad.y).clamp(0.0, m.1),
+                (align(r.x, r.w, area.pad.x + o.0 + p[3], c.0 - p[1] - p[3], ax) - area.pad.x - p[3]).clamp(0.0, m.0),
+                (align(r.y, r.h, area.pad.y + o.1 + p[0], c.1 - p[0] - p[2], ay) - area.pad.y - p[0]).clamp(0.0, m.1),
             );
             let to = (round(to.0), round(to.1));
+            let to = if snaps { self.snap(Some(a), o, to, false) } else { to };
             s.nodes.insert(a, to);
             // What the container moved is out of the way of the box for the next container.
             (r.x, r.y) = (r.x - (to.0 - o.0), r.y - (to.1 - o.1));
         }
         if !fixed {
             let (m, v) = (self.page_max(), self.view());
-            s.x = round(align(r.x, r.w, s.x, v.0, ax).clamp(0.0, m.0));
-            s.y = round(align(r.y, r.h, s.y, v.1, ay).clamp(0.0, m.1));
+            let (p, old) = (self.paddings(None, v), (s.x, s.y));
+            s.x = round((align(r.x, r.w, s.x + p[3], v.0 - p[1] - p[3], ax) - p[3]).clamp(0.0, m.0));
+            s.y = round((align(r.y, r.h, s.y + p[0], v.1 - p[0] - p[2], ay) - p[0]).clamp(0.0, m.1));
+            if snaps {
+                (s.x, s.y) = self.snap(None, old, (s.x, s.y), false);
+            }
         }
         s.nodes.retain(|_, o| *o != (0.0, 0.0));
         *s != before
@@ -401,7 +419,7 @@ impl<E: Eng> Dom<E> {
             let g = &self.geometry;
             let vp = self.plat.s.borrow().viewport;
             (g.probe.get().is_none() && !g.uncull.get())
-                .then(|| (Rc::as_ptr(styles) as usize, doc.revision(), doc.text_revision(), doc.len(), doc.user().revision, (vp.0.to_bits(), vp.1.to_bits())))
+                .then(|| (Rc::as_ptr(styles) as usize, doc.style_revision(), doc.text_revision(), doc.len(), doc.user().revision, (vp.0.to_bits(), vp.1.to_bits())))
         };
         if let Some(k) = key
             && let Some((c, lay)) = self.geometry.shared.borrow().as_ref()
@@ -534,7 +552,7 @@ impl<E: Eng> Dom<E> {
         };
         match target {
             Some(n) => {
-                if self.with_geo(it, |g, s| g.box_of(n).is_some() && { g.reveal(s, n, Align::Nearest, Align::Start); true })? {
+                if self.with_geo_smooth(it, None, |g, s| g.box_of(n).is_some() && { g.reveal(s, n, Align::Nearest, Align::Start); true })? {
                     return Ok(());
                 }
                 // An inline box that layout culled: its text rectangles, as `getBoundingClientRect` gives them. The page scrolls only.
@@ -598,16 +616,32 @@ fn target_of<'s, E: Eng>(s: &mut Sc<'s, E>, a: Args<'s>, cur: (f32, f32), by: bo
     Ok(if by { (cur.0 + pair.0, cur.1 + pair.1) } else { pair })
 }
 
+/// The `behavior` of the options of a scroll call: smooth, instant, or `None` for what the CSS says.
+fn behavior_of<'s, E: Eng>(s: &mut Sc<'s, E>, a: Args<'s>) -> Res<'s, Option<bool>> {
+    let o = arg_s::<E>(s, a, 0);
+    if !is_object::<E>(s, o) {
+        return Ok(None);
+    }
+    let v = s.get_str(o, "behavior")?;
+    Ok(match s.as_str(v).map(|t| t.to_string_lossy()).as_deref() {
+        Some("smooth") => Some(true),
+        Some("instant") => Some(false),
+        _ => None,
+    })
+}
+
 impl<E: Eng> Dom<E> {
     /// Scroll `el` (the root element is the page) to `to`. The caller has checked that `el` is in the document.
-    fn scroll_apply(&self, it: &mut E::Vm, el: NodeId, to: (f32, f32)) -> R<E, ()> {
+    /// `by`: it is a step, not a place. `smooth`: what the call says.
+    fn scroll_apply(&self, it: &mut E::Vm, el: NodeId, to: (f32, f32), by: bool, smooth: Option<bool>) -> R<E, ()> {
         let root = Some(el) == self.root_element();
-        self.with_geo(it, |g, s| {
+        self.with_geo_smooth(it, smooth, |g, s| {
             let m = if root { g.page_max() } else { g.max_of(el) };
             if !root && g.areas.get(el).is_none() {
                 return;
             }
             let v = (round(to.0.clamp(0.0, m.0)), round(to.1.clamp(0.0, m.1)));
+            let v = if root { g.snap(None, (s.x, s.y), v, by) } else { g.snap(Some(el), s.of(el), v, by) };
             if root {
                 (s.x, s.y) = v;
             } else if v == (0.0, 0.0) {
@@ -625,7 +659,8 @@ impl<E: Eng> Dom<E> {
             return Ok(());
         }
         let to = target_of::<E>(s, a, self.offset_of(el), by)?;
-        old::<E, _>(s, |it| self.scroll_apply(it, el, to))
+        let how = behavior_of::<E>(s, a)?;
+        old::<E, _>(s, |it| self.scroll_apply(it, el, to, by, how))
     }
 
     /// Scroll `el` to `to`, as `scrollTop` and `scrollLeft` do.
@@ -634,7 +669,7 @@ impl<E: Eng> Dom<E> {
         if !old::<E, _>(s, |it| self.in_document(it, el))? {
             return Ok(());
         }
-        old::<E, _>(s, |it| self.scroll_apply(it, el, to))
+        old::<E, _>(s, |it| self.scroll_apply(it, el, to, false, None))
     }
 }
 
@@ -782,7 +817,8 @@ fn scroll_into_view<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, 
     } else {
         (Align::Start, Align::Nearest)
     };
-    old::<E, _>(s, |it| if d.in_document(it, el)? { d.with_geo(it, |g, s| { g.reveal(s, el, ax, ay); }) } else { Ok(()) })?;
+    let how = behavior_of::<E>(s, a)?;
+    old::<E, _>(s, |it| if d.in_document(it, el)? { d.with_geo_smooth(it, how, |g, s| { g.reveal(s, el, ax, ay); }) } else { Ok(()) })?;
     Ok(s.undefined())
 }
 
@@ -868,6 +904,8 @@ impl<E: Eng> Browser<E> {
 
     /// Replace the offsets (the caller clamped them). A target that moved gets a `scroll` event, see `flush_scroll`.
     pub fn set_scroll(&mut self, s: Scroll) {
+        // The user takes over from a smooth scroll.
+        self.dom.scrolling.s.borrow_mut().glide = None;
         self.dom.store_scroll(s);
     }
 

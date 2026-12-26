@@ -124,7 +124,7 @@ impl Cx<'_> {
     /// Until `start`, and for an item with no element inside (it cannot hold another item), this is `block::sized`.
     #[inline(always)]
     pub(crate) fn lay_item(&mut self, node: NodeId, space: Space, forced: (f32, f32, f32), tall: Option<f32>, laid: &mut Option<Box<Laid>>) -> Done {
-        if self.work < self.memo_from {
+        if self.work < self.memo_from || self.subs.is_for(node) {
             *laid = None;
             return crate::block::sized(self, node, space, Some(forced), tall, crate::block::Pos::default());
         }

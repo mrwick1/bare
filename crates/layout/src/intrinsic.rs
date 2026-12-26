@@ -22,13 +22,18 @@ use bare_html::dom::{NodeData, NodeId};
 
 /// The min-content and max-content widths of the content box of a block container.
 pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
+    if cx.flows.is_some()
+        && let Some(sizes) = crate::flow::sizes(cx, node)
+    {
+        return sizes;
+    }
     // A form control with a text line has a width of its own (`controls.rs`).
     if let Some((w, _)) = crate::controls::of(&cx.tree, node).and_then(|c| crate::controls::size(&cx.tree, node, c)) {
         return (w, w);
     }
-    if let Some(&(w, h, _)) = cx.tree.doc.image(node) {
+    if let Some((w, h)) = crate::block::natural(cx, node) {
         let height = resolve(cx, cx.tree.style(node).get(Property::Height), None);
-        let width = height.filter(|_| h > 0).map_or(w as f32, |height| height * w as f32 / h as f32);
+        let width = height.filter(|_| h > 0.0).map_or(w, |height| height * w / h);
         return (width, width);
     }
     if let Some(w) = crate::block::ratio_width(cx, cx.tree.style(node), None, 0.0) {
@@ -39,6 +44,12 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     }
     if cx.depth >= MAX_DEPTH {
         return (0.0, 0.0);
+    }
+    let style = cx.tree.style(node);
+    let rare = style.has(bare_css::rare::groups::LAYOUT);
+    if rare && crate::columns::size_contained(cx.tree.styles, style).0 {
+        let w = crate::columns::placeholder(cx.tree.styles, style, Property::ContainIntrinsicWidth);
+        return (w, w);
     }
     cx.depth += 1;
     cx.measuring += 1;
@@ -51,6 +62,15 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     };
     cx.depth -= 1;
     cx.measuring -= 1;
+    if rare && let Some((n, w, gap)) = crate::columns::used(&tree, style, 0.0) {
+        // `column-width` alone asks for one column of that width.
+        let gaps = gap * (n - 1) as f32;
+        let one = match style.pictures().find(Property::ColumnWidth) {
+            Some(Value::Length(bare_css::values::Length::Px(x))) => x,
+            _ => w,
+        };
+        (min, max) = (min * n as f32 + gaps, max.max(one) * n as f32 + gaps);
+    }
     // A scrollbar that is always there takes room in the content box. An `auto` one is not known yet: layout adds it.
     if tree.overflow(node).1 == Keyword::Scroll && !tree.no_bars(node) {
         min += crate::block::SCROLLBAR;
@@ -95,7 +115,14 @@ pub(crate) fn outer(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     let content = |v: f32| if border_box { (v - bp).max(0.0) } else { v };
     let (mut min, mut max) = match resolve(cx, style.get(Property::Width), None).map(content) {
         Some(w) => (w, w),
-        None => sizes(cx, node),
+        None => {
+            let (min, max) = sizes(cx, node);
+            match style.get(Property::Width) {
+                Value::Keyword(Keyword::MinContent) => (min, min),
+                Value::Keyword(Keyword::MaxContent) => (max, max),
+                _ => (min, max),
+            }
+        }
     };
     if let Some(hi) = resolve(cx, style.get(Property::MaxWidth), None).map(content) {
         (min, max) = (min.min(hi), max.min(hi));
@@ -120,6 +147,14 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
     let tree = cx.tree;
     let (mut min, mut max) = (0.0f32, 0.0f32);
     let (mut unit, mut line, mut hang) = (0.0f32, 0.0f32, 0.0f32);
+    // `text-indent` is on the first line.
+    if tree.used & bare_css::rare::groups::FLOW != 0
+        && let Some(p) = tree.box_parent(first)
+        && tree.style(p).has(bare_css::rare::groups::FLOW)
+    {
+        unit = crate::inline::Indent::of(tree.styles, tree.style(p), 0.0).amount;
+        line = unit;
+    }
     let mut flow = Flow::new();
     let mut runs = Vec::<Run<'_>>::new();
     let mut before = None;
@@ -137,7 +172,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 let sp = font::spacing(tree.styles.spaced(), style);
                 let spaced = sp != (0.0, 0.0);
                 if BREAKS && runs.is_empty() { word_start = flow.after_space; }
-                let template = Run { item:0, start:0, text:"", x:0.0, before:Point {item:0, byte:None, x:0.0}, metrics:m, transform, spacing:sp,
+                let template = Run { item:0, start:0, text:"", x:0.0, before:Point {item:0, byte:None, x:0.0}, metrics:m, transform, spacing:sp, tab:if BREAKS { font::tab(style, &m, sp) } else { 0.0 },
                     policy:if BREAKS { Wrap::of(style, ws) } else { Wrap::Normal } };
                 for piece in text::pieces(text, ws, transform, m.face, &mut flow) {
                     match piece {
@@ -169,7 +204,8 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                             line += w;
                         }
                         Piece::Tab { at } => {
-                            let w = m.px(8 * m.face.space()) + 8.0 * (sp.0 + sp.1);
+                            let stop = font::tab(style, &m, sp);
+                            let w = if stop > 0.0 { ((line / stop).floor() + 1.0) * stop - line } else { 0.0 };
                             if BREAKS {
                                 runs.push(Run {item:runs.len(), start:at, text:&text[at as usize..at as usize + 1], x:unit,
                                     before:before.take().unwrap_or(Point {item:runs.len(), byte:Some(at), x:unit}), ..template});

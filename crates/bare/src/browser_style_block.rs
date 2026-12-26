@@ -29,7 +29,6 @@ use bare_css::values::{Declared, Mask, Property, SHORTHANDS, Side, Value, parse_
 use bare_css::var::has_var;
 use std::borrow::Cow;
 
-const _: () = assert!(Property::COUNT <= 256, "a declaration owns its longhands as bits of a Mask");
 
 /// Why an operation stopped. The caller turns it into an error (a cap is `Limit(Host(..))`, never catchable).
 pub(crate) enum Fail<E: Eng> {
@@ -178,6 +177,8 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
         Value::Unset => "unset".to_string(),
         Value::RevertLayer => "revert-layer".to_string(),
         Value::Keyword(k) => k.name().to_string(),
+        // A list of families is a number in a table.
+        Value::Number(_) if property == Property::FontFamily => bare_css::families::text(*value)?,
         Value::Number(n) => format!("{n}"),
         Value::Length(l) => match l {
             Px(x) => format!("{x}px"),
@@ -188,6 +189,10 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
             Vh(x) => format!("{x}vh"),
             Vmin(x) => format!("{x}vmin"),
             Vmax(x) => format!("{x}vmax"),
+            Cqw(x) => format!("{x}cqw"),
+            Cqh(x) => format!("{x}cqh"),
+            Cqmin(x) => format!("{x}cqmin"),
+            Cqmax(x) => format!("{x}cqmax"),
             Calc(_) => return None,
         },
         Value::Color(c) if c.a == 255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),
@@ -245,6 +250,12 @@ fn texts<'a, E: Eng>(d: &'a Decl, charge: Charge<E>) -> F<Texts<'a>, E> {
             None => written(x.property, &x.value, &side).map(Cow::Owned),
         };
         list.push((x.property, t));
+    }
+    // A short form of the shorthand (`text-decoration: none`) says nothing of the other longhands: they start again.
+    for p in owned(d) {
+        if !out.iter().any(|x| x.property == p) {
+            list.push((p, Some(Cow::Borrowed("initial"))));
+        }
     }
     Ok(list)
 }

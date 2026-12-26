@@ -1631,6 +1631,12 @@ fn tick<E: Eng>(d: &Dom<E>, it: &mut E::Vm, n: NodeId) -> R<E, ()> {
 }
 
 impl<E: Eng> Browser<E> {
+    /// Move the smooth scroll and the animations to now (`Dom::glide_step`, `Dom::motion_step`). `true` when the page goes on changing.
+    /// `window`: does a window show the page?
+    pub(crate) fn motion_step(&self, window: bool) -> bool {
+        self.dom.glide_step(window) | self.dom.motion_step()
+    }
+
     /// Give each `<video>` with a player its newest frame as its picture. Gives whether a picture changed and whether a video plays (the
     /// window then paints at the frame rate).
     pub(crate) fn media_frames(&self) -> (bool, bool) {

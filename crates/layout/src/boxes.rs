@@ -32,6 +32,8 @@
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
 
+use bare_css::rare::groups;
+use std::borrow::Cow;
 use bare_css::cascade::{ComputedStyle, Styles};
 use bare_css::values::{Keyword, Property, Value};
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
@@ -103,12 +105,16 @@ pub struct Tree<'a> {
     pub controls: crate::controls::Atoms,
     /// Does some element have `display: contents`? Else the walks are the walks of the flat tree.
     pub(crate) contents: bool,
+    /// Does some element have a `::first-letter` or a `::first-line`?
+    pub split: bool,
+    /// The groups of rare properties (`rare::groups`) that some element has. A page without a group pays one test, and reads no style for it.
+    pub used: u32,
     // The atoms of these names, if the page has them. A page with no `<br>` has no atom for `br`.
 }
 
 impl<'a> Tree<'a> {
     pub fn new(doc: &'a Document, styles: &'a Styles) -> Tree<'a> {
-        Tree { doc, styles, br: doc.find_atom("br"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents() }
+        Tree { doc, styles, br: doc.find_atom("br"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), used: styles.groups() }
     }
 
     /// The `html` element: the root of the boxes. `None` if it is not shown.
@@ -132,6 +138,26 @@ impl<'a> Tree<'a> {
             _ => self.doc.flat_parent(node).expect("a text node has a parent"),
         };
         self.styles.style(element).expect("layout only asks for the style of a box")
+    }
+
+    /// The style of the text of `node` that starts at byte `at`: `::first-letter` changes it for the first letter.
+    #[inline(always)]
+    pub fn text_style(&self, node: NodeId, at: u32) -> &'a ComputedStyle {
+        if self.split
+            && let Some((r, style)) = self.styles.letter(node)
+            && r.contains(&at)
+        {
+            return style;
+        }
+        self.style(node)
+    }
+
+    /// The style of `::first-line` for a text in `block`: `None` when the text has a style of its own, that wins.
+    #[cold]
+    pub fn line_style(&self, block: NodeId, node: NodeId) -> Option<&'a ComputedStyle> {
+        let line = self.styles.generated(block, bare_css::selector::LINE)?;
+        let (own, base) = (self.style(node), self.style(block));
+        [Property::TextColor, Property::FontSize, Property::FontWeight, Property::FontFamily, Property::FontStyle].iter().all(|&p| own.get(p) == base.get(p)).then_some(line)
     }
 
     /// Is `node` content of a `details` with no `open` attribute that does not show? Only the first `summary` child shows (HTML, "the
@@ -325,7 +351,7 @@ impl<'a> Tree<'a> {
     /// Does `node` have `scrollbar-width: none`? Its scroll container scrolls with no bar, and the bar takes no room.
     pub fn no_bars(&self, node: NodeId) -> bool {
         let s = self.style(node);
-        s.picture_set() != 0 && s.picture(Property::ScrollbarWidth) == Value::Keyword(Keyword::None)
+        s.has(groups::BOX) && s.picture(Property::ScrollbarWidth) == Value::Keyword(Keyword::None)
     }
 
     /// The `overflow-x` and `overflow-y` of a block, as layout uses them. The root element gives its values to the window,
@@ -341,6 +367,11 @@ impl<'a> Tree<'a> {
             (k(Property::OverflowX), k(Property::OverflowY))
         };
         let visible = (Keyword::Visible, Keyword::Visible);
+        // Nearly all boxes: the rest of the rules only turn another value into this one.
+        let own = get(node);
+        if own == visible && self.used & groups::LAYOUT == 0 {
+            return visible;
+        }
         let Some(parent) = self.doc.flat_parent(node) else { return visible };
         if parent == self.doc.root() {
             return visible;
@@ -349,7 +380,11 @@ impl<'a> Tree<'a> {
         if is_body(node) && self.doc.parent(parent) == Some(self.doc.root()) && get(parent) == visible && self.doc.children(parent).find(|&c| is_body(c)) == Some(node) {
             return visible;
         }
-        get(node)
+        let style = self.style(node);
+        if style.has(groups::LAYOUT) && own == visible && crate::columns::cuts(self.styles, style) {
+            return (Keyword::Clip, Keyword::Clip);
+        }
+        own
     }
 
     /// Is this element a flex or a grid container? Its children are then items, not blocks or inlines.
@@ -421,12 +456,56 @@ pub struct Counter {
 
 /// The text of a list marker, with the space after it, as Chrome draws it: `• `, `◦ `, `▪ `, `3. `. `None` for
 /// `list-style-type: none`.
-pub fn marker_text(style: &ComputedStyle, number: i32) -> Option<String> {
+pub fn marker_text(styles: &Styles, style: &ComputedStyle, number: i32) -> Option<Cow<'static, str>> {
     match style.get(Property::ListStyleType) {
-        Value::Keyword(Keyword::Disc) => Some("\u{2022} ".to_string()),
-        Value::Keyword(Keyword::Circle) => Some("\u{25e6} ".to_string()),
-        Value::Keyword(Keyword::Square) => Some("\u{25aa} ".to_string()),
-        Value::Keyword(Keyword::Decimal) => Some(format!("{number}. ")),
+        Value::Keyword(Keyword::None) => None,
+        Value::Keyword(Keyword::Disc) => Some("\u{2022} ".into()),
+        Value::Keyword(Keyword::Circle) => Some("\u{25e6} ".into()),
+        Value::Keyword(Keyword::Square) => Some("\u{25aa} ".into()),
+        Value::Keyword(Keyword::Decimal) => Some(format!("{number}. ").into()),
+        v => Some(match bare_css::counters::style_name(styles, v) {
+            Ok(name) if name.starts_with("disclosure") => format!("{} ", bare_css::counters::format(&name, number)).into(),
+            Ok(name) => format!("{}. ", bare_css::counters::format(&name, number)).into(),
+            Err(text) => text.to_string().into(),
+        }),
+    }
+}
+
+/// The marker of the list item `item`: its style (`::marker`) and its text. `None` when it has none.
+pub fn marker_of<'a>(tree: &Tree<'a>, item: NodeId, number: i32) -> Option<(&'a ComputedStyle, Cow<'static, str>)> {
+    let own = tree.style(item);
+    let Some(style) = tree.styles.generated(item, bare_css::selector::MARKER) else { return Some((own, marker_text(tree.styles, own, number)?)) };
+    let v = style.picture(Property::Content);
+    let text = match v {
+        Value::Keyword(Keyword::None) => return None,
+        Value::Number(_) => {
+            let attr = |name: &str| tree.doc.find_atom(name).and_then(|a| tree.doc.attr(item, a)).map(str::to_string);
+            bare_css::content::text(v, &bare_css::content::Ask { attr: &attr, counter: &|_| vec![number], quotes: Some(bare_css::content::english()) }, &mut 0)?.into()
+        }
+        _ => marker_text(tree.styles, own, number)?,
+    };
+    Some((style, text))
+}
+
+/// What `list-style-image` draws.
+pub enum MarkerImage<'a> {
+    Bitmap(&'a bare_html::dom::Bitmap),
+    Gradient(&'a bare_css::gradient::Gradient),
+}
+
+/// The picture of `list-style-image` and its size, if it has one that is loaded.
+pub fn marker_image<'a>(tree: &Tree<'a>, style: &ComputedStyle) -> Option<(MarkerImage<'a>, (u32, u32))> {
+    let Value::Grid(g) = style.pictures().find(Property::ListStyleImage)? else { return None };
+    match tree.styles.grid(g) {
+        bare_css::grid::Grid::Rare(r) => match r.0[..] {
+            [bare_css::rare::Atom::Url(id)] => tree.doc.css_image(id).map(|b| (MarkerImage::Bitmap(b), (b.0, b.1))),
+            // A picture with no size of its own is a square of half the ascent, as in Chrome.
+            [bare_css::rare::Atom::Image(ref g)] => {
+                let side = (crate::font::Metrics::of(style).ascent / 2.0).round().max(1.0) as u32;
+                Some((MarkerImage::Gradient(g), (side, side)))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -696,9 +775,9 @@ mod tests {
         assert_eq!(numbers(lists[0]), [5, 10, 11]);
         assert_eq!(numbers(lists[1]), [1]);
         let li = doc.children(lists[0]).next().unwrap();
-        assert_eq!(marker_text(tree.style(li), 5).as_deref(), Some("5. "));
+        assert_eq!(marker_text(tree.styles, tree.style(li), 5).as_deref(), Some("5. "));
         let li = doc.children(lists[1]).next().unwrap();
-        assert_eq!(marker_text(tree.style(li), 1).as_deref(), Some("\u{2022} "));
+        assert_eq!(marker_text(tree.styles, tree.style(li), 1).as_deref(), Some("\u{2022} "));
     }
 
     #[test]

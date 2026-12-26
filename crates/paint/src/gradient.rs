@@ -45,6 +45,39 @@ pub struct Paint {
     opaque: bool,
 }
 
+impl Paint {
+    /// The gradient of an SVG shape, over the box `r` (page pixels).
+    pub(crate) fn of_svg(server: &crate::svg::Server, r: IRect, ramp: &mut Vec<Entry>) -> Paint {
+        use crate::svg::Along;
+        let (x, y) = (r.x0 as f32, r.y0 as f32);
+        let (field, reach) = match server.field {
+            Along::Line { a, b, c } => (Field::Line { a, b, c: c + a * x + b * y }, 1.0 / a.hypot(b).max(1e-6)),
+            Along::Round { cx, cy, rx, ry } => (Field::Round { cx: cx - x, cy: cy - y, kx: 1.0 / rx.max(1e-6), ky: 1.0 / ry.max(1e-6) }, rx.max(ry)),
+        };
+        let from = ramp.len() as u32;
+        for &(pos, color) in &server.stops {
+            let a = (color >> 24) as f32 / 255.0;
+            let pre = [color >> 16 & 255, color >> 8 & 255, color & 255].map(|c| c as f32 * a);
+            ramp.push(Entry { pos, pre: [pre[0], pre[1], pre[2], a * 255.0], packed: 0 });
+        }
+        for e in &mut ramp[from as usize..] {
+            e.packed = pack(e.pre);
+        }
+        let (first, last) = (server.stops[0].0, server.stops[server.stops.len() - 1].0);
+        Paint {
+            tile: ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32),
+            origin: (r.x0, r.y0),
+            repeat: (false, false),
+            shape: u32::MAX,
+            field,
+            reach,
+            ramp: (from, ramp.len() as u32),
+            period: (server.repeat && last > first).then_some((0.0, 1.0)),
+            opaque: server.stops.iter().all(|s| s.1 >> 24 == 255),
+        }
+    }
+}
+
 /// The sine and cosine of an angle in degrees. Exact for the right angles, which are most of them.
 fn direction(deg: f32) -> (f32, f32) {
     let deg = deg.rem_euclid(360.0);
@@ -282,6 +315,26 @@ fn color_at(ramp: &[Entry], period: Option<(f32, f32)>, mut t: f32, k: &mut usiz
 fn frac(x: f32) -> f32 {
     let f = x - x as i32 as f32;
     if f < 0.0 { f + 1.0 } else { f }
+}
+
+/// The pixels of `css` over a box of `size` pixels, for a picture that is cut in parts (`border-image`).
+pub(crate) fn raster(css: &Css, size: (u32, u32), current: Color) -> Vec<u32> {
+    let mut ramp = Vec::new();
+    let g = Paint::new(css, size, (0, 0), (false, false), current, &mut ramp);
+    let mut k = 0;
+    let mut out = Vec::with_capacity(size.0 as usize * size.1 as usize);
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            let (u, v) = (x as f32 + 0.5, y as f32 + 0.5);
+            let t = match g.field {
+                Field::Line { a, b, c } => u * a + v * b + c,
+                Field::Round { cx, cy, kx, ky } => ((u - cx) * kx).hypot((v - cy) * ky),
+                Field::Turn { cx, cy, from } => frac(turns(u - cx, v - cy) - from),
+            };
+            out.push(color_at(&ramp, g.period, t, &mut k));
+        }
+    }
+    out
 }
 
 /// The most colors of a strip (256 KiB).

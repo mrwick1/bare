@@ -110,6 +110,36 @@ pub fn substitute(text: &str, lookup: &mut dyn FnMut(&str) -> Option<String>) ->
     substitute_at(text, b"var(", lookup, 0)
 }
 
+/// Replace each `light-dark(a, b)` in `text` with `a`, or with `b` when `dark`. `None` when there is none, or one is not written well.
+pub fn pick_scheme(text: &str, dark: bool) -> Option<String> {
+    const NAME: &str = "light-dark(";
+    let mut out = text.to_ascii_lowercase().find(NAME).map(|_| text.to_string())?;
+    // The part that is taken may have another one in it. The limit is for a text that is made to be slow.
+    for _ in 0..1000 {
+        let Some(at) = out.to_ascii_lowercase().find(NAME) else { return Some(out) };
+        let from = at + NAME.len();
+        let end = close_paren(out.as_bytes(), from)?;
+        let inner = &out[from..end];
+        let comma = top_comma(inner.as_bytes())?;
+        let taken = if dark { &inner[comma + 1..] } else { &inner[..comma] }.trim().to_string();
+        out.replace_range(at..end + 1, &taken);
+    }
+    None
+}
+
+/// The first comma that is not in a block.
+fn top_comma(b: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b',' => return Some(i),
+            b'(' => i = close_paren(b, i + 1).map_or(b.len(), |p| p + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Replace each `env()` in `text` with the value of the browser, or with its fallback. `None` like `substitute`.
 pub fn substitute_env(text: &str) -> Option<String> {
     substitute_at(text, b"env(", &mut |name| env_value(name).map(str::to_string), 0)
@@ -136,22 +166,7 @@ fn substitute_at(text: &str, func: &[u8; 4], lookup: &mut dyn FnMut(&str) -> Opt
         let end = close_paren(b, inner_start)?;
         let inner = &text[inner_start..end];
         // The name is up to the first comma that is not in a block. The rest is the fallback.
-        let comma = {
-            let ib = inner.as_bytes();
-            let mut i = 0;
-            let mut found = None;
-            while i < ib.len() {
-                match ib[i] {
-                    b',' => {
-                        found = Some(i);
-                        break;
-                    }
-                    b'(' => i = close_paren(ib, i + 1).map_or(ib.len(), |p| p + 1),
-                    _ => i += 1,
-                }
-            }
-            found
-        };
+        let comma = top_comma(inner.as_bytes());
         let (name, fallback) = match comma {
             Some(c) => (inner[..c].trim(), Some(&inner[c + 1..])),
             None => (inner.trim(), None),
@@ -185,6 +200,7 @@ type Fnv = std::hash::BuildHasherDefault<bare_html::dom::Fnv>;
 /// with a number. A set is a list of text numbers, one for each name number, and 0 is "not set". JS: like `texts[set[nameNumber]]`.
 /// A new set is a copy of plain numbers, and two sets are equal when their numbers are. Each set is kept once, and an element keeps
 /// its number. Set 0 is the empty one.
+#[derive(Clone)]
 pub struct Sets {
     names: Vec<Box<str>>,
     name_at: HashMap<Box<str>, u32, Fnv>,

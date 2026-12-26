@@ -190,6 +190,7 @@ impl Shell {
 
     fn hook(page: &mut Page, wake: &Arc<dyn Fn() + Send + Sync>) {
         let wake = wake.clone();
+        page.moving = true;
         page.wake_on_done(move || wake());
     }
 

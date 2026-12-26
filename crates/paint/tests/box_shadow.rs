@@ -77,3 +77,45 @@ fn currentcolor_and_none() {
     let n = one("box-shadow: none");
     assert_eq!(n.pixel(21, 40), WHITE);
 }
+
+/// The green of a red shadow on white at `(x, y)`: 255 is no shadow.
+fn green(c: &bare_paint::canvas::Canvas, x: u32, y: u32) -> i32 {
+    (c.pixel(x, y) >> 8 & 0xff) as i32
+}
+
+#[test]
+fn a_blur_is_the_gaussian() {
+    // blur 10: the deviation is 5. Half of the strength at the edge, 16% one deviation out, 2% two out.
+    let c = one("box-shadow: 0 0 10px red");
+    for (x, want) in [(19, 137), (15, 209), (14, 219), (9, 250), (4, 255)] {
+        assert!((green(&c, x, 40) - want).abs() <= 5, "x {x}: {} not {want}", green(&c, x, 40));
+    }
+    // No steps: each pixel is a little fainter than the one before.
+    let row: Vec<i32> = (8..20).map(|x| green(&c, x, 40)).collect();
+    assert!(row.windows(2).all(|w| w[0] > w[1]), "{row:?}");
+    // The four sides are the same.
+    assert_eq!(green(&c, 15, 40), green(&c, 84, 40));
+    assert_eq!(green(&c, 50, 15), green(&c, 50, 64));
+    // A square corner has a quarter of the strength.
+    assert!((green(&c, 19, 19) - 196).abs() <= 6, "{}", green(&c, 19, 19));
+}
+
+#[test]
+fn a_round_corner_has_less_blur() {
+    let square = one("box-shadow: 0 0 10px red");
+    let round = one("border-radius: 16px; box-shadow: 0 0 10px red");
+    assert!(green(&round, 18, 18) > green(&square, 18, 18) + 15);
+    assert_eq!(green(&round, 50, 18), green(&square, 50, 18), "far from the corners nothing changes");
+    // The four corners are the same.
+    let corners = [(18, 18), (81, 18), (18, 61), (81, 61)].map(|(x, y)| green(&round, x, y));
+    assert!(corners.iter().all(|c| (c - corners[0]).abs() <= 1), "{corners:?}");
+}
+
+#[test]
+fn an_inset_blur_fades_to_the_middle() {
+    let c = one("box-shadow: inset 0 0 10px red");
+    assert!((green(&c, 20, 40) - 137).abs() <= 6, "{}", green(&c, 20, 40));
+    let row: Vec<i32> = (20..34).map(|x| green(&c, x, 40)).collect();
+    assert!(row.windows(2).all(|w| w[0] <= w[1]) && row[13] > 250, "{row:?}");
+    assert_eq!(c.pixel(18, 40), WHITE, "nothing outside");
+}

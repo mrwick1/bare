@@ -13,6 +13,7 @@ pub mod canvas;
 #[cfg(test)]
 mod canvas_radius_tests;
 pub mod display;
+pub mod effect;
 pub mod glyphs;
 pub mod gradient;
 pub mod hit;
@@ -22,6 +23,7 @@ pub mod layer;
 pub mod jpeg;
 pub mod png;
 pub mod raster2d;
+mod shadow;
 mod smooth;
 #[cfg(test)]
 mod raster2d_tests;
@@ -180,7 +182,7 @@ impl Painter {
         clips.push(canvas.bounds());
         // The translation of what is drawn now: the scroll offsets of the page and of the containers around it.
         let off = view.map_or((0, 0), |v| (-((v.scroll.x * s).round() as i32), -((v.scroll.y * s).round() as i32)));
-        let mut st = State { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, view, scale: s };
+        let mut st = State { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, view, scale: s, base: (0, 0) };
         items(&mut st, canvas, &list.items, off);
         st.saved.shrink_to(KEPT_BACKDROP);
         st.row.clear();
@@ -225,6 +227,8 @@ struct State<'a, 'v> {
     view: Option<&'a View<'v>>,
     /// Device pixels for each CSS pixel.
     scale: f32,
+    /// Where the corner of the window is on the canvas: not (0, 0) in the bitmap of an effect.
+    base: (i32, i32),
 }
 
 /// Draw `items` into `canvas`, moved by `off` device pixels. The items are in CSS pixels, and go to device pixels at `st.scale`. The
@@ -251,6 +255,10 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::Rect { r, color } => canvas.fill(at(r).intersect(clip), color),
             Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
             Item::Ring { shape: k, color } => canvas.fill_ring(&shape(k), &shape(k + 1), color, clip),
+            Item::Shadow { shape: k, color, sigma, inset } => {
+                let (soft, edge) = if inset { (k + 1, k) } else { (k, k + 1) };
+                canvas.fill_shadow(&shape(soft), &shape(edge), sigma * s, inset, color, clip);
+            }
             Item::Stroke { at: from, n, width, color } => {
                 if off == (0, 0) && s == 1.0 {
                     canvas.stroke(&list.points[from as usize..(from + n) as usize], width, color, clip);
@@ -313,9 +321,11 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 st.clips.pop();
             }
             Item::Spacing { letter, word } => spacing = (letter, word),
+            Item::Slant => st.glyphs.lean(true),
             Item::Text { x, baseline, size, color, at: from, len, face } => {
                 let sp = std::mem::take(&mut spacing);
                 text(canvas, &mut *st.glyphs, clip, x * s + tx as f32, px(baseline, s) + ty, size * s, color, face, (sp.0 * s, sp.1 * s), &list.text[from as usize..(from + len) as usize]);
+                st.glyphs.lean(false);
             }
             Item::PushScroll(node) => {
                 st.offsets.push(off);
@@ -324,7 +334,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                     off = (off.0 - (sx * s).round() as i32, off.1 - (sy * s).round() as i32);
                 }
             }
-            Item::PopScroll | Item::PopSticky => off = st.offsets.pop().expect("a scroll container or a sticky box is open"),
+            Item::PopScroll | Item::PopSticky | Item::PopAttach => off = st.offsets.pop().expect("a scroll container or a sticky box is open"),
             Item::PushSticky(k) => {
                 st.offsets.push(off);
                 if let Some(v) = view {
@@ -340,7 +350,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                     }
                 }
                 st.offsets.push(off);
-                off = (0, 0);
+                off = st.base;
                 st.clips.push(bounds);
             }
             Item::PopFixed => {
@@ -377,7 +387,17 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 each.nth(len as usize);
                 turned(st, canvas, body, r, list.mats[k as usize], off, clip, bounds);
             }
-            Item::PopTransform => {}
+            Item::PopTransform | Item::PopEffect => {}
+            Item::PushEffect { r, at: k, len } => {
+                let body = &each.as_slice()[..len as usize];
+                each.nth(len as usize);
+                effect::draw(st, canvas, body, r, k, off, clip);
+            }
+            Item::BackdropEffect { r, at: k } => effect::backdrop(st, canvas, at(r), k, off, clip),
+            Item::PushAttach => {
+                st.offsets.push(off);
+                off = st.base;
+            }
             Item::Field(node) => {
                 if let Some(draw) = view.and_then(|v| v.fields) {
                     draw(node, canvas, &mut *st.glyphs, clip, off, s);
@@ -393,10 +413,10 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
 /// draws over its own backdrop as usual, with no alpha in the bitmap, and each pixel goes to one pixel (`transform::is_turn`). The pixels of
 /// `canvas` outside `clip` stay as they are.
 #[allow(clippy::too_many_arguments)]
-fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: [f32; 6], off: (i32, i32), clip: IRect, bounds: IRect) {
+fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_css::transform::Mat, off: (i32, i32), clip: IRect, bounds: IRect) {
     // In device pixels: the box, and the move of the matrix. The turn part does not change with the scale.
     let s = st.scale;
-    let (r, m) = if s == 1.0 { (r, m) } else { (dev(r, s), [m[0], m[1], m[2], m[3], m[4] * s, m[5] * s]) };
+    let (r, m) = if s == 1.0 { (r, m) } else { (dev(r, s), [m[0], m[1], m[2], m[3], m[4] * s, m[5] * s, m[6] / s, m[7] / s, m[8]]) };
     if !bare_css::transform::is_turn(m) {
         return smooth::smooth(st, canvas, body, r, m, off, clip, bounds);
     }

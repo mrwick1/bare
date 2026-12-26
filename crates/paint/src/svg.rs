@@ -18,33 +18,27 @@
 //! `opacity` (the attribute or the cascade) of each element from the shape up to the `<svg>`, and `fill-opacity` or `stroke-opacity` (the
 //! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity` fades each of its shapes apart, not as one layer.
 //!
-//! Not built: `fill-rule` from a style sheet, `transform` from a style sheet, `use`, `textPath`, a style on a `tspan`, `image`,
-//! paint servers (`url(#a)`), `preserveAspectRatio` other than the default, `stroke-width` from a style sheet, a unit other than `px` or none.
+//! `look.rs` says where a value comes from, and `refs.rs` has the gradients, the markers, the clips and the masks.
+//!
+//! Not built: `use`, `textPath`, a style on a `tspan`, `image`, `pattern`, SVG filters, `preserveAspectRatio` other than the default, a unit
+//! other than `px`, `%` or none.
+
+mod look;
+mod refs;
 
 use crate::display::argb;
+pub(crate) use look::{id_of, id_of_number, order_of};
+use look::{Given, On, order};
+pub(crate) use refs::{html_clip, html_mask};
+pub use refs::{Along, Server};
+use bare_css::rare::groups;
 use bare_css::cascade::{ComputedStyle, Styles};
+pub use bare_css::path::GeometryMath;
+pub(crate) use bare_css::path::NativeMath;
+use bare_css::path::{Sub, arc, path};
 use bare_css::values::{Length, Property, Value};
 use bare_html::dom::{Document, NodeData, NodeId};
 use bare_layout::font::{Face, Metrics};
-
-/// Math used when flattening SVG shapes. The browser can supply its software math.
-pub trait GeometryMath {
-    fn sin(x:f32)->f32;
-    fn cos(x:f32)->f32;
-    fn sin_cos(x:f32)->(f32,f32);
-    fn atan2(y:f32,x:f32)->f32;
-    fn acos(x:f32)->f32;
-    fn hypot(x:f32,y:f32)->f32;
-}
-pub(crate) struct NativeMath;
-impl GeometryMath for NativeMath {
-    fn sin(x:f32)->f32{x.sin()}
-    fn cos(x:f32)->f32{x.cos()}
-    fn sin_cos(x:f32)->(f32,f32){x.sin_cos()}
-    fn atan2(y:f32,x:f32)->f32{y.atan2(x)}
-    fn acos(x:f32)->f32{x.acos()}
-    fn hypot(x:f32,y:f32)->f32{x.hypot(y)}
-}
 
 /// Where a user space is in pixels: the matrix `[a c e; b d f]`, so a point goes to `(a x + c y + e, b x + d y + f)`. `s` is the pixels for
 /// each unit, the square root of the area scale: it chooses the segments of a curve and the width of a stroke.
@@ -54,18 +48,21 @@ struct Map {
     s: f32,
 }
 
-/// One polyline of a shape, in user units, and whether it is closed.
-struct Sub {
-    pts: Vec<(f32, f32)>,
-    closed: bool,
-}
+/// What a shape is painted with: the `fill` and the `stroke`, or `None` for `none`.
+type Paint = (Option<Ink>, Option<Ink>);
 
-/// What a shape is painted with: the `fill` and the `stroke` as `0xAARRGGBB`, or `None` for `none`.
-type Paint = (Option<u32>, Option<u32>);
+#[derive(Clone, Copy)]
+enum Ink {
+    /// `0xAARRGGBB`.
+    Color(u32),
+    /// The address of a gradient (`bare_css::urls`).
+    Server(u32),
+}
 
 fn paint_of(style: &ComputedStyle) -> Paint {
     let one = |p| match style.get(p) {
-        Value::Color(c) if c.a > 0 => Some(argb(c)),
+        Value::Color(c) if c.a > 0 => Some(Ink::Color(argb(c))),
+        Value::Number(id) => Some(Ink::Server(id as u32)),
         _ => None,
     };
     (one(Property::Fill), one(Property::Stroke))
@@ -81,8 +78,9 @@ fn num(v: &str) -> Option<f32> {
     v.strip_suffix("px").unwrap_or(v).trim_end().parse::<f32>().ok().filter(|n| n.is_finite())
 }
 
-fn len(doc: &Document, node: NodeId, name: &str) -> f32 {
-    attr(doc, node, name).and_then(num).unwrap_or(0.0)
+/// A length attribute. `of`: what a percent is of.
+fn len(doc: &Document, node: NodeId, name: &str, of: f32) -> f32 {
+    attr(doc, node, name).and_then(|v| Given::Text(v).len(of)).unwrap_or(0.0)
 }
 
 /// What `draw` makes: a polygon list (contours apart by a NaN point), its color and whether it fills with the even-odd rule, or a run of text.
@@ -90,16 +88,25 @@ pub enum Shape<'a> {
     Poly(&'a [(f32, f32)], u32, bool),
     /// `x` is the left edge of the first letter and `baseline` its baseline, in pixels.
     Text { x: f32, baseline: f32, size: f32, color: u32, face: Face, text: &'a str },
+    /// A polygon list filled with a gradient, and whether it fills with the even-odd rule.
+    Shade(&'a [(f32, f32)], bool, Server),
+    /// The shapes up to the matching `End` show only inside these polygons.
+    Clip(&'a [(f32, f32)], bool),
+    /// The shapes up to `Masked` are a mask for the ones up to the matching `End`.
+    Mask,
+    Masked { luminance: bool },
+    End,
 }
 
 /// The sink for the shapes that `draw` makes.
 type Out<'a> = &'a mut dyn FnMut(Shape<'_>);
 
 /// Draw the `<svg>` element `root` in the pixel box `(x, y, w, h)`: `out` gets each shape, in paint order.
-pub fn draw(doc: &Document, styles: &Styles, root: NodeId, area: (f32, f32, f32, f32), out: Out<'_>) {
+/// `used`: `Styles::groups`, asked once for the page.
+pub fn draw(doc: &Document, styles: &Styles, used: u32, root: NodeId, area: (f32, f32, f32, f32), out: Out<'_>) {
     let map = root_map(doc, root, area);
     let mut buf = Vec::new();
-    walk(doc, styles, root, root, map, 1.0, out, &mut buf);
+    walk(&On::new(doc, Some(styles), used, root, (area.2, area.3)), root, map, 1.0, out, &mut buf);
 }
 
 /// An `<alpha-value>`: a number or a percentage, clamped to `0..=1`.
@@ -113,26 +120,29 @@ fn alpha(v: &str) -> Option<f32> {
 }
 
 /// The color `c` (`0xAARRGGBB`) with its alpha times `k`, or `None` when nothing shows.
-fn fade(c: Option<u32>, k: f32) -> Option<u32> {
-    let c = c?;
+fn fade(c: u32, k: f32) -> Option<u32> {
     let a = ((c >> 24) as f32 * k).round() as u32;
     (a > 0).then_some(a << 24 | c & 0xff_ffff)
 }
 
 /// Where the user space of the `<svg>` `root` is in the pixel box `(x, y, w, h)`: the `viewBox` fitted in the box.
 fn root_map(doc: &Document, root: NodeId, (x, y, w, h): (f32, f32, f32, f32)) -> Map {
-    let view = attr(doc, root, "viewBox").and_then(|v| {
-        let mut n = v.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| t.parse::<f32>().ok());
-        let (a, b, c, d) = (n.next()??, n.next()??, n.next()??, n.next()??);
-        (n.next().is_none() && c > 0.0 && d > 0.0).then_some((a, b, c, d))
-    });
-    match view {
+    match view_box(doc, root) {
         Some((vx, vy, vw, vh)) => {
             let s = (w / vw).min(h / vh);
             Map::new([s, 0.0, 0.0, s, x + (w - vw * s) / 2.0 - vx * s, y + (h - vh * s) / 2.0 - vy * s])
         }
         None => Map::new([1.0, 0.0, 0.0, 1.0, x, y]),
     }
+}
+
+/// The four numbers of a `viewBox` with an area.
+fn view_box(doc: &Document, node: NodeId) -> Option<(f32, f32, f32, f32)> {
+    attr(doc, node, "viewBox").and_then(|v| {
+        let mut n = v.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| t.parse::<f32>().ok());
+        let (a, b, c, d) = (n.next()??, n.next()??, n.next()??, n.next()??);
+        (n.next().is_none() && c > 0.0 && d > 0.0).then_some((a, b, c, d))
+    })
 }
 
 /// A box `[x0, y0, x1, y1]` that grows to hold a point.
@@ -147,18 +157,18 @@ fn grow(span: &mut Span, (x, y): (f32, f32)) {
 
 /// The box of what `node` draws, through `map` (which holds the `transform` of `node` itself). A `g` and the `<svg>` hold the boxes of the
 /// children that show; a shape holds its points; a `text` holds the line box of each run (the ascent and the descent of its font).
-fn extent<M: GeometryMath>(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, map: Map, span: &mut Span) {
+fn extent<M: GeometryMath>(on: &On<'_>, node: NodeId, map: Map, span: &mut Span) {
+    let (doc, root) = (on.doc, on.root);
     match doc.element_name(node) {
         _ if node == root || doc.element_name(node) == "g" => {
-            for child in doc.children(node).filter(|&c| matches!(doc.data(c), NodeData::Element { .. }) && styles.style(c).is_some()) {
-                let map = attr(doc, child, "transform").and_then(transform).map_or(map, |t| map.then(t));
-                extent::<M>(doc, styles, root, child, map, span);
+            for child in doc.children(node).filter(|&c| matches!(doc.data(c), NodeData::Element { .. }) && on.style(c).is_some()) {
+                extent::<M>(on, child, on.matrix::<M>(child, map), span);
             }
         }
         "text" => {
-            let Some(style) = styles.style(node) else { return };
+            let Some(style) = on.style(node) else { return };
             let m = Metrics::of(style);
-            let (runs, placed) = lay(doc, root, node, &m);
+            let (runs, placed) = lay(on, node, &m);
             for (x, y, i) in placed.into_iter().filter(|p| !runs[p.2].4.is_empty()) {
                 let w = bare_layout::controls::text_width(&m, &runs[i].4);
                 for p in [(x, y - m.ascent), (x + w, y - m.ascent), (x, y + m.descent), (x + w, y + m.descent)] {
@@ -169,15 +179,14 @@ fn extent<M: GeometryMath>(doc: &Document, styles: &Styles, root: NodeId, node: 
         name => {
             // The polygon of a circle is fitted for its area, so its corners pass the curve: under a matrix that keeps the axes the box is exact.
             if let ("circle" | "ellipse", true) = (name, map.m[1] == 0.0 && map.m[2] == 0.0) {
-                let l = |n| len(doc, node, n);
-                let (cx, cy, rx, ry) = if name == "circle" { (l("cx"), l("cy"), l("r"), l("r")) } else { (l("cx"), l("cy"), l("rx"), l("ry")) };
+                let (cx, cy, rx, ry) = round(on, node, name);
                 if rx > 0.0 && ry > 0.0 {
                     grow(span, map.at((cx - rx, cy - ry)));
                     grow(span, map.at((cx + rx, cy + ry)));
                 }
                 return;
             }
-            for sub in shape::<M>(doc, node, name, map.s) {
+            for sub in shape::<M>(on, node, name, map.s) {
                 sub.pts.iter().for_each(|&p| grow(span, map.at(p)));
             }
         }
@@ -185,22 +194,24 @@ fn extent<M: GeometryMath>(doc: &Document, styles: &Styles, root: NodeId, node: 
 }
 
 /// The `<svg>` `root` to the pixel box `area`, then the `transform` of each element from `root` down to `node` (`node` last).
-fn map_of(doc: &Document, root: NodeId, area: (f32, f32, f32, f32), node: NodeId) -> Option<Map> {
+fn map_of<M: GeometryMath>(on: &On<'_>, area: (f32, f32, f32, f32), node: NodeId) -> Option<Map> {
+    let (doc, root) = (on.doc, on.root);
     let mut up = Vec::new();
     let mut cur = node;
     while cur != root {
         up.push(cur);
         cur = doc.parent(cur)?;
     }
-    Some(up.iter().rev().fold(root_map(doc, root, area), |m, &a| attr(doc, a, "transform").and_then(transform).map_or(m, |t| m.then(t))))
+    Some(up.iter().rev().fold(root_map(doc, root, area), |m, &a| on.matrix::<M>(a, m)))
 }
 
 /// The box `[x0, y0, x1, y1]` of `node` (an element of the `<svg>` `root`) in pixels, when the `<svg>` draws in `area`
 /// (`getBoundingClientRect`). `None` when `node` draws nothing.
 pub fn pixel_box<M: GeometryMath>(doc: &Document, styles: &Styles, root: NodeId, area: (f32, f32, f32, f32), node: NodeId) -> Option<[f32; 4]> {
-    let map = map_of(doc, root, area, node)?;
+    let on = On::new(doc, Some(styles), styles.groups(), root, (area.2, area.3));
+    let map = map_of::<M>(&on, area, node)?;
     let mut span = None;
-    extent::<M>(doc, styles, root, node, map, &mut span);
+    extent::<M>(&on, node, map, &mut span);
     span
 }
 
@@ -208,7 +219,7 @@ pub fn pixel_box<M: GeometryMath>(doc: &Document, styles: &Styles, root: NodeId,
 pub fn user_box<M: GeometryMath>(doc: &Document, styles: &Styles, node: NodeId) -> Option<[f32; 4]> {
     let root = std::iter::successors(Some(node), |&n| doc.parent(n).filter(|&p| doc.element_name(p) == "g" || doc.element_name(p) == "svg")).last()?;
     let mut span = None;
-    extent::<M>(doc, styles, root, node, Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &mut span);
+    extent::<M>(&On::new(doc, Some(styles), styles.groups(), root, (0.0, 0.0)), node, Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &mut span);
     span
 }
 
@@ -216,18 +227,19 @@ pub fn user_box<M: GeometryMath>(doc: &Document, styles: &Styles, node: NodeId) 
 /// and that takes pointer events comes before the `g` that holds it. A fill is hit inside its outline (non-zero rule), a stroke inside its
 /// width around the box of the shape. `root` itself is not listed.
 pub fn hits<M: GeometryMath>(doc: &Document, styles: &Styles, root: NodeId, area: (f32, f32, f32, f32), at: (f32, f32), out: &mut Vec<NodeId>) {
-    hit_walk::<M>(doc, styles, root, root, root_map(doc, root, area), at, out);
+    hit_walk::<M>(&On::new(doc, Some(styles), styles.groups(), root, (area.2, area.3)), root, root_map(doc, root, area), at, out);
 }
 
-fn hit_walk<M: GeometryMath>(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, map: Map, at: (f32, f32), out: &mut Vec<NodeId>) -> bool {
+fn hit_walk<M: GeometryMath>(on: &On<'_>, node: NodeId, map: Map, at: (f32, f32), out: &mut Vec<NodeId>) -> bool {
+    let doc = on.doc;
     let mut any = false;
     let kids: Vec<NodeId> = doc.children(node).filter(|&c| matches!(doc.data(c), NodeData::Element { .. })).collect();
     for child in kids.into_iter().rev() {
-        let Some(style) = styles.style(child) else { continue };
-        let map = attr(doc, child, "transform").and_then(transform).map_or(map, |t| map.then(t));
+        let Some(style) = on.style(child) else { continue };
+        let map = on.matrix::<M>(child, map);
         let name = doc.element_name(child);
         if name == "g" {
-            if hit_walk::<M>(doc, styles, root, child, map, at, out) {
+            if hit_walk::<M>(on, child, map, at, out) {
                 out.push(child);
                 any = true;
             }
@@ -239,14 +251,14 @@ fn hit_walk<M: GeometryMath>(doc: &Document, styles: &Styles, root: NodeId, node
         let (fill, stroke) = paint_of(style);
         let hit = if name == "text" {
             let mut span = None;
-            extent::<M>(doc, styles, root, child, map, &mut span);
+            extent::<M>(on, child, map, &mut span);
             fill.is_some() && span.is_some_and(|b| at.0 >= b[0] && at.0 <= b[2] && at.1 >= b[1] && at.1 <= b[3])
         } else {
-            let subs = shape::<M>(doc, child, name, map.s);
+            let subs = shape::<M>(on, child, name, map.s);
             let wind = winding(subs.iter().map(|s| s.pts.iter().map(|&p| map.at(p))), at);
-            let filled = fill.is_some() && if evenodd(doc, root, child) { wind & 1 != 0 } else { wind != 0 };
+            let filled = fill.is_some() && if evenodd(on, child) { wind & 1 != 0 } else { wind != 0 };
             filled || stroke.is_some() && {
-                let half = Stroke::of(doc, styles, root, child, map.s).half;
+                let half = Stroke::of(on, child, map.s).half;
                 let mut span = None;
                 subs.iter().flat_map(|s| s.pts.iter()).for_each(|&p| grow(&mut span, map.at(p)));
                 span.is_some_and(|b| at.0 >= b[0] - half && at.0 <= b[2] + half && at.1 >= b[1] - half && at.1 <= b[3] + half)
@@ -278,65 +290,114 @@ fn winding<I: Iterator<Item = (f32, f32)>>(polys: impl Iterator<Item = I>, p: (f
     w
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
+fn walk(on: &On<'_>, node: NodeId, map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
+    let doc = on.doc;
+    // A page with no such attribute and no such style asks nothing for each element.
+    let cut = doc.find_atom("clip-path").is_some() || doc.find_atom("mask").is_some() || on.boxes;
     for child in doc.children(node) {
         if !matches!(doc.data(child), NodeData::Element { .. }) {
             continue;
         }
         // A `display:none` element has no style, and nothing inside it is drawn.
-        let Some(style) = styles.style(child) else { continue };
-        let opacity = opacity
-            * match style.get(Property::Opacity) {
-                Value::Number(n) if n < 1.0 => n,
-                _ => attr(doc, child, "opacity").and_then(alpha).unwrap_or(1.0),
-            };
-        let (fill, stroke) = paint_of(style);
-        let of = |name| nearest(doc, root, child, name).and_then(alpha).unwrap_or(1.0) * opacity;
-        let paint = (fade(fill, of("fill-opacity")), fade(stroke, of("stroke-opacity")));
-        let map = attr(doc, child, "transform").and_then(transform).map_or(map, |t| map.then(t));
-        let name = doc.element_name(child);
-        if name == "g" {
-            walk(doc, styles, root, child, map, opacity, out, buf);
-            continue;
-        }
-        if name == "text" {
-            if let (Some(color), Some(style)) = (paint.0, styles.style(child)) {
-                text(doc, root, child, Metrics::of(style), color, map, out);
-            }
-            continue;
-        }
-        let subs = shape::<NativeMath>(doc, child, name, map.s);
-        if subs.is_empty() {
-            continue;
-        }
-        if let Some(color) = paint.0 {
-            buf.clear();
-            for sub in &subs {
-                if sub.pts.len() > 1 {
-                    contour(buf, sub.pts.iter().map(|&p| map.at(p)));
-                }
-            }
-            if !buf.is_empty() {
-                out(Shape::Poly(buf, color, evenodd(doc, root, child)));
-            }
-        }
-        if let Some(color) = paint.1 {
-            let st = Stroke::of(doc, styles, root, child, map.s);
-            buf.clear();
-            for sub in &subs {
-                st.add(sub, map, buf);
-            }
-            if !buf.is_empty() {
-                out(Shape::Poly(buf, color, false));
-            }
+        let Some(style) = on.style(child) else { continue };
+        let map = on.matrix::<NativeMath>(child, map);
+        let ends = if cut { on.open(child, map, out) } else { Some(0) };
+        let Some(ends) = ends else { continue };
+        element(on, child, style, map, opacity, out, buf);
+        for _ in 0..ends {
+            out(Shape::End);
         }
     }
 }
 
+/// Draw one element, and what is inside it when it is a `g`.
+fn element(on: &On<'_>, child: NodeId, style: &ComputedStyle, map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
+    let doc = on.doc;
+    let opacity = opacity
+        * match style.get(Property::Opacity) {
+            Value::Number(n) if n < 1.0 => n,
+            _ => attr(doc, child, "opacity").and_then(alpha).unwrap_or(1.0),
+        };
+    let name = doc.element_name(child);
+    if name == "g" {
+        return walk(on, child, map, opacity, out, buf);
+    }
+    let (fill, stroke) = paint_of(style);
+    let of = |name, p| on.nearest(child, name, p).and_then(Given::alpha).unwrap_or(1.0) * opacity;
+    // A uniform scale and a move keep letters in one color as text: the glyph cache draws them, crisp. Any other matrix and any other paint
+    // draws their outlines.
+    let m = map.m;
+    let upright = m[1].abs() < 1e-6 && m[2].abs() < 1e-6 && m[0] > 0.0 && (m[0] - m[3]).abs() <= m[0] * 1e-4;
+    let plain = name == "text" && upright && !matches!(fill, Some(Ink::Server(_)));
+    let letters = |out: Out<'_>| {
+        if let Some(Ink::Color(c)) = fill
+            && let Some(color) = fade(c, of("fill-opacity", Property::FillOpacity))
+        {
+            text(on, child, Metrics::of(style), color, map, out);
+        }
+    };
+    if plain && stroke.is_none() {
+        return letters(out);
+    }
+    let subs = if name == "text" { outlines(on, child, Metrics::of(style), map.s) } else { shape::<NativeMath>(on, child, name, map.s) };
+    if subs.is_empty() {
+        return;
+    }
+    let put = |out: Out<'_>, ink: Ink, k: f32, buf: &[(f32, f32)], evenodd: bool| match ink {
+        _ if buf.is_empty() => {}
+        Ink::Color(c) => {
+            if let Some(color) = fade(c, k) {
+                out(Shape::Poly(buf, color, evenodd));
+            }
+        }
+        Ink::Server(id) => {
+            if let Some(server) = on.server(id, child, map, k) {
+                out(Shape::Shade(buf, evenodd, server));
+            }
+        }
+    };
+    let order = match on.nearest(child, "paint-order", Property::PaintOrder) {
+        None => [0, 1, 2],
+        Some(Given::Text(t)) => order(t.split_whitespace()),
+        Some(Given::Css(v)) => on.styles.map_or([0, 1, 2], |s| order_of(s, v)),
+    };
+    for part in order {
+        match (part, fill, stroke) {
+            (0, Some(_), _) if plain => letters(out),
+            (0, Some(ink), _) => {
+                buf.clear();
+                for sub in &subs {
+                    if sub.pts.len() > 1 {
+                        contour(buf, sub.pts.iter().map(|&p| map.at(p)));
+                    }
+                }
+                put(out, ink, of("fill-opacity", Property::FillOpacity), buf, name != "text" && evenodd(on, child));
+            }
+            (1, _, Some(ink)) => {
+                let st = Stroke::of(on, child, map.s);
+                buf.clear();
+                for sub in &subs {
+                    st.add(sub, map, buf);
+                }
+                put(out, ink, of("stroke-opacity", Property::StrokeOpacity), buf, false);
+            }
+            _ => {}
+        }
+        if part == 2 && marked(on) {
+            let width = Stroke::of(on, child, 1.0).half * 2.0;
+            on.markers(child, name, map, opacity, width, out, buf);
+        }
+    }
+}
+
+/// Can a shape of the page have a marker?
+fn marked(on: &On<'_>) -> bool {
+    on.doc.find_atom("marker").is_some()
+}
+
 /// Whether the `fill-rule` of the shape `node` is `evenodd`.
-fn evenodd(doc: &Document, root: NodeId, node: NodeId) -> bool {
-    nearest(doc, root, node, "fill-rule").is_some_and(|v| v.trim() == "evenodd")
+fn evenodd(on: &On<'_>, node: NodeId) -> bool {
+    on.nearest(node, "fill-rule", Property::FillRule).is_some_and(|v| v.word() == "evenodd")
 }
 
 impl Map {
@@ -395,12 +456,16 @@ fn transform(v: &str) -> Option<[f32; 6]> {
     Some(map.m)
 }
 
-/// The first number of a list attribute (`x`, `y`, `dx`, `dy`), in user units: a number, `px` or `em` of the font size `em`.
-fn first_len(doc: &Document, node: NodeId, name: &str, em: f32) -> Option<f32> {
+/// The first number of a list attribute (`x`, `y`, `dx`, `dy`), in user units: a number, `px`, `em` of the font size `em` or a percentage of `of`.
+fn first_len(doc: &Document, node: NodeId, name: &str, em: f32, of: f32) -> Option<f32> {
     let v = attr(doc, node, name)?.split(|c: char| c == ',' || c.is_whitespace()).find(|t| !t.is_empty())?;
-    match v.strip_suffix("em") {
-        Some(n) => n.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n * em),
-        None => num(v),
+    let times = |n: &str, k: f32| n.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n * k);
+    if let Some(n) = v.strip_suffix("em") {
+        times(n, em)
+    } else if let Some(n) = v.strip_suffix('%') {
+        times(n, of / 100.0)
+    } else {
+        num(v)
     }
 }
 
@@ -408,8 +473,8 @@ fn first_len(doc: &Document, node: NodeId, name: &str, em: f32) -> Option<f32> {
 type Run = (Option<f32>, Option<f32>, f32, f32, String, NodeId);
 
 /// The runs of the `text` element `node`, in document order, with the spaces collapsed. The positions of an element go to the run that
-/// comes next. `em` is the font size, for the `em` units of `x`, `y`, `dx` and `dy`.
-fn runs(doc: &Document, node: NodeId, em: f32) -> Vec<Run> {
+/// comes next. `em` is the font size and `view` the size of the user space, for the units of `x`, `y`, `dx` and `dy`.
+fn runs(doc: &Document, node: NodeId, em: f32, view: (f32, f32)) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     let mut pending = (None, None, 0.0, 0.0);
     let mut stack = vec![node];
@@ -425,8 +490,8 @@ fn runs(doc: &Document, node: NodeId, em: f32) -> Vec<Run> {
     for n in order {
         match doc.data(n) {
             NodeData::Element { .. } if n == node || matches!(doc.element_name(n), "tspan" | "a") => {
-                let l = |name| first_len(doc, n, name, em);
-                pending = (l("x").or(pending.0), l("y").or(pending.1), pending.2 + l("dx").unwrap_or(0.0), pending.3 + l("dy").unwrap_or(0.0));
+                let l = |name, of| first_len(doc, n, name, em, of);
+                pending = (l("x", view.0).or(pending.0), l("y", view.1).or(pending.1), pending.2 + l("dx", view.0).unwrap_or(0.0), pending.3 + l("dy", view.1).unwrap_or(0.0));
             }
             &NodeData::Text(span) => {
                 runs.push((pending.0, pending.1, pending.2, pending.3, doc.text(span).to_string(), n));
@@ -461,7 +526,7 @@ fn runs(doc: &Document, node: NodeId, em: f32) -> Vec<Run> {
 /// The advance of the letters `start` to `start + n` of `part` (`getComputedTextLength`, `getSubStringLength`), in user units. `part` is the
 /// `text` element `text`, or a `tspan` in it: the spaces collapse across the whole `text`. `None` when `start` is not before the end.
 pub fn text_length(doc: &Document, text: NodeId, part: NodeId, m: &Metrics, start: usize, n: usize) -> Option<f32> {
-    let runs = runs(doc, text, m.size);
+    let runs = runs(doc, text, m.size, (0.0, 0.0));
     let inside = |r: &Run| std::iter::successors(doc.parent(r.5), |&p| if p == text { None } else { doc.parent(p) }).any(|p| p == part);
     let mut chars = runs.iter().filter(|r| inside(r)).flat_map(|r| r.4.chars()).skip(start).peekable();
     chars.peek()?;
@@ -484,24 +549,26 @@ fn baseline_offset(name: &str, m: &Metrics) -> f32 {
 }
 
 /// The baseline of a run: `dominant-baseline` of its element or the nearest one above it, or `alignment-baseline` of its own element.
-fn baseline_shift(doc: &Document, root: NodeId, text_node: NodeId, m: &Metrics) -> f32 {
-    let Some(parent) = doc.parent(text_node) else { return 0.0 };
-    attr(doc, parent, "dominant-baseline")
-        .or_else(|| attr(doc, parent, "alignment-baseline"))
-        .or_else(|| std::iter::successors(Some(parent), |&n| if n == root { None } else { doc.parent(n) }).find_map(|n| attr(doc, n, "dominant-baseline")))
+fn baseline_shift(on: &On<'_>, text_node: NodeId, m: &Metrics) -> f32 {
+    let Some(parent) = on.doc.parent(text_node) else { return 0.0 };
+    attr(on.doc, parent, "dominant-baseline")
+        .is_none()
+        .then(|| attr(on.doc, parent, "alignment-baseline"))
+        .flatten()
+        .or_else(|| on.nearest(parent, "dominant-baseline", Property::DominantBaseline).map(Given::word))
         .map_or(0.0, |v| baseline_offset(v, m))
 }
 
 /// The runs of the `text` element `node` and where each one starts: `(x, baseline, index of the run)` in user units. The runs of a chunk (one
 /// `x`) move together for `text-anchor`.
-fn lay(doc: &Document, root: NodeId, node: NodeId, m: &Metrics) -> (Vec<Run>, Vec<(f32, f32, usize)>) {
-    let runs = runs(doc, node, m.size);
+fn lay(on: &On<'_>, node: NodeId, m: &Metrics) -> (Vec<Run>, Vec<(f32, f32, usize)>) {
+    let doc = on.doc;
+    let runs = runs(doc, node, m.size, on.view);
     // The attributes are rare: a page that has none skips the walk up the tree for each run.
-    let shifts = doc.find_atom("dominant-baseline").is_some() || doc.find_atom("alignment-baseline").is_some();
+    let shifts = on.css || doc.find_atom("dominant-baseline").is_some() || doc.find_atom("alignment-baseline").is_some();
     // `text-anchor` from the `text` or the nearest element above it: 0 start, 0.5 middle, 1 end.
-    let anchor = std::iter::successors(Some(node), |&n| if n == root { None } else { doc.parent(n) })
-        .find_map(|n| attr(doc, n, "text-anchor"))
-        .map_or(0.0, |v| match v.trim() {
+    let anchor = on.nearest(node, "text-anchor", Property::TextAnchor)
+        .map_or(0.0, |v| match v.word() {
             "middle" => 0.5,
             "end" => 1.0,
             _ => 0.0,
@@ -524,41 +591,38 @@ fn lay(doc: &Document, root: NodeId, node: NodeId, m: &Metrics) -> (Vec<Run>, Ve
         }
         x = r.0.unwrap_or(x) + r.2;
         y = r.1.unwrap_or(y) + r.3;
-        placed.push((x, y + if shifts { baseline_shift(doc, root, r.5, m) } else { 0.0 }, i));
+        placed.push((x, y + if shifts { baseline_shift(on, r.5, m) } else { 0.0 }, i));
         x += bare_layout::controls::text_width(m, &r.4);
     }
     shift(&mut placed, chunk, x);
     (runs, placed)
 }
 
-/// Draw the letters of the `text` element `node`. The runs of a chunk (one `x`) move together for `text-anchor`.
-fn text(doc: &Document, root: NodeId, node: NodeId, m: Metrics, color: u32, map: Map, out: Out<'_>) {
-    let (runs, placed) = lay(doc, root, node, &m);
-    // A uniform scale and a move keep the run as text: the glyph cache draws it, crisp. Any other matrix draws outlines.
-    let upright = map.m[1].abs() < 1e-6 && map.m[2].abs() < 1e-6 && map.m[0] > 0.0 && (map.m[0] - map.m[3]).abs() <= map.m[0] * 1e-4;
+/// Draw the letters of the `text` element `node`, whose user space has only a uniform scale and a move.
+fn text(on: &On<'_>, node: NodeId, m: Metrics, color: u32, map: Map, out: Out<'_>) {
+    let (runs, placed) = lay(on, node, &m);
+    for (x, y, i) in placed.into_iter().filter(|p| !runs[p.2].4.is_empty()) {
+        let (px, py) = map.at((x, y));
+        out(Shape::Text { x: px, baseline: py, size: m.size * map.s, color, face: m.face, text: &runs[i].4 });
+    }
+}
+
+/// The outlines of the letters of the `text` element `node`, in user units. Each curve gets as many lines as the size in pixels needs (about
+/// 0.3 px of error). `s`: pixels for each unit.
+fn outlines(on: &On<'_>, node: NodeId, m: Metrics, s: f32) -> Vec<Sub> {
+    let (runs, placed) = lay(on, node, &m);
+    let steps = ((m.size * s).sqrt() / 2.0).ceil().clamp(2.0, 12.0) as usize;
     let mut buf = Vec::new();
-    for (x, y, i) in placed {
-        if runs[i].4.is_empty() {
-            continue;
-        }
-        if upright {
-            let (px, py) = map.at((x, y));
-            out(Shape::Text { x: px, baseline: py, size: m.size * map.s, color, face: m.face, text: &runs[i].4 });
-            continue;
-        }
-        // A turned, skewed or unevenly scaled run: the outlines of its letters go through the whole matrix. Each curve gets as many lines as
-        // the size in pixels needs (about 0.3 px of error).
-        let steps = ((m.size * map.s).sqrt() / 2.0).ceil().clamp(2.0, 12.0) as usize;
-        buf.clear();
-        let mut pen = x;
+    let mut subs = Vec::new();
+    for (mut pen, y, i) in placed {
         for c in runs[i].4.chars() {
-            crate::glyphs::flatten(m.face, c, steps, |ex, ey| map.at((pen + ex * m.size, y + ey * m.size)), &mut buf);
+            buf.clear();
+            crate::glyphs::flatten(m.face, c, steps, |ex, ey| (pen + ex * m.size, y + ey * m.size), &mut buf);
+            subs.extend(buf.split(|p| p.0.is_nan()).filter(|l| l.len() > 1).map(|l| Sub { pts: l.to_vec(), closed: true }));
             pen += bare_layout::controls::text_width(&m, c.encode_utf8(&mut [0; 4]));
         }
-        if !buf.is_empty() {
-            out(Shape::Poly(&buf, color, false));
-        }
     }
+    subs
 }
 
 /// Add a contour to a polygon list.
@@ -570,8 +634,10 @@ fn contour(out: &mut Vec<(f32, f32)>, pts: impl Iterator<Item = (f32, f32)>) {
 }
 
 /// The polylines of a shape, in user units. `s`: pixels for each unit, to choose how many segments a curve needs.
-fn shape<M: GeometryMath>(doc: &Document, node: NodeId, name: &str, s: f32) -> Vec<Sub> {
-    let l = |n| len(doc, node, n);
+fn shape<M: GeometryMath>(on: &On<'_>, node: NodeId, name: &str, s: f32) -> Vec<Sub> {
+    let (doc, (vw, vh)) = (on.doc, on.view);
+    let l = |n: &str| len(doc, node, n, if n.starts_with('x') { vw } else { vh });
+    let own = |n: &str, p: Property, of: f32| if on.css { on.own(node, n, p) } else { attr(doc, node, n).map(Given::Text) }.and_then(|g| g.len(of));
     let pair = |c: &[f32]| (c[0], c[1]);
     match name {
         "path" => attr(doc, node, "d").map_or_else(Vec::new, |d| path::<M>(d, s)),
@@ -581,11 +647,16 @@ fn shape<M: GeometryMath>(doc: &Document, node: NodeId, name: &str, s: f32) -> V
             vec![Sub { pts: nums.chunks_exact(2).map(pair).collect(), closed: name == "polygon" }]
         }
         "rect" => {
-            let (x, y, w, h) = (l("x"), l("y"), l("width"), l("height"));
+            let size = |n: &str, p: Property, of: f32| match on.style(node).map(|s| s.get(p)) {
+                Some(v @ Value::Length(_)) => Given::Css(v).len(of),
+                _ => attr(doc, node, n).and_then(|v| Given::Text(v).len(of)),
+            };
+            let (x, y) = (own("x", Property::X, vw).unwrap_or(0.0), own("y", Property::Y, vh).unwrap_or(0.0));
+            let (w, h) = (size("width", Property::Width, vw).unwrap_or(0.0), size("height", Property::Height, vh).unwrap_or(0.0));
             if w <= 0.0 || h <= 0.0 {
                 return Vec::new();
             }
-            let (rx, ry) = (attr(doc, node, "rx").and_then(num), attr(doc, node, "ry").and_then(num));
+            let (rx, ry) = (own("rx", Property::Rx, vw), own("ry", Property::Ry, vh));
             let (rx, ry) = (rx.or(ry).unwrap_or(0.0).clamp(0.0, w / 2.0), ry.or(rx).unwrap_or(0.0).clamp(0.0, h / 2.0));
             let mut pts = vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
             if rx > 0.0 && ry > 0.0 {
@@ -602,11 +673,10 @@ fn shape<M: GeometryMath>(doc: &Document, node: NodeId, name: &str, s: f32) -> V
             vec![sub]
         }
         "circle" | "ellipse" => {
-            let (rx, ry) = if name == "circle" { (l("r"), l("r")) } else { (l("rx"), l("ry")) };
+            let (cx, cy, rx, ry) = round(on, node, name);
             if rx <= 0.0 || ry <= 0.0 {
                 return Vec::new();
             }
-            let (cx, cy) = (l("cx"), l("cy"));
             let n = ((rx.max(ry) * s * 6.0).ceil() as usize).clamp(16, 360);
             // The corners of a polygon are on the curve, so it holds less than the curve: a larger radius gives the same area.
             let k = fit::<M>(n);
@@ -620,227 +690,18 @@ fn shape<M: GeometryMath>(doc: &Document, node: NodeId, name: &str, s: f32) -> V
     }
 }
 
-/// Read numbers, flags and commands out of the text of a path.
-struct Scan<'a> {
-    s: &'a [u8],
-    i: usize,
-}
-
-impl Scan<'_> {
-    fn skip(&mut self) {
-        while self.i < self.s.len() && (self.s[self.i].is_ascii_whitespace() || self.s[self.i] == b',') {
-            self.i += 1;
-        }
-    }
-
-    fn num(&mut self) -> Option<f32> {
-        self.skip();
-        let start = self.i;
-        let at = |s: &Self, i: usize| s.s.get(i).copied().unwrap_or(0);
-        if matches!(at(self, self.i), b'+' | b'-') {
-            self.i += 1;
-        }
-        let digits = |s: &mut Self| {
-            let from = s.i;
-            while at(s, s.i).is_ascii_digit() {
-                s.i += 1;
-            }
-            s.i > from
-        };
-        let int = digits(self);
-        let mut frac = false;
-        if at(self, self.i) == b'.' {
-            self.i += 1;
-            frac = digits(self);
-        }
-        if !int && !frac {
-            self.i = start;
-            return None;
-        }
-        if matches!(at(self, self.i), b'e' | b'E') {
-            let save = self.i;
-            self.i += 1;
-            if matches!(at(self, self.i), b'+' | b'-') {
-                self.i += 1;
-            }
-            if !digits(self) {
-                self.i = save;
-            }
-        }
-        std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok()
-    }
-
-    /// An arc flag is one digit, with no separator needed after it.
-    fn flag(&mut self) -> Option<bool> {
-        self.skip();
-        let f = match self.s.get(self.i)? {
-            b'0' => false,
-            b'1' => true,
-            _ => return None,
-        };
-        self.i += 1;
-        Some(f)
-    }
-
-    fn command(&mut self) -> Option<u8> {
-        self.skip();
-        let c = *self.s.get(self.i)?;
-        c.is_ascii_alphabetic().then(|| {
-            self.i += 1;
-            c
-        })
-    }
-}
-
-/// The polylines of a path (`d`). A mistake ends the path: what came before it is drawn (SVG 2, "error handling").
-fn path<M: GeometryMath>(d: &str, s: f32) -> Vec<Sub> {
-    let mut sc = Scan { s: d.as_bytes(), i: 0 };
-    let mut subs: Vec<Sub> = Vec::new();
-    let (mut cur, mut start, mut ctl) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 0.0f32));
-    // The command that goes on if numbers follow, and the kind (in lowercase) of the segment before.
-    let (mut cmd, mut prev) = (0u8, 0u8);
-    loop {
-        sc.skip();
-        if sc.i >= sc.s.len() {
-            break;
-        }
-        let c = match (sc.command(), cmd) {
-            (Some(c), _) => c,
-            (None, b'M') => b'L',
-            (None, b'm') => b'l',
-            (None, 0 | b'z' | b'Z') => break,
-            (None, c) => c,
-        };
-        if cmd == 0 && !matches!(c, b'M' | b'm') {
-            break;
-        }
-        cmd = c;
-        let kind = c.to_ascii_lowercase();
-        let (ox, oy) = if c.is_ascii_lowercase() { cur } else { (0.0, 0.0) };
-        let done = (|| {
-            match kind {
-                b'm' | b'l' => {
-                    let p = (sc.num()? + ox, sc.num()? + oy);
-                    if kind == b'm' {
-                        subs.push(Sub { pts: vec![p], closed: false });
-                        start = p;
-                        cmd = if c == b'm' { b'l' } else { b'L' };
-                    } else {
-                        cur_sub(&mut subs, cur).pts.push(p);
-                    }
-                    cur = p;
-                }
-                b'h' | b'v' => {
-                    let v = sc.num()?;
-                    cur = if kind == b'h' { (v + ox, cur.1) } else { (cur.0, v + oy) };
-                    cur_sub(&mut subs, cur).pts.push(cur);
-                }
-                b'c' | b's' => {
-                    let c1 = if kind == b'c' { (sc.num()? + ox, sc.num()? + oy) } else if matches!(prev, b'c' | b's') { (2.0 * cur.0 - ctl.0, 2.0 * cur.1 - ctl.1) } else { cur };
-                    let (c2, p) = ((sc.num()? + ox, sc.num()? + oy), (sc.num()? + ox, sc.num()? + oy));
-                    cubic::<M>(&mut cur_sub(&mut subs, cur).pts, cur, c1, c2, p, s);
-                    (ctl, cur) = (c2, p);
-                }
-                b'q' | b't' => {
-                    let q = if kind == b'q' { (sc.num()? + ox, sc.num()? + oy) } else if matches!(prev, b'q' | b't') { (2.0 * cur.0 - ctl.0, 2.0 * cur.1 - ctl.1) } else { cur };
-                    let p = (sc.num()? + ox, sc.num()? + oy);
-                    quad::<M>(&mut cur_sub(&mut subs, cur).pts, cur, q, p, s);
-                    (ctl, cur) = (q, p);
-                }
-                b'a' => {
-                    let (rx, ry, rot) = (sc.num()?, sc.num()?, sc.num()?);
-                    let (large, sweep) = (sc.flag()?, sc.flag()?);
-                    let p = (sc.num()? + ox, sc.num()? + oy);
-                    arc::<M>(&mut cur_sub(&mut subs, cur).pts, cur, (rx, ry, rot, large, sweep), p, s);
-                    cur = p;
-                }
-                b'z' => {
-                    if let Some(last) = subs.last_mut() {
-                        last.closed = true;
-                    }
-                    cur = start;
-                }
-                _ => return None,
-            }
-            Some(())
-        })();
-        if done.is_none() {
-            break;
-        }
-        prev = kind;
-    }
-    // A lone point (an `M` with nothing after it) draws nothing. A closed one (`M x y z`) draws a dot with a round or a square cap.
-    subs.retain(|s| s.pts.len() > 1 || s.closed);
-    subs
-}
-
-/// The polyline that a segment is added to: the open one at the end, or a new one at the current point (after a `Z`).
-fn cur_sub(subs: &mut Vec<Sub>, cur: (f32, f32)) -> &mut Sub {
-    if subs.last().is_none_or(|l| l.closed) {
-        subs.push(Sub { pts: vec![cur], closed: false });
-    }
-    subs.last_mut().expect("one polyline")
-}
-
-fn cubic<M: GeometryMath>(out: &mut Vec<(f32, f32)>, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), s: f32) {
-    let d = |a: (f32, f32), b: (f32, f32)| M::hypot(a.0-b.0,a.1-b.1);
-    let n = ((d(p0, p1) + d(p1, p2) + d(p2, p3)) * s / 1.5).ceil().clamp(4.0, 96.0) as usize;
-    for i in 1..=n {
-        let t = i as f32 / n as f32;
-        let u = 1.0 - t;
-        let (a, b, c, e) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-        out.push((a * p0.0 + b * p1.0 + c * p2.0 + e * p3.0, a * p0.1 + b * p1.1 + c * p2.1 + e * p3.1));
-    }
-}
-
-fn quad<M: GeometryMath>(out: &mut Vec<(f32, f32)>, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), s: f32) {
-    let c1 = (p0.0 + 2.0 / 3.0 * (p1.0 - p0.0), p0.1 + 2.0 / 3.0 * (p1.1 - p0.1));
-    let c2 = (p2.0 + 2.0 / 3.0 * (p1.0 - p2.0), p2.1 + 2.0 / 3.0 * (p1.1 - p2.1));
-    cubic::<M>(out, p0, c1, c2, p2, s);
-}
-
-/// An elliptical arc from `from` to `to` (SVG 2, "implementation notes": endpoint to center). `(rx, ry, rotation in degrees, large, sweep)`.
-fn arc<M: GeometryMath>(out: &mut Vec<(f32, f32)>, from: (f32, f32), (rx, ry, rot, large, sweep): (f32, f32, f32, bool, bool), to: (f32, f32), s: f32) {
-    let (mut rx, mut ry) = (rx.abs(), ry.abs());
-    if from == to {
-        return;
-    }
-    if rx == 0.0 || ry == 0.0 {
-        out.push(to);
-        return;
-    }
-    let (sin, cos) = M::sin_cos(rot.to_radians());
-    let (dx, dy) = ((from.0 - to.0) / 2.0, (from.1 - to.1) / 2.0);
-    let (x1, y1) = (cos * dx + sin * dy, -sin * dx + cos * dy);
-    let scale = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
-    if scale > 1.0 {
-        let k = scale.sqrt();
-        (rx, ry) = (rx * k, ry * k);
-    }
-    let (rx2, ry2) = (rx * rx, ry * ry);
-    let num = (rx2 * ry2 - rx2 * y1 * y1 - ry2 * x1 * x1).max(0.0);
-    let coef = (num / (rx2 * y1 * y1 + ry2 * x1 * x1)).sqrt() * if large == sweep { -1.0 } else { 1.0 };
-    let (cxp, cyp) = (coef * rx * y1 / ry, -coef * ry * x1 / rx);
-    let (cx, cy) = (cos * cxp - sin * cyp + (from.0 + to.0) / 2.0, sin * cxp + cos * cyp + (from.1 + to.1) / 2.0);
-    let angle = |ux: f32, uy: f32, vx: f32, vy: f32| M::atan2(ux * vy - uy * vx,ux * vx + uy * vy);
-    let (ux, uy) = ((x1 - cxp) / rx, (y1 - cyp) / ry);
-    let theta = angle(1.0, 0.0, ux, uy);
-    let mut delta = angle(ux, uy, (-x1 - cxp) / rx, (-y1 - cyp) / ry);
-    if !sweep && delta > 0.0 {
-        delta -= std::f32::consts::TAU;
-    } else if sweep && delta < 0.0 {
-        delta += std::f32::consts::TAU;
-    }
-    // A step that keeps a segment within 0.05 px of the curve.
-    let r = rx.max(ry) * s;
-    let step = if r > 0.05 { 2.0 * M::acos(1.0 - 0.05 / r) } else { 1.0 };
-    let n = ((delta.abs() / step.max(0.02)).ceil() as usize).clamp(2, 256);
-    for i in 1..n {
-        let t = theta + delta * i as f32 / n as f32;
-        let (px, py) = (rx * M::cos(t), ry * M::sin(t));
-        out.push((cos * px - sin * py + cx, sin * px + cos * py + cy));
-    }
-    out.push(to);
+/// The middle and the two radii of a `circle` or an `ellipse`.
+fn round(on: &On<'_>, node: NodeId, name: &str) -> (f32, f32, f32, f32) {
+    let own = |n: &str, p: Property, of: f32| if on.css { on.own(node, n, p) } else { attr(on.doc, node, n).map(Given::Text) }.and_then(|g| g.len(of));
+    let (rx, ry) = if name == "circle" {
+        let r = own("r", Property::R, on.diagonal());
+        (r, r)
+    } else {
+        let (rx, ry) = (own("rx", Property::Rx, on.view.0), own("ry", Property::Ry, on.view.1));
+        (rx.or(ry), ry.or(rx))
+    };
+    let at = |n: &str, p: Property, of: f32| own(n, p, of).unwrap_or(0.0);
+    (at("cx", Property::Cx, on.view.0), at("cy", Property::Cy, on.view.1), rx.unwrap_or(0.0), ry.unwrap_or(0.0))
 }
 
 /// The stroke of a shape: its width in pixels, the end of a line, the corner of two lines and the limit of a miter.
@@ -877,25 +738,13 @@ fn even(mut list: Vec<f32>) -> Vec<f32> {
     list
 }
 
-/// The value of `name` in the `style` attribute or the attributes of `node`, or of the nearest element above it that has it, up to the `<svg>` `root`.
-fn nearest<'a>(doc: &'a Document, root: NodeId, node: NodeId, name: &str) -> Option<&'a str> {
-    let mut n = Some(node);
-    while let Some(e) = n {
-        if let Some(v) = inline(doc, e, name).or_else(|| attr(doc, e, name)) {
-            return Some(v);
-        }
-        n = if e == root { None } else { doc.parent(e) };
-    }
-    None
-}
-
 /// `stroke-dasharray` (user units) and `stroke-dashoffset` of `node`, each from the nearest element up to the `<svg>` `root` that has it in the
 /// cascade (a style sheet or the `style` attribute) or as an attribute. The cascade beats the attribute of the same element. An offset of 0
 /// in the cascade is its starting value, so the attribute is read then.
 fn dash(doc: &Document, styles: &Styles, root: NodeId, node: NodeId) -> (Vec<f32>, f32) {
     let (mut array, mut offset, mut n) = (None, None, Some(node));
     while let Some(e) = n {
-        let style = styles.style(e).filter(|st| st.picture_set() != 0);
+        let style = styles.style(e).filter(|st| st.has(groups::SVG));
         let cascade = |p| style.map_or(Value::Initial, |st| st.picture(p));
         let own = |name| inline(doc, e, name).or_else(|| attr(doc, e, name));
         if array.is_none() {
@@ -921,15 +770,16 @@ fn dash(doc: &Document, styles: &Styles, root: NodeId, node: NodeId) -> (Vec<f32
 impl Stroke {
     /// Read the `style` attribute or the attributes of the shape, or of the nearest element above it that has them, up to the `<svg>`.
     /// The dash comes from `dash`.
-    fn of(doc: &Document, styles: &Styles, root: NodeId, node: NodeId, s: f32) -> Stroke {
-        let find = |name: &str| nearest(doc, root, node, name);
-        let word = |name: &str, list: &[&str]| find(name).and_then(|v| list.iter().position(|w| v.trim() == *w)).unwrap_or(0) as u8;
-        let (dash, offset) = dash(doc, styles, root, node);
+    fn of(on: &On<'_>, node: NodeId, s: f32) -> Stroke {
+        let word = |name: &str, p: Property, list: &[&str]| on.nearest(node, name, p).and_then(|v| list.iter().position(|w| v.word() == *w)).unwrap_or(0) as u8;
+        let (dash, offset) = on.styles.map_or((Vec::new(), 0.0), |styles| dash(on.doc, styles, on.root, node));
+        // `vector-effect: non-scaling-stroke`: the widths are in pixels.
+        let s = if (on.css || on.doc.find_atom("vector-effect").is_some()) && on.own(node, "vector-effect", Property::VectorEffect).is_some_and(|v| v.word() == "non-scaling-stroke") { 1.0 } else { s };
         Stroke {
-            half: find("stroke-width").and_then(num).filter(|w| *w >= 0.0).unwrap_or(1.0) * s / 2.0,
-            cap: word("stroke-linecap", &["butt", "round", "square"]),
-            join: word("stroke-linejoin", &["miter", "round", "bevel"]),
-            miter: find("stroke-miterlimit").and_then(num).filter(|m| *m >= 1.0).unwrap_or(4.0),
+            half: on.nearest(node, "stroke-width", Property::StrokeWidth).and_then(|v| v.len(on.diagonal())).filter(|w| *w >= 0.0).unwrap_or(1.0) * s / 2.0,
+            cap: word("stroke-linecap", Property::StrokeLinecap, &["butt", "round", "square"]),
+            join: word("stroke-linejoin", Property::StrokeLinejoin, &["miter", "round", "bevel"]),
+            miter: on.nearest(node, "stroke-miterlimit", Property::StrokeMiterlimit).and_then(|v| v.len(0.0)).filter(|m| *m >= 1.0).unwrap_or(4.0),
             dash: dash.into_iter().map(|d| d * s).collect(),
             offset: offset * s,
         }
@@ -1347,7 +1197,7 @@ mod file_tests {
 
 /// Flatten a shape with the same curve approximation used by painting.
 pub fn geometry<M: GeometryMath>(doc: &Document, node: NodeId) -> Vec<Vec<(f32,f32)>> {
-    shape::<M>(doc,node,doc.element_name(node),1.0).into_iter().map(|mut sub| {
+    shape::<M>(&On::new(doc,None,0,node,(0.0,0.0)),node,doc.element_name(node),1.0).into_iter().map(|mut sub| {
         if sub.closed && !sub.pts.is_empty() {sub.pts.push(sub.pts[0]);}
         sub.pts
     }).collect()

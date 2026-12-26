@@ -27,6 +27,8 @@ pub(crate) struct Run<'a> {
     pub metrics: Metrics,
     pub transform: Transform,
     pub spacing: (f32, f32),
+    /// The distance of the tab stops.
+    pub tab: f32,
     pub policy: Wrap,
 }
 
@@ -59,7 +61,7 @@ pub(crate) fn opportunities(runs: &[Run<'_>], mut word_start: bool, line_x: f32)
         for (at, c) in run.text.char_indices() {
             let previous = run.metrics.px(units) + letters as f32 * run.spacing.0 + spaces as f32 * run.spacing.1 + tabs;
             if c == '\t' {
-                let stop = run.metrics.px(8 * run.metrics.face.space()) + 8.0 * (run.spacing.0 + run.spacing.1);
+                let stop = run.tab;
                 let pen = line_x + run.x + previous;
                 if stop > 0.0 {
                     tabs += ((pen / stop).floor() + 1.0) * stop - pen;

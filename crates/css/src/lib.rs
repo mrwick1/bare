@@ -5,7 +5,9 @@ pub mod calc;
 pub mod cascade;
 pub mod color;
 mod colors;
+pub mod container;
 pub mod content;
+pub mod counters;
 pub mod families;
 pub mod font_face;
 pub mod modern_color;
@@ -14,12 +16,22 @@ pub mod generated;
 pub mod gradient;
 #[cfg(test)]
 mod gradient_tests;
+pub mod flow;
+#[cfg(test)]
+mod flow_tests;
+#[cfg(test)]
+mod light_dark_tests;
 pub mod grid;
 pub mod hints;
 pub mod matching;
 pub mod motion;
 pub mod parser;
+pub mod path;
+pub mod rare;
+#[cfg(test)]
+mod rare_tests;
 pub mod rule_cache;
+pub mod shapes;
 mod scan;
 pub mod selector;
 #[cfg(test)]
@@ -46,6 +58,7 @@ mod values_grid_gap_tests;
 mod values_cap_tests;
 #[cfg(test)]
 mod values_translate_calc_tests;
+pub mod mix;
 pub mod tokenizer;
 pub mod transform;
 pub mod urls;

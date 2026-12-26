@@ -135,8 +135,8 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
                     }
                     open.push((f.end, FIXED, 0.0, 0.0, 0.0, 0.0));
                 }
-                // An inline box has a piece on each line and is not modelled: it stays at its normal place.
-                Keyword::Sticky if tree.kind(f.node) != crate::boxes::Kind::Inline => {
+                // The pieces of an inline box on the other lines move with the first one (`sticky::finish` reads them all).
+                Keyword::Sticky if tree.kind(f.node) != crate::boxes::Kind::Inline || !out.sticky_index.contains_key(&(f.node.index() as u32)) => {
                     while sticks.last().is_some_and(|s| s.0 as usize <= i) {
                         sticks.pop();
                     }

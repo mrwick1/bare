@@ -280,8 +280,12 @@ fn a_page_with_motion_reads_by_the_whole_cascade() {
     let page = "<!doctype html><html><body><div id=a style='transition: opacity 1s'>x</div><div id=b>y</div></body></html>";
     let src = "var a = document.getElementById('a'); getComputedStyle(a).opacity; a.style.opacity = '0'; getComputedStyle(a).opacity";
     let (mut lazy, mut full) = (at(page), at(page));
+    // The value moves with the time: the same time for both.
+    lazy.use_virtual_clock_at(1000.0).unwrap();
+    full.use_virtual_clock_at(1000.0).unwrap();
     js(&mut full, "getComputedStyle(document.body).width; 0");
-    assert_eq!(js(&mut lazy, src), js(&mut full, src));
+    assert_eq!(js(&mut lazy, src), "1");
+    assert_eq!(js(&mut full, src), "1");
 }
 
 fn lim(name: &'static str) -> String {

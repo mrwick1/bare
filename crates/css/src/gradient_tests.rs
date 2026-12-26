@@ -5,7 +5,9 @@ use crate::values::{Property, Side, Value, parse_declaration};
 
 fn read(name: &str, value: &str) -> Option<Gradient> {
     let (mut side, mut out) = (Side::default(), Vec::new());
-    assert!(parse_declaration(name, value, false, &mut side, &mut out), "{value}");
+    if !parse_declaration(name, value, false, &mut side, &mut out) {
+        return None;
+    }
     let image = out.iter().find(|d| d.property == Property::BackgroundImage).expect("an image");
     match image.value {
         Value::Grid(i) => match &side.grids[i as usize] {
@@ -86,11 +88,11 @@ fn what_we_cannot_draw_is_none() {
 }
 
 #[test]
-fn a_mask_gradient_stays_none() {
+fn a_mask_can_be_a_gradient() {
     for name in ["mask-image", "mask"] {
         let (mut side, mut out) = (Side::default(), Vec::new());
         assert!(parse_declaration(name, "linear-gradient(red, blue)", false, &mut side, &mut out));
-        assert!(!out.iter().any(|d| matches!(d.value, Value::Grid(_))), "{name}");
+        assert!(out.iter().any(|d| d.property == Property::MaskImage && matches!(d.value, Value::Grid(_))), "{name}");
     }
 }
 

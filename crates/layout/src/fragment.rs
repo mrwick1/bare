@@ -66,19 +66,20 @@ pub struct Layout {
     pub tracks: Option<Tracks>,
     /// What the next layout of a window can use again (`crate::layout_kept`). `None` for the other layouts.
     pub kept: Option<crate::keep::Kept>,
-    /// The boxes that `transform` turns, flips, scales or skews (`bare_css::transform::warps`), by `NodeId::index`. Empty on most pages. The fragments of such
+    /// The boxes that `transform` turns, flips, scales or skews (`turns.rs`), by `NodeId::index`. Empty on most pages. The fragments of such
     /// a box and of what it holds stay where they are without the transform; paint and the hit test apply the matrix.
     pub turns: Vec<Turn>,
 }
 
 /// A box that a matrix warps. `m` maps a point of the page (as the fragments have it, before this transform and those around the box)
-/// to its place after the transform (`bare_css::transform::at`). The move is in whole pixels for a turn by a quarter or a flip.
+/// to its place after the transform (`bare_css::transform::Mat`). The move is in whole pixels for a turn by a quarter or a flip. A matrix
+/// that cannot be undone (`scale(0)`, the hidden back of a box) shows nothing of the box.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Turn {
     pub node: u32,
     /// The place of the fragment of the box in `Layout::fragments`.
     pub frag: u32,
-    pub m: [f32; 6],
+    pub m: bare_css::transform::Mat,
 }
 
 impl Layout {
