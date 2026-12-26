@@ -395,17 +395,13 @@ fn a_dead_port_gives_an_error_at_once() {
 }
 
 #[test]
-fn a_server_that_was_silent_for_a_whole_timeout_gets_no_hedge_time_for_a_while() {
+fn a_server_that_was_silent_while_another_one_answered_gets_no_hedge_time_for_a_while() {
     let (silent, good) = (both(Act::Drop, 1), both(Act::Answer, 2));
     let (h, servers) = (health(), [silent.addr, good.addr]);
     let t = Instant::now();
     assert_eq!(lookup(h, &servers, "a.test").unwrap().0, vec![good.v4(), good.v6()]); // pays the hedge time once
     assert!(t.elapsed() >= ms(900));
-    // The thread that listens to the silent server ends after `TIMEOUT` and writes it down.
-    while h.lock().unwrap().until.is_empty() {
-        assert!(t.elapsed() < ms(8000), "the silent server was not written down");
-        std::thread::sleep(ms(50));
-    }
+    assert_eq!(h.lock().unwrap().until.len(), 1, "the silent server was not written down");
     let before = silent.seen.load(Relaxed);
     let t = Instant::now();
     assert_eq!(lookup(h, &servers, "b.test").unwrap().0, vec![good.v4(), good.v6()]);
@@ -415,7 +411,7 @@ fn a_server_that_was_silent_for_a_whole_timeout_gets_no_hedge_time_for_a_while()
 }
 
 #[test]
-fn a_slow_server_is_not_written_down_as_silent() {
+fn a_slow_server_is_written_down_only_until_its_answer_comes() {
     let (slow, good) = (both(Act::Delay(2500), 1), both(Act::Answer, 2));
     let (h, servers) = (health(), [slow.addr, good.addr]);
     assert_eq!(lookup(h, &servers, "a.test").unwrap().0, vec![good.v4(), good.v6()]);
