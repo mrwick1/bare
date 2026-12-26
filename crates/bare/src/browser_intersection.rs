@@ -369,10 +369,10 @@ fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
         crate::browser_lazy::tag(d, it, proto, name)?;
         ctors.push(f);
     }
-    d.def_method_s(it, observer, "observe", 1, observe)?;
-    d.def_method_s(it, observer, "unobserve", 1, unobserve)?;
-    d.def_method_s(it, observer, "disconnect", 0, disconnect)?;
-    d.def_method_s(it, observer, "takeRecords", 0, take_records)?;
+    d.def_method_enum_s(it, observer, "observe", 1, observe, true)?;
+    d.def_method_enum_s(it, observer, "unobserve", 1, unobserve, true)?;
+    d.def_method_enum_s(it, observer, "disconnect", 0, disconnect, true)?;
+    d.def_method_enum_s(it, observer, "takeRecords", 0, take_records, true)?;
     d.def_get_s(it, observer, "root", root_get, None)?;
     d.def_get_s(it, observer, "rootMargin", margin_get, None)?;
     d.def_get_s(it, observer, "thresholds", thresholds_get, None)?;

@@ -576,8 +576,17 @@ impl Hub {
         mine
     }
 
-    /// The versions with an event and no worker: client `host` starts them now.
+    /// The versions with an event and no worker: client `host` starts them now. An event for a version that is gone (its script threw, or
+    /// its registration ended) is dropped: a worker for it cannot start, and each page would try again in each turn.
     pub(crate) fn to_start(&mut self, host: u64, now: f64) -> Vec<u64> {
+        let gone: Vec<u64> = self.events.iter().map(|e| e.ver).filter(|&v| self.ver(v).is_none() && self.runs.iter().all(|r| r.ver != v)).collect();
+        for ver in gone {
+            self.events.retain(|e| e.ver != ver);
+            let open: Vec<u64> = self.fetches.iter().filter(|f| f.1 == ver).map(|f| f.3).collect();
+            for id in open {
+                self.fetch_reply(id, FetchReply::Fallback);
+            }
+        }
         let mut out: Vec<u64> = Vec::new();
         for e in &self.events {
             if !out.contains(&e.ver) && self.runs.iter().all(|r| r.ver != e.ver) {

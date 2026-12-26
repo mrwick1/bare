@@ -1242,10 +1242,7 @@ fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<bool>
             true
         }
         "font" => font(slice, value, emit),
-        "font-family" => is_family(slice) && {
-            emit(FontFamily, family(value, 0));
-            true
-        },
+        "font-family" => is_family(slice) && family(value, 0).map(|v| emit(FontFamily, v)).is_some(),
         "list-style" => match slice {
             [one] => longhand(ListStyleType, *one).map(|v| emit(ListStyleType, v)).is_some(),
             _ => false,
@@ -1800,13 +1797,8 @@ fn is_family(parts: &[Part]) -> bool {
     !parts.is_empty() && parts.iter().all(|p| matches!(p, Part::Keyword(_) | Part::Color(_) | Part::ColorExpr(_) | Part::Other))
 }
 
-/// The face for a `font-family` list, after the first `skip` parts of `value`: the keyword `Monospace`, `Serif` or `SansSerif`. The first entry decides. A value is 8
-/// bytes and has no list, and the browser has three text faces. A monospace name gives Noto Sans Mono: a name with `mono` in it (`monospace`, `ui-monospace`,
-/// `SFMono-Regular`, `JetBrains Mono`), a name with the word `code` (`Source Code Pro`, `Fira Code`), `Menlo`, `Monaco`, `Consolas` or `Courier`. A
-/// serif name (`serif`, `ui-serif`, any name with `serif` and no `sans` in it, `Times New Roman`, `Georgia`, `Cambria`, `Garamond`, `Palatino`, `Book Antiqua`
-/// and a few more) gives Noto Serif. Any other name gives Noto Sans: we cannot know that a font is missing, and a page that lists `Verdana, monospace` wants proportional text. A part is one
-/// token, or one block.
-fn family(value: &str, skip: usize) -> Value {
+/// The value of a `font-family` list, after the first `skip` parts of `value`: see `families`. `None` when the list is not good. A part is one token, or one block.
+fn family(value: &str, skip: usize) -> Option<Value> {
     let mut tokens = tokenize(value);
     for _ in 0..skip {
         while let Some(token) = tokens.next() {
@@ -1818,39 +1810,7 @@ fn family(value: &str, skip: usize) -> Value {
             break;
         }
     }
-    // The first entry in lowercase, with one space between its words. A longer entry than the buffer is not a monospace name.
-    let (mut buf, mut len, mut long) = ([0u8; 48], 0, false);
-    let mut add = |text: &str| {
-        let space = (len > 0) as usize;
-        if len + space + text.len() > buf.len() {
-            long = true;
-            return;
-        }
-        if space == 1 {
-            buf[len] = b' ';
-            len += 1;
-        }
-        buf[len..len + text.len()].copy_from_slice(text.as_bytes());
-        buf[len..len + text.len()].make_ascii_lowercase();
-        len += text.len();
-    };
-    for token in tokens {
-        match token {
-            Token::Ident(word) => add(&word),
-            Token::String(text) => {
-                add(&text);
-                break;
-            }
-            Token::Comma => break,
-            _ => {}
-        }
-    }
-    let name = if long { "" } else { std::str::from_utf8(&buf[..len]).unwrap_or("") };
-    let mono = name.contains("mono") || name.split(' ').any(|w| w == "code") || matches!(name, "menlo" | "monaco" | "consolas" | "courier" | "courier new");
-    let serif = (name.contains("serif") && !name.contains("sans"))
-        || ["garamond", "palatino", "baskerville", "caslon"].iter().any(|w| name.contains(w))
-        || matches!(name, "times" | "times new roman" | "georgia" | "cambria" | "book antiqua" | "bookman" | "bookman old style" | "century schoolbook" | "constantia" | "charter" | "didot" | "hoefler text" | "iowan old style" | "bodoni mt");
-    Value::Keyword(if mono { Keyword::Monospace } else if serif { Keyword::Serif } else { Keyword::SansSerif })
+    crate::families::parse(tokens)
 }
 
 /// `font: [style] [weight] size[/line-height] family`. The family is the last part: see `family`.
@@ -1894,11 +1854,12 @@ fn font(slice: &[Part], value: &str, emit: &mut dyn FnMut(Property, Value)) -> b
     if !is_family(&slice[i.min(slice.len())..]) {
         return false;
     }
+    let Some(family) = family(value, i) else { return false };
     emit(FontStyle, style);
     emit(FontWeight, weight);
     emit(FontSize, size);
     emit(LineHeight, line_height);
-    emit(FontFamily, family(value, i));
+    emit(FontFamily, family);
     true
 }
 
@@ -2196,6 +2157,10 @@ mod tests {
         assert!(parse("transform", "wobble(1px)").is_empty());
         assert!(parse("transform", "translateX(5)").is_empty());
         assert!(parse("translate", "5").is_empty());
+    }
+
+    fn face(v: Value) -> Value {
+        Value::Keyword(crate::families::generic(v))
     }
 
     fn one(name: &str, value: &str) -> Option<Value> {
@@ -2530,21 +2495,21 @@ mod tests {
         assert_eq!(parse("font-weight", "1001"), vec![]);
         assert_eq!(parse("font-weight", "10px"), vec![]);
         assert_eq!(one("font-style", "italic"), Some(Value::Keyword(K::Italic)));
-        assert_eq!(one("font-family", "Verdana, sans-serif"), Some(Value::Keyword(K::SansSerif)));
-        assert_eq!(one("font-family", "\"Courier New\", Verdana"), Some(Value::Keyword(K::Monospace)));
-        assert_eq!(one("font-family", "COURIER NEW"), Some(Value::Keyword(K::Monospace)));
+        assert_eq!(one("font-family", "Verdana, sans-serif").map(face), Some(Value::Keyword(K::SansSerif)));
+        assert_eq!(one("font-family", "\"Courier New\", Verdana").map(face), Some(Value::Keyword(K::Monospace)));
+        assert_eq!(one("font-family", "COURIER NEW").map(face), Some(Value::Keyword(K::Monospace)));
         for mono in ["\"Source Code Pro\", monospace", "\"Fira Code\"", "\"JetBrains Mono\", monospace", "\"SF Mono\"", "\"Cascadia Code\", Consolas", "\"IBM Plex Mono\", monospace"] {
-            assert_eq!(one("font-family", mono), Some(Value::Keyword(K::Monospace)), "{mono}");
+            assert_eq!(one("font-family", mono).map(face), Some(Value::Keyword(K::Monospace)), "{mono}");
         }
-        assert_eq!(one("font-family", "Verdana, monospace"), Some(Value::Keyword(K::SansSerif)), "the first entry decides");
+        assert_eq!(one("font-family", "Verdana, monospace").map(face), Some(Value::Keyword(K::SansSerif)), "the first entry decides");
         for serif in ["serif", "SERIF", "ui-serif", "Times", "\"Times New Roman\", Times, serif", "Georgia, serif", "Cambria", "Garamond", "\"EB Garamond\"", "Palatino", "\"Palatino Linotype\"", "\"Book Antiqua\"", "\"Noto Serif\"", "\"Source Serif Pro\"", "Baskerville"] {
-            assert_eq!(one("font-family", serif), Some(Value::Keyword(K::Serif)), "{serif}");
+            assert_eq!(one("font-family", serif).map(face), Some(Value::Keyword(K::Serif)), "{serif}");
         }
         for sans in ["Verdana, serif", "sans-serif", "ui-sans-serif, serif", "\"Noto Sans\", serif", "\"IBM Plex Sans\"", "system-ui", "Arial, \"Times New Roman\"", "\"Serif Mono\"", "Unknown, Georgia"] {
             assert_ne!(one("font-family", sans), Some(Value::Keyword(K::Serif)), "{sans}");
         }
-        assert_eq!(one("font-family", "\"Noto Serif Mono\", serif"), Some(Value::Keyword(K::Monospace)), "a monospace name beats serif");
-        assert_eq!(one("font-family", "-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif"), Some(Value::Keyword(K::SansSerif)));
+        assert_eq!(one("font-family", "\"Noto Serif Mono\", serif").map(face), Some(Value::Keyword(K::Monospace)), "a monospace name beats serif");
+        assert_eq!(one("font-family", "-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif").map(face), Some(Value::Keyword(K::SansSerif)));
         assert_eq!(parse("font-family", "12px"), vec![]);
         assert_eq!(parse("font-family", ""), vec![]);
         assert_eq!(one("line-height", "1.5"), Some(Value::Number(1.5)));
@@ -2563,7 +2528,8 @@ mod tests {
 
     #[test]
     fn font_shorthand() {
-        let list = parse("font", "italic bold 12px/1.5 Arial, sans-serif");
+        let mut list = parse("font", "italic bold 12px/1.5 Arial, sans-serif");
+        list[4].1 = face(list[4].1);
         assert_eq!(
             list,
             [
@@ -2574,8 +2540,8 @@ mod tests {
                 (FontFamily, Value::Keyword(K::SansSerif)),
             ]
         );
-        assert_eq!(parse("font", "12px/1.5 \"Courier New\", monospace")[4], (FontFamily, Value::Keyword(K::Monospace)));
-        assert_eq!(parse("font", "bold calc(10px + 2px) Menlo")[4], (FontFamily, Value::Keyword(K::Monospace)));
+        assert_eq!(face(parse("font", "12px/1.5 \"Courier New\", monospace")[4].1), Value::Keyword(K::Monospace));
+        assert_eq!(face(parse("font", "bold calc(10px + 2px) Menlo")[4].1), Value::Keyword(K::Monospace));
         let list = parse("font", "12px serif");
         assert_eq!(list[4], (FontFamily, Value::Keyword(K::Serif)));
         assert_eq!(list[0], (FontStyle, Value::Keyword(K::Normal)));
@@ -2747,7 +2713,7 @@ mod tests {
     fn a_long_value_is_fine() {
         let value = format!("1px {}", "a ".repeat(10_000));
         assert_eq!(parse("margin", &value), vec![]);
-        assert_eq!(parse("font", &format!("12px {}", "a, ".repeat(10_000))).len(), 5);
+        assert_eq!(parse("font", &format!("12px {}", "a, ".repeat(10_000) + "a")).len(), 5);
     }
 
     #[test]

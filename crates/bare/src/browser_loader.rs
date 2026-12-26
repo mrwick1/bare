@@ -1681,7 +1681,7 @@ impl<E: Eng> Run<'_, E> {
     /// The inputs, one task each, then the rounds. A navigation that an input queued ends the run before the next input.
     /// Always an `Err`: the reason to stop.
     fn resume(&mut self, steps: &[Input]) -> Flow {
-        self.feed_styles()?;
+        self.feed_turn()?;
         // An `import()` that a script outside a task (an agent `eval`) called: no task runs `after_js` for it.
         if self.b.has_dynamic_imports() {
             self.after_js()?;
@@ -1716,8 +1716,9 @@ impl<E: Eng> Run<'_, E> {
             self.after_js()?;
         }
         let stop = if self.split && !self.loaded { self.go_inner() } else { self.rounds() }.unwrap_err();
-        // Live: the rounds collect when the heap asks (`gc_due`); a collect after each turn would cost more than the turn.
-        if stop == Stop::Settled && self.res.tasks > 0 && self.slice.is_none()
+        // Live, and in a child page or a worker, whose turns are as short: the rounds collect when the heap asks (`gc_due`); a collect
+        // after each turn would cost more than the turn.
+        if stop == Stop::Settled && self.res.tasks > 0 && self.slice.is_none() && !self.dom.kids.poll.get()
             && let Err(e) = self.b.collect(&[]) {
             return Err(self.fatal(e, "collect"));
         }

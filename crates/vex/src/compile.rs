@@ -201,6 +201,8 @@ pub struct Child {
     /// The function has no tree to parse: the parent compiled it, and its code is `Compiled::inline[ready]` of the parent (the initializers
     /// of the fields of a class and its `static` blocks: their text is in the tree of the function that holds the class).
     pub ready: Option<u32>,
+    /// The source text of the class whose constructor this is (`Function.prototype.toString` of a class gives the class). `None`: `text_span`.
+    pub text: Option<(u32, u32)>,
 }
 
 /// The name that the function or class `0` gets when the compiler makes it (`SetFunctionName` of an anonymous function definition).
@@ -981,7 +983,7 @@ impl<'a> Fc<'a> {
             }
         };
         self.funcs.push(id);
-        self.children.push(Child { id, chain: self.cur_ctx.clone(), self_name, name, ready: None });
+        self.children.push(Child { id, chain: self.cur_ctx.clone(), self_name, name, ready: None, text: None });
         if self.funcs.len() > u16::MAX as usize {
             return Err(CompileError::Limit("more than 65,535 child functions"));
         }
@@ -1097,8 +1099,12 @@ pub struct ScriptMode {
     pub scoped: bool,
 }
 
-/// The span of a function's source text for `Function.prototype.toString`. The pre-parser starts a method, a getter, a setter and a
-/// class constructor at its `(`, not at its name, so they get `(0, 0)`: their text stays `[native code]`.
+/// The span of a class with no constructor is one number: `start * SPAN_END + end`. A source is far below 2^26 bytes, else the span is wrong
+/// and `toString` checks it.
+pub(crate) const SPAN_END: f64 = (1u64 << 26) as f64;
+
+/// The span of a function's source text for `Function.prototype.toString`. The pre-parser starts a method, a getter and a setter at its `(`,
+/// not at its name, so they get `(0, 0)`: their text stays `[native code]`. A class constructor gets the span of its class from `Child::text`.
 pub(crate) fn text_span(f: &facts::FnFacts) -> (u32, u32) {
     if matches!(f.kind, FuncKind::Normal | FuncKind::Arrow) { (f.start, f.end) } else { (0, 0) }
 }
