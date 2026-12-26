@@ -640,6 +640,8 @@ mod browser_computed_tests;
 #[cfg(test)]
 mod browser_computed_chain_tests;
 #[cfg(test)]
+mod browser_shared_shadow_tests;
+#[cfg(test)]
 mod browser_computed_radius_tests;
 #[cfg(test)]
 mod browser_computed_text_overflow_tests;

@@ -402,3 +402,12 @@ examples/navigation_load frames 1
 examples/navigation_load frames 10
 FORM_LOAD_STACK_MIB=8 examples/form_load validity 1
 FORM_LOAD_STACK_MIB=8 examples/form_load validity 10
+# Package A: equal shadow trees share one rule tree. 2 rows for each case.
+examples/shadow_load style 10
+examples/shadow_load style 100
+examples/shadow_load adopted 10
+examples/shadow_load adopted 100
+examples/shadow_load two 10
+examples/shadow_load two 100
+examples/shadow_load alike 10
+examples/shadow_load alike 100

@@ -615,7 +615,7 @@ pub(crate) struct OddRule {
 
 /// The `OddRule`s of the sheets of one rule set. `None` when a use is where the rules cannot show it: in a sheet of a shadow tree,
 /// in a nested rule, in an unknown at-rule. The media of `@media` are not read: a rule may count where it does not apply.
-fn odd_rules(doc: &mut Document, key: &[(NodeId, Option<String>, String)]) -> Option<Vec<OddRule>> {
+fn odd_rules(doc: &mut Document, key: &[crate::browser_computed::PlanPart]) -> Option<Vec<OddRule>> {
     use bare_css::parser::{AtBody, Rule, parse_stylesheet};
     // JS: an inner function that calls itself for each block of rules (`@media { ... }`), like a recursive closure.
     fn walk(doc: &mut Document, rules: &[Rule<'_>], out: &mut Vec<OddRule>, found: &mut usize) {
