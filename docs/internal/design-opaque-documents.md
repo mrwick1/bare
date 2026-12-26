@@ -49,7 +49,7 @@ Nothing is built.
    (`start_load`, `browser_child.rs:300`). `blob_document` (`browser_session.rs:439`) and `non_html_document` (`:461`) turn bytes and a type into a document, and
    `images::data_url` (`images.rs:108`) decodes a `data:` body (percent and base64, no media type).
 7. `load_document` runs on a worker thread (`Client::spawn`). A file read there does not block the page thread.
-8. `about:blank` and `srcdoc` iframes keep a blank window that shares the parent realm (`browser_frames.rs:8`). Frames do not change in this design.
+8. `about:blank` iframes keep a blank window that shares the parent realm (`browser_frames.rs:8`). Frames do not change in this design.
 9. The MCP server speaks over stdio only (`crates/mcp/src/main.rs:3`). Two tools already read a path that the agent names: `upload` (`control.rs:554`: a
    regular file of at most `MAX_UPLOAD`, no root) and `open file=` (`main.rs:677`, `bare_drive::state::read`). Bare cannot tell if a wrapper
    forwards the stdio to a remote client.

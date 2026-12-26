@@ -157,7 +157,7 @@ pub(crate) fn set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a:
         _ => d.string_arg_s(s, v)?,
     };
     crate::browser_dom::attr_set_s(d, s, n, attr, &st)?;
-    if attr == "src" {
+    if attr == "src" || attr == "srcdoc" {
         d.frame_src(s.engine(), n);
     }
     Ok(s.undefined())

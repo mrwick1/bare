@@ -7,10 +7,17 @@
 //! Which frames. An iframe that is connected and has a `src` that resolves to an http(s) URL other than `about:blank` gets a child page at
 //! once (rule "eager, after parent work"). It does not matter if the frame is hidden, 0x0, or of the same origin. A `blob:` `src` of this page is
 //! a child page too: its document is the Blob of the store of this page, at the URL of this page. A Blob revoked before the driver reads
-//! it leaves the frame empty. A frame with no `src`, an
-//! empty one, `about:blank` or `srcdoc` is not a child page: it keeps the blank window that shares the parent realm (`browser_frames.rs`).
+//! it leaves the frame empty. A frame with `srcdoc` is a child page too ("Frames with `srcdoc`" below). A frame with no `src`, an
+//! empty one or `about:blank` is not a child page: it keeps the blank window that shares the parent realm (`browser_frames.rs`).
 //! Known deviation: the `contentDocument` of a same-origin child page is `null` (a browser gives the document). Gmail's same-origin frames
 //! do not read their parent directly (measured), so the owner chose one rule for both origins.
+//!
+//! Frames with `srcdoc`. The document is the text of the attribute, read when the driver starts the load. `srcdoc` wins over `src`. The page
+//! has the URL of its parent, so it has the origin and the base of the parent (`location.href` is not `about:srcdoc`: known deviation).
+//! `sandbox` counts for these frames only, because pages put HTML that they do not trust in them. Without `allow-same-origin` the page is
+//! at `about:blank`: its origin is opaque, with no storage and no cookies, and a relative URL does not load. Without `allow-scripts` the
+//! script elements and the `on*` attributes leave the tree before the page runs, also in the `srcdoc` frames inside it. The other tokens
+//! do nothing, and a frame that navigates away is a plain frame.
 //!
 //! Layers. The `Dom` of the parent only keeps what a script can ask: `Kids::slots`, one slot for each iframe element (its URL, a
 //! "load again" mark, its `RemoteWindow`). A slot is made at once, so `contentWindow` works in the task that inserted the iframe. The driver
@@ -85,7 +92,7 @@ use crate::browser_port_hub::PortHub;
 use crate::browser_scheduler::Sender;
 use crate::browser_session::{SessionLimits, load_document};
 use crate::downloads::{Downloads, Grab};
-use bare_html::dom::{Document, NodeId};
+use bare_html::dom::{Document, NodeData, NodeId};
 use bare_html::tree;
 use crate::js_limits::EvalLimits;
 use crate::js_limits::HeapLimits;
@@ -183,6 +190,9 @@ struct Slot<E: Eng> {
     body: Option<crate::browser_navigation::Body>,
 }
 
+/// `Slot::url` of a frame that loads its `srcdoc`. No `src` and no `location` gives this URL.
+pub(crate) const SRCDOC: &str = "about:srcdoc";
+
 type Fetched = Task<Result<crate::browser_session::DocumentResponse, String>>;
 
 enum State<E: Eng> {
@@ -212,6 +222,8 @@ struct Child<E: Eng> {
     /// The number of the document that the running `Browser` holds. It is new for each document of the frame, and no two frames share one,
     /// so a driver can tell that a frame navigated (`Kids::lend`). 0 while none runs.
     doc_no: u64,
+    /// The document is a `srcdoc` in a sandbox without `allow-scripts`: no script of it runs.
+    inert: bool,
 }
 
 /// The source of `Child::doc_no`.
@@ -256,6 +268,8 @@ pub(crate) struct Kids<E: Eng> {
     pub(crate) closed: Cell<bool>,
     /// This page is a service worker client (`browser_sw.rs`): the driver gives it a turn.
     pub(crate) sw_on: Cell<bool>,
+    /// This page runs no script (`Child::inert`). Its `srcdoc` frames get the same.
+    inert: Cell<bool>,
 }
 
 impl<E: Eng> Drop for Kids<E> {
@@ -308,6 +322,34 @@ fn connected(doc: &Document, n: NodeId) -> bool {
 /// The document URL without its fragment, for the initiator of a load.
 fn base_url<E: Eng>(d: &Dom<E>) -> String {
     d.cur_rec().map(|r| r.href()).unwrap_or_default().split('#').next().unwrap_or("").to_string()
+}
+
+/// The document of the `srcdoc` iframe `n`, its URL, and whether its scripts are off. The page of the iframe is at `from`.
+fn srcdoc(doc: &Document, n: NodeId, from: &str) -> (String, String, bool) {
+    let attr = |name| doc.find_atom(name).and_then(|a| doc.attr(n, a));
+    let denies = |token: &str| attr("sandbox").is_some_and(|v| !v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token)));
+    // A `srcdoc` document is never in quirks mode. A second doctype is ignored.
+    let html = format!("<!doctype html>{}", attr("srcdoc").unwrap_or(""));
+    (html, if denies("allow-same-origin") { "about:blank" } else { from }.to_string(), denies("allow-scripts"))
+}
+
+/// Take the script elements and the `on*` attributes out of `doc`. No script is left that could take one out of a `template`.
+fn strip_scripts(doc: &mut Document) {
+    let mut stack = vec![doc.root()];
+    while let Some(n) = stack.pop() {
+        if doc.element_name(n) == "script" {
+            doc.detach(n);
+            continue;
+        }
+        if let NodeData::Element { attrs, .. } = *doc.data(n) {
+            let on: Vec<_> = doc.attrs(attrs).iter().map(|a| a.name).filter(|&a| doc.atom_str(a).get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on"))).collect();
+            for a in on {
+                doc.remove_attr_atom(n, a);
+            }
+        }
+        stack.extend(doc.shadow_root(n));
+        stack.extend(doc.children(n));
+    }
 }
 
 fn start_load(cfg: &Cfg, url: String, from: String, body: Option<crate::browser_navigation::Body>) -> Fetched {
@@ -447,7 +489,7 @@ impl<E: Eng> Kids<E> {
     }
 
     /// The frame of the iframe element `n` for a driver: its id and its state (`loading`, `loaded`, or `failed`: the load failed, the
-    /// child stopped, or it was saved as a download). `None`: the iframe has no child page (blank, `srcdoc`, or over a limit).
+    /// child stopped, or it was saved as a download). `None`: the iframe has no child page (blank, or over a limit).
     pub(crate) fn frame_state(&self, n: NodeId) -> Option<(FrameId, &'static str)> {
         let id = self.id_of(n)?;
         let kids = self.kids.borrow();
@@ -668,8 +710,14 @@ impl<E: Eng> Kids<E> {
             // The old child ends first, so a heap is never held twice.
             kids[i] = None;
             let site = Url::parse(s.url.split('#').next().unwrap_or("")).ok().map(|u| bare_net::cookie::site_of(&u));
-            let label = Url::parse(s.url.split('#').next().unwrap_or("")).map_or_else(|_| "?".to_string(), |u| label(&u));
+            let label = if s.url == SRCDOC { SRCDOC.to_string() } else { Url::parse(s.url.split('#').next().unwrap_or("")).map_or_else(|_| "?".to_string(), |u| label(&u)) };
+            let mut inert = false;
             let (state, worker) = match s.of {
+                Of::Frame(n) if s.url == SRCDOC => {
+                    let (html, url, off) = srcdoc(&doc, n, &from);
+                    inert = off || self.inert.get();
+                    (State::Loading(cfg.client.fork().spawn(move |_| crate::browser_session::blob_document(&url, html.as_bytes(), "text/html;charset=utf-8"))), false)
+                }
                 // A `blob:` document is in the store of this page: the child gets its bytes, with no network. A document URL is http(s)
                 // only, so the child gets the URL of this page (a blob URL has the origin of the page that made it), as a worker does.
                 Of::Frame(_) if crate::browser_web::is_blob_url(&s.url) => {
@@ -681,7 +729,7 @@ impl<E: Eng> Kids<E> {
                 Of::Worker(..) | Of::Service(_) => (State::Start, true),
             };
             // A worker has no element that waits for a `load` event.
-            kids[i] = Some(Child { state, started: false, notified: worker, ran: false, delta: 0.0, label, site, doc_no: 0 });
+            kids[i] = Some(Child { state, started: false, notified: worker, ran: false, delta: 0.0, label, site, doc_no: 0, inert });
         }
         while matches!(slots.last(), Some(None)) {
             slots.pop();
@@ -796,8 +844,11 @@ impl<E: Eng> Browser<E> {
     }
 
     /// Make the child `Browser` for a document that came in.
-    fn child_browser(&self, cfg: &Cfg, of: Of<E::Obj>, url: &str, html: &str) -> Result<(Browser<E>, f64), String> {
-        let doc = tree::parse(html);
+    fn child_browser(&self, cfg: &Cfg, of: Of<E::Obj>, url: &str, html: &str, inert: bool) -> Result<(Browser<E>, f64), String> {
+        let mut doc = tree::parse(html);
+        if inert {
+            strip_scripts(&mut doc);
+        }
         let mut b = Browser::<E>::make(doc, cfg.browser, cfg.env.eval, cfg.env.heap).map_err(|_| "the realm could not be made".to_string())?;
         crate::browser_wasm::adopt_engine(&b.dom, crate::browser_wasm::engine(&self.dom));
         // The size of the iframe box in the parent when a layout exists, else the size of a default iframe.
@@ -820,12 +871,13 @@ impl<E: Eng> Browser<E> {
         let mut kid = cfg.fork();
         kid.depth = depth;
         if kid.client.has_embedder_policy() && matches!(of, Of::Frame(_)) {
-            let origin = Url::parse(url.split('#').next().unwrap_or("")).map_err(|_| "the frame URL is invalid".to_string())?;
+            let origin = crate::browser_doc_url::doc_url(url).map_err(|_| "the frame URL is invalid".to_string())?;
             kid.client.require_corp(origin);
         }
         *b.dom.kids.cfg.borrow_mut() = Some(Rc::new(kid));
         b.dom.kids.page.set(cfg.hub.new_page());
         b.dom.kids.poll.set(true);
+        b.dom.kids.inert.set(inert);
         let dom = b.dom.clone();
         // The name of the iframe is the name of the window of its child page.
         let name = match of {
@@ -969,7 +1021,7 @@ impl<E: Eng> Browser<E> {
                         },
                     };
                     match got {
-                        Ok((url, html, text)) => match self.child_browser(&cfg, of, &url, &html) {
+                        Ok((url, html, text)) => match self.child_browser(&cfg, of, &url, &html, ch.inert) {
                             Ok((mut b, delta)) => {
                                 if let Some(text) = text {
                                     ch.ran = true;
@@ -982,7 +1034,7 @@ impl<E: Eng> Browser<E> {
                                     }
                                 }
                                 ch.delta = delta;
-                                ch.site = Url::parse(url.split('#').next().unwrap_or("")).ok().map(|u| bare_net::cookie::site_of(&u));
+                                ch.site = crate::browser_doc_url::doc_url(&url).ok().map(|u| bare_net::cookie::site_of(&u));
                                 ch.label = Url::parse(url.split('#').next().unwrap_or("")).map_or_else(|_| ch.label.clone(), |u| label(&u));
                                 ch.started = false;
                                 ch.doc_no = NEXT_DOC_NO.fetch_add(1, Relaxed);
@@ -1088,6 +1140,7 @@ impl<E: Eng> Browser<E> {
                             let from = nav.0.from.split('#').next().unwrap_or("").to_string();
                             ch.started = false;
                             ch.notified = false;
+                            ch.inert = false;
                             ch.label = Url::parse(url.split('#').next().unwrap_or("")).map_or_else(|_| "?".to_string(), |u| label(&u));
                             State::Loading(start_load(&cfg, url, from, nav.0.body.clone()))
                         }

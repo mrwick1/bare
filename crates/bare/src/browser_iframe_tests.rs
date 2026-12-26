@@ -130,8 +130,8 @@ fn only_frames_with_a_src_and_no_srcdoc_fetch_a_child_document() {
         assert_eq!(js(&mut b, "String(window.ok)"), "true", );
         assert_eq!((r.script_throws, r.scripts_run), (0, 2));
         // A frame with an http(s) `src` is a child page (`browser_child.rs`) and its document is fetched once. The `src` that a script
-        // replaced before the load started is not fetched. `srcdoc` wins over `src`: that frame stays blank. Nothing runs `inner.js`.
-        for (p, n) in [("/child.html", 1), ("/dyn.html", 0), ("/dyn2.html", 0), ("/dyn3.html", 1), ("/inner.js", 0)] {
+        // replaced before the load started is not fetched. `srcdoc` wins over `src`: that frame runs `inner.js`.
+        for (p, n) in [("/child.html", 1), ("/dyn.html", 0), ("/dyn2.html", 0), ("/dyn3.html", 1), ("/inner.js", 1)] {
             assert_eq!(srv.hits(p), n, "{p}");
         }
         assert_eq!(r.load_errors, 0);
