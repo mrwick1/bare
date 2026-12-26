@@ -11,6 +11,8 @@ pub(super) struct Run {
     /// `font-style: italic`.
     pub slant: bool,
     pub x: (f32, f32),
+    /// The top of the text, not rounded.
+    pub top: f32,
     pub baseline: i32,
     pub m: Metrics,
     pub at: u32,
@@ -59,7 +61,7 @@ impl Builder<'_> {
         for k in 0..self.deco.1.len() {
             let style = self.tree.style(self.deco.1[k]);
             let [under, over, through] = lines_of(style.get(Property::TextDecoration));
-            let size = Metrics::of(style).size;
+            let Metrics { size, ascent, .. } = Metrics::of(style);
             // As in Chrome: a tenth of the font size, cut down to whole pixels. A wave keeps the fraction.
             let mut exact = (size / 10.0).max(1.0);
             let auto = exact as i32;
@@ -92,28 +94,72 @@ impl Builder<'_> {
                 };
             }
             color = self.ink.unwrap_or(color);
-            // The underline starts half its thickness below the baseline. The strike-through is 0.322 em above it (Noto Sans Mono).
+            // The underline starts half its thickness below the baseline. The middle of the strike-through is two thirds of the
+            // ascent under the top of the text.
+            let ink = !matches!(style.pictures().find(Property::TextDecorationSkipInk), Some(Value::Keyword(Keyword::None)));
             if under {
                 let from = if below { snap(r.m.descent) } else { offset.map_or((exact / 2.0).ceil() as i32, |_| 0) };
-                self.deco_line(r, r.baseline + from + offset.unwrap_or(0), (thick, exact), kind, color, 1);
+                let from = from + offset.unwrap_or(0);
+                let gaps = if ink { self.gaps(r, from, exact) } else { Vec::new() };
+                self.deco_line(r, r.baseline + from, (thick, exact), kind, color, 1, &gaps);
             }
             if through {
-                self.deco_line(r, r.baseline - snap(size * 0.322) - thick / 2, (thick, exact), kind, color, 0);
+                let y = r.top + r.m.ascent - ascent / 3.0 - exact / 2.0;
+                self.deco_line(r, font::floor(y + 0.5) as i32, (thick, exact), kind, color, 0, &[]);
             }
             if over {
-                self.deco_line(r, r.baseline - snap(r.m.ascent), (thick, exact), kind, color, -1);
+                let from = -snap(r.m.ascent);
+                let gaps = if ink { self.gaps(r, from, exact) } else { Vec::new() };
+                self.deco_line(r, r.baseline + from, (thick, exact), kind, color, -1, &gaps);
             }
         }
     }
 
-    /// One line at the row `y`. `side`: where the second one of a `double` line goes.
-    fn deco_line(&mut self, r: &Run, y: i32, (thick, exact): (i32, f32), kind: Keyword, color: u32, side: i32) {
+    /// `text-decoration-skip-ink`: the pixels that a line `from` rows under the baseline leaves free, because a letter crosses the line there.
+    /// The letter keeps the thickness of the line free at each side, as in Chrome (`TextPainter::ClipDecorationLine`).
+    fn gaps(&self, r: &Run, from: i32, exact: f32) -> Vec<(i32, i32)> {
+        // A crossing of less than half a pixel does not count.
+        let band = (from as f32 + 0.5, from as f32 + exact - 0.5);
+        let (mut x, mut out) = (r.x.0, Vec::new());
+        for (c, wide) in letters(&self.list.text[r.at as usize..(r.at + r.len) as usize], r) {
+            // Most letters stand on the baseline: an underline never meets them.
+            let stands = band.0 > r.m.size * 0.03 && matches!(c, ' ' | '.' | ':' | '0'..='9' | 'a'..='f' | 'h' | 'i' | 'k'..='o' | 'r'..='x' | 'z' | 'A'..='I' | 'K'..='P' | 'R'..='Z');
+            if !stands && let Some((x0, x1)) = crate::glyphs::gap(r.m.face, c, r.m.size, r.slant, band) {
+                let by = exact.min(13.0);
+                out.push((snap(x + x0 - by), snap(x + x1 + by)));
+            }
+            x += wide;
+        }
+        out
+    }
+
+    /// One line at the row `y`, with holes at `gaps`. `side`: where the second one of a `double` line goes.
+    fn deco_line(&mut self, r: &Run, y: i32, (thick, exact): (i32, f32), kind: Keyword, color: u32, side: i32, gaps: &[(i32, i32)]) {
+        if !gaps.is_empty() && !matches!(kind, Keyword::Solid | Keyword::Double) {
+            let (mut from, end) = (font::floor(r.x.0) as i32, font::floor(r.x.1) as i32 + 1);
+            for &(x0, x1) in gaps.iter().chain([&(end, end)]) {
+                if x0 > from {
+                    let reach = 3 * thick + 3;
+                    self.list.lines.push(Item::PushClip(IRect { x0: from, y0: y - reach, x1: x0, y1: y + thick + reach }));
+                    let at = self.list.lines.len();
+                    self.deco_line(r, y, (thick, exact), kind, color, side, &[]);
+                    // The piece between two gaps can be out of the line.
+                    if self.list.lines.len() == at {
+                        self.list.lines.pop();
+                    } else {
+                        self.list.lines.push(Item::PopClip);
+                    }
+                }
+                from = from.max(x1);
+            }
+            return;
+        }
         let line = IRect { x0: snap(r.x.0), y0: y, x1: snap(r.x.1), y1: y + thick };
         match kind {
             Keyword::Double => {
-                self.rect(true, line, color);
+                self.soft(r.x, line, color, gaps);
                 let by = if side < 0 { -(thick + 1) } else { thick + 1 };
-                self.rect(true, IRect { y0: y + by, y1: y + by + thick, ..line }, color);
+                self.soft(r.x, IRect { y0: y + by, y1: y + by + thick, ..line }, color, gaps);
             }
             Keyword::Dotted | Keyword::Dashed => self.dashes(true, line, true, thick, color, kind == Keyword::Dotted),
             Keyword::Wavy => {
@@ -139,7 +185,33 @@ impl Builder<'_> {
                     self.list.lines.push(Item::Stroke { at: (at + from) as u32, n: points, width: t, color });
                 }
             }
-            _ => self.rect(true, line, color),
+            _ => self.soft(r.x, line, color, gaps),
+        }
+    }
+
+    /// A solid line from `x.0` to `x.1` in the rows of `line`, with holes at `gaps`. It covers a part of the pixel at each end: the color there is
+    /// as strong as that part, as in Chrome.
+    fn soft(&mut self, x: (f32, f32), line: IRect, color: u32, gaps: &[(i32, i32)]) {
+        let mut part = |x0: i32, x1: i32, cover: f32| {
+            let color = color & 0xff_ffff | (((color >> 24) as f32 * cover) as u32) << 24;
+            let mut from = x0;
+            for &(g0, g1) in gaps {
+                self.rect(true, IRect { x0: from, x1: g0.min(x1), ..line }, color);
+                from = from.max(g1);
+            }
+            self.rect(true, IRect { x0: from, x1, ..line }, color);
+        };
+        let (x0, x1) = (font::floor(x.0), font::floor(x.1));
+        if x0 == x1 {
+            return part(x0 as i32, x0 as i32 + 1, x.1 - x.0);
+        }
+        let cut = x.0 > x0;
+        if cut {
+            part(x0 as i32, x0 as i32 + 1, x0 + 1.0 - x.0);
+        }
+        part(x0 as i32 + cut as i32, x1 as i32, 1.0);
+        if x.1 > x1 {
+            part(x1 as i32, x1 as i32 + 1, x.1 - x1);
         }
     }
 
@@ -287,6 +359,6 @@ impl Builder<'_> {
 
 /// The letters of `text` with their widths in pixels, the spacing of the run in them.
 fn letters<'t>(text: &'t str, r: &Run) -> impl Iterator<Item = (char, f32)> + 't {
-    let (k, (letter, word)) = (r.m.size / 1000.0, r.spacing);
-    font::widths(r.m.face, text).map(move |(c, w)| (c, w as f32 * k + if w != 0 { letter } else { 0.0 } + if c == ' ' || c == '\u{a0}' { word } else { 0.0 }))
+    let (m, (letter, word)) = (r.m, r.spacing);
+    font::widths(r.m.face, text).map(move |(c, w)| (c, m.px(w) + if w != 0 { letter } else { 0.0 } + if c == ' ' || c == '\u{a0}' { word } else { 0.0 }))
 }
