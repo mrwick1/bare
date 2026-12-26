@@ -22,6 +22,8 @@ pub mod sandbox;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
+mod profile_owner_tests;
+#[cfg(test)]
 mod profile_permissions_tests;
 mod profile_record;
 mod browser_shadow;

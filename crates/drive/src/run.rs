@@ -953,14 +953,7 @@ impl Session {
             Action::Open(url, file) => {
                 memo.seen.clear();
                 let from = file.as_deref().map(crate::state::read).transpose().map(|st| st.or_else(|| preload.take()));
-                // The profile: the page that ends first writes its last changes, then the new page reads them.
-                let from = from.and_then(|st| match (st, profile.as_ref()) {
-                    (None, Some(pr)) => {
-                        let _ = host.run(|p| p.save_profile());
-                        pr.load().map(Some)
-                    }
-                    (st, _) => Ok(st),
-                });
+                // With a profile and no state, the new page joins the live store of the profile (`Profile::storage`): it copies nothing from disk.
                 let opened = from.and_then(|st| host.open(url, opt.size, opt.window, net, st, downloads.clone(), wake.clone(), profile.clone(), emulation.clone())).and_then(|_| {
                     let opener = popup_opener.take();
                     host.run(move |p| {
