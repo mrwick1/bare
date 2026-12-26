@@ -419,6 +419,8 @@ mod profile_record_tests;
 #[cfg(test)]
 mod browser_idb_many_requests_tests;
 #[cfg(test)]
+mod browser_idb_commit_task_tests;
+#[cfg(test)]
 mod browser_idb_reread_tests;
 #[cfg(test)]
 mod browser_idb_log_tests;
