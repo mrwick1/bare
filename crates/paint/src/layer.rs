@@ -72,9 +72,12 @@ impl Scaled {
         }
         let src = bitmap.2.shared();
         let px: Arc<[u32]> = if nearest { pick(&src, bitmap.0, bitmap.1, w, h) } else { scale(&src, bitmap.0, bitmap.1, w, h).into() };
-        // The result is all that this size needs: a picture kept as its file lets the source go.
+        // The result is all that this size needs: a picture kept as its file lets the source go. Not when another size of it was drawn: its box
+        // changes size (an animation), and the next frame needs the source again. The list of kept pixels bounds those.
         drop(src);
-        bitmap.2.release();
+        if !self.map.keys().any(|k| k.0 == key.0) {
+            bitmap.2.release();
+        }
         if px.is_empty() {
             return px;
         }

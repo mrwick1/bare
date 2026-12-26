@@ -120,9 +120,12 @@ fn a_frame_that_draws_the_same_picture_again_decodes_nothing_and_the_source_goes
         c.draw_image(rect(3, y, 40, 30), c.bounds(), &bitmap, &mut scaled);
     }
     assert_eq!((made.load(Ordering::Relaxed), bitmap.2.is_ready(), scaled.made), (1, false, 1));
-    // Another drawn size decodes again.
-    c.draw_image(rect(0, 0, 41, 30), c.bounds(), &bitmap, &mut scaled);
-    assert_eq!((made.load(Ordering::Relaxed), scaled.made), (2, 2));
+    // Another drawn size decodes again. A box that changes size at each frame does not: the source stays then.
+    for w in 41..61 {
+        c.draw_image(rect(0, 0, w, 30), c.bounds(), &bitmap, &mut scaled);
+    }
+    assert_eq!((made.load(Ordering::Relaxed), scaled.made), (2, 21));
+    bitmap.2.release();
 }
 
 #[test]

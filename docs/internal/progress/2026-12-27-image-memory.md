@@ -30,6 +30,8 @@ needs 0.12 MB of them.
 - The painter (`crates/paint`): an `<img>` drawn smaller than its source (and at most 4 Mi px) keeps the result of its own nearest
   pick at the drawn size (`Scaled::nearest`, same formula, so the pixels are the same). The full pixels are released after it.
   Background and mask layers (`Scaled::get`) release them after the box filter. A repaint reads the kept result: no decode.
+  A picture that is drawn at a second size keeps its full pixels in the `KEPT` list, so a box that changes size at each frame does not decode at each
+  frame.
 - Canvas `drawImage`, `createImageBitmap`, `naturalWidth` and border-image read the full pixels through `shared()`.
 
 Rejected: decode at the display size with JPEG scaled IDCT. It makes the decode 4 to 8 times cheaper, but the pixels differ from
@@ -46,7 +48,7 @@ A picture past the file budget (about 41 photos of 1.5 MB) still fails, with the
 
 ## Measurements
 
-Machine: AMD Ryzen 9 5900HX, 16 threads, 30 GB, shared with other agents (wall times are upper bounds; the claim is the
+Machine: archMachine (Ryzen 9 5900HX, 16 threads, 30 GB), shared with other builds (wall times are upper bounds; the claim is the
 instruction count). Tool: `bare-mcp` (open, screenshot), release build with symbols, loopback server. RSS: after the first
 screenshot; peak: VmHWM. Instructions: `perf stat -e instructions:u` of the `bare-mcp` process, billions. 3 runs per cell.
 Spread: RSS up to 2 MB, instructions up to 0.02 G, except where given. Page and scripts: `~/.cache/10wh/fix/image-memory/`.
@@ -99,10 +101,15 @@ A connection that drops in the middle of photo 3 (5 photos): 4 of 5 before and a
   wrong pixel length draws nothing; background layers are identical.
 - `t` (all covering tests) passes. `bare-drive --test images` passes (8 tests).
 
+## Known limit
+
+The scaled cache (32 MiB) clears when full. A screen that shows more than 32 MiB of scaled pictures at once decodes them again at each frame. It
+needs pictures on top of each other: 16 photos of 1200x750 px in one place cost about 700 ms for each repaint (before: 32 ms, but only 5 of the
+16 loaded). Photo sliders do not reach it: hidden slides (`opacity: 0`, or outside a clip) are not drawn, and 16 slides repaint in 26 ms as before.
+
 ## Not tested
 
-- DPR 2 on a page with many photos. The scaled cache (32 MiB) clears when full: a screen with more than 32 MiB of scaled boxes
-  may decode again at each frame. Hypothesis.
+- DPR 2 on a page with many photos. See the known limit.
 - A quiet machine for wall time. Other agents ran builds at the same time.
 - Miri: no `unsafe` code changed.
 - A real network. The slow network and the cut connection ran on loopback.
