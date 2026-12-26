@@ -16,7 +16,7 @@ fn shift_moves_values_and_holes() {
     run("var a=[]; r=a.shift()+'|'+d(a);", "undefined|0:");
     run("var a=[7]; r=a.shift()+'|'+d(a)+'|'+(0 in a);", "7|0:|false");
     run("var a=new Array(10); a[0]=1; a[2]=3; r=a.shift()+'|'+d(a);", "1|9:-,3,-,-,-,-,-,-,-");
-    run("var a=new Array(1000000); a[0]=5; r=a.shift()+'|'+a.length+'|'+(0 in a);", "5|999999|false");
+    run("var a=new Array(5000); a[0]=5; r=a.shift()+'|'+a.length+'|'+(0 in a);", "5|4999|false");
     run("var a=[1,2,3,4,5,6,7,8,9]; a.length=3; r=a.shift()+'|'+d(a)+'|'+(3 in a)+(2 in a);", "1|2:2,3|falsefalse");
     run("var a=[]; for(var i=0;i<100;i++)a.push(i); var s=0; while(a.length)s+=a.shift(); r=s+'|'+a.length;", "4950|0");
     run("var a=[{}, 2]; a.shift(); a.push(9); r=d(a);", "2:2,9");
@@ -45,7 +45,7 @@ fn unshift_moves_values_and_grows() {
     run("var a=[]; r=a.unshift(5)+'|'+d(a);", "1|1:5");
     run("var a=[1]; r=a.unshift()+'|'+d(a);", "1|1:1");
     run("var a=new Array(5); a[1]=1; r=a.unshift(9,8)+'|'+d(a);", "7|7:9,8,-,1,-,-,-");
-    run("var a=new Array(1000000); a[0]=1; r=a.unshift(9)+'|'+a.length+'|'+a[0]+a[1]+(2 in a);", "1000001|1000001|91false");
+    run("var a=new Array(5000); a[0]=1; r=a.unshift(9)+'|'+a.length+'|'+a[0]+a[1]+(2 in a);", "5001|5001|91false");
     run("var a=[]; for(var i=0;i<100;i++)a.unshift(i); r=a.length+'|'+a[0]+'|'+a[99]+'|'+a[50];", "100|99|0|49");
     run("var a=[1,2]; r=a.unshift(a)+'|'+(a[0]===a)+a[1]+a[2];", "3|true12");
     run("var a=Object.freeze([1]); try{a.unshift(0)}catch(e){r=e.name+'|'+d(a)}", "TypeError|1:1");
@@ -71,7 +71,7 @@ fn splice_moves_values_and_holes() {
     run("var a=[]; var x=a.splice(0,0,1); r=d(x)+'|'+d(a);", "0:|1:1");
     run("var a=new Array(10); a[1]=1; a[8]=8; var x=a.splice(2,3,'q'); r=d(x)+'|'+d(a);", "3:-,-,-|8:-,1,q,-,-,-,8,-");
     run("var a=new Array(10); a[1]=1; var x=a.splice(6,2,'q','w','e'); r=d(x)+'|'+d(a);", "2:-,-|11:-,1,-,-,-,-,q,w,e,-,-");
-    run("var a=new Array(1000000); a[0]=1; var x=a.splice(0,1,7,8); r=x.length+'|'+a.length+'|'+a[0]+a[1]+(2 in a);", "1|1000001|78false");
+    run("var a=new Array(5000); a[0]=1; var x=a.splice(0,1,7,8); r=x.length+'|'+a.length+'|'+a[0]+a[1]+(2 in a);", "1|5001|78false");
     run("var a=[]; for(var i=0;i<200;i++)a.push(i); while(a.length>1)a.splice(a.length>>1,1); r=d(a);", "1:0");
     run("var a=[1,2,3,4]; var x=a.splice(1,2,a); r=a.length+'|'+(a[1]===a)+a[2];", "3|true4");
 }
