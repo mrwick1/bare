@@ -50,10 +50,12 @@ fn center_end_and_padding_move_the_places() {
     assert_eq!(to(&mut b, "c.scrollLeft = 40"), "50,0");
     let mut b = page(&format!("{ROW}#c{{width:200px}}p{{scroll-snap-align:end}}"), LIST);
     assert_eq!(to(&mut b, "c.scrollLeft = 120"), "100,0");
-    let mut b = page(&format!("{ROW}#c{{scroll-padding-left:10%}}p{{scroll-margin-left:5px}}"), LIST);
-    // With the margin a box is larger than the view: its far edge is the nearer place.
-    assert_eq!(to(&mut b, "c.scrollLeft = 120"), "95,0");
-    assert_eq!(to(&mut b, "c.scrollLeft = 80"), "85,0");
+    let mut b = page(&format!("{ROW}#c{{width:150px;scroll-padding-left:10%}}p{{scroll-margin-left:5px}}"), LIST);
+    assert_eq!(to(&mut b, "c.scrollLeft = 120"), "80,0");
+    // With the padding a box is larger than the view: its far edge is a place too.
+    let mut b = page(&format!("{ROW}#c{{scroll-padding:10%}}"), LIST);
+    assert_eq!(to(&mut b, "c.scrollLeft = 120"), "110,0");
+    assert_eq!(to(&mut b, "c.scrollLeft = 80"), "90,0");
 }
 
 #[test]
