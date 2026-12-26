@@ -20,7 +20,7 @@
 //! A flush writes the pending ops of an origin as one frame at the end of its file, then `fsync`. A crash leaves the file with all the
 //! frames of the finished flushes and a part of the last frame. The replay at the first use of the origin reads the head and the
 //! meta data of each frame and skips the bodies: it stops at a frame that does not end inside the file, or that has a wrong CRC and
-//! ends at the end of the file, or (the last frame only) has a body with a wrong CRC. Such a frame is dropped; the file is cut when
+//! ends at the end of the file, or that has a head of zeros, or (the last frame only) has a body with a wrong CRC. Such a frame is dropped; the file is cut when
 //! the origin writes next, not before. A frame with a wrong CRC in the middle of the file is damage: the origin works in memory only,
 //! the file stays as it is, and a message names it. A body with a wrong CRC at a `match` is a miss for that entry.
 //!
@@ -249,6 +249,10 @@ impl Log {
         })();
         if let Err(e) = done {
             let _ = f.set_len(self.len);
+            if fresh {
+                // The next try is the first write again: it syncs the directory too.
+                self.file = None;
+            }
             return Err(e);
         }
         if fresh {
@@ -278,14 +282,14 @@ impl Log {
         let tmp = self.path.with_extension("tmp");
         let (locs, len, new) = write_snapshot(&tmp, &self.origin, list, self.file.as_ref())?;
         std::fs::rename(&tmp, &self.path)?;
-        sync_dir(self.path.parent().expect("a directory"))?;
+        // From here the path names the new file: use it before a step that can fail.
         (self.file, self.len, self.tail) = (Some(new), len, false);
         self.check = 2 * len.max(FLOOR);
         let slots = list.iter_mut().flat_map(|c| c.1.iter_mut());
         for (s, l) in slots.zip(locs) {
             (s.loc, s.e.body) = (Some(l), Arc::from([]));
         }
-        Ok(())
+        sync_dir(self.path.parent().expect("a directory"))
     }
 }
 
@@ -447,7 +451,8 @@ fn read_log(path: &Path, expect: Option<&str>) -> Result<(String, List, u64, Log
     let (mut list, mut next): (List, u64) = (Vec::new(), 0);
     while at < flen {
         let mut h = [0; HEAD as usize];
-        if at + HEAD > flen || read_at(&f, at, &mut h).is_err() {
+        // A head of zeros is no frame (a frame has meta data): a power cut can leave them where the last frame was to go.
+        if at + HEAD > flen || read_at(&f, at, &mut h).is_err() || h == [0; HEAD as usize] {
             break;
         }
         let (ml, bl, want) = (u32::from_le_bytes(h[..4].try_into().expect("4")) as u64, u64::from_le_bytes(h[4..12].try_into().expect("8")), u32::from_le_bytes(h[12..].try_into().expect("4")));

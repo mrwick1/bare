@@ -484,3 +484,22 @@ fn one_put_on_a_large_store_writes_in_proportion_to_the_entry() {
     assert!(changed < 1024, "one put of 5 bytes wrote {changed} bytes of the profile files");
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// A power cut can leave the length of the file but not the bytes: zeros where the last frame was to go.
+#[test]
+fn zeros_after_the_last_record_are_dropped_and_the_next_write_works() {
+    let d = dir("zeros");
+    let want = session(&d, |s| {
+        put(s, A, "v", entry("https://a.test/1", b"one"));
+        dump(s, A)
+    });
+    let log = log_of(&d, A);
+    let good = std::fs::read(&log).unwrap();
+    for n in [1, 15, 16, 17, 4096] {
+        std::fs::write(&log, [&good[..], &vec![0; n]].concat()).unwrap();
+        assert_eq!(on_disk(&d, A), want, "{n} zeros");
+        session(&d, |s| put(s, A, "v", entry("https://a.test/2", b"two")));
+        assert_eq!(on_disk(&d, A)[0].1.len(), 2, "{n} zeros, then a write");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
