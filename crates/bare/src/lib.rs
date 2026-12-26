@@ -330,6 +330,7 @@ mod browser_worker;
 mod browser_sw;
 mod sw_hub;
 mod cache_store;
+mod cache_log;
 mod browser_caches;
 pub use cache_store::{CacheEntry, SavedCache};
 mod browser_notification;
@@ -757,6 +758,8 @@ mod browser_sw_navigate_tests;
 mod browser_sw_fetchnav_tests;
 #[cfg(test)]
 mod browser_caches_store_tests;
+#[cfg(test)]
+mod cache_store_profile_tests;
 #[cfg(test)]
 mod browser_background_tests;
 #[cfg(test)]

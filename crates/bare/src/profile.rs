@@ -138,7 +138,7 @@ impl Drop for Owner {
     /// The last handle is gone: write the rest, `fsync` the IndexedDB logs, and stop the logs. Then `_lock` frees the lock. Nothing else
     /// writes: no page is left, a log that a worker thread still holds is closed (`Disk::close`), and the lock stays until this ends.
     fn drop(&mut self) {
-        self.flush();
+        self.flush(true);
         self.idb.close();
     }
 }
@@ -220,12 +220,13 @@ impl Profile {
         if o.live.get().is_none() {
             let _one = o.init.lock().unwrap_or_else(|e| e.into_inner());
             if o.live.get().is_none() {
-                let mut st = self.load()?;
+                let mut st = self.load_parts()?;
                 let regs = std::mem::take(&mut st.service_workers);
                 let store = WebStorage::default();
                 store.import(&st).map_err(|e| format!("{}: profile files: {e:?}", o.dir.display()))?;
                 let live = store.parts();
                 live.use_idb_disk(o.idb.clone());
+                live.use_caches_disk(&o.dir);
                 o.workers.lock().unwrap_or_else(|e| e.into_inner()).list = regs;
                 let mut core = o.core.lock().unwrap_or_else(|e| e.into_inner());
                 core.saved = o.revisions(&live);
@@ -277,6 +278,13 @@ impl Profile {
 
     /// The saved cookies, `localStorage` and permissions (no file: nothing). A damaged file is an error that names it.
     pub fn load(&self) -> Result<StorageState, String> {
+        let mut st = self.load_parts()?;
+        st.caches = crate::cache_store::read_all(&self.owner.dir)?;
+        Ok(st)
+    }
+
+    /// `load` without the Cache API: its logs are read when a page first uses it.
+    fn load_parts(&self) -> Result<StorageState, String> {
         let mut st = StorageState::default();
         if let Some(b) = self.read(COOKIES)? {
             st.cookies = decode_cookies(&b).ok_or_else(|| self.damaged(COOKIES.0))?;
@@ -289,9 +297,6 @@ impl Profile {
         }
         if let Some(b) = self.read(SW)? {
             st.service_workers = decode_sw(&b).ok_or_else(|| self.damaged(SW.0))?;
-        }
-        if let Some(b) = self.read(CACHES)? {
-            st.caches = decode_caches(&b).ok_or_else(|| self.damaged(CACHES.0))?;
         }
         Ok(st)
     }
@@ -372,6 +377,14 @@ impl Profile {
 
     fn write(&self, file: (&str, &[u8; 8]), payload: Vec<u8>) -> Result<(), String> {
         write_file(&self.owner.dir, file, payload)
+    }
+}
+
+/// The old `caches.bin` of the profile in `dir`, decoded (`cache_log::migrate` takes it over). `None`: no file.
+pub(crate) fn read_legacy(dir: &Path) -> Result<Option<Vec<crate::cache_store::SavedCache>>, String> {
+    match read_in(dir, CACHES)? {
+        Some(b) => decode_caches(&b).map(Some).ok_or_else(|| damaged_in(dir, CACHES.0)),
+        None => Ok(None),
     }
 }
 
@@ -471,28 +484,31 @@ impl Owner {
             return Some(due);
         }
         core.last = Some(now);
-        self.write(&mut core, live, rev);
+        self.write(&mut core, live, rev, false);
         None
     }
 
-    /// Write what changed now, and `fsync` the IndexedDB logs.
-    fn flush(&self) {
+    /// Write what changed now, and `fsync` the IndexedDB logs. `last`: the profile ends (the Cache API logs of a large origin are
+    /// compacted too).
+    fn flush(&self, last: bool) {
         if self.live.get().is_some() {
             let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-            self.flush_with(&mut core);
+            self.flush_with(&mut core, last);
         }
     }
 
-    fn flush_with(&self, core: &mut Core) {
+    fn flush_with(&self, core: &mut Core, last: bool) {
         let Some(live) = self.live.get() else { return };
         let rev = self.revisions(live);
         if rev != core.saved {
-            self.write(core, live, rev);
+            self.write(core, live, rev, last);
+        } else if last && let Err(e) = live.view().caches().flush(true) {
+            eprintln!("bare: {e}");
         }
         live.flush_idb(true);
     }
 
-    fn write(&self, core: &mut Core, live: &SharedStorage, rev: (u64, u64, u64, u64, u64, u64)) {
+    fn write(&self, core: &mut Core, live: &SharedStorage, rev: (u64, u64, u64, u64, u64, u64), last: bool) {
         let (dir, saved) = (&self.dir, core.saved);
         let store = live.view();
         let mut done = Ok(());
@@ -514,8 +530,7 @@ impl Owner {
             core.writes += 1;
         }
         if rev.5 != saved.5 && done.is_ok() {
-            let list = store.caches().export();
-            done = write_file(dir, CACHES, encode_caches(&list));
+            done = store.caches().flush(last);
             core.writes += 1;
         }
         if rev.3 != saved.3 {
@@ -596,7 +611,7 @@ impl Saver {
     /// Write what changed now, and `fsync` the IndexedDB logs.
     pub(crate) fn flush(&mut self) {
         self.sync_workers();
-        self.profile.owner.flush();
+        self.profile.owner.flush(false);
     }
 
     /// The files written so far (for tests).
@@ -612,7 +627,7 @@ impl Drop for Saver {
     }
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend((s.len() as u32).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
 }
@@ -672,7 +687,7 @@ fn encode_sw(list: &[crate::sw_hub::SavedReg]) -> Vec<u8> {
     out
 }
 
-fn put_pairs(out: &mut Vec<u8>, list: &[(String, String)]) {
+pub(crate) fn put_pairs(out: &mut Vec<u8>, list: &[(String, String)]) {
     out.extend((list.len() as u32).to_le_bytes());
     for (k, v) in list {
         put_str(out, k);
@@ -680,45 +695,25 @@ fn put_pairs(out: &mut Vec<u8>, list: &[(String, String)]) {
     }
 }
 
-fn encode_caches(list: &[crate::cache_store::SavedCache]) -> Vec<u8> {
-    let mut out = (list.len() as u32).to_le_bytes().to_vec();
-    for (origin, name, entries) in list {
-        put_str(&mut out, origin);
-        put_str(&mut out, name);
-        out.extend((entries.len() as u32).to_le_bytes());
-        for e in entries {
-            put_str(&mut out, &e.url);
-            put_pairs(&mut out, &e.vary);
-            out.extend(e.status.to_le_bytes());
-            put_str(&mut out, &e.status_text);
-            put_pairs(&mut out, &e.headers);
-            out.extend((e.body.len() as u32).to_le_bytes());
-            out.extend_from_slice(&e.body);
-            put_str(&mut out, &e.resp_url);
-        }
-    }
-    out
-}
-
-struct Reader<'b>(&'b [u8]);
+pub(crate) struct Reader<'b>(pub(crate) &'b [u8]);
 
 impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Option<&[u8]> {
         let (a, b) = self.0.split_at_checked(n)?;
         self.0 = b;
         Some(a)
     }
 
-    fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
 
-    fn str(&mut self) -> Option<String> {
+    pub(crate) fn str(&mut self) -> Option<String> {
         let n = self.u32()? as usize;
         String::from_utf8(self.take(n)?.to_vec()).ok()
     }
 
-    fn pairs(&mut self) -> Option<Vec<(String, String)>> {
+    pub(crate) fn pairs(&mut self) -> Option<Vec<(String, String)>> {
         let n = self.u32()?;
         let mut out = Vec::with_capacity(n.min(256) as usize);
         for _ in 0..n {

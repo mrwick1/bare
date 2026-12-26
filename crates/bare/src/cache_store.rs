@@ -9,7 +9,9 @@
 //!   drops the query of both URLs; with no `ignoreVary` each header that `Vary` names must be equal, and `Vary: *` never matches.
 //! - `put` removes the entries that the new request matches, then adds the new entry at the end.
 
+use crate::cache_log::{List, Log, Slot};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,9 +42,22 @@ pub(crate) struct Query<'a> {
     pub ignore_vary: bool,
 }
 
+/// The caches of one origin, and its log when a profile keeps it.
+#[derive(Default)]
+struct Origin {
+    list: List,
+    log: Option<Log>,
+    /// The id of the next put.
+    next: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Caches {
-    by_origin: HashMap<String, Vec<(String, Vec<CacheEntry>)>>,
+    by_origin: HashMap<String, Origin>,
+    /// The directory of the profile, when it keeps the caches. An origin is read from its log at its first use.
+    profile: Option<PathBuf>,
+    /// The profile has an old `caches.bin` that no page has taken over yet.
+    legacy: bool,
     /// Moves when the data changes (the profile writes it again).
     pub rev: u64,
 }
@@ -83,69 +98,109 @@ impl Query<'_> {
 }
 
 impl Caches {
-    fn list(&self, origin: &str) -> &[(String, Vec<CacheEntry>)] {
-        self.by_origin.get(origin).map_or(&[], Vec::as_slice)
+    /// Keep the caches in the profile `dir` from now on (`profile.rs`). Nothing is read here but the name of the old file.
+    pub(crate) fn use_disk(&mut self, dir: &Path) {
+        (self.profile, self.legacy) = (Some(dir.to_path_buf()), dir.join("caches.bin").exists());
     }
 
-    fn cache_mut(&mut self, origin: &str, name: &str) -> Option<&mut Vec<CacheEntry>> {
-        self.by_origin.get_mut(origin)?.iter_mut().find(|c| c.0 == name).map(|c| &mut c.1)
+    /// The old `caches.bin` is taken over before the first log is read. A file that cannot be taken over, or is damaged: the
+    /// caches of this session are in memory and the file stays.
+    fn take_over(&mut self) {
+        if !std::mem::take(&mut self.legacy) {
+            return;
+        }
+        if let Some(Err(e)) = self.profile.as_deref().map(crate::cache_log::migrate) {
+            eprintln!("bare: {e}");
+            self.profile = None;
+        }
+    }
+
+    /// The caches of `origin`: read from the log at the first use.
+    fn origin_mut(&mut self, origin: &str) -> &mut Origin {
+        self.take_over();
+        if !self.by_origin.contains_key(origin) {
+            let kept = self.profile.as_ref().filter(|_| !matches!(origin, "null" | ""));
+            let o = match kept.map(|p| crate::cache_log::open(&p.join("caches"), origin)) {
+                Some(Ok((list, next, log))) => Origin { list, log: Some(log), next },
+                Some(Err(e)) => {
+                    eprintln!("bare: {e}");
+                    Origin::default()
+                }
+                None => Origin::default(),
+            };
+            self.by_origin.insert(origin.to_string(), o);
+        }
+        self.by_origin.get_mut(origin).expect("made above")
     }
 
     /// `caches.open(name)`: make the cache when it is not there.
     pub(crate) fn open(&mut self, origin: &str, name: &str) {
-        let list = self.by_origin.entry(origin.to_string()).or_default();
-        if !list.iter().any(|c| c.0 == name) {
-            list.push((name.to_string(), Vec::new()));
+        let o = self.origin_mut(origin);
+        if !o.list.iter().any(|c| c.0 == name) {
+            o.list.push((name.to_string(), Vec::new()));
+            o.log.iter_mut().for_each(|l| l.make(name));
             self.rev += 1;
         }
     }
 
-    pub(crate) fn has(&self, origin: &str, name: &str) -> bool {
-        self.list(origin).iter().any(|c| c.0 == name)
+    pub(crate) fn has(&mut self, origin: &str, name: &str) -> bool {
+        self.origin_mut(origin).list.iter().any(|c| c.0 == name)
     }
 
     /// `caches.delete(name)`.
     pub(crate) fn delete(&mut self, origin: &str, name: &str) -> bool {
-        let Some(list) = self.by_origin.get_mut(origin) else { return false };
-        let n = list.len();
-        list.retain(|c| c.0 != name);
-        let gone = list.len() != n;
+        let o = self.origin_mut(origin);
+        let n = o.list.len();
+        o.list.retain(|c| c.0 != name);
+        let gone = o.list.len() != n;
         if gone {
+            o.log.iter_mut().for_each(|l| l.drop_cache(name));
             self.rev += 1;
         }
         gone
     }
 
     /// `caches.keys()`: the names in creation order.
-    pub(crate) fn names(&self, origin: &str) -> Vec<String> {
-        self.list(origin).iter().map(|c| c.0.clone()).collect()
+    pub(crate) fn names(&mut self, origin: &str) -> Vec<String> {
+        self.origin_mut(origin).list.iter().map(|c| c.0.clone()).collect()
     }
 
     /// `cache.put`: the entries that the request matches go, the new one goes at the end. False when the cache is gone.
     pub(crate) fn put(&mut self, origin: &str, name: &str, headers: &[(String, String)], e: CacheEntry) -> bool {
-        let Some(c) = self.cache_mut(origin, name) else { return false };
+        let o = self.origin_mut(origin);
+        let Some(c) = o.list.iter_mut().find(|c| c.0 == name) else { return false };
         let q = Query { url: &e.url, method: "GET", headers, ignore_search: false, ignore_method: false, ignore_vary: false };
-        c.retain(|old| !q.matches(old));
-        c.push(e);
+        let removed: Vec<u64> = c.1.iter().filter(|s| q.matches(&s.e)).map(|s| s.id).collect();
+        c.1.retain(|s| !removed.contains(&s.id));
+        let id = o.next;
+        o.next += 1;
+        o.log.iter_mut().for_each(|l| l.put(name, id, &removed, &e));
+        c.1.push(Slot { id, e, loc: None });
         self.rev += 1;
         true
     }
 
     /// The entries that `q` matches, in order: in the cache `name`, or in all the caches of the origin (`None`). `first`: stop at
     /// the first one. A query with no URL (`keys()`, `matchAll()`) takes all the entries.
-    pub(crate) fn find(&self, origin: &str, name: Option<&str>, q: Option<&Query>, first: bool) -> Vec<CacheEntry> {
+    pub(crate) fn find(&mut self, origin: &str, name: Option<&str>, q: Option<&Query>, first: bool) -> Vec<CacheEntry> {
+        self.find_bodies(origin, name, q, first, true)
+    }
+
+    /// `find`; `bodies` false gives empty bodies (`keys()` needs none, and a body is read from the file).
+    pub(crate) fn find_bodies(&mut self, origin: &str, name: Option<&str>, q: Option<&Query>, first: bool, bodies: bool) -> Vec<CacheEntry> {
         let mut out = Vec::new();
         if q.is_some_and(|q| !q.usable()) {
             return out;
         }
-        for (n, entries) in self.list(origin) {
+        let o = self.origin_mut(origin);
+        for (n, slots) in &o.list {
             if name.is_some_and(|x| x != n) {
                 continue;
             }
-            for e in entries {
-                if q.is_none_or(|q| q.matches(e)) {
-                    out.push(e.clone());
-                    if first {
+            for s in slots {
+                if q.is_none_or(|q| q.matches(&s.e)) {
+                    out.extend(s.entry(o.log.as_ref(), bodies));
+                    if first && !out.is_empty() {
                         return out;
                     }
                 }
@@ -159,30 +214,78 @@ impl Caches {
         if !q.usable() {
             return false;
         }
-        let Some(c) = self.cache_mut(origin, name) else { return false };
-        let n = c.len();
-        c.retain(|e| !q.matches(e));
-        let gone = c.len() != n;
-        if gone {
-            self.rev += 1;
+        let o = self.origin_mut(origin);
+        let Some(c) = o.list.iter_mut().find(|c| c.0 == name) else { return false };
+        let removed: Vec<u64> = c.1.iter().filter(|s| q.matches(&s.e)).map(|s| s.id).collect();
+        if removed.is_empty() {
+            return false;
         }
-        gone
+        c.1.retain(|s| !removed.contains(&s.id));
+        o.log.iter_mut().for_each(|l| l.del(name, &removed));
+        self.rev += 1;
+        true
     }
 
-    /// The caches of all origins, for the profile. An opaque origin ("null") is not kept.
-    pub(crate) fn export(&self) -> Vec<SavedCache> {
+    /// The caches of all origins, for tests and drivers: the loaded ones and the ones in the profile. An opaque origin ("null") is not
+    /// kept.
+    pub(crate) fn export(&mut self) -> Vec<SavedCache> {
+        self.take_over();
+        for o in self.profile.as_ref().map(|p| crate::cache_log::origins(&p.join("caches"))).unwrap_or_default() {
+            self.origin_mut(&o);
+        }
         let mut origins: Vec<&String> = self.by_origin.keys().filter(|o| o.as_str() != "null").collect();
         origins.sort();
-        origins.into_iter().flat_map(|o| self.by_origin[o].iter().map(move |(n, e)| (o.clone(), n.clone(), e.clone()))).collect()
+        origins.into_iter().flat_map(|o| { let og = &self.by_origin[o]; og.list.iter().map(move |(n, s)| (o.clone(), n.clone(), s.iter().filter_map(|s| s.entry(og.log.as_ref(), true)).collect())) }).collect()
     }
 
     /// Caches from the profile. A cache that exists already stays as it is.
     pub(crate) fn import(&mut self, list: &[SavedCache]) {
         for (origin, name, entries) in list {
-            let caches = self.by_origin.entry(origin.clone()).or_default();
-            if !caches.iter().any(|c| &c.0 == name) {
-                caches.push((name.clone(), entries.clone()));
+            if self.has(origin, name) {
+                continue;
+            }
+            self.open(origin, name);
+            for e in entries {
+                let o = self.origin_mut(origin);
+                let id = o.next;
+                o.next += 1;
+                o.log.iter_mut().for_each(|l| l.put(name, id, &[], e));
+                o.list.iter_mut().find(|c| &c.0 == name).expect("made above").1.push(Slot { id, e: e.clone(), loc: None });
+                self.rev += 1;
             }
         }
     }
+
+    /// Write what changed to the logs, `fsync` them, and compact the ones that the rule names (`cache_log.rs`). `last`: the profile ends.
+    /// Gives the first failure; the data of a failed log stays in memory and the next call tries again.
+    pub(crate) fn flush(&mut self, last: bool) -> Result<(), String> {
+        let mut done = Ok(());
+        for o in self.by_origin.values_mut() {
+            if let Some(l) = &mut o.log {
+                if let Err(e) = l.flush(&mut o.list, last) {
+                    done = done.and(Err(e));
+                }
+            }
+        }
+        done
+    }
+}
+
+/// The caches that a profile directory holds now, read from the files: the logs, and an old `caches.bin` for the origins that have no
+/// log. It changes nothing.
+pub(crate) fn read_all(profile: &Path) -> Result<Vec<SavedCache>, String> {
+    let dir = profile.join("caches");
+    let mut out: Vec<SavedCache> = Vec::new();
+    let mut origins = crate::cache_log::origins(&dir);
+    origins.sort();
+    for origin in origins {
+        let (list, _, log) = crate::cache_log::open(&dir, &origin)?;
+        out.extend(list.into_iter().map(|(n, s)| (origin.clone(), n, s.iter().filter_map(|s| s.entry(Some(&log), true)).collect())));
+    }
+    for c in crate::profile::read_legacy(profile)?.unwrap_or_default() {
+        if !out.iter().any(|o| o.0 == c.0) {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }

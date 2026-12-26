@@ -163,6 +163,11 @@ impl SharedStorage {
         self.idb.lock().unwrap_or_else(|e| e.into_inner()).disk = Some(disk);
     }
 
+    /// Keep the Cache API caches in the profile `dir` (`cache_log.rs`): an origin is read at its first use.
+    pub(crate) fn use_caches_disk(&self, dir: &std::path::Path) {
+        self.caches.lock().unwrap_or_else(|e| e.into_inner()).use_disk(dir);
+    }
+
     /// Write the `indexedDB` logs. `sync`: `fsync` too.
     pub(crate) fn flush_idb(&self, sync: bool) {
         let list: Vec<_> = self.idb.lock().unwrap_or_else(|e| e.into_inner()).stores.values().cloned().collect();
