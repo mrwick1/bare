@@ -239,9 +239,10 @@ fn spaced_pieces<const WRAPS: bool>(b: &mut Breaker<'_, '_, WRAPS>, node: NodeId
     let tree = b.cx.tree;
     for piece in text::pieces(text, ws, transform, metrics.face, flow) {
         match piece {
-            Piece::Word { start, end, width } => {
+            Piece::Word { start, end, width } | Piece::Part { start, end, width } => {
                 if WRAPS { b.pending_wrap |= wrap != Wrap::Normal; }
                 b.add_text(node, start, end, metrics.px(width) + font::extra(&text[start as usize..end as usize], sp));
+                if let Piece::Part { .. } = piece { b.commit(); }
             }
             Piece::Space { start, end, width } if ws.wrap => {
                 b.commit();
@@ -568,6 +569,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         b.inside(item);
     }
     let mut flow = Flow::new();
+    let mut before_text = "";
     for event in Events::new(&tree, first, last) {
         match event {
             Event::Text(node) => {
@@ -577,6 +579,10 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 let text = tree.doc.text(span);
                 if tree.split && b.split(node, text, &mut flow) {
                     continue;
+                }
+                let before_node = std::mem::replace(&mut before_text, text);
+                if !flow.after_space && ws.wrap && text::breaks(before_node, text) {
+                    b.commit_before();
                 }
                 let wrap = if WRAPS { Wrap::of(style, ws) } else { Wrap::Normal };
                 if tree.styles.spaced() {
@@ -590,14 +596,19 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                     spaced_pieces(&mut b, node, text, (ws, transform, metrics), ((0.0, 0.0), wrap), &mut flow);
                     continue;
                 }
+                let px = metrics.scale();
                 for piece in text::pieces(text, ws, transform, metrics.face, &mut flow) {
                     match piece {
-                        Piece::Word { start, end, width } => b.add_text(node, start, end, metrics.px(width)),
+                        Piece::Word { start, end, width } => b.add_text(node, start, end, px(width)),
+                        Piece::Part { start, end, width } => {
+                            b.add_text(node, start, end, px(width));
+                            b.commit();
+                        }
                         Piece::Space { start, end, width } if ws.wrap => {
                             b.commit();
-                            b.add_space(node, start, end, metrics.px(width));
+                            b.add_space(node, start, end, px(width));
                         }
-                        Piece::Space { start, end, width } => b.add_text(node, start, end, metrics.px(width)),
+                        Piece::Space { start, end, width } => b.add_text(node, start, end, px(width)),
                         Piece::Tab { at } => {
                             // The next tab stop: every 8 letters, or `tab-size`.
                             let stop = font::tab(style, &metrics, (0.0, 0.0));
@@ -617,6 +628,9 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 }
             }
             Event::Open(node) | Event::Close(node) => {
+                if matches!(event, Event::Open(_)) && tree.is_wbr(node) && WhiteSpace::of(tree.style(node)).wrap {
+                    b.commit_before();
+                }
                 let info = inline_box(b.cx, node, b.width);
                 if info.culled {
                     continue;
@@ -698,6 +712,9 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
     Lines { height: if any { b.clamp_y.unwrap_or(b.y) } else { 0.0 }, any, baseline: b.baseline, count: b.count }
 }
 
+/// How far a unit can stick out of the line and still fit: a bit more than 1/64 px, the most that the rounding of a sum can add.
+const FIT: f32 = 0.016;
+
 /// Is there no box in `block` before the content that starts at `first`?
 #[cold]
 fn first_line(tree: &crate::boxes::Tree, block: NodeId, first: NodeId) -> bool {
@@ -726,7 +743,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             let mut out: Vec<(u32, f32, bool)> = Vec::new();
             for p in text::pieces(text, ws, transform, m.face, &mut Flow { after_space: false }) {
                 let (to, w, space) = match p {
-                    Piece::Word { start, end, width } => (end, m.px(width) + font::extra(&text[start as usize..end as usize], sp), false),
+                    Piece::Word { start, end, width } | Piece::Part { start, end, width } => (end, m.px(width) + font::extra(&text[start as usize..end as usize], sp), false),
                     Piece::Space { end, width, .. } => (end, m.px(width) + font::extra_spaces(m.face, width, sp), true),
                     Piece::Tab { at } | Piece::Newline { at } => (at + 1, 0.0, false),
                 };
@@ -835,7 +852,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             let m = initial.map_or_else(|| Metrics::of(style), |i| i.m);
             let (transform, sp) = (Transform::of(style), font::spacing(tree.styles.spaced(), style));
             let part = &text[r.start as usize..r.end as usize];
-            let w: f32 = text::pieces(part, ws, transform, m.face, &mut Flow::new()).map(|p| if let Piece::Word { width, .. } = p { m.px(width) } else { 0.0 }).sum::<f32>() + font::extra(part, sp);
+            let w: f32 = text::pieces(part, ws, transform, m.face, &mut Flow::new()).map(|p| if let Piece::Word { width, .. } | Piece::Part { width, .. } = p { m.px(width) } else { 0.0 }).sum::<f32>() + font::extra(part, sp);
             if initial.is_some() || matches!(style.get(Property::Float), Value::Keyword(Keyword::Left | Keyword::Right)) {
                 let side = |p| resolve(self.cx, style.get(p), Some(self.width)).unwrap_or(0.0);
                 use Property::*;
@@ -869,15 +886,16 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             for piece in text::pieces(&text[from..], ws, transform, m.face, flow) {
                 let at = from as u32;
                 match piece {
-                    Piece::Word { start, end, width } => {
+                    Piece::Word { start, end, width } | Piece::Part { start, end, width } => {
                         let w = m.px(width) + font::extra(&text[from + start as usize..from + end as usize], sp);
-                        if self.count == 0 && line.is_some() && self.content && self.pending.is_empty() && self.x + w > self.avail + 0.01 {
+                        if self.count == 0 && line.is_some() && self.content && self.pending.is_empty() && self.x + w > self.avail + FIT {
                             // It goes on the second line, in the style of that line.
                             self.finish();
                             done = from + start as usize;
                             break;
                         }
                         self.add_text(node, at + start, at + end, w);
+                        if let Piece::Part { .. } = piece { self.commit(); }
                     }
                     Piece::Space { start, end, width } => {
                         let w = m.px(width) + font::extra_spaces(m.face, width, sp);
@@ -942,6 +960,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             *pw += w;
         } else {
             self.mark();
+            self.x = font::lu_up(self.x);
             self.line.push(Item::Text { node, start, end, x: self.x, w });
         }
         self.trail = Some((self.line.len() - 1, start, w));
@@ -1053,8 +1072,27 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
     /// A break opportunity: put the unit that waits on this line, or on a new line if it does not fit.
     #[inline(always)]
     fn commit(&mut self) {
-        if WRAPS && self.pending_wrap && self.x + self.pending_w > self.avail + 0.01 && self.wrap_pending() { return; }
+        if WRAPS && self.pending_wrap && self.x + self.pending_w > self.avail + FIT && self.wrap_pending() { return; }
         self.commit_ready();
+    }
+
+    /// A break opportunity between two text nodes. The boxes that open after the first text go with the second one.
+    #[cold]
+    fn commit_before(&mut self) {
+        let keep = self.pending.iter().rposition(|i| !matches!(i, Item::Open { .. })).map_or(0, |i| i + 1);
+        let mut open = self.pending.split_off(keep);
+        let w = self.pending_w;
+        if let Some(&Item::Open { node, x }) = open.first() {
+            self.pending_w = x - inline_box(self.cx, node, self.width).margins.0;
+        }
+        let from = self.pending_w;
+        self.commit();
+        for item in &mut open {
+            item.shift(-from);
+        }
+        self.pending_content = !open.is_empty();
+        self.pending.append(&mut open);
+        self.pending_w = w - from;
     }
 
     /// Only an overflowing opted-in unit pays for joined text and ICU. Each source
@@ -1135,38 +1173,61 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         if self.pending.is_empty() {
             return;
         }
-        if self.content && self.x + self.pending_w > self.avail + 0.01 {
+        if self.content && self.x + self.pending_w > self.avail + FIT {
             // Too wide, and the line has something on it: this line is done. (A unit that is too wide for an empty line
-            // stays, and sticks out: `overflow-wrap: normal`.) The 0.01 is for rounding: sums of `f32` are not exact.
+            // stays, and sticks out: `overflow-wrap: normal`.) `FIT` is for rounding: sums of `f32` are not exact.
             self.finish();
         }
         // An empty line next to floats, and the unit does not fit: the line goes down below the floats until it fits.
-        while !self.content && self.x + self.pending_w > self.avail + 0.01 && self.avail < self.width {
+        while !self.content && self.x + self.pending_w > self.avail + FIT && self.avail < self.width {
             let Some(next) = self.cx.floats.next_line(self.bfc.1 + self.y) else { break };
             self.y = next - self.bfc.1;
             self.band();
+        }
+        // The common unit: a word right after a space of the same node. It joins that text.
+        if let [Item::Text { node, start, end, w, .. }] = self.pending[..]
+            && let Some(Item::Text { node: n, end: e, w: pw, .. }) = self.line.last_mut()
+            && *n == node
+            && *e == start
+        {
+            *e = end;
+            *pw += w;
+            self.pending.clear();
+            self.trail = None;
+            self.x += self.pending_w;
+            self.content = true;
+            self.pending_w = 0.0;
+            self.pending_content = false;
+            if WRAPS { self.pending_wrap = false; }
+            return;
         }
         // Only content ends the hanging space: the ends and starts of inline boxes after it do not.
         if self.pending.iter().any(|i| matches!(i, Item::Text { .. } | Item::Atomic(_))) {
             self.trail = None;
         }
-        let dx = self.x;
+        // `x` in the unit plus `dx` is `x` on the line. Text ends on the 1/64 px grid when it does not go on: `dx` grows by the rest.
+        let mut dx = self.x;
         let mut pending = std::mem::take(&mut self.pending);
         // `take` leaves an empty list in its place, so the loop can change `self`. The list goes back after, to keep its room.
         for mut item in pending.drain(..) {
+            // Text right after text of the same node (a word after its space) joins it: one fragment, not two.
+            if let Item::Text { node, start, end, w, .. } = item
+                && let Some(Item::Text { node: n, end: e, w: pw, .. }) = self.line.last_mut()
+                && *n == node
+                && *e == start
+            {
+                *e = end;
+                *pw += w;
+                continue;
+            }
+            if let Item::Text { x, .. } | Item::Open { x, .. } | Item::Close { x, .. } = item {
+                dx = font::lu_up(x + dx) - x;
+            } else if let Item::Atomic(ref a) = item {
+                dx = font::lu_up(a.x + dx) - a.x;
+            }
             item.shift(dx);
             match item {
-                // Text right after text of the same node (a word after its space) joins it: one fragment, not two.
-                Item::Text { node, start, end, w, .. } => {
-                    if let Some(Item::Text { node: n, end: e, w: pw, .. }) = self.line.last_mut()
-                        && *n == node
-                        && *e == start
-                    {
-                        *e = end;
-                        *pw += w;
-                        continue;
-                    }
-                }
+                Item::Text { .. } => {}
                 Item::Open { node, x } => {
                     self.open_box(node, x);
                     continue;
@@ -1197,7 +1258,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             self.line.push(item);
         }
         self.pending = pending;
-        self.x += self.pending_w;
+        self.x = dx + self.pending_w;
         self.content |= self.pending_content;
         self.pending_w = 0.0;
         self.pending_content = false;
@@ -1213,14 +1274,18 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             *end = start;
             *tw -= w;
             let x0 = *x + *tw;
-            // The boxes that end after the space end before it: with the space at `x0..x0 + w`, an end at `x0 + w` or
-            // later moves back by `w`.
+            let edge = font::lu_up(x0);
+            // The boxes that end after the space end before it, by as much as the text is shorter now.
+            let by = font::lu_up(x0 + w) - edge;
             for seg in &mut self.segments {
-                if seg.3 >= x0 + w - 0.01 {
-                    seg.3 -= w;
+                if seg.3 >= x0 + w - FIT {
+                    seg.3 -= by;
                 }
             }
-            self.x -= w;
+            // The space is the last thing on the line, or edges of boxes come after it.
+            self.x = if self.x == x0 + w { edge } else { self.x - by };
+        } else {
+            self.x = font::lu_up(self.x);
         }
         if self.content {
             self.write();
@@ -1346,7 +1411,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         let dx = self.left
             + match if self.last { self.align_last } else { self.align } {
                 Keyword::Right => free,
-                Keyword::Center => free / 2.0,
+                Keyword::Center => font::lu(free / 2.0),
                 Keyword::Justify if free > 0.0 => {
                     self.justify(free);
                     0.0
@@ -1391,7 +1456,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                     let at = self.cx.out.len() as u32;
                     let (rx, ry) = if shifted { moved(self.cx, self.block, tree.box_parent(node).expect("a text node has a parent")) } else { (0.0, 0.0) };
                     self.cx.out.push(Fragment {
-                        rect: Rect { x: dx + x + rx, y: y + lift - m.ascent + ry, w, h: m.ascent + m.descent },
+                        rect: Rect { x: dx + x + rx, y: y + lift - m.ascent + ry, w: font::lu_up(w), h: m.ascent + m.descent },
                         node,
                         kind: FragmentKind::Text { start, end },
                         end: at + 1,
