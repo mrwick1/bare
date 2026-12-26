@@ -52,7 +52,7 @@
 //! bytes of that response in `Uint8Array` chunks of `chunk_bytes`, then `{done: true}`. There is no live socket streaming and no
 //! backpressure. The exceptions are an XHR event stream (`queue_xhr_stream`): it is not queued, and its own thread reads the body as it comes; and a `fetch`
 //! reply of type `text/event-stream` (`stream_response`): the promise resolves at the head, and `body` is a ReadableStream that a thread fills. `cancel`, `releaseLock`, `locked`, `bodyUsed` and the one-consumer rules work. `tee`, `pipeTo`, `pipeThrough`,
-//! BYOB readers, `reader.closed` and transfer are `Unsupported`. `new ReadableStream(...)` with a script source is in
+//! BYOB readers and transfer are `Unsupported`. `new ReadableStream(...)` with a script source is in
 //! `browser_streams.rs`; the stream and reader methods there dispatch on which kind of object `this` is.
 //!
 //! Bodies ("extract a body"): a string is `text/plain;charset=UTF-8`; a `URLSearchParams` is `application/x-www-form-urlencoded;charset=UTF-8`;
@@ -431,7 +431,8 @@ enum F<E: Eng> {
     Response(RespData<E>),
     /// The `body` of a response. Holds the response.
     Stream(Traced<E::Raw>),
-    Reader { stream: Traced<E::Raw>, released: bool },
+    /// `closed` is the promise of the `closed` property, made on its first read.
+    Reader { stream: Traced<E::Raw>, released: bool, closed: Option<Traced<E::Raw>> },
     /// A live iterator of a Headers: the position in the sorted, combined list, read again at each step.
     HeadersIter { headers: Traced<E::Raw>, idx: usize, kind: u8 },
 }
@@ -642,7 +643,13 @@ pub(crate) fn trace<E: Eng>(d: &Dom<E>, owner: E::Obj, t: &mut bare_js_api::Trac
                 t.visit(s);
             }
         }
-        Some(F::Stream(o)) | Some(F::Reader { stream: o, .. }) | Some(F::HeadersIter { headers: o, .. }) => t.visit(o),
+        Some(F::Reader { stream, closed, .. }) => {
+            t.visit(stream);
+            if let Some(p) = closed {
+                t.visit(p);
+            }
+        }
+        Some(F::Stream(o)) | Some(F::HeadersIter { headers: o, .. }) => t.visit(o),
         _ => {}
     }
 }
@@ -2027,7 +2034,7 @@ pub(crate) fn stream_get_reader<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this:
             }
         }
     }
-    let o = d.add_obj_s(s, Pr::Reader, F::Reader { stream: edge_of::<E>(x), released: false })?;
+    let o = d.add_obj_s(s, Pr::Reader, F::Reader { stream: edge_of::<E>(x), released: false, closed: None })?;
     Ok(d.obj_local(s, o))
 }
 
@@ -2064,7 +2071,7 @@ fn drop_body<E: Eng>(st: &mut FetchState<E>, o: E::Obj) {
 fn reader_parts<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, (E::Obj, E::Obj, bool)> {
     let o = d.brand_s(s, this)?;
     let (stream, released) = match d.fetch.st.borrow().f_get(&o) {
-        Some(F::Reader { stream, released }) => (oid::<E>(stream), *released),
+        Some(F::Reader { stream, released, .. }) => (oid::<E>(stream), *released),
         _ => return Err(s.type_error("Illegal invocation")),
     };
     let resp = match d.fetch.st.borrow().f_get(&stream) {
@@ -2077,7 +2084,7 @@ fn reader_parts<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> R
 pub(crate) fn reader_read<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let p = s.new_promise()?;
     let r = (|| -> Res<'s, Local<'s>> {
-        let (_, resp, released) = reader_parts(d, s, this)?;
+        let (o, resp, released) = reader_parts(d, s, this)?;
         if released {
             return Err(s.type_error("This readable stream reader has been released and cannot be used to read from its previous owner stream"));
         }
@@ -2126,19 +2133,69 @@ pub(crate) fn reader_read<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local
                 (v, false)
             }
         };
+        resolve_closed(d, s, o, resp)?;
         iter_result_s::<E>(s, value, done)
     })();
     settle_s::<E>(s, p, r)
 }
 
+/// Is every byte of the body handed out or dropped?
+fn body_ended<E: Eng>(d: &Dom<E>, resp: E::Obj) -> bool {
+    common(&mut d.fetch.st.borrow_mut(), resp).is_none_or(|c| c.body.pos >= c.body.len())
+}
+
+fn closed_promise<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, reader: E::Obj) -> Option<Local<'s>> {
+    match d.fetch.st.borrow().f_get(&reader) {
+        Some(F::Reader { closed: Some(p), .. }) => Some(s.traced(p)),
+        _ => None,
+    }
+}
+
+/// Resolve the `closed` promise of the reader when the body ended. A promise that is settled stays as it is.
+fn resolve_closed<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, reader: E::Obj, resp: E::Obj) -> Res<'s, ()> {
+    if let Some(p) = closed_promise(d, s, reader)
+        && body_ended(d, resp)
+    {
+        let u = s.undefined();
+        s.resolve_promise(p, u)?;
+    }
+    Ok(())
+}
+
+/// `reader.closed` of a response body: a promise that resolves when the last byte is read or the body is cancelled, and rejects on
+/// `releaseLock`.
+pub(crate) fn reader_closed<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    let (o, resp, released) = match reader_parts(d, s, this) {
+        Ok(x) => x,
+        Err(e) => {
+            let p = s.new_promise()?;
+            return settle_s::<E>(s, p, Err(e));
+        }
+    };
+    if let Some(p) = closed_promise(d, s, o) {
+        return Ok(p);
+    }
+    let p = crate::browser_streams::handled_promise(d, s)?;
+    if let Some(F::Reader { closed, .. }) = d.fetch.st.borrow_mut().f_get_mut(&o) {
+        *closed = Some(s.trace_ref(p));
+    }
+    if released {
+        let e = s.type_error(crate::browser_streams::RELEASED);
+        return settle_s::<E>(s, p, Err(e));
+    }
+    resolve_closed(d, s, o, resp)?;
+    Ok(p)
+}
+
 pub(crate) fn reader_cancel<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let p = s.new_promise()?;
     let r = (|| -> Res<'s, Local<'s>> {
-        let (_, resp, released) = reader_parts(d, s, this)?;
+        let (o, resp, released) = reader_parts(d, s, this)?;
         if released {
             return Err(s.type_error("This readable stream reader has been released and cannot be used to cancel its previous owner stream"));
         }
         drop_body(&mut d.fetch.st.borrow_mut(), resp);
+        resolve_closed(d, s, o, resp)?;
         Ok(s.undefined())
     })();
     settle_s::<E>(s, p, r)
@@ -2147,19 +2204,26 @@ pub(crate) fn reader_cancel<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Loc
 pub(crate) fn reader_release<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let (o, resp, released) = reader_parts(d, s, this)?;
     if !released {
-        let mut st = d.fetch.st.borrow_mut();
-        if let Some(F::Reader { released, .. }) = st.f_get_mut(&o) {
-            *released = true;
+        let (pending, ended) = (closed_promise(d, s, o), body_ended(d, resp));
+        {
+            let mut st = d.fetch.st.borrow_mut();
+            if let Some(F::Reader { released, closed, .. }) = st.f_get_mut(&o) {
+                *released = true;
+                // A settled `closed` stays as it is: the next read of the property makes a new, rejected promise.
+                if ended {
+                    *closed = None;
+                }
+            }
+            if let Some(c) = common(&mut st, resp) {
+                c.body.locked = false;
+            }
         }
-        if let Some(c) = common(&mut st, resp) {
-            c.body.locked = false;
+        if let Some(p) = pending.filter(|_| !ended) {
+            let e = s.type_error(crate::browser_streams::RELEASED);
+            settle_s::<E>(s, p, Err(e))?;
         }
     }
     Ok(s.undefined())
-}
-
-pub(crate) fn gate_reader_closed<'s, E: Eng>(_: &Dom<E>, _: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
-    Err(unsupp("ReadableStreamDefaultReader.closed"))
 }
 
 // ---------------------------------------------------------------------------------------------- fetch
