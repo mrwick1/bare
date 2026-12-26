@@ -761,6 +761,10 @@ mod browser_caches_store_tests;
 #[cfg(test)]
 mod cache_store_profile_tests;
 #[cfg(test)]
+mod cache_log_crash_tests;
+#[cfg(test)]
+mod cache_store_profile_random_tests;
+#[cfg(test)]
 mod browser_background_tests;
 #[cfg(test)]
 mod browser_create_document_tests;

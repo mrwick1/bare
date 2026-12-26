@@ -110,7 +110,28 @@ fn damaged(path: &Path) -> String {
     format!("{}: the Cache API file is damaged; delete it to start this origin empty; this origin is in memory", path.display())
 }
 
+/// A test can see and fail each file operation of this module (`cache_log_crash_tests.rs`). The product code has no hook.
+#[cfg(test)]
+pub(crate) mod hook {
+    use std::{cell::RefCell, io, path::Path};
+    pub(crate) type Hook = Box<dyn FnMut(&str, &Path) -> io::Result<()>>;
+    thread_local!(static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) });
+    pub(crate) fn set(h: Option<Hook>) {
+        HOOK.with(|c| *c.borrow_mut() = h);
+    }
+    pub(crate) fn hit(op: &str, p: &Path) -> io::Result<()> {
+        HOOK.with(|c| c.borrow_mut().as_mut().map_or(Ok(()), |f| f(op, p)))
+    }
+}
+#[cfg(test)]
+use hook::hit;
+#[cfg(not(test))]
+fn hit(_: &str, _: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 fn sync_dir(p: &Path) -> io::Result<()> {
+    hit("sync_dir", p)?;
     #[cfg(unix)]
     File::open(p)?.sync_all()?;
     let _ = p;
@@ -228,6 +249,7 @@ impl Log {
         let fresh = self.file.is_none();
         if fresh {
             let dir = self.path.parent().expect("a directory");
+            hit("create", &self.path)?;
             bare_os::fs::create_private_dir(dir)?;
             self.file = Some(bare_os::fs::open_private(&self.path)?);
         }
@@ -238,13 +260,17 @@ impl Log {
         head.extend(frame_head(&self.meta, body_len));
         let done = (|| {
             if self.tail || fresh {
+                hit("set_len", &self.path)?;
                 f.set_len(self.len)?;
             }
             f.seek(SeekFrom::Start(self.len))?;
+            hit("write", &self.path)?;
             f.write_all(&head)?;
             for (_, b, _) in &self.bodies {
+                hit("write", &self.path)?;
                 f.write_all(b)?;
             }
+            hit("sync_data", &self.path)?;
             f.sync_data()
         })();
         if let Err(e) = done {
@@ -257,8 +283,12 @@ impl Log {
         }
         if fresh {
             let dir = self.path.parent().expect("a directory");
-            sync_dir(dir)?;
-            sync_dir(dir.parent().unwrap_or(dir))?;
+            if let Err(e) = sync_dir(dir).and_then(|_| sync_dir(dir.parent().unwrap_or(dir))) {
+                // The name of the file is not safe yet: the next try is the first write again.
+                let _ = self.file.as_ref().map(|f| f.set_len(self.len));
+                self.file = None;
+                return Err(e);
+            }
         }
         self.len += head.len() as u64 + body_len;
         self.tail = false;
@@ -281,6 +311,7 @@ impl Log {
     fn compact(&mut self, list: &mut List) -> io::Result<()> {
         let tmp = self.path.with_extension("tmp");
         let (locs, len, new) = write_snapshot(&tmp, &self.origin, list, self.file.as_ref())?;
+        hit("rename", &self.path)?;
         std::fs::rename(&tmp, &self.path)?;
         // From here the path names the new file: use it before a step that can fail.
         (self.file, self.len, self.tail) = (Some(new), len, false);
@@ -303,6 +334,7 @@ fn live(list: &List) -> u64 {
 fn write_snapshot(tmp: &Path, origin: &str, list: &List, old: Option<&File>) -> io::Result<(Vec<Loc>, u64, File)> {
     bare_os::fs::create_private_dir(tmp.parent().expect("a directory"))?;
     let _ = std::fs::remove_file(tmp);
+    hit("create_tmp", tmp)?;
     let mut out = io::BufWriter::new(bare_os::fs::create_private(tmp)?);
     let head = file_head(origin);
     out.write_all(&head)?;
@@ -351,6 +383,7 @@ fn write_snapshot(tmp: &Path, origin: &str, list: &List, old: Option<&File>) -> 
         len += head.len() as u64;
     }
     let f = out.into_inner().map_err(|e| e.into_error())?;
+    hit("sync_all", tmp)?;
     f.sync_all()?;
     drop(f);
     Ok((locs, len, std::fs::OpenOptions::new().read(true).write(true).open(tmp)?))
@@ -406,12 +439,38 @@ enum Head {
     Torn,
 }
 
-fn head_of(f: &File, flen: u64) -> Result<Head, ()> {
+/// True when the bytes of `f` from `from` to `to` are all zeros.
+fn zeros_from(f: &File, from: u64, to: u64) -> bool {
+    let mut b = vec![0; 64 << 10];
+    let mut at = from;
+    while at < to {
+        let n = (to - at).min(b.len() as u64) as usize;
+        if read_at(f, at, &mut b[..n]).is_err() || b[..n].iter().any(|&x| x != 0) {
+            return false;
+        }
+        at += n as u64;
+    }
+    true
+}
+
+/// A first write that a power cut left as the right head up to some byte and then zeros to the end of the file.
+fn zeroed_head(f: &File, flen: u64, expect: Option<&str>) -> bool {
+    let want = expect.map_or_else(|| MAGIC.to_vec(), file_head);
+    let n = flen.min(want.len() as u64) as usize;
+    let mut b = vec![0; n];
+    if read_at(f, 0, &mut b).is_err() {
+        return false;
+    }
+    let k = b.iter().zip(&want).position(|(a, w)| a != w).unwrap_or(n);
+    k < want.len() && zeros_from(f, k as u64, flen)
+}
+
+fn head_of(f: &File, flen: u64, expect: Option<&str>) -> Result<Head, ()> {
     let n = flen.min(12) as usize;
     let mut b = [0; 12];
     read_at(f, 0, &mut b[..n]).map_err(drop)?;
     if !MAGIC.starts_with(&b[..n.min(8)]) {
-        return Err(());
+        return if zeroed_head(f, flen, expect) { Ok(Head::Torn) } else { Err(()) };
     }
     if n < 12 {
         return Ok(Head::Torn);
@@ -422,7 +481,12 @@ fn head_of(f: &File, flen: u64) -> Result<Head, ()> {
     }
     let mut o = vec![0; m as usize];
     read_at(f, 12, &mut o).map_err(drop)?;
-    Ok(Head::Good(String::from_utf8(o).map_err(drop)?, 12 + m))
+    match String::from_utf8(o) {
+        Ok(o) if expect.is_none_or(|x| x == o) => Ok(Head::Good(o, 12 + m)),
+        _ if zeroed_head(f, flen, expect) => Ok(Head::Torn),
+        Ok(o) => Ok(Head::Good(o, 12 + m)),
+        Err(_) => Err(()),
+    }
 }
 
 /// Read the log at `path`: its origin, its caches and the log to write on. `expect`: the origin that the head must name. A file that
@@ -439,7 +503,7 @@ fn read_log(path: &Path, expect: Option<&str>) -> Result<(String, List, u64, Log
     };
     let flen = f.metadata().map_err(|e| format!("{}: cannot read the Cache API file ({}); this origin is in memory", path.display(), e.kind()))?.len();
     let bad = || damaged(path);
-    let (origin, mut at) = match head_of(&f, flen) {
+    let (origin, mut at) = match head_of(&f, flen, expect) {
         Ok(Head::Good(o, at)) if expect.is_none_or(|x| x == o) => (o, at),
         Ok(Head::Torn) => {
             let mut log = none(expect.unwrap_or(""));
@@ -463,7 +527,8 @@ fn read_log(path: &Path, expect: Option<&str>) -> Result<(String, List, u64, Log
         c.update(&h[..12]);
         c.update(&meta);
         if c.finalize() != want {
-            if end == flen {
+            // The last frame, or a frame cut inside its head with zeros after it: the write did not finish.
+            if end == flen || zeros_from(&f, end, flen) {
                 break;
             }
             return Err(bad());
@@ -526,7 +591,7 @@ pub(crate) fn open(dir: &Path, origin: &str) -> Result<(List, u64, Log), String>
 /// The origins that have a log in `dir`.
 pub(crate) fn origins(dir: &Path) -> Vec<String> {
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "log"));
-    files.filter_map(|e| File::open(e.path()).ok().and_then(|f| match head_of(&f, f.metadata().ok()?.len()) {
+    files.filter_map(|e| File::open(e.path()).ok().and_then(|f| match head_of(&f, f.metadata().ok()?.len(), None) {
         Ok(Head::Good(o, _)) => Some(o),
         _ => None,
     })).collect()
@@ -559,10 +624,12 @@ pub(crate) fn migrate(profile: &Path) -> Result<(), String> {
             list.iter_mut().flat_map(|c| c.1.iter_mut()).for_each(|s| (s.id, id) = (id, id + 1));
             let tmp = path.with_extension("tmp");
             write_snapshot(&tmp, &origin, &list, None)?;
+            hit("rename", &path)?;
             std::fs::rename(&tmp, &path)?;
         }
         sync_dir(&dir)?;
         sync_dir(profile)?;
+        hit("remove", &legacy)?;
         std::fs::remove_file(&legacy)?;
         sync_dir(profile)
     })()
