@@ -12,7 +12,7 @@ Rejected: commit at the first empty microtask. It breaks the `idb` wrapper patte
 
 Order against other tasks. The scheduler has one queue ordered by (due time, sequence). A message is due at `now`; a `setTimeout(0)` is due at `now` while the nesting level is below 6.
 - A timer or a message that the page queued BEFORE the transaction went idle runs before the commit task, as before. It can still make a request on the transaction. Chrome and the standard throw `TransactionInactiveError` there, so bare stays more tolerant than Chrome, as before. Tests record this (`a_request_from_a_task_queued_before_the_transaction_went_idle`).
-- Changed: a timer from the 6th nesting level (clamped to 4 ms) that was queued before the idle point used to run before the commit timer (same clamp, earlier sequence). Now the commit task runs first, and that request throws `TransactionInactiveError`, as in Chrome. A page that depends on this is rare: it must chain 5 timers and then touch an old transaction.
+- Changed (hypothesis, from the scheduler rules, not tested): a timer from the 6th nesting level (clamped to 4 ms) that was queued before the idle point used to run before the commit timer (same clamp, earlier sequence). Now the commit task runs first, and that request throws `TransactionInactiveError`, as in Chrome. A page that depends on this is rare: it must chain 5 timers and then touch an old transaction.
 
 `tasks` (the queue of `task`) holds one entry for each pending message. It is short: one entry for each transaction that waits to commit, plus one step task for each transaction that runs a long batch. `Array.prototype.shift` on it is cheap for the chains here.
 
