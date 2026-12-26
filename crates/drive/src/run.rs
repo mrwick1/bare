@@ -416,8 +416,8 @@ impl Session {
         // Each session has its own body capture (off until the agent turns it on): the forks of `net` share it.
         net.use_capture(Default::default());
         net.use_routes(Default::default());
+        net.use_log(Default::default());
         bare_net::trace::enable();
-        let _ = bare_net::trace::take();
         let rep = Report { ok: true, steps: Vec::new(), failure: None, logs: Vec::new(), net: Vec::new(), ms: 0.0, window: opt.window, ticks: Ticks::default(), cookies: Vec::new() };
         Session { events: None, bundle: None, observe_id: bare_observe::process::next_id(), observe_step: 0, host: Host::None, net, memo: Memo::default(), timeout: opt.timeout, window_cpu: 0, nav_first: 0, start: Instant::now(), preload: None, popup_opener: None, emulation: None, profile: None, hist: Default::default(), downloads: None, wake: None, ready_wait: false, fail_shot: true, rep }
     }
@@ -538,7 +538,7 @@ impl Session {
             Ok((m, r, logs)) => {
                 self.memo = m;
                 // What the read made the page log, and the requests since the last step, belong to the history and not to a step report.
-                self.hist.feed(logs, bare_net::trace::take());
+                self.hist.feed(logs, self.net.log().expect("with_client sets it").take());
                 Ok(r)
             }
             Err(e) => Err(e),
@@ -1078,7 +1078,7 @@ impl Session {
     }
     rep.ticks.merge(ticks);
     let first = rep.net.len();
-    rep.net.extend(bare_net::trace::take().into_iter().map(|r| (step.line, r)));
+    rep.net.extend(net.log().expect("with_client sets it").take().into_iter().map(|r| (step.line, r)));
     hist.feed(rep.logs[log0..].iter().map(|(_, l)| l.clone()), rep.net[net_at..].iter().map(|(_, r)| r.clone()));
     // A failed step names the network failures of this step, and of the document that loads since the last `open`, `goto` or
     // `reload`: the page only sees `Failed to fetch`.

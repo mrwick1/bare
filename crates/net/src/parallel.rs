@@ -242,6 +242,8 @@ impl Client {
         // another device.
         let (jar, site, identity) = (self.jar.clone(), self.site.clone(), self.identity.clone());
         let (require_corp, worker_entry) = (self.require_corp.clone(), self.worker_entry.clone());
+        // Its timing records go to the list of the client that spawned it, not to the list of the first fork.
+        let log = self.log.clone();
         let completions = self.completions.clone();
         let queued_at = completions.as_ref().map(|_| self.queued_at.or(initiated).unwrap_or_else(Instant::now));
         let observe_ids = bare_observe::process::context();
@@ -254,6 +256,7 @@ impl Client {
             client.identity = identity;
             client.require_corp = require_corp;
             client.worker_entry = worker_entry;
+            client.log = log;
             let r = job(client);
             finish.set(Slot::Done(r));
         });
