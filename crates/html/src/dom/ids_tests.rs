@@ -57,6 +57,10 @@ fn padded() -> Document {
     for _ in 0..super::ids::MIN_NODES {
         doc.insert_element::<&str, &str>(root, None, "p", &[]);
     }
+    // The first look-ups walk; the next one builds the index, so the edits of the tests are hooked.
+    for _ in 0..=super::ids::FREE_WALKS {
+        doc.find_id(root, "warm", &mut 0);
+    }
     doc
 }
 

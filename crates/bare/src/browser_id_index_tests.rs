@@ -17,7 +17,9 @@ fn run(pad: usize, src: &str) -> String {
     let html = format!("<!doctype html><html><body>{BODY}{}</body></html>", "<i></i>".repeat(pad));
     let doc = tree::parse(&html);
     let mut b = Browser::new(doc, BrowserLimits::default(), EvalLimits { max_steps: 5_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
-    match b.run_script(src) {
+    // Three lookups walk; the index is built at the next one.
+    let src = if pad > 0 { format!("for (let i = 0; i < 4; i++) document.getElementById('a'); {src}") } else { src.to_string() };
+    match b.run_script(&src) {
         Ok(v) => b.it.display(v),
         Err(Error::Throw(v)) => format!("throw:{}", b.it.display(v)),
         Err(e) => format!("other:{e:?}"),

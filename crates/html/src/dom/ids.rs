@@ -10,6 +10,8 @@ use super::*;
 
 /// Smaller arenas are walked: the walk costs less than the index.
 pub(super) const MIN_NODES: usize = 512;
+/// A document walks this many lookups before the index is built.
+pub(super) const FREE_WALKS: u8 = 3;
 /// More candidates than this are walked.
 const MAX_CANDIDATES: usize = 8;
 
@@ -66,7 +68,7 @@ pub(super) fn retain(ix: &mut Option<Box<IdIndex>>, gone: &mut impl FnMut(u32) -
 
 impl Document {
     /// `el` got its attributes at once (the parser, a clone, an import): index its `id`, if the index exists.
-    #[inline]
+    #[inline(always)]
     pub(super) fn id_added(&mut self, el: NodeId) {
         if self.ids.get_mut().is_some() {
             self.id_added_slow(el);
@@ -105,7 +107,10 @@ impl Document {
         }
         let mut slot = self.ids.borrow_mut();
         if slot.is_none() {
-            if self.nodes.len() < MIN_NODES {
+            // A page that asks once or twice walks: the build costs about three walks.
+            let asks = self.id_asks.get();
+            self.id_asks.set(asks.saturating_add(1));
+            if self.nodes.len() < MIN_NODES || asks < FREE_WALKS {
                 return None;
             }
             *work += self.nodes.len() as u64;

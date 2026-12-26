@@ -502,6 +502,8 @@ pub struct Document {
     // The size of `text` and `attrs` in bytes when `reclaim` last freed the nodes that wait, and rebuilt the lists if they were mostly dead.
     ids: RefCell<Option<Box<ids::IdIndex>>>,
     // The index of the `id` attributes, made at the first look-up in a large document. See `find_id`.
+    id_asks: Cell<u8>,
+    // The look-ups of an id that walked because the index was not made yet. See `find_id`.
     cuts: u32,
     // The parser cuts that are open (`parse_cut` less `parse_close`): the links are not whole while one is open, so `find_id` does not answer.
     poison: bool,
@@ -1026,6 +1028,7 @@ impl Document {
             dead_attrs: 0,
             list_mark: 0,
             ids: RefCell::new(None),
+            id_asks: Cell::new(0),
             cuts: 0,
             poison: false,
         };
