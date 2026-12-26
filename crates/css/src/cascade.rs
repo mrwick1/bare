@@ -2084,12 +2084,12 @@ impl RuleSet {
         let key = |important: bool, origin: Origin, ctx: u8, layer: Option<u32>, specificity: u32, order: u32| cascade_key(cx, important, origin, ctx, layer, specificity, order);
         // The presentational hints (`hints.rs`): author declarations that any rule beats. Their key is the least of the author origin.
         let mut inline_side = Side::default();
+        let mut hints = Vec::new();
         if let Some(text) = hint {
-            let mut out = Vec::new();
             for d in parse_declarations(text) {
-                parse_declaration(&d.name, d.value, false, &mut inline_side, &mut out);
+                parse_declaration(&d.name, d.value, false, &mut inline_side, &mut hints);
             }
-            for d in out.iter().filter(|d| !d.property.is_picture()) {
+            for d in hints.iter_mut().filter(|d| !d.property.is_picture()) {
                 let p = d.property as usize;
                 let (calcs, vars, grids) = cx.declared_len();
                 let v = match d.value {
@@ -2099,6 +2099,7 @@ impl RuleSet {
                     Value::ColorExpr(i) => Value::ColorExpr(i + vars),
                     v => v,
                 };
+                d.value = v;
                 winners[p] = Some(v);
                 keys[p] = 1 << 98;
                 set |= 1 << p;
@@ -2225,6 +2226,24 @@ impl RuleSet {
                 let named = if PASS == 2 && swapped >> p & 1 == 1 { mirror(Property::ALL[p]) } else { Property::ALL[p] };
                 winners[p] = Some(self.read_var(i, named, custom, cx));
             }
+            if winners[p] == Some(Value::RevertLayer) {
+                let lands = |d: &Declared| (if PASS == 2 && d.mirror { mirror(d.property) } else { d.property }) as usize == p;
+                let mut list = Vec::new();
+                list.extend(hints.iter().filter(|d| lands(d)).map(|d| (1 << 98, *d)));
+                for &i in matched {
+                    let (e, decls) = (&self.entries[i as usize], body_of(i).decls.get());
+                    let own = all_decls[decls.0 as usize..decls.1 as usize].iter().filter(|d| lands(d));
+                    list.extend(own.map(|d| (key(d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i), *d)));
+                }
+                list.extend(inline_decls[..inline_core].iter().filter(|d| lands(d)).map(|d| (key(d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
+                winners[p] = self.roll_back(list, custom, cx).map(|(k, v)| {
+                    keys[p] = k;
+                    v
+                });
+                if winners[p].is_none() {
+                    set &= !(1 << p);
+                }
+            }
         }
         // An `<svg>` that fills its container (`hints::SVG_FILL`) and gets a height from a rule: the width is `auto` again.
         let (w, h) = (Property::Width as usize, Property::Height as usize);
@@ -2273,8 +2292,9 @@ impl RuleSet {
         }
         drop(all_decls);
         // The declarations of the attribute again: `cascade_as` left the side of their values in `cx.inline`, the same for this parse.
+        let mut decls = Vec::new();
         if let Some(text) = inline {
-            let (mut side, mut decls) = (Side::default(), Vec::new());
+            let mut side = Side::default();
             // Match the prefix that cascade_as retained before inline declarations.
             if let Some(hint) = hint {
                 let mut ignored = Vec::new();
@@ -2311,6 +2331,20 @@ impl RuleSet {
             if let Value::Var(i) = v {
                 v = self.read_var(i, p, custom, cx);
             }
+            if v == Value::RevertLayer {
+                let mut list = Vec::new();
+                let all_decls = self.decls.borrow();
+                for &i in matched {
+                    let e = &self.entries[i as usize];
+                    let body = &self.bodies[e.body as usize];
+                    let end = body.decls.get().1 as usize;
+                    let own = all_decls[end..end + usize::from(body.pics.get())].iter().filter(|d| d.property == p);
+                    list.extend(own.map(|d| (cascade_key(cx, d.important, e.origin, e.ctx, Some(e.layer), e.selector.specificity, i), *d)));
+                }
+                list.extend(decls.iter().filter(|d| d.property == p).map(|d| (cascade_key(cx, d.important, Origin::Author, OWN, None, 1 << 30, u32::MAX >> 1), *d)));
+                let Some((_, back)) = self.roll_back(list, custom, cx) else { continue };
+                v = back;
+            }
             set[k] = match v {
                 Value::Inherit => parent.picture(p),
                 Value::Initial | Value::Unset => initial(p),
@@ -2330,6 +2364,34 @@ impl RuleSet {
             };
         }
         style.2 = keep_pictures(&set);
+    }
+
+    /// The winner of one property when `revert-layer` won. `list`: all its declarations with their keys, in the order of the page. The best one is
+    /// taken again and again: a `revert-layer` takes out all the declarations of its layer, normal and important. `None`: nothing is left.
+    #[cold]
+    #[inline(never)]
+    fn roll_back(&self, mut list: Vec<(u128, Declared)>, custom: u32, cx: &Cx<'_>) -> Option<(u128, Value)> {
+        // The origin, the tree and the layer of a key, the same for a normal and an important declaration (`cascade_key`).
+        let layer_of = |key: u128, important: bool| {
+            let (rank, tree, layer) = ((key >> 98) as u32, (key >> 96) as u32 & 3, (key >> 64) as u32);
+            match important {
+                false => (rank, tree, layer),
+                true => (3 - rank, 3 - tree, if layer == u32::MAX { layer } else { u32::MAX - 1 - layer }),
+            }
+        };
+        list.sort_by_key(|d| d.0);
+        while let Some((key, d)) = list.pop() {
+            let value = match d.value {
+                Value::Var(i) => self.read_var(i, d.property, custom, cx),
+                v => v,
+            };
+            if value != Value::RevertLayer {
+                return Some((key, value));
+            }
+            let out = layer_of(key, d.important);
+            list.retain(|(k, d)| layer_of(*k, d.important) != out);
+        }
+        None
     }
 
     /// The value of `property` for the declaration `i` that has `var()`. `unset` when it does not work: a custom property that is not set,
@@ -3775,6 +3837,9 @@ mod index_tests;
 
 #[cfg(test)]
 mod generated_tests;
+
+#[cfg(test)]
+mod revert_layer_tests;
 
 #[cfg(test)]
 mod tests {

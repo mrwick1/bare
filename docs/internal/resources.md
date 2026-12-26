@@ -3513,7 +3513,7 @@ Checks: 46 cases in `element-cases.txt` match Chrome. 4 Rust tests run besides t
 
 What runs: `new IntersectionObserver(cb, {root, rootMargin, threshold})`, `observe`, `unobserve`, `disconnect`, `takeRecords`, and the entry with `time`, `rootBounds`, `boundingClientRect`, `intersectionRect`, `intersectionRatio`, `isIntersecting`, `target`. One cascade and one bounded layout compute all observations in a frame. An observation reports when its threshold index or `isIntersecting` changes, and the first frame always reports. A `Task::Notify` task delivers the entries. The rectangle is cut by the `overflow` clip of each box on the containing block chain. `rootMargin` px values are floored, as in Chrome, and thresholds are `f32`, as in Chrome.
 
-Gates: `trackVisibility: true`, `position: sticky` on the target or its chain, and the gates of the cascade and layout (a missing sheet, a connected shadow tree). Deviations: entries are plain objects with own data properties, `thresholds` is not frozen, `delay` and `scrollMargin` are not read. Bounds: `intersection-observers`, `intersection-observations`.
+Gates: `position: sticky` on the target or its chain, and the gates of the cascade and layout (a missing sheet, a connected shadow tree). Deviations: entries are plain objects with own data properties, `thresholds` is not frozen, `delay` and `scrollMargin` are not read, `isVisible` is always `false` (also with `trackVisibility: true`: bare cannot be sure that nothing covers the target). Bounds: `intersection-observers`, `intersection-observations`.
 
 Checks: 48 cases in `intersection-cases.txt` match Chrome. 8 Rust tests run besides the Chrome cases.
 

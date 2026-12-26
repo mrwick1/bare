@@ -23,7 +23,7 @@
 //! 404 page is not run), `Content-Type` `text/html` (XML/XHTML is unsupported), no `Content-Encoding` that `bare_net` cannot undo, at most
 //! `max_document_bytes`. The text is decoded by `bare_html::encoding`. A form `POST` sends its body once; a 301, 302 or 303
 //! redirect of it is a `GET` without the body, a 307 or 308 is refused (a body is never sent twice). Gates: no cookies
-//! (the client has none); no `Referer`; a failed load ends the session (the old page stays gone, as a browser error page would).
+//! (the client has none); `Referer` only for the document of a frame; a failed load ends the session (the old page stays gone, as a browser error page would).
 //!
 //! Streamed document (live, real clock). The worker gives an HTML body to the page thread as it reads it (`Feed`): `encoding::Decoder` makes
 //! the text, `Parsing` takes each piece, the preload scan (`Scan`) starts the fetches of the scripts and sheets that it finds, and
@@ -650,7 +650,8 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
         (Some(_), Some(_)) => "same-origin",
         (Some(_), None) => "cross-site",
     };
-    let doc = page.or_else(|| Url::parse(bare).ok());
+    let own = Url::parse(bare).ok();
+    let doc = page.as_ref().or(own.as_ref());
     for hop in 0..=lim.max_redirects {
         if Instant::now() >= deadline {
             return Err("the time limit passed".into());
@@ -658,18 +659,21 @@ pub(crate) fn load_document(client: &mut Client, url: &str, from: Option<&str>, 
         // A frame load is an embedded request of the top page's site (`browser_child.rs`); a top-level load is a navigation.
         let cookies = Cookies { on: true, ctx: if frame { Ctx::Embedded } else { Ctx::Navigation(from) } };
         let accept = ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-        if let Some(doc) = &doc {
+        if let Some(doc) = doc {
             site = metadata_site(doc, &cur, site);
         }
         // Chrome sends `Upgrade-Insecure-Requests` on every navigation, the Fetch Metadata only to a trustworthy target, and `Sec-Fetch-User` for a
         // navigation that the user started.
         let t = [("Upgrade-Insecure-Requests", "1"), ("Sec-Fetch-Dest", if frame { "iframe" } else { "document" }), ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Site", site), ("Sec-Fetch-User", "?1")];
         let n = if !potentially_trustworthy(&cur) { 1 } else if site == "none" { 5 } else { 4 };
-        let get_headers = [accept, t[0], t[1], t[2], t[3], t[4]];
-        let post_headers = [accept, ("Content-Type", body.map_or("", |b| b.content_type.as_str())), t[0], t[1], t[2], t[3], t[4]];
+        let referer = page.as_ref().filter(|_| frame).and_then(|p| crate::resources::referrer(p, &cur));
+        let mut headers = vec![accept];
+        headers.extend(body.map(|b| ("Content-Type", b.content_type.as_str())));
+        headers.extend(referer.as_deref().map(|r| ("Referer", r)));
+        headers.extend(&t[..n]);
         let req = match body {
-            Some(b) => Request { cookies, ..Request::post(&cur, &post_headers[..2 + n], &b.bytes) },
-            None => Request { cookies, headers: &get_headers[..1 + n], ..Request::get(&cur) },
+            Some(b) => Request { cookies, ..Request::post(&cur, &headers, &b.bytes) },
+            None => Request { cookies, headers: &headers, ..Request::get(&cur) },
         };
         let resp = match (grab, feed) {
             (None, None) => bare_net::trace::blocked(|| client.send_once(&req, lim.max_document_bytes)).map_err(|_| "network error".to_string())?,
