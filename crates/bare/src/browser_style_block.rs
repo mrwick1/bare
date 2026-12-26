@@ -177,6 +177,8 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
         Value::Unset => "unset".to_string(),
         Value::RevertLayer => "revert-layer".to_string(),
         Value::Keyword(k) => k.name().to_string(),
+        // A list of families is a number in a table.
+        Value::Number(_) if property == Property::FontFamily => bare_css::families::text(*value)?,
         Value::Number(n) => format!("{n}"),
         Value::Length(l) => match l {
             Px(x) => format!("{x}px"),
