@@ -103,8 +103,8 @@ pub(crate) struct Geometry {
     pub(crate) shared: RefCell<Option<(SharedKey, Rc<Lay>)>>,
 }
 
-/// The inputs of a layout: the styles (by address), `revision`, `text_revision`, length and user state revision of the document, and the window.
-pub(crate) type SharedKey = (usize, u64, u64, usize, [u64; 3], (u32, u32));
+/// The inputs of a layout: the styles (by address), `revision`, `text_revision`, and length of the document, and the window.
+pub(crate) type SharedKey = (usize, u64, u64, usize, (u32, u32));
 
 /// One layout of the page with its scroll containers and its bars (`Dom::layout_areas`).
 pub(crate) struct Lay {

@@ -28,6 +28,12 @@ impl<E: Eng> Dom<E> {
     /// The drag that a press at `at` over `target` starts, if it falls on a grip.
     pub(super) fn grip_at(&self, it: &mut E::Vm, target: NodeId, at: (f64, f64)) -> R<E, Option<Resize>> {
         let chain = self.chain(Some(target));
+        // Almost no element has `resize`: the styles say so with no layout.
+        let styles = self.cascade_now(it)?;
+        if !chain.iter().any(|&el| styles.style(el).is_some_and(|s| s.pictures().find(Property::Resize).is_some())) {
+            return Ok(None);
+        }
+        drop(styles);
         self.with_geo(it, |g, s| {
             chain.into_iter().find_map(|el| {
                 let style = g.styles.style(el)?;

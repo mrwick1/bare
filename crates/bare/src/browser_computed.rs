@@ -88,7 +88,7 @@ use bare_js_api::{Args, Local, Type};
 use crate::browser_style_block::{self as blk, Fail, Lim, custom};
 use crate::browser_used::{Ctx, calc_of, calc_text, flow_text, grid_text};
 use crate::browser_ui::chains;
-use bare_css::cascade::{self, ComputedStyle, Origin, RuleSet, Scopes, Source, StyleChain, Styles, UA_CSS, inherits};
+use bare_css::cascade::{self, Change, ComputedStyle, Origin, RuleSet, Scopes, Source, StyleChain, Styles, UA_CSS, inherits};
 use bare_css::rule_cache::{self, Part};
 use bare_css::values::{Keyword, Length, Property, Value as Cv, all_longhands};
 use bare_html::dom::{DAMAGE_STYLE, Mark, NodeData, NodeId};
@@ -980,6 +980,10 @@ impl<E: Eng> Dom<E> {
             let new = chains(&doc);
             if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new)? {
                 crate::force::style("restyle", t0, changed.len() as u64);
+                // The styles change in place and keep their address: a layout made from them stays only if no size changed.
+                if changed.iter().any(|&(n, was)| st.change_of(was, n) == Change::Layout) {
+                    self.geometry.shared.borrow_mut().take();
+                }
                 *k = key;
                 built.read = Some(new);
                 self.computed.restyles.set(self.computed.restyles.get() + 1);

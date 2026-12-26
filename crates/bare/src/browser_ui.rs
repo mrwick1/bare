@@ -1436,7 +1436,11 @@ impl<E: Eng> Browser<E> {
             let mut out = Change::Same;
             for &(n, old) in &changed {
                 match f.styles.change_of(old, n) {
-                    Change::Layout => seed(n),
+                    Change::Layout => {
+                        seed(n);
+                        // Its `::before` and `::after` nodes are no children of it: the walk up and the marks of the tree do not name them.
+                        (0..2).filter_map(|which| doc.pseudo(n, which)).for_each(&mut seed);
+                    }
                     c => out = out.max(c),
                 }
             }
