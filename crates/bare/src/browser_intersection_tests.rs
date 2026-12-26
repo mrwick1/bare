@@ -76,13 +76,6 @@ fn track_visibility_reports_an_entry_that_is_not_visible() {
 }
 
 #[test]
-fn gates_are_unsupported() {
-    let mut b = page("<span id=a style='position:sticky;top:0'>x</span>");
-    js(&mut b, "new IntersectionObserver(function () {}).observe(document.getElementById('a'))");
-    assert!(matches!(b.advance_time(100.0, 10_000), Err(Error::Unsupported(_))));
-}
-
-#[test]
 fn the_observation_bound_is_a_limit() {
     let mut b = page("");
     let r = b.run_script("var o = new IntersectionObserver(function () {}); for (var i = 0; i < 20000; i++) o.observe(document.createElement('i'))");

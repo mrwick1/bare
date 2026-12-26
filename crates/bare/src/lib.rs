@@ -581,6 +581,8 @@ mod browser_vitals_tests;
 #[cfg(test)]
 mod browser_sticky_tests;
 #[cfg(test)]
+mod browser_sticky_inline_tests;
+#[cfg(test)]
 mod browser_baseline_tests;
 #[cfg(test)]
 mod browser_valign_tests;

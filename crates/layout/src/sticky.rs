@@ -16,9 +16,7 @@
 //! - A sticky box inside a sticky box moves with it: the inner box is constrained in the place that the outer one has now.
 //! - Everything inside a sticky box moves with it. A sticky box is a stacking context (`bare-paint`).
 //!
-//! Gates (`Areas::gate`): a sticky inline box that is not atomic (it has one piece for each line).
-//!
-//! Not modelled: `scroll-padding`, a percent padding or margin of the box and of its containing block (they count as 0, as in `scroll.rs`), the
+//! Not modelled: a sticky inline box that is not atomic (it has one piece for each line, and it stays at its normal place), `scroll-padding`, a percent padding or margin of the box and of its containing block (they count as 0, as in `scroll.rs`), the
 //! wider edge of a collapsed table border (the table border counts, not the cells), `writing-mode`, transforms (the engine has none).
 
 use crate::boxes::{Kind as BoxKind, Tree};
