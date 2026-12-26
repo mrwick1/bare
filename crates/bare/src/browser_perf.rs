@@ -205,9 +205,17 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, name: String, measure: bool, 
     Ok(v)
 }
 
+/// The names of `PerformanceTiming`. They are times for `measure`, and not good as the name of a mark. All of them are time 0 here (see `legacy`),
+/// and the ones in `EMPTY` did not happen.
+const TIMING: [&str; 21] = ["navigationStart", "unloadEventStart", "unloadEventEnd", "redirectStart", "redirectEnd", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "secureConnectionStart", "requestStart", "responseStart", "responseEnd", "domLoading", "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd"];
+const EMPTY: [&str; 5] = ["unloadEventStart", "unloadEventEnd", "redirectStart", "redirectEnd", "secureConnectionStart"];
+
 fn mark<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     need::<E>(s, a, "mark")?;
     let name = d.arg_str_s(s, a, 0)?;
+    if TIMING.contains(&&*name) {
+        return Err(d.dom_err_s(s, "SyntaxError", &format!("Failed to execute 'mark' on 'Performance': '{name}' is part of the PerformanceTiming interface, and cannot be used as a mark name.")));
+    }
     let (mut start, mut detail) = (d.now_ms(), s.undefined());
     let o = arg_s::<E>(s, a, 1);
     if is_object::<E>(s, o) {
@@ -232,7 +240,10 @@ fn time<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, Opti
         return Ok(Some(n));
     }
     let n = d.string_arg_s(s, v)?;
-    if n == "navigationStart" {
+    if EMPTY.contains(&&*n) {
+        return Err(d.dom_err_s(s, "InvalidAccessError", &format!("Failed to execute 'measure' on 'Performance': '{n}' is empty: either the event hasn't happened yet, or it would provide cross-origin timing information.")));
+    }
+    if TIMING.contains(&&*n) {
         return Ok(Some(0.0));
     }
     let found = d.perf_entries.borrow().iter().rev().find(|e| !e.measure && e.name == n).map(|e| e.start);
@@ -371,9 +382,8 @@ fn legacy<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, timing: bo
     let fixed = Attrs { writable: false, enumerable: true, configurable: true };
     if timing {
         let origin = (s.wall_now_ms() - d.now_ms()).max(1.0).floor();
-        for name in ["navigationStart", "unloadEventStart", "unloadEventEnd", "redirectStart", "redirectEnd", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "secureConnectionStart", "requestStart", "responseStart", "responseEnd", "domLoading", "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd"] {
-            let zero = matches!(name, "unloadEventStart" | "unloadEventEnd" | "redirectStart" | "redirectEnd" | "secureConnectionStart");
-            let v = s.number(if zero { 0.0 } else { origin });
+        for name in TIMING {
+            let v = s.number(if EMPTY.contains(&name) { 0.0 } else { origin });
             s.define_str(l, name, v, fixed)?;
         }
     } else {
