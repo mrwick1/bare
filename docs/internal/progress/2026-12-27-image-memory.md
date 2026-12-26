@@ -74,10 +74,9 @@ these cells were measured and are not measured again: 100 and 200 photos load 41
 
 A photo whose drawn width changes at each frame: 19 ms for each frame before, 20 to 23 ms after (the second size decodes once more, 55 ms).
 
-With the earlier version too: slow network (loopback server, 1 MB/s per photo, 1 run): 5 photos, 5 of 5 before and after, screenshot 3.39 s and 3.56 s; peak 96
-and 53 MB (the decodes spread over the download). 10 photos: 5 of 10 before and 10 of 10 after.
+Slow network (loopback server, 1 MB/s per photo, 1 run, final version): 5 of 5 photos before and after, first screenshot 3.28 s and 3.33 s.
 
-A connection that drops in the middle of photo 3 (5 photos): 4 of 5 before and after, no hang, screenshot 0.13 s and 0.24 s.
+A connection that drops in the middle of photo 3 (1 run, final version): 4 of 5 before and after, no hang, first screenshot 0.08 s and 0.07 s.
 
 ## Tests
 
