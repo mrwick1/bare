@@ -158,6 +158,9 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
         line = unit;
     }
     let mut flow = Flow::new();
+    let mut before_text = "";
+    // The edges of the boxes that opened after the last text.
+    let mut opened = 0.0f32;
     let mut runs = Vec::<Run<'_>>::new();
     let mut before = None;
     let mut word_start = true;
@@ -177,9 +180,16 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 let template = Run { item:0, start:0, text:"", x:0.0, before:Point {item:0, byte:None, x:0.0}, metrics:m, transform, spacing:sp, tab:if BREAKS { font::tab(style, &m, sp) } else { 0.0 },
                     policy:if BREAKS { Wrap::of(style, ws) } else { Wrap::Normal } };
                 let px = m.scale();
+                let before_node = std::mem::replace(&mut before_text, text);
+                if !flow.after_space && ws.wrap && text::breaks(before_node, text) {
+                    min = min.max(minimum(&runs, unit - opened, word_start));
+                    unit = opened;
+                    if BREAKS { runs.clear(); before = None; word_start = false; }
+                }
+                opened = 0.0;
                 for piece in text::pieces(text, ws, transform, m.face, &mut flow) {
                     match piece {
-                        Piece::Word { start, end, width } => {
+                        Piece::Word { start, end, width } | Piece::Part { start, end, width } => {
                             let w = px(width) + if spaced { font::extra(&text[start as usize..end as usize], sp) } else { 0.0 };
                             if BREAKS {
                                 runs.push(Run {item:runs.len(), start, text:&text[start as usize..end as usize], x:unit,
@@ -188,6 +198,11 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                             unit += w;
                             line += w;
                             hang = 0.0;
+                            if let Piece::Part { .. } = piece {
+                                min = min.max(minimum(&runs, font::lu_up(unit), word_start));
+                                unit = 0.0;
+                                if BREAKS { runs.clear(); before = None; word_start = false; }
+                            }
                         }
                         Piece::Space { width, .. } if ws.wrap => {
                             let w = px(width) + if spaced { font::extra_spaces(m.face, width, sp) } else { 0.0 };
@@ -229,6 +244,11 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
             }
             Event::Open(node) | Event::Close(node) => {
                 let style = tree.style(node);
+                if matches!(event, Event::Open(_)) && tree.is_wbr(node) && WhiteSpace::of(style).wrap {
+                    min = min.max(minimum(&runs, unit - opened, word_start));
+                    unit = opened;
+                    if BREAKS { runs.clear(); before = None; word_start = false; }
+                }
                 let (border, padding) = border_padding(cx, style, 0.0);
                 let (m, b, p) = if matches!(event, Event::Open(_)) {
                     (Property::MarginLeft, border.left, padding.left)
@@ -241,6 +261,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 let edge = resolve(cx, style.get(m), Some(0.0)).unwrap_or(0.0) + b + p;
                 unit += edge;
                 line += edge;
+                opened = if matches!(event, Event::Open(_)) { opened + edge } else { 0.0 };
             }
             // Out of the flow: it adds nothing to the widths around it.
             Event::OutOfFlow(_) => {}

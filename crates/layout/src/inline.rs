@@ -239,9 +239,10 @@ fn spaced_pieces<const WRAPS: bool>(b: &mut Breaker<'_, '_, WRAPS>, node: NodeId
     let tree = b.cx.tree;
     for piece in text::pieces(text, ws, transform, metrics.face, flow) {
         match piece {
-            Piece::Word { start, end, width } => {
+            Piece::Word { start, end, width } | Piece::Part { start, end, width } => {
                 if WRAPS { b.pending_wrap |= wrap != Wrap::Normal; }
                 b.add_text(node, start, end, metrics.px(width) + font::extra(&text[start as usize..end as usize], sp));
+                if let Piece::Part { .. } = piece { b.commit(); }
             }
             Piece::Space { start, end, width } if ws.wrap => {
                 b.commit();
@@ -568,6 +569,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         b.inside(item);
     }
     let mut flow = Flow::new();
+    let mut before_text = "";
     for event in Events::new(&tree, first, last) {
         match event {
             Event::Text(node) => {
@@ -577,6 +579,10 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 let text = tree.doc.text(span);
                 if tree.split && b.split(node, text, &mut flow) {
                     continue;
+                }
+                let before_node = std::mem::replace(&mut before_text, text);
+                if !flow.after_space && ws.wrap && text::breaks(before_node, text) {
+                    b.commit_before();
                 }
                 let wrap = if WRAPS { Wrap::of(style, ws) } else { Wrap::Normal };
                 if tree.styles.spaced() {
@@ -594,6 +600,10 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 for piece in text::pieces(text, ws, transform, metrics.face, &mut flow) {
                     match piece {
                         Piece::Word { start, end, width } => b.add_text(node, start, end, px(width)),
+                        Piece::Part { start, end, width } => {
+                            b.add_text(node, start, end, px(width));
+                            b.commit();
+                        }
                         Piece::Space { start, end, width } if ws.wrap => {
                             b.commit();
                             b.add_space(node, start, end, px(width));
@@ -618,6 +628,9 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 }
             }
             Event::Open(node) | Event::Close(node) => {
+                if matches!(event, Event::Open(_)) && tree.is_wbr(node) && WhiteSpace::of(tree.style(node)).wrap {
+                    b.commit_before();
+                }
                 let info = inline_box(b.cx, node, b.width);
                 if info.culled {
                     continue;
@@ -730,7 +743,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             let mut out: Vec<(u32, f32, bool)> = Vec::new();
             for p in text::pieces(text, ws, transform, m.face, &mut Flow { after_space: false }) {
                 let (to, w, space) = match p {
-                    Piece::Word { start, end, width } => (end, m.px(width) + font::extra(&text[start as usize..end as usize], sp), false),
+                    Piece::Word { start, end, width } | Piece::Part { start, end, width } => (end, m.px(width) + font::extra(&text[start as usize..end as usize], sp), false),
                     Piece::Space { end, width, .. } => (end, m.px(width) + font::extra_spaces(m.face, width, sp), true),
                     Piece::Tab { at } | Piece::Newline { at } => (at + 1, 0.0, false),
                 };
@@ -839,7 +852,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             let m = initial.map_or_else(|| Metrics::of(style), |i| i.m);
             let (transform, sp) = (Transform::of(style), font::spacing(tree.styles.spaced(), style));
             let part = &text[r.start as usize..r.end as usize];
-            let w: f32 = text::pieces(part, ws, transform, m.face, &mut Flow::new()).map(|p| if let Piece::Word { width, .. } = p { m.px(width) } else { 0.0 }).sum::<f32>() + font::extra(part, sp);
+            let w: f32 = text::pieces(part, ws, transform, m.face, &mut Flow::new()).map(|p| if let Piece::Word { width, .. } | Piece::Part { width, .. } = p { m.px(width) } else { 0.0 }).sum::<f32>() + font::extra(part, sp);
             if initial.is_some() || matches!(style.get(Property::Float), Value::Keyword(Keyword::Left | Keyword::Right)) {
                 let side = |p| resolve(self.cx, style.get(p), Some(self.width)).unwrap_or(0.0);
                 use Property::*;
@@ -873,7 +886,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             for piece in text::pieces(&text[from..], ws, transform, m.face, flow) {
                 let at = from as u32;
                 match piece {
-                    Piece::Word { start, end, width } => {
+                    Piece::Word { start, end, width } | Piece::Part { start, end, width } => {
                         let w = m.px(width) + font::extra(&text[from + start as usize..from + end as usize], sp);
                         if self.count == 0 && line.is_some() && self.content && self.pending.is_empty() && self.x + w > self.avail + FIT {
                             // It goes on the second line, in the style of that line.
@@ -882,6 +895,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                             break;
                         }
                         self.add_text(node, at + start, at + end, w);
+                        if let Piece::Part { .. } = piece { self.commit(); }
                     }
                     Piece::Space { start, end, width } => {
                         let w = m.px(width) + font::extra_spaces(m.face, width, sp);
@@ -1060,6 +1074,25 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
     fn commit(&mut self) {
         if WRAPS && self.pending_wrap && self.x + self.pending_w > self.avail + FIT && self.wrap_pending() { return; }
         self.commit_ready();
+    }
+
+    /// A break opportunity between two text nodes. The boxes that open after the first text go with the second one.
+    #[cold]
+    fn commit_before(&mut self) {
+        let keep = self.pending.iter().rposition(|i| !matches!(i, Item::Open { .. })).map_or(0, |i| i + 1);
+        let mut open = self.pending.split_off(keep);
+        let w = self.pending_w;
+        if let Some(&Item::Open { node, x }) = open.first() {
+            self.pending_w = x - inline_box(self.cx, node, self.width).margins.0;
+        }
+        let from = self.pending_w;
+        self.commit();
+        for item in &mut open {
+            item.shift(-from);
+        }
+        self.pending_content = !open.is_empty();
+        self.pending.append(&mut open);
+        self.pending_w = w - from;
     }
 
     /// Only an overflowing opted-in unit pays for joined text and ICU. Each source
