@@ -4,7 +4,7 @@
 //! the sheets), as for `background-image`. The text is the value as `getComputedStyle` gives it: `"a" attr(title)`. `text` reads it again
 //! to make the text of the box. `normal` and `none` are keywords, and they make no box.
 //!
-//! Known: strings, `attr(name)`, the quotes, `counter()` and `counters()`. Left out: `url()` and the other images give no text.
+//! Known: strings, `attr(name)`, the quotes, `counter()` and `counters()`. The text after a `/` is for screen readers: it is kept, not drawn. Left out: `url()` and the other images give no text.
 
 use std::borrow::Cow;
 
@@ -17,6 +17,10 @@ enum Item<'a> {
     Attr(Cow<'a, str>),
     /// A keyword or a function that is kept as written: `open-quote`, `counter(x)`.
     Word(String),
+}
+
+fn is_slash(i: &Item<'_>) -> bool {
+    matches!(i, Item::Word(w) if w == "/")
 }
 
 /// Read the items. `None` when the value is not a list of known items.
@@ -53,10 +57,12 @@ fn items(value: &str) -> Option<Vec<Item<'_>>> {
                 Item::Word(word)
             }
             Token::Url(u) => Item::Word(format!("url({u})")),
+            // The text for a screen reader starts here. It comes after the content, one time.
+            Token::Delim('/') if !out.is_empty() && !out.iter().any(is_slash) => Item::Word("/".into()),
             _ => return None,
         });
     }
-    (!out.is_empty()).then_some(out)
+    (!out.last().is_none_or(is_slash)).then_some(out)
 }
 
 /// The text of a token inside a kept function.
@@ -181,6 +187,7 @@ pub fn text(v: Value, ask: &Ask<'_>, depth: &mut usize) -> Option<String> {
             Item::Text(s) => out.push_str(&s),
             Item::Attr(n) => out.push_str(&(ask.attr)(&n).unwrap_or_default()),
             Item::Word(w) => match w.as_str() {
+                "/" => break,
                 "open-quote" | "no-open-quote" => {
                     if w == "open-quote" {
                         out.push_str(mark(*depth).map_or("", |q| &q.0));
@@ -217,10 +224,10 @@ mod tests {
         assert_eq!(parse("normal"), Some(Value::Keyword(Keyword::Normal)));
         assert_eq!(parse("NONE"), Some(Value::Keyword(Keyword::None)));
         assert_eq!(parse("inherit"), Some(Value::Inherit));
-        for (v, want) in [("'a'", "\"a\""), ("\"\"", "\"\""), ("'x' attr(title) \"y\"", "\"x\" attr(title) \"y\""), ("'q\"'", "\"q\\\"\""), ("open-quote 'a' close-quote", "open-quote \"a\" close-quote"), ("counter(item) '. '", "counter(item) \". \"")] {
+        for (v, want) in [("'a'", "\"a\""), ("\"\"", "\"\""), ("'x' attr(title) \"y\"", "\"x\" attr(title) \"y\""), ("'q\"'", "\"q\\\"\""), ("open-quote 'a' close-quote", "open-quote \"a\" close-quote"), ("counter(item) '. '", "counter(item) \". \""), ("'a'/'b'", "\"a\" / \"b\"")] {
             assert_eq!(parse(v).map(serialize).as_deref(), Some(want), "{v}");
         }
-        for v in ["", "red", "attr()", "attr(a b)", "'a' 2px", "counter(x"] {
+        for v in ["", "red", "attr()", "attr(a b)", "'a' 2px", "counter(x", "/ 'a'", "'a' /", "'a' / 'b' / 'c'"] {
             assert_eq!(parse(v), None, "{v:?}");
         }
     }
@@ -230,6 +237,7 @@ mod tests {
         let ask = Ask { attr: &|n: &str| (n == "title").then(|| "T".to_string()), counter: &|_| vec![1, 4], quotes: Some(english()) };
         let text = |v: Value, ask: &Ask| text(v, ask, &mut 0);
         assert_eq!(text(parse("'a' attr(title) attr(nope) 'b'").unwrap(), &ask).as_deref(), Some("aTb"));
+        assert_eq!(text(parse("'a' / 'b'").unwrap(), &ask).as_deref(), Some("a"));
         assert_eq!(text(parse("''").unwrap(), &ask).as_deref(), Some(""));
         assert_eq!(text(parse("open-quote 'x' close-quote counter(n)").unwrap(), &ask).as_deref(), Some("\u{201c}x\u{201d}4"));
         assert_eq!(text(parse("open-quote open-quote close-quote close-quote close-quote").unwrap(), &ask).as_deref(), Some("\u{201c}\u{2018}\u{2019}\u{201d}"));

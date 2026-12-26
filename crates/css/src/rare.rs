@@ -1651,6 +1651,7 @@ pub const NO_EFFECT: &[(&str, &str)] = &[
     ("color-interpolation, color-interpolation-filters, flood-color, flood-opacity, lighting-color", "SVG filters are not built"),
     ("content-visibility: auto", "all of the page is laid out"),
     ("font-feature-settings, font-kerning, font-optical-sizing, font-palette, font-variant-alternates, font-variant-east-asian, font-variant-ligatures, font-variant-numeric, font-variant-position, font-variation-settings, font-stretch", "the built-in fonts have one width, no axis and no feature tables"),
+    ("line-break", "the line breaker has one set of rules"),
     ("math-style", "MathML is not laid out"),
     ("overscroll-behavior, touch-action", "there is no overscroll effect and no touch panning to stop"),
     ("print-color-adjust", "there is no print"),

@@ -1761,10 +1761,11 @@ impl<'a> Builder<'a> {
         {
             ellipsize(&mut self.list.text, at, (limit as f32 - f.rect.x, m.size, m.face));
         } else if let Some((node, limit)) = self.ellipsis
-            && self.doc.parent(f.node) == Some(node)
             // The text end and the limit are sums of the same widths in another order: allow the rounding error of f32
             // (1/64 px, the layout unit of Chrome).
             && f.rect.x + f.rect.w > limit + 1.0 / 64.0
+            // The text is in a line of the box itself: only inline boxes are between them.
+            && std::iter::successors(self.tree.box_parent(f.node), |&p| (p != node && self.tree.kind(p) == boxes::Kind::Inline).then(|| self.tree.box_parent(p)).flatten()).last() == Some(node)
         {
             ellipsize(&mut self.list.text, at, (limit - f.rect.x, m.size, m.face));
         }

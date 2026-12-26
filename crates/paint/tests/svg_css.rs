@@ -83,3 +83,13 @@ fn a_text_has_a_stroke() {
     assert_eq!(count(""), 0);
     assert!(count("text{stroke:blue;stroke-width:4px}") > 200);
 }
+
+#[test]
+fn a_percentage_places_text_in_the_viewport() {
+    let text = "<text x=50% y=50% dy=.35em text-anchor=middle font-size=80 fill=red>\u{25a0}</text>";
+    let same = text.replace("50%", "50");
+    let spots: Vec<_> = (0..100).step_by(5).flat_map(|x| (0..100).step_by(5).map(move |y| (x, y))).collect();
+    let got = svg("", text, &spots);
+    assert!(got.contains(&RED));
+    assert_eq!(got, svg("", &same, &spots));
+}

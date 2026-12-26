@@ -178,8 +178,8 @@ def pages(drive, out, urls):
     def one(url):
         name = re.sub(r"[^A-Za-z0-9]+", "-", url.split("://")[-1]).strip("-")[:60]
         with tempfile.TemporaryDirectory() as work:
-            # The wait gives scripts 2.5 s. A page that is idle before that ends the wait, and bare-drive takes a `fail-L3.png` then.
-            steps = f'timeout 20000\nopen {url}\nwait js "(window.__t0 = window.__t0 || Date.now()) && Date.now() - window.__t0 > 2500"\nshot bare\n'
+            # `shot` waits for the pictures. The screenshot that bare-drive takes for a failed step does not.
+            steps = f'timeout 20000\nopen {url}\nwait js "document.readyState == \'complete\'"\nshot bare\n'
             text = bare(drive, steps, work, 1280, 900)
             chrome(url, f"{work}/chrome.png", 1280, 900, "--virtual-time-budget=8000")
             png = next((p for p in (f"{work}/bare.png", f"{work}/fail-L3.png") if os.path.exists(p)), None)

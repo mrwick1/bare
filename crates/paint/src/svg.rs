@@ -456,12 +456,16 @@ fn transform(v: &str) -> Option<[f32; 6]> {
     Some(map.m)
 }
 
-/// The first number of a list attribute (`x`, `y`, `dx`, `dy`), in user units: a number, `px` or `em` of the font size `em`.
-fn first_len(doc: &Document, node: NodeId, name: &str, em: f32) -> Option<f32> {
+/// The first number of a list attribute (`x`, `y`, `dx`, `dy`), in user units: a number, `px`, `em` of the font size `em` or a percentage of `of`.
+fn first_len(doc: &Document, node: NodeId, name: &str, em: f32, of: f32) -> Option<f32> {
     let v = attr(doc, node, name)?.split(|c: char| c == ',' || c.is_whitespace()).find(|t| !t.is_empty())?;
-    match v.strip_suffix("em") {
-        Some(n) => n.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n * em),
-        None => num(v),
+    let times = |n: &str, k: f32| n.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n * k);
+    if let Some(n) = v.strip_suffix("em") {
+        times(n, em)
+    } else if let Some(n) = v.strip_suffix('%') {
+        times(n, of / 100.0)
+    } else {
+        num(v)
     }
 }
 
@@ -469,8 +473,8 @@ fn first_len(doc: &Document, node: NodeId, name: &str, em: f32) -> Option<f32> {
 type Run = (Option<f32>, Option<f32>, f32, f32, String, NodeId);
 
 /// The runs of the `text` element `node`, in document order, with the spaces collapsed. The positions of an element go to the run that
-/// comes next. `em` is the font size, for the `em` units of `x`, `y`, `dx` and `dy`.
-fn runs(doc: &Document, node: NodeId, em: f32) -> Vec<Run> {
+/// comes next. `em` is the font size and `view` the size of the user space, for the units of `x`, `y`, `dx` and `dy`.
+fn runs(doc: &Document, node: NodeId, em: f32, view: (f32, f32)) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     let mut pending = (None, None, 0.0, 0.0);
     let mut stack = vec![node];
@@ -486,8 +490,8 @@ fn runs(doc: &Document, node: NodeId, em: f32) -> Vec<Run> {
     for n in order {
         match doc.data(n) {
             NodeData::Element { .. } if n == node || matches!(doc.element_name(n), "tspan" | "a") => {
-                let l = |name| first_len(doc, n, name, em);
-                pending = (l("x").or(pending.0), l("y").or(pending.1), pending.2 + l("dx").unwrap_or(0.0), pending.3 + l("dy").unwrap_or(0.0));
+                let l = |name, of| first_len(doc, n, name, em, of);
+                pending = (l("x", view.0).or(pending.0), l("y", view.1).or(pending.1), pending.2 + l("dx", view.0).unwrap_or(0.0), pending.3 + l("dy", view.1).unwrap_or(0.0));
             }
             &NodeData::Text(span) => {
                 runs.push((pending.0, pending.1, pending.2, pending.3, doc.text(span).to_string(), n));
@@ -522,7 +526,7 @@ fn runs(doc: &Document, node: NodeId, em: f32) -> Vec<Run> {
 /// The advance of the letters `start` to `start + n` of `part` (`getComputedTextLength`, `getSubStringLength`), in user units. `part` is the
 /// `text` element `text`, or a `tspan` in it: the spaces collapse across the whole `text`. `None` when `start` is not before the end.
 pub fn text_length(doc: &Document, text: NodeId, part: NodeId, m: &Metrics, start: usize, n: usize) -> Option<f32> {
-    let runs = runs(doc, text, m.size);
+    let runs = runs(doc, text, m.size, (0.0, 0.0));
     let inside = |r: &Run| std::iter::successors(doc.parent(r.5), |&p| if p == text { None } else { doc.parent(p) }).any(|p| p == part);
     let mut chars = runs.iter().filter(|r| inside(r)).flat_map(|r| r.4.chars()).skip(start).peekable();
     chars.peek()?;
@@ -559,7 +563,7 @@ fn baseline_shift(on: &On<'_>, text_node: NodeId, m: &Metrics) -> f32 {
 /// `x`) move together for `text-anchor`.
 fn lay(on: &On<'_>, node: NodeId, m: &Metrics) -> (Vec<Run>, Vec<(f32, f32, usize)>) {
     let doc = on.doc;
-    let runs = runs(doc, node, m.size);
+    let runs = runs(doc, node, m.size, on.view);
     // The attributes are rare: a page that has none skips the walk up the tree for each run.
     let shifts = on.css || doc.find_atom("dominant-baseline").is_some() || doc.find_atom("alignment-baseline").is_some();
     // `text-anchor` from the `text` or the nearest element above it: 0 start, 0.5 middle, 1 end.

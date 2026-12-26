@@ -38,6 +38,7 @@ pub struct Hints {
     align: Option<Atom>,
     valign: Option<Atom>,
     nowrap: Option<Atom>,
+    bgcolor: Option<Atom>,
     quirks: bool,
 }
 
@@ -78,6 +79,7 @@ impl Hints {
             align: a("align"),
             valign: a("valign"),
             nowrap: a("nowrap"),
+            bgcolor: a("bgcolor"),
             quirks: !doc.children(doc.root()).any(|n| matches!(doc.data(n), NodeData::Doctype(_))),
         })
     }
@@ -108,6 +110,11 @@ impl Hints {
                 out.push_str(&format!("vertical-align:{v};"));
             }
         };
+        let color = |out: &mut String| {
+            if let Some(c) = attr(self.bgcolor, node).and_then(legacy_color) {
+                out.push_str(&format!("background-color:{c};"));
+            }
+        };
         // The shapes of an SVG have no box: paint draws them from their attributes. A `g` keeps a style, for the shapes in it, and has nothing to show.
         // Only the children of an `svg`, a `g` or a holder need the hint: a box with `display: none` gets no style for its children.
         let holds = |n: Atom| Some(n) == self.shapes[0] || self.holders.contains(&Some(n));
@@ -118,6 +125,7 @@ impl Hints {
         } else if self.svg.is_some() && self.shapes.contains(&Some(name)) {
             self.paint(doc, node, &mut out);
         } else if Some(name) == self.table {
+            color(&mut out);
             size(&mut out, "width", attr(self.width, node));
             size(&mut out, "height", attr(self.height, node));
             if let Some(v) = attr(self.spacing, node).and_then(number) {
@@ -140,6 +148,7 @@ impl Hints {
                 out.push_str("text-align:start;");
             }
         } else if Some(name) == self.td || Some(name) == self.th {
+            color(&mut out);
             size(&mut out, "width", attr(self.width, node));
             size(&mut out, "height", attr(self.height, node));
             align(&mut out, attr(self.align, node));
@@ -158,6 +167,7 @@ impl Hints {
                 }
             }
         } else if Some(name) == self.tr || self.group.contains(&Some(name)) {
+            color(&mut out);
             align(&mut out, attr(self.align, node));
             valign(&mut out, attr(self.valign, node));
         } else if self.col.contains(&Some(name)) {
@@ -243,6 +253,16 @@ impl Hints {
     }
 }
 
+/// The CSS color of a `bgcolor`: a name, or 3 or 6 hex digits with or without the `#`. The other old forms give no color (a gap).
+fn legacy_color(v: &str) -> Option<String> {
+    let v = v.trim();
+    let hex = v.strip_prefix('#').unwrap_or(v);
+    if matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("#{hex}"));
+    }
+    (!v.is_empty() && !v.eq_ignore_ascii_case("transparent") && v.bytes().all(|b| b.is_ascii_alphabetic())).then(|| v.to_string())
+}
+
 /// A whole number at the start of an attribute value (`"3"`, `" 12px"`): `None` if there is none.
 fn number(v: &str) -> Option<u32> {
     let v = v.trim_start();
@@ -288,6 +308,14 @@ mod tests {
             stack.extend(doc.children(n));
         }
         panic!("no element {id}")
+    }
+
+    #[test]
+    fn bgcolor_colors_a_table_a_row_and_a_cell() {
+        assert_eq!(hint("<table id=t bgcolor=#ff6600>", "t").unwrap(), "background-color:#ff6600;");
+        assert_eq!(hint("<table><tr id=r bgcolor=ff6600><td>", "r").unwrap(), "background-color:#ff6600;");
+        assert_eq!(hint("<table><tr><td id=c bgcolor=Red>", "c").unwrap(), "background-color:Red;");
+        assert_eq!(hint("<table><tr><td id=c bgcolor='red;color:blue'>", "c"), None);
     }
 
     #[test]
