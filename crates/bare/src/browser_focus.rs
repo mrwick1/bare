@@ -281,7 +281,7 @@ pub(crate) fn blur<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _
 pub(crate) fn active_element<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.nd_s(s, this)?;
     // `ShadowRoot.activeElement`: the focused element retargeted against the root, `null` when it is not in this tree.
-    if d.doc.borrow().shadow_host(n).is_some() {
+    if d.doc.borrow().has_shadow_roots() && d.doc.borrow().shadow_host(n).is_some() {
         let f = old::<E, _>(s, |it| d.current_focus(it))?;
         let hit = f.map(|f| crate::browser_event_path::retarget(&d.doc.borrow(), f, Some(n))).filter(|&r| d.doc.borrow().tree_root(r) == n);
         return d.wrap_opt_s(s, hit);

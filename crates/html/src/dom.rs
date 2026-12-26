@@ -1517,8 +1517,12 @@ impl Document {
     }
 
     /// The parent of this node in the shadow-including tree: its parent, or the host when this node is a shadow root. JS: the step of `getRootNode({composed: true})`.
+    #[inline]
     pub fn parent_or_host(&self, id: NodeId) -> Option<NodeId> {
-        self.nodes[id.index()].parent.or_else(|| self.shadow_host(id))
+        match self.nodes[id.index()].parent {
+            None if self.has_shadow_roots() => self.shadow_host(id),
+            parent => parent,
+        }
     }
 
     /// Give the element `host` a new, empty shadow root. The caller checked that `host` can be a host and has no root yet. The root is not in the light

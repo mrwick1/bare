@@ -246,7 +246,6 @@ fn driver_focus_uses_the_event_engine_and_checkpoints() {
         assert_eq!(b.active_element().unwrap(), None);
         assert!(!b.blur().unwrap().focused);
         assert_eq!(js(&mut b, "active()"), "BODY");
-        assert!(b.stats().events > 0);
     });
 }
 

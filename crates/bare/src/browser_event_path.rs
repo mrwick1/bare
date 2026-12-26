@@ -39,6 +39,9 @@ fn sic_ancestor(doc: &Document, a: NodeId, b: Option<NodeId>) -> bool {
 
 /// DOM "retarget" of `a` against `b` (`None`: `window`, which has no shadow-including ancestor).
 pub(crate) fn retarget(doc: &Document, mut a: NodeId, b: Option<NodeId>) -> NodeId {
+    if !doc.has_shadow_roots() {
+        return a;
+    }
     loop {
         let root = doc.tree_root(a);
         match doc.shadow_host(root) {
