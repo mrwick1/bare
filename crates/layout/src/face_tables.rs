@@ -136,13 +136,21 @@ impl FaceTables {
 
     /// `new`, with features on or off. Every word of such an instance is shaped, as the table path knows only the default rules.
     pub fn new_with(bytes: Arc<[u8]>, coords: Coords, features: Features) -> Result<FaceTables, FontError> {
+        FaceTables::read(&bytes, Arc::new(bytes.clone()), 0, coords, features)
+    }
+
+    /// `new_with` for the file of an installed font. `index` is the place of the face in a collection.
+    pub fn installed(bytes: &'static [u8], index: u32, coords: Coords, features: Features) -> Result<FaceTables, FontError> {
+        FaceTables::read(bytes, Arc::new(bytes), index, coords, features)
+    }
+
+    fn read(bytes: &[u8], blob: Arc<dyn AsRef<[u8]> + Send + Sync>, index: u32, coords: Coords, features: Features) -> Result<FaceTables, FontError> {
         static NEXT_ID: AtomicU32 = AtomicU32::new(0);
-        let tables = ttf_parser::Face::parse(&bytes, 0).map_err(|_| FontError("not a TrueType or OpenType file"))?;
+        let tables = ttf_parser::Face::parse(bytes, index).map_err(|_| FontError("not a TrueType or OpenType file"))?;
         if tables.tables().cmap.is_none() || tables.tables().hmtx.is_none() {
             return Err(FontError("no cmap or hmtx table"));
         }
-        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes.clone());
-        let mut font = harfrust::Font::new(harfrust::font::Blob::from(blob), 0).ok_or(FontError("the shaper cannot read the font"))?;
+        let mut font = harfrust::Font::new(harfrust::font::Blob::from(blob), index).ok_or(FontError("the shaper cannot read the font"))?;
         if !coords.is_empty() {
             font = font.instance_builder().variations(coords.iter().map(|&(t, v)| (harfrust::Tag::new(&t), v))).build();
         }

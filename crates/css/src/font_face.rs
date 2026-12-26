@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub enum Source {
     /// `url()`. The text is as written: the loader makes it absolute against the address of the sheet. `format` and `tech` are in lowercase.
     Url { url: Box<str>, format: Option<Box<str>>, tech: Option<Box<str>> },
-    /// `local()`. No system font is read, so this source never works.
+    /// `local()`: the full name or the PostScript name of an installed font.
     Local(Box<str>),
 }
 

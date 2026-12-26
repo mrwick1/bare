@@ -19,6 +19,7 @@ mod browser_idb;
 pub mod profile;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
+pub mod sysfonts;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]

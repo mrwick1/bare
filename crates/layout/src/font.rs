@@ -78,13 +78,13 @@ impl Face {
         Face::built_with(style, style.get(Property::FontFamily))
     }
 
-    /// `of` while some page has web fonts. Only a list of names (`Value::Number`) can name a web family.
+    /// `of` while some page has web fonts. Only a list of names (`Value::Number`) can name a web family, but any value can stand for an installed font.
     #[cold]
     #[inline(never)]
     fn of_web(style: &ComputedStyle) -> Face {
         let family = style.get(Property::FontFamily);
         let built = Face::built_with(style, family);
-        if matches!(family, Value::Number(_)) && web::active() { web::face_of(style, built).unwrap_or(built) } else { built }
+        if (matches!(family, Value::Number(_)) || web::system()) && web::active() { web::face_of(style, built).unwrap_or(built) } else { built }
     }
 
     /// The built-in face for a style with this `font-family`.

@@ -8,20 +8,25 @@
 //! a style of the page has, so one number says everything that the face of a letter depends on. The settings (`Look`) are the width, the
 //! OpenType features and the variation axes that the style asks for. The size is in it because `opsz` follows
 //! the font size. A letter goes to the first family of the list that has a loaded face with the letter in its `unicode-range` and a glyph
-//! for it, else to the built-in face of the generic family. A word that has letters of two faces is measured in runs, one for each face
+//! for it, else to the built-in face of the generic family.
+//!
+//! With the installed fonts (`use_system`), a name that no rule has is asked of the host, a generic name stands for the font that Chrome
+//! takes for it, and the list ends with the standard font. A letter that none of them has goes to an installed font with the letter. An
+//! installed file is opened when a letter first gets to its name in the list.
+//! A word that has letters of two faces is measured in runs, one for each face
 //! (Chrome cuts the run where the font changes). A face that is not loaded yet draws nothing here: the letter goes on to the next family,
 //! and the face goes on the list of requests (`take_requests`) for the loader.
 //!
 //! The registry is read through a thread-local (`install`), so `Face::of(style)` keeps its signature: about 130 callers in layout, paint
 //! and the host read a face from a style, and most have no `Cx`. A page with no `@font-face` installs nothing, and `Face::of` pays no
-//! lookup for it. A style whose `font-family` is a keyword (`serif`, `monospace`, `sans-serif`) never reads the registry.
+//! lookup for it. A style whose `font-family` is a keyword (`serif`, `monospace`, `sans-serif`) reads the registry only with installed fonts.
 
 use crate::face_tables::FaceTables;
 use crate::font::{self, Face, Units};
 use bare_css::cascade::ComputedStyle;
 use bare_css::families;
 use bare_css::font_face::Style as Slope;
-use bare_css::font_set::{covers, FontSet, Request, State};
+use bare_css::font_set::{covers, FontSet, Request, State, WebFace};
 use bare_css::rare::font_list;
 use bare_css::values::{Keyword, Property, Value};
 use std::cell::{Cell, RefCell};
@@ -29,7 +34,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The most instances (a face with its variation coordinates) that a page has: paint has 9 bits for a face in the key of a mask, 16 of them for the built-in ones.
 pub const MAX_INSTANCES: usize = 512 - 16;
@@ -64,7 +69,8 @@ fn set_active(on: bool) {
 
 /// Make `registry` the one that layout, paint and the host read on this thread. `None` takes the last one away.
 pub fn install(registry: Option<Rc<Registry>>) {
-    set_active(registry.as_ref().is_some_and(|r| !r.set.borrow().is_empty()));
+    set_active(registry.as_ref().is_some_and(|r| SYSTEM.get().is_some() || !r.set.borrow().is_empty()));
+    forget();
     CURRENT.with_borrow_mut(|c| *c = registry);
 }
 
@@ -88,13 +94,73 @@ pub fn version() -> u32 {
 /// The number of the installed set of instances: `Registry::set_faces` with `reset` takes a new one, and no two registries share one. 0 when no
 /// registry is installed. A mask of a glyph is good for one of them, as the numbers of the instances start again.
 pub fn generation() -> u32 {
-    if !active() { 0 } else { with(|r| r.generation.get()).unwrap_or(0) }
+    let of = |r: &Registry| {
+        if r.generation.get() == 0 {
+            r.generation.set(next_generation());
+        }
+        r.generation.get()
+    };
+    if !active() { 0 } else { with(of).unwrap_or(0) }
+}
+
+fn next_generation() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Faces that text needs and that are not loaded yet, in the order that text asked: the numbers of the face set. Layout calls this at its end.
 pub fn take_requests() -> Vec<u16> {
     with(|r| std::mem::take(&mut *r.wanted.borrow_mut())).unwrap_or_default()
 }
+
+/// A face of an installed font: what a rule would say of it, with the file, and the tables at its default instance.
+pub struct Installed {
+    pub face: WebFace,
+    pub tables: Arc<FaceTables>,
+}
+
+/// Are the installed fonts in use in this process?
+#[inline]
+pub fn system() -> bool {
+    SYSTEM.get().is_some()
+}
+
+/// The installed fonts. The host answers (`bare::installed`), and keeps the answers: the same question gives the same `Arc`.
+pub trait System: Sync {
+    /// The face for a family name, or `None` when no installed font stands for the name.
+    fn find(&self, family: &str, want: &Request) -> Option<Arc<Installed>>;
+    /// A face that has the letter, when no family of the list has it.
+    fn for_char(&self, c: char) -> Option<Arc<Installed>>;
+}
+
+static SYSTEM: OnceLock<&'static dyn System> = OnceLock::new();
+
+/// Read the installed fonts in this process from now on. Without this call, text has the built-in faces and the web fonts only, and the pixels
+/// do not depend on the machine: the tests run so.
+pub fn use_system(system: &'static dyn System) {
+    if SYSTEM.set(system).is_ok() {
+        THREADS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The name that Chrome on Linux asks `fontconfig` for, for a generic family. The other ones have no font there, and the next name has its turn.
+fn installed_name(generic: &str) -> Option<&'static str> {
+    Some(match generic {
+        "serif" => STANDARD,
+        "sans-serif" => "Arial",
+        "monospace" => "Monospace",
+        "system-ui" => "sans",
+        "cursive" => "Comic Sans MS",
+        "fantasy" => "Impact",
+        "emoji" => "Noto Color Emoji",
+        _ => return None,
+    })
+}
+
+/// The font at the end of each list: the standard font of Chrome on Linux.
+const STANDARD: &str = "Times New Roman";
+/// The number of the first face of an installed font. The faces of the set have the numbers below it.
+const INSTALLED: u16 = 0x8000;
 
 /// What a letter is drawn with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,8 +174,10 @@ pub enum Pick {
 /// A loaded file at the coordinates of one request.
 pub struct Instance {
     pub tables: Arc<FaceTables>,
-    /// The number of the face in the set.
+    /// The number of the face in the set, or of an installed face.
     pub face: u16,
+    /// The place of the face in its file: not 0 only in a collection.
+    pub index: u32,
     /// Ascent, descent and line gap in em, with the overrides and `size-adjust` applied.
     pub ascent: f32,
     pub descent: f32,
@@ -132,10 +200,11 @@ enum Slot {
     No,
 }
 
-struct Fam {
+enum Fam {
     /// The faces of the segmented face, the last rule first (the later rule wins for a letter).
-    faces: Vec<u16>,
-    slots: Vec<Cell<Slot>>,
+    Rules { faces: Vec<u16>, slots: Vec<Cell<Slot>> },
+    /// The name of an installed font. The host is asked when a letter first gets here.
+    Installed { name: Arc<str>, slot: Cell<Slot> },
 }
 
 /// What the rare font properties of a style ask for: `font-stretch`, `font-feature-settings`, `font-variation-settings`, `font-kerning`,
@@ -231,6 +300,10 @@ impl Look {
 struct Chain {
     builtin: Face,
     fams: Vec<Fam>,
+    /// The instance that draws all of printable ASCII, when there is one: then a word of ASCII needs no look at each letter.
+    ascii: Cell<Option<Option<u16>>>,
+    /// The instances for letters that no family of the list has.
+    others: RefCell<HashMap<char, Option<u16>>>,
     weight: f32,
     slope: Slope,
     look: Rc<Look>,
@@ -248,6 +321,8 @@ type Key = (u32, u32, u8, u32, bool, u16);
 #[derive(Default)]
 pub struct Registry {
     set: RefCell<Rc<FontSet>>,
+    /// The faces of installed fonts that this page uses. Their numbers start at `INSTALLED`.
+    installed: RefCell<Vec<Arc<Installed>>>,
     /// The tables of a face at its default instance, made by the loader.
     base: RefCell<HashMap<u16, Arc<FaceTables>>>,
     insts: RefCell<Vec<Instance>>,
@@ -274,8 +349,7 @@ impl Registry {
         self.chains.borrow_mut().clear();
         self.chain_ix.borrow_mut().clear();
         if reset {
-            static NEXT: AtomicU32 = AtomicU32::new(1);
-            self.generation.set(NEXT.fetch_add(1, Ordering::Relaxed));
+            self.generation.set(next_generation());
             self.base.borrow_mut().clear();
             self.insts.borrow_mut().clear();
             self.inst_ix.borrow_mut().clear();
@@ -284,9 +358,36 @@ impl Registry {
         let me = self as *const Registry;
         CURRENT.with_borrow(|c| {
             if c.as_deref().is_some_and(|c| std::ptr::eq(c, me)) {
-                set_active(!empty);
+                set_active(SYSTEM.get().is_some() || !empty);
+                forget();
             }
         });
+    }
+
+    /// Call `f` with the face of this number, of the set or of an installed font.
+    fn face<R>(&self, n: u16, f: impl FnOnce(&WebFace) -> R) -> Option<R> {
+        match n.checked_sub(INSTALLED) {
+            Some(i) => self.installed.borrow().get(usize::from(i)).map(|i| f(&i.face)),
+            None => self.set.borrow().face(n).map(f),
+        }
+    }
+
+    /// The number of an installed face on this page.
+    fn add_installed(&self, i: Arc<Installed>) -> Option<u16> {
+        let mut all = self.installed.borrow_mut();
+        let at = all.iter().position(|a| Arc::ptr_eq(a, &i)).unwrap_or(all.len());
+        if at == all.len() {
+            all.push(i);
+        }
+        u16::try_from(at).ok().filter(|n| *n < INSTALLED).map(|n| n + INSTALLED)
+    }
+
+    /// The tables of a face at its default instance, if the host made them.
+    fn base_of(&self, face: u16) -> Option<Arc<FaceTables>> {
+        match face.checked_sub(INSTALLED) {
+            Some(i) => self.installed.borrow().get(usize::from(i)).map(|i| i.tables.clone()),
+            None => self.base.borrow().get(&face).cloned(),
+        }
     }
 
     /// The tables that the loader made for the default instance of face `face`.
@@ -312,10 +413,7 @@ impl Registry {
         let size = style.px(Property::FontSize);
         let look = self.look_of(style);
         let plain = style.px(Property::LetterSpacing) != 0.0;
-        let list = match style.get(Property::FontFamily) {
-            Value::Number(n) => n.to_bits(),
-            _ => return None,
-        };
+        let list = family_bits(style.get(Property::FontFamily))?;
         let key: Key = (list, weight.to_bits(), slope, size.to_bits(), plain, look);
         if let Some(&c) = self.chain_ix.borrow().get(&key) {
             return c;
@@ -347,7 +445,6 @@ impl Registry {
     }
 
     fn make_chain(&self, style: &ComputedStyle, builtin: Face, weight: f32, slope: u8, look: u16, size: f32, plain: bool) -> Option<Chain> {
-        let names = families::names(style.get(Property::FontFamily))?;
         let set = self.set.borrow();
         let slope = match slope {
             2 => Slope::Italic,
@@ -357,26 +454,48 @@ impl Registry {
         let look = self.looks.borrow()[look as usize].clone();
         let req = Request { weight, style: slope, stretch: look.stretch };
         let mut fams = Vec::new();
-        for n in names.iter() {
-            if n.generic {
-                break;
+        let installed = |name: &str| Fam::Installed { name: name.into(), slot: Cell::new(Slot::Todo) };
+        let mut add = |text: &str, generic: bool| {
+            if generic {
+                fams.extend(system().then(|| installed_name(text)).flatten().map(installed));
+                // With the built-in faces only, the face of the generic name ends the list.
+                return system();
             }
-            let mut faces = set.group(&n.text, &req);
-            if faces.is_empty() {
-                continue;
+            let mut faces = set.group(text, &req);
+            if !faces.is_empty() {
+                faces.reverse();
+                fams.push(Fam::Rules { slots: faces.iter().map(|_| Cell::new(Slot::Todo)).collect(), faces });
+            } else if system() {
+                fams.push(installed(text));
             }
-            faces.reverse();
-            fams.push(Fam { slots: faces.iter().map(|_| Cell::new(Slot::Todo)).collect(), faces });
+            true
+        };
+        match style.get(Property::FontFamily) {
+            Value::Keyword(k) => {
+                add(k.name(), true);
+            }
+            list => {
+                for n in families::names(list)?.iter() {
+                    if !add(&n.text, n.generic) {
+                        break;
+                    }
+                }
+            }
         }
-        (!fams.is_empty() && self.chains.borrow().len() < Face::MAX_CHAINS).then_some(Chain { builtin, fams, weight, slope, look, size, plain, primary: Cell::new(None) })
+        if system() {
+            fams.push(installed(STANDARD));
+        }
+        (!fams.is_empty() && self.chains.borrow().len() < Face::MAX_CHAINS).then(|| Chain { builtin, fams, ascii: Cell::new(None), others: RefCell::default(), weight, slope, look, size, plain, primary: Cell::new(None) })
     }
 
     /// The instance of face `face` for the request of `chain`, made on first use. `None` when the file is not good.
     fn instance_for(&self, face: u16, chain: &Chain) -> Option<u16> {
-        let set = self.set.borrow();
-        let wf = set.face(face)?;
-        let State::Loaded(bytes) = &wf.state else { return None };
-        let Ok(tt) = ttf_parser::Face::parse(bytes, 0) else { return None };
+        self.face(face, |wf| self.make_instance(face, wf, chain)).flatten()
+    }
+
+    fn make_instance(&self, face: u16, wf: &WebFace, chain: &Chain) -> Option<u16> {
+        let (bytes, index) = wf.state.file()?;
+        let Ok(tt) = ttf_parser::Face::parse(bytes, index) else { return None };
         let coords = coords_for(&tt, &wf.face, chain);
         let features = chain.look.features_in(&tt, chain.plain);
         // The instance holds what paint needs for a request that the face cannot serve (heavier or slanted outlines), so those are in the key.
@@ -388,10 +507,20 @@ impl Registry {
         if let Some(&i) = self.inst_ix.borrow().get(&key) {
             return i;
         }
-        let tables = match (coords.is_empty() && features.is_empty()).then(|| self.base.borrow().get(&face).cloned()).flatten() {
+        let tables = match (coords.is_empty() && features.is_empty()).then(|| self.base_of(face)).flatten() {
             Some(t) => Some(t),
             // A panic in the font code loses the face, not the page.
-            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| FaceTables::new_with(bytes.clone(), &coords, &features).ok().map(Arc::new))).ok().flatten(),
+            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match &wf.state {
+                    State::Loaded(b) => FaceTables::new_with(b.clone(), &coords, &features),
+                    State::Installed(b, i) => FaceTables::installed(b, *i, &coords, &features),
+                    _ => return None,
+                }
+                .ok()
+                .map(Arc::new)
+            }))
+            .ok()
+            .flatten(),
         };
         // Paint has 9 bits for the number of an instance in the key of a mask (`WEB` is the first face id).
         let made = tables.filter(|_| self.insts.borrow().len() < MAX_INSTANCES).and_then(|tables| {
@@ -401,7 +530,7 @@ impl Registry {
             let f = &wf.face;
             let adjust = f.size_adjust / 100.0;
             let em = |v: f32, over: Option<f32>| over.map_or(v / upem, |o| o / 100.0) * adjust;
-            Some(Instance { tables, face, ascent: em(a, f.ascent), descent: em(-d, f.descent), gap: em(g, f.line_gap), adjust, coords: coords.clone(), synthetic_italic, synthetic_bold })
+            Some(Instance { tables, face, index, ascent: em(a, f.ascent), descent: em(-d, f.descent), gap: em(g, f.line_gap), adjust, coords: coords.clone(), synthetic_italic, synthetic_bold })
         });
         let mut insts = self.insts.borrow_mut();
         let at = made.map(|m| {
@@ -412,46 +541,100 @@ impl Registry {
         at
     }
 
+    /// The instance of an installed font for a chain, and the slot that keeps it.
+    fn installed_for(&self, name: &str, slot: &Cell<Slot>, ch: &Chain) -> Option<u16> {
+        if slot.get() == Slot::Todo {
+            let req = Request { weight: ch.weight, style: ch.slope, stretch: ch.look.stretch };
+            let found = SYSTEM.get().and_then(|s| s.find(name, &req)).and_then(|i| self.add_installed(i));
+            slot.set(found.and_then(|f| self.instance_for(f, ch)).map_or(Slot::No, Slot::Is));
+        }
+        if let Slot::Is(n) = slot.get() { Some(n) } else { None }
+    }
+
+    /// The instance of a loaded face of the set for a chain.
+    fn loaded_for(&self, face: u16, slot: &Cell<Slot>, ch: &Chain) -> Option<u16> {
+        if slot.get() == Slot::Todo {
+            slot.set(self.instance_for(face, ch).map_or(Slot::No, Slot::Is));
+        }
+        if let Slot::Is(n) = slot.get() { Some(n) } else { None }
+    }
+
     /// The face for a letter: the first family with a loaded face that holds it.
     pub fn pick(&self, chain: u16, c: char) -> Pick {
         let chains = self.chains.borrow();
         let Some(ch) = chains.get(chain as usize) else { return Pick::Built };
+        if matches!(c, ' '..='~') {
+            if let Some(n) = self.ascii(ch) {
+                return Pick::Web(n);
+            }
+        }
+        self.pick_in(ch, c)
+    }
+
+    /// The instance that draws all of printable ASCII for a chain.
+    fn ascii(&self, ch: &Chain) -> Option<u16> {
+        if let Some(known) = ch.ascii.get() {
+            return known;
+        }
+        let set = self.set.borrow();
+        // A question about a face that is not loaded asks for its file. The chain is made again when it loads.
+        let waits = ch.fams.iter().any(|f| match f {
+            Fam::Rules { faces, .. } => faces.iter().filter_map(|&f| set.face(f)).any(|w| !w.state.ended() && w.face.ranges.iter().any(|r| r.0 <= '~' as u32 && r.1 >= ' ' as u32)),
+            Fam::Installed { .. } => false,
+        });
+        let one = (!waits).then(|| self.pick_in(ch, ' ')).and_then(|p| match p {
+            Pick::Web(n) if ('!'..='~').all(|c| self.pick_in(ch, c) == p) => Some(n),
+            _ => None,
+        });
+        ch.ascii.set(Some(one));
+        one
+    }
+
+    fn pick_in(&self, ch: &Chain, c: char) -> Pick {
+        let has = |n: u16| self.insts.borrow()[n as usize].tables.has(c);
         for fam in &ch.fams {
-            let set = self.set.borrow();
-            for (k, &fi) in fam.faces.iter().enumerate() {
-                let Some(wf) = set.face(fi) else { continue };
-                if !covers(&wf.face, c) {
-                    continue;
-                }
-                match &wf.state {
-                    State::Unloaded => {
-                        let mut w = self.wanted.borrow_mut();
-                        if !w.contains(&fi) {
-                            w.push(fi);
-                        }
+            match fam {
+                Fam::Installed { name, slot } => {
+                    if let Some(n) = self.installed_for(name, slot, ch).filter(|&n| has(n)) {
+                        return Pick::Web(n);
                     }
-                    State::Loaded(_) => {
-                        let slot = match fam.slots[k].get() {
-                            Slot::Todo => {
-                                let s = self.instance_for(fi, ch).map_or(Slot::No, Slot::Is);
-                                fam.slots[k].set(s);
-                                s
+                }
+                Fam::Rules { faces, slots } => {
+                    let set = self.set.borrow();
+                    // The face that holds the letter in its range decides: the others of the segmented face do not hold it.
+                    let Some((k, wf)) = faces.iter().enumerate().find_map(|(k, &f)| set.face(f).filter(|w| covers(&w.face, c)).map(|w| (k, w))) else { continue };
+                    match &wf.state {
+                        State::Unloaded => {
+                            let mut w = self.wanted.borrow_mut();
+                            if !w.contains(&faces[k]) {
+                                w.push(faces[k]);
                             }
-                            s => s,
-                        };
-                        if let Slot::Is(n) = slot {
-                            if self.insts.borrow()[n as usize].tables.has(c) {
+                        }
+                        State::Loaded(_) | State::Installed(..) => {
+                            if let Some(n) = self.loaded_for(faces[k], &slots[k], ch).filter(|&n| has(n)) {
                                 return Pick::Web(n);
                             }
                         }
+                        State::Loading | State::Failed => {}
                     }
-                    State::Loading | State::Failed => {}
                 }
-                // The face that holds the letter in its range decides: the others of the segmented face do not hold it.
-                break;
             }
         }
-        Pick::Built
+        self.other(ch, c).map_or(Pick::Built, Pick::Web)
+    }
+
+    /// The instance of an installed font for a letter that no family of the list has.
+    fn other(&self, ch: &Chain, c: char) -> Option<u16> {
+        let system = SYSTEM.get()?;
+        if c.is_control() || !font::has_width(c) {
+            return None;
+        }
+        if let Some(&n) = ch.others.borrow().get(&c) {
+            return n;
+        }
+        let n = system.for_char(c).and_then(|i| self.add_installed(i)).and_then(|f| self.instance_for(f, ch));
+        ch.others.borrow_mut().insert(c, n);
+        n
     }
 
     /// The instance for the line metrics of a chain: the first face of the first family that is loaded.
@@ -462,25 +645,10 @@ impl Registry {
             return p;
         }
         let set = self.set.borrow();
-        let mut found = None;
-        'all: for fam in &ch.fams {
-            for (k, &fi) in fam.faces.iter().enumerate().rev() {
-                if matches!(set.face(fi).map(|w| &w.state), Some(State::Loaded(_))) {
-                    let s = match fam.slots[k].get() {
-                        Slot::Todo => {
-                            let s = self.instance_for(fi, ch).map_or(Slot::No, Slot::Is);
-                            fam.slots[k].set(s);
-                            s
-                        }
-                        s => s,
-                    };
-                    if let Slot::Is(n) = s {
-                        found = Some(n);
-                        break 'all;
-                    }
-                }
-            }
-        }
+        let found = ch.fams.iter().find_map(|fam| match fam {
+            Fam::Installed { name, slot } => self.installed_for(name, slot, ch),
+            Fam::Rules { faces, slots } => faces.iter().zip(slots).rev().filter(|(f, _)| set.face(**f).is_some_and(|w| w.state.file().is_some())).find_map(|(&f, slot)| self.loaded_for(f, slot, ch)),
+        });
         ch.primary.set(Some(found));
         found
     }
@@ -496,6 +664,11 @@ impl Registry {
 
     /// `runs` for `text[span]`: the ranges are offsets in `text`.
     fn runs_in(&self, chain: u16, text: &str, span: Range<usize>, mut f: impl FnMut(Range<usize>, Pick)) {
+        if !span.is_empty() && text.as_bytes()[span.clone()].iter().all(|b| matches!(b, b' '..=b'~')) {
+            if let Some(n) = self.chains.borrow().get(chain as usize).and_then(|ch| self.ascii(ch)) {
+                return f(span, Pick::Web(n));
+            }
+        }
         let mut cur: Option<Pick> = None;
         let mut start = span.start;
         for (i, c) in text[span.clone()].char_indices().map(|(i, c)| (i + span.start, c)) {
@@ -564,12 +737,43 @@ fn coords_for(tt: &ttf_parser::Face, face: &bare_css::font_face::FontFace, chain
     out
 }
 
-/// The face of a style that names a family of the page's set, or `None`: the built-in face `builtin` draws it. Only for a `font-family`
-/// that is a list (a keyword never has a web face).
+/// The number of a `font-family` for a key: the list, or the keyword.
+fn family_bits(v: Value) -> Option<u32> {
+    match v {
+        Value::Number(n) => Some(n.to_bits()),
+        // A NaN with the number of the keyword: no list has these bits.
+        Value::Keyword(k @ (Keyword::Serif | Keyword::SansSerif | Keyword::Monospace)) => Some(0xffff_0000 | k as u32),
+        _ => None,
+    }
+}
+
+/// What a face depends on, as the style gives it with no lookup: the family, the weight, the slope, the size, the spacing and the picture set.
+type Asked = (Value, Value, Value, u32, bool, u32);
+
+thread_local! {
+    /// The last answers of `face_of`: callers ask for the same few styles many times. Empty after each change of the registry.
+    static LAST: RefCell<[Option<(Asked, Option<Face>)>; 32]> = const { RefCell::new([None; 32]) };
+}
+
+fn forget() {
+    LAST.with_borrow_mut(|l| *l = [None; 32]);
+}
+
+/// The face of a style that names a family of the page's set or an installed font, or `None`: the built-in face `builtin` draws it.
 #[cold]
 #[inline(never)]
 pub fn face_of(style: &ComputedStyle, builtin: Face) -> Option<Face> {
-    with(|r| r.chain_of(style, builtin)).flatten().map(Face::web)
+    let family = style.get(Property::FontFamily);
+    let bits = family_bits(family)?;
+    let size = style.px(Property::FontSize).to_bits();
+    let asked: Asked = (family, style.get(Property::FontWeight), style.get(Property::FontStyle), size, style.px(Property::LetterSpacing) != 0.0, style.picture_set());
+    let at = ((bits ^ size ^ asked.5).wrapping_mul(0x9e37_79b9) >> 27) as usize;
+    if let Some((_, face)) = LAST.with_borrow(|l| l[at].filter(|(a, _)| *a == asked)) {
+        return face;
+    }
+    let face = with(|r| r.chain_of(style, builtin)).flatten().map(Face::web);
+    LAST.with_borrow_mut(|l| l[at] = Some((asked, face)));
+    face
 }
 
 /// The built-in face behind a chain: its bold and mono flags, and its advances for the letters that no web face has.
@@ -680,11 +884,7 @@ pub fn instance_of<R>(n: u16, f: impl FnOnce(&Instance, &[u8]) -> R) -> Option<R
     with(|r| {
         let insts = r.insts.borrow();
         let i = insts.get(n as usize)?;
-        let set = r.set.borrow();
-        match &set.face(i.face)?.state {
-            State::Loaded(b) => Some(f(i, b)),
-            _ => None,
-        }
+        r.face(i.face, |w| w.state.file().map(|(b, _)| f(i, b))).flatten()
     })
     .flatten()
 }

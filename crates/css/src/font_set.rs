@@ -37,7 +37,25 @@ pub enum State {
     Loading,
     /// The decoded file (TrueType or OpenType). The bytes are held once.
     Loaded(Arc<[u8]>),
+    /// The file of an installed font: its bytes live as long as the process. The number is the place of the face in a collection.
+    Installed(&'static [u8], u32),
     Failed,
+}
+
+impl State {
+    /// The file of a face that is loaded, and the place of the face in it.
+    pub fn file(&self) -> Option<(&[u8], u32)> {
+        match self {
+            State::Loaded(b) => Some((b, 0)),
+            State::Installed(b, i) => Some((b, *i)),
+            _ => None,
+        }
+    }
+
+    /// Has the load ended, with a file or without one?
+    pub fn ended(&self) -> bool {
+        matches!(self, State::Loaded(_) | State::Installed(..) | State::Failed)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -139,7 +157,7 @@ impl FontSet {
     /// Change the state of a face. `version` goes up when the face ends (loaded or failed).
     pub fn set_state(&mut self, i: u16, state: State) {
         if let Some(f) = self.faces.get_mut(i as usize) {
-            if matches!(state, State::Loaded(_) | State::Failed) && !matches!(f.state, State::Loaded(_) | State::Failed) {
+            if state.ended() && !f.state.ended() {
                 self.version = self.version.wrapping_add(1);
             }
             f.state = state;

@@ -3,7 +3,7 @@
 //! [`enter`] limits the whole process before the first page thread starts: Landlock for the files, then seccomp for the
 //! system calls. Read: the system folders, the Wayland and D-Bus folder, and the user folders a file upload comes from.
 //! Read and write: the data, cache and download folders, `/tmp` and `/dev/shm`. The home folder itself, its hidden folders
-//! (`.ssh`, `.gnupg`, `.config`) and all other paths stay closed. `BARE_NO_SANDBOX=1` turns it off.
+//! (`.ssh`, `.gnupg`, `.config`, apart from the fonts and their settings) and all other paths stay closed. `BARE_NO_SANDBOX=1` turns it off.
 
 use std::path::{Path, PathBuf};
 
@@ -24,11 +24,13 @@ pub struct Dirs {
 
 /// The read paths and the read and write paths.
 pub fn paths(d: &Dirs) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut read: Vec<PathBuf> = ["/usr", "/etc", "/lib", "/lib64", "/proc", "/sys", "/dev"].iter().map(PathBuf::from).collect();
+    let mut read: Vec<PathBuf> = ["/usr", "/etc", "/lib", "/lib64", "/proc", "/sys", "/dev", "/var/cache/fontconfig"].iter().map(PathBuf::from).collect();
     read.extend(d.runtime.clone());
     read.extend(d.links.iter().cloned());
     let home = d.home.as_deref();
     read.extend(home.into_iter().flat_map(|h| ["Documents", "Pictures", "Desktop", "Videos", "Music"].map(|f| h.join(f))));
+    // The fonts of the user, and the settings and the cache of `fontconfig` for them.
+    read.extend(home.into_iter().flat_map(|h| [".local/share/fonts", ".fonts", ".config/fontconfig", ".fonts.conf", ".cache/fontconfig"].map(|f| h.join(f))));
     let mut write: Vec<PathBuf> = ["/tmp", "/dev/shm"].iter().map(PathBuf::from).collect();
     write.extend([d.data.clone(), d.cache.clone(), d.profile.clone()].into_iter().flatten());
     write.extend(d.download.clone().or_else(|| home.map(|h| h.join("Downloads"))));

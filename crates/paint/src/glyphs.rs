@@ -339,7 +339,7 @@ impl Glyphs {
         let masks = &mut self.masks;
         bare_layout::web::instance_of(n, |inst, bytes| {
             use ab_glyph::VariableFont;
-            let Ok(mut font) = FontRef::try_from_slice(bytes) else { return empty };
+            let Ok(mut font) = FontRef::try_from_slice_and_index(bytes, inst.index) else { return empty };
             for (tag, v) in &inst.coords {
                 font.set_variation(tag, *v);
             }

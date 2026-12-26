@@ -3880,7 +3880,7 @@ pub fn initial(p: Property) -> Value {
         BackgroundRepeat | MaskRepeat => Value::Keyword(K::Repeat),
         FontSize => px(16.0),
         FontWeight => Value::Number(400.0),
-        FontFamily => Value::Keyword(K::SansSerif),
+        FontFamily => crate::families::INITIAL,
         // `min-width: auto` is 0, except on a flex item: there it is the "automatic minimum size" (`flex.rs`).
         Width | Height | MinWidth | MinHeight | Top | Right | Bottom | Left | AspectRatio | Clip => Value::Keyword(K::Auto),
         Position => Value::Keyword(K::Static),
