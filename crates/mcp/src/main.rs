@@ -73,8 +73,8 @@ struct Live {
     profile: String,
     /// The last full `snapshot` reply: the arguments, the document and a hash of the text without the rev line.
     last_snap: Option<(String, String, u64)>,
-    /// The claim of this session on its disk profile. Ends with the session.
-    uses: Option<ProfileUse>,
+    /// The claim of this session on its disk profile. The tabs that it opened share it: it ends with the last of them.
+    uses: Option<Arc<ProfileUse>>,
 }
 
 /// The sessions of this process that use each disk profile, by directory.
@@ -630,6 +630,9 @@ struct Tab {
     red: Redactor,
     vars: HashMap<String, String>,
     state: Option<StorageState>,
+    /// The profile of the opener, as `sessions` shows it, and the claim on it.
+    profile: String,
+    uses: Option<Arc<ProfileUse>>,
     url: String,
     opener: Option<bare_drive::run::PopupOpener>,
     done: mpsc::Sender<Result<(), String>>,
@@ -895,7 +898,7 @@ impl Server {
             let Ok((claim, others)) = ProfileUse::take(p.dir(), saved && named.is_some()) else {
                 return Err(format!("{note}: another session uses this profile, and a saved state would replace its tokens: open it with profile_mode=memory, or close the other session"));
             };
-            uses = Some(claim);
+            uses = Some(Arc::new(claim));
             if others > 0 {
                 note += &format!(" (shared with {others} {})", if others == 1 { "session" } else { "sessions" });
             } else if std::fs::read_dir(p.dir()).is_ok_and(|d| d.flatten().all(|e| e.file_name() == "profile.lock")) {
@@ -1938,10 +1941,11 @@ impl Server {
         let base = from.split('~').next().unwrap_or(from);
         let l = self.live.get_mut(from).ok_or("the opener is gone")?;
         let (size, timeout, window, red, vars, state) = (l.opt.size, l.opt.timeout, l.opt.window, l.red.clone(), l.vars.clone(), l.session.tab_state());
+        let (profile, uses) = (l.profile.clone(), l.uses.clone());
         let (mut opt, _, _) = self.options(&json!({"width": size.0, "height": size.1, "timeout_ms": timeout.as_millis() as u64, "window": window}))?;
         opt.progress = false;
         let (done, wait) = mpsc::channel();
-        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, url: url.to_string(), opener, done })?;
+        let name = self.shared.start_tab(base, Tab { opt, red, vars, state, profile, uses, url: url.to_string(), opener, done })?;
         loop {
             if cancelled() {
                 return Err("cancelled".into());
@@ -1957,7 +1961,7 @@ impl Server {
 
     /// The first load of a tab, on its own thread. Gives the result for the opener, and where to send it. A failed load leaves no session.
     fn begin_tab(&mut self, name: &str, t: Tab) -> (mpsc::Sender<Result<(), String>>, Result<(), String>) {
-        let Tab { opt, red, vars, state, url, opener, done } = t;
+        let Tab { opt, red, vars, state, profile, uses, url, opener, done } = t;
         let mut session = Session::new(&opt);
         if let Some(opener) = opener {
             session.set_popup_opener(opener);
@@ -1969,7 +1973,7 @@ impl Server {
         self.wake_on_done(&mut session);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-mcp-{}-downloads", std::process::id())));
         session.set_downloads(dl.clone());
-        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into(), last_snap: None, uses: None });
+        self.live.insert(name.to_string(), Live { ranked: HashMap::new(), session, opt, red, vars, lines: 0, dl, told: Default::default(), told_note: 0, base: Default::default(), profile, last_snap: None, uses });
         let args = json!({"session": name, "compact": true});
         let r = match self.run_live(&args, &format!("open {url}")) {
             Ok((_, true)) => self.arm(&args).map(|_| ()),
