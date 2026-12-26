@@ -44,6 +44,9 @@ mod segment_tests;
 #[path = "bi_intl_plural_tests.rs"]
 mod plural_tests;
 #[cfg(test)]
+#[path = "bi_intl_resolved_tests.rs"]
+mod resolved_tests;
+#[cfg(test)]
 #[path = "bi_intl_supported_values_tests.rs"]
 mod supported_values_tests;
 #[cfg(test)]
@@ -173,7 +176,7 @@ fn constructor<const K: usize>(rt: &mut Realm) -> Value {
         COLL => late_table![getter("compare", "get compare", compare_get)],
         DATE => late_table![getter("format", "get format", date_get), m("formatToParts", 1, date::format_to_parts), m("resolvedOptions", 0, date::resolved)],
         NAMES => late_table![m("of", 1, name_of)],
-        NUMBER => late_table![getter("format", "get format", number_get), m("formatToParts", 1, number_parts)],
+        NUMBER => late_table![getter("format", "get format", number_get), m("formatToParts", 1, number_parts), m("resolvedOptions", 0, number_resolved)],
         LOCALE => {
             rt.state.intl_locale_proto = Some(proto);
             late_table![
@@ -191,7 +194,7 @@ fn constructor<const K: usize>(rt: &mut Realm) -> Value {
             ]
         }
         SEGMENTER => late_table![m("resolvedOptions", 0, segmenter_resolved), m("segment", 1, segmenter_segment)],
-        RELATIVE => late_table![m("format", 2, relative_format)],
+        RELATIVE => late_table![m("format", 2, relative_format), m("resolvedOptions", 0, relative_resolved)],
         LIST => late_table![m("resolvedOptions", 0, list_resolved)],
         PLURAL => late_table![m("select", 1, plural_select), m("resolvedOptions", 0, plural_resolved)],
         _ => unreachable!(),
@@ -654,6 +657,74 @@ fn property(rt: &mut Realm, object: Obj, key: &str, value: Value) {
     rt.define_attrs(object, Key::Name(key), A_W | A_E | A_C, value).expect("new result property");
 }
 
+/// The rounding options, which end the resolved options of a number format and of plural rules.
+fn rounding_properties(rt: &mut Realm, object: Obj, f: &icu::NumFmt) {
+    property(rt, object, "roundingIncrement", Value::int(1));
+    for (key, value) in [
+        ("roundingMode", icu::ROUNDING_MODES[f.mode as usize]),
+        ("roundingPriority", match f.rounding { icu::Rounding::MorePrecision => "morePrecision", icu::Rounding::LessPrecision => "lessPrecision", _ => "auto" }),
+        ("trailingZeroDisplay", if f.strip_zero { "stripIfInteger" } else { "auto" }),
+    ] {
+        let value = rt.string(value);
+        property(rt, object, key, value);
+    }
+}
+
+fn number_resolved(rt: &mut Realm, this: Value, _: &[Value]) -> R<Value> {
+    let Some(&Format::Number(f)) = format(rt, this) else { return rt.type_error("incompatible Intl.NumberFormat receiver") };
+    let unit = number_options::unit_name(&f);
+    let style = match f.style {
+        icu::Style::Percent => "percent",
+        icu::Style::Currency => "currency",
+        icu::Style::Decimal => if unit.is_some() { "unit" } else { "decimal" },
+    };
+    let object = properties(rt, &[("locale", intl::locale_name(f.loc)), ("numberingSystem", "latn"), ("style", style)]);
+    let text = |rt: &mut Realm, key, value: &str| {
+        let value = rt.string(value);
+        property(rt, object, key, value);
+    };
+    if f.style == icu::Style::Currency {
+        text(rt, "currency", core::str::from_utf8(&f.currency).expect("ASCII currency code"));
+        text(rt, "currencyDisplay", number_options::CURRENCY_DISPLAYS[f.display as usize]);
+        text(rt, "currencySign", if f.accounting { "accounting" } else { "standard" });
+    }
+    if let Some(unit) = unit {
+        text(rt, "unit", &unit);
+        text(rt, "unitDisplay", number_options::UNIT_DISPLAYS[f.unit_display as usize]);
+    }
+    property(rt, object, "minimumIntegerDigits", Value::int(f.min_int as i32));
+    let digits = [
+        (icu::Rounding::Significant, [("minimumFractionDigits", f.fd.0), ("maximumFractionDigits", f.fd.1)]),
+        (icu::Rounding::Fraction, [("minimumSignificantDigits", f.sd.0), ("maximumSignificantDigits", f.sd.1)]),
+    ];
+    // Each rounding type but the other plain one reports the pair.
+    for (key, n) in digits.into_iter().filter(|(without, _)| f.rounding != *without).flat_map(|(_, pair)| pair) {
+        property(rt, object, key, Value::int(n as i32));
+    }
+    match f.grouping {
+        icu::Grouping::Never => property(rt, object, "useGrouping", Value::bool(false)),
+        icu::Grouping::Auto => text(rt, "useGrouping", "auto"),
+        icu::Grouping::Always => text(rt, "useGrouping", "always"),
+        icu::Grouping::Min2 => text(rt, "useGrouping", "min2"),
+    }
+    let notation = number_options::NOTATIONS[f.notation as usize];
+    text(rt, "notation", notation);
+    if notation == "compact" {
+        text(rt, "compactDisplay", if f.compact_long { "long" } else { "short" });
+    }
+    text(rt, "signDisplay", number_options::sign_name(&f));
+    rounding_properties(rt, object, &f);
+    Ok(object.value())
+}
+
+fn relative_resolved(rt: &mut Realm, this: Value, _: &[Value]) -> R<Value> {
+    let Some(&Format::Relative(r)) = format(rt, this) else { return rt.type_error("incompatible Intl.RelativeTimeFormat receiver") };
+    Ok(properties(rt, &[
+        ("locale", intl::locale_name(r.loc)), ("style", STYLES[r.style as usize]),
+        ("numeric", if r.auto { "auto" } else { "always" }), ("numberingSystem", "latn"),
+    ]).value())
+}
+
 fn segmenter_resolved(rt: &mut Realm, this: Value, _: &[Value]) -> R<Value> {
     let Some(&Format::Segmenter(loc, gran)) = format(rt, this) else { return rt.type_error("incompatible Intl.Segmenter receiver") };
     Ok(properties(rt, &[("locale", intl::locale_name(loc)), ("granularity", GRANULARITIES[gran as usize])]).value())
@@ -756,14 +827,6 @@ fn plural_resolved(rt: &mut Realm, this: Value, _: &[Value]) -> R<Value> {
     let names: Vec<_> = rt.intl_state().icu.plural_categories(f.loc, ordinal).into_iter().map(|c| rt.string(c)).collect();
     let list = rt.new_array(&names);
     property(rt, object, "pluralCategories", list);
-    property(rt, object, "roundingIncrement", Value::int(1));
-    for (key, value) in [
-        ("roundingMode", icu::ROUNDING_MODES[f.mode as usize]),
-        ("roundingPriority", match f.rounding { icu::Rounding::MorePrecision => "morePrecision", icu::Rounding::LessPrecision => "lessPrecision", _ => "auto" }),
-        ("trailingZeroDisplay", if f.strip_zero { "stripIfInteger" } else { "auto" }),
-    ] {
-        let value = rt.string(value);
-        property(rt, object, key, value);
-    }
+    rounding_properties(rt, object, &f);
     Ok(object.value())
 }
