@@ -147,7 +147,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) doc: &'a Document,
     pub(crate) styles: &'a Styles,
     tree: Tree<'a>,
-    u: &'a Used,
+    layout: &'a Layout,
+    areas: &'a Areas,
     el: NodeId,
 }
 
@@ -166,16 +167,16 @@ const PADDINGS: [Property; 4] = [Property::PaddingTop, Property::PaddingRight, P
 const INSETS: [Property; 4] = [Property::Top, Property::Right, Property::Bottom, Property::Left];
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(doc: &'a Document, styles: &'a Styles, u: &'a Used, el: NodeId) -> Ctx<'a> {
-        Ctx { doc, styles, tree: Tree::new(doc, styles), u, el }
+    pub(crate) fn new(doc: &'a Document, styles: &'a Styles, layout: &'a Layout, areas: &'a Areas, el: NodeId) -> Ctx<'a> {
+        Ctx { doc, styles, tree: Tree::new(doc, styles), layout, areas, el }
     }
 
     fn view(&self) -> Rect {
-        Rect { x: 0.0, y: 0.0, w: self.u.layout.view.0, h: self.u.layout.view.1 }
+        Rect { x: 0.0, y: 0.0, w: self.layout.view.0, h: self.layout.view.1 }
     }
 
     fn border_box(&self, n: NodeId) -> Option<Rect> {
-        crate::browser_geometry::border_box(&self.u.layout, n)
+        crate::browser_geometry::border_box(self.layout, n)
     }
 
     /// A length of the style in pixels, against `base` for a percent. `None` for `auto` and the like.
@@ -223,7 +224,7 @@ impl<'a> Ctx<'a> {
             Cb::Node(a) if self.tree.kind(n) == Kind::OutOfFlow => {
                 let r = self.border_box(a).ok_or(INLINE_CB)?;
                 let b = |p| self.tree.style(a).px(p).max(0.0);
-                let (bars_x, bars_y) = self.u.areas.get(a).map_or((0.0, 0.0), |s| (s.pad.w - s.client().0, s.pad.h - s.client().1));
+                let (bars_x, bars_y) = self.areas.get(a).map_or((0.0, 0.0), |s| (s.pad.w - s.client().0, s.pad.h - s.client().1));
                 Ok(Rect { x: r.x + b(Property::BorderLeftWidth), y: r.y + b(Property::BorderTopWidth), w: (r.w - b(Property::BorderLeftWidth) - b(Property::BorderRightWidth) - bars_x).max(0.0), h: (r.h - b(Property::BorderTopWidth) - b(Property::BorderBottomWidth) - bars_y).max(0.0) })
             }
             Cb::Node(a) => {
@@ -258,13 +259,23 @@ impl<'a> Ctx<'a> {
         Ok(out)
     }
 
+    /// As [`Ctx::paddings`], for a caller that must have an answer: where the containing block is not known, a percent is of the
+    /// content box of the nearest ancestor that has one.
+    pub(crate) fn paddings_near(&self, n: NodeId) -> [f32; 4] {
+        self.paddings(n).unwrap_or_else(|_| {
+            let up = std::iter::successors(self.doc.flat_parent(n), |&a| self.doc.flat_parent(a));
+            let w = up.filter(|&a| a != self.doc.root()).find_map(|a| self.content_box(a).ok()).map_or(self.view().w, |r| r.w);
+            PADDINGS.map(|p| self.resolve(self.tree.style(n).get(p), w).unwrap_or(0.0).max(0.0))
+        })
+    }
+
     /// The content box of `n`: its border box less border, padding and scrollbars.
     fn content_box(&self, n: NodeId) -> G<Rect> {
         let r = self.border_box(n).ok_or(INLINE_CB)?;
         let style = self.tree.style(n);
         let b = |p| style.px(p).max(0.0);
         let pad = self.paddings(n)?;
-        let (bx, by) = self.u.areas.get(n).map_or((0.0, 0.0), |s| (s.pad.w - s.client().0, s.pad.h - s.client().1));
+        let (bx, by) = self.areas.get(n).map_or((0.0, 0.0), |s| (s.pad.w - s.client().0, s.pad.h - s.client().1));
         let (l, t) = (b(Property::BorderLeftWidth) + pad[3], b(Property::BorderTopWidth) + pad[0]);
         let (w, h) = (b(Property::BorderRightWidth) + pad[1] + bx, b(Property::BorderBottomWidth) + pad[2] + by);
         Ok(Rect { x: r.x + l, y: r.y + t, w: (r.w - l - w).max(0.0), h: (r.h - t - h).max(0.0) })
@@ -444,7 +455,7 @@ impl<'a> Ctx<'a> {
 
     /// `grid-template-columns` and `-rows` of a grid container after layout.
     fn tracks(&self, p: Property) -> Option<String> {
-        let t = self.u.layout.tracks.as_ref()?;
+        let t = self.layout.tracks.as_ref()?;
         let a = usize::from(p == Property::GridTemplateColumns);
         let sizes = &t.sizes[a];
         if sizes.is_empty() {

@@ -1247,7 +1247,7 @@ impl<E: Eng> Dom<E> {
             _ => &s,
         };
         let doc = self.doc.borrow();
-        let ctx = used.as_ref().map(|u| Ctx::new(&doc, &s.styles, u, el));
+        let ctx = used.as_ref().map(|u| Ctx::new(&doc, &s.styles, &u.layout, &u.areas, el));
         if long.is_some() {
             return pick(longs[0]).text(longs[0], ctx.as_ref()).map_err(Self::gate);
         }

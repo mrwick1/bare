@@ -341,6 +341,8 @@ struct Builder {
     // The stack of template insertion modes: one entry for each open `template`, and one at the bottom for the context of a fragment that is a `template`.
     context: Option<NodeId>,
     select_fragment: bool,
+    /// The context of a fragment is the `html` element.
+    html_fragment: bool,
     // The context element of a fragment that is in the SVG or MathML namespace (a copy with no parent). See `adjusted`.
 }
 
@@ -362,6 +364,7 @@ impl Builder {
             tmpl: Vec::new(),
             context: None,
             select_fragment: false,
+            html_fragment: false,
         }
     }
 
@@ -1603,7 +1606,12 @@ impl Builder {
             }
             Token::Doctype(_) => {}
             Token::StartTag { name, .. } if name == "html" => {}
-            Token::EndTag { name } if name == "html" => self.mode = Mode::AfterAfterBody,
+            // In a fragment `</html>` is ignored.
+            Token::EndTag { name } if name == "html" => {
+                if !self.html_fragment {
+                    self.mode = Mode::AfterAfterBody;
+                }
+            }
             token => {
                 self.mode = Mode::InBody;
                 self.process(token);

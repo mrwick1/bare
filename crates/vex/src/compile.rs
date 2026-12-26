@@ -1249,6 +1249,10 @@ mod arguments_scope_tests;
 mod var_arguments_tests;
 
 #[cfg(test)]
+#[path = "compile_var_before_value_tests.rs"]
+mod var_before_value_tests;
+
+#[cfg(test)]
 #[path = "compile_packed_scope_tests.rs"]
 mod packed_scope_tests;
 #[cfg(test)]

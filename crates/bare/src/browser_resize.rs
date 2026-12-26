@@ -20,7 +20,10 @@
 //! - Callbacks run in one host scope for the frame, each with `(entries, observer)` and `this` the observer, then a microtask
 //!   checkpoint. A throw is reported (`Browser::take_reports`) and the frame goes on. A limit, `Unsupported` or heap fault ends it.
 //!
-//! Gates (`Unsupported`, never a guess): a padding that is not an absolute length (a percent needs the containing block), and every gate of `layout_now`.
+//! Gates (`Unsupported`, never a guess): every gate of `layout_now`.
+//!
+//! A percent padding is of the containing block (`browser_used.rs`). For a grid item the grid area is not kept, so the percent is of the
+//! content box of the grid container: the content size can differ from Chrome there, but the page goes on.
 //!
 //! Deviations: entry and size fields are own read-only data properties, not prototype getters. The size arrays are ordinary arrays,
 //! not frozen. `DOMRectReadOnly` is a plain object with the eight fields, not that interface. Subclassing `ResizeObserver` keeps the
@@ -30,10 +33,12 @@
 //! Bounds (`Limit(Host(name))`): `resize-observers` (live observers), `resize-observations` (all observations together).
 
 use crate::eng::{Eng, Fault, Ops};
+use crate::browser_geometry::Lay;
 use crate::browser_sources::Roots;
+use crate::browser_used::Ctx;
 use crate::browser::*;
 use bare_css::cascade::Styles;
-use bare_css::values::{Length, Property, Value as Cv};
+use bare_css::values::Property;
 use bare_layout::boxes::{Kind, Tree};
 use bare_layout::fragment::{Kind as FragKind, Rect};
 use bare_html::dom::{Document, NodeId};
@@ -117,7 +122,6 @@ struct Sizes {
     at: (f32, f32),
 }
 
-const PADDING: &str = "ResizeObserver content box with a padding that is not an absolute length (it needs the containing block)";
 const LOOP: &str = "ResizeObserver loop completed with undelivered notifications.";
 
 pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
@@ -263,28 +267,20 @@ impl Sizes {
     }
 }
 
-/// A padding side in px. Only an absolute length is known without the containing block.
-fn padding<E: Eng>(style: &bare_css::cascade::ComputedStyle, p: Property) -> R<E, f32> {
-    match style.get(p) {
-        Cv::Length(Length::Px(x)) => Ok(x.max(0.0)),
-        _ => Err(Dom::<E>::gate(PADDING)),
-    }
-}
-
-fn sizes_of<E: Eng>(tree: &Tree, styles: &Styles, border: Option<Rect>, el: NodeId) -> R<E, Sizes> {
-    let Some(style) = styles.style(el) else { return Ok(Sizes::default()) };
+fn sizes_of(doc: &Document, tree: &Tree, styles: &Styles, used: &Lay, border: Option<Rect>, el: NodeId) -> Sizes {
+    let Some(style) = styles.style(el) else { return Sizes::default() };
     // No box (`display: none`) or a non-replaced inline box: 0 x 0 (an ancestor with no box leaves no fragment, below).
     if matches!(tree.kind(el), Kind::Inline | Kind::Break | Kind::None) {
-        return Ok(Sizes::default());
+        return Sizes::default();
     }
-    let Some(r) = border else { return Ok(Sizes::default()) };
-    let (pl, pr, pt, pb) = (padding::<E>(style, Property::PaddingLeft)?, padding::<E>(style, Property::PaddingRight)?, padding::<E>(style, Property::PaddingTop)?, padding::<E>(style, Property::PaddingBottom)?);
+    let Some(r) = border else { return Sizes::default() };
+    let [pt, pr, pb, pl] = Ctx::new(doc, styles, &used.layout, &used.areas, el).paddings_near(el);
     let b = |p| style.px(p).max(0.0);
     let w = (r.w - b(Property::BorderLeftWidth) - b(Property::BorderRightWidth) - pl - pr).max(0.0);
     let h = (r.h - b(Property::BorderTopWidth) - b(Property::BorderBottomWidth) - pt - pb).max(0.0);
     let (x, y) = (r.x + b(Property::BorderLeftWidth) + pl, r.y + b(Property::BorderTopWidth) + pt);
     let device = ((x + w).round() - x.round(), (y + h).round() - y.round());
-    Ok(Sizes { border: (r.w, r.h), content: (w, h), device, at: (pl, pt) })
+    Sizes { border: (r.w, r.h), content: (w, h), device, at: (pl, pt) }
 }
 
 /// The number of nodes on the flat-tree path from `n` to its root.
@@ -327,7 +323,8 @@ impl<E: Eng> Dom<E> {
             s.order.iter().flat_map(|o| s.observers[o].obs.iter().map(|x| x.target)).collect()
         };
         let styles = self.cascade_now(it)?;
-        let layout = &self.layout_now(it, &styles)?.layout;
+        let used = self.layout_now(it, &styles)?;
+        let layout = &used.layout;
         // The border box of each target: the union of its box fragments, in one pass over the fragments (CSSOM View).
         let mut boxes: HashMap<NodeId, Option<Rect>> = targets.iter().map(|&t| (t, None)).collect();
         it.charge_o(layout.fragments.len() as u64)?;
@@ -348,7 +345,7 @@ impl<E: Eng> Dom<E> {
         let mut out = HashMap::with_capacity(boxes.len());
         for (t, border) in boxes {
             it.charge_o(1)?;
-            out.insert(t, sizes_of::<E>(&tree, &styles, border, t)?);
+            out.insert(t, sizes_of(&doc, &tree, &styles, &used, border, t));
         }
         Ok(out)
     }

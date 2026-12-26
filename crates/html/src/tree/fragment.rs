@@ -19,12 +19,14 @@
 //! The scripting flag (`scripting`) is true when the context is in the document of the page. Then a `noscript` start tag, and the context
 //! `noscript`, have raw text. It is false for a context that is a `template` or in the contents of one (an inert document): `noscript` is an element.
 //!
+//! An `html` context (`documentElement.innerHTML`) starts in "before head", so the fragment always gets a `head` and a `body`, as for a page.
+//!
 //! Foreign contexts: an SVG or MathML context element (`g.innerHTML = '<path/>'`) is the adjusted current node while only the root is open.
 //! So the foreign rules read the tokens: `<path>` is an SVG element, and an HTML tag like `<div>` breaks out to HTML. The mode is "in body".
 //!
 //! Select context: the "in select" mode (classic rules). `option`, `optgroup`, `hr`, text, comments, `script` and `template` stay. Other tags (`div`, `td`) are dropped, and their text stays.
 //!
-//! Gates (`Unsupported`, nothing is parsed): the HTML contexts `html`, `frameset`, `frame` (the standard needs the before-head and frameset modes). A start tag `frameset` or
+//! Gates (`Unsupported`, nothing is parsed): the HTML contexts `frameset` and `frame` (the standard needs the frameset modes). A start tag `frameset` or
 //! `frame` in the input is gated the same way, because the builder would make a tree that a browser does not make. Nested `table` and `select`
 //! are read by the page rules (see the known gaps of the tree builder): the same tree as for a page.
 //!
@@ -63,7 +65,7 @@ pub struct Fragment {
 /// The reason why this context element (an HTML element, by its lowercase name) is not supported, if it is not.
 pub fn context_gate(name: &str) -> Option<&'static str> {
     Some(match name {
-        "html" | "frameset" | "frame" => "fragment context: before-head, after-head and frameset insertion modes",
+        "frameset" | "frame" => "fragment context: frameset insertion modes",
         _ => return None,
     })
 }
@@ -111,6 +113,10 @@ pub fn parse_fragment(
     } else if html && context == "select" {
         b.select_fragment = true;
         b.mode = Mode::InSelect;
+    }
+    if html && context == "html" {
+        b.html_fragment = true;
+        b.mode = Mode::BeforeHead;
     }
     b.scripting = scripting;
     if in_form {
@@ -243,7 +249,7 @@ mod tests {
 
     #[test]
     fn the_gates_refuse_before_parsing() {
-        for name in ["html", "frameset", "frame"] {
+        for name in ["frameset", "frame"] {
             assert!(matches!(parse("x", name), Err(FragmentError::Unsupported(_))), "{name}");
         }
         for html in ["<frameset>", "<frame>"] {

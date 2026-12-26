@@ -73,7 +73,7 @@ async function bare(name, url) {
     const parts = new Map([...raw.matchAll(/LIVE(\d+):([^"\\]*)/g)].map((m) => [m[1], m[2]]));
     const png = readdirSync(tmp).find((f) => f.endsWith('.png'));
     if (png) writeFileSync(join(dir, `${name}.bare.png`), readFileSync(join(tmp, png)));
-    return { errors, words: [...parts.values()].join(''), ms: Date.now() - t0, error: code === 0 ? '' : `exit ${code}: ${(text.match(/the page stopped: (.*?)\) \(/)?.[1] ?? text.match(/ FAIL (.*)/)?.[1] ?? text.trim().split('\n').at(-1)).slice(0, 200)}` };
+    return { errors, words: [...parts.values()].join(''), ms: Date.now() - t0, error: code === 0 ? '' : `exit ${code}: ${(text.match(/the page stopped: (.*?)\) \(/)?.[1] ?? text.match(/panicked at ([^]*?)\nnote:/)?.[1].replace('\n', ' ') ?? text.match(/ FAIL (.*)/)?.[1] ?? text.trim().split('\n').at(-1)).slice(0, 200)}` };
   } finally {
     rmSync(tmp, { recursive: true });
   }
