@@ -436,6 +436,7 @@ impl Snap {
             // A number `line-height` is times the font size of the element, in pixels.
             Cv::Number(n) if p == Property::LineHeight => format!("{}px", num(n * self.style.px(Property::FontSize))),
             Cv::Number(_) if p == Property::FontFamily => bare_css::families::text(v).ok_or(NO_TEXT)?,
+            Cv::Number(_) if let Some(t) = bare_css::rare::font_list(p, v) => t.to_string(),
             Cv::Number(n) if p == Property::GridAutoFlow => flow_text(n).to_string(),
             Cv::Number(n) if matches!(p, Property::BackgroundImage | Property::MaskImage) => bare_css::urls::get(n as u32).map_or("none".to_string(), |u| format!("url(\"{u}\")")),
             Cv::Number(n) => num(n),

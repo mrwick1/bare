@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// Variation coordinates: an axis tag (`*b"wght"`) and a value in the units of the axis.
 pub type Coords<'a> = &'a [([u8; 4], f32)];
 
+/// OpenType features that the style sets: a tag (`*b"tnum"`) and its value. A later one wins over an earlier one.
+pub type Features<'a> = &'a [([u8; 4], u32)];
+
 /// The font is not usable. The text says why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontError(pub &'static str);
@@ -74,8 +77,8 @@ pub struct FaceTables {
     rows: Mutex<Rows>,
     /// One plan for each script and direction, made on the first word of the script.
     plans: Mutex<Vec<(Script, Direction, Arc<ShapePlan>)>>,
-    /// The common ligatures are off (`letter-spacing` is not 0, as in Chrome). Every word is shaped.
-    plain: bool,
+    /// The features that the style sets. With one of them, every word is shaped.
+    features: Box<[harfrust::Feature]>,
 }
 
 #[derive(Default)]
@@ -128,12 +131,11 @@ impl FaceTables {
     /// Reads a font at the given coordinates. The table path is off (every word is shaped) for a face that loses too many letters
     /// to the analysis, and for a face with `FeatureVariations`.
     pub fn new(bytes: Arc<[u8]>, coords: Coords) -> Result<FaceTables, FontError> {
-        FaceTables::new_with(bytes, coords, false)
+        FaceTables::new_with(bytes, coords, &[])
     }
 
-    /// `new`, with the common ligatures off when `plain` is true. Chrome turns them off for text with `letter-spacing`. Every word of
-    /// such an instance is shaped, as the table path knows no ligature rule that is off.
-    pub fn new_with(bytes: Arc<[u8]>, coords: Coords, plain: bool) -> Result<FaceTables, FontError> {
+    /// `new`, with features on or off. Every word of such an instance is shaped, as the table path knows only the default rules.
+    pub fn new_with(bytes: Arc<[u8]>, coords: Coords, features: Features) -> Result<FaceTables, FontError> {
         static NEXT_ID: AtomicU32 = AtomicU32::new(0);
         let tables = ttf_parser::Face::parse(&bytes, 0).map_err(|_| FontError("not a TrueType or OpenType file"))?;
         if tables.tables().cmap.is_none() || tables.tables().hmtx.is_none() {
@@ -153,7 +155,7 @@ impl FaceTables {
         let shaper = ShaperFont::new(&font);
         let advance = |g: ttf_parser::GlyphId| shaper.glyph_h_advance(harfrust::GlyphId::new(g.0 as u32)).clamp(0, u16::MAX as i32);
         let space_adv = tables.glyph_index(' ').map_or(0, advance);
-        let table = !plain && analysis.dropped_letters <= MAX_DROPPED_LETTERS && !analysis.varies;
+        let table = features.is_empty() && analysis.dropped_letters <= MAX_DROPPED_LETTERS && !analysis.varies;
         let all: Vec<char> = analysis.set.iter().map(|e| e.0).collect();
         let set = if table { analysis.set } else { Vec::new() };
         let mut ascii = [0u16; 128];
@@ -183,7 +185,7 @@ impl FaceTables {
             forb: forb.into(),
             rows: Mutex::new(vec![None; set.len()].into()),
             plans: Mutex::new(Vec::new()),
-            plain,
+            features: features.iter().map(|(t, v)| harfrust::Feature::new(harfrust::Tag::new(t), *v, ..)).collect(),
             font,
         };
         // `ttf-parser` does not read the variable values of a kerning pair (their `Device` tables), so a variable font can kern the
@@ -334,8 +336,7 @@ impl FaceTables {
         if let Some((_, _, p)) = plans.iter().find(|(s, d, _)| *s == script && *d == direction) {
             return p.clone();
         }
-        let off = [harfrust::Feature::new(harfrust::Tag::new(b"liga"), 0, ..), harfrust::Feature::new(harfrust::Tag::new(b"clig"), 0, ..)];
-        let plan = Arc::new(ShapePlan::new(&self.font, direction, Some(script), None, if self.plain { &off } else { &[] }));
+        let plan = Arc::new(ShapePlan::new(&self.font, direction, Some(script), None, &self.features));
         plans.push((script, direction, plan.clone()));
         plan
     }

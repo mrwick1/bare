@@ -61,6 +61,8 @@ mod web_tests;
 mod keep_fonts_tests;
 #[cfg(test)]
 mod web_chrome_tests;
+#[cfg(test)]
+mod web_features_tests;
 pub mod text;
 
 use bare_css::cascade::Styles;

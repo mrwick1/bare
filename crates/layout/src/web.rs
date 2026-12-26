@@ -4,8 +4,9 @@
 //! loader in `bare`). A `Registry` turns them into what layout reads: for each style that names a family of the set, a chain of faces,
 //! and for each loaded file at the variation coordinates that the style needs, an instance with its `FaceTables`.
 //!
-//! `Face::Web(n)` is the number of a chain. A chain is made for each (family list, weight, slope, size, letter-spacing on or off) that
-//! a style of the page has, so one number says everything that the face of a letter depends on. The size is in it because `opsz` follows
+//! `Face::Web(n)` is the number of a chain. A chain is made for each (family list, weight, slope, size, letter-spacing on or off, settings) that
+//! a style of the page has, so one number says everything that the face of a letter depends on. The settings (`Look`) are the width, the
+//! OpenType features and the variation axes that the style asks for. The size is in it because `opsz` follows
 //! the font size. A letter goes to the first family of the list that has a loaded face with the letter in its `unicode-range` and a glyph
 //! for it, else to the built-in face of the generic family. A word that has letters of two faces is measured in runs, one for each face
 //! (Chrome cuts the run where the font changes). A face that is not loaded yet draws nothing here: the letter goes on to the next family,
@@ -21,6 +22,7 @@ use bare_css::cascade::ComputedStyle;
 use bare_css::families;
 use bare_css::font_face::Style as Slope;
 use bare_css::font_set::{covers, FontSet, Request, State};
+use bare_css::rare::font_list;
 use bare_css::values::{Keyword, Property, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -136,19 +138,111 @@ struct Fam {
     slots: Vec<Cell<Slot>>,
 }
 
+/// What the rare font properties of a style ask for: `font-stretch`, `font-feature-settings`, `font-variation-settings`, `font-kerning`,
+/// `font-optical-sizing`, `font-variant-ligatures` and `font-variant-numeric`.
+#[derive(Clone, Debug, PartialEq)]
+struct Look {
+    stretch: f32,
+    /// `font-optical-sizing: auto`: the `opsz` axis follows the font size.
+    optical: bool,
+    /// The features of the `font-variant-*` properties and `font-kerning`, then the ones of `font-feature-settings`, which win.
+    features: Vec<([u8; 4], u32)>,
+    axes: Vec<([u8; 4], f32)>,
+}
+
+/// The tags and the numbers of `font-feature-settings` or `font-variation-settings`: `"tnum"`, `"ss01" 2`, `"liga" off`. An item with a
+/// tag that does not have 4 characters is left out.
+fn settings(list: &str) -> impl Iterator<Item = ([u8; 4], f32)> + '_ {
+    list.split(',').filter_map(|item| {
+        let (tag, n) = item.trim().strip_prefix('"')?.split_once('"')?;
+        let n = match n.trim() {
+            "" => 1.0,
+            w if w.eq_ignore_ascii_case("on") => 1.0,
+            w if w.eq_ignore_ascii_case("off") => 0.0,
+            n => n.parse().ok()?,
+        };
+        Some((tag.as_bytes().try_into().ok()?, n))
+    })
+}
+
+impl Look {
+    fn of(style: &ComputedStyle) -> Look {
+        let set = style.pictures();
+        let find = |p| set.find(p);
+        let list = |p| find(p).and_then(|v| match v {
+            Value::Keyword(k) => Some(k.name().into()),
+            v => font_list(p, v),
+        });
+        let (joined, numeric) = (list(Property::FontVariantLigatures), list(Property::FontVariantNumeric));
+        let (set_features, axes) = (list(Property::FontFeatureSettings), list(Property::FontVariationSettings));
+        let mut features = Vec::new();
+        if matches!(find(Property::FontKerning), Some(Value::Keyword(Keyword::None))) {
+            features.push((*b"kern", 0));
+        }
+        for w in joined.iter().flat_map(|l| l.split(' ')) {
+            let on: &[([u8; 4], u32)] = match w {
+                "none" => &[(*b"liga", 0), (*b"clig", 0), (*b"dlig", 0), (*b"hlig", 0), (*b"calt", 0)],
+                "no-common-ligatures" => &[(*b"liga", 0), (*b"clig", 0)],
+                "discretionary-ligatures" => &[(*b"dlig", 1)],
+                "historical-ligatures" => &[(*b"hlig", 1)],
+                "no-contextual" => &[(*b"calt", 0)],
+                _ => &[],
+            };
+            features.extend(on);
+        }
+        for w in numeric.iter().flat_map(|l| l.split(' ')) {
+            let tag = match w {
+                "lining-nums" => b"lnum",
+                "oldstyle-nums" => b"onum",
+                "proportional-nums" => b"pnum",
+                "tabular-nums" => b"tnum",
+                "diagonal-fractions" => b"frac",
+                "stacked-fractions" => b"afrc",
+                "ordinal" => b"ordn",
+                "slashed-zero" => b"zero",
+                _ => continue,
+            };
+            features.push((*tag, 1));
+        }
+        features.extend(set_features.iter().flat_map(|l| settings(l)).map(|(t, n)| (t, n.max(0.0) as u32)));
+        Look {
+            stretch: match find(Property::FontStretch) {
+                Some(Value::Length(bare_css::values::Length::Percent(p))) => p,
+                _ => 100.0,
+            },
+            optical: !matches!(find(Property::FontOpticalSizing), Some(Value::Keyword(Keyword::None))),
+            features,
+            axes: axes.iter().flat_map(|l| settings(l)).collect(),
+        }
+    }
+
+    /// The features for a font, with the ones that change nothing left out, so that the font keeps its fast tables: a feature that the font does
+    /// not have, and a common one that is only turned on. `spaced`: the text has `letter-spacing`, and then Chrome joins no
+    /// letters, also with `font-variant-ligatures: common-ligatures`. Only `font-feature-settings` turns them on.
+    fn features_in(&self, tt: &ttf_parser::Face, spaced: bool) -> Vec<([u8; 4], u32)> {
+        let has = |tag: &[u8; 4]| tag == b"kern" || [tt.tables().gsub, tt.tables().gpos].into_iter().flatten().any(|t| t.features.into_iter().any(|f| &f.tag.to_bytes() == tag));
+        let off: &[([u8; 4], u32)] = if spaced { &[(*b"liga", 0), (*b"clig", 0)] } else { &[] };
+        let all: Vec<_> = off.iter().chain(&self.features).copied().filter(|(t, _)| has(t)).collect();
+        const ON: [&[u8; 4]; 8] = [b"kern", b"liga", b"clig", b"calt", b"rlig", b"ccmp", b"locl", b"mark"];
+        if all.iter().all(|(t, v)| *v == 1 && ON.contains(&t)) { Vec::new() } else { all }
+    }
+}
+
 struct Chain {
     builtin: Face,
     fams: Vec<Fam>,
     weight: f32,
     slope: Slope,
-    stretch: f32,
+    look: Rc<Look>,
     size: f32,
     plain: bool,
     /// The instance of the first loaded face, for the metrics of the line: `Some(None)` when there is none.
     primary: Cell<Option<Option<u16>>>,
 }
 
-type Key = (u32, u32, u8, u32, bool, u32);
+/// The face, the coordinates, the features, and the outlines that paint changes.
+type InstKey = (u16, Vec<([u8; 4], u32)>, Vec<([u8; 4], u32)>, u8);
+type Key = (u32, u32, u8, u32, bool, u16);
 
 /// The loaded faces of a page, as layout reads them.
 #[derive(Default)]
@@ -157,16 +251,14 @@ pub struct Registry {
     /// The tables of a face at its default instance, made by the loader.
     base: RefCell<HashMap<u16, Arc<FaceTables>>>,
     insts: RefCell<Vec<Instance>>,
-    inst_ix: RefCell<HashMap<(u16, u64, u8), Option<u16>>>,
+    inst_ix: RefCell<HashMap<InstKey, Option<u16>>>,
     chains: RefCell<Vec<Chain>>,
     chain_ix: RefCell<HashMap<Key, Option<u16>>>,
+    /// The different settings of the styles, and the number of each by the picture set of a style.
+    looks: RefCell<Vec<Rc<Look>>>,
+    look_ix: RefCell<HashMap<u32, u16>>,
     wanted: RefCell<Vec<u16>>,
     generation: Cell<u32>,
-}
-
-/// A hash of the coordinates, for the instance table.
-fn coords_key(c: &[([u8; 4], f32)]) -> u64 {
-    c.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, (t, v)| (h ^ u64::from(u32::from_le_bytes(*t)) ^ (u64::from(v.to_bits()) << 32)).wrapping_mul(0x100_0000_01b3))
 }
 
 impl Registry {
@@ -218,24 +310,17 @@ impl Registry {
             _ => 0,
         };
         let size = style.px(Property::FontSize);
-        // `font-stretch` is not a core property: it is in the picture set of the style, as a percent.
-        let stretch = match style.picture_set() {
-            0 => 100.0,
-            _ => match style.pictures().find(Property::FontStretch) {
-                Some(Value::Length(bare_css::values::Length::Percent(p))) => p,
-                _ => 100.0,
-            },
-        };
+        let look = self.look_of(style);
         let plain = style.px(Property::LetterSpacing) != 0.0;
         let list = match style.get(Property::FontFamily) {
             Value::Number(n) => n.to_bits(),
             _ => return None,
         };
-        let key: Key = (list, weight.to_bits(), slope, size.to_bits(), plain, stretch.to_bits());
+        let key: Key = (list, weight.to_bits(), slope, size.to_bits(), plain, look);
         if let Some(&c) = self.chain_ix.borrow().get(&key) {
             return c;
         }
-        let made = self.make_chain(style, builtin, weight, slope, stretch, size, plain);
+        let made = self.make_chain(style, builtin, weight, slope, look, size, plain);
         let at = made.map(|c| {
             let mut chains = self.chains.borrow_mut();
             chains.push(c);
@@ -245,7 +330,23 @@ impl Registry {
         at
     }
 
-    fn make_chain(&self, style: &ComputedStyle, builtin: Face, weight: f32, slope: u8, stretch: f32, size: f32, plain: bool) -> Option<Chain> {
+    /// The number of the settings of a style. The settings are read once for each picture set, and equal ones share a number.
+    fn look_of(&self, style: &ComputedStyle) -> u16 {
+        let set = style.picture_set();
+        if let Some(&n) = self.look_ix.borrow().get(&set) {
+            return n;
+        }
+        let look = Look::of(style);
+        let mut looks = self.looks.borrow_mut();
+        let n = looks.iter().position(|l| **l == look).unwrap_or(looks.len()).min(usize::from(u16::MAX));
+        if n == looks.len() {
+            looks.push(Rc::new(look));
+        }
+        self.look_ix.borrow_mut().insert(set, n as u16);
+        n as u16
+    }
+
+    fn make_chain(&self, style: &ComputedStyle, builtin: Face, weight: f32, slope: u8, look: u16, size: f32, plain: bool) -> Option<Chain> {
         let names = families::names(style.get(Property::FontFamily))?;
         let set = self.set.borrow();
         let slope = match slope {
@@ -253,7 +354,8 @@ impl Registry {
             1 => Slope::Oblique(14.0, 14.0),
             _ => Slope::Normal,
         };
-        let req = Request { weight, style: slope, stretch };
+        let look = self.looks.borrow()[look as usize].clone();
+        let req = Request { weight, style: slope, stretch: look.stretch };
         let mut fams = Vec::new();
         for n in names.iter() {
             if n.generic {
@@ -266,7 +368,7 @@ impl Registry {
             faces.reverse();
             fams.push(Fam { slots: faces.iter().map(|_| Cell::new(Slot::Todo)).collect(), faces });
         }
-        (!fams.is_empty() && self.chains.borrow().len() < Face::MAX_CHAINS).then_some(Chain { builtin, fams, weight, slope, stretch, size, plain, primary: Cell::new(None) })
+        (!fams.is_empty() && self.chains.borrow().len() < Face::MAX_CHAINS).then_some(Chain { builtin, fams, weight, slope, look, size, plain, primary: Cell::new(None) })
     }
 
     /// The instance of face `face` for the request of `chain`, made on first use. `None` when the file is not good.
@@ -274,25 +376,25 @@ impl Registry {
         let set = self.set.borrow();
         let wf = set.face(face)?;
         let State::Loaded(bytes) = &wf.state else { return None };
-        let coords = coords_for(bytes, &wf.face, chain);
+        let Ok(tt) = ttf_parser::Face::parse(bytes, 0) else { return None };
+        let coords = coords_for(&tt, &wf.face, chain);
+        let features = chain.look.features_in(&tt, chain.plain);
         // The instance holds what paint needs for a request that the face cannot serve (heavier or slanted outlines), so those are in the key.
         let slanted = !matches!(chain.slope, Slope::Normal);
         let by_axis = coords.iter().any(|(t, _)| matches!(t, b"ital" | b"slnt"));
         let synthetic_italic = slanted && matches!(wf.face.style, Slope::Normal) && !by_axis;
         let synthetic_bold = chain.weight >= 600.0 && wf.face.weight.1 < 600.0 && !coords.iter().any(|(t, _)| t == b"wght");
-        let key = (face, coords_key(&coords), chain.plain as u8 | (synthetic_italic as u8) << 1 | (synthetic_bold as u8) << 2);
+        let key = (face, coords.clone().into_iter().map(|(t, v)| (t, v.to_bits())).collect::<Vec<_>>(), features.clone(), synthetic_italic as u8 | (synthetic_bold as u8) << 1);
         if let Some(&i) = self.inst_ix.borrow().get(&key) {
             return i;
         }
-        let plain = chain.plain;
-        let tables = match (coords.is_empty() && !plain).then(|| self.base.borrow().get(&face).cloned()).flatten() {
+        let tables = match (coords.is_empty() && features.is_empty()).then(|| self.base.borrow().get(&face).cloned()).flatten() {
             Some(t) => Some(t),
             // A panic in the font code loses the face, not the page.
-            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| FaceTables::new_with(bytes.clone(), &coords, plain).ok().map(Arc::new))).ok().flatten(),
+            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| FaceTables::new_with(bytes.clone(), &coords, &features).ok().map(Arc::new))).ok().flatten(),
         };
         // Paint has 9 bits for the number of an instance in the key of a mask (`WEB` is the first face id).
         let made = tables.filter(|_| self.insts.borrow().len() < MAX_INSTANCES).and_then(|tables| {
-            let tt = ttf_parser::Face::parse(bytes, 0).ok()?;
             let upem = f32::from(tt.units_per_em()).max(1.0);
             // `ttf-parser` takes the `OS/2` typo metrics when `USE_TYPO_METRICS` is set, else `hhea`.
             let (a, d, g) = (f32::from(tt.ascender()), f32::from(tt.descender()), f32::from(tt.line_gap()));
@@ -432,9 +534,8 @@ impl Registry {
 }
 
 /// The variation coordinates that a request needs from the font: `wght`, `wdth`, `slnt` or `ital`, and `opsz`, each clamped to the range of
-/// the axis and of the descriptor. An axis at its default value is left out, so a static font and a variable font at its default have none.
-fn coords_for(bytes: &[u8], face: &bare_css::font_face::FontFace, chain: &Chain) -> Vec<([u8; 4], f32)> {
-    let Ok(tt) = ttf_parser::Face::parse(bytes, 0) else { return Vec::new() };
+/// the axis and of the descriptor, and the axes of `font-variation-settings`. An axis at its default value is left out, so a static font and a variable font at its default have none.
+fn coords_for(tt: &ttf_parser::Face, face: &bare_css::font_face::FontFace, chain: &Chain) -> Vec<([u8; 4], f32)> {
     if !tt.is_variable() {
         return Vec::new();
     }
@@ -443,16 +544,18 @@ fn coords_for(bytes: &[u8], face: &bare_css::font_face::FontFace, chain: &Chain)
         let tag = a.tag.to_bytes();
         let want = match &tag {
             b"wght" => chain.weight.clamp(face.weight.0.min(face.weight.1), face.weight.0.max(face.weight.1)),
-            b"wdth" => chain.stretch.clamp(face.stretch.0.min(face.stretch.1), face.stretch.0.max(face.stretch.1)),
+            b"wdth" => chain.look.stretch.clamp(face.stretch.0.min(face.stretch.1), face.stretch.0.max(face.stretch.1)),
             b"ital" => f32::from(matches!(chain.slope, Slope::Italic) && !matches!(face.style, Slope::Normal)),
             b"slnt" if !matches!(face.style, Slope::Normal) => match chain.slope {
                 Slope::Italic => -14.0,
                 Slope::Oblique(a, _) => -a,
                 Slope::Normal => 0.0,
             },
-            b"opsz" => chain.size,
-            _ => continue,
+            b"opsz" if chain.look.optical => chain.size,
+            _ => a.def_value,
         };
+        // `font-variation-settings` wins over the axes that the other properties set. Its last value for an axis counts.
+        let want = chain.look.axes.iter().rev().find(|(t, _)| *t == tag).map_or(want, |x| x.1);
         let v = want.clamp(a.min_value, a.max_value);
         if v != a.def_value {
             out.push((tag, v));

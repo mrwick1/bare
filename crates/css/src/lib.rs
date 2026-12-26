@@ -33,6 +33,8 @@ pub mod rare;
 mod anchor_values_tests;
 #[cfg(test)]
 mod rare_tests;
+#[cfg(test)]
+mod rare_font_lists_tests;
 pub mod rule_cache;
 pub mod shapes;
 mod scan;
