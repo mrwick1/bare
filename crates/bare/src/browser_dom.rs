@@ -1449,6 +1449,8 @@ pub(crate) fn set_attribute<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Loc
         script_src_changed_s(d, s, n)?;
         media_src_changed_s(d, s, n)?;
         crate::browser_img::src_changed(d, n);
+    } else if name == "srcdoc" {
+        d.frame_src(s.engine(), n);
     }
     Ok(s.undefined())
 }
@@ -1461,6 +1463,10 @@ pub(crate) fn remove_attribute_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this
     let name = crate::browser_namespace::attr_key(&doc, n, &name);
     if let Some(at) = doc.find_attr_qname(n, &name) {
         doc.remove_attr_atom(n, at);
+        drop(doc);
+        if name == "srcdoc" {
+            d.frame_src(s.engine(), n);
+        }
     }
     Ok(s.undefined())
 }

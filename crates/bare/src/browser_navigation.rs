@@ -430,7 +430,7 @@ impl<E: Eng> Dom<E> {
     }
 
     /// An iframe in the tree got a `src` (an insertion or a change). An http(s) `src` other than `about:blank` makes a child page
-    /// (`browser_child.rs`). Without the child driver (a `Browser` that `run_page` never ran), a same-origin http(s) `src` is asked for
+    /// (`browser_child.rs`), and so does a `srcdoc` (it calls this too, also when it is removed). Without the child driver (a `Browser` that `run_page` never ran), a same-origin http(s) `src` is asked for
     /// only to catch a download: the session saves the reply when it is one and drops any other reply unread (Gmail saves a file
     /// through a hidden iframe). A `src` that was removed or made blank drops the child page.
     pub(crate) fn frame_src(&self, it: &mut E::Vm, n: bare_html::dom::NodeId) {
@@ -462,9 +462,9 @@ impl<E: Eng> Dom<E> {
         let url = resolved.as_ref().map(|r| r.href()).filter(|u| (u.starts_with("http://") || u.starts_with("https://")) && !u.starts_with("about:"));
         // A `blob:` URL is always absolute. Only a child page can load it (from the Blob store of this page).
         let url = url.or_else(|| (kids && crate::browser_web::is_blob_url(&src)).then(|| src.clone()));
-        // `srcdoc` wins over `src`: such a frame stays blank.
+        // `srcdoc` wins over `src`. Only a child page can load it.
         let srcdoc = { let doc = self.doc.borrow(); doc.find_atom("srcdoc").is_some_and(|k| doc.attr(n, k).is_some()) };
-        let url = url.filter(|_| !srcdoc);
+        let url = if srcdoc { kids.then(|| crate::browser_child::SRCDOC.to_string()) } else { url };
         if kids {
             self.kids.request(self, it, n, url);
             return;

@@ -62,7 +62,7 @@ Note on the sidebar of the Rust book: it is the only same-origin iframe with rea
 | Round loop | The parent runs first. Each child runs one turn only when the parent has no task due. The page is not settled while a child loads or has work | `browser_child.rs:532`, module doc "Run", "Settle and clock" |
 | Messages and ports | `postMessage` and `MessagePort` cross pages as heap-free data | module doc "Messages", "Ports"; `browser_port_hub.rs` |
 | Limits | 64 child pages in all, depth 8 | `BrowserLimits::max_child_pages`, `max_child_depth` |
-| Blank, `about:blank`, `srcdoc` frames | Not child pages. They keep a blank window that shares the realm of the parent. `srcdoc` content is not loaded | `browser_frames.rs`; `docs/decisions.md` "A blank iframe window shares the parent realm" |
+| Blank, `about:blank` frames | Not child pages. They keep a blank window that shares the realm of the parent. A `srcdoc` frame is a child page since 2026-12-26 | `browser_frames.rs`; `docs/decisions.md` "A blank iframe window shares the parent realm" |
 | `contentDocument` | `null` for a child page of any origin (a browser gives the document for same-origin) | `browser_child.rs:9` |
 
 ### 3.2 Why `snapshot` shows one line
@@ -173,7 +173,7 @@ The engine part E is the bulk of the work in every option. The option is a choic
 
 ## 6. What no option solves
 
-- `srcdoc` iframes and `about:blank` frames that a script fills (`document.write`, `contentDocument.body.innerHTML`) are not child pages. They use the shared-realm blank window. Their content is in the parent heap, not in a child `Browser`. A snapshot of them is a separate piece of work (a `Document` per blank window exists: `docs/decisions.md` "Inert iframe window..."). The evidence has no journey for this.
+- `about:blank` frames that a script fills (`document.write`, `contentDocument.body.innerHTML`) are not child pages. They use the shared-realm blank window. Their content is in the parent heap, not in a child `Browser`. A snapshot of them is a separate piece of work (a `Document` per blank window exists: `docs/decisions.md` "Inert iframe window..."). The evidence has no journey for this.
 - A frame that Chrome renders from a service worker or a blob URL: not child pages (the rule needs http(s)).
 - A frame over the limit (64 pages, depth 8) stays empty. The line must say so.
 - Paint of a child in the parent box (design-gmail-frames.md step 4): not needed for the outline, needed for screenshots. Out of scope.
