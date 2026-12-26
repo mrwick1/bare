@@ -399,7 +399,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         Some(p) => p.widths(cx, forced, space.width, bp.horizontal()),
         None => match forced {
             Some(known) => known,
-            None => own_widths(cx, node, space, bp.horizontal(), natural_size),
+            None => own_widths(cx, node, style, space, bp.horizontal(), natural_size),
         },
     };
     if fits {
@@ -702,8 +702,7 @@ fn bar_of(cx: &Cx, node: NodeId, ox: Keyword, oy: Keyword) -> f32 {
 
 /// The widths of a box that the caller has no width for. `own`: the size of a form control.
 #[inline]
-fn own_widths(cx: &mut Cx, node: NodeId, space: Space, bp: f32, own: Option<(f32, f32)>) -> (f32, f32, f32) {
-    let style = cx.tree.style(node);
+fn own_widths(cx: &mut Cx, node: NodeId, style: &ComputedStyle, space: Space, bp: f32, own: Option<(f32, f32)>) -> (f32, f32, f32) {
     let auto = own.map(|s| s.0).or_else(|| picture_width(cx, node, (Some(space.width), space.height))).or_else(|| ratio_width(cx, style, space.height, space.width));
     widths_or(cx, node, style, space.width, bp, auto)
 }

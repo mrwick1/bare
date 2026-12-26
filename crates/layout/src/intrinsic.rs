@@ -33,7 +33,9 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
         let min = if c == crate::controls::Control::TextArea && crate::controls::fits(cx.tree.style(node)) { crate::controls::fitted_min(&cx.tree, node) } else { w };
         return (min, w);
     }
-    if let Some(w) = crate::block::picture_width(cx, node, (None, block_height(cx, node))) {
+    if cx.tree.doc.image(node).is_some()
+        && let Some(w) = crate::block::picture_width(cx, node, (None, block_height(cx, node)))
+    {
         return (w, w);
     }
     if let Some(w) = crate::block::ratio_width(cx, cx.tree.style(node), None, 0.0) {
@@ -158,7 +160,7 @@ pub(crate) fn outer(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     if let Some(lo) = resolve(cx, style.get(Property::MinWidth), None).map(content) {
         (min, max) = (min.max(lo), max.max(lo));
     }
-    if crate::block::natural(cx, node).is_some() && percent_wide(cx, style) {
+    if cx.tree.doc.image(node).is_some() && percent_wide(cx, style) {
         min = 0.0;
     }
     (min + bp + margins, max + bp + margins)

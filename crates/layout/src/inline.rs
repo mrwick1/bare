@@ -698,7 +698,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 b.content = true;
                 b.end_line();
                 // A `<br>` with `clear` puts the next line below the floats.
-                if let (l, r) = clear_sides(b.cx.tree.style(node)) && (l || r) && let Some(y) = b.cx.floats.clear(l, r) && y > b.bfc.1 + b.y {
+                if !b.cx.floats.is_empty() && let (l, r) = clear_sides(b.cx.tree.style(node)) && (l || r) && let Some(y) = b.cx.floats.clear(l, r) && y > b.bfc.1 + b.y {
                     b.y = y - b.bfc.1;
                     b.band();
                 }
@@ -1607,12 +1607,13 @@ fn marker_size<'a>(cx: &Cx<'a>, item: NodeId, number: i32) -> Option<(f32, f32, 
         let w = w as f32;
         return Some((w, w + 7.0, (0.0, 7.0), style));
     }
-    let (style, text) = crate::boxes::marker_of(&cx.tree, item, number)?;
-    let m = Metrics::of(style);
     if let Some(symbol) = crate::boxes::Symbol::of(&cx.tree, item) {
-        let (w, left, inside) = symbol.room(&m);
+        let style = cx.tree.styles.generated(item, bare_css::selector::MARKER).unwrap_or(style);
+        let (w, left, inside) = symbol.room(&Metrics::of(style));
         return Some((w, left, inside, style));
     }
+    let (style, text) = crate::boxes::marker_of(&cx.tree, item, number)?;
+    let m = Metrics::of(style);
     let w = m.px(font::width(m.face, &text));
     Some((w, w, (0.0, 0.0), style))
 }

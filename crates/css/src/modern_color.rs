@@ -52,7 +52,12 @@ pub fn name(space: Space) -> &'static str {
 /// Is `name(` the start of a color that this file reads? `rest`: the text after the `(`. An `rgb()` or `hsl()` is one only with an origin
 /// color or with math in it.
 pub fn starts(name: &str, rest: &str) -> bool {
-    is_function(name) || (crate::color::is_function(name) && rest.bytes().find(|&b| matches!(b, b'(' | b')' | b'f' | b'F')).is_some_and(|b| b != b')'))
+    is_function(name) || (crate::color::is_function(name) && !plain(rest))
+}
+
+/// Are the arguments of a color function only numbers: no origin color and no math?
+pub(crate) fn plain(rest: &str) -> bool {
+    rest.bytes().find(|&b| matches!(b, b'(' | b')' | b'f' | b'F')).is_none_or(|b| b == b')')
 }
 
 pub(crate) fn is_function(name: &str) -> bool {
