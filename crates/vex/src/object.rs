@@ -941,6 +941,36 @@ impl Obj {
         Some(n)
     }
 
+    /// Replace the `del` elements at `start` of a dense array by `items`: the tail moves once (`ptr::copy`). The caller has checked the
+    /// property rules and `start + del <= len`. A hole moves as a hole. The slots that the move frees become holes. The copy moves
+    /// existing edges inside one record, so it needs no barrier. `None`, with the array unchanged, when the record is sparse, the new
+    /// length is above [`MAX_DENSE`], `items` would start in a gap above the capacity, or memory is out.
+    pub(crate) fn splice_dense(self, heap: &mut Heap, start: u32, del: u32, items: &[Value]) -> Option<()> {
+        let (s, d, m) = (start as usize, del as usize, items.len());
+        let r = match self.elems() {
+            Some(r) => r,
+            None => self.regrow(heap, None, 0)?,
+        };
+        let (len, cap) = (r.len() as usize, r.cap());
+        let nlen = (len - d).checked_add(m)?;
+        if r.sparse() || nlen > MAX_DENSE || (m > 0 && s > cap) {
+            return None;
+        }
+        // Slots at or above `cap` are holes, so only `eff` slots hold data.
+        let eff = len.min(cap);
+        let t = eff.saturating_sub(s + d);
+        let end = s + m + t;
+        let r = if m + t > 0 && end > cap { self.regrow(heap, Some(r), (cap + cap / 2).max(MIN_ELEMS).min(MAX_DENSE).max(end))? } else { r };
+        if t > 0 && d != m {
+            // SAFETY: `s + d + t <= eff <= cap` and `s + m + t = end <= cap`; `ptr::copy` handles the overlap.
+            unsafe { ptr::copy(r.vals().add(s + d), r.vals().add(s + m), t) };
+        }
+        (end..eff).for_each(|k| r.put(k, Value::HOLE));
+        items.iter().enumerate().for_each(|(j, &v)| r.put(s + j, v));
+        r.set_len(nlen as u32);
+        Some(())
+    }
+
     /// Set element `i` (not `u32::MAX`, which is no array index); the length becomes at least `i + 1`.
     pub fn set_element(self, heap: &mut Heap, i: u32, v: Value) -> Option<()> {
         assert!(i != u32::MAX, "u32::MAX is not an array index");

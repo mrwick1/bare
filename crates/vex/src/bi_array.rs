@@ -5,7 +5,7 @@
 //! with `get`, `has`, `set` and `delete`, so a method works on an array-like object, on holes that a prototype fills, and on a frozen
 //! object (it throws). The helpers [`get_at`], [`has_at`], [`set_at`] and [`del_at`] take the direct path for an array with plain
 //! elements, so a real array pays one flag test. An accessor property of an array-like is not read here (it needs a call): known gap.
-//! `shift` and `unshift` move all the elements: O(n) each.
+//! `shift`, `unshift` and `splice` move the tail of a stock dense array with one `ptr::copy` ([`dense_target`]): O(n) with a tiny constant.
 use crate::lazy::{Ent, data, m, script, sym_same};
 use crate::bi_object::{Desc, H_SEARCH};
 use crate::bi_symbol::{ITERATOR, SPECIES};
@@ -62,6 +62,18 @@ fn direct(v: Value) -> bool {
 /// An array whose elements the helpers may read and write directly.
 fn plain(o: Obj) -> bool {
     o.is_indexed() && !o.has_flag(PLAIN)
+}
+
+/// The array `v` when its tail may move as one block: a stock array (the push rules) whose length is still `len`, whose elements are
+/// dense data and whose prototypes hold no indexed element, so a hole moves as a hole. The caller then calls `Obj::splice_dense`.
+fn dense_target(rt: &mut Realm, v: Value, len: f64) -> Option<Obj> {
+    let o = Realm::obj(v)?;
+    (o.is_indexed()
+        && !o.has_flag(PLAIN | F_ARGS | F_HOST | F_LAZYM)
+        && o.len() as f64 == len
+        && o.proto(&rt.shapes) == Some(rt.array_proto.cell())
+        && rt.clean_array_push_prototypes())
+    .then_some(o)
 }
 
 /// `ToLength(Get(v, "length"))`.
@@ -422,6 +434,11 @@ fn shift(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
         return Ok(Value::UNDEFINED);
     }
     let first = get_at(rt, o, 0.0)?;
+    if let Some(a) = dense_target(rt, o, len)
+        && a.splice_dense(&mut rt.heap, 0, 1, &[]).is_some()
+    {
+        return Ok(first);
+    }
     let mut k = 1.0;
     while k < len {
         if has_at(rt, o, k)? {
@@ -444,6 +461,11 @@ fn unshift(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     if n > 0.0 {
         if len + n > MAX_LEN {
             return rt.type_error("the length of the array-like would be above 2^53 - 1");
+        }
+        if let Some(a) = dense_target(rt, o, len)
+            && a.splice_dense(&mut rt.heap, 0, 0, args).is_some()
+        {
+            return Ok(Realm::num(len + n));
         }
         let mut k = len;
         while k > 0.0 {
@@ -505,6 +527,12 @@ fn splice(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         k += 1.0;
     }
     set_len(rt, a.value(), count)?;
+    // `species_create` and the copy above may run script: test the array only now.
+    if let Some(t) = dense_target(rt, o, len)
+        && t.splice_dense(&mut rt.heap, start as u32, count as u32, items).is_some()
+    {
+        return Ok(a.value());
+    }
     if n < count {
         let mut k = start;
         while k < len - count {
