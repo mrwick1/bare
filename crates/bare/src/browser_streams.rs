@@ -23,7 +23,7 @@
 //! callback runs. Objects count until the embedder collects them (`Browser::collect`): the VM never collects by itself.
 //!
 //! Gates (explicit `Unsupported`, nothing is faked): `type: "bytes"`, `autoAllocateChunkSize`,
-//! BYOB readers, `tee`, async iteration, `reader.closed` and subclassing. `pipeTo` and `pipeThrough` are in `shims/streams.js`, with
+//! BYOB readers, `tee`, async iteration and subclassing. `pipeTo` and `pipeThrough` are in `shims/streams.js`, with
 //! `WritableStream` and `TransformStream`. `new ReadableStreamDefaultReader(stream)` is an
 //! illegal constructor (use `getReader()`). A stream whose `highWaterMark` is not 1 works (any number from 0 up to `Infinity`).
 //! Deviation: a stream made without `pull` never starts a pull cycle (nothing could observe it).
@@ -119,6 +119,8 @@ struct Rdr<E: Eng> {
     stream: Option<Traced<E::Raw>>,
     /// Pending read promises, oldest first.
     reads: VecDeque<Traced<E::Raw>>,
+    /// The promise of `closed`, made on the first read of the property.
+    closed: Option<Traced<E::Raw>>,
 }
 
 #[derive(Default)]
@@ -193,7 +195,7 @@ pub(crate) fn trace<E: Eng>(d: &Dom<E>, owner: E::Obj, t: &mut bare_js_api::Trac
         if let Some(s) = &r.stream {
             t.visit(s);
         }
-        for p in &r.reads {
+        for p in r.reads.iter().chain(&r.closed) {
             t.visit(p);
         }
     }
@@ -389,35 +391,55 @@ fn reset_queue<E: Eng>(st: &mut State<E>, ctl: E::Obj) {
     }
 }
 
-/// Make the stream closed and take its pending read requests.
-fn close_stream<E: Eng>(st: &mut State<E>, stream: E::Obj) -> Vec<Traced<E::Raw>> {
-    let Some(strm) = st.streams.get_mut(&stream) else { return Vec::new() };
-    strm.st = St::Closed;
-    match strm.reader.as_ref().and_then(|r| st.readers.get_mut(&oid::<E>(r))) {
-        Some(r) => r.reads.drain(..).collect(),
-        None => Vec::new(),
+/// What a reader waits for: its `closed` promise, if script read it, and its pending read promises.
+struct Waiting<'s, E: Eng> {
+    closed: Option<Local<'s>>,
+    reads: Vec<Traced<E::Raw>>,
+}
+
+fn take_waiting<'s, E: Eng>(s: &mut Sc<'s, E>, r: Option<&mut Rdr<E>>) -> Waiting<'s, E> {
+    match r {
+        Some(r) => Waiting { closed: r.closed.as_ref().map(|p| s.traced(p)), reads: r.reads.drain(..).collect() },
+        None => Waiting { closed: None, reads: Vec::new() },
     }
 }
 
-/// `ClearAlgorithms`, then `ReadableStreamClose`, then settle the pending reads with `done`.
-fn finish_close<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, ctl: E::Obj) -> Res<'s, ()> {
-    let reads = {
-        let mut st = d.streams.st.borrow_mut();
-        let Some(c) = st.ctls.get_mut(&ctl) else { return Ok(()) };
-        clear_algorithms(s, c);
-        let strm = oid::<E>(&c.stream);
-        close_stream(&mut st, strm)
-    };
-    for p in reads {
-        let (p, u) = (s.traced(&p), s.undefined());
+/// Make the stream closed and take what its reader waits for.
+fn close_stream<'s, E: Eng>(s: &mut Sc<'s, E>, st: &mut State<E>, stream: E::Obj) -> Waiting<'s, E> {
+    let Some(strm) = st.streams.get_mut(&stream) else { return take_waiting(s, None) };
+    strm.st = St::Closed;
+    let rid = strm.reader.as_ref().map(oid::<E>);
+    take_waiting(s, rid.and_then(|r| st.readers.get_mut(&r)))
+}
+
+/// The stream ended: `closed` resolves first, then each pending read gives `done`.
+fn settle_end<'s, E: Eng>(s: &mut Sc<'s, E>, w: Waiting<'s, E>) -> Res<'s, ()> {
+    let u = s.undefined();
+    if let Some(p) = w.closed {
+        s.resolve_promise(p, u)?;
+    }
+    for p in w.reads {
+        let p = s.traced(&p);
         resolve_with::<E>(s, p, u, true)?;
     }
     Ok(())
 }
 
+/// `ClearAlgorithms`, then `ReadableStreamClose`, then settle the pending reads with `done`.
+fn finish_close<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, ctl: E::Obj) -> Res<'s, ()> {
+    let w = {
+        let mut st = d.streams.st.borrow_mut();
+        let Some(c) = st.ctls.get_mut(&ctl) else { return Ok(()) };
+        clear_algorithms(s, c);
+        let strm = oid::<E>(&c.stream);
+        close_stream(s, &mut st, strm)
+    };
+    settle_end(s, w)
+}
+
 /// `ReadableStreamDefaultControllerError`.
 fn controller_error<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, ctl: E::Obj, e: Local<'s>) -> Res<'s, ()> {
-    let reads = {
+    let w = {
         let mut st = d.streams.st.borrow_mut();
         let Some(c) = st.ctls.get(&ctl) else { return Ok(()) };
         let sid = oid::<E>(&c.stream);
@@ -431,12 +453,12 @@ fn controller_error<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, ctl: E::Obj, e: L
         let strm = st.streams.get_mut(&sid).expect("checked");
         strm.st = St::Errored(s.trace_ref(e));
         let rid = strm.reader.as_ref().map(oid::<E>);
-        match rid.and_then(|r| st.readers.get_mut(&r)) {
-            Some(r) => r.reads.drain(..).collect::<Vec<_>>(),
-            None => Vec::new(),
-        }
+        take_waiting(s, rid.and_then(|r| st.readers.get_mut(&r)))
     };
-    for p in reads {
+    if let Some(p) = w.closed {
+        s.reject_promise(p, e)?;
+    }
+    for p in w.reads {
         let p = s.traced(&p);
         s.reject_promise(p, e)?;
     }
@@ -448,7 +470,7 @@ fn cancel_stream<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, stream: E::Obj, reas
     enum C<'s, E: Eng> {
         Closed,
         Errored(Local<'s>),
-        Go { cancel: Local<'s>, source: Local<'s>, reads: Vec<Traced<E::Raw>> },
+        Go { cancel: Local<'s>, source: Local<'s>, waiting: Waiting<'s, E> },
     }
     let c: C<'s, E> = {
         let mut st = d.streams.st.borrow_mut();
@@ -461,12 +483,12 @@ fn cancel_stream<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, stream: E::Obj, reas
             Some((St::Errored(e), _)) => C::Errored(s.traced(e)),
             Some((St::Readable, ctl)) => {
                 let ctl = oid::<E>(ctl);
-                let reads = close_stream(&mut st, stream);
+                let waiting = close_stream(s, &mut st, stream);
                 reset_queue(&mut st, ctl);
                 let c = st.ctls.get_mut(&ctl).expect("a stream has a controller");
                 let (cancel, source) = (s.traced(&c.cancel), s.traced(&c.source));
                 clear_algorithms(s, c);
-                C::Go { cancel, source, reads }
+                C::Go { cancel, source, waiting }
             }
         }
     };
@@ -477,11 +499,8 @@ fn cancel_stream<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, stream: E::Obj, reas
             s.resolve_promise(p, u)?
         }
         C::Errored(e) => s.reject_promise(p, e)?,
-        C::Go { cancel, source, reads } => {
-            for r in reads {
-                let (r, u) = (s.traced(&r), s.undefined());
-                resolve_with::<E>(s, r, u, true)?;
-            }
+        C::Go { cancel, source, waiting } => {
+            settle_end(s, waiting)?;
             let r = if s.type_of(cancel) == Type::Undefined { Ok(s.undefined()) } else { invoke(d, s, cancel, source, reason)? };
             let f = fns(d);
             let (co, ce) = (d.obj_local(s, f.cancel_ok), d.obj_local(s, f.cancel_err));
@@ -717,7 +736,7 @@ pub(crate) fn get_reader<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<
         let sl = d.obj_local(s, strm);
         let (stream_edge, reader_edge) = (s.trace_ref(sl), s.trace_ref(rl));
         let mut st = d.streams.st.borrow_mut();
-        st.readers.insert(r, Rdr { key, stream: Some(stream_edge), reads: VecDeque::new() });
+        st.readers.insert(r, Rdr { key, stream: Some(stream_edge), reads: VecDeque::new(), closed: None });
         if let Some(x) = st.streams.get_mut(&strm) {
             x.reader = Some(reader_edge);
         }
@@ -835,17 +854,26 @@ pub(crate) fn reader_cancel<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Loc
 pub(crate) fn release<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     enter(d, s, |s| {
         let Some(rdr) = is_reader(d, obj_id::<E>(s, this)) else { return crate::browser_fetch::reader_release(d, s, this, a) };
-        let reads = {
+        let w = {
             let mut st = d.streams.st.borrow_mut();
-            let Some(r) = st.readers.get_mut(&rdr) else { return Ok(s.undefined()) };
+            let State { streams, readers, .. } = &mut *st;
+            let Some(r) = readers.get_mut(&rdr) else { return Ok(s.undefined()) };
             let Some(sid) = r.stream.take().map(|x| oid::<E>(&x)) else { return Ok(s.undefined()) };
-            let reads: Vec<Traced<E::Raw>> = r.reads.drain(..).collect();
-            if let Some(x) = st.streams.get_mut(&sid) {
+            let strm = streams.get_mut(&sid);
+            // A settled `closed` stays as it is: the next read of the property makes a new, rejected promise.
+            if !strm.as_ref().is_some_and(|x| matches!(x.st, St::Readable)) {
+                r.closed = None;
+            }
+            if let Some(x) = strm {
                 x.reader = None;
             }
-            reads
+            take_waiting(s, Some(r))
         };
-        for p in reads {
+        if let Some(p) = w.closed {
+            let e = type_value::<E>(s, RELEASED)?;
+            s.reject_promise(p, e)?;
+        }
+        for p in w.reads {
             let p = s.traced(&p);
             let e = type_value::<E>(s, "Reader was released")?;
             s.reject_promise(p, e)?;
@@ -1023,16 +1051,48 @@ fn ctl_desired_size<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, 
     })
 }
 
-fn gate_closed<'s, E: Eng>(_: &Dom<E>, _: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
-    Err(unsupp("ReadableStreamDefaultReader.closed"))
+/// The reason of `closed` after `releaseLock`.
+pub(crate) const RELEASED: &str = "This readable stream reader has been released and cannot be used to monitor the stream's state";
+
+/// A new promise that never counts as an unhandled rejection (`[[PromiseIsHandled]]` is true for `closed` in the standard).
+pub(crate) fn handled_promise<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Local<'s>> {
+    let p = s.new_promise()?;
+    // `error_reaction` with no controller as `this` does nothing.
+    let noop = d.obj_local(s, fns(d).start_err);
+    s.promise_then(p, noop, noop)?;
+    Ok(p)
 }
 
 pub(crate) fn reader_closed<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     enter(d, s, |s| {
-        if is_reader(d, obj_id::<E>(s, this)).is_some() {
-            return gate_closed(d, s, this, a);
+        let Some(rdr) = is_reader(d, obj_id::<E>(s, this)) else { return crate::browser_fetch::reader_closed(d, s, this, a) };
+        if let Some(p) = d.streams.st.borrow().readers.get(&rdr).and_then(|r| r.closed.as_ref()) {
+            return Ok(s.traced(p));
         }
-        crate::browser_fetch::gate_reader_closed(d, s, this, a)
+        let p = handled_promise(d, s)?;
+        // `None`: the stream is open. `Some(None)`: the reader is released.
+        let end = {
+            let mut st = d.streams.st.borrow_mut();
+            let State { streams, readers, .. } = &mut *st;
+            let r = readers.get_mut(&rdr).expect("checked");
+            r.closed = Some(s.trace_ref(p));
+            match r.stream.as_ref().and_then(|x| streams.get(&oid::<E>(x))).map(|x| &x.st) {
+                Some(St::Readable) => None,
+                Some(St::Closed) => Some(Some(Ok(s.undefined()))),
+                Some(St::Errored(e)) => Some(Some(Err(s.traced(e)))),
+                None => Some(None),
+            }
+        };
+        match end {
+            None => {}
+            Some(Some(Ok(u))) => s.resolve_promise(p, u)?,
+            Some(Some(Err(e))) => s.reject_promise(p, e)?,
+            Some(None) => {
+                let e = type_value::<E>(s, RELEASED)?;
+                s.reject_promise(p, e)?
+            }
+        }
+        Ok(p)
     })
 }
 
