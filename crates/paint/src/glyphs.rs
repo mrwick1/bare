@@ -36,7 +36,13 @@ static SERIF_BOLD: &[u8] = include_bytes!("../../../data/fonts/NotoSerif-Bold-su
 static ARABIC: &[u8] = include_bytes!("../../../data/fonts/NotoSansArabic-subset.ttf");
 
 /// The face of a glyph: 0 Mono regular, 1 Mono bold, 2 symbols, 3 Arabic, 4 Sans regular, 5 Sans bold, 6 Serif regular, 7 Serif bold, 8 Malayalam regular, 9 Malayalam bold.
-pub type FaceId = u8;
+///
+/// A web face is `WEB + n` for the instance number `n` of the page (`bare_layout::web`). The cache key has 9 bits for it (4 bits at 4 and
+/// 5 bits at 27), so `web::MAX_INSTANCES` fit.
+pub type FaceId = u16;
+
+/// The first face id of a web instance.
+pub const WEB: FaceId = 16;
 
 /// How many places a glyph can take between two pixels. Skia uses 4 as well.
 pub const SUBPIXELS: f32 = 4.0;
@@ -120,18 +126,44 @@ pub struct Glyphs {
     masks: Vec<u8>,
     /// `SLANT` while text with `font-style: italic` is drawn, else 0. It is a part of the key of a mask.
     slant: u64,
+    /// `HEAVY` while a face with no bold is drawn heavier. It is a part of the key of a mask.
+    bold: u64,
     /// How bright the text is, 0 to 7, at `INK`. It is a part of the key of a mask.
     ink: u64,
+    /// The set of web instances that the masks are of (`bare_layout::web::generation`).
+    web: u32,
 }
 
 /// The bit of the key of a mask that is slanted.
-const SLANT: u64 = 1 << 24;
+const SLANT: u64 = 1 << 2;
+/// The bit of the key of a mask that is emboldened.
+const HEAVY: u64 = 1 << 3;
 /// Where the brightness of the text is in the key of a mask: three bits.
-const INK: u32 = 25;
+const INK: u32 = 24;
 /// How far a slanted letter leans: a quarter of its height, as Chrome does for a face with no italic.
 pub const LEAN: f32 = 0.25;
 
 impl Glyphs {
+    /// Are the next letters slanted?
+    pub fn leaning(&self) -> bool {
+        self.slant != 0
+    }
+
+    /// Before text of a web face: the masks of another set of faces go, as the numbers of the instances start again with each set.
+    pub fn web_faces(&mut self) {
+        let now = bare_layout::web::generation();
+        if self.web != now {
+            self.web = now;
+            self.entries.clear();
+            self.masks.clear();
+        }
+    }
+
+    /// Draw the next letters with a heavier outline, or not (`synthetic_bold`).
+    pub fn embolden(&mut self, on: bool) {
+        self.bold = if on { HEAVY } else { 0 };
+    }
+
     /// Draw the next letters slanted, or not. The faces have no italic.
     pub fn lean(&mut self, on: bool) {
         self.slant = if on { SLANT } else { 0 };
@@ -152,7 +184,9 @@ impl Glyphs {
             faces: [Face::new(REGULAR), Face::new(BOLD), Face::new(SYMBOLS)],
             sans: [Face::new(SANS_REGULAR), Face::new(SANS_BOLD)],
             slant: 0,
+            bold: 0,
             ink: 0,
+            web: 0,
             entries: HashMap::default(), masks: Vec::new() }
     }
 
@@ -171,6 +205,7 @@ impl Glyphs {
     /// The glyph 0 is the "missing" glyph: no face has an outline for it.
     pub fn glyph(&self, face: bare_layout::font::Face, c: char) -> (FaceId, u16) {
         use bare_layout::font::Face as F;
+        let face = face.built_in();
         let main: FaceId = match face {
             F::Mono => 0,
             F::MonoBold => 1,
@@ -178,6 +213,7 @@ impl Glyphs {
             F::SansBold => 5,
             F::Serif => 6,
             F::SerifBold => 7,
+            _ => 4,
         };
         let font = self.font(main);
         let id = match c as usize {
@@ -212,7 +248,7 @@ impl Glyphs {
 
     /// The mask of a glyph at `size` pixels and a place `sub` quarters of a pixel right of a whole pixel. Made on the first call.
     pub fn get(&mut self, face: FaceId, id: u16, size: f32, sub: u8) -> Entry {
-        let key = (size.to_bits() as u64) << 32 | (id as u64) << 8 | (face as u64) << 4 | sub as u64 | self.slant | self.ink;
+        let key = (size.to_bits() as u64) << 32 | (face as u64 >> 4) << 27 | (id as u64) << 8 | (face as u64 & 15) << 4 | sub as u64 | self.slant | self.bold | self.ink;
         if let Some(&e) = self.entries.get(&key) {
             return e;
         }
@@ -226,6 +262,9 @@ impl Glyphs {
     }
 
     fn fill(&mut self, face: FaceId, id: u16, size: f32, sub: u8) -> Entry {
+        if face >= WEB {
+            return self.fill_web(face - WEB, id, size, sub);
+        }
         // Not `self.font(face)`: that would borrow all of `self`, and `masks` changes below.
         let face = match face {
             3 => arabic_face(),
@@ -288,6 +327,76 @@ impl Glyphs {
             *c = table[*c as usize];
         }
         Entry { at, w: w as u16, h: h as u16, left: x0 as i16, top: y0 as i16 }
+    }
+
+    /// The mask of a glyph of the web instance `n`, filled as a built-in glyph is (`analytic::fill`). The file is read from the set of the
+    /// page on each miss: `FontRef` borrows it, and the parse reads only the table directory, so no copy of a file of up to 16 MiB is kept here.
+    fn fill_web(&mut self, n: FaceId, id: u16, size: f32, sub: u8) -> Entry {
+        let at = self.masks.len() as u32;
+        let empty = Entry { at, w: 0, h: 0, left: 0, top: 0 };
+        let (slant, bold) = (self.slant != 0, self.bold != 0);
+        let table = contrast((self.ink >> INK) as usize);
+        let masks = &mut self.masks;
+        bare_layout::web::instance_of(n, |inst, bytes| {
+            use ab_glyph::VariableFont;
+            let Ok(mut font) = FontRef::try_from_slice(bytes) else { return empty };
+            for (tag, v) in &inst.coords {
+                font.set_variation(tag, *v);
+            }
+            let Some(upem) = font.units_per_em() else { return empty };
+            let Some(outline) = font.outline(GlyphId(id)) else { return empty };
+            let k = bare_layout::font::lu(size) * inst.adjust / upem;
+            let to = |p: ab_glyph::Point| (((p.x * k * 64.0).round()) / 64.0, -((p.y * k * 64.0).round()) / 64.0);
+            let base: Vec<Seg> = outline.curves.iter().map(|c| match *c {
+                OutlineCurve::Line(a, b) => Seg::Line(to(a), to(b)),
+                OutlineCurve::Quad(a, b, c) => Seg::Quad(to(a), to(b), to(c)),
+                OutlineCurve::Cubic(a, b, c, d) => Seg::Cubic(to(a), to(b), to(c), to(d)),
+            }).collect();
+            // Skia grows the outline by `extra` / 2 on each side: `extra` is 1/32 of the size up to 9 px and 1/24 from 36 px. The copies
+            // of the outline that are moved by that much, and drawn over each other, make the heavier outline.
+            let r = if bold { size * (1.0 / 32.0 + (size.clamp(9.0, 36.0) - 9.0) / 27.0 * (1.0 / 24.0 - 1.0 / 32.0)) / 2.0 } else { 0.0 };
+            let d = r * 0.7;
+            let shifts: &[(f32, f32)] = if bold { &[(0.0, 0.0), (-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r), (-d, -d), (d, -d), (-d, d), (d, d)] } else { &[(0.0, 0.0)] };
+            let lean = if slant { LEAN } else { 0.0 };
+            let dx = sub as f32 / SUBPIXELS;
+            let copies: Vec<Vec<Seg>> = shifts.iter().map(|&(sx, sy)| {
+                let mut segs = base.clone();
+                segs.iter_mut().for_each(|s| s.each(|p| *p = (p.0 + dx + sx - p.1 * lean, p.1 + sy)));
+                segs
+            }).collect();
+            let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for c in &copies {
+                if let Some(c) = analytic::bounds(c) {
+                    b = [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[2]), b[3].max(c[3])];
+                }
+            }
+            if b[0] > b[2] {
+                return empty;
+            }
+            let [x0, y0, x1, y1] = b;
+            let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+            if w > analytic::MAX_SIDE || h > analytic::MAX_SIDE || w * h > 1 << 20 {
+                return empty;
+            }
+            masks.resize(masks.len() + w * h, 0);
+            let mask = &mut masks[at as usize..];
+            let mut part = vec![0u8; if copies.len() > 1 { w * h } else { 0 }];
+            for mut segs in copies {
+                segs.iter_mut().for_each(|s| s.each(|p| *p = (p.0 - x0, p.1 - y0)));
+                if part.is_empty() {
+                    analytic::fill(&segs, mask, w, h);
+                } else {
+                    part.fill(0);
+                    analytic::fill(&segs, &mut part, w, h);
+                    mask.iter_mut().zip(&part).for_each(|(m, p)| *m = (*m).max(*p));
+                }
+            }
+            for c in mask.iter_mut() {
+                *c = table[*c as usize];
+            }
+            Entry { at, w: w as u16, h: h as u16, left: x0 as i16, top: y0 as i16 }
+        })
+        .unwrap_or(empty)
     }
 
     pub fn mask(&self, e: Entry) -> &[u8] {

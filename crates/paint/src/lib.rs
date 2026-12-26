@@ -52,7 +52,7 @@ use bare_layout::scroll::Areas;
 use std::collections::HashMap;
 use canvas::{Canvas, IRect};
 use display::{DisplayList, Item};
-use glyphs::{FaceId, Glyphs, SUBPIXELS};
+use glyphs::{FaceId, Glyphs, SUBPIXELS, WEB};
 
 /// How far the page and its scroll containers are scrolled, in CSS pixels (the offset of the top left corner of the content).
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -512,6 +512,9 @@ fn moved(s: &canvas::Shape, (dx, dy): (i32, i32)) -> canvas::Shape {
 #[allow(clippy::too_many_arguments)]
 pub fn text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, x: f32, baseline: i32, size: f32, color: u32, face: Face, spacing: (f32, f32), run: &str) {
     glyphs.color(color);
+    if let Some(chain) = face.chain() {
+        return web_text(canvas, glyphs, clip, (x, baseline), size, color, chain, spacing, run);
+    }
     // A run with no spacing (nearly all of them) takes the loop that has no spacing in it.
     if spacing == (0.0, 0.0) {
         letters::<false>(canvas, glyphs, clip, x, baseline, size, color, face, spacing, run);
@@ -569,6 +572,71 @@ fn letters<const SPACED: bool>(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: I
         let (face_id, id) = glyphs.glyph(face, c);
         glyph(canvas, glyphs, clip, (at, baseline), size, color, face_id, id);
     }
+}
+
+/// Draw a run of a style that names a web family. The run is cut where the face changes (`bare_layout::web::run_list`): a run of a web face is
+/// shaped again here, and drawn from its glyph list, with the kerning and the ligatures that layout measured. A run of the built-in face goes
+/// through `letters`. Only a run that reaches the clip is shaped.
+#[allow(clippy::too_many_arguments)]
+#[cold]
+fn web_text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (x, baseline): (f32, i32), size: f32, color: u32, chain: u16, spacing: (f32, f32), run: &str) {
+    use bare_layout::web::{self, Pick};
+    if (baseline as f32 + size * 0.4) < clip.y0 as f32 || (baseline as f32 - size * 1.2) > clip.y1 as f32 {
+        return;
+    }
+    glyphs.web_faces();
+    let built = font::Face::web(chain).built_in();
+    let (letter, word) = spacing;
+    let mut at = x;
+    let mut shaped = Vec::new();
+    let was_slanted = glyphs.leaning();
+    for (range, pick) in web::run_list(chain, run) {
+        if at > clip.x1 as f32 {
+            break;
+        }
+        let part = &run[range.clone()];
+        let w = web::run_width(chain, run, range, pick) as f32 * size / 1000.0 + font::extra(part, spacing);
+        match pick {
+            Pick::Built => letters_from(canvas, glyphs, clip, at, baseline, size, color, built, spacing, part),
+            Pick::Web(n) => {
+                shaped.clear();
+                let Some((upem, adjust, italic, bold)) = web::instance_of(n, |i, _| (i.tables.upem() as f32, i.adjust, i.synthetic_italic, i.synthetic_bold)) else { continue };
+                if web::glyphs_of(n, part, &mut shaped) {
+                    glyphs.lean(was_slanted && italic);
+                    glyphs.embolden(bold);
+                    let k = size * adjust / upem;
+                    let (mut extra, mut last) = (0.0, usize::MAX);
+                    for g in &shaped {
+                        let c = part[g.cluster as usize..].chars().next().unwrap_or(' ');
+                        if c < ' ' {
+                            continue;
+                        }
+                        let pen = at + g.x as f32 * k + extra;
+                        if g.cluster as usize != last {
+                            last = g.cluster as usize;
+                            extra += letter;
+                            if c == ' ' || c == '\u{a0}' {
+                                extra += word;
+                            }
+                        }
+                        if c == ' ' || pen > clip.x1 as f32 {
+                            continue;
+                        }
+                        glyph(canvas, glyphs, clip, (pen, baseline - (g.y as f32 * k).round() as i32), size, color, WEB + n, g.id);
+                    }
+                    glyphs.lean(was_slanted);
+                    glyphs.embolden(false);
+                }
+            }
+        }
+        at += w;
+    }
+}
+
+/// `text` for a run of a built-in face that starts at `x`.
+#[allow(clippy::too_many_arguments)]
+fn letters_from(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, x: f32, baseline: i32, size: f32, color: u32, face: Face, spacing: (f32, f32), run: &str) {
+    text(canvas, glyphs, clip, x, baseline, size, color, face, spacing, run);
 }
 
 /// Draw one glyph with its pen at `at` (x) on the baseline (y).

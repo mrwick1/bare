@@ -225,7 +225,7 @@ fn texts<'a, E: Eng>(d: &'a Decl, charge: Charge<E>) -> F<Texts<'a>, E> {
         return Err(Fail::Unsupported("a style shorthand that the engine no longer reads"));
     }
     let want: Vec<&Declared> = out.iter().filter(|x| !(d.mask & bit(x.property)).is_empty()).collect();
-    if has_var(&d.value) || d.value.to_ascii_lowercase().contains("light-dark(") {
+    if has_var(&d.value) || (d.value.contains('(') && d.value.to_ascii_lowercase().contains("light-dark(")) {
         return Ok(want.iter().map(|x| (x.property, Some(Cow::Borrowed("")))).collect());
     }
     // The candidates: each top-level piece, and each run of pieces between `/` (`span 3` in `2 / span 3`).
@@ -701,6 +701,10 @@ pub(crate) fn serialize<E: Eng>(list: &[Decl], lim: Lim, s: &mut String, charge:
 #[cfg(test)]
 #[path = "browser_style_pending_tests.rs"]
 mod pending_reduction;
+
+#[cfg(test)]
+#[path = "browser_style_light_dark_tests.rs"]
+mod light_dark;
 
 #[cfg(test)]
 mod modern_colors {

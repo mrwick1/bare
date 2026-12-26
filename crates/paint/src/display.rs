@@ -506,6 +506,14 @@ pub(crate) fn tree_order<T>(doc: &Document, tree: &Tree, frags: &[Fragment], v: 
     });
 }
 
+/// Put the boxes with a `z-index` of a context (`v`) in the order of painting: by `z-index`, and in tree order for the same one.
+pub(crate) fn z_order<T>(doc: &Document, tree: &Tree, frags: &[Fragment], v: &mut [T], key: impl Fn(&T) -> (i32, usize)) {
+    v.sort_by_key(&key);
+    for same in v.chunk_by_mut(|a, b| key(a).0 == key(b).0) {
+        tree_order(doc, tree, frags, same, |t| key(t).1);
+    }
+}
+
 /// After `tree_order`: how many boxes right after `v[k]` are fixed boxes inside the tree of `v[k]`. Layout puts the fragment of a
 /// fixed box under the root, not under its parent, so its context would paint after the whole of that parent, over a later
 /// positioned box inside it. The parent adopts these boxes and paints them in tree order with its own, as Ladybird does
@@ -920,15 +928,32 @@ impl<'a> Builder<'a> {
         }
         self.list.positioned.extend(mine);
         let end = self.list.positioned.len();
-        tree_order(self.doc, &self.tree, self.frags, &mut self.list.positioned[positioned..end], |&j| j as usize);
-        let mut k = positioned;
-        while k < end {
-            let n = adopted(self.doc, &self.tree, self.frags, &self.list.positioned[positioned..end], k - positioned, |&j| j as usize);
-            self.list.adopted = self.list.positioned[k + 1..k + 1 + n].to_vec();
-            self.context(self.list.positioned[k] as usize);
-            k += 1 + n;
+        // A box that makes no stacking context (a float, or a positioned box with `z-index: auto`) does not hold its positioned
+        // descendants (with `z-index` auto or 0): they belong to the context of its nearest stacking ancestor, and paint there in
+        // tree order with its own, over an earlier positioned sibling such as a `::before` overlay (CSS 2.1, Appendix E, step 8).
+        // So this box leaves them in `positioned` for that ancestor to drain, as the ones with another `z-index` already wait in
+        // `hoist`. A box that clips or paints as one unit (an inline-block) keeps them: it draws its inside as a whole.
+        let unit = matches!(self.tree.kind(f.node), Kind::Atomic) || self.item(f.node);
+        let bubble = i > 0 && !sc && clip.is_none() && !unit;
+        if !bubble {
+            tree_order(self.doc, &self.tree, self.frags, &mut self.list.positioned[positioned..end], |&j| j as usize);
+            let mut k = positioned;
+            let mut end = end;
+            while k < end {
+                let n = adopted(self.doc, &self.tree, self.frags, &self.list.positioned[positioned..end], k - positioned, |&j| j as usize);
+                self.list.adopted = self.list.positioned[k + 1..k + 1 + n].to_vec();
+                self.context(self.list.positioned[k] as usize);
+                k += 1 + n;
+                // A box that waits here can bubble up positioned descendants of its own (a `z-index: auto` box inside it). They are
+                // its descendants, so they sort after it; put the ones still to paint back in tree order so a later sibling stays over them.
+                let grown = self.list.positioned.len();
+                if grown != end {
+                    tree_order(self.doc, &self.tree, self.frags, &mut self.list.positioned[k..grown], |&j| j as usize);
+                    end = grown;
+                }
+            }
+            self.list.positioned.truncate(positioned);
         }
-        self.list.positioned.truncate(positioned);
         if sc {
             self.hoisted(hoist, inside, depth_here);
         }
@@ -1006,7 +1031,7 @@ impl<'a> Builder<'a> {
         if end == hoist {
             return;
         }
-        self.list.hoist[hoist..].sort_by_key(|h| (h.z, h.frag));
+        z_order(self.doc, &self.tree, self.frags, &mut self.list.hoist[hoist..], |h| (h.z, h.frag as usize));
         let negative = self.list.hoist[hoist..].partition_point(|h| h.z < 0) + hoist;
         let before = self.list.items.len();
         for k in hoist..end {

@@ -16,7 +16,7 @@
 //! letter is 0. Adding whole numbers has no rounding error, so a line of 1,000 letters is exactly the sum of its letters.
 //! Pixels come at the end: `px(units)`.
 
-use crate::{advances, shape};
+use crate::{advances, shape, web};
 use bare_css::cascade::ComputedStyle;
 use bare_css::values::{Keyword, Property, Value};
 
@@ -28,29 +28,70 @@ pub const LETTER: Units = 600;
 /// The width of a wide letter. The fonts have none: the browser takes it from another font, and those are 1 em wide.
 pub const WIDE: Units = 1000;
 
-/// The face that measures and draws the text of an element: `font-family` and `font-weight` choose it.
+/// The face that measures and draws the text of an element: `font-family` and `font-weight` choose it. A number, so that a copy, a compare
+/// and a `match` stay as cheap as for an enum of one byte: 0 to 6 are the built-in faces, and `WEB` and more name a chain of web faces
+/// (`web.rs`). The letters that no web face has are drawn by the built-in face of the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Face {
+pub struct Face(u16);
+
+#[allow(non_upper_case_globals)]
+impl Face {
     /// Noto Sans Regular: any family that is not a monospace one, and the initial value.
-    Sans,
+    pub const Sans: Face = Face(0);
     /// Noto Sans Bold: the same, with `font-weight` 550 or more, as Chrome does for a font of the system (paint chooses bold in the same way).
-    SansBold,
+    pub const SansBold: Face = Face(1);
     /// Noto Sans Mono Regular: `monospace` and the common monospace names.
-    Mono,
+    pub const Mono: Face = Face(2);
     /// Noto Sans Mono Bold. It has the same advance as the Regular one, so layout treats the two alike. Paint draws the bold glyphs.
-    MonoBold,
+    pub const MonoBold: Face = Face(3);
     /// Noto Serif Regular: `serif` and the common serif names.
-    Serif,
+    pub const Serif: Face = Face(4);
     /// Noto Serif Bold: the same, with `font-weight` 600 or more.
-    SerifBold,
+    pub const SerifBold: Face = Face(5);
     /// Only in layout: letters that stand one below the other (`text-orientation: upright`). Each takes the height of a line.
-    Upright,
+    pub const Upright: Face = Face(6);
+    /// The first number of a web chain.
+    const WEB: u16 = 16;
+    /// The most chains a page can have.
+    pub const MAX_CHAINS: usize = (u16::MAX - Face::WEB) as usize;
+
+    /// The face of the chain `n`.
+    pub fn web(n: u16) -> Face {
+        Face(n + Face::WEB)
+    }
+
+    /// The number of the chain of a web face.
+    #[inline(always)]
+    pub fn chain(self) -> Option<u16> {
+        if self.0 >= Face::WEB { Some(self.0 - Face::WEB) } else { None }
+    }
 }
 
 impl Face {
+    #[inline(always)]
     pub fn of(style: &ComputedStyle) -> Face {
+        // The test comes before any read of the style: with no web font, what is left has no call, so a caller that does not use the face
+        // does not pay for it.
+        if web::any() {
+            return Face::of_web(style);
+        }
+        Face::built_with(style, style.get(Property::FontFamily))
+    }
+
+    /// `of` while some page has web fonts. Only a list of names (`Value::Number`) can name a web family.
+    #[cold]
+    #[inline(never)]
+    fn of_web(style: &ComputedStyle) -> Face {
+        let family = style.get(Property::FontFamily);
+        let built = Face::built_with(style, family);
+        if matches!(family, Value::Number(_)) && web::active() { web::face_of(style, built).unwrap_or(built) } else { built }
+    }
+
+    /// The built-in face for a style with this `font-family`.
+    #[inline(always)]
+    fn built_with(style: &ComputedStyle, family: Value) -> Face {
         let bold = matches!(style.get(Property::FontWeight), Value::Number(w) if w >= 550.0);
-        match (bare_css::families::generic(style.get(Property::FontFamily)), bold) {
+        match (bare_css::families::generic(family), bold) {
             (Keyword::Monospace, false) => Face::Mono,
             (Keyword::Monospace, true) => Face::MonoBold,
             (Keyword::Serif, false) => Face::Serif,
@@ -61,20 +102,35 @@ impl Face {
         }
     }
 
-    pub fn is_mono(self) -> bool {
-        matches!(self, Face::Mono | Face::MonoBold)
+    /// The built-in face that draws the letters that a web face does not have.
+    pub fn built_in(self) -> Face {
+        if let Some(c) = self.chain() { web::builtin(c) } else { self }
     }
 
+    #[inline(always)]
+    pub fn is_mono(self) -> bool {
+        match self {
+            Face::Mono | Face::MonoBold => true,
+            f => f.chain().is_some_and(|c| web::builtin(c).is_mono()),
+        }
+    }
+
+    #[inline(always)]
     pub fn is_bold(self) -> bool {
-        matches!(self, Face::MonoBold | Face::SansBold | Face::SerifBold)
+        match self {
+            Face::MonoBold | Face::SansBold | Face::SerifBold => true,
+            f => f.chain().is_some_and(|c| web::builtin(c).is_bold()),
+        }
     }
 
     /// The width of a space. A tab goes to the next stop of 8 of them.
     pub fn space(self) -> Units {
         if self == Face::Upright {
             STANDING
-        } else if self.is_mono() {
+        } else if matches!(self, Face::Mono | Face::MonoBold) {
             LETTER
+        } else if let Some(c) = self.chain() {
+            web::space(c)
         } else {
             260
             // In Noto Sans and Noto Serif, Regular and Bold alike (the test `advances_by_face` checks it).
@@ -83,6 +139,12 @@ impl Face {
 
     /// The advances of the letters 0 to 127.
     pub(crate) fn ascii(self) -> &'static [u16; 128] {
+        self.built_in().ascii_built()
+    }
+
+    /// `ascii` of a built-in face.
+    #[inline(always)]
+    pub(crate) fn ascii_built(self) -> &'static [u16; 128] {
         match self {
             Face::Mono | Face::MonoBold => &[LETTER as u16; 128],
             Face::SansBold => &advances::BOLD_ASCII,
@@ -122,11 +184,30 @@ impl PartialEq for Metrics {
 impl Metrics {
     /// The metrics for a font size in pixels. Noto Sans, Noto Sans Mono and Noto Serif alike: ascent 1069 and descent 293 for 1000 units.
     /// Chrome rounds the ascent and the descent to whole pixels (`SimpleFontData`), so we do too.
+    #[inline(always)]
     pub fn new(size: f32, face: Face) -> Metrics {
         let size = size.clamp(0.0, MAX_SIZE);
-        Metrics { size, face, ascent: round(size * 1.069), descent: round(size * 0.293) }
+        let (ascent, descent) = if let Some(c) = face.chain() { Metrics::web(size, c) } else { Metrics::built(size) };
+        Metrics { size, face, ascent, descent }
     }
 
+    #[inline(always)]
+    fn built(size: f32) -> (f32, f32) {
+        (round(size * 1.069), round(size * 0.293))
+    }
+
+    /// The ascent and the descent of a web face. A pair comes back in registers. A `Metrics` would come back in memory, and then each caller
+    /// of `new` and `of` would work out all fields, also the ones that it does not use.
+    #[cold]
+    #[inline(never)]
+    fn web(size: f32, chain: u16) -> (f32, f32) {
+        let Some((a, d, g)) = web::line_numbers(chain) else { return Metrics::built(size) };
+        let (a, d, g) = (round(size * a), round(size * d), round(size * g));
+        let above = (g / 2.0).floor();
+        (a + above, d + g - above)
+    }
+
+    #[inline(always)]
     pub fn of(style: &ComputedStyle) -> Metrics {
         Metrics::new(style.px(Property::FontSize), Face::of(style))
     }
@@ -149,7 +230,7 @@ impl Metrics {
         ((round(self.size * 0.536 * 64.0) as i32) / 2) as f32 / 64.0
     }
 
-    /// The height of a line for `line-height: normal`: the ascent and the descent (the font has no extra gap).
+    /// The height of a line for `line-height: normal`: the ascent and the descent. A web font's `lineGap` is in them, half above and the rest below, as Blink adds leading.
     pub fn normal_line_height(&self) -> f32 {
         self.ascent + self.descent
     }
@@ -209,6 +290,15 @@ pub fn lu_up(px: f32) -> f32 {
 /// Noto Sans has the letters of its table. The others have the width that they have in Noto Sans Mono: 0.6 em, 0 or 1 em. (Paint draws the
 /// arrows, math signs and shapes that Noto Sans lacks with the Noto Sans Mono glyph.)
 pub fn width_of(face: Face, c: char) -> Units {
+    if let Some(chain) = face.chain() {
+        return web::width_of(chain, c);
+    }
+    built_width_of(face, c)
+}
+
+/// `width_of` for a built-in face: a loop over the letters of one run calls this, and tests for a web face once, outside.
+#[inline(never)]
+pub(crate) fn built_width_of(face: Face, c: char) -> Units {
     if face == Face::Upright {
         return if has_width(c) { STANDING } else { 0 };
     }
@@ -225,9 +315,10 @@ const MALAYALAM: Units = Units::MAX;
 #[inline(always)]
 fn raw_width_of(face: Face, c: char) -> Units {
     let cp = c as u32;
-    if !face.is_mono() {
+    // The callers have sent a web face to `web` already.
+    if !matches!(face, Face::Mono | Face::MonoBold) {
         if cp < 0x80 {
-            return face.ascii()[cp as usize] as Units;
+            return face.ascii_built()[cp as usize] as Units;
         }
         let table: &[(u32, u16)] = match face {
             Face::SansBold => &advances::BOLD,
@@ -277,6 +368,9 @@ fn is_wide(cp: u32) -> bool {
 
 /// The width of a piece of text with no spaces. Plain ASCII is the fast case.
 pub fn width(face: Face, text: &str) -> Units {
+    if let Some(chain) = face.chain() {
+        return web::width(chain, text);
+    }
     if text.is_ascii() {
         return ascii_width(face, text.as_bytes());
     }
@@ -306,7 +400,14 @@ fn malayalam_width_of(face: Face, c: char) -> Units {
 /// cluster, and the others 0. A loop that adds up the widths of letters uses this, so that it agrees with `width` and with paint.
 pub fn widths(face: Face, text: &str) -> impl Iterator<Item = (char, Units)> + '_ {
     let mut cluster = 0;
+    // A web face gives its letters from the shaper at once. The others have none of this.
+    let web = if let Some(chain) = face.chain() { web::widths(chain, text) } else { Vec::new() };
+    let mut web = web.into_iter();
+    let is_web = face.chain().is_some();
     text.char_indices().map(move |(i, c)| {
+        if is_web {
+            return web.next().unwrap_or((c, 0));
+        }
         if i < cluster {
             return (c, 0);
         }
@@ -320,6 +421,9 @@ pub fn widths(face: Face, text: &str) -> impl Iterator<Item = (char, Units)> + '
 
 /// The width of ASCII text: one byte is one letter.
 pub fn ascii_width(face: Face, text: &[u8]) -> Units {
+    if let Some(chain) = face.chain() {
+        return web::width(chain, std::str::from_utf8(text).unwrap_or_default());
+    }
     if face.is_mono() {
         return (text.len() as Units).saturating_mul(LETTER);
     }

@@ -1140,12 +1140,12 @@ impl Parts {
                 Token::Percentage(v) => Part::Percent(v),
                 Token::Dimension { value, unit, .. } => length(value, &unit).map_or(Part::Bad, Part::Length),
                 Token::Delim('/') => Part::Slash,
+                Token::Function(name) if color::is_function(&name) && crate::modern_color::plain(tokens.rest()) => color::parse_function(&name, &mut tokens).map_or(Part::Bad, Part::Color),
                 Token::Function(name) if crate::modern_color::starts(&name, tokens.rest()) => match crate::modern_color::read(&name, &mut tokens) {
                     None => Part::Bad,
                     Some(expr) if !expr.dependent() => Part::Color(expr.resolve(Color::BLACK)),
                     Some(expr) => { let i = side.deferred.len() as u32; side.deferred.push(Deferred::Color(expr)); Part::ColorExpr(i) }
                 },
-                Token::Function(name) if color::is_function(&name) => color::parse_function(&name, &mut tokens).map_or(Part::Bad, Part::Color),
                 Token::Function(name) if calc::is_calc(&name) || calc::is_math(&name) => read_calc(&name, &mut tokens, &mut side.calcs),
                 Token::Function(name) => picture_function(&name, &mut tokens, side),
                 Token::Url(address) => Part::Url(crate::urls::intern(address.trim())),

@@ -106,7 +106,7 @@ impl Hints {
             }
         };
         // These values align the blocks in the element too, not only its text. `middle` does it for a `div` and not for a cell, as in Chrome.
-        let divs = self.divs.contains(&Some(name));
+        let divs = self.align.is_some() && self.divs.contains(&Some(name));
         let align = |out: &mut String, v: Option<&str>| {
             if let Some(v) = v {
                 match v.to_ascii_lowercase().as_str() {

@@ -257,7 +257,7 @@ fn complex_matches(doc: &Document, el: NodeId, c: &Complex) -> bool {
 /// `:lang()` and `:dir()`: the nearest `lang`, on `el` or above it, is one of the languages. `list` is `[lang]` and a `[lang|=en i]` for each one.
 #[cold]
 fn nearest_matches(doc: &Document, el: NodeId, list: &[Simple]) -> bool {
-    std::iter::successors(Some(el), |&n| doc.parent(n).or_else(|| doc.shadow_host(n))).find(|&n| simple_matches(doc, n, &list[0])).is_some_and(|n| list[1..].iter().any(|s| simple_matches(doc, n, s)))
+    std::iter::successors(Some(el), |&n| doc.parent(n).or_else(|| doc.shadow_host(n))).find(|&n| compound_match(doc, n, &list[..1])).is_some_and(|n| list[1..].chunks(1).any(|s| compound_match(doc, n, s)))
 }
 
 #[cold]
