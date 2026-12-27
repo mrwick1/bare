@@ -2115,12 +2115,17 @@ impl<'a> Builder<'a> {
     fn control_text(&mut self, f: &Fragment, style: &ComputedStyle, c: Control) {
         let a = self.tree.controls;
         let get = |name: Option<_>| name.and_then(|at| self.doc.attr(f.node, at)).unwrap_or("");
-        let m = Metrics::of(style);
-        let faint = || match self.tree.styles.generated(f.node, bare_css::selector::PLACEHOLDER) {
+        let mut m = Metrics::of(style);
+        let part = self.tree.styles.generated(f.node, bare_css::selector::PLACEHOLDER);
+        let mut own = style;
+        let faint = || match part {
             Some(s) => (argb(s.color(Property::TextColor)), s.get(Property::Opacity)),
             None => (0xff75_7575, Value::Number(1.0)),
         };
-        let ghost = |text: &str| {
+        let mut ghost = |text: &str| {
+            if let Some(s) = part {
+                (own, m) = (s, Metrics::of(s));
+            }
             let (color, share) = faint();
             let share = if let Value::Number(n) = share { n.clamp(0.0, 1.0) } else { 1.0 };
             (text.to_string(), (color & 0xff_ffff) | ((((color >> 24) as f32) * share).round() as u32) << 24)
@@ -2180,12 +2185,22 @@ impl<'a> Builder<'a> {
             Control::Select if style.get(Property::Direction) == Value::Keyword(Keyword::Rtl) => (w - width).max(0.0),
             _ => 0.0,
         };
-        let baseline = snap(f.rect.y + t + if c == Control::TextArea { m.ascent } else { controls::baseline(&self.tree, f.node, h) });
-        let at = self.list.text.len() as u32;
-        self.list.text.push_str(&value);
-        let len = value.len() as u32;
-        self.list.items.push(Item::PushClip(content));
-        self.list.items.push(Item::Text { x, baseline, size: m.size, color, at, len, face: m.face });
+        // The line of a field can be taller than the content box: the padding shows it too.
+        let clip = if c == Control::Field { let p = padding_box(f, style); IRect { y0: p.y0, y1: p.y1, ..content } } else { content };
+        self.list.items.push(Item::PushClip(clip));
+        let mut line = |part: &str, y: f32| {
+            let at = self.list.text.len() as u32;
+            self.list.text.push_str(part);
+            self.list.items.push(Item::Text { x, baseline: snap(f.rect.y + t + y), size: m.size, color, at, len: part.len() as u32, face: m.face });
+        };
+        if c == Control::TextArea {
+            let tall = m.line_height(own);
+            for (i, l) in controls::wrap(&value, w, &m).iter().enumerate() {
+                line(&value[l.from..l.to], i as f32 * tall + controls::leading(&m, tall) + m.ascent);
+            }
+        } else {
+            line(&value, controls::baseline(&self.tree, f.node, h));
+        }
         self.list.items.push(Item::PopClip);
     }
 

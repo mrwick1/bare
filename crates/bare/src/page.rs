@@ -32,7 +32,7 @@ use crate::browser_ui::{Frame, KeyInput, Mods, Pointer, UiOutcome};
 use bare_css::cascade::Change;
 use bare_css::values::Property;
 use bare_html::dom::{Document, NodeId};
-use bare_layout::controls::{Vline, offset_at, wrap, x_of};
+use bare_layout::controls::{self, Vline, offset_at, wrap, x_of};
 use bare_layout::font::Metrics;
 use bare_layout::fragment::{Fragment, Kind};
 use bare_paint::canvas::{Canvas, IRect};
@@ -229,7 +229,7 @@ impl Field {
         let c = self.clip;
         let px = |v: i32| (v as f32 * s).round() as i32;
         let m = Metrics { size: self.m.size * s, ascent: self.m.ascent * s, descent: self.m.descent * s, ..self.m };
-        Field { x: self.x * s, baseline: px(self.baseline), clip: IRect { x0: px(c.x0), y0: px(c.y0), x1: px(c.x1), y1: px(c.y1) }, m, scroll: self.scroll * s, w: self.w * s, h: self.h * s, text: self.text.clone(), ..*self }
+        Field { x: self.x * s, baseline: px(self.baseline), clip: IRect { x0: px(c.x0), y0: px(c.y0), x1: px(c.x1), y1: px(c.y1) }, m, scroll: self.scroll * s, w: self.w * s, h: self.h * s, rest: self.rest * s, line: self.line * s, lead: self.lead * s, text: self.text.clone(), ..*self }
     }
 }
 
@@ -251,12 +251,23 @@ struct Field {
     /// The size of the content box (a textarea: without the scrollbar that layout reserves).
     w: f32,
     h: f32,
+    /// A textarea: what `baseline` lost when it was cut to a whole pixel, the height of a line, and the room in it above the letters.
+    rest: f32,
+    line: f32,
+    lead: f32,
+}
+
+impl Field {
+    /// The top of the first line of a textarea.
+    fn top(&self) -> f32 {
+        self.baseline as f32 + self.rest - self.m.ascent - self.lead
+    }
 }
 
 /// How far a textarea is scrolled, after its caret may have moved: from the scroll `top` and the caret `seen` last, the new pair. The caret
 /// `end` comes into view if it is not the one seen last, and the scroll stays inside the text.
 fn reveal(f: &Field, end: Option<u32>, (mut top, seen): (f32, u32)) -> (f32, u32) {
-    let (lines, lh) = (wrap(&f.text, f.w, &f.m), f.m.normal_line_height());
+    let (lines, lh) = (wrap(&f.text, f.w, &f.m), f.line);
     if let Some(e) = end.filter(|&e| e != seen) {
         let i = line_of(&lines, e) as f32;
         if i * lh < top {
@@ -287,18 +298,23 @@ fn field(f: &Frame, doc: &Document, n: NodeId, frag: &Fragment, text: &str, focu
     let w = (frag.rect.w - px(Property::BorderLeftWidth) - px(Property::BorderRightWidth) - px(Property::PaddingLeft) - px(Property::PaddingRight)).max(0.0);
     let y0 = frag.rect.y + px(Property::BorderTopWidth) + px(Property::PaddingTop);
     let h = (frag.rect.h - px(Property::BorderTopWidth) - px(Property::BorderBottomWidth) - px(Property::PaddingTop) - px(Property::PaddingBottom)).max(0.0);
-    let line = m.normal_line_height();
     let area = doc.is_html(n, "textarea");
+    let line = m.line_height(style);
+    let lead = controls::leading(&m, line);
     // The scrollbar of a textarea takes room inside its box: the text wraps before it.
     let (w, h) = match f.areas.get(n).filter(|_| area) {
         Some(a) => (w - (a.pad.w - a.client().0), h - (a.pad.h - a.client().1)),
         None => (w, h),
     };
-    let baseline = if area { (y0 + m.ascent - top).round() as i32 } else { (y0 + (h - line) / 2.0 + m.ascent).round() as i32 };
+    let baseline = if area { (y0 + lead + m.ascent - top).floor() } else { (y0 + controls::field_baseline(&m, style, h)).round() };
+    let rest = if area { y0 + lead + m.ascent - top - baseline } else { 0.0 };
+    let baseline = baseline as i32;
     let shown = if !area && input_kind(doc, n) == "password" { "•".repeat(text.chars().count()) } else { text.to_string() };
     let scroll = focus_end.filter(|_| !area).map_or(0.0, |e| (x_of(&shown, e, &m) - w + 1.0).max(0.0));
-    let clip = IRect { x0: x.floor() as i32, y0: y0.floor() as i32, x1: (x + w).ceil() as i32, y1: (y0 + h).ceil() as i32 };
-    Some(Field { x, baseline, clip, m, color: argb(style.color(Property::TextColor)), caret: bare_paint::display::caret_color(style), text: shown, scroll, area, w, h })
+    // The line of an `<input>` can be taller than the content box: the padding shows it too.
+    let (above, below) = if area { (0.0, 0.0) } else { (px(Property::PaddingTop), px(Property::PaddingBottom)) };
+    let clip = IRect { x0: x.floor() as i32, y0: (y0 - above).floor() as i32, x1: (x + w).ceil() as i32, y1: (y0 + h + below).ceil() as i32 };
+    Some(Field { x, baseline, clip, m, color: argb(style.color(Property::TextColor)), caret: bare_paint::display::caret_color(style), text: shown, scroll, area, w, h, rest, line, lead })
 }
 
 /// Move the geometry of field `n` to where it is drawn now: the page and the scroll containers around it have offsets, and
@@ -342,7 +358,7 @@ pub(crate) fn caret_in<E: Eng>(b: &mut Browser<E>, fr: &Frame, n: NodeId, x: f64
     if f.area {
         // The visual line under the pointer (the last one for a point below the text), then the offset inside it.
         let lines = wrap(&f.text, f.w, &f.m);
-        let line = ((y as f32 - (f.baseline as f32 - f.m.ascent)) / f.m.normal_line_height()).floor().max(0.0) as usize;
+        let line = ((y as f32 - f.top()) / f.line).floor().max(0.0) as usize;
         return Some(lines[line.min(lines.len() - 1)].stop(&f.text, x as f32 - f.x, &f.m));
     }
     Some(offset_at(&f.text, x as f32 - f.x + f.scroll, &f.m))
@@ -356,15 +372,13 @@ pub(crate) fn point_in<E: Eng>(b: &mut Browser<E>, fr: &Frame, n: NodeId, at: u3
     let doc = doc.borrow();
     let mut f = field(fr, &doc, n, box_of(fr, n)?, &value, focus_end, top)?;
     place(fr, &doc, &b.scroll(), n, &mut f);
-    let top = f.baseline as f32 - f.m.ascent;
-    let lh = f.m.normal_line_height();
     if f.area {
         let lines = wrap(&f.text, f.w, &f.m);
         let i = line_of(&lines, at);
         let l = &lines[i];
-        return Some(((f.x + x_of(&f.text[l.from..l.to], at.saturating_sub(l.start), &f.m)) as f64, (top + (i as f32 + 0.5) * lh) as f64));
+        return Some(((f.x + x_of(&f.text[l.from..l.to], at.saturating_sub(l.start), &f.m)) as f64, (f.top() + (i as f32 + 0.5) * f.line) as f64));
     }
-    Some(((f.x - f.scroll + x_of(&f.text, at, &f.m)) as f64, (top + lh / 2.0) as f64))
+    Some(((f.x - f.scroll + x_of(&f.text, at, &f.m)) as f64, (f.baseline as f32 - f.m.ascent + f.m.normal_line_height() / 2.0) as f64))
 }
 
 /// The caret offset that `key` (Up, Down, Home or End) gives in textarea `n`, from the visual lines, on the layout `fr`. Up and Down keep
@@ -396,7 +410,7 @@ pub(crate) fn area_max<E: Eng>(b: &mut Browser<E>, fr: &Frame, n: NodeId) -> Opt
     let doc = b.document();
     let doc = doc.borrow();
     let f = field(fr, &doc, n, box_of(fr, n)?, &value, None, 0.0).filter(|f| f.area)?;
-    Some((wrap(&f.text, f.w, &f.m).len() as f32 * f.m.normal_line_height() - f.h).max(0.0).ceil())
+    Some((wrap(&f.text, f.w, &f.m).len() as f32 * f.line - f.h).max(0.0).ceil())
 }
 
 impl Page {
@@ -1689,7 +1703,7 @@ impl Page {
         let lines = wrap(&f.text, f.w, &f.m);
         let caret = sel.filter(|s| s.0 == s.1).map(|s| line_of(&lines, s.0));
         for (i, l) in lines.iter().enumerate() {
-            let baseline = f.baseline + (i as f32 * line).round() as i32;
+            let baseline = f.baseline + (f.rest + i as f32 * f.line).round() as i32;
             let top = (baseline as f32 - f.m.ascent).round() as i32;
             // A line that is above or below the box is not drawn.
             if top + line as i32 <= f.clip.y0 || top >= f.clip.y1 {
