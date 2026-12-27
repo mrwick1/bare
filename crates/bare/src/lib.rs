@@ -186,7 +186,15 @@ mod browser_click_layout_tests;
 #[cfg(test)]
 mod browser_layout_damage_tests;
 #[cfg(test)]
+mod browser_frame_damage_tests;
+#[cfg(test)]
+mod browser_frame_picture_tests;
+#[cfg(test)]
 mod browser_css_five_tests;
+#[cfg(test)]
+mod browser_tab_scan_tests;
+#[cfg(test)]
+mod browser_select_change_tests;
 #[cfg(test)]
 mod browser_idtab_tests;
 mod browser_dataset;
@@ -215,6 +223,8 @@ mod browser_web_filelist_tests;
 mod browser_web_upload_types_tests;
 #[cfg(test)]
 mod browser_attr_tests;
+#[cfg(test)]
+mod browser_id_index_tests;
 #[cfg(test)]
 mod browser_nodelist_tests;
 #[cfg(test)]

@@ -8,9 +8,9 @@ use crate::page::{Page, Source};
 use bare_html::tree;
 use bare_window::{App, Event, Mods};
 
-const NO: Mods = Mods { shift: false, ctrl: false, alt: false, meta: false };
+pub(crate) const NO: Mods = Mods { shift: false, ctrl: false, alt: false, meta: false };
 
-fn page(html: &str) -> Page {
+pub(crate) fn page(html: &str) -> Page {
     let mut b = Browser::new(tree::parse(html), BrowserLimits::default(), EvalLimits { max_steps: 2_000_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
     // The same start in every page: two pages that start at the time of their own birth show a running animation at other values.
     b.use_virtual_clock_at(100_000.0).expect("clock");
@@ -19,12 +19,12 @@ fn page(html: &str) -> Page {
     Page::new(Source::Browser(Box::new(b.into())), (400, 300))
 }
 
-fn js(p: &mut Page, src: &str) -> String {
+pub(crate) fn js(p: &mut Page, src: &str) -> String {
     try_js(p, src).unwrap_or_else(|e| panic!("{src}: {e}"))
 }
 
 /// `Err` when the engine stops the script with a limit of its own (`Limit(...)`): the page is out of what it may do, which is not a layout error.
-fn try_js(p: &mut Page, src: &str) -> Result<String, String> {
+pub(crate) fn try_js(p: &mut Page, src: &str) -> Result<String, String> {
     let b = p.browser().unwrap();
     let v = b.run_script(&format!("(function () {{ try {{ return String({src}) }} catch (e) {{ return 'ERR ' + e + ' ' + e.stack }} }})()")).map_err(|e| format!("{e:?}"))?;
     let out = b.it.display(v);
@@ -36,17 +36,17 @@ fn restyles(p: &mut Page) -> u64 {
     p.browser().unwrap().computed_stats().restyles
 }
 
-fn layouts(p: &mut Page) -> u64 {
+pub(crate) fn layouts(p: &mut Page) -> u64 {
     p.browser().unwrap().geometry_stats().layouts
 }
 
 /// Forget the layout and the cascade of the reads: the next read makes both from nothing.
-fn fresh(p: &mut Page) {
+pub(crate) fn fresh(p: &mut Page) {
     p.browser().unwrap().dom.forget_reads();
 }
 
 /// Every kind of layout that the cache has to keep right. Classes `a` to `q` change the boxes or only the paint.
-const CSS: &str = "
+pub(crate) const CSS: &str = "
 body { margin: 0; font: 14px/18px sans-serif }
 .a { width: 50px } .b { color: #c00; background: #eee } .c { opacity: .5 } .d { transform: rotate(20deg) translate(3px, 2px) } .e { display: none }
 .f { position: relative; top: 4px; left: 3px } .g { padding: 5px; border: 2px solid #000 } .h { float: left; width: 30px } .i { overflow: auto; height: 30px }
@@ -76,12 +76,12 @@ ol { counter-reset: n } ol li::before { counter-increment: n; content: counter(n
 ";
 
 /// A `:has()` that is not at the subject of its compound makes each class change restyle the whole page: a page without it restyles in place.
-const HAS: &str = "div:has(.a) > span { color: #00c }";
+pub(crate) const HAS: &str = "div:has(.a) > span { color: #00c }";
 
 /// With a `::first-line` rule a change of color counts as a layout change (`browser_computed.rs`): a page with one never keeps its layout after a style change.
-const FIRST_LINE: &str = "#b1::first-line { font-size: 18px }";
+pub(crate) const FIRST_LINE: &str = "#b1::first-line { font-size: 18px }";
 
-const BODY: &str = "
+pub(crate) const BODY: &str = "
 <div id=b1 class=blk>text <span id=s1>inline <b id=s2>bold</b></span> more text that goes on for a while to wrap<br>second</div>
 <div id=f1><div id=f2>a</div><div id=f3>bb bb</div><div id=f4>c</div></div>
 <div id=g1><div id=g2>1</div><div id=g3>2</div><div id=g4>3</div></div>
@@ -105,7 +105,7 @@ const BODY: &str = "
 ";
 
 /// Edits and reads, in the page. `E(op, i, k)` edits the element `i` of those with an `id`; `S()` reads every box and some points.
-const LIB: &str = r#"
+pub(crate) const LIB: &str = r#"
 var CL = ['', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'ba', 'bb', 'bc', 'an', 'tr', 'tr a', 'tr t'];
 var ST = [['color', '#00f'], ['opacity', '.4'], ['width', '37px'], ['height', '33px'], ['transform', 'rotate(30deg)'], ['display', 'none'], ['display', 'block'], ['position', 'relative'],
   ['--w', '55px'], ['margin-left', '9px'], ['visibility', 'hidden'], ['overflow', 'hidden'], ['float', 'left'], ['font-size', '19px'], ['background', '#abc'], ['z-index', '2'],
@@ -220,7 +220,7 @@ function S() {
 }
 "#;
 
-fn rng(seed: u64) -> impl FnMut(u64) -> u64 {
+pub(crate) fn rng(seed: u64) -> impl FnMut(u64) -> u64 {
     let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     move |n| {
         s ^= s << 13;
@@ -242,7 +242,7 @@ fn check(p: &mut Page, what: &str, edit: &str) {
     }
 }
 
-fn lib_page(extra_css: &str) -> Page {
+pub(crate) fn lib_page(extra_css: &str) -> Page {
     let mut p = page(&format!("<!doctype html><style>{CSS}{extra_css}</style>{BODY}"));
     p.browser().unwrap().run_script(LIB).expect("lib");
     fresh(&mut p);
@@ -250,11 +250,11 @@ fn lib_page(extra_css: &str) -> Page {
     p
 }
 
-fn bitmap(w: u32, h: u32) -> bare_html::dom::Bitmap {
+pub(crate) fn bitmap(w: u32, h: u32) -> bare_html::dom::Bitmap {
     (w, h, bare_html::dom::Pixels::from(vec![0xff00_00ff; (w * h) as usize]))
 }
 
-fn by_id(p: &mut Page, id: &str) -> bare_html::dom::NodeId {
+pub(crate) fn by_id(p: &mut Page, id: &str) -> bare_html::dom::NodeId {
     let doc = p.browser().unwrap().document();
     let doc = doc.borrow();
     let want = doc.find_atom("id").expect("id");
@@ -269,10 +269,10 @@ fn by_id(p: &mut Page, id: &str) -> bare_html::dom::NodeId {
 }
 
 /// The number of kinds of edit: `0..=21` run in the page (`E`), the others here.
-const KINDS: u64 = 29;
+pub(crate) const KINDS: u64 = 29;
 
 /// One edit of kind `op`. The kinds `22..` are the ones that come from the host: a resize, a picture that arrives, the clock, the pointer.
-fn edit(p: &mut Page, op: u64, i: u64, k: u64) {
+pub(crate) fn edit(p: &mut Page, op: u64, i: u64, k: u64) {
     match op {
         0..=21 => drop(try_js(p, &format!("E({op}, {i}, {k})"))),
         22 => {
@@ -447,13 +447,13 @@ fn a_kept_layout_after_edits_that_move_no_box() {
     assert_eq!(layouts(&mut p) - before, 0);
 }
 
-fn rows(n: usize, css: &str, more: &str) -> Page {
+pub(crate) fn rows(n: usize, css: &str, more: &str) -> Page {
     let list: String = (0..n).map(|i| format!("<div class=r id=r{i}>row {i} <span>text</span></div>")).collect();
     page(&format!("<!doctype html><style>body {{ margin: 0 }} .r {{ height: 20px }} .sz {{ height: 30px }} {css}</style><div id=u>{list}</div>{more}"))
 }
 
 /// Edit the row 7, then read a size, as UI code does. Gives the layouts that the edit made.
-fn made(p: &mut Page, edit: &str) -> u64 {
+pub(crate) fn made(p: &mut Page, edit: &str) -> u64 {
     js(p, "document.getElementById('u').offsetHeight");
     let before = layouts(p);
     js(p, &format!("(function () {{ var e = document.getElementById('r7'); {edit}; return document.getElementById('u').offsetHeight }})()"));
@@ -595,7 +595,7 @@ fn a_kept_layout_after_a_state_of_the_user() {
 }
 
 /// Write what a run by hand did to the file that `DAMAGE_OUT` names.
-fn report(line: &str) {
+pub(crate) fn report(line: &str) {
     if let Ok(path) = std::env::var("DAMAGE_OUT") {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("report");

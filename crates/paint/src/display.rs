@@ -109,6 +109,9 @@ pub enum Item {
     /// They are drawn as usual into a bitmap of `r` (page pixels), and the bitmap goes back on the canvas under the matrix `DisplayList::mats[at]`.
     PushTransform { r: IRect, at: u32, len: u32 },
     PopTransform,
+    /// The `len` items after this one, up to the matching `PopSlide`, move by a part of a pixel, half a pixel at most (`slide.rs`).
+    PushSlide { x: f32, y: f32, len: u32 },
+    PopSlide,
     /// The `len` items after this one, up to the matching `PopEffect`, go on the canvas through `DisplayList::effects[at]` (`effect.rs`): a filter, a
     /// clip path, masks, a blend mode. `r` holds all that they paint, in page pixels.
     PushEffect { r: IRect, at: u32, len: u32 },
@@ -373,8 +376,8 @@ impl DisplayList {
 }
 
 /// The fragments for paint on a page where a box starts its content on a whole pixel, as in Chrome: a box with paint containment, and a
-/// box that a transform moves by a part of a pixel. The fraction of the place of the box goes away. The move stays in x, and in y it goes to
-/// the nearest pixel, because text stands on a whole pixel before the move and after it. `None`: no fragment moves.
+/// box that a transform moves by a part of a pixel. The fraction of the place of the box goes away, and the move goes to the nearest pixel:
+/// `Item::PushSlide` has the rest of it. `None`: no fragment moves.
 #[cold]
 fn whole_places(styles: &Styles, layout: &Layout, contained: bool) -> Option<Vec<Fragment>> {
     let mut out: Option<Vec<Fragment>> = None;
@@ -388,7 +391,7 @@ fn whole_places(styles: &Styles, layout: &Layout, contained: bool) -> Option<Vec
         let (x, y) = slide.map_or((0.0, 0.0), |s| (s.dx, s.dy));
         // A box inside another one has moved with it.
         let at = out.as_ref().map_or(f.rect, |o| o[i].rect);
-        let (dx, dy) = ((at.x - x).round() + x - at.x, (at.y - y).round() + (y + 0.5).floor() - at.y);
+        let (dx, dy) = ((at.x - x).round() + (x + 0.5).floor() - at.x, (at.y - y).round() + (y + 0.5).floor() - at.y);
         if (dx, dy) != (0.0, 0.0) {
             for g in &mut out.get_or_insert_with(|| layout.fragments.clone())[i..f.end as usize] {
                 g.rect.x += dx;
@@ -718,7 +721,19 @@ impl<'a> Builder<'a> {
         if self.ext.is_some() && (fixed || sticky.is_some()) {
             self.view = ALL;
         }
+        let slide = if self.lay.slides.is_empty() { None } else { self.lay.slides.binary_search_by_key(&(i as u32), |s| s.frag).ok().map(|k| self.lay.slides[k]) };
+        let at = self.list.items.len();
+        if let Some(s) = slide {
+            self.list.items.push(Item::PushSlide { x: s.dx - (s.dx + 0.5).floor(), y: s.dy - (s.dy + 0.5).floor(), len: 0 });
+        }
         self.context_in(i);
+        if slide.is_some() {
+            let n = (self.list.items.len() - at - 1) as u32;
+            if let Item::PushSlide { len, .. } = &mut self.list.items[at] {
+                *len = n;
+            }
+            self.list.items.push(Item::PopSlide);
+        }
         self.view = saved;
         if sticky.is_some() {
             self.list.items.push(Item::PopSticky);
@@ -1470,6 +1485,13 @@ impl<'a> Builder<'a> {
             }
             return;
         }
+        // One line all around, for a box that a transform moves by a part of a pixel: the sides share the pixels of the corners.
+        if !self.lay.slides.is_empty() && [td, rd, bd, ld] == [Dash::Solid; 4] && [rc, bc, lc] == [tc; 3] && [right, bottom, left] == [top; 3] && tc >> 24 != 0 {
+            let outer = Shape::square(b);
+            let shape = self.list.shapes.len() as u32;
+            self.list.shapes.extend([outer, outer.inset(top, right, bottom, left)]);
+            return self.push(line, Item::Ring { shape, color: tc });
+        }
         let (y0, y1) = (b.y0 + top, b.y1 - bottom);
         // Each side as a rectangle, or as dashes along it.
         let side = |this: &mut Self, r: IRect, horizontal: bool, width: i32, color: u32, dash: Dash| match dash {
@@ -1655,11 +1677,7 @@ impl<'a> Builder<'a> {
             Some(v) => effects::placed(self.tree.styles, v, w, h),
             None => (w / 2.0, h / 2.0),
         });
-        // The corners of the box cut its content.
-        let round = radii(self.tree.styles, style, border_box(f)).map(|s| {
-            let b = border_box(f);
-            s.inset(r.y0 - b.y0, b.x1 - r.x1, b.y1 - r.y1, r.x0 - b.x0)
-        }).filter(|s| !s.is_square());
+        let round = self.content_round(f, style, r);
         let cut = fitted != r || round.is_some();
         if cut { self.list.items.push(Item::PushClip(r)); }
         if let Some(s) = round {
@@ -1671,6 +1689,12 @@ impl<'a> Builder<'a> {
         if cut { self.list.items.push(Item::PopClip); }
     }
 
+    /// The round corners of the box, which cut its content `r`.
+    fn content_round(&self, f: &Fragment, style: &ComputedStyle, r: IRect) -> Option<Shape> {
+        let b = border_box(f);
+        radii(self.tree.styles, style, b).map(|s| s.inset(r.y0 - b.y0, b.x1 - r.x1, b.y1 - r.y1, r.x0 - b.x0)).filter(|s| !s.is_square())
+    }
+
     /// The shapes of an `<svg>`, clipped to its content box unless `overflow` is `visible`.
     fn svg(&mut self, f: &Fragment, style: &ComputedStyle) {
         let cut = style.get(Property::OverflowX) != Value::Keyword(Keyword::Visible);
@@ -1678,10 +1702,16 @@ impl<'a> Builder<'a> {
         if b.intersect(self.view).is_empty() {
             return;
         }
+        let round = if cut { self.content_round(f, style, b) } else { None };
         let (doc, styles, used, list) = (self.doc, self.tree.styles, self.page.used, &mut *self.list);
         if cut { list.items.push(Item::PushClip(b)); }
+        if let Some(s) = round {
+            list.items.push(Item::PushRound(list.shapes.len() as u32));
+            list.shapes.push(s);
+        }
         let mut open = Vec::new();
         crate::svg::draw(doc, styles, used, f.node, svg_drawn(f, style), &mut |shape| list.svg_shape(shape, b, &mut open));
+        if round.is_some() { list.items.push(Item::PopRound); }
         if cut { list.items.push(Item::PopClip); }
     }
 
