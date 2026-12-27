@@ -279,6 +279,17 @@ fn fade(color: u32, d: u32, k: u32) -> u32 {
     (two(color, d) >> 8 & 0xff_00ff) | (two(color >> 8, d >> 8) & 0xff00_ff00)
 }
 
+/// What a round clip cuts, for the rounding of the pixels on its curve.
+#[derive(Clone, Copy)]
+pub enum Rim {
+    /// Each thing by itself.
+    Each,
+    /// A picture.
+    Picture,
+    /// A layer.
+    Layer,
+}
+
 /// The color `s` of a picture over the pixel `d`, with `cov` (0 to 254) of it, as the raster pipeline of Skia rounds it.
 fn pictured(s: u32, d: u32, cov: u32) -> u32 {
     if cov == 0 {
@@ -596,7 +607,7 @@ impl<'a> Canvas<'a> {
     }
 
     fn fill_round(&mut self, s: &Shape, hole: Option<&Shape>, vis: IRect, color: u32) {
-        let Some(mut round) = Round::slid(s, hole, self.by) else {
+        let Some(mut round) = Round::placed(s, hole, self.by, self.nest) else {
             // Corners of thousands of pixels: ask each pixel.
             for y in vis.y0..vis.y1 {
                 for x in vis.x0..vis.x1 {
@@ -1003,8 +1014,8 @@ impl<'a> Canvas<'a> {
     }
 
     /// The end of a round clip: each pixel of `r` outside the shape `s` gets back the pixel that `save` kept, and a pixel on the curve
-    /// gets back the part of it that is outside. Only the corner boxes of each row are looked at. `picture`: what was drawn is one.
-    pub fn restore_outside(&mut self, r: IRect, saved: &[u32], s: &Shape, picture: bool) {
+    /// gets back the part of it that is outside. Only the corner boxes of each row are looked at.
+    pub fn restore_outside(&mut self, r: IRect, saved: &[u32], s: &Shape, rim: Rim) {
         let Some(round) = Round::slid(s, None, self.by) else { return };
         let own = round.r;
         let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
@@ -1017,7 +1028,12 @@ impl<'a> Canvas<'a> {
                 let a = if inside && x >= own.x0 && x < own.x1 { u32::from(mask[round.col(x)]) } else { 0 };
                 let (p, old) = (&mut row[(x - r.x0) as usize], saved[k * n + (x - r.x0) as usize]);
                 if a < 255 && *p != old {
-                    *p = if picture { pictured(*p, old, a) } else { cover(*p, old, a) };
+                    *p = match rim {
+                        Rim::Each => cover(*p, old, a),
+                        Rim::Picture => pictured(*p, old, a),
+                        Rim::Layer if a == 0 => old,
+                        Rim::Layer => fade(*p, old, a),
+                    };
                 }
             }
         }

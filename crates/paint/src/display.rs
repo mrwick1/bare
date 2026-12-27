@@ -102,6 +102,8 @@ pub enum Item {
     /// Draw nothing outside the round shape `DisplayList::shapes[shape]` until the matching `PopRound`: `overflow` of a box with `border-radius`.
     /// It comes inside the `PushClip` of the padding box.
     PushRound(u32),
+    /// `PushRound` for a background and the see-through border over it: Chrome draws the two in a layer, and cuts the layer once.
+    PushEdge(u32),
     PopRound,
     /// Blur what is drawn already inside `r` (`backdrop-filter: blur()`), with this standard deviation in pixels.
     Backdrop { r: IRect, sigma: f32 },
@@ -1782,7 +1784,10 @@ impl<'a> Builder<'a> {
 
     fn open_edge(&mut self, line: bool, s: Shape, edge: Bleed) {
         if edge == Bleed::Shared {
-            self.cut(line, s);
+            self.push(line, Item::PushClip(s.r));
+            let at = self.list.shapes.len() as u32;
+            self.list.shapes.push(s);
+            self.push(line, Item::PushEdge(at));
         }
     }
 
