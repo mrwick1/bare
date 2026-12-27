@@ -379,18 +379,24 @@ impl Pieces<'_> {
         match self.transform {
             Transform::None => crate::web::width_in(chain, self.text, start..end),
             Transform::Small | Transform::AllSmall => word.chars().map(|c| small_width(face, c, self.transform)).sum(),
+            // Shaped as the letters that paint draws, so with their kerning, and with the spaces next to the word.
             t => {
+                let bytes = self.text.as_bytes();
+                let mut shown = String::with_capacity(word.len() + 2);
+                shown.extend((start > 0 && bytes[start - 1] == b' ').then_some(' '));
+                let from = shown.len();
                 let mut chars = word.chars();
-                let first = match (t, self.flow.after_space) {
-                    (Transform::Upper, _) | (Transform::Capitalize, true) => chars.next().map_or(0, |c| c.to_uppercase().fold(0, |s: Units, u| s + font::width_of(face, u))),
-                    _ => 0,
-                };
-                let rest: Units = match t {
-                    Transform::Upper => chars.map(|c| c.to_uppercase().fold(0, |s: Units, u| s + font::width_of(face, u))).sum(),
-                    Transform::Lower => chars.map(|c| c.to_lowercase().fold(0, |s: Units, l| s + font::width_of(face, l))).sum(),
-                    _ => font::width(face, chars.as_str()),
-                };
-                first.saturating_add(rest)
+                if t == Transform::Capitalize && self.flow.after_space {
+                    shown.extend(chars.next().into_iter().flat_map(char::to_uppercase));
+                }
+                match t {
+                    Transform::Upper => shown.extend(chars.flat_map(char::to_uppercase)),
+                    Transform::Lower => shown.extend(chars.flat_map(char::to_lowercase)),
+                    _ => shown.push_str(chars.as_str()),
+                }
+                let to = shown.len();
+                shown.extend((bytes.get(end) == Some(&b' ')).then_some(' '));
+                crate::web::width_in(chain, &shown, from..to)
             }
         }
     }

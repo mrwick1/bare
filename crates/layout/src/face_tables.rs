@@ -11,7 +11,7 @@
 //!
 //! The API takes font bytes and coordinates. It knows nothing about documents or loading. A broken font gives a `FontError`.
 
-use crate::font::Units;
+use crate::font::{Units, FINE};
 use crate::shape::with_buffer;
 use harfrust::{Direction, Script, ShapePlan, ShaperFont};
 use std::cell::RefCell;
@@ -433,7 +433,7 @@ impl FaceTables {
 
     /// Font units to 1/1000 em, rounded, never below 0.
     pub fn units(&self, w: i32) -> Units {
-        ((w as i64 * 1000 + self.upem as i64 / 2) / self.upem as i64).max(0) as Units
+        ((w as i64 * i64::from(1000 * FINE) + self.upem as i64 / 2) / self.upem as i64).max(0) as Units
     }
 
     /// The cluster (byte offset of its first character) and the advance, in font units, of each glyph of `text`, in the order of the

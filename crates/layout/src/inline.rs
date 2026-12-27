@@ -248,7 +248,11 @@ fn spaced_pieces<const WRAPS: bool>(b: &mut Breaker<'_, '_, WRAPS>, node: NodeId
                 b.commit();
                 b.add_space(node, start, end, metrics.px(width) + font::extra_spaces(metrics.face, width, sp));
             }
-            Piece::Space { start, end, width } => b.add_text(node, start, end, metrics.px(width) + font::extra_spaces(metrics.face, width, sp)),
+            Piece::Space { start, end, width } => {
+                let w = metrics.px(width) + font::extra_spaces(metrics.face, width, sp);
+                b.add_text(node, start, end, w);
+                if ws.collapse { b.glued = Some((node, start, end, w)); }
+            }
             Piece::Tab { at } => {
                 if WRAPS { b.pending_wrap |= wrap != Wrap::Normal; }
                 let stop = font::tab(tree.style(node), &metrics, sp);
@@ -328,6 +332,8 @@ struct Breaker<'c, 'a, const WRAPS: bool> {
     /// The last space on the line, which hangs if the line ends after it: the item, the byte where the space starts,
     /// and its width.
     trail: Option<(usize, u32, f32)>,
+    /// The last space that collapses and does not wrap: its node, its bytes and its width. At the end of a line it goes too.
+    glued: Option<(NodeId, u32, u32, f32)>,
     /// The unit that waits for the next break opportunity, and its width.
     pending: Vec<Item>,
     pending_w: f32,
@@ -539,6 +545,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         x: 0.0,
         content: false,
         trail: None,
+        glued: None,
         pending: Vec::new(),
         pending_w: 0.0,
         pending_wrap: false,
@@ -611,7 +618,10 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                             b.commit();
                             b.add_space(node, start, end, px(width));
                         }
-                        Piece::Space { start, end, width } => b.add_text(node, start, end, px(width)),
+                        Piece::Space { start, end, width } => {
+                            b.add_text(node, start, end, px(width));
+                            if ws.collapse { b.glued = Some((node, start, end, px(width))); }
+                        }
                         Piece::Tab { at } => {
                             // The next tab stop: every 8 letters, or `tab-size`.
                             let stop = font::tab(style, &metrics, (0.0, 0.0));
@@ -1309,6 +1319,12 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
 
     /// The line is done: find its height and baseline, write its fragments, and start the next line.
     fn finish(&mut self) {
+        if let (Some((node, start, end, w)), None) = (self.glued, self.trail)
+            && let Some(i) = self.line.iter().rposition(|i| matches!(i, Item::Text { .. } | Item::Atomic(_)))
+            && matches!(self.line[i], Item::Text { node: n, end: e, .. } if n == node && e == end)
+        {
+            self.trail = Some((i, start, w));
+        }
         // The space at the end hangs: it is not shown, and `text-align` does not count it.
         if let Some((i, start, w)) = self.trail.take()
             && let Some(Item::Text { end, w: tw, x, .. }) = self.line.get_mut(i)

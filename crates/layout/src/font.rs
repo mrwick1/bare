@@ -23,6 +23,10 @@ use bare_css::values::{Keyword, Property, Value};
 /// A width in 1/1000 em. JS: a number, but always a whole one.
 pub type Units = u32;
 
+/// The widths of a web face or an installed face count in 1/16 of that unit: most of these fonts have 2048 units to the em, and Chrome does
+/// not round the width of a word.
+pub const FINE: Units = 16;
+
 /// The width of a letter of Noto Sans Mono: 0.6 em (600 of the 1000 units of the font). Also the width of a letter that Noto Sans lacks.
 pub const LETTER: Units = 600;
 /// The width of a wide letter. The fonts have none: the browser takes it from another font, and those are 1 em wide.
@@ -68,6 +72,12 @@ impl Face {
 }
 
 impl Face {
+    /// How many units of its widths make one em.
+    #[inline(always)]
+    pub fn per_em(self) -> f32 {
+        if self.0 >= Face::WEB { (1000 * FINE) as f32 } else { 1000.0 }
+    }
+
     #[inline(always)]
     pub fn of(style: &ComputedStyle) -> Face {
         // The test comes before any read of the style: with no web font, what is left has no call, so a caller that does not use the face
@@ -201,10 +211,17 @@ impl Metrics {
     #[cold]
     #[inline(never)]
     fn web(size: f32, chain: u16) -> (f32, f32) {
-        Metrics::of_lines(size, web::line_numbers(chain))
+        web::line_numbers(chain).map_or_else(|| Metrics::built(size), |(a, d, _)| (round(size * a), round(size * d)))
     }
 
-    /// The ascent and the descent for the line numbers of a face, in em. `None`: a built-in face.
+    /// The `lineGap` of a web face in whole pixels. Only `line-height: normal` has it: the box of an inline element does not.
+    #[cold]
+    #[inline(never)]
+    fn gap(size: f32, chain: u16) -> f32 {
+        web::line_numbers(chain).map_or(0.0, |(_, _, g)| round(size * g))
+    }
+
+    /// The room above and below the baseline of a line with `line-height: normal`, for the line numbers of a face, in em. `None`: a built-in face.
     pub(crate) fn of_lines(size: f32, lines: Option<(f32, f32, f32)>) -> (f32, f32) {
         let Some((a, d, g)) = lines else { return Metrics::built(size) };
         let (a, d, g) = (round(size * a), round(size * d), round(size * g));
@@ -225,8 +242,8 @@ impl Metrics {
     /// `px` for many pieces of text: the size is cut once.
     #[inline(always)]
     pub fn scale(&self) -> impl Fn(Units) -> f32 + Copy + use<> {
-        let size = lu(self.size);
-        move |units| units as f32 * size / 1000.0
+        let (size, em) = (lu(self.size), self.face.per_em());
+        move |units| units as f32 * size / em
     }
 
     /// Half the x-height (`0.536` em in Noto Sans Mono) as Chrome keeps it: the height in 1/64 px, rounded, and halved in
@@ -235,18 +252,19 @@ impl Metrics {
         ((round(self.size * 0.536 * 64.0) as i32) / 2) as f32 / 64.0
     }
 
-    /// The height of a line for `line-height: normal`: the ascent and the descent. A web font's `lineGap` is in them, half above and the rest below, as Blink adds leading.
+    /// The height of a line for `line-height: normal`: the ascent, the descent and the `lineGap` of a web font.
     pub fn normal_line_height(&self) -> f32 {
-        self.ascent + self.descent
+        self.ascent + self.descent + self.face.chain().map_or(0.0, |c| Metrics::gap(self.size, c))
     }
 
     /// The computed `line-height` in pixels: `normal`, a number (times the font size), or a length.
     pub fn line_height(&self, style: &ComputedStyle) -> f32 {
         let px = match style.get(Property::LineHeight) {
-            Value::Number(n) => n * self.size,
+            // As in Chrome, the size goes to the nearest 1/64 px, and the product is cut to 1/64 px.
+            Value::Number(n) => floor(round(self.size * 64.0) * n) / 64.0,
             Value::Keyword(Keyword::Normal) => self.normal_line_height(),
-            _ => style.px(Property::LineHeight),
             // The cascade turns `em` and `%` into pixels.
+            _ => round(style.px(Property::LineHeight) * 64.0) / 64.0,
         };
         px.clamp(0.0, crate::block::MAX_PX)
     }

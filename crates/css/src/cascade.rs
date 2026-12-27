@@ -521,6 +521,8 @@ pub struct RuleSet {
     registered: HashMap<Box<str>, (Option<Box<str>>, bool)>,
     /// The faces of the `@font-face` rules of the page, in the order of the sheets. A shadow sheet adds none: Chrome 159 ignores `@font-face` there.
     fonts: Vec<crate::font_face::FontFace>,
+    /// The names of `@font-feature-values`.
+    shapes: Vec<crate::font_set::Shapes>,
     /// The rules of the document (and the browser's), found by what the last compound reads.
     index: Index,
     /// The rules of each shadow tree that has any, by `NodeId::index` of its root.
@@ -856,7 +858,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), shapes: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
     }
 
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
@@ -1181,6 +1183,11 @@ impl RuleSet {
         }
     }
 
+    /// The names of the letter shapes, in the order of the sheets: `FontSet::name_shapes`.
+    pub fn font_shapes(&self) -> &[crate::font_set::Shapes] {
+        &self.shapes
+    }
+
     /// The faces of the `@font-face` rules, in the order of the sheets.
     pub fn font_faces(&self) -> &[crate::font_face::FontFace] {
         &self.fonts
@@ -1319,6 +1326,12 @@ impl RuleSet {
                 Rule::At(at) if &*at.name == "font-face" => {
                     if let (0, Origin::Author, AtBody::Declarations(ds)) = (scope, origin, &at.body) {
                         self.fonts.extend(crate::font_face::parse(ds, self.source));
+                    }
+                    continue;
+                }
+                Rule::At(at) if &*at.name == "font-feature-values" => {
+                    if let AtBody::Rules(kinds) = &at.body {
+                        self.shapes.extend(crate::font_set::shapes(at.prelude, kinds));
                     }
                     continue;
                 }

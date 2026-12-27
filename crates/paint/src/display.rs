@@ -2091,10 +2091,10 @@ fn clamped(frags: &[Fragment], i: usize, b: IRect) -> Option<(usize, i32)> {
 
 /// `text-overflow: ellipsis`: cut the run at `from` in `text` so that it and a "…" fit in `room` pixels. Nothing stays when `room` is gone.
 fn ellipsize(text: &mut String, from: usize, (room, size, face): (f32, f32, Face)) {
-    let dots = font::width_of(face, '\u{2026}') as f32 * size / 1000.0;
+    let dots = font::width_of(face, '\u{2026}') as f32 * size / face.per_em();
     let (mut used, mut cut) = (0.0, from);
     for ((i, c), (_, w)) in text[from..].char_indices().zip(font::widths(face, &text[from..])) {
-        used += w as f32 * size / 1000.0;
+        used += w as f32 * size / face.per_em();
         if used > room - dots {
             break;
         }

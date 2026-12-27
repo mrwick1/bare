@@ -343,7 +343,7 @@ fn value(mut list: Vec<Atom>, side: &mut Side) -> Value {
 /// Is the value of this property a list that a font reads? Layout picks the face of a letter from the style alone, with no table of lists, so
 /// such a list is a text of the process (`urls::intern`), and `font_list` gives it back.
 fn is_font_list(p: Property) -> bool {
-    matches!(p, Property::FontFeatureSettings | Property::FontVariationSettings | Property::FontVariantLigatures | Property::FontVariantNumeric)
+    matches!(p, Property::FontFeatureSettings | Property::FontVariationSettings | Property::FontVariantAlternates | Property::FontVariantLigatures | Property::FontVariantNumeric)
 }
 
 /// The text of the value `v` of `p`, when `p` is a property with a list for the font and `v` is a list and no keyword.

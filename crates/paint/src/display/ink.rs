@@ -313,7 +313,7 @@ impl Builder<'_> {
             if let Some(mark) = own {
                 let at = self.list.text.len() as u32;
                 self.list.text.push(mark);
-                let w = font::width_of(r.m.face, mark) as f32 * size / 1000.0;
+                let w = font::width_of(r.m.face, mark) as f32 * size / r.m.face.per_em();
                 self.list.lines.push(Item::Text { x: mid - w / 2.0, baseline: snap(y + size * 0.35), size, color, at, len: mark.len_utf8() as u32, face: r.m.face });
                 continue;
             }

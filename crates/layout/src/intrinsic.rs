@@ -179,7 +179,8 @@ pub(crate) fn lines(cx: &mut Cx, first: NodeId, last: NodeId) -> (f32, f32) {
 fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (f32, f32) {
     let tree = cx.tree;
     let (mut min, mut max) = (0.0f32, 0.0f32);
-    let (mut unit, mut line, mut hang) = (0.0f32, 0.0f32, 0.0f32);
+    // `tail`: the space at the end of `unit`, when it collapses and does not wrap. It goes at the end of a line, as `hang` does.
+    let (mut unit, mut line, mut hang, mut tail) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     // `text-indent` is on the first line.
     if tree.used & bare_css::rare::groups::FLOW != 0
         && let Some(p) = tree.box_parent(first)
@@ -228,7 +229,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                             }
                             unit += w;
                             line += w;
-                            hang = 0.0;
+                            (hang, tail) = (0.0, 0.0);
                             if let Piece::Part { .. } = piece {
                                 min = min.max(minimum(&runs, font::lu_up(unit), word_start));
                                 unit = 0.0;
@@ -241,7 +242,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                             unit = 0.0;
                             if BREAKS { runs.clear(); before = None; word_start = true; }
                             line += w;
-                            hang = w;
+                            (hang, tail) = (w, 0.0);
                         }
                         Piece::Space { start, end, width } => {
                             let w = px(width) + if spaced { font::extra_spaces(m.face, width, sp) } else { 0.0 };
@@ -251,6 +252,8 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                             }
                             unit += w;
                             line += w;
+                            tail = if ws.collapse { w } else { 0.0 };
+                            hang = tail;
                         }
                         Piece::Tab { at } => {
                             let stop = font::tab(style, &m, sp);
@@ -261,11 +264,12 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                             }
                             unit += w;
                             line += w;
+                            (hang, tail) = (0.0, 0.0);
                         }
                         Piece::Newline { .. } => {
-                            min = min.max(minimum(&runs, unit, word_start));
+                            min = min.max(minimum(&runs, unit - tail, word_start));
                             max = max.max(line - hang);
-                            (unit, line, hang) = (0.0, 0.0, 0.0);
+                            (unit, line, hang, tail) = (0.0, 0.0, 0.0, 0.0);
                             if BREAKS { runs.clear(); before = None; word_start = true; }
                         }
                     }
@@ -309,13 +313,13 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 let (a, b) = outer(cx, node);
                 min = min.max(a);
                 line += b;
-                hang = 0.0;
+                (hang, tail) = (0.0, 0.0);
                 flow.after_space = false;
             }
             Event::Break(_) | Event::Block(_) => {
-                min = min.max(minimum(&runs, unit, word_start));
+                min = min.max(minimum(&runs, unit - tail, word_start));
                 max = max.max(line - hang);
-                (unit, line, hang) = (0.0, 0.0, 0.0);
+                (unit, line, hang, tail) = (0.0, 0.0, 0.0, 0.0);
                 flow = Flow::new();
                 if BREAKS { runs.clear(); before = None; word_start = true; }
                 if let Event::Block(node) = event {
@@ -326,5 +330,5 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
             }
         }
     }
-    (font::lu_up(min.max(minimum(&runs, unit, word_start))), font::lu_up(max.max(line - hang)))
+    (font::lu_up(min.max(minimum(&runs, unit - tail, word_start))), font::lu_up(max.max(line - hang)))
 }

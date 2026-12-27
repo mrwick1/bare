@@ -593,7 +593,7 @@ fn web_text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (x, baseline)
             break;
         }
         let part = &run[range.clone()];
-        let w = web::run_width(chain, run, range, pick) as f32 * size / 1000.0 + font::extra(part, spacing);
+        let w = web::run_width(chain, run, range, pick) as f32 * size / font::Face::web(chain).per_em() + font::extra(part, spacing);
         match pick {
             Pick::Built => letters_from(canvas, glyphs, clip, at, baseline, size, color, built, spacing, part),
             Pick::Web(n) => {

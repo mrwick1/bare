@@ -108,13 +108,12 @@ pub fn of(tree: &Tree, node: NodeId) -> Option<Control> {
     None
 }
 
-/// The average letter width that Chrome uses for a font of `size` pixels, and the width of the font box.
-fn avg_width(size: f32) -> f32 {
-    (size * 0.644).round()
-}
-
-fn max_width(size: f32) -> f32 {
-    (size * 2.416).round()
+/// The average letter width that Chrome uses for a font, and the width of the font box. A width with a half pixel or more goes up to
+/// the next whole pixel, and one with less stays as it is.
+fn letter_widths(m: &Metrics) -> (f32, f32) {
+    let (average, widest) = m.face.chain().and_then(crate::web::letter_widths).unwrap_or((0.644, 2.416));
+    let average = m.size * average;
+    (average.max(average.round()), (m.size * widest).round())
 }
 
 /// A positive whole number in an attribute, or `default`.
@@ -332,8 +331,8 @@ pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
     }
     match control {
         Control::Field => {
-            let (avg, chars) = (avg_width(m.size), count(tree, node, tree.controls.size, 20) as f32);
-            Some(((chars * avg).ceil() + max_width(m.size) - avg, line))
+            let ((avg, max), chars) = (letter_widths(&m), count(tree, node, tree.controls.size, 20) as f32);
+            Some((((chars * avg).ceil() + max - avg).ceil(), line))
         }
         Control::Label => Some((text_width(&m, label(tree, node)), line)),
         // The button is as tall as a button (padding 1 and border 2, above and below).
@@ -343,12 +342,12 @@ pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
         }
         Control::Select => {
             let widest = options(tree, node).iter().map(|&o| text_width(&m, &option_text(tree, o))).fold(0.0f32, f32::max);
-            Some((widest, line))
+            Some((widest.ceil(), line))
         }
         Control::TextArea => {
             let (cols, rows) = (count(tree, node, tree.controls.cols, 20) as f32, count(tree, node, tree.controls.rows, 2) as f32);
             let bar = if matches!(tree.overflow(node).1, Keyword::Auto | Keyword::Scroll) { tree.bar(node) } else { 0.0 };
-            Some((cols * avg_width(m.size) + bar, rows * line))
+            Some(((cols * letter_widths(&m).0).ceil() + bar, rows * line))
         }
         Control::Check { .. } | Control::Button => None,
     }
@@ -361,7 +360,7 @@ pub fn baseline(tree: &Tree, node: NodeId, content_height: f32) -> f32 {
     let m = Metrics::of(style);
     let line = m.line_height(style);
     // The line box has the ascent and the descent in its middle: half of the free room is above the letters.
-    (content_height - line).max(0.0) / 2.0 + (line - m.normal_line_height()) / 2.0 + m.ascent
+    (content_height - line).max(0.0) / 2.0 + font::floor((line - (m.ascent + m.descent)) / 2.0) + m.ascent
 }
 
 #[cfg(test)]

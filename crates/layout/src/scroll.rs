@@ -203,7 +203,10 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
                     }
                     let k = out.sticky.len() as u32;
                     let rect = Rect::default();
-                    out.sticky.push(Sticky { node: f.node, frag: i as u32, parent: sticks.last().map_or(sticky::NONE, |s| s.1), scroller: open.last().filter(|o| o.1 != FIXED).map_or(sticky::NONE, |o| o.1 as u32), view: rect, rect, cb: rect, margin: [0.0; 4], inset: [None; 4] });
+                    // A box with `overflow: clip` or `contain: paint` cuts, but it does not scroll.
+                    let scrolls = |o: &&Open| o.1 == FIXED || { let (x, y) = tree.overflow(out.list[o.1].node); [x, y].iter().any(|k| !matches!(k, Keyword::Visible | Keyword::Clip)) };
+                    let scroller = open.iter().rev().find(scrolls).filter(|o| o.1 != FIXED).map_or(sticky::NONE, |o| o.1 as u32);
+                    out.sticky.push(Sticky { node: f.node, frag: i as u32, parent: sticks.last().map_or(sticky::NONE, |s| s.1), scroller, view: rect, rect, cb: rect, margin: [0.0; 4], inset: [None; 4] });
                     out.sticky_index.insert(f.node.index() as u32, k);
                     sticks.push((f.end, k));
                 }
@@ -258,6 +261,15 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
 mod tests {
     use super::*;
     use bare_css::cascade::{Origin, RuleSet, Source, UA_CSS};
+
+    #[test]
+    fn a_box_that_only_clips_is_no_scroll_container_for_a_sticky_box() {
+        for css in ["contain:paint", "overflow:clip"] {
+            let (_, a) = run(&format!("<body style='margin:0'><div style='height:100px'></div><div style='{css}'><p style='margin:0;position:sticky;top:24px'>x</p></div>"), (400.0, 300.0));
+            assert_eq!(a.sticky[0].scroller, sticky::NONE, "{css}");
+            assert_eq!(a.sticky[0].view.h, 300.0, "{css}");
+        }
+    }
 
     fn run(html: &str, vp: (f32, f32)) -> (Document, Areas) {
         let mut doc = bare_html::tree::parse(html);

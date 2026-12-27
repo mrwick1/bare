@@ -254,8 +254,9 @@ impl Page {
         if !self.fonts.rules.ptr_eq(&at) {
             // New rules (a sheet came or went). A face that is the same keeps its file. The ones on their way start again.
             let mut set = FontSet::new(rules.font_faces());
+            set.name_shapes(rules.font_shapes());
             // Most new rule sets have the faces of the last one, or none: the files, the jobs and the layout stay.
-            if set.faces().iter().map(|f| &f.face).eq(self.fonts.set.faces().iter().map(|f| &f.face)) {
+            if set.faces().iter().map(|f| &f.face).eq(self.fonts.set.faces().iter().map(|f| &f.face)) && set.shapes() == self.fonts.set.shapes() {
                 self.fonts.rules = at;
                 return true;
             }

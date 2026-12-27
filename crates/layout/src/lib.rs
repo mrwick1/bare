@@ -17,6 +17,8 @@ mod align_rest_tests;
 #[cfg(test)]
 mod chrome_sizes_tests;
 #[cfg(test)]
+mod hanging_space_tests;
+#[cfg(test)]
 mod boxes_contents_tests;
 mod breaks;
 #[cfg(test)]

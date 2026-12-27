@@ -22,7 +22,7 @@
 //! lookup for it. A style whose `font-family` is a keyword (`serif`, `monospace`, `sans-serif`) reads the registry only with installed fonts.
 
 use crate::face_tables::FaceTables;
-use crate::font::{self, Face, Units};
+use crate::font::{self, Face, Units, FINE};
 use bare_css::cascade::ComputedStyle;
 use bare_css::families;
 use bare_css::font_face::Style as Slope;
@@ -183,6 +183,9 @@ pub struct Instance {
     pub ascent: f32,
     pub descent: f32,
     pub gap: f32,
+    /// The average width of a letter and the width of the box that holds any glyph, in em. A text field takes its width from them.
+    average: f32,
+    widest: f32,
     /// `size-adjust` as a factor: it scales the advances.
     pub adjust: f32,
     /// The variation coordinates, for paint.
@@ -209,7 +212,7 @@ enum Fam {
 }
 
 /// What the rare font properties of a style ask for: `font-stretch`, `font-feature-settings`, `font-variation-settings`, `font-kerning`,
-/// `font-optical-sizing`, `font-variant-ligatures` and `font-variant-numeric`.
+/// `font-optical-sizing`, `font-variant-alternates`, `font-variant-ligatures` and `font-variant-numeric`.
 #[derive(Clone, Debug, PartialEq)]
 struct Look {
     stretch: f32,
@@ -218,6 +221,8 @@ struct Look {
     /// The features of the `font-variant-*` properties and `font-kerning`, then the ones of `font-feature-settings`, which win.
     features: Vec<([u8; 4], u32)>,
     axes: Vec<([u8; 4], f32)>,
+    /// `font-variant-alternates`. The family of a face gives its names a meaning (`FontSet::features_of`).
+    alternates: Option<Arc<str>>,
 }
 
 /// The tags and the numbers of `font-feature-settings` or `font-variation-settings`: `"tnum"`, `"ss01" 2`, `"liga" off`. An item with a
@@ -282,6 +287,7 @@ impl Look {
             },
             optical: !matches!(find(Property::FontOpticalSizing), Some(Value::Keyword(Keyword::None))),
             features,
+            alternates: list(Property::FontVariantAlternates),
             axes: axes.iter().flat_map(|l| settings(l)).collect(),
         }
     }
@@ -289,10 +295,10 @@ impl Look {
     /// The features for a font, with the ones that change nothing left out, so that the font keeps its fast tables: a feature that the font does
     /// not have, and a common one that is only turned on. `spaced`: the text has `letter-spacing`, and then Chrome joins no
     /// letters, also with `font-variant-ligatures: common-ligatures`. Only `font-feature-settings` turns them on.
-    fn features_in(&self, tt: &ttf_parser::Face, spaced: bool) -> Vec<([u8; 4], u32)> {
+    fn features_in(&self, tt: &ttf_parser::Face, spaced: bool, alternates: &[([u8; 4], u32)]) -> Vec<([u8; 4], u32)> {
         let has = |tag: &[u8; 4]| tag == b"kern" || [tt.tables().gsub, tt.tables().gpos].into_iter().flatten().any(|t| t.features.into_iter().any(|f| &f.tag.to_bytes() == tag));
         let off: &[([u8; 4], u32)] = if spaced { &[(*b"liga", 0), (*b"clig", 0)] } else { &[] };
-        let all: Vec<_> = off.iter().chain(&self.features).copied().filter(|(t, _)| has(t)).collect();
+        let all: Vec<_> = off.iter().chain(alternates).chain(&self.features).copied().filter(|(t, _)| has(t)).collect();
         const ON: [&[u8; 4]; 8] = [b"kern", b"liga", b"clig", b"calt", b"rlig", b"ccmp", b"locl", b"mark"];
         if all.iter().all(|(t, v)| *v == 1 && ON.contains(&t)) { Vec::new() } else { all }
     }
@@ -498,7 +504,7 @@ impl Registry {
         let (bytes, index) = wf.state.file()?;
         let Ok(tt) = ttf_parser::Face::parse(bytes, index) else { return None };
         let coords = coords_for(&tt, &wf.face, chain);
-        let features = chain.look.features_in(&tt, chain.plain);
+        let features = chain.look.features_in(&tt, chain.plain, &chain.look.alternates.as_ref().map_or_else(Vec::new, |l| self.set.borrow().features_of(l, &wf.face.family)));
         // The instance holds what paint needs for a request that the face cannot serve (heavier or slanted outlines), so those are in the key.
         let slanted = !matches!(chain.slope, Slope::Normal);
         let by_axis = coords.iter().any(|(t, _)| matches!(t, b"ital" | b"slnt"));
@@ -531,7 +537,11 @@ impl Registry {
             let f = &wf.face;
             let adjust = f.size_adjust / 100.0;
             let em = |v: f32, over: Option<f32>| over.map_or(v / upem, |o| o / 100.0) * adjust;
-            Some(Instance { tables, face, index, ascent: em(a, f.ascent), descent: em(-d, f.descent), gap: em(g, f.line_gap), adjust, coords: coords.clone(), synthetic_italic, synthetic_bold })
+            let average = tt.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")).and_then(|t| Some(f32::from(i16::from_be_bytes(t.get(2..4)?.try_into().ok()?))));
+            let average = average.filter(|&a| a > 0.0).unwrap_or_else(|| tt.glyph_index('x').and_then(|g| tt.glyph_hor_advance(g)).map_or(0.0, f32::from));
+            let all = tt.global_bounding_box();
+            let widest = f32::from(all.x_max) - f32::from(all.x_min);
+            Some(Instance { average: em(average, None), widest: em(widest, None), tables, face, index, ascent: em(a, f.ascent), descent: em(-d, f.descent), gap: em(g, f.line_gap), adjust, coords: coords.clone(), synthetic_italic, synthetic_bold })
         });
         let mut insts = self.insts.borrow_mut();
         let at = made.map(|m| {
@@ -704,7 +714,7 @@ impl Registry {
 
     pub(crate) fn run_width(&self, chain: u16, text: &str, range: Range<usize>, pick: Pick) -> Units {
         match pick {
-            Pick::Built => font::width(self.builtin(chain), &text[range]),
+            Pick::Built => font::width(self.builtin(chain), &text[range]).saturating_mul(FINE),
             Pick::Web(n) => {
                 let tables = self.insts.borrow()[n as usize].tables.clone();
                 // `unit_width` looks at the byte before and after the range: a space there is measured with the word. Only when this face
@@ -804,14 +814,14 @@ pub fn builtin(chain: u16) -> Face {
     with(|r| r.builtin(chain)).unwrap_or(Face::Sans)
 }
 
-/// The width of text in a chain, in 1/1000 em, with a run for each face.
+/// The width of text in a chain, in `Units` of a chain (`FINE`), with a run for each face.
 pub fn width(chain: u16, text: &str) -> Units {
     with(|r| {
         let mut sum: Units = 0;
         r.runs(chain, text, |range, pick| sum = sum.saturating_add(r.run_width(chain, text, range, pick)));
         sum
     })
-    .unwrap_or_else(|| font::width(Face::Sans, text))
+    .unwrap_or_else(|| font::width(Face::Sans, text).saturating_mul(FINE))
 }
 
 /// The width of the word `text[word]` in a chain, with the single spaces next to it in `text` (a font can kern the space).
@@ -835,11 +845,11 @@ pub fn space(chain: u16) -> Units {
     with(|r| match r.pick(chain, ' ') {
         Pick::Web(n) => {
             let t = r.insts.borrow()[n as usize].tables.clone();
-            t.space_units().map_or(260, |u| r.scaled(n, u))
+            t.space_units().map_or(260 * FINE, |u| r.scaled(n, u))
         }
-        Pick::Built => r.builtin(chain).space(),
+        Pick::Built => r.builtin(chain).space() * FINE,
     })
-    .unwrap_or(260)
+    .unwrap_or(260 * FINE)
 }
 
 /// Each letter with its width. A cluster (a ligature) gives its width to the first letter and 0 to the others. The widths of a run add
@@ -854,7 +864,7 @@ pub fn widths(chain: u16, text: &str) -> Vec<(char, Units)> {
                 let f = r.builtin(chain);
                 for (k, (c, w)) in font::widths(f, &text[range.clone()]).enumerate() {
                     let i = at.partition_point(|&o| o < range.start) + k;
-                    out[i] = (c, w);
+                    out[i] = (c, w * FINE);
                 }
             }
             Pick::Web(n) => {
@@ -867,7 +877,7 @@ pub fn widths(chain: u16, text: &str) -> Vec<(char, Units)> {
                 if !tables.clusters(run, &mut gl) {
                     for (k, c) in run.chars().enumerate() {
                         let i = at.partition_point(|&o| o < range.start) + k;
-                        out[i] = (c, font::width_of(Face::Sans, c));
+                        out[i] = (c, font::width_of(Face::Sans, c) * FINE);
                     }
                     return;
                 }
@@ -893,6 +903,12 @@ pub fn widths(chain: u16, text: &str) -> Vec<(char, Units)> {
 /// The ascent, descent and line gap of the chain in em, from its first loaded face. `None` when no face is loaded.
 pub fn line_numbers(chain: u16) -> Option<(f32, f32, f32)> {
     with(|r| r.primary(chain).map(|n| r.instance(n, |i| (i.ascent, i.descent, i.gap)))).flatten()
+}
+
+/// The average and the greatest letter width of the chain in em, from its first loaded face.
+#[cold]
+pub fn letter_widths(chain: u16) -> Option<(f32, f32)> {
+    with(|r| r.primary(chain).map(|n| r.instance(n, |i| (i.average, i.widest)))).flatten()
 }
 
 /// Call `f` with the line numbers (`line_numbers`) of each face that draws a part of `text` and is not the one that the line numbers of the
