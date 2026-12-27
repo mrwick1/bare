@@ -1175,8 +1175,8 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             self.read = (Some(parent), reach(self.cx, parent));
             self.read.1
         };
-        let (shift, root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root));
-        self.reach_in(root, above, below, shift, true);
+        let (shift, root, line) = self.open.last().map_or((0.0, NONE, true), |o| (o.shift, o.root, o.paint));
+        self.reach_in(root, above, below, shift, line);
     }
 
     /// An atomic inline goes on the line: where it sits, and how far it reaches.

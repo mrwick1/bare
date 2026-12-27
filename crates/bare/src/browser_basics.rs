@@ -10,7 +10,7 @@
 //! mode); `characterSet`, `charset` and `inputEncoding` (one getter:
 //! the `<meta charset>` or `<meta http-equiv=content-type>` in `<head>` through `bare_html::encoding`'s labels, else "UTF-8"; the
 //! `Content-Type` header is not known to the document), `contentType` "text/html", `compatMode` ("BackCompat" in quirks mode, else
-//! "BackCompat"; the tree builder keeps the doctype name only, so a legacy public id is not seen), `dir` (the `dir` of `<html>`
+//! "CSS1Compat"), `dir` (the `dir` of `<html>`
 //! lower-cased when it is `ltr`, `rtl` or `auto`, else ""; the setter writes the attribute), `lastModified` (the load time in UTC as
 //! `MM/DD/YYYY hh:mm:ss`; the `Last-Modified` header is not known to the document).
 //!

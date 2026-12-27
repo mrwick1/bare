@@ -17,7 +17,8 @@ fn case(name: &'static str, base: usize, build: fn(usize) -> Work) -> Case {
 
 /// The DOM and the styles of a page, with the browser sheet and one author sheet.
 fn styled(page: &str, sheet: &str) -> (Document, Styles) {
-    let mut doc = tree::parse(page);
+    // With a doctype, as most pages: quirks mode has other rules for lines.
+    let mut doc = tree::parse(&format!("<!doctype html>{page}"));
     let mut rules = RuleSet::new((1280.0, 800.0));
     rules.add(&mut doc, UA_CSS, Origin::UserAgent);
     rules.add(&mut doc, sheet, Origin::Author);
