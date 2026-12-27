@@ -15,7 +15,7 @@ fn a_font_that_arrives_during_a_still_loop_shows() {
             "/" => Reply::new(
                 200,
                 Some("text/html"),
-                "<!doctype html><style>@font-face{font-family:F;src:url(a.woff2)} p{font:40px F}</style><p>abab</p><script>(function f() { setTimeout(f, 1) })()</script>",
+                "<!doctype html><style>@font-face{font-family:F;src:url(a.woff2);size-adjust:200%} p{font:40px F}</style><p>abab</p><script>(function f() { setTimeout(f, 1) })()</script>",
             ),
             _ => Reply::new(200, Some("font/woff2"), FONT),
         });
@@ -26,7 +26,7 @@ fn a_font_that_arrives_during_a_still_loop_shows() {
             assert!(p.frame(&mut Control::default(), &mut out));
             out
         };
-        // The face is taken in by a tick, so this frame has the fallback font.
+        // The face is taken in by a tick, so this frame has the fallback font. The built-in font has the same letters as the file, so `size-adjust` tells them apart.
         let first = show(&mut p);
         let (mut screen, mut frames, mut after) = (first.clone(), 0, 0);
         for _ in 0..4000 {
