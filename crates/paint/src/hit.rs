@@ -290,7 +290,7 @@ impl Hit<'_> {
             }
             // A point on one of its scrollbars is the container's.
             if live && let Some((areas, _)) = self.scrolled && let Some(a) = areas.get(f.node) {
-                let bar = bare_layout::block::SCROLLBAR;
+                let bar = a.bar.width;
                 if (a.bars.0 && p.0 >= a.pad.x + a.pad.w - bar) || (a.bars.1 && p.1 >= a.pad.y + a.pad.h - bar) {
                     return;
                 }
@@ -408,12 +408,9 @@ impl Hit<'_> {
         }
         pos.extend(adopted);
         let end = pos.len();
-        // A box that makes no stacking context (a float or a `z-index: auto` positioned box) does not hold its positioned descendants
-        // (with `z-index` auto or 0): they belong to the context of its nearest stacking ancestor, and are hit there in tree order with
-        // its own, over an earlier positioned sibling such as a `::before` overlay (CSS 2.1, Appendix E, step 8). So this box leaves them
-        // in `pos` for that ancestor to drain. A box that clips or paints as one unit (an inline-block) keeps them (the twin of `display.rs`).
-        let unit = matches!(self.tree.kind(f.node), Kind::Atomic) || self.item(f.node, self.tree.kind(f.node));
-        let bubble = i > 0 && !sc && !clips(&self.tree, f.node) && !unit;
+        // A flex or grid item with no stacking context passes its positioned descendants to the enclosing
+        // stacking context, just like a float (CSS Flexbox 4.3, CSS 2 Appendix E). Keep clips in place.
+        let bubble = i > 0 && !sc && !clips(&self.tree, f.node) && self.tree.kind(f.node) != Kind::Atomic;
         if !bubble {
             crate::display::tree_order(self.doc, &self.tree, self.frags, &mut pos[base..end], |p| p.0);
             let mut k = base;
@@ -435,7 +432,7 @@ impl Hit<'_> {
         }
         if sc && !own.is_empty() {
             // The negative ones go behind the blocks of the context, the others over everything it painted.
-            own.sort_by_key(|w| (w.z, w.frag));
+            crate::display::z_order(self.doc, &self.tree, self.frags, &mut own, |w| (w.z, w.frag));
             let mut behind = Vec::new();
             for w in &own {
                 let to = if w.z < 0 { &mut behind } else { &mut *out };
@@ -498,6 +495,7 @@ mod tests {
             }
         }
         let styles = rules.compute(&doc);
+        bare_css::generated::sync(&mut doc, &styles);
         let layout = bare_layout::layout(&doc, &styles, viewport);
         Page { doc, styles, layout }
     }
@@ -618,6 +616,30 @@ mod tests {
              <div id=t><div class=f><div class=m><div id=b></div></div></div></div>",
         );
         assert_eq!(p.at(30.0, 30.0), "b", "the z-index:0 button in the float is hit over the toolbar ::before");
+    }
+
+    #[test]
+    fn a_button_in_nested_flex_items_is_hit_over_the_toolbar_before() {
+        let p = page(
+            "<style>body{margin:0} #t,.row{display:flex} #t{position:relative;z-index:3} \
+             #t::before{content:'';position:absolute;inset:0;background:red} \
+             .f{float:left} .group,#button{display:inline-flex;position:relative} \
+             #button,.asa{z-index:0} .asa,#asb{position:relative} \
+             #asb{width:20px;height:20px;background:lime}</style>\
+             <div id=t><div class=row><div class=f><div><div class=row><div class=group>\
+             <div id=button><div class=asa><div id=asb></div></div></div></div></div></div></div></div></div>",
+        );
+        assert_eq!(p.at(10.0, 10.0), "asb");
+    }
+
+    #[test]
+    fn a_later_relative_item_covers_a_positioned_child_of_an_earlier_item() {
+        let p = page(
+            "<style>body{margin:0;display:flex} #first,#last{position:relative;width:20px;height:20px;background:red} \
+             #last{margin-left:-20px;background:lime}</style><div><div id=first></div></div><div id=last></div>",
+        );
+        assert_eq!(p.at(10.0, 10.0), "last");
+        assert_eq!(crate::capture(&p.doc, &p.styles, &p.layout, W, H).pixel(10, 10), 0xff00_ff00);
     }
 
     #[test]

@@ -44,15 +44,19 @@ pub enum State {
 pub struct WebFace {
     pub face: FontFace,
     pub state: State,
+    /// Does the face take part in matching? A rule face always does. A face of a script does after `document.fonts.add()`.
+    pub member: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FontSet {
     faces: Vec<WebFace>,
     /// The face numbers of a family, by its lowercase name, in the order of the sheets.
     by_family: HashMap<Box<str>, Vec<u16>>,
-    /// Goes up when a face loads or fails.
+    /// Goes up when a face loads or fails, and when a script face joins or leaves the matching or changes its descriptors.
     pub version: u32,
+    /// The faces `0..rules` are the faces of the rules. The ones after them were made by a script (`push_script`).
+    rules: u16,
 }
 
 /// The most faces a set holds. A page with more has the first ones.
@@ -113,9 +117,63 @@ impl FontSet {
         let mut set = FontSet::default();
         for f in faces.iter().take(MAX_FACES) {
             set.by_family.entry(f.family.to_ascii_lowercase().into()).or_default().push(set.faces.len() as u16);
-            set.faces.push(WebFace { face: f.clone(), state: State::Unloaded });
+            set.faces.push(WebFace { face: f.clone(), state: State::Unloaded, member: true });
         }
+        set.rules = set.faces.len() as u16;
         set
+    }
+
+    /// How many faces come from rules. They are the first ones.
+    pub fn rules(&self) -> usize {
+        self.rules as usize
+    }
+
+    /// Add a face that a script made. It is not a member yet, so no text uses it (`set_member`). Gives its number, or `None` when the set is full.
+    pub fn push_script(&mut self, face: FontFace, state: State) -> Option<u16> {
+        if self.faces.len() >= MAX_FACES {
+            return None;
+        }
+        self.faces.push(WebFace { face, state, member: false });
+        Some(self.faces.len() as u16 - 1)
+    }
+
+    /// Let the face of a script take part in matching, or not. A member goes to the end of the order of its family. A rule face stays a member.
+    pub fn set_member(&mut self, i: u16, member: bool) {
+        let Some(f) = self.faces.get_mut(i as usize).filter(|f| f.member != member && i >= self.rules) else { return };
+        f.member = member;
+        let list = self.by_family.entry(f.face.family.to_ascii_lowercase().into()).or_default();
+        if member {
+            list.push(i);
+        } else {
+            list.retain(|&j| j != i);
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Change the descriptors of a face of a script.
+    pub fn replace(&mut self, i: u16, face: FontFace) {
+        if i < self.rules || self.faces.get(i as usize).is_none() {
+            return;
+        }
+        let member = self.faces[i as usize].member;
+        self.set_member(i, false);
+        self.faces[i as usize].face = face;
+        self.set_member(i, member);
+    }
+
+    /// The faces of the best candidate of each family of `names` that hold a letter of `text` (a space for no text): what `check()` and
+    /// `load()` of `document.fonts` work on. A generic family has none.
+    pub fn matching(&self, names: &[Name], req: &Request, text: &str) -> Vec<u16> {
+        let text = if text.is_empty() { " " } else { text };
+        let mut out = Vec::new();
+        for n in names.iter().filter(|n| !n.generic) {
+            for i in self.group(&n.text, req) {
+                if text.chars().any(|c| covers(&self.faces[i as usize].face, c)) && !out.contains(&i) {
+                    out.push(i);
+                }
+            }
+        }
+        out
     }
 
     /// Does the set hold no face? Layout asks first, and a page with no `@font-face` does no lookup.
@@ -203,4 +261,26 @@ impl FontSet {
 pub fn covers(f: &FontFace, ch: char) -> bool {
     let c = ch as u32;
     f.ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi)
+}
+
+/// The family list and the request of the `font` shorthand that `document.fonts.check()` and `load()` take (`12px "A B", serif`). `None`
+/// when it is not good: the caller throws a `SyntaxError`. Only the words of the `font` property count: no `font-stretch` word.
+pub fn query(font: &str) -> Option<(Request, Box<[Name]>)> {
+    use crate::values::{parse_declaration, Keyword, Property, Side, Value};
+    let mut out = Vec::new();
+    if !parse_declaration("font", font.trim(), false, &mut Side::default(), &mut out) {
+        return None;
+    }
+    let get = |p: Property| out.iter().find(|d| d.property == p).map(|d| d.value);
+    let weight = match get(Property::FontWeight) {
+        Some(Value::Number(w)) => w,
+        _ => 400.0,
+    };
+    let style = match get(Property::FontStyle) {
+        Some(Value::Keyword(Keyword::Italic)) => Style::Italic,
+        Some(Value::Keyword(Keyword::Oblique)) => Style::Oblique(14.0, 14.0),
+        _ => Style::Normal,
+    };
+    let names = crate::families::names(get(Property::FontFamily)?)?;
+    Some((Request { weight, style, stretch: 100.0 }, names))
 }

@@ -1,7 +1,7 @@
 //! The drawing of an inline `<svg>` (SVG 2): `path`, `line`, `polyline`, `polygon`, `rect`, `circle`, `ellipse` and `g`, with
 //! `fill` and `stroke` (colors, from the cascade) and `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`,
 //! `stroke-dasharray` and `stroke-dashoffset` (a style sheet, the `style` attribute or the attributes, taken from the shape or the nearest element above it). The `viewBox` maps to the box of the
-//! element with `preserveAspectRatio` at its default (`xMidYMid meet`). The `transform` attribute (`matrix`, `translate`, `scale`,
+//! element as its `preserveAspectRatio` says. The `transform` attribute (`matrix`, `translate`, `scale`,
 //! `rotate`, `skewX`, `skewY`) applies to an element and all inside it. A stroke under a skew or an unequal scale keeps one width: the
 //! square root of the area scale.
 //!
@@ -10,23 +10,30 @@
 //! starts. The spaces collapse as in HTML. A run under a uniform scale and a move stays text. Under any other matrix (a turn, a skew, an unequal scale or a flip) its letters are filled as outlines (polygons).
 //! `dominant-baseline` (and `alignment-baseline` on the element of a run) moves the baseline by Chrome's offsets for Noto Sans.
 //!
-//! A shape becomes polygons in pixels, and `Canvas::fill_poly_rule` fills them. A fill is the outline of the shape, with `fill-rule` (the
-//! `style` attribute or the attribute, from the shape or the nearest element above it): the non-zero rule, or the even-odd rule. A
-//! stroke is one quad for each segment, plus a join (a disc, a bevel or a miter) at each corner and a cap at each end, all with the same
-//! winding, so that the non-zero rule makes their union. A dashed stroke is cut into open polylines first, and each one gets its caps.
+//! A shape is filled as a path of lines, quads and conics with the exact coverage of each pixel (`curves.rs`, `edges.rs`), as Skia does.
+//! `fill-rule` (the `style` attribute or the attribute, from the shape or the nearest element above it) picks the non-zero rule or the
+//! even-odd rule. A stroke is the outline that Skia's stroker makes (`stroke.rs`), and a stroke of one pixel or less is a hairline
+//! (`hair.rs`). A dashed stroke is cut into open polylines first, and each one gets its caps. Letters under a turn or a skew and shapes
+//! with a gradient are still polygons, and `Canvas::fill_poly_rule` fills them.
 //!
 //! `opacity` (the attribute or the cascade) of each element from the shape up to the `<svg>`, and `fill-opacity` or `stroke-opacity` (the
 //! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity` fades each of its shapes apart, not as one layer.
 //!
 //! `look.rs` says where a value comes from, and `refs.rs` has the gradients, the markers, the clips and the masks.
 //!
-//! Not built: `use`, `textPath`, a style on a `tspan`, `image`, `pattern`, SVG filters, `preserveAspectRatio` other than the default, a unit
-//! other than `px`, `%` or none.
+//! `uses.rs` has `use` and an inner `<svg>`.
+//!
+//! Not built: `textPath`, a style on a `tspan`, `image`, `pattern`, SVG filters, a unit other than `px`, `%` or none.
 
+mod curves;
 mod look;
 mod refs;
+mod uses;
 
+use crate::analytic::Seg;
 use crate::display::argb;
+pub use curves::How;
+pub(crate) use curves::segs;
 pub(crate) use look::{id_of, id_of_number, order_of};
 use look::{Given, On, order};
 pub(crate) use refs::{html_clip, html_mask};
@@ -35,7 +42,7 @@ use bare_css::rare::groups;
 use bare_css::cascade::{ComputedStyle, Styles};
 pub use bare_css::path::GeometryMath;
 pub(crate) use bare_css::path::NativeMath;
-use bare_css::path::{Sub, arc, path};
+use bare_css::path::{Flat, Sub, path};
 use bare_css::values::{Length, Property, Value};
 use bare_html::dom::{Document, NodeData, NodeId};
 use bare_layout::font::{Face, Metrics};
@@ -72,10 +79,19 @@ fn attr<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
     doc.find_atom(name).and_then(|a| doc.attr(node, a))
 }
 
-/// A number with an optional `px`.
+/// The address of an element. `xlink:href` is in a namespace when the parser of a page or of XML made it.
+fn href(doc: &Document, node: NodeId) -> Option<&str> {
+    attr(doc, node, "href").or_else(|| doc.find_attr_qname(node, "xlink:href").and_then(|a| doc.attr(node, a)))
+}
+
+/// The absolute units, in pixels.
+const UNITS: [(&str, f32); 6] = [("px", 1.0), ("mm", 96.0 / 25.4), ("cm", 96.0 / 2.54), ("in", 96.0), ("pt", 96.0 / 72.0), ("pc", 16.0)];
+
+/// A number with an optional absolute unit, in pixels.
 fn num(v: &str) -> Option<f32> {
     let v = v.trim();
-    v.strip_suffix("px").unwrap_or(v).trim_end().parse::<f32>().ok().filter(|n| n.is_finite())
+    let (v, k) = UNITS.iter().find_map(|&(u, k)| Some((v.strip_suffix(u)?, k))).unwrap_or((v, 1.0));
+    v.trim_end().parse::<f32>().ok().map(|n| n * k).filter(|n| n.is_finite())
 }
 
 /// A length attribute. `of`: what a percent is of.
@@ -83,8 +99,10 @@ fn len(doc: &Document, node: NodeId, name: &str, of: f32) -> f32 {
     attr(doc, node, name).and_then(|v| Given::Text(v).len(of)).unwrap_or(0.0)
 }
 
-/// What `draw` makes: a polygon list (contours apart by a NaN point), its color and whether it fills with the even-odd rule, or a run of text.
+/// What `draw` makes. `Poly` is a polygon list (contours apart by a NaN point), its color and whether it fills with the even-odd rule, or a run of text.
 pub enum Shape<'a> {
+    /// The curves of a shape in pixels, and its color.
+    Path(&'a [Seg], u32, How),
     Poly(&'a [(f32, f32)], u32, bool),
     /// `x` is the left edge of the first letter and `baseline` its baseline, in pixels.
     Text { x: f32, baseline: f32, size: f32, color: u32, face: Face, text: &'a str },
@@ -125,12 +143,18 @@ fn fade(c: u32, k: f32) -> Option<u32> {
     (a > 0).then_some(a << 24 | c & 0xff_ffff)
 }
 
-/// Where the user space of the `<svg>` `root` is in the pixel box `(x, y, w, h)`: the `viewBox` fitted in the box.
+/// Where the user space of the `<svg>` `root` is in the pixel box `(x, y, w, h)`: the `viewBox` fitted in the box as `preserveAspectRatio` says.
 fn root_map(doc: &Document, root: NodeId, (x, y, w, h): (f32, f32, f32, f32)) -> Map {
     match view_box(doc, root) {
         Some((vx, vy, vw, vh)) => {
-            let s = (w / vw).min(h / vh);
-            Map::new([s, 0.0, 0.0, s, x + (w - vw * s) / 2.0 - vx * s, y + (h - vh * s) / 2.0 - vy * s])
+            let (sx, sy) = (w / vw, h / vh);
+            let how = attr(doc, root, "preserveAspectRatio").map_or("", str::trim);
+            if how == "none" {
+                return Map::new([sx, 0.0, 0.0, sy, x - vx * sx, y - vy * sy]);
+            }
+            let s = if how.ends_with("slice") { sx.max(sy) } else { sx.min(sy) };
+            let part = |min: &str, max: &str| if how.contains(min) { 0.0 } else if how.contains(max) { 1.0 } else { 0.5 };
+            Map::new([s, 0.0, 0.0, s, x + (w - vw * s) * part("xMin", "xMax") - vx * s, y + (h - vh * s) * part("YMin", "YMax") - vy * s])
         }
         None => Map::new([1.0, 0.0, 0.0, 1.0, x, y]),
     }
@@ -299,7 +323,7 @@ fn walk(on: &On<'_>, node: NodeId, map: Map, opacity: f32, out: Out<'_>, buf: &m
             continue;
         }
         // A `display:none` element has no style, and nothing inside it is drawn.
-        let Some(style) = on.style(child) else { continue };
+        let Some(style) = on.look(child) else { continue };
         let map = on.matrix::<NativeMath>(child, map);
         let ends = if cut { on.open(child, map, out) } else { Some(0) };
         let Some(ends) = ends else { continue };
@@ -315,14 +339,17 @@ fn element(on: &On<'_>, child: NodeId, style: &ComputedStyle, map: Map, opacity:
     let doc = on.doc;
     let opacity = opacity
         * match style.get(Property::Opacity) {
-            Value::Number(n) if n < 1.0 => n,
+            Value::Number(n) if n < 1.0 && on.via[0].is_none() => n,
             _ => attr(doc, child, "opacity").and_then(alpha).unwrap_or(1.0),
         };
     let name = doc.element_name(child);
-    if name == "g" {
-        return walk(on, child, map, opacity, out, buf);
+    match name {
+        "g" | "a" => return walk(on, child, map, opacity, out, buf),
+        "use" => return uses::draw(on, child, map, opacity, out, buf),
+        "svg" => return uses::nested(on, child, map, opacity, out, buf),
+        _ => {}
     }
-    let (fill, stroke) = paint_of(style);
+    let (fill, stroke) = on.paint(child, style);
     let of = |name, p| on.nearest(child, name, p).and_then(Given::alpha).unwrap_or(1.0) * opacity;
     // A uniform scale and a move keep letters in one color as text: the glyph cache draws them, crisp. Any other matrix and any other paint
     // draws their outlines.
@@ -339,10 +366,24 @@ fn element(on: &On<'_>, child: NodeId, style: &ComputedStyle, map: Map, opacity:
     if plain && stroke.is_none() {
         return letters(out);
     }
-    let subs = if name == "text" { outlines(on, child, Metrics::of(style), map.s) } else { shape::<NativeMath>(on, child, name, map.s) };
-    if subs.is_empty() {
+    let path = curves::outline(on, child, name);
+    // A gradient and a text need polygons.
+    let server = [fill, stroke].iter().any(|i| matches!(i, Some(Ink::Server(_))));
+    let subs = match &path {
+        None => outlines(on, child, Metrics::of(style), map.s),
+        Some(_) if server => shape::<NativeMath>(on, child, name, map.s),
+        Some(_) => Vec::new(),
+    };
+    if subs.is_empty() && path.as_ref().is_none_or(Vec::is_empty) {
         return;
     }
+    let curved = |out: Out<'_>, c: u32, k: f32, (segs, how): (Vec<Seg>, How)| {
+        if !segs.is_empty()
+            && let Some(color) = fade(c, k)
+        {
+            out(Shape::Path(&segs, color, how));
+        }
+    };
     let put = |out: Out<'_>, ink: Ink, k: f32, buf: &[(f32, f32)], evenodd: bool| match ink {
         _ if buf.is_empty() => {}
         Ink::Color(c) => {
@@ -364,6 +405,8 @@ fn element(on: &On<'_>, child: NodeId, style: &ComputedStyle, map: Map, opacity:
     for part in order {
         match (part, fill, stroke) {
             (0, Some(_), _) if plain => letters(out),
+            (0, Some(Ink::Color(c)), _) if let Some(path) = &path => curved(out, c, of("fill-opacity", Property::FillOpacity), curves::fill(path, name, map, evenodd(on, child))),
+            (1, _, Some(Ink::Color(c))) if let Some(path) = &path => curved(out, c, of("stroke-opacity", Property::StrokeOpacity), curves::line(path, name, map, &Stroke::of(on, child, 1.0))),
             (0, Some(ink), _) => {
                 buf.clear();
                 for sub in &subs {
@@ -633,45 +676,46 @@ fn contour(out: &mut Vec<(f32, f32)>, pts: impl Iterator<Item = (f32, f32)>) {
     out.extend(pts);
 }
 
+/// The points of a `line`, a `polyline` or a `polygon`.
+fn points(on: &On<'_>, node: NodeId, name: &str) -> Vec<(f32, f32)> {
+    if name == "line" {
+        let l = |n: &str| len(on.doc, node, n, if n.starts_with('x') { on.view.0 } else { on.view.1 });
+        return vec![(l("x1"), l("y1")), (l("x2"), l("y2"))];
+    }
+    let list = attr(on.doc, node, "points").unwrap_or("").split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty());
+    let nums: Vec<f32> = list.map_while(|t| t.parse().ok()).collect();
+    nums.chunks_exact(2).map(|c| (c[0], c[1])).collect()
+}
+
+/// The box `(x, y, w, h)` of a `rect` and its two radii. `None`: it has no area.
+#[allow(clippy::type_complexity)]
+fn given_rect(on: &On<'_>, node: NodeId) -> Option<((f32, f32, f32, f32), (f32, f32))> {
+    let (doc, (vw, vh)) = (on.doc, on.view);
+    let own = |n: &str, p: Property, of: f32| if on.css { on.own(node, n, p) } else { attr(doc, node, n).map(Given::Text) }.and_then(|g| g.len(of));
+    let size = |n: &str, p: Property, of: f32| match on.style(node).map(|s| s.get(p)) {
+        Some(v @ Value::Length(_)) => Given::Css(v).len(of),
+        _ => attr(doc, node, n).and_then(|v| Given::Text(v).len(of)),
+    };
+    let (x, y) = (own("x", Property::X, vw).unwrap_or(0.0), own("y", Property::Y, vh).unwrap_or(0.0));
+    let (w, h) = (size("width", Property::Width, vw).unwrap_or(0.0), size("height", Property::Height, vh).unwrap_or(0.0));
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let (rx, ry) = (own("rx", Property::Rx, vw), own("ry", Property::Ry, vh));
+    Some(((x, y, w, h), (rx.or(ry).unwrap_or(0.0).clamp(0.0, w / 2.0), ry.or(rx).unwrap_or(0.0).clamp(0.0, h / 2.0))))
+}
+
 /// The polylines of a shape, in user units. `s`: pixels for each unit, to choose how many segments a curve needs.
 fn shape<M: GeometryMath>(on: &On<'_>, node: NodeId, name: &str, s: f32) -> Vec<Sub> {
-    let (doc, (vw, vh)) = (on.doc, on.view);
-    let l = |n: &str| len(doc, node, n, if n.starts_with('x') { vw } else { vh });
-    let own = |n: &str, p: Property, of: f32| if on.css { on.own(node, n, p) } else { attr(doc, node, n).map(Given::Text) }.and_then(|g| g.len(of));
-    let pair = |c: &[f32]| (c[0], c[1]);
     match name {
-        "path" => attr(doc, node, "d").map_or_else(Vec::new, |d| path::<M>(d, s)),
-        "line" => vec![Sub { pts: vec![(l("x1"), l("y1")), (l("x2"), l("y2"))], closed: false }],
-        "polyline" | "polygon" => {
-            let nums: Vec<f32> = attr(doc, node, "points").unwrap_or("").split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map_while(|t| t.parse().ok()).collect();
-            vec![Sub { pts: nums.chunks_exact(2).map(pair).collect(), closed: name == "polygon" }]
-        }
-        "rect" => {
-            let size = |n: &str, p: Property, of: f32| match on.style(node).map(|s| s.get(p)) {
-                Some(v @ Value::Length(_)) => Given::Css(v).len(of),
-                _ => attr(doc, node, n).and_then(|v| Given::Text(v).len(of)),
-            };
-            let (x, y) = (own("x", Property::X, vw).unwrap_or(0.0), own("y", Property::Y, vh).unwrap_or(0.0));
-            let (w, h) = (size("width", Property::Width, vw).unwrap_or(0.0), size("height", Property::Height, vh).unwrap_or(0.0));
-            if w <= 0.0 || h <= 0.0 {
-                return Vec::new();
-            }
-            let (rx, ry) = (own("rx", Property::Rx, vw), own("ry", Property::Ry, vh));
-            let (rx, ry) = (rx.or(ry).unwrap_or(0.0).clamp(0.0, w / 2.0), ry.or(rx).unwrap_or(0.0).clamp(0.0, h / 2.0));
-            let mut pts = vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
-            if rx > 0.0 && ry > 0.0 {
-                // Clockwise from the end of the top edge: a line, then a corner.
-                pts = vec![(x + rx, y), (x + w - rx, y)];
-                for (to, next) in [((x + w, y + ry), (x + w, y + h - ry)), ((x + w - rx, y + h), (x + rx, y + h)), ((x, y + h - ry), (x, y + ry)), ((x + rx, y), (x + rx, y))] {
-                    let from = pts[pts.len() - 1];
-                    arc::<M>(&mut pts, from, (rx, ry, 0.0, false, true), to, s);
-                    pts.push(next);
-                }
-                pts.pop();
-            }
-            let sub = Sub { pts, closed: true };
-            vec![sub]
-        }
+        "path" => attr(on.doc, node, "d").map_or_else(Vec::new, |d| path::<M>(d, s)),
+        "line" | "polyline" | "polygon" => vec![Sub { pts: points(on, node, name), closed: name == "polygon" }],
+        "rect" => given_rect(on, node).map_or_else(Vec::new, |(r, q)| {
+            let (mut steps, mut flat) = (Vec::new(), Flat::default());
+            curves::rect(&mut steps, r, q);
+            steps.into_iter().for_each(|v| flat.add::<M>(v, s));
+            flat.subs
+        }),
         "circle" | "ellipse" => {
             let (cx, cy, rx, ry) = round(on, node, name);
             if rx <= 0.0 || ry <= 0.0 {
@@ -713,6 +757,8 @@ struct Stroke {
     miter: f32,
     dash: Vec<f32>,
     offset: f32,
+    /// `vector-effect: non-scaling-stroke`: the widths are in pixels.
+    fixed: bool,
 }
 
 /// The value of `name` in the `style` attribute of `node`: the last declaration of it, without `!important`.
@@ -773,8 +819,8 @@ impl Stroke {
     fn of(on: &On<'_>, node: NodeId, s: f32) -> Stroke {
         let word = |name: &str, p: Property, list: &[&str]| on.nearest(node, name, p).and_then(|v| list.iter().position(|w| v.word() == *w)).unwrap_or(0) as u8;
         let (dash, offset) = on.styles.map_or((Vec::new(), 0.0), |styles| dash(on.doc, styles, on.root, node));
-        // `vector-effect: non-scaling-stroke`: the widths are in pixels.
-        let s = if (on.css || on.doc.find_atom("vector-effect").is_some()) && on.own(node, "vector-effect", Property::VectorEffect).is_some_and(|v| v.word() == "non-scaling-stroke") { 1.0 } else { s };
+        let fixed = (on.css || on.doc.find_atom("vector-effect").is_some()) && on.own(node, "vector-effect", Property::VectorEffect).is_some_and(|v| v.word() == "non-scaling-stroke");
+        let s = if fixed { 1.0 } else { s };
         Stroke {
             half: on.nearest(node, "stroke-width", Property::StrokeWidth).and_then(|v| v.len(on.diagonal())).filter(|w| *w >= 0.0).unwrap_or(1.0) * s / 2.0,
             cap: word("stroke-linecap", Property::StrokeLinecap, &["butt", "round", "square"]),
@@ -782,6 +828,7 @@ impl Stroke {
             miter: on.nearest(node, "stroke-miterlimit", Property::StrokeMiterlimit).and_then(|v| v.len(0.0)).filter(|m| *m >= 1.0).unwrap_or(4.0),
             dash: dash.into_iter().map(|d| d * s).collect(),
             offset: offset * s,
+            fixed,
         }
     }
 
@@ -1037,7 +1084,7 @@ mod tests {
     #[test]
     fn a_stroke_is_the_union_of_its_pieces() {
         let line = Sub { pts: vec![(5.0, 10.0), (25.0, 10.0)], closed: false };
-        let st = |cap, join| Stroke { half: 2.0, cap, join, miter: 4.0, dash: Vec::new(), offset: 0.0 };
+        let st = |cap, join| Stroke { half: 2.0, cap, join, miter: 4.0, dash: Vec::new(), offset: 0.0, fixed: false };
         // 20 long and 4 wide. A square cap adds 2 at each end, a round one adds half a disc (6.28) at each end.
         assert!((coverage(&st(0, 0), &line) - 80.0).abs() < 0.5);
         assert!((coverage(&st(2, 0), &line) - 96.0).abs() < 0.5);
@@ -1097,36 +1144,48 @@ fn file_size(doc: &Document, root: NodeId) -> Option<(u32, u32)> {
 /// `<svg>` (see above), at the size of the file. The file is put in a page and painted twice, on white and on black: the difference of
 /// the two gives the alpha of each pixel. `None` for a file that is too long, has no `<svg>` or has a side over `MAX_SIDE`.
 pub fn bitmap(text: &str) -> Option<(u32, u32, Vec<u32>)> {
-    let (doc, size) = parse_file(text)?;
+    let (doc, size, _) = parse_file(text)?;
     Some((size.0, size.1, raster(doc, size)))
+}
+
+/// The pixels of `bitmap` at another size. A file with no `viewBox` stretches; one with a `viewBox` fits as its `preserveAspectRatio` says.
+pub fn bitmap_at(text: &str, (w, h): (u32, u32)) -> Vec<u32> {
+    let Some((mut doc, size, root)) = parse_file(text) else { return Vec::new() };
+    if (w, h) != size {
+        if view_box(&doc, root).is_none() {
+            doc.set_attr(root, "viewBox", &format!("0 0 {} {}", size.0, size.1));
+            doc.set_attr(root, "preserveAspectRatio", "none");
+        }
+        let style = format!("{};width:{w}px!important;height:{h}px!important", attr(&doc, root, "style").unwrap_or(""));
+        doc.set_attr(root, "style", &style);
+    }
+    raster(doc, (w, h))
 }
 
 /// `bitmap` without its pixels: the size, and whether the file is one that `bitmap` accepts. The pixels come from `bitmap` when they are read.
 pub fn bitmap_size(text: &str) -> Option<(u32, u32)> {
-    parse_file(text).map(|(_, size)| size)
+    parse_file(text).map(|(_, size, _)| size)
 }
 
-/// The page of an SVG file, and the size of its picture.
-fn parse_file(text: &str) -> Option<(Document, (u32, u32))> {
+/// The page of an SVG file, the size of its picture and its `<svg>`.
+fn parse_file(text: &str) -> Option<(Document, (u32, u32), NodeId)> {
     if text.len() > MAX_FILE {
         return None;
     }
     // The XML prolog and the doctype are not HTML: the page starts at the element.
     let svg = &text[text.find("<svg")?..];
     let doc = bare_html::tree::parse(&format!("<body style=\"margin:0;font-size:0;line-height:0\">{svg}"));
-    let size = {
-        let svg = doc.find_atom("svg")?;
-        let mut stack = vec![doc.root()];
-        let root = loop {
-            let n = stack.pop()?;
-            if matches!(doc.data(n), NodeData::Element { name, .. } if *name == svg) {
-                break n;
-            }
-            stack.extend(doc.children(n));
-        };
-        file_size(&doc, root)?
+    let svg = doc.find_atom("svg")?;
+    let mut stack = vec![doc.root()];
+    let root = loop {
+        let n = stack.pop()?;
+        if matches!(doc.data(n), NodeData::Element { name, .. } if *name == svg) {
+            break n;
+        }
+        stack.extend(doc.children(n));
     };
-    Some((doc, size))
+    let size = file_size(&doc, root)?;
+    Some((doc, size, root))
 }
 
 /// The pixels of the page of an SVG file. One page for both pictures: style, layout and display list are made once. Only the color under the shapes changes.
