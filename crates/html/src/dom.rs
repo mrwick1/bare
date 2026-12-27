@@ -48,6 +48,9 @@ mod append;
 mod pseudo;
 #[cfg(test)]
 mod pseudo_tests;
+mod ids;
+#[cfg(test)]
+mod ids_tests;
 mod reclaim;
 pub use reclaim::Free;
 mod slots;
@@ -513,6 +516,12 @@ pub struct Document {
     dead_attrs: usize,
     list_mark: usize,
     // The size of `text` and `attrs` in bytes when `reclaim` last freed the nodes that wait, and rebuilt the lists if they were mostly dead.
+    ids: RefCell<Option<Box<ids::IdIndex>>>,
+    // The index of the `id` attributes, made at the first look-up in a large document. See `find_id`.
+    id_asks: Cell<u8>,
+    // The look-ups of an id that walked because the index was not made yet. See `find_id`.
+    cuts: u32,
+    // The parser cuts that are open (`parse_cut` less `parse_close`): the links are not whole while one is open, so `find_id` does not answer.
     poison: bool,
     // Test mode (`set_poison`): a freed node is never reused and its links point outside the arena, so a stale `NodeId` panics at its first use.
 }
@@ -1081,6 +1090,9 @@ impl Document {
             dead_text: 0,
             dead_attrs: 0,
             list_mark: 0,
+            ids: RefCell::new(None),
+            id_asks: Cell::new(0),
+            cuts: 0,
             poison: false,
         };
         // The order matters: it must match `Atom::ID` and `Atom::CLASS`.
@@ -2175,6 +2187,7 @@ impl Document {
     /// that follows `el` in the tree exists yet. Nothing is reported to the watcher. `parse_open` puts `el` back at the end of its parent and
     /// `parse_close` gives back everything else. The host uses it to run the constructor of a custom element that the parser would make.
     pub fn parse_cut(&mut self, el: NodeId) -> Cut {
+        self.cuts += 1;
         let mut cut = Cut { el, attrs: None, kids: None, tails: Vec::new(), parent: self.nodes[el.index()].parent };
         if let NodeData::Element { name, attrs } = self.nodes[el.index()].data {
             cut.attrs = Some(attrs);
@@ -2240,6 +2253,7 @@ impl Document {
     /// Give back what `parse_cut` hid: the children of the element go after the ones it has now, and what followed it after the last child of each
     /// ancestor. A node that left the tree while it was hidden (a script that held it) is not put back.
     pub fn parse_close(&mut self, cut: Cut) {
+        self.cuts = self.cuts.saturating_sub(1);
         if let Some((f, l)) = cut.kids.filter(|&(f, l)| self.nodes[f.index()].parent == Some(cut.el) && self.nodes[l.index()].parent == Some(cut.el)) {
             self.append_chain(cut.el, f, l);
         }
@@ -2291,6 +2305,9 @@ impl Document {
         let data = NodeData::Element { name, attrs: AttrList { start: to_u32(start), len: attrs.len } };
         self.places = Default::default();
         let id = self.alloc(data);
+        if attrs.len != 0 {
+            self.id_added(id);
+        }
         if let Some(&f) = self.foreign.get(&(node.index() as u32)) {
             self.foreign.insert(id.index() as u32, f);
         }
@@ -2308,7 +2325,11 @@ impl Document {
             self.attrs.push(attr);
         }
         let attrs = AttrList { start: to_u32(start), len: to_u32(attrs.len()) };
-        self.insert(parent, before, NodeData::Element { name, attrs })
+        let id = self.insert(parent, before, NodeData::Element { name, attrs });
+        if attrs.len > 0 {
+            self.id_added(id);
+        }
+        id
     }
 
     /// A new element with no parent and no attributes. JS: `document.createElement(name)`. The caller
@@ -2375,7 +2396,11 @@ impl Document {
             self.attrs.push(attr);
         }
         let attrs = AttrList { start: to_u32(start), len: to_u32(attrs.len()) };
-        self.insert(parent, before, NodeData::Element { name, attrs })
+        let id = self.insert(parent, before, NodeData::Element { name, attrs });
+        if attrs.len > 0 {
+            self.id_added(id);
+        }
+        id
     }
 
     /// The namespace of an element. `Ns::Html` for an element made by the HTML rules, and for a node that is not an element.
@@ -2506,6 +2531,9 @@ impl Document {
                 }
                 let list = AttrList { start: to_u32(start), len: attrs.len };
                 let id = self.new_node(NodeData::Element { name, attrs: list });
+                if list.len > 0 {
+                    self.id_added(id);
+                }
                 if src.is_foreign(n) {
                     self.set_foreign(id, src.element_ns(n), src.element_prefix(n), src.element_uri(n));
                 }
@@ -2558,6 +2586,9 @@ impl Document {
     /// Like `set_attr`, for a name that is an atom already (see `intern_ns`).
     pub fn set_attr_atom(&mut self, el: NodeId, name: Atom, value: &str) {
         let NodeData::Element { name: tag, attrs } = self.nodes[el.index()].data else { return };
+        if name == Atom::ID {
+            self.id_set(el, Some(value));
+        }
         let span = self.push_text(value);
         self.revision += 1;
         self.quiet += u64::from(self.quiet_attr(el, name));
@@ -2605,6 +2636,9 @@ impl Document {
             return false;
         }
         let Some(at) = self.attrs[start..start + len].iter().position(|a| a.name == name) else { return false };
+        if name == Atom::ID {
+            self.id_set(el, None);
+        }
         self.revision += 1;
         self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
