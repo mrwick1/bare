@@ -6,7 +6,7 @@
 
 use crate::eng::{Eng, Fault};
 use crate::browser::*;
-use bare_css::matching::{matches, subject_matches};
+use bare_css::matching::{HasMeter, matches, subject_matches};
 use bare_css::selector::{Combinator, Compound, Selector, Simple};
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
 use crate::browser_scoped::*;
@@ -92,14 +92,22 @@ fn chain_work(doc: &Document, depth: usize, compounds: &[Compound]) -> u64 {
                 inner = inner.saturating_add(chain_work(doc, depth, a));
             }
         }
-        // `:has()` tries each argument on each element below (or after) the element.
-        if let Simple::Has(h) = x {
-            for a in &h.args {
-                inner = inner.saturating_add((doc.len() as u64).saturating_mul(chain_work(doc, depth, a)));
-            }
-        }
+        // `:has()` is not in the bound: the matcher counts what it visits (`HasMeter`), and the host charges that.
     }
     cost.saturating_mul(inner)
+}
+
+/// Does the selector have `:has()` anywhere? Then the host meters the matcher.
+fn uses_has(s: &Selector) -> bool {
+    fn simple(x: &Simple) -> bool {
+        match x {
+            Simple::Has(_) => true,
+            Simple::Not(v) | Simple::Is(v) => v.iter().flatten().any(simple),
+            Simple::Complex(c) => c.args.iter().flatten().flat_map(|c| &c.simples).any(simple),
+            _ => false,
+        }
+    }
+    s.compounds.iter().flat_map(|c| &c.simples).any(simple)
 }
 
 fn needs_places(s: &Selector) -> bool {
@@ -230,21 +238,28 @@ impl<E: Eng> Dom<E> {
             s.charge(doc.len() as u64)?;
         }
         let mut out = Vec::new();
+        let has = sels.iter().any(uses_has);
         let (mut cur, mut d) = (scope, 0usize);
         while let Some((c, cd)) = next_in(&doc, scope, cur, d) {
             (cur, d) = (c, cd);
             s.charge(1)?;
             // The matcher stops at once when the last compound does not fit: only a selector that fits has to search up or back.
+            // `:has()` does its work there too, so it is counted from here. It is charged when the candidate is done, by what it did.
+            let meter = has.then(|| HasMeter::start(s.steps_left()));
             let mut hit = false;
             for sel in sels.iter() {
                 if !subject_matches(&doc, c, sel) {
                     continue;
                 }
                 s.charge(match_work(&doc, base + d, std::slice::from_ref(sel)))?;
-                if matches(&doc, c, sel) {
+                // One compound: `subject_matches` is the answer. It would run the `:has()` of that compound again.
+                if sel.compounds.len() == 1 || matches(&doc, c, sel) {
                     hit = true;
                     break;
                 }
+            }
+            if let Some(m) = &meter {
+                s.charge(m.work())?;
             }
             if hit {
                 out.push(c);
@@ -1553,7 +1568,12 @@ fn match_here<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, n: NodeId, sels: &[Sele
     if sels.iter().any(needs_places) {
         s.charge(doc.len() as u64)?;
     }
-    Ok(sels.iter().any(|sel| matches(&doc, n, sel)))
+    let meter = sels.iter().any(uses_has).then(|| HasMeter::start(s.steps_left()));
+    let hit = sels.iter().any(|sel| matches(&doc, n, sel));
+    if let Some(m) = &meter {
+        s.charge(m.work())?;
+    }
+    Ok(hit)
 }
 
 pub(crate) fn closest<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {

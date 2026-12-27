@@ -64,7 +64,7 @@
 //!
 //! Gates (explicit `Unsupported`, nothing is faked): token methods and a lower-case `patch`; `clone()` of a stream body (tee);
 //! `Request.body`;
-//! `cache: "only-if-cached"`; non-ASCII header values; compressed
+//! non-ASCII header values; compressed
 //! responses (a `Content-Encoding` that `bare_net` cannot undo is a network error; gzip, deflate and br are undone, and the headers stay); subclassing (`class X extends Response`).
 //! Headers iteration: `keys`, `values`, `entries` and `[Symbol.iterator]` (the same function as `entries`) make live iterators. Each
 //! `next` sorts and combines the list again and takes the entry at its index, so a header added or deleted during the loop shows. They
@@ -75,9 +75,15 @@
 //! before growth, and a byte view with more keys than `max_headers` is refused before its keys are listed. Existing Headers inputs
 //! read their iterator too. A finished iterator is not sticky: it sees later headers (as in Node).
 //! Deviations: `statusText` of a network response is "" (the client drops the reason phrase). `Headers.forEach` uses a
-//! snapshot of sorted, combined entries. Bodies are not cached: the client cache is bypassed. Timeouts are the client's (120 s
+//! snapshot of sorted, combined entries. Timeouts are the client's (120 s
 //! a reply). A request that already started its blocking I/O cannot be interrupted; [`Browser::abort_fetches`] only rejects
 //! requests that are still queued.
+//! Cache (`Client::send_once_mode`, the cache that scripts and styles use): a GET of the document origin with cookies on and no `Authorization`,
+//! `Range`, condition or cache header of its own reads and writes the client cache, by `cache`: `default`, `force-cache` (a fresh reply answers; a
+//! stale one goes to the network), `no-cache` (always the network, then stored), `reload` (network, then stored), `no-store` (neither), `only-if-cached` (fresh or `TypeError`;
+//! `same-origin` mode only). A reply from the cache has a record like one from the server (`Rec.cached`, completion, capture). Only a 200 with an explicit `max-age` (or a validator) is stored, whole. A CORS request (it carries `Origin`), `credentials: "omit"`,
+//! a request that a rule matches and a stream always go to the network. The request headers `Cache-Control` and `Pragma` that the standard adds to
+//! `reload`, `no-cache` and `no-store` are not sent.
 //! `signal` (`browser_abort.rs`): an aborted signal rejects the promise with its reason at once; a later abort rejects a request that is still queued. A request that runs its blocking I/O is not interrupted. `request.signal` is a new signal that follows `init.signal`.
 //!
 //! Not browser-verified except against Node for the pure parts (`tools/js/fetch_oracle.mjs`).
@@ -90,7 +96,7 @@ use crate::browser_navigation_url::form_serialize;
 use crate::browser_streams as streams;
 use crate::js_limits::LimitKind;
 use bare_js_api::{Args, Engine, Error as AErr, HostFn, Local, Persistent, Traced, Type};
-use bare_net::http::{Client, Cookies, Ctx, Method, Request as NetRequest};
+use bare_net::http::{CacheMode, Client, Cookies, Ctx, Method, Request as NetRequest};
 use bare_net::parallel::Task;
 use bare_url::{Scheme, Url};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -378,17 +384,19 @@ struct Cors {
     page: Option<Url>,
     /// The `integrity` metadata of a `fetch` (`sri_match`). `None`: no check.
     integrity: Option<String>,
+    /// The `cache` option of the request.
+    cache: CacheMode,
 }
 
 impl Clone for Cors {
     fn clone(&self) -> Cors {
-        Cors { mode: self.mode, include: self.include, omit: self.omit, doc: self.doc.as_ref().map(dup), blocked: self.blocked.clone(), api: self.api, page: self.page.as_ref().map(dup), integrity: self.integrity.clone() }
+        Cors { mode: self.mode, include: self.include, omit: self.omit, doc: self.doc.as_ref().map(dup), blocked: self.blocked.clone(), api: self.api, page: self.page.as_ref().map(dup), integrity: self.integrity.clone(), cache: self.cache }
     }
 }
 
 impl Cors {
     fn same(api: &'static str) -> Cors {
-        Cors { mode: Mode::Cors, include: false, omit: false, doc: None, blocked: None, api, page: None, integrity: None }
+        Cors { mode: Mode::Cors, include: false, omit: false, doc: None, blocked: None, api, page: None, integrity: None, cache: CacheMode::Default }
     }
 }
 
@@ -405,6 +413,7 @@ struct ReqData<E: Eng> {
     credentials: &'static str,
     mode: &'static str,
     integrity: String,
+    cache: CacheMode,
     /// The signal that follows `init.signal`, made on the first read of `request.signal` or at construction.
     signal: Option<Traced<E::Raw>>,
 }
@@ -1237,6 +1246,7 @@ struct Core<E: Eng> {
     credentials: &'static str,
     mode: &'static str,
     integrity: String,
+    cache: CacheMode,
     /// The `AbortSignal` of `init.signal`, or the one of the `Request` input.
     signal: Option<E::Obj>,
 }
@@ -1247,8 +1257,8 @@ fn make_core<E: Eng>(d: &Dom<E>, it: &mut E::Vm, input: E::Raw, init: E::Raw) ->
     let mut transfer: Option<E::Obj> = None;
     let mut core = match E::kind(input) {
         Val::Object(o) if matches!(d.fetch.st.borrow().f_get(&o), Some(F::Request(_))) => {
-            let (method, url, redirect, credentials, mode, integrity, hdr, body, used, signal) = match d.fetch.st.borrow().f_get(&o) {
-                Some(F::Request(r)) => (r.method.clone(), dup(&r.url), r.redirect, r.credentials, r.mode, r.integrity.clone(), oid::<E>(&r.c.headers), r.c.body.bytes.clone(), r.c.body.used || r.c.body.locked, r.signal.as_ref().map(oid::<E>)),
+            let (method, url, redirect, credentials, mode, integrity, cache, hdr, body, used, signal) = match d.fetch.st.borrow().f_get(&o) {
+                Some(F::Request(r)) => (r.method.clone(), dup(&r.url), r.redirect, r.credentials, r.mode, r.integrity.clone(), r.cache, oid::<E>(&r.c.headers), r.c.body.bytes.clone(), r.c.body.used || r.c.body.locked, r.signal.as_ref().map(oid::<E>)),
                 _ => unreachable!(),
             };
             if used {
@@ -1257,12 +1267,12 @@ fn make_core<E: Eng>(d: &Dom<E>, it: &mut E::Vm, input: E::Raw, init: E::Raw) ->
             transfer = body.is_some().then_some(o);
             let mut headers = d.list_of(hdr);
             headers.guard = Guard::Request;
-            Core { method, url, headers, body, redirect, credentials, mode, integrity, signal }
+            Core { method, url, headers, body, redirect, credentials, mode, integrity, cache, signal }
         }
         _ => {
             let s = d.string_arg(it, input)?;
             let url = d.resolve_url(it, &s)?;
-            Core { method: "GET".into(), url, headers: HeaderList::new(Guard::Request), body: None, redirect: Redirect::Follow, credentials: "same-origin", mode: "cors", integrity: String::new(), signal: None }
+            Core { method: "GET".into(), url, headers: HeaderList::new(Guard::Request), body: None, redirect: Redirect::Follow, credentials: "same-origin", mode: "cors", integrity: String::new(), cache: CacheMode::Default, signal: None }
         }
     };
     if !matches!(E::kind(init), Val::Undefined | Val::Null) {
@@ -1296,8 +1306,18 @@ fn make_core<E: Eng>(d: &Dom<E>, it: &mut E::Vm, input: E::Raw, init: E::Raw) ->
                 _ => core.mode = m,
             }
         }
-        if d.choice(it, init, "cache", &["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"])? == Some("only-if-cached") {
-            return Err(Fault::Unsupported("fetch cache: only-if-cached"));
+        if let Some(c) = d.choice(it, init, "cache", &["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"])? {
+            core.cache = match c {
+                "no-store" => CacheMode::NoStore,
+                "reload" => CacheMode::Reload,
+                "no-cache" => CacheMode::NoCache,
+                "force-cache" => CacheMode::ForceCache,
+                "only-if-cached" => CacheMode::OnlyIfCached,
+                _ => CacheMode::Default,
+            };
+        }
+        if core.cache == CacheMode::OnlyIfCached && core.mode != "same-origin" {
+            return Err(it.type_error_o("Failed to construct 'Request': 'only-if-cached' can be set only with 'same-origin' mode"));
         }
         match E::kind(d.prop(it, init, "signal")?) {
             Val::Undefined => {}
@@ -1565,7 +1585,7 @@ fn new_request_obj<E: Eng>(d: &Dom<E>, it: &mut E::Vm, core: Core<E>, proto: E::
         Some(s) => Some(d.follow_signal(it, s)?),
         None => None,
     };
-    d.add_obj_in(it, proto, F::Request(ReqData { c: Common { headers: edge::<E>(it, h), body: Body::new(core.body) }, method: core.method, url: core.url, redirect: core.redirect, credentials: core.credentials, mode: core.mode, integrity: core.integrity, signal: signal.map(|s| edge::<E>(it, s)) }))
+    d.add_obj_in(it, proto, F::Request(ReqData { c: Common { headers: edge::<E>(it, h), body: Body::new(core.body) }, method: core.method, url: core.url, redirect: core.redirect, credentials: core.credentials, mode: core.mode, integrity: core.integrity, cache: core.cache, signal: signal.map(|s| edge::<E>(it, s)) }))
 }
 
 fn request_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
@@ -1796,13 +1816,13 @@ fn req_clone<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args
     old_v::<E>(s, |it| req_clone_old(d, it, this))
 }
 fn req_clone_old<E: Eng>(d: &Dom<E>, it: &mut E::Vm, this: E::Raw) -> R<E, E::Raw> {
-    let (method, url, redirect, credentials, mode, integrity, hdr, body, used, signal) = with_req(d, it, this, |r| (r.method.clone(), dup(&r.url), r.redirect, r.credentials, r.mode, r.integrity.clone(), oid::<E>(&r.c.headers), r.c.body.bytes.clone(), r.c.body.used || r.c.body.locked, r.signal.as_ref().map(oid::<E>)))?;
+    let (method, url, redirect, credentials, mode, integrity, cache, hdr, body, used, signal) = with_req(d, it, this, |r| (r.method.clone(), dup(&r.url), r.redirect, r.credentials, r.mode, r.integrity.clone(), r.cache, oid::<E>(&r.c.headers), r.c.body.bytes.clone(), r.c.body.used || r.c.body.locked, r.signal.as_ref().map(oid::<E>)))?;
     if used {
         return Err(it.type_error_o("Failed to execute 'clone' on 'Request': Request body is already used"));
     }
     let mut headers = d.list_of(hdr);
     headers.guard = Guard::Request;
-    Ok(E::obj_raw(new_request_obj(d, it, Core { method, url, headers, body, redirect, credentials, mode, integrity, signal }, d.fproto(Pr::Request))?))
+    Ok(E::obj_raw(new_request_obj(d, it, Core { method, url, headers, body, redirect, credentials, mode, integrity, cache, signal }, d.fproto(Pr::Request))?))
 }
 fn req_signal<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let this = s.engine().raw(this);
@@ -2277,6 +2297,7 @@ fn prepare<E: Eng>(d: &Dom<E>, it: &mut E::Vm, promise: E::Raw, a: &[E::Raw]) ->
     let mut cors = policy(d, &lim, &core.url, Mode::of(core.mode), "fetch")?;
     cors.include = core.credentials == "include";
     cors.omit = core.credentials == "omit";
+    cors.cache = core.cache;
     cors.integrity = (!core.integrity.is_empty()).then(|| core.integrity.clone());
     let n = core.body.as_ref().map_or(0, |b| b.len());
     {
@@ -2578,7 +2599,7 @@ fn run_hops(client: &mut Client, lim: &FetchLimits, first: Parts<'_>, diag: &mut
         let sniff = stream.is_none() && cors.api == "fetch" && cors.integrity.is_none() && matches!(taint, Taint::Basic | Taint::Cors);
         let mut live = None;
         let sent = match stream.as_deref_mut() {
-            None => client.send_once_or_stream(&req, lim.max_response_body, |r| sniff && event_stream(r)).map(|(r, b)| {
+            None => client.send_once_mode(&req, lim.max_response_body, |r| sniff && event_stream(r), cors.cache).map(|(r, b)| {
                 live = b;
                 r
             }),

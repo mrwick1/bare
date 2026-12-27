@@ -988,7 +988,7 @@ impl RuleSet {
                 Mark::Link { parent, .. } | Mark::Unlink { parent, .. } => Some(parent),
                 Mark::Text { node } => doc.parent(node),
                 Mark::Attr { el, .. } | Mark::Ui { el } => doc.parent(el),
-                Mark::Image { .. } | Mark::Container { .. } => None,
+                Mark::Image { .. } | Mark::Pixels { .. } | Mark::Container { .. } => None,
             };
             out.extend(std::iter::successors(at, |&n| doc.parent_or_host(n)).filter(|&n| matches!(*doc.data(n), NodeData::Element { .. })).map(|n| (n, false)));
         }
@@ -1055,6 +1055,8 @@ impl RuleSet {
             Mark::Ui { .. } => {}
             // The size of the picture is in the hints of the element.
             Mark::Image { el } => Scopes::at(Scope::Own, el, doc, out),
+            // The same size: the hints of the element stay.
+            Mark::Pixels { .. } => {}
             // The conditions and the units of what is inside read it.
             Mark::Container { el } => out.push((el, true)),
         }
@@ -4797,7 +4799,9 @@ mod tests {
             let mut rules = RuleSet::new(VIEW);
             rules.add(&mut doc, UA_CSS, Origin::UserAgent);
             rules.add(&mut doc, sheet, Origin::Author);
-            assert_eq!(rules.user_flags(), if sheet.contains(":hover") { crate::selector::USES_HOVER } else { 0 });
+            // The built-in sheet reads the focus for its focus ring.
+            use crate::selector::{USES_FOCUS, USES_HOVER};
+            assert_eq!(rules.user_flags(), USES_FOCUS | if sheet.contains(":hover") { USES_HOVER } else { 0 });
             before.change(&rules.compute(&doc))
         };
         assert_eq!(change("#a:hover { color: red }", "b"), Change::Same);
