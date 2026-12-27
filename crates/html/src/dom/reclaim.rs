@@ -358,6 +358,7 @@ impl Document {
         pins(&mut |s: &mut Span| *s = copy(&mut text, *s));
         text.shrink_to_fit();
         self.text = text;
+        self.grow.clear();
         self.attrs = attrs;
         self.dead_text = 0;
         self.dead_attrs = 0;
