@@ -17,7 +17,7 @@
 //! with a gradient are still polygons, and `Canvas::fill_poly_rule` fills them.
 //!
 //! `opacity` (the attribute or the cascade) of each element from the shape up to the `<svg>`, and `fill-opacity` or `stroke-opacity` (the
-//! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity` fades each of its shapes apart, not as one layer.
+//! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity`, and a shape with a fill and a stroke, fade as one layer.
 //!
 //! `look.rs` says where a value comes from, and `refs.rs` has the gradients, the markers, the clips and the masks.
 //!
@@ -113,6 +113,8 @@ pub enum Shape<'a> {
     /// The shapes up to `Masked` are a mask for the ones up to the matching `End`.
     Mask,
     Masked { luminance: bool },
+    /// The shapes up to the matching `End` show as one, with this opacity (0 to 255).
+    Fade(u8),
     End,
 }
 
@@ -337,12 +339,35 @@ fn walk(on: &On<'_>, node: NodeId, map: Map, opacity: f32, out: Out<'_>, buf: &m
 /// Draw one element, and what is inside it when it is a `g`.
 fn element(on: &On<'_>, child: NodeId, style: &ComputedStyle, map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
     let doc = on.doc;
-    let opacity = opacity
-        * match style.get(Property::Opacity) {
-            Value::Number(n) if n < 1.0 && on.via[0].is_none() => n,
-            _ => attr(doc, child, "opacity").and_then(alpha).unwrap_or(1.0),
-        };
+    let own = match style.get(Property::Opacity) {
+        Value::Number(n) if n < 1.0 && on.via[0].is_none() => n,
+        _ => attr(doc, child, "opacity").and_then(alpha).unwrap_or(1.0),
+    };
     let name = doc.element_name(child);
+    if own < 1.0 && many(on, child, name, style) {
+        let all = own * opacity;
+        if all > 0.0 {
+            out(Shape::Fade((all * 255.0).round() as u8));
+            inside(on, child, (style, name), map, 1.0, out, buf);
+            out(Shape::End);
+        }
+        return;
+    }
+    inside(on, child, (style, name), map, own * opacity, out, buf);
+}
+
+/// Can the element draw two shapes, one over the other?
+fn many(on: &On<'_>, node: NodeId, name: &str, style: &ComputedStyle) -> bool {
+    match name {
+        "g" | "a" | "svg" => on.doc.children(node).filter(|&c| matches!(on.doc.data(c), NodeData::Element { .. })).nth(1).is_some(),
+        "use" => true,
+        _ => matches!(on.paint(node, style), (Some(_), Some(_))) || marked(on),
+    }
+}
+
+/// `element` with its opacity known.
+fn inside(on: &On<'_>, child: NodeId, (style, name): (&ComputedStyle, &str), map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
+    let doc = on.doc;
     match name {
         "g" | "a" => return walk(on, child, map, opacity, out, buf),
         "use" => return uses::draw(on, child, map, opacity, out, buf),
