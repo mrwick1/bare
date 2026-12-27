@@ -43,7 +43,7 @@ Side effects, both already order dependent before:
 
 ## Measurement
 
-Machine: archmachine, AMD Ryzen 9 5900HX, 16 threads. Release build with symbols and frame pointers, base `2b0c4784` against fix `2c3ddc20`. Counts: `perf stat -e instructions:u`, `n=200,000` minus `n=50,000`, loop included, 1 run (the count is deterministic: three runs of the control page differ by less than 0.02%). Pages: `m.html?op=OP&n=N` and `g.html?op=OP&n=N`.
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Release build with symbols and frame pointers, base `2b0c4784` against fix `2c3ddc20`. Counts: `perf stat -e instructions:u`, `n=200,000` minus `n=50,000`, loop included, 1 run (the count is deterministic: three runs of the control page differ by less than 0.02%). Pages: `m.html?op=OP&n=N` and `g.html?op=OP&n=N`.
 
 | case | before | after |
 |---|---|---|
@@ -91,7 +91,7 @@ Whole page load, `--run URL`, instructions, median of 3 runs interleaved (min to
 
 Self share of the host-ask code on the vue page (`perf record`, instructions, one run): `hs_walk` + `hs_lazy` + `hs_plain` + SipHash `hash_one` = 10.5% before, 3.1% after. What stays: DOM element expando misses, which still ask at the marked `HTMLElement` and `EventTarget` objects.
 
-Peak RSS of the pages is 1 to 2 MB higher after the change (vue 122.0 MB before, 123.6 MB after). Cause not found. Hypothesis: names that the old early asks defined in a different order. Not checked.
+Peak RSS of the pages: in the runs of the table, the new build was 1 to 2 MB higher (vue 122.0 MB before, 123.6 MB after). A second measurement (the first page set again, 3 runs, a frozen base build) does not show it: a_lit 21.9 to 22.3 MB before and 21.9 to 22.1 MB after, a_chart 37.2 to 37.8 and 37.0 to 37.2, a_d3 36.1 to 36.7 and 36.3 to 36.5, an empty page 16.6 to 16.8 and 16.7 to 16.8. vue was not measured again.
 
 The wall time was noisy during the runs, because the build queue worked on the same machine. It is not reported.
 
@@ -111,6 +111,10 @@ Not built because it touches the inline fast path in `interp.rs` and the epoch r
 - `crates/bare/src/browser_lazy_miss_tests.rs`: a page that changes `Object.prototype` after misses (data, getter, other prototype, delete, `Proxy`); the paths of `for-in`, `Object.keys`, `push` with a setter, `forEach` holes, iterator `return`, `toJSON`, `Array.from`; an iframe and a worker; and a count test: 10,000 missing names make 0 host calls. The count test fails on the old code (20,011 calls) and passes on the new code. The other tests pass on both.
 - `crates/vex/src/api_host_plain_miss_tests.rs`: a mock host. A plain chain never asks. An object below a marked one asks once for each name.
 - Existing suites that cover the change: `api_host::tests`, `api_host::lazy_name_tests`, `browser_handler_tests`.
+
+## Check of all late names
+
+The helpers that define names late (`browser_basics`, `browser_cssom`, `browser_svg`, `browser_sw`, `define_window`, `browser_shims`, `browser_html`, `browser_fonts`) put them only on the window, the document, a shadow root or an element prototype. All of these still ask. A page read 256 such names first on each of 25 kinds of object (window, document, elements, shadow root, text, `navigator`, `location`, events, constructors, plain objects), in 4 orders. The old and the new build gave the same `typeof` and `in` for each, and the same `toString` tag.
 
 ## Not tested
 
