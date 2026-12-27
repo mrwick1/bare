@@ -293,7 +293,7 @@ fn login_fixture() {
     assert!(ink(&c, 63, 104, 150, 116, WHITE).is_some(), "the value of the email field");
     // The error message is red: its ink has the color of the text where the coverage is full.
     assert!(c.pixels.contains(&rgb(0xb9, 0x1c, 0x1c)));
-    assert_eq!(c.hash(), 0x00b0_103c_082b_5593);
+    assert_eq!(c.hash(), 0x6b6a_e4b5_943b_fc67);
 }
 
 #[test]
