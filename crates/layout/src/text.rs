@@ -204,13 +204,20 @@ pub struct Pieces<'t> {
     /// The advances of the letters (`stops`), and is a word of them as wide as their sum? Not when `text-transform` changes the letters.
     table: &'static [u16; 256],
     plain: bool,
+    /// The width of a space in the face.
+    space: Units,
     flow: &'t mut Flow,
     // `&mut`: the iterator changes the `Flow` of its caller, so the next text node sees where this one ended.
 }
 
 /// Cut the text of a node into pieces.
 pub fn pieces<'t>(text: &'t str, ws: WhiteSpace, transform: Transform, face: Face, flow: &'t mut Flow) -> Pieces<'t> {
-    Pieces { text, pos: 0, ws, transform, face, table: stops_of(face), plain: transform == Transform::None, flow }
+    // A built-in face has the width of a space in its table. A web face is out of line.
+    if face.chain().is_some() {
+        return Pieces { text, pos: 0, ws, transform, face, table: stops_of(face.built_in()), plain: false, space: face.space(), flow };
+    }
+    let table = stops_of(face);
+    Pieces { text, pos: 0, ws, transform, face, table, plain: transform == Transform::None, space: (table[b' ' as usize] & !STOP) as Units, flow }
 }
 
 fn is_space(b: u8) -> bool {
@@ -338,7 +345,7 @@ impl Iterator for Pieces<'_> {
                         let end = bytes[start..].iter().position(|&b| b != b' ').map_or(bytes.len(), |i| start + i);
                         self.pos = end.max(start + 1);
                         let count = (self.pos - start) as Units;
-                        return Some(Piece::Space { start: start as u32, end: self.pos as u32, width: count.saturating_mul(self.face.space()) });
+                        return Some(Piece::Space { start: start as u32, end: self.pos as u32, width: count.saturating_mul(self.space) });
                     }
                 }
             }
@@ -357,12 +364,37 @@ impl Iterator for Pieces<'_> {
                 // A second space in a row, or a space at the start of a line: nothing to show.
             }
             self.flow.after_space = true;
-            return Some(Piece::Space { start: start as u32, end: end as u32, width: self.face.space() });
+            return Some(Piece::Space { start: start as u32, end: end as u32, width: self.space });
         }
     }
 }
 
 impl Pieces<'_> {
+    /// `width` for a web face. With no transform the word is measured with the single spaces next to it (`FaceTables::unit_width`).
+    #[cold]
+    #[inline(never)]
+    fn web_width(&self, chain: u16, start: usize, end: usize) -> Units {
+        let word = &self.text[start..end];
+        let face = Face::web(chain);
+        match self.transform {
+            Transform::None => crate::web::width_in(chain, self.text, start..end),
+            Transform::Small | Transform::AllSmall => word.chars().map(|c| small_width(face, c, self.transform)).sum(),
+            t => {
+                let mut chars = word.chars();
+                let first = match (t, self.flow.after_space) {
+                    (Transform::Upper, _) | (Transform::Capitalize, true) => chars.next().map_or(0, |c| c.to_uppercase().fold(0, |s: Units, u| s + font::width_of(face, u))),
+                    _ => 0,
+                };
+                let rest: Units = match t {
+                    Transform::Upper => chars.map(|c| c.to_uppercase().fold(0, |s: Units, u| s + font::width_of(face, u))).sum(),
+                    Transform::Lower => chars.map(|c| c.to_lowercase().fold(0, |s: Units, l| s + font::width_of(face, l))).sum(),
+                    _ => font::width(face, chars.as_str()),
+                };
+                first.saturating_add(rest)
+            }
+        }
+    }
+
     /// The rest of the word from `start`, with a byte at `end` that is not a plain letter. `sum`: the width up to there.
     #[inline(never)]
     fn word(&mut self, start: usize, mut end: usize, mut sum: u64) -> Piece {
@@ -383,7 +415,7 @@ impl Pieces<'_> {
             }
         };
         self.pos = end;
-        let width = if ascii && self.plain { sum.min(Units::MAX as u64) as Units } else { self.width(&self.text[start..end]) };
+        let width = if ascii && self.plain { sum.min(Units::MAX as u64) as Units } else { self.width(start, end) };
         self.flow.after_space = false;
         let (start, end) = (start as u32, end as u32);
         if part { Piece::Part { start, end, width } } else { Piece::Word { start, end, width } }
@@ -418,8 +450,12 @@ impl Pieces<'_> {
     }
 
     /// The width of a word, after `text-transform`. A change of case can change the number of letters: `ß` becomes `SS`.
-    fn width(&self, word: &str) -> Units {
-        let face = self.face;
+    fn width(&self, start: usize, end: usize) -> Units {
+        let (face, word) = (self.face, &self.text[start..end]);
+        // A web face measures the word with the single spaces next to it: a font can kern the space (`FaceTables::unit_width`).
+        if let Some(chain) = face.chain() {
+            return self.web_width(chain, start, end);
+        }
         match self.transform {
             Transform::None => return font::width(face, word),
             // In Noto Sans Mono, all letters of ASCII have one width.
@@ -427,8 +463,8 @@ impl Pieces<'_> {
             Transform::Small | Transform::AllSmall => return word.chars().map(|c| small_width(face, c, self.transform)).sum(),
             _ => {}
         }
-        let upper = |c: char| c.to_uppercase().fold(0, |sum: Units, u| sum + font::width_of(face, u));
-        let lower = |c: char| c.to_lowercase().fold(0, |sum: Units, l| sum + font::width_of(face, l));
+        let upper = |c: char| c.to_uppercase().fold(0, |sum: Units, u| sum + font::built_width_of(face, u));
+        let lower = |c: char| c.to_lowercase().fold(0, |sum: Units, l| sum + font::built_width_of(face, l));
         let mut chars = word.chars();
         let first = match (self.transform, self.flow.after_space) {
             (Transform::Upper, _) | (Transform::Capitalize, true) => chars.next().map_or(0, upper),
