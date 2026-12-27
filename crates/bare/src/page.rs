@@ -101,6 +101,18 @@ pub struct Waiting {
 /// The step budget of one task of a live page (`EvalLimits::default()` gives 100M).
 const LIVE_TASK_STEPS: u64 = 500_000_000;
 
+/// What the driver's `settle` remembers about the document `doc`, so that a wait is paid once: a request that had its wait, and a timer
+/// loop that had its wait. `acts` counts the driver's actions on the page.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Patience {
+    pub doc: usize,
+    pub acts: u64,
+    /// The start of the last settle that waited out its limit for requests: a request queued before it had its wait.
+    pub fetches: Option<Instant>,
+    /// The state (`acts`, timers, ports) at the end of the last settle that waited out its limit for timers.
+    pub looped: Option<(u64, usize, usize)>,
+}
+
 pub struct Page {
     pub(crate) source: Source,
     pub(crate) frame: Option<Frame>,
@@ -164,6 +176,8 @@ pub struct Page {
     pub quiet: bool,
     /// A driver action may target an element with `aria-disabled="true"` (`force`); a disabled control is still refused.
     pub force_aria: bool,
+    /// What the driver's `settle` remembers between two calls.
+    pub patience: Patience,
     /// The hook of `wake_on_done`: a wake tells the loop that a job ended.
     woken: Option<bare_net::parallel::EndHook>,
     /// A window shows the page: a running animation makes a frame every `MOTION_TICK`. Else a frame shows the animations when one is asked for.
@@ -395,6 +409,7 @@ impl Page {
             band: IRect { x0: 0, y0: 0, x1: 0, y1: 0 },
             ext: (false, Vec::new()),
             epoch: 0,
+            patience: Patience::default(),
             last_hit: None,
             check_frames: std::env::var_os("BARE_CHECK_FRAMES").is_some_and(|v| v == "1"),
             whole: 4096,
