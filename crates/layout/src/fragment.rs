@@ -68,6 +68,9 @@ pub struct Layout {
     pub view: (f32, f32),
     /// The scrollbars of the `overflow: auto` boxes that needed them: (right, bottom), by `NodeId::index`. `scroll.rs` reads it.
     pub bars: crate::Fast<(bool, bool)>,
+    /// The lines whose baseline is not a whole number of pixels from their top, because a raised box or an inline-block makes them higher: that
+    /// part of a pixel. Paint needs it for the rows of the text (`inline::snap_raised`). Empty on most pages.
+    pub lines: crate::Lines,
     /// The work that layout did again, in fragments (`Cx::work`). 0 for a page that lays nothing out twice.
     pub work: u64,
     /// The used tracks of the grid container that `layout_probing` was asked about. `None` for any other layout.

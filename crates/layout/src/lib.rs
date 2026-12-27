@@ -122,6 +122,8 @@ pub struct Cx<'a> {
     pub floats: floats::Floats,
     /// The `overflow: auto` boxes that layout found to need scrollbars: (right, bottom), by `NodeId::index`.
     pub bars: Fast<(bool, bool)>,
+    /// See `Layout::lines`. A block that is kept from the last layout keeps its lines here.
+    pub lines: Lines,
     /// How many layouts run again inside one another because a box found that it needs a scrollbar (`block::sized`).
     pub again: u32,
     /// The offsets of the boxes with `position: relative`, by `NodeId::index`. They move at the end of layout.
@@ -174,6 +176,9 @@ pub struct Cx<'a> {
 /// A table by `NodeId::index`. The page picks the keys, and it can only slow down its own layout, so the fast hash of `Document` is enough.
 pub type Fast<V> = HashMap<u32, V, BuildHasherDefault<Fnv>>;
 
+/// The parts of a pixel at the tops of lines, by text node and by the first byte of the text on the line (`Layout::lines`).
+pub type Lines = HashMap<(u32, u32), f32, BuildHasherDefault<Fnv>>;
+
 /// Lay out a page in a window of `viewport` (width, height) CSS pixels.
 pub fn layout(doc: &Document, styles: &Styles, viewport: (f32, f32)) -> Layout {
     layout_within(doc, styles, viewport, u64::MAX)
@@ -210,7 +215,8 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
         let _observe = bare_observe::process::span("layout", "layout");
     let out = keep.as_mut().map_or_else(|| Vec::with_capacity(doc.len()), |k| k.kept.room(doc.len()));
     let flows = flow::Flows::new(doc, styles, viewport);
-    let mut cx = Cx { flows: flows.as_ref(), flow: Default::default(), across: Fast::default(), tree: boxes::Tree::new(doc, styles), out, depth: 0, marker: None, number: 0, sizes: Fast::default(), measuring: 0, spare: Vec::new(), floats: Default::default(), bars: Fast::default(), again: 0, rel: Fast::default(), fixed: false, waiting: 0, unknown: Default::default(), work: 0, budget, scrolls: 0, items: 0, memo_from: if probe.is_some() { u64::MAX } else { memo::start().min(budget) }, open: 0, fx: Vec::new(), memo: Default::default(), probe, tracks: None, uncull, counting: false, keep, next: keep::Next::No, statics: 0, sets: 0, subs: Default::default() };
+    let lines = keep.as_mut().map_or_else(Lines::default, |k| std::mem::take(&mut k.kept.lines));
+    let mut cx = Cx { lines, flows: flows.as_ref(), flow: Default::default(), across: Fast::default(), tree: boxes::Tree::new(doc, styles), out, depth: 0, marker: None, number: 0, sizes: Fast::default(), measuring: 0, spare: Vec::new(), floats: Default::default(), bars: Fast::default(), again: 0, rel: Fast::default(), fixed: false, waiting: 0, unknown: Default::default(), work: 0, budget, scrolls: 0, items: 0, memo_from: if probe.is_some() { u64::MAX } else { memo::start().min(budget) }, open: 0, fx: Vec::new(), memo: Default::default(), probe, tracks: None, uncull, counting: false, keep, next: keep::Next::No, statics: 0, sets: 0, subs: Default::default() };
     // Most pages make about one fragment for each DOM node: one for each element and each text on one line, none for
     // the `head` and for the spaces between blocks. Room for that many at once saves the copies of a `Vec` that grows.
     let mut height = 0.0;
@@ -237,7 +243,7 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
     if cx.statics > 0 {
         fragment::drop_statics(&mut cx.out);
     }
-    let kept = cx.keep.take().map(|k| k.finish(&cx.out, &cx.rel, &cx.bars));
+    let kept = cx.keep.take().map(|k| k.finish(&cx.out, &cx.rel, &cx.bars, &cx.lines));
     // `position: relative` moves a block with all that is inside it. Inline boxes moved when their line was written.
     if !cx.rel.is_empty() {
         for f in &mut cx.out {
@@ -255,7 +261,7 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
     fragment::absolute(&mut cx.out);
     let turns = turns::turns(&cx, turned);
     let font_requests = if web::active() { web::take_requests() } else { Vec::new() };
-    Layout { fragments: cx.out, width: viewport.0, height, view: viewport, bars: cx.bars, work: cx.work, tracks: cx.tracks, kept, turns, slides, font_requests, by_node: Default::default(), plain: Default::default() }
+    Layout { fragments: cx.out, width: viewport.0, height, view: viewport, bars: cx.bars, lines: cx.lines, work: cx.work, tracks: cx.tracks, kept, turns, slides, font_requests, by_node: Default::default(), plain: Default::default() }
 }
 
 /// The fragments as text, one on each line, for tests and for `bare --layout`: the name (with `#id` if the element has

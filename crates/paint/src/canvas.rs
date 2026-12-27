@@ -511,6 +511,17 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// `cov / 255` of `color` over each pixel of `r`.
+    pub(crate) fn fill_part(&mut self, r: IRect, color: u32, cov: u8) {
+        if r.is_empty() {
+            return;
+        }
+        let (s, w) = (part(premul(color), u32::from(cov)), self.width as usize);
+        for y in r.y0..r.y1 {
+            tint(&mut self.pixels[y as usize * w..][r.x0 as usize..r.x1 as usize], s);
+        }
+    }
+
     /// Mix `color` into one pixel with `cov` (0 to 1) of its alpha.
     #[inline]
     pub(crate) fn plot(&mut self, x: i32, y: i32, color: u32, cov: f32) {

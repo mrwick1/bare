@@ -203,29 +203,41 @@ impl Builder<'_> {
         }
     }
 
-    /// A solid line from `x.0` to `x.1` in the rows of `line`, with holes at `gaps`. It covers a part of the pixel at each end: the color there is
-    /// as strong as that part, as in Chrome.
+    /// A solid line from `x.0` to `x.1` in the rows of `line`, with holes at `gaps`. It covers a part of the pixel at each end, in 1/256 of a pixel,
+    /// as `antifilldot8` of Skia counts it: a line of one row loses 1/256 there.
     fn soft(&mut self, x: (f32, f32), line: IRect, color: u32, gaps: &[(i32, i32)]) {
-        let mut part = |x0: i32, x1: i32, cover: f32| {
-            let color = color & 0xff_ffff | (((color >> 24) as f32 * cover) as u32) << 24;
+        let mut part = |x0: i32, x1: i32, cov: i32| {
+            let mut one = |x0: i32, x1: i32| {
+                let r = IRect { x0, x1, ..line };
+                if cov >= 255 {
+                    self.rect(true, r, color);
+                } else if cov > 0 && color >> 24 != 0 && !r.intersect(self.view).is_empty() {
+                    self.push(true, Item::Edge { r, color, cov: cov as u8 });
+                }
+            };
             let mut from = x0;
             for &(g0, g1) in gaps {
-                self.rect(true, IRect { x0: from, x1: g0.min(x1), ..line }, color);
+                one(from, g0.min(x1));
                 from = from.max(g1);
             }
-            self.rect(true, IRect { x0: from, x1, ..line }, color);
+            one(from, x1);
         };
-        let (x0, x1) = (font::floor(x.0), font::floor(x.1));
-        if x0 == x1 {
-            return part(x0 as i32, x0 as i32 + 1, x.1 - x.0);
+        let (l, r) = (snap(x.0 * 256.0), snap(x.1 * 256.0));
+        if l >= r {
+            return;
         }
-        let cut = x.0 > x0;
+        let (x0, x1) = (l >> 8, r >> 8);
+        if x0 == (r - 1) >> 8 {
+            return part(x0, x0 + 1, r - l - 1);
+        }
+        let less = i32::from(line.y1 - line.y0 == 1);
+        let cut = l & 255 != 0;
         if cut {
-            part(x0 as i32, x0 as i32 + 1, x0 + 1.0 - x.0);
+            part(x0, x0 + 1, 256 - (l & 255) - less);
         }
-        part(x0 as i32 + cut as i32, x1 as i32, 1.0);
-        if x.1 > x1 {
-            part(x1 as i32, x1 as i32 + 1, x.1 - x1);
+        part(x0 + i32::from(cut), x1, 255);
+        if r & 255 != 0 {
+            part(x1, x1 + 1, (r & 255) - less);
         }
     }
 
