@@ -271,18 +271,22 @@ pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &A
     let mut bytes = bytes.into_owned();
     bytes.shrink_to_fit();
     // A file that is cut or damaged must fail here, as it did when the picture decoded at the load.
+    // With room for the pixels (`Pixels::reserve`), decode now, beside the other workers: the painter finds them. Else only prove that the file
+    // is good.
+    let room = Pixels::reserve(w as usize * h as usize);
     let first = {
-        let _room = hold(w as usize * h as usize * 4);
-        // With room for the pixels, decode now, beside the other workers: the painter finds them. Else only prove that the file is good.
-        if Pixels::room(w as usize * h as usize) { Some(bare_image::decode(&bytes).ok()?.pixels) } else { bare_image::verify(&bytes).ok()? }
+        let _hold = hold(w as usize * h as usize * 4);
+        if room.is_some() { Some(bare_image::decode(&bytes).ok()?.pixels) } else { bare_image::verify(&bytes).ok()? }
     };
     let px = Pixels::file(move || {
         let _held = &held;
-        let _room = hold(w as usize * h as usize * 4);
+        let _hold = hold(w as usize * h as usize * 4);
         bare_image::decode(&bytes).map_or_else(|_| Arc::default(), |i| i.pixels)
     });
-    if let Some(first) = first {
-        px.offer(&first);
+    match (first, room) {
+        (Some(first), Some(room)) => room.keep(&px, &first),
+        (Some(first), None) => px.offer(&first),
+        _ => {}
     }
     Some((w, h, px))
 }

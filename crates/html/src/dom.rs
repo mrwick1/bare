@@ -610,11 +610,13 @@ pub const KEPT: usize = 64 << 20;
 /// The decoded pixels that `Pixels::file` pictures hold: the picture (the address of its `LazyPixels`), when it was read last, the pixels.
 struct Kept {
     bytes: usize,
+    /// Bytes that decodes at a load have reserved (`Pixels::reserve`) and that no list entry holds yet.
+    pending: usize,
     clock: u64,
     list: Vec<(usize, u64, std::sync::Arc<[u32]>)>,
 }
 
-static KEPT_PIXELS: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept { bytes: 0, clock: 0, list: Vec::new() });
+static KEPT_PIXELS: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept { bytes: 0, pending: 0, clock: 0, list: Vec::new() });
 
 fn kept() -> std::sync::MutexGuard<'static, Kept> {
     KEPT_PIXELS.lock().unwrap_or_else(|e| e.into_inner())
@@ -640,13 +642,44 @@ impl Kept {
         if n > KEPT || self.list.iter().any(|e| e.0 == owner) {
             return;
         }
-        while self.bytes + n > KEPT {
+        while self.bytes + self.pending + n > KEPT {
             let Some(i) = self.list.iter().enumerate().min_by_key(|(_, e)| e.1).map(|(i, _)| i).filter(|_| evict) else { return };
             self.bytes -= self.list.swap_remove(i).2.len() * 4;
         }
         self.clock += 1;
         self.bytes += n;
         self.list.push((owner, self.clock, px.clone()));
+    }
+}
+
+/// What `Pixels::id` gives.
+pub struct PixelsId(std::sync::Weak<LazyPixels>);
+
+impl PixelsId {
+    /// Is there a `Pixels` of this picture still?
+    pub fn alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
+/// Room in the list of kept pixels for one decode (`Pixels::reserve`). It gives the room back when it goes.
+pub struct Reserve(usize);
+
+impl Reserve {
+    /// Keep the pixels of the decode for `owner` when the list has room, and end the reservation. Nothing goes from the list for them.
+    pub fn keep(self, owner: &Pixels, px: &std::sync::Arc<[u32]>) {
+        if owner.0.file.is_some() {
+            let mut k = kept();
+            k.pending -= self.0;
+            std::mem::forget(self);
+            k.put(owner.addr(), px, false);
+        }
+    }
+}
+
+impl Drop for Reserve {
+    fn drop(&mut self) {
+        kept().pending -= self.0;
     }
 }
 
@@ -669,9 +702,15 @@ impl Pixels {
         Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)) }))
     }
 
-    /// Does the list of kept pixels have room for `n` more pixels?
-    pub fn room(n: usize) -> bool {
-        kept().bytes + n * 4 <= KEPT
+    /// Reserve room in the list of kept pixels for the `n` pixels of a decode that starts now, or `None` when there is no room. Decodes that run
+    /// at once cannot reserve more than the list holds, so they cannot overshoot it. `Reserve::keep` puts the pixels in the list.
+    pub fn reserve(n: usize) -> Option<Reserve> {
+        let mut k = kept();
+        let bytes = n.checked_mul(4)?;
+        (k.bytes + k.pending + bytes <= KEPT).then(|| {
+            k.pending += bytes;
+            Reserve(bytes)
+        })
     }
 
     /// The pixels as a shared slice (made now if they were not).
@@ -686,6 +725,14 @@ impl Pixels {
             kept().put(self.addr(), &px, true);
             px
         })
+    }
+
+    /// The pixels, like `shared`, but pixels that are not in the list now are not put in it: for a reader that lets them go at once. Nothing
+    /// that is waiting for its first paint goes from the list for it.
+    pub fn read(&self) -> std::sync::Arc<[u32]> {
+        let Some(decode) = &self.0.file else { return self.shared() };
+        let found = kept().get(self.addr());
+        found.unwrap_or_else(decode)
     }
 
     /// Keep these pixels, which were decoded for another reason, if the list has room (nothing goes for them).
@@ -715,6 +762,11 @@ impl Pixels {
     /// The identity of the pixels: equal for clones, and not for another picture.
     pub fn addr(&self) -> usize {
         std::sync::Arc::as_ptr(&self.0) as usize
+    }
+
+    /// A handle that keeps `addr` for this picture and no other, and not the picture: the file and the pixels go with the last `Pixels`.
+    pub fn id(&self) -> PixelsId {
+        PixelsId(std::sync::Arc::downgrade(&self.0))
     }
 }
 

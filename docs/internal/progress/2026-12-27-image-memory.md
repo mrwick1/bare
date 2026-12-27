@@ -34,6 +34,17 @@ needs 0.12 MB of them.
   Background and mask layers (`Scaled::get`) release them after the box filter. A repaint reads the kept result: no decode.
   A picture that is drawn at a second size keeps its full pixels in the `KEPT` list, so a box that changes size at each frame does not decode at each
   frame.
+- The scaled cache (`Scaled`) is 64 MiB, the old limit of the decoded pictures of a page. A picture is scaled to a size smaller than its
+  source, so every page that the old limit let show fits in it. Each entry has the number of the frame that used it last (`next_frame`,
+  called at the start of each draw). When the cache is full, the entries that the last frames did not use go, all at once. An entry that this
+  frame uses never goes. A picture that still finds no room is drawn from its source pixels, as the code did before the cache (the source
+  stays in the list of kept pixels). So a frame never decodes a picture again because of the cache.
+- The cache holds the identity of a picture (`Pixels::id`, a weak handle), not the picture. A picture that the page drops frees its file and
+  gives its bytes back to the page budget, though the cache still has its small copy.
+- A paint that has to decode a picture for the cache reads it (`Pixels::read`) and does not put it in the list of kept pixels: the pixels
+  are released at once, and they would only push out the pixels of pictures that wait for their first paint.
+- A decode at the load reserves its room in the list first (`Pixels::reserve`). Workers that run at once cannot hold more than the
+  list holds.
 - Canvas `drawImage`, `createImageBitmap`, `naturalWidth` and border-image read the full pixels through `shared()`.
 
 Rejected: decode at the display size with JPEG scaled IDCT. It makes the decode 4 to 8 times cheaper, but the pixels differ from
@@ -43,40 +54,74 @@ Rejected: check only the header at load. It gives `load` for a cut PNG, GIF or W
 
 ## Memory bound
 
-Additive worst case: file bytes 64 MiB per page, kept full pixels 64 MiB per process, transient decode 64 MiB per process, scaled
-cache 32 MiB. The test with 200 pictures of 1 MiB checks the kept list.
+Additive worst case: file bytes 64 MiB per page, kept full pixels 64 MiB per process (the reservations of the loads count in it),
+transient decode 64 MiB per process, scaled cache 64 MiB per page. The test with 200 pictures of 1 MiB checks the kept list.
 
 A picture past the file budget (about 41 photos of 1.5 MB) still fails, with the same event as before.
 
 ## Measurements
 
 Machine: archMachine (Ryzen 9 5900HX, 16 threads, 30 GB), shared with other builds (wall times are upper bounds; the claim is the
-instruction count). Tool: `bare-mcp` (open, screenshot), release build with symbols, loopback server. RSS: after the first
-screenshot; peak: VmHWM. Instructions: `perf stat -e instructions:u` of the `bare-mcp` process, billions. 3 runs per cell.
-Spread: RSS up to 2 MB, instructions up to 0.02 G, except where given. Page and scripts: `~/.cache/10wh/fix/image-memory/`.
+instruction count). Tool: `bare-mcp` (open, screenshot), release build with symbols, loopback server, window 1280x800. RSS: after the first
+screenshot; peak: VmHWM. Instructions: `perf stat -e instructions:u` of the `bare-mcp` process, billions, with 5 to 20 repaints after the
+first screenshot. Repaint: a screenshot after a change of text (stack pages) or of the width of the photo (animation), median of 5 to 20.
+3 runs per cell; the spread is under 1 MB of RSS (3 MB for the stacks) and 0.02 G of instructions; time varies 10% to 30% (other builds ran).
+Page and scripts: `~/.cache/10wh/fix/image-memory/` (`matrix2.sh`, `meas2.py`, `cmp.py`). Columns: base 2b0c4784, head (346586b0, before this
+change of the cache), final.
 
-| page | loaded before | loaded after | RSS MB before | RSS MB after | peak MB before | peak MB after | G instr before | G instr after | first screenshot s before | after |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 5 photos | 5 | 5 | 97 | 42 | 97 | 94 | 1.36 | 1.37 | 0.10 | 0.10 to 0.15 |
-| 40 photos | 5 | 40 | 99 | 102 | 99 | 189 | 1.41 | 11.83 | 0.26 to 0.30 | 1.08 to 1.19 |
-| 20 PNG 100x100, 1:1 | 20 | 20 | 33 | 34 | 33 | 34 | 0.15 | 0.14 | 0.01 to 0.02 | 0.01 to 0.02 |
+STACK16 = 16 photos of 2000x1500 on top of each other in a box of 1200x750 (the base shows 5). PHOTOS16 = 16 photos of 1200x750 (350 KB each)
+on top of each other, at 1000x625: the copies are 40 MB, and the 16 sources are 57.6 MB, so the old limit holds them all. ANIM = one photo
+whose width changes at each frame.
+
+| page | loaded | RSS MB base / head / final | peak MB base / head / final | G instr base / head / final | repaint ms base / head / final |
+|---|---|---|---|---|---|
+| 5 photos 2000x1500 | 5 / 5 / 5 | 97 / 42 / 42 | 97 / 94 / 94 | 1.54 / 1.54 / 1.54 | 10 / 10 / 10 |
+| 40 photos 2000x1500 | 5 / 40 / 40 | 97 / 101 / 101 | 97 / 188 / 190 | 1.59 / 12.3 / 11.7 | 13 / 28 / 30 |
+| STACK16 | 5 / 16 / 16 | 97 / 87 / 118 | 97 / 152 / 151 | 3.16 / 52.4 / 8.2 | 22 / 475 / 27 |
+| PHOTOS16 (under the old limit) | 16 / 16 / 16 | 90 / 102 / 115 | 90 / 111 / 115 | 3.36 / 15.96 / 3.59 | 33 / 189 / 34 |
+| 16 photos 1200x750 at their size | 16 / 16 / 16 | 90 / 94 / 94 | 90 / 94 / 94 | 4.24 / 4.24 / 4.24 | 40 / 45 / 45 |
+| 20 PNG 100x100, 1:1 | 20 / 20 / 20 | 33 / 34 / 34 | 33 / 34 / 34 | 0.59 / 0.59 / 0.59 | 10 / 10 / 10 |
+| ANIM 1200x750 | 1 / 1 / 1 | 35 / 36 / 36 | 35 / 36 / 36 | 0.86 / 0.96 / 0.96 | 9.2 / 10 / 9.9 |
+| ANIM 2000x1500 | 1 / 1 / 1 | 45 / 35 / 34 | 45 / 41 / 41 | 1.06 / 1.36 / 1.36 | 9.2 / 9.4 / 9.7 |
 
 Reading it:
 
-- 5 photos: the same time and instructions. Memory after the screenshot is 2.3 times lower. The peak is the same.
-- 40 photos: all of them show now. Each shown photo costs one decode (0.25 G instructions), so the page costs 8 times more than when 35 of
-  them failed. The peak is about 90 MB higher for a short time: the kept pixels and the decodes that run at once are each up to 64 MiB.
+- Every page that the old limit let show (5 photos, PHOTOS16, 16 photos at their size, 20 PNG) has the same instructions as the base (PHOTOS16
+  +7%, for the copies) and the same repaint time. The head thrashed: 5 times the instructions and 6 times the repaint time on PHOTOS16, 17 times
+  on STACK16. Now each picture decodes once.
+- Memory after the screenshot: 5 photos 2.3 times lower. PHOTOS16 is 25 MB higher than the base (115 and 90 MB): the copies are 40 MB, and
+  the allocator keeps the holes of the 16 sources that it freed. This is the one page under the old limit that uses more memory than the base.
+  The peak is the same as the RSS, so the load does not add to it.
+- A photo whose width changes at each frame decodes one more time (the second size), once: 0.1 G for 1200x750 and 0.3 G for 2000x1500.
+- 40 photos: all 40 show, and 36 of the 40 boxes are in the window (1280x800 holds 6 boxes of 200x150 in a row, 6 rows). Each shown photo
+  costs one decode (0.25 G, 25 ms), so the first screenshot takes 1.1 to 1.5 s (base 0.27 s with 5 shown). The peak is 190 MB. It comes
+  from what the page holds, not from a decode: 30 MB the process, 64 MB the files of 40 photos (they stay, so that a photo can decode
+  again), 60 MB the pixels of the 5 photos that the workers decoded at the load (the base has these 60 MB too), about 30 MB the decodes
+  that run at once. The reservation in the list of kept pixels (`Pixels::reserve`) keeps the loads from going over 64 MiB, but it does not lower
+  this peak.
+- A page with 40 photos below the window (a spacer of 5000 px first), head build: 3.1 G instructions and 154 MB after the screenshot, the 5 photos
+  that the load decoded stay in the list until a paint reads them (base: 1.4 G and 101 MB, 5 loaded, 35 failed).
 
-An earlier version proved each file at the load and never kept those pixels. It decoded 5 photos later than needed (first screenshot 0.11 to 0.24 s). With it,
-these cells were measured and are not measured again: 100 and 200 photos load 41 (the file bytes fill the 64 MiB page budget; the rest fail as before);
-5 progressive JPEG photos have 1.9 times less memory after the screenshot; a scroll to 4000 px on 40 photos gives the same as no scroll; at
-`CPUQuota=25%` the first screenshot of 40 photos took 8.9 to 9.2 s (before: 1.28 s with 5 shown).
+Pixel check: screenshots of the base and of the final build, byte for byte the same PNG, on 11 pages: 5 photos (and after a scroll), 5 stacked,
+20 small PNG, 5 progressive JPEG, PHOTOS16, 16 photos at their size, one photo at three sizes and at a taller size, one photo at two sizes, one photo at
+800x600, and a fade of 16 photos. The 12th page, 10 photos, is not the same: the base fails 5 of them (not under the old limit).
 
-A photo whose drawn width changes at each frame: 19 ms for each frame before, 20 to 23 ms after (the second size decodes once more, 55 ms).
+Decode at a reduced size (JPEG scaled IDCT) for the 40 photos: `zune-jpeg` 0.5.15 has no scaling. It would take a scaled IDCT (1/2, 1/4, 1/8) in
+a fork of its `mcu.rs` and `idct/`, about 1000 lines to read and test, and the pixels would differ from the nearest pick of the full decode.
+That is a change of the painted pixels. It needs the owner's decision first.
 
-Slow network (loopback server, 1 MB/s per photo, 1 run, final version): 5 of 5 photos before and after, first screenshot 3.28 s and 3.33 s.
+A picture that is covered by an opaque picture is still decoded and drawn (as in the base). A skip needs the display list to know that a later
+item covers the box of an image item with opaque pixels. A JPEG has no alpha, but a PNG needs a scan of its pixels, and a clip, an opacity or a
+transform between the two items breaks the proof. Not built: the cache makes a page under the old limit cost the same as the base without it.
 
-A connection that drops in the middle of photo 3 (1 run, final version): 4 of 5 before and after, no hang, first screenshot 0.08 s and 0.07 s.
+An earlier version proved each file at the load and never kept those pixels. These cells were measured with it and are not measured again: 100
+and 200 photos load 41 (the file bytes fill the 64 MiB page budget; the rest fail as before); 5 progressive JPEG photos have 1.9 times
+less memory after the screenshot; a scroll to 4000 px on 40 photos gives the same as no scroll; at `CPUQuota=25%` the first screenshot of 40
+photos took 8.9 to 9.2 s (before: 1.28 s with 5 shown).
+
+Slow network (loopback server, 1 MB/s per photo, 1 run, final version of the earlier change): 5 of 5 photos before and after, first screenshot
+3.28 s and 3.33 s. A connection that drops in the middle of photo 3 (1 run): 4 of 5 before and after, no hang. Not run again for this change: it
+does not touch the load of the bytes.
 
 ## Tests
 
@@ -93,17 +138,26 @@ A connection that drops in the middle of photo 3 (1 run, final version): 4 of 5 
 - `bare-paint` `image_cache_tests`: the new pixels equal the old pixels for 13 sizes and clips (file and vector bitmaps, second
   frame); no decode on a repaint or a scroll; a box as large as the source keeps its pixels; a hidden box decodes nothing; a
   wrong pixel length draws nothing; background layers are identical.
+- `bare-html` `pixels_file_tests` (new): a reservation cannot go over the list and gives its room back; `read` puts nothing in the list.
+- `bare-paint` `tests/image_frames.rs` (new): 16 pictures whose copies fit the cache, and 24 whose copies do not (20 copies and 4 drawn from the
+  source), decode once in six frames and draw the pixels of the source (with the old clear-when-full code the first one decodes six times);
+  pictures at their own size are not copied; a scroll to other pictures drops what the frame before used; a picture that the page
+  drops frees its file though the cache has its copy.
+- `bare` `images_lazy_tests` (new): a scroll, a resize of the box, a new `src` and a larger window repaint with the right pictures; a canvas
+  `drawImage`, `getImageData`, `naturalWidth`, `img.decode()` and `createImageBitmap` read a picture that the painter let go of; a cut file
+  and an animated GIF (`tools/fixtures/img/animated.gif`) are what they were.
 - `t` (all covering tests) passes. `bare-drive --test images` passes (8 tests).
 
 ## Known limit
 
-The scaled cache (32 MiB) clears when full. A screen that shows more than 32 MiB of scaled pictures at once decodes them again at each frame. It
-needs pictures on top of each other: 16 photos of 1200x750 px in one place cost about 700 ms for each repaint (before: 32 ms, but only 5 of the
-16 loaded). Photo sliders do not reach it: hidden slides (`opacity: 0`, or outside a clip) are not drawn, and 16 slides repaint in 26 ms as before.
+A frame that needs more than 64 MiB of copies at once (the old limit of the pictures of a page) draws the rest from their source pixels, and the
+list of kept pixels holds 64 MiB of sources. A page with pictures on top of each other that needs more than both decodes the ones that do not
+fit again at each repaint. No page that the base could show reaches it. Photo sliders do not reach it either: hidden slides (`opacity: 0`, or
+outside a clip) are not drawn.
 
 ## Not tested
 
-- DPR 2 on a page with many photos. See the known limit.
+- DPR 2 on a page with many photos: the copies are 4 times larger, so a page of 16 stacked photos at DPR 2 is over the cache. See the known limit.
 - A quiet machine for wall time. Other agents ran builds at the same time.
 - Miri: no `unsafe` code changed.
 - A real network. The slow network and the cut connection ran on loopback.

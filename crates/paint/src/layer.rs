@@ -6,7 +6,8 @@
 //!
 //! The picture is scaled to the size of the tile once. `Scaled` keeps the result by (picture, size), so a frame that draws the same icon
 //! again scales nothing. Scaling averages the source pixels that a pixel covers (alpha weighted), so a large icon that is made small
-//! keeps its edges soft. The cache holds at most `MAX_BYTES`; it is emptied when it is full.
+//! keeps its edges soft. The cache holds at most `MAX_BYTES`. When it is full, what the frame before did not use goes; what this frame uses stays (a picture that finds no room is
+//! drawn from its source).
 //!
 //! The picture of an `<img>` drawn smaller than its source is kept the same way (`Scaled::nearest`), and so the source pixels are not
 //! needed after the first frame: a picture that is kept as its file (`Pixels::file`) lets them go (`Pixels::release`).
@@ -20,8 +21,9 @@ use std::sync::Arc;
 
 /// The largest tile, in pixels (4 bytes each when scaled). A larger one is not drawn.
 pub const MAX_TILE: u64 = 4 << 20;
-/// What the cache of scaled pictures holds, at most, in bytes. The largest tile fits twice.
-const MAX_BYTES: usize = 32 << 20;
+/// What the cache of scaled pictures holds, at most, in bytes: the old limit of the decoded pictures of a page (`BUDGET` in `bare/src/images.rs`).
+/// A picture is scaled to a size smaller than its source, so a page that the old limit let show fits here. The largest tile fits four times.
+const MAX_BYTES: usize = 64 << 20;
 /// The number of pictures that the cache holds, at most.
 const MAX_ENTRIES: usize = 256;
 
@@ -39,56 +41,89 @@ pub struct Layer {
     pub color: u32,
 }
 
-/// The pictures that were scaled, by (the pixels of the picture, width, height, nearest or averaged).
-type ScaledEntry = (bare_html::dom::Pixels, Arc<[u32]>);
+/// The pictures that were scaled, by (the pixels of the picture, width, height, nearest or averaged): the picture (its identity only: a picture
+/// that the page dropped frees its file), the result, the frame that used it last.
+type ScaledEntry = (bare_html::dom::PixelsId, Arc<[u32]>, u64);
 
 #[derive(Default)]
 pub struct Scaled {
     map: HashMap<(usize, u32, u32, bool), ScaledEntry>,
     bytes: usize,
+    /// The number of the frame that draws now (`next_frame`).
+    frame: u64,
     /// How many pictures were scaled (not found in `map`): a test reads it.
     pub made: usize,
 }
 
 impl Scaled {
+    /// A new frame starts. What the frames before it used, and this one does not, goes when the cache is full.
+    pub fn next_frame(&mut self) {
+        self.frame += 1;
+    }
+
     /// The pixels of `bitmap` at `w` by `h` (`0xAARRGGBB`, not premultiplied). The pictures of the same size are not copied.
     pub fn get(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Arc<[u32]> {
         if (w, h) == (bitmap.0, bitmap.1) {
             return bitmap.2.shared();
         }
-        self.make(bitmap, w, h, false)
+        let key = (bitmap.2.addr(), w, h, false);
+        if let Some(px) = self.found(&key) {
+            return px;
+        }
+        if !self.room(w, h) {
+            // Not kept: a frame that needs more than the cache holds scales it again at the next frame. The source stays, as it did.
+            return scale(&bitmap.2.shared(), bitmap.0, bitmap.1, w, h).into();
+        }
+        self.make(key, bitmap, |src| scale(src, bitmap.0, bitmap.1, w, h).into())
     }
 
     /// The pixels of `bitmap` at `w` by `h`, each the nearest source pixel (`Canvas::draw_image`). Empty when the source is not `bitmap.0` by
-    /// `bitmap.1` pixels, and then nothing is kept.
-    pub fn nearest(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Arc<[u32]> {
-        self.make(bitmap, w, h, true)
+    /// `bitmap.1` pixels, and then nothing is kept. `None` when the cache has no room for them that this frame did not use: the caller draws
+    /// from the source pixels, as it did before the cache.
+    pub fn nearest(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Option<Arc<[u32]>> {
+        let key = (bitmap.2.addr(), w, h, true);
+        if let Some(px) = self.found(&key) {
+            return Some(px);
+        }
+        self.room(w, h).then(|| self.make(key, bitmap, |src| pick(src, bitmap.0, bitmap.1, w, h)))
     }
 
-    fn make(&mut self, bitmap: &Bitmap, w: u32, h: u32, nearest: bool) -> Arc<[u32]> {
-        let key = (bitmap.2.addr(), w, h, nearest);
-        if let Some((_, px)) = self.map.get(&key) {
-            return px.clone();
+    fn found(&mut self, key: &(usize, u32, u32, bool)) -> Option<Arc<[u32]>> {
+        let e = self.map.get_mut(key)?;
+        e.2 = self.frame;
+        Some(e.1.clone())
+    }
+
+    /// Is there room for a result of `w` by `h`? The entries that this frame did not use go for it, all at once.
+    fn room(&mut self, w: u32, h: u32) -> bool {
+        let n = w as usize * h as usize * 4;
+        let fits = |s: &Scaled| s.map.len() < MAX_ENTRIES && s.bytes + n <= MAX_BYTES;
+        if !fits(self) {
+            let frame = self.frame;
+            self.map.retain(|_, e| e.2 == frame && e.0.alive());
+            self.bytes = self.map.values().map(|e| e.1.len() * 4).sum();
         }
-        let src = bitmap.2.shared();
-        let px: Arc<[u32]> = if nearest { pick(&src, bitmap.0, bitmap.1, w, h) } else { scale(&src, bitmap.0, bitmap.1, w, h).into() };
+        fits(self)
+    }
+
+    fn make(&mut self, key: (usize, u32, u32, bool), bitmap: &Bitmap, scale: impl FnOnce(&[u32]) -> Arc<[u32]>) -> Arc<[u32]> {
         // The result is all that this size needs: a picture kept as its file lets the source go. Not when another size of it was drawn: its box
-        // changes size (an animation), and the next frame needs the source again. The list of kept pixels bounds those.
+        // changes size (an animation), and the next frame needs the source again. The list of kept pixels bounds those. A source that is not in
+        // the list is read and not put there: it would only push out pixels that wait for their first paint.
+        let other = self.map.keys().any(|k| k.0 == key.0);
+        let src = if other { bitmap.2.shared() } else { bitmap.2.read() };
+        let px = scale(&src);
         drop(src);
-        if !self.map.keys().any(|k| k.0 == key.0) {
+        if !other {
             bitmap.2.release();
         }
         if px.is_empty() {
             return px;
         }
-        if self.map.len() >= MAX_ENTRIES || self.bytes + px.len() * 4 > MAX_BYTES {
-            self.map.clear();
-            self.bytes = 0;
-        }
         self.bytes += px.len() * 4;
         self.made += 1;
-        // The map holds the source too: the pointer in the key stays the address of this picture and no other.
-        self.map.insert(key, (bitmap.2.clone(), px.clone()));
+        // The id keeps the address in the key for this picture and no other.
+        self.map.insert(key, (bitmap.2.id(), px.clone(), self.frame));
         px
     }
 }

@@ -385,11 +385,12 @@ impl<'a> Canvas<'a> {
             return;
         }
         if dw * dh < u64::from(*sw) * u64::from(*sh) && dw * dh <= crate::layer::MAX_TILE {
-            let small = scaled.nearest(bitmap, dw as u32, dh as u32);
-            if small.len() as u64 == dw * dh {
-                self.draw_pixels(r, vis, (dw as u32, dh as u32), &small);
+            if let Some(small) = scaled.nearest(bitmap, dw as u32, dh as u32) {
+                if small.len() as u64 == dw * dh {
+                    self.draw_pixels(r, vis, (dw as u32, dh as u32), &small);
+                }
+                return;
             }
-            return;
         }
         let px = px.shared();
         if px.len() == *sw as usize * *sh as usize {

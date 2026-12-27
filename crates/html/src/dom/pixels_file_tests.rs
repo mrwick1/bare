@@ -128,3 +128,44 @@ fn a_picture_over_the_bound_is_read_and_not_kept() {
     px.shared();
     assert_eq!(made.load(Ordering::Relaxed), 2);
 }
+
+#[test]
+fn decodes_that_start_at_once_cannot_reserve_more_than_the_list_holds() {
+    let _g = alone();
+    let words = KEPT / 4 / 3 + 1;
+    // Two reservations fit, the third does not, and a reservation that goes gives its room back.
+    let (a, b) = (Pixels::reserve(words), Pixels::reserve(words));
+    assert!(a.is_some() && b.is_some());
+    assert!(Pixels::reserve(words).is_none());
+    drop(b);
+    let c = Pixels::reserve(words);
+    assert!(c.is_some());
+    // Pixels from a read cannot go over what the reservations leave: the list keeps no more than `KEPT` together with them.
+    let (x, _) = picture(words, 9);
+    x.shared();
+    assert_eq!((x.is_ready(), Pixels::kept_bytes()), (false, 0), "a picture that does not fit beside two reservations is not kept");
+    // The decode ends: its pixels go in the list for their owner, and the room of the reservation is the room of the pixels.
+    let (y, made) = picture(words, 4);
+    let first = y.shared();
+    y.release();
+    c.unwrap().keep(&y, &first);
+    assert_eq!((y.is_ready(), made.load(Ordering::Relaxed)), (true, 1));
+    drop(a);
+    assert!(Pixels::reserve(words).is_some());
+    y.release();
+}
+
+#[test]
+fn a_read_does_not_put_pixels_in_the_list_or_push_others_out() {
+    let _g = alone();
+    let words = KEPT / 4 / 2 + 1;
+    // One fits, two do not. The first is waiting for its first paint.
+    let (a, b) = (picture(words, 1), picture(words, 2));
+    a.0.shared();
+    let got = b.0.read();
+    assert_eq!((got[0], a.0.is_ready(), b.0.is_ready(), b.1.load(Ordering::Relaxed)), (2, true, false, 1));
+    // A read of pixels that are in the list is the same pixels, with no decode.
+    let again = a.0.read();
+    assert_eq!((again[0], a.1.load(Ordering::Relaxed)), (1, 1));
+    a.0.release();
+}

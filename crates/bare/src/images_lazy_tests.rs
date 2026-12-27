@@ -8,6 +8,7 @@ use crate::eng_new::Peek;
 use crate::images::load;
 use crate::page::Page;
 use bare_html::dom::Pixels;
+use bare_window::App;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -173,5 +174,88 @@ fn the_load_and_error_events_are_the_ones_of_the_decode() {
         seen.sort();
         assert_eq!(seen, ["cut:error", "good:load", "junk:error"]);
         assert_eq!(eval(&mut p, "[...document.images].map(i => i.complete + ':' + i.naturalWidth).join()"), "true:100,true:0,true:0");
+    });
+}
+
+fn settle(p: &mut Page) {
+    for _ in 0..8 {
+        p.settle_images();
+        p.tick();
+    }
+}
+
+/// The color (`0xRRGGBB`) of the window at `(x, y)` now.
+fn color(p: &mut Page, x: usize, y: usize) -> u32 {
+    p.capture().pixels[y * 400 + x] & 0x00ff_ffff
+}
+
+#[test]
+fn a_scroll_a_resize_and_a_new_src_repaint_with_the_right_pictures() {
+    big(|| {
+        let files: Vec<_> = [("a.png", [255, 0, 0]), ("b.png", [0, 255, 0]), ("c.png", [0, 0, 255])].iter().map(|&(n, c)| (n.to_string(), png_of(800, 600, c))).collect();
+        let html = "<body style='margin:0'><img id=a src=a.png style='display:block;width:200px;height:150px'><img id=b src=b.png style='display:block;width:200px;height:150px'><div style='height:600px'></div>";
+        let mut p = open("lazy-repaint", &files, html);
+        assert_eq!((color(&mut p, 10, 10), color(&mut p, 10, 160)), (0xff0000, 0x00ff00));
+        // Again: the same frame from what the painter kept.
+        assert_eq!((color(&mut p, 10, 10), color(&mut p, 10, 160)), (0xff0000, 0x00ff00));
+        // A scroll: the second picture is at the top.
+        eval(&mut p, "window.scrollTo(0, 150); 0");
+        p.touched();
+        settle(&mut p);
+        assert_eq!((color(&mut p, 10, 10), color(&mut p, 10, 160)), (0x00ff00, 0xffffff));
+        // A resize of the box: a new size of the same picture.
+        eval(&mut p, "b.style.width = '100px'; 0");
+        p.touched();
+        settle(&mut p);
+        assert_eq!((color(&mut p, 50, 10), color(&mut p, 150, 10)), (0x00ff00, 0xffffff));
+        // A new src: the box shows the other picture, and the element knows its size.
+        eval(&mut p, "b.src = 'c.png'; 0");
+        p.touched();
+        settle(&mut p);
+        assert_eq!((color(&mut p, 50, 10), eval(&mut p, "[b.complete, b.naturalWidth, b.naturalHeight].join()")), (0x0000ff, "true,800,600".to_string()));
+        // The window gets larger: the same pictures, at their sizes.
+        p.resize(400, 400);
+        p.touched();
+        settle(&mut p);
+        assert_eq!(color(&mut p, 50, 10), 0x0000ff);
+    });
+}
+
+#[test]
+fn a_canvas_reads_a_picture_whose_pixels_the_painter_let_go_of() {
+    big(|| {
+        let files = vec![("a.png".to_string(), png_of(800, 600, [255, 0, 0]))];
+        let mut p = open("lazy-canvas", &files, "<body style='margin:0'><img id=a src=a.png width=100><canvas id=c width=4 height=4>");
+        // The paint draws the picture at 100 by 75 and keeps only that.
+        assert_eq!(color(&mut p, 10, 10), 0xff0000);
+        assert!(Pixels::kept_bytes() <= bare_html::dom::KEPT);
+        // The canvas, `getImageData`, `naturalWidth` and `decode()` read the picture at its true size.
+        let got = eval(&mut p, "var x = c.getContext('2d'); x.drawImage(a, 0, 0, 4, 4); Array.from(x.getImageData(1, 1, 1, 1).data).join() + '|' + a.naturalWidth + 'x' + a.naturalHeight");
+        assert_eq!(got, "255,0,0,255|800x600");
+        eval(&mut p, "var r = []; a.decode().then(function () { r.push('ok') }, function (e) { r.push(e.name) }); createImageBitmap(a).then(function (b) { r.push(b.width + 'x' + b.height) }); 0");
+        settle(&mut p);
+        let mut got: Vec<String> = eval(&mut p, "r.join()").split(',').map(String::from).collect();
+        got.sort();
+        assert_eq!(got, ["800x600", "ok"]);
+        // The picture is still drawn after the reads.
+        assert_eq!(color(&mut p, 10, 10), 0xff0000);
+    });
+}
+
+#[test]
+fn a_broken_file_and_an_animated_gif_are_what_they_were() {
+    big(|| {
+        let good = png_of(100, 80, [0, 0, 255]);
+        let files = vec![
+            ("cut.png".to_string(), good[..good.len() - 20].to_vec()),
+            ("anim.gif".to_string(), fixture("animated.gif")),
+        ];
+        let mut p = open("lazy-broken", &files, "<body style='margin:0'><img id=a src=cut.png width=50><img id=g src=anim.gif width=64>");
+        assert_eq!((p.images.done, p.images.failed), (1, 1));
+        assert_eq!(eval(&mut p, "[a.complete, a.naturalWidth, g.complete, g.naturalWidth, g.naturalHeight].join()"), "true,0,true,16,12");
+        // The broken file draws nothing. The GIF draws what the decoder gives (its picture is 16 by 12, drawn at 64 by 48).
+        let want = bare_image::decode(&fixture("animated.gif")).unwrap().pixels;
+        assert_eq!(color(&mut p, 10, 10), 0xffffff);
+        assert_eq!(color(&mut p, 80, 10), want[2 * 16 + 7] & 0x00ff_ffff);
     });
 }
