@@ -594,24 +594,55 @@ fn rows(out: &mut Vec<Item>) {
     }
 }
 
+/// A request without a reply for this long, that also held a settle for its 2 s, does not hold the next one.
+const STUCK: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Settle the page before a read: the document loaded, and the tasks that are due now run. It returns as soon as the page is quiet: no
 /// task ran, no timer is due within 20 ms and no `fetch` is open. A picture on its way is not work for a read (the 4 ms poll that it
 /// asks for is not a reason to wait). A page that waits for a reply (a script that sets a role or fills a list after a `fetch`) gets
 /// up to 2 s; otherwise the bound is 300 ms, so a busy page still answers.
+///
+/// A wait belongs to what is waited for, not to the call (`Page::patience`). A request that held a settle for its 2 s and is older than
+/// `STUCK` does not hold the next one: a new request does, with a 2 s of its own. (A reply after 3 s still shows in the second read.) Timers that held a settle for its 300 ms do not hold the next one, until an
+/// action or a new timer (or port) changes the page: a loop of short timers never ends, and the page can change in each of its runs.
 pub fn settle(p: &mut Page) {
     // A child page runs in the turns of its parent: the caller settled the top page.
     if !p.frame_path().is_empty() {
         return;
     }
-    let _ = p.wait_load(std::time::Duration::from_secs(10));
-    let start = std::time::Instant::now();
+    let _ = p.wait_load_call(std::time::Duration::from_secs(10));
+    let doc = p.generation();
+    if p.patience.doc != doc {
+        p.patience = bare::page::Patience { doc, acts: p.patience.acts, ..Default::default() };
+    }
+    // Since when only timers hold this settle: they get 300 ms of their own before the next settle skips them.
+    let mut timers_from = std::time::Instant::now();
+    let (start, (fetches, looped, acts)) = (std::time::Instant::now(), (p.patience.fetches, p.patience.looped, p.patience.acts));
     loop {
         let (more, next) = p.tick();
         let now = std::time::Instant::now();
         // Loader work that can run now, or a task due within 20 ms, holds the settle. A quiet loop (an animation frame loop or an
         // interval that changes nothing) does not: the engine's settle rule skips it, so a tick that ran it is no reason to go on.
-        let (fetching, due) = p.browser().map_or((false, more), |b| (b.pending_fetches() > 0, b.live_work() == Some(true) || b.blocks_settle(b.now() + 20.0)));
-        if (!fetching && !due) || crate::run::cancelled() || now.duration_since(start) > std::time::Duration::from_millis(if fetching { 2000 } else { 300 }) {
+        let (fetching, due, state) = p.browser().map_or((false, more, None), |b| {
+            let sched = b.sched_stats();
+            let state = (acts, sched.timers, sched.ports);
+            // Old requests that had their 2 s are not waited for; a request that came after them is.
+            let had = fetches.and_then(|t| Some(t.min(now.checked_sub(STUCK)?)));
+            let fetching = had.map_or_else(|| b.pending_fetches(), |t| b.fetches_since(t)) > 0;
+            let timers = looped != Some(state) && b.blocks_settle(b.now() + 20.0);
+            (fetching, b.live_work() == Some(true) || timers, Some(state))
+        });
+        if fetching {
+            timers_from = now;
+        }
+        let over = now.duration_since(start) > std::time::Duration::from_millis(if fetching { 2000 } else { 300 });
+        if (!fetching && !due) || crate::run::cancelled() || over {
+            let over = over && (fetching || due);
+            if !crate::run::cancelled() {
+                // The limit ended the wait: its cause has had its patience. Any other verdict of timers is kept while the page is as it was.
+                p.patience.fetches = if over && fetching { Some(start) } else { fetches };
+                p.patience.looped = if over && !fetching && now.duration_since(timers_from) > std::time::Duration::from_millis(300) { state } else { looped.filter(|l| Some(*l) == state) };
+            }
             break;
         }
         // No next time: the page stopped, but a `fetch` is still open (or a timer is due). Wait 5 ms, so the loop does not spin.
@@ -879,10 +910,16 @@ const FOLD: usize = 8;
 /// The lines of the full outline, and the rows that each line stands for. With `fold`, a run of `FOLD` or more links that share a
 /// depth and have a row with a ref above them (its `root`) becomes one line: `links x576 (first 3: "A", "B", "C") -> snapshot root=e910`.
 /// The refs of the folded links are minted, so they stay valid. A link that changed since the last snapshot is not in a run: it shows
-/// as its own line, with its `*`.
+/// as its own line, with its `*`. A run with no `root`, or with fewer than `FOLD` links, stays in the outline row by row.
 fn outline(rows: &[Row], mark: bool, fold: bool) -> (Vec<String>, Vec<std::ops::Range<usize>>) {
-    let link = |r: &Row| r.node.is_some() && !(mark && r.changed) && r.text.split_once("] ").is_some_and(|(_, t)| t.starts_with("link"));
+    let link = |r: &Row| {
+        #[cfg(test)]
+        WORK.with(|w| w.set(w.get() + 1));
+        r.node.is_some() && !(mark && r.changed) && r.text.split_once("] ").is_some_and(|(_, t)| t.starts_with("link"))
+    };
     let (mut lines, mut spans) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
+    // The rows before `i` that no later row of their depth or lower hides: the nearest one of a lower depth than a row is the last one here.
+    let mut above: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < rows.len() {
         let mut end = i + 1;
@@ -891,19 +928,33 @@ fn outline(rows: &[Row], mark: bool, fold: bool) -> (Vec<String>, Vec<std::ops::
                 end += 1;
             }
         }
-        let root = rows[..i].iter().rev().find(|r| r.depth < rows[i].depth).and_then(|r| r.text.strip_prefix("[e")).and_then(|t| t.split(']').next());
-        if let (true, Some(root)) = (end - i >= FOLD, root) {
+        while above.last().is_some_and(|&a| {
+            #[cfg(test)]
+            WORK.with(|w| w.set(w.get() + 1));
+            rows[a].depth >= rows[i].depth
+        }) {
+            above.pop();
+        }
+        let root = (end - i >= FOLD).then(|| above.last().and_then(|&a| rows[a].text.strip_prefix("[e")).and_then(|t| t.split(']').next())).flatten();
+        if let Some(root) = root {
             let first: Vec<&str> = rows[i..i + 3].iter().map(|r| r.text.split_once(" \"").map_or("\"\"", |(_, n)| n)).collect();
             lines.push(format!("{}links x{} (first 3: {}) -> snapshot root=e{root}", indent(rows[i].depth), end - i, first.iter().map(|n| format!("\"{n}")).collect::<Vec<_>>().join(", ")));
+            spans.push(i..end);
         } else {
-            // A run with no row above it that has a ref has no `root` to open it: it stays in the outline.
-            end = i + 1;
-            lines.push(rows[i].render(mark));
+            // Every row of the run has the same `root` (the rows before it, none of a lower depth): none can be folded.
+            lines.extend(rows[i..end].iter().map(|r| r.render(mark)));
+            spans.extend((i..end).map(|j| j..j + 1));
         }
-        spans.push(i..end);
+        above.push(end - 1);
         i = end;
     }
     (lines, spans)
+}
+
+// The count of the steps of `outline`, for its test: it must grow in step with the rows.
+#[cfg(test)]
+thread_local! {
+    static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Only the changed rows, each after the rows that hold it (the nearest row of each lower depth before it): the index of each row and its line.
@@ -1769,6 +1820,10 @@ pub fn size(p: &mut Page) -> Option<(usize, usize)> {
         (d.len(), items.len())
     })
 }
+
+#[cfg(test)]
+#[path = "snap_outline_tests.rs"]
+mod outline_tests;
 
 #[cfg(test)]
 mod tests {

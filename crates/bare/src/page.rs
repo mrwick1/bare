@@ -101,6 +101,19 @@ pub struct Waiting {
 /// The step budget of one task of a live page (`EvalLimits::default()` gives 100M).
 const LIVE_TASK_STEPS: u64 = 500_000_000;
 
+/// What the driver's `settle` remembers about the document `doc`, so that a wait is paid once: a request that had its wait, and a timer
+/// loop that had its wait. `acts` counts the driver's actions on the page.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Patience {
+    pub doc: usize,
+    pub acts: u64,
+    /// The start of the last settle that waited out its limit for requests: a request queued before it had its wait. The settle after it
+    /// still waits for a request that is younger than 5 s.
+    pub fetches: Option<Instant>,
+    /// The state (`acts`, timers, ports) at the end of the last settle that waited out its limit for timers.
+    pub looped: Option<(u64, usize, usize)>,
+}
+
 pub struct Page {
     pub(crate) source: Source,
     pub(crate) frame: Option<Frame>,
@@ -164,6 +177,8 @@ pub struct Page {
     pub quiet: bool,
     /// A driver action may target an element with `aria-disabled="true"` (`force`); a disabled control is still refused.
     pub force_aria: bool,
+    /// What the driver's `settle` remembers between two calls.
+    pub patience: Patience,
     /// The hook of `wake_on_done`: a wake tells the loop that a job ended.
     woken: Option<bare_net::parallel::EndHook>,
     /// `bare_net::parallel::ends` when the last `tick` began: a wait after the tick ends at once if a job ended since.
@@ -397,6 +412,7 @@ impl Page {
             band: IRect { x0: 0, y0: 0, x1: 0, y1: 0 },
             ext: (false, Vec::new()),
             epoch: 0,
+            patience: Patience::default(),
             last_hit: None,
             check_frames: std::env::var_os("BARE_CHECK_FRAMES").is_some_and(|v| v == "1"),
             whole: 4096,
@@ -633,6 +649,16 @@ impl Page {
             Some(next) => Err(Some(next)),
             None => Ok(Err(if bare_net::vclock::instant() < end && next.is_none() { self.no_document() } else { "the time limit passed before load".into() })),
         }
+    }
+
+    /// `wait_load` for a call of an agent. A document gets `limit` of waiting in all, counted from the time it came in, and not `limit` for each
+    /// call: a frame that never answers holds `load` for good, and each call waited the whole `limit` again. A document on its way gets all of `limit`.
+    pub fn wait_load_call(&mut self, limit: Duration) -> Result<(), String> {
+        let age = match &self.source {
+            Source::Session(s) if s.loading().is_none() => s.document_age().unwrap_or_default(),
+            _ => Duration::ZERO,
+        };
+        self.wait_load(limit.saturating_sub(age))
     }
 
     /// Is a document on its way, or in but not shown yet? A live session loads it in the ticks after `open` and `navigate`.
