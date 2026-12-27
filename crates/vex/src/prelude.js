@@ -162,6 +162,32 @@ function flatten(target, source, n, depth, k, fn) {
   }
   return k;
 }
+// `Object.groupBy` and `Map.groupBy`.
+function needGroups(items, cb) {
+  if (items === undefined || items === null) throw new TypeError('cannot group undefined or null');
+  if (typeof cb !== 'function') throw new TypeError('the callback of groupBy is not a function');
+}
+function object_groupBy(items, cb) {
+  needGroups(items, cb);
+  var g = setProto({}, null), i = 0;
+  for (var v of items) {
+    var k = cb(v, i++);
+    if (typeof k !== 'symbol') k = `${k}`;
+    var a = g[k];
+    if (a === undefined) g[k] = [v];
+    else arrayPut(a, a.length, v);
+  }
+  return g;
+}
+function map_groupBy(items, cb) {
+  needGroups(items, cb);
+  var g = groupOf(), i = 0;
+  for (var v of items) {
+    var a = groupOf(g, cb(v, i++));
+    arrayPut(a, a.length, v);
+  }
+  return g;
+}
 function array_keys() { return arrayIterator(obj(this), 0); }
 function array_values() { return arrayIterator(obj(this), 1); }
 function array_entries() { return arrayIterator(obj(this), 2); }
