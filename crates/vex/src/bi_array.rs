@@ -11,7 +11,7 @@ use crate::bi_object::{Desc, H_SEARCH};
 use crate::bi_symbol::{ITERATOR, SPECIES};
 use crate::builtins::{HIDDEN, NativeFn, arg};
 use crate::interp_rt::{ErrKind, Key, R, Realm};
-use crate::object::{F_ARGS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZYM, F_LEN_RO, F_NOEXT, F_SLOWIDX, Obj};
+use crate::object::{F_ARGS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZYM, F_LEN_RO, F_NOEXT, F_SLOWIDX, K_PROXY, MAX_DENSE, Obj};
 use crate::string::{Chars, Str};
 use crate::value::Value;
 
@@ -186,6 +186,108 @@ fn put(rt: &mut Realm, a: Obj, i: f64, x: Value) -> R<()> {
     }
     let d = Desc { value: Some(x), w: Some(true), e: Some(true), c: Some(true), ..Desc::default() };
     if rt.define_own(a, k, &d)? { Ok(()) } else { rt.type_error("cannot define the property") }
+}
+
+/// An array or `arguments` object whose elements are data: the copy and search methods may read its dense record.
+fn dense_src(v: Value) -> Option<Obj> {
+    Realm::obj(v).filter(|o| o.is_indexed() && !o.has_flag(F_SLOWIDX))
+}
+
+/// Can the result `a` of `species_create` take a block of elements? A real array with plain elements.
+fn takes_block(rt: &Realm, a: Obj) -> bool {
+    plain(a) && rt.is_array(a)
+}
+
+/// Make the elements of `a` a copy of `src[s..e]` when that range is dense and has no hole (so no prototype is read, and no user code
+/// runs). False: nothing changed, and the caller takes the step-by-step path.
+fn copy_range(rt: &mut Realm, a: Obj, src: Value, s: usize, e: usize) -> bool {
+    let Some(src) = dense_src(src).filter(|_| takes_block(rt, a)) else { return false };
+    src.with_dense(|v| v.get(s..e).is_some_and(|x| !x.contains(&Value::HOLE) && a.set_dense(&mut rt.heap, x).is_some())) == Some(true)
+}
+
+/// Why [`scan`] stopped before it had an answer: at a hole (the prototype chain decides), or at a string or BigInt that needs the heap.
+enum Stop {
+    Hole(usize),
+    Heap(usize),
+}
+
+/// Search the dense values `o[k..len]` for `x` (`zero`: `SameValueZero`, as `includes`; else strict equality). Nothing allocates.
+fn scan(o: Value, k: usize, len: usize, x: Value, zero: bool) -> Result<Option<usize>, Stop> {
+    let Some(r) = dense_src(o).and_then(|src| {
+        src.with_dense(|v| {
+            let end = len.min(v.len());
+            let tail = v.get(k..end).unwrap_or(&[]);
+            if let Some(f) = x.as_f64() {
+                let nan = zero && f.is_nan();
+                for (i, &e) in tail.iter().enumerate() {
+                    match e.as_f64() {
+                        Some(g) if g == f || (nan && g.is_nan()) => return Ok(Some(k + i)),
+                        Some(_) => {}
+                        None if e.is_hole() => return Err(Stop::Hole(k + i)),
+                        None => {}
+                    }
+                }
+            } else if let Some(xs) = Realm::str_of(x) {
+                let xr = xs.resolve();
+                for (i, &e) in tail.iter().enumerate() {
+                    if e == x {
+                        return Ok(Some(k + i));
+                    }
+                    if let Some(es) = Realm::str_of(e) {
+                        // The same units need the same length, form and hash; only then the contents (a rope must flatten) decide.
+                        let er = es.resolve();
+                        if er == xr {
+                            return Ok(Some(k + i));
+                        }
+                        let (ha, hb) = (er.cached_hash(), xr.cached_hash());
+                        if er.len() == xr.len() && er.is_two_byte() == xr.is_two_byte() && (ha == 0 || hb == 0 || ha == hb) {
+                            match (er.chars(), xr.chars()) {
+                                (Some(a), Some(b)) if a.same(&b) => return Ok(Some(k + i)),
+                                (Some(_), Some(_)) => {}
+                                _ => return Err(Stop::Heap(k + i)),
+                            }
+                        }
+                    } else if e.is_hole() {
+                        return Err(Stop::Hole(k + i));
+                    }
+                }
+            } else {
+                let big = Realm::big_of(x).is_some();
+                for (i, &e) in tail.iter().enumerate() {
+                    if e == x {
+                        return Ok(Some(k + i));
+                    }
+                    if e.is_hole() {
+                        return Err(Stop::Hole(k + i));
+                    }
+                    if big && Realm::big_of(e).is_some() {
+                        return Err(Stop::Heap(k + i));
+                    }
+                }
+            }
+            if end < len { Err(Stop::Hole(end.max(k))) } else { Ok(None) }
+        })
+    }) else {
+        return Err(Stop::Hole(k));
+    };
+    r
+}
+
+/// The first part of `indexOf` and `includes`: the answer from the dense values, or the position where the step-by-step loop goes on.
+fn search(rt: &mut Realm, o: Value, mut k: usize, len: usize, x: Value, zero: bool) -> Result<Option<usize>, usize> {
+    loop {
+        match scan(o, k, len, x, zero) {
+            Ok(r) => return Ok(r),
+            Err(Stop::Hole(i)) => return Err(i),
+            Err(Stop::Heap(i)) => {
+                let Some(e) = dense_src(o).and_then(|s| s.get_element(i as u32)) else { return Err(i) };
+                if rt.strict_eq(e, x) {
+                    return Ok(Some(i));
+                }
+                k = i + 1;
+            }
+        }
+    }
 }
 
 pub(crate) fn prelude_species(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
@@ -511,6 +613,9 @@ fn slice(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let len = len_of(rt, o)?;
     let (mut k, fin) = (rel(rt, arg(args, 0), 0.0, len)?, rel(rt, arg(args, 1), len, len)?);
     let a = species_create(rt, o, (fin - k).max(0.0))?;
+    if copy_range(rt, a, o, k as usize, fin.max(k) as usize) {
+        return Ok(a.value());
+    }
     let mut n = 0.0;
     while k < fin {
         if has_at(rt, o, k)? {
@@ -606,9 +711,40 @@ fn spreads(rt: &mut Realm, v: Value) -> R<bool> {
     rt.is_array_value(v)
 }
 
+/// The number of elements that `v` gives to the result `a` of `concat`, when no user code can run to tell it (see [`spreads`]) and a block
+/// copy gives them all: a value, an object that is no array, or a dense array with no hole.
+fn block_len(rt: &mut Realm, a: Obj, v: Value) -> Option<usize> {
+    let Some(o) = Realm::obj(v) else { return Some(1) };
+    if v == a.value() || o.is_kind(K_PROXY) || rt.concat_spreadable.is_some_and(|k| rt.lookup_g(o, k).is_some()) {
+        return None;
+    }
+    if !rt.is_array(o) {
+        return Some(1);
+    }
+    dense_src(v)?.with_dense(|d| (d.len() == o.len() as usize && !d.contains(&Value::HOLE)).then_some(d.len()))?
+}
+
 fn concat(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let o = this_val(rt, this)?;
     let a = species_create(rt, o, 0.0)?;
+    if takes_block(rt, a) {
+        // Only arrays with a dense record and no hole, and plain values: no user code runs, so one block is the result. Not when the result is
+        // one of the sources (a species can do that): the loop below reads what it wrote.
+        let all = || std::iter::once(o).chain(args.iter().copied());
+        // The size comes first, so a result that is too long makes no buffer.
+        if let Some(n) = all().try_fold(0usize, |n, e| n.checked_add(block_len(rt, a, e)?).filter(|&n| n <= MAX_DENSE)) {
+            let mut buf: Vec<Value> = Vec::with_capacity(n);
+            for e in all() {
+                match dense_src(e).filter(|x| rt.is_array(*x)) {
+                    Some(s) => _ = s.with_dense(|v| buf.extend_from_slice(v)),
+                    None => buf.push(e),
+                }
+            }
+            if a.set_dense(&mut rt.heap, &buf).is_some() {
+                return Ok(a.value());
+            }
+        }
+    }
     let mut n = 0.0;
     for e in std::iter::once(o).chain(args.iter().copied()) {
         if spreads(rt, e)? {
@@ -697,6 +833,12 @@ fn index_of(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         return Ok(Value::int(-1));
     }
     let mut k = if n >= 0.0 { n } else { (len + n).max(0.0) };
+    if k < len {
+        match search(rt, o, k as usize, len as usize, arg(args, 0), false) {
+            Ok(r) => return Ok(r.map_or(Value::int(-1), |i| Realm::num(i as f64))),
+            Err(i) => k = i as f64,
+        }
+    }
     while k < len {
         if has_at(rt, o, k)? {
             let v = get_at(rt, o, k)?;
@@ -751,6 +893,12 @@ fn includes(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let x = arg(args, 0);
     let nan = x.as_f64().is_some_and(f64::is_nan);
     let mut k = if n >= 0.0 { n } else { (len + n).max(0.0) };
+    if k < len {
+        match search(rt, o, k as usize, len as usize, x, true) {
+            Ok(r) => return Ok(Value::bool(r.is_some())),
+            Err(i) => k = i as f64,
+        }
+    }
     while k < len {
         // `includes` reads a hole as `undefined` and counts `NaN` as equal to itself.
         let v = get_at(rt, o, k)?;

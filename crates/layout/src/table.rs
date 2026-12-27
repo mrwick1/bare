@@ -921,8 +921,9 @@ struct Laid {
     frag: usize,
     from: usize,
     end: usize,
-    /// The height of the border box, and the baseline from its top.
+    /// The height of the border box, the part of it that the content needs with the border and the padding, and the baseline from its top.
     h: f32,
+    natural: f32,
     base: Option<f32>,
 }
 
@@ -997,12 +998,14 @@ fn layout_inner(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, plan: &Plan)
                         let done = block::sized_with(cx, cn, Space { width: space.width, height: None }, Some((content, 0.0, 0.0)), None, Pos::default(), Some((cell.border, padding)));
                         l.frag = done.fragment;
                         l.h = done.height;
+                        l.natural = done.content + cell.border.vertical() + padding.vertical();
                         l.base = done.baseline;
                     }
                     Src::Run { parent, first, last } => {
                         let (h, base) = run_layout(cx, parent, first, last, cw);
                         l.frag = usize::MAX;
                         l.h = h;
+                        l.natural = h;
                         l.base = base;
                     }
                 }
@@ -1121,7 +1124,8 @@ fn layout_inner(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, plan: &Plan)
                 let l = laid[ci as usize];
                 let (r0, r1) = (cell.row as usize, (cell.row + cell.rows) as usize);
                 let h = height[r0..r1].iter().sum::<f32>() + (cell.rows - 1) as f32 * vs;
-                let natural = l.h.max(cell.min_h);
+                // The content moves, not the `height` of the cell (Chrome).
+                let natural = l.natural;
                 let dy = match align_of(cx, &cell) {
                     Align::Top => 0.0,
                     Align::Middle => crate::font::share(h - natural, 2.0),
