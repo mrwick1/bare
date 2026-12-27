@@ -52,7 +52,6 @@ pub(crate) const PRE: &[(&str, Pd)] = &[
     ("int", Func("int")),
     ("check", Func("check")),
     ("bound", Func("bound")),
-    ("defaultCompare", Func("defaultCompare")),
     ("mergeSort", Func("mergeSort")),
     ("sortList", Func("sortList")),
     ("flatten", Func("flatten")),
@@ -68,7 +67,9 @@ pub(crate) const PRE: &[(&str, Pd)] = &[
     ("bind", Native(crate::builtins::bind_callback, 2, "bind")),
     ("arraySpecies", Native(crate::bi_array::prelude_species, 2, "arraySpecies")),
     ("arrayPut", Native(crate::bi_array::prelude_array_put, 3, "arrayPut")),
-    ("arrayString", Native(crate::bi_array::prelude_array_string, 1, "arrayString")),
+    ("needGroups", Func("needGroups")),
+    ("groupOf", Native(crate::bi_collections::prelude_group_of, 2, "groupOf")),
+    ("arraySortDefault", Native(crate::bi_array::prelude_sort_default, 3, "arraySortDefault")),
 ];
 
 /// The number of slots.

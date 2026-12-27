@@ -1,0 +1,45 @@
+title: t
+[e] link "L1"
+[e] link "L2"
+[e] link "L3"
+[e] link "L4"
+[e] link "L5"
+[e] link "L6"
+[e] link "L7"
+[e] link "L8"
+[e] link "L9"
+[e] link "L10"
+[e] button "B"
+[e] link "M1"
+[e] link "M2"
+[e] list
+ links x9 (first 3: "N1", "N2", "N3") -> snapshot root=e
+--
+title: t
+[e] navigation
+ links x9 (first 3: "L1", "L2", "L3") -> snapshot root=e
+--
+title: t
+[e] link "L1"
+[e] link "L2"
+[e] link "L3"
+[e] link "L4"
+[e] link "L5"
+[e] link "L6"
+[e] link "L7"
+[e] link "L8"
+[e] link "L9"
+[e] link "L10"
+[e] button "B"
+[e] link "M1"
+[e] link "M2"
+[e] list
+ [e] link "N1"
+ [e] link "N2"
+ [e] link "N3"
+ [e] link "N4"
+ [e] link "N5"
+ [e] link "N6"
+ [e] link "N7"
+ [e] link "N8"
+ [e] link "N9"

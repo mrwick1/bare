@@ -26,6 +26,8 @@ pub enum Layout {
     Rope = 3,
     /// A rope that was flattened: it points to the flat string.
     Indirect = 4,
+    /// A part of a flat one-byte string: it points to that string and holds an offset (`string.rs`).
+    View = 5,
     /// An object: its shape says what its slots are.
     Object = 16,
     /// A weak table (a `WeakMap` or `WeakSet`): entries of a weak key and a value. The collector treats it as an ephemeron table.
@@ -44,20 +46,9 @@ pub enum Layout {
 impl Layout {
     #[inline]
     const fn from_code(c: u8) -> Layout {
-        match c {
-            1 => Layout::OneByte,
-            2 => Layout::TwoByte,
-            3 => Layout::Rope,
-            4 => Layout::Indirect,
-            16 => Layout::Object,
-            17 => Layout::WeakTable,
-            18 => Layout::Indexed,
-            19 => Layout::Slots,
-            20 => Layout::Elements,
-            21 => Layout::Blob,
-            // A header of this crate never holds another code.
-            _ => unreachable!(),
-        }
+        debug_assert!(matches!(c, 1..=5 | 16..=21), "a header holds the code of a layout");
+        // SAFETY: a header gets its code from a `Layout` only (the fields of `CellHeader` are private), and the enum is `repr(u8)`.
+        unsafe { std::mem::transmute::<u8, Layout>(c) }
     }
 }
 

@@ -69,7 +69,8 @@ fn the_default_goes_from_top_to_bottom() {
 fn an_angle_and_a_corner() {
     // `to right` is 90deg.
     let c = one("background-image: linear-gradient(to right, red, blue)");
-    assert_eq!(c.pixel(30, 10), c.pixel(30, 49));
+    // The dither of Chrome gives two rows that are 8 apart the same pixels.
+    assert_eq!(c.pixel(30, 10), c.pixel(30, 42));
     near(&c, 10, 30, [253, 0, 2]);
     near(&c, 89, 30, [2, 0, 253]);
     // `to top right`: the other two corners have the same color, half way.

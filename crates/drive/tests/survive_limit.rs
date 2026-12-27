@@ -1,5 +1,5 @@
 //! A runaway script (the step budget ends it) does not stop the page: a later click, type and timer still work, as in Chrome.
-//! A page that aborts task after task is stopped, and the failing step names the reason. The server is on loopback.
+//! A page that aborts task after task goes on too. The server is on loopback.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -52,9 +52,9 @@ fn input_and_timers_work_after_a_runaway_script() {
 }
 
 #[test]
-fn a_page_that_aborts_task_after_task_fails_the_step_with_the_reason() {
-    // Six runaway tasks of 500 M steps each (the budget of a live page task): about 45 s.
-    let (code, out) = drive("chain", "timeout 120000\nopen ORIGIN/chain\nexpect css=\"#never\" count 1\n");
+fn a_page_that_aborts_task_after_task_goes_on_until_the_step_ends() {
+    // Each task runs out of its 500 M steps. No count of aborts stops the page, as in Chrome.
+    let (code, out) = drive("chain", "timeout 10000\nopen ORIGIN/chain\nexpect css=\"#never\" count 1\n");
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("the page stopped") && out.contains("aborted by script budgets"), "{out}");
+    assert!(out.matches("the Steps budget ended the timer or queued task. The page goes on").count() > 1 && !out.contains("the page stopped"), "{out}");
 }

@@ -358,8 +358,8 @@ fn revive(rt: &mut Realm, holder: Obj, key: Key, callback: Value, depth: usize) 
         if depth >= MAX_DEPTH || (depth >= 32 && depth % 16 == 0 && stacker::remaining_stack().is_some_and(|n| n < 128 << 10)) {
             return Err(rt.error(ErrKind::Range, "JSON is nested too deeply"));
         }
-        if rt.is_array(o) {
-            for i in 0..o.len() {
+        if rt.is_array_value(value)? {
+            for i in 0..len_of(rt, value)? as u32 {
                 revive_child(rt, o, Key::Idx(i), callback, depth + 1)?;
             }
         } else {
@@ -468,7 +468,7 @@ impl Writer {
             if o.is_callable() {
                 return Ok(false);
             }
-            return if rt.is_array(o) { self.array(rt, o, indent) } else { self.object(rt, o, indent) }.map(|()| true);
+            return if rt.is_array_value(v)? { self.array(rt, o, indent) } else { self.object(rt, o, indent) }.map(|()| true);
         }
         if v.is_null() {
             push_ascii(&mut self.out, "null");
@@ -563,7 +563,9 @@ impl Writer {
 fn stringify(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
     let (replacer, mut space) = (arg(args, 1), arg(args, 2));
     let mut keys = None;
-    if let Some(r) = Realm::obj(replacer).filter(|r| rt.is_array(*r)) {
+    if let Some(r) = Realm::obj(replacer).filter(|r| !r.is_callable())
+        && rt.is_array_value(replacer)?
+    {
         let n = len_of(rt, r.value())?;
         let mut list: Vec<Value> = Vec::new();
         let mut i = 0.0;

@@ -16,18 +16,35 @@
 //! for a line, no scrollbar pass of an ancestor runs again (`Cx::again`), and no static position of an absolute or fixed box is
 //! inside it (`Cx::statics`). Each later layout either writes the `Rec` of a block it lays out, or forgets it, so the kept
 //! results always match the fragments of the last layout.
+//!
+//! Flex and grid items (`keep_items.rs`) are roots of stable blocks too: the block children of an item that changed come from the last layout.
+//! A container can lay an item out two times (its natural height, then the stretched one). So a `Rec` that this layout wrote is not used in
+//! it (`Rec::epoch`): the old fragments are not the ones that it is about.
 
 use crate::block::{Done, Pos, Space};
 use crate::fragment::{Fragment, Kind, Rect};
 use crate::{Cx, Fast};
 use bare_html::dom::NodeId;
 
-const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
+
+/// Where the fragments of a flex or grid item in `Kept::rel` come from.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub(crate) enum Item {
+    /// The box was not an item when it was laid out last.
+    #[default]
+    No,
+    /// From the last run of the item: the `Rec`s of the blocks inside it are about these fragments.
+    Laid,
+    /// From an older run that was put back: no block inside may be taken from them.
+    Put,
+}
 
 /// What a stable block read and wrote, from one layout.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Rec {
     ok: bool,
+    item: Item,
     width: u32,
     height: Option<u32>,
     depth: u32,
@@ -40,6 +57,10 @@ struct Rec {
     items: u32,
     /// The offsets and scrollbars that the block and its subtree wrote by node (`Cx::set_rel`, `Cx::set_bars`).
     sets: u32,
+    /// The layout that wrote this (`Kept::epoch`).
+    epoch: u32,
+    /// No percent inside asks for the height of the containing block: the result is the same for each `height`.
+    free: bool,
 }
 
 /// The counters of `Cx` when a stable block starts.
@@ -69,17 +90,23 @@ pub struct Kept {
     bars: Fast<(bool, bool)>,
     /// The size of the window that the layout was made for.
     viewport: (f32, f32),
+    /// The version of the web faces that the layout was made with (`web::version`): a face that loaded changes every width of its text.
+    fonts: u32,
     /// How many fragments the layout copied from the last one.
     reused: usize,
     /// Memory for the fragments of the next layout (`recycle`).
     room: Vec<Fragment>,
+    /// The number of the layout that made this.
+    pub(crate) epoch: u32,
+    /// The flex and grid items (`keep_items.rs`).
+    pub(crate) items: crate::keep_items::Items,
 }
 
 /// How a layout uses the kept results.
 pub(crate) struct Keep<'a> {
     pub(crate) kept: Kept,
     /// The fragments of the last layout (`Kept::rel` of it), and the dirty nodes. `None`: lay out all and keep the results.
-    old: Option<(Vec<Fragment>, &'a [bool])>,
+    pub(crate) old: Option<(Vec<Fragment>, &'a [bool])>,
     /// The memory of `Kept::rel` when it is not read.
     spare: Vec<Fragment>,
 }
@@ -107,6 +134,31 @@ impl Kept {
         self.reused
     }
 
+    fn item(&self, node: NodeId) -> Item {
+        match self.slot.get(node.index()) {
+            Some(&s) if s != NONE => self.recs[s as usize].item,
+            _ => Item::No,
+        }
+    }
+
+    /// The end of a layout: note where its items are in `rel`.
+    fn find_items(&mut self) {
+        let mut at = std::mem::take(&mut self.items.at);
+        at.clear();
+        let mut i = 0;
+        while let Some(f) = self.rel.get(i).filter(|_| self.items.any) {
+            i += 1;
+            if f.kind == Kind::Box {
+                match self.item(f.node) {
+                    Item::Put => i = i.max(f.end as usize),
+                    Item::Laid => drop(at.insert(f.node.index() as u32, i as u32 - 1)),
+                    Item::No => {}
+                }
+            }
+        }
+        self.items.at = at;
+    }
+
     /// Give the fragments of the layout that made this, when they are not needed now: the next layout writes in their memory.
     pub fn recycle(&mut self, fragments: Vec<Fragment>) {
         self.room = fragments;
@@ -126,7 +178,8 @@ impl<'a> Keep<'a> {
     /// `dirty: None`: lay out all and keep the new results.
     pub(crate) fn new(mut kept: Kept, dirty: Option<&'a [bool]>, viewport: (f32, f32)) -> Keep<'a> {
         let rel = std::mem::take(&mut kept.rel);
-        let (old, spare) = match dirty.filter(|_| kept.viewport == viewport && !rel.is_empty()) {
+        let fonts = crate::web::version();
+        let (old, spare) = match dirty.filter(|_| kept.viewport == viewport && kept.fonts == fonts && !rel.is_empty()) {
             Some(d) => (Some((rel, d)), Vec::new()),
             None => {
                 // No result of the last layout is used: start again, and keep the memory.
@@ -136,7 +189,10 @@ impl<'a> Keep<'a> {
             }
         };
         kept.viewport = viewport;
+        kept.fonts = fonts;
         kept.reused = 0;
+        kept.epoch = kept.epoch.wrapping_add(1);
+        kept.items.start(old.as_ref().map(|o| o.1), kept.epoch);
         Keep { kept, old, spare }
     }
 
@@ -148,6 +204,7 @@ impl<'a> Keep<'a> {
         self.kept.rel = buf;
         self.kept.offsets.clone_from(rel);
         self.kept.bars.clone_from(bars);
+        self.kept.find_items();
         self.kept
     }
 
@@ -166,14 +223,31 @@ impl<'a> Keep<'a> {
         }
     }
 
+    /// Did nothing change in `node` and in all that is inside it since the last layout? `false` when that is not known.
+    #[inline]
+    pub(crate) fn clean(&self, node: NodeId) -> bool {
+        self.old.as_ref().is_some_and(|(_, dirty)| !dirty.get(node.index()).copied().unwrap_or(true))
+    }
+
+    /// Count fragments that did not have to be made.
+    pub(crate) fn count(&mut self, n: usize) {
+        self.kept.reused += n;
+    }
+
     /// Forget the result of `node`: it is laid out now in a way that is not kept.
     #[inline]
     pub(crate) fn forget(&mut self, node: NodeId) {
         if let Some(&s) = self.kept.slot.get(node.index())
             && s != NONE
         {
-            self.kept.recs[s as usize].ok = false;
+            let rec = &mut self.kept.recs[s as usize];
+            (rec.ok, rec.item) = (false, Item::No);
         }
+    }
+
+    /// `node` is an item with a new result: its `Rec` as a block is not about it.
+    pub(crate) fn set_item(&mut self, node: NodeId, item: Item) {
+        self.write(node, Rec { item, ..Rec::default() });
     }
 
     fn write(&mut self, node: NodeId, rec: Rec) {
@@ -245,8 +319,10 @@ impl Cx<'_> {
         c.at = end;
         let keep = self.keep.as_ref().expect("checked");
         let usable = !dirty.get(b.index()).copied().unwrap_or(true) && self.floats.is_empty() && self.marker.is_none() && self.again == 0;
-        let Some(&r) = keep.rec(b).filter(|r| usable && r.width == space.width.to_bits() && r.height == space.height.map(f32::to_bits) && r.depth == self.depth as u32 && r.number == self.number) else {
-            return Err(Next::Old(i));
+        let Some(&r) = keep.rec(b).filter(|r| usable && r.epoch != keep.kept.epoch && r.width == space.width.to_bits() && (r.free || r.height == space.height.map(f32::to_bits)) && r.depth == self.depth as u32 && r.number == self.number) else {
+            // The fragments of an item that was put back are not the ones that the `Rec`s inside it are about.
+            let put = keep.kept.item(b) == Item::Put;
+            return Err(if put { Next::Fresh } else { Next::Old(i) });
         };
         // Copy the subtree: its `end` places move with it, and the parent places its top fragment.
         let from = self.out.len() as u32;
@@ -305,7 +381,17 @@ impl Cx<'_> {
     /// The end of the layout of a stable block: keep its result, or forget it when it read state that the `Rec` does not hold.
     pub(crate) fn keep_result(&mut self, node: NodeId, space: Space, e: Entry, done: &Done) {
         let ok = e.clean && self.floats.is_empty() && self.marker.is_none() && self.statics == e.statics && self.waiting == e.waiting;
+        let unknown = self.unknown.get().wrapping_sub(e.unknown);
+        let keep = self.keep.as_mut().expect("a stable block has a keep");
+        // With no height given, each percent of it counts as unknown. A layout at a height does not count them: it takes the answer of the
+        // layout with none that this same layout made before it.
+        let free = if self.flows.is_some() {
+            false
+        } else if space.height.is_none() { unknown == 0 } else { keep.rec(node).is_some_and(|r| r.free && r.epoch == keep.kept.epoch) };
         let rec = Rec {
+            item: Item::No,
+            epoch: keep.kept.epoch,
+            free,
             ok,
             width: space.width.to_bits(),
             height: space.height.map(f32::to_bits),
@@ -314,18 +400,17 @@ impl Cx<'_> {
             done: *done,
             number_out: self.number,
             work: self.work.wrapping_sub(e.work),
-            unknown: self.unknown.get().wrapping_sub(e.unknown),
+            unknown,
             scrolls: self.scrolls.wrapping_sub(e.scrolls),
             items: self.items.wrapping_sub(e.items),
             sets: self.sets.wrapping_sub(e.sets),
         };
-        let keep = self.keep.as_mut().expect("a stable block has a keep");
         if ok { keep.write(node, rec) } else { keep.forget(node) }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use bare_css::cascade::{Origin, RuleSet, Styles, UA_CSS};
     use bare_html::dom::{Document, NodeData, NodeId};
     use bare_html::tree::parse;
@@ -350,10 +435,10 @@ mod tests {
         }
     }
 
-    fn styles(doc: &mut Document) -> Styles {
+    fn styles(doc: &mut Document, css: &str) -> Styles {
         let mut rules = RuleSet::new((800.0, 600.0));
         rules.add(doc, UA_CSS, Origin::UserAgent);
-        rules.add(doc, CSS, Origin::Author);
+        rules.add(doc, css, Origin::Author);
         rules.compute(doc)
     }
 
@@ -375,15 +460,21 @@ mod tests {
         (0..1 + r.below(12)).map(|i| ["fox", "a", "jumps", "over", "the", "lazy", "dog"][(i + r.below(7)) % 7]).collect::<Vec<_>>().join(" ")
     }
 
-    fn class(r: &mut Rng) -> String {
-        (0..r.below(3)).map(|_| CLASSES[r.below(CLASSES.len())]).collect::<Vec<_>>().join(" ")
+    fn class(r: &mut Rng, classes: &[&str]) -> String {
+        (0..r.below(3)).map(|_| classes[r.below(classes.len())]).collect::<Vec<_>>().join(" ")
     }
 
     /// Random changes, each followed by a full cascade, a layout that reuses the last one, and a full layout: the fragments must be the same.
     #[test]
     fn a_kept_layout_equals_a_full_layout_after_random_changes() {
+        let copied = random(CSS, &CLASSES, 1..13);
+        assert!(copied > 10_000, "the layouts copied only {copied} fragments");
+    }
+
+    /// The random changes of the test above, for a style sheet and the classes that the elements get. Gives how many fragments were copied.
+    pub(crate) fn random(css: &str, classes: &[&str], seeds: std::ops::Range<u64>) -> usize {
         let mut copied = 0;
-        for seed in 1..=12u64 {
+        for seed in seeds {
             let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut doc = parse("<!doctype html><body></body>");
             let body = doc.children(doc.children(doc.root()).last().unwrap()).last().unwrap();
@@ -391,12 +482,12 @@ mod tests {
             for _ in 0..60 {
                 let (els, _) = nodes(&doc, body);
                 let parent = els[r.below(els.len())];
-                let c = class(&mut r);
+                let c = class(&mut r, classes);
                 let el = doc.insert_element(parent, None, TAGS[r.below(TAGS.len())], &[("class", c.as_str())]);
                 let t = doc.create_text(&words(&mut r));
                 doc.move_to(t, el, None);
             }
-            let mut st = styles(&mut doc);
+            let mut st = styles(&mut doc, css);
             let mut layout = crate::layout_kept(&doc, &st, (800.0, 600.0), u64::MAX, None, None);
             for step in 0..150 {
                 let (els, texts) = nodes(&doc, body);
@@ -409,7 +500,7 @@ mod tests {
                     }
                     1 => {
                         let el = els[r.below(els.len())];
-                        let c = class(&mut r);
+                        let c = class(&mut r, classes);
                         doc.set_attr(el, "class", &c);
                         touched.push(el);
                     }
@@ -417,7 +508,7 @@ mod tests {
                         let parent = els[r.below(els.len())];
                         let kids: Vec<_> = doc.children(parent).collect();
                         let before = if kids.is_empty() { None } else { Some(kids[r.below(kids.len())]) };
-                        let c = class(&mut r);
+                        let c = class(&mut r, classes);
                         let el = doc.insert_element(parent, before, TAGS[r.below(TAGS.len())], &[("class", c.as_str())]);
                         let t = doc.create_text(&words(&mut r));
                         doc.move_to(t, el, None);
@@ -435,7 +526,7 @@ mod tests {
                         touched.push(el);
                     }
                 }
-                let new = styles(&mut doc);
+                let new = styles(&mut doc, css);
                 // Dirty: the touched nodes, the new nodes and the elements whose values changed, and all their ancestors.
                 let mut dirty = vec![false; doc.len()];
                 let mut all = vec![doc.root()];
@@ -465,6 +556,6 @@ mod tests {
                 }
             }
         }
-        assert!(copied > 10_000, "the layouts copied only {copied} fragments");
+        copied
     }
 }
