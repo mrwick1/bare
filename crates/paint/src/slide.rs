@@ -106,6 +106,6 @@ fn cut(st: &mut State, canvas: &mut Canvas, shape: &Shape, clip: IRect, paint: i
     let from = st.saved.len();
     canvas.save(r, st.saved);
     paint(st, canvas);
-    canvas.restore_outside(r, &st.saved[from..], shape, Rim::Picture);
+    canvas.restore_outside(r, &st.saved[from..], shape, Rim::Slid);
     st.saved.truncate(from);
 }
