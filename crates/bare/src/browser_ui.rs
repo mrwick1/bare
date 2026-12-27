@@ -1376,8 +1376,8 @@ pub(crate) fn dirty_boxes(doc: &Document, styles: &bare_css::cascade::Styles, ma
                     seed(el)
                 }
             }
-            // Only selectors read the form state.
-            Mark::Ui { .. } | Mark::Container { .. } => {}
+            // Only selectors read the form state. A picture of the same size moved no box.
+            Mark::Ui { .. } | Mark::Container { .. } | Mark::Pixels { .. } => {}
             Mark::Image { el } => seed(el),
         }
     }
@@ -1493,7 +1493,8 @@ impl<E: Eng> Browser<E> {
             let Some(changed) = dom.restyle_frame(it, &mut f.styles, builds, &marks, &old, &new)? else { return Ok(None) };
             f.since = Some((builds, new));
             let doc = dom.doc.borrow();
-            let mut out = Change::Same;
+            // A picture of the same size moved no box: only paint reads it.
+            let mut out = if marks.iter().any(|m| matches!(m, Mark::Pixels { .. })) { Change::Paint } else { Change::Same };
             let mut moved = Vec::new();
             for &(n, old) in &changed {
                 match f.styles.change_of(old, n) {

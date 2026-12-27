@@ -48,6 +48,8 @@ mod append;
 mod pseudo;
 #[cfg(test)]
 mod pseudo_tests;
+#[cfg(test)]
+mod pixels_mark_tests;
 mod ids;
 #[cfg(test)]
 mod ids_tests;
@@ -585,8 +587,10 @@ pub enum Mark {
     Text { node: NodeId },
     /// The form state of `el` changed (`set_ui`), or only the focus ring of it (`set_focus`).
     Ui { el: NodeId },
-    /// The picture of the `<img>` `el` came or went (`set_image`), or what an animation shows on `el` moved (`set_animated`).
+    /// The picture of the `<img>` `el` came, went or changed its size (`set_image`), or what an animation shows on `el` moved (`set_animated`).
     Image { el: NodeId },
+    /// The picture of `el` was replaced by one of the same size (`set_image`): layout and style read only the size, so only paint is new.
+    Pixels { el: NodeId },
     /// The size of the container `el` moved, or it became one or is none now (`set_containers`).
     Container { el: NodeId },
 }
@@ -1286,14 +1290,16 @@ impl Document {
     }
 
     /// Give the `<img>` `el` its decoded picture (`None` takes it away). Layout reads its size (the hints of the style) and paint draws it.
+    /// A picture of the size of the old one logs `Mark::Pixels`, not `Mark::Image`.
     pub fn set_image(&mut self, el: NodeId, image: Option<Bitmap>) {
         let key = el.index() as u32;
+        let same = matches!((&image, self.images.get(&key)), (Some(new), Some(old)) if (new.0, new.1) == (old.0, old.1));
         match image {
             Some(i) => self.images.insert(key, i),
             None => self.images.remove(&key),
         };
         self.revision += 1;
-        self.mark(Mark::Image { el });
+        self.mark(if same { Mark::Pixels { el } } else { Mark::Image { el } });
     }
 
     /// The text that the control `el` holds now, when it is not the one of its attributes or children (`set_fitted`). Layout asks it for a control that is
