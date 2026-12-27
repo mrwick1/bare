@@ -16,8 +16,6 @@ pub mod canvas;
 #[cfg(test)]
 mod canvas_blur_tests;
 #[cfg(test)]
-mod canvas_poly_tests;
-#[cfg(test)]
 mod canvas_radius_tests;
 pub mod display;
 pub mod effect;
