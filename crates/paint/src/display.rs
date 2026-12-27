@@ -1620,7 +1620,7 @@ impl<'a> Builder<'a> {
         let (doc, styles, used, list) = (self.doc, self.tree.styles, self.page.used, &mut *self.list);
         list.items.push(Item::PushClip(b));
         let mut open = Vec::new();
-        crate::svg::draw(doc, styles, used, f.node, (b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32), &mut |shape| list.svg_shape(shape, b, &mut open));
+        crate::svg::draw(doc, styles, used, f.node, svg_drawn(f, style), &mut |shape| list.svg_shape(shape, b, &mut open));
         list.items.push(Item::PopClip);
     }
 
@@ -1775,9 +1775,10 @@ impl<'a> Builder<'a> {
             return;
         }
         let px = |p| style.px(p);
-        let (l, t) = (px(Property::BorderLeftWidth) + px(Property::PaddingLeft), px(Property::BorderTopWidth) + px(Property::PaddingTop));
-        let w = f.rect.w - l - px(Property::BorderRightWidth) - px(Property::PaddingRight);
-        let h = f.rect.h - t - px(Property::BorderBottomWidth) - px(Property::PaddingBottom);
+        let (top, right, bottom, left) = if c == Control::Select { controls::around(style) } else { (0.0, 0.0, 0.0, 0.0) };
+        let (l, t) = (px(Property::BorderLeftWidth) + px(Property::PaddingLeft) + left, px(Property::BorderTopWidth) + px(Property::PaddingTop) + top);
+        let w = f.rect.w - l - px(Property::BorderRightWidth) - px(Property::PaddingRight) - right;
+        let h = f.rect.h - t - px(Property::BorderBottomWidth) - px(Property::PaddingBottom) - bottom;
         let content = IRect { x0: snap(f.rect.x + l), y0: snap(f.rect.y + t), x1: snap(f.rect.x + l + w), y1: snap(f.rect.y + t + h) };
         if content.intersect(self.view).is_empty() {
             return;
@@ -2212,10 +2213,18 @@ fn content_box(f: &Fragment, style: &ComputedStyle) -> IRect {
     IRect { x0: b.x0 + w(Property::PaddingLeft), y0: b.y0 + w(Property::PaddingTop), x1: b.x1 - w(Property::PaddingRight), y1: b.y1 - w(Property::PaddingBottom) }
 }
 
-/// The pixel box `(x, y, w, h)` where the `<svg>` of the fragment `f` draws: its content box (what `Builder::svg` gives `svg::draw`).
+/// The box `(x, y, w, h)` of the content of the `<svg>` of the fragment `f`, not rounded.
 pub fn svg_area(f: &Fragment, style: &ComputedStyle) -> (f32, f32, f32, f32) {
-    let b = content_box(f, style);
-    (b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+    let w = |line, pad| style.px(line).max(0.0) + style.px(pad).max(0.0);
+    let (left, top) = (w(Property::BorderLeftWidth, Property::PaddingLeft), w(Property::BorderTopWidth, Property::PaddingTop));
+    let (right, bottom) = (w(Property::BorderRightWidth, Property::PaddingRight), w(Property::BorderBottomWidth, Property::PaddingBottom));
+    (f.rect.x + left, f.rect.y + top, (f.rect.w - left - right).max(0.0), (f.rect.h - top - bottom).max(0.0))
+}
+
+/// `svg_area` where the `<svg>` is drawn: its box starts at a whole pixel, and keeps its size, as in Chrome.
+pub(crate) fn svg_drawn(f: &Fragment, style: &ComputedStyle) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = svg_area(f, style);
+    (x - f.rect.x + snap(f.rect.x) as f32, y - f.rect.y + snap(f.rect.y) as f32, w, h)
 }
 
 /// Has the control the look of the UA style sheet (border, background), so that Chrome draws it with its own theme? A style

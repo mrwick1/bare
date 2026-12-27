@@ -455,60 +455,97 @@ fn contrast(ink: usize) -> &'static [u8; 256] {
 }
 
 /// The first and the last x, from the pen, where the letter `c` meets the rows `band` (y down from the baseline): an underline leaves a gap there.
-/// The points of the outline in the band count, and the places where the outline crosses its two edges, as in Skia (`calculate_path_gap`).
-/// The answers are kept: a page asks for the same few letters.
 pub fn gap(face: bare_layout::font::Face, c: char, size: f32, slant: bool, band: (f32, f32)) -> Option<(f32, f32)> {
-    type Key = (bare_layout::font::Face, char, u32, bool, u32, u32);
-    thread_local!(static GAPS: std::cell::RefCell<HashMap<Key, Option<(f32, f32)>>> = Default::default());
+    let g = shared();
+    let (id, glyph) = g.glyph(face, c);
+    kept((0, id, glyph, size.to_bits(), slant, band.0.to_bits(), band.1.to_bits()), || {
+        let font = &g.font(id).font;
+        let k = bare_layout::font::cut(size) / font.units_per_em().unwrap_or(1000.0);
+        crossed(&leaned(&font.outline(GlyphId(glyph))?.curves, k, slant), band)
+    })
+}
+
+/// `gap` for the glyph `id` of the web instance `n`.
+pub fn gap_web(n: u16, id: u16, size: f32, slant: bool, band: (f32, f32)) -> Option<(f32, f32)> {
+    kept((bare_layout::web::generation(), WEB + n, id, size.to_bits(), slant, band.0.to_bits(), band.1.to_bits()), || {
+        bare_layout::web::instance_of(n, |inst, bytes| {
+            use ab_glyph::VariableFont;
+            let mut font = FontRef::try_from_slice_and_index(bytes, inst.index).ok()?;
+            for (tag, v) in &inst.coords {
+                font.set_variation(tag, *v);
+            }
+            let k = bare_layout::font::cut(size) * inst.adjust / font.units_per_em()?;
+            let mut segs = leaned(&font.outline(GlyphId(id))?.curves, k, slant && inst.synthetic_italic);
+            if inst.synthetic_bold {
+                heavier(&mut segs, size);
+            }
+            crossed(&segs, band)
+        })?
+    })
+}
+
+/// The instance set (0 for a built-in face), the face, the glyph, the size, the slant and the band.
+type GapKey = (u32, FaceId, u16, u32, bool, u32, u32);
+
+/// The answers are kept: a page asks for the same few letters.
+fn kept(key: GapKey, make: impl FnOnce() -> Option<(f32, f32)>) -> Option<(f32, f32)> {
+    thread_local!(static GAPS: std::cell::RefCell<HashMap<GapKey, Option<(f32, f32)>>> = Default::default());
     GAPS.with_borrow_mut(|gaps| {
         if gaps.len() > 4096 {
             gaps.clear();
         }
-        *gaps.entry((face, c, size.to_bits(), slant, band.0.to_bits(), band.1.to_bits())).or_insert_with(|| {
-            let (mut x0, mut x1) = (f32::MAX, f32::MIN);
-            let mut add = |x: f32| (x0, x1) = (x0.min(x), x1.max(x));
-            let g = shared();
-            let (id, glyph) = g.glyph(face, c);
-            let font = &g.font(id).font;
-            let k = bare_layout::font::cut(size) / font.units_per_em().unwrap_or(1000.0);
-            let lean = if slant { LEAN } else { 0.0 };
-            let to = |p: ab_glyph::Point| ((p.x + p.y * lean) * k, -p.y * k);
-            for curve in font.outline(GlyphId(glyph))?.curves {
-                // The points, and x and y as polynomials of the third degree.
-                let (points, n) = match curve {
-                    OutlineCurve::Line(a, b) => ([to(a), to(b), (0.0, 0.0), (0.0, 0.0)], 2),
-                    OutlineCurve::Quad(a, b, c) => ([to(a), to(b), to(c), (0.0, 0.0)], 3),
-                    OutlineCurve::Cubic(a, b, c, d) => ([to(a), to(b), to(c), to(d)], 4),
-                };
-                let points = &points[..n];
-                points.iter().filter(|p| band.0 < p.1 && p.1 < band.1).for_each(|p| add(p.0));
-                let at = |t: f32| {
-                    let mut p = [(0.0, 0.0); 4];
-                    p[..n].copy_from_slice(points);
-                    for end in (1..n).rev() {
-                        for i in 0..end {
-                            p[i] = (p[i].0 + (p[i + 1].0 - p[i].0) * t, p[i].1 + (p[i + 1].1 - p[i].1) * t);
-                        }
-                    }
-                    p[0]
-                };
-                // A line crosses in one place. A curve is cut in short lines.
-                let steps = if n == 2 { 1 } else { 16 };
-                let mut from = points[0];
-                for i in 1..=steps {
-                    let end = at(i as f32 / steps as f32);
-                    for y in [band.0, band.1] {
-                        let t = (y - from.1) / (end.1 - from.1);
-                        if (0.0..1.0).contains(&t) {
-                            add(from.0 + t * (end.0 - from.0));
-                        }
-                    }
-                    from = end;
+        *gaps.entry(key).or_insert_with(make)
+    })
+}
+
+/// The curves at `k` pixels for a font unit, with y down.
+fn leaned(curves: &[OutlineCurve], k: f32, slant: bool) -> Vec<Seg> {
+    let lean = if slant { LEAN } else { 0.0 };
+    let to = |p: ab_glyph::Point| ((p.x + p.y * lean) * k, -p.y * k);
+    curves.iter().map(|c| match *c {
+        OutlineCurve::Line(a, b) => Seg::Line(to(a), to(b)),
+        OutlineCurve::Quad(a, b, c) => Seg::Quad(to(a), to(b), to(c)),
+        OutlineCurve::Cubic(a, b, c, d) => Seg::Cubic(to(a), to(b), to(c), to(d)),
+    }).collect()
+}
+
+/// The points of the outline in the band count, and the places where the outline crosses its two edges, as in Skia (`calculate_path_gap`).
+fn crossed(segs: &[Seg], band: (f32, f32)) -> Option<(f32, f32)> {
+    let (mut x0, mut x1) = (f32::MAX, f32::MIN);
+    let mut add = |x: f32| (x0, x1) = (x0.min(x), x1.max(x));
+    for seg in segs {
+        let (points, n) = match *seg {
+            Seg::Line(a, b) => ([a, b, (0.0, 0.0), (0.0, 0.0)], 2),
+            Seg::Quad(a, b, c) => ([a, b, c, (0.0, 0.0)], 3),
+            Seg::Cubic(a, b, c, d) => ([a, b, c, d], 4),
+        };
+        let points = &points[..n];
+        points.iter().filter(|p| band.0 < p.1 && p.1 < band.1).for_each(|p| add(p.0));
+        let at = |t: f32| {
+            let mut p = [(0.0, 0.0); 4];
+            p[..n].copy_from_slice(points);
+            for end in (1..n).rev() {
+                for i in 0..end {
+                    p[i] = (p[i].0 + (p[i + 1].0 - p[i].0) * t, p[i].1 + (p[i + 1].1 - p[i].1) * t);
                 }
             }
-            (x0 < x1).then_some((x0, x1))
-        })
-    })
+            p[0]
+        };
+        // A line crosses in one place. A curve is cut in short lines.
+        let steps = if n == 2 { 1 } else { 16 };
+        let mut from = points[0];
+        for i in 1..=steps {
+            let end = at(i as f32 / steps as f32);
+            for y in [band.0, band.1] {
+                let t = (y - from.1) / (end.1 - from.1);
+                if (0.0..1.0).contains(&t) {
+                    add(from.0 + t * (end.0 - from.0));
+                }
+            }
+            from = end;
+        }
+    }
+    (x0 < x1).then_some((x0, x1))
 }
 
 /// The faces for a letter that is drawn from its outline. They are read on the first call: a page with no such text never pays for them.

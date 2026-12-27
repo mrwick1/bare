@@ -858,9 +858,17 @@ fn size_tracks(defs: &[Def], lead: &[f32], items: &[Item], a: usize, mode: Mode,
             }
             Mode::Min => 0.0,
         };
+        // A track ends on the 1/64 px grid, and what the cut left goes to the next one, as in Chrome.
+        let mut left = 0.0f64;
         for (t, size) in size.iter_mut().enumerate() {
             if z.flexible[t] {
-                *size = z.base[t].max(fr * z.flex[t]);
+                let want = f64::from(fr) * f64::from(z.flex[t]) + left;
+                // The sum of the parts can be a little under a whole one.
+                let cut = (want * 64.0 + 0.002).floor() / 64.0;
+                if cut as f32 > z.base[t] {
+                    left = (want - cut).max(0.0);
+                    *size = cut as f32;
+                }
             }
         }
     }
@@ -1121,7 +1129,7 @@ fn fit_width(cx: &mut Cx, node: NodeId, area_w: f32, how: Align) -> (f32, f32, f
     };
     let free = area_w - w - bp - l0 - r0;
     let (left, shift) = match (ml, mr) {
-        (None, None) => (free.max(0.0) / 2.0, 0.0),
+        (None, None) => (crate::font::share(free.max(0.0), 2.0), 0.0),
         (None, Some(_)) => (free.max(0.0), 0.0),
         (Some(_), None) => (l0, 0.0),
         (Some(_), Some(_)) => (l0, free * shift_of(how)),
@@ -1177,10 +1185,10 @@ fn positions(sizes: &[f32], lead: &[f32], collapsed: &[bool], free: f32, how: Va
     let k = collapsed.iter().filter(|c| !**c).count() as f32;
     let (mut at, between) = match how {
         Value::Keyword(Keyword::End | Keyword::FlexEnd | Keyword::Right) => (free, 0.0),
-        Value::Keyword(Keyword::Center) => (free / 2.0, 0.0),
-        Value::Keyword(Keyword::SpaceBetween) if free > 0.0 && k > 1.0 => (0.0, free / (k - 1.0)),
-        Value::Keyword(Keyword::SpaceAround) if free > 0.0 && k > 0.0 => (free / k / 2.0, free / k),
-        Value::Keyword(Keyword::SpaceEvenly) if free > 0.0 && k > 0.0 => (free / (k + 1.0), free / (k + 1.0)),
+        Value::Keyword(Keyword::Center) => (crate::font::share(free, 2.0), 0.0),
+        Value::Keyword(Keyword::SpaceBetween) if free > 0.0 && k > 1.0 => (0.0, crate::font::share(free, k - 1.0)),
+        Value::Keyword(Keyword::SpaceAround) if free > 0.0 && k > 0.0 => (crate::font::share(free, 2.0 * k), crate::font::share(free, k)),
+        Value::Keyword(Keyword::SpaceEvenly) if free > 0.0 && k > 0.0 => (crate::font::share(free, k + 1.0), crate::font::share(free, k + 1.0)),
         _ => (0.0, 0.0),
     };
     let mut first = true;
@@ -1475,7 +1483,7 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides) -> Kids
             }
             let free = area_h - l.h - t0 - b0;
             let (top, shift) = match (mt, mb) {
-                (None, None) => (free.max(0.0) / 2.0, 0.0),
+                (None, None) => (crate::font::share(free.max(0.0), 2.0), 0.0),
                 (None, Some(_)) => (free.max(0.0), 0.0),
                 (Some(_), None) => (t0, 0.0),
                 (Some(_), Some(_)) => (t0, if l.kind != 0 { off } else { free * shift_of(how) }),

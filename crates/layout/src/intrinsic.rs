@@ -289,6 +289,9 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 loose = (unit, line);
                 // Text ends on the 1/64 px grid.
                 (unit, line) = (font::lu_up(unit), font::lu_up(line));
+                // Without the space at its end, the text ends on the grid too.
+                if hang != 0.0 { hang = line - font::lu_up(loose.1 - hang); }
+                if tail != 0.0 { tail = unit - font::lu_up(loose.0 - tail); }
             }
             Event::Open(node) | Event::Close(node) => {
                 let style = tree.style(node);

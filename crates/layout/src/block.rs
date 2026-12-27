@@ -569,7 +569,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     };
     // Chrome centers the content of a `<button>` in its height. The items of a grid or a flex button have that height for themselves.
     if control == Some(crate::controls::Control::Button) && content_height > natural + gy && !matches!(style.get(Property::Display), Value::Keyword(Keyword::Grid | Keyword::InlineGrid | Keyword::Flex | Keyword::InlineFlex)) {
-        let dy = (content_height - gy - natural) / 2.0;
+        let dy = crate::font::share(content_height - gy - natural, 2.0);
         let mut j = fragment + 1;
         while j < cx.out.len() {
             cx.out[j].rect.y += dy;
@@ -804,7 +804,10 @@ fn axis(cx: &mut Cx, cb: f32, start: Option<f32>, end: Option<f32>, size: Option
             // Nothing is `auto`: `auto` margins share what is left, else the end is ignored (left to right).
             let rest = cb - s - e - z - bp;
             match m {
-                (None, None) if rest >= 0.0 => (s, z, rest / 2.0, rest / 2.0),
+                (None, None) if rest >= 0.0 => {
+                    let half = crate::font::share(rest, 2.0);
+                    (s, z, half, rest - half)
+                },
                 (None, None) => (s, z, 0.0, rest),
                 (None, Some(b)) => (s, z, rest - b, b),
                 (Some(a), None) => (s, z, a, rest - a),
@@ -866,7 +869,10 @@ pub(crate) fn solve_margins(ml: Option<f32>, mr: Option<f32>, cb: f32, bp: f32, 
         Some(w) => {
             let rest = cb - bp - w;
             match (ml, mr) {
-                (None, None) if rest >= 0.0 => (w, rest / 2.0, rest / 2.0),
+                (None, None) if rest >= 0.0 => {
+                    let half = crate::font::share(rest, 2.0);
+                    (w, half, rest - half)
+                },
                 (None, None) => (w, 0.0, rest),
                 (None, Some(r)) if rest - r >= 0.0 => (w, rest - r, r),
                 (None, Some(_)) => (w, 0.0, rest),

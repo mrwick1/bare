@@ -9,7 +9,7 @@
 //!   and 2.416 em: 203 px at 13.3333 px with `size` 20. The numbers match Chrome for 9, 12, 13.3333, 15, 18 and 40 px
 //!   and are 1 to 3 px off for some other sizes (to verify: why; the hinted advance of Skia is the likely cause).
 //! - A button made from an `<input>` is as wide as its label (`value`, or `Submit` and `Reset`) and one line high.
-//! - A `<select>` is as wide as its widest option, plus what its padding and arrow take (the UA padding), and one line high.
+//! - A `<select>` is as wide as its widest option, plus the room around it and its arrow (`around`), and one line high.
 //! - A `<textarea>` is `cols` letters (20) wide, with the width of a scrollbar when it scrolls (Chrome always reserves it),
 //!   and `rows` lines high (2). Its text is a child of the element and goes through the normal layout.
 //! - A `<button>` has children: its content is laid out as in any inline-block. Chrome centers that content in the height.
@@ -221,7 +221,10 @@ fn fitted_size(tree: &Tree, node: NodeId, control: Control, m: &Metrics, line: f
     let text = fitted(tree, node, control);
     let w = text.split('\n').map(|l| text_width(m, l)).fold(0.0f32, f32::max);
     match control {
-        Control::Select => (w, if options(tree, node).is_empty() { 0.0 } else { line }),
+        Control::Select => {
+            let (top, right, bottom, left) = around(tree.style(node));
+            (w + left + right, if options(tree, node).is_empty() { 0.0 } else { line } + top + bottom)
+        }
         _ => (w.max(1.0), line * text.split('\n').count() as f32),
     }
 }
@@ -320,6 +323,11 @@ pub fn wrap(text: &str, w: f32, m: &Metrics) -> Vec<Vline> {
     out
 }
 
+/// The room (top, right, bottom, left) between the padding of a `<select>` and its text. The arrow is at the right. `appearance: none` takes it away.
+pub fn around(style: &ComputedStyle) -> (f32, f32, f32, f32) {
+    if style.get(Property::Appearance) == Value::Keyword(Keyword::None) { (0.0, 0.0, 0.0, 0.0) } else { (1.0, 16.0, 1.0, 4.0) }
+}
+
 /// The size of the content box when `width` and `height` are `auto`: (width, height). `None` for a control that has no size
 /// of its own (a checkbox, a `<button>`).
 pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
@@ -342,7 +350,8 @@ pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
         }
         Control::Select => {
             let widest = options(tree, node).iter().map(|&o| text_width(&m, &option_text(tree, o))).fold(0.0f32, f32::max);
-            Some((widest.ceil(), line))
+            let (top, right, bottom, left) = around(style);
+            Some((widest.ceil() + left + right, line + top + bottom))
         }
         Control::TextArea => {
             let (cols, rows) = (count(tree, node, tree.controls.cols, 20) as f32, count(tree, node, tree.controls.rows, 2) as f32);

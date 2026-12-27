@@ -182,7 +182,7 @@ impl Hit<'_> {
         out.push(f.node);
         if self.svg.is_some() && matches!(self.doc.data(f.node), NodeData::Element { name, .. } if Some(*name) == self.svg) {
             let from = out.len();
-            crate::svg::hits::<crate::svg::NativeMath>(self.doc, self.tree.styles, f.node, crate::display::svg_area(f, style), p, out);
+            crate::svg::hits::<crate::svg::NativeMath>(self.doc, self.tree.styles, f.node, crate::display::svg_drawn(f, style), p, out);
             out[from..].reverse();
         }
     }

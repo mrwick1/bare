@@ -305,6 +305,11 @@ pub fn lu(px: f32) -> f32 {
     floor(px * 64.0) / 64.0
 }
 
+/// `px / n` cut to 1/64 px toward zero, as a division of a `LayoutUnit` in Chrome.
+pub fn share(px: f32, n: f32) -> f32 {
+    whole(px * 64.0 / n) / 64.0
+}
+
 /// The size that the letters of a font have in Chrome: cut down to 1/100 px (`FontDescription::EffectiveFontSize`), then to 1/64 px (FreeType).
 /// `18.72` is a little less as a `f32`, so it gives 18.71.
 pub fn cut(size: f32) -> f32 {

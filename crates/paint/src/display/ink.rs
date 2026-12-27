@@ -97,10 +97,12 @@ impl Builder<'_> {
             // The underline starts half its thickness below the baseline. The middle of the strike-through is two thirds of the
             // ascent under the top of the text.
             let ink = !matches!(style.pictures().find(Property::TextDecorationSkipInk), Some(Value::Keyword(Keyword::None)));
+            // A solid line covers whole rows.
+            let tall = if matches!(kind, Keyword::Solid | Keyword::Double) { thick as f32 } else { exact };
             if under {
                 let from = if below { snap(r.m.descent) } else { offset.map_or((exact / 2.0).ceil() as i32, |_| 0) };
                 let from = from + offset.unwrap_or(0);
-                let gaps = if ink { self.gaps(r, from, exact) } else { Vec::new() };
+                let gaps = if ink { self.gaps(r, from, tall, exact) } else { Vec::new() };
                 self.deco_line(r, r.baseline + from, (thick, exact), kind, color, 1, &gaps);
             }
             if through {
@@ -109,7 +111,7 @@ impl Builder<'_> {
             }
             if over {
                 let from = -snap(r.m.ascent);
-                let gaps = if ink { self.gaps(r, from, exact) } else { Vec::new() };
+                let gaps = if ink { self.gaps(r, from, tall, exact) } else { Vec::new() };
                 self.deco_line(r, r.baseline + from, (thick, exact), kind, color, -1, &gaps);
             }
         }
@@ -117,19 +119,22 @@ impl Builder<'_> {
 
     /// `text-decoration-skip-ink`: the pixels that a line `from` rows under the baseline leaves free, because a letter crosses the line there.
     /// The letter keeps the thickness of the line free at each side, as in Chrome (`TextPainter::ClipDecorationLine`).
-    fn gaps(&self, r: &Run, from: i32, exact: f32) -> Vec<(i32, i32)> {
+    fn gaps(&self, r: &Run, from: i32, tall: f32, exact: f32) -> Vec<(i32, i32)> {
         // A crossing of less than half a pixel does not count.
-        let band = (from as f32 + 0.5, from as f32 + exact - 0.5);
-        let (mut x, mut out) = (r.x.0, Vec::new());
-        for (c, wide) in letters(&self.list.text[r.at as usize..(r.at + r.len) as usize], r) {
-            // Most letters stand on the baseline: an underline never meets them.
-            let stands = band.0 > r.m.size * 0.03 && matches!(c, ' ' | '.' | ':' | '0'..='9' | 'a'..='f' | 'h' | 'i' | 'k'..='o' | 'r'..='x' | 'z' | 'A'..='I' | 'K'..='P' | 'R'..='Z');
-            if !stands && let Some((x0, x1)) = crate::glyphs::gap(r.m.face, c, r.m.size, r.slant, band) {
-                let by = exact.min(13.0);
-                out.push((snap(x + x0 - by), snap(x + x1 + by)));
+        let band = (from as f32 + 0.5, from as f32 + tall - 0.5);
+        let (text, by) = (&self.list.text[r.at as usize..(r.at + r.len) as usize], exact.min(13.0));
+        let mut out = Vec::new();
+        let Some(chain) = r.m.face.chain() else {
+            built_gaps(text, r, r.x.0, band, by, &mut out);
+            return out;
+        };
+        crate::web_parts(chain, text, r.x.0, r.m.size, r.spacing, |x, part| {
+            match part {
+                crate::WebPart::Built(text) => built_gaps(text, &Run { m: Metrics { face: r.m.face.built_in(), ..r.m }, ..*r }, x, band, by, &mut out),
+                crate::WebPart::Glyph(n, id, _) => out.extend(crate::glyphs::gap_web(n, id, r.m.size, r.slant, band).map(|(x0, x1)| (snap(x + x0 - by), snap(x + x1 + by)))),
             }
-            x += wide;
-        }
+            true
+        });
         out
     }
 
@@ -354,6 +359,18 @@ impl Builder<'_> {
             }
             self.list.lines.push(Item::Stroke { at, n, width: wide, color });
         }
+    }
+}
+
+/// `Builder::gaps` for text of a built-in face that starts at `x`.
+fn built_gaps(text: &str, r: &Run, mut x: f32, band: (f32, f32), by: f32, out: &mut Vec<(i32, i32)>) {
+    for (c, wide) in letters(text, r) {
+        // Most letters stand on the baseline: an underline never meets them.
+        let stands = band.0 > r.m.size * 0.03 && matches!(c, ' ' | '.' | ':' | '0'..='9' | 'a'..='f' | 'h' | 'i' | 'k'..='o' | 'r'..='x' | 'z' | 'A'..='I' | 'K'..='P' | 'R'..='Z');
+        if !stands && let Some((x0, x1)) = crate::glyphs::gap(r.m.face, c, r.m.size, r.slant, band) {
+            out.push((snap(x + x0 - by), snap(x + x1 + by)));
+        }
+        x += wide;
     }
 }
 

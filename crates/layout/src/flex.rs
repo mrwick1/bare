@@ -323,11 +323,11 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, (lo, hi
                 if wrap_reverse { free - top } else { top }
             } else {
                 match (it.margins[2], it.margins[3]) {
-                    (None, None) => free.max(0.0) / 2.0,
+                    (None, None) => crate::font::share(free.max(0.0), 2.0),
                     (None, Some(_)) => free.max(0.0),
                     (Some(_), None) => 0.0,
                     _ => match it.align {
-                        K::Center => free / 2.0,
+                        K::Center => crate::font::share(free, 2.0),
                         K::FlexEnd => free,
                         K::End | K::SelfEnd if !wrap_reverse => free,
                         K::Start | K::SelfStart if wrap_reverse => free,
@@ -423,12 +423,12 @@ fn distribute(k: K, free: f32, n: usize, reverse: bool, gap: f32) -> (f32, f32) 
         K::FlexEnd => (free, gap),
         K::End | K::Right if !reverse => (free, gap),
         K::Start | K::Left if reverse => (free, gap),
-        K::Center => (free / 2.0, gap),
-        K::SpaceBetween if free > 0.0 && n > 1.0 => (0.0, gap + free / (n - 1.0)),
+        K::Center => (crate::font::share(free, 2.0), gap),
+        K::SpaceBetween if free > 0.0 && n > 1.0 => (0.0, gap + crate::font::share(free, n - 1.0)),
         // With no room, or one item, `space-around` and `space-evenly` center.
-        K::SpaceAround | K::SpaceEvenly if free < 0.0 || n == 1.0 => (free / 2.0, gap),
-        K::SpaceAround => (free / n / 2.0, gap + free / n),
-        K::SpaceEvenly => (free / (n + 1.0), gap + free / (n + 1.0)),
+        K::SpaceAround | K::SpaceEvenly if free < 0.0 || n == 1.0 => (crate::font::share(free, 2.0), gap),
+        K::SpaceAround => (crate::font::share(free, 2.0 * n), gap + crate::font::share(free, n)),
+        K::SpaceEvenly => (crate::font::share(free, n + 1.0), gap + crate::font::share(free, n + 1.0)),
         _ => (0.0, gap),
     }
 }
@@ -455,14 +455,22 @@ fn flex(items: &mut [Item], size: f32, gap: f32) {
         }
         let scaled: f64 = items.iter().filter(|it| !it.frozen).map(|it| f64::from(it.shrink) * f64::from(it.base)).sum();
         let mut total = 0.0;
+        // The part of each item is on the 1/64 px grid. What the rounding takes or gives goes to the next item, as in Chrome.
+        let mut lost = 0.0;
+        let mut near = |px: f64| {
+            let want = px + lost;
+            let part = (want * 64.0).round() / 64.0;
+            lost = want - part;
+            part as f32
+        };
         for (it, v) in items.iter_mut().zip(&mut violations) {
             if it.frozen {
                 continue;
             }
             let target = if grow {
-                it.base + (f64::from(rest) * f64::from(it.grow) / factors) as f32
+                it.base + near(f64::from(rest) * f64::from(it.grow) / factors)
             } else if scaled > 0.0 {
-                it.base - (f64::from(rest.abs()) * f64::from(it.shrink) * f64::from(it.base) / scaled) as f32
+                it.base - near(f64::from(rest.abs()) * f64::from(it.shrink) * f64::from(it.base) / scaled)
             } else {
                 it.base
             };
