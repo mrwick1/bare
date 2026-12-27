@@ -19,7 +19,7 @@
 
 ## Results
 
-Machine: archmachine (16 cores, other agents build at the same time). Release build with symbols, `bare --run` on a loopback server. Base commit 2b0c4784 against this branch. Instructions (`perf stat -e instructions:u`), 3 runs each, median; the spread is under 0.1% in every row. Page `d.html` is the one of the parent (n rows, r reads of one element). Page `cards.html`: n rows, then computed `width` and `paddingLeft` of c cards (a masonry or slider loop).
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Release build with symbols, `bare --run` on a loopback server. Base commit 2b0c4784 against this branch. Instructions (`perf stat -e instructions:u`), 3 runs each, median; the spread is under 0.1% in every row. Page `d.html` is the one of the parent (n rows, r reads of one element). Page `cards.html`: n rows, then computed `width` and `paddingLeft` of c cards (a masonry or slider loop).
 
 | page | before | after | change |
 |---|---|---|---|
@@ -52,7 +52,7 @@ New file `crates/bare/src/browser_used_shared_tests.rs` (12 tests).
 
 ## Not tested
 
-- Web font arrival: the base has no font key in `layout_shared`. `perf/layout-damage` adds one; a computed read now follows whatever key `offsetWidth` follows.
+- Web font arrival on the base commit, which does not lay out with web fonts. Main does since #1484, and the key of `layout_shared` there has the font state. `browser_used_font_tests.rs` checks it after the merge with main.
 - A page that changes its layout with no change of revision (not found in the code). Every case above passes, but the key is the one of `offsetWidth`: a missed input would now show in computed reads too.
 - Frame documents: they read as empty before and after.
 - Miri: no unsafe code changed.
