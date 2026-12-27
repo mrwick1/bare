@@ -151,7 +151,7 @@ function mergeSort(a, n, cmp) {
       for (var z = j; z > l; z--) a[z] = a[z - 1];
       a[l] = v;
     }
-    ends[m++] = i = j;
+    arrayPut(ends, m++, i = j); // not `ends[m++] =`: a page can put a setter on `Array.prototype`
   }
   var src = a, dst = new Array(n);
   while (m > 1) {

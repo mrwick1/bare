@@ -195,11 +195,16 @@ pub(crate) fn prelude_sort_default(rt: &mut Realm, _this: Value, args: &[Value])
     let vals = Realm::obj(arg(args, 0)).expect("list");
     let keys = Realm::obj(arg(args, 1)).expect("list");
     let n = arg(args, 2).as_f64().expect("length") as u32;
+    let mut units = 0;
     for i in 0..n {
         let s = rt.to_str(vals.get_element(i).expect("element"))?;
         let s = rt.flat(s);
         keys.set_element(&mut rt.heap, i, s.value()).expect("memory");
+        units += s.len() as u64;
     }
+    // The compares below cannot stop, so the step budget pays for them first: one step for each compare and for each 64 units it can read.
+    let work = (u64::from(n) + units / 64) * u64::from(32 - n.leading_zeros());
+    rt.fuel = rt.fuel.checked_sub(work).ok_or(crate::interp::STOP)?;
     let mut items: Vec<(Str, Value)> =
         (0..n).map(|i| (Realm::str_of(keys.get_element(i).expect("key")).expect("string"), vals.get_element(i).expect("element"))).collect();
     items.sort_by(|a, b| match (a.0.chars().expect("flat"), b.0.chars().expect("flat")) {

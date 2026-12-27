@@ -223,3 +223,22 @@ fn edge_cases_keep_their_results() {
         deep recursion in comparator: 2";
     assert_eq!(run(src), want);
 }
+
+/// A setter or a read-only element on `Array.prototype` must not reach the lists that the sort makes for itself.
+#[test]
+fn elements_of_the_prototype_do_not_reach_the_lists_of_the_sort() {
+    let src = r#"
+        var a = [], b = [], hits = 0;
+        for (var i = 0; i < 200; i++) { a.push((i * 37) % 211); b.push(a[i]); }
+        Object.defineProperty(Array.prototype, 0, {get: function () { return 'P'; }, set: function () { hits++; }, configurable: true});
+        Object.defineProperty(Array.prototype, 1, {value: 'q', writable: false, configurable: true});
+        a.sort(function (x, y) { return x - y; });
+        b.sort();
+        delete Array.prototype[0];
+        delete Array.prototype[1];
+        var ok = 0;
+        for (i = 1; i < 200; i++) if (a[i - 1] <= a[i] && String(b[i - 1]) <= String(b[i])) ok++;
+        var result = ok + ' ' + hits;
+    "#;
+    assert_eq!(run(src), "199 0");
+}
