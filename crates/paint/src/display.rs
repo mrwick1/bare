@@ -1624,11 +1624,7 @@ impl<'a> Builder<'a> {
             Some(v) => effects::placed(self.tree.styles, v, w, h),
             None => (w / 2.0, h / 2.0),
         });
-        // The corners of the box cut its content.
-        let round = radii(self.tree.styles, style, border_box(f)).map(|s| {
-            let b = border_box(f);
-            s.inset(r.y0 - b.y0, b.x1 - r.x1, b.y1 - r.y1, r.x0 - b.x0)
-        }).filter(|s| !s.is_square());
+        let round = self.content_round(f, style, r);
         let cut = fitted != r || round.is_some();
         if cut { self.list.items.push(Item::PushClip(r)); }
         if let Some(s) = round {
@@ -1640,6 +1636,12 @@ impl<'a> Builder<'a> {
         if cut { self.list.items.push(Item::PopClip); }
     }
 
+    /// The round corners of the box, which cut its content `r`.
+    fn content_round(&self, f: &Fragment, style: &ComputedStyle, r: IRect) -> Option<Shape> {
+        let b = border_box(f);
+        radii(self.tree.styles, style, b).map(|s| s.inset(r.y0 - b.y0, b.x1 - r.x1, b.y1 - r.y1, r.x0 - b.x0)).filter(|s| !s.is_square())
+    }
+
     /// The shapes of an `<svg>`, clipped to its content box unless `overflow` is `visible`.
     fn svg(&mut self, f: &Fragment, style: &ComputedStyle) {
         let cut = style.get(Property::OverflowX) != Value::Keyword(Keyword::Visible);
@@ -1647,10 +1649,16 @@ impl<'a> Builder<'a> {
         if b.intersect(self.view).is_empty() {
             return;
         }
+        let round = if cut { self.content_round(f, style, b) } else { None };
         let (doc, styles, used, list) = (self.doc, self.tree.styles, self.page.used, &mut *self.list);
         if cut { list.items.push(Item::PushClip(b)); }
+        if let Some(s) = round {
+            list.items.push(Item::PushRound(list.shapes.len() as u32));
+            list.shapes.push(s);
+        }
         let mut open = Vec::new();
         crate::svg::draw(doc, styles, used, f.node, svg_drawn(f, style), &mut |shape| list.svg_shape(shape, b, &mut open));
+        if round.is_some() { list.items.push(Item::PopRound); }
         if cut { list.items.push(Item::PopClip); }
     }
 
