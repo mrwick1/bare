@@ -201,7 +201,12 @@ impl Metrics {
     #[cold]
     #[inline(never)]
     fn web(size: f32, chain: u16) -> (f32, f32) {
-        let Some((a, d, g)) = web::line_numbers(chain) else { return Metrics::built(size) };
+        Metrics::of_lines(size, web::line_numbers(chain))
+    }
+
+    /// The ascent and the descent for the line numbers of a face, in em. `None`: a built-in face.
+    pub(crate) fn of_lines(size: f32, lines: Option<(f32, f32, f32)>) -> (f32, f32) {
+        let Some((a, d, g)) = lines else { return Metrics::built(size) };
         let (a, d, g) = (round(size * a), round(size * d), round(size * g));
         let above = (g / 2.0).floor();
         (a + above, d + g - above)

@@ -280,7 +280,7 @@ impl Glyphs {
         let k = bare_layout::font::lu(size) / face.font.units_per_em().unwrap_or(1000.0);
         let lean = if self.slant == 0 { 0.0 } else { LEAN };
         let dx = sub as f32 / SUBPIXELS;
-        let mut segs = rounded(&outline.curves, face.data, id, k);
+        let mut segs = rounded(&outline.curves, (face.data, 0), id, k);
         // A slanted letter leans after the points are rounded: its points are not on the 1/64 grid.
         segs.iter_mut().for_each(|s| s.each(|p| p.0 += dx - p.1 * lean));
         let Some([x0, y0, x1, y1]) = analytic::bounds(&segs) else { return none };
@@ -319,7 +319,7 @@ impl Glyphs {
             let Some(upem) = font.units_per_em() else { return empty };
             let Some(outline) = font.outline(GlyphId(id)) else { return empty };
             let k = bare_layout::font::lu(size) * inst.adjust / upem;
-            let base = rounded(&outline.curves, bytes, id, k);
+            let base = rounded(&outline.curves, (bytes, inst.index), id, k);
             // Skia grows the outline by `extra` / 2 on each side: `extra` is 1/32 of the size up to 9 px and 1/24 from 36 px. The copies
             // of the outline that are moved by that much, and drawn over each other, make the heavier outline.
             let r = if bold { size * (1.0 / 32.0 + (size.clamp(9.0, 36.0) - 9.0) / 27.0 * (1.0 / 24.0 - 1.0 / 32.0)) / 2.0 } else { 0.0 };
@@ -378,8 +378,9 @@ impl Glyphs {
 }
 
 /// The curves of a glyph at `k` pixels for a font unit, with y down. Chrome gets a point from FreeType in 1/64 pixel. The end of a curve that is
-/// halfway between two control points is not in the font file: it is halfway between the rounded ones.
-fn rounded(curves: &[OutlineCurve], file: &[u8], id: u16, k: f32) -> Vec<Seg> {
+/// halfway between two control points is not in the font file: it is halfway between the rounded ones. The file comes with the number of the
+/// face in it.
+fn rounded(curves: &[OutlineCurve], (file, face): (&[u8], u32), id: u16, k: f32) -> Vec<Seg> {
     let to = |p: ab_glyph::Point| {
         let (x, y) = ((p.x * k * 64.0).round(), (p.y * k * 64.0).round());
         (x / 64.0, -y / 64.0)
@@ -390,7 +391,7 @@ fn rounded(curves: &[OutlineCurve], file: &[u8], id: u16, k: f32) -> Vec<Seg> {
         OutlineCurve::Cubic(a, b, c, d) => Seg::Cubic(to(a), to(b), to(c), to(d)),
     }).collect();
     let mut real = Vec::new();
-    crate::glyf::real_points(file, id, (0, 0), 0, &mut real);
+    crate::glyf::real_points(file, face, id, (0, 0), 0, &mut real);
     // `first`: the first curve of the contour. The last curve of the contour meets it.
     let mut first = 0;
     for i in 0..segs.len() {

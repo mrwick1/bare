@@ -872,6 +872,21 @@ pub fn line_numbers(chain: u16) -> Option<(f32, f32, f32)> {
     with(|r| r.primary(chain).map(|n| r.instance(n, |i| (i.ascent, i.descent, i.gap)))).flatten()
 }
 
+/// Call `f` with the line numbers (`line_numbers`) of each face that draws a part of `text` and is not the one that the line numbers of the
+/// chain come from. `None`: the built-in face.
+pub fn other_lines(chain: u16, text: &str, mut f: impl FnMut(Option<(f32, f32, f32)>)) {
+    with(|r| {
+        let first = r.primary(chain).map_or(Pick::Built, Pick::Web);
+        let mut last = first;
+        r.runs(chain, text, |_, pick| {
+            if pick != first && pick != last {
+                f(if let Pick::Web(n) = pick { Some(r.instance(n, |i| (i.ascent, i.descent, i.gap))) } else { None });
+            }
+            last = pick;
+        });
+    });
+}
+
 /// The runs of `text` for paint: the byte range of each, with the instance that draws it (`None`: the built-in face).
 pub fn run_list(chain: u16, text: &str) -> Vec<(Range<usize>, Pick)> {
     let mut out = Vec::new();

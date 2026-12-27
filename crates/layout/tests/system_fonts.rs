@@ -69,7 +69,7 @@ fn drawn(style: &str, text: &str) -> (Vec<&'static str>, Vec<String>) {
     web::install(Some(registry));
     let styles = rules.compute(&doc);
     fn last(doc: &bare_html::dom::Document, n: bare_html::dom::NodeId) -> bare_html::dom::NodeId {
-        doc.children(n).filter(|&c| doc.name(c).is_some()).last().map_or(n, |c| last(doc, c))
+        doc.children(n).filter(|&c| doc.children(c).next().is_some()).last().map_or(n, |c| last(doc, c))
     }
     let chain = Face::of(styles.style(last(&doc, doc.root())).unwrap()).chain().expect("a chain");
     let runs = web::run_list(chain, text);

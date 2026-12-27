@@ -1273,6 +1273,40 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         if WRAPS { self.pending_wrap = false; }
     }
 
+    /// With `line-height: normal`, a letter of another font than the first one of the list reaches as far as that font (Blink,
+    /// `InlineBoxState::AccumulateUsedFonts`).
+    #[cold]
+    #[inline(never)]
+    fn reach_fonts(&mut self) {
+        let tree = self.cx.tree;
+        let mut place = (0.0, NONE);
+        for i in 0..self.line.len() {
+            let (node, start, end) = match self.line[i] {
+                Item::Place { shift, root } => {
+                    place = (shift, root);
+                    continue;
+                }
+                Item::Text { node, start, end, .. } if end > start => (node, start, end),
+                _ => continue,
+            };
+            let style = if tree.split { self.first(node, start) } else { tree.style(node) };
+            if style.get(Property::LineHeight) != Value::Keyword(Keyword::Normal) {
+                continue;
+            }
+            let m = Metrics::of(style);
+            let (Some(chain), NodeData::Text(span)) = (m.face.chain(), *tree.doc.data(node)) else { continue };
+            let text = tree.doc.text(span);
+            let mut far = (f32::MIN, f32::MIN);
+            crate::web::other_lines(chain, &text[start as usize..end as usize], |lines| {
+                let (a, d) = Metrics::of_lines(m.size, lines);
+                far = (far.0.max(a), far.1.max(d));
+            });
+            if far.0 != f32::MIN {
+                self.reach_in(place.1, far.0, far.1, place.0, true);
+            }
+        }
+    }
+
     /// The line is done: find its height and baseline, write its fragments, and start the next line.
     fn finish(&mut self) {
         // The space at the end hangs: it is not shown, and `text-align` does not count it.
@@ -1296,6 +1330,9 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             self.x = font::lu_up(self.x);
         }
         if self.content {
+            if crate::web::any() {
+                self.reach_fonts();
+            }
             self.write();
             self.fresh = self.last && self.indent.as_ref().is_some_and(|i| i.each);
         }
