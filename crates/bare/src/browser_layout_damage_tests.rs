@@ -12,7 +12,8 @@ const NO: Mods = Mods { shift: false, ctrl: false, alt: false, meta: false };
 
 fn page(html: &str) -> Page {
     let mut b = Browser::new(tree::parse(html), BrowserLimits::default(), EvalLimits { max_steps: 2_000_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
-    b.use_virtual_clock();
+    // The same start in every page: two pages that start at the time of their own birth show a running animation at other values.
+    b.use_virtual_clock_at(100_000.0).expect("clock");
     b.set_viewport(400.0, 300.0).expect("viewport");
     b.set_document_url("http://localhost/damage.html").expect("url");
     Page::new(Source::Browser(Box::new(b.into())), (400, 300))
@@ -298,44 +299,12 @@ fn edit(p: &mut Page, op: u64, i: u64, k: u64) {
     }
 }
 
-/// The numbers of a line, and the line with them taken out.
-fn numbers(line: &str) -> (String, Vec<f64>) {
-    let (mut text, mut found, mut cur) = (String::new(), Vec::new(), String::new());
-    for c in line.chars().chain(std::iter::once(' ')) {
-        if c.is_ascii_digit() || c == '.' || (c == '-' && cur.is_empty()) {
-            cur.push(c);
-            continue;
-        }
-        match cur.parse::<f64>() {
-            Ok(n) => found.push(n),
-            Err(_) => text.push_str(&cur),
-        }
-        cur.clear();
-        text.push(c);
-    }
-    (text, found)
-}
-
-/// Are two reads the same? The sizes that an observer got (`RO`, `IO`) come from the frame in which it ran, and a frame of a running animation is
-/// not at the same instant in two pages (seen: 11.265625 and 11.28125 in one test run, never in another run of the same edits): they may differ by a
-/// pixel. Every other read must be the same.
-fn close(got: &str, want: &str) -> bool {
-    if got == want {
-        return true;
-    }
-    if !got.starts_with("RO ") {
-        return false;
-    }
-    let (a, b) = (numbers(got), numbers(want));
-    a.0 == b.0 && a.1.len() == b.1.len() && a.1.iter().zip(&b.1).all(|(x, y)| (x - y).abs() <= 1.0)
-}
-
 /// The reads of a page that kept its layout, and of a twin that made everything again before each edit and each read. `false`: a page ran into a
 /// limit of the engine (too many live animations), so the run ends there.
 fn same(kept: &mut Page, twin: &mut Page, what: &str) -> bool {
     fresh(twin);
     let (Ok(got), Ok(want)) = (try_js(kept, "S()"), try_js(twin, "S()")) else { return false };
-    let at = got.lines().zip(want.lines()).find(|(a, b)| !close(a, b));
+    let at = got.lines().zip(want.lines()).find(|(a, b)| a != b);
     if at.is_some() || got.lines().count() != want.lines().count() {
         panic!("{what}: the kept layout differs from a new one\n  kept: {:?}\n  new:  {:?}", at.map(|x| x.0), at.map(|x| x.1));
     }
