@@ -53,7 +53,7 @@ fn span_width(css: &str, style: &str, text: &str) -> f32 {
 
 fn lato(text: &str) -> f32 {
     let t = FaceTables::new(Arc::from(LATO), &[]).expect("a font");
-    t.unit_width(text, 0..text.len()) as f32 * 16.0 / 1000.0
+    t.unit_width(text, 0..text.len()) as f32 * 16.0 / (1000 * font::FINE) as f32
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn a_variable_face_is_measured_at_the_weight_of_the_style() {
     let at = |w: u32| span_width(css, &format!("font-family: Inter; font-weight: {w}"), "Hamburgefonstiv");
     let t = |coords: &[([u8; 4], f32)]| {
         let t = FaceTables::new(Arc::from(INTER), coords).unwrap();
-        t.unit_width("Hamburgefonstiv", 0.."Hamburgefonstiv".len()) as f32 * 16.0 / 1000.0
+        t.unit_width("Hamburgefonstiv", 0.."Hamburgefonstiv".len()) as f32 * 16.0 / (1000 * font::FINE) as f32
     };
     // The font has an `opsz` axis (14 to 32, 14 at the default): the size of 16 px is the value of the axis.
     let opsz = (*b"opsz", 16.0);
@@ -167,4 +167,22 @@ fn the_space_of_a_built_in_face_is_in_its_table() {
     for face in [Face::Sans, Face::SansBold, Face::Mono, Face::MonoBold, Face::Serif, Face::SerifBold, Face::Upright] {
         assert_eq!(face.space(), face.ascii_built()[b' ' as usize] as font::Units, "{face:?}");
     }
+}
+
+#[test]
+fn a_style_takes_the_new_chain_when_a_face_loads() {
+    let css = format!("{FACE} @font-face {{ font-family: Inter; src: url(i.ttf) }} p {{ font-family: Lato, sans-serif }} b {{ font-family: Inter, Lato, sans-serif }}");
+    let (_g, r) = Installed::new(set_of(&css, &[(0, LATO)]));
+    let mut doc = tree::parse("<p id=p>a</p><b id=b>b</b>");
+    let mut rules = RuleSet::new((800.0, 600.0));
+    rules.add(&mut doc, &css, Origin::Author);
+    let styles = rules.compute(&doc);
+    let style = |name: &str| styles.style(crate::block::tests::find(&doc, name)).expect("a style");
+    let instance = |name: &str| Face::of(style(name)).chain().map(|c| web::run_list(c, "i"));
+    let first = instance("p");
+    instance("b");
+    r.edit(|s| s.set_state(1, State::Loaded(Arc::from(INTER))));
+    // The other style asks first now, so the numbers of the chains turn round.
+    assert_ne!(instance("b"), first, "Inter draws it");
+    assert_eq!(instance("p"), first, "Lato still does");
 }

@@ -1,0 +1,363 @@
+//! The coverage of a box with round corners, with the numbers that Chrome gets.
+//!
+//! Chrome makes a path of the box: each corner is a conic, cut in a power of two of parabolas (`SkConic` in Skia), and fills the path
+//! with the walk of `analytic.rs`. The same corners at the same whole pixel give the same numbers, so the mask here is of the smallest
+//! box that has the corners: the middle row and the middle column stand for all the ones between. The last few masks are kept: a
+//! page draws the same button and the same card many times.
+
+use crate::analytic::{self, Pt, Seg, Whole};
+use crate::canvas::{IRect, Shape};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// How many masks are kept, and the largest one in bytes.
+const KEPT: usize = 8;
+const KEPT_BYTES: usize = 4096;
+/// The largest mask that is made: a corner of about 2,000 px.
+pub(crate) const MAX: usize = 1 << 22;
+
+#[derive(PartialEq, Clone, Copy)]
+struct Key {
+    outer: [f32; 8],
+    /// The hole of a ring: its box and its corners.
+    inner: Option<(IRect, [f32; 8])>,
+    w: i32,
+    h: i32,
+    small: bool,
+    /// The rows of a ring, 64 at most when its mask has fewer: more change nothing (`Whole::h`).
+    rows: i32,
+}
+
+/// The coverage of one shape, or of a ring.
+pub struct Round {
+    mask: Rc<Vec<u8>>,
+    r: IRect,
+    w: i32,
+    h: i32,
+    /// The columns at the left and the rows at the top before the middle ones.
+    left: i32,
+    top: i32,
+}
+
+thread_local! {
+    static MASKS: RefCell<Vec<(Key, Rc<Vec<u8>>)>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Round {
+    /// The mask of `s`, or of what is in `s` and not in `hole`. `None`: the corners are too big for a mask.
+    pub fn new(s: &Shape, hole: Option<&Shape>) -> Option<Round> {
+        let r = s.r;
+        let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
+        let hole = hole.filter(|i| !i.r.is_empty());
+        // Half of the side, exactly: a radius that was made smaller to fit is a bit off, and that would leave a line between two curves.
+        let mut rad = s.rad;
+        for (i, v) in rad.iter_mut().enumerate() {
+            let half = if i % 2 == 0 { w } else { h } as f32 / 2.0;
+            if (*v - half).abs() < 0.01 {
+                *v = half;
+            }
+        }
+        let q = &rad;
+        let up = |a: f32, b: f32| a.max(b).ceil() as i32;
+        let mut ends = [up(q[0], q[6]), up(q[1], q[3]), up(q[2], q[4]), up(q[5], q[7])];
+        if let Some(i) = hole {
+            let q = &i.rad;
+            let inner = [i.r.x0 - r.x0 + up(q[0], q[6]), i.r.y0 - r.y0 + up(q[1], q[3]), r.x1 - i.r.x1 + up(q[2], q[4]), r.y1 - i.r.y1 + up(q[5], q[7])];
+            for (a, b) in ends.iter_mut().zip(inner) {
+                *a = (*a).max(b);
+            }
+        }
+        let [left, top, right, bottom] = ends;
+        let (mw, mh) = (w.min(left + right + 1), h.min(top + bottom + 1));
+        let (cut_x, cut_y) = (w - mw, h - mh);
+        if mw <= 0 || mh <= 0 || mw as usize > analytic::MAX_SIDE || mh as usize > analytic::MAX_SIDE || mw as usize * mh as usize > MAX {
+            return None;
+        }
+        let small = analytic::is_small(w as usize, h as usize);
+        let hole = hole.map(|i| (IRect { x0: i.r.x0 - r.x0, y0: i.r.y0 - r.y0, x1: i.r.x1 - r.x0 - cut_x, y1: i.r.y1 - r.y0 - cut_y }, i.rad));
+        let key = Key { outer: rad, inner: hole, w: mw, h: mh, small, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 } };
+        let mask = MASKS.with_borrow_mut(|m| {
+            if let Some(k) = m.iter().position(|e| e.0 == key) {
+                m[..=k].rotate_right(1);
+                return m[0].1.clone();
+            }
+            let mut mask = vec![0u8; mw as usize * mh as usize];
+            let mut segs = Vec::with_capacity(40);
+            let own = [0.0, 0.0, mw as f32, mh as f32];
+            match &hole {
+                Some((i, q)) if is_stroke(&rad, *i, q, (mw, mh)) => stroke(&mut segs, own, &rad, i.x0 as f32, &mut mask, mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false }),
+                _ => {
+                    outline(&mut segs, own, &rad, false);
+                    if let Some((r, rad)) = &hole {
+                        outline(&mut segs, [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32), rad, true);
+                    }
+                    analytic::fill_as(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: hole.is_none(), evenodd: false });
+                }
+            }
+            let mask = Rc::new(mask);
+            if mask.len() <= KEPT_BYTES {
+                m.truncate(KEPT - 1);
+                m.insert(0, (key, mask.clone()));
+            }
+            mask
+        });
+        Some(Round { mask, r, w: mw, h: mh, left, top })
+    }
+
+    /// The row of the mask for the row `y` of the canvas, which is in the box.
+    #[inline]
+    pub fn row(&self, y: i32) -> &[u8] {
+        let k = place(y, self.r.y0, self.r.y1, self.top, self.h);
+        &self.mask[(k * self.w) as usize..][..self.w as usize]
+    }
+
+    /// Where the column `x` of the canvas is in a row of the mask.
+    #[inline]
+    pub fn col(&self, x: i32) -> usize {
+        place(x, self.r.x0, self.r.x1, self.left, self.w) as usize
+    }
+
+    /// The columns of the canvas before `.0` and from `.1` on have a column of their own in the mask. The ones between are all the middle one.
+    pub fn middle(&self) -> (i32, i32) {
+        let l = self.r.x0 + self.left.min(self.w);
+        (l, (self.r.x1 - (self.w - self.left - 1).max(0)).max(l))
+    }
+}
+
+/// The mask of a line of 1 px on a circle that is `d` wide, and its side: 1 px more than the circle on each side.
+pub fn circle(d: i32) -> (Vec<u8>, usize) {
+    let side = d.clamp(1, 1000) + 2;
+    let r = d as f32 / 2.0;
+    let mut segs = Vec::new();
+    let mut mask = vec![0u8; (side * side) as usize];
+    let side = side as usize;
+    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, &mut mask, side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false });
+    (mask, side)
+}
+
+/// The place in a mask of `n` for `v` between `a` and `b`, with the middle one at `mid`.
+#[inline]
+fn place(v: i32, a: i32, b: i32, mid: i32, n: i32) -> i32 {
+    let k = v - a;
+    if k <= mid { k } else { (n - (b - v)).max(mid) }
+}
+
+/// Does Chrome draw the ring between the box of `w` by `h` with the radii `o` and the box `r` with the radii `i` as a line of one width
+/// (`IsSimpleDRRect` in Blink)? All sides are as wide, and each corner is a part of a circle, or square. A ring with only square corners has whole
+/// pixels both ways, and the outline is less work.
+fn is_stroke(o: &[f32; 8], r: IRect, i: &[f32; 8], (w, h): (i32, i32)) -> bool {
+    let side = r.x0;
+    [r.y0, w - r.x1, h - r.y1] == [side; 3]
+        && *o != [0.0; 8]
+        && o.chunks_exact(2).zip(i.chunks_exact(2)).all(|(o, i)| (o == [0.0; 2] && i == [0.0; 2]) || (o[0] == o[1] && i[0] == i[1] && (o[0] - i[0] - side as f32).abs() < 1e-3))
+}
+
+/// The corners of the box `r` with the radii `q` (as in `Shape`), clockwise from the top left: where the curve starts, the corner, where it ends.
+fn corners([x0, y0, x1, y1]: [f32; 4], q: &[f32; 8]) -> [[Pt; 3]; 4] {
+    [
+        [(x0, y0 + q[1]), (x0, y0), (x0 + q[0], y0)],
+        [(x1 - q[2], y0), (x1, y0), (x1, y0 + q[3])],
+        [(x1, y1 - q[5]), (x1, y1), (x1 - q[4], y1)],
+        [(x0 + q[6], y1), (x0, y1), (x0, y1 - q[7])],
+    ]
+}
+
+/// The outline of a box, clockwise from its bottom left. `back`: the other way round.
+pub(crate) fn outline(out: &mut Vec<Seg>, r: [f32; 4], q: &[f32; 8], back: bool) {
+    let from = out.len();
+    let corners = corners(r, q);
+    let mut at = corners[3][2];
+    for c in corners {
+        if at != c[0] {
+            out.push(Seg::Line(at, c[0]));
+        }
+        conic(out, c, std::f32::consts::FRAC_1_SQRT_2);
+        at = c[2];
+    }
+    if back {
+        turn(&mut out[from..]);
+    }
+}
+
+fn turn(segs: &mut [Seg]) {
+    segs.reverse();
+    for s in segs {
+        match s {
+            Seg::Line(a, b) | Seg::Quad(a, _, b) => std::mem::swap(a, b),
+            Seg::Cubic(..) => {}
+        }
+    }
+}
+
+/// Fill `mask` with a line that is `width` wide, inside the box `r` with the radii `q`: a hairline, or the outline that `SkPathStroker` makes.
+fn stroke(segs: &mut Vec<Seg>, [x0, y0, x1, y1]: [f32; 4], q: &[f32; 8], width: f32, mask: &mut [u8], w: usize, whole: &Whole) {
+    let radius = width / 2.0;
+    let (r, q) = ([x0 + radius, y0 + radius, x1 - radius, y1 - radius], q.map(|v| (v - radius).max(0.0)));
+    let h = mask.len() / w;
+    if width <= 1.0 {
+        outline(segs, r, &q, false);
+        return crate::hair::draw(segs, mask, w, h);
+    }
+    let corners = corners(r, &q);
+    for side in [radius, -radius] {
+        let first = segs.len();
+        // The point of the line beside `p`, where the middle of the line goes in the direction of `to`.
+        let beside = |p: Pt, to: Pt| (p.0 + (to.1 - p.1).signum() * side * ((to.1 != p.1) as i32 as f32), p.1 - (to.0 - p.0).signum() * side * ((to.0 != p.0) as i32 as f32));
+        let mut start = None;
+        let mut at = corners[3][2];
+        let mut pen = (0.0, 0.0);
+        for c in corners {
+            if at != c[0] {
+                let (mut a, mut b) = (beside(at, c[0]), beside(c[0], (2.0 * c[0].0 - at.0, 2.0 * c[0].1 - at.1)));
+                // A square corner has a miter: the two edges go on until they meet.
+                let (dx, dy) = ((c[0].0 - at.0).signum() * side * ((at.0 != c[0].0) as i32 as f32), (c[0].1 - at.1).signum() * side * ((at.1 != c[0].1) as i32 as f32));
+                if start.is_none() && corners[3][0] == corners[3][2] {
+                    a = (a.0 - dx, a.1 - dy);
+                }
+                if c[0] == c[2] {
+                    b = (b.0 + dx, b.1 + dy);
+                }
+                segs.push(Seg::Line(if start.is_some() { pen } else { a }, b));
+                start.get_or_insert(a);
+                pen = b;
+            }
+            if c[0] != c[2] {
+                if start.is_none() {
+                    pen = beside(c[0], c[1]);
+                    start = Some(pen);
+                }
+                let arc = Arc { p: c, side };
+                arc.cut(segs, &mut pen, arc.beside(0.0), arc.beside(1.0), 0);
+            }
+            at = c[2];
+        }
+        if let Some(s) = start.filter(|&s| s != pen) {
+            segs.push(Seg::Line(pen, s));
+        }
+        if side < 0.0 {
+            turn(&mut segs[first..]);
+        }
+    }
+    analytic::fill_as(segs, mask, w, h, Whole { ..*whole });
+}
+
+/// A quarter of a circle in the middle of a line, and one edge of that line, `side` beside it. The numbers are those of `SkPathStroker::conicStroke`:
+/// a curve can get twice the lines in `analytic.rs` for a last bit, so the way to them is the same too.
+struct Arc {
+    p: [Pt; 3],
+    side: f32,
+}
+
+/// A point of the edge, and the direction there, as long as `side`.
+#[derive(Clone, Copy)]
+struct End {
+    t: f32,
+    at: Pt,
+    /// The point in the middle of the line.
+    mid: Pt,
+    dir: Pt,
+}
+
+impl Arc {
+    /// `conicPerpRay`.
+    fn beside(&self, t: f32) -> End {
+        const W: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        let one = |a: f32, b: f32, c: f32| {
+            let bw = b * W;
+            let (n2, n1) = (c - (bw + bw) + a, 2.0 * (bw - a));
+            let d1 = 2.0 * (W - 1.0);
+            let at = ((n2 * t + n1) * t + a) / ((-d1 * t + d1) * t + 1.0);
+            let (ca, ba) = (c - a, b - a);
+            let k = W * ba;
+            let (a2, a1) = (W * ca - ca, ca - k - k);
+            (at, (a2 * t + a1) * t + k)
+        };
+        let [a, b, c] = self.p;
+        let ((x, dx), (y, dy)) = (one(a.0, b.0, c.0), one(a.1, b.1, c.1));
+        let radius = self.side.abs();
+        let k = radius as f64 / (dx as f64 * dx as f64 + dy as f64 * dy as f64).sqrt();
+        let dir = ((dx as f64 * k) as f32, (dy as f64 * k) as f32);
+        let flip = self.side.signum();
+        End { t, at: (x + flip * dir.1, y - flip * dir.0), mid: (x, y), dir }
+    }
+
+    /// Where the line across the edge at `t` meets the parabola `q`, when it does so once: the place on the parabola, and the point.
+    fn cross(End { at: on, mid: from, .. }: End, q: [Pt; 3]) -> Option<(f32, Pt)> {
+        let v = (from.0 - on.0, from.1 - on.1);
+        let [c, b, a] = q.map(|p| v.0 * (p.1 - on.1) - v.1 * (p.0 - on.0));
+        let (a, b) = (a + (c - 2.0 * b), 2.0 * (b - c));
+        let d = (b as f64 * b as f64 - 4.0 * a as f64 * c as f64).sqrt() as f32;
+        let k = if b < 0.0 { -(b - d) / 2.0 } else { -(b + d) / 2.0 };
+        let mut all = [(k, a), (c, k)].into_iter().map(|(n, d)| n / d).filter(|t| *t > 0.0 && *t < 1.0);
+        let (at, more) = (all.next()?, all.next());
+        let one = |a: f32, b: f32, c: f32| ((c - 2.0 * b + a) * at + 2.0 * (b - a)) * at + a;
+        (more.is_none() || more == Some(at)).then(|| (at, (one(q[0].0, q[1].0, q[2].0), one(q[0].1, q[1].1, q[2].1))))
+    }
+
+    /// Add the parabolas between `a` and `b`: one when it is close enough to the edge, else those of the two halves.
+    fn cut(&self, out: &mut Vec<Seg>, pen: &mut Pt, a: End, b: End, depth: u32) {
+        let t = (a.t + b.t) * 0.5;
+        let mid = self.beside(t);
+        let cross = |a: Pt, b: Pt| a.0 * b.1 - a.1 * b.0;
+        let ab = (a.at.0 - b.at.0, a.at.1 - b.at.1);
+        let (denom, na, nb) = (cross(a.dir, b.dir), cross(b.dir, ab), cross(a.dir, ab));
+        let k = na / denom;
+        let c = (a.at.0 + a.dir.0 * k, a.at.1 + a.dir.1 * k);
+        let one = |a: f32, b: f32, c: f32| ((c - 2.0 * b + a) * 0.5 + 2.0 * (b - a)) * 0.5 + a;
+        let q = (one(a.at.0, c.0, b.at.0), one(a.at.1, c.1, b.at.1));
+        let near = |q: Pt, limit: f32| (mid.at.0 - q.0).powi(2) + (mid.at.1 - q.1).powi(2) <= limit * limit;
+        let near = near(q, 0.25) || Arc::cross(mid, [a.at, c, b.at]).is_some_and(|(at, q)| near(q, 0.25 * (1.0 - (at - 0.5).abs() * 2.0)));
+        if depth < 8 && denom != 0.0 && ((na >= 0.0) == (nb >= 0.0) || !near || sharp([a.at, c, b.at])) {
+            self.cut(out, pen, a, mid, depth + 1);
+            return self.cut(out, pen, mid, b, depth + 1);
+        }
+        out.push(if depth < 8 && denom != 0.0 { Seg::Quad(*pen, c, b.at) } else { Seg::Line(*pen, b.at) });
+        *pen = b.at;
+    }
+}
+
+/// `sharp_angle`: is the angle at the middle point under 90 degrees?
+fn sharp(p: [Pt; 3]) -> bool {
+    let mut small = (p[1].0 - p[0].0, p[1].1 - p[0].1);
+    let mut large = (p[1].0 - p[2].0, p[1].1 - p[2].1);
+    let len = |v: Pt| v.0 * v.0 + v.1 * v.1;
+    if len(small) > len(large) {
+        std::mem::swap(&mut small, &mut large);
+    }
+    let k = len(large) as f64 / (small.0 as f64 * small.0 as f64 + small.1 as f64 * small.1 as f64).sqrt();
+    (small.0 as f64 * k) as f32 * large.0 + (small.1 as f64 * k) as f32 * large.1 > 0.0
+}
+
+/// `SkConic::computeQuadPOW2` with the tolerance of the edge builder, and `chopIntoQuadsPOW2`.
+pub fn conic(out: &mut Vec<Seg>, p: [Pt; 3], w: f32) {
+    if p[0] == p[2] {
+        return;
+    }
+    let a = w - 1.0;
+    let k = a / (4.0 * (2.0 + a));
+    let (x, y) = (k * (p[0].0 - 2.0 * p[1].0 + p[2].0), k * (p[0].1 - 2.0 * p[1].1 + p[2].1));
+    let mut error = (x * x + y * y).sqrt();
+    let mut level = 0;
+    while level < 5 && error > 0.25 {
+        error *= 0.25;
+        level += 1;
+    }
+    chop(out, p, w, level);
+}
+
+fn chop(out: &mut Vec<Seg>, p: [Pt; 3], w: f32, level: u32) {
+    if level == 0 {
+        return out.push(Seg::Quad(p[0], p[1], p[2]));
+    }
+    // `SkConic::chop`, with `SK_SUPPORT_LEGACY_CONIC_CHOP` as Chrome builds it.
+    let scale = 1.0 / (1.0 + w);
+    let half = |a: f32, b: f32, c: f32| {
+        let b = w * b;
+        ((a + b) * scale, (a + (b + b) + c) * scale * 0.5, (b + c) * scale)
+    };
+    let (x1, x2, x3) = half(p[0].0, p[1].0, p[2].0);
+    let (y1, y2, y3) = half(p[0].1, p[1].1, p[2].1);
+    let w = (0.5 + w * 0.5).sqrt();
+    chop(out, [p[0], (x1, y1), (x2, y2)], w, level - 1);
+    chop(out, [(x2, y2), (x3, y3), p[2]], w, level - 1);
+}

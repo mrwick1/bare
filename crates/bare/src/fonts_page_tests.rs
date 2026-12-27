@@ -56,7 +56,7 @@ fn text_is_laid_out_again_with_the_face_when_it_loads() {
         assert_eq!(s.hits("/l.ttf"), 1);
         let loaded = text_width(&mut p);
         let t = bare_layout::face_tables::FaceTables::new(std::sync::Arc::from(LATO), &[]).unwrap();
-        let want = t.unit_width("Wilfred", 0..7) as f32 * 20.0 / 1000.0;
+        let want = t.unit_width("Wilfred", 0..7) as f32 * 20.0 / (1000 * bare_layout::font::FINE) as f32;
         assert!((loaded - want).abs() < 0.02, "{loaded} against {want}");
         assert!((loaded - fallback).abs() > 0.5, "the width moved: {fallback} then {loaded}");
     });
@@ -142,10 +142,10 @@ fn a_new_sheet_with_the_same_faces_loads_nothing_again() {
         p.frame_now();
         settle(&mut p);
         let width = text_width(&mut p);
-        let version = p.fonts.set.version;
+        let version = p.fonts.set().version;
         script(&mut p, "const e = document.createElement('style'); e.textContent = '#t { color: red }'; document.head.append(e); ''");
         p.touched();
         assert_eq!(text_width(&mut p), width);
-        assert_eq!((p.fonts.set.version, s.hits("/l.ttf")), (version, 1));
+        assert_eq!((p.fonts.set().version, s.hits("/l.ttf")), (version, 1));
     });
 }

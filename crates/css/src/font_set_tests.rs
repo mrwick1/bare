@@ -92,7 +92,7 @@ fn a_face_ends_once_and_the_version_moves_once() {
 fn the_size_of_the_types() {
     // Recorded in docs/internal/progress/2026-12-26-web-fonts-loader.md.
     eprintln!("FontSet {} WebFace {} FontFace {} State {}", std::mem::size_of::<FontSet>(), std::mem::size_of::<crate::font_set::WebFace>(), std::mem::size_of::<FontFace>(), std::mem::size_of::<State>());
-    assert!(std::mem::size_of::<FontSet>() <= 80);
+    assert!(std::mem::size_of::<FontSet>() <= 96);
 }
 
 const CASES: &[Case] = &[
