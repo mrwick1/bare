@@ -49,6 +49,8 @@ mod edges;
 mod hair;
 mod round;
 #[cfg(test)]
+mod round_place_tests;
+#[cfg(test)]
 mod round_tests;
 mod shadow;
 mod slide;
@@ -302,6 +304,7 @@ fn shapes(st: &mut State, canvas: &mut Canvas, px: &bare_html::dom::Pixels, r: I
     if u64::from(size.0) * u64::from(size.1) > layer::MAX_TILE || st.slide != (0.0, 0.0) {
         return false;
     }
+    let far = canvas::opened(clip, canvas.bounds(), canvas.far).intersect(r);
     let clip = clip.intersect(r);
     let vis = clip.intersect(canvas.bounds());
     if vis.is_empty() {
@@ -322,8 +325,9 @@ fn shapes(st: &mut State, canvas: &mut Canvas, px: &bare_html::dom::Pixels, r: I
     let State { glyphs, layers, saved, rounds, offsets, scaled, row, spare, .. } = st;
     let mut own = State { glyphs, list: &list, clips: &mut vec![clip], layers, saved, rounds, offsets, scaled, row, spare, view: None, scale: 1.0, base: st.base, slide: (0.0, 0.0) };
     canvas.nest = nest;
+    let around = std::mem::replace(&mut canvas.far, far);
     items(&mut own, canvas, &list.items, (r.x0, r.y0));
-    canvas.nest = outer;
+    (canvas.nest, canvas.far) = (outer, around);
     st.scaled.keep(px, size, room, nest, part, before, canvas.copy(vis));
     true
 }
@@ -367,6 +371,11 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             Item::Edge { r, color, cov } => canvas.fill_part(at(r).intersect(clip), color, cov),
             Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
             Item::Circle { r, color } => canvas.stroke_circle(at(r), color, clip),
+            Item::Side { shape: k, at: from, color } => {
+                let mut p: [(f32, f32); 13] = std::array::from_fn(|k| list.points[from as usize + k]);
+                p[..12].iter_mut().for_each(|p| *p = (p.0 * s + tx as f32 + canvas.by.0, p.1 * s + ty as f32 + canvas.by.1));
+                canvas.fill_side(&shape(k), &shape(k + 1), &p, color, clip)
+            }
             Item::Ring { shape: k, color } => canvas.fill_ring(&shape(k), &shape(k + 1), color, clip),
             Item::Shadow { shape: k, color, inset } => canvas.fill_beside(&shape(k), &shape(k + 1), color, inset, clip),
             Item::Cast(k) => {
@@ -612,7 +621,7 @@ fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_
             }
         }
     }
-    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0), nest: gradient::Nest::PAGE, soft: Vec::new() };
+    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0), nest: gradient::Nest::PAGE, soft: Vec::new(), far: crate::hair::ALL };
     st.clips.push(sub.bounds());
     items(st, &mut sub, body, (-r.x0, -r.y0));
     st.clips.pop();

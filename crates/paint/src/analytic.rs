@@ -19,7 +19,7 @@ pub const MAX_SIDE: usize = 8000;
 pub type Pt = (f32, f32);
 
 /// One piece of an outline, in pixels, with y down.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Seg {
     Line(Pt, Pt),
     Quad(Pt, Pt, Pt),
@@ -133,7 +133,7 @@ const EMPTY: Edge = Edge {
 };
 
 /// A coordinate in 1/256 pixel. Skia cuts here, it does not round.
-fn dot8(v: f32) -> i32 {
+pub(crate) fn dot8(v: f32) -> i32 {
     (v * 256.0) as i32
 }
 

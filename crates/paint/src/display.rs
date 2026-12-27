@@ -78,6 +78,9 @@ pub enum Item {
     Fill { shape: u32, color: u32 },
     /// What is in `shapes[shape]` and not in `shapes[shape + 1]`: a round border.
     Ring { shape: u32, color: u32 },
+    /// One side of a round border: what is in `shapes[shape]`, not in `shapes[shape + 1]` and not in two outlines of 6 points each (`points[at]`). The point
+    /// after them has the side (0: the top one, then clockwise) and which outlines have hard edges (1: the first, 2: the second).
+    Side { shape: u32, at: u32, color: u32 },
     /// A line of 1 px on the circle that fits in `r`: the marker of a list item.
     Circle { r: IRect, color: u32 },
     /// `shapes[shape]` outside `shapes[shape + 1]`: a shadow with no blur, or a part of a round border.
@@ -192,6 +195,9 @@ pub struct DisplayList {
     pub files: Vec<(NodeId, String)>,
     // The scratch lists of `build`. They keep their memory from one frame to the next.
     lines: Vec<Item>,
+    /// The items of the inline boxes of the line that is drawn now that wait for their text, and for each box where they end.
+    held: Vec<Item>,
+    boxes: Vec<(NodeId, u32)>,
     floats: Vec<u32>,
     positioned: Vec<u32>,
     /// Fixed boxes that the context about to open holds in the tree: it paints them in its own list of positioned boxes.
@@ -264,6 +270,9 @@ enum Layer {
     Clipped,
 }
 
+/// The most pixels of a scroll container that gets a surface (`Builder::scrolled`).
+const SURFACE: i64 = 1 << 19;
+
 /// Deeper than this, the contexts inside one another stop: the boxes below are not drawn. Layout stops there too
 /// (`bare_layout::block::MAX_DEPTH`). It keeps the recursion of `Builder::context` small.
 const MAX_DEPTH: usize = 400;
@@ -319,6 +328,8 @@ impl DisplayList {
         self.chain.clear();
         self.text.clear();
         self.lines.clear();
+        self.held.clear();
+        self.boxes.clear();
         self.floats.clear();
         self.positioned.clear();
         self.adopted.clear();
@@ -807,6 +818,18 @@ impl<'a> Builder<'a> {
         Some(r.intersect(self.view)).filter(|r| !solid && !r.is_empty())
     }
 
+    /// The surface of what is in the scroll container `node`, whose inside is `c`: Chrome draws all of it once, and moves the picture. With an opaque background
+    /// no pixel can show it. A big one is left out, as it takes the memory of what it covers and only changes letters that touch.
+    fn scrolled(&self, node: NodeId, style: &ComputedStyle, c: IRect) -> Option<IRect> {
+        let a = self.areas?.get(node).filter(|a| a.max() != (0.0, 0.0))?;
+        let auto = |k| matches!(k, Keyword::Auto | Keyword::Scroll);
+        let (x, y) = self.tree.overflow(node);
+        if !(auto(x) || auto(y)) || style.color(Property::BackgroundColor).a == 255 || i64::from(c.x1 - c.x0) * i64::from(c.y1 - c.y0) > SURFACE {
+            return None;
+        }
+        Some(IRect { x1: c.x0 + a.content.0.ceil() as i32, y1: c.y0 + a.content.1.ceil() as i32, ..c })
+    }
+
     /// End the surface that starts at `items[at]`. What reads the page behind it (`backdrop-filter`, a blend mode) cannot be in it: the first items go before
     /// it, and with one that comes later there is no surface.
     #[inline(never)]
@@ -921,7 +944,7 @@ impl<'a> Builder<'a> {
         }
         // A box that clips, with its inside outside the canvas, has nothing more to show.
         let outer_view = self.view;
-        let mut round = None;
+        let (mut round, mut surface) = (None, None);
         if let Some(c) = clip {
             if c.intersect(self.view).is_empty() {
                 self.end_effect(effect);
@@ -956,6 +979,10 @@ impl<'a> Builder<'a> {
             if self.areas.is_some() {
                 // What is inside can be scrolled into view: nothing in it is left out for being outside the page.
                 self.list.items.push(Item::PushScroll(f.node));
+                if let Some(r) = self.scrolled(f.node, style, c) {
+                    surface = Some(self.list.items.len());
+                    self.list.items.push(Item::PushLayer { r, alpha: 255 });
+                }
                 self.scrolls.push((f.node, c));
                 self.view = IRect { x0: i32::MIN / 2, y0: i32::MIN / 2, x1: i32::MAX / 2, y1: i32::MAX / 2 };
             }
@@ -970,6 +997,9 @@ impl<'a> Builder<'a> {
         let (owner, end) = self.unit(i);
         // The inline boxes of this context that paint as units of their own: their text is not painted here.
         let mut units: Vec<NodeId> = Vec::new();
+        // The fragments of a line are its inline boxes and then what is in them. A letter can reach over the edge of a box that comes after it, and
+        // the box is then over the letter: a box waits here for the first thing in it.
+        let (held, mut text) = (self.list.boxes.len(), false);
         let mut j = i + 1;
         while j < end {
             let g = self.frags[j];
@@ -1000,11 +1030,22 @@ impl<'a> Builder<'a> {
                             j += 1;
                         }
                         Layer::Inline => {
+                            if std::mem::take(&mut text) {
+                                self.draw_boxes(held, None);
+                            }
+                            let at = self.list.lines.len();
                             self.decor(&g, j, style, true);
+                            if self.list.lines.len() > at {
+                                let DisplayList { lines, held, boxes, .. } = &mut *self.list;
+                                held.extend(lines.drain(at..));
+                                boxes.push((g.node, held.len() as u32));
+                            }
                             self.outlined(j, style);
                             j += 1;
                         }
                         Layer::Atomic => {
+                            self.draw_boxes(held, Some(g.node));
+                            text = true;
                             self.list.lines.push(Item::Later(j as u32));
                             if self.page.stack && self.tree.kind(g.node) == Kind::Inline {
                                 units.push(g.node);
@@ -1036,6 +1077,8 @@ impl<'a> Builder<'a> {
                     }
                 }
                 FragmentKind::Text { start, end } => {
+                    self.draw_boxes(held, Some(g.node));
+                    text = true;
                     // The host draws the text of a textarea that it hosts (the value, not the text children).
                     if self.list.hosted.is_empty() || !self.doc.parent(g.node).is_some_and(|p| self.list.hosted.iter().any(|h| h.0 == p)) {
                         if !(self.page.vertical && self.vertical(&g, j)) {
@@ -1053,6 +1096,7 @@ impl<'a> Builder<'a> {
                 FragmentKind::Static => j += 1,
             }
         }
+        self.draw_boxes(held, None);
         // Each deferred box is a context. A context inside pushes above these entries and takes them off again.
         let end = self.list.floats.len();
         for k in floats..end {
@@ -1080,6 +1124,7 @@ impl<'a> Builder<'a> {
         let bars = clip.and(self.areas).and_then(|a| a.get(f.node)).filter(|a| a.bars != (false, false));
         if early {
             let scroll = clip.is_some() && self.areas.is_some();
+            if let Some(at) = surface.take() { self.close_surface(at); }
             if scroll { self.list.items.push(Item::PopScroll); }
             if round.is_some() { self.list.items.push(Item::PopRound); }
             // The scrollbars are under the outline, and the positioned boxes are cut at them.
@@ -1133,6 +1178,7 @@ impl<'a> Builder<'a> {
                 self.clamp = None;
             }
             if self.areas.is_some() {
+                if let Some(at) = surface { self.close_surface(at); }
                 self.list.items.push(Item::PopScroll);
                 self.scrolls.pop();
                 self.view = outer_view;
@@ -1253,6 +1299,29 @@ impl<'a> Builder<'a> {
     fn outlined(&mut self, j: usize, style: &ComputedStyle) {
         if self.page.layers && style.has(groups::BOX) && style.pictures().find(Property::OutlineStyle).is_some() {
             self.outlines.push(j as u32);
+        }
+    }
+
+    /// Draw the inline boxes that wait after the first `from` ones and that `node` is in, and those before them. `None`: all.
+    #[inline(always)]
+    fn draw_boxes(&mut self, from: usize, node: Option<NodeId>) {
+        if self.list.boxes.len() > from {
+            self.draw_held(from, node);
+        }
+    }
+
+    #[inline(never)]
+    fn draw_held(&mut self, from: usize, node: Option<NodeId>) {
+        let DisplayList { lines, held, boxes, .. } = &mut *self.list;
+        let n = match node {
+            Some(node) => boxes[from..].iter().rposition(|b| within(self.doc, node, b.0)).map_or(0, |k| k + 1),
+            None => boxes.len() - from,
+        };
+        if n > 0 {
+            let (start, end) = (if from == 0 { 0 } else { boxes[from - 1].1 }, boxes[from + n - 1].1);
+            lines.extend(held.drain(start as usize..end as usize));
+            boxes.drain(from..from + n);
+            boxes[from..].iter_mut().for_each(|b| b.1 -= end - start);
         }
     }
 
@@ -2762,6 +2831,9 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
     // Chrome draws no box for a slider.
     if c == Control::Range {
         return true;
+    }
+    if style.is_restyled() && !matches!(c, Control::Check { .. } | Control::File | Control::Meter) {
+        return false;
     }
     // A background image takes the native look away.
     if style.has(groups::BOX) && style.pictures().find(Property::BackgroundImage).is_some() {

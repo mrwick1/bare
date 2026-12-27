@@ -71,7 +71,7 @@ pub fn reach(ops: &[Op]) -> f32 {
 /// `nest`: the one of the canvas (`Canvas::nest`).
 fn matte(st: &mut State, body: &[Item], r: IRect, off: (i32, i32), nest: Nest) -> Vec<u32> {
     let n = (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize;
-    let mut sub = Canvas { width: (r.x1 - r.x0) as u32, height: (r.y1 - r.y0) as u32, pixels: Pixels::Own(take(st, n, 0)), by: (0.0, 0.0), nest, soft: Vec::new() };
+    let mut sub = Canvas { width: (r.x1 - r.x0) as u32, height: (r.y1 - r.y0) as u32, pixels: Pixels::Own(take(st, n, 0)), by: (0.0, 0.0), nest, soft: Vec::new(), far: crate::hair::ALL };
     let rounds = std::mem::take(st.rounds);
     let base = st.base;
     st.base = (base.0 - r.x0, base.1 - r.y0);
@@ -137,7 +137,9 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
     }
     // What the filters read: past the edge of what shows, and past the edge of the box.
     let from = grow(seen, out).intersect(grow(own, out));
-    let mut map = matte(st, body, from, off, canvas.nest);
+    // What is blurred comes from outside of the raster tile too, so the edges of the tile cut nothing.
+    let nest = if out > 0 { Nest { x: 0, y: 0, step: 1 << 20 } } else { canvas.nest };
+    let mut map = matte(st, body, from, off, nest);
     let size = ((from.x1 - from.x0) as usize, (from.y1 - from.y0) as usize);
     for op in &e.ops {
         apply(op, &mut map, size, s, Edge::Clear);
@@ -257,7 +259,7 @@ fn coverage(st: &mut State, e: &Effect, r: IRect, off: (i32, i32), nest: Nest) -
         if let Some(b) = upright(&pts) {
             fill_box(&mut out, w as usize, b);
         } else {
-            let mut c = Canvas { width: w, height: h, pixels: Pixels::Own(take(st, n, 0xff00_0000)), by: (0.0, 0.0), nest: Nest::PAGE, soft: Vec::new() };
+            let mut c = Canvas { width: w, height: h, pixels: Pixels::Own(take(st, n, 0xff00_0000)), by: (0.0, 0.0), nest: Nest::PAGE, soft: Vec::new(), far: crate::hair::ALL };
             c.fill_poly_rule(&pts, evenodd, 0xffff_ffff, all);
             let px = c.pixels.into_vec();
             out.iter_mut().zip(&px).for_each(|(o, &p)| *o = p as u8);
