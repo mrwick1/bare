@@ -10,9 +10,9 @@ fn a_style_gives_the_text_of_a_font_list() {
     let mut rules = RuleSet::new((800.0, 600.0));
     rules.add(&mut doc, "html{font-feature-settings:'ss01' 2,'tnum';font-variant-numeric:tabular-nums slashed-zero;font-variant-ligatures:none;font-variation-settings:'wght' 250.5}", Origin::Author);
     let styles = rules.compute(&doc);
-    let p = doc.root();
-    let p = doc.descendants(p).find(|&n| doc.attr(n, bare_html::dom::Atom::ID) == Some("x")).expect("the p");
-    let get = |q| styles.style(p).pictures().find(q).expect("a value");
+    // The first element is `html`: the properties inherit from it.
+    let html = doc.children(doc.root()).next().expect("html");
+    let get = |q| styles.style(html).expect("a style").pictures().find(q).expect("a value");
     let text = |q| font_list(q, get(q)).map(|t| t.to_string());
     assert_eq!(text(Property::FontFeatureSettings).as_deref(), Some("\"ss01\" 2, \"tnum\""));
     assert_eq!(text(Property::FontVariantNumeric).as_deref(), Some("tabular-nums slashed-zero"));

@@ -2310,16 +2310,7 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
             _ => positive(part).map(Value::Length),
         },
         FontSize => match part {
-            Part::Keyword(k @ (K::Larger | K::Smaller)) => Some(Value::Keyword(k)),
-            // The sizes of Chrome, in pixels.
-            Part::Keyword(K::XxSmall) => px(9.0),
-            Part::Keyword(K::XSmall) => px(10.0),
-            Part::Keyword(K::Small) => px(13.0),
-            Part::Keyword(K::Medium) => px(16.0),
-            Part::Keyword(K::Large) => px(18.0),
-            Part::Keyword(K::XLarge) => px(24.0),
-            Part::Keyword(K::XxLarge) => px(32.0),
-            Part::Keyword(K::XxxLarge) => px(48.0),
+            Part::Keyword(k @ (K::Larger | K::Smaller | K::XxSmall | K::XSmall | K::Small | K::Medium | K::Large | K::XLarge | K::XxLarge | K::XxxLarge)) => Some(Value::Keyword(k)),
             _ => positive(part).map(Value::Length),
         },
         FontWeight => match part {
@@ -2795,8 +2786,8 @@ mod tests {
 
     #[test]
     fn font_size_words() {
-        for (word, size) in [("xx-small", 9.0), ("x-small", 10.0), ("small", 13.0), ("medium", 16.0), ("large", 18.0), ("x-large", 24.0), ("xx-large", 32.0), ("xxx-large", 48.0)] {
-            assert_eq!(one("font-size", word), px(size), "{word}");
+        for word in ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "larger"] {
+            assert!(matches!(one("font-size", word), Some(Value::Keyword(k)) if k.name() == word), "{word}");
         }
     }
 

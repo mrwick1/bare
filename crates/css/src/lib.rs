@@ -34,6 +34,8 @@ mod anchor_values_tests;
 #[cfg(test)]
 mod rare_tests;
 #[cfg(test)]
+mod font_size_family_tests;
+#[cfg(test)]
 mod rare_font_lists_tests;
 pub mod rule_cache;
 pub mod shapes;
