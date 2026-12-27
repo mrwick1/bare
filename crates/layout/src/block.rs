@@ -166,8 +166,13 @@ pub(crate) fn picture_width(cx: &Cx, node: NodeId, cb: (Option<f32>, Option<f32>
 }
 
 /// The height of a picture with no `height`. A ratio of the author comes first (`ratio_height`).
+#[inline]
 fn picture_height(cx: &Cx, node: NodeId, style: &ComputedStyle, width: f32, space: Space) -> Option<f32> {
-    let own = natural(cx, node)?;
+    natural(cx, node).and_then(|own| own_height(cx, node, style, width, space, own))
+}
+
+#[cold]
+fn own_height(cx: &Cx, node: NodeId, style: &ComputedStyle, width: f32, space: Space, own: Own) -> Option<f32> {
     if own.ratio <= 0.0 {
         return Some(own.h);
     }

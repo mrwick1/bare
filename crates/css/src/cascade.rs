@@ -1009,7 +1009,7 @@ impl RuleSet {
                     // Set to the value that it had: nothing changed.
                     return true;
                 }
-                let named = |list: &[&str]| list.iter().any(|&n| doc.find_atom(n) == Some(name));
+                let named = |list: &[&str]| list.contains(&doc.atom_str(name));
                 let r = self.reach();
                 let mut scope = r.attr.get(&name).copied().unwrap_or_default();
                 if sc.form != Scope::None {
