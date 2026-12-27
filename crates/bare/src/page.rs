@@ -875,7 +875,7 @@ impl Page {
             let target = now.checked_add(cap).map_or(want, |limit| want.min(limit));
             bare_net::vclock::advance_to(bare_net::vclock::ms_of(target).max(bare_net::vclock::now() + 0.001));
         } else {
-            std::thread::sleep(next.map_or(default, |t| t.saturating_duration_since(Instant::now()).min(cap)));
+            self.pause(next.map_or(default, |t| t.saturating_duration_since(Instant::now()).min(cap)));
         }
     }
 
