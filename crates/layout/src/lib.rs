@@ -64,6 +64,9 @@ pub mod grid;
 pub mod inline;
 pub mod intrinsic;
 pub mod keep;
+mod keep_items;
+#[cfg(test)]
+mod keep_items_tests;
 #[cfg(test)]
 mod list_number_tests;
 mod memo;

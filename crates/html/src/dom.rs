@@ -1101,6 +1101,11 @@ impl Document {
         self.revision - self.quiet + self.animations + self.pictures
     }
 
+    /// How many CSS pictures arrived (`set_css_image`). The damage log does not name the boxes that use one.
+    pub fn css_pictures(&self) -> u64 {
+        self.pictures
+    }
+
     /// Can layout read the attribute `name` of `el` only through the styles (never by itself, as it reads `width` of an `img`)? The list is short on
     /// purpose: a name that is not in it moves `layout_revision`. `content: attr(x)` reads any attribute: a host that has one keeps to `style_revision`.
     fn quiet_attr(&self, el: NodeId, name: Atom) -> bool {

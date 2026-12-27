@@ -51,7 +51,7 @@ use crate::browser_scoped::*;
 use bare_js_api::{Args, Local};
 use bare_css::cascade::Styles;
 use bare_css::values::{Keyword, Property, Value as Cv};
-use bare_html::dom::{Document, FlatChildren, NodeData, NodeId};
+use bare_html::dom::{Document, FlatChildren, Mark, NodeData, NodeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -112,12 +112,37 @@ pub(crate) struct Shared {
     pub(crate) key: SharedKey,
     pub(crate) lay: Rc<Lay>,
     pub(crate) attrs: bool,
+    /// `Document::css_pictures` at the layout: the marker of a list takes the size of one, and no mark names it.
+    pub(crate) pictures: u64,
+    /// `lay` is only good for its kept results now: a style that layout reads changed.
+    pub(crate) stale: bool,
+    /// What changed since `lay` was made, when the styles were updated in place. The next layout uses the results of `lay` where nothing changed.
+    pub(crate) log: Option<Log>,
 }
 
+/// The changes of the tree since a layout, and the elements with another style that layout reads.
+#[derive(Default)]
+pub(crate) struct Log {
+    pub(crate) marks: Vec<Mark>,
+    pub(crate) moved: Vec<NodeId>,
+}
+
+/// The most changes that a `Log` holds. Past it the next layout lays out the whole page, as the damage log of the document does.
+const MAX_LOG: usize = 4096;
+
 impl Shared {
+    /// The styles of `lay` were updated in place for `marks`: `moved` are the elements with another style that layout reads.
+    pub(crate) fn update(&mut self, marks: Vec<Mark>, moved: Vec<NodeId>) -> bool {
+        self.stale |= !moved.is_empty();
+        let log = self.log.get_or_insert_default();
+        log.marks.extend(marks);
+        log.moved.extend(moved);
+        log.marks.len() + log.moved.len() <= MAX_LOG
+    }
+
     pub(crate) fn is(&self, k: &SharedKey) -> bool {
         let (a, b) = (&self.key, k);
-        (a.0, a.2, a.3, a.4, a.5, a.6) == (b.0, b.2, b.3, b.4, b.5, b.6) && (!self.attrs || a.1 == b.1)
+        !self.stale && (a.0, a.2, a.3, a.4, a.5, a.6) == (b.0, b.2, b.3, b.4, b.5, b.6) && (!self.attrs || a.1 == b.1)
     }
 }
 
