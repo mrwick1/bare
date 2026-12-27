@@ -532,9 +532,65 @@ impl<'a> Canvas<'a> {
         let mut cov = vec![0.0f32; (vis.x1 - vis.x0) as usize];
         let mut cross: Vec<(f32, i32)> = Vec::new();
         let mut near: Vec<&(f32, f32, f32, f32, i32)> = Vec::new();
+        // A polygon with many edges and rows (edges times rows above `MANY`): a row looks only at the edges that cross it. `near` holds them, in the order of `edges`, so the crossings come in the
+        // same order as when all the edges are looked at. An edge enters at the row `floor(top)` (the first row with `top < y + 1`) and leaves when
+        // `y >= bottom`. `order` has the indexes grouped by the row where the edge enters (a counting sort, so each group ascends). An edge with a NaN
+        // end never crosses a row. A polygon with few edges or rows (a rectangle, a letter, an icon) looks at all of them: it costs less than the buckets.
+        const MANY: usize = 1 << 16;
+        let rows = (vis.y1 - vis.y0) as usize;
+        let many = edges.len() * rows > MANY;
+        let (mut first, mut order): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        if many {
+            let enter = |e: &(f32, f32, f32, f32, i32)| {
+                let t = e.1.clamp(vis.y0 as f32 - 1.0, vis.y1 as f32);
+                let i = t as i32;
+                ((if i as f32 > t { i - 1 } else { i }).clamp(vis.y0, vis.y1) - vis.y0) as usize
+            };
+            let valid = |e: &&(f32, f32, f32, f32, i32)| !e.1.is_nan() && !e.3.is_nan();
+            first = vec![0u32; rows + 1];
+            for e in edges.iter().filter(valid) {
+                first[enter(e)] += 1;
+            }
+            let mut total = 0;
+            for f in first.iter_mut() {
+                (*f, total) = (total, total + *f);
+            }
+            order = vec![0u32; total as usize];
+            for (i, e) in edges.iter().enumerate().filter(|(_, e)| valid(e)) {
+                order[first[enter(e)] as usize] = i as u32;
+                first[enter(e)] += 1;
+            }
+        }
+        // Now `first[r]` is where the group of row `r + 1` starts: the group of row `r` is `first[r - 1]..first[r]`.
+        let mut merged: Vec<&(f32, f32, f32, f32, i32)> = Vec::new();
         for y in vis.y0..vis.y1 {
-            near.clear();
-            near.extend(edges.iter().filter(|e| e.1 < (y + 1) as f32 && e.3 > y as f32));
+            let live = |e: &&(f32, f32, f32, f32, i32)| e.3 > y as f32;
+            if !many {
+                near.clear();
+                near.extend(edges.iter().filter(|e| e.1 < (y + 1) as f32 && e.3 > y as f32));
+            } else {
+                let r = (y - vis.y0) as usize;
+                let new = &order[if r == 0 { 0 } else { first[r - 1] } as usize..first[r] as usize];
+                if new.is_empty() {
+                    near.retain(live);
+                } else {
+                    merged.clear();
+                    let (mut i, mut j) = (0, 0);
+                    while i < near.len() || j < new.len() {
+                        let e = if j == new.len() || i < near.len() && (near[i] as *const _) < (&edges[new[j] as usize] as *const _) {
+                            i += 1;
+                            near[i - 1]
+                        } else {
+                            j += 1;
+                            &edges[new[j - 1] as usize]
+                        };
+                        if live(&e) {
+                            merged.push(e);
+                        }
+                    }
+                    std::mem::swap(&mut near, &mut merged);
+                }
+            }
             if near.is_empty() {
                 continue;
             }
