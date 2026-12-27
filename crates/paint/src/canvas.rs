@@ -648,7 +648,7 @@ impl<'a> Canvas<'a> {
         let thin = hole.is_some_and(|i| i.r == IRect { x0: q.x0 + 1, y0: q.y0 + 1, x1: q.x1 - 1, y1: q.y1 - 1 });
         let in_clip = vis.x0 <= own.x0 && own.x1 <= vis.x1;
         let in_tile = |x: i32| {
-            let tile = crate::gradient::raster_tile(x);
+            let tile = crate::gradient::raster_tile(x + self.nest.0) - self.nest.0;
             tile <= own.x0 && own.x1 <= tile + 256
         };
         for c in corners.iter() {

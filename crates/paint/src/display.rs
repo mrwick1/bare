@@ -701,17 +701,29 @@ impl<'a> Builder<'a> {
         (Some(f.node), end)
     }
 
-    /// The border boxes of the fragments `i..end`, together, in whole pixels: what a layer must hold.
+    /// The border boxes of the fragments `i..end` that show, together, in whole pixels: what a layer must hold. A closed menu has `opacity: 0` or
+    /// `visibility: hidden`, and can be much larger than what shows.
     fn extent(&self, i: usize) -> IRect {
         let mut r = IRect { x0: i32::MAX, y0: i32::MAX, x1: i32::MIN, y1: i32::MIN };
         let mut last = (0, 0);
         let (owner, end) = self.unit(i);
-        for f in &self.frags[i..end] {
+        let mut next = i;
+        while next < end {
+            let f = &self.frags[next];
+            next += 1;
             if owner.is_some_and(|o| f.node != o && !within(self.doc, f.node, o)) {
                 continue;
             }
+            let style = self.tree.style(f.node);
+            if next > i + 1 && f.kind == FragmentKind::Box && style.get(Property::Opacity) == Value::Number(0.0) {
+                next = f.end as usize;
+                continue;
+            }
+            if style.get(Property::Visibility) != Value::Keyword(Keyword::Visible) {
+                continue;
+            }
             let (mut x0, mut y0, mut x1, mut y1) = (f.rect.x.floor() as i32, f.rect.y.floor() as i32, (f.rect.x + f.rect.w).ceil() as i32, (f.rect.y + f.rect.h).ceil() as i32);
-            if self.page.layers && let style = self.tree.style(f.node) && style.has(groups::BOX | groups::TEXT) {
+            if self.page.layers && style.has(groups::BOX | groups::TEXT) {
                 // Shadows, outlines and filters paint outside the box.
                 if last.0 != style.picture_set() {
                     last = (style.picture_set(), self.spill(style));
@@ -741,6 +753,11 @@ impl<'a> Builder<'a> {
         if self.ext.is_some() && (fixed || sticky.is_some()) {
             self.view = ALL;
         }
+        let own = if i > 0 && (fixed || sticky.is_some() || self.page.layers) { self.surface(i, &f, fixed, sticky) } else { None };
+        if let Some(r) = own {
+            self.list.items.push(Item::PushLayer { r, alpha: 255 });
+        }
+        let start = self.list.items.len();
         let slide = if self.lay.slides.is_empty() { None } else { self.lay.slides.binary_search_by_key(&(i as u32), |s| s.frag).ok().map(|k| self.lay.slides[k]) };
         let at = self.list.items.len();
         if let Some(s) = slide {
@@ -754,6 +771,9 @@ impl<'a> Builder<'a> {
             }
             self.list.items.push(Item::PopSlide);
         }
+        if own.is_some() {
+            self.close_surface(start - 1);
+        }
         self.view = saved;
         if sticky.is_some() {
             self.list.items.push(Item::PopSticky);
@@ -761,6 +781,47 @@ impl<'a> Builder<'a> {
         if fixed {
             self.list.items.push(Item::PopFixed);
         }
+    }
+
+    /// What Chrome draws on a surface of its own, that goes on the page as a picture: a fixed box, a sticky box that can move, and a box that says that it
+    /// will change. A pixel that the surface covers in part is rounded twice then. `None` for the others, and when no pixel can show it: an
+    /// opaque box with square corners that holds all of its inside.
+    #[inline(never)]
+    fn surface(&self, i: usize, f: &Fragment, fixed: bool, sticky: Option<usize>) -> Option<IRect> {
+        let style = self.tree.style(f.node);
+        let moves = |k: usize| {
+            let a = self.areas.expect("a sticky box has areas");
+            let s = &a.sticky[k];
+            match a.list.get(s.scroller as usize) {
+                Some(s) => s.max() != (0.0, 0.0),
+                None => a.page.0 > s.view.w || a.page.1 > s.view.h,
+            }
+        };
+        if !(fixed || sticky.is_some_and(moves) || style.has(groups::BOX) && effects::lifted(self.tree.styles, style)) {
+            return None;
+        }
+        let (r, b) = (self.extent(i), border_box(f));
+        let solid = style.color(Property::BackgroundColor).a == 255 && r == b && radii(self.tree.styles, style, b).is_none();
+        Some(r.intersect(self.view)).filter(|r| !solid && !r.is_empty())
+    }
+
+    /// End the surface that starts at `items[at]`. What reads the page behind it (`backdrop-filter`, a blend mode) cannot be in it: the first items go before
+    /// it, and with one that comes later there is no surface.
+    #[inline(never)]
+    fn close_surface(&mut self, at: usize) {
+        let reads = |i: &Item| match i {
+            Item::Backdrop { .. } | Item::BackdropEffect { .. } => true,
+            Item::PushEffect { at, .. } => self.list.effects[*at as usize].blend != Keyword::Normal,
+            _ => false,
+        };
+        let own = &self.list.items[at + 1..];
+        let first = own.iter().take_while(|i| matches!(i, Item::Backdrop { .. } | Item::BackdropEffect { .. })).count();
+        if own.len() == first || own[first..].iter().any(reads) {
+            self.list.items.remove(at);
+            return;
+        }
+        self.list.items[at..=at + first].rotate_left(1);
+        self.list.close_layer(at + first);
     }
 
     /// A context that ends early gives back the fixed boxes that it held: the root paints them.
