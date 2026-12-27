@@ -26,7 +26,7 @@
 //! Comments compare Rust with JavaScript, because you know JS.
 
 use crate::advances;
-use crate::font::{self, Face, Units};
+use crate::font::{self, Face, Metrics, Units};
 use bare_css::cascade::ComputedStyle;
 use bare_css::values::{Keyword, Property, Value};
 use icu_segmenter::{LineSegmenter, options::LineBreakOptions};
@@ -94,7 +94,7 @@ pub fn transformed_width(face: Face, c: char, transform: Transform, word_start: 
         Transform::Upper => c.to_uppercase().map(|u| font::width_of(face, u)).sum(),
         Transform::Lower => c.to_lowercase().map(|l| font::width_of(face, l)).sum(),
         Transform::Capitalize if *word_start => c.to_uppercase().map(|u| font::width_of(face, u)).sum(),
-        Transform::Small | Transform::AllSmall => small_width(face, c, transform),
+        Transform::Caps(caps) => caps.width(face, c.encode_utf8(&mut [0; 4])),
         _ => font::width_of(face, c),
     };
     *word_start = matches!(c, ' ' | '\t' | '\n');
@@ -109,22 +109,79 @@ pub enum Transform {
     Lower,
     /// The first letter of each word.
     Capitalize,
-    /// `font-variant-caps: small-caps`: the small letters are capitals at `SMALL` of the size.
+    /// `font-variant-caps`.
+    Caps(Caps),
+}
+
+/// The small capitals of a style. The fonts have none of their own: Chrome draws capitals at 0.7 of the size, in whole pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    kind: CapsKind,
+    /// The size of a small capital, in parts of `ONE` of the size of the text. Two bytes: `Transform` is copied for each word.
+    ratio: u16,
+}
+
+const ONE: u32 = 1 << 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapsKind {
+    /// `small-caps`: the small letters.
     Small,
-    /// `all-small-caps`: all letters are.
-    AllSmall,
+    /// `small-caps` with `text-transform: lowercase`: all letters.
+    Letters,
+    /// `all-small-caps`: all of the text, the spaces and the digits too.
+    All,
+    /// `unicase`: all but the small letters, which stay as they are.
+    Unicase,
 }
 
-/// The size of the small capitals, in tenths. The fonts have none of their own: Chrome makes them the same way.
-pub const SMALL: u32 = 7;
+impl Caps {
+    /// Is `c` drawn at the small size, and is it a small letter? Text with one answer is shaped alone: no kerning goes across.
+    pub fn part(self, c: char) -> (bool, bool) {
+        let lower = c.is_lowercase() || self.kind == CapsKind::Letters && c.is_uppercase();
+        (self.kind == CapsKind::All || lower != (self.kind == CapsKind::Unicase), lower)
+    }
 
-/// Is `c` drawn as a small capital?
-pub fn is_small(c: char, transform: Transform) -> bool {
-    c.is_lowercase() || transform == Transform::AllSmall && c.is_uppercase()
-}
+    /// The size of a small capital in text of this size.
+    pub fn small(size: f32) -> f32 {
+        (size * 0.7).round()
+    }
 
-fn small_width(face: Face, c: char, transform: Transform) -> Units {
-    if is_small(c, transform) { c.to_uppercase().map(|u| font::width_of(face, u) * SMALL / 10).sum() } else { font::width_of(face, c) }
+    fn scaled(self, w: Units, small: bool) -> Units {
+        if small { (u64::from(w) * u64::from(self.ratio) / u64::from(ONE)) as Units } else { w }
+    }
+
+    /// Add `c` as it is drawn.
+    pub fn show(self, c: char, out: &mut String) {
+        if self.kind == CapsKind::Unicase { out.push(c) } else { out.extend(c.to_uppercase()) }
+    }
+
+    /// The width of `word`. Not inline: the loop of text with no small capitals is hot.
+    #[cold]
+    #[inline(never)]
+    fn width(self, face: Face, word: &str) -> Units {
+        let (mut sum, mut part, mut rest) = (0, String::with_capacity(word.len()), word.chars().peekable());
+        while let Some(&c) = rest.peek() {
+            let kind = self.part(c);
+            part.clear();
+            while let Some(c) = rest.next_if(|&c| self.part(c) == kind) {
+                self.show(c, &mut part);
+            }
+            sum += self.scaled(font::width(face, &part), kind.0);
+        }
+        sum
+    }
+
+    /// The kerning of the letters `a` and `b`, one of them a space.
+    fn kerning(self, chain: u16, a: char, b: char) -> i32 {
+        let kind = self.part(a);
+        if self.part(b) != kind {
+            return 0;
+        }
+        let shown = |c: char| if self.kind == CapsKind::Unicase { c } else { c.to_uppercase().next().unwrap_or(c) };
+        let kern = crate::web::kerning(chain, shown(a), shown(b));
+        if kind.0 { (i64::from(kern) * i64::from(self.ratio) / i64::from(ONE)) as i32 } else { kern }
+    }
 }
 
 impl Transform {
@@ -145,17 +202,21 @@ impl Transform {
     /// `font-variant-caps`, if it changes a letter.
     #[inline(never)]
     fn caps(style: &ComputedStyle) -> Option<Transform> {
-        let all = match style.pictures().find(Property::FontVariantCaps)? {
-            Value::Keyword(Keyword::SmallCaps | Keyword::PetiteCaps) => false,
-            Value::Keyword(Keyword::AllSmallCaps | Keyword::AllPetiteCaps | Keyword::Unicase) => true,
+        let kind = match style.pictures().find(Property::FontVariantCaps)? {
+            Value::Keyword(Keyword::SmallCaps | Keyword::PetiteCaps) => CapsKind::Small,
+            Value::Keyword(Keyword::AllSmallCaps | Keyword::AllPetiteCaps) => CapsKind::All,
+            Value::Keyword(Keyword::Unicase) => CapsKind::Unicase,
             _ => return None,
         };
-        // Capitals from `text-transform` have no small letter left.
-        match style.get(Property::TextTransform) {
-            Value::Keyword(Keyword::Uppercase) if !all => Some(Transform::Upper),
-            Value::Keyword(Keyword::Lowercase) => Some(Transform::AllSmall),
-            _ => Some(if all { Transform::AllSmall } else { Transform::Small }),
-        }
+        let kind = match style.get(Property::TextTransform) {
+            // Capitals from `text-transform` have no small letter left.
+            Value::Keyword(Keyword::Uppercase) if kind == CapsKind::Small => return Some(Transform::Upper),
+            Value::Keyword(Keyword::Lowercase) if kind == CapsKind::Small => CapsKind::Letters,
+            _ => kind,
+        };
+        let size = style.px(Property::FontSize);
+        let ratio = if size > 0.0 { (Caps::small(size) / font::cut(size) * ONE as f32) as u16 } else { 0 };
+        Some(Transform::Caps(Caps { kind, ratio }))
     }
 }
 
@@ -206,6 +267,8 @@ pub struct Pieces<'t> {
     plain: bool,
     /// The width of a space in the face.
     space: Units,
+    /// Are all spaces this wide? A web face can kern them, and `font-variant-caps` can make them small.
+    even: bool,
     flow: &'t mut Flow,
     // `&mut`: the iterator changes the `Flow` of its caller, so the next text node sees where this one ended.
 }
@@ -214,10 +277,10 @@ pub struct Pieces<'t> {
 pub fn pieces<'t>(text: &'t str, ws: WhiteSpace, transform: Transform, face: Face, flow: &'t mut Flow) -> Pieces<'t> {
     // A built-in face has the width of a space in its table. A web face is out of line.
     if face.chain().is_some() {
-        return Pieces { text, pos: 0, ws, transform, face, table: stops_of(face.built_in()), plain: false, space: face.space(), flow };
+        return Pieces { text, pos: 0, ws, transform, face, table: stops_of(face.built_in()), plain: false, space: face.space(), even: false, flow };
     }
     let table = stops_of(face);
-    Pieces { text, pos: 0, ws, transform, face, table, plain: transform == Transform::None, space: (table[b' ' as usize] & !STOP) as Units, flow }
+    Pieces { text, pos: 0, ws, transform, face, table, plain: matches!(transform, Transform::None), space: (table[b' ' as usize] & !STOP) as Units, even: !matches!(transform, Transform::Caps(_)), flow }
 }
 
 fn is_space(b: u8) -> bool {
@@ -345,7 +408,7 @@ impl Iterator for Pieces<'_> {
                         let end = bytes[start..].iter().position(|&b| b != b' ').map_or(bytes.len(), |i| start + i);
                         self.pos = end.max(start + 1);
                         let count = (self.pos - start) as Units;
-                        return Some(Piece::Space { start: start as u32, end: self.pos as u32, width: count.saturating_mul(self.space) });
+                        return Some(Piece::Space { start: start as u32, end: self.pos as u32, width: self.space_width(self.pos, count) });
                     }
                 }
             }
@@ -364,35 +427,71 @@ impl Iterator for Pieces<'_> {
                 // A second space in a row, or a space at the start of a line: nothing to show.
             }
             self.flow.after_space = true;
-            return Some(Piece::Space { start: start as u32, end: end as u32, width: self.space });
+            return Some(Piece::Space { start: start as u32, end: end as u32, width: self.space_width(end, 1) });
         }
     }
 }
 
 impl Pieces<'_> {
-    /// `width` for a web face. With no transform the word is measured with the single spaces next to it (`FaceTables::unit_width`).
+    /// `width` for a web face, with the kerning of the last letter and the space after it. The kerning of a space and the letter after it is
+    /// in the width of the space (`space_width`): it goes with the space at the start and the end of a line.
     #[cold]
     #[inline(never)]
     fn web_width(&self, chain: u16, start: usize, end: usize) -> Units {
         let word = &self.text[start..end];
         let face = Face::web(chain);
-        match self.transform {
-            Transform::None => crate::web::width_in(chain, self.text, start..end),
-            Transform::Small | Transform::AllSmall => word.chars().map(|c| small_width(face, c, self.transform)).sum(),
-            t => {
-                let mut chars = word.chars();
-                let first = match (t, self.flow.after_space) {
-                    (Transform::Upper, _) | (Transform::Capitalize, true) => chars.next().map_or(0, |c| c.to_uppercase().fold(0, |s: Units, u| s + font::width_of(face, u))),
-                    _ => 0,
-                };
-                let rest: Units = match t {
-                    Transform::Upper => chars.map(|c| c.to_uppercase().fold(0, |s: Units, u| s + font::width_of(face, u))).sum(),
-                    Transform::Lower => chars.map(|c| c.to_lowercase().fold(0, |s: Units, l| s + font::width_of(face, l))).sum(),
-                    _ => font::width(face, chars.as_str()),
-                };
-                first.saturating_add(rest)
+        let width = match self.transform {
+            Transform::None => crate::web::width_in(chain, &self.text[start..], 0..end - start),
+            Transform::Caps(caps) => {
+                let width = caps.width(face, word);
+                let after = self.text[end..].chars().next().and_then(|c| one(c, self.ws, self.transform, false)).filter(|&c| c == ' ');
+                let kern = after.zip(word.chars().next_back()).map_or(0, |(space, last)| caps.kerning(chain, last, space));
+                return width.saturating_add_signed(kern);
             }
+            // Shaped as the letters that paint draws, so with their kerning, and with the space after the word.
+            t => {
+                let bytes = self.text.as_bytes();
+                let mut shown = String::with_capacity(word.len() + 1);
+                let mut chars = word.chars();
+                if t == Transform::Capitalize && self.flow.after_space {
+                    shown.extend(chars.next().into_iter().flat_map(char::to_uppercase));
+                }
+                match t {
+                    Transform::Upper => shown.extend(chars.flat_map(char::to_uppercase)),
+                    Transform::Lower => shown.extend(chars.flat_map(char::to_lowercase)),
+                    _ => shown.push_str(chars.as_str()),
+                }
+                let to = shown.len();
+                shown.extend((bytes.get(end) == Some(&b' ')).then_some(' '));
+                crate::web::width_in(chain, &shown, 0..to)
+            }
+        };
+        // A newline that shows as a space.
+        if self.ws.collapse && !self.ws.newlines && matches!(self.text.as_bytes().get(end), Some(b'\n' | b'\t')) {
+            let last = word.chars().next_back().and_then(|c| one(c, self.ws, self.transform, false));
+            return width.saturating_add_signed(last.map_or(0, |c| crate::web::kerning(chain, c, ' ')));
         }
+        width
+    }
+
+    /// The width of `count` spaces with the text from `end` after them.
+    #[inline(always)]
+    fn space_width(&self, end: usize, count: Units) -> Units {
+        let width = count.saturating_mul(self.space);
+        if self.even { width } else { self.kerned_space(end, width) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn kerned_space(&self, end: usize, width: Units) -> Units {
+        if let Transform::Caps(caps) = self.transform {
+            let next = self.text[end..].chars().next().filter(|c| !matches!(c, ' ' | '\t' | '\n'));
+            let kern = self.face.chain().zip(next).map_or(0, |(chain, c)| caps.kerning(chain, ' ', c));
+            return caps.scaled(width, caps.part(' ').0).saturating_add_signed(kern);
+        }
+        let Some(chain) = self.face.chain() else { return width };
+        let next = self.text[end..].chars().next().and_then(|c| one(c, self.ws, self.transform, true));
+        width.saturating_add_signed(next.map_or(0, |c| crate::web::after_space(chain, c)))
     }
 
     /// The rest of the word from `start`, with a byte at `end` that is not a plain letter. `sum`: the width up to there.
@@ -415,7 +514,14 @@ impl Pieces<'_> {
             }
         };
         self.pos = end;
-        let width = if ascii && self.plain { sum.min(Units::MAX as u64) as Units } else { self.width(start, end) };
+        let mut width = if ascii && self.plain { sum.min(Units::MAX as u64) as Units } else { self.width(start, end) };
+        if part && let Some(chain) = self.face.chain() {
+            // The rest of the word is most often on the same line: the two parts are kerned.
+            let at = |c: Option<char>| c.and_then(|c| one(c, self.ws, self.transform, false));
+            if let (Some(a), Some(b)) = (at(self.text[start..end].chars().next_back()), at(self.text[end..].chars().next())) {
+                width = width.saturating_add_signed(crate::web::kerning(chain, a, b));
+            }
+        }
         self.flow.after_space = false;
         let (start, end) = (start as u32, end as u32);
         if part { Piece::Part { start, end, width } } else { Piece::Word { start, end, width } }
@@ -452,15 +558,14 @@ impl Pieces<'_> {
     /// The width of a word, after `text-transform`. A change of case can change the number of letters: `ß` becomes `SS`.
     fn width(&self, start: usize, end: usize) -> Units {
         let (face, word) = (self.face, &self.text[start..end]);
-        // A web face measures the word with the single spaces next to it: a font can kern the space (`FaceTables::unit_width`).
         if let Some(chain) = face.chain() {
             return self.web_width(chain, start, end);
         }
         match self.transform {
             Transform::None => return font::width(face, word),
             // In Noto Sans Mono, all letters of ASCII have one width.
-            _ if face.is_mono() && word.is_ascii() && !matches!(self.transform, Transform::Small | Transform::AllSmall) => return font::width(face, word),
-            Transform::Small | Transform::AllSmall => return word.chars().map(|c| small_width(face, c, self.transform)).sum(),
+            _ if face.is_mono() && word.is_ascii() && !matches!(self.transform, Transform::Caps(_)) => return font::width(face, word),
+            Transform::Caps(caps) => return caps.width(face, word),
             _ => {}
         }
         let upper = |c: char| c.to_uppercase().fold(0, |sum: Units, u| sum + font::built_width_of(face, u));
@@ -476,6 +581,67 @@ impl Pieces<'_> {
             _ => font::width(face, chars.as_str()),
         };
         first.saturating_add(rest)
+    }
+}
+
+/// The last letter of the text so far and its web font, while the next text can touch it: the two are kerned as in one text (`y</a>,`). Chrome
+/// shapes the text of a paragraph at once, and stops only where the font changes or an edge of a box comes between.
+#[derive(Default)]
+pub struct Joint(Option<(u16, char)>);
+
+impl Joint {
+    /// The kerning in pixels before `text`, which comes next, and if it belongs to a space.
+    #[inline]
+    pub fn before(&self, text: &str, m: &Metrics, ws: WhiteSpace, transform: Transform, flow: &Flow) -> Option<(f32, bool)> {
+        let (chain, last) = self.0?;
+        if m.face.chain() != Some(chain) {
+            return None;
+        }
+        self.kern(chain, last, text, m, ws, transform, flow)
+    }
+
+    #[inline(never)]
+    fn kern(&self, chain: u16, last: char, text: &str, m: &Metrics, ws: WhiteSpace, transform: Transform, flow: &Flow) -> Option<(f32, bool)> {
+        let skip = ws.collapse && flow.after_space;
+        let first = text.chars().find(|c| !(skip && matches!(c, ' ' | '\t' | '\n')))?;
+        let first = one(first, ws, transform, flow.after_space)?;
+        let kern = crate::web::kerning(chain, last, first);
+        (kern != 0).then(|| (if kern < 0 { -m.px(-kern as Units) } else { m.px(kern as Units) }, last == ' '))
+    }
+
+    /// `text` is the last text now.
+    #[inline]
+    pub fn after(&mut self, text: &str, m: &Metrics, ws: WhiteSpace, transform: Transform, flow: &Flow) {
+        let Some(chain) = m.face.chain() else {
+            self.0 = None;
+            return;
+        };
+        // Only spaces, after a space or at the start: they are not shown, so the text before is still the last one.
+        if ws.collapse && self.0.is_none_or(|l| l.1 == ' ') && text.bytes().all(is_space) {
+            return;
+        }
+        self.0 = text.chars().next_back().and_then(|c| one(c, ws, transform, false)).filter(|&c| c != ' ' || flow.after_space || !ws.collapse).map(|c| (chain, c));
+    }
+
+    /// An edge or a box comes between.
+    #[inline]
+    pub fn cut(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// The letter that `c` shows as, or `None` when that is not one letter of the font.
+fn one(c: char, ws: WhiteSpace, transform: Transform, word_start: bool) -> Option<char> {
+    if matches!(c, ' ' | '\t' | '\n') {
+        return (c == ' ' || ws.collapse && !ws.newlines).then_some(' ');
+    }
+    match transform {
+        Transform::None => Some(c),
+        Transform::Upper => c.to_uppercase().next(),
+        Transform::Lower => c.to_lowercase().next(),
+        Transform::Capitalize if word_start => c.to_uppercase().next(),
+        Transform::Capitalize => Some(c),
+        Transform::Caps(_) => None,
     }
 }
 
@@ -495,7 +661,7 @@ pub fn shown(text: &str, ws: WhiteSpace, transform: Transform, mut word_start: b
                 Transform::Upper => out.extend(c.to_uppercase()),
                 Transform::Lower => out.extend(c.to_lowercase()),
                 Transform::Capitalize if word_start && !space => out.extend(c.to_uppercase()),
-                Transform::Small | Transform::AllSmall => out.extend(c.to_uppercase()),
+                Transform::Caps(caps) => caps.show(c, &mut out),
                 _ => out.push(c),
             }
         }

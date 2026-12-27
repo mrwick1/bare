@@ -130,8 +130,9 @@ pub struct AttrList {
 }
 
 /// A namespace that the document knows. An element is in `Html`, `Svg` or `MathMl`. An attribute is in no namespace,
-/// or in `Xml`, `Xmlns` or `Xlink`. These are the only ones that the parser makes and that scripts may ask for. A
+/// or in `Xml`, `Xmlns` or `Xlink`. These are the only ones that the HTML parser makes and that scripts may ask for. A
 /// namespace outside this list is refused by the host with a clear error; it is never stored as a lie.
+/// The XML parser makes elements in `Other`: no namespace, or one that is not in this list (`Document::element_uri`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ns {
     Html,
@@ -140,6 +141,7 @@ pub enum Ns {
     Xml,
     Xmlns,
     Xlink,
+    Other,
 }
 
 impl Ns {
@@ -152,6 +154,7 @@ impl Ns {
             Ns::Xml => "http://www.w3.org/XML/1998/namespace",
             Ns::Xmlns => "http://www.w3.org/2000/xmlns/",
             Ns::Xlink => "http://www.w3.org/1999/xlink",
+            Ns::Other => "",
         }
     }
 
@@ -166,6 +169,8 @@ impl Ns {
 struct Foreign {
     ns: Ns,
     prefix: Option<Atom>,
+    /// The URI of `Ns::Other`. `None` is no namespace.
+    uri: Option<Atom>,
 }
 
 /// What a node is.
@@ -435,6 +440,10 @@ pub struct Document {
     revision: u64,
     // Moves when an animation shows other values. See `style_revision`.
     animations: u64,
+    // The attribute changes counted in `revision` that layout reads only through the styles. See `layout_revision`.
+    quiet: u64,
+    // How many CSS pictures arrived (`set_css_image`): part of `layout_revision`.
+    pictures: u64,
     // Moves at every change that can alter a tree query: a node joins or leaves the tree, an attribute is set or removed, an
     // element gets a namespace. See `revision`.
     text_revision: u64,
@@ -599,12 +608,54 @@ pub struct Pixels(std::sync::Arc<LazyPixels>);
 struct LazyPixels {
     px: std::sync::OnceLock<std::sync::Arc<[u32]>>,
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
+    draw: Option<Draw>,
+    /// Dropped with the pixels (`Pixels::counted`).
+    _count: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
+
+/// The pixels of a picture that others hold (`Pixels::weak`).
+pub struct WeakPixels(std::sync::Weak<LazyPixels>);
+
+impl WeakPixels {
+    /// The pixels, while any clone of them lives.
+    pub fn get(&self) -> Option<Pixels> {
+        self.0.upgrade().map(Pixels)
+    }
+}
+
+/// Draws a vector picture at a width and a height.
+type Draw = Box<dyn Fn(u32, u32) -> Vec<u32> + Send + Sync>;
 
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)) }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), draw: None, _count: None }))
+    }
+
+    /// `px`, and a `count` that is dropped when the last clone goes: what the pixels take from a budget comes back then.
+    pub fn counted(px: std::sync::Arc<[u32]>, count: impl std::any::Any + Send + Sync) -> Pixels {
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, _count: Some(Box::new(count)) }))
+    }
+
+    /// A name for the pixels that does not keep them.
+    pub fn weak(&self) -> WeakPixels {
+        WeakPixels(std::sync::Arc::downgrade(&self.0))
+    }
+
+    /// `lazy` for a picture of shapes: `draw` gives its pixels at any size, and `(w, h)` is its own size.
+    pub fn vector((w, h): (u32, u32), draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
+        let make = draw.clone();
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), draw: Some(Box::new(draw)), _count: None }))
+    }
+
+    /// Is it a picture of shapes (`vector`)?
+    pub fn is_vector(&self) -> bool {
+        self.0.draw.is_some()
+    }
+
+    /// The pixels of a picture of shapes at another size.
+    pub fn at(&self, w: u32, h: u32) -> Option<Vec<u32>> {
+        self.0.draw.as_ref().map(|d| d(w, h))
     }
 
     /// The pixels as a shared slice (made now if they were not).
@@ -625,7 +676,7 @@ impl Pixels {
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, _count: None }))
     }
 }
 
@@ -989,6 +1040,7 @@ impl Document {
             removed: Vec::new(),
             revision: 0,
             animations: 0,
+            quiet: 0,
             text_revision: 0,
             name_revision: 0,
             seen_names: HashSet::default(),
@@ -1007,6 +1059,7 @@ impl Document {
             ui_revision: 0,
             images: HashMap::default(),
             css_images: HashMap::default(),
+            pictures: 0,
             containers: None,
             animated: None,
             fitted: RefCell::new(None),
@@ -1043,6 +1096,25 @@ impl Document {
     /// sheet, so those keep to `revision`.
     pub fn style_revision(&self) -> u64 {
         self.revision + self.animations
+    }
+
+    /// `style_revision` without the attribute changes that layout reads only through the styles (`quiet_attr`): `data-*`, `aria-*`, `class`, `id`,
+    /// `style`, `title`, `role` and `tabindex` of an HTML element. A host that keeps a layout looks at the styles too: such a change moves a size only
+    /// when the styles say so. Any other change of the tree, an attribute or a text moves it as `style_revision` does.
+    pub fn layout_revision(&self) -> u64 {
+        self.revision - self.quiet + self.animations + self.pictures
+    }
+
+    /// Can layout read the attribute `name` of `el` only through the styles (never by itself, as it reads `width` of an `img`)? The list is short on
+    /// purpose: a name that is not in it moves `layout_revision`. `content: attr(x)` reads any attribute: a host that has one keeps to `style_revision`.
+    fn quiet_attr(&self, el: NodeId, name: Atom) -> bool {
+        if self.is_foreign(el) {
+            return false;
+        }
+        name == Atom::ID || name == Atom::CLASS || {
+            let n = self.atom_str(name);
+            matches!(n, "style" | "title" | "role" | "tabindex") || n.starts_with("data-") || n.starts_with("aria-")
+        }
     }
 
     /// An animation came to its end: what looks at the page after a change (an observer) looks again.
@@ -1285,10 +1357,11 @@ impl Document {
         self.images.get(&(el.index() as u32))
     }
 
-    /// Give the picture of address number `id` to the styles that name it. Layout does not read it, so the document logs no change: the host
-    /// builds the display list again.
+    /// Give the picture of address number `id` to the styles that name it. Paint reads it, and layout reads the size of a `list-style-image`
+    /// (`layout::boxes::marker_image`): it moves `layout_revision` only. The host builds the display list again.
     pub fn set_css_image(&mut self, id: u32, image: Bitmap) {
         self.css_images.insert(id, image);
+        self.pictures += 1;
     }
 
     /// The picture of address number `id`, see `set_css_image`.
@@ -2227,24 +2300,49 @@ impl Document {
     /// and `prefix` must be `None`.
     pub fn create_element_ns(&mut self, ns: Ns, prefix: Option<&str>, local: &str) -> NodeId {
         let id = self.create_element(local);
-        self.set_foreign(id, ns, prefix);
+        self.set_foreign(id, ns, prefix, "");
         id
     }
 
-    fn set_foreign(&mut self, id: NodeId, ns: Ns, prefix: Option<&str>) {
-        debug_assert!(matches!(ns, Ns::Html | Ns::Svg | Ns::MathMl));
+    /// `uri` is only read for `Ns::Other`.
+    fn set_foreign(&mut self, id: NodeId, ns: Ns, prefix: Option<&str>, uri: &str) {
+        debug_assert!(matches!(ns, Ns::Html | Ns::Svg | Ns::MathMl | Ns::Other));
         if ns != Ns::Html {
             self.revision += 1;
             self.name_revision += 1;
             self.sheets_moved();
             let prefix = prefix.map(|p| self.intern(p));
-            self.foreign.insert(id.index() as u32, Foreign { ns, prefix });
+            let uri = (ns == Ns::Other && !uri.is_empty()).then(|| self.intern(uri));
+            self.foreign.insert(id.index() as u32, Foreign { ns, prefix, uri });
         }
     }
 
     /// Like `insert_element`, for an element in `ns` (the parser makes SVG and MathML this way). Each attribute has
     /// its namespace, if it has one; its name is the qualified name (`xlink:href`).
     pub fn insert_element_ns<K: AsRef<str>, V: AsRef<str>>(&mut self, parent: NodeId, before: Option<NodeId>, ns: Ns, name: &str, attrs: &[(Option<Ns>, K, V)]) -> NodeId {
+        let id = self.insert_with_ns_attrs(parent, before, name, attrs);
+        self.set_foreign(id, ns, None, "");
+        id
+    }
+
+    /// Like `insert_element_ns`, for the last child of `parent` in the namespace `uri` (empty for none). The XML parser makes its elements this way.
+    pub fn insert_element_uri<K: AsRef<str>, V: AsRef<str>>(&mut self, parent: NodeId, uri: &str, prefix: Option<&str>, name: &str, attrs: &[(Option<Ns>, K, V)]) -> NodeId {
+        let id = self.insert_with_ns_attrs(parent, None, name, attrs);
+        let ns = Ns::from_uri(uri).filter(|n| matches!(n, Ns::Html | Ns::Svg | Ns::MathMl)).unwrap_or(Ns::Other);
+        self.set_foreign(id, ns, prefix, uri);
+        id
+    }
+
+    /// The namespace URI of an element. Empty for none.
+    pub fn element_uri(&self, el: NodeId) -> &str {
+        match self.foreign.get(&(el.index() as u32)) {
+            Some(Foreign { uri: Some(uri), .. }) => self.atom_str(*uri),
+            Some(f) => f.ns.uri(),
+            None => Ns::Html.uri(),
+        }
+    }
+
+    fn insert_with_ns_attrs<K: AsRef<str>, V: AsRef<str>>(&mut self, parent: NodeId, before: Option<NodeId>, name: &str, attrs: &[(Option<Ns>, K, V)]) -> NodeId {
         let name = self.intern(name);
         let start = self.attrs.len();
         for (attr_ns, key, value) in attrs {
@@ -2253,9 +2351,7 @@ impl Document {
             self.attrs.push(attr);
         }
         let attrs = AttrList { start: to_u32(start), len: to_u32(attrs.len()) };
-        let id = self.insert(parent, before, NodeData::Element { name, attrs });
-        self.set_foreign(id, ns, None);
-        id
+        self.insert(parent, before, NodeData::Element { name, attrs })
     }
 
     /// The namespace of an element. `Ns::Html` for an element made by the HTML rules, and for a node that is not an element.
@@ -2387,7 +2483,7 @@ impl Document {
                 let list = AttrList { start: to_u32(start), len: attrs.len };
                 let id = self.new_node(NodeData::Element { name, attrs: list });
                 if src.is_foreign(n) {
-                    self.set_foreign(id, src.element_ns(n), src.element_prefix(n));
+                    self.set_foreign(id, src.element_ns(n), src.element_prefix(n), src.element_uri(n));
                 }
                 id
             }
@@ -2440,6 +2536,7 @@ impl Document {
         let NodeData::Element { name: tag, attrs } = self.nodes[el.index()].data else { return };
         let span = self.push_text(value);
         self.revision += 1;
+        self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.note_name(name, value);
         self.class_sets.get_mut().remove(&el.index());
@@ -2485,6 +2582,7 @@ impl Document {
         }
         let Some(at) = self.attrs[start..start + len].iter().position(|a| a.name == name) else { return false };
         self.revision += 1;
+        self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {

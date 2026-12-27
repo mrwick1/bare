@@ -18,7 +18,7 @@ pub struct Hints {
     shapes: [Option<Atom>; 9],
     /// The elements that hold what other elements use: like a `g`, they keep a style for what is in them.
     holders: [Option<Atom>; 6],
-    fonts: [Option<Atom>; 3],
+    plain: [Option<Atom>; 4],
     view_box: Option<Atom>,
     fill: Option<Atom>,
     stroke: Option<Atom>,
@@ -28,6 +28,8 @@ pub struct Hints {
     group: [Option<Atom>; 3],
     col: [Option<Atom>; 2],
     img: Option<Atom>,
+    /// The elements of text with an `align`. Empty on a page with no such attribute.
+    divs: [Option<Atom>; 8],
     canvas: Option<Atom>,
     iframe: Option<Atom>,
     width: Option<Atom>,
@@ -39,6 +41,9 @@ pub struct Hints {
     valign: Option<Atom>,
     nowrap: Option<Atom>,
     bgcolor: Option<Atom>,
+    /// `<br>`, when an element has a `clear` attribute.
+    br: Option<Atom>,
+    clear: Option<Atom>,
     quirks: bool,
 }
 
@@ -51,7 +56,10 @@ impl Hints {
         let (table, svg) = (a("table"), if doc.has_foreign() { a("svg") } else { None });
         let (td, th, tr, group, col, img) = (a("td"), a("th"), a("tr"), [a("thead"), a("tbody"), a("tfoot")], [a("col"), a("colgroup")], a("img"));
         let (canvas, iframe) = (a("canvas"), a("iframe"));
-        if canvas.is_none() && iframe.is_none() && table.is_none() && svg.is_none() && img.is_none() && td.is_none() && th.is_none() && tr.is_none() && group.iter().chain(&col).all(Option::is_none) && !doc.has_images() {
+        let align = a("align");
+        let divs = ["div", "p", "h1", "h2", "h3", "h4", "h5", "h6"].map(|n| align.and_then(|_| a(n)));
+        let clear = a("clear");
+        if align.is_none() && clear.is_none() && canvas.is_none() && iframe.is_none() && table.is_none() && svg.is_none() && img.is_none() && td.is_none() && th.is_none() && tr.is_none() && group.iter().chain(&col).all(Option::is_none) && !doc.has_images() {
             return None;
         }
         Some(Hints {
@@ -59,7 +67,7 @@ impl Hints {
             svg,
             shapes: ["g", "path", "line", "polyline", "polygon", "rect", "circle", "ellipse", "text"].map(|n| svg.and_then(|_| a(n))),
             holders: ["defs", "marker", "mask", "clipPath", "linearGradient", "radialGradient"].map(|n| svg.and_then(|_| a(n))),
-            fonts: ["font-size", "font-family", "font-weight"].map(|n| svg.and_then(|_| a(n))),
+            plain: ["font-size", "font-family", "font-weight", "overflow"].map(|n| svg.and_then(|_| a(n))),
             view_box: svg.and_then(|_| a("viewBox")),
             fill: svg.and_then(|_| a("fill")),
             stroke: svg.and_then(|_| a("stroke")),
@@ -69,6 +77,7 @@ impl Hints {
             group,
             col,
             img,
+            divs,
             canvas,
             iframe,
             width: a("width"),
@@ -76,10 +85,12 @@ impl Hints {
             border: a("border"),
             spacing: a("cellspacing"),
             padding: a("cellpadding"),
-            align: a("align"),
+            align,
             valign: a("valign"),
             nowrap: a("nowrap"),
             bgcolor: a("bgcolor"),
+            br: clear.and_then(|_| a("br")),
+            clear,
             quirks: !doc.children(doc.root()).any(|n| matches!(doc.data(n), NodeData::Doctype(_))),
         })
     }
@@ -94,11 +105,15 @@ impl Hints {
                 out.push_str(&format!("{property}:{d};"));
             }
         };
+        // These values align the blocks in the element too, not only its text. `middle` does it for a `div` and not for a cell, as in Chrome.
+        let divs = self.align.is_some() && self.divs.contains(&Some(name));
         let align = |out: &mut String, v: Option<&str>| {
             if let Some(v) = v {
                 match v.to_ascii_lowercase().as_str() {
-                    "left" | "right" | "center" | "justify" => out.push_str(&format!("text-align:{};", v.to_ascii_lowercase())),
-                    "middle" => out.push_str("text-align:center;"),
+                    "middle" if !divs => out.push_str("text-align:center;"),
+                    "middle" => out.push_str("text-align:-webkit-center;"),
+                    v @ ("left" | "right" | "center") => out.push_str(&format!("text-align:-webkit-{v};")),
+                    "justify" => out.push_str("text-align:justify;"),
                     _ => {}
                 }
             }
@@ -176,26 +191,28 @@ impl Hints {
             // Spacer images size the cells of old pages.
             size(&mut out, "width", attr(self.width, node));
             size(&mut out, "height", attr(self.height, node));
-            // A picture: its ratio sizes the missing side, and with no `width` or `height` its width is its own.
+            // A picture: its ratio sizes the missing side. Layout takes its own size when `width` is `auto`.
             if let Some(&(w, h, _)) = doc.image(node) {
-                out.push_str(&format!("aspect-ratio:{w}/{h};"));
-                // Layout finds a height from a width, not a width from a height: with only `height`, the width is made here.
-                match (attr(self.width, node).and_then(dimension), attr(self.height, node).filter(|v| !v.contains('%')).and_then(number)) {
-                    (None, Some(side)) => out.push_str(&format!("width:{}px;", side as f32 * w as f32 / h as f32)),
-                    (None, None) if attr(self.height, node).and_then(dimension).is_none() => out.push_str(&format!("width:{w}px;")),
-                    _ => {}
-                }
+                out.push_str(&format!("aspect-ratio:auto {w}/{h};"));
             }
         } else if Some(name) == self.iframe {
             // A replaced element: 300 by 150 with no attribute (HTML, "Rendering", "Embedded content").
             let side = |n, def: &str| attr(n, node).and_then(dimension).unwrap_or_else(|| def.into());
             out.push_str(&format!("width:{};height:{};", side(self.width, "300px"), side(self.height, "150px")));
+        } else if Some(name) == self.br {
+            match attr(self.clear, node).map(str::to_ascii_lowercase).as_deref() {
+                Some(v @ ("left" | "right")) => out.push_str(&format!("clear:{v};")),
+                Some("all" | "both") => out.push_str("clear:both;"),
+                _ => {}
+            }
+        } else if divs {
+            align(&mut out, attr(self.align, node));
         } else if Some(name) == self.canvas {
             // The size of the bitmap is the size of the box (HTML, "the canvas element"): 300 by 150 by default. The height follows the
             // ratio, so an author `width` keeps the shape.
             let side = |n, def| attr(n, node).and_then(number).unwrap_or(def);
             let (w, h) = (side(self.width, 300), side(self.height, 150));
-            out.push_str(&format!("width:{w}px;aspect-ratio:{w}/{h};"));
+            out.push_str(&format!("width:{w}px;aspect-ratio:auto {w}/{h};"));
         }
         if hidden {
             out.push_str("display:none;");
@@ -232,7 +249,7 @@ impl Hints {
             (w, h, _) => out.push_str(&format!("width:{};height:{};", w.as_deref().unwrap_or("300px"), h.as_deref().unwrap_or("150px"))),
         }
         if let Some((vw, vh)) = ratio {
-            out.push_str(&format!("aspect-ratio:{vw}/{vh};"));
+            out.push_str(&format!("aspect-ratio:auto {vw}/{vh};"));
         }
     }
 
@@ -243,8 +260,8 @@ impl Hints {
                 out.push_str(&format!("{property}:{v};"));
             }
         }
-        // The font of a `text`, also from the `svg` or a `g` above it. A bare number is in pixels.
-        for (name, property) in self.fonts.iter().zip(["font-size", "font-family", "font-weight"]) {
+        // The font of a `text`, also from the `svg` or a `g` above it, and the `overflow` of an `svg`. A bare number is in pixels.
+        for (name, property) in self.plain.iter().zip(["font-size", "font-family", "font-weight", "overflow"]) {
             if let Some(v) = name.and_then(|n| doc.attr(node, n)).filter(|v| !v.contains([';', '{', '}', '!'])) {
                 let px = property == "font-size" && v.trim().parse::<f32>().is_ok_and(f32::is_finite);
                 out.push_str(&format!("{property}:{}{};", v.trim(), if px { "px" } else { "" }));
@@ -331,7 +348,7 @@ mod tests {
     #[test]
     fn cell_attributes_and_the_table_around() {
         let html = "<table cellpadding=4 border=1><tbody><tr><td id=c width=50 valign=top align=right nowrap>x</td><th id=h>y</table>";
-        assert_eq!(hint(html, "c").unwrap(), "width:50px;text-align:right;vertical-align:top;white-space:nowrap;padding:4px;border-width:1px;border-style:inset;");
+        assert_eq!(hint(html, "c").unwrap(), "width:50px;text-align:-webkit-right;vertical-align:top;white-space:nowrap;padding:4px;border-width:1px;border-style:inset;");
         assert_eq!(hint(html, "h").unwrap(), "padding:4px;border-width:1px;border-style:inset;");
         // A table with no attribute gives no hint to its cells.
         assert_eq!(hint("<table><tr><td id=c>x</table>", "c"), None);
@@ -349,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_gives_its_ratio_and_the_missing_side() {
+    fn a_picture_gives_its_ratio() {
         let h = |html: &str, pic: Option<(u32, u32)>| {
             let mut doc = parse(html);
             let mut stack = vec![doc.root()];
@@ -368,21 +385,21 @@ mod tests {
         // No picture: only the attributes. The browser always hinted an `img`: its sheet made the `table` atom for every page.
         assert_eq!(h("<table></table><img width=5 height=6>", None), Some("width:5px;height:6px;".into()));
         assert_eq!(h("<img width=5 height=6>", None), Some("width:5px;height:6px;".into()));
-        assert_eq!(h("<img>", Some((20, 10))), Some("aspect-ratio:20/10;width:20px;".into()));
-        assert_eq!(h("<img width=40>", Some((20, 10))), Some("width:40px;aspect-ratio:20/10;".into()));
-        assert_eq!(h("<img height=30>", Some((20, 10))), Some("height:30px;aspect-ratio:20/10;width:60px;".into()));
-        assert_eq!(h("<img width=5 height=6>", Some((20, 10))), Some("width:5px;height:6px;aspect-ratio:20/10;".into()));
+        assert_eq!(h("<img>", Some((20, 10))), Some("aspect-ratio:auto 20/10;".into()));
+        assert_eq!(h("<img width=40>", Some((20, 10))), Some("width:40px;aspect-ratio:auto 20/10;".into()));
+        assert_eq!(h("<img height=30>", Some((20, 10))), Some("height:30px;aspect-ratio:auto 20/10;".into()));
+        assert_eq!(h("<img width=5 height=6>", Some((20, 10))), Some("width:5px;height:6px;aspect-ratio:auto 20/10;".into()));
     }
 
     #[test]
     fn an_svg_gets_its_size_and_paint_from_attributes() {
         let h = |html: &str| hint(html, "s").unwrap_or_default();
-        assert_eq!(h("<svg id=s width=24 height=24 viewBox='0 0 24 24' fill=none stroke=currentColor>"), "width:24px;height:24px;aspect-ratio:24/24;fill:none;stroke:currentColor;");
+        assert_eq!(h("<svg id=s width=24 height=24 viewBox='0 0 24 24' fill=none stroke=currentColor>"), "width:24px;height:24px;aspect-ratio:auto 24/24;fill:none;stroke:currentColor;");
         // No attribute: 300 by 150. A viewBox alone: the width of the box. One side and a viewBox: the other side follows the ratio.
         assert_eq!(h("<svg id=s>"), "width:300px;height:150px;");
-        assert_eq!(h("<svg id=s viewBox='0 0 20 10'>"), "--svg-fill:1;width:100%;aspect-ratio:20/10;");
-        assert_eq!(h("<svg id=s viewBox='0,0,20,10' width=40>"), "width:40px;aspect-ratio:20/10;");
-        assert_eq!(h("<svg id=s viewBox='0 0 20 10' height=40>"), "width:80px;height:40px;aspect-ratio:20/10;");
+        assert_eq!(h("<svg id=s viewBox='0 0 20 10'>"), "--svg-fill:1;width:100%;aspect-ratio:auto 20/10;");
+        assert_eq!(h("<svg id=s viewBox='0,0,20,10' width=40>"), "width:40px;aspect-ratio:auto 20/10;");
+        assert_eq!(h("<svg id=s viewBox='0 0 20 10' height=40>"), "width:80px;height:40px;aspect-ratio:auto 20/10;");
         // A view box with a zero side, or with text in it, is no ratio.
         assert_eq!(h("<svg id=s viewBox='0 0 0 10' width=60>"), "width:60px;height:150px;");
         assert_eq!(h("<svg id=s viewBox='0 0 x 10' width=60>"), "width:60px;height:150px;");

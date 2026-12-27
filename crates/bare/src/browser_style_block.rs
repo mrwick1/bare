@@ -179,6 +179,9 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
         Value::Keyword(k) => k.name().to_string(),
         // A list of families is a number in a table.
         Value::Number(_) if property == Property::FontFamily => bare_css::families::text(*value)?,
+        Value::Number(_) if let Some(t) = bare_css::rare::font_list(property, *value) => t.to_string(),
+        // A negative ratio is `auto` with a ratio (see `values.rs`).
+        Value::Number(n) if property == Property::AspectRatio => format!("{}{} / 1", if n < 0.0 { "auto " } else { "" }, n.abs()),
         Value::Number(n) => format!("{n}"),
         Value::Length(l) => match l {
             Px(x) => format!("{x}px"),
@@ -193,6 +196,9 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
             Cqh(x) => format!("{x}cqh"),
             Cqmin(x) => format!("{x}cqmin"),
             Cqmax(x) => format!("{x}cqmax"),
+            Ex(x) => format!("{x}ex"),
+            Ch(x) => format!("{x}ch"),
+            Lh(x) => format!("{x}lh"),
             Calc(_) => return None,
         },
         Value::Color(c) if c.a == 255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),
@@ -210,7 +216,7 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
     reads_as(property, &t, value, side).then_some(t)
 }
 
-/// The longhand texts of one declaration. `None`: no faithful text. Longhands of a shorthand with `var()` are `""`.
+/// The longhand texts of one declaration. `None`: no faithful text. Longhands of a shorthand with `var()` or `light-dark()` are `""`.
 type Texts<'a> = Vec<(Property, Option<Cow<'a, str>>)>;
 
 /// The most top-level pieces of a shorthand value that we look at to find longhand text.
@@ -225,7 +231,7 @@ fn texts<'a, E: Eng>(d: &'a Decl, charge: Charge<E>) -> F<Texts<'a>, E> {
         return Err(Fail::Unsupported("a style shorthand that the engine no longer reads"));
     }
     let want: Vec<&Declared> = out.iter().filter(|x| !(d.mask & bit(x.property)).is_empty()).collect();
-    if has_var(&d.value) {
+    if has_var(&d.value) || (d.value.contains('(') && d.value.to_ascii_lowercase().contains("light-dark(")) {
         return Ok(want.iter().map(|x| (x.property, Some(Cow::Borrowed("")))).collect());
     }
     // The candidates: each top-level piece, and each run of pieces between `/` (`span 3` in `2 / span 3`).
@@ -701,6 +707,10 @@ pub(crate) fn serialize<E: Eng>(list: &[Decl], lim: Lim, s: &mut String, charge:
 #[cfg(test)]
 #[path = "browser_style_pending_tests.rs"]
 mod pending_reduction;
+
+#[cfg(test)]
+#[path = "browser_style_light_dark_tests.rs"]
+mod light_dark;
 
 #[cfg(test)]
 mod modern_colors {

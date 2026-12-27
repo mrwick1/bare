@@ -56,7 +56,7 @@ fn words_and_lengths() {
 
 #[test]
 fn values_that_are_not_good() {
-    for v in ["", "left right", "top bottom", "10px 20px 30px 40px", "1 2", "calc(1px + 2%) 0", "wobble"] {
+    for v in ["", "left right", "top bottom", "10px 20px 30px 40px", "1 2", "calc(1px + 2) 0", "wobble"] {
         assert_eq!(read(v), None, "{v:?}");
     }
 }

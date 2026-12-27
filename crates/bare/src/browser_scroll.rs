@@ -52,7 +52,6 @@ use std::cell::{Ref, RefCell};
 use std::rc::Rc;
 
 /// The width of a classic scrollbar.
-const BAR: f32 = bare_layout::block::SCROLLBAR;
 /// An arrow key moves 40 px (Chrome: `kPixelsPerLineStep`).
 pub const LINE: f32 = 40.0;
 
@@ -125,7 +124,8 @@ fn round(v: f32) -> f32 {
 impl Geo<'_> {
     /// The size the page content sees: the window without the bars.
     pub fn view(&self) -> (f32, f32) {
-        ((self.window.0 - if self.bars.0 { BAR } else { 0.0 }).max(0.0), (self.window.1 - if self.bars.1 { BAR } else { 0.0 }).max(0.0))
+        let bar = self.areas.page_bar.width;
+        ((self.window.0 - if self.bars.0 { bar } else { 0.0 }).max(0.0), (self.window.1 - if self.bars.1 { bar } else { 0.0 }).max(0.0))
     }
 
     pub fn page_max(&self) -> (f32, f32) {
@@ -144,6 +144,12 @@ impl Geo<'_> {
     fn user(&self, n: NodeId) -> (bool, bool) {
         let k = |p| matches!(keyword(self.styles, n, p), Keyword::Auto | Keyword::Scroll);
         (k(Property::OverflowX), k(Property::OverflowY))
+    }
+
+    /// Can the user scroll this box: `overflow: scroll`, or `auto` with more content than room?
+    pub fn has_bar(&self, n: NodeId) -> bool {
+        let (max, k) = (self.max_of(n), |p| keyword(self.styles, n, p));
+        self.areas.get(n).is_some() && [(max.0, k(Property::OverflowX)), (max.1, k(Property::OverflowY))].iter().any(|&(m, k)| k == Keyword::Scroll || k == Keyword::Auto && m > 0.0)
     }
 
     fn page_user(&self) -> (bool, bool) {
@@ -379,7 +385,8 @@ fn need_bars(a: &Areas, vp: (f32, f32), bars: (bool, bool)) -> (bool, bool) {
         _ => false,
     };
     let (ox, oy) = a.page_overflow;
-    (want(oy, a.page.1, vp.1 - if bars.1 { BAR } else { 0.0 }), want(ox, a.page.0, vp.0 - if bars.0 { BAR } else { 0.0 }))
+    let bar = a.page_bar.width;
+    (want(oy, a.page.1, vp.1 - if bars.1 { bar } else { 0.0 }), want(ox, a.page.0, vp.0 - if bars.0 { bar } else { 0.0 }))
 }
 
 impl<E: Eng> Dom<E> {
@@ -389,9 +396,10 @@ impl<E: Eng> Dom<E> {
     pub(crate) fn layout_areas(&self, it: &mut E::Vm, styles: &Styles, mut keep: Option<(Option<Kept>, Option<&[bool]>)>) -> R<E, (Layout, Areas, (bool, bool))> {
         let vp = self.plat.s.borrow().viewport;
         let mut bars = self.scrolling.s.borrow().bars;
+        let bar = scroll::Bar::page(&self.doc.borrow(), styles).width;
         let mut n = 0;
         loop {
-            let at = (vp.0 - if bars.0 { BAR } else { 0.0 }, vp.1 - if bars.1 { BAR } else { 0.0 });
+            let at = (vp.0 - if bars.0 { bar } else { 0.0 }, vp.1 - if bars.1 { bar } else { 0.0 });
             let mut layout = self.layout_at(it, styles, at, keep.take())?;
             let areas = scroll::areas(&self.doc.borrow(), styles, &layout);
             let need = need_bars(&areas, vp, bars);
@@ -420,19 +428,19 @@ impl<E: Eng> Dom<E> {
             let g = &self.geometry;
             let vp = self.plat.s.borrow().viewport;
             (g.probe.get().is_none() && !g.uncull.get())
-                .then(|| (Rc::as_ptr(styles) as usize, doc.style_revision(), doc.text_revision(), doc.len(), (vp.0.to_bits(), vp.1.to_bits()), (bare_layout::web::generation(), bare_layout::web::version())))
+                .then(|| (Rc::as_ptr(styles) as usize, doc.style_revision(), doc.layout_revision(), doc.text_revision(), doc.len(), (vp.0.to_bits(), vp.1.to_bits()), (bare_layout::web::generation(), bare_layout::web::version())))
         };
         if let Some(k) = key
-            && let Some((c, lay)) = self.geometry.shared.borrow().as_ref()
-            && *c == k
+            && let Some(s) = self.geometry.shared.borrow().as_ref()
+            && s.is(&k)
         {
             it.charge_o(1)?;
             crate::force::layout("hit", crate::force::start(), 0);
-            return Ok(lay.clone());
+            return Ok(s.lay.clone());
         }
         let (layout, areas, bars) = self.layout_areas(it, styles, None)?;
         let lay = Rc::new(Lay { layout, areas, bars });
-        *self.geometry.shared.borrow_mut() = key.map(|k| (k, lay.clone()));
+        *self.geometry.shared.borrow_mut() = key.map(|key| crate::browser_geometry::Shared { key, lay: lay.clone(), attrs: bare_css::generated::reads_attrs(styles) });
         Ok(lay)
     }
 
