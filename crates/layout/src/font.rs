@@ -38,7 +38,7 @@ pub struct Face(u16);
 impl Face {
     /// Noto Sans Regular: any family that is not a monospace one, and the initial value.
     pub const Sans: Face = Face(0);
-    /// Noto Sans Bold: the same, with `font-weight` 600 or more (paint chooses bold in the same way).
+    /// Noto Sans Bold: the same, with `font-weight` 550 or more, as Chrome does for a font of the system (paint chooses bold in the same way).
     pub const SansBold: Face = Face(1);
     /// Noto Sans Mono Regular: `monospace` and the common monospace names.
     pub const Mono: Face = Face(2);
@@ -90,7 +90,7 @@ impl Face {
     /// The built-in face for a style with this `font-family`.
     #[inline(always)]
     fn built_with(style: &ComputedStyle, family: Value) -> Face {
-        let bold = matches!(style.get(Property::FontWeight), Value::Number(w) if w >= 600.0);
+        let bold = matches!(style.get(Property::FontWeight), Value::Number(w) if w >= 550.0);
         match (bare_css::families::generic(family), bold) {
             (Keyword::Monospace, false) => Face::Mono,
             (Keyword::Monospace, true) => Face::MonoBold,

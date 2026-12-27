@@ -1,60 +1,86 @@
-//! Scrollbars, in the classic look of Chrome on Linux (no overlay): a 15 px track of `#fcfcfc`, an arrow button at each end,
-//! and a thumb with round ends. The numbers come from pixels of headless Chrome 15x scroll positions (`docs/internal/resources.md`,
-//! "Scrolling"): the arrows are triangles of 5 rows and 9 px, `#8b8b8b`, and the thumb is `#8b8b8b`, 9 px thick, 3 px in from
-//! the track edge and from the buttons. A bar draws nothing for the part of the track that a button or a thumb covers
-//! twice. Gaps: no hover or pressed colors, no dragging, no button repeat.
+//! Scrollbars, in the classic look of Chrome on Linux (the Fluent theme, no overlay): a track, an arrow button at each end, and a thumb
+//! with round ends. The sizes and the rounding are those of Chrome (`native_theme_fluent.cc`, `scrollbar_theme_fluent.cc`): the
+//! track is 15 px thick, a button 18 px long, the thumb 9 px thick and at least 17 px long, and `scrollbar-width: thin` makes all of
+//! them two thirds. Gaps: no hover or pressed colors, no dragging, no button repeat.
 
 use crate::canvas::{Canvas, IRect, Shape};
+use crate::display::argb;
+use bare_layout::scroll::Bar;
 
-pub use bare_layout::block::SCROLLBAR as WIDTH;
-
-const TRACK: u32 = 0xfffc_fcfc;
-const THUMB: u32 = 0xff8b_8b8b;
-const BUTTON: i32 = 15;
-const INSET: i32 = 3;
-
-/// The place of the thumb along a track that starts at `from` and is `len` long, in whole pixels: its start and its end.
-/// `client` is what shows, `content` the whole, `offset` how far it is scrolled. A thumb is never shorter than 20 px.
-pub fn thumb(len: i32, client: f32, content: f32, offset: f32) -> (i32, i32) {
-    let inner = (len - 2 * BUTTON - 2 * INSET).max(0);
-    let t = if content > 0.0 { (inner as f32 * client / content).round() as i32 } else { inner };
-    let t = t.clamp(20.min(inner), inner);
-    let max = content - client;
-    let at = if max > 0.0 { ((inner - t) as f32 * (offset / max).clamp(0.0, 1.0)).floor() as i32 } else { 0 };
-    let start = BUTTON + INSET + at;
-    (start, start + t)
+/// The sizes of a bar in whole device pixels, and its colors.
+pub struct Look {
+    pub width: i32,
+    button: i32,
+    /// The thickness of the thumb, and its least length.
+    thick: i32,
+    least: i32,
+    pub track: u32,
+    thumb: u32,
 }
 
-/// Where along a bar of `len` pixels `pos` is: 0 the up or left button, 1 the track before the thumb, 2 the thumb, 3 the track
-/// after it, 4 the down or right button. For a click.
-pub fn part(len: i32, client: f32, content: f32, offset: f32, pos: i32) -> u8 {
-    let (a, b) = thumb(len, client, content, offset);
-    match pos {
-        p if p < BUTTON => 0,
-        p if p >= len - BUTTON => 4,
-        p if p < a => 1,
-        p if p < b => 2,
-        _ => 3,
+impl Look {
+    /// `s`: the device pixels of a CSS pixel.
+    pub fn new(bar: &Bar, s: f32) -> Look {
+        let k = bar.width / bare_layout::block::SCROLLBAR * s;
+        let size = |v: f32| (v * k).round() as i32;
+        let (width, thick) = (size(15.0), size(9.0));
+        // The thumb is in the middle: the room next to it is even.
+        Look { width, button: size(18.0), thick: thick - (width - thick) % 2, least: (17.0 * k) as i32, track: argb(bar.track), thumb: argb(bar.thumb) }
     }
-}
 
-/// Draw one bar into `r` (15 px across). `vertical`: a bar on the right edge. `clip` cuts all of it.
-pub fn draw(canvas: &mut Canvas, clip: IRect, r: IRect, vertical: bool, client: f32, content: f32, offset: f32) {
-    // Work along the bar (`a`) and across it (`b`) and turn the two into x and y at the end.
-    let (len, across0) = if vertical { (r.y1 - r.y0, r.x0) } else { (r.x1 - r.x0, r.y0) };
-    let rect = |a0: i32, a1: i32, b0: i32, b1: i32| {
-        let (a0, a1) = (a0 + if vertical { r.y0 } else { r.x0 }, a1 + if vertical { r.y0 } else { r.x0 });
-        if vertical { IRect { x0: across0 + b0, y0: a0, x1: across0 + b1, y1: a1 } } else { IRect { x0: a0, y0: across0 + b0, x1: a1, y1: across0 + b1 } }
-    };
-    canvas.fill(rect(0, len, 0, BUTTON).intersect(clip), TRACK);
-    if len >= 2 * BUTTON + 2 * INSET + 20 {
-        // The arrows: five rows of 1, 3, 5, 7 and 9 px, centered 7 px from the edge of the track.
-        for i in 0..5 {
-            canvas.fill(rect(6 + i, 7 + i, 7 - i, 8 + i).intersect(clip), THUMB);
-            canvas.fill(rect(len - BUTTON + 3 + i, len - BUTTON + 4 + i, 3 + i, 12 - i).intersect(clip), THUMB);
+    /// The length of a button on a bar that is `len` long: a short bar is all buttons.
+    fn button(&self, len: i32) -> i32 {
+        if len < 2 * self.button { len / 2 } else { self.button }
+    }
+
+    /// The place of the thumb along a bar that is `len` long: its start and its end. `client` is what shows, `content` the whole,
+    /// `offset` how far it is scrolled.
+    fn thumb(&self, len: i32, client: f32, content: f32, offset: f32) -> (i32, i32) {
+        let from = self.button(len);
+        let track = len - 2 * from;
+        let t = if content > 0.0 { (track as f32 * client / content).round() as i32 } else { track };
+        let t = t.max(self.least).min(track);
+        let max = content - client;
+        let at = if max > 0.0 { (track - t) as f32 * (offset / max).clamp(0.0, 1.0) } else { 0.0 };
+        let start = from + if at > 0.0 && at < 1.0 { 1 } else { at as i32 };
+        (start, start + t)
+    }
+
+    /// Draw one bar into `r`. `vertical`: a bar on the right edge. `clip` cuts all of it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&self, canvas: &mut Canvas, clip: IRect, r: IRect, vertical: bool, client: f32, content: f32, offset: f32) {
+        // Work along the bar (`a`) and across it (`b`) and turn the two into x and y at the end.
+        let len = if vertical { r.y1 - r.y0 } else { r.x1 - r.x0 };
+        let rect = |a0: i32, a1: i32, b0: i32, b1: i32| {
+            if vertical { IRect { x0: r.x0 + b0, y0: r.y0 + a0, x1: r.x0 + b1, y1: r.y0 + a1 } } else { IRect { x0: r.x0 + a0, y0: r.y0 + b0, x1: r.x0 + a1, y1: r.y0 + b1 } }
+        };
+        canvas.fill(rect(0, len, 0, self.width).intersect(clip), self.track);
+        let button = self.button(len);
+        for end in [false, true] {
+            // The box of the arrow: a square of 9 px in the middle of the button, then 1 px towards the end of the bar.
+            let k = button.max(self.width) as f32 / 18.0;
+            let side = (9.0 * k).ceil() as i32;
+            let side = (side + (button.min(self.width) - side) % 2).min(button).min(self.width);
+            let shift = k.round() as i32;
+            let a = (button - side).div_euclid(2) + if end { len - button + shift } else { -shift };
+            let b = (self.width - side) / 2;
+            // The triangle: `high` px from its tip to its base. A pixel is in it when its middle is.
+            let high = side / 2 + 1;
+            // Chrome rounds the place of the base in one direction for the up arrow and in the other for the left one.
+            let gap = if vertical { high / 2 - 1 } else { side - high / 2 - high };
+            for i in 0..high {
+                let half = (i as f32 + 0.5) / high as f32 * side as f32 / 2.0;
+                let mid = side as f32 / 2.0;
+                let (b0, b1) = ((mid - half - 0.5).ceil() as i32, (mid + half - 0.5).ceil() as i32);
+                let row = if vertical { side - gap - high + i } else { gap + i };
+                let row = if end { side - 1 - row } else { row };
+                canvas.fill(rect(a + row, a + row + 1, b + b0, b + b1).intersect(clip), self.thumb);
+            }
         }
-        let (a, b) = thumb(len, client, content, offset);
-        let shape = Shape::new(rect(a, b, INSET, BUTTON - INSET), [4.5; 8]);
-        canvas.fill_shape(&shape, THUMB, clip);
+        let (a, z) = self.thumb(len, client, content, offset);
+        if z > a {
+            let b = (self.width - self.thick) / 2;
+            canvas.fill_shape(&Shape::new(rect(a, z, b, b + self.thick), [self.thick as f32 / 2.0; 8]), self.thumb, clip);
+        }
     }
 }

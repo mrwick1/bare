@@ -290,7 +290,7 @@ impl Hit<'_> {
             }
             // A point on one of its scrollbars is the container's.
             if live && let Some((areas, _)) = self.scrolled && let Some(a) = areas.get(f.node) {
-                let bar = bare_layout::block::SCROLLBAR;
+                let bar = a.bar.width;
                 if (a.bars.0 && p.0 >= a.pad.x + a.pad.w - bar) || (a.bars.1 && p.1 >= a.pad.y + a.pad.h - bar) {
                     return;
                 }
@@ -435,7 +435,7 @@ impl Hit<'_> {
         }
         if sc && !own.is_empty() {
             // The negative ones go behind the blocks of the context, the others over everything it painted.
-            own.sort_by_key(|w| (w.z, w.frag));
+            crate::display::z_order(self.doc, &self.tree, self.frags, &mut own, |w| (w.z, w.frag));
             let mut behind = Vec::new();
             for w in &own {
                 let to = if w.z < 0 { &mut behind } else { &mut *out };

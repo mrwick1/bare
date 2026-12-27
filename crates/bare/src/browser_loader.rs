@@ -2115,6 +2115,13 @@ pub(crate) fn document_writeln<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: 
     write::<true, _>(d, s, this, a)
 }
 
+/// Does this markup start with something that stays in the `head`?
+fn of_head(text: &str) -> bool {
+    let Some(tag) = text.trim_start().strip_prefix('<') else { return text.trim_start().is_empty() };
+    let name = &tag[..tag.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(tag.len())];
+    tag.starts_with(['!', '/', '?']) || ["base", "head", "html", "link", "meta", "noscript", "script", "style", "template", "title"].iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
 fn write<'s, const NEWLINE: bool, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let (_, main) = write_target(d, s, this)?;
     let mut text = String::new();
@@ -2135,8 +2142,20 @@ fn write<'s, const NEWLINE: bool, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: L
                 before
             }
         };
-        let parent = d.doc.borrow().parent(script);
-        if let Some(parent) = parent {
+        let parent = d.doc.borrow().parent(before.unwrap_or(script));
+        if let Some(mut parent) = parent {
+            let mut before = before;
+            {
+                // The parser that sees the text would leave the head at the first thing that is not of the head. The page is parsed already, so
+                // the text goes to the start of the body, and the texts after it follow it there.
+                let doc = d.doc.borrow();
+                if doc.is_html(parent, "head") && !of_head(&text)
+                    && let Some(body) = doc.parent(parent).and_then(|h| doc.children(h).find(|&n| doc.is_html(n, "body")))
+                {
+                    (parent, before) = (body, doc.children(body).next());
+                    d.scripts.write_anchor.set(Some((script, before)));
+                }
+            }
             return old_v::<E>(s, |it| crate::browser_fragment::write_at(d, it, &text, parent, before));
         }
         return Ok(s.undefined());

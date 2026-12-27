@@ -52,7 +52,6 @@ use std::cell::{Ref, RefCell};
 use std::rc::Rc;
 
 /// The width of a classic scrollbar.
-const BAR: f32 = bare_layout::block::SCROLLBAR;
 /// An arrow key moves 40 px (Chrome: `kPixelsPerLineStep`).
 pub const LINE: f32 = 40.0;
 
@@ -125,7 +124,8 @@ fn round(v: f32) -> f32 {
 impl Geo<'_> {
     /// The size the page content sees: the window without the bars.
     pub fn view(&self) -> (f32, f32) {
-        ((self.window.0 - if self.bars.0 { BAR } else { 0.0 }).max(0.0), (self.window.1 - if self.bars.1 { BAR } else { 0.0 }).max(0.0))
+        let bar = self.areas.page_bar.width;
+        ((self.window.0 - if self.bars.0 { bar } else { 0.0 }).max(0.0), (self.window.1 - if self.bars.1 { bar } else { 0.0 }).max(0.0))
     }
 
     pub fn page_max(&self) -> (f32, f32) {
@@ -379,7 +379,8 @@ fn need_bars(a: &Areas, vp: (f32, f32), bars: (bool, bool)) -> (bool, bool) {
         _ => false,
     };
     let (ox, oy) = a.page_overflow;
-    (want(oy, a.page.1, vp.1 - if bars.1 { BAR } else { 0.0 }), want(ox, a.page.0, vp.0 - if bars.0 { BAR } else { 0.0 }))
+    let bar = a.page_bar.width;
+    (want(oy, a.page.1, vp.1 - if bars.1 { bar } else { 0.0 }), want(ox, a.page.0, vp.0 - if bars.0 { bar } else { 0.0 }))
 }
 
 impl<E: Eng> Dom<E> {
@@ -389,9 +390,10 @@ impl<E: Eng> Dom<E> {
     pub(crate) fn layout_areas(&self, it: &mut E::Vm, styles: &Styles, mut keep: Option<(Option<Kept>, Option<&[bool]>)>) -> R<E, (Layout, Areas, (bool, bool))> {
         let vp = self.plat.s.borrow().viewport;
         let mut bars = self.scrolling.s.borrow().bars;
+        let bar = scroll::Bar::page(&self.doc.borrow(), styles).width;
         let mut n = 0;
         loop {
-            let at = (vp.0 - if bars.0 { BAR } else { 0.0 }, vp.1 - if bars.1 { BAR } else { 0.0 });
+            let at = (vp.0 - if bars.0 { bar } else { 0.0 }, vp.1 - if bars.1 { bar } else { 0.0 });
             let mut layout = self.layout_at(it, styles, at, keep.take())?;
             let areas = scroll::areas(&self.doc.borrow(), styles, &layout);
             let need = need_bars(&areas, vp, bars);
