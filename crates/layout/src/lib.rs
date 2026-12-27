@@ -17,6 +17,20 @@ mod align_rest_tests;
 #[cfg(test)]
 mod chrome_sizes_tests;
 #[cfg(test)]
+mod hanging_space_tests;
+#[cfg(test)]
+mod button_width_tests;
+#[cfg(test)]
+mod select_room_tests;
+#[cfg(test)]
+mod shared_space_tests;
+#[cfg(test)]
+mod nowrap_atomic_tests;
+#[cfg(test)]
+mod static_place_tests;
+#[cfg(test)]
+mod picture_padding_tests;
+#[cfg(test)]
 mod boxes_contents_tests;
 mod breaks;
 #[cfg(test)]
@@ -67,6 +81,8 @@ mod web_tests;
 mod keep_fonts_tests;
 #[cfg(test)]
 mod web_chrome_tests;
+#[cfg(test)]
+mod web_features_tests;
 pub mod text;
 
 use bare_css::cascade::Styles;
@@ -224,11 +240,11 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
         }
     }
     // The transforms: a plain move moves the box, and all that is inside it, in the same way. The layout of the others does not change.
-    let turned = turns::moves(&mut cx);
+    let (turned, slides) = turns::moves(&mut cx);
     fragment::absolute(&mut cx.out);
     let turns = turns::turns(&cx, turned);
     let font_requests = if web::active() { web::take_requests() } else { Vec::new() };
-    Layout { fragments: cx.out, width: viewport.0, height, view: viewport, bars: cx.bars, work: cx.work, tracks: cx.tracks, kept, turns, font_requests }
+    Layout { fragments: cx.out, width: viewport.0, height, view: viewport, bars: cx.bars, work: cx.work, tracks: cx.tracks, kept, turns, slides, font_requests }
 }
 
 /// The fragments as text, one on each line, for tests and for `bare --layout`: the name (with `#id` if the element has

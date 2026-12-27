@@ -31,7 +31,7 @@
 //!   To add one, add a line in `properties!` and a case in `longhand`.
 //! - `font-family` is kept as a class, not as a list: `monospace`, `serif` or `sans-serif` (see `family`). `box-shadow` is read by `shadow_declaration`.
 //! - `border-radius` takes one radius for each corner (a circle). The part after a `/` is read and dropped.
-//! - Approximations that we know: `ch` is half an `em` (the real value needs the font; `ex` is 0.536 em, the x-height of the one font). In `background`,
+//! - An approximation that we know: in `background`,
 //!   only the color is used, and the other parts are checked a little and ignored. In `text-decoration`, only the line kind is used.
 //!   `list-style-type` takes only the five words that we draw, and Chrome takes any word (a name of a counter style).
 //!   In `font-size`, `larger` and `smaller` are kept as keywords for the cascade.
@@ -517,6 +517,11 @@ pub enum Length {
     Cqh(f32),
     Cqmin(f32),
     Cqmax(f32),
+    /// Times the x-height, and times the width of the `0`, of the first font of this element (of the parent, for `font-size`).
+    Ex(f32),
+    Ch(f32),
+    /// The line height of the element.
+    Lh(f32),
     /// A `calc()` that mixes units, like `100% - 20px`. The number is the place of its `Linear` in a list. In a declared value
     /// that is the list that `parse_declaration` fills. In a computed value it is the list of the `Styles`: a pair of pixels and percent.
     /// A `min()`, `max()` or `clamp()` is also a `Calc`: its place holds a tree (`calc::encode`, `calc::flatten`), and the first entry has NaN pixels.
@@ -1305,6 +1310,26 @@ fn ident(name: &str) -> Part {
 thread_local! {
     /// Did a style sheet of this thread have a container unit? Then the styles can need the sizes of a layout (`container.rs`).
     pub static CONTAINER_UNITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Did a style sheet of this thread have `ex`, `ch` or `lh`? Then the styles need the font of each element.
+    pub static FONT_UNITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The x-height, the width of the `0` and the line height in em for a style with its font properties and `line-height`. The layout crate reads the fonts and sets it.
+    pub static FONT_UNITS_OF: std::cell::Cell<fn(&crate::cascade::ComputedStyle) -> (f32, f32, f32)> = const { std::cell::Cell::new(built_in_units) };
+}
+
+/// The x-height of Noto Sans Mono (`OS/2` `sxHeight` 536 of 1000), the `0` of Noto Sans (572 of 1000 wide), and the line height.
+fn built_in_units(style: &crate::cascade::ComputedStyle) -> (f32, f32, f32) {
+    let lh = match style.get(Property::LineHeight) {
+        Value::Number(n) => n,
+        Value::Keyword(_) => 1.362,
+        _ => style.px(Property::LineHeight) / style.px(Property::FontSize),
+    };
+    (0.536, 0.572, lh)
+}
+
+#[cold]
+fn font_length(l: Length) -> Option<Length> {
+    FONT_UNITS.set(true);
+    Some(l)
 }
 
 #[cold]
@@ -1355,14 +1380,14 @@ pub(crate) fn length(value: f32, unit: &str) -> Option<Length> {
     } else if is("q") {
         px(96.0 / 101.6)
     } else if is("ex") {
-        // The x-height of Noto Sans Mono, the one font (`OS/2` `sxHeight` 536 of 1000).
-        Some(Length::Em(value * 0.536))
+        font_length(Length::Ex(value))
     } else if is("cap") {
-        // The cap height of the same fonts (`OS/2` `sCapHeight` 714 of 1000).
+        // The cap height of the built-in fonts (`OS/2` `sCapHeight` 714 of 1000).
         Some(Length::Em(value * 0.714))
     } else if is("ch") {
-        // The `0` of Noto Sans is 572 of 1000 wide.
-        Some(Length::Em(value * 0.572))
+        font_length(Length::Ch(value))
+    } else if is("lh") {
+        font_length(Length::Lh(value))
     } else {
         Option::None
     }
@@ -1498,6 +1523,7 @@ fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<u8>, 
             sides(slice, [BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius], emit)
         }
         // `auto`, `<w> / <h>` or both words. The value is `auto` or the ratio as a number. A ratio with a 0 is `auto` (CSS Sizing 4).
+        // With both words the number is negative: the ratio is then of the content box, whatever `box-sizing` says.
         "aspect-ratio" => {
             let ratio = match *slice {
                 [Part::Keyword(Keyword::Auto), ref rest @ ..] | [ref rest @ .., Part::Keyword(Keyword::Auto)] if !rest.is_empty() => rest,
@@ -1509,7 +1535,8 @@ fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<u8>, 
                 [Part::Number { value: w, .. }, Part::Slash, Part::Number { value: h, .. }] if w >= 0.0 && h >= 0.0 => if h == 0.0 { 0.0 } else { w / h },
                 _ => return false,
             };
-            emit(AspectRatio, if value > 0.0 && value.is_finite() { Value::Number(value) } else { Value::Keyword(Keyword::Auto) });
+            let value = if ratio.len() < slice.len() { -value } else { value };
+            emit(AspectRatio, if value != 0.0 && value.is_finite() { Value::Number(value) } else { Value::Keyword(Keyword::Auto) });
             true
         }
         "font" => font(slice, value, emit),
@@ -1866,7 +1893,7 @@ fn image(part: Part) -> Option<Value> {
 /// A length or percent that is not negative (`0` is a length).
 fn non_negative(part: Part) -> Option<Length> {
     match part {
-        Part::Length(Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v)) if v < 0.0 => Option::None,
+        Part::Length(Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v) | Length::Ex(v) | Length::Ch(v) | Length::Lh(v)) if v < 0.0 => Option::None,
         Part::Length(l) => Some(l),
         Part::Percent(p) if p >= 0.0 => Some(Length::Percent(p)),
         Part::Number { value: 0.0, .. } => Some(Length::Px(0.0)),
@@ -2149,11 +2176,10 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
     // A length that is not negative.
     let positive = |part: Part| {
         length(part).filter(|l| match *l {
-            Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Percent(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v) => v >= 0.0,
+            Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Percent(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v) | Length::Ex(v) | Length::Ch(v) | Length::Lh(v) => v >= 0.0,
             Length::Calc(_) => true,
         })
     };
-    let px = |v: f32| Some(Value::Length(Length::Px(v)));
     let one_of = |part: Part, list: &[Keyword]| match part {
         Part::Keyword(k) if list.contains(&k) => Some(Value::Keyword(k)),
         _ => Option::None,
@@ -2311,16 +2337,7 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
             _ => positive(part).map(Value::Length),
         },
         FontSize => match part {
-            Part::Keyword(k @ (K::Larger | K::Smaller)) => Some(Value::Keyword(k)),
-            // The sizes of Chrome, in pixels.
-            Part::Keyword(K::XxSmall) => px(9.0),
-            Part::Keyword(K::XSmall) => px(10.0),
-            Part::Keyword(K::Small) => px(13.0),
-            Part::Keyword(K::Medium) => px(16.0),
-            Part::Keyword(K::Large) => px(18.0),
-            Part::Keyword(K::XLarge) => px(24.0),
-            Part::Keyword(K::XxLarge) => px(32.0),
-            Part::Keyword(K::XxxLarge) => px(48.0),
+            Part::Keyword(k @ (K::Larger | K::Smaller | K::XxSmall | K::XSmall | K::Small | K::Medium | K::Large | K::XLarge | K::XxLarge | K::XxxLarge)) => Some(Value::Keyword(k)),
             _ => positive(part).map(Value::Length),
         },
         FontWeight => match part {
@@ -2592,8 +2609,8 @@ mod tests {
         assert_eq!(parse("order", "-2"), vec![(Order, n(-2.0))]);
         assert_eq!(parse("order", "1.5"), vec![]);
         assert_eq!(parse("aspect-ratio", "5 / 2"), vec![(AspectRatio, n(2.5))]);
-        assert_eq!(parse("aspect-ratio", "auto 4/1"), vec![(AspectRatio, n(4.0))]);
-        assert_eq!(parse("aspect-ratio", "2 auto"), vec![(AspectRatio, n(2.0))]);
+        assert_eq!(parse("aspect-ratio", "auto 4/1"), vec![(AspectRatio, n(-4.0))]);
+        assert_eq!(parse("aspect-ratio", "2 auto"), vec![(AspectRatio, n(-2.0))]);
         assert_eq!(parse("aspect-ratio", "auto"), vec![(AspectRatio, k(K::Auto))]);
         assert_eq!(parse("aspect-ratio", "0 / 1"), vec![(AspectRatio, k(K::Auto))]);
         assert_eq!(parse("aspect-ratio", "1 / 0"), vec![(AspectRatio, k(K::Auto))]);
@@ -2796,8 +2813,8 @@ mod tests {
 
     #[test]
     fn font_size_words() {
-        for (word, size) in [("xx-small", 9.0), ("x-small", 10.0), ("small", 13.0), ("medium", 16.0), ("large", 18.0), ("x-large", 24.0), ("xx-large", 32.0), ("xxx-large", 48.0)] {
-            assert_eq!(one("font-size", word), px(size), "{word}");
+        for word in ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "larger"] {
+            assert!(matches!(one("font-size", word), Some(Value::Keyword(k)) if k.name() == word), "{word}");
         }
     }
 

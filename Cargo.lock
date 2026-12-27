@@ -239,6 +239,7 @@ dependencies = [
 name = "bare-mcp"
 version = "0.1.0"
 dependencies = [
+ "bare",
  "bare-drive",
  "bare-net",
  "bare-observe",
