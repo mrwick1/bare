@@ -438,10 +438,37 @@ impl<E: Eng> Dom<E> {
             crate::force::layout("hit", crate::force::start(), 0);
             return Ok(s.lay.clone());
         }
-        let (layout, areas, bars) = self.layout_areas(it, styles, None)?;
+        let Some(key) = key else {
+            let (layout, areas, bars) = self.layout_areas(it, styles, None)?;
+            return Ok(Rc::new(Lay { layout, areas, bars }));
+        };
+        let pictures = self.doc.borrow().css_pictures();
+        let old = self.geometry.shared.borrow_mut().take().filter(|s| s.key.0 == key.0 && s.key.6 == key.6 && s.pictures == pictures);
+        let (layout, areas, bars) = match old.and_then(|s| Some((s.log?, s.lay))) {
+            // The styles changed in place since the last layout. A page that does that does it again, so this layout keeps its results, and it uses
+            // the ones of the last layout, if that kept any and nothing far from a change reads it.
+            Some((log, lay)) if !self.reads_far(styles) => {
+                let mut kept = Rc::try_unwrap(lay).ok().and_then(|l| {
+                    let mut k = l.layout.kept?;
+                    k.recycle(l.layout.fragments);
+                    Some(k)
+                });
+                let dirty = kept.as_ref().map(|_| crate::browser_ui::dirty_boxes(&self.doc.borrow(), styles, &log.marks, &log.moved));
+                // A change that no box is known for: all is laid out again.
+                let dirty = dirty.filter(|d| !d.is_empty());
+                self.layout_areas(it, styles, Some((kept.take(), dirty.as_deref())))?
+            }
+            _ => self.layout_areas(it, styles, None)?,
+        };
         let lay = Rc::new(Lay { layout, areas, bars });
-        *self.geometry.shared.borrow_mut() = key.map(|key| crate::browser_geometry::Shared { key, lay: lay.clone(), attrs: bare_css::generated::reads_attrs(styles) });
+        *self.geometry.shared.borrow_mut() = Some(crate::browser_geometry::Shared { key, lay: lay.clone(), attrs: bare_css::generated::reads_attrs(styles), pictures, stale: false, log: None });
         Ok(lay)
+    }
+
+    /// Can a change move a box that is not above or in the changed one? A counter or a quote counts the boxes before it, `attr()` reads the attribute
+    /// in the layout, and `::first-letter` and `::first-line` go to another block when the first one leaves.
+    fn reads_far(&self, styles: &Styles) -> bool {
+        bare_css::generated::reads_far(styles) || self.font_rules().is_none_or(|r| r.has_first_line())
     }
 
     /// The page as scrolling sees it now: runs the cascade and the layout, then `f`. `f` may change the offsets: the changes are
