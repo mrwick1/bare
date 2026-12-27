@@ -71,6 +71,8 @@ pub struct Rec {
     pub status: u16,
     /// The reply came over HTTP/2.
     pub h2: bool,
+    /// The reply came from the cache of the client: no request went out, and there are no times.
+    pub cached: bool,
     /// Why the request failed (`cause::describe`), when it did. A record of a failed try has no status.
     pub error: Option<String>,
     /// The list that `push` writes this record to: the log of the client that made the request. `None`: the process-wide list.
