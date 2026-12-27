@@ -17,6 +17,7 @@ use crate::browser_scoped::*;
 use bare_js_api::{Args, Local, Type};
 use crate::browser_reflect::{reflect, this_of};
 use bare_html::dom::{Document, NodeData, NodeId};
+use std::cell::Cell;
 
 /// The kinds of `Src::Of` lists of this module. `FORM` is `form.elements` (`browser_form.rs`).
 const ROWS: u8 = 0;
@@ -48,6 +49,33 @@ fn table_rows(doc: &Document, t: NodeId) -> Vec<NodeId> {
         out.extend(kids(doc, c, &["tr"]));
     }
     out
+}
+
+/// The children of `n` from the first (`last` false) or from the last. `scanned` counts what the caller looks at, for `charge`.
+fn kids_dir<'a>(doc: &'a Document, n: NodeId, last: bool, scanned: &'a Cell<u64>) -> impl Iterator<Item = NodeId> + 'a {
+    let mut c = if last { doc.last_child(n) } else { doc.children(n).next() };
+    std::iter::from_fn(move || {
+        let r = c?;
+        c = if last { doc.prev_sibling(r) } else { doc.next_sibling(r) };
+        scanned.set(scanned.get() + 1);
+        Some(r)
+    })
+}
+
+/// The first (`last` false) or the last member of the list `kind` of `n`, found without the list. An edit at one end does not need more.
+/// A table puts the rows of `thead` first and those of `tfoot` last, wherever the sections are, so the end that is asked for comes
+/// from the group that is first (or last) in that order, if it has a row.
+fn edge(doc: &Document, n: NodeId, kind: u8, last: bool, scanned: &Cell<u64>) -> Option<NodeId> {
+    let row_in = |sec| kids_dir(doc, sec, last, scanned).find(|&c| doc.is_html(c, "tr"));
+    let head = || kids_dir(doc, n, last, scanned).filter(|&c| doc.is_html(c, "thead")).find_map(row_in);
+    let foot = || kids_dir(doc, n, last, scanned).filter(|&c| doc.is_html(c, "tfoot")).find_map(row_in);
+    let body = || kids_dir(doc, n, last, scanned).find_map(|c| if doc.is_html(c, "tr") { Some(c) } else if doc.is_html(c, "tbody") { row_in(c) } else { None });
+    match kind {
+        ROWS if last => foot().or_else(body).or_else(head),
+        ROWS => head().or_else(body).or_else(foot),
+        SECTION_ROWS => row_in(n),
+        _ => kids_dir(doc, n, last, scanned).find(|&c| doc.is_html(c, "td") || doc.is_html(c, "th")),
+    }
 }
 
 /// The members of the list `kind` of `n` (`browser_nodelist.rs` calls it to rebuild a stale list).
@@ -92,22 +120,44 @@ fn add<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, parent: NodeId, name: &str, be
     Ok(n)
 }
 
-/// `insertRow` of a section and `insertCell`: a new `name` at `index` among `list`, children of `parent`.
+/// `insertRow` of a section and `insertCell`: a new `name` at `index` among the members `kind` of `parent`. Index -1 and 0 need no list.
 #[allow(clippy::too_many_arguments)]
-fn insert_at<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, parent: NodeId, list: &[NodeId], a: Args<'s>, name: &str, what: &str, on: &str) -> Res<'s, Local<'s>> {
+fn insert_at<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, parent: NodeId, kind: u8, a: Args<'s>, name: &str, what: &str, on: &str) -> Res<'s, Local<'s>> {
     let i = index::<E>(s, a)?;
+    if i == -1 || i == 0 {
+        let scanned = Cell::new(0);
+        let before = if i == 0 { edge(&d.doc.borrow(), parent, kind, false, &scanned) } else { None };
+        s.charge(1 + scanned.get())?;
+        let n = add(d, s, parent, name, before)?;
+        return d.wrap_s(s, n);
+    }
+    let list = ids(d, s, parent, kind)?;
     if i < -1 || i > list.len() as i32 {
         return Err(range(d, s, what, on, i, list.len(), ']'));
     }
-    let before = if i == -1 { None } else { list.get(i as usize).copied() };
+    let before = list.get(i as usize).copied();
     let n = add(d, s, parent, name, before)?;
     d.wrap_s(s, n)
 }
 
-/// `deleteRow` and `deleteCell`: remove member `index` of `list` (-1: the last one, if any).
-fn delete_at<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, list: &[NodeId], a: Args<'s>, what: &str, on: &str) -> Res<'s, Local<'s>> {
+/// `deleteRow` and `deleteCell`: remove member `index` of the list `kind` of `n` (-1: the last one, if any). Index -1 and 0 need no list.
+fn delete_at<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, n: NodeId, kind: u8, a: Args<'s>, what: &str, on: &str) -> Res<'s, Local<'s>> {
     let i = index::<E>(s, a)?;
-    let victim = if i == -1 { list.last().copied() } else if i < 0 || i >= list.len() as i32 { return Err(range(d, s, what, on, i, list.len(), ')')) } else { Some(list[i as usize]) };
+    let victim = if i == -1 || i == 0 {
+        let scanned = Cell::new(0);
+        let v = edge(&d.doc.borrow(), n, kind, i == -1, &scanned);
+        s.charge(1 + scanned.get())?;
+        if v.is_none() && i == 0 {
+            return Err(range(d, s, what, on, i, 0, ')'));
+        }
+        v
+    } else {
+        let list = ids(d, s, n, kind)?;
+        if i < 0 || i >= list.len() as i32 {
+            return Err(range(d, s, what, on, i, list.len(), ')'));
+        }
+        Some(list[i as usize])
+    };
     if let Some(v) = victim {
         d.doc.borrow_mut().detach(v);
     }
@@ -126,23 +176,43 @@ fn first<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, tag: &str) 
     d.wrap_opt_s(s, c)
 }
 
+/// A new `tr` at the end of the last `tbody` of the table `t`; a new `tbody` first if there is none. For a table with no row.
+fn row_in_body<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, t: NodeId) -> Res<'s, NodeId> {
+    let body = {
+        let doc = d.doc.borrow();
+        kids_dir(&doc, t, true, &Cell::new(0)).find(|&c| doc.is_html(c, "tbody"))
+    };
+    let body = match body {
+        Some(b) => b,
+        None => add(d, s, t, "tbody", None)?,
+    };
+    add(d, s, body, "tr", None)
+}
+
 fn insert_row<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let t = table(d, s, this)?;
     let i = index::<E>(s, a)?;
+    // Index -1 and 0 need the last or the first row only, and not the list.
+    if i == -1 || i == 0 {
+        let scanned = Cell::new(0);
+        let at = edge(&d.doc.borrow(), t, ROWS, i == -1, &scanned);
+        s.charge(1 + scanned.get())?;
+        let n = match at {
+            Some(row) => {
+                let p = d.doc.borrow().parent(row).expect("a row has a parent");
+                add(d, s, p, "tr", if i == 0 { Some(row) } else { None })?
+            }
+            None => row_in_body(d, s, t)?,
+        };
+        return d.wrap_s(s, n);
+    }
     let rows = ids(d, s, t, ROWS)?;
     if i < -1 || i > rows.len() as i32 {
         return Err(range(d, s, "insertRow", "HTMLTableElement", i, rows.len(), ']'));
     }
     let n = match rows.last() {
-        None => {
-            let body = kids(&d.doc.borrow(), t, &["tbody"]).last().copied();
-            let body = match body {
-                Some(b) => b,
-                None => add(d, s, t, "tbody", None)?,
-            };
-            add(d, s, body, "tr", None)?
-        }
-        Some(&last) if i == -1 || i == rows.len() as i32 => {
+        None => row_in_body(d, s, t)?,
+        Some(&last) if i == rows.len() as i32 => {
             let p = d.doc.borrow().parent(last).expect("a row has a parent");
             add(d, s, p, "tr", None)?
         }
@@ -157,8 +227,7 @@ fn insert_row<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Arg
 
 fn delete_row<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let t = table(d, s, this)?;
-    let rows = ids(d, s, t, ROWS)?;
-    delete_at(d, s, &rows, a, "deleteRow", "HTMLTableElement")
+    delete_at(d, s, t, ROWS, a, "deleteRow", "HTMLTableElement")
 }
 
 /// `createTHead` (`FOOT` false) or `createTFoot`: the first such child, else a new one.
@@ -216,26 +285,22 @@ fn delete_first<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, tag:
 
 fn section_insert_row<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let st = this_of(d, s, this, SECTIONS)?;
-    let rows = ids(d, s, st, SECTION_ROWS)?;
-    insert_at(d, s, st, &rows, a, "tr", "insertRow", "HTMLTableSectionElement")
+    insert_at(d, s, st, SECTION_ROWS, a, "tr", "insertRow", "HTMLTableSectionElement")
 }
 
 fn section_delete_row<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let st = this_of(d, s, this, SECTIONS)?;
-    let rows = ids(d, s, st, SECTION_ROWS)?;
-    delete_at(d, s, &rows, a, "deleteRow", "HTMLTableSectionElement")
+    delete_at(d, s, st, SECTION_ROWS, a, "deleteRow", "HTMLTableSectionElement")
 }
 
 fn insert_cell<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let r = this_of(d, s, this, &["tr"])?;
-    let cells = ids(d, s, r, CELLS)?;
-    insert_at(d, s, r, &cells, a, "td", "insertCell", "HTMLTableRowElement")
+    insert_at(d, s, r, CELLS, a, "td", "insertCell", "HTMLTableRowElement")
 }
 
 fn delete_cell<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let r = this_of(d, s, this, &["tr"])?;
-    let cells = ids(d, s, r, CELLS)?;
-    delete_at(d, s, &cells, a, "deleteCell", "HTMLTableRowElement")
+    delete_at(d, s, r, CELLS, a, "deleteCell", "HTMLTableRowElement")
 }
 
 fn position(list: &[NodeId], n: NodeId) -> f64 {

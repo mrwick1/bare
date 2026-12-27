@@ -923,6 +923,16 @@ impl<E: Eng> crate::browser::Browser<E> {
         self.dom.font_rules()
     }
 
+    /// The link between the face set of this document and the page that loads the faces (`fonts_link.rs`).
+    pub fn font_link(&self) -> std::rc::Rc<crate::fonts_link::Link> {
+        self.dom.fonts.link.clone()
+    }
+
+    /// A face of `document.fonts` moved: queue the settling of its promises and its events.
+    pub fn fonts_wake(&self) {
+        self.dom.fonts_wake();
+    }
+
     /// The origin of the document, serialized ("null" with no URL).
     pub fn document_origin(&self) -> String {
         crate::browser_basics::doc_origin(&self.dom)
