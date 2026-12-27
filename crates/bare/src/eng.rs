@@ -216,6 +216,8 @@ pub trait Ops<E: Eng>: Sized {
     fn external_live(& self) -> usize;
     fn set_external_live(&mut self, n: usize) -> ();
     fn add_external(&mut self, n: usize) -> ();
+    /// Ask for a collection at the next allocating op of the running script. The host holds bytes that the heap does not count.
+    fn demand_collect(&mut self) -> ();
     fn gc_due(& self) -> bool;
     /// Evacuation is on: the last script run (`None`: never), the time with no script and the time with no input that the idle
     /// collection waits for. `None`: off.

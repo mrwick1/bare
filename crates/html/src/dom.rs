@@ -48,6 +48,8 @@ mod append;
 mod pseudo;
 #[cfg(test)]
 mod pseudo_tests;
+#[cfg(test)]
+mod pixels_mark_tests;
 mod ids;
 #[cfg(test)]
 mod ids_tests;
@@ -454,6 +456,8 @@ pub struct Document {
     text_revision: u64,
     // Moves at every edit of the text of an existing node. See `text_revision`.
     name_revision: u64,
+    // Moves at every attribute write on a `link`, `style` or `base`, and every child that joins or leaves one. See `sheet_revision`.
+    sheet_revision: u64,
     // Moves at every change that can alter the `id` or `name` of an element in the tree. See `name_revision`.
     tab_positive: bool,
     // Set when an attribute `tabindex` got a positive value. It never goes back. See `has_positive_tabindex`.
@@ -585,8 +589,10 @@ pub enum Mark {
     Text { node: NodeId },
     /// The form state of `el` changed (`set_ui`), or only the focus ring of it (`set_focus`).
     Ui { el: NodeId },
-    /// The picture of the `<img>` `el` came or went (`set_image`), or what an animation shows on `el` moved (`set_animated`).
+    /// The picture of the `<img>` `el` came, went or changed its size (`set_image`), or what an animation shows on `el` moved (`set_animated`).
     Image { el: NodeId },
+    /// The picture of `el` was replaced by one of the same size (`set_image`): layout and style read only the size, so only paint is new.
+    Pixels { el: NodeId },
     /// The size of the container `el` moved, or it became one or is none now (`set_containers`).
     Container { el: NodeId },
 }
@@ -622,6 +628,8 @@ struct LazyPixels {
     px: std::sync::OnceLock<std::sync::Arc<[u32]>>,
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
     draw: Option<Draw>,
+    /// The size of a picture of shapes, as its file gives it.
+    own: Option<Own>,
     /// Dropped with the pixels (`Pixels::counted`).
     _count: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
@@ -636,18 +644,27 @@ impl WeakPixels {
     }
 }
 
+/// The natural size of a picture of shapes, not rounded. `w` and `h` are 0 when the file has only a ratio (`viewBox`): the picture is as wide as
+/// its room. `ratio` (width to height) is 0 when it has none: each side has its own size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Own {
+    pub w: f32,
+    pub h: f32,
+    pub ratio: f32,
+}
+
 /// Draws a vector picture at a width and a height.
 type Draw = Box<dyn Fn(u32, u32) -> Vec<u32> + Send + Sync>;
 
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), draw: None, _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), draw: None, own: None, _count: None }))
     }
 
     /// `px`, and a `count` that is dropped when the last clone goes: what the pixels take from a budget comes back then.
     pub fn counted(px: std::sync::Arc<[u32]>, count: impl std::any::Any + Send + Sync) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, _count: Some(Box::new(count)) }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, own: None, _count: Some(Box::new(count)) }))
     }
 
     /// A name for the pixels that does not keep them.
@@ -656,9 +673,14 @@ impl Pixels {
     }
 
     /// `lazy` for a picture of shapes: `draw` gives its pixels at any size, and `(w, h)` is its own size.
-    pub fn vector((w, h): (u32, u32), draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
+    pub fn vector((w, h): (u32, u32), own: Own, draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
         let make = draw.clone();
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), draw: Some(Box::new(draw)), _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), draw: Some(Box::new(draw)), own: Some(own), _count: None }))
+    }
+
+    /// The size that the file of a picture of shapes gives.
+    pub fn own(&self) -> Option<Own> {
+        self.0.own
     }
 
     /// Is it a picture of shapes (`vector`)?
@@ -689,7 +711,7 @@ impl Pixels {
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, own: None, _count: None }))
     }
 }
 
@@ -1057,6 +1079,7 @@ impl Document {
             quiet: 0,
             text_revision: 0,
             name_revision: 0,
+            sheet_revision: 0,
             tab_positive: false,
             seen_names: HashSet::default(),
             shadow_of: HashMap::default(),
@@ -1151,6 +1174,14 @@ impl Document {
     /// leaves the tree without moving it. A host that caches named elements builds them again when the number is not the same.
     pub fn name_revision(&self) -> u64 {
         self.name_revision
+    }
+
+    /// A number that moves at every change of what a style sheet scan reads that `sheet_nodes` does not tell: an attribute of a `link`, `style` or
+    /// `base` is set or removed, a node joins or leaves one as a child (its text), or `reclaim` freed nodes (a node number can be used again).
+    /// With the list of `sheet_nodes` it tells if the style sources of the tree are the same. A change that moves `revision` only (any other
+    /// element, the text of a node that is not in a `style`) leaves it alone. It only grows.
+    pub fn sheet_revision(&self) -> u64 {
+        self.sheet_revision
     }
 
     /// Is `name` the `id` or the `name` attribute?
@@ -1286,14 +1317,16 @@ impl Document {
     }
 
     /// Give the `<img>` `el` its decoded picture (`None` takes it away). Layout reads its size (the hints of the style) and paint draws it.
+    /// A picture of the size of the old one logs `Mark::Pixels`, not `Mark::Image`.
     pub fn set_image(&mut self, el: NodeId, image: Option<Bitmap>) {
         let key = el.index() as u32;
+        let same = matches!((&image, self.images.get(&key)), (Some(new), Some(old)) if (new.0, new.1) == (old.0, old.1));
         match image {
             Some(i) => self.images.insert(key, i),
             None => self.images.remove(&key),
         };
         self.revision += 1;
-        self.mark(Mark::Image { el });
+        self.mark(if same { Mark::Pixels { el } } else { Mark::Image { el } });
     }
 
     /// The text that the control `el` holds now, when it is not the one of its attributes or children (`set_fitted`). Layout asks it for a control that is
@@ -2124,6 +2157,12 @@ impl Document {
         name.0 == a || name.0 == b || name.0 == c
     }
 
+    /// Is `node` a `link`, `style` or `base` element?
+    #[inline(always)]
+    fn is_sheet_el(&self, node: NodeId) -> bool {
+        matches!(self.nodes[node.index()].data, NodeData::Element { name, .. } if self.is_sheet_name(name))
+    }
+
     /// Can `node` (with its subtree) change `sheet_nodes` when it joins or leaves the tree? A `link`, `style` or `base` can, and so can a node
     /// that has children. A node with no children that is none of the three cannot. A list that is not made (no read yet) has nothing to drop, so a page that never reads it pays one test.
     fn may_hold_sheet(&mut self, node: NodeId) -> bool {
@@ -2141,6 +2180,7 @@ impl Document {
         self.places = Default::default();
         self.revision += 1;
         self.name_revision += u64::from(self.may_name(node));
+        self.sheet_revision += u64::from(self.is_sheet_el(parent));
         if self.may_hold_sheet(node) {
             self.sheets_moved();
         }
@@ -2173,6 +2213,7 @@ impl Document {
         self.places = Default::default();
         self.revision += 1;
         self.name_revision += u64::from(self.may_name(node));
+        self.sheet_revision += u64::from(self.is_sheet_el(parent));
         if self.may_hold_sheet(node) {
             self.sheets_moved();
         }
@@ -2598,6 +2639,7 @@ impl Document {
         self.revision += 1;
         self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
+        self.sheet_revision += u64::from(self.is_sheet_name(tag));
         self.note_name(name, value);
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
@@ -2647,6 +2689,7 @@ impl Document {
         self.revision += 1;
         self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
+        self.sheet_revision += u64::from(self.is_sheet_name(tag));
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
             self.class_cache.get_mut().forget(el.index());
@@ -3812,6 +3855,44 @@ mod tests {
         assert!(!has(&doc, "copied"));
         doc.import_node(&other, src).unwrap();
         assert!(has(&doc, "copied"));
+    }
+
+    #[test]
+    fn sheet_revision_moves_only_for_the_attributes_and_children_of_sheet_elements() {
+        let mut doc = crate::tree::parse("<!doctype html><head><style>a{}</style></head><body><p>x</p></body>");
+        let find = |doc: &Document, name: &str| doc.sheet_nodes().iter().map(|s| s.node).find(|&n| doc.element_name(n) == name);
+        let style = find(&doc, "style").unwrap();
+        let body = doc.children(doc.children(doc.root()).last().unwrap()).last().unwrap();
+        let p = doc.children(body).next().unwrap();
+        let r = doc.sheet_revision();
+        // Any other element: attributes, children and moves leave it alone.
+        let i = doc.create_element("i");
+        doc.move_to(i, body, None);
+        doc.set_attr(p, "class", "x");
+        doc.set_attr(p, "href", "y");
+        doc.remove_attr(p, "class");
+        doc.set_text(doc.children(p).next().unwrap(), "z");
+        doc.detach(i);
+        assert_eq!(doc.sheet_revision(), r);
+        // The attributes of a `style`, a `link` and a `base`, and a child that joins or leaves a `style`.
+        doc.set_attr(style, "media", "print");
+        let r1 = doc.sheet_revision();
+        assert!(r1 > r);
+        doc.remove_attr(style, "media");
+        let r2 = doc.sheet_revision();
+        assert!(r2 > r1);
+        let t = doc.create_text("b{}");
+        doc.move_to(t, style, None);
+        let r3 = doc.sheet_revision();
+        assert!(r3 > r2);
+        doc.detach(t);
+        assert!(doc.sheet_revision() > r3);
+        for name in ["link", "base"] {
+            let el = doc.create_element(name);
+            let r = doc.sheet_revision();
+            doc.set_attr(el, "href", "/x");
+            assert!(doc.sheet_revision() > r, "{name}");
+        }
     }
 
     #[test]

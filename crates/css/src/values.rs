@@ -745,7 +745,7 @@ pub fn parse_declaration(mut name: &str, value: &str, important: bool, side: &mu
                         name = real;
                         continue;
                     }
-                    return crate::rare::declaration(name, value, important, side, out) || value.contains('(') && (with_env(written, value, important, side, out) || with_scheme(written, value, important, side, out));
+                    return crate::rare::declaration(name, value, important, side, out) || value.contains('(') && (with_env(written, value, important, side, out) || with_scheme(written, value, important, side, out)) || crate::system::replace(value).is_some_and(|text| parse_declaration(written, &text, important, side, out));
                 }
             },
         }

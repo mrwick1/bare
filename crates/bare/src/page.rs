@@ -169,6 +169,10 @@ pub struct Page {
     pub whole: usize,
     /// The text fields of `frame` in `band`, with their fragments, found when its display list was built.
     inputs: Vec<(NodeId, u32)>,
+    /// What the last frame of the window drew from (`Page::changed` compares it with the page now), and the display lists made so far.
+    /// `None`: nothing was drawn, or what was drawn has no key (no frame yet, a next document on its way).
+    shown: Option<Shown>,
+    lists: u64,
     /// For each textarea that scrolled: how far down it is, and the caret that it kept in view last (`u32::MAX`: none yet).
     area_top: std::collections::HashMap<NodeId, (f32, u32)>,
     /// Listener errors and render errors, kept for tests. The first of each also goes to stderr, unless `quiet`.
@@ -201,6 +205,21 @@ pub struct Page {
 
 fn mods(m: bare_window::Mods) -> Mods {
     Mods { shift: m.shift, ctrl: m.ctrl, alt: m.alt, meta: m.meta }
+}
+
+/// Everything that a frame of the window is drawn from. `paint_at` reads the display list, the offsets, the size and scale, and the
+/// state of each text field; the display list is made from the frame (`epoch`) and from the pictures and controls (`lists`). Two
+/// frames with an equal `Shown` have the same pixels.
+#[derive(Clone, PartialEq)]
+struct Shown {
+    doc: usize,
+    epoch: u64,
+    lists: u64,
+    scroll: Scroll,
+    dev: (u32, u32),
+    scale: f32,
+    /// For each text field in the band: its node, its value, its selection when it has the focus, and where a textarea is scrolled.
+    fields: Vec<(NodeId, String, Option<(u32, u32, &'static str)>, Option<(f32, u32)>)>,
 }
 
 /// The geometry of the text of one field.
@@ -417,6 +436,8 @@ impl Page {
             check_frames: std::env::var_os("BARE_CHECK_FRAMES").is_some_and(|v| v == "1"),
             whole: 4096,
             inputs: Vec::new(),
+            shown: None,
+            lists: 0,
             area_top: Default::default(),
             errors: Vec::new(),
             quiet: false,
@@ -651,6 +672,16 @@ impl Page {
         }
     }
 
+    /// `wait_load` for a call of an agent. A document gets `limit` of waiting in all, counted from the time it came in, and not `limit` for each
+    /// call: a frame that never answers holds `load` for good, and each call waited the whole `limit` again. A document on its way gets all of `limit`.
+    pub fn wait_load_call(&mut self, limit: Duration) -> Result<(), String> {
+        let age = match &self.source {
+            Source::Session(s) if s.loading().is_none() => s.document_age().unwrap_or_default(),
+            _ => Duration::ZERO,
+        };
+        self.wait_load(limit.saturating_sub(age))
+    }
+
     /// Is a document on its way, or in but not shown yet? A live session loads it in the ticks after `open` and `navigate`.
     pub fn loading(&self) -> bool {
         matches!(&self.source, Source::Session(s) if s.loading().is_some())
@@ -764,8 +795,8 @@ impl Page {
     pub(crate) fn paint_fresh(&mut self) -> (Vec<u32>, Option<Fresh>) {
         let frame = self.frame.take();
         let painter = std::mem::replace(&mut self.painter, Painter::new());
-        let (key, stale, built, listed, renders, inputs, controls, inside, band, ext, moved) =
-            (self.key, self.stale, self.built, self.listed, self.renders, self.inputs.clone(), self.controls.clone(), self.inside, self.band, std::mem::take(&mut self.ext), self.moved);
+        let (key, stale, built, listed, renders, inputs, controls, inside, band, ext, moved, (shown, lists, epoch)) =
+            (self.key, self.stale, self.built, self.listed, self.renders, self.inputs.clone(), self.controls.clone(), self.inside, self.band, std::mem::take(&mut self.ext), self.moved, (self.shown.take(), self.lists, self.epoch));
         let damage = self.browser().map(|b| b.document().borrow().peek_damage());
         self.inside = false;
         let check = std::mem::replace(&mut self.check_frames, false);
@@ -774,8 +805,8 @@ impl Page {
         if let (Some(d), Some(b)) = (damage, self.browser()) {
             b.document().borrow_mut().restore_damage(d);
         }
-        (self.frame, self.painter, self.key, self.stale, self.built, self.listed, self.renders, self.inputs, self.controls, self.inside, self.band, self.ext, self.check_frames, self.moved) =
-            (frame, painter, key, stale, built, listed, renders, inputs, controls, inside, band, ext, check, moved);
+        (self.frame, self.painter, self.key, self.stale, self.built, self.listed, self.renders, self.inputs, self.controls, self.inside, self.band, self.ext, self.check_frames, self.moved, self.shown, self.lists, self.epoch) =
+            (frame, painter, key, stale, built, listed, renders, inputs, controls, inside, band, ext, check, moved, shown, lists, epoch);
         (px, fresh)
     }
 
@@ -1480,10 +1511,24 @@ impl Page {
 
     /// `paint_into`, with the page at its top (`top`: the offsets as if nothing were scrolled) or where it is scrolled to.
     pub(crate) fn paint_at(&mut self, canvas: &mut Canvas, top: bool) -> bool {
+        self.pass(Some(canvas), top, false)
+    }
+
+    /// Would the next frame of the window look different from the last one? A task that ran changes the picture only when this is true,
+    /// so a page with a loop that changes nothing asks for no frame. `true` when in doubt: nothing was drawn yet, or the page has no
+    /// frame (a next document on its way, or none).
+    pub(crate) fn changed(&mut self) -> bool {
+        self.pass(None, false, false)
+    }
+
+    /// The pass of `paint_at` over the page: bring the frame and its display list up to date, then draw into `canvas` (`record`: it is
+    /// a frame of the window, so keep what it drew from). With no `canvas`, draw nothing and say whether the frame would differ.
+    fn pass(&mut self, mut canvas: Option<&mut Canvas>, top: bool, record: bool) -> bool {
         self.rehover();
         self.frame_now();
         let mut drew = true;
-        let Page { source, frame, painter, built, listed, controls, inputs, band, ext, whole, area_top, size, .. } = self;
+        let (doc_no, epoch, (dev, scale)) = (self.doc_id(), self.epoch, (self.dev, self.scale));
+        let Page { source, frame, painter, built, listed, controls, inputs, band, ext, whole, area_top, size, shown: last, lists, .. } = self;
         let b = source.browser();
         if let (Some(b), Some(f)) = (b, frame.as_ref()) {
             let focus = b.active_element().ok().flatten();
@@ -1532,12 +1577,14 @@ impl Page {
                     (list.hosted, list.chosen, list.ticked, list.files) = (hosted, chosen, ticked, files);
                     painter.build_band(&doc, &f.styles, &f.layout, &f.areas, *band, ext);
                     *listed = true;
+                    *lists += 1;
                 }
                 *built = true;
             }
             // The text, the selection and the caret of each field, in page pixels. Paint draws them at the place of the field in
             // the order of painting (`Item::Field`), so a box that paints over the field covers them.
             let mut drawn = Vec::with_capacity(inputs.len());
+            let mut states = Vec::with_capacity(inputs.len());
             for &(n, j) in inputs.iter() {
                 let value = b.input_value(n).unwrap_or_default();
                 let sel = b.edit_selection(n);
@@ -1554,7 +1601,13 @@ impl Page {
                         fld = field(f, &doc, n, frag, &value, end, now.0).expect("made above");
                     }
                 }
+                states.push((n, value, sel.filter(|_| focused), area_top.get(&n).copied()));
                 drawn.push((n, fld, sel.filter(|_| focused)));
+            }
+            let now = Shown { doc: doc_no, epoch, lists: *lists, scroll: scroll.clone(), dev, scale, fields: states };
+            let Some(canvas) = canvas.as_deref_mut() else { return last.as_ref() != Some(&now) };
+            if record {
+                *last = Some(now);
             }
             let fields = |n: NodeId, canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, off: (i32, i32), s: f32| {
                 for (_, fld, sel) in drawn.iter().filter(|d| d.0 == n) {
@@ -1566,8 +1619,12 @@ impl Page {
                 }
             };
             painter.draw_view(canvas, Some(&View { scroll: &scroll, areas: &f.areas, bars: f.bars, fields: Some(&fields) }));
+        } else if canvas.is_none() {
+            // No frame, or a next document on its way: the frame of the window is not a picture of a frame, so ask for one.
+            return true;
         } else if !matches!(source, Source::Session(s) if s.loading().is_some()) {
-            canvas.pixels.fill(0xFFFF_FFFF);
+            canvas.as_deref_mut().expect("a canvas").pixels.fill(0xFFFF_FFFF);
+            *last = None;
         } else {
             // A next document on its way: the last frame of the old one stays.
             drew = false;
@@ -1575,6 +1632,7 @@ impl Page {
         self.first_frame.get_or_insert_with(|| bare_net::vclock::since(self.started));
         if drew
             && self.check_frames
+            && let Some(canvas) = &canvas
             && let Err(e) = self.check_pixels(&canvas.pixels)
         {
             panic!("BARE_CHECK_FRAMES: {e}");
@@ -1700,12 +1758,12 @@ impl App for Page {
 
     fn frame(&mut self, _: &mut Control, out: &mut [u32]) -> bool {
         self.windowed = true;
-        self.paint_into(&mut Canvas::over(self.dev.0, self.dev.1, out))
+        self.pass(Some(&mut Canvas::over(self.dev.0, self.dev.1, out)), false, true)
     }
 
     fn tick(&mut self, ctl: &mut Control) -> Option<Instant> {
         let (ran, next) = Page::tick(self);
-        if ran {
+        if ran && self.changed() {
             ctl.redraw();
         }
         next

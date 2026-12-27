@@ -11,7 +11,7 @@
 //! **A native does not call a script function** (`builtins.rs`). A built-in that meets an accessor (a getter of a descriptor, a setter
 //! of the target of `Object.assign`) hands the work to a JavaScript helper of `prelude.js` through the tail channel (`Realm::helper`).
 //! The common case, data properties, stays in Rust.
-use crate::lazy::{Ent, m};
+use crate::lazy::{Ent, m, script};
 use crate::builtins::arg;
 use crate::cell::Layout;
 use crate::interp_rt::{ErrKind, Key, R, Realm, Slot};
@@ -880,6 +880,7 @@ impl Realm {
             m("keys", 1, object_keys),
             m("entries", 1, object_entries),
             m("fromEntries", 1, object_from_entries),
+            script("groupBy", "object_groupBy"),
             m("values", 1, object_values),
             m("hasOwn", 2, object_has_own),
         ];
@@ -1377,7 +1378,7 @@ pub(crate) fn object_to_string(rt: &mut Realm, this: Value, _args: &[Value]) -> 
             }
         } else if o.is_callable() {
             "Function"
-        } else if rt.is_array(o) {
+        } else if rt.is_array_value(this)? {
             "Array"
         } else if rt.is_error(this) {
             "Error"

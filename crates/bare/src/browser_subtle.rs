@@ -685,11 +685,14 @@ fn ctr(key: &[u8], counter: [u8; 16], bits: u32, mut data: Vec<u8>) -> Option<Ve
     }
     let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
     let mut c = u128::from_be_bytes(counter);
-    for chunk in data.chunks_mut(16) {
-        let mut b = c.to_be_bytes();
-        aes.encrypt_block(&mut b);
-        chunk.iter_mut().zip(b).for_each(|(x, k)| *x ^= k);
-        c = (c & !mask) | (c.wrapping_add(1) & mask);
+    let mut rest = &mut data[..];
+    while !rest.is_empty() {
+        // `ctr32_xor` counts in the low 32 bits only. Run it up to the next wrap of the low 32 bits or of `bits`, then wrap here.
+        let run = (mask - (c & mask)).saturating_add(1).min((1 << 32) - (c & 0xffff_ffff));
+        let (now, later) = rest.split_at_mut(rest.len().min(run as usize * 16));
+        aes.ctr32_xor(c.to_be_bytes(), now);
+        c = (c & !mask) | (c.wrapping_add(now.len().div_ceil(16) as u128) & mask);
+        rest = later;
     }
     Some(data)
 }
@@ -779,3 +782,7 @@ pub(crate) fn verify<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>,
         Ok(s.boolean(same))
     })
 }
+
+#[cfg(test)]
+#[path = "browser_subtle_ctr_hw_tests.rs"]
+mod ctr_hw_tests;

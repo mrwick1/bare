@@ -23,7 +23,9 @@ use bare::page::Page;
 use bare_css::cascade::Styles;
 use bare_css::values::{Keyword, Property, Value as Css};
 use bare_html::dom::{Document, NodeData, NodeId};
-use std::collections::HashSet;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// How a text must match.
 #[derive(Clone, Debug, PartialEq)]
@@ -120,7 +122,7 @@ pub(crate) fn find_in(page: &mut Page, loc: &Locator, css_scope: Option<&str>, r
     let all = page.query_all(css.unwrap_or("*"))?;
     let list = page
         .inspect(|doc, frame| {
-            let cx = Cx { doc, styles: &frame.styles };
+            let cx = Cx::new(doc, &frame.styles);
             let inside = |n: NodeId| {
                 if roots.is_none() && root.is_none() {
                     return true;
@@ -166,7 +168,7 @@ pub(crate) fn scope_nodes(page: &mut Page, role: &str, name: &str) -> Result<Vec
     let name = norm(name);
     let all = page.query_all("*")?;
     page.inspect(|doc, frame| {
-        let cx = Cx { doc, styles: &frame.styles };
+        let cx = Cx::new(doc, &frame.styles);
         all.iter().map(|h| h.node).filter(|&n| {
             let matches_role = match cx.role(n) {
                 Some(r) => r.eq_ignore_ascii_case(role),
@@ -202,7 +204,7 @@ fn near_names(page: &mut Page, loc: &Locator) -> Option<(String, bool)> {
     };
     let found = find(page, &loose).ok().filter(|f| !f.shown.is_empty())?;
     let all = page.inspect(|doc, frame| {
-        let cx = Cx { doc, styles: &frame.styles };
+        let cx = Cx::new(doc, &frame.styles);
         let name = |n: NodeId| match &loose {
             Locator::Placeholder(_) => cx.attr(n, "placeholder").map(norm).unwrap_or_default(),
             Locator::Text(_) => norm(&cx.text(n)),
@@ -224,7 +226,7 @@ fn near_names(page: &mut Page, loc: &Locator) -> Option<(String, bool)> {
 /// The role and the accessible name of an element (for a failure message and for tests).
 pub fn role_and_name(page: &mut Page, h: Handle) -> Option<(String, String)> {
     page.inspect(|doc, frame| {
-        let cx = Cx { doc, styles: &frame.styles };
+        let cx = Cx::new(doc, &frame.styles);
         (cx.role(h.node).unwrap_or("").to_string(), cx.name(h.node))
     })
 }
@@ -234,7 +236,7 @@ pub fn role_and_name(page: &mut Page, h: Handle) -> Option<(String, String)> {
 /// `(role "name")` when it has them.
 pub fn cover(page: &mut Page, h: Handle, top: Handle) -> Option<String> {
     let found = page.inspect(|doc, frame| {
-        let cx = Cx { doc, styles: &frame.styles };
+        let cx = Cx::new(doc, &frame.styles);
         let holds = |n: NodeId| {
             let mut c = Some(h.node);
             while let Some(x) = c.filter(|&x| x != n) {
@@ -260,7 +262,7 @@ pub fn cover(page: &mut Page, h: Handle, top: Handle) -> Option<String> {
 
 /// The rendered text of an element (`text=` and `expect LOC text=` read it).
 pub fn text(page: &mut Page, h: Handle) -> Option<String> {
-    page.inspect(|doc, frame| norm(&Cx { doc, styles: &frame.styles }.text(h.node)))
+    page.inspect(|doc, frame| norm(&Cx::new(doc, &frame.styles).text(h.node)))
 }
 
 /// `document.title`: the text of the first `<title>` element, or what a script set. Empty when the page has none.
@@ -274,9 +276,17 @@ pub fn title(page: &mut Page) -> Option<String> {
     title
 }
 
+/// The calls of `Cx::walk` on this thread: a test counts them to see that a name does not walk the document again.
+#[cfg(test)]
+thread_local!(pub(crate) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 pub(crate) struct Cx<'a> {
     pub(crate) doc: &'a Document,
     pub(crate) styles: &'a Styles,
+    /// The first element of each id, from the document root. Built at the first `aria-labelledby`.
+    ids: OnceCell<HashMap<&'a str, NodeId>>,
+    /// The `<label for>` elements of each tree root, by `for`, in tree order. Built per root at the first labelled control in it.
+    fors: RefCell<HashMap<NodeId, Rc<HashMap<&'a str, Vec<NodeId>>>>>,
 }
 
 /// The roles that take their name from the content (accname 1.2, "name from: contents").
@@ -286,6 +296,10 @@ const FROM_CONTENT: &[&str] = &[
 ];
 
 impl<'a> Cx<'a> {
+    pub(crate) fn new(doc: &'a Document, styles: &'a Styles) -> Self {
+        Cx { doc, styles, ids: OnceCell::new(), fors: RefCell::default() }
+    }
+
     pub(crate) fn attr(&self, n: NodeId, name: &str) -> Option<&'a str> {
         self.doc.find_atom(name).and_then(|a| self.doc.attr(n, a))
     }
@@ -558,12 +572,23 @@ impl<'a> Cx<'a> {
     fn labels(&self, n: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         if let Some(id) = self.attr(n, "id").filter(|id| !id.is_empty()) {
-            self.walk(self.doc.tree_root(n), &mut |c| {
-                if self.tag(c) == "label" && self.attr(c, "for") == Some(id) {
-                    out.push(c);
-                }
-                false
+            let root = self.doc.tree_root(n);
+            let cached = self.fors.borrow().get(&root).cloned();
+            let map = cached.unwrap_or_else(|| {
+                let mut m: HashMap<&str, Vec<NodeId>> = HashMap::new();
+                self.walk(root, &mut |c| {
+                    if self.tag(c) == "label" && let Some(f) = self.attr(c, "for") {
+                        m.entry(f).or_default().push(c);
+                    }
+                    false
+                });
+                let m = Rc::new(m);
+                self.fors.borrow_mut().insert(root, m.clone());
+                m
             });
+            if let Some(v) = map.get(id) {
+                out.extend_from_slice(v);
+            }
         }
         let mut up = self.doc.parent(n);
         while let Some(p) = up {
@@ -591,18 +616,23 @@ impl<'a> Cx<'a> {
     }
 
     fn by_id(&self, id: &str) -> Option<NodeId> {
-        let mut found = None;
-        self.walk(self.doc.root(), &mut |c| {
-            if self.attr(c, "id") == Some(id) {
-                found = Some(c);
-            }
-            found.is_some()
+        let ids = self.ids.get_or_init(|| {
+            let mut m = HashMap::new();
+            self.walk(self.doc.root(), &mut |c| {
+                if let Some(i) = self.attr(c, "id") {
+                    m.entry(i).or_insert(c);
+                }
+                false
+            });
+            m
         });
-        found
+        ids.get(id).copied()
     }
 
     /// Visit the elements under `n` in tree order until `f` gives true.
     fn walk(&self, n: NodeId, f: &mut impl FnMut(NodeId) -> bool) -> bool {
+        #[cfg(test)]
+        WALKS.with(|w| w.set(w.get() + 1));
         for c in self.doc.children(n) {
             if matches!(self.doc.data(c), NodeData::Element { .. }) && (f(c) || self.walk(c, f)) {
                 return true;
