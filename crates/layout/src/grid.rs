@@ -1658,7 +1658,7 @@ mod tests {
         assert_eq!(b("end").x, 88.0);
         assert_eq!(b("space-between").x, 88.0);
         assert_eq!(b("space-around").x, 8.0 + 15.0 + 20.0 + 30.0);
-        assert_eq!(b("space-evenly").y, 8.0 + 80.0 / 3.0 * 2.0 + 10.0);
+        assert_eq!(b("space-evenly").y, 71.3125, "26.66 is cut to 26.65625");
     }
 
     #[test]

@@ -41,6 +41,12 @@ fn up(side: u32, n: u32) -> u32 {
     side.div_ceil(1 << n).max(1)
 }
 
+/// The size of the halved picture that a place of `d` pixels takes its colors from: `s` itself when the picture is not halved.
+pub(crate) fn level_size(s: (u32, u32), d: (u32, u32)) -> (u32, u32) {
+    let n = level(s, d);
+    (up(s.0, n), up(s.1, n))
+}
+
 /// Half the size, rounded down. An even side takes 2 pixels for one, an odd side 3 (the middle one twice).
 fn halve(src: &[u32], (w, h): (usize, usize), pre: impl Fn(u32) -> u32) -> Vec<u32> {
     let taps = |side: usize| match side {
@@ -86,6 +92,14 @@ impl Axis {
             let f = (((i as f64 + 0.5 - from) * k * 65536.0).floor() as i64) - 0x8000;
             ((f >> 16).clamp(0, max) as u32, ((f >> 16) + 1).clamp(0, max) as u32, (f >> 12 & 15) as u64)
         }).collect())
+    }
+
+    /// The same, with no pixel before `a` or after `b`.
+    pub fn within(mut self, (a, b): (u32, u32)) -> Axis {
+        for p in &mut self.0 {
+            (p.0, p.1) = (p.0.clamp(a.min(b), b), p.1.clamp(a.min(b), b));
+        }
+        self
     }
 
     /// Each row of the place: the two rows of the picture `src`, `w` wide, and the parts of the second.

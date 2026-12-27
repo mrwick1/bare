@@ -1,13 +1,20 @@
 //! Free space that several boxes share ends on the 1/64 px grid. The numbers are those of Chrome 159.
 
-use crate::block::tests::rect;
+use bare_css::cascade::{Origin, RuleSet, UA_CSS};
 
-/// The place and the width of the items of a container.
+/// The place and the width of the items of a container at the left edge.
 fn items(style: &str, items: &[&str]) -> Vec<(f32, f32)> {
-    let inner: String = items.iter().enumerate().map(|(i, s)| format!("<i id=i{i} style='display:block;height:10px;{s}'></i>")).collect();
-    let html = format!("<div id=a style='{style}'>{inner}</div>");
-    let left = rect(&html, "", "a").x;
-    (0..items.len()).map(|i| rect(&html, "", &format!("i{i}"))).map(|r| (r.x - left, r.w)).collect()
+    places(style, items, |r| (r.x, r.w))
+}
+
+fn places(style: &str, items: &[&str], side: impl Fn(crate::fragment::Rect) -> (f32, f32)) -> Vec<(f32, f32)> {
+    let inner: String = items.iter().map(|s| format!("<i style='display:block;height:10px;{s}'></i>")).collect();
+    let mut doc = bare_html::tree::parse(&format!("<!doctype html><body style='margin:0'><div style='{style}'>{inner}</div>"));
+    let mut rules = RuleSet::new((800.0, 600.0));
+    rules.add(&mut doc, UA_CSS, Origin::UserAgent);
+    let styles = rules.compute(&doc);
+    let layout = crate::layout(&doc, &styles, (800.0, 600.0));
+    layout.fragments.iter().filter(|f| doc.element_name(f.node) == "i").map(|f| side(f.rect)).collect()
 }
 
 #[test]
@@ -32,4 +39,14 @@ fn the_space_around_items_is_cut() {
     let x = |how: &str| items(&format!("display:flex;width:777.77px;justify-content:{how}"), w).iter().map(|i| i.0).collect::<Vec<_>>();
     assert_eq!(x("space-around"), [100.453125, 322.375, 580.296875]);
     assert_eq!(x("space-evenly"), [150.6875, 322.375, 530.078125]);
+}
+
+#[test]
+fn the_lines_of_a_flex_box_share_the_height_with_no_loss() {
+    let w = &["width:60px;height:7px"; 4];
+    let y = |how: &str| places(&format!("display:flex;flex-wrap:wrap;width:100.7px;height:77.77px;align-content:{how}"), w, |r| (r.y, r.h)).iter().map(|i| i.0 * 64.0).collect::<Vec<_>>();
+    assert_eq!(y("space-between"), [0.0, 1510.0, 3019.0, 4529.0]);
+    assert_eq!(y("space-around"), [398.0, 1642.0, 2887.0, 4131.0]);
+    let grid = places("display:grid;height:77.77px;grid-auto-rows:7px;align-content:space-between", &[""; 4], |r| (r.y, r.h));
+    assert_eq!(grid.iter().map(|i| i.0 * 64.0).collect::<Vec<_>>(), [0.0, 1509.0, 3018.0, 4527.0], "a grid cuts each space");
 }

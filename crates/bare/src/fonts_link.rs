@@ -37,7 +37,7 @@ fn status_of(s: &State) -> u8 {
     match s {
         State::Unloaded => 0,
         State::Loading => LOADING,
-        State::Loaded(_) => LOADED,
+        State::Loaded(_) | State::Installed(..) => LOADED,
         State::Failed => ERROR,
     }
 }

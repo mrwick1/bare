@@ -310,6 +310,20 @@ pub fn share(px: f32, n: f32) -> f32 {
     whole(px * 64.0 / n) / 64.0
 }
 
+/// Parts of a length that go to the 1/64 px grid one after the other, as the flex layout of Chrome does it: each one is rounded, and what the
+/// rounding lost goes to the next one.
+#[derive(Default)]
+pub struct Parts(f64);
+
+impl Parts {
+    pub fn near(&mut self, px: f64) -> f32 {
+        let want = px * 64.0 + self.0;
+        let whole = (want + 0.5001).floor();
+        self.0 = want - whole;
+        (whole / 64.0) as f32
+    }
+}
+
 /// The size that the letters of a font have in Chrome: cut down to 1/100 px (`FontDescription::EffectiveFontSize`), then to 1/64 px (FreeType).
 /// `18.72` is a little less as a `f32`, so it gives 18.71.
 pub fn cut(size: f32) -> f32 {

@@ -1,4 +1,5 @@
 //! The text of `aspect-ratio` in `getComputedStyle`: `auto` with a ratio keeps its `auto`.
+use bare_js_api::Engine;
 use crate::browser::*;
 use crate::js_limits::{EvalLimits, HeapLimits};
 use bare_html::tree;

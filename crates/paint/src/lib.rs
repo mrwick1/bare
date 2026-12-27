@@ -295,7 +295,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::Layer { r, at: k } => {
                 let l = &list.layers[k as usize];
                 let tile = (((l.tile.0 as f32 * s).round() as u32).max(1), ((l.tile.1 as f32 * s).round() as u32).max(1));
-                let l = layer::Layer { tile, origin: (px(l.origin.0, s), px(l.origin.1, s)), ..l.clone() };
+                let l = layer::Layer { tile, origin: (px(l.origin.0, s), px(l.origin.1, s)), part: l.part.map(|p| layer::Part { k: p.k.map(|k| k / f64::from(s)), ..p }), ..l.clone() };
                 canvas.draw_layer(at(r), clip, off, &l, st.scaled)
             }
             Item::Gradient { r, at: k } => {

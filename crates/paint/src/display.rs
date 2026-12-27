@@ -1229,10 +1229,15 @@ impl<'a> Builder<'a> {
     }
 
     /// The layer for the picture number `id` of the style, if it has arrived and has a size to draw.
-    fn box_layer(&self, set: Pictures, props: crate::layer::Props, id: f32, area: IRect, color: u32) -> Option<crate::layer::Layer> {
-        let bitmap = self.doc.css_image(id as u32)?.clone();
-        let (tile, origin, repeat) = crate::layer::geometry(&set, props, (bitmap.0, bitmap.1), area, true)?;
-        Some(crate::layer::Layer { bitmap, tile, origin, repeat, color })
+    /// It goes into the list as a layer in the box `b` of the fragment `f`, with the picture placed in `area`.
+    fn box_layer(&mut self, line: bool, f: &Fragment, set: Pictures, props: crate::layer::Props, id: f32, area: IRect, b: IRect, color: u32) {
+        let Some(bitmap) = self.doc.css_image(id as u32) else { return };
+        let bitmap = bitmap.clone();
+        let Some((tile, origin, repeat)) = crate::layer::geometry(&set, props, (bitmap.0, bitmap.1), area, true) else { return };
+        let one = crate::layer::single(&set, props, &bitmap, (area, loose(f, area)), (b, loose(f, b)));
+        let at = self.list.layers.len() as u32;
+        self.list.layers.push(crate::layer::Layer { bitmap, tile, origin, repeat, color, part: one.map(|o| o.1) });
+        self.push(line, Item::Layer { r: one.map_or(b, |o| o.0), at });
     }
 
     /// `mask-image`: the background color of the box, through the alpha of the picture. Gives `true` when the box has a mask: then the plain
@@ -1241,13 +1246,8 @@ impl<'a> Builder<'a> {
     #[inline(never)]
     fn mask(&mut self, f: &Fragment, set: Pictures, line: bool, b: IRect, bg: u32) -> bool {
         let Value::Number(id) = set.get(Property::MaskImage) else { return false };
-        if bg >> 24 != 0
-            && f.node != self.propagated
-            && let Some(layer) = self.box_layer(set, crate::layer::MASK, id, b, bg)
-        {
-            let at = self.list.layers.len() as u32;
-            self.list.layers.push(layer);
-            self.push(line, Item::Layer { r: b, at });
+        if bg >> 24 != 0 && f.node != self.propagated {
+            self.box_layer(line, f, set, crate::layer::MASK, id, b, b, bg);
         }
         true
     }
@@ -1261,14 +1261,10 @@ impl<'a> Builder<'a> {
             Value::Grid(i) => return self.gradient(line, i, set, style, b, area, round),
             _ => return,
         };
-        if let Some(layer) = self.box_layer(set, crate::layer::BACKGROUND, id, area, 0) {
-            let at = self.list.layers.len() as u32;
-            self.list.layers.push(layer);
-            let Some(s) = round else { return self.push(line, Item::Layer { r: b, at }) };
-            self.cut(line, s);
-            self.push(line, Item::Layer { r: b, at });
-            self.uncut(line, s);
-        }
+        let Some(s) = round else { return self.box_layer(line, f, set, crate::layer::BACKGROUND, id, area, b, 0) };
+        self.cut(line, s);
+        self.box_layer(line, f, set, crate::layer::BACKGROUND, id, area, b, 0);
+        self.uncut(line, s);
     }
 
     /// The gradient `Grid::Gradient` at `i`, painted in `b` with its tiles placed in `area`.
@@ -1310,13 +1306,7 @@ impl<'a> Builder<'a> {
         let area = padding_box(&f, root_style);
         match set.get(Property::BackgroundImage) {
             Value::Grid(i) => self.gradient(false, i, set, style, view, area, None),
-            Value::Number(id) => {
-                if let Some(layer) = self.box_layer(set, crate::layer::BACKGROUND, id, area, 0) {
-                    let at = self.list.layers.len() as u32;
-                    self.list.layers.push(layer);
-                    self.push(false, Item::Layer { r: view, at });
-                }
-            }
+            Value::Number(id) => self.box_layer(false, &f, set, crate::layer::BACKGROUND, id, area, view, 0),
             _ => {}
         }
     }
@@ -1994,7 +1984,7 @@ impl<'a> Builder<'a> {
                 }
             };
             let at = self.list.layers.len() as u32;
-            self.list.layers.push(crate::layer::Layer { bitmap: b.clone(), tile: (b.0, b.1), origin: (x, y), repeat: (false, false), color: 0 });
+            self.list.layers.push(crate::layer::Layer { bitmap: b.clone(), tile: (b.0, b.1), origin: (x, y), repeat: (false, false), color: 0, part: None });
             return self.list.lines.push(Item::Layer { r: IRect { x0: x, y0: y, x1: x + w, y1: y + h }, at });
         }
         let Some((style, text)) = boxes::marker_of(&self.tree, f.node, number) else { return };
@@ -2199,6 +2189,13 @@ pub fn caret_color(style: &ComputedStyle) -> u32 {
 
 fn border_box(f: &Fragment) -> IRect {
     IRect { x0: snap(f.rect.x), y0: snap(f.rect.y), x1: snap(f.rect.x + f.rect.w), y1: snap(f.rect.y + f.rect.h) }
+}
+
+/// The box `r` of the fragment `f`, before its edges go to whole pixels: `[x0, y0, x1, y1]`.
+fn loose(f: &Fragment, r: IRect) -> [f64; 4] {
+    let off = |edge: f32| f64::from(edge) - f64::from(snap(edge));
+    let g = &f.rect;
+    [f64::from(r.x0) + off(g.x), f64::from(r.y0) + off(g.y), f64::from(r.x1) + off(g.x + g.w), f64::from(r.y1) + off(g.y + g.h)]
 }
 
 /// The box inside the borders: what `overflow` clips to.
