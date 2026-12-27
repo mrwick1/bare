@@ -272,11 +272,14 @@ impl Str {
     #[inline]
     pub fn is_two_byte(self) -> bool {
         match self.head().layout() {
-            Layout::OneByte | Layout::View => false,
             Layout::TwoByte => true,
             Layout::Rope => self.head().flags() & FLAG_WIDE != 0,
             Layout::Indirect => self.resolve().is_two_byte(),
-            Layout::Object | Layout::WeakTable | Layout::Indexed | Layout::Slots | Layout::Elements | Layout::Blob => unreachable!("a string cell has a string layout"),
+            // `OneByte`, and a view (its parent is one-byte).
+            l => {
+                debug_assert!(matches!(l, Layout::OneByte | Layout::View), "a string cell has a string layout");
+                false
+            }
         }
     }
 
@@ -553,7 +556,7 @@ impl Str {
         let mut end = n;
         for x in [b, a] {
             end -= x.len();
-            s.write_leaf(x, end);
+            s.write_leaf_of::<false>(x, end);
         }
         Ok(s)
     }
@@ -586,6 +589,12 @@ impl Str {
 
     /// Copy the units of the flat string `leaf` to unit `at` of this new flat string.
     fn write_leaf(self, leaf: Str, at: usize) {
+        self.write_leaf_of::<true>(leaf, at);
+    }
+
+    /// `VIEWS`: `leaf` may be a view. A short leaf (under [`ROPE_MIN`] units) never is, so [`Str::concat`] passes false.
+    #[inline(always)]
+    fn write_leaf_of<const VIEWS: bool>(self, leaf: Str, at: usize) {
         let wide_dst = self.head().layout() == Layout::TwoByte;
         let n = leaf.len();
         // SAFETY: `leaf` is a flat string (a view has `n` units in its parent from `start`), `self` has room for `n` units from `at`,
@@ -597,16 +606,27 @@ impl Str {
                 (false, Layout::OneByte) => ptr::copy_nonoverlapping(s, d.add(at), n),
                 (true, Layout::TwoByte) => ptr::copy_nonoverlapping(s.cast::<u16>(), d.cast::<u16>().add(at), n),
                 (true, Layout::OneByte) => (0..n).for_each(|i| d.cast::<u16>().add(at + i).write(s.add(i).read() as u16)),
-                (_, Layout::View) => {
-                    let (p, start) = leaf.view_of();
-                    let s = p.0.as_ptr().add(DATA + start);
-                    if wide_dst {
-                        (0..n).for_each(|i| d.cast::<u16>().add(at + i).write(s.add(i).read() as u16));
-                    } else {
-                        ptr::copy_nonoverlapping(s, d.add(at), n);
-                    }
-                }
+                _ if VIEWS => self.write_view(leaf, at),
                 _ => unreachable!("a flat string is never wider than the rope that holds it"),
+            }
+        }
+    }
+
+    /// [`Str::write_leaf`] for a view (the rare leaf, so the common copies stay small and inline).
+    #[cold]
+    #[inline(never)]
+    fn write_view(self, leaf: Str, at: usize) {
+        assert!(leaf.is_view(), "a flat string is never wider than the rope that holds it");
+        let (wide_dst, n) = (self.head().layout() == Layout::TwoByte, leaf.len());
+        let (p, start) = leaf.view_of();
+        // SAFETY: a view has `n` units in its parent from `start`; `self` has room for `n` units from `at`; the cells are different.
+        unsafe {
+            let d = self.0.as_ptr().add(DATA);
+            let s = p.0.as_ptr().add(DATA + start);
+            if wide_dst {
+                (0..n).for_each(|i| d.cast::<u16>().add(at + i).write(s.add(i).read() as u16));
+            } else {
+                ptr::copy_nonoverlapping(s, d.add(at), n);
             }
         }
     }
