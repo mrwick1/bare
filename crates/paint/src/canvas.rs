@@ -5,7 +5,7 @@
 //! No part here allocates for each pixel, each rectangle or each glyph. A rectangle is a `fill` of whole rows of the
 //! buffer, and a glyph is a loop over its mask.
 
-use crate::analytic::{MAX_SIDE, Seg, Whole, is_small};
+use crate::analytic::{self, MAX_SIDE, Pt, Seg, Whole, is_small};
 use crate::resize;
 use crate::round::{Round, reach};
 use crate::svg::How;
@@ -528,7 +528,7 @@ impl<'a> Canvas<'a> {
                 // The ends are longer already (`hair::caps`).
                 made = crate::stroke::along(segs, width / 2.0);
                 segs = &made;
-                how = How::Fill { evenodd: false, convex: false };
+                how = How::Fill { evenodd: false, convex: false, hull: false };
             } else if width < 1.0 {
                 color = color & 0xff_ffff | ((color >> 24) * (width * 256.0) as u32 >> 8) << 24;
             }
@@ -539,7 +539,7 @@ impl<'a> Canvas<'a> {
             How::Frame => wide.0.max(wide.1).ceil(),
             _ => 0.0,
         };
-        let shown = if how == How::Frame { &segs[..1] } else { segs };
+        let shown = if matches!(how, How::Frame | How::Fill { hull: true, .. }) { &segs[..1] } else { segs };
         let Some(b) = crate::analytic::bounds(shown).map(|b| [b[0] - edge, b[1] - edge, b[2] + edge, b[3] + edge]) else { return };
         let limit = 1.0e6;
         if !b.iter().all(|v| v.abs() < limit) || color >> 24 == 0 {
@@ -549,17 +549,23 @@ impl<'a> Canvas<'a> {
         if r.intersect(clip).intersect(self.bounds()).is_empty() {
             return;
         }
+        if let How::Fill { hull: true, .. } = how {
+            segs = &segs[1..];
+        }
         let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
         if w > MAX_SIDE || h > MAX_SIDE || w * h > 1 << 22 {
             // Too big for a mask.
             let pts = crate::stroke::flat(segs, how, wide);
             return self.fill_poly_at(&pts, (tx, ty), matches!(how, How::Fill { evenodd: true, .. }), color, clip);
         }
+        if let How::Fill { evenodd, convex, .. } = how {
+            return self.fill_curves(segs, r, (tx, ty), (evenodd, convex), color, clip);
+        }
         let mut own = shown.to_vec();
         own.iter_mut().for_each(|g| g.each(|p| *p = (p.0 - b[0], p.1 - b[1])));
         let mut mask = vec![0; w * h];
         match how {
-            How::Fill { evenodd, convex } => crate::analytic::fill_as(&own, &mut mask, w, h, Whole { h, small: is_small(w, h), convex, evenodd }),
+            How::Fill { .. } => {}
             How::Thin { .. } => crate::hair::draw(&own, &mut mask, w, h),
             How::Box | How::Frame => {
                 let (a, b) = (own[0].start(), own[0].end());
@@ -568,6 +574,56 @@ impl<'a> Canvas<'a> {
             }
         }
         self.mask((r.x0, r.y0), (w, h), &mask, color, clip);
+    }
+
+    /// Fill the outline `segs`, moved by `(tx, ty)`, whose box is `r`. Chrome draws the page in raster tiles. When the box reaches out of the clip
+    /// or out of a tile, Skia cuts the outline there, and the curves then have other line segments (`clipper.rs`).
+    fn fill_curves(&mut self, segs: &[Seg], r: IRect, (tx, ty): (i32, i32), (evenodd, convex): (bool, bool), color: u32, clip: IRect) {
+        use crate::gradient::raster_tile;
+        let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
+        let (all, vis) = (self.bounds(), r.intersect(clip).intersect(self.bounds()));
+        // The page goes on where the canvas ends.
+        let open = |at: i32, end: i32, far: i32| if at == end { far } else { at };
+        let clip = IRect { x0: open(clip.x0, all.x0, i32::MIN), y0: open(clip.y0, all.y0, i32::MIN), x1: open(clip.x1, all.x1, i32::MAX), y1: open(clip.y1, all.y1, i32::MAX) };
+        let mut whole = None;
+        let mut row = raster_tile(vis.y0 - ty);
+        while row + ty < vis.y1 {
+            let mut col = raster_tile(vis.x0 - tx);
+            while col + tx < vis.x1 {
+                let at = |x: i32, y: i32, n: i32| IRect { x0: x + tx, y0: y + ty, x1: x + n + tx, y1: y + n + ty };
+                // The page starts at 0, but what a script moved can be left of it or above it.
+                let (tile, shown) = (at(col, row, 256), at(col + 1, row + 1, 254));
+                let tile = IRect { x0: if vis.x0 < tx { i32::MIN } else { tile.x0 }, y0: if vis.y0 < ty { i32::MIN } else { tile.y0 }, ..tile }.intersect(clip);
+                let shown = IRect { x0: if col == 0 { i32::MIN } else { shown.x0 }, y0: if row == 0 { i32::MIN } else { shown.y0 }, ..shown }.intersect(clip);
+                let q = r.intersect(tile);
+                col += 254;
+                if q.is_empty() || q.intersect(shown).is_empty() {
+                    continue;
+                }
+                let place = |p: &mut Pt, q: IRect| *p = (p.0 + (tx - q.x0) as f32, p.1 + (ty - q.y0) as f32);
+                if q == r {
+                    let mask = whole.get_or_insert_with(|| {
+                        let mut own = segs.to_vec();
+                        own.iter_mut().for_each(|g| g.each(|p| place(p, r)));
+                        let mut mask = vec![0; w * h];
+                        analytic::fill_as(&own, &mut mask, w, h, Whole { h, small: is_small(w, h), convex, evenodd, points: 0 });
+                        mask
+                    });
+                    self.mask((r.x0, r.y0), (w, h), mask, color, shown);
+                    continue;
+                }
+                let convex = convex || analytic::is_convex(segs);
+                let side = |v: i32, t: i32| if v == i32::MIN || v == i32::MAX { v as f32 } else { (v - t) as f32 };
+                let mut own = crate::clipper::cut(segs, [side(tile.x0, tx), side(tile.y0, ty), side(tile.x1, tx), side(tile.y1, ty)], !convex);
+                own.iter_mut().for_each(|g| g.each(|p| place(p, q)));
+                let (qw, qh) = ((q.x1 - q.x0) as usize, (q.y1 - q.y0) as usize);
+                let mut mask = vec![0; qw * qh];
+                let points = segs.iter().map(|s| s.points().1 - 1).sum();
+                analytic::fill_as(&own, &mut mask, qw, qh, Whole { h: qh, small: is_small(w, h), convex, evenodd, points });
+                self.mask((q.x0, q.y0), (qw, qh), &mask, color, shown);
+            }
+            row += 254;
+        }
     }
 
     /// `fill_poly` of the points moved by `(tx, ty)`. Not inline: the loop that draws a display list is hot, and a page with no `<svg>` never gets here.
