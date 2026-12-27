@@ -196,6 +196,8 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
     let mut runs = Vec::<Run<'_>>::new();
     let mut before = None;
     let mut word_start = true;
+    // The last thing is in text that does not wrap (`Breaker::tied`).
+    let mut tied = false;
     let minimum = |runs: &[Run<'_>], total: f32, start: bool| {
         if BREAKS && runs.iter().any(|run| run.policy.min_content()) { breaks::minimum(runs, total, start) } else { total }
     };
@@ -213,12 +215,14 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                     policy:if BREAKS { Wrap::of(style, ws) } else { Wrap::Normal } };
                 let px = m.scale();
                 let before_node = std::mem::replace(&mut before_text, text);
-                if !flow.after_space && ws.wrap && text::breaks(before_node, text) {
-                    min = min.max(minimum(&runs, unit - opened, word_start));
+                if ws.wrap && (tied || !flow.after_space && text::breaks(before_node, text)) {
+                    min = min.max(minimum(&runs, unit - opened - tail, word_start));
+                    tail = 0.0;
                     unit = opened;
                     if BREAKS { runs.clear(); before = None; word_start = false; }
                 }
                 opened = 0.0;
+                tied = !ws.wrap;
                 for piece in text::pieces(text, ws, transform, m.face, &mut flow) {
                     match piece {
                         Piece::Word { start, end, width } | Piece::Part { start, end, width } => {
@@ -307,11 +311,15 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 line += b;
             }
             Event::Atomic(node) => {
-                min = min.max(minimum(&runs, unit, word_start));
-                unit = 0.0;
-                if BREAKS { runs.clear(); before = None; word_start = false; }
+                let wraps = tree.box_parent(node).is_none_or(|p| WhiteSpace::of(tree.style(p)).wrap);
+                if wraps || !tied {
+                    min = min.max(minimum(&runs, unit - tail, word_start));
+                    unit = 0.0;
+                    if BREAKS { runs.clear(); before = None; word_start = false; }
+                }
+                tied = !wraps;
                 let (a, b) = outer(cx, node);
-                min = min.max(a);
+                if wraps { min = min.max(a) } else { unit += a }
                 line += b;
                 (hang, tail) = (0.0, 0.0);
                 flow.after_space = false;

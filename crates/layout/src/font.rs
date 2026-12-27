@@ -23,9 +23,12 @@ use bare_css::values::{Keyword, Property, Value};
 /// A width in 1/1000 em. JS: a number, but always a whole one.
 pub type Units = u32;
 
-/// The widths of a web face or an installed face count in 1/16 of that unit: most of these fonts have 2048 units to the em, and Chrome does
+/// The widths of a web face or an installed face count in 1/256 of that unit, which is exact for 1000 and 2048 units to the em: Chrome does
 /// not round the width of a word.
-pub const FINE: Units = 16;
+pub const FINE: Units = 256;
+
+/// The x-height of Noto Sans Mono and the width of the `0` of Noto Sans, in em.
+pub(crate) const BUILT_IN_UNITS: (f32, f32) = (0.536, 0.572);
 
 /// The width of a letter of Noto Sans Mono: 0.6 em (600 of the 1000 units of the font). Also the width of a letter that Noto Sans lacks.
 pub const LETTER: Units = 600;
@@ -246,10 +249,10 @@ impl Metrics {
         move |units| units as f32 * size / em
     }
 
-    /// Half the x-height (`0.536` em in Noto Sans Mono) as Chrome keeps it: the height in 1/64 px, rounded, and halved in
+    /// Half the x-height as Chrome keeps it: the height in 1/64 px, rounded, and halved in
     /// whole 1/64 px (`vertical-align: middle`).
     pub fn half_x_height(&self) -> f32 {
-        ((round(self.size * 0.536 * 64.0) as i32) / 2) as f32 / 64.0
+        ((round(self.size * self.face.chain().and_then(web::font_units).unwrap_or(BUILT_IN_UNITS).0 * 64.0) as i32) / 2) as f32 / 64.0
     }
 
     /// The height of a line for `line-height: normal`: the ascent, the descent and the `lineGap` of a web font.

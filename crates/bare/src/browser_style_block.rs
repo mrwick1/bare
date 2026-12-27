@@ -194,6 +194,8 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
             Cqh(x) => format!("{x}cqh"),
             Cqmin(x) => format!("{x}cqmin"),
             Cqmax(x) => format!("{x}cqmax"),
+            Ex(x) => format!("{x}ex"),
+            Ch(x) => format!("{x}ch"),
             Calc(_) => return None,
         },
         Value::Color(c) if c.a == 255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),

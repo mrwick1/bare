@@ -71,6 +71,7 @@ fn set_active(on: bool) {
 pub fn install(registry: Option<Rc<Registry>>) {
     set_active(registry.as_ref().is_some_and(|r| SYSTEM.get().is_some() || !r.set.borrow().is_empty()));
     forget();
+    bare_css::values::FONT_UNITS_OF.set(|s| Face::of(s).chain().and_then(font_units).unwrap_or(font::BUILT_IN_UNITS));
     CURRENT.with_borrow_mut(|c| *c = registry);
 }
 
@@ -186,6 +187,9 @@ pub struct Instance {
     /// The average width of a letter and the width of the box that holds any glyph, in em. A text field takes its width from them.
     average: f32,
     widest: f32,
+    /// The height of the `x` and the width of the `0` in em.
+    ex: f32,
+    zero: f32,
     /// `size-adjust` as a factor: it scales the advances.
     pub adjust: f32,
     /// The variation coordinates, for paint.
@@ -540,8 +544,11 @@ impl Registry {
             let average = tt.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")).and_then(|t| Some(f32::from(i16::from_be_bytes(t.get(2..4)?.try_into().ok()?))));
             let average = average.filter(|&a| a > 0.0).unwrap_or_else(|| tt.glyph_index('x').and_then(|g| tt.glyph_hor_advance(g)).map_or(0.0, f32::from));
             let all = tt.global_bounding_box();
+            // Skia measures the `x` when the font does not give its height, and Chrome takes 0.56 of the ascent when there is no `x`.
+            let ex = tt.x_height().filter(|&x| x != 0).or_else(|| Some(tt.glyph_bounding_box(tt.glyph_index('x')?)?.y_max)).map_or(a * 0.56, f32::from);
+            let zero = tt.glyph_index('0').and_then(|g| tt.glyph_hor_advance(g)).map_or(upem / 2.0, f32::from);
             let widest = f32::from(all.x_max) - f32::from(all.x_min);
-            Some(Instance { average: em(average, None), widest: em(widest, None), tables, face, index, ascent: em(a, f.ascent), descent: em(-d, f.descent), gap: em(g, f.line_gap), adjust, coords: coords.clone(), synthetic_italic, synthetic_bold })
+            Some(Instance { average: em(average, None), widest: em(widest, None), ex: em(ex, None), zero: em(zero, None), tables, face, index, ascent: em(a, f.ascent), descent: em(-d, f.descent), gap: em(g, f.line_gap), adjust, coords: coords.clone(), synthetic_italic, synthetic_bold })
         });
         let mut insts = self.insts.borrow_mut();
         let at = made.map(|m| {
@@ -909,6 +916,12 @@ pub fn line_numbers(chain: u16) -> Option<(f32, f32, f32)> {
 #[cold]
 pub fn letter_widths(chain: u16) -> Option<(f32, f32)> {
     with(|r| r.primary(chain).map(|n| r.instance(n, |i| (i.average, i.widest)))).flatten()
+}
+
+/// The height of the `x` and the width of the `0` of the chain in em, from its first loaded face.
+#[cold]
+pub fn font_units(chain: u16) -> Option<(f32, f32)> {
+    with(|r| r.primary(chain).map(|n| r.instance(n, |i| (i.ex, i.zero)))).flatten()
 }
 
 /// Call `f` with the line numbers (`line_numbers`) of each face that draws a part of `text` and is not the one that the line numbers of the

@@ -209,6 +209,8 @@ pub(crate) struct Built {
     /// The inputs of the plan that `key` came from (`revision`, `text_revision`, length, `sheet_gen`). Equal inputs give the same plan, so the
     /// read skips the walk over the sources, the copy of the sheet text and the comparison with `key`.
     stamp: (u64, u64, usize, u64),
+    /// The face set (`web::generation`, `web::version`) that the cascades read for `ex` and `ch`.
+    fonts: (u32, u32),
 }
 
 #[derive(Default)]
@@ -903,7 +905,7 @@ impl<E: Eng> Dom<E> {
                 if rules.len() > l.max_rules {
                     return Err(self.lim("computed-rules"));
                 }
-                *cache = Some(Built { vp, key: plan.parts, inputs: plan.inputs, rules, shared: share, last: [None, None], chain: None, motion: Cell::new(None), read: None, odd: OnceCell::new(), stamp });
+                *cache = Some(Built { vp, key: plan.parts, inputs: plan.inputs, rules, shared: share, last: [None, None], chain: None, motion: Cell::new(None), read: None, odd: OnceCell::new(), stamp, fonts: (0, 0) });
                 if share {
                     rule_cache::settle();
                 }
@@ -920,6 +922,15 @@ impl<E: Eng> Dom<E> {
             built.chain = None;
             built.motion.set(None);
             built.read = None;
+        }
+        // `ex` and `ch` are sizes of the font: a face that loaded changes them.
+        if bare_css::values::FONT_UNITS.get() {
+            let fonts = (bare_layout::web::generation(), bare_layout::web::version());
+            if std::mem::replace(&mut built.fonts, fonts) != fonts {
+                built.last = [None, None];
+                built.chain = None;
+                built.read = None;
+            }
         }
         // The cascade reads only the tree, the attributes, the text, the `set_ui` and `set_states` state (they move
         // `revision`), the hover, active and focus state (`UserState::revision`) and the custom element state (`set_custom_state`

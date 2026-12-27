@@ -875,7 +875,7 @@ impl RuleSet {
 
     fn view(&self) -> Cell<calc::View> {
         let (w, h) = self.viewport;
-        Cell::new((w, h, w, h))
+        Cell::new((w, h, w, h, 0.0, 0.0))
     }
 
     /// Can a style depend on the size of a container (`@container`, `cqw`)? Then the host gives the sizes of the layout to the document
@@ -2911,14 +2911,23 @@ struct Computed {
 }
 
 impl Cx<'_> {
+    /// `ex` and `ch` are the ones of the font of `style` from now on.
+    #[cold]
+    #[inline(never)]
+    fn set_font_units(&self, style: &ComputedStyle) {
+        let (w, h, cw, ch, ..) = self.view.get();
+        let (ex, zero) = crate::values::FONT_UNITS_OF.get()(style);
+        self.view.set((w, h, cw, ch, ex, zero));
+    }
+
     /// The next style is the one of `el`.
     #[inline(always)]
     fn enter(&self, doc: &Document, el: NodeId) {
         if doc.has_containers() {
             self.boxed.set(true);
-            let (w, h, ..) = self.view.get();
+            let (w, h, _, _, ex, zero) = self.view.get();
             let (cw, ch) = crate::container::units(doc, el, (w, h));
-            self.view.set((w, h, cw, ch));
+            self.view.set((w, h, cw, ch, ex, zero));
         }
     }
 
@@ -4074,7 +4083,7 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
 
 /// A length in pixels, for a length that is not a percent. `em` is a multiple of `font_size`.
 fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
-    let (w, h, cw, ch) = cx.view.get();
+    let (w, h, cw, ch, ex, zero) = cx.view.get();
     match l {
         Length::Px(x) => x,
         Length::Em(x) => x * font_size,
@@ -4087,6 +4096,8 @@ fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
         Length::Cqh(x) => x * ch / 100.0,
         Length::Cqmin(x) => x * cw.min(ch) / 100.0,
         Length::Cqmax(x) => x * cw.max(ch) / 100.0,
+        Length::Ex(x) => x * ex * font_size,
+        Length::Ch(x) => x * zero * font_size,
         Length::Percent(x) => x,
         // Callers keep a percent as a percent, and they do the `calc()` themselves. This is not reached for them.
         Length::Calc(_) => 0.0,
@@ -4121,10 +4132,31 @@ fn cascade_key(cx: &Cx<'_>, important: bool, origin: Origin, ctx: u8, layer: Opt
         rank << 98 | tree << 96 | u128::from(layer) << 64 | u128::from(specificity) << 32 | u128::from(order)
 }
 
+/// A style with only the font of the element: `ex` and `ch` of its other properties mean this font.
+#[cold]
+#[inline(never)]
+fn own_font(winners: &[Option<Value>; Property::CORE], parent: &ComputedStyle, fs: f32, cx: &Cx<'_>) -> ComputedStyle {
+    let mut out = parent.clone();
+    out.0[Property::FontSize as usize] = Value::Length(Length::Px(fs));
+    for p in [Property::FontFamily, Property::FontWeight, Property::FontStyle] {
+        let v = match winners[p as usize] {
+            None | Some(Value::Inherit | Value::Unset) => continue,
+            Some(Value::Initial) => initial(p),
+            Some(v) => v,
+        };
+        out.0[p as usize] = resolve(p, v, &out.0, parent, fs, cx);
+    }
+    out
+}
+
 /// Make the computed style from the winning declarations and the style of the parent.
 #[inline(always)]
 fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &ComputedStyle, cx: &Cx<'_>) -> ComputedStyle {
     use Property::*;
+    let font_units = crate::values::FONT_UNITS.get();
+    if font_units {
+        cx.set_font_units(parent);
+    }
     let mut fs = font_size(winners[FontSize as usize], parent.px(FontSize), cx);
     let kind = match winners[FontSize as usize] {
         None => parent.1 & (ABSOLUTE | WORD),
@@ -4132,6 +4164,9 @@ fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &Co
     };
     if kind != ABSOLUTE && (winners[FontFamily as usize].is_some() || winners[FontSize as usize].is_some()) {
         fs = size_for_family(fs, kind, winners[FontSize as usize], winners[FontFamily as usize], parent.0[FontFamily as usize]);
+    }
+    if font_units {
+        cx.set_font_units(&own_font(winners, parent, fs, cx));
     }
     // A property with no winner keeps the initial value, or the one of the parent: only the others need a look.
     let mut out = *start();

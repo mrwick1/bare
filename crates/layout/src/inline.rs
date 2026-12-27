@@ -334,6 +334,8 @@ struct Breaker<'c, 'a, const WRAPS: bool> {
     trail: Option<(usize, u32, f32)>,
     /// The last space that collapses and does not wrap: its node, its bytes and its width. At the end of a line it goes too.
     glued: Option<(NodeId, u32, u32, f32)>,
+    /// The last thing in the line is in `white-space: nowrap`: no break before the next atomic box, unless that one is in text that wraps.
+    tied: bool,
     /// The unit that waits for the next break opportunity, and its width.
     pending: Vec<Item>,
     pending_w: f32,
@@ -546,6 +548,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         content: false,
         trail: None,
         glued: None,
+        tied: false,
         pending: Vec::new(),
         pending_w: 0.0,
         pending_wrap: false,
@@ -591,9 +594,10 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                     continue;
                 }
                 let before_node = std::mem::replace(&mut before_text, text);
-                if !flow.after_space && ws.wrap && text::breaks(before_node, text) {
+                if ws.wrap && (b.tied || !flow.after_space && text::breaks(before_node, text)) {
                     b.commit_before();
                 }
+                b.tied = !ws.wrap;
                 let wrap = if WRAPS { Wrap::of(style, ws) } else { Wrap::Normal };
                 if tree.styles.spaced() {
                     let sp = font::spacing(true, style);
@@ -666,12 +670,16 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 }
             }
             Event::Atomic(node) => {
-                b.commit();
-                let item = atomic(b.cx, node, b.width, height);
+                // A line breaks before and after the box, but not in text that does not wrap.
+                let wraps = tree.box_parent(node).is_none_or(|p| WhiteSpace::of(tree.style(p)).wrap);
+                if wraps || !b.tied { b.commit(); }
+                b.tied = !wraps;
+                let mut item = atomic(b.cx, node, b.width, height);
+                item.x += b.pending_w;
                 b.pending_w += item.w;
                 b.pending.push(Item::Atomic(Box::new(item)));
                 b.pending_content = true;
-                b.commit();
+                if wraps { b.commit(); }
                 flow.after_space = false;
                 if WRAPS { b.pending_word_start = false; }
             }
@@ -1191,7 +1199,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         if self.pending.is_empty() {
             return;
         }
-        if self.content && self.x + self.pending_w > self.avail + FIT {
+        if self.content && self.x + self.pending_w > self.avail + FIT && self.x + self.pending_w - self.glue() > self.avail + FIT {
             // Too wide, and the line has something on it: this line is done. (A unit that is too wide for an empty line
             // stays, and sticks out: `overflow-wrap: normal`.) `FIT` is for rounding: sums of `f32` are not exact.
             self.finish();
@@ -1314,6 +1322,15 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             if far.0 != f32::MIN {
                 self.reach_in(place.1, far.0, far.1, place.0, true);
             }
+        }
+    }
+
+    /// The width of the space at the end of the unit that waits, when it goes at the end of a line (`glued`).
+    #[cold]
+    fn glue(&self) -> f32 {
+        match (self.glued, self.pending.iter().rfind(|i| matches!(i, Item::Text { .. } | Item::Atomic(_)))) {
+            (Some((node, _, end, w)), Some(Item::Text { node: n, end: e, .. })) if *n == node && *e == end => w,
+            _ => 0.0,
         }
     }
 

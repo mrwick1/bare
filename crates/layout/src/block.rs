@@ -1153,7 +1153,7 @@ pub(crate) mod tests {
     /// The default font of the tests. Their expected numbers come from the box model and from a letter of 0.6 em wide (`font::LETTER`, Noto Sans
     /// Mono), so a page that sets no `font-family` gets `monospace`. The initial `font-family` is `sans-serif`: a test of proportional text
     /// uses `run_in` and `rect_in` with no default font (`font::tests`).
-    pub const MONO: &str = "html { font-family: monospace }";
+    pub const MONO: &str = "html { font-family: monospace; font-size: 16px }";
 
     pub fn run(html: &str, css: &str) -> (Document, crate::fragment::Layout) {
         run_in(html, css, MONO)

@@ -367,6 +367,9 @@ pub fn baseline(tree: &Tree, node: NodeId, content_height: f32) -> f32 {
 mod tests {
     use crate::block::tests::{rect, run};
 
+    /// The UA sheet gives a control Arial. The letters of this face are all 8 px wide.
+    const MONO: &str = "button, input, select { font-family: monospace }";
+
     fn at(html: &str, css: &str, id: &str) -> (f32, f32) {
         let r = rect(html, css, id);
         // The font size 13.3333 px makes a letter a little under 8 px. Chrome rounds to 1/64 px: compare to 0.1 px.
@@ -390,11 +393,11 @@ mod tests {
     #[test]
     fn buttons_are_as_wide_as_their_label() {
         // "Submit" is 6 letters of 8 px: 48, plus padding 12 and border 4 (border-box in Chrome too).
-        assert_eq!(at("<input id=a type=submit>", "", "a"), (64.0, 24.0));
-        assert_eq!(at("<input id=a type=button value=Go>", "", "a"), (32.0, 24.0));
-        assert_eq!(at("<input id=a type=reset>", "", "a"), (56.0, 24.0));
-        assert_eq!(at("<button id=a>Log in</button>", "", "a"), (64.0, 24.0));
-        assert_eq!(at("<button id=a style='height:60px'>x</button>", "", "a").1, 60.0);
+        assert_eq!(at("<input id=a type=submit>", MONO, "a"), (64.0, 24.0));
+        assert_eq!(at("<input id=a type=button value=Go>", MONO, "a"), (32.0, 24.0));
+        assert_eq!(at("<input id=a type=reset>", MONO, "a"), (56.0, 24.0));
+        assert_eq!(at("<button id=a>Log in</button>", MONO, "a"), (64.0, 24.0));
+        assert_eq!(at("<button id=a style='height:60px'>x</button>", MONO, "a").1, 60.0);
     }
 
     #[test]
@@ -414,10 +417,10 @@ mod tests {
     #[test]
     fn a_select_is_as_wide_as_its_widest_option() {
         // Text, then 22 px: border 2, padding 20.
-        assert_eq!(at("<select id=a><option>a</option></select>", "", "a"), (30.0, 22.0));
-        assert_eq!(at("<select id=a><option>abcdefghij</option><option>x</option></select>", "", "a"), (102.0, 22.0));
-        assert_eq!(at("<select id=a></select>", "", "a"), (22.0, 22.0));
-        assert_eq!(at("<select id=a><optgroup><option> a   b </option></optgroup></select>", "", "a"), (22.0 + 24.0, 22.0));
+        assert_eq!(at("<select id=a><option>a</option></select>", MONO, "a"), (30.0, 22.0));
+        assert_eq!(at("<select id=a><option>abcdefghij</option><option>x</option></select>", MONO, "a"), (102.0, 22.0));
+        assert_eq!(at("<select id=a></select>", MONO, "a"), (22.0, 22.0));
+        assert_eq!(at("<select id=a><optgroup><option> a   b </option></optgroup></select>", MONO, "a"), (22.0 + 24.0, 22.0));
     }
 
     #[test]

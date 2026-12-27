@@ -53,7 +53,7 @@ fn span_width(css: &str, style: &str, text: &str) -> f32 {
 
 fn lato(text: &str) -> f32 {
     let t = FaceTables::new(Arc::from(LATO), &[]).expect("a font");
-    t.unit_width(text, 0..text.len()) as f32 * 16.0 / 1000.0
+    t.unit_width(text, 0..text.len()) as f32 * 16.0 / (1000 * font::FINE) as f32
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn a_variable_face_is_measured_at_the_weight_of_the_style() {
     let at = |w: u32| span_width(css, &format!("font-family: Inter; font-weight: {w}"), "Hamburgefonstiv");
     let t = |coords: &[([u8; 4], f32)]| {
         let t = FaceTables::new(Arc::from(INTER), coords).unwrap();
-        t.unit_width("Hamburgefonstiv", 0.."Hamburgefonstiv".len()) as f32 * 16.0 / 1000.0
+        t.unit_width("Hamburgefonstiv", 0.."Hamburgefonstiv".len()) as f32 * 16.0 / (1000 * font::FINE) as f32
     };
     // The font has an `opsz` axis (14 to 32, 14 at the default): the size of 16 px is the value of the axis.
     let opsz = (*b"opsz", 16.0);

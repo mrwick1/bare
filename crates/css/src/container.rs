@@ -102,6 +102,8 @@ impl Cond {
                     Value::Number(n) => *n,
                     Value::Length(Length::Px(x)) => *x,
                     Value::Length(Length::Em(x)) => x * b.em,
+                    // Not the font of the container: half an `em`.
+                    Value::Length(Length::Ex(x) | Length::Ch(x)) => x * b.em * 0.5,
                     Value::Length(Length::Rem(x)) => x * b.rem,
                     Value::Length(_) => return None,
                 };

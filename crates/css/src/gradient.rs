@@ -90,7 +90,7 @@ impl Hash for Gradient {
 }
 
 /// The units of a `Linear`, in the order of its numbers. The percent is the last one and is not here.
-const UNITS: [fn(f32) -> Length; calc::SLOTS - 1] = [Length::Px, Length::Em, Length::Rem, Length::Vw, Length::Vh, Length::Vmin, Length::Vmax, Length::Cqw, Length::Cqh, Length::Cqmin, Length::Cqmax];
+const UNITS: [fn(f32) -> Length; calc::SLOTS - 1] = [Length::Px, Length::Em, Length::Rem, Length::Vw, Length::Vh, Length::Vmin, Length::Vmax, Length::Cqw, Length::Cqh, Length::Cqmin, Length::Cqmax, Length::Ex, Length::Ch];
 
 pub(crate) fn linear(l: Length) -> Linear {
     Linear::from_length(l)
