@@ -2351,7 +2351,7 @@ impl RuleSet {
         // The custom properties depend only on the set of the parent and on the rules that have some. Most elements of a page
         // share both (Tailwind puts 40 of them on `*`), so the set is made once for each pair. A `style=""` attribute may add some: no cache.
         let body_of = |i: u32| &self.bodies[self.entries[i as usize].body as usize];
-        let merge_key = inline.is_none().then(|| (parent.1, matched.iter().copied().filter(|&i| { let c = body_of(i).customs.get(); c.0 != c.1 }).collect::<Vec<u32>>()));
+        let merge_key = inline.is_none().then(|| (parent.custom(), matched.iter().copied().filter(|&i| { let c = body_of(i).customs.get(); c.0 != c.1 }).collect::<Vec<u32>>()));
         let merged = merge_key.as_ref().and_then(|k| cx.merges.borrow().get(k).copied());
         // The custom properties of the `style=""` attribute. They live until the end of the function, because `own` points into them.
         let mut inline_customs = Vec::new();
@@ -2436,12 +2436,12 @@ impl RuleSet {
         // The custom properties: the ones of the parent, and the ones of this element. Most elements set none, and share the set of the parent.
         let custom = if let Some(m) = merged {
             m
-        } else if own.is_empty() && !cx.customs.borrow().blocks_sharing(parent.1) {
-            parent.1
+        } else if own.is_empty() && !cx.customs.borrow().blocks_sharing(parent.custom()) {
+            parent.custom()
         } else {
             let mut sets = cx.customs.borrow_mut();
             let own: Vec<(u32, &str)> = own.iter().map(|o| (sets.name(o.0), o.2)).collect();
-            sets.merge(parent.1, &own)
+            sets.merge(parent.custom(), &own)
         };
         if let Some(k) = merge_key
             && merged.is_none()
@@ -2491,7 +2491,7 @@ impl RuleSet {
             cx.zoom_winners(&mut winners, &mut set, parent);
         }
         let mut style = compute(&winners, set, parent, cx);
-        style.1 = custom;
+        style.1 |= custom;
         // 1: a rule or the attribute has a picture declaration, and `style_of` asks `picture_pass` for the set. The style is not borrowed here.
         style.2 = u32::from(pictures != 0 || inline_core < inline_decls.len());
         // A logical property of the inline axis (`margin-inline-start`) is its physical property for `ltr`, so the first pass is the same
@@ -2511,7 +2511,7 @@ impl RuleSet {
     fn picture_pass<const PENDING: bool>(&self, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>), style: &mut ComputedStyle, parent: &ComputedStyle, cx: &Cx<'_>, input: Option<&[InputDeclaration]>) {
         #[cfg(test)]
         PICTURE_PASSES.with(|n| n.set(n.get() + 1));
-        let custom = style.1;
+        let custom = style.custom();
         let mut winners = [None::<Value>; Property::COUNT - Property::CORE];
         let mut keys = [0u128; Property::COUNT - Property::CORE];
         let rtl = style.get(Property::Direction) == Value::Keyword(Keyword::Rtl);
@@ -3278,7 +3278,7 @@ impl Styles {
 
     /// The custom properties of a style, sorted by name, with their text: `--gap`, `8px`.
     pub fn custom_properties(&self, style: &ComputedStyle) -> Vec<(&str, &str)> {
-        self.customs.pairs(style.1)
+        self.customs.pairs(style.custom())
     }
 
     /// The pixels and the percent of a `Length::Calc` of a computed style: `calc(px + percent of something)`.
@@ -3578,13 +3578,23 @@ fn show(v: Value, calcs: &[[f32; 2]], grids: &[Grid]) -> String {
 }
 
 /// The style of one element: one value for each property before `Property::CORE`, in the order of `Property::ALL`, the number of its set
-/// of custom properties, and the number of its set of picture values (0: all at the starting value, nearly every element).
+/// of custom properties (with `ABSOLUTE` and `WORD` in the top bits), and the number of its set of picture values (0: all at the starting value, nearly every element).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle(pub(crate) [Value; Property::CORE], u32, u32);
 
 const _: () = assert!(std::mem::size_of::<ComputedStyle>() == 8 * Property::CORE + 8, "a style gets one `u32` for the picture set and no more");
 
+/// What a font size comes from, here or in the ancestor that set it: a length such as `px`, which `monospace` does not change, or a word
+/// (`medium`), which has another size for `monospace`. With no bit it is a multiple of an initial size (`em`, `%`).
+const ABSOLUTE: u32 = 1 << 31;
+const WORD: u32 = 1 << 30;
+
 impl ComputedStyle {
+    /// The number of the set of custom properties.
+    fn custom(&self) -> u32 {
+        self.1 & !(ABSOLUTE | WORD)
+    }
+
     /// The style of an element that has no rule at all, and whose parent has none.
     pub fn initial() -> ComputedStyle {
         let mut values = [Value::Initial; Property::CORE];
@@ -3963,6 +3973,53 @@ fn font_size_math(i: u32, parent_size: f32, cx: &Cx<'_>) -> f32 {
     cx.expr(i).eval(&|l: &Linear| l.to_px(parent_size, cx.root_font_size, cx.view.get()) + l.pct() * parent_size / 100.0)
 }
 
+/// The sizes of the words, and the ones for `monospace` (Blink, `FontSizeFunctions`, for the initial sizes 16 and 13).
+const SIZE_WORDS: [(Keyword, f32, f32); 8] = [
+    (Keyword::XxSmall, 9.0, 9.0),
+    (Keyword::XSmall, 10.0, 10.0),
+    (Keyword::Small, 13.0, 12.0),
+    (Keyword::Medium, 16.0, 13.0),
+    (Keyword::Large, 18.0, 16.0),
+    (Keyword::XLarge, 24.0, 20.0),
+    (Keyword::XxLarge, 32.0, 26.0),
+    (Keyword::XxxLarge, 48.0, 39.0),
+];
+
+/// `ABSOLUTE`, `WORD` or 0 for a font size.
+fn size_kind(v: Value, parent: u32) -> u32 {
+    match v {
+        Value::Inherit | Value::Unset => parent & (ABSOLUTE | WORD),
+        Value::Length(Length::Em(_) | Length::Percent(_)) | Value::Keyword(Keyword::Larger | Keyword::Smaller) => parent & ABSOLUTE,
+        Value::Initial | Value::Keyword(_) => WORD,
+        _ => ABSOLUTE,
+    }
+}
+
+/// The initial size of the font is 16 px, and 13 px for `monospace`. An element that goes from one kind to the other has its size scaled by
+/// the two, as in Chrome (`FontBuilder::CheckForGenericFamilyChange`). `monospace` is a kind only when it is the whole list. `fs` is the size
+/// with no look at the family.
+#[cold]
+fn size_for_family(fs: f32, kind: u32, size: Option<Value>, family: Option<Value>, parent: Value) -> f32 {
+    let mono = |v| matches!(v, Value::Keyword(Keyword::Monospace));
+    let own = mono(match family {
+        None | Some(Value::Inherit | Value::Unset) => parent,
+        Some(v) => v,
+    });
+    // `font_size` gives the size of a word for the other families. An inherited size is the one for the family of the parent.
+    let word = matches!(size, Some(Value::Initial | Value::Keyword(_))) && kind == WORD;
+    let from = mono(parent) && !word;
+    if own == from {
+        return fs;
+    }
+    let same = |w: &&(Keyword, f32, f32)| (if from { w.2 } else { w.1 }) == fs;
+    match SIZE_WORDS.iter().find(same).filter(|_| kind == WORD) {
+        Some(w) if own => w.2,
+        Some(w) => w.1,
+        None if own => fs * 13.0 / 16.0,
+        None => fs * 16.0 / 13.0,
+    }
+}
+
 /// The font size of the element, in pixels. It is first, because `em` in the other properties needs it.
 fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
     match winner {
@@ -3970,6 +4027,7 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
         Some(Value::Initial) => 16.0,
         Some(Value::Keyword(Keyword::Larger)) => parent_size * 1.2,
         Some(Value::Keyword(Keyword::Smaller)) => parent_size / 1.2,
+        Some(Value::Keyword(k)) => SIZE_WORDS.iter().find(|w| w.0 == k).map_or(parent_size, |w| w.1),
         // `em` and `%` in `font-size` mean the font size of the parent. Not of this element: it would go in a circle.
         Some(Value::Length(Length::Em(x))) => x * parent_size,
         Some(Value::Length(Length::Percent(x))) => x * parent_size / 100.0,
@@ -4038,7 +4096,14 @@ fn cascade_key(cx: &Cx<'_>, important: bool, origin: Origin, ctx: u8, layer: Opt
 #[inline(always)]
 fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &ComputedStyle, cx: &Cx<'_>) -> ComputedStyle {
     use Property::*;
-    let fs = font_size(winners[FontSize as usize], parent.px(FontSize), cx);
+    let mut fs = font_size(winners[FontSize as usize], parent.px(FontSize), cx);
+    let kind = match winners[FontSize as usize] {
+        None => parent.1 & (ABSOLUTE | WORD),
+        Some(v) => size_kind(v, parent.1),
+    };
+    if kind != ABSOLUTE && (winners[FontFamily as usize].is_some() || winners[FontSize as usize].is_some()) {
+        fs = size_for_family(fs, kind, winners[FontSize as usize], winners[FontFamily as usize], parent.0[FontFamily as usize]);
+    }
     // A property with no winner keeps the initial value, or the one of the parent: only the others need a look.
     let mut out = *start();
     let mut inherit = INHERITED;
@@ -4102,7 +4167,7 @@ fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &Co
             };
         }
     }
-    ComputedStyle(out, 0, 0)
+    ComputedStyle(out, kind, 0)
 }
 
 /// A `min()`, `max()` or `clamp()`: the units now, the percent at layout time (unless the property takes the percent now).

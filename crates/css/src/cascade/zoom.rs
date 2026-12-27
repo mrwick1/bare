@@ -74,6 +74,8 @@ impl Cx<'_> {
                     winners[i] = Some(Value::Length(Length::Px(x * own)));
                     *set |= 1 << i;
                 }
+            } else if p == Property::FontSize && matches!(winners[i], Some(Value::Initial | Value::Keyword(Keyword::XxSmall | Keyword::XSmall | Keyword::Small | Keyword::Medium | Keyword::Large | Keyword::XLarge | Keyword::XxLarge | Keyword::XxxLarge))) {
+                winners[i] = Some(Value::Length(Length::Px(font_size(winners[i], 16.0, self) * self.zoom.get().0)));
             } else if let Some(v) = winners[i] {
                 winners[i] = Some(self.zoom_value(v, if p == Property::FontSize { own } else { 1.0 }));
             }

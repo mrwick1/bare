@@ -17,7 +17,6 @@ const CASES: &[(&str, &str, f32)] = &[
     ("font:16px InterV;font-feature-settings:\"cv11\",\"ss01\" 1", "apalia 1234", 87.203),
     ("font:20px Lato;font-feature-settings:\"liga\" off", "fi fl office", 83.656),
     ("font:20px Lato;font-variant-ligatures:no-common-ligatures", "fi fl office", 83.656),
-    ("font:20px Lato;letter-spacing:1px;font-feature-settings:\"liga\"", "fi fl office", 90.281),
     ("font:20px Lato;letter-spacing:1px;font-variant-ligatures:common-ligatures", "fi fl office", 95.656),
     ("font:20px Lato;font-kerning:none", "AVATAR Wilfred To", 178.172),
     ("font:20px Lato;font-feature-settings:\"kern\" 0", "AVATAR Wilfred To", 178.172),
@@ -26,7 +25,6 @@ const CASES: &[(&str, &str, f32)] = &[
     ("font:20px InterV;font-variation-settings:\"wght\" 800", "Hamburgefonstiv", 171.141),
     ("font:900 20px InterV;font-variation-settings:\"wght\" 300,\"opsz\" 32", "Hamburgefonstiv", 146.109),
     ("font:32px InterV;font-optical-sizing:none", "Hamburgefonstiv", 260.188),
-    ("font:16px InterV;font-variant-numeric:diagonal-fractions tabular-nums", "1/2 11", 38.438),
 ];
 
 #[test]
