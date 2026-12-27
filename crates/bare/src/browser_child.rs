@@ -1261,7 +1261,7 @@ impl<E: Eng> Dom<E> {
     /// The size of the layout box of `n` in the last layout of this page, if there is one. It never makes a layout.
     pub(crate) fn cached_box_size(&self, n: NodeId) -> Option<(f32, f32)> {
         let shared = self.geometry.shared.borrow();
-        let (_, lay) = shared.as_ref()?;
+        let lay = &shared.as_ref()?.lay;
         let r = crate::browser_geometry::border_box(&lay.layout, n)?;
         (r.w > 0.0 && r.h > 0.0).then_some((r.w, r.h))
     }
