@@ -6,7 +6,7 @@
 //! that box is taken off. Boxes in one 3D space paint in the order of the page, not by their depth.
 
 use crate::boxes::Kind;
-use crate::fragment::{Fragment, Kind as Frag, Rect, Turn};
+use crate::fragment::{Fragment, Kind as Frag, Rect, Slide, Turn};
 use crate::{Cx, Fast, block};
 use bare_css::cascade::{ComputedStyle, Pictures, Styles};
 use bare_css::grid::Grid;
@@ -19,12 +19,12 @@ use bare_css::values::{Keyword, Length, Property, Value};
 pub(crate) type Turned = Vec<(usize, Solid)>;
 
 /// Move the boxes that a transform only moves, and give the others. The places are relative to the parent fragment.
-pub(crate) fn moves(cx: &mut Cx) -> Turned {
+pub(crate) fn moves(cx: &mut Cx) -> (Turned, Vec<Slide>) {
     let zero = Value::Length(Length::Px(0.0));
     let plain = |s: &ComputedStyle| s.get(Property::TranslateX) != zero || s.get(Property::TranslateY) != zero;
-    let mut turned = Vec::new();
+    let (mut turned, mut slides) = (Vec::new(), Vec::new());
     if !cx.tree.styles.each().any(|s| plain(s) || s.has(groups::TURN)) {
-        return turned;
+        return (turned, slides);
     }
     for i in 0..cx.out.len() {
         let f = cx.out[i];
@@ -49,8 +49,11 @@ pub(crate) fn moves(cx: &mut Cx) -> Turned {
         };
         cx.out[i].rect.x += dx;
         cx.out[i].rect.y += dy;
+        if (dx.fract(), dy.fract()) != (0.0, 0.0) {
+            slides.push(Slide { frag: i as u32, dx, dy });
+        }
     }
-    turned
+    (turned, slides)
 }
 
 /// Can the place of the box in 3D count, when its own matrix only moves it: its back is hidden, or it carries the space of its children?
