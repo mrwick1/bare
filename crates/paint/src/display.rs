@@ -801,7 +801,7 @@ impl<'a> Builder<'a> {
             return None;
         }
         let (r, b) = (self.extent(i), border_box(f));
-        let solid = style.color(Property::BackgroundColor).a == 255 && r == b && radii(self.tree.styles, style, b).is_none();
+        let solid = style.color(Property::BackgroundColor).a == 255 && r == b && radii(self.tree.styles, style, f, b).is_none();
         Some(r.intersect(self.view)).filter(|r| !solid && !r.is_empty())
     }
 
@@ -934,7 +934,7 @@ impl<'a> Builder<'a> {
             }
             self.list.items.push(Item::PushClip(c));
             self.clips.push(c);
-            if let Some(sh) = radii(self.tree.styles, style, border_box(&f)) {
+            if let Some(sh) = radii(self.tree.styles, style, &f, border_box(&f)) {
                 let w = |p| style.px(p).max(0.0).floor() as i32;
                 let inner = sh.inset(w(Property::BorderTopWidth), w(Property::BorderRightWidth), w(Property::BorderBottomWidth), w(Property::BorderLeftWidth));
                 if !inner.is_square() {
@@ -1242,7 +1242,7 @@ impl<'a> Builder<'a> {
         if let Some(c) = native {
             self.native(f, b, c);
         } else {
-            let round = radii(self.tree.styles, style, b);
+            let round = radii(self.tree.styles, style, f, b);
             let bg = argb(style.color(Property::BackgroundColor));
             match set {
                 Some(set) => self.rare_decor(f, i, set, style, line, (b, round, bg)),
@@ -1499,7 +1499,7 @@ impl<'a> Builder<'a> {
         let clip = IRect { x0: if x0 < b.x0 { b.x0 } else { b.x0 - by }, y0: b.y0 - by, x1: if x1 > b.x1 { b.x1 } else { b.x1 + by }, y1: b.y1 + by };
         let (style, b) = (self.tree.style(f.node), IRect { x0, x1, ..b });
         self.push(line, Item::PushClip(clip));
-        self.shadows(line, i, style, b, radii(self.tree.styles, style, b), inset);
+        self.shadows(line, i, style, b, radii(self.tree.styles, style, f, b), inset);
         self.push(line, Item::PopClip);
     }
 
@@ -1917,7 +1917,7 @@ impl<'a> Builder<'a> {
     /// The round corners of the box, which cut its content `r`.
     fn content_round(&self, f: &Fragment, style: &ComputedStyle, r: IRect) -> Option<Shape> {
         let b = border_box(f);
-        radii(self.tree.styles, style, b).map(|s| s.inset(r.y0 - b.y0, b.x1 - r.x1, b.y1 - r.y1, r.x0 - b.x0)).filter(|s| !s.is_square())
+        radii(self.tree.styles, style, f, b).map(|s| s.inset(r.y0 - b.y0, b.x1 - r.x1, b.y1 - r.y1, r.x0 - b.x0)).filter(|s| !s.is_square())
     }
 
     /// The shapes of an `<svg>`, clipped to its content box unless `overflow` is `visible`.
@@ -2647,8 +2647,11 @@ fn edge_of(style: &ComputedStyle) -> Bleed {
     }
 }
 
-fn radii(styles: &Styles, style: &ComputedStyle, b: IRect) -> Option<Shape> {
-    let (w, h) = ((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
+/// The round corners of the box `b` of the fragment `f`. A percentage is of the size before its edges go to whole pixels.
+fn radii(styles: &Styles, style: &ComputedStyle, f: &Fragment, b: IRect) -> Option<Shape> {
+    let own = border_box(f);
+    let w = if (own.x0, own.x1) == (b.x0, b.x1) { f.rect.w } else { (b.x1 - b.x0) as f32 };
+    let h = if (own.y0, own.y1) == (b.y0, b.y1) { f.rect.h } else { (b.y1 - b.y0) as f32 };
     let corner = |p| match style.get(p) {
         // An ellipse: the radius across and the radius down.
         v @ Value::Grid(_) => match effects::atoms(styles, v) {
