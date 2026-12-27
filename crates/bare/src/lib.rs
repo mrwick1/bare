@@ -668,6 +668,8 @@ mod browser_resize_device_box_tests;
 #[cfg(test)]
 mod browser_geometry_tests;
 #[cfg(test)]
+mod browser_used_shared_tests;
+#[cfg(test)]
 mod browser_geom_tests;
 #[cfg(test)]
 mod browser_computed_tests;
