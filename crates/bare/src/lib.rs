@@ -188,6 +188,8 @@ mod browser_layout_damage_tests;
 #[cfg(test)]
 mod browser_css_five_tests;
 #[cfg(test)]
+mod browser_select_change_tests;
+#[cfg(test)]
 mod browser_idtab_tests;
 mod browser_dataset;
 mod browser_sources;
