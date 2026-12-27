@@ -237,7 +237,7 @@ impl Metrics {
         Metrics::new(style.px(Property::FontSize), Face::of(style))
     }
 
-    /// Pixels for a width in 1/1000 em. The letters have the size cut down to 1/64 px, as in Chrome.
+    /// Pixels for a width in 1/1000 em, for the size that the letters have (`cut`).
     pub fn px(&self, units: Units) -> f32 {
         self.scale()(units)
     }
@@ -245,7 +245,7 @@ impl Metrics {
     /// `px` for many pieces of text: the size is cut once.
     #[inline(always)]
     pub fn scale(&self) -> impl Fn(Units) -> f32 + Copy + use<> {
-        let (size, em) = (lu(self.size), self.face.per_em());
+        let (size, em) = (cut(self.size), self.face.per_em());
         move |units| units as f32 * size / em
     }
 
@@ -303,6 +303,12 @@ pub fn floor(x: f32) -> f32 {
 /// A length cut down to 1/64 px, as Chrome's `LayoutUnit` does for line heights and `vertical-align`.
 pub fn lu(px: f32) -> f32 {
     floor(px * 64.0) / 64.0
+}
+
+/// The size that the letters of a font have in Chrome: cut down to 1/100 px (`FontDescription::EffectiveFontSize`), then to 1/64 px (FreeType).
+/// `18.72` is a little less as a `f32`, so it gives 18.71.
+pub fn cut(size: f32) -> f32 {
+    lu(floor(size * 100.0) / 100.0)
 }
 
 /// The end of a piece of text on the 1/64 px grid: Chrome rounds the width of each text item up (`ShapeResult::SnappedWidth`).

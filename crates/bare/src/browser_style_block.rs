@@ -181,7 +181,7 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
         Value::Number(_) if property == Property::FontFamily => bare_css::families::text(*value)?,
         Value::Number(_) if let Some(t) = bare_css::rare::font_list(property, *value) => t.to_string(),
         // A negative ratio is `auto` with a ratio (see `values.rs`).
-        Value::Number(n) if property == Property::AspectRatio => format!("{}{} / 1", if *n < 0.0 { "auto " } else { "" }, n.abs()),
+        Value::Number(n) if property == Property::AspectRatio => format!("{}{} / 1", if n < 0.0 { "auto " } else { "" }, n.abs()),
         Value::Number(n) => format!("{n}"),
         Value::Length(l) => match l {
             Px(x) => format!("{x}px"),

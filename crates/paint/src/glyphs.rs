@@ -281,7 +281,7 @@ impl Glyphs {
         let none = Entry { at, w: 0, h: 0, left: 0, top: 0 };
         // A space has no outline.
         let Some(outline) = face.font.outline(GlyphId(id)) else { return none };
-        let k = bare_layout::font::lu(size) / face.font.units_per_em().unwrap_or(1000.0);
+        let k = bare_layout::font::cut(size) / face.font.units_per_em().unwrap_or(1000.0);
         let lean = if self.slant == 0 { 0.0 } else { LEAN };
         let dx = sub as f32 / SUBPIXELS;
         let mut segs = rounded(&outline.curves, (face.data, 0), id, k);
@@ -329,47 +329,23 @@ impl Glyphs {
                 pictures.push(p);
                 return Entry { at: pictures.len() as u32 - 1, w: 0, h: 1, left: 0, top: 0 };
             };
-            let k = bare_layout::font::lu(size) * inst.adjust / upem;
-            let base = rounded(&outline.curves, (bytes, inst.index), id, k);
-            // Skia grows the outline by `extra` / 2 on each side: `extra` is 1/32 of the size up to 9 px and 1/24 from 36 px. The copies
-            // of the outline that are moved by that much, and drawn over each other, make the heavier outline.
-            let r = if bold { size * (1.0 / 32.0 + (size.clamp(9.0, 36.0) - 9.0) / 27.0 * (1.0 / 24.0 - 1.0 / 32.0)) / 2.0 } else { 0.0 };
-            let d = r * 0.7;
-            let shifts: &[(f32, f32)] = if bold { &[(0.0, 0.0), (-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r), (-d, -d), (d, -d), (-d, d), (d, d)] } else { &[(0.0, 0.0)] };
+            let k = bare_layout::font::cut(size) * inst.adjust / upem;
+            let mut segs = rounded(&outline.curves, (bytes, inst.index), id, k);
             let lean = if slant { LEAN } else { 0.0 };
             let dx = sub as f32 / SUBPIXELS;
-            let copies: Vec<Vec<Seg>> = shifts.iter().map(|&(sx, sy)| {
-                let mut segs = base.clone();
-                segs.iter_mut().for_each(|s| s.each(|p| *p = (p.0 + dx + sx - p.1 * lean, p.1 + sy)));
-                segs
-            }).collect();
-            let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-            for c in &copies {
-                if let Some(c) = analytic::bounds(c) {
-                    b = [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[2]), b[3].max(c[3])];
-                }
+            segs.iter_mut().for_each(|s| s.each(|p| *p = (p.0 + dx - p.1 * lean, p.1)));
+            if bold {
+                heavier(&mut segs, size);
             }
-            if b[0] > b[2] {
-                return empty;
-            }
-            let [x0, y0, x1, y1] = b;
+            let Some([x0, y0, x1, y1]) = analytic::bounds(&segs) else { return empty };
             let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
             if w > analytic::MAX_SIDE || h > analytic::MAX_SIDE || w * h > 1 << 20 {
                 return empty;
             }
             masks.resize(masks.len() + w * h, 0);
             let mask = &mut masks[at as usize..];
-            let mut part = vec![0u8; if copies.len() > 1 { w * h } else { 0 }];
-            for mut segs in copies {
-                segs.iter_mut().for_each(|s| s.each(|p| *p = (p.0 - x0, p.1 - y0)));
-                if part.is_empty() {
-                    analytic::fill(&segs, mask, w, h);
-                } else {
-                    part.fill(0);
-                    analytic::fill(&segs, &mut part, w, h);
-                    mask.iter_mut().zip(&part).for_each(|(m, p)| *m = (*m).max(*p));
-                }
-            }
+            segs.iter_mut().for_each(|s| s.each(|p| *p = (p.0 - x0, p.1 - y0)));
+            analytic::fill(&segs, mask, w, h);
             for c in mask.iter_mut() {
                 *c = table[*c as usize];
             }
@@ -390,6 +366,25 @@ impl Glyphs {
     pub fn stats(&self) -> (usize, usize) {
         (self.entries.len(), self.masks.len())
     }
+}
+
+/// The outline of a letter with a line drawn along it, as Skia makes a letter bold: the line is 1/24 of the size wide up to 9 px, and 1/32 of it from
+/// 36 px.
+fn heavier(segs: &mut Vec<Seg>, size: f32) {
+    let wide = size * (1.0 / 24.0 + (size.clamp(9.0, 36.0) - 9.0) / 27.0 * (1.0 / 32.0 - 1.0 / 24.0));
+    let line = crate::stroke::along(segs, wide / 2.0);
+    // The line turns clockwise. The letter must turn the same way, or one takes the other away.
+    let turn: f32 = segs.iter().map(|s| (s.start(), s.end())).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
+    if turn < 0.0 {
+        segs.iter_mut().for_each(|s| {
+            *s = match *s {
+                Seg::Line(a, b) => Seg::Line(b, a),
+                Seg::Quad(a, b, c) => Seg::Quad(c, b, a),
+                Seg::Cubic(a, b, c, d) => Seg::Cubic(d, c, b, a),
+            }
+        });
+    }
+    segs.extend(line);
 }
 
 /// The curves of a glyph at `k` pixels for a font unit, with y down. Chrome gets a point from FreeType in 1/64 pixel. The end of a curve that is
@@ -475,7 +470,7 @@ pub fn gap(face: bare_layout::font::Face, c: char, size: f32, slant: bool, band:
             let g = shared();
             let (id, glyph) = g.glyph(face, c);
             let font = &g.font(id).font;
-            let k = bare_layout::font::lu(size) / font.units_per_em().unwrap_or(1000.0);
+            let k = bare_layout::font::cut(size) / font.units_per_em().unwrap_or(1000.0);
             let lean = if slant { LEAN } else { 0.0 };
             let to = |p: ab_glyph::Point| ((p.x + p.y * lean) * k, -p.y * k);
             for curve in font.outline(GlyphId(glyph))?.curves {

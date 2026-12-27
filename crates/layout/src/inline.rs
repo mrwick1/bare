@@ -583,6 +583,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
     }
     let mut flow = Flow::new();
     let mut before_text = "";
+    let mut joint = text::Joint::default();
     for event in Events::new(&tree, first, last) {
         match event {
             Event::Text(node) => {
@@ -591,6 +592,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 let (ws, transform, metrics) = (WhiteSpace::of(style), Transform::of(style), Metrics::of(style));
                 let text = tree.doc.text(span);
                 if tree.split && b.split(node, text, &mut flow) {
+                    joint.cut();
                     continue;
                 }
                 let before_node = std::mem::replace(&mut before_text, text);
@@ -598,16 +600,21 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                     b.commit_before();
                 }
                 b.tied = !ws.wrap;
+                if let Some((kern, _)) = joint.before(text, &metrics, ws, transform, &flow) {
+                    b.kern(kern);
+                }
                 let wrap = if WRAPS { Wrap::of(style, ws) } else { Wrap::Normal };
                 if tree.styles.spaced() {
                     let sp = font::spacing(true, style);
                     if sp != (0.0, 0.0) {
                         spaced_pieces(&mut b, node, text, (ws, transform, metrics), (sp, wrap), &mut flow);
+                        joint.cut();
                         continue;
                     }
                 }
                 if wrap != Wrap::Normal {
                     spaced_pieces(&mut b, node, text, (ws, transform, metrics), ((0.0, 0.0), wrap), &mut flow);
+                    joint.after(text, &metrics, ws, transform, &flow);
                     continue;
                 }
                 let px = metrics.scale();
@@ -643,14 +650,20 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                         }
                     }
                 }
+                joint.after(text, &metrics, ws, transform, &flow);
             }
             Event::Open(node) | Event::Close(node) => {
                 if matches!(event, Event::Open(_)) && tree.is_wbr(node) && WhiteSpace::of(tree.style(node)).wrap {
                     b.commit_before();
+                    joint.cut();
                 }
                 let info = inline_box(b.cx, node, b.width);
                 if info.culled {
                     continue;
+                }
+                let side = if matches!(event, Event::Open(_)) { (info.edges.0, info.margins.0) } else { (info.edges.1, info.margins.1) };
+                if side != (0.0, 0.0) || info.raised {
+                    joint.cut();
                 }
                 if matches!(event, Event::Open(_)) && b.cx.tree.position(node) == Keyword::Relative {
                     let offset = block::relative_offset(b.cx, tree.style(node), Space { width: b.width, height: None });
@@ -670,6 +683,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 }
             }
             Event::Atomic(node) => {
+                joint.cut();
                 // A line breaks before and after the box, but not in text that does not wrap.
                 let wraps = tree.box_parent(node).is_none_or(|p| WhiteSpace::of(tree.style(p)).wrap);
                 if wraps || !b.tied { b.commit(); }
@@ -684,6 +698,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 if WRAPS { b.pending_word_start = false; }
             }
             Event::Float(node) => {
+                joint.cut();
                 // Not a break opportunity: the unit that waits stays as it is.
                 let item = atomic(b.cx, node, b.width, height);
                 let left = tree.style(node).get(Property::Float) == Value::Keyword(Keyword::Left);
@@ -695,6 +710,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 }
             }
             Event::OutOfFlow(node) => {
+                joint.cut();
                 // Its static position (CSS 2.1, 10.3.7). A box that was inline before `position` made it a block sits
                 // where the line is now. One that was a block starts a line of its own: this one if it is still empty.
                 let was_inline = matches!(tree.style(node).get(Property::Display), Value::Keyword(Keyword::Inline | Keyword::InlineBlock | Keyword::InlineFlex | Keyword::InlineGrid));
@@ -709,6 +725,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 }
             }
             Event::Break(node) => {
+                joint.cut();
                 if b.cx.uncull {
                     b.add_text(node, 0, 1, 0.0);
                 }
@@ -724,6 +741,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                 if WRAPS { b.pending_word_start = true; }
             }
             Event::Block(node) => {
+                joint.cut();
                 b.commit();
                 b.end_line();
                 b.block_in_inline(node);
@@ -1091,6 +1109,24 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             al => {
                 self.aligned.push(Aligned { bottom: al == Align::Bottom, above, below, shift: 0.0 });
                 a.root = self.aligned.len() as u32 - 1;
+            }
+        }
+    }
+
+    /// The next text is `dx` closer to the last one or farther from it: the last one gets that much wider, and the ends of boxes after it move.
+    #[cold]
+    #[inline(never)]
+    fn kern(&mut self, dx: f32) {
+        if let Some(i) = self.pending.iter().rposition(|i| !matches!(i, Item::Open { .. } | Item::Close { .. })) {
+            let Item::Text { ref mut w, .. } = self.pending[i] else { return };
+            *w += dx;
+            self.pending[i + 1..].iter_mut().for_each(|i| i.shift(dx));
+            self.pending_w += dx;
+        } else if let Some(Item::Text { w, .. }) = self.line.last_mut() {
+            *w += dx;
+            self.x += dx;
+            if let Some(space) = &mut self.trail {
+                space.2 += dx;
             }
         }
     }

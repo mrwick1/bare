@@ -567,8 +567,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
             done.content
         }
     };
-    // Chrome centers the content of a `<button>` in its height.
-    if control == Some(crate::controls::Control::Button) && content_height > natural + gy {
+    // Chrome centers the content of a `<button>` in its height. The items of a grid or a flex button have that height for themselves.
+    if control == Some(crate::controls::Control::Button) && content_height > natural + gy && !matches!(style.get(Property::Display), Value::Keyword(Keyword::Grid | Keyword::InlineGrid | Keyword::Flex | Keyword::InlineFlex)) {
         let dy = (content_height - gy - natural) / 2.0;
         let mut j = fragment + 1;
         while j < cx.out.len() {

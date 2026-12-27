@@ -191,6 +191,9 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
     }
     let mut flow = Flow::new();
     let mut before_text = "";
+    // The widths at the end of the last text, before they were rounded: the next text can move that end (`Joint`).
+    let mut joint = text::Joint::default();
+    let mut loose = (0.0f32, 0.0f32);
     // The edges of the boxes that opened after the last text.
     let mut opened = 0.0f32;
     let mut runs = Vec::<Run<'_>>::new();
@@ -215,6 +218,10 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                     policy:if BREAKS { Wrap::of(style, ws) } else { Wrap::Normal } };
                 let px = m.scale();
                 let before_node = std::mem::replace(&mut before_text, text);
+                if let Some((kern, space)) = joint.before(text, &m, ws, transform, &flow) {
+                    line = font::lu_up(loose.1 + kern);
+                    if space && hang != 0.0 { hang += kern } else { unit = font::lu_up(loose.0 + kern) }
+                }
                 if ws.wrap && (tied || !flow.after_space && text::breaks(before_node, text)) {
                     min = min.max(minimum(&runs, unit - opened - tail, word_start));
                     tail = 0.0;
@@ -278,6 +285,8 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                         }
                     }
                 }
+                if spaced { joint.cut() } else { joint.after(text, &m, ws, transform, &flow) }
+                loose = (unit, line);
                 // Text ends on the 1/64 px grid.
                 (unit, line) = (font::lu_up(unit), font::lu_up(line));
             }
@@ -286,6 +295,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 if matches!(event, Event::Open(_)) && tree.is_wbr(node) && WhiteSpace::of(style).wrap {
                     min = min.max(minimum(&runs, unit - opened, word_start));
                     unit = opened;
+                    joint.cut();
                     if BREAKS { runs.clear(); before = None; word_start = false; }
                 }
                 let (border, padding) = border_padding(cx, style, 0.0);
@@ -300,17 +310,22 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 let edge = resolve(cx, style.get(m), Some(0.0)).unwrap_or(0.0) + b + p;
                 unit += edge;
                 line += edge;
+                if edge != 0.0 || !matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) {
+                    joint.cut();
+                }
                 opened = if matches!(event, Event::Open(_)) { opened + edge } else { 0.0 };
             }
             // Out of the flow: it adds nothing to the widths around it.
-            Event::OutOfFlow(_) => {}
+            Event::OutOfFlow(_) => joint.cut(),
             Event::Float(node) => {
+                joint.cut();
                 // A float is not a break opportunity. On one line it adds its width; it never fits in less than its own min.
                 let (a, b) = outer(cx, node);
                 min = min.max(a);
                 line += b;
             }
             Event::Atomic(node) => {
+                joint.cut();
                 let wraps = tree.box_parent(node).is_none_or(|p| WhiteSpace::of(tree.style(p)).wrap);
                 if wraps || !tied {
                     min = min.max(minimum(&runs, unit - tail, word_start));
@@ -325,6 +340,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 flow.after_space = false;
             }
             Event::Break(_) | Event::Block(_) => {
+                joint.cut();
                 min = min.max(minimum(&runs, unit - tail, word_start));
                 max = max.max(line - hang);
                 (unit, line, hang, tail) = (0.0, 0.0, 0.0, 0.0);

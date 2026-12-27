@@ -851,6 +851,13 @@ pub fn width_of(chain: u16, c: char) -> Units {
     width(chain, c.encode_utf8(&mut b))
 }
 
+/// How much closer (below 0) or wider the letters `a` and `b` are next to each other.
+pub fn kerning(chain: u16, a: char, b: char) -> i32 {
+    let mut both = String::with_capacity(8);
+    both.extend([a, b]);
+    width(chain, &both) as i32 - width_of(chain, a) as i32 - width_of(chain, b) as i32
+}
+
 /// The width of a space. A tab and a run of spaces count in these.
 pub fn space(chain: u16) -> Units {
     with(|r| match r.pick(chain, ' ') {

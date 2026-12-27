@@ -17,3 +17,12 @@ fn a_block_button_fits_its_content() {
     assert_eq!(width("display:block;width:200px;box-sizing:border-box"), 200.0);
     assert_eq!(width("display:block;min-width:100px;box-sizing:border-box"), 100.0);
 }
+
+#[test]
+fn a_grid_or_flex_button_places_its_items_itself() {
+    let y = |style: &str| rect(&format!("<body style='margin:0'><button style='height:60px;{style}'><i id=x></i></button>"), CSS, "x").y;
+    assert_eq!(y("display:grid;align-content:center"), 24.0);
+    assert_eq!(y("display:grid;grid-template-rows:12px 12px"), 0.0);
+    assert_eq!(y("display:flex;align-items:end"), 48.0);
+    assert_eq!(y("display:flex;flex-direction:column"), 0.0);
+}
