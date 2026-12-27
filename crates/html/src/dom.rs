@@ -461,6 +461,8 @@ pub struct Document {
     name_revision: u64,
     // Moves at every attribute write on a `link`, `style` or `base`, and every child that joins or leaves one. See `sheet_revision`.
     sheet_revision: u64,
+    // `sheet_revision` was read: until then nobody can see it move, so a page that is only built does not test each node.
+    sheet_read: std::cell::Cell<bool>,
     // Moves at every change that can alter the `id` or `name` of an element in the tree. See `name_revision`.
     tab_positive: bool,
     // Set when an attribute `tabindex` got a positive value. It never goes back. See `has_positive_tabindex`.
@@ -1084,6 +1086,7 @@ impl Document {
             text_revision: 0,
             name_revision: 0,
             sheet_revision: 0,
+            sheet_read: Default::default(),
             tab_positive: false,
             seen_names: HashSet::default(),
             shadow_of: HashMap::default(),
@@ -1185,6 +1188,7 @@ impl Document {
     /// With the list of `sheet_nodes` it tells if the style sources of the tree are the same. A change that moves `revision` only (any other
     /// element, the text of a node that is not in a `style`) leaves it alone. It only grows.
     pub fn sheet_revision(&self) -> u64 {
+        self.sheet_read.set(true);
         self.sheet_revision
     }
 
@@ -2184,7 +2188,7 @@ impl Document {
         self.places = Default::default();
         self.revision += 1;
         self.name_revision += u64::from(self.may_name(node));
-        self.sheet_revision += u64::from(self.is_sheet_el(parent));
+        self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_el(parent));
         if self.may_hold_sheet(node) {
             self.sheets_moved();
         }
@@ -2217,7 +2221,7 @@ impl Document {
         self.places = Default::default();
         self.revision += 1;
         self.name_revision += u64::from(self.may_name(node));
-        self.sheet_revision += u64::from(self.is_sheet_el(parent));
+        self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_el(parent));
         if self.may_hold_sheet(node) {
             self.sheets_moved();
         }
@@ -2643,7 +2647,7 @@ impl Document {
         self.revision += 1;
         self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
-        self.sheet_revision += u64::from(self.is_sheet_name(tag));
+        self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_name(tag));
         self.note_name(name, value);
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
@@ -2693,7 +2697,7 @@ impl Document {
         self.revision += 1;
         self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
-        self.sheet_revision += u64::from(self.is_sheet_name(tag));
+        self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_name(tag));
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
             self.class_cache.get_mut().forget(el.index());

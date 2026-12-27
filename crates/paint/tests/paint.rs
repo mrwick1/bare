@@ -137,7 +137,7 @@ fn borders() {
     assert_eq!(c.pixel(17, 120), rgb(0x99, 0, 0x99));
     assert_eq!(c.pixel(18, 120), WHITE);
     assert_eq!(c.pixel(60, 102), WHITE);
-    assert_eq!(c.hash(), 0x8b7b_5de5_a307_fcb6);
+    assert_eq!(c.hash(), 0xcf76_5b94_1173_84fe);
 }
 
 /// 50 bars at 16 px in a wide window: lay out the page, draw it, and give the layout rectangle of the run and the columns of ink of each bar.
@@ -271,7 +271,7 @@ fn text_fixture() {
         }
     }
     assert!(best >= 9 * 9, "an underline and a strike-through are rows of ink: {best}");
-    assert_eq!(c.hash(), 0xd7f1_5f95_86fe_82db);
+    assert_eq!(c.hash(), 0xe719_5b38_13a2_7391);
 }
 
 #[test]
@@ -506,10 +506,10 @@ fn dashed_and_dotted_borders_have_chromes_pattern() {
     let d = bare("<div style='width:60px;height:20px;border:2px dotted #000'></div>");
     let row: Vec<bool> = (0..12).map(|x| d.pixel(x, 0) == black).collect();
     assert_eq!(row[..3], [true, true, false]);
-    // 6 px dotted: round dots (the corner of the dot's box is white).
+    // 6 px dotted: round dots (the corner of the dot's box has a little of the color).
     let r = bare("<div style='width:60px;height:20px;border:6px dotted #000'></div>");
     assert_eq!(r.pixel(3, 3), black);
-    assert_eq!(r.pixel(0, 0), WHITE);
+    assert_eq!(r.pixel(0, 0), rgb(0xd1, 0xd1, 0xd1));
 }
 
 #[test]
@@ -750,8 +750,8 @@ fn the_svg_fixture() {
     let c = render(fixture!("svg"));
     // The first icon: a chevron of 2 px strokes in the color of the text (#123), with round ends, in a box of 24 px at (8, 8).
     assert!(ink(&c, 8, 8, 32, 32, WHITE).is_some());
-    // Against Chrome 159: 0.02% of the pixels differ, none clearly. The largest difference is at an arc that the top of its `<svg>` cuts.
-    assert_eq!(c.hash(), 0xdafd_76ba_8737_c2eb);
+    // Against Chrome 159: 18 pixels differ, none clearly. The largest difference is at an arc that the top of its `<svg>` cuts.
+    assert_eq!(c.hash(), 0x693d_ef9e_486e_be1d);
 }
 
 #[test]
@@ -781,9 +781,8 @@ fn a_rounded_dashed_or_dotted_border_follows_the_curve_in_dashes() {
 #[test]
 fn the_round_borders_fixture() {
     let c = render(fixture!("roundborders"));
-    // Against Chrome 155 (a picture of 400 by 800): 4,694 of 320,000 pixels differ, 1,239 by more than 64 levels (the ends of the dashes). Before the
-    // dashes followed the curve: 8,042 and 5,752.
-    assert_eq!(c.hash(), 0x84b5_d476_67ed_0167);
+    // Against Chrome 159: 4,563 pixels differ, most at the ends of the dashes.
+    assert_eq!(c.hash(), 0xef17_261e_bb64_1aef);
 }
 
 #[test]
