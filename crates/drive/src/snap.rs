@@ -879,10 +879,16 @@ const FOLD: usize = 8;
 /// The lines of the full outline, and the rows that each line stands for. With `fold`, a run of `FOLD` or more links that share a
 /// depth and have a row with a ref above them (its `root`) becomes one line: `links x576 (first 3: "A", "B", "C") -> snapshot root=e910`.
 /// The refs of the folded links are minted, so they stay valid. A link that changed since the last snapshot is not in a run: it shows
-/// as its own line, with its `*`.
+/// as its own line, with its `*`. A run with no `root`, or with fewer than `FOLD` links, stays in the outline row by row.
 fn outline(rows: &[Row], mark: bool, fold: bool) -> (Vec<String>, Vec<std::ops::Range<usize>>) {
-    let link = |r: &Row| r.node.is_some() && !(mark && r.changed) && r.text.split_once("] ").is_some_and(|(_, t)| t.starts_with("link"));
+    let link = |r: &Row| {
+        #[cfg(test)]
+        WORK.with(|w| w.set(w.get() + 1));
+        r.node.is_some() && !(mark && r.changed) && r.text.split_once("] ").is_some_and(|(_, t)| t.starts_with("link"))
+    };
     let (mut lines, mut spans) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
+    // The rows before `i` that no later row of their depth or lower hides: the nearest one of a lower depth than a row is the last one here.
+    let mut above: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < rows.len() {
         let mut end = i + 1;
@@ -891,19 +897,33 @@ fn outline(rows: &[Row], mark: bool, fold: bool) -> (Vec<String>, Vec<std::ops::
                 end += 1;
             }
         }
-        let root = rows[..i].iter().rev().find(|r| r.depth < rows[i].depth).and_then(|r| r.text.strip_prefix("[e")).and_then(|t| t.split(']').next());
-        if let (true, Some(root)) = (end - i >= FOLD, root) {
+        while above.last().is_some_and(|&a| {
+            #[cfg(test)]
+            WORK.with(|w| w.set(w.get() + 1));
+            rows[a].depth >= rows[i].depth
+        }) {
+            above.pop();
+        }
+        let root = (end - i >= FOLD).then(|| above.last().and_then(|&a| rows[a].text.strip_prefix("[e")).and_then(|t| t.split(']').next())).flatten();
+        if let Some(root) = root {
             let first: Vec<&str> = rows[i..i + 3].iter().map(|r| r.text.split_once(" \"").map_or("\"\"", |(_, n)| n)).collect();
             lines.push(format!("{}links x{} (first 3: {}) -> snapshot root=e{root}", indent(rows[i].depth), end - i, first.iter().map(|n| format!("\"{n}")).collect::<Vec<_>>().join(", ")));
+            spans.push(i..end);
         } else {
-            // A run with no row above it that has a ref has no `root` to open it: it stays in the outline.
-            end = i + 1;
-            lines.push(rows[i].render(mark));
+            // Every row of the run has the same `root` (the rows before it, none of a lower depth): none can be folded.
+            lines.extend(rows[i..end].iter().map(|r| r.render(mark)));
+            spans.extend((i..end).map(|j| j..j + 1));
         }
-        spans.push(i..end);
+        above.push(end - 1);
         i = end;
     }
     (lines, spans)
+}
+
+// The count of the steps of `outline`, for its test: it must grow in step with the rows.
+#[cfg(test)]
+thread_local! {
+    static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Only the changed rows, each after the rows that hold it (the nearest row of each lower depth before it): the index of each row and its line.
@@ -1769,6 +1789,10 @@ pub fn size(p: &mut Page) -> Option<(usize, usize)> {
         (d.len(), items.len())
     })
 }
+
+#[cfg(test)]
+#[path = "snap_outline_tests.rs"]
+mod outline_tests;
 
 #[cfg(test)]
 mod tests {
