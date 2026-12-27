@@ -58,10 +58,10 @@ fn a_broken_font_file_gives_fewer_points() {
     let font = include_bytes!("../../../data/fonts/NotoSans-Regular-subset.ttf");
     let id = Glyphs::new().glyph(Face::Sans, 'é').1;
     let mut all = Vec::new();
-    assert!(real_points(font, id, (0, 0), 0, &mut all).is_some());
+    assert!(real_points(font, 0, id, (0, 0), 0, &mut all).is_some());
     assert!(all.len() > 10, "a glyph of two parts: {all:?}");
     for len in (0..font.len()).step_by(97) {
-        real_points(&font[..len], id, (0, 0), 0, &mut Vec::new());
+        real_points(&font[..len], 0, id, (0, 0), 0, &mut Vec::new());
     }
-    assert!(real_points(font, u16::MAX, (0, 0), 0, &mut Vec::new()).is_none());
+    assert!(real_points(font, 0, u16::MAX, (0, 0), 0, &mut Vec::new()).is_none());
 }

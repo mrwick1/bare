@@ -209,6 +209,8 @@ pub(crate) struct Built {
     /// The inputs of the plan that `key` came from (`revision`, `text_revision`, length, `sheet_gen`). Equal inputs give the same plan, so the
     /// read skips the walk over the sources, the copy of the sheet text and the comparison with `key`.
     stamp: (u64, u64, usize, u64),
+    /// The face set (`web::generation`, `web::version`) that the cascades read for `ex` and `ch`.
+    fonts: (u32, u32),
 }
 
 #[derive(Default)]
@@ -436,8 +438,11 @@ impl Snap {
             // A number `line-height` is times the font size of the element, in pixels.
             Cv::Number(n) if p == Property::LineHeight => format!("{}px", num(n * self.style.px(Property::FontSize))),
             Cv::Number(_) if p == Property::FontFamily => bare_css::families::text(v).ok_or(NO_TEXT)?,
+            Cv::Number(_) if let Some(t) = bare_css::rare::font_list(p, v) => t.to_string(),
             Cv::Number(n) if p == Property::GridAutoFlow => flow_text(n).to_string(),
             Cv::Number(n) if matches!(p, Property::BackgroundImage | Property::MaskImage) => bare_css::urls::get(n as u32).map_or("none".to_string(), |u| format!("url(\"{u}\")")),
+            // A negative ratio is `auto` with a ratio (see `values.rs`).
+            Cv::Number(n) if p == Property::AspectRatio => format!("{}{} / 1", if n < 0.0 { "auto " } else { "" }, num(n.abs())),
             Cv::Number(n) => num(n),
             Cv::Length(Length::Px(x)) if p == Property::BackdropFilter => format!("blur({}px)", num(x)),
             Cv::Length(Length::Px(x)) => format!("{}px", num(x)),
@@ -915,7 +920,7 @@ impl<E: Eng> Dom<E> {
                 if rules.len() > l.max_rules {
                     return Err(self.lim("computed-rules"));
                 }
-                *cache = Some(Built { vp, key: plan.parts, inputs: plan.inputs, rules, shared: share, last: [None, None], chain: None, motion: Cell::new(None), read: None, odd: OnceCell::new(), stamp });
+                *cache = Some(Built { vp, key: plan.parts, inputs: plan.inputs, rules, shared: share, last: [None, None], chain: None, motion: Cell::new(None), read: None, odd: OnceCell::new(), stamp, fonts: (0, 0) });
                 if share {
                     rule_cache::settle();
                 }
@@ -932,6 +937,15 @@ impl<E: Eng> Dom<E> {
             built.chain = None;
             built.motion.set(None);
             built.read = None;
+        }
+        // `ex` and `ch` are sizes of the font: a face that loaded changes them.
+        if bare_css::values::FONT_UNITS.get() {
+            let fonts = (bare_layout::web::generation(), bare_layout::web::version());
+            if std::mem::replace(&mut built.fonts, fonts) != fonts {
+                built.last = [None, None];
+                built.chain = None;
+                built.read = None;
+            }
         }
         // The cascade reads only the tree, the attributes, the text, the `set_ui` and `set_states` state (they move
         // `revision`), the hover, active and focus state (`UserState::revision`) and the custom element state (`set_custom_state`
@@ -1048,6 +1062,26 @@ impl<E: Eng> Dom<E> {
     /// The rules that the document styles with, once it has styled (the `@font-face` rules are in them; the font loader reads them).
     pub(crate) fn font_rules(&self) -> Option<Rc<RuleSet>> {
         self.computed.cache.borrow().as_ref().map(|b| b.rules.clone())
+    }
+
+    /// The rules as the sheets are now: the rule set is built when the cache is not current (the cascade of the root element builds it).
+    pub(crate) fn font_rules_now(&self, it: &mut E::Vm) -> R<E, Option<Rc<RuleSet>>> {
+        let vp = self.plat.s.borrow().viewport;
+        let current = {
+            let doc = self.doc.borrow();
+            let stamp = (doc.revision(), doc.text_revision(), doc.len(), self.computed.sheet_gen.get());
+            self.computed.cache.borrow().as_ref().is_some_and(|b| b.vp == vp && b.stamp == stamp)
+        };
+        if !current {
+            let root = {
+                let doc = self.doc.borrow();
+                doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }))
+            };
+            if let Some(root) = root {
+                self.cascade_lazy(it, root)?;
+            }
+        }
+        Ok(self.font_rules())
     }
 
     /// How many times the rule set was built. Styles from one build can be updated with the rules of the same build only.
