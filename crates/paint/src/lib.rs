@@ -273,6 +273,36 @@ fn items(st: &mut State, canvas: &mut Canvas, list: &[Item], off: (i32, i32)) {
     }
 }
 
+/// Draw the picture of shapes `px` on the pixels `r`, as an inline `<svg>` is drawn. False: draw its bitmap.
+#[cold]
+#[inline(never)]
+fn shapes(st: &mut State, canvas: &mut Canvas, px: &bare_html::dom::Pixels, r: IRect, room: (f32, f32), clip: IRect) -> bool {
+    let (w, h) = ((r.x1 - r.x0).max(0) as u32, (r.y1 - r.y0).max(0) as u32);
+    if u64::from(w) * u64::from(h) > layer::MAX_TILE || st.slide != (0.0, 0.0) {
+        return false;
+    }
+    let clip = clip.intersect(r);
+    if clip.intersect(canvas.bounds()).is_empty() {
+        return true;
+    }
+    let Some(list) = st.scaled.list(px, (w, h), room) else { return false };
+    let State { glyphs, layers, saved, rounds, offsets, scaled, row, spare, .. } = st;
+    let mut own = State { glyphs, list: &list, clips: &mut vec![clip], layers, saved, rounds, offsets, scaled, row, spare, view: None, scale: 1.0, base: st.base, slide: (0.0, 0.0) };
+    items(&mut own, canvas, &list.items, (r.x0, r.y0));
+    true
+}
+
+/// `shapes` for a layer that shows one copy of its picture. Chrome makes a bitmap only for a copy that repeats, and for a mask.
+#[cold]
+#[inline(never)]
+fn single(st: &mut State, canvas: &mut Canvas, l: &layer::Layer, r: IRect, off: (i32, i32), clip: IRect) -> bool {
+    let (x, y) = (l.origin.0 + off.0, l.origin.1 + off.1);
+    let tile = IRect { x0: x, y0: y, x1: x + l.tile.0 as i32, y1: y + l.tile.1 as i32 };
+    let within = |a: i32, b: i32, c: i32, d: i32| a <= c && d <= b;
+    let one = (!l.repeat.0 || within(tile.x0, tile.x1, r.x0, r.x1)) && (!l.repeat.1 || within(tile.y0, tile.y1, r.y0, r.y1));
+    st.scale == 1.0 && l.color == 0 && l.part.is_none() && one && shapes(st, canvas, &l.bitmap.2, tile, (l.tile.0 as f32, l.tile.1 as f32), clip.intersect(r))
+}
+
 /// `items`. With `SCALED` false the scale is the constant 1, so each map to device pixels folds away. `SLID`: `st.slide` is not zero.
 fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32)) {
     let (list, view, s) = (st.list, st.view, if SCALED { st.scale } else { 1.0 });
@@ -320,7 +350,13 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 canvas.fill_poly_rule(&pts, evenodd, color, clip);
             }
             Item::Path { at: from, n, color, how } => canvas.draw_path(&list.segs[from as usize..(from + n) as usize], how, color, off, s, clip),
-            Item::Image { r, at: k } => canvas.draw_image(at(r), clip, &list.images[k as usize], st.scaled),
+            Item::Image { r, at: k } => {
+                let (bitmap, _, room) = &list.images[k as usize];
+                if !(bitmap.2.is_vector() && shapes(st, canvas, &bitmap.2, at(r), (room.0 * s, room.1 * s), clip)) {
+                    canvas.draw_image(at(r), clip, &list.images[k as usize], st.scaled)
+                }
+            }
+            Item::Layer { r, at: k } if list.layers[k as usize].bitmap.2.is_vector() && single(st, canvas, &list.layers[k as usize], at(r), off, clip) => {}
             Item::Layer { r, at: k } if s == 1.0 => canvas.draw_layer(at(r), clip, off, &list.layers[k as usize], st.scaled),
             Item::Layer { r, at: k } => {
                 let l = &list.layers[k as usize];

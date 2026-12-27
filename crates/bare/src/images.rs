@@ -219,8 +219,7 @@ pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &A
         let ((w, h), own) = bare_paint::svg::bitmap_size(text)?;
         // The raster waits for the first read of the pixels: a paint, a capture. The element needs the size only. So the file takes no part
         // of `BUDGET`: icons with a large natural size used it up, and later pictures of the page failed.
-        let text: std::sync::Arc<str> = text.into();
-        return Some((w, h, Pixels::vector((w, h), own, move |w, h| bare_paint::svg::bitmap_at(&text, (w, h)))));
+        return Some((w, h, Pixels::vector((w, h), own, text.into(), bare_paint::svg::bitmap_at)));
     }
     let (w, h) = bare_image::size(&bytes).ok()?;
     let need = w as usize * h as usize * 4;

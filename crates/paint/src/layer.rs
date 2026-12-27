@@ -13,6 +13,7 @@ use bare_css::cascade::Pictures;
 use bare_css::values::{Keyword, Length, Property, Value};
 use bare_html::dom::Bitmap;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The largest tile, in pixels (4 bytes each when scaled). A larger one is not drawn.
@@ -21,6 +22,8 @@ pub const MAX_TILE: u64 = 4 << 20;
 const MAX_BYTES: usize = 32 << 20;
 /// The number of pictures that the cache holds, at most.
 const MAX_ENTRIES: usize = 256;
+/// How many pictures of shapes keep their items.
+const MAX_LISTS: usize = 64;
 
 /// One image of a box.
 #[derive(Debug, Clone)]
@@ -91,13 +94,16 @@ pub(crate) fn one(image: &Bitmap, tile: (f64, f64), at: impl Fn(usize, f32) -> f
     (!own).then_some((IRect { x0: place[0], y0: place[1], x1: place[2], y1: place[3] }, part))
 }
 
-/// The pictures that were scaled, by (the pixels of the picture, width, height).
+/// The pictures that were scaled, by (the pixels of the picture, width, height, the bits of the room of a picture of shapes).
+type ListEntry = (bare_html::dom::Pixels, Option<Rc<crate::display::DisplayList>>);
 type ScaledEntry = (bare_html::dom::Pixels, Arc<[u32]>);
 
 #[derive(Default)]
 pub struct Scaled {
-    map: HashMap<(usize, u32, u32), ScaledEntry>,
+    map: HashMap<(usize, u32, u32, [u32; 2]), ScaledEntry>,
     bytes: usize,
+    /// The items of pictures of shapes, by the same key.
+    lists: HashMap<(usize, u32, u32, [u32; 2]), ListEntry>,
     /// How many pictures were scaled (not found in `map`): a test reads it.
     pub made: usize,
 }
@@ -105,11 +111,16 @@ pub struct Scaled {
 impl Scaled {
     /// The pixels of `bitmap` at `w` by `h`, premultiplied. For another size than its own: that one needs no copy.
     pub fn get(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Arc<[u32]> {
-        let key = (bitmap.2.addr(), w, h);
+        self.get_in(bitmap, w, h, (w as f32, h as f32))
+    }
+
+    /// `get` for a picture of shapes that has the `room` before its sides went to whole pixels.
+    pub fn get_in(&mut self, bitmap: &Bitmap, w: u32, h: u32, room: (f32, f32)) -> Arc<[u32]> {
+        let key = (bitmap.2.addr(), w, h, [room.0.to_bits(), room.1.to_bits()]);
         if let Some((_, px)) = self.map.get(&key) {
             return px.clone();
         }
-        let px: Arc<[u32]> = match bitmap.2.at(w, h) {
+        let px: Arc<[u32]> = match bitmap.2.at(w, h, room) {
             Some(mut px) => {
                 px.iter_mut().for_each(|p| *p = pre(*p));
                 px.into()
@@ -125,6 +136,21 @@ impl Scaled {
         // The map holds the source too: the pointer in the key stays the address of this picture and no other.
         self.map.insert(key, (bitmap.2.clone(), px.clone()));
         px
+    }
+
+    /// The items that draw the picture of shapes `px` on `w` by `h` pixels. `None`: it is not one, or its text is not an SVG file.
+    pub(crate) fn list(&mut self, px: &bare_html::dom::Pixels, (w, h): (u32, u32), room: (f32, f32)) -> Option<Rc<crate::display::DisplayList>> {
+        let text = px.text()?;
+        let key = (px.addr(), w, h, [room.0.to_bits(), room.1.to_bits()]);
+        if let Some((_, list)) = self.lists.get(&key) {
+            return list.clone();
+        }
+        if self.lists.len() >= MAX_LISTS {
+            self.lists.clear();
+        }
+        let list = crate::svg::picture(text, (w, h), room).map(Rc::new);
+        self.lists.insert(key, (px.clone(), list.clone()));
+        list
     }
 }
 

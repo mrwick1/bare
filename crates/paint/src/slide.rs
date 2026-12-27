@@ -31,7 +31,7 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, item: Item, next: Option
             canvas.draw_path(&segs, how, color, off, s, clip);
         }
         Item::Image { r, at: k } if s == 1.0 => {
-            let ((w, h, px), sharp) = &list.images[k as usize];
+            let ((w, h, px), sharp, _) = &list.images[k as usize];
             let to = at(r);
             let size = ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32);
             if *sharp || size.0 == 0 || size.1 == 0 {

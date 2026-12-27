@@ -160,7 +160,7 @@ pub struct DisplayList {
     pub segs: Vec<crate::analytic::Seg>,
     /// The pictures of `Item::Image`. They are shared with the document: the list holds a count, not a copy.
     /// True: its pixels stay sharp (`image-rendering: pixelated`).
-    pub images: Vec<(bare_html::dom::Bitmap, bool)>,
+    pub images: Vec<Picture>,
     /// The layers of `Item::Layer`.
     pub layers: Vec<crate::layer::Layer>,
     /// The gradients of `Item::Gradient`, and the colors of their stops.
@@ -241,6 +241,9 @@ pub fn argb(c: Color) -> u32 {
     (c.a as u32) << 24 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32
 }
 
+/// A picture, whether its pixels stay sharp, and the room that it has before its sides go to whole pixels.
+pub type Picture = (bare_html::dom::Bitmap, bool, (f32, f32));
+
 /// What each part of the order of painting does with a box.
 enum Layer {
     Block,
@@ -258,26 +261,24 @@ enum Layer {
 /// (`bare_layout::block::MAX_DEPTH`). It keeps the recursion of `Builder::context` small.
 const MAX_DEPTH: usize = 400;
 
-/// The image in its content box. `place` gives the offset for the room that is left across and down (`object-position`). Its sides go to
-/// the nearest pixels at the end, so that an image in the middle can be a pixel larger than its size.
-fn fitted_image(r: IRect, w: u32, h: u32, fit: Value, place: impl Fn(f32, f32) -> (f32, f32)) -> IRect {
-    if w == 0 || h == 0 { return r; }
-    let (bw, bh) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
-    let contain = (bw / w as f32).min(bh / h as f32);
+/// The image of `w` by `h` in its content box `(x, y, w, h)`, which is `r` in whole pixels, and its size. `place` gives the offset for the room that is
+/// left across and down (`object-position`). Its sides go to the nearest pixels at the end, so that an image in the middle can be a pixel larger than its size.
+fn fitted_image(r: IRect, (x, y, bw, bh): (f32, f32, f32, f32), (w, h): (f32, f32), fit: Value, place: impl Fn(f32, f32) -> (f32, f32)) -> (IRect, (f32, f32)) {
+    if w == 0.0 || h == 0.0 { return (r, (bw, bh)); }
+    let contain = (bw / w).min(bh / h);
     let scale = match fit {
         Value::Keyword(Keyword::Contain) => contain,
-        Value::Keyword(Keyword::Cover) => (bw / w as f32).max(bh / h as f32),
+        Value::Keyword(Keyword::Cover) => (bw / w).max(bh / h),
         Value::Keyword(Keyword::None) => 1.0,
         Value::Keyword(Keyword::ScaleDown) => contain.min(1.0),
-        _ => return r,
+        _ => return (r, (bw, bh)),
     };
     // Chrome keeps lengths in 1/64 pixel.
     let unit = |v: f32| (v * 64.0 + 0.01).floor() / 64.0;
-    let (w, h) = (unit(w as f32 * scale), unit(h as f32 * scale));
+    let (w, h) = (unit(w * scale), unit(h * scale));
     let (dx, dy) = place(bw - w, bh - h);
-    let side = |v: f32| (v + 0.5).floor() as i32;
-    let (dx, dy) = (unit(dx), unit(dy));
-    IRect { x0: r.x0 + side(dx), y0: r.y0 + side(dy), x1: r.x0 + side(dx + w), y1: r.y0 + side(dy + h) }
+    let (x, y) = (x + unit(dx), y + unit(dy));
+    (IRect { x0: snap(x), y0: snap(y), x1: snap(x + w), y1: snap(y + h) }, (w, h))
 }
 
 impl DisplayList {
@@ -1664,19 +1665,20 @@ impl<'a> Builder<'a> {
         if r.is_empty() || r.intersect(self.view).is_empty() {
             return;
         }
-        let at = self.list.images.len() as u32;
         let sharp = matches!(style.picture(Property::ImageRendering), Value::Keyword(Keyword::Pixelated | Keyword::CrispEdges));
-        self.list.images.push((bitmap.clone(), sharp));
         // A video keeps its aspect ratio: `object-fit: contain` is its default (HTML, the rendering section).
         let fit = match style.get(Property::ObjectFit) {
             Value::Keyword(Keyword::Fill) if video => Value::Keyword(Keyword::Contain),
             v => v,
         };
         let at_place = if style.has(groups::BOX) { style.pictures().find(Property::ObjectPosition) } else { None };
-        let fitted = fitted_image(r, bitmap.0, bitmap.1, fit, |w, h| match at_place {
+        let own = bitmap.2.own().filter(|o| o.w > 0.0 && o.h > 0.0).map_or((bitmap.0 as f32, bitmap.1 as f32), |o| (o.w, o.h));
+        let (fitted, room) = fitted_image(r, svg_area(f, style), own, fit, |w, h| match at_place {
             Some(v) => effects::placed(self.tree.styles, v, w, h),
             None => (w / 2.0, h / 2.0),
         });
+        let at = self.list.images.len() as u32;
+        self.list.images.push((bitmap.clone(), sharp, room));
         let round = self.content_round(f, style, r);
         let cut = fitted != r || round.is_some();
         if cut { self.list.items.push(Item::PushClip(r)); }
@@ -2444,11 +2446,12 @@ mod image_fit_tests {
     #[test]
     fn a_wide_image_is_centered_and_preserves_its_ratio() {
         let box_ = IRect { x0: 10, y0: 20, x1: 110, y1: 120 };
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Contain), |w, h| (w / 2.0, h / 2.0)), IRect { x0: 10, y0: 45, x1: 110, y1: 95 });
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Cover), |w, h| (w / 2.0, h / 2.0)), IRect { x0: -40, y0: 20, x1: 160, y1: 120 });
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Fill), |w, h| (w / 2.0, h / 2.0)), box_);
-        assert_eq!(fitted_image(box_, 20, 10, Value::Keyword(Keyword::ScaleDown), |w, h| (w / 2.0, h / 2.0)), IRect { x0: 50, y0: 65, x1: 70, y1: 75 });
+        let fitted = |r: IRect, size, fit| fitted_image(r, (r.x0 as f32, r.y0 as f32, (r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32), size, fit, |w, h| (w / 2.0, h / 2.0)).0;
+        assert_eq!(fitted(box_, (200.0, 100.0), Value::Keyword(Keyword::Contain)), IRect { x0: 10, y0: 45, x1: 110, y1: 95 });
+        assert_eq!(fitted(box_, (200.0, 100.0), Value::Keyword(Keyword::Cover)), IRect { x0: -40, y0: 20, x1: 160, y1: 120 });
+        assert_eq!(fitted(box_, (200.0, 100.0), Value::Keyword(Keyword::Fill)), box_);
+        assert_eq!(fitted(box_, (20.0, 10.0), Value::Keyword(Keyword::ScaleDown)), IRect { x0: 50, y0: 65, x1: 70, y1: 75 });
         // 700 x 513.37 at -106.69 in Chrome: from -107 to 407.
-        assert_eq!(fitted_image(IRect { x0: 0, y0: 0, x1: 700, y1: 300 }, 1024, 751, Value::Keyword(Keyword::Cover), |w, h| (w / 2.0, h / 2.0)), IRect { x0: 0, y0: -107, x1: 700, y1: 407 });
+        assert_eq!(fitted(IRect { x0: 0, y0: 0, x1: 700, y1: 300 }, (1024.0, 751.0), Value::Keyword(Keyword::Cover)), IRect { x0: 0, y0: -107, x1: 700, y1: 407 });
     }
 }

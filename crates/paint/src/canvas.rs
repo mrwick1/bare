@@ -469,11 +469,13 @@ impl<'a> Canvas<'a> {
     /// Draw the picture scaled to fill `r`, inside `clip`. `sharp`: the nearest pixel of the picture for each pixel of the canvas, else as `resize`.
     /// Not inline: the loop that draws a display list is hot, and a page with no picture never gets here.
     #[inline(never)]
-    pub(crate) fn draw_image(&mut self, r: IRect, clip: IRect, (bitmap, sharp): &(bare_html::dom::Bitmap, bool), scaled: &mut crate::layer::Scaled) {
+    pub(crate) fn draw_image(&mut self, r: IRect, clip: IRect, (bitmap, sharp, room): &crate::display::Picture, scaled: &mut crate::layer::Scaled) {
         let (sw, sh, px) = bitmap;
         let vis = r.intersect(clip).intersect(self.bounds());
         let (dw, dh) = ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32);
-        let own = (dw, dh) == (*sw, *sh);
+        // Shapes keep the size that their room gives. Other pictures stretch.
+        let room = if px.is_vector() { *room } else { (dw as f32, dh as f32) };
+        let own = (dw, dh) == (*sw, *sh) && room == (dw as f32, dh as f32);
         let shapes = !own && px.is_vector() && u64::from(dw) * u64::from(dh) <= crate::layer::MAX_TILE;
         if vis.is_empty() || !shapes && px.len() != *sw as usize * *sh as usize {
             return;
@@ -491,7 +493,7 @@ impl<'a> Canvas<'a> {
             }
         } else if own || shapes || resize::level((*sw, *sh), (dw, dh)) > 0 {
             // The picture as it is, or a smaller one, or shapes at this size: that one is kept, for the next frame.
-            let small = (!own).then(|| scaled.get(bitmap, dw, dh));
+            let small = (!own).then(|| scaled.get_in(bitmap, dw, dh, room));
             for (y, row) in (y0..y1).zip(rows) {
                 let from = y as usize * dw as usize + x0 as usize;
                 match &small {
