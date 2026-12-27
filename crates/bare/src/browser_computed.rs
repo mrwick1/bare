@@ -524,6 +524,19 @@ fn shadows_text(list: &[bare_css::grid::Shadow], current: bare_css::color::Color
     list.iter().map(text).collect::<Vec<_>>().join(", ")
 }
 
+#[cfg(test)]
+impl<E: Eng> Dom<E> {
+    /// Forget the cascade and the layout of the reads: the next read makes both from nothing. For a test that compares a kept layout with a new one.
+    pub(crate) fn forget_reads(&self) {
+        self.geometry.shared.borrow_mut().take();
+        if let Some(b) = self.computed.cache.borrow_mut().as_mut() {
+            b.last = [None, None];
+            b.chain = None;
+            b.read = None;
+        }
+    }
+}
+
 impl<E: Eng> Dom<E> {
     pub(crate) fn gate(what: &'static str) -> Fault<E> {
         Fault::Unsupported(what)

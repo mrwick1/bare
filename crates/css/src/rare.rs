@@ -1804,12 +1804,17 @@ pub fn initial_text(p: Property) -> Option<&'static str> {
     spec(p).map(|s| s.initial)
 }
 
-/// Does only paint read the picture property `p`?
-pub(crate) fn paint_only(p: Property) -> bool {
+/// Does only paint read the picture property `p`? The rule is closed: a property that is not named here and has no `paint` flag
+/// in `SPECS` makes a layout. An inline box that has no paint is left out of its line (`layout::inline::decorated`): on a `display: inline`
+/// element (`inline`) the properties that make it count as painted also make a layout.
+pub(crate) fn paint_only(p: Property, inline: bool) -> bool {
+    use Property::*;
+    if inline && matches!(p, BoxShadow | OutlineStyle | BackgroundImage | MaskImage | Filter | BackdropFilter | ClipPath | MixBlendMode | Isolation | AnchorName) {
+        return false;
+    }
     match spec(p) {
         Some(s) => s.paint,
-        // A scrollbar takes room.
-        None => !matches!(p, Property::ScrollbarWidth | Property::LineClamp | Property::TransformOrigin),
+        None => matches!(p, BackgroundSizeX | BackgroundSizeY | BackgroundPositionX | BackgroundPositionY | BackgroundRepeat | BackgroundImage | MaskImage | MaskSizeX | MaskSizeY | MaskPositionX | MaskPositionY | MaskRepeat | BackdropFilter | BoxShadow | Isolation | StrokeDasharray | StrokeDashoffset),
     }
 }
 

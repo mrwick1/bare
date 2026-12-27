@@ -117,7 +117,7 @@ pub(crate) struct Shared {
 impl Shared {
     pub(crate) fn is(&self, k: &SharedKey) -> bool {
         let (a, b) = (&self.key, k);
-        (a.0, a.3, a.4, a.5, a.6) == (b.0, b.3, b.4, b.5, b.6) && if self.attrs { a.1 == b.1 } else { a.2 == b.2 }
+        (a.0, a.2, a.3, a.4, a.5, a.6) == (b.0, b.2, b.3, b.4, b.5, b.6) && (!self.attrs || a.1 == b.1)
     }
 }
 

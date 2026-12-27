@@ -436,6 +436,8 @@ pub struct Document {
     animations: u64,
     // The attribute changes counted in `revision` that layout reads only through the styles. See `layout_revision`.
     quiet: u64,
+    // How many CSS pictures arrived (`set_css_image`): part of `layout_revision`.
+    pictures: u64,
     // Moves at every change that can alter a tree query: a node joins or leaves the tree, an attribute is set or removed, an
     // element gets a namespace. See `revision`.
     text_revision: u64,
@@ -1007,6 +1009,7 @@ impl Document {
             ui_revision: 0,
             images: HashMap::default(),
             css_images: HashMap::default(),
+            pictures: 0,
             containers: None,
             animated: None,
             fitted: RefCell::new(None),
@@ -1048,7 +1051,7 @@ impl Document {
     /// `style`, `title`, `role` and `tabindex` of an HTML element. A host that keeps a layout looks at the styles too: such a change moves a size only
     /// when the styles say so. Any other change of the tree, an attribute or a text moves it as `style_revision` does.
     pub fn layout_revision(&self) -> u64 {
-        self.revision - self.quiet + self.animations
+        self.revision - self.quiet + self.animations + self.pictures
     }
 
     /// Can layout read the attribute `name` of `el` only through the styles (never by itself, as it reads `width` of an `img`)? The list is short on
@@ -1303,10 +1306,11 @@ impl Document {
         self.images.get(&(el.index() as u32))
     }
 
-    /// Give the picture of address number `id` to the styles that name it. Layout does not read it, so the document logs no change: the host
-    /// builds the display list again.
+    /// Give the picture of address number `id` to the styles that name it. Paint reads it, and layout reads the size of a `list-style-image`
+    /// (`layout::boxes::marker_image`): it moves `layout_revision` only. The host builds the display list again.
     pub fn set_css_image(&mut self, id: u32, image: Bitmap) {
         self.css_images.insert(id, image);
+        self.pictures += 1;
     }
 
     /// The picture of address number `id`, see `set_css_image`.

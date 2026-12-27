@@ -3448,7 +3448,8 @@ impl Styles {
         let (p, q) = (self.styles[a as usize].2, new.styles[b as usize].2);
         // A list in a set (a gradient, shadows) is a number, so two cascades can give one number to two lists: a set is compared also when the
         // number is the same.
-        let mut out = if p != 0 || q != 0 { self.pictures_differ(p, new, q) } else { Change::Same };
+        let inline = y[Property::Display as usize] == Value::Keyword(Keyword::Inline);
+        let mut out = if p != 0 || q != 0 { self.pictures_differ(p, new, q, inline) } else { Change::Same };
         if out == Change::Layout {
             return out;
         }
@@ -3472,7 +3473,7 @@ impl Styles {
     /// How the picture set `q` of `new` differs from the set `p` of these styles.
     #[cold]
     #[inline(never)]
-    fn pictures_differ(&self, p: u32, new: &Styles, q: u32) -> Change {
+    fn pictures_differ(&self, p: u32, new: &Styles, q: u32, inline: bool) -> Change {
         let (a, b) = (pictures_of(p), pictures_of(q));
         let mut out = Change::Same;
         for &(property, _) in a.0.iter().chain(b.0) {
@@ -3481,7 +3482,7 @@ impl Styles {
                 (u, v) => u == v,
             };
             if !same {
-                if !crate::rare::paint_only(property) {
+                if !crate::rare::paint_only(property, inline) {
                     return Change::Layout;
                 }
                 out = Change::Paint;
@@ -3544,8 +3545,10 @@ impl Change {
     pub fn paint_only(p: Property, a: Value, b: Value, display: Value) -> bool {
         use Property::*;
         match p {
-            TextColor | BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor | TextDecoration | Opacity | ZIndex | Visibility | PointerEvents | Cursor | Fill | Stroke
+            TextColor | BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor | TextDecoration | ZIndex | Visibility | PointerEvents | Cursor | Fill | Stroke
             | BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius => true,
+            // Inline layout leaves a box out of its line when it has no paint: an opacity below 1 counts as paint.
+            Opacity => display != Value::Keyword(Keyword::Inline) || matches!((a, b), (Value::Number(x), Value::Number(y)) if (x < 1.0) == (y < 1.0)),
             BackgroundColor => display != Value::Keyword(Keyword::Inline) || matches!((a, b), (Value::Color(x), Value::Color(y)) if (x.a == 0) == (y.a == 0)),
             _ => false,
         }
