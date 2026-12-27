@@ -1940,12 +1940,6 @@ impl<'a> Builder<'a> {
         if cut { list.items.push(Item::PopClip); }
     }
 
-    fn stroke(&mut self, points: &[(f32, f32)], width: f32, color: u32) {
-        let at = self.list.points.len() as u32;
-        self.list.points.extend_from_slice(points);
-        self.list.items.push(Item::Stroke { at, n: points.len() as u32, width, color });
-    }
-
     /// The mark of `resize` in the corner of the padding box `r`: two slanted lines, dark with a light edge.
     #[cold]
     fn grip(&mut self, r: IRect) {
@@ -1968,10 +1962,8 @@ impl<'a> Builder<'a> {
             None => a.checked.is_some_and(|at| self.doc.attr(f.node, at).is_some()),
         };
         let off = bare_css::form::disabled(self.doc, f.node) == Some(true);
-        // A disabled control has a light layer under its colors (`PaintLightenLayer`).
         let gray = if off { 0x4d76_7676 } else { 0xff76_7676 };
         let white = if off { 0x99ff_ffff } else { 0xffff_ffff };
-        const LIGHTEN: u32 = 0x33a9_a9a9;
         // `accent-color`, and the color of the mark on it: white, or dark gray where white is hard to see.
         let accent = match self.tree.style(f.node).pictures().find(Property::AccentColor) {
             Some(Value::Color(a)) if checked => a,
@@ -2004,18 +1996,11 @@ impl<'a> Builder<'a> {
                 self.rect(false, e[0], gray);
                 self.rect(false, e[1], gray);
             }
-            Control::Label | Control::Button => {
-                let s = Shape::new(b, [2.5; 8]);
-                if off {
-                    self.fill(false, Shape { under: [0.5; 4], ..s }, LIGHTEN);
-                }
-                self.fill(false, Shape { under: [0.5; 4], ..s }, if off { 0x4def_efef } else { 0xffef_efef });
-                self.ring(s, 1, gray);
-            }
+            Control::Label | Control::Button => self.face(b, off),
             // The button is drawn with the text (`file_input`), also when the page styles the box.
             Control::File => {}
             Control::Check { radio: false } => {
-                self.under(Shape::new(square, [2.2; 8]), off.then_some(LIGHTEN), white);
+                self.under(Shape::new(square, [2.2; 8]), 0.2, off, white);
                 if checked {
                     self.fill(false, Shape::new(square, [2.0; 8]), blue);
                     self.pen(&[(x + 0.2 * k, y + 0.5 * k), (x + 0.4 * k, y + 0.7 * k), (x + k - 0.2 * k, y + 0.2 * k)], 0.16 * k, light);
@@ -2025,7 +2010,7 @@ impl<'a> Builder<'a> {
             }
             Control::Check { radio: true } => {
                 let s = Shape::new(square, [k / 2.0; 8]);
-                self.under(s, off.then_some(LIGHTEN), white);
+                self.under(s, 0.2, off, white);
                 self.ring(s, 1, if checked { blue } else { gray });
                 if checked {
                     self.fill(false, Shape { under: [0.2 * k; 4], ..s }, blue);
@@ -2034,10 +2019,18 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The background of a check box or a radio button: a little smaller than its border, so that no edge shows around it.
-    fn under(&mut self, s: Shape, lighten: Option<u32>, color: u32) {
-        for color in lighten.into_iter().chain([color]) {
-            self.fill(false, Shape { under: [0.2; 4], ..s }, color);
+    /// The box of a button.
+    fn face(&mut self, b: IRect, off: bool) {
+        let s = Shape::new(b, [2.5; 8]);
+        self.under(s, 0.5, off, if off { 0x4def_efef } else { 0xffef_efef });
+        self.ring(s, 1, if off { 0x4d76_7676 } else { 0xff76_7676 });
+    }
+
+    /// The background of a control, `by` smaller than its border at each side, so that no edge shows around the border.
+    fn under(&mut self, s: Shape, by: f32, off: bool, color: u32) {
+        // A disabled control has a light layer under its colors (`PaintLightenLayer`).
+        for color in off.then_some(LIGHTEN).into_iter().chain([color]) {
+            self.fill(false, Shape { under: [by; 4], ..s }, color);
         }
     }
 
@@ -2154,7 +2147,8 @@ impl<'a> Builder<'a> {
         // The line is as wide as the letters: the label of a button is in the middle.
         let width = controls::text_width(&m, &value);
         let x = f.rect.x + l + match c {
-            Control::Label => ((w - width) / 2.0).max(0.0),
+            // The width goes up to 1/64 px, and the half of the room is cut to 1/64 px.
+            Control::Label => bare_layout::font::lu(((w - bare_layout::font::lu_up(width)) / 2.0).max(0.0)),
             Control::Select if style.get(Property::Direction) == Value::Keyword(Keyword::Rtl) => (w - width).max(0.0),
             _ => 0.0,
         };
@@ -2182,9 +2176,7 @@ impl<'a> Builder<'a> {
         let x = content.x0 as f32;
         let face = IRect { x0: content.x0, y0: snap(top), x1: snap(x + button), y1: snap(top + tall) }.intersect(content);
         self.list.items.push(Item::PushClip(content));
-        let s = Shape::new(face, [2.9; 8]);
-        self.fill(false, s, 0xffef_efef);
-        self.ring(s, 1, 0xff76_7676);
+        self.face(face, bare_css::form::disabled(self.doc, f.node) == Some(true));
         let color = argb(style.color(Property::TextColor));
         if color >> 24 != 0 {
             let baseline = snap(content.y0 as f32 + controls::baseline(&self.tree, f.node, h));
@@ -2628,6 +2620,9 @@ pub(crate) fn svg_drawn(f: &Fragment, style: &ComputedStyle) -> (f32, f32, f32, 
     let (x, y, w, h) = svg_area(f, style);
     (x - f.rect.x + snap(f.rect.x) as f32, y - f.rect.y + snap(f.rect.y) as f32, w, h)
 }
+
+/// The layer under the colors of a disabled control.
+const LIGHTEN: u32 = 0x33a9_a9a9;
 
 /// Has the control the look of the UA style sheet (border, background), so that Chrome draws it with its own theme? A style
 /// of the page (`border`, `background`, `appearance: none`) turns the theme off, and the box is then the one of CSS.

@@ -4135,8 +4135,9 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
     match winner {
         None | Some(Value::Inherit | Value::Unset) => parent_size,
         Some(Value::Initial) => 16.0,
-        Some(Value::Keyword(Keyword::Larger)) => parent_size * 1.2,
-        Some(Value::Keyword(Keyword::Smaller)) => parent_size / 1.2,
+        // Chrome multiplies in 64 bits: 14.4 px gets 12 px, and not a little less.
+        Some(Value::Keyword(Keyword::Larger)) => (f64::from(parent_size) * 1.2) as f32,
+        Some(Value::Keyword(Keyword::Smaller)) => (f64::from(parent_size) / 1.2) as f32,
         Some(Value::Keyword(k)) => SIZE_WORDS.iter().find(|w| w.0 == k).map_or(parent_size, |w| w.1),
         // `em` and `%` in `font-size` mean the font size of the parent. Not of this element: it would go in a circle.
         Some(Value::Length(Length::Em(x))) => x * parent_size,
