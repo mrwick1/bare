@@ -155,45 +155,67 @@ fn reload_goes_to_the_network_and_refreshes_the_stored_reply() {
 }
 
 #[test]
-fn no_cache_asks_the_server_with_the_validator_and_the_page_sees_a_200() {
-    let (url, seen) = server(|head, _| {
-        if head.to_ascii_lowercase().contains("if-none-match: \"v1\"") {
-            (b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\n\r\n".to_vec(), false)
+fn no_cache_and_a_stale_reply_send_the_request_whole_and_the_new_reply_is_stored() {
+    // The server answers a conditional request with 304 and any other with 200: the client never asks conditionally, so the page and the
+    // records always show a 200 from the wire.
+    let (url, seen) = server(|head, n| {
+        if head.to_ascii_lowercase().contains("if-none-match") {
+            (b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n".to_vec(), false)
         } else {
-            (reply("Cache-Control: max-age=3600\r\nETag: \"v1\"\r\n", "stored body"), false)
+            (reply("Cache-Control: max-age=3600\r\nETag: \"v1\"\r\n", &format!("body {n}")), false)
         }
     });
     let mut c = Client::new();
-    assert_eq!(text(ask(&mut c, &url, &[], CacheMode::Default)), "stored body");
-    let r = ask(&mut c, &url, &[], CacheMode::NoCache).unwrap();
-    assert_eq!((r.status, r.body.as_slice()), (200, &b"stored body"[..]));
+    assert_eq!(text(ask(&mut c, &url, &[], CacheMode::Default)), "body 0");
+    assert_eq!(text(ask(&mut c, &url, &[], CacheMode::NoCache)), "body 1");
+    assert_eq!(text(ask(&mut c, &url, &[], CacheMode::Default)), "body 1");
     assert_eq!(hits(&seen), 2);
-    // The 304 made the reply fresh again.
-    ask(&mut c, &url, &[], CacheMode::Default).unwrap();
-    assert_eq!(hits(&seen), 2);
-    // No validator: a plain request.
-    let (url, seen) = fixed(FRESH, "x");
-    let mut c = Client::new();
-    ask(&mut c, &url, &[], CacheMode::Default).unwrap();
-    ask(&mut c, &url, &[], CacheMode::NoCache).unwrap();
-    assert!(!seen.lock().unwrap()[1].to_ascii_lowercase().contains("if-none-match"));
-    assert_eq!(hits(&seen), 2);
+    assert!(seen.lock().unwrap().iter().all(|h| !h.to_ascii_lowercase().contains("if-none-match")));
 }
 
 #[test]
-fn a_stale_reply_with_a_validator_is_revalidated_and_a_changed_one_replaces_it() {
-    let (url, seen) = server(|head, n| {
-        if n == 1 && head.to_ascii_lowercase().contains("if-none-match") {
-            (reply("Cache-Control: max-age=3600\r\nETag: \"v2\"\r\n", "v2 body"), false)
-        } else {
-            (reply("Cache-Control: max-age=0\r\nETag: \"v1\"\r\n", "v1 body"), false)
-        }
-    });
+fn a_stale_reply_with_a_validator_is_fetched_again_and_a_changed_one_replaces_it() {
+    let (url, seen) = server(|_, n| (reply(if n < 2 { "Cache-Control: max-age=0\r\nETag: \"v1\"\r\n" } else { "Cache-Control: max-age=3600\r\nETag: \"v2\"\r\n" }, &format!("body {n}")), false));
     let mut c = Client::new();
-    assert_eq!(text(ask(&mut c, &url, &[], CacheMode::Default)), "v1 body");
-    assert_eq!(text(ask(&mut c, &url, &[], CacheMode::Default)), "v2 body");
-    assert_eq!(text(ask(&mut c, &url, &[], CacheMode::Default)), "v2 body");
-    assert_eq!(hits(&seen), 2);
+    assert_eq!(text(ask(&mut c, &url, &[], CacheMode::Default)), "body 0");
+    assert_eq!(text(ask(&mut c, &url, &[], CacheMode::Default)), "body 1");
+    assert_eq!(text(ask(&mut c, &url, &[], CacheMode::Default)), "body 2");
+    assert_eq!(text(ask(&mut c, &url, &[], CacheMode::Default)), "body 2");
+    assert_eq!(hits(&seen), 3);
+}
+
+#[test]
+fn a_hit_is_a_completion_for_the_agent_as_a_reply_from_the_server_is() {
+    let (url, seen) = fixed(FRESH, "x");
+    let mut c = Client::new();
+    let feed = c.track_completions();
+    for _ in 0..2 {
+        let (r, _) = c.send_once_mode(&Request::get(&url), MAX, |_| false, CacheMode::Default).unwrap();
+        assert_eq!(r.status, 200);
+    }
+    assert_eq!(hits(&seen), 1);
+    let done: Vec<_> = feed.lock().unwrap().iter().map(|d| (d.method, d.url.clone(), d.status)).collect();
+    assert_eq!(done.len(), 2, "{done:?}");
+    assert!(done.iter().all(|(m, u, s)| *m == Method::Get && u == &url.to_string() && *s == 200));
+}
+
+#[test]
+fn a_hit_keeps_its_body_for_the_capture_as_a_reply_from_the_server_does() {
+    let capture = Arc::new(crate::capture::Capture::default());
+    capture.arm(None, None, crate::trace::next_id());
+    let (url, seen) = fixed(FRESH, "hello");
+    let mut c = Client::new();
+    c.use_capture(capture.clone());
+    for _ in 0..2 {
+        assert_eq!(text(ask(&mut c, &url, &[], CacheMode::Default)), "hello");
+    }
+    assert_eq!(hits(&seen), 1);
+    let held: Vec<_> = (1..4096).filter_map(|id| capture.get(id).ok()).collect();
+    assert_eq!(held.len(), 2, "one entry for each request");
+    for e in &held {
+        let res = e.res.as_ref().unwrap();
+        assert_eq!((e.method.as_str(), e.status, res.bytes.as_slice(), res.ended), ("GET", 200, &b"hello"[..], true));
+    }
 }
 
 #[test]

@@ -366,16 +366,16 @@ impl Plan<'_> {
 /// The `cache` option of `fetch` (Fetch standard, "cache mode").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CacheMode {
-    /// A fresh stored reply answers. A stale one is asked about. Else the network.
+    /// A fresh stored reply answers. Else the network.
     #[default]
     Default,
     /// The network, and nothing is stored.
     NoStore,
     /// The network, and the reply replaces the stored one.
     Reload,
-    /// The stored reply is always asked about (with its validators), also when it is fresh.
+    /// The network, also when a reply is fresh. The reply is stored. (The standard asks with the validators of the stored reply; this client sends the request whole.)
     NoCache,
-    /// A fresh stored reply answers, as in `Default`. This client does not use a stale reply without asking.
+    /// A fresh stored reply answers, as in `Default`. This client does not use a stale reply.
     ForceCache,
     /// A fresh stored reply answers. Else an error: the network is never used.
     OnlyIfCached,
@@ -730,7 +730,7 @@ impl Client {
         let cached = mode != CacheMode::NoStore && plan.cacheable_api() && !self.routed(req.url, &plan);
         // Only the memory tier is read: the disk tier holds `public` replies of an anonymous request, and a read of it costs a file
         // open for each reply that is not stored. The key is made when the cache holds a reply or when one is stored.
-        let (mut key, mut ask, mut candidate, mut known) = (None, String::new(), Weak::new(), mode == CacheMode::Reload);
+        let (mut key, mut known) = (None, mode == CacheMode::Reload);
         if cached && mode != CacheMode::Reload {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let found = (!cache.map.is_empty()).then(|| {
@@ -741,30 +741,21 @@ impl Client {
             }).flatten();
             drop(cache);
             known = found.is_some();
-            match found {
-                Some(Lookup::Fresh(r)) if r.body.len() <= max_body && !matches!(mode, CacheMode::NoCache) => {
-                    self.check_embedder_response(req.url, &plan, &r)?;
-                    return Ok((r, None));
-                }
-                Some(Lookup::Fresh(r) | Lookup::Stale(r)) => (ask, candidate) = (questions(&r), Arc::downgrade(&r)),
-                _ => {}
+            // A stale reply, and any reply for `no-cache`, are not asked about: the request goes out whole, so that the reply shows
+            // what the server said, and the page sees the status of the server.
+            if let Some(Lookup::Fresh(r)) = found
+                && mode != CacheMode::NoCache
+                && r.body.len() <= max_body
+            {
+                self.check_embedder_response(req.url, &plan, &r)?;
+                self.note_hit(req.url, &plan, &r);
+                return Ok((r, None));
             }
         }
         if mode == CacheMode::OnlyIfCached {
             return Err("only-if-cached: no stored reply".into());
         }
-        let (mut response, mut body, mut anonymous) = self.start(req.url, &plan, &ask)?;
-        if response.status == 304 && !ask.is_empty() {
-            let _ = io::copy(&mut body, &mut io::sink());
-            if let Some(stored) = key.as_ref().and_then(|key| self.refresh(key, &candidate, &response, anonymous)) {
-                self.check_embedder_response(req.url, &plan, &stored)?;
-                if stored.body.len() > max_body {
-                    return Err("the reply is too big".into());
-                }
-                return Ok((stored, None));
-            }
-            (response, body, anonymous) = self.start(req.url, &plan, "")?;
-        }
+        let (mut response, mut body, anonymous) = self.start(req.url, &plan, "")?;
         self.check_embedder_response(req.url, &plan, &response)?;
         if stream(&response) {
             return Ok((Arc::new(response), Some(body)));
@@ -798,6 +789,32 @@ impl Client {
             }
         }
         Ok((response, None))
+    }
+
+    /// A reply that the cache gave is a request for the agent, as one from the server: a timing record (`network` list, no times, marked
+    /// `cached`), a completion (`expect request`) and the body for the capture. The status is the one that the page sees.
+    fn note_hit(&self, url: &Url, plan: &Plan, response: &Response) {
+        let shown = || format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path);
+        trace::forget_last();
+        if let Some(mut rec) = trace::begin(self.log.as_ref(), shown) {
+            (rec.status, rec.bytes, rec.cached) = (response.status, response.body.len() as u64, true);
+            trace::push(*rec);
+        }
+        if let Some(feed) = &self.completions {
+            let initiated = self.queued_at.unwrap_or_else(Instant::now);
+            feed.lock().unwrap_or_else(|e| e.into_inner()).push_back(Completion { initiated, method: plan.method, url: url.to_string(), status: response.status });
+        }
+        if let Some(capture) = self.capture.as_ref().filter(|c| c.on())
+            && let Some(max) = capture.wants(&shown())
+        {
+            let id = match trace::last_id() {
+                0 => trace::alloc_id(),
+                id => id,
+            };
+            let n = response.body.len().min(max);
+            let part = capture::Part { bytes: response.body[..n].to_vec(), total: response.body.len() as u64, ended: true, content_type: response.header("content-type").unwrap_or_default().to_string() };
+            capture.put(id, plan.method.as_str(), response.status, capture::Side::Response, part);
+        }
     }
 
     /// Send one checked request without cache or redirects. The caller reads the body and checks each redirect.
