@@ -617,7 +617,7 @@ pub fn settle(p: &mut Page) {
         // No next time: the page stopped, but a `fetch` is still open (or a timer is due). Wait 5 ms, so the loop does not spin.
         if !more {
             let wait = next.map_or(std::time::Duration::from_millis(5), |t| t.saturating_duration_since(now));
-            std::thread::sleep(wait.min(std::time::Duration::from_millis(20)));
+            p.pause(wait.min(std::time::Duration::from_millis(20)));
         }
     }
 }

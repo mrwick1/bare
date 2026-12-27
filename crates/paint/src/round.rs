@@ -117,13 +117,13 @@ impl Round {
                     let half = side / 2.0;
                     crate::edges::frame([own[0] + half, own[1] + half, own[2] - half, own[3] - half], (side, side), &mut mask, mw as usize);
                 }
-                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, &mut mask, mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false }),
+                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, &mut mask, mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0 }),
                 _ => {
                     outline(&mut segs, own, &rad, false);
                     if let Some((r, rad)) = &hole {
                         outline(&mut segs, [r.x0 as f32 + part.0, r.y0 as f32 + part.1, r.x1 as f32 + part.0, r.y1 as f32 + part.1], rad, true);
                     }
-                    analytic::fill_as(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: hole.is_none(), evenodd: false });
+                    analytic::fill_as(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: hole.is_none(), evenodd: false, points: 0 });
                 }
             }
             let mask = Rc::new(mask);
@@ -168,7 +168,7 @@ pub fn circle(d: i32) -> (Vec<u8>, usize) {
     let mut segs = Vec::new();
     let mut mask = vec![0u8; (side * side) as usize];
     let side = side as usize;
-    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, &mut mask, side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false });
+    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, &mut mask, side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false, points: 0 });
     (mask, side)
 }
 
