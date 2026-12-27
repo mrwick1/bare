@@ -135,12 +135,14 @@ pub struct PageLimits {
     /// The bytes of the inline text of the dynamic scripts that wait to run. Their count needs no cap: each script element waits once,
     /// and the DOM caps the elements.
     pub max_pending_script_bytes: usize,
-    /// Collect the heap every this many rounds.
+    /// Collect the heap every this many rounds, besides the collections that `Browser::collect_due` asks for. 0: only those.
     pub collect_every: usize,
     /// Kept diagnostics. More are counted, not kept.
     pub max_diagnostics: usize,
     /// Live: the most work that one turn does before it gives the thread back (`SLICE`).
     pub slice: Duration,
+    /// Fill `PageResult::idle_timers`, `idle_frames` and `idle_callbacks` at a settled stop. Off: a settled turn walks no task.
+    pub report_idle: bool,
 }
 
 impl Default for PageLimits {
@@ -153,9 +155,10 @@ impl Default for PageLimits {
             batch: 8,
             quiet: Duration::from_secs(1),
             max_pending_script_bytes: 8 << 20,
-            collect_every: 32,
+            collect_every: 0,
             max_diagnostics: 64,
             slice: SLICE,
+            report_idle: false,
         }
     }
 }
@@ -303,7 +306,7 @@ pub(crate) struct Scripts<E: Eng> {
     ready: Cell<u8>,
     current: Cell<Option<NodeId>>,
     write_open: Cell<bool>,
-    write_anchor: Cell<Option<(NodeId, Option<NodeId>)>>,
+    write_anchor: Cell<Option<(NodeId, Option<NodeId>, Option<NodeId>)>>,
     pub(crate) base: RefCell<Option<String>>,
     started: RefCell<HashSet<NodeId>>,
     inline: RefCell<VecDeque<(NodeId, String)>>,
@@ -504,7 +507,7 @@ impl<E: Eng> Dom<E> {
                     s.external.borrow_mut().push_back(if is_module { Ext::Fail(el) } else { Ext::Text(el, self.blob_script(raw, max_bytes)) });
                     return Ok(());
                 }
-                let url = s.base.borrow().as_deref().and_then(|b| Url::parse(b).ok()).filter(|_| !raw.is_empty()).and_then(|b| b.join(raw).ok());
+                let url = crate::browser_elements::base(self).filter(|_| !raw.is_empty()).and_then(|b| b.u.join(raw).ok());
                 s.external.borrow_mut().push_back(match url {
                     Some(u) => Ext::Fetch(el, u),
                     None => Ext::Fail(el),
@@ -532,7 +535,7 @@ fn url_attr_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, n: NodeId, name: &str) 
         let doc = d.doc.borrow();
         doc.find_atom(name).and_then(|a| doc.attr(n, a)).unwrap_or("").to_string()
     };
-    let resolved = d.scripts.base.borrow().as_deref().and_then(|b| Url::parse(b).ok()).filter(|_| !raw.trim_matches(WS).is_empty()).and_then(|b| b.join(raw.trim_matches(WS)).ok());
+    let resolved = crate::browser_elements::base(d).filter(|_| !raw.trim_matches(WS).is_empty()).and_then(|b| b.u.join(raw.trim_matches(WS)).ok());
     d.js_str_s(s, &resolved.map_or(raw, |u| u.to_string()))
 }
 
@@ -859,6 +862,7 @@ impl<E: Eng> Browser<E> {
             waiting: false,
             held: false,
         };
+        let report_idle = run.lim.report_idle;
         let stop = run.go();
         let mut res = run.park();
         res.css = dom.scripts.sheets.borrow().stats;
@@ -868,7 +872,7 @@ impl<E: Eng> Browser<E> {
         if let Stop::Fatal(f) = &stop {
             *dom.scripts.fatal.borrow_mut() = Some(f.clone());
         }
-        if stop == Stop::Settled {
+        if stop == Stop::Settled && report_idle {
             (res.idle_timers, res.idle_frames, res.idle_callbacks) = self.idle_left();
         }
         res.stop = stop;
@@ -940,6 +944,7 @@ impl<E: Eng> Browser<E> {
             waiting: p.waiting,
             held: false,
         };
+        let report_idle = run.lim.report_idle;
         let stop = run.resume(steps).err().unwrap_or(Stop::Settled);
         let mut res = run.park();
         res.css = dom.scripts.sheets.borrow().stats;
@@ -949,7 +954,7 @@ impl<E: Eng> Browser<E> {
         if let Stop::Fatal(f) = &stop {
             *dom.scripts.fatal.borrow_mut() = Some(f.clone());
         }
-        if stop == Stop::Settled {
+        if stop == Stop::Settled && report_idle {
             (res.idle_timers, res.idle_frames, res.idle_callbacks) = self.idle_left();
         }
         res.stop = stop;
@@ -1982,7 +1987,7 @@ impl<E: Eng> Run<'_, E> {
                 did += n;
                 self.after_js()?;
             }
-            if self.res.rounds.is_multiple_of(self.lim.collect_every.max(1)) || self.b.collect_due() {
+            if (self.lim.collect_every != 0 && self.res.rounds.is_multiple_of(self.lim.collect_every)) || self.b.collect_due() {
                 self.b.collect(&[]).map_err(fatal_of)?;
             }
             // The child pages run when this page has no task of its own in the round (`browser_child.rs`).
@@ -2136,15 +2141,16 @@ fn write<'s, const NEWLINE: bool, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: L
     if let Some(script) = d.scripts.current.get().filter(|_| main && d.scripts.ready.get() == 0)
         && old::<E, _>(s, |it| d.in_document(it, script))?
     {
-        let before = match d.scripts.write_anchor.get() {
-            Some((sc, before)) if sc == script => before,
+        // The last one is the body, once the text goes there: an empty body has nothing to go before.
+        let (before, body) = match d.scripts.write_anchor.get() {
+            Some((sc, before, body)) if sc == script => (before, body),
             _ => {
                 let before = d.doc.borrow().next_sibling(script);
-                d.scripts.write_anchor.set(Some((script, before)));
-                before
+                d.scripts.write_anchor.set(Some((script, before, None)));
+                (before, None)
             }
         };
-        let parent = d.doc.borrow().parent(before.unwrap_or(script));
+        let parent = body.filter(|_| before.is_none()).or_else(|| d.doc.borrow().parent(before.unwrap_or(script)));
         if let Some(mut parent) = parent {
             let mut before = before;
             {
@@ -2155,7 +2161,7 @@ fn write<'s, const NEWLINE: bool, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: L
                     && let Some(body) = doc.parent(parent).and_then(|h| doc.children(h).find(|&n| doc.is_html(n, "body")))
                 {
                     (parent, before) = (body, doc.children(body).next());
-                    d.scripts.write_anchor.set(Some((script, before)));
+                    d.scripts.write_anchor.set(Some((script, before, Some(body))));
                 }
             }
             return old_v::<E>(s, |it| crate::browser_fragment::write_at(d, it, &text, parent, before));
@@ -2176,7 +2182,7 @@ fn write<'s, const NEWLINE: bool, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: L
 pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
     let s = &d.scripts;
     out.extend(s.current.get());
-    out.extend(s.write_anchor.get().into_iter().flat_map(|(a, b)| [Some(a), b]).flatten());
+    out.extend(s.write_anchor.get().into_iter().flat_map(|(a, b, c)| [Some(a), b, c]).flatten());
     out.extend(s.inline.borrow().iter().map(|(n, _)| *n));
     out.extend(s.external.borrow().iter().map(|e| match e {
         Ext::Fetch(n, _) | Ext::Fail(n) | Ext::Text(n, _) => *n,

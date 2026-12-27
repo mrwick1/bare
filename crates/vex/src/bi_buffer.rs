@@ -119,6 +119,32 @@ impl View {
         }
     }
 
+    /// Run `f` on the bytes of the elements `from..to` (`None` when they are not all in bounds): one buffer lookup for the whole range.
+    pub(crate) fn with_elems<T>(self, rt: &Realm, from: usize, to: usize, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        let w = self.width();
+        let run = |bytes: &[u8]| (to <= self.len_in(bytes.len())?).then(|| f(&bytes[self.offset + from * w..self.offset + to * w]));
+        let b = Buffer::of(rt, self.buffer);
+        if b.shared { rt.shared_buffer(self.buffer)?.read(run) } else { run(b.bytes(rt)) }
+    }
+
+    /// As `with_elems`, with write access.
+    pub(crate) fn with_elems_mut(self, rt: &mut Realm, from: usize, to: usize, f: impl FnOnce(&mut [u8])) {
+        let w = self.width();
+        let run = |bytes: &mut [u8]| {
+            if self.len_in(bytes.len()).is_some_and(|len| to <= len) {
+                f(&mut bytes[self.offset + from * w..self.offset + to * w]);
+            }
+        };
+        let b = Buffer::of(rt, self.buffer);
+        if b.shared {
+            if let Some(buffer) = rt.shared_buffer(self.buffer) {
+                buffer.write(run);
+            }
+        } else {
+            run(b.bytes_mut(rt));
+        }
+    }
+
     /// A read from an external buffer, a shared buffer or a detached one.
     #[cold]
     fn read_cold(self, rt: &Realm, i: usize, elem: Element) -> Option<u64> {

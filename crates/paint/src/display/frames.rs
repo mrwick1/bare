@@ -3,6 +3,7 @@
 
 use super::effects::{atoms, width_of};
 use super::*;
+use crate::analytic::Seg;
 use crate::effect::Effect;
 use bare_css::cascade::Pictures;
 use bare_css::rare::Atom;
@@ -53,10 +54,21 @@ fn relief(c: u32, dark: bool) -> u32 {
     match (dark, black) {
         (true, true) => light(c),
         (false, true) => light(light(c)),
+        // A color that is light already stays as it is (Chrome 159, measured on 60 colors).
+        (false, false) if luminance(c) > 0.831 => c,
         (false, false) => light(c),
         (true, false) if c & 0xff_ffff == 0xff_ffff => c & 0xff00_0000 | 0xab_abab,
         (true, false) => times(c, ((top(c) - 0.33) / top(c)).max(0.0)),
     }
+}
+
+/// The relative luminance (WCAG 2).
+fn luminance(c: u32) -> f32 {
+    let of = |k: u32| {
+        let v = (c >> k & 255) as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * of(16) + 0.7152 * of(8) + 0.0722 * of(0)
 }
 
 /// The bands of a side, the outer first. `first`: the top or the left side.
@@ -98,7 +110,7 @@ impl Builder<'_> {
             return;
         }
         let all: [[Option<(Edge, Edge, u32)>; 2]; 4] = std::array::from_fn(|i| bands(sides[i], i == 0 || i == 3));
-        let shape = round.unwrap_or(Shape { r: b, rad: [0.0; 8] });
+        let shape = round.unwrap_or(Shape::square(b));
         let inset = |e: Edge| shape.inset(e.at(widths[0]), e.at(widths[1]), e.at(widths[2]), e.at(widths[3]));
         for k in 0..2 {
             let band = |i: usize| all[i][k].filter(|_| !dashed(sides[i]));
@@ -170,7 +182,7 @@ impl Builder<'_> {
         self.list.points.extend(p);
         let shape = self.list.shapes.len() as u32;
         self.list.shapes.extend([outer, inner]);
-        self.push(line, Item::Shadow { shape, color, sigma: 0.0, inset: false });
+        self.push(line, Item::Shadow { shape, color });
         self.through(line, at, b, Effect { clip: Some((from, 4, false)), ..Effect::default() });
     }
 
@@ -183,20 +195,35 @@ impl Builder<'_> {
             return;
         }
         let (w, off) = (width_of(set, Property::OutlineWidth), width_of(set, Property::OutlineOffset));
+        // A focus ring (`auto`) has a line of 2 pixels, one on each side of the edge.
+        let ring = kind == Keyword::Auto;
         let w = if w > 0.0 { w.floor().max(1.0) as i32 } else { return };
+        let (w, out) = if ring { (2, 1) } else { (w, w) };
         let color = match set.get(Property::OutlineColor) {
             Value::Color(c) => argb(c),
             _ => argb(style.color(Property::TextColor)),
         };
         let b = border_box(f);
         // An offset under zero goes in to the middle of the box at most.
-        let by = (off.round() as i32).max(-((b.x1 - b.x0).min(b.y1 - b.y0) / 2 + w)) + w;
+        let by = (off.round() as i32).max(-((b.x1 - b.x0).min(b.y1 - b.y0) / 2 + w)) + out;
         let r = IRect { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by };
         if r.intersect(self.view).is_empty() || color >> 24 == 0 {
             return;
         }
         let round = radii(self.tree.styles, style, b).map(|s| Shape::new(r, s.rad.map(|q| if q > 0.0 { (q + by as f32).max(0.0) } else { 0.0 })));
-        let style = if kind == Keyword::Auto { Keyword::Solid } else { kind };
+        if ring && round.is_none() {
+            // Parabolas with a radius of 3 pixels in the middle of the line (`SkCornerPathEffect`).
+            let [x0, y0, x1, y1] = [r.x0 + 1, r.y0 + 1, r.x1 - 1, r.y1 - 1].map(|v| v as f32);
+            let (qx, qy) = (((x1 - x0) / 2.0).min(3.0), ((y1 - y0) / 2.0).min(3.0));
+            let at = self.list.segs.len() as u32;
+            let mut pen = (x0 + qx, y1);
+            for (a, c, b) in [((x0, y1 - qy), (x0, y1), (x0, y0 + qy)), ((x0 + qx, y0), (x0, y0), (x1 - qx, y0)), ((x1, y0 + qy), (x1, y0), (x1, y1 - qy)), ((x1 - qx, y1), (x1, y1), (x0 + qx, y1))] {
+                self.list.segs.extend([Seg::Quad(pen, c, a), Seg::Line(a, b)]);
+                pen = b;
+            }
+            return self.push(false, Item::Path { at, n: 8, color, how: crate::svg::How::Thin { width: 2.0 } });
+        }
+        let style = if ring { Keyword::Solid } else { kind };
         self.frame(false, r, round, [Side { w, style, color }; 4]);
     }
 
@@ -326,7 +353,7 @@ impl Builder<'_> {
                         let (ax, ay) = ((x0 + x as f32 * dx).round(), (y0 + y as f32 * dy).round());
                         let tile = (((x0 + x as f32 * dx + tw).round() - ax).max(1.0) as u32, ((y0 + y as f32 * dy + th).round() - ay).max(1.0) as u32);
                         let at = self.list.layers.len() as u32;
-                        self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile, origin: (ax as i32, ay as i32), repeat: (false, false), color: 0 });
+                        self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile, origin: (ax as i32, ay as i32), repeat: (false, false), color: 0, part: None });
                         self.push(line, Item::Layer { r, at });
                     }
                 }

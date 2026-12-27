@@ -96,6 +96,9 @@ struct Rule<E: Eng> {
     parent: Option<E::Obj>,
     // The bytes used by the cascade until the next edit serializes this object.
     sheet_span: (u32, u32),
+    // A write through the declaration of this top-level rule (or of a rule inside it) that the sheet text does not hold yet. It is the new
+    // text of the rule. `flush_chunks` puts it in the text at the next read (`declaration_written`).
+    written: Option<String>,
 }
 #[derive(Clone)]
 struct List<E: Eng> {
@@ -757,6 +760,7 @@ fn rule_from_chunk<E: Eng>(d: &Dom<E>, it: &mut E::Vm, sheet: E::Obj, parent: Op
         media: None,
         parent,
         sheet_span: (0, 0),
+        written: None,
     };
     Ok(Some(match r {
         bare_css::parser::Rule::Style(r) if parent.is_some_and(|p| state(d).borrow().rules[&p].kind == Kind::Keyframes) => {
@@ -836,11 +840,14 @@ fn refresh<E: Eng>(d: &Dom<E>, it: &mut E::Vm, o: E::Obj) -> R<E, ()> {
         // An edited `<style>` sheet: its own text is in use while the element text is the same. A new element text gives a new sheet text.
         let doc = d.doc.borrow();
         let mut st = state(d).borrow_mut();
-        let sh = st.sheets.get_mut(&o).unwrap();
+        let State { sheets, lists, rules, .. } = &mut *st;
+        let sh = sheets.get_mut(&o).unwrap();
         if let Some(key) = &sh.owned {
             if *key == text_key(&doc, sh.node) {
                 return Ok(());
             }
+            // Edits that no read has published yet are part of the text that the next lines compare.
+            flush_chunks(sh, lists.get_mut(&sh.list).unwrap(), rules);
             sh.owned = None;
             sh.edits = SheetEdits::default();
         }
@@ -890,7 +897,14 @@ fn flush_chunks<E: Eng>(sh: &mut Sheet<E>, list: &mut List<E>, rules: &mut IdMap
             Entry::Obj(o) => rules[&o].sheet_span,
         };
         let start = text.len() as u32;
-        text.push_str(&sh.source[a as usize..b as usize]);
+        let written = match *entry {
+            Entry::Obj(o) => rules.get_mut(&o).unwrap().written.take(),
+            Entry::Chunk(..) => None,
+        };
+        match written {
+            Some(w) => text.push_str(&w),
+            None => text.push_str(&sh.source[a as usize..b as usize]),
+        }
         let end = text.len() as u32;
         match entry {
             Entry::Chunk(a, b) => (*a, *b) = (start, end),
@@ -898,6 +912,7 @@ fn flush_chunks<E: Eng>(sh: &mut Sheet<E>, list: &mut List<E>, rules: &mut IdMap
         }
         text.push('\n');
     }
+    sh.edits.bytes = text.len();
     sh.source = text;
     sh.edits.dirty = false;
 }
@@ -1004,12 +1019,15 @@ fn delete<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, t: Local<'s>, a: Args<'s>) 
     };
     if ctor {
         let mut st = state(d).borrow_mut();
-        let (a, b) = match entry {
-            Entry::Chunk(a, b) => (a, b),
-            Entry::Obj(r) => st.rules[&r].sheet_span,
+        let (a, b, len) = match entry {
+            Entry::Chunk(a, b) => (a, b, (b - a) as usize),
+            Entry::Obj(r) => {
+                let r = &st.rules[&r];
+                (r.sheet_span.0, r.sheet_span.1, r.written.as_ref().map_or((r.sheet_span.1 - r.sheet_span.0) as usize, String::len))
+            }
         };
         let sh = st.sheets.get_mut(&o).unwrap();
-        sh.edits.bytes -= (b - a) as usize + 1;
+        sh.edits.bytes = sh.edits.bytes.saturating_sub(len + 1);
         sh.edits.objects -= u32::from(matches!(entry, Entry::Obj(_)));
         if b as usize == sh.source.len() {
             sh.source.truncate(a as usize);
@@ -1238,9 +1256,56 @@ pub(crate) fn declaration_written<E: Eng>(d: &Dom<E>, it: &mut E::Vm, style: E::
         s.style_rules.get(&o).map(|r| s.rules[r].sheet)
     };
     match sheet {
-        Some(sh) => publish(d, it, sh),
+        Some(sh) => written_lazily(d, it, sh, o).and_then(|done| if done { Ok(()) } else { publish(d, it, sh) }),
         None => Ok(()),
     }
+}
+// The write of one rule changes one span of the sheet text. Keep the new text of that rule and mark the sheet: the next read puts the
+// text in the sheet (`flush_chunks`), once for all the writes before it. The cost of a write is the size of one top-level rule, not of the
+// sheet. `false`: the sheet needs the full publication (`publish`): its text is not the text in use yet, the rules wait for a parse,
+// a retained inline input (`has_pending`) or the limit of the text is near.
+fn written_lazily<E: Eng>(d: &Dom<E>, it: &mut E::Vm, sheet: E::Obj, style: E::Obj) -> R<E, bool> {
+    if d.style.has_pending.get() {
+        return Ok(false);
+    }
+    // The rule that holds the declaration, and the top-level rule over it: its span is the part of the sheet text that changes.
+    let top = {
+        let s = state(d).borrow();
+        let sh = &s.sheets[&sheet];
+        if !in_place(sh) || sh.stale {
+            return Ok(false);
+        }
+        let mut r = s.style_rules[&style];
+        while let Some(p) = s.rules[&r].parent {
+            r = p;
+        }
+        if let Some(key) = &sh.owned {
+            // The element text changed after the last edit: the next refresh drops this text.
+            if *key != text_key(&d.doc.borrow(), sh.node) {
+                return Ok(false);
+            }
+        }
+        r
+    };
+    let text = rule_string(d, it, top)?;
+    let mut s = state(d).borrow_mut();
+    // The serialization can run a script of the page (a getter of `cssText`): look again.
+    let State { sheets, rules, .. } = &mut *s;
+    let Some(sh) = sheets.get_mut(&sheet) else { return Ok(false) };
+    let Some(rule) = rules.get_mut(&top) else { return Ok(false) };
+    if !in_place(sh) || sh.stale || d.style.has_pending.get() {
+        return Ok(false);
+    }
+    let old = rule.written.as_ref().map_or((rule.sheet_span.1 - rule.sheet_span.0) as usize, String::len);
+    let bytes = (sh.edits.bytes + text.len()).saturating_sub(old);
+    if bytes > MAX_TEXT {
+        return Ok(false);
+    }
+    sh.edits.bytes = bytes;
+    sh.edits.dirty = true;
+    rule.written = Some(text);
+    d.computed.sheet_gen.set(d.computed.sheet_gen.get() + 1);
+    Ok(true)
 }
 // ---------------------------------------------------------------------------------------- constructable style sheets
 // `new CSSStyleSheet()`, `replaceSync`, `replace` and `adoptedStyleSheets` of the document and of a shadow root. The sheet keeps its text.

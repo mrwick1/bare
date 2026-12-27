@@ -89,6 +89,8 @@ impl Kind {
 pub struct Tree<'a> {
     pub doc: &'a Document,
     pub styles: &'a Styles,
+    /// The root element.
+    top: Option<NodeId>,
     // A `&'a` is a reference that must not outlive `'a`: the `Tree` cannot live longer than the DOM and the styles.
     // JS has no such rule: the garbage collector keeps the objects alive.
     br: Option<Atom>,
@@ -129,7 +131,8 @@ pub struct Initial {
 
 impl<'a> Tree<'a> {
     pub fn new(doc: &'a Document, styles: &'a Styles) -> Tree<'a> {
-        Tree { doc, styles, br: doc.find_atom("br"), wbr: doc.find_atom("wbr"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), used: styles.groups() }
+        let top = doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }));
+        Tree { doc, styles, top, br: doc.find_atom("br"), wbr: doc.find_atom("wbr"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), used: styles.groups() }
     }
 
     /// A line may break at a `<wbr>`.
@@ -236,7 +239,9 @@ impl<'a> Tree<'a> {
                 match display {
                     // A column and a column group make no box: they only give widths to the table (`table.rs`).
                     Keyword::None | Keyword::TableColumn | Keyword::TableColumnGroup => Kind::None,
-                    _ if self.doc.flat_parent(node) == Some(self.doc.root()) => Kind::Block,
+                    _ if Some(node) == self.top => Kind::Block,
+                    // An `svg` in an `svg` is a part of the drawing (`paint`), also with `display: block`.
+                    _ if Some(name) == self.svg && self.doc.flat_parent(node).is_some_and(|p| self.doc.is_foreign(p)) => Kind::None,
                     // The unusual elements of CSS Display 3 (Appendix B) and the elements of SVG and MathML make no box with `contents`.
                     Keyword::Contents => self.contents_kind(node, name),
                     _ if matches!(style.get(Property::Position), Value::Keyword(Keyword::Absolute | Keyword::Fixed)) => Kind::OutOfFlow,
@@ -250,7 +255,7 @@ impl<'a> Tree<'a> {
                     // A float is a block, whatever its `display`: a floated `<span>` too.
                     Keyword::Inline if Some(name) == self.br => Kind::Break,
                     // Fluent icons are `svg` with `display: inline`. The width and height of the `svg` count (CSS 2.1, 10.3.2).
-                    Keyword::Inline if Some(name) == self.svg && !self.doc.is_foreign(self.doc.flat_parent(node).unwrap_or(node)) => Kind::Atomic,
+                    Keyword::Inline if Some(name) == self.svg => Kind::Atomic,
                     Keyword::Inline => Kind::Inline,
                     Keyword::ListItem => Kind::ListItem,
                     Keyword::InlineBlock | Keyword::InlineFlex | Keyword::InlineGrid | Keyword::InlineTable => Kind::Atomic,
@@ -429,7 +434,12 @@ impl<'a> Tree<'a> {
         if parent == self.doc.root() {
             return visible;
         }
-        let is_body = |n| matches!(*self.doc.data(n), NodeData::Element { name, .. } if Some(name) == self.body);
+        let is = |n, wanted| matches!(*self.doc.data(n), NodeData::Element { name, .. } if Some(name) == wanted);
+        // The drawing of an `<svg>` cuts itself (`paint`): the box never scrolls.
+        if is(node, self.svg) {
+            return visible;
+        }
+        let is_body = |n| is(n, self.body);
         if is_body(node) && self.doc.parent(parent) == Some(self.doc.root()) && get(parent) == visible && self.doc.children(parent).find(|&c| is_body(c)) == Some(node) {
             return visible;
         }

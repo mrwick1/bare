@@ -26,6 +26,15 @@ fn data_of<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s
     }
 }
 
+/// The node of a Text or a Comment. The text is read later, when the arguments are converted.
+fn node_of<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>) -> Res<'s, bare_html::dom::NodeId> {
+    let n = d.nd_s(s, this)?;
+    match *d.doc.borrow().data(n) {
+        NodeData::Text(_) | NodeData::Comment(_) => Ok(n),
+        _ => Err(s.type_error("Illegal invocation")),
+    }
+}
+
 fn args<'s, E: Eng>(s: &mut Sc<'s, E>, who: &str, iface: &str, a: Args<'s>, need: usize) -> Res<'s, ()> {
     if a.len() < need {
         return Err(s.type_error(&format!("Failed to execute '{who}' on '{iface}': {need} argument{} required, but only {} present.", if need == 1 { "" } else { "s" }, a.len())));
@@ -69,6 +78,34 @@ pub(crate) fn replace<E: Eng>(d: &Dom<E>, it: &mut E::Vm, who: &str, (n, text): 
     Ok(E::undef())
 }
 
+/// `replaceData(offset, count, data)` on the text of `n`. An edit at the end of the text (`appendData`, and the others with `offset` at the length)
+/// grows the text in place and reads no more than the new bytes (`Document::append_text_data`). The others copy the text.
+fn edit<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, who: &str, n: bare_html::dom::NodeId, off: u32, count: u32, data: &str) -> Res<'s, Local<'s>> {
+    let end = d.doc.borrow_mut().text_units(n);
+    if off == end {
+        return old_v::<E>(s, |_| {
+            let mut doc = d.doc.borrow_mut();
+            let len = match *doc.data(n) {
+                NodeData::Text(st) | NodeData::Comment(st) => doc.text(st).len(),
+                _ => 0,
+            };
+            d.room(&doc, len + data.len())?;
+            let units = utf16_len(data);
+            d.range_data(n, off, 0, units);
+            doc.append_text_data(n, data, units);
+            Ok(E::undef())
+        });
+    }
+    let text = {
+        let doc = d.doc.borrow();
+        match *doc.data(n) {
+            NodeData::Text(st) | NodeData::Comment(st) => doc.text(st).to_string(),
+            _ => String::new(),
+        }
+    };
+    old_v::<E>(s, |it| replace(d, it, who, (n, &text), off, count, data))
+}
+
 pub(crate) fn substring_data<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let (_, text) = data_of(d, s, this)?;
     args::<E>(s, "substringData", "CharacterData", a, 2)?;
@@ -82,33 +119,34 @@ pub(crate) fn substring_data<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Lo
 }
 
 pub(crate) fn append_data<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
-    let (n, text) = data_of(d, s, this)?;
+    let n = node_of(d, s, this)?;
     args::<E>(s, "appendData", "CharacterData", a, 1)?;
     let data = d.arg_str_s(s, a, 0)?;
-    old_v::<E>(s, |it| replace(d, it, "appendData", (n, &text), utf16_len(&text), 0, &data))
+    let off = d.doc.borrow_mut().text_units(n);
+    edit(d, s, "appendData", n, off, 0, &data)
 }
 
 pub(crate) fn insert_data<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
-    let (n, text) = data_of(d, s, this)?;
+    let n = node_of(d, s, this)?;
     args::<E>(s, "insertData", "CharacterData", a, 2)?;
     let off = offset::<E>(s, a, 0)?;
     let data = d.arg_str_s(s, a, 1)?;
-    old_v::<E>(s, |it| replace(d, it, "insertData", (n, &text), off, 0, &data))
+    edit(d, s, "insertData", n, off, 0, &data)
 }
 
 pub(crate) fn delete_data<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
-    let (n, text) = data_of(d, s, this)?;
+    let n = node_of(d, s, this)?;
     args::<E>(s, "deleteData", "CharacterData", a, 2)?;
     let (off, count) = (offset::<E>(s, a, 0)?, offset::<E>(s, a, 1)?);
-    old_v::<E>(s, |it| replace(d, it, "deleteData", (n, &text), off, count, ""))
+    edit(d, s, "deleteData", n, off, count, "")
 }
 
 pub(crate) fn replace_data<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
-    let (n, text) = data_of(d, s, this)?;
+    let n = node_of(d, s, this)?;
     args::<E>(s, "replaceData", "CharacterData", a, 3)?;
     let (off, count) = (offset::<E>(s, a, 0)?, offset::<E>(s, a, 1)?);
     let data = d.arg_str_s(s, a, 2)?;
-    old_v::<E>(s, |it| replace(d, it, "replaceData", (n, &text), off, count, &data))
+    edit(d, s, "replaceData", n, off, count, &data)
 }
 
 pub(crate) fn split_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {

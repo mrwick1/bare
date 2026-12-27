@@ -887,6 +887,12 @@ impl Obj {
         self.elems().map_or(0, Rec::cap)
     }
 
+    /// Test helper: in a dense record, every value at or above `len` is a hole.
+    #[cfg(test)]
+    pub(crate) fn holes_above_len(self) -> bool {
+        self.elems().is_none_or(|r| r.sparse() || (r.len() as usize..r.cap()).all(|k| r.get(k).is_hole()))
+    }
+
     /// A new `Indexed` object with the elements `values`, in a record of exactly that capacity. `None` when out of memory or when
     /// there are more than [`MAX_DENSE`] values.
     pub fn array(heap: &mut Heap, shapes: &Shapes, id: ShapeId, values: &[Value]) -> Option<Obj> {
@@ -939,6 +945,24 @@ impl Obj {
         let n = i as u32 + 1;
         r.set_len(n);
         Some(n)
+    }
+
+    /// Copy `cnt` elements from `src` to `dst` in one `ptr::copy` (the ranges may overlap), when the elements `lo..hi` of a dense array
+    /// are all present and `src..src + cnt` and `dst..dst + cnt` are inside them. Returns false, with the array unchanged, in every other
+    /// case. The copy moves existing edges inside one record, so it needs no write barrier. A hole is not moved: the caller keeps
+    /// the element-by-element path for it, which looks at the prototype chain.
+    pub(crate) fn move_dense(self, src: usize, dst: usize, cnt: usize, lo: usize, hi: usize) -> bool {
+        let Some(r) = self.elems() else { return false };
+        if r.sparse() || hi > r.cap() || src < lo || dst < lo || src + cnt > hi || dst + cnt > hi {
+            return false;
+        }
+        // SAFETY: `lo..hi` is inside the capacity, and every value is initialized.
+        if unsafe { std::slice::from_raw_parts(r.vals().add(lo), hi - lo) }.iter().any(|v| v.is_hole()) {
+            return false;
+        }
+        // SAFETY: both ranges are inside `lo..hi`.
+        unsafe { ptr::copy(r.vals().add(src), r.vals().add(dst), cnt) };
+        true
     }
 
     /// Set element `i` (not `u32::MAX`, which is no array index); the length becomes at least `i + 1`.
@@ -1048,7 +1072,7 @@ impl Obj {
                 (2 * p..2 * r.count()).for_each(|k| r.put(k, Value::HOLE));
                 r.set_count(p);
             } else {
-                (n as usize..r.cap()).for_each(|k| r.put(k, Value::HOLE));
+                (n as usize..(r.len() as usize).min(r.cap())).for_each(|k| r.put(k, Value::HOLE));
             }
         }
         r.set_len(n);
@@ -1173,3 +1197,7 @@ mod tests;
 #[cfg(test)]
 #[path = "object_large_elements_tests.rs"]
 mod large_elements_tests;
+
+#[cfg(test)]
+#[path = "object_set_len_tests.rs"]
+mod set_len_tests;

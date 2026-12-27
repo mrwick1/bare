@@ -10,8 +10,9 @@ use bare_html::dom::NodeId;
 /// How `Shape::Path` is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum How {
-    /// Fill it. The outline turns one way: `convex`.
-    Fill { evenodd: bool, convex: bool },
+    /// Fill it. The outline turns one way: `convex`. `hull`: the first piece is not of the outline. It goes from the top left corner of the box
+    /// around all control points to its bottom right one: the points of a conic can be outside those of the quads that draw it.
+    Fill { evenodd: bool, convex: bool, hull: bool },
     /// An upright box: one `Seg::Line` goes from its top left corner to its bottom right one.
     Box,
     /// A line along the sides of such a box. The start of a second `Seg::Line` is its width across x and across y.
@@ -159,13 +160,13 @@ pub(super) fn fill(path: &[Verb], name: &str, map: Map, evenodd: bool) -> (Vec<S
         return (vec![r], How::Box);
     }
     let path = place(path, map);
-    (segs(&path, true), How::Fill { evenodd, convex: convex(&path) })
+    filled(&path, evenodd, convex(&path))
 }
 
 /// The line `st` (in user units) along an outline of a `name` element.
 pub(super) fn line(path: &[Verb], name: &str, map: Map, st: &Stroke) -> (Vec<Seg>, How) {
     if st.half.is_nan() || st.half <= 0.0 {
-        return (Vec::new(), How::Fill { evenodd: false, convex: false });
+        return (Vec::new(), How::Fill { evenodd: false, convex: false, hull: false });
     }
     if st.join == 0 && st.miter >= std::f32::consts::SQRT_2 && st.dash.is_empty() && !st.fixed && let Some(r) = upright(path, name, map) {
         let wide = (st.half * 2.0 * map.m[0].abs(), st.half * 2.0 * map.m[3].abs());
@@ -188,7 +189,27 @@ pub(super) fn line(path: &[Verb], name: &str, map: Map, st: &Stroke) -> (Vec<Seg
         return (segs(&path, false), How::Thin { width: (a + b) * 0.5 });
     }
     let path = stroke::outline(&own, Pen { half: st.half, cap: st.cap, join: st.join, miter: st.miter }, scale);
-    (segs(&place(&path, map), true), How::Fill { evenodd: false, convex: false })
+    filled(&place(&path, map), false, false)
+}
+
+/// The pieces of an outline in pixels to fill.
+fn filled(path: &[Verb], evenodd: bool, convex: bool) -> (Vec<Seg>, How) {
+    let hull = path.iter().any(|v| matches!(v, Verb::Conic(..)));
+    let mut out = segs(path, true);
+    if hull {
+        let (mut a, mut b) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+        let mut add = |p: Pt| (a, b) = ((a.0.min(p.0), a.1.min(p.1)), (b.0.max(p.0), b.1.max(p.1)));
+        for v in path {
+            match *v {
+                Verb::Move(p) | Verb::Line(p) => add(p),
+                Verb::Quad(c, p) | Verb::Conic(c, p, _) => [c, p].into_iter().for_each(&mut add),
+                Verb::Cubic(c, d, p) => [c, d, p].into_iter().for_each(&mut add),
+                Verb::Arc(..) | Verb::Close => {}
+            }
+        }
+        out.insert(0, Seg::Line(a, b));
+    }
+    (out, How::Fill { evenodd, convex, hull })
 }
 
 /// The dashes of an outline, as open lines.

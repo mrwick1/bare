@@ -111,6 +111,9 @@ impl Realm {
 
     /// The step of a generic iterator: `next.call(it)`, then `done` and `value` of the result. `None` at the end.
     pub(crate) fn iter_step(&mut self, it: Value, next: Value) -> R<Option<Value>> {
+        if let Some(step) = self.coll_step(it, next) {
+            return Ok(step);
+        }
         let r = self.call_function(next, it, &[])?;
         self.iter_unpack(r)
     }
@@ -126,8 +129,12 @@ impl Realm {
     }
 
     fn iter_unpack(&mut self, r: Value) -> R<Option<Value>> {
-        if Realm::obj(r).is_none() {
+        let Some(o) = Realm::obj(r) else {
             return self.type_error("the result of an iterator is not an object");
+        };
+        // The shape of `iter_result`: two own data properties, `value` and `done`, in slots 0 and 1.
+        if o.shape(&self.shapes) == self.genr.s_iter {
+            return Ok((!Realm::truthy(o.slot(&self.shapes, 1))).then(|| o.slot(&self.shapes, 0)));
         }
         let d = self.get_named(r, "done")?;
         if Realm::truthy(d) {
@@ -194,3 +201,7 @@ impl Realm {
         Ok((r, YS_YIELD))
     }
 }
+
+#[cfg(test)]
+#[path = "iter_native_step_tests.rs"]
+mod native_step_tests;

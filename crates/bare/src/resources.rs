@@ -367,8 +367,13 @@ pub fn discover(doc: &Document, page: &Url, limits: &Limits) -> Result<Discovery
 /// The document base URL now: the first `<base href>` that resolves against `page`, else `None` (the base is `page`; the rule of `discover`).
 /// The driver calls it again after scripts ran, because a script can add or change a `<base>`.
 pub fn document_base(doc: &Document, page: &Url) -> Option<Url> {
+    page.join(base_href(doc)?).ok()
+}
+
+/// The `href` of the first `<base>` that has one.
+pub(crate) fn base_href(doc: &Document) -> Option<&str> {
     let (base, href) = (doc.find_atom("base")?, doc.find_atom("href")?);
-    doc.sheet_nodes().iter().filter(|s| s.html && matches!(*doc.data(s.node), NodeData::Element { name, .. } if name == base)).find_map(|s| doc.attr(s.node, href).and_then(|h| page.join(h.trim_matches(WS)).ok()))
+    doc.sheet_nodes().iter().filter(|s| s.html && matches!(*doc.data(s.node), NodeData::Element { name, .. } if name == base)).find_map(|s| doc.attr(s.node, href)).map(|h| h.trim_matches(WS))
 }
 
 /// The text of an inline script: the text children of the element. One child (the usual case) is borrowed, not copied.
