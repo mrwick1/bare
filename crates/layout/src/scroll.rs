@@ -322,7 +322,7 @@ mod tests {
         let (_, a) = run("<style>body{margin:0} #t{height:900px} #f{position:fixed;top:2000px;height:50px;width:50px}</style><div id=t></div><div id=f></div>", (300.0, 300.0));
         assert_eq!(a.page, (300.0, 900.0));
         let (_, b) = run("<style>body{margin:0} pre{margin:0}</style><pre>0123456789012345678901234567890123456789012345678901234567890123456789</pre>", (300.0, 300.0));
-        assert_eq!(b.page.0, 70.0 * 9.6_f32.max(9.0), "a long line is wider than the window: the page scrolls sideways");
+        assert_eq!(b.page.0, 70.0 * 7.8, "a `pre` has 13 px letters, and a long line is wider than the window: the page scrolls sideways");
     }
 
     #[test]

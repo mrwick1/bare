@@ -168,3 +168,21 @@ fn the_space_of_a_built_in_face_is_in_its_table() {
         assert_eq!(face.space(), face.ascii_built()[b' ' as usize] as font::Units, "{face:?}");
     }
 }
+
+#[test]
+fn a_style_takes_the_new_chain_when_a_face_loads() {
+    let css = format!("{FACE} @font-face {{ font-family: Inter; src: url(i.ttf) }} p {{ font-family: Lato, sans-serif }} b {{ font-family: Inter, Lato, sans-serif }}");
+    let (_g, r) = Installed::new(set_of(&css, &[(0, LATO)]));
+    let mut doc = tree::parse("<p id=p>a</p><b id=b>b</b>");
+    let mut rules = RuleSet::new((800.0, 600.0));
+    rules.add(&mut doc, &css, Origin::Author);
+    let styles = rules.compute(&doc);
+    let style = |name: &str| styles.style(crate::block::tests::find(&doc, name)).expect("a style");
+    let instance = |name: &str| Face::of(style(name)).chain().map(|c| web::run_list(c, "i"));
+    let first = instance("p");
+    instance("b");
+    r.edit(|s| s.set_state(1, State::Loaded(Arc::from(INTER))));
+    // The other style asks first now, so the numbers of the chains turn round.
+    assert_ne!(instance("b"), first, "Inter draws it");
+    assert_eq!(instance("p"), first, "Lato still does");
+}

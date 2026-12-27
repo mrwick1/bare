@@ -424,6 +424,7 @@ impl Registry {
         CURRENT.with_borrow(|c| {
             if c.as_deref().is_some_and(|c| std::ptr::eq(c, me)) {
                 set_active(SYSTEM.get().is_some() || !empty);
+                forget();
             }
         });
         r

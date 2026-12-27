@@ -7,7 +7,8 @@
 //! the part that is cut off: that needs one copy of the backdrop. A filter or a blend mode needs the alpha of the box: `matte` draws it over
 //! white and over black, as `smooth.rs` does, and the difference is the alpha.
 
-use crate::canvas::{Canvas, IRect, Pixels, blend};
+use crate::blur::{Edge, blur};
+use crate::canvas::{Canvas, IRect, Pixels, blend, lay};
 use crate::display::Item;
 use crate::smooth::{scale, take};
 use crate::{State, items};
@@ -125,12 +126,16 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
     let mut map = matte(st, body, from, off);
     let size = ((from.x1 - from.x0) as usize, (from.y1 - from.y0) as usize);
     for op in &e.ops {
-        apply(op, &mut map, size, s);
+        apply(op, &mut map, size, s, Edge::Clear);
     }
     let cov = if e.clip.is_some() || !e.masks.is_empty() { coverage(st, e, seen, off) } else { Vec::new() };
     for y in seen.y0..seen.y1 {
         let row = &mut canvas.pixels[y as usize * stride + seen.x0 as usize..][..w];
         let src = &map[(y - from.y0) as usize * size.0 + (seen.x0 - from.x0) as usize..][..w];
+        if cov.is_empty() && e.blend == Keyword::Normal {
+            lay(row, src.iter().copied());
+            continue;
+        }
         for (i, (d, &p)) in row.iter_mut().zip(src).enumerate() {
             let p = if cov.is_empty() { p } else { scale(p, u32::from(cov[(y - seen.y0) as usize * w + i])) };
             match p >> 24 {
@@ -158,7 +163,7 @@ pub(crate) fn backdrop(st: &mut State, canvas: &mut Canvas, r: IRect, k: u32, of
     map.clear();
     canvas.save(seen, &mut map);
     for op in &e.ops {
-        apply(op, &mut map, size, s);
+        apply(op, &mut map, size, s, Edge::Mirror);
     }
     let cov = coverage(st, e, seen, off);
     for (i, y) in (seen.y0..seen.y1).enumerate() {
@@ -224,12 +229,7 @@ fn straight(p: u32) -> u32 {
     a << 24 | c(16) | c(8) | c(0)
 }
 
-fn apply(op: &Op, map: &mut Vec<u32>, (w, h): (usize, usize), s: f32) {
-    let blurred = |map: Vec<u32>, sigma: f32| {
-        let mut c = Canvas { width: w as u32, height: h as u32, pixels: Pixels::Own(map) };
-        c.blur(c.bounds(), sigma);
-        c.pixels.into_vec()
-    };
+fn apply(op: &Op, map: &mut [u32], (w, h): (usize, usize), s: f32, edge: Edge) {
     match *op {
         Op::Matrix(m) => {
             // The pixels of a box are mostly runs of one color.
@@ -241,7 +241,7 @@ fn apply(op: &Op, map: &mut Vec<u32>, (w, h): (usize, usize), s: f32) {
                 *p = last.1;
             }
         }
-        Op::Blur(sigma) => *map = blurred(std::mem::take(map), sigma * s),
+        Op::Blur(sigma) => blur(map, w, sigma * s, edge),
         Op::Shadow { dx, dy, sigma, color } => {
             let (dx, dy) = ((dx * s).round() as isize, (dy * s).round() as isize);
             let premul = scale(color | 0xff00_0000, color >> 24);
@@ -254,7 +254,7 @@ fn apply(op: &Op, map: &mut Vec<u32>, (w, h): (usize, usize), s: f32) {
                     }
                 }
             }
-            let under = blurred(under, sigma * s);
+            blur(&mut under, w, sigma * s, edge);
             for (p, u) in map.iter_mut().zip(under) {
                 *p = p.wrapping_add(scale(u, 255 - (*p >> 24)));
             }

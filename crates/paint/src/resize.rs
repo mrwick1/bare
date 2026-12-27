@@ -94,12 +94,25 @@ impl Axis {
         }).collect())
     }
 
-    /// The same, with no pixel before `a` or after `b`.
-    pub fn within(mut self, (a, b): (u32, u32)) -> Axis {
-        for p in &mut self.0 {
-            (p.0, p.1) = (p.0.clamp(a.min(b), b), p.1.clamp(a.min(b), b));
-        }
-        self
+    /// The pixels `vis` of the canvas, where the part `from..to` of a picture of `s` fills the pixels `place`. The rounding is the one of Skia
+    /// in the tiles of Chrome: 32 bits, a tile for each 254 pixels, and a new start for each 127 pixels of a row (`run`). It decides the
+    /// places in the middle of two steps. No color comes from a pixel outside the part.
+    pub fn drawn(s: u32, (from, to): (f64, f64), place: (i32, i32), vis: (i32, i32), run: bool) -> Axis {
+        let (lo, hi) = (from.floor() as i64, (to - 1e-3).ceil() as i64 - 1);
+        let hi = hi.clamp(0, i64::from(s) - 1);
+        let lo = lo.clamp(0, hi);
+        let scale = (place.1 - place.0) as f32 / (to - from) as f32;
+        let start = place.0 as f32 - from as f32 * scale;
+        let back = 1.0 / scale;
+        let step = (f64::from(back) * 4_294_967_296.0) as i64;
+        Axis((vis.0..vis.1).map(|x| {
+            let tile = (x - 1).max(0) / 254 * 254;
+            let first = place.0.max(tile);
+            let head = if run { first + (x - first) / 127 * 127 } else { x };
+            let at = ((head - tile) as f32 + 0.5) * back + -(start - tile as f32) * back;
+            let f = ((f64::from(at) * 4_294_967_296.0) as i64 - (1 << 31) + step * i64::from(x - head)) >> 16;
+            ((f >> 16).clamp(lo, hi) as u32, ((f >> 16) + 1).clamp(lo, hi) as u32, (f >> 12 & 15) as u64)
+        }).collect())
     }
 
     /// Each row of the place: the two rows of the picture `src`, `w` wide, and the parts of the second.

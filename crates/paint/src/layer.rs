@@ -281,18 +281,13 @@ impl Canvas<'_> {
         let side = |s: u32, k: f64| (f64::from(s) / k).round().max(1.0) as u32;
         let from = crate::resize::level_size(size, (side(size.0, p.k[0]), side(size.1, p.k[1])));
         let small = (from != size).then(|| scaled.get(&l.bitmap, from.0, from.1));
-        // The numbers of Skia are 32 bits: that decides a place in the middle of two steps.
-        let axis = |s: u32, all: u32, i: usize, skip: i32, n: i32| {
-            let side = f64::from([r.x1 - r.x0, r.y1 - r.y0][i]);
+        let axis = |s: u32, all: u32, i: usize, place: (i32, i32), vis: (i32, i32)| {
             let part = f64::from(s) / f64::from(all);
-            let k = f64::from((1.0 / f64::from((1.0 / (p.k[i] * part)) as f32)) as f32);
-            let from = f64::from((p.from[i] * part) as f32);
-            // No color comes from a pixel outside the part.
-            let used = (from.floor() as u32, ((from + side * k - 1e-3).ceil() as u32).clamp(1, s) - 1);
-            Axis::placed(s, k, -f64::from(skip) - from / k, n as usize).within(used)
+            let from = p.from[i] * part;
+            Axis::drawn(s, (from, from + p.k[i] * part * f64::from(place.1 - place.0)), place, vis, i == 0)
         };
-        let ax = axis(from.0, size.0, 0, vis.x0 - r.x0, vis.x1 - vis.x0);
-        let ay = axis(from.1, size.1, 1, vis.y0 - r.y0, vis.y1 - vis.y0);
+        let ax = axis(from.0, size.0, 0, (r.x0, r.x1), (vis.x0, vis.x1));
+        let ay = axis(from.1, size.1, 1, (r.y0, r.y1), (vis.y0, vis.y1));
         let (src, color, w) = (small.as_deref().unwrap_or(&l.bitmap.2[..]), premul(l.color), self.width as usize);
         let rows = self.pixels[vis.y0 as usize * w..vis.y1 as usize * w].chunks_exact_mut(w).map(|row| &mut row[vis.x0 as usize..vis.x1 as usize]);
         let pre = |q| if small.is_some() { q } else { pre(q) };
