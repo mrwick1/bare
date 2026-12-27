@@ -2,13 +2,14 @@
 //!
 //! Each format has two steps. `size` reads the header only and allocates nothing. `decode` checks the same limits, then reads the
 //! pixels. A file over a limit fails with an error before any pixel buffer exists: a bad image cannot use the memory of the page.
-//! The crates are `png`, `zune-jpeg`, `image-webp` and `gif` (pure Rust). Animation is not supported: the first frame of an
+//! The crates are `png`, `image-webp` and `gif` (pure Rust); JPEG is in `jpeg.rs`. Animation is not supported: the first frame of an
 //! animated WebP or GIF is decoded and the rest is not read. A GIF frame is put at its place on a clear screen of the size of the
 //! file; the decoder gives that frame in its own buffer first.
 
 use std::io::Cursor;
 use std::sync::Arc;
-use zune_jpeg::zune_core::bytestream::ZCursor;
+
+mod jpeg;
 
 /// The bytes of one file. The caller reads at most this much from the network.
 pub const MAX_BYTES: usize = 32 << 20;
@@ -72,10 +73,8 @@ pub fn size(b: &[u8]) -> Result<(u32, u32), Error> {
             check(i.width, i.height)
         }
         Kind::Jpeg => {
-            let mut d = zune_jpeg::JpegDecoder::new(ZCursor::new(b));
-            d.decode_headers().map_err(|_| Error::Corrupt)?;
-            let i = d.info().ok_or(Error::Corrupt)?;
-            check(u32::from(i.width), u32::from(i.height))
+            let d = jpeg::Decoder::new(b)?;
+            Ok((d.width, d.height))
         }
         Kind::Webp => {
             let d = image_webp::WebPDecoder::new(Cursor::new(b)).map_err(|_| Error::Corrupt)?;
@@ -131,14 +130,7 @@ pub fn decode(b: &[u8]) -> Result<Image, Error> {
             return Ok(Image { width, height, pixels });
         }
         Kind::Jpeg => {
-            let opts = zune_jpeg::zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA);
-            let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(b), opts);
-            d.decode_headers().map_err(|_| Error::Corrupt)?;
-            if d.output_buffer_size() != Some(n * 4) {
-                return Err(Error::Corrupt);
-            }
-            d.decode_into(bytes).map_err(|_| Error::Corrupt)?;
-            widen(bytes, n, 4, |p| argb(255, p[0], p[1], p[2]));
+            jpeg::Decoder::new(b)?.decode(words)?;
             return Ok(Image { width, height, pixels });
         }
         Kind::Webp => {
@@ -189,3 +181,5 @@ fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod jpeg_tests;

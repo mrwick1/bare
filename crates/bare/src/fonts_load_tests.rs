@@ -58,7 +58,7 @@ fn state(p: &Page, i: u16) -> &'static str {
     match p.fonts.set().face(i).map(|w| &w.state) {
         Some(State::Unloaded) => "unloaded",
         Some(State::Loading) => "loading",
-        Some(State::Loaded(_)) => "loaded",
+        Some(State::Loaded(_) | State::Installed(..)) => "loaded",
         Some(State::Failed) => "failed",
         None => "none",
     }

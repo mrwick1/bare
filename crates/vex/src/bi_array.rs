@@ -540,12 +540,27 @@ fn splice(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     Ok(a.value())
 }
 
+/// `IsConcatSpreadable`: does `concat` add the elements of `v`, and not `v` itself?
+fn spreads(rt: &mut Realm, v: Value) -> R<bool> {
+    if Realm::obj(v).is_none() {
+        return Ok(false);
+    }
+    // No script can have the symbol before `Symbol` has its members.
+    if let Some(k) = rt.concat_spreadable {
+        let own = rt.get_prop(v, Key::Name(k))?;
+        if !own.is_undefined() {
+            return Ok(Realm::truthy(own));
+        }
+    }
+    rt.is_array_value(v)
+}
+
 fn concat(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let o = this_val(rt, this)?;
     let a = species_create(rt, o, 0.0)?;
     let mut n = 0.0;
     for e in std::iter::once(o).chain(args.iter().copied()) {
-        if Realm::obj(e).is_some_and(|x| rt.is_array(x)) {
+        if spreads(rt, e)? {
             let len = len_of(rt, e)?;
             if n + len > MAX_LEN {
                 return rt.type_error("the length of the result would be above 2^53 - 1");
