@@ -22,9 +22,8 @@
 //! background, before the blocks in it), the positive ones last, sorted by `z-index` and then by tree order. A flex or grid
 //! item paints as an inline-block (step 4). A page with no `opacity` and no `z-index` skips all of this.
 //!
-//! `opacity` under 1 is a layer: `PushLayer` keeps the pixels behind the box, the box paints as usual, and `PopLayer`
-//! mixes the result with the kept pixels. Over an opaque backdrop that is the same as drawing the box in a layer of its own and
-//! mixing the layer in, and it needs no second canvas. The layer covers the border boxes and the text of the whole box.
+//! `opacity` under 1 is a layer: `PushLayer` keeps the pixels behind the box and clears them, the box paints as usual, and
+//! `PopLayer` mixes the result with the kept pixels. So the layer has its own alpha and needs no second canvas. The layer covers the border boxes and the text of the whole box.
 //!
 //! Gaps, on purpose: `double`, `groove`, `ridge`, `inset` and `outset` borders draw as `solid`. A rounded
 //! box draws its border in one color (with four colors the sides are square), `dashed` and `dotted` borders that are
@@ -354,7 +353,7 @@ impl DisplayList {
         }
         if canvas.a > 0 {
             // A translucent canvas color mixes with white. With alpha 255 the mix is the color itself.
-            self.background = crate::canvas::blend(argb(canvas), 0xffff_ffff, canvas.a as u32);
+            self.background = crate::canvas::blend(argb(canvas) | 0xff00_0000, 0xffff_ffff, canvas.a as u32);
         }
         let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
         let mut contained = false;
@@ -784,8 +783,9 @@ impl<'a> Builder<'a> {
             self.release(&mine);
             return;
         }
-        let mut layer = false;
-        if self.page.stack && i > 0 {
+        let mut layer = None;
+        let blend = if self.page.layers && i > 0 && style.has(groups::BOX) { effects::blend(style) } else { Keyword::Normal };
+        if self.page.stack && i > 0 || blend != Keyword::Normal {
             let alpha = match style.get(Property::Opacity) {
                 Value::Number(o) if o < 1.0 => (o * 255.0 + 0.5) as u8,
                 _ => 255,
@@ -794,7 +794,7 @@ impl<'a> Builder<'a> {
                 self.release(&mine);
                 return;
             }
-            if alpha < 255 {
+            if alpha < 255 || blend != Keyword::Normal {
                 let mut r = self.extent(i);
                 if let Some(t) = self.lay.turn_of(f.node) {
                     r = out_box(bare_css::transform::bounds(t.m, [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32]));
@@ -804,8 +804,13 @@ impl<'a> Builder<'a> {
                     self.release(&mine);
                     return;
                 }
-                self.list.items.push(Item::PushLayer { r, alpha });
-                layer = true;
+                layer = Some(self.list.items.len());
+                if blend == Keyword::Normal {
+                    self.list.items.push(Item::PushLayer { r, alpha });
+                } else {
+                    // What the box gives in the end is what goes on the page with the blend mode: with its filter, its turn and its opacity.
+                    self.list.open_effect(r, crate::effect::Effect { blend, alpha, ..Default::default() });
+                }
             }
         }
         // A box that is turned or flipped draws into a bitmap of its own that goes back under the matrix (`Item::PushTransform`). What is inside is
@@ -820,8 +825,8 @@ impl<'a> Builder<'a> {
                 if let Some((at, _)) = turn {
                     self.end_turn(at, outer);
                 }
-                if layer {
-                    self.list.items.push(Item::PopLayer);
+                if let Some(at) = layer {
+                    self.list.close_layer(at);
                 }
                 self.release(&mine);
                 return;
@@ -844,8 +849,8 @@ impl<'a> Builder<'a> {
                 if let Some((at, _)) = turn {
                     self.end_turn(at, outer);
                 }
-                if layer {
-                    self.list.items.push(Item::PopLayer);
+                if let Some(at) = layer {
+                    self.list.close_layer(at);
                 }
                 self.release(&mine);
                 return;
@@ -1045,8 +1050,8 @@ impl<'a> Builder<'a> {
         if let Some((at, _)) = turn {
             self.end_turn(at, outer);
         }
-        if layer {
-            self.list.items.push(Item::PopLayer);
+        if let Some(at) = layer {
+            self.list.close_layer(at);
         }
         self.depth -= 1;
     }

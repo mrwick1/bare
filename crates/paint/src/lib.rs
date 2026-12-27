@@ -410,7 +410,7 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 let r = at(r).intersect(clip).intersect(bounds);
                 st.layers.push((r, alpha, st.saved.len()));
                 if !r.is_empty() {
-                    canvas.save(r, st.saved);
+                    canvas.open(r, st.saved);
                 }
             }
             Item::PopLayer => {

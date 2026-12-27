@@ -3,12 +3,12 @@
 //! The builder puts the items of the box between `Item::PushEffect` and `Item::PopEffect`, and the numbers in an `Effect`. A page with none of
 //! these properties has no such item and never gets here.
 //!
-//! The canvas has no alpha. With only a clip and masks the box draws on the canvas as usual, and each pixel then goes back to what was there by
-//! the part that is cut off: that needs one copy of the backdrop. A filter or a blend mode needs the alpha of the box: `matte` draws it over
-//! white and over black, as `smooth.rs` does, and the difference is the alpha.
+//! With only a clip the box draws on the canvas as usual, and each pixel then goes back to what was there by the part that is cut off: that needs
+//! one copy of the backdrop. A box with a mask draws on the same place of the canvas, made clear first (`Canvas::open`), and goes over the copy.
+//! A filter or a blend mode needs more room than what shows: `matte` draws the box in a clear bitmap.
 
 use crate::blur::{Edge, blur};
-use crate::canvas::{Canvas, IRect, Pixels, blend, lay};
+use crate::canvas::{Canvas, IRect, Pixels, blend, lay, tint_one};
 use crate::display::Item;
 use crate::smooth::{scale, take};
 use crate::{State, items};
@@ -43,11 +43,13 @@ pub struct Effect {
     /// The bottom one first.
     pub masks: Vec<Mask>,
     pub blend: Keyword,
+    /// The `opacity` of a box with a blend mode.
+    pub alpha: u8,
 }
 
 impl Default for Effect {
     fn default() -> Effect {
-        Effect { ops: Vec::new(), clip: None, masks: Vec::new(), blend: Keyword::Normal }
+        Effect { ops: Vec::new(), clip: None, masks: Vec::new(), blend: Keyword::Normal, alpha: 255 }
     }
 }
 
@@ -60,9 +62,11 @@ pub fn reach(ops: &[Op]) -> f32 {
     }).sum()
 }
 
-/// Draw `body` into the bitmap `r` (canvas pixels), which holds `pixels`. The clips and the round clips that are open around do not count.
-pub(crate) fn into(st: &mut State, body: &[Item], r: IRect, off: (i32, i32), pixels: Vec<u32>) -> Vec<u32> {
-    let mut sub = Canvas { width: (r.x1 - r.x0) as u32, height: (r.y1 - r.y0) as u32, pixels: Pixels::Own(pixels), by: (0.0, 0.0), nest: (0, 0) };
+/// The pixels of `body` in `r` (canvas pixels), premultiplied, with their alpha. The clips and the round clips that are open around do not count.
+/// `nest`: the one of the canvas (`Canvas::nest`).
+fn matte(st: &mut State, body: &[Item], r: IRect, off: (i32, i32), nest: (i32, i32)) -> Vec<u32> {
+    let n = (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize;
+    let mut sub = Canvas { width: (r.x1 - r.x0) as u32, height: (r.y1 - r.y0) as u32, pixels: Pixels::Own(take(st, n, 0)), by: (0.0, 0.0), nest };
     let rounds = std::mem::take(st.rounds);
     let base = st.base;
     st.base = (base.0 - r.x0, base.1 - r.y0);
@@ -72,18 +76,6 @@ pub(crate) fn into(st: &mut State, body: &[Item], r: IRect, off: (i32, i32), pix
     st.base = base;
     *st.rounds = rounds;
     sub.pixels.into_vec()
-}
-
-/// The pixels of `body` in `r`, premultiplied, with their alpha.
-fn matte(st: &mut State, body: &[Item], r: IRect, off: (i32, i32)) -> Vec<u32> {
-    let n = (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize;
-    let [mut map, black] = [0xffff_ffff, 0xff00_0000].map(|fill| {
-        let px = take(st, n, fill);
-        into(st, body, r, off, px)
-    });
-    crate::smooth::alpha(&mut map, &black);
-    st.spare.push(black);
-    map
 }
 
 /// Draw the box `r` (page pixels) with the effect `k`.
@@ -103,17 +95,21 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
     let w = (seen.x1 - seen.x0) as usize;
     let stride = canvas.width as usize;
     if e.ops.is_empty() && e.blend == Keyword::Normal {
+        // A mask works on a layer. A clip cuts what is drawn on the page.
+        let layer = !e.masks.is_empty();
         let mut saved = st.spare.pop().unwrap_or_default();
         saved.clear();
-        canvas.save(seen, &mut saved);
+        if layer { canvas.open(seen, &mut saved) } else { canvas.save(seen, &mut saved) }
         st.clips.push(seen);
         items(st, canvas, body, off);
         st.clips.pop();
-        let cov = coverage(st, e, seen, off);
+        let cov = coverage(st, e, seen, off, canvas.nest);
         for (y, (old, cov)) in (seen.y0..).zip(saved.chunks(w).zip(cov.chunks(w))) {
             let row = &mut canvas.pixels[y as usize * stride + seen.x0 as usize..][..w];
             for ((p, &o), &c) in row.iter_mut().zip(old).zip(cov) {
-                if c != 255 && *p != o {
+                if layer {
+                    *p = tint_one(scale(*p, u32::from(c)), o);
+                } else if c != 255 && *p != o {
                     *p = blend(*p, o, u32::from(c));
                 }
             }
@@ -123,12 +119,12 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
     }
     // What the filters read: past the edge of what shows, and past the edge of the box.
     let from = grow(seen, out).intersect(grow(own, out));
-    let mut map = matte(st, body, from, off);
+    let mut map = matte(st, body, from, off, canvas.nest);
     let size = ((from.x1 - from.x0) as usize, (from.y1 - from.y0) as usize);
     for op in &e.ops {
         apply(op, &mut map, size, s, Edge::Clear);
     }
-    let cov = if e.clip.is_some() || !e.masks.is_empty() { coverage(st, e, seen, off) } else { Vec::new() };
+    let cov = if e.clip.is_some() || !e.masks.is_empty() { coverage(st, e, seen, off, canvas.nest) } else { Vec::new() };
     for y in seen.y0..seen.y1 {
         let row = &mut canvas.pixels[y as usize * stride + seen.x0 as usize..][..w];
         let src = &map[(y - from.y0) as usize * size.0 + (seen.x0 - from.x0) as usize..][..w];
@@ -138,11 +134,18 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
         }
         for (i, (d, &p)) in row.iter_mut().zip(src).enumerate() {
             let p = if cov.is_empty() { p } else { scale(p, u32::from(cov[(y - seen.y0) as usize * w + i])) };
+            let p = if e.alpha == 255 { p } else { scale(p, u32::from(e.alpha)) };
             match p >> 24 {
                 0 => {}
+                _ if matches!(e.blend, Keyword::Multiply | Keyword::Screen) => *d = twice(e.blend, p, *d),
                 255 if e.blend == Keyword::Normal => *d = p,
-                a if e.blend == Keyword::Normal => *d = p.wrapping_add(scale(*d, 255 - a)) | 0xff00_0000,
-                a => *d = blend(mixed(e.blend, *d, straight(p)), *d, a) | 0xff00_0000,
+                _ if e.blend == Keyword::Normal => *d = tint_one(p, *d),
+                a if *d >> 24 == 255 => *d = blend(mixed(e.blend, *d, straight(p)), *d, a),
+                a => {
+                    // In a layer that is clear here: the mode counts only where the layer has a color.
+                    let back = *d >> 24;
+                    *d = tint_one(blend(scale(mixed(e.blend, straight(*d), straight(p)), a), p, back), *d);
+                }
             }
         }
     }
@@ -165,19 +168,19 @@ pub(crate) fn backdrop(st: &mut State, canvas: &mut Canvas, r: IRect, k: u32, of
     for op in &e.ops {
         apply(op, &mut map, size, s, Edge::Mirror);
     }
-    let cov = coverage(st, e, seen, off);
+    let cov = coverage(st, e, seen, off, canvas.nest);
     for (i, y) in (seen.y0..seen.y1).enumerate() {
         let row = &mut canvas.pixels[y as usize * canvas.width as usize + seen.x0 as usize..][..size.0];
         for ((d, &p), &c) in row.iter_mut().zip(&map[i * size.0..]).zip(&cov[i * size.0..]) {
             let p = scale(p, u32::from(c));
-            *d = p.wrapping_add(scale(*d, 255 - (p >> 24))) | 0xff00_0000;
+            *d = tint_one(p, *d);
         }
     }
     st.spare.push(map);
 }
 
 /// How much of each pixel of `r` the clip and the masks of `e` keep.
-fn coverage(st: &mut State, e: &Effect, r: IRect, off: (i32, i32)) -> Vec<u8> {
+fn coverage(st: &mut State, e: &Effect, r: IRect, off: (i32, i32), nest: (i32, i32)) -> Vec<u8> {
     let (list, s) = (st.list, st.scale);
     let (w, h) = ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32);
     let n = w as usize * h as usize;
@@ -197,7 +200,7 @@ fn coverage(st: &mut State, e: &Effect, r: IRect, off: (i32, i32)) -> Vec<u8> {
     }
     let mut all = vec![0u8; n];
     for (i, m) in e.masks.iter().enumerate() {
-        let px = matte(st, &list.hidden[m.from as usize..m.to as usize], r, off);
+        let px = matte(st, &list.hidden[m.from as usize..m.to as usize], r, off, nest);
         for (a, &p) in all.iter_mut().zip(&px) {
             // The channels are premultiplied, so the luminance has the alpha in it.
             let v = if m.luminance { ((p >> 16 & 255) * 54 + (p >> 8 & 255) * 183 + (p & 255) * 19 + 128) >> 8 } else { p >> 24 };
@@ -217,6 +220,18 @@ fn coverage(st: &mut State, e: &Effect, r: IRect, off: (i32, i32)) -> Vec<u8> {
         *o = ((u32::from(*o) * u32::from(a) + 127) / 255) as u8;
     }
     out
+}
+
+/// `multiply` or `screen` of the premultiplied pixels `s` and `d`: Skia rounds each product by itself.
+fn twice(mode: Keyword, s: u32, d: u32) -> u32 {
+    let (sa, da) = (s >> 24, d >> 24);
+    let part = |a: u32, b: u32| (a * b + 127) / 255;
+    let one = |k: u32| {
+        let (s, d) = (s >> k & 255, d >> k & 255);
+        let c = if mode == Keyword::Screen { s + d - part(s, d) } else { part(s, 255 - da) + part(d, 255 - sa) + part(s, d) };
+        c.min(255) << k
+    };
+    (sa + da - part(sa, da)) << 24 | one(16) | one(8) | one(0)
 }
 
 /// A premultiplied pixel with its color as it is.

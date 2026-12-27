@@ -502,14 +502,15 @@ fn cell(p: i32) -> usize {
     ((p - raster_tile(p)) & 7) as usize
 }
 
-/// The color `p` with `d` of the pattern, over the opaque pixel `under`.
+/// The color `p` with `d` of the pattern, over the pixel `under`.
 #[inline(always)]
 fn over(p: [f32; 4], d: f32, under: u32) -> u32 {
-    let u = [under >> 16 & 255, under >> 8 & 255, under & 255, 255].map(|c| c as f32);
+    let u = [under >> 16 & 255, under >> 8 & 255, under & 255, under >> 24].map(|c| c as f32);
     let rest = 1.0 - p[3] / 255.0;
     // 2^23: the sum has the whole number in its low bits, rounded to the nearest one.
-    let c: [u32; 4] = std::array::from_fn(|i| ((p[i] + d).max(0.0).min(p[3]) + u[i] * rest + 8_388_608.0).to_bits());
-    0xff00_0000 | (c[0] & 255) << 16 | (c[1] & 255) << 8 | c[2] & 255
+    let d = [d, d, d, 0.0];
+    let c: [u32; 4] = std::array::from_fn(|i| ((p[i] + d[i]).max(0.0).min(p[3]) + u[i] * rest + 8_388_608.0).to_bits());
+    (c[3] & 255) << 24 | (c[0] & 255) << 16 | (c[1] & 255) << 8 | c[2] & 255
 }
 
 /// The color `p` with `d` of the pattern, in the picture of one tile.
@@ -519,16 +520,17 @@ fn level(p: [f32; 4], d: f32) -> u32 {
     c.iter().fold(0, |out, v| out << 8 | (v + 8_388_608.0).to_bits() & 255)
 }
 
-/// `cov` of the color `p` with `d` of the pattern, over the opaque pixel `under`: a pixel on the edge of a shape.
+/// `cov` of the color `p` with `d` of the pattern, over the pixel `under`: a pixel on the edge of a shape.
 fn rim(p: [f32; 4], d: f32, under: u32, cov: u8) -> u32 {
-    let u = [under >> 16 & 255, under >> 8 & 255, under & 255].map(|c| c as f32);
+    let u = [under >> 16 & 255, under >> 8 & 255, under & 255, under >> 24].map(|c| c as f32);
+    let d = [d, d, d, 0.0];
     let (cov, a) = (f32::from(cov) * (1.0 / 255.0), p[3] / 255.0);
-    let c: [u32; 3] = std::array::from_fn(|i| {
-        let s = (p[i] + d).max(0.0).min(p[3]);
+    let c: [u32; 4] = std::array::from_fn(|i| {
+        let s = (p[i] + d[i]).max(0.0).min(p[3]);
         // Skia has two ways: it blends with the coverage last when the color has no alpha.
         (if a == 1.0 { fma(s - u[i], cov, u[i]) } else { fma(u[i], 1.0 - a * cov, s * cov) } + 8_388_608.0).to_bits() & 255
     });
-    0xff00_0000 | c[0] << 16 | c[1] << 8 | c[2]
+    c[3] << 24 | c[0] << 16 | c[1] << 8 | c[2]
 }
 
 /// `over` for a color with no alpha.
