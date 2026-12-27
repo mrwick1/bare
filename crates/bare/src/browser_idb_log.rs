@@ -386,7 +386,7 @@ fn put(b: &mut Vec<u8>, db: &str, store: &str, k: &[u8], row: &Row, names: &Hash
 }
 
 /// Read `b.len()` bytes at `off` of `f`.
-fn read_at(f: &File, off: u64, b: &mut [u8]) -> io::Result<()> {
+pub(crate) fn read_at(f: &File, off: u64, b: &mut [u8]) -> io::Result<()> {
     #[cfg(unix)]
     return std::os::unix::fs::FileExt::read_exact_at(f, b, off);
     #[cfg(windows)]
@@ -436,7 +436,7 @@ fn live(dbs: &HashMap<String, Db>) -> u64 {
 }
 
 /// The file name of `origin`: FNV-1a 64. The file starts with the origin, so a collision is found, not read.
-fn file_name(origin: &str) -> String {
+pub(crate) fn file_name(origin: &str) -> String {
     let h = origin.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
     format!("{h:016x}.log")
 }

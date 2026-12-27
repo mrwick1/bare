@@ -1016,19 +1016,23 @@ impl App for Shell {
 
     fn tick(&mut self, ctl: &mut Control) -> Option<Instant> {
         let mut next: Option<Instant> = None;
-        let mut redraw = false;
+        let mut ran_here = false;
         for (i, s) in self.pages.iter_mut().enumerate() {
             let Some(page) = s.page.as_mut() else { continue };
             let (ran, due) = page.tick();
-            redraw |= ran && i == self.cur;
+            ran_here |= ran && i == self.cur;
             next = [next, due, page.idle_wake()].into_iter().flatten().min();
         }
         self.save_hsts();
         if let Some(due) = self.save_tabs(Instant::now(), false) {
             next = Some(next.map_or(due, |n| n.min(due)));
         }
-        if redraw {
+        // A task that ran asks for a frame only when it changed what the window draws: the mode (`follow_focus`) or the page.
+        let mut redraw = false;
+        if ran_here {
+            let mode = self.keys.mode;
             self.follow_focus(true);
+            redraw = mode != self.keys.mode || self.page().changed();
         }
         if let Some(due) = self.saver.as_mut().and_then(|s| s.tick(bare_net::vclock::instant())) {
             next = Some(next.map_or(due, |n| n.min(due)));

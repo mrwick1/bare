@@ -9,14 +9,13 @@
 //!   and 2.416 em: 203 px at 13.3333 px with `size` 20. The numbers match Chrome for 9, 12, 13.3333, 15, 18 and 40 px
 //!   and are 1 to 3 px off for some other sizes (to verify: why; the hinted advance of Skia is the likely cause).
 //! - A button made from an `<input>` is as wide as its label (`value`, or `Submit` and `Reset`) and one line high.
-//! - A `<select>` is as wide as its widest option, plus what its padding and arrow take (the UA padding), and one line high.
+//! - A `<select>` is as wide as its widest option, plus the room around it and its arrow (`around`), and one line high.
 //! - A `<textarea>` is `cols` letters (20) wide, with the width of a scrollbar when it scrolls (Chrome always reserves it),
 //!   and `rows` lines high (2). Its text is a child of the element and goes through the normal layout.
 //! - A `<button>` has children: its content is laid out as in any inline-block. Chrome centers that content in the height.
 //!
 //! The text of a field (the `value`, the placeholder) has no box: paint draws it in the content box.
 
-use crate::block::SCROLLBAR;
 use crate::boxes::Tree;
 use crate::font::{self, Metrics};
 use bare_css::cascade::ComputedStyle;
@@ -109,13 +108,12 @@ pub fn of(tree: &Tree, node: NodeId) -> Option<Control> {
     None
 }
 
-/// The average letter width that Chrome uses for a font of `size` pixels, and the width of the font box.
-fn avg_width(size: f32) -> f32 {
-    (size * 0.644).round()
-}
-
-fn max_width(size: f32) -> f32 {
-    (size * 2.416).round()
+/// The average letter width that Chrome uses for a font, and the width of the font box. A width with a half pixel or more goes up to
+/// the next whole pixel, and one with less stays as it is.
+fn letter_widths(m: &Metrics) -> (f32, f32) {
+    let (average, widest) = m.face.chain().and_then(crate::web::letter_widths).unwrap_or((0.644, 2.416));
+    let average = m.size * average;
+    (average.max(average.round()), (m.size * widest).round())
 }
 
 /// A positive whole number in an attribute, or `default`.
@@ -223,7 +221,10 @@ fn fitted_size(tree: &Tree, node: NodeId, control: Control, m: &Metrics, line: f
     let text = fitted(tree, node, control);
     let w = text.split('\n').map(|l| text_width(m, l)).fold(0.0f32, f32::max);
     match control {
-        Control::Select => (w, if options(tree, node).is_empty() { 0.0 } else { line }),
+        Control::Select => {
+            let (top, right, bottom, left) = around(tree.style(node));
+            (w + left + right, if options(tree, node).is_empty() { 0.0 } else { line } + top + bottom)
+        }
         _ => (w.max(1.0), line * text.split('\n').count() as f32),
     }
 }
@@ -322,6 +323,11 @@ pub fn wrap(text: &str, w: f32, m: &Metrics) -> Vec<Vline> {
     out
 }
 
+/// The room (top, right, bottom, left) between the padding of a `<select>` and its text. The arrow is at the right. `appearance: none` takes it away.
+pub fn around(style: &ComputedStyle) -> (f32, f32, f32, f32) {
+    if style.get(Property::Appearance) == bare_css::values::Value::Keyword(Keyword::None) { (0.0, 0.0, 0.0, 0.0) } else { (1.0, 16.0, 1.0, 4.0) }
+}
+
 /// The size of the content box when `width` and `height` are `auto`: (width, height). `None` for a control that has no size
 /// of its own (a checkbox, a `<button>`).
 pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
@@ -333,8 +339,8 @@ pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
     }
     match control {
         Control::Field => {
-            let (avg, chars) = (avg_width(m.size), count(tree, node, tree.controls.size, 20) as f32);
-            Some(((chars * avg).ceil() + max_width(m.size) - avg, line))
+            let ((avg, max), chars) = (letter_widths(&m), count(tree, node, tree.controls.size, 20) as f32);
+            Some((((chars * avg).ceil() + max - avg).ceil(), line))
         }
         Control::Label => Some((text_width(&m, label(tree, node)), line)),
         // The button is as tall as a button (padding 1 and border 2, above and below).
@@ -344,12 +350,13 @@ pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
         }
         Control::Select => {
             let widest = options(tree, node).iter().map(|&o| text_width(&m, &option_text(tree, o))).fold(0.0f32, f32::max);
-            Some((widest, line))
+            let (top, right, bottom, left) = around(style);
+            Some((widest.ceil() + left + right, line + top + bottom))
         }
         Control::TextArea => {
             let (cols, rows) = (count(tree, node, tree.controls.cols, 20) as f32, count(tree, node, tree.controls.rows, 2) as f32);
-            let bar = if matches!(tree.overflow(node).1, Keyword::Auto | Keyword::Scroll) && !tree.no_bars(node) { SCROLLBAR } else { 0.0 };
-            Some((cols * avg_width(m.size) + bar, rows * line))
+            let bar = if matches!(tree.overflow(node).1, Keyword::Auto | Keyword::Scroll) { tree.bar(node) } else { 0.0 };
+            Some(((cols * letter_widths(&m).0).ceil() + bar, rows * line))
         }
         Control::Check { .. } | Control::Button => None,
     }
@@ -362,12 +369,15 @@ pub fn baseline(tree: &Tree, node: NodeId, content_height: f32) -> f32 {
     let m = Metrics::of(style);
     let line = m.line_height(style);
     // The line box has the ascent and the descent in its middle: half of the free room is above the letters.
-    (content_height - line).max(0.0) / 2.0 + (line - m.normal_line_height()) / 2.0 + m.ascent
+    (content_height - line).max(0.0) / 2.0 + font::floor((line - (m.ascent + m.descent)) / 2.0) + m.ascent
 }
 
 #[cfg(test)]
 mod tests {
     use crate::block::tests::{rect, run};
+
+    /// The UA sheet gives a control Arial. The letters of this face are all 8 px wide.
+    const MONO: &str = "button, input, select { font-family: monospace }";
 
     fn at(html: &str, css: &str, id: &str) -> (f32, f32) {
         let r = rect(html, css, id);
@@ -392,11 +402,11 @@ mod tests {
     #[test]
     fn buttons_are_as_wide_as_their_label() {
         // "Submit" is 6 letters of 8 px: 48, plus padding 12 and border 4 (border-box in Chrome too).
-        assert_eq!(at("<input id=a type=submit>", "", "a"), (64.0, 24.0));
-        assert_eq!(at("<input id=a type=button value=Go>", "", "a"), (32.0, 24.0));
-        assert_eq!(at("<input id=a type=reset>", "", "a"), (56.0, 24.0));
-        assert_eq!(at("<button id=a>Log in</button>", "", "a"), (64.0, 24.0));
-        assert_eq!(at("<button id=a style='height:60px'>x</button>", "", "a").1, 60.0);
+        assert_eq!(at("<input id=a type=submit>", MONO, "a"), (64.0, 24.0));
+        assert_eq!(at("<input id=a type=button value=Go>", MONO, "a"), (32.0, 24.0));
+        assert_eq!(at("<input id=a type=reset>", MONO, "a"), (56.0, 24.0));
+        assert_eq!(at("<button id=a>Log in</button>", MONO, "a"), (64.0, 24.0));
+        assert_eq!(at("<button id=a style='height:60px'>x</button>", MONO, "a").1, 60.0);
     }
 
     #[test]
@@ -416,10 +426,10 @@ mod tests {
     #[test]
     fn a_select_is_as_wide_as_its_widest_option() {
         // Text, then 22 px: border 2, padding 20.
-        assert_eq!(at("<select id=a><option>a</option></select>", "", "a"), (30.0, 22.0));
-        assert_eq!(at("<select id=a><option>abcdefghij</option><option>x</option></select>", "", "a"), (102.0, 22.0));
-        assert_eq!(at("<select id=a></select>", "", "a"), (22.0, 22.0));
-        assert_eq!(at("<select id=a><optgroup><option> a   b </option></optgroup></select>", "", "a"), (22.0 + 24.0, 22.0));
+        assert_eq!(at("<select id=a><option>a</option></select>", MONO, "a"), (30.0, 22.0));
+        assert_eq!(at("<select id=a><option>abcdefghij</option><option>x</option></select>", MONO, "a"), (102.0, 22.0));
+        assert_eq!(at("<select id=a></select>", MONO, "a"), (22.0, 22.0));
+        assert_eq!(at("<select id=a><optgroup><option> a   b </option></optgroup></select>", MONO, "a"), (22.0 + 24.0, 22.0));
     }
 
     #[test]
