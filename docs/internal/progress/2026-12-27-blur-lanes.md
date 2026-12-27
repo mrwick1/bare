@@ -81,3 +81,11 @@ All 8 tests of the blur module pass (the 2 old ones and 6 new ones, release). Th
 - `box-shadow` has its own code (`shadow.rs`) and does not use `blur.rs`; no change there.
 - For a deviation over about 135 px most of the time goes to the parts before and after the pixels (up to 4,103 places on each side). A shorter walk (a closed form for a constant edge) would help `bd_300`. It is a design change, not a part of this one.
 - The `Mirror` head and tail still take one `rem_euclid` for each place.
+
+## Measured again on main 56ec7bdfd
+
+Whole page, 3 runs, spread under 0.01%. `bd_4` 507.0 → 182.2 M, `bd_20` 543.6 → 194.4 M, `bd_60` 634.9 → 225.0 M, `bd_300` 913.8 → 539.4 M, `blur400` 131.6 → 89.0 M, `shadow` 121.9 → 77.2 M, `mixed` 242.3 → 120.2 M, `button` 169.5 → 115.8 M. The PNG files of all 16 pages are equal.
+
+Pages with no blur cost 1.5 M more (`plain` 49.73 → 51.26 M). Callgrind puts all of it in `png::write_file`, which this change does not touch. With `codegen-units=1` the difference is 0.0% (48.30 M both), so it is inside the cost rule.
+
+All tests of `bare-paint` pass.
