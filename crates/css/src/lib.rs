@@ -88,6 +88,8 @@ mod values_clip_tests;
 #[cfg(test)]
 mod values_grid_gap_tests;
 #[cfg(test)]
+mod list_math_tests;
+#[cfg(test)]
 mod values_cap_tests;
 #[cfg(test)]
 mod values_translate_calc_tests;

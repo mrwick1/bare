@@ -72,8 +72,9 @@ const AUTO: Def = Def { min: Size::Auto, max: Size::Auto };
 /// A size from the computed bound. A percent of an unknown base is `auto`.
 fn size(b: Bound, base: Option<f32>) -> Size {
     let px = |l: Length| match l {
-        Length::Px(x) => Some(x.min(MAX_PX)),
+        Length::Px(x) => Some(x.clamp(0.0, MAX_PX)),
         Length::Percent(p) => base.map(|b| (b * p / 100.0).clamp(0.0, MAX_PX)),
+        Length::Calc(i) => base.map(|b| bare_css::calc::listed_at(i, b).clamp(0.0, MAX_PX)),
         _ => None,
     };
     match b {

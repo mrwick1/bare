@@ -974,7 +974,8 @@ fn origin_declaration(value: &str, important: bool, side: &mut Side, out: &mut V
         return true;
     }
     match position_values(slice) {
-        Some([Value::Length(x), Value::Length(y)]) if !matches!((x, y), (Length::Calc(_), _) | (_, Length::Calc(_))) => {
+        Some([Value::Length(x), Value::Length(y)]) => {
+            let (Some(x), Some(y)) = (listed(x, side, true), listed(y, side, true)) else { return false };
             side.grids.push(crate::grid::Grid::Origin(crate::grid::Origin([x, y, z])));
             emit(Value::Grid(side.grids.len() as u32 - 1));
             true
@@ -995,6 +996,19 @@ fn clip_declaration(value: &str, important: bool, out: &mut Vec<Declared>) -> Op
     let empty = matches!((px(t), px(b)), (Some(t), Some(b)) if b <= t) || matches!((px(r), px(l)), (Some(r), Some(l)) if r <= l);
     out.push(Declared { property: Property::Clip, value: Value::Keyword(if empty { Keyword::None } else { Keyword::Auto }), important, mirror: 0 });
     Some(true)
+}
+
+/// `l` for a list (`Grid`): a calculation goes from the entries of the sheet to the table for lists. `None` for a percent that is not `percent`.
+fn listed(l: Length, side: &Side, percent: bool) -> Option<Length> {
+    let Length::Calc(i) = l else { return Some(l) };
+    let node = calc::decode(&|at| side.calcs[at], i as usize).0;
+    if !percent && node.any(&|l| l.pct() != 0.0) {
+        return None;
+    }
+    calc::keep_declared(match node {
+        calc::Node::Leaf(l) => Calc::Length(l),
+        node => Calc::Math(node),
+    })
 }
 
 /// `box-shadow`: a list of shadows, each `[inset] x y [blur [spread]] [color]` (the lengths together, the three groups in any order). The value
@@ -1025,7 +1039,10 @@ fn shadow_declaration(value: &str, important: bool, side: &mut Side, out: &mut V
         let (mut lengths, mut colored, mut last) = (0, false, usize::MAX);
         for (i, part) in parts.as_slice().iter().enumerate() {
             let l = match *part {
-                Part::Length(l) => l,
+                Part::Length(l) => match listed(l, side, false) {
+                    Some(l) => l,
+                    None => return Some(false),
+                },
                 Part::Number { value: 0.0, .. } => Length::Px(0.0),
                 Part::Keyword(Keyword::Inset) if !s.inset => {
                     s.inset = true;
@@ -1069,7 +1086,10 @@ fn dash_declaration(value: &str, important: bool, side: &mut Side, out: &mut Vec
     for part in parts.as_slice() {
         list.push(match *part {
             Part::Number { value, .. } if value >= 0.0 => Length::Px(value),
-            Part::Length(l) if !matches!(l, Length::Percent(_) | Length::Calc(_)) && crate::grid::len_value(l) >= 0.0 => l,
+            Part::Length(l) if !matches!(l, Length::Percent(_)) && crate::grid::len_value(l) >= 0.0 => match listed(l, side, false) {
+                Some(l) => l,
+                None => return Some(false),
+            },
             _ => return Some(false),
         });
     }
@@ -1181,9 +1201,9 @@ impl Parts {
     }
 }
 
-/// After `calc(`: read to the matching `)` and compute. A number is a number. One unit is a plain length. A mix goes in `calcs`.
+/// After `calc(`, `min(`, ...: read to the matching `)` and compute.
 #[inline(never)]
-fn read_calc(name: &str, tokens: &mut Tokens<'_>, calcs: &mut Vec<Linear>) -> Part {
+pub(crate) fn math(name: &str, tokens: &mut Tokens<'_>) -> Option<Calc> {
     let mut inner = Vec::new();
     let mut depth = 1u32;
     for token in tokens.by_ref() {
@@ -1200,8 +1220,12 @@ fn read_calc(name: &str, tokens: &mut Tokens<'_>, calcs: &mut Vec<Linear>) -> Pa
         inner.push(token);
     }
     // A `calc(` that is not closed ends with the value: the standard closes it there.
-    let result = if calc::is_calc(name) { calc::parse(&inner, length) } else { calc::parse_fn(name, &inner, length) };
-    match result {
+    if calc::is_calc(name) { calc::parse(&inner, length) } else { calc::parse_fn(name, &inner, length) }
+}
+
+/// `math` as a part: a number is a number, one unit is a plain length, and a mix goes in `calcs`.
+fn read_calc(name: &str, tokens: &mut Tokens<'_>, calcs: &mut Vec<Linear>) -> Part {
+    match math(name, tokens) {
         Some(Calc::Math(node)) => {
             let at = calcs.len() as u32;
             calc::encode(&node, calcs);
