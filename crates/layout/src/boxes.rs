@@ -89,6 +89,8 @@ impl Kind {
 pub struct Tree<'a> {
     pub doc: &'a Document,
     pub styles: &'a Styles,
+    /// The root element.
+    top: Option<NodeId>,
     // A `&'a` is a reference that must not outlive `'a`: the `Tree` cannot live longer than the DOM and the styles.
     // JS has no such rule: the garbage collector keeps the objects alive.
     br: Option<Atom>,
@@ -129,7 +131,8 @@ pub struct Initial {
 
 impl<'a> Tree<'a> {
     pub fn new(doc: &'a Document, styles: &'a Styles) -> Tree<'a> {
-        Tree { doc, styles, br: doc.find_atom("br"), wbr: doc.find_atom("wbr"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), used: styles.groups() }
+        let top = doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }));
+        Tree { doc, styles, top, br: doc.find_atom("br"), wbr: doc.find_atom("wbr"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), used: styles.groups() }
     }
 
     /// A line may break at a `<wbr>`.
@@ -236,7 +239,9 @@ impl<'a> Tree<'a> {
                 match display {
                     // A column and a column group make no box: they only give widths to the table (`table.rs`).
                     Keyword::None | Keyword::TableColumn | Keyword::TableColumnGroup => Kind::None,
-                    _ if self.doc.flat_parent(node) == Some(self.doc.root()) => Kind::Block,
+                    _ if Some(node) == self.top => Kind::Block,
+                    // An `svg` in an `svg` is a part of the drawing (`paint`), also with `display: block`.
+                    _ if Some(name) == self.svg && self.doc.flat_parent(node).is_some_and(|p| self.doc.is_foreign(p)) => Kind::None,
                     // The unusual elements of CSS Display 3 (Appendix B) and the elements of SVG and MathML make no box with `contents`.
                     Keyword::Contents => self.contents_kind(node, name),
                     _ if matches!(style.get(Property::Position), Value::Keyword(Keyword::Absolute | Keyword::Fixed)) => Kind::OutOfFlow,
@@ -250,7 +255,7 @@ impl<'a> Tree<'a> {
                     // A float is a block, whatever its `display`: a floated `<span>` too.
                     Keyword::Inline if Some(name) == self.br => Kind::Break,
                     // Fluent icons are `svg` with `display: inline`. The width and height of the `svg` count (CSS 2.1, 10.3.2).
-                    Keyword::Inline if Some(name) == self.svg && !self.doc.is_foreign(self.doc.flat_parent(node).unwrap_or(node)) => Kind::Atomic,
+                    Keyword::Inline if Some(name) == self.svg => Kind::Atomic,
                     Keyword::Inline => Kind::Inline,
                     Keyword::ListItem => Kind::ListItem,
                     Keyword::InlineBlock | Keyword::InlineFlex | Keyword::InlineGrid | Keyword::InlineTable => Kind::Atomic,
@@ -265,9 +270,13 @@ impl<'a> Tree<'a> {
     /// Is this text all spaces that CSS throws away? Only spaces, tabs and newlines, in a block with `white-space`
     /// `normal` or `nowrap` (`pre` and the others keep them). `\r` and `\x0c` are already gone: the HTML parser turns them into `\n`.
     pub fn is_collapsible_space(&self, text: NodeId) -> bool {
+        matches!(self.style(text).get(Property::WhiteSpace), Value::Keyword(Keyword::Normal | Keyword::Nowrap)) && self.is_space(text)
+    }
+
+    /// Is this text only spaces? Such a run is no item of a flex or grid container, with any `white-space` (CSS Flexbox, 4).
+    pub fn is_space(&self, text: NodeId) -> bool {
         let NodeData::Text(span) = *self.doc.data(text) else { return false };
-        let collapses = matches!(self.style(text).get(Property::WhiteSpace), Value::Keyword(Keyword::Normal | Keyword::Nowrap));
-        collapses && self.doc.text(span).bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n'))
+        self.doc.text(span).bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n'))
     }
 
     /// The child boxes of a block, in order. See `Children`.
@@ -398,10 +407,9 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// Does `node` have `scrollbar-width: none`? Its scroll container scrolls with no bar, and the bar takes no room.
-    pub fn no_bars(&self, node: NodeId) -> bool {
-        let s = self.style(node);
-        s.has(groups::BOX) && s.picture(Property::ScrollbarWidth) == Value::Keyword(Keyword::None)
+    /// How thick the scrollbars of `node` are (`scrollbar-width`). `none` gives 0: the box scrolls with no bar, and the bar takes no room.
+    pub fn bar(&self, node: NodeId) -> f32 {
+        crate::scroll::thickness(self.style(node))
     }
 
     /// The `overflow-x` and `overflow-y` of a block, as layout uses them. The root element gives its values to the window,
@@ -426,7 +434,12 @@ impl<'a> Tree<'a> {
         if parent == self.doc.root() {
             return visible;
         }
-        let is_body = |n| matches!(*self.doc.data(n), NodeData::Element { name, .. } if Some(name) == self.body);
+        let is = |n, wanted| matches!(*self.doc.data(n), NodeData::Element { name, .. } if Some(name) == wanted);
+        // The drawing of an `<svg>` cuts itself (`paint`): the box never scrolls.
+        if is(node, self.svg) {
+            return visible;
+        }
+        let is_body = |n| is(n, self.body);
         if is_body(node) && self.doc.parent(parent) == Some(self.doc.root()) && get(parent) == visible && self.doc.children(parent).find(|&c| is_body(c)) == Some(node) {
             return visible;
         }
@@ -535,6 +548,50 @@ pub fn marker_of<'a>(tree: &Tree<'a>, item: NodeId, number: i32) -> Option<(&'a 
         _ => marker_text(tree.styles, own, number)?,
     };
     Some((style, text))
+}
+
+/// A list marker that is a drawn shape, not a letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Symbol {
+    Disc,
+    Circle,
+    Square,
+    Open,
+    Closed,
+}
+
+impl Symbol {
+    /// The shape of the marker of `item`. `None`: the marker is text, or a `content` of `::marker`.
+    pub fn of(tree: &Tree, item: NodeId) -> Option<Symbol> {
+        let symbol = match tree.style(item).get(Property::ListStyleType) {
+            Value::Keyword(Keyword::Disc) => Symbol::Disc,
+            Value::Keyword(Keyword::Circle) => Symbol::Circle,
+            Value::Keyword(Keyword::Square) => Symbol::Square,
+            Value::Keyword(Keyword::DisclosureOpen) => Symbol::Open,
+            Value::Keyword(Keyword::DisclosureClosed) => Symbol::Closed,
+            _ => return None,
+        };
+        let own = tree.styles.generated(item, bare_css::selector::MARKER).is_some_and(|s| matches!(s.picture(Property::Content), Value::Number(_) | Value::Keyword(Keyword::None)));
+        (!own).then_some(symbol)
+    }
+
+    /// The box that is drawn, from the top left of the marker: x, y, and its side (`ListMarker::RelativeSymbolMarkerRect` in Chrome).
+    pub fn ink(self, m: &crate::font::Metrics) -> (f32, f32, f32) {
+        let ascent = m.ascent as i32;
+        match self {
+            Symbol::Open | Symbol::Closed => (0.0, m.ascent - m.size * 0.66, m.size * 0.66),
+            _ => (1.0, (3 * (ascent - ascent * 2 / 3) / 2) as f32, ((ascent * 2 / 3 + 1) / 2) as f32),
+        }
+    }
+
+    /// How wide the marker is, how far its left edge is from the text outside, and the room before and after it inside.
+    pub(crate) fn room(self, m: &crate::font::Metrics) -> (f32, f32, (f32, f32)) {
+        let side = self.ink(m).2;
+        match self {
+            Symbol::Open | Symbol::Closed => (side, side + 8.0, (0.0, 0.4 * m.size)),
+            _ => (side + 2.0, (m.ascent as i32 * 2 / 3) as f32 + 8.0, (-1.0, m.size)),
+        }
+    }
 }
 
 /// What `list-style-image` draws.

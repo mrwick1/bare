@@ -450,13 +450,15 @@ impl Cache {
                 exponent = match f.notation {
                     1 => e,
                     2 => e.div_euclid(3) * 3,
-                    _ => (e.div_euclid(3) * 3).clamp(0, 12),
+                    _ => compact(f, e).0,
                 };
                 d.multiply_pow10(-exponent);
             }
             f.round(&mut d);
             let step = if f.notation == 1 { 1 } else { 3 };
-            if f.notation != 0 && magnitude(&d) >= step && (f.notation != 3 || exponent < 12) {
+            // The rounded number may be in the next step: 999,999 is 1M.
+            let step = if f.notation == 3 { compact(f, magnitude(&d) + exponent).0 - exponent } else { step };
+            if f.notation != 0 && magnitude(&d) >= step && step > 0 {
                 d.multiply_pow10(-step);
                 exponent += step;
                 f.round(&mut d);
@@ -504,9 +506,8 @@ impl Cache {
         if text.is_some() && f.notation != 0 {
             if f.notation == 3 {
                 if exponent >= 3 {
-                    let i = (exponent / 3 - 1) as usize;
                     if f.compact_long { out.push("literal", " "); }
-                    out.push("compact", if f.compact_long { ["thousand", "million", "billion", "trillion"][i] } else { ["K", "M", "B", "T"][i] });
+                    out.push("compact", compact(f, exponent).1);
                 }
             } else {
                 out.push("exponentSeparator", "E");
@@ -677,6 +678,24 @@ pub fn segment_breaks(granularity: u8, u: &[u16]) -> (Vec<u32>, Vec<bool>) {
     }
     wl.resize(b.len() - 1, false);
     (b, wl)
+}
+
+/// The step of a number of the magnitude `e` in compact notation: the power of ten that it is divided by, and the text after it. As in Chrome;
+/// the languages other than English have the steps of en-US.
+fn compact(f: &NumFmt, e: i16) -> (i16, &'static str) {
+    const US: &[(i16, &str)] = &[(3, "K"), (6, "M"), (9, "B"), (12, "T")];
+    const GB: &[(i16, &str)] = &[(3, "k"), (6, "m"), (9, "bn"), (12, "tn")];
+    const IN: &[(i16, &str)] = &[(3, "K"), (5, "L"), (7, "Cr"), (10, "KCr"), (12, "LCr")];
+    const LONG: &[(i16, &str)] = &[(3, "thousand"), (6, "million"), (9, "billion"), (12, "trillion")];
+    const LONG_IN: &[(i16, &str)] = &[(3, "thousand"), (5, "lakh"), (7, "crore"), (12, "lakh crore")];
+    let steps = match (LOCALES[f.loc as usize], f.compact_long) {
+        ("en-IN", true) => LONG_IN,
+        ("en-IN", false) => IN,
+        (_, true) => LONG,
+        ("en-GB", _) => GB,
+        _ => US,
+    };
+    steps.iter().rev().find(|s| s.0 <= e).copied().unwrap_or((0, ""))
 }
 
 #[cfg(test)]

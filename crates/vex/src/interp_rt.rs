@@ -359,6 +359,8 @@ pub struct Realm {
     /// The module records and the `import()` calls that wait for the host (`module.rs`).
     pub(crate) md: crate::module::Modules,
     pub(crate) unscopables: Option<Str>,
+    /// `Symbol.isConcatSpreadable`, from the first read of a member of `Symbol`.
+    pub(crate) concat_spreadable: Option<Str>,
     pub(crate) wk: [Str; crate::bi_symbol::WK],
     /// The registry of `Symbol.for`: an object with no prototype, made at the first call. It is a root.
     pub(crate) registry: Option<Obj>,
@@ -757,6 +759,7 @@ impl Realm {
             md: Default::default(),
             wk,
             unscopables: None,
+            concat_spreadable: None,
             registry: None,
             proxy_natives: None,
             proxy_depth: 0,
@@ -1044,6 +1047,7 @@ impl Realm {
             .into_iter()
             .for_each(|s| s.fix(m));
         self.unscopables.fix(m);
+        self.concat_spreadable.fix(m);
         self.wk.fix(m);
         self.tnames.fix(m);
         self.fn_info.iter_mut().for_each(|f| f.0.fix(m));
@@ -1684,9 +1688,12 @@ impl Realm {
             };
         }
         if let Some(s) = Realm::str_of(recv) {
+            // The length of a rope is in its cell: no copy.
+            if matches!(key, Key::Name(k) if k == self.k_length) {
+                return Ok(Got::Val(Realm::num(s.len() as f64)));
+            }
             let s = self.flat(s);
             return Ok(match key {
-                Key::Name(k) if k == self.k_length => Got::Val(Realm::num(s.len() as f64)),
                 Key::Idx(i) => Got::Val(match s.unit_at(i as usize) {
                     Some(u) => {
                         let t = String::from_utf16_lossy(&[u]);
@@ -2487,8 +2494,9 @@ impl Realm {
         self.define_attrs(o, Key::Name(self.k_name), A_C, n.value())
     }
 
-    /// The code index and the context of a function cell; `None` when the value is not callable.
-    #[inline]
+    /// The code index and the context of a function cell; `None` when the value is not callable. Each call of a script function asks this, so
+    /// the usual shape is always read in the loop of the interpreter and the rest is out of line.
+    #[inline(always)]
     pub fn function(&self, v: Value) -> Option<(usize, Value)> {
         // SAFETY: by the invariant of `Realm::obj`.
         if let Some((o, shape)) = unsafe { Obj::from_value_shape(v) }
@@ -2498,6 +2506,12 @@ impl Realm {
             let (code, ctx) = unsafe { (o.read_inline(self.loc_code), o.read_inline(self.loc_ctx)) };
             return Some((code.as_int()? as usize, ctx));
         }
+        self.function_other(v)
+    }
+
+    /// [`Realm::function`] for a function of another shape (it has own properties), and for a value that is no function.
+    #[inline(never)]
+    fn function_other(&self, v: Value) -> Option<(usize, Value)> {
         let f = Realm::obj(v).filter(|o| o.is_callable() && !o.has_flag(F_CLASS | F_NATIVE))?;
         Some((f.slot(&self.shapes, 0).as_int()? as usize, f.slot(&self.shapes, 1)))
     }
@@ -2546,3 +2560,7 @@ mod realm_bootstrap_tests;
 
 #[path = "realms.rs"]
 mod realms;
+
+#[cfg(test)]
+#[path = "interp_rt_rope_length_tests.rs"]
+mod rope_length_tests;
