@@ -27,7 +27,7 @@
 //!   - sparse: `count` pairs of (index as a number, value), sorted by index, found by binary search.
 //!
 //!   A write more than [`DENSE_GAP`] above the capacity of a dense record makes it sparse. A sparse record that has at least one
-//!   element in four of the indexes up to its last goes back to dense. A plain `Object` has no elements word: its integer keys are
+//!   element in [`DENSE_RATIO`] (or [`DENSE_RATIO_MOVED`]) of the indexes up to its last goes back to dense. A plain `Object` has no elements word: its integer keys are
 //!   properties of its shape (the sorted order of `ownKeys` is the business of the built-ins, S3).
 //! - A record is a cell with no shape (its shape word holds the capacity). Every value in it is valid at all times (holes and
 //!   `undefined` fill the unused room), so the collector can scan the whole record (`gc.rs`: it scans a long one in slices).
@@ -181,6 +181,10 @@ const F_SPARSE: u32 = 1;
 pub(crate) const F_SAVED_REGS: u32 = 1;
 /// A write at an index this far above the capacity of a dense record makes it sparse.
 pub const DENSE_GAP: usize = 1024;
+/// A sparse record goes dense when it has one element in this many of the indexes up to its last.
+const DENSE_RATIO: usize = 4;
+/// The same after an insert before the last pair. That insert moves the later pairs, so a fill out of order is quadratic until the record is dense.
+const DENSE_RATIO_MOVED: usize = 16;
 /// A dense record never has more values than this.
 pub const MAX_DENSE: usize = 1 << 27;
 /// Smallest capacities that growth allocates.
@@ -887,6 +891,12 @@ impl Obj {
         self.elems().map_or(0, Rec::cap)
     }
 
+    /// Test helper: in a dense record, every value at or above `len` is a hole.
+    #[cfg(test)]
+    pub(crate) fn holes_above_len(self) -> bool {
+        self.elems().is_none_or(|r| r.sparse() || (r.len() as usize..r.cap()).all(|k| r.get(k).is_hole()))
+    }
+
     /// A new `Indexed` object with the elements `values`, in a record of exactly that capacity. `None` when out of memory or when
     /// there are more than [`MAX_DENSE`] values.
     pub fn array(heap: &mut Heap, shapes: &Shapes, id: ShapeId, values: &[Value]) -> Option<Obj> {
@@ -1003,10 +1013,14 @@ impl Obj {
     }
 
     fn sparse_set(self, heap: &mut Heap, mut r: Rec, i: u32, v: Value) -> Option<()> {
+        let mut ratio = DENSE_RATIO;
         match r.find(i) {
             Ok(p) => r.put(2 * p + 1, v),
             Err(p) => {
                 let n = r.count();
+                if p < n {
+                    ratio = DENSE_RATIO_MOVED;
+                }
                 if 2 * (n + 1) > r.cap() {
                     let ncap = (2 * (n + 1)).max(r.cap() + r.cap() / 2);
                     // SAFETY: `r` has `r.cap()` initialized values.
@@ -1024,11 +1038,13 @@ impl Obj {
                 r.set_len(r.len().max(i + 1));
             }
         }
-        // One element in four of the indexes up to the last: dense is smaller, and the lookup is a load.
+        // One element in `ratio` of the indexes up to the last: dense takes at most 8 times the memory of the pairs, and the lookup is a load.
+        // A write after the last pair is cheap in a sparse record. It keeps the low ratio, because the next far write makes a dense record
+        // sparse again, and each of the two conversions reads the whole record.
         let n = r.count();
         let last = r.key(n - 1) as usize;
         if last < MAX_DENSE
-            && last < 4 * n
+            && last < ratio * n
             && let Some(d) = to_dense(heap, r, last + 1)
         {
             self.set_elems(d);
@@ -1066,7 +1082,7 @@ impl Obj {
                 (2 * p..2 * r.count()).for_each(|k| r.put(k, Value::HOLE));
                 r.set_count(p);
             } else {
-                (n as usize..r.cap()).for_each(|k| r.put(k, Value::HOLE));
+                (n as usize..(r.len() as usize).min(r.cap())).for_each(|k| r.put(k, Value::HOLE));
             }
         }
         r.set_len(n);
@@ -1191,3 +1207,11 @@ mod tests;
 #[cfg(test)]
 #[path = "object_large_elements_tests.rs"]
 mod large_elements_tests;
+
+#[cfg(test)]
+#[path = "object_sparse_fill_tests.rs"]
+mod sparse_fill_tests;
+
+#[cfg(test)]
+#[path = "object_set_len_tests.rs"]
+mod set_len_tests;

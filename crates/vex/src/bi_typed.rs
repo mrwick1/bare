@@ -94,15 +94,20 @@ impl Element {
     }
 
     /// The Number bits or the full integer bits, according to the element type.
+    #[inline(always)]
     pub(crate) fn read(self, bytes: &[u8], little: bool) -> u64 {
-        let mut word = [0; 8];
-        let n = bytes.len();
-        if little {
-            word[..n].copy_from_slice(bytes);
-        } else {
-            word[..n].iter_mut().zip(bytes.iter().rev()).for_each(|(d, s)| *d = *s);
-        }
-        let bits = u64::from_le_bytes(word);
+        let bits = match (bytes, little) {
+            // Fixed widths: no call to `memcpy` for each element.
+            ([a], _) => *a as u64,
+            ([a, b], true) => u16::from_le_bytes([*a, *b]) as u64,
+            ([a, b, c, d], true) => u32::from_le_bytes([*a, *b, *c, *d]) as u64,
+            (b, true) if b.len() == 8 => u64::from_le_bytes(b.try_into().expect("8 bytes")),
+            _ => {
+                let mut word = [0; 8];
+                word[..bytes.len()].iter_mut().zip(bytes.iter().rev()).for_each(|(d, s)| *d = *s);
+                u64::from_le_bytes(word)
+            }
+        };
         match self {
             Self::I8 => bits as i8 as f64,
             Self::U8 | Self::U8C => bits as f64,
@@ -115,6 +120,7 @@ impl Element {
         }.to_bits()
     }
 
+    #[inline(always)]
     pub(crate) fn write(self, bytes: &mut [u8], bits: u64, little: bool) {
         let n = f64::from_bits(bits);
         let bits = match self {
@@ -122,14 +128,17 @@ impl Element {
             Self::F16 => encode_f16(n) as u64,
             Self::F32 => (n as f32).to_bits() as u64,
             Self::F64 | Self::BI64 | Self::BU64 => bits,
+            // The same as `to_int32`, with no `fmod` for a value of 32 bits.
+            _ if n.abs() < 2147483648.0 => n as i32 as u64,
             _ => Realm::to_int32(n) as u64,
         };
         let word = bits.to_le_bytes();
-        let n = bytes.len();
-        if little {
-            bytes.copy_from_slice(&word[..n]);
-        } else {
-            bytes.iter_mut().zip(word[..n].iter().rev()).for_each(|(d, s)| *d = *s);
+        match (bytes.len(), little) {
+            (1, _) => bytes[0] = word[0],
+            (2, true) => bytes.copy_from_slice(&word[..2]),
+            (4, true) => bytes.copy_from_slice(&word[..4]),
+            (8, true) => bytes.copy_from_slice(&word),
+            (n, _) => bytes.iter_mut().zip(word[..n].iter().rev()).for_each(|(d, s)| *d = *s),
         }
     }
 
@@ -393,6 +402,9 @@ fn array_like_len(rt: &mut Realm, v: Value) -> R<usize> {
 }
 
 fn iterable(rt: &mut Realm, v: Value) -> R<Option<Vec<Value>>> {
+    if Realm::obj(v).is_some_and(|o| rt.plain_array_iterator(o)) {
+        return rt.iter_values(v).map(Some);
+    }
     let m = rt.get_prop(v, Key::Name(rt.wk[ITERATOR]))?;
     if m.is_undefined() || m.is_null() {
         return Ok(None);
@@ -534,6 +546,31 @@ fn class_name(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
     Ok(e.map_or(Value::UNDEFINED, |e| rt.string(e.name())))
 }
 
+const RUN: usize = 4096;
+const LITTLE: bool = cfg!(target_endian = "little");
+
+/// The bits of the elements `from..from + n` of `v`, read from the bytes in one pass. A shared buffer reads one element at a time.
+fn read_run(rt: &Realm, v: View, from: usize, n: usize, out: &mut Vec<u64>) {
+    let (elem, w) = (v.elem.expect("element"), v.width());
+    let at = v.offset + from * w;
+    out.clear();
+    match rt.buffer_bytes(v.buffer).and_then(|b| b.get(at..at + n * w)) {
+        Some(b) => out.extend(b.chunks_exact(w).map(|c| elem.read(c, LITTLE))),
+        None => out.extend((from..from + n).map(|i| v.read(rt, i).expect("in bounds"))),
+    }
+}
+
+/// Write `values` at the elements from `at`. When the bytes are not all there (a shared, detached or shrunk buffer), each element is
+/// written alone, and one out of bounds is skipped.
+fn write_run(rt: &mut Realm, v: View, at: usize, values: &[u64]) {
+    let (elem, w) = (v.elem.expect("element"), v.width());
+    let from = v.offset + at * w;
+    match rt.buffer_bytes_mut(v.buffer).and_then(|b| b.get_mut(from..from + values.len() * w)) {
+        Some(b) => b.chunks_exact_mut(w).zip(values).for_each(|(c, &n)| elem.write(c, n, LITTLE)),
+        None => values.iter().enumerate().for_each(|(i, &n)| v.write(rt, at + i, n)),
+    }
+}
+
 fn copy(rt: &mut Realm, src: View, start: usize, dst: View, at: usize, count: usize) -> R<()> {
     let src_elem = src.elem.expect("element");
     let dst_elem = dst.elem.expect("element");
@@ -544,18 +581,17 @@ fn copy(rt: &mut Realm, src: View, start: usize, dst: View, at: usize, count: us
     if src_elem == dst_elem || src_elem.is_big() {
         let w = src.width();
         rt.copy_buffer_bytes(src.buffer, src.offset + start * w, dst.buffer, dst.offset + at * w, count * w);
-    } else if rt.same_buffer_storage(src.buffer, dst.buffer) {
+    } else {
+        // An aliased source is read in full before the first write. Any other copy goes in runs of `RUN` elements.
+        let run = if rt.same_buffer_storage(src.buffer, dst.buffer) { count } else { RUN.min(count) };
         let mut values = Vec::new();
-        if values.try_reserve_exact(count).is_err() {
+        if values.try_reserve_exact(run).is_err() {
             return range(rt, "out of memory");
         }
-        values.extend((start..start + count).map(|i| src.read(rt, i).expect("in bounds")));
-        for (i, n) in values.into_iter().enumerate() {
-            dst.write(rt, at + i, n);
-        }
-    } else {
-        for i in 0..count {
-            dst.write(rt, at + i, src.read(rt, start + i).expect("in bounds"));
+        for done in (0..count).step_by(run) {
+            let n = run.min(count - done);
+            read_run(rt, src, start + done, n, &mut values);
+            write_run(rt, dst, at + done, &values);
         }
     }
     Ok(())
@@ -679,8 +715,19 @@ fn fill(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let start = relative(rt, arg(args, 1), len, 0)?;
     let end = relative(rt, arg(args, 2), len, len)?;
     let (_, len) = validated(rt, this)?;
-    for i in start..end.min(len) {
-        v.write(rt, i, n);
+    let end = end.min(len);
+    if start < end {
+        let elem = v.elem.expect("element");
+        let mut one = [0; 8];
+        let w = elem.width();
+        elem.write(&mut one[..w], n, cfg!(target_endian = "little"));
+        v.with_elems_mut(rt, start, end, |bytes| {
+            if w == 1 {
+                bytes.fill(one[0]);
+            } else {
+                bytes.chunks_exact_mut(w).for_each(|c| c.copy_from_slice(&one[..w]));
+            }
+        });
     }
     Ok(this)
 }
@@ -706,31 +753,35 @@ fn search<const REVERSE: bool>(rt: &mut Realm, this: Value, args: &[Value]) -> R
         (relative(rt, arg(args, 1), len, 0)?, len)
     };
     let elem = v.elem.expect("element");
-    let big = Realm::big_of(target);
-    for offset in start..end {
-        let i = if REVERSE { end - 1 - offset } else { offset };
-        let n = v.read(rt, i);
-        let found = if let Some(bits) = n {
-            if elem.is_big() {
+    let big = Realm::big_of(target).map(|b| {
+        let a = b.bigint();
+        (a.neg, a.mag.len() <= 1, a.mag.first().copied().unwrap_or(0))
+    });
+    // A slot past the bounds that the conversions left reads as `undefined`, which only `includes(undefined)` finds.
+    let cur = v.len(rt).unwrap_or(0);
+    if includes && target.is_undefined() && end > start.max(cur) {
+        return Ok(Value::TRUE);
+    }
+    let end = end.min(cur);
+    let (w, little, x) = (elem.width(), cfg!(target_endian = "little"), target.as_f64());
+    let found = v.with_elems(rt, 0, cur, |bytes| {
+        (start..end).find_map(|offset| {
+            let i = if REVERSE { end - 1 - offset } else { offset };
+            let bits = elem.read(&bytes[i * w..(i + 1) * w], little);
+            let hit = if elem.is_big() {
                 let (neg, mag) = elem.big_parts(bits);
-                big.is_some_and(|b| {
-                    let a = b.bigint();
-                    a.neg == neg && a.mag.len() <= 1 && a.mag.first().copied().unwrap_or(0) == mag
-                })
+                big.is_some_and(|(n, small, first)| n == neg && small && first == mag)
             } else {
                 let n = f64::from_bits(bits);
-                target
-                    .as_f64()
-                    .is_some_and(|x| n == x || (includes && n.is_nan() && x.is_nan()))
-            }
-        } else {
-            includes && target.is_undefined()
-        };
-        if found {
-            return Ok(if includes { Value::TRUE } else { Realm::num(i as f64) });
-        }
-    }
-    Ok(miss)
+                x.is_some_and(|x| n == x || (includes && n.is_nan() && x.is_nan()))
+            };
+            hit.then_some(i)
+        })
+    });
+    Ok(match found.flatten() {
+        Some(i) => if includes { Value::TRUE } else { Realm::num(i as f64) },
+        None => miss,
+    })
 }
 
 fn join(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
@@ -972,7 +1023,7 @@ fn sort<const COPY: bool>(rt: &mut Realm, this: Value, args: &[Value]) -> R<Valu
     if values.try_reserve_exact(len).is_err() {
         return range(rt, "out of memory");
     }
-    values.extend((0..len).map(|i| v.read(rt, i).expect("in bounds")));
+    read_run(rt, v, 0, len, &mut values);
     if cb.is_undefined() {
         match elem {
             Element::BI64 => values.sort_unstable_by_key(|&bits| bits as i64),
@@ -1017,9 +1068,7 @@ fn sort<const COPY: bool>(rt: &mut Realm, this: Value, args: &[Value]) -> R<Valu
             width *= 2;
         }
     }
-    for (i, n) in values.into_iter().enumerate() {
-        dst.write(rt, i, n);
-    }
+    write_run(rt, dst, 0, &values);
     Ok(result)
 }
 
@@ -1075,6 +1124,10 @@ pub(crate) fn iterator_next(rt: &mut Realm, this: Value, _args: &[Value]) -> R<V
 }
 
 #[cfg(test)]
+#[path = "bi_typed_fill_search_tests.rs"]
+mod fill_search_tests;
+
+#[cfg(test)]
 #[path = "bi_bigint_typed_tests.rs"]
 mod bigint_tests;
 
@@ -1125,3 +1178,7 @@ mod ctor_order_tests;
 #[cfg(test)]
 #[path = "bi_typed_float16_tests.rs"]
 mod float16_tests;
+
+#[cfg(test)]
+#[path = "bi_typed_convert_tests.rs"]
+mod convert_tests;
