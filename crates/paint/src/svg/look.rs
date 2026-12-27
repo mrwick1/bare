@@ -30,6 +30,8 @@ pub(super) struct On<'a> {
     pub boxes: bool,
     /// How deep we are in markers, clips and masks that use each other.
     pub depth: u8,
+    /// The `<use>` elements that we are in, from the outside in: the element that each one shows, and the `<use>`.
+    pub via: [Option<(NodeId, NodeId)>; 4],
 }
 
 /// A value from the cascade, or the text of an attribute.
@@ -124,7 +126,7 @@ impl<'a> On<'a> {
     /// `used`: `Styles::groups` of the page.
     pub fn new(doc: &'a Document, styles: Option<&'a Styles>, used: u32, root: NodeId, area: (f32, f32)) -> On<'a> {
         let view = super::view_box(doc, root).map_or(area, |v| (v.2, v.3));
-        On { doc, styles, root, view, css: used & groups::SVG != 0, boxes: used & groups::BOX != 0, depth: 0 }
+        On { doc, styles, root, view, css: used & groups::SVG != 0, boxes: used & groups::BOX != 0, depth: 0, via: [None; 4] }
     }
 
     pub fn style(&self, node: NodeId) -> Option<&'a ComputedStyle> {
@@ -152,7 +154,7 @@ impl<'a> On<'a> {
     pub fn nearest(&self, node: NodeId, name: &str, p: Property) -> Option<Given<'a>> {
         let mut n = Some(node);
         while let Some(e) = n {
-            let up = if e == self.root { None } else { self.doc.parent(e) };
+            let up = self.up(e);
             // An inherited value belongs to the element above. Above the `<svg>` nothing is asked, but its own attribute comes first.
             let css = if self.css { self.cascade(e, p) } else { None };
             if css.is_some() && up.is_some_and(|u| self.cascade(u, p) != css) {
