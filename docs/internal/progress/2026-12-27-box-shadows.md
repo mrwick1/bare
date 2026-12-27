@@ -17,11 +17,11 @@ Test pages with many shadows, 1280 px wide, against Chrome 159 with the same fon
 
 | Page | Before | After |
 | --- | --- | --- |
-| Square | not counted | 0 |
-| Inset | not counted | 0 |
-| Round | 7102 | 451 |
-| Round with spread | 1540 | 274 |
-| Boxes at a part of a pixel | 4572 | 820 |
+| 36 square shadows with offsets at a part of a pixel | not counted | 0 |
+| 60 square shadows, some on boxes at a part of a pixel | not counted | 0 |
+| 68 outer and inset shadows, square and round | 7102 | 451 |
+| 36 round fills, clips and shadows | 1540 | 274 |
+| 50 small boxes with a radius of 7 px | 4572 | 820 |
 
 `crates/paint/tests/box_shadow_bytes.rs` holds bytes of Chrome for 10 cases.
 
