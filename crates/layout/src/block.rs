@@ -532,10 +532,12 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     let reserve = control == Some(crate::controls::Control::TextArea) && auto.0 && (!fits || taller(&natural_size, &height, min, max));
     bars.0 |= reserve;
     let mut retry = (auto.0 || auto.1) && !reserve && !fits;
+    let mut found = None;
     cx.scrolls += retry as u32;
     // In vertical text the known ones are for the page, not for this flow.
     if retry && cx.again > 0 && !cx.flow.vertical() && let Some(&known) = cx.bars.get(&(node.index() as u32)) {
         bars = (known.0, known.1);
+        found = Some(bars);
         retry = false;
     }
     let (number, waiting, mut again) = (cx.number, cx.waiting, false);
@@ -593,7 +595,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
             let (over, wide) = if stopped { (false, false) } else { overflows(cx, fragment, (bp.left + inner.width + 0.01, bp.top + clamp(height.unwrap_or(used + gy)) - gy + 0.01), &padding) };
             let need = (bars.0 || (auto.0 && (over || used > room + 0.01)), bars.1 || (auto.1 && wide));
             if !stopped {
-                cx.set_bars(node, (need.0, need.1, 0.0));
+                found = Some(need);
             }
             if need != bars && cx.work <= cx.budget {
                 // The pass is thrown away: that is work (`Cx::work`).
@@ -682,9 +684,10 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     }
     done.height = content_height + bp.vertical();
     let end = bp.top + kids.y + kids.bottom.sum();
-    if own && matches!(context, Context::Flow | Context::Grid) && end + bp.bottom > done.height + 0.01 && cx.tree.scrolls(node) {
-        let (right, bottom, _) = cx.bars.get(&(node.index() as u32)).copied().unwrap_or_default();
-        cx.set_bars(node, (right, bottom, end));
+    let ends = own && matches!(context, Context::Flow | Context::Grid) && end + bp.bottom > done.height + 0.01 && !matches!(ox, Keyword::Visible | Keyword::Clip);
+    if ends || found.is_some() {
+        let (right, bottom) = found.unwrap_or_default();
+        cx.set_bars(node, (right, bottom, if ends { end } else { 0.0 }));
     }
     let position = cx.tree.position(node);
     if position == Keyword::Relative {
@@ -938,6 +941,8 @@ pub const SCROLLBAR: f32 = 15.0;
 fn overflows(cx: &Cx, at: usize, end: (f32, f32), padding: &Sides) -> (bool, bool) {
     let (mut own, mut right, mut bottom) = (0.0f32, 0.0f32, 0.0f32);
     let mut open: Vec<(u32, f32, f32)> = Vec::new();
+    // The style of the last own child, and its margin: the rows of a long list share one.
+    let mut last = (std::ptr::null(), 0.0f32);
     let mut i = at + 1;
     while i < cx.out.len() {
         while open.last().is_some_and(|&(end, ..)| end as usize <= i) {
@@ -947,11 +952,19 @@ fn overflows(cx: &Cx, at: usize, end: (f32, f32), padding: &Sides) -> (bool, boo
         let (x, y) = open.last().map_or((0.0, 0.0), |&(_, x, y)| (x, y));
         let (x, y) = (x + f.rect.x, y + f.rect.y);
         (right, bottom) = (right.max(x + f.rect.w), bottom.max(y + f.rect.h));
+        let block = f.kind == crate::fragment::Kind::Box && cx.tree.kind(f.node) != Kind::Inline;
         if open.is_empty() {
-            let block = f.kind == crate::fragment::Kind::Box && !cx.flow.vertical() && cx.tree.kind(f.node) != Kind::Inline;
-            own = own.max(x + f.rect.w + if block { cx.tree.style(f.node).px(Property::MarginRight) } else { 0.0 });
+            if block && !cx.flow.vertical() {
+                let style = cx.tree.style(f.node);
+                if !std::ptr::eq(style, last.0) {
+                    last = (style, style.px(Property::MarginRight));
+                }
+                own = own.max(x + f.rect.w + last.1);
+            } else {
+                own = own.max(x + f.rect.w);
+            }
         }
-        if f.kind == crate::fragment::Kind::Box && cx.tree.kind(f.node) != Kind::Inline && cx.tree.scrolls(f.node) {
+        if block && cx.tree.scrolls(f.node) {
             i = f.end as usize;
             continue;
         }

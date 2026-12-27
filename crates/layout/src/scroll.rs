@@ -161,7 +161,6 @@ pub fn page_overflow(doc: &Document, styles: &Styles) -> (Keyword, Keyword) {
 }
 
 /// A scroll container that the walk of `areas` is in.
-#[derive(Default)]
 struct Open {
     /// Where its fragments end, and its place in `Areas::list`.
     end: u32,
@@ -178,34 +177,57 @@ struct Open {
     items: bool,
 }
 
-impl Open {
+/// What the style of a child adds to its border box in the inflow bounds: its margins, without the move of `position: relative`.
+#[derive(Clone, Copy)]
+struct Grown {
+    by: (f32, f32),
+    kind: crate::boxes::Kind,
+    /// It is out of the flow.
+    out: bool,
+}
+
+impl Grown {
     #[inline(never)]
-    fn child(&mut self, tree: &Tree, i: usize, f: &crate::Fragment) {
-        use crate::boxes::Kind as Box;
+    fn of(tree: &Tree, node: NodeId, style: &ComputedStyle) -> Grown {
+        let (kind, position) = (tree.kind(node), tree.position(node));
+        let mut by = if kind == crate::boxes::Kind::Inline { (0.0, 0.0) } else { (style.px(Property::MarginRight), style.px(Property::MarginBottom)) };
+        if position == Keyword::Relative {
+            let auto = |p| style.get(p) == bare_css::values::Value::Keyword(Keyword::Auto);
+            let moved = |a, b| if auto(a) { -style.px(b) } else { style.px(a) };
+            by = (by.0 - moved(Property::Left, Property::Right), by.1 - moved(Property::Top, Property::Bottom));
+        }
+        Grown { by, kind, out: matches!(position, Keyword::Absolute | Keyword::Fixed) }
+    }
+}
+
+impl Open {
+    fn new(end: u32, area: usize) -> Open {
+        Open { end, area, right: 0.0, bottom: 0.0, flow: (0.0, 0.0), pad: (0.0, 0.0), next: 0, items: false }
+    }
+
+    /// `last`: the style of the last child, and what it adds. The rows of a long list share one.
+    fn child<'a>(&mut self, tree: &Tree<'a>, i: usize, f: &crate::Fragment, last: &mut Option<(&'a ComputedStyle, Grown)>) {
         self.next = f.end;
-        let mut end = (f.rect.x + f.rect.w, f.rect.y + f.rect.h);
-        let kind = if f.kind == Kind::Box { tree.kind(f.node) } else { Box::Inline };
+        let (mut right, mut bottom, mut float) = (f.rect.x + f.rect.w, f.rect.y + f.rect.h, false);
         if f.kind == Kind::Box {
-            let position = tree.position(f.node);
-            if matches!(position, Keyword::Absolute | Keyword::Fixed) {
+            let style = tree.style(f.node);
+            let g = match *last {
+                // An `<img>` and a `<span>` can share a style, and are not the same kind.
+                Some((s, g)) if std::ptr::eq(s, style) && !matches!(g.kind, crate::boxes::Kind::Inline | crate::boxes::Kind::Atomic) => g,
+                _ => last.insert((style, Grown::of(tree, f.node, style))).1,
+            };
+            if g.out {
                 return;
             }
-            let style = tree.style(f.node);
-            if kind == Box::Inline {
+            if g.kind == crate::boxes::Kind::Inline {
                 // The boxes on its lines are on the lines of the container.
                 self.next = i as u32 + 1;
-            } else {
-                end = (end.0 + style.px(Property::MarginRight), end.1 + style.px(Property::MarginBottom));
             }
-            if position == Keyword::Relative {
-                let auto = |p| style.get(p) == bare_css::values::Value::Keyword(Keyword::Auto);
-                let by = |a, b| if auto(a) { -style.px(b) } else { style.px(a) };
-                end = (end.0 - by(Property::Left, Property::Right), end.1 - by(Property::Top, Property::Bottom));
-            }
+            (right, bottom, float) = (right + g.by.0, bottom + g.by.1, g.kind == crate::boxes::Kind::Float);
         }
-        self.flow.0 = self.flow.0.max(end.0);
-        if self.items || kind == Box::Float {
-            self.flow.1 = self.flow.1.max(end.1);
+        self.flow.0 = self.flow.0.max(right);
+        if self.items || float {
+            self.flow.1 = self.flow.1.max(bottom);
         }
     }
 }
@@ -235,6 +257,7 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
     // The sticky boxes that are open: (their end, their place in `out.sticky`).
     let mut sticks: Vec<(u32, u32)> = Vec::new();
     let mut open: Vec<Open> = Vec::new();
+    let mut last = None;
     let finish = |out: &mut Areas, o: Open| {
         if o.area == FIXED {
             return;
@@ -258,7 +281,7 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
                     if !open.iter().any(|o| o.area == FIXED) {
                         out.fixed.push(i as u32);
                     }
-                    open.push(Open { end: f.end, area: FIXED, ..Open::default() });
+                    open.push(Open::new(f.end, FIXED));
                 }
                 // The pieces of an inline box on the other lines move with the first one (`sticky::finish` reads them all).
                 Keyword::Sticky if tree.kind(f.node) != crate::boxes::Kind::Inline || !out.sticky_index.contains_key(&(f.node.index() as u32)) => {
@@ -282,7 +305,7 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
                 top.right = top.right.max(right);
                 top.bottom = top.bottom.max(bottom);
                 if top.next == i as u32 {
-                    top.child(&tree, i, &f);
+                    top.child(&tree, i, &f, &mut last);
                 }
             }
             None => {
@@ -310,7 +333,7 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
                 let k = out.list.len();
                 out.index.insert(f.node.index() as u32, k as u32);
                 out.list.push(Area { node: f.node, frag: i as u32, pad, bars, bar, content: (pad.w, pad.h) });
-                let mut o = Open { end: f.end, area: k, right: pad.x, bottom: pad.y, ..Open::default() };
+                let mut o = Open { right: pad.x, bottom: pad.y, ..Open::new(f.end, k) };
                 if tree.scrolls(f.node) {
                     o.next = i as u32 + 1;
                     o.pad = (w(Property::PaddingRight), w(Property::PaddingBottom));
