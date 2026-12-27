@@ -292,7 +292,7 @@ fn locate_namespace<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, el: NodeId, prefi
         s.charge(1)?;
         let doc = d.doc.borrow();
         if doc.element_prefix(e) == prefix {
-            return Ok(Some(doc.element_ns(e).uri().to_string()));
+            return Ok(Some(doc.element_uri(e).to_string()).filter(|u| !u.is_empty()));
         }
         if let NodeData::Element { attrs, .. } = *doc.data(e) {
             for x in doc.attrs(attrs) {
@@ -321,7 +321,7 @@ fn locate_prefix<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, el: NodeId, ns: &str
     while let Some(e) = cur {
         s.charge(1)?;
         let doc = d.doc.borrow();
-        if let (true, Some(p)) = (doc.element_ns(e).uri() == ns, doc.element_prefix(e)) {
+        if let (true, Some(p)) = (doc.element_uri(e) == ns, doc.element_prefix(e)) {
             return Ok(Some(p.to_string()));
         }
         if let NodeData::Element { attrs, .. } = *doc.data(e) {

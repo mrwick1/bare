@@ -1,9 +1,11 @@
 // `FileReader` (File API, "The FileReader API"), over `Blob.prototype.arrayBuffer` and `TextDecoder`. Made at the first read of `FileReader` (`browser_shims.rs`).
+// The source gives its install function. It takes the native `text(kind, buffer)` of `browser_shims.rs`: kind 0 gives one char per byte, kind 1 gives base64.
 // A read sets LOADING and returns. In a later task it fires `loadstart`, reads the bytes, fires one `progress`, then sets DONE and the
 // result, and fires `load` and `loadend`. A failed read sets `error`, then fires `error` and `loadend`. `abort` ends a read at once: the
 // result is dropped, and `abort` and `loadend` fire. `abort` on an idle reader clears the result and fires nothing, as the standard says.
 (function () {
   'use strict';
+  return function (text) {
   var S = new WeakMap();
   var TYPES = ['loadstart', 'progress', 'load', 'abort', 'error', 'loadend'];
   function st(o) {
@@ -17,15 +19,13 @@
   // The result for the kind of read. An unknown encoding label reads as UTF-8, as the standard says.
   function convert(buf, blob, kind, enc) {
     if (kind === 'buffer') return buf;
-    var bytes = new Uint8Array(buf), s = '', i;
     if (kind === 'text') {
       var dec;
       try { dec = new TextDecoder(enc); } catch (e) { dec = new TextDecoder(); }
-      return dec.decode(bytes);
+      return dec.decode(buf);
     }
-    for (i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-    if (kind === 'binary') return s;
-    return 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + btoa(s);
+    if (kind === 'binary') return text(0, buf);
+    return 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + text(1, buf);
   }
   function read(o, s, blob, kind, enc) {
     if (!(blob instanceof Blob)) throw new TypeError("Failed to execute the read on 'FileReader': parameter 1 is not of type 'Blob'.");
@@ -92,4 +92,5 @@
   });
   Object.defineProperty(FileReader.prototype, Symbol.toStringTag, { value: 'FileReader', configurable: true });
   Object.defineProperty(globalThis, 'FileReader', { value: FileReader, writable: true, configurable: true });
-})();
+  };
+})()

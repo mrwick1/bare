@@ -72,12 +72,17 @@ const ENHANCE_YOUR_CALM: u32 = 11;
 
 /// The server did not start to handle the request: a `GOAWAY` that excludes it, a `REFUSED_STREAM`, or a connection that was
 /// already closed. It is safe to send the request again on another connection, whatever its method.
+/// `progress`: the connection did handle streams (its `GOAWAY` names a last stream above 0). The client tries again many times only
+/// then: a server that refuses everything costs a request two tries.
 #[derive(Debug)]
-pub struct Unprocessed(pub String);
+pub struct Unprocessed {
+    pub why: String,
+    pub progress: bool,
+}
 
 impl fmt::Display for Unprocessed {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "the server did not handle the request: {}", self.0)
+        write!(f, "the server did not handle the request: {}", self.why)
     }
 }
 
@@ -92,15 +97,15 @@ pub struct Head {
 /// Why a stream ended with no good end.
 enum Reset {
     Peer(u32),
-    Unprocessed(&'static str),
+    Unprocessed(&'static str, bool),
     Local(&'static str),
 }
 
 impl Reset {
     fn to_error(&self) -> Error {
         match self {
-            Reset::Peer(REFUSED_STREAM) => Unprocessed("the stream was refused".into()).into(),
-            Reset::Unprocessed(why) => Unprocessed((*why).into()).into(),
+            Reset::Peer(REFUSED_STREAM) => Unprocessed { why: "the stream was refused".into(), progress: false }.into(),
+            Reset::Unprocessed(why, progress) => Unprocessed { why: (*why).into(), progress: *progress }.into(),
             Reset::Peer(code) => io::Error::new(ErrorKind::ConnectionReset, format!("the server reset the stream (code {code})")).into(),
             Reset::Local(why) => io::Error::new(ErrorKind::InvalidData, *why).into(),
         }
@@ -369,13 +374,14 @@ impl Conn {
             hpack::encode(&mut block, name.as_bytes(), value.as_bytes(), matches!(name.as_str(), "authorization" | "cookie" | "proxy-authorization"));
         }
         let refusal = |st: &State| -> Option<Error> {
+            let progress = st.goaway.is_some_and(|last| last > 0);
             let why = match (&st.dead, st.goaway) {
                 (Some((_, why)), _) => why.clone(),
                 (None, Some(_)) => "the server said GOAWAY".into(),
                 _ if st.next_id > MAX_ID => "the stream numbers are used up".into(),
                 _ => return None,
             };
-            Some(Unprocessed(why).into())
+            Some(Unprocessed { why, progress }.into())
         };
         let timed = bare_observe::process::tracing() && bare_observe::process::accepts("network");
         let (id, cv) = loop {
@@ -588,7 +594,7 @@ impl Read for Body {
 impl Reset {
     fn kind(&self) -> ErrorKind {
         match self {
-            Reset::Peer(_) | Reset::Unprocessed(_) => ErrorKind::ConnectionReset,
+            Reset::Peer(_) | Reset::Unprocessed(..) => ErrorKind::ConnectionReset,
             Reset::Local(_) => ErrorKind::InvalidData,
         }
     }
@@ -1051,7 +1057,7 @@ impl Reader {
         for i in ids {
             let s = st.streams.get_mut(&i).unwrap();
             if !s.remote_done {
-                s.reset = Some(Reset::Unprocessed("the server said GOAWAY"));
+                s.reset = Some(Reset::Unprocessed("the server said GOAWAY", last > 0));
                 st.settle(i);
             }
         }
