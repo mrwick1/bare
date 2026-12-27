@@ -2213,7 +2213,11 @@ impl<'a> Builder<'a> {
         }
         color = self.ink.unwrap_or(color);
         let len = self.list.text.len() - at;
-        let baseline = snap(f.rect.y + m.ascent);
+        let mut top = f.rect.y;
+        if top.fract() != 0.0 && self.tree.box_parent(f.node).is_some_and(|p| self.tree.kind(p) == Kind::Inline) {
+            top += bare_layout::inline::snap_raised(&self.tree, f.node);
+        }
+        let baseline = snap(top + m.ascent);
         let (x0, x1) = (f.rect.x, f.rect.x + f.rect.w);
         let outside = baseline as f32 - m.ascent >= self.view.y1 as f32
             || (baseline as f32 + m.descent) <= 0.0

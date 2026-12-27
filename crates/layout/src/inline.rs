@@ -38,7 +38,7 @@ use crate::breaks::{self, Point, Run};
 use crate::text::Wrap;
 use crate::Cx;
 use crate::block::{self, MAX_DEPTH, Pos, Space, border_padding, clear_sides, resolve};
-use crate::boxes::Kind;
+use crate::boxes::{Kind, Tree};
 use crate::font::{self, Metrics};
 use crate::fragment::{Fragment, Kind as FragmentKind, Rect};
 use crate::intrinsic;
@@ -408,13 +408,13 @@ enum Align {
 /// The `vertical-align` of an inline box or an atomic inline. `above` and `below`: how far the box reaches above and below
 /// its own baseline, with its half-leading (for an atomic inline: its margin box). The numbers are those of Chrome:
 /// `sub` and `super` use the font size of the parent, `middle` its x-height, `text-top` and `text-bottom` its font.
-fn align(cx: &Cx, node: NodeId, above: f32, below: f32) -> Align {
-    let style = cx.tree.style(node);
+fn align(tree: &Tree, node: NodeId, above: f32, below: f32) -> Align {
+    let style = tree.style(node);
     let v = style.get(Property::VerticalAlign);
     if matches!(v, Value::Keyword(Keyword::Baseline)) {
         return Align::Shift(0.0);
     }
-    let parent = || Metrics::of(cx.tree.style(cx.tree.box_parent(node).expect("an inline box has a parent")));
+    let parent = || Metrics::of(tree.style(tree.box_parent(node).expect("an inline box has a parent")));
     let size = |m: &Metrics| (m.size * 64.0).floor() as i32;
     Align::Shift(match v {
         Value::Keyword(Keyword::Top) => return Align::Top,
@@ -425,9 +425,54 @@ fn align(cx: &Cx, node: NodeId, above: f32, below: f32) -> Align {
         Value::Keyword(Keyword::TextTop) => parent().ascent - above,
         Value::Keyword(Keyword::TextBottom) => below - parent().descent,
         // A length, and a percent of the line height of the box itself.
-        Value::Length(_) => font::lu(resolve(cx, v, Some(font::lu(Metrics::of(style).line_height(style)))).unwrap_or(0.0)),
+        Value::Length(l) => {
+            let line = font::lu(Metrics::of(style).line_height(style));
+            let px = match l {
+                Length::Percent(p) => line * p / 100.0,
+                Length::Calc(i) => tree.styles.calc_at(i, line),
+                Length::Px(x) => x,
+                _ => 0.0,
+            };
+            font::lu(px.clamp(-block::MAX_PX, block::MAX_PX))
+        }
         _ => 0.0,
     })
+}
+
+/// How far below its place in the layout a text is drawn. Chrome draws the text of a box with `vertical-align` a whole number of pixels from
+/// the box around it. The nearest such box counts, and the boxes around it keep their part of a pixel. A box with no such box around it is a
+/// whole number of pixels from the top of the line. When it is the highest box of the line, it is there already.
+#[cold]
+#[inline(never)]
+pub fn snap_raised(tree: &Tree, text: NodeId) -> f32 {
+    let reach = |node| {
+        let style = tree.style(node);
+        let m = Metrics::of(style);
+        reach_of(&m, m.line_height(style))
+    };
+    // The move and the reach above the line of the nearest box that moves.
+    let mut near: Option<(f32, f32)> = None;
+    let mut at = tree.box_parent(text);
+    while let Some(node) = at {
+        let inline = tree.kind(node) == Kind::Inline;
+        if inline && !matches!(tree.style(node).get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) {
+            let (above, below) = reach(node);
+            match (align(tree, node, above, below), near) {
+                (Align::Shift(up), None) if up != 0.0 => near = Some((up, above)),
+                (Align::Shift(0.0), _) => {}
+                // Another box that moves is around it.
+                _ => break,
+            }
+        }
+        if !inline {
+            if near.is_some_and(|(up, above)| up + above > reach(node).0) {
+                return 0.0;
+            }
+            break;
+        }
+        at = tree.box_parent(node);
+    }
+    near.map_or(0.0, |(up, _)| up + font::floor(0.5 - up))
 }
 
 /// Does a property that few elements use make the inline box draw something, or draw its content in another way?
@@ -1055,7 +1100,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
     #[inline(always)]
     fn open_box(&mut self, node: NodeId, x: f32) {
         let info = inline_box(self.cx, node, self.width);
-        let al = if info.raised { align(self.cx, node, info.above, info.below) } else { Align::Shift(0.0) };
+        let al = if info.raised { align(&self.cx.tree, node, info.above, info.below) } else { Align::Shift(0.0) };
         let (shift, root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root));
         let (shift, root, above, below) = match al {
             Align::Shift(s) => {
@@ -1725,7 +1770,7 @@ fn atomic(cx: &mut Cx, node: NodeId, cb: f32, height: Option<f32>) -> Atomic {
     };
     // The width can grow by a scrollbar in layout: the fragment has the final one.
     let width = fragments[done.fragment].rect.w - bp;
-    let align = if matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) { Align::Shift(0.0) } else { align(cx, node, baseline, h - baseline) };
+    let align = if matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) { Align::Shift(0.0) } else { align(&cx.tree, node, baseline, h - baseline) };
     Atomic { fragments, x: 0.0, w: ml + width + bp + mr, h, baseline, margin_left: ml, margin_top: done.margin_top, align, shift: 0.0, root: NONE }
 }
 

@@ -331,9 +331,10 @@ pub fn cut(size: f32) -> f32 {
 }
 
 /// The end of a piece of text on the 1/64 px grid: Chrome rounds the width of each text item up (`ShapeResult::SnappedWidth`).
-/// A sum of `f32` that is on the grid can end a little above it: that does not count.
+/// A sum of `f32` that is on the grid can end a little above it, by a few of its last bits: that does not count.
 pub fn lu_up(px: f32) -> f32 {
-    -floor(0.01 - px * 64.0) / 64.0
+    let v = px * 64.0;
+    -floor(v * 2.4e-7 - v) / 64.0
 }
 
 /// The width of one letter in a face. An accent that sits on the letter before it is 0. Zero-width spaces and joiners are 0.
