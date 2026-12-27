@@ -10,7 +10,8 @@
 //! 4. Ask the DNS server listed by the OS. The question is a small message
 //!    sent over UDP (quick, no connection). We ask twice at the same time: once for an IPv4 address
 //!    (an "A" record) and once for an IPv6 address (an "AAAA" record). If one family has addresses and the other
-//!    is late, we wait a short time for it (twice the first answer time, 50 to 500 ms) and then go on. If a server
+//!    is late, we wait a short time for it (twice the first answer time, 50 to 500 ms) and then go on. IPv6 addresses
+//!    that this machine has no route to do not count. If a server
 //!    is silent for 1 s, we ask the next one too and keep listening to the first. The order of the servers never
 //!    changes. A "no such host" of a later server waits until the earlier servers have answered, failed or timed out.
 //!    A server that was silent (a whole 5 s, or while a later server answered) gets no 1 s head start for a minute.
@@ -148,6 +149,12 @@ fn has_addrs(r: &Res) -> bool {
     matches!(r, Ok(Some(a)) if !a.addrs.is_empty())
 }
 
+/// Can this machine send to the address? Many networks have no IPv6. When the IPv6 addresses come first there, they are of no use, and the
+/// page must wait for the IPv4 ones. `connect` of a UDP socket only looks for a route: it sends nothing.
+fn routed(ip: &IpAddr) -> bool {
+    ip.is_ipv4() || UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).is_ok_and(|s| s.connect((*ip, 53)).is_ok())
+}
+
 const QTYPES: [u16; 2] = [TYPE_A, TYPE_AAAA];
 
 fn qi(qtype: u16) -> usize {
@@ -206,7 +213,7 @@ impl Round {
         match r {
             Ok(_) if self.res[i].is_some() => true,
             Ok(answer) => {
-                if answer.as_ref().is_some_and(|a| !a.addrs.is_empty()) {
+                if answer.as_ref().is_some_and(|a| a.addrs.iter().any(routed)) {
                     // The other family gets as long as this one took, twice, but at least 50 ms and at most 500 ms. A resolver
                     // that asks the upstream servers for a cold name answers both families at about the same time.
                     let wait = (self.start.elapsed() * 2).clamp(GRACE, GRACE_MAX);
@@ -711,6 +718,10 @@ fn hosts_lookup(text: &str, name: &str) -> Vec<IpAddr> {
 #[cfg(test)]
 #[path = "dns_slow_tests.rs"]
 mod slow_tests;
+
+#[cfg(test)]
+#[path = "dns_no_route_tests.rs"]
+mod no_route_tests;
 
 #[cfg(test)]
 #[path = "dns_hedge_tests.rs"]
