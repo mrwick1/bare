@@ -60,6 +60,10 @@ struct Fc {
     objects_create: unsafe extern "C" fn() -> P,
     objects_add: unsafe extern "C" fn(P, *const c_char) -> c_int,
     objects_destroy: unsafe extern "C" fn(P),
+    font_dirs: unsafe extern "C" fn(P) -> P,
+    config_files: unsafe extern "C" fn(P) -> P,
+    list_next: unsafe extern "C" fn(P) -> *const c_char,
+    list_done: unsafe extern "C" fn(P),
 }
 
 /// The fonts in the order in which they are asked for a letter that no named font has. It is kept: `FcFontSort` reads all fonts.
@@ -122,6 +126,10 @@ fn load() -> Option<(Fc, Mutex<[Option<Order>; 2]>)> {
         objects_create: f!("FcObjectSetCreate"),
         objects_add: f!("FcObjectSetAdd"),
         objects_destroy: f!("FcObjectSetDestroy"),
+        font_dirs: f!("FcConfigGetFontDirs"),
+        config_files: f!("FcConfigGetConfigFiles"),
+        list_next: f!("FcStrListNext"),
+        list_done: f!("FcStrListDone"),
         _lib: lib,
     };
     // SAFETY: `FcInit` has no argument. 0 is a failure.
@@ -260,6 +268,31 @@ pub fn for_char(c: char, color: bool) -> Option<Found> {
                 has.then(|| fc.found(p)).flatten()
             })
         }
+    })
+}
+
+/// The folders of the fonts and the files of the settings that the library has read. While none of them changes, no answer changes.
+pub fn sources() -> Option<Vec<PathBuf>> {
+    with(|fc, _| {
+        let mut out = Vec::new();
+        for list in [fc.font_dirs, fc.config_files] {
+            // SAFETY: each list is read to its end and destroyed once. A string is copied before the next call.
+            unsafe {
+                let list = list(null_mut());
+                if list.is_null() {
+                    return None;
+                }
+                loop {
+                    let s = (fc.list_next)(list);
+                    if s.is_null() {
+                        break;
+                    }
+                    out.push(PathBuf::from(CStr::from_ptr(s).to_str().ok()?));
+                }
+                (fc.list_done)(list);
+            }
+        }
+        Some(out)
     })
 }
 

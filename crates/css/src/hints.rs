@@ -18,7 +18,7 @@ pub struct Hints {
     shapes: [Option<Atom>; 9],
     /// The elements that hold what other elements use: like a `g`, they keep a style for what is in them.
     holders: [Option<Atom>; 6],
-    fonts: [Option<Atom>; 3],
+    plain: [Option<Atom>; 4],
     view_box: Option<Atom>,
     fill: Option<Atom>,
     stroke: Option<Atom>,
@@ -67,7 +67,7 @@ impl Hints {
             svg,
             shapes: ["g", "path", "line", "polyline", "polygon", "rect", "circle", "ellipse", "text"].map(|n| svg.and_then(|_| a(n))),
             holders: ["defs", "marker", "mask", "clipPath", "linearGradient", "radialGradient"].map(|n| svg.and_then(|_| a(n))),
-            fonts: ["font-size", "font-family", "font-weight"].map(|n| svg.and_then(|_| a(n))),
+            plain: ["font-size", "font-family", "font-weight", "overflow"].map(|n| svg.and_then(|_| a(n))),
             view_box: svg.and_then(|_| a("viewBox")),
             fill: svg.and_then(|_| a("fill")),
             stroke: svg.and_then(|_| a("stroke")),
@@ -260,8 +260,8 @@ impl Hints {
                 out.push_str(&format!("{property}:{v};"));
             }
         }
-        // The font of a `text`, also from the `svg` or a `g` above it. A bare number is in pixels.
-        for (name, property) in self.fonts.iter().zip(["font-size", "font-family", "font-weight"]) {
+        // The font of a `text`, also from the `svg` or a `g` above it, and the `overflow` of an `svg`. A bare number is in pixels.
+        for (name, property) in self.plain.iter().zip(["font-size", "font-family", "font-weight", "overflow"]) {
             if let Some(v) = name.and_then(|n| doc.attr(node, n)).filter(|v| !v.contains([';', '{', '}', '!'])) {
                 let px = property == "font-size" && v.trim().parse::<f32>().is_ok_and(f32::is_finite);
                 out.push_str(&format!("{property}:{}{};", v.trim(), if px { "px" } else { "" }));
