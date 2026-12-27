@@ -234,7 +234,10 @@ fn wire_client_hints_match_user_agent_data() {
 #[test]
 fn navigator_has_the_fixed_chrome_like_values() {
     big(|| {
+        // A WebRTC test of this process can turn `mediaDevices` on while the page starts.
+        let on = crate::browser_webrtc::on();
         let mut b = browser();
+        let media = if on == crate::browser_webrtc::on() { on.to_string() } else { js(&mut b, "'mediaDevices' in navigator") };
         let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
         assert_eq!(js(&mut b, "navigator.userAgent"), ua);
         assert_eq!(js(&mut b, "[navigator.language, navigator.languages.join(), Array.isArray(navigator.languages), Object.isFrozen(navigator.languages), navigator.languages === navigator.languages, navigator.platform, navigator.onLine, navigator.cookieEnabled].join('|')"), "en-US|en-US,en|true|true|true|Linux x86_64|true|true");
@@ -242,7 +245,7 @@ fn navigator_has_the_fixed_chrome_like_values() {
         assert_eq!(js(&mut b, "var u = navigator.userAgentData; [u === navigator.userAgentData, u.mobile, u.platform, u.brands.length, Object.isFrozen(u.brands), u.brands.map(function (x) { return x.brand + '/' + x.version; }).join()].join('|')"), "true|false|Linux|3|true|Not.A/Brand/8,Chromium/155,Google Chrome/155");
         assert_eq!(js(&mut b, "navigator === navigator && Object.prototype.toString.call(navigator)"), "[object Navigator]");
         // The values are getters on the prototype, not own properties of the object.
-        assert_eq!(js(&mut b, "var p = Object.getPrototypeOf(navigator); [Object.keys(navigator).length, typeof Object.getOwnPropertyDescriptor(p, 'userAgent').get, String(Object.getOwnPropertyDescriptor(p, 'userAgent').set), 'mediaDevices' in navigator].join()"), "0,function,undefined,false");
+        assert_eq!(js(&mut b, "var p = Object.getPrototypeOf(navigator); [Object.keys(navigator).length, typeof Object.getOwnPropertyDescriptor(p, 'userAgent').get, String(Object.getOwnPropertyDescriptor(p, 'userAgent').set), 'mediaDevices' in navigator].join()"), format!("0,function,undefined,{media}"));
         assert_eq!(js(&mut b, "try { Object.getOwnPropertyDescriptor(p, 'userAgent').get.call({}); } catch (e) { e.name }"), "TypeError");
         // No secure context here (no URL), so no `crypto.subtle`.
         assert_eq!(js(&mut b, "typeof crypto.subtle"), "undefined");

@@ -59,9 +59,11 @@ impl Realm {
 
     /// The own property `key` of a `String` wrapper that is not in its shape: `length`, or the unit at an index below it.
     pub(crate) fn string_own(&mut self, s: Str, key: Key) -> Option<Value> {
+        if matches!(key, Key::Name(k) if k == self.k_length) {
+            return Some(Realm::num(s.len() as f64));
+        }
         let s = self.flat(s);
         match key {
-            Key::Name(k) if k == self.k_length => Some(Realm::num(s.len() as f64)),
             Key::Idx(i) => {
                 let u = s.unit_at(i as usize)?;
                 Some(self.make_units(&[u]))

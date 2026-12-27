@@ -138,9 +138,17 @@ fn dev(r: IRect, s: f32) -> IRect {
     if s == 1.0 { r } else { IRect { x0: px(r.x0, s), y0: px(r.y0, s), x1: px(r.x1, s), y1: px(r.y1, s) } }
 }
 
+/// Give the pixels of `r` outside of `sh` their old colors back. `saved`: those of the corners.
+fn uncover(canvas: &mut Canvas, r: IRect, mut saved: &[u32], sh: &canvas::Shape) {
+    for c in sh.corners(r) {
+        canvas.restore_outside(c, saved, sh);
+        saved = &saved[c.area()..];
+    }
+}
+
 /// `sh` in device pixels.
 fn dev_shape(sh: &canvas::Shape, s: f32) -> canvas::Shape {
-    canvas::Shape { r: dev(sh.r, s), rad: sh.rad.map(|v| v * s) }
+    canvas::Shape { r: dev(sh.r, s), rad: sh.rad.map(|v| v * s), under: sh.under.map(|v| v * s) }
 }
 
 impl Painter {
@@ -338,19 +346,17 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 st.saved.truncate(from);
             }
             Item::PushRound(k) => {
-                // The pixels under the shape are kept; at `PopRound` the ones outside the curve get them back.
+                // The pixels under the corners are kept; at `PopRound` the ones outside the curve get them back.
                 let sh = shape(k);
                 let r = round::reach(sh.r, canvas.by).intersect(clip).intersect(bounds);
                 st.rounds.push((r, sh, st.saved.len()));
-                if !r.is_empty() {
-                    canvas.save(r, st.saved);
+                for c in sh.corners(r) {
+                    canvas.save(c, st.saved);
                 }
             }
             Item::PopRound => {
                 let (r, sh, from) = st.rounds.pop().expect("a round clip is open");
-                if !r.is_empty() {
-                    canvas.restore_outside(r, &st.saved[from..], &sh);
-                }
+                uncover(canvas, r, &st.saved[from..], &sh);
                 st.saved.truncate(from);
             }
             Item::PushClip(r) => st.clips.push(at(r).intersect(clip)),
@@ -382,9 +388,7 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             Item::PushFixed => {
                 // A fixed box is cut by the window only, and does not move. The round clips that are open cut what they hold up to here.
                 for &(r, sh, from) in st.rounds.iter().rev() {
-                    if !r.is_empty() {
-                        canvas.restore_outside(r, &st.saved[from..], &sh);
-                    }
+                    uncover(canvas, r, &st.saved[from..], &sh);
                 }
                 st.offsets.push(off);
                 off = st.base;
@@ -392,9 +396,10 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             }
             Item::PopFixed => {
                 // The fixed box is now part of what the open round clips keep outside their curve.
-                for &(r, _, from) in st.rounds.iter() {
-                    if !r.is_empty() {
-                        canvas.save_over(r, &mut st.saved[from..]);
+                for &(r, sh, mut from) in st.rounds.iter() {
+                    for c in sh.corners(r) {
+                        canvas.save_over(c, &mut st.saved[from..]);
+                        from += c.area();
                     }
                 }
                 st.clips.pop();
@@ -540,7 +545,7 @@ fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_
 
 /// `s` moved by `(dx, dy)` whole pixels.
 fn moved(s: &canvas::Shape, (dx, dy): (i32, i32)) -> canvas::Shape {
-    canvas::Shape { r: IRect { x0: s.r.x0 + dx, y0: s.r.y0 + dy, x1: s.r.x1 + dx, y1: s.r.y1 + dy }, rad: s.rad }
+    canvas::Shape { r: IRect { x0: s.r.x0 + dx, y0: s.r.y0 + dy, x1: s.r.x1 + dx, y1: s.r.y1 + dy }, rad: s.rad, under: s.under }
 }
 
 /// Draw one run of text. The letters are `font::width_of` apart, as layout placed them: whole units of 1/1000

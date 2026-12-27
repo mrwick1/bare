@@ -1158,13 +1158,19 @@ impl<'a> Builder<'a> {
             match set {
                 Some(set) => self.rare_decor(f, i, set, style, line, (b, round, bg)),
                 None => {
+                    let mut edge = Bleed::Own;
                     if bg >> 24 != 0 && f.node != self.propagated {
                         match round {
-                            Some(s) => self.fill(line, s, bg),
+                            Some(s) => {
+                                edge = edge_of(style);
+                                self.open_edge(line, s, edge);
+                                self.fill(line, edge.background(s), bg);
+                            }
                             None => self.rect(line, b, bg),
                         }
                     }
-                    self.borders(line, b, style, round);
+                    self.borders(line, b, style, round, edge);
+                    self.close_edge(line, round, edge);
                 }
             }
         }
@@ -1187,23 +1193,36 @@ impl<'a> Builder<'a> {
             self.shadows(line, i, style, b, round, false);
         }
         let own = f.node != self.propagated;
+        let edge = match round {
+            Some(_) if own && !masked && (bg >> 24 != 0 || set.find(Property::BackgroundImage).is_some()) && set.find(Property::BorderImageSource).is_none() => match edge_of(style) {
+                // The background ends inside of the border.
+                Bleed::Shared if set.find(Property::BackgroundClip).is_some() => Bleed::Own,
+                e => e,
+            },
+            _ => Bleed::Own,
+        };
+        let under = round.map(|s| {
+            self.open_edge(line, s, edge);
+            edge.background(s)
+        });
         if own && !masked && layered(self.tree.styles, set) {
-            self.layers(line, set, Boxed { f, i, style, b, round, canvas: None }, bg);
+            self.layers(line, set, Boxed { f, i, style, b, round: under, canvas: None }, bg);
         } else if own && !masked {
             if bg >> 24 != 0 {
-                match round {
+                match under {
                     Some(s) => self.fill(line, s, bg),
                     None => self.rect(line, b, bg),
                 }
             }
-            self.background_image(f, set, line, b, style, round);
+            self.background_image(f, set, line, b, style, under);
         }
         if let Value::Grid(i) = shadow {
             self.shadows(line, i, style, b, round, true);
         }
         if set.find(Property::BorderImageSource).is_none() || !self.border_image(line, set, b, style) {
-            self.borders(line, b, style, round);
+            self.borders(line, b, style, round, edge);
         }
+        self.close_edge(line, round, edge);
         if set.find(Property::ColumnRuleStyle).is_some() {
             self.column_rules(f, i, set, style, line);
         }
@@ -1340,7 +1359,7 @@ impl<'a> Builder<'a> {
         let bare_css::grid::Grid::Shadows(list) = self.tree.styles.grid(i) else { return };
         let list = list.clone();
         let w = |p| style.px(p).max(0.0).floor() as i32;
-        let border = round.unwrap_or(Shape { r: b, rad: [0.0; 8] });
+        let border = round.unwrap_or(Shape::square(b));
         let edge = if inset { border.inset(w(Property::BorderTopWidth), w(Property::BorderRightWidth), w(Property::BorderBottomWidth), w(Property::BorderLeftWidth)) } else { border };
         let px = |l| if let Length::Px(x) = l { x } else { 0.0 };
         let opaque = style.color(Property::BackgroundColor).a == 255;
@@ -1371,7 +1390,7 @@ impl<'a> Builder<'a> {
             let whole = soft.map(|v| v.round() as i32);
             let whole = IRect { x0: whole[0], y0: whole[1], x1: whole[2], y1: whole[3] };
             let rad = std::array::from_fn(grow);
-            let shape = if whole.is_empty() { Shape { r: IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, rad: [0.0; 8] } } else { Shape::new(whole, rad) };
+            let shape = if whole.is_empty() { Shape::square(IRect { x0: 0, y0: 0, x1: 0, y1: 0 }) } else { Shape::new(whole, rad) };
             // The deviation of the blur is half of its length (CSS Backgrounds 3, 7.1.1).
             let sigma = blur / 2.0;
             if sigma == 0.0 && soft.iter().all(|v| v.fract() == 0.0) {
@@ -1399,7 +1418,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn borders(&mut self, line: bool, b: IRect, style: &ComputedStyle, round: Option<Shape>) {
+    fn borders(&mut self, line: bool, b: IRect, style: &ComputedStyle, round: Option<Shape>, edge: Bleed) {
         #[derive(Clone, Copy, PartialEq)]
         enum Dash {
             Solid,
@@ -1456,7 +1475,7 @@ impl<'a> Builder<'a> {
             && rc == bc
             && bc == lc
         {
-            self.list.shapes.push(outer);
+            self.list.shapes.push(if edge == Bleed::Shared { Shape::square(outer.r) } else { outer });
             self.list.shapes.push(outer.inset(top, right, bottom, left));
             if tc >> 24 != 0 {
                 let shape = self.list.shapes.len() as u32 - 2;
@@ -1468,7 +1487,7 @@ impl<'a> Builder<'a> {
         }
         // One line all around, for a box that a transform moves by a part of a pixel: the sides share the pixels of the corners.
         if !self.lay.slides.is_empty() && [td, rd, bd, ld] == [Dash::Solid; 4] && [rc, bc, lc] == [tc; 3] && [right, bottom, left] == [top; 3] && tc >> 24 != 0 {
-            let outer = Shape { r: b, rad: [0.0; 8] };
+            let outer = Shape::square(b);
             let shape = self.list.shapes.len() as u32;
             self.list.shapes.extend([outer, outer.inset(top, right, bottom, left)]);
             return self.push(line, Item::Ring { shape, color: tc });
@@ -1603,6 +1622,18 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn open_edge(&mut self, line: bool, s: Shape, edge: Bleed) {
+        if edge == Bleed::Shared {
+            self.cut(line, s);
+        }
+    }
+
+    fn close_edge(&mut self, line: bool, s: Option<Shape>, edge: Bleed) {
+        if let Some(s) = s.filter(|_| edge == Bleed::Shared) {
+            self.uncut(line, s);
+        }
+    }
+
     /// A round border of `width` pixels around `s`, in `color`.
     fn ring(&mut self, s: Shape, width: i32, color: u32) {
         let shape = self.list.shapes.len() as u32;
@@ -1662,17 +1693,18 @@ impl<'a> Builder<'a> {
         if cut { self.list.items.push(Item::PopClip); }
     }
 
-    /// The shapes of an `<svg>`, clipped to its content box.
+    /// The shapes of an `<svg>`, clipped to its content box unless `overflow` is `visible`.
     fn svg(&mut self, f: &Fragment, style: &ComputedStyle) {
-        let b = content_box(f, style);
+        let cut = style.get(Property::OverflowX) != Value::Keyword(Keyword::Visible);
+        let b = if cut { content_box(f, style) } else { self.view };
         if b.intersect(self.view).is_empty() {
             return;
         }
         let (doc, styles, used, list) = (self.doc, self.tree.styles, self.page.used, &mut *self.list);
-        list.items.push(Item::PushClip(b));
+        if cut { list.items.push(Item::PushClip(b)); }
         let mut open = Vec::new();
         crate::svg::draw(doc, styles, used, f.node, svg_drawn(f, style), &mut |shape| list.svg_shape(shape, b, &mut open));
-        list.items.push(Item::PopClip);
+        if cut { list.items.push(Item::PopClip); }
     }
 
     fn stroke(&mut self, points: &[(f32, f32)], width: f32, color: u32) {
@@ -1918,8 +1950,8 @@ impl<'a> Builder<'a> {
         {
             ellipsize(&mut self.list.text, at, (limit - f.rect.x, m.size, m.face));
         }
-        if matches!(transform, Transform::Small | Transform::AllSmall) {
-            return self.small_caps(f, style, m, at, (raw, ws, transform));
+        if let Transform::Caps(caps) = transform {
+            return self.small_caps(f, style, m, at, (raw, ws, caps));
         }
         if !ws.collapse && raw.contains('\t') {
             return self.tabs(f, style, m, at);
@@ -1986,34 +2018,33 @@ impl<'a> Builder<'a> {
 
     /// The text at `at` in small capitals: a run for each part of one size. `raw` is the text as the page has it.
     #[cold]
-    fn small_caps(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize, (raw, ws, transform): (&str, WhiteSpace, Transform)) {
+    fn small_caps(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize, (raw, ws, caps): (&str, WhiteSpace, text::Caps)) {
         let shown = self.list.text.split_off(at);
         let spacing = font::spacing(self.tree.styles.spaced(), style);
         let mut part = *f;
         let (mut from, mut prev) = (0, false);
         // The letters of `raw`, with the end of each in `shown`.
-        let mut to = 0;
-        let mut ends = Vec::new();
+        let (mut ends, mut all) = (Vec::new(), String::with_capacity(shown.len()));
         for c in raw.chars() {
             let space = matches!(c, ' ' | '\t' | '\n');
             if ws.collapse && space && prev {
                 continue;
             }
             prev = space;
-            let is = bare_layout::text::is_small(c, transform);
-            to += if space && ws.collapse { 1 } else { c.to_uppercase().map(char::len_utf8).sum() };
-            ends.push((is, to));
+            let is = caps.part(c);
+            caps.show(if space && ws.collapse { ' ' } else { c }, &mut all);
+            ends.push((is, all.len()));
         }
         let mut k = 0;
         while k < ends.len() {
-            let small = ends[k].0;
-            while k < ends.len() && ends[k].0 == small {
+            let kind = ends[k].0;
+            while k < ends.len() && ends[k].0 == kind {
                 k += 1;
             }
             // An ellipsis can have cut the text.
             let end = ends[k - 1].1.min(shown.len());
             let Some(text) = shown.get(from..end).filter(|t| !t.is_empty()) else { break };
-            let m2 = if small { Metrics { size: m.size * text::SMALL as f32 / 10.0, ..m } } else { m };
+            let m2 = if kind.0 { Metrics { size: text::Caps::small(m.size), ..m } } else { m };
             part.rect.w = m2.px(font::width(m2.face, text)) + font::extra(text, spacing);
             let at = self.list.text.len();
             self.list.text.push_str(text);
@@ -2110,7 +2141,14 @@ impl<'a> Builder<'a> {
         let spacing = font::spacing(self.tree.styles.spaced(), style);
         let slant = style.get(Property::FontStyle) != Value::Keyword(Keyword::Normal) && style.pictures().find(Property::FontSynthesisStyle).is_none();
         let run = ink::Run { slant, x: (x0, x1), top: f.rect.y, baseline, m, at: at as u32, len: len as u32, spacing };
-        if self.ink.is_none() && let Some(v) = set.and_then(|set| set.find(Property::TextShadow)) {
+        let shadow = if self.ink.is_none() { set.and_then(|set| set.find(Property::TextShadow)) } else { None };
+        if self.page.deco {
+            self.decorations(f.node);
+            if !self.deco.1.is_empty() {
+                self.deco_lines(&run, false, shadow.map(|v| (v, style)));
+            }
+        }
+        if let Some(v) = shadow {
             self.text_shadows(&run, v, style);
         }
         let stroked = set.is_some_and(|s| s.find(Property::TextStrokeWidth).is_some());
@@ -2139,11 +2177,8 @@ impl<'a> Builder<'a> {
                 self.emphasis(&run, v, style);
             }
         }
-        if self.page.deco {
-            self.decorations(f.node);
-            if !self.deco.1.is_empty() {
-                self.deco_lines(&run);
-            }
+        if self.page.deco && !self.deco.1.is_empty() {
+            self.deco_lines(&run, true, shadow.map(|v| (v, style)));
         }
     }
 }
@@ -2332,6 +2367,49 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
 }
 
 /// The shape of a box with `border-radius`, or `None` if all four corners are square.
+/// What Chrome does so that no background shows around the round corners of the border over it (`BackgroundBleedAvoidance`).
+#[derive(Clone, Copy, PartialEq)]
+enum Bleed {
+    /// Nothing.
+    Own,
+    /// An opaque border: the background ends under the middle of it. This far from the edges of the box.
+    Under([f32; 4]),
+    /// A border that shows the background: both are cut by one edge.
+    Shared,
+}
+
+impl Bleed {
+    fn background(self, s: Shape) -> Shape {
+        match self {
+            Bleed::Own => s,
+            Bleed::Under(under) => Shape { under, ..s },
+            Bleed::Shared => Shape::square(s.r),
+        }
+    }
+}
+
+/// `Bleed` for a box with round corners and a background.
+#[inline(never)]
+fn edge_of(style: &ComputedStyle) -> Bleed {
+    use Property as P;
+    let mut under = [0.0; 4];
+    let sides = [(P::BorderTopWidth, P::BorderTopStyle, P::BorderTopColor), (P::BorderRightWidth, P::BorderRightStyle, P::BorderRightColor), (P::BorderBottomWidth, P::BorderBottomStyle, P::BorderBottomColor), (P::BorderLeftWidth, P::BorderLeftStyle, P::BorderLeftColor)];
+    let color = style.color(P::BorderTopColor);
+    let (mut opaque, mut even) = (true, color.a > 0 && color.a < 255);
+    for ((w, s, c), by) in sides.into_iter().zip(&mut under) {
+        let (w, s, c) = (style.px(w), style.get(s), style.color(c));
+        let shown = w > 0.0 && !matches!(s, Value::Keyword(Keyword::None | Keyword::Hidden));
+        opaque &= shown && c.a == 255 && !matches!(s, Value::Keyword(Keyword::Dashed | Keyword::Dotted));
+        even &= shown && c == color && s == Value::Keyword(Keyword::Solid);
+        *by = w / if s == Value::Keyword(Keyword::Double) { 6.0 } else { 2.0 };
+    }
+    match () {
+        _ if opaque => Bleed::Under(under),
+        _ if even => Bleed::Shared,
+        _ => Bleed::Own,
+    }
+}
+
 fn radii(styles: &Styles, style: &ComputedStyle, b: IRect) -> Option<Shape> {
     let (w, h) = ((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
     let corner = |p| match style.get(p) {

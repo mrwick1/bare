@@ -12,7 +12,7 @@ use crate::{State, dev, moved};
 #[cold]
 pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, item: Item, next: Option<&Item>, off: (i32, i32), clip: IRect) -> Option<Item> {
     let (list, s, by) = (st.list, st.scale, st.slide);
-    let at = |r: IRect| moved(&Shape { r: dev(r, s), rad: [0.0; 8] }, off);
+    let at = |r: IRect| moved(&Shape::square(dev(r, s)), off);
     let grown = |r: IRect| IRect { x0: r.x0 - 1, y0: r.y0 - 1, x1: r.x1 + 1, y1: r.y1 + 1 };
     // To the pixels of the canvas, for `Stroke` and `Poly`.
     let points = |from: u32, n: u32| -> Vec<(f32, f32)> {

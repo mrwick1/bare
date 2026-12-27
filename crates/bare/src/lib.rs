@@ -168,6 +168,8 @@ mod browser_form_tests;
 mod browser_form_names_tests;
 #[cfg(test)]
 mod browser_focus_tests;
+#[cfg(test)]
+mod browser_focus_scroller_tests;
 mod browser_namespace;
 mod browser_attr;
 mod browser_nodecmp;
@@ -181,6 +183,8 @@ mod browser_textarea;
 mod browser_controls_tests;
 #[cfg(test)]
 mod browser_click_layout_tests;
+#[cfg(test)]
+mod browser_layout_damage_tests;
 #[cfg(test)]
 mod browser_css_five_tests;
 #[cfg(test)]
@@ -684,6 +688,10 @@ mod browser_resize_device_box_tests;
 #[cfg(test)]
 mod browser_geometry_tests;
 #[cfg(test)]
+mod browser_used_shared_tests;
+#[cfg(test)]
+mod browser_used_font_tests;
+#[cfg(test)]
 mod browser_geom_tests;
 #[cfg(test)]
 mod browser_computed_tests;
@@ -703,6 +711,8 @@ mod browser_computed_line_clamp_tests;
 mod browser_rects_turn_tests;
 #[cfg(test)]
 mod browser_rects_warp_tests;
+#[cfg(test)]
+mod browser_rects_index_tests;
 #[cfg(test)]
 mod browser_computed_transform_origin_tests;
 #[cfg(test)]
