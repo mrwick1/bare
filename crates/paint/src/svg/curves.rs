@@ -77,7 +77,7 @@ fn place(path: &[Verb], map: Map) -> Vec<Verb> {
     let m = map.m;
     let plain = m[1] == 0.0 && m[2] == 0.0;
     // The order of the sums is that of Skia.
-    let at = |(x, y): Pt| if plain { (x * m[0] + m[4], y * m[3] + m[5]) } else { (x * m[0] + (y * m[2] + m[4]), x * m[1] + (y * m[3] + m[5])) };
+    let at = |(x, y): Pt| if plain { (x * m[0] + m[4], y * m[3] + m[5]) } else { ((x * m[0] + y * m[2]) + m[4], (x * m[1] + y * m[3]) + m[5]) };
     let moved = |v| match v {
         Verb::Move(p) => Verb::Move(at(p)),
         Verb::Line(p) => Verb::Line(at(p)),
@@ -131,11 +131,13 @@ pub(crate) fn segs(path: &[Verb], close: bool) -> Vec<Seg> {
 
 /// Does the outline turn only one way? The control points say so, as in Skia: the cuts of a conic can be off by a last bit.
 fn convex(path: &[Verb]) -> bool {
+    if path.iter().skip(1).any(|v| matches!(v, Verb::Move(_))) {
+        return false;
+    }
     let mut from = (0.0, 0.0);
     let mut all = Vec::with_capacity(path.len());
     for (i, v) in path.iter().enumerate() {
         match *v {
-            Verb::Move(_) if i > 0 => return false,
             Verb::Close if i + 1 < path.len() => return false,
             Verb::Move(_) | Verb::Close | Verb::Arc(..) => {}
             Verb::Line(p) => all.push(Seg::Line(from, p)),
@@ -159,8 +161,26 @@ pub(super) fn fill(path: &[Verb], name: &str, map: Map, evenodd: bool) -> (Vec<S
     if let Some(r) = upright(path, name, map) {
         return (vec![r], How::Box);
     }
-    let path = place(path, map);
-    filled(&path, evenodd, convex(&path))
+    let turned = map.m[1] != 0.0 || map.m[2] != 0.0;
+    let arcs = path.iter().any(|v| matches!(v, Verb::Arc(..))).then(|| place(path, Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])));
+    let path = arcs.as_deref().unwrap_or(path);
+    let placed = place(path, map);
+    // Skia knows that these are convex, and it still knows it after they are moved and scaled.
+    let known = !turned && matches!(name, "circle" | "ellipse" | "rect");
+    // A move and a scale keep the answer of the outline itself. A half circle of 9.3 is off by a last bit, and that makes it not convex.
+    let convex = known || if turned { convex_in_tile(path, map, &placed) } else { convex(path) };
+    filled(&placed, evenodd, convex)
+}
+
+/// `convex` for a turned outline, with the numbers that Chrome has. The middle of a side of the box around an ellipse is on that side, but for
+/// the last bit. That bit says "convex" or not, and it depends on the raster tile where the outline is.
+fn convex_in_tile(path: &[Verb], map: Map, placed: &[Verb]) -> bool {
+    use crate::gradient::raster_tile;
+    let low = placed.iter().filter_map(Verb::end).fold((f32::MAX, f32::MAX), |m, p| (m.0.min(p.0), m.1.min(p.1)));
+    let mut m = map.m;
+    m[4] -= raster_tile(low.0 as i32) as f32;
+    m[5] -= raster_tile(low.1 as i32) as f32;
+    convex(&place(path, Map::new(m)))
 }
 
 /// The line `st` (in user units) along an outline of a `name` element.
@@ -189,7 +209,8 @@ pub(super) fn line(path: &[Verb], name: &str, map: Map, st: &Stroke) -> (Vec<Seg
         return (segs(&path, false), How::Thin { width: (a + b) * 0.5 });
     }
     let path = stroke::outline(&own, Pen { half: st.half, cap: st.cap, join: st.join, miter: st.miter }, scale);
-    filled(&place(&path, map), false, false)
+    let path = place(&path, map);
+    filled(&path, false, convex(&path))
 }
 
 /// The pieces of an outline in pixels to fill.

@@ -367,7 +367,6 @@ fn many(on: &On<'_>, node: NodeId, name: &str, style: &ComputedStyle) -> bool {
 
 /// `element` with its opacity known.
 fn inside(on: &On<'_>, child: NodeId, (style, name): (&ComputedStyle, &str), map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
-    let doc = on.doc;
     match name {
         "g" | "a" => return walk(on, child, map, opacity, out, buf),
         "use" => return uses::draw(on, child, map, opacity, out, buf),
@@ -486,20 +485,21 @@ impl Map {
             a[1] * b[0] + a[3] * b[1],
             a[0] * b[2] + a[2] * b[3],
             a[1] * b[2] + a[3] * b[3],
-            a[0] * b[4] + a[2] * b[5] + a[4],
-            a[1] * b[4] + a[3] * b[5] + a[5],
+            a[0] * b[4] + (a[2] * b[5] + a[4]),
+            a[1] * b[4] + (a[3] * b[5] + a[5]),
         ])
     }
 }
 
 /// The matrix of a `transform` attribute (SVG 1.1 grammar). A list that does not parse is no transform, as in Chrome.
 fn transform(v: &str) -> Option<[f32; 6]> {
-    let mut map = Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    // Chrome makes the matrix in 64 bits, and cuts it to 32 at the end.
+    let mut map = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut rest = v.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
     while !rest.is_empty() {
         let (name, tail) = rest.split_once('(')?;
         let (args, tail) = tail.split_once(')')?;
-        let n: Vec<f32> = args.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| t.parse::<f32>().ok().filter(|n| n.is_finite())).collect::<Option<_>>()?;
+        let n: Vec<f64> = args.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().ok().filter(|n| n.is_finite())).collect::<Option<_>>()?;
         let t = match (name.trim(), n.as_slice()) {
             ("matrix", &[a, b, c, d, e, f]) => [a, b, c, d, e, f],
             ("translate", &[x]) => [1.0, 0.0, 0.0, 1.0, x, 0.0],
@@ -518,10 +518,11 @@ fn transform(v: &str) -> Option<[f32; 6]> {
             ("skewY", &[a]) => [1.0, a.to_radians().tan(), 0.0, 1.0, 0.0, 0.0],
             _ => return None,
         };
-        map = map.then(t);
+        let [a, b, c, d, e, f]: [f64; 6] = map;
+        map = [a * t[0] + c * t[1], b * t[0] + d * t[1], a * t[2] + c * t[3], b * t[2] + d * t[3], a * t[4] + c * t[5] + e, b * t[4] + d * t[5] + f];
         rest = tail.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
     }
-    Some(map.m)
+    Some(map.map(|v| v as f32))
 }
 
 /// The first number of a list attribute (`x`, `y`, `dx`, `dy`), in user units: a number, `px`, `em` of the font size `em` or a percentage of `of`.

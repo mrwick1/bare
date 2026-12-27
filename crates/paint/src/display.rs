@@ -32,6 +32,7 @@
 //! square padding box of a rounded box that clips, not by its round corners. An inline box
 //! cut over two lines draws the borders of all four sides on each piece. `z-index` of an inline box does nothing.
 
+use crate::analytic::Seg;
 use crate::canvas::{IRect, Shape};
 use bare_css::path::Verb;
 use bare_css::rare::groups;
@@ -1163,7 +1164,7 @@ impl<'a> Builder<'a> {
                     if bg >> 24 != 0 && f.node != self.propagated {
                         match round {
                             Some(s) => {
-                                edge = edge_of(style);
+                                edge = self.edge_of(f, style);
                                 self.open_edge(line, s, edge);
                                 self.fill(line, edge.background(s), bg);
                             }
@@ -1178,6 +1179,12 @@ impl<'a> Builder<'a> {
         if let Some(c) = control {
             self.control(f, style, c);
         }
+    }
+
+    /// `Bleed` for a box with round corners and a background. Chrome does nothing for the box of an inline element.
+    #[inline(never)]
+    fn edge_of(&self, f: &Fragment, style: &ComputedStyle) -> Bleed {
+        if style.get(Property::Display) == Value::Keyword(Keyword::Inline) && self.tree.kind(f.node) == Kind::Inline { Bleed::Own } else { edge_of(style) }
     }
 
     /// `decor` of a box with a property that few elements use: a shadow, a picture, a mask, a border image.
@@ -1195,7 +1202,7 @@ impl<'a> Builder<'a> {
         }
         let own = f.node != self.propagated;
         let edge = match round {
-            Some(_) if own && !masked && (bg >> 24 != 0 || set.find(Property::BackgroundImage).is_some()) && set.find(Property::BorderImageSource).is_none() => match edge_of(style) {
+            Some(_) if own && !masked && (bg >> 24 != 0 || set.find(Property::BackgroundImage).is_some()) && set.find(Property::BorderImageSource).is_none() => match self.edge_of(f, style) {
                 // The background ends inside of the border.
                 Bleed::Shared if set.find(Property::BackgroundClip).is_some() => Bleed::Own,
                 e => e,
@@ -1641,6 +1648,12 @@ impl<'a> Builder<'a> {
         let from = ((lo - start) as f32 / step - 2.0).max(0.0) as u32;
         let shown = (from..n as u32).map(|k| k as f32 * step).take_while(|at| start as f32 + at <= hi as f32);
         if dotted {
+            if len == 2 * width {
+                // No gap: one line with round ends.
+                let (a, z) = (start as f32 + w / 2.0, start as f32 + 1.5 * w);
+                let path = if horizontal { [(a, r.y0), (z, r.y0)].map(|(x, y)| (x, y as f32 + w / 2.0)) } else { [(r.x0, a), (r.x0, z)].map(|(x, y)| (x as f32 + w / 2.0, y)) };
+                return self.round_dots(line, &[Verb::Move(path[0]), Verb::Line(path[1])], w, color);
+            }
             let mid = if horizontal { (r.y0 + r.y1) as f32 / 2.0 } else { (r.x0 + r.x1) as f32 / 2.0 };
             let path: Vec<Verb> = shown
                 .flat_map(|at| {
@@ -1651,28 +1664,32 @@ impl<'a> Builder<'a> {
                 .collect();
             return self.round_dots(line, &path, w, color);
         }
+        // One outline for all of them: a dash covers a part of the pixels at its ends.
+        let (c0, c1) = if horizontal { (r.y0 as f32, r.y1 as f32) } else { (r.x0 as f32, r.x1 as f32) };
+        let first = self.list.segs.len();
         for at in shown {
-            // A dash covers a part of the pixels at its ends.
-            let (a, z) = (at, at + dash);
-            let (x, y) = (a.ceil() as i32, z.floor() as i32);
-            let part = |cover: f32| color & 0xff_ffff | (((color >> 24) as f32 * cover).round() as u32) << 24;
-            if x as f32 - a > 1.0 / 512.0 {
-                self.rect(line, side(x - 1, x), part(x as f32 - a));
-            }
-            self.rect(line, side(x, y), color);
-            if z - y as f32 > 1.0 / 512.0 {
-                self.rect(line, side(y, y + 1), part(z - y as f32));
-            }
+            let (a, z) = (start as f32 + at, start as f32 + at + dash);
+            let p = if horizontal { [(a, c0), (z, c0), (z, c1), (a, c1)] } else { [(c0, a), (c1, a), (c1, z), (c0, z)] };
+            self.list.segs.extend((0..4).map(|k| Seg::Line(p[k], p[(k + 1) % 4])));
         }
+        self.filled(line, first, color, false);
     }
 
     /// Round dots: each is a line of no length in `path`, with round ends.
     fn round_dots(&mut self, line: bool, path: &[Verb], width: f32, color: u32) {
         let pen = crate::stroke::Pen { half: width / 2.0, cap: 1, join: 0, miter: 4.0 };
         let segs = crate::svg::segs(&crate::stroke::outline(path, pen, 1.0), true);
-        let at = self.list.segs.len() as u32;
+        let first = self.list.segs.len();
         self.list.segs.extend_from_slice(&segs);
-        self.push(line, Item::Path { at, n: segs.len() as u32, color, how: crate::svg::How::Fill { evenodd: false, convex: false, hull: false } });
+        self.filled(line, first, color, path.len() == 2);
+    }
+
+    /// Fill the outline that the pieces from `first` on make.
+    fn filled(&mut self, line: bool, first: usize, color: u32, convex: bool) {
+        let n = (self.list.segs.len() - first) as u32;
+        if n > 0 {
+            self.push(line, Item::Path { at: first as u32, n, color, how: crate::svg::How::Fill { evenodd: false, convex, hull: false } });
+        }
     }
 
     fn fill(&mut self, line: bool, s: Shape, color: u32) {
@@ -2457,8 +2474,7 @@ impl Bleed {
     }
 }
 
-/// `Bleed` for a box with round corners and a background.
-#[inline(never)]
+/// `Bleed` for the colors and the lines of the borders.
 fn edge_of(style: &ComputedStyle) -> Bleed {
     use Property as P;
     let mut under = [0.0; 4];

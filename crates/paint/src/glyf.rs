@@ -21,8 +21,15 @@ fn table<'a>(d: &'a [u8], face: u32, tag: &[u8; 4]) -> Option<&'a [u8]> {
     d.get(u32_at(at, 8)?..)
 }
 
-/// Add the points of the glyph `id` that are on the outline, in font units, each moved by (dx, dy).
-pub fn real_points(font: &[u8], face: u32, id: u16, (dx, dy): (i32, i32), depth: u8, out: &mut Vec<(i32, i32)>) -> Option<()> {
+/// Where a part of a glyph is: in font units, and in 1/64 px. Chrome rounds each step on its own, and the points of the part before it moves them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Part {
+    pub at: (i32, i32),
+    pub moved: (f32, f32),
+}
+
+/// Add the points of the glyph `id` that are on the outline, in font units, each with the `part` that it is in. `k`: 1/64 px for a font unit.
+pub fn real_points(font: &[u8], face: u32, id: u16, k: f32, part: Part, depth: u8, out: &mut Vec<((i32, i32), Part)>) -> Option<()> {
     let (loca, id) = (table(font, face, b"loca")?, id as usize);
     let (from, to) = if u16_at(table(font, face, b"head")?, 50)? == 0 {
         (u16_at(loca, id * 2)? as usize * 2, u16_at(loca, id * 2 + 2)? as usize * 2)
@@ -34,12 +41,13 @@ pub fn real_points(font: &[u8], face: u32, id: u16, (dx, dy): (i32, i32), depth:
     let mut at = 10;
     if contours < 0 {
         loop {
-            let (flags, part) = (u16_at(g, at)?, u16_at(g, at + 2)?);
+            let (flags, glyph) = (u16_at(g, at)?, u16_at(g, at + 2)?);
             let words = flags & 1 != 0;
             let (x, y) = if words { (i16_at(g, at + 4)?, i16_at(g, at + 6)?) } else { (*g.get(at + 4)? as i8 as i16, *g.get(at + 5)? as i8 as i16) };
             // Not a part that is placed by point numbers (bit 1 is 0) or that is scaled (bits 3, 6 and 7).
             if flags & 2 != 0 && flags & 0xc8 == 0 && depth < 4 {
-                real_points(font, face, part, (dx + x as i32, dy + y as i32), depth + 1, out);
+                let part = Part { at: (part.at.0 + x as i32, part.at.1 + y as i32), moved: (part.moved.0 + (x as f32 * k).round(), part.moved.1 + (y as f32 * k).round()) };
+                real_points(font, face, glyph, k, part, depth + 1, out);
             }
             if flags & 0x20 == 0 {
                 return Some(());
@@ -76,7 +84,7 @@ pub fn real_points(font: &[u8], face: u32, id: u16, (dx, dy): (i32, i32), depth:
             Some(v)
         }).collect::<Option<Vec<_>>>()
     };
-    let (xs, ys) = (steps(2, 16, dx)?, steps(4, 32, dy)?);
-    out.extend(flags.iter().zip(xs.into_iter().zip(ys)).filter(|(f, _)| **f & 1 != 0).map(|(_, p)| p));
+    let (xs, ys) = (steps(2, 16, part.at.0)?, steps(4, 32, part.at.1)?);
+    out.extend(flags.iter().zip(xs.into_iter().zip(ys)).filter(|(f, _)| **f & 1 != 0).map(|(_, p)| (p, part)));
     Some(())
 }

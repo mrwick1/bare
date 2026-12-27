@@ -104,7 +104,8 @@ pub struct Painter {
     layers: Vec<(IRect, u8, usize)>,
     saved: Vec<u32>,
     /// The round clips that are open: the pixels they keep, the shape in device pixels, and where the kept pixels start in `saved`.
-    rounds: Vec<(IRect, canvas::Shape, usize)>,
+    /// The last one: a picture comes first in the clip.
+    rounds: Vec<(IRect, canvas::Shape, usize, bool)>,
     /// The bitmaps of turned boxes, to use again (`turned`).
     spare: Vec<Vec<u32>>,
     /// The translations that are open: what to go back to at `PopScroll` and `PopFixed`.
@@ -140,11 +141,16 @@ fn dev(r: IRect, s: f32) -> IRect {
 }
 
 /// Give the pixels of `r` outside of `sh` their old colors back. `saved`: those of the corners.
-fn uncover(canvas: &mut Canvas, r: IRect, mut saved: &[u32], sh: &canvas::Shape) {
+fn uncover(canvas: &mut Canvas, r: IRect, mut saved: &[u32], sh: &canvas::Shape, picture: bool) {
     for c in sh.corners(r) {
-        canvas.restore_outside(c, saved, sh);
+        canvas.restore_outside(c, saved, sh, picture);
         saved = &saved[c.area()..];
     }
+}
+
+/// Is the first thing that `items` draws a picture? Chrome has another rounding for the edge of a round clip then.
+fn pictured(items: &[Item]) -> bool {
+    items.iter().find(|i| !matches!(i, Item::PushClip(_))).is_some_and(|i| matches!(i, Item::Image { .. } | Item::Layer { .. }))
 }
 
 /// `sh` in device pixels.
@@ -245,7 +251,7 @@ struct State<'a, 'v> {
     clips: &'a mut Vec<IRect>,
     layers: &'a mut Vec<(IRect, u8, usize)>,
     saved: &'a mut Vec<u32>,
-    rounds: &'a mut Vec<(IRect, canvas::Shape, usize)>,
+    rounds: &'a mut Vec<(IRect, canvas::Shape, usize, bool)>,
     offsets: &'a mut Vec<(i32, i32)>,
     scaled: &'a mut layer::Scaled,
     row: &'a mut Vec<u32>,
@@ -350,14 +356,14 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 // The pixels under the corners are kept; at `PopRound` the ones outside the curve get them back.
                 let sh = shape(k);
                 let r = round::reach(sh.r, canvas.by).intersect(clip).intersect(bounds);
-                st.rounds.push((r, sh, st.saved.len()));
+                st.rounds.push((r, sh, st.saved.len(), pictured(each.as_slice())));
                 for c in sh.corners(r) {
                     canvas.save(c, st.saved);
                 }
             }
             Item::PopRound => {
-                let (r, sh, from) = st.rounds.pop().expect("a round clip is open");
-                uncover(canvas, r, &st.saved[from..], &sh);
+                let (r, sh, from, picture) = st.rounds.pop().expect("a round clip is open");
+                uncover(canvas, r, &st.saved[from..], &sh, picture);
                 st.saved.truncate(from);
             }
             Item::PushClip(r) => st.clips.push(at(r).intersect(clip)),
@@ -388,8 +394,8 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             }
             Item::PushFixed => {
                 // A fixed box is cut by the window only, and does not move. The round clips that are open cut what they hold up to here.
-                for &(r, sh, from) in st.rounds.iter().rev() {
-                    uncover(canvas, r, &st.saved[from..], &sh);
+                for &(r, sh, from, picture) in st.rounds.iter().rev() {
+                    uncover(canvas, r, &st.saved[from..], &sh, picture);
                 }
                 st.offsets.push(off);
                 off = st.base;
@@ -397,7 +403,7 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             }
             Item::PopFixed => {
                 // The fixed box is now part of what the open round clips keep outside their curve.
-                for &(r, sh, mut from) in st.rounds.iter() {
+                for &(r, sh, mut from, _) in st.rounds.iter() {
                     for c in sh.corners(r) {
                         canvas.save_over(c, &mut st.saved[from..]);
                         from += c.area();
