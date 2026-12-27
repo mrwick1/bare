@@ -64,6 +64,8 @@ pub mod grid;
 pub mod inline;
 pub mod intrinsic;
 pub mod keep;
+#[cfg(test)]
+mod list_number_tests;
 mod memo;
 pub mod scroll;
 pub mod flow;
