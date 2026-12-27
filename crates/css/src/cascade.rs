@@ -717,7 +717,7 @@ fn radio(doc: &Document, el: NodeId) -> bool {
     doc.is_html(el, "input") && doc.find_atom("type").and_then(|t| doc.attr(el, t)).is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
 }
 /// The attributes that presentational hints read (`hints.rs`). A cell reads the table above it, so they reach the subtree.
-const HINT_ATTRS: [&str; 12] = ["align", "border", "cellpadding", "cellspacing", "clear", "fill", "height", "nowrap", "stroke", "valign", "viewBox", "width"];
+const HINT_ATTRS: [&str; 13] = ["align", "border", "cellpadding", "cellspacing", "clear", "fill", "height", "nowrap", "overflow", "stroke", "valign", "viewBox", "width"];
 
 /// Where a selector reads a state, seen from the element that it styles. The order is the cost of a change of the state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
