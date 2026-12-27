@@ -3,7 +3,7 @@
 use super::{DisplayList, Item, snap};
 use crate::canvas::IRect;
 use crate::effect::{Effect, Mask};
-use crate::svg::Shape;
+use crate::svg::{How, Shape};
 use bare_css::values::Keyword;
 
 /// The box of points in page pixels, in `b`.
@@ -61,6 +61,20 @@ impl DisplayList {
                 self.items.push(Item::Gradient { r, at: self.gradients.len() as u32 });
                 self.gradients.push(paint);
                 self.close_effect(from);
+            }
+            Shape::ShadePath(segs, how, server) => {
+                let Some(b) = how.bounds(segs).map(|r| {
+                    IRect { x0: r[0] as i32, y0: r[1] as i32, x1: r[2] as i32, y1: r[3] as i32 }.intersect(b)
+                }) else { return };
+                if b.is_empty() {
+                    return;
+                }
+                let at = self.segs.len() as u32;
+                self.segs.extend_from_slice(segs);
+                let mut paint = crate::gradient::Paint::of_svg(&server, b, &mut self.ramp);
+                paint.path = Some((at, segs.len() as u32, how));
+                self.items.push(Item::Gradient { r: b, at: self.gradients.len() as u32 });
+                self.gradients.push(paint);
             }
             Shape::Clip(pts, evenodd) => {
                 let r = around(pts, b);

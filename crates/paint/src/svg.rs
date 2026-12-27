@@ -14,7 +14,7 @@
 //! `fill-rule` (the `style` attribute or the attribute, from the shape or the nearest element above it) picks the non-zero rule or the
 //! even-odd rule. A stroke is the outline that Skia's stroker makes (`stroke.rs`), and a stroke of one pixel or less is a hairline
 //! (`hair.rs`). A dashed stroke is cut into open polylines first, and each one gets its caps. Letters under a turn or a skew and shapes
-//! with a gradient are still polygons, and `Canvas::fill_poly_rule` fills them.
+//! with a gradient on a box or a thin line are still polygons, and `Canvas::fill_poly_rule` fills them.
 //!
 //! `opacity` (the attribute or the cascade) of each element from the shape up to the `<svg>`, and `fill-opacity` or `stroke-opacity` (the
 //! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity`, and a shape with a fill and a stroke, fade as one layer.
@@ -108,6 +108,8 @@ pub enum Shape<'a> {
     Text { x: f32, baseline: f32, size: f32, color: u32, face: Face, text: &'a str },
     /// A polygon list filled with a gradient, and whether it fills with the even-odd rule.
     Shade(&'a [(f32, f32)], bool, Server),
+    /// The curves of a shape filled with a gradient.
+    ShadePath(&'a [Seg], How, Server),
     /// The shapes up to the matching `End` show only inside these polygons.
     Clip(&'a [(f32, f32)], bool),
     /// The shapes up to `Masked` are a mask for the ones up to the matching `End`.
@@ -391,16 +393,22 @@ fn inside(on: &On<'_>, child: NodeId, (style, name): (&ComputedStyle, &str), map
         return letters(out);
     }
     let path = curves::outline(on, child, name);
-    // A gradient and a text need polygons.
-    let server = [fill, stroke].iter().any(|i| matches!(i, Some(Ink::Server(_))));
-    let subs = match &path {
+    // A text needs polygons, and so do a box and a thin line with a gradient.
+    let subs = std::cell::LazyCell::new(|| match &path {
         None => outlines(on, child, Metrics::of(style), map.s),
-        Some(_) if server => shape::<NativeMath>(on, child, name, map.s),
-        Some(_) => Vec::new(),
-    };
-    if subs.is_empty() && path.as_ref().is_none_or(Vec::is_empty) {
+        Some(_) => shape::<NativeMath>(on, child, name, map.s),
+    });
+    if path.as_ref().map_or_else(|| subs.is_empty(), Vec::is_empty) {
         return;
     }
+    let shaded = |out: Out<'_>, id: u32, k: f32, (segs, how): (Vec<Seg>, How)| {
+        // A line thinner than a pixel is paler: only a color can do that.
+        let can = !matches!(how, How::Thin { width } if width < 1.0);
+        if can && !segs.is_empty() && let Some(server) = on.server(id, child, map, k) {
+            out(Shape::ShadePath(&segs, how, server));
+        }
+        can
+    };
     let curved = |out: Out<'_>, c: u32, k: f32, (segs, how): (Vec<Seg>, How)| {
         if !segs.is_empty()
             && let Some(color) = fade(c, k)
@@ -431,9 +439,11 @@ fn inside(on: &On<'_>, child: NodeId, (style, name): (&ComputedStyle, &str), map
             (0, Some(_), _) if plain => letters(out),
             (0, Some(Ink::Color(c)), _) if let Some(path) = &path => curved(out, c, of("fill-opacity", Property::FillOpacity), curves::fill(path, name, map, evenodd(on, child))),
             (1, _, Some(Ink::Color(c))) if let Some(path) = &path => curved(out, c, of("stroke-opacity", Property::StrokeOpacity), curves::line(path, name, map, &Stroke::of(on, child, 1.0))),
+            (0, Some(Ink::Server(id)), _) if let Some(path) = &path && shaded(out, id, of("fill-opacity", Property::FillOpacity), curves::fill(path, name, map, evenodd(on, child))) => {}
+            (1, _, Some(Ink::Server(id))) if let Some(path) = &path && shaded(out, id, of("stroke-opacity", Property::StrokeOpacity), curves::line(path, name, map, &Stroke::of(on, child, 1.0))) => {}
             (0, Some(ink), _) => {
                 buf.clear();
-                for sub in &subs {
+                for sub in subs.iter() {
                     if sub.pts.len() > 1 {
                         contour(buf, sub.pts.iter().map(|&p| map.at(p)));
                     }
@@ -443,7 +453,7 @@ fn inside(on: &On<'_>, child: NodeId, (style, name): (&ComputedStyle, &str), map
             (1, _, Some(ink)) => {
                 let st = Stroke::of(on, child, map.s);
                 buf.clear();
-                for sub in &subs {
+                for sub in subs.iter() {
                     st.add(sub, map, buf);
                 }
                 put(out, ink, of("stroke-opacity", Property::StrokeOpacity), buf, false);
