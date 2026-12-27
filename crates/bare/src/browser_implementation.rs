@@ -139,8 +139,7 @@ pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> 
     d.install_rows(s, &[g], &lazy::T::<E>::V)
 }
 
-// XML MIME types use the HTML parser. Case, namespaces, errors and serialization
-// follow HTML rules. This host does not implement an XML parser.
+// The XML MIME types use the XML parser (`bare_html::xml`). The document is still a plain `Document`: `contentType` and serialization follow HTML rules.
 fn parse_from_string<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
     let text = d.arg_str_s(s, a, 0)?;
     let mime = d.arg_str_s(s, a, 1)?;
@@ -148,7 +147,7 @@ fn parse_from_string<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a:
         return Err(s.type_error("Invalid MIME type for DOMParser.parseFromString"));
     }
     s.charge(text.len() as u64 + 1)?;
-    let parsed = bare_html::tree::parse(&text);
+    let parsed = if mime == "text/html" { bare_html::tree::parse(&text) } else { bare_html::xml::parse(&text) };
     {
         let doc = d.doc.borrow();
         d.room_s(s, &doc, parsed.text_bytes())?;

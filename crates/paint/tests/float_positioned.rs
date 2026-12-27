@@ -21,6 +21,7 @@ fn render(html: &str) -> bare_paint::canvas::Canvas<'static> {
         }
     }
     let styles = rules.compute(&doc);
+    bare_css::generated::sync(&mut doc, &styles);
     let layout = bare_layout::layout(&doc, &styles, viewport);
     capture(&doc, &styles, &layout, W, H)
 }
@@ -90,6 +91,21 @@ fn a_zero_index_button_in_a_float_paints_over_the_toolbar_before() {
     )
     .pixel(30, 30);
     assert_eq!(px, LIME, "the z-index:0 button in the float must cover the toolbar ::before");
+}
+
+/// The Gmail toolbar uses flex layout. The floated child of a flex container is a flex item.
+#[test]
+fn a_button_in_nested_flex_items_paints_over_the_toolbar_before() {
+    let canvas = render(
+        "<style>body{margin:0} #t,.row{display:flex} #t{position:relative;z-index:3} \
+         #t::before{content:'';position:absolute;inset:0;background:red} \
+         .f{float:left} .group,#button{display:inline-flex;position:relative} \
+         #button,.asa{z-index:0} .asa,#asb{position:relative} \
+         #asb{width:20px;height:20px;background:lime}</style>\
+         <div id=t><div class=row><div class=f><div><div class=row><div class=group>\
+         <div id=button><div class=asa><div id=asb></div></div></div></div></div></div></div></div></div>",
+    );
+    assert_eq!(canvas.pixel(10, 10), LIME);
 }
 
 /// A later positioned sibling stays over a bubbled-up positioned descendant of an earlier relative box.
