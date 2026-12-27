@@ -10,6 +10,9 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 mod jpeg;
+mod profile;
+#[cfg(test)]
+mod profile_tests;
 
 /// The bytes of one file. The caller reads at most this much from the network.
 pub const MAX_BYTES: usize = 32 << 20;
@@ -102,6 +105,7 @@ pub fn decode(b: &[u8]) -> Result<Image, Error> {
     let words = Arc::get_mut(&mut pixels).ok_or(Error::Corrupt)?;
     // SAFETY: the same memory as `words`, which is not used while `bytes` lives. `u8` has alignment 1 and takes any bit pattern.
     let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), n * 4) };
+    let mut profile = None;
     // The bytes that the decoder gave for each pixel.
     let channels = match kind(b).ok_or(Error::Unsupported)? {
         Kind::Png => {
@@ -111,6 +115,15 @@ pub fn decode(b: &[u8]) -> Result<Image, Error> {
             let size = r.output_buffer_size().ok_or(Error::Pixels)?;
             let out = bytes.get_mut(..size).ok_or(Error::Pixels)?;
             let f = r.next_frame(out).map_err(|_| Error::Corrupt)?;
+            let i = r.info();
+            // `sRGB` says it all. A picture with no word about its colors is sRGB too.
+            let profile = match (&i.icc_profile, i.gama_chunk, i.chrm_chunk) {
+                (Some(icc), ..) => profile::Profile::icc(icc),
+                (None, Some(g), c) if i.srgb.is_none() => {
+                    profile::Profile::png(g.into_value(), c.map(|c| [c.white, c.red, c.green, c.blue].map(|(x, y)| (x.into_value(), y.into_value()))))
+                }
+                _ => None,
+            };
             let channels = match f.color_type {
                 png::ColorType::Rgba => 4,
                 png::ColorType::Rgb => 3,
@@ -127,10 +140,16 @@ pub fn decode(b: &[u8]) -> Result<Image, Error> {
                 [g, a] => argb(a, g, g, g),
                 _ => argb(255, p[0], p[0], p[0]),
             });
+            if let Some(p) = profile {
+                p.apply(words_of(&mut pixels)?);
+            }
             return Ok(Image { width, height, pixels });
         }
         Kind::Jpeg => {
             jpeg::Decoder::new(b)?.decode(words)?;
+            if let Some(p) = profile::of_jpeg(b).and_then(|icc| profile::Profile::icc(&icc)) {
+                p.apply(words);
+            }
             return Ok(Image { width, height, pixels });
         }
         Kind::Webp => {
@@ -141,6 +160,7 @@ pub fn decode(b: &[u8]) -> Result<Image, Error> {
                 return Err(Error::Corrupt);
             }
             d.read_image(&mut bytes[..size]).map_err(|_| Error::Corrupt)?;
+            profile = d.icc_profile().ok().flatten().and_then(|icc| profile::Profile::icc(&icc));
             channels
         }
         Kind::Gif => {
@@ -164,7 +184,14 @@ pub fn decode(b: &[u8]) -> Result<Image, Error> {
         }
     };
     widen(bytes, n, channels, |p| if channels == 4 { argb(p[3], p[0], p[1], p[2]) } else { argb(255, p[0], p[1], p[2]) });
+    if let Some(p) = profile {
+        p.apply(words_of(&mut pixels)?);
+    }
     Ok(Image { width, height, pixels })
+}
+
+fn words_of(pixels: &mut Arc<[u32]>) -> Result<&mut [u32], Error> {
+    Arc::get_mut(pixels).ok_or(Error::Corrupt)
 }
 
 /// Turn `n` pixels of `channels` bytes each, at the start of `bytes`, into `n` words of 4 bytes (`u32` in native order), in place.
