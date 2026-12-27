@@ -453,7 +453,7 @@ impl<E: Eng> Dom<E> {
                     k.recycle(l.layout.fragments);
                     Some(k)
                 });
-                let dirty = kept.as_ref().map(|_| crate::browser_ui::dirty_boxes(&self.doc.borrow(), &log.marks, &log.moved));
+                let dirty = kept.as_ref().map(|_| crate::browser_ui::dirty_boxes(&self.doc.borrow(), styles, &log.marks, &log.moved));
                 // A change that no box is known for: all is laid out again.
                 let dirty = dirty.filter(|d| !d.is_empty());
                 self.layout_areas(it, styles, Some((kept.take(), dirty.as_deref())))?

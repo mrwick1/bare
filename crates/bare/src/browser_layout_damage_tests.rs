@@ -8,7 +8,7 @@ use crate::page::{Page, Source};
 use bare_html::tree;
 use bare_window::{App, Event, Mods};
 
-const NO: Mods = Mods { shift: false, ctrl: false, alt: false, meta: false };
+pub(crate) const NO: Mods = Mods { shift: false, ctrl: false, alt: false, meta: false };
 
 pub(crate) fn page(html: &str) -> Page {
     let mut b = Browser::new(tree::parse(html), BrowserLimits::default(), EvalLimits { max_steps: 2_000_000_000, ..Default::default() }, HeapLimits::default()).expect("browser");
@@ -24,7 +24,7 @@ pub(crate) fn js(p: &mut Page, src: &str) -> String {
 }
 
 /// `Err` when the engine stops the script with a limit of its own (`Limit(...)`): the page is out of what it may do, which is not a layout error.
-fn try_js(p: &mut Page, src: &str) -> Result<String, String> {
+pub(crate) fn try_js(p: &mut Page, src: &str) -> Result<String, String> {
     let b = p.browser().unwrap();
     let v = b.run_script(&format!("(function () {{ try {{ return String({src}) }} catch (e) {{ return 'ERR ' + e + ' ' + e.stack }} }})()")).map_err(|e| format!("{e:?}"))?;
     let out = b.it.display(v);
@@ -76,10 +76,10 @@ ol { counter-reset: n } ol li::before { counter-increment: n; content: counter(n
 ";
 
 /// A `:has()` that is not at the subject of its compound makes each class change restyle the whole page: a page without it restyles in place.
-const HAS: &str = "div:has(.a) > span { color: #00c }";
+pub(crate) const HAS: &str = "div:has(.a) > span { color: #00c }";
 
 /// With a `::first-line` rule a change of color counts as a layout change (`browser_computed.rs`): a page with one never keeps its layout after a style change.
-const FIRST_LINE: &str = "#b1::first-line { font-size: 18px }";
+pub(crate) const FIRST_LINE: &str = "#b1::first-line { font-size: 18px }";
 
 pub(crate) const BODY: &str = "
 <div id=b1 class=blk>text <span id=s1>inline <b id=s2>bold</b></span> more text that goes on for a while to wrap<br>second</div>
@@ -242,7 +242,7 @@ fn check(p: &mut Page, what: &str, edit: &str) {
     }
 }
 
-fn lib_page(extra_css: &str) -> Page {
+pub(crate) fn lib_page(extra_css: &str) -> Page {
     let mut p = page(&format!("<!doctype html><style>{CSS}{extra_css}</style>{BODY}"));
     p.browser().unwrap().run_script(LIB).expect("lib");
     fresh(&mut p);
@@ -254,7 +254,7 @@ pub(crate) fn bitmap(w: u32, h: u32) -> bare_html::dom::Bitmap {
     (w, h, bare_html::dom::Pixels::from(vec![0xff00_00ff; (w * h) as usize]))
 }
 
-fn by_id(p: &mut Page, id: &str) -> bare_html::dom::NodeId {
+pub(crate) fn by_id(p: &mut Page, id: &str) -> bare_html::dom::NodeId {
     let doc = p.browser().unwrap().document();
     let doc = doc.borrow();
     let want = doc.find_atom("id").expect("id");
@@ -447,13 +447,13 @@ fn a_kept_layout_after_edits_that_move_no_box() {
     assert_eq!(layouts(&mut p) - before, 0);
 }
 
-fn rows(n: usize, css: &str, more: &str) -> Page {
+pub(crate) fn rows(n: usize, css: &str, more: &str) -> Page {
     let list: String = (0..n).map(|i| format!("<div class=r id=r{i}>row {i} <span>text</span></div>")).collect();
     page(&format!("<!doctype html><style>body {{ margin: 0 }} .r {{ height: 20px }} .sz {{ height: 30px }} {css}</style><div id=u>{list}</div>{more}"))
 }
 
 /// Edit the row 7, then read a size, as UI code does. Gives the layouts that the edit made.
-fn made(p: &mut Page, edit: &str) -> u64 {
+pub(crate) fn made(p: &mut Page, edit: &str) -> u64 {
     js(p, "document.getElementById('u').offsetHeight");
     let before = layouts(p);
     js(p, &format!("(function () {{ var e = document.getElementById('r7'); {edit}; return document.getElementById('u').offsetHeight }})()"));
@@ -595,7 +595,7 @@ fn a_kept_layout_after_a_state_of_the_user() {
 }
 
 /// Write what a run by hand did to the file that `DAMAGE_OUT` names.
-fn report(line: &str) {
+pub(crate) fn report(line: &str) {
     if let Ok(path) = std::env::var("DAMAGE_OUT") {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("report");
