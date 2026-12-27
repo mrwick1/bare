@@ -17,7 +17,7 @@
 //! with a gradient are still polygons, and `Canvas::fill_poly_rule` fills them.
 //!
 //! `opacity` (the attribute or the cascade) of each element from the shape up to the `<svg>`, and `fill-opacity` or `stroke-opacity` (the
-//! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity` fades each of its shapes apart, not as one layer.
+//! nearest one, as for the stroke), multiply the alpha of a paint. A group with `opacity`, and a shape with a fill and a stroke, fade as one layer.
 //!
 //! `look.rs` says where a value comes from, and `refs.rs` has the gradients, the markers, the clips and the masks.
 //!
@@ -113,6 +113,8 @@ pub enum Shape<'a> {
     /// The shapes up to `Masked` are a mask for the ones up to the matching `End`.
     Mask,
     Masked { luminance: bool },
+    /// The shapes up to the matching `End` show as one, with this opacity (0 to 255).
+    Fade(u8),
     End,
 }
 
@@ -337,12 +339,35 @@ fn walk(on: &On<'_>, node: NodeId, map: Map, opacity: f32, out: Out<'_>, buf: &m
 /// Draw one element, and what is inside it when it is a `g`.
 fn element(on: &On<'_>, child: NodeId, style: &ComputedStyle, map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
     let doc = on.doc;
-    let opacity = opacity
-        * match style.get(Property::Opacity) {
-            Value::Number(n) if n < 1.0 && on.via[0].is_none() => n,
-            _ => attr(doc, child, "opacity").and_then(alpha).unwrap_or(1.0),
-        };
+    let own = match style.get(Property::Opacity) {
+        Value::Number(n) if n < 1.0 && on.via[0].is_none() => n,
+        _ => attr(doc, child, "opacity").and_then(alpha).unwrap_or(1.0),
+    };
     let name = doc.element_name(child);
+    if own < 1.0 && many(on, child, name, style) {
+        let all = own * opacity;
+        if all > 0.0 {
+            out(Shape::Fade((all * 255.0).round() as u8));
+            inside(on, child, (style, name), map, 1.0, out, buf);
+            out(Shape::End);
+        }
+        return;
+    }
+    inside(on, child, (style, name), map, own * opacity, out, buf);
+}
+
+/// Can the element draw two shapes, one over the other?
+fn many(on: &On<'_>, node: NodeId, name: &str, style: &ComputedStyle) -> bool {
+    match name {
+        "g" | "a" | "svg" => on.doc.children(node).filter(|&c| matches!(on.doc.data(c), NodeData::Element { .. })).nth(1).is_some(),
+        "use" => true,
+        _ => matches!(on.paint(node, style), (Some(_), Some(_))) || marked(on),
+    }
+}
+
+/// `element` with its opacity known.
+fn inside(on: &On<'_>, child: NodeId, (style, name): (&ComputedStyle, &str), map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
+    let doc = on.doc;
     match name {
         "g" | "a" => return walk(on, child, map, opacity, out, buf),
         "use" => return uses::draw(on, child, map, opacity, out, buf),
@@ -1129,7 +1154,9 @@ fn file_size(doc: &Document, root: NodeId) -> Option<(u32, u32)> {
         let (_, _, c, d) = (n.next()??, n.next()??, n.next()??, n.next()??);
         (n.next().is_none() && c > 0.0 && d > 0.0).then_some((c, d))
     });
-    let (w, h) = (attr(doc, root, "width").and_then(num), attr(doc, root, "height").and_then(num));
+    // An `em` is the 16 pixels of a page with no style.
+    let side = |v: &str| num(v).or_else(|| num(v.trim().strip_suffix("em")?.trim_end_matches('r')).map(|n| n * 16.0));
+    let (w, h) = (attr(doc, root, "width").and_then(side), attr(doc, root, "height").and_then(side));
     let (w, h) = match (w, h, view) {
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some((c, d))) => (w, w * d / c),
@@ -1144,21 +1171,19 @@ fn file_size(doc: &Document, root: NodeId) -> Option<(u32, u32)> {
 /// `<svg>` (see above), at the size of the file. The file is put in a page and painted twice, on white and on black: the difference of
 /// the two gives the alpha of each pixel. `None` for a file that is too long, has no `<svg>` or has a side over `MAX_SIDE`.
 pub fn bitmap(text: &str) -> Option<(u32, u32, Vec<u32>)> {
-    let (doc, size, _) = parse_file(text)?;
-    Some((size.0, size.1, raster(doc, size)))
+    let (_, (w, h), _) = parse_file(text)?;
+    Some((w, h, bitmap_at(text, (w, h))))
 }
 
 /// The pixels of `bitmap` at another size. A file with no `viewBox` stretches; one with a `viewBox` fits as its `preserveAspectRatio` says.
 pub fn bitmap_at(text: &str, (w, h): (u32, u32)) -> Vec<u32> {
     let Some((mut doc, size, root)) = parse_file(text) else { return Vec::new() };
-    if (w, h) != size {
-        if view_box(&doc, root).is_none() {
-            doc.set_attr(root, "viewBox", &format!("0 0 {} {}", size.0, size.1));
-            doc.set_attr(root, "preserveAspectRatio", "none");
-        }
-        let style = format!("{};width:{w}px!important;height:{h}px!important", attr(&doc, root, "style").unwrap_or(""));
-        doc.set_attr(root, "style", &style);
+    if (w, h) != size && view_box(&doc, root).is_none() {
+        doc.set_attr(root, "viewBox", &format!("0 0 {} {}", size.0, size.1));
+        doc.set_attr(root, "preserveAspectRatio", "none");
     }
+    let style = format!("{};display:block!important;width:{w}px!important;height:{h}px!important", attr(&doc, root, "style").unwrap_or(""));
+    doc.set_attr(root, "style", &style);
     raster(doc, (w, h))
 }
 
@@ -1174,7 +1199,7 @@ fn parse_file(text: &str) -> Option<(Document, (u32, u32), NodeId)> {
     }
     // The XML prolog and the doctype are not HTML: the page starts at the element.
     let svg = &text[text.find("<svg")?..];
-    let doc = bare_html::tree::parse(&format!("<body style=\"margin:0;font-size:0;line-height:0\">{svg}"));
+    let doc = bare_html::tree::parse(&format!("<body style=\"margin:0\">{svg}"));
     let svg = doc.find_atom("svg")?;
     let mut stack = vec![doc.root()];
     let root = loop {
@@ -1243,6 +1268,12 @@ mod file_tests {
             assert_eq!(super::bitmap_size(t), bitmap(t).map(|b| (b.0, b.1)), "{t}");
         }
         assert!(super::bitmap_size(&format!("<svg>{}</svg>", " ".repeat(super::MAX_FILE))).is_none());
+    }
+
+    #[test]
+    fn an_em_is_16_pixels() {
+        let (w, h, px) = bitmap("<svg width=\"1em\" height=\"1.5rem\"><rect width=\"16\" height=\"24\" fill=\"red\"/></svg>").unwrap();
+        assert_eq!((w, h, px[0], px[383]), (16, 24, 0xffff_0000, 0xffff_0000));
     }
 
     #[test]

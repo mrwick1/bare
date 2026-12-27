@@ -102,6 +102,9 @@ struct Server {
     shared: Arc<Shared>,
     /// A session worker holds its one session here, by name (`session`, default `main`).
     live: HashMap<String, Live>,
+    /// The sessions that this worker closed and that end in the background (`Session::close_later`), each with its claim on a disk profile: the
+    /// worker ticks them between calls.
+    dying: Vec<(bare_drive::run::Closing, Option<Arc<ProfileUse>>)>,
     /// The queue of this worker, for the wake of its pages (`Session::wake_on_done`). Weak, so that the worker still ends when its slot goes.
     queue: Weak<SyncSender<Job>>,
 }
@@ -180,6 +183,9 @@ const QUEUE: usize = 64;
 /// The most one-shot calls at the same time.
 const ONESHOT: usize = 16;
 
+/// The most pages that one worker closes in the background at once (`Server::close_later`).
+const MAX_DYING: usize = 2;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -220,6 +226,7 @@ fn main() {
         let _monitor = bare_observe::process::Process::from_env(false).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
         return metrics::stats(std::env::args().nth(2));
     }
+    bare::sysfonts::start();
     // `--file-root DIR` turns on `file:` pages for the files under DIR. Only the user sets it, in the configuration of the server: no tool argument does.
     let mut args = std::env::args().skip(1);
     let mut host = false;
@@ -453,7 +460,7 @@ impl Shared {
         }
         if !creates {
             drop(map);
-            let result = Server { shared: self.clone(), live: HashMap::new(), queue: Weak::new() }.call(&job.params);
+            let result = Server { shared: self.clone(), live: HashMap::new(), dying: Vec::new(), queue: Weak::new() }.call(&job.params);
             return self.finish(job, result);
         }
         let (tx, rx) = mpsc::sync_channel(QUEUE);
@@ -487,7 +494,7 @@ impl Shared {
         match std::thread::Builder::new().name("bare-mcp call".into()).spawn(move || {
             if let Some(job) = lock(&moved).take() {
                 sh.enter_folder();
-                Server { shared: sh, live: HashMap::new(), queue: Weak::new() }.run_job(job, None);
+                Server { shared: sh, live: HashMap::new(), dying: Vec::new(), queue: Weak::new() }.run_job(job, None);
             }
         }) {
             Ok(h) => self.keep(h),
@@ -580,7 +587,7 @@ impl Shared {
 fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<SyncSender<Job>>, url: Arc<Mutex<String>>, busy: Arc<AtomicUsize>, tab: Option<Tab>) {
     shared.enter_folder();
     bare_drive::run::enable_popup_callbacks();
-    let mut server = Server { shared: shared.clone(), live: HashMap::new(), queue };
+    let mut server = Server { shared: shared.clone(), live: HashMap::new(), dying: Vec::new(), queue };
     if let Some(t) = tab {
         // The opener names the tab once it hears back: by then `sessions` lists it with its address, and may ask it.
         let (done, r) = server.begin_tab(&name, t);
@@ -589,7 +596,7 @@ fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<Sync
         let _ = done.send(r);
     }
     loop {
-        let job = if server.live.is_empty() {
+        let job = if server.live.is_empty() && server.dying.is_empty() {
             match shared.retire(&name, &rx) {
                 Some(job) => job,
                 None => return,
@@ -601,6 +608,8 @@ fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<Sync
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => return,
                 },
+                // The last page that was closing is gone: back to the top, where an idle worker ends.
+                None if server.live.is_empty() && server.dying.is_empty() => continue,
                 None => match rx.recv() {
                     Ok(j) => j,
                     Err(_) => return,
@@ -613,7 +622,7 @@ fn worker(shared: Arc<Shared>, name: String, rx: Receiver<Job>, queue: Weak<Sync
         }
         server.run_job(job, Some(&busy));
         server.publish(&name, &url);
-        if server.live.is_empty() {
+        if server.live.is_empty() && server.dying.is_empty() {
             scratch::trim();
         }
     }
@@ -631,6 +640,17 @@ struct Tab {
     url: String,
     opener: Option<bare_drive::run::PopupOpener>,
     done: mpsc::Sender<Result<(), String>>,
+}
+
+impl Drop for Server {
+    /// The worker ends (the queue closed, or a failed open): the pages that still close are hidden now and wait for their beacons, so that these
+    /// go out and the profile is saved. They do not wait for `load`: the client that closed them is gone.
+    fn drop(&mut self) {
+        for (mut c, _uses) in self.dying.drain(..) {
+            c.hurry();
+            c.finish();
+        }
+    }
 }
 
 impl Server {
@@ -654,7 +674,26 @@ impl Server {
 
     /// One slice of work for each live page. Gives when the next task of a page is due.
     fn tick_live(&mut self) -> Option<Instant> {
-        self.live.values_mut().filter_map(|l| l.session.tick()).min()
+        let mut next: Vec<Instant> = self.live.values_mut().filter_map(|l| l.session.tick()).collect();
+        self.dying.retain_mut(|(c, _)| c.tick().is_some_and(|at| { next.push(at); true }));
+        next.into_iter().min()
+    }
+
+    /// Close `session` without a wait for its `load` and its beacons: it ends in `dying`, between the calls of this worker. At most `MAX_DYING`
+    /// close at once on a worker; the oldest ends first (on this thread), as every close did before.
+    fn close_later(&mut self, session: Session, uses: Option<Arc<ProfileUse>>) {
+        match session.close_later() {
+            // The first tick runs before the reply: a page that is loaded fires its `pagehide` handlers now, as it did when `close` waited.
+            Ok(mut c) => {
+                if c.tick().is_some() {
+                    if self.dying.len() >= MAX_DYING {
+                        self.dying.remove(0).0.finish();
+                    }
+                    self.dying.push((c, uses));
+                }
+            }
+            Err(s) => _ = s.finish(),
+        }
     }
 
     /// Run a job on this thread with its token set, and deliver its reply unless it was cancelled. A job cancelled before it starts does
@@ -713,7 +752,7 @@ impl Server {
             "step" => self.step(&args).map(|(t, f)| { step_failure = f; t }),
             "save_state" => self.save_state(&args).map_err(Failure::from),
             "ensure_session" => self.ensure_session(&args),
-            "close" => self.close(&args).map_err(Failure::from),
+            "close" => self.close(&args, false).map_err(Failure::from),
             "snapshot" => self.snapshot(&args).map_err(Failure::from),
             "find" => self.find(&args).map(|(t, s)| { found = s; t }),
             "read" => self.read(&args).map_err(Failure::from),
@@ -878,7 +917,9 @@ impl Server {
                 return Err(format!("free memory is low: {free} KiB available, and a shared browser opens no page under {LOW_MEMORY_KIB} KiB: close sessions, or try again later"));
             }
         }
-        let _ = self.close(args);
+        // A saved state replaces the tokens of a named profile: the old page must not write to it after that.
+        let fills = saved && args.get("profile").is_some();
+        let _ = self.close(&json!({"session": name}), !fills);
         let (opt, red, vars) = self.options(args)?;
         lock(&self.shared.lost).remove(&name);
         // The old session of this name ended above, so its profile is free again.
@@ -1050,18 +1091,32 @@ impl Server {
         Ok((text, failure))
     }
 
-    fn close(&mut self, args: &Value) -> Result<String, String> {
+    /// End the live session. `replaced`: an `open` takes its name. A session on a disk profile ends before the receipt of a `close`: the caller may
+    /// start another process on that profile, and the OS lock of the profile must be free by then.
+    fn close(&mut self, args: &Value, replaced: bool) -> Result<String, String> {
         let name = session_name(args);
-        let live = self.live.remove(&name).ok_or(format!("no live session {name}: call open first"))?;
-        let rep = live.session.finish();
+        let mut live = self.live.remove(&name).ok_or(format!("no live session {name}: call open first"))?;
         if args.get("report").and_then(Value::as_bool) == Some(true) {
+            let rep = live.session.finish();
             return Ok(with_out(rep.json(&live.red), &live.opt, true));
         }
         // The folder of the captures goes away when it is empty, as in the full report.
         with_out(String::from("{}"), &live.opt, true);
-        let new = rep.cookies.iter().filter(|c| !live.base.contains(&(c.name.clone(), c.domain.clone(), c.path.clone()))).count();
-        let failed = rep.failure.as_ref().map_or(String::new(), |(_, f, _)| format!("; FAILED {}", f.kind));
-        Ok(format!("closed {name} ({new} cookies set this session, {}{failed})", live.profile.chars().take(60).collect::<String>()))
+        let receipt = |rep: &bare_drive::run::Report| {
+            let new = rep.cookies.iter().filter(|c| !live.base.contains(&(c.name.clone(), c.domain.clone(), c.path.clone()))).count();
+            let failed = rep.failure.as_ref().map_or(String::new(), |(_, f, _)| format!("; FAILED {}", f.kind));
+            format!("closed {name} ({new} cookies set this session, {}{failed})", live.profile.chars().take(60).collect::<String>())
+        };
+        if live.uses.is_some() && !replaced {
+            let text = receipt(&live.session.finish());
+            self.dying.drain(..).for_each(|(c, _)| c.finish());
+            return Ok(text);
+        }
+        // The receipt does not wait for the page: the cookies and the failure are those of now. The page ends in the background. A new session of
+        // its profile joins the open one (`Profile::open`), so it sees what the old page still saves.
+        let text = receipt(live.session.report());
+        self.close_later(live.session, live.uses);
+        Ok(text)
     }
 
     /// Run step lines on the live session until one fails, and give the report of these lines.
@@ -2614,6 +2669,9 @@ mod instructions_tests {
 mod wake_tests;
 
 #[cfg(test)]
+mod close_quick_tests;
+
+#[cfg(test)]
 mod step_url_tests;
 
 #[cfg(test)]
@@ -2652,7 +2710,7 @@ mod dispatch_tests {
             tx: Arc::new(tx), url: Arc::new(Mutex::new("(no document: load failed at #target)".into())),
             busy: Arc::new(AtomicUsize::new(1)),
         });
-        let mut server = Server { shared, live: HashMap::new(), queue: Weak::new() };
+        let mut server = Server { shared, live: HashMap::new(), dying: Vec::new(), queue: Weak::new() };
         assert!(server.sessions().contains("#target"), "a diagnostic was treated as a URL");
     }
 
@@ -2662,7 +2720,7 @@ mod dispatch_tests {
         let session = Session::new(&opt);
         let dl = Downloads::new(std::env::temp_dir().join(format!("bare-cancel-unit-{}", std::process::id())));
         let live = Live { last_snap: None, ranked: HashMap::new(), session, opt, dl, red: Redactor::default(), vars: HashMap::new(), lines: 0, told: Default::default(), told_note: 0, base: Default::default(), profile: "in memory".into(), uses: None };
-        let mut server = Server { shared: test_shared(), live: HashMap::from([("main".into(), live)]), queue: Weak::new() };
+        let mut server = Server { shared: test_shared(), live: HashMap::from([("main".into(), live)]), dying: Vec::new(), queue: Weak::new() };
         set_cancel(Some(Arc::new(AtomicBool::new(true))));
         let result = server.run_live_typed(&json!({}), "cookie set should_not_run yes");
         set_cancel(None);

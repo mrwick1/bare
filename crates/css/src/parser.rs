@@ -503,6 +503,9 @@ impl<'a> Parser<'a> {
         } else {
             match &*name {
                 "media" | "supports" | "layer" | "container" | "document" | "-moz-document" | "scope" | "starting-style" => AtBody::Rules(self.rule_list(true, depth + 1)),
+                // The blocks in it name the letter shapes of a font: `@styleset { disambiguation: 2 }`.
+                "font-feature-values" => AtBody::Rules(self.rule_list(true, depth + 1)),
+                "annotation" | "character-variant" | "ornaments" | "styleset" | "stylistic" | "swash" => AtBody::Declarations(self.declaration_list(true, usize::MAX).0),
                 n if n.ends_with("keyframes") => AtBody::Rules(self.rule_list(true, depth + 1)),
                 "font-face" | "page" | "property" | "counter-style" | "viewport" | "-ms-viewport" | "font-palette-values" => AtBody::Declarations(self.declaration_list(true, usize::MAX).0),
                 _ => {

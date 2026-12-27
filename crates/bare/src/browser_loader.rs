@@ -378,13 +378,13 @@ impl<E: Eng> Dom<E> {
             if up != doc.root() {
                 return Ok(());
             }
-            let (script, template, iframe) = (doc.find_atom("script"), doc.find_atom("template"), doc.find_atom("iframe"));
+            let (script, template, iframe, img) = (doc.find_atom("script"), doc.find_atom("template"), doc.find_atom("iframe"), doc.find_atom("img"));
             let mut found = Vec::new();
             let mut stack = vec![(node, shadow)];
             while let Some((n, shadow)) = stack.pop() {
                 it.charge_o(1)?;
                 if let NodeData::Element { name, .. } = *doc.data(n) {
-                    if (Some(name) == script && !shadow || Some(name) == iframe) && !doc.is_foreign(n) {
+                    if (Some(name) == script && !shadow || Some(name) == iframe || Some(name) == img) && !doc.is_foreign(n) {
                         found.push(n);
                     }
                     if Some(name) == template && !doc.is_foreign(n) {
@@ -403,6 +403,8 @@ impl<E: Eng> Dom<E> {
         for s in found {
             if self.doc.borrow().is_html(s, "iframe") {
                 self.frame_src(it, s);
+            } else if self.doc.borrow().is_html(s, "img") {
+                crate::browser_img::added(self, s);
             } else {
                 self.prepare_script(it, s)?;
             }
@@ -502,7 +504,7 @@ impl<E: Eng> Dom<E> {
                     s.external.borrow_mut().push_back(if is_module { Ext::Fail(el) } else { Ext::Text(el, self.blob_script(raw, max_bytes)) });
                     return Ok(());
                 }
-                let url = s.base.borrow().as_deref().and_then(|b| Url::parse(b).ok()).filter(|_| !raw.is_empty()).and_then(|b| b.join(raw).ok());
+                let url = crate::browser_elements::base(self).filter(|_| !raw.is_empty()).and_then(|b| b.u.join(raw).ok());
                 s.external.borrow_mut().push_back(match url {
                     Some(u) => Ext::Fetch(el, u),
                     None => Ext::Fail(el),
@@ -530,7 +532,7 @@ fn url_attr_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, n: NodeId, name: &str) 
         let doc = d.doc.borrow();
         doc.find_atom(name).and_then(|a| doc.attr(n, a)).unwrap_or("").to_string()
     };
-    let resolved = d.scripts.base.borrow().as_deref().and_then(|b| Url::parse(b).ok()).filter(|_| !raw.trim_matches(WS).is_empty()).and_then(|b| b.join(raw.trim_matches(WS)).ok());
+    let resolved = crate::browser_elements::base(d).filter(|_| !raw.trim_matches(WS).is_empty()).and_then(|b| b.u.join(raw.trim_matches(WS)).ok());
     d.js_str_s(s, &resolved.map_or(raw, |u| u.to_string()))
 }
 
