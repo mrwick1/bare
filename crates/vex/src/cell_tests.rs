@@ -8,7 +8,7 @@ fn the_header_is_8_bytes() {
 
 #[test]
 fn layout_and_flags_round_trip() {
-    for layout in [Layout::OneByte, Layout::TwoByte, Layout::Rope, Layout::Indirect] {
+    for layout in [Layout::OneByte, Layout::TwoByte, Layout::Rope, Layout::Indirect, Layout::View] {
         for flags in 0..=FLAG_MAX.min(7) {
             let h = CellHeader::new(layout, flags);
             assert_eq!((h.layout(), h.flags()), (layout, flags));

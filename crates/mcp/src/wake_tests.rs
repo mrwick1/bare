@@ -25,7 +25,7 @@ fn a_page_queues_one_wake_until_the_worker_takes_it() {
     std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let tx = Arc::new(tx);
-        let mut server = Server { shared: test_shared(), live: HashMap::new(), queue: Arc::downgrade(&tx) };
+        let mut server = Server { shared: test_shared(), live: HashMap::new(), dying: Vec::new(), queue: Arc::downgrade(&tx) };
         let (_, failure) = server.start(&json!({}), &url, None, false).unwrap();
         assert!(failure.is_none(), "the page did not open");
         // The worker takes what the load queued.

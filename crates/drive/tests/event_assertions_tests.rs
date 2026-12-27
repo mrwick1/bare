@@ -138,11 +138,12 @@ fn cancellation_during_an_event_wait_does_not_resend_input() {
     assert!(s.step(&list[0], &opt, &mut red));
     let token = Arc::new(AtomicBool::new(false));
     set_cancel(Some(token.clone()));
+    assert!(s.step(&list[1], &opt, &mut red));
+    // The time counts from the end of the click: on a busy machine the click itself takes longer than this.
     let waiter = std::thread::spawn(move || {
         std::thread::park_timeout(Duration::from_millis(50));
         token.store(true, Ordering::SeqCst);
     });
-    assert!(s.step(&list[1], &opt, &mut red));
     assert!(!s.step(&list[2], &opt, &mut red));
     set_cancel(None);
     waiter.join().unwrap();

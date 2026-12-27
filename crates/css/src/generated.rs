@@ -53,6 +53,16 @@ pub fn sync(doc: &mut Document, styles: &Styles) {
     styles.set_letters(letters);
 }
 
+/// Does the `content` of any style read an attribute (`attr(x)`)? Then a change of that attribute changes the text of a box and no style.
+pub fn reads_attrs(styles: &Styles) -> bool {
+    styles.any_style(|s| matches!(s.picture(Property::Content), Value::Number(id) if crate::urls::get(id as u32).is_some_and(|t| t.contains("attr("))))
+}
+
+/// Can the text of a generated box change when nothing at its element changed (a counter, a quote, `attr(x)`, `::first-letter`)?
+pub fn reads_far(styles: &Styles) -> bool {
+    !styles.with_part(LETTER).is_empty() || styles.any_style(asks) || reads_attrs(styles)
+}
+
 /// Does the text of the box depend on the boxes before it?
 fn asks(style: &ComputedStyle) -> bool {
     let v = style.picture(Property::Content);

@@ -5,7 +5,7 @@
 //! and a face that no text needs is never fetched. Until then no page downloads a font.
 //!
 //! One job loads one face. It tries the sources in order and stops at the first file that decodes and passes the check:
-//! - `local()` is never used: no system font is read.
+//! - `local()` takes the installed font with that name (`sysfonts.rs`), when the process uses the installed fonts. Else it is skipped.
 //! - A `url()` with a `format()` or a `tech()` that we do not support is skipped with no download.
 //! - A `data:` URL is decoded here. A `blob:` URL is read from the blob store when the job starts. Any other URL is downloaded with the
 //!   client of the session (cache, TLS, limits). A `file:` document may read a `file:` URL under the file root, as for pictures.
@@ -28,6 +28,8 @@
 use crate::page::{Page, Source};
 use bare_css::font_face::Source as Src;
 use bare_css::font_set::{FontSet, State};
+use crate::fonts_link::Link;
+use bare_layout::face_tables::FaceTables;
 use bare_net::http::{Client, Request};
 use bare_net::parallel::Task;
 use bare_url::Url;
@@ -50,14 +52,16 @@ pub const WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(crate) struct Fonts {
-    /// The document that the set is for (`Page::doc_id` + 1; 0 is none yet), and the rule set that it was built from. The `Weak`
-    /// keeps the address in use, so a later rule set cannot have the same one.
+    /// The document that the loader is for (`Page::doc_id` + 1; 0 is none yet).
     doc: usize,
-    rules: std::rc::Weak<bare_css::cascade::RuleSet>,
-    pub(crate) set: FontSet,
+    /// The face set, the registry that layout reads, and the faces of scripts: shared with the `Dom` (`fonts_link.rs`).
+    pub(crate) link: std::rc::Rc<Link>,
+    /// The epoch of the link that the queue was made for, and the version of the set that the last frame was made for.
+    epoch: u32,
+    seen: u32,
     /// The faces that wait for a worker, and the ones on their way (with their first source, for `Page::pending`).
     queue: VecDeque<(u16, Instant)>,
-    jobs: Vec<(u16, Task<Option<Arc<[u8]>>>, Instant)>,
+    jobs: Vec<(u16, Task<Option<Loaded>>, Instant)>,
     used: Arc<AtomicUsize>,
     /// Faces that were asked for (they count against `MAX_FETCHED`), loaded, and failed.
     fetched: usize,
@@ -67,16 +71,55 @@ pub(crate) struct Fonts {
     since: Option<Instant>,
 }
 
+/// What a finished job gives: the decoded file and the tables for its default instance. The tables are made on the worker, so the page
+/// thread does no work for a face that is not used.
+pub(crate) type Loaded = (State, Arc<FaceTables>);
+
 impl Fonts {
+    /// The face set now.
+    pub(crate) fn set(&self) -> std::rc::Rc<FontSet> {
+        self.link.registry.faces()
+    }
+
+    /// Change the state of a face.
+    fn state(&mut self, face: u16, state: State) {
+        self.link.registry.edit(|s| s.set_state(face, state));
+    }
+
     pub(crate) fn pending(&self) -> bool {
         !self.queue.is_empty() || !self.jobs.is_empty()
     }
 
     /// Add the faces on their way to `out` (`Page::pending`). A face never holds the page (`Page::idle`).
     pub(crate) fn waiting(&self, out: &mut Vec<crate::page::Waiting>) {
+        let set = self.set();
         for (&face, t) in self.jobs.iter().map(|j| (&j.0, j.2)) {
-            let url = self.set.face(face).and_then(|w| w.face.sources.iter().find_map(|s| if let Src::Url { url, .. } = s { Some(url.to_string()) } else { None })).unwrap_or_default();
+            let url = set.face(face).and_then(|w| w.face.sources.iter().find_map(|s| if let Src::Url { url, .. } = s { Some(url.to_string()) } else { None })).unwrap_or_default();
             out.push(crate::page::Waiting { kind: "font", method: "GET", url, age: t.elapsed(), holds: false, state: "" });
+        }
+    }
+
+    /// Queue a face that is `Loading` now: it counts against `MAX_FETCHED`.
+    fn enqueue(&mut self, face: u16) {
+        if self.fetched >= MAX_FETCHED {
+            self.state(face, State::Failed);
+            self.failed += 1;
+            return;
+        }
+        self.fetched += 1;
+        let now = bare_net::vclock::instant();
+        if !self.pending() {
+            self.since = Some(now);
+        }
+        self.queue.push_back((face, now));
+    }
+
+    /// Queue the faces that a script or a layout of a script started.
+    fn take_asked(&mut self) {
+        if self.link.has_asked() {
+            for face in self.link.take_asked() {
+                self.enqueue(face);
+            }
         }
     }
 }
@@ -85,6 +128,7 @@ impl Fonts {
 pub(crate) enum Cand {
     Url(String),
     Blob(Arc<[u8]>),
+    Local(Box<str>),
 }
 
 /// Do we read a `url()` source with this `format()` and `tech()`? A source that says no is skipped with no download.
@@ -178,9 +222,13 @@ fn download(client: &mut Client, url: &str, doc: Option<&Url>, origin: &str) -> 
 }
 
 /// Load one face: the first source that gives a good font. Runs on a worker thread.
-pub(crate) fn load(client: &mut Client, cands: &[Cand], doc: Option<&Url>, origin: &str, used: &AtomicUsize) -> Option<Arc<[u8]>> {
+pub(crate) fn load(client: &mut Client, cands: &[Cand], doc: Option<&Url>, origin: &str, used: &AtomicUsize) -> Option<Loaded> {
     for c in cands {
         let raw: std::borrow::Cow<[u8]> = match c {
+            Cand::Local(name) => match crate::sysfonts::local(name) {
+                Some(found) => return Some(found),
+                None => continue,
+            },
             Cand::Blob(b) => (&**b).into(),
             Cand::Url(u) if u.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) => match crate::images::data_url(u) {
                 Some(b) => b.into(),
@@ -193,63 +241,145 @@ pub(crate) fn load(client: &mut Client, cands: &[Cand], doc: Option<&Url>, origi
         };
         let Some(font) = decode(&raw) else { continue };
         drop(raw);
+        // The tables for the default instance. A font that the shaper cannot read, or a panic in it, fails the source, as a broken file does.
+        let Some(tables) = tables_of(&font) else { continue };
         if used.fetch_add(font.len(), Ordering::Relaxed) + font.len() > BUDGET {
             used.fetch_sub(font.len(), Ordering::Relaxed);
             continue;
         }
-        return Some(font);
+        return Some((State::Loaded(font), tables));
     }
     None
 }
 
+/// The `FaceTables` of a decoded font at its default instance, or `None`. It never panics.
+pub fn tables_of(font: &Arc<[u8]>) -> Option<Arc<FaceTables>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| FaceTables::new(font.clone(), &[]).ok().map(Arc::new))).ok().flatten()
+}
+
 impl Page {
-    /// Make the set match the rules of the document. Gives false when there is no document yet.
-    #[allow(dead_code)] // `font_request` calls it, and layout calls that in build step 4.
-    fn fonts_sync(&mut self) -> bool {
+    /// Start a new `Fonts` when the document is not the one of the loader. It takes the link of the document (`Dom` made it).
+    fn fonts_doc(&mut self) {
         let id = self.doc_id() + 1;
         if self.fonts.doc != id {
-            self.fonts = Fonts { doc: id, ..Fonts::default() };
-        }
-        let Some(rules) = self.source.browser().and_then(|b| b.font_rules()) else { return false };
-        let at = std::rc::Rc::downgrade(&rules);
-        if !self.fonts.rules.ptr_eq(&at) {
-            // New rules (a sheet came or went). A face that is the same keeps its file. The ones on their way start again.
-            let mut set = FontSet::new(rules.font_faces());
-            for i in 0..set.len() as u16 {
-                let new = &set.face(i).expect("in range").face;
-                if let Some(State::Loaded(bytes)) = self.fonts.set.faces().iter().find(|o| o.face == *new && matches!(o.state, State::Loaded(_))).map(|o| o.state.clone()) {
-                    set.set_state(i, State::Loaded(bytes));
-                }
+            let link = self.source.browser().map(|b| b.font_link()).unwrap_or_default();
+            // The wrapper of a frame starts no download (`fonts_asked`), so a face with a URL fails there and `ready` does not wait for it.
+            if self.frame_path().is_empty() {
+                link.attached.set(true);
             }
-            set.version = self.fonts.set.version.wrapping_add(1);
-            self.fonts.set = set;
-            self.fonts.rules = at;
+            // The registry of the old document goes: the thread reads none until `fonts_ready` installs the new one.
+            self.fonts = Fonts { doc: id, epoch: link.epoch.get(), seen: link.version(), link, ..Fonts::default() };
+        }
+    }
+
+    /// The numbers of the rule faces moved (new rules, from the loader or from a script that read `document.fonts`): what was on its way starts
+    /// again, and the text is laid out with the new set.
+    fn fonts_epoch(&mut self) {
+        let e = self.fonts.link.epoch.get();
+        if self.fonts.epoch != e {
+            self.fonts.epoch = e;
             self.fonts.queue.clear();
             self.fonts.jobs.clear();
+            let now = bare_net::vclock::instant();
+            let set = self.fonts.set();
+            for i in (0..set.len() as u16).filter(|&i| matches!(set.face(i).map(|w| &w.state), Some(State::Loading))) {
+                self.fonts.since.get_or_insert(now);
+                self.fonts.queue.push_back((i, now));
+            }
+            // A document with faces needs a layout that sees them.
+            self.stale |= !set.is_empty();
         }
+    }
+
+    /// Make the set match the rules of the document. Gives false when there is no document yet.
+    pub(crate) fn fonts_sync(&mut self) -> bool {
+        self.fonts_doc();
+        let Some(rules) = self.source.browser().and_then(|b| b.font_rules()) else { return false };
+        self.fonts.link.sync_rules(&rules);
+        self.fonts_epoch();
         true
     }
 
-    /// Ask for the face `face` of the set (a number in `Fonts::set`): download it if it was not asked for. The state of the face tells
-    /// what happened (`Loading` now, then `Loaded` or `Failed` after a tick). Layout will call this for the faces that its text needs.
-    #[allow(dead_code)] // Layout calls it in build step 4. The tests call it now.
+    /// Ask for the face `face` of the set (a number in the set): download it if it was not asked for. The state of the face tells what happened
+    /// (`Loading` now, then `Loaded` or `Failed` after a tick). Layout calls this for the faces that its text needs.
     pub(crate) fn font_request(&mut self, face: u16) {
-        if !self.fonts_sync() || !matches!(self.fonts.set.face(face).map(|w| &w.state), Some(State::Unloaded)) {
+        if self.fonts_sync() {
+            // A script that forced a layout may have asked for it already (`Dom::fonts_asked`): its job waits in the mailbox.
+            self.fonts.link.begin(face);
+            self.fonts.take_asked();
+        }
+    }
+
+    /// Make the registry of the faces the one that layout and paint read on this thread, and ask the loader for the faces that the last layout
+    /// needed. A page with no `@font-face` installs an empty registry: `Face::of` does no lookup for it.
+    pub(crate) fn fonts_ready(&mut self) {
+        self.fonts_sync();
+        self.fonts_here();
+    }
+
+    /// Make the faces of this page the ones that its thread reads. Pages can share a thread (the tabs of a window, the wrapper of a frame), and
+    /// scripts measure text between two frames. A document that has no set yet reads none, not the set of the document before it.
+    pub(crate) fn fonts_here(&mut self) {
+        if bare_layout::web::system() {
+            // The text of a new document has the installed fonts from its first layout on.
+            self.fonts_doc();
+        }
+        let mine = self.fonts.doc == self.doc_id() + 1;
+        bare_layout::web::install_once(mine.then_some(&self.fonts.link.registry));
+    }
+
+    /// `fonts_ready` after a pass: gives true when the set just got faces, so the pass must run again (`stale` is set then).
+    pub(crate) fn fonts_ready_after(&mut self) -> bool {
+        let before = self.fonts.link.version();
+        self.fonts_ready();
+        !self.fonts.set().is_empty() && self.fonts.link.version() != before
+    }
+
+    /// Did a script change the set (`document.fonts.add()`) since the last frame? Then the text needs a new layout.
+    pub(crate) fn fonts_moved(&mut self) -> bool {
+        let v = self.fonts.link.version();
+        std::mem::replace(&mut self.fonts.seen, v) != v
+    }
+
+    /// The version of the face set (for tests).
+    #[cfg(test)]
+    pub(crate) fn fonts_version(&self) -> u32 {
+        self.fonts.link.version()
+    }
+
+    /// Did a script name the font API (for tests)?
+    #[cfg(test)]
+    pub(crate) fn fonts_watched(&self) -> bool {
+        self.fonts.link.watch.get()
+    }
+
+    /// Ask for the faces that the layout of `frame` collected (`Layout::font_requests`), and tell the script API that a layout saw the set.
+    pub(crate) fn fonts_asked(&mut self) {
+        let asked = match self.frame.as_mut() {
+            Some(f) => std::mem::take(&mut f.layout.font_requests),
+            None => return,
+        };
+        // The wrapper of a frame lives for one call (`Page::in_frame`): a download would be thrown away each time.
+        if !self.frame_path().is_empty() {
             return;
         }
-        let f = &mut self.fonts;
-        if f.fetched >= MAX_FETCHED {
-            f.set.set_state(face, State::Failed);
-            f.failed += 1;
-            return;
+        for face in asked {
+            self.font_request(face);
         }
-        f.fetched += 1;
-        f.set.set_state(face, State::Loading);
-        let now = bare_net::vclock::instant();
-        if !f.pending() {
-            f.since = Some(now);
+        let link = self.fonts.link.clone();
+        // The frame was made with the set of `seen`: a face that a script added after it is not in this layout.
+        if link.laid.replace(self.fonts.seen) != self.fonts.seen {
+            self.fonts_wake();
         }
-        f.queue.push_back((face, now));
+    }
+
+    /// Wake the script API: it settles what moved. A page that never named the API does nothing.
+    pub(crate) fn fonts_wake(&mut self) {
+        if self.fonts.link.watch.get() {
+            if let Some(b) = self.source.browser() {
+                b.fonts_wake();
+            }
+        }
     }
 
     /// Do the faces still load, for less than `WAIT`? A driver waits for them before a capture, and not before an `expect`.
@@ -263,9 +393,9 @@ impl Page {
     /// Start the downloads of the faces that wait, and take the finished ones. Gives whether a face loaded or failed (the set `version`
     /// moved: the page needs a new layout), and whether a job ended. A page that asked for no face pays two compares.
     pub(crate) fn fonts_step(&mut self) -> (bool, bool) {
-        if self.fonts.doc != self.doc_id() + 1 {
-            self.fonts = Fonts { doc: self.doc_id() + 1, ..Fonts::default() };
-        }
+        self.fonts_doc();
+        self.fonts_epoch();
+        self.fonts.take_asked();
         if !self.fonts.pending() {
             return (false, false);
         }
@@ -276,8 +406,14 @@ impl Page {
             let Some((face, queued)) = self.fonts.queue.pop_front() else { break };
             let Some(b) = self.source.browser() else { break };
             let mut cands = Vec::new();
-            for s in self.fonts.set.face(face).map(|w| &w.face.sources[..]).unwrap_or_default() {
-                let Src::Url { url, format, tech } = s else { continue };
+            for s in self.fonts.set().face(face).map(|w| &w.face.sources[..]).unwrap_or_default() {
+                let (url, format, tech) = match s {
+                    Src::Url { url, format, tech } => (url, format, tech),
+                    Src::Local(name) => {
+                        cands.extend(bare_layout::web::system().then(|| Cand::Local(name.clone())));
+                        continue;
+                    }
+                };
                 if !supported(format.as_deref(), tech.as_deref()) {
                     continue;
                 }
@@ -291,7 +427,7 @@ impl Page {
                 }
             }
             if cands.is_empty() {
-                self.fonts.set.set_state(face, State::Failed);
+                self.fonts.state(face, State::Failed);
                 self.fonts.failed += 1;
                 (moved, finished) = (true, true);
                 continue;
@@ -317,15 +453,20 @@ impl Page {
             let (face, task, _) = self.fonts.jobs.swap_remove(k);
             (moved, finished) = (true, true);
             match task.wait().flatten() {
-                Some(bytes) => {
-                    self.fonts.set.set_state(face, State::Loaded(bytes));
+                Some((state, tables)) => {
+                    self.fonts.state(face, state);
+                    self.fonts.link.tables.borrow_mut().insert(face, tables.clone());
+                    self.fonts.link.registry.set_base(face, tables);
                     self.fonts.done += 1;
                 }
                 None => {
-                    self.fonts.set.set_state(face, State::Failed);
+                    self.fonts.state(face, State::Failed);
                     self.fonts.failed += 1;
                 }
             }
+        }
+        if finished {
+            self.fonts_wake();
         }
         (moved, finished)
     }
