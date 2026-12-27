@@ -298,6 +298,8 @@ mod browser_speech_tests;
 #[cfg(test)]
 mod browser_filereader_tests;
 #[cfg(test)]
+mod browser_filereader_bytes_tests;
+#[cfg(test)]
 mod browser_cors_tests;
 #[cfg(test)]
 mod browser_fetch_origin_tests;
