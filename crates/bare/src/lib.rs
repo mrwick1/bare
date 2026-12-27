@@ -593,6 +593,8 @@ mod browser_img;
 #[cfg(test)]
 mod browser_img_tests;
 #[cfg(test)]
+mod browser_img_added_tests;
+#[cfg(test)]
 mod images_blob_url_tests;
 #[cfg(test)]
 mod browser_media_tests;
@@ -739,6 +741,8 @@ mod browser_cssom_owned_tests;
 mod browser_domparser_move_tests;
 #[cfg(test)]
 mod browser_domparser_xhtml_tests;
+#[cfg(test)]
+mod browser_domparser_xml_tests;
 #[cfg(test)]
 mod browser_notification_tests;
 #[cfg(test)]
