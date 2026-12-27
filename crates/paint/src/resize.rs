@@ -123,24 +123,34 @@ impl Axis {
         self.0.iter().map(move |&(a, b, t)| (&src[a as usize * w..][..w], &src[b as usize * w..][..w], t))
     }
 
-    /// The pixels of one row, from the two rows of the picture.
-    pub fn row<'a>(&'a self, (a, b, ty): (&'a [u32], &'a [u32], u64), pre: impl Fn(u32) -> u32 + 'a) -> impl Iterator<Item = u32> + 'a {
-        self.0.iter().map(move |&(l, r, tx)| {
-            let (p, q, s, t) = (a[l as usize], a[r as usize], b[l as usize], b[r as usize]);
-            if p == q && p == s && p == t {
-                return pre(p);
-            }
-            let mix = |p, q| wide(pre(p)) * (16 - tx) + wide(pre(q)) * tx;
-            narrow((mix(p, q) * (16 - ty) + mix(s, t) * ty) >> 8 & LANES)
-        })
+    /// The pixels of one row, from the two rows of the picture. `line` is room for the two rows as one: each pixel of the picture is mixed there once,
+    /// and not once for each pixel of the place that shows it. Also: has no pixel alpha?
+    pub fn row<'a>(&'a self, (a, b, ty): (&[u32], &[u32], u64), line: &'a mut Vec<u64>, pre: impl Fn(u32) -> u32) -> (bool, impl Iterator<Item = u32> + 'a) {
+        let (from, to) = (self.0.first().map_or(0, |p| p.0), self.0.last().map_or(0, |p| p.1 + 1));
+        let (a, b) = (&a[from as usize..to as usize], &b[from as usize..to as usize]);
+        let mix = |p, q| wide(p) * (16 - ty) + wide(q) * ty;
+        line.clear();
+        let solid = a.iter().chain(b).fold(!0, |all, p| all & p) >> 24 == 255;
+        if solid {
+            line.extend(a.iter().zip(b).map(|(&p, &q)| mix(p, q)));
+        } else {
+            line.extend(a.iter().zip(b).map(|(&p, &q)| mix(pre(p), pre(q))));
+        }
+        let line = &line[..];
+        let px = self.0.iter().map(move |&(l, r, tx)| {
+            let (l, r) = (line[(l - from) as usize], line[(r - from) as usize]);
+            narrow((l * (16 - tx) + r * tx) >> 8 & LANES)
+        });
+        (solid, px)
     }
 }
 
 fn stretch(src: &[u32], s: (u32, u32), d: (u32, u32), pre: impl Fn(u32) -> u32 + Copy) -> Vec<u32> {
     let (ax, ay) = (Axis::new(s.0, d.0, 0, d.0), Axis::new(s.1, d.1, 0, d.1));
     let mut out = Vec::with_capacity(d.0 as usize * d.1 as usize);
+    let mut line = Vec::new();
     for r in ay.rows(src, s.0 as usize) {
-        out.extend(ax.row(r, pre));
+        out.extend(ax.row(r, &mut line, pre).1);
     }
     out
 }
@@ -208,12 +218,10 @@ pub(crate) fn resize(src: &[u32], s: (u32, u32), d: (u32, u32)) -> Vec<u32> {
         size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
     }
     let px = match px {
-        // Skia draws a picture that has alpha into its new size through another path (`SkPixmap::scalePixels` with `kSrc`).
-        None if src.iter().any(|p| p >> 24 < 255) => stretch_clear(&src.iter().map(|&p| pre(p)).collect::<Vec<_>>(), size, want),
-        None => stretch(src, size, want, pre),
+        // Skia draws a picture into its new size through another path (`SkPixmap::scalePixels` with `kSrc`).
+        None => stretch_clear(&src.iter().map(|&p| pre(p)).collect::<Vec<_>>(), size, want),
         Some(p) if size == want => p,
-        Some(p) if p.iter().any(|p| p >> 24 < 255) => stretch_clear(&p, size, want),
-        Some(p) => stretch(&p, size, want, |p| p),
+        Some(p) => stretch_clear(&p, size, want),
     };
     if want == d { px } else { stretch(&px, want, d, |p| p) }
 }

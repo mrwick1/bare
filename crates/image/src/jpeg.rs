@@ -4,6 +4,9 @@
 //! A baseline file with one scan streams: it holds one row of MCUs. A progressive file, or one with a scan for each component, holds its
 //! coefficients (2 bytes for each sample) until the last scan. The pixels go into the buffer of the caller.
 //!
+//! `Decoder::halve` makes the picture smaller by whole halves, as Chrome does: a block gives 4 by 4, 2 by 2 or 1 sample (`jidctred.c`), and the
+//! color planes then need less growth or none.
+//!
 //! A file that ends early gives the rows that are whole. The other rows stay as they were.
 
 use crate::{Error, argb, check};
@@ -197,6 +200,17 @@ enum Grow {
     Copies(u32),
 }
 
+/// How a plane gets `n` times as large. `w`: its width; 0: only with copies.
+fn growth(n: (u32, u32), w: u32) -> Grow {
+    match n {
+        (1, 1) => Grow::No,
+        (1, 2) if w > 0 => Grow::Tall,
+        (2, 1) if w > 2 => Grow::Wide,
+        (2, 2) if w > 2 => Grow::Both,
+        (n, _) => Grow::Copies(n),
+    }
+}
+
 struct Component {
     id: u8,
     h: u32,
@@ -208,6 +222,8 @@ struct Component {
     size: (u32, u32),
     /// The blocks of a row, with those that fill the last MCU.
     blocks: u32,
+    /// The samples of a side of a block: 8, or less in a smaller picture.
+    side: u32,
     grow: Grow,
     dc: i32,
     huff: (usize, usize),
@@ -226,6 +242,8 @@ pub struct Decoder<'a> {
     /// The most samples of a component in an MCU, and the MCUs.
     most: (u32, u32),
     mcus: (u32, u32),
+    /// The pixels of a side of a block of the component with the most samples.
+    side: u32,
     quants: [Option<[u16; 64]>; 4],
     dc: [Option<Box<Huff>>; 4],
     ac: [Option<Box<Huff>>; 4],
@@ -256,6 +274,7 @@ impl<'a> Decoder<'a> {
             components: Vec::new(),
             most: (1, 1),
             mcus: (0, 0),
+            side: 8,
             quants: [None; 4],
             dc: [None, None, None, None],
             ac: [None, None, None, None],
@@ -269,6 +288,26 @@ impl<'a> Decoder<'a> {
             }
         }
         Ok(d)
+    }
+
+    /// Make the picture 1 to 3 times half as large. False: its size is not a whole number of MCUs. Then Chrome does not do it.
+    pub fn halve(&mut self, times: u32) -> bool {
+        let (w, h) = (self.width, self.height);
+        if !(1..=3).contains(&times) || w % (8 * self.most.0) != 0 || h % (8 * self.most.1) != 0 {
+            return false;
+        }
+        self.side = 8 >> times;
+        (self.width, self.height) = (w >> times, h >> times);
+        for c in &mut self.components {
+            // A plane with fewer samples keeps more of each block.
+            c.side = self.side;
+            while c.side < 8 && self.most.0 * self.side % (c.h * c.side * 2) == 0 && self.most.1 * self.side % (c.v * c.side * 2) == 0 {
+                c.side *= 2;
+            }
+            c.size = ((w * c.h * c.side).div_ceil(self.most.0 * 8), (h * c.v * c.side).div_ceil(self.most.1 * 8));
+            c.grow = growth((self.most.0 * self.side / (c.h * c.side), self.most.1 * self.side / (c.v * c.side)), if self.side > 1 { c.size.0 } else { 0 });
+        }
+        true
     }
 
     /// Read one segment. The scan, when it starts one. `Err`: no more segments.
@@ -340,15 +379,11 @@ impl<'a> Decoder<'a> {
         for c in list() {
             let (h, v) = sides(c);
             let size = ((self.width * h).div_ceil(most.0), (self.height * v).div_ceil(most.1));
-            let grow = match (most.0 / h, most.1 / v) {
-                _ if most.0 % h != 0 || most.1 % v != 0 => return Err(Error::Unsupported),
-                (1, 1) => Grow::No,
-                (1, 2) => Grow::Tall,
-                (2, 1) if size.0 > 2 => Grow::Wide,
-                (2, 2) if size.0 > 2 => Grow::Both,
-                (n, _) => Grow::Copies(n),
-            };
-            self.components.push(Component { id: c[0], h, v, table: usize::from(c[2]), quant: None, size, blocks: self.mcus.0 * h, grow, dc: 0, huff: (0, 0), coefs: Vec::new(), strip: Vec::new() });
+            if most.0 % h != 0 || most.1 % v != 0 {
+                return Err(Error::Unsupported);
+            }
+            let grow = growth((most.0 / h, most.1 / v), size.0);
+            self.components.push(Component { id: c[0], h, v, table: usize::from(c[2]), quant: None, size, blocks: self.mcus.0 * h, side: 8, grow, dc: 0, huff: (0, 0), coefs: Vec::new(), strip: Vec::new() });
         }
         Ok(())
     }
@@ -402,14 +437,15 @@ impl<'a> Decoder<'a> {
         self.start_strips()?;
         for row in 0..self.mcus.1 {
             for c in &mut self.components {
-                let (Some(quant), stride) = (&c.quant, c.blocks as usize * 8) else { continue };
+                let (side, blocks) = (c.side as usize, c.blocks as usize);
+                let (Some(quant), stride) = (&c.quant, blocks * side) else { continue };
                 if c.coefs.is_empty() {
                     continue;
                 }
-                let blocks = c.coefs[(row * c.v) as usize * stride * 8..].as_chunks::<64>().0;
-                for (i, b) in blocks.iter().take((c.v * c.blocks) as usize).enumerate() {
-                    let (y, x) = (i / c.blocks as usize, i % c.blocks as usize);
-                    idct(b, quant, b[1..].iter().all(|v| *v == 0), &mut c.strip[(2 * c.v as usize + y * 8) * stride + x * 8..], stride);
+                let coefs = c.coefs[(row * c.v) as usize * blocks * 64..].as_chunks::<64>().0;
+                for (i, b) in coefs.iter().take((c.v * c.blocks) as usize).enumerate() {
+                    let (y, x) = (i / blocks, i % blocks);
+                    idct(b, quant, b[1..].iter().all(|v| *v == 0), &mut c.strip[(2 * c.v as usize + y * side) * stride + x * side..], stride, side);
                 }
             }
             self.put(row, out);
@@ -423,7 +459,7 @@ impl<'a> Decoder<'a> {
             if c.quant.is_none() {
                 return Err(Error::Corrupt);
             }
-            c.strip = vec![128; (c.v * 10 * c.blocks * 8) as usize];
+            c.strip = vec![128; (c.v * (2 + c.side) * c.blocks * c.side) as usize];
         }
         Ok(())
     }
@@ -446,12 +482,12 @@ impl<'a> Decoder<'a> {
                 for &i in &scan.parts {
                     let c = &mut self.components[i];
                     let (Some(quant), Some(dc), Some(ac)) = (&c.quant, &self.dc[c.huff.0], &self.ac[c.huff.1]) else { return Err(Error::Corrupt) };
-                    let stride = c.blocks as usize * 8;
+                    let stride = (c.blocks * c.side) as usize;
                     for n in 0..c.v * c.h {
                         let mut b = [0; 64];
                         let last = if bits.dry() { 0 } else { block(&mut bits, dc, ac, &mut c.dc, &mut b) };
-                        let at = (2 * c.v + n / c.h * 8) as usize * stride + (col * c.h + n % c.h) as usize * 8;
-                        idct(&b, quant, last == 0, &mut c.strip[at..], stride);
+                        let at = (2 * c.v + n / c.h * c.side) as usize * stride + ((col * c.h + n % c.h) * c.side) as usize;
+                        idct(&b, quant, last == 0, &mut c.strip[at..], stride, c.side as usize);
                     }
                 }
             }
@@ -476,8 +512,8 @@ impl<'a> Decoder<'a> {
         // One component alone has no MCUs: only the blocks that count.
         let alone = scan.parts.len() == 1;
         let (cols, rows) = if alone {
-            let (w, h) = self.components[scan.parts[0]].size;
-            (w.div_ceil(8), h.div_ceil(8))
+            let c = &self.components[scan.parts[0]];
+            (c.size.0.div_ceil(c.side), c.size.1.div_ceil(c.side))
         } else {
             self.mcus
         };
@@ -528,7 +564,7 @@ impl<'a> Decoder<'a> {
         let last = row + 1 == self.mcus.1;
         // A row that is mixed with the one below it waits for that one.
         let wait = if self.components.iter().any(|c| matches!(c.grow, Grow::Tall | Grow::Both)) { 2 } else { 0 };
-        let tall = 8 * self.most.1;
+        let tall = self.side * self.most.1;
         let from = if row == 0 { 0 } else { row * tall - wait };
         let to = if last { self.height } else { (row + 1) * tall - wait };
         let w = self.width as usize;
@@ -544,12 +580,12 @@ impl<'a> Decoder<'a> {
         let mut sums = Vec::new();
         for (y, out) in (from..to).zip(out[from as usize * w..].chunks_exact_mut(w)) {
             for (c, buffer) in self.components.iter().zip(&mut buffers) {
-                let stride = c.blocks as usize * 8;
+                let stride = (c.blocks * c.side) as usize;
                 let line = |y: u32| {
-                    let at = (y.min(c.size.1 - 1) + 2 * c.v - row * 8 * c.v) as usize * stride;
+                    let at = (y.min(c.size.1 - 1) + 2 * c.v - row * c.side * c.v) as usize * stride;
                     &c.strip[at..at + c.size.0 as usize]
                 };
-                let k = self.most.1 / c.v;
+                let k = tall / (c.v * c.side);
                 let (near, below) = (y / k, y % k != 0);
                 let far = if below { near + 1 } else { near.saturating_sub(1) };
                 buffer.resize(w + 8, 0);
@@ -559,8 +595,8 @@ impl<'a> Decoder<'a> {
             finish(color, a, b, c, d, out);
         }
         for c in &mut self.components {
-            let stride = c.blocks as usize * 8;
-            c.strip.copy_within((8 * c.v) as usize * stride.., 0);
+            let stride = (c.blocks * c.side) as usize;
+            c.strip.copy_within((c.side * c.v) as usize * stride.., 0);
         }
     }
 }
@@ -714,14 +750,54 @@ wide!(finish, finish_body, (color: Color, a: &[u8], b: &[u8], c: &[u8], d: &[u8]
 wide!(both, both_body, (near: &[u8], far: &[u8], sums: &mut Vec<i16>, out: &mut [u8]));
 wide!(across, across_body, (near: &[u8], out: &mut [u8]));
 
-/// The samples of a block, at the start of `out`. `flat`: it has the first coefficient only.
+/// The samples of a block, `side` in each direction, at the start of `out`. `flat`: it has the first coefficient only.
 #[inline(always)]
-fn idct(b: &[i16; 64], quant: &[u16; 64], flat: bool, out: &mut [u8], stride: usize) {
+fn idct(b: &[i16; 64], quant: &[u16; 64], flat: bool, out: &mut [u8], stride: usize, side: usize) {
+    if side < 8 {
+        return idct_small(b, quant, flat, out, stride, side);
+    }
     if flat {
         let v = ((i32::from(b[0].wrapping_mul(quant[0] as i16)) + 4 >> 3) + 128).clamp(0, 255) as u8;
         return out.chunks_mut(stride).take(8).for_each(|row| row[..8].fill(v));
     }
     idct_all(b, quant, out, stride);
+}
+
+/// `idct` for a smaller picture.
+fn idct_small(b: &[i16; 64], quant: &[u16; 64], flat: bool, out: &mut [u8], stride: usize, side: usize) {
+    if flat || side == 1 {
+        let v = ((i32::from(b[0].wrapping_mul(quant[0] as i16)) + 4 >> 3) + 128).clamp(0, 255) as u8;
+        return out.chunks_mut(stride).take(side).for_each(|row| row[..side].fill(v));
+    }
+    if side == 4 { shrink(b, quant, out, stride, four, 1) } else { shrink(b, quant, out, stride, two, 2) }
+}
+
+/// The two passes of a smaller block. `line` makes `N` numbers from 8, with `13 + more` bits after the point.
+fn shrink<const N: usize>(b: &[i16; 64], quant: &[u16; 64], out: &mut [u8], stride: usize, line: fn([W<i32>; 8]) -> [W<i32>; N], more: usize) {
+    let mut rows = [[W(0); 8]; N];
+    for x in 0..8 {
+        let v = line(std::array::from_fn(|y| W(i32::from(b[y * 8 + x].wrapping_mul(quant[y * 8 + x] as i16)))));
+        for (row, v) in rows.iter_mut().zip(v) {
+            row[x] = v + W(1 << (10 + more)) >> (11 + more);
+        }
+    }
+    for (row, out) in rows.into_iter().zip(out.chunks_mut(stride)) {
+        for (o, v) in out.iter_mut().zip(line(row)) {
+            *o = ((v + W(1 << (17 + more)) >> (18 + more)).0 + 128).clamp(0, 255) as u8;
+        }
+    }
+}
+
+fn four(v: [W<i32>; 8]) -> [W<i32>; 4] {
+    let (dc, even) = (v[0] << 14, v[2] * W(15137) - v[6] * W(6270));
+    let a = v[1] * W(8697) - v[3] * W(17799) + v[5] * W(11893) - v[7] * W(1730);
+    let b = v[1] * W(20995) + v[3] * W(7373) - v[5] * W(4926) - v[7] * W(4176);
+    [dc + even + b, dc - even + a, dc - even - a, dc + even - b]
+}
+
+fn two(v: [W<i32>; 8]) -> [W<i32>; 2] {
+    let (dc, odd) = (v[0] << 15, v[1] * W(29692) - v[3] * W(10426) + v[5] * W(6967) - v[7] * W(5906));
+    [dc + odd, dc - odd]
 }
 
 type Rows = [[W<i32>; 8]; 8];

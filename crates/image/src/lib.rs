@@ -242,6 +242,22 @@ pub fn decode(b: &[u8]) -> Result<Image, Error> {
     Ok(Image { width, height, pixels })
 }
 
+/// The pixels of a JPEG at 1/2, 1/4 or 1/8 of its size (`times` is 1 to 3), as its blocks give them: less work than `decode`, and a smaller
+/// buffer. `None` for another kind of file, and for a size that Chrome does not read this way.
+pub fn decode_halved(b: &[u8], times: u32) -> Option<Arc<[u32]>> {
+    let mut d = (kind(b)? == Kind::Jpeg).then(|| jpeg::Decoder::new(b).ok())??;
+    if !d.halve(times) {
+        return None;
+    }
+    let mut pixels: Arc<[u32]> = std::iter::repeat_n(0, d.width as usize * d.height as usize).collect();
+    let words = Arc::get_mut(&mut pixels)?;
+    d.decode(words).ok()?;
+    if let Some(p) = profile::of_jpeg(b).and_then(|icc| profile::Profile::icc(&icc)) {
+        p.apply(words);
+    }
+    Some(pixels)
+}
+
 fn words_of(pixels: &mut Arc<[u32]>) -> Result<&mut [u32], Error> {
     Arc::get_mut(pixels).ok_or(Error::Corrupt)
 }
@@ -264,3 +280,5 @@ mod scan_tests;
 mod tests;
 #[cfg(test)]
 mod jpeg_tests;
+#[cfg(test)]
+mod jpeg_halved_tests;

@@ -636,8 +636,8 @@ pub struct Pixels(std::sync::Arc<LazyPixels>);
 struct LazyPixels {
     px: std::sync::OnceLock<std::sync::Arc<[u32]>>,
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
-    /// Decodes the file of a picture that is kept as its file (the closure owns the file).
-    file: Option<Box<dyn Fn() -> std::sync::Arc<[u32]> + Send + Sync>>,
+    /// Decodes the file of a picture that is kept as its file (the closure owns the file). See `Pixels::halved` for the number.
+    file: Option<Box<dyn Fn(u32) -> std::sync::Arc<[u32]> + Send + Sync>>,
     /// The text of a picture of shapes, and what draws it.
     draw: Option<(std::sync::Arc<str>, Draw)>,
     /// The size of a picture of shapes, as its file gives it.
@@ -794,8 +794,9 @@ impl Pixels {
         self.0.draw.as_ref().map(|(text, draw)| draw(text, (w, h), room))
     }
 
-    /// A picture that is kept as its file. `decode` makes the pixels at a read, and again after they went from the list.
-    pub fn file(decode: impl Fn() -> std::sync::Arc<[u32]> + Send + Sync + 'static) -> Pixels {
+    /// A picture that is kept as its file. `decode` makes the pixels at a read, and again after they went from the list. Its number is how many
+    /// times the file makes the picture half as large (`halved`), 0 for the pixels as they are.
+    pub fn file(decode: impl Fn(u32) -> std::sync::Arc<[u32]> + Send + Sync + 'static) -> Pixels {
         Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)), draw: None, own: None }))
     }
 
@@ -818,7 +819,7 @@ impl Pixels {
         // The decode runs outside the lock.
         let found = kept().get(self.addr());
         found.unwrap_or_else(|| {
-            let px = decode();
+            let px = decode(0);
             kept().put(self.addr(), &px, true);
             px
         })
@@ -829,7 +830,12 @@ impl Pixels {
     pub fn read(&self) -> std::sync::Arc<[u32]> {
         let Some(decode) = &self.0.file else { return self.shared() };
         let found = kept().get(self.addr());
-        found.unwrap_or_else(decode)
+        found.unwrap_or_else(|| decode(0))
+    }
+
+    /// The pixels of a picture that its file makes `times` times half as large (a JPEG can). `None`: this one cannot. They are not kept.
+    pub fn halved(&self, times: u32) -> Option<std::sync::Arc<[u32]>> {
+        self.0.file.as_ref().map(|decode| decode(times)).filter(|px| !px.is_empty())
     }
 
     /// Keep these pixels, which were decoded for another reason, if the list has room (nothing goes for them).

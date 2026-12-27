@@ -19,7 +19,10 @@ fn picture(n: usize, v: u32) -> (Pixels, Arc<AtomicUsize>) {
     let made = Arc::new(AtomicUsize::new(0));
     let seen = made.clone();
     (
-        Pixels::file(move || {
+        Pixels::file(move |halved| {
+            if halved > 0 {
+                return Arc::default();
+            }
             seen.fetch_add(1, Ordering::Relaxed);
             vec![v; n].into()
         }),
