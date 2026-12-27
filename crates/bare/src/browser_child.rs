@@ -792,10 +792,17 @@ impl<E: Eng> Kids<E> {
         }).min_by(|a, b| a.total_cmp(b))
     }
 
+    /// Does the outbox hold a message that the next turn takes? A turn can end (`sliced`) with a message that a handler posted for a
+    /// child. A Worker that still loads keeps its messages for its page, so they are not work.
+    fn out_ready(&self) -> bool {
+        let kids = self.kids.borrow();
+        self.outbox.borrow().iter().any(|m| !matches!(m.to, Side::Child(i) if matches!(kids.get(i as usize), Some(Some(Child { state: State::Loading(_), .. })))))
+    }
+
     /// Live: can a turn do something for a child now (`Some(true)`), or does a child wait for the network (`Some(false)`)?
     pub(crate) fn live_work(&self, d: &Dom<E>, streams: bool) -> Option<bool> {
         // A slot whose document is not requested yet, or a wire in the hub: the next turn starts the load or takes the wire.
-        if self.hub_busy() || self.slots.borrow().iter().flatten().any(|s| s.dirty) {
+        if self.hub_busy() || self.slots.borrow().iter().flatten().any(|s| s.dirty) || self.out_ready() {
             return Some(true);
         }
         let mut out = None;
@@ -1258,11 +1265,12 @@ impl<E: Eng> Dom<E> {
         self.queue_delivered(o, data, ports.into_boxed_slice(), bytes, None, error)
     }
 
-    /// The size of the layout box of `n` in the last layout of this page, if there is one. It never makes a layout.
+    /// The size of the content box of `n` in the last layout of this page, if there is one. It never makes a layout.
     pub(crate) fn cached_box_size(&self, n: NodeId) -> Option<(f32, f32)> {
         let shared = self.geometry.shared.borrow();
-        let (_, lay) = shared.as_ref()?;
-        let r = crate::browser_geometry::border_box(&lay.layout, n)?;
+        let lay = &shared.as_ref()?.lay;
+        let styles = self.last_styles()?;
+        let r = crate::browser_used::Ctx::new(&self.doc.borrow(), &styles, &lay.layout, &lay.areas, n).content_box(n).ok()?;
         (r.w > 0.0 && r.h > 0.0).then_some((r.w, r.h))
     }
 }

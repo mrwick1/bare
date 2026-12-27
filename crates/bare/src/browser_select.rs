@@ -345,11 +345,14 @@ impl<E: Eng> Dom<E> {
         Ok((None, *e))
     }
 
-    /// The state changed in a way that the tree cannot show: move the revision, and keep the cache of `select` fresh.
+    /// The state changed in a way that the tree cannot show: move the revision, and keep the cache of `select` fresh. The change is logged for
+    /// `select` only (`Document::touch_ui`): a selector never reads the chosen options, and a layout reads them only for a select that has the
+    /// size of its text (`refit`).
     fn sel_commit(&self, select: NodeId) {
         let rev = {
             let mut doc = self.doc.borrow_mut();
-            doc.touch();
+            doc.touch_ui(select);
+            doc.refit(select);
             doc.revision()
         };
         if let Some(c) = self.sel.st.borrow_mut().cache.get_mut(&select) {
@@ -359,29 +362,35 @@ impl<E: Eng> Dom<E> {
 
     /// `value` and `selectedIndex` setters: no option is selected, then option `idx` is, and dirty. Run `sel_sync` before.
     fn sel_only(&self, select: NodeId, idx: Option<usize>) {
+        let same;
         {
             let mut guard = self.sel.st.borrow_mut();
             let st = &mut *guard;
             let c = st.cache.get_mut(&select).expect("synced");
-            for &j in &c.sel {
+            let before = std::mem::take(&mut c.sel);
+            for &j in &before {
                 st.opt.get_mut(&c.opts[j as usize]).expect("synced").selected = false;
             }
-            c.sel.clear();
             if let Some(i) = idx {
                 let e = st.opt.get_mut(&c.opts[i]).expect("synced");
                 (e.selected, e.dirty) = (true, true);
                 c.sel.push(i as u32);
             }
+            same = c.sel == before;
         }
-        self.sel_commit(select);
+        if !same {
+            self.sel_commit(select);
+        }
     }
 
     /// The `selected` setter of the option at `idx` of `select`. Run `sel_sync` before.
     fn sel_set(&self, select: NodeId, idx: usize, on: bool) {
+        let same;
         {
             let mut guard = self.sel.st.borrow_mut();
             let st = &mut *guard;
             let c = st.cache.get_mut(&select).expect("synced");
+            let before = c.sel.clone();
             let e = st.opt.get_mut(&c.opts[idx]).expect("synced");
             (e.selected, e.dirty) = (on, true);
             if on {
@@ -407,8 +416,11 @@ impl<E: Eng> Dom<E> {
                     }
                 }
             }
+            same = c.sel == before;
         }
-        self.sel_commit(select);
+        if !same {
+            self.sel_commit(select);
+        }
     }
 
     /// Pick the options of `select` that match `wanted` (each by label, else by value; a disabled option never matches), as a user
@@ -534,7 +546,11 @@ impl<E: Eng> Dom<E> {
             (c.rev, c.opts) = (0, Vec::new());
             c.attrs.clear();
         }
-        self.doc.borrow_mut().touch();
+        {
+            let mut doc = self.doc.borrow_mut();
+            doc.touch_ui(select);
+            doc.refit(select);
+        }
         Ok(())
     }
 }

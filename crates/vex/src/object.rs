@@ -973,6 +973,24 @@ impl Obj {
         Some(n)
     }
 
+    /// Copy `cnt` elements from `src` to `dst` in one `ptr::copy` (the ranges may overlap), when the elements `lo..hi` of a dense array
+    /// are all present and `src..src + cnt` and `dst..dst + cnt` are inside them. Returns false, with the array unchanged, in every other
+    /// case. The copy moves existing edges inside one record, so it needs no write barrier. A hole is not moved: the caller keeps
+    /// the element-by-element path for it, which looks at the prototype chain.
+    pub(crate) fn move_dense(self, src: usize, dst: usize, cnt: usize, lo: usize, hi: usize) -> bool {
+        let Some(r) = self.elems() else { return false };
+        if r.sparse() || hi > r.cap() || src < lo || dst < lo || src + cnt > hi || dst + cnt > hi {
+            return false;
+        }
+        // SAFETY: `lo..hi` is inside the capacity, and every value is initialized.
+        if unsafe { std::slice::from_raw_parts(r.vals().add(lo), hi - lo) }.iter().any(|v| v.is_hole()) {
+            return false;
+        }
+        // SAFETY: both ranges are inside `lo..hi`.
+        unsafe { ptr::copy(r.vals().add(src), r.vals().add(dst), cnt) };
+        true
+    }
+
     /// Set element `i` (not `u32::MAX`, which is no array index); the length becomes at least `i + 1`.
     pub fn set_element(self, heap: &mut Heap, i: u32, v: Value) -> Option<()> {
         assert!(i != u32::MAX, "u32::MAX is not an array index");

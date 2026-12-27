@@ -663,12 +663,22 @@ mod bi_string_regexp_tests;
 mod bi_uri_tests;
 
 #[cfg(test)]
+#[path = "group_by_tests.rs"]
+mod group_by_tests;
+#[cfg(test)]
+#[path = "proxy_array_tests.rs"]
+mod proxy_array_tests;
+#[cfg(test)]
 #[path = "script_array_push_tests.rs"]
 mod array_push_tests;
 
 #[cfg(test)]
 #[path = "script_array_copy_tests.rs"]
 mod array_copy_tests;
+
+#[cfg(test)]
+#[path = "script_array_move_tests.rs"]
+mod array_move_tests;
 
 #[cfg(test)]
 #[path = "reenter_depth_tests.rs"]

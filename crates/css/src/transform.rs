@@ -347,6 +347,7 @@ pub fn origin(o: Option<(Length, Length)>, w: f32, h: f32) -> (f32, f32) {
     let px = |l: Length, of: f32| match l {
         Length::Px(x) => x,
         Length::Percent(p) => p * of / 100.0,
+        Length::Calc(i) => crate::calc::listed_at(i, of),
         _ => of / 2.0,
     };
     o.map_or((w / 2.0, h / 2.0), |(x, y)| (px(x, w), px(y, h)))

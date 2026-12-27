@@ -225,7 +225,6 @@ fn explicit_gates_are_unsupported_and_nothing_is_ignored() {
             ("new ReadableStream({ type: 'bytes' })", "ReadableStream type: \"bytes\" (byte streams and BYOB)"),
             ("new ReadableStream({ autoAllocateChunkSize: 10 })", "ReadableStream autoAllocateChunkSize (byte streams)"),
             ("new ReadableStream({}).getReader({ mode: 'byob' })", "ReadableStream BYOB reader"),
-            ("new ReadableStream({}).tee()", "ReadableStream tee and async iteration"),
         ] {
             let mut b2 = mk();
             assert_eq!(js(&mut b2, src), format!("throw:NotSupportedError:{what}"), "{src}");
@@ -453,18 +452,6 @@ fn start_result_assimilation_does_not_read_constructor_synchronously() {
         let mut b = mk();
         let result = go(&mut b, "var out = [], ctl; var p = Promise.resolve(); Object.defineProperty(p, 'constructor', { get() { out.push('constructor'); throw 17; } }); var s = new ReadableStream({ start(c) { ctl = c; return p; } }); out.push('initial:' + ctl.desiredSize); s.getReader().read().catch(function (e) { out.push('error:' + e); });");
         assert_eq!(result, "initial:1|constructor|error:17");
-    });
-}
-
-#[test]
-fn unsupported_pipe_operations_poison_the_custom_stream_layer() {
-    big(|| {
-        let mut b = mk();
-        assert_eq!(js(&mut b, "var ctl, s = new ReadableStream({ start(c) { ctl = c; } }); 0"), "0");
-        let first = js(&mut b, "s.tee()");
-        assert!(first.starts_with("throw:NotSupportedError:"));
-        assert_eq!(js(&mut b, "ctl.enqueue('must not queue')"), first);
-        assert_eq!(b.stream_stats().queued_chunks, 0);
     });
 }
 

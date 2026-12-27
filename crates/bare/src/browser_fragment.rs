@@ -370,6 +370,14 @@ fn replace<E: Eng>(d: &Dom<E>, it: &mut E::Vm, html: &str, n: NodeId, in_frag: b
     // Chrome upgrades the elements of the new nodes before it removes the old ones: the mark says where they go in the queue of reactions.
     let ce = d.ce.on.get() && scripting;
     let (mark, mut made) = (if ce { d.ce_mark() } else { 0 }, Vec::new());
+    // The pictures of the fragment load now, also when it is not in the tree. Not those of an inert tree (a template, another document).
+    let img = frag.doc.find_atom("img").filter(|_| {
+        let doc = d.doc.borrow();
+        let mut top = n;
+        while let Some(p) = doc.parent_or_host(top) { top = p; }
+        !(all && tpl_ctx) && !doc.in_template_content(n) && (top == doc.root() || !matches!(doc.data(top), NodeData::Document))
+    });
+    let mut imgs = Vec::new();
     d.mo_group(group, || {
     let mut doc = d.doc.borrow_mut();
     let n = if all && tpl_ctx { doc.make_template_content(n) } else { n };
@@ -401,6 +409,9 @@ fn replace<E: Eng>(d: &Dom<E>, it: &mut E::Vm, html: &str, n: NodeId, in_frag: b
             if ce && src == frag.root && matches!(*doc.data(t), NodeData::Element { .. }) {
                 made.push(t);
             }
+            if img.is_some() && src == frag.root && matches!(*frag.doc.data(c), NodeData::Element { name, .. } if Some(name) == img) && !frag.doc.is_foreign(c) {
+                imgs.push(t);
+            }
             path.truncate(cd);
             path.push(t);
             if ctx.is_none() && doc.is_html(t, "script") {
@@ -425,6 +436,7 @@ fn replace<E: Eng>(d: &Dom<E>, it: &mut E::Vm, html: &str, n: NodeId, in_frag: b
     }
     Ok(())
     })?;
+    for t in imgs { crate::browser_img::added(d, t); }
     if frag.doc.find_atom("iframe").is_some() { crate::browser_frames::activate(d, it)?; }
     Ok(E::undef())
 }

@@ -5,7 +5,7 @@
 //! object, the `import.meta` object and the views), and `func`, the namespace, the error and the promise are rooted with
 //! [`Realm::keep`]: a module lives as long as the realm.
 use crate::builtins::{Native, arg};
-use crate::compile::{ExpSrc, ModInfo};
+use crate::compile::{Exp, ExpSrc, ModInfo};
 use crate::interp::STOP;
 use crate::interp_rt::{ErrKind, Key, R, Realm};
 use crate::object::{Ctx, Obj};
@@ -13,6 +13,13 @@ use crate::cell::Layout;
 use crate::value::Value;
 use bare_js_api::ImportRequest;
 use std::rc::Rc;
+
+/// A module with more exports than this gets a sorted index of their names: a scan of fewer is as fast as a search, and the index costs memory.
+const SORT_FROM: usize = 8;
+
+/// The comparisons of names that the searches made, for the test of the growth of the work.
+#[cfg(test)]
+thread_local!(static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 /// A request that the host has not answered.
 pub(crate) const NO_MOD: u32 = u32::MAX;
@@ -31,6 +38,8 @@ struct ModRec {
     url: String,
     code: usize,
     info: Rc<ModInfo>,
+    /// The indexes of `info.exports` in the order of their names, for a binary search. Empty for a module of up to `SORT_FROM` exports.
+    by_name: Box<[u32]>,
     requested: Vec<u32>,
     state: St,
     /// The function cell with the context, and the environment object (`undefined` until the module is linked).
@@ -74,6 +83,25 @@ enum Rx {
     Namespace(u32),
 }
 
+impl ModRec {
+    /// The export called `name`. The parser refuses two exports with one name, so there is at most one.
+    fn export(&self, name: &str) -> Option<&Exp> {
+        let exports = &self.info.exports;
+        if self.by_name.is_empty() {
+            return exports.iter().find(|e| &*e.name == name);
+        }
+        let i = self
+            .by_name
+            .binary_search_by(|&i| {
+                #[cfg(test)]
+                PROBES.with(|p| p.set(p.get() + 1));
+                exports[i as usize].name.as_ref().cmp(name)
+            })
+            .ok()?;
+        Some(&exports[self.by_name[i] as usize])
+    }
+}
+
 impl Modules {
     /// Rewrite each cell that the module records keep to its copy after an evacuation (`Realm::evacuate`).
     pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
@@ -92,9 +120,15 @@ impl Realm {
     pub(crate) fn md_add(&mut self, url: &str, code: usize, info: ModInfo) -> u32 {
         let n = info.requests.len();
         let id = self.md.mods.len() as u32;
+        let mut by_name: Vec<u32> = Vec::new();
+        if info.exports.len() > SORT_FROM {
+            by_name = (0..info.exports.len() as u32).collect();
+            by_name.sort_unstable_by(|&a, &b| info.exports[a as usize].name.cmp(&info.exports[b as usize].name));
+        }
         self.md.mods.push(ModRec {
             url: url.to_owned(),
             code,
+            by_name: by_name.into(),
             info: Rc::new(info),
             requested: vec![NO_MOD; n],
             state: St::New,
@@ -148,7 +182,7 @@ impl Realm {
         }
         seen.push((m, name.into()));
         let rec = &self.md.mods[m as usize];
-        for e in rec.info.exports.iter().filter(|e| &*e.name == name) {
+        if let Some(e) = rec.export(name) {
             return match &e.src {
                 ExpSrc::Local(key) => Rx::Bind(m, key.clone()),
                 ExpSrc::Indirect(req, Some(n)) => self.resolve_export(rec.requested[*req as usize], n, seen),
@@ -703,3 +737,6 @@ fn import_fn(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
 #[cfg(test)]
 #[path = "module_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "module_names_tests.rs"]
+mod names_tests;
