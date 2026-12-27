@@ -1438,7 +1438,7 @@ impl<'a> Builder<'a> {
         let b = in_view_of_border(style, b);
         let id = match set.get(Property::BackgroundImage) {
             Value::Number(id) => id,
-            Value::Grid(i) => return self.gradient(line, i, set, style, b, area, round),
+            Value::Grid(i) => return self.gradient(line, i, set, style, b, (area, loose(f, area)), round),
             _ => return,
         };
         let Some(s) = round else { return self.box_layer(line, f, set, crate::layer::BACKGROUND, id, area, b, 0) };
@@ -1450,7 +1450,7 @@ impl<'a> Builder<'a> {
     /// The gradient `Grid::Gradient` at `i`, painted in `b` with its tiles placed in `area`.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn gradient(&mut self, line: bool, i: u32, set: Pictures, style: &ComputedStyle, b: IRect, area: IRect, round: Option<Shape>) {
+    fn gradient(&mut self, line: bool, i: u32, set: Pictures, style: &ComputedStyle, b: IRect, (area, free): (IRect, [f64; 4]), round: Option<Shape>) {
         let bare_css::grid::Grid::Gradient(css) = self.tree.styles.grid(i) else { return };
         if b.intersect(self.view).is_empty() {
             return;
@@ -1458,6 +1458,12 @@ impl<'a> Builder<'a> {
         let size = ((area.x1 - area.x0).max(0) as u32, (area.y1 - area.y0).max(0) as u32);
         let Some((tile, origin, repeat)) = crate::layer::geometry(&set, crate::layer::BACKGROUND, size, area, false) else { return };
         let mut paint = crate::gradient::Paint::new(css, tile, origin, repeat, style.color(Property::TextColor), &mut self.list.ramp);
+        let p = crate::layer::BACKGROUND;
+        let last = |i: usize, repeat| {
+            let len = |v, base: f64| crate::layer::len(set.get(v), base as f32);
+            crate::layer::last(len(p.size[i], free[i + 2] - free[i]), repeat, |room| len(p.position[i], room.into()).unwrap_or(0.0), (free[i], free[i + 2]), ([area.x0, area.y0][i], [area.x1, area.y1][i]))
+        };
+        paint.end((last(0, repeat.0), last(1, repeat.1)));
         if let Some(shape) = round {
             paint.shape = self.list.shapes.len() as u32;
             self.list.shapes.push(shape);
@@ -1485,7 +1491,7 @@ impl<'a> Builder<'a> {
         }
         let area = padding_box(&f, root_style);
         match set.get(Property::BackgroundImage) {
-            Value::Grid(i) => self.gradient(false, i, set, style, view, area, None),
+            Value::Grid(i) => self.gradient(false, i, set, style, view, (area, [area.x0, area.y0, area.x1, area.y1].map(f64::from)), None),
             Value::Number(id) => self.box_layer(false, &f, set, crate::layer::BACKGROUND, id, area, view, 0),
             _ => {}
         }
@@ -1725,7 +1731,7 @@ impl<'a> Builder<'a> {
         true
     }
 
-    /// A `dashed` or `dotted` side, or a line of text (`line`), as Chrome draws it (`StyledStrokeData`, `EnforceDotsAtEndpoints`).
+    /// A `dashed` or `dotted` side, as Chrome draws it (`StyledStrokeData`, `EnforceDotsAtEndpoints`).
     fn dashes(&mut self, line: bool, r: IRect, horizontal: bool, width: i32, color: u32, dotted: bool) {
         let (start, len) = if horizontal { (r.x0, r.x1 - r.x0) } else { (r.y0, r.y1 - r.y0) };
         let (lo, hi) = if horizontal { (self.view.x0, self.view.x1) } else { (self.view.y0, self.view.y1) };
@@ -1734,31 +1740,27 @@ impl<'a> Builder<'a> {
         }
         let side = |a: i32, z: i32| if horizontal { IRect { x0: start + a, x1: start + z, ..r } } else { IRect { y0: start + a, y1: start + z, ..r } };
         if dotted && width <= 3 {
-            // Square dots on whole pixels, one width apart. A border has a dot at each end, and the rest is put between them: the space that
+            // Square dots on whole pixels, one width apart. There is a dot at each end, and the rest is put between them: the space that
             // is left goes to the two ends.
             let step = 2 * width;
-            let (mut at, end) = if line {
-                (0, len)
-            } else {
-                let more = i32::from(width == 3 && len % step == 0);
-                self.rect(line, side(0, (width + more).min(len)), color);
-                self.rect(line, side((len - width - more).max(0), len), color);
-                let first = match (width, len % step) {
-                    (1, 0) => 1,
-                    (1, _) => 2,
-                    (2, 0 | 1) => 3,
-                    (2, rest) => rest + 2,
-                    (_, 0) => 7,
-                    (_, 1 | 2) => 5,
-                    (_, 3) => 6,
-                    _ => 7,
-                };
-                (first, len - width)
+            let more = i32::from(width == 3 && len % step == 0);
+            self.rect(line, side(0, (width + more).min(len)), color);
+            self.rect(line, side((len - width - more).max(0), len), color);
+            let mut at = match (width, len % step) {
+                (1, 0) => 1,
+                (1, _) => 2,
+                (2, 0 | 1) => 3,
+                (2, rest) => rest + 2,
+                (_, 0) => 7,
+                (_, 1 | 2) => 5,
+                (_, 3) => 6,
+                _ => 7,
             };
+            let end = len - width;
             at += ((lo - start - at) / step - 1).max(0) * step;
             while at < end && start + at < hi {
-                if line || at + width <= end {
-                    self.rect(line, side(at, (at + width).min(end)), color);
+                if at + width <= end {
+                    self.rect(line, side(at, at + width), color);
                 }
                 at += step;
             }
@@ -1780,11 +1782,8 @@ impl<'a> Builder<'a> {
             // Two dashes with a smaller gap, or all of it smaller.
             if dotted { (2.0, dash, long - 2.0 * dash) } else { (2.0, dash * long / (2.0 * dash + gap), gap * long / (2.0 * dash + gap)) }
         } else {
-            // The gap grows or shrinks a little so that a whole number of dashes fills the side: the size nearer to the first wins.
-            let low = ((long + gap) / (dash + gap)).floor();
-            let gap_of = |n: f32| (long - n * dash) / (n - 1.0);
-            let n = if gap_of(low + 1.0) <= 0.0 || (gap_of(low) - gap).abs() < (gap_of(low + 1.0) - gap).abs() { low } else { low + 1.0 };
-            (n, dash, gap_of(n))
+            let (n, gap) = best_gap(long, dash, gap);
+            (n, dash, gap)
         };
         // Chrome makes the step between two round dots this much shorter, so that the last one is not lost.
         let step = dash + gap - if dotted { 0.01 } else { 0.0 };
@@ -2739,4 +2738,13 @@ mod image_fit_tests {
         // 700 x 513.37 at -106.69 in Chrome: from -107 to 407.
         assert_eq!(fitted(IRect { x0: 0, y0: 0, x1: 700, y1: 300 }, (1024.0, 751.0), Value::Keyword(Keyword::Cover)), IRect { x0: 0, y0: -107, x1: 700, y1: 407 });
     }
+}
+
+/// How many dashes fill the length `long`, and the gap between them. The gap grows or shrinks a little so that the number is whole: the size nearer
+/// to `gap` wins (`SelectBestDashGap`).
+fn best_gap(long: f32, dash: f32, gap: f32) -> (f32, f32) {
+    let low = ((long + gap) / (dash + gap)).floor();
+    let gap_of = |n: f32| (long - n * dash) / (n - 1.0);
+    let n = if gap_of(low + 1.0) <= 0.0 || (gap_of(low) - gap).abs() < (gap_of(low + 1.0) - gap).abs() { low } else { low + 1.0 };
+    (n, gap_of(n))
 }

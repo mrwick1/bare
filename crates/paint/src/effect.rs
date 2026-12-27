@@ -10,6 +10,7 @@
 use crate::blur::{Edge, blur};
 use crate::canvas::{Canvas, IRect, Pixels, blend, lay, tint_one};
 use crate::display::Item;
+use crate::gradient::Nest;
 use crate::smooth::{scale, take};
 use crate::{State, items};
 use bare_css::values::Keyword;
@@ -68,7 +69,7 @@ pub fn reach(ops: &[Op]) -> f32 {
 
 /// The pixels of `body` in `r` (canvas pixels), premultiplied, with their alpha. The clips and the round clips that are open around do not count.
 /// `nest`: the one of the canvas (`Canvas::nest`).
-fn matte(st: &mut State, body: &[Item], r: IRect, off: (i32, i32), nest: (i32, i32)) -> Vec<u32> {
+fn matte(st: &mut State, body: &[Item], r: IRect, off: (i32, i32), nest: Nest) -> Vec<u32> {
     let n = (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize;
     let mut sub = Canvas { width: (r.x1 - r.x0) as u32, height: (r.y1 - r.y0) as u32, pixels: Pixels::Own(take(st, n, 0)), by: (0.0, 0.0), nest, soft: Vec::new() };
     let rounds = std::mem::take(st.rounds);
@@ -245,7 +246,7 @@ pub(crate) fn backdrop(st: &mut State, canvas: &mut Canvas, r: IRect, k: u32, of
 }
 
 /// How much of each pixel of `r` the clip and the masks of `e` keep.
-fn coverage(st: &mut State, e: &Effect, r: IRect, off: (i32, i32), nest: (i32, i32)) -> Vec<u8> {
+fn coverage(st: &mut State, e: &Effect, r: IRect, off: (i32, i32), nest: Nest) -> Vec<u8> {
     let (list, s) = (st.list, st.scale);
     let (w, h) = ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32);
     let n = w as usize * h as usize;
@@ -256,7 +257,7 @@ fn coverage(st: &mut State, e: &Effect, r: IRect, off: (i32, i32), nest: (i32, i
         if let Some(b) = upright(&pts) {
             fill_box(&mut out, w as usize, b);
         } else {
-            let mut c = Canvas { width: w, height: h, pixels: Pixels::Own(take(st, n, 0xff00_0000)), by: (0.0, 0.0), nest: (0, 0), soft: Vec::new() };
+            let mut c = Canvas { width: w, height: h, pixels: Pixels::Own(take(st, n, 0xff00_0000)), by: (0.0, 0.0), nest: Nest::PAGE, soft: Vec::new() };
             c.fill_poly_rule(&pts, evenodd, 0xffff_ffff, all);
             let px = c.pixels.into_vec();
             out.iter_mut().zip(&px).for_each(|(o, &p)| *o = p as u8);

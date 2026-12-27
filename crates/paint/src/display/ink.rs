@@ -93,8 +93,8 @@ impl Builder<'_> {
                     kind = k;
                 }
                 if let Some(t) = px(set.get(Property::TextDecorationThickness)) {
-                    thick = (t.round() as i32).max(1);
-                    exact = t.max(1.0);
+                    exact = t.round().max(1.0);
+                    thick = exact as i32;
                 }
                 offset = px(set.get(Property::TextUnderlineOffset)).map(snap);
                 below = match set.get(Property::TextUnderlinePosition) {
@@ -107,19 +107,19 @@ impl Builder<'_> {
             // ascent under the top of the text.
             let ink = !matches!(style.pictures().find(Property::TextDecorationSkipInk), Some(Value::Keyword(Keyword::None)));
             if under && !last {
-                let from = if below { snap(r.m.descent) } else { offset.map_or((exact / 2.0).ceil() as i32, |_| 0) };
+                let from = if below { snap(r.m.descent) + 1 } else { offset.map_or((exact / 2.0).ceil() as i32, |_| 0) };
                 let from = from + offset.unwrap_or(0);
                 let gaps = if ink { self.gaps(r, from, exact) } else { Vec::new() };
-                self.deco_line(r, r.baseline + from, (thick, exact), kind, color, 1, &gaps);
+                self.deco_line(r, r.top + r.m.ascent + from as f32, (thick, exact), kind, color, 1, &gaps);
             }
             if through && last {
                 let y = r.top + r.m.ascent - ascent / 3.0 - exact / 2.0;
-                self.deco_line(r, font::floor(y + 0.5) as i32, (thick, exact), kind, color, 0, &[]);
+                self.deco_line(r, y, (thick, exact), kind, color, 0, &[]);
             }
             if over && !last {
-                let from = -snap(r.m.ascent);
+                let from = -snap(r.m.ascent) - thick;
                 let gaps = if ink { self.gaps(r, from, exact) } else { Vec::new() };
-                self.deco_line(r, r.baseline + from, (thick, exact), kind, color, -1, &gaps);
+                self.deco_line(r, r.top + r.m.ascent + from as f32, (thick, exact), kind, color, -1, &gaps);
             }
         }
     }
@@ -147,8 +147,9 @@ impl Builder<'_> {
         out
     }
 
-    /// One line at the row `y`, with holes at `gaps`. `side`: where the second one of a `double` line goes.
-    fn deco_line(&mut self, r: &Run, y: i32, (thick, exact): (i32, f32), kind: Keyword, color: u32, side: i32, gaps: &[(i32, i32)]) {
+    /// One line from `top` down, with holes at `gaps`. `side`: where the second one of a `double` line goes.
+    fn deco_line(&mut self, r: &Run, top: f32, (thick, exact): (i32, f32), kind: Keyword, color: u32, side: i32, gaps: &[(i32, i32)]) {
+        let y = snap(top);
         if !gaps.is_empty() && !matches!(kind, Keyword::Solid | Keyword::Double) {
             let (mut from, end) = (font::floor(r.x.0) as i32, font::floor(r.x.1) as i32 + 1);
             for &(x0, x1) in gaps.iter().chain([&(end, end)]) {
@@ -156,7 +157,7 @@ impl Builder<'_> {
                     let reach = 3 * thick + 3;
                     self.list.lines.push(Item::PushClip(IRect { x0: from, y0: y - reach, x1: x0, y1: y + thick + reach }));
                     let at = self.list.lines.len();
-                    self.deco_line(r, y, (thick, exact), kind, color, side, &[]);
+                    self.deco_line(r, top, (thick, exact), kind, color, side, &[]);
                     // The piece between two gaps can be out of the line.
                     if self.list.lines.len() == at {
                         self.list.lines.pop();
@@ -172,10 +173,11 @@ impl Builder<'_> {
         match kind {
             Keyword::Double => {
                 self.soft(r.x, line, color, gaps);
-                let by = if side < 0 { -(thick + 1) } else { thick + 1 };
-                self.soft(r.x, IRect { y0: y + by, y1: y + by + thick, ..line }, color, gaps);
+                // Under or over the first one, the fraction of the thickness counts.
+                let next = if side == 0 { y + thick + 1 } else { snap(top + side as f32 * (exact + 1.0)) };
+                self.soft(r.x, IRect { y0: next, y1: next + thick, ..line }, color, gaps);
             }
-            Keyword::Dotted | Keyword::Dashed => self.dashes(true, line, true, thick, color, kind == Keyword::Dotted),
+            Keyword::Dotted | Keyword::Dashed => self.text_dashes(r.x, top, exact, color, kind == Keyword::Dotted),
             Keyword::Wavy => {
                 // The curve of Blink (`decoration_line_painter.cc`): one cubic for each wave, both control points in its middle, one under the
                 // line and one over it.
@@ -201,6 +203,77 @@ impl Builder<'_> {
             }
             _ => self.soft(r.x, line, color, gaps),
         }
+    }
+
+    /// A `dashed` or `dotted` line of text from `x.0` to `x.1` (`DrawLineAsStroke`). The length and the place of a dash count from the thickness in whole
+    /// pixels, but the line is as thick as `exact`.
+    fn text_dashes(&mut self, x: (f32, f32), top: f32, exact: f32, color: u32, dotted: bool) {
+        let (from, long) = (x.0.trunc(), x.1.trunc() - x.0.trunc());
+        let w = exact.round();
+        let mid = (top + (exact / 2.0).max(0.5)).floor() + w % 2.0 / 2.0;
+        let (lo, hi) = (self.view.x0 as f32, self.view.x1 as f32);
+        if long <= 0.0 || color >> 24 == 0 || mid + exact < self.view.y0 as f32 || mid - exact > self.view.y1 as f32 {
+            return;
+        }
+        // The first one that shows.
+        let first = |step: f32| ((lo - from) / step - 2.0).max(0.0).floor();
+        if dotted && w > 3.0 {
+            // Round dots, one line of no length each.
+            let step = if long < 2.0 * w { 2.0 * w } else { best_gap(long, w, w).1 + w - 0.01 };
+            if step == f32::INFINITY {
+                // No gap: one line with round ends.
+                let path = [from + w / 2.0, from + long - w / 2.0].map(|x| (x, mid));
+                return self.round_dots(true, &[Verb::Move(path[0]), Verb::Line(path[1])], exact, color);
+            }
+            let mut path = Vec::new();
+            let mut at = first(step) * step;
+            while at <= long - w && from + at <= hi {
+                let c = (from + w / 2.0 + at, mid);
+                path.extend([Verb::Move(c), Verb::Line(c)]);
+                at += step;
+            }
+            return self.round_dots(true, &path, exact, color);
+        }
+        let (dash, gap) = match w {
+            _ if dotted => (w, w),
+            3.0.. => (2.0 * w, w),
+            _ => (3.0 * w, 2.0 * w),
+        };
+        let two = 2.0 * dash + gap;
+        let (dash, gap) = match long {
+            _ if long <= 2.0 * dash => (long, 0.0),
+            _ if long <= two => (dash * long / two, gap * long / two),
+            _ if dotted => (dash, gap),
+            _ => (dash, best_gap(long, dash, gap).1),
+        };
+        let at = self.list.segs.len();
+        let (y0, y1) = (mid - exact / 2.0, mid + exact / 2.0);
+        let mut k = first(dash + gap);
+        if dotted && long > two {
+            // Skia draws dashes that are as long as the gaps one by one, as boxes (`onAsPoints`), and the others as one outline.
+            let (t, b) = (snap(y0 * 256.0), snap(y1 * 256.0));
+            let rows = if t >> 8 == (b - 1) >> 8 {
+                [(t >> 8, (t >> 8) + 1, b - t - 1), (0, 0, 0), (0, 0, 0)]
+            } else {
+                [(t >> 8, (t >> 8) + 1, 256 - (t & 255)), ((t >> 8) + 1, b >> 8, 255), (b >> 8, (b >> 8) + 1, b & 255)]
+            };
+            while k * 2.0 * w < long && from + k * 2.0 * w <= hi {
+                let x = from + k * 2.0 * w;
+                for (y0, y1, cov) in rows.into_iter().filter(|r| r.0 < r.1 && r.2 > 0) {
+                    self.push(true, Item::Edge { r: IRect { x0: x as i32, y0, x1: (x + w).min(from + long) as i32, y1 }, color, cov: cov.min(255) as u8 });
+                }
+                k += 1.0;
+            }
+            return;
+        }
+        while k * (dash + gap) < long && from + k * (dash + gap) <= hi {
+            let a = from + k * (dash + gap);
+            let z = (a + dash).min(from + long);
+            let p = [(a, y0), (z, y0), (z, y1), (a, y1)];
+            self.list.segs.extend((0..4).map(|k| Seg::Line(p[k], p[(k + 1) % 4])));
+            k += 1.0;
+        }
+        self.filled(true, at, color, false);
     }
 
     /// A solid line from `x.0` to `x.1` in the rows of `line`, with holes at `gaps`. It covers a part of the pixel at each end, in 1/256 of a pixel,

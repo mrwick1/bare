@@ -62,6 +62,7 @@ b, strong, th { font-weight: bold }
 i, em, cite, var, dfn, address { font-style: italic }
 th { text-align: center }
 center { text-align: -webkit-center }
+abbr[title], acronym[title] { text-decoration: dotted underline }
 u, ins { text-decoration-line: underline }
 s, strike, del { text-decoration-line: line-through }
 a:link { color: #0000ee; text-decoration-line: underline }

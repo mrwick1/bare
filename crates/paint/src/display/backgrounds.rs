@@ -312,6 +312,12 @@ impl Builder<'_> {
             self.push(line, open);
         }
         let mut paint = None;
+        // One gradient that does not repeat, or that is as large as the area.
+        let ends = (natural.is_none() && open.is_none() && x.canvas.is_none() && (cols, rows) == ((0, 1), (0, 1))).then(|| {
+            let free = loose(x.f, area);
+            let last = |k: usize, r: &str, size, pos| crate::layer::last(at(size, (free[k + 2] - free[k]) as f32), r != "no-repeat", |room| at(pos, room).unwrap_or(0.0), (free[k], free[k + 2]), ([area.x0, area.y0][k], [area.x1, area.y1][k]));
+            (last(0, rx, &sx, &px), last(1, ry, &sy, &py))
+        });
         for row in rows.0..rows.1 {
             for col in cols.0..cols.1 {
                 let edge = |r: Run, k: i64| (r.from + k as f32 * r.step).round() as i32;
@@ -326,6 +332,9 @@ impl Builder<'_> {
                     [Atom::Image(g)] => {
                         let mut one = *paint.get_or_insert_with(|| crate::gradient::Paint::new(g, tile, from, repeat, x.style.color(Property::TextColor), &mut self.list.ramp));
                         one.origin = from;
+                        if let Some(ends) = ends {
+                            one.end(ends);
+                        }
                         let at = self.list.gradients.len() as u32;
                         self.list.gradients.push(one);
                         self.push(line, Item::Gradient { r: to, at });

@@ -40,7 +40,7 @@ pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRec
     // The bitmap has one clear pixel all around.
     let (w, h) = ((r.x1 - r.x0) as usize + 2, (r.y1 - r.y0) as usize + 2);
     let inner = IRect { x0: 1, y0: 1, x1: w as i32 - 1, y1: h as i32 - 1 };
-    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(take(st, w * h, 0)), by: (0.0, 0.0), nest: (0, 0), soft: Vec::new() };
+    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(take(st, w * h, 0)), by: (0.0, 0.0), nest: crate::gradient::Nest::PAGE, soft: Vec::new() };
     st.clips.push(inner);
     items(st, &mut sub, body, (1 - r.x0, 1 - r.y0));
     st.clips.pop();
