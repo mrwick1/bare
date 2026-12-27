@@ -1,6 +1,6 @@
 //! What an SVG element takes from another one by `url(#id)`: `linearGradient` and `radialGradient`, `marker`, `clipPath` and `mask`.
 //!
-//! Not built: `pattern`, the focus point of a `radialGradient`, `spreadMethod: reflect`, the region of a mask, text in a `clipPath`, and the
+//! Not built: `pattern`, the focus point of a `radialGradient`, `spreadMethod: reflect`, text in a `clipPath`, and the
 //! cut of a marker at its own box.
 
 use super::look::On;
@@ -154,6 +154,21 @@ impl<'a> On<'a> {
         self.own(mask, "mask-type", Property::MaskType).is_none_or(|g| g.word() != "alpha")
     }
 
+    /// The box that the `<mask>` `mask` can show, for an element with the box `bounds` in the user space `map`. The second
+    /// one is for a region in units of the box: Chrome has it larger, to whole user units, for the edges that make a clip soft.
+    fn region(&self, mask: NodeId, bounds: impl Fn() -> [f32; 4], map: Map) -> ([(f32, f32); 4], Option<[(f32, f32); 4]>) {
+        let get = |name: &str, of: f32, other: f32| attr(self.doc, mask, name).and_then(|v| super::look::Given::Text(v).len(of)).unwrap_or(other * of);
+        let user = attr(self.doc, mask, "maskUnits").is_some_and(|v| v.trim() == "userSpaceOnUse");
+        let [x0, y0, x1, y1] = if user { [0.0, 0.0, self.view.0, self.view.1] } else { bounds() };
+        // In the units of the box, a number is a part of it.
+        let len = |name: &str, of: f32, other: f32| if user { get(name, of, other) } else { get(name, 1.0, other) * of };
+        let (w, h) = (x1 - x0, y1 - y0);
+        let (x, y) = (x0 + len("x", w, -0.1), y0 + len("y", h, -0.1));
+        let (x1, y1) = (x + len("width", w, 1.2), y + len("height", h, 1.2));
+        let corners = |x: f32, y: f32, x1: f32, y1: f32| [(x, y), (x1, y), (x1, y1), (x, y1)].map(|p| map.at(p));
+        (corners(x, y, x1, y1), (!user).then(|| corners(x.floor(), y.floor(), x1.ceil(), y1.ceil())))
+    }
+
     /// Open the clip and the mask of `node`. Gives how many `Shape::End` close them, or `None` when nothing of the element shows.
     pub fn open(&self, node: NodeId, map: Map, out: Out<'_>) -> Option<u8> {
         let mut n = 0;
@@ -176,7 +191,7 @@ impl<'a> On<'a> {
         if let Some(mask) = link("mask", Property::MaskImage).and_then(|id| self.find(&id, &["mask"])) {
             out(Shape::Mask);
             let luminance = self.mask(mask, || self.bounds(node), map, out);
-            out(Shape::Masked { luminance });
+            out(Shape::Masked { luminance, region: self.region(mask, || self.bounds(node), map) });
             n += 1;
         }
         Some(n)

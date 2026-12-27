@@ -114,7 +114,8 @@ pub enum Shape<'a> {
     Clip(&'a [(f32, f32)], bool),
     /// The shapes up to `Masked` are a mask for the ones up to the matching `End`.
     Mask,
-    Masked { luminance: bool },
+    /// `region`: the corners of the box that the mask can show, in pixels, and `Effect::soft`.
+    Masked { luminance: bool, region: ([(f32, f32); 4], Option<[(f32, f32); 4]>) },
     /// The shapes up to the matching `End` show as one, with this opacity (0 to 255).
     Fade(u8),
     End,

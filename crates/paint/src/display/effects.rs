@@ -200,7 +200,9 @@ impl Builder<'_> {
                 [s] => matches!(s.pts[..], [a, b, c, d] if a.1 == b.1 && b.0 == c.0 && c.1 == d.1 && d.0 == a.0),
                 _ => false,
             };
-            if let (true, Some(b)) = (square, shape.bounds()) {
+            // Skia cuts at whole pixels when each side is less than 1/8 px from one.
+            let whole = |b: &[f32; 4]| b[0] >= b[2] || b[1] >= b[3] || b.iter().all(|v| (v - v.round()).abs() < 0.125);
+            if let (true, Some(b)) = (square, shape.bounds().filter(whole)) {
                 let r = IRect { x0: snap(b[0]), y0: snap(b[1]), x1: snap(b[2]), y1: snap(b[3]) };
                 if r.intersect(self.view).is_empty() {
                     return Open::Hidden;

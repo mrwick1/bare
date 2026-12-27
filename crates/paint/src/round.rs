@@ -27,6 +27,7 @@ struct Key {
     w: i32,
     h: i32,
     small: bool,
+    soft: bool,
     /// The rows of a ring, 64 at most when its mask has fewer: more change nothing (`Whole::h`).
     rows: i32,
     /// The part of a pixel that the shape is moved by.
@@ -72,11 +73,11 @@ impl Round {
 
     /// `new`, moved by `by` pixels.
     pub fn slid(s: &Shape, hole: Option<&Shape>, by: (f32, f32)) -> Option<Round> {
-        Round::placed(s, hole, by, (0, 0))
+        Round::placed(s, hole, by, (0, 0), false)
     }
 
-    /// `slid`, on a canvas that starts at `nest` on the page.
-    pub fn placed(s: &Shape, hole: Option<&Shape>, by: (f32, f32), nest: (i32, i32)) -> Option<Round> {
+    /// `slid`, on a canvas that starts at `nest` on the page. `soft`: `Canvas::is_soft`.
+    pub fn placed(s: &Shape, hole: Option<&Shape>, by: (f32, f32), nest: (i32, i32), soft: bool) -> Option<Round> {
         let r = s.r;
         let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
         if w <= 0 || h <= 0 {
@@ -116,7 +117,7 @@ impl Round {
         if mw <= 0 || mh <= 0 || mw as usize > analytic::MAX_SIDE || mh as usize > analytic::MAX_SIDE || mw as usize * mh as usize > MAX {
             return None;
         }
-        let small = analytic::is_small(w as usize, h as usize);
+        let small = !soft && analytic::is_small(w as usize, h as usize);
         let hole = hole.map(|i| (IRect { x0: i.r.x0 - r.x0, y0: i.r.y0 - r.y0, x1: i.r.x1 - r.x0 - cut_x, y1: i.r.y1 - r.y0 - cut_y }, i.rad));
         let lines = match &hole {
             Some((i, q)) if i.x0 == 1 && s.under == [0.0; 4] && is_stroke(&rad, *i, q, (mw - more.0, mh - more.1)) => {
@@ -125,7 +126,7 @@ impl Round {
             }
             _ => Vec::new(),
         };
-        let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 }, by: part, lines };
+        let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, soft, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 }, by: part, lines };
         let (mask, alone) = MASKS.with_borrow_mut(|m| {
             if let Some(k) = m.iter().position(|e| e.0 == key) {
                 m[..=k].rotate_right(1);
@@ -147,13 +148,13 @@ impl Round {
                     let half = side / 2.0;
                     crate::edges::frame([own[0] + half, own[1] + half, own[2] - half, own[3] - half], (side, side), &mut mask, mw as usize);
                 }
-                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, (&mut mask, &mut dots), mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0, left: false }),
+                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, (&mut mask, &mut dots), mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0, left: false, soft }),
                 _ => {
                     outline(&mut segs, own, &rad, false);
                     if let Some((r, rad)) = &hole {
                         outline(&mut segs, [r.x0 as f32 + part.0, r.y0 as f32 + part.1, r.x1 as f32 + part.0, r.y1 as f32 + part.1], rad, true);
                     }
-                    analytic::fill_layers(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: hole.is_none(), evenodd: false, points: 0, left: false }, Some(&mut dots));
+                    analytic::fill_layers(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: hole.is_none(), evenodd: false, points: 0, left: false, soft }, Some(&mut dots));
                 }
             }
             let alone = (!dots.is_empty()).then(|| {
@@ -213,7 +214,7 @@ pub fn circle(d: i32) -> (Vec<u8>, usize) {
     let mut mask = vec![0u8; (side * side) as usize];
     let side = side as usize;
     let mut dots = Vec::new();
-    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, (&mut mask, &mut dots), side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false, points: 0, left: false });
+    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, (&mut mask, &mut dots), side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false, points: 0, left: false, soft: false });
     dots.iter().for_each(|d| mask[d.at] = analytic::layered(mask[d.at], d.cov));
     (mask, side)
 }

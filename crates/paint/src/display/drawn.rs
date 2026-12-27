@@ -82,12 +82,16 @@ impl DisplayList {
                 open.push(self.open_effect(r, Effect { clip: Some((at, n, evenodd)), ..Effect::default() }));
             }
             Shape::Mask => open.push(self.items.len()),
-            Shape::Masked { luminance } => {
+            Shape::Masked { luminance, region: (region, soft) } => {
                 let Some(at) = open.pop() else { return };
                 let from = self.hidden.len() as u32;
                 self.hidden.extend(self.items.drain(at..));
                 let mask = Mask { from, to: self.hidden.len() as u32, luminance, op: Keyword::Add };
-                open.push(self.open_effect(b, Effect { masks: vec![mask], ..Effect::default() }));
+                let (at, n) = self.points_of(&region);
+                // The region hides what is out of it, but it does not cut the curves.
+                let r = soft.map_or(b, |p| around(&p, b));
+                let soft = soft.map(|p| self.points_of(&p));
+                open.push(self.open_effect(r, Effect { clip: Some((at, n, false)), hard: true, soft, masks: vec![mask], ..Effect::default() }));
             }
             Shape::Fade(alpha) => {
                 open.push(self.items.len());
