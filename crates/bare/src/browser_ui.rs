@@ -1324,6 +1324,71 @@ pub struct Frame {
     since: Option<(u64, [Vec<NodeId>; 3])>,
 }
 
+/// The boxes that layout must lay out again, by `NodeId::index`: the nodes that `marks` name, the elements `moved` (a style that layout reads
+/// changed), and all their ancestors. Empty when there is none.
+pub(crate) fn dirty_boxes(doc: &Document, styles: &bare_css::cascade::Styles, marks: &[Mark], moved: &[NodeId]) -> Vec<bool> {
+    let mut dirty: Vec<bool> = Vec::new();
+    let shadowed = doc.has_shadow_roots();
+    // Does a `content` read attributes? Asked once, and only when a quiet attribute changed.
+    let mut reads = None;
+    let mut seed = |n: NodeId| {
+        if dirty.is_empty() {
+            dirty.resize(doc.len(), false);
+        }
+        let mut cur = Some(n);
+        while let Some(c) = cur.filter(|c| !dirty[c.index()]) {
+            dirty[c.index()] = true;
+            cur = doc.parent(c);
+        }
+        if shadowed {
+            // The boxes are in the flat tree: up through the slot that takes a node, and from a shadow root to its host. The walk
+            // above stops at a shadow root, so this one goes on past nodes that are dirty already.
+            let mut cur = Some(n);
+            while let Some(c) = cur {
+                dirty[c.index()] = true;
+                cur = doc.flat_parent(c).or_else(|| doc.parent(c).and_then(|p| doc.shadow_host(p)));
+            }
+        }
+    };
+    for m in marks {
+        if let Some(host) = bare_css::cascade::slot_host(doc, *m) {
+            // The nodes that the slots take move: their old boxes are anywhere in the host.
+            let mut all = vec![host];
+            while let Some(n) = all.pop() {
+                seed(n);
+                all.extend(doc.children(n));
+                all.extend(doc.shadow_root(n).into_iter().flat_map(|r| doc.children(r)));
+            }
+        }
+        match *m {
+            // A node that moved inside its parent is laid out again too.
+            Mark::Link { parent, node } => {
+                seed(node);
+                seed(parent);
+            }
+            Mark::Unlink { parent, .. } => seed(parent),
+            Mark::Text { node } => seed(node),
+            // A quiet attribute (`Document::quiet_attr`) reaches layout only through the styles, and `moved` has those. The `id` of an element
+            // can name a target of an SVG reference. A `content: attr()` reads any attribute in the layout itself.
+            Mark::Attr { el, name, .. } => {
+                let quiet = doc.quiet_attr(el, name) && (name != bare_html::dom::Atom::ID || !doc.has_foreign());
+                if !quiet || *reads.get_or_insert_with(|| bare_css::generated::reads_attrs(styles)) {
+                    seed(el)
+                }
+            }
+            // Only selectors read the form state.
+            Mark::Ui { .. } | Mark::Container { .. } => {}
+            Mark::Image { el } => seed(el),
+        }
+    }
+    for &n in moved {
+        seed(n);
+        // Its `::before` and `::after` nodes are no children of it: the walk up and the marks of the tree do not name them.
+        (0..2).filter_map(|which| doc.pseudo(n, which)).for_each(&mut seed);
+    }
+    dirty
+}
+
 /// The element and its ancestors, for each of `:hover`, `:active` and focus.
 pub(crate) fn chains(doc: &Document) -> [Vec<NodeId>; 3] {
     let u = doc.user();
@@ -1428,72 +1493,15 @@ impl<E: Eng> Browser<E> {
             let Some(changed) = dom.restyle_frame(it, &mut f.styles, builds, &marks, &old, &new)? else { return Ok(None) };
             f.since = Some((builds, new));
             let doc = dom.doc.borrow();
-            // The boxes that layout must lay out again: the changed ones and all their ancestors.
-            let mut dirty: Vec<bool> = Vec::new();
-            let shadowed = doc.has_shadow_roots();
-            // Does a `content` read attributes? Asked once, and only when a quiet attribute changed.
-            let mut reads = None;
-            let mut seed = |n: NodeId| {
-                if dirty.is_empty() {
-                    dirty.resize(doc.len(), false);
-                }
-                let mut cur = Some(n);
-                while let Some(c) = cur.filter(|c| !dirty[c.index()]) {
-                    dirty[c.index()] = true;
-                    cur = doc.parent(c);
-                }
-                if shadowed {
-                    // The boxes are in the flat tree: up through the slot that takes a node, and from a shadow root to its host. The walk
-                    // above stops at a shadow root, so this one goes on past nodes that are dirty already.
-                    let mut cur = Some(n);
-                    while let Some(c) = cur {
-                        dirty[c.index()] = true;
-                        cur = doc.flat_parent(c).or_else(|| doc.parent(c).and_then(|p| doc.shadow_host(p)));
-                    }
-                }
-            };
-            for m in &marks {
-                if let Some(host) = bare_css::cascade::slot_host(&doc, *m) {
-                    // The nodes that the slots take move: their old boxes are anywhere in the host.
-                    let mut all = vec![host];
-                    while let Some(n) = all.pop() {
-                        seed(n);
-                        all.extend(doc.children(n));
-                        all.extend(doc.shadow_root(n).into_iter().flat_map(|r| doc.children(r)));
-                    }
-                }
-                match *m {
-                    // A node that moved inside its parent is laid out again too.
-                    Mark::Link { parent, node } => {
-                        seed(node);
-                        seed(parent);
-                    }
-                    Mark::Unlink { parent, .. } => seed(parent),
-                    Mark::Text { node } => seed(node),
-                    // A quiet attribute (`Document::quiet_attr`) reaches layout only through the styles, and `change_of` below sees those. The
-                    // `id` of an element can name a target of an SVG reference. A `content: attr()` reads any attribute in the layout itself.
-                    Mark::Attr { el, name, .. } => {
-                        let quiet = doc.quiet_attr(el, name) && (name != bare_html::dom::Atom::ID || !doc.has_foreign());
-                        if !quiet || *reads.get_or_insert_with(|| bare_css::generated::reads_attrs(&f.styles)) {
-                            seed(el)
-                        }
-                    }
-                    // Only selectors read the form state.
-                    Mark::Ui { .. } | Mark::Container { .. } => {}
-                    Mark::Image { el } => seed(el),
-                }
-            }
             let mut out = Change::Same;
+            let mut moved = Vec::new();
             for &(n, old) in &changed {
                 match f.styles.change_of(old, n) {
-                    Change::Layout => {
-                        seed(n);
-                        // Its `::before` and `::after` nodes are no children of it: the walk up and the marks of the tree do not name them.
-                        (0..2).filter_map(|which| doc.pseudo(n, which)).for_each(&mut seed);
-                    }
+                    Change::Layout => moved.push(n),
                     c => out = out.max(c),
                 }
             }
+            let dirty = dirty_boxes(&doc, &f.styles, &marks, &moved);
             if dirty.is_empty() {
                 drop(doc);
                 // The `::before` and `::after` styles can have new numbers, and no layout runs to give them to their nodes.

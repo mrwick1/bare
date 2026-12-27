@@ -614,7 +614,7 @@ impl Session {
         let _context = bare_observe::process::enter(bare_observe::Ids { session: self.observe_id, ..Default::default() });
         let limit = self.timeout;
         self.with_refs(move |p, _| {
-            let _ = p.wait_load(Duration::from_secs(10));
+            let _ = p.wait_load_call(Duration::from_secs(10));
             let before = p.url();
             let b = p.browser().ok_or("no document")?;
             // The forms to try in order. A form that does not parse runs nothing, so the next form runs the code once.
@@ -1184,6 +1184,64 @@ impl Session {
         drop(self.host);
         self.rep.ms = (self.start.elapsed() - drained).as_secs_f64() * 1000.0;
         self.rep
+    }
+}
+
+impl Session {
+    /// Close the page in the background: the caller keeps the `Closing` and calls its `tick` while it does other work. It ends as `finish` does
+    /// (up to `END_LOAD_WAIT` for `load`, `hide`, up to 2 s for the requests of its handlers), but never blocks. `Err(self)`: the work of `finish` stays in
+    /// `finish` for a page in a window (its own thread), and for a benchmark (a tape, or the virtual clock), which counts that work.
+    pub fn close_later(self) -> Result<Closing, Session> {
+        if !matches!(self.host, Host::Local(_)) || bare_net::replay::Tape::from_env().is_some() || bare_net::vclock::on() {
+            return Err(self);
+        }
+        Ok(Closing { end: Instant::now() + END_LOAD_WAIT, hide: None, s: self })
+    }
+}
+
+/// A session that closes in the background (`Session::close_later`). Its profile saves when it drops, as after `finish`.
+pub struct Closing {
+    s: Session,
+    /// When the wait for `load` ends.
+    end: Instant,
+    /// Set when the page was hidden: the start of the wait for the requests of the handlers (`Page::hide_start`). `Some(None)`: nothing to wait for.
+    hide: Option<Option<(Instant, Instant)>>,
+}
+
+impl Closing {
+    /// Run the work that is due. Gives when to call again, or `None` when the page is closed: drop `self` then.
+    pub fn tick(&mut self) -> Option<Instant> {
+        let _context = bare_observe::process::enter(bare_observe::Ids { session: self.s.observe_id, ..Default::default() });
+        let Host::Local(p) = &mut self.s.host else { return None };
+        let wait = match self.hide {
+            Some(w) => w,
+            None => match p.load_step(self.end) {
+                Err(None) => return Some(Instant::now()),
+                Err(Some(next)) => return Some(next),
+                Ok(_) => *self.hide.insert(p.hide_start()),
+            },
+        };
+        if !p.hide_waits(wait?, Duration::from_secs(2)) {
+            return None;
+        }
+        let now = Instant::now();
+        let (ran, next) = p.tick();
+        if ran { Some(now) } else { next.map(|n| n.min(now + Duration::from_millis(5))) }
+    }
+
+    /// Stop the wait for `load`: the page is hidden at the next `tick`. For a process that ends: nobody reads what a late script does, but
+    /// the beacons of the page must still go out.
+    pub fn hurry(&mut self) {
+        self.end = Instant::now();
+    }
+
+    /// Close now: the rest of the waits, up to their bounds, on this thread.
+    pub fn finish(mut self) {
+        while let Some(at) = self.tick() {
+            if let Host::Local(p) = &mut self.s.host {
+                p.nap(Some(at), Duration::ZERO, Duration::from_millis(5));
+            }
+        }
     }
 }
 
@@ -2045,7 +2103,7 @@ impl Report {
             .iter()
             .map(|(line, r)| {
                 format!(
-                    "{{\"line\":{line},\"url\":{},\"status\":{},\"bytes\":{},\"ms\":{:.1},\"at_ms\":{:.1},\"phases_ms\":[{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}],\"reused\":{},\"h2\":{}{}}}",
+                    "{{\"line\":{line},\"url\":{},\"status\":{},\"bytes\":{},\"ms\":{:.1},\"at_ms\":{:.1},\"phases_ms\":[{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}],\"reused\":{},\"h2\":{}{}{}}}",
                     s(&r.url),
                     r.status,
                     r.bytes,
@@ -2059,6 +2117,7 @@ impl Report {
                     r.body as f64 / 1000.0,
                     r.reused,
                     r.h2,
+                    if r.cached { ",\"cached\":true" } else { "" },
                     r.error.as_ref().map_or(String::new(), |e| format!(",\"error\":{}", s(e)))
                 )
             })

@@ -371,6 +371,8 @@ struct Breaker<'c, 'a, const WRAPS: bool> {
     avail: f32,
     /// Floats that did not fit on the line where they are in the source. They go at the top of the next line.
     deferred: Vec<(NodeId, bool, Atomic)>,
+    /// The list items in the inline boxes that are open: the parent, and the number of its next one.
+    lists: Vec<(NodeId, crate::boxes::Counter)>,
     /// Out-of-flow boxes that were blocks before: their static position is at the start of the next line.
     statics: Vec<NodeId>,
     /// The static positions on this line of out-of-flow boxes that were inline: `text-align` moves them with the line.
@@ -571,7 +573,7 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         bfc,
         left: 0.0,
         avail: width,
-        deferred: Vec::new(),
+        lists: Vec::new(), deferred: Vec::new(),
         statics: Vec::new(),
         line_statics: Vec::new(),
     };
@@ -1600,7 +1602,8 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                     for f in &mut fragments {
                         f.end += base;
                     }
-                    let (rx, ry) = moved(self.cx, self.block, tree.box_parent(fragments[0].node).expect("an inline-block has a parent"));
+                    // A marker is of the block itself: no inline box around it moves it.
+                    let (rx, ry) = if fragments[0].node == self.block { (0.0, 0.0) } else { moved(self.cx, self.block, tree.box_parent(fragments[0].node).expect("an inline-block has a parent")) };
                     fragments[0].rect.x = dx + x + margin_left + rx;
                     fragments[0].rect.y = y + at_root(root) - shift - b + margin_top + ry;
                     self.cx.out.append(&mut fragments);
@@ -1623,11 +1626,28 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         self.count += 1;
     }
 
+    /// The number of a list item inside an inline box. The items of one parent come in order.
+    #[cold]
+    #[inline(never)]
+    fn number(&mut self, item: NodeId) {
+        let tree = self.cx.tree;
+        let parent = tree.box_parent(item).expect("a list item has a parent");
+        match self.lists.iter().rposition(|l| l.0 == parent) {
+            Some(i) => self.lists.truncate(i + 1),
+            None => self.lists.push((parent, tree.counter(parent))),
+        }
+        let counter = &mut self.lists.last_mut().expect("just added").1;
+        self.cx.number = tree.list_number(counter, item);
+    }
+
     /// A block inside an inline box: it goes under the line before, as wide as the lines, and the next line goes under it.
     /// (CSS 2.1 splits the inline box in two around it. Chrome since 2022 keeps the block in the line content, as here.)
     fn block_in_inline(&mut self, node: NodeId) {
         if self.cx.depth >= MAX_DEPTH {
             return;
+        }
+        if self.cx.tree.kind(node) == Kind::ListItem {
+            self.number(node);
         }
         let from = self.cx.out.len();
         self.cx.depth += 1;
@@ -1673,8 +1693,8 @@ fn atomic(cx: &mut Cx, node: NodeId, cb: f32, height: Option<f32>) -> Atomic {
     // Lay it out on its own list, so that its fragments can go in after the inline boxes of the line.
     let list = cx.spare.pop().unwrap_or_default();
     let saved = std::mem::replace(&mut cx.out, list);
-    let marker = cx.marker.take();
-    // A marker of a list item around this inline-block goes on the line, not inside the inline-block.
+    // A marker of a list item around this inline-block goes on the line, not inside the inline-block, and it keeps its number.
+    let (marker, number) = (cx.marker.take(), cx.number);
     let done = if cx.depth < MAX_DEPTH {
         cx.depth += 1;
         let done = block::sized(cx, node, Space { width: cb, height }, Some((width, ml, mr)), None, Pos::default());
@@ -1683,7 +1703,7 @@ fn atomic(cx: &mut Cx, node: NodeId, cb: f32, height: Option<f32>) -> Atomic {
     } else {
         block::sized(cx, node, Space { width: 0.0, height: Some(0.0) }, Some((0.0, 0.0, 0.0)), None, Pos::default())
     };
-    cx.marker = marker;
+    (cx.marker, cx.number) = (marker, number);
     let fragments = std::mem::replace(&mut cx.out, saved);
     let h = done.margin_top + done.height + done.margin_bottom;
     // The baseline is the last line inside. With no line, or in a scroll container, the bottom of the margin box (CSS 2.1,

@@ -101,6 +101,19 @@ pub struct Waiting {
 /// The step budget of one task of a live page (`EvalLimits::default()` gives 100M).
 const LIVE_TASK_STEPS: u64 = 500_000_000;
 
+/// What the driver's `settle` remembers about the document `doc`, so that a wait is paid once: a request that had its wait, and a timer
+/// loop that had its wait. `acts` counts the driver's actions on the page.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Patience {
+    pub doc: usize,
+    pub acts: u64,
+    /// The start of the last settle that waited out its limit for requests: a request queued before it had its wait. The settle after it
+    /// still waits for a request that is younger than 5 s.
+    pub fetches: Option<Instant>,
+    /// The state (`acts`, timers, ports) at the end of the last settle that waited out its limit for timers.
+    pub looped: Option<(u64, usize, usize)>,
+}
+
 pub struct Page {
     pub(crate) source: Source,
     pub(crate) frame: Option<Frame>,
@@ -164,6 +177,8 @@ pub struct Page {
     pub quiet: bool,
     /// A driver action may target an element with `aria-disabled="true"` (`force`); a disabled control is still refused.
     pub force_aria: bool,
+    /// What the driver's `settle` remembers between two calls.
+    pub patience: Patience,
     /// The hook of `wake_on_done`: a wake tells the loop that a job ended.
     woken: Option<bare_net::parallel::EndHook>,
     /// `bare_net::parallel::ends` when the last `tick` began: a wait after the tick ends at once if a job ended since.
@@ -397,6 +412,7 @@ impl Page {
             band: IRect { x0: 0, y0: 0, x1: 0, y1: 0 },
             ext: (false, Vec::new()),
             epoch: 0,
+            patience: Patience::default(),
             last_hit: None,
             check_frames: std::env::var_os("BARE_CHECK_FRAMES").is_some_and(|v| v == "1"),
             whole: 4096,
@@ -606,26 +622,43 @@ impl Page {
     pub fn wait_load(&mut self, limit: Duration) -> Result<(), String> {
         let end = bare_net::vclock::instant() + limit;
         loop {
-            let loaded = match &mut self.source {
-                Source::Session(s) => s.loading().is_none() && s.browser().is_some_and(|b| b.loaded()),
-                Source::Browser(_) => true,
-            };
-            if loaded {
-                return Ok(());
+            match self.load_step(end) {
+                Ok(done) => return done,
+                Err(Some(next)) => self.nap(Some(next), Duration::ZERO, Duration::MAX),
+                Err(None) => {}
             }
-            let (ran, next) = self.tick();
-            if ran {
-                // A page that always has work (a due timer, a turn that waits for a script) must still end at the limit.
-                if bare_net::vclock::instant() >= end {
-                    return Err("the time limit passed before load".into());
-                }
-                continue;
-            }
-            let Some(next) = next.filter(|&n| n < end) else {
-                return Err(if bare_net::vclock::instant() < end && next.is_none() { self.no_document() } else { "the time limit passed before load".into() });
-            };
-            self.nap(Some(next), Duration::ZERO, Duration::MAX);
         }
+    }
+
+    /// One turn of `wait_load` that does not sleep. `Ok`: the wait is over, with its result. `Err(Some(t))`: nothing is due before `t`.
+    /// `Err(None)`: a task ran, so call again at once. A caller that has other work (`Closing`) sleeps for itself.
+    pub fn load_step(&mut self, end: Instant) -> Result<Result<(), String>, Option<Instant>> {
+        let loaded = match &mut self.source {
+            Source::Session(s) => s.loading().is_none() && s.browser().is_some_and(|b| b.loaded()),
+            Source::Browser(_) => true,
+        };
+        if loaded {
+            return Ok(Ok(()));
+        }
+        let (ran, next) = self.tick();
+        if ran {
+            // A page that always has work (a due timer, a turn that waits for a script) must still end at the limit.
+            return if bare_net::vclock::instant() >= end { Ok(Err("the time limit passed before load".into())) } else { Err(None) };
+        }
+        match next.filter(|&n| n < end) {
+            Some(next) => Err(Some(next)),
+            None => Ok(Err(if bare_net::vclock::instant() < end && next.is_none() { self.no_document() } else { "the time limit passed before load".into() })),
+        }
+    }
+
+    /// `wait_load` for a call of an agent. A document gets `limit` of waiting in all, counted from the time it came in, and not `limit` for each
+    /// call: a frame that never answers holds `load` for good, and each call waited the whole `limit` again. A document on its way gets all of `limit`.
+    pub fn wait_load_call(&mut self, limit: Duration) -> Result<(), String> {
+        let age = match &self.source {
+            Source::Session(s) if s.loading().is_none() => s.document_age().unwrap_or_default(),
+            _ => Duration::ZERO,
+        };
+        self.wait_load(limit.saturating_sub(age))
     }
 
     /// Is a document on its way, or in but not shown yet? A live session loads it in the ticks after `open` and `navigate`.
@@ -872,17 +905,25 @@ impl Page {
     /// are done, for at most `limit`. Chrome lets a `keepalive` request or a beacon outlive the document; bare waits for every request
     /// made in the handlers, since its queue does not keep the `keepalive` flag. A page that is stopped or still loading closes at once.
     pub fn hide(&mut self, limit: Duration) {
-        let (t, v) = (Instant::now(), bare_net::vclock::instant());
-        if self.browser().is_none_or(|b| b.hide().is_err()) {
-            return;
-        }
-        while bare_net::vclock::since(v) < limit && self.browser().is_some_and(|b| b.pending_jobs() > 0 || b.fetches_since(t) > 0) {
+        let Some(wait) = self.hide_start() else { return };
+        while self.hide_waits(wait, limit) {
             let (ran, next) = self.tick();
             if !ran {
                 let Some(next) = next else { return };
                 self.nap(Some(next), Duration::ZERO, Duration::from_millis(5));
             }
         }
+    }
+
+    /// The first half of `hide`: fire the events. Gives the time (real, page) to measure the wait from, or `None` when there is nothing to wait for.
+    pub fn hide_start(&mut self) -> Option<(Instant, Instant)> {
+        let t = (Instant::now(), bare_net::vclock::instant());
+        self.browser().is_some_and(|b| b.hide().is_ok()).then_some(t)
+    }
+
+    /// Does `hide` still wait: a job or a request of the handlers is not done, and `limit` has not passed since `wait` (`hide_start`).
+    pub fn hide_waits(&mut self, wait: (Instant, Instant), limit: Duration) -> bool {
+        bare_net::vclock::since(wait.1) < limit && self.browser().is_some_and(|b| b.pending_jobs() > 0 || b.fetches_since(wait.0) > 0)
     }
 
     /// Wait for the page to change. The caller got `next` from `tick`: the time of the next task, or `None`. Sleep until `next` (at most `cap`), or
