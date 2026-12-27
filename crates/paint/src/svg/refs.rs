@@ -83,7 +83,7 @@ impl<'a> On<'a> {
             view = (1.0, 1.0);
         }
         if let Some(t) = get("gradientTransform").and_then(transform) {
-            map = map.then(t);
+            map = map.after(t);
         }
         let of = |name: &str, base: f32, start: f32| get(name).and_then(|v| super::look::Given::Text(v).len(base)).unwrap_or(start * base);
         let field = if self.doc.element_name(top) == "linearGradient" {

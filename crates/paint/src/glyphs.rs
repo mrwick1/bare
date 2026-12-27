@@ -18,12 +18,12 @@
 //! each (glyph, size, quarter pixel) is filled once into a coverage mask, and every use is a blit of the mask.
 //! Chrome (Skia) keeps a glyph cache with subpixel positions in the same way.
 //!
-//! A mask holds the numbers that Chrome gets with no hinting and gray smoothing: `Glyphs::fill` rounds the points as FreeType does,
+//! A mask holds the numbers that Chrome gets with no hinting and gray smoothing: `bare_layout::outline` rounds the points as FreeType does,
 //! `analytic` fills them as Skia does, and `contrast` is the last step of Skia.
 
 use crate::analytic::{self, Seg};
-use crate::glyf::Part;
 use ab_glyph::{Font as _, FontRef, GlyphId, OutlineCurve};
+use bare_layout::outline::{self, PathSink};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -84,6 +84,8 @@ pub struct Entry {
 struct Face {
     data: &'static [u8],
     font: FontRef<'static>,
+    /// The outlines, read for the first letter that is drawn.
+    shapes: std::sync::OnceLock<outline::Font>,
     /// The glyph of each ASCII letter, so the common case needs no search in the font's character table.
     ascii: [u16; 128],
 }
@@ -95,7 +97,11 @@ impl Face {
         for (c, id) in ascii.iter_mut().enumerate() {
             *id = font.glyph_id(c as u8 as char).0;
         }
-        Face { data, font, ascii }
+        Face { data, font, shapes: Default::default(), ascii }
+    }
+
+    fn shapes(&self) -> &outline::Font {
+        self.shapes.get_or_init(|| outline::built_in(self.data).expect("the built-in font is a valid TrueType file"))
     }
 }
 
@@ -280,15 +286,11 @@ impl Glyphs {
         };
         let at = self.masks.len() as u32;
         let none = Entry { at, w: 0, h: 0, left: 0, top: 0 };
+        let mut pen = Pen::new(sub as f32 / SUBPIXELS, self.slant != 0);
+        outline::draw(face.shapes(), id, bare_layout::font::cut(size), &mut pen);
+        let mut segs = pen.segs;
         // A space has no outline.
-        let Some(outline) = face.font.outline(GlyphId(id)) else { return none };
-        let k = bare_layout::font::cut(size) / face.font.units_per_em().unwrap_or(1000.0);
-        let lean = if self.slant == 0 { 0.0 } else { LEAN };
-        let dx = sub as f32 / SUBPIXELS;
-        let mut segs = rounded(&outline.curves, (face.data, 0), id, k, false);
-        // A slanted letter leans after the points are rounded: its points are not on the 1/64 grid.
-        segs.iter_mut().for_each(|s| s.each(|p| p.0 += dx - p.1 * lean));
-        let Some([x0, y0, x1, y1]) = analytic::bounds(&segs) else { return none };
+        let Some([x0, y0, x1, y1]) = analytic::bounds(segs.iter().copied()) else { return none };
         // A glyph of 10,000 px (the biggest font size) would make a mask of 100 MB: draw nothing at that size.
         let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
         if w > analytic::MAX_SIDE || h > analytic::MAX_SIDE || w * h > 1 << 20 {
@@ -317,28 +319,21 @@ impl Glyphs {
         let masks = &mut self.masks;
         let pictures = &mut self.pictures;
         bare_layout::web::instance_of(n, |inst, bytes| {
-            use ab_glyph::VariableFont;
-            let Ok(mut font) = FontRef::try_from_slice_and_index(bytes, inst.index) else { return empty };
-            for (tag, v) in &inst.coords {
-                font.set_variation(tag, *v);
-            }
-            let Some(upem) = font.units_per_em() else { return empty };
-            let Some(outline) = font.outline(GlyphId(id)) else {
-                let Some(p) = crate::emoji::picture(&font, id, size * inst.adjust, sub as f32 / SUBPIXELS) else { return empty };
+            let mut pen = Pen::new(sub as f32 / SUBPIXELS, slant);
+            inst.tables.draw(id, bare_layout::font::cut(size) * inst.adjust, &mut pen);
+            let mut segs = pen.segs;
+            if segs.is_empty() {
+                let picture = FontRef::try_from_slice_and_index(bytes, inst.index).ok().and_then(|font| crate::emoji::picture(&font, id, size * inst.adjust, sub as f32 / SUBPIXELS));
+                let Some(p) = picture else { return empty };
                 // Its bytes count for the limit of the cache.
                 masks.resize(masks.len() + p.px.len() * 4, 0);
                 pictures.push(p);
                 return Entry { at: pictures.len() as u32 - 1, w: 0, h: 1, left: 0, top: 0 };
-            };
-            let k = bare_layout::font::cut(size) * inst.adjust / upem;
-            let mut segs = rounded(&outline.curves, (bytes, inst.index), id, k, !inst.coords.is_empty());
-            let lean = if slant { LEAN } else { 0.0 };
-            let dx = sub as f32 / SUBPIXELS;
-            segs.iter_mut().for_each(|s| s.each(|p| *p = (p.0 + dx - p.1 * lean, p.1)));
+            }
             if bold {
                 heavier(&mut segs, size);
             }
-            let Some([x0, y0, x1, y1]) = analytic::bounds(&segs) else { return empty };
+            let Some([x0, y0, x1, y1]) = analytic::bounds(segs.iter().copied()) else { return empty };
             let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
             if w > analytic::MAX_SIDE || h > analytic::MAX_SIDE || w * h > 1 << 20 {
                 return empty;
@@ -405,73 +400,52 @@ fn heavier(segs: &mut Vec<Seg>, size: f32) {
     segs.extend(line);
 }
 
-/// The curves of a glyph at `k` pixels for a font unit, with y down. Chrome gets a point from FreeType in 1/64 pixel. The end of a curve that is
-/// halfway between two control points is not in the font file: it is halfway between the rounded ones. The file comes with the number of the
-/// face in it. `varied`: the axes of the font moved the points. FreeType then keeps them in 1/64 font unit, and rounds twice more when it scales them
-/// (`TT_Process_Simple_Glyph`).
-fn rounded(curves: &[OutlineCurve], (file, face): (&[u8], u32), id: u16, k: f32, varied: bool) -> Vec<Seg> {
-    // `ab_glyph` ends each contour with a line, also when it is closed already. It would hide that the last curve meets the first one.
-    let curves: Vec<OutlineCurve> = curves.iter().filter(|c| !matches!(c, OutlineCurve::Line(a, b) if a == b)).cloned().collect();
-    let mut real = Vec::new();
-    crate::glyf::real_points(file, face, id, k * 64.0, Part::default(), 0, &mut real);
-    let is = |p: ab_glyph::Point| real.iter().find(|r| r.0 == (p.x as i32, p.y as i32));
-    // The part that each contour is in, from its first point that is in the file.
-    let mut parts = vec![Part::default(); curves.len()];
-    if real.iter().any(|r| r.1 != Part::default()) {
-        let mut from = 0;
-        for i in 0..curves.len() {
-            if curves.get(i + 1).is_none_or(|next| next.start() != curves[i].end()) {
-                let part = curves[from..=i].iter().find_map(|c| is(c.start())).map_or(Part::default(), |r| r.1);
-                parts[from..=i].fill(part);
-                from = i + 1;
-            }
-        }
-    }
-    let scale = |v: f32| if varied { ((((v * 64.0).round() * k * 64.0).round() + 32.0) / 64.0).floor() } else { (v * k * 64.0).round() };
-    // The numbers of a point that was moved are not whole, so the middle of two is not exact.
-    let near = if varied { 1.0 / 64.0 } else { 0.0 };
-    let to = |p: ab_glyph::Point, Part { at, moved }: Part| {
-        let (x, y) = (scale(p.x - at.0 as f32) + moved.0, scale(p.y - at.1 as f32) + moved.1);
-        (x / 64.0, -y / 64.0)
-    };
-    let mut segs: Vec<Seg> = curves.iter().zip(&parts).map(|(c, &part)| {
-        let to = |p| to(p, part);
-        match *c {
-            OutlineCurve::Line(a, b) => Seg::Line(to(a), to(b)),
-            OutlineCurve::Quad(a, b, c) => Seg::Quad(to(a), to(b), to(c)),
-            OutlineCurve::Cubic(a, b, c, d) => Seg::Cubic(to(a), to(b), to(c), to(d)),
-        }
-    }).collect();
-    // `first`: the first curve of the contour. The last curve of the contour meets it.
-    let mut first = 0;
-    for i in 0..segs.len() {
-        let mut next = i + 1;
-        if next == segs.len() || curves[i].end() != curves[next].start() {
-            next = std::mem::replace(&mut first, next);
-        }
-        let (OutlineCurve::Quad(_, b, c), OutlineCurve::Quad(d, e, _)) = (&curves[i], &curves[next]) else { continue };
-        if c == d && (b.x + e.x - 2.0 * c.x).abs() <= near && (b.y + e.y - 2.0 * c.y).abs() <= near && is(*c).is_none() {
-            let (p, q) = (to(*b, parts[i]), to(*e, parts[next]));
-            let mid = (((p.0 + q.0) * 32.0).trunc() / 64.0, ((p.1 + q.1) * 32.0).trunc() / 64.0);
-            if let Seg::Quad(.., end) = &mut segs[i] { *end = mid; }
-            if let Seg::Quad(start, ..) = &mut segs[next] { *start = mid; }
-        }
-    }
-    segs
+/// The curves of a glyph, with y down: moved right by `dx`, and leaned after that.
+struct Pen {
+    segs: Vec<Seg>,
+    dx: f32,
+    lean: f32,
+    /// The first and the last point of the contour.
+    first: (f32, f32),
+    last: (f32, f32),
 }
 
-/// The two ends of a curve.
-trait Ends {
-    fn start(&self) -> ab_glyph::Point;
-    fn end(&self) -> ab_glyph::Point;
+impl Pen {
+    fn new(dx: f32, slant: bool) -> Pen {
+        Pen { segs: Vec::new(), dx, lean: if slant { LEAN } else { 0.0 }, first: (0.0, 0.0), last: (0.0, 0.0) }
+    }
+
+    fn to(&self, x: f32, y: f32) -> (f32, f32) {
+        (x + self.dx + y * self.lean, -y)
+    }
 }
 
-impl Ends for OutlineCurve {
-    fn start(&self) -> ab_glyph::Point {
-        match *self { OutlineCurve::Line(a, _) | OutlineCurve::Quad(a, ..) | OutlineCurve::Cubic(a, ..) => a }
+impl PathSink for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.first = self.to(x, y);
+        self.last = self.first;
     }
-    fn end(&self) -> ab_glyph::Point {
-        match *self { OutlineCurve::Line(_, b) | OutlineCurve::Quad(_, _, b) | OutlineCurve::Cubic(_, _, _, b) => b }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let p = self.to(x, y);
+        if p != self.last {
+            self.segs.push(Seg::Line(self.last, p));
+            self.last = p;
+        }
+    }
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        let p = self.to(x, y);
+        self.segs.push(Seg::Quad(self.last, self.to(cx, cy), p));
+        self.last = p;
+    }
+    fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+        let p = self.to(x, y);
+        self.segs.push(Seg::Cubic(self.last, self.to(ax, ay), self.to(bx, by), p));
+        self.last = p;
+    }
+    fn close(&mut self) {
+        if self.last != self.first {
+            self.segs.push(Seg::Line(self.last, self.first));
+        }
     }
 }
 
@@ -738,7 +712,3 @@ mod tests {
         assert_ne!(g.glyph(F::MonoBold, '\u{2713}').1, 0);
     }
 }
-
-#[cfg(test)]
-#[path = "glyphs_varied_tests.rs"]
-mod varied_tests;

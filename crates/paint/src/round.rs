@@ -39,15 +39,17 @@ struct Key {
     small: bool,
     soft: bool,
     /// The rows of a ring, 64 at most when its mask has fewer: more change nothing (`Whole::h`).
-    rows: i32,
+    rows: usize,
     /// The part of a pixel that the shape is moved by.
     by: (f32, f32),
     /// A ring of 1 px: its lines (`thin`). The place on the page changes some of them by 1/64 px.
     lines: Vec<hair::Line>,
-    /// The outline of a shape, and of a hole that does not make it a stroke. The place on the page changes the last bits of its curves.
+    /// The outline of a shape, and of a hole that does not make it a line of 1 px. The place on the page changes the last bits of its curves.
     segs: Vec<Seg>,
     /// `Whole::gap` of a ring. A line of an outline seldom goes over more columns than this in one row, and rings of other widths can use the mask.
     gap: (i32, i32),
+    /// The corners at the left are in another raster tile than those at the right (`halves`): the first column that is.
+    split: Option<usize>,
     /// `Whole::ends`: the shape starts where the page starts, or it is a clip.
     ends: (bool, bool),
 }
@@ -135,7 +137,7 @@ impl Round {
         if mw <= 0 || mh <= 0 || mw as usize > analytic::MAX_SIDE || mh as usize > analytic::MAX_SIDE || mw as usize * mh as usize > MAX {
             return None;
         }
-        let small = !soft && analytic::is_small(w as usize, h as usize);
+        let mut small = !soft && analytic::is_small(w as usize, h as usize);
         let hole = hole.map(|i| (IRect { x0: i.r.x0 - r.x0, y0: i.r.y0 - r.y0, x1: i.r.x1 - r.x0 - cut_x, y1: i.r.y1 - r.y0 - cut_y }, i.rad));
         let lines = match &hole {
             Some((i, q)) if i.x0 == 1 && s.under == [0.0; 4] && is_stroke(&rad, *i, q, (mw - more.0, mh - more.1)) => {
@@ -146,7 +148,7 @@ impl Round {
         };
         let (iw, ih) = (mw - more.0, mh - more.1);
         let (own, inside) = drawn(s.under, &rad, [part.0, part.1, iw as f32 + part.0, ih as f32 + part.1]);
-        let mut segs = Vec::new();
+        let (mut segs, mut points, mut rows) = (Vec::new(), 0, h as usize);
         let (x, y) = (r.x0 + by.0.floor() as i32 + nest.x, r.y0 + by.1.floor() as i32 + nest.y);
         // From the mask to the raster tile that the corner starts in, and does the shape go out of that tile?
         let to = |zero: i32, size: i32, cut: i32, side: f32| {
@@ -166,9 +168,54 @@ impl Round {
                 outline_at(&mut segs, own, &inside, false, place);
                 outline_at(&mut segs, [i.x0 as f32 + part.0, i.y0 as f32 + part.1, i.x1 as f32 + part.0, i.y1 as f32 + part.1], q, false, place);
             }
+            Some((i, _)) if i.x0 > 1 && inside != [0.0; 8] => {
+                // Skia makes the outline of a line at its place on the page, and then moves it into the raster tile.
+                let (px, py, half) = (x as f32 + part.0, y as f32 + part.1, i.x0 as f32 / 2.0);
+                let (own, q) = drawn(s.under, &rad, [px, py, px + (w - more.0) as f32, py + (h - more.1) as f32]);
+                let mut all = Vec::with_capacity(24);
+                sides(&mut all, [own[0] + half, own[1] + half, own[2] - half, own[3] - half], &q.map(|v| (v - half).max(0.0)), half);
+                points = analytic::points(&all);
+                // A curve can end a bit out of the box, and Skia takes the box of the points.
+                let zero = (nest.tile(x) as f32, nest.tile(y) as f32);
+                let around = analytic::bounds(all.iter().map(|s| {
+                    let mut s = *s;
+                    s.each(|p| *p = (p.0 - zero.0, p.1 - zero.1));
+                    s
+                }));
+                if let Some([x0, y0, x1, y1]) = around {
+                    rows = (y1 - y0) as usize;
+                    small &= analytic::is_small((x1 - x0) as usize, rows);
+                }
+                let (mid_x, mid_y) = ((x + left) as f32 + 0.5, (y + top) as f32 + 0.5);
+                segs.reserve(all.len());
+                for s in all {
+                    let (a, b) = (s.start(), s.end());
+                    let far = |p: Pt| (if p.0 > mid_x { cut_x } else { 0 }, if p.1 > mid_y { cut_y } else { 0 });
+                    let near = (a.0.min(b.0), a.1.min(b.1));
+                    let ((dx, across), (dy, down)) = (to(x, w, 0, near.0 - x as f32), to(y, h, 0, near.1 - y as f32));
+                    // The tile, and what the mask leaves out before the point.
+                    let tile = (x as f32 - dx, y as f32 - dy);
+                    let local = |p: Pt| (p.0 - tile.0, p.1 - tile.1);
+                    match s {
+                        Seg::Quad(a, c, b) => {
+                            let cut = far(near);
+                            settle(&mut segs, [a, c, b].map(local), (dx + cut.0 as f32, dy + cut.1 as f32), across || down);
+                        }
+                        _ => {
+                            let on = |p: Pt| (whole(local(p).0, dx + far(p).0 as f32), whole(local(p).1, dy + far(p).1 as f32));
+                            segs.push(Seg::Line(on(a), on(b)));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
-        let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, soft, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 }, by: part, lines, segs, gap: if hole.is_some() { (left, cut_x.min(64)) } else { (0, 0) }, ends: (x == 0 || into == Onto::Clip, into == Onto::Clip) };
+        let last = nest.tile(x + w - 1);
+        let split = (!segs.is_empty() && nest.tile(x) != last).then(|| {
+            let first = last + 1 - x;
+            if first <= left { first } else { (left + 1).max(first - cut_x) }.min(mw) as usize
+        });
+        let key = Key { split, outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, soft, rows: if hole.is_some() { rows.min(mh.max(64) as usize) } else { 0 }, by: part, lines, segs, gap: if hole.is_some() { (left, cut_x.min(64)) } else { (0, 0) }, ends: (x == 0 || into == Onto::Clip, into == Onto::Clip) };
         let (mask, alone) = MASKS.with_borrow_mut(|m| {
             if let Some(k) = m.iter().position(|e| e.0 == key) {
                 m[..=k].rotate_right(1);
@@ -186,10 +233,11 @@ impl Round {
                     let half = side / 2.0;
                     crate::edges::frame([own[0] + half, own[1] + half, own[2] - half, own[3] - half], (side, side), &mut mask, mw as usize);
                 }
-                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, (&mut mask, &mut dots), mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0, ends: key.ends, soft, at: (0.0, 0.0), gap: key.gap }),
-                None => analytic::fill_layers(&key.segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: true, evenodd: false, points: 0, ends: key.ends, soft, at: (0.0, 0.0), gap: key.gap }, Some(&mut dots)),
-                Some(_) => {
-                    analytic::fill_layers(&key.segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: false, evenodd: true, points: 0, ends: key.ends, soft, at: (0.0, 0.0), gap: key.gap }, Some(&mut dots));
+                Some((i, q)) if i.x0 == 1 && is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, (&mut mask, &mut dots), mw as usize),
+                _ => {
+                    let line = hole.as_ref().is_some_and(|(i, q)| is_stroke(&rad, *i, q, (iw, ih)));
+                    let whole = Whole { h: rows, small, convex: hole.is_none(), evenodd: hole.is_some() && !line, points, ends: key.ends, soft, at: (0.0, 0.0), gap: key.gap };
+                    if let Some(first) = split { halves(&key.segs, &mut mask, (mw as usize, mh as usize), (left as usize, first), whole, &mut dots) } else { analytic::fill_layers(&key.segs, &mut mask, mw as usize, mh as usize, whole, Some(&mut dots)) }
                 }
             }
             let alone = (!dots.is_empty()).then(|| {
@@ -249,7 +297,7 @@ pub fn circle(d: i32) -> (Vec<u8>, usize) {
     let mut mask = vec![0u8; (side * side) as usize];
     let side = side as usize;
     let mut dots = Vec::new();
-    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, (&mut mask, &mut dots), side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false, points: 0, ends: (false, false), soft: false, at: (0.0, 0.0), gap: (0, 0) });
+    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], (&mut mask, &mut dots), side);
     dots.iter().for_each(|d| mask[d.at] = analytic::layered(mask[d.at], d.cov));
     (mask, side)
 }
@@ -281,7 +329,10 @@ fn thin(r: [i32; 4], q: &[f32; 8], by: (f32, f32), cut: (i32, i32), nest: Nest) 
     let mut segs = Vec::new();
     // The ends of each corner in the mask, in 1/64 px.
     let mut ends = [[(0, 0); 2]; 4];
+    // Where the lines of each corner start in `out`.
+    let mut starts = [0; 4];
     for (k, c) in corners(own, &q.map(|v| (v - 0.5).max(0.0))).into_iter().enumerate() {
+        starts[k] = out.len();
         // Where the mask starts, for this corner.
         let zero = (x0 + if k == 1 || k == 2 { cut.0 } else { 0 }, y0 + if k >= 2 { cut.1 } else { 0 });
         let side = |f: fn(Pt) -> f32, by: f32| {
@@ -311,10 +362,11 @@ fn thin(r: [i32; 4], q: &[f32; 8], by: (f32, f32), cut: (i32, i32), nest: Nest) 
             }
         }
     }
-    for k in 0..4 {
+    // Skia draws each straight line before the corner that it goes to.
+    for k in (0..4).rev() {
         let (a, b) = (ends[(k + 3) % 4][1], ends[k][0]);
         if a != b {
-            out.push(hair::Line { a, b, clip: None, shown: hair::ALL });
+            out.insert(starts[k], hair::Line { a, b, clip: None, shown: hair::ALL });
         }
     }
     out
@@ -340,22 +392,31 @@ pub(crate) fn line_width(s: &Shape, hole: &Shape) -> Option<f32> {
     is_stroke(&s.rad, own, &hole.rad, (r.x1 - r.x0, r.y1 - r.y0)).then_some(own.x0 as f32)
 }
 
-/// The outline of what is in `s` and not in `hole`, moved by `by`.
-pub(crate) fn placed_ring(out: &mut Vec<Seg>, s: &Shape, hole: &Shape, by: (f32, f32)) {
+/// The outline of what is in `s` and not in `hole`, moved by `by`, for a canvas that starts at `nest` on the page. The answer is its
+/// `analytic::points`. Skia makes the outline of a line at its place on the page, and then moves it.
+pub(crate) fn placed_ring(out: &mut Vec<Seg>, s: &Shape, hole: &Shape, at: Pt, by: (i32, i32), nest: Nest) -> usize {
+    let moved = (at.0 + by.0 as f32, at.1 + by.1 as f32);
     let Some(width) = line_width(s, hole) else {
-        placed_outline(out, s, by);
-        return placed_outline(out, hole, by);
+        return placed_outline(out, s, moved) + placed_outline(out, hole, moved);
     };
     let (r, half) = (s.r, width / 2.0);
-    let r = [r.x0 as f32 + by.0 + half, r.y0 as f32 + by.1 + half, r.x1 as f32 + by.0 - half, r.y1 as f32 + by.1 - half];
+    let page = (at.0 + nest.x as f32, at.1 + nest.y as f32);
+    let r = [r.x0 as f32 + page.0 + half, r.y0 as f32 + page.1 + half, r.x1 as f32 + page.0 - half, r.y1 as f32 + page.1 - half];
+    let first = out.len();
     sides(out, r, &s.rad.map(|v| (v - half).max(0.0)), half);
+    let points = analytic::points(&out[first..]);
+    let back = ((nest.x - by.0) as f32, (nest.y - by.1) as f32);
+    out[first..].iter_mut().for_each(|s| s.each(|p| *p = (p.0 - back.0, p.1 - back.1)));
+    points
 }
 
-/// The outline of `s`, moved by `by`.
-pub(crate) fn placed_outline(out: &mut Vec<Seg>, s: &Shape, by: (f32, f32)) {
+/// The outline of `s`, moved by `by`. The answer is its `analytic::points`: Skia has the four corners as conics, with the lines between them.
+pub(crate) fn placed_outline(out: &mut Vec<Seg>, s: &Shape, by: (f32, f32)) -> usize {
     let r = s.r;
     let (r, q) = drawn(s.under, &s.rad, [r.x0 as f32 + by.0, r.y0 as f32 + by.1, r.x1 as f32 + by.0, r.y1 as f32 + by.1]);
     outline(out, r, &q, false);
+    let round = q[0] + q[2] >= r[2] - r[0] && q[1] + q[7] >= r[3] - r[1];
+    if round { 9 } else { 13 }
 }
 
 /// The corners of the box `r` with the radii `q` (as in `Shape`), clockwise from the top left: where the curve starts, the corner, where it ends.
@@ -386,17 +447,9 @@ fn outline_at(out: &mut Vec<Seg>, r: [f32; 4], q: &[f32; 8], back: bool, place: 
         let (first, (by, crosses)) = (out.len(), place(k, &c));
         conic(out, c.map(|p| (p.0 + by.0, p.1 + by.1)), std::f32::consts::FRAC_1_SQRT_2);
         if by != (0.0, 0.0) || crosses {
-            // What `fill_layers` does with a curve depends on the size of the numbers too.
-            let cut = |p: Pt| (analytic::dot8(p.0) as f32 / 256.0 - by.0, analytic::dot8(p.1) as f32 / 256.0 - by.1);
             for s in out.split_off(first) {
                 let Seg::Quad(a, b, c) = s else { continue };
-                let mut add = |[a, b, c]: [Pt; 3]| out.push(Seg::Quad(cut(a), cut(b), cut(c)));
-                if !crosses {
-                    analytic::monotonic([a, b, c], add);
-                    continue;
-                }
-                let turn = |(x, y): Pt| (y, x);
-                analytic::monotonic([a, b, c], |p| analytic::monotonic(p.map(turn), |p| add(p.map(turn))));
+                settle(out, [a, b, c], by, crosses);
             }
         }
         at = c[2];
@@ -404,6 +457,24 @@ fn outline_at(out: &mut Vec<Seg>, r: [f32; 4], q: &[f32; 8], back: bool, place: 
     if back {
         turn(&mut out[from..]);
     }
+}
+
+/// A coordinate as `fill_layers` cuts it, moved back by `by`.
+fn whole(v: f32, by: f32) -> f32 {
+    analytic::dot8(v) as f32 / 256.0 - by
+}
+
+/// Do what `fill_layers` does first with a curve, and move it back by `by`: that depends on the size of the numbers too. `crosses`: see `outline_at`.
+fn settle(out: &mut Vec<Seg>, p: [Pt; 3], by: Pt, crosses: bool) {
+    let mut add = |p: [Pt; 3]| {
+        let [a, b, c] = p.map(|p| (whole(p.0, by.0), whole(p.1, by.1)));
+        out.push(Seg::Quad(a, b, c));
+    };
+    if !crosses {
+        return analytic::monotonic(p, add);
+    }
+    let turn = |(x, y): Pt| (y, x);
+    analytic::monotonic(p, |p| analytic::monotonic(p.map(turn), |p| add(p.map(turn))));
 }
 
 fn turn(segs: &mut [Seg]) {
@@ -416,17 +487,47 @@ fn turn(segs: &mut [Seg]) {
     }
 }
 
-/// Fill `mask` with a line that is `width` wide, inside the box `r` with the radii `q`: a hairline, or the outline that `SkPathStroker` makes.
-fn stroke(segs: &mut Vec<Seg>, [x0, y0, x1, y1]: [f32; 4], q: &[f32; 8], width: f32, (mask, dots): (&mut [u8], &mut Vec<Dot>), w: usize, whole: &Whole) {
-    let radius = width / 2.0;
-    let (r, q) = ([x0 + radius, y0 + radius, x1 - radius, y1 - radius], q.map(|v| (v - radius).max(0.0)));
-    let h = mask.len() / w;
-    if width <= 1.0 {
-        outline(segs, r, &q, false);
-        return crate::hair::draw(segs, Some(mask), dots, None, (0, 0), (w, h));
+/// Fill `mask` as the raster tiles at both ends of the shape do. Skia knows only the edges in its tile: the others are straight there, and do not cut
+/// the rows of the ones that it draws. The corners at the left end at the column `mid`, and `from` is the first column of the right tile.
+fn halves(segs: &[Seg], mask: &mut [u8], (w, h): (usize, usize), (mid, from): (usize, usize), whole: Whole, dots: &mut Vec<Dot>) {
+    // The corners at both ends can meet at `mid`.
+    let edge = mid as f32 + 1.0 / 64.0;
+    let mut part = vec![0u8; mask.len()];
+    for right in [false, true] {
+        let x = if right { 0.0 } else { w as f32 };
+        let mut out: Vec<Seg> = Vec::with_capacity(segs.len());
+        for s in segs {
+            let (a, b) = (s.start(), s.end());
+            if (a.0.max(b.0) > edge) == right {
+                out.push(*s);
+            } else if a.1 != b.1 {
+                match out.last_mut() {
+                    Some(Seg::Line(c, d)) if (c.0, d.0) == (x, x) && d.1 == a.1 && (c.1 < d.1) == (a.1 < b.1) => d.1 = b.1,
+                    _ => out.push(Seg::Line((x, a.1), (x, b.1))),
+                }
+            }
+        }
+        let first = dots.len();
+        part.fill(0);
+        analytic::fill_layers(&out, &mut part, w, h, Whole { ..whole }, Some(dots));
+        let mine = |at: usize| (at % w >= from) == right;
+        let mut k = 0;
+        dots.retain(|d| {
+            k += 1;
+            k <= first || mine(d.at)
+        });
+        let cols = if right { from..w } else { 0..from };
+        for (to, own) in mask.chunks_exact_mut(w).zip(part.chunks_exact(w)) {
+            to[cols.clone()].copy_from_slice(&own[cols.clone()]);
+        }
     }
-    sides(segs, r, &q, radius);
-    analytic::fill_layers(segs, mask, w, h, Whole { convex: analytic::is_convex(segs), ..*whole }, Some(dots));
+}
+
+/// Fill `mask` with a line that is 1 px wide, inside the box `r` with the radii `q`.
+fn stroke(segs: &mut Vec<Seg>, [x0, y0, x1, y1]: [f32; 4], q: &[f32; 8], (mask, dots): (&mut [u8], &mut Vec<Dot>), w: usize) {
+    outline(segs, [x0 + 0.5, y0 + 0.5, x1 - 0.5, y1 - 0.5], &q.map(|v| (v - 0.5).max(0.0)), false);
+    let h = mask.len() / w;
+    crate::hair::draw(segs, Some(mask), dots, None, (0, 0), (w, h));
 }
 
 /// The two outlines of a line along the box `r` with the radii `q`, `radius` on each side of it.

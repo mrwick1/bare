@@ -144,20 +144,24 @@ pub(super) enum Open {
 }
 
 impl Builder<'_> {
-    /// How far the fragment paints out of its border box.
+    /// How far the fragment paints out of its border box, at the left, the top, the right and the bottom.
     #[inline(never)]
-    pub(super) fn spill(&self, style: &ComputedStyle) -> i32 {
+    pub(super) fn spill(&self, style: &ComputedStyle) -> [i32; 4] {
         use Property as P;
         let set = style.pictures();
-        let mut out = 0.0f32;
+        let (mut out, mut sides) = (0.0f32, [0.0f32; 4]);
         for (p, v) in set.iter() {
             out = out.max(match p {
                 P::BoxShadow => match v {
                     Value::Grid(i) => match self.tree.styles.grid(i) {
-                        Grid::Shadows(l) => l.iter().filter(|s| !s.inset).map(|s| {
-                            let px = |l| if let Length::Px(x) = l { x } else { 0.0 };
-                            px(s.x).abs().max(px(s.y).abs()) + px(s.blur) * 1.5 + px(s.spread).max(0.0)
-                        }).fold(0.0, f32::max),
+                        Grid::Shadows(l) => {
+                            for s in l.iter().filter(|s| !s.inset) {
+                                let px = |l| if let Length::Px(x) = l { x } else { 0.0 };
+                                let (x, y, all) = (px(s.x), px(s.y), (px(s.blur) * 1.5).ceil() + px(s.spread));
+                                sides = [sides[0].max(all - x), sides[1].max(all - y), sides[2].max(all + x), sides[3].max(all + y)];
+                            }
+                            0.0
+                        }
                         _ => 0.0,
                     },
                     _ => 0.0,
@@ -181,7 +185,7 @@ impl Builder<'_> {
                 _ => 0.0,
             });
         }
-        out.ceil().min(4096.0) as i32
+        sides.map(|s| s.max(out).ceil().min(4096.0) as i32)
     }
 
     /// Open the effect of the box at the fragment `i`, if it has one. `end_effect` closes it.

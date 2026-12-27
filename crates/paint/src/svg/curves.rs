@@ -22,6 +22,17 @@ pub enum How {
     Thin { width: f32 },
 }
 
+/// How many times larger the first piece of an outline holds the bits that its move has more than 32 bits can hold.
+const REST: f64 = 65536.0;
+
+/// The first piece of an outline, as `How::Fill` says: its box, and its move `by`. The fourth point says what the third one, in 32 bits, lacks of
+/// `by`. A move of the piece by whole pixels, or a scale, keeps that.
+pub(crate) fn head(a: Pt, b: Pt, by: (f64, f64)) -> Seg {
+    let cut = |v: f64| (v as f32, (f64::from(v as f32) + (v - f64::from(v as f32)) * REST) as f32);
+    let (x, y) = (cut(by.0), cut(by.1));
+    Seg::Cubic(a, b, (x.0, y.0), (x.1, y.1))
+}
+
 impl How {
     /// The width of a `Frame` across x and across y.
     pub(crate) fn wide(self, segs: &[Seg]) -> (f32, f32) {
@@ -44,9 +55,12 @@ impl How {
     }
 
     /// What to add to the points of an outline to get their places.
-    pub(crate) fn start(self, segs: &[Seg]) -> Pt {
+    pub(crate) fn start(self, segs: &[Seg]) -> (f64, f64) {
         match (self, segs) {
-            (_, [Seg::Quad(.., by), ..]) if self.headed() => *by,
+            (_, [Seg::Cubic(.., by, more), ..]) if self.headed() => {
+                let exact = |v: f32, more: f32| f64::from(v) + f64::from(more - v) / REST;
+                (exact(by.0, more.0), exact(by.1, more.1))
+            }
             _ => (0.0, 0.0),
         }
     }
@@ -60,10 +74,10 @@ impl How {
             _ => 0.0,
         };
         let head = match segs {
-            [Seg::Quad(a, b, _), ..] if self.headed() => Some([Seg::Line(*a, *b)]),
+            [Seg::Cubic(a, b, ..), ..] if self.headed() => Some([Seg::Line(*a, *b)]),
             _ => None,
         };
-        crate::analytic::bounds(head.as_ref().map_or(self.shown(segs), |h| h)).map(|b| [b[0] - edge, b[1] - edge, b[2] + edge, b[3] + edge])
+        crate::analytic::bounds(head.as_ref().map_or(self.shown(segs), |h| h).iter().copied()).map(|b| [b[0] - edge, b[1] - edge, b[2] + edge, b[3] + edge])
     }
 }
 
@@ -236,10 +250,10 @@ pub(super) fn clip(path: &[Verb], name: &str, map: Map, evenodd: bool) -> (Vec<S
 fn convex_in_tile(path: &[Verb], map: Map) -> bool {
     use crate::gradient::raster_tile;
     let low = place(path, map).iter().filter_map(Verb::end).fold((f32::MAX, f32::MAX), |m, p| (m.0.min(p.0), m.1.min(p.1)));
-    let mut m = map.m;
-    m[4] -= raster_tile(low.0 as i32) as f32;
-    m[5] -= raster_tile(low.1 as i32) as f32;
-    convex(&place(path, Map::new(m)))
+    let ([a, b, c, d, ..], (x, y)) = (map.m, map.by());
+    let x = x - f64::from(raster_tile(low.0 as i32));
+    let y = y - f64::from(raster_tile(low.1 as i32));
+    convex(&place(path, Map::new([a, b, c, d, x as f32, y as f32])))
 }
 
 /// The line `st` (in user units) along an outline of a `name` element.
@@ -321,7 +335,7 @@ fn headed(path: &[Verb], map: Map, close: bool) -> Vec<Seg> {
             Verb::Arc(..) | Verb::Close => {}
         }
     }
-    out.push(Seg::Quad((a.0 + x, a.1 + y), (b.0 + x, b.1 + y), (x, y)));
+    out.push(head((a.0 + x, a.1 + y), (b.0 + x, b.1 + y), map.by()));
     pieces(path, close, &mut out);
     if out.len() == 1 {
         out.clear();

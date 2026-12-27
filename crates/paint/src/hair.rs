@@ -43,9 +43,10 @@ impl Mask<'_> {
         let s = self.shown;
         if a > 0 && (0..self.w).contains(&x) && (0..self.h).contains(&y) && (s.x0..s.x1).contains(&x) && (s.y0..s.y1).contains(&y) {
             let at = (y * self.w + x) as usize;
-            // Where two lines meet in a square corner, each one covers what is there.
+            // Where two lines meet, each one covers what is there.
             if let (Some(px), true) = (&mut self.px, straight)
                 && px[at] == 0
+                && !self.again.iter().any(|d| d.at == at)
             {
                 px[at] = a as u8;
                 return;

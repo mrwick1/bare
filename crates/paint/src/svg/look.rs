@@ -211,12 +211,12 @@ impl<'a> On<'a> {
             Some(style) => self.styled::<M>(node, style, given()),
             None => given(),
         };
-        m.map_or(map, |t| map.then(t))
+        m.map_or(map, |t| map.after(t))
     }
 
     #[cold]
     #[inline(never)]
-    fn styled<M: GeometryMath>(&self, node: NodeId, style: &ComputedStyle, given: Option<[f32; 6]>) -> Option<[f32; 6]> {
+    fn styled<M: GeometryMath>(&self, node: NodeId, style: &ComputedStyle, given: Option<[f64; 6]>) -> Option<[f64; 6]> {
         let styles = self.styles?;
         let set = style.pictures();
         let (mut x, mut y, mut w, mut h) = (0.0, 0.0, self.view.0, self.view.1);
@@ -241,7 +241,7 @@ impl<'a> On<'a> {
                 if (dx, dy) != (0.0, 0.0) {
                     m = tf::mul_solid(&m, &tf::shift(dx, dy, 0.0));
                 } else if let Some(t) = given {
-                    m = tf::mul_solid(&m, &tf::lift(t.map(f64::from)));
+                    m = tf::mul_solid(&m, &tf::lift(t));
                 }
             }
         }
@@ -251,6 +251,6 @@ impl<'a> On<'a> {
             (x, y) = (x + tf::origin(Some((o.0[0], o.0[1])), w, h).0, y + tf::origin(Some((o.0[0], o.0[1])), w, h).1);
         }
         let p = tf::project(&tf::about_solid(&m, (x.into(), y.into(), 0.0)));
-        Some([p[0], p[1], p[2], p[3], p[4], p[5]])
+        Some([p[0], p[1], p[2], p[3], p[4], p[5]].map(f64::from))
     }
 }

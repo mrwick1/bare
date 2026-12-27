@@ -33,7 +33,7 @@ mod uses;
 use crate::analytic::Seg;
 use crate::display::argb;
 pub use curves::How;
-pub(crate) use curves::{round_box, round_shape, segs};
+pub(crate) use curves::{head, round_box, round_shape, segs};
 pub(crate) use look::{id_of, id_of_number, order_of};
 use look::{Given, On, order};
 pub(crate) use refs::{html_clip, html_mask};
@@ -53,6 +53,10 @@ use bare_layout::font::{Face, Metrics};
 struct Map {
     m: [f32; 6],
     s: f32,
+    /// The user space in the space of the picture. Chrome multiplies the matrices of the elements in 64 bits, and cuts the result to 32.
+    own: [f64; 6],
+    /// The picture on the page: a scale for x and y, and then a move.
+    out: [f32; 4],
 }
 
 /// What a shape is painted with: the `fill` and the `stroke`, or `None` for `none`.
@@ -152,13 +156,11 @@ fn fade(c: u32, k: f32) -> Option<u32> {
 const ROOM: &str = "\0room";
 
 /// Where the user space of the `<svg>` `root` is in the pixel box `(x, y, w, h)`: the `viewBox` fitted in the box as `preserveAspectRatio` says.
-/// The sums are in 64 bits and in the order of Chrome, and the matrix is cut to 32 bits at the end.
+/// The sums are in 64 bits and in the order of Chrome.
 fn root_map(doc: &Document, root: NodeId, (x, y, w, h): (f32, f32, f32, f32)) -> Map {
     let Some(view) = view_box(doc, root) else { return Map::new([1.0, 0.0, 0.0, 1.0, x, y]) };
     let room = attr(doc, root, ROOM).and_then(|v| v.split_once(' ')).and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)));
     let (rw, rh) = room.unwrap_or((w, h));
-    // The picture is fitted in its room, and then stretched to the whole pixels.
-    let (kx, ky) = (f64::from(w / rw), f64::from(h / rh));
     let [vx, vy, vw, vh, pw, ph] = [view.0, view.1, view.2, view.3, rw, rh].map(f64::from);
     let how = attr(doc, root, "preserveAspectRatio").map_or("", str::trim);
     let part = |min: &str, max: &str| if how.contains(min) { 0.0 } else if how.contains(max) { 1.0 } else { 0.5 };
@@ -169,8 +171,16 @@ fn root_map(doc: &Document, root: NodeId, (x, y, w, h): (f32, f32, f32, f32)) ->
     } else {
         (pw / vw, pw / vw, 0.0, (vh - ph * vw / pw) * part("YMin", "YMax"))
     };
-    let (ax, ay) = (kx * sx, ky * sy);
-    Map::new([ax as f32, 0.0, 0.0, ay as f32, (f64::from(x) + kx * (sx * (-vx - dx))) as f32, (f64::from(y) + ky * (sy * (-vy - dy))) as f32])
+    let own = |kx: f32, ky: f32| [sx * f64::from(kx), 0.0, 0.0, sy * f64::from(ky), sx * (-vx - dx) * f64::from(kx), sy * (-vy - dy) * f64::from(ky)];
+    if room.is_none() {
+        let [a, b, c, d, e, f] = own(1.0, 1.0);
+        return Map::made([a, b, c, d, f64::from(x) + e, f64::from(y) + f], [1.0, 1.0, 0.0, 0.0]);
+    }
+    // The picture is stretched to the whole pixels that are nearest to its own size (`TransformToPixelSnappedBorderBox`), and that is then
+    // stretched to the pixels where it is on the page (`SVGImage::DrawForContainer`).
+    let snap = |v: f32| if v >= 0.5 { v.round() / v } else { 1.0 };
+    let (kx, ky) = (snap(rw), snap(rh));
+    Map::made(own(kx, ky), [w / (rw * kx), h / (rh * ky), x, y])
 }
 
 /// The four numbers of a `viewBox` with an area.
@@ -485,8 +495,21 @@ fn evenodd(on: &On<'_>, node: NodeId) -> bool {
 }
 
 impl Map {
-    fn new(m: [f32; 6]) -> Map {
-        Map { m, s: (m[0] * m[3] - m[1] * m[2]).abs().sqrt() }
+    fn new(own: [f32; 6]) -> Map {
+        Map::made(own.map(f64::from), [1.0, 1.0, 0.0, 0.0])
+    }
+
+    fn made(own: [f64; 6], out: [f32; 4]) -> Map {
+        let [a, b, c, d, e, f] = own.map(|v| v as f32);
+        let [kx, ky, x, y] = out;
+        let m = [kx * a, ky * b, kx * c, ky * d, kx * e + x, ky * f + y];
+        Map { m, s: (m[0] * m[3] - m[1] * m[2]).abs().sqrt(), own, out }
+    }
+
+    /// The move of this map. It is added to the points in the numbers of a raster tile, so it keeps the bits that 32 bits have no place for.
+    fn by(self) -> (f64, f64) {
+        let ([.., e, f], [kx, ky, x, y]) = (self.own, self.out);
+        (f64::from(kx * e as f32) + f64::from(x), f64::from(ky * f as f32) + f64::from(y))
     }
 
     fn at(self, (x, y): (f32, f32)) -> (f32, f32) {
@@ -496,27 +519,28 @@ impl Map {
 
     /// This map after `t`: a point goes through `t` first.
     fn then(self, t: [f32; 6]) -> Map {
-        let (a, b) = (self.m, t);
-        Map::new([
-            a[0] * b[0] + a[2] * b[1],
-            a[1] * b[0] + a[3] * b[1],
-            a[0] * b[2] + a[2] * b[3],
-            a[1] * b[2] + a[3] * b[3],
-            a[0] * b[4] + (a[2] * b[5] + a[4]),
-            a[1] * b[4] + (a[3] * b[5] + a[5]),
-        ])
+        self.after(t.map(f64::from))
+    }
+
+    fn after(self, t: [f64; 6]) -> Map {
+        Map::made(times(self.own, t), self.out)
     }
 }
 
+/// The matrix that does `t` first and `m` after it.
+fn times(m: [f64; 6], t: [f64; 6]) -> [f64; 6] {
+    let [a, b, c, d, e, f] = m;
+    [a * t[0] + c * t[1], b * t[0] + d * t[1], a * t[2] + c * t[3], b * t[2] + d * t[3], a * t[4] + c * t[5] + e, b * t[4] + d * t[5] + f]
+}
+
 /// The matrix of a `transform` attribute (SVG 1.1 grammar). A list that does not parse is no transform, as in Chrome.
-fn transform(v: &str) -> Option<[f32; 6]> {
-    // Chrome makes the matrix in 64 bits, and cuts it to 32 at the end.
+fn transform(v: &str) -> Option<[f64; 6]> {
     let mut map = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut rest = v.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
     while !rest.is_empty() {
         let (name, tail) = rest.split_once('(')?;
         let (args, tail) = tail.split_once(')')?;
-        let n: Vec<f64> = args.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().ok().filter(|n| n.is_finite())).collect::<Option<_>>()?;
+        let n: Vec<f64> = args.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| bare_css::path::number(t.as_bytes()).filter(|&(n, len)| len == t.len() && n.is_finite()).map(|n| f64::from(n.0))).collect::<Option<_>>()?;
         let t = match (name.trim(), n.as_slice()) {
             ("matrix", &[a, b, c, d, e, f]) => [a, b, c, d, e, f],
             ("translate", &[x]) => [1.0, 0.0, 0.0, 1.0, x, 0.0],
@@ -535,11 +559,10 @@ fn transform(v: &str) -> Option<[f32; 6]> {
             ("skewY", &[a]) => [1.0, a.to_radians().tan(), 0.0, 1.0, 0.0, 0.0],
             _ => return None,
         };
-        let [a, b, c, d, e, f]: [f64; 6] = map;
-        map = [a * t[0] + c * t[1], b * t[0] + d * t[1], a * t[2] + c * t[3], b * t[2] + d * t[3], a * t[4] + c * t[5] + e, b * t[4] + d * t[5] + f];
+        map = times(map, t);
         rest = tail.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
     }
-    Some(map.map(|v| v as f32))
+    Some(map)
 }
 
 /// The first number of a list attribute (`x`, `y`, `dx`, `dy`), in user units: a number, `px`, `em` of the font size `em` or a percentage of `of`.
