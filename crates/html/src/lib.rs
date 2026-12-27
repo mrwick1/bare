@@ -2,6 +2,7 @@
 
 pub mod charref;
 // `pub mod` makes the module visible to other crates: `bare_html::charref`.
+pub mod doctype;
 pub mod dom;
 pub mod encoding;
 mod entities;

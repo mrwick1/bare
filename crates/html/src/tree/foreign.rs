@@ -156,7 +156,7 @@ impl Builder {
                 }
             }
             Token::Comment(text) => self.insert_comment(&text),
-            Token::Doctype(_) => {}
+            Token::Doctype(..) => {}
             Token::StartTag { name, attrs, self_closing } => {
                 let font = &*name == "font" && attrs.iter().any(|(k, _)| matches!(&**k, "color" | "face" | "size"));
                 if font || BREAKOUT.contains(&&*name) {

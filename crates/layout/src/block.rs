@@ -1272,7 +1272,8 @@ pub(crate) mod tests {
 
     /// `run` with the style sheet `ua` after the default style sheet of the browser.
     pub fn run_in(html: &str, css: &str, ua: &str) -> (Document, crate::fragment::Layout) {
-        let mut doc = parse(html);
+        // The numbers of the tests are not those of quirks mode.
+        let mut doc = parse(&format!("<!doctype html>{html}"));
         let mut rules = RuleSet::new((800.0, 600.0));
         rules.add(&mut doc, UA_CSS, Origin::UserAgent);
         rules.add(&mut doc, ua, Origin::UserAgent);
