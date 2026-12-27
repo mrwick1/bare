@@ -333,7 +333,7 @@ impl Canvas<'_> {
         if vis.is_empty() {
             return;
         }
-        let round = if c.edge.is_square() { None } else { Round::placed(&c.edge, None, (0.0, 0.0), (0, 0), c.inset) };
+        let round = if c.edge.is_square() { None } else { Round::placed(&c.edge, None, (0.0, 0.0), crate::gradient::Nest::PAGE, c.inset) };
         let (color, w) = (premul(c.color), self.width as usize);
         let (ml, mr) = ax.middle();
         let mut held = Vec::new();

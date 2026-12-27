@@ -11,8 +11,10 @@
 //! The picture of an `<img>` drawn smaller than its source is kept the same way (`Scaled::kept`, and `Scaled::nearest` for `sharp`), and so the
 //! source pixels are not needed after the first frame: a picture that is kept as its file (`Pixels::file`) lets them go (`Pixels::release`).
 
-use crate::canvas::{Canvas, IRect, lay, part, premul};
+use crate::canvas::{Canvas, IRect, lay, premul};
+use crate::gradient::Nest;
 use crate::resize::{Axis, pre, resize};
+use crate::smooth::scale;
 use bare_css::cascade::Pictures;
 use bare_css::values::{Keyword, Length, Property, Value};
 use bare_html::dom::Bitmap;
@@ -99,6 +101,24 @@ pub(crate) fn one(image: &Bitmap, tile: (f64, f64), at: impl Fn(usize, f32) -> f
     (!own).then_some((IRect { x0: place[0], y0: place[1], x1: place[2], y1: place[3] }, part))
 }
 
+/// The start of a gradient on an axis, and how much of its last pixel it covers. Chrome puts the start on a whole pixel and keeps the length:
+/// a tile of 10.6 px has 0.6 of its eleventh pixel. `side`: the length of the tile, `None` for all of the area. `at`: the position from the
+/// free room. `loose`: the positioning area before the snap, `whole`: in whole pixels.
+pub(crate) fn last(side: Option<f32>, repeat: bool, at: impl Fn(f32) -> f32, loose: (f64, f64), whole: (i32, i32)) -> Option<(i32, u8)> {
+    let room = cut(loose.1 - loose.0);
+    let side = side.map_or(room, |s| cut(f64::from(s)));
+    let all = side == room;
+    if repeat && !all {
+        return None;
+    }
+    // A tile as large as the area goes to whole pixels with it. The free room does not.
+    let side = if all { f64::from(whole.1 - whole.0) } else { side };
+    let off = cut(f64::from(at((room - side) as f32)));
+    let (from, len) = if off > 0.0 { ((loose.0 + off).round() as i32, side) } else { (whole.0 + off.round() as i32, side + off) };
+    let less = len.round() - len;
+    Some((from, if less > 0.0 { ((1.0 - less) * 256.0).round().min(255.0) as u8 } else { 255 }))
+}
+
 /// The pictures that were scaled, by (the pixels of the picture, width, height, the bits of the room of a picture of shapes, or `NEAREST`).
 type Key = (usize, u32, u32, [u32; 2]);
 /// The mark of a picture scaled with the nearest pixels: no room has these bits.
@@ -150,7 +170,7 @@ pub struct Scaled {
     /// The items of pictures of shapes, by the same key.
     lists: HashMap<Key, ListEntry>,
     /// The pixels of pictures of shapes as the page has them, by the same key, the place on the page and the part that shows.
-    drawn: HashMap<(Key, (i32, i32), IRect), Drawn>,
+    drawn: HashMap<(Key, Nest, IRect), Drawn>,
     /// How many pictures were scaled (not found in `map`): a test reads it.
     pub made: usize,
 }
@@ -243,14 +263,14 @@ impl Scaled {
     }
 
     /// The picture of shapes `px` as it was drawn at the place `at` of the page, where `part` of it shows.
-    pub(crate) fn drawn(&mut self, px: &bare_html::dom::Pixels, size: (u32, u32), room: (f32, f32), at: (i32, i32), part: IRect) -> Option<&Drawn> {
+    pub(crate) fn drawn(&mut self, px: &bare_html::dom::Pixels, size: (u32, u32), room: (f32, f32), at: Nest, part: IRect) -> Option<&Drawn> {
         let e = self.drawn.get_mut(&(key(px, size, room), at, part))?;
         e.frame = self.frame;
         Some(e)
     }
 
     /// Keep the pixels for `drawn`, if there is room.
-    pub(crate) fn keep(&mut self, px: &bare_html::dom::Pixels, size: (u32, u32), room: (f32, f32), at: (i32, i32), part: IRect, before: Under, after: Vec<u32>) {
+    pub(crate) fn keep(&mut self, px: &bare_html::dom::Pixels, size: (u32, u32), room: (f32, f32), at: Nest, part: IRect, before: Under, after: Vec<u32>) {
         let new = Drawn { px: px.id(), frame: self.frame, before, after };
         let n = new.pixels();
         if self.room(n) {
@@ -352,7 +372,7 @@ pub(crate) fn single(set: &Pictures, p: Props, image: &Bitmap, area: (IRect, [f6
 }
 
 /// A length against `base`; `None` for `auto`.
-fn len(v: Value, base: f32) -> Option<f32> {
+pub(crate) fn len(v: Value, base: f32) -> Option<f32> {
     match v {
         Value::Length(Length::Px(x)) => Some(x),
         Value::Length(Length::Percent(x)) => Some(x * base / 100.0),
@@ -445,7 +465,7 @@ impl Canvas<'_> {
             match (l.color, own) {
                 (0, true) => lay(dst, src.map(pre)),
                 (0, false) => lay(dst, src),
-                _ => lay(dst, src.map(|p| part(color, p >> 24))),
+                _ => lay(dst, src.map(|p| scale(color, p >> 24))),
             }
         }
     }
@@ -481,7 +501,7 @@ impl Canvas<'_> {
         let pre = |q| if small.is_some() { q } else { pre(q) };
         for (two, row) in ay.rows(src, from.0 as usize).zip(rows) {
             let px = ax.row(two, pre);
-            if l.color == 0 { lay(row, px) } else { lay(row, px.map(|q| part(color, q >> 24))) }
+            if l.color == 0 { lay(row, px) } else { lay(row, px.map(|q| scale(color, q >> 24))) }
         }
     }
 }

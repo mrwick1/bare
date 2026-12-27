@@ -142,6 +142,38 @@ fn stretch(src: &[u32], s: (u32, u32), d: (u32, u32), pre: impl Fn(u32) -> u32 +
     out
 }
 
+/// `stretch` as `bilerp_clamp_8888` of Skia counts it: with 16 bits for the place between two pixels. `src` is premultiplied.
+fn stretch_clear(src: &[u32], s: (u32, u32), d: (u32, u32)) -> Vec<u32> {
+    // The two pixels of the picture, and how far the place is from the middle between them (-1 to 1, in 15 bits).
+    let axis = |s: u32, d: u32| {
+        let (k, max) = (s as f32 / d as f32, s as i32 - 1);
+        (0..d).map(move |i| {
+            let q = (65536.0 * ((i as f32 + 0.5) * k) + 0.5).floor() as i32 - 0x8000;
+            ((q >> 16).clamp(0, max) as usize, ((q >> 16) + 1).clamp(0, max) as usize, (q & 0xffff) - 0x8000)
+        })
+    };
+    let columns: Vec<_> = axis(s.0, d.0).collect();
+    // `mulhrs`.
+    let part = |t: i32, by: i32| (t * by + 0x4000) >> 15;
+    let mut out = Vec::with_capacity(d.0 as usize * d.1 as usize);
+    for (y0, y1, ty) in axis(s.1, d.1) {
+        let (a, b) = (&src[y0 * s.0 as usize..][..s.0 as usize], &src[y1 * s.0 as usize..][..s.0 as usize]);
+        out.extend(columns.iter().map(|&(x0, x1, tx)| {
+            let (p, q, s, t) = (a[x0], a[x1], b[x0], b[x1]);
+            if p == q && p == s && p == t {
+                return p;
+            }
+            [0, 8, 16, 24].into_iter().fold(0, |out, at| {
+                let of = |p: u32| (p >> at & 255) as i32;
+                let along = |l: i32, r: i32| (part(tx, (r - l) << 7) + ((r + l) << 7) + 1) >> 1;
+                let (top, bottom) = (along(of(p), of(q)), along(of(s), of(t)));
+                out | ((part(ty, bottom - top) + top + bottom + 0x80) as u32 >> 8 & 255) << at
+            })
+        }));
+    }
+    out
+}
+
 /// The picture `src` of `s` pixels, halved `n` times and premultiplied, and its size.
 pub(crate) fn halved(src: &[u32], s: (u32, u32), n: u32) -> (Vec<u32>, (u32, u32)) {
     let (mut px, mut size) = (src.iter().map(|&p| pre(p)).collect::<Vec<_>>(), s);
@@ -173,8 +205,11 @@ pub(crate) fn resize(src: &[u32], s: (u32, u32), d: (u32, u32)) -> Vec<u32> {
         size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
     }
     let px = match px {
+        // Skia draws a picture that has alpha into its new size through another path (`SkPixmap::scalePixels` with `kSrc`).
+        None if src.iter().any(|p| p >> 24 < 255) => stretch_clear(&src.iter().map(|&p| pre(p)).collect::<Vec<_>>(), size, want),
         None => stretch(src, size, want, pre),
         Some(p) if size == want => p,
+        Some(p) if p.iter().any(|p| p >> 24 < 255) => stretch_clear(&p, size, want),
         Some(p) => stretch(&p, size, want, |p| p),
     };
     if want == d { px } else { stretch(&px, want, d, |p| p) }

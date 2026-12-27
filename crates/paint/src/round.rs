@@ -7,7 +7,7 @@
 
 use crate::analytic::{self, Dot, Pt, Seg, Whole};
 use crate::canvas::{IRect, Shape};
-use crate::gradient::raster_tile;
+use crate::gradient::Nest;
 use crate::hair;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -67,17 +67,18 @@ thread_local! {
 
 impl Round {
     /// The mask of `s`, or of what is in `s` and not in `hole`. `None`: the corners are too big for a mask.
+    #[cfg(test)]
     pub fn new(s: &Shape, hole: Option<&Shape>) -> Option<Round> {
         Round::slid(s, hole, (0.0, 0.0))
     }
 
     /// `new`, moved by `by` pixels.
     pub fn slid(s: &Shape, hole: Option<&Shape>, by: (f32, f32)) -> Option<Round> {
-        Round::placed(s, hole, by, (0, 0), false)
+        Round::placed(s, hole, by, Nest::PAGE, false)
     }
 
     /// `slid`, on a canvas that starts at `nest` on the page. `soft`: `Canvas::is_soft`.
-    pub fn placed(s: &Shape, hole: Option<&Shape>, by: (f32, f32), nest: (i32, i32), soft: bool) -> Option<Round> {
+    pub fn placed(s: &Shape, hole: Option<&Shape>, by: (f32, f32), nest: Nest, soft: bool) -> Option<Round> {
         let r = s.r;
         let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
         if w <= 0 || h <= 0 {
@@ -121,8 +122,8 @@ impl Round {
         let hole = hole.map(|i| (IRect { x0: i.r.x0 - r.x0, y0: i.r.y0 - r.y0, x1: i.r.x1 - r.x0 - cut_x, y1: i.r.y1 - r.y0 - cut_y }, i.rad));
         let lines = match &hole {
             Some((i, q)) if i.x0 == 1 && s.under == [0.0; 4] && is_stroke(&rad, *i, q, (mw - more.0, mh - more.1)) => {
-                let at = [r.x0 + nest.0, r.y0 + nest.1, r.x1 + nest.0, r.y1 + nest.1];
-                if on_tile_edge(at, &rad, by) { thin(at, &rad, by, (cut_x, cut_y)) } else { Vec::new() }
+                let at = [r.x0 + nest.x, r.y0 + nest.y, r.x1 + nest.x, r.y1 + nest.y];
+                if on_tile_edge(at, &rad, by, nest) { thin(at, &rad, by, (cut_x, cut_y), nest) } else { Vec::new() }
             }
             _ => Vec::new(),
         };
@@ -238,11 +239,11 @@ fn is_stroke(o: &[f32; 8], r: IRect, i: &[f32; 8], (w, h): (i32, i32)) -> bool {
 
 /// Does the edge of a raster tile, or of the page, cut a corner of the box `r` with the radii `q`, moved by `by`? In a tile, a corner has the same pixels at each place
 /// but for a few of them, and working them out for each place costs more than it gives.
-fn on_tile_edge(r: [i32; 4], q: &[f32; 8], by: (f32, f32)) -> bool {
+fn on_tile_edge(r: [i32; 4], q: &[f32; 8], by: (f32, f32), nest: Nest) -> bool {
     let cut = |at: i32, by: f32, q: f32, end: bool| {
         let (at, q) = (at + by.floor() as i32, q.ceil() as i32);
         let (a, b) = if end { (at - q - 1, at + 1) } else { (at - 1, at + q + 1) };
-        a < 0 || raster_tile(a) != raster_tile(b)
+        a < 0 || nest.tile(a) != nest.tile(b)
     };
     cut(r[0], by.0, q[0].max(q[6]), false) || cut(r[2], by.0, q[2].max(q[4]), true) || cut(r[1], by.1, q[1].max(q[3]), false) || cut(r[3], by.1, q[5].max(q[7]), true)
 }
@@ -250,7 +251,7 @@ fn on_tile_edge(r: [i32; 4], q: &[f32; 8], by: (f32, f32)) -> bool {
 /// The lines of a ring of 1 px, for a mask that leaves out `cut` columns and rows: the outer edge is `r` on the page, with the radii `q`, and it is
 /// moved by `by`. Chrome works out each corner with the numbers of its raster tile, which changes some points by 1/64 px, and cuts it at the
 /// edge of the tile.
-fn thin(r: [i32; 4], q: &[f32; 8], by: (f32, f32), cut: (i32, i32)) -> Vec<hair::Line> {
+fn thin(r: [i32; 4], q: &[f32; 8], by: (f32, f32), cut: (i32, i32), nest: Nest) -> Vec<hair::Line> {
     let own = [r[0] as f32 + 0.5, r[1] as f32 + 0.5, r[2] as f32 - 0.5, r[3] as f32 - 0.5];
     let (x0, y0) = (r[0] + by.0.floor() as i32, r[1] + by.1.floor() as i32);
     let mut out = Vec::with_capacity(40);
@@ -265,7 +266,7 @@ fn thin(r: [i32; 4], q: &[f32; 8], by: (f32, f32), cut: (i32, i32)) -> Vec<hair:
             (a.min(b).floor() as i32 - 1, a.max(b).ceil() as i32 + 1)
         };
         let (xs, ys) = (side(|p| p.0, by.0), side(|p| p.1, by.1));
-        let (tx, ty) = (raster_tile(xs.0), raster_tile(ys.0));
+        let (tx, ty) = (nest.tile(xs.0), nest.tile(ys.0));
         let local = |p: Pt, t: (i32, i32)| (p.0 + (by.0 - t.0 as f32), p.1 + (by.1 - t.1 as f32));
         ends[k] = [c[0], c[2]].map(|p| {
             let p = local(p, (tx, ty));
@@ -274,15 +275,15 @@ fn thin(r: [i32; 4], q: &[f32; 8], by: (f32, f32), cut: (i32, i32)) -> Vec<hair:
         if c[0] == c[2] {
             continue;
         }
-        for ty in (ty..ys.1).step_by(254).take_while(|t| *t + 1 < ys.1) {
-            for tx in (tx..xs.1).step_by(254).take_while(|t| *t + 1 < xs.1) {
+        for ty in (ty..ys.1).step_by(nest.step as usize).take_while(|t| *t + 1 < ys.1) {
+            for tx in (tx..xs.1).step_by(nest.step as usize).take_while(|t| *t + 1 < xs.1) {
                 segs.clear();
                 conic(&mut segs, c.map(|p| local(p, (tx, ty))), std::f32::consts::FRAC_1_SQRT_2);
                 // The page starts at 0, but what a script moved can be left of it or above it.
                 let low = |t: i32, v: i32| if t == 0 && v < -1 { i32::MIN } else { 0 };
-                let clip = IRect { x0: low(tx, xs.0), y0: low(ty, ys.0), x1: 256, y1: 256 };
+                let clip = IRect { x0: low(tx, xs.0), y0: low(ty, ys.0), x1: nest.step + 2, y1: nest.step + 2 };
                 let first = |t: i32, zero: i32| if t == 0 { i32::MIN } else { t + 1 - zero };
-                let shown = IRect { x0: first(tx, zero.0), y0: first(ty, zero.1), x1: tx + 255 - zero.0, y1: ty + 255 - zero.1 };
+                let shown = IRect { x0: first(tx, zero.0), y0: first(ty, zero.1), x1: tx + nest.step + 1 - zero.0, y1: ty + nest.step + 1 - zero.1 };
                 hair::lines(&segs, Some(clip), (zero.0 - tx, zero.1 - ty), shown, &mut out);
             }
         }

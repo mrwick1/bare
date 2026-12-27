@@ -35,6 +35,8 @@ pub struct Paint {
     pub tile: (u32, u32),
     pub origin: (i32, i32),
     pub repeat: (bool, bool),
+    /// How much of the last column and of the last row the tile covers, of 255.
+    pub ends: (u8, u8),
     /// The place of the round corners in `DisplayList::shapes`, or `u32::MAX`.
     pub shape: u32,
     /// For an SVG shape: its outline in `DisplayList::segs`.
@@ -48,6 +50,16 @@ pub struct Paint {
 }
 
 impl Paint {
+    /// Set the start and the last column and row, from `layer::last`.
+    pub(crate) fn end(&mut self, (x, y): (Option<(i32, u8)>, Option<(i32, u8)>)) {
+        if let Some(x) = x {
+            (self.origin.0, self.ends.0) = x;
+        }
+        if let Some(y) = y {
+            (self.origin.1, self.ends.1) = y;
+        }
+    }
+
     /// The gradient moved by `by` pixels, with room for the edges. A tile that does not fill `r` stays where it is.
     #[cold]
     pub(crate) fn slid(&self, r: IRect, by: (f32, f32)) -> Paint {
@@ -95,6 +107,7 @@ impl Paint {
         }
         let (first, last) = (server.stops[0].0, server.stops[server.stops.len() - 1].0);
         Paint {
+            ends: (255, 255),
             tile: ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32),
             origin: (r.x0, r.y0),
             repeat: (false, false),
@@ -363,7 +376,7 @@ impl Paint {
             };
         }
         let opaque = ramp[start..].iter().all(|e| e.packed >> 24 == 255);
-        Paint { tile, origin, repeat, shape: u32::MAX, path: None, field, ramp: (start as u32, ramp.len() as u32), period, opaque }
+        Paint { tile, origin, repeat, ends: (255, 255), shape: u32::MAX, path: None, field, ramp: (start as u32, ramp.len() as u32), period, opaque }
     }
 }
 
@@ -496,10 +509,30 @@ pub(crate) fn raster_tile(p: i32) -> i32 {
     (p - 1).max(0) / 254 * 254
 }
 
-/// The place in the pattern for a pixel of the page: the pattern starts again in each raster tile.
-#[inline(always)]
-fn cell(p: i32) -> usize {
-    ((p - raster_tile(p)) & 7) as usize
+/// Where a canvas starts on its page or on its surface, and how far apart the raster tiles are there.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Nest {
+    pub x: i32,
+    pub y: i32,
+    pub step: i32,
+}
+
+impl Nest {
+    /// A canvas that starts where the page starts.
+    pub const PAGE: Nest = Nest { x: 0, y: 0, step: 254 };
+
+    /// The surface `r`. Chrome draws a small one in one tile, and a long one in tiles of 512 pixels (`TileManager`).
+    pub fn surface(r: IRect) -> Nest {
+        let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
+        let step = if w.max(h) <= 512 { 1 << 20 } else if w.min(h) <= 256 { 510 } else { 254 };
+        Nest { x: -r.x0, y: -r.y0, step }
+    }
+
+    /// `raster_tile`, here.
+    #[inline(always)]
+    pub fn tile(self, p: i32) -> i32 {
+        if self.step == 254 { raster_tile(p) } else { (p - 1).max(0) / self.step * self.step }
+    }
 }
 
 /// The color `p` with `d` of the pattern, over the pixel `under`.
@@ -588,6 +621,7 @@ impl Canvas<'_> {
             let (a, b) = edge(g.origin.1, g.tile.1, off.1);
             (r.y0, r.y1) = (r.y0.max(a), r.y1.min(b));
         }
+        let (ends, last) = (g.ends, (edge(g.origin.0, g.tile.0, off.0).1 - 1, edge(g.origin.1, g.tile.1, off.1).1 - 1));
         let vis = r.intersect(clip).intersect(self.bounds()).intersect(shape.as_ref().map_or(r, |s| s.r)).intersect(cover.map_or(r, |c| c.r));
         let ramp = &ramp[g.ramp.0 as usize..g.ramp.1 as usize];
         if vis.is_empty() || ramp.is_empty() {
@@ -599,17 +633,17 @@ impl Canvas<'_> {
         let placed = s == 1.0 && one(xs, r.x0, r.x1) && one(ys, r.y0, r.y1);
         // Where the raster tile of a pixel starts.
         let nest = self.nest;
-        let tile = |p: i32, nest: i32| raster_tile(p + nest) - nest;
+        let tile = |p: i32, by: i32| nest.tile(p + by) - by;
         // The pattern starts at the raster tile of the page, or at the corner of the picture of one tile.
-        let place = |p: i32, off: i32, nest: i32, origin: i32, size: u32| {
+        let place = |p: i32, off: i32, by: i32, origin: i32, size: u32| {
             let p = p - off;
             if placed || s != 1.0 {
-                return cell(p + nest);
+                return ((p - tile(p, by)) & 7) as usize;
             }
             let p = p - origin;
             (if (0..size as i32).contains(&p) { p } else { p.rem_euclid(size as i32) } & 7) as usize
         };
-        let column = |x| place(x, off.0, nest.0, g.origin.0, g.tile.0);
+        let column = |x| place(x, off.0, nest.x, g.origin.0, g.tile.0);
         row.clear();
         row.resize((vis.x1 - vis.x0) as usize, 0);
         let stride = self.width as usize;
@@ -619,7 +653,7 @@ impl Canvas<'_> {
         for y in vis.y0..vis.y1 {
             let cov = round.as_ref().map_or(&[][..], |r| r.row(y));
             let v = ys.at(y);
-            let dither = &DITHER[place(y, off.1, nest.1, g.origin.1, g.tile.1)];
+            let dither = &DITHER[place(y, off.1, nest.y, g.origin.1, g.tile.1)];
             let under = &self.pixels[y as usize * stride + vis.x0 as usize..][..row.len()];
             macro_rules! each {
                 ($color:expr) => { each!((vis.x0, vis.x1), $color) };
@@ -639,6 +673,15 @@ impl Canvas<'_> {
                         for x in ($from..left.min($to)).chain(right.max($from)..$to) {
                             let (at, cov) = ((x - vis.x0) as usize, cov[round.col(x)]);
                             if cov < 255 {
+                                row[at] = rim(color(x), dither[column(x)], under[at], cov);
+                            }
+                        }
+                    }
+                    if ends != (255, 255) {
+                        for x in $from..$to {
+                            let cov = if y == last.1 { ends.1 } else { 255 }.min(if x == last.0 { ends.0 } else { 255 });
+                            if cov < 255 {
+                                let at = (x - vis.x0) as usize;
                                 row[at] = rim(color(x), dither[column(x)], under[at], cov);
                             }
                         }
@@ -663,19 +706,19 @@ impl Canvas<'_> {
                 // Along y only: one color for the row.
                 Field::Line { a, b, c } if a == 0.0 => {
                     let down = |y: i32| {
-                        let (py, ty) = (y - off.1, tile(y - off.1, nest.1));
+                        let (py, ty) = (y - off.1, tile(y - off.1, nest.y));
                         fma((py - ty) as f32 + 0.5, b, (f64::from(b) * f64::from(ty - g.origin.1)) as f32 + c)
                     };
                     let color = walk.at(if placed { down(y) } else { fma(v, b, c) });
                     each!(|_| color)
                 }
                 Field::Line { a, b, c } if placed => {
-                    let (py, ty) = (y - off.1, tile(y - off.1, nest.1));
+                    let (py, ty) = (y - off.1, tile(y - off.1, nest.y));
                     let mut from = vis.x0;
                     while from < vis.x1 {
                         // The columns of one raster tile.
-                        let tx = tile(from - off.0, nest.0);
-                        let to = vis.x1.min(tx + 255 + off.0);
+                        let tx = tile(from - off.0, nest.x);
+                        let to = vis.x1.min(tx + nest.step + 1 + off.0);
                         let c = (f64::from(a) * f64::from(tx - g.origin.0) + f64::from(b) * f64::from(ty - g.origin.1)) as f32 + c;
                         let base = f64::from(fma((py - ty) as f32 + 0.5, b, c));
                         let (a, zero) = (f64::from(a), 0.5 - f64::from(tx + off.0));

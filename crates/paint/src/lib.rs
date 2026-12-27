@@ -25,6 +25,10 @@ mod emoji;
 mod glyf;
 pub mod glyphs;
 pub mod gradient;
+#[cfg(test)]
+mod gradient_surface_tests;
+#[cfg(test)]
+mod mask_color_tests;
 pub mod hit;
 #[cfg(test)]
 mod hit_generated_tests;
@@ -109,7 +113,7 @@ pub struct Painter {
     /// The clips that are open now: the last one is the one that counts, and it is inside all the others.
     clips: Vec<IRect>,
     /// The layers that are open: the box, the alpha, where the kept backdrop starts in `saved`, and `Canvas::nest` around it.
-    layers: Vec<(IRect, u8, usize, (i32, i32), Vec<IRect>)>,
+    layers: Vec<(IRect, u8, usize, gradient::Nest, Vec<IRect>)>,
     saved: Vec<u32>,
     /// The round clips that are open: the pixels they keep, the shape in device pixels, and where the kept pixels start in `saved`.
     /// The last one: a picture comes first in the clip.
@@ -262,7 +266,7 @@ struct State<'a, 'v> {
     list: &'a DisplayList,
     /// The clips that are open now: the last one is the one that counts, and it is inside all the others.
     clips: &'a mut Vec<IRect>,
-    layers: &'a mut Vec<(IRect, u8, usize, (i32, i32), Vec<IRect>)>,
+    layers: &'a mut Vec<(IRect, u8, usize, gradient::Nest, Vec<IRect>)>,
     saved: &'a mut Vec<u32>,
     rounds: &'a mut Vec<(IRect, canvas::Shape, usize, Rim)>,
     offsets: &'a mut Vec<(i32, i32)>,
@@ -304,7 +308,7 @@ fn shapes(st: &mut State, canvas: &mut Canvas, px: &bare_html::dom::Pixels, r: I
         return true;
     }
     let outer = canvas.nest;
-    let nest = (outer.0 + r.x0 - off.0, outer.1 + r.y0 - off.1);
+    let nest = gradient::Nest { x: outer.x + r.x0 - off.0, y: outer.y + r.y0 - off.1, ..outer };
     // The same pixels under it give the same pixels each time.
     let part = IRect { x0: vis.x0 - r.x0, y0: vis.y0 - r.y0, x1: vis.x1 - r.x0, y1: vis.y1 - r.y0 };
     if let Some(done) = st.scaled.drawn(px, size, room, nest, part)
@@ -416,7 +420,7 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 st.layers.push((r, alpha, st.saved.len(), canvas.nest, std::mem::take(&mut canvas.soft)));
                 // A surface (`Builder::surface`) has raster tiles of its own.
                 if alpha == 255 {
-                    canvas.nest = (-whole.x0, -whole.y0);
+                    canvas.nest = gradient::Nest::surface(whole);
                 }
                 if !r.is_empty() {
                     canvas.open(r, st.saved);
@@ -608,7 +612,7 @@ fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_
             }
         }
     }
-    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0), nest: (0, 0), soft: Vec::new() };
+    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0), nest: gradient::Nest::PAGE, soft: Vec::new() };
     st.clips.push(sub.bounds());
     items(st, &mut sub, body, (-r.x0, -r.y0));
     st.clips.pop();
