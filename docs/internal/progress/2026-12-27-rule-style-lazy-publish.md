@@ -53,7 +53,7 @@ performance observer, the UI key, the style cache stamp in `cascade_inner`) comp
 The `<style>` element text does not change with a CSSOM edit (as before), so `textContent` shows no edit before or after.
 
 ## Measure
-Machine: AMD Ryzen 9 5900HX (16 threads), 30 GB, Linux 7.3; other agents build at the same time, so the claim is instruction counts. 3 runs per cell, median, spread
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds, so the claim is instruction counts. 3 runs per cell, median, spread
 = (max-min)/median. `load`: page with the sheet and no script. `w`: 2,000 `setProperty` calls on rules 0-19, no read.
 `wr`: 200 times (`setProperty`, then `getComputedStyle(el).paddingTop`). Old: frozen `~/.cache/10wh/bin/bare` (commit 2b0c4784). New: this
 branch, release build with symbols. The `load` rows are the same on both, so main did not move these pages. Pages, scripts and raw
