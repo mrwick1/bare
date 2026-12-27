@@ -55,6 +55,15 @@ Instructions for one action, in millions:
 
 The plain pages are the same before and after (the control). A page of 100 nodes did not get slower. The realistic row is the page of 2,000 rows: the handler costs 7.4x less for a scroll and 5x less for a key.
 
+Measured again on main 6508ce9e7 with the list picture fix (3 runs, spread under 0.1%), thousands of instructions for one action:
+
+| Rows | Action | main | this change | win |
+|---|---|---|---|---|
+| 100 | scroll / click / key | 887 / 1,036 / 1,609 | 652 / 792 / 1,117 | 1.4x / 1.3x / 1.4x |
+| 2,000 | scroll / click / key | 4,175 / 4,731 / 9,113 | 559 / 989 / 1,681 | 7.5x / 4.8x / 5.4x |
+| 8,000 | scroll / click / key | 15,599 / 18,413 / 34,791 | 1,320 / 3,654 / 5,481 | 11.8x / 5.0x / 6.3x |
+| 2,000, no handler | scroll / click / key | 261 / 632 / 903 | 262 / 632 / 905 | same |
+
 What is left: a color change is a paint change, so each action builds the display list again. That costs about 110 instructions for each child (hdl8000 scroll 1.33 M against plain 0.46 M; hdl500 0.37 M against 0.22 M). Hypothesis: the band search of the display list over all fragments. I did not profile it. It is not part of this change.
 
 Wall time, an upper bound (other agents build at the same time): scroll at 8,000 rows 1.37 ms before, 0.44 ms after; click 1.6 to 0.65 ms; key 3.0 to 1.0 ms. The run under `systemd-run --scope -p CPUQuota=25%` gave the same wall times as a run without it: I could not show that the quota applied, so there is no number for an old device. Peak RSS: not measured (the change adds no data).
