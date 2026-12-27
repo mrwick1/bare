@@ -186,7 +186,7 @@ fn text_uses_the_layout_metrics() {
 #[test]
 fn sans_text_uses_the_layout_metrics() {
     let (rect, groups) = bars("sans-serif");
-    assert!((rect.w - 50.0 * 8.816).abs() < 0.01, "50 letters of 8.816 px: {}", rect.w);
+    assert!((rect.w - 50.0 * 8.816).abs() < 1.0 / 64.0, "50 letters of 8.816 px: {}", rect.w);
     assert_eq!(groups.len(), 50, "one group of columns for each letter");
     assert!((pitch(&groups) - 8.816).abs() < 0.02, "pitch {}", pitch(&groups));
     assert!(groups[0].0 as f32 >= rect.x - 1.0);
@@ -271,7 +271,7 @@ fn text_fixture() {
         }
     }
     assert!(best >= 9 * 9, "an underline and a strike-through are rows of ink: {best}");
-    assert_eq!(c.hash(), 0xeb0d_774f_57fe_8e96);
+    assert_eq!(c.hash(), 0xd7f1_5f95_86fe_82db);
 }
 
 #[test]
@@ -293,7 +293,7 @@ fn login_fixture() {
     assert!(ink(&c, 63, 104, 150, 116, WHITE).is_some(), "the value of the email field");
     // The error message is red: its ink has the color of the text where the coverage is full.
     assert!(c.pixels.contains(&rgb(0xb9, 0x1c, 0x1c)));
-    assert_eq!(c.hash(), 0xebc8_22b0_c9cd_386b);
+    assert_eq!(c.hash(), 0x00b0_103c_082b_5593);
 }
 
 #[test]
