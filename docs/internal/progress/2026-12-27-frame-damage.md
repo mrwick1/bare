@@ -77,13 +77,17 @@ Results:
 - Break on purpose, 2 times. (1) Every attribute counts as quiet: the count test of the box edits fails (`lang` made 0 layouts) and the many-seeds test fails (seed 207 step 16, page height 871, new 889). The default one-seed test did not see it: only the longer run did. (2) The `content: attr()` check is left out: only `a_page_whose_content_reads_an_attribute_makes_a_layout_in_a_frame` fails. The two `content` seeds of the differential did not.
 - `t` for the changed files: `browser_frame_damage_tests` 7, `browser_layout_damage_tests` 18, `browser_child_blob_tests` 3, `browser_computed_tests` 49, `browser_geometry` 1 pass.
 
+## A list picture that arrives
+
+Layout reads the size of a `list-style-image`. The frame path had no mark for its arrival, so the marker kept its old size until the next edit of that item. A quiet edit made this right before, by a layout that it did not need. This change takes that layout away, so the arrival must ask for its own. `Images::css_list` holds the numbers of the pictures that a `list-style-image` names. When one arrives, the next frame is made from nothing (`Page::relayout`), once for each arrival. Other CSS pictures make only the display list again, as before. `browser_frame_picture_tests.rs` compares the frame with one made from nothing, after the arrival and after a quiet edit.
+
 ## Found on the way (the old code has them too, not changed)
 
-The random test found five differences between a kept frame and a new frame. Each shows on the old code (the click and the hover one I ran on the old code; the others follow from the code and the test failures). I took each out of the random test, with a comment there.
+The random test found five differences (number 3 is fixed now) between a kept frame and a new frame. Each shows on the old code (the click and the hover one I ran on the old code; the others follow from the code and the test failures). I took each out of the random test, with a comment there.
 
 1. **A click** (seed 203, step 10 and 11). After a pointer press and release, a flex item of `#f1` is 303 px wide in the kept frame and 168 px in a new one, and 505 pixels differ. Hypothesis: the `:hover` and `:active` state against a frame that was made for another state (`rehover` uses the frame before the update). Related to [a click keeps the layout](2026-12-27-click-layout.md).
 2. **A `:hover` rule that moves a box** (`#f2:hover { flex: 3 }`, seed 211). The kept page and a new page settle on other boxes under the pointer. The test turns the three hover and active rules of its page off.
-3. **A CSS picture that arrives** (`set_css_image`, a `list-style-image`). The marker of a kept frame keeps its old size (7 px against 19 px). `set_css_image` moves `layout_revision`, but the frame path has no mark for it. Kind 24 is not run in this test.
+3. **A CSS picture that arrives** (`set_css_image`, a `list-style-image`). The marker of a kept frame kept its old size (7 px against 19 px). This one is fixed here, see below. Kind 24 is not run in this test.
 4. **A new cascade starts an animation again.** A page that renders all from nothing shows a running animation at another value. The test sets `animation: none` and `transition: none`.
 5. A field with focus: a new frame forgets the caret and the scroll of the field (`release_frame`), so 505 pixels of the field differ. The test does not compare pixels while an element has focus.
 
