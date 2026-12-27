@@ -18,7 +18,7 @@
 //!   reads is seen too. A page with no `transition-*`, `animation-*` or `@keyframes` anywhere never asks for a frame.
 //! - A running transition or animation is cancelled (`*cancel` event) when its element has no style (removed from the document, or in a
 //!   `display: none` subtree), when the element itself is `display: none`, and when the transition property or the animation name is no
-//!   longer in the list. The check runs at each new cascade, and the task of each event runs it first.
+//!   longer in the list. The check runs at each new cascade, and the task of each event runs it first when the page changed since the last one.
 //! - The settle rule skips the `animationiteration` tasks of an `infinite` animation (`Task::Motion(_, ITER_INFINITE)`), as it skips a quiet
 //!   timer: an infinite animation never ends, so it must not keep a session from settling.
 //!
@@ -31,7 +31,8 @@
 //! - The elements of a shadow tree are not visited.
 //! - `transitionrun` and `transitionstart` have `elapsedTime` 0 for a positive delay and the part of a negative delay otherwise.
 //!
-//! Bound (`Limit(Host(name))`): `motion-live` (transitions and animations that live, finished animations included).
+//! Bound: `MAX_LIVE` transitions and animations that live (finished animations included; an animation counts twice). One more is ignored: it
+//! shows nothing and fires no event, and the page goes on.
 
 #[path = "browser_motion_draw.rs"]
 mod draw;
@@ -488,15 +489,16 @@ impl<E: Eng> Dom<E> {
         }
     }
 
-    fn motion_new(&self, live: Live) -> R<E, u64> {
+    /// `None` at the bound: the caller ignores the transition or the animation. It does not run and fires no event, and the page goes on.
+    fn motion_new(&self, live: Live) -> Option<u64> {
         let mut s = self.motion.s.borrow_mut();
         if s.live.len() + s.animations.len() >= MAX_LIVE {
-            return Err(self.lim("motion-live"));
+            return None;
         }
         s.next += 1;
         let id = s.next;
         s.live.insert(id, live);
-        Ok(id)
+        Some(id)
     }
 
     fn motion_start_transition(&self, node: NodeId, item: &Item, from: String, to: String, part: f64, now: f64) -> R<E, ()> {
@@ -504,7 +506,7 @@ impl<E: Eng> Dom<E> {
         let delay_ms = if delay_ms < 0.0 { delay_ms * part } else { delay_ms };
         let tracks = vec![Track::between(&item.name, from, to.clone(), Ease::read(&item.ease).unwrap_or(Ease::EASE))];
         let start = now + delay_ms.max(0.0);
-        let id = self.motion_new(Live { node, kind: Kind::Transition { name: item.name.clone(), to }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way: Way::default(), fill: Fill::default(), paused: None, started: false, done: false })?;
+        let Some(id) = self.motion_new(Live { node, kind: Kind::Transition { name: item.name.clone(), to }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way: Way::default(), fill: Fill::default(), paused: None, started: false, done: false }) else { return Ok(()) };
         self.motion.s.borrow_mut().transitions.insert((node, item.name.clone()), id);
         self.schedule(now, Task::Motion(id, RUN))?;
         self.schedule(start, Task::Motion(id, START))?;
@@ -514,8 +516,10 @@ impl<E: Eng> Dom<E> {
 
     fn motion_start_animation(&self, node: NodeId, a: &Anim, (tracks, way, fill): (Vec<Track>, Way, Fill), now: f64) -> R<E, ()> {
         let (dur_ms, delay_ms) = (a.dur.max(0) as f64 / 1000.0, a.delay as f64 / 1000.0);
-        let id = self.motion_new(Live { node, kind: Kind::Animation { name: a.name.clone(), dur_ms, count: a.count }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way, fill, paused: a.paused.then_some(now), started: false, done: false })?;
-        self.motion.s.borrow_mut().animations.insert((node, a.name.clone()), Some(id));
+        let id = self.motion_new(Live { node, kind: Kind::Animation { name: a.name.clone(), dur_ms, count: a.count }, start: now + delay_ms, delay_ms, dur_ms, iter: 0, cancelled: false, tracks, way, fill, paused: a.paused.then_some(now), started: false, done: false });
+        // An ignored animation is marked as finished, so that the next cascade does not make its tracks again.
+        self.motion.s.borrow_mut().animations.insert((node, a.name.clone()), id);
+        let Some(id) = id else { return Ok(()) };
         self.schedule(now + delay_ms.max(0.0), Task::Motion(id, START))?;
         Ok(())
     }
@@ -558,8 +562,10 @@ impl<E: Eng> Dom<E> {
     /// Run one step of the task of a transition or an animation.
     pub(crate) fn motion_task(&self, it: &mut E::Vm, id: u64, step: u8) -> R<E, ()> {
         let _caller = crate::force::tag("motion task");
-        if step != CANCEL {
-            // The element may be gone: the cascade finds it and cancels.
+        // The element may be gone: the cascade finds it and cancels. That needs a change of the page, and the key says if there was one.
+        // With no change the cascade would find nothing, and its sample of the animations would restyle all the animated elements: it is
+        // due each 16 ms, so N start tasks at N elements cost N times that restyle. A read or a frame takes the sample.
+        if step != CANCEL && self.motion_key_changed(self.motion_key()) {
             match self.cascade_now(it) {
                 Err(Fault::Unsupported(_)) => {}
                 r => r.map(|_| ())?,

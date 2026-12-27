@@ -210,6 +210,8 @@ mod browser_attr_tests;
 #[cfg(test)]
 mod browser_nodelist_tests;
 #[cfg(test)]
+mod browser_motion_start_tests;
+#[cfg(test)]
 mod browser_dataset_tests;
 #[cfg(test)]
 mod browser_abort_tests;
