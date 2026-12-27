@@ -55,7 +55,7 @@
 //! The skipped tasks stay queued and keep their due times. The loader waits for the next task of any kind, so a skipped timer
 //! runs on time while the page waits for a blocking one, and a `resume` runs it when its time comes (the virtual clock moves only
 //! while a blocking task is near). `PageResult::idle_timers` (the period in ms of each skipped timer) and `idle_frames` say what a
-//! settled page left running. Not detected: a timeout that arms a new closure each time (`setTimeout(() => tick(), 1000)`)
+//! settled page left running, only with `PageLimits::report_idle`. Not detected: a timeout that arms a new closure each time (`setTimeout(() => tick(), 1000)`)
 //! is a chain of one-shots and blocks while it is within the window. A timer beyond the window never blocks, as before.
 //! Results and diagnostics name `scheme://host:port/path` only: no query, fragment, header, body or source.
 
@@ -435,6 +435,8 @@ impl Parsing {
 #[derive(Default)]
 struct Used {
     documents: usize,
+    /// When the newest document came in (`bare_net::vclock::instant`), for `Session::document_age`.
+    doc_at: Option<Instant>,
     /// What asked for each document of the run, in order (`Session::loads`).
     loads: Vec<&'static str>,
     tasks: usize,
@@ -839,6 +841,11 @@ impl Session {
         self.used.documents
     }
 
+    /// How long ago the newest document came in. `None`: no document yet.
+    pub fn document_age(&self) -> Option<Duration> {
+        self.used.doc_at.map(bare_net::vclock::since)
+    }
+
     /// What asked for each document of the run, in order: `["address bar or first load", "reload (location.reload, or a reload by the user)"]`.
     pub fn loads(&self) -> &[&'static str] {
         &self.used.loads
@@ -1120,6 +1127,7 @@ impl Session {
             b.set_scroll(bare_paint::Scroll { x: scroll.0, y: scroll.1, ..Default::default() });
         }
         self.used.documents += 1;
+        self.used.doc_at = Some(bare_net::vclock::instant());
         // The document, its scripts and its `fetch` calls share the connections and the TLS roots of one client.
         let client = base.fork();
         let fetch = (base.fork(), self.cfg.fetch);
@@ -1282,6 +1290,8 @@ impl Session {
                     let started = match Browser::<New>::make(dom, bl, ev, hp) {
                         Ok(mut b) => {
                             b.dom.popup.allowed.set(popup_allowed);
+                            // The page of a session loads faces: a script can ask for one before the first tick of the loader.
+                            b.font_link().attached.set(true);
                             if let Some(opener) = self.popup_opener.take() {
                                 b.dom.popup.attach(opener, &url);
                             }

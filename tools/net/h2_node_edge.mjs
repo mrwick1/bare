@@ -1,7 +1,9 @@
 // A test server for the edge cases of the HTTP/2 client, built on Node's `http2` (nghttp2): an oracle that is not our code.
 // usage: node h2_node_edge.mjs PORT CERT.pem KEY.pem [OPTIONS_JSON]
 // Options: maxStreams (SETTINGS_MAX_CONCURRENT_STREAMS), padding ("max" or "aligned"), idleMs (close a session after this idle time:
-// GOAWAY, then close), idleKill (destroy the socket with no GOAWAY instead), settings (more http2 settings).
+// GOAWAY, then close), idleKill (destroy the socket with no GOAWAY instead), settings (more http2 settings), refuse ("goaway": each session says
+// GOAWAY with last stream 0 at once; "rst": each stream gets REFUSED_STREAM), log (print "conn" for each session and "handled METHOD PATH" for each
+// stream that was not refused, so a test can count them even when the server refuses every request).
 // Routes (the stream API, so the server controls every frame):
 //   /plain?n=N            N bytes of a pattern with a content-length (padded when the option is set)
 //   /priority?n=N         the same, after a PRIORITY frame for the stream
@@ -15,6 +17,7 @@
 //   /slow?ms=M&n=N        N bytes after M ms
 //   /trickle?parts=P&gap=G  P parts of 100 bytes, G ms apart
 //   /upload               JSON: the bytes of the body, and their sha256
+//   /die                  the first time: destroy the session (the socket closes, no GOAWAY); later: "ok"
 //   /conns                JSON: connections so far, streams so far, the most streams open at once
 import http2 from "node:http2";
 import zlib from "node:zlib";
@@ -35,7 +38,8 @@ const text = (n) =>
       .repeat(Math.ceil(n / 44))
       .slice(0, n),
   );
-let conns = 0,
+let dies = 0,
+  conns = 0,
   streams = 0,
   open = 0,
   peak = 0;
@@ -57,11 +61,16 @@ const server = http2.createSecureServer({
 });
 server.on("session", (s) => {
   conns++;
+  if (opt.log) console.log("conn");
+  if (opt.refuse === "goaway") s.goaway(0, 0);
   s.on("error", () => {});
   if (opt.idleMs)
     s.setTimeout(opt.idleMs, () => (opt.idleKill ? s.destroy() : s.close()));
 });
 server.on("stream", async (stream, h) => {
+  stream.on("error", () => {});
+  if (opt.refuse === "rst") return stream.close(http2.constants.NGHTTP2_REFUSED_STREAM);
+  if (opt.log) console.log("handled " + h[":method"] + " " + h[":path"]);
   streams++;
   peak = Math.max(peak, ++open);
   stream.on("close", () => open--);
@@ -198,6 +207,9 @@ server.on("stream", async (stream, h) => {
         bytes: upload.length,
         sha256: createHash("sha256").update(upload).digest("hex"),
       });
+    case "/die":
+      if (dies++ === 0) return stream.session.destroy();
+      return reply({ "content-length": 2 }, Buffer.from("ok"));
     case "/conns":
       return json({ conns, streams, peak });
     default:

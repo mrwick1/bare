@@ -46,7 +46,7 @@ use crate::{Cx, inline, intrinsic};
 use bare_css::cascade::ComputedStyle;
 use bare_css::rare::groups;
 use bare_css::values::{Keyword, Length, Property, Value};
-use bare_html::dom::NodeId;
+use bare_html::dom::{NodeId, Own};
 use std::collections::HashMap;
 
 /// How deep layout goes. Each level uses some call stack (about 1 KB in a debug build), and the main thread has 8 MB.
@@ -143,12 +143,95 @@ pub fn resolve(cx: &Cx, v: Value, base: Option<f32>) -> Option<f32> {
 }
 
 /// The size of the picture of a replaced element.
-pub fn natural(cx: &Cx, node: NodeId) -> Option<(f32, f32)> {
-    cx.tree.doc.image(node).map(|&(w, h, _)| {
+pub fn natural(cx: &Cx, node: NodeId) -> Option<Own> {
+    cx.tree.doc.image(node).map(|(w, h, px)| {
+        let own = px.own().unwrap_or(Own { w: *w as f32, h: *h as f32, ratio: *w as f32 / (*h).max(1) as f32 });
         let k = cx.tree.style(node).zoom();
-        let (w, h) = (w as f32 * k, h as f32 * k);
-        if cx.flow.vertical() { (h, w) } else { (w, h) }
+        let own = Own { w: own.w * k, h: own.h * k, ratio: own.ratio };
+        if cx.flow.vertical() { Own { w: own.h, h: own.w, ratio: if own.ratio > 0.0 { 1.0 / own.ratio } else { 0.0 } } } else { own }
     })
+}
+
+/// A side that comes from the other one and a ratio, cut to 1/64 px. The product can be a little under the whole step: that does not count.
+fn side(px: f32) -> f32 {
+    crate::font::floor(px * 64.0 + 0.01) / 64.0
+}
+
+/// The content width of a picture with `width: auto`: from its height and its ratio, or its own width. `min-` and `max-`
+/// sizes of both sides count, and the ratio stays (CSS 2.1, 10.4). `None`: not a picture. `cb`: the sizes of the
+/// containing block, `None` when they are not known.
+#[inline]
+pub(crate) fn picture_width(cx: &Cx, node: NodeId, cb: (Option<f32>, Option<f32>)) -> Option<f32> {
+    natural(cx, node).map(|own| scaled::<true>(cx, node, own, None, cb).0)
+}
+
+/// The height of a picture with no `height`. A ratio of the author comes first (`ratio_height`).
+#[inline]
+fn picture_height(cx: &Cx, node: NodeId, style: &ComputedStyle, width: f32, space: Space) -> Option<f32> {
+    natural(cx, node).and_then(|own| own_height(cx, node, style, width, space, own))
+}
+
+#[cold]
+fn own_height(cx: &Cx, node: NodeId, style: &ComputedStyle, width: f32, space: Space, own: Own) -> Option<f32> {
+    if own.ratio <= 0.0 {
+        return Some(own.h);
+    }
+    if style.get(Property::Width) == Value::Keyword(Keyword::Auto) {
+        let (w, h) = scaled::<true>(cx, node, own, None, (Some(space.width), space.height));
+        if w == width {
+            return Some(h);
+        }
+    }
+    Some(side(width / own.ratio))
+}
+
+/// `picture_width` for a picture in the line of a flex container. `height`: how tall the container makes it.
+pub(crate) fn picture_basis(cx: &Cx, node: NodeId, height: Option<f32>, cb: (Option<f32>, Option<f32>)) -> Option<f32> {
+    natural(cx, node).map(|own| scaled::<false>(cx, node, own, height, cb).0)
+}
+
+/// The content size of a picture with `width: auto`. `BACK`: a width that does not come from the height goes through the height and back, as in
+/// Chrome. Each step cuts to 1/64 px. A flex container does not do it.
+#[inline(never)]
+fn scaled<const BACK: bool>(cx: &Cx, node: NodeId, own: Own, height: Option<f32>, cb: (Option<f32>, Option<f32>)) -> (f32, f32) {
+    let style = cx.tree.style(node);
+    let ratio = match style.get(Property::AspectRatio) {
+        Value::Number(r) if r > 0.0 => r,
+        _ => own.ratio,
+    };
+    let (border, padding) = border_padding(cx, style, cb.0.unwrap_or(0.0));
+    let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
+    let size = |p, base, bp: f32| resolve(cx, style.get(p), base).map(|v| if border_box { (v - bp).max(0.0) } else { v });
+    let tall = |p| size(p, cb.1, border.vertical() + padding.vertical());
+    let wide = |p| size(p, cb.0, border.horizontal() + padding.horizontal());
+    let (lo, hi) = (tall(Property::MinHeight).unwrap_or(0.0), tall(Property::MaxHeight).unwrap_or(f32::INFINITY));
+    let (least, most) = (wide(Property::MinWidth).unwrap_or(0.0), wide(Property::MaxWidth).unwrap_or(f32::INFINITY));
+    let height = height.or_else(|| tall(Property::Height)).map(|h| h.min(hi).max(lo));
+    if ratio <= 0.0 {
+        return (own.w.min(most).max(least), height.unwrap_or(own.h.min(hi).max(lo)));
+    }
+    if let Some(h) = height {
+        return (side(h * ratio), h);
+    }
+    let w = if own.w > 0.0 {
+        crate::font::lu(own.w)
+    } else {
+        // Only a ratio: as wide as the room.
+        let margin = |p| resolve(cx, style.get(p), cb.0).unwrap_or(0.0);
+        cb.0.map_or(0.0, |w| (w - margin(Property::MarginLeft) - margin(Property::MarginRight) - border.horizontal() - padding.horizontal()).max(0.0))
+    };
+    let cut = w.min(most).max(least);
+    let own_size = cut == w && own.w > 0.0;
+    let h = if own_size { crate::font::lu(own.h) } else { side(cut / ratio) };
+    let (cut, own_size, h) = if h > hi || h < lo {
+        let h = h.min(hi).max(lo);
+        let w = side(h * ratio);
+        let cut = w.min(most).max(least);
+        (cut, cut == w, if cut == w { h } else { side(cut / ratio) })
+    } else {
+        (cut, own_size, h)
+    };
+    (if own_size || !BACK { cut } else { side(h * ratio).max(least).min(cut) }, h)
 }
 
 /// `resolve` for a width that can be `min-content`, `max-content` or `fit-content`: the size of the content, for the box that `box-sizing` names.
@@ -179,6 +262,14 @@ fn content_width(cx: &mut Cx, node: NodeId, k: Keyword, cb: f32) -> f32 {
         }
     };
     if style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox) { w + bp } else { w }
+}
+
+/// The content width of a `<button>` with `display: block` or `flex` and `width: auto`: it fits its content (HTML, 15.5.2).
+#[cold]
+#[inline(never)]
+fn button_width(cx: &mut Cx, node: NodeId, cb: f32, bp: f32) -> f32 {
+    let w = content_width(cx, node, Keyword::FitContent, cb);
+    if cx.tree.style(node).get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox) { w - bp } else { w }
 }
 
 /// The four sides of something: margins, borders or padding.
@@ -359,12 +450,13 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     }
     let (width, margin_left, margin_right) = match &plan {
         Some(p) => p.widths(cx, forced, space.width, bp.horizontal()),
-        None => forced.unwrap_or_else(|| {
-            let auto = natural_size.map(|s| s.0).or_else(|| natural(cx, node).map(|(w, h)| {
-            resolve(cx, style.get(Property::Height), space.height).filter(|_| h > 0.0).map_or(w, |height| height * w / h)
-        })).or_else(|| ratio_width(cx, style, space.height, space.width));
-            widths_or(cx, node, style, space.width, bp.horizontal(), auto)
-        }),
+        None => match forced {
+            Some(known) => known,
+            None => {
+                let own = if control == Some(crate::controls::Control::Button) && style.get(Property::Width) == Value::Keyword(Keyword::Auto) { Some((button_width(cx, node, space.width, bp.horizontal()), 0.0)) } else { natural_size };
+                own_widths(cx, node, style, space, bp.horizontal(), own)
+            }
+        },
     };
     if fits {
         fit_height(cx, node, width, &mut natural_size);
@@ -379,8 +471,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
     let content = |v: f32| if border_box { (v - bp.vertical()).max(0.0) } else { v };
     let height = tall.or_else(|| if plan.is_some() || sides.is_some() { None } else { resolve(cx, style.get(Property::Height), space.height).map(content) }).or(natural_size.map(|s| s.1));
-    let by_ratio = if height.is_none() && plan.is_none() && sides.is_none() { ratio_height(style, width, &bp) } else { None };
-    let height = height.or(by_ratio).or_else(|| natural(cx, node).filter(|&(w, _)| w > 0.0).map(|(w, h)| width * h / w));
+    let by_ratio = if height.is_none() && plan.is_none() && sides.is_none() { ratio_height(cx, node, style, width, space, &bp) } else { None };
+    let height = height.or(by_ratio);
     let min = resolve(cx, style.get(Property::MinHeight), space.height).map_or(0.0, content);
     let max = resolve(cx, style.get(Property::MaxHeight), space.height).map(content);
     let clamp = |h: f32| max.map_or(h, |m| h.min(m)).max(min);
@@ -393,7 +485,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     // only if the content does not fit, so the layout below runs again when it does not. In a layout that runs again,
     // the boxes inside keep what they found the first time: else each level of `auto` boxes would double the work.
     // `scrollbar-width: none`: the box scrolls with no bar, so no side ever gets one.
-    let shown = !(matches!(ox, Keyword::Auto | Keyword::Scroll) || matches!(oy, Keyword::Auto | Keyword::Scroll)) || !cx.tree.no_bars(node);
+    let bar = bar_of(cx, node, ox, oy);
+    let shown = bar > 0.0;
     let auto = (shown && oy == Keyword::Auto, shown && ox == Keyword::Auto);
     let mut bars = (shown && oy == Keyword::Scroll, shown && ox == Keyword::Scroll);
     // Chrome reserves the scrollbar of a `<textarea>` that scrolls, whether it is there or not: the text wraps at `cols`.
@@ -409,7 +502,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     let (number, waiting, mut again) = (cx.number, cx.waiting, false);
     let mut width = width;
     let (kids, floats_bottom) = loop {
-        let (gx, gy) = (if bars.0 { SCROLLBAR } else { 0.0 }, if bars.1 { SCROLLBAR } else { 0.0 });
+        let (gx, gy) = (if bars.0 { bar } else { 0.0 }, if bars.1 { bar } else { 0.0 });
         if cx.tree.kind(node) == Kind::ListItem {
             cx.marker = Some(node);
             // The marker goes on the first line inside the item (`inline.rs`). If no line takes it, it goes at the top.
@@ -443,6 +536,10 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
                 Context::Table => crate::table::layout(cx, node, Space { height: space.height, ..inner }, bp, plan.as_ref().expect("a table has a plan")),
             };
             cx.depth -= 1;
+            if context(cx, node) != Context::Flow {
+                // The items or cells wrote their list numbers. The marker of this box, or of a list item around it, still needs its own.
+                cx.number = number;
+            }
             if style.has(groups::LAYOUT) && crate::columns::size_contained(cx.tree.styles, style).1 { Kids { y: crate::columns::placeholder(cx.tree.styles, style, Property::ContainIntrinsicHeight), open: false, bottom: Strut::default(), baseline: None, ..kids } } else { kids }
         } else {
             Kids { y: 0.0, top: Strut::default(), bottom: Strut::default(), open: top_open, baseline: None, top_y: here.y }
@@ -464,7 +561,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
                 cx.work += (cx.out.len() - fragment) as u64;
                 // A box that shrinks to fit its content gets wider by the scrollbar, so the content keeps its room.
                 if need.0 && !bars.0 && forced.is_some() && matches!(cx.tree.kind(node), Kind::Atomic | Kind::Float) && style.get(Property::Width) == Value::Keyword(Keyword::Auto) {
-                    width += SCROLLBAR;
+                    width += bar;
                 }
                 bars = need;
                 cx.out.truncate(fragment + 1);
@@ -487,7 +584,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         cx.marker = None;
         inline::lone_marker(cx, node, bp.left, bp.top);
     }
-    let gy = if bars.1 { SCROLLBAR } else { 0.0 };
+    let gy = if bars.1 { bar } else { 0.0 };
 
     let mut done = Done { fragment, margin_top, margin_bottom, margin_left, margin_right, ..Done::default() };
     done.baseline = kids.baseline.map(|b| b + bp.top);
@@ -519,9 +616,9 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
             done.content
         }
     };
-    // Chrome centers the content of a `<button>` in its height.
-    if control == Some(crate::controls::Control::Button) && content_height > natural + gy {
-        let dy = (content_height - gy - natural) / 2.0;
+    // Chrome centers the content of a `<button>` in its height. The items of a grid or a flex button have that height for themselves.
+    if control == Some(crate::controls::Control::Button) && content_height > natural + gy && !matches!(style.get(Property::Display), Value::Keyword(Keyword::Grid | Keyword::InlineGrid | Keyword::Flex | Keyword::InlineFlex)) {
+        let dy = crate::font::share(content_height - gy - natural, 2.0);
         let mut j = fragment + 1;
         while j < cx.out.len() {
             cx.out[j].rect.y += dy;
@@ -555,7 +652,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     if position != Keyword::Static && cx.waiting > 0 {
         // The containing block of the absolute boxes inside: this padding box.
         // The scrollbars are not in it: absolute boxes measure from the client edge.
-        let gx = if bars.0 { SCROLLBAR } else { 0.0 };
+        let gx = if bars.0 { bar } else { 0.0 };
         let pad = Rect { x: border.left, y: border.top, w: width + padding.horizontal() - gx, h: done.height - border.vertical() - gy };
         out_of_flow(cx, fragment, pad, false, true);
     }
@@ -605,7 +702,7 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
                 crate::fragment::Kind::Static => {
                     let is_fixed = cx.tree.position(f.node) == Keyword::Fixed;
                     if if is_fixed { fixed } else { abs && !inside } {
-                        found.push((f.node, x - pad.x, y - pad.y));
+                        found.push((f.node, Rect { x: x - pad.x, y: y - pad.y, ..f.rect }));
                     }
                 }
                 crate::fragment::Kind::Box if cx.tree.kind(f.node) == Kind::Inline && cx.tree.position(f.node) != Keyword::Static => {
@@ -624,7 +721,7 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
             }
             i += 1;
         }
-        for (node, sx, sy) in found.drain(..) {
+        for (node, stat) in found.drain(..) {
             // The nearest positioned inline box above it, inside `at`. Its containing block goes from the top-left of the
             // padding box of its first fragment to the bottom-right of the padding box of its last one (CSS 2.1, 10.1).
             let mut cb = pad;
@@ -641,7 +738,7 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
                 }
                 up = cx.tree.box_parent(n);
             }
-            absolute(cx, node, sx + pad.x - cb.x, sy + pad.y - cb.y, cb, &mut anchors);
+            absolute(cx, node, Rect { x: stat.x + pad.x - cb.x, y: stat.y + pad.y - cb.y, ..stat }, cb, &mut anchors);
         }
         if !(fixed && cx.fixed) || i == cx.out.len() {
             break;
@@ -650,12 +747,31 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
     }
 }
 
-/// `aspect-ratio` with an `auto` height: the height comes from the width, for the content box or the border box (CSS Sizing 4).
+/// `aspect-ratio` with an `auto` height: the height comes from the width, for the content box or the border box (CSS Sizing 4). The ratio of
+/// a picture (`auto 3/2`, a negative number) is always of the content box.
 #[inline]
-fn ratio_height(style: &ComputedStyle, width: f32, bp: &Sides) -> Option<f32> {
-    let Value::Number(r) = style.get(Property::AspectRatio) else { return None };
+fn ratio_height(cx: &Cx, node: NodeId, style: &ComputedStyle, width: f32, space: Space, bp: &Sides) -> Option<f32> {
+    let r = match style.get(Property::AspectRatio) {
+        Value::Number(r) if r > 0.0 => r,
+        v => {
+            let own = picture_height(cx, node, style, width, space);
+            return own.or(if let Value::Number(r) = v { Some(side(width / -r)) } else { None });
+        }
+    };
     let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
-    Some(if border_box { ((width + bp.horizontal()) / r - bp.vertical()).max(0.0) } else { width / r })
+    Some(if border_box { side(((width + bp.horizontal()) / r - bp.vertical()).max(0.0)) } else { side(width / r) })
+}
+
+/// How thick the scrollbars of a box with this `overflow` are, 0 for none.
+fn bar_of(cx: &Cx, node: NodeId, ox: Keyword, oy: Keyword) -> f32 {
+    if [ox, oy].iter().any(|k| matches!(k, Keyword::Auto | Keyword::Scroll)) { cx.tree.bar(node) } else { 0.0 }
+}
+
+/// The widths of a box that the caller has no width for. `own`: the size of a form control.
+#[inline]
+fn own_widths(cx: &mut Cx, node: NodeId, style: &ComputedStyle, space: Space, bp: f32, own: Option<(f32, f32)>) -> (f32, f32, f32) {
+    let auto = own.map(|s| s.0).or_else(|| picture_width(cx, node, (Some(space.width), space.height))).or_else(|| ratio_width(cx, style, space.height, space.width));
+    widths_or(cx, node, style, space.width, bp, auto)
 }
 
 /// A textarea with `field-sizing: content` is no wider than the `room` in its container.
@@ -679,10 +795,12 @@ fn taller(own: &Option<(f32, f32)>, height: &Option<f32>, min: f32, max: Option<
     own.zip(*height).is_some_and(|(o, h)| o.1 > max.map_or(h, |m| h.min(m)).max(min) + 0.01)
 }
 
-/// Lay out one absolutely positioned box in the containing block `cb`, with its static position `sx`, `sy` (both from
-/// the corner of `cb`). Its fragment goes at the end of the list, placed from the border box around `cb`.
-fn absolute(cx: &mut Cx, node: NodeId, sx: f32, sy: f32, cb: Rect, anchors: &mut crate::anchors::Anchors) {
+/// Lay out one absolutely positioned box in the containing block `cb`, with its static position `stat`, from the corner
+/// of `cb`. In a flex or grid container it has a size: the room that the box is aligned in. Its fragment goes at the end of the list, placed from the border box around `cb`.
+fn absolute(cx: &mut Cx, node: NodeId, stat: Rect, cb: Rect, anchors: &mut crate::anchors::Anchors) {
     cx.waiting = cx.waiting.saturating_sub(1);
+    let (fx, fy) = if (stat.w, stat.h) == (0.0, 0.0) { (0.0, 0.0) } else { crate::flex::rest(cx, node) };
+    let (sx, sy) = ((stat.x + stat.w * fx, fx), (stat.y + stat.h * fy, fy));
     let style = cx.tree.style(node);
     let (border, padding) = border_padding(cx, style, cb.w);
     let (bp_x, bp_y) = (border.horizontal() + padding.horizontal(), border.vertical() + padding.vertical());
@@ -690,7 +808,7 @@ fn absolute(cx: &mut Cx, node: NodeId, sx: f32, sy: f32, cb: Rect, anchors: &mut
     let content = |v: f32| if border_box { (v - bp_x).max(0.0) } else { v };
     let lo = wide(cx, node, style.get(Property::MinWidth), Some(cb.w), cb.w).map_or(0.0, content);
     let hi = wide(cx, node, style.get(Property::MaxWidth), Some(cb.w), cb.w).map_or(f32::INFINITY, content);
-    let fixed = wide(cx, node, style.get(Property::Width), Some(cb.w), cb.w).map(content);
+    let fixed = wide(cx, node, style.get(Property::Width), Some(cb.w), cb.w).map(content).or_else(|| picture_width(cx, node, (Some(cb.w), Some(cb.h))));
     let get = |p, base: f32| resolve(cx, style.get(p), Some(base));
     let size = |p, base: f32, bp: f32| get(p, base).map(|v| if border_box { (v - bp).max(0.0) } else { v });
     // Percent margins are of the width of the containing block, on all four sides.
@@ -715,7 +833,8 @@ fn absolute(cx: &mut Cx, node: NodeId, sx: f32, sy: f32, cb: Rect, anchors: &mut
     // `min-height` and `max-height` apply in `sized`.
     let fill = match (top, bottom, height) {
         // `height: fit-content` (and the other content sizes) takes the content height, also between two fixed sides.
-        (Some(t), Some(b), None) if !matches!(style.get(Property::Height), Value::Keyword(Keyword::MinContent | Keyword::MaxContent | Keyword::FitContent)) => Some((cb.h - t - b - my.0.unwrap_or(0.0) - my.1.unwrap_or(0.0) - bp_y).max(0.0)),
+        // With an `aspect-ratio` the height comes from the width.
+        (Some(t), Some(b), None) if !matches!(style.get(Property::AspectRatio), Value::Number(_)) && !matches!(style.get(Property::Height), Value::Keyword(Keyword::MinContent | Keyword::MaxContent | Keyword::FitContent)) => Some((cb.h - t - b - my.0.unwrap_or(0.0) - my.1.unwrap_or(0.0) - bp_y).max(0.0)),
         _ => None,
     };
     let marker = cx.marker.take();
@@ -730,17 +849,20 @@ fn absolute(cx: &mut Cx, node: NodeId, sx: f32, sy: f32, cb: Rect, anchors: &mut
 
 /// One axis of an absolutely positioned box (CSS 2.1, 10.3.7 for the width, 10.6.4 for the height). `cb`: the size of
 /// the containing block. `start`, `end`: `left` and `right` (or `top` and `bottom`), `None` for `auto`. `size`: the
-/// content size, if it is not `auto`. `m`: the margins. `bp`: the borders and padding. `stat`: the static position.
+/// content size, if it is not `auto`. `m`: the margins. `bp`: the borders and padding. `stat`: the static position, and `part` of the box is before it.
 /// `fit`: the size for `auto`, given the room. Gives the start of the margin box, the content size, and the margins.
 #[allow(clippy::too_many_arguments)]
-fn axis(cx: &mut Cx, cb: f32, start: Option<f32>, end: Option<f32>, size: Option<f32>, m: (Option<f32>, Option<f32>), bp: f32, stat: f32, fit: impl FnOnce(&mut Cx, f32) -> f32) -> (f32, f32, f32, f32) {
+fn axis(cx: &mut Cx, cb: f32, start: Option<f32>, end: Option<f32>, size: Option<f32>, m: (Option<f32>, Option<f32>), bp: f32, (stat, part): (f32, f32), fit: impl FnOnce(&mut Cx, f32) -> f32) -> (f32, f32, f32, f32) {
     let (m1, m2) = (m.0.unwrap_or(0.0), m.1.unwrap_or(0.0));
     match (start, end, size) {
         (Some(s), Some(e), Some(z)) => {
             // Nothing is `auto`: `auto` margins share what is left, else the end is ignored (left to right).
             let rest = cb - s - e - z - bp;
             match m {
-                (None, None) if rest >= 0.0 => (s, z, rest / 2.0, rest / 2.0),
+                (None, None) if rest >= 0.0 => {
+                    let half = crate::font::share(rest, 2.0);
+                    (s, z, half, rest - half)
+                },
                 (None, None) => (s, z, 0.0, rest),
                 (None, Some(b)) => (s, z, rest - b, b),
                 (Some(a), None) => (s, z, a, rest - a),
@@ -749,7 +871,12 @@ fn axis(cx: &mut Cx, cb: f32, start: Option<f32>, end: Option<f32>, size: Option
         }
         // Both sides are fixed: the box fills the room between them.
         (Some(s), Some(e), None) => (s, (cb - s - e - m1 - m2 - bp).max(0.0), m1, m2),
-        (None, None, z) => (stat, z.unwrap_or_else(|| fit(cx, cb - stat - m1 - m2 - bp)), m1, m2),
+        (None, None, z) => {
+            // Around the static position there is as much room as on its smaller side.
+            let room = if part == 0.0 { cb - stat } else if part == 1.0 { stat } else { stat.min(cb - stat) * 2.0 };
+            let z = z.unwrap_or_else(|| fit(cx, room - m1 - m2 - bp));
+            (stat - part * (z + m1 + m2 + bp), z, m1, m2)
+        }
         (Some(s), None, z) => (s, z.unwrap_or_else(|| fit(cx, cb - s - m1 - m2 - bp)), m1, m2),
         (None, Some(e), z) => {
             let z = z.unwrap_or_else(|| fit(cx, cb - e - m1 - m2 - bp));
@@ -758,7 +885,7 @@ fn axis(cx: &mut Cx, cb: f32, start: Option<f32>, end: Option<f32>, size: Option
     }
 }
 
-/// The width of a scrollbar: the classic ones of Chrome on Linux and Windows. The overlay scrollbars of macOS and phones take no room.
+/// The width of a scrollbar with `scrollbar-width: auto`: the classic ones of Chrome on Linux and Windows. The overlay scrollbars of macOS and phones take no room.
 pub const SCROLLBAR: f32 = 15.0;
 
 /// The right edge of the content inside the fragment `at`, from its left border edge. `at` is the last fragment that is
@@ -797,7 +924,10 @@ pub(crate) fn solve_margins(ml: Option<f32>, mr: Option<f32>, cb: f32, bp: f32, 
         Some(w) => {
             let rest = cb - bp - w;
             match (ml, mr) {
-                (None, None) if rest >= 0.0 => (w, rest / 2.0, rest / 2.0),
+                (None, None) if rest >= 0.0 => {
+                    let half = crate::font::share(rest, 2.0);
+                    (w, half, rest - half)
+                },
                 (None, None) => (w, 0.0, rest),
                 (None, Some(r)) if rest - r >= 0.0 => (w, rest - r, r),
                 (None, Some(_)) => (w, 0.0, rest),
@@ -820,10 +950,13 @@ pub(crate) fn ratio_width(cx: &Cx, style: &ComputedStyle, cb_height: Option<f32>
     let Value::Number(r) = style.get(Property::AspectRatio) else { return None };
     let h = resolve(cx, style.get(Property::Height), cb_height)?;
     if style.get(Property::BoxSizing) != Value::Keyword(Keyword::BorderBox) {
-        return Some(h * r);
+        return Some(side(h * r.abs()));
     }
     let (border, padding) = border_padding(cx, style, cb_width);
-    Some((h * r - border.horizontal() - padding.horizontal()).max(0.0))
+    if r < 0.0 {
+        return Some(side((h - border.vertical() - padding.vertical()).max(0.0) * -r));
+    }
+    Some(side((h * r - border.horizontal() - padding.horizontal()).max(0.0)))
 }
 
 /// `widths`, with `auto`: the width of a box that is not as wide as its container when `width` is `auto` (a form
@@ -895,6 +1028,7 @@ pub(crate) fn children(cx: &mut Cx, node: NodeId, space: Space, top_open: bool, 
     let tree = cx.tree;
     // A copy of the `Tree`, so that the loop over the children does not hold `cx`, and the loop body can change it.
     let mut counter = tree.counter(node);
+    let part = align_part(cx, node);
     for child in tree.children(node) {
         if kids.y > stop {
             break;
@@ -907,26 +1041,7 @@ pub(crate) fn children(cx: &mut Cx, node: NodeId, space: Space, top_open: bool, 
                 let pos = next(&kids, here);
                 let (forced, moved) = if cx.floats.is_empty() { (None, None) } else { avoid_floats(cx, b, space, pos) };
                 if let Some(y) = moved {
-                    // Clearance: the block goes down to `y`, below the floats. Its top margin no longer collapses with
-                    // the margins above it: they are resolved here.
-                    if kids.open {
-                        kids.top_y = here.y + here.strut.with(kids.bottom).sum();
-                        kids.open = false;
-                        kids.top = kids.bottom;
-                    }
-                    kids.bottom = Strut::default();
-                    let mt = resolve(cx, cx.tree.style(b).get(Property::MarginTop), Some(space.width)).unwrap_or(0.0);
-                    let done = sized(cx, b, space, forced, None, Pos { x: here.x, y: y - mt, strut: Strut::default() });
-                    let top = Strut { positive: mt.max(0.0), negative: mt.min(0.0) }.with(done.top);
-                    let y = y - mt - kids.top_y + top.sum();
-                    cx.out[done.fragment].rect.y = y + dy;
-                    cx.out[done.fragment].rect.x += dx;
-                    kids.y = y + done.height;
-                    if let Some(b) = done.baseline {
-                        kids.baseline = Some(y + b);
-                    }
-                    kids.bottom.add(done.margin_bottom);
-                    kids.bottom.merge(done.bottom);
+                    cleared(cx, b, space, forced, &mut kids, here, y, (dx, dy), part);
                     continue;
                 }
                 let done = if stable && cx.floats.is_empty() {
@@ -941,11 +1056,17 @@ pub(crate) fn children(cx: &mut Cx, node: NodeId, space: Space, top_open: bool, 
                     let y = if kids.open { 0.0 } else { kids.y + kids.bottom.sum() };
                     cx.out[done.fragment].rect.y = y + dy;
                     cx.out[done.fragment].rect.x += dx;
+                    if part > 0.0 {
+                        align(cx, b, space, done.fragment, part);
+                    }
                     continue;
                 }
                 let y = place(&mut kids, here);
                 cx.out[done.fragment].rect.y = y + dy;
                 cx.out[done.fragment].rect.x += dx;
+                if part > 0.0 {
+                    align(cx, b, space, done.fragment, part);
+                }
                 kids.y = y + done.height;
                 if let Some(b) = done.baseline {
                     kids.baseline = Some(y + b);
@@ -957,7 +1078,7 @@ pub(crate) fn children(cx: &mut Cx, node: NodeId, space: Space, top_open: bool, 
             Child::Lines(first, last) => {
                 let from = cx.out.len();
                 let pos = next(&kids, here);
-                let lines = inline::lines(cx, node, first, last, space.width, (here.x, pos.y + pos.strut.sum()));
+                let lines = inline::lines(cx, node, first, last, (space.width, space.height), (here.x, pos.y + pos.strut.sum()));
                 if !lines.any {
                     // Only empty inline boxes or floats: no line, and the margins go on through. The floats go where
                     // the first line would be.
@@ -975,6 +1096,57 @@ pub(crate) fn children(cx: &mut Cx, node: NodeId, space: Space, top_open: bool, 
         }
     }
     kids
+}
+
+/// Lay out the block `b` that goes down to `y`, below the floats (see `children`, whose frame must stay small).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn cleared(cx: &mut Cx, b: NodeId, space: Space, forced: Option<(f32, f32, f32)>, kids: &mut Kids, here: Pos, y: f32, (dx, dy): (f32, f32), part: f32) {
+    // Clearance: the block goes down to `y`, below the floats. Its top margin no longer collapses with
+    // the margins above it: they are resolved here.
+    if kids.open {
+        kids.top_y = here.y + here.strut.with(kids.bottom).sum();
+        kids.open = false;
+        kids.top = kids.bottom;
+    }
+    kids.bottom = Strut::default();
+    let mt = resolve(cx, cx.tree.style(b).get(Property::MarginTop), Some(space.width)).unwrap_or(0.0);
+    let done = sized(cx, b, space, forced, None, Pos { x: here.x, y: y - mt, strut: Strut::default() });
+    let top = Strut { positive: mt.max(0.0), negative: mt.min(0.0) }.with(done.top);
+    let y = y - mt - kids.top_y + top.sum();
+    cx.out[done.fragment].rect.y = y + dy;
+    cx.out[done.fragment].rect.x += dx;
+    if part > 0.0 {
+        align(cx, b, space, done.fragment, part);
+    }
+    kids.y = y + done.height;
+    if let Some(b) = done.baseline {
+        kids.baseline = Some(y + b);
+    }
+    kids.bottom.add(done.margin_bottom);
+    kids.bottom.merge(done.bottom);
+}
+
+/// `<center>` and `align` move the blocks too: the part of the room beside a block that goes to its left.
+/// (A function of its own: `children` calls itself, so its frame must stay small.)
+fn align_part(cx: &Cx, node: NodeId) -> f32 {
+    match cx.tree.style(node).get(Property::TextAlign) {
+        Value::Keyword(Keyword::WebkitCenter) => 0.5,
+        Value::Keyword(Keyword::WebkitRight) => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// Move the block `node` by `part` of the room beside it (`-webkit-center`, `-webkit-right`). An `auto` margin takes the room first.
+#[cold]
+#[inline(never)]
+fn align(cx: &mut Cx, node: NodeId, space: Space, fragment: usize, part: f32) {
+    let style = cx.tree.style(node);
+    let margin = |p| resolve(cx, style.get(p), Some(space.width));
+    if let (Some(l), Some(r)) = (margin(Property::MarginLeft), margin(Property::MarginRight)) {
+        let room = space.width - l - r - cx.out[fragment].rect.w;
+        cx.out[fragment].rect.x += crate::font::lu(room.max(0.0) * part);
+    }
 }
 
 /// Where the next child starts in the BFC: see `Pos`.
@@ -1057,7 +1229,7 @@ pub(crate) mod tests {
     /// The default font of the tests. Their expected numbers come from the box model and from a letter of 0.6 em wide (`font::LETTER`, Noto Sans
     /// Mono), so a page that sets no `font-family` gets `monospace`. The initial `font-family` is `sans-serif`: a test of proportional text
     /// uses `run_in` and `rect_in` with no default font (`font::tests`).
-    pub const MONO: &str = "html { font-family: monospace }";
+    pub const MONO: &str = "html { font-family: monospace; font-size: 16px }";
 
     pub fn run(html: &str, css: &str) -> (Document, crate::fragment::Layout) {
         run_in(html, css, MONO)
@@ -1470,7 +1642,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_very_deep_tree_stops_at_the_limit() {
-        let (_, layout) = run(&"<div>".repeat(50_000), "");
-        assert!(layout.fragments.len() <= super::MAX_DEPTH + 3, "{}", layout.fragments.len());
+        // A debug build needs more than the 2 MB stack of a test thread for `MAX_DEPTH` levels.
+        let fragments = std::thread::Builder::new().stack_size(64 << 20).spawn(|| run(&"<div>".repeat(50_000), "").1.fragments.len()).unwrap().join().unwrap();
+        assert!(fragments <= super::MAX_DEPTH + 3, "{fragments}");
     }
 }

@@ -111,7 +111,7 @@ fn good_and_bad_values() {
 
 #[test]
 fn shorthands_split() {
-    assert_eq!(text("outline", "2px dashed"), ["outline-color: Initial", "outline-style: dashed", "outline-width: 2px"].map(str::to_string));
+    assert_eq!(text("outline", "2px dashed"), ["outline-style: dashed", "outline-color: Initial", "outline-width: 2px"].map(str::to_string));
     assert_eq!(text("text-decoration", "underline line-through wavy")[..2], ["text-decoration-line: underline line-through".to_string(), "text-decoration-style: wavy".to_string()]);
     assert_eq!(text("border-radius", "10px / 20px")[0], "border-top-left-radius: 10px 20px");
     assert_eq!(text("border-radius", "10px / 10px")[0], "border-top-left-radius: 10px");

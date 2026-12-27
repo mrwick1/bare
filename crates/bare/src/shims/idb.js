@@ -217,11 +217,11 @@
         // Queue momentarily empty. A spec transaction commits only when control returns to the event
         // loop with no request pending, not on the first empty microtask. The `idb` wrapper and
         // `await` enqueue the next request several microtask hops later, inside this same task, so we
-        // wait for the next task boundary and commit only if the queue is still empty then.
+        // wait for the next task (`task`, no 4 ms clamp) and commit only if the queue is still empty then.
         t.on = false;
         if (t.graceOn) return;
         t.graceOn = true;
-        setTimeout(function () {
+        task(function () {
           t.graceOn = false;
           if (t.dead || t.on) return;
           if (t.q.length) { kick(tx); return; }
@@ -230,7 +230,7 @@
           done(t);
           tx.dispatchEvent(new Event('complete'));
           if (t.after) t.after();
-        }, 0);
+        });
         return;
       }
       var v;

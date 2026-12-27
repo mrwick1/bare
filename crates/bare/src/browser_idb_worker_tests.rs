@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 const URL: &str = "https://web.example/";
 
-fn dir(name: &str) -> PathBuf {
+pub(crate) fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("bare-idb-worker-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     d
@@ -22,7 +22,7 @@ fn dir(name: &str) -> PathBuf {
 
 /// Run the page `html` at `URL` until its script sets `done`, and give `done`. `isolated`: an isolated agent, so a worker runs on
 /// its own thread. `profile`: the storage is saved in that directory; the page, the storage and the profile end at return.
-fn page(html: &str, isolated: bool, profile: Option<&Path>) -> String {
+pub(crate) fn page(html: &str, isolated: bool, profile: Option<&Path>) -> String {
     let (html, profile) = (html.to_string(), profile.map(Path::to_path_buf));
     std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
         let profile = profile.map(|d| Profile::open(&d).unwrap());

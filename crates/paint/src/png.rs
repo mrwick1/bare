@@ -16,11 +16,15 @@ pub fn encode(canvas: &Canvas, out: impl Write) -> io::Result<()> {
     e.set_filter(png::Filter::Sub);
     let mut writer = e.write_header().map_err(io::Error::other)?;
     let mut stream = writer.stream_writer().map_err(io::Error::other)?;
-    let mut row = Vec::with_capacity(canvas.width as usize * 3);
+    let mut row = vec![0; canvas.width as usize * 3];
+    let mut last: Option<&[u32]> = None;
     for line in canvas.pixels.chunks(canvas.width.max(1) as usize) {
-        row.clear();
-        for &p in line {
-            row.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+        // Many rows of a page are the same as the row above: those bytes are in `row` already.
+        if last != Some(line) {
+            for (to, &p) in row.chunks_exact_mut(3).zip(line) {
+                to.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+            }
+            last = Some(line);
         }
         stream.write_all(&row)?;
     }

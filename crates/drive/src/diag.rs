@@ -106,6 +106,7 @@ fn line(r: &Rec) -> String {
         (None, s) => s.to_string(),
     };
     let mock = if r.mock == 0 { String::new() } else { format!(" mock #{}", r.mock) };
+    let mock = if r.cached { format!("{mock} cached") } else { mock };
     format!("{what} {} {} {}B{mock} {:.0}ms #{}", kind(&r.url), crate::run::safe_url(&r.url), r.bytes, (r.ttfb + r.body) as f64 / 1000.0, r.id)
 }
 
@@ -208,7 +209,7 @@ pub fn signals(p: &mut bare::page::Page, full: bool) -> (usize, usize, bool, boo
         (false, false)
     } else {
         p.inspect(|d, frame| {
-            let cx = crate::locate::Cx { doc: d, styles: &frame.styles };
+            let cx = crate::locate::Cx::new(d, &frame.styles);
             let (mut challenge, mut password) = (false, false);
             let mut stack = vec![d.root()];
             while let Some(n) = stack.pop() {

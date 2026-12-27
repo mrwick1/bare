@@ -26,7 +26,7 @@ struct Page {
 
 /// The default font of these tests: Noto Sans Mono. The fixtures and their hashes were made with it (the fixtures were drawn in Chrome with that
 /// font), and the initial `font-family` is `sans-serif`. Only the bars tests below and the Sans pen test use the proportional face.
-const MONO: &str = "html { font-family: monospace }";
+const MONO: &str = "html { font-family: monospace; font-size: 16px }";
 
 /// Parse, cascade (the browser sheet and the `<style>` elements) and lay out.
 fn page(html: &str) -> Page {
@@ -137,12 +137,12 @@ fn borders() {
     assert_eq!(c.pixel(17, 120), rgb(0x99, 0, 0x99));
     assert_eq!(c.pixel(18, 120), WHITE);
     assert_eq!(c.pixel(60, 102), WHITE);
-    assert_eq!(c.hash(), 0x9a3b_3f0e_8d81_86b6);
+    assert_eq!(c.hash(), 0x8b7b_5de5_a307_fcb6);
 }
 
 /// 50 bars at 16 px in a wide window: lay out the page, draw it, and give the layout rectangle of the run and the columns of ink of each bar.
 fn bars(family: &str) -> (bare_layout::fragment::Rect, Vec<(u32, u32)>) {
-    let mut doc = tree::parse(&format!("<!doctype html><body style='margin:0;font-family:{family}'><div style='width:2000px'>{}</div>", "|".repeat(50)));
+    let mut doc = tree::parse(&format!("<!doctype html><body style='margin:0;font-family:{family};font-size:16px'><div style='width:2000px'>{}</div>", "|".repeat(50)));
     let viewport = (2000.0, 40.0);
     let mut rules = RuleSet::new(viewport);
     rules.add(&mut doc, UA_CSS, Origin::UserAgent);
@@ -293,7 +293,7 @@ fn login_fixture() {
     assert!(ink(&c, 63, 104, 150, 116, WHITE).is_some(), "the value of the email field");
     // The error message is red: its ink has the color of the text where the coverage is full.
     assert!(c.pixels.contains(&rgb(0xb9, 0x1c, 0x1c)));
-    assert_eq!(c.hash(), 0x00b0_103c_082b_5593);
+    assert_eq!(c.hash(), 0x6b6a_e4b5_943b_fc67);
 }
 
 #[test]
@@ -399,7 +399,7 @@ fn positioned_boxes_and_floats_paint_over_block_backgrounds() {
 
 /// A page with no margin, so that a box is at (0, 0).
 fn bare(body: &str) -> Canvas<'static> {
-    render(&format!("<!doctype html><style>body{{margin:0}}</style>{body}"))
+    render(&format!("<!doctype html><style>body{{margin:0}}input,button,select{{font-family:monospace}}</style>{body}"))
 }
 
 const GRAY: u32 = 0xff76_7676;
@@ -447,9 +447,9 @@ fn a_page_that_styles_the_control_gets_a_css_box() {
 fn checkboxes_radios_buttons_and_selects() {
     let c = bare("<input type=checkbox checked style='position:absolute;left:0;top:0;margin:0'><input type=radio checked style='position:absolute;left:20px;top:0;margin:0'><input type=checkbox style='position:absolute;left:40px;top:0;margin:0'>");
     assert_eq!(c.pixel(6, 1), BLUE, "checked: blue box");
-    assert_eq!(c.pixel(0, 0), 0xff9e_cbff, "the corner of the blue box is a light blue (Chrome: a9d0ff)");
+    assert_eq!(c.pixel(0, 0), 0xffa9_d0ff, "the corner of the blue box is a light blue, as in Chrome");
     assert_eq!(c.pixel(26, 6), BLUE, "radio dot");
-    assert_eq!(c.pixel(20, 6), BLUE, "radio ring");
+    assert_eq!(c.pixel(20, 6), 0xff40_97ff, "the edge of the radio ring is a lighter blue, as in Chrome");
     assert_eq!(c.pixel(40, 6), GRAY, "an empty box has a gray border");
     assert_eq!(c.pixel(46, 6), WHITE);
     let b = bare("<button style='position:absolute;left:0;top:0;margin:0'>Go</button><input type=submit style='position:absolute;top:40px;left:0;margin:0'>");
@@ -750,8 +750,8 @@ fn the_svg_fixture() {
     let c = render(fixture!("svg"));
     // The first icon: a chevron of 2 px strokes in the color of the text (#123), with round ends, in a box of 24 px at (8, 8).
     assert!(ink(&c, 8, 8, 32, 32, WHITE).is_some());
-    // Against Chrome 155 at the same font: 1,010 of 320,000 pixels differ, 2 by more than 64 levels (the edge of a curve).
-    assert_eq!(c.hash(), 0x733e_1aff_a0f8_b851);
+    // Against Chrome 159: 28 of the 120,000 pixels differ, by 6 of 255 at most.
+    assert_eq!(c.hash(), 0xe4eb_36bb_9ccf_0eb4);
 }
 
 #[test]
