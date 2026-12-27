@@ -136,6 +136,11 @@ impl Realm {
         self.api.external_live = bytes;
     }
 
+    /// Ask for a collection at the next allocating op of the running script (`Heap::demand_task`).
+    pub fn raw_demand_collect(&mut self) {
+        self.heap.demand_task();
+    }
+
     pub fn raw_add_external(&mut self, bytes: usize) {
         self.api.external_since = self.api.external_since.saturating_add(bytes);
     }

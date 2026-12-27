@@ -99,6 +99,14 @@ impl Realm {
         let k = self.intern("unscopables");
         let s = self.symbol_unscopables();
         self.define_attrs(c, Key::Name(k), 0, s.key_value()).expect("define");
+        let k = self.intern("isConcatSpreadable");
+        let s = self.concat_spreadable.unwrap_or_else(|| {
+            let s = Str::new_symbol(&mut self.heap, Some(Chars::One(b"Symbol.isConcatSpreadable"))).expect("memory");
+            self.keep(s.key_value());
+            s
+        });
+        self.concat_spreadable = Some(s);
+        self.define_attrs(c, Key::Name(k), 0, s.key_value()).expect("define");
         self.method(p, "toString", 0, symbol_to_string);
         self.method(p, "valueOf", 0, symbol_value_of);
         let getter = self.new_native(symbol_description, false, 0, "get description");

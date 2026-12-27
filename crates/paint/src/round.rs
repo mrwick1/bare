@@ -5,7 +5,7 @@
 //! box that has the corners: the middle row and the middle column stand for all the ones between. The last few masks are kept: a
 //! page draws the same button and the same card many times.
 
-use crate::analytic::{self, Pt, Seg, Whole};
+use crate::analytic::{self, Dot, Pt, Seg, Whole};
 use crate::canvas::{IRect, Shape};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -34,6 +34,8 @@ struct Key {
 /// The coverage of one shape, or of a ring.
 pub struct Round {
     mask: Rc<Vec<u8>>,
+    /// For one color: the mask with no pixel of `dots`, and those.
+    alone: Alone,
     /// The pixels that the shape touches.
     pub r: IRect,
     w: i32,
@@ -43,8 +45,19 @@ pub struct Round {
     top: i32,
 }
 
+type Alone = Option<(Rc<Vec<u8>>, Rc<Vec<Corner>>)>;
+
+/// A `Dot` of a corner: its place from the left and the top of the box, or, when it is less than 0, from the right and the bottom.
+#[derive(Clone, Copy)]
+pub struct Corner {
+    pub x: i16,
+    pub y: i16,
+    pub cov: u8,
+    pub pair: bool,
+}
+
 thread_local! {
-    static MASKS: RefCell<Vec<(Key, Rc<Vec<u8>>)>> = const { RefCell::new(Vec::new()) };
+    static MASKS: RefCell<Vec<(Key, Rc<Vec<u8>>, Alone)>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Round {
@@ -97,13 +110,13 @@ impl Round {
         let small = analytic::is_small(w as usize, h as usize);
         let hole = hole.map(|i| (IRect { x0: i.r.x0 - r.x0, y0: i.r.y0 - r.y0, x1: i.r.x1 - r.x0 - cut_x, y1: i.r.y1 - r.y0 - cut_y }, i.rad));
         let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 }, by: part };
-        let mask = MASKS.with_borrow_mut(|m| {
+        let (mask, alone) = MASKS.with_borrow_mut(|m| {
             if let Some(k) = m.iter().position(|e| e.0 == key) {
                 m[..=k].rotate_right(1);
-                return m[0].1.clone();
+                return (m[0].1.clone(), m[0].2.clone());
             }
             let mut mask = vec![0u8; mw as usize * mh as usize];
-            let mut segs = Vec::with_capacity(40);
+            let (mut segs, mut dots) = (Vec::with_capacity(40), Vec::new());
             let (iw, ih) = (mw - more.0, mh - more.1);
             let [ut, ur, ub, ul] = s.under;
             let own = [ul + part.0, ut + part.1, iw as f32 - ur + part.0, ih as f32 - ub + part.1];
@@ -117,23 +130,37 @@ impl Round {
                     let half = side / 2.0;
                     crate::edges::frame([own[0] + half, own[1] + half, own[2] - half, own[3] - half], (side, side), &mut mask, mw as usize);
                 }
-                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, &mut mask, mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0 }),
+                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, (&mut mask, &mut dots), mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0 }),
                 _ => {
                     outline(&mut segs, own, &rad, false);
                     if let Some((r, rad)) = &hole {
                         outline(&mut segs, [r.x0 as f32 + part.0, r.y0 as f32 + part.1, r.x1 as f32 + part.0, r.y1 as f32 + part.1], rad, true);
                     }
-                    analytic::fill_as(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: hole.is_none(), evenodd: false, points: 0 });
+                    analytic::fill_layers(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: hole.is_none(), evenodd: false, points: 0 }, Some(&mut dots));
                 }
             }
+            let alone = (!dots.is_empty()).then(|| {
+                let without = mask.clone();
+                dots.iter().for_each(|d| mask[d.at] = analytic::layered(mask[d.at], d.cov));
+                let place = |k: usize, first: i32, all: i32| if k as i32 > first { k as i32 - all } else { k as i32 } as i16;
+                let corners = dots.iter().map(|d| Corner { x: place(d.at % mw as usize, left, mw), y: place(d.at / mw as usize, top, mh), cov: d.cov, pair: d.pair }).collect();
+                (Rc::new(without), Rc::new(corners))
+            });
             let mask = Rc::new(mask);
             if mask.len() <= KEPT_BYTES {
                 m.truncate(KEPT - 1);
-                m.insert(0, (key, mask.clone()));
+                m.insert(0, (key, mask.clone(), alone.clone()));
             }
-            mask
+            (mask, alone)
         });
-        Some(Round { mask, r: reach(r, by), w: mw, h: mh, left, top })
+        Some(Round { mask, alone, r: reach(r, by), w: mw, h: mh, left, top })
+    }
+
+    /// Leave out the pixels that Skia draws alone in one color, and give them.
+    pub fn alone(&mut self) -> Option<Rc<Vec<Corner>>> {
+        let (mask, corners) = self.alone.take()?;
+        self.mask = mask;
+        Some(corners)
     }
 
     /// The row of the mask for the row `y` of the canvas, which is in the box.
@@ -168,7 +195,9 @@ pub fn circle(d: i32) -> (Vec<u8>, usize) {
     let mut segs = Vec::new();
     let mut mask = vec![0u8; (side * side) as usize];
     let side = side as usize;
-    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, &mut mask, side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false, points: 0 });
+    let mut dots = Vec::new();
+    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, (&mut mask, &mut dots), side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false, points: 0 });
+    dots.iter().for_each(|d| mask[d.at] = analytic::layered(mask[d.at], d.cov));
     (mask, side)
 }
 
@@ -227,13 +256,13 @@ fn turn(segs: &mut [Seg]) {
 }
 
 /// Fill `mask` with a line that is `width` wide, inside the box `r` with the radii `q`: a hairline, or the outline that `SkPathStroker` makes.
-fn stroke(segs: &mut Vec<Seg>, [x0, y0, x1, y1]: [f32; 4], q: &[f32; 8], width: f32, mask: &mut [u8], w: usize, whole: &Whole) {
+fn stroke(segs: &mut Vec<Seg>, [x0, y0, x1, y1]: [f32; 4], q: &[f32; 8], width: f32, (mask, dots): (&mut [u8], &mut Vec<Dot>), w: usize, whole: &Whole) {
     let radius = width / 2.0;
     let (r, q) = ([x0 + radius, y0 + radius, x1 - radius, y1 - radius], q.map(|v| (v - radius).max(0.0)));
     let h = mask.len() / w;
     if width <= 1.0 {
         outline(segs, r, &q, false);
-        return crate::hair::draw(segs, mask, w, h);
+        return crate::hair::draw(segs, mask, dots, IRect { x0: i32::MIN, y0: i32::MIN, x1: i32::MAX, y1: i32::MAX }, w, h);
     }
     let corners = corners(r, &q);
     for side in [radius, -radius] {
@@ -275,7 +304,7 @@ fn stroke(segs: &mut Vec<Seg>, [x0, y0, x1, y1]: [f32; 4], q: &[f32; 8], width: 
             turn(&mut segs[first..]);
         }
     }
-    analytic::fill_as(segs, mask, w, h, Whole { ..*whole });
+    analytic::fill_layers(segs, mask, w, h, Whole { convex: analytic::is_convex(segs), ..*whole }, Some(dots));
 }
 
 /// A quarter of a circle in the middle of a line, and one edge of that line, `side` beside it. The numbers are those of `SkPathStroker::conicStroke`:

@@ -22,6 +22,7 @@
 //! `analytic` fills them as Skia does, and `contrast` is the last step of Skia.
 
 use crate::analytic::{self, Seg};
+use crate::glyf::Part;
 use ab_glyph::{Font as _, FontRef, GlyphId, OutlineCurve, point};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -391,17 +392,35 @@ fn heavier(segs: &mut Vec<Seg>, size: f32) {
 /// halfway between two control points is not in the font file: it is halfway between the rounded ones. The file comes with the number of the
 /// face in it.
 fn rounded(curves: &[OutlineCurve], (file, face): (&[u8], u32), id: u16, k: f32) -> Vec<Seg> {
-    let to = |p: ab_glyph::Point| {
-        let (x, y) = ((p.x * k * 64.0).round(), (p.y * k * 64.0).round());
+    // `ab_glyph` ends each contour with a line, also when it is closed already. It would hide that the last curve meets the first one.
+    let curves: Vec<OutlineCurve> = curves.iter().filter(|c| !matches!(c, OutlineCurve::Line(a, b) if a == b)).cloned().collect();
+    let mut real = Vec::new();
+    crate::glyf::real_points(file, face, id, k * 64.0, Part::default(), 0, &mut real);
+    let is = |p: ab_glyph::Point| real.iter().find(|r| r.0 == (p.x as i32, p.y as i32));
+    // The part that each contour is in, from its first point that is in the file.
+    let mut parts = vec![Part::default(); curves.len()];
+    if real.iter().any(|r| r.1 != Part::default()) {
+        let mut from = 0;
+        for i in 0..curves.len() {
+            if curves.get(i + 1).is_none_or(|next| next.start() != curves[i].end()) {
+                let part = curves[from..=i].iter().find_map(|c| is(c.start())).map_or(Part::default(), |r| r.1);
+                parts[from..=i].fill(part);
+                from = i + 1;
+            }
+        }
+    }
+    let to = |p: ab_glyph::Point, Part { at, moved }: Part| {
+        let (x, y) = (((p.x - at.0 as f32) * k * 64.0).round() + moved.0, ((p.y - at.1 as f32) * k * 64.0).round() + moved.1);
         (x / 64.0, -y / 64.0)
     };
-    let mut segs: Vec<Seg> = curves.iter().map(|c| match *c {
-        OutlineCurve::Line(a, b) => Seg::Line(to(a), to(b)),
-        OutlineCurve::Quad(a, b, c) => Seg::Quad(to(a), to(b), to(c)),
-        OutlineCurve::Cubic(a, b, c, d) => Seg::Cubic(to(a), to(b), to(c), to(d)),
+    let mut segs: Vec<Seg> = curves.iter().zip(&parts).map(|(c, &part)| {
+        let to = |p| to(p, part);
+        match *c {
+            OutlineCurve::Line(a, b) => Seg::Line(to(a), to(b)),
+            OutlineCurve::Quad(a, b, c) => Seg::Quad(to(a), to(b), to(c)),
+            OutlineCurve::Cubic(a, b, c, d) => Seg::Cubic(to(a), to(b), to(c), to(d)),
+        }
     }).collect();
-    let mut real = Vec::new();
-    crate::glyf::real_points(file, face, id, (0, 0), 0, &mut real);
     // `first`: the first curve of the contour. The last curve of the contour meets it.
     let mut first = 0;
     for i in 0..segs.len() {
@@ -410,8 +429,8 @@ fn rounded(curves: &[OutlineCurve], (file, face): (&[u8], u32), id: u16, k: f32)
             next = std::mem::replace(&mut first, next);
         }
         let (OutlineCurve::Quad(_, b, c), OutlineCurve::Quad(d, e, _)) = (&curves[i], &curves[next]) else { continue };
-        if c == d && b.x + e.x == 2.0 * c.x && b.y + e.y == 2.0 * c.y && !real.contains(&(c.x as i32, c.y as i32)) {
-            let (p, q) = (to(*b), to(*e));
+        if c == d && b.x + e.x == 2.0 * c.x && b.y + e.y == 2.0 * c.y && is(*c).is_none() {
+            let (p, q) = (to(*b, parts[i]), to(*e, parts[next]));
             let mid = (((p.0 + q.0) * 32.0).trunc() / 64.0, ((p.1 + q.1) * 32.0).trunc() / 64.0);
             if let Seg::Quad(.., end) = &mut segs[i] { *end = mid; }
             if let Seg::Quad(start, ..) = &mut segs[next] { *start = mid; }

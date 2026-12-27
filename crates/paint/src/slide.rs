@@ -67,15 +67,15 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, item: Item, next: Option
             st.clips.push(seen);
             // A round clip right inside cuts the same edges.
             let r = if matches!(next, Some(Item::PushRound(_))) { IRect { x0: 0, y0: 0, x1: 0, y1: 0 } } else { seen.intersect(canvas.bounds()) };
-            st.rounds.push((r, sh, st.saved.len()));
+            st.rounds.push((r, sh, st.saved.len(), false));
             if !r.is_empty() {
                 canvas.save(r, st.saved);
             }
         }
         Item::PopClip => {
-            let (r, sh, from) = st.rounds.pop().expect("a clip is open");
+            let (r, sh, from, _) = st.rounds.pop().expect("a clip is open");
             if !r.is_empty() {
-                canvas.restore_outside(r, &st.saved[from..], &sh);
+                canvas.restore_outside(r, &st.saved[from..], &sh, false);
             }
             st.saved.truncate(from);
             st.clips.pop();
@@ -96,6 +96,6 @@ fn cut(st: &mut State, canvas: &mut Canvas, shape: &Shape, clip: IRect, paint: i
     let from = st.saved.len();
     canvas.save(r, st.saved);
     paint(st, canvas);
-    canvas.restore_outside(r, &st.saved[from..], shape);
+    canvas.restore_outside(r, &st.saved[from..], shape, true);
     st.saved.truncate(from);
 }
