@@ -37,7 +37,7 @@ fn status_of(s: &State) -> u8 {
     match s {
         State::Unloaded => 0,
         State::Loading => LOADING,
-        State::Loaded(_) => LOADED,
+        State::Loaded(_) | State::Installed(..) => LOADED,
         State::Failed => ERROR,
     }
 }
@@ -98,8 +98,9 @@ impl Link {
         }
         let old = self.registry.faces();
         let mut set = FontSet::new(rules.font_faces());
+        set.name_shapes(rules.font_shapes());
         // Most new rule sets have the faces of the last one, or none: the files, the jobs and the layout stay.
-        if set.faces().iter().map(|f| &f.face).eq(old.faces()[..old.rules()].iter().map(|f| &f.face)) {
+        if set.faces().iter().map(|f| &f.face).eq(old.faces()[..old.rules()].iter().map(|f| &f.face)) && set.shapes() == old.shapes() {
             *self.rules.borrow_mut() = at;
             return false;
         }

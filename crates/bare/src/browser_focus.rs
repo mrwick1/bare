@@ -148,6 +148,12 @@ impl<E: Eng> Dom<E> {
             || attr(n, "contenteditable").is_some_and(|v| ["", "true", "plaintext-only"].iter().any(|k| v.eq_ignore_ascii_case(k))))
     }
 
+    /// Does a call of `focus()` move the focus to `n`? A box with a scrollbar takes it too, as in Chrome. A press does not focus it, and
+    /// the Tab key does not either (Chrome stops at one that holds nothing focusable: a gap).
+    fn takes_focus(&self, it: &mut E::Vm, n: NodeId) -> R<E, bool> {
+        Ok(self.focusable(it, n)? || self.is_connected_node(it, n)? && self.with_geo(it, |g, _| g.has_bar(n))?)
+    }
+
     fn set_focus(&self, n: Option<NodeId>) {
         let by_pointer = {
             let mut st = self.st.borrow_mut();
@@ -169,7 +175,7 @@ impl<E: Eng> Dom<E> {
     /// The focused element after the focus fixup rule. `None` means the viewport.
     pub(crate) fn current_focus(&self, it: &mut E::Vm) -> R<E, Option<NodeId>> {
         let Some(n) = self.st.borrow().focus.node else { return Ok(None) };
-        if self.focusable(it, n)? {
+        if self.takes_focus(it, n)? {
             return Ok(Some(n));
         }
         self.set_focus(None);
@@ -230,7 +236,7 @@ impl<E: Eng> Dom<E> {
             }
         }
         let Some(b) = to else { return Ok(()) };
-        if !self.focusable(it, b)? {
+        if !self.takes_focus(it, b)? {
             return Ok(());
         }
         self.set_focus(Some(b));
@@ -245,7 +251,7 @@ impl<E: Eng> Dom<E> {
 
     /// The focusing steps for `n`: nothing happens when it is not a focusable area.
     pub(crate) fn focus_node(&self, it: &mut E::Vm, n: NodeId) -> R<E, ()> {
-        if self.focusable(it, n)? {
+        if self.takes_focus(it, n)? {
             self.move_focus(it, Some(n))?;
         }
         Ok(())

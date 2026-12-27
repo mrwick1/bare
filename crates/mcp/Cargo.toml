@@ -15,6 +15,7 @@ jemalloc = ["dep:tikv-jemallocator"]
 tikv-jemallocator = { version = "0.8", optional = true }
 
 [dependencies]
+bare = { path = "../bare" }
 bare-observe = { path = "../observe" }
 bare-drive = { path = "../drive" }
 bare-net = { path = "../net" }
