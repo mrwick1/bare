@@ -44,6 +44,7 @@
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
 
+mod append;
 mod pseudo;
 #[cfg(test)]
 mod pseudo_tests;
@@ -492,6 +493,8 @@ pub struct Document {
     // The first node of the list of dead trees and free nodes that `reclaim` made (`next` links). `alloc` takes from here before it grows `nodes`.
     free_nodes: usize,
     // The `FREE` nodes among them: the number that `live_len` takes off the length of the arena.
+    grow: HashMap<u32, append::Grow, BuildHasherDefault<Fnv>>,
+    // The text nodes that `append_text_data` grows, by `NodeId::index`: the UTF-16 length and the room after the text. See `append.rs`. `reclaim` clears it.
     dead_text: usize,
     // Bytes of `text` that only a freed node used, and slots of `attrs` that only a freed element used. `reclaim` rebuilds the two lists when these are a part of them.
     dead_attrs: usize,
@@ -1015,6 +1018,7 @@ impl Document {
             sheet_list: RefCell::new(None),
             dead: None,
             free_nodes: 0,
+            grow: HashMap::default(),
             dead_text: 0,
             dead_attrs: 0,
             list_mark: 0,
