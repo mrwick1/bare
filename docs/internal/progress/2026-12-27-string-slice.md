@@ -109,7 +109,8 @@ Not measured: the old-device run (CPU quota 25%) and a test262 run.
 
 ## Tests
 
-- `string_view_tests.rs` (9): view or copy by the two rules; a view of a view points to the flat parent; TwoByte and rope parents give copies; equality, hash and flatten of a rope with a view leaf, also wide; `atomize` copies a view; pieces that live on do not keep a 1 MB parent alive; a view keeps its parent alive and stays under 2x; eating from the front copies a linear number of units; views and parents survive an evacuation (debug poison catches a missed fix-up).
+- `string_view_tests.rs` (10): view or copy by the two rules; a view of a view points to the flat parent; TwoByte and rope parents give copies; equality, hash and flatten of a rope with a view leaf, also wide; `atomize` copies a view; pieces that live on do not keep a 1 MB parent alive; a view keeps its parent alive and stays under 2x; eating from the front copies a linear number of units; views and parents survive an evacuation (debug poison catches a missed fix-up).
+- `views_in_every_holder_survive_many_evacuations` (also in `string_view_tests.rs`): rounds of random cuts in arrays, Map keys, closures, regex results and ropes. The collector moves the cells after each round, and each string is checked against sums that were taken before the cut. 40 rounds passed by hand; the test runs 6. With the fix-up of the parent word taken out, it fails in round 0.
 - `string_view_diff_tests.rs` (9): JS differential tests. A view is compared with a reference string built from `String.fromCharCode` for `===`, `==`, compare, `charCodeAt`, `at`, `codePointAt`, `indexOf`, `lastIndexOf`, `includes`, `exec` with `lastIndex`, sticky regex, `match`, `search`, `split`, `replace`, Map, Set and object keys, case, trim, JSON, URI, normalize, concat, template and iteration. Each runs plain and with a GC trigger of 1,024. The 8 main tests also pass on the old code (a separate target dir), so the reference is the old behavior.
 - `cell_tests.rs`: `View` in the header round-trip.
 - `t`: ok. Wider filter `gc:: atoms:: heap_evac cell:: bi_string api_clone regexp_rt interp_tests`: 63 passed.
@@ -118,12 +119,31 @@ Miri (`cargo +nightly miri test -p bare-vex --lib`), run on the final `unsafe` c
 
 ## Cost gate
 
+The rows above compare with `2b0c4784`, and the branch has a newer main in it. Measured again with both sides on main at 0401de7d (3 runs, spread under 0.01%, instructions in millions):
+
+| row | main 0401de7d | this branch | change |
+|---|---|---|---|
+| interp_load loopfn 1000000 | 284.28 | 271.28 | -4.6% |
+| interp_load calls 500000 | 295.67 | 288.17 | -2.5% |
+| interp_load fib 25 | 98.16 | 97.43 | -0.7% |
+| interp_load closures 500000 | 991.66 | 980.61 | -1.1% |
+| interp_load objects 500000 | 378.46 | 369.96 | -2.2% |
+| string_load append 1000000 | 167.86 | 168.86 | +0.6% |
+| string_load short 1000000 | 19.73 | 19.74 | 0.0% |
+| string_load atom 1000000 | 256.23 | 254.23 | -0.8% |
+
+The +1.9% of `objects` came from newer commits of main, not from this change. The rows of `interp_load` do not use strings, so their gain is a hypothesis: another layout of the code.
+
 Rows over the rule (+0.5%), for the owner's session to copy into the debt list:
 
-- `interp_load objects 500000`: +1.9% (362.62 M to 369.55 M). The release profile already builds `bare-vex` in one codegen unit (`Cargo.toml`), so the codegen-units=1 check gives the same numbers as the normal build. The row does not use strings. Hypothesis: a change of inlining or code layout in the single codegen unit, because the other `interp_load` rows go down by 1% to 2% in the same build. Not confirmed.
+- `string_load append 1000000`: +0.6% (one instruction for each append).
 - `sub.html slice` (page row, many short pieces): +0.6% at n=5,000 and +0.8% at n=20,000. Each cut now makes one extra length test before the copy. This is not one of the `cost_rows.txt` rows.
 
 Under both allocators: not measured. The change does not touch the allocator path, and the `string_load` rows were measured with `tcache_count=65535`.
+
+## Real pages
+
+19 pages of real libraries (React, Vue, Svelte, Preact, jQuery, Lit, D3, Chart.js, ProseMirror, CodeMirror, marked, highlight.js), base and this branch: the HTML of the finished page is the same on 16. On two it holds a random number or a time. On CodeMirror a cursor is at 38.609 px, before 38.600 px: a build of this change without the newer main gives 38.600, so that comes from main.
 
 ## Not tested
 
