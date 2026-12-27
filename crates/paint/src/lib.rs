@@ -16,6 +16,8 @@ mod blur;
 pub mod canvas;
 mod clipper;
 #[cfg(test)]
+mod blur_lanes_tests;
+#[cfg(test)]
 mod canvas_radius_tests;
 pub mod display;
 pub mod effect;
