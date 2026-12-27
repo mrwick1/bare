@@ -919,7 +919,7 @@ impl<'a> Builder<'a> {
         }
         // A box that clips, with its inside outside the canvas, has nothing more to show.
         let outer_view = self.view;
-        let mut round = false;
+        let mut round = None;
         if let Some(c) = clip {
             if c.intersect(self.view).is_empty() {
                 self.end_effect(effect);
@@ -938,8 +938,9 @@ impl<'a> Builder<'a> {
                 let w = |p| style.px(p).max(0.0).floor() as i32;
                 let inner = sh.inset(w(Property::BorderTopWidth), w(Property::BorderRightWidth), w(Property::BorderBottomWidth), w(Property::BorderLeftWidth));
                 if !inner.is_square() {
-                    round = true;
-                    self.list.items.push(Item::PushRound(self.list.shapes.len() as u32));
+                    let k = self.list.shapes.len() as u32;
+                    round = Some(k);
+                    self.list.items.push(Item::PushRound(k));
                     self.list.shapes.push(inner);
                 }
             }
@@ -1071,6 +1072,32 @@ impl<'a> Builder<'a> {
         }
         self.list.positioned.extend(mine);
         let end = self.list.positioned.len();
+        // The outline of the box itself is under the positioned boxes in it, and no clip of the box cuts it.
+        let own = self.page.layers && i > 0 && style.has(groups::BOX);
+        let early = own && (end > positioned || self.list.hoist.len() > hoist) && style.pictures().find(Property::OutlineStyle).is_some();
+        let bars = clip.and(self.areas).and_then(|a| a.get(f.node)).filter(|a| a.bars != (false, false));
+        if early {
+            let scroll = clip.is_some() && self.areas.is_some();
+            if scroll { self.list.items.push(Item::PopScroll); }
+            if round.is_some() { self.list.items.push(Item::PopRound); }
+            // The scrollbars are under the outline, and the positioned boxes are cut at them.
+            let mut inner = clip;
+            if let Some(c) = &mut inner {
+                if let Some(a) = bars {
+                    self.list.items.push(Item::Bars { node: f.node, r: *c });
+                    let w = a.bar.width as i32;
+                    c.x1 -= if a.bars.0 { w } else { 0 };
+                    c.y1 -= if a.bars.1 { w } else { 0 };
+                }
+                self.list.items.push(Item::PopClip);
+            }
+            let view = std::mem::replace(&mut self.view, outer_view);
+            self.outline(&f, style);
+            self.view = view;
+            if let Some(c) = inner { self.list.items.push(Item::PushClip(c)); }
+            if let Some(k) = round { self.list.items.push(Item::PushRound(k)); }
+            if scroll { self.list.items.push(Item::PushScroll(f.node)); }
+        }
         // A flex or grid item with no stacking context passes its positioned descendants to the enclosing
         // stacking context, just like a float (CSS Flexbox 4.3, CSS 2 Appendix E). Keep clips in place.
         let bubble = i > 0 && !sc && clip.is_none() && self.tree.kind(f.node) != Kind::Atomic;
@@ -1107,11 +1134,11 @@ impl<'a> Builder<'a> {
                 self.list.items.push(Item::PopScroll);
                 self.scrolls.pop();
                 self.view = outer_view;
-                if self.areas.and_then(|a| a.get(f.node)).is_some_and(|a| a.bars != (false, false)) {
+                if bars.is_some() && !early {
                     self.list.items.push(Item::Bars { node: f.node, r: clip });
                 }
             }
-            if round {
+            if round.is_some() {
                 self.list.items.push(Item::PopRound);
             }
             self.list.items.push(Item::PopClip);
@@ -1121,7 +1148,9 @@ impl<'a> Builder<'a> {
             }
         }
         if self.page.layers && style.has(groups::BOX) {
-            self.outline(&f, style);
+            if !early {
+                self.outline(&f, style);
+            }
             self.end_effect(effect);
         }
         if let Some((at, _)) = turn {

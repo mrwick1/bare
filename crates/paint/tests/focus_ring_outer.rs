@@ -59,3 +59,17 @@ fn a_button_with_a_radius_has_the_css_border() {
     assert_eq!((own.pixel(85, 20), own.pixel(85, 21)), (0xffa8_a8a8, 0xffa8_a8a8));
     assert_eq!(own.pixel(85, 59), 0xff54_5454);
 }
+
+#[test]
+fn a_positioned_child_is_over_the_outline_of_its_box() {
+    for css in ["", "overflow:auto;", "overflow:hidden;border-radius:4px;", "z-index:1;"] {
+        let mut doc = parse("<!doctype html><body><div class=a><p>");
+        let mut rules = RuleSet::new((160.0, 80.0));
+        rules.add(&mut doc, UA_CSS, Origin::UserAgent);
+        rules.add(&mut doc, &format!("body{{margin:0}}.a{{position:absolute;left:35px;top:20px;width:100px;height:40px;outline:4px solid #f00;outline-offset:-4px;{css}}}p{{position:relative;margin:0;width:50px;height:40px;background-color:#00f}}"), Origin::Author);
+        let styles = rules.compute(&doc);
+        let layout = bare_layout::layout(&doc, &styles, (160.0, 80.0));
+        let c = bare_paint::capture(&doc, &styles, &layout, 160, 80);
+        assert_eq!((c.pixel(36, 40), c.pixel(133, 40)), (0xff00_00ff, 0xffff_0000), "{css}");
+    }
+}
