@@ -48,8 +48,8 @@ timers). Baseline `2b0c4784`, new binary from this branch. Pages in `~/.cache/10
 | Case | Before | After |
 |---|---|---|
 | `a.html`, read (control) | 0.1 to 0.3 ms | 0.2 ms |
-| `hang.html`, read, call 2 to 4 | 2,010 to 2,012 ms | 0.2 to 0.9 ms |
-| `hang.html`, snapshot, call 2 to 4 | 2,010 ms | 0.2 to 0.6 ms |
+| `hang.html`, read, request older than 5 s | 2,010 to 2,012 ms | 0.2 to 0.9 ms |
+| `hang.html`, snapshot, request older than 5 s | 2,010 ms | 0.2 to 0.6 ms |
 | `t_to10.html` (10 ms `setTimeout` loop), read | 304.7 to 304.9 ms | 0.2 to 0.3 ms |
 | `flat2000.html`, first snapshot | 64 to 68 ms | 5 ms |
 | `flat8000.html`, first snapshot | 809 to 912 ms | 17 to 18 ms |
@@ -59,12 +59,15 @@ Journey of 10 calls (snapshot, act, read, snapshot, act, read, find, links, snap
 
 | Page | Before | After |
 |---|---|---|
-| `hang.html` (one request, no reply) | 20,127 to 20,154 ms | 2,027 to 2,034 ms (the first call waits 2 s) |
+| `hang.html` (one request, no reply) | 20,127 to 20,154 ms | 4,954 to 4,970 ms (2 runs; the first three calls wait until the request is 5 s old, later calls take 0 to 16 ms) |
 | `list.html` (a click loads 20 items after 300 ms) | 614 to 634 ms | 613 to 634 ms (same: the click waits for its request) |
 | `a.html` | 8 to 10 ms | 7 to 9 ms |
 | `t_to10.html` | 3,052 to 3,060 ms | 927 to 941 ms |
 
-The first call still pays its 2 s: the decision "Stable roles and names for find and snapshot" stays. In `t_to10`, the first snapshot and the
+The rows above the journey table are from the version before the 5 s rule. The journey rows of `hang.html`, `list.html` and `t_to10.html` and the first
+snapshots of the flat pages were measured again on the final version (flat8000: 472 to 476 ms -> 10 to 12 ms on a quieter machine).
+
+Calls in the first 5 s of a request still pay up to 2 s each: the decision "Stable roles and names for find and snapshot" stays. In `t_to10`, the first snapshot and the
 two acts still wait 300 ms each, because an act gives the loop a new wait.
 
 The CPU quota row: `systemd-run --scope -p CPUQuota=25%` wrapped the Python client. `bare-mcp` starts inside the `cap` scope of the
