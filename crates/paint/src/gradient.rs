@@ -78,8 +78,8 @@ impl Paint {
         let from = ramp.len() as u32;
         let mut push = |pos, [a, r, g, b]: [f32; 4]| ramp.push(Entry { pos, pre: [r * a, g * a, b * a, a * 255.0], packed: 0 });
         let mut last: Option<(f32, [f32; 4])> = None;
-        for &(pos, color) in &server.stops {
-            let c = [(color >> 24) as f32 / 255.0, (color >> 16 & 255) as f32, (color >> 8 & 255) as f32, (color & 255) as f32];
+        for &(pos, color, alpha) in &server.stops {
+            let c = [alpha, (color >> 16 & 255) as f32, (color >> 8 & 255) as f32, (color & 255) as f32];
             // SVG mixes the colors before the alpha, and the ramp after it. Short pieces make the difference less than 0.02 of a level.
             if let Some((p, l)) = last && l[0] != c[0] && l[1..] != c[1..] && pos > p {
                 for i in 1..64 {
@@ -103,7 +103,7 @@ impl Paint {
             field,
             ramp: (from, ramp.len() as u32),
             period: (server.repeat && last > first).then_some((0.0, 1.0)),
-            opaque: server.stops.iter().all(|s| s.1 >> 24 == 255),
+            opaque: server.stops.iter().all(|s| s.2 >= 1.0),
         }
     }
 }

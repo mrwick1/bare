@@ -16,7 +16,8 @@ const MAX_DEPTH: u8 = 4;
 pub struct Server {
     /// The place `(x, y)` in pixels to the place along the gradient.
     pub field: Along,
-    pub stops: Vec<(f32, u32)>,
+    /// The place, the color, and its alpha from 0 to 1 (not cut to 255 steps: Chrome keeps the `stop-opacity` as it is).
+    pub stops: Vec<(f32, u32, f32)>,
     pub repeat: bool,
 }
 
@@ -54,7 +55,7 @@ impl<'a> On<'a> {
             }
         }
         let get = |name: &str| chain.iter().find_map(|&n| attr(self.doc, n, name));
-        let mut stops: Vec<(f32, u32)> = Vec::new();
+        let mut stops: Vec<(f32, u32, f32)> = Vec::new();
         for s in chain.iter().find(|&&n| self.kids(n).next().is_some()).into_iter().flat_map(|&n| self.kids(n)).filter(|&s| self.doc.element_name(s) == "stop") {
             let at = attr(self.doc, s, "offset").and_then(super::alpha).unwrap_or(0.0).max(stops.last().map_or(0.0, |l| l.0));
             let color = match self.own(s, "stop-color", Property::StopColor) {
@@ -63,7 +64,7 @@ impl<'a> On<'a> {
                 _ => 0xff00_0000,
             };
             let a = self.own(s, "stop-opacity", Property::StopOpacity).and_then(|g| g.alpha()).unwrap_or(1.0) * k;
-            stops.push((at, ((color >> 24) as f32 * a).round() as u32 * 0x100_0000 | color & 0xff_ffff));
+            stops.push((at, color, (color >> 24) as f32 / 255.0 * a));
         }
         if stops.is_empty() {
             return None;

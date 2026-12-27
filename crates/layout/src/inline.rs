@@ -536,18 +536,19 @@ pub fn lines(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, (width, he
 const MAX_BALANCED: u32 = 10;
 
 /// `text-wrap: balance`: how much shorter the lines can be with the same number of lines. The lines are made again at each step of a search: at most
-/// `MAX_BALANCED` lines, and only text (a box in the lines would be laid out again).
+/// `MAX_BALANCED` lines, and the boxes in them are not laid out (`Cx::counting`).
 #[cold]
 #[inline(never)]
 fn balance(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, bfc: (f32, f32)) -> f32 {
     let tree = cx.tree;
     if tree.style(block).pictures().find(Property::TextWrapStyle) != Some(Value::Keyword(Keyword::Balance))
         || !cx.floats.is_empty()
-        || Events::new(&tree, first, last).any(|e| !matches!(e, Event::Text(_) | Event::Open(_) | Event::Close(_) | Event::Break(_)))
+        || Events::new(&tree, first, last).any(|e| !matches!(e, Event::Text(_) | Event::Atomic(_) | Event::Open(_) | Event::Close(_) | Event::Break(_)))
     {
         return 0.0;
     }
     let (marker, at) = (cx.marker.take(), cx.out.len());
+    cx.counting = true;
     let mut count = |narrow: f32| {
         let l = if tree.styles.wrapping() { lines_with::<true>(cx, block, first, last, (width, None), bfc, narrow) } else { lines_with::<false>(cx, block, first, last, (width, None), bfc, narrow) };
         cx.out.truncate(at);
@@ -562,7 +563,7 @@ fn balance(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, 
             if count(mid) == all { lo = mid } else { hi = mid }
         }
     }
-    cx.marker = marker;
+    (cx.marker, cx.counting) = (marker, false);
     lo
 }
 
@@ -1739,7 +1740,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                         end: at + 1,
                     });
                 }
-                Item::Atomic(a) => {
+                Item::Atomic(a) if !a.fragments.is_empty() => {
                     let Atomic { mut fragments, x, baseline: b, margin_left, margin_top, shift, root, .. } = *a;
                     let base = self.cx.out.len() as u32;
                     for f in &mut fragments {
@@ -1813,6 +1814,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
 /// Lay out an atomic inline (`inline-block`) for a line `cb` pixels wide. With `width: auto` it is as wide as its content,
 /// but not wider than the line: "shrink to fit" (CSS 2.1, 10.3.9).
 fn atomic(cx: &mut Cx, node: NodeId, cb: f32, height: Option<f32>) -> Atomic {
+    let counting = std::mem::take(&mut cx.counting);
     let style = cx.tree.style(node);
     let (border, padding) = border_padding(cx, style, cb);
     let bp = border.horizontal() + padding.horizontal();
@@ -1833,6 +1835,10 @@ fn atomic(cx: &mut Cx, node: NodeId, cb: f32, height: Option<f32>) -> Atomic {
     } else {
         w
     };
+    if counting {
+        cx.counting = true;
+        return Atomic { fragments: Vec::new(), x: 0.0, w: ml + width + bp + mr, h: 0.0, baseline: 0.0, margin_left: ml, margin_top: 0.0, align: Align::Shift(0.0), shift: 0.0, root: NONE };
+    }
     // Lay it out on its own list, so that its fragments can go in after the inline boxes of the line.
     let list = cx.spare.pop().unwrap_or_default();
     let saved = std::mem::replace(&mut cx.out, list);
