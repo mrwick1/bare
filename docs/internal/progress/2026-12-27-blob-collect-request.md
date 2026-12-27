@@ -23,7 +23,7 @@ never grows to its limit and the interpreter never collects in the loop. The old
   No hot path changes: `task_due` stays as it was.
 
 ## Measurements
-archMachine, release with symbols, loopback server, 3 runs per cell. Instruction spread 0 to 0.3%. Wall time ran while other agents built
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. release with symbols, loopback server, 3 runs per cell. Instruction spread 0 to 0.3%. Wall time ran while other agents built
 (upper bound). `old` = commit 2b0c4784 binaries, `new` = this branch. Result: `size` of the final Blob.
 
 | case | old | new instr | new wall | new RSS |
