@@ -1179,19 +1179,39 @@ fn file_size(doc: &Document, root: NodeId) -> Option<((u32, u32), Own)> {
 /// the two gives the alpha of each pixel. `None` for a file that is too long, has no `<svg>` or has a side over `MAX_SIDE`.
 pub fn bitmap(text: &str) -> Option<(u32, u32, Vec<u32>)> {
     let (_, (w, h), ..) = parse_file(text)?;
-    Some((w, h, bitmap_at(text, (w, h))))
+    Some((w, h, bitmap_at(text, (w, h), (w as f32, h as f32))))
 }
 
 /// The pixels of `bitmap` at another size. A file with no `viewBox` stretches; one with a `viewBox` fits as its `preserveAspectRatio` says.
-pub fn bitmap_at(text: &str, (w, h): (u32, u32)) -> Vec<u32> {
-    let Some((mut doc, size, root, _)) = parse_file(text) else { return Vec::new() };
+/// It fits in the `room`, and the result then stretches to the whole pixels `(w, h)`, as in Chrome.
+pub fn bitmap_at(text: &str, (w, h): (u32, u32), room: (f32, f32)) -> Vec<u32> {
+    let Some(doc) = page(text, (w, h), room) else { return Vec::new() };
+    raster(doc, (w, h))
+}
+
+/// The items that draw an SVG file on the pixels `(w, h)`: see `bitmap_at`.
+pub(crate) fn picture(text: &str, size: (u32, u32), room: (f32, f32)) -> Option<crate::display::DisplayList> {
+    let mut doc = page(text, size, room)?;
+    let (styles, layout) = styled(&mut doc, size);
+    let mut list = crate::display::DisplayList::new();
+    list.build(&doc, &styles, &layout, size);
+    Some(list)
+}
+
+/// The page that shows an SVG file on the pixels `(w, h)`.
+fn page(text: &str, (w, h): (u32, u32), room: (f32, f32)) -> Option<Document> {
+    let (mut doc, size, root, _) = parse_file(text)?;
     if (w, h) != size && view_box(&doc, root).is_none() {
         doc.set_attr(root, "viewBox", &format!("0 0 {} {}", size.0, size.1));
         doc.set_attr(root, "preserveAspectRatio", "none");
+    } else if room != (w as f32, h as f32) && view_box(&doc, root).is_some() {
+        let [sx, _, _, sy, x, y] = root_map(&doc, root, (0.0, 0.0, room.0, room.1)).m;
+        doc.set_attr(root, "viewBox", &format!("{} {} {} {}", -x / sx, -y / sy, room.0 / sx, room.1 / sy));
+        doc.set_attr(root, "preserveAspectRatio", "none");
     }
-    let style = format!("{};display:block!important;width:{w}px!important;height:{h}px!important", attr(&doc, root, "style").unwrap_or(""));
+    let style = format!("{};display:block!important;position:static!important;width:{w}px!important;height:{h}px!important", attr(&doc, root, "style").unwrap_or(""));
     doc.set_attr(root, "style", &style);
-    raster(doc, (w, h))
+    Some(doc)
 }
 
 /// `bitmap` without its pixels: the size, and whether the file is one that `bitmap` accepts. The pixels come from `bitmap` when they are read.
@@ -1222,17 +1242,7 @@ fn parse_file(text: &str) -> Option<(Document, (u32, u32), NodeId, Own)> {
 
 /// The pixels of the page of an SVG file. One page for both pictures: style, layout and display list are made once. Only the color under the shapes changes.
 fn raster(mut doc: Document, size: (u32, u32)) -> Vec<u32> {
-    use bare_css::cascade::{Origin, RuleSet, Source, UA_CSS};
-    let viewport = (size.0 as f32, size.1 as f32);
-    let mut rules = RuleSet::new(viewport);
-    rules.add(&mut doc, UA_CSS, Origin::UserAgent);
-    for source in bare_css::cascade::sources(&doc, viewport) {
-        if let Source::Inline(text) = source {
-            rules.add(&mut doc, &text, Origin::Author);
-        }
-    }
-    let styles = rules.compute(&doc);
-    let layout = bare_layout::layout(&doc, &styles, viewport);
+    let (styles, layout) = styled(&mut doc, size);
     let mut painter = crate::Painter::new();
     let mut white = crate::canvas::Canvas::new(size.0, size.1);
     painter.paint(&doc, &styles, &layout, &mut white);
@@ -1253,6 +1263,21 @@ fn raster(mut doc: Document, size: (u32, u32)) -> Vec<u32> {
             }
         })
         .collect()
+}
+
+fn styled(doc: &mut Document, size: (u32, u32)) -> (Styles, bare_layout::fragment::Layout) {
+    use bare_css::cascade::{Origin, RuleSet, Source, UA_CSS};
+    let viewport = (size.0 as f32, size.1 as f32);
+    let mut rules = RuleSet::new(viewport);
+    rules.add(doc, UA_CSS, Origin::UserAgent);
+    for source in bare_css::cascade::sources(doc, viewport) {
+        if let Source::Inline(text) = source {
+            rules.add(doc, &text, Origin::Author);
+        }
+    }
+    let styles = rules.compute(doc);
+    let layout = bare_layout::layout(doc, &styles, viewport);
+    (styles, layout)
 }
 
 #[cfg(test)]

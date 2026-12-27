@@ -16,7 +16,7 @@ fn item(own: Own, container: &str, css: &str) -> (f32, f32, f32) {
         stack.extend(doc.children(n));
     }
     let img = img.expect("a picture");
-    doc.set_image(img, Some((41, 21, Pixels::vector((41, 21), own, |_, _| Vec::new()))));
+    doc.set_image(img, Some((41, 21, Pixels::vector((41, 21), own, "".into(), |_, _, _| Vec::new()))));
     let mut rules = RuleSet::new((1280.0, 900.0));
     rules.add(&mut doc, UA_CSS, Origin::UserAgent);
     let styles = rules.compute(&doc);

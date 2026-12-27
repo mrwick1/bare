@@ -59,7 +59,7 @@ pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRec
     let inner = IRect { x0: 1, y0: 1, x1: w as i32 - 1, y1: h as i32 - 1 };
     let mut both = [(0xffff_ffff, Vec::new()), (0xff00_0000, Vec::new())];
     for (fill, px) in both.iter_mut() {
-        let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(take(st, w * h, *fill)), by: (0.0, 0.0) };
+        let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(take(st, w * h, *fill)), by: (0.0, 0.0), nest: (0, 0) };
         st.clips.push(inner);
         items(st, &mut sub, body, (1 - r.x0, 1 - r.y0));
         st.clips.pop();
