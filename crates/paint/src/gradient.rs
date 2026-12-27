@@ -480,7 +480,7 @@ static DITHER: [[f32; 8]; 8] = {
 /// Where the raster tile of a pixel of the page starts. Chrome draws a page in tiles of 256 pixels that share a pixel on each side with the
 /// next one.
 #[inline(always)]
-fn raster_tile(p: i32) -> i32 {
+pub(crate) fn raster_tile(p: i32) -> i32 {
     (p - 1).max(0) / 254 * 254
 }
 

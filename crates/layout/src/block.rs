@@ -46,7 +46,7 @@ use crate::{Cx, inline, intrinsic};
 use bare_css::cascade::ComputedStyle;
 use bare_css::rare::groups;
 use bare_css::values::{Keyword, Length, Property, Value};
-use bare_html::dom::NodeId;
+use bare_html::dom::{NodeId, Own};
 use std::collections::HashMap;
 
 /// How deep layout goes. Each level uses some call stack (about 1 KB in a debug build), and the main thread has 8 MB.
@@ -143,12 +143,18 @@ pub fn resolve(cx: &Cx, v: Value, base: Option<f32>) -> Option<f32> {
 }
 
 /// The size of the picture of a replaced element.
-pub fn natural(cx: &Cx, node: NodeId) -> Option<(f32, f32)> {
-    cx.tree.doc.image(node).map(|&(w, h, _)| {
+pub fn natural(cx: &Cx, node: NodeId) -> Option<Own> {
+    cx.tree.doc.image(node).map(|(w, h, px)| {
+        let own = px.own().unwrap_or(Own { w: *w as f32, h: *h as f32, ratio: *w as f32 / (*h).max(1) as f32 });
         let k = cx.tree.style(node).zoom();
-        let (w, h) = (w as f32 * k, h as f32 * k);
-        if cx.flow.vertical() { (h, w) } else { (w, h) }
+        let own = Own { w: own.w * k, h: own.h * k, ratio: own.ratio };
+        if cx.flow.vertical() { Own { w: own.h, h: own.w, ratio: if own.ratio > 0.0 { 1.0 / own.ratio } else { 0.0 } } } else { own }
     })
+}
+
+/// A side that comes from the other one and a ratio, cut to 1/64 px. The product can be a little under the whole step: that does not count.
+fn side(px: f32) -> f32 {
+    crate::font::floor(px * 64.0 + 0.01) / 64.0
 }
 
 /// The content width of a picture with `width: auto`: from its height and its ratio, or its own width. `min-` and `max-`
@@ -156,37 +162,71 @@ pub fn natural(cx: &Cx, node: NodeId) -> Option<(f32, f32)> {
 /// containing block, `None` when they are not known.
 #[inline]
 pub(crate) fn picture_width(cx: &Cx, node: NodeId, cb: (Option<f32>, Option<f32>)) -> Option<f32> {
-    natural(cx, node).map(|own| scaled_width(cx, node, own, None, cb))
+    natural(cx, node).map(|own| scaled::<true>(cx, node, own, None, cb).0)
 }
 
-/// The height of a picture with no `height` and no `aspect-ratio`.
-fn picture_height(cx: &Cx, node: NodeId, width: f32) -> Option<f32> {
-    natural(cx, node).filter(|&(w, _)| w > 0.0).map(|(w, h)| width * h / w)
-}
-
-/// `picture_width` for a picture that a flex container makes `height` tall.
-pub(crate) fn picture_width_at(cx: &Cx, node: NodeId, height: f32, cb: (Option<f32>, Option<f32>)) -> Option<f32> {
-    natural(cx, node).map(|own| scaled_width(cx, node, own, Some(height), cb))
-}
-
-#[inline(never)]
-fn scaled_width(cx: &Cx, node: NodeId, (w, h): (f32, f32), height: Option<f32>, cb: (Option<f32>, Option<f32>)) -> f32 {
-    if w <= 0.0 || h <= 0.0 {
-        return w;
+/// The height of a picture with no `height`. A ratio of the author comes first (`ratio_height`).
+fn picture_height(cx: &Cx, node: NodeId, style: &ComputedStyle, width: f32, space: Space) -> Option<f32> {
+    let own = natural(cx, node)?;
+    if own.ratio <= 0.0 {
+        return Some(own.h);
     }
+    if style.get(Property::Width) == Value::Keyword(Keyword::Auto) {
+        let (w, h) = scaled::<true>(cx, node, own, None, (Some(space.width), space.height));
+        if w == width {
+            return Some(h);
+        }
+    }
+    Some(side(width / own.ratio))
+}
+
+/// `picture_width` for a picture in the line of a flex container. `height`: how tall the container makes it.
+pub(crate) fn picture_basis(cx: &Cx, node: NodeId, height: Option<f32>, cb: (Option<f32>, Option<f32>)) -> Option<f32> {
+    natural(cx, node).map(|own| scaled::<false>(cx, node, own, height, cb).0)
+}
+
+/// The content size of a picture with `width: auto`. `BACK`: a width that does not come from the height goes through the height and back, as in
+/// Chrome. Each step cuts to 1/64 px. A flex container does not do it.
+#[inline(never)]
+fn scaled<const BACK: bool>(cx: &Cx, node: NodeId, own: Own, height: Option<f32>, cb: (Option<f32>, Option<f32>)) -> (f32, f32) {
     let style = cx.tree.style(node);
-    let ratio = if let Value::Number(r) = style.get(Property::AspectRatio) { r.abs() } else { w / h };
+    let ratio = match style.get(Property::AspectRatio) {
+        Value::Number(r) if r > 0.0 => r,
+        _ => own.ratio,
+    };
     let (border, padding) = border_padding(cx, style, cb.0.unwrap_or(0.0));
     let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
     let size = |p, base, bp: f32| resolve(cx, style.get(p), base).map(|v| if border_box { (v - bp).max(0.0) } else { v });
     let tall = |p| size(p, cb.1, border.vertical() + padding.vertical());
     let wide = |p| size(p, cb.0, border.horizontal() + padding.horizontal());
     let (lo, hi) = (tall(Property::MinHeight).unwrap_or(0.0), tall(Property::MaxHeight).unwrap_or(f32::INFINITY));
-    if let Some(h) = height.or_else(|| tall(Property::Height)) {
-        return h.min(hi).max(lo) * ratio;
+    let (least, most) = (wide(Property::MinWidth).unwrap_or(0.0), wide(Property::MaxWidth).unwrap_or(f32::INFINITY));
+    let height = height.or_else(|| tall(Property::Height)).map(|h| h.min(hi).max(lo));
+    if ratio <= 0.0 {
+        return (own.w.min(most).max(least), height.unwrap_or(own.h.min(hi).max(lo)));
     }
-    let most = wide(Property::MaxWidth).unwrap_or(f32::INFINITY);
-    w.min(most).min(hi * ratio).max(wide(Property::MinWidth).unwrap_or(0.0)).max((lo * ratio).min(most))
+    if let Some(h) = height {
+        return (side(h * ratio), h);
+    }
+    let w = if own.w > 0.0 {
+        crate::font::lu(own.w)
+    } else {
+        // Only a ratio: as wide as the room.
+        let margin = |p| resolve(cx, style.get(p), cb.0).unwrap_or(0.0);
+        cb.0.map_or(0.0, |w| (w - margin(Property::MarginLeft) - margin(Property::MarginRight) - border.horizontal() - padding.horizontal()).max(0.0))
+    };
+    let cut = w.min(most).max(least);
+    let own_size = cut == w && own.w > 0.0;
+    let h = if own_size { crate::font::lu(own.h) } else { side(cut / ratio) };
+    let (cut, own_size, h) = if h > hi || h < lo {
+        let h = h.min(hi).max(lo);
+        let w = side(h * ratio);
+        let cut = w.min(most).max(least);
+        (cut, cut == w, if cut == w { h } else { side(cut / ratio) })
+    } else {
+        (cut, own_size, h)
+    };
+    (if own_size || !BACK { cut } else { side(h * ratio).max(least).min(cut) }, h)
 }
 
 /// `resolve` for a width that can be `min-content`, `max-content` or `fit-content`: the size of the content, for the box that `box-sizing` names.
@@ -426,8 +466,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
     let content = |v: f32| if border_box { (v - bp.vertical()).max(0.0) } else { v };
     let height = tall.or_else(|| if plan.is_some() || sides.is_some() { None } else { resolve(cx, style.get(Property::Height), space.height).map(content) }).or(natural_size.map(|s| s.1));
-    let by_ratio = if height.is_none() && plan.is_none() && sides.is_none() { ratio_height(style, width, &bp) } else { None };
-    let height = height.or(by_ratio).or_else(|| picture_height(cx, node, width));
+    let by_ratio = if height.is_none() && plan.is_none() && sides.is_none() { ratio_height(cx, node, style, width, space, &bp) } else { None };
+    let height = height.or(by_ratio);
     let min = resolve(cx, style.get(Property::MinHeight), space.height).map_or(0.0, content);
     let max = resolve(cx, style.get(Property::MaxHeight), space.height).map(content);
     let clamp = |h: f32| max.map_or(h, |m| h.min(m)).max(min);
@@ -491,6 +531,10 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
                 Context::Table => crate::table::layout(cx, node, Space { height: space.height, ..inner }, bp, plan.as_ref().expect("a table has a plan")),
             };
             cx.depth -= 1;
+            if context(cx, node) != Context::Flow {
+                // The items or cells wrote their list numbers. The marker of this box, or of a list item around it, still needs its own.
+                cx.number = number;
+            }
             if style.has(groups::LAYOUT) && crate::columns::size_contained(cx.tree.styles, style).1 { Kids { y: crate::columns::placeholder(cx.tree.styles, style, Property::ContainIntrinsicHeight), open: false, bottom: Strut::default(), baseline: None, ..kids } } else { kids }
         } else {
             Kids { y: 0.0, top: Strut::default(), bottom: Strut::default(), open: top_open, baseline: None, top_y: here.y }
@@ -701,10 +745,16 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
 /// `aspect-ratio` with an `auto` height: the height comes from the width, for the content box or the border box (CSS Sizing 4). The ratio of
 /// a picture (`auto 3/2`, a negative number) is always of the content box.
 #[inline]
-fn ratio_height(style: &ComputedStyle, width: f32, bp: &Sides) -> Option<f32> {
-    let Value::Number(r) = style.get(Property::AspectRatio) else { return None };
-    let border_box = r > 0.0 && style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
-    Some(if border_box { ((width + bp.horizontal()) / r - bp.vertical()).max(0.0) } else { width / r.abs() })
+fn ratio_height(cx: &Cx, node: NodeId, style: &ComputedStyle, width: f32, space: Space, bp: &Sides) -> Option<f32> {
+    let r = match style.get(Property::AspectRatio) {
+        Value::Number(r) if r > 0.0 => r,
+        v => {
+            let own = picture_height(cx, node, style, width, space);
+            return own.or(if let Value::Number(r) = v { Some(side(width / -r)) } else { None });
+        }
+    };
+    let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
+    Some(if border_box { side(((width + bp.horizontal()) / r - bp.vertical()).max(0.0)) } else { side(width / r) })
 }
 
 /// How thick the scrollbars of a box with this `overflow` are, 0 for none.
@@ -895,13 +945,13 @@ pub(crate) fn ratio_width(cx: &Cx, style: &ComputedStyle, cb_height: Option<f32>
     let Value::Number(r) = style.get(Property::AspectRatio) else { return None };
     let h = resolve(cx, style.get(Property::Height), cb_height)?;
     if style.get(Property::BoxSizing) != Value::Keyword(Keyword::BorderBox) {
-        return Some(h * r.abs());
+        return Some(side(h * r.abs()));
     }
     let (border, padding) = border_padding(cx, style, cb_width);
     if r < 0.0 {
-        return Some((h - border.vertical() - padding.vertical()).max(0.0) * -r);
+        return Some(side((h - border.vertical() - padding.vertical()).max(0.0) * -r));
     }
-    Some((h * r - border.horizontal() - padding.horizontal()).max(0.0))
+    Some(side((h * r - border.horizontal() - padding.horizontal()).max(0.0)))
 }
 
 /// `widths`, with `auto`: the width of a box that is not as wide as its container when `width` is `auto` (a form
@@ -1090,7 +1140,7 @@ fn align(cx: &mut Cx, node: NodeId, space: Space, fragment: usize, part: f32) {
     let margin = |p| resolve(cx, style.get(p), Some(space.width));
     if let (Some(l), Some(r)) = (margin(Property::MarginLeft), margin(Property::MarginRight)) {
         let room = space.width - l - r - cx.out[fragment].rect.w;
-        cx.out[fragment].rect.x += room.max(0.0) * part;
+        cx.out[fragment].rect.x += crate::font::lu(room.max(0.0) * part);
     }
 }
 

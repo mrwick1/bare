@@ -239,6 +239,8 @@ impl<'a> Tree<'a> {
                     // A column and a column group make no box: they only give widths to the table (`table.rs`).
                     Keyword::None | Keyword::TableColumn | Keyword::TableColumnGroup => Kind::None,
                     _ if self.doc.flat_parent(node) == Some(self.doc.root()) => Kind::Block,
+                    // An `svg` in an `svg` is a part of the drawing (`paint`), also with `display: block`.
+                    _ if Some(name) == self.svg && self.doc.flat_parent(node).is_some_and(|p| self.doc.is_foreign(p)) => Kind::None,
                     // The unusual elements of CSS Display 3 (Appendix B) and the elements of SVG and MathML make no box with `contents`.
                     Keyword::Contents => self.contents_kind(node, name),
                     _ if matches!(style.get(Property::Position), Value::Keyword(Keyword::Absolute | Keyword::Fixed)) => Kind::OutOfFlow,
@@ -252,7 +254,7 @@ impl<'a> Tree<'a> {
                     // A float is a block, whatever its `display`: a floated `<span>` too.
                     Keyword::Inline if Some(name) == self.br => Kind::Break,
                     // Fluent icons are `svg` with `display: inline`. The width and height of the `svg` count (CSS 2.1, 10.3.2).
-                    Keyword::Inline if Some(name) == self.svg && !self.doc.is_foreign(self.doc.flat_parent(node).unwrap_or(node)) => Kind::Atomic,
+                    Keyword::Inline if Some(name) == self.svg => Kind::Atomic,
                     Keyword::Inline => Kind::Inline,
                     Keyword::ListItem => Kind::ListItem,
                     Keyword::InlineBlock | Keyword::InlineFlex | Keyword::InlineGrid | Keyword::InlineTable => Kind::Atomic,

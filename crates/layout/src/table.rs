@@ -529,15 +529,22 @@ impl Plan {
                 let (_, padding) = block::border_padding(cx, style, 0.0);
                 let bp = cell.border.horizontal() + padding.horizontal();
                 let (min, max) = intrinsic::sizes(cx, n);
-                let (min, max) = (min + bp, max + bp);
                 let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
+                let mut limit = |p| match style.get(p) {
+                    // A percent does not count here.
+                    Value::Length(Length::Percent(_)) => None,
+                    v => block::resolve(cx, v, None).map(|w| if border_box { w.max(bp) } else { w + bp }),
+                };
+                // `max-width` cuts the longest word too, as in Chrome.
+                let (lo, hi) = (limit(Property::MinWidth).unwrap_or(0.0), limit(Property::MaxWidth).unwrap_or(f32::INFINITY));
+                let (min, max) = ((min + bp).min(hi).max(lo), (max + bp).min(hi).max(lo));
                 match style.get(Property::Width) {
                     Value::Length(Length::Percent(p)) => (min, max, p, None),
                     v => match block::resolve(cx, v, None) {
                         // A cell with a width is as wide as it asks for, or as its longest word needs. Its text on
                         // one line does not count (as in Chrome and Firefox).
                         Some(w) => {
-                            let w = if border_box { w.max(bp) } else { w + bp };
+                            let w = if border_box { w.max(bp) } else { w + bp }.min(hi).max(lo);
                             (min, w.max(min), 0.0, Some(w))
                         }
                         None => (min, max, 0.0, None),
@@ -849,6 +856,7 @@ fn run_layout(cx: &mut Cx, parent: NodeId, first: NodeId, last: NodeId, width: f
             *y += l.height;
         }
     };
+    let mut counter = tree.counter(parent);
     let mut run: Option<(NodeId, NodeId)> = None;
     let mut n = Some(first);
     while let Some(c) = n {
@@ -856,6 +864,9 @@ fn run_layout(cx: &mut Cx, parent: NodeId, first: NodeId, last: NodeId, width: f
         if kind.is_block() {
             if let Some((a, b)) = run.take() {
                 lines(cx, a, b, &mut y, &mut baseline);
+            }
+            if kind == Kind::ListItem {
+                cx.number = tree.list_number(&mut counter, c);
             }
             let done = block::block(cx, c, Space { width, height: None }, Pos { x: 0.0, y, strut: Default::default() });
             cx.out[done.fragment].rect.y = y + done.margin_top;
