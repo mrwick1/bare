@@ -602,6 +602,18 @@ struct LazyPixels {
     px: std::sync::OnceLock<std::sync::Arc<[u32]>>,
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
     draw: Option<Draw>,
+    /// Dropped with the pixels (`Pixels::counted`).
+    _count: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+/// The pixels of a picture that others hold (`Pixels::weak`).
+pub struct WeakPixels(std::sync::Weak<LazyPixels>);
+
+impl WeakPixels {
+    /// The pixels, while any clone of them lives.
+    pub fn get(&self) -> Option<Pixels> {
+        self.0.upgrade().map(Pixels)
+    }
 }
 
 /// Draws a vector picture at a width and a height.
@@ -610,13 +622,23 @@ type Draw = Box<dyn Fn(u32, u32) -> Vec<u32> + Send + Sync>;
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), draw: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), draw: None, _count: None }))
+    }
+
+    /// `px`, and a `count` that is dropped when the last clone goes: what the pixels take from a budget comes back then.
+    pub fn counted(px: std::sync::Arc<[u32]>, count: impl std::any::Any + Send + Sync) -> Pixels {
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, _count: Some(Box::new(count)) }))
+    }
+
+    /// A name for the pixels that does not keep them.
+    pub fn weak(&self) -> WeakPixels {
+        WeakPixels(std::sync::Arc::downgrade(&self.0))
     }
 
     /// `lazy` for a picture of shapes: `draw` gives its pixels at any size, and `(w, h)` is its own size.
     pub fn vector((w, h): (u32, u32), draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
         let make = draw.clone();
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), draw: Some(Box::new(draw)) }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), draw: Some(Box::new(draw)), _count: None }))
     }
 
     /// Is it a picture of shapes (`vector`)?
@@ -647,7 +669,7 @@ impl Pixels {
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, _count: None }))
     }
 }
 
