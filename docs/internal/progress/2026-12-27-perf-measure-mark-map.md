@@ -6,8 +6,11 @@ end. A page with N marks that measures between older marks costs N × N. Report:
 (2,500 / 5,000 / 10,000 marks+measures: 31 / 90 / 463 ms).
 
 ## Design
+A lookup by name reads the last 16 entries first. Most pages measure from a mark that they just made, so they never make the map.
+When the mark is not there, the lookup uses the map.
+
 `Dom::perf_marks`: `Option<HashMap<String, f64>>`, the start of the latest kept mark of each name.
-- `None` until the first lookup by name. The lookup builds it with one pass over the entries (the last mark of a name wins). A page that
+- `None` until the first lookup that needs it. The lookup builds it with one pass over the entries (the last mark of a name wins). A page that
   makes marks and never measures by name pays nothing.
 - `make` adds a mark to the map when it exists, and only when the entry is kept (the cap of 50,000 entries is the same as before).
 - `clearMarks()` and `clearMarks(name)` set it to `None`. The next lookup builds it again. The clear is already one pass over the entries.
@@ -16,39 +19,28 @@ end. A page with N marks that measures between older marks costs N × N. Report:
 Rejected: update the map by name at a clear. A later mark of the same name could be hidden by an earlier one, and the rebuild is as cheap.
 
 ## Measure
-Same machine, method and old binary as `2026-12-27-rule-style-lazy-publish.md` (3 runs, median; spread = (max-min)/median).
-`p`: the page of the report (N marks, then N-1 measures between consecutive marks, so each lookup scans far). `m`: N times (2 marks, 1 measure
-between them): the lookup is at the end of the list, so the old scan was O(1) already. `s`: 2 marks, then N measures from them.
-Pages and numbers: `~/.cache/10wh/fix/perf-measure/`.
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. `bare --run` on a loopback page, instructions in user mode, 3 runs, median.
+The spread is below 0.02% in each row. Old: 2b0c4784. New: this branch on main `a640203e`.
+`p`: N marks, then N-1 measures between marks that follow each other. `m`: N times 2 marks and 1 measure between them. `s`: 2 marks, then N
+measures from them.
 
-| page | n | old instr (M) | spread | new instr (M) | spread | old wall s | new wall s | old RSS MB | new RSS MB | ratio |
-|---|---|---|---|---|---|---|---|---|---|---|
-| load | 1 | 4.2 | 0.05% | 4.2 | 0.03% | 0.00 | 0.01 | 15.6 | 16.0 | 1.00x |
-| p | 1 | 4.5 | 0.04% | 4.5 | 0.10% | 0.01 | 0.00 | 15.7 | 16.0 | 1.00x |
-| p | 10 | 4.7 | 0.00% | 4.7 | 0.02% | 0.02 | 0.00 | 15.6 | 16.0 | 1.00x |
-| p | 100 | 7.0 | 0.07% | 6.8 | 0.02% | 0.02 | 0.00 | 15.9 | 16.2 | 1.03x |
-| p | 2500 | 229.7 | 0.00% | 64.4 | 0.01% | 0.06 | 0.02 | 17.8 | 18.2 | 3.57x |
-| p | 5000 | 953.0 | 0.00% | 126.6 | 0.00% | 0.21 | 0.04 | 18.4 | 19.1 | 7.53x |
-| p | 10000 | 4077.7 | 0.00% | 244.3 | 0.00% | 0.62 | 0.07 | 22.5 | 23.6 | 16.69x |
-| m | 1 | 4.5 | 0.03% | 4.5 | 0.01% | 0.00 | 0.01 | 15.8 | 16.1 | 1.00x |
-| m | 10 | 4.8 | 0.03% | 4.8 | 0.01% | 0.00 | 0.01 | 15.9 | 16.1 | 0.99x |
-| m | 100 | 7.7 | 0.02% | 8.0 | 0.01% | 0.00 | 0.01 | 16.0 | 16.2 | 0.97x |
-| m | 2500 | 88.8 | 0.00% | 95.1 | 0.01% | 0.03 | 0.04 | 18.4 | 19.0 | 0.93x |
-| m | 5000 | 169.1 | 0.00% | 181.7 | 0.01% | 0.07 | 0.08 | 20.2 | 21.4 | 0.93x |
-| m | 10000 | 344.3 | 0.00% | 369.4 | 0.01% | 0.14 | 0.16 | 26.5 | 28.5 | 0.93x |
-| s | 1 | 4.5 | 0.02% | 4.5 | 0.01% | 0.01 | 0.16 | 15.8 | 16.0 | 1.00x |
-| s | 10 | 4.6 | 0.04% | 4.6 | 0.05% | 0.01 | 0.03 | 15.9 | 16.2 | 1.00x |
-| s | 100 | 5.7 | 0.03% | 5.7 | 0.02% | 0.02 | 0.01 | 15.9 | 16.2 | 1.00x |
-| s | 2500 | 59.0 | 0.00% | 35.1 | 0.00% | 0.11 | 0.02 | 16.5 | 16.9 | 1.68x |
-| s | 5000 | 162.6 | 0.00% | 64.7 | 0.00% | 0.08 | 0.02 | 17.6 | 17.8 | 2.51x |
-| s | 10000 | 522.8 | 0.00% | 127.1 | 0.00% | 0.12 | 0.03 | 18.6 | 18.7 | 4.11x |
+| page | n | old (M) | new (M) | ratio |
+|---|---|---|---|---|
+| p | 100 | 7.0 | 6.9 | 1.02x |
+| p | 2,500 | 229.5 | 65.4 | 3.5x |
+| p | 10,000 | 4,061.5 | 248.3 | 16.4x |
+| m | 100 | 7.7 | 7.7 | 1.00x |
+| m | 2,500 | 88.8 | 89.1 | 1.00x |
+| m | 10,000 | 344.3 | 345.8 | 1.00x |
+| s | 100 | 5.7 | 5.7 | 0.99x |
+| s | 2,500 | 59.0 | 36.1 | 1.6x |
+| s | 10,000 | 522.8 | 131.2 | 4.0x |
 
-- Realistic row (`p`): 3.6x at 2,500 marks, 7.5x at 5,000, 16.7x at 10,000. The new cost is linear (about 24 k instructions per mark+measure).
-- Small input: 1, 10 and 100 marks are the same within 3%.
-- `m` is 7% slower (25 M instructions at 10,000 pairs, about 1.2 k per mark): once the map exists, each mark inserts its name (a string copy and a hash).
-  The old code paid nothing for a mark. A page that only makes marks stays at 0%.
-- Peak RSS: +0.4 to +2 MB at 10,000 pairs (28.5 MB against 26.5 MB in `m`). 
-- Not on this path: slow network, dropped connection, storage. Old device and CPU quota: not run (the cost is a few hundred ms at most).
+- The cost of `p` is linear now: about 24 k instructions for each mark and measure.
+- Without the read of the last 16 entries, `m` was 7% slower: each new mark put its name in the map.
+- Wall time of `p` with 10,000 marks: 0.38 s before, 0.09 s after (shared machine, upper bound).
+- Peak memory: at most 1.5 MB more at 10,000 marks (`p`).
+- Not on this path: the network and the disk.
 
 ## Tests
 `browser_perf_marks_tests.rs` (5 tests). They pass on the old code and on the new code: a measure by mark name (start, end, option object, number name),

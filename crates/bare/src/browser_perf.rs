@@ -250,9 +250,13 @@ fn time<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, Opti
         return Ok(Some(0.0));
     }
     let found = {
-        let mut marks = d.perf_marks.borrow_mut();
-        let marks = marks.get_or_insert_with(|| d.perf_entries.borrow().iter().filter(|e| !e.measure).map(|e| (e.name.clone(), e.start)).collect());
-        marks.get(&n).copied()
+        // Most pages measure from a mark that they just made: look at the last entries first, so that such a page never makes the map.
+        let l = d.perf_entries.borrow();
+        l.iter().rev().take(16).find(|e| !e.measure && e.name == n).map(|e| e.start).or_else(|| {
+            let mut marks = d.perf_marks.borrow_mut();
+            let marks = marks.get_or_insert_with(|| l.iter().filter(|e| !e.measure).map(|e| (e.name.clone(), e.start)).collect());
+            marks.get(&n).copied()
+        })
     };
     match found {
         Some(t) => Ok(Some(t)),
