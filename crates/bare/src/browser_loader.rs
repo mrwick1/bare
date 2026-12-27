@@ -378,13 +378,13 @@ impl<E: Eng> Dom<E> {
             if up != doc.root() {
                 return Ok(());
             }
-            let (script, template, iframe) = (doc.find_atom("script"), doc.find_atom("template"), doc.find_atom("iframe"));
+            let (script, template, iframe, img) = (doc.find_atom("script"), doc.find_atom("template"), doc.find_atom("iframe"), doc.find_atom("img"));
             let mut found = Vec::new();
             let mut stack = vec![(node, shadow)];
             while let Some((n, shadow)) = stack.pop() {
                 it.charge_o(1)?;
                 if let NodeData::Element { name, .. } = *doc.data(n) {
-                    if (Some(name) == script && !shadow || Some(name) == iframe) && !doc.is_foreign(n) {
+                    if (Some(name) == script && !shadow || Some(name) == iframe || Some(name) == img) && !doc.is_foreign(n) {
                         found.push(n);
                     }
                     if Some(name) == template && !doc.is_foreign(n) {
@@ -403,6 +403,8 @@ impl<E: Eng> Dom<E> {
         for s in found {
             if self.doc.borrow().is_html(s, "iframe") {
                 self.frame_src(it, s);
+            } else if self.doc.borrow().is_html(s, "img") {
+                crate::browser_img::added(self, s);
             } else {
                 self.prepare_script(it, s)?;
             }
