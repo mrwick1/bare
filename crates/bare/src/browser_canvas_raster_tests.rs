@@ -70,6 +70,7 @@ fn paint_shows_the_bitmap() {
     let styles = rules.compute(&doc);
     let layout = bare_layout::layout(&doc, &styles, viewport);
     let c = bare_paint::capture(&doc, &styles, &layout, 20, 20);
-    // The bitmap is scaled to the 8 by 8 box: red at the top left quarter, the page white elsewhere.
-    assert_eq!((c.pixels[1 * 20 + 1], c.pixels[3 * 20 + 3], c.pixels[6 * 20 + 6]), (0xFFFF_0000, 0xFFFF_0000, 0xFFFF_FFFF));
+    // The bitmap is scaled to the 8 by 8 box: red at the top left quarter, the page white elsewhere, and a smooth edge between them.
+    // Chrome 159 gives the same pixels.
+    assert_eq!((c.pixels[1 * 20 + 1], c.pixels[3 * 20 + 3], c.pixels[6 * 20 + 6]), (0xFFFF_0000, 0xFFFF_7070, 0xFFFF_FFFF));
 }

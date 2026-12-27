@@ -103,8 +103,9 @@ pub(crate) struct Geometry {
     pub(crate) shared: RefCell<Option<(SharedKey, Rc<Lay>)>>,
 }
 
-/// The inputs of a layout: the styles (by address), `revision`, `text_revision`, and length of the document, and the window.
-pub(crate) type SharedKey = (usize, u64, u64, usize, (u32, u32));
+/// The inputs of a layout: the styles (by address), `revision`, `text_revision`, and length of the document, the window, and the web faces
+/// (`web::generation` and `web::version`).
+pub(crate) type SharedKey = (usize, u64, u64, usize, (u32, u32), (u32, u32));
 
 /// One layout of the page with its scroll containers and its bars (`Dom::layout_areas`).
 pub(crate) struct Lay {
@@ -326,6 +327,7 @@ impl<E: Eng> Dom<E> {
             return Err(self.lim("geometry-work"));
         }
         it.charge_o(layout.work)?;
+        self.fonts_asked(&layout.font_requests);
         let mut s = self.geometry.stats.get();
         s = GeometryStats { layouts: s.layouts + 1, last_bound: bound.fragments, last_fragments: layout.fragments.len() as u64, last_work: layout.work };
         self.geometry.stats.set(s);

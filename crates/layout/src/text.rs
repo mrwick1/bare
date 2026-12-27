@@ -26,7 +26,7 @@
 //! Comments compare Rust with JavaScript, because you know JS.
 
 use crate::advances;
-use crate::font::{self, Face, Units};
+use crate::font::{self, Face, Metrics, Units};
 use bare_css::cascade::ComputedStyle;
 use bare_css::values::{Keyword, Property, Value};
 use icu_segmenter::{LineSegmenter, options::LineBreakOptions};
@@ -204,13 +204,20 @@ pub struct Pieces<'t> {
     /// The advances of the letters (`stops`), and is a word of them as wide as their sum? Not when `text-transform` changes the letters.
     table: &'static [u16; 256],
     plain: bool,
+    /// The width of a space in the face.
+    space: Units,
     flow: &'t mut Flow,
     // `&mut`: the iterator changes the `Flow` of its caller, so the next text node sees where this one ended.
 }
 
 /// Cut the text of a node into pieces.
 pub fn pieces<'t>(text: &'t str, ws: WhiteSpace, transform: Transform, face: Face, flow: &'t mut Flow) -> Pieces<'t> {
-    Pieces { text, pos: 0, ws, transform, face, table: stops_of(face), plain: transform == Transform::None, flow }
+    // A built-in face has the width of a space in its table. A web face is out of line.
+    if face.chain().is_some() {
+        return Pieces { text, pos: 0, ws, transform, face, table: stops_of(face.built_in()), plain: false, space: face.space(), flow };
+    }
+    let table = stops_of(face);
+    Pieces { text, pos: 0, ws, transform, face, table, plain: transform == Transform::None, space: (table[b' ' as usize] & !STOP) as Units, flow }
 }
 
 fn is_space(b: u8) -> bool {
@@ -338,7 +345,7 @@ impl Iterator for Pieces<'_> {
                         let end = bytes[start..].iter().position(|&b| b != b' ').map_or(bytes.len(), |i| start + i);
                         self.pos = end.max(start + 1);
                         let count = (self.pos - start) as Units;
-                        return Some(Piece::Space { start: start as u32, end: self.pos as u32, width: count.saturating_mul(self.face.space()) });
+                        return Some(Piece::Space { start: start as u32, end: self.pos as u32, width: count.saturating_mul(self.space) });
                     }
                 }
             }
@@ -357,12 +364,43 @@ impl Iterator for Pieces<'_> {
                 // A second space in a row, or a space at the start of a line: nothing to show.
             }
             self.flow.after_space = true;
-            return Some(Piece::Space { start: start as u32, end: end as u32, width: self.face.space() });
+            return Some(Piece::Space { start: start as u32, end: end as u32, width: self.space });
         }
     }
 }
 
 impl Pieces<'_> {
+    /// `width` for a web face. With no transform the word is measured with the single spaces next to it (`FaceTables::unit_width`).
+    #[cold]
+    #[inline(never)]
+    fn web_width(&self, chain: u16, start: usize, end: usize) -> Units {
+        let word = &self.text[start..end];
+        let face = Face::web(chain);
+        match self.transform {
+            Transform::None => crate::web::width_in(chain, self.text, start..end),
+            Transform::Small | Transform::AllSmall => word.chars().map(|c| small_width(face, c, self.transform)).sum(),
+            // Shaped as the letters that paint draws, so with their kerning, and with the spaces next to the word.
+            t => {
+                let bytes = self.text.as_bytes();
+                let mut shown = String::with_capacity(word.len() + 2);
+                shown.extend((start > 0 && bytes[start - 1] == b' ').then_some(' '));
+                let from = shown.len();
+                let mut chars = word.chars();
+                if t == Transform::Capitalize && self.flow.after_space {
+                    shown.extend(chars.next().into_iter().flat_map(char::to_uppercase));
+                }
+                match t {
+                    Transform::Upper => shown.extend(chars.flat_map(char::to_uppercase)),
+                    Transform::Lower => shown.extend(chars.flat_map(char::to_lowercase)),
+                    _ => shown.push_str(chars.as_str()),
+                }
+                let to = shown.len();
+                shown.extend((bytes.get(end) == Some(&b' ')).then_some(' '));
+                crate::web::width_in(chain, &shown, from..to)
+            }
+        }
+    }
+
     /// The rest of the word from `start`, with a byte at `end` that is not a plain letter. `sum`: the width up to there.
     #[inline(never)]
     fn word(&mut self, start: usize, mut end: usize, mut sum: u64) -> Piece {
@@ -383,7 +421,14 @@ impl Pieces<'_> {
             }
         };
         self.pos = end;
-        let width = if ascii && self.plain { sum.min(Units::MAX as u64) as Units } else { self.width(&self.text[start..end]) };
+        let mut width = if ascii && self.plain { sum.min(Units::MAX as u64) as Units } else { self.width(start, end) };
+        if part && let Some(chain) = self.face.chain() {
+            // The rest of the word is most often on the same line: the two parts are kerned.
+            let at = |c: Option<char>| c.and_then(|c| one(c, self.ws, self.transform, false));
+            if let (Some(a), Some(b)) = (at(self.text[start..end].chars().next_back()), at(self.text[end..].chars().next())) {
+                width = width.saturating_add_signed(crate::web::kerning(chain, a, b));
+            }
+        }
         self.flow.after_space = false;
         let (start, end) = (start as u32, end as u32);
         if part { Piece::Part { start, end, width } } else { Piece::Word { start, end, width } }
@@ -418,8 +463,12 @@ impl Pieces<'_> {
     }
 
     /// The width of a word, after `text-transform`. A change of case can change the number of letters: `ß` becomes `SS`.
-    fn width(&self, word: &str) -> Units {
-        let face = self.face;
+    fn width(&self, start: usize, end: usize) -> Units {
+        let (face, word) = (self.face, &self.text[start..end]);
+        // A web face measures the word with the single spaces next to it: a font can kern the space (`FaceTables::unit_width`).
+        if let Some(chain) = face.chain() {
+            return self.web_width(chain, start, end);
+        }
         match self.transform {
             Transform::None => return font::width(face, word),
             // In Noto Sans Mono, all letters of ASCII have one width.
@@ -427,8 +476,8 @@ impl Pieces<'_> {
             Transform::Small | Transform::AllSmall => return word.chars().map(|c| small_width(face, c, self.transform)).sum(),
             _ => {}
         }
-        let upper = |c: char| c.to_uppercase().fold(0, |sum: Units, u| sum + font::width_of(face, u));
-        let lower = |c: char| c.to_lowercase().fold(0, |sum: Units, l| sum + font::width_of(face, l));
+        let upper = |c: char| c.to_uppercase().fold(0, |sum: Units, u| sum + font::built_width_of(face, u));
+        let lower = |c: char| c.to_lowercase().fold(0, |sum: Units, l| sum + font::built_width_of(face, l));
         let mut chars = word.chars();
         let first = match (self.transform, self.flow.after_space) {
             (Transform::Upper, _) | (Transform::Capitalize, true) => chars.next().map_or(0, upper),
@@ -440,6 +489,67 @@ impl Pieces<'_> {
             _ => font::width(face, chars.as_str()),
         };
         first.saturating_add(rest)
+    }
+}
+
+/// The last letter of the text so far and its web font, while the next text can touch it: the two are kerned as in one text (`y</a>,`). Chrome
+/// shapes the text of a paragraph at once, and stops only where the font changes or an edge of a box comes between.
+#[derive(Default)]
+pub struct Joint(Option<(u16, char)>);
+
+impl Joint {
+    /// The kerning in pixels before `text`, which comes next, and if it belongs to a space.
+    #[inline]
+    pub fn before(&self, text: &str, m: &Metrics, ws: WhiteSpace, transform: Transform, flow: &Flow) -> Option<(f32, bool)> {
+        let (chain, last) = self.0?;
+        if m.face.chain() != Some(chain) {
+            return None;
+        }
+        self.kern(chain, last, text, m, ws, transform, flow)
+    }
+
+    #[inline(never)]
+    fn kern(&self, chain: u16, last: char, text: &str, m: &Metrics, ws: WhiteSpace, transform: Transform, flow: &Flow) -> Option<(f32, bool)> {
+        let skip = ws.collapse && flow.after_space;
+        let first = text.chars().find(|c| !(skip && matches!(c, ' ' | '\t' | '\n')))?;
+        let first = one(first, ws, transform, flow.after_space)?;
+        let kern = crate::web::kerning(chain, last, first);
+        (kern != 0).then(|| (if kern < 0 { -m.px(-kern as Units) } else { m.px(kern as Units) }, last == ' '))
+    }
+
+    /// `text` is the last text now.
+    #[inline]
+    pub fn after(&mut self, text: &str, m: &Metrics, ws: WhiteSpace, transform: Transform, flow: &Flow) {
+        let Some(chain) = m.face.chain() else {
+            self.0 = None;
+            return;
+        };
+        // Only spaces, after a space or at the start: they are not shown, so the text before is still the last one.
+        if ws.collapse && self.0.is_none_or(|l| l.1 == ' ') && text.bytes().all(is_space) {
+            return;
+        }
+        self.0 = text.chars().next_back().and_then(|c| one(c, ws, transform, false)).filter(|&c| c != ' ' || flow.after_space || !ws.collapse).map(|c| (chain, c));
+    }
+
+    /// An edge or a box comes between.
+    #[inline]
+    pub fn cut(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// The letter that `c` shows as, or `None` when that is not one letter of the font.
+fn one(c: char, ws: WhiteSpace, transform: Transform, word_start: bool) -> Option<char> {
+    if matches!(c, ' ' | '\t' | '\n') {
+        return (c == ' ' || ws.collapse && !ws.newlines).then_some(' ');
+    }
+    match transform {
+        Transform::None => Some(c),
+        Transform::Upper => c.to_uppercase().next(),
+        Transform::Lower => c.to_lowercase().next(),
+        Transform::Capitalize if word_start => c.to_uppercase().next(),
+        Transform::Capitalize => Some(c),
+        Transform::Small | Transform::AllSmall => None,
     }
 }
 

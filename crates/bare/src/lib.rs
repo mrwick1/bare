@@ -19,6 +19,8 @@ mod browser_idb;
 pub mod profile;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
+mod font_answers;
+pub mod sysfonts;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
@@ -64,9 +66,13 @@ mod shell_chrome;
 mod images;
 pub mod fonts;
 #[cfg(test)]
+mod fonts_api_tests;
+#[cfg(test)]
 mod fonts_decode_tests;
 #[cfg(test)]
 mod fonts_load_tests;
+#[cfg(test)]
+mod fonts_page_tests;
 pub mod control;
 pub mod force;
 #[cfg(test)]
@@ -231,6 +237,8 @@ mod browser_streams_shim_tests;
 mod browser_streams_strategy_tests;
 #[cfg(test)]
 mod browser_streams_closed_tests;
+#[cfg(test)]
+mod browser_streams_tee_tests;
 #[cfg(test)]
 mod browser_datatransfer_tests;
 #[cfg(test)]
@@ -480,6 +488,8 @@ mod browser_stream_tests;
 #[cfg(test)]
 mod browser_loader_feed_tests;
 #[cfg(test)]
+mod browser_loader_write_tests;
+#[cfg(test)]
 mod browser_loader_tests;
 #[cfg(test)]
 mod browser_perf_nav_fields_tests;
@@ -543,7 +553,7 @@ mod browser_scoped_tests;
 mod browser_face;
 mod browser_geom;
 mod browser_basics;
-mod browser_fontface; mod browser_fonts;
+mod browser_fontface; mod browser_fonts; mod fonts_link;
 #[cfg(test)] mod browser_fonts_tests;
 mod browser_matrix;
 #[cfg(test)]
@@ -582,6 +592,10 @@ pub use browser_media::SOUND as MEDIA_SOUND;
 mod browser_img;
 #[cfg(test)]
 mod browser_img_tests;
+#[cfg(test)]
+mod browser_img_added_tests;
+#[cfg(test)]
+mod browser_base_tests;
 #[cfg(test)]
 mod images_blob_url_tests;
 #[cfg(test)]
@@ -624,6 +638,8 @@ mod browser_baseline_tests;
 mod browser_valign_tests;
 #[cfg(test)]
 mod browser_aspect_tests;
+#[cfg(test)]
+mod browser_ratio_text_tests;
 #[cfg(test)]
 mod browser_ratio_width_tests;
 #[cfg(test)]
@@ -729,6 +745,8 @@ mod browser_cssom_owned_tests;
 mod browser_domparser_move_tests;
 #[cfg(test)]
 mod browser_domparser_xhtml_tests;
+#[cfg(test)]
+mod browser_domparser_xml_tests;
 #[cfg(test)]
 mod browser_notification_tests;
 #[cfg(test)]

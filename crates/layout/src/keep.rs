@@ -69,6 +69,8 @@ pub struct Kept {
     bars: Fast<(bool, bool)>,
     /// The size of the window that the layout was made for.
     viewport: (f32, f32),
+    /// The version of the web faces that the layout was made with (`web::version`): a face that loaded changes every width of its text.
+    fonts: u32,
     /// How many fragments the layout copied from the last one.
     reused: usize,
     /// Memory for the fragments of the next layout (`recycle`).
@@ -126,7 +128,8 @@ impl<'a> Keep<'a> {
     /// `dirty: None`: lay out all and keep the new results.
     pub(crate) fn new(mut kept: Kept, dirty: Option<&'a [bool]>, viewport: (f32, f32)) -> Keep<'a> {
         let rel = std::mem::take(&mut kept.rel);
-        let (old, spare) = match dirty.filter(|_| kept.viewport == viewport && !rel.is_empty()) {
+        let fonts = crate::web::version();
+        let (old, spare) = match dirty.filter(|_| kept.viewport == viewport && kept.fonts == fonts && !rel.is_empty()) {
             Some(d) => (Some((rel, d)), Vec::new()),
             None => {
                 // No result of the last layout is used: start again, and keep the memory.
@@ -136,6 +139,7 @@ impl<'a> Keep<'a> {
             }
         };
         kept.viewport = viewport;
+        kept.fonts = fonts;
         kept.reused = 0;
         Keep { kept, old, spare }
     }
