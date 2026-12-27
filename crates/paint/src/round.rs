@@ -34,6 +34,8 @@ struct Key {
     by: (f32, f32),
     /// A ring of 1 px: its lines (`thin`). The place on the page changes some of them by 1/64 px.
     lines: Vec<hair::Line>,
+    /// The outline of a shape with no hole. The place on the page changes the last bits of its curves.
+    segs: Vec<Seg>,
 }
 
 /// The coverage of one shape, or of a ring.
@@ -123,23 +125,35 @@ impl Round {
         let lines = match &hole {
             Some((i, q)) if i.x0 == 1 && s.under == [0.0; 4] && is_stroke(&rad, *i, q, (mw - more.0, mh - more.1)) => {
                 let at = [r.x0 + nest.x, r.y0 + nest.y, r.x1 + nest.x, r.y1 + nest.y];
-                if on_tile_edge(at, &rad, by, nest) { thin(at, &rad, by, (cut_x, cut_y), nest) } else { Vec::new() }
+                thin(at, &rad, by, (cut_x, cut_y), nest)
             }
             _ => Vec::new(),
         };
-        let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, soft, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 }, by: part, lines };
+        let (iw, ih) = (mw - more.0, mh - more.1);
+        let (own, inside) = drawn(s.under, &rad, [part.0, part.1, iw as f32 + part.0, ih as f32 + part.1]);
+        let mut segs = Vec::new();
+        if hole.is_none() && (inside != [0.0; 8] || more == (0, 0)) {
+            segs.reserve(20);
+            let (x, y) = (r.x0 + by.0.floor() as i32 + nest.x, r.y0 + by.1.floor() as i32 + nest.y);
+            // From the mask to the raster tile that the corner starts in, and does the shape go out of that tile?
+            let to = |zero: i32, size: i32, cut: i32, side: f32| {
+                let tile = nest.tile(zero + cut + side.floor() as i32);
+                ((zero + cut - tile) as f32, zero < tile || zero + size > tile + nest.step + 2)
+            };
+            outline_at(&mut segs, own, &inside, false, |k, c| {
+                let (a, b) = (to(x, w, if k == 1 || k == 2 { cut_x } else { 0 }, c[0].0.min(c[2].0)), to(y, h, if k >= 2 { cut_y } else { 0 }, c[0].1.min(c[2].1)));
+                ((a.0, b.0), a.1 || b.1)
+            });
+        }
+        let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, soft, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 }, by: part, lines, segs };
         let (mask, alone) = MASKS.with_borrow_mut(|m| {
             if let Some(k) = m.iter().position(|e| e.0 == key) {
                 m[..=k].rotate_right(1);
                 return (m[0].1.clone(), m[0].2.clone());
             }
             let mut mask = vec![0u8; mw as usize * mh as usize];
-            let (mut segs, mut dots) = (Vec::with_capacity(40), Vec::new());
-            let (iw, ih) = (mw - more.0, mh - more.1);
-            let [ut, ur, ub, ul] = s.under;
-            let own = [ul + part.0, ut + part.1, iw as f32 - ur + part.0, ih as f32 - ub + part.1];
-            let [a, b, c, d, e, f, g, h2] = rad;
-            let rad = [a - ul, b - ut, c - ur, d - ut, e - ur, f - ub, g - ul, h2 - ub].map(|v| v.max(0.0));
+            let (mut segs, mut dots) = (Vec::new(), Vec::new());
+            let rad = inside;
             match &hole {
                 _ if !key.lines.is_empty() => hair::draw_lines(&key.lines, Some(&mut mask), &mut dots, (mw as usize, mh as usize)),
                 // Square edges between two pixels.
@@ -150,12 +164,11 @@ impl Round {
                     crate::edges::frame([own[0] + half, own[1] + half, own[2] - half, own[3] - half], (side, side), &mut mask, mw as usize);
                 }
                 Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, (&mut mask, &mut dots), mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0, left: false, soft }),
-                _ => {
+                None => analytic::fill_layers(&key.segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: true, evenodd: false, points: 0, left: false, soft }, Some(&mut dots)),
+                Some((r, q)) => {
                     outline(&mut segs, own, &rad, false);
-                    if let Some((r, rad)) = &hole {
-                        outline(&mut segs, [r.x0 as f32 + part.0, r.y0 as f32 + part.1, r.x1 as f32 + part.0, r.y1 as f32 + part.1], rad, true);
-                    }
-                    analytic::fill_layers(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: hole.is_none(), evenodd: false, points: 0, left: false, soft }, Some(&mut dots));
+                    outline(&mut segs, [r.x0 as f32 + part.0, r.y0 as f32 + part.1, r.x1 as f32 + part.0, r.y1 as f32 + part.1], q, true);
+                    analytic::fill_layers(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: false, evenodd: false, points: 0, left: false, soft }, Some(&mut dots));
                 }
             }
             let alone = (!dots.is_empty()).then(|| {
@@ -237,17 +250,6 @@ fn is_stroke(o: &[f32; 8], r: IRect, i: &[f32; 8], (w, h): (i32, i32)) -> bool {
         && o.chunks_exact(2).zip(i.chunks_exact(2)).all(|(o, i)| (o == [0.0; 2] && i == [0.0; 2]) || (o[0] == o[1] && i[0] == i[1] && (o[0] - i[0] - side as f32).abs() < 1e-3))
 }
 
-/// Does the edge of a raster tile, or of the page, cut a corner of the box `r` with the radii `q`, moved by `by`? In a tile, a corner has the same pixels at each place
-/// but for a few of them, and working them out for each place costs more than it gives.
-fn on_tile_edge(r: [i32; 4], q: &[f32; 8], by: (f32, f32), nest: Nest) -> bool {
-    let cut = |at: i32, by: f32, q: f32, end: bool| {
-        let (at, q) = (at + by.floor() as i32, q.ceil() as i32);
-        let (a, b) = if end { (at - q - 1, at + 1) } else { (at - 1, at + q + 1) };
-        a < 0 || nest.tile(a) != nest.tile(b)
-    };
-    cut(r[0], by.0, q[0].max(q[6]), false) || cut(r[2], by.0, q[2].max(q[4]), true) || cut(r[1], by.1, q[1].max(q[3]), false) || cut(r[3], by.1, q[5].max(q[7]), true)
-}
-
 /// The lines of a ring of 1 px, for a mask that leaves out `cut` columns and rows: the outer edge is `r` on the page, with the radii `q`, and it is
 /// moved by `by`. Chrome works out each corner with the numbers of its raster tile, which changes some points by 1/64 px, and cuts it at the
 /// edge of the tile.
@@ -297,6 +299,26 @@ fn thin(r: [i32; 4], q: &[f32; 8], by: (f32, f32), cut: (i32, i32), nest: Nest) 
     out
 }
 
+/// The box and the radii that are drawn of the box `r` with the radii `q`: `Shape::under`.
+fn drawn([t, r, b, l]: [f32; 4], q: &[f32; 8], [x0, y0, x1, y1]: [f32; 4]) -> ([f32; 4], [f32; 8]) {
+    let by = [l, t, r, t, r, b, l, b];
+    ([x0 + l, y0 + t, x1 - r, y1 - b], std::array::from_fn(|k| (q[k] - by[k]).max(0.0)))
+}
+
+/// Does the edge of a raster tile cut a corner of `s`, moved by `by`? Its mask is then not the same at another place: `Canvas::fill_shape` draws each tile.
+pub(crate) fn is_cut(s: &Shape, by: (f32, f32), nest: Nest) -> bool {
+    let (r, q) = (reach(s.r, by), s.rad.map(|v| v.ceil() as i32));
+    let cut = |a: i32, b: i32| a < b && nest.tile(a) != nest.tile(b - 1);
+    cut(r.x0 + nest.x, r.x0 + nest.x + q[0].max(q[6])) || cut(r.x1 + nest.x - q[2].max(q[4]), r.x1 + nest.x) || cut(r.y0 + nest.y, r.y0 + nest.y + q[1].max(q[3])) || cut(r.y1 + nest.y - q[5].max(q[7]), r.y1 + nest.y)
+}
+
+/// The outline of `s`, moved by `by`.
+pub(crate) fn placed_outline(out: &mut Vec<Seg>, s: &Shape, by: (f32, f32)) {
+    let r = s.r;
+    let (r, q) = drawn(s.under, &s.rad, [r.x0 as f32 + by.0, r.y0 as f32 + by.1, r.x1 as f32 + by.0, r.y1 as f32 + by.1]);
+    outline(out, r, &q, false);
+}
+
 /// The corners of the box `r` with the radii `q` (as in `Shape`), clockwise from the top left: where the curve starts, the corner, where it ends.
 fn corners([x0, y0, x1, y1]: [f32; 4], q: &[f32; 8]) -> [[Pt; 3]; 4] {
     [
@@ -309,14 +331,35 @@ fn corners([x0, y0, x1, y1]: [f32; 4], q: &[f32; 8]) -> [[Pt; 3]; 4] {
 
 /// The outline of a box, clockwise from its bottom left. `back`: the other way round.
 pub(crate) fn outline(out: &mut Vec<Seg>, r: [f32; 4], q: &[f32; 8], back: bool) {
+    outline_at(out, r, q, back, |_, _| ((0.0, 0.0), false));
+}
+
+/// `outline`, with each corner worked out `place.0` away: the size of the numbers decides their last bits. `place.1`: the shape goes out of its raster
+/// tile, and Skia then also ends each curve where it turns around in x (`clipper.rs`).
+fn outline_at(out: &mut Vec<Seg>, r: [f32; 4], q: &[f32; 8], back: bool, place: impl Fn(usize, &[Pt; 3]) -> (Pt, bool)) {
     let from = out.len();
     let corners = corners(r, q);
     let mut at = corners[3][2];
-    for c in corners {
+    for (k, c) in corners.into_iter().enumerate() {
         if at != c[0] {
             out.push(Seg::Line(at, c[0]));
         }
-        conic(out, c, std::f32::consts::FRAC_1_SQRT_2);
+        let (first, (by, crosses)) = (out.len(), place(k, &c));
+        conic(out, c.map(|p| (p.0 + by.0, p.1 + by.1)), std::f32::consts::FRAC_1_SQRT_2);
+        if by != (0.0, 0.0) || crosses {
+            // What `fill_layers` does with a curve depends on the size of the numbers too.
+            let cut = |p: Pt| (analytic::dot8(p.0) as f32 / 256.0 - by.0, analytic::dot8(p.1) as f32 / 256.0 - by.1);
+            for s in out.split_off(first) {
+                let Seg::Quad(a, b, c) = s else { continue };
+                let mut add = |[a, b, c]: [Pt; 3]| out.push(Seg::Quad(cut(a), cut(b), cut(c)));
+                if !crosses {
+                    analytic::monotonic([a, b, c], add);
+                    continue;
+                }
+                let turn = |(x, y): Pt| (y, x);
+                analytic::monotonic([a, b, c], |p| analytic::monotonic(p.map(turn), |p| add(p.map(turn))));
+            }
+        }
         at = c[2];
     }
     if back {
@@ -501,7 +544,21 @@ fn chop(out: &mut Vec<Seg>, p: [Pt; 3], w: f32, level: u32) {
         ((a + b) * scale, (a + (b + b) + c) * scale * 0.5, (b + c) * scale)
     };
     let (x1, x2, x3) = half(p[0].0, p[1].0, p[2].0);
-    let (y1, y2, y3) = half(p[0].1, p[1].1, p[2].1);
+    let (mut y1, mut y2, mut y3) = half(p[0].1, p[1].1, p[2].1);
+    // `subdivide` keeps the order of the heights, not that of the columns.
+    let (start, end) = (p[0].1, p[2].1);
+    let between = |a: f32, b: f32, c: f32| (a - b) * (c - b) <= 0.0;
+    if between(start, p[1].1, end) {
+        if !between(start, y2, end) {
+            y2 = if (y2 - start).abs() < (y2 - end).abs() { start } else { end };
+        }
+        if !between(start, y1, y2) {
+            y1 = start;
+        }
+        if !between(y2, y3, end) {
+            y3 = end;
+        }
+    }
     let w = (0.5 + w * 0.5).sqrt();
     chop(out, [p[0], (x1, y1), (x2, y2)], w, level - 1);
     chop(out, [(x2, y2), (x3, y3), p[2]], w, level - 1);

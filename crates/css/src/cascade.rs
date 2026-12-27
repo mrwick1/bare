@@ -2567,6 +2567,10 @@ impl RuleSet {
         }
         let mut style = compute(&winners, set, parent, cx);
         style.1 |= custom;
+        // Only a control has an `appearance`.
+        if set >> Property::Appearance as u32 & 1 == 1 && LOOK.iter().any(|&p| set >> p as u32 & 1 == 1 && matches!(keys[p as usize] >> 98, 1 | 2)) {
+            style.1 |= RESTYLED;
+        }
         // 1: a rule or the attribute has a picture declaration, and `style_of` asks `picture_pass` for the set. The style is not borrowed here.
         style.2 = u32::from(pictures != 0 || inline_core < inline_decls.len());
         // A logical property of the inline axis (`margin-inline-start`) is its physical property for `ltr`, so the first pass is the same
@@ -3680,11 +3684,18 @@ const ABSOLUTE: u32 = 1 << 31;
 const WORD: u32 = 1 << 30;
 /// Four bits, top side first: the border of the side has two tones (`inset`, `groove`), its color is `currentcolor` and the box is not a table or a cell.
 const PLAIN: u32 = 1 << 26;
+/// A form control whose border or background comes from the page (`HasAuthorBorder` in Blink), also when the value is the one it had.
+const RESTYLED: u32 = 1 << 25;
 
 impl ComputedStyle {
     /// The number of the set of custom properties.
     fn custom(&self) -> u32 {
-        self.1 & (PLAIN - 1)
+        self.1 & (RESTYLED - 1)
+    }
+
+    /// Does the page style the border or the background of this form control?
+    pub fn is_restyled(&self) -> bool {
+        self.1 & RESTYLED != 0
     }
 
     /// The style of an element that has no rule at all, and whose parent has none.
@@ -4177,6 +4188,15 @@ fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
         Length::Calc(_) => 0.0,
     }
 }
+
+/// What takes the native look from a form control.
+const LOOK: [Property; 17] = [
+    Property::BackgroundColor,
+    Property::BorderTopWidth, Property::BorderRightWidth, Property::BorderBottomWidth, Property::BorderLeftWidth,
+    Property::BorderTopStyle, Property::BorderRightStyle, Property::BorderBottomStyle, Property::BorderLeftStyle,
+    Property::BorderTopColor, Property::BorderRightColor, Property::BorderBottomColor, Property::BorderLeftColor,
+    Property::BorderTopLeftRadius, Property::BorderTopRightRadius, Property::BorderBottomRightRadius, Property::BorderBottomLeftRadius,
+];
 
 /// The key of a declaration: the one with the bigger key wins. The parts, from the most important: the origin and `!important`,
 /// the layer, the specificity, and the place in the page. A `style=""` attribute has no layer (`None`): it beats every layer.
