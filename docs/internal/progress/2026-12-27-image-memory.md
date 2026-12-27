@@ -102,6 +102,9 @@ Reading it:
 - A page with 40 photos below the window (a spacer of 5000 px first), head build: 3.1 G instructions and 154 MB after the screenshot, the 5 photos
   that the load decoded stay in the list until a paint reads them (base: 1.4 G and 101 MB, 5 loaded, 35 failed).
 
+Second measurement (base and final, 3 runs, 6 repaints): the same counts for 5 photos (1.58 and 1.59 G), 40 photos (1.64 to 1.66 and 11.8 G), PHOTOS16
+(2.52 and 2.74 G) and STACK16 (2.48 and 7.03 G). The machine was busier: the first screenshot of 40 photos took 1.7 to 2.0 s (base 0.29 to 0.65 s).
+
 Pixel check: screenshots of the base and of the final build, byte for byte the same PNG, on 11 pages: 5 photos (and after a scroll), 5 stacked,
 20 small PNG, 5 progressive JPEG, PHOTOS16, 16 photos at their size, one photo at three sizes and at a taller size, one photo at two sizes, one photo at
 800x600, and a fade of 16 photos. The 12th page, 10 photos, is not the same: the base fails 5 of them (not under the old limit).
@@ -157,7 +160,8 @@ outside a clip) are not drawn.
 
 ## Not tested
 
-- DPR 2 on a page with many photos: the copies are 4 times larger, so a page of 16 stacked photos at DPR 2 is over the cache. See the known limit.
+- A capture that draws at 2 pixels for each CSS pixel. `open` with `device_scale_factor: 2` was measured (5 and 40 photos, PHOTOS16, STACK16, a photo whose width
+  changes, 2 runs): the instructions are the same as at 1, on both builds, so that option does not make the copies larger.
 - A quiet machine for wall time. Other agents ran builds at the same time.
 - Miri: no `unsafe` code changed.
 - A real network. The slow network and the cut connection ran on loopback.
