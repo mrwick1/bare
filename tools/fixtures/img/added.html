@@ -1,0 +1,15 @@
+<!doctype html>
+<style>body{margin:0}img{display:block;width:20px;height:20px}</style>
+<div id=h><img src=red.png></div><p id=r></p>
+<script>
+// After the load, the page is built again with the same picture and a new one.
+window.onload = function () {
+  setTimeout(function () {
+    document.getElementById('h').innerHTML = '<img src=red.png><img src=blue.jpg>';
+    var n = 0;
+    document.querySelectorAll('img').forEach(function (i) {
+      i.onload = function () { if (++n == 2) document.getElementById('r').textContent = 'both ' + (i.naturalWidth > 0); };
+    });
+  }, 50);
+};
+</script>

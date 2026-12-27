@@ -327,6 +327,7 @@ impl<E: Eng> Dom<E> {
             return Err(self.lim("geometry-work"));
         }
         it.charge_o(layout.work)?;
+        self.fonts_asked(&layout.font_requests);
         let mut s = self.geometry.stats.get();
         s = GeometryStats { layouts: s.layouts + 1, last_bound: bound.fragments, last_fragments: layout.fragments.len() as u64, last_work: layout.work };
         self.geometry.stats.set(s);

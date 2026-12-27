@@ -40,6 +40,11 @@ impl DisplayList {
                 let (at, n) = self.points_of(pts);
                 self.items.push(Item::Poly { at, n, color, evenodd });
             }
+            Shape::Path(segs, color, how) => {
+                let at = self.segs.len() as u32;
+                self.segs.extend_from_slice(segs);
+                self.items.push(Item::Path { at, n: segs.len() as u32, color, how });
+            }
             Shape::Text { x, baseline, size, color, face, text } => {
                 let at = self.text.len() as u32;
                 self.text.push_str(text);

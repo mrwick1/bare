@@ -79,8 +79,9 @@ fn markers_have_their_style_their_place_and_their_text() {
     // `IV. ` is four letters of 6 px, at the left of the content.
     assert_eq!((out.rect.x, out.rect.w), (26.0, 24.0));
     let inside = marker("<ol style='list-style: inside'><li>x</li></ol>", css);
-    assert_eq!(inside.rect.x, 50.0);
-    assert_eq!(texts("<ol style='list-style: inside'><li>x</li></ol>", css)[0].1, 62.0);
+    // A disc starts 1 px before the content, as in Chrome.
+    assert_eq!(inside.rect.x, 49.0);
+    assert_eq!(texts("<ol style='list-style: inside'><li>x</li></ol>", css)[0].1, 65.0);
     let big = marker("<ol><li>x</li></ol>", &format!("{css} li::marker {{ font-size: 20px; content: '* ' }}"));
     assert_eq!(big.rect.w, 24.0);
     assert!(!dump("<ol><li>x</li></ol>", &format!("{css} li::marker {{ content: none }}")).contains("marker"));

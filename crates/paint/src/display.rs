@@ -74,7 +74,9 @@ pub enum Item {
     Fill { shape: u32, color: u32 },
     /// What is in `shapes[shape]` and not in `shapes[shape + 1]`: a round border.
     Ring { shape: u32, color: u32 },
-    /// The blurred shadow of a box. Outside: the shadow is `shapes[shape]`, and nothing goes inside `shapes[shape + 1]`. `inset`: the box is
+    /// A line of 1 px on the circle that fits in `r`: the marker of a list item.
+    Circle { r: IRect, color: u32 },
+    /// The shadow of a box, or (with a `sigma` of 0 only) a part of a round border. Outside: the shadow is `shapes[shape]`, and nothing goes inside `shapes[shape + 1]`. `inset`: the box is
     /// `shapes[shape]`, and the shadow is around the hole `shapes[shape + 1]`.
     Shadow { shape: u32, color: u32, sigma: f32, inset: bool },
     /// A line of `width` pixels through `n` points from `DisplayList::points[at]`. One point is a dot.
@@ -82,6 +84,8 @@ pub enum Item {
     /// The polygons in `DisplayList::points[at..at + n]` (contours apart by a NaN point), filled with the non-zero rule, or the even-odd rule
     /// when `evenodd`: a shape of an `<svg>`.
     Poly { at: u32, n: u32, color: u32, evenodd: bool },
+    /// A shape of an `<svg>`: the curves `at` to `at + n` in `DisplayList::segs`.
+    Path { at: u32, n: u32, color: u32, how: crate::svg::How },
     /// The picture `DisplayList::images[at]`, scaled to fill `r`: an `<img>`.
     Image { r: IRect, at: u32 },
     /// The gradient `DisplayList::gradients[at]` inside `r`.
@@ -146,8 +150,11 @@ pub struct DisplayList {
     pub shapes: Vec<Shape>,
     /// The points of `Item::Stroke`.
     pub points: Vec<(f32, f32)>,
+    /// The curves of `Item::Path`.
+    pub segs: Vec<crate::analytic::Seg>,
     /// The pictures of `Item::Image`. They are shared with the document: the list holds a count, not a copy.
-    pub images: Vec<bare_html::dom::Bitmap>,
+    /// True: its pixels stay sharp (`image-rendering: pixelated`).
+    pub images: Vec<(bare_html::dom::Bitmap, bool)>,
     /// The layers of `Item::Layer`.
     pub layers: Vec<crate::layer::Layer>,
     /// The gradients of `Item::Gradient`, and the colors of their stops.
@@ -245,8 +252,9 @@ enum Layer {
 /// (`bare_layout::block::MAX_DEPTH`). It keeps the recursion of `Builder::context` small.
 const MAX_DEPTH: usize = 400;
 
-/// The image in its content box. `place` gives the offset for the room that is left across and down (`object-position`).
-fn fitted_image(r: IRect, w: u32, h: u32, fit: Value, place: impl Fn(i32, i32) -> (i32, i32)) -> IRect {
+/// The image in its content box. `place` gives the offset for the room that is left across and down (`object-position`). Its sides go to
+/// the nearest pixels at the end, so that an image in the middle can be a pixel larger than its size.
+fn fitted_image(r: IRect, w: u32, h: u32, fit: Value, place: impl Fn(f32, f32) -> (f32, f32)) -> IRect {
     if w == 0 || h == 0 { return r; }
     let (bw, bh) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
     let contain = (bw / w as f32).min(bh / h as f32);
@@ -257,10 +265,13 @@ fn fitted_image(r: IRect, w: u32, h: u32, fit: Value, place: impl Fn(i32, i32) -
         Value::Keyword(Keyword::ScaleDown) => contain.min(1.0),
         _ => return r,
     };
-    let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
-    let (dx, dy) = place(bw as i32 - w, bh as i32 - h);
-    let (x, y) = (r.x0 + dx, r.y0 + dy);
-    IRect { x0: x, y0: y, x1: x + w, y1: y + h }
+    // Chrome keeps lengths in 1/64 pixel.
+    let unit = |v: f32| (v * 64.0 + 0.01).floor() / 64.0;
+    let (w, h) = (unit(w as f32 * scale), unit(h as f32 * scale));
+    let (dx, dy) = place(bw - w, bh - h);
+    let side = |v: f32| (v + 0.5).floor() as i32;
+    let (dx, dy) = (unit(dx), unit(dy));
+    IRect { x0: r.x0 + side(dx), y0: r.y0 + side(dy), x1: r.x0 + side(dx + w), y1: r.y0 + side(dy + h) }
 }
 
 impl DisplayList {
@@ -302,6 +313,7 @@ impl DisplayList {
         self.hoist.clear();
         self.shapes.clear();
         self.points.clear();
+        self.segs.clear();
         self.images.clear();
         self.layers.clear();
         self.gradients.clear();
@@ -335,22 +347,52 @@ impl DisplayList {
             self.background = crate::canvas::blend(argb(canvas), 0xffff_ffff, canvas.a as u32);
         }
         let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
+        let mut contained = false;
         for style in styles.each() {
             page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || moved(style) || unit(styles, style);
             page.layers |= style.has(groups::BOX | groups::TEXT);
             page.vertical |= style.has(groups::LAYOUT);
+            contained |= style.has(groups::LAYOUT) && bare_layout::columns::cuts(styles, style);
             page.deco |= style.get(Property::TextDecoration) != Value::Keyword(Keyword::None);
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
         if doc.has_foreign() {
             page.used = styles.groups();
         }
-        let mut b = Builder { tree, doc, frags: &layout.fragments, lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext, ink: None, deco: (None, Vec::new()), outlines: Vec::new() };
+        let whole = if contained || !layout.slides.is_empty() { whole_places(styles, layout, contained) } else { None };
+        let mut b = Builder { tree, doc, frags: whole.as_deref().unwrap_or(&layout.fragments), lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext, ink: None, deco: (None, Vec::new()), outlines: Vec::new() };
         if b.page.layers {
             b.canvas_picture(root);
         }
         b.context(0);
     }
+}
+
+/// The fragments for paint on a page where a box starts its content on a whole pixel, as in Chrome: a box with paint containment, and a
+/// box that a transform moves by a part of a pixel. The fraction of the place of the box goes away. The move stays in x, and in y it goes to
+/// the nearest pixel, because text stands on a whole pixel before the move and after it. `None`: no fragment moves.
+#[cold]
+fn whole_places(styles: &Styles, layout: &Layout, contained: bool) -> Option<Vec<Fragment>> {
+    let mut out: Option<Vec<Fragment>> = None;
+    let mut slides = layout.slides.iter().peekable();
+    for (i, f) in layout.fragments.iter().enumerate() {
+        let slide = slides.next_if(|s| s.frag as usize == i);
+        let cuts = || contained && f.kind == FragmentKind::Box && styles.style(f.node).is_some_and(|s| s.has(groups::LAYOUT) && s.get(Property::Display) != Value::Keyword(Keyword::Inline) && bare_layout::columns::cuts(styles, s));
+        if slide.is_none() && !cuts() {
+            continue;
+        }
+        let (x, y) = slide.map_or((0.0, 0.0), |s| (s.dx, s.dy));
+        // A box inside another one has moved with it.
+        let at = out.as_ref().map_or(f.rect, |o| o[i].rect);
+        let (dx, dy) = ((at.x - x).round() + x - at.x, (at.y - y).round() + (y + 0.5).floor() - at.y);
+        if (dx, dy) != (0.0, 0.0) {
+            for g in &mut out.get_or_insert_with(|| layout.fragments.clone())[i..f.end as usize] {
+                g.rect.x += dx;
+                g.rect.y += dy;
+            }
+        }
+    }
+    out
 }
 
 /// No bounds: a box that moves with the window or with scrolling, and the boxes around it.
@@ -473,7 +515,13 @@ struct Builder<'a> {
 /// fragments is not the order of the tree, and a later relative box would be under an earlier absolute one. CSS 2.1, Appendix E,
 /// says that positioned boxes with `z-index` auto or 0 paint in tree order. The key of a box is the path of child numbers from the top.
 pub(crate) fn tree_order<T>(doc: &Document, tree: &Tree, frags: &[Fragment], v: &mut [T], frag: impl Fn(&T) -> usize) {
-    if v.len() < 2 || !v.iter().any(|t| tree.kind(frags[frag(t)].node) == Kind::OutOfFlow) {
+    if v.len() < 2 {
+        return;
+    }
+    // A flex item can add its positioned children after a later sibling. For in-flow boxes the
+    // fragment order already accounts for the order of the flex items.
+    if !v.iter().any(|t| tree.kind(frags[frag(t)].node) == Kind::OutOfFlow) {
+        v.sort_unstable_by_key(frag);
         return;
     }
     v.sort_by_cached_key(|t| {
@@ -492,6 +540,14 @@ pub(crate) fn tree_order<T>(doc: &Document, tree: &Tree, frags: &[Fragment], v: 
         path.reverse();
         path
     });
+}
+
+/// Put the boxes with a `z-index` of a context (`v`) in the order of painting: by `z-index`, and in tree order for the same one.
+pub(crate) fn z_order<T>(doc: &Document, tree: &Tree, frags: &[Fragment], v: &mut [T], key: impl Fn(&T) -> (i32, usize)) {
+    v.sort_by_key(&key);
+    for same in v.chunk_by_mut(|a, b| key(a).0 == key(b).0) {
+        tree_order(doc, tree, frags, same, |t| key(t).1);
+    }
 }
 
 /// After `tree_order`: how many boxes right after `v[k]` are fixed boxes inside the tree of `v[k]`. Layout puts the fragment of a
@@ -692,7 +748,8 @@ impl<'a> Builder<'a> {
         }
         let f = self.frags[i];
         let style = self.tree.style(f.node);
-        let sc = i == 0 || self.stack(&f, style).is_some();
+        // A fixed box is always a stacking context: what is in it does not go up to a box that clips around it.
+        let sc = i == 0 || self.stack(&f, style).is_some() || style.get(Property::Position) == Value::Keyword(Keyword::Fixed);
         // `clip: rect()` with no area on an absolute or fixed box: nothing of the box paints (the hiding of screen reader text).
         if i > 0 && matches!(style.get(Property::Clip), Value::Keyword(Keyword::None)) && matches!(style.get(Property::Position), Value::Keyword(Keyword::Absolute | Keyword::Fixed)) {
             self.release(&mine);
@@ -908,13 +965,9 @@ impl<'a> Builder<'a> {
         }
         self.list.positioned.extend(mine);
         let end = self.list.positioned.len();
-        // A box that makes no stacking context (a float, or a positioned box with `z-index: auto`) does not hold its positioned
-        // descendants (with `z-index` auto or 0): they belong to the context of its nearest stacking ancestor, and paint there in
-        // tree order with its own, over an earlier positioned sibling such as a `::before` overlay (CSS 2.1, Appendix E, step 8).
-        // So this box leaves them in `positioned` for that ancestor to drain, as the ones with another `z-index` already wait in
-        // `hoist`. A box that clips or paints as one unit (an inline-block) keeps them: it draws its inside as a whole.
-        let unit = matches!(self.tree.kind(f.node), Kind::Atomic) || self.item(f.node);
-        let bubble = i > 0 && !sc && clip.is_none() && !unit;
+        // A flex or grid item with no stacking context passes its positioned descendants to the enclosing
+        // stacking context, just like a float (CSS Flexbox 4.3, CSS 2 Appendix E). Keep clips in place.
+        let bubble = i > 0 && !sc && clip.is_none() && self.tree.kind(f.node) != Kind::Atomic;
         if !bubble {
             tree_order(self.doc, &self.tree, self.frags, &mut self.list.positioned[positioned..end], |&j| j as usize);
             let mut k = positioned;
@@ -1011,7 +1064,7 @@ impl<'a> Builder<'a> {
         if end == hoist {
             return;
         }
-        self.list.hoist[hoist..].sort_by_key(|h| (h.z, h.frag));
+        z_order(self.doc, &self.tree, self.frags, &mut self.list.hoist[hoist..], |h| (h.z, h.frag as usize));
         let negative = self.list.hoist[hoist..].partition_point(|h| h.z < 0) + hoist;
         let before = self.list.items.len();
         for k in hoist..end {
@@ -1178,10 +1231,15 @@ impl<'a> Builder<'a> {
     }
 
     /// The layer for the picture number `id` of the style, if it has arrived and has a size to draw.
-    fn box_layer(&self, set: Pictures, props: crate::layer::Props, id: f32, area: IRect, color: u32) -> Option<crate::layer::Layer> {
-        let bitmap = self.doc.css_image(id as u32)?.clone();
-        let (tile, origin, repeat) = crate::layer::geometry(&set, props, (bitmap.0, bitmap.1), area, true)?;
-        Some(crate::layer::Layer { bitmap, tile, origin, repeat, color })
+    /// It goes into the list as a layer in the box `b` of the fragment `f`, with the picture placed in `area`.
+    fn box_layer(&mut self, line: bool, f: &Fragment, set: Pictures, props: crate::layer::Props, id: f32, area: IRect, b: IRect, color: u32) {
+        let Some(bitmap) = self.doc.css_image(id as u32) else { return };
+        let bitmap = bitmap.clone();
+        let Some((tile, origin, repeat)) = crate::layer::geometry(&set, props, (bitmap.0, bitmap.1), area, true) else { return };
+        let one = crate::layer::single(&set, props, &bitmap, (area, loose(f, area)), (b, loose(f, b)));
+        let at = self.list.layers.len() as u32;
+        self.list.layers.push(crate::layer::Layer { bitmap, tile, origin, repeat, color, part: one.map(|o| o.1) });
+        self.push(line, Item::Layer { r: one.map_or(b, |o| o.0), at });
     }
 
     /// `mask-image`: the background color of the box, through the alpha of the picture. Gives `true` when the box has a mask: then the plain
@@ -1190,13 +1248,8 @@ impl<'a> Builder<'a> {
     #[inline(never)]
     fn mask(&mut self, f: &Fragment, set: Pictures, line: bool, b: IRect, bg: u32) -> bool {
         let Value::Number(id) = set.get(Property::MaskImage) else { return false };
-        if bg >> 24 != 0
-            && f.node != self.propagated
-            && let Some(layer) = self.box_layer(set, crate::layer::MASK, id, b, bg)
-        {
-            let at = self.list.layers.len() as u32;
-            self.list.layers.push(layer);
-            self.push(line, Item::Layer { r: b, at });
+        if bg >> 24 != 0 && f.node != self.propagated {
+            self.box_layer(line, f, set, crate::layer::MASK, id, b, b, bg);
         }
         true
     }
@@ -1205,19 +1258,16 @@ impl<'a> Builder<'a> {
     #[inline(never)]
     fn background_image(&mut self, f: &Fragment, set: Pictures, line: bool, b: IRect, style: &ComputedStyle, round: Option<Shape>) {
         let area = padding_box(f, style);
+        let b = in_view_of_border(style, b);
         let id = match set.get(Property::BackgroundImage) {
             Value::Number(id) => id,
             Value::Grid(i) => return self.gradient(line, i, set, style, b, area, round),
             _ => return,
         };
-        if let Some(layer) = self.box_layer(set, crate::layer::BACKGROUND, id, area, 0) {
-            let at = self.list.layers.len() as u32;
-            self.list.layers.push(layer);
-            let Some(s) = round else { return self.push(line, Item::Layer { r: b, at }) };
-            self.cut(line, s);
-            self.push(line, Item::Layer { r: b, at });
-            self.uncut(line, s);
-        }
+        let Some(s) = round else { return self.box_layer(line, f, set, crate::layer::BACKGROUND, id, area, b, 0) };
+        self.cut(line, s);
+        self.box_layer(line, f, set, crate::layer::BACKGROUND, id, area, b, 0);
+        self.uncut(line, s);
     }
 
     /// The gradient `Grid::Gradient` at `i`, painted in `b` with its tiles placed in `area`.
@@ -1259,13 +1309,7 @@ impl<'a> Builder<'a> {
         let area = padding_box(&f, root_style);
         match set.get(Property::BackgroundImage) {
             Value::Grid(i) => self.gradient(false, i, set, style, view, area, None),
-            Value::Number(id) => {
-                if let Some(layer) = self.box_layer(set, crate::layer::BACKGROUND, id, area, 0) {
-                    let at = self.list.layers.len() as u32;
-                    self.list.layers.push(layer);
-                    self.push(false, Item::Layer { r: view, at });
-                }
-            }
+            Value::Number(id) => self.box_layer(false, &f, set, crate::layer::BACKGROUND, id, area, view, 0),
             _ => {}
         }
     }
@@ -1301,7 +1345,7 @@ impl<'a> Builder<'a> {
             let at = self.list.shapes.len() as u32;
             self.list.shapes.push(outer);
             self.list.shapes.push(inner);
-            self.push(line, if sigma > 0.0 { Item::Shadow { shape: at, color, sigma, inset } } else { Item::Ring { shape: at, color } });
+            self.push(line, Item::Shadow { shape: at, color, sigma, inset });
         }
     }
 
@@ -1533,7 +1577,8 @@ impl<'a> Builder<'a> {
             return;
         }
         let at = self.list.images.len() as u32;
-        self.list.images.push(bitmap.clone());
+        let sharp = matches!(style.picture(Property::ImageRendering), Value::Keyword(Keyword::Pixelated | Keyword::CrispEdges));
+        self.list.images.push((bitmap.clone(), sharp));
         // A video keeps its aspect ratio: `object-fit: contain` is its default (HTML, the rendering section).
         let fit = match style.get(Property::ObjectFit) {
             Value::Keyword(Keyword::Fill) if video => Value::Keyword(Keyword::Contain),
@@ -1542,7 +1587,7 @@ impl<'a> Builder<'a> {
         let at_place = if style.has(groups::BOX) { style.pictures().find(Property::ObjectPosition) } else { None };
         let fitted = fitted_image(r, bitmap.0, bitmap.1, fit, |w, h| match at_place {
             Some(v) => effects::placed(self.tree.styles, v, w, h),
-            None => (w / 2, h / 2),
+            None => (w / 2.0, h / 2.0),
         });
         // The corners of the box cut its content.
         let round = radii(self.tree.styles, style, border_box(f)).map(|s| {
@@ -1569,7 +1614,7 @@ impl<'a> Builder<'a> {
         let (doc, styles, used, list) = (self.doc, self.tree.styles, self.page.used, &mut *self.list);
         list.items.push(Item::PushClip(b));
         let mut open = Vec::new();
-        crate::svg::draw(doc, styles, used, f.node, (b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32), &mut |shape| list.svg_shape(shape, b, &mut open));
+        crate::svg::draw(doc, styles, used, f.node, svg_drawn(f, style), &mut |shape| list.svg_shape(shape, b, &mut open));
         list.items.push(Item::PopClip);
     }
 
@@ -1648,8 +1693,8 @@ impl<'a> Builder<'a> {
             Control::Check { radio: true } => {
                 let s = Shape::new(b, [(b.x1 - b.x0) as f32 / 2.0; 8]);
                 if checked {
-                    self.fill(false, s, blue);
-                    self.fill(false, s.inset(1, 1, 1, 1), light);
+                    self.fill(false, s, light);
+                    self.ring(s, 1, blue);
                     self.stroke(&[((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0)], 7.8 * k, blue);
                 } else {
                     self.fill(false, s, 0xffff_ffff);
@@ -1724,9 +1769,10 @@ impl<'a> Builder<'a> {
             return;
         }
         let px = |p| style.px(p);
-        let (l, t) = (px(Property::BorderLeftWidth) + px(Property::PaddingLeft), px(Property::BorderTopWidth) + px(Property::PaddingTop));
-        let w = f.rect.w - l - px(Property::BorderRightWidth) - px(Property::PaddingRight);
-        let h = f.rect.h - t - px(Property::BorderBottomWidth) - px(Property::PaddingBottom);
+        let (top, right, bottom, left) = if c == Control::Select { controls::around(style) } else { (0.0, 0.0, 0.0, 0.0) };
+        let (l, t) = (px(Property::BorderLeftWidth) + px(Property::PaddingLeft) + left, px(Property::BorderTopWidth) + px(Property::PaddingTop) + top);
+        let w = f.rect.w - l - px(Property::BorderRightWidth) - px(Property::PaddingRight) - right;
+        let h = f.rect.h - t - px(Property::BorderBottomWidth) - px(Property::PaddingBottom) - bottom;
         let content = IRect { x0: snap(f.rect.x + l), y0: snap(f.rect.y + t), x1: snap(f.rect.x + l + w), y1: snap(f.rect.y + t + h) };
         if content.intersect(self.view).is_empty() {
             return;
@@ -1941,13 +1987,45 @@ impl<'a> Builder<'a> {
                 }
             };
             let at = self.list.layers.len() as u32;
-            self.list.layers.push(crate::layer::Layer { bitmap: b.clone(), tile: (b.0, b.1), origin: (x, y), repeat: (false, false), color: 0 });
+            self.list.layers.push(crate::layer::Layer { bitmap: b.clone(), tile: (b.0, b.1), origin: (x, y), repeat: (false, false), color: 0, part: None });
             return self.list.lines.push(Item::Layer { r: IRect { x0: x, y0: y, x1: x + w, y1: y + h }, at });
         }
         let Some((style, text)) = boxes::marker_of(&self.tree, f.node, number) else { return };
+        if let Some(symbol) = boxes::Symbol::of(&self.tree, f.node) {
+            return self.symbol(f, symbol, style);
+        }
         let at = self.list.text.len();
         self.list.text.push_str(&text);
         self.run(f, style, Metrics::of(style), at);
+    }
+
+    /// The shape of a list marker, as `TextFragmentPainter::PaintSymbol` of Chrome draws it.
+    fn symbol(&mut self, f: &Fragment, symbol: boxes::Symbol, style: &ComputedStyle) {
+        let color = match style.picture(Property::TextFillColor) {
+            Value::Color(c) => c,
+            _ => style.color(Property::TextColor),
+        };
+        let color = self.ink.unwrap_or(argb(color));
+        let (x, y, side) = symbol.ink(&Metrics::of(style));
+        let (x, y) = (f.rect.x + x, f.rect.y + y);
+        let r = IRect { x0: snap(x), y0: snap(y), x1: snap(x + side), y1: snap(y + side) };
+        if color >> 24 == 0 || r.is_empty() || (IRect { x0: r.x0 - 1, y0: r.y0 - 1, x1: r.x1 + 1, y1: r.y1 + 1 }).intersect(self.view).is_empty() {
+            return;
+        }
+        let at = self.list.points.len() as u32;
+        match symbol {
+            boxes::Symbol::Disc => self.fill(true, Shape::new(r, [side; 8]), color),
+            boxes::Symbol::Square => self.push(true, Item::Rect { r, color }),
+            boxes::Symbol::Circle => self.push(true, Item::Circle { r, color }),
+            boxes::Symbol::Open => {
+                self.list.points.extend([(x, y + 0.07 * side), (x + 0.5 * side, y + 0.93 * side), (x + side, y + 0.07 * side)]);
+                self.push(true, Item::Poly { at, n: 3, color, evenodd: false });
+            }
+            boxes::Symbol::Closed => {
+                self.list.points.extend([(x, y), (x + 0.86 * side, y + 0.5 * side), (x, y + side)]);
+                self.push(true, Item::Poly { at, n: 3, color, evenodd: false });
+            }
+        }
     }
 
     /// The item for the text that was just added at `at`. It drops the text again if nothing of it is on the canvas.
@@ -2043,10 +2121,10 @@ fn clamped(frags: &[Fragment], i: usize, b: IRect) -> Option<(usize, i32)> {
 
 /// `text-overflow: ellipsis`: cut the run at `from` in `text` so that it and a "…" fit in `room` pixels. Nothing stays when `room` is gone.
 fn ellipsize(text: &mut String, from: usize, (room, size, face): (f32, f32, Face)) {
-    let dots = font::width_of(face, '\u{2026}') as f32 * size / 1000.0;
+    let dots = font::width_of(face, '\u{2026}') as f32 * size / face.per_em();
     let (mut used, mut cut) = (0.0, from);
     for ((i, c), (_, w)) in text[from..].char_indices().zip(font::widths(face, &text[from..])) {
-        used += w as f32 * size / 1000.0;
+        used += w as f32 * size / face.per_em();
         if used > room - dots {
             break;
         }
@@ -2116,11 +2194,33 @@ fn border_box(f: &Fragment) -> IRect {
     IRect { x0: snap(f.rect.x), y0: snap(f.rect.y), x1: snap(f.rect.x + f.rect.w), y1: snap(f.rect.y + f.rect.h) }
 }
 
+/// The box `r` of the fragment `f`, before its edges go to whole pixels: `[x0, y0, x1, y1]`.
+fn loose(f: &Fragment, r: IRect) -> [f64; 4] {
+    let off = |edge: f32| f64::from(edge) - f64::from(snap(edge));
+    let g = &f.rect;
+    [f64::from(r.x0) + off(g.x), f64::from(r.y0) + off(g.y), f64::from(r.x1) + off(g.x + g.w), f64::from(r.y1) + off(g.y + g.h)]
+}
+
 /// The box inside the borders: what `overflow` clips to.
 fn padding_box(f: &Fragment, style: &ComputedStyle) -> IRect {
     let b = border_box(f);
     let w = |p| style.px(p).max(0.0).floor() as i32;
     IRect { x0: b.x0 + w(Property::BorderLeftWidth), y0: b.y0 + w(Property::BorderTopWidth), x1: b.x1 - w(Property::BorderRightWidth), y1: b.y1 - w(Property::BorderBottomWidth) }
+}
+
+/// The part of the border box `b` where a picture can show: not under a side of the border that hides all. Chrome draws no picture there, so
+/// a gradient that would repeat under the border only does not repeat.
+fn in_view_of_border(style: &ComputedStyle, b: IRect) -> IRect {
+    let w = |w, s, c| {
+        let open = matches!(style.get(s), Value::Keyword(Keyword::Dotted | Keyword::Dashed)) || style.color(c).a < 255;
+        if open { 0 } else { style.px(w).max(0.0).floor() as i32 }
+    };
+    IRect {
+        x0: b.x0 + w(Property::BorderLeftWidth, Property::BorderLeftStyle, Property::BorderLeftColor),
+        y0: b.y0 + w(Property::BorderTopWidth, Property::BorderTopStyle, Property::BorderTopColor),
+        x1: b.x1 - w(Property::BorderRightWidth, Property::BorderRightStyle, Property::BorderRightColor),
+        y1: b.y1 - w(Property::BorderBottomWidth, Property::BorderBottomStyle, Property::BorderBottomColor),
+    }
 }
 
 /// The box inside the borders and the padding: the content of a replaced box, such as an `<svg>`.
@@ -2129,10 +2229,18 @@ fn content_box(f: &Fragment, style: &ComputedStyle) -> IRect {
     IRect { x0: b.x0 + w(Property::PaddingLeft), y0: b.y0 + w(Property::PaddingTop), x1: b.x1 - w(Property::PaddingRight), y1: b.y1 - w(Property::PaddingBottom) }
 }
 
-/// The pixel box `(x, y, w, h)` where the `<svg>` of the fragment `f` draws: its content box (what `Builder::svg` gives `svg::draw`).
+/// The box `(x, y, w, h)` of the content of the `<svg>` of the fragment `f`, not rounded.
 pub fn svg_area(f: &Fragment, style: &ComputedStyle) -> (f32, f32, f32, f32) {
-    let b = content_box(f, style);
-    (b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+    let w = |line, pad| style.px(line).max(0.0) + style.px(pad).max(0.0);
+    let (left, top) = (w(Property::BorderLeftWidth, Property::PaddingLeft), w(Property::BorderTopWidth, Property::PaddingTop));
+    let (right, bottom) = (w(Property::BorderRightWidth, Property::PaddingRight), w(Property::BorderBottomWidth, Property::PaddingBottom));
+    (f.rect.x + left, f.rect.y + top, (f.rect.w - left - right).max(0.0), (f.rect.h - top - bottom).max(0.0))
+}
+
+/// `svg_area` where the `<svg>` is drawn: its box starts at a whole pixel, and keeps its size, as in Chrome.
+pub(crate) fn svg_drawn(f: &Fragment, style: &ComputedStyle) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = svg_area(f, style);
+    (x - f.rect.x + snap(f.rect.x) as f32, y - f.rect.y + snap(f.rect.y) as f32, w, h)
 }
 
 /// Has the control the look of the UA style sheet (border, background), so that Chrome draws it with its own theme? A style
@@ -2193,9 +2301,11 @@ mod image_fit_tests {
     #[test]
     fn a_wide_image_is_centered_and_preserves_its_ratio() {
         let box_ = IRect { x0: 10, y0: 20, x1: 110, y1: 120 };
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Contain), |w, h| (w / 2, h / 2)), IRect { x0: 10, y0: 45, x1: 110, y1: 95 });
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Cover), |w, h| (w / 2, h / 2)), IRect { x0: -40, y0: 20, x1: 160, y1: 120 });
-        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Fill), |w, h| (w / 2, h / 2)), box_);
-        assert_eq!(fitted_image(box_, 20, 10, Value::Keyword(Keyword::ScaleDown), |w, h| (w / 2, h / 2)), IRect { x0: 50, y0: 65, x1: 70, y1: 75 });
+        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Contain), |w, h| (w / 2.0, h / 2.0)), IRect { x0: 10, y0: 45, x1: 110, y1: 95 });
+        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Cover), |w, h| (w / 2.0, h / 2.0)), IRect { x0: -40, y0: 20, x1: 160, y1: 120 });
+        assert_eq!(fitted_image(box_, 200, 100, Value::Keyword(Keyword::Fill), |w, h| (w / 2.0, h / 2.0)), box_);
+        assert_eq!(fitted_image(box_, 20, 10, Value::Keyword(Keyword::ScaleDown), |w, h| (w / 2.0, h / 2.0)), IRect { x0: 50, y0: 65, x1: 70, y1: 75 });
+        // 700 x 513.37 at -106.69 in Chrome: from -107 to 407.
+        assert_eq!(fitted_image(IRect { x0: 0, y0: 0, x1: 700, y1: 300 }, 1024, 751, Value::Keyword(Keyword::Cover), |w, h| (w / 2.0, h / 2.0)), IRect { x0: 0, y0: -107, x1: 700, y1: 407 });
     }
 }
