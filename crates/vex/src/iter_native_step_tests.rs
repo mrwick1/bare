@@ -110,3 +110,14 @@ fn a_loop_over_collections_survives_collection() {
     vm.run_main(0).unwrap();
     assert_eq!(vm.global_text("r"), "2000");
 }
+
+#[test]
+fn a_map_of_another_realm_makes_its_entries_there() {
+    const HOST: &str = include_str!("../examples/test262_host.inc.js");
+    let src = "var other = $262.createRealm(), m = other.evalScript('new Map([[1, 2]])'), of; for (var e of m) of = e; var all = [...m][0];
+        var r = [of instanceof other.global.Array, of instanceof Array, all instanceof other.global.Array, all.join(), [...new Map([[1, 2]])][0] instanceof Array].join();";
+    let mut vm = crate::script::load_with(HOST, src).unwrap();
+    vm.realm.install_test262_realms(HOST).unwrap();
+    vm.run_main(0).unwrap();
+    assert_eq!(vm.global_text("r"), "true,false,true,1,2,true");
+}

@@ -748,6 +748,10 @@ impl Realm {
         if f != if kind == K_MITER { map_iter_next as NativeFn as usize } else { set_iter_next as NativeFn as usize } {
             return None;
         }
+        // The `next` of another realm makes its entries with the `Array` of that realm.
+        if self.home_realm(next) != self.active_realm() {
+            return None;
+        }
         Some(self.coll_next(o, kind))
     }
 }
