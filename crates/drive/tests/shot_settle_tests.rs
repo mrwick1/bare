@@ -99,7 +99,8 @@ fn a_picture_that_loads_under_a_frame_loop_is_waited_for() {
 #[test]
 fn a_slow_fetch_under_a_frame_loop_is_in_the_picture() {
     let (w, px, json, _) = run("/fetch");
-    assert_eq!(px[90 * w + 5], 0, "{json}");
+    // The box starts under the paragraph (at about 50) and is 40 px high.
+    assert_eq!(px[70 * w + 5], 0, "{json}");
 }
 
 #[test]
