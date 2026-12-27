@@ -96,6 +96,8 @@ impl Atom {
     pub const CLASS: Atom = Atom(1);
     /// The atom of `name`. The table has it from the start, but a document counts it as used only when an element has it.
     pub const NAME: Atom = Atom(2);
+    /// The atom of `tabindex`. The table has it from the start (see `Document::has_positive_tabindex`).
+    pub const TABINDEX: Atom = Atom(3);
 }
 
 /// A piece of text in the text buffer of a `Document`: where it starts, and how long it is, in bytes.
@@ -440,6 +442,8 @@ pub struct Document {
     // Moves at every edit of the text of an existing node. See `text_revision`.
     name_revision: u64,
     // Moves at every change that can alter the `id` or `name` of an element in the tree. See `name_revision`.
+    tab_positive: bool,
+    // Set when an attribute `tabindex` got a positive value. It never goes back. See `has_positive_tabindex`.
     seen_names: HashSet<u64, BuildHasherDefault<Fnv>>,
     // The hash of every non-empty value that an `id` or `name` attribute of this document ever had. It only grows. See `may_have_name`.
     shadow_of: HashMap<u32, NodeId, BuildHasherDefault<Fnv>>,
@@ -851,10 +855,11 @@ thread_local! {
     // thread-local access. A `Document` is not `Send`, so it never sees the table of another thread.
     static NAMES: &'static Table = Box::leak(Box::new(Table(std::cell::UnsafeCell::new({
         let mut n = Names { text: Vec::new(), atoms: HashMap::default(), ns_atoms: HashMap::default(), atom_ns: HashMap::default(), recent: Box::new([Recent { key: 0, len: u8::MAX, atom: 0 }; RECENT]) };
-        // The order matters: it must match `Atom::ID`, `Atom::CLASS` and `Atom::NAME`.
+        // The order matters: it must match `Atom::ID`, `Atom::CLASS`, `Atom::NAME` and `Atom::TABINDEX`.
         n.intern("id");
         n.intern("class");
         n.intern("name");
+        n.intern("tabindex");
         n
     }))));
 }
@@ -1008,6 +1013,7 @@ impl Document {
             animations: 0,
             text_revision: 0,
             name_revision: 0,
+            tab_positive: false,
             seen_names: HashSet::default(),
             shadow_of: HashMap::default(),
             shadow_host: HashMap::default(),
@@ -1081,6 +1087,9 @@ impl Document {
 
     /// Record that an attribute `name` got the value `value`: a later `may_have_name` for it says yes.
     fn note_name(&mut self, name: Atom, value: &str) {
+        if name == Atom::TABINDEX && value.trim().parse::<i64>().is_ok_and(|v| v > 0) {
+            self.tab_positive = true;
+        }
         if !value.is_empty() && self.names_attr(name) {
             let mut h = Fnv::default();
             h.write(value.as_bytes());
@@ -1585,6 +1594,12 @@ impl Document {
     /// Does any element have a shadow root?
     pub fn has_shadow_roots(&self) -> bool {
         !self.shadow_of.is_empty()
+    }
+
+    /// Can an element have a positive `tabindex` now? `false` is final: no element has one, and none had one that is gone. `true` means
+    /// maybe. The tab order then needs the whole list; without one it is the tree order, and a key press can stop at the first stop.
+    pub fn has_positive_tabindex(&self) -> bool {
+        self.tab_positive
     }
 
     /// Does any element have a custom element state?
