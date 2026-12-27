@@ -46,7 +46,10 @@ fn https(port: u16) -> bare_url::Url {
 
 /// A plain server that answers each request with `ok` and closes.
 fn quick() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    serve(TcpListener::bind("127.0.0.1:0").unwrap())
+}
+
+fn serve(listener: TcpListener) -> u16 {
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for mut s in listener.incoming().flatten() {
@@ -110,4 +113,39 @@ fn slots_come_back_after_a_refused_connect() {
     for _ in 0..6 {
         assert_eq!(rx.recv_timeout(LIMIT).expect("a request waited for a slot that was never given back"), Some(true));
     }
+}
+
+#[test]
+fn an_ipv6_host_goes_through_the_gate() {
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        eprintln!("skipped: no IPv6 loopback");
+        return;
+    };
+    let port = serve(listener);
+    let client = Client::new();
+    // The key of the gate holds the host as the parser gives it ("::1"), and `localhost` resolves to ::1 first.
+    let tasks: Vec<_> = ["[::1]", "localhost", "[::1]", "localhost"]
+        .into_iter()
+        .map(|host| {
+            let u = bare_url::Url::parse(&format!("http://{host}:{port}/")).unwrap();
+            client.spawn(move |c| c.get(&u).map(|r| r.body.clone()).map_err(|e| e.to_string()))
+        })
+        .collect();
+    for t in tasks {
+        assert_eq!(t.wait().unwrap(), Ok(b"ok".to_vec()));
+    }
+}
+
+#[test]
+fn while_the_first_set_up_to_a_new_server_hangs_the_others_wait_and_then_two_run_together() {
+    let s = silent(Duration::from_millis(400));
+    let client = Client::new();
+    let port = s.port;
+    let tasks: Vec<_> = (0..8).map(|_| client.spawn(move |c| c.get(&https(port)).is_err())).collect();
+    s.accepted.recv_timeout(LIMIT).expect("the first set-up did not start");
+    // The first set-up holds its socket for about 800 ms. No other set-up starts meanwhile.
+    assert!(s.accepted.recv_timeout(Duration::from_millis(150)).is_err(), "a second set-up started beside a first one that hangs");
+    tasks.into_iter().for_each(|t| assert_eq!(t.wait(), Some(true)));
+    assert_eq!(s.total.load(Ordering::SeqCst), 8);
+    assert_eq!(s.most.load(Ordering::SeqCst), 2);
 }

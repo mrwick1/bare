@@ -75,8 +75,11 @@ const MAX_REDIRECTS: usize = 20;
 // We follow at most 20 redirects. Chrome and Firefox use 20 too. Without a limit,
 // two pages that point at each other would send us around forever.
 
-/// How many times a request runs again when the server did not start it.
-const MAX_UNPROCESSED_RETRIES: usize = 3;
+/// How many times a request runs again when the server did not start it, at most. The first retry is always made. A later one is made only
+/// when the connection that refused had handled streams (`h2::Unprocessed::progress`): then each retry runs on a new connection that
+/// serves at least the first stream. A server that refuses everything costs a request two tries, and one that handles a stream for each
+/// connection costs at most this many.
+const MAX_UNPROCESSED_RETRIES: usize = 5;
 
 /// An open connection that waits for a next request, and the time it became idle.
 type IdleConnection = (Stream, Instant);
@@ -947,10 +950,13 @@ impl Client {
     /// The gate lets only `parallel::MAX_CONNECTING` connections open at once to one server. Another server does not wait for it, so a host
     /// that never answers holds only its own slots. A request that waited at the gate looks again for a session, because one that was
     /// dialed meanwhile serves it: this is why a page of 40 assets opens one connection, not six. The first set-up to a new https server runs
-    /// alone (`Gate`, `lone`), so a server that chooses `h2` gets one connection and not two.
+    /// alone (`Gate`, `lone`), so a server that chooses `h2` gets one connection and not two. A server that kept an HTTP/1.1 connection is known: its
+    /// set-ups run two at a time.
     /// With a proxy, the server is the target of the tunnel, and `open` also gates the proxy itself while it sets up the TCP connection.
     fn dial(&self, url: &Url, server: &Server, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>) -> Result<Dialed, Error> {
-        let _inside = self.workers.connecting.enter(server, url.scheme == Scheme::Https);
+        // A server that kept an HTTP/1.1 connection (its key is in `idle`) is known to speak no `h2`: two set-ups at once there.
+        let lone = url.scheme == Scheme::Https && !self.idle.lock().unwrap().contains_key(server);
+        let _inside = self.workers.connecting.enter(server, lone);
         if url.scheme == Scheme::Https
             && let Some(conn) = self.sessions.lock().unwrap().get(server).filter(|c| c.usable())
         {
@@ -1041,12 +1047,12 @@ impl Client {
             Some(None) if !tape.as_ref().is_some_and(|t| t.writes()) => Err(format!("replay: no recorded reply for {}", Self::label(url, plan)).into()),
             _ => {
                 let mut result = self.attempt(url, plan, conditions);
-                // The server did not start the request (`GOAWAY`, a refused stream): any method may run again on a new connection. Requests
-                // share one connection, so a server that closes a few in a row hits the same request more than once.
-                for _ in 0..MAX_UNPROCESSED_RETRIES {
-                    if !matches!(&result, Err(e) if e.is::<h2::Unprocessed>()) {
-                        break;
-                    }
+                // The server did not start the request (`GOAWAY`, a refused stream): any method may run again on a new connection (a session
+                // that said `GOAWAY` is never used: `usable`). Requests share one connection, so a server that closes a few in a row hits the
+                // same request more than once: see `MAX_UNPROCESSED_RETRIES`.
+                let mut tries = 0;
+                while tries < MAX_UNPROCESSED_RETRIES && matches!(&result, Err(e) if e.downcast_ref::<h2::Unprocessed>().is_some_and(|u| tries == 0 || u.progress)) {
+                    tries += 1;
                     retried = true;
                     result = self.attempt(url, plan, conditions);
                 }

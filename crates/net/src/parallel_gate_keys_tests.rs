@@ -4,7 +4,7 @@
 use crate::http::Server;
 use crate::parallel::{Gate, MAX_CONNECTING};
 use bare_url::Scheme;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -139,4 +139,57 @@ fn a_lone_key_is_free_again_after_a_failed_first_set_up() {
     .is_err());
     assert_eq!(gate.keys(), 0);
     let _two: Vec<_> = (0..MAX_CONNECTING).map(|_| gate.enter(&key("new"), false)).collect();
+}
+
+/// A small generator with a fixed seed: the same run each time.
+fn next(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// Many threads take and give slots of a few keys, some lone, some with a panic while they hold a slot. No key has more than the limit
+/// inside, every thread ends (a lost wake-up leaves a waiter for ever), and the map is empty at the end.
+#[test]
+fn a_randomized_run_of_many_threads_and_keys_ends_with_an_empty_map() {
+    const KEYS: usize = 5;
+    for seed in 1..=6u64 {
+        let gate = Arc::new(Gate::default());
+        let inside: Arc<Vec<AtomicUsize>> = Arc::new((0..KEYS).map(|_| AtomicUsize::new(0)).collect());
+        let too_many = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let threads = 24;
+        for t in 0..threads {
+            let (gate, inside, tx, too_many) = (gate.clone(), inside.clone(), tx.clone(), too_many.clone());
+            std::thread::spawn(move || {
+                let mut state = seed * 7919 + t as u64 * 104729 + 1;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    for _ in 0..80 {
+                        let k = (next(&mut state) % KEYS as u64) as usize;
+                        let lone = next(&mut state) % 3 == 0;
+                        let hold = Duration::from_micros(next(&mut state) % 400);
+                        let boom = next(&mut state) % 19 == 0;
+                        // A panic while a slot is held: the guard gives it back on unwind.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _slot = gate.enter(&key(&format!("k{k}")), lone);
+                            let now = inside[k].fetch_add(1, Ordering::SeqCst) + 1;
+                            too_many.fetch_or(now > MAX_CONNECTING, Ordering::SeqCst);
+                            std::thread::sleep(hold);
+                            inside[k].fetch_sub(1, Ordering::SeqCst);
+                            if boom {
+                                panic!("a handshake fails");
+                            }
+                        }));
+                    }
+                }));
+                tx.send(result.is_ok()).unwrap();
+            });
+        }
+        for _ in 0..threads {
+            assert!(rx.recv_timeout(Duration::from_secs(30)).expect("a waiter was never woken"));
+        }
+        assert!(!too_many.load(Ordering::SeqCst), "a key had more than the limit inside (seed {seed})");
+        assert_eq!(gate.keys(), 0, "seed {seed}");
+    }
 }
