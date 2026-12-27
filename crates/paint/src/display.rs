@@ -2634,17 +2634,17 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
     if style.has(groups::BOX) && style.pictures().find(Property::BackgroundImage).is_some() {
         return false;
     }
-    let (bg, width, kind) = match c {
-        Control::Field => (0xffff_ffff, 2.0, K::Inset),
-        Control::Label | Control::Button => (0xffef_efef, 2.0, K::Outset),
-        Control::TextArea => (0xffff_ffff, 1.0, K::Solid),
-        Control::Select => (0xffef_efef, 1.0, K::Solid),
-        Control::Check { .. } | Control::File => (0, 0.0, K::None),
+    let (bg, width, kind, line) = match c {
+        Control::Field => (0xffff_ffff, 2.0, K::Inset, 0xff76_7676),
+        Control::Label | Control::Button => (0xffef_efef, 2.0, K::Outset, 0xff00_0000),
+        Control::TextArea => (0xffff_ffff, 1.0, K::Solid, 0xff76_7676),
+        Control::Select => (0xffef_efef, 1.0, K::Solid, 0xff76_7676),
+        Control::Check { .. } | Control::File => (0, 0.0, K::None, 0),
     };
     // The colors of a disabled control in the UA style sheet.
     let off = bg != 0 && argb(style.color(Property::BorderTopColor)) == 0x4d76_7676;
     let back = argb(style.color(Property::BackgroundColor));
-    if back != bg && !(off && back == 0x4def_efef) || c == Control::Select && !matches!(style.get(Property::BorderTopLeftRadius), Value::Initial | Value::Length(Length::Px(0.0))) {
+    if back != bg && !(off && back == 0x4def_efef) || bg != 0 && !matches!(style.get(Property::BorderTopLeftRadius), Value::Initial | Value::Length(Length::Px(0.0))) {
         return false;
     }
     let sides = [
@@ -2654,7 +2654,7 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
         (Property::BorderLeftWidth, Property::BorderLeftStyle, Property::BorderLeftColor),
     ];
     sides.iter().all(|&(w, s, col)| {
-        style.px(w) == width && (width == 0.0 || (style.get(s) == Value::Keyword(kind) && argb(style.color(col)) == if off { 0x4d76_7676 } else { 0xff76_7676 }))
+        style.px(w) == width && (width == 0.0 || (style.get(s) == Value::Keyword(kind) && argb(style.color(col)) == if off { 0x4d76_7676 } else { line }))
     })
 }
 

@@ -88,7 +88,7 @@ input { padding: 1px 2px; border: 2px inset #767676; background-color: white; ap
 input:disabled { background-color: rgba(239,239,239,.3); border-color: rgba(118,118,118,.3); color: #545454 }
 input[type=search i] { box-sizing: border-box }
 input[type=button i], input[type=submit i], input[type=reset i], button {
-  padding: 1px 6px; border: 2px outset #767676; background-color: #efefef; box-sizing: border-box; text-align: center;
+  padding: 1px 6px; border: 2px outset #000; background-color: #efefef; box-sizing: border-box; text-align: center;
   appearance: button;
 }
 input[type=file i] { padding: 0; border: 0 none; background-color: transparent }

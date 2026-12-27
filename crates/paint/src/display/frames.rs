@@ -3,7 +3,6 @@
 
 use super::effects::{atoms, width_of};
 use super::*;
-use crate::analytic::Seg;
 use crate::effect::Effect;
 use bare_css::cascade::Pictures;
 use bare_css::rare::Atom;
@@ -195,37 +194,57 @@ impl Builder<'_> {
             return;
         }
         let (w, off) = (width_of(set, Property::OutlineWidth), width_of(set, Property::OutlineOffset));
-        // A focus ring (`auto`) has a line of 2 pixels, one on each side of the edge.
-        let ring = kind == Keyword::Auto;
+        if kind == Keyword::Auto && w > 0.0 {
+            return self.focus_ring(f, style, off.round() as i32);
+        }
         let w = if w > 0.0 { w.floor().max(1.0) as i32 } else { return };
-        let (w, out) = if ring { (2, 1) } else { (w, w) };
         let color = match set.get(Property::OutlineColor) {
             Value::Color(c) => argb(c),
             _ => argb(style.color(Property::TextColor)),
         };
         let b = border_box(f);
         // An offset under zero goes in to the middle of the box at most.
-        let by = (off.round() as i32).max(-((b.x1 - b.x0).min(b.y1 - b.y0) / 2 + w)) + out;
+        let by = (off.round() as i32).max(-((b.x1 - b.x0).min(b.y1 - b.y0) / 2 + w)) + w;
         let r = IRect { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by };
         if r.intersect(self.view).is_empty() || color >> 24 == 0 {
             return;
         }
         let round = radii(self.tree.styles, style, f, b).map(|s| Shape::new(r, s.rad.map(|q| if q > 0.0 { (q + by as f32).max(0.0) } else { 0.0 })));
-        if ring && round.is_none() {
-            // Parabolas with a radius of 3 pixels in the middle of the line (`SkCornerPathEffect`).
-            let [x0, y0, x1, y1] = [r.x0 + 1, r.y0 + 1, r.x1 - 1, r.y1 - 1].map(|v| v as f32);
-            let (qx, qy) = (((x1 - x0) / 2.0).min(3.0), ((y1 - y0) / 2.0).min(3.0));
-            let at = self.list.segs.len() as u32;
-            self.list.segs.push(Seg::Quad((x0, y0), (x1, y1), (0.0, 0.0)));
-            let mut pen = (x0 + qx, y1);
-            for (a, c, b) in [((x0, y1 - qy), (x0, y1), (x0, y0 + qy)), ((x0 + qx, y0), (x0, y0), (x1 - qx, y0)), ((x1, y0 + qy), (x1, y0), (x1, y1 - qy)), ((x1 - qx, y1), (x1, y1), (x0 + qx, y1))] {
-                self.list.segs.extend([Seg::Quad(pen, c, a), Seg::Line(a, b)]);
-                pen = b;
+        self.frame(false, r, round, [Side { w, style: kind, color }; 4]);
+    }
+
+    /// The ring of a focused box (`OutlinePainter::PaintFocusRing`): a line of 2 pixels in white, and one in the color of the outline that covers
+    /// its inner half. Both have the same radii in the middle of the line.
+    fn focus_ring(&mut self, f: &Fragment, style: &ComputedStyle, offset: i32) {
+        let dark = self.tree.styles.dark(style);
+        let inner = match style.pictures().get(Property::OutlineColor) {
+            Value::Color(c) => argb(c),
+            _ => argb(style.color(Property::TextColor)),
+        };
+        let (white, black) = (0xffff_ffff, 0xff10_1010);
+        // `-webkit-focus-ring-color` is a light gray on a dark page.
+        let (inner, outer) = if dark { (if inner == black { 0xffee_eeee } else { inner }, black) } else { (inner, white) };
+        let b = border_box(f);
+        let control = controls::of(&self.tree, f.node).filter(|&c| super::is_native(style, c));
+        let rad = match (radii(self.tree.styles, style, f, b), control) {
+            (Some(s), _) => s.rad.map(|q| if q > 0.0 { q + offset as f32 } else { 0.0 }.max(3.0)),
+            (None, Some(Control::Check { radio: true })) => [((b.x1 - b.x0).max(b.y1 - b.y0)) as f32 / 2.0; 8],
+            (None, Some(c)) if c != Control::Select => [2.0; 8],
+            _ => [3.0; 8],
+        };
+        // One pixel of the ring is on the border, if there is one on each side.
+        let bordered = [Property::BorderTopWidth, Property::BorderRightWidth, Property::BorderBottomWidth, Property::BorderLeftWidth].iter().all(|&p| style.px(p) >= 1.0);
+        let offset = offset - i32::from(bordered);
+        for (color, by) in [(outer, offset + 1), (inner, offset)] {
+            let (x, y) = (by.max(-(b.x1 - b.x0) / 2), by.max(-(b.y1 - b.y0) / 2));
+            let line = IRect { x0: b.x0 - x, y0: b.y0 - y, x1: b.x1 + x, y1: b.y1 + y };
+            if line.is_empty() || color >> 24 == 0 {
+                continue;
             }
-            return self.push(false, Item::Path { at, n: 9, color, how: crate::svg::How::Thin { width: 2.0 } });
+            let r = IRect { x0: line.x0 - 1, y0: line.y0 - 1, x1: line.x1 + 1, y1: line.y1 + 1 };
+            let round = Shape { r, rad: Shape::new(line, rad).rad.map(|q| q + 1.0), under: [0.0; 4] };
+            self.frame(false, r, Some(round), [Side { w: 2, style: Keyword::Solid, color }; 4]);
         }
-        let style = if ring { Keyword::Solid } else { kind };
-        self.frame(false, r, round, [Side { w, style, color }; 4]);
     }
 
     /// `border-image`: `true` when its picture is here. Then the border itself is not drawn.
