@@ -19,6 +19,7 @@ pub(crate) const MAX: usize = 1 << 22;
 #[derive(PartialEq, Clone, Copy)]
 struct Key {
     outer: [f32; 8],
+    under: [f32; 4],
     /// The hole of a ring: its box and its corners.
     inner: Option<(IRect, [f32; 8])>,
     w: i32,
@@ -67,6 +68,10 @@ impl Round {
                 *a = (*a).max(b);
             }
         }
+        // The row and the column in the middle are whole.
+        for (end, by) in ends.iter_mut().zip([s.under[3], s.under[0], s.under[1], s.under[2]]) {
+            *end = (*end).max(by.ceil() as i32);
+        }
         let [left, top, right, bottom] = ends;
         let (mw, mh) = (w.min(left + right + 1), h.min(top + bottom + 1));
         let (cut_x, cut_y) = (w - mw, h - mh);
@@ -75,7 +80,7 @@ impl Round {
         }
         let small = analytic::is_small(w as usize, h as usize);
         let hole = hole.map(|i| (IRect { x0: i.r.x0 - r.x0, y0: i.r.y0 - r.y0, x1: i.r.x1 - r.x0 - cut_x, y1: i.r.y1 - r.y0 - cut_y }, i.rad));
-        let key = Key { outer: rad, inner: hole, w: mw, h: mh, small, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 } };
+        let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 } };
         let mask = MASKS.with_borrow_mut(|m| {
             if let Some(k) = m.iter().position(|e| e.0 == key) {
                 m[..=k].rotate_right(1);
@@ -83,7 +88,10 @@ impl Round {
             }
             let mut mask = vec![0u8; mw as usize * mh as usize];
             let mut segs = Vec::with_capacity(40);
-            let own = [0.0, 0.0, mw as f32, mh as f32];
+            let [ut, ur, ub, ul] = s.under;
+            let own = [ul, ut, mw as f32 - ur, mh as f32 - ub];
+            let [a, b, c, d, e, f, g, h2] = rad;
+            let rad = [a - ul, b - ut, c - ur, d - ut, e - ur, f - ub, g - ul, h2 - ub].map(|v| v.max(0.0));
             match &hole {
                 Some((i, q)) if is_stroke(&rad, *i, q, (mw, mh)) => stroke(&mut segs, own, &rad, i.x0 as f32, &mut mask, mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0 }),
                 _ => {
