@@ -89,7 +89,7 @@ pub type InputSheet = Vec<Option<Vec<InputDeclaration>>>;
 fn input_declarations(input: &[InputDeclaration], side: &mut Side, out: &mut Vec<Declared>, customs: &mut Vec<CustomDecl>) {
     for d in input {
         if d.name.starts_with("--") {
-            customs.push(CustomDecl { name: d.name.as_str().into(), text: d.value.as_str().into(), important: d.important });
+            CustomDecl::add(customs, d.name.as_str(), d.value.as_str(), d.important);
         } else {
             let from = out.len();
             parse_declaration(&d.name, &d.value, d.important, side, out);
@@ -712,7 +712,7 @@ fn radio(doc: &Document, el: NodeId) -> bool {
     doc.is_html(el, "input") && doc.find_atom("type").and_then(|t| doc.attr(el, t)).is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
 }
 /// The attributes that presentational hints read (`hints.rs`). A cell reads the table above it, so they reach the subtree.
-const HINT_ATTRS: [&str; 11] = ["align", "border", "cellpadding", "cellspacing", "fill", "height", "nowrap", "stroke", "valign", "viewBox", "width"];
+const HINT_ATTRS: [&str; 12] = ["align", "border", "cellpadding", "cellspacing", "clear", "fill", "height", "nowrap", "stroke", "valign", "viewBox", "width"];
 
 /// Where a selector reads a state, seen from the element that it styles. The order is the cost of a change of the state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -1386,7 +1386,7 @@ impl RuleSet {
             self.read_block(|side, decls, customs| {
                 for d in rule.declarations().iter() {
                     if d.name.starts_with("--") {
-                        customs.push(CustomDecl { name: (*d.name).into(), text: d.value.into(), important: d.important });
+                        CustomDecl::add(customs, &d.name, d.value, d.important);
                     } else {
                         parse_declaration(&d.name, d.value, d.important, side, decls);
                     }
@@ -1511,7 +1511,7 @@ impl RuleSet {
         let (ranges, logical) = read_block(&mut decls, &mut customs, &mut side, |side, decls, customs| {
             for d in &list {
                 if d.name.starts_with("--") {
-                    customs.push(CustomDecl { name: (*d.name).into(), text: d.value.into(), important: d.important });
+                    CustomDecl::add(customs, &d.name, d.value, d.important);
                 } else {
                     parse_declaration(&d.name, d.value, d.important, side, decls);
                 }
@@ -2406,7 +2406,7 @@ impl RuleSet {
             {
                 for d in parse_declarations(text) {
                     if d.name.starts_with("--") {
-                        inline_customs.push(CustomDecl { name: (*d.name).into(), text: d.value.into(), important: d.important });
+                        CustomDecl::add(&mut inline_customs, &d.name, d.value, d.important);
                     } else {
                         parse_declaration(&d.name, d.value, d.important, &mut inline_side, &mut inline_decls);
                     }
@@ -2786,7 +2786,12 @@ fn dark_scheme(winner: Option<Value>, parent: &ComputedStyle, cx: &Cx<'_>) -> bo
         },
         _ => None,
     };
-    let Some(Grid::Rare(crate::rare::Rare(atoms))) = value else { return false };
+    value.is_some_and(|v| dark_list(&v))
+}
+
+/// Is the scheme dark for a `color-scheme` of more than one word?
+fn dark_list(value: &Grid) -> bool {
+    let Grid::Rare(crate::rare::Rare(atoms)) = value else { return false };
     let has = |w: &str| atoms.iter().any(|a| a.word() == w);
     has("dark") && (!has("light") || crate::at_rules::color_scheme() == "dark")
 }
@@ -3306,6 +3311,14 @@ impl Styles {
     /// The grid list that a `Value::Grid` of a computed style points to.
     pub fn grid(&self, i: u32) -> &Grid {
         &self.grids[i as usize]
+    }
+
+    /// Is the scheme of this style dark (`color-scheme`)?
+    pub fn dark(&self, style: &ComputedStyle) -> bool {
+        match style.picture(Property::ColorScheme) {
+            Value::Grid(i) => dark_list(self.grid(i)),
+            v => v == Value::Keyword(Keyword::Dark),
+        }
     }
 
     /// The style of an element. `None` for a node that is not an element, and for an element that is not shown

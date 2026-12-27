@@ -128,3 +128,19 @@ fn a_negative_radius_is_not_read() {
     // A sum with both signs is known only at the size of the box.
     assert!(image("radial-gradient(calc(50% - 10px) 20%, red, blue)").is_some());
 }
+
+#[test]
+fn a_gradient_keeps_the_color_space_of_its_mix() {
+    use color::{ColorSpaceTag as Space, HueDirection as Hue};
+    let mix = |v: &str| image(v).expect(v).mix;
+    assert_eq!(mix("linear-gradient(red, blue)"), None);
+    assert_eq!(mix("linear-gradient(in srgb, red, blue)"), None);
+    assert_eq!(mix("linear-gradient(to right in oklab, red, blue)"), Some((Space::Oklab, Hue::Shorter)));
+    assert_eq!(mix("linear-gradient(in oklch longer hue, red, blue)"), Some((Space::Oklch, Hue::Longer)));
+    // A modern color makes Oklab the default.
+    assert_eq!(mix("linear-gradient(oklch(0.7 0.1 20), blue)"), Some((Space::Oklab, Hue::Shorter)));
+    assert_eq!(mix("linear-gradient(in srgb, oklch(0.7 0.1 20), blue)"), None);
+    for bad in ["in, red, blue", "in oklab longer hue, red, blue", "in oklch longer, red, blue", "in nothing, red, blue"] {
+        assert_eq!(image(&format!("linear-gradient({bad})")), None, "{bad}");
+    }
+}
