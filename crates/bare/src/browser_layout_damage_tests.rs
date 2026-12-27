@@ -32,7 +32,7 @@ pub(crate) fn try_js(p: &mut Page, src: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn restyles(p: &mut Page) -> u64 {
+pub(crate) fn restyles(p: &mut Page) -> u64 {
     p.browser().unwrap().computed_stats().restyles
 }
 
@@ -301,7 +301,7 @@ pub(crate) fn edit(p: &mut Page, op: u64, i: u64, k: u64) {
 
 /// The reads of a page that kept its layout, and of a twin that made everything again before each edit and each read. `false`: a page ran into a
 /// limit of the engine (too many live animations), so the run ends there.
-fn same(kept: &mut Page, twin: &mut Page, what: &str) -> bool {
+pub(crate) fn same(kept: &mut Page, twin: &mut Page, what: &str) -> bool {
     fresh(twin);
     let (Ok(got), Ok(want)) = (try_js(kept, "S()"), try_js(twin, "S()")) else { return false };
     let at = got.lines().zip(want.lines()).find(|(a, b)| a != b);
