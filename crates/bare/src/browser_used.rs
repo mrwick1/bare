@@ -513,6 +513,8 @@ fn bound_text(styles: &Styles, b: Bound) -> String {
         Bound::Auto => "auto".into(),
         Bound::MinContent => "min-content".into(),
         Bound::MaxContent => "max-content".into(),
+        Bound::Len(Length::Calc(i)) => bare_css::calc::listed_text(i),
+        Bound::Fit(Length::Calc(i)) => format!("fit-content({})", bare_css::calc::listed_text(i)),
         Bound::Len(l) => length_text(styles, l),
         Bound::Fr(x) => format!("{}fr", num(x)),
         Bound::Fit(l) => format!("fit-content({})", length_text(styles, l)),
@@ -589,6 +591,7 @@ pub(crate) fn grid_text(styles: &Styles, g: &Grid) -> String {
         Grid::Origin(o) => o.0[..if o.0[2] == Length::Px(0.0) { 2 } else { 3 }].iter().map(|l| match *l {
             Length::Percent(p) => format!("{}%", num(p)),
             Length::Px(p) => format!("{}px", num(p)),
+            Length::Calc(i) => bare_css::calc::listed_text(i),
             _ => "0px".to_string(),
         }).collect::<Vec<_>>().join(" "),
         // `box-shadow` is written by `Snap::text`, with the color of the element for `currentcolor`.
