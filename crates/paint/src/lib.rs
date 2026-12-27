@@ -272,10 +272,10 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
             Item::Circle { r, color } => canvas.stroke_circle(at(r), color, clip),
             Item::Ring { shape: k, color } => canvas.fill_ring(&shape(k), &shape(k + 1), color, clip),
-            Item::Shadow { shape: k, color, sigma: 0.0, .. } => canvas.fill_beside(&shape(k), &shape(k + 1), color, clip),
-            Item::Shadow { shape: k, color, sigma, inset } => {
-                let (soft, edge) = if inset { (k + 1, k) } else { (k, k + 1) };
-                canvas.fill_shadow(&shape(soft), &shape(edge), sigma * s, inset, color, clip);
+            Item::Shadow { shape: k, color } => canvas.fill_beside(&shape(k), &shape(k + 1), color, clip),
+            Item::Cast(k) => {
+                let c = &list.casts[k as usize];
+                canvas.fill_cast(&c.at(moved(&dev_shape(&c.edge, s), off), s, off), clip);
             }
             Item::Stroke { at: from, n, width, color } => {
                 if off == (0, 0) && s == 1.0 {
