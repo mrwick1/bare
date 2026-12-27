@@ -2088,7 +2088,14 @@ impl<'a> Builder<'a> {
         let spacing = font::spacing(self.tree.styles.spaced(), style);
         let slant = style.get(Property::FontStyle) != Value::Keyword(Keyword::Normal) && style.pictures().find(Property::FontSynthesisStyle).is_none();
         let run = ink::Run { slant, x: (x0, x1), top: f.rect.y, baseline, m, at: at as u32, len: len as u32, spacing };
-        if self.ink.is_none() && let Some(v) = set.and_then(|set| set.find(Property::TextShadow)) {
+        let shadow = if self.ink.is_none() { set.and_then(|set| set.find(Property::TextShadow)) } else { None };
+        if self.page.deco {
+            self.decorations(f.node);
+            if !self.deco.1.is_empty() {
+                self.deco_lines(&run, false, shadow.map(|v| (v, style)));
+            }
+        }
+        if let Some(v) = shadow {
             self.text_shadows(&run, v, style);
         }
         let stroked = set.is_some_and(|s| s.find(Property::TextStrokeWidth).is_some());
@@ -2117,11 +2124,8 @@ impl<'a> Builder<'a> {
                 self.emphasis(&run, v, style);
             }
         }
-        if self.page.deco {
-            self.decorations(f.node);
-            if !self.deco.1.is_empty() {
-                self.deco_lines(&run);
-            }
+        if self.page.deco && !self.deco.1.is_empty() {
+            self.deco_lines(&run, true, shadow.map(|v| (v, style)));
         }
     }
 }

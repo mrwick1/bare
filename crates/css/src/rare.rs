@@ -134,6 +134,8 @@ fn atoms(tokens: &mut Tokens<'_>, names: bool, depth: usize) -> Option<Vec<Atom>
             Token::CloseParen if depth > 0 => return Some(out),
             Token::Ident(w) => match (names, w.to_ascii_lowercase()) {
                 (false, l) if l == "currentcolor" => Atom::Color(None),
+                // The color in a light scheme. In a dark one Chrome has `#eee` (a gap).
+                (false, l) if l == "-webkit-focus-ring-color" => Atom::Color(Color::hex("101010")),
                 (false, l) if Color::named(&l).is_some() => Atom::Color(Color::named(&l)),
                 _ => Atom::Word((*w).into()),
             },
@@ -1176,7 +1178,11 @@ pub fn longhands(name: &str) -> Option<&'static [Property]> {
 /// Split the value of a shorthand into its longhands. `None` when it is not good.
 fn shorthand(name: &str, longs: &'static [Property], list: Vec<Atom>, side: &mut Side, emit: &mut dyn FnMut(Property, Value)) -> Option<()> {
     use Property::*;
-    if matches!(name, "outline" | "column-rule" | "columns" | "text-emphasis" | "-webkit-text-stroke" | "text-wrap") {
+    if name == "outline" {
+        // `auto` is a style first, also a color.
+        return parts(&[OutlineStyle, OutlineColor, OutlineWidth], list, side, emit);
+    }
+    if matches!(name, "column-rule" | "columns" | "text-emphasis" | "-webkit-text-stroke" | "text-wrap") {
         return parts(longs, list, side, emit);
     }
     let mut set = |p: Property, l: Vec<Atom>| single(p, l, side).map(|v| emit(p, v));

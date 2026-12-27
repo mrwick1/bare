@@ -146,6 +146,12 @@ impl Geo<'_> {
         (k(Property::OverflowX), k(Property::OverflowY))
     }
 
+    /// Can the user scroll this box: `overflow: scroll`, or `auto` with more content than room?
+    pub fn has_bar(&self, n: NodeId) -> bool {
+        let (max, k) = (self.max_of(n), |p| keyword(self.styles, n, p));
+        self.areas.get(n).is_some() && [(max.0, k(Property::OverflowX)), (max.1, k(Property::OverflowY))].iter().any(|&(m, k)| k == Keyword::Scroll || k == Keyword::Auto && m > 0.0)
+    }
+
     fn page_user(&self) -> (bool, bool) {
         let (x, y) = self.areas.page_overflow;
         let k = |k| !matches!(k, Keyword::Hidden | Keyword::Clip);

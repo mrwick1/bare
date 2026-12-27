@@ -168,6 +168,8 @@ struct Index {
     by_attr: Buckets<Atom>,
     /// The rules that have no id, no class, no attribute and no tag in the last part: `*`, `:first-child`.
     other: Vec<u32>,
+    /// The rules with `:focus` or `:focus-visible` in the last part. Only the element with the focus reads them.
+    focus: Vec<u32>,
     /// The long lists, split by an ancestor key. Made at the first look-up after a `push`.
     big: std::cell::OnceCell<Option<Box<Bigs>>>,
     /// A list over this length is split. A field so that a test can make small lists split, or never.
@@ -178,7 +180,7 @@ struct Index {
 
 impl Default for Index {
     fn default() -> Index {
-        Index { by_id: Buckets::default(), by_class: ClassBuckets::default(), by_tag: Buckets::default(), by_attr: Buckets::default(), other: Vec::new(), big: std::cell::OnceCell::new(), split_from: SPLIT_FROM, longest: 0 }
+        Index { by_id: Buckets::default(), by_class: ClassBuckets::default(), by_tag: Buckets::default(), by_attr: Buckets::default(), other: Vec::new(), focus: Vec::new(), big: std::cell::OnceCell::new(), split_from: SPLIT_FROM, longest: 0 }
     }
 }
 
@@ -336,10 +338,12 @@ impl Index {
     #[inline]
     fn push(&mut self, index: u32, selector: &Selector) {
         self.big.take();
-        // The bucket: an id is the most specific, then a class, then an attribute, then a tag. An attribute comes before a tag:
+        // The bucket: the focus has one element at most. Then an id is the most specific, then a class, then an attribute, then a tag. An attribute comes before a tag:
         // `input[type=checkbox]` is in the list of `type`, and few elements have a `type`; most elements are a `div`.
         let last = &selector.compounds[0].simples;
-        let list = if let Some(Simple::Id(id)) = last.iter().find(|s| matches!(s, Simple::Id(_))) {
+        let list = if last.iter().any(|s| matches!(s, Simple::User(crate::selector::User::Focus | crate::selector::User::FocusVisible))) {
+            &mut self.focus
+        } else if let Some(Simple::Id(id)) = last.iter().find(|s| matches!(s, Simple::Id(_))) {
             self.by_id.entry(id.clone()).or_default()
         } else if let Some(&Simple::Class(class)) = last.iter().find(|s| matches!(s, Simple::Class(_))) {
             self.by_class.list(class)
@@ -393,6 +397,9 @@ impl Index {
             }
         };
         put(&self.other, &|b| b.other.as_ref());
+        if !self.focus.is_empty() && doc.user().focus == Some(el) {
+            put(&self.focus, &|_| None);
+        }
         if let NodeData::Element { name, attrs } = *doc.data(el) {
             if let Some(list) = self.by_tag.get(&name) {
                 put(list, &|b| b.by_tag.get(&name));
@@ -1126,6 +1133,7 @@ impl RuleSet {
             + lists(&index.by_tag, |_| 0)
             + lists(&index.by_attr, |_| 0)
             + index.other.capacity() * 4
+            + index.focus.capacity() * 4
             + bigs
             + slots(&self.shadows)
             + self.parts.capacity() * 4

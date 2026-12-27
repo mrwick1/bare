@@ -95,3 +95,8 @@ input[type=checkbox i], input[type=radio i] {
 input[type=radio i] { margin: 3px 3px 0 5px; appearance: radio }
 textarea { font-family: monospace; padding: 2px; border: 1px solid #767676; background-color: white; white-space: pre-wrap; overflow: auto; appearance: textarea; resize: both }
 select { border: 1px solid #767676; background-color: white; box-sizing: border-box; appearance: menulist }
+
+:focus-visible { outline: auto 1px light-dark(#101010, #eee) }
+a:any-link:focus-visible { outline-offset: 1px }
+input[type=checkbox i]:focus-visible, input[type=radio i]:focus-visible { outline-offset: 2px }
+iframe:focus-visible { outline: none }
