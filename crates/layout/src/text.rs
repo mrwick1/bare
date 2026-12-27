@@ -131,6 +131,8 @@ enum CapsKind {
     Letters,
     /// `all-small-caps`: all of the text, the spaces and the digits too.
     All,
+    /// `all-small-caps` with a `text-transform` that gives all letters one case: small letters (`true`) or capitals.
+    AllOf(bool),
     /// `unicase`: all but the small letters, which stay as they are.
     Unicase,
 }
@@ -138,8 +140,12 @@ enum CapsKind {
 impl Caps {
     /// Is `c` drawn at the small size, and is it a small letter? Text with one answer is shaped alone: no kerning goes across.
     pub fn part(self, c: char) -> (bool, bool) {
-        let lower = c.is_lowercase() || self.kind == CapsKind::Letters && c.is_uppercase();
-        (self.kind == CapsKind::All || lower != (self.kind == CapsKind::Unicase), lower)
+        let lower = match self.kind {
+            CapsKind::Letters | CapsKind::AllOf(true) => c.is_lowercase() || c.is_uppercase(),
+            CapsKind::AllOf(false) => false,
+            _ => c.is_lowercase(),
+        };
+        (matches!(self.kind, CapsKind::All | CapsKind::AllOf(_)) || lower != (self.kind == CapsKind::Unicase), lower)
     }
 
     /// The size of a small capital in text of this size.
@@ -212,6 +218,7 @@ impl Transform {
             // Capitals from `text-transform` have no small letter left.
             Value::Keyword(Keyword::Uppercase) if kind == CapsKind::Small => return Some(Transform::Upper),
             Value::Keyword(Keyword::Lowercase) if kind == CapsKind::Small => CapsKind::Letters,
+            Value::Keyword(k @ (Keyword::Uppercase | Keyword::Lowercase)) if kind == CapsKind::All => CapsKind::AllOf(k == Keyword::Lowercase),
             _ => kind,
         };
         let size = style.px(Property::FontSize);
@@ -637,6 +644,12 @@ impl Joint {
             return;
         }
         self.0 = text.chars().next_back().and_then(|c| one(c, ws, transform, false)).filter(|&c| c != ' ' || flow.after_space || !ws.collapse).map(|c| (chain, c));
+    }
+
+    /// Can the next text be kerned with the last one?
+    #[inline]
+    pub fn open(&self) -> bool {
+        self.0.is_some()
     }
 
     /// An edge or a box comes between.
