@@ -6,7 +6,8 @@
 //!
 //! Skia: Copyright 2011 Google Inc. Its BSD 3-clause license is `data/licenses/skia.txt`.
 
-use crate::analytic::{Pt, Seg};
+use crate::analytic::{Dot, Pt, Seg};
+use crate::canvas::IRect;
 use bare_css::path::Verb;
 
 const HALF: i32 = 1 << 15;
@@ -16,23 +17,30 @@ struct Mask<'a> {
     px: &'a mut [u8],
     w: i32,
     h: i32,
+    /// The pixels in a part of the color, except those of an upright or a level line: each line draws its own.
+    again: &'a mut Vec<Dot>,
+    clip: IRect,
 }
 
 impl Mask<'_> {
-    fn add(&mut self, x: i32, y: i32, a: i32) {
+    fn add(&mut self, x: i32, y: i32, a: i32, straight: bool, pair: bool) {
         if a > 0 && (0..self.w).contains(&x) && (0..self.h).contains(&y) {
-            let p = &mut self.px[(y * self.w + x) as usize];
+            let at = (y * self.w + x) as usize;
+            if a < 255 && !straight {
+                return self.again.push(Dot { at, cov: a as u8, pair });
+            }
+            let p = &mut self.px[at];
             *p = 255 - ((255 - *p as i32) * (255 - a) + 127).div_euclid(255) as u8;
         }
     }
 
     /// The two pixels that the line covers at the column `u` (at the row `u` when `steep`), where its middle is at `v` (16.16).
-    fn pair(&mut self, u: i32, v: i32, coverage: i32, steep: bool) {
+    fn pair(&mut self, u: i32, v: i32, coverage: i32, steep: bool, straight: bool, pair: bool) {
         let v = v + HALF;
         let (at, a) = (v >> 16, (v >> 8) & 0xff);
         for (at, a) in [(at - 1, ((255 - a) * coverage) >> 6), (at, (a * coverage) >> 6)] {
             let (x, y) = if steep { (at, u) } else { (u, at) };
-            self.add(x, y, a);
+            self.add(x, y, a, straight, pair);
         }
     }
 
@@ -57,17 +65,22 @@ impl Mask<'_> {
         let mut v = (a.1 << 10) + if slope == 0 { 0 } else { (slope * (32 - (a.0 & 63)) + 32) >> 6 };
         let (first, end) = (a.0 >> 6, (b.0 + 63) >> 6);
         let (start, stop) = if end - first == 1 { (b.0 - a.0, 0) } else { (64 - (a.0 & 63), b.0 & 63) };
+        // Skia draws a line that can leave the clip, or is next to its edge, through a blitter that knows no pairs.
+        let far = v + (end - first - 1) * slope;
+        let (low, high) = (((v.min(far) - HALF) >> 16) - 1, ((v.max(far) + HALF + 0xffff) >> 16) + 1);
+        let (from, to) = if steep { (self.clip.x0, self.clip.x1) } else { (self.clip.y0, self.clip.y1) };
+        let pair = from <= low && high <= to;
         for u in first..end {
             let coverage = if u == first { start } else if u == end - 1 && stop > 0 { stop } else { 64 };
-            self.pair(u, v, coverage, steep);
+            self.pair(u, v, coverage, steep, slope == 0, pair);
             v += slope;
         }
     }
 }
 
-/// Draw `segs` as lines of 1 px in the mask of `w` by `h`.
-pub fn draw(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
-    let mut mask = Mask { px: mask, w: w as i32, h: h as i32 };
+/// Draw `segs` as lines of 1 px in the mask of `w` by `h`, that is cut to `clip` later. `again`: the pixels that are drawn after the mask.
+pub fn draw(segs: &[Seg], mask: &mut [u8], again: &mut Vec<Dot>, clip: IRect, w: usize, h: usize) {
+    let mut mask = Mask { px: mask, w: w as i32, h: h as i32, again, clip };
     let dot6 = |p: Pt| ((p.0 * 64.0) as i32, (p.1 * 64.0) as i32);
     for s in segs {
         let (n, at): (u32, &dyn Fn(f32) -> Pt) = match s {

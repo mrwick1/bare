@@ -507,6 +507,18 @@ fn level(p: [f32; 4], d: f32) -> u32 {
     c.iter().fold(0, |out, v| out << 8 | (v + 8_388_608.0).to_bits() & 255)
 }
 
+/// `cov` of the color `p` with `d` of the pattern, over the opaque pixel `under`: a pixel on the edge of a shape.
+fn rim(p: [f32; 4], d: f32, under: u32, cov: u8) -> u32 {
+    let u = [under >> 16 & 255, under >> 8 & 255, under & 255].map(|c| c as f32);
+    let (cov, a) = (f32::from(cov) * (1.0 / 255.0), p[3] / 255.0);
+    let c: [u32; 3] = std::array::from_fn(|i| {
+        let s = (p[i] + d).max(0.0).min(p[3]);
+        // Skia has two ways: it blends with the coverage last when the color has no alpha.
+        (if a == 1.0 { fma(s - u[i], cov, u[i]) } else { fma(u[i], 1.0 - a * cov, s * cov) } + 8_388_608.0).to_bits() & 255
+    });
+    0xff00_0000 | c[0] << 16 | c[1] << 8 | c[2]
+}
+
 /// `over` for a color with no alpha.
 #[inline(always)]
 fn solid(p: [f32; 4], d: f32) -> u32 {
@@ -550,7 +562,7 @@ impl Canvas<'_> {
             let (a, b) = edge(g.origin.1, g.tile.1, off.1);
             (r.y0, r.y1) = (r.y0.max(a), r.y1.min(b));
         }
-        let vis = r.intersect(clip).intersect(self.bounds());
+        let vis = r.intersect(clip).intersect(self.bounds()).intersect(shape.as_ref().map_or(r, |s| s.r));
         let ramp = &ramp[g.ramp.0 as usize..g.ramp.1 as usize];
         if vis.is_empty() || ramp.is_empty() {
             return;
@@ -572,7 +584,11 @@ impl Canvas<'_> {
         row.clear();
         row.resize((vis.x1 - vis.x0) as usize, 0);
         let stride = self.width as usize;
+        // The corners, and the columns before and after which they are.
+        let round = shape.as_ref().and_then(|s| crate::round::Round::slid(s, None, self.by));
+        let (left, right) = round.as_ref().map_or((vis.x0, vis.x1), |r| r.middle());
         for y in vis.y0..vis.y1 {
+            let cov = round.as_ref().map_or(&[][..], |r| r.row(y));
             let v = ys.at(y);
             let dither = &DITHER[place(y, off.1, g.origin.1, g.tile.1)];
             let under = &self.pixels[y as usize * stride + vis.x0 as usize..][..row.len()];
@@ -589,6 +605,14 @@ impl Canvas<'_> {
                         columns.for_each(|((p, &u), x)| *p = over(color(x), dither[column(x)], u));
                     } else {
                         columns.for_each(|((p, &u), x)| *p = tint_one(level(color(x), dither[column(x)]), u));
+                    }
+                    if let Some(round) = &round {
+                        for x in ($from..left.min($to)).chain(right.max($from)..$to) {
+                            let (at, cov) = ((x - vis.x0) as usize, cov[round.col(x)]);
+                            if cov < 255 {
+                                row[at] = rim(color(x), dither[column(x)], under[at], cov);
+                            }
+                        }
                     }
                 }};
             }
@@ -643,11 +667,12 @@ impl Canvas<'_> {
                     })
                 }
             }
-            self.put_row(y, vis.x0, row, shape.as_ref());
+            self.put_row(y, vis.x0, row, shape.as_ref().filter(|_| round.is_none()));
         }
     }
 
-    /// Put the finished colors `row` on the line `y` from `x0`, cut by the round corners of `shape`. The row is inside the canvas.
+    /// Put the finished colors `row` on the line `y` from `x0`, cut by the corners of `shape` that are too big for a mask. The row is inside
+    /// the canvas.
     fn put_row(&mut self, y: i32, x0: i32, row: &[u32], shape: Option<&Shape>) {
         let x1 = x0 + row.len() as i32;
         // The pixels from `left` to `right` are whole. The others are in a corner.
