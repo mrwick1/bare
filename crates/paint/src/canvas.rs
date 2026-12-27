@@ -24,6 +24,11 @@ impl IRect {
         IRect { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
     }
 
+    /// The number of pixels. The box is not empty.
+    pub fn area(self) -> usize {
+        (self.x1 - self.x0) as usize * (self.y1 - self.y0) as usize
+    }
+
     pub fn is_empty(self) -> bool {
         self.x1 <= self.x0 || self.y1 <= self.y0
     }
@@ -36,6 +41,9 @@ impl IRect {
 pub struct Shape {
     pub r: IRect,
     pub rad: [f32; 8],
+    /// How far the edges are inside of `r`: the top, the right, the bottom, the left. Only a background under an opaque border has some, and the
+    /// border hides its straight edges.
+    pub under: [f32; 4],
 }
 
 impl Shape {
@@ -56,7 +64,7 @@ impl Shape {
         if f < 1.0 {
             rad = big.map(|v| (v * f) as f32);
         }
-        Shape { r, rad }
+        Shape { r, rad, under: [0.0; 4] }
     }
 
     pub fn is_square(&self) -> bool {
@@ -68,7 +76,22 @@ impl Shape {
         let q = &self.rad;
         let (lw, rw, tw, bw) = (l as f32, r as f32, t as f32, b as f32);
         let rad = [(q[0] - lw).max(0.0), (q[1] - tw).max(0.0), (q[2] - rw).max(0.0), (q[3] - tw).max(0.0), (q[4] - rw).max(0.0), (q[5] - bw).max(0.0), (q[6] - lw).max(0.0), (q[7] - bw).max(0.0)];
-        Shape { r: IRect { x0: self.r.x0 + l, y0: self.r.y0 + t, x1: self.r.x1 - r, y1: self.r.y1 - b }, rad }
+        Shape { r: IRect { x0: self.r.x0 + l, y0: self.r.y0 + t, x1: self.r.x1 - r, y1: self.r.y1 - b }, rad, under: [0.0; 4] }
+    }
+
+    /// A box with no round corners.
+    pub fn square(r: IRect) -> Shape {
+        Shape { r, rad: [0.0; 8], under: [0.0; 4] }
+    }
+
+    /// The parts of `r` where the coverage can be less than 1: a box at each corner. They have no pixel in common.
+    pub fn corners(&self, r: IRect) -> impl Iterator<Item = IRect> + use<> {
+        let q = &self.rad;
+        let up = |a: f32, b: f32| a.max(b).ceil() as i32;
+        let (x0, y0) = (self.r.x0 + up(q[0], q[6]), self.r.y0 + up(q[1], q[3]));
+        let (x1, y1) = ((self.r.x1 - up(q[2], q[4])).max(x0), (self.r.y1 - up(q[5], q[7])).max(y0));
+        let b = self.r;
+        [IRect { x1: x0, y1: y0, ..b }, IRect { x0: x1, y1: y0, ..b }, IRect { x1: x0, y0: y1, ..b }, IRect { x0: x1, y0: y1, ..b }].into_iter().map(move |c| c.intersect(r)).filter(|c| !c.is_empty())
     }
 
     /// How much of the pixel `(x, y)` is inside, 0 to 1. The edge of a corner is anti-aliased with the distance of the
@@ -173,7 +196,7 @@ impl std::ops::DerefMut for Pixels<'_> {
 
 /// `x / 255`, rounded, for `x` up to 255 * 255. It is exact: a test checks all the values.
 #[inline]
-fn div255(x: u32) -> u32 {
+pub(crate) fn div255(x: u32) -> u32 {
     ((x + 128) * 257) >> 16
 }
 
@@ -185,32 +208,6 @@ fn mix(src: u32, dst: u32, a: u32) -> u32 {
 
 /// `color` (`0xAARRGGBB`, not premultiplied) over the opaque pixel `d`.
 #[inline]
-/// Three box blurs of radius `h` over `line`, in place. `out` is a buffer for the result of each one.
-fn box3(line: &mut Vec<u32>, out: &mut Vec<u32>, h: usize) {
-    let n = line.len();
-    let width = (2 * h + 1) as u32;
-    for _ in 0..3 {
-        out.clear();
-        let get = |i: isize| line[i.clamp(0, n as isize - 1) as usize];
-        let mut sum = [0u32; 4];
-        let add = |sum: &mut [u32; 4], p: u32, sign: bool| {
-            for (k, s) in sum.iter_mut().enumerate() {
-                let c = (p >> (8 * k)) & 0xff;
-                *s = if sign { *s + c } else { *s - c };
-            }
-        };
-        for i in -(h as isize)..=h as isize {
-            add(&mut sum, get(i), true);
-        }
-        for i in 0..n as isize {
-            out.push((0..4).fold(0, |p, k| p | ((sum[k] + width / 2) / width) << (8 * k)));
-            add(&mut sum, get(i + h as isize + 1), true);
-            add(&mut sum, get(i - h as isize), false);
-        }
-        std::mem::swap(line, out);
-    }
-}
-
 pub fn blend(color: u32, d: u32, a: u32) -> u32 {
     let r = mix(color >> 16 & 255, d >> 16 & 255, a);
     let g = mix(color >> 8 & 255, d >> 8 & 255, a);
@@ -234,7 +231,7 @@ pub(crate) fn premul(color: u32) -> u32 {
 
 /// `s` (times its alpha) over the opaque pixel `d`, as Skia rounds it.
 #[inline(always)]
-fn tint_one(s: u32, d: u32) -> u32 {
+pub(crate) fn tint_one(s: u32, d: u32) -> u32 {
     (s + part(d, 255 - (s >> 24))) | 0xff00_0000
 }
 
@@ -248,13 +245,13 @@ pub(crate) fn lay(row: &mut [u32], src: impl Iterator<Item = u32>) {
 
 /// `cov` (1 to 255) of `color` (times its alpha) over the opaque pixel `d`.
 #[inline(always)]
-fn cover(color: u32, d: u32, cov: u32) -> u32 {
+pub(crate) fn cover(color: u32, d: u32, cov: u32) -> u32 {
     tint_one(part(color, cov), d)
 }
 
 /// `s` (times its alpha) over a row of pixels.
 #[inline]
-fn tint(row: &mut [u32], s: u32) {
+pub(crate) fn tint(row: &mut [u32], s: u32) {
     if s >> 24 == 255 {
         return row.fill(s);
     }
@@ -501,7 +498,10 @@ impl<'a> Canvas<'a> {
                 }
             }
         } else {
-            let (ax, ay) = (resize::Axis::new(*sw, dw, x0, x1), resize::Axis::new(*sh, dh, y0, y1));
+            let (ax, ay) = (
+                resize::Axis::drawn(*sw, (0.0, f64::from(*sw)), (r.x0, r.x1), (vis.x0, vis.x1), true),
+                resize::Axis::drawn(*sh, (0.0, f64::from(*sh)), (r.y0, r.y1), (vis.y0, vis.y1), false),
+            );
             for (two, row) in ay.rows(px, *sw as usize).zip(rows) {
                 lay(row, ax.row(two, resize::pre));
             }
@@ -679,17 +679,16 @@ impl<'a> Canvas<'a> {
     /// The end of a round clip: each pixel of `r` outside the shape `s` gets back the pixel that `save` kept, and a pixel on the curve
     /// gets back the part of it that is outside. Only the corner boxes of each row are looked at.
     pub fn restore_outside(&mut self, r: IRect, saved: &[u32], s: &Shape) {
-        let w = self.width as usize;
-        let n = (r.x1 - r.x0) as usize;
+        let Some(round) = Round::new(s, None) else { return };
+        let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
+        let (l, m) = round.middle();
         for (k, y) in (r.y0..r.y1).enumerate() {
-            let (l, rr) = s.zone(y);
-            let (xl, xr) = (s.r.x0 + l, s.r.x1 - rr);
-            let row = &mut self.pixels[y as usize * w + r.x0 as usize..][..n];
-            for ((x, p), &old) in (r.x0..).zip(row.iter_mut()).zip(&saved[k * n..][..n]) {
-                if (xl..xr).contains(&x) {
-                    continue;
-                }
-                let a = (s.cov(x, y) * 255.0 + 0.5) as u32;
+            let (inside, row) = (y >= s.r.y0 && y < s.r.y1, &mut self.pixels[y as usize * w + r.x0 as usize..][..n]);
+            let mask = if inside { round.row(y) } else { &[] };
+            let ends = if inside && l < m && mask[round.col(l)] == 255 { (l, m) } else { (r.x1, r.x1) };
+            for x in (r.x0..ends.0.min(r.x1)).chain(ends.1.max(r.x0)..r.x1) {
+                let a = if inside && x >= s.r.x0 && x < s.r.x1 { u32::from(mask[round.col(x)]) } else { 0 };
+                let (p, old) = (&mut row[(x - r.x0) as usize], saved[k * n + (x - r.x0) as usize]);
                 if a < 255 && *p != old {
                     *p = blend(*p, old, a);
                 }
@@ -697,32 +696,18 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Blur the pixels of `r` with a Gaussian of standard deviation `sigma`: three box blurs across and three down, each a running
-    /// sum, so the cost is the area times six whatever `sigma` is. The pixels past the edge of `r` count as the edge pixel.
+    /// Blur the pixels of `r` with a Gaussian of standard deviation `sigma`: `backdrop-filter`.
     pub fn blur(&mut self, r: IRect, sigma: f32) {
         let r = r.intersect(self.bounds());
-        // Three boxes of radius `h` have the variance 3 * h * (h + 1) / 3 = sigma squared.
-        let h = ((((1.0 + 4.0 * sigma * sigma).sqrt() - 1.0) / 2.0).round() as usize).min(1 << 16);
-        if r.is_empty() || h == 0 {
+        if r.is_empty() {
             return;
         }
         let (w, stride) = ((r.x1 - r.x0) as usize, self.width as usize);
-        let mut line = Vec::new();
-        let mut out = Vec::new();
-        for y in r.y0..r.y1 {
-            let at = y as usize * stride + r.x0 as usize;
-            line.clear();
-            line.extend_from_slice(&self.pixels[at..at + w]);
-            box3(&mut line, &mut out, h);
-            self.pixels[at..at + w].copy_from_slice(&line);
-        }
-        for x in r.x0..r.x1 {
-            line.clear();
-            line.extend((r.y0..r.y1).map(|y| self.pixels[y as usize * stride + x as usize]));
-            box3(&mut line, &mut out, h);
-            for (y, &p) in (r.y0..r.y1).zip(&line) {
-                self.pixels[y as usize * stride + x as usize] = p;
-            }
+        let mut map = Vec::new();
+        self.save(r, &mut map);
+        crate::blur::blur(&mut map, w, sigma, crate::blur::Edge::Mirror);
+        for (row, y) in map.chunks_exact(w).zip(r.y0..) {
+            self.pixels[y as usize * stride + r.x0 as usize..][..w].copy_from_slice(row);
         }
     }
 
@@ -745,6 +730,21 @@ impl<'a> Canvas<'a> {
                 }
                 *p = cover(color, *p, cov as u32);
             }
+        }
+    }
+
+    /// Draw a color glyph with its pen at `(x, y)`, with the alpha of the text.
+    #[cold]
+    pub(crate) fn color_glyph(&mut self, (x, y): (i32, i32), p: &crate::emoji::Picture, alpha: u32, clip: IRect) {
+        let (x, y) = (x + p.left, y + p.top);
+        let r = IRect { x0: x, y0: y, x1: x + p.w as i32, y1: y + (p.px.len() / p.w) as i32 }.intersect(clip).intersect(self.bounds());
+        if r.is_empty() {
+            return;
+        }
+        for row in r.y0..r.y1 {
+            let from = (row - y) as usize * p.w;
+            let src = &p.px[from + (r.x0 - x) as usize..from + (r.x1 - x) as usize];
+            lay(&mut self.pixels[row as usize * self.width as usize + r.x0 as usize..][..src.len()], src.iter().map(|&s| part(s, alpha)));
         }
     }
 

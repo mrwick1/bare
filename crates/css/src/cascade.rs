@@ -168,6 +168,8 @@ struct Index {
     by_attr: Buckets<Atom>,
     /// The rules that have no id, no class, no attribute and no tag in the last part: `*`, `:first-child`.
     other: Vec<u32>,
+    /// The rules with `:focus` or `:focus-visible` in the last part. Only the element with the focus reads them.
+    focus: Vec<u32>,
     /// The long lists, split by an ancestor key. Made at the first look-up after a `push`.
     big: std::cell::OnceCell<Option<Box<Bigs>>>,
     /// A list over this length is split. A field so that a test can make small lists split, or never.
@@ -178,7 +180,7 @@ struct Index {
 
 impl Default for Index {
     fn default() -> Index {
-        Index { by_id: Buckets::default(), by_class: ClassBuckets::default(), by_tag: Buckets::default(), by_attr: Buckets::default(), other: Vec::new(), big: std::cell::OnceCell::new(), split_from: SPLIT_FROM, longest: 0 }
+        Index { by_id: Buckets::default(), by_class: ClassBuckets::default(), by_tag: Buckets::default(), by_attr: Buckets::default(), other: Vec::new(), focus: Vec::new(), big: std::cell::OnceCell::new(), split_from: SPLIT_FROM, longest: 0 }
     }
 }
 
@@ -336,10 +338,12 @@ impl Index {
     #[inline]
     fn push(&mut self, index: u32, selector: &Selector) {
         self.big.take();
-        // The bucket: an id is the most specific, then a class, then an attribute, then a tag. An attribute comes before a tag:
+        // The bucket: the focus has one element at most. Then an id is the most specific, then a class, then an attribute, then a tag. An attribute comes before a tag:
         // `input[type=checkbox]` is in the list of `type`, and few elements have a `type`; most elements are a `div`.
         let last = &selector.compounds[0].simples;
-        let list = if let Some(Simple::Id(id)) = last.iter().find(|s| matches!(s, Simple::Id(_))) {
+        let list = if last.iter().any(|s| matches!(s, Simple::User(crate::selector::User::Focus | crate::selector::User::FocusVisible))) {
+            &mut self.focus
+        } else if let Some(Simple::Id(id)) = last.iter().find(|s| matches!(s, Simple::Id(_))) {
             self.by_id.entry(id.clone()).or_default()
         } else if let Some(&Simple::Class(class)) = last.iter().find(|s| matches!(s, Simple::Class(_))) {
             self.by_class.list(class)
@@ -393,6 +397,9 @@ impl Index {
             }
         };
         put(&self.other, &|b| b.other.as_ref());
+        if !self.focus.is_empty() && doc.user().focus == Some(el) {
+            put(&self.focus, &|_| None);
+        }
         if let NodeData::Element { name, attrs } = *doc.data(el) {
             if let Some(list) = self.by_tag.get(&name) {
                 put(list, &|b| b.by_tag.get(&name));
@@ -432,6 +439,9 @@ struct Shadowed {
     slotted: Vec<u32>,
     /// The `::part()` rules for the parts of the shadow trees of the hosts that this tree holds.
     parts: Vec<u32>,
+    /// The `::before` and `::after` rules of the elements of the tree, as `RuleSet::generated`, and those of its host: `:host::before`.
+    generated: Vec<(u8, Index)>,
+    host_generated: Vec<(u8, u32)>,
     /// The number of all of these rules.
     len: usize,
 }
@@ -521,6 +531,8 @@ pub struct RuleSet {
     registered: HashMap<Box<str>, (Option<Box<str>>, bool)>,
     /// The faces of the `@font-face` rules of the page, in the order of the sheets. A shadow sheet adds none: Chrome 159 ignores `@font-face` there.
     fonts: Vec<crate::font_face::FontFace>,
+    /// The names of `@font-feature-values`.
+    shapes: Vec<crate::font_set::Shapes>,
     /// The rules of the document (and the browser's), found by what the last compound reads.
     index: Index,
     /// The rules of each shadow tree that has any, by `NodeId::index` of its root.
@@ -712,7 +724,7 @@ fn radio(doc: &Document, el: NodeId) -> bool {
     doc.is_html(el, "input") && doc.find_atom("type").and_then(|t| doc.attr(el, t)).is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
 }
 /// The attributes that presentational hints read (`hints.rs`). A cell reads the table above it, so they reach the subtree.
-const HINT_ATTRS: [&str; 12] = ["align", "border", "cellpadding", "cellspacing", "clear", "fill", "height", "nowrap", "stroke", "valign", "viewBox", "width"];
+const HINT_ATTRS: [&str; 13] = ["align", "border", "cellpadding", "cellspacing", "clear", "fill", "height", "nowrap", "overflow", "stroke", "valign", "viewBox", "width"];
 
 /// Where a selector reads a state, seen from the element that it styles. The order is the cost of a change of the state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -856,7 +868,7 @@ impl RuleSet {
     }
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
-        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
+        RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), shapes: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
     }
 
     /// Does a rule style `::first-line`? Layout then reads the color of a text too: a text with a color of its own gets no first-line style.
@@ -878,7 +890,7 @@ impl RuleSet {
 
     fn view(&self) -> Cell<calc::View> {
         let (w, h) = self.viewport;
-        Cell::new((w, h, w, h))
+        Cell::new((w, h, w, h, 0.0, 0.0, 0.0))
     }
 
     /// Can a style depend on the size of a container (`@container`, `cqw`)? Then the host gives the sizes of the layout to the document
@@ -1126,6 +1138,7 @@ impl RuleSet {
             + lists(&index.by_tag, |_| 0)
             + lists(&index.by_attr, |_| 0)
             + index.other.capacity() * 4
+            + index.focus.capacity() * 4
             + bigs
             + slots(&self.shadows)
             + self.parts.capacity() * 4
@@ -1184,6 +1197,11 @@ impl RuleSet {
         if scope != with && !self.shadows.contains_key(&scope) {
             self.shared.insert(scope, with);
         }
+    }
+
+    /// The names of the letter shapes, in the order of the sheets: `FontSet::name_shapes`.
+    pub fn font_shapes(&self) -> &[crate::font_set::Shapes] {
+        &self.shapes
     }
 
     /// The faces of the `@font-face` rules, in the order of the sheets.
@@ -1327,6 +1345,12 @@ impl RuleSet {
                     }
                     continue;
                 }
+                Rule::At(at) if &*at.name == "font-feature-values" => {
+                    if let AtBody::Rules(kinds) = &at.body {
+                        self.shapes.extend(crate::font_set::shapes(at.prelude, kinds));
+                    }
+                    continue;
+                }
                 Rule::At(at) => {
                     if at.name.ends_with("keyframes") && let AtBody::Rules(steps) = &at.body {
                         let mut list = Vec::new();
@@ -1416,8 +1440,8 @@ impl RuleSet {
             _ => None,
         };
         if generated.is_some() {
-            // Only the rules of the document make boxes for now. A rule of a shadow tree, or one with `::part()`, stays out as before.
-            if scope != 0 || selector.pseudo.is_some() {
+            // A rule with `::part()` or `::slotted()` makes no box for now.
+            if selector.pseudo.is_some() {
                 return;
             }
             selector.compounds[0].simples.pop();
@@ -1428,13 +1452,28 @@ impl RuleSet {
         self.reach.take();
         let index = self.entries.len() as u32;
         if let Some(which) = generated {
-            let at = self.generated.iter().position(|l| l.0 == which).unwrap_or_else(|| {
-                self.generated.push((which, Index::default()));
-                self.generated.len() - 1
+            let list = |of: &mut Vec<(u8, Index)>| of.iter().position(|l| l.0 == which).unwrap_or_else(|| {
+                of.push((which, Index::default()));
+                of.len() - 1
             });
-            self.generated[at].1.push(index, &selector);
+            // The list of the document has an entry for each part that a rule of any tree styles: the cascade goes through that list.
+            let at = list(&mut self.generated);
+            let mut ctx = OWN;
+            if scope == 0 {
+                self.generated[at].1.push(index, &selector);
+            } else {
+                let tree = self.shadows.entry(scope).or_default();
+                tree.len += 1;
+                if selector.compounds[0].simples.iter().any(|s| matches!(s, Simple::Host(_))) {
+                    ctx = INNER;
+                    tree.host_generated.push((which, index));
+                } else {
+                    let at = list(&mut tree.generated);
+                    tree.generated[at].1.push(index, &selector);
+                }
+            }
             let ancestors = ancestor_hashes(&selector);
-            self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx: OWN });
+            self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx });
             return;
         }
         // A rule for the host, for a slotted node or for a part is not offered to the elements of its tree: the cascade looks for it where it applies.
@@ -2150,7 +2189,7 @@ impl RuleSet {
         let mut matched = Vec::new();
         let mut pair = [NONE; crate::selector::PARTS.len()];
         for (which, index) in &self.generated {
-            if *which > crate::selector::AFTER && !has_part(doc, node, &styles.styles[id as usize], *which) || !self.match_generated(index, doc, node, filter, &mut matched) {
+            if *which > crate::selector::AFTER && !has_part(doc, node, &styles.styles[id as usize], *which) || !self.match_generated(*which, index, doc, node, filter, &mut matched) {
                 continue;
             }
             let s = self.style_of::<PENDING>(styles, memo, id, &matched, (None, None), cx, None);
@@ -2165,11 +2204,24 @@ impl RuleSet {
         old.unwrap_or(none) != pair
     }
 
-    /// The rules of `index` (a list of `generated`) that match `node`, sorted, in `out`. Gives `false` when none does.
-    fn match_generated(&self, index: &Index, doc: &Document, node: NodeId, filter: &AncestorFilter, out: &mut Vec<u32>) -> bool {
+    /// The rules of `index` (the list of `generated` for `which`) that match `node`, sorted, in `out`. Gives `false` when none does. An element of a
+    /// shadow tree gets the browser's rules and those of its tree, and a host also the `:host` rules of its tree.
+    fn match_generated(&self, which: u8, index: &Index, doc: &Document, node: NodeId, filter: &AncestorFilter, out: &mut Vec<u32>) -> bool {
         let mut candidates = Vec::new();
         index.collect(doc, node, &mut candidates, &self.entries, filter);
         out.clear();
+        if doc.has_shadow_roots() {
+            let scope = scope_of(doc, node);
+            if scope != 0 {
+                candidates.retain(|&i| self.entries[i as usize].origin == Origin::UserAgent);
+                if let Some((_, own)) = self.tree(scope).and_then(|t| t.generated.iter().find(|l| l.0 == which)) {
+                    own.collect(doc, node, &mut candidates, &self.entries, filter);
+                }
+            }
+            if let Some(tree) = doc.shadow_root(node).and_then(|root| self.tree(root.index() as u32)) {
+                out.extend(tree.host_generated.iter().filter(|r| r.0 == which && matches(doc, node, &self.entries[r.1 as usize].selector)).map(|r| r.1));
+            }
+        }
         for i in candidates {
             let e = &self.entries[i as usize];
             if e.ancestors.iter().take_while(|&&h| h != 0).all(|&h| filter.may_contain(h)) && matches(doc, node, &e.selector) {
@@ -2196,7 +2248,7 @@ impl RuleSet {
             up = doc.style_parent(a);
         }
         let mut matched = Vec::new();
-        if !self.match_generated(index, doc, el, &filter, &mut matched) {
+        if !self.match_generated(which, index, doc, el, &filter, &mut matched) {
             return None;
         }
         let mut k = styles.kept.take()?;
@@ -2256,6 +2308,18 @@ impl RuleSet {
             memo.cache.entry(key).or_default().push(CacheEntry { parent, rules: matched.into(), hint: hint.map(Into::into), style: id });
         }
         id
+    }
+
+    /// Does the browser's own sheet make the element an `inline-block`? A form control, a picture or a frame is one unit on its line, also when
+    /// a page says `display: inline` (Blink, `StyleAdjuster`).
+    #[cold]
+    #[inline(never)]
+    fn is_atomic(&self, matched: &[u32]) -> bool {
+        let decls = self.decls.borrow();
+        matched.iter().map(|&i| &self.entries[i as usize]).filter(|e| e.origin == Origin::UserAgent).any(|e| {
+            let (from, to) = self.bodies[e.body as usize].decls.get();
+            decls[from as usize..to as usize].iter().any(|d| d.property == Property::Display && d.value == Value::Keyword(Keyword::InlineBlock))
+        })
     }
 
     /// The pass for an element that is `rtl`, or whose `float` is `inline-start`. The declarations of the inline axis go to the other side
@@ -2356,7 +2420,7 @@ impl RuleSet {
         // The custom properties depend only on the set of the parent and on the rules that have some. Most elements of a page
         // share both (Tailwind puts 40 of them on `*`), so the set is made once for each pair. A `style=""` attribute may add some: no cache.
         let body_of = |i: u32| &self.bodies[self.entries[i as usize].body as usize];
-        let merge_key = inline.is_none().then(|| (parent.1, matched.iter().copied().filter(|&i| { let c = body_of(i).customs.get(); c.0 != c.1 }).collect::<Vec<u32>>()));
+        let merge_key = inline.is_none().then(|| (parent.custom(), matched.iter().copied().filter(|&i| { let c = body_of(i).customs.get(); c.0 != c.1 }).collect::<Vec<u32>>()));
         let merged = merge_key.as_ref().and_then(|k| cx.merges.borrow().get(k).copied());
         // The custom properties of the `style=""` attribute. They live until the end of the function, because `own` points into them.
         let mut inline_customs = Vec::new();
@@ -2441,12 +2505,12 @@ impl RuleSet {
         // The custom properties: the ones of the parent, and the ones of this element. Most elements set none, and share the set of the parent.
         let custom = if let Some(m) = merged {
             m
-        } else if own.is_empty() && !cx.customs.borrow().blocks_sharing(parent.1) {
-            parent.1
+        } else if own.is_empty() && !cx.customs.borrow().blocks_sharing(parent.custom()) {
+            parent.custom()
         } else {
             let mut sets = cx.customs.borrow_mut();
             let own: Vec<(u32, &str)> = own.iter().map(|o| (sets.name(o.0), o.2)).collect();
-            sets.merge(parent.1, &own)
+            sets.merge(parent.custom(), &own)
         };
         if let Some(k) = merge_key
             && merged.is_none()
@@ -2495,8 +2559,12 @@ impl RuleSet {
         if cx.zoom.get() != (1.0, 1.0) {
             cx.zoom_winners(&mut winners, &mut set, parent);
         }
+        let display = &mut winners[Property::Display as usize];
+        if *display == Some(Value::Keyword(Keyword::Inline)) && self.is_atomic(matched) {
+            *display = Some(Value::Keyword(Keyword::InlineBlock));
+        }
         let mut style = compute(&winners, set, parent, cx);
-        style.1 = custom;
+        style.1 |= custom;
         // 1: a rule or the attribute has a picture declaration, and `style_of` asks `picture_pass` for the set. The style is not borrowed here.
         style.2 = u32::from(pictures != 0 || inline_core < inline_decls.len());
         // A logical property of the inline axis (`margin-inline-start`) is its physical property for `ltr`, so the first pass is the same
@@ -2516,7 +2584,7 @@ impl RuleSet {
     fn picture_pass<const PENDING: bool>(&self, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>), style: &mut ComputedStyle, parent: &ComputedStyle, cx: &Cx<'_>, input: Option<&[InputDeclaration]>) {
         #[cfg(test)]
         PICTURE_PASSES.with(|n| n.set(n.get() + 1));
-        let custom = style.1;
+        let custom = style.custom();
         let mut winners = [None::<Value>; Property::COUNT - Property::CORE];
         let mut keys = [0u128; Property::COUNT - Property::CORE];
         let rtl = style.get(Property::Direction) == Value::Keyword(Keyword::Rtl);
@@ -2887,14 +2955,23 @@ struct Computed {
 }
 
 impl Cx<'_> {
+    /// `ex`, `ch` and `lh` are the ones of `style` from now on.
+    #[cold]
+    #[inline(never)]
+    fn set_font_units(&self, style: &ComputedStyle) {
+        let (w, h, cw, ch, ..) = self.view.get();
+        let (ex, zero, lh) = crate::values::FONT_UNITS_OF.get()(style);
+        self.view.set((w, h, cw, ch, ex, zero, lh));
+    }
+
     /// The next style is the one of `el`.
     #[inline(always)]
     fn enter(&self, doc: &Document, el: NodeId) {
         if doc.has_containers() {
             self.boxed.set(true);
-            let (w, h, ..) = self.view.get();
+            let (w, h, _, _, ex, zero, lh) = self.view.get();
             let (cw, ch) = crate::container::units(doc, el, (w, h));
-            self.view.set((w, h, cw, ch));
+            self.view.set((w, h, cw, ch, ex, zero, lh));
         }
     }
 
@@ -3283,7 +3360,7 @@ impl Styles {
 
     /// The custom properties of a style, sorted by name, with their text: `--gap`, `8px`.
     pub fn custom_properties(&self, style: &ComputedStyle) -> Vec<(&str, &str)> {
-        self.customs.pairs(style.1)
+        self.customs.pairs(style.custom())
     }
 
     /// The pixels and the percent of a `Length::Calc` of a computed style: `calc(px + percent of something)`.
@@ -3588,13 +3665,23 @@ fn show(v: Value, calcs: &[[f32; 2]], grids: &[Grid]) -> String {
 }
 
 /// The style of one element: one value for each property before `Property::CORE`, in the order of `Property::ALL`, the number of its set
-/// of custom properties, and the number of its set of picture values (0: all at the starting value, nearly every element).
+/// of custom properties (with `ABSOLUTE` and `WORD` in the top bits), and the number of its set of picture values (0: all at the starting value, nearly every element).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle(pub(crate) [Value; Property::CORE], u32, u32);
 
 const _: () = assert!(std::mem::size_of::<ComputedStyle>() == 8 * Property::CORE + 8, "a style gets one `u32` for the picture set and no more");
 
+/// What a font size comes from, here or in the ancestor that set it: a length such as `px`, which `monospace` does not change, or a word
+/// (`medium`), which has another size for `monospace`. With no bit it is a multiple of an initial size (`em`, `%`).
+const ABSOLUTE: u32 = 1 << 31;
+const WORD: u32 = 1 << 30;
+
 impl ComputedStyle {
+    /// The number of the set of custom properties.
+    fn custom(&self) -> u32 {
+        self.1 & !(ABSOLUTE | WORD)
+    }
+
     /// The style of an element that has no rule at all, and whose parent has none.
     pub fn initial() -> ComputedStyle {
         let mut values = [Value::Initial; Property::CORE];
@@ -3890,7 +3977,7 @@ pub fn initial(p: Property) -> Value {
         BackgroundRepeat | MaskRepeat => Value::Keyword(K::Repeat),
         FontSize => px(16.0),
         FontWeight => Value::Number(400.0),
-        FontFamily => Value::Keyword(K::SansSerif),
+        FontFamily => crate::families::INITIAL,
         // `min-width: auto` is 0, except on a flex item: there it is the "automatic minimum size" (`flex.rs`).
         Width | Height | MinWidth | MinHeight | Top | Right | Bottom | Left | AspectRatio | Clip => Value::Keyword(K::Auto),
         Position => Value::Keyword(K::Static),
@@ -3973,6 +4060,53 @@ fn font_size_math(i: u32, parent_size: f32, cx: &Cx<'_>) -> f32 {
     cx.expr(i).eval(&|l: &Linear| l.to_px(parent_size, cx.root_font_size, cx.view.get()) + l.pct() * parent_size / 100.0)
 }
 
+/// The sizes of the words, and the ones for `monospace` (Blink, `FontSizeFunctions`, for the initial sizes 16 and 13).
+const SIZE_WORDS: [(Keyword, f32, f32); 8] = [
+    (Keyword::XxSmall, 9.0, 9.0),
+    (Keyword::XSmall, 10.0, 10.0),
+    (Keyword::Small, 13.0, 12.0),
+    (Keyword::Medium, 16.0, 13.0),
+    (Keyword::Large, 18.0, 16.0),
+    (Keyword::XLarge, 24.0, 20.0),
+    (Keyword::XxLarge, 32.0, 26.0),
+    (Keyword::XxxLarge, 48.0, 39.0),
+];
+
+/// `ABSOLUTE`, `WORD` or 0 for a font size.
+fn size_kind(v: Value, parent: u32) -> u32 {
+    match v {
+        Value::Inherit | Value::Unset => parent & (ABSOLUTE | WORD),
+        Value::Length(Length::Em(_) | Length::Percent(_)) | Value::Keyword(Keyword::Larger | Keyword::Smaller) => parent & ABSOLUTE,
+        Value::Initial | Value::Keyword(_) => WORD,
+        _ => ABSOLUTE,
+    }
+}
+
+/// The initial size of the font is 16 px, and 13 px for `monospace`. An element that goes from one kind to the other has its size scaled by
+/// the two, as in Chrome (`FontBuilder::CheckForGenericFamilyChange`). `monospace` is a kind only when it is the whole list. `fs` is the size
+/// with no look at the family.
+#[cold]
+fn size_for_family(fs: f32, kind: u32, size: Option<Value>, family: Option<Value>, parent: Value) -> f32 {
+    let mono = |v| matches!(v, Value::Keyword(Keyword::Monospace));
+    let own = mono(match family {
+        None | Some(Value::Inherit | Value::Unset) => parent,
+        Some(v) => v,
+    });
+    // `font_size` gives the size of a word for the other families. An inherited size is the one for the family of the parent.
+    let word = matches!(size, Some(Value::Initial | Value::Keyword(_))) && kind == WORD;
+    let from = mono(parent) && !word;
+    if own == from {
+        return fs;
+    }
+    let same = |w: &&(Keyword, f32, f32)| (if from { w.2 } else { w.1 }) == fs;
+    match SIZE_WORDS.iter().find(same).filter(|_| kind == WORD) {
+        Some(w) if own => w.2,
+        Some(w) => w.1,
+        None if own => fs * 13.0 / 16.0,
+        None => fs * 16.0 / 13.0,
+    }
+}
+
 /// The font size of the element, in pixels. It is first, because `em` in the other properties needs it.
 fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
     match winner {
@@ -3980,6 +4114,7 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
         Some(Value::Initial) => 16.0,
         Some(Value::Keyword(Keyword::Larger)) => parent_size * 1.2,
         Some(Value::Keyword(Keyword::Smaller)) => parent_size / 1.2,
+        Some(Value::Keyword(k)) => SIZE_WORDS.iter().find(|w| w.0 == k).map_or(parent_size, |w| w.1),
         // `em` and `%` in `font-size` mean the font size of the parent. Not of this element: it would go in a circle.
         Some(Value::Length(Length::Em(x))) => x * parent_size,
         Some(Value::Length(Length::Percent(x))) => x * parent_size / 100.0,
@@ -3997,7 +4132,7 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
 
 /// A length in pixels, for a length that is not a percent. `em` is a multiple of `font_size`.
 fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
-    let (w, h, cw, ch) = cx.view.get();
+    let (w, h, cw, ch, ex, zero, lh) = cx.view.get();
     match l {
         Length::Px(x) => x,
         Length::Em(x) => x * font_size,
@@ -4010,6 +4145,9 @@ fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
         Length::Cqh(x) => x * ch / 100.0,
         Length::Cqmin(x) => x * cw.min(ch) / 100.0,
         Length::Cqmax(x) => x * cw.max(ch) / 100.0,
+        Length::Ex(x) => x * ex * font_size,
+        Length::Ch(x) => x * zero * font_size,
+        Length::Lh(x) => x * lh * font_size,
         Length::Percent(x) => x,
         // Callers keep a percent as a percent, and they do the `calc()` themselves. This is not reached for them.
         Length::Calc(_) => 0.0,
@@ -4044,11 +4182,42 @@ fn cascade_key(cx: &Cx<'_>, important: bool, origin: Origin, ctx: u8, layer: Opt
         rank << 98 | tree << 96 | u128::from(layer) << 64 | u128::from(specificity) << 32 | u128::from(order)
 }
 
+/// A style with only the font and the line height of the element: `ex`, `ch` and `lh` of its other properties mean them.
+#[cold]
+#[inline(never)]
+fn own_font(winners: &[Option<Value>; Property::CORE], parent: &ComputedStyle, fs: f32, cx: &Cx<'_>) -> ComputedStyle {
+    let mut out = parent.clone();
+    out.0[Property::FontSize as usize] = Value::Length(Length::Px(fs));
+    for p in [Property::FontFamily, Property::FontWeight, Property::FontStyle, Property::LineHeight] {
+        let v = match winners[p as usize] {
+            None | Some(Value::Inherit | Value::Unset) => continue,
+            Some(Value::Initial) => initial(p),
+            Some(v) => v,
+        };
+        out.0[p as usize] = resolve(p, v, &out.0, parent, fs, cx);
+    }
+    out
+}
+
 /// Make the computed style from the winning declarations and the style of the parent.
 #[inline(always)]
 fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &ComputedStyle, cx: &Cx<'_>) -> ComputedStyle {
     use Property::*;
-    let fs = font_size(winners[FontSize as usize], parent.px(FontSize), cx);
+    let font_units = crate::values::FONT_UNITS.get();
+    if font_units {
+        cx.set_font_units(parent);
+    }
+    let mut fs = font_size(winners[FontSize as usize], parent.px(FontSize), cx);
+    let kind = match winners[FontSize as usize] {
+        None => parent.1 & (ABSOLUTE | WORD),
+        Some(v) => size_kind(v, parent.1),
+    };
+    if kind != ABSOLUTE && (winners[FontFamily as usize].is_some() || winners[FontSize as usize].is_some()) {
+        fs = size_for_family(fs, kind, winners[FontSize as usize], winners[FontFamily as usize], parent.0[FontFamily as usize]);
+    }
+    if font_units {
+        cx.set_font_units(&own_font(winners, parent, fs, cx));
+    }
     // A property with no winner keeps the initial value, or the one of the parent: only the others need a look.
     let mut out = *start();
     let mut inherit = INHERITED;
@@ -4112,7 +4281,7 @@ fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &Co
             };
         }
     }
-    ComputedStyle(out, 0, 0)
+    ComputedStyle(out, kind, 0)
 }
 
 /// A `min()`, `max()` or `clamp()`: the units now, the percent at layout time (unless the property takes the percent now).
@@ -4157,6 +4326,10 @@ fn resolve(p: Property, v: Value, out: &[Value; Property::CORE], parent: &Comput
             let mut grid = cx.declared_grid(i);
             grid.map_lengths(&mut |l| match l {
                 Length::Percent(_) => l,
+                Length::Calc(i) => calc::compute_declared(i, &|l| {
+                    let l = zoom::sum(l, cx.zoom.get().0, 1.0);
+                    [l.to_px(fs, cx.root_font_size, cx.view.get()), l.pct()]
+                }),
                 l => Length::Px(length_to_px(zoom::scaled(l, cx.zoom.get().0), fs, cx)),
             });
             Value::Grid(cx.grids.borrow_mut().keep(grid))

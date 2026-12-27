@@ -79,7 +79,6 @@ fn what_we_cannot_draw_is_none() {
         "linear-gradient(red min(10px, 5%), blue)",
         "radial-gradient(circle 10%, red, blue)",
         "conic-gradient(red 10px, blue)",
-        "-webkit-linear-gradient(top, red, blue)",
         "image-set(a.png 1x)",
         "linear-gradient(red, rgb(1, 2), blue)",
     ] {

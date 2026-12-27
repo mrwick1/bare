@@ -19,6 +19,8 @@ mod browser_idb;
 pub mod profile;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
+mod font_answers;
+pub mod sysfonts;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
@@ -63,6 +65,8 @@ mod shell_draw;
 mod shell_chrome;
 mod images;
 pub mod fonts;
+#[cfg(test)]
+mod fonts_api_tests;
 #[cfg(test)]
 mod fonts_decode_tests;
 #[cfg(test)]
@@ -164,6 +168,8 @@ mod browser_form_tests;
 mod browser_form_names_tests;
 #[cfg(test)]
 mod browser_focus_tests;
+#[cfg(test)]
+mod browser_focus_scroller_tests;
 mod browser_namespace;
 mod browser_attr;
 mod browser_nodecmp;
@@ -555,7 +561,7 @@ mod browser_scoped_tests;
 mod browser_face;
 mod browser_geom;
 mod browser_basics;
-mod browser_fontface; mod browser_fonts;
+mod browser_fontface; mod browser_fonts; mod fonts_link;
 #[cfg(test)] mod browser_fonts_tests;
 mod browser_matrix;
 #[cfg(test)]
@@ -594,6 +600,10 @@ pub use browser_media::SOUND as MEDIA_SOUND;
 mod browser_img;
 #[cfg(test)]
 mod browser_img_tests;
+#[cfg(test)]
+mod browser_img_added_tests;
+#[cfg(test)]
+mod browser_base_tests;
 #[cfg(test)]
 mod images_blob_url_tests;
 #[cfg(test)]
@@ -636,6 +646,8 @@ mod browser_baseline_tests;
 mod browser_valign_tests;
 #[cfg(test)]
 mod browser_aspect_tests;
+#[cfg(test)]
+mod browser_ratio_text_tests;
 #[cfg(test)]
 mod browser_ratio_width_tests;
 #[cfg(test)]
@@ -680,6 +692,10 @@ mod browser_resize_device_box_tests;
 #[cfg(test)]
 mod browser_geometry_tests;
 #[cfg(test)]
+mod browser_used_shared_tests;
+#[cfg(test)]
+mod browser_used_font_tests;
+#[cfg(test)]
 mod browser_geom_tests;
 #[cfg(test)]
 mod browser_computed_tests;
@@ -699,6 +715,8 @@ mod browser_computed_line_clamp_tests;
 mod browser_rects_turn_tests;
 #[cfg(test)]
 mod browser_rects_warp_tests;
+#[cfg(test)]
+mod browser_rects_index_tests;
 #[cfg(test)]
 mod browser_computed_transform_origin_tests;
 #[cfg(test)]
@@ -741,6 +759,8 @@ mod browser_cssom_owned_tests;
 mod browser_domparser_move_tests;
 #[cfg(test)]
 mod browser_domparser_xhtml_tests;
+#[cfg(test)]
+mod browser_domparser_xml_tests;
 #[cfg(test)]
 mod browser_notification_tests;
 #[cfg(test)]
