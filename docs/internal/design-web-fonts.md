@@ -2,7 +2,9 @@
 
 Status: approved (2026-12-26), with full text shaping (S2). The method is chosen: `harfrust` and a table path for Latin ([progress/2026-12-26-font-shaping-method.md](progress/2026-12-26-font-shaping-method.md)). The owner asked for the method with the lowest memory and the best performance. Beta reports OFS-61, OFS-71 and OFS-140 asked for this.
 
-This design changes the "Fonts" decision in [decisions.md](decisions.md#fonts). That decision says: there is no `@font-face`, and `getComputedStyle(x).fontFamily` gives a generic family only. The rule "no system font is read, and the pixels do not depend on the machine" stays. A web font comes from the page, not from the machine.
+Build status (2026-12-27): steps 1 to 4 are on main. Steps 5 and 6 are built on branch `feat/document-fonts`. Step 5 (`document.fonts` and `FontFace`) is in [progress/2026-12-27-document-fonts.md](progress/2026-12-27-document-fonts.md). Step 6 changed `decisions.md` (Malayalam is shaped with `harfrust`) and `rendering.md`. The offstage skill text is not in this repository and is not changed here.
+
+This design changes the "Fonts" decision in [decisions.md](decisions.md#fonts). That decision says: there is no `@font-face`, and `getComputedStyle(x).fontFamily` gives a generic family only. On 2026-12-27 the owner also ended the rule "no system font is read": see [Installed fonts](#installed-fonts).
 
 ## Scope
 
@@ -16,7 +18,6 @@ In scope:
 
 Out of scope (each stays as it is today):
 
-- `local()` sources. No system font is read, so a `local()` source always fails and the next source is tried.
 - Color fonts (`COLR`, `CBDT`, `sbix`, `SVG `). The outline glyph is drawn, or the glyph is missing.
 - `font-feature-settings`, `font-variation-settings` with axes other than the four above, `font-variant-*`, `font-palette`, `font-synthesis`. Synthetic bold and italic are not drawn.
 - Canvas 2D `ctx.font` with a web font. Canvas keeps the built-in faces.
@@ -175,6 +176,18 @@ FaceTables {                       // one for each (font file), built once, shar
 - `document.fonts.ready` resolves when no face is loading after a layout. `check(font, text)` returns false when a matching face is not loaded. `load(font, text)` loads the matching faces.
 - `new FontFace(family, buffer)` decodes the bytes at once. The face takes part in matching after `document.fonts.add()`.
 - The JavaScript stays lazy: the source runs only after a font API name is read, as today.
+
+## Installed fonts
+
+Built on 2026-12-27. An installed font is one more kind of face on the chains of section 4, not a second font path.
+
+- The host answers two questions (`bare_layout::web::System`, built by `bare::sysfonts`): the face for a family name, and a face that has a letter. `fontconfig` gives the answers, with the questions that Chrome asks. The answers and the tables stay for the life of the process, so all pages share them.
+- A name in a list that no `@font-face` rule has becomes an `Installed` entry of the chain. The host is asked when a letter first gets to the entry. A file is mapped, not read, so only the pages of the file that are used take memory.
+- A generic name stands for the name that Chrome takes: `serif` is Times New Roman, `sans-serif` is Arial, `monospace` is Monospace, `system-ui` is the default font of `fontconfig`. The other ones have no font, and the next name has its turn. Each chain ends with Times New Roman.
+- `local()` takes the font with that full name or PostScript name.
+- Speed: with installed fonts, every text goes through a chain. `Face::of` finds the chain of a style in a small table of the last answers. A chain knows the instance that draws all of printable ASCII, so an ASCII word needs no look at each letter.
+
+Two other designs were not taken. A list of all installed fonts that we read and match ourselves needs no library, but it must repeat the configuration rules of `fontconfig`, and one wrong rule changes all text of a page. A helper process as in Chrome keeps the library out of the page process, but one more process costs more memory than the library.
 
 ## Cost
 

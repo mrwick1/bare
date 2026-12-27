@@ -26,7 +26,7 @@
 //! Comments compare Rust with JavaScript, because you know JS.
 
 use crate::advances;
-use crate::font::{self, Face, Units};
+use crate::font::{self, Face, Metrics, Units};
 use bare_css::cascade::ComputedStyle;
 use bare_css::values::{Keyword, Property, Value};
 use icu_segmenter::{LineSegmenter, options::LineBreakOptions};
@@ -379,18 +379,24 @@ impl Pieces<'_> {
         match self.transform {
             Transform::None => crate::web::width_in(chain, self.text, start..end),
             Transform::Small | Transform::AllSmall => word.chars().map(|c| small_width(face, c, self.transform)).sum(),
+            // Shaped as the letters that paint draws, so with their kerning, and with the spaces next to the word.
             t => {
+                let bytes = self.text.as_bytes();
+                let mut shown = String::with_capacity(word.len() + 2);
+                shown.extend((start > 0 && bytes[start - 1] == b' ').then_some(' '));
+                let from = shown.len();
                 let mut chars = word.chars();
-                let first = match (t, self.flow.after_space) {
-                    (Transform::Upper, _) | (Transform::Capitalize, true) => chars.next().map_or(0, |c| c.to_uppercase().fold(0, |s: Units, u| s + font::width_of(face, u))),
-                    _ => 0,
-                };
-                let rest: Units = match t {
-                    Transform::Upper => chars.map(|c| c.to_uppercase().fold(0, |s: Units, u| s + font::width_of(face, u))).sum(),
-                    Transform::Lower => chars.map(|c| c.to_lowercase().fold(0, |s: Units, l| s + font::width_of(face, l))).sum(),
-                    _ => font::width(face, chars.as_str()),
-                };
-                first.saturating_add(rest)
+                if t == Transform::Capitalize && self.flow.after_space {
+                    shown.extend(chars.next().into_iter().flat_map(char::to_uppercase));
+                }
+                match t {
+                    Transform::Upper => shown.extend(chars.flat_map(char::to_uppercase)),
+                    Transform::Lower => shown.extend(chars.flat_map(char::to_lowercase)),
+                    _ => shown.push_str(chars.as_str()),
+                }
+                let to = shown.len();
+                shown.extend((bytes.get(end) == Some(&b' ')).then_some(' '));
+                crate::web::width_in(chain, &shown, from..to)
             }
         }
     }
@@ -415,7 +421,14 @@ impl Pieces<'_> {
             }
         };
         self.pos = end;
-        let width = if ascii && self.plain { sum.min(Units::MAX as u64) as Units } else { self.width(start, end) };
+        let mut width = if ascii && self.plain { sum.min(Units::MAX as u64) as Units } else { self.width(start, end) };
+        if part && let Some(chain) = self.face.chain() {
+            // The rest of the word is most often on the same line: the two parts are kerned.
+            let at = |c: Option<char>| c.and_then(|c| one(c, self.ws, self.transform, false));
+            if let (Some(a), Some(b)) = (at(self.text[start..end].chars().next_back()), at(self.text[end..].chars().next())) {
+                width = width.saturating_add_signed(crate::web::kerning(chain, a, b));
+            }
+        }
         self.flow.after_space = false;
         let (start, end) = (start as u32, end as u32);
         if part { Piece::Part { start, end, width } } else { Piece::Word { start, end, width } }
@@ -476,6 +489,67 @@ impl Pieces<'_> {
             _ => font::width(face, chars.as_str()),
         };
         first.saturating_add(rest)
+    }
+}
+
+/// The last letter of the text so far and its web font, while the next text can touch it: the two are kerned as in one text (`y</a>,`). Chrome
+/// shapes the text of a paragraph at once, and stops only where the font changes or an edge of a box comes between.
+#[derive(Default)]
+pub struct Joint(Option<(u16, char)>);
+
+impl Joint {
+    /// The kerning in pixels before `text`, which comes next, and if it belongs to a space.
+    #[inline]
+    pub fn before(&self, text: &str, m: &Metrics, ws: WhiteSpace, transform: Transform, flow: &Flow) -> Option<(f32, bool)> {
+        let (chain, last) = self.0?;
+        if m.face.chain() != Some(chain) {
+            return None;
+        }
+        self.kern(chain, last, text, m, ws, transform, flow)
+    }
+
+    #[inline(never)]
+    fn kern(&self, chain: u16, last: char, text: &str, m: &Metrics, ws: WhiteSpace, transform: Transform, flow: &Flow) -> Option<(f32, bool)> {
+        let skip = ws.collapse && flow.after_space;
+        let first = text.chars().find(|c| !(skip && matches!(c, ' ' | '\t' | '\n')))?;
+        let first = one(first, ws, transform, flow.after_space)?;
+        let kern = crate::web::kerning(chain, last, first);
+        (kern != 0).then(|| (if kern < 0 { -m.px(-kern as Units) } else { m.px(kern as Units) }, last == ' '))
+    }
+
+    /// `text` is the last text now.
+    #[inline]
+    pub fn after(&mut self, text: &str, m: &Metrics, ws: WhiteSpace, transform: Transform, flow: &Flow) {
+        let Some(chain) = m.face.chain() else {
+            self.0 = None;
+            return;
+        };
+        // Only spaces, after a space or at the start: they are not shown, so the text before is still the last one.
+        if ws.collapse && self.0.is_none_or(|l| l.1 == ' ') && text.bytes().all(is_space) {
+            return;
+        }
+        self.0 = text.chars().next_back().and_then(|c| one(c, ws, transform, false)).filter(|&c| c != ' ' || flow.after_space || !ws.collapse).map(|c| (chain, c));
+    }
+
+    /// An edge or a box comes between.
+    #[inline]
+    pub fn cut(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// The letter that `c` shows as, or `None` when that is not one letter of the font.
+fn one(c: char, ws: WhiteSpace, transform: Transform, word_start: bool) -> Option<char> {
+    if matches!(c, ' ' | '\t' | '\n') {
+        return (c == ' ' || ws.collapse && !ws.newlines).then_some(' ');
+    }
+    match transform {
+        Transform::None => Some(c),
+        Transform::Upper => c.to_uppercase().next(),
+        Transform::Lower => c.to_lowercase().next(),
+        Transform::Capitalize if word_start => c.to_uppercase().next(),
+        Transform::Capitalize => Some(c),
+        Transform::Small | Transform::AllSmall => None,
     }
 }
 

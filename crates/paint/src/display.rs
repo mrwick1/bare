@@ -347,22 +347,52 @@ impl DisplayList {
             self.background = crate::canvas::blend(argb(canvas), 0xffff_ffff, canvas.a as u32);
         }
         let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
+        let mut contained = false;
         for style in styles.each() {
             page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || moved(style) || unit(styles, style);
             page.layers |= style.has(groups::BOX | groups::TEXT);
             page.vertical |= style.has(groups::LAYOUT);
+            contained |= style.has(groups::LAYOUT) && bare_layout::columns::cuts(styles, style);
             page.deco |= style.get(Property::TextDecoration) != Value::Keyword(Keyword::None);
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
         if doc.has_foreign() {
             page.used = styles.groups();
         }
-        let mut b = Builder { tree, doc, frags: &layout.fragments, lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext, ink: None, deco: (None, Vec::new()), outlines: Vec::new() };
+        let whole = if contained || !layout.slides.is_empty() { whole_places(styles, layout, contained) } else { None };
+        let mut b = Builder { tree, doc, frags: whole.as_deref().unwrap_or(&layout.fragments), lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext, ink: None, deco: (None, Vec::new()), outlines: Vec::new() };
         if b.page.layers {
             b.canvas_picture(root);
         }
         b.context(0);
     }
+}
+
+/// The fragments for paint on a page where a box starts its content on a whole pixel, as in Chrome: a box with paint containment, and a
+/// box that a transform moves by a part of a pixel. The fraction of the place of the box goes away. The move stays in x, and in y it goes to
+/// the nearest pixel, because text stands on a whole pixel before the move and after it. `None`: no fragment moves.
+#[cold]
+fn whole_places(styles: &Styles, layout: &Layout, contained: bool) -> Option<Vec<Fragment>> {
+    let mut out: Option<Vec<Fragment>> = None;
+    let mut slides = layout.slides.iter().peekable();
+    for (i, f) in layout.fragments.iter().enumerate() {
+        let slide = slides.next_if(|s| s.frag as usize == i);
+        let cuts = || contained && f.kind == FragmentKind::Box && styles.style(f.node).is_some_and(|s| s.has(groups::LAYOUT) && s.get(Property::Display) != Value::Keyword(Keyword::Inline) && bare_layout::columns::cuts(styles, s));
+        if slide.is_none() && !cuts() {
+            continue;
+        }
+        let (x, y) = slide.map_or((0.0, 0.0), |s| (s.dx, s.dy));
+        // A box inside another one has moved with it.
+        let at = out.as_ref().map_or(f.rect, |o| o[i].rect);
+        let (dx, dy) = ((at.x - x).round() + x - at.x, (at.y - y).round() + (y + 0.5).floor() - at.y);
+        if (dx, dy) != (0.0, 0.0) {
+            for g in &mut out.get_or_insert_with(|| layout.fragments.clone())[i..f.end as usize] {
+                g.rect.x += dx;
+                g.rect.y += dy;
+            }
+        }
+    }
+    out
 }
 
 /// No bounds: a box that moves with the window or with scrolling, and the boxes around it.
@@ -485,7 +515,13 @@ struct Builder<'a> {
 /// fragments is not the order of the tree, and a later relative box would be under an earlier absolute one. CSS 2.1, Appendix E,
 /// says that positioned boxes with `z-index` auto or 0 paint in tree order. The key of a box is the path of child numbers from the top.
 pub(crate) fn tree_order<T>(doc: &Document, tree: &Tree, frags: &[Fragment], v: &mut [T], frag: impl Fn(&T) -> usize) {
-    if v.len() < 2 || !v.iter().any(|t| tree.kind(frags[frag(t)].node) == Kind::OutOfFlow) {
+    if v.len() < 2 {
+        return;
+    }
+    // A flex item can add its positioned children after a later sibling. For in-flow boxes the
+    // fragment order already accounts for the order of the flex items.
+    if !v.iter().any(|t| tree.kind(frags[frag(t)].node) == Kind::OutOfFlow) {
+        v.sort_unstable_by_key(frag);
         return;
     }
     v.sort_by_cached_key(|t| {
@@ -712,7 +748,8 @@ impl<'a> Builder<'a> {
         }
         let f = self.frags[i];
         let style = self.tree.style(f.node);
-        let sc = i == 0 || self.stack(&f, style).is_some();
+        // A fixed box is always a stacking context: what is in it does not go up to a box that clips around it.
+        let sc = i == 0 || self.stack(&f, style).is_some() || style.get(Property::Position) == Value::Keyword(Keyword::Fixed);
         // `clip: rect()` with no area on an absolute or fixed box: nothing of the box paints (the hiding of screen reader text).
         if i > 0 && matches!(style.get(Property::Clip), Value::Keyword(Keyword::None)) && matches!(style.get(Property::Position), Value::Keyword(Keyword::Absolute | Keyword::Fixed)) {
             self.release(&mine);
@@ -928,13 +965,9 @@ impl<'a> Builder<'a> {
         }
         self.list.positioned.extend(mine);
         let end = self.list.positioned.len();
-        // A box that makes no stacking context (a float, or a positioned box with `z-index: auto`) does not hold its positioned
-        // descendants (with `z-index` auto or 0): they belong to the context of its nearest stacking ancestor, and paint there in
-        // tree order with its own, over an earlier positioned sibling such as a `::before` overlay (CSS 2.1, Appendix E, step 8).
-        // So this box leaves them in `positioned` for that ancestor to drain, as the ones with another `z-index` already wait in
-        // `hoist`. A box that clips or paints as one unit (an inline-block) keeps them: it draws its inside as a whole.
-        let unit = matches!(self.tree.kind(f.node), Kind::Atomic) || self.item(f.node);
-        let bubble = i > 0 && !sc && clip.is_none() && !unit;
+        // A flex or grid item with no stacking context passes its positioned descendants to the enclosing
+        // stacking context, just like a float (CSS Flexbox 4.3, CSS 2 Appendix E). Keep clips in place.
+        let bubble = i > 0 && !sc && clip.is_none() && self.tree.kind(f.node) != Kind::Atomic;
         if !bubble {
             tree_order(self.doc, &self.tree, self.frags, &mut self.list.positioned[positioned..end], |&j| j as usize);
             let mut k = positioned;
@@ -1198,10 +1231,15 @@ impl<'a> Builder<'a> {
     }
 
     /// The layer for the picture number `id` of the style, if it has arrived and has a size to draw.
-    fn box_layer(&self, set: Pictures, props: crate::layer::Props, id: f32, area: IRect, color: u32) -> Option<crate::layer::Layer> {
-        let bitmap = self.doc.css_image(id as u32)?.clone();
-        let (tile, origin, repeat) = crate::layer::geometry(&set, props, (bitmap.0, bitmap.1), area, true)?;
-        Some(crate::layer::Layer { bitmap, tile, origin, repeat, color })
+    /// It goes into the list as a layer in the box `b` of the fragment `f`, with the picture placed in `area`.
+    fn box_layer(&mut self, line: bool, f: &Fragment, set: Pictures, props: crate::layer::Props, id: f32, area: IRect, b: IRect, color: u32) {
+        let Some(bitmap) = self.doc.css_image(id as u32) else { return };
+        let bitmap = bitmap.clone();
+        let Some((tile, origin, repeat)) = crate::layer::geometry(&set, props, (bitmap.0, bitmap.1), area, true) else { return };
+        let one = crate::layer::single(&set, props, &bitmap, (area, loose(f, area)), (b, loose(f, b)));
+        let at = self.list.layers.len() as u32;
+        self.list.layers.push(crate::layer::Layer { bitmap, tile, origin, repeat, color, part: one.map(|o| o.1) });
+        self.push(line, Item::Layer { r: one.map_or(b, |o| o.0), at });
     }
 
     /// `mask-image`: the background color of the box, through the alpha of the picture. Gives `true` when the box has a mask: then the plain
@@ -1210,13 +1248,8 @@ impl<'a> Builder<'a> {
     #[inline(never)]
     fn mask(&mut self, f: &Fragment, set: Pictures, line: bool, b: IRect, bg: u32) -> bool {
         let Value::Number(id) = set.get(Property::MaskImage) else { return false };
-        if bg >> 24 != 0
-            && f.node != self.propagated
-            && let Some(layer) = self.box_layer(set, crate::layer::MASK, id, b, bg)
-        {
-            let at = self.list.layers.len() as u32;
-            self.list.layers.push(layer);
-            self.push(line, Item::Layer { r: b, at });
+        if bg >> 24 != 0 && f.node != self.propagated {
+            self.box_layer(line, f, set, crate::layer::MASK, id, b, b, bg);
         }
         true
     }
@@ -1225,19 +1258,16 @@ impl<'a> Builder<'a> {
     #[inline(never)]
     fn background_image(&mut self, f: &Fragment, set: Pictures, line: bool, b: IRect, style: &ComputedStyle, round: Option<Shape>) {
         let area = padding_box(f, style);
+        let b = in_view_of_border(style, b);
         let id = match set.get(Property::BackgroundImage) {
             Value::Number(id) => id,
             Value::Grid(i) => return self.gradient(line, i, set, style, b, area, round),
             _ => return,
         };
-        if let Some(layer) = self.box_layer(set, crate::layer::BACKGROUND, id, area, 0) {
-            let at = self.list.layers.len() as u32;
-            self.list.layers.push(layer);
-            let Some(s) = round else { return self.push(line, Item::Layer { r: b, at }) };
-            self.cut(line, s);
-            self.push(line, Item::Layer { r: b, at });
-            self.uncut(line, s);
-        }
+        let Some(s) = round else { return self.box_layer(line, f, set, crate::layer::BACKGROUND, id, area, b, 0) };
+        self.cut(line, s);
+        self.box_layer(line, f, set, crate::layer::BACKGROUND, id, area, b, 0);
+        self.uncut(line, s);
     }
 
     /// The gradient `Grid::Gradient` at `i`, painted in `b` with its tiles placed in `area`.
@@ -1279,13 +1309,7 @@ impl<'a> Builder<'a> {
         let area = padding_box(&f, root_style);
         match set.get(Property::BackgroundImage) {
             Value::Grid(i) => self.gradient(false, i, set, style, view, area, None),
-            Value::Number(id) => {
-                if let Some(layer) = self.box_layer(set, crate::layer::BACKGROUND, id, area, 0) {
-                    let at = self.list.layers.len() as u32;
-                    self.list.layers.push(layer);
-                    self.push(false, Item::Layer { r: view, at });
-                }
-            }
+            Value::Number(id) => self.box_layer(false, &f, set, crate::layer::BACKGROUND, id, area, view, 0),
             _ => {}
         }
     }
@@ -1590,7 +1614,7 @@ impl<'a> Builder<'a> {
         let (doc, styles, used, list) = (self.doc, self.tree.styles, self.page.used, &mut *self.list);
         list.items.push(Item::PushClip(b));
         let mut open = Vec::new();
-        crate::svg::draw(doc, styles, used, f.node, (b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32), &mut |shape| list.svg_shape(shape, b, &mut open));
+        crate::svg::draw(doc, styles, used, f.node, svg_drawn(f, style), &mut |shape| list.svg_shape(shape, b, &mut open));
         list.items.push(Item::PopClip);
     }
 
@@ -1745,9 +1769,10 @@ impl<'a> Builder<'a> {
             return;
         }
         let px = |p| style.px(p);
-        let (l, t) = (px(Property::BorderLeftWidth) + px(Property::PaddingLeft), px(Property::BorderTopWidth) + px(Property::PaddingTop));
-        let w = f.rect.w - l - px(Property::BorderRightWidth) - px(Property::PaddingRight);
-        let h = f.rect.h - t - px(Property::BorderBottomWidth) - px(Property::PaddingBottom);
+        let (top, right, bottom, left) = if c == Control::Select { controls::around(style) } else { (0.0, 0.0, 0.0, 0.0) };
+        let (l, t) = (px(Property::BorderLeftWidth) + px(Property::PaddingLeft) + left, px(Property::BorderTopWidth) + px(Property::PaddingTop) + top);
+        let w = f.rect.w - l - px(Property::BorderRightWidth) - px(Property::PaddingRight) - right;
+        let h = f.rect.h - t - px(Property::BorderBottomWidth) - px(Property::PaddingBottom) - bottom;
         let content = IRect { x0: snap(f.rect.x + l), y0: snap(f.rect.y + t), x1: snap(f.rect.x + l + w), y1: snap(f.rect.y + t + h) };
         if content.intersect(self.view).is_empty() {
             return;
@@ -1962,7 +1987,7 @@ impl<'a> Builder<'a> {
                 }
             };
             let at = self.list.layers.len() as u32;
-            self.list.layers.push(crate::layer::Layer { bitmap: b.clone(), tile: (b.0, b.1), origin: (x, y), repeat: (false, false), color: 0 });
+            self.list.layers.push(crate::layer::Layer { bitmap: b.clone(), tile: (b.0, b.1), origin: (x, y), repeat: (false, false), color: 0, part: None });
             return self.list.lines.push(Item::Layer { r: IRect { x0: x, y0: y, x1: x + w, y1: y + h }, at });
         }
         let Some((style, text)) = boxes::marker_of(&self.tree, f.node, number) else { return };
@@ -2096,10 +2121,10 @@ fn clamped(frags: &[Fragment], i: usize, b: IRect) -> Option<(usize, i32)> {
 
 /// `text-overflow: ellipsis`: cut the run at `from` in `text` so that it and a "…" fit in `room` pixels. Nothing stays when `room` is gone.
 fn ellipsize(text: &mut String, from: usize, (room, size, face): (f32, f32, Face)) {
-    let dots = font::width_of(face, '\u{2026}') as f32 * size / 1000.0;
+    let dots = font::width_of(face, '\u{2026}') as f32 * size / face.per_em();
     let (mut used, mut cut) = (0.0, from);
     for ((i, c), (_, w)) in text[from..].char_indices().zip(font::widths(face, &text[from..])) {
-        used += w as f32 * size / 1000.0;
+        used += w as f32 * size / face.per_em();
         if used > room - dots {
             break;
         }
@@ -2169,11 +2194,33 @@ fn border_box(f: &Fragment) -> IRect {
     IRect { x0: snap(f.rect.x), y0: snap(f.rect.y), x1: snap(f.rect.x + f.rect.w), y1: snap(f.rect.y + f.rect.h) }
 }
 
+/// The box `r` of the fragment `f`, before its edges go to whole pixels: `[x0, y0, x1, y1]`.
+fn loose(f: &Fragment, r: IRect) -> [f64; 4] {
+    let off = |edge: f32| f64::from(edge) - f64::from(snap(edge));
+    let g = &f.rect;
+    [f64::from(r.x0) + off(g.x), f64::from(r.y0) + off(g.y), f64::from(r.x1) + off(g.x + g.w), f64::from(r.y1) + off(g.y + g.h)]
+}
+
 /// The box inside the borders: what `overflow` clips to.
 fn padding_box(f: &Fragment, style: &ComputedStyle) -> IRect {
     let b = border_box(f);
     let w = |p| style.px(p).max(0.0).floor() as i32;
     IRect { x0: b.x0 + w(Property::BorderLeftWidth), y0: b.y0 + w(Property::BorderTopWidth), x1: b.x1 - w(Property::BorderRightWidth), y1: b.y1 - w(Property::BorderBottomWidth) }
+}
+
+/// The part of the border box `b` where a picture can show: not under a side of the border that hides all. Chrome draws no picture there, so
+/// a gradient that would repeat under the border only does not repeat.
+fn in_view_of_border(style: &ComputedStyle, b: IRect) -> IRect {
+    let w = |w, s, c| {
+        let open = matches!(style.get(s), Value::Keyword(Keyword::Dotted | Keyword::Dashed)) || style.color(c).a < 255;
+        if open { 0 } else { style.px(w).max(0.0).floor() as i32 }
+    };
+    IRect {
+        x0: b.x0 + w(Property::BorderLeftWidth, Property::BorderLeftStyle, Property::BorderLeftColor),
+        y0: b.y0 + w(Property::BorderTopWidth, Property::BorderTopStyle, Property::BorderTopColor),
+        x1: b.x1 - w(Property::BorderRightWidth, Property::BorderRightStyle, Property::BorderRightColor),
+        y1: b.y1 - w(Property::BorderBottomWidth, Property::BorderBottomStyle, Property::BorderBottomColor),
+    }
 }
 
 /// The box inside the borders and the padding: the content of a replaced box, such as an `<svg>`.
@@ -2182,10 +2229,18 @@ fn content_box(f: &Fragment, style: &ComputedStyle) -> IRect {
     IRect { x0: b.x0 + w(Property::PaddingLeft), y0: b.y0 + w(Property::PaddingTop), x1: b.x1 - w(Property::PaddingRight), y1: b.y1 - w(Property::PaddingBottom) }
 }
 
-/// The pixel box `(x, y, w, h)` where the `<svg>` of the fragment `f` draws: its content box (what `Builder::svg` gives `svg::draw`).
+/// The box `(x, y, w, h)` of the content of the `<svg>` of the fragment `f`, not rounded.
 pub fn svg_area(f: &Fragment, style: &ComputedStyle) -> (f32, f32, f32, f32) {
-    let b = content_box(f, style);
-    (b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+    let w = |line, pad| style.px(line).max(0.0) + style.px(pad).max(0.0);
+    let (left, top) = (w(Property::BorderLeftWidth, Property::PaddingLeft), w(Property::BorderTopWidth, Property::PaddingTop));
+    let (right, bottom) = (w(Property::BorderRightWidth, Property::PaddingRight), w(Property::BorderBottomWidth, Property::PaddingBottom));
+    (f.rect.x + left, f.rect.y + top, (f.rect.w - left - right).max(0.0), (f.rect.h - top - bottom).max(0.0))
+}
+
+/// `svg_area` where the `<svg>` is drawn: its box starts at a whole pixel, and keeps its size, as in Chrome.
+pub(crate) fn svg_drawn(f: &Fragment, style: &ComputedStyle) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = svg_area(f, style);
+    (x - f.rect.x + snap(f.rect.x) as f32, y - f.rect.y + snap(f.rect.y) as f32, w, h)
 }
 
 /// Has the control the look of the UA style sheet (border, background), so that Chrome draws it with its own theme? A style

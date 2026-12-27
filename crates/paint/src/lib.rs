@@ -12,13 +12,15 @@ mod analytic;
 #[cfg(test)]
 mod analytic_tests;
 pub mod bars;
+mod blur;
 pub mod canvas;
 #[cfg(test)]
-mod canvas_blur_tests;
+mod blur_lanes_tests;
 #[cfg(test)]
 mod canvas_radius_tests;
 pub mod display;
 pub mod effect;
+mod emoji;
 mod glyf;
 pub mod glyphs;
 pub mod gradient;
@@ -296,7 +298,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::Layer { r, at: k } => {
                 let l = &list.layers[k as usize];
                 let tile = (((l.tile.0 as f32 * s).round() as u32).max(1), ((l.tile.1 as f32 * s).round() as u32).max(1));
-                let l = layer::Layer { tile, origin: (px(l.origin.0, s), px(l.origin.1, s)), ..l.clone() };
+                let l = layer::Layer { tile, origin: (px(l.origin.0, s), px(l.origin.1, s)), part: l.part.map(|p| layer::Part { k: p.k.map(|k| k / f64::from(s)), ..p }), ..l.clone() };
                 canvas.draw_layer(at(r), clip, off, &l, st.scaled)
             }
             Item::Gradient { r, at: k } => {
@@ -532,7 +534,7 @@ fn letters<const SPACED: bool>(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: I
     if (baseline as f32 + size * 0.4) < clip.y0 as f32 || (baseline as f32 - size * 1.2) > clip.y1 as f32 {
         return;
     }
-    let px = font::lu(size) / 1000.0;
+    let px = font::cut(size) / 1000.0;
     let (mut units, mut extra): (Units, f32) = (0, 0.0);
     // The end of the Malayalam cluster that was drawn last: its other letters were drawn with it.
     let mut cluster = 0;
@@ -576,36 +578,35 @@ fn letters<const SPACED: bool>(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: I
     }
 }
 
-/// Draw a run of a style that names a web family. The run is cut where the face changes (`bare_layout::web::run_list`): a run of a web face is
-/// shaped again here, and drawn from its glyph list, with the kerning and the ligatures that layout measured. A run of the built-in face goes
-/// through `letters`. Only a run that reaches the clip is shaped.
-#[allow(clippy::too_many_arguments)]
-#[cold]
-fn web_text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (x, baseline): (f32, i32), size: f32, color: u32, chain: u16, spacing: (f32, f32), run: &str) {
+/// A part of a run of a style that names a web family (`web_parts`).
+enum WebPart<'t> {
+    /// Text of the built-in face.
+    Built(&'t str),
+    /// A glyph of an instance: the instance, the glyph, and its y in pixels.
+    Glyph(u16, u16, f32),
+}
+
+/// Give each part of the run to `f` with its x, until `f` gives false. The run is cut where the face changes (`bare_layout::web::run_list`): a
+/// run of a web face is shaped again here, with the kerning and the ligatures that layout measured.
+fn web_parts<'t>(chain: u16, run: &'t str, x: f32, size: f32, spacing: (f32, f32), mut f: impl FnMut(f32, WebPart<'t>) -> bool) {
     use bare_layout::web::{self, Pick};
-    if (baseline as f32 + size * 0.4) < clip.y0 as f32 || (baseline as f32 - size * 1.2) > clip.y1 as f32 {
-        return;
-    }
-    glyphs.web_faces();
-    let built = font::Face::web(chain).built_in();
     let (letter, word) = spacing;
+    let size = font::cut(size);
     let mut at = x;
     let mut shaped = Vec::new();
-    let was_slanted = glyphs.leaning();
     for (range, pick) in web::run_list(chain, run) {
-        if at > clip.x1 as f32 {
-            break;
-        }
         let part = &run[range.clone()];
-        let w = web::run_width(chain, run, range, pick) as f32 * size / 1000.0 + font::extra(part, spacing);
+        let w = web::run_width(chain, run, range, pick) as f32 * size / Face::web(chain).per_em() + font::extra(part, spacing);
         match pick {
-            Pick::Built => letters_from(canvas, glyphs, clip, at, baseline, size, color, built, spacing, part),
+            Pick::Built => {
+                if !f(at, WebPart::Built(part)) {
+                    return;
+                }
+            }
             Pick::Web(n) => {
                 shaped.clear();
-                let Some((upem, adjust, italic, bold)) = web::instance_of(n, |i, _| (i.tables.upem() as f32, i.adjust, i.synthetic_italic, i.synthetic_bold)) else { continue };
+                let Some((upem, adjust)) = web::instance_of(n, |i, _| (i.tables.upem() as f32, i.adjust)) else { continue };
                 if web::glyphs_of(n, part, &mut shaped) {
-                    glyphs.lean(was_slanted && italic);
-                    glyphs.embolden(bold);
                     let k = size * adjust / upem;
                     let (mut extra, mut last) = (0.0, usize::MAX);
                     for g in &shaped {
@@ -621,18 +622,52 @@ fn web_text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (x, baseline)
                                 extra += word;
                             }
                         }
-                        if c == ' ' || pen > clip.x1 as f32 {
-                            continue;
+                        if c != ' ' && !f(pen, WebPart::Glyph(n, g.id, g.y as f32 * k)) {
+                            return;
                         }
-                        glyph(canvas, glyphs, clip, (pen, baseline - (g.y as f32 * k).round() as i32), size, color, WEB + n, g.id);
                     }
-                    glyphs.lean(was_slanted);
-                    glyphs.embolden(false);
                 }
             }
         }
         at += w;
     }
+}
+
+/// Draw a run of a style that names a web family. A part of the built-in face goes through `letters`. Only a run that reaches the clip is shaped.
+#[allow(clippy::too_many_arguments)]
+#[cold]
+fn web_text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (x, baseline): (f32, i32), size: f32, color: u32, chain: u16, spacing: (f32, f32), run: &str) {
+    if (baseline as f32 + size * 0.4) < clip.y0 as f32 || (baseline as f32 - size * 1.2) > clip.y1 as f32 {
+        return;
+    }
+    glyphs.web_faces();
+    let built = Face::web(chain).built_in();
+    let was_slanted = glyphs.leaning();
+    let mut now = None;
+    web_parts(chain, run, x, size, spacing, |at, part| {
+        // The glyphs come from left to right.
+        if at > clip.x1 as f32 {
+            return false;
+        }
+        match part {
+            WebPart::Built(part) => {
+                (now, _) = (None, (glyphs.lean(was_slanted), glyphs.embolden(false)));
+                letters_from(canvas, glyphs, clip, at, baseline, size, color, built, spacing, part);
+            }
+            WebPart::Glyph(n, id, y) => {
+                if now != Some(n) {
+                    now = Some(n);
+                    let (italic, bold) = bare_layout::web::instance_of(n, |i, _| (i.synthetic_italic, i.synthetic_bold)).unwrap_or_default();
+                    glyphs.lean(was_slanted && italic);
+                    glyphs.embolden(bold);
+                }
+                glyph(canvas, glyphs, clip, (at, baseline - y.round() as i32), size, color, WEB + n, id);
+            }
+        }
+        true
+    });
+    glyphs.lean(was_slanted);
+    glyphs.embolden(false);
 }
 
 /// `text` for a run of a built-in face that starts at `x`.
@@ -654,6 +689,8 @@ fn glyph(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (at, baseline): 
     let e = glyphs.get(face_id, id, size, ((at - whole) * SUBPIXELS) as u8);
     if e.w > 0 {
         canvas.mask((whole as i32 + e.left as i32, baseline + e.top as i32), (e.w as usize, e.h as usize), glyphs.mask(e), color, clip);
+    } else if e.h > 0 {
+        canvas.color_glyph((whole as i32, baseline), glyphs.picture(e), color >> 24, clip);
     }
 }
 
