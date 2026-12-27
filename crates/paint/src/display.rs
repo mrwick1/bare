@@ -485,7 +485,13 @@ struct Builder<'a> {
 /// fragments is not the order of the tree, and a later relative box would be under an earlier absolute one. CSS 2.1, Appendix E,
 /// says that positioned boxes with `z-index` auto or 0 paint in tree order. The key of a box is the path of child numbers from the top.
 pub(crate) fn tree_order<T>(doc: &Document, tree: &Tree, frags: &[Fragment], v: &mut [T], frag: impl Fn(&T) -> usize) {
-    if v.len() < 2 || !v.iter().any(|t| tree.kind(frags[frag(t)].node) == Kind::OutOfFlow) {
+    if v.len() < 2 {
+        return;
+    }
+    // A flex item can add its positioned children after a later sibling. For in-flow boxes the
+    // fragment order already accounts for the order of the flex items.
+    if !v.iter().any(|t| tree.kind(frags[frag(t)].node) == Kind::OutOfFlow) {
+        v.sort_unstable_by_key(frag);
         return;
     }
     v.sort_by_cached_key(|t| {
@@ -928,13 +934,9 @@ impl<'a> Builder<'a> {
         }
         self.list.positioned.extend(mine);
         let end = self.list.positioned.len();
-        // A box that makes no stacking context (a float, or a positioned box with `z-index: auto`) does not hold its positioned
-        // descendants (with `z-index` auto or 0): they belong to the context of its nearest stacking ancestor, and paint there in
-        // tree order with its own, over an earlier positioned sibling such as a `::before` overlay (CSS 2.1, Appendix E, step 8).
-        // So this box leaves them in `positioned` for that ancestor to drain, as the ones with another `z-index` already wait in
-        // `hoist`. A box that clips or paints as one unit (an inline-block) keeps them: it draws its inside as a whole.
-        let unit = matches!(self.tree.kind(f.node), Kind::Atomic) || self.item(f.node);
-        let bubble = i > 0 && !sc && clip.is_none() && !unit;
+        // A flex or grid item with no stacking context passes its positioned descendants to the enclosing
+        // stacking context, just like a float (CSS Flexbox 4.3, CSS 2 Appendix E). Keep clips in place.
+        let bubble = i > 0 && !sc && clip.is_none() && self.tree.kind(f.node) != Kind::Atomic;
         if !bubble {
             tree_order(self.doc, &self.tree, self.frags, &mut self.list.positioned[positioned..end], |&j| j as usize);
             let mut k = positioned;
