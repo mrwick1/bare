@@ -240,7 +240,7 @@ impl Canvas<'_> {
     /// background image or mask never gets here.
     #[inline(never)]
     pub fn draw_layer(&mut self, r: IRect, clip: IRect, off: (i32, i32), l: &Layer, scaled: &mut Scaled) {
-        let vis = r.intersect(clip).intersect(self.bounds());
+        let vis = crate::round::reach(r, self.by).intersect(clip).intersect(self.bounds());
         if let Some(p) = l.part {
             return self.draw_part(r, vis, l, p, scaled);
         }
@@ -275,19 +275,22 @@ impl Canvas<'_> {
     /// `scaled` keeps: a big picture at a new size on each frame makes no copy.
     fn draw_part(&mut self, r: IRect, vis: IRect, l: &Layer, p: Part, scaled: &mut Scaled) {
         let size = (l.bitmap.0, l.bitmap.1);
-        if vis.is_empty() || l.bitmap.2.len() != size.0 as usize * size.1 as usize {
+        let shapes = l.bitmap.2.is_vector();
+        if vis.is_empty() || !shapes && l.bitmap.2.len() != size.0 as usize * size.1 as usize {
             return;
         }
         let side = |s: u32, k: f64| (f64::from(s) / k).round().max(1.0) as u32;
-        let from = crate::resize::level_size(size, (side(size.0, p.k[0]), side(size.1, p.k[1])));
-        let small = (from != size).then(|| scaled.get(&l.bitmap, from.0, from.1));
-        let axis = |s: u32, all: u32, i: usize, place: (i32, i32), vis: (i32, i32)| {
+        let to = (side(size.0, p.k[0]), side(size.1, p.k[1]));
+        let from = if shapes { to } else { crate::resize::level_size(size, to) };
+        let small = (shapes || from != size).then(|| scaled.get(&l.bitmap, from.0, from.1));
+        let axis = |s: u32, all: u32, i: usize, place: (f32, f32), vis: (i32, i32)| {
             let part = f64::from(s) / f64::from(all);
             let from = p.from[i] * part;
             Axis::drawn(s, (from, from + p.k[i] * part * f64::from(place.1 - place.0)), place, vis, i == 0)
         };
-        let ax = axis(from.0, size.0, 0, (r.x0, r.x1), (vis.x0, vis.x1));
-        let ay = axis(from.1, size.1, 1, (r.y0, r.y1), (vis.y0, vis.y1));
+        let by = self.by;
+        let ax = axis(from.0, size.0, 0, (r.x0 as f32 + by.0, r.x1 as f32 + by.0), (vis.x0, vis.x1));
+        let ay = axis(from.1, size.1, 1, (r.y0 as f32 + by.1, r.y1 as f32 + by.1), (vis.y0, vis.y1));
         let (src, color, w) = (small.as_deref().unwrap_or(&l.bitmap.2[..]), premul(l.color), self.width as usize);
         let rows = self.pixels[vis.y0 as usize * w..vis.y1 as usize * w].chunks_exact_mut(w).map(|row| &mut row[vis.x0 as usize..vis.x1 as usize]);
         let pre = |q| if small.is_some() { q } else { pre(q) };

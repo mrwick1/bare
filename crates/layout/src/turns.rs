@@ -42,7 +42,12 @@ pub(crate) fn moves(cx: &mut Cx) -> (Turned, Vec<Slide>) {
                 }
             }
         } else if plain(style) {
-            let of = |p, base| block::resolve(cx, style.get(p), Some(base)).unwrap_or(0.0);
+            // The move is not a layout length: nothing cuts it to 1/64 px.
+            let of = |p, base| match style.get(p) {
+                Value::Length(Length::Px(x)) => x,
+                Value::Length(Length::Percent(p)) => base * p / 100.0,
+                v => block::resolve(cx, v, Some(base)).unwrap_or(0.0),
+            };
             (of(Property::TranslateX, f.rect.w), of(Property::TranslateY, f.rect.h))
         } else {
             continue;

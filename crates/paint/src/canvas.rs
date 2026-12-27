@@ -7,7 +7,7 @@
 
 use crate::analytic::{MAX_SIDE, Seg, Whole, is_small};
 use crate::resize;
-use crate::round::Round;
+use crate::round::{Round, reach};
 use crate::svg::How;
 
 /// A rectangle of whole pixels. `x1` and `y1` are the first pixel past the edge, so the width is `x1 - x0`.
@@ -112,6 +112,8 @@ pub struct Canvas<'a> {
     pub height: u32,
     /// `width * height` pixels, row by row from the top.
     pub pixels: Pixels<'a>,
+    /// The part of a pixel that a transform moves the shapes by (`Item::PushSlide`).
+    pub by: (f32, f32),
 }
 
 /// The memory of a canvas: its own buffer (a capture, a headless page), or a buffer of the window that paint draws into directly.
@@ -240,13 +242,13 @@ pub(crate) fn tint(row: &mut [u32], s: u32) {
 impl Canvas<'static> {
     /// A white canvas, the color of a page with no background.
     pub fn new(width: u32, height: u32) -> Canvas<'static> {
-        Canvas { width, height, pixels: Pixels::Own(vec![0xffff_ffff; width as usize * height as usize]) }
+        Canvas { width, height, pixels: Pixels::Own(vec![0xffff_ffff; width as usize * height as usize]), by: (0.0, 0.0) }
     }
 
     /// A canvas that owns `pixels` (`width * height` of them).
     pub fn from_vec(width: u32, height: u32, pixels: Vec<u32>) -> Canvas<'static> {
         assert_eq!(pixels.len(), width as usize * height as usize, "a canvas of {width}x{height}");
-        Canvas { width, height, pixels: Pixels::Own(pixels) }
+        Canvas { width, height, pixels: Pixels::Own(pixels), by: (0.0, 0.0) }
     }
 }
 
@@ -254,7 +256,7 @@ impl<'a> Canvas<'a> {
     /// A canvas that draws into `pixels` (`width * height` of them), the buffer of a window: no copy of the frame is made.
     pub fn over(width: u32, height: u32, pixels: &'a mut [u32]) -> Canvas<'a> {
         assert_eq!(pixels.len(), width as usize * height as usize, "a canvas of {width}x{height}");
-        Canvas { width, height, pixels: Pixels::Lent(pixels) }
+        Canvas { width, height, pixels: Pixels::Lent(pixels), by: (0.0, 0.0) }
     }
 
     pub fn bounds(&self) -> IRect {
@@ -311,11 +313,11 @@ impl<'a> Canvas<'a> {
 
     /// Fill a shape with round corners with `color`, inside `clip`. The rows between the corners are plain `fill`s.
     pub fn fill_shape(&mut self, s: &Shape, color: u32, clip: IRect) {
-        let vis = s.r.intersect(clip).intersect(self.bounds());
+        let vis = reach(s.r, self.by).intersect(clip).intersect(self.bounds());
         if vis.is_empty() || color >> 24 == 0 {
             return;
         }
-        if s.is_square() {
+        if s.is_square() && self.by == (0.0, 0.0) {
             return self.fill(vis, color);
         }
         self.fill_round(s, None, vis, color);
@@ -324,7 +326,7 @@ impl<'a> Canvas<'a> {
     /// Fill what is in `outer` and not in `inner`: a border with round corners. Only the pixels that can be partly
     /// covered are looked at: the strips of the border and the corners. The rest is a plain fill, or nothing.
     pub fn fill_ring(&mut self, outer: &Shape, inner: &Shape, color: u32, clip: IRect) {
-        let vis = outer.r.intersect(clip).intersect(self.bounds());
+        let vis = reach(outer.r, self.by).intersect(clip).intersect(self.bounds());
         if vis.is_empty() || color >> 24 == 0 {
             return;
         }
@@ -335,7 +337,7 @@ impl<'a> Canvas<'a> {
     /// `inner` may go out of `outer` (`box-shadow: inset 0 -1px`).
     #[inline(never)]
     pub fn fill_beside(&mut self, outer: &Shape, inner: &Shape, color: u32, clip: IRect) {
-        let vis = outer.r.intersect(clip).intersect(self.bounds());
+        let vis = reach(outer.r, self.by).intersect(clip).intersect(self.bounds());
         if vis.is_empty() || color >> 24 == 0 {
             return;
         }
@@ -344,24 +346,24 @@ impl<'a> Canvas<'a> {
         if hole.is_empty() {
             return self.fill_shape(outer, color, vis);
         }
-        if outer.is_square() && inner.is_square() {
+        if outer.is_square() && inner.is_square() && self.by == (0.0, 0.0) {
             let (o, i) = (outer.r, hole);
             for r in [IRect { y1: i.y0, ..o }, IRect { y0: i.y1, ..o }, IRect { x1: i.x0, y0: i.y0, y1: i.y1, ..o }, IRect { x0: i.x1, y0: i.y0, y1: i.y1, ..o }] {
                 self.fill(r.intersect(vis), color);
             }
             return;
         }
-        let (Some(o), Some(i)) = (Round::new(outer, None), Round::new(inner, None)) else { return self.fill_round(outer, Some(inner), vis, color) };
+        let (Some(o), Some(i)) = (Round::slid(outer, None, self.by), Round::slid(inner, None, self.by)) else { return self.fill_round(outer, Some(inner), vis, color) };
         let (color, w) = (premul(color), self.width as usize);
         let (ml, mr) = i.middle();
         let (ml, mr) = (ml.clamp(vis.x0, vis.x1), mr.clamp(vis.x0, vis.x1));
         for y in vis.y0..vis.y1 {
-            let (whole, cut) = (o.row(y), (inner.r.y0..inner.r.y1).contains(&y).then(|| i.row(y)));
+            let (whole, cut) = (o.row(y), (i.r.y0..i.r.y1).contains(&y).then(|| i.row(y)));
             // The middle of the hole has nothing to fill.
             let skip = ml < mr && cut.is_some_and(|c| c[i.col(ml)] == 255);
             let (a, b) = if skip { (ml, mr) } else { (vis.x1, vis.x1) };
             for x in (vis.x0..a).chain(b..vis.x1) {
-                let out = cut.filter(|_| (inner.r.x0..inner.r.x1).contains(&x)).map_or(255, |c| 255 - u32::from(c[i.col(x)]));
+                let out = cut.filter(|_| (i.r.x0..i.r.x1).contains(&x)).map_or(255, |c| 255 - u32::from(c[i.col(x)]));
                 let cov = (u32::from(whole[o.col(x)]) * out + 127) / 255;
                 if cov != 0 {
                     let p = &mut self.pixels[y as usize * w + x as usize];
@@ -372,7 +374,7 @@ impl<'a> Canvas<'a> {
     }
 
     fn fill_round(&mut self, s: &Shape, hole: Option<&Shape>, vis: IRect, color: u32) {
-        let Some(round) = Round::new(s, hole) else {
+        let Some(round) = Round::slid(s, hole, self.by) else {
             // Corners of thousands of pixels: ask each pixel.
             for y in vis.y0..vis.y1 {
                 for x in vis.x0..vis.x1 {
@@ -476,8 +478,8 @@ impl<'a> Canvas<'a> {
             }
         } else {
             let (ax, ay) = (
-                resize::Axis::drawn(*sw, (0.0, f64::from(*sw)), (r.x0, r.x1), (vis.x0, vis.x1), true),
-                resize::Axis::drawn(*sh, (0.0, f64::from(*sh)), (r.y0, r.y1), (vis.y0, vis.y1), false),
+                resize::Axis::drawn(*sw, (0.0, f64::from(*sw)), (r.x0 as f32, r.x1 as f32), (vis.x0, vis.x1), true),
+                resize::Axis::drawn(*sh, (0.0, f64::from(*sh)), (r.y0 as f32, r.y1 as f32), (vis.y0, vis.y1), false),
             );
             for (two, row) in ay.rows(px, *sw as usize).zip(rows) {
                 lay(row, ax.row(two, resize::pre));
@@ -656,15 +658,16 @@ impl<'a> Canvas<'a> {
     /// The end of a round clip: each pixel of `r` outside the shape `s` gets back the pixel that `save` kept, and a pixel on the curve
     /// gets back the part of it that is outside. Only the corner boxes of each row are looked at.
     pub fn restore_outside(&mut self, r: IRect, saved: &[u32], s: &Shape) {
-        let Some(round) = Round::new(s, None) else { return };
+        let Some(round) = Round::slid(s, None, self.by) else { return };
+        let own = round.r;
         let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
         let (l, m) = round.middle();
         for (k, y) in (r.y0..r.y1).enumerate() {
-            let (inside, row) = (y >= s.r.y0 && y < s.r.y1, &mut self.pixels[y as usize * w + r.x0 as usize..][..n]);
+            let (inside, row) = (y >= own.y0 && y < own.y1, &mut self.pixels[y as usize * w + r.x0 as usize..][..n]);
             let mask = if inside { round.row(y) } else { &[] };
             let ends = if inside && l < m && mask[round.col(l)] == 255 { (l, m) } else { (r.x1, r.x1) };
             for x in (r.x0..ends.0.min(r.x1)).chain(ends.1.max(r.x0)..r.x1) {
-                let a = if inside && x >= s.r.x0 && x < s.r.x1 { u32::from(mask[round.col(x)]) } else { 0 };
+                let a = if inside && x >= own.x0 && x < own.x1 { u32::from(mask[round.col(x)]) } else { 0 };
                 let (p, old) = (&mut row[(x - r.x0) as usize], saved[k * n + (x - r.x0) as usize]);
                 if a < 255 && *p != old {
                     *p = blend(*p, old, a);

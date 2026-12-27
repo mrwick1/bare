@@ -109,6 +109,9 @@ pub enum Item {
     /// They are drawn as usual into a bitmap of `r` (page pixels), and the bitmap goes back on the canvas under the matrix `DisplayList::mats[at]`.
     PushTransform { r: IRect, at: u32, len: u32 },
     PopTransform,
+    /// The `len` items after this one, up to the matching `PopSlide`, move by a part of a pixel, half a pixel at most (`slide.rs`).
+    PushSlide { x: f32, y: f32, len: u32 },
+    PopSlide,
     /// The `len` items after this one, up to the matching `PopEffect`, go on the canvas through `DisplayList::effects[at]` (`effect.rs`): a filter, a
     /// clip path, masks, a blend mode. `r` holds all that they paint, in page pixels.
     PushEffect { r: IRect, at: u32, len: u32 },
@@ -373,8 +376,8 @@ impl DisplayList {
 }
 
 /// The fragments for paint on a page where a box starts its content on a whole pixel, as in Chrome: a box with paint containment, and a
-/// box that a transform moves by a part of a pixel. The fraction of the place of the box goes away. The move stays in x, and in y it goes to
-/// the nearest pixel, because text stands on a whole pixel before the move and after it. `None`: no fragment moves.
+/// box that a transform moves by a part of a pixel. The fraction of the place of the box goes away, and the move goes to the nearest pixel:
+/// `Item::PushSlide` has the rest of it. `None`: no fragment moves.
 #[cold]
 fn whole_places(styles: &Styles, layout: &Layout, contained: bool) -> Option<Vec<Fragment>> {
     let mut out: Option<Vec<Fragment>> = None;
@@ -388,7 +391,7 @@ fn whole_places(styles: &Styles, layout: &Layout, contained: bool) -> Option<Vec
         let (x, y) = slide.map_or((0.0, 0.0), |s| (s.dx, s.dy));
         // A box inside another one has moved with it.
         let at = out.as_ref().map_or(f.rect, |o| o[i].rect);
-        let (dx, dy) = ((at.x - x).round() + x - at.x, (at.y - y).round() + (y + 0.5).floor() - at.y);
+        let (dx, dy) = ((at.x - x).round() + (x + 0.5).floor() - at.x, (at.y - y).round() + (y + 0.5).floor() - at.y);
         if (dx, dy) != (0.0, 0.0) {
             for g in &mut out.get_or_insert_with(|| layout.fragments.clone())[i..f.end as usize] {
                 g.rect.x += dx;
@@ -718,7 +721,19 @@ impl<'a> Builder<'a> {
         if self.ext.is_some() && (fixed || sticky.is_some()) {
             self.view = ALL;
         }
+        let slide = if self.lay.slides.is_empty() { None } else { self.lay.slides.binary_search_by_key(&(i as u32), |s| s.frag).ok().map(|k| self.lay.slides[k]) };
+        let at = self.list.items.len();
+        if let Some(s) = slide {
+            self.list.items.push(Item::PushSlide { x: s.dx - (s.dx + 0.5).floor(), y: s.dy - (s.dy + 0.5).floor(), len: 0 });
+        }
         self.context_in(i);
+        if slide.is_some() {
+            let n = (self.list.items.len() - at - 1) as u32;
+            if let Item::PushSlide { len, .. } = &mut self.list.items[at] {
+                *len = n;
+            }
+            self.list.items.push(Item::PopSlide);
+        }
         self.view = saved;
         if sticky.is_some() {
             self.list.items.push(Item::PopSticky);
@@ -1450,6 +1465,13 @@ impl<'a> Builder<'a> {
                 self.list.shapes.truncate(self.list.shapes.len() - 2);
             }
             return;
+        }
+        // One line all around, for a box that a transform moves by a part of a pixel: the sides share the pixels of the corners.
+        if !self.lay.slides.is_empty() && [td, rd, bd, ld] == [Dash::Solid; 4] && [rc, bc, lc] == [tc; 3] && [right, bottom, left] == [top; 3] && tc >> 24 != 0 {
+            let outer = Shape { r: b, rad: [0.0; 8] };
+            let shape = self.list.shapes.len() as u32;
+            self.list.shapes.extend([outer, outer.inset(top, right, bottom, left)]);
+            return self.push(line, Item::Ring { shape, color: tc });
         }
         let (y0, y1) = (b.y0 + top, b.y1 - bottom);
         // Each side as a rectangle, or as dashes along it.
