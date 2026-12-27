@@ -24,6 +24,11 @@ impl IRect {
         IRect { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
     }
 
+    /// The number of pixels. The box is not empty.
+    pub fn area(self) -> usize {
+        (self.x1 - self.x0) as usize * (self.y1 - self.y0) as usize
+    }
+
     pub fn is_empty(self) -> bool {
         self.x1 <= self.x0 || self.y1 <= self.y0
     }
@@ -36,6 +41,9 @@ impl IRect {
 pub struct Shape {
     pub r: IRect,
     pub rad: [f32; 8],
+    /// How far the edges are inside of `r`: the top, the right, the bottom, the left. Only a background under an opaque border has some, and the
+    /// border hides its straight edges.
+    pub under: [f32; 4],
 }
 
 impl Shape {
@@ -56,7 +64,7 @@ impl Shape {
         if f < 1.0 {
             rad = big.map(|v| (v * f) as f32);
         }
-        Shape { r, rad }
+        Shape { r, rad, under: [0.0; 4] }
     }
 
     pub fn is_square(&self) -> bool {
@@ -68,7 +76,22 @@ impl Shape {
         let q = &self.rad;
         let (lw, rw, tw, bw) = (l as f32, r as f32, t as f32, b as f32);
         let rad = [(q[0] - lw).max(0.0), (q[1] - tw).max(0.0), (q[2] - rw).max(0.0), (q[3] - tw).max(0.0), (q[4] - rw).max(0.0), (q[5] - bw).max(0.0), (q[6] - lw).max(0.0), (q[7] - bw).max(0.0)];
-        Shape { r: IRect { x0: self.r.x0 + l, y0: self.r.y0 + t, x1: self.r.x1 - r, y1: self.r.y1 - b }, rad }
+        Shape { r: IRect { x0: self.r.x0 + l, y0: self.r.y0 + t, x1: self.r.x1 - r, y1: self.r.y1 - b }, rad, under: [0.0; 4] }
+    }
+
+    /// A box with no round corners.
+    pub fn square(r: IRect) -> Shape {
+        Shape { r, rad: [0.0; 8], under: [0.0; 4] }
+    }
+
+    /// The parts of `r` where the coverage can be less than 1: a box at each corner. They have no pixel in common.
+    pub fn corners(&self, r: IRect) -> impl Iterator<Item = IRect> + use<> {
+        let q = &self.rad;
+        let up = |a: f32, b: f32| a.max(b).ceil() as i32;
+        let (x0, y0) = (self.r.x0 + up(q[0], q[6]), self.r.y0 + up(q[1], q[3]));
+        let (x1, y1) = ((self.r.x1 - up(q[2], q[4])).max(x0), (self.r.y1 - up(q[5], q[7])).max(y0));
+        let b = self.r;
+        [IRect { x1: x0, y1: y0, ..b }, IRect { x0: x1, y1: y0, ..b }, IRect { x1: x0, y0: y1, ..b }, IRect { x0: x1, y0: y1, ..b }].into_iter().map(move |c| c.intersect(r)).filter(|c| !c.is_empty())
     }
 
     /// How much of the pixel `(x, y)` is inside, 0 to 1. The edge of a corner is anti-aliased with the distance of the
