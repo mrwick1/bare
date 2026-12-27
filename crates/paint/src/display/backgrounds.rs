@@ -80,7 +80,7 @@ pub(super) fn layered(styles: &Styles, set: Pictures) -> bool {
 
 /// The box of a fragment for `border-box`, `padding-box` and `content-box`, with its round corners.
 fn named(word: &str, b: IRect, style: &ComputedStyle, round: Option<Shape>) -> Shape {
-    let border = round.unwrap_or(Shape { r: b, rad: [0.0; 8] });
+    let border = round.unwrap_or(Shape::square(b));
     let w = |p| style.px(p).max(0.0).floor() as i32;
     let cut = |s: Shape, p: [Property; 4]| s.inset(w(p[0]), w(p[1]), w(p[2]), w(p[3]));
     let padding = || cut(border, [Property::BorderTopWidth, Property::BorderRightWidth, Property::BorderBottomWidth, Property::BorderLeftWidth]);
@@ -160,7 +160,7 @@ impl Builder<'_> {
         for i in (0..n).rev() {
             let at = self.here(line);
             let w = word(&clip, i);
-            let s = x.canvas.map_or_else(|| named(w, x.b, x.style, x.round), |r| Shape { r, rad: [0.0; 8] });
+            let s = x.canvas.map_or_else(|| named(w, x.b, x.style, x.round), |r| Shape::square(r));
             if s.r.intersect(self.view).is_empty() {
                 continue;
             }
@@ -373,7 +373,7 @@ impl Builder<'_> {
             }
             let from = self.list.hidden.len() as u32;
             let s = match word(&clip, i) {
-                "no-clip" => Shape { r: ALL, rad: [0.0; 8] },
+                "no-clip" => Shape::square(ALL),
                 w => named(w, b, style, x.round),
             };
             self.picture_layer(false, set, crate::layer::MASK, &images[i], i, x, s);
