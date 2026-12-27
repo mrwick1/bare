@@ -1967,69 +1967,121 @@ impl<'a> Builder<'a> {
             Some(t) => t.1,
             None => a.checked.is_some_and(|at| self.doc.attr(f.node, at).is_some()),
         };
-        const GRAY: u32 = 0xff76_7676;
+        let off = bare_css::form::disabled(self.doc, f.node) == Some(true);
+        // A disabled control has a light layer under its colors (`PaintLightenLayer`).
+        let gray = if off { 0x4d76_7676 } else { 0xff76_7676 };
+        let white = if off { 0x99ff_ffff } else { 0xffff_ffff };
+        const LIGHTEN: u32 = 0x33a9_a9a9;
         // `accent-color`, and the color of the mark on it: white, or dark gray where white is hard to see.
         let accent = match self.tree.style(f.node).pictures().find(Property::AccentColor) {
             Some(Value::Color(a)) if checked => a,
             Some(Value::Keyword(Keyword::CurrentColor)) if checked => self.tree.style(f.node).color(Property::TextColor),
             _ => Color { r: 0, g: 0x75, b: 0xff, a: 255 },
         };
-        let (blue, light) = (argb(accent), if luminance(accent) <= 0.3 { 0xffff_ffff } else { 0xff3b_3b3b });
-        let (x, y) = (b.x0 as f32, b.y0 as f32);
-        // The numbers of the marks are for the normal size, 13 px.
-        let k = (b.x1 - b.x0) as f32 / 13.0;
+        let (blue, light) = if off { (0x4d76_7676, white) } else { (argb(accent), if luminance(accent) <= 0.3 { 0xffff_ffff } else { 0xff3b_3b3b }) };
+        // A check box and a radio button are the largest square in the middle of the box.
+        let side = (b.x1 - b.x0).min(b.y1 - b.y0);
+        let square = IRect { x0: b.x0 + (b.x1 - b.x0 - side) / 2, y0: b.y0 + (b.y1 - b.y0 - side) / 2, x1: 0, y1: 0 };
+        let square = IRect { x1: square.x0 + side, y1: square.y0 + side, ..square };
+        let (x, y, k) = (square.x0 as f32, square.y0 as f32, side as f32);
         match c {
             Control::Field | Control::TextArea | Control::Select => {
                 // A 1 px border with the corner pixels left out: Chrome draws no more of the corner.
                 let (m, e) = (IRect { x0: b.x0 + 1, x1: b.x1 - 1, ..b }, IRect { y0: b.y0 + 1, y1: b.y1 - 1, ..b });
-                self.rect(false, m, 0xffff_ffff);
-                self.rect(false, e, 0xffff_ffff);
-                self.rect(false, IRect { y1: b.y0 + 1, ..m }, GRAY);
-                self.rect(false, IRect { y0: b.y1 - 1, ..m }, GRAY);
-                self.rect(false, IRect { x1: b.x0 + 1, ..e }, GRAY);
-                self.rect(false, IRect { x0: b.x1 - 1, ..e }, GRAY);
-                if c == Control::Select {
-                    // The arrow: a "v" 8.6 px wide at the right.
-                    let (cx, cy) = (b.x1 as f32 - 7.8, (b.y0 + b.y1) as f32 / 2.0);
-                    self.stroke(&[(cx - 4.3, cy - 2.1), (cx, cy + 2.3), (cx + 4.3, cy - 2.1)], 1.8, 0xff00_0000);
+                if off {
+                    self.fill(false, Shape { under: [0.5; 4], ..Shape::new(b, [2.5; 8]) }, LIGHTEN);
                 }
+                // Skia puts a side in the middle of a pixel on the next pixel: white goes under the border at the right and the bottom.
+                self.rect(false, IRect { x0: b.x0 + 1, y0: b.y0 + 1, x1: b.x1 - 1, y1: b.y1 - 1 }, white);
+                if off {
+                    self.rect(false, IRect { x0: b.x1 - 1, y0: b.y0 + 3, y1: b.y1 - 2, ..b }, white);
+                    self.rect(false, IRect { x0: b.x0 + 3, y0: b.y1 - 1, x1: b.x1 - 2, ..b }, white);
+                    self.rect(false, IRect { x0: b.x0, y0: b.y0 + 2, x1: b.x0 + 1, y1: b.y0 + 3 }, white);
+                }
+                let e = [IRect { x1: b.x0 + 1, ..e }, IRect { x0: b.x1 - 1, ..e }];
+                self.rect(false, IRect { y1: b.y0 + 1, ..m }, gray);
+                self.rect(false, IRect { y0: b.y1 - 1, ..m }, gray);
+                self.rect(false, e[0], gray);
+                self.rect(false, e[1], gray);
             }
             Control::Label | Control::Button => {
-                let s = Shape::new(b, [2.9; 8]);
-                self.fill(false, s, 0xffef_efef);
-                self.ring(s, 1, GRAY);
+                let s = Shape::new(b, [2.5; 8]);
+                if off {
+                    self.fill(false, Shape { under: [0.5; 4], ..s }, LIGHTEN);
+                }
+                self.fill(false, Shape { under: [0.5; 4], ..s }, if off { 0x4def_efef } else { 0xffef_efef });
+                self.ring(s, 1, gray);
             }
             // The button is drawn with the text (`file_input`), also when the page styles the box.
             Control::File => {}
             Control::Check { radio: false } => {
-                let s = Shape::new(b, [2.9; 8]);
+                self.under(Shape::new(square, [2.2; 8]), off.then_some(LIGHTEN), white);
                 if checked {
-                    self.fill(false, Shape::new(b, [2.0; 8]), blue);
-                    let v = (b.y1 - b.y0) as f32 / 13.0;
-                    self.stroke(&[(x + 3.2 * k, y + 5.9 * v), (x + 5.7 * k, y + 9.0 * v), (x + 10.3 * k, y + 3.3 * v)], 1.9 * k.min(v), light);
+                    self.fill(false, Shape::new(square, [2.0; 8]), blue);
+                    self.pen(&[(x + 0.2 * k, y + 0.5 * k), (x + 0.4 * k, y + 0.7 * k), (x + k - 0.2 * k, y + 0.2 * k)], 0.16 * k, light);
                 } else {
-                    self.fill(false, s, 0xffff_ffff);
-                    self.ring(s, 1, GRAY);
+                    self.ring(Shape::new(square, [2.5; 8]), 1, gray);
                 }
             }
             Control::Check { radio: true } => {
-                let s = Shape::new(b, [(b.x1 - b.x0) as f32 / 2.0; 8]);
+                let s = Shape::new(square, [k / 2.0; 8]);
+                self.under(s, off.then_some(LIGHTEN), white);
+                self.ring(s, 1, if checked { blue } else { gray });
                 if checked {
-                    self.fill(false, s, light);
-                    self.ring(s, 1, blue);
-                    self.stroke(&[((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0)], 7.8 * k, blue);
-                } else {
-                    self.fill(false, s, 0xffff_ffff);
-                    self.ring(s, 1, GRAY);
+                    self.fill(false, Shape { under: [0.2 * k; 4], ..s }, blue);
                 }
             }
         }
+    }
+
+    /// The background of a check box or a radio button: a little smaller than its border, so that no edge shows around it.
+    fn under(&mut self, s: Shape, lighten: Option<u32>, color: u32) {
+        for color in lighten.into_iter().chain([color]) {
+            self.fill(false, Shape { under: [0.2; 4], ..s }, color);
+        }
+    }
+
+    /// A line through `points` with flat ends and sharp corners.
+    fn pen(&mut self, points: &[(f32, f32)], width: f32, color: u32) {
+        let path: Vec<Verb> = points.iter().enumerate().map(|(i, &p)| if i == 0 { Verb::Move(p) } else { Verb::Line(p) }).collect();
+        let segs = crate::svg::segs(&crate::stroke::outline(&path, crate::stroke::Pen { half: width / 2.0, cap: 0, join: 0, miter: 4.0 }, 1.0), true);
+        let first = self.list.segs.len();
+        self.list.segs.extend_from_slice(&segs);
+        self.filled(false, first, color, false);
+    }
+
+    /// The arrow of a `<select>` in the box `b`, also of one with a border or a background of the page (`NativeThemeBase::PaintMenuList`).
+    fn arrow(&mut self, b: IRect, style: &ComputedStyle) {
+        // The arrow is 8 px wide in the middle of 15 px at the end of the line.
+        let edge = |p| style.px(p).max(0.0).floor() as i32;
+        let x0 = if style.get(Property::Direction) == Value::Keyword(Keyword::Rtl) {
+            (((b.x0 + edge(Property::BorderLeftWidth)) as f32) + 3.5) as i32
+        } else {
+            (((b.x1 - edge(Property::BorderRightWidth)) as f32) - 11.5) as i32
+        };
+        let middle = b.y0 + (b.y1 - b.y0) / 2;
+        let mut a = IRect { x0, y0: middle - 2, x1: x0 + 8, y1: middle + 2 }.intersect(b);
+        let (w, h) = (a.x1 - a.x0, a.y1 - a.y0);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if (w, h) != (8, 4) {
+            // It gets smaller, so that nothing of it is cut.
+            let (w, h) = if (4 - h) * 2 > 8 - w { (h * 2, h) } else { (w, w / 2) };
+            let (x0, y0) = (x0 + (8 - w) / 2, middle - h / 2);
+            a = IRect { x0, y0, x1: x0 + w, y1: y0 + h };
+        }
+        let at = |x: i32, y: i32| (x as f32, y as f32);
+        self.pen(&[at(a.x0, a.y0), at(a.x0 + (a.x1 - a.x0) / 2, a.y1), at(a.x1, a.y0)], 2.0, argb(style.color(Property::TextColor)));
     }
 
     /// The text of a control, then the mark of a field whose text the host draws.
     fn control(&mut self, f: &Fragment, style: &ComputedStyle, c: Control) {
         if c == Control::File {
             return self.file_input(f, style);
+        }
+        if c == Control::Select && style.get(Property::Appearance) != Value::Keyword(Keyword::None) {
+            self.arrow(border_box(f), style);
         }
         self.control_text(f, style, c);
         if matches!(c, Control::Field | Control::TextArea) && self.list.hosted.iter().any(|h| h.0 == f.node) {
@@ -2091,17 +2143,21 @@ impl<'a> Builder<'a> {
             return;
         }
         let px = |p| style.px(p);
-        let (top, right, bottom, left) = if c == Control::Select { controls::around(style) } else { (0.0, 0.0, 0.0, 0.0) };
-        let (l, t) = (px(Property::BorderLeftWidth) + px(Property::PaddingLeft) + left, px(Property::BorderTopWidth) + px(Property::PaddingTop) + top);
+        let (_, right, _, left) = if c == Control::Select { controls::around(style) } else { (0.0, 0.0, 0.0, 0.0) };
+        let (l, t) = (px(Property::BorderLeftWidth) + px(Property::PaddingLeft) + left, px(Property::BorderTopWidth) + px(Property::PaddingTop));
         let w = f.rect.w - l - px(Property::BorderRightWidth) - px(Property::PaddingRight) - right;
-        let h = f.rect.h - t - px(Property::BorderBottomWidth) - px(Property::PaddingBottom) - bottom;
+        let h = f.rect.h - t - px(Property::BorderBottomWidth) - px(Property::PaddingBottom);
         let content = IRect { x0: snap(f.rect.x + l), y0: snap(f.rect.y + t), x1: snap(f.rect.x + l + w), y1: snap(f.rect.y + t + h) };
         if content.intersect(self.view).is_empty() {
             return;
         }
         // The line is as wide as the letters: the label of a button is in the middle.
         let width = controls::text_width(&m, &value);
-        let x = f.rect.x + l + if c == Control::Label { ((w - width) / 2.0).max(0.0) } else { 0.0 };
+        let x = f.rect.x + l + match c {
+            Control::Label => ((w - width) / 2.0).max(0.0),
+            Control::Select if style.get(Property::Direction) == Value::Keyword(Keyword::Rtl) => (w - width).max(0.0),
+            _ => 0.0,
+        };
         let baseline = snap(f.rect.y + t + if c == Control::TextArea { m.ascent } else { controls::baseline(&self.tree, f.node, h) });
         let at = self.list.text.len() as u32;
         self.list.text.push_str(&value);
@@ -2587,10 +2643,14 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
     let (bg, width, kind) = match c {
         Control::Field => (0xffff_ffff, 2.0, K::Inset),
         Control::Label | Control::Button => (0xffef_efef, 2.0, K::Outset),
-        Control::TextArea | Control::Select => (0xffff_ffff, 1.0, K::Solid),
+        Control::TextArea => (0xffff_ffff, 1.0, K::Solid),
+        Control::Select => (0xffef_efef, 1.0, K::Solid),
         Control::Check { .. } | Control::File => (0, 0.0, K::None),
     };
-    if argb(style.color(Property::BackgroundColor)) != bg {
+    // The colors of a disabled control in the UA style sheet.
+    let off = bg != 0 && argb(style.color(Property::BorderTopColor)) == 0x4d76_7676;
+    let back = argb(style.color(Property::BackgroundColor));
+    if back != bg && !(off && back == 0x4def_efef) || c == Control::Select && !matches!(style.get(Property::BorderTopLeftRadius), Value::Initial | Value::Length(Length::Px(0.0))) {
         return false;
     }
     let sides = [
@@ -2600,7 +2660,7 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
         (Property::BorderLeftWidth, Property::BorderLeftStyle, Property::BorderLeftColor),
     ];
     sides.iter().all(|&(w, s, col)| {
-        style.px(w) == width && (width == 0.0 || (style.get(s) == Value::Keyword(kind) && argb(style.color(col)) == 0xff76_7676))
+        style.px(w) == width && (width == 0.0 || (style.get(s) == Value::Keyword(kind) && argb(style.color(col)) == if off { 0x4d76_7676 } else { 0xff76_7676 }))
     })
 }
 

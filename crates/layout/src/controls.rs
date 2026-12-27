@@ -323,9 +323,24 @@ pub fn wrap(text: &str, w: f32, m: &Metrics) -> Vec<Vline> {
     out
 }
 
-/// The room (top, right, bottom, left) between the padding of a `<select>` and its text. The arrow is at the right. `appearance: none` takes it away.
+/// The room (top, right, bottom, left) between the padding of a `<select>` and its text. The arrow is at the end of the line. `appearance: none` takes it away.
 pub fn around(style: &ComputedStyle) -> (f32, f32, f32, f32) {
-    if style.get(Property::Appearance) == bare_css::values::Value::Keyword(Keyword::None) { (0.0, 0.0, 0.0, 0.0) } else { (1.0, 16.0, 1.0, 4.0) }
+    if style.get(Property::Appearance) == bare_css::values::Value::Keyword(Keyword::None) {
+        (0.0, 0.0, 0.0, 0.0)
+    } else if style.get(Property::Direction) == bare_css::values::Value::Keyword(Keyword::Rtl) {
+        (1.0, 4.0, 1.0, 16.0)
+    } else {
+        (1.0, 16.0, 1.0, 4.0)
+    }
+}
+
+/// The line of a select is as tall as its letters, without the line gap of the font. `line-height` counts only without the native look.
+fn select_line(m: &Metrics, style: &ComputedStyle) -> f32 {
+    match style.get(Property::LineHeight) {
+        bare_css::values::Value::Keyword(Keyword::Normal) => m.ascent + m.descent,
+        _ if style.get(Property::Appearance) != bare_css::values::Value::Keyword(Keyword::None) => m.ascent + m.descent,
+        _ => m.line_height(style),
+    }
 }
 
 /// The size of the content box when `width` and `height` are `auto`: (width, height). `None` for a control that has no size
@@ -333,7 +348,7 @@ pub fn around(style: &ComputedStyle) -> (f32, f32, f32, f32) {
 pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
     let style = tree.style(node);
     let m = Metrics::of(style);
-    let line = m.line_height(style);
+    let line = if control == Control::Select { select_line(&m, style) } else { m.line_height(style) };
     if matches!(control, Control::Field | Control::Select | Control::TextArea) && fits(style) {
         return Some(fitted_size(tree, node, control, &m, line));
     }
@@ -367,9 +382,14 @@ pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
 pub fn baseline(tree: &Tree, node: NodeId, content_height: f32) -> f32 {
     let style = tree.style(node);
     let m = Metrics::of(style);
-    let line = m.line_height(style);
+    let (line, top, bottom) = if of(tree, node) == Some(Control::Select) {
+        let (top, _, bottom, _) = around(style);
+        (select_line(&m, style), top, bottom)
+    } else {
+        (m.line_height(style), 0.0, 0.0)
+    };
     // The line box has the ascent and the descent in its middle: half of the free room is above the letters.
-    (content_height - line).max(0.0) / 2.0 + font::floor((line - (m.ascent + m.descent)) / 2.0) + m.ascent
+    top + (content_height - top - bottom - line).max(0.0) / 2.0 + font::floor((line - (m.ascent + m.descent)) / 2.0) + m.ascent
 }
 
 #[cfg(test)]

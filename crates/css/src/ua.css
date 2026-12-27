@@ -96,7 +96,13 @@ input[type=checkbox i], input[type=radio i] {
 }
 input[type=radio i] { margin: 3px 3px 0 5px; appearance: radio }
 textarea { font-family: monospace; padding: 2px; border: 1px solid #767676; background-color: white; white-space: pre-wrap; overflow: auto; appearance: textarea; resize: both }
-select { border: 1px solid #767676; background-color: white; box-sizing: border-box; appearance: menulist }
+select { border: 1px solid #767676; background-color: #efefef; box-sizing: border-box; appearance: menulist }
+input:disabled, textarea:disabled { background-color: rgba(239, 239, 239, .3); border-color: rgba(118, 118, 118, .3); color: #545454 }
+input[type=button i]:disabled, input[type=submit i]:disabled, input[type=reset i]:disabled, button:disabled {
+  background-color: rgba(239, 239, 239, .3); border-color: rgba(118, 118, 118, .3); color: rgba(16, 16, 16, .3);
+}
+input[type=checkbox i]:disabled, input[type=radio i]:disabled, input[type=file i]:disabled { background-color: transparent }
+select:disabled { border-color: rgba(118, 118, 118, .3); color: #808080; opacity: .7 }
 
 :focus-visible { outline: auto 1px light-dark(#101010, #eee) }
 a:any-link:focus-visible { outline-offset: 1px }
