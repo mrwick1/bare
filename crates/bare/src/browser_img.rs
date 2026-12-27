@@ -42,6 +42,8 @@ pub(crate) struct Img<E: Eng> {
     blobs: RefCell<HashMap<NodeId, std::sync::Arc<[u8]>>>,
     /// Elements with a download on the way (asked for, not settled), so `complete` is false.
     pub(crate) pending: RefCell<std::collections::HashSet<NodeId>>,
+    /// The elements that asked for a picture, or that the page asked one for: a move in the tree does not ask again.
+    asked: RefCell<std::collections::HashSet<NodeId>>,
     /// The promises of `decode()` for each element.
     decodes: RefCell<HashMap<NodeId, Vec<bare_js_api::Persistent>>>,
 }
@@ -153,11 +155,14 @@ fn image_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'
 
 /// A script set the `src` of `n`: the page loads the picture.
 pub(crate) fn request<E: Eng>(d: &Dom<E>, n: NodeId) {
-    let src = attr_of(d, n, "src").filter(|s| !s.trim().is_empty());
-    let Some(src) = src else {
+    let src = attr_of(d, n, "src").unwrap_or_default();
+    // With no `src`, the picture comes from `srcset` or from the `<picture>`.
+    let other = || attr_of(d, n, "srcset").is_some_and(|s| !s.trim().is_empty()) || { let doc = d.doc.borrow(); doc.parent(n).is_some_and(|p| doc.is_html(p, "picture")) };
+    if src.trim().is_empty() && !other() {
         d.img.pending.borrow_mut().remove(&n);
         return;
-    };
+    }
+    d.img.asked.borrow_mut().insert(n);
     match crate::browser_web::is_blob_url(&src).then(|| crate::browser_web::blob_url_bytes(d, &src)).flatten() {
         Some(bytes) => d.img.blobs.borrow_mut().insert(n, bytes),
         None => d.img.blobs.borrow_mut().remove(&n),
@@ -166,6 +171,13 @@ pub(crate) fn request<E: Eng>(d: &Dom<E>, n: NodeId) {
     if r.len() < MAX_REQUESTS && !r.contains(&n) {
         r.push(n);
         d.img.pending.borrow_mut().insert(n);
+    }
+}
+
+/// A new `<img>` that no script set a `src` on: from `innerHTML`, a clone or a template.
+pub(crate) fn added<E: Eng>(d: &Dom<E>, n: NodeId) {
+    if !d.img.asked.borrow().contains(&n) {
+        request(d, n);
     }
 }
 
@@ -223,6 +235,7 @@ impl<E: Eng> Browser<E> {
 
     /// The page starts to load the picture of `n`: `complete` is false until `img_settled`.
     pub(crate) fn img_started(&self, n: NodeId) {
+        self.dom.img.asked.borrow_mut().insert(n);
         self.dom.img.pending.borrow_mut().insert(n);
     }
 }
