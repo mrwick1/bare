@@ -11,7 +11,7 @@ use crate::round::{Round, reach};
 use crate::svg::How;
 
 /// A rectangle of whole pixels. `x1` and `y1` are the first pixel past the edge, so the width is `x1 - x0`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IRect {
     pub x0: i32,
     pub y0: i32,
@@ -137,6 +137,8 @@ pub struct Canvas<'a> {
     pub pixels: Pixels<'a>,
     /// The part of a pixel that a transform moves the shapes by (`Item::PushSlide`).
     pub by: (f32, f32),
+    /// Where the items on the canvas now start on the page: not 0 only for the items of a picture (`crate::shapes`). The raster tiles are those of the page.
+    pub(crate) nest: (i32, i32),
 }
 
 /// The memory of a canvas: its own buffer (a capture, a headless page), or a buffer of the window that paint draws into directly.
@@ -320,7 +322,9 @@ fn lines(segs: &[Seg], how: How, corner: (f32, f32), wide: (f32, f32), r: IRect,
 
 /// The coverage of the outline `segs` for each raster tile, for `Canvas::fill_curves`. `all`: the pixels of the canvas.
 #[allow(clippy::too_many_arguments)]
-fn curves(segs: &[Seg], r: IRect, (tx, ty): (i32, i32), (evenodd, convex): (bool, bool), clip: IRect, all: IRect, put: Put<'_>) {
+fn curves(segs: &[Seg], r: IRect, ((tx, ty), nest): ((i32, i32), (i32, i32)), (evenodd, convex): (bool, bool), clip: IRect, all: IRect, put: Put<'_>) {
+    // Where the page starts.
+    let (px, py) = (tx - nest.0, ty - nest.1);
     use crate::gradient::raster_tile;
     let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
     let vis = r.intersect(clip).intersect(all);
@@ -328,14 +332,14 @@ fn curves(segs: &[Seg], r: IRect, (tx, ty): (i32, i32), (evenodd, convex): (bool
     let open = |at: i32, end: i32, far: i32| if at == end { far } else { at };
     let clip = IRect { x0: open(clip.x0, all.x0, i32::MIN), y0: open(clip.y0, all.y0, i32::MIN), x1: open(clip.x1, all.x1, i32::MAX), y1: open(clip.y1, all.y1, i32::MAX) };
     let mut whole = None;
-    let mut row = raster_tile(vis.y0 - ty);
-    while row + ty < vis.y1 {
-        let mut col = raster_tile(vis.x0 - tx);
-        while col + tx < vis.x1 {
-            let at = |x: i32, y: i32, n: i32| IRect { x0: x + tx, y0: y + ty, x1: x + n + tx, y1: y + n + ty };
+    let mut row = raster_tile(vis.y0 - py);
+    while row + py < vis.y1 {
+        let mut col = raster_tile(vis.x0 - px);
+        while col + px < vis.x1 {
+            let at = |x: i32, y: i32, n: i32| IRect { x0: x + px, y0: y + py, x1: x + n + px, y1: y + n + py };
             // The page starts at 0, but what a script moved can be left of it or above it.
             let (tile, shown) = (at(col, row, 256), at(col + 1, row + 1, 254));
-            let tile = IRect { x0: if vis.x0 < tx { i32::MIN } else { tile.x0 }, y0: if vis.y0 < ty { i32::MIN } else { tile.y0 }, ..tile }.intersect(clip);
+            let tile = IRect { x0: if vis.x0 < px { i32::MIN } else { tile.x0 }, y0: if vis.y0 < py { i32::MIN } else { tile.y0 }, ..tile }.intersect(clip);
             let shown = IRect { x0: if col == 0 { i32::MIN } else { shown.x0 }, y0: if row == 0 { i32::MIN } else { shown.y0 }, ..shown }.intersect(clip);
             let q = r.intersect(tile);
             col += 254;
@@ -376,21 +380,56 @@ fn curves(segs: &[Seg], r: IRect, (tx, ty): (i32, i32), (evenodd, convex): (bool
 impl Canvas<'static> {
     /// A white canvas, the color of a page with no background.
     pub fn new(width: u32, height: u32) -> Canvas<'static> {
-        Canvas { width, height, pixels: Pixels::Own(vec![0xffff_ffff; width as usize * height as usize]), by: (0.0, 0.0) }
+        Canvas { width, height, pixels: Pixels::Own(vec![0xffff_ffff; width as usize * height as usize]), by: (0.0, 0.0), nest: (0, 0) }
     }
 
     /// A canvas that owns `pixels` (`width * height` of them).
     pub fn from_vec(width: u32, height: u32, pixels: Vec<u32>) -> Canvas<'static> {
         assert_eq!(pixels.len(), width as usize * height as usize, "a canvas of {width}x{height}");
-        Canvas { width, height, pixels: Pixels::Own(pixels), by: (0.0, 0.0) }
+        Canvas { width, height, pixels: Pixels::Own(pixels), by: (0.0, 0.0), nest: (0, 0) }
     }
 }
 
 impl<'a> Canvas<'a> {
+    /// The pixels `r`, all on the canvas.
+    pub(crate) fn copy(&self, r: IRect) -> Vec<u32> {
+        let mut out = Vec::with_capacity((r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize);
+        self.rows(r).for_each(|row| out.extend_from_slice(row));
+        out
+    }
+
+    /// `copy`, or the color if there is only one.
+    pub(crate) fn under(&self, r: IRect) -> crate::layer::Under {
+        let one = crate::layer::Under::Flat(self.pixels[r.y0 as usize * self.width as usize + r.x0 as usize]);
+        if self.has(r, &one) { one } else { crate::layer::Under::Pixels(self.copy(r)) }
+    }
+
+    /// Are the pixels `r` these ones?
+    pub(crate) fn has(&self, r: IRect, under: &crate::layer::Under) -> bool {
+        match under {
+            crate::layer::Under::Flat(c) => self.rows(r).all(|row| row.iter().fold(0, |d, p| d | p ^ c) == 0),
+            crate::layer::Under::Pixels(px) => self.rows(r).zip(px.chunks_exact((r.x1 - r.x0) as usize)).all(|(a, b)| a == b),
+        }
+    }
+
+    /// The rows of the pixels `r`, all on the canvas.
+    pub(crate) fn rows(&self, r: IRect) -> impl Iterator<Item = &[u32]> {
+        let w = self.width as usize;
+        self.pixels.chunks_exact(w.max(1)).take(r.y1 as usize).skip(r.y0 as usize).map(move |row| &row[r.x0 as usize..r.x1 as usize])
+    }
+
+    /// Put `px` on the pixels `r`, all on the canvas.
+    pub(crate) fn put(&mut self, r: IRect, px: &[u32]) {
+        let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
+        for (row, from) in self.pixels.chunks_exact_mut(w).skip(r.y0 as usize).zip(px.chunks_exact(n)) {
+            row[r.x0 as usize..r.x1 as usize].copy_from_slice(from);
+        }
+    }
+
     /// A canvas that draws into `pixels` (`width * height` of them), the buffer of a window: no copy of the frame is made.
     pub fn over(width: u32, height: u32, pixels: &'a mut [u32]) -> Canvas<'a> {
         assert_eq!(pixels.len(), width as usize * height as usize, "a canvas of {width}x{height}");
-        Canvas { width, height, pixels: Pixels::Lent(pixels), by: (0.0, 0.0) }
+        Canvas { width, height, pixels: Pixels::Lent(pixels), by: (0.0, 0.0), nest: (0, 0) }
     }
 
     pub fn bounds(&self) -> IRect {
@@ -695,7 +734,7 @@ impl<'a> Canvas<'a> {
     /// Fill the outline `segs`, moved by `(tx, ty)`, whose box is `r`. Chrome draws the page in raster tiles. When the box reaches out of the clip
     /// or out of a tile, Skia cuts the outline there, and the curves then have other line segments (`clipper.rs`).
     fn fill_curves(&mut self, segs: &[Seg], r: IRect, by: (i32, i32), rule: (bool, bool), color: u32, clip: IRect) {
-        curves(segs, r, by, rule, clip, self.bounds(), &mut |at, size, mask, again, shown| {
+        curves(segs, r, (by, self.nest), rule, clip, self.bounds(), &mut |at, size, mask, again, shown| {
             self.mask(at, size, mask, color, shown);
             self.dots(at, size.0, again, color, shown);
         });
@@ -725,7 +764,7 @@ impl<'a> Canvas<'a> {
         let (rw, rh) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
         if rw > MAX_SIDE || rh > MAX_SIDE || rw * rh > 1 << 22 {
             // Too big for a mask.
-            let mut c = Canvas { width: w as u32, height: (vis.y1 - vis.y0) as u32, pixels: Pixels::Own(vec![0xff00_0000; n]), by: (0.0, 0.0) };
+            let mut c = Canvas { width: w as u32, height: (vis.y1 - vis.y0) as u32, pixels: Pixels::Own(vec![0xff00_0000; n]), by: (0.0, 0.0), nest: (0, 0) };
             let all = c.bounds();
             c.fill_poly_at(&crate::stroke::flat(segs, how, how.wide(segs)), (tx - vis.x0, ty - vis.y0), evenodd, 0xffff_ffff, all);
             return Some(Cover { r: vis, mask: c.pixels.into_vec().into_iter().map(|p| p as u8).collect(), again: Vec::new() });
@@ -757,7 +796,7 @@ impl<'a> Canvas<'a> {
             }
         };
         if let How::Fill { .. } = how {
-            curves(segs, r, (tx, ty), (evenodd, convex), clip, self.bounds(), &mut put);
+            curves(segs, r, ((tx, ty), self.nest), (evenodd, convex), clip, self.bounds(), &mut put);
         } else {
             let (mask, again) = lines(how.shown(segs), how, (b[0], b[1]), how.wide(segs), r, clip);
             put((r.x0, r.y0), (rw, rh), &mask, &again, clip);

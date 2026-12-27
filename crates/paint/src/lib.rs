@@ -279,22 +279,37 @@ fn items(st: &mut State, canvas: &mut Canvas, list: &[Item], off: (i32, i32)) {
     }
 }
 
-/// Draw the picture of shapes `px` on the pixels `r`, as an inline `<svg>` is drawn. False: draw its bitmap.
+/// Draw the picture of shapes `px` on the pixels `r`, as an inline `<svg>` is drawn. `off`: where the page starts. False: draw its bitmap.
 #[cold]
 #[inline(never)]
-fn shapes(st: &mut State, canvas: &mut Canvas, px: &bare_html::dom::Pixels, r: IRect, room: (f32, f32), clip: IRect) -> bool {
-    let (w, h) = ((r.x1 - r.x0).max(0) as u32, (r.y1 - r.y0).max(0) as u32);
-    if u64::from(w) * u64::from(h) > layer::MAX_TILE || st.slide != (0.0, 0.0) {
+fn shapes(st: &mut State, canvas: &mut Canvas, px: &bare_html::dom::Pixels, r: IRect, off: (i32, i32), room: (f32, f32), clip: IRect) -> bool {
+    let size = ((r.x1 - r.x0).max(0) as u32, (r.y1 - r.y0).max(0) as u32);
+    if u64::from(size.0) * u64::from(size.1) > layer::MAX_TILE || st.slide != (0.0, 0.0) {
         return false;
     }
     let clip = clip.intersect(r);
-    if clip.intersect(canvas.bounds()).is_empty() {
+    let vis = clip.intersect(canvas.bounds());
+    if vis.is_empty() {
         return true;
     }
-    let Some(list) = st.scaled.list(px, (w, h), room) else { return false };
+    let outer = canvas.nest;
+    let nest = (outer.0 + r.x0 - off.0, outer.1 + r.y0 - off.1);
+    // The same pixels under it give the same pixels each time.
+    let part = IRect { x0: vis.x0 - r.x0, y0: vis.y0 - r.y0, x1: vis.x1 - r.x0, y1: vis.y1 - r.y0 };
+    if let Some(done) = st.scaled.drawn(px, size, room, nest, part)
+        && canvas.has(vis, &done.before)
+    {
+        canvas.put(vis, &done.after);
+        return true;
+    }
+    let before = canvas.under(vis);
+    let Some(list) = st.scaled.list(px, size, room) else { return false };
     let State { glyphs, layers, saved, rounds, offsets, scaled, row, spare, .. } = st;
     let mut own = State { glyphs, list: &list, clips: &mut vec![clip], layers, saved, rounds, offsets, scaled, row, spare, view: None, scale: 1.0, base: st.base, slide: (0.0, 0.0) };
+    canvas.nest = nest;
     items(&mut own, canvas, &list.items, (r.x0, r.y0));
+    canvas.nest = outer;
+    st.scaled.keep(px, size, room, nest, part, before, canvas.copy(vis));
     true
 }
 
@@ -306,7 +321,7 @@ fn single(st: &mut State, canvas: &mut Canvas, l: &layer::Layer, r: IRect, off: 
     let tile = IRect { x0: x, y0: y, x1: x + l.tile.0 as i32, y1: y + l.tile.1 as i32 };
     let within = |a: i32, b: i32, c: i32, d: i32| a <= c && d <= b;
     let one = (!l.repeat.0 || within(tile.x0, tile.x1, r.x0, r.x1)) && (!l.repeat.1 || within(tile.y0, tile.y1, r.y0, r.y1));
-    st.scale == 1.0 && l.color == 0 && l.part.is_none() && one && shapes(st, canvas, &l.bitmap.2, tile, (l.tile.0 as f32, l.tile.1 as f32), clip.intersect(r))
+    st.scale == 1.0 && l.color == 0 && l.part.is_none() && one && shapes(st, canvas, &l.bitmap.2, tile, off, (l.tile.0 as f32, l.tile.1 as f32), clip.intersect(r))
 }
 
 /// `items`. With `SCALED` false the scale is the constant 1, so each map to device pixels folds away. `SLID`: `st.slide` is not zero.
@@ -358,7 +373,7 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             Item::Path { at: from, n, color, how } => canvas.draw_path(&list.segs[from as usize..(from + n) as usize], how, color, off, s, clip),
             Item::Image { r, at: k } => {
                 let (bitmap, _, room) = &list.images[k as usize];
-                if !(bitmap.2.is_vector() && shapes(st, canvas, &bitmap.2, at(r), (room.0 * s, room.1 * s), clip)) {
+                if !(bitmap.2.is_vector() && shapes(st, canvas, &bitmap.2, at(r), off, (room.0 * s, room.1 * s), clip)) {
                     canvas.draw_image(at(r), clip, &list.images[k as usize], st.scaled)
                 }
             }
@@ -568,7 +583,7 @@ fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_
             }
         }
     }
-    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0) };
+    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0), nest: (0, 0) };
     st.clips.push(sub.bounds());
     items(st, &mut sub, body, (-r.x0, -r.y0));
     st.clips.pop();

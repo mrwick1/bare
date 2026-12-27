@@ -595,16 +595,19 @@ impl Canvas<'_> {
         // One tile holds all: Chrome draws it in place, with the numbers of the raster tile. It draws the others from the picture of one tile.
         let one = |a: Axis, from: i32, to: i32| a.zero + from as f32 * a.step >= 0.0 && a.zero + (to - 1) as f32 * a.step < a.size;
         let placed = s == 1.0 && one(xs, r.x0, r.x1) && one(ys, r.y0, r.y1);
+        // Where the raster tile of a pixel starts.
+        let nest = self.nest;
+        let tile = |p: i32, nest: i32| raster_tile(p + nest) - nest;
         // The pattern starts at the raster tile of the page, or at the corner of the picture of one tile.
-        let place = |p: i32, off: i32, origin: i32, size: u32| {
+        let place = |p: i32, off: i32, nest: i32, origin: i32, size: u32| {
             let p = p - off;
             if placed || s != 1.0 {
-                return cell(p);
+                return cell(p + nest);
             }
             let p = p - origin;
             (if (0..size as i32).contains(&p) { p } else { p.rem_euclid(size as i32) } & 7) as usize
         };
-        let column = |x| place(x, off.0, g.origin.0, g.tile.0);
+        let column = |x| place(x, off.0, nest.0, g.origin.0, g.tile.0);
         row.clear();
         row.resize((vis.x1 - vis.x0) as usize, 0);
         let stride = self.width as usize;
@@ -614,7 +617,7 @@ impl Canvas<'_> {
         for y in vis.y0..vis.y1 {
             let cov = round.as_ref().map_or(&[][..], |r| r.row(y));
             let v = ys.at(y);
-            let dither = &DITHER[place(y, off.1, g.origin.1, g.tile.1)];
+            let dither = &DITHER[place(y, off.1, nest.1, g.origin.1, g.tile.1)];
             let under = &self.pixels[y as usize * stride + vis.x0 as usize..][..row.len()];
             macro_rules! each {
                 ($color:expr) => { each!((vis.x0, vis.x1), $color) };
@@ -658,18 +661,18 @@ impl Canvas<'_> {
                 // Along y only: one color for the row.
                 Field::Line { a, b, c } if a == 0.0 => {
                     let down = |y: i32| {
-                        let (py, ty) = (y - off.1, raster_tile(y - off.1));
+                        let (py, ty) = (y - off.1, tile(y - off.1, nest.1));
                         fma((py - ty) as f32 + 0.5, b, (f64::from(b) * f64::from(ty - g.origin.1)) as f32 + c)
                     };
                     let color = walk.at(if placed { down(y) } else { fma(v, b, c) });
                     each!(|_| color)
                 }
                 Field::Line { a, b, c } if placed => {
-                    let (py, ty) = (y - off.1, raster_tile(y - off.1));
+                    let (py, ty) = (y - off.1, tile(y - off.1, nest.1));
                     let mut from = vis.x0;
                     while from < vis.x1 {
                         // The columns of one raster tile.
-                        let tx = raster_tile(from - off.0);
+                        let tx = tile(from - off.0, nest.0);
                         let to = vis.x1.min(tx + 255 + off.0);
                         let c = (f64::from(a) * f64::from(tx - g.origin.0) + f64::from(b) * f64::from(ty - g.origin.1)) as f32 + c;
                         let base = f64::from(fma((py - ty) as f32 + 0.5, b, c));

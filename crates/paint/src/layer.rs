@@ -95,15 +95,33 @@ pub(crate) fn one(image: &Bitmap, tile: (f64, f64), at: impl Fn(usize, f32) -> f
 }
 
 /// The pictures that were scaled, by (the pixels of the picture, width, height, the bits of the room of a picture of shapes).
+type Key = (usize, u32, u32, [u32; 2]);
 type ListEntry = (bare_html::dom::Pixels, Option<Rc<crate::display::DisplayList>>);
 type ScaledEntry = (bare_html::dom::Pixels, Arc<[u32]>);
 
+/// The pixels before and after a picture of shapes was drawn. The next frame often has the same ones before.
+pub(crate) struct Drawn {
+    /// The key holds its address.
+    _px: bare_html::dom::Pixels,
+    pub before: Under,
+    pub after: Vec<u32>,
+}
+
+/// What was under a picture: one color, or other pixels.
+#[derive(PartialEq)]
+pub(crate) enum Under {
+    Flat(u32),
+    Pixels(Vec<u32>),
+}
+
 #[derive(Default)]
 pub struct Scaled {
-    map: HashMap<(usize, u32, u32, [u32; 2]), ScaledEntry>,
+    map: HashMap<Key, ScaledEntry>,
     bytes: usize,
     /// The items of pictures of shapes, by the same key.
-    lists: HashMap<(usize, u32, u32, [u32; 2]), ListEntry>,
+    lists: HashMap<Key, ListEntry>,
+    /// The pixels of pictures of shapes as the page has them, by the same key, the place on the page and the part that shows.
+    drawn: HashMap<(Key, (i32, i32), IRect), Drawn>,
     /// How many pictures were scaled (not found in `map`): a test reads it.
     pub made: usize,
 }
@@ -127,15 +145,31 @@ impl Scaled {
             }
             None => resize(&bitmap.2, (bitmap.0, bitmap.1), (w, h)).into(),
         };
-        if self.map.len() >= MAX_ENTRIES || self.bytes + px.len() * 4 > MAX_BYTES {
-            self.map.clear();
-            self.bytes = 0;
-        }
-        self.bytes += px.len() * 4;
+        self.make_room(px.len());
         self.made += 1;
         // The map holds the source too: the pointer in the key stays the address of this picture and no other.
         self.map.insert(key, (bitmap.2.clone(), px.clone()));
         px
+    }
+
+    fn make_room(&mut self, pixels: usize) {
+        if self.map.len() + self.drawn.len() >= MAX_ENTRIES || self.bytes + pixels * 4 > MAX_BYTES {
+            self.map.clear();
+            self.drawn.clear();
+            self.bytes = 0;
+        }
+        self.bytes += pixels * 4;
+    }
+
+    /// The picture of shapes `px` as it was drawn at the place `at` of the page, where `part` of it shows.
+    pub(crate) fn drawn(&self, px: &bare_html::dom::Pixels, (w, h): (u32, u32), room: (f32, f32), at: (i32, i32), part: IRect) -> Option<&Drawn> {
+        self.drawn.get(&((px.addr(), w, h, [room.0.to_bits(), room.1.to_bits()]), at, part))
+    }
+
+    /// Keep the pixels for `drawn`.
+    pub(crate) fn keep(&mut self, px: &bare_html::dom::Pixels, (w, h): (u32, u32), room: (f32, f32), at: (i32, i32), part: IRect, before: Under, after: Vec<u32>) {
+        self.make_room(after.len() + if let Under::Pixels(p) = &before { p.len() } else { 0 });
+        self.drawn.insert(((px.addr(), w, h, [room.0.to_bits(), room.1.to_bits()]), at, part), Drawn { _px: px.clone(), before, after });
     }
 
     /// The items that draw the picture of shapes `px` on `w` by `h` pixels. `None`: it is not one, or its text is not an SVG file.
