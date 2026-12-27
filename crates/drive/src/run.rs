@@ -179,6 +179,16 @@ impl Host {
             Host::Window(r) => r.wait_work(seen, if CANCEL.with(|c| c.borrow().is_some()) { until.min(Instant::now() + Duration::from_millis(100)) } else { until }),
             // On the benchmark clock the page moves the clock to its next event and nothing sleeps (`Page::nap`).
             Host::Local(p) if bare_net::vclock::on() => p.nap(Some(until), Duration::ZERO, Duration::MAX),
+            // A job that ends (a reply, a message) ends the sleep (`Page::pause`); a tick that runs nothing was the end of another page's
+            // job, so the sleep goes on. With a token the sleep is in slices of 20 ms, so that a cancellation ends it.
+            Host::Local(p) => {
+                while !cancelled() {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() || (p.pause(if CANCEL.with(|c| c.borrow().is_some()) { left.min(Duration::from_millis(20)) } else { left }) && p.tick().0) {
+                        break;
+                    }
+                }
+            }
             // The standalone driver has no token: preserve its single sleep instead of adding polling wakeups.
             _ if CANCEL.with(|c| c.borrow().is_none()) => std::thread::sleep(until.saturating_duration_since(Instant::now())),
             // In slices, so that a cancellation ends the sleep (the loop then ends the step).
