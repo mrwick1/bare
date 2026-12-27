@@ -55,7 +55,7 @@ mod ink;
 mod meters;
 mod vertical;
 
-use backgrounds::{Boxed, layered};
+use backgrounds::{Boxed, layered, pictures};
 use bare_css::cascade::Pictures;
 use effects::{Open, icon};
 pub(crate) use effects::{clip_shape, unit};
@@ -76,6 +76,8 @@ pub enum Item {
     Slant,
     /// A rectangle with round corners: `DisplayList::shapes[shape]`.
     Fill { shape: u32, color: u32 },
+    /// `Fill` that Chrome draws as a box, cut by the shape: the pixels on the curve round in another way.
+    Cut { shape: u32, color: u32 },
     /// What is in `shapes[shape]` and not in `shapes[shape + 1]`: a round border.
     Ring { shape: u32, color: u32 },
     /// One side of a round border: what is in `shapes[shape]`, not in `shapes[shape + 1]` and not in two outlines of 6 points each (`points[at]`). The point
@@ -159,7 +161,7 @@ pub struct DisplayList {
     pub text: String,
     /// The color of the page behind everything: the canvas.
     pub background: u32,
-    /// The shapes of `Item::Fill` and `Item::Ring`.
+    /// The shapes of `Item::Fill`, `Item::Cut` and `Item::Ring`.
     pub shapes: Vec<Shape>,
     /// The shadows of `Item::Cast`.
     pub casts: Vec<crate::shadow::Cast>,
@@ -1354,12 +1356,10 @@ impl<'a> Builder<'a> {
                     if bg >> 24 != 0 && f.node != self.propagated {
                         match round {
                             Some(s) => {
-                                edge = self.edge_of(f, style);
+                                edge = self.edge_of(f, style, 1);
                                 self.open_edge(line, s, edge);
-                                if sliced.is_some() {
-                                    self.cut(line, s);
-                                    self.rect(line, b, bg);
-                                    self.uncut(line, s);
+                                if sliced.is_some() || edge == Bleed::Cut {
+                                    self.cut_rect(line, s, bg);
                                 } else {
                                     self.fill(line, edge.background(s), bg);
                                 }
@@ -1415,10 +1415,10 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// `Bleed` for a box with round corners and a background. Chrome does nothing for the box of an inline element.
+    /// `Bleed` for a box with round corners and a background of so many `things`: a color and pictures. Chrome does nothing for the box of an inline element.
     #[inline(never)]
-    fn edge_of(&self, f: &Fragment, style: &ComputedStyle) -> Bleed {
-        if style.get(Property::Display) == Value::Keyword(Keyword::Inline) && self.tree.kind(f.node) == Kind::Inline { Bleed::Own } else { edge_of(style) }
+    fn edge_of(&self, f: &Fragment, style: &ComputedStyle, things: usize) -> Bleed {
+        if style.get(Property::Display) == Value::Keyword(Keyword::Inline) && self.tree.kind(f.node) == Kind::Inline { Bleed::Own } else { edge_of(style, things) }
     }
 
     /// `decor` of a box with a property that few elements use: a shadow, a picture, a mask, a border image.
@@ -1435,23 +1435,26 @@ impl<'a> Builder<'a> {
             self.box_shadows(line, f, i, style, b, round, false);
         }
         let own = f.node != self.propagated;
+        let n = pictures(self.tree.styles, set);
+        let things = usize::from(bg >> 24 != 0) + n;
         let edge = match round {
-            Some(_) if own && !masked && (bg >> 24 != 0 || set.find(Property::BackgroundImage).is_some()) && set.find(Property::BorderImageSource).is_none() => match self.edge_of(f, style) {
-                // The background ends inside of the border.
-                Bleed::Shared if set.find(Property::BackgroundClip).is_some() => Bleed::Own,
+            Some(_) if own && !masked && things > 0 && set.find(Property::BorderImageSource).is_none() => match self.edge_of(f, style, things) {
+                // No border: the picture and what is under it are cut once.
+                Bleed::Own if things > 1 && borderless(style) => Bleed::Shared,
                 e => e,
             },
             _ => Bleed::Own,
         };
-        let under = round.map(|s| {
+        if let Some(s) = round {
             self.open_edge(line, s, edge);
-            edge.background(s)
-        });
+        }
         if own && !masked && layered(self.tree.styles, set) {
-            self.layers(line, set, Boxed { f, i, style, b, round: under, canvas: None }, bg);
+            self.layers(line, set, Boxed { f, i, style, b, round, edge, canvas: None }, bg);
         } else if own && !masked {
+            let under = round.map(|s| edge.background(s));
             if bg >> 24 != 0 {
                 match under {
+                    Some(s) if edge == Bleed::Cut || n > 0 && matches!(edge, Bleed::Under(_)) => self.cut_rect(line, s, bg),
                     Some(s) => self.fill(line, s, bg),
                     None => self.rect(line, b, bg),
                 }
@@ -1589,7 +1592,7 @@ impl<'a> Builder<'a> {
         let (f, view) = (self.frags[i], self.view);
         let Some(root_style) = self.tree.styles.style(root) else { return };
         if layered(self.tree.styles, set) {
-            let boxed = Boxed { f: &f, i, style: root_style, b: border_box(&f), round: None, canvas: Some(view) };
+            let boxed = Boxed { f: &f, i, style: root_style, b: border_box(&f), round: None, edge: Bleed::Own, canvas: Some(view) };
             return self.layers(false, set, boxed, 0);
         }
         let area = padding_box(&f, root_style);
@@ -1670,8 +1673,8 @@ impl<'a> Builder<'a> {
             // Around the hole Chrome fills up to `blur` past the box, and as far as the shadow moves.
             let f = blur + e.max(0.0);
             let frame = [r[0] - f + dx - dx.max(0.0), r[1] - f + dy - dy.max(0.0), r[2] + f + dx - dx.min(0.0), r[3] + f + dy - dy.min(0.0)];
-            // An opaque background hides the shadow under a round edge better than a cut does: Chrome cuts one pixel further in, with the same corners.
-            let edge = if !inset && !edge.is_square() && opaque { Shape::new(edge.inset(1, 1, 1, 1).r, edge.rad) } else { edge };
+            // An opaque background hides the shadow under a round edge better than a cut does: Chrome cuts one pixel further in.
+            let edge = if !inset && !edge.is_square() && opaque { edge.inset(1, 1, 1, 1) } else { edge };
             let at = self.list.casts.len() as u32;
             self.list.casts.push(crate::shadow::Cast { edge, soft, rad: shape.rad, frame, sigma, inset, color });
             self.push(line, Item::Cast(at));
@@ -2874,36 +2877,48 @@ enum Bleed {
     Under([f32; 4]),
     /// A border that shows the background: both are cut by one edge.
     Shared,
+    /// The same with only one thing to draw. Chrome needs no layer for it.
+    Cut,
 }
 
 impl Bleed {
     fn background(self, s: Shape) -> Shape {
         match self {
-            Bleed::Own => s,
+            Bleed::Own | Bleed::Cut => s,
             Bleed::Under(under) => Shape { under, ..s },
             Bleed::Shared => Shape::square(s.r),
         }
     }
 }
 
+/// No side has a border.
+fn borderless(style: &ComputedStyle) -> bool {
+    use Property as P;
+    [(P::BorderTopWidth, P::BorderTopStyle), (P::BorderRightWidth, P::BorderRightStyle), (P::BorderBottomWidth, P::BorderBottomStyle), (P::BorderLeftWidth, P::BorderLeftStyle)]
+        .iter()
+        .all(|&(w, s)| style.px(w) <= 0.0 || matches!(style.get(s), Value::Keyword(Keyword::None | Keyword::Hidden)))
+}
+
 /// `Bleed` for the colors and the lines of the borders.
-fn edge_of(style: &ComputedStyle) -> Bleed {
+fn edge_of(style: &ComputedStyle, things: usize) -> Bleed {
     use Property as P;
     let mut under = [0.0; 4];
     let sides = [(P::BorderTopWidth, P::BorderTopStyle, P::BorderTopColor), (P::BorderRightWidth, P::BorderRightStyle, P::BorderRightColor), (P::BorderBottomWidth, P::BorderBottomStyle, P::BorderBottomColor), (P::BorderLeftWidth, P::BorderLeftStyle, P::BorderLeftColor)];
     let color = style.color(P::BorderTopColor);
-    let (mut opaque, mut even) = (true, color.a > 0 && color.a < 255);
+    let (mut opaque, mut even) = (true, color.a < 255);
     for ((w, s, c), by) in sides.into_iter().zip(&mut under) {
         let (w, s, c) = (style.px(w), style.get(s), style.color(c));
         let shown = w > 0.0 && !matches!(s, Value::Keyword(Keyword::None | Keyword::Hidden));
         opaque &= w <= 0.0 || shown && c.a == 255 && !matches!(s, Value::Keyword(Keyword::Dashed | Keyword::Dotted));
-        even &= shown && c == color && s == Value::Keyword(Keyword::Solid);
-        *by = w / if s == Value::Keyword(Keyword::Double) { 6.0 } else { 2.0 };
+        // Sides that no one sees need no line of their own.
+        even &= if color.a == 0 { !shown || c.a == 0 } else { shown && c == color && s == Value::Keyword(Keyword::Solid) };
+        *by = if shown { w } else { 0.0 } / if s == Value::Keyword(Keyword::Double) { 6.0 } else { 2.0 };
     }
     match () {
         _ if opaque && under != [0.0; 4] => Bleed::Under(under),
-        _ if even => Bleed::Shared,
-        _ => Bleed::Own,
+        _ if !even || under == [0.0; 4] => Bleed::Own,
+        _ if color.a == 0 && things < 2 => Bleed::Cut,
+        _ => Bleed::Shared,
     }
 }
 

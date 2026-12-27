@@ -111,7 +111,7 @@ pub enum Shape<'a> {
     /// The curves of a shape filled with a gradient.
     ShadePath(&'a [Seg], How, Server),
     /// The shapes up to the matching `End` show only inside these polygons.
-    Clip(&'a [(f32, f32)], bool),
+    Clip(&'a [(f32, f32)], bool, Option<(Vec<Seg>, How)>),
     /// The shapes up to `Masked` are a mask for the ones up to the matching `End`.
     Mask,
     /// `region`: the corners of the box that the mask can show, in pixels, and `Effect::soft`.
@@ -148,21 +148,29 @@ fn fade(c: u32, k: f32) -> Option<u32> {
     (a > 0).then_some(a << 24 | c & 0xff_ffff)
 }
 
+/// The attribute that `page` gives to the `<svg>` of a file: the room of the picture before its sides went to whole pixels. No page can write it.
+const ROOM: &str = "\0room";
+
 /// Where the user space of the `<svg>` `root` is in the pixel box `(x, y, w, h)`: the `viewBox` fitted in the box as `preserveAspectRatio` says.
+/// The sums are in 64 bits and in the order of Chrome, and the matrix is cut to 32 bits at the end.
 fn root_map(doc: &Document, root: NodeId, (x, y, w, h): (f32, f32, f32, f32)) -> Map {
-    match view_box(doc, root) {
-        Some((vx, vy, vw, vh)) => {
-            let (sx, sy) = (w / vw, h / vh);
-            let how = attr(doc, root, "preserveAspectRatio").map_or("", str::trim);
-            if how == "none" {
-                return Map::new([sx, 0.0, 0.0, sy, x - vx * sx, y - vy * sy]);
-            }
-            let s = if how.ends_with("slice") { sx.max(sy) } else { sx.min(sy) };
-            let part = |min: &str, max: &str| if how.contains(min) { 0.0 } else if how.contains(max) { 1.0 } else { 0.5 };
-            Map::new([s, 0.0, 0.0, s, x + (w - vw * s) * part("xMin", "xMax") - vx * s, y + (h - vh * s) * part("YMin", "YMax") - vy * s])
-        }
-        None => Map::new([1.0, 0.0, 0.0, 1.0, x, y]),
-    }
+    let Some(view) = view_box(doc, root) else { return Map::new([1.0, 0.0, 0.0, 1.0, x, y]) };
+    let room = attr(doc, root, ROOM).and_then(|v| v.split_once(' ')).and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)));
+    let (rw, rh) = room.unwrap_or((w, h));
+    // The picture is fitted in its room, and then stretched to the whole pixels.
+    let (kx, ky) = (f64::from(w / rw), f64::from(h / rh));
+    let [vx, vy, vw, vh, pw, ph] = [view.0, view.1, view.2, view.3, rw, rh].map(f64::from);
+    let how = attr(doc, root, "preserveAspectRatio").map_or("", str::trim);
+    let part = |min: &str, max: &str| if how.contains(min) { 0.0 } else if how.contains(max) { 1.0 } else { 0.5 };
+    let (sx, sy, dx, dy) = if how == "none" {
+        (pw / vw, ph / vh, 0.0, 0.0)
+    } else if (vw / vh < pw / ph) != how.ends_with("slice") {
+        (ph / vh, ph / vh, (vw - pw * vh / ph) * part("xMin", "xMax"), 0.0)
+    } else {
+        (pw / vw, pw / vw, 0.0, (vh - ph * vw / pw) * part("YMin", "YMax"))
+    };
+    let (ax, ay) = (kx * sx, ky * sy);
+    Map::new([ax as f32, 0.0, 0.0, ay as f32, (f64::from(x) + kx * (sx * (-vx - dx))) as f32, (f64::from(y) + ky * (sy * (-vy - dy))) as f32])
 }
 
 /// The four numbers of a `viewBox` with an area.
@@ -1210,10 +1218,9 @@ fn page(text: &str, (w, h): (u32, u32), room: (f32, f32)) -> Option<Document> {
     if (w, h) != size && view_box(&doc, root).is_none() {
         doc.set_attr(root, "viewBox", &format!("0 0 {} {}", size.0, size.1));
         doc.set_attr(root, "preserveAspectRatio", "none");
-    } else if room != (w as f32, h as f32) && view_box(&doc, root).is_some() {
-        let [sx, _, _, sy, x, y] = root_map(&doc, root, (0.0, 0.0, room.0, room.1)).m;
-        doc.set_attr(root, "viewBox", &format!("{} {} {} {}", -x / sx, -y / sy, room.0 / sx, room.1 / sy));
-        doc.set_attr(root, "preserveAspectRatio", "none");
+    }
+    if room != (w as f32, h as f32) {
+        doc.set_attr(root, ROOM, &format!("{} {}", room.0, room.1));
     }
     let style = format!("{};display:block!important;position:static!important;width:{w}px!important;height:{h}px!important", attr(&doc, root, "style").unwrap_or(""));
     doc.set_attr(root, "style", &style);

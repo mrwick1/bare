@@ -782,7 +782,7 @@ fn a_rounded_dashed_or_dotted_border_follows_the_curve_in_dashes() {
 fn the_round_borders_fixture() {
     let c = render(fixture!("roundborders"));
     // Against Chrome 159: 4,554 pixels differ, most at the ends of the dashes.
-    assert_eq!(c.hash(), 0x0aaa_f2b1_1bd7_5411);
+    assert_eq!(c.hash(), 0xc412_6d62_3562_ee11);
 }
 
 #[test]

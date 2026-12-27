@@ -528,6 +528,12 @@ impl Nest {
         Nest { x: -r.x0, y: -r.y0, step }
     }
 
+    /// The layer of the box `r` (`Item::PushEdge`), which starts where the box starts. A box in more than one raster tile keeps the tiles of the page.
+    pub fn layer(self, r: IRect) -> Nest {
+        let one = |a: i32, b: i32| self.tile(a) == self.tile(b - 1);
+        if one(r.x0 + self.x, r.x1 + self.x) && one(r.y0 + self.y, r.y1 + self.y) { Nest { x: -r.x0, y: -r.y0, step: 1 << 20 } } else { self }
+    }
+
     /// `raster_tile`, here.
     #[inline(always)]
     pub fn tile(self, p: i32) -> i32 {
@@ -554,7 +560,7 @@ fn level(p: [f32; 4], d: f32) -> u32 {
 }
 
 /// `cov` of the color `p` with `d` of the pattern, over the pixel `under`: a pixel on the edge of a shape.
-fn rim(p: [f32; 4], d: f32, under: u32, cov: u8) -> u32 {
+fn rim((p, d): ([f32; 4], f32), under: u32, cov: u8) -> u32 {
     let u = [under >> 16 & 255, under >> 8 & 255, under & 255, under >> 24].map(|c| c as f32);
     let d = [d, d, d, 0.0];
     let (cov, a) = (f32::from(cov) * (1.0 / 255.0), p[3] / 255.0);
@@ -643,6 +649,8 @@ impl Canvas<'_> {
             let p = p - origin;
             (if (0..size as i32).contains(&p) { p } else { p.rem_euclid(size as i32) } & 7) as usize
         };
+        // The picture of one tile has whole colors.
+        let texel = |p: [f32; 4], d: f32| if placed { (p, d) } else { ([16, 8, 0, 24].map(|by| (level(p, d) >> by & 255) as f32), 0.0) };
         let column = |x| place(x, off.0, nest.x, g.origin.0, g.tile.0);
         row.clear();
         row.resize((vis.x1 - vis.x0) as usize, 0);
@@ -673,7 +681,7 @@ impl Canvas<'_> {
                         for x in ($from..left.min($to)).chain(right.max($from)..$to) {
                             let (at, cov) = ((x - vis.x0) as usize, cov[round.col(x)]);
                             if cov < 255 {
-                                row[at] = rim(color(x), dither[column(x)], under[at], cov);
+                                row[at] = rim(texel(color(x), dither[column(x)]), under[at], cov);
                             }
                         }
                     }
@@ -682,7 +690,7 @@ impl Canvas<'_> {
                             let cov = if y == last.1 { ends.1 } else { 255 }.min(if x == last.0 { ends.0 } else { 255 });
                             if cov < 255 {
                                 let at = (x - vis.x0) as usize;
-                                row[at] = rim(color(x), dither[column(x)], under[at], cov);
+                                row[at] = rim(texel(color(x), dither[column(x)]), under[at], cov);
                             }
                         }
                     }
@@ -693,10 +701,10 @@ impl Canvas<'_> {
                             match c.mask[k] {
                                 0 => row[at] = under[at],
                                 255 => {}
-                                cov => row[at] = rim(color(x), dither[column(x)], under[at], cov),
+                                cov => row[at] = rim(texel(color(x), dither[column(x)]), under[at], cov),
                             }
                             if let Some(&cov) = c.again.get(k).filter(|&&c| c != 0) {
-                                row[at] = rim(color(x), dither[column(x)], row[at], cov);
+                                row[at] = rim(texel(color(x), dither[column(x)]), row[at], cov);
                             }
                         }
                     }

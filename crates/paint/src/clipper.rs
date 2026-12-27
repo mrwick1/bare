@@ -15,6 +15,7 @@ pub fn cut(segs: &[Seg], clip: [f32; 4], cull: bool) -> Vec<Seg> {
             _ if top >= clip[3] || low <= clip[1] => {}
             Seg::Quad(a, b, d) => monotonic([a, b, d], |p| monotonic(p.map(turn), |p| c.quad(p.map(turn)))),
             Seg::Cubic(a, b, d, e) => monotonic_cubic([a, b, d, e], |p| monotonic_cubic(p.map(turn), |p| c.cubic(p.map(turn)))),
+            Seg::Conic(..) => debug_assert!(false, "Seg::quads was not called"),
         }
     }
     c.out

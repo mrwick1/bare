@@ -152,9 +152,12 @@ fn place(path: &[Verb], map: Map) -> Vec<Verb> {
 pub(crate) fn segs(path: &[Verb], close: bool) -> Vec<Seg> {
     let mut out = Vec::with_capacity(path.len() + 1);
     pieces(path, close, &mut out);
-    out
+    let mut quads = Vec::with_capacity(out.len());
+    out.into_iter().for_each(|s| s.quads(|s| quads.push(s)));
+    quads
 }
 
+/// The pieces of an outline, with its conics.
 fn pieces(path: &[Verb], close: bool, out: &mut Vec<Seg>) {
     let (mut from, mut start) = ((0.0, 0.0), (0.0, 0.0));
     for &v in path {
@@ -166,7 +169,7 @@ fn pieces(path: &[Verb], close: bool, out: &mut Vec<Seg>) {
             }
             Verb::Line(p) => out.push(Seg::Line(from, p)),
             Verb::Quad(c, p) => out.push(Seg::Quad(from, c, p)),
-            Verb::Conic(c, p, w) => crate::round::conic(out, [from, c, p], w),
+            Verb::Conic(c, p, w) => out.push(Seg::Conic(from, c, p, w)),
             Verb::Cubic(a, b, p) => out.push(Seg::Cubic(from, a, b, p)),
             Verb::Arc(..) => {}
         }
@@ -220,6 +223,12 @@ pub(super) fn fill(path: &[Verb], name: &str, map: Map, evenodd: bool) -> (Vec<S
     // A move and a scale keep the answer of the outline itself. A half circle of 9.3 is off by a last bit, and that makes it not convex.
     let convex = known || if turned { convex_in_tile(path, map) } else { convex(path) };
     filled(path, map, evenodd, convex)
+}
+
+/// The outline of a `name` element as a clip. Skia does not look if a clip is convex, but it knows it of an upright circle and round box.
+pub(super) fn clip(path: &[Verb], name: &str, map: Map, evenodd: bool) -> (Vec<Seg>, How) {
+    let path = place(path, Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    filled(&path, map, evenodd, matches!(name, "circle" | "ellipse" | "rect") && map.m[1] == 0.0 && map.m[2] == 0.0)
 }
 
 /// `convex` for a turned outline, with the numbers that Chrome has. The middle of a side of the box around an ellipse is on that side, but for

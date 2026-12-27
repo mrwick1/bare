@@ -76,10 +76,14 @@ impl DisplayList {
                 self.items.push(Item::Gradient { r: b, at: self.gradients.len() as u32 });
                 self.gradients.push(paint);
             }
-            Shape::Clip(pts, evenodd) => {
+            Shape::Clip(pts, evenodd, path) => {
                 let r = around(pts, b);
                 let (at, n) = self.points_of(pts);
-                open.push(self.open_effect(r, Effect { clip: Some((at, n, evenodd)), ..Effect::default() }));
+                let path = path.map(|(segs, how)| {
+                    self.segs.extend_from_slice(&segs);
+                    ((self.segs.len() - segs.len()) as u32, segs.len() as u32, how)
+                });
+                open.push(self.open_effect(r, Effect { clip: Some((at, n, evenodd)), path, ..Effect::default() }));
             }
             Shape::Mask => open.push(self.items.len()),
             Shape::Masked { luminance, region: (region, soft) } => {

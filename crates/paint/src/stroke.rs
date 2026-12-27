@@ -864,6 +864,7 @@ pub fn path_of(segs: &[Seg]) -> Vec<Verb> {
             Seg::Line(_, p) => Verb::Line(p),
             Seg::Quad(_, c, p) => Verb::Quad(c, p),
             Seg::Cubic(_, a, b, p) => Verb::Cubic(a, b, p),
+            Seg::Conic(_, a, p, w) => Verb::Conic(a, p, w),
         });
         at = Some(s.end());
         if s.end() == start && s.start() != start {
@@ -900,6 +901,11 @@ pub fn flat(segs: &[Seg], how: How, wide: Pt) -> Vec<Pt> {
                 Seg::Line(_, b) => b,
                 Seg::Quad(a, b, c) => quad_at([a, b, c], t),
                 Seg::Cubic(a, b, c, d) => cubic_at([a, b, c, d], t),
+                Seg::Conic(a, b, c, w) => {
+                    let (u, v, k) = ((1.0 - t) * (1.0 - t), t * t, 2.0 * w * t * (1.0 - t));
+                    let one = |a: f32, b: f32, c: f32| (a * u + b * k + c * v) / (u + k + v);
+                    (one(a.0, b.0, c.0), one(a.1, b.1, c.1))
+                }
             }
         }));
         at = Some(s.end());
