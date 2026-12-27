@@ -608,8 +608,6 @@ struct LazyPixels {
     /// Decodes the file of a picture that is kept as its file (the closure owns the file).
     file: Option<Box<dyn Fn() -> std::sync::Arc<[u32]> + Send + Sync>>,
     draw: Option<Draw>,
-    /// Dropped with the pixels (`Pixels::counted`).
-    _count: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 /// The pixels of a picture that others hold (`Pixels::weak`).
@@ -715,12 +713,7 @@ type Draw = Box<dyn Fn(u32, u32) -> Vec<u32> + Send + Sync>;
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), file: None, draw: None, _count: None }))
-    }
-
-    /// `px`, and a `count` that is dropped when the last clone goes: what the pixels take from a budget comes back then.
-    pub fn counted(px: std::sync::Arc<[u32]>, count: impl std::any::Any + Send + Sync) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None, draw: None, _count: Some(Box::new(count)) }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), file: None, draw: None }))
     }
 
     /// A name for the pixels that does not keep them.
@@ -731,7 +724,7 @@ impl Pixels {
     /// `lazy` for a picture of shapes: `draw` gives its pixels at any size, and `(w, h)` is its own size.
     pub fn vector((w, h): (u32, u32), draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
         let make = draw.clone();
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), file: None, draw: Some(Box::new(draw)), _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), file: None, draw: Some(Box::new(draw)) }))
     }
 
     /// Is it a picture of shapes (`vector`)?
@@ -746,7 +739,7 @@ impl Pixels {
 
     /// A picture that is kept as its file. `decode` makes the pixels at a read, and again after they went from the list.
     pub fn file(decode: impl Fn() -> std::sync::Arc<[u32]> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)), draw: None, _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)), draw: None }))
     }
 
     /// Reserve room in the list of kept pixels for the `n` pixels of a decode that starts now, or `None` when there is no room. Decodes that run
@@ -819,7 +812,7 @@ impl Pixels {
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None, draw: None, _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None, draw: None }))
     }
 }
 

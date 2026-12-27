@@ -71,7 +71,7 @@ A picture past the file budget (about 41 photos of 1.5 MB) still fails, with the
 
 These first tables are from before the merge with origin/main (see "Merge with origin/main" for the new numbers).
 
-Machine: archMachine (Ryzen 9 5900HX, 16 threads, 30 GB), shared with other builds (wall times are upper bounds; the claim is the
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. 16 threads, 30 GB (wall times are upper bounds; the claim is the
 instruction count). Tool: `bare-mcp` (open, screenshot), release build with symbols, loopback server, window 1280x800. RSS: after the first
 screenshot; peak: VmHWM. Instructions: `perf stat -e instructions:u` of the `bare-mcp` process, billions, with 5 to 20 repaints after the
 first screenshot. Repaint: a screenshot after a change of text (stack pages) or of the width of the photo (animation), median of 5 to 20.
@@ -136,7 +136,7 @@ Slow network (loopback server, 1 MB/s per photo, 1 run, final version of the ear
 3.28 s and 3.33 s. A connection that drops in the middle of photo 3 (1 run): 4 of 5 before and after, no hang. Not run again for this change: it
 does not touch the load of the bytes.
 
-## Merge with origin/main (36c58101)
+## Merge with origin/main (36c58101, then cc667a61)
 
 Main changed how pictures are drawn (`resize.rs`: soft edges, premultiplied, `sharp`, SVG shapes at the drawn size) and `Pixels` (`vector`, `at`). The
 merge needed these decisions:
@@ -156,33 +156,57 @@ First build of the merge used the copy for `sharp` and level over 0, and read th
 16 stacked 2000x1500 photos repaint in 808 ms (each frame decoded the sources that do not fit the list again). The copy at level 0 gives the same
 pixels (see above) and brought it to 35 ms.
 
-Same-main comparison (reference: `bare-mcp` built from origin/main 36c58101 in `~/.cache/10wh/base-src`; merged build = this branch).
-Same machine, same tool and page set as above. `matrix3.sh`, 3 runs, median [min-max]. `gal_*` and `stack_16` load 5 on main (page
-budget), so those rows do different work; the `mstack_16s`, `sharp_stack_16` and `mstack_16` rows load the same on both.
+The second merge (cc667a61, #1512 "added pictures") brought `Pixels::counted` and `WeakPixels` (elements with one URL share one bitmap). The
+budget refund of `counted` is what `Held` does here, so `counted` is not used and was not kept. `weak` is used, and works on a file picture.
+The conflicts: `dom.rs` (the `_count` field and `counted`), `images.rs` (main's `Count` against my `Held` and the load), two test
+files (`Arc::new(AtomicUsize::new(0))`: main's side).
+
+Same-main comparison. Reference: `bare-mcp` built from origin/main cc667a61 in `~/.cache/10wh/base-src`; merged build = this branch (merge of
+cc667a61). Same machine, tool and pages as above, window 1280x800. `matrix4.sh`, 3 runs, median [min-max]. On `gal_40` and `stack_16` main
+loads 5 and the merged build loads all, so those rows do different work. #1512 did not change how many photos main loads.
 
 | page | loaded main / merged | RSS MB main / merged | peak MB main / merged | G instr main / merged | repaint ms main / merged |
 |---|---|---|---|---|---|
-| gal_5 (5 photos 2000x1500) | 5 / 5 | 98.8 / 46.1 | 98.8 / 97.8 | 2.02 / 2.02 | 13.3 / 12.4 |
-| gal_40 | 5 / 40 | 101 / 106 | 101 / 187 | 2.08 / 15.19 | 12.9 / 23.0 |
-| mstack_16s (16 x 1200x750 at 1000x625) | 16 / 16 | 90.9 / 116.1 | 90.9 / 116.1 | 12.03 / 3.48 | 117 / 32.6 |
-| stack_16 (16 x 2000x1500 in 1200x750) | 5 / 16 | 98.3 / 118.1 | 98.3 / 135.6 | 7.02 / 8.08 | 69.2 / 35.1 |
-| sharp_stack_16 (16 x 1200x750 at 1000x625, pixelated) | 16 / 16 | 91.0 / 116.4 | 91.0 / 116.4 | 5.01 / 2.94 | 48.4 / 31.6 |
-| mstack_16 (16 x 1200x750 at their size) | 16 / 16 | 90.8 / 94.2 | 90.8 / 94.2 | 5.23 / 5.23 | 36 / 34.5 |
+| gal_5 (5 photos 2000x1500) | 5 / 5 | 100.7 / 46.7 | 100.7 / 98.6 | 2.02 / 2.02 | 9.8 / 9.8 |
+| gal_40 | 5 / 40 | 101.0 / 106.3 | 101.0 / 189.5 | 2.08 / 15.19 | 10.1 / 22.0 |
+| mstack_16s (16 x 1200x750 at 1000x625) | 16 / 16 | 90.9 / 116.6 | 90.9 / 116.6 | 12.03 / 3.48 | 94 / 28 |
+| stack_16 (16 x 2000x1500 in 1200x750) | 5 / 16 | 97.9 / 118.5 | 97.9 / 142 | 7.02 / 8.07 | 62 / 37 |
 
-- Under the old limit (the same photos on both): the same pixels, fewer instructions and a faster repaint where a picture is smaller than its source
-  (a repaint blits a copy; main reads the source rows each frame): mstack_16s 3.5 times fewer instructions, 3.6 times faster repaint. The price is
-  RSS: +25 MB on mstack_16s and sharp_stack_16 (the copies are 40 MB; main holds the 58 MB of sources and the merged build holds the copies and the
-  files and the allocator keeps the holes of the sources). At their own size: the same.
-- gal_5: RSS 46 MB, not 99.
-- gal_40: 40 photos show (main shows 5). First screenshot 2.1 s (main 0.34 s with 5 shown). It was 1.1 to 1.5 s before the merge: main's
-  `resize` halves each photo (more instructions per shown photo: 15.2 G for 36 shown photos). Peak 187 MB, as before the merge.
-- stack_16: 16 photos show on the merged build and 5 on main. Per shown photo the repaint is 2.2 ms (main 14 ms).
+gal_40 first screenshot: 0.29 s on main (5 shown), 1.66 s merged (40 shown, 36 boxes in the window).
+
+- Under the old limit (the same photos on both): the same pixels. Where a picture is smaller than its source, fewer instructions and a faster
+  repaint (a repaint blits the copy; main reads the source rows at each frame): mstack_16s 3.5 times fewer instructions, 3.4 times faster
+  repaint. The price is RSS: +26 MB on mstack_16s (the copies are 40 MB, and the allocator keeps the holes of the freed sources). gal_5: 46.7 MB, not 100.7.
+- gal_40: 40 photos show (main shows 5). The peak is 189 MB: 30 MB the process, 64 MB the files, 60 MB the pixels that the first 5 loads decode,
+  about 30 MB the decodes that run at once. Main's `resize` halves each photo, so a shown photo costs more instructions than before main's change.
+- stack_16: 16 photos show (main 5). Per shown photo the repaint is 2.3 ms (main 12 ms).
 
 Pixel check against the main build, byte for byte, same PNG: gal_5 (and after a scroll), 5 stacked, 20 small PNG, 5 progressive JPEG, mstack_16,
 mstack_16s, a photo at three sizes and at a taller size, a photo at two sizes (width animation), a zoom, a fade of 16 photos, 5 pixelated photos,
-16 pixelated stacked photos, 5 photos as `background-size: cover`, two SVG pictures (a circle at 300x200, a triangle at 77x51): 17 cells, equal. Not
-equal, as expected: gal_10, gal_40 and stack_16 (main fails photos that the merged build shows; which 5 of 10 main shows changes from run to run).
-The first 5 photos of gal_40 are byte for byte equal to main's.
+16 pixelated stacked photos, 5 photos as `background-size: cover`, two SVG pictures (a circle at 300x200, a triangle at 77x51): 15 pages, all equal.
+Not equal, as expected: gal_10, gal_40 and stack_16 (main fails photos that the merged build shows; which 5 of 10 main shows changes from run to run).
+
+### A capture at 2 pixels for each CSS pixel
+
+`open` with `device_scale_factor: 2` sets `devicePixelRatio` and nothing else: `bare-mcp` still paints at 1 pixel for each CSS pixel (the screenshot is
+1280x800). The first run with that option therefore measured nothing new. To draw at the size that a 2x capture draws, the pages have `zoom: 2` and
+the window is 2560x1600 (`z2_*.html`, `open` with `width` and `height`): each box is 2 times wider and taller. 3 runs, main / merged:
+
+| page | loaded | RSS MB | peak MB | G instr | repaint ms |
+|---|---|---|---|---|---|
+| z2 gal_5 | 5 / 5 | 108.4 / 58.8 | 123.4 / 110.8 | 2.73 / 2.73 | 29.8 / 31.0 |
+| z2 gal_40 | 5 / 40 | 108.9 / 127.2 | 123.9 / 189.1 | 2.78 / 17.08 | 29.2 / 55.4 |
+| z2 mstack_16s (boxes 2000x1250, larger than the 1200x750 source) | 16 / 16 | 99.0 / 103.5 | 113.8 / 118.3 | 44.74 / 44.74 | 274 / 264 |
+| z2 stack_16 (boxes 2400x1500, larger than the 2000x1500 source) | 5 / 16 | 105.7 / 125.9 | 120.7 / 148.7 | 24.1 / 108.1 | 156 / 833 |
+
+Byte for byte equal to main: z2 gal_5, z2 mstack_16s, z2 sharp_stack_16. z2 gal_40 and z2 stack_16 differ because main loads 5.
+
+- Memory is not worse than main where both show the same photos: gal_5 49 MB lower after the screenshot, mstack_16s 4.5 MB higher, the peak
+  12 MB lower and 4.5 MB higher.
+- At 2x, a box is larger than its source (upscale), so no copy is made and the picture reads its source. Sixteen such photos of 2000x1500 need 192 MB
+  of sources, and the list of kept pixels holds 64 MiB: 11 of them decode again at each repaint (833 ms for 16 photos, 52 ms each). Main shows
+  5 of them (156 ms, 31 ms each). So this page repaints more slowly per photo than main, on photos that main does not show at all.
+  Not fixed here: a larger list would raise the peak for every page.
 
 ## Tests
 
@@ -216,10 +240,12 @@ list of kept pixels holds 64 MiB of sources. A page with pictures on top of each
 fit again at each repaint. No page that the base could show reaches it. Photo sliders do not reach it either: hidden slides (`opacity: 0`, or
 outside a clip) are not drawn.
 
+A picture that is drawn at its own size or larger (a box bigger than the source, as at 2x) is not copied: it reads its source, which stays in the list
+of kept pixels. Photos of that kind that together need more than 64 MiB of pixels decode again at each repaint (see the 2x table).
+
 ## Not tested
 
-- A capture that draws at 2 pixels for each CSS pixel. `open` with `device_scale_factor: 2` was measured (5 and 40 photos, PHOTOS16, STACK16, a photo whose width
-  changes, 2 runs): the instructions are the same as at 1, on both builds, so that option does not make the copies larger.
+- A real capture at 2 pixels for each CSS pixel: `bare-mcp` has none. The 2x boxes were drawn with `zoom: 2` in a 2560x1600 window (see above).
 - A quiet machine for wall time. Other agents ran builds at the same time.
 - Miri: no `unsafe` code changed.
 - A real network. The slow network and the cut connection ran on loopback.
