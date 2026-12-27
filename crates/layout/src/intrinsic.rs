@@ -47,6 +47,14 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     if cx.depth >= MAX_DEPTH {
         return (0.0, 0.0);
     }
+    if cx.keep.is_some() && cx.flows.is_none() {
+        return cx.kept_sizes(node);
+    }
+    measure(cx, node)
+}
+
+/// `sizes` from the content.
+pub(crate) fn measure(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     let style = cx.tree.style(node);
     let rare = style.has(bare_css::rare::groups::LAYOUT);
     if rare && crate::columns::size_contained(cx.tree.styles, style).0 {

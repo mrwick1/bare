@@ -575,6 +575,7 @@ impl Page {
     /// Settle what a frame of the window settles: the hover of a still pointer after the boxes moved under it (Chrome's fake mouse move).
     /// The window does it before each frame; a driver with no window does it after each action.
     pub fn after_action(&mut self) {
+        self.patience.acts += 1;
         self.rehover();
     }
 

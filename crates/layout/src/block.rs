@@ -531,6 +531,10 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
                 Context::Table => crate::table::layout(cx, node, Space { height: space.height, ..inner }, bp, plan.as_ref().expect("a table has a plan")),
             };
             cx.depth -= 1;
+            if context(cx, node) != Context::Flow {
+                // The items or cells wrote their list numbers. The marker of this box, or of a list item around it, still needs its own.
+                cx.number = number;
+            }
             if style.has(groups::LAYOUT) && crate::columns::size_contained(cx.tree.styles, style).1 { Kids { y: crate::columns::placeholder(cx.tree.styles, style, Property::ContainIntrinsicHeight), open: false, bottom: Strut::default(), baseline: None, ..kids } } else { kids }
         } else {
             Kids { y: 0.0, top: Strut::default(), bottom: Strut::default(), open: top_open, baseline: None, top_y: here.y }

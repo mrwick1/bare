@@ -1028,9 +1028,13 @@ impl<E: Eng> Dom<E> {
                 // The styles change in place and keep their address: a layout made from them stays only if no size changed. With a `::first-line` rule
                 // a color counts too (`Tree::line_style`).
                 let lines = built.rules.has_first_line();
-                if changed.iter().any(|&(n, was)| st.change_of(was, n) >= if lines { Change::Paint } else { Change::Layout }) {
-                    self.geometry.shared.borrow_mut().take();
+                let least = if lines { Change::Paint } else { Change::Layout };
+                let moved = changed.iter().filter(|&&(n, was)| st.change_of(was, n) >= least).map(|c| c.0).collect();
+                let mut shared = self.geometry.shared.borrow_mut();
+                if shared.as_mut().is_some_and(|s| !s.update(marks, moved)) {
+                    *shared = None;
                 }
+                drop(shared);
                 *k = key;
                 built.read = Some(new);
                 self.computed.restyles.set(self.computed.restyles.get() + 1);

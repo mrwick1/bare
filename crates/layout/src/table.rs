@@ -856,6 +856,7 @@ fn run_layout(cx: &mut Cx, parent: NodeId, first: NodeId, last: NodeId, width: f
             *y += l.height;
         }
     };
+    let mut counter = tree.counter(parent);
     let mut run: Option<(NodeId, NodeId)> = None;
     let mut n = Some(first);
     while let Some(c) = n {
@@ -863,6 +864,9 @@ fn run_layout(cx: &mut Cx, parent: NodeId, first: NodeId, last: NodeId, width: f
         if kind.is_block() {
             if let Some((a, b)) = run.take() {
                 lines(cx, a, b, &mut y, &mut baseline);
+            }
+            if kind == Kind::ListItem {
+                cx.number = tree.list_number(&mut counter, c);
             }
             let done = block::block(cx, c, Space { width, height: None }, Pos { x: 0.0, y, strut: Default::default() });
             cx.out[done.fragment].rect.y = y + done.margin_top;
