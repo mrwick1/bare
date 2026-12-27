@@ -31,6 +31,10 @@ fn try_js(p: &mut Page, src: &str) -> Result<String, String> {
     Ok(out)
 }
 
+fn restyles(p: &mut Page) -> u64 {
+    p.browser().unwrap().computed_stats().restyles
+}
+
 fn layouts(p: &mut Page) -> u64 {
     p.browser().unwrap().geometry_stats().layouts
 }
@@ -53,9 +57,9 @@ body { margin: 0; font: 14px/18px sans-serif }
 .z { background: linear-gradient(#fff, #000); border-radius: 4px }
 [data-x='1'] { width: 60px } [data-x='on'] { margin-top: 3px } [aria-selected='true'] { height: 40px } [title='t'] { margin-bottom: 2px } [role='x'] { padding-left: 4px }
 #x1 { width: 40px } #x2 { height: 25px } #x3 { color: #060 }
-.a + div { margin-top: 2px } div:has(> .e) { padding-top: 6px } div:has(.a) > span { color: #00c } .b ~ p { margin-left: 7px }
+.a + div { margin-top: 2px } div:has(> .e) { padding-top: 6px } .b ~ p { margin-left: 7px }
 #sc1 { height: 40px; overflow: auto; width: 120px } #sc1 > .tall { height: 100px } #sc1 > .stick { position: sticky; top: 3px; height: 10px }
-#b1::first-line { font-size: 18px } #b1 { width: 200px }
+#b1 { width: 200px }
 #cq1 { container-type: inline-size; width: 150px } #cq2 { color: #555 } @container (min-width: 100px) { #cq2 { padding-left: 9px; font-size: 16px } }
 #cq1.a { width: 80px }
 ol { counter-reset: n } ol li::before { counter-increment: n; content: counter(n) '. ' }
@@ -69,6 +73,12 @@ ol { counter-reset: n } ol li::before { counter-increment: n; content: counter(n
 #ta1 { field-sizing: content } #ck1:checked + #ck2 { margin-left: 8px } #in1:disabled { width: 20px } :target { margin-left: 6px } :lang(ml) { letter-spacing: 1px } :dir(rtl) > #ck2 { padding: 2px }
 #sh1 { display: block } #dg1 { width: 90px } #po1 { width: 50px } #if1 { border: 1px solid #000 } #l5 { list-style-image: url(m.png); list-style-position: inside } #l5 + #im2 { margin-left: 2px }
 ";
+
+/// A `:has()` that is not at the subject of its compound makes each class change restyle the whole page: a page without it restyles in place.
+const HAS: &str = "div:has(.a) > span { color: #00c }";
+
+/// With a `::first-line` rule a change of color counts as a layout change (`browser_computed.rs`): a page with one never keeps its layout after a style change.
+const FIRST_LINE: &str = "#b1::first-line { font-size: 18px }";
 
 const BODY: &str = "
 <div id=b1 class=blk>text <span id=s1>inline <b id=s2>bold</b></span> more text that goes on for a while to wrap<br>second</div>
@@ -186,9 +196,10 @@ function E(op, i, k) {
     } break;
   }
 }
-// Set (or take away) one property on the elements that stand for each kind of box.
+// Set (or take away) one property on one of the elements that stand for each kind of box. One element at a time: an edit of all of them makes the
+// cascade of the whole page again, and the layout is not kept then.
 var TG = ['s1', 'f2', 'a1', 'st1', 'tf1', 'b1', 'l1', 'in1', 'im1', 'td1', 'g2', 'sc1', 'sv1', 'rc1', 'e2', 'ck2', 'sh1', 'if1', 'cq4', 'l5', 'dp1', 'se1'];
-function P(name, value) { for (var j = 0; j < TG.length; j++) { var e = $(TG[j]); if (value === null) e.style.removeProperty(name); else e.style.setProperty(name, value); } }
+function P(name, value, j) { var e = $(TG[j % TG.length]); if (value === null) e.style.removeProperty(name); else e.style.setProperty(name, value); }
 ['f2', 'b1', 'r1', 'cq4', 'sh1'].forEach(function (id) { new ResizeObserver(function (es) { es.forEach(function (e) { RO[id] = e.contentRect.width + 'x' + e.contentRect.height; }); }).observe($(id)); });
 ['b1', 'tl1', 'l5'].forEach(function (id) { new IntersectionObserver(function (es) { es.forEach(function (e) { IO[id] = e.intersectionRatio.toFixed(3) + ' ' + e.boundingClientRect.top; }); }).observe($(id)); });
 function R(f) { try { return f() } catch (e) { return 'ERR ' + e.message } }
@@ -332,9 +343,11 @@ fn same(kept: &mut Page, twin: &mut Page, what: &str) -> bool {
 }
 
 /// Edit two pages the same way `steps` times at random (the kinds in turn, so each one comes up): one keeps its layout and its cascade, the
-/// other forgets them before each edit and each read. Gives the edits made.
-fn differential(extra_css: &str, seed: u64, steps: usize, kinds: u64) -> usize {
-    let (mut kept, mut twin) = (lib_page(extra_css), lib_page(extra_css));
+/// other forgets them before each edit and each read. An even seed adds `HAS` and `FIRST_LINE` to the page: then most edits restyle the whole page, and the
+/// kept page keeps no cascade. Gives the edits made, and the restyles in place of the kept page.
+fn differential(extra_css: &str, seed: u64, steps: usize, kinds: u64) -> (usize, u64) {
+    let css = if seed % 2 == 0 { format!("{HAS}{FIRST_LINE}{extra_css}") } else { extra_css.to_string() };
+    let (mut kept, mut twin) = (lib_page(&css), lib_page(&css));
     let mut next = rng(seed);
     for step in 0..steps {
         let (op, i, k) = ((step as u64 + seed) % kinds, next(1000), next(1000));
@@ -346,16 +359,22 @@ fn differential(extra_css: &str, seed: u64, steps: usize, kinds: u64) -> usize {
         edit(&mut kept, op, i, k);
         edit(&mut twin, op, i, k);
         if !same(&mut kept, &mut twin, &format!("seed {seed} step {step}: E({op}, {i}, {k})")) {
-            return step;
+            return (step, restyles(&mut kept));
         }
     }
-    steps
+    (steps, restyles(&mut kept))
 }
 
 /// Edits that the classes of the styles can get wrong: layout reads these properties in a way that is not the size of a box.
 #[test]
 fn a_kept_layout_after_an_edit_that_layout_reads_in_a_hidden_way() {
-    let mut p = lib_page("");
+    for css in ["", FIRST_LINE] {
+        hidden(css);
+    }
+}
+
+fn hidden(css: &str) {
+    let mut p = lib_page(css);
     let on = |id: &str, css: &str| format!("document.getElementById('{id}').style.cssText = '{css}'");
     for (id, css) in [
         // `::first-line` does not reach a text with a color of its own.
@@ -423,7 +442,8 @@ fn a_kept_layout_after_an_attribute_that_layout_reads() {
 
 #[test]
 fn a_kept_layout_is_what_a_new_layout_gives() {
-    differential("", 1, KINDS as usize, KINDS);
+    let (_, restyled) = differential("", 1, KINDS as usize, KINDS);
+    assert!(restyled >= 8, "the kept page restyled in place {restyled} times: the test does not reach the path that it is for");
 }
 
 /// The same test for a number of seeds that `DAMAGE_SEEDS` gives (from `DAMAGE_FROM`, `DAMAGE_STEPS` edits each), to run by hand.
@@ -431,8 +451,8 @@ fn a_kept_layout_is_what_a_new_layout_gives() {
 fn a_kept_layout_is_what_a_new_layout_gives_for_many_seeds() {
     let var = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     let (from, seeds, steps) = (var("DAMAGE_FROM", 100), var("DAMAGE_SEEDS", 2), var("DAMAGE_STEPS", 25));
-    let edits: usize = (from..from + seeds).map(|seed| differential("", seed, steps as usize, KINDS)).sum();
-    report(&format!("{seeds} seeds from {from}, {edits} edits"));
+    let done: Vec<(usize, u64)> = (from..from + seeds).map(|seed| differential("", seed, steps as usize, KINDS)).collect();
+    report(&format!("{seeds} seeds from {from}, {} edits, {} restyles in place", done.iter().map(|d| d.0).sum::<usize>(), done.iter().map(|d| d.1).sum::<u64>()));
 }
 
 /// `content: attr(data-x)` reads the attribute in the layout, not in the style: such a page keeps to the old key.
@@ -612,29 +632,61 @@ fn report(line: &str) {
     }
 }
 
-/// The sweep of one property: set a value on every kind of box, read, and take it away.
-fn sweep(names: &[&str], values: &[&str]) -> usize {
+/// The sweep: set each value on a box, read, take it away, read.
+fn sweep_pairs(pairs: &[(&str, &str, usize)], in_place: bool) -> usize {
     let mut p = lib_page("");
     let mut n = 0;
-    for name in names {
-        for value in values {
-            for set in [format!("'{value}'"), "null".to_string()] {
-                js(&mut p, &format!("P('{name}', {set})"));
-                let got = js(&mut p, "S()");
-                fresh(&mut p);
-                let want = js(&mut p, "S()");
-                if got != want {
-                    let at = got.lines().zip(want.lines()).find(|(a, b)| a != b);
-                    panic!("{name}: {value} (set {set}): the kept layout differs from a new one\n  kept: {:?}\n  new:  {:?}", at.map(|x| x.0), at.map(|x| x.1));
-                }
-                n += 1;
+    for (name, value, target) in pairs {
+        for set in [format!("'{value}'"), "null".to_string()] {
+            js(&mut p, &format!("P('{name}', {set}, {target})"));
+            let got = js(&mut p, "S()");
+            fresh(&mut p);
+            let want = js(&mut p, "S()");
+            if got != want {
+                let at = got.lines().zip(want.lines()).find(|(a, b)| a != b);
+                panic!("{name}: {value} on {target} (set {set}): the kept layout differs from a new one\n  kept: {:?}\n  new:  {:?}", at.map(|x| x.0), at.map(|x| x.1));
             }
+            n += 1;
         }
     }
+    let restyled = restyles(&mut p);
+    assert!(!in_place || restyled as usize * 2 >= n, "the page restyled in place {restyled} times for {n} edits: the sweep does not reach the path that it is for");
     n
 }
 
-const VALUES: [&str; 14] = ["0", "10px", "50%", "auto", "none", "block", "inline", "red", "bold", "hidden", "1", "2", "relative", "center"];
+/// Each name with each value, on `targets` boxes of the kinds that the page has (a different set for each name and value).
+fn sweep(names: &[&str], values: &[&str], targets: usize) -> usize {
+    let mut pairs = Vec::new();
+    for (ni, name) in names.iter().enumerate() {
+        for (vi, value) in values.iter().enumerate() {
+            pairs.extend((0..targets).map(|t| (*name, *value, ni * 3 + vi + t * 4)));
+        }
+    }
+    sweep_pairs(&pairs, false)
+}
+
+/// One value of each group of properties that a box, a line, a flex or grid container, a table, a scroller or the paint of a box reads.
+const GROUPS: &[(&str, &str)] = &[
+    ("width", "37px"), ("height", "33px"), ("min-width", "90px"), ("max-width", "20px"), ("min-height", "50px"), ("max-height", "10px"), ("margin-left", "9px"), ("margin-top", "7px"),
+    ("padding", "6px"), ("border", "3px solid red"), ("box-sizing", "border-box"), ("display", "none"), ("display", "inline"), ("display", "flex"), ("display", "contents"), ("display", "inline-block"),
+    ("position", "relative"), ("position", "absolute"), ("position", "sticky"), ("position", "fixed"), ("top", "5px"), ("left", "5px"), ("float", "left"), ("clear", "both"), ("overflow", "hidden"),
+    ("overflow", "scroll"), ("font-size", "22px"), ("font-family", "monospace"), ("font-weight", "bold"), ("line-height", "30px"), ("letter-spacing", "3px"), ("word-spacing", "5px"), ("text-indent", "12px"),
+    ("text-align", "center"), ("white-space", "nowrap"), ("vertical-align", "top"), ("text-transform", "uppercase"), ("direction", "rtl"), ("writing-mode", "vertical-rl"), ("flex-direction", "column"),
+    ("flex-grow", "2"), ("flex-wrap", "wrap"), ("align-items", "center"), ("justify-content", "center"), ("gap", "8px"), ("grid-template-columns", "1fr 1fr 1fr"), ("order", "2"), ("transform", "scale(2)"),
+    ("translate", "5px 5px"), ("perspective", "50px"), ("list-style-position", "inside"), ("columns", "2"), ("aspect-ratio", "2"), ("content-visibility", "hidden"), ("contain", "size"), ("zoom", "2"),
+    ("scrollbar-width", "none"), ("scrollbar-gutter", "stable"), ("text-overflow", "ellipsis"), ("table-layout", "fixed"), ("border-spacing", "6px"), ("field-sizing", "content"), ("content", "\"x\""),
+    ("color", "red"), ("background", "#abc"), ("box-shadow", "0 0 2px #000"), ("outline", "2px solid red"), ("filter", "blur(1px)"), ("clip-path", "inset(1px)"), ("opacity", ".4"),
+    ("pointer-events", "none"), ("visibility", "hidden"), ("border-radius", "6px"), ("text-decoration", "underline"), ("mask-image", "linear-gradient(#000, #fff)"),
+];
+
+#[test]
+fn a_kept_layout_after_a_property_of_each_group() {
+    // Each on a block with text (`b1`, the 6th of `TG`), and on a box of another kind.
+    let pairs: Vec<(&str, &str, usize)> = GROUPS.iter().enumerate().flat_map(|(i, g)| [(g.0, g.1, 5), (g.0, g.1, i * 7)]).collect();
+    sweep_pairs(&pairs, true);
+}
+
+const VALUES: [&str; 6] = ["10px", "auto", "none", "red", "1", "center"];
 
 fn names() -> Vec<&'static str> {
     bare_css::values::Property::ALL.iter().map(|p| p.name()).filter(|n| !n.starts_with('-')).collect()
@@ -647,7 +699,7 @@ fn a_kept_layout_after_a_property_of_a_seed() {
     let mut next = rng(7);
     let take: Vec<&str> = (0..12).map(|_| all[next(all.len() as u64) as usize]).collect();
     let values: Vec<&str> = (0..3).map(|_| VALUES[next(VALUES.len() as u64) as usize]).collect();
-    sweep(&take, &values);
+    sweep(&take, &values, 1);
 }
 
 #[test]
@@ -656,6 +708,6 @@ fn a_kept_layout_after_each_property() {
         return;
     }
     let all = names();
-    let n = sweep(&all, &VALUES);
-    report(&format!("{} properties, {} values, {n} edits", all.len(), VALUES.len()));
+    let n = sweep(&all, &VALUES, 5);
+    report(&format!("{} properties, {} values, 5 boxes each, {n} edits", all.len(), VALUES.len()));
 }
