@@ -1640,17 +1640,18 @@ impl<'a> Builder<'a> {
         if cut { self.list.items.push(Item::PopClip); }
     }
 
-    /// The shapes of an `<svg>`, clipped to its content box.
+    /// The shapes of an `<svg>`, clipped to its content box unless `overflow` is `visible`.
     fn svg(&mut self, f: &Fragment, style: &ComputedStyle) {
-        let b = content_box(f, style);
+        let cut = style.get(Property::OverflowX) != Value::Keyword(Keyword::Visible);
+        let b = if cut { content_box(f, style) } else { self.view };
         if b.intersect(self.view).is_empty() {
             return;
         }
         let (doc, styles, used, list) = (self.doc, self.tree.styles, self.page.used, &mut *self.list);
-        list.items.push(Item::PushClip(b));
+        if cut { list.items.push(Item::PushClip(b)); }
         let mut open = Vec::new();
         crate::svg::draw(doc, styles, used, f.node, svg_drawn(f, style), &mut |shape| list.svg_shape(shape, b, &mut open));
-        list.items.push(Item::PopClip);
+        if cut { list.items.push(Item::PopClip); }
     }
 
     fn stroke(&mut self, points: &[(f32, f32)], width: f32, color: u32) {
