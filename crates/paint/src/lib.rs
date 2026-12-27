@@ -19,6 +19,7 @@ mod clipper;
 mod blur_lanes_tests;
 #[cfg(test)]
 mod canvas_radius_tests;
+mod direct;
 pub mod display;
 pub mod effect;
 mod emoji;
@@ -542,12 +543,14 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 let body = &each.as_slice()[..len as usize];
                 each.nth(len as usize);
                 // The bitmap of the box has whole pixels: the matrix takes the part of a pixel.
-                let (mut m, by) = (list.mats[k as usize], std::mem::take(&mut st.slide));
+                let ((mut m, home), by) = (list.mats[k as usize], std::mem::take(&mut st.slide));
                 if SLID && !bare_css::transform::is_turn(m) && bare_css::transform::is_flat(&m) {
                     (m[4], m[5]) = (m[4] + by.0 / s, m[5] + by.1 / s);
                 }
                 canvas.by = (0.0, 0.0);
-                turned(st, canvas, body, r, m, off, clip, bounds);
+                if !direct::draw(st, canvas, body, (m, home), off, clip) {
+                    turned(st, canvas, body, r, m, off, clip, bounds);
+                }
                 (st.slide, canvas.by) = (by, by);
             }
             Item::PushSlide { x, y, len } => {

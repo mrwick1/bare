@@ -279,6 +279,24 @@ pub(crate) fn round_box(r: (f32, f32, f32, f32), q: f32, line: bool) -> (Vec<Seg
     if line { (headed(&path, map, false), How::Thin { width: 1.0 }) } else { filled(&path, map, false, true) }
 }
 
+/// The box `[x0, y0, x1, y1]` with the radii `q` (as in `Shape`), to fill, or with a `line` of this width along it.
+pub(crate) fn round_shape([x, y, r, b]: [f32; 4], q: &[f32; 8], line: Option<f32>) -> (Vec<Seg>, How) {
+    const Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    // Skia starts at the bottom of the left side.
+    let mut path = vec![Verb::Move((x, b - q[7]))];
+    for (a, c, p) in [((x, y + q[1]), (x, y), (x + q[0], y)), ((r - q[2], y), (r, y), (r, y + q[3])), ((r, b - q[5]), (r, b), (r - q[4], b)), ((x + q[6], b), (x, b), (x, b - q[7]))] {
+        if path.last().and_then(Verb::end) != Some(a) {
+            path.push(Verb::Line(a));
+        }
+        if a != p {
+            path.push(Verb::Conic(c, p, Q));
+        }
+    }
+    path.push(Verb::Close);
+    let map = Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    line.map_or_else(|| filled(&path, map, false, true), |width| (headed(&path, map, false), How::Thin { width }))
+}
+
 /// The pieces of an outline to fill.
 fn filled(path: &[Verb], map: Map, evenodd: bool, convex: bool) -> (Vec<Seg>, How) {
     (headed(&place(path, still(map)), map, true), How::Fill { evenodd, convex, hull: true })
