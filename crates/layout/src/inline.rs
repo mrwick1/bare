@@ -917,7 +917,12 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                     self.band();
                 }
             } else {
-                self.add_text(node, r.start, r.end, w);
+                // The letter and the text after it are kerned as in one text.
+                flow.after_space = false;
+                let mut joint = text::Joint::default();
+                joint.after(part, &m, ws, transform, flow);
+                let kern = joint.before(&text[r.end as usize..], &Metrics::of(own), ws, Transform::of(own), flow);
+                self.add_text(node, r.start, r.end, w + kern.map_or(0.0, |k| k.0));
                 // The letters after it stay in an item of their own.
                 self.pending.push(Item::Place { shift: 0.0, root: NONE });
             }
