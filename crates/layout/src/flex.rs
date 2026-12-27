@@ -62,6 +62,8 @@ struct Item {
     align: K,
     /// The content box size in the cross axis of a column item (its width).
     width: f32,
+    /// A picture in a row.
+    picture: bool,
     /// Its layout does not depend on its height: a new height changes only its box.
     rigid: bool,
     /// Its fragments: `cx.out[from..to]`, or `moved` if it was laid out again.
@@ -227,7 +229,8 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, (lo, hi
     // Lay out each item at its main size, for its cross size.
     for it in &mut items {
         if row {
-            lay(cx, node, it, space, it.main, None);
+            let tall = if it.picture { block::picture_tall(cx, it.node, it.main, space) } else { None };
+            lay(cx, node, it, space, it.main, tall);
         } else if (it.main - (it.cross - it.bp_main)).abs() > 0.01 {
             // A column item was laid out for its content height. Its final height differs.
             resize(cx, node, it, space, it.width, it.main, it.bp_main);
@@ -286,10 +289,11 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, (lo, hi
         let free = main_size - sum(&items[line.start..line.end], main_gap, |it| it.outer(it.main));
         let autos = items[line.start..line.end].iter().map(|it| it.margins[..2].iter().filter(|m| m.is_none()).count()).sum::<usize>();
         let (mut x, between) = if autos > 0 && free > 0.0 {
+            let mut parts = Parts::default();
             for it in &mut items[line.start..line.end] {
                 for m in 0..2 {
                     if it.margins[m].is_none() {
-                        it.margins[m] = Some(free / autos as f32);
+                        it.margins[m] = Some(parts.near(f64::from(free) / autos as f64));
                     }
                 }
             }
@@ -526,6 +530,7 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
         content: 0.0,
         align: align_items,
         width: space.width,
+        picture: false,
         rigid: true,
         from: 0,
         to: 0,
@@ -583,8 +588,16 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
         // it stretches to its line, once the lines are known.
         let cross_auto = it.margins[2].is_none() || it.margins[3].is_none();
         let (w, _, _) = block::widths(cx, node, style, space.width, bpx);
+        let mut tall = None;
         it.width = if auto(P::Width) && (it.align != K::Stretch || cross_auto || wrap) {
-            let (min, max) = intrinsic::sizes(cx, node);
+            // The size of a picture depends on its room.
+            let (min, max) = match block::picture_basis(cx, node, None, (Some(space.width), space.height), block::Through::All) {
+                Some((w, h)) => {
+                    tall = Some((w, h));
+                    (w, w)
+                }
+                None => intrinsic::sizes(cx, node),
+            };
             let room = space.width - it.margin(2) - it.margin(3) - bpx;
             let cb = |v: f32| if border_box { (v - bpx).max(0.0) } else { v };
             let lo = block::wide(cx, node, style.get(P::MinWidth), Some(space.width), space.width).map_or(0.0, cb);
@@ -594,7 +607,9 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
             w
         };
         let w = it.width;
-        lay(cx, container, &mut it, space, w, None);
+        let tall = tall.filter(|t| t.0 == w).map(|t| t.1);
+        lay(cx, container, &mut it, space, w, tall);
+        it.content = tall.unwrap_or(it.content);
     }
     // The content sizes of a height are its `auto` height: only a width has them.
     let sized = |p, cx: &mut Cx| if row { block::wide(cx, node, style.get(p), main_base, space.width) } else { resolve(cx, style.get(p), main_base) };
@@ -604,10 +619,11 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
     // The content size: the max-content width of a row item, the height of a column item laid out at its width.
     let mut measured = (!row).then_some((it.content, it.content));
     if row && crate::block::natural(cx, node).is_some() {
+        it.picture = true;
         // A picture that stretches to a height that is known takes its width from it.
         let stretch = it.align == K::Stretch && !wrap && auto(P::Height) && it.margins[2].is_some() && it.margins[3].is_some();
         let tall = space.height.filter(|_| stretch).map(|h| (h - it.margin(2) - it.margin(3) - bpy).max(0.0));
-        measured = block::picture_basis(cx, node, tall, (Some(space.width), space.height)).map(|w| (w, w));
+        measured = block::picture_basis(cx, node, tall, (Some(space.width), space.height), block::Through::Own).map(|(w, _)| (w, w));
     }
     let mut measure = |cx: &mut Cx| *measured.get_or_insert_with(|| intrinsic::sizes(cx, node));
     let basis = match style.get(P::FlexBasis) {
