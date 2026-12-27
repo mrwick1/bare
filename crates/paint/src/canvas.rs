@@ -514,6 +514,9 @@ impl<'a> Canvas<'a> {
 
     /// Draw the picture scaled to fill `r`, inside `clip`. `sharp`: the nearest pixel of the picture for each pixel of the canvas, else as `resize`.
     /// Not inline: the loop that draws a display list is hot, and a page with no picture never gets here.
+    /// A picture drawn smaller than its source is drawn from a copy of the whole box that `scaled` keeps (`Scaled::kept`, `Scaled::nearest`), and
+    /// the source pixels are not kept: the pixel of the box that a pixel of the canvas shows does not depend on the clip. A picture that is not
+    /// drawn from a copy (it is not smaller than its source by half, or the cache has no room) reads its source.
     #[inline(never)]
     pub(crate) fn draw_image(&mut self, r: IRect, clip: IRect, (bitmap, sharp): &(bare_html::dom::Bitmap, bool), scaled: &mut crate::layer::Scaled) {
         let (sw, sh, px) = bitmap;
@@ -521,37 +524,67 @@ impl<'a> Canvas<'a> {
         let (dw, dh) = ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32);
         let own = (dw, dh) == (*sw, *sh);
         let shapes = !own && px.is_vector() && u64::from(dw) * u64::from(dh) <= crate::layer::MAX_TILE;
-        if vis.is_empty() || !shapes && px.len() != *sw as usize * *sh as usize {
+        if vis.is_empty() {
             return;
         }
         let (x0, y0) = ((vis.x0 - r.x0) as u32, (vis.y0 - r.y0) as u32);
         let (x1, y1) = (x0 + (vis.x1 - vis.x0) as u32, y0 + (vis.y1 - vis.y0) as u32);
         let w = self.width as usize;
         let rows = self.pixels[vis.y0 as usize * w..vis.y1 as usize * w].chunks_exact_mut(w).map(|row| &mut row[vis.x0 as usize..vis.x1 as usize]);
+        // A copy of the box that `scaled` keeps: the rows of the box from `x0`, `x1 - x0` pixels, premultiplied.
+        let copy_rows = |copy: &[u32], rows: &mut dyn Iterator<Item = &mut [u32]>| {
+            for (y, row) in (y0..y1).zip(rows) {
+                lay(row, copy[y as usize * dw as usize + x0 as usize..].iter().copied());
+            }
+        };
+        let (big, whole) = (u64::from(dw) * u64::from(dh) < u64::from(*sw) * u64::from(*sh), u64::from(dw) * u64::from(dh) <= crate::layer::MAX_TILE);
+        let mut rows = rows;
         if *sharp && !shapes {
+            if big && whole {
+                if let Some(copy) = scaled.nearest(bitmap, dw, dh) {
+                    // Empty when the source is not the size of the picture: nothing to draw.
+                    if copy.len() == dw as usize * dh as usize {
+                        copy_rows(&copy, &mut rows);
+                    }
+                    return;
+                }
+            }
+            let px = px.shared();
+            if px.len() != *sw as usize * *sh as usize {
+                return;
+            }
             let at = |i: u32, d: u32, s: u32| ((u64::from(i) * 2 + 1) * u64::from(s) / (u64::from(d) * 2)) as usize;
             let cols: Vec<usize> = (x0..x1).map(|x| at(x, dw, *sw)).collect();
             for (y, row) in (y0..y1).zip(rows) {
                 let src = &px[at(y, dh, *sh) * *sw as usize..][..*sw as usize];
                 lay(row, cols.iter().map(|&c| resize::pre(src[c])));
             }
-        } else if own || shapes || resize::level((*sw, *sh), (dw, dh)) > 0 {
-            // The picture as it is, or a smaller one, or shapes at this size: that one is kept, for the next frame.
-            let small = (!own).then(|| scaled.get(bitmap, dw, dh));
-            for (y, row) in (y0..y1).zip(rows) {
-                let from = y as usize * dw as usize + x0 as usize;
-                match &small {
-                    Some(px) => lay(row, px[from..].iter().copied()),
-                    None => lay(row, px[from..].iter().map(|&p| resize::pre(p))),
-                }
+        } else if shapes || !own && resize::level((*sw, *sh), (dw, dh)) > 0 {
+            // A smaller picture, or shapes at this size: that one is kept, for the next frame.
+            let small = scaled.get(bitmap, dw, dh);
+            if small.len() == dw as usize * dh as usize {
+                copy_rows(&small, &mut rows);
             }
         } else {
-            let (ax, ay) = (
-                resize::Axis::drawn(*sw, (0.0, f64::from(*sw)), (r.x0 as f32, r.x1 as f32), (vis.x0, vis.x1), true),
-                resize::Axis::drawn(*sh, (0.0, f64::from(*sh)), (r.y0 as f32, r.y1 as f32), (vis.y0, vis.y1), false),
-            );
-            for (two, row) in ay.rows(px, *sw as usize).zip(rows) {
-                lay(row, ax.row(two, resize::pre));
+            // The picture as it is, or smaller by less than half. The weights of `Axis::drawn` depend on the place of the box on the canvas (its tiles
+            // and runs), so a copy of the box is right for one place only: this path reads the source, as main does.
+            let px = px.shared();
+            if px.len() != *sw as usize * *sh as usize {
+                return;
+            }
+            if own {
+                for (y, row) in (y0..y1).zip(rows) {
+                    let from = y as usize * dw as usize + x0 as usize;
+                    lay(row, px[from..].iter().map(|&p| resize::pre(p)));
+                }
+            } else {
+                let (ax, ay) = (
+                    resize::Axis::drawn(*sw, (0.0, f64::from(*sw)), (r.x0 as f32, r.x1 as f32), (vis.x0, vis.x1), true),
+                    resize::Axis::drawn(*sh, (0.0, f64::from(*sh)), (r.y0 as f32, r.y1 as f32), (vis.y0, vis.y1), false),
+                );
+                for (two, row) in ay.rows(&px, *sw as usize).zip(rows) {
+                    lay(row, ax.row(two, resize::pre));
+                }
             }
         }
     }
