@@ -265,9 +265,13 @@ impl<'a> Tree<'a> {
     /// Is this text all spaces that CSS throws away? Only spaces, tabs and newlines, in a block with `white-space`
     /// `normal` or `nowrap` (`pre` and the others keep them). `\r` and `\x0c` are already gone: the HTML parser turns them into `\n`.
     pub fn is_collapsible_space(&self, text: NodeId) -> bool {
+        matches!(self.style(text).get(Property::WhiteSpace), Value::Keyword(Keyword::Normal | Keyword::Nowrap)) && self.is_space(text)
+    }
+
+    /// Is this text only spaces? Such a run is no item of a flex or grid container, with any `white-space` (CSS Flexbox, 4).
+    pub fn is_space(&self, text: NodeId) -> bool {
         let NodeData::Text(span) = *self.doc.data(text) else { return false };
-        let collapses = matches!(self.style(text).get(Property::WhiteSpace), Value::Keyword(Keyword::Normal | Keyword::Nowrap));
-        collapses && self.doc.text(span).bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n'))
+        self.doc.text(span).bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n'))
     }
 
     /// The child boxes of a block, in order. See `Children`.
@@ -398,10 +402,9 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// Does `node` have `scrollbar-width: none`? Its scroll container scrolls with no bar, and the bar takes no room.
-    pub fn no_bars(&self, node: NodeId) -> bool {
-        let s = self.style(node);
-        s.has(groups::BOX) && s.picture(Property::ScrollbarWidth) == Value::Keyword(Keyword::None)
+    /// How thick the scrollbars of `node` are (`scrollbar-width`). `none` gives 0: the box scrolls with no bar, and the bar takes no room.
+    pub fn bar(&self, node: NodeId) -> f32 {
+        crate::scroll::thickness(self.style(node))
     }
 
     /// The `overflow-x` and `overflow-y` of a block, as layout uses them. The root element gives its values to the window,
@@ -535,6 +538,50 @@ pub fn marker_of<'a>(tree: &Tree<'a>, item: NodeId, number: i32) -> Option<(&'a 
         _ => marker_text(tree.styles, own, number)?,
     };
     Some((style, text))
+}
+
+/// A list marker that is a drawn shape, not a letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Symbol {
+    Disc,
+    Circle,
+    Square,
+    Open,
+    Closed,
+}
+
+impl Symbol {
+    /// The shape of the marker of `item`. `None`: the marker is text, or a `content` of `::marker`.
+    pub fn of(tree: &Tree, item: NodeId) -> Option<Symbol> {
+        let symbol = match tree.style(item).get(Property::ListStyleType) {
+            Value::Keyword(Keyword::Disc) => Symbol::Disc,
+            Value::Keyword(Keyword::Circle) => Symbol::Circle,
+            Value::Keyword(Keyword::Square) => Symbol::Square,
+            Value::Keyword(Keyword::DisclosureOpen) => Symbol::Open,
+            Value::Keyword(Keyword::DisclosureClosed) => Symbol::Closed,
+            _ => return None,
+        };
+        let own = tree.styles.generated(item, bare_css::selector::MARKER).is_some_and(|s| matches!(s.picture(Property::Content), Value::Number(_) | Value::Keyword(Keyword::None)));
+        (!own).then_some(symbol)
+    }
+
+    /// The box that is drawn, from the top left of the marker: x, y, and its side (`ListMarker::RelativeSymbolMarkerRect` in Chrome).
+    pub fn ink(self, m: &crate::font::Metrics) -> (f32, f32, f32) {
+        let ascent = m.ascent as i32;
+        match self {
+            Symbol::Open | Symbol::Closed => (0.0, m.ascent - m.size * 0.66, m.size * 0.66),
+            _ => (1.0, (3 * (ascent - ascent * 2 / 3) / 2) as f32, ((ascent * 2 / 3 + 1) / 2) as f32),
+        }
+    }
+
+    /// How wide the marker is, how far its left edge is from the text outside, and the room before and after it inside.
+    pub(crate) fn room(self, m: &crate::font::Metrics) -> (f32, f32, (f32, f32)) {
+        let side = self.ink(m).2;
+        match self {
+            Symbol::Open | Symbol::Closed => (side, side + 8.0, (0.0, 0.4 * m.size)),
+            _ => (side + 2.0, (m.ascent as i32 * 2 / 3) as f32 + 8.0, (-1.0, m.size)),
+        }
+    }
 }
 
 /// What `list-style-image` draws.

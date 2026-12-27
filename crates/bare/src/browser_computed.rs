@@ -464,6 +464,15 @@ fn color_text(c: bare_css::color::Color) -> String {
     if c.a == 255 { format!("rgb({}, {}, {})", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)) }
 }
 
+/// `in oklch longer hue`.
+fn mix_text((space, hue): bare_css::gradient::Mix) -> String {
+    let name = bare_css::modern_color::name(space);
+    match hue as u8 {
+        0 => format!("in {name}"),
+        i => format!("in {name} {} hue", ["", "longer", "increasing", "decreasing"][usize::from(i)]),
+    }
+}
+
 /// The computed text of a gradient: the shape when it is not the default one, then the stops. A stop with two places is two stops.
 fn gradient_text(g: &bare_css::gradient::Gradient, current: bare_css::color::Color) -> String {
     use bare_css::gradient::{Form, Size};
@@ -506,6 +515,10 @@ fn gradient_text(g: &bare_css::gradient::Gradient, current: bare_css::color::Col
         let color = if c.a == 255 { format!("rgb({}, {}, {})", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)) };
         place.map_or(color.clone(), |p| format!("{color} {p}"))
     });
+    let head = match g.mix {
+        Some(mix) => Some(head.into_iter().chain([mix_text(mix)]).collect::<Vec<_>>().join(" ")),
+        None => head,
+    };
     let body: Vec<String> = head.into_iter().chain(stops).collect();
     format!("{}{name}-gradient({})", if g.repeating { "repeating-" } else { "" }, body.join(", "))
 }
