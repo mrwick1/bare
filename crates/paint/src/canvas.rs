@@ -412,7 +412,16 @@ fn curves((segs, start): (&[Seg], Pt), r: IRect, ((tx, ty), nest): ((i32, i32), 
                 put((q.x0, q.y0), (qw, qh), &mask, &again, shown);
                 continue;
             }
-            let mut own = crate::clipper::cut(&own, [side(tile.x0, zero.0), side(tile.y0, zero.1), side(tile.x1, zero.0), side(tile.y1, zero.1)], !convex);
+            let sides = [side(tile.x0, zero.0), side(tile.y0, zero.1), side(tile.x1, zero.0), side(tile.y1, zero.1)];
+            // A small upright rectangle is still one when it is cut (`try_blit_fat_anti_rect`).
+            let mut own = match analytic::as_rect(&own).filter(|_| qw >= 3 && is_small(w, h)) {
+                Some([x0, y0, x1, y1]) => {
+                    let (a, b) = ((x0.max(sides[0]), y0.max(sides[1])), (x1.min(sides[2]), y1.min(sides[3])));
+                    let p = [a, (b.0, a.1), b, (a.0, b.1)];
+                    (0..4).map(|k| Seg::Line(p[k], p[(k + 1) % 4])).collect()
+                }
+                None => crate::clipper::cut(&own, sides, !convex),
+            };
             own.iter_mut().for_each(|g| g.each(|p| place(p, q)));
             let points = segs.iter().map(|s| s.points().1 - 1).sum();
             analytic::fill_layers(&own, &mut mask, qw, qh, Whole { h: qh, small: is_small(w, h), convex, evenodd, points, left: q.x0 == tile.x0 }, Some(&mut again));

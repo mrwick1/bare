@@ -571,7 +571,7 @@ pub fn is_convex(segs: &[Seg]) -> bool {
 }
 
 /// The box of an outline that is one upright rectangle: x0, y0, x1, y1.
-fn as_rect(segs: &[Seg]) -> Option<[f32; 4]> {
+pub fn as_rect(segs: &[Seg]) -> Option<[f32; 4]> {
     let mut p: [Pt; 4] = [(0.0, 0.0); 4];
     let mut n = 0;
     for s in segs {
