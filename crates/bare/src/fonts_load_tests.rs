@@ -92,7 +92,8 @@ fn a_face_loads_and_the_version_moves() {
         let mut p = page(&server);
         p.font_request(0);
         assert_eq!(state(&p, 0), "loading");
-        assert!(p.fonts_pending());
+        // `fonts_pending` takes a finished job first, and a fast one has ended by now.
+        assert!(p.fonts.pending());
         settle(&mut p);
         assert!(!p.fonts_pending());
         let State::Loaded(bytes) = &p.fonts.set.face(0).unwrap().state else { panic!("loaded") };

@@ -33,10 +33,10 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
         let min = if c == crate::controls::Control::TextArea && crate::controls::fits(cx.tree.style(node)) { crate::controls::fitted_min(&cx.tree, node) } else { w };
         return (min, w);
     }
-    if let Some((w, h)) = crate::block::natural(cx, node) {
-        let height = resolve(cx, cx.tree.style(node).get(Property::Height), None);
-        let width = height.filter(|_| h > 0.0).map_or(w, |height| height * w / h);
-        return (width, width);
+    if cx.tree.doc.image(node).is_some()
+        && let Some(w) = crate::block::picture_width(cx, node, (None, block_height(cx, node)))
+    {
+        return (w, w);
     }
     if let Some(w) = crate::block::ratio_width(cx, cx.tree.style(node), None, 0.0) {
         return (w, w);
@@ -74,9 +74,10 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
         (min, max) = (min * n as f32 + gaps, max.max(one) * n as f32 + gaps);
     }
     // A scrollbar that is always there takes room in the content box. An `auto` one is not known yet: layout adds it.
-    if tree.overflow(node).1 == Keyword::Scroll && !tree.no_bars(node) {
-        min += crate::block::SCROLLBAR;
-        max += crate::block::SCROLLBAR;
+    if tree.overflow(node).1 == Keyword::Scroll {
+        let bar = tree.bar(node);
+        min += bar;
+        max += bar;
     }
     // A flex item too: each flex container measures its items, so nested rows would measure the same content once for
     // each level above it.
@@ -87,6 +88,27 @@ pub fn sizes(cx: &mut Cx, node: NodeId) -> (f32, f32) {
         cx.sizes.insert(node.index() as u32, (min, max));
     }
     (min, max)
+}
+
+/// The height of the block around a picture with a percent height, if it is a length.
+fn block_height(cx: &Cx, node: NodeId) -> Option<f32> {
+    let tree = cx.tree;
+    let known = |n| resolve(cx, tree.style(n).get(Property::Height), None);
+    if matches!(tree.style(node).get(Property::Height), Value::Keyword(_)) || known(node).is_some() {
+        return None;
+    }
+    let mut at = tree.box_parent(node)?;
+    while tree.kind(at) == crate::boxes::Kind::Inline {
+        at = tree.box_parent(at)?;
+    }
+    let style = tree.style(at);
+    let bp = if style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox) {
+        let (border, padding) = border_padding(cx, style, 0.0);
+        border.vertical() + padding.vertical()
+    } else {
+        0.0
+    };
+    known(at).map(|h| (h - bp).max(0.0))
 }
 
 /// The min-content and max-content widths of the content of a block container laid out as blocks and lines: the widest
@@ -103,6 +125,12 @@ pub(crate) fn flow(cx: &mut Cx, node: NodeId) -> (f32, f32) {
         max = max.max(b);
     }
     (min, max)
+}
+
+/// A picture with a percent width can be as small as its container (CSS Sizing 3, "compressible").
+#[inline(never)]
+fn percent_wide(cx: &Cx, style: &bare_css::cascade::ComputedStyle) -> bool {
+    [Property::Width, Property::MaxWidth].into_iter().any(|p| !matches!(style.get(p), Value::Keyword(_)) && resolve(cx, style.get(p), None).is_none())
 }
 
 /// The min-content and max-content widths of the margin box of a block or an inline-block. A percent counts as 0: it
@@ -132,6 +160,9 @@ pub(crate) fn outer(cx: &mut Cx, node: NodeId) -> (f32, f32) {
     if let Some(lo) = resolve(cx, style.get(Property::MinWidth), None).map(content) {
         (min, max) = (min.max(lo), max.max(lo));
     }
+    if cx.tree.doc.image(node).is_some() && percent_wide(cx, style) {
+        min = 0.0;
+    }
     (min + bp + margins, max + bp + margins)
 }
 
@@ -158,6 +189,9 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
         line = unit;
     }
     let mut flow = Flow::new();
+    let mut before_text = "";
+    // The edges of the boxes that opened after the last text.
+    let mut opened = 0.0f32;
     let mut runs = Vec::<Run<'_>>::new();
     let mut before = None;
     let mut word_start = true;
@@ -176,10 +210,18 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 if BREAKS && runs.is_empty() { word_start = flow.after_space; }
                 let template = Run { item:0, start:0, text:"", x:0.0, before:Point {item:0, byte:None, x:0.0}, metrics:m, transform, spacing:sp, tab:if BREAKS { font::tab(style, &m, sp) } else { 0.0 },
                     policy:if BREAKS { Wrap::of(style, ws) } else { Wrap::Normal } };
+                let px = m.scale();
+                let before_node = std::mem::replace(&mut before_text, text);
+                if !flow.after_space && ws.wrap && text::breaks(before_node, text) {
+                    min = min.max(minimum(&runs, unit - opened, word_start));
+                    unit = opened;
+                    if BREAKS { runs.clear(); before = None; word_start = false; }
+                }
+                opened = 0.0;
                 for piece in text::pieces(text, ws, transform, m.face, &mut flow) {
                     match piece {
-                        Piece::Word { start, end, width } => {
-                            let w = m.px(width) + if spaced { font::extra(&text[start as usize..end as usize], sp) } else { 0.0 };
+                        Piece::Word { start, end, width } | Piece::Part { start, end, width } => {
+                            let w = px(width) + if spaced { font::extra(&text[start as usize..end as usize], sp) } else { 0.0 };
                             if BREAKS {
                                 runs.push(Run {item:runs.len(), start, text:&text[start as usize..end as usize], x:unit,
                                     before:before.take().unwrap_or(Point {item:runs.len(), byte:Some(start), x:unit}), ..template});
@@ -187,9 +229,14 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                             unit += w;
                             line += w;
                             hang = 0.0;
+                            if let Piece::Part { .. } = piece {
+                                min = min.max(minimum(&runs, font::lu_up(unit), word_start));
+                                unit = 0.0;
+                                if BREAKS { runs.clear(); before = None; word_start = false; }
+                            }
                         }
                         Piece::Space { width, .. } if ws.wrap => {
-                            let w = m.px(width) + if spaced { font::extra_spaces(m.face, width, sp) } else { 0.0 };
+                            let w = px(width) + if spaced { font::extra_spaces(m.face, width, sp) } else { 0.0 };
                             min = min.max(minimum(&runs, unit, word_start));
                             unit = 0.0;
                             if BREAKS { runs.clear(); before = None; word_start = true; }
@@ -197,7 +244,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                             hang = w;
                         }
                         Piece::Space { start, end, width } => {
-                            let w = m.px(width) + if spaced { font::extra_spaces(m.face, width, sp) } else { 0.0 };
+                            let w = px(width) + if spaced { font::extra_spaces(m.face, width, sp) } else { 0.0 };
                             if BREAKS {
                                 runs.push(Run {item:runs.len(), start, text:&text[start as usize..end as usize], x:unit,
                                     before:before.take().unwrap_or(Point {item:runs.len(), byte:Some(start), x:unit}), ..template});
@@ -223,9 +270,16 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                         }
                     }
                 }
+                // Text ends on the 1/64 px grid.
+                (unit, line) = (font::lu_up(unit), font::lu_up(line));
             }
             Event::Open(node) | Event::Close(node) => {
                 let style = tree.style(node);
+                if matches!(event, Event::Open(_)) && tree.is_wbr(node) && WhiteSpace::of(style).wrap {
+                    min = min.max(minimum(&runs, unit - opened, word_start));
+                    unit = opened;
+                    if BREAKS { runs.clear(); before = None; word_start = false; }
+                }
                 let (border, padding) = border_padding(cx, style, 0.0);
                 let (m, b, p) = if matches!(event, Event::Open(_)) {
                     (Property::MarginLeft, border.left, padding.left)
@@ -238,6 +292,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 let edge = resolve(cx, style.get(m), Some(0.0)).unwrap_or(0.0) + b + p;
                 unit += edge;
                 line += edge;
+                opened = if matches!(event, Event::Open(_)) { opened + edge } else { 0.0 };
             }
             // Out of the flow: it adds nothing to the widths around it.
             Event::OutOfFlow(_) => {}
@@ -271,5 +326,5 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
             }
         }
     }
-    (min.max(minimum(&runs, unit, word_start)), max.max(line - hang))
+    (font::lu_up(min.max(minimum(&runs, unit, word_start))), font::lu_up(max.max(line - hang)))
 }

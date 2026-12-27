@@ -4,7 +4,7 @@
 use crate::canvas::{Canvas, IRect, Shape, blend};
 use bare_css::calc::Linear;
 use bare_css::color::Color;
-use bare_css::gradient::{Form, Gradient as Css, Stop};
+use bare_css::gradient::{Form, Gradient as Css, Mix, Stop};
 
 /// One place of the ramp: `t`, the premultiplied color there (r, g, b of 0 to 255 times the alpha of 0 to 1, then the alpha of 0 to
 /// 255), and the same color as `0xAARRGGBB`.
@@ -22,6 +22,8 @@ enum Field {
     Line { a: f32, b: f32, c: f32 },
     /// The distance from (`cx`, `cy`), with `kx` and `ky` the inverse radii.
     Round { cx: f32, cy: f32, kx: f32, ky: f32 },
+    /// `Round` after any matrix: an oval that is turned.
+    Oval { cx: f32, cy: f32, m: [f32; 4] },
     /// The turns clockwise from `from`, around (`cx`, `cy`).
     Turn { cx: f32, cy: f32, from: f32 },
 }
@@ -52,7 +54,11 @@ impl Paint {
         let (x, y) = (r.x0 as f32, r.y0 as f32);
         let (field, reach) = match server.field {
             Along::Line { a, b, c } => (Field::Line { a, b, c: c + a * x + b * y }, 1.0 / a.hypot(b).max(1e-6)),
-            Along::Round { cx, cy, rx, ry } => (Field::Round { cx: cx - x, cy: cy - y, kx: 1.0 / rx.max(1e-6), ky: 1.0 / ry.max(1e-6) }, rx.max(ry)),
+            Along::Round { cx, cy, m } => {
+                // The longest radius is at most this.
+                let reach = m.iter().map(|k| k * k).sum::<f32>().sqrt() / (m[0] * m[3] - m[1] * m[2]).abs().max(1e-12);
+                (Field::Oval { cx: cx - x, cy: cy - y, m }, reach)
+            }
         };
         let from = ramp.len() as u32;
         for &(pos, color) in &server.stops {
@@ -158,7 +164,7 @@ fn mix(a: [f32; 4], b: [f32; 4], f: f32) -> [f32; 4] {
 
 /// Add the stops to `out` with their places in `t` (CSS Images 4, 3.4.3): `length` pixels and 100 percent are both 1. A hint becomes
 /// a few entries along its curve, so that the drawing loop only mixes two colors in a straight line.
-fn resolve(stops: &[Stop], length: f32, current: Color, out: &mut Vec<Entry>) {
+fn resolve(stops: &[Stop], space: Option<Mix>, length: f32, current: Color, out: &mut Vec<Entry>) {
     let at = |l: &Linear| l.pct() / 100.0 + l.px() / length;
     let start = out.len();
     let entry = |pos, pre| Entry { pos, pre, packed: 0 };
@@ -213,6 +219,25 @@ fn resolve(stops: &[Stop], length: f32, current: Color, out: &mut Vec<Entry>) {
             }
         }
     }
+    if let Some(space) = space {
+        // Between two stops the colors are on a curve in sRGB: these short lines stay within one step of it.
+        const PIECES: usize = 32;
+        let color = |e: &Entry| {
+            let [b, g, r, a] = pack(e.pre).to_le_bytes();
+            Color { r, g, b, a }
+        };
+        let list = out.split_off(start);
+        for pair in list.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            out.push(a);
+            if b.pos > a.pos && a.pre != b.pre {
+                let step = (b.pos - a.pos) / PIECES as f32;
+                let colors = bare_css::modern_color::between(color(&a), color(&b), space, PIECES);
+                out.extend(colors.zip(1..).map(|(c, i)| entry(a.pos + step * i as f32, pre(c))));
+            }
+        }
+        out.extend(list.last());
+    }
     for e in &mut out[start..] {
         e.packed = pack(e.pre);
     }
@@ -248,7 +273,7 @@ impl Paint {
             Form::Conic { from, at } => (Field::Turn { cx: px(&at[0], w), cy: px(&at[1], h), from: from / 360.0 }, 1.0),
         };
         let start = ramp.len();
-        resolve(&css.stops, length, current, ramp);
+        resolve(&css.stops, css.mix, length, current, ramp);
         let mut period = None;
         if css.repeating {
             let (first, end) = (ramp[start].pos, ramp[ramp.len() - 1]);
@@ -263,7 +288,7 @@ impl Paint {
             }
         }
         let reach = match field {
-            Field::Line { .. } => length,
+            Field::Line { .. } | Field::Oval { .. } => length,
             Field::Round { kx, ky, .. } => (1.0 / kx).max(1.0 / ky),
             // A turn at the far side of the tile.
             Field::Turn { .. } => std::f32::consts::TAU * w.max(h),
@@ -329,6 +354,7 @@ pub(crate) fn raster(css: &Css, size: (u32, u32), current: Color) -> Vec<u32> {
             let t = match g.field {
                 Field::Line { a, b, c } => u * a + v * b + c,
                 Field::Round { cx, cy, kx, ky } => ((u - cx) * kx).hypot((v - cy) * ky),
+                Field::Oval { cx, cy, m } => ((u - cx) * m[0] + (v - cy) * m[2]).hypot((u - cx) * m[1] + (v - cy) * m[3]),
                 Field::Turn { cx, cy, from } => frac(turns(u - cx, v - cy) - from),
             };
             out.push(color_at(&ramp, g.period, t, &mut k));
@@ -460,6 +486,14 @@ impl Canvas<'_> {
                     let dy = (v - cy) * ky;
                     columns.for_each(|(p, x)| {
                         let dx = (xs.at(x) - cx) * kx;
+                        *p = strip.at((dx * dx + dy * dy).sqrt());
+                    });
+                }
+                Field::Oval { cx, cy, m } => {
+                    let (ax, ay) = ((v - cy) * m[2], (v - cy) * m[3]);
+                    columns.for_each(|(p, x)| {
+                        let u = xs.at(x) - cx;
+                        let (dx, dy) = (u * m[0] + ax, u * m[1] + ay);
                         *p = strip.at((dx * dx + dy * dy).sqrt());
                     });
                 }

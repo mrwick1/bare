@@ -141,7 +141,7 @@ fn children(cx: &Cx, node: NodeId, mut statics: impl FnMut(NodeId, NodeId)) -> V
                 let (mut text, mut oof) = (false, false);
                 while let Some(c) = n {
                     match tree.kind(c) {
-                        Kind::Text => text |= !tree.is_collapsible_space(c),
+                        Kind::Text => text |= !tree.is_space(c),
                         Kind::OutOfFlow => oof = true,
                         _ => {}
                     }
@@ -179,16 +179,18 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, (lo, hi
 
     // A marker of a list item around the container does not go inside an item.
     let marker = cx.marker.take();
+    let held = cx.out.len();
     let mut found = Vec::new();
     let kids = children(cx, node, |first, last| found.push((first, last)));
-    // The boxes out of the flow in a run with no item: their static position is the corner of the content box.
+    // The boxes out of the flow in a run with no item: their static position is in the content box (`rest`).
     for (first, last) in found {
         let from = cx.out.len();
-        inline::lines(cx, node, first, last, space.width, (bp.left, bp.top));
+        inline::lines(cx, node, first, last, (space.width, space.height), (bp.left, bp.top));
         fragment::shift(&mut cx.out, from, bp.left, bp.top);
     }
     let mut counter = cx.tree.counter(node);
     let begin = cx.out.len();
+    let resting = begin > held;
     let mut items: Vec<Item> = kids.into_iter().map(|(n, last)| item(cx, node, n, last, space, row, wrap, align_items, &mut counter)).collect();
     if items.iter().any(|i| i.order != 0) {
         items.sort_by_key(|i| i.order);
@@ -374,7 +376,38 @@ pub(crate) fn layout(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, (lo, hi
     }
     cx.marker = marker;
     let height = if row { content_cross } else { main_size };
+    if resting {
+        for f in cx.out[held..begin].iter_mut().filter(|f| f.kind == fragment::Kind::Static) {
+            f.rect = fragment::Rect { x: bp.left, y: bp.top, w: space.width, h: space.height.unwrap_or(height.min(hi).max(lo)) };
+        }
+    }
     Kids::of(height, baseline)
+}
+
+/// Where a box out of the flow rests in the content box of its flex or grid container: the parts of the room beside it that go to its left
+/// and above it, as if it were the only item (CSS Flexbox 1, 4.1; CSS Grid 1, 9.2).
+#[cold]
+pub(crate) fn rest(cx: &Cx, node: NodeId) -> (f32, f32) {
+    let Some(parent) = cx.tree.box_parent(node) else { return (0.0, 0.0) };
+    let (style, own) = (cx.tree.style(parent), cx.tree.style(node));
+    let own = |p, items| match keyword(own, p) {
+        K::Auto => keyword(style, items),
+        k => k,
+    };
+    let part = |k, back: bool| match k {
+        K::Center | K::SpaceAround | K::SpaceEvenly => 0.5,
+        K::End | K::SelfEnd | K::Right => 1.0,
+        K::Start | K::SelfStart | K::Left => 0.0,
+        K::FlexEnd | K::LastBaseline => f32::from(u8::from(!back)),
+        _ => f32::from(u8::from(back)),
+    };
+    if matches!(keyword(style, P::Display), K::Grid | K::InlineGrid) {
+        return (part(own(P::JustifySelf, P::JustifyItems), false), part(own(P::AlignSelf, P::AlignItems), false));
+    }
+    let direction = keyword(style, P::FlexDirection);
+    let main = part(keyword(style, P::JustifyContent), matches!(direction, K::RowReverse | K::ColumnReverse));
+    let cross = part(own(P::AlignSelf, P::AlignItems), keyword(style, P::FlexWrap) == K::WrapReverse);
+    if matches!(direction, K::Row | K::RowReverse) { (main, cross) } else { (cross, main) }
 }
 
 /// The sum of the sizes of `list`, with a gap between each two.
@@ -561,6 +594,15 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
     it.max = sized(max_p, cx).map_or(f32::INFINITY, content);
     // The content size: the max-content width of a row item, the height of a column item laid out at its width.
     let mut measured = (!row).then_some((it.content, it.content));
+    if row && crate::block::natural(cx, node).is_some() {
+        // A picture that stretches to a height that is known takes its width from it.
+        let stretch = it.align == K::Stretch && !wrap && auto(P::Height) && it.margins[2].is_some() && it.margins[3].is_some();
+        let w = match space.height.filter(|_| stretch) {
+            Some(h) => block::picture_width_at(cx, node, (h - it.margin(2) - it.margin(3) - bpy).max(0.0), (Some(space.width), space.height)),
+            None => block::picture_width(cx, node, (Some(space.width), space.height)),
+        };
+        measured = w.map(|w| (w, w));
+    }
     let mut measure = |cx: &mut Cx| *measured.get_or_insert_with(|| intrinsic::sizes(cx, node));
     let basis = match style.get(P::FlexBasis) {
         Value::Keyword(K::Content) => None,
@@ -584,7 +626,7 @@ fn lay(cx: &mut Cx, container: NodeId, it: &mut Item, space: Space, w: f32, tall
     it.from = cx.out.len();
     let (unknown, waiting) = (cx.unknown.get(), cx.waiting);
     if let Some(last) = it.last {
-        let lines = inline::lines(cx, container, it.node, last, w, (0.0, 0.0));
+        let lines = inline::lines(cx, container, it.node, last, (w, tall), (0.0, 0.0));
         (it.cross, it.baseline, it.content) = (lines.height, lines.baseline, lines.height);
         if it.align == K::Baseline {
             it.first = first_of(cx, it, &cx.out, it.from, cx.out.len(), u32::MAX);
