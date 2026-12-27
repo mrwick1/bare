@@ -124,6 +124,8 @@ pub struct Glyphs {
     entries: HashMap<u64, Entry, BuildHasherDefault<Fx>>,
     /// All masks, one after the other: no allocation for each glyph.
     masks: Vec<u8>,
+    /// The color glyphs. The entry of one has the width 0, the height 1, and its number at `at`.
+    pictures: Vec<crate::emoji::Picture>,
     /// `SLANT` while text with `font-style: italic` is drawn, else 0. It is a part of the key of a mask.
     slant: u64,
     /// `HEAVY` while a face with no bold is drawn heavier. It is a part of the key of a mask.
@@ -156,6 +158,7 @@ impl Glyphs {
             self.web = now;
             self.entries.clear();
             self.masks.clear();
+            self.pictures.clear();
         }
     }
 
@@ -187,7 +190,7 @@ impl Glyphs {
             bold: 0,
             ink: 0,
             web: 0,
-            entries: HashMap::default(), masks: Vec::new() }
+            entries: HashMap::default(), masks: Vec::new(), pictures: Vec::new() }
     }
 
     /// The font of a face id.
@@ -255,6 +258,7 @@ impl Glyphs {
         if self.masks.len() > MAX_BYTES {
             self.entries.clear();
             self.masks.clear();
+            self.pictures.clear();
         }
         let e = self.fill(face, id, size, sub);
         self.entries.insert(key, e);
@@ -310,6 +314,7 @@ impl Glyphs {
         let (slant, bold) = (self.slant != 0, self.bold != 0);
         let table = contrast((self.ink >> INK) as usize);
         let masks = &mut self.masks;
+        let pictures = &mut self.pictures;
         bare_layout::web::instance_of(n, |inst, bytes| {
             use ab_glyph::VariableFont;
             let Ok(mut font) = FontRef::try_from_slice_and_index(bytes, inst.index) else { return empty };
@@ -317,7 +322,13 @@ impl Glyphs {
                 font.set_variation(tag, *v);
             }
             let Some(upem) = font.units_per_em() else { return empty };
-            let Some(outline) = font.outline(GlyphId(id)) else { return empty };
+            let Some(outline) = font.outline(GlyphId(id)) else {
+                let Some(p) = crate::emoji::picture(&font, id, size * inst.adjust, sub as f32 / SUBPIXELS) else { return empty };
+                // Its bytes count for the limit of the cache.
+                masks.resize(masks.len() + p.px.len() * 4, 0);
+                pictures.push(p);
+                return Entry { at: pictures.len() as u32 - 1, w: 0, h: 1, left: 0, top: 0 };
+            };
             let k = bare_layout::font::lu(size) * inst.adjust / upem;
             let base = rounded(&outline.curves, (bytes, inst.index), id, k);
             // Skia grows the outline by `extra` / 2 on each side: `extra` is 1/32 of the size up to 9 px and 1/24 from 36 px. The copies
@@ -365,6 +376,10 @@ impl Glyphs {
             Entry { at, w: w as u16, h: h as u16, left: x0 as i16, top: y0 as i16 }
         })
         .unwrap_or(empty)
+    }
+
+    pub(crate) fn picture(&self, e: Entry) -> &crate::emoji::Picture {
+        &self.pictures[e.at as usize]
     }
 
     pub fn mask(&self, e: Entry) -> &[u8] {

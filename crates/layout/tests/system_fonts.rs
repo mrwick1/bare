@@ -42,7 +42,7 @@ impl System for Host {
         }
     }
 
-    fn for_char(&self, c: char) -> Option<Arc<Installed>> {
+    fn for_char(&self, c: char, _: bool) -> Option<Arc<Installed>> {
         (c == '\u{2192}').then(|| face(FIRA)).flatten()
     }
 }

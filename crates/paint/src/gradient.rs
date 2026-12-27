@@ -1,7 +1,7 @@
-//! Draw a CSS gradient (`docs/internal/design-css-gradients.md`). No bitmap. A gradient along x or y takes the color at each pixel center
-//! from the stops. The others read a strip of colors along `t`, four for each device pixel, made for the draw. `Gradient::new` turns the computed value and the size of one tile into numbers. `Canvas::draw_gradient` draws them.
+//! Draw a CSS gradient (`docs/internal/design-css-gradients.md`). No bitmap. Each pixel takes the color at its center from the stops
+//! (`Walk`), as a float, and the pattern of Skia (`DITHER`) before it is rounded. `Gradient::new` turns the computed value and the size of one tile into numbers. `Canvas::draw_gradient` draws them.
 
-use crate::canvas::{Canvas, IRect, Shape, blend};
+use crate::canvas::{Canvas, IRect, Shape};
 use bare_css::calc::Linear;
 use bare_css::color::Color;
 use bare_css::gradient::{Form, Gradient as Css, Mix, Stop};
@@ -38,8 +38,6 @@ pub struct Paint {
     /// The place of the round corners in `DisplayList::shapes`, or `u32::MAX`.
     pub shape: u32,
     field: Field,
-    /// The CSS pixels that are 1 in `t`, at most: it sets the number of colors in the strip.
-    reach: f32,
     /// The entries in `DisplayList::ramp`.
     ramp: (u32, u32),
     /// The first place and the length of one period, for a repeating gradient.
@@ -52,13 +50,9 @@ impl Paint {
     pub(crate) fn of_svg(server: &crate::svg::Server, r: IRect, ramp: &mut Vec<Entry>) -> Paint {
         use crate::svg::Along;
         let (x, y) = (r.x0 as f32, r.y0 as f32);
-        let (field, reach) = match server.field {
-            Along::Line { a, b, c } => (Field::Line { a, b, c: c + a * x + b * y }, 1.0 / a.hypot(b).max(1e-6)),
-            Along::Round { cx, cy, m } => {
-                // The longest radius is at most this.
-                let reach = m.iter().map(|k| k * k).sum::<f32>().sqrt() / (m[0] * m[3] - m[1] * m[2]).abs().max(1e-12);
-                (Field::Oval { cx: cx - x, cy: cy - y, m }, reach)
-            }
+        let field = match server.field {
+            Along::Line { a, b, c } => Field::Line { a, b, c: c + a * x + b * y },
+            Along::Round { cx, cy, m } => Field::Oval { cx: cx - x, cy: cy - y, m },
         };
         let from = ramp.len() as u32;
         for &(pos, color) in &server.stops {
@@ -76,7 +70,6 @@ impl Paint {
             repeat: (false, false),
             shape: u32::MAX,
             field,
-            reach,
             ramp: (from, ramp.len() as u32),
             period: (server.repeat && last > first).then_some((0.0, 1.0)),
             opaque: server.stops.iter().all(|s| s.1 >> 24 == 255),
@@ -287,14 +280,8 @@ impl Paint {
                 ramp.push(end);
             }
         }
-        let reach = match field {
-            Field::Line { .. } | Field::Oval { .. } => length,
-            Field::Round { kx, ky, .. } => (1.0 / kx).max(1.0 / ky),
-            // A turn at the far side of the tile.
-            Field::Turn { .. } => std::f32::consts::TAU * w.max(h),
-        };
         let opaque = ramp[start..].iter().all(|e| e.packed >> 24 == 255);
-        Paint { tile, origin, repeat, shape: u32::MAX, field, reach, ramp: (start as u32, ramp.len() as u32), period, opaque }
+        Paint { tile, origin, repeat, shape: u32::MAX, field, ramp: (start as u32, ramp.len() as u32), period, opaque }
     }
 }
 
@@ -363,47 +350,85 @@ pub(crate) fn raster(css: &Css, size: (u32, u32), current: Color) -> Vec<u32> {
     out
 }
 
-/// The most colors of a strip (256 KiB).
-const MAX_STRIP: f32 = 65536.0;
-
-/// The colors of a gradient at equal steps of `t`, so that a pixel costs one multiply and one read.
-#[derive(Clone, Copy)]
-struct Strip<'a> {
-    /// One period. Else the color before the first stop, the colors between the ends, and the color after the last one.
-    colors: &'a [u32],
-    first: f32,
-    /// Colors for 1 in `t`, or periods for 1 in `t` when it repeats.
-    scale: f32,
-    repeats: bool,
+/// The color along `t`, premultiplied, 0 to 255. It keeps the line of the segment of the last read: the next place is nearly always in it.
+struct Walk<'a> {
+    ramp: &'a [Entry],
+    period: Option<(f32, f32)>,
+    /// The segment, and its color `t * f + b`.
+    lo: f32,
+    hi: f32,
+    f: [f32; 4],
+    b: [f32; 4],
 }
 
-impl<'a> Strip<'a> {
-    /// The number of steps for `g` at `s` device pixels for each CSS pixel, and the part of `t` that they cover.
-    fn size(g: &Paint, ramp: &[Entry], s: f32) -> (usize, f32) {
-        let span = g.period.map_or_else(|| ramp[ramp.len() - 1].pos - ramp[0].pos, |p| p.1).max(1e-6);
-        ((span * g.reach * s * 4.0).clamp(1.0, MAX_STRIP - 2.0).ceil() as usize, span)
-    }
-
-    fn new(colors: &'a mut [u32], g: &Paint, ramp: &[Entry], span: f32) -> Strip<'a> {
-        let repeats = g.period.is_some();
-        let n = colors.len() - if repeats { 0 } else { 2 };
-        let (first, step, mut k) = (ramp[0].pos, span / n as f32, 0);
-        let skip = usize::from(!repeats);
-        for (i, c) in colors[skip..skip + n].iter_mut().enumerate() {
-            *c = color_at(ramp, None, first + (i as f32 + 0.5) * step, &mut k);
-        }
-        if !repeats {
-            (colors[0], colors[n + 1]) = (ramp[0].packed, ramp[ramp.len() - 1].packed);
-        }
-        Strip { colors, first, scale: if repeats { 1.0 / span } else { 1.0 / step }, repeats }
+impl<'a> Walk<'a> {
+    fn new(ramp: &'a [Entry], period: Option<(f32, f32)>) -> Walk<'a> {
+        Walk { ramp, period, lo: 0.0, hi: 0.0, f: [0.0; 4], b: [0.0; 4] }
     }
 
     #[inline(always)]
-    fn at(self, t: f32) -> u32 {
-        let x = (t - self.first) * self.scale;
-        let i = if self.repeats { (frac(x) * self.colors.len() as f32) as usize } else { (x + 1.0).max(0.0) as usize };
-        self.colors[i.min(self.colors.len() - 1)]
+    fn at(&mut self, mut t: f32) -> [f32; 4] {
+        if let Some((first, size)) = self.period {
+            t = first + frac((t - first) / size) * size;
+        }
+        if !(t >= self.lo && t < self.hi) {
+            self.seek(t);
+        }
+        std::array::from_fn(|i| t * self.f[i] + self.b[i])
     }
+
+    #[inline(never)]
+    fn seek(&mut self, t: f32) {
+        // Two entries at one place (a hard stop): the later one counts.
+        let k = self.ramp.partition_point(|e| e.pos <= t);
+        let flat = |e: &Entry| ([0.0; 4], e.pre);
+        (self.lo, self.hi, (self.f, self.b)) = match (k.checked_sub(1).map(|k| &self.ramp[k]), self.ramp.get(k)) {
+            (None, b) => (f32::NEG_INFINITY, b.map_or(f32::INFINITY, |b| b.pos), flat(b.unwrap_or(&self.ramp[0]))),
+            (Some(a), None) => (a.pos, f32::INFINITY, flat(a)),
+            (Some(a), Some(b)) => {
+                let f: [f32; 4] = std::array::from_fn(|i| (b.pre[i] - a.pre[i]) / (b.pos - a.pos));
+                (a.pos, b.pos, (f, std::array::from_fn(|i| a.pre[i] - a.pos * f[i])))
+            }
+        };
+    }
+}
+
+/// The pattern that Skia adds to the colors of a gradient, so that bands do not show: less than half a level, 8 pixels square
+/// (`SkRasterPipeline`, `dither`).
+static DITHER: [[f32; 8]; 8] = {
+    let mut out = [[0.0; 8]; 8];
+    let mut i = 0;
+    while i < 64 {
+        let (x, y) = (i % 8, i / 8 ^ i % 8);
+        let m = (y & 1) << 5 | (x & 1) << 4 | (y & 2) << 2 | (x & 2) << 1 | (y & 4) >> 1 | (x & 4) >> 2;
+        out[i / 8][x] = m as f32 / 64.0 - 63.0 / 128.0;
+        i += 1;
+    }
+    out
+};
+
+/// The place in the pattern for a pixel of the page. Chrome draws a page in tiles of 256 pixels that share a pixel on each side with the
+/// next one, and the pattern starts again in each.
+#[inline(always)]
+fn cell(p: i32) -> usize {
+    ((p - (p - 1).max(0) / 254 * 254) & 7) as usize
+}
+
+/// The color `p` with `d` of the pattern, over the opaque pixel `under`.
+#[inline(always)]
+fn over(p: [f32; 4], d: f32, under: u32) -> u32 {
+    let u = [under >> 16 & 255, under >> 8 & 255, under & 255, 255].map(|c| c as f32);
+    let rest = 1.0 - p[3] / 255.0;
+    // 2^23: the sum has the whole number in its low bits, rounded to the nearest one.
+    let c: [u32; 4] = std::array::from_fn(|i| ((p[i] + d).max(0.0).min(p[3]) + u[i] * rest + 8_388_608.0).to_bits());
+    0xff00_0000 | (c[0] & 255) << 16 | (c[1] & 255) << 8 | c[2] & 255
+}
+
+/// `over` for a color with no alpha.
+#[inline(always)]
+fn solid(p: [f32; 4], d: f32) -> u32 {
+    let c: [u32; 4] = std::array::from_fn(|i| ((p[i] + d).max(0.0).min(255.0) + 8_388_608.0).to_bits());
+    0xff00_0000 | (c[0] & 255) << 16 | (c[1] & 255) << 8 | c[2] & 255
 }
 
 /// Where the tile coordinate of canvas pixels comes from, along one axis.
@@ -446,65 +471,59 @@ impl Canvas<'_> {
         if vis.is_empty() || ramp.is_empty() {
             return;
         }
-        let mut k = 0;
-        // Along y only: one color for each row, the same cost as a `background-color`.
-        if let Field::Line { a: 0.0, b, c } = g.field {
-            for y in vis.y0..vis.y1 {
-                let color = color_at(ramp, g.period, ys.at(y) * b + c, &mut k);
-                let line = IRect { y0: y, y1: y + 1, ..vis };
-                match shape {
-                    Some(shape) => self.fill_shape(&shape, color, line),
-                    None => self.fill(line, color),
-                }
-            }
-            return;
-        }
-        let width = (vis.x1 - vis.x0) as usize;
+        let mut walk = Walk::new(ramp, g.period);
         row.clear();
-        // Along x only: each row is the same, and there is no strip.
-        if let Field::Line { a, b: 0.0, c } = g.field {
-            row.extend((vis.x0..vis.x1).map(|x| color_at(ramp, g.period, xs.at(x) * a + c, &mut k)));
-            for y in vis.y0..vis.y1 {
-                self.put_row(y, vis.x0, row, g.opaque, shape.as_ref());
-            }
-            return;
-        }
-        let (steps, span) = Strip::size(g, ramp, s);
-        let len = steps + if g.period.is_some() { 0 } else { 2 };
-        row.resize(len + width, 0);
-        let (colors, row) = row.split_at_mut(len);
-        let strip = Strip::new(colors, g, ramp, span);
+        row.resize((vis.x1 - vis.x0) as usize, 0);
+        let stride = self.width as usize;
         for y in vis.y0..vis.y1 {
             let v = ys.at(y);
-            let columns = row.iter_mut().zip(vis.x0..);
+            let dither = &DITHER[cell(y - off.1)];
+            let under = &self.pixels[y as usize * stride + vis.x0 as usize..][..row.len()];
+            macro_rules! each {
+                ($color:expr) => {{
+                    #[allow(unused_mut)]
+                    let mut color = $color;
+                    let columns = row.iter_mut().zip(under).zip(vis.x0..);
+                    if g.opaque {
+                        columns.for_each(|((p, _), x)| *p = solid(color(x), dither[cell(x - off.0)]));
+                    } else {
+                        columns.for_each(|((p, &u), x)| *p = over(color(x), dither[cell(x - off.0)], u));
+                    }
+                }};
+            }
             match g.field {
+                // Along y only: one color for the row.
+                Field::Line { a: 0.0, b, c } => {
+                    let color = walk.at(v * b + c);
+                    each!(|_| color)
+                }
                 Field::Line { a, b, c } => {
                     let base = v * b + c;
-                    columns.for_each(|(p, x)| *p = strip.at(xs.at(x) * a + base));
+                    each!(|x| walk.at(xs.at(x) * a + base))
                 }
                 Field::Round { cx, cy, kx, ky } => {
                     let dy = (v - cy) * ky;
-                    columns.for_each(|(p, x)| {
+                    each!(|x| {
                         let dx = (xs.at(x) - cx) * kx;
-                        *p = strip.at((dx * dx + dy * dy).sqrt());
-                    });
+                        walk.at((dx * dx + dy * dy).sqrt())
+                    })
                 }
                 Field::Oval { cx, cy, m } => {
                     let (ax, ay) = ((v - cy) * m[2], (v - cy) * m[3]);
-                    columns.for_each(|(p, x)| {
+                    each!(|x| {
                         let u = xs.at(x) - cx;
                         let (dx, dy) = (u * m[0] + ax, u * m[1] + ay);
-                        *p = strip.at((dx * dx + dy * dy).sqrt());
-                    });
+                        walk.at((dx * dx + dy * dy).sqrt())
+                    })
                 }
-                Field::Turn { cx, cy, from } => columns.for_each(|(p, x)| *p = strip.at(frac(turns(xs.at(x) - cx, v - cy) - from))),
+                Field::Turn { cx, cy, from } => each!(|x| walk.at(frac(turns(xs.at(x) - cx, v - cy) - from))),
             }
-            self.put_row(y, vis.x0, row, g.opaque, shape.as_ref());
+            self.put_row(y, vis.x0, row, shape.as_ref());
         }
     }
 
-    /// Put the colors `row` on the line `y` from `x0`, cut by the round corners of `shape`. The row is inside the canvas.
-    fn put_row(&mut self, y: i32, x0: i32, row: &[u32], opaque: bool, shape: Option<&Shape>) {
+    /// Put the finished colors `row` on the line `y` from `x0`, cut by the round corners of `shape`. The row is inside the canvas.
+    fn put_row(&mut self, y: i32, x0: i32, row: &[u32], shape: Option<&Shape>) {
         let x1 = x0 + row.len() as i32;
         // The pixels from `left` to `right` are whole. The others are in a corner.
         let (left, right) = shape.map_or((x0, x1), |s| {
@@ -513,19 +532,7 @@ impl Canvas<'_> {
             (left, (s.r.x1 - r).clamp(left, x1))
         });
         let at = y as usize * self.width as usize;
-        let whole = &row[(left - x0) as usize..(right - x0) as usize];
-        let dst = &mut self.pixels[at + left as usize..at + right as usize];
-        if opaque {
-            dst.copy_from_slice(whole);
-        } else {
-            for (d, &p) in dst.iter_mut().zip(whole) {
-                *d = match p >> 24 {
-                    255 => p,
-                    0 => *d,
-                    a => blend(p, *d, a),
-                };
-            }
-        }
+        self.pixels[at + left as usize..at + right as usize].copy_from_slice(&row[(left - x0) as usize..(right - x0) as usize]);
         if let Some(s) = shape {
             for x in (x0..left).chain(right..x1) {
                 self.plot(x, y, row[(x - x0) as usize], s.cov(x, y));

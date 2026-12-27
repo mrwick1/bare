@@ -686,6 +686,21 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draw a color glyph with its pen at `(x, y)`, with the alpha of the text.
+    #[cold]
+    pub(crate) fn color_glyph(&mut self, (x, y): (i32, i32), p: &crate::emoji::Picture, alpha: u32, clip: IRect) {
+        let (x, y) = (x + p.left, y + p.top);
+        let r = IRect { x0: x, y0: y, x1: x + p.w as i32, y1: y + (p.px.len() / p.w) as i32 }.intersect(clip).intersect(self.bounds());
+        if r.is_empty() {
+            return;
+        }
+        for row in r.y0..r.y1 {
+            let from = (row - y) as usize * p.w;
+            let src = &p.px[from + (r.x0 - x) as usize..from + (r.x1 - x) as usize];
+            lay(&mut self.pixels[row as usize * self.width as usize + r.x0 as usize..][..src.len()], src.iter().map(|&s| part(s, alpha)));
+        }
+    }
+
     /// FNV-1a over the pixels: a short name for a picture, for tests.
     pub fn hash(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;

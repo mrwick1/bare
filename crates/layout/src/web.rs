@@ -130,7 +130,8 @@ pub trait System: Sync {
     /// The face for a family name, or `None` when no installed font stands for the name.
     fn find(&self, family: &str, want: &Request) -> Option<Arc<Installed>>;
     /// A face that has the letter, when no family of the list has it.
-    fn for_char(&self, c: char) -> Option<Arc<Installed>>;
+    /// `color`: a font of color pictures, for an emoji.
+    fn for_char(&self, c: char, color: bool) -> Option<Arc<Installed>>;
 }
 
 static SYSTEM: OnceLock<&'static dyn System> = OnceLock::new();
@@ -303,7 +304,7 @@ struct Chain {
     /// The instance that draws all of printable ASCII, when there is one: then a word of ASCII needs no look at each letter.
     ascii: Cell<Option<Option<u16>>>,
     /// The instances for letters that no family of the list has.
-    others: RefCell<HashMap<char, Option<u16>>>,
+    others: RefCell<HashMap<(char, bool), Option<u16>>>,
     weight: f32,
     slope: Slope,
     look: Rc<Look>,
@@ -590,6 +591,13 @@ impl Registry {
         one
     }
 
+    /// `pick` for a letter with the emoji variation or a skin tone after it. A font of color pictures comes before the families of the list.
+    #[cold]
+    fn pick_picture(&self, chain: u16, c: char) -> Pick {
+        let n = self.chains.borrow().get(chain as usize).and_then(|ch| self.other(ch, c, true));
+        n.map_or_else(|| self.pick(chain, c), Pick::Web)
+    }
+
     fn pick_in(&self, ch: &Chain, c: char) -> Pick {
         let has = |n: u16| self.insts.borrow()[n as usize].tables.has(c);
         for fam in &ch.fams {
@@ -620,20 +628,21 @@ impl Registry {
                 }
             }
         }
-        self.other(ch, c).map_or(Pick::Built, Pick::Web)
+        self.other(ch, c, false).map_or(Pick::Built, Pick::Web)
     }
 
     /// The instance of an installed font for a letter that no family of the list has.
-    fn other(&self, ch: &Chain, c: char) -> Option<u16> {
+    /// `emoji`: the next character asks for the color picture.
+    fn other(&self, ch: &Chain, c: char, emoji: bool) -> Option<u16> {
         let system = SYSTEM.get()?;
         if c.is_control() || !font::has_width(c) {
             return None;
         }
-        if let Some(&n) = ch.others.borrow().get(&c) {
+        if let Some(&n) = ch.others.borrow().get(&(c, emoji)) {
             return n;
         }
-        let n = system.for_char(c).and_then(|i| self.add_installed(i)).and_then(|f| self.instance_for(f, ch));
-        ch.others.borrow_mut().insert(c, n);
+        let n = (emoji || is_picture(c)).then(|| system.for_char(c, true)).flatten().or_else(|| system.for_char(c, false)).and_then(|i| self.add_installed(i)).and_then(|f| self.instance_for(f, ch));
+        ch.others.borrow_mut().insert((c, emoji), n);
         n
     }
 
@@ -674,6 +683,7 @@ impl Registry {
         for (i, c) in text[span.clone()].char_indices().map(|(i, c)| (i + span.start, c)) {
             let p = match cur {
                 Some(p) if !font::has_width(c) => p,
+                _ if asks_picture(&text.as_bytes()[i + c.len_utf8()..]) => self.pick_picture(chain, c),
                 _ => self.pick(chain, c),
             };
             if cur.is_some_and(|q| q != p) {
@@ -704,6 +714,19 @@ impl Registry {
             }
         }
     }
+}
+
+/// Is the letter an emoji that is a color picture with nothing after it (`Emoji_Presentation`)?
+fn is_picture(c: char) -> bool {
+    static ALL: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
+    let all = ALL.get_or_init(|| bare_unicode::property::property_ranges("Emoji_Presentation", None).unwrap_or_default());
+    let i = all.partition_point(|r| r.1 < c as u32);
+    all.get(i).is_some_and(|r| r.0 <= c as u32)
+}
+
+/// Does the text after a letter start with U+FE0F or a skin tone (U+1F3FB to U+1F3FF)?
+fn asks_picture(rest: &[u8]) -> bool {
+    matches!(rest, [0xef, 0xb8, 0x8f, ..] | [0xf0, 0x9f, 0x8f, 0xbb..=0xbf, ..])
 }
 
 /// The variation coordinates that a request needs from the font: `wght`, `wdth`, `slnt` or `ital`, and `opsz`, each clamped to the range of
@@ -877,9 +900,13 @@ pub fn line_numbers(chain: u16) -> Option<(f32, f32, f32)> {
 pub fn other_lines(chain: u16, text: &str, mut f: impl FnMut(Option<(f32, f32, f32)>)) {
     with(|r| {
         let first = r.primary(chain).map_or(Pick::Built, Pick::Web);
+        if text.is_ascii() && r.chains.borrow().get(chain as usize).and_then(|ch| r.ascii(ch)).map(Pick::Web) == Some(first) {
+            return;
+        }
         let mut last = first;
-        r.runs(chain, text, |_, pick| {
-            if pick != first && pick != last {
+        r.runs(chain, text, |range, pick| {
+            // A newline of the source is a space, and no face has it.
+            if pick != first && pick != last && text[range].bytes().any(|b| b > b' ') {
                 f(if let Pick::Web(n) = pick { Some(r.instance(n, |i| (i.ascent, i.descent, i.gap))) } else { None });
             }
             last = pick;

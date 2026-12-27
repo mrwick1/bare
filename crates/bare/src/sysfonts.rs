@@ -20,7 +20,7 @@ type Asked = (Box<str>, u32, u32, bool);
 #[derive(Default)]
 struct Host {
     names: Mutex<HashMap<Asked, Answer>>,
-    chars: Mutex<HashMap<char, Answer>>,
+    chars: Mutex<HashMap<(char, bool), Answer>>,
     /// By file and place in the file.
     faces: Mutex<HashMap<(PathBuf, u32), Answer>>,
 }
@@ -59,8 +59,8 @@ impl System for Host {
         once(&self.names, key, |_| self.face(fontconfig::find(family, Want { weight: want.weight, stretch: want.stretch, italic })?))
     }
 
-    fn for_char(&self, c: char) -> Answer {
-        once(&self.chars, c, |&c| self.face(fontconfig::for_char(c)?))
+    fn for_char(&self, c: char, color: bool) -> Answer {
+        once(&self.chars, (c, color), |_| self.face(fontconfig::for_char(c, color)?))
     }
 }
 

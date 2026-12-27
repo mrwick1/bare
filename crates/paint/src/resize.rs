@@ -79,6 +79,15 @@ impl Axis {
         }).collect())
     }
 
+    /// The `n` pixels of a place that starts `from` pixels after its first pixel, in a picture of `s`: `k` pixels of the picture for one.
+    pub fn placed(s: u32, k: f64, from: f64, n: usize) -> Axis {
+        let max = i64::from(s) - 1;
+        Axis((0..n).map(|i| {
+            let f = (((i as f64 + 0.5 - from) * k * 65536.0).floor() as i64) - 0x8000;
+            ((f >> 16).clamp(0, max) as u32, ((f >> 16) + 1).clamp(0, max) as u32, (f >> 12 & 15) as u64)
+        }).collect())
+    }
+
     /// Each row of the place: the two rows of the picture `src`, `w` wide, and the parts of the second.
     pub fn rows<'a>(&'a self, src: &'a [u32], w: usize) -> impl Iterator<Item = (&'a [u32], &'a [u32], u64)> {
         self.0.iter().map(move |&(a, b, t)| (&src[a as usize * w..][..w], &src[b as usize * w..][..w], t))
@@ -104,6 +113,16 @@ fn stretch(src: &[u32], s: (u32, u32), d: (u32, u32), pre: impl Fn(u32) -> u32 +
         out.extend(ax.row(r, pre));
     }
     out
+}
+
+/// The picture `src` of `s` pixels, halved `n` times and premultiplied, and its size.
+pub(crate) fn halved(src: &[u32], s: (u32, u32), n: u32) -> (Vec<u32>, (u32, u32)) {
+    let (mut px, mut size) = (src.iter().map(|&p| pre(p)).collect::<Vec<_>>(), s);
+    for _ in 0..n {
+        px = halve(&px, (size.0 as usize, size.1 as usize), |p| p);
+        size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+    }
+    (px, size)
 }
 
 /// The picture `src` of `s` pixels at `d` pixels, premultiplied.

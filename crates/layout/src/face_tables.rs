@@ -62,6 +62,8 @@ pub struct FaceTables {
     /// The advance of the space, in font units.
     space_adv: i32,
     space_kern: bool,
+    /// The advance of a color picture (`CBLC`): Chrome takes the one of the pictures and not the one of `hmtx`.
+    picture_adv: Option<i32>,
     /// The glyph of each letter of the set, by index; `ascii[c]` is the index plus one for a letter below 128, else 0.
     ascii: [u16; 128],
     /// The other letters of the set, sorted: the code point and the index plus one.
@@ -161,9 +163,11 @@ impl FaceTables {
         let variable = tables.is_variable();
         let analysis = crate::face_analysis::analyse(&tables, MAX_DROPPED_LETTERS, crate::face_analysis::MAX_WORK);
         let shaper = ShaperFont::new(&font);
+        // The first size of the pictures: the widest advance, and the pixels of an em. All glyphs of the known fonts have the same advance.
+        let picture_adv = tables.raw_face().table(ttf_parser::Tag::from_bytes(b"CBLC")).and_then(|t| Some((*t.get(26)? as u32, *t.get(52)? as u32))).filter(|a| a.1 > 0).map(|(w, em)| ((w * upem + em / 2) / em) as i32);
         let advance = |g: ttf_parser::GlyphId| shaper.glyph_h_advance(harfrust::GlyphId::new(g.0 as u32)).clamp(0, u16::MAX as i32);
         let space_adv = tables.glyph_index(' ').map_or(0, advance);
-        let table = features.is_empty() && analysis.dropped_letters <= MAX_DROPPED_LETTERS && !analysis.varies;
+        let table = picture_adv.is_none() && features.is_empty() && analysis.dropped_letters <= MAX_DROPPED_LETTERS && !analysis.varies;
         let all: Vec<char> = analysis.set.iter().map(|e| e.0).collect();
         let set = if table { analysis.set } else { Vec::new() };
         let mut ascii = [0u16; 128];
@@ -184,6 +188,7 @@ impl FaceTables {
             upem,
             space_adv,
             space_kern: analysis.space_kern,
+            picture_adv,
             ascii,
             others: others.into(),
             adv: set.iter().map(|&(_, g)| advance(g) as u16).collect(),
@@ -206,6 +211,11 @@ impl FaceTables {
             });
         }
         Ok(t)
+    }
+
+    /// The advance of a shaped glyph.
+    fn step(&self, p: &harfrust::GlyphPosition) -> i32 {
+        self.picture_adv.filter(|_| p.x_advance != 0).unwrap_or(p.x_advance)
     }
 
     fn shaper_advance(&self, c: char) -> i32 {
@@ -369,7 +379,7 @@ impl FaceTables {
 
     /// The width of `text` from the shaper, in font units, with no table path and no cache.
     pub fn shaped_width(&self, text: &str) -> i32 {
-        self.shape(text, |b| b.glyph_positions().iter().map(|p| p.x_advance).sum()).unwrap_or_else(|| {
+        self.shape(text, |b| b.glyph_positions().iter().map(|p| self.step(p)).sum()).unwrap_or_else(|| {
             // The shaper failed: the sum of the advances of the letters, with no kerning.
             let shaper = ShaperFont::new(&self.font);
             text.chars().map(|c| shaper.nominal_glyph(c as u32).map_or(0, |g| shaper.glyph_h_advance(g))).sum()
@@ -429,7 +439,7 @@ impl FaceTables {
     /// The cluster (byte offset of its first character) and the advance, in font units, of each glyph of `text`, in the order of the
     /// shaper. The advances add up to `shaped_width`. `false` when the shaper fails.
     pub fn clusters(&self, text: &str, out: &mut Vec<(u32, i32)>) -> bool {
-        self.shape(text, |b| out.extend(b.glyph_infos().iter().zip(b.glyph_positions()).map(|(i, p)| (i.cluster, p.x_advance)))).is_some()
+        self.shape(text, |b| out.extend(b.glyph_infos().iter().zip(b.glyph_positions()).map(|(i, p)| (i.cluster, self.step(p))))).is_some()
     }
 
     /// The glyphs of a run for paint, from the same shaper and plans as the widths. They go to the end of `out`, and the function gives
@@ -440,7 +450,7 @@ impl FaceTables {
             let mut pen = 0;
             out.extend(b.glyph_infos().iter().zip(b.glyph_positions()).map(|(info, pos)| {
                 let g = PlacedGlyph { id: info.glyph_id as u16, x: pen + pos.x_offset, y: pos.y_offset, cluster: info.cluster };
-                pen += pos.x_advance;
+                pen += self.step(pos);
                 g
             }));
             pen

@@ -17,6 +17,7 @@ pub mod canvas;
 mod canvas_radius_tests;
 pub mod display;
 pub mod effect;
+mod emoji;
 mod glyf;
 pub mod glyphs;
 pub mod gradient;
@@ -649,6 +650,8 @@ fn glyph(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (at, baseline): 
     let e = glyphs.get(face_id, id, size, ((at - whole) * SUBPIXELS) as u8);
     if e.w > 0 {
         canvas.mask((whole as i32 + e.left as i32, baseline + e.top as i32), (e.w as usize, e.h as usize), glyphs.mask(e), color, clip);
+    } else if e.h > 0 {
+        canvas.color_glyph((whole as i32, baseline), glyphs.picture(e), color >> 24, clip);
     }
 }
 

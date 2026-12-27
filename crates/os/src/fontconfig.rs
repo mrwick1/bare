@@ -67,7 +67,7 @@ struct Order(*mut FontSet);
 // SAFETY: the set is read only under the lock of `STATE`.
 unsafe impl Send for Order {}
 
-static STATE: OnceLock<Option<(Fc, Mutex<Option<Order>>)>> = OnceLock::new();
+static STATE: OnceLock<Option<(Fc, Mutex<[Option<Order>; 2]>)>> = OnceLock::new();
 
 const FAMILY: &CStr = c"family";
 const WEIGHT: &CStr = c"weight";
@@ -76,6 +76,7 @@ const SLANT: &CStr = c"slant";
 const SCALABLE: &CStr = c"scalable";
 const FILE: &CStr = c"file";
 const INDEX: &CStr = c"index";
+const COLOR: &CStr = c"color";
 const LANG: &CStr = c"lang";
 const CHARSET: &CStr = c"charset";
 const FULL_NAME: &CStr = c"fullname";
@@ -91,7 +92,7 @@ fn along(v: f32, from: impl Fn(usize) -> f32, to: impl Fn(usize) -> f32, n: usiz
     (0..n - 1).find(|&i| v < from(i + 1)).map_or(to(n - 1), |i| to(i) + (v - from(i)) * (to(i + 1) - to(i)) / (from(i + 1) - from(i)))
 }
 
-fn load() -> Option<(Fc, Mutex<Option<Order>>)> {
+fn load() -> Option<(Fc, Mutex<[Option<Order>; 2]>)> {
     let lib = Lib::open("libfontconfig.so.1")?;
     macro_rules! f {
         ($name:literal) => {
@@ -124,11 +125,11 @@ fn load() -> Option<(Fc, Mutex<Option<Order>>)> {
         _lib: lib,
     };
     // SAFETY: `FcInit` has no argument. 0 is a failure.
-    (unsafe { init() } != 0).then(|| (fc, Mutex::new(None)))
+    (unsafe { init() } != 0).then(|| (fc, Mutex::new([None, None])))
 }
 
 /// The library, for one question at a time.
-fn with<R>(f: impl FnOnce(&Fc, &mut Option<Order>) -> Option<R>) -> Option<R> {
+fn with<R>(f: impl FnOnce(&Fc, &mut [Option<Order>; 2]) -> Option<R>) -> Option<R> {
     let (fc, order) = STATE.get_or_init(load).as_ref()?;
     f(fc, &mut order.lock().unwrap_or_else(|e| e.into_inner()))
 }
@@ -225,17 +226,23 @@ pub fn find(family: &str, want: Want) -> Option<Found> {
     })
 }
 
-/// The first face, in the order of `fontconfig`, that has the letter.
-pub fn for_char(c: char) -> Option<Found> {
+/// The first face, in the order of `fontconfig`, that has the letter. `color`: the first one of color pictures.
+pub fn for_char(c: char, color: bool) -> Option<Found> {
     with(|fc, order| {
         // SAFETY: as in `find`. The set of `FcFontSort` stays for the life of the process, and its patterns with it.
         unsafe {
-            let set = order.get_or_insert_with(|| {
+            let set = order[color as usize].get_or_insert_with(|| {
                 let p = (fc.pattern_create)();
                 (fc.add_bool)(p, SCALABLE.as_ptr(), 1);
+                if color {
+                    (fc.add_string)(p, LANG.as_ptr(), c"und-zsye".as_ptr());
+                    (fc.add_bool)(p, COLOR.as_ptr(), 1);
+                }
                 (fc.substitute)(null_mut(), p, 0);
                 (fc.defaults)(p);
-                (fc.del)(p, LANG.as_ptr());
+                if !color {
+                    (fc.del)(p, LANG.as_ptr());
+                }
                 let mut result = 0;
                 let set = (fc.sort)(null_mut(), p, 0, null_mut(), &mut result);
                 (fc.pattern_destroy)(p);
@@ -248,6 +255,8 @@ pub fn for_char(c: char) -> Option<Found> {
             fonts.iter().find_map(|&p| {
                 let (mut scalable, mut chars) = (0, null_mut());
                 let has = (fc.get_bool)(p, SCALABLE.as_ptr(), 0, &mut scalable) == 0 && scalable == 1 && (fc.get_charset)(p, CHARSET.as_ptr(), 0, &mut chars) == 0 && (fc.has_char)(chars, c as u32) != 0;
+                let mut pictures = 0;
+                let has = has && (!color || (fc.get_bool)(p, COLOR.as_ptr(), 0, &mut pictures) == 0 && pictures == 1);
                 has.then(|| fc.found(p)).flatten()
             })
         }
@@ -300,6 +309,6 @@ mod tests {
     fn a_name_that_no_font_has_finds_nothing() {
         assert_eq!(find("No Such Font 7f3a", Want { weight: 400.0, stretch: 100.0, italic: false }), None);
         assert_eq!(by_name("No Such Font 7f3a"), None);
-        assert_eq!(for_char('\u{10ffff}'), None);
+        assert_eq!(for_char('\u{10ffff}', false), None);
     }
 }
