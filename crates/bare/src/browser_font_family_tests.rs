@@ -17,6 +17,6 @@ fn computed_font_family_is_the_list() {
     run(&mut b, "var a = document.getElementById('a'); getComputedStyle(a).fontFamily", "Foo, \"Bar Baz\", monospace");
     run(&mut b, "getComputedStyle(document.getElementById('c')).fontFamily", "Foo, \"Bar Baz\", monospace");
     run(&mut b, "getComputedStyle(document.getElementById('p')).fontFamily", "monospace");
-    run(&mut b, "getComputedStyle(document.getElementById('i')).fontFamily", "sans-serif");
+    run(&mut b, "getComputedStyle(document.getElementById('i')).fontFamily", "\"Times New Roman\"");
     run(&mut b, "a.style.cssText = 'font: italic bold 12px/2 Verdana, serif'; getComputedStyle(a).fontFamily + '|' + getComputedStyle(a).font", "Verdana, serif|italic 700 12px / 24px Verdana, serif");
 }

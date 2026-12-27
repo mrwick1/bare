@@ -185,32 +185,6 @@ fn mix(src: u32, dst: u32, a: u32) -> u32 {
 
 /// `color` (`0xAARRGGBB`, not premultiplied) over the opaque pixel `d`.
 #[inline]
-/// Three box blurs of radius `h` over `line`, in place. `out` is a buffer for the result of each one.
-fn box3(line: &mut Vec<u32>, out: &mut Vec<u32>, h: usize) {
-    let n = line.len();
-    let width = (2 * h + 1) as u32;
-    for _ in 0..3 {
-        out.clear();
-        let get = |i: isize| line[i.clamp(0, n as isize - 1) as usize];
-        let mut sum = [0u32; 4];
-        let add = |sum: &mut [u32; 4], p: u32, sign: bool| {
-            for (k, s) in sum.iter_mut().enumerate() {
-                let c = (p >> (8 * k)) & 0xff;
-                *s = if sign { *s + c } else { *s - c };
-            }
-        };
-        for i in -(h as isize)..=h as isize {
-            add(&mut sum, get(i), true);
-        }
-        for i in 0..n as isize {
-            out.push((0..4).fold(0, |p, k| p | ((sum[k] + width / 2) / width) << (8 * k)));
-            add(&mut sum, get(i + h as isize + 1), true);
-            add(&mut sum, get(i - h as isize), false);
-        }
-        std::mem::swap(line, out);
-    }
-}
-
 pub fn blend(color: u32, d: u32, a: u32) -> u32 {
     let r = mix(color >> 16 & 255, d >> 16 & 255, a);
     let g = mix(color >> 8 & 255, d >> 8 & 255, a);
@@ -234,7 +208,7 @@ pub(crate) fn premul(color: u32) -> u32 {
 
 /// `s` (times its alpha) over the opaque pixel `d`, as Skia rounds it.
 #[inline(always)]
-fn tint_one(s: u32, d: u32) -> u32 {
+pub(crate) fn tint_one(s: u32, d: u32) -> u32 {
     (s + part(d, 255 - (s >> 24))) | 0xff00_0000
 }
 
@@ -471,7 +445,7 @@ impl<'a> Canvas<'a> {
     /// Not inline: the loop that draws a display list is hot, and a page with no picture never gets here.
     /// A picture drawn smaller than its source is drawn from a copy of the whole box that `scaled` keeps (`Scaled::kept`, `Scaled::nearest`), and
     /// the source pixels are not kept: the pixel of the box that a pixel of the canvas shows does not depend on the clip. A picture that is not
-    /// drawn from a copy (it is not smaller than its source, or the cache has no room) reads its source.
+    /// drawn from a copy (it is not smaller than its source by half, or the cache has no room) reads its source.
     #[inline(never)]
     pub(crate) fn draw_image(&mut self, r: IRect, clip: IRect, (bitmap, sharp): &(bare_html::dom::Bitmap, bool), scaled: &mut crate::layer::Scaled) {
         let (sw, sh, px) = bitmap;
@@ -521,16 +495,8 @@ impl<'a> Canvas<'a> {
                 copy_rows(&small, &mut rows);
             }
         } else {
-            // Smaller than its source, by less than half: `resize` makes the box with the same weights as the rows below (a pixel of the box does
-            // not depend on the clip), so a copy of it gives the same pixels, and the source need not stay.
-            if big && whole {
-                if let Some(small) = scaled.kept(bitmap, dw, dh) {
-                    if small.len() == dw as usize * dh as usize {
-                        copy_rows(&small, &mut rows);
-                    }
-                    return;
-                }
-            }
+            // The picture as it is, or smaller by less than half. The weights of `Axis::drawn` depend on the place of the box on the canvas (its tiles
+            // and runs), so a copy of the box is right for one place only: this path reads the source, as main does.
             let px = px.shared();
             if px.len() != *sw as usize * *sh as usize {
                 return;
@@ -541,7 +507,10 @@ impl<'a> Canvas<'a> {
                     lay(row, px[from..].iter().map(|&p| resize::pre(p)));
                 }
             } else {
-                let (ax, ay) = (resize::Axis::new(*sw, dw, x0, x1), resize::Axis::new(*sh, dh, y0, y1));
+                let (ax, ay) = (
+                    resize::Axis::drawn(*sw, (0.0, f64::from(*sw)), (r.x0, r.x1), (vis.x0, vis.x1), true),
+                    resize::Axis::drawn(*sh, (0.0, f64::from(*sh)), (r.y0, r.y1), (vis.y0, vis.y1), false),
+                );
                 for (two, row) in ay.rows(&px, *sw as usize).zip(rows) {
                     lay(row, ax.row(two, resize::pre));
                 }
@@ -738,32 +707,18 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Blur the pixels of `r` with a Gaussian of standard deviation `sigma`: three box blurs across and three down, each a running
-    /// sum, so the cost is the area times six whatever `sigma` is. The pixels past the edge of `r` count as the edge pixel.
+    /// Blur the pixels of `r` with a Gaussian of standard deviation `sigma`: `backdrop-filter`.
     pub fn blur(&mut self, r: IRect, sigma: f32) {
         let r = r.intersect(self.bounds());
-        // Three boxes of radius `h` have the variance 3 * h * (h + 1) / 3 = sigma squared.
-        let h = ((((1.0 + 4.0 * sigma * sigma).sqrt() - 1.0) / 2.0).round() as usize).min(1 << 16);
-        if r.is_empty() || h == 0 {
+        if r.is_empty() {
             return;
         }
         let (w, stride) = ((r.x1 - r.x0) as usize, self.width as usize);
-        let mut line = Vec::new();
-        let mut out = Vec::new();
-        for y in r.y0..r.y1 {
-            let at = y as usize * stride + r.x0 as usize;
-            line.clear();
-            line.extend_from_slice(&self.pixels[at..at + w]);
-            box3(&mut line, &mut out, h);
-            self.pixels[at..at + w].copy_from_slice(&line);
-        }
-        for x in r.x0..r.x1 {
-            line.clear();
-            line.extend((r.y0..r.y1).map(|y| self.pixels[y as usize * stride + x as usize]));
-            box3(&mut line, &mut out, h);
-            for (y, &p) in (r.y0..r.y1).zip(&line) {
-                self.pixels[y as usize * stride + x as usize] = p;
-            }
+        let mut map = Vec::new();
+        self.save(r, &mut map);
+        crate::blur::blur(&mut map, w, sigma, crate::blur::Edge::Mirror);
+        for (row, y) in map.chunks_exact(w).zip(r.y0..) {
+            self.pixels[y as usize * stride + r.x0 as usize..][..w].copy_from_slice(row);
         }
     }
 
@@ -786,6 +741,21 @@ impl<'a> Canvas<'a> {
                 }
                 *p = cover(color, *p, cov as u32);
             }
+        }
+    }
+
+    /// Draw a color glyph with its pen at `(x, y)`, with the alpha of the text.
+    #[cold]
+    pub(crate) fn color_glyph(&mut self, (x, y): (i32, i32), p: &crate::emoji::Picture, alpha: u32, clip: IRect) {
+        let (x, y) = (x + p.left, y + p.top);
+        let r = IRect { x0: x, y0: y, x1: x + p.w as i32, y1: y + (p.px.len() / p.w) as i32 }.intersect(clip).intersect(self.bounds());
+        if r.is_empty() {
+            return;
+        }
+        for row in r.y0..r.y1 {
+            let from = (row - y) as usize * p.w;
+            let src = &p.px[from + (r.x0 - x) as usize..from + (r.x1 - x) as usize];
+            lay(&mut self.pixels[row as usize * self.width as usize + r.x0 as usize..][..src.len()], src.iter().map(|&s| part(s, alpha)));
         }
     }
 

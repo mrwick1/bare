@@ -19,6 +19,7 @@ mod browser_idb;
 pub mod profile;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
+pub mod sysfonts;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
@@ -636,6 +637,8 @@ mod browser_baseline_tests;
 mod browser_valign_tests;
 #[cfg(test)]
 mod browser_aspect_tests;
+#[cfg(test)]
+mod browser_ratio_text_tests;
 #[cfg(test)]
 mod browser_ratio_width_tests;
 #[cfg(test)]

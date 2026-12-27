@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 png = "0.18"
-zune-jpeg = "0.5"
 image-webp = "0.2"
 # Without `color_quant`: that feature only encodes.
 gif = { version = "0.14", default-features = false, features = ["std", "raii_no_panic"] }

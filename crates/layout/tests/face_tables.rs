@@ -139,9 +139,10 @@ fn a_long_word_is_not_cached_and_still_right() {
 fn units_round_once() {
     let f = make("Inter-var", &[]);
     assert_eq!(f.upem(), 2048);
-    assert_eq!(f.units(2048), 1000);
-    assert_eq!(f.units(1), 0);
-    assert_eq!(f.units(2), 1);
+    assert_eq!(f.units(2048), 1000 * bare_layout::font::FINE);
+    // A unit of the font is a whole number of units here: a sum of letters has no rounding.
+    assert_eq!(f.units(1), 125);
+    assert_eq!(f.units(2), 250);
     assert_eq!(f.units(-5), 0);
 }
 
