@@ -5,6 +5,8 @@
 
 #![allow(clippy::excessive_precision, reason = "the digits of Skia")]
 
+use std::sync::OnceLock;
+
 /// The 3 by 3 matrix of a gamut: `[row][column]`, from linear red, green and blue to XYZ of the white D50.
 type Matrix = [[f32; 3]; 3];
 
@@ -26,12 +28,24 @@ struct Curve {
 /// The light of the 256 values of a channel.
 type Light = [f32; 256];
 
+const BINS: usize = 4096;
+
+/// What the 256 values of a channel add to the light of red, green and blue. The fourth number is 0: four numbers are one step for the machine.
+type Adds = [[f64; 4]; 256];
+
 /// How to change the colors of a picture.
 pub struct Profile {
-    light: [Light; 3],
-    matrix: Matrix,
-    /// The least light of each of the 255 values above 0.
-    steps: [f32; 255],
+    adds: Box<[Adds; 3]>,
+    levels: &'static Levels,
+}
+
+/// From light to the 256 values of sRGB.
+pub(crate) struct Levels {
+    /// The least light of each of the 255 values above 0, then a number that no light has.
+    pub(crate) steps: [f32; 256],
+    /// The value of the least light that `bin` puts in each bin. The values are more than a bin apart, so the value of a light is this one or
+    /// the next one. Only the first `BINS + 1` are in use: with this size, no index needs a check.
+    start: [u8; 2 * BINS],
 }
 
 fn fma(a: f32, b: f32, c: f32) -> f32 {
@@ -211,18 +225,17 @@ impl Space {
     }
 }
 
-impl Profile {
-    fn new(s: &Space) -> Option<Profile> {
-        // Most profiles are sRGB with other digits: no color moves by half a level.
-        let near = |a: f32, b: f32, by: f32| (a - b).abs() < by;
-        let own = |light: &Light| light.iter().enumerate().all(|(i, &v)| near(v, Curve::SRGB.at(i as f32 * (1.0 / 255.0)), 1.0e-4));
-        if s.gamut.iter().flatten().zip(SRGB.iter().flatten()).all(|(&a, &b)| near(a, b, 5.0e-4)) && s.light.iter().all(own) {
-            return None;
-        }
-        let matrix = times(&inverse(&SRGB)?, &s.gamut);
+static LEVELS: OnceLock<Levels> = OnceLock::new();
+
+impl Levels {
+    #[cold]
+    pub(crate) fn new() -> Levels {
         let level = |v: f32| (Curve::ENCODE.at(v.max(0.0)).clamp(0.0, 1.0) * 255.0).round_ties_even() as usize;
         let mut from = 0u32;
-        let steps = std::array::from_fn(|i| {
+        let steps: [f32; 256] = std::array::from_fn(|i| {
+            if i == 255 {
+                return f32::INFINITY;
+            }
             // The least number that gives `i + 1`: the numbers from 0 to 1 are in the order of their bits.
             let (mut lo, mut hi) = (from, 1.0f32.to_bits());
             while lo < hi {
@@ -232,7 +245,43 @@ impl Profile {
             from = lo;
             f32::from_bits(lo)
         });
-        let p = Profile { light: s.light, matrix, steps };
+        let start = std::array::from_fn(|i| steps.partition_point(|&s| s <= (i as f32 - 0.5) / BINS as f32) as u8);
+        Levels { steps, start }
+    }
+
+    /// The number `light * BINS`, to the nearest one, for a light from 0 to 1. A cast from `f32` costs more: it tests for all other numbers.
+    fn bin(light: f32) -> usize {
+        // From 2048 to 4096, the last bit of an `f32` is `1 / 4096`.
+        (light + 2048.0).to_bits() as usize % (2 * BINS)
+    }
+
+    /// The values of sRGB for lights.
+    pub(crate) fn of(&self, light: [f32; 4]) -> [u32; 4] {
+        let light = light.map(|v| v.clamp(0.0, 1.0));
+        let low = light.map(Levels::bin).map(|i| self.start[i]);
+        std::array::from_fn(|k| u32::from(low[k]) + u32::from(self.steps[usize::from(low[k])] <= light[k]))
+    }
+}
+
+impl Profile {
+    fn new(s: &Space) -> Option<Profile> {
+        // Most profiles are sRGB with other digits: no color moves by half a level.
+        let near = |a: f32, b: f32, by: f32| (a - b).abs() < by;
+        let own = |light: &Light| light.iter().enumerate().all(|(i, &v)| near(v, Curve::SRGB.at(i as f32 * (1.0 / 255.0)), 1.0e-4));
+        if s.gamut.iter().flatten().zip(SRGB.iter().flatten()).all(|(&a, &b)| near(a, b, 5.0e-4)) && s.light.iter().all(own) {
+            return None;
+        }
+        let matrix = times(&inverse(&SRGB)?, &s.gamut);
+        // The sum of Skia is `fma(r, m0, fma(g, m1, b * m2))`: the last product is cut to an `f32` first.
+        let mut adds = Box::new([[[0.0; 4]; 256]; 3]);
+        for (c, table) in adds.iter_mut().enumerate() {
+            for (add, &light) in table.iter_mut().zip(&s.light[c]) {
+                for (to, m) in add.iter_mut().zip(&matrix) {
+                    *to = if c == 2 { f64::from(light * m[2]) } else { f64::from(light) * f64::from(m[c]) };
+                }
+            }
+        }
+        let p = Profile { adds, levels: LEVELS.get_or_init(Levels::new) };
         // sRGB itself, or so close that nobody sees it: the picture stays as it is.
         let test = (0..252u32).map(|i| (i * 7 + 13) % 256 << 16 | (i * 31 + 5) % 256 << 8 | (i * 101 + 89) % 256);
         let far = test.chain((0..256).map(|i| i * 0x01_0101)).any(|c| {
@@ -250,16 +299,13 @@ impl Profile {
         Profile::new(&Space::png(gamma, points)?)
     }
 
-    /// The value of sRGB for a light.
-    fn level(&self, v: f32) -> u32 {
-        self.steps.partition_point(|&s| s <= v) as u32
-    }
-
     /// One color. The alpha stays.
     fn of(&self, p: u32) -> u32 {
         let [r, g, b] = [16, 8, 0].map(|k| (p >> k & 255) as usize);
-        let (r, g, b) = (self.light[0][r], self.light[1][g], self.light[2][b]);
-        let [r, g, b] = self.matrix.map(|m| self.level(fma(r, m[0], fma(g, m[1], b * m[2]))));
+        let (r, g, b) = (&self.adds[0][r], &self.adds[1][g], &self.adds[2][b]);
+        let low: [f32; 4] = std::array::from_fn(|i| (g[i] + b[i]) as f32);
+        let sum: [f32; 4] = std::array::from_fn(|i| (r[i] + f64::from(low[i])) as f32);
+        let [r, g, b, _] = self.levels.of(sum);
         p & 0xff00_0000 | r << 16 | g << 8 | b
     }
 

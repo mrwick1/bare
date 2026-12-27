@@ -89,3 +89,13 @@ fn a_broken_profile_changes_nothing() {
     assert!(Profile::png(0.0, None).is_none());
     assert!(Profile::png(0.5, Some([(0.0, 0.0); 4])).is_none());
 }
+
+#[test]
+fn the_table_gives_the_value_of_a_search() {
+    let p = crate::profile::Levels::new();
+    let near = p.steps[..255].iter().flat_map(|s| [s.to_bits() - 1, s.to_bits(), s.to_bits() + 1]).map(f32::from_bits);
+    let all = (-10..20_010).map(|i| i as f32 / 20_000.0);
+    for v in near.chain(all) {
+        assert_eq!(p.of([v; 4])[0], p.steps.iter().filter(|&&s| s <= v).count() as u32, "{v}");
+    }
+}
