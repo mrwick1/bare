@@ -619,6 +619,20 @@ fn common_ancestor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _
     d.wrap_s(s, n)
 }
 
+/// The first node in tree order at or after the boundary point `(n, off)`: child `off` of `n`, else the node after the subtree of `n`.
+fn point_node(doc: &Document, n: NodeId, off: u32) -> Option<NodeId> {
+    if let Some(c) = doc.children(n).nth(off as usize) {
+        return Some(c);
+    }
+    let mut x = n;
+    loop {
+        if let Some(next) = doc.next_sibling(x) {
+            return Some(next);
+        }
+        x = doc.parent(x)?;
+    }
+}
+
 /// The text of a range: the Text nodes it holds, cut at the two ends.
 fn range_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, r: Rng) -> Res<'s, String> {
     let doc = d.doc.borrow();
@@ -635,20 +649,23 @@ fn range_text<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, r: Rng) -> Res<'s, Stri
         return Ok(out);
     }
     let top = a[k - 1];
+    // The walk is in tree order, so "after the start" and "before the end" are two flags. A boundary point of a container with children sits
+    // before child `offset`, or after the container when there is none: the first node at or after it in tree order is `sb` (`eb`).
+    let (sb, eb) = (point_node(&doc, r.sc, r.so), point_node(&doc, r.ec, r.eo));
+    let (mut started, mut ended) = (false, false);
     let mut stack = vec![top];
     while let Some(n) = stack.pop() {
         s.charge(1)?;
+        started |= Some(n) == sb;
+        ended |= Some(n) == eb;
         if let NodeData::Text(t) = *doc.data(n) {
             let t = doc.text(t);
             if n == r.sc {
                 out += &slice16(t, r.so, u32::MAX);
             } else if n == r.ec {
                 out += &slice16(t, 0, r.eo);
-            } else {
-                let len = utf16_len(t);
-                if position(&doc, (n, 0), r.start()) == Ordering::Greater && position(&doc, (n, len), r.end()) == Ordering::Less {
-                    out += t;
-                }
+            } else if started && !ended {
+                out += t;
             }
         }
         let first = stack.len();

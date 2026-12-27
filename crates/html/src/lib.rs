@@ -8,3 +8,4 @@ mod entities;
 // No `pub`: only this crate uses the table. Other crates use `charref`.
 pub mod tokenizer;
 pub mod tree;
+pub mod xml;

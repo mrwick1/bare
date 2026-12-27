@@ -55,10 +55,10 @@ fn settle(p: &mut Page) {
 }
 
 fn state(p: &Page, i: u16) -> &'static str {
-    match p.fonts.set.face(i).map(|w| &w.state) {
+    match p.fonts.set().face(i).map(|w| &w.state) {
         Some(State::Unloaded) => "unloaded",
         Some(State::Loading) => "loading",
-        Some(State::Loaded(_)) => "loaded",
+        Some(State::Loaded(_) | State::Installed(..)) => "loaded",
         Some(State::Failed) => "failed",
         None => "none",
     }
@@ -96,9 +96,10 @@ fn a_face_loads_and_the_version_moves() {
         assert!(p.fonts.pending());
         settle(&mut p);
         assert!(!p.fonts_pending());
-        let State::Loaded(bytes) = &p.fonts.set.face(0).unwrap().state else { panic!("loaded") };
-        assert!(ttf_parser::Face::parse(bytes, 0).unwrap().glyph_index('a').is_some());
-        assert_eq!(p.fonts.set.version, 2, "one for the new set, one for the face");
+        let set = p.fonts.set();
+        let State::Loaded(bytes) = &set.face(0).unwrap().state else { panic!("loaded") };
+        assert!(ttf_parser::Face::parse(&bytes[..], 0).unwrap().glyph_index('a').is_some());
+        assert_eq!(p.fonts.set().version, 2, "one for the new set, one for the face");
         // A second request for the same face does nothing.
         p.font_request(0);
         settle(&mut p);

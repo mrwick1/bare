@@ -878,6 +878,10 @@ pub trait Engine: Sized {
     fn range_error<'s>(&mut self, msg: &str) -> Error<'s>;
     /// Add `n` to the step budget of the running script. `Abort::Limit` when the budget ends.
     fn charge<'s>(&mut self, n: u64) -> Result<(), Error<'s>>;
+    /// The steps that `charge` still gives to the running script. A host that works in a loop reads it to stop inside the loop.
+    fn steps_left(&self) -> u64 {
+        u64::MAX
+    }
     /// `ToNumber(v)`. It can run script.
     fn to_number<'s>(&mut self, v: Local<'_>) -> Result<f64, Error<'s>>;
     /// `ToString(v)`. It can run script.
@@ -1352,6 +1356,10 @@ impl<'s, E: Engine> Scope<'s, E> {
 
     pub fn charge(&mut self, n: u64) -> Result<(), Error<'s>> {
         self.e.charge(n)
+    }
+
+    pub fn steps_left(&self) -> u64 {
+        self.e.steps_left()
     }
 
     pub fn to_number(&mut self, v: Local<'_>) -> Result<f64, Error<'s>> {

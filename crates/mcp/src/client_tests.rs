@@ -35,7 +35,7 @@ impl Write for Out {
     }
 }
 
-struct Client {
+pub(crate) struct Client {
     tx: Option<mpsc::Sender<Vec<u8>>>,
     rx: mpsc::Receiver<Vec<u8>>,
     seen: Vec<u8>,
@@ -43,7 +43,7 @@ struct Client {
 }
 
 impl Client {
-    fn start(host: &std::sync::Arc<Host>, opts: ClientOpts) -> Client {
+    pub(crate) fn start(host: &std::sync::Arc<Host>, opts: ClientOpts) -> Client {
         let (tx, input) = mpsc::channel();
         let (output, rx) = mpsc::channel();
         let host = host.clone();
@@ -66,14 +66,14 @@ impl Client {
         }
     }
 
-    fn call(&mut self, id: u64, name: &str, arguments: Value) -> (String, bool) {
+    pub(crate) fn call(&mut self, id: u64, name: &str, arguments: Value) -> (String, bool) {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}));
         let reply = self.line();
         assert_eq!(reply["id"], id, "{reply}");
         (reply["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string(), reply["result"]["isError"] == true)
     }
 
-    fn end(mut self) {
+    pub(crate) fn end(mut self) {
         self.tx.take();
         self.thread.take().unwrap().join().unwrap();
     }

@@ -179,6 +179,9 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
         Value::Keyword(k) => k.name().to_string(),
         // A list of families is a number in a table.
         Value::Number(_) if property == Property::FontFamily => bare_css::families::text(*value)?,
+        Value::Number(_) if let Some(t) = bare_css::rare::font_list(property, *value) => t.to_string(),
+        // A negative ratio is `auto` with a ratio (see `values.rs`).
+        Value::Number(n) if property == Property::AspectRatio => format!("{}{} / 1", if n < 0.0 { "auto " } else { "" }, n.abs()),
         Value::Number(n) => format!("{n}"),
         Value::Length(l) => match l {
             Px(x) => format!("{x}px"),
@@ -193,6 +196,9 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
             Cqh(x) => format!("{x}cqh"),
             Cqmin(x) => format!("{x}cqmin"),
             Cqmax(x) => format!("{x}cqmax"),
+            Ex(x) => format!("{x}ex"),
+            Ch(x) => format!("{x}ch"),
+            Lh(x) => format!("{x}lh"),
             Calc(_) => return None,
         },
         Value::Color(c) if c.a == 255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),
