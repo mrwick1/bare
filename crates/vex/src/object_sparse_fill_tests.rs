@@ -159,3 +159,23 @@ fn an_id_keyed_array_with_few_ids_in_a_wide_range_stays_sparse() {
     assert!(a.elements_cap() <= 4 * ids.len(), "{}", a.elements_cap());
     assert!(ids.iter().all(|&i| a.get_element(i) == Some(int(i as usize))));
 }
+
+#[test]
+fn far_writes_after_the_end_keep_a_thin_array_sparse() {
+    // Each far write makes a dense record sparse. If the write then made it dense again, every write would read the whole record.
+    let mut heap = Heap::default();
+    let mut shapes = Shapes::default();
+    let a = array(&mut heap, &mut shapes);
+    let n = if MIRI { 1_100 } else { 10_000 };
+    for i in 0..n {
+        a.set_element(&mut heap, i, int(i as usize)).unwrap();
+    }
+    let mut dense = 0;
+    for j in 1..=100 {
+        a.set_element(&mut heap, n + j * 1_500, int(j as usize)).unwrap();
+        dense += u32::from(!a.is_sparse());
+    }
+    assert!(dense <= 40, "dense after {dense} of 100 far writes");
+    assert!((0..n).all(|i| a.get_element(i) == Some(int(i as usize))));
+    assert!((1..=100).all(|j| a.get_element(n + j * 1_500) == Some(int(j as usize)) && a.get_element(n + j * 1_500 - 1).is_none()));
+}

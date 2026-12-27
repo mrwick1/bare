@@ -7,7 +7,8 @@
 `Obj::set_element` makes a sparse record (sorted pairs) when a write is 1,024 or more above the capacity. `sparse_set` inserts with `ptr::copy` over all later pairs. A descending insert moves every pair. The record goes dense only when `last < 4 * count`. Until then each insert costs O(count). Total cost before the switch: about (last/4)^2 / 2 pair moves.
 
 ## Design
-Chosen: change the switch point from 1 element in 4 to 1 element in 16 (`DENSE_RATIO`). One constant, no new state, no new code path.
+Chosen: after an insert before the last pair, the switch point is 1 element in 16 (`DENSE_RATIO_MOVED`) and not 1 in 4. A write after the last pair keeps 1 in 4 (`DENSE_RATIO`). No new state.
+- Why two values: the first version used 1 in 16 for every write. A dense list of 100,000 with 1,000 writes that are 1,500 apart then went from 295 M to 12,974 M instructions, because each far write made the record sparse and dense again. A test pins this case.
 - Time: the quadratic part shrinks by (16/4)^2 = 16. It is still quadratic in `last / 16`.
 - Memory: dense takes 8 bytes per index and sparse 16 bytes per pair. At 1 in 16 the dense record is at most 8 times the pairs the script already wrote (before: 2 times). The switch needs `count >= last / 16`, so one write never allocates dense memory for a sparse array: `new Array(1e7); a[9999999] = 1` and `a[1e9] = 1` stay at a few pairs. `to_dense` returns `None` when the heap is full and the record stays sparse, as before.
 - Behavior: the form already changed at a ratio. Only the ratio moves. Order, holes, `len`, delete, GC (a dense record is scanned whole) are the same code paths.
@@ -15,7 +16,7 @@ Chosen: change the switch point from 1 element in 4 to 1 element in 16 (`DENSE_R
 Rejected: (a) a dense record with holes at the first write below the declared length. It is linear, but `new Array(1e7); a[9999999] = 1` would take 80 MB where it takes 100 bytes now. A bound on the length (for example 1 M values, 8 MB) still gives one write an 8 MB cost and does not help bigger arrays. (b) A gap buffer or an unsorted tail in the sparse record. It is O(1) per insert, but it needs a new field in the record and a change in `find`, `get_element`, `delete_element`, `set_len`, `to_dense` and `to_sparse`. That is more unsafe code, and it conflicts with the `set_len` and `move_dense` branches. Possible later if 1 in 16 is not enough.
 
 ## Measurements
-Machine: archMachine, other agents building. Base `2b0c4784`, release build with symbols. Instructions (`perf stat instructions:u`) in millions, 3 runs each: spread 0 in every cell. Page: `~/.cache/10wh/fix/sparse-fill/`.
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Base `2b0c4784`, release build with symbols. Instructions (`perf stat instructions:u`) in millions, 3 runs each: spread 0 in every cell. Page: `~/.cache/10wh/fix/sparse-fill/`.
 
 | Page | Before | After | Change |
 |---|---|---|---|
