@@ -581,7 +581,7 @@ A geometry read (`getBoundingClientRect`, `getClientRects`, `offsetWidth`, an In
 `<img>` needs PNG, JPEG and WebP decoders. All three are pure Rust and live in the new crate `bare-image`.
 
 - `png` 0.18. Chosen for the PNG format: it is the reference Rust decoder. It reads the header without the pixel data.
-- `zune-jpeg` 0.5. Chosen over `jpeg-decoder`: it is faster and has no dependency beyond `zune-core`. It decodes to RGBA directly.
+- JPEG: our own decoder, `crates/image/src/jpeg.rs` (2026-12-27). It has the rounding of libjpeg-turbo, so a photo has the pixels of Chrome. It replaced `zune-jpeg` 0.5, which rounds in another way and was slower on our files.
 - `image-webp` 0.2. The only maintained pure-Rust WebP decoder. It has two small dependencies.
 - No GIF. A GIF needs frames and timers. It is out of scope until a page needs it.
 - SVG files reuse the inline `<svg>` painter. They are painted on white and on black, and the alpha comes from the difference. No new SVG engine.
