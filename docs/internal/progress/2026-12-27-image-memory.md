@@ -284,3 +284,9 @@ the box. The way to remove this cost is not to decode a photo that an opaque pho
 - `bare_image::decode` of a GIF panics when a frame starts outside the screen (`crates/image/src/lib.rs`, the slice of `cols * 4`
   bytes). It happened before this change. The picture fails in its worker. Not fixed here.
 - The HTTP cache keeps a second copy of each response (`client.keep`, up to 64 MiB). Not changed.
+
+## Measured again on main 56ec7bdfd
+
+`bare-mcp`, 3 runs, median. 5 photos: memory after a screenshot 101 → 46 MB, peak 101 → 98 MB, 1.62 → 1.61 G instructions. 40 photos: 5 → 40 shown, peak 104 → 154 MB, 1.70 → 10.9 G, first screenshot 0.15 → 1.36 s. 16 stacked photos of 1200x750: 11.7 → 11.6 G, the same repaint time. 16 stacked photos of 2000x1500: 5 → 16 shown, one repaint 58 → 480 ms.
+
+Main now places a box at parts of a pixel (`by` in `layer.rs`) and draws SVG pictures in a layer at the size of the box. The merge keeps both. 15 pages are equal to main byte for byte. The 3 other pages are the ones where main fails photos.
