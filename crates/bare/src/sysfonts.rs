@@ -4,6 +4,7 @@
 //! A program calls `start` before its first page. The library and its tests do not, so their pixels do not depend on the machine.
 //! `BARE_FONTS=builtin` keeps the built-in fonts in a program too.
 
+use crate::font_answers::Answers;
 use bare_css::font_face::{Display, FontFace, Style};
 use bare_css::font_set::{Request, State, WebFace};
 use bare_layout::face_tables::FaceTables;
@@ -23,6 +24,8 @@ struct Host {
     chars: Mutex<HashMap<(char, bool), Answer>>,
     /// By file and place in the file.
     faces: Mutex<HashMap<(PathBuf, u32), Answer>>,
+    /// The answers of `fontconfig` to this process and to the ones before it.
+    answers: Mutex<Answers>,
 }
 
 static HOST: LazyLock<Host> = LazyLock::new(Host::default);
@@ -30,6 +33,7 @@ static HOST: LazyLock<Host> = LazyLock::new(Host::default);
 /// Use the installed fonts in this process.
 pub fn start() {
     if std::env::var_os("BARE_FONTS").is_none_or(|v| v != "builtin") {
+        *HOST.answers.lock().unwrap_or_else(|e| e.into_inner()) = Answers::at(bare_os::cache_dir().map(|d| d.join("fonts.txt")));
         bare_layout::web::use_system(&*HOST);
     }
 }
@@ -47,7 +51,9 @@ fn once<K: std::hash::Hash + Eq>(map: &Mutex<HashMap<K, Answer>>, key: K, ask: i
 }
 
 impl Host {
-    fn face(&self, found: Found) -> Answer {
+    /// The face for a question: the kept answer, or else the one of `fontconfig`.
+    fn ask(&self, question: &str, ask: impl FnOnce() -> Option<Found>) -> Answer {
+        let found = self.answers.lock().unwrap_or_else(|e| e.into_inner()).get(question, fontconfig::sources, ask)?;
         once(&self.faces, (found.path.clone(), found.index), |_| open(&found))
     }
 }
@@ -56,11 +62,11 @@ impl System for Host {
     fn find(&self, family: &str, want: &Request) -> Answer {
         let italic = !matches!(want.style, Style::Normal);
         let key = (family.to_lowercase().into(), want.weight.to_bits(), want.stretch.to_bits(), italic);
-        once(&self.names, key, |_| self.face(fontconfig::find(family, Want { weight: want.weight, stretch: want.stretch, italic })?))
+        once(&self.names, key, |(name, ..)| self.ask(&format!("family {} {} {italic} {name}", want.weight, want.stretch), || fontconfig::find(family, Want { weight: want.weight, stretch: want.stretch, italic })))
     }
 
     fn for_char(&self, c: char, color: bool) -> Answer {
-        once(&self.chars, (c, color), |_| self.face(fontconfig::for_char(c, color)?))
+        once(&self.chars, (c, color), |_| self.ask(&format!("letter {:x} {color}", c as u32), || fontconfig::for_char(c, color)))
     }
 }
 
@@ -95,6 +101,6 @@ fn open(found: &Found) -> Answer {
 
 /// The installed font with this full name or PostScript name, for `local()`.
 pub(crate) fn local(name: &str) -> Option<crate::fonts::Loaded> {
-    let i = HOST.face(fontconfig::by_name(name)?)?;
+    let i = HOST.ask(&format!("name {name}"), || fontconfig::by_name(name))?;
     Some((i.face.state.clone(), i.tables.clone()))
 }

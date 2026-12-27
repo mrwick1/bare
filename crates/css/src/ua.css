@@ -24,6 +24,7 @@ tr { display: table-row; vertical-align: inherit }
 thead, tbody, tfoot { vertical-align: middle }
 td, th { display: table-cell; vertical-align: inherit; padding: 1px; border-color: gray }
 button, input, select, textarea, img, video, canvas, iframe, svg { display: inline-block }
+svg { overflow: hidden }
 input[type=hidden i] { display: none }
 option, optgroup { display: none }
 /* A deviation: there is no top layer, so a modal dialog has the same place as one that is not modal. */

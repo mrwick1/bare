@@ -170,6 +170,11 @@ fn pre(c: Color) -> [f32; 4] {
     [f32::from(c.r) * a, f32::from(c.g) * a, f32::from(c.b) * a, f32::from(c.a)]
 }
 
+/// `pre` for sRGB and alpha of 0 to 1.
+fn pre_fine([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    [r * a, g * a, b * a, a].map(|v| v * 255.0)
+}
+
 fn pack(p: [f32; 4]) -> u32 {
     let a = p[3];
     if a < 0.5 {
@@ -199,7 +204,7 @@ fn resolve(stops: &[Stop], space: Option<Mix>, length: f32, current: Color, out:
             last = *p;
         }
         // A hint has a place, and its color is not used (NaN marks it).
-        let color = if s.hint { [f32::NAN; 4] } else { pre(s.color.unwrap_or(current)) };
+        let color = if s.hint { [f32::NAN; 4] } else { s.fine.map_or_else(|| pre(s.color.unwrap_or(current)), pre_fine) };
         out.push(entry(pos.unwrap_or(f32::NAN), color));
     }
     // A run of stops with no place is spread evenly between its neighbours.
@@ -242,20 +247,20 @@ fn resolve(stops: &[Stop], space: Option<Mix>, length: f32, current: Color, out:
         }
     }
     if let Some(space) = space {
-        // Between two stops the colors are on a curve in sRGB: these short lines stay within one step of it.
-        const PIECES: usize = 32;
+        // Between two stops the colors are on a curve in sRGB. Short lines of a few pixels each stay on it.
         let color = |e: &Entry| {
-            let [b, g, r, a] = pack(e.pre).to_le_bytes();
-            Color { r, g, b, a }
+            let [r, g, b, a] = e.pre;
+            if a > 0.0 { [r / a, g / a, b / a, a / 255.0] } else { [0.0; 4] }
         };
         let list = out.split_off(start);
         for pair in list.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             out.push(a);
             if b.pos > a.pos && a.pre != b.pre {
-                let step = (b.pos - a.pos) / PIECES as f32;
-                let colors = bare_css::modern_color::between(color(&a), color(&b), space, PIECES);
-                out.extend(colors.zip(1..).map(|(c, i)| entry(a.pos + step * i as f32, pre(c))));
+                let n = ((b.pos - a.pos) * length / 8.0).clamp(32.0, 128.0) as usize;
+                let step = (b.pos - a.pos) / n as f32;
+                let colors = bare_css::modern_color::between(color(&a), color(&b), space, n);
+                out.extend(colors.zip(1..).map(|(c, i)| entry(a.pos + step * i as f32, pre_fine(c))));
             }
         }
         out.extend(list.last());

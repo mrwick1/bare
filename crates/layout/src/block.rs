@@ -1587,7 +1587,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_very_deep_tree_stops_at_the_limit() {
-        let (_, layout) = run(&"<div>".repeat(50_000), "");
-        assert!(layout.fragments.len() <= super::MAX_DEPTH + 3, "{}", layout.fragments.len());
+        // A debug build needs more than the 2 MB stack of a test thread for `MAX_DEPTH` levels.
+        let fragments = std::thread::Builder::new().stack_size(64 << 20).spawn(|| run(&"<div>".repeat(50_000), "").1.fragments.len()).unwrap().join().unwrap();
+        assert!(fragments <= super::MAX_DEPTH + 3, "{fragments}");
     }
 }
