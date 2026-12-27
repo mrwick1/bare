@@ -29,13 +29,14 @@ needs 0.12 MB of them.
     header (7 ms, not 25 to 34 ms). The cut file has all tables, so a damaged table, a damaged last byte or a marker inside the
     scan still fail the same as the full file. Pixels are dropped.
   - Everything else (PNG, GIF, WebP, progressive JPEG, any odd marker) is decoded once, as before. The pixels go to `offer()`.
-- The painter (`crates/paint`) keeps the whole box of an `<img>` that is drawn smaller than its source (and at most 4 Mi px), and the full
-  pixels are released after it. What the copy holds is what main draws (`resize.rs`, after the merge of origin/main):
+- The painter (`crates/paint`) keeps the whole box of an `<img>` that is drawn at less than half of its source (and at most 4 Mi px), and
+  the full pixels are released after it. What the copy holds is what main draws (`resize.rs`, after the merge of origin/main):
   - `sharp` (`image-rendering: pixelated`): the nearest pick, premultiplied (`Scaled::nearest`).
   - smooth, `resize::level` over 0: the box that `resize` makes (`Scaled::get`, as main kept it).
-  - smooth, level 0 (a reduction of less than half): main reads two rows of the source for each row of the box (`Axis`). `resize` at level
-    0 is `stretch`, which runs the same `Axis` over the whole box, so each pixel of the box is the same whatever the clip is. The copy is
-    that `stretch` (`Scaled::kept`): the pixels are the same, byte for byte (the test `every_size_and_clip_gives_the_pixels_of_the_source`).
+  - smooth, level 0 (a reduction of less than half): no copy. Main reads two rows of the source for each row of the box with `Axis::drawn`, whose
+    weights depend on the place of the box on the canvas (tiles of 254 pixels, runs of 127, the rounding of `f32`). A copy made at one place
+    is not the same pixels at another (after a scroll), so this path reads the source, as main does. The source stays in the list of kept
+    pixels (the test `a_box_at_any_place_gives_the_pixels_of_main_also_after_it_moved` moves one box over a canvas wider than a tile).
   - A picture at its own size, a larger box and a picture of shapes (SVG) keep what main kept. An SVG picture is drawn at the box
     (`Pixels::at`) and never makes its full raster for the cache. It is not file-backed, so `KEPT` never holds it, and it takes nothing of
     the page budget.
@@ -47,6 +48,11 @@ needs 0.12 MB of them.
   called at the start of each draw). When the cache is full, the entries that the last frames did not use go, all at once. An entry that this
   frame uses never goes. A picture that still finds no room is drawn from its source pixels, as the code did before the cache (the source
   stays in the list of kept pixels). So a frame never decodes a picture again because of the cache.
+- The list of kept pixels knows the frame (`Pixels::next_frame`, called with `Scaled::next_frame`). Pixels that the frame has read cannot be
+  pushed out by a later read of the same frame. When no older pixels are left to push out, the new pixels are not kept (the reader still gets
+  them). A cycle of reads that is larger than the list (16 photos of 12 MB, 64 MiB of room) then hits for the 5 that fit, and misses for the rest.
+  Before, the least recently read went first, so such a cycle missed every time. The list never holds more than 64 MiB. Before the first frame
+  nothing is protected (scripts without a paint keep the old order).
 - The cache holds the identity of a picture (`Pixels::id`, a weak handle), not the picture. A picture that the page drops frees its file and
   gives its bytes back to the page budget, though the cache still has its small copy.
 - A paint that has to decode a picture for the cache reads it (`Pixels::read`) and does not put it in the list of kept pixels: the pixels
@@ -152,61 +158,76 @@ merge needed these decisions:
 - Tests: `tests/image_frames.rs` moved into the crate (`image_frames_tests.rs`), because `draw_image` is `pub(crate)` now; the reference is a copy of
   main's `draw_image` (`main_draw`), with `sharp` and smooth. The tests that touch `KEPT` run one at a time (`alone`).
 
-First build of the merge used the copy for `sharp` and level over 0, and read the source at each frame for level 0 (as main does). That made the
-16 stacked 2000x1500 photos repaint in 808 ms (each frame decoded the sources that do not fit the list again). The copy at level 0 gives the same
-pixels (see above) and brought it to 35 ms.
+A first build of the merge of 36c58101 kept a copy of the box at level 0 too. That copy was the pixels that `stretch` gives, and main drew
+the same then. It brought 16 stacked 2000x1500 photos from 808 ms to 35 ms. Main's #1522 (466fbae66) changed the level 0 drawing to
+`Axis::drawn`, which depends on the place of the box. So the copy at level 0 is gone (see the design), and so is its gain.
 
 The second merge (cc667a61, #1512 "added pictures") brought `Pixels::counted` and `WeakPixels` (elements with one URL share one bitmap). The
 budget refund of `counted` is what `Held` does here, so `counted` is not used and was not kept. `weak` is used, and works on a file picture.
 The conflicts: `dom.rs` (the `_count` field and `counted`), `images.rs` (main's `Count` against my `Held` and the load), two test
 files (`Arc::new(AtomicUsize::new(0))`: main's side).
 
-Same-main comparison. Reference: `bare-mcp` built from origin/main cc667a61 in `~/.cache/10wh/base-src`; merged build = this branch (merge of
-cc667a61). Same machine, tool and pages as above, window 1280x800. `matrix4.sh`, 3 runs, median [min-max]. On `gal_40` and `stack_16` main
-loads 5 and the merged build loads all, so those rows do different work. #1512 did not change how many photos main loads.
+The third merge (466fbae66, #1522; then e64f382ed) had one conflict: the last `else` of `draw_image` in `canvas.rs` (the level 0 copy; main's
+`Axis::drawn`). Main's new `layer.rs::draw_part` read `Pixels` through `Deref`: it uses `shared()` now. A source whose pixels are not the size
+of the picture draws nothing there, as before.
+
+Same-main comparison. Reference: `bare-mcp` built from origin/main e64f382ed in `~/.cache/10wh/base-src`; merged build = this branch (merge of
+e64f382ed). Same machine, tool and pages as above, window 1280x800. `round4m.sh` and `matrix4.sh`, 3 runs, median [min-max]. On `gal_40` and
+`stack_16` main loads 5 and the merged build loads all, so those rows do different work.
 
 | page | loaded main / merged | RSS MB main / merged | peak MB main / merged | G instr main / merged | repaint ms main / merged |
 |---|---|---|---|---|---|
-| gal_5 (5 photos 2000x1500) | 5 / 5 | 100.7 / 46.7 | 100.7 / 98.6 | 2.02 / 2.02 | 9.8 / 9.8 |
-| gal_40 | 5 / 40 | 101.0 / 106.3 | 101.0 / 189.5 | 2.08 / 15.19 | 10.1 / 22.0 |
-| mstack_16s (16 x 1200x750 at 1000x625) | 16 / 16 | 90.9 / 116.6 | 90.9 / 116.6 | 12.03 / 3.48 | 94 / 28 |
-| stack_16 (16 x 2000x1500 in 1200x750) | 5 / 16 | 97.9 / 118.5 | 97.9 / 142 | 7.02 / 8.07 | 62 / 37 |
+| gal_5 (5 photos 2000x1500) | 5 / 5 | 100.3 / 46.2 | 100.3 / 97.8 | 1.62 / 1.62 | 12.0 / 11.7 |
+| gal_40 | 5 / 40 | 102 / 105.7 | 102 / 152.9 | 1.67 / 10.85 | 12.6 / 21.6 |
+| mstack_16s (16 x 1200x750 at 1000x625) | 16 / 16 | 91.2 / 95.0 | 91.2 / 95.0 | 11.71 / 11.60 | 68.9 / 74.4 |
+| sharp_stack_16 (pixelated) | 16 / 16 | 91.2 / 116.9 | 91.2 / 116.9 | 4.68 / 2.61 | 32.4 / 19.5 |
+| stack_16 (16 x 2000x1500 in 1200x750) | 5 / 16 | 98.2 / 117 | 98.2 / 122.8 | 6.61 / 37.44 | 40 / 353 |
 
-gal_40 first screenshot: 0.29 s on main (5 shown), 1.66 s merged (40 shown, 36 boxes in the window).
+gal_40 first screenshot: 0.32 s on main (5 shown), 1.43 s merged (40 shown, 36 boxes in the window). Spread of every cell: RSS and peak under
+4 MB, instructions under 0.2 G, except stack_16 merged (repaint 331 to 434 ms).
 
-- Under the old limit (the same photos on both): the same pixels. Where a picture is smaller than its source, fewer instructions and a faster
-  repaint (a repaint blits the copy; main reads the source rows at each frame): mstack_16s 3.5 times fewer instructions, 3.4 times faster
-  repaint. The price is RSS: +26 MB on mstack_16s (the copies are 40 MB, and the allocator keeps the holes of the freed sources). gal_5: 46.7 MB, not 100.7.
-- gal_40: 40 photos show (main shows 5). The peak is 189 MB: 30 MB the process, 64 MB the files, 60 MB the pixels that the first 5 loads decode,
-  about 30 MB the decodes that run at once. Main's `resize` halves each photo, so a shown photo costs more instructions than before main's change.
-- stack_16: 16 photos show (main 5). Per shown photo the repaint is 2.3 ms (main 12 ms).
+- 5 photos: same instructions and repaint time as main, 54 MB lower RSS after the screenshot, 2.5 MB lower peak.
+- 40 photos: all 40 show (main 5). Peak 153 MB (main 102), 6.5 times the instructions, first screenshot 1.43 s. This is the work of 35 more
+  decodes, and it is the page that main shows broken. The peak was 189.5 MB in the earlier measurement (main cc667a61); the cause of the
+  lower number is not known (hypothesis: a different main, and the frame rule keeping fewer decodes alive).
+- Under the old limit with the same photos (mstack_16s): the same as main (+4 MB RSS, +8% repaint, same instructions). The copy at level 0 is gone, so
+  the gain of the earlier merge (3.5 times fewer instructions) is gone too. `sharp` and the pictures drawn at less than half keep their copy
+  (pixelated: 1.8 times fewer instructions, +26 MB RSS).
+- stack_16 (16 photos of 2000x1500 drawn at 1200x750, level 0): 16 show (main 5). Each repaint reads 16 sources of 12 MB. The list holds 5 of
+  them (64 MiB), and the other 11 decode at each repaint: 353 ms and 37 G, against 40 ms and 6.6 G for the 5 that main shows. This is the cost
+  of showing the 11 photos that main does not show, 22 ms for each one. It is the one place where this change makes a repaint slower than
+  main on a page that main can show in part.
 
 Pixel check against the main build, byte for byte, same PNG: gal_5 (and after a scroll), 5 stacked, 20 small PNG, 5 progressive JPEG, mstack_16,
 mstack_16s, a photo at three sizes and at a taller size, a photo at two sizes (width animation), a zoom, a fade of 16 photos, 5 pixelated photos,
-16 pixelated stacked photos, 5 photos as `background-size: cover`, two SVG pictures (a circle at 300x200, a triangle at 77x51): 15 pages, all equal.
-Not equal, as expected: gal_10, gal_40 and stack_16 (main fails photos that the merged build shows; which 5 of 10 main shows changes from run to run).
+16 pixelated stacked photos, 5 photos as `background-size: cover`, two SVG pictures (a circle at 300x200, a triangle at 77x51): 15 pages, all equal
+(a first run of gal_5 was different once: main's first screenshot came before its 5 photos had loaded, on a cold server; 3 more runs are equal).
+Not equal, as expected: gal_10, gal_40 and stack_16 (main fails photos that the merged build shows; which 5 of 10 main shows changes from run
+to run).
 
 ### A capture at 2 pixels for each CSS pixel
 
 `open` with `device_scale_factor: 2` sets `devicePixelRatio` and nothing else: `bare-mcp` still paints at 1 pixel for each CSS pixel (the screenshot is
-1280x800). The first run with that option therefore measured nothing new. To draw at the size that a 2x capture draws, the pages have `zoom: 2` and
-the window is 2560x1600 (`z2_*.html`, `open` with `width` and `height`): each box is 2 times wider and taller. 3 runs, main / merged:
+1280x800). To draw at the size that a 2x capture draws, the pages have `zoom: 2` and the window is 2560x1600 (`z2_*.html`, `open` with `width` and
+`height`): each box is 2 times wider and taller. 3 runs, main / merged:
 
 | page | loaded | RSS MB | peak MB | G instr | repaint ms |
 |---|---|---|---|---|---|
-| z2 gal_5 | 5 / 5 | 108.4 / 58.8 | 123.4 / 110.8 | 2.73 / 2.73 | 29.8 / 31.0 |
-| z2 gal_40 | 5 / 40 | 108.9 / 127.2 | 123.9 / 189.1 | 2.78 / 17.08 | 29.2 / 55.4 |
-| z2 mstack_16s (boxes 2000x1250, larger than the 1200x750 source) | 16 / 16 | 99.0 / 103.5 | 113.8 / 118.3 | 44.74 / 44.74 | 274 / 264 |
-| z2 stack_16 (boxes 2400x1500, larger than the 2000x1500 source) | 5 / 16 | 105.7 / 125.9 | 120.7 / 148.7 | 24.1 / 108.1 | 156 / 833 |
+| z2 gal_5 | 5 / 5 | 108.9 / 58.1 | 123.8 / 109.5 | 2.32 / 2.32 | 30.3 / 31.6 |
+| z2 gal_40 | 5 / 40 | 111.3 / 126.8 | 126.0 / 164.4 | 2.37 / 12.75 | 41.7 / 81.5 |
+| z2 mstack_16s (boxes 2000x1250, larger than the 1200x750 source) | 16 / 16 | 99.2 / 103.0 | 114.1 / 117.6 | 44.42 / 43.98 | 350.6 / 333.3 |
+| z2 stack_16 (boxes 2400x1500, larger than the 2000x1500 source) | 5 / 16 | 105.9 / 124.7 | 121.0 / 139.5 | 23.7 / 83.97 | 216 / 694 |
 
-Byte for byte equal to main: z2 gal_5, z2 mstack_16s, z2 sharp_stack_16. z2 gal_40 and z2 stack_16 differ because main loads 5.
+Byte for byte equal to main: z2 gal_5, z2 mstack_16s, z2 sharp_stack_16 (and the other z2 pages that main loads in full). z2 gal_40 and z2 stack_16
+differ because main loads 5.
 
-- Memory is not worse than main where both show the same photos: gal_5 49 MB lower after the screenshot, mstack_16s 4.5 MB higher, the peak
-  12 MB lower and 4.5 MB higher.
+- Memory is not worse than main where both show the same photos: gal_5 50 MB lower after the screenshot and 14 MB lower at the peak, mstack_16s
+  4 MB higher and 3.5 MB higher.
 - At 2x, a box is larger than its source (upscale), so no copy is made and the picture reads its source. Sixteen such photos of 2000x1500 need 192 MB
-  of sources, and the list of kept pixels holds 64 MiB: 11 of them decode again at each repaint (833 ms for 16 photos, 52 ms each). Main shows
-  5 of them (156 ms, 31 ms each). So this page repaints more slowly per photo than main, on photos that main does not show at all.
-  Not fixed here: a larger list would raise the peak for every page.
+  of sources, and the list of kept pixels holds 64 MiB. With the frame rule the list keeps 5 of them and 11 decode at each repaint: 694 ms
+  for the 16 photos (581 to 788 ms). The measurement before the rule was 833 ms and 108 G, on the earlier main (cc667a61, a different build), where
+  all 16 decoded at each repaint. I did not build the same main without the rule, so the gain (about 17% of the time) is a hypothesis for the part
+  that the rule brings. Main shows 5 of them (216 ms). A larger list would raise the peak for every page, so it is not done.
 
 ## Tests
 
@@ -231,17 +252,25 @@ Byte for byte equal to main: z2 gal_5, z2 mstack_16s, z2 sharp_stack_16. z2 gal_
 - `bare` `images_lazy_tests` (new): a scroll, a resize of the box, a new `src` and a larger window repaint with the right pictures; a canvas
   `drawImage`, `getImageData`, `naturalWidth`, `img.decode()` and `createImageBitmap` read a picture that the painter let go of; a cut file
   and an animated GIF (`tools/fixtures/img/animated.gif`) are what they were.
+- `bare-paint` `image_cache_tests` (third merge): `main_draw` uses `Axis::drawn`; `a_box_at_any_place_gives_the_pixels_of_main_also_after_it_moved`
+  moves boxes of 6 sizes (smooth and `sharp`, at less than half and by less than half) over a canvas of 700x400 with one `Scaled`, at places on and near
+  the edges of the tiles of 254 and the runs of 127, and with a clip that cuts them: the pixels are main's each time. `draw_image` takes boxes on
+  whole pixels, so fractional boxes are not reachable here; the test of `Axis::drawn` with fractions is main's.
+- `bare-html` `pixels_file_tests`: `a_cycle_of_reads_keeps_the_pixels_that_the_frame_read_and_never_grows` (3 pictures, room for 2, 4 frames: the first
+  2 decode once, the third at each frame; the list stays in its bound; a scroll gives the room to the one that is read next).
 - `t` (all covering tests) passes. `bare-drive --test images` passes (8 tests).
 
 ## Known limit
 
 A frame that needs more than 64 MiB of copies at once (the old limit of the pictures of a page) draws the rest from their source pixels, and the
 list of kept pixels holds 64 MiB of sources. A page with pictures on top of each other that needs more than both decodes the ones that do not
-fit again at each repaint. No page that the base could show reaches it. Photo sliders do not reach it either: hidden slides (`opacity: 0`, or
+fit again at each repaint (the 5 that fit stay). No page that the base could show reaches it. Photo sliders do not reach it either: hidden slides (`opacity: 0`, or
 outside a clip) are not drawn.
 
-A picture that is drawn at its own size or larger (a box bigger than the source, as at 2x) is not copied: it reads its source, which stays in the list
-of kept pixels. Photos of that kind that together need more than 64 MiB of pixels decode again at each repaint (see the 2x table).
+A picture that is drawn at its own size or larger, or at more than half of its size (a reduction of less than half, level 0), is not copied: it
+reads its source, which stays in the list of kept pixels. Photos of that kind that together need more than 64 MiB of pixels decode again at each
+repaint (see stack_16 and the 2x table). This was a design change of the third merge: the weights of main's `Axis::drawn` depend on the place of
+the box. The way to remove this cost is not to decode a photo that an opaque photo covers (see above), or a larger list for pages that need it.
 
 ## Not tested
 
