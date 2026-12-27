@@ -143,6 +143,8 @@ struct WState<E: Eng> {
     urls: std::collections::HashMap<String, <E as Eng>::Obj>,
     /// Bytes of all Blobs and of the names and strings of all forms.
     bytes: usize,
+    /// `bytes` after the last collection (`forget`).
+    live: usize,
     /// The frozen `navigator.languages` of an emulated locale. It stays the same object until the locale changes.
     langs_emu: Option<<E as Eng>::Obj>,
 }
@@ -202,6 +204,7 @@ pub(crate) fn forget<E: Eng>(d: &Dom<E>, dead: &[E::Obj]) {
     }
     d.web.active.set(!s.forms.is_empty() || !s.iters.is_empty());
     s.bytes = s.blobs.values().map(|b| b.bytes.len()).sum::<usize>() + s.forms.values().map(|f| f.bytes).sum::<usize>();
+    s.live = s.bytes;
 }
 
 impl<E: Eng> Dom<E> {
@@ -424,7 +427,7 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Made<E>> {
 
     // navigator
     let np = proto(d, s, op_, "Navigator")?;
-    let getters: [(&str, HS<E>); 12] = [
+    let getters: [(&str, HS<E>); 11] = [
         ("userAgent", nav_user_agent),
         ("userAgentData", nav_uad),
         ("language", nav_language),
@@ -436,10 +439,13 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Made<E>> {
         ("serviceWorker", nav_sw),
         ("permissions", nav_permissions),
         ("geolocation", nav_geolocation),
-        ("mediaDevices", nav_media_devices),
     ];
     for (name, h) in getters {
         getter(d, s, np, name, h)?;
+    }
+    // Pages look for the name (`'mediaDevices' in navigator`), so it is not there when WebRTC is off.
+    if crate::browser_webrtc::on() {
+        getter(d, s, np, "mediaDevices", nav_media_devices)?;
     }
     let np_id = lid::<E>(s, np);
     old::<E, _>(s, |it| crate::browser_basics::navigator(d, it, np_id))?;
@@ -778,10 +784,10 @@ fn nav_geolocation<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _
     crate::browser_geolocation::getter(d, s)
 }
 
-/// `navigator.mediaDevices` (`shims/webrtc.js`): undefined without `BARE_WEBRTC=1`, as in an insecure context.
+/// `navigator.mediaDevices` (`shims/webrtc.js`), with `BARE_WEBRTC=1` only: undefined in an insecure context.
 fn nav_media_devices<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     nav(d, s, this)?;
-    if !crate::browser_webrtc::on() || !crate::browser_basics::secure(d) {
+    if !crate::browser_basics::secure(d) {
         return Ok(s.undefined());
     }
     old_v::<E>(s, |it| {
@@ -975,7 +981,14 @@ fn new_blob_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, proto: E::Obj, b: BlobD
     let mut w = d.web.s.borrow_mut();
     w.bytes += n;
     w.blobs.insert(o, b);
+    // Blob bytes are outside the heap, so a loop that makes Blobs never grows the heap to a collection, and the Blobs that it dropped count
+    // until the end of the page. Ask for a collection at the next allocating op when the new bytes pass the bytes that the last one kept plus
+    // 32 MiB, or half of the room that is left. A script that keeps its Blobs frees nothing and ends at `MAX_TOTAL`, as before.
+    let ask = w.bytes > w.live + (MAX_TOTAL.saturating_sub(w.live) / 2).min(32 << 20);
     drop(w);
+    if ask {
+        s.engine().demand_collect();
+    }
     d.own_obj(s.engine(), o, crate::browser::Owner::Web(o));
     Ok(d.obj_local(s, o))
 }

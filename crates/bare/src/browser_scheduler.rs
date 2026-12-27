@@ -159,6 +159,8 @@ pub(crate) enum Task<E: Eng> {
     Mse(E::Obj, u8),
     /// The delivery of `IntersectionObserver` entries (`browser_intersection.rs`). At most one is queued.
     Notify,
+    /// A face of `document.fonts` moved: the script side settles its promises and fires its events (`browser_fonts.rs`). At most one is queued.
+    Fonts,
     /// An idle period (`browser_idle.rs`). At most one is queued.
     Idle,
     /// The timeout of a `requestIdleCallback` callback (`browser_idle.rs`).
@@ -373,6 +375,7 @@ enum Run<E: Eng> {
     Notification(E::Obj),
     Mse(E::Obj, u8),
     Notify,
+    Fonts,
     Idle,
     IdleTimeout(u32),
     Media(NodeId, u32, u8),
@@ -507,7 +510,7 @@ impl<E: Eng> Dom<E> {
         let ports = &s.ports;
         s.tasks.retain(|_, t| match t {
             Task::Deliver(o) => ports.contains_key(o),
-            Task::Timer(_) | Task::Select(_) | Task::SelectionChange(_) | Task::DocSelectionChange | Task::Render | Task::Scroll | Task::AbortTimeout(_) | Task::Worker(_) | Task::Notification(_) | Task::Mse(..) | Task::Notify | Task::Idle | Task::IdleTimeout(_) | Task::Media(..) | Task::Motion(..) | Task::Toggle(..) => true,
+            Task::Timer(_) | Task::Select(_) | Task::SelectionChange(_) | Task::DocSelectionChange | Task::Render | Task::Scroll | Task::AbortTimeout(_) | Task::Worker(_) | Task::Notification(_) | Task::Mse(..) | Task::Notify | Task::Fonts | Task::Idle | Task::IdleTimeout(_) | Task::Media(..) | Task::Motion(..) | Task::Toggle(..) => true,
         });
         s.queued = s.ports.values().map(|p| p.inbox.len()).sum();
         s.queued_bytes = s.ports.values().flat_map(|p| p.inbox.iter().map(|m| m.bytes)).sum();
@@ -741,6 +744,7 @@ impl<E: Eng> Dom<E> {
                 Run::Toggle(n, old, new)
             }
             Task::Notify => Run::Notify,
+            Task::Fonts => Run::Fonts,
             Task::Idle => Run::Idle,
             Task::IdleTimeout(id) => Run::IdleTimeout(id),
             Task::AbortTimeout(o) => Run::AbortTimeout(o),
@@ -878,6 +882,10 @@ impl<E: Eng> Dom<E> {
             Run::Notify => it.host_scope_o(|it| {
                 it.charge_o(1)?;
                 self.io_notify(it)
+            }),
+            Run::Fonts => it.host_scope_o(|it| {
+                it.charge_o(1)?;
+                self.fonts_task(it)
             }),
             Run::Scroll => it.host_scope_o(|it| {
                 it.charge_o(1)?;

@@ -106,10 +106,36 @@ pub fn path<M: GeometryMath>(d: &str, s: f32) -> Vec<Sub> {
     subs
 }
 
-/// The polylines of a path, a lone point too. `each` gets them after each segment: the last point is then a vertex (a place for a marker).
-pub fn segments<M: GeometryMath>(d: &str, s: f32, mut each: impl FnMut(&[Sub])) -> Vec<Sub> {
+pub type Pt = (f32, f32);
+
+/// One step of an outline. The current point is where the step before it ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Verb {
+    Move(Pt),
+    Line(Pt),
+    Quad(Pt, Pt),
+    /// The weight of the middle point comes last: a part of an ellipse.
+    Conic(Pt, Pt, f32),
+    Cubic(Pt, Pt, Pt),
+    /// The arc of an SVG path: `(rx, ry, rotation in degrees, large, sweep)` and its end.
+    Arc((f32, f32, f32, bool, bool), Pt),
+    /// Back to the point of the last `Move`.
+    Close,
+}
+
+impl Verb {
+    /// Where the step ends, but for `Close`.
+    pub fn end(&self) -> Option<Pt> {
+        match *self {
+            Verb::Move(p) | Verb::Line(p) | Verb::Quad(_, p) | Verb::Conic(_, p, _) | Verb::Cubic(_, _, p) | Verb::Arc(_, p) => Some(p),
+            Verb::Close => None,
+        }
+    }
+}
+
+/// The steps of a path (`d`). A mistake ends the path. After a `Close`, a step may come with no `Move` before it.
+pub fn verbs(d: &str, mut each: impl FnMut(Verb)) {
     let mut sc = Scan { s: d.as_bytes(), i: 0 };
-    let mut subs: Vec<Sub> = Vec::new();
     let (mut cur, mut start, mut ctl) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 0.0f32));
     // The command that goes on if numbers follow, and the kind (in lowercase) of the segment before.
     let (mut cmd, mut prev) = (0u8, 0u8);
@@ -131,68 +157,152 @@ pub fn segments<M: GeometryMath>(d: &str, s: f32, mut each: impl FnMut(&[Sub])) 
         cmd = c;
         let kind = c.to_ascii_lowercase();
         let (ox, oy) = if c.is_ascii_lowercase() { cur } else { (0.0, 0.0) };
-        let done = (|| {
-            match kind {
-                b'm' | b'l' => {
-                    let p = (sc.num()? + ox, sc.num()? + oy);
-                    if kind == b'm' {
-                        subs.push(Sub { pts: vec![p], closed: false });
-                        start = p;
-                        cmd = if c == b'm' { b'l' } else { b'L' };
-                    } else {
-                        cur_sub(&mut subs, cur).pts.push(p);
-                    }
-                    cur = p;
+        let step = (|| {
+            Some(match kind {
+                b'm' => {
+                    start = (sc.num()? + ox, sc.num()? + oy);
+                    Verb::Move(start)
                 }
-                b'h' | b'v' => {
-                    let v = sc.num()?;
-                    cur = if kind == b'h' { (v + ox, cur.1) } else { (cur.0, v + oy) };
-                    cur_sub(&mut subs, cur).pts.push(cur);
-                }
+                b'l' => Verb::Line((sc.num()? + ox, sc.num()? + oy)),
+                b'h' => Verb::Line((sc.num()? + ox, cur.1)),
+                b'v' => Verb::Line((cur.0, sc.num()? + oy)),
                 b'c' | b's' => {
                     let c1 = if kind == b'c' { (sc.num()? + ox, sc.num()? + oy) } else if matches!(prev, b'c' | b's') { (2.0 * cur.0 - ctl.0, 2.0 * cur.1 - ctl.1) } else { cur };
-                    let (c2, p) = ((sc.num()? + ox, sc.num()? + oy), (sc.num()? + ox, sc.num()? + oy));
-                    cubic::<M>(&mut cur_sub(&mut subs, cur).pts, cur, c1, c2, p, s);
-                    (ctl, cur) = (c2, p);
+                    ctl = (sc.num()? + ox, sc.num()? + oy);
+                    Verb::Cubic(c1, ctl, (sc.num()? + ox, sc.num()? + oy))
                 }
                 b'q' | b't' => {
-                    let q = if kind == b'q' { (sc.num()? + ox, sc.num()? + oy) } else if matches!(prev, b'q' | b't') { (2.0 * cur.0 - ctl.0, 2.0 * cur.1 - ctl.1) } else { cur };
-                    let p = (sc.num()? + ox, sc.num()? + oy);
-                    quad::<M>(&mut cur_sub(&mut subs, cur).pts, cur, q, p, s);
-                    (ctl, cur) = (q, p);
+                    ctl = if kind == b'q' { (sc.num()? + ox, sc.num()? + oy) } else if matches!(prev, b'q' | b't') { (2.0 * cur.0 - ctl.0, 2.0 * cur.1 - ctl.1) } else { cur };
+                    Verb::Quad(ctl, (sc.num()? + ox, sc.num()? + oy))
                 }
                 b'a' => {
-                    let (rx, ry, rot) = (sc.num()?, sc.num()?, sc.num()?);
+                    let r = (sc.num()?, sc.num()?, sc.num()?);
                     let (large, sweep) = (sc.flag()?, sc.flag()?);
-                    let p = (sc.num()? + ox, sc.num()? + oy);
-                    arc::<M>(&mut cur_sub(&mut subs, cur).pts, cur, (rx, ry, rot, large, sweep), p, s);
-                    cur = p;
+                    Verb::Arc((r.0, r.1, r.2, large, sweep), (sc.num()? + ox, sc.num()? + oy))
                 }
-                b'z' => {
-                    if let Some(last) = subs.last_mut() {
-                        last.closed = true;
-                    }
-                    cur = start;
-                }
+                b'z' => Verb::Close,
                 _ => return None,
-            }
-            Some(())
+            })
         })();
-        if done.is_none() {
-            break;
-        }
+        let Some(step) = step else { break };
+        cur = step.end().unwrap_or(start);
         prev = kind;
-        each(&subs);
+        each(step);
     }
-    subs
 }
 
-/// The polyline that a segment is added to: the open one at the end, or a new one at the current point (after a `Z`).
-fn cur_sub(subs: &mut Vec<Sub>, cur: (f32, f32)) -> &mut Sub {
-    if subs.last().is_none_or(|l| l.closed) {
-        subs.push(Sub { pts: vec![cur], closed: false });
+/// The polylines of a path, a lone point too. `each` gets them after each segment: the last point is then a vertex (a place for a marker).
+pub fn segments<M: GeometryMath>(d: &str, s: f32, mut each: impl FnMut(&[Sub])) -> Vec<Sub> {
+    let mut flat = Flat::default();
+    verbs(d, |v| {
+        flat.add::<M>(v, s);
+        each(&flat.subs);
+    });
+    flat.subs
+}
+
+/// Outlines as polylines.
+#[derive(Default)]
+pub struct Flat {
+    pub subs: Vec<Sub>,
+    cur: Pt,
+    start: Pt,
+}
+
+impl Flat {
+    /// Add a step. `s`: pixels for each unit, to choose how many lines a curve needs.
+    pub fn add<M: GeometryMath>(&mut self, v: Verb, s: f32) {
+        match v {
+            Verb::Move(p) => {
+                self.subs.push(Sub { pts: vec![p], closed: false });
+                (self.start, self.cur) = (p, p);
+                return;
+            }
+            Verb::Close => {
+                if let Some(last) = self.subs.last_mut() {
+                    last.closed = true;
+                }
+                self.cur = self.start;
+                return;
+            }
+            _ => {}
+        }
+        // The open polyline at the end, or a new one at the current point (after a `Close`).
+        let from = self.cur;
+        if self.subs.last().is_none_or(|l| l.closed) {
+            self.subs.push(Sub { pts: vec![from], closed: false });
+        }
+        let out = &mut self.subs.last_mut().expect("one polyline").pts;
+        match v {
+            Verb::Line(p) => out.push(p),
+            Verb::Quad(c, p) => quad::<M>(out, from, c, p, s),
+            Verb::Cubic(a, b, p) => cubic::<M>(out, from, a, b, p, s),
+            Verb::Arc(a, p) => arc::<M>(out, from, a, p, s),
+            Verb::Conic(c, p, w) => {
+                let n = ((M::hypot(c.0 - from.0, c.1 - from.1) + M::hypot(p.0 - c.0, p.1 - c.1)) * s / 1.5).ceil().clamp(4.0, 96.0) as usize;
+                for i in 1..=n {
+                    let t = i as f32 / n as f32;
+                    let (a, b, c2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
+                    let k = 1.0 / (a + b + c2);
+                    out.push(((a * from.0 + b * c.0 + c2 * p.0) * k, (a * from.1 + b * c.1 + c2 * p.1) * k));
+                }
+            }
+            Verb::Move(_) | Verb::Close => {}
+        }
+        self.cur = v.end().unwrap_or(from);
     }
-    subs.last_mut().expect("one polyline")
+}
+
+/// The curves of an arc from `from` to `to`, as Skia cuts it (`SkPathBuilder::arcTo`): conics of a third of a turn at most.
+pub fn arc_conics(from: Pt, (rx, ry, rot, large, sweep): (f32, f32, f32, bool, bool), to: Pt, mut each: impl FnMut(Verb)) {
+    let (mut rx, mut ry) = (rx.abs(), ry.abs());
+    if rx == 0.0 || ry == 0.0 || from == to {
+        return each(Verb::Line(to));
+    }
+    const SMALL: f32 = 1.0 / 4096.0;
+    let snap = |v: f32| if v.abs() <= SMALL { 0.0 } else { v };
+    let (sin, cos) = rot.to_radians().sin_cos();
+    let (sin, cos) = (snap(sin), snap(cos));
+    let half = ((from.0 - to.0) * 0.5, (from.1 - to.1) * 0.5);
+    let mid = (cos * half.0 + sin * half.1, cos * half.1 - sin * half.0);
+    let scale = mid.0 * mid.0 / (rx * rx) + mid.1 * mid.1 / (ry * ry);
+    if scale > 1.0 {
+        (rx, ry) = (rx * scale.sqrt(), ry * scale.sqrt());
+    }
+    // On a circle of radius 1.
+    let (kx, ky) = (1.0 / rx, 1.0 / ry);
+    let unit = |p: Pt| (kx * cos * p.0 + kx * sin * p.1, ky * cos * p.1 - ky * sin * p.0);
+    let (a, b) = (unit(from), unit(to));
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let k = (1.0 / (dx * dx + dy * dy) - 0.25).max(0.0).sqrt() * if sweep == large { -1.0 } else { 1.0 };
+    let (cx, cy) = ((a.0 + b.0) * 0.5 - dy * k, (a.1 + b.1) * 0.5 + dx * k);
+    let mut start = (a.1 - cy).atan2(a.0 - cx);
+    let mut turn = (b.1 - cy).atan2(b.0 - cx) - start;
+    if turn < 0.0 && sweep {
+        turn += std::f32::consts::TAU;
+    } else if turn > 0.0 && !sweep {
+        turn -= std::f32::consts::TAU;
+    }
+    if !(turn.abs() >= std::f32::consts::PI / 1e6) {
+        return each(Verb::Line(to));
+    }
+    let n = (turn / (2.0 * std::f32::consts::PI / 3.0)).abs().ceil();
+    let step = turn / n;
+    let t = (0.5 * step).tan();
+    let w = (0.5 + step.cos() * 0.5).sqrt();
+    let whole = (std::f32::consts::FRAC_PI_2 - step.abs()).abs() <= SMALL && [rx, ry, to.0, to.1].iter().all(|v| v.fract() == 0.0);
+    let back = |x: f32, y: f32| {
+        let p = (cos * rx * x - sin * ry * y, sin * rx * x + cos * ry * y);
+        if whole { ((p.0 + 0.5).floor(), (p.1 + 0.5).floor()) } else { p }
+    };
+    for i in 0..n as u32 {
+        start += step;
+        let (s, c) = (snap(start.sin()), snap(start.cos()));
+        let end = (c + cx, s + cy);
+        // The last point is the one of the path: no rounding.
+        let last = if i + 1 == n as u32 { to } else { back(end.0, end.1) };
+        each(Verb::Conic(back(end.0 + t * s, end.1 - t * c), last, w));
+    }
 }
 
 fn cubic<M: GeometryMath>(out: &mut Vec<(f32, f32)>, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), s: f32) {
