@@ -162,7 +162,7 @@ fn side(px: f32) -> f32 {
 /// containing block, `None` when they are not known.
 #[inline]
 pub(crate) fn picture_width(cx: &Cx, node: NodeId, cb: (Option<f32>, Option<f32>)) -> Option<f32> {
-    natural(cx, node).map(|own| scaled::<true>(cx, node, own, None, cb).0)
+    natural(cx, node).map(|own| scaled(cx, node, own, None, cb, Through::Cut).0)
 }
 
 /// The height of a picture with no `height`. A ratio of the author comes first (`ratio_height`).
@@ -177,7 +177,7 @@ fn own_height(cx: &Cx, node: NodeId, style: &ComputedStyle, width: f32, space: S
         return Some(own.h);
     }
     if style.get(Property::Width) == Value::Keyword(Keyword::Auto) {
-        let (w, h) = scaled::<true>(cx, node, own, None, (Some(space.width), space.height));
+        let (w, h) = scaled(cx, node, own, None, (Some(space.width), space.height), Through::Cut);
         if w == width {
             return Some(h);
         }
@@ -185,15 +185,42 @@ fn own_height(cx: &Cx, node: NodeId, style: &ComputedStyle, width: f32, space: S
     Some(side(width / own.ratio))
 }
 
-/// `picture_width` for a picture in the line of a flex container. `height`: how tall the container makes it.
-pub(crate) fn picture_basis(cx: &Cx, node: NodeId, height: Option<f32>, cb: (Option<f32>, Option<f32>)) -> Option<f32> {
-    natural(cx, node).map(|own| scaled::<false>(cx, node, own, height, cb).0)
+/// Which width of a picture goes through the height and back, as in Chrome. Each step cuts to 1/64 px.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Through {
+    /// One that `max-width` or `min-width` cuts, or that fills the room.
+    Cut,
+    /// The own width of the picture: an item of a flex row.
+    Own,
+    /// Every one: an item of a flex column.
+    All,
 }
 
-/// The content size of a picture with `width: auto`. `BACK`: a width that does not come from the height goes through the height and back, as in
-/// Chrome. Each step cuts to 1/64 px. A flex container does not do it.
+/// The content size of a picture that is a flex item, with `width: auto`. `height`: how tall the container makes it.
+pub(crate) fn picture_basis(cx: &Cx, node: NodeId, height: Option<f32>, cb: (Option<f32>, Option<f32>), through: Through) -> Option<(f32, f32)> {
+    natural(cx, node).map(|own| scaled(cx, node, own, height, cb, through))
+}
+
+/// The content height of a picture in a flex row with `height: auto`, from the width that the row gives it.
+pub(crate) fn picture_tall(cx: &Cx, node: NodeId, width: f32, cb: Space) -> Option<f32> {
+    let style = cx.tree.style(node);
+    let auto = |p| style.get(p) == Value::Keyword(Keyword::Auto);
+    let own = natural(cx, node).filter(|own| own.ratio > 0.0 && auto(Property::Height))?;
+    let (border, padding) = border_padding(cx, style, cb.width);
+    let bp = border.vertical() + padding.vertical();
+    let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
+    let tall = |p| resolve(cx, style.get(p), cb.height).map(|v| if border_box { (v - bp).max(0.0) } else { v });
+    let h = match style.get(Property::AspectRatio) {
+        Value::Number(r) if r > 0.0 && border_box => side(((width + border.horizontal() + padding.horizontal()) / r - bp).max(0.0)),
+        Value::Number(r) if r > 0.0 => side(width / r),
+        _ => side(width / own.ratio),
+    };
+    Some(h.min(tall(Property::MaxHeight).unwrap_or(f32::INFINITY)).max(tall(Property::MinHeight).unwrap_or(0.0)))
+}
+
+/// The content size of a picture with `width: auto`.
 #[inline(never)]
-fn scaled<const BACK: bool>(cx: &Cx, node: NodeId, own: Own, height: Option<f32>, cb: (Option<f32>, Option<f32>)) -> (f32, f32) {
+fn scaled(cx: &Cx, node: NodeId, own: Own, height: Option<f32>, cb: (Option<f32>, Option<f32>), through: Through) -> (f32, f32) {
     let style = cx.tree.style(node);
     let ratio = match style.get(Property::AspectRatio) {
         Value::Number(r) if r > 0.0 => r,
@@ -231,7 +258,14 @@ fn scaled<const BACK: bool>(cx: &Cx, node: NodeId, own: Own, height: Option<f32>
     } else {
         (cut, own_size, h)
     };
-    (if own_size || !BACK { cut } else { side(h * ratio).max(least).min(cut) }, h)
+    (
+        match (own_size, through) {
+            (true, Through::Own | Through::All) => side(h * own.ratio).max(least).min(cut),
+            (false, Through::Cut | Through::All) => side(h * ratio).max(least).min(cut),
+            _ => cut,
+        },
+        h,
+    )
 }
 
 /// `resolve` for a width that can be `min-content`, `max-content` or `fit-content`: the size of the content, for the box that `box-sizing` names.
@@ -433,7 +467,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     let control = crate::controls::of(&cx.tree, node);
     let mut natural_size = control.and_then(|c| crate::controls::size(&cx.tree, node, c));
     let fits = control == Some(crate::controls::Control::TextArea) && crate::controls::fits(style);
-    let plan = (context(cx, node) == Context::Table).then(|| crate::table::Plan::new(cx, node, space.width));
+    let context = context(cx, node);
+    let plan = (context == Context::Table).then(|| crate::table::Plan::new(cx, node, space.width));
     let (border, padding) = match (&plan, sides) {
         (Some(p), _) => p.sides(),
         (None, Some(s)) => s,
@@ -527,7 +562,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         let kids = if cx.depth < MAX_DEPTH {
             cx.depth += 1;
             // Flex, grid and table containers are their own BFC, so `top_open` is false for them.
-            let kids = match context(cx, node) {
+            let kids = match context {
                 Context::Flow if style.has(groups::LAYOUT) => crate::columns::flow(cx, node, inner, top_open, bp, here, stop, next, (inner.height, max.unwrap_or(f32::INFINITY))),
                 Context::Flow => children(cx, node, inner, top_open, bp.top, bp.left, here, stop, next),
                 Context::Flex => crate::flex::layout(cx, node, inner, bp, (min, max.unwrap_or(f32::INFINITY))),
@@ -536,7 +571,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
                 Context::Table => crate::table::layout(cx, node, Space { height: space.height, ..inner }, bp, plan.as_ref().expect("a table has a plan")),
             };
             cx.depth -= 1;
-            if context(cx, node) != Context::Flow {
+            if context != Context::Flow {
                 // The items or cells wrote their list numbers. The marker of this box, or of a list item around it, still needs its own.
                 cx.number = number;
             }
