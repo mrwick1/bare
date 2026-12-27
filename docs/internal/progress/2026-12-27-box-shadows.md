@@ -35,6 +35,10 @@ Instructions of a release build, one open and one screenshot:
 | 60 square boxes | 122.4 M | 106.9 M |
 | One big box | 78.2 M | 63.9 M |
 
+The rows `geometry_load`, `scroll_load` and `sticky_load` of the cost matrix change by +0.023% at most (7 rows, glibc). They have no shadows, so they show that other painting costs the same.
+
+30 pages against Chrome with its real fonts: the part of the pixels that differ fell from 3.66% to 2.96%. This number includes the exact JPEG decoder of #1518. The part with a clear difference is 0.29%.
+
 ## Limits
 
 - Chrome draws in tiles of 254 px, and the place of a round corner in its tile changes some edge pixels by up to 8 levels. Bare draws a corner in the same way at each place.
