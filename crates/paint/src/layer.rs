@@ -5,7 +5,11 @@
 //! of the picture. A layer with no color draws the picture.
 //!
 //! The picture is scaled to the size of the tile once (`resize.rs`). `Scaled` keeps the result by (picture, size), so a frame that draws the
-//! same icon again scales nothing. The cache holds at most `MAX_BYTES`; it is emptied when it is full.
+//! same icon again scales nothing. The cache holds at most `MAX_BYTES`. When it is full, what the frame before did not use goes; what this
+//! frame uses stays (a picture that finds no room is made again at each frame, from its source).
+//!
+//! The picture of an `<img>` drawn smaller than its source is kept the same way (`Scaled::kept`, and `Scaled::nearest` for `sharp`), and so the
+//! source pixels are not needed after the first frame: a picture that is kept as its file (`Pixels::file`) lets them go (`Pixels::release`).
 
 use crate::canvas::{Canvas, IRect, lay, part, premul};
 use crate::resize::{Axis, pre, resize};
@@ -18,8 +22,9 @@ use std::sync::Arc;
 
 /// The largest tile, in pixels (4 bytes each when scaled). A larger one is not drawn.
 pub const MAX_TILE: u64 = 4 << 20;
-/// What the cache of scaled pictures holds, at most, in bytes. The largest tile fits twice.
-const MAX_BYTES: usize = 32 << 20;
+/// What the cache of scaled pictures holds, at most, in bytes: the old limit of the decoded pictures of a page (`BUDGET` in `bare/src/images.rs`).
+/// A picture is scaled to a size smaller than its source, so a page that the old limit let show fits here. The largest tile fits four times.
+const MAX_BYTES: usize = 64 << 20;
 /// The number of pictures that the cache holds, at most.
 const MAX_ENTRIES: usize = 256;
 /// How many pictures of shapes keep their items.
@@ -94,17 +99,28 @@ pub(crate) fn one(image: &Bitmap, tile: (f64, f64), at: impl Fn(usize, f32) -> f
     (!own).then_some((IRect { x0: place[0], y0: place[1], x1: place[2], y1: place[3] }, part))
 }
 
-/// The pictures that were scaled, by (the pixels of the picture, width, height, the bits of the room of a picture of shapes).
+/// The pictures that were scaled, by (the pixels of the picture, width, height, the bits of the room of a picture of shapes, or `NEAREST`).
 type Key = (usize, u32, u32, [u32; 2]);
-type ListEntry = (bare_html::dom::Pixels, Option<Rc<crate::display::DisplayList>>);
-type ScaledEntry = (bare_html::dom::Pixels, Arc<[u32]>);
+/// The mark of a picture scaled with the nearest pixels: no room has these bits.
+const NEAREST: [u32; 2] = [u32::MAX; 2];
+type ListEntry = (bare_html::dom::PixelsId, Option<Rc<crate::display::DisplayList>>);
+/// The picture (its identity only: a picture that the page dropped frees its file), the result (premultiplied), the frame that used it last.
+type ScaledEntry = (bare_html::dom::PixelsId, Arc<[u32]>, u64);
 
 /// The pixels before and after a picture of shapes was drawn. The next frame often has the same ones before.
 pub(crate) struct Drawn {
     /// The key holds its address.
-    _px: bare_html::dom::Pixels,
+    px: bare_html::dom::PixelsId,
+    /// The frame that used it last.
+    frame: u64,
     pub before: Under,
     pub after: Vec<u32>,
+}
+
+impl Drawn {
+    fn pixels(&self) -> usize {
+        self.after.len() + self.before.len()
+    }
 }
 
 /// What was under a picture: one color, or other pixels.
@@ -114,10 +130,23 @@ pub(crate) enum Under {
     Pixels(Vec<u32>),
 }
 
+impl Under {
+    fn len(&self) -> usize {
+        if let Under::Pixels(p) = self { p.len() } else { 0 }
+    }
+}
+
+fn key(px: &bare_html::dom::Pixels, (w, h): (u32, u32), room: (f32, f32)) -> Key {
+    (px.addr(), w, h, [room.0.to_bits(), room.1.to_bits()])
+}
+
 #[derive(Default)]
 pub struct Scaled {
     map: HashMap<Key, ScaledEntry>,
+    /// The bytes of `map` and `drawn`.
     bytes: usize,
+    /// The number of the frame that draws now (`next_frame`).
+    frame: u64,
     /// The items of pictures of shapes, by the same key.
     lists: HashMap<Key, ListEntry>,
     /// The pixels of pictures of shapes as the page has them, by the same key, the place on the page and the part that shows.
@@ -127,65 +156,152 @@ pub struct Scaled {
 }
 
 impl Scaled {
-    /// The pixels of `bitmap` at `w` by `h`, premultiplied. For another size than its own: that one needs no copy.
+    /// A new frame starts. What the frames before it used, and this one does not, goes when the cache is full.
+    pub fn next_frame(&mut self) {
+        self.frame += 1;
+    }
+
+    /// The pixels of `bitmap` at `w` by `h`, premultiplied, kept for the next frame when there is room (else made again at the next one). Empty
+    /// when the source is not `bitmap.0` by `bitmap.1` pixels. A picture of shapes is drawn at this size and its source is not read.
     pub fn get(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Arc<[u32]> {
         self.get_in(bitmap, w, h, (w as f32, h as f32))
     }
 
     /// `get` for a picture of shapes that has the `room` before its sides went to whole pixels.
     pub fn get_in(&mut self, bitmap: &Bitmap, w: u32, h: u32, room: (f32, f32)) -> Arc<[u32]> {
-        let key = (bitmap.2.addr(), w, h, [room.0.to_bits(), room.1.to_bits()]);
-        if let Some((_, px)) = self.map.get(&key) {
-            return px.clone();
+        self.kept_in(bitmap, w, h, room).unwrap_or_else(|| {
+            let src = if bitmap.2.is_vector() { Arc::default() } else { bitmap.2.shared() };
+            smooth(bitmap, src, (w, h), room)
+        })
+    }
+
+    /// `get`, but `None` when the cache has no room for the result that this frame did not use, and then nothing is made.
+    pub fn kept(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Option<Arc<[u32]>> {
+        self.kept_in(bitmap, w, h, (w as f32, h as f32))
+    }
+
+    fn kept_in(&mut self, bitmap: &Bitmap, w: u32, h: u32, room: (f32, f32)) -> Option<Arc<[u32]>> {
+        let key = key(&bitmap.2, (w, h), room);
+        if let Some(px) = self.found(&key) {
+            return Some(px);
         }
-        let px: Arc<[u32]> = match bitmap.2.at(w, h, room) {
-            Some(mut px) => {
-                px.iter_mut().for_each(|p| *p = pre(*p));
-                px.into()
-            }
-            None => resize(&bitmap.2, (bitmap.0, bitmap.1), (w, h)).into(),
+        self.room(w as usize * h as usize).then(|| self.make(key, bitmap, !bitmap.2.is_vector(), |src| smooth(bitmap, src, (w, h), room)))
+    }
+
+    /// The pixels of `bitmap` at `w` by `h`, each the nearest source pixel (`Canvas::draw_image` with `sharp`), premultiplied. Empty when the
+    /// source is not `bitmap.0` by `bitmap.1` pixels, and then nothing is kept. `None` when the cache has no room for them that this frame did
+    /// not use: the caller draws from the source pixels.
+    pub fn nearest(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Option<Arc<[u32]>> {
+        let key = (bitmap.2.addr(), w, h, NEAREST);
+        if let Some(px) = self.found(&key) {
+            return Some(px);
+        }
+        self.room(w as usize * h as usize).then(|| self.make(key, bitmap, true, |src| pick(&src, bitmap.0, bitmap.1, w, h)))
+    }
+
+    fn found(&mut self, key: &Key) -> Option<Arc<[u32]>> {
+        let e = self.map.get_mut(key)?;
+        e.2 = self.frame;
+        Some(e.1.clone())
+    }
+
+    /// Is there room for so many pixels? The entries that this frame did not use go for them, all at once.
+    fn room(&mut self, pixels: usize) -> bool {
+        let fits = |s: &Scaled| s.map.len() + s.drawn.len() < MAX_ENTRIES && s.bytes + pixels * 4 <= MAX_BYTES;
+        if !fits(self) {
+            let frame = self.frame;
+            self.map.retain(|_, e| e.2 == frame && e.0.alive());
+            self.drawn.retain(|_, e| e.frame == frame && e.px.alive());
+            self.bytes = 4 * (self.map.values().map(|e| e.1.len()).sum::<usize>() + self.drawn.values().map(Drawn::pixels).sum::<usize>());
+        }
+        fits(self)
+    }
+
+    /// Make the result with `scale`, which reads the source when `read` is set, and keep it.
+    fn make(&mut self, key: Key, bitmap: &Bitmap, read: bool, scale: impl FnOnce(Arc<[u32]>) -> Arc<[u32]>) -> Arc<[u32]> {
+        // The result is all that this size needs: a picture kept as its file lets the source go. Not when another size of it was drawn: its box
+        // changes size (an animation), and the next frame needs the source again. The list of kept pixels bounds those. A source that is not in
+        // the list is read and not put there: it would only push out pixels that wait for their first paint.
+        let other = self.map.keys().any(|k| k.0 == key.0);
+        let src = match (read, other) {
+            (false, _) => Arc::default(),
+            (true, true) => bitmap.2.shared(),
+            (true, false) => bitmap.2.read(),
         };
-        self.make_room(px.len());
+        let px = scale(src);
+        if read && !other {
+            bitmap.2.release();
+        }
+        if px.is_empty() {
+            return px;
+        }
+        self.bytes += px.len() * 4;
         self.made += 1;
-        // The map holds the source too: the pointer in the key stays the address of this picture and no other.
-        self.map.insert(key, (bitmap.2.clone(), px.clone()));
+        // The id keeps the address in the key for this picture and no other.
+        self.map.insert(key, (bitmap.2.id(), px.clone(), self.frame));
         px
     }
 
-    fn make_room(&mut self, pixels: usize) {
-        if self.map.len() + self.drawn.len() >= MAX_ENTRIES || self.bytes + pixels * 4 > MAX_BYTES {
-            self.map.clear();
-            self.drawn.clear();
-            self.bytes = 0;
-        }
-        self.bytes += pixels * 4;
-    }
-
     /// The picture of shapes `px` as it was drawn at the place `at` of the page, where `part` of it shows.
-    pub(crate) fn drawn(&self, px: &bare_html::dom::Pixels, (w, h): (u32, u32), room: (f32, f32), at: (i32, i32), part: IRect) -> Option<&Drawn> {
-        self.drawn.get(&((px.addr(), w, h, [room.0.to_bits(), room.1.to_bits()]), at, part))
+    pub(crate) fn drawn(&mut self, px: &bare_html::dom::Pixels, size: (u32, u32), room: (f32, f32), at: (i32, i32), part: IRect) -> Option<&Drawn> {
+        let e = self.drawn.get_mut(&(key(px, size, room), at, part))?;
+        e.frame = self.frame;
+        Some(e)
     }
 
-    /// Keep the pixels for `drawn`.
-    pub(crate) fn keep(&mut self, px: &bare_html::dom::Pixels, (w, h): (u32, u32), room: (f32, f32), at: (i32, i32), part: IRect, before: Under, after: Vec<u32>) {
-        self.make_room(after.len() + if let Under::Pixels(p) = &before { p.len() } else { 0 });
-        self.drawn.insert(((px.addr(), w, h, [room.0.to_bits(), room.1.to_bits()]), at, part), Drawn { _px: px.clone(), before, after });
+    /// Keep the pixels for `drawn`, if there is room.
+    pub(crate) fn keep(&mut self, px: &bare_html::dom::Pixels, size: (u32, u32), room: (f32, f32), at: (i32, i32), part: IRect, before: Under, after: Vec<u32>) {
+        let new = Drawn { px: px.id(), frame: self.frame, before, after };
+        let n = new.pixels();
+        if self.room(n) {
+            self.bytes += n * 4;
+            if let Some(old) = self.drawn.insert((key(px, size, room), at, part), new) {
+                self.bytes -= old.pixels() * 4;
+            }
+        }
     }
 
     /// The items that draw the picture of shapes `px` on `w` by `h` pixels. `None`: it is not one, or its text is not an SVG file.
-    pub(crate) fn list(&mut self, px: &bare_html::dom::Pixels, (w, h): (u32, u32), room: (f32, f32)) -> Option<Rc<crate::display::DisplayList>> {
+    pub(crate) fn list(&mut self, px: &bare_html::dom::Pixels, size: (u32, u32), room: (f32, f32)) -> Option<Rc<crate::display::DisplayList>> {
         let text = px.text()?;
-        let key = (px.addr(), w, h, [room.0.to_bits(), room.1.to_bits()]);
+        let key = key(px, size, room);
         if let Some((_, list)) = self.lists.get(&key) {
             return list.clone();
         }
         if self.lists.len() >= MAX_LISTS {
             self.lists.clear();
         }
-        let list = crate::svg::picture(text, (w, h), room).map(Rc::new);
-        self.lists.insert(key, (px.clone(), list.clone()));
+        let list = crate::svg::picture(text, size, room).map(Rc::new);
+        self.lists.insert(key, (px.id(), list.clone()));
         list
     }
+}
+
+/// `bitmap` at `w` by `h`, premultiplied, as `resize` makes it. `src`: the pixels of the picture (not read for a picture of shapes).
+fn smooth(bitmap: &Bitmap, src: Arc<[u32]>, (w, h): (u32, u32), room: (f32, f32)) -> Arc<[u32]> {
+    if let Some(mut px) = bitmap.2.at(w, h, room) {
+        px.iter_mut().for_each(|p| *p = pre(*p));
+        return px.into();
+    }
+    if src.len() != bitmap.0 as usize * bitmap.1 as usize {
+        return Arc::default();
+    }
+    resize(&src, (bitmap.0, bitmap.1), (w, h)).into()
+}
+
+/// `src` (`sw` by `sh`) at `dw` by `dh`, each pixel the one that `Canvas::draw_image` takes with `sharp`: the source pixel at the middle of it.
+fn pick(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Arc<[u32]> {
+    if src.len() != sw as usize * sh as usize {
+        return Arc::default();
+    }
+    let col = |x: u32| ((u64::from(x) * 2 + 1) * u64::from(sw) / (u64::from(dw) * 2)) as usize;
+    let mut out = Vec::with_capacity(dw as usize * dh as usize);
+    for y in 0..dh {
+        let sy = ((u64::from(y) * 2 + 1) * u64::from(sh) / (u64::from(dh) * 2)) as usize;
+        let row = &src[sy * sw as usize..(sy + 1) * sw as usize];
+        out.extend((0..dw).map(|x| pre(row[col(x)])));
+    }
+    out.into()
 }
 
 /// The properties of a kind of layer.
@@ -310,11 +426,14 @@ impl Canvas<'_> {
         let xs = if l.repeat.0 { (vis.x0, vis.x1) } else { (vis.x0.max(ox), vis.x1.min(ox + tw)) };
         let ys = if l.repeat.1 { (vis.y0, vis.y1) } else { (vis.y0.max(oy), vis.y1.min(oy + th)) };
         let own = l.tile == (l.bitmap.0, l.bitmap.1);
-        let whole = || l.bitmap.2.len() == l.bitmap.0 as usize * l.bitmap.1 as usize;
-        if vis.is_empty() || xs.0 >= xs.1 || ys.0 >= ys.1 || !(!own && l.bitmap.2.is_vector() || whole()) {
+        if vis.is_empty() || xs.0 >= xs.1 || ys.0 >= ys.1 {
             return;
         }
         let px = if own { l.bitmap.2.shared() } else { scaled.get(&l.bitmap, l.tile.0, l.tile.1) };
+        // A source that is not the size of the picture (a failed decode) draws nothing.
+        if px.len() != tw as usize * th as usize {
+            return;
+        }
         let w = self.width as usize;
         // The tile column of the first pixel; it goes up by one for each pixel and wraps.
         let tx0 = (xs.0 - ox).rem_euclid(tw) as usize;
@@ -335,14 +454,20 @@ impl Canvas<'_> {
     /// `scaled` keeps: a big picture at a new size on each frame makes no copy.
     fn draw_part(&mut self, r: IRect, vis: IRect, l: &Layer, p: Part, scaled: &mut Scaled) {
         let size = (l.bitmap.0, l.bitmap.1);
-        let shapes = l.bitmap.2.is_vector();
-        if vis.is_empty() || !shapes && l.bitmap.2.len() != size.0 as usize * size.1 as usize {
+        if vis.is_empty() {
             return;
         }
         let side = |s: u32, k: f64| (f64::from(s) / k).round().max(1.0) as u32;
+        let shapes = l.bitmap.2.is_vector();
         let to = (side(size.0, p.k[0]), side(size.1, p.k[1]));
         let from = if shapes { to } else { crate::resize::level_size(size, to) };
         let small = (shapes || from != size).then(|| scaled.get(&l.bitmap, from.0, from.1));
+        // The halved picture, or the picture itself: a source that is not the size of the picture (a failed decode) draws nothing.
+        let whole = small.is_none().then(|| l.bitmap.2.shared());
+        let src: &[u32] = small.as_deref().or(whole.as_deref()).unwrap_or_default();
+        if src.len() != from.0 as usize * from.1 as usize {
+            return;
+        }
         let axis = |s: u32, all: u32, i: usize, place: (f32, f32), vis: (i32, i32)| {
             let part = f64::from(s) / f64::from(all);
             let from = p.from[i] * part;
@@ -351,7 +476,7 @@ impl Canvas<'_> {
         let by = self.by;
         let ax = axis(from.0, size.0, 0, (r.x0 as f32 + by.0, r.x1 as f32 + by.0), (vis.x0, vis.x1));
         let ay = axis(from.1, size.1, 1, (r.y0 as f32 + by.1, r.y1 as f32 + by.1), (vis.y0, vis.y1));
-        let (src, color, w) = (small.as_deref().unwrap_or(&l.bitmap.2[..]), premul(l.color), self.width as usize);
+        let (color, w) = (premul(l.color), self.width as usize);
         let rows = self.pixels[vis.y0 as usize * w..vis.y1 as usize * w].chunks_exact_mut(w).map(|row| &mut row[vis.x0 as usize..vis.x1 as usize]);
         let pre = |q| if small.is_some() { q } else { pre(q) };
         for (two, row) in ay.rows(src, from.0 as usize).zip(rows) {

@@ -47,6 +47,7 @@ use crate::browser_scoped::*;
 use bare_js_api::{Args, Local, Type};
 use crate::browser_dom::{next_in};
 use bare_html::dom::{Document, NodeData, NodeId, Ns};
+use bare_html::doctype::Mode;
 use bare_html::tree::{FragmentError, FragmentLimits, parse_fragment};
 
 type V<E: Eng> = R<E, E::Raw>;
@@ -304,7 +305,7 @@ fn replace<E: Eng>(d: &Dom<E>, it: &mut E::Vm, html: &str, n: NodeId, in_frag: b
     let scripting = !(tpl_ctx || d.doc.borrow().in_template_content(c0));
     // The contents of a template hang one level below it.
     let base = d.depth_of(it, n)? + (all && tpl_ctx) as usize;
-    let lim = FragmentLimits { max_depth: d.lim.max_tree_depth.saturating_sub(base) };
+    let lim = FragmentLimits { max_depth: d.lim.max_tree_depth.saturating_sub(base), quirks: d.doc.borrow().mode() == Mode::Quirks };
     // The parse is native code that cannot be stopped from outside: the input is charged first, and each token's nodes as they are made.
     it.charge_o(html.len() as u64 / 16 + 1)?;
     let mut stop = None;

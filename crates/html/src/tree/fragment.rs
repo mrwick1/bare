@@ -43,6 +43,8 @@ use crate::tokenizer::{Mark, Tokens};
 pub struct FragmentLimits {
     /// How many elements may be open at once, and so the depth of the fragment.
     pub max_depth: usize,
+    /// The page of the context element is in quirks mode.
+    pub quirks: bool,
 }
 
 /// Why a fragment was not parsed.
@@ -94,6 +96,7 @@ pub fn parse_fragment(
         return Err(FragmentError::Unsupported(why));
     }
     let mut b = Builder::new();
+    b.quirks = lim.quirks;
     let root = b.insert_element("html", &[], true);
     b.mode = Mode::InBody;
     // "Reset the insertion mode appropriately" with the context element. A template context is "in template". The table modes reuse the template
@@ -167,7 +170,7 @@ mod tests {
     use super::*;
     use crate::dom::NodeData;
 
-    const BIG: FragmentLimits = FragmentLimits { max_depth: 64 };
+    const BIG: FragmentLimits = FragmentLimits { max_depth: 64, quirks: false };
 
     fn parse(input: &str, context: &str) -> Result<Fragment, FragmentError> {
         parse_fragment(input, context, Ns::Html, false, true, &BIG, &mut |_| true)

@@ -357,6 +357,8 @@ mod browser_shadow_event_tests;
 #[cfg(test)]
 mod browser_fragment_tests;
 #[cfg(test)]
+mod browser_fragment_quirks_tests;
+#[cfg(test)]
 mod browser_tests;
 #[cfg(test)]
 mod browser_new_tests;
@@ -639,6 +641,8 @@ mod browser_img_added_tests;
 mod browser_base_tests;
 #[cfg(test)]
 mod images_blob_url_tests;
+#[cfg(test)]
+mod images_lazy_tests;
 #[cfg(test)]
 mod browser_media_tests;
 #[cfg(test)]

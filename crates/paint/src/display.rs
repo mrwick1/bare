@@ -378,9 +378,9 @@ impl DisplayList {
     }
 }
 
-/// The fragments for paint on a page where a box starts its content on a whole pixel, as in Chrome: a box with paint containment, and a
-/// box that a transform moves by a part of a pixel. The fraction of the place of the box goes away, and the move goes to the nearest pixel:
-/// `Item::PushSlide` has the rest of it. `None`: no fragment moves.
+/// The fragments for paint on a page where a box moves to whole pixels, as in Chrome. A box with paint containment: the fraction of its place
+/// goes away. A box that a transform moves by a part of a pixel: the move goes to the nearest pixel, and `Item::PushSlide` has the rest of it.
+/// The place of the box before the move keeps its fraction. `None`: no fragment moves.
 #[cold]
 fn whole_places(styles: &Styles, layout: &Layout, contained: bool) -> Option<Vec<Fragment>> {
     let mut out: Option<Vec<Fragment>> = None;
@@ -388,13 +388,15 @@ fn whole_places(styles: &Styles, layout: &Layout, contained: bool) -> Option<Vec
     for (i, f) in layout.fragments.iter().enumerate() {
         let slide = slides.next_if(|s| s.frag as usize == i);
         let cuts = || contained && f.kind == FragmentKind::Box && styles.style(f.node).is_some_and(|s| s.has(groups::LAYOUT) && s.get(Property::Display) != Value::Keyword(Keyword::Inline) && bare_layout::columns::cuts(styles, s));
-        if slide.is_none() && !cuts() {
+        let cuts = cuts();
+        if slide.is_none() && !cuts {
             continue;
         }
         let (x, y) = slide.map_or((0.0, 0.0), |s| (s.dx, s.dy));
         // A box inside another one has moved with it.
         let at = out.as_ref().map_or(f.rect, |o| o[i].rect);
-        let (dx, dy) = ((at.x - x).round() + (x + 0.5).floor() - at.x, (at.y - y).round() + (y + 0.5).floor() - at.y);
+        let to = |at: f32, by: f32| if cuts { (at - by).round() - (at - by) } else { 0.0 } + (by + 0.5).floor() - by;
+        let (dx, dy) = (to(at.x, x), to(at.y, y));
         if (dx, dy) != (0.0, 0.0) {
             for g in &mut out.get_or_insert_with(|| layout.fragments.clone())[i..f.end as usize] {
                 g.rect.x += dx;
@@ -2215,7 +2217,11 @@ impl<'a> Builder<'a> {
         }
         color = self.ink.unwrap_or(color);
         let len = self.list.text.len() - at;
-        let baseline = snap(f.rect.y + m.ascent);
+        let mut top = f.rect.y;
+        if top.fract() != 0.0 && self.tree.box_parent(f.node).is_some_and(|p| self.tree.kind(p) == Kind::Inline) {
+            top += bare_layout::inline::snap_raised(&self.tree, f.node);
+        }
+        let baseline = snap(top + m.ascent);
         let (x0, x1) = (f.rect.x, f.rect.x + f.rect.w);
         let outside = baseline as f32 - m.ascent >= self.view.y1 as f32
             || (baseline as f32 + m.descent) <= 0.0
