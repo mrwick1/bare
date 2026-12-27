@@ -10,6 +10,7 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 fn alone() -> std::sync::MutexGuard<'static, ()> {
     let g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(Pixels::kept_bytes(), 0, "an earlier test left pixels");
+    super::kept().frame = u64::MAX;
     g
 }
 
@@ -60,11 +61,13 @@ fn the_pixels_read_longest_ago_go_first() {
     // Two fit, three do not.
     a.0.shared();
     b.0.shared();
+    Pixels::next_frame();
     a.0.shared();
     c.0.shared();
     assert_eq!((a.0.is_ready(), b.0.is_ready(), c.0.is_ready()), (true, false, true));
     assert!(Pixels::kept_bytes() <= KEPT);
     // `b` was the one that went: it decodes again, and then `a` is the oldest.
+    Pixels::next_frame();
     b.0.shared();
     assert_eq!((a.0.is_ready(), b.0.is_ready(), c.0.is_ready()), (false, true, true));
     assert_eq!((a.1.load(Ordering::Relaxed), b.1.load(Ordering::Relaxed), c.1.load(Ordering::Relaxed)), (1, 2, 1));
@@ -168,4 +171,28 @@ fn a_read_does_not_put_pixels_in_the_list_or_push_others_out() {
     let again = a.0.read();
     assert_eq!((again[0], a.1.load(Ordering::Relaxed)), (1, 1));
     a.0.release();
+}
+
+#[test]
+fn a_cycle_of_reads_keeps_the_pixels_that_the_frame_read_and_never_grows() {
+    let _g = alone();
+    // Three pictures that do not fit together: two fit. Frame after frame reads all three in turn (a page of photos).
+    let words = KEPT / 4 / 3 + 1;
+    let all = [picture(words, 1), picture(words, 2), picture(words, 3)];
+    for _ in 0..4 {
+        Pixels::next_frame();
+        for (px, _) in &all {
+            assert_eq!(px.shared()[0], all.iter().position(|(q, _)| q.addr() == px.addr()).unwrap() as u32 + 1);
+            assert!(Pixels::kept_bytes() <= KEPT);
+        }
+    }
+    // The first two stay and are read from the list. The third decodes at each frame: 4 frames.
+    let n: Vec<usize> = all.iter().map(|(_, m)| m.load(Ordering::Relaxed)).collect();
+    assert_eq!(n, [1, 1, 4]);
+    // The page scrolls: the next frame reads only the third. It takes the room of what the frame did not read.
+    Pixels::next_frame();
+    all[2].0.shared();
+    all[2].0.shared();
+    assert_eq!(all[2].1.load(Ordering::Relaxed), 5);
+    assert!(all[2].0.is_ready());
 }

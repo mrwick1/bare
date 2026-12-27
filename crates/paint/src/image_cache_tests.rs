@@ -44,8 +44,9 @@ fn plain(w: u32, h: u32) -> Bitmap {
     (w, h, source(w, h).into())
 }
 
-/// `Canvas::draw_image` as it was before the painter kept the pictures at the drawn size (what main had): the source is read at each call, and
-/// the box of a smaller picture is made with `resize` at each call.
+/// `Canvas::draw_image` as it was before the painter kept the pictures at the drawn size (what main has): the source is read at each call. The
+/// box of a picture that is much smaller is made with `resize` at each call. A box that is smaller by less than half reads the source with
+/// `Axis::drawn`, whose weights depend on the place of the box on the canvas.
 pub(crate) fn main_draw(c: &mut Canvas, r: IRect, clip: IRect, (bitmap, sharp): &(Bitmap, bool)) {
     let (sw, sh, px) = bitmap;
     let vis = r.intersect(clip).intersect(c.bounds());
@@ -76,7 +77,8 @@ pub(crate) fn main_draw(c: &mut Canvas, r: IRect, clip: IRect, (bitmap, sharp): 
             }
         }
     } else {
-        let (ax, ay) = (resize::Axis::new(*sw, dw, x0, x1), resize::Axis::new(*sh, dh, y0, y1));
+        let whole = |s: u32| (0.0, f64::from(s));
+        let (ax, ay) = (resize::Axis::drawn(*sw, whole(*sw), (r.x0, r.x1), (vis.x0, vis.x1), true), resize::Axis::drawn(*sh, whole(*sh), (r.y0, r.y1), (vis.y0, vis.y1), false));
         for (two, row) in ay.rows(&px, *sw as usize).zip(rows) {
             lay(row, ax.row(two, resize::pre));
         }
@@ -202,7 +204,7 @@ fn a_picture_whose_pixels_are_not_its_size_draws_nothing() {
 #[test]
 fn a_background_gives_the_same_pixels_from_a_file_and_lets_the_source_go() {
     let _one = alone();
-    let layer = |bitmap: Bitmap, tile: (u32, u32), color: u32| Layer { bitmap, tile, origin: (3, -2), repeat: (true, true), color };
+    let layer = |bitmap: Bitmap, tile: (u32, u32), color: u32| Layer { bitmap, tile, origin: (3, -2), repeat: (true, true), color, part: None };
     for tile in [(20, 15), (200, 150), (37, 11), (400, 300)] {
         for color in [0, 0xff10_2030] {
             let (mut want, mut got) = (backdrop(100, 100), backdrop(100, 100));
@@ -246,4 +248,33 @@ fn a_picture_of_shapes_is_drawn_at_its_size_and_never_read_whole() {
     }
     // One drawing at the drawn size, kept for the frames after it. The picture is never made at its own size.
     assert_eq!(*sizes.lock().unwrap(), [(40, 30)]);
+}
+
+#[test]
+fn a_box_at_any_place_gives_the_pixels_of_main_also_after_it_moved() {
+    let _one = alone();
+    // The weights of a box smaller by less than half depend on its place on the canvas (tiles of 254 pixels, runs of 127): the canvas is wider
+    // than a tile, and one picture moves over it frame after frame with one `Scaled`.
+    let (sw, sh) = (600, 300);
+    for ((dw, dh), sharp) in [((400, 250), false), ((599, 299), false), ((401, 151), false), ((400, 250), true), ((120, 60), false), ((120, 60), true)] {
+        let ((bitmap, _), mut scaled) = (file(sw, sh), Scaled::default());
+        let item = (bitmap, sharp);
+        let clip = rect(0, 0, 700, 400);
+        let mut places = vec![(0, 0), (1, 1), (-37, 5), (126, 127), (127, 128), (253, 3), (254, 255), (255, 0), (300, 100), (-250, -100), (400, 190)];
+        places.extend((0..30).map(|i| (i * 17 - 40, i * 9)));
+        for (x, y) in places {
+            let r = rect(x, y, dw, dh);
+            let (mut want, mut got) = (backdrop(700, 400), backdrop(700, 400));
+            main_draw(&mut want, r, clip, &(plain(sw, sh), sharp));
+            got.draw_image(r, clip, &item, &mut scaled);
+            assert!(want.pixels == got.pixels, "{dw}x{dh} sharp {sharp} at {x},{y}");
+            // A clip that cuts the box in a place that is not a tile edge.
+            let cut = rect(x + 5, y + 3, dw / 2 + 1, dh / 2 + 1);
+            let (mut want, mut got) = (backdrop(700, 400), backdrop(700, 400));
+            main_draw(&mut want, r, cut, &(plain(sw, sh), sharp));
+            got.draw_image(r, cut, &item, &mut scaled);
+            assert!(want.pixels == got.pixels, "{dw}x{dh} sharp {sharp} at {x},{y} cut");
+        }
+        item.0.2.release();
+    }
 }

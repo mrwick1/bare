@@ -193,6 +193,7 @@ impl Painter {
         let Painter { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, scale } = self;
         let s = scale.0;
         scaled.next_frame();
+        bare_html::dom::Pixels::next_frame();
         canvas.pixels.fill(list.background);
         clips.clear();
         layers.clear();

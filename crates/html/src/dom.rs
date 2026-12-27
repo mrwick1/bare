@@ -629,10 +629,12 @@ struct Kept {
     /// Bytes that decodes at a load have reserved (`Pixels::reserve`) and that no list entry holds yet.
     pending: usize,
     clock: u64,
+    /// The `clock` when the frame that paints now began: the pixels read since then stay (`u64::MAX`: no frame began, nothing stays).
+    frame: u64,
     list: Vec<(usize, u64, std::sync::Arc<[u32]>)>,
 }
 
-static KEPT_PIXELS: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept { bytes: 0, pending: 0, clock: 0, list: Vec::new() });
+static KEPT_PIXELS: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept { bytes: 0, pending: 0, clock: 0, frame: u64::MAX, list: Vec::new() });
 
 fn kept() -> std::sync::MutexGuard<'static, Kept> {
     KEPT_PIXELS.lock().unwrap_or_else(|e| e.into_inner())
@@ -652,14 +654,16 @@ impl Kept {
         }
     }
 
-    /// Keep `px` for `owner`. The pixels that were read longest ago go first, when `evict`; without it a full list keeps what it has.
+    /// Keep `px` for `owner`. The pixels that were read longest ago go first, when `evict`; without it a full list keeps what it has. Pixels
+    /// that the frame read stay: a cycle of reads that is larger than the list then hits for what fits, and does not miss for all of it.
     fn put(&mut self, owner: usize, px: &std::sync::Arc<[u32]>, evict: bool) {
         let n = px.len() * 4;
         if n > KEPT || self.list.iter().any(|e| e.0 == owner) {
             return;
         }
         while self.bytes + self.pending + n > KEPT {
-            let Some(i) = self.list.iter().enumerate().min_by_key(|(_, e)| e.1).map(|(i, _)| i).filter(|_| evict) else { return };
+            let old = self.list.iter().enumerate().filter(|(_, e)| e.1 <= self.frame);
+            let Some(i) = old.min_by_key(|(_, e)| e.1).map(|(i, _)| i).filter(|_| evict) else { return };
             self.bytes -= self.list.swap_remove(i).2.len() * 4;
         }
         self.clock += 1;
@@ -792,6 +796,12 @@ impl Pixels {
     /// Were the pixels made already (and kept, for a picture kept as its file)?
     pub fn is_ready(&self) -> bool {
         if self.0.file.is_some() { kept().list.iter().any(|e| e.0 == self.addr()) } else { self.0.px.get().is_some() }
+    }
+
+    /// A frame of the painter begins. The pixels that it reads stay in the list until the next frame begins.
+    pub fn next_frame() {
+        let mut k = kept();
+        k.frame = k.clock;
     }
 
     /// The bytes of decoded pixels that all pictures kept as their file hold now.
