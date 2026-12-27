@@ -180,12 +180,15 @@ enum Url {
     Gate(&'static str),
 }
 
-/// The base URL: the loader's (it follows `<base>`), else the document URL.
+/// The base URL of the document. A document with no http(s) URL (`about:blank`, a file) has the one of the loader.
 pub(crate) fn base<E: Eng>(d: &Dom<E>) -> Option<Rec> {
-    match d.scripts.base.borrow().as_deref().filter(|b| !b.is_empty()) {
-        Some(b) => parse(b, None).ok(),
-        None => d.cur_rec().ok(),
+    let base = d.base_rec().ok()?;
+    if base.is_alt()
+        && let Some(b) = d.scripts.base.borrow().as_deref().filter(|b| !b.is_empty())
+    {
+        return parse(b, None).ok();
     }
+    Some(base)
 }
 
 /// The `href` attribute of `n` and what it parses to; `None` without the attribute.

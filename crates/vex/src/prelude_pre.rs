@@ -68,6 +68,8 @@ pub(crate) const PRE: &[(&str, Pd)] = &[
     ("bind", Native(crate::builtins::bind_callback, 2, "bind")),
     ("arraySpecies", Native(crate::bi_array::prelude_species, 2, "arraySpecies")),
     ("arrayPut", Native(crate::bi_array::prelude_array_put, 3, "arrayPut")),
+    ("needGroups", Func("needGroups")),
+    ("groupOf", Native(crate::bi_collections::prelude_group_of, 2, "groupOf")),
     ("arrayString", Native(crate::bi_array::prelude_array_string, 1, "arrayString")),
 ];
 

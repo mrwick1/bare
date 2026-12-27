@@ -31,7 +31,7 @@
 //!
 //! **Weak ones.** The slot holds a [`WeakTab`] (an ephemeron table keyed by address). The collector keeps a value only while its key is
 //! alive (`gc.rs`). Only an object is a key: a symbol is a leaf cell, and the collector would never release a value that waits for one.
-use crate::lazy::{Ent, m};
+use crate::lazy::{Ent, m, script};
 use crate::builtins::{NativeFn, arg};
 use crate::bi_symbol::{ITERATOR, SPECIES, TO_STRING_TAG};
 use crate::cell::Layout;
@@ -591,6 +591,24 @@ fn weakset_ctor(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
 
 // ---- Map ----
 
+/// For `Map.groupBy` in `prelude.js`: a new `Map` with no arguments, else the array at a key of the `Map`, made when it is not there.
+pub(crate) fn prelude_group_of(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
+    if args.is_empty() {
+        let t = Tab::new(&mut rt.heap, 3, MIN_CAP);
+        let proto = rt.colls().protos[0];
+        return Ok(rt.new_coll_at(K_MAP, t.c.value(), proto).value());
+    }
+    let (o, t) = rt.this_tab(args[0], K_MAP, "Map.groupBy")?;
+    let k = norm(arg(args, 1));
+    let h = rt.coll_hash(k);
+    if let Some(at) = rt.tab_find(t, k, h) {
+        return Ok(t.c.get(at + 1));
+    }
+    let list = rt.new_array(&[]);
+    rt.tab_set(o, t, k, list);
+    Ok(list)
+}
+
 fn map_get(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let (_, t) = rt.this_tab(this, K_MAP, "Map.prototype.get")?;
     let k = norm(arg(args, 0));
@@ -851,6 +869,8 @@ impl Realm {
             self.method(o, n, len, f);
             cells.push(self.get_named(o.value(), n).expect("method"));
         }
+        static MAP_STATICS: &[Ent] = &[script("groupBy", "map_groupBy")];
+        self.lazy_table(mc, MAP_STATICS);
         static MAP_PROTO: &[Ent] =
             &[m("get", 1, map_get), m("has", 1, map_has), m("delete", 1, map_delete), m("clear", 0, map_clear), m("forEach", 1, map_for_each), m("keys", 0, map_keys), m("values", 0, map_values)];
         static SET_PROTO: &[Ent] = &[m("has", 1, set_has), m("delete", 1, set_delete), m("clear", 0, set_clear), m("forEach", 1, set_for_each), m("entries", 0, set_entries)];

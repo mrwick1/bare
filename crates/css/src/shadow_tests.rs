@@ -8,7 +8,7 @@ use bare_html::tree::parse;
 
 const VIEW: (f32, f32) = (1000.0, 500.0);
 
-fn find(doc: &Document, id: &str) -> NodeId {
+pub(crate) fn find(doc: &Document, id: &str) -> NodeId {
     let mut stack = vec![doc.root()];
     while let Some(n) = stack.pop() {
         if doc.attr(n, Atom::ID) == Some(id) {
@@ -30,7 +30,7 @@ fn copy(doc: &mut Document, frag: &Document, from: NodeId, to: NodeId) {
 
 /// A page whose host `#h` has the light children `light` and a shadow tree of `shadow`. `doc_css` is the sheet of the document and
 /// `shadow_css` the one of the shadow tree. Gives the document and its styles.
-fn page(light: &str, shadow: &str, doc_css: &str, shadow_css: &str) -> (Document, Styles) {
+pub(crate) fn page(light: &str, shadow: &str, doc_css: &str, shadow_css: &str) -> (Document, Styles) {
     let mut doc = parse(&format!("<body><x-a id=h>{light}</x-a><p id=out>out</p></body>"));
     let host = find(&doc, "h");
     let root = doc.attach_shadow(host, true);

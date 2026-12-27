@@ -866,6 +866,8 @@ pub struct Dom<E: Eng = New> {
     pub(crate) media: crate::browser_media::Media<E>,
     /// `Image`, `decode()` and the picture requests of scripts (`browser_img.rs`).
     pub(crate) img: crate::browser_img::Img<E>,
+    /// The face set that `document.fonts` shows, shared with the page that loads the faces (`browser_fonts.rs`, `fonts_link.rs`).
+    pub(crate) fonts: crate::browser_fonts::FontsDom,
     /// `HTMLBodyElement`, `HTMLFrameSetElement` and `ErrorEvent` (`browser_handlers.rs`).
     pub(crate) hh: crate::browser_handlers::Hh<E>,
     /// Constraint validation, `labels` and `form.reset()` (`browser_controls.rs`).
@@ -2170,6 +2172,7 @@ impl<E: Eng> Browser<E> {
             els: Default::default(),
             media: Default::default(),
             img: Default::default(),
+            fonts: Default::default(),
             hh: Default::default(),
             ctl: Default::default(),
             ce: Default::default(),
