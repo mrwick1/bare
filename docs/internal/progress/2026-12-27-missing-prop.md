@@ -116,6 +116,8 @@ Not built because it touches the inline fast path in `interp.rs` and the epoch r
 
 The helpers that define names late (`browser_basics`, `browser_cssom`, `browser_svg`, `browser_sw`, `define_window`, `browser_shims`, `browser_html`, `browser_fonts`) put them only on the window, the document, a shadow root or an element prototype. All of these still ask. A page read 256 such names first on each of 25 kinds of object (window, document, elements, shadow root, text, `navigator`, `location`, events, constructors, plain objects), in 4 orders. The old and the new build gave the same `typeof` and `in` for each, and the same `toString` tag.
 
+After the merge with main (7cd6d57b): 38 tests of `bare-vex` (`api_host`, `realm`) and 153 of `bare` (names, handlers, SVG, CSSOM, iframe, worker) pass.
+
 ## Not tested
 
 - No Miri run: no `unsafe` code changed.
