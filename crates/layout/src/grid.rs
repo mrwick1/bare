@@ -878,9 +878,14 @@ fn size_tracks(defs: &[Def], lead: &[f32], items: &[Item], a: usize, mode: Mode,
         let free = space - size.iter().sum::<f32>() - gutters;
         let autos: Vec<usize> = (0..n).filter(|&t| defs[t].max == Size::Auto).collect();
         if free > 0.0 && !autos.is_empty() {
-            let share = free / autos.len() as f32;
+            // The cut goes on to the next track here too.
+            let share = f64::from(free) / autos.len() as f64;
+            let mut left = 0.0f64;
             for t in autos {
-                size[t] += share;
+                let want = share + left;
+                let cut = (want * 64.0 + 0.002).floor() / 64.0;
+                left = (want - cut).max(0.0);
+                size[t] += cut as f32;
             }
         }
     }

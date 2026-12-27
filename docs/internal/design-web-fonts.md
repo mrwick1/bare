@@ -2,6 +2,8 @@
 
 Status: approved (2026-12-26), with full text shaping (S2). The method is chosen: `harfrust` and a table path for Latin ([progress/2026-12-26-font-shaping-method.md](progress/2026-12-26-font-shaping-method.md)). The owner asked for the method with the lowest memory and the best performance. Beta reports OFS-61, OFS-71 and OFS-140 asked for this.
 
+Build status (2026-12-27): steps 1 to 4 are on main. Steps 5 and 6 are built on branch `feat/document-fonts`. Step 5 (`document.fonts` and `FontFace`) is in [progress/2026-12-27-document-fonts.md](progress/2026-12-27-document-fonts.md). Step 6 changed `decisions.md` (Malayalam is shaped with `harfrust`) and `rendering.md`. The offstage skill text is not in this repository and is not changed here.
+
 This design changes the "Fonts" decision in [decisions.md](decisions.md#fonts). That decision says: there is no `@font-face`, and `getComputedStyle(x).fontFamily` gives a generic family only. On 2026-12-27 the owner also ended the rule "no system font is read": see [Installed fonts](#installed-fonts).
 
 ## Scope

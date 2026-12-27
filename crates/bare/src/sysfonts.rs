@@ -87,7 +87,7 @@ fn open(found: &Found) -> Answer {
             sheet: 0,
         };
         let tables = Arc::new(FaceTables::installed(bytes, found.index, &[], &[]).ok()?);
-        Some(Arc::new(Installed { face: WebFace { face, state: State::Installed(bytes, found.index) }, tables }))
+        Some(Arc::new(Installed { face: WebFace { face, state: State::Installed(bytes, found.index), member: true }, tables }))
     })
     .ok()
     .flatten()

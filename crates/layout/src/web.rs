@@ -405,6 +405,30 @@ impl Registry {
         }
     }
 
+    /// The face set that layout reads now.
+    pub fn faces(&self) -> Rc<FontSet> {
+        self.set.borrow().clone()
+    }
+
+    /// Change the face set in place: a state of a face, a script face that joins. The instances stay (the numbers of the faces
+    /// do not move). The chains are made again only when the version moved: a kept display list holds the numbers of the chains. A caller that moves the numbers gives a new set with `set_faces` and `reset`.
+    pub fn edit<R>(&self, f: impl FnOnce(&mut FontSet) -> R) -> R {
+        let before = self.set.borrow().version;
+        let r = f(Rc::make_mut(&mut self.set.borrow_mut()));
+        let empty = self.set.borrow().is_empty();
+        if self.set.borrow().version != before {
+            self.chains.borrow_mut().clear();
+            self.chain_ix.borrow_mut().clear();
+        }
+        let me = self as *const Registry;
+        CURRENT.with_borrow(|c| {
+            if c.as_deref().is_some_and(|c| std::ptr::eq(c, me)) {
+                set_active(SYSTEM.get().is_some() || !empty);
+            }
+        });
+        r
+    }
+
     /// The tables that the loader made for the default instance of face `face`.
     pub fn set_base(&self, face: u16, tables: Arc<FaceTables>) {
         self.base.borrow_mut().insert(face, tables);

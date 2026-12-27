@@ -1047,6 +1047,26 @@ impl<E: Eng> Dom<E> {
         self.computed.cache.borrow().as_ref().map(|b| b.rules.clone())
     }
 
+    /// The rules as the sheets are now: the rule set is built when the cache is not current (the cascade of the root element builds it).
+    pub(crate) fn font_rules_now(&self, it: &mut E::Vm) -> R<E, Option<Rc<RuleSet>>> {
+        let vp = self.plat.s.borrow().viewport;
+        let current = {
+            let doc = self.doc.borrow();
+            let stamp = (doc.revision(), doc.text_revision(), doc.len(), self.computed.sheet_gen.get());
+            self.computed.cache.borrow().as_ref().is_some_and(|b| b.vp == vp && b.stamp == stamp)
+        };
+        if !current {
+            let root = {
+                let doc = self.doc.borrow();
+                doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }))
+            };
+            if let Some(root) = root {
+                self.cascade_lazy(it, root)?;
+            }
+        }
+        Ok(self.font_rules())
+    }
+
     /// How many times the rule set was built. Styles from one build can be updated with the rules of the same build only.
     pub(crate) fn rule_builds(&self) -> u64 {
         self.computed.builds.get()

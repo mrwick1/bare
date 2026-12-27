@@ -23,6 +23,8 @@ mod button_width_tests;
 #[cfg(test)]
 mod select_room_tests;
 #[cfg(test)]
+mod shared_space_tests;
+#[cfg(test)]
 mod nowrap_atomic_tests;
 #[cfg(test)]
 mod static_place_tests;

@@ -325,7 +325,7 @@ pub fn wrap(text: &str, w: f32, m: &Metrics) -> Vec<Vline> {
 
 /// The room (top, right, bottom, left) between the padding of a `<select>` and its text. The arrow is at the right. `appearance: none` takes it away.
 pub fn around(style: &ComputedStyle) -> (f32, f32, f32, f32) {
-    if style.get(Property::Appearance) == Value::Keyword(Keyword::None) { (0.0, 0.0, 0.0, 0.0) } else { (1.0, 16.0, 1.0, 4.0) }
+    if style.get(Property::Appearance) == bare_css::values::Value::Keyword(Keyword::None) { (0.0, 0.0, 0.0, 0.0) } else { (1.0, 16.0, 1.0, 4.0) }
 }
 
 /// The size of the content box when `width` and `height` are `auto`: (width, height). `None` for a control that has no size

@@ -27,7 +27,7 @@ fn face(bytes: &'static [u8]) -> Option<Arc<Installed>> {
         return Some(i.clone());
     }
     let face = FontFace { family: "".into(), style: Style::Normal, weight: (400.0, 400.0), stretch: (100.0, 100.0), ranges: Box::new([(0, 0x10ffff)]), display: Display::Auto, ascent: None, descent: None, line_gap: None, size_adjust: 100.0, sources: Box::new([]), sheet: 0 };
-    let i = Arc::new(Installed { face: WebFace { face, state: State::Installed(bytes, 0) }, tables: Arc::new(FaceTables::installed(bytes, 0, &[], &[]).unwrap()) });
+    let i = Arc::new(Installed { face: WebFace { face, state: State::Installed(bytes, 0), member: true }, tables: Arc::new(FaceTables::installed(bytes, 0, &[], &[]).unwrap()) });
     all.push((key, i.clone()));
     Some(i)
 }

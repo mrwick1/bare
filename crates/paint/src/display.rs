@@ -742,7 +742,8 @@ impl<'a> Builder<'a> {
         }
         let f = self.frags[i];
         let style = self.tree.style(f.node);
-        let sc = i == 0 || self.stack(&f, style).is_some();
+        // A fixed box is always a stacking context: what is in it does not go up to a box that clips around it.
+        let sc = i == 0 || self.stack(&f, style).is_some() || style.get(Property::Position) == Value::Keyword(Keyword::Fixed);
         // `clip: rect()` with no area on an absolute or fixed box: nothing of the box paints (the hiding of screen reader text).
         if i > 0 && matches!(style.get(Property::Clip), Value::Keyword(Keyword::None)) && matches!(style.get(Property::Position), Value::Keyword(Keyword::Absolute | Keyword::Fixed)) {
             self.release(&mine);
