@@ -41,7 +41,7 @@ impl Fake {
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, self.n))
     }
     fn v6(&self) -> IpAddr {
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, self.n.into()))
+        IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, self.n.into()))
     }
 }
 
@@ -53,12 +53,12 @@ fn qtype_of(q: &[u8]) -> u16 {
 /// The number of the addresses that no good server gives. A wrong or forged answer carries them. They must never come out of `lookup`.
 const POISON: u8 = 66;
 
-/// The good answer of fake number `n`: A gives 10.0.0.n (TTL 300), AAAA gives 2001:db8::n (TTL 120).
+/// The good answer of fake number `n`: A gives 10.0.0.n (TTL 300), AAAA gives ::ffff:127.0.0.n (TTL 120): every machine has a route to it.
 fn good(q: &[u8], n: u8) -> Vec<u8> {
     if qtype_of(q) == TYPE_A {
         reply(q, 0, &record(&[0xC0, 12], TYPE_A, 300, &[10, 0, 0, n]), 1)
     } else {
-        let ip = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, n.into());
+        let ip = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, n.into());
         reply(q, 0, &record(&[0xC0, 12], TYPE_AAAA, 120, &ip.octets()), 1)
     }
 }
