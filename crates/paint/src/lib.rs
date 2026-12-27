@@ -38,6 +38,7 @@ mod round;
 #[cfg(test)]
 mod round_tests;
 mod shadow;
+mod slide;
 mod smooth;
 mod stroke;
 #[cfg(test)]
@@ -205,7 +206,7 @@ impl Painter {
         clips.push(canvas.bounds());
         // The translation of what is drawn now: the scroll offsets of the page and of the containers around it.
         let off = view.map_or((0, 0), |v| (-((v.scroll.x * s).round() as i32), -((v.scroll.y * s).round() as i32)));
-        let mut st = State { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, view, scale: s, base: (0, 0) };
+        let mut st = State { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, view, scale: s, base: (0, 0), slide: (0.0, 0.0) };
         items(&mut st, canvas, &list.items, off);
         st.saved.shrink_to(KEPT_BACKDROP);
         st.row.clear();
@@ -253,22 +254,39 @@ struct State<'a, 'v> {
     scale: f32,
     /// Where the corner of the window is on the canvas: not (0, 0) in the bitmap of an effect.
     base: (i32, i32),
+    /// The part of a pixel that a transform moves the items by, in device pixels (`Item::PushSlide`).
+    slide: (f32, f32),
 }
 
 /// Draw `items` into `canvas`, moved by `off` device pixels. The items are in CSS pixels, and go to device pixels at `st.scale`. The
 /// first clip of `st` is the one of `canvas`. A turned box calls it again for its own bitmap.
 fn items(st: &mut State, canvas: &mut Canvas, list: &[Item], off: (i32, i32)) {
-    if st.scale == 1.0 { items_at::<false>(st, canvas, list, off) } else { items_at::<true>(st, canvas, list, off) }
+    if st.slide != (0.0, 0.0) {
+        items_at::<true, true>(st, canvas, list, off)
+    } else if st.scale == 1.0 {
+        items_at::<false, false>(st, canvas, list, off)
+    } else {
+        items_at::<true, false>(st, canvas, list, off)
+    }
 }
 
-/// `items`. With `SCALED` false the scale is the constant 1, so each map to device pixels folds away.
-fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32)) {
+/// `items`. With `SCALED` false the scale is the constant 1, so each map to device pixels folds away. `SLID`: `st.slide` is not zero.
+fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32)) {
     let (list, view, s) = (st.list, st.view, if SCALED { st.scale } else { 1.0 });
     let bounds = canvas.bounds();
     let mut spacing = (0.0, 0.0);
     let mut each = items.iter();
+    if SLID {
+        canvas.by = st.slide;
+    }
     while let Some(&item) = each.next() {
         let clip = *st.clips.last().expect("the first clip is the canvas");
+        let item = if SLID {
+            let Some(item) = slide::draw(st, canvas, item, each.as_slice().first(), off, clip) else { continue };
+            item
+        } else {
+            item
+        };
         let (tx, ty) = off;
         let at = |r: IRect| {
             let r = dev(r, s);
@@ -330,7 +348,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::PushRound(k) => {
                 // The pixels under the corners are kept; at `PopRound` the ones outside the curve get them back.
                 let sh = shape(k);
-                let r = sh.r.intersect(clip).intersect(bounds);
+                let r = round::reach(sh.r, canvas.by).intersect(clip).intersect(bounds);
                 st.rounds.push((r, sh, st.saved.len()));
                 for c in sh.corners(r) {
                     canvas.save(c, st.saved);
@@ -410,9 +428,25 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::PushTransform { r, at: k, len } => {
                 let body = &each.as_slice()[..len as usize];
                 each.nth(len as usize);
-                turned(st, canvas, body, r, list.mats[k as usize], off, clip, bounds);
+                // The bitmap of the box has whole pixels: the matrix takes the part of a pixel.
+                let (mut m, by) = (list.mats[k as usize], std::mem::take(&mut st.slide));
+                if SLID && !bare_css::transform::is_turn(m) && bare_css::transform::is_flat(&m) {
+                    (m[4], m[5]) = (m[4] + by.0 / s, m[5] + by.1 / s);
+                }
+                canvas.by = (0.0, 0.0);
+                turned(st, canvas, body, r, m, off, clip, bounds);
+                (st.slide, canvas.by) = (by, by);
             }
-            Item::PopTransform | Item::PopEffect => {}
+            Item::PushSlide { x, y, len } => {
+                let body = &each.as_slice()[..len as usize];
+                each.nth(len as usize);
+                let by = st.slide;
+                st.slide = (by.0 + x * s, by.1 + y * s);
+                canvas.by = st.slide;
+                crate::items(st, canvas, body, off);
+                (st.slide, canvas.by) = (by, by);
+            }
+            Item::PopTransform | Item::PopSlide | Item::PopEffect => {}
             Item::PushEffect { r, at: k, len } => {
                 let body = &each.as_slice()[..len as usize];
                 each.nth(len as usize);
@@ -482,7 +516,7 @@ fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_
             }
         }
     }
-    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px) };
+    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0) };
     st.clips.push(sub.bounds());
     items(st, &mut sub, body, (-r.x0, -r.y0));
     st.clips.pop();
