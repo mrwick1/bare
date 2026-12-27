@@ -44,6 +44,7 @@
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
 
+mod append;
 mod pseudo;
 #[cfg(test)]
 mod pseudo_tests;
@@ -501,6 +502,8 @@ pub struct Document {
     // The first node of the list of dead trees and free nodes that `reclaim` made (`next` links). `alloc` takes from here before it grows `nodes`.
     free_nodes: usize,
     // The `FREE` nodes among them: the number that `live_len` takes off the length of the arena.
+    grow: HashMap<u32, append::Grow, BuildHasherDefault<Fnv>>,
+    // The text nodes that `append_text_data` grows, by `NodeId::index`: the UTF-16 length and the room after the text. See `append.rs`. `reclaim` clears it.
     dead_text: usize,
     // Bytes of `text` that only a freed node used, and slots of `attrs` that only a freed element used. `reclaim` rebuilds the two lists when these are a part of them.
     dead_attrs: usize,
@@ -1068,6 +1071,7 @@ impl Document {
             sheet_list: RefCell::new(None),
             dead: None,
             free_nodes: 0,
+            grow: HashMap::default(),
             dead_text: 0,
             dead_attrs: 0,
             list_mark: 0,
@@ -1098,7 +1102,7 @@ impl Document {
     /// `style`, `title`, `role` and `tabindex` of an HTML element. A host that keeps a layout looks at the styles too: such a change moves a size only
     /// when the styles say so. Any other change of the tree, an attribute or a text moves it as `style_revision` does.
     pub fn layout_revision(&self) -> u64 {
-        self.revision - self.quiet + self.animations + self.pictures
+        self.revision - self.quiet - self.ui_revision + self.animations + self.pictures
     }
 
     /// Can layout read the attribute `name` of `el` only through the styles (never by itself, as it reads `width` of an `img`)? The list is short on
@@ -1159,6 +1163,15 @@ impl Document {
     pub fn touch(&mut self) {
         self.revision += 1;
         self.mark_full();
+    }
+
+    /// Like `touch`, for a state of the control `el` that the host keeps outside the tree and that no selector and no layout reads: the chosen
+    /// options of a select (a rule reads the `selected` attribute and the tree, and layout reads the text of a select only through `refit`). It
+    /// moves `revision` and `ui_revision`, as `set_ui` does, and logs a `Mark::Ui` for `el`: a host that keeps a frame or a layout keeps them.
+    pub fn touch_ui(&mut self, el: NodeId) {
+        self.revision += 1;
+        self.ui_revision += 1;
+        self.mark(Mark::Ui { el });
     }
 
     /// A number that moves at every edit of the text of a node that exists (`set_text`, text that joins a text node). With

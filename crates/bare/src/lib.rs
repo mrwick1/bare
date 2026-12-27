@@ -192,6 +192,8 @@ mod browser_frame_picture_tests;
 #[cfg(test)]
 mod browser_css_five_tests;
 #[cfg(test)]
+mod browser_select_change_tests;
+#[cfg(test)]
 mod browser_idtab_tests;
 mod browser_dataset;
 mod browser_sources;
@@ -610,6 +612,12 @@ mod images_blob_url_tests;
 mod browser_media_tests;
 #[cfg(test)]
 mod browser_chardata_ifaces_tests;
+#[cfg(test)]
+mod browser_chardata_append_tests;
+#[cfg(test)]
+mod browser_table_edges_tests;
+#[cfg(test)]
+mod browser_range_text_tests;
 #[cfg(test)]
 mod browser_mse_source_tests;
 #[cfg(test)]
