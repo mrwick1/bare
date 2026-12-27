@@ -32,7 +32,9 @@
 //! square padding box of a rounded box that clips, not by its round corners. An inline box
 //! cut over two lines draws the borders of all four sides on each piece. `z-index` of an inline box does nothing.
 
+use crate::analytic::Seg;
 use crate::canvas::{IRect, Shape};
+use bare_css::path::Verb;
 use bare_css::rare::groups;
 use bare_css::cascade::{ComputedStyle, Styles};
 use bare_css::color::Color;
@@ -1162,7 +1164,7 @@ impl<'a> Builder<'a> {
                     if bg >> 24 != 0 && f.node != self.propagated {
                         match round {
                             Some(s) => {
-                                edge = edge_of(style);
+                                edge = self.edge_of(f, style);
                                 self.open_edge(line, s, edge);
                                 self.fill(line, edge.background(s), bg);
                             }
@@ -1177,6 +1179,12 @@ impl<'a> Builder<'a> {
         if let Some(c) = control {
             self.control(f, style, c);
         }
+    }
+
+    /// `Bleed` for a box with round corners and a background. Chrome does nothing for the box of an inline element.
+    #[inline(never)]
+    fn edge_of(&self, f: &Fragment, style: &ComputedStyle) -> Bleed {
+        if style.get(Property::Display) == Value::Keyword(Keyword::Inline) && self.tree.kind(f.node) == Kind::Inline { Bleed::Own } else { edge_of(style) }
     }
 
     /// `decor` of a box with a property that few elements use: a shadow, a picture, a mask, a border image.
@@ -1194,7 +1202,7 @@ impl<'a> Builder<'a> {
         }
         let own = f.node != self.propagated;
         let edge = match round {
-            Some(_) if own && !masked && (bg >> 24 != 0 || set.find(Property::BackgroundImage).is_some()) && set.find(Property::BorderImageSource).is_none() => match edge_of(style) {
+            Some(_) if own && !masked && (bg >> 24 != 0 || set.find(Property::BackgroundImage).is_some()) && set.find(Property::BorderImageSource).is_none() => match self.edge_of(f, style) {
                 // The background ends inside of the border.
                 Bleed::Shared if set.find(Property::BackgroundClip).is_some() => Bleed::Own,
                 e => e,
@@ -1539,14 +1547,16 @@ impl<'a> Builder<'a> {
         let (n, gap) = if gap_of(low + 1.0) <= 0.0 || (gap_of(low) - gap).abs() < (gap_of(low + 1.0) - gap).abs() { (low, gap_of(low)) } else { (low + 1.0, gap_of(low + 1.0)) };
         let v = self.view;
         let (vx0, vy0, vx1, vy1) = (v.x0 as f32 - w, v.y0 as f32 - w, v.x1 as f32 + w, v.y1 as f32 + w);
+        let mut path_of_dots = Vec::new();
+        // As in `dashes`: the step between two round dots is a little shorter.
+        let step = dash + gap - if dots { 0.01 } else { 0.0 };
         for k in 0..n as u32 {
-            let (a, z) = (k as f32 * (dash + gap), k as f32 * (dash + gap) + dash);
+            let (a, z) = (k as f32 * step, k as f32 * step + dash);
             let at = self.list.points.len() as u32;
             if dots {
                 let [x, y, ..] = sample(&path, a);
                 if x >= vx0 && x <= vx1 && y >= vy0 && y <= vy1 {
-                    self.list.points.push((x, y));
-                    self.push(line, Item::Stroke { at, n: 1, width: w, color });
+                    path_of_dots.extend([Verb::Move((x, y)), Verb::Line((x, y))]);
                 }
                 continue;
             }
@@ -1566,51 +1576,119 @@ impl<'a> Builder<'a> {
             let n = self.list.points.len() as u32 - at;
             self.push(line, Item::Poly { at, n, color, evenodd: false });
         }
+        if dots {
+            self.round_dots(line, &path_of_dots, w, color);
+        }
         true
     }
 
-    /// A `dashed` or `dotted` side. The dashes are as Chrome sizes them (`StrokeData::SetupPaintDashPathEffect`): a dash is
-    /// 3 times the width for a width under 3, and 2 times above (the gap starts as 2 and 1 times), a dot is the width and
-    /// so is the gap. Then the gap grows or shrinks a little so that a whole number of dashes fills the side, from end to end.
+    /// A `dashed` or `dotted` side, or a line of text (`line`), as Chrome draws it (`StyledStrokeData`, `EnforceDotsAtEndpoints`).
     fn dashes(&mut self, line: bool, r: IRect, horizontal: bool, width: i32, color: u32, dotted: bool) {
-        let len = if horizontal { r.x1 - r.x0 } else { r.y1 - r.y0 } as f32;
-        let w = width as f32;
+        let (start, len) = if horizontal { (r.x0, r.x1 - r.x0) } else { (r.y0, r.y1 - r.y0) };
+        let (lo, hi) = if horizontal { (self.view.x0, self.view.x1) } else { (self.view.y0, self.view.y1) };
+        if len <= 0 || r.intersect(self.view).is_empty() {
+            return;
+        }
+        let side = |a: i32, z: i32| if horizontal { IRect { x0: start + a, x1: start + z, ..r } } else { IRect { y0: start + a, y1: start + z, ..r } };
+        if dotted && width <= 3 {
+            // Square dots on whole pixels, one width apart. A border has a dot at each end, and the rest is put between them: the space that
+            // is left goes to the two ends.
+            let step = 2 * width;
+            let (mut at, end) = if line {
+                (0, len)
+            } else {
+                let more = i32::from(width == 3 && len % step == 0);
+                self.rect(line, side(0, (width + more).min(len)), color);
+                self.rect(line, side((len - width - more).max(0), len), color);
+                let first = match (width, len % step) {
+                    (1, 0) => 1,
+                    (1, _) => 2,
+                    (2, 0 | 1) => 3,
+                    (2, rest) => rest + 2,
+                    (_, 0) => 7,
+                    (_, 1 | 2) => 5,
+                    (_, 3) => 6,
+                    _ => 7,
+                };
+                (first, len - width)
+            };
+            at += ((lo - start - at) / step - 1).max(0) * step;
+            while at < end && start + at < hi {
+                if line || at + width <= end {
+                    self.rect(line, side(at, (at + width).min(end)), color);
+                }
+                at += step;
+            }
+            return;
+        }
+        let (long, w) = (len as f32, width as f32);
+        // A dash is 3 times the width for a width under 3, and 2 times above. The gap starts as 2 and 1 times.
         let (dash, gap) = match () {
             _ if dotted => (w, w),
             _ if width >= 3 => (2.0 * w, w),
             _ => (3.0 * w, 2.0 * w),
         };
-        // The number of dashes: the one before and the one after the size that fits, the gap nearer to the first wins.
-        let low = ((len + gap) / (dash + gap)).floor().max(1.0);
-        let gap_of = |n: f32| (len - n * dash) / (n - 1.0);
-        let (n, gap) = if low < 2.0 || len <= dash {
-            (1.0, 0.0)
-        } else if gap_of(low + 1.0) <= 0.0 || (gap_of(low) - gap).abs() < (gap_of(low + 1.0) - gap).abs() {
-            (low, gap_of(low))
+        if !dotted && long <= 2.0 * dash {
+            return self.rect(line, r, color);
+        }
+        let (n, dash, gap) = if dotted && long < 2.0 * w {
+            (1.0, dash, gap)
+        } else if long <= 2.0 * dash + gap {
+            // Two dashes with a smaller gap, or all of it smaller.
+            if dotted { (2.0, dash, long - 2.0 * dash) } else { (2.0, dash * long / (2.0 * dash + gap), gap * long / (2.0 * dash + gap)) }
         } else {
-            (low + 1.0, gap_of(low + 1.0))
+            // The gap grows or shrinks a little so that a whole number of dashes fills the side: the size nearer to the first wins.
+            let low = ((long + gap) / (dash + gap)).floor();
+            let gap_of = |n: f32| (long - n * dash) / (n - 1.0);
+            let n = if gap_of(low + 1.0) <= 0.0 || (gap_of(low) - gap).abs() < (gap_of(low + 1.0) - gap).abs() { low } else { low + 1.0 };
+            (n, dash, gap_of(n))
         };
-        let (dash, round) = if n == 1.0 && len <= dash { (len, false) } else { (dash, dotted && width >= 4) };
-        let (lo, hi) = if horizontal { (self.view.x0 as f32, self.view.x1 as f32) } else { (self.view.y0 as f32, self.view.y1 as f32) };
-        let start = if horizontal { r.x0 } else { r.y0 } as f32;
-        for k in 0..n as u32 {
-            let at = start + k as f32 * (dash + gap);
-            if at + dash < lo || at > hi {
-                continue;
+        // Chrome makes the step between two round dots this much shorter, so that the last one is not lost.
+        let step = dash + gap - if dotted { 0.01 } else { 0.0 };
+        let from = ((lo - start) as f32 / step - 2.0).max(0.0) as u32;
+        let shown = (from..n as u32).map(|k| k as f32 * step).take_while(|at| start as f32 + at <= hi as f32);
+        if dotted {
+            if len == 2 * width {
+                // No gap: one line with round ends.
+                let (a, z) = (start as f32 + w / 2.0, start as f32 + 1.5 * w);
+                let path = if horizontal { [(a, r.y0), (z, r.y0)].map(|(x, y)| (x, y as f32 + w / 2.0)) } else { [(r.x0, a), (r.x0, z)].map(|(x, y)| (x as f32 + w / 2.0, y)) };
+                return self.round_dots(line, &[Verb::Move(path[0]), Verb::Line(path[1])], w, color);
             }
-            // Chrome puts a dash on the pixel that holds its start, and the end on the pixel that holds its end.
-            let (a, z) = (at.floor() as i32, ((at + dash).floor() as i32).max(at.floor() as i32 + 1));
-            if round {
-                // The dot sits in the middle of the side.
-                let (cx, cy) = if horizontal { (at + dash / 2.0, (r.y0 + r.y1) as f32 / 2.0) } else { ((r.x0 + r.x1) as f32 / 2.0, at + dash / 2.0) };
-                let n = self.list.points.len() as u32;
-                self.list.points.push((cx, cy));
-                self.push(line, Item::Stroke { at: n, n: 1, width: w, color });
-            } else if horizontal {
-                self.rect(line, IRect { x0: a, x1: z, ..r }, color);
-            } else {
-                self.rect(line, IRect { y0: a, y1: z, ..r }, color);
-            }
+            let mid = if horizontal { (r.y0 + r.y1) as f32 / 2.0 } else { (r.x0 + r.x1) as f32 / 2.0 };
+            let path: Vec<Verb> = shown
+                .flat_map(|at| {
+                    let c = start as f32 + at + w / 2.0;
+                    let c = if horizontal { (c, mid) } else { (mid, c) };
+                    [Verb::Move(c), Verb::Line(c)]
+                })
+                .collect();
+            return self.round_dots(line, &path, w, color);
+        }
+        // One outline for all of them: a dash covers a part of the pixels at its ends.
+        let (c0, c1) = if horizontal { (r.y0 as f32, r.y1 as f32) } else { (r.x0 as f32, r.x1 as f32) };
+        let first = self.list.segs.len();
+        for at in shown {
+            let (a, z) = (start as f32 + at, start as f32 + at + dash);
+            let p = if horizontal { [(a, c0), (z, c0), (z, c1), (a, c1)] } else { [(c0, a), (c1, a), (c1, z), (c0, z)] };
+            self.list.segs.extend((0..4).map(|k| Seg::Line(p[k], p[(k + 1) % 4])));
+        }
+        self.filled(line, first, color, false);
+    }
+
+    /// Round dots: each is a line of no length in `path`, with round ends.
+    fn round_dots(&mut self, line: bool, path: &[Verb], width: f32, color: u32) {
+        let pen = crate::stroke::Pen { half: width / 2.0, cap: 1, join: 0, miter: 4.0 };
+        let segs = crate::svg::segs(&crate::stroke::outline(path, pen, 1.0), true);
+        let first = self.list.segs.len();
+        self.list.segs.extend_from_slice(&segs);
+        self.filled(line, first, color, path.len() == 2);
+    }
+
+    /// Fill the outline that the pieces from `first` on make.
+    fn filled(&mut self, line: bool, first: usize, color: u32, convex: bool) {
+        let n = (self.list.segs.len() - first) as u32;
+        if n > 0 {
+            self.push(line, Item::Path { at: first as u32, n, color, how: crate::svg::How::Fill { evenodd: false, convex, hull: false } });
         }
     }
 
@@ -2400,8 +2478,7 @@ impl Bleed {
     }
 }
 
-/// `Bleed` for a box with round corners and a background.
-#[inline(never)]
+/// `Bleed` for the colors and the lines of the borders.
 fn edge_of(style: &ComputedStyle) -> Bleed {
     use Property as P;
     let mut under = [0.0; 4];

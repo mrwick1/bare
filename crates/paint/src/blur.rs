@@ -39,21 +39,65 @@ fn window(sigma: f32) -> usize {
     (sigma * 3.0 * (2.0 * PI).sqrt() / 4.0 + 0.5).floor() as usize
 }
 
-fn channels(p: u32) -> [u32; 4] {
-    p.to_le_bytes().map(u32::from)
+/// Rows that go through the sums together: with 4 lanes of 32 bits, the sums of the four channels are 12 vectors of a 16-register file.
+const LANES: usize = 4;
+/// One number for each row of a band.
+type Plane = [u32; LANES];
+/// The four channels of one pixel of each row of a band.
+type Px = [Plane; 4];
+const CLEAR: Px = [[0; LANES]; 4];
+
+#[inline(always)]
+fn add(a: Plane, b: Plane) -> Plane {
+    [a[0].wrapping_add(b[0]), a[1].wrapping_add(b[1]), a[2].wrapping_add(b[2]), a[3].wrapping_add(b[3])]
+}
+
+#[inline(always)]
+fn sub(a: Plane, b: Plane) -> Plane {
+    [a[0].wrapping_sub(b[0]), a[1].wrapping_sub(b[1]), a[2].wrapping_sub(b[2]), a[3].wrapping_sub(b[3])]
+}
+
+/// The high half of the product with `part`: the byte that the sums give.
+#[inline(always)]
+fn high(a: Plane, part: u32) -> Plane {
+    let one = |x: u32| (u64::from(x) * u64::from(part) >> 32) as u8 as u32;
+    [one(a[0]), one(a[1]), one(a[2]), one(a[3])]
+}
+
+/// Channel `k` of each pixel.
+#[inline(always)]
+fn channel(p: Plane, k: u32) -> Plane {
+    [p[0] >> k & 255, p[1] >> k & 255, p[2] >> k & 255, p[3] >> k & 255]
+}
+
+/// The pixels of the four channels.
+#[inline(always)]
+fn pack(c: &Px) -> Plane {
+    let one = |l: usize| c[0][l] | c[1][l] << 8 | c[2][l] << 16 | c[3][l] << 24;
+    [one(0), one(1), one(2), one(3)]
 }
 
 /// Two or three running sums, one after the other.
 struct Sums {
     /// What each sum takes off again, one buffer after the other.
-    held: Vec<[u32; 4]>,
+    held: Vec<Px>,
     /// The end of each buffer in `held`.
     ends: [usize; 3],
     /// How far the blur reaches.
     border: usize,
     /// `2^32` over the number of pixels in a sum of sums.
-    part: u64,
+    part: u32,
     half: u32,
+}
+
+/// The sums of one band, and where each one is in its buffer.
+#[derive(Clone, Copy)]
+struct State {
+    s0: Px,
+    s1: Px,
+    s2: Px,
+    i: usize,
+    j: usize,
 }
 
 impl Sums {
@@ -65,60 +109,120 @@ impl Sums {
             let window = ((3 * window).div_ceil(2)).min(4104);
             ([window - 1, 2 * (window - 1), 2 * (window - 1)], window - 1, window * window)
         };
-        Sums { held: vec![[0; 4]; ends[2]], ends, border, part: ((1u64 << 32) as f64 / all as f64).round() as u64, half: (all as u32).div_ceil(2) }
+        Sums { held: vec![CLEAR; ends[2]], ends, border, part: ((1u64 << 32) as f64 / all as f64).round() as u32, half: (all as u32).div_ceil(2) }
     }
 
+    /// Blur the rows of `from` (`w` wide) in bands of `LANES`. A band writes its columns into `to` (`h` high), each as `LANES` pixels next to each other.
     fn pass(&mut self, from: &[u32], w: usize, to: &mut [u32], h: usize, edge: Edge) {
-        let [a, b, c] = self.ends;
-        let (border, half, part) = (self.border, self.half, self.part);
-        for (y, row) in from.chunks_exact(w).enumerate() {
-            if edge == Edge::Clear && row.iter().all(|&p| p == 0) {
-                (0..w).for_each(|x| to[x * h + y] = 0);
+        let none = if h % LANES == 0 { Vec::new() } else { vec![0; w] };
+        for y0 in (0..h).step_by(LANES) {
+            let n = LANES.min(h - y0);
+            // The lanes past the last row look at a clear row.
+            let rows: [&[u32]; LANES] = std::array::from_fn(|l| if l < n { &from[(y0 + l) * w..][..w] } else { &none[..] });
+            if edge == Edge::Clear && rows.iter().all(|r| r.iter().all(|&p| p == 0)) {
+                (0..w).for_each(|x| to[x * h + y0..][..n].fill(0));
                 continue;
             }
-            self.held.fill([0; 4]);
-            let (first, rest) = self.held.split_at_mut(a);
-            let (second, third) = rest.split_at_mut(b - a);
-            let (mut i, mut j) = (0, 0);
-            let (mut s0, mut s1, mut s2) = ([0u32; 4], [0u32; 4], [half; 4]);
-            let start = if edge == Edge::Clear { 0 } else { -(border as isize) };
-            for at in start..(w + border) as isize {
-                let p = channels(match edge {
-                    Edge::Clear => row.get(at as usize).copied().unwrap_or(0),
-                    Edge::Mirror => row[mirror(at, w)],
-                });
-                let (old0, old1) = (first[i], second[i]);
-                for k in 0..4 {
-                    s0[k] = s0[k].wrapping_add(p[k]);
-                    s1[k] = s1[k].wrapping_add(s0[k]);
-                }
-                let mut out = [0u8; 4];
-                if c > b {
-                    let old2 = third[j];
-                    for k in 0..4 {
-                        s2[k] = s2[k].wrapping_add(s1[k]);
-                        out[k] = (u64::from(s2[k]) * part >> 32) as u8;
-                        s2[k] = s2[k].wrapping_sub(old2[k]);
-                    }
-                    third[j] = s1;
-                    j = if j + 1 == third.len() { 0 } else { j + 1 };
-                } else {
-                    for k in 0..4 {
-                        out[k] = (u64::from(s1[k].wrapping_add(half)) * part >> 32) as u8;
-                    }
-                }
-                second[i] = s0;
-                first[i] = p;
-                for k in 0..4 {
-                    s1[k] = s1[k].wrapping_sub(old1[k]);
-                    s0[k] = s0[k].wrapping_sub(old0[k]);
-                }
-                i = if i + 1 == a { 0 } else { i + 1 };
-                if at >= border as isize {
-                    to[(at as usize - border) * h + y] = u32::from_le_bytes(out);
-                }
+            self.held.fill(CLEAR);
+            // Three sums when the window is small, else two.
+            if self.ends[2] > self.ends[1] { self.band::<true>(rows, to, h, (y0, n), edge) } else { self.band::<false>(rows, to, h, (y0, n), edge) }
+        }
+    }
+
+    /// One band: the rows `rows` go into `to` as the columns `y0..y0 + n`. The row is the part before its pixels (`Mirror` only), its pixels and the part
+    /// after them.
+    fn band<const THREE: bool>(&mut self, rows: [&[u32]; LANES], to: &mut [u32], h: usize, (y0, n): (usize, usize), edge: Edge) {
+        let [a, b, _] = self.ends;
+        let (border, w) = (self.border as isize, rows[0].len());
+        let rows: [&[u32]; LANES] = std::array::from_fn(|l| &rows[l][..w]);
+        let (first, rest) = self.held.split_at_mut(a);
+        let (second, third) = rest.split_at_mut(b - a);
+        let mut run = Run { first, second, third, state: State { s0: CLEAR, s1: CLEAR, s2: [[self.half; LANES]; 4], i: 0, j: 0 }, part: self.part, half: self.half, to, h, y0, n, border };
+        let inside = |at: isize| -> Plane {
+            let x = at as usize;
+            [rows[0][x], rows[1][x], rows[2][x], rows[3][x]]
+        };
+        let outside = |at: isize| -> Plane {
+            let x = mirror(at, w);
+            [rows[0][x], rows[1][x], rows[2][x], rows[3][x]]
+        };
+        if edge == Edge::Mirror {
+            run.go::<THREE>(-border..0, outside);
+        }
+        run.go::<THREE>(0..w as isize, inside);
+        if edge == Edge::Mirror {
+            run.go::<THREE>(w as isize..w as isize + border, outside);
+        } else {
+            run.go::<THREE>(w as isize..w as isize + border, |_| [0; LANES]);
+        }
+    }
+}
+
+/// One band.
+struct Run<'a> {
+    first: &'a mut [Px],
+    second: &'a mut [Px],
+    third: &'a mut [Px],
+    state: State,
+    part: u32,
+    half: u32,
+    to: &'a mut [u32],
+    h: usize,
+    y0: usize,
+    n: usize,
+    border: isize,
+}
+
+impl Run<'_> {
+    /// Take the pixels `src(at)` for each `at` in `places` into the sums. From `border` on, each step gives the pixels of a column.
+    #[inline(always)]
+    fn go<const THREE: bool>(&mut self, places: std::ops::Range<isize>, src: impl Fn(isize) -> Plane) {
+        let warm = self.border.clamp(places.start, places.end);
+        let mut st = self.state;
+        for at in places.start..warm {
+            self.step::<THREE>(&mut st, src(at));
+        }
+        for at in warm..places.end {
+            let pixels = self.step::<THREE>(&mut st, src(at));
+            let (to, n) = (&mut self.to[(at - self.border) as usize * self.h + self.y0..], self.n);
+            if n == LANES { to[..LANES].copy_from_slice(&pixels) } else { to[..n].copy_from_slice(&pixels[..n]) }
+        }
+        self.state = st;
+    }
+
+    /// One pixel of each row into the sums; the pixels they give.
+    /// Not inlined: in one body with the loops around it, the compiler does not make the sums vectors.
+    #[inline(never)]
+    fn step<const THREE: bool>(&mut self, st: &mut State, pixels: Plane) -> Plane {
+        // For two sums `third` is empty: the compiler makes the sums scalar when it knows that, and vectors when it has to test it.
+        let three = THREE || !self.third.is_empty();
+        let p: Px = [channel(pixels, 0), channel(pixels, 8), channel(pixels, 16), channel(pixels, 24)];
+        let (i, part) = (st.i, self.part);
+        let (old0, old1) = (self.first[i], self.second[i]);
+        let mut out = CLEAR;
+        for k in 0..4 {
+            st.s0[k] = add(st.s0[k], p[k]);
+            st.s1[k] = add(st.s1[k], st.s0[k]);
+            if three {
+                st.s2[k] = add(st.s2[k], st.s1[k]);
+                out[k] = high(st.s2[k], part);
+                st.s2[k] = sub(st.s2[k], self.third[st.j][k]);
+            } else {
+                out[k] = high(add(st.s1[k], [self.half; LANES]), part);
             }
         }
+        if three {
+            self.third[st.j] = st.s1;
+            st.j = if st.j + 1 == self.third.len() { 0 } else { st.j + 1 };
+        }
+        self.second[i] = st.s0;
+        self.first[i] = p;
+        for k in 0..4 {
+            st.s1[k] = sub(st.s1[k], old1[k]);
+            st.s0[k] = sub(st.s0[k], old0[k]);
+        }
+        st.i = if i + 1 == self.first.len() { 0 } else { i + 1 };
+        pack(&out)
     }
 }
 

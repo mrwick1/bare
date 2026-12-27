@@ -5,7 +5,7 @@
 //! No part here allocates for each pixel, each rectangle or each glyph. A rectangle is a `fill` of whole rows of the
 //! buffer, and a glyph is a loop over its mask.
 
-use crate::analytic::{self, MAX_SIDE, Pt, Seg, Whole, is_small};
+use crate::analytic::{self, Dot, MAX_SIDE, Pt, Seg, Whole, is_small};
 use crate::resize;
 use crate::round::{Round, reach};
 use crate::svg::How;
@@ -251,6 +251,34 @@ pub(crate) fn cover(color: u32, d: u32, cov: u32) -> u32 {
     tint_one(part(color, cov), d)
 }
 
+/// The color of a `Dot` (`color` times its alpha) over the opaque pixel `d`. Skia has formulas of its own for a pair, but not in black: they round
+/// once, for the sum (`SkFastFourByteInterp`, and `SkBlendARGB32` for a color with alpha).
+#[inline]
+fn dot(color: u32, d: u32, cov: u8, pair: bool) -> u32 {
+    let cov = u32::from(cov);
+    if !pair || color == 0xff00_0000 {
+        return cover(color, d, cov);
+    }
+    let (a, b) = if color >> 24 == 255 {
+        let a = cov + (cov >> 7);
+        (a, 256 - a)
+    } else {
+        let rest = 0xffff - (color >> 24) * (cov + 1);
+        (cov + 1, (rest + (rest >> 8)) >> 8)
+    };
+    let two = |s: u32, d: u32| (s & 0xff_00ff) * a + (d & 0xff_00ff) * b;
+    (two(color, d) >> 8 & 0xff_00ff) | (two(color >> 8, d >> 8) & 0xff00_ff00) | 0xff00_0000
+}
+
+/// The color `s` of a picture over the opaque pixel `d`, with `cov` (0 to 254) of it, as the raster pipeline of Skia rounds it.
+fn pictured(s: u32, d: u32, cov: u32) -> u32 {
+    if cov == 0 {
+        return d;
+    }
+    let two = |s: u32, d: u32| (s & 0xff_00ff) * (cov + 1) + (d & 0xff_00ff) * (254 - cov) + 0xff_00ff;
+    (two(s, d) >> 8 & 0xff_00ff) | (two(s >> 8, d >> 8) & 0xff00_ff00) | 0xff00_0000
+}
+
 /// `s` (times its alpha) over a row of pixels.
 #[inline]
 pub(crate) fn tint(row: &mut [u32], s: u32) {
@@ -397,7 +425,7 @@ impl<'a> Canvas<'a> {
     }
 
     fn fill_round(&mut self, s: &Shape, hole: Option<&Shape>, vis: IRect, color: u32) {
-        let Some(round) = Round::slid(s, hole, self.by) else {
+        let Some(mut round) = Round::slid(s, hole, self.by) else {
             // Corners of thousands of pixels: ask each pixel.
             for y in vis.y0..vis.y1 {
                 for x in vis.x0..vis.x1 {
@@ -406,6 +434,7 @@ impl<'a> Canvas<'a> {
             }
             return;
         };
+        let (corners, own) = (round.alone(), round.r);
         let color = premul(color);
         let w = self.width as usize;
         let (ml, mr) = round.middle();
@@ -428,6 +457,23 @@ impl<'a> Canvas<'a> {
                 if cov != 0 {
                     tint(&mut row[ml as usize..mr as usize], part(color, cov as u32));
                 }
+            }
+        }
+        let Some(corners) = corners else { return };
+        // Skia draws a shape that leaves its clip or its raster tile at the left or the right through a blitter that knows no pairs (`SkScanClipper`).
+        // A line of 1 px asks that for each of its parts (`hair.rs`): only the parts at the cut differ.
+        let q = s.r;
+        let thin = hole.is_some_and(|i| i.r == IRect { x0: q.x0 + 1, y0: q.y0 + 1, x1: q.x1 - 1, y1: q.y1 - 1 });
+        let in_clip = vis.x0 <= own.x0 && own.x1 <= vis.x1;
+        let in_tile = |x: i32| {
+            let tile = crate::gradient::raster_tile(x);
+            tile <= own.x0 && own.x1 <= tile + 256
+        };
+        for c in corners.iter() {
+            let (x, y) = (i32::from(c.x) + if c.x < 0 { own.x1 } else { own.x0 }, i32::from(c.y) + if c.y < 0 { own.y1 } else { own.y0 });
+            if (vis.x0..vis.x1).contains(&x) && (vis.y0..vis.y1).contains(&y) {
+                let p = &mut self.pixels[y as usize * w + x as usize];
+                *p = dot(color, *p, c.cov, c.pair && (thin || in_clip && in_tile(x)));
             }
         }
     }
@@ -468,6 +514,9 @@ impl<'a> Canvas<'a> {
 
     /// Draw the picture scaled to fill `r`, inside `clip`. `sharp`: the nearest pixel of the picture for each pixel of the canvas, else as `resize`.
     /// Not inline: the loop that draws a display list is hot, and a page with no picture never gets here.
+    /// A picture drawn smaller than its source is drawn from a copy of the whole box that `scaled` keeps (`Scaled::kept`, `Scaled::nearest`), and
+    /// the source pixels are not kept: the pixel of the box that a pixel of the canvas shows does not depend on the clip. A picture that is not
+    /// drawn from a copy (it is not smaller than its source by half, or the cache has no room) reads its source.
     #[inline(never)]
     pub(crate) fn draw_image(&mut self, r: IRect, clip: IRect, (bitmap, sharp): &(bare_html::dom::Bitmap, bool), scaled: &mut crate::layer::Scaled) {
         let (sw, sh, px) = bitmap;
@@ -475,37 +524,67 @@ impl<'a> Canvas<'a> {
         let (dw, dh) = ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32);
         let own = (dw, dh) == (*sw, *sh);
         let shapes = !own && px.is_vector() && u64::from(dw) * u64::from(dh) <= crate::layer::MAX_TILE;
-        if vis.is_empty() || !shapes && px.len() != *sw as usize * *sh as usize {
+        if vis.is_empty() {
             return;
         }
         let (x0, y0) = ((vis.x0 - r.x0) as u32, (vis.y0 - r.y0) as u32);
         let (x1, y1) = (x0 + (vis.x1 - vis.x0) as u32, y0 + (vis.y1 - vis.y0) as u32);
         let w = self.width as usize;
         let rows = self.pixels[vis.y0 as usize * w..vis.y1 as usize * w].chunks_exact_mut(w).map(|row| &mut row[vis.x0 as usize..vis.x1 as usize]);
+        // A copy of the box that `scaled` keeps: the rows of the box from `x0`, `x1 - x0` pixels, premultiplied.
+        let copy_rows = |copy: &[u32], rows: &mut dyn Iterator<Item = &mut [u32]>| {
+            for (y, row) in (y0..y1).zip(rows) {
+                lay(row, copy[y as usize * dw as usize + x0 as usize..].iter().copied());
+            }
+        };
+        let (big, whole) = (u64::from(dw) * u64::from(dh) < u64::from(*sw) * u64::from(*sh), u64::from(dw) * u64::from(dh) <= crate::layer::MAX_TILE);
+        let mut rows = rows;
         if *sharp && !shapes {
+            if big && whole {
+                if let Some(copy) = scaled.nearest(bitmap, dw, dh) {
+                    // Empty when the source is not the size of the picture: nothing to draw.
+                    if copy.len() == dw as usize * dh as usize {
+                        copy_rows(&copy, &mut rows);
+                    }
+                    return;
+                }
+            }
+            let px = px.shared();
+            if px.len() != *sw as usize * *sh as usize {
+                return;
+            }
             let at = |i: u32, d: u32, s: u32| ((u64::from(i) * 2 + 1) * u64::from(s) / (u64::from(d) * 2)) as usize;
             let cols: Vec<usize> = (x0..x1).map(|x| at(x, dw, *sw)).collect();
             for (y, row) in (y0..y1).zip(rows) {
                 let src = &px[at(y, dh, *sh) * *sw as usize..][..*sw as usize];
                 lay(row, cols.iter().map(|&c| resize::pre(src[c])));
             }
-        } else if own || shapes || resize::level((*sw, *sh), (dw, dh)) > 0 {
-            // The picture as it is, or a smaller one, or shapes at this size: that one is kept, for the next frame.
-            let small = (!own).then(|| scaled.get(bitmap, dw, dh));
-            for (y, row) in (y0..y1).zip(rows) {
-                let from = y as usize * dw as usize + x0 as usize;
-                match &small {
-                    Some(px) => lay(row, px[from..].iter().copied()),
-                    None => lay(row, px[from..].iter().map(|&p| resize::pre(p))),
-                }
+        } else if shapes || !own && resize::level((*sw, *sh), (dw, dh)) > 0 {
+            // A smaller picture, or shapes at this size: that one is kept, for the next frame.
+            let small = scaled.get(bitmap, dw, dh);
+            if small.len() == dw as usize * dh as usize {
+                copy_rows(&small, &mut rows);
             }
         } else {
-            let (ax, ay) = (
-                resize::Axis::drawn(*sw, (0.0, f64::from(*sw)), (r.x0 as f32, r.x1 as f32), (vis.x0, vis.x1), true),
-                resize::Axis::drawn(*sh, (0.0, f64::from(*sh)), (r.y0 as f32, r.y1 as f32), (vis.y0, vis.y1), false),
-            );
-            for (two, row) in ay.rows(px, *sw as usize).zip(rows) {
-                lay(row, ax.row(two, resize::pre));
+            // The picture as it is, or smaller by less than half. The weights of `Axis::drawn` depend on the place of the box on the canvas (its tiles
+            // and runs), so a copy of the box is right for one place only: this path reads the source, as main does.
+            let px = px.shared();
+            if px.len() != *sw as usize * *sh as usize {
+                return;
+            }
+            if own {
+                for (y, row) in (y0..y1).zip(rows) {
+                    let from = y as usize * dw as usize + x0 as usize;
+                    lay(row, px[from..].iter().map(|&p| resize::pre(p)));
+                }
+            } else {
+                let (ax, ay) = (
+                    resize::Axis::drawn(*sw, (0.0, f64::from(*sw)), (r.x0 as f32, r.x1 as f32), (vis.x0, vis.x1), true),
+                    resize::Axis::drawn(*sh, (0.0, f64::from(*sh)), (r.y0 as f32, r.y1 as f32), (vis.y0, vis.y1), false),
+                );
+                for (two, row) in ay.rows(&px, *sw as usize).zip(rows) {
+                    lay(row, ax.row(two, resize::pre));
+                }
             }
         }
     }
@@ -528,7 +607,7 @@ impl<'a> Canvas<'a> {
                 // The ends are longer already (`hair::caps`).
                 made = crate::stroke::along(segs, width / 2.0);
                 segs = &made;
-                how = How::Fill { evenodd: false, convex: false, hull: false };
+                how = How::Fill { evenodd: false, convex: analytic::is_convex(segs), hull: false };
             } else if width < 1.0 {
                 color = color & 0xff_ffff | ((color >> 24) * (width * 256.0) as u32 >> 8) << 24;
             }
@@ -563,10 +642,10 @@ impl<'a> Canvas<'a> {
         }
         let mut own = shown.to_vec();
         own.iter_mut().for_each(|g| g.each(|p| *p = (p.0 - b[0], p.1 - b[1])));
-        let mut mask = vec![0; w * h];
+        let (mut mask, mut again) = (vec![0; w * h], Vec::with_capacity(if matches!(how, How::Thin { .. }) { 4 * (w + h) } else { 0 }));
         match how {
             How::Fill { .. } => {}
-            How::Thin { .. } => crate::hair::draw(&own, &mut mask, w, h),
+            How::Thin { .. } => crate::hair::draw(&own, &mut mask, &mut again, IRect { x0: clip.x0.saturating_sub(r.x0), y0: clip.y0.saturating_sub(r.y0), x1: clip.x1.saturating_sub(r.x0), y1: clip.y1.saturating_sub(r.y0) }, w, h),
             How::Box | How::Frame => {
                 let (a, b) = (own[0].start(), own[0].end());
                 let r = [a.0, a.1, b.0, b.1];
@@ -574,6 +653,7 @@ impl<'a> Canvas<'a> {
             }
         }
         self.mask((r.x0, r.y0), (w, h), &mask, color, clip);
+        self.dots((r.x0, r.y0), w, &again, color, clip);
     }
 
     /// Fill the outline `segs`, moved by `(tx, ty)`, whose box is `r`. Chrome draws the page in raster tiles. When the box reaches out of the clip
@@ -602,25 +682,32 @@ impl<'a> Canvas<'a> {
                 }
                 let place = |p: &mut Pt, q: IRect| *p = (p.0 + (tx - q.x0) as f32, p.1 + (ty - q.y0) as f32);
                 if q == r {
-                    let mask = whole.get_or_insert_with(|| {
+                    let whole = whole.get_or_insert_with(|| {
                         let mut own = segs.to_vec();
                         own.iter_mut().for_each(|g| g.each(|p| place(p, r)));
                         let mut mask = vec![0; w * h];
-                        analytic::fill_as(&own, &mut mask, w, h, Whole { h, small: is_small(w, h), convex, evenodd, points: 0 });
-                        mask
+                        let mut again = Vec::new();
+                        analytic::fill_layers(&own, &mut mask, w, h, Whole { h, small: is_small(w, h), convex, evenodd, points: 0 }, Some(&mut again));
+                        (mask, again)
                     });
-                    self.mask((r.x0, r.y0), (w, h), mask, color, shown);
+                    self.mask((r.x0, r.y0), (w, h), &whole.0, color, shown);
+                    self.dots((r.x0, r.y0), w, &whole.1, color, shown);
                     continue;
                 }
-                let convex = convex || analytic::is_convex(segs);
                 let side = |v: i32, t: i32| if v == i32::MIN || v == i32::MAX { v as f32 } else { (v - t) as f32 };
                 let mut own = crate::clipper::cut(segs, [side(tile.x0, tx), side(tile.y0, ty), side(tile.x1, tx), side(tile.y1, ty)], !convex);
                 own.iter_mut().for_each(|g| g.each(|p| place(p, q)));
                 let (qw, qh) = ((q.x1 - q.x0) as usize, (q.y1 - q.y0) as usize);
                 let mut mask = vec![0; qw * qh];
                 let points = segs.iter().map(|s| s.points().1 - 1).sum();
-                analytic::fill_as(&own, &mut mask, qw, qh, Whole { h: qh, small: is_small(w, h), convex, evenodd, points });
+                let mut again = Vec::new();
+                analytic::fill_layers(&own, &mut mask, qw, qh, Whole { h: qh, small: is_small(w, h), convex, evenodd, points }, Some(&mut again));
+                // Skia draws a shape that is cut at the left or the right through a blitter that knows no pairs (`SkScanClipper`).
+                if q.x0 != r.x0 || q.x1 != r.x1 {
+                    again.iter_mut().for_each(|d| d.pair = false);
+                }
                 self.mask((q.x0, q.y0), (qw, qh), &mask, color, shown);
+                self.dots((q.x0, q.y0), qw, &again, color, shown);
             }
             row += 254;
         }
@@ -735,8 +822,8 @@ impl<'a> Canvas<'a> {
     }
 
     /// The end of a round clip: each pixel of `r` outside the shape `s` gets back the pixel that `save` kept, and a pixel on the curve
-    /// gets back the part of it that is outside. Only the corner boxes of each row are looked at.
-    pub fn restore_outside(&mut self, r: IRect, saved: &[u32], s: &Shape) {
+    /// gets back the part of it that is outside. Only the corner boxes of each row are looked at. `picture`: what was drawn is one.
+    pub fn restore_outside(&mut self, r: IRect, saved: &[u32], s: &Shape, picture: bool) {
         let Some(round) = Round::slid(s, None, self.by) else { return };
         let own = round.r;
         let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
@@ -749,7 +836,7 @@ impl<'a> Canvas<'a> {
                 let a = if inside && x >= own.x0 && x < own.x1 { u32::from(mask[round.col(x)]) } else { 0 };
                 let (p, old) = (&mut row[(x - r.x0) as usize], saved[k * n + (x - r.x0) as usize]);
                 if a < 255 && *p != old {
-                    *p = blend(*p, old, a);
+                    *p = if picture { pictured(*p, old, a) } else { cover(*p, old, a) };
                 }
             }
         }
@@ -788,6 +875,18 @@ impl<'a> Canvas<'a> {
                     continue;
                 }
                 *p = cover(color, *p, cov as u32);
+            }
+        }
+    }
+
+    /// Draw single pixels of a mask `w` wide with its top-left corner at `(x, y)`.
+    fn dots(&mut self, (x, y): (i32, i32), w: usize, dots: &[Dot], color: u32, clip: IRect) {
+        let (r, color) = (clip.intersect(self.bounds()), premul(color));
+        for &Dot { at, cov, pair } in dots {
+            let (x, y) = (x + (at % w) as i32, y + (at / w) as i32);
+            if (r.x0..r.x1).contains(&x) && (r.y0..r.y1).contains(&y) {
+                let p = &mut self.pixels[y as usize * self.width as usize + x as usize];
+                *p = dot(color, *p, cov, pair);
             }
         }
     }

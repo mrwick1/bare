@@ -49,6 +49,8 @@ mod pseudo;
 #[cfg(test)]
 mod pseudo_tests;
 #[cfg(test)]
+mod pixels_file_tests;
+#[cfg(test)]
 mod pixels_mark_tests;
 mod ids;
 #[cfg(test)]
@@ -621,19 +623,21 @@ pub type Bitmap = (u32, u32, Pixels);
 type ClassSets = HashMap<usize, HashSet<Box<str>, BuildHasherDefault<Fnv>>, BuildHasherDefault<Fnv>>;
 type UpMap = HashMap<NodeId, (Option<NodeId>, HashSet<NodeId, BuildHasherDefault<Fnv>>), BuildHasherDefault<Fnv>>;
 
-/// The pixels of a picture. A vector makes them at once. `lazy` makes them at the first read (`Deref`, `shared`): an SVG file gives its size
-/// without a raster, and a page that nobody paints or reads never pays for one. Clones share the pixels.
+/// The pixels of a picture. A vector makes them at once. `lazy` makes them at the first read (`shared`): an SVG file gives its size
+/// without a raster, and a page that nobody paints or reads never pays for one. `file` keeps the file of a raster picture and decodes it at
+/// a read: the pixels stay in a bounded list (`KEPT`) and go when a read needs room, or when the painter has made its own copy at the size
+/// that it draws (`release`). The next read decodes again. Clones share the pixels.
 #[derive(Clone)]
 pub struct Pixels(std::sync::Arc<LazyPixels>);
 
 struct LazyPixels {
     px: std::sync::OnceLock<std::sync::Arc<[u32]>>,
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
+    /// Decodes the file of a picture that is kept as its file (the closure owns the file).
+    file: Option<Box<dyn Fn() -> std::sync::Arc<[u32]> + Send + Sync>>,
     draw: Option<Draw>,
     /// The size of a picture of shapes, as its file gives it.
     own: Option<Own>,
-    /// Dropped with the pixels (`Pixels::counted`).
-    _count: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 /// The pixels of a picture that others hold (`Pixels::weak`).
@@ -643,6 +647,97 @@ impl WeakPixels {
     /// The pixels, while any clone of them lives.
     pub fn get(&self) -> Option<Pixels> {
         self.0.upgrade().map(Pixels)
+    }
+}
+
+/// What the decoded pictures of all `Pixels::file` hold, at most, in bytes: the largest picture (16 M pixels) fits.
+pub const KEPT: usize = 64 << 20;
+
+/// The decoded pixels that `Pixels::file` pictures hold: the picture (the address of its `LazyPixels`), when it was read last, the pixels.
+struct Kept {
+    bytes: usize,
+    /// Bytes that decodes at a load have reserved (`Pixels::reserve`) and that no list entry holds yet.
+    pending: usize,
+    clock: u64,
+    /// The `clock` when the frame that paints now began: the pixels read since then stay (`u64::MAX`: no frame began, nothing stays).
+    frame: u64,
+    list: Vec<(usize, u64, std::sync::Arc<[u32]>)>,
+}
+
+static KEPT_PIXELS: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept { bytes: 0, pending: 0, clock: 0, frame: u64::MAX, list: Vec::new() });
+
+fn kept() -> std::sync::MutexGuard<'static, Kept> {
+    KEPT_PIXELS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Kept {
+    fn get(&mut self, owner: usize) -> Option<std::sync::Arc<[u32]>> {
+        self.clock += 1;
+        let e = self.list.iter_mut().find(|e| e.0 == owner)?;
+        e.1 = self.clock;
+        Some(e.2.clone())
+    }
+
+    fn remove(&mut self, owner: usize) {
+        if let Some(i) = self.list.iter().position(|e| e.0 == owner) {
+            self.bytes -= self.list.swap_remove(i).2.len() * 4;
+        }
+    }
+
+    /// Keep `px` for `owner`. The pixels that were read longest ago go first, when `evict`; without it a full list keeps what it has. Pixels
+    /// that the frame read stay: a cycle of reads that is larger than the list then hits for what fits, and does not miss for all of it.
+    fn put(&mut self, owner: usize, px: &std::sync::Arc<[u32]>, evict: bool) {
+        let n = px.len() * 4;
+        if n > KEPT || self.list.iter().any(|e| e.0 == owner) {
+            return;
+        }
+        while self.bytes + self.pending + n > KEPT {
+            let old = self.list.iter().enumerate().filter(|(_, e)| e.1 <= self.frame);
+            let Some(i) = old.min_by_key(|(_, e)| e.1).map(|(i, _)| i).filter(|_| evict) else { return };
+            self.bytes -= self.list.swap_remove(i).2.len() * 4;
+        }
+        self.clock += 1;
+        self.bytes += n;
+        self.list.push((owner, self.clock, px.clone()));
+    }
+}
+
+/// What `Pixels::id` gives.
+pub struct PixelsId(std::sync::Weak<LazyPixels>);
+
+impl PixelsId {
+    /// Is there a `Pixels` of this picture still?
+    pub fn alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
+/// Room in the list of kept pixels for one decode (`Pixels::reserve`). It gives the room back when it goes.
+pub struct Reserve(usize);
+
+impl Reserve {
+    /// Keep the pixels of the decode for `owner` when the list has room, and end the reservation. Nothing goes from the list for them.
+    pub fn keep(self, owner: &Pixels, px: &std::sync::Arc<[u32]>) {
+        if owner.0.file.is_some() {
+            let mut k = kept();
+            k.pending -= self.0;
+            std::mem::forget(self);
+            k.put(owner.addr(), px, false);
+        }
+    }
+}
+
+impl Drop for Reserve {
+    fn drop(&mut self) {
+        kept().pending -= self.0;
+    }
+}
+
+impl Drop for LazyPixels {
+    fn drop(&mut self) {
+        if self.file.is_some() {
+            kept().remove(self as *const LazyPixels as usize);
+        }
     }
 }
 
@@ -661,12 +756,7 @@ type Draw = Box<dyn Fn(u32, u32) -> Vec<u32> + Send + Sync>;
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), draw: None, own: None, _count: None }))
-    }
-
-    /// `px`, and a `count` that is dropped when the last clone goes: what the pixels take from a budget comes back then.
-    pub fn counted(px: std::sync::Arc<[u32]>, count: impl std::any::Any + Send + Sync) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, own: None, _count: Some(Box::new(count)) }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), file: None, draw: None, own: None }))
     }
 
     /// A name for the pixels that does not keep them.
@@ -677,7 +767,7 @@ impl Pixels {
     /// `lazy` for a picture of shapes: `draw` gives its pixels at any size, and `(w, h)` is its own size.
     pub fn vector((w, h): (u32, u32), own: Own, draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
         let make = draw.clone();
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), draw: Some(Box::new(draw)), own: Some(own), _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), file: None, draw: Some(Box::new(draw)), own: Some(own) }))
     }
 
     /// The size that the file of a picture of shapes gives.
@@ -695,38 +785,94 @@ impl Pixels {
         self.0.draw.as_ref().map(|d| d(w, h))
     }
 
-    /// The pixels as a shared slice (made now if they were not).
-    pub fn shared(&self) -> std::sync::Arc<[u32]> {
-        self.0.px.get_or_init(|| self.0.make.as_ref().map_or_else(Default::default, |m| m().into())).clone()
+    /// A picture that is kept as its file. `decode` makes the pixels at a read, and again after they went from the list.
+    pub fn file(decode: impl Fn() -> std::sync::Arc<[u32]> + Send + Sync + 'static) -> Pixels {
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)), draw: None, own: None }))
     }
 
-    /// Were the pixels made already?
+    /// Reserve room in the list of kept pixels for the `n` pixels of a decode that starts now, or `None` when there is no room. Decodes that run
+    /// at once cannot reserve more than the list holds, so they cannot overshoot it. `Reserve::keep` puts the pixels in the list.
+    pub fn reserve(n: usize) -> Option<Reserve> {
+        let mut k = kept();
+        let bytes = n.checked_mul(4)?;
+        (k.bytes + k.pending + bytes <= KEPT).then(|| {
+            k.pending += bytes;
+            Reserve(bytes)
+        })
+    }
+
+    /// The pixels as a shared slice (made now if they were not).
+    pub fn shared(&self) -> std::sync::Arc<[u32]> {
+        let Some(decode) = &self.0.file else {
+            return self.0.px.get_or_init(|| self.0.make.as_ref().map_or_else(Default::default, |m| m().into())).clone();
+        };
+        // The decode runs outside the lock.
+        let found = kept().get(self.addr());
+        found.unwrap_or_else(|| {
+            let px = decode();
+            kept().put(self.addr(), &px, true);
+            px
+        })
+    }
+
+    /// The pixels, like `shared`, but pixels that are not in the list now are not put in it: for a reader that lets them go at once. Nothing
+    /// that is waiting for its first paint goes from the list for it.
+    pub fn read(&self) -> std::sync::Arc<[u32]> {
+        let Some(decode) = &self.0.file else { return self.shared() };
+        let found = kept().get(self.addr());
+        found.unwrap_or_else(decode)
+    }
+
+    /// Keep these pixels, which were decoded for another reason, if the list has room (nothing goes for them).
+    pub fn offer(&self, px: &std::sync::Arc<[u32]>) {
+        if self.0.file.is_some() {
+            kept().put(self.addr(), px, false);
+        }
+    }
+
+    /// Let the pixels of a picture that is kept as its file go: the reader has made what it needs from them.
+    pub fn release(&self) {
+        if self.0.file.is_some() {
+            kept().remove(self.addr());
+        }
+    }
+
+    /// Were the pixels made already (and kept, for a picture kept as its file)?
     pub fn is_ready(&self) -> bool {
-        self.0.px.get().is_some()
+        if self.0.file.is_some() { kept().list.iter().any(|e| e.0 == self.addr()) } else { self.0.px.get().is_some() }
+    }
+
+    /// A frame of the painter begins. The pixels that it reads stay in the list until the next frame begins.
+    pub fn next_frame() {
+        let mut k = kept();
+        k.frame = k.clock;
+    }
+
+    /// The bytes of decoded pixels that all pictures kept as their file hold now.
+    pub fn kept_bytes() -> usize {
+        kept().bytes
     }
 
     /// The identity of the pixels: equal for clones, and not for another picture.
     pub fn addr(&self) -> usize {
         std::sync::Arc::as_ptr(&self.0) as usize
     }
+
+    /// A handle that keeps `addr` for this picture and no other, and not the picture: the file and the pixels go with the last `Pixels`.
+    pub fn id(&self) -> PixelsId {
+        PixelsId(std::sync::Arc::downgrade(&self.0))
+    }
 }
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, own: None, _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None, draw: None, own: None }))
     }
 }
 
 impl From<Vec<u32>> for Pixels {
     fn from(v: Vec<u32>) -> Pixels {
         std::sync::Arc::<[u32]>::from(v).into()
-    }
-}
-
-impl std::ops::Deref for Pixels {
-    type Target = [u32];
-    fn deref(&self) -> &[u32] {
-        self.0.px.get_or_init(|| self.0.make.as_ref().map_or_else(Default::default, |m| m().into()))
     }
 }
 
@@ -3990,7 +4136,7 @@ mod pixels_tests {
         });
         let clone = px.clone();
         assert!(!px.is_ready() && MADE.load(Ordering::Relaxed) == 0, "nothing is made before a read");
-        assert_eq!((&*px, clone.addr() == px.addr(), clone.is_ready()), (&[1, 2, 3][..], true, true));
+        assert_eq!((&*px.shared(), clone.addr() == px.addr(), clone.is_ready()), (&[1, 2, 3][..], true, true));
         assert_eq!(clone.shared()[..], [1, 2, 3]);
         assert_eq!(MADE.load(Ordering::Relaxed), 1);
         assert!(Pixels::from(vec![7]).is_ready());
