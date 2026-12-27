@@ -209,6 +209,8 @@ pub(crate) struct Built {
     /// The inputs of the plan that `key` came from (`revision`, `text_revision`, length, `sheet_gen`). Equal inputs give the same plan, so the
     /// read skips the walk over the sources, the copy of the sheet text and the comparison with `key`.
     stamp: (u64, u64, usize, u64),
+    /// The face set (`web::generation`, `web::version`) that the cascades read for `ex` and `ch`.
+    fonts: (u32, u32),
 }
 
 #[derive(Default)]
@@ -436,8 +438,11 @@ impl Snap {
             // A number `line-height` is times the font size of the element, in pixels.
             Cv::Number(n) if p == Property::LineHeight => format!("{}px", num(n * self.style.px(Property::FontSize))),
             Cv::Number(_) if p == Property::FontFamily => bare_css::families::text(v).ok_or(NO_TEXT)?,
+            Cv::Number(_) if let Some(t) = bare_css::rare::font_list(p, v) => t.to_string(),
             Cv::Number(n) if p == Property::GridAutoFlow => flow_text(n).to_string(),
             Cv::Number(n) if matches!(p, Property::BackgroundImage | Property::MaskImage) => bare_css::urls::get(n as u32).map_or("none".to_string(), |u| format!("url(\"{u}\")")),
+            // A negative ratio is `auto` with a ratio (see `values.rs`).
+            Cv::Number(n) if p == Property::AspectRatio => format!("{}{} / 1", if n < 0.0 { "auto " } else { "" }, num(n.abs())),
             Cv::Number(n) => num(n),
             Cv::Length(Length::Px(x)) if p == Property::BackdropFilter => format!("blur({}px)", num(x)),
             Cv::Length(Length::Px(x)) => format!("{}px", num(x)),
@@ -535,6 +540,19 @@ fn shadows_text(list: &[bare_css::grid::Shadow], current: bare_css::color::Color
         format!("{color} {} {} {} {}{}", len(s.x), len(s.y), len(s.blur), len(s.spread), if s.inset { " inset" } else { "" })
     };
     list.iter().map(text).collect::<Vec<_>>().join(", ")
+}
+
+#[cfg(test)]
+impl<E: Eng> Dom<E> {
+    /// Forget the cascade and the layout of the reads: the next read makes both from nothing. For a test that compares a kept layout with a new one.
+    pub(crate) fn forget_reads(&self) {
+        self.geometry.shared.borrow_mut().take();
+        if let Some(b) = self.computed.cache.borrow_mut().as_mut() {
+            b.last = [None, None];
+            b.chain = None;
+            b.read = None;
+        }
+    }
 }
 
 impl<E: Eng> Dom<E> {
@@ -902,7 +920,7 @@ impl<E: Eng> Dom<E> {
                 if rules.len() > l.max_rules {
                     return Err(self.lim("computed-rules"));
                 }
-                *cache = Some(Built { vp, key: plan.parts, inputs: plan.inputs, rules, shared: share, last: [None, None], chain: None, motion: Cell::new(None), read: None, odd: OnceCell::new(), stamp });
+                *cache = Some(Built { vp, key: plan.parts, inputs: plan.inputs, rules, shared: share, last: [None, None], chain: None, motion: Cell::new(None), read: None, odd: OnceCell::new(), stamp, fonts: (0, 0) });
                 if share {
                     rule_cache::settle();
                 }
@@ -919,6 +937,15 @@ impl<E: Eng> Dom<E> {
             built.chain = None;
             built.motion.set(None);
             built.read = None;
+        }
+        // `ex` and `ch` are sizes of the font: a face that loaded changes them.
+        if bare_css::values::FONT_UNITS.get() {
+            let fonts = (bare_layout::web::generation(), bare_layout::web::version());
+            if std::mem::replace(&mut built.fonts, fonts) != fonts {
+                built.last = [None, None];
+                built.chain = None;
+                built.read = None;
+            }
         }
         // The cascade reads only the tree, the attributes, the text, the `set_ui` and `set_states` state (they move
         // `revision`), the hover, active and focus state (`UserState::revision`) and the custom element state (`set_custom_state`
@@ -993,8 +1020,10 @@ impl<E: Eng> Dom<E> {
             let new = chains(&doc);
             if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new)? {
                 crate::force::style("restyle", t0, changed.len() as u64);
-                // The styles change in place and keep their address: a layout made from them stays only if no size changed.
-                if changed.iter().any(|&(n, was)| st.change_of(was, n) == Change::Layout) {
+                // The styles change in place and keep their address: a layout made from them stays only if no size changed. With a `::first-line` rule
+                // a color counts too (`Tree::line_style`).
+                let lines = built.rules.has_first_line();
+                if changed.iter().any(|&(n, was)| st.change_of(was, n) >= if lines { Change::Paint } else { Change::Layout }) {
                     self.geometry.shared.borrow_mut().take();
                 }
                 *k = key;

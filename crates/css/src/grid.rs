@@ -12,11 +12,11 @@
 //! or `1fr`.
 //!
 //! Left out:
-//! - `calc()` inside a track size: the declaration is dropped.
 //! - `masonry`: the declaration is dropped.
 //! - The `grid` shorthand. (`grid-template` reads `rows / columns`, `none` and the form with area strings.)
 //! - `grid-template-areas` also does not read `repeat()`, as nothing does.
 
+use crate::calc::{self, Calc};
 use crate::tokenizer::{Token, tokenize};
 use crate::values::{Declared, Keyword, Length, Property, Side, Value, length};
 use std::collections::HashMap;
@@ -35,7 +35,7 @@ pub enum Bound {
     Auto,
     MinContent,
     MaxContent,
-    /// A length or a percent.
+    /// A length or a percent. A `Length::Calc` is a place in the tables of `calc.rs` for lists.
     Len(Length),
     /// A share of the free space: `1fr` is `Fr(1.0)`. Only for the end (max) side.
     Fr(f32),
@@ -62,13 +62,18 @@ impl Hash for Bound {
 }
 
 pub(crate) fn len_tag(l: Length) -> u8 {
-    matches!(l, Length::Percent(_)) as u8
+    match l {
+        Length::Percent(_) => 1,
+        Length::Calc(_) => 2,
+        _ => 0,
+    }
 }
 
 pub(crate) fn len_value(l: Length) -> f32 {
     match l {
-        Length::Px(x) | Length::Percent(x) | Length::Em(x) | Length::Rem(x) | Length::Vw(x) | Length::Vh(x) | Length::Vmin(x) | Length::Vmax(x) | Length::Cqw(x) | Length::Cqh(x) | Length::Cqmin(x) | Length::Cqmax(x) => x,
-        Length::Calc(_) => 0.0,
+        Length::Px(x) | Length::Percent(x) | Length::Em(x) | Length::Rem(x) | Length::Vw(x) | Length::Vh(x) | Length::Vmin(x) | Length::Vmax(x) | Length::Cqw(x) | Length::Cqh(x) | Length::Cqmin(x) | Length::Cqmax(x) | Length::Ex(x) | Length::Ch(x) | Length::Lh(x) => x,
+        // Only its place: a sign is not known before the cascade.
+        Length::Calc(i) => i as f32,
     }
 }
 
@@ -232,6 +237,10 @@ impl Grid {
             Grid::Shadows(list) => {
                 for s in list {
                     (s.x, s.y, s.blur, s.spread) = (f(s.x), f(s.y), f(s.blur), f(s.spread));
+                    // A calculation can give a blur below 0.
+                    if let Length::Px(x) = &mut s.blur {
+                        *x = x.max(0.0);
+                    }
                 }
             }
             _ => {}
@@ -283,6 +292,9 @@ pub fn text(g: &Grid) -> Option<String> {
             Length::Cqh(x) => (x, "cqh"),
             Length::Cqmin(x) => (x, "cqmin"),
             Length::Cqmax(x) => (x, "cqmax"),
+            Length::Ex(x) => (x, "ex"),
+            Length::Ch(x) => (x, "ch"),
+            Length::Lh(x) => (x, "lh"),
             Length::Calc(_) => return None,
         };
         Some(format!("{x}{u}"))
@@ -393,13 +405,36 @@ pub fn declaration(name: &str, value: &str, important: bool, side: &mut Side, ou
     Some(ok)
 }
 
+/// The unit of the token that stands for a calculation: `value` is its place in the table. No text of a page has a space in a unit.
+const KEPT: &str = " calc";
+
+/// The tokens with no white space, and with one token for each `calc()`, `min()`, `max()` and `clamp()`. `None`: a calculation is not good.
+fn tokens(text: &str) -> Option<Vec<Token<'_>>> {
+    let mut all = tokenize(text);
+    let mut out = Vec::new();
+    while let Some(t) = all.next() {
+        match t {
+            Token::Whitespace => {}
+            Token::Function(f) if calc::is_calc(&f) || calc::is_math(&f) => out.push(match crate::values::math(&f, &mut all)? {
+                Calc::Number(value) => Token::Number { value: value.round(), is_int: true },
+                c => match calc::keep_declared(c)? {
+                    Length::Calc(i) => Token::Dimension { value: i as f32, is_int: true, unit: KEPT.into() },
+                    _ => return None,
+                },
+            }),
+            t => out.push(t),
+        }
+    }
+    Some(out)
+}
+
 fn read(name: &str, text: &str, side: &mut Side, emit: &mut dyn FnMut(Property, Value)) -> bool {
     use Property::*;
     let mut keep = |grid: Grid| {
         side.grids.push(grid);
         Value::Grid(side.grids.len() as u32 - 1)
     };
-    let tokens: Vec<Token> = tokenize(text).filter(|t| *t != Token::Whitespace).collect();
+    let Some(tokens) = tokens(text) else { return false };
     match name {
         "grid-template-columns" | "grid-template-rows" => {
             let Some(v) = template(&tokens) else { return false };
@@ -730,6 +765,7 @@ fn breadth(token: &Token) -> Option<Bound> {
         Token::Ident(w) if w.eq_ignore_ascii_case("max-content") => Bound::MaxContent,
         Token::Number { value: 0.0, .. } => Bound::Len(Length::Px(0.0)),
         Token::Percentage(p) if *p >= 0.0 => Bound::Len(Length::Percent(*p)),
+        Token::Dimension { value, unit, .. } if unit == KEPT => Bound::Len(Length::Calc(*value as u32)),
         Token::Dimension { value, unit, .. } if *value >= 0.0 && unit.eq_ignore_ascii_case("fr") => Bound::Fr(*value),
         Token::Dimension { value, unit, .. } if *value >= 0.0 => Bound::Len(length(*value, unit)?),
         _ => return None,
@@ -871,7 +907,7 @@ mod tests {
         assert_eq!(tracks("1in 2em"), Some(vec![t(px(96.0), px(96.0)), t(Bound::Len(Length::Em(2.0)), Bound::Len(Length::Em(2.0)))]));
         let (out, _) = read("grid-template-columns", "none");
         assert_eq!(out, vec![(Property::GridTemplateColumns, Value::Keyword(Keyword::None))]);
-        for bad in ["", "1", "-1px", "-1fr", "minmax(1fr, 2px)", "minmax(1px)", "fit-content(1fr)", "fit-content(auto)", "repeat(0, 1px)", "repeat(2)", "calc(1px + 1%)", "subgrid 1px", "subgrid repeat(auto-fit, [a])", "none 1px", "[a]", "1px 2px 3", "minmax(1px, 2px", "repeat(auto-fill, 1fr)", "repeat(auto-fill, auto)", "repeat(auto-fill, 1px) repeat(auto-fit, 1px)", "1fr repeat(auto-fill, 1px)", "repeat(2, repeat(2, 1px))", "repeat(2, [a])"] {
+        for bad in ["", "1", "-1px", "-1fr", "minmax(1fr, 2px)", "minmax(1px)", "fit-content(1fr)", "fit-content(auto)", "repeat(0, 1px)", "repeat(2)", "calc(1px + 1)", "calc(1px+1px)", "subgrid 1px", "subgrid repeat(auto-fit, [a])", "none 1px", "[a]", "1px 2px 3", "minmax(1px, 2px", "repeat(auto-fill, 1fr)", "repeat(auto-fill, auto)", "repeat(auto-fill, 1px) repeat(auto-fit, 1px)", "1fr repeat(auto-fill, 1px)", "repeat(2, repeat(2, 1px))", "repeat(2, [a])"] {
             assert_eq!(tracks(bad), None, "{bad}");
         }
     }

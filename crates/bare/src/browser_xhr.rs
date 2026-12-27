@@ -435,7 +435,7 @@ fn open<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>)
     }
     let trimmed = url.trim_matches(|c: char| c <= ' ');
     let blob = crate::browser_web::is_blob_url(trimmed).then(|| trimmed.to_string());
-    let parsed = match d.fetch_base() {
+    let parsed = match d.request_base() {
         Some(b) if blob.is_some() => Ok(b),
         Some(b) => b.join(trimmed),
         None if blob.is_some() => Url::parse("http://blob.invalid/"),
