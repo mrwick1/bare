@@ -37,8 +37,8 @@ impl Seg {
             Seg::Line(_, b) | Seg::Quad(_, _, b) | Seg::Cubic(_, _, _, b) => b,
         }
     }
-    pub fn shift(&mut self, dx: f32, dy: f32) {
-        let to = |p: &mut Pt| *p = (p.0 + dx, p.1 + dy);
+    /// Move each point.
+    pub fn each(&mut self, to: impl Fn(&mut Pt)) {
         match self {
             Seg::Line(a, b) => [a, b].into_iter().for_each(to),
             Seg::Quad(a, b, c) => [a, b, c].into_iter().for_each(to),
