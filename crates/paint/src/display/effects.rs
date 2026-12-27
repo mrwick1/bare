@@ -64,6 +64,12 @@ fn unit_of(styles: &Styles, style: &ComputedStyle) -> bool {
     })
 }
 
+/// Does the style say that the box will move or fade (`will-change`)?
+pub(super) fn lifted(styles: &Styles, style: &ComputedStyle) -> bool {
+    let list = ["transform", "translate", "rotate", "scale", "opacity", "filter", "backdrop-filter"];
+    style.pictures().find(Property::WillChange).is_some_and(|v| atoms(styles, v).is_some_and(|l| l.iter().any(|a| list.contains(&a.word()))))
+}
+
 /// Is the mask of the style one picture in its usual place, over a plain color?
 pub(super) fn icon(set: Pictures, style: &ComputedStyle) -> bool {
     use Property as P;

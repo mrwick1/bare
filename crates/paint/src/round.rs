@@ -235,13 +235,13 @@ fn is_stroke(o: &[f32; 8], r: IRect, i: &[f32; 8], (w, h): (i32, i32)) -> bool {
         && o.chunks_exact(2).zip(i.chunks_exact(2)).all(|(o, i)| (o == [0.0; 2] && i == [0.0; 2]) || (o[0] == o[1] && i[0] == i[1] && (o[0] - i[0] - side as f32).abs() < 1e-3))
 }
 
-/// Does the edge of a raster tile cut a corner of the box `r` with the radii `q`, moved by `by`? In a tile, a corner has the same pixels at each place
+/// Does the edge of a raster tile, or of the page, cut a corner of the box `r` with the radii `q`, moved by `by`? In a tile, a corner has the same pixels at each place
 /// but for a few of them, and working them out for each place costs more than it gives.
 fn on_tile_edge(r: [i32; 4], q: &[f32; 8], by: (f32, f32)) -> bool {
     let cut = |at: i32, by: f32, q: f32, end: bool| {
         let (at, q) = (at + by.floor() as i32, q.ceil() as i32);
         let (a, b) = if end { (at - q - 1, at + 1) } else { (at - 1, at + q + 1) };
-        raster_tile(a) != raster_tile(b)
+        a < 0 || raster_tile(a) != raster_tile(b)
     };
     cut(r[0], by.0, q[0].max(q[6]), false) || cut(r[2], by.0, q[2].max(q[4]), true) || cut(r[1], by.1, q[1].max(q[3]), false) || cut(r[3], by.1, q[5].max(q[7]), true)
 }
@@ -278,7 +278,7 @@ fn thin(r: [i32; 4], q: &[f32; 8], by: (f32, f32), cut: (i32, i32)) -> Vec<hair:
                 segs.clear();
                 conic(&mut segs, c.map(|p| local(p, (tx, ty))), std::f32::consts::FRAC_1_SQRT_2);
                 // The page starts at 0, but what a script moved can be left of it or above it.
-                let low = |t: i32, v: i32| if t == 0 && v < 0 { i32::MIN } else { 0 };
+                let low = |t: i32, v: i32| if t == 0 && v < -1 { i32::MIN } else { 0 };
                 let clip = IRect { x0: low(tx, xs.0), y0: low(ty, ys.0), x1: 256, y1: 256 };
                 let first = |t: i32, zero: i32| if t == 0 { i32::MIN } else { t + 1 - zero };
                 let shown = IRect { x0: first(tx, zero.0), y0: first(ty, zero.1), x1: tx + 255 - zero.0, y1: ty + 255 - zero.1 };
