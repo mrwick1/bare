@@ -14,6 +14,7 @@ mod analytic_tests;
 pub mod bars;
 mod blur;
 pub mod canvas;
+mod clipper;
 #[cfg(test)]
 mod canvas_radius_tests;
 pub mod display;
