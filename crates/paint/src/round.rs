@@ -264,7 +264,7 @@ fn place(v: i32, a: i32, b: i32, mid: i32, n: i32) -> i32 {
 /// Does Chrome draw the ring between the box of `w` by `h` with the radii `o` and the box `r` with the radii `i` as a line of one width
 /// (`IsSimpleDRRect` in Blink)? All sides are as wide, and each corner is a part of a circle, or square. A ring with only square corners has whole
 /// pixels both ways, and the outline is less work.
-fn is_stroke(o: &[f32; 8], r: IRect, i: &[f32; 8], (w, h): (i32, i32)) -> bool {
+pub(crate) fn is_stroke(o: &[f32; 8], r: IRect, i: &[f32; 8], (w, h): (i32, i32)) -> bool {
     let side = r.x0;
     [r.y0, w - r.x1, h - r.y1] == [side; 3]
         && *o != [0.0; 8]
@@ -321,7 +321,7 @@ fn thin(r: [i32; 4], q: &[f32; 8], by: (f32, f32), cut: (i32, i32), nest: Nest) 
 }
 
 /// The box and the radii that are drawn of the box `r` with the radii `q`: `Shape::under`.
-fn drawn([t, r, b, l]: [f32; 4], q: &[f32; 8], [x0, y0, x1, y1]: [f32; 4]) -> ([f32; 4], [f32; 8]) {
+pub(crate) fn drawn([t, r, b, l]: [f32; 4], q: &[f32; 8], [x0, y0, x1, y1]: [f32; 4]) -> ([f32; 4], [f32; 8]) {
     let by = [l, t, r, t, r, b, l, b];
     ([x0 + l, y0 + t, x1 - r, y1 - b], std::array::from_fn(|k| (q[k] - by[k]).max(0.0)))
 }

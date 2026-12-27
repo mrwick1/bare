@@ -345,7 +345,7 @@ impl Cover {
 type Put<'a> = &'a mut dyn FnMut((i32, i32), (usize, usize), &[u8], &[Dot], IRect);
 
 /// The outline of a line that is `half` px wide on each side of the thin line `segs`.
-fn along(segs: &[Seg], how: How, half: f32) -> Vec<Seg> {
+pub(crate) fn along(segs: &[Seg], how: How, half: f32) -> Vec<Seg> {
     let by = how.start(segs);
     let mut own = segs[usize::from(how.headed())..].to_vec();
     own.iter_mut().for_each(|g| g.each(|p| *p = (p.0 + by.0, p.1 + by.1)));
@@ -687,7 +687,7 @@ impl<'a> Canvas<'a> {
             }
             return;
         }
-        let i = if square { Round::placed(&Shape::square(around), Some(inner), self.by, self.nest, Onto::Clip) } else { Round::slid(inner, None, self.by) };
+        let i = if square { Round::placed(&Shape::square(around), Some(inner), self.by, self.nest, Onto::Clip) } else { Round::placed(inner, None, self.by, self.nest, Onto::Clip) };
         let (Some(o), Some(i)) = (Round::placed(outer, None, self.by, self.nest, if inset { Onto::Clip } else { Onto::Page }), i) else { return self.fill_round(outer, Some(inner), vis, color) };
         let (color, w) = (premul(color), self.width as usize);
         let (ml, mr) = i.middle();
@@ -1223,7 +1223,7 @@ impl<'a> Canvas<'a> {
     /// The end of a round clip: each pixel of `r` outside the shape `s` gets back the pixel that `save` kept, and a pixel on the curve
     /// gets back the part of it that is outside. Only the corner boxes of each row are looked at.
     pub(crate) fn restore_outside(&mut self, r: IRect, saved: &[u32], s: &Shape, rim: Rim) {
-        let Some(round) = Round::slid(s, None, self.by) else { return };
+        let Some(round) = Round::placed(s, None, self.by, self.nest, Onto::Clip) else { return };
         let own = round.r;
         let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
         let ((l, m), clear) = (round.middle(), rim.is_clear(r));

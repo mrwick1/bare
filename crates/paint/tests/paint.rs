@@ -137,7 +137,7 @@ fn borders() {
     assert_eq!(c.pixel(17, 120), rgb(0x99, 0, 0x99));
     assert_eq!(c.pixel(18, 120), WHITE);
     assert_eq!(c.pixel(60, 102), WHITE);
-    assert_eq!(c.hash(), 0xcf76_5b94_1173_84fe);
+    assert_eq!(c.hash(), 0xc2af_ccc6_01a1_177b);
 }
 
 /// 50 bars at 16 px in a wide window: lay out the page, draw it, and give the layout rectangle of the run and the columns of ink of each bar.

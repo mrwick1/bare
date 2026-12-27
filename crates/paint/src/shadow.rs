@@ -333,7 +333,7 @@ impl Canvas<'_> {
         if vis.is_empty() {
             return;
         }
-        let round = if c.edge.is_square() { None } else { Round::placed(&c.edge, None, (0.0, 0.0), crate::gradient::Nest::PAGE, if c.inset { round::Onto::Clip } else { round::Onto::Page }) };
+        let round = if c.edge.is_square() { None } else { Round::placed(&c.edge, None, (0.0, 0.0), crate::gradient::Nest::PAGE, round::Onto::Clip) };
         // The corners that the edge of a raster tile cuts have other pixels.
         let near = e.intersect(vis);
         let own = (round.is_some() && !near.is_empty() && round::is_cut(&c.edge, (0.0, 0.0), self.nest)).then(|| self.cover_shape(&c.edge, None, near));

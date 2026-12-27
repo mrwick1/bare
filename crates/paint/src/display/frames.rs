@@ -92,9 +92,47 @@ fn bands(s: Side, first: bool) -> [Option<(Edge, Edge, u32)>; 2] {
 
 impl Builder<'_> {
     fn quad(&mut self, line: bool, p: [(f32, f32); 4], color: u32) {
-        let at = self.list.points.len() as u32;
-        self.list.points.extend(p);
-        self.push(line, Item::Poly { at, n: 4, color, evenodd: false });
+        let first = self.list.segs.len();
+        self.list.segs.extend((0..4).filter(|&k| p[k] != p[(k + 1) % 4]).map(|k| Seg::Line(p[k], p[(k + 1) % 4])));
+        self.filled(line, first, color, true);
+    }
+
+    /// The square frame of `sides` that are all solid, in the order of Chrome: a side that comes later covers the corner that it shares with this one, so
+    /// only the later one has a miter there, with soft edges. The see-through sides go first. False (nothing drawn): Chrome needs a layer, or a side
+    /// is not solid.
+    fn solid_sides(&mut self, line: bool, b: IRect, sides: &[Side; 4]) -> bool {
+        let seen = |i: usize| sides[i].w > 0 && sides[i].color >> 24 != 0;
+        let faint = |i: usize| seen(i) && sides[i].color >> 24 != 255;
+        if (0..4).any(|i| seen(i) && sides[i].style != Keyword::Solid || faint(i) && faint((i + 1) % 4)) || (0..2).any(|i| faint(i) && faint(i + 2) && sides[i].color >> 24 != sides[i + 2].color >> 24) {
+            return false;
+        }
+        let order = [0, 2, 1, 3];
+        let mut done = [0, 1, 2, 3].map(|i| !seen(i));
+        for i in order.into_iter().filter(|&i| faint(i)).chain(order.into_iter().filter(|&i| seen(i) && !faint(i))) {
+            // How far the miter goes in from each end of the inner edge.
+            let [a, z] = if i % 2 == 0 { [3, 1] } else { [0, 2] }.map(|j| if done[j] && sides[j].color != sides[i].color { sides[j].w } else { 0 });
+            done[i] = true;
+            let w = sides[i].w;
+            let r = match i {
+                0 => IRect { y1: b.y0 + w, ..b },
+                1 => IRect { x0: b.x1 - w, ..b },
+                2 => IRect { y0: b.y1 - w, ..b },
+                _ => IRect { x1: b.x0 + w, ..b },
+            };
+            if a == 0 && z == 0 {
+                self.rect(line, r, sides[i].color);
+                continue;
+            }
+            // The points of `DrawSolidBoxSide`, from its first one on.
+            let p = match i {
+                0 => [(r.x0, r.y0), (r.x0 + a, r.y1), (r.x1 - z, r.y1), (r.x1, r.y0)],
+                1 => [(r.x0, r.y0 + a), (r.x0, r.y1 - z), (r.x1, r.y1), (r.x1, r.y0)],
+                2 => [(r.x0 + a, r.y0), (r.x0, r.y1), (r.x1, r.y1), (r.x1 - z, r.y0)],
+                _ => [(r.x0, r.y0), (r.x0, r.y1), (r.x1, r.y1 - z), (r.x1, r.y0 + a)],
+            };
+            self.quad(line, p.map(|(x, y)| (x as f32, y as f32)), sides[i].color);
+        }
+        true
     }
 
     /// The frame inside the box `b`: the top, right, bottom and left side.
@@ -112,6 +150,9 @@ impl Builder<'_> {
         }
         let dashed = |s: Side| matches!(s.style, Keyword::Dashed | Keyword::Dotted);
         if let Some(outer) = round && dashed(sides[0]) && sides.iter().all(|s| *s == sides[0]) && widths[0] > 0 && self.round_dashes(line, outer, widths[0], sides[0].color, sides[0].style == Keyword::Dotted) {
+            return;
+        }
+        if round.is_none() && self.solid_sides(line, b, &sides) {
             return;
         }
         let all: [[Option<(Edge, Edge, u32)>; 2]; 4] = std::array::from_fn(|i| bands(sides[i], i == 0 || i == 3));

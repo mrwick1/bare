@@ -51,7 +51,7 @@ impl Builder<'_> {
         }
         let at = self.list.lines.len();
         self.list.lines.push(Item::PushTransform { r: area, at: self.list.mats.len() as u32, len: 0 });
-        self.list.mats.push(m);
+        self.list.mats.push((m, (0, 0)));
         let outer = (std::mem::replace(&mut self.view, area), std::mem::take(&mut self.clips), self.ellipsis.take(), self.clamp.take());
         match f.kind {
             FragmentKind::Text { start, end } => self.text(&flat, j, start as usize, end as usize),

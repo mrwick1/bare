@@ -177,8 +177,8 @@ pub struct DisplayList {
     /// The gradients of `Item::Gradient`, and the colors of their stops.
     pub gradients: Vec<crate::gradient::Paint>,
     pub ramp: Vec<crate::gradient::Entry>,
-    /// The matrices of `Item::PushTransform`.
-    pub mats: Vec<bare_css::transform::Mat>,
+    /// The matrices of `Item::PushTransform`, and the corner of the box: Chrome counts what is in the box from there.
+    pub mats: Vec<(bare_css::transform::Mat, (i32, i32))>,
     /// The effects of `Item::PushEffect` and `Item::BackdropEffect`, and the items that only their masks draw.
     pub effects: Vec<crate::effect::Effect>,
     pub hidden: Vec<Item>,
@@ -1229,7 +1229,7 @@ impl<'a> Builder<'a> {
         }
         let at = self.list.items.len();
         self.list.items.push(Item::PushTransform { r, at: self.list.mats.len() as u32, len: 0 });
-        self.list.mats.push(m);
+        self.list.mats.push((m, (f.rect.x.round() as i32, f.rect.y.round() as i32)));
         Some((at, r))
     }
 
@@ -1654,10 +1654,12 @@ impl<'a> Builder<'a> {
             let whole = IRect { x0: whole[0], y0: whole[1], x1: whole[2], y1: whole[3] };
             let rad = std::array::from_fn(grow);
             let shape = if whole.is_empty() { Shape::square(IRect { x0: 0, y0: 0, x1: 0, y1: 0 }) } else { Shape::new(whole, rad) };
+            // An opaque background hides the shadow under a round edge better than a cut does: Chrome cuts one pixel further in.
+            let hole = if !inset && !edge.is_square() && opaque { edge.inset(1, 1, 1, 1) } else { edge };
             // The deviation of the blur is half of its length (CSS Backgrounds 3, 7.1.1).
             let sigma = blur / 2.0;
             if sigma == 0.0 && soft.iter().all(|v| v.fract() == 0.0) {
-                let (outer, inner) = if inset { (edge, shape) } else { (shape, edge) };
+                let (outer, inner) = if inset { (edge, shape) } else { (shape, hole) };
                 if !outer.r.is_empty() && !outer.r.intersect(self.view).is_empty() {
                     let at = self.list.shapes.len() as u32;
                     self.list.shapes.extend([outer, inner]);
@@ -1673,10 +1675,8 @@ impl<'a> Builder<'a> {
             // Around the hole Chrome fills up to `blur` past the box, and as far as the shadow moves.
             let f = blur + e.max(0.0);
             let frame = [r[0] - f + dx - dx.max(0.0), r[1] - f + dy - dy.max(0.0), r[2] + f + dx - dx.min(0.0), r[3] + f + dy - dy.min(0.0)];
-            // An opaque background hides the shadow under a round edge better than a cut does: Chrome cuts one pixel further in.
-            let edge = if !inset && !edge.is_square() && opaque { edge.inset(1, 1, 1, 1) } else { edge };
             let at = self.list.casts.len() as u32;
-            self.list.casts.push(crate::shadow::Cast { edge, soft, rad: shape.rad, frame, sigma, inset, color });
+            self.list.casts.push(crate::shadow::Cast { edge: hole, soft, rad: shape.rad, frame, sigma, inset, color });
             self.push(line, Item::Cast(at));
         }
     }
@@ -1749,7 +1749,7 @@ impl<'a> Builder<'a> {
             return;
         }
         // One line all around, for a box that a transform moves by a part of a pixel: the sides share the pixels of the corners.
-        if !self.lay.slides.is_empty() && [td, rd, bd, ld] == [Dash::Solid; 4] && [rc, bc, lc] == [tc; 3] && [right, bottom, left] == [top; 3] && tc >> 24 != 0 {
+        if (!self.lay.slides.is_empty() || !self.lay.turns.is_empty()) && [td, rd, bd, ld] == [Dash::Solid; 4] && [rc, bc, lc] == [tc; 3] && [right, bottom, left] == [top; 3] && tc >> 24 != 0 {
             let outer = Shape::square(b);
             let shape = self.list.shapes.len() as u32;
             self.list.shapes.extend([outer, outer.inset(top, right, bottom, left)]);
@@ -1761,8 +1761,13 @@ impl<'a> Builder<'a> {
             Dash::Solid => this.rect(line, r, color),
             _ => this.dashes(line, r, horizontal, width, color, dash == Dash::Dotted),
         };
-        // A dashed side runs the whole length of the box, as in Chrome, and the sides next to it overlap in the corners.
-        let across = |d: Dash, full: IRect, short: IRect| if d == Dash::Solid { short } else { full };
+        // A dashed side runs the whole length of the box, as in Chrome, and the sides next to it overlap in the corners. A solid one does too: that shows
+        // when the edges are between two pixels.
+        let turned = !self.lay.turns.is_empty() && {
+            let c = if top > 0 { tc } else { bc };
+            c >> 24 == 255 && (left == 0 || lc == c) && (right == 0 || rc == c) && (bottom == 0 || bc == c)
+        };
+        let across = |d: Dash, full: IRect, short: IRect| if d == Dash::Solid && !turned { short } else { full };
         if top > 0 {
             side(self, IRect { y1: b.y0 + top, ..b }, true, top, tc, td);
         }
