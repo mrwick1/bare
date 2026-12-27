@@ -805,6 +805,8 @@ impl Page {
     }
 
     fn frame_pass(&mut self) {
+        // A script changed the faces (`document.fonts.add()`): the text needs a new layout.
+        self.stale |= self.fonts_moved();
         crate::force::frame(self.frame.is_none() || self.stale);
         let window = self.moving;
         if let Some(b) = self.browser() {
@@ -820,7 +822,7 @@ impl Page {
             }
             self.fonts_ready();
             // The version of the face set is part of the key: a face that loaded changes the width of text, so all is laid out again.
-            let doc = self.doc_id() + ((self.fonts.set.version as usize) << 32);
+            let doc = self.doc_id() + ((self.fonts.link.version() as usize) << 32);
             let key = self.browser().map(|b| (doc, b.render_key()));
             if self.frame.is_none() && key.is_some() && key == self.waiting_sheet {
                 return;
@@ -913,6 +915,10 @@ impl Page {
         // A picture that arrived is a change of the page: the next call (a capture waits for the pictures) sees it.
         let (arrived, finished) = self.images_step();
         self.stale |= arrived;
+        // A script waits for the fonts (`document.fonts.ready`): the frame after a change asks for the next faces, and tells it that the text is laid out.
+        if self.fonts.link.owes_frame() {
+            self.frame_now();
+        }
         // A playing video: its newest frame is a change, and the next tick comes at the frame rate.
         let (frame, playing) = self.browser().map_or((false, false), |b| b.media_frames());
         self.stale |= frame;
