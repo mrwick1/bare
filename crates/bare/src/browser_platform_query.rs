@@ -27,6 +27,7 @@ pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> 
     for target in [p.element, p.document] {
         table!(rows1 = [
             Row::method(1, "getElementsByTagName", 1, by_tag),
+            Row::method(1, "getElementsByTagNameNS", 2, by_tag_ns),
             Row::method(1, "getElementsByClassName", 1, by_class),
         ]);
         let targets = [d.obj_local(s, target)];
@@ -53,6 +54,19 @@ fn collect<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, root: bare_html::dom::Node
         }
     }
     Ok(out)
+}
+
+/// `getElementsByTagNameNS(namespace, localName)`: `*` matches every namespace or name. The case counts.
+fn by_tag_ns<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let root = d.nd_s(s, this)?;
+    if a.len() < 2 {
+        return Err(s.type_error("Failed to execute 'getElementsByTagNameNS': 2 arguments required."));
+    }
+    let arg0 = arg_s::<E>(s, a, 0);
+    let uri = crate::browser_namespace::ns_arg(d, s, arg0)?.unwrap_or_default();
+    let name = d.arg_str_s(s, a, 1)?;
+    let ids = collect(d, s, root, |doc, c| ((name == "*" || doc.element_name(c) == name) && (uri == "*" || doc.element_uri(c) == uri), 0))?;
+    wrap_coll_s(d, s, &ids)
 }
 
 fn by_tag<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {

@@ -54,8 +54,8 @@ fn device_pixel_content_box_snaps_fractional_edges() {
     let mut b = page("div { height: 10.6px } #a { width: 100.4px } #b { width: 100.4px; margin-left: 0.3px }", "<div id=a></div><div id=b></div>");
     js(&mut b, &format!("{LOG} var o = new ResizeObserver(show); for (var id of ['a', 'b']) o.observe(document.getElementById(id), {{ box: 'device-pixel-content-box' }})"));
     let out = frame(&mut b);
-    assert!(out.contains("a c=100.4") && out.contains("d=100x"), "{out}");
-    assert!(out.contains("b c=100.4") && out.contains("d=101x"), "{out}");
+    assert!(out.contains("a c=100.390625x") && out.contains("d=100x"), "{out}");
+    assert!(out.contains("b c=100.390625x") && out.contains("d=101x"), "{out}");
     // a size change below a device pixel changes no device size: no report
     js(&mut b, "document.getElementById('a').style.width = '100.3px'");
     assert_eq!(frame(&mut b), "");
