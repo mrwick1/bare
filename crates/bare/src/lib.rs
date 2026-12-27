@@ -296,6 +296,8 @@ mod browser_cors_tests;
 #[cfg(test)]
 mod browser_fetch_origin_tests;
 #[cfg(test)]
+mod browser_fetch_cache_tests;
+#[cfg(test)]
 mod browser_referer_tests;
 #[cfg(test)]
 mod browser_fetch_integrity_tests;
