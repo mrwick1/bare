@@ -606,11 +606,8 @@ fn item(cx: &mut Cx, container: NodeId, node: NodeId, last: Option<NodeId>, spac
     if row && crate::block::natural(cx, node).is_some() {
         // A picture that stretches to a height that is known takes its width from it.
         let stretch = it.align == K::Stretch && !wrap && auto(P::Height) && it.margins[2].is_some() && it.margins[3].is_some();
-        let w = match space.height.filter(|_| stretch) {
-            Some(h) => block::picture_width_at(cx, node, (h - it.margin(2) - it.margin(3) - bpy).max(0.0), (Some(space.width), space.height)),
-            None => block::picture_width(cx, node, (Some(space.width), space.height)),
-        };
-        measured = w.map(|w| (w, w));
+        let tall = space.height.filter(|_| stretch).map(|h| (h - it.margin(2) - it.margin(3) - bpy).max(0.0));
+        measured = block::picture_basis(cx, node, tall, (Some(space.width), space.height)).map(|w| (w, w));
     }
     let mut measure = |cx: &mut Cx| *measured.get_or_insert_with(|| intrinsic::sizes(cx, node));
     let basis = match style.get(P::FlexBasis) {

@@ -609,6 +609,8 @@ struct LazyPixels {
     px: std::sync::OnceLock<std::sync::Arc<[u32]>>,
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
     draw: Option<Draw>,
+    /// The size of a picture of shapes, as its file gives it.
+    own: Option<Own>,
     /// Dropped with the pixels (`Pixels::counted`).
     _count: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
@@ -623,18 +625,27 @@ impl WeakPixels {
     }
 }
 
+/// The natural size of a picture of shapes, not rounded. `w` and `h` are 0 when the file has only a ratio (`viewBox`): the picture is as wide as
+/// its room. `ratio` (width to height) is 0 when it has none: each side has its own size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Own {
+    pub w: f32,
+    pub h: f32,
+    pub ratio: f32,
+}
+
 /// Draws a vector picture at a width and a height.
 type Draw = Box<dyn Fn(u32, u32) -> Vec<u32> + Send + Sync>;
 
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), draw: None, _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), draw: None, own: None, _count: None }))
     }
 
     /// `px`, and a `count` that is dropped when the last clone goes: what the pixels take from a budget comes back then.
     pub fn counted(px: std::sync::Arc<[u32]>, count: impl std::any::Any + Send + Sync) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, _count: Some(Box::new(count)) }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, own: None, _count: Some(Box::new(count)) }))
     }
 
     /// A name for the pixels that does not keep them.
@@ -643,9 +654,14 @@ impl Pixels {
     }
 
     /// `lazy` for a picture of shapes: `draw` gives its pixels at any size, and `(w, h)` is its own size.
-    pub fn vector((w, h): (u32, u32), draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
+    pub fn vector((w, h): (u32, u32), own: Own, draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
         let make = draw.clone();
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), draw: Some(Box::new(draw)), _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), draw: Some(Box::new(draw)), own: Some(own), _count: None }))
+    }
+
+    /// The size that the file of a picture of shapes gives.
+    pub fn own(&self) -> Option<Own> {
+        self.0.own
     }
 
     /// Is it a picture of shapes (`vector`)?
@@ -676,7 +692,7 @@ impl Pixels {
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, _count: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, draw: None, own: None, _count: None }))
     }
 }
 

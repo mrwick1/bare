@@ -1420,7 +1420,7 @@ impl<'a> Builder<'a> {
                 // The computed width is a whole number already (`Styles` snaps it, as Chrome does).
                 Value::Keyword(Keyword::Dashed) => (w as i32, argb(style.color(c)), Dash::Dashed),
                 Value::Keyword(Keyword::Dotted) => (w as i32, argb(style.color(c)), Dash::Dotted),
-                Value::Keyword(Keyword::Double | Keyword::Groove | Keyword::Ridge | Keyword::Inset | Keyword::Outset) => (w as i32, argb(style.color(c)), Dash::Relief),
+                Value::Keyword(Keyword::Double | Keyword::Groove | Keyword::Ridge | Keyword::Inset | Keyword::Outset) => (w as i32, argb(style.relief(c as usize - Property::BorderTopColor as usize)), Dash::Relief),
                 _ => (w as i32, argb(style.color(c)), Dash::Solid),
             }
         };

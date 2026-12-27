@@ -556,12 +556,15 @@ impl Page {
         self.visible_box(h)?;
         self.reveal(h, Align::IfNeeded);
         let r = self.visible_box(h)?;
-        let mut view = (0.0, 0.0);
+        let (mut view, mut edge) = ((0.0, 0.0), (0.0, 0.0));
         self.scroll_with(|g, _| {
             view = g.view();
+            // The page of the frame starts inside the border and the padding.
+            let px = |a, b| g.styles.style(h.node).map_or(0.0, |s| s.px(a).max(0.0) + s.px(b).max(0.0));
+            edge = (px(Property::BorderLeftWidth, Property::PaddingLeft), px(Property::BorderTopWidth, Property::PaddingTop));
             false
         });
-        let (x, y) = (r.x as f64 + pt.0, r.y as f64 + pt.1);
+        let (x, y) = ((r.x + edge.0) as f64 + pt.0, (r.y + edge.1) as f64 + pt.1);
         if x < 0.0 || y < 0.0 || x >= (r.x + r.w).min(view.0) as f64 || y >= (r.y + r.h).min(view.1) as f64 {
             return Err(Refusal::Hidden("the point of the target is outside the window or the box of its frame (a clip or an overflow hides it)"));
         }
