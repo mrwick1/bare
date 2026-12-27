@@ -57,3 +57,7 @@ New file `crates/bare/src/browser_used_shared_tests.rs` (12 tests).
 - Frame documents: they read as empty before and after.
 - Miri: no unsafe code changed.
 - Not run: the full test suite, the cost matrix.
+
+## After the merge with main
+
+`browser_resize_device_box_tests::device_pixel_content_box_snaps_fractional_edges` fails on this branch and on plain main in the same way: main puts lengths on the 1/64 px grid now (100.4 is 100.390625), and the test expects 100.4. This change does not touch that path.
