@@ -1,6 +1,6 @@
 # Dead blocks go back at once; no collection every 32 rounds
 
-Base: 2b0c4784. Machine: archmachine (Ryzen 9 5900HX, 16 threads, shared with other builds). Measurements: `perf stat -e instructions:u`, 3 runs per cell, release build with symbols. Page and scripts: `~/.cache/10wh/fix/gc-release/`.
+Base: 2b0c4784. Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Measurements: `perf stat -e instructions:u`, 3 runs per cell, release build with symbols. Page and scripts: `~/.cache/10wh/fix/gc-release/`.
 
 ## Fix 1: dead blocks go back at the end of the collection
 
