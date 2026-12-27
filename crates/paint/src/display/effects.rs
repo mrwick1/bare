@@ -254,7 +254,7 @@ impl Builder<'_> {
     pub(super) fn backdrop(&mut self, f: &Fragment, style: &ComputedStyle) {
         let Some(v) = style.pictures().find(Property::BackdropFilter) else { return };
         let b = border_box(f);
-        let round = radii(self.tree.styles, style, b);
+        let round = radii(self.tree.styles, style, f, b);
         if let (None, Value::Length(Length::Px(sigma))) = (round, v) {
             if sigma > 0.0 {
                 self.list.items.push(Item::Backdrop { r: b, sigma });

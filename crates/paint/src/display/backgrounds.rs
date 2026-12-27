@@ -355,7 +355,7 @@ impl Builder<'_> {
         let get = |p| each(styles, set.get(p));
         let (clip, mode, op) = (get(Property::MaskClip), get(Property::MaskMode), get(Property::MaskComposite));
         let b = border_box(f);
-        let x = Boxed { f, i, style, b, round: radii(styles, style, b), canvas: None };
+        let x = Boxed { f, i, style, b, round: radii(styles, style, f, b), canvas: None };
         let mut out = Vec::new();
         for i in (0..images.len()).rev() {
             let at = self.list.items.len();
