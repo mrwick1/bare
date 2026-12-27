@@ -54,10 +54,21 @@ fn relief(c: u32, dark: bool) -> u32 {
     match (dark, black) {
         (true, true) => light(c),
         (false, true) => light(light(c)),
+        // A color that is light already stays as it is (Chrome 159, measured on 60 colors).
+        (false, false) if luminance(c) > 0.831 => c,
         (false, false) => light(c),
         (true, false) if c & 0xff_ffff == 0xff_ffff => c & 0xff00_0000 | 0xab_abab,
         (true, false) => times(c, ((top(c) - 0.33) / top(c)).max(0.0)),
     }
+}
+
+/// The relative luminance (WCAG 2).
+fn luminance(c: u32) -> f32 {
+    let of = |k: u32| {
+        let v = (c >> k & 255) as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * of(16) + 0.7152 * of(8) + 0.0722 * of(0)
 }
 
 /// The bands of a side, the outer first. `first`: the top or the left side.
