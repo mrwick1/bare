@@ -320,6 +320,18 @@ impl FaceTables {
         kern
     }
 
+    /// How much closer (below 0) or wider a space and the letter `c` after it are, in 1/1000 em.
+    pub fn after_space(&self, c: char) -> i32 {
+        if !self.space_kern {
+            return 0;
+        }
+        let kern = match (self.index(' '), self.index(c)) {
+            (Some(a), Some(b)) => self.pair(&mut lock(&self.rows), a, b),
+            _ => self.word_width(&String::from_iter([' ', c])) - self.space_adv - self.word_width(c.encode_utf8(&mut [0; 4])),
+        };
+        (kern as f32 * (1000 * FINE) as f32 / self.upem as f32).round() as i32
+    }
+
     /// The width of a word on the table path, in shaper units. `None` when the word has a letter outside the set, a forbidden glyph
     /// sequence, or the gate is off. It equals `shaped_width` (a test checks it on real text).
     pub fn table_width(&self, word: &str) -> Option<i32> {

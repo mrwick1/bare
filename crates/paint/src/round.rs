@@ -14,11 +14,12 @@ use std::rc::Rc;
 const KEPT: usize = 8;
 const KEPT_BYTES: usize = 4096;
 /// The largest mask that is made: a corner of about 2,000 px.
-const MAX: usize = 1 << 22;
+pub(crate) const MAX: usize = 1 << 22;
 
 #[derive(PartialEq, Clone, Copy)]
 struct Key {
     outer: [f32; 8],
+    under: [f32; 4],
     /// The hole of a ring: its box and its corners.
     inner: Option<(IRect, [f32; 8])>,
     w: i32,
@@ -26,12 +27,15 @@ struct Key {
     small: bool,
     /// The rows of a ring, 64 at most when its mask has fewer: more change nothing (`Whole::h`).
     rows: i32,
+    /// The part of a pixel that the shape is moved by.
+    by: (f32, f32),
 }
 
 /// The coverage of one shape, or of a ring.
 pub struct Round {
     mask: Rc<Vec<u8>>,
-    r: IRect,
+    /// The pixels that the shape touches.
+    pub r: IRect,
     w: i32,
     h: i32,
     /// The columns at the left and the rows at the top before the middle ones.
@@ -46,8 +50,16 @@ thread_local! {
 impl Round {
     /// The mask of `s`, or of what is in `s` and not in `hole`. `None`: the corners are too big for a mask.
     pub fn new(s: &Shape, hole: Option<&Shape>) -> Option<Round> {
+        Round::slid(s, hole, (0.0, 0.0))
+    }
+
+    /// `new`, moved by `by` pixels.
+    pub fn slid(s: &Shape, hole: Option<&Shape>, by: (f32, f32)) -> Option<Round> {
         let r = s.r;
         let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
         let hole = hole.filter(|i| !i.r.is_empty());
         // Half of the side, exactly: a radius that was made smaller to fit is a bit off, and that would leave a line between two curves.
         let mut rad = s.rad;
@@ -67,15 +79,24 @@ impl Round {
                 *a = (*a).max(b);
             }
         }
-        let [left, top, right, bottom] = ends;
-        let (mw, mh) = (w.min(left + right + 1), h.min(top + bottom + 1));
+        // The row and the column in the middle are whole.
+        for (end, by) in ends.iter_mut().zip([s.under[3], s.under[0], s.under[1], s.under[2]]) {
+            *end = (*end).max(by.ceil() as i32);
+        }
+        let [mut left, mut top, right, bottom] = ends;
+        // A move by a part of a pixel cuts the edges: one more column and row, all of them with their own coverage.
+        let part = (by.0 - by.0.floor(), by.1 - by.1.floor());
+        let more = (i32::from(part.0 > 0.0), i32::from(part.1 > 0.0));
+        let (w, h) = (w + more.0, h + more.1);
+        (left, top) = (left + more.0, top + more.1);
+        let (mw, mh) = (w.min(left + right + more.0 + 1), h.min(top + bottom + more.1 + 1));
         let (cut_x, cut_y) = (w - mw, h - mh);
         if mw <= 0 || mh <= 0 || mw as usize > analytic::MAX_SIDE || mh as usize > analytic::MAX_SIDE || mw as usize * mh as usize > MAX {
             return None;
         }
         let small = analytic::is_small(w as usize, h as usize);
         let hole = hole.map(|i| (IRect { x0: i.r.x0 - r.x0, y0: i.r.y0 - r.y0, x1: i.r.x1 - r.x0 - cut_x, y1: i.r.y1 - r.y0 - cut_y }, i.rad));
-        let key = Key { outer: rad, inner: hole, w: mw, h: mh, small, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 } };
+        let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 }, by: part };
         let mask = MASKS.with_borrow_mut(|m| {
             if let Some(k) = m.iter().position(|e| e.0 == key) {
                 m[..=k].rotate_right(1);
@@ -83,13 +104,24 @@ impl Round {
             }
             let mut mask = vec![0u8; mw as usize * mh as usize];
             let mut segs = Vec::with_capacity(40);
-            let own = [0.0, 0.0, mw as f32, mh as f32];
+            let (iw, ih) = (mw - more.0, mh - more.1);
+            let [ut, ur, ub, ul] = s.under;
+            let own = [ul + part.0, ut + part.1, iw as f32 - ur + part.0, ih as f32 - ub + part.1];
+            let [a, b, c, d, e, f, g, h2] = rad;
+            let rad = [a - ul, b - ut, c - ur, d - ut, e - ur, f - ub, g - ul, h2 - ub].map(|v| v.max(0.0));
             match &hole {
-                Some((i, q)) if is_stroke(&rad, *i, q, (mw, mh)) => stroke(&mut segs, own, &rad, i.x0 as f32, &mut mask, mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false }),
+                // Square edges between two pixels.
+                None if more != (0, 0) && rad == [0.0; 8] => crate::edges::fill(own, &mut mask, mw as usize),
+                Some((i, q)) if more != (0, 0) && rad == [0.0; 8] && *q == [0.0; 8] && [i.y0, iw - i.x1, ih - i.y1] == [i.x0; 3] => {
+                    let side = i.x0 as f32;
+                    let half = side / 2.0;
+                    crate::edges::frame([own[0] + half, own[1] + half, own[2] - half, own[3] - half], (side, side), &mut mask, mw as usize);
+                }
+                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, &mut mask, mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false }),
                 _ => {
                     outline(&mut segs, own, &rad, false);
                     if let Some((r, rad)) = &hole {
-                        outline(&mut segs, [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32), rad, true);
+                        outline(&mut segs, [r.x0 as f32 + part.0, r.y0 as f32 + part.1, r.x1 as f32 + part.0, r.y1 as f32 + part.1], rad, true);
                     }
                     analytic::fill_as(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: hole.is_none(), evenodd: false });
                 }
@@ -101,7 +133,7 @@ impl Round {
             }
             mask
         });
-        Some(Round { mask, r, w: mw, h: mh, left, top })
+        Some(Round { mask, r: reach(r, by), w: mw, h: mh, left, top })
     }
 
     /// The row of the mask for the row `y` of the canvas, which is in the box.
@@ -122,6 +154,11 @@ impl Round {
         let l = self.r.x0 + self.left.min(self.w);
         (l, (self.r.x1 - (self.w - self.left - 1).max(0)).max(l))
     }
+}
+
+/// The pixels that the box `r` touches after a move by `by` pixels.
+pub(crate) fn reach(r: IRect, (x, y): (f32, f32)) -> IRect {
+    IRect { x0: r.x0 + x.floor() as i32, y0: r.y0 + y.floor() as i32, x1: r.x1 + x.ceil() as i32, y1: r.y1 + y.ceil() as i32 }
 }
 
 /// The mask of a line of 1 px on a circle that is `d` wide, and its side: 1 px more than the circle on each side.
@@ -163,7 +200,7 @@ fn corners([x0, y0, x1, y1]: [f32; 4], q: &[f32; 8]) -> [[Pt; 3]; 4] {
 }
 
 /// The outline of a box, clockwise from its bottom left. `back`: the other way round.
-fn outline(out: &mut Vec<Seg>, r: [f32; 4], q: &[f32; 8], back: bool) {
+pub(crate) fn outline(out: &mut Vec<Seg>, r: [f32; 4], q: &[f32; 8], back: bool) {
     let from = out.len();
     let corners = corners(r, q);
     let mut at = corners[3][2];

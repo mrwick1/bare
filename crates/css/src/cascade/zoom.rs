@@ -21,7 +21,7 @@ pub(super) fn scaled(l: Length, k: f32) -> Length {
 }
 
 /// The parts of a sum, each times its factor: `k` for the units of `scaled`, `em` for the others.
-fn sum(l: &Linear, k: f32, em: f32) -> Linear {
+pub(super) fn sum(l: &Linear, k: f32, em: f32) -> Linear {
     let mut out = [0.0; calc::SLOTS];
     for part in l.parts() {
         let part = match part {

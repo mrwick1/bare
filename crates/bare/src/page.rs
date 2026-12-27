@@ -726,6 +726,11 @@ impl Page {
         (self.listed, self.built, self.stale) = (false, false, true);
     }
 
+    /// The next frame is made from nothing: the key matches no frame, so `refresh` is not tried.
+    pub(crate) fn relayout(&mut self) {
+        self.key = (0, [0; 8]);
+    }
+
     /// The page changed outside the window events (a driver ran a script): the next frame checks the render key.
     pub fn touched(&mut self) {
         self.stale = true;
