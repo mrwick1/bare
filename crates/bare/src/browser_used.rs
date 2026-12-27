@@ -272,7 +272,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// The content box of `n`: its border box less border, padding and scrollbars.
-    fn content_box(&self, n: NodeId) -> G<Rect> {
+    pub(crate) fn content_box(&self, n: NodeId) -> G<Rect> {
         let r = self.border_box(n).ok_or(INLINE_CB)?;
         let style = self.tree.style(n);
         let b = |p| style.px(p).max(0.0);
