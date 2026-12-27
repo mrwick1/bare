@@ -530,7 +530,7 @@ impl Plan {
                 let bp = cell.border.horizontal() + padding.horizontal();
                 let (min, max) = intrinsic::sizes(cx, n);
                 let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
-                let mut limit = |p| match style.get(p) {
+                let limit = |p| match style.get(p) {
                     // A percent does not count here.
                     Value::Length(Length::Percent(_)) => None,
                     v => block::resolve(cx, v, None).map(|w| if border_box { w.max(bp) } else { w + bp }),

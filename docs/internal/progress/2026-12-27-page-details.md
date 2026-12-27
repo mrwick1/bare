@@ -1,6 +1,6 @@
 # Details of real pages: picture sizes, border colors and table parts
 
-2026-12-27. Branch `fix/page-details`, base `56cee69d1`.
+2026-12-27. Branch `fix/page-details`, base `2252287f6`.
 
 ## What changed
 
@@ -14,22 +14,32 @@
 
 ## Pixels
 
-Pixels that differ from Chrome 159, of 1,152,000. The branch has no part of PR #1538 yet.
+Pixels that differ from Chrome 159, of 1,152,000.
 
 | Page | Pixels |
 |---|---:|
 | kernel.org | 1,057 |
-| news.ycombinator.com | 1,067 |
-| w3.org css-grid-1 | 2,074 |
-| postgresql.org | 2,524 |
-| pypi.org | 5,346 |
-| go.dev | 14,052 |
+| news.ycombinator.com | 959 |
+| w3.org css-grid-1 | 2,080 |
+| postgresql.org | 2,488 |
+| pypi.org | 5,076 |
+| go.dev | 13,922 |
 
 The new tests hold values of Chrome: `picture_sizes.rs`, `hr_and_cells.rs`, `relief_colors.rs`.
 
 ## Cost
 
-COST
+144 rows of `cost_matrix.sh`, against `dd3c87c0b`, both allocators, instruction counts on archMachine. The mean is -0.336% with glibc.
+
+Over the rule under both allocators:
+
+| Row | glibc | mimalloc |
+|---|---:|---:|
+| `examples/style_load attrs 10` | +0.625% | +0.608% |
+
+The first version of this row was +1.45%. The rest is the read of `bordercolor`, `frameborder` and `noshade`: hypothesis, not split further.
+
+Three changes keep the cost down: the tree stores its root element once, an attribute is looked up in the list by its stored name, and a table of word lengths skips words that are no system color.
 
 ## Gaps
 

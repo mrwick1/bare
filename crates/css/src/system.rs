@@ -49,6 +49,17 @@ const COLORS: [(&str, &str, &str); 44] = [
     ("windowtext", "#000000", "#ffffff"),
 ];
 
+/// How long the names that start with this byte are: one bit for each length. Almost every other word ends here.
+const LENGTHS: [u32; 128] = {
+    let (mut out, mut i) = ([0; 128], 0);
+    while i < COLORS.len() {
+        let name = COLORS[i].0.as_bytes();
+        out[name[0] as usize] |= 1 << name.len();
+        i += 1;
+    }
+    out
+};
+
 /// `text` with each system color replaced, or `None` when it has none.
 #[cold]
 #[inline(never)]
@@ -83,7 +94,7 @@ pub fn replace(text: &str) -> Option<String> {
 
 fn color(word: &[u8]) -> Option<&'static (&'static str, &'static str, &'static str)> {
     let mut low = [0; 24];
-    let low = low.get_mut(..word.len()).filter(|_| word.len() >= 4)?;
+    let low = low.get_mut(..word.len()).filter(|_| LENGTHS[usize::from(word[0] | 32) & 127] >> word.len() & 1 == 1)?;
     low.copy_from_slice(word);
     low.make_ascii_lowercase();
     COLORS.binary_search_by(|c| c.0.as_bytes().cmp(low)).ok().map(|i| &COLORS[i])

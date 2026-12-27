@@ -89,6 +89,8 @@ impl Kind {
 pub struct Tree<'a> {
     pub doc: &'a Document,
     pub styles: &'a Styles,
+    /// The root element.
+    top: Option<NodeId>,
     // A `&'a` is a reference that must not outlive `'a`: the `Tree` cannot live longer than the DOM and the styles.
     // JS has no such rule: the garbage collector keeps the objects alive.
     br: Option<Atom>,
@@ -131,7 +133,8 @@ pub struct Initial {
 
 impl<'a> Tree<'a> {
     pub fn new(doc: &'a Document, styles: &'a Styles) -> Tree<'a> {
-        Tree { doc, styles, br: doc.find_atom("br"), wbr: doc.find_atom("wbr"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), quirks: doc.mode() != bare_html::doctype::Mode::Standards, used: styles.groups() }
+        let top = doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }));
+        Tree { doc, styles, top, br: doc.find_atom("br"), wbr: doc.find_atom("wbr"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), quirks: doc.mode() != bare_html::doctype::Mode::Standards, used: styles.groups() }
     }
 
     /// A line may break at a `<wbr>`.
@@ -238,7 +241,7 @@ impl<'a> Tree<'a> {
                 match display {
                     // A column and a column group make no box: they only give widths to the table (`table.rs`).
                     Keyword::None | Keyword::TableColumn | Keyword::TableColumnGroup => Kind::None,
-                    _ if self.doc.flat_parent(node) == Some(self.doc.root()) => Kind::Block,
+                    _ if Some(node) == self.top => Kind::Block,
                     // An `svg` in an `svg` is a part of the drawing (`paint`), also with `display: block`.
                     _ if Some(name) == self.svg && self.doc.flat_parent(node).is_some_and(|p| self.doc.is_foreign(p)) => Kind::None,
                     // The unusual elements of CSS Display 3 (Appendix B) and the elements of SVG and MathML make no box with `contents`.

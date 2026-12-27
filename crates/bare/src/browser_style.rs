@@ -705,7 +705,7 @@ pub(crate) fn ensure<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
 }
 
 /// Every name that has an accessor.
-fn names() -> impl Iterator<Item = &'static str> {
+pub(crate) fn names() -> impl Iterator<Item = &'static str> {
     let core = Property::LISTED.iter().map(|p| p.name()).chain(SHORTHANDS.iter().copied()).chain(blk::WHOLE);
     // Legacy aliases have their own accessor names and share the canonical property. The picture properties are not in the list of
     // `getComputedStyle`, and pages read and write them by name.
