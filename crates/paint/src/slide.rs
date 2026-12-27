@@ -4,6 +4,7 @@
 
 use crate::canvas::{Canvas, IRect, Shape};
 use crate::display::Item;
+use crate::gradient::Edge;
 use crate::layer::{Layer, Part};
 use crate::round::reach;
 use crate::{State, dev, moved};
@@ -56,10 +57,18 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, item: Item, next: Option
         Item::Gradient { r, at: k } if s == 1.0 => {
             let g = &list.gradients[k as usize];
             let to = at(r);
+            if let Some((from, n, how)) = g.path {
+                let mut segs = list.segs[from as usize..(from + n) as usize].to_vec();
+                segs.iter_mut().for_each(|g| g.each(|p| *p = (p.0 + by.0, p.1 + by.1)));
+                if let Some(c) = canvas.cover_path(&segs, how, off, s, clip) {
+                    canvas.draw_gradient(reach(to.r, by), clip, off, s, &g.slid(r, by), &list.ramp, Edge::Cover(&c), st.row);
+                }
+                return None;
+            }
             let edge = if g.shape == u32::MAX { to } else { moved(&list.shapes[g.shape as usize], off) };
             let g = g.slid(r, by);
             let ramp = &list.ramp;
-            cut(st, canvas, &edge, clip, |st, canvas| canvas.draw_gradient(reach(to.r, by), clip, off, s, &g, ramp, None, st.row));
+            cut(st, canvas, &edge, clip, |st, canvas| canvas.draw_gradient(reach(to.r, by), clip, off, s, &g, ramp, Edge::Box, st.row));
         }
         Item::PushClip(r) => {
             let sh = at(r);

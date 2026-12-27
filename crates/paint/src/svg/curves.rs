@@ -21,6 +21,29 @@ pub enum How {
     Thin { width: f32 },
 }
 
+impl How {
+    /// The width of a `Frame` across x and across y.
+    pub(crate) fn wide(self, segs: &[Seg]) -> (f32, f32) {
+        if self == How::Frame { segs[1].start() } else { (0.0, 0.0) }
+    }
+
+    /// The pieces that tell where the shape is.
+    pub(crate) fn shown(self, segs: &[Seg]) -> &[Seg] {
+        if matches!(self, How::Frame | How::Fill { hull: true, .. }) { &segs[..1] } else { segs }
+    }
+
+    /// The box of all pixels that the shape can touch: left, top, right, bottom.
+    pub(crate) fn bounds(self, segs: &[Seg]) -> Option<[f32; 4]> {
+        let wide = self.wide(segs);
+        let edge = match self {
+            How::Thin { .. } => 1.0,
+            How::Frame => wide.0.max(wide.1).ceil(),
+            _ => 0.0,
+        };
+        crate::analytic::bounds(self.shown(segs)).map(|b| [b[0] - edge, b[1] - edge, b[2] + edge, b[3] + edge])
+    }
+}
+
 /// The outline of `node` in user units. `None`: it is not a shape.
 pub(super) fn outline(on: &On<'_>, node: NodeId, name: &str) -> Option<Vec<Verb>> {
     let mut out = Vec::new();

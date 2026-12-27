@@ -395,8 +395,15 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             }
             Item::Gradient { r, at: k } => {
                 let g = &list.gradients[k as usize];
-                let round = (g.shape != u32::MAX).then(|| shape(g.shape));
-                canvas.draw_gradient(at(r), clip, off, s, g, &list.ramp, round, st.row)
+                if let Some((from, n, how)) = g.path {
+                    std::hint::cold_path();
+                    if let Some(c) = canvas.cover_path(&list.segs[from as usize..(from + n) as usize], how, off, s, clip) {
+                        canvas.draw_gradient(at(r), clip, off, s, g, &list.ramp, gradient::Edge::Cover(&c), st.row);
+                    }
+                    continue;
+                }
+                let edge = if g.shape == u32::MAX { gradient::Edge::Box } else { gradient::Edge::Round(shape(g.shape)) };
+                canvas.draw_gradient(at(r), clip, off, s, g, &list.ramp, edge, st.row)
             }
             Item::Backdrop { r, sigma } => canvas.blur(at(r).intersect(clip), sigma * s),
             Item::PushLayer { r, alpha } => {

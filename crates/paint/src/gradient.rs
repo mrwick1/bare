@@ -37,6 +37,8 @@ pub struct Paint {
     pub repeat: (bool, bool),
     /// The place of the round corners in `DisplayList::shapes`, or `u32::MAX`.
     pub shape: u32,
+    /// For an SVG shape: its outline in `DisplayList::segs`.
+    pub(crate) path: Option<(u32, u32, crate::svg::How)>,
     field: Field,
     /// The entries in `DisplayList::ramp`.
     ramp: (u32, u32),
@@ -74,10 +76,19 @@ impl Paint {
             Along::Round { cx, cy, m } => Field::Oval { cx: cx - x, cy: cy - y, m },
         };
         let from = ramp.len() as u32;
+        let mut push = |pos, [a, r, g, b]: [f32; 4]| ramp.push(Entry { pos, pre: [r * a, g * a, b * a, a * 255.0], packed: 0 });
+        let mut last: Option<(f32, [f32; 4])> = None;
         for &(pos, color) in &server.stops {
-            let a = (color >> 24) as f32 / 255.0;
-            let pre = [color >> 16 & 255, color >> 8 & 255, color & 255].map(|c| c as f32 * a);
-            ramp.push(Entry { pos, pre: [pre[0], pre[1], pre[2], a * 255.0], packed: 0 });
+            let c = [(color >> 24) as f32 / 255.0, (color >> 16 & 255) as f32, (color >> 8 & 255) as f32, (color & 255) as f32];
+            // SVG mixes the colors before the alpha, and the ramp after it. Short pieces make the difference less than 0.02 of a level.
+            if let Some((p, l)) = last && l[0] != c[0] && l[1..] != c[1..] && pos > p {
+                for i in 1..64 {
+                    let k = i as f32 / 64.0;
+                    push(p + (pos - p) * k, std::array::from_fn(|i| l[i] + (c[i] - l[i]) * k));
+                }
+            }
+            push(pos, c);
+            last = Some((pos, c));
         }
         for e in &mut ramp[from as usize..] {
             e.packed = pack(e.pre);
@@ -88,6 +99,7 @@ impl Paint {
             origin: (r.x0, r.y0),
             repeat: (false, false),
             shape: u32::MAX,
+            path: None,
             field,
             ramp: (from, ramp.len() as u32),
             period: (server.repeat && last > first).then_some((0.0, 1.0)),
@@ -351,7 +363,7 @@ impl Paint {
             };
         }
         let opaque = ramp[start..].iter().all(|e| e.packed >> 24 == 255);
-        Paint { tile, origin, repeat, shape: u32::MAX, field, ramp: (start as u32, ramp.len() as u32), period, opaque }
+        Paint { tile, origin, repeat, shape: u32::MAX, path: None, field, ramp: (start as u32, ramp.len() as u32), period, opaque }
     }
 }
 
@@ -543,12 +555,24 @@ impl Axis {
     }
 }
 
+/// What cuts a gradient.
+pub enum Edge<'a> {
+    Box,
+    Round(Shape),
+    Cover(&'a crate::canvas::Cover),
+}
+
 impl Canvas<'_> {
     /// Draw `g` inside `r` and `clip`. `off` moves the page, and `s` is the device pixels for each CSS pixel. `r`, `clip` and `shape` are
     /// in device pixels. `row` is a buffer that stays between calls. Not inline: the loop of a display list is hot.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    pub fn draw_gradient(&mut self, r: IRect, clip: IRect, off: (i32, i32), s: f32, g: &Paint, ramp: &[Entry], shape: Option<Shape>, row: &mut Vec<u32>) {
+    pub fn draw_gradient(&mut self, r: IRect, clip: IRect, off: (i32, i32), s: f32, g: &Paint, ramp: &[Entry], edge: Edge<'_>, row: &mut Vec<u32>) {
+        let (shape, cover) = match edge {
+            Edge::Box => (None, None),
+            Edge::Round(s) => (Some(s), None),
+            Edge::Cover(c) => (None, Some(c)),
+        };
         let mut r = r;
         let axis = |off: i32, origin: i32, size: u32| Axis { zero: (0.5 - off as f32) / s - origin as f32, step: 1.0 / s, size: size as f32 };
         let (xs, ys) = (axis(off.0, g.origin.0, g.tile.0), axis(off.1, g.origin.1, g.tile.1));
@@ -562,7 +586,7 @@ impl Canvas<'_> {
             let (a, b) = edge(g.origin.1, g.tile.1, off.1);
             (r.y0, r.y1) = (r.y0.max(a), r.y1.min(b));
         }
-        let vis = r.intersect(clip).intersect(self.bounds()).intersect(shape.as_ref().map_or(r, |s| s.r));
+        let vis = r.intersect(clip).intersect(self.bounds()).intersect(shape.as_ref().map_or(r, |s| s.r)).intersect(cover.map_or(r, |c| c.r));
         let ramp = &ramp[g.ramp.0 as usize..g.ramp.1 as usize];
         if vis.is_empty() || ramp.is_empty() {
             return;
@@ -614,6 +638,20 @@ impl Canvas<'_> {
                             let (at, cov) = ((x - vis.x0) as usize, cov[round.col(x)]);
                             if cov < 255 {
                                 row[at] = rim(color(x), dither[column(x)], under[at], cov);
+                            }
+                        }
+                    }
+                    if let Some(c) = cover {
+                        let from = (y - c.r.y0) as usize * (c.r.x1 - c.r.x0) as usize;
+                        for x in $from..$to {
+                            let (at, k) = ((x - vis.x0) as usize, from + (x - c.r.x0) as usize);
+                            match c.mask[k] {
+                                0 => row[at] = under[at],
+                                255 => {}
+                                cov => row[at] = rim(color(x), dither[column(x)], under[at], cov),
+                            }
+                            if let Some(&cov) = c.again.get(k).filter(|&&c| c != 0) {
+                                row[at] = rim(color(x), dither[column(x)], row[at], cov);
                             }
                         }
                     }
