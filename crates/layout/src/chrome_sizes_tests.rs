@@ -4,7 +4,7 @@ use crate::block::tests::{find, rect};
 use bare_css::cascade::{Origin, RuleSet, UA_CSS};
 
 /// The size of a picture of 120 by 60 with the style `own` in a `div` with the style `around`.
-fn picture(around: &str, own: &str) -> (f32, f32) {
+pub(crate) fn picture(around: &str, own: &str) -> (f32, f32) {
     let mut doc = bare_html::tree::parse(&format!("<!doctype html><div style='{around}'><img id=x style='{own}'></div>"));
     let node = find(&doc, "x");
     doc.set_image(node, Some((120, 60, vec![0; 7200].into())));

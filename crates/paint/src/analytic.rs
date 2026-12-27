@@ -443,19 +443,19 @@ fn join(list: &mut Vec<Edge>, e: &Edge, convex: bool) -> bool {
     false
 }
 
-fn mix(a: Pt, b: Pt, t: f32) -> Pt {
+pub(crate) fn mix(a: Pt, b: Pt, t: f32) -> Pt {
     (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
 }
 
 /// `n / d` when it is inside 0 and 1.
-fn unit(n: f32, d: f32) -> Option<f32> {
+pub(crate) fn unit(n: f32, d: f32) -> Option<f32> {
     let (n, d) = if n < 0.0 { (-n, -d) } else { (n, d) };
     let r = n / d;
     (d != 0.0 && n != 0.0 && n < d && r > 0.0 && r < 1.0).then_some(r)
 }
 
 /// The parts of a quad that go only up or only down.
-fn monotonic(p: [Pt; 3], mut add: impl FnMut([Pt; 3])) {
+pub(crate) fn monotonic(p: [Pt; 3], mut add: impl FnMut([Pt; 3])) {
     let (a, mut b, c) = (p[0].1, p[1].1, p[2].1);
     let (ab, bc) = (a - b, if a - b < 0.0 { c - b } else { b - c });
     if ab == 0.0 || bc < 0.0 {
@@ -472,7 +472,7 @@ fn monotonic(p: [Pt; 3], mut add: impl FnMut([Pt; 3])) {
 }
 
 /// The parts of a cubic that go only up or only down.
-fn monotonic_cubic(p: [Pt; 4], mut add: impl FnMut([Pt; 4])) {
+pub(crate) fn monotonic_cubic(p: [Pt; 4], mut add: impl FnMut([Pt; 4])) {
     let [a, b, c, d] = p.map(|p| p.1);
     let (qa, qb, qc) = (d - a + 3.0 * (b - c), 2.0 * (a - b - b + c), b - a);
     let mut roots = [None, None];
@@ -1134,7 +1134,7 @@ pub fn bounds(segs: &[Seg]) -> Option<[f32; 4]> {
 
 /// Fill `segs` into `mask` (`w` by `h` bytes, all 0). Every point is inside the mask.
 pub fn fill(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
-    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: false, evenodd: false });
+    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: false, evenodd: false, points: 0 });
 }
 
 /// Does Skia fill a mask of this size at once? A bigger one it fills row by row, with a little other rounding.
@@ -1152,11 +1152,13 @@ pub struct Whole {
     pub convex: bool,
     /// The even-odd rule, and not the non-zero one.
     pub evenodd: bool,
+    /// The points of the outline when `segs` is a part of it that `clipper::cut` made (`convex` is then known), else 0.
+    pub points: usize,
 }
 
 /// `fill`, with the numbers of the whole shape.
 pub fn fill_as(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Whole) {
-    let Whole { h: rows, small, convex, evenodd } = whole;
+    let Whole { h: rows, small, convex, evenodd, points: known } = whole;
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return;
     }
@@ -1165,7 +1167,7 @@ pub fn fill_as(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Whole) 
             return fill_rect(r, mask, w, h);
         }
     }
-    let convex = convex || is_convex(segs);
+    let convex = convex || known == 0 && is_convex(segs);
     let mut list: Vec<Edge> = Vec::with_capacity(segs.len() * 2 + 2);
     let mut points = 0;
     for s in segs {
@@ -1181,6 +1183,9 @@ pub fn fill_as(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Whole) 
             Seg::Quad(a, b, c) => monotonic([a, b, c], |p| list.extend(Edge::quad(p))),
             Seg::Cubic(a, b, c, d) => monotonic_cubic([a, b, c, d], |p| list.extend(Edge::cubic(p))),
         }
+    }
+    if known > 0 {
+        points = known;
     }
     if list.is_empty() {
         return;

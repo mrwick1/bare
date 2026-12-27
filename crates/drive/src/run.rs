@@ -126,6 +126,9 @@ enum Host {
     Window(Remote),
 }
 
+/// The longest rest between two tries of a step when messages keep coming (`Host::sleep`).
+const MAX_REST: Duration = Duration::from_millis(50);
+
 /// A wake of a caller's loop (`Session::wake_on_done`).
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -172,13 +175,30 @@ impl Host {
         if let Host::Window(r) = self { r.work_count() } else { 0 }
     }
 
-    /// Sleep until `until`. In a window, also wake when its loop runs a task of the page after `seen`.
-    fn sleep(&mut self, seen: u64, until: Instant) {
+    /// Sleep until `until`. In a window, also wake when its loop runs a task of the page after `seen`. `last`: what the last try cost.
+    fn sleep(&mut self, seen: u64, until: Instant, last: Duration) {
         match self {
             // A window wakes at the next task or at `until`; with a token it also wakes every 100 ms to look at it.
             Host::Window(r) => r.wait_work(seen, if CANCEL.with(|c| c.borrow().is_some()) { until.min(Instant::now() + Duration::from_millis(100)) } else { until }),
             // On the benchmark clock the page moves the clock to its next event and nothing sleeps (`Page::nap`).
             Host::Local(p) if bare_net::vclock::on() => p.nap(Some(until), Duration::ZERO, Duration::MAX),
+            // A job that ends (a reply, a message) ends the sleep (`Page::pause`); a tick that runs nothing was the end of another page's
+            // job, so the sleep goes on. The next try comes at least 4 times `last` after this one: on a page that gets messages all the
+            // time, the tries take a fifth of the time and not all of it. With a token the sleep is in slices of 20 ms, so that a
+            // cancellation ends it.
+            Host::Local(p) => {
+                let (slice, rest) = (CANCEL.with(|c| c.borrow().is_some()).then_some(Duration::from_millis(20)), Instant::now() + (last * 4).min(MAX_REST));
+                let mut end = until;
+                while !cancelled() {
+                    let left = end.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    if p.pause(slice.map_or(left, |s| left.min(s))) && p.tick().0 {
+                        end = until.min(rest);
+                    }
+                }
+            }
             // The standalone driver has no token: preserve its single sleep instead of adding polling wakeups.
             _ if CANCEL.with(|c| c.borrow().is_none()) => std::thread::sleep(until.saturating_duration_since(Instant::now())),
             // In slices, so that a cancellation ends the sleep (the loop then ends the step).
@@ -594,7 +614,7 @@ impl Session {
         let _context = bare_observe::process::enter(bare_observe::Ids { session: self.observe_id, ..Default::default() });
         let limit = self.timeout;
         self.with_refs(move |p, _| {
-            let _ = p.wait_load(Duration::from_secs(10));
+            let _ = p.wait_load_call(Duration::from_secs(10));
             let before = p.url();
             let b = p.browser().ok_or("no document")?;
             // The forms to try in order. A form that does not parse runs nothing, so the next form runs the code once.
@@ -1053,10 +1073,11 @@ impl Session {
                     }
                 };
                 // A navigation ends its wait by itself at the limit, with a note and not a failure.
-                if now >= deadline && !navigating {
+                let end = if f.message == FONTS { deadline + bare::fonts::WAIT } else { deadline };
+                if now >= end && !navigating {
                     break Err(Fail { message: format!("{} (time limit {} ms)", f.message, timeout.as_millis()), ..f });
                 }
-                host.sleep(seen, next.min(deadline).min(covered.map_or(deadline, |c| c + COVER_WAIT)));
+                host.sleep(seen, next.min(end).min(covered.map_or(end, |c| c + COVER_WAIT)), d);
                 waited += real.elapsed();
             }
         }
@@ -1166,6 +1187,64 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Close the page in the background: the caller keeps the `Closing` and calls its `tick` while it does other work. It ends as `finish` does
+    /// (up to `END_LOAD_WAIT` for `load`, `hide`, up to 2 s for the requests of its handlers), but never blocks. `Err(self)`: the work of `finish` stays in
+    /// `finish` for a page in a window (its own thread), and for a benchmark (a tape, or the virtual clock), which counts that work.
+    pub fn close_later(self) -> Result<Closing, Session> {
+        if !matches!(self.host, Host::Local(_)) || bare_net::replay::Tape::from_env().is_some() || bare_net::vclock::on() {
+            return Err(self);
+        }
+        Ok(Closing { end: Instant::now() + END_LOAD_WAIT, hide: None, s: self })
+    }
+}
+
+/// A session that closes in the background (`Session::close_later`). Its profile saves when it drops, as after `finish`.
+pub struct Closing {
+    s: Session,
+    /// When the wait for `load` ends.
+    end: Instant,
+    /// Set when the page was hidden: the start of the wait for the requests of the handlers (`Page::hide_start`). `Some(None)`: nothing to wait for.
+    hide: Option<Option<(Instant, Instant)>>,
+}
+
+impl Closing {
+    /// Run the work that is due. Gives when to call again, or `None` when the page is closed: drop `self` then.
+    pub fn tick(&mut self) -> Option<Instant> {
+        let _context = bare_observe::process::enter(bare_observe::Ids { session: self.s.observe_id, ..Default::default() });
+        let Host::Local(p) = &mut self.s.host else { return None };
+        let wait = match self.hide {
+            Some(w) => w,
+            None => match p.load_step(self.end) {
+                Err(None) => return Some(Instant::now()),
+                Err(Some(next)) => return Some(next),
+                Ok(_) => *self.hide.insert(p.hide_start()),
+            },
+        };
+        if !p.hide_waits(wait?, Duration::from_secs(2)) {
+            return None;
+        }
+        let now = Instant::now();
+        let (ran, next) = p.tick();
+        if ran { Some(now) } else { next.map(|n| n.min(now + Duration::from_millis(5))) }
+    }
+
+    /// Stop the wait for `load`: the page is hidden at the next `tick`. For a process that ends: nobody reads what a late script does, but
+    /// the beacons of the page must still go out.
+    pub fn hurry(&mut self) {
+        self.end = Instant::now();
+    }
+
+    /// Close now: the rest of the waits, up to their bounds, on this thread.
+    pub fn finish(mut self) {
+        while let Some(at) = self.tick() {
+            if let Host::Local(p) = &mut self.s.host {
+                p.nap(Some(at), Duration::ZERO, Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 /// Run the steps in order until one fails. `red` gets the secrets that the steps type into password fields.
 pub fn run(steps: &[Step], opt: &Options, red: &mut Redactor) -> Report {
     run_in(steps, opt, red, None)
@@ -1245,6 +1324,10 @@ fn thread_cpu_ns() -> u64 {
     std::fs::read_to_string("/proc/thread-self/schedstat").ok().and_then(|s| s.split(' ').next()?.parse().ok()).unwrap_or(0)
 }
 
+/// The failure of a `shot` that waits for web fonts. A page that never rests asks for them at the first layout, which can be the end of the
+/// step. So this wait can go past the limit of the step, by `bare::fonts::WAIT` at most: `Page::fonts_pending` ends it.
+const FONTS: &str = "fonts are loading";
+
 /// How long an action waits for a cover to go (a spinner, a backdrop that fades) before it fails as `covered`. A cover that stays (a cookie
 /// banner) is for the caller to close, so it must not cost the whole time limit.
 const COVER_WAIT: Duration = Duration::from_secs(1);
@@ -1252,6 +1335,9 @@ const COVER_WAIT: Duration = Duration::from_secs(1);
 /// How long a navigation waits for two looks with no task once the page is ready (document in, `load` run, no request). A page with a
 /// timer that always runs never gives two such looks; it was held to the time limit of the step.
 const IDLE_GRACE: Duration = Duration::from_millis(150);
+
+/// How long a `shot` waits for a page whose scripts keep changing it (an entrance animation ends in this time; a counter never does).
+const MOVING_GRACE: Duration = Duration::from_secs(1);
 
 /// How long a navigation waits after `load` for the requests that the page started after it. A page that is idle sooner ends sooner.
 const LOAD_GRACE: Duration = Duration::from_millis(50);
@@ -1275,7 +1361,7 @@ fn crop(c: Canvas<'static>, b: (f32, f32, f32, f32)) -> Canvas<'static> {
     for y in y0..y1 {
         out.extend_from_slice(&src[(y * w + x0) as usize..(y * w + x1) as usize]);
     }
-    Canvas { width: (x1 - x0) as u32, height: (y1 - y0) as u32, pixels: bare_paint::canvas::Pixels::Own(out) }
+    Canvas { width: (x1 - x0) as u32, height: (y1 - y0) as u32, pixels: bare_paint::canvas::Pixels::Own(out), by: (0.0, 0.0) }
 }
 
 fn save(c: &Canvas, dir: &std::path::Path, name: &str) -> String {
@@ -1484,6 +1570,9 @@ fn ready(p: &mut Page, at_end: bool) -> Look {
 /// in a row. Stops at `end`. Gives a `not ready` note when it stopped before, and the logs of the page that the looks took.
 fn settle(p: &mut Page, end: Instant) -> (Option<String>, Vec<Log>) {
     let (t0, mut calm, mut logs) = (Instant::now(), 0u8, Vec::new());
+    // When a look first found the page quiet, when its document last changed after that, and the revisions of that change. A page whose
+    // timers always run is ready `IDLE_GRACE` after the last change, and `MOVING_GRACE` after the first quiet look at the latest.
+    let mut quiet_since: Option<(Instant, Instant, (u64, u64))> = None;
     let note = loop {
         let at_end = bare_net::vclock::instant() >= end;
         let r = ready(p, at_end);
@@ -1499,18 +1588,19 @@ fn settle(p: &mut Page, end: Instant) -> (Option<String>, Vec<Log>) {
         let quiet = r.idle.is_ok() && !p.images_pending() && !p.fonts_pending();
         if quiet && !r.text.is_empty() {
             calm = if r.ran { 0 } else { calm + 1 };
-            if calm >= 2 {
-                break None;
+            let (now, seen) = (bare_net::vclock::instant(), (p.revision(), p.text_revision()));
+            let (first, last, rev) = quiet_since.get_or_insert((now, now, seen));
+            if *rev != seen {
+                (*last, *rev) = (now, seen);
             }
-            // A script that runs on every look (an animation frame loop) keeps `calm` at 0: the limit ends the wait.
-            if at_end {
-                break Some(format!("not ready: scripts still running after {ms} ms"));
+            if calm >= 2 || now >= *last + IDLE_GRACE || now >= *first + MOVING_GRACE {
+                break None;
             }
         } else if quiet && !r.ran && r.next.is_none() {
             // Empty and nothing can change it: no task, no request, no timer.
             break Some(format!("not ready: body empty after {ms} ms, 0 requests pending"));
         } else {
-            calm = 0;
+            (calm, quiet_since) = (0, None);
             if at_end {
                 break Some(format!("not ready: {} after {ms} ms, {}", if r.text.is_empty() { "body empty" } else { "still loading" }, if r.waits.is_empty() { waits(&p.pending()) } else { r.waits }));
             }
@@ -1759,7 +1849,7 @@ fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &
                     return Err(Try::Again(fail("shot", "pictures are loading")));
                 }
                 if p.fonts_pending() {
-                    return Err(Try::Again(fail("shot", "fonts are loading")));
+                    return Err(Try::Again(fail("shot", FONTS)));
                 }
                 if !shown(p, red) {
                     return Ok(Some("withheld: a secret is on the page".into()));
@@ -2013,7 +2103,7 @@ impl Report {
             .iter()
             .map(|(line, r)| {
                 format!(
-                    "{{\"line\":{line},\"url\":{},\"status\":{},\"bytes\":{},\"ms\":{:.1},\"at_ms\":{:.1},\"phases_ms\":[{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}],\"reused\":{},\"h2\":{}{}}}",
+                    "{{\"line\":{line},\"url\":{},\"status\":{},\"bytes\":{},\"ms\":{:.1},\"at_ms\":{:.1},\"phases_ms\":[{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}],\"reused\":{},\"h2\":{}{}{}}}",
                     s(&r.url),
                     r.status,
                     r.bytes,
@@ -2027,6 +2117,7 @@ impl Report {
                     r.body as f64 / 1000.0,
                     r.reused,
                     r.h2,
+                    if r.cached { ",\"cached\":true" } else { "" },
                     r.error.as_ref().map_or(String::new(), |e| format!(",\"error\":{}", s(e)))
                 )
             })

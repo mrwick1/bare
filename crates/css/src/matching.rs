@@ -245,6 +245,22 @@ fn user_matches(doc: &Document, el: NodeId, u: User) -> bool {
     }
 }
 
+/// `:root` and `:scope`. A script can make more documents (`DOMParser`), and each has its root element. Out of line, as it is
+/// rare in `simple_matches`.
+#[inline(never)]
+fn root_matches(doc: &Document, el: NodeId, simple: &Simple) -> bool {
+    let Some(up) = doc.parent(el) else { return matches!(simple, Simple::Scope(s) if s.as_ref().and_then(|s| s.get()) == Some(el)) };
+    match simple {
+        Simple::Scope(scope) => match scope.as_ref().and_then(|s| s.get()) {
+            Some(n) if n != doc.root() => el == n || up == n && matches!(doc.data(n), NodeData::Document),
+            _ => up == doc.root(),
+        },
+        _ => matches!(doc.data(up), NodeData::Document),
+    }
+}
+
+/// Inlined by hand: a call for each simple selector makes `querySelectorAll` 8% slower, and the compiler does not always see it.
+#[inline(always)]
 fn simple_matches(doc: &Document, el: NodeId, simple: &Simple) -> bool {
     let &NodeData::Element { name, attrs } = doc.data(el) else { return false };
     match simple {
@@ -256,11 +272,7 @@ fn simple_matches(doc: &Document, el: NodeId, simple: &Simple) -> bool {
         Simple::LastChild => next_element(doc, el).is_none(),
         Simple::OnlyChild => prev_element(doc, el).is_none() && next_element(doc, el).is_none(),
         Simple::Nth(nth) => nth_matches(doc, el, *nth),
-        Simple::Root => doc.parent(el) == Some(doc.root()),
-        Simple::Scope(scope) => match scope.as_ref().and_then(|s| s.get()) {
-            Some(n) if n != doc.root() => el == n,
-            _ => doc.parent(el) == Some(doc.root()),
-        },
+        Simple::Root | Simple::Scope(_) => root_matches(doc, el, simple),
         Simple::Empty => doc.children(el).all(|c| match *doc.data(c) {
             NodeData::Element { .. } => false,
             NodeData::Text(span) => doc.text(span).is_empty(),
