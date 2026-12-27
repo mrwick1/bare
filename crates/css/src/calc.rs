@@ -20,6 +20,8 @@
 
 use crate::tokenizer::Token;
 use crate::values::Length;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// The slots of a `Linear`.
 const PX: usize = 0;
@@ -390,6 +392,88 @@ impl Term {
             None => Term { value: self.value.map(|x| x * k), number: self.number, node: None },
         }
     }
+}
+
+// A list (`Grid`: tracks, shadows, dashes) holds many lengths, and lists of many sheets are together in a table. So a `Length::Calc` in a list is
+// not a place in the entries of its sheet: it is a place in one of the two tables here, for the whole process. The same value has one place.
+
+/// Runs of entries, each one once.
+struct Runs<const N: usize> {
+    list: Vec<[f32; N]>,
+    by_bits: Option<HashMap<Box<[u32]>, u32>>,
+}
+
+/// The most entries of a table. A page that makes more loses the declaration, or the percent of the length.
+const MAX_KEPT: usize = 1 << 18;
+
+impl<const N: usize> Runs<N> {
+    const fn new() -> Self {
+        Runs { list: Vec::new(), by_bits: None }
+    }
+
+    fn keep(&mut self, run: &[[f32; N]]) -> Option<u32> {
+        let bits = run.iter().flatten().map(|x| x.to_bits()).collect();
+        let by_bits = self.by_bits.get_or_insert_default();
+        if let Some(&at) = by_bits.get(&bits) {
+            return Some(at);
+        }
+        if self.list.len() + run.len() > MAX_KEPT {
+            return None;
+        }
+        let at = self.list.len() as u32;
+        self.list.extend(run);
+        by_bits.insert(bits, at);
+        Some(at)
+    }
+}
+
+/// What the parser read (`encode`), and the values after the cascade (`flatten`).
+static DECLARED: Mutex<Runs<SLOTS>> = Mutex::new(Runs::new());
+static COMPUTED: Mutex<Runs<2>> = Mutex::new(Runs::new());
+
+/// Keep a calculation for a list. `None` for a number, or when the table is full.
+pub(crate) fn keep_declared(calc: Calc) -> Option<Length> {
+    let mut run = Vec::new();
+    match calc {
+        Calc::Number(_) => return None,
+        Calc::Length(l) => run.push(l),
+        Calc::Math(node) => encode(&node, &mut run),
+    }
+    let run: Vec<[f32; SLOTS]> = run.into_iter().map(|l| l.0).collect();
+    DECLARED.lock().unwrap_or_else(|e| e.into_inner()).keep(&run).map(Length::Calc)
+}
+
+/// The computed length of a kept calculation. `leaf` gives the pixels and the percent of a sum.
+#[cold]
+#[inline(never)]
+pub(crate) fn compute_declared(i: u32, leaf: &impl Fn(&Linear) -> [f32; 2]) -> Length {
+    let node = {
+        let kept = DECLARED.lock().unwrap_or_else(|e| e.into_inner());
+        decode(&|at| Linear(kept.list[at]), i as usize).0
+    };
+    let node = node.map(leaf);
+    let px = || Length::Px(node.eval(&|l| l[0]));
+    if !node.any(&|l| l[1] != 0.0) {
+        return px();
+    }
+    if let Node::Leaf([0.0, pct]) = node {
+        return Length::Percent(pct);
+    }
+    let mut flat = Vec::new();
+    flatten(&node, &mut flat);
+    COMPUTED.lock().unwrap_or_else(|e| e.into_inner()).keep(&flat).map_or_else(px, Length::Calc)
+}
+
+/// The pixels of a computed `Length::Calc` of a list when `base` pixels is 100%.
+#[cold]
+#[inline(never)]
+pub fn listed_at(i: u32, base: f32) -> f32 {
+    flat_eval(&COMPUTED.lock().unwrap_or_else(|e| e.into_inner()).list, i as usize, &|l| l[0] + base * l[1] / 100.0)
+}
+
+/// The text of a computed `Length::Calc` of a list.
+pub fn listed_text(i: u32) -> String {
+    flat_text(&COMPUTED.lock().unwrap_or_else(|e| e.into_inner()).list, i as usize)
 }
 
 /// Is this the name of `calc`, with or without the old prefix?
