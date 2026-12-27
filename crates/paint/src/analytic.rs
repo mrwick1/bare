@@ -600,6 +600,8 @@ struct Out<'a> {
     small: bool,
     row: Vec<u8>,
     row_y: i32,
+    /// The pixels that do not go into `mask`. `None`: all do.
+    again: Option<&'a mut Vec<Dot>>,
 }
 
 fn part(alpha: u8, of: u8) -> u8 {
@@ -610,6 +612,11 @@ fn part_fixed(alpha: u8, height: Fixed) -> u8 {
 }
 fn near_ends(a: u8) -> u8 {
     if a > 247 { 255 } else if a < 8 { 0 } else { a }
+}
+
+/// The coverage of a layer `a` over the coverage `under`.
+pub fn layered(under: u8, a: u8) -> u8 {
+    a + (((255 - a as u32) * under as u32 + 128) * 257 >> 16) as u8
 }
 
 impl Out<'_> {
@@ -628,8 +635,12 @@ impl Out<'_> {
     /// Draw on what is there.
     fn over(&mut self, x: i32, y: i32, a: u8) {
         if a != 0 && (0..self.w).contains(&x) {
-            if let Some(p) = self.mask.get_mut((y * self.w + x) as usize) {
-                *p = a + (((255 - a as u32) * *p as u32 + 128) * 257 >> 16) as u8;
+            let at = (y * self.w + x) as usize;
+            if let Some(p) = self.mask.get_mut(at) {
+                if let (Some(again), true) = (&mut self.again, *p != 0) {
+                    return again.push(Dot { at, cov: a, pair: false });
+                }
+                *p = layered(*p, a);
             }
         }
     }
@@ -665,6 +676,20 @@ impl Out<'_> {
 
     fn put(&mut self, x: i32, y: i32, alpha: u8, full: u8, shared: bool) {
         if full == 255 && !shared && !self.small { self.over(x, y, alpha) } else { self.add(x, y, alpha) }
+    }
+
+    /// An edge that crosses two pixels of the row.
+    fn pair(&mut self, x: i32, y: i32, alphas: [u8; 2], full: u8, shared: bool) {
+        for (x, alpha) in (x..).zip(alphas) {
+            match &mut self.again {
+                Some(again) if full == 255 && !shared && !self.small => {
+                    if alpha != 0 && (0..self.w).contains(&x) {
+                        again.push(Dot { at: (y * self.w + x) as usize, cov: alpha, pair: true });
+                    }
+                }
+                _ => self.put(x, y, alpha, full, shared),
+            }
+        }
     }
 }
 
@@ -788,8 +813,7 @@ fn fill_row(o: &mut Out, alphas: &mut Vec<u8>, y: i32, l: Side, r: Side, full: u
             2 => {
                 let first = from - ONE - ul;
                 let second = ll - ul - first;
-                o.put(ul >> 16, y, triangle(first, ldy), full, shared);
-                o.put((ul >> 16) + 1, y, full.wrapping_sub(triangle(second, ldy)), full, shared);
+                o.pair(ul >> 16, y, [triangle(first, ldy), full.wrapping_sub(triangle(second, ldy))], full, shared);
             }
             _ => slow_row(o, alphas, y, Side(ul, ll, ldy), Side(from, from, MAX), full, shared),
         }
@@ -803,8 +827,7 @@ fn fill_row(o: &mut Out, alphas: &mut Vec<u8>, y: i32, l: Side, r: Side, full: u
             2 => {
                 let first = to + ONE - ur;
                 let second = lr - ur - first;
-                o.put(to >> 16, y, full.wrapping_sub(triangle(first, rdy)), full, shared);
-                o.put((to >> 16) + 1, y, triangle(second, rdy), full, shared);
+                o.pair(to >> 16, y, [full.wrapping_sub(triangle(first, rdy)), triangle(second, rdy)], full, shared);
             }
             _ => slow_row(o, alphas, y, Side(to, to, MAX), Side(ur, lr, rdy), full, shared),
         }
@@ -1134,7 +1157,7 @@ pub fn bounds(segs: &[Seg]) -> Option<[f32; 4]> {
 
 /// Fill `segs` into `mask` (`w` by `h` bytes, all 0). Every point is inside the mask.
 pub fn fill(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
-    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: false, evenodd: false, points: 0 });
+    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: is_convex(segs), evenodd: false, points: 0 });
 }
 
 /// Does Skia fill a mask of this size at once? A bigger one it fills row by row, with a little other rounding.
@@ -1152,12 +1175,28 @@ pub struct Whole {
     pub convex: bool,
     /// The even-odd rule, and not the non-zero one.
     pub evenodd: bool,
-    /// The points of the outline when `segs` is a part of it that `clipper::cut` made (`convex` is then known), else 0.
+    /// The points of the outline when `segs` is a part of it that `clipper::cut` made else 0.
     pub points: usize,
 }
 
 /// `fill`, with the numbers of the whole shape.
 pub fn fill_as(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Whole) {
+    fill_layers(segs, mask, w, h, whole, None);
+}
+
+/// A pixel that is drawn after the mask.
+#[derive(Clone, Copy)]
+pub struct Dot {
+    /// Its place in the mask.
+    pub at: usize,
+    pub cov: u8,
+    /// Skia has one more formula for the color of the pixels of an edge that crosses two of them in a row (`canvas::between`).
+    pub pair: bool,
+}
+
+/// `fill_as` for a mask that is drawn once, in one color. Skia draws the edges of a big shape pixel by pixel on the page, and it can come back
+/// to a pixel in the same row. Each layer rounds the color, so `again` gets the later layers and the pairs, in order.
+pub fn fill_layers(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Whole, again: Option<&mut Vec<Dot>>) {
     let Whole { h: rows, small, convex, evenodd, points: known } = whole;
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return;
@@ -1167,7 +1206,6 @@ pub fn fill_as(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Whole) 
             return fill_rect(r, mask, w, h);
         }
     }
-    let convex = convex || known == 0 && is_convex(segs);
     let mut list: Vec<Edge> = Vec::with_capacity(segs.len() * 2 + 2);
     let mut points = 0;
     for s in segs {
@@ -1200,7 +1238,7 @@ pub fn fill_as(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Whole) 
         e.next = (i + 1).min(n - 1);
     }
     let mut walker = Walk { e: list };
-    let mut o = Out { mask, w: w as i32, small, row: vec![0; if small { 0 } else { w }], row_y: -1 };
+    let mut o = Out { mask, w: w as i32, small, row: vec![0; if small { 0 } else { w }], row_y: -1, again };
     let right = (w as i32) << 16;
     if convex && n >= 4 {
         walk_convex(&mut walker, &mut o, h as i32, right);
