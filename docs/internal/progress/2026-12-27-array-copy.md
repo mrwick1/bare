@@ -97,10 +97,28 @@ Proxy, a copy that is written later, collection after the copy, NaN, -0, int and
 expected values come from the old code: all cases pass on both.
 
 ## Not tested / noticed
-- `Symbol.isConcatSpreadable` is not read by `concat` (old and new): known gap, not changed.
+- `concat` obeys `Symbol.isConcatSpreadable`, which came with main. See below.
 - Over 50 instructions for each element and not changed (other code paths): `[...a]` 183 to 650, `Array.from` 310 to 1,100,
   `toSpliced`, `with`, `toReversed` 110 to 780, `join` 200 to 880, `fill` 157 to 590, `reverse` 349 to 660, `lastIndexOf` 228 to 443.
   `lastIndexOf` could use the same scan with a backward loop.
 
 ## Miri
 `cargo +nightly miri test -p bare-vex --lib -- --exact script::array_copy_tests::<name>`, one process for each test. All 6 pass with no Undefined Behavior. The sparse arrays in the tests went from 100,001 to 1,501 elements first, because Miri needs too long for the larger ones.
+
+## After the merge with main
+
+Main added `Symbol.isConcatSpreadable`. The block copy of `concat` now looks the symbol up on each source (`block_len`), with a look-up that
+runs no user code. A source that has the symbol, or a Proxy, takes the old loop. New tests cover the symbol on an array, on an object, on
+`Array.prototype` and as a getter that changes a source.
+
+Whole page minus the empty page, 3 runs, spread at most 0.4%, main `2b8ec5738` against the merged branch:
+
+| method, elements | before | after | gain |
+|---|---|---|---|
+| concat 3 | 5,221.9 M | 3,524.7 M | 1.5x |
+| concat 100 | 2,049.6 M | 184.6 M | 11.1x |
+| concat 10000 | 2,363.7 M | 109.9 M | 21.5x |
+| slice 100 | 1,115.9 M | 130.2 M | 8.6x |
+| slice 10000 | 1,384.7 M | 58.9 M | 23.5x |
+| includes, not found, 100 | 364.3 M | 75.9 M | 4.8x |
+| includes, not found, 10000 | 345.2 M | 51.3 M | 6.7x |
