@@ -18,6 +18,16 @@ const KEPT_BYTES: usize = 4096;
 /// The largest mask that is made: a corner of about 2,000 px.
 pub(crate) const MAX: usize = 1 << 22;
 
+/// Where a shape is drawn.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Onto {
+    Page,
+    /// The page, through a clip with soft edges (`Canvas::is_soft`).
+    Soft,
+    /// A clip. Skia makes one in the box of the shape.
+    Clip,
+}
+
 #[derive(PartialEq, Clone)]
 struct Key {
     outer: [f32; 8],
@@ -34,8 +44,12 @@ struct Key {
     by: (f32, f32),
     /// A ring of 1 px: its lines (`thin`). The place on the page changes some of them by 1/64 px.
     lines: Vec<hair::Line>,
-    /// The outline of a shape with no hole. The place on the page changes the last bits of its curves.
+    /// The outline of a shape, and of a hole that does not make it a stroke. The place on the page changes the last bits of its curves.
     segs: Vec<Seg>,
+    /// `Whole::gap` of a ring. A line of an outline seldom goes over more columns than this in one row, and rings of other widths can use the mask.
+    gap: (i32, i32),
+    /// `Whole::ends`: the shape starts where the page starts, or it is a clip.
+    ends: (bool, bool),
 }
 
 /// The coverage of one shape, or of a ring.
@@ -76,11 +90,12 @@ impl Round {
 
     /// `new`, moved by `by` pixels.
     pub fn slid(s: &Shape, hole: Option<&Shape>, by: (f32, f32)) -> Option<Round> {
-        Round::placed(s, hole, by, Nest::PAGE, false)
+        Round::placed(s, hole, by, Nest::PAGE, Onto::Page)
     }
 
-    /// `slid`, on a canvas that starts at `nest` on the page. `soft`: `Canvas::is_soft`.
-    pub fn placed(s: &Shape, hole: Option<&Shape>, by: (f32, f32), nest: Nest, soft: bool) -> Option<Round> {
+    /// `slid`, on a canvas that starts at `nest` on the page.
+    pub fn placed(s: &Shape, hole: Option<&Shape>, by: (f32, f32), nest: Nest, into: Onto) -> Option<Round> {
+        let soft = into != Onto::Page;
         let r = s.r;
         let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
         if w <= 0 || h <= 0 {
@@ -132,20 +147,28 @@ impl Round {
         let (iw, ih) = (mw - more.0, mh - more.1);
         let (own, inside) = drawn(s.under, &rad, [part.0, part.1, iw as f32 + part.0, ih as f32 + part.1]);
         let mut segs = Vec::new();
-        if hole.is_none() && (inside != [0.0; 8] || more == (0, 0)) {
-            segs.reserve(20);
-            let (x, y) = (r.x0 + by.0.floor() as i32 + nest.x, r.y0 + by.1.floor() as i32 + nest.y);
-            // From the mask to the raster tile that the corner starts in, and does the shape go out of that tile?
-            let to = |zero: i32, size: i32, cut: i32, side: f32| {
-                let tile = nest.tile(zero + cut + side.floor() as i32);
-                ((zero + cut - tile) as f32, zero < tile || zero + size > tile + nest.step + 2)
-            };
-            outline_at(&mut segs, own, &inside, false, |k, c| {
-                let (a, b) = (to(x, w, if k == 1 || k == 2 { cut_x } else { 0 }, c[0].0.min(c[2].0)), to(y, h, if k >= 2 { cut_y } else { 0 }, c[0].1.min(c[2].1)));
-                ((a.0, b.0), a.1 || b.1)
-            });
+        let (x, y) = (r.x0 + by.0.floor() as i32 + nest.x, r.y0 + by.1.floor() as i32 + nest.y);
+        // From the mask to the raster tile that the corner starts in, and does the shape go out of that tile?
+        let to = |zero: i32, size: i32, cut: i32, side: f32| {
+            let tile = nest.tile(zero + cut + side.floor() as i32);
+            ((zero + cut - tile) as f32, zero < tile || zero + size > tile + nest.step + 2)
+        };
+        let place = |k: usize, c: &[Pt; 3]| {
+            let (a, b) = (to(x, w, if k == 1 || k == 2 { cut_x } else { 0 }, c[0].0.min(c[2].0)), to(y, h, if k >= 2 { cut_y } else { 0 }, c[0].1.min(c[2].1)));
+            ((a.0, b.0), a.1 || b.1)
+        };
+        match &hole {
+            None if inside != [0.0; 8] || more == (0, 0) => {
+                segs.reserve(20);
+                outline_at(&mut segs, own, &inside, false, place);
+            }
+            Some((i, q)) if !is_stroke(&inside, *i, q, (iw, ih)) => {
+                outline_at(&mut segs, own, &inside, false, place);
+                outline_at(&mut segs, [i.x0 as f32 + part.0, i.y0 as f32 + part.1, i.x1 as f32 + part.0, i.y1 as f32 + part.1], q, false, place);
+            }
+            _ => {}
         }
-        let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, soft, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 }, by: part, lines, segs };
+        let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, soft, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 }, by: part, lines, segs, gap: if hole.is_some() { (left, cut_x.min(64)) } else { (0, 0) }, ends: (x == 0 || into == Onto::Clip, into == Onto::Clip) };
         let (mask, alone) = MASKS.with_borrow_mut(|m| {
             if let Some(k) = m.iter().position(|e| e.0 == key) {
                 m[..=k].rotate_right(1);
@@ -163,12 +186,10 @@ impl Round {
                     let half = side / 2.0;
                     crate::edges::frame([own[0] + half, own[1] + half, own[2] - half, own[3] - half], (side, side), &mut mask, mw as usize);
                 }
-                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, (&mut mask, &mut dots), mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0, left: false, soft }),
-                None => analytic::fill_layers(&key.segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: true, evenodd: false, points: 0, left: false, soft }, Some(&mut dots)),
-                Some((r, q)) => {
-                    outline(&mut segs, own, &rad, false);
-                    outline(&mut segs, [r.x0 as f32 + part.0, r.y0 as f32 + part.1, r.x1 as f32 + part.0, r.y1 as f32 + part.1], q, true);
-                    analytic::fill_layers(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: false, evenodd: false, points: 0, left: false, soft }, Some(&mut dots));
+                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, (&mut mask, &mut dots), mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0, ends: key.ends, soft, at: (0.0, 0.0), gap: key.gap }),
+                None => analytic::fill_layers(&key.segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: true, evenodd: false, points: 0, ends: key.ends, soft, at: (0.0, 0.0), gap: key.gap }, Some(&mut dots)),
+                Some(_) => {
+                    analytic::fill_layers(&key.segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: false, evenodd: true, points: 0, ends: key.ends, soft, at: (0.0, 0.0), gap: key.gap }, Some(&mut dots));
                 }
             }
             let alone = (!dots.is_empty()).then(|| {
@@ -228,7 +249,7 @@ pub fn circle(d: i32) -> (Vec<u8>, usize) {
     let mut mask = vec![0u8; (side * side) as usize];
     let side = side as usize;
     let mut dots = Vec::new();
-    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, (&mut mask, &mut dots), side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false, points: 0, left: false, soft: false });
+    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, (&mut mask, &mut dots), side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false, points: 0, ends: (false, false), soft: false, at: (0.0, 0.0), gap: (0, 0) });
     dots.iter().for_each(|d| mask[d.at] = analytic::layered(mask[d.at], d.cov));
     (mask, side)
 }
@@ -312,6 +333,24 @@ pub(crate) fn is_cut(s: &Shape, by: (f32, f32), nest: Nest) -> bool {
     cut(r.x0 + nest.x, r.x0 + nest.x + q[0].max(q[6])) || cut(r.x1 + nest.x - q[2].max(q[4]), r.x1 + nest.x) || cut(r.y0 + nest.y, r.y0 + nest.y + q[1].max(q[3])) || cut(r.y1 + nest.y - q[5].max(q[7]), r.y1 + nest.y)
 }
 
+/// The width of the line that Chrome draws for what is in `s` and not in `hole`. `None`: it fills it.
+pub(crate) fn line_width(s: &Shape, hole: &Shape) -> Option<f32> {
+    let (r, i) = (s.r, hole.r);
+    let own = IRect { x0: i.x0 - r.x0, y0: i.y0 - r.y0, x1: i.x1 - r.x0, y1: i.y1 - r.y0 };
+    is_stroke(&s.rad, own, &hole.rad, (r.x1 - r.x0, r.y1 - r.y0)).then_some(own.x0 as f32)
+}
+
+/// The outline of what is in `s` and not in `hole`, moved by `by`.
+pub(crate) fn placed_ring(out: &mut Vec<Seg>, s: &Shape, hole: &Shape, by: (f32, f32)) {
+    let Some(width) = line_width(s, hole) else {
+        placed_outline(out, s, by);
+        return placed_outline(out, hole, by);
+    };
+    let (r, half) = (s.r, width / 2.0);
+    let r = [r.x0 as f32 + by.0 + half, r.y0 as f32 + by.1 + half, r.x1 as f32 + by.0 - half, r.y1 as f32 + by.1 - half];
+    sides(out, r, &s.rad.map(|v| (v - half).max(0.0)), half);
+}
+
 /// The outline of `s`, moved by `by`.
 pub(crate) fn placed_outline(out: &mut Vec<Seg>, s: &Shape, by: (f32, f32)) {
     let r = s.r;
@@ -372,7 +411,7 @@ fn turn(segs: &mut [Seg]) {
     for s in segs {
         match s {
             Seg::Line(a, b) | Seg::Quad(a, _, b) => std::mem::swap(a, b),
-            Seg::Cubic(..) => {}
+            Seg::Cubic(..) | Seg::Conic(..) => {}
         }
     }
 }
@@ -386,7 +425,13 @@ fn stroke(segs: &mut Vec<Seg>, [x0, y0, x1, y1]: [f32; 4], q: &[f32; 8], width: 
         outline(segs, r, &q, false);
         return crate::hair::draw(segs, Some(mask), dots, None, (0, 0), (w, h));
     }
-    let corners = corners(r, &q);
+    sides(segs, r, &q, radius);
+    analytic::fill_layers(segs, mask, w, h, Whole { convex: analytic::is_convex(segs), ..*whole }, Some(dots));
+}
+
+/// The two outlines of a line along the box `r` with the radii `q`, `radius` on each side of it.
+fn sides(segs: &mut Vec<Seg>, r: [f32; 4], q: &[f32; 8], radius: f32) {
+    let corners = corners(r, q);
     for side in [radius, -radius] {
         let first = segs.len();
         // The point of the line beside `p`, where the middle of the line goes in the direction of `to`.
@@ -426,7 +471,6 @@ fn stroke(segs: &mut Vec<Seg>, [x0, y0, x1, y1]: [f32; 4], q: &[f32; 8], width: 
             turn(&mut segs[first..]);
         }
     }
-    analytic::fill_layers(segs, mask, w, h, Whole { convex: analytic::is_convex(segs), ..*whole }, Some(dots));
 }
 
 /// A quarter of a circle in the middle of a line, and one edge of that line, `side` beside it. The numbers are those of `SkPathStroker::conicStroke`:

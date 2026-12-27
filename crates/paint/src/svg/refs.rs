@@ -4,7 +4,9 @@
 //! cut of a marker at its own box.
 
 use super::look::On;
-use super::{Map, NativeMath, Out, Shape, Span, attr, contour, extent, num, shape, transform, walk};
+use super::{How, Map, NativeMath, Out, Shape, Span, attr, contour, extent, num, shape, transform, walk};
+use super::curves;
+use crate::analytic::Seg;
 use bare_css::path::{Sub, segments};
 use bare_css::values::{Property, Value};
 use bare_html::dom::{NodeData, NodeId};
@@ -115,8 +117,8 @@ impl<'a> On<'a> {
     }
 
     /// The polygons of the `<clipPath>` `clip` for an element with the box `bounds` in the user space `map`, and whether the even-odd rule fills
-    /// them. The shapes are turned the same way, so that the non-zero rule makes their union.
-    pub fn clip(&self, clip: NodeId, bounds: impl Fn() -> [f32; 4], map: Map, buf: &mut Vec<(f32, f32)>) -> bool {
+    /// them. The shapes are turned the same way, so that the non-zero rule makes their union. One shape alone is also given as its curves.
+    pub fn clip(&self, clip: NodeId, bounds: impl Fn() -> [f32; 4], map: Map, buf: &mut Vec<(f32, f32)>) -> (bool, Option<(Vec<Seg>, How)>) {
         let mut map = map;
         if attr(self.doc, clip, "clipPathUnits").is_some_and(|v| v.trim() == "objectBoundingBox") {
             let [x0, y0, x1, y1] = bounds();
@@ -124,6 +126,7 @@ impl<'a> On<'a> {
         }
         let map = self.matrix::<NativeMath>(clip, map);
         let mut evenodd = false;
+        let (mut path, mut n) = (None, 0);
         for child in self.kids(clip) {
             let map = self.matrix::<NativeMath>(child, map);
             let subs = shape::<NativeMath>(self, child, self.doc.element_name(child), map.s);
@@ -139,8 +142,11 @@ impl<'a> On<'a> {
                 if area < 0.0 { contour(buf, pts.rev()) } else { contour(buf, pts) }
             }
             evenodd |= self.nearest(child, "clip-rule", Property::ClipRule).is_some_and(|g| g.word() == "evenodd");
+            n += 1;
+            let name = self.doc.element_name(child);
+            path = curves::outline(self, child, name).filter(|_| n == 1).map(|p| curves::clip(&p, name, map, evenodd));
         }
-        evenodd
+        (evenodd, path)
     }
 
     /// Draw the content of the `<mask>` `mask`. Gives whether its luminance counts, not only its alpha.
@@ -181,11 +187,11 @@ impl<'a> On<'a> {
         };
         if let Some(clip) = link("clip-path", Property::ClipPath).and_then(|id| self.find(&id, &["clipPath"])) {
             let mut buf = Vec::new();
-            let evenodd = self.clip(clip, || self.bounds(node), map, &mut buf);
+            let (evenodd, path) = self.clip(clip, || self.bounds(node), map, &mut buf);
             if buf.is_empty() {
                 return None;
             }
-            out(Shape::Clip(&buf, evenodd));
+            out(Shape::Clip(&buf, evenodd, path));
             n += 1;
         }
         if let Some(mask) = link("mask", Property::MaskImage).and_then(|id| self.find(&id, &["mask"])) {
@@ -286,7 +292,7 @@ pub(crate) fn html_clip(doc: &bare_html::dom::Document, styles: &bare_css::casca
     let on = On::new(doc, Some(styles), styles.groups(), doc.root(), (r[2] - r[0], r[3] - r[1]));
     let clip = on.find(id, &["clipPath"])?;
     let mut buf = Vec::new();
-    let evenodd = on.clip(clip, || [0.0, 0.0, r[2] - r[0], r[3] - r[1]], Map::new([1.0, 0.0, 0.0, 1.0, r[0], r[1]]), &mut buf);
+    let (evenodd, _) = on.clip(clip, || [0.0, 0.0, r[2] - r[0], r[3] - r[1]], Map::new([1.0, 0.0, 0.0, 1.0, r[0], r[1]]), &mut buf);
     Some((buf, evenodd))
 }
 

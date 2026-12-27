@@ -67,6 +67,14 @@ fn along(word: &str, size: f32, from: f32, room: f32, at: f32) -> Run {
     }
 }
 
+/// How many pictures the background shows.
+pub(super) fn pictures(styles: &Styles, set: Pictures) -> usize {
+    match set.find(Property::BackgroundImage) {
+        None => 0,
+        Some(v) => atoms(styles, v).map_or(1, |l| l.iter().filter(|a| matches!(a, Atom::Image(_) | Atom::Url(_))).count()),
+    }
+}
+
 /// Does the box need `Builder::layers`? The usual one has one picture, positioned in the padding box and cut by the border box.
 pub(super) fn layered(styles: &Styles, set: Pictures) -> bool {
     use Property as P;
@@ -101,6 +109,7 @@ pub(super) struct Boxed<'a> {
     /// The border box. For the canvas: the box of the root element.
     pub b: IRect,
     pub round: Option<Shape>,
+    pub edge: Bleed,
     /// The canvas shows the background: no clip box counts.
     pub canvas: Option<IRect>,
 }
@@ -121,6 +130,18 @@ impl Builder<'_> {
             self.push(line, Item::PopRound);
         }
         self.push(line, Item::PopClip);
+    }
+
+    /// Fill the box of `s`, cut by `s`.
+    pub(super) fn cut_rect(&mut self, line: bool, s: Shape, color: u32) {
+        if s.is_square() {
+            return self.rect(line, s.r, color);
+        }
+        if color >> 24 != 0 && !s.r.intersect(self.view).is_empty() {
+            let shape = self.list.shapes.len() as u32;
+            self.list.shapes.push(s);
+            self.push(line, Item::Cut { shape, color });
+        }
     }
 
     /// The place in the list that the items go to.
@@ -146,12 +167,19 @@ impl Builder<'_> {
         let images = each(styles, set.get(Property::BackgroundImage));
         let [clip, blend] = [Property::BackgroundClip, Property::BackgroundBlendMode].map(|p| each(styles, set.get(p)));
         let n = images.len();
+        // `Bleed` is about a background under the border. Another one is cut by its own box.
+        let shape = |w: &str| {
+            let s = named(w, x.b, x.style, x.round);
+            if x.round.is_some() && !matches!(w, "padding-box" | "content-box" | "fill-box") { x.edge.background(s) } else { s }
+        };
         let mut letters: Option<Mask> = None;
         if bg >> 24 != 0 {
             let at = self.here(line);
             let w = word(&clip, n - 1);
-            let s = named(w, x.b, x.style, x.round);
-            if s.is_square() { self.rect(line, s.r, bg) } else { self.fill(line, s, bg) }
+            let s = shape(w);
+            // Chrome draws only a color of the whole box as one shape.
+            let whole = !matches!(w, "padding-box" | "content-box" | "fill-box") && matches!(x.edge, Bleed::Own | Bleed::Shared);
+            if s.is_square() || !whole { self.cut_rect(line, s, bg) } else { self.fill(line, s, bg) }
             if w == "text" {
                 let m = *letters.get_or_insert_with(|| self.letters(x.i));
                 self.through(line, at, s.r, Effect { masks: vec![m], ..Effect::default() });
@@ -160,7 +188,7 @@ impl Builder<'_> {
         for i in (0..n).rev() {
             let at = self.here(line);
             let w = word(&clip, i);
-            let s = x.canvas.map_or_else(|| named(w, x.b, x.style, x.round), |r| Shape::square(r));
+            let s = x.canvas.map_or_else(|| shape(w), |r| Shape::square(r));
             if s.r.intersect(self.view).is_empty() {
                 continue;
             }
@@ -307,7 +335,10 @@ impl Builder<'_> {
             return;
         }
         let repeat = (joined(across), joined(down));
-        self.cut(line, s);
+        // One gradient cuts itself, as in `Builder::gradient`.
+        let own = natural.is_none() && open.is_none() && !s.is_square() && (cols, rows) == ((0, 1), (0, 1));
+        let cut = if own { Shape::square(s.r) } else { s };
+        self.cut(line, cut);
         if let Some(open) = open {
             self.push(line, open);
         }
@@ -335,6 +366,10 @@ impl Builder<'_> {
                         if let Some(ends) = ends {
                             one.end(ends);
                         }
+                        if own {
+                            one.shape = self.list.shapes.len() as u32;
+                            self.list.shapes.push(s);
+                        }
                         let at = self.list.gradients.len() as u32;
                         self.list.gradients.push(one);
                         self.push(line, Item::Gradient { r: to, at });
@@ -344,7 +379,7 @@ impl Builder<'_> {
             }
         }
         self.close(line, open);
-        self.uncut(line, s);
+        self.uncut(line, cut);
     }
 
     /// The end of what `open` started.
@@ -364,7 +399,7 @@ impl Builder<'_> {
         let get = |p| each(styles, set.get(p));
         let (clip, mode, op) = (get(Property::MaskClip), get(Property::MaskMode), get(Property::MaskComposite));
         let b = border_box(f);
-        let x = Boxed { f, i, style, b, round: radii(styles, style, f, b), canvas: None };
+        let x = Boxed { f, i, style, b, round: radii(styles, style, f, b), edge: Bleed::Own, canvas: None };
         let mut out = Vec::new();
         for i in (0..images.len()).rev() {
             let at = self.list.items.len();

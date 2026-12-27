@@ -152,7 +152,7 @@ fn soft(c: &Cast) -> Option<(Axis, Axis, Soft)> {
     let mut mask = vec![0u8; w * h];
     // The round box is a clip with soft edges for a sharp shadow in it (`Canvas::soft`).
     let soft = hole && sharp && !c.edge.is_square();
-    analytic::fill_as(&segs, &mut mask, w, h, Whole { h, small: !soft && analytic::is_small(w, h), convex: !hole, evenodd: hole, points: 0, left: false, soft });
+    analytic::fill_as(&segs, &mut mask, w, h, Whole { h, small: !soft && analytic::is_small(w, h), convex: !hole, evenodd: hole, points: 0, ends: (true, true), soft, at: (0.0, 0.0), gap: (0, 0) });
     Some((ax, ay, Soft::Mask(blur.run(mask, w, h))))
 }
 
@@ -333,7 +333,10 @@ impl Canvas<'_> {
         if vis.is_empty() {
             return;
         }
-        let round = if c.edge.is_square() { None } else { Round::placed(&c.edge, None, (0.0, 0.0), crate::gradient::Nest::PAGE, c.inset) };
+        let round = if c.edge.is_square() { None } else { Round::placed(&c.edge, None, (0.0, 0.0), crate::gradient::Nest::PAGE, if c.inset { round::Onto::Clip } else { round::Onto::Page }) };
+        // The corners that the edge of a raster tile cuts have other pixels.
+        let near = e.intersect(vis);
+        let own = (round.is_some() && !near.is_empty() && round::is_cut(&c.edge, (0.0, 0.0), self.nest)).then(|| self.cover_shape(&c.edge, None, near));
         let (color, w) = (premul(c.color), self.width as usize);
         let (ml, mr) = ax.middle();
         let mut held = Vec::new();
@@ -388,9 +391,10 @@ impl Canvas<'_> {
                         }
                     }
                     Some((r, cut)) => {
+                        let own = own.as_ref().map(|o| &o[(y - near.y0) as usize * (near.x1 - near.x0) as usize..]);
                         for (x, p) in (a..b).zip(to) {
                             let m = u32::from(row[if flat { from } else { from + (x - a) as usize }]);
-                            let k = u32::from(cut[r.col(x)]);
+                            let k = u32::from(own.map_or_else(|| cut[r.col(x)], |o| o[(x - near.x0) as usize]));
                             let cov = div255(m * if c.inset { k } else { 255 - k });
                             if cov != 0 {
                                 *p = cover(color, *p, cov);

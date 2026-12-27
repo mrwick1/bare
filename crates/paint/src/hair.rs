@@ -141,7 +141,8 @@ pub fn lines(segs: &[Seg], clip: Option<IRect>, corner: (i32, i32), shown: IRect
     let dot6 = |p: Pt| ((p.0 * 64.0) as i32 - corner.0 * 64, (p.1 * 64.0) as i32 - corner.1 * 64);
     for s in segs {
         let (n, at): (u32, &dyn Fn(f32) -> Pt) = match s {
-            Seg::Line(..) => (1, &|_| s.end()),
+            // A conic is quads here already (`Seg::quads`).
+            Seg::Line(..) | Seg::Conic(..) => (1, &|_| s.end()),
             &Seg::Quad(a, b, c) => {
                 let away = |a: f32, b: f32, c: f32| ((a + c) / 2.0 - b).abs().ceil() as u32;
                 let (x, y) = (away(a.0, b.0, c.0), away(a.1, b.1, c.1));

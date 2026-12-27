@@ -398,6 +398,7 @@ fn heavier(segs: &mut Vec<Seg>, size: f32) {
                 Seg::Line(a, b) => Seg::Line(b, a),
                 Seg::Quad(a, b, c) => Seg::Quad(c, b, a),
                 Seg::Cubic(a, b, c, d) => Seg::Cubic(d, c, b, a),
+                Seg::Conic(a, b, c, w) => Seg::Conic(c, b, a, w),
             }
         });
     }
@@ -570,7 +571,7 @@ fn crossed(segs: &[Seg], band: (f32, f32)) -> Option<(f32, f32)> {
     for seg in segs {
         let (points, n) = match *seg {
             Seg::Line(a, b) => ([a, b, (0.0, 0.0), (0.0, 0.0)], 2),
-            Seg::Quad(a, b, c) => ([a, b, c, (0.0, 0.0)], 3),
+            Seg::Quad(a, b, c) | Seg::Conic(a, b, c, _) => ([a, b, c, (0.0, 0.0)], 3),
             Seg::Cubic(a, b, c, d) => ([a, b, c, d], 4),
         };
         let points = &points[..n];

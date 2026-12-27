@@ -370,6 +370,12 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             Item::Rect { r, color } => canvas.fill(at(r).intersect(clip), color),
             Item::Edge { r, color, cov } => canvas.fill_part(at(r).intersect(clip), color, cov),
             Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
+            Item::Cut { shape: k, color } => {
+                let s = shape(k);
+                canvas.soft.push(s.r);
+                canvas.fill_shape(&s, color, clip);
+                canvas.soft.pop();
+            }
             Item::Circle { r, color } => canvas.stroke_circle(at(r), color, clip),
             Item::Side { shape: k, at: from, color } => {
                 let mut p: [(f32, f32); 13] = std::array::from_fn(|k| list.points[from as usize + k]);
@@ -414,7 +420,7 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 let g = &list.gradients[k as usize];
                 if let Some((from, n, how)) = g.path {
                     std::hint::cold_path();
-                    if let Some(c) = canvas.cover_path(&list.segs[from as usize..(from + n) as usize], how, off, s, clip) {
+                    if let Some(c) = canvas.cover_path(&list.segs[from as usize..(from + n) as usize], how, off, s, clip, false) {
                         canvas.draw_gradient(at(r), clip, off, s, g, &list.ramp, gradient::Edge::Cover(&c), st.row);
                     }
                     continue;
@@ -447,10 +453,11 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 // The pixels under the corners are kept; at `PopRound` the ones outside the curve get them back.
                 let sh = shape(k);
                 let r = round::reach(sh.r, canvas.by).intersect(clip).intersect(bounds);
-                let rim = if matches!(item, Item::PushEdge(_)) { Rim::Layer } else { first_picture(list, each.as_slice()).map_or(Rim::Each, |p| Rim::Picture(at(p))) };
+                let rim = if matches!(item, Item::PushEdge(_)) { Rim::Layer(canvas.nest) } else { first_picture(list, each.as_slice()).map_or(Rim::Each, |p| Rim::Picture(at(p))) };
                 st.rounds.push((r, sh, st.saved.len(), rim));
-                if !matches!(rim, Rim::Layer) {
-                    canvas.soft.extend(sh.corners(sh.r));
+                match rim {
+                    Rim::Layer(nest) => canvas.nest = nest.layer(sh.r),
+                    _ => canvas.soft.extend(sh.corners(sh.r)),
                 }
                 for c in sh.corners(r) {
                     if rim.is_clear(c) { canvas.open(c, st.saved) } else { canvas.save(c, st.saved) }
@@ -458,8 +465,9 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             }
             Item::PopRound => {
                 let (r, sh, from, rim) = st.rounds.pop().expect("a round clip is open");
-                if !matches!(rim, Rim::Layer) {
-                    canvas.soft.truncate(canvas.soft.len() - sh.corners(sh.r).count());
+                match rim {
+                    Rim::Layer(nest) => canvas.nest = nest,
+                    _ => canvas.soft.truncate(canvas.soft.len() - sh.corners(sh.r).count()),
                 }
                 uncover(canvas, r, &st.saved[from..], &sh, rim);
                 st.saved.truncate(from);
@@ -621,7 +629,7 @@ fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_
             }
         }
     }
-    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0), nest: gradient::Nest::PAGE, soft: Vec::new(), far: crate::hair::ALL };
+    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0), nest: gradient::Nest::PAGE, soft: Vec::new(), cut: None, far: crate::hair::ALL };
     st.clips.push(sub.bounds());
     items(st, &mut sub, body, (-r.x0, -r.y0));
     st.clips.pop();

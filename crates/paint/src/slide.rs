@@ -61,7 +61,7 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, item: Item, next: Option
                 let mut segs = list.segs[from as usize..(from + n) as usize].to_vec();
                 let own = how.placed(segs.len());
                 segs[..own].iter_mut().for_each(|g| g.each(|p| *p = (p.0 + by.0, p.1 + by.1)));
-                if let Some(c) = canvas.cover_path(&segs, how, off, s, clip) {
+                if let Some(c) = canvas.cover_path(&segs, how, off, s, clip, false) {
                     canvas.draw_gradient(reach(to.r, by), clip, off, s, &g.slid(r, by), &list.ramp, Edge::Cover(&c), st.row);
                 }
                 return None;

@@ -12,6 +12,7 @@ use crate::canvas::{Canvas, IRect, Pixels, blend, lay, tint_one};
 use crate::display::Item;
 use crate::gradient::Nest;
 use crate::smooth::{scale, take};
+use crate::svg::How;
 use crate::{State, items};
 use bare_css::values::Keyword;
 
@@ -41,6 +42,8 @@ pub struct Effect {
     pub ops: Vec<Op>,
     /// The polygons in `DisplayList::points` (from, count) that the box is cut to, and whether the even-odd rule fills them.
     pub clip: Option<(u32, u32, bool)>,
+    /// The same clip as curves in `DisplayList::segs` (from, count), when it is one shape.
+    pub path: Option<(u32, u32, How)>,
     /// An upright clip has its sides at the nearest whole pixels: the region of an SVG mask.
     pub hard: bool,
     /// Another box in `DisplayList::points` (from, count) that cuts what is in the effect, before the layer that `clip` cuts.
@@ -54,7 +57,7 @@ pub struct Effect {
 
 impl Default for Effect {
     fn default() -> Effect {
-        Effect { ops: Vec::new(), clip: None, hard: false, soft: None, masks: Vec::new(), blend: Keyword::Normal, alpha: 255 }
+        Effect { ops: Vec::new(), clip: None, path: None, hard: false, soft: None, masks: Vec::new(), blend: Keyword::Normal, alpha: 255 }
     }
 }
 
@@ -71,7 +74,7 @@ pub fn reach(ops: &[Op]) -> f32 {
 /// `nest`: the one of the canvas (`Canvas::nest`).
 fn matte(st: &mut State, body: &[Item], r: IRect, off: (i32, i32), nest: Nest) -> Vec<u32> {
     let n = (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize;
-    let mut sub = Canvas { width: (r.x1 - r.x0) as u32, height: (r.y1 - r.y0) as u32, pixels: Pixels::Own(take(st, n, 0)), by: (0.0, 0.0), nest, soft: Vec::new(), far: crate::hair::ALL };
+    let mut sub = Canvas { width: (r.x1 - r.x0) as u32, height: (r.y1 - r.y0) as u32, pixels: Pixels::Own(take(st, n, 0)), by: (0.0, 0.0), nest, soft: Vec::new(), cut: None, far: crate::hair::ALL };
     let rounds = std::mem::take(st.rounds);
     let base = st.base;
     st.base = (base.0 - r.x0, base.1 - r.y0);
@@ -81,6 +84,26 @@ fn matte(st: &mut State, body: &[Item], r: IRect, off: (i32, i32), nest: Nest) -
     st.base = base;
     *st.rounds = rounds;
     sub.pixels.into_vec()
+}
+
+impl Effect {
+    /// Does it only cut what it holds?
+    fn is_clip(&self) -> bool {
+        self.clip.is_some() && !self.hard && self.soft.is_none() && self.ops.is_empty() && self.masks.is_empty() && self.blend == Keyword::Normal
+    }
+}
+
+/// Is the item a shape, or a clip around shapes? `Canvas::cut` cuts these.
+fn is_shape(list: &crate::DisplayList, item: &Item) -> bool {
+    match item {
+        Item::Path { .. } | Item::PopEffect => true,
+        Item::Gradient { at, .. } => list.gradients[*at as usize].path.is_some(),
+        Item::PushEffect { at, .. } => {
+            let e = &list.effects[*at as usize];
+            e.is_clip() && e.path.is_some()
+        }
+        _ => false,
+    }
 }
 
 /// Draw the box `r` (page pixels) with the effect `k`.
@@ -103,6 +126,25 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
     }
     let w = (seen.x1 - seen.x0) as usize;
     let stride = canvas.width as usize;
+    if e.is_clip() {
+        // A clip along whole pixels has cut `seen`.
+        let whole = cut.as_ref().is_some_and(|c| c.1.is_some_and(|b| b.1));
+        let path = e.path.filter(|_| !whole && body.iter().all(|i| is_shape(list, i)));
+        if whole || path.is_some() {
+            let (outer, open) = (canvas.cut.clone(), canvas.soft.len());
+            if let Some((at, n, how)) = path {
+                let kept = canvas.cover_path(&list.segs[at as usize..(at + n) as usize], how, off, s, seen, true);
+                canvas.cut = Some(Box::new(kept.map_or((IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, Vec::new()), |c| (c.r, c.all()))));
+                cut.iter().for_each(|c| soften(&mut canvas.soft, &c.0));
+            }
+            st.clips.push(seen);
+            items(st, canvas, body, off);
+            st.clips.pop();
+            canvas.soft.truncate(open);
+            canvas.cut = outer;
+            return;
+        }
+    }
     if e.ops.is_empty() && e.blend == Keyword::Normal {
         // A mask works on a layer. A clip cuts what is drawn on the page.
         let layer = !e.masks.is_empty();
@@ -259,7 +301,7 @@ fn coverage(st: &mut State, e: &Effect, r: IRect, off: (i32, i32), nest: Nest) -
         if let Some(b) = upright(&pts) {
             fill_box(&mut out, w as usize, b);
         } else {
-            let mut c = Canvas { width: w, height: h, pixels: Pixels::Own(take(st, n, 0xff00_0000)), by: (0.0, 0.0), nest: Nest::PAGE, soft: Vec::new(), far: crate::hair::ALL };
+            let mut c = Canvas { width: w, height: h, pixels: Pixels::Own(take(st, n, 0xff00_0000)), by: (0.0, 0.0), nest: Nest::PAGE, soft: Vec::new(), cut: None, far: crate::hair::ALL };
             c.fill_poly_rule(&pts, evenodd, 0xffff_ffff, all);
             let px = c.pixels.into_vec();
             out.iter_mut().zip(&px).for_each(|(o, &p)| *o = p as u8);

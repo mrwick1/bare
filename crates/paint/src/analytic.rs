@@ -24,24 +24,26 @@ pub enum Seg {
     Line(Pt, Pt),
     Quad(Pt, Pt, Pt),
     Cubic(Pt, Pt, Pt, Pt),
+    /// With the weight of its middle point. `Seg::quads` makes quads of it: Skia does that in the numbers of a raster tile, and they round.
+    Conic(Pt, Pt, Pt, f32),
 }
 
 impl Seg {
     pub fn start(&self) -> Pt {
         match *self {
-            Seg::Line(a, _) | Seg::Quad(a, ..) | Seg::Cubic(a, ..) => a,
+            Seg::Line(a, _) | Seg::Quad(a, ..) | Seg::Cubic(a, ..) | Seg::Conic(a, ..) => a,
         }
     }
     pub fn end(&self) -> Pt {
         match *self {
-            Seg::Line(_, b) | Seg::Quad(_, _, b) | Seg::Cubic(_, _, _, b) => b,
+            Seg::Line(_, b) | Seg::Quad(_, _, b) | Seg::Cubic(_, _, _, b) | Seg::Conic(_, _, b, _) => b,
         }
     }
     /// Move each point.
     pub fn each(&mut self, to: impl Fn(&mut Pt)) {
         match self {
             Seg::Line(a, b) => [a, b].into_iter().for_each(to),
-            Seg::Quad(a, b, c) => [a, b, c].into_iter().for_each(to),
+            Seg::Quad(a, b, c) | Seg::Conic(a, b, c, _) => [a, b, c].into_iter().for_each(to),
             Seg::Cubic(a, b, c, d) => [a, b, c, d].into_iter().for_each(to),
         }
     }
@@ -49,9 +51,16 @@ impl Seg {
     pub fn points(&self) -> ([Pt; 4], usize) {
         match *self {
             Seg::Line(a, b) => ([a, b, b, b], 2),
-            Seg::Quad(a, b, c) => ([a, b, c, c], 3),
+            Seg::Quad(a, b, c) | Seg::Conic(a, b, c, _) => ([a, b, c, c], 3),
             Seg::Cubic(a, b, c, d) => ([a, b, c, d], 4),
         }
+    }
+    /// Give this piece to `add`, a conic as its quads.
+    pub fn quads(self, mut add: impl FnMut(Seg)) {
+        let Seg::Conic(a, b, c, w) = self else { return add(self) };
+        let mut quads = Vec::new();
+        crate::round::conic(&mut quads, [a, b, c], w);
+        quads.into_iter().for_each(add);
     }
 }
 
@@ -471,6 +480,13 @@ pub(crate) fn monotonic(p: [Pt; 3], mut add: impl FnMut([Pt; 3])) {
     add([p[0], (p[1].0, b), p[2]]);
 }
 
+/// `n / d` in 64 bits when it is inside 0 and 1.
+fn unit64(n: f64, d: f64) -> Option<f32> {
+    let (n, d) = if n < 0.0 { (-n, -d) } else { (n, d) };
+    let r = (n / d) as f32;
+    (d != 0.0 && n != 0.0 && n < d && r > 0.0 && r < 1.0).then_some(r)
+}
+
 /// The parts of a cubic that go only up or only down.
 pub(crate) fn monotonic_cubic(p: [Pt; 4], mut add: impl FnMut([Pt; 4])) {
     let [a, b, c, d] = p.map(|p| p.1);
@@ -479,31 +495,36 @@ pub(crate) fn monotonic_cubic(p: [Pt; 4], mut add: impl FnMut([Pt; 4])) {
     if qa == 0.0 {
         roots[0] = unit(-qc, qb);
     } else {
-        let dr = qb as f64 * qb as f64 - 4.0 * qa as f64 * qc as f64;
+        let (qa, qb, qc) = (f64::from(qa), f64::from(qb), f64::from(qc));
+        let dr = qb * qb - 4.0 * qa * qc;
         if dr >= 0.0 {
-            let q = if qb < 0.0 { -(qb as f64 - dr.sqrt()) * 0.5 } else { -(qb as f64 + dr.sqrt()) * 0.5 };
-            roots = [unit(q as f32, qa), unit(qc, q as f32)];
+            let q = if qb < 0.0 { -(qb - dr.sqrt()) * 0.5 } else { -(qb + dr.sqrt()) * 0.5 };
+            roots = [unit64(q, qa), unit64(qc, q)];
         }
     }
-    let mut ts: [f32; 2] = [roots[0].or(roots[1]).unwrap_or(1.0), roots[0].and(roots[1]).unwrap_or(1.0)];
-    ts.sort_by(f32::total_cmp);
-    if ts[0] == ts[1] {
-        ts[1] = 1.0;
-    }
-    let (mut rest, mut done) = (p, 0.0);
-    for t in ts {
-        if t >= 1.0 {
-            break;
-        }
-        let t = (t - done) / (1.0 - done);
-        done += t * (1.0 - done);
-        let (ab, bc, cd) = (mix(rest[0], rest[1], t), mix(rest[1], rest[2], t), mix(rest[2], rest[3], t));
+    // Both cuts are made in the whole curve (`SkChopCubicAt`).
+    let cut = |t: f32| {
+        let (ab, bc, cd) = (mix(p[0], p[1], t), mix(p[1], p[2], t), mix(p[2], p[3], t));
         let (abc, bcd) = (mix(ab, bc, t), mix(bc, cd, t));
-        let mid = mix(abc, bcd, t);
-        add([rest[0], ab, (abc.0, mid.1), mid]);
-        rest = [mid, (bcd.0, mid.1), cd, rest[3]];
+        (ab, abc, mix(abc, bcd, t), bcd, cd)
+    };
+    let first = |(ab, abc, mid, ..): (Pt, Pt, Pt, Pt, Pt)| [p[0], ab, (abc.0, mid.1), mid];
+    let last = |(.., mid, bcd, cd): (Pt, Pt, Pt, Pt, Pt)| [mid, (bcd.0, mid.1), cd, p[3]];
+    match roots {
+        [Some(s), Some(t)] if s != t => {
+            let (s, t) = (s.min(t), s.max(t));
+            let (one, two) = (cut(s), cut(t));
+            add(first(one));
+            add([one.2, (mix(one.1, one.3, t).0, one.2.1), (mix(two.1, two.3, s).0, two.2.1), two.2]);
+            add(last(two));
+        }
+        [Some(t), _] | [None, Some(t)] => {
+            let at = cut(t);
+            add(first(at));
+            add(last(at));
+        }
+        _ => add(p),
     }
-    add(rest);
 }
 
 /// Is the outline one contour that turns only one way?
@@ -837,6 +858,8 @@ fn fill_row(o: &mut Out, alphas: &mut Vec<u8>, y: i32, l: Side, r: Side, full: u
 /// The edges, as a list that is sorted by x where the walk is. 0 is the head and the last one is the tail.
 struct Walk {
     e: Vec<Edge>,
+    /// `Whole::gap`, in pixels.
+    gap: (Fixed, i64),
 }
 
 impl Walk {
@@ -869,7 +892,8 @@ impl Walk {
     /// Will the edge cross the one on its left in the next row?
     fn crosses(&self, i: usize) -> bool {
         let (p, e) = (&self.e[self.e[i].prev], &self.e[i]);
-        e.prev != 0 && p.x.wrapping_add(p.dx) > e.x.wrapping_add(e.dx)
+        let (a, b) = (i64::from(p.x.wrapping_add(p.dx)), i64::from(e.x.wrapping_add(e.dx)));
+        e.prev != 0 && a > b && (a > b + self.gap.1 || p.x > self.gap.0 || e.x < self.gap.0)
     }
     fn insert_new(&mut self, mut i: usize, y: Fixed, next: &mut Fixed) {
         let soon = |v: Fixed, next: &mut Fixed| if v > y && v < *next { *next = v };
@@ -917,10 +941,10 @@ impl Walk {
     }
 }
 
-fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool, evenodd: bool, (clipped, soft): (bool, bool)) {
+fn walk(w: &mut Walk, o: &mut Out, stop: i32, (lo, right): (Fixed, Fixed), skip_crossings: bool, evenodd: bool, soft: bool) {
     let tail = w.e.len() - 1;
     let mut alphas = Vec::new();
-    (w.e[0].x, w.e[0].upper_x, w.e[tail].x, w.e[tail].upper_x) = (0, 0, right, right);
+    (w.e[0].x, w.e[0].upper_x, w.e[tail].x, w.e[tail].upper_x) = (lo, lo, right, right);
     let first = w.e[0].next;
     let mut y = w.e[first].upper_y.max(0);
     let mut soon = MAX;
@@ -934,7 +958,7 @@ fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool
     see(w.e[i].upper_y, y, &mut soon);
     loop {
         let (mut wind, mut inside) = (0, false);
-        let mut prev_x = 0;
+        let mut prev_x = lo;
         let mut next_y = soon.min(ceil(y + 1));
         soon = MAX;
         let mut shift = 0;
@@ -945,7 +969,7 @@ fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool
             shift = 1;
         }
         let full = part_fixed(255, next_y - y);
-        let (mut left_e, mut left, mut left_dy, mut prev_right) = (0, 0, 0, 0);
+        let (mut left_e, mut left, mut left_dy, mut prev_right) = (0, lo, 0, lo >> 16);
         let mut i = w.e[0].next;
         while w.e[i].upper_y <= y {
             wind += w.e[i].winding;
@@ -962,11 +986,11 @@ fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool
                     shared = prev_right > left >> 16 || prev_right > left_x >> 16
                         || (n.upper_y < next_y && e.x as i64 + ONE as i64 >= n.x as i64 - n.dx.abs() as i64);
                 }
-                fill_row(o, &mut alphas, y >> 16, Side(left, left_x.max(0), left_dy), Side(r, e.x.min(right), e.dy), full, shared);
+                fill_row(o, &mut alphas, y >> 16, Side(left, left_x.max(lo), left_dy), Side(r, e.x.min(right), e.dy), full, shared);
                 prev_right = ceil_int(r.max(e.x));
             } else {
                 if inside && !was {
-                    left = w.e[i].x.max(0);
+                    left = w.e[i].x.max(lo);
                     left_dy = w.e[i].dy;
                     left_e = i;
                 }
@@ -1000,9 +1024,8 @@ fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool
         }
         if inside {
             let e = &w.e[left_e];
-            let near_clip = e.prev != 0 || clipped;
-            let shared = soft || full == 255 && near_clip && e.upper_y < next_y && w.e[e.prev].x as i64 + ONE as i64 >= e.x as i64 - e.dx.abs() as i64;
-            fill_row(o, &mut alphas, y >> 16, Side(left, e.x.max(0), left_dy), Side(right, right, 0), full, shared);
+            let shared = soft || full == 255 && e.upper_y < next_y && w.e[e.prev].x as i64 + ONE as i64 >= e.x as i64 - e.dx.abs() as i64;
+            fill_row(o, &mut alphas, y >> 16, Side(left, e.x.max(lo), left_dy), Side(right, right, 0), full, shared);
         }
         y = next_y;
         if y >= stop << 16 {
@@ -1012,7 +1035,7 @@ fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool
     }
 }
 
-fn walk_convex(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed) {
+fn walk_convex(w: &mut Walk, o: &mut Out, stop: i32, (lo, right): (Fixed, Fixed)) {
     let mut alphas = Vec::new();
     let mut l = w.e[0].next;
     let mut r = w.e[l].next;
@@ -1059,7 +1082,7 @@ fn walk_convex(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed) {
             bottom = ceil(bottom);
         }
         bottom = bottom.min(stop << 16);
-        let (mut left, mut rite) = (le.x.clamp(0, right), re.x.clamp(0, right));
+        let (mut left, mut rite) = (le.x.clamp(lo, right), re.x.clamp(lo, right));
         if le.dx == 0 && re.dx == 0 {
             upright(o, left, rite, y, bottom);
         } else {
@@ -1071,8 +1094,8 @@ fn walk_convex(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed) {
                 let next_y = ceil(y + 1).min(bottom);
                 let dy = next_y - y;
                 let (dl, dr) = if dy == ONE { (le.dx, re.dx) } else { (mul(le.dx, dy), mul(re.dx, dy)) };
-                let next_l = left.saturating_add(dl).clamp(HALF, right + HALF);
-                let next_r = rite.saturating_add(dr).clamp(HALF, right + HALF);
+                let next_l = left.saturating_add(dl).clamp(lo + HALF, right + HALF);
+                let next_r = rite.saturating_add(dr).clamp(lo + HALF, right + HALF);
                 let full = part_fixed(255, dy);
                 fill_row(o, &mut alphas, y >> 16, Side(snap(left), snap(next_l), le.dy), Side(snap(rite), snap(next_r), re.dy), full, false);
                 (left, rite, y) = (next_l, next_r, next_y);
@@ -1159,7 +1182,7 @@ pub fn bounds(segs: &[Seg]) -> Option<[f32; 4]> {
 
 /// Fill `segs` into `mask` (`w` by `h` bytes, all 0). Every point is inside the mask.
 pub fn fill(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
-    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: is_convex(segs), evenodd: false, points: 0, left: false, soft: false });
+    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: is_convex(segs), evenodd: false, points: 0, ends: (false, false), soft: false, at: (0.0, 0.0), gap: (0, 0) });
 }
 
 /// Does Skia fill a mask of this size at once? A bigger one it fills row by row, with a little other rounding.
@@ -1179,10 +1202,15 @@ pub struct Whole {
     pub evenodd: bool,
     /// The points of the outline when `segs` is a part of it that `clipper::cut` made else 0.
     pub points: usize,
-    /// A clip starts where the mask starts.
-    pub left: bool,
+    /// The clip, which is a raster tile most times, starts where the mask starts, and ends where the mask ends. The curves are not exact, and Skia
+    /// stops them there and not at the box of the shape.
+    pub ends: (bool, bool),
     /// The clip has soft edges (`Canvas::soft`). Skia then fills a shape that is not convex only through the buffer of a row (`forceRLE`).
     pub soft: bool,
+    /// Where the mask starts in the numbers of `segs`. The curves are cut before they move there: the cut rounds in these numbers.
+    pub at: Pt,
+    /// A column of the mask, and how many columns of the shape are left out after it.
+    pub gap: (i32, i32),
 }
 
 /// `fill`, with the numbers of the whole shape.
@@ -1203,29 +1231,31 @@ pub struct Dot {
 /// `fill_as` for a mask that is drawn once, in one color. Skia draws the edges of a big shape pixel by pixel on the page, and it can come back
 /// to a pixel in the same row. Each layer rounds the color, so `again` gets the later layers and the pairs, in order.
 pub fn fill_layers(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Whole, again: Option<&mut Vec<Dot>>) {
-    let Whole { h: rows, small, convex, evenodd, points: known, left, soft } = whole;
+    let Whole { h: rows, small, convex, evenodd, points: known, ends, soft, at, gap } = whole;
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return;
     }
     if small && w >= 3 {
-        if let Some(r) = as_rect(segs) {
-            return fill_rect(r, mask, w, h);
+        if let Some([x0, y0, x1, y1]) = as_rect(segs) {
+            return fill_rect([x0 - at.0, y0 - at.1, x1 - at.0, y1 - at.1], mask, w, h);
         }
     }
     let mut list: Vec<Edge> = Vec::with_capacity(segs.len() * 2 + 2);
+    let to = |p: Pt| (p.0 - at.0, p.1 - at.1);
     let mut points = 0;
     for s in segs {
         points += s.points().1 - 1;
         match *s {
             Seg::Line(a, b) => {
-                if let Some(e) = Edge::line(a, b) {
+                if let Some(e) = Edge::line(to(a), to(b)) {
                     if !join(&mut list, &e, convex) {
                         list.push(e);
                     }
                 }
             }
-            Seg::Quad(a, b, c) => monotonic([a, b, c], |p| list.extend(Edge::quad(p))),
-            Seg::Cubic(a, b, c, d) => monotonic_cubic([a, b, c, d], |p| list.extend(Edge::cubic(p))),
+            Seg::Quad(a, b, c) => monotonic([a, b, c], |p| list.extend(Edge::quad(p.map(to)))),
+            Seg::Cubic(a, b, c, d) => monotonic_cubic([a, b, c, d], |p| list.extend(Edge::cubic(p.map(to)))),
+            Seg::Conic(..) => debug_assert!(false, "Seg::quads was not called"),
         }
     }
     if known > 0 {
@@ -1243,13 +1273,14 @@ pub fn fill_layers(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Who
         e.prev = i.saturating_sub(1);
         e.next = (i + 1).min(n - 1);
     }
-    let mut walker = Walk { e: list };
+    let mut walker = Walk { e: list, gap: (gap.0 << 16, i64::from(gap.1) << 16) };
     let mut o = Out { mask, w: w as i32, small, row: vec![0; if small { 0 } else { w }], row_y: -1, again };
-    let right = (w as i32) << 16;
+    let far = |stop: bool| if small || stop { 0 } else { 256 << 16 };
+    let sides = (-far(ends.0), ((w as i32) << 16) + far(ends.1));
     if convex && n >= 4 {
-        walk_convex(&mut walker, &mut o, h as i32, right);
+        walk_convex(&mut walker, &mut o, h as i32, sides);
     } else {
-        walk(&mut walker, &mut o, h as i32, right, points > rows * 2, evenodd, (left, soft));
+        walk(&mut walker, &mut o, h as i32, sides, points > rows * 2, evenodd, soft);
     }
     if !small {
         o.flush();
