@@ -77,19 +77,49 @@ impl Paint {
     }
 }
 
-/// The sine and cosine of an angle in degrees. Exact for the right angles, which are most of them.
-fn direction(deg: f32) -> (f32, f32) {
+/// The start and the end of the line of a linear gradient over a box, with the steps of Chrome (`EndPointsFromAngle` of `CSSGradientValue`):
+/// a hard stop often goes exactly through the centers of pixels, and there the last bit of each number decides.
+fn line_ends(deg: f32, (w, h): (f32, f32)) -> ((f32, f32), (f32, f32)) {
     let deg = deg.rem_euclid(360.0);
     match deg {
-        0.0 => (0.0, 1.0),
-        90.0 => (1.0, 0.0),
-        180.0 => (0.0, -1.0),
-        270.0 => (-1.0, 0.0),
-        _ => {
-            let (s, c) = f64::from(deg).to_radians().sin_cos();
-            (s as f32, c as f32)
-        }
+        0.0 => return ((0.0, h), (0.0, 0.0)),
+        90.0 => return ((0.0, 0.0), (w, 0.0)),
+        180.0 => return ((0.0, 0.0), (0.0, h)),
+        270.0 => return ((w, 0.0), (0.0, 0.0)),
+        _ => {}
     }
+    let (sin, cos) = f64::from(90.0 - deg).to_radians().sin_cos();
+    let slope = (sin / cos) as f32;
+    let square = -1.0 / slope;
+    let (hw, hh) = (w / 2.0, h / 2.0);
+    let corner = (if deg < 180.0 { hw } else { -hw }, if (90.0..270.0).contains(&deg) { -hh } else { hh });
+    let c = corner.1 - square * corner.0;
+    let x = c / (slope - square);
+    let y = square * x + c;
+    ((hw - x, hh + y), (hw + x, hh - y))
+}
+
+fn span((a, b): ((f32, f32), (f32, f32))) -> f32 {
+    let (x, y) = (b.0 - a.0, b.1 - a.1);
+    (x * x + y * y).sqrt()
+}
+
+/// `t` is 0 at `a` and 1 at `b`, with the steps of Skia (`pts_to_unit_matrix`).
+fn unit_line(a: (f32, f32), b: (f32, f32)) -> Field {
+    let len = span((a, b));
+    if len <= 0.0 {
+        return Field::Line { a: 0.0, b: 0.0, c: 1.0 };
+    }
+    let k = 1.0 / len;
+    let (sin, cos) = (-((b.1 - a.1) * k), (b.0 - a.0) * k);
+    let c = (f64::from(sin) * f64::from(a.1) + f64::from(1.0 - cos) * f64::from(a.0)) as f32 - a.0;
+    Field::Line { a: cos * k, b: -sin * k, c: c * k }
+}
+
+/// `a * b + c` with one rounding, as the processor does it for Skia. The product of two `f32` is exact in `f64`.
+#[inline(always)]
+fn fma(a: f32, b: f32, c: f32) -> f32 {
+    (f64::from(a) * f64::from(b) + f64::from(c)) as f32
 }
 
 /// The turns (0 to 1) clockwise from up of the point (`x`, `y`), with `y` down. A polynomial: the error is under 0.002 degrees, and libm
@@ -242,19 +272,18 @@ impl Paint {
         let (w, h) = (tile.0 as f32, tile.1 as f32);
         let px = |l: &Linear, base: f32| l.px() + l.pct() * base / 100.0;
         // The field, and the pixels that are 1 in `t`.
-        let line = |dx: f32, dy: f32| {
-            let length = ((w * dx).abs() + (h * dy).abs()).max(1e-3);
-            (Field::Line { a: dx / length, b: dy / length, c: 0.5 - (w * dx + h * dy) / (2.0 * length) }, length)
+        let mut ends = None;
+        let mut line = |deg: f32| {
+            let e = line_ends(deg, (w, h));
+            ends = Some(e);
+            (Field::Line { a: 0.0, b: 0.0, c: 0.0 }, span(e).max(1e-3))
         };
-        let (field, length) = match css.form {
-            Form::Linear(deg) => {
-                let (s, c) = direction(deg);
-                line(s, -c)
-            }
+        let (mut field, length) = match css.form {
+            Form::Linear(deg) => line(deg),
             // The line is square to the diagonal between the two other corners.
             Form::Corner { right, bottom } => {
-                let d = (w * w + h * h).sqrt().max(1e-3);
-                line(if right { h / d } else { -h / d }, if bottom { w / d } else { -w / d })
+                let (rise, run) = (if bottom { -w } else { w }, if right { h } else { -h });
+                line(90.0 - f64::from(rise).atan2(f64::from(run)).to_degrees() as f32)
             }
             Form::Radial { circle, size, at } => {
                 let (cx, cy) = (px(&at[0], w), px(&at[1], h));
@@ -279,6 +308,20 @@ impl Paint {
                 ramp.truncate(start);
                 ramp.push(end);
             }
+        }
+        if let Some((from, to)) = ends {
+            let list = &mut ramp[start..];
+            let (first, last) = (list[0].pos, list[list.len() - 1].pos);
+            // As in Chrome, the line goes from the first stop to the last one when it repeats or a stop is outside it.
+            let whole = period.is_none() && first >= 0.0 && last <= 1.0;
+            field = if whole || last <= first {
+                unit_line(from, to)
+            } else {
+                list.iter_mut().for_each(|e| e.pos = (e.pos - first) / (last - first));
+                period = period.map(|_| (0.0, 1.0));
+                let at = |p: f32| (from.0 + (to.0 - from.0) * p, from.1 + (to.1 - from.1) * p);
+                unit_line(at(first), at(last))
+            };
         }
         let opaque = ramp[start..].iter().all(|e| e.packed >> 24 == 255);
         Paint { tile, origin, repeat, shape: u32::MAX, field, ramp: (start as u32, ramp.len() as u32), period, opaque }
@@ -339,7 +382,7 @@ pub(crate) fn raster(css: &Css, size: (u32, u32), current: Color) -> Vec<u32> {
         for x in 0..size.0 {
             let (u, v) = (x as f32 + 0.5, y as f32 + 0.5);
             let t = match g.field {
-                Field::Line { a, b, c } => u * a + v * b + c,
+                Field::Line { a, b, c } => fma(u, a, fma(v, b, c)),
                 Field::Round { cx, cy, kx, ky } => ((u - cx) * kx).hypot((v - cy) * ky),
                 Field::Oval { cx, cy, m } => ((u - cx) * m[0] + (v - cy) * m[2]).hypot((u - cx) * m[1] + (v - cy) * m[3]),
                 Field::Turn { cx, cy, from } => frac(turns(u - cx, v - cy) - from),
@@ -407,11 +450,17 @@ static DITHER: [[f32; 8]; 8] = {
     out
 };
 
-/// The place in the pattern for a pixel of the page. Chrome draws a page in tiles of 256 pixels that share a pixel on each side with the
-/// next one, and the pattern starts again in each.
+/// Where the raster tile of a pixel of the page starts. Chrome draws a page in tiles of 256 pixels that share a pixel on each side with the
+/// next one.
+#[inline(always)]
+fn raster_tile(p: i32) -> i32 {
+    (p - 1).max(0) / 254 * 254
+}
+
+/// The place in the pattern for a pixel of the page: the pattern starts again in each raster tile.
 #[inline(always)]
 fn cell(p: i32) -> usize {
-    ((p - (p - 1).max(0) / 254 * 254) & 7) as usize
+    ((p - raster_tile(p)) & 7) as usize
 }
 
 /// The color `p` with `d` of the pattern, over the opaque pixel `under`.
@@ -472,6 +521,9 @@ impl Canvas<'_> {
             return;
         }
         let mut walk = Walk::new(ramp, g.period);
+        // One tile holds all: Chrome draws it in place, with the numbers of the raster tile. It draws the others from the picture of one tile.
+        let one = |a: Axis, from: i32, to: i32| a.zero + from as f32 * a.step >= 0.0 && a.zero + (to - 1) as f32 * a.step < a.size;
+        let placed = s == 1.0 && one(xs, vis.x0, vis.x1) && one(ys, vis.y0, vis.y1);
         row.clear();
         row.resize((vis.x1 - vis.x0) as usize, 0);
         let stride = self.width as usize;
@@ -480,10 +532,12 @@ impl Canvas<'_> {
             let dither = &DITHER[cell(y - off.1)];
             let under = &self.pixels[y as usize * stride + vis.x0 as usize..][..row.len()];
             macro_rules! each {
-                ($color:expr) => {{
+                ($color:expr) => { each!((vis.x0, vis.x1), $color) };
+                (($from:expr, $to:expr), $color:expr) => {{
                     #[allow(unused_mut)]
                     let mut color = $color;
-                    let columns = row.iter_mut().zip(under).zip(vis.x0..);
+                    let part = ($from - vis.x0) as usize..($to - vis.x0) as usize;
+                    let columns = row[part.clone()].iter_mut().zip(&under[part]).zip($from..);
                     if g.opaque {
                         columns.for_each(|((p, _), x)| *p = solid(color(x), dither[cell(x - off.0)]));
                     } else {
@@ -493,13 +547,31 @@ impl Canvas<'_> {
             }
             match g.field {
                 // Along y only: one color for the row.
-                Field::Line { a: 0.0, b, c } => {
-                    let color = walk.at(v * b + c);
+                Field::Line { a, b, c } if a == 0.0 => {
+                    let down = |y: i32| {
+                        let (py, ty) = (y - off.1, raster_tile(y - off.1));
+                        fma((py - ty) as f32 + 0.5, b, (f64::from(b) * f64::from(ty - g.origin.1)) as f32 + c)
+                    };
+                    let color = walk.at(if placed { down(y) } else { fma(v, b, c) });
                     each!(|_| color)
                 }
+                Field::Line { a, b, c } if placed => {
+                    let (py, ty) = (y - off.1, raster_tile(y - off.1));
+                    let mut from = vis.x0;
+                    while from < vis.x1 {
+                        // The columns of one raster tile.
+                        let tx = raster_tile(from - off.0);
+                        let to = vis.x1.min(tx + 255 + off.0);
+                        let c = (f64::from(a) * f64::from(tx - g.origin.0) + f64::from(b) * f64::from(ty - g.origin.1)) as f32 + c;
+                        let base = f64::from(fma((py - ty) as f32 + 0.5, b, c));
+                        let (a, zero) = (f64::from(a), 0.5 - f64::from(tx + off.0));
+                        each!((from, to), |x| walk.at(((f64::from(x) + zero) * a + base) as f32));
+                        from = to;
+                    }
+                }
                 Field::Line { a, b, c } => {
-                    let base = v * b + c;
-                    each!(|x| walk.at(xs.at(x) * a + base))
+                    let base = fma(v, b, c);
+                    each!(|x| walk.at(fma(xs.at(x), a, base)))
                 }
                 Field::Round { cx, cy, kx, ky } => {
                     let dy = (v - cy) * ky;

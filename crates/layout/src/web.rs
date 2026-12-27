@@ -71,7 +71,11 @@ fn set_active(on: bool) {
 pub fn install(registry: Option<Rc<Registry>>) {
     set_active(registry.as_ref().is_some_and(|r| SYSTEM.get().is_some() || !r.set.borrow().is_empty()));
     forget();
-    bare_css::values::FONT_UNITS_OF.set(|s| Face::of(s).chain().and_then(font_units).unwrap_or(font::BUILT_IN_UNITS));
+    bare_css::values::FONT_UNITS_OF.set(|s| {
+        let (m, size) = (font::Metrics::of(s), s.px(bare_css::values::Property::FontSize));
+        let (ex, zero) = Face::of(s).chain().and_then(font_units).unwrap_or(font::BUILT_IN_UNITS);
+        (ex, zero, if size > 0.0 { m.line_height(s) / size } else { 0.0 })
+    });
     CURRENT.with_borrow_mut(|c| *c = registry);
 }
 

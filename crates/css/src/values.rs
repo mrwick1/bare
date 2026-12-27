@@ -520,6 +520,8 @@ pub enum Length {
     /// Times the x-height, and times the width of the `0`, of the first font of this element (of the parent, for `font-size`).
     Ex(f32),
     Ch(f32),
+    /// The line height of the element.
+    Lh(f32),
     /// A `calc()` that mixes units, like `100% - 20px`. The number is the place of its `Linear` in a list. In a declared value
     /// that is the list that `parse_declaration` fills. In a computed value it is the list of the `Styles`: a pair of pixels and percent.
     /// A `min()`, `max()` or `clamp()` is also a `Calc`: its place holds a tree (`calc::encode`, `calc::flatten`), and the first entry has NaN pixels.
@@ -1308,15 +1310,20 @@ fn ident(name: &str) -> Part {
 thread_local! {
     /// Did a style sheet of this thread have a container unit? Then the styles can need the sizes of a layout (`container.rs`).
     pub static CONTAINER_UNITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Did a style sheet of this thread have `ex` or `ch`? Then the styles need the font of each element.
+    /// Did a style sheet of this thread have `ex`, `ch` or `lh`? Then the styles need the font of each element.
     pub static FONT_UNITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The x-height and the width of the `0` in em for a style with its font properties. The layout crate reads the fonts and sets it.
-    pub static FONT_UNITS_OF: std::cell::Cell<fn(&crate::cascade::ComputedStyle) -> (f32, f32)> = const { std::cell::Cell::new(built_in_units) };
+    /// The x-height, the width of the `0` and the line height in em for a style with its font properties and `line-height`. The layout crate reads the fonts and sets it.
+    pub static FONT_UNITS_OF: std::cell::Cell<fn(&crate::cascade::ComputedStyle) -> (f32, f32, f32)> = const { std::cell::Cell::new(built_in_units) };
 }
 
-/// The x-height of Noto Sans Mono (`OS/2` `sxHeight` 536 of 1000) and the `0` of Noto Sans (572 of 1000 wide).
-fn built_in_units(_: &crate::cascade::ComputedStyle) -> (f32, f32) {
-    (0.536, 0.572)
+/// The x-height of Noto Sans Mono (`OS/2` `sxHeight` 536 of 1000), the `0` of Noto Sans (572 of 1000 wide), and the line height.
+fn built_in_units(style: &crate::cascade::ComputedStyle) -> (f32, f32, f32) {
+    let lh = match style.get(Property::LineHeight) {
+        Value::Number(n) => n,
+        Value::Keyword(_) => 1.362,
+        _ => style.px(Property::LineHeight) / style.px(Property::FontSize),
+    };
+    (0.536, 0.572, lh)
 }
 
 #[cold]
@@ -1379,6 +1386,8 @@ pub(crate) fn length(value: f32, unit: &str) -> Option<Length> {
         Some(Length::Em(value * 0.714))
     } else if is("ch") {
         font_length(Length::Ch(value))
+    } else if is("lh") {
+        font_length(Length::Lh(value))
     } else {
         Option::None
     }
@@ -1882,7 +1891,7 @@ fn image(part: Part) -> Option<Value> {
 /// A length or percent that is not negative (`0` is a length).
 fn non_negative(part: Part) -> Option<Length> {
     match part {
-        Part::Length(Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v) | Length::Ex(v) | Length::Ch(v)) if v < 0.0 => Option::None,
+        Part::Length(Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v) | Length::Ex(v) | Length::Ch(v) | Length::Lh(v)) if v < 0.0 => Option::None,
         Part::Length(l) => Some(l),
         Part::Percent(p) if p >= 0.0 => Some(Length::Percent(p)),
         Part::Number { value: 0.0, .. } => Some(Length::Px(0.0)),
@@ -2165,7 +2174,7 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
     // A length that is not negative.
     let positive = |part: Part| {
         length(part).filter(|l| match *l {
-            Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Percent(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v) | Length::Ex(v) | Length::Ch(v) => v >= 0.0,
+            Length::Px(v) | Length::Em(v) | Length::Rem(v) | Length::Percent(v) | Length::Vw(v) | Length::Vh(v) | Length::Vmin(v) | Length::Vmax(v) | Length::Cqw(v) | Length::Cqh(v) | Length::Cqmin(v) | Length::Cqmax(v) | Length::Ex(v) | Length::Ch(v) | Length::Lh(v) => v >= 0.0,
             Length::Calc(_) => true,
         })
     };

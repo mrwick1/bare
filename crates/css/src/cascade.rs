@@ -432,6 +432,9 @@ struct Shadowed {
     slotted: Vec<u32>,
     /// The `::part()` rules for the parts of the shadow trees of the hosts that this tree holds.
     parts: Vec<u32>,
+    /// The `::before` and `::after` rules of the elements of the tree, as `RuleSet::generated`, and those of its host: `:host::before`.
+    generated: Vec<(u8, Index)>,
+    host_generated: Vec<(u8, u32)>,
     /// The number of all of these rules.
     len: usize,
 }
@@ -875,7 +878,7 @@ impl RuleSet {
 
     fn view(&self) -> Cell<calc::View> {
         let (w, h) = self.viewport;
-        Cell::new((w, h, w, h, 0.0, 0.0))
+        Cell::new((w, h, w, h, 0.0, 0.0, 0.0))
     }
 
     /// Can a style depend on the size of a container (`@container`, `cqw`)? Then the host gives the sizes of the layout to the document
@@ -1424,8 +1427,8 @@ impl RuleSet {
             _ => None,
         };
         if generated.is_some() {
-            // Only the rules of the document make boxes for now. A rule of a shadow tree, or one with `::part()`, stays out as before.
-            if scope != 0 || selector.pseudo.is_some() {
+            // A rule with `::part()` or `::slotted()` makes no box for now.
+            if selector.pseudo.is_some() {
                 return;
             }
             selector.compounds[0].simples.pop();
@@ -1436,13 +1439,28 @@ impl RuleSet {
         self.reach.take();
         let index = self.entries.len() as u32;
         if let Some(which) = generated {
-            let at = self.generated.iter().position(|l| l.0 == which).unwrap_or_else(|| {
-                self.generated.push((which, Index::default()));
-                self.generated.len() - 1
+            let list = |of: &mut Vec<(u8, Index)>| of.iter().position(|l| l.0 == which).unwrap_or_else(|| {
+                of.push((which, Index::default()));
+                of.len() - 1
             });
-            self.generated[at].1.push(index, &selector);
+            // The list of the document has an entry for each part that a rule of any tree styles: the cascade goes through that list.
+            let at = list(&mut self.generated);
+            let mut ctx = OWN;
+            if scope == 0 {
+                self.generated[at].1.push(index, &selector);
+            } else {
+                let tree = self.shadows.entry(scope).or_default();
+                tree.len += 1;
+                if selector.compounds[0].simples.iter().any(|s| matches!(s, Simple::Host(_))) {
+                    ctx = INNER;
+                    tree.host_generated.push((which, index));
+                } else {
+                    let at = list(&mut tree.generated);
+                    tree.generated[at].1.push(index, &selector);
+                }
+            }
             let ancestors = ancestor_hashes(&selector);
-            self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx: OWN });
+            self.entries.push(Entry { selector, body, layer, origin, ancestors, ctx });
             return;
         }
         // A rule for the host, for a slotted node or for a part is not offered to the elements of its tree: the cascade looks for it where it applies.
@@ -2158,7 +2176,7 @@ impl RuleSet {
         let mut matched = Vec::new();
         let mut pair = [NONE; crate::selector::PARTS.len()];
         for (which, index) in &self.generated {
-            if *which > crate::selector::AFTER && !has_part(doc, node, &styles.styles[id as usize], *which) || !self.match_generated(index, doc, node, filter, &mut matched) {
+            if *which > crate::selector::AFTER && !has_part(doc, node, &styles.styles[id as usize], *which) || !self.match_generated(*which, index, doc, node, filter, &mut matched) {
                 continue;
             }
             let s = self.style_of::<PENDING>(styles, memo, id, &matched, (None, None), cx, None);
@@ -2173,11 +2191,24 @@ impl RuleSet {
         old.unwrap_or(none) != pair
     }
 
-    /// The rules of `index` (a list of `generated`) that match `node`, sorted, in `out`. Gives `false` when none does.
-    fn match_generated(&self, index: &Index, doc: &Document, node: NodeId, filter: &AncestorFilter, out: &mut Vec<u32>) -> bool {
+    /// The rules of `index` (the list of `generated` for `which`) that match `node`, sorted, in `out`. Gives `false` when none does. An element of a
+    /// shadow tree gets the browser's rules and those of its tree, and a host also the `:host` rules of its tree.
+    fn match_generated(&self, which: u8, index: &Index, doc: &Document, node: NodeId, filter: &AncestorFilter, out: &mut Vec<u32>) -> bool {
         let mut candidates = Vec::new();
         index.collect(doc, node, &mut candidates, &self.entries, filter);
         out.clear();
+        if doc.has_shadow_roots() {
+            let scope = scope_of(doc, node);
+            if scope != 0 {
+                candidates.retain(|&i| self.entries[i as usize].origin == Origin::UserAgent);
+                if let Some((_, own)) = self.tree(scope).and_then(|t| t.generated.iter().find(|l| l.0 == which)) {
+                    own.collect(doc, node, &mut candidates, &self.entries, filter);
+                }
+            }
+            if let Some(tree) = doc.shadow_root(node).and_then(|root| self.tree(root.index() as u32)) {
+                out.extend(tree.host_generated.iter().filter(|r| r.0 == which && matches(doc, node, &self.entries[r.1 as usize].selector)).map(|r| r.1));
+            }
+        }
         for i in candidates {
             let e = &self.entries[i as usize];
             if e.ancestors.iter().take_while(|&&h| h != 0).all(|&h| filter.may_contain(h)) && matches(doc, node, &e.selector) {
@@ -2204,7 +2235,7 @@ impl RuleSet {
             up = doc.style_parent(a);
         }
         let mut matched = Vec::new();
-        if !self.match_generated(index, doc, el, &filter, &mut matched) {
+        if !self.match_generated(which, index, doc, el, &filter, &mut matched) {
             return None;
         }
         let mut k = styles.kept.take()?;
@@ -2911,13 +2942,13 @@ struct Computed {
 }
 
 impl Cx<'_> {
-    /// `ex` and `ch` are the ones of the font of `style` from now on.
+    /// `ex`, `ch` and `lh` are the ones of `style` from now on.
     #[cold]
     #[inline(never)]
     fn set_font_units(&self, style: &ComputedStyle) {
         let (w, h, cw, ch, ..) = self.view.get();
-        let (ex, zero) = crate::values::FONT_UNITS_OF.get()(style);
-        self.view.set((w, h, cw, ch, ex, zero));
+        let (ex, zero, lh) = crate::values::FONT_UNITS_OF.get()(style);
+        self.view.set((w, h, cw, ch, ex, zero, lh));
     }
 
     /// The next style is the one of `el`.
@@ -2925,9 +2956,9 @@ impl Cx<'_> {
     fn enter(&self, doc: &Document, el: NodeId) {
         if doc.has_containers() {
             self.boxed.set(true);
-            let (w, h, _, _, ex, zero) = self.view.get();
+            let (w, h, _, _, ex, zero, lh) = self.view.get();
             let (cw, ch) = crate::container::units(doc, el, (w, h));
-            self.view.set((w, h, cw, ch, ex, zero));
+            self.view.set((w, h, cw, ch, ex, zero, lh));
         }
     }
 
@@ -4083,7 +4114,7 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
 
 /// A length in pixels, for a length that is not a percent. `em` is a multiple of `font_size`.
 fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
-    let (w, h, cw, ch, ex, zero) = cx.view.get();
+    let (w, h, cw, ch, ex, zero, lh) = cx.view.get();
     match l {
         Length::Px(x) => x,
         Length::Em(x) => x * font_size,
@@ -4098,6 +4129,7 @@ fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
         Length::Cqmax(x) => x * cw.max(ch) / 100.0,
         Length::Ex(x) => x * ex * font_size,
         Length::Ch(x) => x * zero * font_size,
+        Length::Lh(x) => x * lh * font_size,
         Length::Percent(x) => x,
         // Callers keep a percent as a percent, and they do the `calc()` themselves. This is not reached for them.
         Length::Calc(_) => 0.0,
@@ -4132,13 +4164,13 @@ fn cascade_key(cx: &Cx<'_>, important: bool, origin: Origin, ctx: u8, layer: Opt
         rank << 98 | tree << 96 | u128::from(layer) << 64 | u128::from(specificity) << 32 | u128::from(order)
 }
 
-/// A style with only the font of the element: `ex` and `ch` of its other properties mean this font.
+/// A style with only the font and the line height of the element: `ex`, `ch` and `lh` of its other properties mean them.
 #[cold]
 #[inline(never)]
 fn own_font(winners: &[Option<Value>; Property::CORE], parent: &ComputedStyle, fs: f32, cx: &Cx<'_>) -> ComputedStyle {
     let mut out = parent.clone();
     out.0[Property::FontSize as usize] = Value::Length(Length::Px(fs));
-    for p in [Property::FontFamily, Property::FontWeight, Property::FontStyle] {
+    for p in [Property::FontFamily, Property::FontWeight, Property::FontStyle, Property::LineHeight] {
         let v = match winners[p as usize] {
             None | Some(Value::Inherit | Value::Unset) => continue,
             Some(Value::Initial) => initial(p),

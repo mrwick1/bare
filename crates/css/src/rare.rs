@@ -1887,6 +1887,7 @@ pub fn text(list: &[Atom], current: Option<Color>, gradient: &dyn Fn(&Gradient) 
                     Length::Cqmax(_) => "cqmax",
                     Length::Ex(_) => "ex",
                     Length::Ch(_) => "ch",
+                    Length::Lh(_) => "lh",
                     Length::Calc(_) => "",
                 };
                 out.push_str(&n(crate::grid::len_value(*l)));

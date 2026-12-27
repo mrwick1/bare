@@ -219,6 +219,14 @@ fn content_width(cx: &mut Cx, node: NodeId, k: Keyword, cb: f32) -> f32 {
     if style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox) { w + bp } else { w }
 }
 
+/// The content width of a `<button>` with `display: block` or `flex` and `width: auto`: it fits its content (HTML, 15.5.2).
+#[cold]
+#[inline(never)]
+fn button_width(cx: &mut Cx, node: NodeId, cb: f32, bp: f32) -> f32 {
+    let w = content_width(cx, node, Keyword::FitContent, cb);
+    if cx.tree.style(node).get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox) { w - bp } else { w }
+}
+
 /// The four sides of something: margins, borders or padding.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Sides {
@@ -399,7 +407,10 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         Some(p) => p.widths(cx, forced, space.width, bp.horizontal()),
         None => match forced {
             Some(known) => known,
-            None => own_widths(cx, node, style, space, bp.horizontal(), natural_size),
+            None => {
+                let own = if control == Some(crate::controls::Control::Button) && style.get(Property::Width) == Value::Keyword(Keyword::Auto) { Some((button_width(cx, node, space.width, bp.horizontal()), 0.0)) } else { natural_size };
+                own_widths(cx, node, style, space, bp.horizontal(), own)
+            }
         },
     };
     if fits {

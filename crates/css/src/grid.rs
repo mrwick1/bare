@@ -67,7 +67,7 @@ pub(crate) fn len_tag(l: Length) -> u8 {
 
 pub(crate) fn len_value(l: Length) -> f32 {
     match l {
-        Length::Px(x) | Length::Percent(x) | Length::Em(x) | Length::Rem(x) | Length::Vw(x) | Length::Vh(x) | Length::Vmin(x) | Length::Vmax(x) | Length::Cqw(x) | Length::Cqh(x) | Length::Cqmin(x) | Length::Cqmax(x) | Length::Ex(x) | Length::Ch(x) => x,
+        Length::Px(x) | Length::Percent(x) | Length::Em(x) | Length::Rem(x) | Length::Vw(x) | Length::Vh(x) | Length::Vmin(x) | Length::Vmax(x) | Length::Cqw(x) | Length::Cqh(x) | Length::Cqmin(x) | Length::Cqmax(x) | Length::Ex(x) | Length::Ch(x) | Length::Lh(x) => x,
         Length::Calc(_) => 0.0,
     }
 }
@@ -285,6 +285,7 @@ pub fn text(g: &Grid) -> Option<String> {
             Length::Cqmax(x) => (x, "cqmax"),
             Length::Ex(x) => (x, "ex"),
             Length::Ch(x) => (x, "ch"),
+            Length::Lh(x) => (x, "lh"),
             Length::Calc(_) => return None,
         };
         Some(format!("{x}{u}"))

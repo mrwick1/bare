@@ -347,22 +347,52 @@ impl DisplayList {
             self.background = crate::canvas::blend(argb(canvas), 0xffff_ffff, canvas.a as u32);
         }
         let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
+        let mut contained = false;
         for style in styles.each() {
             page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || moved(style) || unit(styles, style);
             page.layers |= style.has(groups::BOX | groups::TEXT);
             page.vertical |= style.has(groups::LAYOUT);
+            contained |= style.has(groups::LAYOUT) && bare_layout::columns::cuts(styles, style);
             page.deco |= style.get(Property::TextDecoration) != Value::Keyword(Keyword::None);
             page.flex |= matches!(style.get(Property::Display), Value::Keyword(Keyword::Flex | Keyword::InlineFlex | Keyword::Grid | Keyword::InlineGrid));
         }
         if doc.has_foreign() {
             page.used = styles.groups();
         }
-        let mut b = Builder { tree, doc, frags: &layout.fragments, lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext, ink: None, deco: (None, Vec::new()), outlines: Vec::new() };
+        let whole = if contained || !layout.slides.is_empty() { whole_places(styles, layout, contained) } else { None };
+        let mut b = Builder { tree, doc, frags: whole.as_deref().unwrap_or(&layout.fragments), lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext, ink: None, deco: (None, Vec::new()), outlines: Vec::new() };
         if b.page.layers {
             b.canvas_picture(root);
         }
         b.context(0);
     }
+}
+
+/// The fragments for paint on a page where a box starts its content on a whole pixel, as in Chrome: a box with paint containment, and a
+/// box that a transform moves by a part of a pixel. The fraction of the place of the box goes away. The move stays in x, and in y it goes to
+/// the nearest pixel, because text stands on a whole pixel before the move and after it. `None`: no fragment moves.
+#[cold]
+fn whole_places(styles: &Styles, layout: &Layout, contained: bool) -> Option<Vec<Fragment>> {
+    let mut out: Option<Vec<Fragment>> = None;
+    let mut slides = layout.slides.iter().peekable();
+    for (i, f) in layout.fragments.iter().enumerate() {
+        let slide = slides.next_if(|s| s.frag as usize == i);
+        let cuts = || contained && f.kind == FragmentKind::Box && styles.style(f.node).is_some_and(|s| s.has(groups::LAYOUT) && s.get(Property::Display) != Value::Keyword(Keyword::Inline) && bare_layout::columns::cuts(styles, s));
+        if slide.is_none() && !cuts() {
+            continue;
+        }
+        let (x, y) = slide.map_or((0.0, 0.0), |s| (s.dx, s.dy));
+        // A box inside another one has moved with it.
+        let at = out.as_ref().map_or(f.rect, |o| o[i].rect);
+        let (dx, dy) = ((at.x - x).round() + x - at.x, (at.y - y).round() + (y + 0.5).floor() - at.y);
+        if (dx, dy) != (0.0, 0.0) {
+            for g in &mut out.get_or_insert_with(|| layout.fragments.clone())[i..f.end as usize] {
+                g.rect.x += dx;
+                g.rect.y += dy;
+            }
+        }
+    }
+    out
 }
 
 /// No bounds: a box that moves with the window or with scrolling, and the boxes around it.

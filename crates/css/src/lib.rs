@@ -14,6 +14,10 @@ pub mod font_set;
 pub mod modern_color;
 mod relative_color;
 #[cfg(test)]
+mod shadow_generated_tests;
+#[cfg(test)]
+mod at_rules_calc_tests;
+#[cfg(test)]
 mod relative_color_tests;
 #[cfg(test)]
 mod lang_tests;
