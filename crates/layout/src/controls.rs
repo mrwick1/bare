@@ -360,8 +360,8 @@ pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
         Control::Label => Some((text_width(&m, label(tree, node)), line)),
         // The button is as tall as a button (padding 1 and border 2, above and below).
         Control::File => {
-            let (button, gap) = file_button(&m);
-            Some((button + gap + text_width(&m, NO_FILE), line + 6.0))
+            // Room for 34 digits, for any file name (Chrome).
+            Some(((34.0 * text_width(&m, "0")).ceil().max(file_button(&m).0), line + 6.0))
         }
         Control::Select => {
             let widest = options(tree, node).iter().map(|&o| text_width(&m, &option_text(tree, o))).fold(0.0f32, f32::max);

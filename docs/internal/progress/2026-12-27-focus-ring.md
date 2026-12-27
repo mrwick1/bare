@@ -1,26 +1,30 @@
-# Focus rings, underline gaps and the scrollbar thumb as in Chrome
+# The focus ring, the border of buttons and the width of file inputs
 
-2026-12-27. Branch `feat/focus-ring`, base `a3ddcf8d8`.
+2026-12-27
 
-## What changed
+`outline: auto` drew one line. Chrome draws two: a white line outside the line in the outline colour. On a dark page or a coloured page the white line
+is the part that shows.
 
-- An element that has the focus from the keyboard gets the ring of Chrome. `outline: auto` draws it: 2 px, round corners in the middle of the line for a square box, and the own radius for a round box. A dark page gets the light ring.
-- A scroller with a bar and nothing focusable in it can take the focus.
-- An underline and an overline are drawn under the letters, a line-through over them. Each one gets the shadow of the text.
-- The gap that an underline leaves at a letter uses the exact thickness of the line and the exact baseline. Before, both were rounded.
-- The thumb of a scrollbar counts whole pixels of the page. Before, a page of 1114.8 px gave a thumb that was 1 px too long.
+## Changes
 
-## Pixels
+- `frames::focus_ring` draws two frames of 2 px, with the radii of `outline_painter.cc` in Chrome 159. The outer line is `#101010` in a dark scheme.
+  The ring starts 1 px inside a box that has a border on all four sides.
+- The outline of a box is under the positioned boxes in it, and over its scrollbars. Before, it was over all.
+- The border colour of a button is black in the UA style sheet, as in Chrome. The theme draws its own line until the page sets a border, a background or
+  a `border-radius`. Then the `outset` border shows, light at the top and dark at the bottom.
+- A file input has room for 34 digits (253 px at 13.33 px, 303 px at 16 px). Before, its width was the button and the text: 176 px.
 
-`crates/paint/tests/{focus_ring,underline_order,underline_gap,scrollbar_thumb}.rs` hold the values of Chrome 159. With the fonts of the machine, motherfuckingwebsite.com is the same as Chrome in every pixel (24 pixels differed before). danluu.com differs in 7 pixels by 1 of 255 (57 pixels before, by up to 255).
+## Result
+
+Lab pages at 1280x280, pixels that differ from Chrome: rings 10,486 to 1,404, rounded controls 14,087 to 2,259, file inputs 980 to 87 (one level each).
+www.w3.org, CSS Grid at 1280x900: 147 to 139.
 
 ## Cost
 
-Instructions against an older main (`9a6093884` and its base), 106 rows of style, scroll, geometry, browser and `bare-stress`. Mean change: glibc +0.13%, jemalloc +0.31%. No row is over +0.5% under both allocators. Eight rows are over under glibc only, at most +0.71% (`inline-deep-spans-many-lines 100`). The base is older than this branch, so these numbers also hold the changes between the two.
+Not measured. No rule was added to the UA style sheet, layout does one text width less for a file input, and no cost row covers painting.
 
-## Gaps
+## Not done
 
-- The wavy line starts up to 1 px from the place in Chrome.
-- The generic `sans-serif` falls back to a serif face when the machine has no Arial.
-
-Not tested: wall time, Windows, high-DPI rings.
+- The outline of an inline box on more than one line is one frame per line. Chrome joins them into one path.
+- The ring of a box with elliptical corners differs from Chrome.
+- `border-radius: 0` on a control does not turn the theme off, as the style does not keep that it was set.
