@@ -9,6 +9,7 @@
 //! `<center>` around a table does not center the text of its cells (HTML standard, "Rendering", tables in quirks mode).
 //! An `<svg>` gives its size (`width`, `height`, `viewBox`), and the shapes of an SVG give `fill` and `stroke`: only elements of a page that has an `<svg>` are looked at.
 
+use bare_html::doctype::Mode;
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
 
 /// The atoms of the names that a page can have. A name that the page never uses has no atom, so nothing matches it.
@@ -53,7 +54,37 @@ pub struct Hints {
     size: Option<Atom>,
     color: Option<Atom>,
     noshade: Option<Atom>,
+    font: Option<Atom>,
+    face: Option<Atom>,
+    /// `<form>`, in quirks mode.
+    form: Option<Atom>,
     quirks: bool,
+    /// The elements with a margin of the browser that a cell drops at its start and its end, and `<body>` at its start. Empty with a doctype.
+    spaced: [Option<Atom>; 17],
+    body: Option<Atom>,
+    /// A bit for each element name that can have a hint, by the last 8 bits of its atom. All bits on a page with an `<svg>`: there the parent counts too.
+    names: Names,
+    /// The same for `spaced`.
+    spaced_names: Names,
+}
+
+/// A bit for each element name, by the last 8 bits of its atom: a name with no bit is not in the set.
+#[derive(Clone, Copy)]
+struct Names([u64; 4]);
+
+impl Names {
+    fn new<'a>(names: impl Iterator<Item = &'a Option<Atom>>) -> Names {
+        let mut bits = [0; 4];
+        for n in names.flatten() {
+            bits[(n.index() >> 6 & 3) as usize] |= 1 << (n.index() & 63);
+        }
+        Names(bits)
+    }
+
+    #[inline(always)]
+    fn may_have(&self, name: Atom) -> bool {
+        self.0[(name.index() >> 6 & 3) as usize] >> (name.index() & 63) & 1 != 0
+    }
 }
 
 impl Hints {
@@ -70,9 +101,14 @@ impl Hints {
         let clear = a("clear");
         let (size, color, noshade) = (a("size"), a("color"), a("noshade"));
         let hr = size.or(color).or(noshade).or(align).or_else(|| a("width")).and_then(|_| a("hr"));
-        if align.is_none() && clear.is_none() && hr.is_none() && canvas.is_none() && iframe.is_none() && table.is_none() && svg.is_none() && img.is_none() && td.is_none() && th.is_none() && tr.is_none() && group.iter().chain(&col).all(Option::is_none) && !doc.has_images() {
+        let quirks = doc.mode() == Mode::Quirks;
+        let (font, form) = (a("font"), if quirks { a("form") } else { None });
+        if !quirks && font.is_none() && align.is_none() && clear.is_none() && hr.is_none() && canvas.is_none() && iframe.is_none() && table.is_none() && svg.is_none() && img.is_none() && td.is_none() && th.is_none() && tr.is_none() && group.iter().chain(&col).all(Option::is_none) && !doc.has_images() {
             return None;
         }
+        let spaced = ["p", "ul", "ol", "dl", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "menu", "dir", "listing", "plaintext", "xmp"].map(|n| if quirks { a(n) } else { None });
+        let br = clear.and_then(|_| a("br"));
+        let names = if svg.is_some() { Names([u64::MAX; 4]) } else { Names::new([table, td, th, tr, img, canvas, iframe, br, hr, font, form].iter().chain(&group).chain(&col).chain(&divs).chain(&spaced)) };
         Some(Hints {
             table,
             svg,
@@ -103,19 +139,29 @@ impl Hints {
             bgcolor: a("bgcolor"),
             border_color: a("bordercolor"),
             frame_border: a("frameborder"),
-            br: clear.and_then(|_| a("br")),
+            br,
             clear,
             hr,
             size,
             color,
             noshade,
-            quirks: !doc.children(doc.root()).any(|n| matches!(doc.data(n), NodeData::Doctype(_))),
+            font,
+            face: font.and_then(|_| a("face")),
+            form,
+            quirks,
+            spaced,
+            body: a("body"),
+            names,
+            spaced_names: Names::new(spaced.iter()),
         })
     }
 
     /// The hint declarations of an element, as the text of a `style=""` attribute. `None` for most elements.
     pub fn of(&self, doc: &Document, node: NodeId) -> Option<String> {
         let NodeData::Element { name, .. } = *doc.data(node) else { return None };
+        if !self.names.may_have(name) {
+            return None;
+        }
         let attr = |n: Option<Atom>, el: NodeId| n.and_then(|n| doc.attr(el, n));
         let mut out = String::new();
         let size = |out: &mut String, property: &str, v: Option<&str>| {
@@ -183,7 +229,8 @@ impl Hints {
                 _ => {}
             }
             if self.quirks {
-                out.push_str("text-align:start;");
+                // The sheet of Chrome for this mode (`quirks.css`).
+                out.push_str("white-space:normal;line-height:normal;font-weight:normal;font-size:medium;font-variant:normal;font-style:normal;text-align:start;");
             }
         } else if Some(name) == self.td || Some(name) == self.th {
             color(&mut out);
@@ -252,6 +299,18 @@ impl Hints {
                 Some(n) => out.push_str(&format!("height:{}px;", n - 2)),
                 None => {}
             }
+        } else if Some(name) == self.font {
+            if let Some(c) = attr(self.color, node).and_then(legacy_color) {
+                out.push_str(&format!("color:{c};"));
+            }
+            if let Some(s) = attr(self.size, node).and_then(font_size) {
+                out.push_str(&format!("font-size:{s};"));
+            }
+            if let Some(f) = attr(self.face, node).filter(|f| !f.contains([';', '{', '}', '!', '\\'])) {
+                out.push_str(&format!("font-family:{f};"));
+            }
+        } else if Some(name) == self.form {
+            out.push_str("margin-bottom:1em;");
         } else if divs {
             align(&mut out, attr(self.align, node));
         } else if Some(name) == self.canvas {
@@ -260,6 +319,9 @@ impl Hints {
             let side = |n, def| attr(n, node).and_then(number).unwrap_or(def);
             let (w, h) = (side(self.width, 300), side(self.height, 150));
             out.push_str(&format!("width:{w}px;aspect-ratio:auto {w}/{h};"));
+        }
+        if self.spaced_names.may_have(name) && self.spaced.contains(&Some(name)) {
+            self.quirky(doc, node, &mut out);
         }
         if hidden {
             out.push_str("display:none;");
@@ -274,6 +336,28 @@ impl Hints {
 pub(crate) const SVG_FILL: &str = "--svg-fill:1;width:100%;";
 
 impl Hints {
+    /// Quirks mode: the first element of a cell or of the body has no margin above it, and the last one of a cell has none below it
+    /// (HTML, "Rendering", "Margin collapsing quirks").
+    #[cold]
+    fn quirky(&self, doc: &Document, node: NodeId, out: &mut String) {
+        let Some(NodeData::Element { name, .. }) = doc.parent(node).map(|p| *doc.data(p)) else { return };
+        let cell = Some(name) == self.td || Some(name) == self.th;
+        // Only white space and comments up to the edge of the parent.
+        let edge = |go: fn(&Document, NodeId) -> Option<NodeId>| {
+            std::iter::successors(go(doc, node), |&n| go(doc, n)).all(|n| match doc.data(n) {
+                &NodeData::Text(t) => doc.text(t).trim_ascii().is_empty(),
+                NodeData::Element { .. } => false,
+                _ => true,
+            })
+        };
+        if (cell || Some(name) == self.body) && edge(Document::prev_sibling) {
+            out.push_str("margin-top:0;");
+        }
+        if cell && edge(Document::next_sibling) {
+            out.push_str("margin-bottom:0;");
+        }
+    }
+
     /// The size of an `<svg>` from `width`, `height` and `viewBox` (SVG 2, "sizing"): 300 by 150 with no attribute, the width of the container with a `viewBox` alone. A missing side comes
     /// from the other side and the ratio of the `viewBox`, so the box has that ratio. A `%` side is of the containing block.
     fn svg_size(&self, doc: &Document, node: NodeId, out: &mut String) {
@@ -325,6 +409,20 @@ fn legacy_color(v: &str) -> Option<String> {
         return Some(format!("#{hex}"));
     }
     (!v.is_empty() && !v.eq_ignore_ascii_case("transparent") && v.bytes().all(|b| b.is_ascii_alphabetic())).then(|| v.to_string())
+}
+
+/// The `size` of a `<font>`: 1 to 7, or a step from 3 with a sign (HTML, "rules for parsing a legacy font size").
+fn font_size(v: &str) -> Option<&'static str> {
+    let v = v.trim_start();
+    let (step, digits) = match v.as_bytes().first()? {
+        b'+' => (1, &v[1..]),
+        b'-' => (-1, &v[1..]),
+        _ => (0, v),
+    };
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    let n = digits.get(..end).filter(|d| !d.is_empty())?.parse::<i32>().unwrap_or(7).min(10);
+    let n = if step == 0 { n } else { 3 + step * n };
+    Some(["x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"][n.clamp(1, 7) as usize - 1])
 }
 
 /// A whole number at the start of an attribute value (`"3"`, `" 12px"`): `None` if there is none.
@@ -459,7 +557,17 @@ mod tests {
         assert_eq!(h("<svg><defs id=s>"), "");
         assert_eq!(h("<svg><defs><marker><path id=s>"), "display:none;");
         // A page with no `<table>` and no `<svg>` has no hints.
-        assert!(Hints::new(&parse("<p id=s>")).is_none());
+        assert!(Hints::new(&parse("<!doctype html><p id=s>")).is_none());
+    }
+
+    #[test]
+    fn a_font_gives_color_size_and_face() {
+        let font = |a: &str| hint(&format!("<font id=x {a}>t</font>"), "x");
+        assert_eq!(font("color=red size=1 face='Verdana, sans-serif'").as_deref(), Some("color:red;font-size:x-small;font-family:Verdana, sans-serif;"));
+        assert_eq!(font("size=+1").as_deref(), Some("font-size:large;"));
+        assert_eq!(font("size=-9").as_deref(), Some("font-size:x-small;"));
+        assert_eq!(font("size=12px").as_deref(), Some("font-size:xxx-large;"));
+        assert_eq!(font("size=x face='a;color:red'"), None);
     }
 
     #[test]

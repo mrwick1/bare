@@ -111,6 +111,8 @@ pub struct Tree<'a> {
     pub(crate) contents: bool,
     /// Does some element have a `::first-letter` or a `::first-line`?
     pub split: bool,
+    /// Quirks mode or limited quirks mode: a line has no strut.
+    pub quirks: bool,
     /// The groups of rare properties (`rare::groups`) that some element has. A page without a group pays one test, and reads no style for it.
     pub used: u32,
     // The atoms of these names, if the page has them. A page with no `<br>` has no atom for `br`.
@@ -132,7 +134,7 @@ pub struct Initial {
 impl<'a> Tree<'a> {
     pub fn new(doc: &'a Document, styles: &'a Styles) -> Tree<'a> {
         let top = doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }));
-        Tree { doc, styles, top, br: doc.find_atom("br"), wbr: doc.find_atom("wbr"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), used: styles.groups() }
+        Tree { doc, styles, top, br: doc.find_atom("br"), wbr: doc.find_atom("wbr"), svg: doc.find_atom("svg"), ol: doc.find_atom("ol"), start: doc.find_atom("start"), value: doc.find_atom("value"), body: doc.find_atom("body"), details: doc.find_atom("details"), open: doc.find_atom("open"), summary: doc.find_atom("summary"), editable: doc.find_atom("contenteditable"), controls: crate::controls::Atoms::new(doc), contents: styles.contents(), split: styles.split(), quirks: doc.mode() != bare_html::doctype::Mode::Standards, used: styles.groups() }
     }
 
     /// A line may break at a `<wbr>`.

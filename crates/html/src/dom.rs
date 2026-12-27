@@ -59,6 +59,7 @@ mod reclaim;
 pub use reclaim::Free;
 mod slots;
 
+use crate::doctype::Mode;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -451,6 +452,8 @@ pub struct Document {
     animations: u64,
     // The attribute changes counted in `revision` that layout reads only through the styles. See `layout_revision`.
     quiet: u64,
+    // The mode that the doctype asks for. See `mode`.
+    mode: Mode,
     // How many CSS pictures arrived (`set_css_image`): part of `layout_revision`.
     pictures: u64,
     // Moves at every change that can alter a tree query: a node joins or leaves the tree, an attribute is set or removed, an
@@ -1225,6 +1228,7 @@ impl Document {
             revision: 0,
             animations: 0,
             quiet: 0,
+            mode: Mode::Standards,
             text_revision: 0,
             name_revision: 0,
             sheet_revision: 0,
@@ -2999,6 +3003,15 @@ impl Document {
     /// Add a comment at the end of the top node. Comments before and after the `html` element go there.
     pub fn append_comment(&mut self, text: &str) {
         self.append_comment_to(self.root(), text);
+    }
+
+    /// The mode of the page (DOM Standard, "mode"): quirks mode with no doctype.
+    pub fn mode(&self) -> Mode {
+        if self.children(self.root()).any(|n| matches!(self.data(n), NodeData::Doctype(_))) { self.mode } else { Mode::Quirks }
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
     }
 
     /// Add the doctype at the end of the top node.

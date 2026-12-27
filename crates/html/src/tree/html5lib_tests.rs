@@ -73,7 +73,7 @@ fn tree_of(case: &Case) -> String {
     match &case.context {
         None => parse(&case.data).dump_with_contents(),
         Some(context) => {
-            let lim = FragmentLimits { max_depth: 512 };
+            let lim = FragmentLimits { max_depth: 512, quirks: false };
             // A foreign context is written `svg path` or `math mi`.
             let (ns, context) = match context.split_once(' ') {
                 Some(("svg", name)) => (Ns::Svg, name),
