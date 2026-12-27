@@ -33,7 +33,7 @@ impl DisplayList {
         self.items.push(Item::PopEffect);
     }
 
-    /// Add a shape of the `<svg>` that draws in the box `b`. `open`: the places of the clips and the masks that are open.
+    /// Add a shape of the `<svg>` that draws in the box `b`. `open`: the places of the clips, the masks and the layers that are open.
     pub(super) fn svg_shape(&mut self, shape: Shape<'_>, b: IRect, open: &mut Vec<usize>) {
         match shape {
             Shape::Poly(pts, color, evenodd) => {
@@ -75,11 +75,15 @@ impl DisplayList {
                 let mask = Mask { from, to: self.hidden.len() as u32, luminance, op: Keyword::Add };
                 open.push(self.open_effect(b, Effect { masks: vec![mask], ..Effect::default() }));
             }
-            Shape::End => {
-                if let Some(at) = open.pop() {
-                    self.close_effect(at);
-                }
+            Shape::Fade(alpha) => {
+                open.push(self.items.len());
+                self.items.push(Item::PushLayer { r: b, alpha });
             }
+            Shape::End => match open.pop() {
+                Some(at) if matches!(self.items[at], Item::PushLayer { .. }) => self.items.push(Item::PopLayer),
+                Some(at) => self.close_effect(at),
+                None => {}
+            },
         }
     }
 }
