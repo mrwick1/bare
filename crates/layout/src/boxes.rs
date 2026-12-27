@@ -429,7 +429,12 @@ impl<'a> Tree<'a> {
         if parent == self.doc.root() {
             return visible;
         }
-        let is_body = |n| matches!(*self.doc.data(n), NodeData::Element { name, .. } if Some(name) == self.body);
+        let is = |n, wanted| matches!(*self.doc.data(n), NodeData::Element { name, .. } if Some(name) == wanted);
+        // The drawing of an `<svg>` cuts itself (`paint`): the box never scrolls.
+        if is(node, self.svg) {
+            return visible;
+        }
+        let is_body = |n| is(n, self.body);
         if is_body(node) && self.doc.parent(parent) == Some(self.doc.root()) && get(parent) == visible && self.doc.children(parent).find(|&c| is_body(c)) == Some(node) {
             return visible;
         }

@@ -26,6 +26,9 @@ fn sum(l: &Linear, k: f32, em: f32) -> Linear {
     for part in l.parts() {
         let part = match part {
             Length::Em(x) => Length::Em(x * em),
+            Length::Ex(x) => Length::Ex(x * em),
+            Length::Ch(x) => Length::Ch(x * em),
+            Length::Lh(x) => Length::Lh(x * em),
             Length::Percent(x) => Length::Percent(x * em),
             l => scaled(l, k),
         };
@@ -48,6 +51,9 @@ impl Cx<'_> {
                 Value::Length(Length::Calc(at as u32))
             }
             Value::Length(Length::Em(x)) => Value::Length(Length::Em(x * em)),
+            Value::Length(Length::Ex(x)) => Value::Length(Length::Ex(x * em)),
+            Value::Length(Length::Ch(x)) => Value::Length(Length::Ch(x * em)),
+            Value::Length(Length::Lh(x)) => Value::Length(Length::Lh(x * em)),
             Value::Length(Length::Percent(x)) => Value::Length(Length::Percent(x * em)),
             Value::Length(l) => Value::Length(scaled(l, k)),
             v => v,
@@ -74,6 +80,8 @@ impl Cx<'_> {
                     winners[i] = Some(Value::Length(Length::Px(x * own)));
                     *set |= 1 << i;
                 }
+            } else if p == Property::FontSize && matches!(winners[i], Some(Value::Initial | Value::Keyword(Keyword::XxSmall | Keyword::XSmall | Keyword::Small | Keyword::Medium | Keyword::Large | Keyword::XLarge | Keyword::XxLarge | Keyword::XxxLarge))) {
+                winners[i] = Some(Value::Length(Length::Px(font_size(winners[i], 16.0, self) * self.zoom.get().0)));
             } else if let Some(v) = winners[i] {
                 winners[i] = Some(self.zoom_value(v, if p == Property::FontSize { own } else { 1.0 }));
             }

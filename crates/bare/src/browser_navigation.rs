@@ -11,11 +11,11 @@
 //! - `set_document_url` resets navigation state: one history entry, empty queues. It does not replace the realm.
 //!   The loader must create a new Browser for a new document, then configure its URL
 //!   (fetch uses this URL immediately when networking is configured). Every URL change raises `url_generation()`.
-//! - `document_url()`, `base_uri()` and `resolve_url()` give the loader the URL state. `<base href>` is not read:
-//!   `baseURI` is always the document URL (a gate, not a claim).
+//! - `document_url()`, `base_uri()` and `resolve_url()` give the loader the URL state. The last two follow
+//!   `<base href>` (`base_rec`), except in a `file:` page.
 //!
 //! History (same-document only)
-//! - `pushState`/`replaceState` clone the state (see `_state.rs`) and parse the URL against the document URL. Order:
+//! - `pushState`/`replaceState` clone the state (see `_state.rs`) and parse the URL against the base URL. Order:
 //!   `title`, `url` coercion, then state cloning (a `DataCloneError` wins over a bad URL), then URL checks. A URL of
 //!   another origin (or another scheme) throws `SecurityError` and commits nothing. A history holds `max_history_entries`
 //!   entries (the oldest drops, as in a browser); pushing drops the entries after the current one.
@@ -272,6 +272,20 @@ impl<E: Eng> Dom<E> {
         }
     }
 
+    /// The base URL of the document: the document URL, moved by the first `<base href>`.
+    pub(crate) fn base_rec(&self) -> R<E, Rec> {
+        let cur = self.cur_rec()?;
+        Ok(self.moved(&cur).unwrap_or(cur))
+    }
+
+    /// `cur` moved by the first `<base href>`. `None`: it stays. Not for a `file:` page: its `<base>` could name another file.
+    fn moved(&self, cur: &Rec) -> Option<Rec> {
+        if cur.is_alt() {
+            return None;
+        }
+        nu::parse(crate::resources::base_href(&self.doc.borrow())?, Some(cur)).ok()
+    }
+
     pub(crate) fn fire_window(&self, it: &mut E::Vm, ty: &str, props: &[(&str, E::Raw)]) -> R<E, ()> {
         let e = self.new_event(it, ty, false, false, false, None)?;
         for &(k, v) in props {
@@ -416,7 +430,7 @@ impl<E: Eng> Dom<E> {
             let head = h[5..].split_once(',').map_or("", |x| x.0).split(';').next().unwrap_or("");
             (h.to_string(), Some((bytes, if head.is_empty() { "text/plain".to_string() } else { head.to_string() })))
         } else {
-            match nu::parse(h, Some(&self.cur_rec()?)) {
+            match nu::parse(h, Some(&self.base_rec()?)) {
                 Ok(r) => (r.href(), None),
                 Err(_) => return Ok(false),
             }
@@ -479,15 +493,15 @@ impl<E: Eng> Dom<E> {
         }
     }
 
-    /// `href` resolved against the document URL, when the result is an http(s) URL.
+    /// `href` resolved against the base URL, when the result is an http(s) URL.
     pub(crate) fn resolve_http(&self, href: &str) -> Option<String> {
-        let u = nu::parse(href, Some(&self.cur_rec().ok()?)).ok()?.href();
+        let u = nu::parse(href, Some(&self.base_rec().ok()?)).ok()?.href();
         (u.starts_with("http://") || u.starts_with("https://")).then_some(u)
     }
 
-    /// A click on a link: navigate to `href`, resolved against the document URL. An `href` that is not a valid URL does nothing.
+    /// A click on a link: navigate to `href`, resolved against the base URL. An `href` that is not a valid URL does nothing.
     pub(crate) fn navigate_href(&self, it: &mut E::Vm, href: &str) -> R<E, ()> {
-        match nu::parse_target(href, &self.cur_rec()?) {
+        match nu::parse_target(href, &self.base_rec()?) {
             Ok(new) => self.navigate(it, new, false),
             Err(UErr::Gate(w)) => Err(Fault::Unsupported(w)),
             Err(_) => Ok(()),
@@ -502,7 +516,7 @@ impl<E: Eng> Dom<E> {
         let rec = if action.is_empty() {
             cur.clone()
         } else {
-            match nu::parse_target(action, &cur) {
+            match nu::parse_target(action, self.moved(&cur).as_ref().unwrap_or(&cur)) {
                 Ok(r) => r,
                 Err(UErr::Gate(w)) => return Err(Fault::Unsupported(w)),
                 Err(_) => return Ok(()),
@@ -586,8 +600,8 @@ fn loc_get<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, part: Par
 }
 
 fn resolve<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, text: &str) -> Res<'s, Rec> {
-    let cur = lift::<E, _>(s, d.cur_rec())?;
-    match nu::parse_target(text, &cur) {
+    let base = lift::<E, _>(s, d.base_rec())?;
+    match nu::parse_target(text, &base) {
         Ok(r) => Ok(r),
         Err(e) => Err(pr::uerr(d, s, e, &format!("'{text}' is not a valid URL."), true)),
     }
@@ -653,11 +667,19 @@ fn loc_obj<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>)
 }
 
 fn doc_url<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    url_of(d, s, this, Dom::cur_rec)
+}
+
+fn base_uri<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
+    url_of(d, s, this, Dom::base_rec)
+}
+
+fn url_of<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, rec: fn(&Dom<E>) -> R<E, Rec>) -> Res<'s, Local<'s>> {
     // A document made outside the tree (`createHTMLDocument`, a blank frame) is `about:blank`.
     if d.node_of_s(s, this).is_some_and(|n| matches!(d.data(n), NodeData::Document) && n != d.doc.borrow().root()) {
         return d.js_str_s(s, "about:blank");
     }
-    let text = lift::<E, _>(s, d.cur_rec())?.href();
+    let text = lift::<E, _>(s, rec(d))?.href();
     d.js_str_s(s, &text)
 }
 
@@ -707,7 +729,7 @@ fn push_replace<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: A
     let cur = lift::<E, _>(s, d.cur_rec())?;
     let new = match &url {
         None => cur.clone(),
-        Some(text) => match nu::parse(text, Some(&cur)) {
+        Some(text) => match nu::parse(text, Some(d.moved(&cur).as_ref().unwrap_or(&cur))) {
             Ok(r) => r,
             Err(UErr::Invalid | UErr::Scheme) => return Err(sec_err(d, s, name, text, &cur)),
             Err(UErr::Gate(w)) => return Err(lift_err::<E>(s, Fault::Unsupported::<E>(w))),
@@ -918,7 +940,7 @@ pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> 
         Row::get(1, "documentURI", doc_url, None),
         Row::get(1, "cookie", crate::browser_cookie::doc_cookie_get, Some(crate::browser_cookie::doc_cookie_set)),
         Row::get(1, "domain", doc_domain, Some(doc_set_domain)),
-        Row::get(2, "baseURI", doc_url, None),
+        Row::get(2, "baseURI", base_uri, None),
         Row::get(1, "location", loc_obj, Some(win_set_location)),
         Row::get(4, "location", loc_obj, Some(win_set_location)),
         Row::get(4, "origin", win_origin, None),
@@ -1014,14 +1036,14 @@ impl<E: Eng> Browser<E> {
         self.dom.cur_rec().ok().map(|r| r.href())
     }
 
-    /// `document.baseURI`. It is the document URL (`<base>` is not read).
+    /// `document.baseURI`: the document URL, moved by `<base href>`.
     pub fn base_uri(&self) -> Option<String> {
-        self.document_url()
+        self.dom.base_rec().ok().map(|r| r.href())
     }
 
-    /// Resolve `input` against the document URL the way `location.assign` does. For the loader and fetch.
+    /// Resolve `input` against the base URL the way `location.assign` does. For the loader and fetch.
     pub fn resolve_url(&self, input: &str) -> Result<String, String> {
-        let cur = self.dom.cur_rec().map_err(|_| NOURL.to_string())?;
+        let cur = self.dom.base_rec().map_err(|_| NOURL.to_string())?;
         // A `file:` page joins a reference to its own file (a picture, `design-opaque-documents.md` section 6.2).
         let parsed = if cur.is_alt() && crate::browser_doc_file::is_file(&cur.u.path) { nu::parse_target(input, &cur) } else { nu::parse(input, Some(&cur)) };
         match parsed {

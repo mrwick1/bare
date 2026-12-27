@@ -14,7 +14,7 @@ use std::rc::Rc;
 const KEPT: usize = 8;
 const KEPT_BYTES: usize = 4096;
 /// The largest mask that is made: a corner of about 2,000 px.
-const MAX: usize = 1 << 22;
+pub(crate) const MAX: usize = 1 << 22;
 
 #[derive(PartialEq, Clone, Copy)]
 struct Key {
@@ -163,7 +163,7 @@ fn corners([x0, y0, x1, y1]: [f32; 4], q: &[f32; 8]) -> [[Pt; 3]; 4] {
 }
 
 /// The outline of a box, clockwise from its bottom left. `back`: the other way round.
-fn outline(out: &mut Vec<Seg>, r: [f32; 4], q: &[f32; 8], back: bool) {
+pub(crate) fn outline(out: &mut Vec<Seg>, r: [f32; 4], q: &[f32; 8], back: bool) {
     let from = out.len();
     let corners = corners(r, q);
     let mut at = corners[3][2];
