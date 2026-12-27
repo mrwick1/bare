@@ -306,6 +306,8 @@ mod browser_filereader_bytes_tests;
 #[cfg(test)]
 mod browser_cors_tests;
 #[cfg(test)]
+mod browser_blob_collect_tests;
+#[cfg(test)]
 mod browser_fetch_origin_tests;
 #[cfg(test)]
 mod browser_fetch_cache_tests;
