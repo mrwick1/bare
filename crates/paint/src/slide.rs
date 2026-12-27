@@ -26,8 +26,7 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, item: Item, next: Option
         Item::Poly { at, n, color, evenodd } => canvas.fill_poly_rule(&points(at, n), evenodd, color, clip),
         Item::Path { at, n, color, how } => {
             let mut segs = list.segs[at as usize..(at + n) as usize].to_vec();
-            // The second one of a frame holds the widths of its line.
-            let own = if how == crate::svg::How::Frame { 1 } else { segs.len() };
+            let own = how.placed(segs.len());
             segs[..own].iter_mut().for_each(|g| g.each(|p| *p = (p.0 + by.0 / s, p.1 + by.1 / s)));
             canvas.draw_path(&segs, how, color, off, s, clip);
         }
@@ -59,7 +58,8 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, item: Item, next: Option
             let to = at(r);
             if let Some((from, n, how)) = g.path {
                 let mut segs = list.segs[from as usize..(from + n) as usize].to_vec();
-                segs.iter_mut().for_each(|g| g.each(|p| *p = (p.0 + by.0, p.1 + by.1)));
+                let own = how.placed(segs.len());
+                segs[..own].iter_mut().for_each(|g| g.each(|p| *p = (p.0 + by.0, p.1 + by.1)));
                 if let Some(c) = canvas.cover_path(&segs, how, off, s, clip) {
                     canvas.draw_gradient(reach(to.r, by), clip, off, s, &g.slid(r, by), &list.ramp, Edge::Cover(&c), st.row);
                 }

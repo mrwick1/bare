@@ -130,13 +130,13 @@ impl Round {
                     let half = side / 2.0;
                     crate::edges::frame([own[0] + half, own[1] + half, own[2] - half, own[3] - half], (side, side), &mut mask, mw as usize);
                 }
-                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, (&mut mask, &mut dots), mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0 }),
+                Some((i, q)) if is_stroke(&rad, *i, q, (iw, ih)) => stroke(&mut segs, own, &rad, i.x0 as f32, (&mut mask, &mut dots), mw as usize, &Whole { h: h as usize, small, convex: false, evenodd: false, points: 0, left: false }),
                 _ => {
                     outline(&mut segs, own, &rad, false);
                     if let Some((r, rad)) = &hole {
                         outline(&mut segs, [r.x0 as f32 + part.0, r.y0 as f32 + part.1, r.x1 as f32 + part.0, r.y1 as f32 + part.1], rad, true);
                     }
-                    analytic::fill_layers(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: hole.is_none(), evenodd: false, points: 0 }, Some(&mut dots));
+                    analytic::fill_layers(&segs, &mut mask, mw as usize, mh as usize, Whole { h: h as usize, small, convex: hole.is_none(), evenodd: false, points: 0, left: false }, Some(&mut dots));
                 }
             }
             let alone = (!dots.is_empty()).then(|| {
@@ -196,7 +196,7 @@ pub fn circle(d: i32) -> (Vec<u8>, usize) {
     let mut mask = vec![0u8; (side * side) as usize];
     let side = side as usize;
     let mut dots = Vec::new();
-    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, (&mut mask, &mut dots), side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false, points: 0 });
+    stroke(&mut segs, [0.5, 0.5, side as f32 - 0.5, side as f32 - 0.5], &[r + 0.5; 8], 1.0, (&mut mask, &mut dots), side, &Whole { h: side, small: analytic::is_small(side, side), convex: false, evenodd: false, points: 0, left: false });
     dots.iter().for_each(|d| mask[d.at] = analytic::layered(mask[d.at], d.cov));
     (mask, side)
 }
@@ -262,7 +262,7 @@ fn stroke(segs: &mut Vec<Seg>, [x0, y0, x1, y1]: [f32; 4], q: &[f32; 8], width: 
     let h = mask.len() / w;
     if width <= 1.0 {
         outline(segs, r, &q, false);
-        return crate::hair::draw(segs, mask, dots, IRect { x0: i32::MIN, y0: i32::MIN, x1: i32::MAX, y1: i32::MAX }, w, h);
+        return crate::hair::draw(segs, Some(mask), dots, None, (0, 0), (w, h));
     }
     let corners = corners(r, &q);
     for side in [radius, -radius] {
