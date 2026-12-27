@@ -157,8 +157,8 @@ fn feature(inner: &str, (w, h): (f32, f32), depth: usize) -> bool {
             None => false,
         };
         return match base {
-            "width" => compare(w, px(&value)),
-            "height" => compare(h, px(&value)),
+            "width" => compare(w, px(&value, (w, h))),
+            "height" => compare(h, px(&value, (w, h))),
             "resolution" => compare(prefs().dppx, dppx(&value)),
             _ if min || max => false,
             "orientation" => value == if h >= w { "portrait" } else { "landscape" },
@@ -210,7 +210,7 @@ fn range(text: &str, (w, h): (f32, f32)) -> bool {
     let number = |s: &str| match s.to_ascii_lowercase().as_str() {
         "width" => Some(w),
         "height" => Some(h),
-        s => px(s),
+        s => px(s, (w, h)),
     };
     operands.windows(2).zip(&ops).all(|(pair, op)| {
         let (Some(a), Some(b)) = (number(pair[0]), number(pair[1])) else {
@@ -226,8 +226,11 @@ fn range(text: &str, (w, h): (f32, f32)) -> bool {
     })
 }
 
-/// A length in pixels: `600px`, `40em`, `0`. Only the units that do not need a box.
-fn px(text: &str) -> Option<f32> {
+/// A length in pixels: `600px`, `40em`, `0`, `calc(2rem + 60rem)`. Only the units that do not need a box.
+fn px(text: &str, view: (f32, f32)) -> Option<f32> {
+    if text.ends_with(')') {
+        return math(text, view);
+    }
     let end = text
         .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
         .unwrap_or(text.len());
@@ -238,6 +241,22 @@ fn px(text: &str) -> Option<f32> {
         "pt" => Some(n * 4.0 / 3.0),
         "" if n == 0.0 => Some(0.0),
         _ => None,
+    }
+}
+
+/// `calc()`, `min()`, `max()` or `clamp()` in a media query: a length in pixels. The font is the initial one.
+#[cold]
+fn math(text: &str, (w, h): (f32, f32)) -> Option<f32> {
+    use crate::calc::{self, Calc};
+    use crate::tokenizer::Token;
+    let tokens: Vec<_> = crate::tokenizer::tokenize(text).collect();
+    let [Token::Function(name), inner @ .., Token::CloseParen] = &tokens[..] else { return None };
+    let got = if calc::is_calc(name) { calc::parse(inner, crate::values::length) } else { calc::parse_fn(name, inner, crate::values::length) };
+    let px = |l: &calc::Linear| l.to_px(16.0, 16.0, (w, h, w, h, 0.5, 0.5, 1.2));
+    match got? {
+        Calc::Length(l) => Some(px(&l)),
+        Calc::Math(n) => Some(n.eval(&px)),
+        Calc::Number(n) => (n == 0.0).then_some(n),
     }
 }
 

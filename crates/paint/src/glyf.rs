@@ -14,20 +14,22 @@ fn u32_at(d: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_be_bytes(d.get(at..at + 4)?.try_into().ok()?) as usize)
 }
 
-fn table<'a>(d: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
-    let at = d.get(12..)?.chunks_exact(16).take(u16_at(d, 4)? as usize).find(|r| &r[..4] == tag)?;
+/// A table of the face `face`. Its number counts only in a collection (`ttcf`).
+fn table<'a>(d: &'a [u8], face: u32, tag: &[u8; 4]) -> Option<&'a [u8]> {
+    let dir = if d.get(..4)? == b"ttcf" { u32_at(d, 12 + face as usize * 4)? } else { 0 };
+    let at = d.get(dir + 12..)?.chunks_exact(16).take(u16_at(d, dir + 4)? as usize).find(|r| &r[..4] == tag)?;
     d.get(u32_at(at, 8)?..)
 }
 
 /// Add the points of the glyph `id` that are on the outline, in font units, each moved by (dx, dy).
-pub fn real_points(font: &[u8], id: u16, (dx, dy): (i32, i32), depth: u8, out: &mut Vec<(i32, i32)>) -> Option<()> {
-    let (loca, id) = (table(font, b"loca")?, id as usize);
-    let (from, to) = if u16_at(table(font, b"head")?, 50)? == 0 {
+pub fn real_points(font: &[u8], face: u32, id: u16, (dx, dy): (i32, i32), depth: u8, out: &mut Vec<(i32, i32)>) -> Option<()> {
+    let (loca, id) = (table(font, face, b"loca")?, id as usize);
+    let (from, to) = if u16_at(table(font, face, b"head")?, 50)? == 0 {
         (u16_at(loca, id * 2)? as usize * 2, u16_at(loca, id * 2 + 2)? as usize * 2)
     } else {
         (u32_at(loca, id * 4)?, u32_at(loca, id * 4 + 4)?)
     };
-    let g = table(font, b"glyf")?.get(from..to)?;
+    let g = table(font, face, b"glyf")?.get(from..to)?;
     let contours = i16_at(g, 0)?;
     let mut at = 10;
     if contours < 0 {
@@ -37,7 +39,7 @@ pub fn real_points(font: &[u8], id: u16, (dx, dy): (i32, i32), depth: u8, out: &
             let (x, y) = if words { (i16_at(g, at + 4)?, i16_at(g, at + 6)?) } else { (*g.get(at + 4)? as i8 as i16, *g.get(at + 5)? as i8 as i16) };
             // Not a part that is placed by point numbers (bit 1 is 0) or that is scaled (bits 3, 6 and 7).
             if flags & 2 != 0 && flags & 0xc8 == 0 && depth < 4 {
-                real_points(font, part, (dx + x as i32, dy + y as i32), depth + 1, out);
+                real_points(font, face, part, (dx + x as i32, dy + y as i32), depth + 1, out);
             }
             if flags & 0x20 == 0 {
                 return Some(());

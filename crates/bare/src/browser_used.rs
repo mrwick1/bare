@@ -6,7 +6,7 @@
 //!   `auto`, a percent or a `calc()` with a percent. A fixed length stays the computed one (`margin-left: 10px` is `10px`, also when a
 //!   `min-width` or `max-width` changed the width). An inline box that is not atomic has no box in Chrome: all its values are computed.
 //!   So are the values of an element that is not rendered (`display: none` on it or on an ancestor): `Snap::hidden`.
-//! - One read runs the same bounded layout as `offsetWidth` (`Dom::layout_areas`, so `geometry-*` limits apply). The fragments give
+//! - One read uses the same bounded layout as `offsetWidth` (`Dom::layout_shared`, so `geometry-*` limits apply and a loop of reads over a page that does not change lays it out once). A read of grid tracks runs a layout of its own (the probe). The fragments give
 //!   the border box. Layout does not store the margins or the padding, so they are found again from the style: a percent is of the width of
 //!   the containing block (CSS Box 3, 7.1; for `top` and `bottom` of an inset, its height), and an `auto` margin from the free space.
 //! - `width` and `height`: the content box (the border box less border, padding and the scrollbars of the box), or the border box when
@@ -33,6 +33,7 @@
 //! - Chrome keeps layout in 1/64 px at each step. We round the result once, so a long chain of fractions can differ by 1/64 px.
 
 use crate::eng::Eng;
+use std::rc::Rc;
 use crate::browser::*;
 use crate::browser_computed::{Snap, num};
 use bare_css::cascade::Styles;
@@ -47,11 +48,8 @@ const GRID_ITEM: &str = "a percent padding or margin of a grid item (the grid ar
 const FLEX_MARGIN: &str = "an auto margin of a grid item or of an item of a wrapping flex container (the free space of its line is not kept)";
 const INLINE_CB: &str = "the containing block is an inline box";
 
-/// A layout and its scroll containers, for one read.
-pub(crate) struct Used {
-    pub(crate) layout: Layout,
-    pub(crate) areas: Areas,
-}
+/// A layout and its scroll containers, for one read: the one that `offsetWidth` shares (`Dom::layout_shared`).
+pub(crate) type Used = Rc<crate::browser_geometry::Lay>;
 
 type G<T> = Result<T, &'static str>;
 
@@ -89,11 +87,15 @@ impl<E: Eng> Dom<E> {
         let _caller = crate::force::tag("getComputedStyle used");
         let Some(tracks) = self.layout_wanted(s, el, props) else { return Ok(None) };
         assert!(!s.partial, "layout needs the styles of the whole page");
-        self.geometry.probe.set(tracks.then_some(el));
+        if !tracks {
+            return self.layout_shared(it, &s.styles).map(Some);
+        }
+        // A grid probe changes what the layout holds: it runs on its own and is not kept.
+        self.geometry.probe.set(Some(el));
         let r = self.layout_areas(it, &s.styles, None);
         self.geometry.probe.set(None);
-        let (layout, areas, _) = r?;
-        Ok(Some(Used { layout, areas }))
+        let (layout, areas, bars) = r?;
+        Ok(Some(Rc::new(crate::browser_geometry::Lay { layout, areas, bars })))
     }
 }
 
@@ -513,6 +515,8 @@ fn bound_text(styles: &Styles, b: Bound) -> String {
         Bound::Auto => "auto".into(),
         Bound::MinContent => "min-content".into(),
         Bound::MaxContent => "max-content".into(),
+        Bound::Len(Length::Calc(i)) => bare_css::calc::listed_text(i),
+        Bound::Fit(Length::Calc(i)) => format!("fit-content({})", bare_css::calc::listed_text(i)),
         Bound::Len(l) => length_text(styles, l),
         Bound::Fr(x) => format!("{}fr", num(x)),
         Bound::Fit(l) => format!("fit-content({})", length_text(styles, l)),
@@ -589,6 +593,7 @@ pub(crate) fn grid_text(styles: &Styles, g: &Grid) -> String {
         Grid::Origin(o) => o.0[..if o.0[2] == Length::Px(0.0) { 2 } else { 3 }].iter().map(|l| match *l {
             Length::Percent(p) => format!("{}%", num(p)),
             Length::Px(p) => format!("{}px", num(p)),
+            Length::Calc(i) => bare_css::calc::listed_text(i),
             _ => "0px".to_string(),
         }).collect::<Vec<_>>().join(" "),
         // `box-shadow` is written by `Snap::text`, with the color of the element for `currentcolor`.
