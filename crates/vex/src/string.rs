@@ -9,6 +9,7 @@
 //! | `TwoByte` | `len` 16-bit units; at least one unit is 256 or more | `16 + 2 len` |
 //! | `Rope` | the left and the right string (8-byte addresses) | 32 |
 //! | `Indirect` | the flat string that this rope became (and 0) | 32 |
+//! | `View` | a one-byte flat string, and the offset of the first unit in it | 32 |
 //!
 //! - Characters are always inline in the cell: a short string is one allocation of one size class, with no pointer to follow. A
 //!   string above [`heap::MAX_SMALL`](crate::heap::MAX_SMALL) takes a large cell of its own.
@@ -17,6 +18,11 @@
 //! - [`Str::concat`] copies when the result is shorter than [`ROPE_MIN`] units and otherwise makes a rope node: no copy, one
 //!   32-byte cell, so `s += x` in a loop costs O(1) per step. [`Str::flatten`] copies a rope once, with an explicit stack (a rope
 //!   may be a million nodes deep), and turns the root into `Indirect`, which drops its two children. Later reads follow the pointer.
+//! - A long substring is a `View`: [`Str::slice`] makes one only when the result has at least [`VIEW_MIN`] units and at least half
+//!   of the units of the flat string that holds them, and only inside a `OneByte` string. So a view keeps at most twice its own size
+//!   alive, and a loop that cuts the front off a string copies only log(n) times. A view has the narrowest form because its parent
+//!   is one-byte. It points to the flat parent, never to another view and never to a rope. `chars` gives its units in the parent; the
+//!   collector marks the parent; a view is never an atom, a symbol or a property key, because those are copies in fixed cells.
 //! - Atoms are flat strings with `FLAG_ATOM`; see `atoms.rs`. A string of the shared table also has `FLAG_SHARED`: the collector
 //!   never marks it (see [`Str::is_shared`]).
 //!
@@ -34,6 +40,8 @@ use std::ptr::{self, NonNull};
 pub const MAX_LEN: usize = (1 << 29) - 24;
 /// A concatenation of fewer units is copied; a longer one is a rope.
 pub const ROPE_MIN: usize = 32;
+/// A substring of fewer units is copied; see [`Str::slice`].
+pub const VIEW_MIN: usize = 1024;
 
 /// Write an integer as decimal at the end of the buffer.
 pub(crate) fn int_text(i: i32, out: &mut [u8; 11]) -> &[u8] {
@@ -82,9 +90,18 @@ struct RopeCell {
     right: *mut u8,
 }
 
+#[repr(C)]
+struct ViewCell {
+    prefix: Prefix,
+    /// The flat `OneByte` string that holds the units. The collector rewrites this word (`fix_children`).
+    parent: *mut u8,
+    /// The index in `parent` of the first unit. Not an address.
+    start: usize,
+}
+
 /// The offset of the characters of a flat string.
 const DATA: usize = std::mem::size_of::<Prefix>();
-const _: () = assert!(DATA == 16 && std::mem::size_of::<RopeCell>() == 32);
+const _: () = assert!(DATA == 16 && std::mem::size_of::<RopeCell>() == 32 && std::mem::size_of::<ViewCell>() == 32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -255,7 +272,7 @@ impl Str {
     #[inline]
     pub fn is_two_byte(self) -> bool {
         match self.head().layout() {
-            Layout::OneByte => false,
+            Layout::OneByte | Layout::View => false,
             Layout::TwoByte => true,
             Layout::Rope => self.head().flags() & FLAG_WIDE != 0,
             Layout::Indirect => self.resolve().is_two_byte(),
@@ -297,6 +314,23 @@ impl Str {
         self.set_head(h.with_flags(h.flags() | flags));
     }
 
+    /// True for a view of a part of another string.
+    #[inline]
+    pub(crate) fn is_view(self) -> bool {
+        self.head().layout() == Layout::View
+    }
+
+    /// The flat string that a view points to, and the index of its first unit there.
+    #[inline]
+    fn view_of(self) -> (Str, usize) {
+        debug_assert!(self.is_view());
+        // SAFETY: only a view calls this; its parent word is a live flat string cell, and `start` is a plain number.
+        unsafe {
+            let c = self.0.as_ptr().cast::<ViewCell>();
+            (Str(NonNull::new_unchecked(ptr::addr_of!((*c).parent).read())), ptr::addr_of!((*c).start).read())
+        }
+    }
+
     /// A rope that was flattened gives its flat string; any other string gives itself.
     #[inline]
     pub fn resolve(self) -> Str {
@@ -313,22 +347,25 @@ impl Str {
         }
     }
 
-    /// The strings that this one keeps alive, for the collector to mark: the two parts of a rope, or the flat string of an
-    /// indirect one. A flat string has none. A flattened rope no longer keeps its parts.
+    /// The strings that this one keeps alive, for the collector to mark: the two parts of a rope, the flat string of an
+    /// indirect one, or the parent of a view. A flat string has none. A flattened rope no longer keeps its parts.
     pub fn children(self) -> [Option<Str>; 2] {
         match self.head().layout() {
             Layout::Rope => [Some(self.child(0)), Some(self.child(1))],
-            Layout::Indirect => [Some(self.child(0)), None],
+            Layout::Indirect | Layout::View => [Some(self.child(0)), None],
             _ => [None, None],
         }
     }
 
-    /// Rewrite the parts of a rope, or the flat string of an indirect one, to `fwd` of them (`Heap::evacuate`).
+    /// Rewrite the parts of a rope, the flat string of an indirect one, or the parent of a view to `fwd` of them (`Heap::evacuate`).
     pub(crate) fn fix_children(self, fwd: impl Fn(NonNull<u8>) -> NonNull<u8>) {
         let c = self.0.as_ptr().cast::<RopeCell>();
-        // SAFETY: only a rope or an indirect string calls this; its two words are string cells, or 0 (the second word of an indirect one).
+        // A view has the offset in its second word: that word is not an address.
+        let words = if self.is_view() { 1 } else { 2 };
+        // SAFETY: only a rope, an indirect string or a view calls this; its first word is a string cell, its second a string cell or 0
+        // (an indirect one), or the offset (a view, which `words` leaves out).
         unsafe {
-            for w in [ptr::addr_of_mut!((*c).left), ptr::addr_of_mut!((*c).right)] {
+            for w in [ptr::addr_of_mut!((*c).left), ptr::addr_of_mut!((*c).right)].into_iter().take(words) {
                 if let Some(p) = NonNull::new(w.read()) {
                     w.write(fwd(p).as_ptr());
                 }
@@ -349,6 +386,11 @@ impl Str {
             match s.head().layout() {
                 Layout::OneByte => Some(Chars::One(std::slice::from_raw_parts(d, n))),
                 Layout::TwoByte => Some(Chars::Two(std::slice::from_raw_parts(d.cast::<u16>(), n))),
+                Layout::View => {
+                    // SAFETY (this arm): a view holds `n` units of its one-byte parent from `start` (see `Str::slice`).
+                    let (p, start) = s.view_of();
+                    Some(Chars::One(std::slice::from_raw_parts(p.0.as_ptr().add(DATA + start), n)))
+                }
                 _ => None,
             }
         }
@@ -417,6 +459,52 @@ impl Str {
                 Ok(s)
             }
         }
+    }
+
+    /// The units `a..b` of the flat string `s` as a string (`a <= b <= s.len()`). A rope gives the empty string: flatten it first.
+    ///
+    /// The result is a view when it has at least [`VIEW_MIN`] units and at least half of the units of the flat one-byte string that
+    /// holds them; otherwise it is a copy. So a view keeps less than twice its own size alive, and a string that is cut from the front
+    /// again and again is copied only when it has lost half of its units: O(n) units in all.
+    #[inline]
+    pub fn slice(heap: &mut Heap, s: Str, a: usize, b: usize) -> R<Str> {
+        if b - a >= VIEW_MIN
+            && let Some(v) = Str::new_view(heap, s, a, b - a)
+        {
+            return v;
+        }
+        match s.chars() {
+            Some(Chars::One(c)) => Str::new(heap, Chars::One(&c[a..b])),
+            Some(Chars::Two(c)) => Str::new(heap, Chars::Two(&c[a..b])),
+            None => Str::new(heap, Chars::One(&[])),
+        }
+    }
+
+    /// A view of `n` units of `s` from `a`, or `None` when the result must be a copy (see [`Str::slice`]).
+    #[inline(never)]
+    fn new_view(heap: &mut Heap, s: Str, a: usize, n: usize) -> Option<R<Str>> {
+        let s = s.resolve();
+        let (parent, start) = match s.head().layout() {
+            Layout::OneByte => (s, a),
+            Layout::View => {
+                let (p, at) = s.view_of();
+                (p, at + a)
+            }
+            _ => return None,
+        };
+        if 2 * n < parent.len() {
+            return None;
+        }
+        debug_assert!(parent.head().layout() == Layout::OneByte && start + n <= parent.len());
+        Some(Str::alloc(heap, Layout::View, 0, n, std::mem::size_of::<ViewCell>()).map(|v| {
+            // SAFETY: the cell is a new view cell of 32 bytes; `parent` is a flat one-byte string with the `n` units from `start`.
+            unsafe {
+                let c = v.0.as_ptr().cast::<ViewCell>();
+                ptr::addr_of_mut!((*c).parent).write(parent.0.as_ptr());
+                ptr::addr_of_mut!((*c).start).write(start);
+            }
+            v
+        }))
     }
 
     /// A new symbol with the description `desc` (`None`: no description). Two symbols are never equal, and no atom is a symbol.
@@ -500,7 +588,8 @@ impl Str {
     fn write_leaf(self, leaf: Str, at: usize) {
         let wide_dst = self.head().layout() == Layout::TwoByte;
         let n = leaf.len();
-        // SAFETY: `leaf` is a flat string, `self` has room for `n` units from `at`, and the cells are different.
+        // SAFETY: `leaf` is a flat string (a view has `n` units in its parent from `start`), `self` has room for `n` units from `at`,
+        // and the cells are different (a view's parent is a different cell too).
         unsafe {
             let d = self.0.as_ptr().add(DATA);
             let s = leaf.0.as_ptr().add(DATA);
@@ -508,6 +597,15 @@ impl Str {
                 (false, Layout::OneByte) => ptr::copy_nonoverlapping(s, d.add(at), n),
                 (true, Layout::TwoByte) => ptr::copy_nonoverlapping(s.cast::<u16>(), d.cast::<u16>().add(at), n),
                 (true, Layout::OneByte) => (0..n).for_each(|i| d.cast::<u16>().add(at + i).write(s.add(i).read() as u16)),
+                (_, Layout::View) => {
+                    let (p, start) = leaf.view_of();
+                    let s = p.0.as_ptr().add(DATA + start);
+                    if wide_dst {
+                        (0..n).for_each(|i| d.cast::<u16>().add(at + i).write(s.add(i).read() as u16));
+                    } else {
+                        ptr::copy_nonoverlapping(s, d.add(at), n);
+                    }
+                }
                 _ => unreachable!("a flat string is never wider than the rope that holds it"),
             }
         }
@@ -599,3 +697,11 @@ mod tests;
 #[cfg(test)]
 #[path = "string_int_concat_tests.rs"]
 mod int_concat_tests;
+
+#[cfg(test)]
+#[path = "string_view_diff_tests.rs"]
+mod view_diff_tests;
+
+#[cfg(test)]
+#[path = "string_view_tests.rs"]
+mod view_tests;
