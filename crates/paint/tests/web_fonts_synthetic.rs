@@ -97,3 +97,11 @@ fn a_painter_that_is_used_again_does_not_draw_the_glyphs_of_the_faces_before() {
     assert!(dark(&heavy) > dark(&light));
     assert!(heavy.pixels == page_of(&mut Painter::new(), INTER, "font-weight: 900").pixels);
 }
+
+#[test]
+fn a_bold_bar_is_one_shape() {
+    // The top of the `l` in Chrome 159, and the next row.
+    let c = page("font-weight: 700");
+    let row = |y| [53, 54, 57, 58].map(|x| c.pixel(x, y) & 0xff);
+    assert_eq!([row(8), row(9)], [[242, 236, 236, 255], [85, 0, 0, 224]]);
+}
