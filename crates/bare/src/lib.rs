@@ -174,6 +174,8 @@ mod browser_form_tests;
 mod browser_form_names_tests;
 #[cfg(test)]
 mod browser_focus_tests;
+#[cfg(test)]
+mod browser_focus_scroller_tests;
 mod browser_namespace;
 mod browser_attr;
 mod browser_nodecmp;
