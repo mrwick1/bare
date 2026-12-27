@@ -41,3 +41,7 @@ At 16,000 fields the rest (400 to 780 ms) is not from this code. It grows faster
 
 ## Not tested
 Miri (no unsafe changed). Cost-matrix rows (not asked). Slow network, dropped connection: not on this path. CPU-limited old-device run: wall time is cpu bound and scales with the cpu numbers above.
+
+## Measured again on main
+
+Main got its own fix for long runs of links (`above` in `outline`), so that part of this change is gone. The rest stays. `bare-mcp`, 3 runs, ms, snapshot / find: 1,000 fields 39 / 39 → 2.5 / 1.9; 4,000 fields 595 / 593 → 11 to 17 / 13; 20 fields and 8,000 links are the same. The text of each answer is equal.
