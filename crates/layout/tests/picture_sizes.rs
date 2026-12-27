@@ -21,7 +21,7 @@ fn size(own: (f32, f32, f32), html: &str, css: &str) -> (f32, f32) {
     let img = all(&doc, "img")[0];
     let (w, h) = (own.0.max(1.0) as u32, own.1.max(1.0) as u32);
     let own = Own { w: own.0, h: own.1, ratio: own.2 };
-    doc.set_image(img, Some((w, h, Pixels::vector((w, h), own, |_, _| Vec::new()))));
+    doc.set_image(img, Some((w, h, Pixels::vector((w, h), own, "".into(), |_, _, _| Vec::new()))));
     let mut rules = RuleSet::new((1265.0, 600.0));
     rules.add(&mut doc, UA_CSS, Origin::UserAgent);
     let styles = rules.compute(&doc);

@@ -47,7 +47,7 @@ fn plain(w: u32, h: u32) -> Bitmap {
 /// `Canvas::draw_image` as it was before the painter kept the pictures at the drawn size (what main has): the source is read at each call. The
 /// box of a picture that is much smaller is made with `resize` at each call. A box that is smaller by less than half reads the source with
 /// `Axis::drawn`, whose weights depend on the place of the box on the canvas.
-pub(crate) fn main_draw(c: &mut Canvas, r: IRect, clip: IRect, (bitmap, sharp): &(Bitmap, bool)) {
+pub(crate) fn main_draw(c: &mut Canvas, r: IRect, clip: IRect, (bitmap, sharp, _): &crate::display::Picture) {
     let (sw, sh, px) = bitmap;
     let vis = r.intersect(clip).intersect(c.bounds());
     let (dw, dh) = ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32);
@@ -117,17 +117,17 @@ fn every_size_and_clip_gives_the_pixels_of_the_source() {
         for sharp in [true, false] {
             let r = rect(x, y, dw, dh);
             let mut want = backdrop(100, 100);
-            main_draw(&mut want, r, clip, &(plain(sw, sh), sharp));
+            main_draw(&mut want, r, clip, &(plain(sw, sh), sharp, (0.0, 0.0)));
             let (mut kept_as_file, mut as_vec) = (backdrop(100, 100), backdrop(100, 100));
             let (mut scaled, mut scaled_again) = (Scaled::default(), Scaled::default());
-            kept_as_file.draw_image(r, clip, &(file(sw, sh).0, sharp), &mut scaled);
-            as_vec.draw_image(r, clip, &(plain(sw, sh), sharp), &mut scaled_again);
+            kept_as_file.draw_image(r, clip, &(file(sw, sh).0, sharp, (0.0, 0.0)), &mut scaled);
+            as_vec.draw_image(r, clip, &(plain(sw, sh), sharp, (0.0, 0.0)), &mut scaled_again);
             assert!(want.pixels == kept_as_file.pixels, "case {n} sharp {sharp}: a picture kept as its file");
             assert!(want.pixels == as_vec.pixels, "case {n} sharp {sharp}: a picture in a vector");
             // The same box drawn a second time, from what the painter kept.
             let mut second = backdrop(100, 100);
             let (bitmap, _) = file(sw, sh);
-            let item = (bitmap, sharp);
+            let item = (bitmap, sharp, (0.0, 0.0));
             second.draw_image(r, clip, &item, &mut scaled);
             let mut third = backdrop(100, 100);
             third.draw_image(r, clip, &item, &mut scaled);
@@ -141,7 +141,7 @@ fn a_frame_that_draws_the_same_picture_again_decodes_nothing_and_the_source_goes
     let _one = alone();
     for sharp in [true, false] {
         let ((bitmap, made), mut scaled) = (file(200, 150), Scaled::default());
-        let (item, mut c) = ((bitmap, sharp), backdrop(100, 100));
+        let (item, mut c) = ((bitmap, sharp, (0.0, 0.0)), backdrop(100, 100));
         // Drawn smaller: the first frame decodes, keeps its copy and lets the source go.
         c.draw_image(rect(0, 0, 40, 30), c.bounds(), &item, &mut scaled);
         assert_eq!((made.load(Ordering::Relaxed), item.0.2.is_ready(), scaled.made), (1, false, 1), "sharp {sharp}");
@@ -165,7 +165,7 @@ fn a_picture_drawn_at_its_size_or_larger_keeps_its_pixels_and_is_not_decoded_aga
     for (dw, dh) in [(200, 150), (400, 300), (200, 151)] {
         for sharp in [true, false] {
             let ((bitmap, made), mut scaled) = (file(200, 150), Scaled::default());
-            let (item, mut c) = ((bitmap, sharp), backdrop(500, 400));
+            let (item, mut c) = ((bitmap, sharp, (0.0, 0.0)), backdrop(500, 400));
             for _ in 0..3 {
                 c.draw_image(rect(0, 0, dw, dh), c.bounds(), &item, &mut scaled);
             }
@@ -180,7 +180,7 @@ fn a_box_that_is_not_visible_decodes_nothing() {
     let _one = alone();
     for sharp in [true, false] {
         let ((bitmap, made), mut scaled) = (file(200, 150), Scaled::default());
-        let (item, mut c) = ((bitmap, sharp), backdrop(100, 100));
+        let (item, mut c) = ((bitmap, sharp, (0.0, 0.0)), backdrop(100, 100));
         c.draw_image(rect(0, 200, 40, 30), c.bounds(), &item, &mut scaled);
         c.draw_image(rect(0, 0, 40, 30), rect(50, 50, 60, 60), &item, &mut scaled);
         c.draw_image(rect(0, 0, 0, 30), c.bounds(), &item, &mut scaled);
@@ -195,8 +195,8 @@ fn a_picture_whose_pixels_are_not_its_size_draws_nothing() {
     let before = c.pixels.to_vec();
     let mut scaled = Scaled::default();
     for ((dw, dh), sharp) in [((10, 10), true), ((300, 300), true), ((10, 10), false), ((300, 300), false)] {
-        c.draw_image(rect(0, 0, dw, dh), c.bounds(), &((20, 20, vec![0xff00_0000; 7].into()), sharp), &mut scaled);
-        c.draw_image(rect(0, 0, dw, dh), c.bounds(), &((20, 20, Pixels::file(|| Arc::default())), sharp), &mut scaled);
+        c.draw_image(rect(0, 0, dw, dh), c.bounds(), &((20, 20, vec![0xff00_0000; 7].into()), sharp, (0.0, 0.0)), &mut scaled);
+        c.draw_image(rect(0, 0, dw, dh), c.bounds(), &((20, 20, Pixels::file(|| Arc::default())), sharp, (0.0, 0.0)), &mut scaled);
     }
     assert!(c.pixels.to_vec() == before && scaled.made == 0);
 }
@@ -226,28 +226,27 @@ fn a_background_gives_the_same_pixels_from_a_file_and_lets_the_source_go() {
 #[test]
 fn a_picture_of_shapes_is_drawn_at_its_size_and_never_read_whole() {
     let _one = alone();
-    // The drawing closure: each call at a size, and the size.
-    let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = sizes.clone();
-    let draw = move |w: u32, h: u32| {
-        seen.lock().unwrap().push((w, h));
+    // What draws: each call at a size, and the size.
+    static SIZES: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+    let draw = |_: &str, (w, h): (u32, u32), _: (f32, f32)| {
+        SIZES.lock().unwrap().push((w, h));
         source(w, h)
     };
-    let bitmap: Bitmap = (200, 150, Pixels::vector((200, 150), bare_html::dom::Own { w: 200.0, h: 150.0, ratio: 200.0 / 150.0 }, draw));
+    let bitmap: Bitmap = (200, 150, Pixels::vector((200, 150), bare_html::dom::Own { w: 200.0, h: 150.0, ratio: 200.0 / 150.0 }, "".into(), draw));
     let mut scaled = Scaled::default();
     for sharp in [true, false] {
         let mut c = backdrop(100, 100);
         for y in 0..3 {
-            c.draw_image(rect(0, y, 40, 30), c.bounds(), &(bitmap.clone(), sharp), &mut scaled);
+            c.draw_image(rect(0, y, 40, 30), c.bounds(), &(bitmap.clone(), sharp, (40.0, 30.0)), &mut scaled);
         }
         let mut want = backdrop(100, 100);
         for y in 0..3 {
-            want.draw_image(rect(0, y, 40, 30), want.bounds(), &((40, 30, source(40, 30).into()), false), &mut Scaled::default());
+            want.draw_image(rect(0, y, 40, 30), want.bounds(), &((40, 30, source(40, 30).into()), false, (40.0, 30.0)), &mut Scaled::default());
         }
         assert!(c.pixels == want.pixels, "sharp {sharp}");
     }
     // One drawing at the drawn size, kept for the frames after it. The picture is never made at its own size.
-    assert_eq!(*sizes.lock().unwrap(), [(40, 30)]);
+    assert_eq!(*SIZES.lock().unwrap(), [(40, 30)]);
 }
 
 #[test]
@@ -258,20 +257,20 @@ fn a_box_at_any_place_gives_the_pixels_of_main_also_after_it_moved() {
     let (sw, sh) = (600, 300);
     for ((dw, dh), sharp) in [((400, 250), false), ((599, 299), false), ((401, 151), false), ((400, 250), true), ((120, 60), false), ((120, 60), true)] {
         let ((bitmap, _), mut scaled) = (file(sw, sh), Scaled::default());
-        let item = (bitmap, sharp);
+        let item = (bitmap, sharp, (0.0, 0.0));
         let clip = rect(0, 0, 700, 400);
         let mut places = vec![(0, 0), (1, 1), (-37, 5), (126, 127), (127, 128), (253, 3), (254, 255), (255, 0), (300, 100), (-250, -100), (400, 190)];
         places.extend((0..30).map(|i| (i * 17 - 40, i * 9)));
         for (x, y) in places {
             let r = rect(x, y, dw, dh);
             let (mut want, mut got) = (backdrop(700, 400), backdrop(700, 400));
-            main_draw(&mut want, r, clip, &(plain(sw, sh), sharp));
+            main_draw(&mut want, r, clip, &(plain(sw, sh), sharp, (0.0, 0.0)));
             got.draw_image(r, clip, &item, &mut scaled);
             assert!(want.pixels == got.pixels, "{dw}x{dh} sharp {sharp} at {x},{y}");
             // A clip that cuts the box in a place that is not a tile edge.
             let cut = rect(x + 5, y + 3, dw / 2 + 1, dh / 2 + 1);
             let (mut want, mut got) = (backdrop(700, 400), backdrop(700, 400));
-            main_draw(&mut want, r, cut, &(plain(sw, sh), sharp));
+            main_draw(&mut want, r, cut, &(plain(sw, sh), sharp, (0.0, 0.0)));
             got.draw_image(r, cut, &item, &mut scaled);
             assert!(want.pixels == got.pixels, "{dw}x{dh} sharp {sharp} at {x},{y} cut");
         }

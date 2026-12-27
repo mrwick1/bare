@@ -45,7 +45,7 @@ fn stack(n: u32, (sw, sh): (u32, u32), (dw, dh): (i32, i32), sharp: bool) {
     let mut want = Canvas::from_vec(dw as u32, dh as u32, vec![0xff80_8080; (dw * dh) as usize]);
     for i in 0..n {
         let all = want.bounds();
-        main_draw(&mut want, rect(0, 0, dw, dh), all, &((sw, sh, source(sw, sh, i).into()), sharp));
+        main_draw(&mut want, rect(0, 0, dw, dh), all, &((sw, sh, source(sw, sh, i).into()), sharp, (0.0, 0.0)));
     }
     let mut scaled = Scaled::default();
     let mut first_frame_made = 0;
@@ -53,7 +53,7 @@ fn stack(n: u32, (sw, sh): (u32, u32), (dw, dh): (i32, i32), sharp: bool) {
         scaled.next_frame();
         let mut c = Canvas::from_vec(dw as u32, dh as u32, vec![0xff80_8080; (dw * dh) as usize]);
         for (bitmap, _) in &pictures {
-            c.draw_image(rect(0, 0, dw, dh), c.bounds(), &(bitmap.clone(), sharp), &mut scaled);
+            c.draw_image(rect(0, 0, dw, dh), c.bounds(), &(bitmap.clone(), sharp, (0.0, 0.0)), &mut scaled);
         }
         assert!(c.pixels == want.pixels, "frame {frame}: the pixels of the source");
         if frame == 0 {
@@ -105,9 +105,9 @@ fn a_frame_after_a_scroll_or_a_resize_drops_what_the_frames_before_it_used() {
         let mut c = Canvas::from_vec(1500, 1000, vec![0xff00_0000; 1_500_000]);
         let mut want = Canvas::from_vec(1500, 1000, vec![0xff00_0000; 1_500_000]);
         for (i, (bitmap, _)) in pictures[from..to].iter().enumerate() {
-            c.draw_image(rect(0, 0, 1500, 1000), c.bounds(), &(bitmap.clone(), true), &mut scaled);
+            c.draw_image(rect(0, 0, 1500, 1000), c.bounds(), &(bitmap.clone(), true, (0.0, 0.0)), &mut scaled);
             let all = want.bounds();
-            main_draw(&mut want, rect(0, 0, 1500, 1000), all, &((2000, 1000, source(2000, 1000, (from + i) as u32).into()), true));
+            main_draw(&mut want, rect(0, 0, 1500, 1000), all, &((2000, 1000, source(2000, 1000, (from + i) as u32).into()), true, (0.0, 0.0)));
         }
         assert!(c.pixels == want.pixels, "frame of {from}..{to}");
     }
@@ -127,7 +127,7 @@ fn a_picture_that_the_page_dropped_is_not_held_by_the_cache() {
     let mut scaled = Scaled::default();
     scaled.next_frame();
     let mut c = Canvas::from_vec(100, 100, vec![0xff00_0000; 10_000]);
-    c.draw_image(rect(0, 0, 100, 75), c.bounds(), &(bitmap.clone(), true), &mut scaled);
+    c.draw_image(rect(0, 0, 100, 75), c.bounds(), &(bitmap.clone(), true, (0.0, 0.0)), &mut scaled);
     assert_eq!(scaled.made, 1);
     // The closure of the picture owns its file in the page: here it owns `made`. The cache keeps the small copy, not the picture.
     assert_eq!(Arc::strong_count(&made), 2);
@@ -136,7 +136,7 @@ fn a_picture_that_the_page_dropped_is_not_held_by_the_cache() {
     // A later frame draws another picture: it gets its own copy.
     let (other, _) = file(400, 300, 2);
     scaled.next_frame();
-    c.draw_image(rect(0, 0, 100, 75), c.bounds(), &(other.clone(), true), &mut scaled);
+    c.draw_image(rect(0, 0, 100, 75), c.bounds(), &(other.clone(), true, (0.0, 0.0)), &mut scaled);
     assert_eq!(scaled.made, 2);
     other.2.release();
 }
