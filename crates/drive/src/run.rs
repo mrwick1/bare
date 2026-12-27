@@ -1073,10 +1073,11 @@ impl Session {
                     }
                 };
                 // A navigation ends its wait by itself at the limit, with a note and not a failure.
-                if now >= deadline && !navigating {
+                let end = if f.message == FONTS { deadline + bare::fonts::WAIT } else { deadline };
+                if now >= end && !navigating {
                     break Err(Fail { message: format!("{} (time limit {} ms)", f.message, timeout.as_millis()), ..f });
                 }
-                host.sleep(seen, next.min(deadline).min(covered.map_or(deadline, |c| c + COVER_WAIT)), d);
+                host.sleep(seen, next.min(end).min(covered.map_or(end, |c| c + COVER_WAIT)), d);
                 waited += real.elapsed();
             }
         }
@@ -1264,6 +1265,10 @@ pub fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
 fn thread_cpu_ns() -> u64 {
     std::fs::read_to_string("/proc/thread-self/schedstat").ok().and_then(|s| s.split(' ').next()?.parse().ok()).unwrap_or(0)
 }
+
+/// The failure of a `shot` that waits for web fonts. A page that never rests asks for them at the first layout, which can be the end of the
+/// step. So this wait can go past the limit of the step, by `bare::fonts::WAIT` at most: `Page::fonts_pending` ends it.
+const FONTS: &str = "fonts are loading";
 
 /// How long an action waits for a cover to go (a spinner, a backdrop that fades) before it fails as `covered`. A cover that stays (a cookie
 /// banner) is for the caller to close, so it must not cost the whole time limit.
@@ -1779,7 +1784,7 @@ fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &
                     return Err(Try::Again(fail("shot", "pictures are loading")));
                 }
                 if p.fonts_pending() {
-                    return Err(Try::Again(fail("shot", "fonts are loading")));
+                    return Err(Try::Again(fail("shot", FONTS)));
                 }
                 if !shown(p, red) {
                     return Ok(Some("withheld: a secret is on the page".into()));
