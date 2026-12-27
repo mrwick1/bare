@@ -26,6 +26,8 @@ pub enum Layout {
     Rope = 3,
     /// A rope that was flattened: it points to the flat string.
     Indirect = 4,
+    /// A part of a flat one-byte string: it points to that string and holds an offset (`string.rs`).
+    View = 5,
     /// An object: its shape says what its slots are.
     Object = 16,
     /// A weak table (a `WeakMap` or `WeakSet`): entries of a weak key and a value. The collector treats it as an ephemeron table.
@@ -49,6 +51,7 @@ impl Layout {
             2 => Layout::TwoByte,
             3 => Layout::Rope,
             4 => Layout::Indirect,
+            5 => Layout::View,
             16 => Layout::Object,
             17 => Layout::WeakTable,
             18 => Layout::Indexed,

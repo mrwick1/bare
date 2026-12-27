@@ -745,7 +745,7 @@ impl Plan {
 fn distribute(target: f32, cols: &[Col], out: &mut [f32]) {
     let total: f32 = cols.iter().map(|c| c.pct).sum();
     let scale = if total > 100.0 { 100.0 / total } else { 1.0 };
-    let want = |c: &Col| if c.pct > 0.0 { (c.pct * scale * target / 100.0).max(c.min) } else { c.min };
+    let want = |c: &Col| if c.pct > 0.0 { crate::font::lu(c.pct * scale * target / 100.0).max(c.min) } else { c.min };
     let level = |c: &Col, k: u8| match k {
         0 => c.min,
         1 => want(c),
@@ -767,10 +767,16 @@ fn distribute(target: f32, cols: &[Col], out: &mut [f32]) {
         let hi = sum(k + 1);
         if target <= hi {
             let t = if hi > lo { (target - lo) / (hi - lo) } else { 0.0 };
+            let mut left = target - lo;
+            let mut last = None;
             for (o, c) in out.iter_mut().zip(cols) {
                 let a = level(c, k);
-                *o = a + (level(c, k + 1) - a) * t;
+                let more = crate::font::lu((level(c, k + 1) - a) * t);
+                *o = a + more;
+                if level(c, k + 1) > a { (left, last) = (left - more, Some(o)); }
             }
+            // The last column takes what the cuts to 1/64 px left.
+            if let Some(o) = last { *o += left; }
             return;
         }
         k += 1;
@@ -786,10 +792,14 @@ fn distribute(target: f32, cols: &[Col], out: &mut [f32]) {
     if equal {
         all = cols.iter().filter(|c| weight(c) == class).count() as f32;
     }
+    let (mut left, mut last) = (extra, None);
     for (o, c) in out.iter_mut().zip(cols) {
         let part = if equal { (weight(c) == class) as u8 as f32 } else { share(c) };
-        *o = level(c, 3) + if all > 0.0 { extra * part / all } else { 0.0 };
+        let more = if all > 0.0 { crate::font::lu(extra * part / all) } else { 0.0 };
+        *o = level(c, 3) + more;
+        if part > 0.0 { (left, last) = (left - more, Some(o)); }
     }
+    if let Some(o) = last { *o += left; }
 }
 
 /// The least and the most width of an anonymous cell: the blocks and runs of lines of its siblings.
@@ -1103,7 +1113,7 @@ fn layout_inner(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, plan: &Plan)
                 let natural = l.h.max(cell.min_h);
                 let dy = match align_of(cx, &cell) {
                     Align::Top => 0.0,
-                    Align::Middle => (h - natural) / 2.0,
+                    Align::Middle => crate::font::share(h - natural, 2.0),
                     Align::Bottom => h - natural,
                     Align::Baseline if cell.rows == 1 => baseline_of[ci as usize].map_or(0.0, |b| above[r0] - b),
                     Align::Baseline => 0.0,

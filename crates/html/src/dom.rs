@@ -44,9 +44,13 @@
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
 
+mod append;
 mod pseudo;
 #[cfg(test)]
 mod pseudo_tests;
+mod ids;
+#[cfg(test)]
+mod ids_tests;
 mod reclaim;
 pub use reclaim::Free;
 mod slots;
@@ -96,6 +100,8 @@ impl Atom {
     pub const CLASS: Atom = Atom(1);
     /// The atom of `name`. The table has it from the start, but a document counts it as used only when an element has it.
     pub const NAME: Atom = Atom(2);
+    /// The atom of `tabindex`. The table has it from the start (see `Document::has_positive_tabindex`).
+    pub const TABINDEX: Atom = Atom(3);
 }
 
 /// A piece of text in the text buffer of a `Document`: where it starts, and how long it is, in bytes.
@@ -439,12 +445,18 @@ pub struct Document {
     revision: u64,
     // Moves when an animation shows other values. See `style_revision`.
     animations: u64,
+    // The attribute changes counted in `revision` that layout reads only through the styles. See `layout_revision`.
+    quiet: u64,
+    // How many CSS pictures arrived (`set_css_image`): part of `layout_revision`.
+    pictures: u64,
     // Moves at every change that can alter a tree query: a node joins or leaves the tree, an attribute is set or removed, an
     // element gets a namespace. See `revision`.
     text_revision: u64,
     // Moves at every edit of the text of an existing node. See `text_revision`.
     name_revision: u64,
     // Moves at every change that can alter the `id` or `name` of an element in the tree. See `name_revision`.
+    tab_positive: bool,
+    // Set when an attribute `tabindex` got a positive value. It never goes back. See `has_positive_tabindex`.
     seen_names: HashSet<u64, BuildHasherDefault<Fnv>>,
     // The hash of every non-empty value that an `id` or `name` attribute of this document ever had. It only grows. See `may_have_name`.
     shadow_of: HashMap<u32, NodeId, BuildHasherDefault<Fnv>>,
@@ -497,11 +509,19 @@ pub struct Document {
     // The first node of the list of dead trees and free nodes that `reclaim` made (`next` links). `alloc` takes from here before it grows `nodes`.
     free_nodes: usize,
     // The `FREE` nodes among them: the number that `live_len` takes off the length of the arena.
+    grow: HashMap<u32, append::Grow, BuildHasherDefault<Fnv>>,
+    // The text nodes that `append_text_data` grows, by `NodeId::index`: the UTF-16 length and the room after the text. See `append.rs`. `reclaim` clears it.
     dead_text: usize,
     // Bytes of `text` that only a freed node used, and slots of `attrs` that only a freed element used. `reclaim` rebuilds the two lists when these are a part of them.
     dead_attrs: usize,
     list_mark: usize,
     // The size of `text` and `attrs` in bytes when `reclaim` last freed the nodes that wait, and rebuilt the lists if they were mostly dead.
+    ids: RefCell<Option<Box<ids::IdIndex>>>,
+    // The index of the `id` attributes, made at the first look-up in a large document. See `find_id`.
+    id_asks: Cell<u8>,
+    // The look-ups of an id that walked because the index was not made yet. See `find_id`.
+    cuts: u32,
+    // The parser cuts that are open (`parse_cut` less `parse_close`): the links are not whole while one is open, so `find_id` does not answer.
     poison: bool,
     // Test mode (`set_poison`): a freed node is never reused and its links point outside the arena, so a stale `NodeId` panics at its first use.
 }
@@ -878,10 +898,11 @@ thread_local! {
     // thread-local access. A `Document` is not `Send`, so it never sees the table of another thread.
     static NAMES: &'static Table = Box::leak(Box::new(Table(std::cell::UnsafeCell::new({
         let mut n = Names { text: Vec::new(), atoms: HashMap::default(), ns_atoms: HashMap::default(), atom_ns: HashMap::default(), recent: Box::new([Recent { key: 0, len: u8::MAX, atom: 0 }; RECENT]) };
-        // The order matters: it must match `Atom::ID`, `Atom::CLASS` and `Atom::NAME`.
+        // The order matters: it must match `Atom::ID`, `Atom::CLASS`, `Atom::NAME` and `Atom::TABINDEX`.
         n.intern("id");
         n.intern("class");
         n.intern("name");
+        n.intern("tabindex");
         n
     }))));
 }
@@ -1033,8 +1054,10 @@ impl Document {
             removed: Vec::new(),
             revision: 0,
             animations: 0,
+            quiet: 0,
             text_revision: 0,
             name_revision: 0,
+            tab_positive: false,
             seen_names: HashSet::default(),
             shadow_of: HashMap::default(),
             shadow_host: HashMap::default(),
@@ -1051,6 +1074,7 @@ impl Document {
             ui_revision: 0,
             images: HashMap::default(),
             css_images: HashMap::default(),
+            pictures: 0,
             containers: None,
             animated: None,
             fitted: RefCell::new(None),
@@ -1062,9 +1086,13 @@ impl Document {
             sheet_list: RefCell::new(None),
             dead: None,
             free_nodes: 0,
+            grow: HashMap::default(),
             dead_text: 0,
             dead_attrs: 0,
             list_mark: 0,
+            ids: RefCell::new(None),
+            id_asks: Cell::new(0),
+            cuts: 0,
             poison: false,
         };
         // The order matters: it must match `Atom::ID` and `Atom::CLASS`.
@@ -1088,6 +1116,25 @@ impl Document {
         self.revision + self.animations
     }
 
+    /// `style_revision` without the attribute changes that layout reads only through the styles (`quiet_attr`): `data-*`, `aria-*`, `class`, `id`,
+    /// `style`, `title`, `role` and `tabindex` of an HTML element. A host that keeps a layout looks at the styles too: such a change moves a size only
+    /// when the styles say so. Any other change of the tree, an attribute or a text moves it as `style_revision` does.
+    pub fn layout_revision(&self) -> u64 {
+        self.revision - self.quiet - self.ui_revision + self.animations + self.pictures
+    }
+
+    /// Can layout read the attribute `name` of `el` only through the styles (never by itself, as it reads `width` of an `img`)? The list is short on
+    /// purpose: a name that is not in it moves `layout_revision`. `content: attr(x)` reads any attribute: a host that has one keeps to `style_revision`.
+    pub fn quiet_attr(&self, el: NodeId, name: Atom) -> bool {
+        if self.is_foreign(el) {
+            return false;
+        }
+        name == Atom::ID || name == Atom::CLASS || {
+            let n = self.atom_str(name);
+            matches!(n, "style" | "title" | "role" | "tabindex") || n.starts_with("data-") || n.starts_with("aria-")
+        }
+    }
+
     /// An animation came to its end: what looks at the page after a change (an observer) looks again.
     pub fn animation_ended(&mut self) {
         self.revision += 1;
@@ -1108,6 +1155,9 @@ impl Document {
 
     /// Record that an attribute `name` got the value `value`: a later `may_have_name` for it says yes.
     fn note_name(&mut self, name: Atom, value: &str) {
+        if name == Atom::TABINDEX && value.trim().parse::<i64>().is_ok_and(|v| v > 0) {
+            self.tab_positive = true;
+        }
         if !value.is_empty() && self.names_attr(name) {
             let mut h = Fnv::default();
             h.write(value.as_bytes());
@@ -1134,6 +1184,15 @@ impl Document {
     pub fn touch(&mut self) {
         self.revision += 1;
         self.mark_full();
+    }
+
+    /// Like `touch`, for a state of the control `el` that the host keeps outside the tree and that no selector and no layout reads: the chosen
+    /// options of a select (a rule reads the `selected` attribute and the tree, and layout reads the text of a select only through `refit`). It
+    /// moves `revision` and `ui_revision`, as `set_ui` does, and logs a `Mark::Ui` for `el`: a host that keeps a frame or a layout keeps them.
+    pub fn touch_ui(&mut self, el: NodeId) {
+        self.revision += 1;
+        self.ui_revision += 1;
+        self.mark(Mark::Ui { el });
     }
 
     /// A number that moves at every edit of the text of a node that exists (`set_text`, text that joins a text node). With
@@ -1328,10 +1387,11 @@ impl Document {
         self.images.get(&(el.index() as u32))
     }
 
-    /// Give the picture of address number `id` to the styles that name it. Layout does not read it, so the document logs no change: the host
-    /// builds the display list again.
+    /// Give the picture of address number `id` to the styles that name it. Paint reads it, and layout reads the size of a `list-style-image`
+    /// (`layout::boxes::marker_image`): it moves `layout_revision` only. The host builds the display list again.
     pub fn set_css_image(&mut self, id: u32, image: Bitmap) {
         self.css_images.insert(id, image);
+        self.pictures += 1;
     }
 
     /// The picture of address number `id`, see `set_css_image`.
@@ -1612,6 +1672,12 @@ impl Document {
     /// Does any element have a shadow root?
     pub fn has_shadow_roots(&self) -> bool {
         !self.shadow_of.is_empty()
+    }
+
+    /// Can an element have a positive `tabindex` now? `false` is final: no element has one, and none had one that is gone. `true` means
+    /// maybe. The tab order then needs the whole list; without one it is the tree order, and a key press can stop at the first stop.
+    pub fn has_positive_tabindex(&self) -> bool {
+        self.tab_positive
     }
 
     /// Does any element have a custom element state?
@@ -2121,6 +2187,7 @@ impl Document {
     /// that follows `el` in the tree exists yet. Nothing is reported to the watcher. `parse_open` puts `el` back at the end of its parent and
     /// `parse_close` gives back everything else. The host uses it to run the constructor of a custom element that the parser would make.
     pub fn parse_cut(&mut self, el: NodeId) -> Cut {
+        self.cuts += 1;
         let mut cut = Cut { el, attrs: None, kids: None, tails: Vec::new(), parent: self.nodes[el.index()].parent };
         if let NodeData::Element { name, attrs } = self.nodes[el.index()].data {
             cut.attrs = Some(attrs);
@@ -2186,6 +2253,7 @@ impl Document {
     /// Give back what `parse_cut` hid: the children of the element go after the ones it has now, and what followed it after the last child of each
     /// ancestor. A node that left the tree while it was hidden (a script that held it) is not put back.
     pub fn parse_close(&mut self, cut: Cut) {
+        self.cuts = self.cuts.saturating_sub(1);
         if let Some((f, l)) = cut.kids.filter(|&(f, l)| self.nodes[f.index()].parent == Some(cut.el) && self.nodes[l.index()].parent == Some(cut.el)) {
             self.append_chain(cut.el, f, l);
         }
@@ -2237,6 +2305,9 @@ impl Document {
         let data = NodeData::Element { name, attrs: AttrList { start: to_u32(start), len: attrs.len } };
         self.places = Default::default();
         let id = self.alloc(data);
+        if attrs.len != 0 {
+            self.id_added(id);
+        }
         if let Some(&f) = self.foreign.get(&(node.index() as u32)) {
             self.foreign.insert(id.index() as u32, f);
         }
@@ -2254,7 +2325,11 @@ impl Document {
             self.attrs.push(attr);
         }
         let attrs = AttrList { start: to_u32(start), len: to_u32(attrs.len()) };
-        self.insert(parent, before, NodeData::Element { name, attrs })
+        let id = self.insert(parent, before, NodeData::Element { name, attrs });
+        if attrs.len > 0 {
+            self.id_added(id);
+        }
+        id
     }
 
     /// A new element with no parent and no attributes. JS: `document.createElement(name)`. The caller
@@ -2321,7 +2396,11 @@ impl Document {
             self.attrs.push(attr);
         }
         let attrs = AttrList { start: to_u32(start), len: to_u32(attrs.len()) };
-        self.insert(parent, before, NodeData::Element { name, attrs })
+        let id = self.insert(parent, before, NodeData::Element { name, attrs });
+        if attrs.len > 0 {
+            self.id_added(id);
+        }
+        id
     }
 
     /// The namespace of an element. `Ns::Html` for an element made by the HTML rules, and for a node that is not an element.
@@ -2452,6 +2531,9 @@ impl Document {
                 }
                 let list = AttrList { start: to_u32(start), len: attrs.len };
                 let id = self.new_node(NodeData::Element { name, attrs: list });
+                if list.len > 0 {
+                    self.id_added(id);
+                }
                 if src.is_foreign(n) {
                     self.set_foreign(id, src.element_ns(n), src.element_prefix(n), src.element_uri(n));
                 }
@@ -2504,8 +2586,12 @@ impl Document {
     /// Like `set_attr`, for a name that is an atom already (see `intern_ns`).
     pub fn set_attr_atom(&mut self, el: NodeId, name: Atom, value: &str) {
         let NodeData::Element { name: tag, attrs } = self.nodes[el.index()].data else { return };
+        if name == Atom::ID {
+            self.id_set(el, Some(value));
+        }
         let span = self.push_text(value);
         self.revision += 1;
+        self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.note_name(name, value);
         self.class_sets.get_mut().remove(&el.index());
@@ -2550,7 +2636,11 @@ impl Document {
             return false;
         }
         let Some(at) = self.attrs[start..start + len].iter().position(|a| a.name == name) else { return false };
+        if name == Atom::ID {
+            self.id_set(el, None);
+        }
         self.revision += 1;
+        self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
