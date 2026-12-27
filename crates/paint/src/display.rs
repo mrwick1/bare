@@ -2384,25 +2384,25 @@ impl<'a> Builder<'a> {
         };
         let color = self.ink.unwrap_or(argb(color));
         let (x, y, side) = symbol.ink(&Metrics::of(style));
-        let (x, y) = (f.rect.x + x, f.rect.y + y);
+        // The top of the marker goes to a whole pixel, as the top of a text.
+        let (x, y) = (f.rect.x + x, snap(f.rect.y) as f32 + y);
         let r = IRect { x0: snap(x), y0: snap(y), x1: snap(x + side), y1: snap(y + side) };
         if color >> 24 == 0 || r.is_empty() || (IRect { x0: r.x0 - 1, y0: r.y0 - 1, x1: r.x1 + 1, y1: r.y1 + 1 }).intersect(self.view).is_empty() {
             return;
         }
-        let at = self.list.points.len() as u32;
         match symbol {
             boxes::Symbol::Disc => self.fill(true, Shape::new(r, [side; 8]), color),
             boxes::Symbol::Square => self.push(true, Item::Rect { r, color }),
             boxes::Symbol::Circle => self.push(true, Item::Circle { r, color }),
-            boxes::Symbol::Open => {
-                self.list.points.extend([(x, y + 0.07 * side), (x + 0.5 * side, y + 0.93 * side), (x + side, y + 0.07 * side)]);
-                self.push(true, Item::Poly { at, n: 3, color, evenodd: false });
-            }
-            boxes::Symbol::Closed => {
-                self.list.points.extend([(x, y), (x + 0.86 * side, y + 0.5 * side), (x, y + side)]);
-                self.push(true, Item::Poly { at, n: 3, color, evenodd: false });
-            }
+            boxes::Symbol::Open => self.triangle([(x, y + 0.07 * side), (x + 0.5 * side, y + 0.93 * side), (x + side, y + 0.07 * side)], color),
+            boxes::Symbol::Closed => self.triangle([(x, y), (x + 0.86 * side, y + 0.5 * side), (x, y + side)], color),
         }
+    }
+
+    fn triangle(&mut self, p: [(f32, f32); 3], color: u32) {
+        let first = self.list.segs.len();
+        self.list.segs.extend([0, 1, 2].map(|i| Seg::Line(p[i], p[(i + 1) % 3])));
+        self.filled(true, first, color, true);
     }
 
     /// The item for the text that was just added at `at`. It drops the text again if nothing of it is on the canvas.
