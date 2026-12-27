@@ -45,18 +45,7 @@ holds the result of each question. `Silent` is the memory of silent servers.
 Rejected: a thread for each question and server (+2.4%, +6% and +14% instructions on pages with 1, 9 and 31 hosts); moving silent servers to the end (item 3);
 writing a server down only after a full 5 s (a page with 8 new names took 5.1 s and one with 30 took 5.3 s, because each name in the first 5 s paid the 1 s hedge).
 
-## Round 2: comparison with other resolvers
-
-| Topic | glibc | systemd-resolved | Chrome | RFC 8305 | Here |
-|---|---|---|---|---|---|
-| Server order | fixed list order; no memory | one "current" server, switches on failure and keeps it | uses the OS or its own list in order | not covered | fixed list order; memory changes only the wait |
-| Second server | after the first timed out (5 s, `attempts`) | after the timeout of the current server | tries the next server after a timeout | not covered | after 1 s, while still listening to the first |
-| Missing AAAA | the whole lookup waits for both | the answer with addresses is used | A is used when AAAA is late | resolution delay 50 ms | A is used after `clamp(2 x A time, 50 ms, 500 ms)` |
-| NXDOMAIN from one server | final at once | final at once | final at once | not covered | final at once from the first server; held for a later one while an earlier one is open |
-| SERVFAIL, REFUSED | next server | next server | next server | not covered | next server at once |
-| Split DNS | by order only | by routing domains | by the OS | not covered | by order only; an earlier server that answers still counts first |
-
-This table is from memory of those resolvers and their documents. It is not checked against their source in this round (to verify).
+## Differences from the old code
 
 Where the new code can differ from the old code on a network where the first server answers in under 1 s: it cannot. The first server is asked first, gets
 both questions, and the second server is never asked. Tests: `two_good_servers_get_no_extra_packets` (2 packets), and the `ok` and `ok,ok` rows below (2 packets, 62 for 31 names).
@@ -91,7 +80,7 @@ On the OK path no thread is made (before: 1 for each name). No thread lives more
 
 ## Results (round 2, final build)
 
-Machine: archMachine, other agents built at the same time, so wall time is an upper bound. Fake DNS servers (`dns.py`) and origin server in a private
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds, so wall time is an upper bound. Fake DNS servers (`dns.py`) and origin server in a private
 user and network namespace. Page: `/page?n=N&kind=js` (N scripts over N new hosts + `foo.test`). Binaries: base = main merged into the branch with the old `dns.rs`
 (`2b0c4784` version), new = branch head `Write a silent server down...`. Both release with symbols. 3 runs for each cell. Script:
 `~/.cache/10wh/fix/dns-servers/{run.sh,perf.sh,batch.sh,inner.sh,dns.py}`.
@@ -153,7 +142,6 @@ Run on the old code with only the seam (`servers: &[SocketAddr]`, commit `b3200d
 - Wall time on a quiet machine.
 - ICMP "port unreachable" through a real network path: the test uses a closed loopback port.
 - The memory with two processes (it is one `Mutex` per process).
-- The comparison table with other resolvers was not checked against their source.
 
 ## Noticed, not changed
 
