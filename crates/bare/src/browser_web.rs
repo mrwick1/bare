@@ -427,7 +427,7 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Made<E>> {
 
     // navigator
     let np = proto(d, s, op_, "Navigator")?;
-    let getters: [(&str, HS<E>); 12] = [
+    let getters: [(&str, HS<E>); 11] = [
         ("userAgent", nav_user_agent),
         ("userAgentData", nav_uad),
         ("language", nav_language),
@@ -439,10 +439,13 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, Made<E>> {
         ("serviceWorker", nav_sw),
         ("permissions", nav_permissions),
         ("geolocation", nav_geolocation),
-        ("mediaDevices", nav_media_devices),
     ];
     for (name, h) in getters {
         getter(d, s, np, name, h)?;
+    }
+    // Pages look for the name (`'mediaDevices' in navigator`), so it is not there when WebRTC is off.
+    if crate::browser_webrtc::on() {
+        getter(d, s, np, "mediaDevices", nav_media_devices)?;
     }
     let np_id = lid::<E>(s, np);
     old::<E, _>(s, |it| crate::browser_basics::navigator(d, it, np_id))?;
@@ -781,10 +784,10 @@ fn nav_geolocation<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _
     crate::browser_geolocation::getter(d, s)
 }
 
-/// `navigator.mediaDevices` (`shims/webrtc.js`): undefined without `BARE_WEBRTC=1`, as in an insecure context.
+/// `navigator.mediaDevices` (`shims/webrtc.js`), with `BARE_WEBRTC=1` only: undefined in an insecure context.
 fn nav_media_devices<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     nav(d, s, this)?;
-    if !crate::browser_webrtc::on() || !crate::browser_basics::secure(d) {
+    if !crate::browser_basics::secure(d) {
         return Ok(s.undefined());
     }
     old_v::<E>(s, |it| {

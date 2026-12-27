@@ -211,7 +211,7 @@ impl ApiState {
             live.visit_dead(|h| match h.layout() {
                 Layout::Object | Layout::Indexed => count.objects += 1,
                 Layout::OneByte | Layout::TwoByte if h.flags() & crate::string::FLAG_SYMBOL != 0 => count.symbols += 1,
-                Layout::OneByte | Layout::TwoByte | Layout::Rope | Layout::Indirect => count.strings += 1,
+                Layout::OneByte | Layout::TwoByte | Layout::Rope | Layout::Indirect | Layout::View => count.strings += 1,
                 _ => {}
             });
         }
@@ -1024,6 +1024,10 @@ impl Engine for Realm {
             }
             None => Err(Error::Abort(Abort::Limit("the step budget"))),
         }
+    }
+
+    fn steps_left(&self) -> u64 {
+        self.fuel
     }
 
     fn bigint_limbs(&self, v: Local<'_>) -> usize {
