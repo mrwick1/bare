@@ -9,7 +9,9 @@
 
 ## Pixels
 
-Pixels that differ from Chrome 159 on news.ycombinator.com, of 1,152,000: 561 before. The width rule removes the runs after "points" and "comments". Three lab pages hold the rules for raised text: 12 kinds of `vertical-align` at 32 places.
+A lab page has 12 kinds of `vertical-align`, each at 32 parts of a pixel. The raised text now has no pixel that differs from Chrome 159. The text next to it differs in 4 of the 12 kinds (see Gaps).
+
+The text "989 points" on news.ycombinator.com is 2,756/64 px wide in Chrome. Bare gave 2,755/64 and now gives 2,756/64. The count of news.ycombinator.com stays about the same (567 of 1,152,000 pixels, 561 before): its other pixels have other causes.
 
 ## Cost
 
