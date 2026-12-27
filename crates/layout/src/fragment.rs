@@ -56,6 +56,10 @@ pub struct Slide {
     pub dy: f32,
 }
 
+/// The scrollbars that an `overflow: auto` box needed (right, bottom), and the end of the content of a scroll container with block flow: from its
+/// top border edge, with the last margin. 0: the content fits, or the box lays its content out in another way.
+pub type Bars = (bool, bool, f32);
+
 /// The result of layout.
 pub struct Layout {
     /// All fragments, in tree order, with places on the page.
@@ -66,8 +70,8 @@ pub struct Layout {
     pub height: f32,
     /// The size of the window that layout used (the window minus the page bars): the scrollport of the page.
     pub view: (f32, f32),
-    /// The scrollbars of the `overflow: auto` boxes that needed them: (right, bottom), by `NodeId::index`. `scroll.rs` reads it.
-    pub bars: crate::Fast<(bool, bool)>,
+    /// What layout found for the scroll containers, by `NodeId::index`. `scroll.rs` reads it.
+    pub bars: crate::Fast<Bars>,
     /// The lines whose baseline is not a whole number of pixels from their top, because a raised box or an inline-block makes them higher: that
     /// part of a pixel. Paint needs it for the rows of the text (`inline::snap_raised`). Empty on most pages.
     pub lines: crate::Lines,

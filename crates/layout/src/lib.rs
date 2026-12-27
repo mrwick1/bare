@@ -120,8 +120,8 @@ pub struct Cx<'a> {
     pub spare: Vec<Vec<Fragment>>,
     /// The floats of the block formatting context that is laid out now (`floats.rs`).
     pub floats: floats::Floats,
-    /// The `overflow: auto` boxes that layout found to need scrollbars: (right, bottom), by `NodeId::index`.
-    pub bars: Fast<(bool, bool)>,
+    /// See `Layout::bars`.
+    pub bars: Fast<fragment::Bars>,
     /// See `Layout::lines`. A block that is kept from the last layout keeps its lines here.
     pub lines: Lines,
     /// How many layouts run again inside one another because a box found that it needs a scrollbar (`block::sized`).
