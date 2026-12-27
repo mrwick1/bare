@@ -21,7 +21,7 @@ The new test `crates/paint/tests/svg_gradient_edges.rs` holds the values of Chro
 
 ## Cost
 
-Instructions of one more frame that moves the whole page: a lab page of 17 gradient shapes −2.5%, a lab page of shapes with gradients and see-through stops +25%, nodejs.org −5%, react.dev +1.5% to +4.9% (a live page varies by a few percent). The +25% is the exact coverage. No row of `cost_matrix.sh` covers painting.
+Instructions of one more frame that moves the whole page and its screenshot, against the build before the change: a lab page of 17 gradient shapes −2.5%, nodejs.org −5%, react.dev +1.5% to +4.9%. A live page varies by a few percent. A page with text only shows +2.8 million instructions, all in the loop of the PNG writer: the compiler gives another code for it in this build. So the drawing itself costs less than these numbers show. No row of `cost_matrix.sh` covers painting.
 
 ## Gaps
 
