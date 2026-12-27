@@ -5,7 +5,7 @@
 //! with `get`, `has`, `set` and `delete`, so a method works on an array-like object, on holes that a prototype fills, and on a frozen
 //! object (it throws). The helpers [`get_at`], [`has_at`], [`set_at`] and [`del_at`] take the direct path for an array with plain
 //! elements, so a real array pays one flag test. An accessor property of an array-like is not read here (it needs a call): known gap.
-//! `shift` and `unshift` move all the elements: O(n) each.
+//! `shift`, `unshift` and `splice` move the elements that exist as one block ([`move_run`]): O(n) with a tiny constant.
 use crate::lazy::{Ent, data, m, script, sym_same};
 use crate::bi_object::{Desc, H_SEARCH};
 use crate::bi_symbol::{ITERATOR, SPECIES};
@@ -62,6 +62,18 @@ fn direct(v: Value) -> bool {
 /// An array whose elements the helpers may read and write directly.
 fn plain(o: Obj) -> bool {
     o.is_indexed() && !o.has_flag(PLAIN)
+}
+
+/// Do the moves of a loop of `shift`, `unshift` or `splice` as one `ptr::copy`: `cnt` elements from `src` to `dst` of `v`. It does so only
+/// for an array whose elements `lo..hi` are all present data, so each step of the loop would read and write an own element and call no
+/// script. Otherwise it does nothing and the loop runs.
+fn move_run(v: Value, lo: f64, hi: f64, src: f64, dst: f64, cnt: f64) -> bool {
+    Realm::obj(v).is_some_and(|o| {
+        o.is_indexed()
+            && !o.has_flag(PLAIN | F_ARGS | F_HOST | F_LAZYM)
+            && hi < u32::MAX as f64
+            && o.move_dense(src as usize, dst as usize, cnt as usize, lo as usize, hi as usize)
+    })
 }
 
 /// `ToLength(Get(v, "length"))`.
@@ -422,7 +434,7 @@ fn shift(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
         return Ok(Value::UNDEFINED);
     }
     let first = get_at(rt, o, 0.0)?;
-    let mut k = 1.0;
+    let mut k = if move_run(o, 0.0, len, 1.0, 0.0, len - 1.0) { len } else { 1.0 };
     while k < len {
         if has_at(rt, o, k)? {
             let v = get_at(rt, o, k)?;
@@ -445,8 +457,13 @@ fn unshift(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         if len + n > MAX_LEN {
             return rt.type_error("the length of the array-like would be above 2^53 - 1");
         }
+        // The first `n` steps write new indexes (a script may see them). The rest move existing elements.
+        let low = if len > n { len - n } else { 0.0 };
         let mut k = len;
         while k > 0.0 {
+            if k == low && low > 0.0 && move_run(o, 0.0, len, 0.0, n, len - n) {
+                break;
+            }
             if has_at(rt, o, k - 1.0)? {
                 let v = get_at(rt, o, k - 1.0)?;
                 set_at(rt, o, k + n - 1.0, v)?;
@@ -507,6 +524,9 @@ fn splice(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     set_len(rt, a.value(), count)?;
     if n < count {
         let mut k = start;
+        if k < len - count && move_run(o, start + n, len, start + count, start + n, len - count - start) {
+            k = len - count;
+        }
         while k < len - count {
             if has_at(rt, o, k + count)? {
                 let v = get_at(rt, o, k + count)?;
@@ -522,8 +542,13 @@ fn splice(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
             k -= 1.0;
         }
     } else if n > count {
+        // The first `n - count` steps write new indexes. The rest move existing elements.
+        let low = (len - n).max(start);
         let mut k = len - count;
         while k > start {
+            if k == low && low > start && move_run(o, start + count, len, start + count, start + n, len - n - start) {
+                break;
+            }
             if has_at(rt, o, k + count - 1.0)? {
                 let v = get_at(rt, o, k + count - 1.0)?;
                 set_at(rt, o, k + n - 1.0, v)?;
