@@ -60,7 +60,7 @@ use crate::browser_scoped::*;
 use crate::browser_selection::Dir;
 use bare_js_api::{Args, Local};
 use bare_css::cascade::Change;
-use bare_html::dom::{Document, Mark, NodeData, NodeId};
+use bare_html::dom::{Atom, Document, Mark, NodeData, NodeId};
 
 /// Modifier keys held at the time of an event.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1191,7 +1191,7 @@ impl<E: Eng> Dom<E> {
         let root = self.doc.borrow().root();
         let nodes: Vec<NodeId> = {
             let doc = self.doc.borrow();
-            let candidate = |c| ["a", "button", "input", "select", "textarea", "summary"].iter().any(|t| is_tag(&doc, c, t)) || attr(&doc, c, "tabindex").is_some() || attr(&doc, c, "contenteditable").is_some();
+            let candidate = |c| tab_candidate(&doc, c);
             let mut out = Vec::new();
             if doc.has_shadow_roots() {
                 // Tab order follows the flat tree: a host gives its shadow tree, a slot the nodes that it takes.
@@ -1229,18 +1229,59 @@ impl<E: Eng> Dom<E> {
         Ok(positive.into_iter().map(|p| p.1).chain(zero).collect())
     }
 
-    fn tab(&self, it: &mut E::Vm, from: Option<NodeId>, back: bool) -> R<E, ()> {
+    /// Is `n` in the list of `tab_order`?
+    fn tab_stop(&self, it: &mut E::Vm, n: NodeId) -> R<E, bool> {
+        let negative = {
+            let doc = self.doc.borrow();
+            if !tab_candidate(&doc, n) {
+                return Ok(false);
+            }
+            attr(&doc, n, "tabindex").and_then(|v| v.trim().parse::<i64>().ok()).is_some_and(|i| i < 0)
+        };
+        Ok(!negative && self.focusable(it, n)?)
+    }
+
+    /// The first stop after `cur` in tree order (before it, for `back`). From the top node it is the first stop (the last, for `back`).
+    fn tab_scan(&self, it: &mut E::Vm, mut cur: NodeId, back: bool) -> R<E, Option<NodeId>> {
+        loop {
+            let Some(n) = tab_step(&self.doc.borrow(), cur, back) else { return Ok(None) };
+            if self.tab_stop(it, n)? {
+                return Ok(Some(n));
+            }
+            cur = n;
+        }
+    }
+
+    /// The element that Tab (Shift+Tab for `back`) gives: the neighbour of `from` in `tab_order`, or an end of it when `from` is not in it.
+    /// With no positive `tabindex` and no shadow root the list is the tree order, so the scan stops at the first stop and the page is not walked.
+    fn tab_next(&self, it: &mut E::Vm, from: Option<NodeId>, back: bool) -> R<E, Option<NodeId>> {
+        let whole = {
+            let doc = self.doc.borrow();
+            doc.has_positive_tabindex() || doc.has_shadow_roots()
+        };
+        if !whole {
+            let root = self.doc.borrow().root();
+            let at = match from {
+                Some(f) if self.tab_stop(it, f)? => self.tab_scan(it, f, back)?,
+                _ => None,
+            };
+            return if at.is_some() { Ok(at) } else { self.tab_scan(it, root, back) };
+        }
         let order = self.tab_order(it)?;
         if order.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let at = from.and_then(|f| order.iter().position(|&n| n == f));
-        let next = match (at, back) {
+        Ok(Some(match (at, back) {
             (Some(i), false) => order[(i + 1) % order.len()],
             (Some(i), true) => order[(i + order.len() - 1) % order.len()],
             (None, false) => order[0],
             (None, true) => order[order.len() - 1],
-        };
+        }))
+    }
+
+    fn tab(&self, it: &mut E::Vm, from: Option<NodeId>, back: bool) -> R<E, ()> {
+        let Some(next) = self.tab_next(it, from, back)? else { return Ok(()) };
         self.commit_if_edited(it, Some(next))?;
         self.move_focus(it, Some(next))?;
         if self.current_focus(it)? == Some(next) && self.selection_applies(next) {
@@ -1281,6 +1322,71 @@ pub struct Frame {
     /// What `Browser::refresh` needs to update the frame: the rule set build of the styles, and the `:hover`, `:active` and focus
     /// element chains that they were made with. `None`: only a new frame is right.
     since: Option<(u64, [Vec<NodeId>; 3])>,
+}
+
+/// The boxes that layout must lay out again, by `NodeId::index`: the nodes that `marks` name, the elements `moved` (a style that layout reads
+/// changed), and all their ancestors. Empty when there is none.
+pub(crate) fn dirty_boxes(doc: &Document, styles: &bare_css::cascade::Styles, marks: &[Mark], moved: &[NodeId]) -> Vec<bool> {
+    let mut dirty: Vec<bool> = Vec::new();
+    let shadowed = doc.has_shadow_roots();
+    // Does a `content` read attributes? Asked once, and only when a quiet attribute changed.
+    let mut reads = None;
+    let mut seed = |n: NodeId| {
+        if dirty.is_empty() {
+            dirty.resize(doc.len(), false);
+        }
+        let mut cur = Some(n);
+        while let Some(c) = cur.filter(|c| !dirty[c.index()]) {
+            dirty[c.index()] = true;
+            cur = doc.parent(c);
+        }
+        if shadowed {
+            // The boxes are in the flat tree: up through the slot that takes a node, and from a shadow root to its host. The walk
+            // above stops at a shadow root, so this one goes on past nodes that are dirty already.
+            let mut cur = Some(n);
+            while let Some(c) = cur {
+                dirty[c.index()] = true;
+                cur = doc.flat_parent(c).or_else(|| doc.parent(c).and_then(|p| doc.shadow_host(p)));
+            }
+        }
+    };
+    for m in marks {
+        if let Some(host) = bare_css::cascade::slot_host(doc, *m) {
+            // The nodes that the slots take move: their old boxes are anywhere in the host.
+            let mut all = vec![host];
+            while let Some(n) = all.pop() {
+                seed(n);
+                all.extend(doc.children(n));
+                all.extend(doc.shadow_root(n).into_iter().flat_map(|r| doc.children(r)));
+            }
+        }
+        match *m {
+            // A node that moved inside its parent is laid out again too.
+            Mark::Link { parent, node } => {
+                seed(node);
+                seed(parent);
+            }
+            Mark::Unlink { parent, .. } => seed(parent),
+            Mark::Text { node } => seed(node),
+            // A quiet attribute (`Document::quiet_attr`) reaches layout only through the styles, and `moved` has those. The `id` of an element
+            // can name a target of an SVG reference. A `content: attr()` reads any attribute in the layout itself.
+            Mark::Attr { el, name, .. } => {
+                let quiet = doc.quiet_attr(el, name) && (name != bare_html::dom::Atom::ID || !doc.has_foreign());
+                if !quiet || *reads.get_or_insert_with(|| bare_css::generated::reads_attrs(styles)) {
+                    seed(el)
+                }
+            }
+            // Only selectors read the form state. A picture of the same size moved no box.
+            Mark::Ui { .. } | Mark::Container { .. } | Mark::Pixels { .. } => {}
+            Mark::Image { el } => seed(el),
+        }
+    }
+    for &n in moved {
+        seed(n);
+        // Its `::before` and `::after` nodes are no children of it: the walk up and the marks of the tree do not name them.
+        (0..2).filter_map(|which| doc.pseudo(n, which)).for_each(&mut seed);
+    }
+    dirty
 }
 
 /// The element and its ancestors, for each of `:hover`, `:active` and focus.
@@ -1387,66 +1493,16 @@ impl<E: Eng> Browser<E> {
             let Some(changed) = dom.restyle_frame(it, &mut f.styles, builds, &marks, &old, &new)? else { return Ok(None) };
             f.since = Some((builds, new));
             let doc = dom.doc.borrow();
-            // The boxes that layout must lay out again: the changed ones and all their ancestors.
-            let mut dirty: Vec<bool> = Vec::new();
-            let shadowed = doc.has_shadow_roots();
-            let mut seed = |n: NodeId| {
-                if dirty.is_empty() {
-                    dirty.resize(doc.len(), false);
-                }
-                let mut cur = Some(n);
-                while let Some(c) = cur.filter(|c| !dirty[c.index()]) {
-                    dirty[c.index()] = true;
-                    cur = doc.parent(c);
-                }
-                if shadowed {
-                    // The boxes are in the flat tree: up through the slot that takes a node, and from a shadow root to its host. The walk
-                    // above stops at a shadow root, so this one goes on past nodes that are dirty already.
-                    let mut cur = Some(n);
-                    while let Some(c) = cur {
-                        dirty[c.index()] = true;
-                        cur = doc.flat_parent(c).or_else(|| doc.parent(c).and_then(|p| doc.shadow_host(p)));
-                    }
-                }
-            };
             // A picture of the same size moved no box: only paint reads it.
-            let mut pixels = false;
-            for m in &marks {
-                if let Some(host) = bare_css::cascade::slot_host(&doc, *m) {
-                    // The nodes that the slots take move: their old boxes are anywhere in the host.
-                    let mut all = vec![host];
-                    while let Some(n) = all.pop() {
-                        seed(n);
-                        all.extend(doc.children(n));
-                        all.extend(doc.shadow_root(n).into_iter().flat_map(|r| doc.children(r)));
-                    }
-                }
-                match *m {
-                    // A node that moved inside its parent is laid out again too.
-                    Mark::Link { parent, node } => {
-                        seed(node);
-                        seed(parent);
-                    }
-                    Mark::Unlink { parent, .. } => seed(parent),
-                    Mark::Text { node } => seed(node),
-                    Mark::Attr { el, .. } => seed(el),
-                    // Only selectors read the form state.
-                    Mark::Ui { .. } | Mark::Container { .. } => {}
-                    Mark::Image { el } => seed(el),
-                    Mark::Pixels { .. } => pixels = true,
-                }
-            }
-            let mut out = if pixels { Change::Paint } else { Change::Same };
+            let mut out = if marks.iter().any(|m| matches!(m, Mark::Pixels { .. })) { Change::Paint } else { Change::Same };
+            let mut moved = Vec::new();
             for &(n, old) in &changed {
                 match f.styles.change_of(old, n) {
-                    Change::Layout => {
-                        seed(n);
-                        // Its `::before` and `::after` nodes are no children of it: the walk up and the marks of the tree do not name them.
-                        (0..2).filter_map(|which| doc.pseudo(n, which)).for_each(&mut seed);
-                    }
+                    Change::Layout => moved.push(n),
                     c => out = out.max(c),
                 }
             }
+            let dirty = dirty_boxes(&doc, &f.styles, &marks, &moved);
             if dirty.is_empty() {
                 drop(doc);
                 // The `::before` and `::after` styles can have new numbers, and no layout runs to give them to their nodes.
@@ -1581,6 +1637,43 @@ impl<E: Eng> Browser<E> {
     pub fn tab_order(&mut self) -> R<E, Vec<NodeId>> {
         let dom = self.dom.clone();
         self.it.host_scope_o(|it| dom.tab_order(it))
+    }
+}
+
+/// Can `c` be in the tab order, before the `tabindex` and the focusable area test?
+fn tab_candidate(doc: &Document, c: NodeId) -> bool {
+    let NodeData::Element { name, .. } = *doc.data(c) else { return false };
+    (matches!(doc.atom_str(name), "a" | "button" | "input" | "select" | "textarea" | "summary") && !doc.is_foreign(c)) || doc.attr(c, Atom::TABINDEX).is_some() || attr(doc, c, "contenteditable").is_some()
+}
+
+/// The node after `cur` in tree order (before it, for `back`), below the top node. From the top node it gives the first node (the last, for `back`).
+fn tab_step(doc: &Document, cur: NodeId, back: bool) -> Option<NodeId> {
+    let root = doc.root();
+    if !back {
+        if let Some(c) = doc.children(cur).next() {
+            return Some(c);
+        }
+        let mut n = cur;
+        while n != root {
+            if let Some(s) = doc.next_sibling(n) {
+                return Some(s);
+            }
+            n = doc.parent(n)?;
+        }
+        return None;
+    }
+    let deepest = |mut n: NodeId| {
+        while let Some(l) = doc.last_child(n) {
+            n = l;
+        }
+        n
+    };
+    if cur == root {
+        return doc.last_child(root).map(deepest);
+    }
+    match doc.prev_sibling(cur) {
+        Some(s) => Some(deepest(s)),
+        None => doc.parent(cur).filter(|&p| p != root),
     }
 }
 

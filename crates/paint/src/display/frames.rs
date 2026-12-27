@@ -99,7 +99,7 @@ impl Builder<'_> {
             return;
         }
         let all: [[Option<(Edge, Edge, u32)>; 2]; 4] = std::array::from_fn(|i| bands(sides[i], i == 0 || i == 3));
-        let shape = round.unwrap_or(Shape { r: b, rad: [0.0; 8] });
+        let shape = round.unwrap_or(Shape::square(b));
         let inset = |e: Edge| shape.inset(e.at(widths[0]), e.at(widths[1]), e.at(widths[2]), e.at(widths[3]));
         for k in 0..2 {
             let band = |i: usize| all[i][k].filter(|_| !dashed(sides[i]));
