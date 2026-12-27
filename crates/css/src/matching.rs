@@ -23,8 +23,67 @@
 //! Comments compare Rust with JavaScript, because you know JS.
 
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
+use std::cell::Cell;
 
 use crate::selector::{AttrTest, Case, Combinator, Complex, Compound, Host, Nth, Selector, Simple, User};
+
+/// The work of `:has()` that a host asked to count: the elements that its searches visited, and the compounds that they tested. A host with a step
+/// budget charges it after the match (`HasMeter`). `limit` is the steps that the host has left: a search stops when it passes it, so one call
+/// never does much more work than the budget gives (its answer is then wrong, and the host fails with it). The cascade sets no limit.
+#[derive(Clone, Copy)]
+struct HasWork {
+    /// The `:has()` calls that run now (nested ones too). A test of an argument counts only inside one.
+    depth: u32,
+    steps: u64,
+    limit: u64,
+}
+
+thread_local! {
+    static HAS_WORK: Cell<HasWork> = const { Cell::new(HasWork { depth: 0, steps: 0, limit: u64::MAX }) };
+}
+
+/// Counts the work of `:has()` from `start` to its drop, for a host with a step budget.
+pub struct HasMeter(());
+
+impl HasMeter {
+    /// Start at 0. `limit`: the steps that the host has left.
+    pub fn start(limit: u64) -> HasMeter {
+        HAS_WORK.with(|w| w.set(HasWork { steps: 0, limit, ..w.get() }));
+        HasMeter(())
+    }
+
+    /// The steps since `start`.
+    pub fn work(&self) -> u64 {
+        HAS_WORK.with(|w| w.get().steps)
+    }
+}
+
+impl Drop for HasMeter {
+    fn drop(&mut self) {
+        HAS_WORK.with(|w| w.set(HasWork { steps: 0, limit: u64::MAX, ..w.get() }));
+    }
+}
+
+/// Count `n` steps of `:has()`. `true` when that passes the limit of the host.
+fn has_tick(n: u64) -> bool {
+    HAS_WORK.with(|w| {
+        let v = w.get();
+        let steps = v.steps.saturating_add(n);
+        w.set(HasWork { steps, ..v });
+        steps > v.limit
+    })
+}
+
+/// One test of a compound inside the argument of `:has()`.
+#[inline]
+fn has_step() {
+    HAS_WORK.with(|w| {
+        let v = w.get();
+        if v.depth > 0 {
+            w.set(HasWork { steps: v.steps.saturating_add(1), ..v });
+        }
+    });
+}
 
 /// Does `selector` match the element `el`? `el` must be an element of `doc`, and the selector must be
 /// parsed for `doc`. For any other node, it gives `false`.
@@ -94,6 +153,9 @@ enum Walk {
 }
 
 fn walk<const ARG: bool>(doc: &Document, el: NodeId, compounds: &[Compound]) -> Walk {
+    if ARG {
+        has_step();
+    }
     let Some((first, rest)) = compounds.split_first() else { return Walk::Matched };
     if !compound_matches(doc, el, &first.simples) {
         return Walk::TryLaterSibling;
@@ -234,25 +296,85 @@ fn simple_matches(doc: &Document, el: NodeId, simple: &Simple) -> bool {
 }
 
 /// `:has()`: an element below `el` (or after it, for `+` and `~`) matches an argument whose last compound is `el` itself (`Has::anchor`).
-/// It walks the subtree of `el`: the cost is the size of the subtree for each element that reaches this test.
+/// An argument of one compound reads only what its combinator names: `>` the children, `+` the next element, `~` the later siblings. Any other
+/// argument walks the subtree of `el`. Both stop at the first hit. The work counts for a host that asked (`HasMeter`), and a search that passes
+/// the limit of the host gives up with `false`.
 #[cold]
 #[inline(never)]
 fn has_matches(doc: &Document, el: NodeId, h: &crate::selector::Has) -> bool {
-    let old = h.anchor.replace(Some(el));
+    let over = HAS_WORK.with(|w| {
+        let v = w.get();
+        w.set(HasWork { depth: v.depth + 1, ..v });
+        v.steps > v.limit
+    });
+    let found = !over && {
+        let old = h.anchor.replace(Some(el));
+        let found = has_search(doc, el, h);
+        h.anchor.set(old);
+        found
+    };
+    HAS_WORK.with(|w| {
+        let v = w.get();
+        w.set(HasWork { depth: v.depth - 1, ..v });
+    });
+    found
+}
+
+fn has_search(doc: &Document, el: NodeId, h: &crate::selector::Has) -> bool {
+    let test = |n: NodeId| is_element(doc, n) && h.args.iter().any(|a| matches_from::<true>(doc, n, a));
+    // `compounds[0]` is the subject and the last one is the anchor, so `[x, anchor]` is one compound and `x.combinator` is the one in front of it.
+    let (mut kids, mut next, mut later, mut deep) = (false, false, false, false);
+    for a in &h.args {
+        match a.as_slice() {
+            [x, _] => match x.combinator {
+                Combinator::Child => kids = true,
+                Combinator::Next => next = true,
+                Combinator::Later => later = true,
+                Combinator::Descendant => deep = true,
+            },
+            _ => deep = true,
+        }
+    }
+    if !deep {
+        if kids {
+            for c in doc.children(el) {
+                if has_tick(1) {
+                    return false;
+                }
+                if test(c) {
+                    return true;
+                }
+            }
+        }
+        let sibling = if later { doc.next_sibling(el) } else if next { next_element(doc, el) } else { None };
+        for s in std::iter::successors(sibling, |&n| if later { doc.next_sibling(n) } else { None }) {
+            if has_tick(1) {
+                return false;
+            }
+            if test(s) {
+                return true;
+            }
+        }
+        return false;
+    }
     let mut stack: Vec<NodeId> = doc.children(el).collect();
     if h.sibling {
         stack.extend(std::iter::successors(doc.next_sibling(el), |&n| doc.next_sibling(n)));
     }
-    let mut found = false;
-    while let Some(n) = stack.pop() {
-        if is_element(doc, n) && h.args.iter().any(|a| matches_from::<true>(doc, n, a)) {
-            found = true;
-            break;
-        }
-        stack.extend(doc.children(n));
+    if has_tick(stack.len() as u64) {
+        return false;
     }
-    h.anchor.set(old);
-    found
+    while let Some(n) = stack.pop() {
+        if test(n) {
+            return true;
+        }
+        let at = stack.len();
+        stack.extend(doc.children(n));
+        if has_tick((stack.len() - at) as u64) {
+            return false;
+        }
+    }
+    false
 }
 
 /// `:not()` or `:is()` with complex arguments. Each argument tests `el` with its first compound, then walks up or back from it, as in `matches`.

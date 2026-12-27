@@ -236,6 +236,8 @@ mod browser_id_index_tests;
 #[cfg(test)]
 mod browser_nodelist_tests;
 #[cfg(test)]
+mod browser_has_work_tests;
+#[cfg(test)]
 mod browser_dataset_tests;
 #[cfg(test)]
 mod browser_abort_tests;
