@@ -1377,7 +1377,7 @@ pub(crate) fn object_to_string(rt: &mut Realm, this: Value, _args: &[Value]) -> 
             }
         } else if o.is_callable() {
             "Function"
-        } else if rt.is_array(o) {
+        } else if rt.is_array_value(this)? {
             "Array"
         } else if rt.is_error(this) {
             "Error"
