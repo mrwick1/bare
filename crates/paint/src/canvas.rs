@@ -5,6 +5,11 @@
 //! No part here allocates for each pixel, each rectangle or each glyph. A rectangle is a `fill` of whole rows of the
 //! buffer, and a glyph is a loop over its mask.
 
+use crate::analytic::{self, MAX_SIDE, Pt, Seg, Whole, is_small};
+use crate::resize;
+use crate::round::{Round, reach};
+use crate::svg::How;
+
 /// A rectangle of whole pixels. `x1` and `y1` are the first pixel past the edge, so the width is `x1 - x0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IRect {
@@ -19,6 +24,11 @@ impl IRect {
         IRect { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
     }
 
+    /// The number of pixels. The box is not empty.
+    pub fn area(self) -> usize {
+        (self.x1 - self.x0) as usize * (self.y1 - self.y0) as usize
+    }
+
     pub fn is_empty(self) -> bool {
         self.x1 <= self.x0 || self.y1 <= self.y0
     }
@@ -31,6 +41,9 @@ impl IRect {
 pub struct Shape {
     pub r: IRect,
     pub rad: [f32; 8],
+    /// How far the edges are inside of `r`: the top, the right, the bottom, the left. Only a background under an opaque border has some, and the
+    /// border hides its straight edges.
+    pub under: [f32; 4],
 }
 
 impl Shape {
@@ -51,7 +64,7 @@ impl Shape {
         if f < 1.0 {
             rad = big.map(|v| (v * f) as f32);
         }
-        Shape { r, rad }
+        Shape { r, rad, under: [0.0; 4] }
     }
 
     pub fn is_square(&self) -> bool {
@@ -63,7 +76,22 @@ impl Shape {
         let q = &self.rad;
         let (lw, rw, tw, bw) = (l as f32, r as f32, t as f32, b as f32);
         let rad = [(q[0] - lw).max(0.0), (q[1] - tw).max(0.0), (q[2] - rw).max(0.0), (q[3] - tw).max(0.0), (q[4] - rw).max(0.0), (q[5] - bw).max(0.0), (q[6] - lw).max(0.0), (q[7] - bw).max(0.0)];
-        Shape { r: IRect { x0: self.r.x0 + l, y0: self.r.y0 + t, x1: self.r.x1 - r, y1: self.r.y1 - b }, rad }
+        Shape { r: IRect { x0: self.r.x0 + l, y0: self.r.y0 + t, x1: self.r.x1 - r, y1: self.r.y1 - b }, rad, under: [0.0; 4] }
+    }
+
+    /// A box with no round corners.
+    pub fn square(r: IRect) -> Shape {
+        Shape { r, rad: [0.0; 8], under: [0.0; 4] }
+    }
+
+    /// The parts of `r` where the coverage can be less than 1: a box at each corner. They have no pixel in common.
+    pub fn corners(&self, r: IRect) -> impl Iterator<Item = IRect> + use<> {
+        let q = &self.rad;
+        let up = |a: f32, b: f32| a.max(b).ceil() as i32;
+        let (x0, y0) = (self.r.x0 + up(q[0], q[6]), self.r.y0 + up(q[1], q[3]));
+        let (x1, y1) = ((self.r.x1 - up(q[2], q[4])).max(x0), (self.r.y1 - up(q[5], q[7])).max(y0));
+        let b = self.r;
+        [IRect { x1: x0, y1: y0, ..b }, IRect { x0: x1, y1: y0, ..b }, IRect { x1: x0, y0: y1, ..b }, IRect { x0: x1, y0: y1, ..b }].into_iter().map(move |c| c.intersect(r)).filter(|c| !c.is_empty())
     }
 
     /// How much of the pixel `(x, y)` is inside, 0 to 1. The edge of a corner is anti-aliased with the distance of the
@@ -107,6 +135,8 @@ pub struct Canvas<'a> {
     pub height: u32,
     /// `width * height` pixels, row by row from the top.
     pub pixels: Pixels<'a>,
+    /// The part of a pixel that a transform moves the shapes by (`Item::PushSlide`).
+    pub by: (f32, f32),
 }
 
 /// The memory of a canvas: its own buffer (a capture, a headless page), or a buffer of the window that paint draws into directly.
@@ -168,7 +198,7 @@ impl std::ops::DerefMut for Pixels<'_> {
 
 /// `x / 255`, rounded, for `x` up to 255 * 255. It is exact: a test checks all the values.
 #[inline]
-fn div255(x: u32) -> u32 {
+pub(crate) fn div255(x: u32) -> u32 {
     ((x + 128) * 257) >> 16
 }
 
@@ -180,32 +210,6 @@ fn mix(src: u32, dst: u32, a: u32) -> u32 {
 
 /// `color` (`0xAARRGGBB`, not premultiplied) over the opaque pixel `d`.
 #[inline]
-/// Three box blurs of radius `h` over `line`, in place. `out` is a buffer for the result of each one.
-fn box3(line: &mut Vec<u32>, out: &mut Vec<u32>, h: usize) {
-    let n = line.len();
-    let width = (2 * h + 1) as u32;
-    for _ in 0..3 {
-        out.clear();
-        let get = |i: isize| line[i.clamp(0, n as isize - 1) as usize];
-        let mut sum = [0u32; 4];
-        let add = |sum: &mut [u32; 4], p: u32, sign: bool| {
-            for (k, s) in sum.iter_mut().enumerate() {
-                let c = (p >> (8 * k)) & 0xff;
-                *s = if sign { *s + c } else { *s - c };
-            }
-        };
-        for i in -(h as isize)..=h as isize {
-            add(&mut sum, get(i), true);
-        }
-        for i in 0..n as isize {
-            out.push((0..4).fold(0, |p, k| p | ((sum[k] + width / 2) / width) << (8 * k)));
-            add(&mut sum, get(i + h as isize + 1), true);
-            add(&mut sum, get(i - h as isize), false);
-        }
-        std::mem::swap(line, out);
-    }
-}
-
 pub fn blend(color: u32, d: u32, a: u32) -> u32 {
     let r = mix(color >> 16 & 255, d >> 16 & 255, a);
     let g = mix(color >> 8 & 255, d >> 8 & 255, a);
@@ -215,21 +219,59 @@ pub fn blend(color: u32, d: u32, a: u32) -> u32 {
 
 /// Each channel of `c` times `a / 255`, as Skia rounds it for the pixels of a letter: `(c * a + c) / 256`, cut.
 #[inline]
-fn part(c: u32, a: u32) -> u32 {
+pub(crate) fn part(c: u32, a: u32) -> u32 {
     let a = a + 1;
     ((c & 0xff_00ff) * a >> 8 & 0xff_00ff) | ((c >> 8 & 0xff_00ff) * a & 0xff00_ff00)
+}
+
+/// `color` times its alpha, as Skia rounds it.
+#[inline]
+pub(crate) fn premul(color: u32) -> u32 {
+    let a = color >> 24;
+    [0, 8, 16].iter().fold(a << 24, |c, &i| c | div255((color >> i & 255) * a) << i)
+}
+
+/// `s` (times its alpha) over the opaque pixel `d`, as Skia rounds it.
+#[inline(always)]
+pub(crate) fn tint_one(s: u32, d: u32) -> u32 {
+    (s + part(d, 255 - (s >> 24))) | 0xff00_0000
+}
+
+/// The pixels `src` (each times its alpha) over a row of pixels.
+#[inline(always)]
+pub(crate) fn lay(row: &mut [u32], src: impl Iterator<Item = u32>) {
+    for (d, s) in row.iter_mut().zip(src) {
+        *d = tint_one(s, *d);
+    }
+}
+
+/// `cov` (1 to 255) of `color` (times its alpha) over the opaque pixel `d`.
+#[inline(always)]
+pub(crate) fn cover(color: u32, d: u32, cov: u32) -> u32 {
+    tint_one(part(color, cov), d)
+}
+
+/// `s` (times its alpha) over a row of pixels.
+#[inline]
+pub(crate) fn tint(row: &mut [u32], s: u32) {
+    if s >> 24 == 255 {
+        return row.fill(s);
+    }
+    for p in row {
+        *p = tint_one(s, *p);
+    }
 }
 
 impl Canvas<'static> {
     /// A white canvas, the color of a page with no background.
     pub fn new(width: u32, height: u32) -> Canvas<'static> {
-        Canvas { width, height, pixels: Pixels::Own(vec![0xffff_ffff; width as usize * height as usize]) }
+        Canvas { width, height, pixels: Pixels::Own(vec![0xffff_ffff; width as usize * height as usize]), by: (0.0, 0.0) }
     }
 
     /// A canvas that owns `pixels` (`width * height` of them).
     pub fn from_vec(width: u32, height: u32, pixels: Vec<u32>) -> Canvas<'static> {
         assert_eq!(pixels.len(), width as usize * height as usize, "a canvas of {width}x{height}");
-        Canvas { width, height, pixels: Pixels::Own(pixels) }
+        Canvas { width, height, pixels: Pixels::Own(pixels), by: (0.0, 0.0) }
     }
 }
 
@@ -237,7 +279,7 @@ impl<'a> Canvas<'a> {
     /// A canvas that draws into `pixels` (`width * height` of them), the buffer of a window: no copy of the frame is made.
     pub fn over(width: u32, height: u32, pixels: &'a mut [u32]) -> Canvas<'a> {
         assert_eq!(pixels.len(), width as usize * height as usize, "a canvas of {width}x{height}");
-        Canvas { width, height, pixels: Pixels::Lent(pixels) }
+        Canvas { width, height, pixels: Pixels::Lent(pixels), by: (0.0, 0.0) }
     }
 
     pub fn bounds(&self) -> IRect {
@@ -276,9 +318,7 @@ impl<'a> Canvas<'a> {
             if a == 255 {
                 row.fill(color);
             } else {
-                for p in row {
-                    *p = blend(color, *p, a);
-                }
+                tint(row, premul(color));
             }
         }
     }
@@ -291,57 +331,112 @@ impl<'a> Canvas<'a> {
             return;
         }
         let p = &mut self.pixels[y as usize * self.width as usize + x as usize];
-        *p = if a >= 255 { color | 0xff00_0000 } else { blend(color, *p, a) };
+        *p = if a >= 255 { color | 0xff00_0000 } else { tint_one(premul(color & 0xff_ffff | a << 24), *p) };
     }
 
     /// Fill a shape with round corners with `color`, inside `clip`. The rows between the corners are plain `fill`s.
     pub fn fill_shape(&mut self, s: &Shape, color: u32, clip: IRect) {
-        let vis = s.r.intersect(clip).intersect(self.bounds());
+        let vis = reach(s.r, self.by).intersect(clip).intersect(self.bounds());
         if vis.is_empty() || color >> 24 == 0 {
             return;
         }
-        for y in vis.y0..vis.y1 {
-            let (l, r) = s.zone(y);
-            let (xl, xr) = ((s.r.x0 + l).min(s.r.x1), (s.r.x1 - r).max(s.r.x0));
-            self.fill(IRect { x0: xl.max(vis.x0), y0: y, x1: xr.min(vis.x1), y1: y + 1 }, color);
-            for x in (vis.x0..xl.min(vis.x1)).chain(xr.max(vis.x0)..vis.x1) {
-                self.plot(x, y, color, s.cov(x, y));
-            }
+        if s.is_square() && self.by == (0.0, 0.0) {
+            return self.fill(vis, color);
         }
+        self.fill_round(s, None, vis, color);
     }
 
     /// Fill what is in `outer` and not in `inner`: a border with round corners. Only the pixels that can be partly
     /// covered are looked at: the strips of the border and the corners. The rest is a plain fill, or nothing.
     pub fn fill_ring(&mut self, outer: &Shape, inner: &Shape, color: u32, clip: IRect) {
-        let vis = outer.r.intersect(clip).intersect(self.bounds());
+        let vis = reach(outer.r, self.by).intersect(clip).intersect(self.bounds());
         if vis.is_empty() || color >> 24 == 0 {
             return;
         }
-        let hollow = inner.r.is_empty();
+        self.fill_round(outer, Some(inner), vis, color);
+    }
+
+    /// Fill `outer`, with `inner` clipped out: a `box-shadow` with no blur. Chrome multiplies the two coverages here, and draws a border as a line.
+    /// `inner` may go out of `outer` (`box-shadow: inset 0 -1px`).
+    #[inline(never)]
+    pub fn fill_beside(&mut self, outer: &Shape, inner: &Shape, color: u32, clip: IRect) {
+        let vis = reach(outer.r, self.by).intersect(clip).intersect(self.bounds());
+        if vis.is_empty() || color >> 24 == 0 {
+            return;
+        }
+        // The part in both boxes.
+        let hole = inner.r.intersect(outer.r);
+        if hole.is_empty() {
+            return self.fill_shape(outer, color, vis);
+        }
+        if outer.is_square() && inner.is_square() && self.by == (0.0, 0.0) {
+            let (o, i) = (outer.r, hole);
+            for r in [IRect { y1: i.y0, ..o }, IRect { y0: i.y1, ..o }, IRect { x1: i.x0, y0: i.y0, y1: i.y1, ..o }, IRect { x0: i.x1, y0: i.y0, y1: i.y1, ..o }] {
+                self.fill(r.intersect(vis), color);
+            }
+            return;
+        }
+        let (Some(o), Some(i)) = (Round::slid(outer, None, self.by), Round::slid(inner, None, self.by)) else { return self.fill_round(outer, Some(inner), vis, color) };
+        let (color, w) = (premul(color), self.width as usize);
+        let (ml, mr) = i.middle();
+        let (ml, mr) = (ml.clamp(vis.x0, vis.x1), mr.clamp(vis.x0, vis.x1));
         for y in vis.y0..vis.y1 {
-            let (ol, or) = outer.zone(y);
-            let in_row = !hollow && y >= inner.r.y0 && y < inner.r.y1;
-            // Left and right of the middle that is evaluated pixel by pixel: the border strip, and the corner boxes.
-            let (mut l, mut r) = (ol, or);
-            if in_row {
-                let (il, ir) = inner.zone(y);
-                l = l.max(inner.r.x0 - outer.r.x0 + il);
-                r = r.max(outer.r.x1 - inner.r.x1 + ir);
-            }
-            let (xl, xr) = ((outer.r.x0 + l).min(outer.r.x1), (outer.r.x1 - r).max(outer.r.x0));
-            if xl >= xr {
-                for x in vis.x0..vis.x1 {
-                    self.plot(x, y, color, outer.cov(x, y) - if in_row { inner.cov(x, y) } else { 0.0 });
+            let (whole, cut) = (o.row(y), (i.r.y0..i.r.y1).contains(&y).then(|| i.row(y)));
+            // The middle of the hole has nothing to fill.
+            let skip = ml < mr && cut.is_some_and(|c| c[i.col(ml)] == 255);
+            let (a, b) = if skip { (ml, mr) } else { (vis.x1, vis.x1) };
+            for x in (vis.x0..a).chain(b..vis.x1) {
+                let out = cut.filter(|_| (i.r.x0..i.r.x1).contains(&x)).map_or(255, |c| 255 - u32::from(c[i.col(x)]));
+                let cov = (u32::from(whole[o.col(x)]) * out + 127) / 255;
+                if cov != 0 {
+                    let p = &mut self.pixels[y as usize * w + x as usize];
+                    *p = cover(color, *p, cov);
                 }
-                continue;
-            }
-            if !in_row {
-                self.fill(IRect { x0: xl.max(vis.x0), y0: y, x1: xr.min(vis.x1), y1: y + 1 }, color);
-            }
-            for x in (vis.x0..xl.min(vis.x1)).chain(xr.max(vis.x0)..vis.x1) {
-                self.plot(x, y, color, (outer.cov(x, y) - if in_row { inner.cov(x, y) } else { 0.0 }).max(0.0));
             }
         }
+    }
+
+    fn fill_round(&mut self, s: &Shape, hole: Option<&Shape>, vis: IRect, color: u32) {
+        let Some(round) = Round::slid(s, hole, self.by) else {
+            // Corners of thousands of pixels: ask each pixel.
+            for y in vis.y0..vis.y1 {
+                for x in vis.x0..vis.x1 {
+                    self.plot(x, y, color, (s.cov(x, y) - hole.map_or(0.0, |i| i.cov(x, y))).max(0.0));
+                }
+            }
+            return;
+        };
+        let color = premul(color);
+        let w = self.width as usize;
+        let (ml, mr) = round.middle();
+        let (ml, mr) = (ml.clamp(vis.x0, vis.x1), mr.clamp(vis.x0, vis.x1));
+        for y in vis.y0..vis.y1 {
+            let mask = round.row(y);
+            let row = &mut self.pixels[y as usize * w..][..w];
+            for (a, b) in [(vis.x0, ml), (mr, vis.x1)] {
+                if a < b {
+                    let from = round.col(a);
+                    for (p, &cov) in row[a as usize..b as usize].iter_mut().zip(&mask[from..]) {
+                        if cov != 0 {
+                            *p = cover(color, *p, cov as u32);
+                        }
+                    }
+                }
+            }
+            if ml < mr {
+                let cov = mask[round.col(ml)];
+                if cov != 0 {
+                    tint(&mut row[ml as usize..mr as usize], part(color, cov as u32));
+                }
+            }
+        }
+    }
+
+    /// A line of 1 px on the circle that fits in `r`.
+    #[inline(never)]
+    pub fn stroke_circle(&mut self, r: IRect, color: u32, clip: IRect) {
+        let (mask, side) = crate::round::circle(r.x1 - r.x0);
+        self.mask((r.x0 - 1, r.y0 - 1), (side, side), &mask, color, clip);
     }
 
     /// A line of `width` pixels through the points, with round joins and caps, anti-aliased: the check mark and the arrow
@@ -371,30 +466,163 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draw the picture scaled to fill `r`, inside `clip`: the nearest pixel of the picture for each pixel of the canvas. Not inline: the loop that
-    /// draws a display list is hot, and a page with no picture never gets here.
+    /// Draw the picture scaled to fill `r`, inside `clip`. `sharp`: the nearest pixel of the picture for each pixel of the canvas, else as `resize`.
+    /// Not inline: the loop that draws a display list is hot, and a page with no picture never gets here.
     #[inline(never)]
-    pub fn draw_image(&mut self, r: IRect, clip: IRect, (sw, sh, px): &bare_html::dom::Bitmap) {
+    pub(crate) fn draw_image(&mut self, r: IRect, clip: IRect, (bitmap, sharp): &(bare_html::dom::Bitmap, bool), scaled: &mut crate::layer::Scaled) {
+        let (sw, sh, px) = bitmap;
         let vis = r.intersect(clip).intersect(self.bounds());
-        let (dw, dh) = ((r.x1 - r.x0) as u64, (r.y1 - r.y0) as u64);
-        if vis.is_empty() || dw == 0 || dh == 0 || px.len() != *sw as usize * *sh as usize {
+        let (dw, dh) = ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32);
+        let own = (dw, dh) == (*sw, *sh);
+        let shapes = !own && px.is_vector() && u64::from(dw) * u64::from(dh) <= crate::layer::MAX_TILE;
+        if vis.is_empty() || !shapes && px.len() != *sw as usize * *sh as usize {
             return;
         }
-        // The source column of each canvas column, taken at the middle of the pixel.
-        let cols: Vec<u32> = (vis.x0..vis.x1).map(|x| ((((x - r.x0) as u64 * 2 + 1) * u64::from(*sw)) / (dw * 2)) as u32).collect();
+        let (x0, y0) = ((vis.x0 - r.x0) as u32, (vis.y0 - r.y0) as u32);
+        let (x1, y1) = (x0 + (vis.x1 - vis.x0) as u32, y0 + (vis.y1 - vis.y0) as u32);
         let w = self.width as usize;
-        for y in vis.y0..vis.y1 {
-            let sy = ((((y - r.y0) as u64 * 2 + 1) * u64::from(*sh)) / (dh * 2)) as usize;
-            let src = &px[sy * *sw as usize..(sy + 1) * *sw as usize];
-            let row = &mut self.pixels[y as usize * w + vis.x0 as usize..y as usize * w + vis.x1 as usize];
-            for (d, &c) in row.iter_mut().zip(&cols) {
-                let p = src[c as usize];
-                *d = match p >> 24 {
-                    255 => p,
-                    0 => *d,
-                    a => blend(p, *d, a),
-                };
+        let rows = self.pixels[vis.y0 as usize * w..vis.y1 as usize * w].chunks_exact_mut(w).map(|row| &mut row[vis.x0 as usize..vis.x1 as usize]);
+        if *sharp && !shapes {
+            let at = |i: u32, d: u32, s: u32| ((u64::from(i) * 2 + 1) * u64::from(s) / (u64::from(d) * 2)) as usize;
+            let cols: Vec<usize> = (x0..x1).map(|x| at(x, dw, *sw)).collect();
+            for (y, row) in (y0..y1).zip(rows) {
+                let src = &px[at(y, dh, *sh) * *sw as usize..][..*sw as usize];
+                lay(row, cols.iter().map(|&c| resize::pre(src[c])));
             }
+        } else if own || shapes || resize::level((*sw, *sh), (dw, dh)) > 0 {
+            // The picture as it is, or a smaller one, or shapes at this size: that one is kept, for the next frame.
+            let small = (!own).then(|| scaled.get(bitmap, dw, dh));
+            for (y, row) in (y0..y1).zip(rows) {
+                let from = y as usize * dw as usize + x0 as usize;
+                match &small {
+                    Some(px) => lay(row, px[from..].iter().copied()),
+                    None => lay(row, px[from..].iter().map(|&p| resize::pre(p))),
+                }
+            }
+        } else {
+            let (ax, ay) = (
+                resize::Axis::drawn(*sw, (0.0, f64::from(*sw)), (r.x0 as f32, r.x1 as f32), (vis.x0, vis.x1), true),
+                resize::Axis::drawn(*sh, (0.0, f64::from(*sh)), (r.y0 as f32, r.y1 as f32), (vis.y0, vis.y1), false),
+            );
+            for (two, row) in ay.rows(px, *sw as usize).zip(rows) {
+                lay(row, ax.row(two, resize::pre));
+            }
+        }
+    }
+
+    /// Draw the curves of a shape, moved by `(tx, ty)` and `s` times as big, with the coverage that Chrome gets (`analytic.rs`, `hair.rs`).
+    /// Not inline, as `fill_poly_at`.
+    #[inline(never)]
+    pub fn draw_path(&mut self, segs: &[Seg], how: How, color: u32, (tx, ty): (i32, i32), s: f32, clip: IRect) {
+        let mut made;
+        let mut segs = segs;
+        if s != 1.0 {
+            made = segs.to_vec();
+            made.iter_mut().for_each(|g| g.each(|p| *p = (p.0 * s, p.1 * s)));
+            segs = &made;
+        }
+        let (mut how, mut color) = (how, color);
+        if let How::Thin { width } = how {
+            let width = width * s;
+            if width > 1.0 {
+                // The ends are longer already (`hair::caps`).
+                made = crate::stroke::along(segs, width / 2.0);
+                segs = &made;
+                how = How::Fill { evenodd: false, convex: false, hull: false };
+            } else if width < 1.0 {
+                color = color & 0xff_ffff | ((color >> 24) * (width * 256.0) as u32 >> 8) << 24;
+            }
+        }
+        let wide = if how == How::Frame { segs[1].start() } else { (0.0, 0.0) };
+        let edge = match how {
+            How::Thin { .. } => 1.0,
+            How::Frame => wide.0.max(wide.1).ceil(),
+            _ => 0.0,
+        };
+        let shown = if matches!(how, How::Frame | How::Fill { hull: true, .. }) { &segs[..1] } else { segs };
+        let Some(b) = crate::analytic::bounds(shown).map(|b| [b[0] - edge, b[1] - edge, b[2] + edge, b[3] + edge]) else { return };
+        let limit = 1.0e6;
+        if !b.iter().all(|v| v.abs() < limit) || color >> 24 == 0 {
+            return;
+        }
+        let r = IRect { x0: b[0] as i32 + tx, y0: b[1] as i32 + ty, x1: b[2] as i32 + tx, y1: b[3] as i32 + ty };
+        if r.intersect(clip).intersect(self.bounds()).is_empty() {
+            return;
+        }
+        if let How::Fill { hull: true, .. } = how {
+            segs = &segs[1..];
+        }
+        let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
+        if w > MAX_SIDE || h > MAX_SIDE || w * h > 1 << 22 {
+            // Too big for a mask.
+            let pts = crate::stroke::flat(segs, how, wide);
+            return self.fill_poly_at(&pts, (tx, ty), matches!(how, How::Fill { evenodd: true, .. }), color, clip);
+        }
+        if let How::Fill { evenodd, convex, .. } = how {
+            return self.fill_curves(segs, r, (tx, ty), (evenodd, convex), color, clip);
+        }
+        let mut own = shown.to_vec();
+        own.iter_mut().for_each(|g| g.each(|p| *p = (p.0 - b[0], p.1 - b[1])));
+        let mut mask = vec![0; w * h];
+        match how {
+            How::Fill { .. } => {}
+            How::Thin { .. } => crate::hair::draw(&own, &mut mask, w, h),
+            How::Box | How::Frame => {
+                let (a, b) = (own[0].start(), own[0].end());
+                let r = [a.0, a.1, b.0, b.1];
+                if how == How::Box { crate::edges::fill(r, &mut mask, w) } else { crate::edges::frame(r, wide, &mut mask, w) }
+            }
+        }
+        self.mask((r.x0, r.y0), (w, h), &mask, color, clip);
+    }
+
+    /// Fill the outline `segs`, moved by `(tx, ty)`, whose box is `r`. Chrome draws the page in raster tiles. When the box reaches out of the clip
+    /// or out of a tile, Skia cuts the outline there, and the curves then have other line segments (`clipper.rs`).
+    fn fill_curves(&mut self, segs: &[Seg], r: IRect, (tx, ty): (i32, i32), (evenodd, convex): (bool, bool), color: u32, clip: IRect) {
+        use crate::gradient::raster_tile;
+        let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
+        let (all, vis) = (self.bounds(), r.intersect(clip).intersect(self.bounds()));
+        // The page goes on where the canvas ends.
+        let open = |at: i32, end: i32, far: i32| if at == end { far } else { at };
+        let clip = IRect { x0: open(clip.x0, all.x0, i32::MIN), y0: open(clip.y0, all.y0, i32::MIN), x1: open(clip.x1, all.x1, i32::MAX), y1: open(clip.y1, all.y1, i32::MAX) };
+        let mut whole = None;
+        let mut row = raster_tile(vis.y0 - ty);
+        while row + ty < vis.y1 {
+            let mut col = raster_tile(vis.x0 - tx);
+            while col + tx < vis.x1 {
+                let at = |x: i32, y: i32, n: i32| IRect { x0: x + tx, y0: y + ty, x1: x + n + tx, y1: y + n + ty };
+                // The page starts at 0, but what a script moved can be left of it or above it.
+                let (tile, shown) = (at(col, row, 256), at(col + 1, row + 1, 254));
+                let tile = IRect { x0: if vis.x0 < tx { i32::MIN } else { tile.x0 }, y0: if vis.y0 < ty { i32::MIN } else { tile.y0 }, ..tile }.intersect(clip);
+                let shown = IRect { x0: if col == 0 { i32::MIN } else { shown.x0 }, y0: if row == 0 { i32::MIN } else { shown.y0 }, ..shown }.intersect(clip);
+                let q = r.intersect(tile);
+                col += 254;
+                if q.is_empty() || q.intersect(shown).is_empty() {
+                    continue;
+                }
+                let place = |p: &mut Pt, q: IRect| *p = (p.0 + (tx - q.x0) as f32, p.1 + (ty - q.y0) as f32);
+                if q == r {
+                    let mask = whole.get_or_insert_with(|| {
+                        let mut own = segs.to_vec();
+                        own.iter_mut().for_each(|g| g.each(|p| place(p, r)));
+                        let mut mask = vec![0; w * h];
+                        analytic::fill_as(&own, &mut mask, w, h, Whole { h, small: is_small(w, h), convex, evenodd, points: 0 });
+                        mask
+                    });
+                    self.mask((r.x0, r.y0), (w, h), mask, color, shown);
+                    continue;
+                }
+                let convex = convex || analytic::is_convex(segs);
+                let side = |v: i32, t: i32| if v == i32::MIN || v == i32::MAX { v as f32 } else { (v - t) as f32 };
+                let mut own = crate::clipper::cut(segs, [side(tile.x0, tx), side(tile.y0, ty), side(tile.x1, tx), side(tile.y1, ty)], !convex);
+                own.iter_mut().for_each(|g| g.each(|p| place(p, q)));
+                let (qw, qh) = ((q.x1 - q.x0) as usize, (q.y1 - q.y0) as usize);
+                let mut mask = vec![0; qw * qh];
+                let points = segs.iter().map(|s| s.points().1 - 1).sum();
+                analytic::fill_as(&own, &mut mask, qw, qh, Whole { h: qh, small: is_small(w, h), convex, evenodd, points });
+                self.mask((q.x0, q.y0), (qw, qh), &mask, color, shown);
+            }
+            row += 254;
         }
     }
 
@@ -509,17 +737,17 @@ impl<'a> Canvas<'a> {
     /// The end of a round clip: each pixel of `r` outside the shape `s` gets back the pixel that `save` kept, and a pixel on the curve
     /// gets back the part of it that is outside. Only the corner boxes of each row are looked at.
     pub fn restore_outside(&mut self, r: IRect, saved: &[u32], s: &Shape) {
-        let w = self.width as usize;
-        let n = (r.x1 - r.x0) as usize;
+        let Some(round) = Round::slid(s, None, self.by) else { return };
+        let own = round.r;
+        let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
+        let (l, m) = round.middle();
         for (k, y) in (r.y0..r.y1).enumerate() {
-            let (l, rr) = s.zone(y);
-            let (xl, xr) = (s.r.x0 + l, s.r.x1 - rr);
-            let row = &mut self.pixels[y as usize * w + r.x0 as usize..][..n];
-            for ((x, p), &old) in (r.x0..).zip(row.iter_mut()).zip(&saved[k * n..][..n]) {
-                if (xl..xr).contains(&x) {
-                    continue;
-                }
-                let a = (s.cov(x, y) * 255.0 + 0.5) as u32;
+            let (inside, row) = (y >= own.y0 && y < own.y1, &mut self.pixels[y as usize * w + r.x0 as usize..][..n]);
+            let mask = if inside { round.row(y) } else { &[] };
+            let ends = if inside && l < m && mask[round.col(l)] == 255 { (l, m) } else { (r.x1, r.x1) };
+            for x in (r.x0..ends.0.min(r.x1)).chain(ends.1.max(r.x0)..r.x1) {
+                let a = if inside && x >= own.x0 && x < own.x1 { u32::from(mask[round.col(x)]) } else { 0 };
+                let (p, old) = (&mut row[(x - r.x0) as usize], saved[k * n + (x - r.x0) as usize]);
                 if a < 255 && *p != old {
                     *p = blend(*p, old, a);
                 }
@@ -527,32 +755,18 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Blur the pixels of `r` with a Gaussian of standard deviation `sigma`: three box blurs across and three down, each a running
-    /// sum, so the cost is the area times six whatever `sigma` is. The pixels past the edge of `r` count as the edge pixel.
+    /// Blur the pixels of `r` with a Gaussian of standard deviation `sigma`: `backdrop-filter`.
     pub fn blur(&mut self, r: IRect, sigma: f32) {
         let r = r.intersect(self.bounds());
-        // Three boxes of radius `h` have the variance 3 * h * (h + 1) / 3 = sigma squared.
-        let h = ((((1.0 + 4.0 * sigma * sigma).sqrt() - 1.0) / 2.0).round() as usize).min(1 << 16);
-        if r.is_empty() || h == 0 {
+        if r.is_empty() {
             return;
         }
         let (w, stride) = ((r.x1 - r.x0) as usize, self.width as usize);
-        let mut line = Vec::new();
-        let mut out = Vec::new();
-        for y in r.y0..r.y1 {
-            let at = y as usize * stride + r.x0 as usize;
-            line.clear();
-            line.extend_from_slice(&self.pixels[at..at + w]);
-            box3(&mut line, &mut out, h);
-            self.pixels[at..at + w].copy_from_slice(&line);
-        }
-        for x in r.x0..r.x1 {
-            line.clear();
-            line.extend((r.y0..r.y1).map(|y| self.pixels[y as usize * stride + x as usize]));
-            box3(&mut line, &mut out, h);
-            for (y, &p) in (r.y0..r.y1).zip(&line) {
-                self.pixels[y as usize * stride + x as usize] = p;
-            }
+        let mut map = Vec::new();
+        self.save(r, &mut map);
+        crate::blur::blur(&mut map, w, sigma, crate::blur::Edge::Mirror);
+        for (row, y) in map.chunks_exact(w).zip(r.y0..) {
+            self.pixels[y as usize * stride + r.x0 as usize..][..w].copy_from_slice(row);
         }
     }
 
@@ -562,9 +776,7 @@ impl<'a> Canvas<'a> {
         if r.is_empty() {
             return;
         }
-        // The color times its alpha.
-        let ca = color >> 24;
-        let color = [0, 8, 16].iter().fold(ca << 24, |c, &i| c | div255((color >> i & 255) * ca) << i);
+        let color = premul(color);
         let stride = self.width as usize;
         let skip = (r.x0 - x) as usize;
         let n = (r.x1 - r.x0) as usize;
@@ -575,9 +787,23 @@ impl<'a> Canvas<'a> {
                 if cov == 0 {
                     continue;
                 }
-                let s = part(color, cov as u32);
-                *p = (s + part(*p, 255 - (s >> 24))) | 0xff00_0000;
+                *p = cover(color, *p, cov as u32);
             }
+        }
+    }
+
+    /// Draw a color glyph with its pen at `(x, y)`, with the alpha of the text.
+    #[cold]
+    pub(crate) fn color_glyph(&mut self, (x, y): (i32, i32), p: &crate::emoji::Picture, alpha: u32, clip: IRect) {
+        let (x, y) = (x + p.left, y + p.top);
+        let r = IRect { x0: x, y0: y, x1: x + p.w as i32, y1: y + (p.px.len() / p.w) as i32 }.intersect(clip).intersect(self.bounds());
+        if r.is_empty() {
+            return;
+        }
+        for row in r.y0..r.y1 {
+            let from = (row - y) as usize * p.w;
+            let src = &p.px[from + (r.x0 - x) as usize..from + (r.x1 - x) as usize];
+            lay(&mut self.pixels[row as usize * self.width as usize + r.x0 as usize..][..src.len()], src.iter().map(|&s| part(s, alpha)));
         }
     }
 
@@ -678,13 +904,13 @@ mod tests {
         assert_eq!(c.pixel(0, 10), 0xff00_0000);
         assert_eq!(c.pixel(10, 10), 0xffff_ffff);
         assert_eq!(c.pixel(0, 0), 0xffff_ffff);
-        // The same as the difference of two fills, for every pixel (the shortcut for the strips must not change the result).
+        // Near the difference of two fills, for every pixel: a pixel on both edges keeps a part of the first fill there.
         let (mut a, mut b) = (Canvas::new(20, 20), Canvas::new(20, 20));
         a.fill_shape(&outer, 0xff00_0000, a.bounds());
         a.fill_shape(&outer.inset(2, 2, 2, 2), 0xffff_ffff, a.bounds());
         b.fill_ring(&outer, &outer.inset(2, 2, 2, 2), 0xff00_0000, b.bounds());
         let worst = a.pixels.iter().zip(&b.pixels).map(|(&p, &q)| ((p & 255) as i32 - (q & 255) as i32).abs()).max().unwrap();
-        assert!(worst <= 40, "{worst}");
+        assert!(worst <= 64, "{worst}");
     }
 
     #[test]

@@ -36,6 +36,19 @@ pub fn connect(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
+/// Call it after a request is sent: acknowledge the first packet of the reply at once. Linux else waits 40 ms for data to send with the
+/// acknowledgement. A server that keeps the connection, writes the head and the body apart and has Nagle on (`python3 -m http.server -p HTTP/1.1`)
+/// holds the body until that acknowledgement. The kernel drops the setting at the next exchange, so each request sets it again.
+pub(crate) fn quick_ack(stream: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        // It only makes a reply faster: a failure changes nothing.
+        let _ = std::os::linux::net::TcpStreamExt::set_quickack(stream, true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
+}
+
 fn read_timeout() -> Duration {
     static LIMIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| std::env::var("BARE_NET_READ_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()).map_or(READ_TIMEOUT, Duration::from_millis))

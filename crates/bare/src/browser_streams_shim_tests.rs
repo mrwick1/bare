@@ -9,11 +9,11 @@ use crate::eng_new::NewFault as Error;
 use crate::js_limits::{EvalLimits, LimitKind};
 use crate::js_limits::HeapLimits;
 
-fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap()
 }
 
-fn mk() -> Browser {
+pub(crate) fn mk() -> Browser {
     Browser::new(tree::parse("<body></body>"), BrowserLimits::default(), EvalLimits { max_steps: 20_000_000, ..Default::default() }, HeapLimits::default()).expect("browser")
 }
 
@@ -29,7 +29,7 @@ fn js(b: &mut Browser, src: &str) -> String {
 }
 
 /// Run a script, then the microtasks. Gives `out.join('|')`.
-fn go(b: &mut Browser, src: &str) -> String {
+pub(crate) fn go(b: &mut Browser, src: &str) -> String {
     let r = js(b, src);
     assert!(!r.starts_with("throw") && !r.starts_with("limit") && !r.starts_with("unsupported"), "{r}");
     b.drain().unwrap();
