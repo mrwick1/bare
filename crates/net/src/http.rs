@@ -69,6 +69,10 @@ mod quick_ack_tests;
 #[path = "http_cache_clear_tests.rs"]
 mod cache_clear_tests;
 
+#[cfg(test)]
+#[path = "http_fetch_cache_tests.rs"]
+mod fetch_cache_tests;
+
 const MAX_CACHE: usize = 64 * 1024 * 1024;
 // The cache holds 64 MB at most. When it is full, we empty it.
 
@@ -79,6 +83,12 @@ const MAX_REDIRECTS: usize = 20;
 // We follow at most 20 redirects. Chrome and Firefox use 20 too. Without a limit,
 // two pages that point at each other would send us around forever.
 
+/// How many times a request runs again when the server did not start it, at most. The first retry is always made. A later one is made only
+/// when the connection that refused had handled streams (`h2::Unprocessed::progress`): then each retry runs on a new connection that
+/// serves at least the first stream. A server that refuses everything costs a request two tries, and one that handles a stream for each
+/// connection costs at most this many.
+const MAX_UNPROCESSED_RETRIES: usize = 5;
+
 /// An open connection that waits for a next request, and the time it became idle.
 type IdleConnection = (Stream, Instant);
 
@@ -87,7 +97,7 @@ type IdleConnection = (Stream, Instant);
 // The port and route share one hash input: bit 16 identifies the proxy route.
 // BARE_PROXY is fixed process-wide, so there is only one proxy route. Rotation
 // must key both pools by proxy endpoint AND credentials.
-type Server = (Scheme, String, u32);
+pub(crate) type Server = (Scheme, String, u32);
 
 /// The idle connections of a client, by server, the last one that went idle at the end. A `Body` that is read to the end gives its
 /// connection back to it. A server keeps at most `MAX_IDLE_PER_SERVER`: the number of connections that one page uses at once.
@@ -339,6 +349,46 @@ impl Plan<'_> {
     fn cacheable(&self) -> bool {
         self.method == Method::Get && self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || n.eq_ignore_ascii_case("referer"))
     }
+}
+
+impl Plan<'_> {
+    /// A GET of `fetch` or XHR may use the cache with the headers of its author, unless a header changes what the reply means: credentials,
+    /// a range, a condition or a cache directive of the request. The reply is then asked for on the wire and not stored. A reply that
+    /// depends on another header says so with `Vary`, and `vary_ok` keeps such a reply out of the cache.
+    fn cacheable_api(&self) -> bool {
+        // By length first: a name of any other length is none of them, and most names are.
+        let own = |n: &str| {
+            let is = |s: &str| n.eq_ignore_ascii_case(s);
+            match n.len() {
+                5 => is("range"),
+                6 => is("pragma") || is("cookie") || is("origin"),
+                8 => is("if-match") || is("if-range"),
+                13 => is("authorization") || is("if-none-match") || is("cache-control"),
+                17 => is("if-modified-since"),
+                19 => is("proxy-authorization") || is("if-unmodified-since"),
+                _ => false,
+            }
+        };
+        self.cookies.on && self.method == Method::Get && !self.headers.iter().any(|(n, _)| own(n))
+    }
+}
+
+/// The `cache` option of `fetch` (Fetch standard, "cache mode").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheMode {
+    /// A fresh stored reply answers. Else the network.
+    #[default]
+    Default,
+    /// The network, and nothing is stored.
+    NoStore,
+    /// The network, and the reply replaces the stored one.
+    Reload,
+    /// The network, also when a reply is fresh. The reply is stored. (The standard asks with the validators of the stored reply; this client sends the request whole.)
+    NoCache,
+    /// A fresh stored reply answers, as in `Default`. This client does not use a stale reply.
+    ForceCache,
+    /// A fresh stored reply answers. Else an error: the network is never used.
+    OnlyIfCached,
 }
 
 /// Headers that frame the message or belong to one connection. The client writes them, so a caller must not.
@@ -677,9 +727,45 @@ impl Client {
     /// `send_once`, but a reply that `stream` picks comes back with its body still on the connection, for the caller to read as it
     /// comes (a `text/event-stream` reply of `fetch` never ends).
     pub fn send_once_or_stream(&mut self, req: &Request, max_body: usize, stream: impl FnOnce(&Response) -> bool) -> Result<(Arc<Response>, Option<Body>), Error> {
+        self.send_once_mode(req, max_body, stream, CacheMode::NoStore)
+    }
+
+    /// `send_once_or_stream` with the cache of `fetch` and XHR (`CacheMode`). Only a GET with credentials, and with no header that
+    /// changes what the reply means (`Plan::cacheable_api`), reads or writes the cache; another request is sent as it is. Only a 200 is
+    /// stored, as for scripts, and only after its whole body arrived: a cut body stores nothing. A request that a rule matches never
+    /// uses the cache. A reply that `stream` picks is not stored. The caller checks CORS: a request with an `Origin` never comes here.
+    pub fn send_once_mode(&mut self, req: &Request, max_body: usize, stream: impl FnOnce(&Response) -> bool, mode: CacheMode) -> Result<(Arc<Response>, Option<Body>), Error> {
         check_request(req)?;
         let plan = Plan { cookies: req.cookies, method: req.method, headers: Cow::Borrowed(req.headers), body: req.body, ident: self.identity.clone() };
-        let (mut response, mut body, _) = self.start(req.url, &plan, "")?;
+        let cached = mode != CacheMode::NoStore && plan.cacheable_api() && !self.routed(req.url, &plan);
+        // Only the memory tier is read: the disk tier holds `public` replies of an anonymous request, and a read of it costs a file
+        // open for each reply that is not stored. The key is made when the cache holds a reply or when one is stored.
+        let (mut key, mut known) = (None, mode == CacheMode::Reload);
+        if cached && mode != CacheMode::Reload {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let found = (!cache.map.is_empty()).then(|| {
+                let k = cache_key(req.url);
+                let f = cache.map.get(&k).map(|c| self.memory_reply(c));
+                key = Some(k);
+                f
+            }).flatten();
+            drop(cache);
+            known = found.is_some();
+            // A stale reply, and any reply for `no-cache`, are not asked about: the request goes out whole, so that the reply shows
+            // what the server said, and the page sees the status of the server.
+            if let Some(Lookup::Fresh(r)) = found
+                && mode != CacheMode::NoCache
+                && r.body.len() <= max_body
+            {
+                self.check_embedder_response(req.url, &plan, &r)?;
+                self.note_hit(req.url, &plan, &r);
+                return Ok((r, None));
+            }
+        }
+        if mode == CacheMode::OnlyIfCached {
+            return Err("only-if-cached: no stored reply".into());
+        }
+        let (mut response, mut body, anonymous) = self.start(req.url, &plan, "")?;
         self.check_embedder_response(req.url, &plan, &response)?;
         if stream(&response) {
             return Ok((Arc::new(response), Some(body)));
@@ -701,7 +787,44 @@ impl Client {
             return Err("the reply is too big".into());
         }
         response.body = bytes;
-        Ok((Arc::new(response), None))
+        let response = Arc::new(response);
+        if cached {
+            match freshness(&response) {
+                Some(fresh_for) if response.status == 200 && vary_ok(&response) && (!fresh_for.is_zero() || has_validator(&response)) => {
+                    self.store(key.unwrap_or_else(|| cache_key(req.url)), response.clone(), fresh_for, anonymous);
+                }
+                // A reply that is not stored replaces the stored one. With nothing stored, there is nothing to remove (and no disk call).
+                _ if known => self.forget(&key.unwrap_or_else(|| cache_key(req.url))),
+                _ => {}
+            }
+        }
+        Ok((response, None))
+    }
+
+    /// A reply that the cache gave is a request for the agent, as one from the server: a timing record (`network` list, no times, marked
+    /// `cached`), a completion (`expect request`) and the body for the capture. The status is the one that the page sees.
+    fn note_hit(&self, url: &Url, plan: &Plan, response: &Response) {
+        let shown = || format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path);
+        trace::forget_last();
+        if let Some(mut rec) = trace::begin(self.log.as_ref(), shown) {
+            (rec.status, rec.bytes, rec.cached) = (response.status, response.body.len() as u64, true);
+            trace::push(*rec);
+        }
+        if let Some(feed) = &self.completions {
+            let initiated = self.queued_at.unwrap_or_else(Instant::now);
+            feed.lock().unwrap_or_else(|e| e.into_inner()).push_back(Completion { initiated, method: plan.method, url: url.to_string(), status: response.status });
+        }
+        if let Some(capture) = self.capture.as_ref().filter(|c| c.on())
+            && let Some(max) = capture.wants(&shown())
+        {
+            let id = match trace::last_id() {
+                0 => trace::alloc_id(),
+                id => id,
+            };
+            let n = response.body.len().min(max);
+            let part = capture::Part { bytes: response.body[..n].to_vec(), total: response.body.len() as u64, ended: true, content_type: response.header("content-type").unwrap_or_default().to_string() };
+            capture.put(id, plan.method.as_str(), response.status, capture::Side::Response, part);
+        }
     }
 
     /// Send one checked request without cache or redirects. The caller reads the body and checks each redirect.
@@ -945,16 +1068,22 @@ impl Client {
     /// Send a request and read the status and the headers. The body is not read: the `Body` reads it from the
     /// connection when the caller asks. Reuse an idle connection when there is one.
     /// A new connection, and a session of its own when the server chose `h2`: the session goes in the map for the next request.
-    /// The gate lets only `parallel::MAX_CONNECTING` connections open at once. A request that waited at the gate looks again for a session,
-    /// because one that was dialed meanwhile serves it: this is why a page of 40 assets opens one connection, not six.
+    /// The gate lets only `parallel::MAX_CONNECTING` connections open at once to one server. Another server does not wait for it, so a host
+    /// that never answers holds only its own slots. A request that waited at the gate looks again for a session, because one that was
+    /// dialed meanwhile serves it: this is why a page of 40 assets opens one connection, not six. The first set-up to a new https server runs
+    /// alone (`Gate`, `lone`), so a server that chooses `h2` gets one connection and not two. A server that kept an HTTP/1.1 connection is known: its
+    /// set-ups run two at a time.
+    /// With a proxy, the server is the target of the tunnel, and `open` also gates the proxy itself while it sets up the TCP connection.
     fn dial(&self, url: &Url, server: &Server, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>) -> Result<Dialed, Error> {
-        let _inside = self.workers.connecting.enter();
+        // A server that kept an HTTP/1.1 connection (its key is in `idle`) is known to speak no `h2`: two set-ups at once there.
+        let lone = url.scheme == Scheme::Https && !self.idle.lock().unwrap().contains_key(server);
+        let _inside = self.workers.connecting.enter(server, lone);
         if url.scheme == Scheme::Https
             && let Some(conn) = self.sessions.lock().unwrap().get(server).filter(|c| c.usable())
         {
             return Ok(Dialed::H2(conn.clone()));
         }
-        Ok(match open(url, &self.roots, proxy, rec, false)? {
+        Ok(match open(url, &self.roots, proxy, rec, false, Some(&self.workers.connecting))? {
             Stream::Tls(tls) if tls.alpn_h2() => {
                 let conn = h2::Conn::start(*tls)?;
                 let mut sessions = self.sessions.lock().unwrap();
@@ -1037,14 +1166,19 @@ impl Client {
             },
             Some(Some(entry)) => self.replayed(entry, url, plan, 0),
             Some(None) if !tape.as_ref().is_some_and(|t| t.writes()) => Err(format!("replay: no recorded reply for {}", Self::label(url, plan)).into()),
-            _ => match self.attempt(url, plan, conditions) {
-                // The server did not start the request (`GOAWAY`, a refused stream): any method may run again, once, on a new connection.
-                Err(e) if e.is::<h2::Unprocessed>() => {
+            _ => {
+                let mut result = self.attempt(url, plan, conditions);
+                // The server did not start the request (`GOAWAY`, a refused stream): any method may run again on a new connection (a session
+                // that said `GOAWAY` is never used: `usable`). Requests share one connection, so a server that closes a few in a row hits the
+                // same request more than once: see `MAX_UNPROCESSED_RETRIES`.
+                let mut tries = 0;
+                while tries < MAX_UNPROCESSED_RETRIES && matches!(&result, Err(e) if e.downcast_ref::<h2::Unprocessed>().is_some_and(|u| tries == 0 || u.progress)) {
+                    tries += 1;
                     retried = true;
-                    self.attempt(url, plan, conditions)
+                    result = self.attempt(url, plan, conditions);
                 }
-                result => result,
-            },
+                result
+            }
         };
         let (mut response, mut body) = match result {
             Ok(ok) => ok,
@@ -1231,7 +1365,7 @@ impl Client {
         }
         let plan = Plan { cookies: Cookies::default(), method: Method::Get, headers: Cow::Borrowed(headers), body: &[], ident: self.identity.clone() };
         let cookie = self.cookie_line(url, &plan).map(|line| format!("Cookie: {line}\r\n")).unwrap_or_default();
-        let mut stream = open(url, &self.roots, proxy, &mut None, true)?;
+        let mut stream = open(url, &self.roots, proxy, &mut None, true, None)?;
         let (head, rest) = send(&mut stream, url, &plan, &cookie)?;
         self.store_cookies(url, &plan, &head.response);
         Ok((stream, head.response, rest))
@@ -1417,7 +1551,10 @@ pub struct Streamed {
 /// `https`: TCP, then a TLS 1.3 handshake with the host name checked against `roots` (loaded from the OS on first use).
 /// The handshake runs under the read and write time limits that `tcp::connect` sets.
 /// `h1`: offer only HTTP/1.1 in ALPN (a WebSocket, `ws.rs`).
-fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>, h1: bool) -> Result<Stream, Error> {
+/// `burst`: with a proxy, every connection goes to the proxy, which sees the burst of SYN packets. The proxy gets its own slots in this gate
+/// while DNS and TCP run. They go back before the tunnel and TLS: a target that never answers must not hold them.
+fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: Option<&'static Proxy>, rec: &mut Option<Box<trace::Rec>>, h1: bool, burst: Option<&parallel::Gate>) -> Result<Stream, Error> {
+    let at_proxy = proxy.zip(burst).map(|(p, gate)| gate.enter(&(Scheme::Http, p.host.clone(), u32::from(p.port) | (1 << 17)), false));
     let dns_observe = bare_observe::process::span("network", "dns");
     let mut clock = trace::Clock::new();
     let (host, port) = proxy.map_or((url.host.as_str(), url.port), |p| (p.host.as_str(), p.port));
@@ -1435,6 +1572,7 @@ fn open(url: &Url, roots: &OnceLock<Result<(TrustStore, bool), String>>, proxy: 
         r.tcp = clock.lap();
     }
     drop(tcp_observe);
+    drop(at_proxy);
     if url.scheme == Scheme::Http {
         return Ok(match proxy { Some(p) => Stream::ProxyTcp(Box::new((tcp, p))), None => Stream::Tcp(tcp) });
     }

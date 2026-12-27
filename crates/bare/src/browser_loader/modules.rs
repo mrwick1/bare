@@ -326,7 +326,7 @@ fn copy(u: &Url) -> Url {
 impl<E: Eng> Run<'_, E> {
     /// The base URL of the document: where an inline module and `import()` in a classic script resolve from.
     pub(super) fn doc_base(&self) -> Option<Url> {
-        self.dom.scripts.base.borrow().as_deref().and_then(|b| Url::parse(b).ok())
+        crate::browser_elements::base(&self.dom).map(|b| b.u)
     }
 
     /// Read the import maps of the document, once, at the first resolution.

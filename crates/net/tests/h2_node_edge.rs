@@ -234,6 +234,25 @@ fn goaway_with_a_last_stream_id_runs_the_later_streams_on_a_new_connection() {
     assert!(conns >= 2, "{conns}");
 }
 
+/// All the requests are on one connection, and `/goaway` itself runs again on the next one: some requests see more than one GOAWAY.
+#[test]
+fn requests_that_see_several_goaways_in_a_row_still_end() {
+    let Some((node, mut client)) = start("{}") else { return };
+    assert_eq!(client.get(&url(&node, "/plain?n=1")).unwrap().status, 200);
+    let workers = client.fork();
+    let slow: Vec<_> = (0..3)
+        .map(|i| {
+            let u = url(&node, &format!("/slow?ms=400&n={}", 100 + i));
+            workers.spawn(move |c| c.get(&u).map(|r| (r.status, r.body.len())).map_err(|e| e.to_string()))
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(client.get(&url(&node, "/goaway?last=1")).unwrap().status, 200);
+    for (i, t) in slow.into_iter().enumerate() {
+        assert_eq!(t.wait().unwrap(), Ok((200, 100 + i)), "request {i}");
+    }
+}
+
 #[test]
 fn a_goaway_for_every_stream_after_this_one_moves_the_session() {
     let Some((node, mut client)) = start("{}") else { return };
