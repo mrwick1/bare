@@ -31,7 +31,7 @@ Not changed: the settle rule of pages with no children, the virtual clock, the o
 
 ## Measurements
 
-Machine: archMachine, quiet (`build-queue alone`). Binaries: `bare-mcp` of `36c58101` (before) and of this commit (after), same flags. Page and scripts: `~/.cache/10wh/fix/message-wake/`. Each cell is 6 runs (4 at `CPUQuota=25%`), wall time of an `eval` that waits on the chain, capped at 4 s. "stalled" is a run that did not finish in the cap.
+Machine: archMachine (Ryzen 9 5900HX), quiet (`build-queue alone`). Binaries: `bare-mcp` of `36c58101` (before) and of this commit (after), same flags. Page and scripts: `~/.cache/10wh/fix/message-wake/`. Each cell is 6 runs (4 at `CPUQuota=25%`), wall time of an `eval` that waits on the chain, capped at 4 s. "stalled" is a run that did not finish in the cap.
 
 | chain | parent timer | before: median (min to max) ms, stalled | after: median (min to max) ms, stalled |
 | --- | --- | --- | --- |
