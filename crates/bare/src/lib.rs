@@ -525,6 +525,8 @@ mod browser_stream_tests;
 #[cfg(test)]
 mod browser_loader_feed_tests;
 #[cfg(test)]
+mod browser_loader_feed_source_tests;
+#[cfg(test)]
 mod browser_loader_write_tests;
 #[cfg(test)]
 mod browser_loader_tests;
