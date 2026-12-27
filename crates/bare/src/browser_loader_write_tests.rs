@@ -20,3 +20,11 @@ fn a_write_of_head_content_stays_in_the_head() {
         assert_eq!(page(html, vec![], quick()).0, ",m,s");
     });
 }
+
+#[test]
+fn writes_into_an_empty_body_keep_their_order() {
+    big(|| {
+        let html = "<!doctype html><script>var log=[]; for (const c of 'abc') document.write('<p id=' + c + '>' + c + '</p>'); onload = () => log.push([...document.body.children].map(e => e.id).join())</script>\n";
+        assert_eq!(page(html, vec![], quick()).0, "a,b,c");
+    });
+}
