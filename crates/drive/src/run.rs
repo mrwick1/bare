@@ -594,7 +594,7 @@ impl Session {
         let _context = bare_observe::process::enter(bare_observe::Ids { session: self.observe_id, ..Default::default() });
         let limit = self.timeout;
         self.with_refs(move |p, _| {
-            let _ = p.wait_load(Duration::from_secs(10));
+            let _ = p.wait_load_call(Duration::from_secs(10));
             let before = p.url();
             let b = p.browser().ok_or("no document")?;
             // The forms to try in order. A form that does not parse runs nothing, so the next form runs the code once.

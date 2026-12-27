@@ -603,7 +603,7 @@ pub fn settle(p: &mut Page) {
     if !p.frame_path().is_empty() {
         return;
     }
-    let _ = p.wait_load(std::time::Duration::from_secs(10));
+    let _ = p.wait_load_call(std::time::Duration::from_secs(10));
     let start = std::time::Instant::now();
     loop {
         let (more, next) = p.tick();
