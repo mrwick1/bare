@@ -210,7 +210,7 @@ impl Builder<'_> {
         if r.intersect(self.view).is_empty() || color >> 24 == 0 {
             return;
         }
-        let round = radii(self.tree.styles, style, b).map(|s| Shape::new(r, s.rad.map(|q| if q > 0.0 { (q + by as f32).max(0.0) } else { 0.0 })));
+        let round = radii(self.tree.styles, style, f, b).map(|s| Shape::new(r, s.rad.map(|q| if q > 0.0 { (q + by as f32).max(0.0) } else { 0.0 })));
         if ring && round.is_none() {
             // Parabolas with a radius of 3 pixels in the middle of the line (`SkCornerPathEffect`).
             let [x0, y0, x1, y1] = [r.x0 + 1, r.y0 + 1, r.x1 - 1, r.y1 - 1].map(|v| v as f32);
