@@ -348,7 +348,11 @@ fn select_line(m: &Metrics, style: &ComputedStyle) -> f32 {
 pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
     let style = tree.style(node);
     let m = Metrics::of(style);
-    let line = if control == Control::Select { select_line(&m, style) } else { m.line_height(style) };
+    let line = match control {
+        Control::Select => select_line(&m, style),
+        Control::Field => field_line(&m, style),
+        _ => m.line_height(style),
+    };
     if matches!(control, Control::Field | Control::Select | Control::TextArea) && fits(style) {
         return Some(fitted_size(tree, node, control, &m, line));
     }
@@ -377,19 +381,46 @@ pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
     }
 }
 
+/// The line of a text field: `normal` when `line-height` is not taller than the letters, or when `height` has room for more than it
+/// (`TextControlInnerEditorElement` in Blink).
+fn field_line(m: &Metrics, style: &ComputedStyle) -> f32 {
+    use bare_css::values::{Length, Value};
+    let line = m.line_height(style);
+    let room = match style.get(Property::Height) {
+        Value::Length(Length::Px(h)) => h > font::floor(line),
+        Value::Length(Length::Percent(_)) => true,
+        _ => false,
+    };
+    if room || m.size >= font::floor(line) { m.normal_line_height() } else { line }
+}
+
+/// From the top of a line that is `line` tall to the top of its letters.
+pub fn leading(m: &Metrics, line: f32) -> f32 {
+    font::floor((line - (m.ascent + m.descent)) / 2.0)
+}
+
+/// `baseline` of an `<input>` that holds text. A line that is taller than the content box is in its middle too. The placeholder has the
+/// same baseline, in any size.
+pub fn field_baseline(m: &Metrics, style: &ComputedStyle, content_height: f32) -> f32 {
+    let line = field_line(m, style);
+    (content_height - line) / 2.0 + leading(m, line) + m.ascent
+}
+
 /// The distance from the top of the content box to the baseline of the text line in it (a field, a button, a select):
 /// the line is centered in the content box.
 pub fn baseline(tree: &Tree, node: NodeId, content_height: f32) -> f32 {
     let style = tree.style(node);
     let m = Metrics::of(style);
-    let (line, top, bottom) = if of(tree, node) == Some(Control::Select) {
-        let (top, _, bottom, _) = around(style);
-        (select_line(&m, style), top, bottom)
-    } else {
-        (m.line_height(style), 0.0, 0.0)
+    let (line, top, bottom) = match of(tree, node) {
+        Some(Control::Select) => {
+            let (top, _, bottom, _) = around(style);
+            (select_line(&m, style), top, bottom)
+        }
+        Some(Control::Field) => return field_baseline(&m, style, content_height),
+        _ => (m.line_height(style), 0.0, 0.0),
     };
     // The line box has the ascent and the descent in its middle: half of the free room is above the letters.
-    top + (content_height - top - bottom - line).max(0.0) / 2.0 + font::floor((line - (m.ascent + m.descent)) / 2.0) + m.ascent
+    top + (content_height - top - bottom - line).max(0.0) / 2.0 + leading(&m, line) + m.ascent
 }
 
 #[cfg(test)]
