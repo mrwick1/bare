@@ -119,6 +119,13 @@ pub(super) fn ink_of(list: &[Atom], style: &ComputedStyle) -> u32 {
     argb(c.unwrap_or(style.color(Property::TextColor)))
 }
 
+pub(super) fn blend(style: &ComputedStyle) -> Keyword {
+    match style.pictures().get(Property::MixBlendMode) {
+        Value::Keyword(k) => k,
+        _ => Keyword::Normal,
+    }
+}
+
 /// What `Builder::effect` opened.
 pub(super) enum Open {
     Nothing,
@@ -177,13 +184,9 @@ impl Builder<'_> {
         let set = style.pictures();
         let styles = self.tree.styles;
         let ops = set.find(Property::Filter).map_or_else(Vec::new, |v| ops(styles, style, v));
-        let blend = match set.get(Property::MixBlendMode) {
-            Value::Keyword(k) => k,
-            _ => Keyword::Normal,
-        };
         let shape = clip_shape(styles, style, f.rect).or_else(|| self.clip_ref(set, f));
         let masked = set.find(Property::MaskImage).is_some() && !icon(set, style);
-        if ops.is_empty() && blend == Keyword::Normal && !masked {
+        if ops.is_empty() && !masked {
             let Some(shape) = &shape else { return Open::Nothing };
             // A plain box needs no effect.
             let square = match &shape.subs[..] {
@@ -217,10 +220,7 @@ impl Builder<'_> {
             (from, self.list.points.len() as u32 - from, s.evenodd)
         });
         let masks = if masked { self.masks(i, f, set, style) } else { Vec::new() };
-        let at = self.list.effects.len() as u32;
-        self.list.effects.push(Effect { ops, clip, masks, blend });
-        self.list.items.push(Item::PushEffect { r, at, len: 0 });
-        Open::Effect(self.list.items.len() - 1)
+        Open::Effect(self.list.open_effect(r, Effect { ops, clip, masks, ..Effect::default() }))
     }
 
     /// The shape of `clip-path: url(#id)`. An address with no `<clipPath>` clips nothing.
@@ -234,13 +234,7 @@ impl Builder<'_> {
 
     pub(super) fn end_effect(&mut self, open: Open) {
         match open {
-            Open::Effect(at) => {
-                let n = (self.list.items.len() - at - 1) as u32;
-                if let Item::PushEffect { len, .. } = &mut self.list.items[at] {
-                    *len = n;
-                }
-                self.list.items.push(Item::PopEffect);
-            }
+            Open::Effect(at) => self.list.close_effect(at),
             Open::Clip => {
                 self.list.items.push(Item::PopClip);
                 self.clips.pop();

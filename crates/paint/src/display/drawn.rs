@@ -19,13 +19,13 @@ impl DisplayList {
         (at, pts.len() as u32)
     }
 
-    fn open_effect(&mut self, r: IRect, e: Effect) -> usize {
+    pub(super) fn open_effect(&mut self, r: IRect, e: Effect) -> usize {
         self.items.push(Item::PushEffect { r, at: self.effects.len() as u32, len: 0 });
         self.effects.push(e);
         self.items.len() - 1
     }
 
-    fn close_effect(&mut self, from: usize) {
+    pub(super) fn close_effect(&mut self, from: usize) {
         let n = (self.items.len() - from - 1) as u32;
         if let Item::PushEffect { len, .. } = &mut self.items[from] {
             *len = n;
@@ -94,10 +94,24 @@ impl DisplayList {
                 self.items.push(Item::PushLayer { r: b, alpha });
             }
             Shape::End => match open.pop() {
-                Some(at) if matches!(self.items[at], Item::PushLayer { .. }) => self.items.push(Item::PopLayer),
-                Some(at) => self.close_effect(at),
+                Some(at) => self.close_layer(at),
                 None => {}
             },
+        }
+    }
+
+    /// End the layer that `PushLayer` opened at `items[at]`, or the effect. A layer around one shape of one color is no layer: the color takes its strength, as
+    /// in Chrome (but not for text). The two do not give the same pixels, and the color is cheaper.
+    pub(super) fn close_layer(&mut self, at: usize) {
+        let Item::PushLayer { alpha, .. } = self.items[at] else { return self.close_effect(at) };
+        if let [one] = &mut self.items[at + 1..]
+            && let Item::Rect { color, .. } | Item::Fill { color, .. } | Item::Ring { color, .. } | Item::Path { color, .. } = one
+        {
+            let a = ((*color >> 24) * u32::from(alpha) + 127) / 255;
+            *color = *color & 0xff_ffff | a << 24;
+            self.items.remove(at);
+        } else {
+            self.items.push(Item::PopLayer);
         }
     }
 }

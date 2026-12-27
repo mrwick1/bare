@@ -16,17 +16,17 @@ const TWO: &str = "<rect width=40 height=40 /><rect x=20 y=20 width=40 height=40
 
 #[test]
 fn a_group_fades_as_one() {
-    assert_eq!(mid(&format!("<g opacity=.6>{TWO}</g>")), 0xff6666);
-    assert_eq!(mid(&format!("<g style='opacity:.6'>{TWO}</g>")), 0xff6666);
+    assert_eq!(mid(&format!("<g opacity=.6>{TWO}</g>")), 0xff6565);
+    assert_eq!(mid(&format!("<g style='opacity:.6'>{TWO}</g>")), 0xff6565);
     assert_eq!(mid(&format!("<g opacity=0>{TWO}</g>")), 0xffffff);
 }
 
 #[test]
 fn a_used_group_fades_as_one() {
-    assert_eq!(mid(&format!("<defs><g id=q>{TWO}</g></defs><use href=#q opacity=.6 />")), 0xff6666);
+    assert_eq!(mid(&format!("<defs><g id=q>{TWO}</g></defs><use href=#q opacity=.6 />")), 0xff6565);
 }
 
 #[test]
 fn a_line_covers_its_fill() {
-    assert_eq!(mid("<rect x=30 y=10 width=20 height=40 fill=lime stroke=red stroke-width=20 opacity=.6 />"), 0xff6666);
+    assert_eq!(mid("<rect x=30 y=10 width=20 height=40 fill=lime stroke=red stroke-width=20 opacity=.6 />"), 0xff6565);
 }

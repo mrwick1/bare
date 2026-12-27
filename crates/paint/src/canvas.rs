@@ -210,13 +210,13 @@ fn mix(src: u32, dst: u32, a: u32) -> u32 {
     div255(src * a + dst * (255 - a))
 }
 
-/// `color` (`0xAARRGGBB`, not premultiplied) over the opaque pixel `d`.
+/// `a / 255` of the pixel `color` and the rest of the pixel `d`.
 #[inline]
 pub fn blend(color: u32, d: u32, a: u32) -> u32 {
     let r = mix(color >> 16 & 255, d >> 16 & 255, a);
     let g = mix(color >> 8 & 255, d >> 8 & 255, a);
     let b = mix(color & 255, d & 255, a);
-    0xff00_0000 | r << 16 | g << 8 | b
+    mix(color >> 24, d >> 24, a) << 24 | r << 16 | g << 8 | b
 }
 
 /// Each channel of `c` times `a / 255`, as Skia rounds it for the pixels of a letter: `(c * a + c) / 256`, cut.
@@ -233,10 +233,10 @@ pub(crate) fn premul(color: u32) -> u32 {
     [0, 8, 16].iter().fold(a << 24, |c, &i| c | div255((color >> i & 255) * a) << i)
 }
 
-/// `s` (times its alpha) over the opaque pixel `d`, as Skia rounds it.
+/// `s` (times its alpha) over the pixel `d`, as Skia rounds it.
 #[inline(always)]
 pub(crate) fn tint_one(s: u32, d: u32) -> u32 {
-    (s + part(d, 255 - (s >> 24))) | 0xff00_0000
+    s + part(d, 255 - (s >> 24))
 }
 
 /// The pixels `src` (each times its alpha) over a row of pixels.
@@ -247,13 +247,13 @@ pub(crate) fn lay(row: &mut [u32], src: impl Iterator<Item = u32>) {
     }
 }
 
-/// `cov` (1 to 255) of `color` (times its alpha) over the opaque pixel `d`.
+/// `cov` (1 to 255) of `color` (times its alpha) over the pixel `d`.
 #[inline(always)]
 pub(crate) fn cover(color: u32, d: u32, cov: u32) -> u32 {
     tint_one(part(color, cov), d)
 }
 
-/// The color of a `Dot` (`color` times its alpha) over the opaque pixel `d`. Skia has formulas of its own for a pair, but not in black: they round
+/// The color of a `Dot` (`color` times its alpha) over the pixel `d`. Skia has formulas of its own for a pair, but not in black: they round
 /// once, for the sum (`SkFastFourByteInterp`, and `SkBlendARGB32` for a color with alpha).
 #[inline]
 fn dot(color: u32, d: u32, cov: u8, pair: bool) -> u32 {
@@ -261,24 +261,31 @@ fn dot(color: u32, d: u32, cov: u8, pair: bool) -> u32 {
     if !pair || color == 0xff00_0000 {
         return cover(color, d, cov);
     }
-    let (a, b) = if color >> 24 == 255 {
-        let a = cov + (cov >> 7);
-        (a, 256 - a)
-    } else {
-        let rest = 0xffff - (color >> 24) * (cov + 1);
-        (cov + 1, (rest + (rest >> 8)) >> 8)
-    };
+    if color >> 24 != 255 {
+        return fade(color, d, cov);
+    }
+    let a = cov + (cov >> 7);
+    let b = 256 - a;
     let two = |s: u32, d: u32| (s & 0xff_00ff) * a + (d & 0xff_00ff) * b;
-    (two(color, d) >> 8 & 0xff_00ff) | (two(color >> 8, d >> 8) & 0xff00_ff00) | 0xff00_0000
+    (two(color, d) >> 8 & 0xff_00ff) | (two(color >> 8, d >> 8) & 0xff00_ff00)
 }
 
-/// The color `s` of a picture over the opaque pixel `d`, with `cov` (0 to 254) of it, as the raster pipeline of Skia rounds it.
+/// `k` (0 to 255) of `color` (times its alpha) over the pixel `d`, rounded once for the sum: `SkBlendARGB32`.
+#[inline(always)]
+fn fade(color: u32, d: u32, k: u32) -> u32 {
+    let rest = 0xffff - (color >> 24) * (k + 1);
+    let (a, b) = (k + 1, (rest + (rest >> 8)) >> 8);
+    let two = |s: u32, d: u32| (s & 0xff_00ff) * a + (d & 0xff_00ff) * b;
+    (two(color, d) >> 8 & 0xff_00ff) | (two(color >> 8, d >> 8) & 0xff00_ff00)
+}
+
+/// The color `s` of a picture over the pixel `d`, with `cov` (0 to 254) of it, as the raster pipeline of Skia rounds it.
 fn pictured(s: u32, d: u32, cov: u32) -> u32 {
     if cov == 0 {
         return d;
     }
     let two = |s: u32, d: u32| (s & 0xff_00ff) * (cov + 1) + (d & 0xff_00ff) * (254 - cov) + 0xff_00ff;
-    (two(s, d) >> 8 & 0xff_00ff) | (two(s >> 8, d >> 8) & 0xff00_ff00) | 0xff00_0000
+    (two(s, d) >> 8 & 0xff_00ff) | (two(s >> 8, d >> 8) & 0xff00_ff00)
 }
 
 /// `s` (times its alpha) over a row of pixels.
@@ -923,6 +930,16 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// `save`, then make the pixels clear: the start of a layer.
+    pub fn open(&mut self, r: IRect, into: &mut Vec<u32>) {
+        let w = self.width as usize;
+        for y in r.y0..r.y1 {
+            let row = &mut self.pixels[y as usize * w + r.x0 as usize..y as usize * w + r.x1 as usize];
+            into.extend_from_slice(row);
+            row.fill(0);
+        }
+    }
+
     /// `save` into the start of `into`, over what is there.
     pub fn save_over(&self, r: IRect, into: &mut [u32]) {
         let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
@@ -931,16 +948,14 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// The end of a layer: each pixel of `r` is the pixel now, with `alpha` of its strength, over the pixel that `save` kept.
+    /// The end of a layer: each pixel of `r` is the pixel now, with `alpha` of its strength, over the pixel that `open` kept.
     pub fn restore(&mut self, r: IRect, saved: &[u32], alpha: u8) {
         let w = self.width as usize;
         let n = (r.x1 - r.x0) as usize;
         for (k, y) in (r.y0..r.y1).enumerate() {
             let row = &mut self.pixels[y as usize * w + r.x0 as usize..][..n];
             for (p, &s) in row.iter_mut().zip(&saved[k * n..][..n]) {
-                if *p != s {
-                    *p = blend(*p, s, alpha as u32);
-                }
+                *p = if *p == 0 { s } else { fade(*p, s, u32::from(alpha)) };
             }
         }
     }
@@ -1154,16 +1169,16 @@ mod tests {
         let mut c = Canvas::new(4, 2);
         let r = c.bounds();
         let mut kept = Vec::new();
-        c.save(r, &mut kept);
+        c.open(r, &mut kept);
         c.fill(r, 0xff00_0000);
         c.restore(r, &kept, 128);
-        // 128 of 255 of black over white: 255 * 127 / 255 = 127.
-        assert!(c.pixels.iter().all(|&p| p == 0xff7f_7f7f));
-        // A pixel that did not change stays as it is, with no rounding.
+        // Half of black over white, as Chrome mixes a layer.
+        assert!(c.pixels.iter().all(|&p| p == 0xff7e_7e7e));
+        // A pixel that nothing was drawn on stays as it is, with no rounding.
         let mut d = Canvas::new(2, 1);
         d.pixels[0] = 0xff12_3456;
         let mut kept = Vec::new();
-        d.save(d.bounds(), &mut kept);
+        d.open(d.bounds(), &mut kept);
         d.restore(d.bounds(), &kept, 77);
         assert_eq!(d.pixels[0], 0xff12_3456);
     }
