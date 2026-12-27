@@ -751,6 +751,34 @@ fn web_parts<'t>(chain: u16, run: &'t str, x: f32, size: f32, spacing: (f32, f32
     }
 }
 
+/// The outline of a run with its pen at `(x, y)`, in the faces and at the places of its letters (a letter that is a picture has none).
+pub(crate) fn run_outline(m: &bare_layout::font::Metrics, run: &str, (x, y): (f32, f32), spacing: (f32, f32), slant: bool) -> Vec<analytic::Seg> {
+    let mut out = Vec::new();
+    let add = |out: &mut Vec<analytic::Seg>, segs: Option<Vec<analytic::Seg>>, x: f32, y: f32| {
+        out.extend(segs.into_iter().flatten().map(|mut s| {
+            s.each(|p| *p = (p.0 + x, p.1 + y));
+            s
+        }));
+    };
+    let built = |out: &mut Vec<analytic::Seg>, face: Face, part: &str, mut x: f32| {
+        for (c, w) in font::widths(face, part) {
+            add(out, glyphs::outline(face, c, m.size, slant), x, y);
+            x += bare_layout::font::Metrics { face, ..*m }.px(w) + if w != 0 { spacing.0 } else { 0.0 } + if c == ' ' || c == '\u{a0}' { spacing.1 } else { 0.0 };
+        }
+    };
+    match m.face.chain() {
+        None => built(&mut out, m.face, run, x),
+        Some(chain) => web_parts(chain, run, x, m.size, spacing, |x, part| {
+            match part {
+                WebPart::Built(part) => built(&mut out, m.face.built_in(), part, x),
+                WebPart::Glyph(n, id, up) => add(&mut out, glyphs::outline_web(n, id, m.size, slant), x, y - up),
+            }
+            true
+        }),
+    }
+    out
+}
+
 /// Draw a run of a style that names a web family. A part of the built-in face goes through `letters`. Only a run that reaches the clip is shaped.
 #[allow(clippy::too_many_arguments)]
 #[cold]

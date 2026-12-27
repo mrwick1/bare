@@ -279,18 +279,10 @@ impl Builder<'_> {
             return;
         }
         let text = self.list.text[r.at as usize..(r.at + r.len) as usize].to_string();
-        let mut x = r.x.0;
-        for (c, wide) in letters(&text, r) {
-            let mut out = Vec::new();
-            crate::glyphs::flatten(r.m.face, c, 6, |u, v| (x + (u - if r.slant { v * crate::glyphs::LEAN } else { 0.0 }) * r.m.size, r.baseline as f32 + v * r.m.size), &mut out);
-            for line in out.split(|p| p.0.is_nan()).filter(|l| l.len() > 1) {
-                let at = self.list.points.len() as u32;
-                self.list.points.extend_from_slice(line);
-                self.list.points.push(line[0]);
-                self.list.lines.push(Item::Stroke { at, n: line.len() as u32 + 1, width: w, color });
-            }
-            x += wide;
-        }
+        let letters = crate::run_outline(&r.m, &text, (r.x.0, r.baseline as f32), r.spacing, r.slant);
+        let first = self.list.segs.len();
+        self.list.segs.extend(crate::stroke::along(&letters, w / 2.0));
+        self.filled(true, first, color, false);
     }
 
     /// `text-emphasis`: a mark over or under each letter.
