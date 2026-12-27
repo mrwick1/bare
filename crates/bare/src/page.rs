@@ -166,6 +166,8 @@ pub struct Page {
     pub force_aria: bool,
     /// The hook of `wake_on_done`: a wake tells the loop that a job ended.
     woken: Option<bare_net::parallel::EndHook>,
+    /// `bare_net::parallel::ends` when the last `tick` began: a wait after the tick ends at once if a job ended since.
+    seen: u64,
     /// A window shows the page: a running animation makes a frame every `MOTION_TICK`. Else a frame shows the animations when one is asked for.
     pub(crate) moving: bool,
     /// Saves the cookies and `localStorage` of the session to a profile (`open_in_with`): in `tick`, and when the page drops.
@@ -404,6 +406,7 @@ impl Page {
             quiet: false,
             force_aria: false,
             woken: None,
+            seen: bare_net::parallel::ends(),
             moving: false,
             saver: None,
             started: bare_net::vclock::instant(),
@@ -892,8 +895,14 @@ impl Page {
             let target = now.checked_add(cap).map_or(want, |limit| want.min(limit));
             bare_net::vclock::advance_to(bare_net::vclock::ms_of(target).max(bare_net::vclock::now() + 0.001));
         } else {
-            std::thread::sleep(next.map_or(default, |t| t.saturating_duration_since(Instant::now()).min(cap)));
+            self.pause(next.map_or(default, |t| t.saturating_duration_since(Instant::now()).min(cap)));
         }
+    }
+
+    /// Sleep for `span` in real time, or until a job ends after the last `tick` began (`bare_net::parallel::wait_end`). Gives true for an end.
+    pub fn pause(&self, span: Duration) -> bool {
+        let now = Instant::now();
+        bare_net::parallel::wait_end(self.seen, now.checked_add(span).unwrap_or(now + Duration::from_secs(86_400)))
     }
 
     /// Run the tasks that are due now (timers, animation frames, and the `fetch` calls and navigations that they start), as a browser
@@ -902,6 +911,8 @@ impl Page {
     /// A live page (a session) runs one slice of work in a tick, and a reply or a next document that is on its way is queued work: the
     /// tick asks to be called again in 4 ms (1 s when `wake_on_done` was called).
     pub fn tick(&mut self) -> (bool, Option<Instant>) {
+        // Before the look at the work: a job that ends after this point makes the wait that follows return at once.
+        self.seen = bare_net::parallel::ends();
         // A picture that arrived is a change of the page: the next call (a capture waits for the pictures) sees it.
         let (arrived, finished) = self.images_step();
         self.stale |= arrived;
