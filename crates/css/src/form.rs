@@ -105,7 +105,7 @@ const TEXTY: [&str; 12] = [
 ];
 
 /// `Some(true)` for a control that is disabled, `Some(false)` for one that is enabled, `None` for an element that is neither.
-fn disabled(doc: &Document, el: NodeId) -> Option<bool> {
+pub fn disabled(doc: &Document, el: NodeId) -> Option<bool> {
     if doc.is_html(el, "optgroup") {
         return Some(has(doc, el, "disabled"));
     }

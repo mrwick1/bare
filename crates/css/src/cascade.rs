@@ -977,7 +977,7 @@ impl RuleSet {
                 return false;
             }
             // The state of a form element that is not below the ancestors of the change can move too (a `fieldset` above, the radio group).
-            if sc.has_user & crate::selector::USES_FORM != 0 {
+            if sc.has_user & (crate::selector::USES_FORM | crate::selector::USES_DISABLED) != 0 {
                 match mark {
                     Mark::Attr { el, name, .. } if matches!(form_reach(doc, el, doc.atom_str(name)), None | Some(Scope::Subtree)) => return !Self::connected(doc, el),
                     Mark::Ui { el } if radio(doc, el) => return !Self::connected(doc, el),
@@ -4135,8 +4135,9 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
     match winner {
         None | Some(Value::Inherit | Value::Unset) => parent_size,
         Some(Value::Initial) => 16.0,
-        Some(Value::Keyword(Keyword::Larger)) => parent_size * 1.2,
-        Some(Value::Keyword(Keyword::Smaller)) => parent_size / 1.2,
+        // Chrome multiplies in 64 bits: 14.4 px gets 12 px, and not a little less.
+        Some(Value::Keyword(Keyword::Larger)) => (f64::from(parent_size) * 1.2) as f32,
+        Some(Value::Keyword(Keyword::Smaller)) => (f64::from(parent_size) / 1.2) as f32,
         Some(Value::Keyword(k)) => SIZE_WORDS.iter().find(|w| w.0 == k).map_or(parent_size, |w| w.1),
         // `em` and `%` in `font-size` mean the font size of the parent. Not of this element: it would go in a circle.
         Some(Value::Length(Length::Em(x))) => x * parent_size,
@@ -4812,9 +4813,9 @@ mod tests {
             let mut rules = RuleSet::new(VIEW);
             rules.add(&mut doc, UA_CSS, Origin::UserAgent);
             rules.add(&mut doc, sheet, Origin::Author);
-            // The built-in sheet reads the focus for its focus ring.
-            use crate::selector::{USES_FOCUS, USES_HOVER};
-            assert_eq!(rules.user_flags(), USES_FOCUS | if sheet.contains(":hover") { USES_HOVER } else { 0 });
+            // The built-in sheet reads the focus for its focus ring, and `:disabled` for the controls. It does not read the form state.
+            use crate::selector::{USES_DISABLED, USES_FOCUS, USES_HOVER};
+            assert_eq!(rules.user_flags(), USES_FOCUS | USES_DISABLED | if sheet.contains(":hover") { USES_HOVER } else { 0 });
             before.change(&rules.compute(&doc))
         };
         assert_eq!(change("#a:hover { color: red }", "b"), Change::Same);

@@ -267,6 +267,8 @@ pub const USES_ACTIVE: u8 = 2;
 pub const USES_FOCUS: u8 = 4;
 /// `:checked`, `:placeholder-shown` and the other form pseudo-classes, which read `Document::ui`.
 pub const USES_FORM: u8 = 8;
+/// `:disabled` and `:enabled`, which read only attributes: a click in a control does not change them.
+pub const USES_DISABLED: u8 = 16;
 
 /// Which user action or form state the selector reads (`USES_*`), also inside `:not()`, `:is()` and `:has()`.
 pub fn user_flags(selector: &Selector) -> u8 {
@@ -280,6 +282,7 @@ pub(crate) fn flags_of(simples: &[Simple]) -> u8 {
             Simple::User(User::Hover) => USES_HOVER,
             Simple::User(User::Active) => USES_ACTIVE,
             Simple::User(_) => USES_FOCUS,
+            Simple::Form(crate::form::Form::Disabled | crate::form::Form::Enabled) => USES_DISABLED,
             Simple::Form(_) => USES_FORM,
             Simple::Not(args) | Simple::Is(args) => args.iter().fold(0, |f, a| f | flags_of(a)),
             Simple::Complex(c) => c.args.iter().flatten().fold(0, |f, c| f | flags_of(&c.simples)),
