@@ -594,13 +594,16 @@ fn rows(out: &mut Vec<Item>) {
     }
 }
 
+/// A request without a reply for this long, that also held a settle for its 2 s, does not hold the next one.
+const STUCK: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Settle the page before a read: the document loaded, and the tasks that are due now run. It returns as soon as the page is quiet: no
 /// task ran, no timer is due within 20 ms and no `fetch` is open. A picture on its way is not work for a read (the 4 ms poll that it
 /// asks for is not a reason to wait). A page that waits for a reply (a script that sets a role or fills a list after a `fetch`) gets
 /// up to 2 s; otherwise the bound is 300 ms, so a busy page still answers.
 ///
-/// A wait belongs to what is waited for, not to the call (`Page::patience`). A request that held a settle for its 2 s does not hold the
-/// next one: a new request does, with a 2 s of its own. Timers that held a settle for its 300 ms do not hold the next one, until an
+/// A wait belongs to what is waited for, not to the call (`Page::patience`). A request that held a settle for its 2 s and is older than
+/// `STUCK` does not hold the next one: a new request does, with a 2 s of its own. (A reply after 3 s still shows in the second read.) Timers that held a settle for its 300 ms do not hold the next one, until an
 /// action or a new timer (or port) changes the page: a loop of short timers never ends, and the page can change in each of its runs.
 pub fn settle(p: &mut Page) {
     // A child page runs in the turns of its parent: the caller settled the top page.
@@ -612,6 +615,8 @@ pub fn settle(p: &mut Page) {
     if p.patience.doc != doc {
         p.patience = bare::page::Patience { doc, acts: p.patience.acts, ..Default::default() };
     }
+    // Since when only timers hold this settle: they get 300 ms of their own before the next settle skips them.
+    let mut timers_from = std::time::Instant::now();
     let (start, (fetches, looped, acts)) = (std::time::Instant::now(), (p.patience.fetches, p.patience.looped, p.patience.acts));
     loop {
         let (more, next) = p.tick();
@@ -621,18 +626,22 @@ pub fn settle(p: &mut Page) {
         let (fetching, due, state) = p.browser().map_or((false, more, None), |b| {
             let sched = b.sched_stats();
             let state = (acts, sched.timers, sched.ports);
-            // Requests that had their 2 s are not waited for; a request that came after them is.
-            let fetching = fetches.map_or_else(|| b.pending_fetches(), |t| b.fetches_since(t)) > 0;
+            // Old requests that had their 2 s are not waited for; a request that came after them is.
+            let had = fetches.and_then(|t| Some(t.min(now.checked_sub(STUCK)?)));
+            let fetching = had.map_or_else(|| b.pending_fetches(), |t| b.fetches_since(t)) > 0;
             let timers = looped != Some(state) && b.blocks_settle(b.now() + 20.0);
             (fetching, b.live_work() == Some(true) || timers, Some(state))
         });
+        if fetching {
+            timers_from = now;
+        }
         let over = now.duration_since(start) > std::time::Duration::from_millis(if fetching { 2000 } else { 300 });
         if (!fetching && !due) || crate::run::cancelled() || over {
             let over = over && (fetching || due);
             if !crate::run::cancelled() {
                 // The limit ended the wait: its cause has had its patience. Any other verdict of timers is kept while the page is as it was.
                 p.patience.fetches = if over && fetching { Some(start) } else { fetches };
-                p.patience.looped = if over && !fetching { state } else { looped.filter(|l| Some(*l) == state) };
+                p.patience.looped = if over && !fetching && now.duration_since(timers_from) > std::time::Duration::from_millis(300) { state } else { looped.filter(|l| Some(*l) == state) };
             }
             break;
         }

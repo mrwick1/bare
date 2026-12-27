@@ -107,7 +107,8 @@ const LIVE_TASK_STEPS: u64 = 500_000_000;
 pub struct Patience {
     pub doc: usize,
     pub acts: u64,
-    /// The start of the last settle that waited out its limit for requests: a request queued before it had its wait.
+    /// The start of the last settle that waited out its limit for requests: a request queued before it had its wait. The settle after it
+    /// still waits for a request that is younger than 5 s.
     pub fetches: Option<Instant>,
     /// The state (`acts`, timers, ports) at the end of the last settle that waited out its limit for timers.
     pub looped: Option<(u64, usize, usize)>,

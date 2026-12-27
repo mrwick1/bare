@@ -20,10 +20,12 @@ Fixes two costs that the hunt of `w2-sessions` found in `bare-mcp` (report secti
 1. `Page::patience` (`crates/bare/src/page.rs`) keeps, for the document of now:
    - `fetches`: the start of the last settle that waited out its 2 s for a request. A request queued before that time had its wait.
      `settle` counts only requests queued after it (`Browser::fetches_since`, which exists). A new request, also one that a click starts,
-     gets its full 2 s. If an old request gets its reply, its tasks run in the next tick, as before. A read that starts while the reply is
+     gets its full 2 s. A request that is younger than 5 s (`STUCK`) still holds the next settle too, so a reply after 3 s shows in the second
+     read, as before. If an old request gets its reply, its tasks run in the next tick, as before. A read that starts while the reply is
      still on its way does not wait for it: the next read shows it.
    - `looped`: the state (`acts`, timers, ports) at the end of the last settle that waited out its 300 ms for timers. While the state is
-     the same, a due timer does not hold the next settle. `acts` is counted in `Page::after_action`, which each driver action calls. A new
+     the same, a due timer does not hold the next settle. The timers must have held the settle alone for 300 ms: a chain that starts after a
+     slow reply keeps its own wait. `acts` is counted in `Page::after_action`, which each driver action calls. A new
      timer, a new port, an action or a new document gives a new wait. The engine rule for quiet loops (`blocks_settle`, `Sched::skips`)
      stays. It cannot judge a timer under 16 ms (`RECURRING_MIN_MS`), because a chain of short timers can build the page, so the bound is
      the way to tell a chain from a loop.
@@ -40,7 +42,7 @@ a virtual clock is not changed.
 
 ## Measure
 
-Machine: AMD Ryzen 9 5900HX, 16 threads, other agents building at the same time (wall time is an upper bound, and the wait rows are
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds (wall time is an upper bound, and the wait rows are
 timers). Baseline `2b0c4784`, new binary from this branch. Pages in `~/.cache/10wh/fix/read-settle/`. 3 runs each.
 
 | Case | Before | After |
@@ -70,7 +72,7 @@ cage, so it is not confirmed that the quota applied to it.
 
 ## Tests
 
-- `crates/drive/tests/settle_patience_tests.rs` (13 tests, loopback server that holds a reply until the test opens a gate): a request with no
+- `crates/drive/tests/settle_patience_tests.rs` (15 tests, loopback server that holds a reply until the test opens a gate): a request with no
   reply holds the first read and no later read; a new request gets its full wait; a click request fills a list while an old request hangs;
   a reply after the wait shows in the next read; reload and a new address give the full wait again; loops of 4, 10 and 19 ms with and
   without DOM changes; a chain of 5 timers of 15 ms builds the page before the read; a chain that a click starts after a loop held a read;

@@ -1,5 +1,5 @@
 //! `snap::settle` gives patience to what it waits for, not to a call. A `fetch` that never gets a reply holds the first read for 2 s and
-//! no later read; a new request gets its own 2 s. A loop of short timers holds the first read for 300 ms and no later read, until an
+//! no later read once it is 5 s old; a new request gets its own 2 s. A loop of short timers holds the first read for 300 ms and no later read, until an
 //! action or a new timer changes the page. A reply that comes later still shows in the next read.
 
 mod common;
@@ -28,6 +28,8 @@ fn route(_: &str, target: &str, _: &str, _: Option<&str>) -> (u16, &'static str,
         "/late" => "<!DOCTYPE html><title>t</title><p id=o>x</p><script>fetch('/gate/4').then(function(){document.getElementById('o').textContent='done'})</script>",
         // A request that a click starts fills a list when its reply comes, while an old request hangs.
         "/click" => "<!DOCTYPE html><title>t</title><p id=o>x</p><button onclick=\"fetch('/gate/3').then(function(){document.getElementById('o').textContent='list'})\">go</button><script>fetch('/gate/6')</script>",
+        "/slow" => "<!DOCTYPE html><title>t</title><p id=o>x</p><script>fetch('/gate/5').then(function(){document.getElementById('o').textContent='done'})</script>",
+        "/replychain" => return (200, "text/html", format!("<!DOCTYPE html><title>t</title><div id=c></div><script>{CHAIN}fetch('/gate/8').then(function(){{chain(1)}})</script>").into_bytes()),
         "/t4" => "<!DOCTYPE html><title>t</title><p id=o>x</p><script>setInterval(function(){},4)</script>",
         "/t4dom" => "<!DOCTYPE html><title>t</title><p id=o>x</p><script>var n=0;setInterval(function(){document.getElementById('o').textContent=++n},4)</script>",
         "/t10" => "<!DOCTYPE html><title>t</title><p id=o>x</p><script>function f(){setTimeout(f,10)};f()</script>",
@@ -63,6 +65,13 @@ fn time(p: &mut Page) -> Duration {
     t.elapsed()
 }
 
+/// The first settle waits its 2 s. Then let the open request get older than 5 s.
+fn stuck(p: &mut Page) -> Duration {
+    let first = time(p);
+    std::thread::sleep(Duration::from_millis(3100));
+    first
+}
+
 fn script(p: &mut Page, js: &str) -> String {
     let b = p.browser().unwrap();
     let v = b.run_script(js).unwrap();
@@ -93,7 +102,7 @@ const CAP: Duration = Duration::from_millis(250);
 #[test]
 fn a_request_with_no_reply_holds_the_first_read_and_no_later_read() {
     with_page("/hang", |p, _| {
-        let first = time(p);
+        let first = stuck(p);
         assert!(first >= FULL && first < Duration::from_millis(2600), "first {first:?}");
         for _ in 0..3 {
             let t = time(p);
@@ -101,7 +110,7 @@ fn a_request_with_no_reply_holds_the_first_read_and_no_later_read() {
         }
         // A new request gets its full wait, once.
         script(p, "fetch('/gate/2'); 1");
-        let fresh = time(p);
+        let fresh = stuck(p);
         assert!(fresh >= FULL && fresh < Duration::from_millis(2600), "new request {fresh:?}");
         let t = time(p);
         assert!(t < QUICK, "after it {t:?}");
@@ -111,7 +120,7 @@ fn a_request_with_no_reply_holds_the_first_read_and_no_later_read() {
 #[test]
 fn a_request_that_a_click_starts_shows_its_list_while_an_old_request_hangs() {
     with_page("/click", |p, _| {
-        assert!(time(p) >= FULL);
+        assert!(stuck(p) >= FULL);
         click(p);
         release(3, 600);
         let t = time(p);
@@ -123,7 +132,7 @@ fn a_request_that_a_click_starts_shows_its_list_while_an_old_request_hangs() {
 #[test]
 fn a_reply_that_comes_after_the_wait_shows_in_the_next_read() {
     with_page("/late", |p, _| {
-        assert!(time(p) >= FULL);
+        assert!(stuck(p) >= FULL);
         assert_eq!(text(p), "x");
         OPEN[4].store(true, SeqCst);
         // The reply is on its way when the read starts: a request that had its wait does not hold the read for it. It runs in a tick.
@@ -137,14 +146,13 @@ fn a_reply_that_comes_after_the_wait_shows_in_the_next_read() {
 #[test]
 fn a_new_document_gets_the_full_wait_again() {
     with_page("/hang", |p, origin| {
-        assert!(time(p) >= FULL);
+        assert!(stuck(p) >= FULL);
         assert!(time(p) < QUICK);
         // A reload: the same request again, on a new document.
         p.navigate(None).unwrap();
         let _ = p.wait_load(Duration::from_secs(5));
         let t = time(p);
         assert!(t >= FULL, "the reload took {t:?}");
-        assert!(time(p) < QUICK);
         // Another address.
         p.navigate(Some(&format!("{origin}/hang2"))).unwrap();
         let _ = p.wait_load(Duration::from_secs(5));
@@ -238,5 +246,30 @@ fn a_new_document_gives_the_loop_a_new_wait() {
         let _ = p.wait_load(Duration::from_secs(5));
         let t = time(p);
         assert!(t >= CAP, "the new document took {t:?}");
+    });
+}
+
+#[test]
+fn a_slow_reply_still_shows_in_the_second_read() {
+    // The reply comes after about 3 s. The first read gives up after 2 s; the second one waits for it.
+    with_page("/slow", |p, _| {
+        assert!(time(p) >= FULL);
+        assert_eq!(text(p), "x");
+        release(5, 800);
+        let t = time(p);
+        assert!(t >= Duration::from_millis(600) && t < Duration::from_millis(1700), "the second read took {t:?}");
+        assert_eq!(text(p), "done");
+    });
+}
+
+#[test]
+fn a_chain_after_a_late_reply_keeps_its_own_wait() {
+    // The reply comes after 700 ms and starts a chain of short timers. The 300 ms bound of the call is over then, but the chain had no
+    // wait yet, so the next read waits for it.
+    with_page("/replychain", |p, _| {
+        release(8, 700);
+        time(p);
+        time(p);
+        assert_eq!(script(p, "document.getElementById('c').children.length"), "5");
     });
 }
