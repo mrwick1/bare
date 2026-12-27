@@ -397,6 +397,8 @@ mod browser_loader_queue_tests;
 #[cfg(test)]
 mod browser_loader_data_tests;
 #[cfg(test)]
+mod browser_loader_collect_tests;
+#[cfg(test)]
 mod browser_link_sheet_tests;
 #[cfg(test)]
 mod browser_perf_detail_tests;

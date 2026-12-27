@@ -135,7 +135,7 @@ pub struct PageLimits {
     /// The bytes of the inline text of the dynamic scripts that wait to run. Their count needs no cap: each script element waits once,
     /// and the DOM caps the elements.
     pub max_pending_script_bytes: usize,
-    /// Collect the heap every this many rounds.
+    /// Collect the heap every this many rounds, besides the collections that `Browser::collect_due` asks for. 0: only those.
     pub collect_every: usize,
     /// Kept diagnostics. More are counted, not kept.
     pub max_diagnostics: usize,
@@ -153,7 +153,7 @@ impl Default for PageLimits {
             batch: 8,
             quiet: Duration::from_secs(1),
             max_pending_script_bytes: 8 << 20,
-            collect_every: 32,
+            collect_every: 0,
             max_diagnostics: 64,
             slice: SLICE,
         }
@@ -1980,7 +1980,7 @@ impl<E: Eng> Run<'_, E> {
                 did += n;
                 self.after_js()?;
             }
-            if self.res.rounds.is_multiple_of(self.lim.collect_every.max(1)) || self.b.collect_due() {
+            if (self.lim.collect_every != 0 && self.res.rounds.is_multiple_of(self.lim.collect_every)) || self.b.collect_due() {
                 self.b.collect(&[]).map_err(fatal_of)?;
             }
             // The child pages run when this page has no task of its own in the round (`browser_child.rs`).
