@@ -17,7 +17,7 @@ Rejected: converting 8 KB slices with `String.fromCharCode.apply` and `btoa`. It
 reads the page's `btoa`.
 
 ## Measurements
-archMachine, `bare-drive` release with symbols, loopback server, page `fetch`es the file, reads it, logs. 3 runs per cell. Instruction counts
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. `bare-drive` release with symbols, loopback server, page `fetch`es the file, reads it, logs. 3 runs per cell. Instruction counts
 were equal between runs (spread 0). Wall time ran while other agents built: upper bound.
 
 | input (random bytes) | before instr | after instr | before wall (median) | after wall (median) | before RSS | after RSS |
