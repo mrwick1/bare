@@ -3716,6 +3716,19 @@ impl ComputedStyle {
         self.0[property as usize]
     }
 
+    /// The style with no edge on the left, or on the right: no border, no padding and no round corners. For a piece of an inline box that goes on
+    /// on another line (`box-decoration-break: slice`).
+    pub fn sliced(&self, left: bool, right: bool) -> ComputedStyle {
+        use Property::*;
+        let mut s = self.clone();
+        for (cut, edge) in [(left, [BorderLeftWidth, PaddingLeft, BorderTopLeftRadius, BorderBottomLeftRadius]), (right, [BorderRightWidth, PaddingRight, BorderTopRightRadius, BorderBottomRightRadius])] {
+            if cut {
+                edge.map(|p| s.0[p as usize] = Value::Length(Length::Px(0.0)));
+            }
+        }
+        s
+    }
+
     /// The value of a picture property (`background-image`, `mask-size-x`, ...), read from the set of the style.
     #[inline(always)]
     pub fn picture(&self, property: Property) -> Value {

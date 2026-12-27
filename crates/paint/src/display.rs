@@ -371,7 +371,7 @@ impl DisplayList {
             page.used = styles.groups();
         }
         let whole = if contained || !layout.slides.is_empty() { whole_places(styles, layout, contained) } else { None };
-        let mut b = Builder { tree, doc, frags: whole.as_deref().unwrap_or(&layout.fragments), lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext, ink: None, deco: (None, Vec::new()), outlines: Vec::new() };
+        let mut b = Builder { tree, doc, frags: whole.as_deref().unwrap_or(&layout.fragments), lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext, ink: None, deco: (None, Vec::new()), strip: None, outlines: Vec::new() };
         if b.page.layers {
             b.canvas_picture(root);
         }
@@ -519,6 +519,8 @@ struct Builder<'a> {
     ink: Option<u32>,
     /// The boxes whose `text-decoration` runs through the text of this parent (`ink.rs`).
     deco: (Option<NodeId>, Vec<NodeId>),
+    /// The left and the right side of the pieces of the inline box that is drawn now, put in a row. `None` when it is on one line.
+    strip: Option<(i32, i32)>,
     /// The boxes in the flow of the contexts that are open, with an outline to draw.
     outlines: Vec<u32>,
 }
@@ -1170,6 +1172,8 @@ impl<'a> Builder<'a> {
         if (IRect { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by }).intersect(self.view).is_empty() {
             return;
         }
+        let sliced = if f.end as usize == i + 1 && self.tree.kind(f.node) == Kind::Inline { self.slice(f, i, style, set.is_some()) } else { None };
+        let style = sliced.as_ref().unwrap_or(style);
         let control = if !line && self.page.controls { controls::of(&self.tree, f.node) } else { None };
         let native = control.filter(|&c| is_native(style, c));
         if let Some(c) = native {
@@ -1186,7 +1190,13 @@ impl<'a> Builder<'a> {
                             Some(s) => {
                                 edge = self.edge_of(f, style);
                                 self.open_edge(line, s, edge);
-                                self.fill(line, edge.background(s), bg);
+                                if sliced.is_some() {
+                                    self.cut(line, s);
+                                    self.rect(line, b, bg);
+                                    self.uncut(line, s);
+                                } else {
+                                    self.fill(line, edge.background(s), bg);
+                                }
                             }
                             None => self.rect(line, b, bg),
                         }
@@ -1198,6 +1208,44 @@ impl<'a> Builder<'a> {
         }
         if let Some(c) = control {
             self.control(f, style, c);
+        }
+        if sliced.is_some() {
+            self.strip = None;
+        }
+    }
+
+    /// The style of the piece `i` of an inline box that is on more than one line, if the edges or the pictures of the box show that: only the first
+    /// piece has a left edge, and only the last one has a right edge. It also sets `strip`.
+    #[inline(never)]
+    fn slice(&mut self, f: &Fragment, i: usize, style: &ComputedStyle, rare: bool) -> Option<ComputedStyle> {
+        use Property as P;
+        let edges = [P::BorderLeftWidth, P::BorderRightWidth, P::BorderTopLeftRadius, P::BorderTopRightRadius, P::BorderBottomRightRadius, P::BorderBottomLeftRadius];
+        if !rare && edges.iter().all(|&p| matches!(style.get(p), Value::Initial | Value::Length(Length::Px(0.0)))) {
+            return None;
+        }
+        let (mut before, mut total, mut first, mut last) = (0.0, 0.0, true, i);
+        for (j, piece) in self.lay.of(f.node).filter(|(_, p)| p.kind == FragmentKind::Box) {
+            if j < i {
+                before += piece.rect.w;
+                first = false;
+            }
+            total += piece.rect.w;
+            last = j;
+        }
+        if first && last == i {
+            return None;
+        }
+        let x = f.rect.x - before;
+        self.strip = Some((snap(x), snap(x + total)));
+        Some(style.sliced(!first, last != i))
+    }
+
+    /// The box that the pictures of a background are placed in: `origin` of the fragment `f` with the border box `b`. The pieces of an inline box
+    /// share one, as if they were in a row.
+    fn placed_in(&self, origin: &str, f: &Fragment, b: IRect, style: &ComputedStyle) -> IRect {
+        match self.strip {
+            Some((x0, x1)) => backgrounds::named(origin, IRect { x0, x1, ..b }, self.tree.style(f.node), None).r,
+            None => backgrounds::named(origin, b, style, None).r,
         }
     }
 
@@ -1218,7 +1266,7 @@ impl<'a> Builder<'a> {
         let masked = icon(set, style) && self.mask(f, set, line, b, bg);
         let shadow = set.get(Property::BoxShadow);
         if let Value::Grid(i) = shadow {
-            self.shadows(line, i, style, b, round, false);
+            self.box_shadows(line, f, i, style, b, round, false);
         }
         let own = f.node != self.propagated;
         let edge = match round {
@@ -1245,7 +1293,7 @@ impl<'a> Builder<'a> {
             self.background_image(f, set, line, b, style, under);
         }
         if let Value::Grid(i) = shadow {
-            self.shadows(line, i, style, b, round, true);
+            self.box_shadows(line, f, i, style, b, round, true);
         }
         if set.find(Property::BorderImageSource).is_none() || !self.border_image(line, set, b, style) {
             self.borders(line, b, style, round, edge);
@@ -1323,7 +1371,7 @@ impl<'a> Builder<'a> {
     /// `background-image`: the picture over the background color, positioned in the padding box and cut by the border box.
     #[inline(never)]
     fn background_image(&mut self, f: &Fragment, set: Pictures, line: bool, b: IRect, style: &ComputedStyle, round: Option<Shape>) {
-        let area = padding_box(f, style);
+        let area = self.placed_in("padding-box", f, b, style);
         let b = in_view_of_border(style, b);
         let id = match set.get(Property::BackgroundImage) {
             Value::Number(id) => id,
@@ -1378,6 +1426,18 @@ impl<'a> Builder<'a> {
             Value::Number(id) => self.box_layer(false, &f, set, crate::layer::BACKGROUND, id, area, view, 0),
             _ => {}
         }
+    }
+
+    /// `shadows`, for a piece of an inline box on more than one line too: that shows its part of the shadow of all the pieces in a row.
+    #[allow(clippy::too_many_arguments)]
+    fn box_shadows(&mut self, line: bool, f: &Fragment, i: u32, style: &ComputedStyle, b: IRect, round: Option<Shape>, inset: bool) {
+        let Some((x0, x1)) = self.strip else { return self.shadows(line, i, style, b, round, inset) };
+        let by = self.spill(style);
+        let clip = IRect { x0: if x0 < b.x0 { b.x0 } else { b.x0 - by }, y0: b.y0 - by, x1: if x1 > b.x1 { b.x1 } else { b.x1 + by }, y1: b.y1 + by };
+        let (style, b) = (self.tree.style(f.node), IRect { x0, x1, ..b });
+        self.push(line, Item::PushClip(clip));
+        self.shadows(line, i, style, b, radii(self.tree.styles, style, b), inset);
+        self.push(line, Item::PopClip);
     }
 
     /// `box-shadow` (the list `Grid::Shadows` at `i`): the outer shadows under the background, outside the border box (`inset` false), or the
@@ -2510,12 +2570,12 @@ fn edge_of(style: &ComputedStyle) -> Bleed {
     for ((w, s, c), by) in sides.into_iter().zip(&mut under) {
         let (w, s, c) = (style.px(w), style.get(s), style.color(c));
         let shown = w > 0.0 && !matches!(s, Value::Keyword(Keyword::None | Keyword::Hidden));
-        opaque &= shown && c.a == 255 && !matches!(s, Value::Keyword(Keyword::Dashed | Keyword::Dotted));
+        opaque &= w <= 0.0 || shown && c.a == 255 && !matches!(s, Value::Keyword(Keyword::Dashed | Keyword::Dotted));
         even &= shown && c == color && s == Value::Keyword(Keyword::Solid);
         *by = w / if s == Value::Keyword(Keyword::Double) { 6.0 } else { 2.0 };
     }
     match () {
-        _ if opaque => Bleed::Under(under),
+        _ if opaque && under != [0.0; 4] => Bleed::Under(under),
         _ if even => Bleed::Shared,
         _ => Bleed::Own,
     }
