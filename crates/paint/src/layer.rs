@@ -115,7 +115,7 @@ pub(crate) fn last(side: Option<f32>, repeat: bool, at: impl Fn(f32) -> f32, loo
     let off = cut(f64::from(at((room - side) as f32)));
     let (from, len) = if off > 0.0 { ((loose.0 + off).round() as i32, side) } else { (whole.0 + off.round() as i32, side + off) };
     let less = len.round() - len;
-    Some((from, if less > 0.0 { ((1.0 - less) * 255.0).round() as u8 } else { 255 }))
+    Some((from, if less > 0.0 { ((1.0 - less) * 256.0).round().min(255.0) as u8 } else { 255 }))
 }
 
 /// The pictures that were scaled, by (the pixels of the picture, width, height, the bits of the room of a picture of shapes, or `NEAREST`).
