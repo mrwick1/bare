@@ -63,7 +63,7 @@ fn italic_with_no_italic_face_moves_the_ink() {
 #[test]
 fn bold_and_regular_on_one_page_each_keep_their_own_look() {
     // Regular text first makes the instance of the face: the bold line must not reuse it.
-    let html = "<style>@font-face { font-family: Lato; src: url(l.ttf) } body { margin: 0; background: #fff; color: #000; font: 40px Lato }</style><p>Wilfred</p><p style=\"font-weight: 700\">Wilfred</p>";
+    let html = "<!doctype html><style>@font-face { font-family: Lato; src: url(l.ttf) } body { margin: 0; background: #fff; color: #000; font: 40px Lato } p { margin: 0 }</style><p>Wilfred</p><p style=\"font-weight: 700\">Wilfred</p>";
     let mut doc = tree::parse(html);
     let viewport = (600.0, 200.0);
     let mut rules = RuleSet::new(viewport);
@@ -96,4 +96,12 @@ fn a_painter_that_is_used_again_does_not_draw_the_glyphs_of_the_faces_before() {
     let heavy = page_of(&mut painter, INTER, "font-weight: 900");
     assert!(dark(&heavy) > dark(&light));
     assert!(heavy.pixels == page_of(&mut Painter::new(), INTER, "font-weight: 900").pixels);
+}
+
+#[test]
+fn a_bold_bar_is_one_shape() {
+    // The top of the `l` in Chrome 159, and the next row.
+    let c = page("font-weight: 700");
+    let row = |y| [53, 54, 57, 58].map(|x| c.pixel(x, y) & 0xff);
+    assert_eq!([row(8), row(9)], [[242, 236, 236, 255], [85, 0, 0, 224]]);
 }

@@ -369,11 +369,27 @@ impl Glyphs {
     }
 }
 
+/// Is the outline one convex shape of straight lines, for example an `l` or a dash?
+fn is_plain(segs: &[Seg]) -> bool {
+    let n = segs.len();
+    let mut turns = (0..n).map(|i| {
+        let (Seg::Line(a, b), Seg::Line(c, d)) = (segs[i], segs[(i + 1) % n]) else { return f32::NAN };
+        if b != c { f32::NAN } else { (b.0 - a.0) * (d.1 - c.1) - (b.1 - a.1) * (d.0 - c.0) }
+    }).filter(|t| *t != 0.0).peekable();
+    turns.peek().copied().is_some_and(|t| turns.all(|u| u * t > 0.0))
+}
+
 /// The outline of a letter with a line drawn along it, as Skia makes a letter bold: the line is 1/24 of the size wide up to 9 px, and 1/32 of it from
 /// 36 px.
 fn heavier(segs: &mut Vec<Seg>, size: f32) {
     let wide = size * (1.0 / 24.0 + (size.clamp(9.0, 36.0) - 9.0) / 27.0 * (1.0 / 32.0 - 1.0 / 24.0));
     let line = crate::stroke::along(segs, wide / 2.0);
+    if is_plain(segs) {
+        // The outer side of the line holds the rest. Skia leaves the rest out, and that changes the pixels at the edges.
+        let tall = |s: &[Seg]| s.iter().fold(f32::MIN, |m, s| m.max(s.start().1)) - s.iter().fold(f32::MAX, |m, s| m.min(s.start().1));
+        *segs = line.chunk_by(|a, b| a.end() == b.start()).max_by(|a, b| tall(a).total_cmp(&tall(b))).unwrap_or_default().to_vec();
+        return;
+    }
     // The line turns clockwise. The letter must turn the same way, or one takes the other away.
     let turn: f32 = segs.iter().map(|s| (s.start(), s.end())).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
     if turn < 0.0 {
