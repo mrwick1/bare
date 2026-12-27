@@ -10,7 +10,7 @@ The test is `kerning_first_letter.rs`.
 
 ## Cost
 
-COST
+74 rows (`browser_load`, and the inline, text, wrap and font rows of `bare-stress`): mean +0.006%, no row over the rule.
 
 ## Gap
 
