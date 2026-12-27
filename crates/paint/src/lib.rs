@@ -62,7 +62,7 @@ use bare_html::dom::NodeId;
 use bare_layout::fragment::Layout;
 use bare_layout::scroll::Areas;
 use std::collections::HashMap;
-use canvas::{Canvas, IRect};
+use canvas::{Canvas, IRect, Rim};
 use display::{DisplayList, Item};
 use glyphs::{FaceId, Glyphs, SUBPIXELS, WEB};
 
@@ -113,7 +113,7 @@ pub struct Painter {
     saved: Vec<u32>,
     /// The round clips that are open: the pixels they keep, the shape in device pixels, and where the kept pixels start in `saved`.
     /// The last one: a picture comes first in the clip.
-    rounds: Vec<(IRect, canvas::Shape, usize, bool)>,
+    rounds: Vec<(IRect, canvas::Shape, usize, Rim)>,
     /// The bitmaps of turned boxes, to use again (`turned`).
     spare: Vec<Vec<u32>>,
     /// The translations that are open: what to go back to at `PopScroll` and `PopFixed`.
@@ -149,16 +149,17 @@ fn dev(r: IRect, s: f32) -> IRect {
 }
 
 /// Give the pixels of `r` outside of `sh` their old colors back. `saved`: those of the corners.
-fn uncover(canvas: &mut Canvas, r: IRect, mut saved: &[u32], sh: &canvas::Shape, picture: bool) {
+fn uncover(canvas: &mut Canvas, r: IRect, mut saved: &[u32], sh: &canvas::Shape, rim: Rim) {
     for c in sh.corners(r) {
-        canvas.restore_outside(c, saved, sh, picture);
+        canvas.restore_outside(c, saved, sh, rim);
         saved = &saved[c.area()..];
     }
 }
 
 /// Is the first thing that `items` draws a picture? Chrome has another rounding for the edge of a round clip then.
-fn pictured(items: &[Item]) -> bool {
-    items.iter().find(|i| !matches!(i, Item::PushClip(_))).is_some_and(|i| matches!(i, Item::Image { .. } | Item::Layer { .. }))
+fn pictured(items: &[Item]) -> Rim {
+    let picture = items.iter().find(|i| !matches!(i, Item::PushClip(_))).is_some_and(|i| matches!(i, Item::Image { .. } | Item::Layer { .. }));
+    if picture { Rim::Picture } else { Rim::Each }
 }
 
 /// `sh` in device pixels.
@@ -261,7 +262,7 @@ struct State<'a, 'v> {
     clips: &'a mut Vec<IRect>,
     layers: &'a mut Vec<(IRect, u8, usize)>,
     saved: &'a mut Vec<u32>,
-    rounds: &'a mut Vec<(IRect, canvas::Shape, usize, bool)>,
+    rounds: &'a mut Vec<(IRect, canvas::Shape, usize, Rim)>,
     offsets: &'a mut Vec<(i32, i32)>,
     scaled: &'a mut layer::Scaled,
     row: &'a mut Vec<u32>,
@@ -421,18 +422,18 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 }
                 st.saved.truncate(from);
             }
-            Item::PushRound(k) => {
+            Item::PushRound(k) | Item::PushEdge(k) => {
                 // The pixels under the corners are kept; at `PopRound` the ones outside the curve get them back.
                 let sh = shape(k);
                 let r = round::reach(sh.r, canvas.by).intersect(clip).intersect(bounds);
-                st.rounds.push((r, sh, st.saved.len(), pictured(each.as_slice())));
+                st.rounds.push((r, sh, st.saved.len(), if matches!(item, Item::PushEdge(_)) { Rim::Layer } else { pictured(each.as_slice()) }));
                 for c in sh.corners(r) {
                     canvas.save(c, st.saved);
                 }
             }
             Item::PopRound => {
-                let (r, sh, from, picture) = st.rounds.pop().expect("a round clip is open");
-                uncover(canvas, r, &st.saved[from..], &sh, picture);
+                let (r, sh, from, rim) = st.rounds.pop().expect("a round clip is open");
+                uncover(canvas, r, &st.saved[from..], &sh, rim);
                 st.saved.truncate(from);
             }
             Item::PushClip(r) => st.clips.push(at(r).intersect(clip)),
@@ -463,8 +464,8 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             }
             Item::PushFixed => {
                 // A fixed box is cut by the window only, and does not move. The round clips that are open cut what they hold up to here.
-                for &(r, sh, from, picture) in st.rounds.iter().rev() {
-                    uncover(canvas, r, &st.saved[from..], &sh, picture);
+                for &(r, sh, from, rim) in st.rounds.iter().rev() {
+                    uncover(canvas, r, &st.saved[from..], &sh, rim);
                 }
                 st.offsets.push(off);
                 off = st.base;

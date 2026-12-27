@@ -22,11 +22,26 @@ struct Mask<'a> {
     again: &'a mut Vec<Dot>,
     /// `None`: nothing is cut.
     clip: Option<IRect>,
+    /// Only the pixels in it are drawn.
+    shown: IRect,
 }
+
+/// A line of `lines`, from `a` to `b` in 1/64 px, with the clip that cuts it and the pixels that it is drawn in.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Line {
+    pub a: (i32, i32),
+    pub b: (i32, i32),
+    pub clip: Option<IRect>,
+    pub shown: IRect,
+}
+
+/// All the pixels.
+pub const ALL: IRect = IRect { x0: i32::MIN, y0: i32::MIN, x1: i32::MAX, y1: i32::MAX };
 
 impl Mask<'_> {
     fn add(&mut self, x: i32, y: i32, a: i32, straight: bool, pair: bool) {
-        if a > 0 && (0..self.w).contains(&x) && (0..self.h).contains(&y) {
+        let s = self.shown;
+        if a > 0 && (0..self.w).contains(&x) && (0..self.h).contains(&y) && (s.x0..s.x1).contains(&x) && (s.y0..s.y1).contains(&y) {
             let at = (y * self.w + x) as usize;
             if let (Some(px), true) = (&mut self.px, straight) {
                 px[at] = 255 - ((255 - px[at] as i32) * (255 - a) + 127).div_euclid(255) as u8;
@@ -100,10 +115,25 @@ impl Mask<'_> {
 
 /// Draw `segs` as lines of 1 px in a box of `w` by `h`, whose corner is `corner` in their numbers. `clip` cuts the box later: Skia cuts each
 /// line there first, 1 px outside of it, and that changes its slope a bit. `px`: see `Mask`. `again`: the pixels.
-pub fn draw(segs: &[Seg], px: Option<&mut [u8]>, again: &mut Vec<Dot>, clip: Option<IRect>, corner: (i32, i32), (w, h): (usize, usize)) {
+pub fn draw(segs: &[Seg], px: Option<&mut [u8]>, again: &mut Vec<Dot>, clip: Option<IRect>, corner: (i32, i32), size: (usize, usize)) {
+    let mut all = Vec::new();
+    lines(segs, clip, corner, ALL, &mut all);
+    draw_lines(&all, px, again, size);
+}
+
+/// Draw the lines in a box of `w` by `h`, as `draw`.
+pub fn draw_lines(all: &[Line], px: Option<&mut [u8]>, again: &mut Vec<Dot>, (w, h): (usize, usize)) {
+    let mut mask = Mask { px, w: w as i32, h: h as i32, again, clip: None, shown: ALL };
+    for l in all {
+        (mask.clip, mask.shown) = (l.clip, l.shown);
+        mask.line(l.a, l.b);
+    }
+}
+
+/// The lines that `draw` draws for `segs`, from the corner of its box.
+pub fn lines(segs: &[Seg], clip: Option<IRect>, corner: (i32, i32), shown: IRect, out: &mut Vec<Line>) {
     let moved = |c: IRect| IRect { x0: c.x0.saturating_sub(corner.0), y0: c.y0.saturating_sub(corner.1), x1: c.x1.saturating_sub(corner.0), y1: c.y1.saturating_sub(corner.1) };
     let around = clip.map(|c| [c.x0 as f32 - 1.0, c.y0 as f32 - 1.0, c.x1 as f32 + 1.0, c.y1 as f32 + 1.0]);
-    let mut mask = Mask { px, w: w as i32, h: h as i32, again, clip: None };
     let clip = clip.map(moved);
     let dot6 = |p: Pt| ((p.0 * 64.0) as i32 - corner.0 * 64, (p.1 * 64.0) as i32 - corner.1 * 64);
     for s in segs {
@@ -142,8 +172,7 @@ pub fn draw(segs: &[Seg], px: Option<&mut [u8]>, again: &mut Vec<Dot>, clip: Opt
                 let (a, b) = (dot6(a), dot6(b));
                 // The box of the line. Skia looks at the clip only inside of it.
                 let own = IRect { x0: (a.0.min(b.0) >> 6) - 1, y0: (a.1.min(b.1) >> 6) - 1, x1: ((a.0.max(b.0) + 63) >> 6) + 1, y1: ((a.1.max(b.1) + 63) >> 6) + 1 };
-                mask.clip = clip.map(|c| c.intersect(own)).filter(|&c| c != own);
-                mask.line(a, b);
+                out.push(Line { a, b, clip: clip.map(|c| c.intersect(own)).filter(|&c| c != own), shown });
             }
             from = to;
         }

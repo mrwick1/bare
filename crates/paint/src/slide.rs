@@ -2,7 +2,7 @@
 //! with all that it holds. So the edges of its shapes and pictures are between two pixels, and cover them in part. Text moves in x only, and goes to
 //! the nearest pixel in y. A blurred shadow does not move, and neither do the tiles of a picture that repeats.
 
-use crate::canvas::{Canvas, IRect, Shape};
+use crate::canvas::{Canvas, IRect, Rim, Shape};
 use crate::display::Item;
 use crate::gradient::Edge;
 use crate::layer::{Layer, Part};
@@ -76,8 +76,8 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, item: Item, next: Option
             let seen = reach(sh.r, by).intersect(clip);
             st.clips.push(seen);
             // A round clip right inside cuts the same edges.
-            let r = if matches!(next, Some(Item::PushRound(_))) { IRect { x0: 0, y0: 0, x1: 0, y1: 0 } } else { seen.intersect(canvas.bounds()) };
-            st.rounds.push((r, sh, st.saved.len(), false));
+            let r = if matches!(next, Some(Item::PushRound(_) | Item::PushEdge(_))) { IRect { x0: 0, y0: 0, x1: 0, y1: 0 } } else { seen.intersect(canvas.bounds()) };
+            st.rounds.push((r, sh, st.saved.len(), Rim::Each));
             if !r.is_empty() {
                 canvas.save(r, st.saved);
             }
@@ -85,7 +85,7 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, item: Item, next: Option
         Item::PopClip => {
             let (r, sh, from, _) = st.rounds.pop().expect("a clip is open");
             if !r.is_empty() {
-                canvas.restore_outside(r, &st.saved[from..], &sh, false);
+                canvas.restore_outside(r, &st.saved[from..], &sh, Rim::Each);
             }
             st.saved.truncate(from);
             st.clips.pop();
@@ -106,6 +106,6 @@ fn cut(st: &mut State, canvas: &mut Canvas, shape: &Shape, clip: IRect, paint: i
     let from = st.saved.len();
     canvas.save(r, st.saved);
     paint(st, canvas);
-    canvas.restore_outside(r, &st.saved[from..], shape, true);
+    canvas.restore_outside(r, &st.saved[from..], shape, Rim::Picture);
     st.saved.truncate(from);
 }

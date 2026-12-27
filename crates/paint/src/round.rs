@@ -7,6 +7,8 @@
 
 use crate::analytic::{self, Dot, Pt, Seg, Whole};
 use crate::canvas::{IRect, Shape};
+use crate::gradient::raster_tile;
+use crate::hair;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -16,7 +18,7 @@ const KEPT_BYTES: usize = 4096;
 /// The largest mask that is made: a corner of about 2,000 px.
 pub(crate) const MAX: usize = 1 << 22;
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone)]
 struct Key {
     outer: [f32; 8],
     under: [f32; 4],
@@ -29,6 +31,8 @@ struct Key {
     rows: i32,
     /// The part of a pixel that the shape is moved by.
     by: (f32, f32),
+    /// A ring of 1 px: its lines (`thin`). The place on the page changes some of them by 1/64 px.
+    lines: Vec<hair::Line>,
 }
 
 /// The coverage of one shape, or of a ring.
@@ -68,6 +72,11 @@ impl Round {
 
     /// `new`, moved by `by` pixels.
     pub fn slid(s: &Shape, hole: Option<&Shape>, by: (f32, f32)) -> Option<Round> {
+        Round::placed(s, hole, by, (0, 0))
+    }
+
+    /// `slid`, on a canvas that starts at `nest` on the page.
+    pub fn placed(s: &Shape, hole: Option<&Shape>, by: (f32, f32), nest: (i32, i32)) -> Option<Round> {
         let r = s.r;
         let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
         if w <= 0 || h <= 0 {
@@ -109,7 +118,14 @@ impl Round {
         }
         let small = analytic::is_small(w as usize, h as usize);
         let hole = hole.map(|i| (IRect { x0: i.r.x0 - r.x0, y0: i.r.y0 - r.y0, x1: i.r.x1 - r.x0 - cut_x, y1: i.r.y1 - r.y0 - cut_y }, i.rad));
-        let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 }, by: part };
+        let lines = match &hole {
+            Some((i, q)) if i.x0 == 1 && s.under == [0.0; 4] && is_stroke(&rad, *i, q, (mw - more.0, mh - more.1)) => {
+                let at = [r.x0 + nest.0, r.y0 + nest.1, r.x1 + nest.0, r.y1 + nest.1];
+                if on_tile_edge(at, &rad, by) { thin(at, &rad, by, (cut_x, cut_y)) } else { Vec::new() }
+            }
+            _ => Vec::new(),
+        };
+        let key = Key { outer: rad, under: s.under, inner: hole, w: mw, h: mh, small, rows: if hole.is_some() { h.min(mh.max(64)) } else { 0 }, by: part, lines };
         let (mask, alone) = MASKS.with_borrow_mut(|m| {
             if let Some(k) = m.iter().position(|e| e.0 == key) {
                 m[..=k].rotate_right(1);
@@ -123,6 +139,7 @@ impl Round {
             let [a, b, c, d, e, f, g, h2] = rad;
             let rad = [a - ul, b - ut, c - ur, d - ut, e - ur, f - ub, g - ul, h2 - ub].map(|v| v.max(0.0));
             match &hole {
+                _ if !key.lines.is_empty() => hair::draw_lines(&key.lines, Some(&mut mask), &mut dots, (mw as usize, mh as usize)),
                 // Square edges between two pixels.
                 None if more != (0, 0) && rad == [0.0; 8] => crate::edges::fill(own, &mut mask, mw as usize),
                 Some((i, q)) if more != (0, 0) && rad == [0.0; 8] && *q == [0.0; 8] && [i.y0, iw - i.x1, ih - i.y1] == [i.x0; 3] => {
@@ -216,6 +233,66 @@ fn is_stroke(o: &[f32; 8], r: IRect, i: &[f32; 8], (w, h): (i32, i32)) -> bool {
     [r.y0, w - r.x1, h - r.y1] == [side; 3]
         && *o != [0.0; 8]
         && o.chunks_exact(2).zip(i.chunks_exact(2)).all(|(o, i)| (o == [0.0; 2] && i == [0.0; 2]) || (o[0] == o[1] && i[0] == i[1] && (o[0] - i[0] - side as f32).abs() < 1e-3))
+}
+
+/// Does the edge of a raster tile cut a corner of the box `r` with the radii `q`, moved by `by`? In a tile, a corner has the same pixels at each place
+/// but for a few of them, and working them out for each place costs more than it gives.
+fn on_tile_edge(r: [i32; 4], q: &[f32; 8], by: (f32, f32)) -> bool {
+    let cut = |at: i32, by: f32, q: f32, end: bool| {
+        let (at, q) = (at + by.floor() as i32, q.ceil() as i32);
+        let (a, b) = if end { (at - q - 1, at + 1) } else { (at - 1, at + q + 1) };
+        raster_tile(a) != raster_tile(b)
+    };
+    cut(r[0], by.0, q[0].max(q[6]), false) || cut(r[2], by.0, q[2].max(q[4]), true) || cut(r[1], by.1, q[1].max(q[3]), false) || cut(r[3], by.1, q[5].max(q[7]), true)
+}
+
+/// The lines of a ring of 1 px, for a mask that leaves out `cut` columns and rows: the outer edge is `r` on the page, with the radii `q`, and it is
+/// moved by `by`. Chrome works out each corner with the numbers of its raster tile, which changes some points by 1/64 px, and cuts it at the
+/// edge of the tile.
+fn thin(r: [i32; 4], q: &[f32; 8], by: (f32, f32), cut: (i32, i32)) -> Vec<hair::Line> {
+    let own = [r[0] as f32 + 0.5, r[1] as f32 + 0.5, r[2] as f32 - 0.5, r[3] as f32 - 0.5];
+    let (x0, y0) = (r[0] + by.0.floor() as i32, r[1] + by.1.floor() as i32);
+    let mut out = Vec::with_capacity(40);
+    let mut segs = Vec::new();
+    // The ends of each corner in the mask, in 1/64 px.
+    let mut ends = [[(0, 0); 2]; 4];
+    for (k, c) in corners(own, &q.map(|v| (v - 0.5).max(0.0))).into_iter().enumerate() {
+        // Where the mask starts, for this corner.
+        let zero = (x0 + if k == 1 || k == 2 { cut.0 } else { 0 }, y0 + if k >= 2 { cut.1 } else { 0 });
+        let side = |f: fn(Pt) -> f32, by: f32| {
+            let (a, b) = (f(c[0]) + by, f(c[2]) + by);
+            (a.min(b).floor() as i32 - 1, a.max(b).ceil() as i32 + 1)
+        };
+        let (xs, ys) = (side(|p| p.0, by.0), side(|p| p.1, by.1));
+        let (tx, ty) = (raster_tile(xs.0), raster_tile(ys.0));
+        let local = |p: Pt, t: (i32, i32)| (p.0 + (by.0 - t.0 as f32), p.1 + (by.1 - t.1 as f32));
+        ends[k] = [c[0], c[2]].map(|p| {
+            let p = local(p, (tx, ty));
+            ((p.0 * 64.0) as i32 + (tx - zero.0) * 64, (p.1 * 64.0) as i32 + (ty - zero.1) * 64)
+        });
+        if c[0] == c[2] {
+            continue;
+        }
+        for ty in (ty..ys.1).step_by(254).take_while(|t| *t + 1 < ys.1) {
+            for tx in (tx..xs.1).step_by(254).take_while(|t| *t + 1 < xs.1) {
+                segs.clear();
+                conic(&mut segs, c.map(|p| local(p, (tx, ty))), std::f32::consts::FRAC_1_SQRT_2);
+                // The page starts at 0, but what a script moved can be left of it or above it.
+                let low = |t: i32, v: i32| if t == 0 && v < 0 { i32::MIN } else { 0 };
+                let clip = IRect { x0: low(tx, xs.0), y0: low(ty, ys.0), x1: 256, y1: 256 };
+                let first = |t: i32, zero: i32| if t == 0 { i32::MIN } else { t + 1 - zero };
+                let shown = IRect { x0: first(tx, zero.0), y0: first(ty, zero.1), x1: tx + 255 - zero.0, y1: ty + 255 - zero.1 };
+                hair::lines(&segs, Some(clip), (zero.0 - tx, zero.1 - ty), shown, &mut out);
+            }
+        }
+    }
+    for k in 0..4 {
+        let (a, b) = (ends[(k + 3) % 4][1], ends[k][0]);
+        if a != b {
+            out.push(hair::Line { a, b, clip: None, shown: hair::ALL });
+        }
+    }
+    out
 }
 
 /// The corners of the box `r` with the radii `q` (as in `Shape`), clockwise from the top left: where the curve starts, the corner, where it ends.
