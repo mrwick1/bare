@@ -42,6 +42,8 @@ mod generated_tests;
 #[cfg(test)]
 mod text_css_tests;
 #[cfg(test)]
+mod text_balance_tests;
+#[cfg(test)]
 mod columns_tests;
 #[cfg(test)]
 mod turns_tests;
@@ -152,6 +154,8 @@ pub struct Cx<'a> {
     pub(crate) tracks: Option<fragment::Tracks>,
     /// Give every inline box its own fragment, and every `br` a zero-width one (`layout_uncull`).
     pub(crate) uncull: bool,
+    /// The lines are only counted (`inline::balance`): a box in a line needs its width, not its layout.
+    pub(crate) counting: bool,
     /// The results kept for the next layout, and the ones of the last layout (`keep.rs`). `None` outside the window.
     pub(crate) keep: Option<keep::Keep<'a>>,
     /// Is the next `block::sized` for a stable block, and where was it in the last layout (`keep.rs`)?
@@ -206,7 +210,7 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
         let _observe = bare_observe::process::span("layout", "layout");
     let out = keep.as_mut().map_or_else(|| Vec::with_capacity(doc.len()), |k| k.kept.room(doc.len()));
     let flows = flow::Flows::new(doc, styles, viewport);
-    let mut cx = Cx { flows: flows.as_ref(), flow: Default::default(), across: Fast::default(), tree: boxes::Tree::new(doc, styles), out, depth: 0, marker: None, number: 0, sizes: Fast::default(), measuring: 0, spare: Vec::new(), floats: Default::default(), bars: Fast::default(), again: 0, rel: Fast::default(), fixed: false, waiting: 0, unknown: Default::default(), work: 0, budget, scrolls: 0, items: 0, memo_from: if probe.is_some() { u64::MAX } else { memo::start().min(budget) }, open: 0, fx: Vec::new(), memo: Default::default(), probe, tracks: None, uncull, keep, next: keep::Next::No, statics: 0, sets: 0, subs: Default::default() };
+    let mut cx = Cx { flows: flows.as_ref(), flow: Default::default(), across: Fast::default(), tree: boxes::Tree::new(doc, styles), out, depth: 0, marker: None, number: 0, sizes: Fast::default(), measuring: 0, spare: Vec::new(), floats: Default::default(), bars: Fast::default(), again: 0, rel: Fast::default(), fixed: false, waiting: 0, unknown: Default::default(), work: 0, budget, scrolls: 0, items: 0, memo_from: if probe.is_some() { u64::MAX } else { memo::start().min(budget) }, open: 0, fx: Vec::new(), memo: Default::default(), probe, tracks: None, uncull, counting: false, keep, next: keep::Next::No, statics: 0, sets: 0, subs: Default::default() };
     // Most pages make about one fragment for each DOM node: one for each element and each text on one line, none for
     // the `head` and for the spaces between blocks. Room for that many at once saves the copies of a `Vec` that grows.
     let mut height = 0.0;

@@ -40,3 +40,10 @@ fn a_rectangle_at_half_a_pixel() {
     near(&c, [4, 5, 6, 54, 55, 56].into_iter().map(|x| (x, 20)), &[0xffffff, 0xe0a196, 0xbe442f, 0x4c44a2, 0xa4a1d2, 0xffffff]);
     near(&c, [4, 5, 6, 44, 45, 46].into_iter().map(|y| (30, y)), &[0xffffff, 0xc97c76, 0xaf443f, 0x3e44b0, 0xc4c7e8, 0xffffff]);
 }
+
+#[test]
+fn a_stop_keeps_its_opacity_as_it_is() {
+    // .1 of 255 is 25.5: not cut to 26 before the color is mixed.
+    let c = draw("<linearGradient id=o><stop stop-opacity=.1 /><stop offset=1 stop-opacity=.1 /></linearGradient><rect width=50 height=50 fill='url(#o)'/>");
+    assert_eq!(c.pixel(20, 20) & 0xff_ffff, 0xe6_e6e6);
+}
