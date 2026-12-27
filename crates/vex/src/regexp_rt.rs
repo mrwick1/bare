@@ -494,13 +494,7 @@ impl Realm {
     /// The substring of `s` from `a` to `b`.
     #[inline(always)]
     pub(crate) fn substring(&mut self, s: Str, a: usize, b: usize) -> Value {
-        let heap = &mut self.heap;
-        let r = match s.chars() {
-            Some(Chars::One(c)) => Str::new(heap, Chars::One(&c[a..b])),
-            Some(Chars::Two(c)) => Str::new(heap, Chars::Two(&c[a..b])),
-            None => Str::new(heap, Chars::One(&[])),
-        };
-        r.expect("memory").value()
+        Str::slice(&mut self.heap, s, a, b).expect("memory").value()
     }
 
     /// The result array of the match in `Rx::out`: the groups, then `index`, `input` and `groups`.

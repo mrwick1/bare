@@ -3,7 +3,7 @@
 //! A value is 8 bytes and `Copy`, so it cannot hold a list. `font-family` holds the keyword `serif`, `sans-serif` or `monospace` for a list
 //! that is only that word. Any other list gets a number from `intern`: `Value::Number(id << 2 | face)`. `id` stands for the list, the same
 //! in every document of the process. `face` is the built-in face that the first name gives (see `face_of_name`), so that layout needs no
-//! table lookup. `text` gives the list back as Chrome writes it. The first `id` is 1.
+//! table lookup. `text` gives the list back as Chrome writes it. The first `id` is 1 (`INITIAL`).
 
 use crate::tokenizer::Token;
 use crate::values::{Keyword, Value};
@@ -28,10 +28,21 @@ struct List {
     names: Box<[Name]>,
 }
 
-#[derive(Default)]
 struct Table {
     lists: Vec<List>,
     by_text: HashMap<Arc<str>, u32>,
+}
+
+/// The initial value of `font-family`: the list `"Times New Roman"`, as in Chrome on Linux. It is the first list of the table. The built-in face
+/// for it is Noto Sans: with no installed fonts, a page that names no font keeps the sans face.
+pub const INITIAL: Value = Value::Number((1 << 2) as f32);
+
+impl Default for Table {
+    fn default() -> Table {
+        let names = vec![Name { text: "Times New Roman".into(), generic: false }];
+        let text: Arc<str> = serialise(&names).into();
+        Table { by_text: HashMap::from([(text.clone(), 1)]), lists: vec![List { text, names: names.into() }] }
+    }
 }
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
@@ -199,8 +210,8 @@ pub fn names(v: Value) -> Option<Box<[Name]>> {
 
 fn get(n: f32) -> Option<ListRef> {
     let id = (n as u32 >> 2).checked_sub(1)? as usize;
-    let guard = TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref()?.lists.get(id).map(|l| ListRef { text: l.text.clone(), names: l.names.clone() })
+    let mut guard = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(Table::default).lists.get(id).map(|l| ListRef { text: l.text.clone(), names: l.names.clone() })
 }
 
 struct ListRef {

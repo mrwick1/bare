@@ -88,7 +88,7 @@ pub(crate) fn cs_host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a
             let ok = store.caches().put(&origin, &name, &req_headers, CacheEntry { url, vary, status, status_text, headers, body, resp_url });
             Ok(s.boolean(ok))
         }
-        // match(name or null, url or null, method, headers, ignoreSearch, ignoreMethod, ignoreVary, first)
+        // match(name or null, url or null, method, headers, ignoreSearch, ignoreMethod, ignoreVary, first, no bodies)
         //   -> [[status, statusText, headers, Uint8Array, URL, request URL, request headers]]
         // deleteEntries(name, url, method, headers, ...options) -> bool (op 6)
         5 | 6 => {
@@ -97,7 +97,7 @@ pub(crate) fn cs_host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a
             let url = arg_s::<E>(s, a, 2);
             let url = if matches!(s.type_of(url), Type::Null | Type::Undefined) { None } else { Some(d.string_arg_s(s, url)?) };
             let (method, headers) = (text(d, s, a, 3)?, lines(&text(d, s, a, 4)?));
-            let (ignore_search, ignore_method, ignore_vary, first) = (flag::<E>(s, a, 5), flag::<E>(s, a, 6), flag::<E>(s, a, 7), flag::<E>(s, a, 8));
+            let (ignore_search, ignore_method, ignore_vary, first, no_bodies) = (flag::<E>(s, a, 5), flag::<E>(s, a, 6), flag::<E>(s, a, 7), flag::<E>(s, a, 8), flag::<E>(s, a, 9));
             let q = url.as_deref().map(|url| Query { url, method: &method, headers: &headers, ignore_search, ignore_method, ignore_vary });
             if op == 6 {
                 let ok = match (&q, &name) {
@@ -106,7 +106,7 @@ pub(crate) fn cs_host<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a
                 };
                 return Ok(s.boolean(ok));
             }
-            let found = store.caches().find(&origin, name.as_deref(), q.as_ref(), first);
+            let found = store.caches().find_bodies(&origin, name.as_deref(), q.as_ref(), first, !no_bodies);
             let mut out = Vec::with_capacity(found.len());
             for e in found {
                 let items = [s.number(f64::from(e.status)), s.string(&e.status_text)?, s.string(&join(&e.headers))?, s.new_uint8_array(e.body.to_vec())?, s.string(&e.resp_url)?, s.string(&e.url)?, s.string(&join(&e.vary))?];

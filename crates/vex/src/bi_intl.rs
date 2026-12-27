@@ -50,6 +50,9 @@ mod resolved_tests;
 #[path = "bi_intl_supported_values_tests.rs"]
 mod supported_values_tests;
 #[cfg(test)]
+#[path = "bi_intl_compact_tests.rs"]
+mod compact_tests;
+#[cfg(test)]
 #[path = "bi_intl_live_sites_tests.rs"]
 mod live_sites_tests;
 #[cfg(test)]
