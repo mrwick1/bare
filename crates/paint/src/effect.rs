@@ -62,7 +62,7 @@ pub fn reach(ops: &[Op]) -> f32 {
 
 /// Draw `body` into the bitmap `r` (canvas pixels), which holds `pixels`. The clips and the round clips that are open around do not count.
 pub(crate) fn into(st: &mut State, body: &[Item], r: IRect, off: (i32, i32), pixels: Vec<u32>) -> Vec<u32> {
-    let mut sub = Canvas { width: (r.x1 - r.x0) as u32, height: (r.y1 - r.y0) as u32, pixels: Pixels::Own(pixels), by: (0.0, 0.0) };
+    let mut sub = Canvas { width: (r.x1 - r.x0) as u32, height: (r.y1 - r.y0) as u32, pixels: Pixels::Own(pixels), by: (0.0, 0.0), nest: (0, 0) };
     let rounds = std::mem::take(st.rounds);
     let base = st.base;
     st.base = (base.0 - r.x0, base.1 - r.y0);
@@ -185,7 +185,7 @@ fn coverage(st: &mut State, e: &Effect, r: IRect, off: (i32, i32)) -> Vec<u8> {
     if let Some((from, count, evenodd)) = e.clip {
         let (tx, ty) = ((off.0 - r.x0) as f32, (off.1 - r.y0) as f32);
         let pts: Vec<(f32, f32)> = list.points[from as usize..(from + count) as usize].iter().map(|&(x, y)| (x * s + tx, y * s + ty)).collect();
-        let mut c = Canvas { width: w, height: h, pixels: Pixels::Own(take(st, n, 0xff00_0000)), by: (0.0, 0.0) };
+        let mut c = Canvas { width: w, height: h, pixels: Pixels::Own(take(st, n, 0xff00_0000)), by: (0.0, 0.0), nest: (0, 0) };
         let all = c.bounds();
         c.fill_poly_rule(&pts, evenodd, 0xffff_ffff, all);
         let px = c.pixels.into_vec();

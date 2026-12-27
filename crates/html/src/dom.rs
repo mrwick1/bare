@@ -638,7 +638,8 @@ struct LazyPixels {
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
     /// Decodes the file of a picture that is kept as its file (the closure owns the file).
     file: Option<Box<dyn Fn() -> std::sync::Arc<[u32]> + Send + Sync>>,
-    draw: Option<Draw>,
+    /// The text of a picture of shapes, and what draws it.
+    draw: Option<(std::sync::Arc<str>, Draw)>,
     /// The size of a picture of shapes, as its file gives it.
     own: Option<Own>,
 }
@@ -753,8 +754,8 @@ pub struct Own {
     pub ratio: f32,
 }
 
-/// Draws a vector picture at a width and a height.
-type Draw = Box<dyn Fn(u32, u32) -> Vec<u32> + Send + Sync>;
+/// Draws the text of a vector picture at a width and a height. The last one is the room that the picture has, before its sides go to whole pixels.
+type Draw = fn(&str, (u32, u32), (f32, f32)) -> Vec<u32>;
 
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
@@ -767,10 +768,10 @@ impl Pixels {
         WeakPixels(std::sync::Arc::downgrade(&self.0))
     }
 
-    /// `lazy` for a picture of shapes: `draw` gives its pixels at any size, and `(w, h)` is its own size.
-    pub fn vector((w, h): (u32, u32), own: Own, draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
-        let make = draw.clone();
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), file: None, draw: Some(Box::new(draw)), own: Some(own) }))
+    /// `lazy` for a picture of shapes: `draw` gives the pixels of `text` at any size, and `(w, h)` is its own size.
+    pub fn vector((w, h): (u32, u32), own: Own, text: std::sync::Arc<str>, draw: Draw) -> Pixels {
+        let make = text.clone();
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || draw(&make, (w, h), (w as f32, h as f32)))), file: None, draw: Some((text, draw)), own: Some(own) }))
     }
 
     /// The size that the file of a picture of shapes gives.
@@ -778,14 +779,19 @@ impl Pixels {
         self.0.own
     }
 
+    /// The text of a picture of shapes.
+    pub fn text(&self) -> Option<&str> {
+        self.0.draw.as_ref().map(|d| &*d.0)
+    }
+
     /// Is it a picture of shapes (`vector`)?
     pub fn is_vector(&self) -> bool {
         self.0.draw.is_some()
     }
 
-    /// The pixels of a picture of shapes at another size.
-    pub fn at(&self, w: u32, h: u32) -> Option<Vec<u32>> {
-        self.0.draw.as_ref().map(|d| d(w, h))
+    /// The pixels of a picture of shapes at another size, or in a `room` with a part of a pixel.
+    pub fn at(&self, w: u32, h: u32, room: (f32, f32)) -> Option<Vec<u32>> {
+        self.0.draw.as_ref().map(|(text, draw)| draw(text, (w, h), room))
     }
 
     /// A picture that is kept as its file. `decode` makes the pixels at a read, and again after they went from the list.
