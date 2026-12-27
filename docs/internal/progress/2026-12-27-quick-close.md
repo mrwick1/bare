@@ -18,8 +18,9 @@ The page of a closed session ends in the background, on the worker thread that o
 - The first tick runs before the receipt. A page that is loaded fires `pagehide` before the receipt, as before.
 - At most 2 pages close at once on a worker (`MAX_DYING`). The third makes the oldest end on the worker thread, as every close did before.
 - The end of input (`Server` drop) hides the pages that still close, without the wait for `load`, and waits for their beacons (bound 2 s each). The server process still ends only after that. Before this change, a live page at exit was dropped with no `pagehide` at all.
-- The claim on the profile (`ProfileUse`) ends at `close`, as before. A new session on the same disk profile joins the open owner (`Profile::open`), so it sees what the old page still writes.
-- Not deferred: `close` with `report: true` (the full report needs the late logs and requests), a page in a window (its own thread), and a run with a tape or the virtual clock (a benchmark counts that work). These keep `finish`.
+- A `close` of a session on a disk profile keeps `finish`: it ends every page of the worker before the receipt. The caller may start another process on that profile next, and the OS lock must be free by then. Without this rule, a `bare-drive` that starts in the 7 s after the receipt finds the default profile locked and runs without the login.
+- An `open` that replaces a session on a disk profile does not wait. The new session joins the open owner of the same profile (`Profile::open`), so it sees what the old page still writes. The page that closes keeps its claim on the profile (`ProfileUse`). So an `open` that puts a saved state in that profile is refused on another worker. On the same worker, it waits for the old page.
+- Also not deferred: `close` with `report: true` (the full report needs the late logs and requests), a page in a window (its own thread), and a run with a tape or the virtual clock (a benchmark counts that work). These keep `finish`.
 
 Rejected: moving the page to a thread of its own (not `Send`). Rejected: waiting for the bytes of a beacon instead of the reply (idea 3): the request goes through `Client::spawn` closures and two protocol writers (HTTP/1 and HTTP/2), and the page has no signal for "written". That is a change in the network crate, not a low-risk one. Not done.
 
@@ -32,14 +33,14 @@ Rejected: moving the page to a thread of its own (not `Send`). Rejected: waiting
 
 - The receipt of `close` counts cookies and the failure as of the call. A cookie set by a late reply is not counted. A page that is loaded and idle gives the same number as before.
 - A page that is not loaded (hung script) fires `pagehide` after `load` or after 5 s, in the background. The page of the next session may start before that. A late write to the shared profile reaches it as it reaches any second session of that profile.
-- A disk profile stays locked (OS lock) until the old page ends, at most 7 s after the receipt. Another process that opens the profile in that time gets "in use". In the same process, a new session joins the owner.
+- A disk profile stays locked (OS lock) after a replacing `open` until the old page ends, at most 7 s, also when the new session uses another profile.
 - The process end waits for the beacons of closed pages (up to 2 s each, in parallel).
 
 ## Measurements
 
-Machine: archMachine, shared with other builds (not quiet). 5 runs per cell, median [min-max]. Baseline: `~/.cache/10wh/bin/bare-mcp` (2b0c4784). New: this branch, release build with symbols. Page and script: `~/.cache/10wh/fix/quick-close/` (`srv.py`, `m.py`, `c20.py`). `BARE_DATA_DIR` is an own folder. Loopback server.
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. 5 runs per cell, median [min-max]. Baseline: `~/.cache/10wh/bin/bare-mcp` (2b0c4784). New: this branch, release build with symbols. Page and script: `~/.cache/10wh/fix/quick-close/` (`srv.py`, `m.py`, `c20.py`). `BARE_DATA_DIR` is an own folder. Loopback server.
 
-`close`, memory profile (the disk profile is within the noise of this table):
+`close`, memory profile:
 
 | page | old | new |
 |---|---|---|
@@ -55,6 +56,15 @@ Replacing `open` of the same page (memory profile): stuck 4014 ms to 17 ms; asyn
 
 The old `close` of the async page took 1 s, not 3 s. Hypothesis: the `open` step already waited part of the 3 s. Not checked.
 
+The final build, with the rule for disk profiles, 5 runs per cell, median:
+
+| profile | page | `close` old | `close` new | replacing `open` old | replacing `open` new |
+|---|---|---|---|---|---|
+| memory | stuck script | 4006 ms | 0 ms | 4017 ms | 15 ms |
+| memory | beacon 1.5 s | 1506 ms | 3 ms | 1519 ms | 23 ms |
+| disk | stuck script | not run again | 4002 ms | 4017 ms (first run) | 15 ms |
+| disk | beacon 1.5 s | not run again | 1506 ms | 1520 ms (first run) | 16 ms |
+
 Process end after the last call (`exit`, stdin closed), final build: stuck 15 ms (old 15-32 ms), beacon 1.5 s 1518 ms (old 32 ms; the wait moved from `close` to the exit, and it does not grow).
 
 20 sessions closed at once (memory profile, one MCP process):
@@ -68,15 +78,14 @@ The server got 20 of 20 beacons in both builds. HWM: 39 to 41 MiB (beacon page),
 
 ## Tests
 
-New file `crates/mcp/src/close_quick_tests.rs` (7 tests, all pass): receipt of `close` with a stuck script; receipt with a slow beacon and the beacon arrives; a replacing `open`; the beacon of a replaced page; end of input waits for the `pagehide` beacon of a page that is not loaded; a `pagehide` write to a disk profile is there for the next session (also in `local.bin` after the end); 20 closes at once with 20 beacons. The timing tests need the new code. The other tests describe behavior that did not change; I checked it on the old binary with the script of the table, not with these tests (not run on the old code: it needs a second full build).
+New file `crates/mcp/src/close_quick_tests.rs` (8 tests, all pass): receipt of `close` with a stuck script; receipt with a slow beacon and the beacon arrives; a replacing `open`; the beacon of a replaced page; end of input waits for the `pagehide` beacon of a page that is not loaded; a `pagehide` write to a disk profile is there for the next session (also in `local.bin` after the end); 20 closes at once with 20 beacons; the lock of a disk profile is free after the receipt, also when an earlier page of the profile never loaded. The timing tests need the new code. The other tests describe behavior that did not change; I checked it on the old binary with the script of the table, not with these tests (not run on the old code: it needs a second full build).
 
-Also run: `bare-mcp` unit tests (22), `bare-drive` tests `page_hide`, `replay`, `wait_load_limit` (all pass).
+Also run: all `bare-mcp` tests after the merge with main `a640203e` (all pass), `bare-drive` tests `page_hide`, `replay`, `wait_load_limit` (all pass).
 
 ## Not tested
 
 - Windows (headed) sessions: they keep `finish`.
 - HTTPS, HTTP/2 and a slow TLS handshake for the beacon.
 - A host (shared `bare-mcp --host`) with several clients.
-- Cross-process lock on the disk profile after `close` (described above, not measured).
 - `bare-drive`, `run_steps`: not changed.
 - Wall times are on a busy machine; the waits dominate.

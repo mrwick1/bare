@@ -191,6 +191,28 @@ fn what_pagehide_saves_in_a_disk_profile_is_there_for_the_next_session() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Another process may open the profile after the receipt of `close`: its lock is free, also when an earlier page of the profile never loaded.
+#[test]
+fn the_lock_of_a_disk_profile_is_free_after_close() {
+    let site = Site::start();
+    let dir = std::env::temp_dir().join(format!("bare-mcp-close-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let disk = json!({"profile_mode": "disk", "profile": dir.join("p").display().to_string()});
+    let mut c = client();
+    open(&mut c, 1, &format!("{}/hang", site.origin), disk.clone());
+    let t = Instant::now();
+    open(&mut c, 2, &format!("{}/page?ms=0", site.origin), disk);
+    assert!(t.elapsed() < Duration::from_secs(2), "the open waited for the old page");
+    let lock = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("p/profile.lock")).unwrap();
+    assert!(lock.try_lock().is_err(), "a live session holds the lock");
+    let (r, err) = c.call(3, "close", json!({}));
+    assert!(!err, "{r}");
+    lock.try_lock().expect("the lock is free after the receipt");
+    drop(lock);
+    c.end();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn twenty_sessions_that_close_at_once_end_with_their_beacons() {
     let site = Site::start();

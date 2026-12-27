@@ -102,8 +102,9 @@ struct Server {
     shared: Arc<Shared>,
     /// A session worker holds its one session here, by name (`session`, default `main`).
     live: HashMap<String, Live>,
-    /// The sessions that this worker closed and that end in the background (`Session::close_later`): the worker ticks them between calls.
-    dying: Vec<bare_drive::run::Closing>,
+    /// The sessions that this worker closed and that end in the background (`Session::close_later`), each with its claim on a disk profile: the
+    /// worker ticks them between calls.
+    dying: Vec<(bare_drive::run::Closing, Option<Arc<ProfileUse>>)>,
     /// The queue of this worker, for the wake of its pages (`Session::wake_on_done`). Weak, so that the worker still ends when its slot goes.
     queue: Weak<SyncSender<Job>>,
 }
@@ -644,7 +645,7 @@ impl Drop for Server {
     /// The worker ends (the queue closed, or a failed open): the pages that still close are hidden now and wait for their beacons, so that these
     /// go out and the profile is saved. They do not wait for `load`: the client that closed them is gone.
     fn drop(&mut self) {
-        for mut c in self.dying.drain(..) {
+        for (mut c, _uses) in self.dying.drain(..) {
             c.hurry();
             c.finish();
         }
@@ -673,21 +674,21 @@ impl Server {
     /// One slice of work for each live page. Gives when the next task of a page is due.
     fn tick_live(&mut self) -> Option<Instant> {
         let mut next: Vec<Instant> = self.live.values_mut().filter_map(|l| l.session.tick()).collect();
-        self.dying.retain_mut(|c| c.tick().is_some_and(|at| { next.push(at); true }));
+        self.dying.retain_mut(|(c, _)| c.tick().is_some_and(|at| { next.push(at); true }));
         next.into_iter().min()
     }
 
     /// Close `session` without a wait for its `load` and its beacons: it ends in `dying`, between the calls of this worker. At most `MAX_DYING`
     /// close at once on a worker; the oldest ends first (on this thread), as every close did before.
-    fn close_later(&mut self, session: Session) {
+    fn close_later(&mut self, session: Session, uses: Option<Arc<ProfileUse>>) {
         match session.close_later() {
             // The first tick runs before the reply: a page that is loaded fires its `pagehide` handlers now, as it did when `close` waited.
             Ok(mut c) => {
                 if c.tick().is_some() {
                     if self.dying.len() >= MAX_DYING {
-                        self.dying.remove(0).finish();
+                        self.dying.remove(0).0.finish();
                     }
-                    self.dying.push(c);
+                    self.dying.push((c, uses));
                 }
             }
             Err(s) => _ = s.finish(),
@@ -750,7 +751,7 @@ impl Server {
             "step" => self.step(&args).map(|(t, f)| { step_failure = f; t }),
             "save_state" => self.save_state(&args).map_err(Failure::from),
             "ensure_session" => self.ensure_session(&args),
-            "close" => self.close(&args).map_err(Failure::from),
+            "close" => self.close(&args, false).map_err(Failure::from),
             "snapshot" => self.snapshot(&args).map_err(Failure::from),
             "find" => self.find(&args).map(|(t, s)| { found = s; t }),
             "read" => self.read(&args).map_err(Failure::from),
@@ -915,7 +916,9 @@ impl Server {
                 return Err(format!("free memory is low: {free} KiB available, and a shared browser opens no page under {LOW_MEMORY_KIB} KiB: close sessions, or try again later"));
             }
         }
-        let _ = self.close(&json!({"session": name}));
+        // A saved state replaces the tokens of a named profile: the old page must not write to it after that.
+        let fills = saved && args.get("profile").is_some();
+        let _ = self.close(&json!({"session": name}), !fills);
         let (opt, red, vars) = self.options(args)?;
         lock(&self.shared.lost).remove(&name);
         // The old session of this name ended above, so its profile is free again.
@@ -1087,7 +1090,9 @@ impl Server {
         Ok((text, failure))
     }
 
-    fn close(&mut self, args: &Value) -> Result<String, String> {
+    /// End the live session. `replaced`: an `open` takes its name. A session on a disk profile ends before the receipt of a `close`: the caller may
+    /// start another process on that profile, and the OS lock of the profile must be free by then.
+    fn close(&mut self, args: &Value, replaced: bool) -> Result<String, String> {
         let name = session_name(args);
         let mut live = self.live.remove(&name).ok_or(format!("no live session {name}: call open first"))?;
         if args.get("report").and_then(Value::as_bool) == Some(true) {
@@ -1096,16 +1101,21 @@ impl Server {
         }
         // The folder of the captures goes away when it is empty, as in the full report.
         with_out(String::from("{}"), &live.opt, true);
-        // The receipt does not wait for the page: the cookies and the failure are those of now. The page ends in the background, and the claim
-        // on the profile ends here. A new session of that profile joins the open one (`Profile::open`), so it sees what the old page still saves.
-        let (new, failed) = {
-            let rep = live.session.report();
+        let receipt = |rep: &bare_drive::run::Report| {
             let new = rep.cookies.iter().filter(|c| !live.base.contains(&(c.name.clone(), c.domain.clone(), c.path.clone()))).count();
-            (new, rep.failure.as_ref().map_or(String::new(), |(_, f, _)| format!("; FAILED {}", f.kind)))
+            let failed = rep.failure.as_ref().map_or(String::new(), |(_, f, _)| format!("; FAILED {}", f.kind));
+            format!("closed {name} ({new} cookies set this session, {}{failed})", live.profile.chars().take(60).collect::<String>())
         };
-        let profile = live.profile.chars().take(60).collect::<String>();
-        self.close_later(live.session);
-        Ok(format!("closed {name} ({new} cookies set this session, {profile}{failed})"))
+        if live.uses.is_some() && !replaced {
+            let text = receipt(&live.session.finish());
+            self.dying.drain(..).for_each(|(c, _)| c.finish());
+            return Ok(text);
+        }
+        // The receipt does not wait for the page: the cookies and the failure are those of now. The page ends in the background. A new session of
+        // its profile joins the open one (`Profile::open`), so it sees what the old page still saves.
+        let text = receipt(live.session.report());
+        self.close_later(live.session, live.uses);
+        Ok(text)
     }
 
     /// Run step lines on the live session until one fails, and give the report of these lines.
