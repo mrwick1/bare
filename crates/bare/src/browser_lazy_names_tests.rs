@@ -383,3 +383,15 @@ fn the_tags_are_found_by_own_key_operations_after_one_read() {
         eprintln!("tags, first operation {mode}, before any read: {a:?}");
     }
 }
+
+#[test]
+fn the_first_tag_read_through_event_target_gives_the_nearest_tag() {
+    // The one deliberate change: the host defines all tags when `EventTarget.prototype` is asked, and the read went on with the tag that it
+    // found there (`EventTarget`) while a nearer prototype got its own. Before, a page got the right answer only when an earlier miss on
+    // `Object.prototype` had asked for the symbols already.
+    big(|| {
+        let mut b = browser();
+        let r = js(&mut b, "[Object.prototype.toString.call(document.createTextNode('t')), Text.prototype[Symbol.toStringTag], Object.prototype.toString.call(document.createComment('c')), Node.prototype[Symbol.toStringTag]].join()");
+        assert_eq!(r, "[object Text],Text,[object Comment],Node");
+    });
+}
