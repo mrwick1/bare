@@ -29,6 +29,8 @@ pub mod gradient;
 #[cfg(test)]
 mod gradient_tests;
 #[cfg(test)]
+mod gradient_fine_tests;
+#[cfg(test)]
 mod gradient_webkit_tests;
 pub mod flow;
 #[cfg(test)]
@@ -87,6 +89,8 @@ mod transform_origin_tests;
 mod values_clip_tests;
 #[cfg(test)]
 mod values_grid_gap_tests;
+#[cfg(test)]
+mod list_math_tests;
 #[cfg(test)]
 mod values_cap_tests;
 #[cfg(test)]

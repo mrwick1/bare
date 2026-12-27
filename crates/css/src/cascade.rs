@@ -724,7 +724,7 @@ fn radio(doc: &Document, el: NodeId) -> bool {
     doc.is_html(el, "input") && doc.find_atom("type").and_then(|t| doc.attr(el, t)).is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
 }
 /// The attributes that presentational hints read (`hints.rs`). A cell reads the table above it, so they reach the subtree.
-const HINT_ATTRS: [&str; 12] = ["align", "border", "cellpadding", "cellspacing", "clear", "fill", "height", "nowrap", "stroke", "valign", "viewBox", "width"];
+const HINT_ATTRS: [&str; 13] = ["align", "border", "cellpadding", "cellspacing", "clear", "fill", "height", "nowrap", "overflow", "stroke", "valign", "viewBox", "width"];
 
 /// Where a selector reads a state, seen from the element that it styles. The order is the cost of a change of the state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -869,6 +869,11 @@ impl RuleSet {
 
     pub fn new(viewport: (f32, f32)) -> RuleSet {
         RuleSet { viewport, prefs: at_rules::prefs().key(), entries: Vec::new(), bodies: Vec::new(), sources: Vec::new(), source: 0, decls: RefCell::default(), side: RefCell::default(), layers: vec![Layer { parent: 0 }], layer_by_name: HashMap::new(), layer_scope: 0, shared: HashMap::default(), customs: RefCell::default(), registered: HashMap::new(), fonts: Vec::new(), shapes: Vec::new(), index: Index::default(), shadows: HashMap::default(), parts: Vec::new(), generated: Vec::new(), user: 0, scopes: Scopes::default(), reach: std::cell::OnceCell::new(), tested: std::cell::Cell::new(0), styled: std::cell::Cell::new(0), logical: Cell::new(false), motion: Cell::new(false), pending: None, keyframes: HashMap::new(), within: Vec::new(), queries: false }
+    }
+
+    /// Does a rule style `::first-line`? Layout then reads the color of a text too: a text with a color of its own gets no first-line style.
+    pub fn has_first_line(&self) -> bool {
+        self.generated.iter().any(|l| l.0 == crate::selector::LINE)
     }
 
     /// Which user action state (`:hover`, `:active`, the focus pseudo-classes) some rule reads: the bits `selector::USES_*`.
@@ -3533,7 +3538,8 @@ impl Styles {
         let (p, q) = (self.styles[a as usize].2, new.styles[b as usize].2);
         // A list in a set (a gradient, shadows) is a number, so two cascades can give one number to two lists: a set is compared also when the
         // number is the same.
-        let mut out = if p != 0 || q != 0 { self.pictures_differ(p, new, q) } else { Change::Same };
+        let inline = y[Property::Display as usize] == Value::Keyword(Keyword::Inline);
+        let mut out = if p != 0 || q != 0 { self.pictures_differ(p, new, q, inline) } else { Change::Same };
         if out == Change::Layout {
             return out;
         }
@@ -3557,7 +3563,7 @@ impl Styles {
     /// How the picture set `q` of `new` differs from the set `p` of these styles.
     #[cold]
     #[inline(never)]
-    fn pictures_differ(&self, p: u32, new: &Styles, q: u32) -> Change {
+    fn pictures_differ(&self, p: u32, new: &Styles, q: u32, inline: bool) -> Change {
         let (a, b) = (pictures_of(p), pictures_of(q));
         let mut out = Change::Same;
         for &(property, _) in a.0.iter().chain(b.0) {
@@ -3566,7 +3572,9 @@ impl Styles {
                 (u, v) => u == v,
             };
             if !same {
-                if !crate::rare::paint_only(property) {
+                // An inline box is in its line when the set has such a property, at any value: only a property that comes or goes counts.
+                let has = |set: &[(Property, Value)]| set.iter().any(|x| x.0 == property);
+                if !crate::rare::paint_only(property, inline && has(a.0) != has(b.0)) {
                     return Change::Layout;
                 }
                 out = Change::Paint;
@@ -3629,8 +3637,10 @@ impl Change {
     pub fn paint_only(p: Property, a: Value, b: Value, display: Value) -> bool {
         use Property::*;
         match p {
-            TextColor | BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor | TextDecoration | Opacity | ZIndex | Visibility | PointerEvents | Cursor | Fill | Stroke
+            TextColor | BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor | TextDecoration | ZIndex | Visibility | PointerEvents | Cursor | Fill | Stroke
             | BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius => true,
+            // Inline layout leaves a box out of its line when it has no paint: an opacity below 1 counts as paint.
+            Opacity => display != Value::Keyword(Keyword::Inline) || matches!((a, b), (Value::Number(x), Value::Number(y)) if (x < 1.0) == (y < 1.0)),
             BackgroundColor => display != Value::Keyword(Keyword::Inline) || matches!((a, b), (Value::Color(x), Value::Color(y)) if (x.a == 0) == (y.a == 0)),
             _ => false,
         }
@@ -4316,6 +4326,10 @@ fn resolve(p: Property, v: Value, out: &[Value; Property::CORE], parent: &Comput
             let mut grid = cx.declared_grid(i);
             grid.map_lengths(&mut |l| match l {
                 Length::Percent(_) => l,
+                Length::Calc(i) => calc::compute_declared(i, &|l| {
+                    let l = zoom::sum(l, cx.zoom.get().0, 1.0);
+                    [l.to_px(fs, cx.root_font_size, cx.view.get()), l.pct()]
+                }),
                 l => Length::Px(length_to_px(zoom::scaled(l, cx.zoom.get().0), fs, cx)),
             });
             Value::Grid(cx.grids.borrow_mut().keep(grid))

@@ -1684,9 +1684,12 @@ impl Realm {
             };
         }
         if let Some(s) = Realm::str_of(recv) {
+            // The length of a rope is in its cell: no copy.
+            if matches!(key, Key::Name(k) if k == self.k_length) {
+                return Ok(Got::Val(Realm::num(s.len() as f64)));
+            }
             let s = self.flat(s);
             return Ok(match key {
-                Key::Name(k) if k == self.k_length => Got::Val(Realm::num(s.len() as f64)),
                 Key::Idx(i) => Got::Val(match s.unit_at(i as usize) {
                     Some(u) => {
                         let t = String::from_utf16_lossy(&[u]);
@@ -2546,3 +2549,7 @@ mod realm_bootstrap_tests;
 
 #[path = "realms.rs"]
 mod realms;
+
+#[cfg(test)]
+#[path = "interp_rt_rope_length_tests.rs"]
+mod rope_length_tests;
