@@ -269,6 +269,8 @@ pub struct Pieces<'t> {
     space: Units,
     /// Are all spaces this wide? A web face can kern them, and `font-variant-caps` can make them small.
     even: bool,
+    /// Do all runs of spaces, tabs and newlines give one space of this width?
+    simple: bool,
     flow: &'t mut Flow,
     // `&mut`: the iterator changes the `Flow` of its caller, so the next text node sees where this one ended.
 }
@@ -277,10 +279,11 @@ pub struct Pieces<'t> {
 pub fn pieces<'t>(text: &'t str, ws: WhiteSpace, transform: Transform, face: Face, flow: &'t mut Flow) -> Pieces<'t> {
     // A built-in face has the width of a space in its table. A web face is out of line.
     if face.chain().is_some() {
-        return Pieces { text, pos: 0, ws, transform, face, table: stops_of(face.built_in()), plain: false, space: face.space(), even: false, flow };
+        return Pieces { text, pos: 0, ws, transform, face, table: stops_of(face.built_in()), plain: false, space: face.space(), even: false, simple: false, flow };
     }
     let table = stops_of(face);
-    Pieces { text, pos: 0, ws, transform, face, table, plain: matches!(transform, Transform::None), space: (table[b' ' as usize] & !STOP) as Units, even: !matches!(transform, Transform::Caps(_)), flow }
+    let even = !matches!(transform, Transform::Caps(_));
+    Pieces { text, pos: 0, ws, transform, face, table, plain: matches!(transform, Transform::None), space: (table[b' ' as usize] & !STOP) as Units, even, simple: even && ws.collapse && !ws.newlines, flow }
 }
 
 fn is_space(b: u8) -> bool {
@@ -396,6 +399,13 @@ impl Iterator for Pieces<'_> {
                 self.pos = end;
                 self.flow.after_space = false;
                 return Some(Piece::Word { start: start as u32, end: end as u32, width: sum.min(Units::MAX as u64) as Units });
+            }
+            if self.simple {
+                self.pos = bytes[start..].iter().position(|&b| !is_space(b)).map_or(bytes.len(), |i| start + i);
+                if std::mem::replace(&mut self.flow.after_space, true) {
+                    continue;
+                }
+                return Some(Piece::Space { start: start as u32, end: self.pos as u32, width: self.space });
             }
             if !self.ws.collapse {
                 // Spaces are kept: each space is one space wide, each tab and newline is a piece of its own.
@@ -566,6 +576,7 @@ impl Pieces<'_> {
             // In Noto Sans Mono, all letters of ASCII have one width.
             _ if face.is_mono() && word.is_ascii() && !matches!(self.transform, Transform::Caps(_)) => return font::width(face, word),
             Transform::Caps(caps) => return caps.width(face, word),
+            Transform::Upper if word.is_ascii() => return word.bytes().map(|b| Units::from(self.table[b.to_ascii_uppercase() as usize] & !STOP)).fold(0, Units::saturating_add),
             _ => {}
         }
         let upper = |c: char| c.to_uppercase().fold(0, |sum: Units, u| sum + font::built_width_of(face, u));

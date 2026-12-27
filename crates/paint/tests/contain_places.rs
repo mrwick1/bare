@@ -37,7 +37,8 @@ fn paint_containment_drops_the_fraction_of_the_place() {
 #[test]
 fn a_move_by_a_part_of_a_pixel_starts_from_a_whole_pixel() {
     assert_eq!(top("transform: translateY(2px)"), 13, "a whole move keeps the fraction: 12.8");
-    assert_eq!(top("transform: translateY(.3px)"), 10, "10 and 0.4 and 0");
-    assert_eq!(top("transform: translateY(.6px)"), 11, "10 and 0.4 and 1");
-    assert_eq!(top("translate: 0 -.6px"), 9);
+    // The first row is soft: `top` gives the first full one.
+    assert_eq!(top("transform: translateY(.3px)"), 11, "10 and 0.4 go to 10, then 10.3");
+    assert_eq!(top("transform: translateY(.6px)"), 11, "10.6");
+    assert_eq!(top("translate: 0 -.6px"), 10, "9.4");
 }

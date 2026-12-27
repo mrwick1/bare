@@ -1280,7 +1280,7 @@ fn crop(c: Canvas<'static>, b: (f32, f32, f32, f32)) -> Canvas<'static> {
     for y in y0..y1 {
         out.extend_from_slice(&src[(y * w + x0) as usize..(y * w + x1) as usize]);
     }
-    Canvas { width: (x1 - x0) as u32, height: (y1 - y0) as u32, pixels: bare_paint::canvas::Pixels::Own(out) }
+    Canvas { width: (x1 - x0) as u32, height: (y1 - y0) as u32, pixels: bare_paint::canvas::Pixels::Own(out), by: (0.0, 0.0) }
 }
 
 fn save(c: &Canvas, dir: &std::path::Path, name: &str) -> String {

@@ -46,6 +46,25 @@ pub struct Paint {
 }
 
 impl Paint {
+    /// The gradient moved by `by` pixels, with room for the edges. A tile that does not fill `r` stays where it is.
+    #[cold]
+    pub(crate) fn slid(&self, r: IRect, by: (f32, f32)) -> Paint {
+        let (x, y) = (r.x0 - self.origin.0, r.y0 - self.origin.1);
+        if x < 0 || y < 0 || x + r.x1 - r.x0 > self.tile.0 as i32 || y + r.y1 - r.y0 > self.tile.1 as i32 {
+            return *self;
+        }
+        let (fx, fy) = (by.0 - by.0.floor(), by.1 - by.1.floor());
+        let mut p = *self;
+        match &mut p.field {
+            Field::Line { a, b, c } => *c -= *a * fx + *b * fy,
+            Field::Round { cx, cy, .. } | Field::Oval { cx, cy, .. } | Field::Turn { cx, cy, .. } => (*cx, *cy) = (*cx + fx, *cy + fy),
+        }
+        p.origin = (p.origin.0 + by.0.floor() as i32, p.origin.1 + by.1.floor() as i32);
+        p.tile = (p.tile.0 + 1, p.tile.1 + 1);
+        p.shape = u32::MAX;
+        p
+    }
+
     /// The gradient of an SVG shape, over the box `r` (page pixels).
     pub(crate) fn of_svg(server: &crate::svg::Server, r: IRect, ramp: &mut Vec<Entry>) -> Paint {
         use crate::svg::Along;
