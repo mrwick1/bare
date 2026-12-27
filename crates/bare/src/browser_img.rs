@@ -155,29 +155,45 @@ fn image_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'
 
 /// A script set the `src` of `n`: the page loads the picture.
 pub(crate) fn request<E: Eng>(d: &Dom<E>, n: NodeId) {
-    let src = attr_of(d, n, "src").unwrap_or_default();
-    // With no `src`, the picture comes from `srcset` or from the `<picture>`.
-    let other = || attr_of(d, n, "srcset").is_some_and(|s| !s.trim().is_empty()) || { let doc = d.doc.borrow(); doc.parent(n).is_some_and(|p| doc.is_html(p, "picture")) };
-    if src.trim().is_empty() && !other() {
-        d.img.pending.borrow_mut().remove(&n);
-        return;
-    }
     d.img.asked.borrow_mut().insert(n);
-    match crate::browser_web::is_blob_url(&src).then(|| crate::browser_web::blob_url_bytes(d, &src)).flatten() {
-        Some(bytes) => d.img.blobs.borrow_mut().insert(n, bytes),
-        None => d.img.blobs.borrow_mut().remove(&n),
-    };
-    let mut r = d.img.requests.borrow_mut();
-    if r.len() < MAX_REQUESTS && !r.contains(&n) {
-        r.push(n);
-        d.img.pending.borrow_mut().insert(n);
-    }
+    ask(d, n, false);
 }
 
 /// A new `<img>` that no script set a `src` on: from `innerHTML`, a clone or a template.
 pub(crate) fn added<E: Eng>(d: &Dom<E>, n: NodeId) {
-    if !d.img.asked.borrow().contains(&n) {
-        request(d, n);
+    if d.img.asked.borrow_mut().insert(n) {
+        ask(d, n, true);
+    }
+}
+
+/// `new`: the element never asked before, so it is not in `requests`.
+fn ask<E: Eng>(d: &Dom<E>, n: NodeId, new: bool) {
+    let blob = {
+        let doc = d.doc.borrow();
+        let get = |name| doc.find_atom(name).and_then(|a| doc.attr(n, a));
+        let src = get("src").unwrap_or_default();
+        // With no `src`, the picture comes from `srcset` or from the `<picture>`.
+        let other = || get("srcset").is_some_and(|s| !s.trim().is_empty()) || doc.parent(n).is_some_and(|p| doc.is_html(p, "picture"));
+        if src.trim().is_empty() && !other() {
+            d.img.pending.borrow_mut().remove(&n);
+            d.img.asked.borrow_mut().remove(&n);
+            return;
+        }
+        crate::browser_web::is_blob_url(src).then(|| src.to_string())
+    };
+    match blob.and_then(|src| crate::browser_web::blob_url_bytes(d, &src)) {
+        Some(bytes) => {
+            d.img.blobs.borrow_mut().insert(n, bytes);
+        }
+        None if new => {}
+        None => {
+            d.img.blobs.borrow_mut().remove(&n);
+        }
+    }
+    let mut r = d.img.requests.borrow_mut();
+    if r.len() < MAX_REQUESTS && (new || !r.contains(&n)) {
+        r.push(n);
+        d.img.pending.borrow_mut().insert(n);
     }
 }
 
