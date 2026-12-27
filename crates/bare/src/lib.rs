@@ -444,6 +444,8 @@ mod browser_link_sheet_tests;
 #[cfg(test)]
 mod browser_perf_detail_tests;
 #[cfg(test)]
+mod browser_perf_marks_tests;
+#[cfg(test)]
 mod browser_clone_host_tests;
 #[cfg(test)]
 mod browser_idb_tx_tests;
