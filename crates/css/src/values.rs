@@ -1523,6 +1523,7 @@ fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<u8>, 
             sides(slice, [BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius], emit)
         }
         // `auto`, `<w> / <h>` or both words. The value is `auto` or the ratio as a number. A ratio with a 0 is `auto` (CSS Sizing 4).
+        // With both words the number is negative: the ratio is then of the content box, whatever `box-sizing` says.
         "aspect-ratio" => {
             let ratio = match *slice {
                 [Part::Keyword(Keyword::Auto), ref rest @ ..] | [ref rest @ .., Part::Keyword(Keyword::Auto)] if !rest.is_empty() => rest,
@@ -1534,7 +1535,8 @@ fn expand(name: &str, value: &str, parts: &Parts, mirror: &std::cell::Cell<u8>, 
                 [Part::Number { value: w, .. }, Part::Slash, Part::Number { value: h, .. }] if w >= 0.0 && h >= 0.0 => if h == 0.0 { 0.0 } else { w / h },
                 _ => return false,
             };
-            emit(AspectRatio, if value > 0.0 && value.is_finite() { Value::Number(value) } else { Value::Keyword(Keyword::Auto) });
+            let value = if ratio.len() < slice.len() { -value } else { value };
+            emit(AspectRatio, if value != 0.0 && value.is_finite() { Value::Number(value) } else { Value::Keyword(Keyword::Auto) });
             true
         }
         "font" => font(slice, value, emit),
@@ -2607,8 +2609,8 @@ mod tests {
         assert_eq!(parse("order", "-2"), vec![(Order, n(-2.0))]);
         assert_eq!(parse("order", "1.5"), vec![]);
         assert_eq!(parse("aspect-ratio", "5 / 2"), vec![(AspectRatio, n(2.5))]);
-        assert_eq!(parse("aspect-ratio", "auto 4/1"), vec![(AspectRatio, n(4.0))]);
-        assert_eq!(parse("aspect-ratio", "2 auto"), vec![(AspectRatio, n(2.0))]);
+        assert_eq!(parse("aspect-ratio", "auto 4/1"), vec![(AspectRatio, n(-4.0))]);
+        assert_eq!(parse("aspect-ratio", "2 auto"), vec![(AspectRatio, n(-2.0))]);
         assert_eq!(parse("aspect-ratio", "auto"), vec![(AspectRatio, k(K::Auto))]);
         assert_eq!(parse("aspect-ratio", "0 / 1"), vec![(AspectRatio, k(K::Auto))]);
         assert_eq!(parse("aspect-ratio", "1 / 0"), vec![(AspectRatio, k(K::Auto))]);

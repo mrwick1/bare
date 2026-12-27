@@ -175,7 +175,7 @@ fn scaled_width(cx: &Cx, node: NodeId, (w, h): (f32, f32), height: Option<f32>, 
         return w;
     }
     let style = cx.tree.style(node);
-    let ratio = if let Value::Number(r) = style.get(Property::AspectRatio) { r } else { w / h };
+    let ratio = if let Value::Number(r) = style.get(Property::AspectRatio) { r.abs() } else { w / h };
     let (border, padding) = border_padding(cx, style, cb.0.unwrap_or(0.0));
     let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
     let size = |p, base, bp: f32| resolve(cx, style.get(p), base).map(|v| if border_box { (v - bp).max(0.0) } else { v });
@@ -698,12 +698,13 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
     }
 }
 
-/// `aspect-ratio` with an `auto` height: the height comes from the width, for the content box or the border box (CSS Sizing 4).
+/// `aspect-ratio` with an `auto` height: the height comes from the width, for the content box or the border box (CSS Sizing 4). The ratio of
+/// a picture (`auto 3/2`, a negative number) is always of the content box.
 #[inline]
 fn ratio_height(style: &ComputedStyle, width: f32, bp: &Sides) -> Option<f32> {
     let Value::Number(r) = style.get(Property::AspectRatio) else { return None };
-    let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
-    Some(if border_box { ((width + bp.horizontal()) / r - bp.vertical()).max(0.0) } else { width / r })
+    let border_box = r > 0.0 && style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
+    Some(if border_box { ((width + bp.horizontal()) / r - bp.vertical()).max(0.0) } else { width / r.abs() })
 }
 
 /// How thick the scrollbars of a box with this `overflow` are, 0 for none.
@@ -888,9 +889,12 @@ pub(crate) fn ratio_width(cx: &Cx, style: &ComputedStyle, cb_height: Option<f32>
     let Value::Number(r) = style.get(Property::AspectRatio) else { return None };
     let h = resolve(cx, style.get(Property::Height), cb_height)?;
     if style.get(Property::BoxSizing) != Value::Keyword(Keyword::BorderBox) {
-        return Some(h * r);
+        return Some(h * r.abs());
     }
     let (border, padding) = border_padding(cx, style, cb_width);
+    if r < 0.0 {
+        return Some((h - border.vertical() - padding.vertical()).max(0.0) * -r);
+    }
     Some((h * r - border.horizontal() - padding.horizontal()).max(0.0))
 }
 

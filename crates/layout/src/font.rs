@@ -249,10 +249,9 @@ impl Metrics {
         move |units| units as f32 * size / em
     }
 
-    /// Half the x-height as Chrome keeps it: the height in 1/64 px, rounded, and halved in
-    /// whole 1/64 px (`vertical-align: middle`).
+    /// Half the x-height as Chrome keeps it, rounded to 1/64 px (`vertical-align: middle`).
     pub fn half_x_height(&self) -> f32 {
-        ((round(self.size * self.face.chain().and_then(web::font_units).unwrap_or(BUILT_IN_UNITS).0 * 64.0) as i32) / 2) as f32 / 64.0
+        round(self.size * self.face.chain().and_then(web::font_units).unwrap_or(BUILT_IN_UNITS).0 * 32.0) / 64.0
     }
 
     /// The height of a line for `line-height: normal`: the ascent, the descent and the `lineGap` of a web font.

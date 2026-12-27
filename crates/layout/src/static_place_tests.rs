@@ -21,3 +21,9 @@ fn the_middle_is_cut_to_a_whole_part_of_a_pixel() {
     assert_eq!((y(4.0) * 64.0).fract(), 0.0);
     assert_eq!((y(4.015625) * 64.0).fract(), 0.0);
 }
+
+#[test]
+fn half_the_x_height_is_rounded() {
+    // 17px of the built-in face: 583.2 parts, and half of it is 291.6 parts.
+    assert_eq!(crate::font::Metrics::new(17.0, crate::font::Face::Sans).half_x_height() * 64.0, 292.0);
+}

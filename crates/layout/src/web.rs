@@ -201,7 +201,7 @@ pub struct Instance {
     /// The style asks for italic and the face has none (no `ital` or `slnt` axis was set, and the rule says `normal`): paint leans the glyphs,
     /// as it does for the built-in faces.
     pub synthetic_italic: bool,
-    /// Chrome draws a heavier outline for a request of weight 600 or more that only a lighter face without a `wght` axis can serve. Advances stay.
+    /// Chrome draws a heavier outline for a request of weight 600 or more that only a face whose rule gives a lighter weight can serve, also when its file has a `wght` axis. Advances stay.
     pub synthetic_bold: bool,
 }
 
@@ -517,7 +517,7 @@ impl Registry {
         let slanted = !matches!(chain.slope, Slope::Normal);
         let by_axis = coords.iter().any(|(t, _)| matches!(t, b"ital" | b"slnt"));
         let synthetic_italic = slanted && matches!(wf.face.style, Slope::Normal) && !by_axis;
-        let synthetic_bold = chain.weight >= 600.0 && wf.face.weight.1 < 600.0 && !coords.iter().any(|(t, _)| t == b"wght");
+        let synthetic_bold = chain.weight >= 600.0 && wf.face.weight.1 < 600.0;
         let key = (face, coords.clone().into_iter().map(|(t, v)| (t, v.to_bits())).collect::<Vec<_>>(), features.clone(), synthetic_italic as u8 | (synthetic_bold as u8) << 1);
         if let Some(&i) = self.inst_ix.borrow().get(&key) {
             return i;

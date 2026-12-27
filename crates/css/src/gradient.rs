@@ -157,11 +157,13 @@ enum Atom {
 /// ones that we know. The tokens are read to the `)` in every case.
 pub(crate) fn read(name: &str, tokens: &mut Tokens<'_>) -> Option<Gradient> {
     let lower = name.to_ascii_lowercase();
-    let (repeating, base) = lower.strip_prefix("repeating-").map_or((false, lower.as_str()), |b| (true, b));
+    // The old form of WebKit: a side is where the line starts, and an angle goes from the right, against the clock.
+    let (old, lower) = lower.strip_prefix("-webkit-").map_or((false, lower.as_str()), |b| (true, b));
+    let (repeating, base) = lower.strip_prefix("repeating-").map_or((false, lower), |b| (true, b));
     let kind = match base {
         "linear-gradient" => Some(Kind::Linear),
-        "radial-gradient" => Some(Kind::Radial),
-        "conic-gradient" => Some(Kind::Conic),
+        "radial-gradient" if !old => Some(Kind::Radial),
+        "conic-gradient" if !old => Some(Kind::Conic),
         _ => None,
     };
     let Some(kind) = kind else {
@@ -219,6 +221,27 @@ pub(crate) fn read(name: &str, tokens: &mut Tokens<'_>) -> Option<Gradient> {
     }
     // The first argument is the direction or the shape when it has no color.
     let mut prelude = if args[0].iter().any(|a| matches!(a, Atom::Color(_))) { Vec::new() } else { args.remove(0) };
+    if old {
+        match &mut prelude[..] {
+            [] => {}
+            [Atom::Angle(a)] => *a = 90.0 - *a,
+            [Atom::Zero] => prelude = vec![Atom::Angle(90.0)],
+            sides => {
+                for side in sides {
+                    let Atom::Word(w) = side else { return None };
+                    let to = match w.as_str() {
+                        "left" => "right",
+                        "right" => "left",
+                        "top" => "bottom",
+                        "bottom" => "top",
+                        _ => return None,
+                    };
+                    *w = to.to_string();
+                }
+                prelude.insert(0, Atom::Word("to".to_string()));
+            }
+        }
+    }
     mix = space(&mut prelude)?.or(mix).filter(|m| m.0 != Space::Srgb);
     let form = form(kind, prelude)?;
     let stops = stops(kind, &args)?;
