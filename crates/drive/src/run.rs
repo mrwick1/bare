@@ -126,6 +126,9 @@ enum Host {
     Window(Remote),
 }
 
+/// The longest rest between two tries of a step when messages keep coming (`Host::sleep`).
+const MAX_REST: Duration = Duration::from_millis(50);
+
 /// A wake of a caller's loop (`Session::wake_on_done`).
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -172,20 +175,27 @@ impl Host {
         if let Host::Window(r) = self { r.work_count() } else { 0 }
     }
 
-    /// Sleep until `until`. In a window, also wake when its loop runs a task of the page after `seen`.
-    fn sleep(&mut self, seen: u64, until: Instant) {
+    /// Sleep until `until`. In a window, also wake when its loop runs a task of the page after `seen`. `last`: what the last try cost.
+    fn sleep(&mut self, seen: u64, until: Instant, last: Duration) {
         match self {
             // A window wakes at the next task or at `until`; with a token it also wakes every 100 ms to look at it.
             Host::Window(r) => r.wait_work(seen, if CANCEL.with(|c| c.borrow().is_some()) { until.min(Instant::now() + Duration::from_millis(100)) } else { until }),
             // On the benchmark clock the page moves the clock to its next event and nothing sleeps (`Page::nap`).
             Host::Local(p) if bare_net::vclock::on() => p.nap(Some(until), Duration::ZERO, Duration::MAX),
             // A job that ends (a reply, a message) ends the sleep (`Page::pause`); a tick that runs nothing was the end of another page's
-            // job, so the sleep goes on. With a token the sleep is in slices of 20 ms, so that a cancellation ends it.
+            // job, so the sleep goes on. The next try comes at least 4 times `last` after this one: on a page that gets messages all the
+            // time, the tries take a fifth of the time and not all of it. With a token the sleep is in slices of 20 ms, so that a
+            // cancellation ends it.
             Host::Local(p) => {
+                let (slice, rest) = (CANCEL.with(|c| c.borrow().is_some()).then_some(Duration::from_millis(20)), Instant::now() + (last * 4).min(MAX_REST));
+                let mut end = until;
                 while !cancelled() {
-                    let left = until.saturating_duration_since(Instant::now());
-                    if left.is_zero() || (p.pause(if CANCEL.with(|c| c.borrow().is_some()) { left.min(Duration::from_millis(20)) } else { left }) && p.tick().0) {
+                    let left = end.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
                         break;
+                    }
+                    if p.pause(slice.map_or(left, |s| left.min(s))) && p.tick().0 {
+                        end = until.min(rest);
                     }
                 }
             }
@@ -1066,7 +1076,7 @@ impl Session {
                 if now >= deadline && !navigating {
                     break Err(Fail { message: format!("{} (time limit {} ms)", f.message, timeout.as_millis()), ..f });
                 }
-                host.sleep(seen, next.min(deadline).min(covered.map_or(deadline, |c| c + COVER_WAIT)));
+                host.sleep(seen, next.min(deadline).min(covered.map_or(deadline, |c| c + COVER_WAIT)), d);
                 waited += real.elapsed();
             }
         }

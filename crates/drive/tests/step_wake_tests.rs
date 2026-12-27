@@ -21,6 +21,7 @@ document.getElementById('b').onclick = () => {
   if (k == 'img') { const i = new Image(); i.onload = done; i.onerror = fail; i.src = '/pic.png?ms=' + ms }
   if (k == 'script') { const s = document.createElement('script'); s.src = '/late.js?ms=' + ms; s.onerror = fail; document.body.appendChild(s) }
   if (k == 'sse') { const e = new EventSource('/sse?ms=' + ms); e.onmessage = done }
+  if (k == 'flood') { const e = new EventSource('/flood?ms=' + ms); e.onmessage = m => { o.textContent = m.data == 'end' ? 'loaded' : m.data } }
   if (k == 'ws') { const w = new WebSocket('/ws?ms=' + ms); w.onmessage = done }
   if (k == 'cut') fetch('/cut?ms=' + ms).then(r => r.text()).then(done, fail);
   if (k == 'stream') fetch('/echo?ms=' + ms).then(async r => { const d = r.body.getReader(); while (!(await d.read()).done); done() }, fail);
@@ -110,6 +111,19 @@ fn connection(mut s: TcpStream) {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n");
             wait();
             let _ = s.write_all(b"data: late\n\n");
+            let _ = s.read(&mut [0u8; 64]);
+        }
+        // A message each millisecond for `ms`, then the last one.
+        "/flood" => {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n");
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(ms) {
+                if s.write_all(b"data: m\n\n").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = s.write_all(b"data: end\n\n");
             let _ = s.read(&mut [0u8; 64]);
         }
         "/ws" => {
@@ -259,6 +273,12 @@ fn a_font_ends_the_step_at_its_reply() {
 #[test]
 fn a_timer_ends_the_step_at_the_timer() {
     kind_ends_at_reply("timer", 50);
+}
+
+/// Messages that come all the time must not hide the last one, and must not stop the step from trying.
+#[test]
+fn a_flood_of_messages_ends_the_step_at_the_last_one() {
+    kind_ends_at_reply("flood", 500);
 }
 
 #[test]
