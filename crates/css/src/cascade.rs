@@ -3495,7 +3495,9 @@ impl Styles {
                 (u, v) => u == v,
             };
             if !same {
-                if !crate::rare::paint_only(property, inline) {
+                // An inline box is in its line when the set has such a property, at any value: only a property that comes or goes counts.
+                let has = |set: &[(Property, Value)]| set.iter().any(|x| x.0 == property);
+                if !crate::rare::paint_only(property, inline && has(a.0) != has(b.0)) {
                     return Change::Layout;
                 }
                 out = Change::Paint;

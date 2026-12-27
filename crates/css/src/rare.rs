@@ -1806,7 +1806,7 @@ pub fn initial_text(p: Property) -> Option<&'static str> {
 
 /// Does only paint read the picture property `p`? The rule is closed: a property that is not named here and has no `paint` flag
 /// in `SPECS` makes a layout. An inline box that has no paint is left out of its line (`layout::inline::decorated`): on a `display: inline`
-/// element (`inline`) the properties that make it count as painted also make a layout.
+/// element that gets or loses `p` (`inline`), the properties that make it count as painted also make a layout.
 pub(crate) fn paint_only(p: Property, inline: bool) -> bool {
     use Property::*;
     if inline && matches!(p, BoxShadow | OutlineStyle | BackgroundImage | MaskImage | Filter | BackdropFilter | ClipPath | MixBlendMode | Isolation | AnchorName) {

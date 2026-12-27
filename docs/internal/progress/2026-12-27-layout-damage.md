@@ -28,6 +28,7 @@ The key of `Dom::layout_shared` held `Document::style_revision`. It moves at eac
   - `list-style-image: url()` gave a marker its size, but `Document::set_css_image` moved no revision. A picture that arrives later left a stale size in the shared layout (the text after an `inside` marker did not move when a 40 px picture arrived). This bug is older than this change. `set_css_image` now moves `layout_revision` (counter `pictures`).
   - A picture property that has no entry in `SPECS` was "paint only" by default. That is an open rule, and `content` fell under it, though `boxes.rs` and `flex.rs` read it. The rule is closed now: `rare::paint_only` names the picture properties that are paint-only (background size, position and repeat, mask size, position and repeat, `backdrop-filter`, `box-shadow`, `isolation`, `stroke-dasharray`, `stroke-dashoffset`), and any other without a `paint` flag lays out again.
   - An inline box with no paint has no fragment (`inline_box`, `culled`). Opacity below 1, and `box-shadow`, `outline`, `background-image`, `mask-image`, `filter`, `backdrop-filter`, `clip-path`, `mix-blend-mode`, `isolation` and `anchor-name`, give it one. On a `display: inline` element a change of these now lays out (`Change::paint_only`, `pictures_differ`). I could not make a read show the old behaviour, so the test counts layouts.
+    Only a property that comes or goes counts: one gradient or shadow in place of another stays a paint change (`gradient_tests`).
 
 ## Cost
 
@@ -151,6 +152,27 @@ Round 2 changes `differ`, `Shared::is` and `layout_revision`, so I measured agai
 | 16,000 | width | 2838.3 | 2838.7 | 2849.8 |
 
 The win stays: an edit that moves no box costs the same as in round 1 (+0.2 %). An edit that moves a box costs +0.4 % more than base (+13 M of 3,026 M at 4,000 rows). Hypothesis: the larger `differ` (the inline test and the closed list). I did not profile it. The full table of 36 cells is in `~/.cache/10wh/fix/layout-damage/r2/new2.txt`. The cost rows of `cost_matrix.sh` did not run again after round 2.
+
+## After the merge with main `36c58101`
+
+Same pages, main `36c58101` against this branch, 3 runs for each cell, spread up to 0.4 M. Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Instructions in millions:
+
+| Rows | Edit | main | this branch |
+|---|---|---|---|
+| 100 | data | 82.8 | 12.0 |
+| 1,000 | data | 736.3 | 45.6 |
+| 4,000 | data | 2,964.1 | 205.2 |
+| 4,000 | aria | 2,964.2 | 205.2 |
+| 4,000 | class with no rule | 2,964.0 | 204.7 |
+| 4,000 | color | 2,966.9 | 208.3 |
+| 4,000 | opacity | 2,966.9 | 207.7 |
+| 4,000 | width | 2,967.2 | 2,967.7 |
+| 1,000 | text | 732.9 | 733.0 |
+| 4,000 | none | 140.3 | 140.4 |
+
+The +0.4% on a width edit from round 2 is not there: it is +0.02%.
+
+Tests on the merged branch: `bare-css` 415, `bare-html` 205, `browser_layout_damage_tests` 18, and 228 tests of the computed styles, geometry, scroll, fonts, child, window and resize modules pass. 12 new random seeds (70000 and 71000 up, 300 edits, 185 restyles in place) give no difference.
 
 ## Not tested
 

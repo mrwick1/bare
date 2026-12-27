@@ -524,7 +524,9 @@ fn a_list_picture_that_arrives_moves_the_text_after_its_marker() {
     let before: f64 = js(&mut p, x).parse().unwrap();
     p.browser().unwrap().document().borrow_mut().set_css_image(bare_css::urls::intern("m.png"), bitmap(40, 10));
     let after: f64 = js(&mut p, x).parse().unwrap();
-    assert!(after >= before + 30.0, "the text stays at {before} after a marker of 40 pixels");
+    assert!(before < 40.0 && after >= 40.0, "the text is at {before}, and at {after} after a marker of 40 pixels");
+    fresh(&mut p);
+    assert_eq!(js(&mut p, x).parse::<f64>().unwrap(), after);
 }
 
 /// An inline box with no paint has no fragment of its own (`layout::inline::inline_box`): a paint that it gets makes a layout.
