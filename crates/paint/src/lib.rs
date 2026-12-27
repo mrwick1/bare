@@ -28,6 +28,10 @@ pub mod gradient;
 pub mod hit;
 #[cfg(test)]
 mod hit_generated_tests;
+#[cfg(test)]
+mod image_cache_tests;
+#[cfg(test)]
+mod image_frames_tests;
 pub mod layer;
 pub mod jpeg;
 pub mod png;
@@ -208,6 +212,8 @@ impl Painter {
         let _observe = bare_observe::process::span("paint", "draw");
         let Painter { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, scale } = self;
         let s = scale.0;
+        scaled.next_frame();
+        bare_html::dom::Pixels::next_frame();
         canvas.pixels.fill(list.background);
         clips.clear();
         layers.clear();

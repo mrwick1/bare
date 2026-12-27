@@ -38,6 +38,7 @@ mod html5lib_tests;
 
 pub use fragment::{Fragment, FragmentError, FragmentLimits, context_gate, parse_fragment};
 use crate::dom::{Document, NodeData, NodeId, Ns};
+use crate::doctype;
 use std::borrow::Cow;
 
 use crate::tokenizer::{Attr, Mark, Token, Tokens, raw_text_kind};
@@ -335,6 +336,8 @@ struct Builder {
     // Set when we made an HTML element with raw text or RCDATA: `drive` tells the tokenizer, and clears it.
     templates: Vec<NodeId>,
     // The `template` elements, in tree order. `done` moves the children of each into its contents.
+    quirks: bool,
+    // Quirks mode: true until a doctype says otherwise.
     scripting: bool,
     // The scripting flag. True for a page (this browser runs scripts): `noscript` has raw text. A fragment for a context in an inert document has it false.
     tmpl: Vec<Tm>,
@@ -360,6 +363,7 @@ impl Builder {
             foster: false,
             raw: None,
             templates: Vec::new(),
+            quirks: true,
             scripting: true,
             tmpl: Vec::new(),
             context: None,
@@ -806,7 +810,7 @@ impl Builder {
                 }
             }
             Token::Comment(text) => self.insert_comment(&text),
-            Token::Doctype(_) => {}
+            Token::Doctype(..) => {}
             Token::StartTag { name, attrs, .. } => match &*name {
                 "html" => self.in_body(Token::StartTag { name, attrs, self_closing: false }),
                 "option" | "optgroup" | "hr" => {
@@ -865,8 +869,10 @@ impl Builder {
 
     fn initial(&mut self, token: Token) {
         match token {
-            Token::Doctype(name) => {
+            Token::Doctype(name, mode) => {
                 self.doc.append_doctype(&name);
+                self.quirks = mode == doctype::Mode::Quirks;
+                self.doc.set_mode(mode);
                 self.mode = Mode::BeforeHtml;
             }
             Token::Comment(text) => self.doc.append_comment(&text),
@@ -882,7 +888,7 @@ impl Builder {
 
     fn before_html(&mut self, token: Token) {
         match token {
-            Token::Doctype(_) => {}
+            Token::Doctype(..) => {}
             Token::Comment(text) => self.doc.append_comment(&text),
             Token::Text(text) if blank(&text) => {}
             Token::StartTag { name, attrs, .. } if name == "html" => {
@@ -902,7 +908,7 @@ impl Builder {
 
     fn before_head(&mut self, token: Token) {
         match token {
-            Token::Doctype(_) => {}
+            Token::Doctype(..) => {}
             Token::Comment(text) => self.insert_comment(&text),
             Token::Text(text) if blank(&text) => {}
             Token::StartTag { name, .. } if name == "html" => {}
@@ -1001,7 +1007,7 @@ impl Builder {
     /// The mode of "in template": the first tag in a template says what the template holds. Its template insertion mode is then that table part (or the body).
     fn in_template(&mut self, token: Token) {
         let tm = match &token {
-            Token::Text(_) | Token::Comment(_) | Token::Doctype(_) => return self.in_body(token),
+            Token::Text(_) | Token::Comment(_) | Token::Doctype(..) => return self.in_body(token),
             Token::EndTag { name } => {
                 if name == "template" {
                     self.template_end();
@@ -1099,7 +1105,7 @@ impl Builder {
                 }
             }
             Token::Comment(text) => self.insert_comment(&text),
-            Token::Doctype(_) => {}
+            Token::Doctype(..) => {}
             Token::StartTag { name, .. } if name == "html" || name == "head" => {}
             Token::StartTag { name, attrs, self_closing } => {
                 if !self.head_tag(&name, &attrs) {
@@ -1134,7 +1140,7 @@ impl Builder {
                 }
             }
             Token::Comment(text) => self.insert_comment(&text),
-            Token::Doctype(_) => {}
+            Token::Doctype(..) => {}
             Token::StartTag { name, .. } if name == "html" || name == "head" => {}
             Token::StartTag { name, attrs, .. } if name == "body" => {
                 self.insert_element("body", &attrs, true);
@@ -1247,7 +1253,7 @@ impl Builder {
                 self.insert_text(&text);
             }
             Token::Comment(text) => self.insert_comment(&text),
-            Token::Doctype(_) => {}
+            Token::Doctype(..) => {}
             Token::StartTag { name, attrs, self_closing } => self.body_start(&name, attrs, self_closing),
             Token::EndTag { name } => self.body_end(&name),
         }
@@ -1349,7 +1355,10 @@ impl Builder {
                 self.insert_marked(name, &attrs);
             }
             "table" => {
-                self.close_p();
+                // In quirks mode a table goes in the open `<p>`.
+                if !self.quirks {
+                    self.close_p();
+                }
                 self.insert_element(name, &attrs, true);
             }
             "area" | "br" | "embed" | "img" | "keygen" | "wbr" | "input" | "param" | "source" | "track" => {
@@ -1604,7 +1613,7 @@ impl Builder {
                 self.doc.append_comment_to(html, &text);
                 // A comment after `</body>` goes in the `html` element, after the body.
             }
-            Token::Doctype(_) => {}
+            Token::Doctype(..) => {}
             Token::StartTag { name, .. } if name == "html" => {}
             // In a fragment `</html>` is ignored.
             Token::EndTag { name } if name == "html" => {
@@ -1632,7 +1641,7 @@ impl Builder {
                 }
             }
             Token::Comment(text) => self.doc.append_comment(&text),
-            Token::Doctype(_) => {}
+            Token::Doctype(..) => {}
             Token::StartTag { name, .. } if name == "html" => {}
             token => {
                 self.mode = Mode::InBody;
@@ -1763,7 +1772,7 @@ mod tests {
     fn a_new_paragraph_closes_the_open_one() {
         assert_eq!(body("<p>a<p>b"), in_body(&["<p>", "  \"a\"", "<p>", "  \"b\""]));
         assert_eq!(body("<p>a<div>b</div>"), in_body(&["<p>", "  \"a\"", "<div>", "  \"b\""]));
-        assert_eq!(body("<p>a<table>"), in_body(&["<p>", "  \"a\"", "<table>"]));
+        assert_eq!(body("<p>a<table>"), in_body(&["<p>", "  \"a\"", "  <table>"]));
     }
 
     #[test]
