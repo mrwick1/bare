@@ -538,8 +538,13 @@ pub(crate) fn tree_order<T>(doc: &Document, tree: &Tree, frags: &[Fragment], v: 
     v.sort_by_cached_key(|t| {
         let mut path = Vec::new();
         let mut n = frags[frag(t)].node;
+        // `::before` is before the children of its element, `::after` after them. They have no siblings, and only the box itself can be one.
+        if doc.parent_or_host(n).is_none() && let Some((el, side)) = doc.pseudo_host(n) {
+            path.push(if side == 1 { u32::MAX } else { 0 });
+            n = el;
+        }
         while let Some(parent) = doc.parent_or_host(n) {
-            let mut place = 0u32;
+            let mut place = 1u32;
             let mut s = doc.prev_sibling(n);
             while let Some(p) = s {
                 place += 1;
@@ -571,12 +576,12 @@ pub(crate) fn adopted<T>(doc: &Document, tree: &Tree, frags: &[Fragment], v: &[T
         .iter()
         .take_while(|t| {
             let n = frags[frag(t)].node;
-            let mut up = doc.parent_or_host(n);
+            let mut up = above(doc, n);
             while let Some(a) = up {
                 if a == owner {
                     return tree.kind(n) == Kind::OutOfFlow && tree.position(n) == Keyword::Fixed;
                 }
-                up = doc.parent_or_host(a);
+                up = above(doc, a);
             }
             false
         })
@@ -593,14 +598,19 @@ pub(crate) fn fixed_under(doc: &Document, frags: &[Fragment], root: &[u32], take
     found
 }
 
+/// The parent of a node, the host of a shadow root, or the element of a `::before` or `::after` box.
+fn above(doc: &Document, n: NodeId) -> Option<NodeId> {
+    doc.parent_or_host(n).or_else(|| doc.pseudo_host(n).map(|h| h.0))
+}
+
 /// Is the node `n` inside the node `owner`, in the tree?
 pub(crate) fn within(doc: &Document, n: NodeId, owner: NodeId) -> bool {
-    let mut up = doc.parent_or_host(n);
+    let mut up = above(doc, n);
     while let Some(a) = up {
         if a == owner {
             return true;
         }
-        up = doc.parent_or_host(a);
+        up = above(doc, a);
     }
     false
 }
