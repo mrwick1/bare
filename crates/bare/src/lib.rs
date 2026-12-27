@@ -591,6 +591,8 @@ mod browser_chardata_ifaces_tests;
 #[cfg(test)]
 mod browser_range_text_tests;
 #[cfg(test)]
+mod browser_table_edges_tests;
+#[cfg(test)]
 mod browser_mse_source_tests;
 #[cfg(test)]
 mod browser_mse_buffer_tests;
