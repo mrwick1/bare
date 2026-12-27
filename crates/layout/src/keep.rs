@@ -87,7 +87,7 @@ pub struct Kept {
     recs: Vec<Rec>,
     /// The relative offsets and the scrollbars of the layout, by node.
     offsets: Fast<(f32, f32)>,
-    bars: Fast<(bool, bool)>,
+    bars: Fast<crate::fragment::Bars>,
     /// `Layout::lines`: the next layout adds to it.
     pub(crate) lines: crate::Lines,
     /// The size of the window that the layout was made for.
@@ -200,7 +200,7 @@ impl<'a> Keep<'a> {
     }
 
     /// The end of the layout: keep the fragments before `absolute`, and the offsets and scrollbars.
-    pub(crate) fn finish(mut self, out: &[Fragment], rel: &Fast<(f32, f32)>, bars: &Fast<(bool, bool)>, lines: &crate::Lines) -> Kept {
+    pub(crate) fn finish(mut self, out: &[Fragment], rel: &Fast<(f32, f32)>, bars: &Fast<crate::fragment::Bars>, lines: &crate::Lines) -> Kept {
         let mut buf = self.old.take().map_or(std::mem::take(&mut self.spare), |o| o.0);
         buf.clear();
         buf.extend_from_slice(out);
