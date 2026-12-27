@@ -55,6 +55,21 @@ pub struct PlacedGlyph {
     pub cluster: u32,
 }
 
+/// From shaper units to 1/65536 px (`FaceTables::scale`).
+pub struct Scale {
+    /// From font units to 1/64 px, in 1/65536.
+    pub by: i64,
+    fine: i64,
+}
+
+impl Scale {
+    /// An advance, as FreeType rounds it.
+    pub fn advance(&self, units: i32) -> i64 {
+        let sum = self.by * i64::from(units) + 32 * self.fine;
+        if self.fine == 1 { sum >> 6 } else { sum.div_euclid(64 * self.fine) }
+    }
+}
+
 pub struct FaceTables {
     id: u32,
     font: harfrust::Font,
@@ -177,7 +192,7 @@ impl FaceTables {
         let analysis = crate::face_analysis::analyse(&tables, MAX_DROPPED_LETTERS, crate::face_analysis::MAX_WORK);
         let shaper = ShaperFont::new(&font);
         // The first size of the pictures: the widest advance, and the pixels of an em. All glyphs of the known fonts have the same advance.
-        let picture_adv = tables.raw_face().table(ttf_parser::Tag::from_bytes(b"CBLC")).and_then(|t| Some((*t.get(26)? as u32, *t.get(52)? as u32))).filter(|a| a.1 > 0).map(|(w, em)| ((w * upem + em / 2) / em) as i32);
+        let picture_adv = tables.raw_face().table(ttf_parser::Tag::from_bytes(b"CBLC")).and_then(|t| Some((*t.get(26)? as u32, *t.get(52)? as u32))).filter(|a| a.1 > 0);
         let advance = |g: ttf_parser::GlyphId| shaper.glyph_h_advance(harfrust::GlyphId::new(g.0 as u32)).clamp(0, u16::MAX as i32);
         let space_adv = tables.glyph_index(' ').map_or(0, advance);
         let table = picture_adv.is_none() && features.is_empty() && analysis.dropped_letters <= MAX_DROPPED_LETTERS && !analysis.varies;
@@ -198,14 +213,18 @@ impl FaceTables {
         let starts = set.iter().map(|&(_, g)| forb.binary_search_by(|f| f[0].cmp(&g.0)).is_ok()).collect();
         // An em stays below 2^15 parts, so the kerning of a pair fits an `i16`.
         let moved = variable && picture_adv.is_none() && font.normalized_coords().iter().any(|c| c.to_bits() != 0);
-        let fine = if moved { (32768 / upem as i32).clamp(1, 16) } else { 1 };
+        // A font of pictures counts in 1/16 of a pixel of them, so that their advance is whole.
+        let (upem, space_adv, fine) = match picture_adv {
+            Some((w, em)) => (em, w as i32, 16),
+            None => (upem, space_adv, if moved { (32768 / upem as i32).clamp(1, 16) } else { 1 }),
+        };
         let mut t = FaceTables {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             upem: upem * fine as u32,
             fine,
             space_adv: space_adv * fine,
             space_kern: analysis.space_kern,
-            picture_adv,
+            picture_adv: picture_adv.map(|a| a.0 as i32 * fine),
             ascii,
             others: others.into(),
             adv: set.iter().map(|&(_, g)| advance(g) as u16).collect(),
@@ -243,6 +262,20 @@ impl FaceTables {
     /// The units of the widths and places in one em: the units of the font, or parts of them for a moved variable font.
     pub fn upem(&self) -> u32 {
         self.upem
+    }
+
+    /// The scale of FreeType for letters of `size` pixels.
+    pub fn scale(&self, size: f32) -> Scale {
+        let (fine, upem) = (i64::from(self.fine), i64::from(self.upem) / i64::from(self.fine));
+        Scale { by: ((size * 64.0) as i64 * 65536 + upem / 2) / upem, fine }
+    }
+
+    /// How much wider than its size the letters are, because the scale is a whole number. And: is each advance a whole number of 1/64 of a
+    /// grid step at least, so that a run that ends within 1/100 of a step of a line ends on it?
+    pub fn stretch(&self, size: f32) -> (f64, bool) {
+        let by = self.scale(size).by;
+        let wider = (by * i64::from(self.upem)) as f64 / (f64::from(size) * 64.0 * 65536.0 * f64::from(self.fine));
+        (wider, wider == 1.0 && self.fine == 1 && by % 1024 == 0)
     }
 
     /// Does the font have a glyph for `c`?
@@ -354,6 +387,31 @@ impl FaceTables {
             return None;
         }
         Some(width)
+    }
+
+    /// The width of `text` in 1/65536 px, each advance rounded (`Scale::advance`), from the tables as in `table_width`. `None`: shape it.
+    pub fn table_run(&self, text: &str, scale: &Scale) -> Option<i64> {
+        let mut rows = lock(&self.rows);
+        let (mut sum, mut last, mut check) = (0, None::<usize>, false);
+        // The kerning of a pair is in the advance of its first letter.
+        let step = |i: usize, kern: i32| scale.advance(self.adv[i] as i32 * self.fine + kern);
+        for c in text.chars() {
+            if c == ' ' && !self.space_kern {
+                sum += last.take().map_or(0, |p| step(p, 0)) + scale.advance(self.space_adv);
+                continue;
+            }
+            let i = self.index(c)?;
+            if let Some(p) = last {
+                sum += step(p, self.pair(&mut rows, p, i));
+            }
+            check |= self.starts[i];
+            last = Some(i);
+        }
+        drop(rows);
+        if check && text.split(' ').any(|w| self.table_width(w).is_none()) {
+            return None;
+        }
+        Some(sum + last.map_or(0, |p| step(p, 0)))
     }
 
     /// Does the word, all of letters of the set, hold a glyph sequence that a ligature rule can join?

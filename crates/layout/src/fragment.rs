@@ -136,7 +136,7 @@ impl ByNode {
 }
 
 /// A box that a matrix warps. `m` maps a point of the page (as the fragments have it, before this transform and those around the box)
-/// to its place after the transform (`bare_css::transform::Mat`). The move is in whole pixels for a turn by a quarter or a flip. A matrix
+/// to its place after the transform (`bare_css::transform::Mat`). A matrix
 /// that cannot be undone (`scale(0)`, the hidden back of a box) shows nothing of the box.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Turn {

@@ -738,16 +738,14 @@ fn web_parts<'t>(chain: u16, run: &'t str, x: f32, size: f32, spacing: (f32, f32
             }
             Pick::Web(n) => {
                 shaped.clear();
-                let Some((upem, adjust)) = web::instance_of(n, |i, _| (i.tables.upem() as f32, i.adjust)) else { continue };
+                let Some((k, scale)) = web::instance_of(n, |i, _| (size * i.adjust / i.tables.upem() as f32, i.tables.scale(size * i.adjust))) else { continue };
                 if web::glyphs_of(n, part, &mut shaped) {
-                    let k = size * adjust / upem;
                     // Chrome adds the advances up in 1/65536 px, each one rounded, with the scale of FreeType. That decides which quarter of a
                     // pixel a letter takes when its place is right between two.
-                    let scale = ((size * adjust * 64.0) as i64 * 65536 + upem as i64 / 2) / upem as i64;
                     let (mut pens, mut from) = (0, 0);
                     let (mut extra, mut last) = (0.0, usize::MAX);
                     for g in &shaped {
-                        pens += (scale * i64::from(g.x - from) + 32).div_euclid(64);
+                        pens += scale.advance(g.x - from);
                         from = g.x;
                         let c = part[g.cluster as usize..].chars().next().unwrap_or(' ');
                         if c < ' ' {

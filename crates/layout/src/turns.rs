@@ -343,7 +343,7 @@ pub(crate) fn turns(cx: &Cx, turned: Turned) -> Vec<Turn> {
             m = [0.0; 9];
         }
         let same = m.iter().zip([1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]).all(|(a, b): (&f32, f32)| (a - b).abs() < 1e-5);
-        (!same).then(|| Turn { node: f.node.index() as u32, frag: i as u32, m: tf::snap(m) })
+        (!same).then(|| Turn { node: f.node.index() as u32, frag: i as u32, m })
     }).collect();
     out.sort_unstable_by_key(|t| t.node);
     out

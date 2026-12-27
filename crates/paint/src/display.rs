@@ -372,7 +372,7 @@ impl DisplayList {
         if doc.has_foreign() {
             page.used = styles.groups();
         }
-        let whole = if contained || !layout.slides.is_empty() { whole_places(styles, layout, contained) } else { None };
+        let whole = if contained || !layout.slides.is_empty() || !layout.turns.is_empty() { whole_places(styles, layout, contained) } else { None };
         let mut b = Builder { tree, doc, frags: whole.as_deref().unwrap_or(&layout.fragments), lay: layout, list: self, view, propagated, depth: 0, page, svg: if doc.has_foreign() { doc.find_atom("svg") } else { None }, img: if doc.has_images() { doc.find_atom("img") } else { None }, canvas: if doc.has_images() { doc.find_atom("canvas") } else { None }, video: if doc.has_images() { doc.find_atom("video") } else { None }, clips: Vec::new(), ellipsis: None, clamp: None, areas, scrolls: Vec::new(), ext, ink: None, deco: (None, Vec::new()), strip: None, outlines: Vec::new() };
         if b.page.layers {
             b.canvas_picture(root);
@@ -381,8 +381,8 @@ impl DisplayList {
     }
 }
 
-/// The fragments for paint on a page where a box moves to whole pixels, as in Chrome. A box with paint containment: the fraction of its place
-/// goes away. A box that a transform moves by a part of a pixel: the move goes to the nearest pixel, and `Item::PushSlide` has the rest of it.
+/// The fragments for paint on a page where a box moves to whole pixels, as in Chrome. A box with paint containment or a turn: the fraction of
+/// its place goes away (before the turn). A box that a transform moves by a part of a pixel: the move goes to the nearest pixel, and `Item::PushSlide` has the rest of it.
 /// The place of the box before the move keeps its fraction. `None`: no fragment moves.
 #[cold]
 fn whole_places(styles: &Styles, layout: &Layout, contained: bool) -> Option<Vec<Fragment>> {
@@ -391,7 +391,7 @@ fn whole_places(styles: &Styles, layout: &Layout, contained: bool) -> Option<Vec
     for (i, f) in layout.fragments.iter().enumerate() {
         let slide = slides.next_if(|s| s.frag as usize == i);
         let cuts = || contained && f.kind == FragmentKind::Box && styles.style(f.node).is_some_and(|s| s.has(groups::LAYOUT) && s.get(Property::Display) != Value::Keyword(Keyword::Inline) && bare_layout::columns::cuts(styles, s));
-        let cuts = cuts();
+        let cuts = cuts() || (f.kind == FragmentKind::Box && layout.turn_of(f.node).is_some_and(|t| t.frag as usize == i));
         if slide.is_none() && !cuts {
             continue;
         }
@@ -1166,7 +1166,10 @@ impl<'a> Builder<'a> {
     /// part of the box that shows (page pixels). The box is drawn as it is, with no turn, when there is nothing to see, or the bitmap is over `MAX_TURN`.
     fn turn(&mut self, i: usize, f: &Fragment) -> Option<(usize, IRect)> {
         let t = self.lay.turn_of(f.node).filter(|t| t.frag as usize == i)?;
-        let inverse = bare_css::transform::invert(t.m)?;
+        // The turn is about the place where paint has the box (`whole_places`).
+        let was = self.lay.fragments[i].rect;
+        let m = bare_css::transform::carried(t.m, f.rect.x - was.x, f.rect.y - was.y);
+        let inverse = bare_css::transform::invert(m)?;
         let v = self.view;
         // What the view shows of the box, found by taking the view back through the matrix.
         let seen = out_box(bare_css::transform::bounds(inverse, [v.x0.max(-(1 << 24)) as f32, v.y0.max(-(1 << 24)) as f32, v.x1.min(1 << 24) as f32, v.y1.min(1 << 24) as f32]));
@@ -1176,7 +1179,7 @@ impl<'a> Builder<'a> {
         }
         let at = self.list.items.len();
         self.list.items.push(Item::PushTransform { r, at: self.list.mats.len() as u32, len: 0 });
-        self.list.mats.push(t.m);
+        self.list.mats.push(m);
         Some((at, r))
     }
 
