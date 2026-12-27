@@ -4782,7 +4782,9 @@ mod tests {
             let mut rules = RuleSet::new(VIEW);
             rules.add(&mut doc, UA_CSS, Origin::UserAgent);
             rules.add(&mut doc, sheet, Origin::Author);
-            assert_eq!(rules.user_flags(), if sheet.contains(":hover") { crate::selector::USES_HOVER } else { 0 });
+            // The built-in sheet reads the focus for its focus ring.
+            use crate::selector::{USES_FOCUS, USES_HOVER};
+            assert_eq!(rules.user_flags(), USES_FOCUS | if sheet.contains(":hover") { USES_HOVER } else { 0 });
             before.change(&rules.compute(&doc))
         };
         assert_eq!(change("#a:hover { color: red }", "b"), Change::Same);
