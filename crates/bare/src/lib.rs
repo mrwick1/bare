@@ -64,6 +64,8 @@ mod shell_chrome;
 mod images;
 pub mod fonts;
 #[cfg(test)]
+mod fonts_api_tests;
+#[cfg(test)]
 mod fonts_decode_tests;
 #[cfg(test)]
 mod fonts_load_tests;
@@ -549,7 +551,7 @@ mod browser_scoped_tests;
 mod browser_face;
 mod browser_geom;
 mod browser_basics;
-mod browser_fontface; mod browser_fonts;
+mod browser_fontface; mod browser_fonts; mod fonts_link;
 #[cfg(test)] mod browser_fonts_tests;
 mod browser_matrix;
 #[cfg(test)]

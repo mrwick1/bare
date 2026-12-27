@@ -29,6 +29,8 @@ Layout walks the DOM once and writes a list of fragments: one rectangle for each
 
 Layout cuts text into words and spaces, applies the collapsing rules, and measures each piece from the advance widths of the font. Grapheme boundaries come from ICU4X. The fonts are subsets of Noto Sans, Noto Sans Mono and Noto Serif (Regular and Bold) and a symbols face, built into the binary.
 
+A page can add faces with `@font-face` or with `new FontFace`. The faces of the rules are fetched when text needs them. Layout and paint measure and draw text with them, and the page lays out again when a face has loaded. `document.fonts` shows the faces of the rules in sheet order, then the faces of scripts, with `status`, `ready`, `check()`, `load()` and the `loading`, `loadingdone` and `loadingerror` events. A face from an `ArrayBuffer` loads at once. The script source runs only after a script reads a font API name, so a page that does not read one pays nothing. Design: [design-web-fonts.md](internal/design-web-fonts.md).
+
 ## Paint
 
 Paint makes a flat display list from the fragments, in painting order. It draws the list into a plain `u32` pixel buffer: rectangles as whole-row fills, glyphs as coverage masks from a glyph cache (`ab_glyph`). Nothing allocates for each pixel, rectangle or glyph. The same paint order drives hit testing, so a click lands on what the user sees.
