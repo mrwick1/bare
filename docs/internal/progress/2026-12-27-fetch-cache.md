@@ -39,7 +39,7 @@ Test first: `crates/drive/tests/fetch_cache_records_tests.rs`. With the cache on
 
 ## Measured (first version)
 
-Machine: this box, loopback, Python threaded server (`~/.cache/10wh/fix/fetch-cache/srv.py`, `cell.sh`, `page.sh`, `matrix*.sh`). `bare --run`, `BARE_DATA_DIR=` empty. 3 runs per cell (5 for the instruction rows), median, range in brackets. Base: `origin/main` 36c58101, built with symbols. Wall time is an upper bound and is mostly waiting (the server sleeps `rtt` ms for each request). Instructions are `perf stat -e instructions:u`.
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds, loopback, Python threaded server (`~/.cache/10wh/fix/fetch-cache/srv.py`, `cell.sh`, `page.sh`, `matrix*.sh`). `bare --run`, `BARE_DATA_DIR=` empty. 3 runs per cell (5 for the instruction rows), median, range in brackets. Base: `origin/main` 36c58101, built with symbols. Wall time is an upper bound and is mostly waiting (the server sleeps `rtt` ms for each request). Instructions are `perf stat -e instructions:u`.
 
 `N` sequential `fetch` of one URL with `max-age=3600`, 100 bytes. Server requests: before N, after 1.
 
@@ -93,6 +93,10 @@ Same machine and method. Base: `a640203e` (main at the merge), rebuilt with symb
 | `no-store` x5 | 278 ms | 283 ms | 5321K | 5323K | +0.04% | 5 / 5 |
 
 The record of a hit costs about 11K instructions for 99 hits (11805K now, 11794K before the records), that is about 0.1K for each hit. The two uncacheable 100-fetch rows are the same as in round 1 (+0.60%, +0.90%): they are over the +0.5% rule and go to `cost-debt.md` by the owner's session. The records change the hit path only.
+
+## The server of the tables
+
+The Python server writes the head and the body apart. Linux then holds the acknowledgement for 40 ms, so each request in the wall rows costs about 42 ms more than `rtt`. With Nagle off in the server, 5 runs, 20 fetches with `max-age=3600`: 50 ms per reply 1171 to 95 ms, 200 ms per reply 4156 to 250 ms. The requests are the same (20 to 1). With `no-store` and 50 ms: 1117 ms after (20 requests).
 
 ## Tests
 
