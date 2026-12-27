@@ -5,8 +5,10 @@
 //! No part here allocates for each pixel, each rectangle or each glyph. A rectangle is a `fill` of whole rows of the
 //! buffer, and a glyph is a loop over its mask.
 
+use crate::analytic::{MAX_SIDE, Seg, Whole, is_small};
 use crate::resize;
 use crate::round::Round;
+use crate::svg::How;
 
 /// A rectangle of whole pixels. `x1` and `y1` are the first pixel past the edge, so the width is `x1 - x0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,6 +506,66 @@ impl<'a> Canvas<'a> {
                 lay(row, ax.row(two, resize::pre));
             }
         }
+    }
+
+    /// Draw the curves of a shape, moved by `(tx, ty)` and `s` times as big, with the coverage that Chrome gets (`analytic.rs`, `hair.rs`).
+    /// Not inline, as `fill_poly_at`.
+    #[inline(never)]
+    pub fn draw_path(&mut self, segs: &[Seg], how: How, color: u32, (tx, ty): (i32, i32), s: f32, clip: IRect) {
+        let mut made;
+        let mut segs = segs;
+        if s != 1.0 {
+            made = segs.to_vec();
+            made.iter_mut().for_each(|g| g.each(|p| *p = (p.0 * s, p.1 * s)));
+            segs = &made;
+        }
+        let (mut how, mut color) = (how, color);
+        if let How::Thin { width } = how {
+            let width = width * s;
+            if width > 1.0 {
+                // The ends are longer already (`hair::caps`).
+                made = crate::stroke::along(segs, width / 2.0);
+                segs = &made;
+                how = How::Fill { evenodd: false, convex: false };
+            } else if width < 1.0 {
+                color = color & 0xff_ffff | ((color >> 24) * (width * 256.0) as u32 >> 8) << 24;
+            }
+        }
+        let wide = if how == How::Frame { segs[1].start() } else { (0.0, 0.0) };
+        let edge = match how {
+            How::Thin { .. } => 1.0,
+            How::Frame => wide.0.max(wide.1).ceil(),
+            _ => 0.0,
+        };
+        let shown = if how == How::Frame { &segs[..1] } else { segs };
+        let Some(b) = crate::analytic::bounds(shown).map(|b| [b[0] - edge, b[1] - edge, b[2] + edge, b[3] + edge]) else { return };
+        let limit = 1.0e6;
+        if !b.iter().all(|v| v.abs() < limit) || color >> 24 == 0 {
+            return;
+        }
+        let r = IRect { x0: b[0] as i32 + tx, y0: b[1] as i32 + ty, x1: b[2] as i32 + tx, y1: b[3] as i32 + ty };
+        if r.intersect(clip).intersect(self.bounds()).is_empty() {
+            return;
+        }
+        let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
+        if w > MAX_SIDE || h > MAX_SIDE || w * h > 1 << 22 {
+            // Too big for a mask.
+            let pts = crate::stroke::flat(segs, how, wide);
+            return self.fill_poly_at(&pts, (tx, ty), matches!(how, How::Fill { evenodd: true, .. }), color, clip);
+        }
+        let mut own = shown.to_vec();
+        own.iter_mut().for_each(|g| g.each(|p| *p = (p.0 - b[0], p.1 - b[1])));
+        let mut mask = vec![0; w * h];
+        match how {
+            How::Fill { evenodd, convex } => crate::analytic::fill_as(&own, &mut mask, w, h, Whole { h, small: is_small(w, h), convex, evenodd }),
+            How::Thin { .. } => crate::hair::draw(&own, &mut mask, w, h),
+            How::Box | How::Frame => {
+                let (a, b) = (own[0].start(), own[0].end());
+                let r = [a.0, a.1, b.0, b.1];
+                if how == How::Box { crate::edges::fill(r, &mut mask, w) } else { crate::edges::frame(r, wide, &mut mask, w) }
+            }
+        }
+        self.mask((r.x0, r.y0), (w, h), &mask, color, clip);
     }
 
     /// `fill_poly` of the points moved by `(tx, ty)`. Not inline: the loop that draws a display list is hot, and a page with no `<svg>` never gets here.

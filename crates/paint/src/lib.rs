@@ -31,12 +31,14 @@ pub mod raster2d;
 mod resize;
 #[cfg(test)]
 mod resize_tests;
+mod edges;
 mod hair;
 mod round;
 #[cfg(test)]
 mod round_tests;
 mod shadow;
 mod smooth;
+mod stroke;
 #[cfg(test)]
 mod raster2d_tests;
 pub mod svg;
@@ -287,6 +289,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 let pts: Vec<(f32, f32)> = list.points[from as usize..(from + n) as usize].iter().map(|&(x, y)| (x * s + tx as f32, y * s + ty as f32)).collect();
                 canvas.fill_poly_rule(&pts, evenodd, color, clip);
             }
+            Item::Path { at: from, n, color, how } => canvas.draw_path(&list.segs[from as usize..(from + n) as usize], how, color, off, s, clip),
             Item::Image { r, at: k } => canvas.draw_image(at(r), clip, &list.images[k as usize], st.scaled),
             Item::Layer { r, at: k } if s == 1.0 => canvas.draw_layer(at(r), clip, off, &list.layers[k as usize], st.scaled),
             Item::Layer { r, at: k } => {
