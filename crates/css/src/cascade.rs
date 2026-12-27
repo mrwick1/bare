@@ -4308,6 +4308,10 @@ fn resolve(p: Property, v: Value, out: &[Value; Property::CORE], parent: &Comput
             let mut grid = cx.declared_grid(i);
             grid.map_lengths(&mut |l| match l {
                 Length::Percent(_) => l,
+                Length::Calc(i) => calc::compute_declared(i, &|l| {
+                    let l = zoom::sum(l, cx.zoom.get().0, 1.0);
+                    [l.to_px(fs, cx.root_font_size, cx.view.get()), l.pct()]
+                }),
                 l => Length::Px(length_to_px(zoom::scaled(l, cx.zoom.get().0), fs, cx)),
             });
             Value::Grid(cx.grids.borrow_mut().keep(grid))
