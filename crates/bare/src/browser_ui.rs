@@ -1409,6 +1409,8 @@ impl<E: Eng> Browser<E> {
                     }
                 }
             };
+            // A picture of the same size moved no box: only paint reads it.
+            let mut pixels = false;
             for m in &marks {
                 if let Some(host) = bare_css::cascade::slot_host(&doc, *m) {
                     // The nodes that the slots take move: their old boxes are anywhere in the host.
@@ -1431,9 +1433,10 @@ impl<E: Eng> Browser<E> {
                     // Only selectors read the form state.
                     Mark::Ui { .. } | Mark::Container { .. } => {}
                     Mark::Image { el } => seed(el),
+                    Mark::Pixels { .. } => pixels = true,
                 }
             }
-            let mut out = Change::Same;
+            let mut out = if pixels { Change::Paint } else { Change::Same };
             for &(n, old) in &changed {
                 match f.styles.change_of(old, n) {
                     Change::Layout => {

@@ -971,7 +971,7 @@ impl RuleSet {
                 Mark::Link { parent, .. } | Mark::Unlink { parent, .. } => Some(parent),
                 Mark::Text { node } => doc.parent(node),
                 Mark::Attr { el, .. } | Mark::Ui { el } => doc.parent(el),
-                Mark::Image { .. } | Mark::Container { .. } => None,
+                Mark::Image { .. } | Mark::Pixels { .. } | Mark::Container { .. } => None,
             };
             out.extend(std::iter::successors(at, |&n| doc.parent_or_host(n)).filter(|&n| matches!(*doc.data(n), NodeData::Element { .. })).map(|n| (n, false)));
         }
@@ -1038,6 +1038,8 @@ impl RuleSet {
             Mark::Ui { .. } => {}
             // The size of the picture is in the hints of the element.
             Mark::Image { el } => Scopes::at(Scope::Own, el, doc, out),
+            // The same size: the hints of the element stay.
+            Mark::Pixels { .. } => {}
             // The conditions and the units of what is inside read it.
             Mark::Container { el } => out.push((el, true)),
         }
