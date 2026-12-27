@@ -36,7 +36,7 @@ fn a_font_that_arrives_during_a_still_loop_shows() {
                 screen = show(&mut p);
                 frames += 1;
             }
-            after += u32::from(matches!(p.fonts.set.face(0).map(|w| &w.state), Some(State::Loaded(_))));
+            after += u32::from(matches!(p.fonts.set().face(0).map(|w| &w.state), Some(State::Loaded(_))));
             if after > 20 {
                 break;
             }
