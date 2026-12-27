@@ -212,6 +212,15 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
     let minimum = |runs: &[Run<'_>], total: f32, start: bool| {
         if BREAKS && runs.iter().any(|run| run.policy.min_content()) { breaks::minimum(runs, total, start) } else { total }
     };
+    if tree.used & bare_css::rare::groups::LIST != 0
+        && let Some(item) = tree.box_parent(first)
+        && let Some(w) = crate::inline::inside_room(cx, item, first)
+    {
+        line += w;
+        tied = !WhiteSpace::of(tree.style(item)).wrap;
+        // A line may break after the marker.
+        if tied { unit += w } else { min = w }
+    }
     for event in Events::new(&tree, first, last) {
         match event {
             Event::Text(node) => {
@@ -321,7 +330,7 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 let edge = resolve(cx, style.get(m), Some(0.0)).unwrap_or(0.0) + b + p;
                 unit += edge;
                 line += edge;
-                if edge != 0.0 || !matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) {
+                if edge != 0.0 || !matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) || joint.open() && tree.isolates(node) {
                     joint.cut();
                 }
                 opened = if matches!(event, Event::Open(_)) { opened + edge } else { 0.0 };

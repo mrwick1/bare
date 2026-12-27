@@ -766,6 +766,9 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                     b.commit_before();
                     joint.cut();
                 }
+                if joint.open() && tree.isolates(node) {
+                    joint.cut();
+                }
                 let info = inline_box(b.cx, node, b.width);
                 if info.culled {
                     continue;
@@ -978,7 +981,10 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         self.pending.push(Item::Atomic(Box::new(Atomic { fragments: vec![fragment], x: self.pending_w, w: before + w + after, h, baseline: m.ascent, margin_left: before, margin_top: 0.0, align: Align::Shift(0.0), shift: 0.0, root: NONE })));
         self.pending_w += before + w + after;
         self.pending_content = true;
-        self.commit();
+        self.tied = !WhiteSpace::of(own).wrap;
+        if !self.tied {
+            self.commit();
+        }
     }
 
     /// The style of the text at `start` on the line that is being made.
@@ -1931,6 +1937,21 @@ fn moved(cx: &Cx, block: NodeId, mut node: NodeId) -> (f32, f32) {
         node = parent;
     }
     (x, y)
+}
+
+/// The room of the marker inside `item`, for its intrinsic widths, when `first` is its first content. A marker with a number is not counted: the
+/// number is not known here.
+#[cold]
+pub fn inside_room(cx: &Cx, item: NodeId, first: NodeId) -> Option<f32> {
+    let own = cx.tree.style(item);
+    let inside = own.has(groups::LIST) && own.pictures().find(Property::ListStylePosition) == Some(Value::Keyword(Keyword::Inside));
+    if !inside || cx.tree.kind(item) != crate::boxes::Kind::ListItem || cx.tree.doc.children(item).next() != Some(first) {
+        return None;
+    }
+    if crate::boxes::Symbol::of(&cx.tree, item).is_none() && crate::boxes::marker_image(&cx.tree, own).is_none() {
+        return None;
+    }
+    marker_size(cx, item, 0).map(|(w, _, (before, after), _)| before + w + after)
 }
 
 /// How wide the marker of a list item is, how far its left edge is from the text when it is outside, the room before and after it when it is

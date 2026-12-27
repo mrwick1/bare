@@ -36,7 +36,7 @@ fn the_start_and_the_end_of_a_box_keep_the_kerning() {
     let one = widths("relAVy,To");
     let apart = widths("relA<b style=\"font-weight:400;margin:0 1px\">Vy</b>,To");
     assert!(apart.0 > one.0 + 3.0, "the pairs have kerning: {one:?} {apart:?}");
-    for html in ["relA<a>Vy</a>,To", "relA<a style=\"color:red;background:blue\">Vy</a>,To", "relA<!-- -->Vy,To", "relA<a style=\"position:relative\">Vy</a>,To"] {
+    for html in ["relA<a>Vy</a>,To", "relA<a style=\"color:red;background:blue\">Vy</a>,To", "relA<!-- -->Vy,To", "relA<a style=\"position:relative\">Vy</a>,To", "relA<span>Vy</span>,To"] {
         let w = widths(html);
         assert!((w.0 - one.0).abs() < 0.05 && (w.1 - one.1).abs() < 0.05, "{html}: {w:?}, and as one text {one:?}");
     }
@@ -45,7 +45,16 @@ fn the_start_and_the_end_of_a_box_keep_the_kerning() {
 #[test]
 fn an_edge_a_place_or_a_break_ends_it() {
     let one = widths("relAVy,To").0;
-    for html in ["relA<a style=\"margin-left:1px\">Vy</a>,To", "relA<a style=\"padding-left:1px\">Vy</a>,To", "relA<a style=\"vertical-align:2px\">Vy</a>,To", "relA<wbr>Vy,To"] {
+    for html in ["relA<a style=\"margin-left:1px\">Vy</a>,To", "relA<a style=\"padding-left:1px\">Vy</a>,To", "relA<a style=\"vertical-align:2px\">Vy</a>,To", "relA<wbr>Vy,To", "relA<bdi>Vy</bdi>,To", "relA<span dir=ltr>Vy</span>,To", "relA<li style=\"display:inline\">Vy</li>,To", "relA<span style=\"unicode-bidi:embed\">Vy</span>,To"] {
         assert!(widths(html).0 > one + 1.0, "{html}");
     }
+}
+
+/// All letters of `all-small-caps` are kerned together when `text-transform` gives them one case.
+#[test]
+fn small_capitals_of_one_case_are_one_text() {
+    let caps = |more: &str, text: &str| widths(&format!("<b style=\"font-weight:400;font-variant-caps:all-small-caps;{more}\">{text}</b>")).0;
+    assert_eq!(caps("text-transform:lowercase", "TaVy"), caps("", "tavy"));
+    assert_eq!(caps("text-transform:uppercase", "TaVy"), caps("", "TAVY"));
+    assert!(caps("", "TaVy") > caps("", "tavy") + 1.0, "a change of case ends the kerning");
 }

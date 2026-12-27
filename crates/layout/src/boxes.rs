@@ -143,6 +143,21 @@ impl<'a> Tree<'a> {
         self.wbr.is_some() && matches!(self.doc.data(node), NodeData::Element { name, .. } if Some(*name) == self.wbr)
     }
 
+    /// Is the text of an inline box shaped alone (`unicode-bidi` is not `normal`)? The elements that the UA style sheet of Chrome isolates do
+    /// not have the property in ours.
+    #[cold]
+    #[inline(never)]
+    pub fn isolates(&self, node: NodeId) -> bool {
+        let NodeData::Element { name, .. } = self.doc.data(node) else { return false };
+        matches!(
+            self.doc.atom_str(*name),
+            "address" | "article" | "aside" | "bdi" | "bdo" | "blockquote" | "caption" | "center" | "col" | "colgroup" | "dd" | "dir" | "div" | "dl" | "dt" | "figcaption" | "figure"
+                | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "legend" | "li" | "listing" | "main" | "menu" | "nav" | "ol" | "output"
+                | "p" | "plaintext" | "pre" | "search" | "section" | "summary" | "table" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" | "ul" | "xmp"
+        ) || self.doc.find_atom("dir").is_some_and(|a| self.doc.attr(node, a).is_some())
+            || self.style(node).pictures().find(Property::UnicodeBidi).is_some_and(|v| v != Value::Keyword(Keyword::Normal))
+    }
+
     /// The `html` element: the root of the boxes. `None` if it is not shown.
     pub fn root(&self) -> Option<NodeId> {
         let html = self.doc.children(self.doc.root()).find(|&n| matches!(self.doc.data(n), NodeData::Element { .. }))?;
@@ -581,7 +596,10 @@ impl Symbol {
     pub fn ink(self, m: &crate::font::Metrics) -> (f32, f32, f32) {
         let ascent = m.ascent as i32;
         match self {
-            Symbol::Open | Symbol::Closed => (0.0, m.ascent - m.size * 0.66, m.size * 0.66),
+            Symbol::Open | Symbol::Closed => {
+                let side = crate::font::lu(m.size * 0.66);
+                (0.0, m.ascent - side, side)
+            }
             _ => (1.0, (3 * (ascent - ascent * 2 / 3) / 2) as f32, ((ascent * 2 / 3 + 1) / 2) as f32),
         }
     }
@@ -590,7 +608,7 @@ impl Symbol {
     pub(crate) fn room(self, m: &crate::font::Metrics) -> (f32, f32, (f32, f32)) {
         let side = self.ink(m).2;
         match self {
-            Symbol::Open | Symbol::Closed => (side, side + 8.0, (0.0, 0.4 * m.size)),
+            Symbol::Open | Symbol::Closed => (side, side + 8.0, (0.0, crate::font::lu(0.4 * m.size))),
             _ => (side + 2.0, (m.ascent as i32 * 2 / 3) as f32 + 8.0, (-1.0, m.size)),
         }
     }
