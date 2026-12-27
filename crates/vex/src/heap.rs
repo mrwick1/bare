@@ -8,7 +8,7 @@
 //! - Collection: [`Heap::start_mark`], then the collector calls [`Heap::mark`] on each live cell, then [`Heap::finish_mark`]. Small
 //!   blocks are swept lazily: a block is swept when the class next needs cells, and its unmarked cells join the free list. Large
 //!   objects are swept at once.
-//! - A block with no live cell after its sweep goes to a pool of [`POOL_KEEP`] blocks; the rest go back to the OS.
+//! - A block with no marked cell goes to a pool of [`POOL_KEEP`] blocks at [`Heap::finish_mark`]; the rest go back to the OS.
 //! - [`Heap::release_free_pages`], after each collection: each page ([`pages::PAGE`]) of a block that no live cell touches
 //!   goes back to the OS, and a bit of the block header records it (`design-heap-fragmentation.md`, E2). No cell moves. The sweep links
 //!   no cell that touches a released page. When a class has no free cell, the allocator takes a released page back before it maps a
@@ -780,7 +780,8 @@ impl Heap {
         }
     }
 
-    /// End a collection: unmarked large objects go back to the OS, and every block of cells waits for its lazy sweep.
+    /// End a collection: unmarked large objects and blocks with no marked cell go back at once (the pool keeps [`POOL_KEEP`] blocks),
+    /// and every other block of cells waits for its lazy sweep.
     pub fn finish_mark(&mut self) {
         let mut marked = 0;
         let mut marked_cells = 0;
@@ -789,14 +790,22 @@ impl Heap {
             self.reusable[c].clear();
             debug_assert!(self.unswept[c].is_empty());
             std::mem::swap(&mut self.swept[c], &mut self.unswept[c]);
-            for &b in &self.unswept[c] {
+            let mut blocks = std::mem::take(&mut self.unswept[c]);
+            // A block with no marked cell holds no live cell and no free list entry: it goes back now, as its sweep would do.
+            blocks.retain(|&b| {
                 // SAFETY: `b` is a block of this heap, with no other reference to its header.
                 let h = unsafe { &mut *b.as_ptr() };
                 let marks = &h.marks[..(h.cells as usize).div_ceil(64)];
-                h.live = if marks.iter().all(|&w| w == 0) { 0 } else { marks.iter().map(|w| w.count_ones()).sum() };
-                marked_cells += h.live as usize;
-                marked += h.live as usize * h.cell as usize;
-            }
+                let live: u32 = if marks.iter().all(|&w| w == 0) { 0 } else { marks.iter().map(|w| w.count_ones()).sum() };
+                h.live = live;
+                marked_cells += live as usize;
+                marked += live as usize * h.cell as usize;
+                if live == 0 {
+                    self.release(b);
+                }
+                live != 0
+            });
+            self.unswept[c] = blocks;
         }
         marked_cells += self.cold_cells;
         marked += self.cold_bytes;
@@ -858,6 +867,14 @@ impl Heap {
     /// Hand back the limit that [`Heap::hold_task`] gave. A collection in between would have set it again, and none runs.
     pub fn release_task(&mut self, limit: usize) {
         self.task_limit = limit;
+    }
+
+    /// Ask for a collection at the next allocating op of the script: the host made bytes that the heap does not count (Blobs). It does
+    /// nothing while a native holds the collector ([`Heap::hold_task`]). The next collection sets the limit again.
+    pub fn demand_task(&mut self) {
+        if self.task_limit != usize::MAX {
+            self.task_limit = 0;
+        }
     }
 
     /// Use a fixed trigger. The limits follow at once.
@@ -1701,6 +1718,10 @@ mod startup_tests;
 #[cfg(test)]
 #[path = "heap_release_tests.rs"]
 mod release_tests;
+
+#[cfg(test)]
+#[path = "heap_dead_release_tests.rs"]
+mod dead_release_tests;
 
 #[cfg(test)]
 #[path = "heap_cold_tests.rs"]
