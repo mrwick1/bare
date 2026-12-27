@@ -1,7 +1,7 @@
 //! Draw a CSS gradient (`docs/internal/design-css-gradients.md`). No bitmap. Each pixel takes the color at its center from the stops
 //! (`Walk`), as a float, and the pattern of Skia (`DITHER`) before it is rounded. `Gradient::new` turns the computed value and the size of one tile into numbers. `Canvas::draw_gradient` draws them.
 
-use crate::canvas::{Canvas, IRect, Shape};
+use crate::canvas::{Canvas, IRect, Shape, tint_one};
 use bare_css::calc::Linear;
 use bare_css::color::Color;
 use bare_css::gradient::{Form, Gradient as Css, Mix, Stop};
@@ -476,6 +476,13 @@ fn over(p: [f32; 4], d: f32, under: u32) -> u32 {
     0xff00_0000 | (c[0] & 255) << 16 | (c[1] & 255) << 8 | c[2] & 255
 }
 
+/// The color `p` with `d` of the pattern, in the picture of one tile.
+#[inline(always)]
+fn level(p: [f32; 4], d: f32) -> u32 {
+    let c = [p[3], (p[0] + d).max(0.0).min(p[3]), (p[1] + d).max(0.0).min(p[3]), (p[2] + d).max(0.0).min(p[3])];
+    c.iter().fold(0, |out, v| out << 8 | (v + 8_388_608.0).to_bits() & 255)
+}
+
 /// `over` for a color with no alpha.
 #[inline(always)]
 fn solid(p: [f32; 4], d: f32) -> u32 {
@@ -506,19 +513,20 @@ impl Canvas<'_> {
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub fn draw_gradient(&mut self, r: IRect, clip: IRect, off: (i32, i32), s: f32, g: &Paint, ramp: &[Entry], shape: Option<Shape>, row: &mut Vec<u32>) {
-        let mut vis = r.intersect(clip).intersect(self.bounds());
+        let mut r = r;
         let axis = |off: i32, origin: i32, size: u32| Axis { zero: (0.5 - off as f32) / s - origin as f32, step: 1.0 / s, size: size as f32 };
         let (xs, ys) = (axis(off.0, g.origin.0, g.tile.0), axis(off.1, g.origin.1, g.tile.1));
         // Without a repeat, the picture is the one tile.
         let edge = |from: i32, len: u32, off: i32| ((from as f32 * s).round() as i32 + off, ((from + len as i32) as f32 * s).round() as i32 + off);
         if !g.repeat.0 {
             let (a, b) = edge(g.origin.0, g.tile.0, off.0);
-            (vis.x0, vis.x1) = (vis.x0.max(a), vis.x1.min(b));
+            (r.x0, r.x1) = (r.x0.max(a), r.x1.min(b));
         }
         if !g.repeat.1 {
             let (a, b) = edge(g.origin.1, g.tile.1, off.1);
-            (vis.y0, vis.y1) = (vis.y0.max(a), vis.y1.min(b));
+            (r.y0, r.y1) = (r.y0.max(a), r.y1.min(b));
         }
+        let vis = r.intersect(clip).intersect(self.bounds());
         let ramp = &ramp[g.ramp.0 as usize..g.ramp.1 as usize];
         if vis.is_empty() || ramp.is_empty() {
             return;
@@ -526,13 +534,23 @@ impl Canvas<'_> {
         let mut walk = Walk::new(ramp, g.period);
         // One tile holds all: Chrome draws it in place, with the numbers of the raster tile. It draws the others from the picture of one tile.
         let one = |a: Axis, from: i32, to: i32| a.zero + from as f32 * a.step >= 0.0 && a.zero + (to - 1) as f32 * a.step < a.size;
-        let placed = s == 1.0 && one(xs, vis.x0, vis.x1) && one(ys, vis.y0, vis.y1);
+        let placed = s == 1.0 && one(xs, r.x0, r.x1) && one(ys, r.y0, r.y1);
+        // The pattern starts at the raster tile of the page, or at the corner of the picture of one tile.
+        let place = |p: i32, off: i32, origin: i32, size: u32| {
+            let p = p - off;
+            if placed || s != 1.0 {
+                return cell(p);
+            }
+            let p = p - origin;
+            (if (0..size as i32).contains(&p) { p } else { p.rem_euclid(size as i32) } & 7) as usize
+        };
+        let column = |x| place(x, off.0, g.origin.0, g.tile.0);
         row.clear();
         row.resize((vis.x1 - vis.x0) as usize, 0);
         let stride = self.width as usize;
         for y in vis.y0..vis.y1 {
             let v = ys.at(y);
-            let dither = &DITHER[cell(y - off.1)];
+            let dither = &DITHER[place(y, off.1, g.origin.1, g.tile.1)];
             let under = &self.pixels[y as usize * stride + vis.x0 as usize..][..row.len()];
             macro_rules! each {
                 ($color:expr) => { each!((vis.x0, vis.x1), $color) };
@@ -542,9 +560,11 @@ impl Canvas<'_> {
                     let part = ($from - vis.x0) as usize..($to - vis.x0) as usize;
                     let columns = row[part.clone()].iter_mut().zip(&under[part]).zip($from..);
                     if g.opaque {
-                        columns.for_each(|((p, _), x)| *p = solid(color(x), dither[cell(x - off.0)]));
+                        columns.for_each(|((p, _), x)| *p = solid(color(x), dither[column(x)]));
+                    } else if placed {
+                        columns.for_each(|((p, &u), x)| *p = over(color(x), dither[column(x)], u));
                     } else {
-                        columns.for_each(|((p, &u), x)| *p = over(color(x), dither[cell(x - off.0)], u));
+                        columns.for_each(|((p, &u), x)| *p = tint_one(level(color(x), dither[column(x)]), u));
                     }
                 }};
             }

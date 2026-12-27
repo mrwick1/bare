@@ -1258,6 +1258,7 @@ impl<'a> Builder<'a> {
     #[inline(never)]
     fn background_image(&mut self, f: &Fragment, set: Pictures, line: bool, b: IRect, style: &ComputedStyle, round: Option<Shape>) {
         let area = padding_box(f, style);
+        let b = in_view_of_border(style, b);
         let id = match set.get(Property::BackgroundImage) {
             Value::Number(id) => id,
             Value::Grid(i) => return self.gradient(line, i, set, style, b, area, round),
@@ -2205,6 +2206,21 @@ fn padding_box(f: &Fragment, style: &ComputedStyle) -> IRect {
     let b = border_box(f);
     let w = |p| style.px(p).max(0.0).floor() as i32;
     IRect { x0: b.x0 + w(Property::BorderLeftWidth), y0: b.y0 + w(Property::BorderTopWidth), x1: b.x1 - w(Property::BorderRightWidth), y1: b.y1 - w(Property::BorderBottomWidth) }
+}
+
+/// The part of the border box `b` where a picture can show: not under a side of the border that hides all. Chrome draws no picture there, so
+/// a gradient that would repeat under the border only does not repeat.
+fn in_view_of_border(style: &ComputedStyle, b: IRect) -> IRect {
+    let w = |w, s, c| {
+        let open = matches!(style.get(s), Value::Keyword(Keyword::Dotted | Keyword::Dashed)) || style.color(c).a < 255;
+        if open { 0 } else { style.px(w).max(0.0).floor() as i32 }
+    };
+    IRect {
+        x0: b.x0 + w(Property::BorderLeftWidth, Property::BorderLeftStyle, Property::BorderLeftColor),
+        y0: b.y0 + w(Property::BorderTopWidth, Property::BorderTopStyle, Property::BorderTopColor),
+        x1: b.x1 - w(Property::BorderRightWidth, Property::BorderRightStyle, Property::BorderRightColor),
+        y1: b.y1 - w(Property::BorderBottomWidth, Property::BorderBottomStyle, Property::BorderBottomColor),
+    }
 }
 
 /// The box inside the borders and the padding: the content of a replaced box, such as an `<svg>`.

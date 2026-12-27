@@ -233,7 +233,11 @@ impl Builder<'_> {
             None => (named(word(&origin, i), x.b, x.style, None).r, None),
         };
         // The place that the tiles fill, where they are drawn.
-        let to = if open.is_some() { area } else { s.r };
+        let to = match open {
+            Some(_) => area,
+            None if !mask && x.canvas.is_none() => s.r.intersect(in_view_of_border(x.style, x.b)),
+            None => s.r,
+        };
         let (aw, ah) = ((area.x1 - area.x0) as f32, (area.y1 - area.y0) as f32);
         let [sx, sy, px, py] = [p.size[0], p.size[1], p.position[0], p.position[1]].map(get);
         let at = |l: &List, base: f32| l[i % l.len()].first().and_then(|a| a.px(base));

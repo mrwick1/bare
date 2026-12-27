@@ -208,7 +208,7 @@ pub(crate) fn premul(color: u32) -> u32 {
 
 /// `s` (times its alpha) over the opaque pixel `d`, as Skia rounds it.
 #[inline(always)]
-fn tint_one(s: u32, d: u32) -> u32 {
+pub(crate) fn tint_one(s: u32, d: u32) -> u32 {
     (s + part(d, 255 - (s >> 24))) | 0xff00_0000
 }
 
