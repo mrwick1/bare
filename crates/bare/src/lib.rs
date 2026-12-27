@@ -168,6 +168,8 @@ mod browser_form_tests;
 mod browser_form_names_tests;
 #[cfg(test)]
 mod browser_focus_tests;
+#[cfg(test)]
+mod browser_focus_scroller_tests;
 mod browser_namespace;
 mod browser_attr;
 mod browser_nodecmp;
@@ -685,6 +687,10 @@ mod browser_has_state_tests;
 mod browser_resize_device_box_tests;
 #[cfg(test)]
 mod browser_geometry_tests;
+#[cfg(test)]
+mod browser_used_shared_tests;
+#[cfg(test)]
+mod browser_used_font_tests;
 #[cfg(test)]
 mod browser_geom_tests;
 #[cfg(test)]

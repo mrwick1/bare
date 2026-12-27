@@ -3,6 +3,7 @@
 
 use super::effects::{atoms, width_of};
 use super::*;
+use crate::analytic::Seg;
 use crate::effect::Effect;
 use bare_css::cascade::Pictures;
 use bare_css::rare::Atom;
@@ -183,20 +184,35 @@ impl Builder<'_> {
             return;
         }
         let (w, off) = (width_of(set, Property::OutlineWidth), width_of(set, Property::OutlineOffset));
+        // A focus ring (`auto`) has a line of 2 pixels, one on each side of the edge.
+        let ring = kind == Keyword::Auto;
         let w = if w > 0.0 { w.floor().max(1.0) as i32 } else { return };
+        let (w, out) = if ring { (2, 1) } else { (w, w) };
         let color = match set.get(Property::OutlineColor) {
             Value::Color(c) => argb(c),
             _ => argb(style.color(Property::TextColor)),
         };
         let b = border_box(f);
         // An offset under zero goes in to the middle of the box at most.
-        let by = (off.round() as i32).max(-((b.x1 - b.x0).min(b.y1 - b.y0) / 2 + w)) + w;
+        let by = (off.round() as i32).max(-((b.x1 - b.x0).min(b.y1 - b.y0) / 2 + w)) + out;
         let r = IRect { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by };
         if r.intersect(self.view).is_empty() || color >> 24 == 0 {
             return;
         }
         let round = radii(self.tree.styles, style, b).map(|s| Shape::new(r, s.rad.map(|q| if q > 0.0 { (q + by as f32).max(0.0) } else { 0.0 })));
-        let style = if kind == Keyword::Auto { Keyword::Solid } else { kind };
+        if ring && round.is_none() {
+            // Parabolas with a radius of 3 pixels in the middle of the line (`SkCornerPathEffect`).
+            let [x0, y0, x1, y1] = [r.x0 + 1, r.y0 + 1, r.x1 - 1, r.y1 - 1].map(|v| v as f32);
+            let (qx, qy) = (((x1 - x0) / 2.0).min(3.0), ((y1 - y0) / 2.0).min(3.0));
+            let at = self.list.segs.len() as u32;
+            let mut pen = (x0 + qx, y1);
+            for (a, c, b) in [((x0, y1 - qy), (x0, y1), (x0, y0 + qy)), ((x0 + qx, y0), (x0, y0), (x1 - qx, y0)), ((x1, y0 + qy), (x1, y0), (x1, y1 - qy)), ((x1 - qx, y1), (x1, y1), (x0 + qx, y1))] {
+                self.list.segs.extend([Seg::Quad(pen, c, a), Seg::Line(a, b)]);
+                pen = b;
+            }
+            return self.push(false, Item::Path { at, n: 8, color, how: crate::svg::How::Thin { width: 2.0 } });
+        }
+        let style = if ring { Keyword::Solid } else { kind };
         self.frame(false, r, round, [Side { w, style, color }; 4]);
     }
 
