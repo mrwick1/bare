@@ -4,15 +4,15 @@
 //! whether it repeats along each axis. `Canvas::draw_layer` draws it. A layer with a `color` is a mask: the color shows through the alpha
 //! of the picture. A layer with no color draws the picture.
 //!
-//! The picture is scaled to the size of the tile once. `Scaled` keeps the result by (picture, size), so a frame that draws the same icon
-//! again scales nothing. Scaling averages the source pixels that a pixel covers (alpha weighted), so a large icon that is made small
-//! keeps its edges soft. The cache holds at most `MAX_BYTES`. When it is full, what the frame before did not use goes; what this frame uses stays (a picture that finds no room is
-//! drawn from its source).
+//! The picture is scaled to the size of the tile once (`resize.rs`). `Scaled` keeps the result by (picture, size), so a frame that draws the
+//! same icon again scales nothing. The cache holds at most `MAX_BYTES`. When it is full, what the frame before did not use goes; what this
+//! frame uses stays (a picture that finds no room is made again at each frame, from its source).
 //!
-//! The picture of an `<img>` drawn smaller than its source is kept the same way (`Scaled::nearest`), and so the source pixels are not
-//! needed after the first frame: a picture that is kept as its file (`Pixels::file`) lets them go (`Pixels::release`).
+//! The picture of an `<img>` drawn smaller than its source is kept the same way (`Scaled::kept`, and `Scaled::nearest` for `sharp`), and so the
+//! source pixels are not needed after the first frame: a picture that is kept as its file (`Pixels::file`) lets them go (`Pixels::release`).
 
-use crate::canvas::{Canvas, IRect, blend};
+use crate::canvas::{Canvas, IRect, lay, part, premul};
+use crate::resize::{pre, resize};
 use bare_css::cascade::Pictures;
 use bare_css::values::{Keyword, Length, Property, Value};
 use bare_html::dom::Bitmap;
@@ -41,8 +41,8 @@ pub struct Layer {
     pub color: u32,
 }
 
-/// The pictures that were scaled, by (the pixels of the picture, width, height, nearest or averaged): the picture (its identity only: a picture
-/// that the page dropped frees its file), the result, the frame that used it last.
+/// The pictures that were scaled, by (the pixels of the picture, width, height, nearest or smooth): the picture (its identity only: a picture
+/// that the page dropped frees its file), the result (premultiplied), the frame that used it last.
 type ScaledEntry = (bare_html::dom::PixelsId, Arc<[u32]>, u64);
 
 #[derive(Default)]
@@ -61,31 +61,33 @@ impl Scaled {
         self.frame += 1;
     }
 
-    /// The pixels of `bitmap` at `w` by `h` (`0xAARRGGBB`, not premultiplied). The pictures of the same size are not copied.
+    /// The pixels of `bitmap` at `w` by `h`, premultiplied, kept for the next frame when there is room (else made again at the next one). Empty
+    /// when the source is not `bitmap.0` by `bitmap.1` pixels. A picture of shapes is drawn at this size and its source is not read.
     pub fn get(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Arc<[u32]> {
-        if (w, h) == (bitmap.0, bitmap.1) {
-            return bitmap.2.shared();
-        }
-        let key = (bitmap.2.addr(), w, h, false);
-        if let Some(px) = self.found(&key) {
-            return px;
-        }
-        if !self.room(w, h) {
-            // Not kept: a frame that needs more than the cache holds scales it again at the next frame. The source stays, as it did.
-            return scale(&bitmap.2.shared(), bitmap.0, bitmap.1, w, h).into();
-        }
-        self.make(key, bitmap, |src| scale(src, bitmap.0, bitmap.1, w, h).into())
+        self.kept(bitmap, w, h).unwrap_or_else(|| {
+            let src = if bitmap.2.is_vector() { Arc::default() } else { bitmap.2.shared() };
+            smooth(bitmap, src, w, h)
+        })
     }
 
-    /// The pixels of `bitmap` at `w` by `h`, each the nearest source pixel (`Canvas::draw_image`). Empty when the source is not `bitmap.0` by
-    /// `bitmap.1` pixels, and then nothing is kept. `None` when the cache has no room for them that this frame did not use: the caller draws
-    /// from the source pixels, as it did before the cache.
+    /// `get`, but `None` when the cache has no room for the result that this frame did not use, and then nothing is made.
+    pub fn kept(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Option<Arc<[u32]>> {
+        let key = (bitmap.2.addr(), w, h, false);
+        if let Some(px) = self.found(&key) {
+            return Some(px);
+        }
+        self.room(w, h).then(|| self.make(key, bitmap, !bitmap.2.is_vector(), |src| smooth(bitmap, src, w, h)))
+    }
+
+    /// The pixels of `bitmap` at `w` by `h`, each the nearest source pixel (`Canvas::draw_image` with `sharp`), premultiplied. Empty when the
+    /// source is not `bitmap.0` by `bitmap.1` pixels, and then nothing is kept. `None` when the cache has no room for them that this frame did
+    /// not use: the caller draws from the source pixels.
     pub fn nearest(&mut self, bitmap: &Bitmap, w: u32, h: u32) -> Option<Arc<[u32]>> {
         let key = (bitmap.2.addr(), w, h, true);
         if let Some(px) = self.found(&key) {
             return Some(px);
         }
-        self.room(w, h).then(|| self.make(key, bitmap, |src| pick(src, bitmap.0, bitmap.1, w, h)))
+        self.room(w, h).then(|| self.make(key, bitmap, true, |src| pick(&src, bitmap.0, bitmap.1, w, h)))
     }
 
     fn found(&mut self, key: &(usize, u32, u32, bool)) -> Option<Arc<[u32]>> {
@@ -106,15 +108,19 @@ impl Scaled {
         fits(self)
     }
 
-    fn make(&mut self, key: (usize, u32, u32, bool), bitmap: &Bitmap, scale: impl FnOnce(&[u32]) -> Arc<[u32]>) -> Arc<[u32]> {
+    /// Make the result with `scale`, which reads the source when `read` is set, and keep it.
+    fn make(&mut self, key: (usize, u32, u32, bool), bitmap: &Bitmap, read: bool, scale: impl FnOnce(Arc<[u32]>) -> Arc<[u32]>) -> Arc<[u32]> {
         // The result is all that this size needs: a picture kept as its file lets the source go. Not when another size of it was drawn: its box
         // changes size (an animation), and the next frame needs the source again. The list of kept pixels bounds those. A source that is not in
         // the list is read and not put there: it would only push out pixels that wait for their first paint.
         let other = self.map.keys().any(|k| k.0 == key.0);
-        let src = if other { bitmap.2.shared() } else { bitmap.2.read() };
-        let px = scale(&src);
-        drop(src);
-        if !other {
+        let src = match (read, other) {
+            (false, _) => Arc::default(),
+            (true, true) => bitmap.2.shared(),
+            (true, false) => bitmap.2.read(),
+        };
+        let px = scale(src);
+        if read && !other {
             bitmap.2.release();
         }
         if px.is_empty() {
@@ -128,7 +134,19 @@ impl Scaled {
     }
 }
 
-/// `src` (`sw` by `sh`) at `dw` by `dh`, each pixel the one that `Canvas::draw_image` takes: the source pixel at the middle of it.
+/// `bitmap` at `w` by `h`, premultiplied, as `resize` makes it. `src`: the pixels of the picture (not read for a picture of shapes).
+fn smooth(bitmap: &Bitmap, src: Arc<[u32]>, w: u32, h: u32) -> Arc<[u32]> {
+    if let Some(mut px) = bitmap.2.at(w, h) {
+        px.iter_mut().for_each(|p| *p = pre(*p));
+        return px.into();
+    }
+    if src.len() != bitmap.0 as usize * bitmap.1 as usize {
+        return Arc::default();
+    }
+    resize(&src, (bitmap.0, bitmap.1), (w, h)).into()
+}
+
+/// `src` (`sw` by `sh`) at `dw` by `dh`, each pixel the one that `Canvas::draw_image` takes with `sharp`: the source pixel at the middle of it.
 fn pick(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Arc<[u32]> {
     if src.len() != sw as usize * sh as usize {
         return Arc::default();
@@ -138,38 +156,9 @@ fn pick(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Arc<[u32]> {
     for y in 0..dh {
         let sy = ((u64::from(y) * 2 + 1) * u64::from(sh) / (u64::from(dh) * 2)) as usize;
         let row = &src[sy * sw as usize..(sy + 1) * sw as usize];
-        out.extend((0..dw).map(|x| row[col(x)]));
+        out.extend((0..dw).map(|x| pre(row[col(x)])));
     }
     out.into()
-}
-
-/// `src` (`sw` by `sh`) at `dw` by `dh`: each pixel is the average of the source pixels that it covers, weighted by their alpha.
-fn scale(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
-    let mut out = Vec::with_capacity(dw as usize * dh as usize);
-    let span = |i: u32, d: u32, s: u32| {
-        let from = (u64::from(i) * u64::from(s) / u64::from(d)) as u32;
-        let to = ((u64::from(i) + 1) * u64::from(s)).div_ceil(u64::from(d)) as u32;
-        (from.min(s - 1), to.clamp(from + 1, s))
-    };
-    for y in 0..dh {
-        let (y0, y1) = span(y, dh, sh);
-        for x in 0..dw {
-            let (x0, x1) = span(x, dw, sw);
-            let (mut a, mut r, mut g, mut b) = (0u64, 0u64, 0u64, 0u64);
-            for sy in y0..y1 {
-                for &p in &src[(sy * sw + x0) as usize..(sy * sw + x1) as usize] {
-                    let pa = u64::from(p >> 24);
-                    a += pa;
-                    r += pa * u64::from(p >> 16 & 255);
-                    g += pa * u64::from(p >> 8 & 255);
-                    b += pa * u64::from(p & 255);
-                }
-            }
-            let n = u64::from((y1 - y0) * (x1 - x0));
-            out.push(if a == 0 { 0 } else { ((a / n) as u32) << 24 | ((r / a) as u32) << 16 | ((g / a) as u32) << 8 | (b / a) as u32 });
-        }
-    }
-    out
 }
 
 /// The properties of a kind of layer.
@@ -267,33 +256,27 @@ impl Canvas<'_> {
         // Without a repeat, the picture is the one tile.
         let xs = if l.repeat.0 { (vis.x0, vis.x1) } else { (vis.x0.max(ox), vis.x1.min(ox + tw)) };
         let ys = if l.repeat.1 { (vis.y0, vis.y1) } else { (vis.y0.max(oy), vis.y1.min(oy + th)) };
+        let own = l.tile == (l.bitmap.0, l.bitmap.1);
         if vis.is_empty() || xs.0 >= xs.1 || ys.0 >= ys.1 {
             return;
         }
-        let px = scaled.get(&l.bitmap, l.tile.0, l.tile.1);
+        let px = if own { l.bitmap.2.shared() } else { scaled.get(&l.bitmap, l.tile.0, l.tile.1) };
+        // A source that is not the size of the picture (a failed decode) draws nothing.
         if px.len() != tw as usize * th as usize {
             return;
         }
         let w = self.width as usize;
-        let ca = l.color >> 24;
         // The tile column of the first pixel; it goes up by one for each pixel and wraps.
-        let tx0 = (xs.0 - ox).rem_euclid(tw);
+        let tx0 = (xs.0 - ox).rem_euclid(tw) as usize;
+        let color = premul(l.color);
         for y in ys.0..ys.1 {
             let row = &px[((y - oy).rem_euclid(th) * tw) as usize..][..tw as usize];
             let dst = &mut self.pixels[y as usize * w + xs.0 as usize..y as usize * w + xs.1 as usize];
-            let mut tx = tx0 as usize;
-            for d in dst {
-                let p = row[tx];
-                tx += 1;
-                if tx == tw as usize {
-                    tx = 0;
-                }
-                let (src, a) = if l.color == 0 { (p, p >> 24) } else { (l.color, ((p >> 24) * ca + 127) / 255) };
-                *d = match a {
-                    255 => src | 0xff00_0000,
-                    0 => *d,
-                    a => blend(src, *d, a),
-                };
+            let src = row[tx0..].iter().chain(row.iter().cycle()).copied();
+            match (l.color, own) {
+                (0, true) => lay(dst, src.map(pre)),
+                (0, false) => lay(dst, src),
+                _ => lay(dst, src.map(|p| part(color, p >> 24))),
             }
         }
     }
@@ -308,18 +291,12 @@ mod tests {
     }
 
     #[test]
-    fn scaling_averages_and_a_cache_hit_scales_nothing() {
-        // 2 by 1: one opaque red pixel and one clear pixel. At 1 by 1 the color stays red and the alpha is half.
+    fn a_cache_hit_scales_nothing() {
         let b: Bitmap = (2, 1, vec![0xffff_0000, 0].into());
-        assert_eq!(scale(&b.2.shared(), 2, 1, 1, 1), [0x7fff_0000]);
-        assert_eq!(scale(&b.2.shared(), 2, 1, 4, 1), [0xffff_0000, 0xffff_0000, 0, 0]);
         let mut cache = Scaled::default();
         let first = cache.get(&b, 4, 1);
         let again = cache.get(&b, 4, 1);
         assert_eq!((cache.made, Arc::ptr_eq(&first, &again)), (1, true));
-        // The natural size is the picture itself.
-        assert!(Arc::ptr_eq(&cache.get(&b, 2, 1), &b.2.shared()));
-        assert_eq!(cache.made, 1);
     }
 
     #[test]

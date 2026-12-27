@@ -602,6 +602,7 @@ struct LazyPixels {
     make: Option<Box<dyn Fn() -> Vec<u32> + Send + Sync>>,
     /// Decodes the file of a picture that is kept as its file (the closure owns the file).
     file: Option<Box<dyn Fn() -> std::sync::Arc<[u32]> + Send + Sync>>,
+    draw: Option<Draw>,
 }
 
 /// What the decoded pictures of all `Pixels::file` hold, at most, in bytes: the largest picture (16 M pixels) fits.
@@ -691,15 +692,34 @@ impl Drop for LazyPixels {
     }
 }
 
+/// Draws a vector picture at a width and a height.
+type Draw = Box<dyn Fn(u32, u32) -> Vec<u32> + Send + Sync>;
+
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), file: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), file: None, draw: None }))
+    }
+
+    /// `lazy` for a picture of shapes: `draw` gives its pixels at any size, and `(w, h)` is its own size.
+    pub fn vector((w, h): (u32, u32), draw: impl Fn(u32, u32) -> Vec<u32> + Send + Sync + Clone + 'static) -> Pixels {
+        let make = draw.clone();
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || make(w, h))), file: None, draw: Some(Box::new(draw)) }))
+    }
+
+    /// Is it a picture of shapes (`vector`)?
+    pub fn is_vector(&self) -> bool {
+        self.0.draw.is_some()
+    }
+
+    /// The pixels of a picture of shapes at another size.
+    pub fn at(&self, w: u32, h: u32) -> Option<Vec<u32>> {
+        self.0.draw.as_ref().map(|d| d(w, h))
     }
 
     /// A picture that is kept as its file. `decode` makes the pixels at a read, and again after they went from the list.
     pub fn file(decode: impl Fn() -> std::sync::Arc<[u32]> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)) }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)), draw: None }))
     }
 
     /// Reserve room in the list of kept pixels for the `n` pixels of a decode that starts now, or `None` when there is no room. Decodes that run
@@ -772,7 +792,7 @@ impl Pixels {
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None, draw: None }))
     }
 }
 

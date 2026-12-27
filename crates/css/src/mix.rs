@@ -90,7 +90,7 @@ fn read(text: &str, depth: usize) -> Option<Vec<Part>> {
                 let inside = text.get(open..i.min(text.len()))?;
                 i = (i + 1).min(b.len());
                 let name = name.to_ascii_lowercase();
-                out.push(if crate::color::is_function(&name) {
+                out.push(if crate::color::is_function(&name) || crate::modern_color::is_function(&name) {
                     let all = format!("{name}({inside})");
                     let mut found = Vec::new();
                     crate::values::parse_declaration("color", &all, false, &mut Default::default(), &mut found);

@@ -29,9 +29,17 @@ needs 0.12 MB of them.
     header (7 ms, not 25 to 34 ms). The cut file has all tables, so a damaged table, a damaged last byte or a marker inside the
     scan still fail the same as the full file. Pixels are dropped.
   - Everything else (PNG, GIF, WebP, progressive JPEG, any odd marker) is decoded once, as before. The pixels go to `offer()`.
-- The painter (`crates/paint`): an `<img>` drawn smaller than its source (and at most 4 Mi px) keeps the result of its own nearest
-  pick at the drawn size (`Scaled::nearest`, same formula, so the pixels are the same). The full pixels are released after it.
-  Background and mask layers (`Scaled::get`) release them after the box filter. A repaint reads the kept result: no decode.
+- The painter (`crates/paint`) keeps the whole box of an `<img>` that is drawn smaller than its source (and at most 4 Mi px), and the full
+  pixels are released after it. What the copy holds is what main draws (`resize.rs`, after the merge of origin/main):
+  - `sharp` (`image-rendering: pixelated`): the nearest pick, premultiplied (`Scaled::nearest`).
+  - smooth, `resize::level` over 0: the box that `resize` makes (`Scaled::get`, as main kept it).
+  - smooth, level 0 (a reduction of less than half): main reads two rows of the source for each row of the box (`Axis`). `resize` at level
+    0 is `stretch`, which runs the same `Axis` over the whole box, so each pixel of the box is the same whatever the clip is. The copy is
+    that `stretch` (`Scaled::kept`): the pixels are the same, byte for byte (the test `every_size_and_clip_gives_the_pixels_of_the_source`).
+  - A picture at its own size, a larger box and a picture of shapes (SVG) keep what main kept. An SVG picture is drawn at the box
+    (`Pixels::at`) and never makes its full raster for the cache. It is not file-backed, so `KEPT` never holds it, and it takes nothing of
+    the page budget.
+  Background and mask layers use the `Scaled::get` copy (premultiplied, as main). A repaint reads the copy: no decode.
   A picture that is drawn at a second size keeps its full pixels in the `KEPT` list, so a box that changes size at each frame does not decode at each
   frame.
 - The scaled cache (`Scaled`) is 64 MiB, the old limit of the decoded pictures of a page. A picture is scaled to a size smaller than its
@@ -60,6 +68,8 @@ transient decode 64 MiB per process, scaled cache 64 MiB per page. The test with
 A picture past the file budget (about 41 photos of 1.5 MB) still fails, with the same event as before.
 
 ## Measurements
+
+These first tables are from before the merge with origin/main (see "Merge with origin/main" for the new numbers).
 
 Machine: archMachine (Ryzen 9 5900HX, 16 threads, 30 GB), shared with other builds (wall times are upper bounds; the claim is the
 instruction count). Tool: `bare-mcp` (open, screenshot), release build with symbols, loopback server, window 1280x800. RSS: after the first
@@ -126,6 +136,54 @@ Slow network (loopback server, 1 MB/s per photo, 1 run, final version of the ear
 3.28 s and 3.33 s. A connection that drops in the middle of photo 3 (1 run): 4 of 5 before and after, no hang. Not run again for this change: it
 does not touch the load of the bytes.
 
+## Merge with origin/main (36c58101)
+
+Main changed how pictures are drawn (`resize.rs`: soft edges, premultiplied, `sharp`, SVG shapes at the drawn size) and `Pixels` (`vector`, `at`). The
+merge needed these decisions:
+
+- `dom.rs`: `LazyPixels` has both fields, `file` (mine) and `draw` (main's vector). A picture is one or the other. `Deref` stays removed: main's new code
+  that read `&*pixels` calls `shared()` now (a file picture has no slice to borrow).
+- `layer.rs`: main's `Scaled::get` (premultiplied `resize`, cleared when full) is kept as the result, with my frame stamps, weak ids and
+  64 MiB. `get` always gives pixels (when there is no room it makes them again from the source, no store); `kept` and `nearest` give `None`
+  when there is no room, and `draw_image` then draws from the source as main does. `get` of a vector picture never reads the source.
+- `canvas.rs`: main's `draw_image` with a copy in front of each of its three paths, used only where the copy is the same pixels (above).
+  A copy is not used for a picture that is not smaller than its source: that one reads the source, as in main.
+- `images.rs`: the SVG branch is main's (`Pixels::vector`); a test checks that it takes nothing of the page budget.
+- Tests: `tests/image_frames.rs` moved into the crate (`image_frames_tests.rs`), because `draw_image` is `pub(crate)` now; the reference is a copy of
+  main's `draw_image` (`main_draw`), with `sharp` and smooth. The tests that touch `KEPT` run one at a time (`alone`).
+
+First build of the merge used the copy for `sharp` and level over 0, and read the source at each frame for level 0 (as main does). That made the
+16 stacked 2000x1500 photos repaint in 808 ms (each frame decoded the sources that do not fit the list again). The copy at level 0 gives the same
+pixels (see above) and brought it to 35 ms.
+
+Same-main comparison (reference: `bare-mcp` built from origin/main 36c58101 in `~/.cache/10wh/base-src`; merged build = this branch).
+Same machine, same tool and page set as above. `matrix3.sh`, 3 runs, median [min-max]. `gal_*` and `stack_16` load 5 on main (page
+budget), so those rows do different work; the `mstack_16s`, `sharp_stack_16` and `mstack_16` rows load the same on both.
+
+| page | loaded main / merged | RSS MB main / merged | peak MB main / merged | G instr main / merged | repaint ms main / merged |
+|---|---|---|---|---|---|
+| gal_5 (5 photos 2000x1500) | 5 / 5 | 98.8 / 46.1 | 98.8 / 97.8 | 2.02 / 2.02 | 13.3 / 12.4 |
+| gal_40 | 5 / 40 | 101 / 106 | 101 / 187 | 2.08 / 15.19 | 12.9 / 23.0 |
+| mstack_16s (16 x 1200x750 at 1000x625) | 16 / 16 | 90.9 / 116.1 | 90.9 / 116.1 | 12.03 / 3.48 | 117 / 32.6 |
+| stack_16 (16 x 2000x1500 in 1200x750) | 5 / 16 | 98.3 / 118.1 | 98.3 / 135.6 | 7.02 / 8.08 | 69.2 / 35.1 |
+| sharp_stack_16 (16 x 1200x750 at 1000x625, pixelated) | 16 / 16 | 91.0 / 116.4 | 91.0 / 116.4 | 5.01 / 2.94 | 48.4 / 31.6 |
+| mstack_16 (16 x 1200x750 at their size) | 16 / 16 | 90.8 / 94.2 | 90.8 / 94.2 | 5.23 / 5.23 | 36 / 34.5 |
+
+- Under the old limit (the same photos on both): the same pixels, fewer instructions and a faster repaint where a picture is smaller than its source
+  (a repaint blits a copy; main reads the source rows each frame): mstack_16s 3.5 times fewer instructions, 3.6 times faster repaint. The price is
+  RSS: +25 MB on mstack_16s and sharp_stack_16 (the copies are 40 MB; main holds the 58 MB of sources and the merged build holds the copies and the
+  files and the allocator keeps the holes of the sources). At their own size: the same.
+- gal_5: RSS 46 MB, not 99.
+- gal_40: 40 photos show (main shows 5). First screenshot 2.1 s (main 0.34 s with 5 shown). It was 1.1 to 1.5 s before the merge: main's
+  `resize` halves each photo (more instructions per shown photo: 15.2 G for 36 shown photos). Peak 187 MB, as before the merge.
+- stack_16: 16 photos show on the merged build and 5 on main. Per shown photo the repaint is 2.2 ms (main 14 ms).
+
+Pixel check against the main build, byte for byte, same PNG: gal_5 (and after a scroll), 5 stacked, 20 small PNG, 5 progressive JPEG, mstack_16,
+mstack_16s, a photo at three sizes and at a taller size, a photo at two sizes (width animation), a zoom, a fade of 16 photos, 5 pixelated photos,
+16 pixelated stacked photos, 5 photos as `background-size: cover`, two SVG pictures (a circle at 300x200, a triangle at 77x51): 17 cells, equal. Not
+equal, as expected: gal_10, gal_40 and stack_16 (main fails photos that the merged build shows; which 5 of 10 main shows changes from run to run).
+The first 5 photos of gal_40 are byte for byte equal to main's.
+
 ## Tests
 
 - `bare-html` `pixels_file_tests`: decode once, release, order of eviction, `offer` never evicts, drop gives the room back, 200
@@ -138,11 +196,11 @@ does not touch the load of the bytes.
   held until the picture drops; a picture over the budget fails and gives nothing back; a page of 40 PNG 2000x1500 gives 40 done
   and 0 failed, with the right color painted, and the kept list is inside its bound; two elements with one URL; `load` and `error`
   events for a good, a cut and a junk file.
-- `bare-paint` `image_cache_tests`: the new pixels equal the old pixels for 13 sizes and clips (file and vector bitmaps, second
-  frame); no decode on a repaint or a scroll; a box as large as the source keeps its pixels; a hidden box decodes nothing; a
+- `bare-paint` `image_cache_tests`: the new pixels equal the pixels that main draws (`main_draw`, a copy of main's `draw_image`) for 13 sizes and clips, with
+  `sharp` and smooth (file and vector bitmaps, second frame); a picture of shapes is drawn at the drawn size once and never at its own size; no decode on a repaint or a scroll; a box as large as the source keeps its pixels; a hidden box decodes nothing; a
   wrong pixel length draws nothing; background layers are identical.
 - `bare-html` `pixels_file_tests` (new): a reservation cannot go over the list and gives its room back; `read` puts nothing in the list.
-- `bare-paint` `tests/image_frames.rs` (new): 16 pictures whose copies fit the cache, and 24 whose copies do not (20 copies and 4 drawn from the
+- `bare-paint` `image_frames_tests.rs` (was `tests/image_frames.rs`; also 16 pictures scaled down smoothly): 16 pictures whose copies fit the cache, and 24 whose copies do not (20 copies and 4 drawn from the
   source), decode once in six frames and draw the pixels of the source (with the old clear-when-full code the first one decodes six times);
   pictures at their own size are not copied; a scroll to other pictures drops what the frame before used; a picture that the page
   drops frees its file though the cache has its copy.
