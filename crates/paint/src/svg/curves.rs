@@ -86,6 +86,7 @@ pub(super) fn outline(on: &On<'_>, node: NodeId, name: &str) -> Option<Vec<Verb>
                 rect(&mut out, r, q);
             }
         }
+        "text" => out = super::outlines(on, node),
         "circle" | "ellipse" => {
             let (cx, cy, rx, ry) = round(on, node, name);
             if rx > 0.0 && ry > 0.0 {

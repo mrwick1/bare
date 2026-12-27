@@ -848,6 +848,11 @@ pub fn outline(path: &[Verb], pen: Pen, scale: f32) -> Vec<Verb> {
 
 /// The outline of a line of 2 times `half` along `segs`, all in pixels.
 pub fn along(segs: &[Seg], half: f32) -> Vec<Seg> {
+    crate::svg::segs(&outline(&path_of(segs), Pen { half, cap: 0, join: 0, miter: 4.0 }, 1.0), true)
+}
+
+/// The path that `segs` make: a new part starts where a piece does not start at the end of the one before it.
+pub fn path_of(segs: &[Seg]) -> Vec<Verb> {
     let mut path = Vec::with_capacity(segs.len() + 2);
     let (mut at, mut start) = (None, (0.0, 0.0));
     for s in segs {
@@ -866,7 +871,7 @@ pub fn along(segs: &[Seg], half: f32) -> Vec<Seg> {
             at = None;
         }
     }
-    crate::svg::segs(&outline(&path, Pen { half, cap: 0, join: 0, miter: 4.0 }, 1.0), true)
+    path
 }
 
 /// `segs` as polygons, apart by a NaN point. `wide`: the width of a `How::Frame`.

@@ -23,7 +23,7 @@
 
 use crate::analytic::{self, Seg};
 use crate::glyf::Part;
-use ab_glyph::{Font as _, FontRef, GlyphId, OutlineCurve, point};
+use ab_glyph::{Font as _, FontRef, GlyphId, OutlineCurve};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -478,29 +478,44 @@ pub fn gap(face: bare_layout::font::Face, c: char, size: f32, slant: bool, band:
     let g = shared();
     let (id, glyph) = g.glyph(face, c);
     kept((0, id, glyph, size.to_bits(), slant, band.0.to_bits(), band.1.to_bits()), || {
-        let font = &g.font(id).font;
-        let k = bare_layout::font::cut(size) / font.units_per_em().unwrap_or(1000.0);
-        crossed(&leaned(&font.outline(GlyphId(glyph))?.curves, k, slant), band)
+        crossed(&built_curves(id, glyph, size, slant)?, band)
     })
+}
+
+/// The outline of the letter `c` in pixels from its pen, with y down.
+pub fn outline(face: bare_layout::font::Face, c: char, size: f32, slant: bool) -> Option<Vec<Seg>> {
+    let (id, glyph) = shared().glyph(face, c);
+    built_curves(id, glyph, size, slant)
+}
+
+fn built_curves(id: FaceId, glyph: u16, size: f32, slant: bool) -> Option<Vec<Seg>> {
+    let font = &shared().font(id).font;
+    let k = bare_layout::font::cut(size) / font.units_per_em().unwrap_or(1000.0);
+    Some(leaned(&font.outline(GlyphId(glyph))?.curves, k, slant))
 }
 
 /// `gap` for the glyph `id` of the web instance `n`.
 pub fn gap_web(n: u16, id: u16, size: f32, slant: bool, band: (f32, f32)) -> Option<(f32, f32)> {
     kept((bare_layout::web::generation(), WEB + n, id, size.to_bits(), slant, band.0.to_bits(), band.1.to_bits()), || {
-        bare_layout::web::instance_of(n, |inst, bytes| {
-            use ab_glyph::VariableFont;
-            let mut font = FontRef::try_from_slice_and_index(bytes, inst.index).ok()?;
-            for (tag, v) in &inst.coords {
-                font.set_variation(tag, *v);
-            }
-            let k = bare_layout::font::cut(size) * inst.adjust / font.units_per_em()?;
-            let mut segs = leaned(&font.outline(GlyphId(id))?.curves, k, slant && inst.synthetic_italic);
-            if inst.synthetic_bold {
-                heavier(&mut segs, size);
-            }
-            crossed(&segs, band)
-        })?
+        crossed(&outline_web(n, id, size, slant)?, band)
     })
+}
+
+/// `outline` for the glyph `id` of the web instance `n`.
+pub fn outline_web(n: u16, id: u16, size: f32, slant: bool) -> Option<Vec<Seg>> {
+    bare_layout::web::instance_of(n, |inst, bytes| {
+        use ab_glyph::VariableFont;
+        let mut font = FontRef::try_from_slice_and_index(bytes, inst.index).ok()?;
+        for (tag, v) in &inst.coords {
+            font.set_variation(tag, *v);
+        }
+        let k = bare_layout::font::cut(size) * inst.adjust / font.units_per_em()?;
+        let mut segs = leaned(&font.outline(GlyphId(id))?.curves, k, slant && inst.synthetic_italic);
+        if inst.synthetic_bold {
+            heavier(&mut segs, size);
+        }
+        Some(segs)
+    })?
 }
 
 /// The instance set (0 for a built-in face), the face, the glyph, the size, the slant and the band.
@@ -571,50 +586,6 @@ fn crossed(segs: &[Seg], band: (f32, f32)) -> Option<(f32, f32)> {
 fn shared() -> &'static Glyphs {
     static SHARED: std::sync::OnceLock<Glyphs> = std::sync::OnceLock::new();
     SHARED.get_or_init(Glyphs::new)
-}
-
-/// Add the outline of the letter `c` to `out` as contours (apart by a NaN point), each curve cut in `steps` lines. A point goes through `to`,
-/// given in ems from the pen, with y down. A letter with no outline (a space) adds nothing. Rotated SVG text draws with this.
-pub fn flatten(face: bare_layout::font::Face, c: char, steps: usize, to: impl Fn(f32, f32) -> (f32, f32), out: &mut Vec<(f32, f32)>) {
-    use ab_glyph::{OutlineCurve as C, Point};
-    let g = shared();
-    let (id, glyph) = g.glyph(face, c);
-    let font = &g.font(id).font;
-    let Some(outline) = font.outline(GlyphId(glyph)) else { return };
-    let k = 1.0 / font.units_per_em().unwrap_or(1000.0);
-    let mut end: Option<Point> = None;
-    let add = |out: &mut Vec<(f32, f32)>, p: Point| out.push(to(p.x * k, -p.y * k));
-    for curve in &outline.curves {
-        let start = curve.start();
-        if end != Some(start) {
-            if !out.is_empty() {
-                out.push((f32::NAN, f32::NAN));
-            }
-            add(out, start);
-        }
-        let lerp = |a: Point, b: Point, t: f32| point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
-        match *curve {
-            C::Line(_, b) => {
-                add(out, b);
-                end = Some(b);
-            }
-            C::Quad(a, b, c) => {
-                for i in 1..=steps {
-                    let t = i as f32 / steps as f32;
-                    add(out, lerp(lerp(a, b, t), lerp(b, c, t), t));
-                }
-                end = Some(c);
-            }
-            C::Cubic(a, b, c, d) => {
-                for i in 1..=steps {
-                    let t = i as f32 / steps as f32;
-                    let (p, q, r) = (lerp(a, b, t), lerp(b, c, t), lerp(c, d, t));
-                    add(out, lerp(lerp(p, q, t), lerp(q, r, t), t));
-                }
-                end = Some(d);
-            }
-        }
-    }
 }
 
 impl Default for Glyphs {

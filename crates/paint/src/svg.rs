@@ -42,7 +42,7 @@ use bare_css::rare::groups;
 use bare_css::cascade::{ComputedStyle, Styles};
 pub use bare_css::path::GeometryMath;
 pub(crate) use bare_css::path::NativeMath;
-use bare_css::path::{Flat, Sub, path};
+use bare_css::path::{Flat, Sub, Verb, path};
 use bare_css::values::{Length, Property, Value};
 use bare_html::dom::{Document, NodeData, NodeId, Own};
 use bare_layout::font::{Face, Metrics};
@@ -393,12 +393,9 @@ fn inside(on: &On<'_>, child: NodeId, (style, name): (&ComputedStyle, &str), map
         return letters(out);
     }
     let path = curves::outline(on, child, name);
-    // A text needs polygons, and so do a box and a thin line with a gradient.
-    let subs = std::cell::LazyCell::new(|| match &path {
-        None => outlines(on, child, Metrics::of(style), map.s),
-        Some(_) => shape::<NativeMath>(on, child, name, map.s),
-    });
-    if path.as_ref().map_or_else(|| subs.is_empty(), Vec::is_empty) {
+    // A box and a thin line with a gradient need polygons.
+    let subs = std::cell::LazyCell::new(|| shape::<NativeMath>(on, child, name, map.s));
+    if path.as_ref().is_none_or(Vec::is_empty) {
         return;
     }
     let shaded = |out: Out<'_>, id: u32, k: f32, (segs, how): (Vec<Seg>, How)| {
@@ -434,12 +431,13 @@ fn inside(on: &On<'_>, child: NodeId, (style, name): (&ComputedStyle, &str), map
         Some(Given::Text(t)) => order(t.split_whitespace()),
         Some(Given::Css(v)) => on.styles.map_or([0, 1, 2], |s| order_of(s, v)),
     };
+    let rule = name != "text" && evenodd(on, child);
     for part in order {
         match (part, fill, stroke) {
             (0, Some(_), _) if plain => letters(out),
-            (0, Some(Ink::Color(c)), _) if let Some(path) = &path => curved(out, c, of("fill-opacity", Property::FillOpacity), curves::fill(path, name, map, evenodd(on, child))),
+            (0, Some(Ink::Color(c)), _) if let Some(path) = &path => curved(out, c, of("fill-opacity", Property::FillOpacity), curves::fill(path, name, map, rule)),
             (1, _, Some(Ink::Color(c))) if let Some(path) = &path => curved(out, c, of("stroke-opacity", Property::StrokeOpacity), curves::line(path, name, map, &Stroke::of(on, child, 1.0))),
-            (0, Some(Ink::Server(id)), _) if let Some(path) = &path && shaded(out, id, of("fill-opacity", Property::FillOpacity), curves::fill(path, name, map, evenodd(on, child))) => {}
+            (0, Some(Ink::Server(id)), _) if let Some(path) = &path && shaded(out, id, of("fill-opacity", Property::FillOpacity), curves::fill(path, name, map, rule)) => {}
             (1, _, Some(Ink::Server(id))) if let Some(path) = &path && shaded(out, id, of("stroke-opacity", Property::StrokeOpacity), curves::line(path, name, map, &Stroke::of(on, child, 1.0))) => {}
             (0, Some(ink), _) => {
                 buf.clear();
@@ -448,7 +446,7 @@ fn inside(on: &On<'_>, child: NodeId, (style, name): (&ComputedStyle, &str), map
                         contour(buf, sub.pts.iter().map(|&p| map.at(p)));
                     }
                 }
-                put(out, ink, of("fill-opacity", Property::FillOpacity), buf, name != "text" && evenodd(on, child));
+                put(out, ink, of("fill-opacity", Property::FillOpacity), buf, rule);
             }
             (1, _, Some(ink)) => {
                 let st = Stroke::of(on, child, map.s);
@@ -686,22 +684,14 @@ fn text(on: &On<'_>, node: NodeId, m: Metrics, color: u32, map: Map, out: Out<'_
     }
 }
 
-/// The outlines of the letters of the `text` element `node`, in user units. Each curve gets as many lines as the size in pixels needs (about
-/// 0.3 px of error). `s`: pixels for each unit.
-fn outlines(on: &On<'_>, node: NodeId, m: Metrics, s: f32) -> Vec<Sub> {
+/// The outlines of the letters of the `text` element `node`, in user units.
+fn outlines(on: &On<'_>, node: NodeId) -> Vec<Verb> {
+    let Some(style) = on.style(node) else { return Vec::new() };
+    let m = Metrics::of(style);
+    let slant = style.get(Property::FontStyle) != Value::Keyword(bare_css::values::Keyword::Normal);
     let (runs, placed) = lay(on, node, &m);
-    let steps = ((m.size * s).sqrt() / 2.0).ceil().clamp(2.0, 12.0) as usize;
-    let mut buf = Vec::new();
-    let mut subs = Vec::new();
-    for (mut pen, y, i) in placed {
-        for c in runs[i].4.chars() {
-            buf.clear();
-            crate::glyphs::flatten(m.face, c, steps, |ex, ey| (pen + ex * m.size, y + ey * m.size), &mut buf);
-            subs.extend(buf.split(|p| p.0.is_nan()).filter(|l| l.len() > 1).map(|l| Sub { pts: l.to_vec(), closed: true }));
-            pen += bare_layout::controls::text_width(&m, c.encode_utf8(&mut [0; 4]));
-        }
-    }
-    subs
+    let segs: Vec<Seg> = placed.into_iter().flat_map(|(x, y, i)| crate::run_outline(&m, &runs[i].4, (x, y), (0.0, 0.0), slant)).collect();
+    crate::stroke::path_of(&segs)
 }
 
 /// Add a contour to a polygon list.
@@ -752,6 +742,11 @@ fn shape<M: GeometryMath>(on: &On<'_>, node: NodeId, name: &str, s: f32) -> Vec<
             steps.into_iter().for_each(|v| flat.add::<M>(v, s));
             flat.subs
         }),
+        "text" => {
+            let mut flat = Flat::default();
+            outlines(on, node).into_iter().for_each(|v| flat.add::<M>(v, s));
+            flat.subs
+        }
         "circle" | "ellipse" => {
             let (cx, cy, rx, ry) = round(on, node, name);
             if rx <= 0.0 || ry <= 0.0 {
