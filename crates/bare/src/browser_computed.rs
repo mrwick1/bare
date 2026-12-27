@@ -728,6 +728,11 @@ impl<E: Eng> Dom<E> {
         self.computed.cache.borrow().as_ref().map_or(u8::MAX, |b| b.rules.user_flags())
     }
 
+    /// The styles of the last read of the whole document, if they are kept. It never makes a cascade.
+    pub(crate) fn last_styles(&self) -> Option<Rc<Styles>> {
+        Some(self.computed.cache.borrow().as_ref()?.last[0].as_ref()?.2.clone())
+    }
+
     /// The styles of the whole document now (the cascade of one read). Charged and capped as described in the header.
     pub(crate) fn cascade_now(&self, it: &mut E::Vm) -> R<E, Rc<Styles>> {
         self.cascade_for(it, None)
@@ -1507,7 +1512,7 @@ fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::
             }
             Mark::Text { node } => doc.parent(node).is_some_and(sheet),
             Mark::Attr { el, .. } => sheet(el),
-            Mark::Ui { .. } | Mark::Image { .. } | Mark::Container { .. } => false,
+            Mark::Ui { .. } | Mark::Image { .. } | Mark::Pixels { .. } | Mark::Container { .. } => false,
         };
         if touched || !rules.roots(doc, m, &mut roots) {
             return Ok(None);

@@ -233,7 +233,7 @@ fn a_picture_of_shapes_is_drawn_at_its_size_and_never_read_whole() {
         seen.lock().unwrap().push((w, h));
         source(w, h)
     };
-    let bitmap: Bitmap = (200, 150, Pixels::vector((200, 150), draw));
+    let bitmap: Bitmap = (200, 150, Pixels::vector((200, 150), bare_html::dom::Own { w: 200.0, h: 150.0, ratio: 200.0 / 150.0 }, draw));
     let mut scaled = Scaled::default();
     for sharp in [true, false] {
         let mut c = backdrop(100, 100);

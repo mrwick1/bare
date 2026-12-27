@@ -84,6 +84,12 @@ mod page_tests;
 #[cfg(test)]
 mod page_scale_tests;
 #[cfg(test)]
+mod page_still_tests;
+#[cfg(test)]
+mod page_still_font_tests;
+#[cfg(test)]
+mod browser_pixels_mark_tests;
+#[cfg(test)]
 mod session_viewport_tests;
 #[cfg(test)]
 mod session_window_scale_tests;
@@ -230,6 +236,10 @@ mod browser_id_index_tests;
 #[cfg(test)]
 mod browser_nodelist_tests;
 #[cfg(test)]
+mod browser_motion_start_tests;
+#[cfg(test)]
+mod browser_has_work_tests;
+#[cfg(test)]
 mod browser_dataset_tests;
 #[cfg(test)]
 mod browser_abort_tests;
@@ -292,7 +302,11 @@ mod browser_speech_tests;
 #[cfg(test)]
 mod browser_filereader_tests;
 #[cfg(test)]
+mod browser_filereader_bytes_tests;
+#[cfg(test)]
 mod browser_cors_tests;
+#[cfg(test)]
+mod browser_blob_collect_tests;
 #[cfg(test)]
 mod browser_fetch_origin_tests;
 #[cfg(test)]
@@ -356,6 +370,7 @@ mod browser_worker;
 mod browser_sw;
 mod sw_hub;
 mod cache_store;
+mod cache_log;
 mod browser_caches;
 pub use cache_store::{CacheEntry, SavedCache};
 mod browser_notification;
@@ -423,9 +438,13 @@ mod browser_loader_queue_tests;
 #[cfg(test)]
 mod browser_loader_data_tests;
 #[cfg(test)]
+mod browser_loader_collect_tests;
+#[cfg(test)]
 mod browser_link_sheet_tests;
 #[cfg(test)]
 mod browser_perf_detail_tests;
+#[cfg(test)]
+mod browser_perf_marks_tests;
 #[cfg(test)]
 mod browser_clone_host_tests;
 #[cfg(test)]
@@ -507,6 +526,8 @@ mod browser_routes_tests;
 mod browser_stream_tests;
 #[cfg(test)]
 mod browser_loader_feed_tests;
+#[cfg(test)]
+mod browser_loader_feed_source_tests;
 #[cfg(test)]
 mod browser_loader_write_tests;
 #[cfg(test)]
@@ -769,12 +790,16 @@ mod browser_task_aborts_tests;
 mod browser_survive_vex_tests;
 #[cfg(test)]
 mod browser_settle_tests;
+#[cfg(test)]
+mod browser_scheduler_idle_tests;
 
 mod browser_cssom;
 #[cfg(test)]
 mod browser_cssom_tests;
 #[cfg(test)]
 mod browser_cssom_owned_tests;
+#[cfg(test)]
+mod browser_cssom_lazy_tests;
 #[cfg(test)]
 mod browser_domparser_move_tests;
 #[cfg(test)]
@@ -809,6 +834,12 @@ mod browser_sw_navigate_tests;
 mod browser_sw_fetchnav_tests;
 #[cfg(test)]
 mod browser_caches_store_tests;
+#[cfg(test)]
+mod cache_store_profile_tests;
+#[cfg(test)]
+mod cache_log_crash_tests;
+#[cfg(test)]
+mod cache_store_profile_random_tests;
 #[cfg(test)]
 mod browser_background_tests;
 #[cfg(test)]
@@ -890,3 +921,7 @@ mod browser_shared_wait_tests;
 mod browser_threaded_worker_tests;
 #[cfg(test)]
 mod browser_worker_filereadersync_tests;
+#[cfg(test)]
+mod browser_lazy_names_tests;
+#[cfg(test)]
+mod browser_lazy_miss_tests;

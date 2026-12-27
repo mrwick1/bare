@@ -33,6 +33,8 @@ mod image_frames_tests;
 pub mod layer;
 pub mod jpeg;
 pub mod png;
+#[cfg(test)]
+mod png_rows_tests;
 pub mod raster2d;
 mod resize;
 #[cfg(test)]
