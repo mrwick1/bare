@@ -38,6 +38,7 @@
 //!
 //! Comments compare Rust with JavaScript, because you know JS.
 
+use crate::doctype::Mode;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
@@ -53,7 +54,8 @@ pub type Attr<'a> = (Cow<'a, str>, Cow<'a, str>);
 pub enum Token<'a> {
     // JS: like a TypeScript union of objects, each with its own fields.
     /// `<!DOCTYPE html>`. The name is in lowercase, and it is empty when the page gives none.
-    Doctype(Cow<'a, str>),
+    /// The mode comes from the name and the identifiers after it.
+    Doctype(Cow<'a, str>, Mode),
     /// `<p class="a">`. Names are in lowercase. `self_closing` is true for `<br/>`.
     StartTag { name: Cow<'a, str>, attrs: Vec<Attr<'a>>, self_closing: bool },
     /// `</p>`.
@@ -697,14 +699,16 @@ impl<'a> Tokens<'a> {
                     // Skip the spaces before the name.
                     let (a, b) = self.scan(b" \t\n\x0C>");
                     let name = lower(&input[a..b]);
-                    // After the name there may be a public and a system name. We skip them for now.
+                    // After the name there may be a public and a system name.
                     let close = input[self.pos..].find('>');
                     if self.need_more(close.is_none()) {
                         return;
                     }
+                    let rest = &input[self.pos..][..close.unwrap_or(input.len() - self.pos)];
+                    let mode = if close.is_some() { Mode::of(&name, rest) } else { Mode::Quirks };
                     self.pos += close.map_or(input.len() - self.pos, |i| i + 1);
                     self.flush_text();
-                    self.tokens.push_back(Token::Doctype(name));
+                    self.tokens.push_back(Token::Doctype(name, mode));
                     self.state = State::Data;
                 }
 
@@ -928,9 +932,9 @@ mod tests {
 
     #[test]
     fn reads_the_doctype() {
-        assert_eq!(all("<!DOCTYPE html>"), [Token::Doctype("html".into())]);
-        assert_eq!(all("<!doctype  HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\">x"), [Token::Doctype("html".into()), text("x")]);
-        assert_eq!(all("<!DOCTYPE>"), [Token::Doctype("".into())]);
+        assert_eq!(all("<!DOCTYPE html>"), [Token::Doctype("html".into(), Mode::Standards)]);
+        assert_eq!(all("<!doctype  HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\">x"), [Token::Doctype("html".into(), Mode::Standards), text("x")]);
+        assert_eq!(all("<!DOCTYPE>"), [Token::Doctype("".into(), Mode::Quirks)]);
     }
 
     #[test]
@@ -1112,7 +1116,7 @@ mod tests {
         let page = "<!DOCTYPE html>\n<html lang=en>\n<head><meta charset=utf-8><title>Hi</title></head>\n<body><p>x</p></body></html>";
         let tokens = all(page);
         assert_eq!(tokens.len(), 17);
-        assert_eq!(tokens[0], Token::Doctype("html".into()));
+        assert_eq!(tokens[0], Token::Doctype("html".into(), Mode::Standards));
         assert_eq!(tokens[2], start("html", &[("lang", "en")]));
     }
 

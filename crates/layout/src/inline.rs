@@ -357,6 +357,12 @@ struct Breaker<'c, 'a, const WRAPS: bool> {
     place: (f32, u32),
     /// The same for the block itself, the "strut": as if each line started with a letter in the block's font.
     strut: (f32, f32),
+    /// Quirks mode: the lines have no strut. Only what is on a line gives it a height.
+    quirks: bool,
+    /// Text has to say how far it reaches (`reach_text`).
+    texts: bool,
+    /// How far the line reached before the space at its end.
+    before_space: (f32, f32),
     /// The top of the line, from the top of the first line.
     y: f32,
     any: bool,
@@ -391,6 +397,9 @@ fn reach_of(m: &Metrics, line_height: f32) -> (f32, f32) {
     let up = font::floor(leading / 2.0);
     (m.ascent + up, m.descent + leading - up)
 }
+
+/// The reach of a line with nothing on it that has a height, in quirks mode.
+const EMPTY: (f32, f32) = (-1e6, -1e6);
 
 /// No `top` or `bottom` box.
 const NONE: u32 = u32::MAX;
@@ -508,7 +517,9 @@ fn balance(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, width: f32, 
 
 fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last: NodeId, (width, height): (f32, Option<f32>), bfc: (f32, f32), narrow: f32) -> Lines {
     let tree = cx.tree;
-    let strut = reach(cx, block);
+    // In quirks mode a line has no strut, but the lines of a list item have one (Chrome).
+    let quirks = tree.quirks && tree.kind(block) != Kind::ListItem;
+    let strut = if quirks { EMPTY } else { reach(cx, block) };
     let own = tree.style(block);
     let side = |v: Value| match v {
         // `start` is the right edge in an `rtl` block, and `end` the left edge.
@@ -563,6 +574,9 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         rooted: 0,
         place: (0.0, NONE),
         strut,
+        quirks,
+        texts: quirks || tree.contents || tree.split,
+        before_space: EMPTY,
         y: 0.0,
         any: false,
         baseline: None,
@@ -730,6 +744,9 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
                     b.add_text(node, 0, 1, 0.0);
                 }
                 b.commit();
+                if b.quirks {
+                    b.reach_quirk(node, true);
+                }
                 b.content = true;
                 b.end_line();
                 // A `<br>` with `clear` puts the next line below the floats.
@@ -1006,6 +1023,10 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             self.mark();
             self.x = font::lu_up(self.x);
             self.line.push(Item::Text { node, start, end, x: self.x, w });
+            if self.quirks {
+                self.before_space = (self.above, self.below);
+                self.reach_quirk(node, false);
+            }
         }
         self.trail = Some((self.line.len() - 1, start, w));
         self.x += w;
@@ -1049,6 +1070,8 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
     fn open_box(&mut self, node: NodeId, x: f32) {
         let info = inline_box(self.cx, node, self.width);
         let al = if info.raised { align(self.cx, node, info.above, info.below) } else { Align::Shift(0.0) };
+        // In quirks mode only a box with an edge has a height of its own.
+        let info = if self.quirks && info.edges == (0.0, 0.0) && info.margins == (0.0, 0.0) { Inline { above: EMPTY.0, below: EMPTY.1, ..info } } else { info };
         let (shift, root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root));
         let (shift, root, above, below) = match al {
             Align::Shift(s) => {
@@ -1094,6 +1117,21 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             let (shift, root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root));
             self.reach_in(root, above, below, shift, true);
         }
+    }
+
+    /// Quirks mode: the text or the `<br>` `node` gives the line the height of the box that it is in. `end`: a `<br>` or a newline, which counts
+    /// only on a line with nothing else.
+    #[cold]
+    #[inline(never)]
+    fn reach_quirk(&mut self, node: NodeId, end: bool) {
+        let tree = self.cx.tree;
+        if (end || !matches!(tree.doc.data(node), NodeData::Text(_))) && self.above > EMPTY.0 / 2.0 {
+            return;
+        }
+        let Some(parent) = tree.box_parent(node) else { return };
+        let (above, below) = reach(self.cx, parent);
+        let (shift, root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root));
+        self.reach_in(root, above, below, shift, true);
     }
 
     /// An atomic inline goes on the line: where it sits, and how far it reaches.
@@ -1315,9 +1353,12 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                 Item::Atomic(ref mut a) => self.place_atomic(a),
                 Item::Place { ref mut shift, ref mut root } => (*shift, *root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root)),
             }
-            if let Item::Text { node, start, .. } = item {
+            if let Item::Text { node, start, end, .. } = item {
                 self.mark();
-                if self.cx.tree.contents || self.cx.tree.split {
+                if self.texts {
+                    if self.quirks {
+                        self.reach_quirk(node, start == end);
+                    }
                     self.reach_text(node, start);
                 }
             }
@@ -1398,8 +1439,13 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         }
         // The space at the end hangs: it is not shown, and `text-align` does not count it.
         if let Some((i, start, w)) = self.trail.take()
-            && let Some(Item::Text { end, w: tw, x, .. }) = self.line.get_mut(i)
+            && matches!(self.line.get(i), Some(Item::Text { .. }))
         {
+            // A space that is alone in its item gave the line the height of its box.
+            if self.quirks && matches!(self.line.get(i), Some(Item::Text { start: s, .. }) if *s == start) {
+                (self.above, self.below) = self.before_space;
+            }
+            let Some(Item::Text { end, w: tw, x, .. }) = self.line.get_mut(i) else { unreachable!("the item is text") };
             *end = start;
             *tw -= w;
             let x0 = *x + *tw;
@@ -1436,7 +1482,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         self.aligned.clear();
         self.place = (0.0, NONE);
         if self.rooted == 0 {
-            let (a, b) = self.open.last().map_or((0.0, 0.0), |o| (o.above, o.below));
+            let (a, b) = self.open.last().map_or(self.strut, |o| (o.above, o.below));
             self.above = self.strut.0.max(a);
             self.below = self.strut.1.max(b);
         } else {
@@ -1478,7 +1524,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
 
     /// The room for the line at `y`, next to the floats.
     fn band(&mut self) {
-        let h = self.strut.0 + self.strut.1;
+        let h = (self.strut.0 + self.strut.1).max(0.0);
         let (l, r) = self.cx.floats.line_band(self.bfc.1 + self.y, h, self.bfc.0, self.bfc.0 + self.width);
         self.left = l - self.bfc.0;
         self.avail = r - l;
@@ -1521,6 +1567,14 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             self.segments.push((o.order, o.node, o.x0, line_end, o.shift, o.root));
         }
         self.segments.sort_unstable_by_key(|s| s.0);
+        if self.quirks {
+            // Nothing on it has a height: the line has none.
+            for (above, below) in std::iter::once((&mut self.above, &mut self.below)).chain(self.aligned.iter_mut().map(|a| (&mut a.above, &mut a.below))) {
+                if *above < EMPTY.0 / 2.0 {
+                    (*above, *below) = (0.0, 0.0);
+                }
+            }
+        }
         let (mut above, mut below) = (self.above, self.below);
         // The `top` and `bottom` boxes go last, the tallest first: the line grows below the baseline for a `top` box and
         // above it for a `bottom` box, as in Chrome. The boxes do not change the baseline for the others.

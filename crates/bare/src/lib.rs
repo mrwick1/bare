@@ -335,6 +335,8 @@ mod browser_shadow_event_tests;
 #[cfg(test)]
 mod browser_fragment_tests;
 #[cfg(test)]
+mod browser_fragment_quirks_tests;
+#[cfg(test)]
 mod browser_tests;
 #[cfg(test)]
 mod browser_new_tests;

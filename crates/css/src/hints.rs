@@ -9,6 +9,7 @@
 //! `<center>` around a table does not center the text of its cells (HTML standard, "Rendering", tables in quirks mode).
 //! An `<svg>` gives its size (`width`, `height`, `viewBox`), and the shapes of an SVG give `fill` and `stroke`: only elements of a page that has an `<svg>` are looked at.
 
+use bare_html::doctype::Mode;
 use bare_html::dom::{Atom, Document, NodeData, NodeId};
 
 /// The atoms of the names that a page can have. A name that the page never uses has no atom, so nothing matches it.
@@ -91,7 +92,7 @@ impl Hints {
             bgcolor: a("bgcolor"),
             br: clear.and_then(|_| a("br")),
             clear,
-            quirks: !doc.children(doc.root()).any(|n| matches!(doc.data(n), NodeData::Doctype(_))),
+            quirks: doc.mode() == Mode::Quirks,
         })
     }
 
