@@ -46,6 +46,8 @@ mod columns_tests;
 #[cfg(test)]
 mod turns_tests;
 #[cfg(test)]
+mod grid_math_tests;
+#[cfg(test)]
 mod grid_subgrid_tests;
 pub mod shape_outside;
 #[cfg(test)]
@@ -62,6 +64,11 @@ pub mod grid;
 pub mod inline;
 pub mod intrinsic;
 pub mod keep;
+mod keep_items;
+#[cfg(test)]
+mod keep_items_tests;
+#[cfg(test)]
+mod list_number_tests;
 mod memo;
 pub mod scroll;
 pub mod flow;
@@ -244,7 +251,7 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
     fragment::absolute(&mut cx.out);
     let turns = turns::turns(&cx, turned);
     let font_requests = if web::active() { web::take_requests() } else { Vec::new() };
-    Layout { fragments: cx.out, width: viewport.0, height, view: viewport, bars: cx.bars, work: cx.work, tracks: cx.tracks, kept, turns, slides, font_requests }
+    Layout { fragments: cx.out, width: viewport.0, height, view: viewport, bars: cx.bars, work: cx.work, tracks: cx.tracks, kept, turns, slides, font_requests, by_node: Default::default(), plain: Default::default() }
 }
 
 /// The fragments as text, one on each line, for tests and for `bare --layout`: the name (with `#id` if the element has

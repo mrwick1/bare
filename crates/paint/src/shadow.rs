@@ -150,7 +150,7 @@ fn soft(c: &Cast) -> Option<(Axis, Axis, Soft)> {
     }
     let (w, h) = (w as usize, h as usize);
     let mut mask = vec![0u8; w * h];
-    analytic::fill_as(&segs, &mut mask, w, h, Whole { h, small: analytic::is_small(w, h), convex: !hole, evenodd: hole });
+    analytic::fill_as(&segs, &mut mask, w, h, Whole { h, small: analytic::is_small(w, h), convex: !hole, evenodd: hole, points: 0 });
     Some((ax, ay, Soft::Mask(blur.run(mask, w, h))))
 }
 

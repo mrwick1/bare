@@ -168,6 +168,8 @@ mod browser_form_tests;
 mod browser_form_names_tests;
 #[cfg(test)]
 mod browser_focus_tests;
+#[cfg(test)]
+mod browser_focus_scroller_tests;
 mod browser_namespace;
 mod browser_attr;
 mod browser_nodecmp;
@@ -182,7 +184,19 @@ mod browser_controls_tests;
 #[cfg(test)]
 mod browser_click_layout_tests;
 #[cfg(test)]
+mod browser_layout_damage_tests;
+#[cfg(test)]
+mod browser_kept_read_tests;
+#[cfg(test)]
+mod browser_frame_damage_tests;
+#[cfg(test)]
+mod browser_frame_picture_tests;
+#[cfg(test)]
 mod browser_css_five_tests;
+#[cfg(test)]
+mod browser_tab_scan_tests;
+#[cfg(test)]
+mod browser_select_change_tests;
 #[cfg(test)]
 mod browser_idtab_tests;
 mod browser_dataset;
@@ -211,6 +225,8 @@ mod browser_web_filelist_tests;
 mod browser_web_upload_types_tests;
 #[cfg(test)]
 mod browser_attr_tests;
+#[cfg(test)]
+mod browser_id_index_tests;
 #[cfg(test)]
 mod browser_nodelist_tests;
 #[cfg(test)]
@@ -279,6 +295,8 @@ mod browser_filereader_tests;
 mod browser_cors_tests;
 #[cfg(test)]
 mod browser_fetch_origin_tests;
+#[cfg(test)]
+mod browser_fetch_cache_tests;
 #[cfg(test)]
 mod browser_referer_tests;
 #[cfg(test)]
@@ -426,6 +444,8 @@ mod browser_idb_store_tests;
 mod profile_record_tests;
 #[cfg(test)]
 mod browser_idb_many_requests_tests;
+#[cfg(test)]
+mod browser_idb_commit_task_tests;
 #[cfg(test)]
 mod browser_idb_reread_tests;
 #[cfg(test)]
@@ -605,6 +625,12 @@ mod browser_media_tests;
 #[cfg(test)]
 mod browser_chardata_ifaces_tests;
 #[cfg(test)]
+mod browser_chardata_append_tests;
+#[cfg(test)]
+mod browser_table_edges_tests;
+#[cfg(test)]
+mod browser_range_text_tests;
+#[cfg(test)]
 mod browser_mse_source_tests;
 #[cfg(test)]
 mod browser_mse_buffer_tests;
@@ -686,6 +712,10 @@ mod browser_resize_device_box_tests;
 #[cfg(test)]
 mod browser_geometry_tests;
 #[cfg(test)]
+mod browser_used_shared_tests;
+#[cfg(test)]
+mod browser_used_font_tests;
+#[cfg(test)]
 mod browser_geom_tests;
 #[cfg(test)]
 mod browser_computed_tests;
@@ -705,6 +735,8 @@ mod browser_computed_line_clamp_tests;
 mod browser_rects_turn_tests;
 #[cfg(test)]
 mod browser_rects_warp_tests;
+#[cfg(test)]
+mod browser_rects_index_tests;
 #[cfg(test)]
 mod browser_computed_transform_origin_tests;
 #[cfg(test)]

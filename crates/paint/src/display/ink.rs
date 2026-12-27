@@ -55,9 +55,18 @@ impl Builder<'_> {
         }
     }
 
-    /// The lines of the boxes in `self.deco` along the run.
+    /// The lines of the boxes in `self.deco` along the run, with their shadows. Chrome draws an underline and an overline under the letters, and a
+    /// line-through (`last`) over them.
     #[inline(never)]
-    pub(super) fn deco_lines(&mut self, r: &Run) {
+    pub(super) fn deco_lines(&mut self, r: &Run, last: bool, shadow: Option<(Value, &ComputedStyle)>) {
+        if let Some((v, style)) = shadow {
+            self.ink_shadows(r, v, style, |b, (dx, dy), color| {
+                let ink = b.ink.replace(color);
+                let moved = Run { x: (r.x.0 + dx, r.x.1 + dx), top: r.top + dy, baseline: r.baseline + snap(dy), ..*r };
+                b.deco_lines(&moved, last, None);
+                b.ink = ink;
+            });
+        }
         for k in 0..self.deco.1.len() {
             let style = self.tree.style(self.deco.1[k]);
             let [under, over, through] = lines_of(style.get(Property::TextDecoration));
@@ -97,21 +106,19 @@ impl Builder<'_> {
             // The underline starts half its thickness below the baseline. The middle of the strike-through is two thirds of the
             // ascent under the top of the text.
             let ink = !matches!(style.pictures().find(Property::TextDecorationSkipInk), Some(Value::Keyword(Keyword::None)));
-            // A solid line covers whole rows.
-            let tall = if matches!(kind, Keyword::Solid | Keyword::Double) { thick as f32 } else { exact };
-            if under {
+            if under && !last {
                 let from = if below { snap(r.m.descent) } else { offset.map_or((exact / 2.0).ceil() as i32, |_| 0) };
                 let from = from + offset.unwrap_or(0);
-                let gaps = if ink { self.gaps(r, from, tall, exact) } else { Vec::new() };
+                let gaps = if ink { self.gaps(r, from, exact) } else { Vec::new() };
                 self.deco_line(r, r.baseline + from, (thick, exact), kind, color, 1, &gaps);
             }
-            if through {
+            if through && last {
                 let y = r.top + r.m.ascent - ascent / 3.0 - exact / 2.0;
                 self.deco_line(r, font::floor(y + 0.5) as i32, (thick, exact), kind, color, 0, &[]);
             }
-            if over {
+            if over && !last {
                 let from = -snap(r.m.ascent);
-                let gaps = if ink { self.gaps(r, from, tall, exact) } else { Vec::new() };
+                let gaps = if ink { self.gaps(r, from, exact) } else { Vec::new() };
                 self.deco_line(r, r.baseline + from, (thick, exact), kind, color, -1, &gaps);
             }
         }
@@ -119,9 +126,11 @@ impl Builder<'_> {
 
     /// `text-decoration-skip-ink`: the pixels that a line `from` rows under the baseline leaves free, because a letter crosses the line there.
     /// The letter keeps the thickness of the line free at each side, as in Chrome (`TextPainter::ClipDecorationLine`).
-    fn gaps(&self, r: &Run, from: i32, tall: f32, exact: f32) -> Vec<(i32, i32)> {
-        // A crossing of less than half a pixel does not count.
-        let band = (from as f32 + 0.5, from as f32 + tall - 0.5);
+    fn gaps(&self, r: &Run, from: i32, exact: f32) -> Vec<(i32, i32)> {
+        // A crossing of less than half a pixel does not count. The thickness is the exact one, also when the line covers whole rows.
+        // The letters stand on a whole pixel row, but the line counts from its place that is not rounded.
+        let from = r.top + r.m.ascent + (from - r.baseline) as f32;
+        let band = (from + 0.5, from + exact - 0.5);
         let (text, by) = (&self.list.text[r.at as usize..(r.at + r.len) as usize], exact.min(13.0));
         let mut out = Vec::new();
         let Some(chain) = r.m.face.chain() else {
@@ -233,6 +242,11 @@ impl Builder<'_> {
     /// `text-shadow`, the last one first.
     #[inline(never)]
     pub(super) fn text_shadows(&mut self, r: &Run, v: Value, style: &ComputedStyle) {
+        self.ink_shadows(r, v, style, |b, by, color| b.letters_at(r, by, color));
+    }
+
+    /// Each shadow of `text-shadow`, the last one first: `draw` gets its offset and its color.
+    fn ink_shadows(&mut self, r: &Run, v: Value, style: &ComputedStyle, draw: impl Fn(&mut Self, (f32, f32), u32)) {
         for s in atoms(self.tree.styles, v).unwrap_or(&[]).rsplit(|a| *a == Atom::Comma) {
             let mut n = s.iter().filter_map(|a| a.px(0.0));
             let (dx, dy, blur) = (n.next().unwrap_or(0.0), n.next().unwrap_or(0.0), n.next().unwrap_or(0.0));
@@ -241,7 +255,7 @@ impl Builder<'_> {
                 continue;
             }
             let at = self.list.lines.len();
-            self.letters_at(r, (dx, dy), color);
+            draw(self, (dx, dy), color);
             if blur > 0.0 {
                 let ops = vec![Op::Blur(blur / 2.0)];
                 let by = crate::effect::reach(&ops) + r.m.size * 0.3;

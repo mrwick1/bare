@@ -168,13 +168,15 @@ impl Realm {
             return self.get_own_h(o, key);
         }
         if let Some(s) = Realm::str_of(v) {
+            if matches!(key, Key::Name(k) if k == self.k_length) {
+                return Ok(Some(Own::Data(Realm::num(s.len() as f64), 0)));
+            }
             let s = self.flat(s);
             return Ok(match key {
                 Key::Idx(i) => s.unit_at(i as usize).map(|u| {
                     let c = self.string(&String::from_utf16_lossy(&[u]));
                     Own::Data(c, A_E)
                 }),
-                Key::Name(k) if k == self.k_length => Some(Own::Data(Realm::num(s.len() as f64), 0)),
                 Key::Name(_) => None,
             });
         }

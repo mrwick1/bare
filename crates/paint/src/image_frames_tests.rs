@@ -2,7 +2,7 @@
 //! are the ones that drawing from the source pixels gives (`main_draw`). The list of kept pixels is global: these tests and those of
 //! `image_cache_tests` run one at a time (`alone`).
 
-use crate::canvas::{Canvas, IRect};
+use crate::canvas::Canvas;
 use crate::image_cache_tests::{alone, main_draw, rect};
 use crate::layer::Scaled;
 use bare_html::dom::{Bitmap, Pixels};

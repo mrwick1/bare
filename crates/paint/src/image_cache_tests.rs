@@ -78,7 +78,7 @@ pub(crate) fn main_draw(c: &mut Canvas, r: IRect, clip: IRect, (bitmap, sharp): 
         }
     } else {
         let whole = |s: u32| (0.0, f64::from(s));
-        let (ax, ay) = (resize::Axis::drawn(*sw, whole(*sw), (r.x0, r.x1), (vis.x0, vis.x1), true), resize::Axis::drawn(*sh, whole(*sh), (r.y0, r.y1), (vis.y0, vis.y1), false));
+        let (ax, ay) = (resize::Axis::drawn(*sw, whole(*sw), (r.x0 as f32, r.x1 as f32), (vis.x0, vis.x1), true), resize::Axis::drawn(*sh, whole(*sh), (r.y0 as f32, r.y1 as f32), (vis.y0, vis.y1), false));
         for (two, row) in ay.rows(&px, *sw as usize).zip(rows) {
             lay(row, ax.row(two, resize::pre));
         }

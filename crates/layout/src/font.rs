@@ -509,7 +509,8 @@ pub fn extra(text: &str, (letter, word): (f32, f32)) -> f32 {
 
 /// The same for a run of spaces of this width in a face (a run of collapsing spaces is one space).
 pub fn extra_spaces(face: Face, width: Units, (letter, word): (f32, f32)) -> f32 {
-    (width / face.space()) as f32 * (letter + word)
+    // The kerning with the next letter is in the width too.
+    ((width + face.space() / 2) / face.space()) as f32 * (letter + word)
 }
 
 #[cfg(test)]
