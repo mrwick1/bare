@@ -143,6 +143,8 @@ struct WState<E: Eng> {
     urls: std::collections::HashMap<String, <E as Eng>::Obj>,
     /// Bytes of all Blobs and of the names and strings of all forms.
     bytes: usize,
+    /// `bytes` after the last collection (`forget`).
+    live: usize,
     /// The frozen `navigator.languages` of an emulated locale. It stays the same object until the locale changes.
     langs_emu: Option<<E as Eng>::Obj>,
 }
@@ -202,6 +204,7 @@ pub(crate) fn forget<E: Eng>(d: &Dom<E>, dead: &[E::Obj]) {
     }
     d.web.active.set(!s.forms.is_empty() || !s.iters.is_empty());
     s.bytes = s.blobs.values().map(|b| b.bytes.len()).sum::<usize>() + s.forms.values().map(|f| f.bytes).sum::<usize>();
+    s.live = s.bytes;
 }
 
 impl<E: Eng> Dom<E> {
@@ -975,7 +978,14 @@ fn new_blob_s<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, proto: E::Obj, b: BlobD
     let mut w = d.web.s.borrow_mut();
     w.bytes += n;
     w.blobs.insert(o, b);
+    // Blob bytes are outside the heap, so a loop that makes Blobs never grows the heap to a collection, and the Blobs that it dropped count
+    // until the end of the page. Ask for a collection at the next allocating op when the new bytes pass the bytes that the last one kept plus
+    // 32 MiB, or half of the room that is left. A script that keeps its Blobs frees nothing and ends at `MAX_TOTAL`, as before.
+    let ask = w.bytes > w.live + (MAX_TOTAL.saturating_sub(w.live) / 2).min(32 << 20);
     drop(w);
+    if ask {
+        s.engine().demand_collect();
+    }
     d.own_obj(s.engine(), o, crate::browser::Owner::Web(o));
     Ok(d.obj_local(s, o))
 }

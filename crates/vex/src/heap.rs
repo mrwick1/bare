@@ -860,6 +860,14 @@ impl Heap {
         self.task_limit = limit;
     }
 
+    /// Ask for a collection at the next allocating op of the script: the host made bytes that the heap does not count (Blobs). It does
+    /// nothing while a native holds the collector ([`Heap::hold_task`]). The next collection sets the limit again.
+    pub fn demand_task(&mut self) {
+        if self.task_limit != usize::MAX {
+            self.task_limit = 0;
+        }
+    }
+
     /// Use a fixed trigger. The limits follow at once.
     pub fn set_trigger(&mut self, t: Trigger) {
         self.trigger = t;
