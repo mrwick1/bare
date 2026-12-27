@@ -7,7 +7,7 @@
 //! the shaper when a pair first appears. The width of a word of such letters is the sum of the advances and the pair values. It is
 //! the same number that `harfrust` gives for the word. A word with another letter, or with a glyph sequence that a ligature rule
 //! can join, goes to `harfrust`, and the width goes into a cache for each thread (only these words: the table path is nearly as
-//! cheap as a cache hit). Widths are whole numbers in font units. `unit_width` converts to 1/1000 em once for a word.
+//! cheap as a cache hit). Widths are whole numbers in shaper units. `unit_width` converts to 1/1000 em once for a word.
 //!
 //! The API takes font bytes and coordinates. It knows nothing about documents or loading. A broken font gives a `FontError`.
 
@@ -45,7 +45,7 @@ const MAX_WORD: usize = 32;
 /// A face that loses more ASCII letters than this to the analysis shapes every word (Fira Code loses 5, Inter 1).
 const MAX_DROPPED_LETTERS: usize = 2;
 
-/// One glyph of a shaped run, in font units: `x` from the start of the run (the pen plus the offset of the glyph), `y` up from the
+/// One glyph of a shaped run, in shaper units: `x` from the start of the run (the pen plus the offset of the glyph), `y` up from the
 /// baseline. `cluster` is the byte offset in the text of the first character of the glyph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlacedGlyph {
@@ -58,8 +58,12 @@ pub struct PlacedGlyph {
 pub struct FaceTables {
     id: u32,
     font: harfrust::Font,
+    /// The shaper units in one em: `fine` for each font unit.
     upem: u32,
-    /// The advance of the space, in font units.
+    /// The parts of a font unit that the shaper counts in. Chrome rounds the advance of a letter to a whole unit, but keeps the fraction
+    /// of the kerning of a variable font. 1 when the font is at its default place, as it then has no fraction.
+    fine: i32,
+    /// The advance of the space, in shaper units.
     space_adv: i32,
     space_kern: bool,
     /// The advance of a color picture (`CBLC`): Chrome takes the one of the pictures and not the one of `hmtx`.
@@ -81,6 +85,15 @@ pub struct FaceTables {
     plans: Mutex<Vec<(Script, Direction, Arc<ShapePlan>)>>,
     /// The features that the style sets. With one of them, every word is shaped.
     features: Box<[harfrust::Feature]>,
+}
+
+/// The whole advances of a font, for a shaper that counts in `.1` parts of a font unit.
+struct Whole<'a>(ShaperFont<'a, 'static>, i32);
+
+impl harfrust::FontFuncs for Whole<'_> {
+    fn glyph_h_advance(&self, _: &ShaperFont, glyph: harfrust::GlyphId) -> i32 {
+        self.0.glyph_h_advance(glyph) * self.1
+    }
 }
 
 #[derive(Default)]
@@ -183,10 +196,14 @@ impl FaceTables {
         forb.sort_unstable();
         forb.dedup();
         let starts = set.iter().map(|&(_, g)| forb.binary_search_by(|f| f[0].cmp(&g.0)).is_ok()).collect();
+        // An em stays below 2^15 parts, so the kerning of a pair fits an `i16`.
+        let moved = variable && picture_adv.is_none() && font.normalized_coords().iter().any(|c| c.to_bits() != 0);
+        let fine = if moved { (32768 / upem as i32).clamp(1, 16) } else { 1 };
         let mut t = FaceTables {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            upem,
-            space_adv,
+            upem: upem * fine as u32,
+            fine,
+            space_adv: space_adv * fine,
             space_kern: analysis.space_kern,
             picture_adv,
             ascii,
@@ -204,7 +221,7 @@ impl FaceTables {
         // `ttf-parser` does not read the variable values of a kerning pair (their `Device` tables), so a variable font can kern the
         // space at an instance that is not the default one, and not show it in the analysis. Shaping each letter with a space finds
         // it. The default instance has no variable values, and the analysis is right for it.
-        if variable && !t.space_kern && t.font.normalized_coords().iter().any(|c| c.to_bits() != 0) {
+        if moved && !t.space_kern {
             t.space_kern = all.iter().any(|&c| {
                 let adv = t.shaper_advance(c);
                 [format!("{c} "), format!(" {c}")].iter().any(|s| t.shaped_width(s) != adv + t.space_adv)
@@ -220,10 +237,10 @@ impl FaceTables {
 
     fn shaper_advance(&self, c: char) -> i32 {
         let shaper = ShaperFont::new(&self.font);
-        shaper.nominal_glyph(c as u32).map_or(0, |g| shaper.glyph_h_advance(g))
+        shaper.nominal_glyph(c as u32).map_or(0, |g| shaper.glyph_h_advance(g)) * self.fine
     }
 
-    /// Units per em of the font.
+    /// The units of the widths and places in one em: the units of the font, or parts of them for a moved variable font.
     pub fn upem(&self) -> u32 {
         self.upem
     }
@@ -283,7 +300,7 @@ impl FaceTables {
         }
     }
 
-    /// The kerning between letter `a` and letter `b`, in font units: what the shaper gives for the pair, less the two advances.
+    /// The kerning between letter `a` and letter `b`, in shaper units: what the shaper gives for the pair, less the two advances.
     fn pair(&self, rows: &mut [Option<Box<[i16]>>], a: usize, b: usize) -> i32 {
         let n = self.adv.len();
         let row = rows[a].get_or_insert_with(|| vec![i16::MIN; n].into());
@@ -298,12 +315,12 @@ impl FaceTables {
             y.encode_utf8(&mut pair[n..]);
             std::str::from_utf8(&pair[..n + m]).unwrap_or_default()
         };
-        let kern = (self.shaped_width(text) - self.adv[a] as i32 - self.adv[b] as i32).clamp(i16::MIN as i32 + 1, i16::MAX as i32);
+        let kern = (self.shaped_width(text) - (self.adv[a] as i32 + self.adv[b] as i32) * self.fine).clamp(i16::MIN as i32 + 1, i16::MAX as i32);
         rows[a].as_mut().unwrap()[b] = kern as i16;
         kern
     }
 
-    /// The width of a word on the table path, in font units. `None` when the word has a letter outside the set, a forbidden glyph
+    /// The width of a word on the table path, in shaper units. `None` when the word has a letter outside the set, a forbidden glyph
     /// sequence, or the gate is off. It equals `shaped_width` (a test checks it on real text).
     pub fn table_width(&self, word: &str) -> Option<i32> {
         let mut width = 0;
@@ -313,7 +330,7 @@ impl FaceTables {
         let mut rows = (word.len() > 1).then(|| lock(&self.rows));
         for c in word.chars() {
             let i = self.index(c)?;
-            width += self.adv[i] as i32;
+            width += self.adv[i] as i32 * self.fine;
             if let (Some(p), Some(rows)) = (prev, rows.as_mut()) {
                 width += self.pair(rows, p, i);
             }
@@ -372,21 +389,26 @@ impl FaceTables {
             let direction = buffer.direction();
             let plan = self.plan(script, direction);
             let shaper = ShaperFont::new(&self.font);
-            harfrust::shape(&shaper, buffer, harfrust::ShapeOptions::new().plan(Some(&plan))).ok()?;
+            let options = harfrust::ShapeOptions::new().plan(Some(&plan));
+            if self.fine == 1 {
+                harfrust::shape(&shaper, buffer, options).ok()?;
+            } else {
+                let whole = Whole(ShaperFont::new(&self.font), self.fine);
+                harfrust::shape(&shaper.with_scale(self.upem as i32).with_font_funcs(Some(&whole)), buffer, options).ok()?;
+            }
             Some(f(buffer))
         })
     }
 
-    /// The width of `text` from the shaper, in font units, with no table path and no cache.
+    /// The width of `text` from the shaper, in shaper units, with no table path and no cache.
     pub fn shaped_width(&self, text: &str) -> i32 {
         self.shape(text, |b| b.glyph_positions().iter().map(|p| self.step(p)).sum()).unwrap_or_else(|| {
             // The shaper failed: the sum of the advances of the letters, with no kerning.
-            let shaper = ShaperFont::new(&self.font);
-            text.chars().map(|c| shaper.nominal_glyph(c as u32).map_or(0, |g| shaper.glyph_h_advance(g))).sum()
+            text.chars().map(|c| self.shaper_advance(c)).sum()
         })
     }
 
-    /// The width of `text` in font units: the table path, else the cache, else the shaper.
+    /// The width of `text` in shaper units: the table path, else the cache, else the shaper.
     pub fn word_width(&self, text: &str) -> i32 {
         if let Some(w) = self.table_width(text) {
             return w;
@@ -415,7 +437,7 @@ impl FaceTables {
         w
     }
 
-    /// The width of the word `text[word]` in 1/1000 em. The sum is in font units and the conversion rounds once, so the error is at most
+    /// The width of the word `text[word]` in 1/1000 em. The sum is in shaper units and the conversion rounds once, so the error is at most
     /// half a unit for the word. When the font kerns the space (`space_kern`), the word is measured with the single spaces next to it
     /// in `text`, and their advances are taken off, so the sum of the words equals the width of the whole paragraph.
     pub fn unit_width(&self, text: &str, word: std::ops::Range<usize>) -> Units {
@@ -431,19 +453,19 @@ impl FaceTables {
         self.units(w)
     }
 
-    /// Font units to 1/1000 em, rounded, never below 0.
+    /// Shaper units to 1/1000 em, rounded, never below 0.
     pub fn units(&self, w: i32) -> Units {
         ((w as i64 * i64::from(1000 * FINE) + self.upem as i64 / 2) / self.upem as i64).max(0) as Units
     }
 
-    /// The cluster (byte offset of its first character) and the advance, in font units, of each glyph of `text`, in the order of the
+    /// The cluster (byte offset of its first character) and the advance, in shaper units, of each glyph of `text`, in the order of the
     /// shaper. The advances add up to `shaped_width`. `false` when the shaper fails.
     pub fn clusters(&self, text: &str, out: &mut Vec<(u32, i32)>) -> bool {
         self.shape(text, |b| out.extend(b.glyph_infos().iter().zip(b.glyph_positions()).map(|(i, p)| (i.cluster, self.step(p))))).is_some()
     }
 
     /// The glyphs of a run for paint, from the same shaper and plans as the widths. They go to the end of `out`, and the function gives
-    /// the advance of the run in font units. Nothing is cached: layout keeps widths only, and paint shapes the visible runs again.
+    /// the advance of the run in shaper units. Nothing is cached: layout keeps widths only, and paint shapes the visible runs again.
     /// The text is one run of one direction; a run of right-to-left text gives its glyphs in visual order.
     pub fn glyphs(&self, text: &str, out: &mut Vec<PlacedGlyph>) -> Result<i32, FontError> {
         self.shape(text, |b| {

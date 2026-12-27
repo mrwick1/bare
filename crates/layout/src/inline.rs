@@ -419,7 +419,7 @@ fn align(cx: &Cx, node: NodeId, above: f32, below: f32) -> Align {
         Value::Keyword(Keyword::Bottom) => return Align::Bottom,
         Value::Keyword(Keyword::Sub) => -((size(&parent()) / 5 + 64) as f32 / 64.0),
         Value::Keyword(Keyword::Super) => (size(&parent()) / 3 + 64) as f32 / 64.0,
-        Value::Keyword(Keyword::Middle) => parent().half_x_height() - (above - below) / 2.0,
+        Value::Keyword(Keyword::Middle) => parent().half_x_height() - (((above - below) * 64.0) as i32 / 2) as f32 / 64.0,
         Value::Keyword(Keyword::TextTop) => parent().ascent - above,
         Value::Keyword(Keyword::TextBottom) => below - parent().descent,
         // A length, and a percent of the line height of the box itself.
@@ -1202,7 +1202,11 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         if self.content && self.x + self.pending_w > self.avail + FIT && self.x + self.pending_w - self.glue() > self.avail + FIT {
             // Too wide, and the line has something on it: this line is done. (A unit that is too wide for an empty line
             // stays, and sticks out: `overflow-wrap: normal`.) `FIT` is for rounding: sums of `f32` are not exact.
-            self.finish();
+            if self.line_statics.is_empty() {
+                self.finish();
+            } else {
+                self.finish_with_statics();
+            }
         }
         // An empty line next to floats, and the unit does not fit: the line goes down below the floats until it fits.
         while !self.content && self.x + self.pending_w > self.avail + FIT && self.avail < self.width {
@@ -1289,6 +1293,20 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         self.pending_w = 0.0;
         self.pending_content = false;
         if WRAPS { self.pending_wrap = false; }
+    }
+
+    /// `finish`, when boxes out of the flow have their static position on the line: one inside the unit that waits goes on with the unit.
+    #[cold]
+    fn finish_with_statics(&mut self) {
+        let unit = self.left + self.x;
+        let (inside, before) = std::mem::take(&mut self.line_statics).into_iter().partition(|&i| self.cx.out[i].rect.x > unit);
+        self.line_statics = before;
+        self.finish();
+        self.line_statics = inside;
+        for &i in &self.line_statics {
+            let r = &mut self.cx.out[i].rect;
+            (r.x, r.y) = (r.x - unit + self.left, self.y);
+        }
     }
 
     /// With `line-height: normal`, a letter of another font than the first one of the list reaches as far as that font (Blink,

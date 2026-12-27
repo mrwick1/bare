@@ -24,8 +24,8 @@ enum Field {
     Round { cx: f32, cy: f32, kx: f32, ky: f32 },
     /// `Round` after any matrix: an oval that is turned.
     Oval { cx: f32, cy: f32, m: [f32; 4] },
-    /// The turns clockwise from `from`, around (`cx`, `cy`).
-    Turn { cx: f32, cy: f32, from: f32 },
+    /// The turns clockwise around (`cx`, `cy`), from the angle that `sin` and `cos` turn to the right.
+    Turn { cx: f32, cy: f32, sin: f32, cos: f32 },
 }
 
 /// One gradient of a box.
@@ -122,8 +122,8 @@ fn fma(a: f32, b: f32, c: f32) -> f32 {
     (f64::from(a) * f64::from(b) + f64::from(c)) as f32
 }
 
-/// The turns (0 to 1) clockwise from up of the point (`x`, `y`), with `y` down. A polynomial: the error is under 0.002 degrees, and libm
-/// is not linked for it.
+/// The turns (0 to 1) clockwise from the right of the point (`x`, `y`), with `y` down: the polynomial of Skia (`xy_to_unit_angle`).
+#[inline]
 fn turns(x: f32, y: f32) -> f32 {
     let (ax, ay) = (x.abs(), y.abs());
     let max = ax.max(ay);
@@ -132,15 +132,14 @@ fn turns(x: f32, y: f32) -> f32 {
     }
     let m = ax.min(ay) / max;
     let s = m * m;
-    let mut a = m * (0.999_866 + s * (-0.330_299_5 + s * (0.180_141 + s * (-0.085_133 + s * 0.020_835_1)))) / std::f32::consts::TAU;
-    // `a` is from the near axis. Make it from up.
-    if ax > ay {
+    let mut a = m * (0.159_121_17 + s * (-0.051_853_97 + s * (0.024_761_02 + s * -0.007_054_738_2)));
+    if ax < ay {
         a = 0.25 - a;
     }
-    if y > 0.0 {
+    if x < 0.0 {
         a = 0.5 - a;
     }
-    if x < 0.0 {
+    if y < 0.0 {
         a = 1.0 - a;
     }
     a
@@ -292,7 +291,11 @@ impl Paint {
                 (Field::Round { cx, cy, kx: 1.0 / rx, ky: 1.0 / ry }, rx)
             }
             // Its places are percents of a turn, with no pixels.
-            Form::Conic { from, at } => (Field::Turn { cx: px(&at[0], w), cy: px(&at[1], h), from: from / 360.0 }, 1.0),
+            // The turns of Skia start at the right, so the points turn by the angle less 90 degrees.
+            Form::Conic { from, at } => {
+                let a = f64::from(from).to_radians();
+                (Field::Turn { cx: px(&at[0], w), cy: px(&at[1], h), sin: -a.cos() as f32, cos: a.sin() as f32 }, 1.0)
+            }
         };
         let start = ramp.len();
         resolve(&css.stops, css.mix, length, current, ramp);
@@ -385,7 +388,7 @@ pub(crate) fn raster(css: &Css, size: (u32, u32), current: Color) -> Vec<u32> {
                 Field::Line { a, b, c } => fma(u, a, fma(v, b, c)),
                 Field::Round { cx, cy, kx, ky } => ((u - cx) * kx).hypot((v - cy) * ky),
                 Field::Oval { cx, cy, m } => ((u - cx) * m[0] + (v - cy) * m[2]).hypot((u - cx) * m[1] + (v - cy) * m[3]),
-                Field::Turn { cx, cy, from } => frac(turns(u - cx, v - cy) - from),
+                Field::Turn { cx, cy, sin, cos } => turns(cos * (u - cx) + sin * (v - cy), cos * (v - cy) - sin * (u - cx)),
             };
             out.push(color_at(&ramp, g.period, t, &mut k));
         }
@@ -588,7 +591,13 @@ impl Canvas<'_> {
                         walk.at((dx * dx + dy * dy).sqrt())
                     })
                 }
-                Field::Turn { cx, cy, from } => each!(|x| walk.at(frac(turns(xs.at(x) - cx, v - cy) - from))),
+                Field::Turn { cx, cy, sin, cos } => {
+                    let dy = v - cy;
+                    each!(|x| {
+                        let dx = xs.at(x) - cx;
+                        walk.at(turns(cos * dx + sin * dy, cos * dy - sin * dx))
+                    })
+                }
             }
             self.put_row(y, vis.x0, row, shape.as_ref());
         }
@@ -619,8 +628,8 @@ mod tests {
 
     #[test]
     fn the_polynomial_functions_are_close() {
-        for (x, y, t) in [(0.0, -1.0, 0.0), (1.0, -1.0, 0.125), (1.0, 0.0, 0.25), (0.0, 1.0, 0.5), (-1.0, 0.0, 0.75), (-1.0, -1.0, 0.875)] {
-            assert!((turns(x, y) - t).abs() < 1e-5, "({x}, {y}): {}", turns(x, y));
+        for (x, y, t) in [(0.0, -1.0, 0.75), (1.0, -1.0, 0.875), (1.0, 0.0, 0.0), (0.0, 1.0, 0.25), (-1.0, 0.0, 0.5), (-1.0, -1.0, 0.625)] {
+            assert!((turns(x, y) - t).abs() < 1e-4, "({x}, {y}): {}", turns(x, y));
         }
         for x in [0.001f32, 0.125, 0.5, 0.75, 1.0] {
             assert!((log2(x) - x.log2()).abs() < 1e-3, "{x}");
