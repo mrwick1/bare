@@ -103,6 +103,10 @@ pub(crate) fn define<E: Eng>(d: &Dom<E>, it: &mut E::Vm, name: &str) -> R<E, boo
             let o = it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
             let p = it.persist_value(o);
             d.fetch.webrtc.borrow_mut().md = Some(p);
+        } else if sentinel == "FileReader" {
+            // The source gives its install function. It takes the native `text`.
+            let f = d.add_fn_s_obj(it, reader_text, "text", 2, HostFn::Method)?;
+            it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
         } else if sentinel == "FileReaderSync" {
             let f = d.add_fn_s_obj(it, blob_bytes, "bytes", 1, HostFn::Method)?;
             it.call_o(made, E::undef(), &[E::obj_raw(f)])?;
@@ -124,6 +128,19 @@ fn blob_bytes<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'
     let Some(b) = a.get(0).and_then(|v| obj_id::<E>(s, v)).and_then(|o| crate::browser_web::blob_bytes(d, o)) else { return Ok(s.undefined()) };
     s.charge((b.len() / 64) as u64)?;
     s.new_array_buffer(b.to_vec())
+}
+
+/// `text(kind, buffer)` of `shims/filereader.js`: the bytes of an ArrayBuffer as a string with one char per byte (kind 0), or as base64 (kind 1).
+fn reader_text<'s, E: Eng>(_: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s>) -> Res<'s, Local<'s>> {
+    let kind = match a.get(0) {
+        Some(v) => s.to_number(v)? as u8,
+        None => 0,
+    };
+    let b = a.get(1).and_then(|v| s.bytes(v)).unwrap_or_default();
+    let n = b.len();
+    let units: Vec<u16> = if kind == 0 { b.iter().map(|&c| c as u16).collect() } else { crate::browser_encoding::base64(b).bytes().map(u16::from).collect() };
+    s.charge((n / 32) as u64)?;
+    s.string_utf16(&units)
 }
 
 /// The most bytes that one `DecompressionStream` gives. A small bomb that grows past it is a `TypeError`, after this much work.
