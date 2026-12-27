@@ -162,12 +162,12 @@ fn atoms(tokens: &mut Tokens<'_>, names: bool, depth: usize) -> Option<Vec<Atom>
 }
 
 fn function(name: &str, tokens: &mut Tokens<'_>, names: bool, depth: usize) -> Option<Atom> {
-    if color::is_function(name) {
-        return Some(Atom::Color(Some(color::parse_function(name, tokens)?)));
-    }
-    if modern_color::is_function(name) {
+    if modern_color::starts(name, tokens.rest()) {
         let e = modern_color::read(name, tokens)?;
         return Some(if e.dependent() { Atom::Mix(Box::new(e)) } else { Atom::Color(Some(e.resolve(Color::BLACK))) });
+    }
+    if color::is_function(name) {
+        return Some(Atom::Color(Some(color::parse_function(name, tokens)?)));
     }
     if calc::is_calc(name) || calc::is_math(name) {
         let (mut inner, mut open) = (Vec::new(), 1);

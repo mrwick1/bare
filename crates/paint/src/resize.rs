@@ -1,0 +1,135 @@
+//! Pictures at another size, with the same numbers as Chrome (Skia).
+//!
+//! A picture that gets smaller is first halved (`halve`) until one more step makes it smaller than its place: a mip level. Chrome keeps the
+//! level at `ceil(size / 2^n)`, but Skia halves with `floor`, so an odd size takes one more step from the nearest level that Skia has.
+//! Then each pixel of the place takes the four pixels of that level around its middle, in steps of 1/16 (`Axis`). The colors are premultiplied.
+
+use crate::canvas::premul;
+
+const LANES: u64 = 0x00ff_00ff_00ff_00ff;
+
+/// The four channels, 16 bits apart: a sum of 256 parts of a channel fits.
+fn wide(p: u32) -> u64 {
+    let p = u64::from(p);
+    (p | p << 24) & LANES
+}
+
+fn narrow(w: u64) -> u32 {
+    (w | w >> 24) as u32
+}
+
+/// A pixel of a picture, premultiplied.
+pub(crate) fn pre(p: u32) -> u32 {
+    match p >> 24 {
+        255 => p,
+        0 => 0,
+        _ => premul(p),
+    }
+}
+
+/// How many times a picture of `s` is halved for a place of `d` pixels.
+pub(crate) fn level(s: (u32, u32), d: (u32, u32)) -> u32 {
+    let mut n = 0;
+    while (s.0 >> n > 1 || s.1 >> n > 1) && up(s.0, n + 1) >= d.0 && up(s.1, n + 1) >= d.1 {
+        n += 1;
+    }
+    n
+}
+
+/// A side after `n` steps, rounded up.
+fn up(side: u32, n: u32) -> u32 {
+    side.div_ceil(1 << n).max(1)
+}
+
+/// Half the size, rounded down. An even side takes 2 pixels for one, an odd side 3 (the middle one twice).
+fn halve(src: &[u32], (w, h): (usize, usize), pre: impl Fn(u32) -> u32) -> Vec<u32> {
+    let taps = |side: usize| match side {
+        1 => (1, 1, 0),
+        s if s % 2 == 0 => (2, 1, 1),
+        _ => (3, 2, 2),
+    };
+    let ((nx, mx, bx), (ny, my, by)) = (taps(w), taps(h));
+    let (dw, dh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut out = Vec::with_capacity(dw * dh);
+    for y in 0..dh {
+        let rows = &src[2 * y * w..(2 * y + ny) * w];
+        for x in 0..dw {
+            let mut sum = 0;
+            for (j, row) in rows.chunks_exact(w).enumerate() {
+                let part: u64 = row[2 * x..2 * x + nx].iter().enumerate().map(|(i, &p)| wide(pre(p)) * if i == 1 { mx } else { 1 }).sum();
+                sum += part * if j == 1 { my } else { 1 };
+            }
+            out.push(narrow(sum >> (bx + by) & LANES));
+        }
+    }
+    out
+}
+
+/// Where the pixels of one axis of the place come from: the two pixels of the picture, and how many 1/16 parts the second one gives.
+pub(crate) struct Axis(Vec<(u32, u32, u64)>);
+
+impl Axis {
+    /// The pixels `from..to` of a place of `d` pixels, in a picture of `s`.
+    pub fn new(s: u32, d: u32, from: u32, to: u32) -> Axis {
+        let k = f64::from(s) / f64::from(d);
+        let max = i64::from(s) - 1;
+        Axis((from..to).map(|i| {
+            let f = (((f64::from(i) + 0.5) * k * 65536.0) as i64) - 0x8000;
+            ((f >> 16).clamp(0, max) as u32, ((f >> 16) + 1).clamp(0, max) as u32, (f >> 12 & 15) as u64)
+        }).collect())
+    }
+
+    /// Each row of the place: the two rows of the picture `src`, `w` wide, and the parts of the second.
+    pub fn rows<'a>(&'a self, src: &'a [u32], w: usize) -> impl Iterator<Item = (&'a [u32], &'a [u32], u64)> {
+        self.0.iter().map(move |&(a, b, t)| (&src[a as usize * w..][..w], &src[b as usize * w..][..w], t))
+    }
+
+    /// The pixels of one row, from the two rows of the picture.
+    pub fn row<'a>(&'a self, (a, b, ty): (&'a [u32], &'a [u32], u64), pre: impl Fn(u32) -> u32 + 'a) -> impl Iterator<Item = u32> + 'a {
+        self.0.iter().map(move |&(l, r, tx)| {
+            let (p, q, s, t) = (a[l as usize], a[r as usize], b[l as usize], b[r as usize]);
+            if p == q && p == s && p == t {
+                return pre(p);
+            }
+            let mix = |p, q| wide(pre(p)) * (16 - tx) + wide(pre(q)) * tx;
+            narrow((mix(p, q) * (16 - ty) + mix(s, t) * ty) >> 8 & LANES)
+        })
+    }
+}
+
+fn stretch(src: &[u32], s: (u32, u32), d: (u32, u32), pre: impl Fn(u32) -> u32 + Copy) -> Vec<u32> {
+    let (ax, ay) = (Axis::new(s.0, d.0, 0, d.0), Axis::new(s.1, d.1, 0, d.1));
+    let mut out = Vec::with_capacity(d.0 as usize * d.1 as usize);
+    for r in ay.rows(src, s.0 as usize) {
+        out.extend(ax.row(r, pre));
+    }
+    out
+}
+
+/// The picture `src` of `s` pixels at `d` pixels, premultiplied.
+pub(crate) fn resize(src: &[u32], s: (u32, u32), d: (u32, u32)) -> Vec<u32> {
+    let n = level(s, d);
+    if n == 0 {
+        return stretch(src, s, d, pre);
+    }
+    let want = (up(s.0, n), up(s.1, n));
+    // The level of Skia for that size.
+    let k = (f64::from(want.0) / f64::from(s.0) * f64::from(want.1) / f64::from(s.1)).sqrt();
+    let steps = (-k.log2()).max(0.5).floor() as u32;
+    let mut size = s;
+    let mut px: Option<Vec<u32>> = None;
+    for _ in 0..steps {
+        let from = (size.0 as usize, size.1 as usize);
+        px = Some(match &px {
+            None => halve(src, from, pre),
+            Some(p) => halve(p, from, |p| p),
+        });
+        size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+    }
+    let px = match px {
+        None => stretch(src, size, want, pre),
+        Some(p) if size == want => p,
+        Some(p) => stretch(&p, size, want, |p| p),
+    };
+    if want == d { px } else { stretch(&px, want, d, |p| p) }
+}

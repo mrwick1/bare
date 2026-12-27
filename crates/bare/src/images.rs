@@ -206,18 +206,14 @@ pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &A
         None if url.starts_with("data:") => data_url(url)?.into(),
         None => download(client, url, doc)?.into(),
     };
-    // An SVG file is drawn by the painter of an inline `<svg>`, at its own size.
+    // An SVG file is drawn by the painter of an inline `<svg>`, at the size of its place.
     if bare_image::kind(&bytes).is_none() {
         let text = std::str::from_utf8(&bytes).ok().filter(|t| t.contains("<svg"))?;
         let (w, h) = bare_paint::svg::bitmap_size(text)?;
-        let need = w as usize * h as usize * 4;
-        if used.fetch_add(need, Ordering::Relaxed) + need > BUDGET {
-            used.fetch_sub(need, Ordering::Relaxed);
-            return None;
-        }
-        // The raster waits for the first read of the pixels: a paint, a capture. The element needs the size only.
-        let text = text.to_string();
-        return Some((w, h, Pixels::lazy(move || bare_paint::svg::bitmap(&text).map_or_else(Vec::new, |b| b.2))));
+        // The raster waits for the first read of the pixels: a paint, a capture. The element needs the size only. So the file takes no part
+        // of `BUDGET`: icons with a large natural size used it up, and later pictures of the page failed.
+        let text: std::sync::Arc<str> = text.into();
+        return Some((w, h, Pixels::vector((w, h), move |w, h| bare_paint::svg::bitmap_at(&text, (w, h)))));
     }
     let (w, h) = bare_image::size(&bytes).ok()?;
     let need = w as usize * h as usize * 4;
@@ -533,6 +529,10 @@ mod tests {
         let (w, h, px) = load(&mut Client::new(), &format!("data:image/svg+xml,{svg}"), None, &AtomicUsize::new(0), None).expect("a picture");
         assert_eq!((w, h, px.is_ready()), (24, 12, false));
         assert_eq!((px.len(), px[5 * 24 + 3], px[5 * 24 + 20] >> 24, px.is_ready()), (288, 0xffff_0000, 0, true));
+        // It holds no pixels, so it takes nothing of the budget of the page.
+        let used = AtomicUsize::new(BUDGET - 8);
+        assert!(load(&mut Client::new(), &format!("data:image/svg+xml,{svg}"), None, &used, None).is_some());
+        assert_eq!(used.load(Ordering::Relaxed), BUDGET - 8);
         // A file that is not an SVG picture fails at once, as it did when the raster was made at the load.
         assert!(load(&mut Client::new(), "data:image/svg+xml,<svg width=\"5000\" height=\"5\"></svg>", None, &AtomicUsize::new(0), None).is_none());
     }
