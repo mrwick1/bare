@@ -2268,19 +2268,26 @@ impl<'a> Builder<'a> {
             let word_start = full[..start].chars().next_back().is_none_or(char::is_whitespace);
             self.list.text.push_str(&text::shown(raw, ws, transform, word_start));
         }
+        let mut dots = None;
         if let Some((last, limit)) = self.clamp
             && last == j
         {
-            ellipsize(&mut self.list.text, at, (limit as f32 - f.rect.x, m.size, m.face));
+            dots = Some(limit as f32);
         } else if let Some((node, limit)) = self.ellipsis
-            // The text end and the limit are sums of the same widths in another order: allow the rounding error of f32
-            // (1/64 px, the layout unit of Chrome).
-            && f.rect.x + f.rect.w > limit + 1.0 / 64.0
-            // The text is in a line of the box itself: only inline boxes are between them.
-            && std::iter::successors(self.tree.box_parent(f.node), |&p| (p != node && self.tree.kind(p) == boxes::Kind::Inline).then(|| self.tree.box_parent(p)).flatten()).last() == Some(node)
+            // A text that ends far before the limit has room for the "…" behind it, or for more text.
+            && f.rect.x + f.rect.w + 2.0 * m.size > limit
+            && self.holds_dots(f, j, node, limit)
         {
-            ellipsize(&mut self.list.text, at, (limit - f.rect.x, m.size, m.face));
+            dots = Some(limit);
         }
+        if let Some(limit) = dots {
+            return self.ellipsized(f, j, (style, m), at, limit, (raw, ws, transform));
+        }
+        self.shown(f, style, m, at, (raw, ws, transform));
+    }
+
+    /// Paint the text at `at`: `raw` as layout measured it.
+    fn shown(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize, (raw, ws, transform): (&str, WhiteSpace, Transform)) {
         if let Transform::Caps(caps) = transform {
             return self.small_caps(f, style, m, at, (raw, ws, caps));
         }
@@ -2288,6 +2295,80 @@ impl<'a> Builder<'a> {
             return self.tabs(f, style, m, at);
         }
         self.run(f, style, m, at);
+    }
+
+    /// Is the text in a line of the box `block` itself? Then only inline boxes are between them.
+    fn in_line_of(&self, text: NodeId, block: NodeId) -> bool {
+        std::iter::successors(self.tree.box_parent(text), |&p| (p != block && self.tree.kind(p) == Kind::Inline).then(|| self.tree.box_parent(p)).flatten()).last() == Some(block)
+    }
+
+    /// The outer inline box around a text (or the text), the style of the block around that, and the width of a "…" in it.
+    fn dots_of(&self, text: NodeId) -> (NodeId, &'a ComputedStyle, Metrics, f32) {
+        let mut n = text;
+        while let Some(p) = self.tree.box_parent(n).filter(|&p| self.tree.kind(p) == Kind::Inline) {
+            n = p;
+        }
+        let style = self.tree.style(self.tree.box_parent(n).unwrap_or(n));
+        let m = Metrics::of(style);
+        let w = m.px(font::width(m.face, "\u{2026}")) + font::extra("\u{2026}", font::spacing(self.tree.styles.spaced(), style));
+        (n, style, m, w)
+    }
+
+    /// `text-overflow: ellipsis`: the line of `f` (fragment `j`) is too long for `limit`, and no text after `f` has a letter that fits before the "…".
+    #[cold]
+    fn holds_dots(&self, f: &Fragment, j: usize, block: NodeId, limit: f32) -> bool {
+        // The text end and the limit are sums of the same widths in another order: allow the rounding error of f32
+        // (1/64 px, the layout unit of Chrome).
+        let over = |f: &Fragment| f.rect.x + f.rect.w > limit + 1.0 / 64.0;
+        if !self.in_line_of(f.node, block) {
+            return false;
+        }
+        if over(f) {
+            return true;
+        }
+        let room = limit - self.dots_of(f.node).3;
+        let mut long = false;
+        for t in &self.frags[j + 1..] {
+            let FragmentKind::Text { start, .. } = t.kind else { continue };
+            if t.rect.x < f.rect.x || t.rect.y >= f.rect.y + f.rect.h || !self.in_line_of(t.node, block) {
+                break;
+            }
+            let NodeData::Text(span) = *self.doc.data(t.node) else { break };
+            let m = Metrics::of(self.tree.style(t.node));
+            let first = self.doc.text(span)[start as usize..].chars().next().map_or(0.0, |c| m.px(font::width_of(m.face, c)));
+            if t.rect.x + first <= room {
+                return false;
+            }
+            long |= over(t);
+        }
+        long
+    }
+
+    /// `shown` for a text that ends with "…", so that both end at `limit`. The "…" has the font and the color of the block around the text, as in
+    /// Chrome, and no underline. No letter fits: only the first text of a line keeps one, and the "…" is behind the text before this one.
+    #[cold]
+    fn ellipsized(&mut self, f: &Fragment, j: usize, (style, m): (&ComputedStyle, Metrics), at: usize, limit: f32, how: (&str, WhiteSpace, Transform)) {
+        let (n, block, dm, w) = self.dots_of(f.node);
+        let spacing = font::spacing(self.tree.styles.spaced(), style);
+        let mut end = cut_to(&self.list.text, at, m, spacing, limit - f.rect.x - w);
+        if end.0 == at {
+            let before = self.frags[..j].iter().rev().find(|t| matches!(t.kind, FragmentKind::Text { .. }));
+            if before.is_some_and(|t| t.rect.x < f.rect.x && f.rect.y < t.rect.y + t.rect.h && self.in_line_of(t.node, self.tree.box_parent(n).unwrap_or(n))) {
+                return self.list.text.truncate(at);
+            }
+            end = cut_to(&self.list.text, at, m, spacing, 0.0);
+        }
+        self.list.text.truncate(end.0);
+        let mut part = *f;
+        part.rect.w = end.1;
+        self.shown(&part, style, m, at, how);
+        part.node = n;
+        (part.rect.x, part.rect.y, part.rect.w) = (f.rect.x + end.1, f.rect.y + m.ascent - dm.ascent, w);
+        let at = self.list.text.len();
+        self.list.text.push('\u{2026}');
+        let deco = std::mem::take(&mut self.page.deco);
+        self.run(&part, block, dm, at);
+        self.page.deco = deco;
     }
 
     /// The style of a text on a page with a `::first-letter` or a `::first-line`.
@@ -2547,21 +2628,18 @@ fn clamped(frags: &[Fragment], i: usize, b: IRect) -> Option<(usize, i32)> {
     last.filter(|_| cut).map(|j| (j, b.x1))
 }
 
-/// `text-overflow: ellipsis`: cut the run at `from` in `text` so that it and a "…" fit in `room` pixels. Nothing stays when `room` is gone.
-fn ellipsize(text: &mut String, from: usize, (room, size, face): (f32, f32, Face)) {
-    let dots = font::width_of(face, '\u{2026}') as f32 * size / face.per_em();
-    let (mut used, mut cut) = (0.0, from);
-    for ((i, c), (_, w)) in text[from..].char_indices().zip(font::widths(face, &text[from..])) {
-        used += w as f32 * size / face.per_em();
-        if used > room - dots {
+/// Where the letters of `text` from `from` on that fit in `room` pixels end, and their width on the 1/64 px grid. With a `room` of 0 the first letter
+/// counts as one that fits.
+fn cut_to(text: &str, from: usize, m: Metrics, spacing: (f32, f32), room: f32) -> (usize, f32) {
+    let (mut used, mut cut) = (0.0, (from, 0.0));
+    for ((i, c), (_, w)) in text[from..].char_indices().zip(font::widths(m.face, &text[from..])) {
+        used += m.px(w) + font::extra(c.encode_utf8(&mut [0; 4]), spacing);
+        if used > room && (room != 0.0 || i > 0) {
             break;
         }
-        cut = from + i + c.len_utf8();
+        cut = (from + i + c.len_utf8(), used);
     }
-    text.truncate(cut);
-    if room > 0.0 {
-        text.push('\u{2026}');
-    }
+    (cut.0, (cut.1 * 64.0).ceil() / 64.0)
 }
 
 fn clips(tree: &Tree, node: NodeId) -> bool {

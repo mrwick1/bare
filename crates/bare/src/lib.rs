@@ -642,6 +642,8 @@ mod browser_img_added_tests;
 #[cfg(test)]
 mod browser_base_tests;
 #[cfg(test)]
+mod images_accept_tests;
+#[cfg(test)]
 mod images_blob_url_tests;
 #[cfg(test)]
 mod images_lazy_tests;

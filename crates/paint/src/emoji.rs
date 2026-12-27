@@ -35,9 +35,10 @@ pub(crate) fn picture(font: &FontRef, id: u16, size: f32, dx: f32) -> Option<Pic
     let (ax, ay) = (axis(lw, w, x - left, dw), axis(lh, h, y - top, dh));
     let mut px = Vec::with_capacity(dw * dh);
     let inside = |i: usize, from: f32, side: u32| (0.0..side as f32 * k).contains(&(i as f32 + 0.5 - from));
+    let mut line = Vec::new();
     for (r, row) in ay.rows(&src, lw as usize).enumerate() {
         let on = inside(r, y - top, h);
-        px.extend(ax.row(row, |p| p).enumerate().map(|(i, p)| if on && inside(i, x - left, w) { p } else { 0 }));
+        px.extend(ax.row(row, &mut line, |p| p).1.enumerate().map(|(i, p)| if on && inside(i, x - left, w) { p } else { 0 }));
     }
     Some(Picture { px: px.into(), w: dw, left: left as i32, top: top as i32 })
 }

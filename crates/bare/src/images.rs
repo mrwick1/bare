@@ -187,7 +187,9 @@ fn download(client: &mut Client, url: &str, doc: Option<&Url>) -> Option<Vec<u8>
     let mut url = Url::parse(url).ok()?;
     for _ in 0..5 {
         let referer = doc.and_then(|d| crate::resources::referrer(d, &url));
-        let headers: Vec<(&str, &str)> = referer.iter().map(|r| ("referer", r.as_str())).collect();
+        // The kinds that `bare_image` reads: a server sends WebP only to a client that asks for it. Chrome also asks for AVIF.
+        let mut headers = vec![("accept", "image/webp,image/svg+xml,image/*,*/*;q=0.8")];
+        headers.extend(referer.iter().map(|r| ("referer", r.as_str())));
         let mut req = Request::get(&url);
         req.headers = &headers;
         let mut s = client.send_stream_cached(&req).ok()?;
@@ -281,8 +283,11 @@ pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &A
         let _hold = hold(w as usize * h as usize * 4);
         if room.is_some() { Some(bare_image::decode(&bytes).ok()?.pixels) } else { bare_image::verify(&bytes).ok()? }
     };
-    let px = Pixels::file(move || {
+    let px = Pixels::file(move |halved| {
         let _held = &held;
+        if halved > 0 {
+            return bare_image::decode_halved(&bytes, halved).unwrap_or_default();
+        }
         let _hold = hold(w as usize * h as usize * 4);
         bare_image::decode(&bytes).map_or_else(|_| Arc::default(), |i| i.pixels)
     });

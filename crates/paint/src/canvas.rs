@@ -781,18 +781,23 @@ impl<'a> Canvas<'a> {
                 let src = &px[at(y, dh, *sh) * *sw as usize..][..*sw as usize];
                 lay(row, cols.iter().map(|&c| resize::pre(src[c])));
             }
-        } else if shapes || !own && resize::level((*sw, *sh), (dw, dh)) > 0 {
-            // A smaller picture, or shapes at this size: that one is kept, for the next frame.
+        } else if shapes {
+            // Shapes at this size are kept, for the next frame.
             let small = scaled.get_in(bitmap, dw, dh, room);
             if small.len() == dw as usize * dh as usize {
                 copy_rows(&small, &mut rows);
             }
         } else {
-            // The picture as it is, or smaller by less than half. The weights of `Axis::drawn` depend on the place of the box on the canvas (its tiles
-            // and runs), so a copy of the box is right for one place only: this path reads the source, as main does.
-            let px = px.shared();
-            if px.len() != *sw as usize * *sh as usize {
+            // The picture as it is, or halved until one more step makes it smaller than the box: that one is kept, for the next frame. The weights of
+            // `Axis::drawn` depend on the place of the box on the canvas (its tiles and runs), so a copy of the box is right for one place only.
+            let level = if own { (*sw, *sh) } else { resize::level_size((*sw, *sh), (dw, dh)) };
+            let halved = level != (*sw, *sh);
+            let px = if halved { scaled.get(bitmap, level.0, level.1) } else { px.shared() };
+            if px.len() != level.0 as usize * level.1 as usize {
                 return;
+            }
+            if halved && level == (dw, dh) {
+                return copy_rows(&px, &mut rows);
             }
             if own {
                 for (y, row) in (y0..y1).zip(rows) {
@@ -801,11 +806,14 @@ impl<'a> Canvas<'a> {
                 }
             } else {
                 let (ax, ay) = (
-                    resize::Axis::drawn(*sw, (0.0, f64::from(*sw)), (r.x0 as f32, r.x1 as f32), (vis.x0, vis.x1), true),
-                    resize::Axis::drawn(*sh, (0.0, f64::from(*sh)), (r.y0 as f32, r.y1 as f32), (vis.y0, vis.y1), false),
+                    resize::Axis::drawn(level.0, (0.0, f64::from(level.0)), (r.x0 as f32, r.x1 as f32), (vis.x0, vis.x1), true),
+                    resize::Axis::drawn(level.1, (0.0, f64::from(level.1)), (r.y0 as f32, r.y1 as f32), (vis.y0, vis.y1), false),
                 );
-                for (two, row) in ay.rows(&px, *sw as usize).zip(rows) {
-                    lay(row, ax.row(two, resize::pre));
+                let pre = |p| if halved { p } else { resize::pre(p) };
+                let mut line = Vec::new();
+                for (two, row) in ay.rows(&px, level.0 as usize).zip(rows) {
+                    let (solid, px) = ax.row(two, &mut line, pre);
+                    if solid { row.iter_mut().zip(px).for_each(|(d, p)| *d = p) } else { lay(row, px) }
                 }
             }
         }

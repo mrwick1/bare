@@ -19,11 +19,11 @@ fn a_larger_picture_mixes_its_neighbors() {
 }
 
 #[test]
-fn a_picture_with_alpha_mixes_with_more_steps() {
-    // 0 and 255 in the first two pixels. 3 go to 2 (the nearest level): the middle of the first is 0.25 between them. A picture with no alpha has only
-    // 16 steps, one with alpha has the numbers of `bilerp_clamp_8888`.
+fn a_picture_goes_to_its_new_size_with_the_fine_steps() {
+    // 0 and 255 in the first two pixels. 3 go to 2 (the nearest level): the middle of the first is 0.25 between them. The numbers
+    // are those of `bilerp_clamp_8888`, with alpha and without (Chrome 159 draws 85 for both).
     let alpha = |a: [u32; 5]| resize(&a.map(|a| a << 24), (5, 1), (3, 1)).iter().map(|p| p >> 24).collect::<Vec<_>>();
     assert_eq!(alpha([0, 255, 255, 255, 255]), [85, 255, 255]);
     let gray = |a: [u32; 5]| resize(&a.map(|a| 0xff00_0000 | a), (5, 1), (3, 1)).iter().map(|p| p & 255).collect::<Vec<_>>();
-    assert_eq!(gray([0, 255, 255, 255, 255]), [79, 255, 255]);
+    assert_eq!(gray([0, 255, 255, 255, 255]), [85, 255, 255]);
 }

@@ -29,7 +29,10 @@ fn file(w: u32, h: u32, seed: u32) -> (Bitmap, Arc<AtomicUsize>) {
     let (px, made) = (source(w, h, seed), Arc::new(AtomicUsize::new(0)));
     let seen = made.clone();
     (
-        (w, h, Pixels::file(move || {
+        (w, h, Pixels::file(move |halved| {
+            if halved > 0 {
+                return Arc::default();
+            }
             seen.fetch_add(1, Ordering::Relaxed);
             px.clone().into()
         })),

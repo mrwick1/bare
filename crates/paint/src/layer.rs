@@ -13,7 +13,7 @@
 
 use crate::canvas::{Canvas, IRect, lay, premul};
 use crate::gradient::Nest;
-use crate::resize::{Axis, pre, resize};
+use crate::resize::{Axis, level, pre, resize};
 use crate::smooth::scale;
 use bare_css::cascade::Pictures;
 use bare_css::values::{Keyword, Length, Property, Value};
@@ -190,8 +190,9 @@ impl Scaled {
     /// `get` for a picture of shapes that has the `room` before its sides went to whole pixels.
     pub fn get_in(&mut self, bitmap: &Bitmap, w: u32, h: u32, room: (f32, f32)) -> Arc<[u32]> {
         self.kept_in(bitmap, w, h, room).unwrap_or_else(|| {
-            let src = if bitmap.2.is_vector() { Arc::default() } else { bitmap.2.shared() };
-            smooth(bitmap, src, (w, h), room)
+            let small = small(bitmap, (w, h));
+            let src = if small.is_some() || bitmap.2.is_vector() { Arc::default() } else { bitmap.2.shared() };
+            smooth(bitmap, small, src, (w, h), room)
         })
     }
 
@@ -205,7 +206,10 @@ impl Scaled {
         if let Some(px) = self.found(&key) {
             return Some(px);
         }
-        self.room(w as usize * h as usize).then(|| self.make(key, bitmap, !bitmap.2.is_vector(), |src| smooth(bitmap, src, (w, h), room)))
+        self.room(w as usize * h as usize).then(|| {
+            let small = small(bitmap, (w, h));
+            self.make(key, bitmap, small.is_none() && !bitmap.2.is_vector(), |src| smooth(bitmap, small, src, (w, h), room))
+        })
     }
 
     /// The pixels of `bitmap` at `w` by `h`, each the nearest source pixel (`Canvas::draw_image` with `sharp`), premultiplied. Empty when the
@@ -249,7 +253,7 @@ impl Scaled {
             (true, false) => bitmap.2.read(),
         };
         let px = scale(src);
-        if read && !other {
+        if !other {
             bitmap.2.release();
         }
         if px.is_empty() {
@@ -297,8 +301,21 @@ impl Scaled {
     }
 }
 
-/// `bitmap` at `w` by `h`, premultiplied, as `resize` makes it. `src`: the pixels of the picture (not read for a picture of shapes).
-fn smooth(bitmap: &Bitmap, src: Arc<[u32]>, (w, h): (u32, u32), room: (f32, f32)) -> Arc<[u32]> {
+/// The halved picture that a place of `d` pixels takes its colors from, when the file of `bitmap` gives it (a JPEG), and its size.
+fn small(bitmap: &Bitmap, d: (u32, u32)) -> Option<(Arc<[u32]>, (u32, u32))> {
+    let size = (bitmap.0, bitmap.1);
+    let times = level(size, d);
+    let px = if times > 0 { bitmap.2.halved(times)? } else { return None };
+    Some((px, (size.0 >> times, size.1 >> times)))
+}
+
+/// `bitmap` at `w` by `h`, premultiplied, as `resize` makes it. `small`: what the function of that name gives. `src`: the pixels of the picture,
+/// not read when there is a small one, and for a picture of shapes.
+fn smooth(bitmap: &Bitmap, small: Option<(Arc<[u32]>, (u32, u32))>, src: Arc<[u32]>, (w, h): (u32, u32), room: (f32, f32)) -> Arc<[u32]> {
+    // A JPEG has no alpha.
+    if let Some((px, size)) = small {
+        return if size == (w, h) { px } else { resize(&px, size, (w, h)).into() };
+    }
     if let Some(mut px) = bitmap.2.at(w, h, room) {
         px.iter_mut().for_each(|p| *p = pre(*p));
         return px.into();
@@ -499,8 +516,9 @@ impl Canvas<'_> {
         let (color, w) = (premul(l.color), self.width as usize);
         let rows = self.pixels[vis.y0 as usize * w..vis.y1 as usize * w].chunks_exact_mut(w).map(|row| &mut row[vis.x0 as usize..vis.x1 as usize]);
         let pre = |q| if small.is_some() { q } else { pre(q) };
+        let mut line = Vec::new();
         for (two, row) in ay.rows(src, from.0 as usize).zip(rows) {
-            let px = ax.row(two, pre);
+            let px = ax.row(two, &mut line, pre).1;
             if l.color == 0 { lay(row, px) } else { lay(row, px.map(|q| scale(color, q >> 24))) }
         }
     }

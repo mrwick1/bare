@@ -34,7 +34,10 @@ fn source(w: u32, h: u32) -> Vec<u32> {
 fn file(w: u32, h: u32) -> (Bitmap, Arc<AtomicUsize>) {
     let (px, made) = (source(w, h), Arc::new(AtomicUsize::new(0)));
     let seen = made.clone();
-    ((w, h, Pixels::file(move || {
+    ((w, h, Pixels::file(move |halved| {
+            if halved > 0 {
+                return Arc::default();
+            }
         seen.fetch_add(1, Ordering::Relaxed);
         px.clone().into()
     })), made)
@@ -45,8 +48,8 @@ fn plain(w: u32, h: u32) -> Bitmap {
 }
 
 /// `Canvas::draw_image` as it was before the painter kept the pictures at the drawn size (what main has): the source is read at each call. The
-/// box of a picture that is much smaller is made with `resize` at each call. A box that is smaller by less than half reads the source with
-/// `Axis::drawn`, whose weights depend on the place of the box on the canvas.
+/// halved copy of a picture that is much smaller is made with `resize` at each call. `Axis::drawn` reads it, or the source when the box is
+/// smaller by less than half: its weights depend on the place of the box on the canvas.
 pub(crate) fn main_draw(c: &mut Canvas, r: IRect, clip: IRect, (bitmap, sharp, _): &crate::display::Picture) {
     let (sw, sh, px) = bitmap;
     let vis = r.intersect(clip).intersect(c.bounds());
@@ -67,20 +70,17 @@ pub(crate) fn main_draw(c: &mut Canvas, r: IRect, clip: IRect, (bitmap, sharp, _
             let src = &px[at(y, dh, *sh) * *sw as usize..][..*sw as usize];
             lay(row, cols.iter().map(|&c| resize::pre(src[c])));
         }
-    } else if own || resize::level((*sw, *sh), (dw, dh)) > 0 {
-        let small = (!own).then(|| resize::resize(&px, (*sw, *sh), (dw, dh)));
+    } else if own {
         for (y, row) in (y0..y1).zip(rows) {
-            let from = y as usize * dw as usize + x0 as usize;
-            match &small {
-                Some(px) => lay(row, px[from..].iter().copied()),
-                None => lay(row, px[from..].iter().map(|&p| resize::pre(p))),
-            }
+            lay(row, px[y as usize * dw as usize + x0 as usize..].iter().map(|&p| resize::pre(p)));
         }
     } else {
+        let level = resize::level_size((*sw, *sh), (dw, dh));
+        let px = if level == (*sw, *sh) { px.iter().map(|&p| resize::pre(p)).collect() } else { resize::resize(&px, (*sw, *sh), level) };
         let whole = |s: u32| (0.0, f64::from(s));
-        let (ax, ay) = (resize::Axis::drawn(*sw, whole(*sw), (r.x0 as f32, r.x1 as f32), (vis.x0, vis.x1), true), resize::Axis::drawn(*sh, whole(*sh), (r.y0 as f32, r.y1 as f32), (vis.y0, vis.y1), false));
-        for (two, row) in ay.rows(&px, *sw as usize).zip(rows) {
-            lay(row, ax.row(two, resize::pre));
+        let (ax, ay) = (resize::Axis::drawn(level.0, whole(level.0), (r.x0 as f32, r.x1 as f32), (vis.x0, vis.x1), true), resize::Axis::drawn(level.1, whole(level.1), (r.y0 as f32, r.y1 as f32), (vis.y0, vis.y1), false));
+        for (two, row) in ay.rows(&px, level.0 as usize).zip(rows) {
+            lay(row, ax.row(two, &mut Vec::new(), |p| p).1);
         }
     }
 }
@@ -150,11 +150,11 @@ fn a_frame_that_draws_the_same_picture_again_decodes_nothing_and_the_source_goes
             c.draw_image(rect(3, y, 40, 30), c.bounds(), &item, &mut scaled);
         }
         assert_eq!((made.load(Ordering::Relaxed), item.0.2.is_ready(), scaled.made), (1, false, 1), "sharp {sharp}");
-        // Another drawn size decodes again. A box that changes size at each frame does not: the source stays then.
+        // Another drawn size decodes again. A box that changes size at each frame does not: one halved copy serves all sizes near it.
         for w in 41..61 {
             c.draw_image(rect(0, 0, w, 30), c.bounds(), &item, &mut scaled);
         }
-        assert_eq!((made.load(Ordering::Relaxed), scaled.made), (2, 21), "sharp {sharp}");
+        assert_eq!((made.load(Ordering::Relaxed), scaled.made), (2, if sharp { 21 } else { 2 }), "sharp {sharp}");
         item.0.2.release();
     }
 }
@@ -196,7 +196,7 @@ fn a_picture_whose_pixels_are_not_its_size_draws_nothing() {
     let mut scaled = Scaled::default();
     for ((dw, dh), sharp) in [((10, 10), true), ((300, 300), true), ((10, 10), false), ((300, 300), false)] {
         c.draw_image(rect(0, 0, dw, dh), c.bounds(), &((20, 20, vec![0xff00_0000; 7].into()), sharp, (0.0, 0.0)), &mut scaled);
-        c.draw_image(rect(0, 0, dw, dh), c.bounds(), &((20, 20, Pixels::file(|| Arc::default())), sharp, (0.0, 0.0)), &mut scaled);
+        c.draw_image(rect(0, 0, dw, dh), c.bounds(), &((20, 20, Pixels::file(|_| Arc::default())), sharp, (0.0, 0.0)), &mut scaled);
     }
     assert!(c.pixels.to_vec() == before && scaled.made == 0);
 }
