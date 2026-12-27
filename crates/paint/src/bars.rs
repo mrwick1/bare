@@ -36,6 +36,8 @@ impl Look {
     /// The place of the thumb along a bar that is `len` long: its start and its end. `client` is what shows, `content` the whole,
     /// `offset` how far it is scrolled.
     fn thumb(&self, len: i32, client: f32, content: f32, offset: f32) -> (i32, i32) {
+        // The bar counts in whole pixels, as `scrollHeight` does.
+        let (client, content) = (client.round(), content.round());
         let from = self.button(len);
         let track = len - 2 * from;
         let t = if content > 0.0 { (track as f32 * client / content).round() as i32 } else { track };

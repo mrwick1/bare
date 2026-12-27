@@ -460,7 +460,7 @@ fn send_beacon<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Ar
 fn send_beacon_old<E: Eng>(d: &Dom<E>, it: &mut E::Vm, a: &[E::Raw]) -> R<E, bool> {
     let s = it.to_js_string(a[0])?;
     let url = it.h_to_string_lossy(s)?;
-    if let Some(base) = d.fetch_base() {
+    if let Some(base) = d.request_base() {
         match base.join(&url) {
             Ok(u) if matches!(u.scheme, bare_url::Scheme::Http | bare_url::Scheme::Https) => {}
             Ok(_) => return Err(it.type_error_o("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).")),
