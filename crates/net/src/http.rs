@@ -62,6 +62,10 @@ const MAX_TIME: Duration = Duration::from_secs(120);
 mod disk_cache;
 
 #[cfg(test)]
+#[path = "http_quick_ack_tests.rs"]
+mod quick_ack_tests;
+
+#[cfg(test)]
 #[path = "http_cache_clear_tests.rs"]
 mod cache_clear_tests;
 
@@ -1755,6 +1759,9 @@ fn send(stream: &mut Stream, url: &Url, plan: &Plan, conditions: &str) -> Result
         };
     }
     stream.flush()?;
+    if let Some(socket) = stream.socket() {
+        crate::tcp::quick_ack(socket);
+    }
     let (mut head, leftover) = read_head(stream)?;
     if plan.method == Method::Head {
         // A reply to HEAD has the headers of a GET reply, and no body, whatever `Content-Length` says (RFC 9110 section 9.3.2).
