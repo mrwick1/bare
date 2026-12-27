@@ -184,9 +184,18 @@ impl Builder<'_> {
         let from = self.list.hidden.len() as u32;
         let at = self.list.lines.len();
         let ink = self.ink.replace(0xff00_0000);
-        for j in i + 1..self.frags[i].end as usize {
+        let f = self.frags[i];
+        // The letters of an inline box are not inside its fragment: they come after the boxes of the line.
+        let inline = f.end as usize == i + 1;
+        let to = if inline { self.frags.len() } else { f.end as usize };
+        for j in i + 1..to {
             let g = self.frags[j];
-            if let FragmentKind::Text { start, end } = g.kind {
+            if inline && g.rect.y >= f.rect.y + f.rect.h {
+                break;
+            }
+            if let FragmentKind::Text { start, end } = g.kind
+                && (!inline || self.doc.in_chain(f.node, Some(g.node)))
+            {
                 self.text(&g, j, start as usize, end as usize);
             }
         }

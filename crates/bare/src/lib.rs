@@ -632,6 +632,8 @@ mod browser_valign_tests;
 #[cfg(test)]
 mod browser_aspect_tests;
 #[cfg(test)]
+mod browser_ratio_text_tests;
+#[cfg(test)]
 mod browser_ratio_width_tests;
 #[cfg(test)]
 mod browser_svg_flex_ratio_tests;
