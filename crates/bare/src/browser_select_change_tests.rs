@@ -220,3 +220,36 @@ fn random_edits_look_as_a_page_that_reads_once() {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     });
 }
+
+/// The text of a control is not in the key of the kept layout either: a text box that a script grows to its `scrollHeight`, and one with
+/// `field-sizing: content`, still follow each new text.
+#[test]
+fn a_text_box_follows_its_text() {
+    big(|| {
+        let html = "<!doctype html><style>textarea { width: 200px; height: 20px } .auto { field-sizing: content; height: auto }</style>\
+            <textarea id=a></textarea><textarea id=b class=auto></textarea><input id=d class=auto><p id=after>after</p>";
+        let read = |p: &mut Page| js(p, "[a, b, d, after].map(e => [e.offsetWidth, e.offsetHeight, e.scrollWidth, e.scrollHeight, e.scrollTop, e.getBoundingClientRect().y].join()).join(';')");
+        let mut kept = page(html);
+        let (mut done, mut seen) = (String::new(), vec![read(&mut kept)]);
+        for edit in [
+            r"a.value = '1\n2\n3\n4\n5'",
+            "a.style.height = a.scrollHeight + 'px'",
+            r"a.value = '1\n2'",
+            "a.style.height = '1px'; a.style.height = a.scrollHeight + 'px'",
+            r"b.value = '1\n2\n3\n4'",
+            "b.value = '1'",
+            "d.value = 'x'.repeat(60)",
+            "d.value = 'x'",
+        ] {
+            js(&mut kept, &format!("{edit}; 1"));
+            let got = read(&mut kept);
+            done += &format!("{edit}; ");
+            let mut fresh = page(html);
+            js(&mut fresh, &format!("{done} 1"));
+            assert_eq!(got, read(&mut fresh), "{done}");
+            // Less text in a tall box moves no size: the next edit makes the box small.
+            assert!(seen.last() != Some(&got) || edit.ends_with(r"2'"), "{edit} must show");
+            seen.push(got);
+        }
+    });
+}

@@ -73,13 +73,14 @@ Peak RSS: not measured in this run (no change of data; the change adds no state)
 
 ## Tests
 
-`browser_select_change_tests.rs`, 6 tests:
+`browser_select_change_tests.rs`, 7 tests:
 
 - `a_change_of_a_select_makes_no_layout`: 8 edits (`selectedIndex`, `value`, `options[i].selected`, a `size=3` select, `checked=`, `form.reset()`, a select inside `:has(:checked)`), each with `offsetHeight`. New layouts: 0. Old code: 8.
 - `a_change_of_a_select_makes_no_render_of_the_frame`: 5 edits with a paint after each. No new render. The pixels equal a fresh page. Old code: 5 renders.
 - `a_select_that_has_the_size_of_its_text_is_laid_out_again`: `field-sizing: content` follows the chosen text; an auto-width select does not.
 - `a_form_state_that_a_rule_reads_moves_the_box`: rules on `:checked`, `:placeholder-shown` and `select:has(option:checked)` still move the boxes after `checked=`, a text value, `click()` and a select change. The kept page equals a fresh page that replays the edits. It guards the change of the `layout_shared` key.
 - `a_change_to_the_same_value_moves_nothing`: the revision stays. Old code: it moved.
+- `a_text_box_follows_its_text`: a textarea that a script grows to its `scrollHeight`, and a textarea and an input with `field-sizing: content`, equal a fresh page after each new text.
 - `random_edits_look_as_a_page_that_reads_once`: 12 seeds, 16 random edits each (selectedIndex, value, selected, reset, checked, add and remove options, `selected` attribute, `multiple`, `size`, class, disabled, text of an option, text input). The kept page reads and paints after each edit. A fresh page replays the edits and reads at the end. Select state, boxes of each element and pixels must be equal. It passes on the old and on the new code.
 
 The counting tests use a page without the `field-sizing: content` select (`plain`): a reset lays that select out again, as it must.
@@ -89,7 +90,7 @@ The counting tests use a page without the `field-sizing: content` select (`plain
 ## Risk: medium-low
 
 - Every case where a select state can reach a selector or a layout input is a case that I could read in the code. The differential test agrees. Two ways it can go wrong: a new CSS feature that reads select state (`selectedcontent`, `base-select`), and a new reader of `ui_revision` that assumes it moves the layout key. Both would have to add a `Mark` or read of their own.
-- `layout_shared` now ignores `ui_revision`. This also covers `checked=` and the values of text inputs. A control that changes its size with its value uses `fitted` and `refit`, which moves `revision` and marks the element. The test for `field-sizing: content` covers a select, not an input.
+- `layout_shared` now ignores `ui_revision`. This also covers `checked=` and the values of text inputs. A control that changes its size with its value uses `fitted` and `refit`, which moves `revision` and marks the element. The tests cover `field-sizing: content` for a select, a textarea and an input.
 - Merge with #1480: one conflict line; the resolution is tested (see above).
 
 I could not make this LOW with all cases. The cases left on the full pass are in the list under "Design".
@@ -98,7 +99,6 @@ I could not make this LOW with all cases. The cases left on the full pass are in
 
 - The merge with #1480 beyond the tests named above (no measurement on the merged tree).
 - The cost gate rows (`cost_matrix.sh -g`).
-- `field-sizing: content` on a text input (only the select is in the tests).
 - Peak memory.
 - A browser other than `bare-mcp` (the `bare` window).
 - The base binary is older than the branch base, so a small part of the difference may come from other commits (the small page row at 1.6x shows it is not the main cause).
