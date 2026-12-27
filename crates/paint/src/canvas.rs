@@ -284,14 +284,23 @@ fn fade(color: u32, d: u32, k: u32) -> u32 {
 pub enum Rim {
     /// Each thing by itself.
     Each,
-    /// A picture.
-    Picture,
     /// A layer.
     Layer,
+    /// A picture or a gradient that a transform moved by a part of a pixel.
+    Slid,
+    /// An `<img>` at this place comes first. A corner that it covers starts clear (`open`): the picture, the curve and the page mix once. The
+    /// others are as `Each`.
+    Picture(IRect),
+}
+
+impl Rim {
+    pub fn is_clear(self, corner: IRect) -> bool {
+        matches!(self, Rim::Picture(p) if p.intersect(corner) == corner)
+    }
 }
 
 /// The color `s` of a picture over the pixel `d`, with `cov` (0 to 254) of it, as the raster pipeline of Skia rounds it.
-fn pictured(s: u32, d: u32, cov: u32) -> u32 {
+fn slid(s: u32, d: u32, cov: u32) -> u32 {
     if cov == 0 {
         return d;
     }
@@ -1028,20 +1037,20 @@ impl<'a> Canvas<'a> {
         let Some(round) = Round::slid(s, None, self.by) else { return };
         let own = round.r;
         let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
-        let (l, m) = round.middle();
+        let ((l, m), clear) = (round.middle(), rim.is_clear(r));
         for (k, y) in (r.y0..r.y1).enumerate() {
             let (inside, row) = (y >= own.y0 && y < own.y1, &mut self.pixels[y as usize * w + r.x0 as usize..][..n]);
             let mask = if inside { round.row(y) } else { &[] };
-            let ends = if inside && l < m && mask[round.col(l)] == 255 { (l, m) } else { (r.x1, r.x1) };
+            let ends = if !clear && inside && l < m && mask[round.col(l)] == 255 { (l, m) } else { (r.x1, r.x1) };
             for x in (r.x0..ends.0.min(r.x1)).chain(ends.1.max(r.x0)..r.x1) {
                 let a = if inside && x >= own.x0 && x < own.x1 { u32::from(mask[round.col(x)]) } else { 0 };
                 let (p, old) = (&mut row[(x - r.x0) as usize], saved[k * n + (x - r.x0) as usize]);
-                if a < 255 && *p != old {
+                if clear || a < 255 && *p != old {
                     *p = match rim {
-                        Rim::Each => cover(*p, old, a),
-                        Rim::Picture => pictured(*p, old, a),
-                        Rim::Layer if a == 0 => old,
-                        Rim::Layer => fade(*p, old, a),
+                        Rim::Slid => slid(*p, old, a),
+                        _ if !clear && !matches!(rim, Rim::Layer) => cover(*p, old, a),
+                        _ if a == 0 => old,
+                        _ => fade(*p, old, a),
                     };
                 }
             }
