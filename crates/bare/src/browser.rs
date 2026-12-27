@@ -1171,6 +1171,8 @@ impl<'p, E: Eng> bare_js_api::Host<E::Vm> for Dom<E> {
     }
 
     fn lazy_member<'s>(&self, s: &mut bare_js_api::Scope<'s, E::Vm>, object: bare_js_api::Local<'s>, what: bare_js_api::Lazy<'_>) -> Result<(), bare_js_api::Error<'s>> {
+        #[cfg(test)]
+        LAZY_CALLS.with(|n| n.set(n.get() + 1));
         let it = s.engine();
         let Val::Object(owner) = E::kind(bare_js_api::Engine::raw(it, object)) else { return Ok(()) };
         match crate::browser_style::lazy(self, it, owner, what) {
@@ -1213,6 +1215,12 @@ impl<E: Eng> Dom<E> {
         crate::browser_console::push_text(self, s.engine(), crate::browser_console::ConsoleLevel::Error, &format!("bare: not supported: {what}"));
         self.dom_err_s(s, "NotSupportedError", what)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times the heap asked `Host::lazy_member` on this thread.
+    pub(crate) static LAZY_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn domexc_codes(name: &str) -> u32 {

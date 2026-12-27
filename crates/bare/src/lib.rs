@@ -913,3 +913,7 @@ mod browser_shared_wait_tests;
 mod browser_threaded_worker_tests;
 #[cfg(test)]
 mod browser_worker_filereadersync_tests;
+#[cfg(test)]
+mod browser_lazy_names_tests;
+#[cfg(test)]
+mod browser_lazy_miss_tests;
