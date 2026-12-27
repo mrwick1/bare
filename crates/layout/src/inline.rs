@@ -446,7 +446,7 @@ fn align(tree: &Tree, node: NodeId, above: f32, below: f32) -> Align {
                 Length::Px(x) => x,
                 _ => 0.0,
             };
-            font::lu(px.clamp(-block::MAX_PX, block::MAX_PX))
+            font::share(px.clamp(-block::MAX_PX, block::MAX_PX), 1.0)
         }
         _ => 0.0,
     })

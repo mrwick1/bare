@@ -29,6 +29,8 @@ pub struct Atoms {
     pub select: Option<Atom>,
     pub textarea: Option<Atom>,
     pub button: Option<Atom>,
+    pub progress: Option<Atom>,
+    pub meter: Option<Atom>,
     pub kind: Option<Atom>,
     pub size: Option<Atom>,
     pub cols: Option<Atom>,
@@ -48,6 +50,8 @@ impl Atoms {
             select: f("select"),
             textarea: f("textarea"),
             button: f("button"),
+            progress: f("progress"),
+            meter: f("meter"),
             kind: f("type"),
             size: f("size"),
             cols: f("cols"),
@@ -74,12 +78,18 @@ pub enum Control {
     TextArea,
     /// `<button>`: content like an inline-block, centered in the height.
     Button,
+    /// `<input type=range>`: a track and a thumb.
+    Range,
+    /// `<input type=color>`: a button with the color in it.
+    Color,
+    /// `<progress>` and `<meter>`: a bar. Their children do not show.
+    Progress,
+    Meter,
     /// `<input type=file>`: a button, then the name of the file. The width does not follow the name: a long one is cut.
     File,
 }
 
-/// The control that `node` is, if it is one. Types that draw something we do not have (`color`, `range`, `date`,
-/// `image`) are no control: they keep the box of the style sheet.
+/// The control that `node` is, if it is one. Types that draw something we do not have (`date`, `image`) are no control: they keep the box of the style sheet.
 pub fn of(tree: &Tree, node: NodeId) -> Option<Control> {
     let NodeData::Element { name, .. } = *tree.doc.data(node) else { return None };
     let a = &tree.controls;
@@ -92,7 +102,9 @@ pub fn of(tree: &Tree, node: NodeId) -> Option<Control> {
             _ if is("radio") => Some(Control::Check { radio: true }),
             _ if is("submit") || is("reset") || is("button") => Some(Control::Label),
             _ if is("file") => Some(Control::File),
-            _ if ["color", "range", "date", "datetime-local", "time", "month", "week", "image", "hidden"].iter().any(|t| is(t)) => None,
+            _ if is("range") => Some(Control::Range),
+            _ if is("color") => Some(Control::Color),
+            _ if ["date", "datetime-local", "time", "month", "week", "image", "hidden"].iter().any(|t| is(t)) => None,
             _ => Some(Control::Field),
         };
     }
@@ -105,7 +117,44 @@ pub fn of(tree: &Tree, node: NodeId) -> Option<Control> {
     if name == a.button {
         return Some(Control::Button);
     }
+    if name == a.progress {
+        return Some(Control::Progress);
+    }
+    if name == a.meter {
+        return Some(Control::Meter);
+    }
     None
+}
+
+/// Where the color starts and ends in the content box of `<input type=color>` that is `height` tall: 4 px from its ends, and 2 px tall at least.
+pub fn swatch(height: f32) -> (f32, f32) {
+    let top = 4.0 + ((height - 8.0) / 2.0).min(0.0);
+    (top, top + (height - 8.0).max(2.0))
+}
+
+/// The least, the greatest and the current value of a slider: `raw` cut to the ends and put on a step (HTML, "range state"). `raw` is not a
+/// number: the middle. `more` gives the attributes. The last part is the number of decimals of the value, `None` with `step=any`.
+pub fn slide<'a>(raw: &str, more: impl Fn(&str) -> Option<&'a str>) -> (f64, f64, f64, Option<usize>) {
+    // Rust also reads `+5` and `5.`, which HTML does not.
+    let num = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite() && !s.starts_with('+') && !s.ends_with('.'));
+    let get = |name: &str| more(name).and_then(num).map(|n| (n, n.to_string().split_once('.').map_or(0, |d| d.1.len())));
+    let (min, max) = (get("min").map_or(0.0, |n| n.0), get("max").map_or(100.0, |n| n.0));
+    let mut v = num(raw).unwrap_or(min + (max - min) / 2.0).min(max).max(min);
+    let mut decimals = None;
+    if !more("step").is_some_and(|s| s.eq_ignore_ascii_case("any")) {
+        let (step, a) = get("step").filter(|n| n.0 > 0.0).unwrap_or((1.0, 0));
+        let (base, b) = get("min").or_else(|| get("value")).unwrap_or((0.0, 0));
+        decimals = Some(a.max(b));
+        v = base + ((v - base) / step + 0.5).floor() * step;
+        // The last step can be before the end.
+        if v > max.max(min) + step * 1e-9 {
+            v -= step;
+        }
+        if v < min - step * 1e-9 {
+            v += step;
+        }
+    }
+    (min, max.max(min), v, decimals)
 }
 
 /// The average letter width that Chrome uses for a font, and the width of the font box. A width with a half pixel or more goes up to
@@ -377,7 +426,15 @@ pub fn size(tree: &Tree, node: NodeId, control: Control) -> Option<(f32, f32)> {
             let bar = if matches!(tree.overflow(node).1, Keyword::Auto | Keyword::Scroll) { tree.bar(node) } else { 0.0 };
             Some(((cols * letter_widths(&m).0).ceil() + bar, rows * line))
         }
-        Control::Check { .. } | Control::Button => None,
+        Control::Range => Some((129.0, 16.0)),
+        // `10em` or `5em` by `1em`, with the border and the padding in it.
+        Control::Progress | Control::Meter => {
+            let room = |sides: [Property; 4]| sides.iter().map(|&p| style.px(p).max(0.0)).sum::<f32>();
+            let (x, y) = (room([Property::BorderLeftWidth, Property::BorderRightWidth, Property::PaddingLeft, Property::PaddingRight]), room([Property::BorderTopWidth, Property::BorderBottomWidth, Property::PaddingTop, Property::PaddingBottom]));
+            let em = style.px(Property::FontSize);
+            Some(((em * if control == Control::Meter { 5.0 } else { 10.0 } - x).max(0.0), (em - y).max(0.0)))
+        }
+        Control::Check { .. } | Control::Button | Control::Color => None,
     }
 }
 

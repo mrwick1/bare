@@ -33,7 +33,7 @@ mod uses;
 use crate::analytic::Seg;
 use crate::display::argb;
 pub use curves::How;
-pub(crate) use curves::segs;
+pub(crate) use curves::{round_box, segs};
 pub(crate) use look::{id_of, id_of_number, order_of};
 use look::{Given, On, order};
 pub(crate) use refs::{html_clip, html_mask};

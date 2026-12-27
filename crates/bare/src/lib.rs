@@ -416,6 +416,8 @@ mod browser_date_tests;
 #[cfg(test)]
 mod browser_web_api_tests;
 #[cfg(test)]
+mod browser_slider_tests;
+#[cfg(test)]
 mod browser_gaps_tests;
 #[cfg(test)]
 mod browser_flex_min_height_tests;

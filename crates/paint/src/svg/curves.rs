@@ -263,6 +263,13 @@ pub(super) fn line(path: &[Verb], name: &str, map: Map, st: &Stroke) -> (Vec<Seg
     filled(&path, map, false, turns)
 }
 
+/// A box in pixels with round corners. `line`: a line of 1 px along it, else its inside.
+pub(crate) fn round_box(r: (f32, f32, f32, f32), q: f32, line: bool) -> (Vec<Seg>, How) {
+    let (mut path, map) = (Vec::with_capacity(10), Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    rect(&mut path, r, (q, q));
+    if line { (headed(&path, map, false), How::Thin { width: 1.0 }) } else { filled(&path, map, false, true) }
+}
+
 /// The pieces of an outline to fill.
 fn filled(path: &[Verb], map: Map, evenodd: bool, convex: bool) -> (Vec<Seg>, How) {
     (headed(&place(path, still(map)), map, true), How::Fill { evenodd, convex, hull: true })

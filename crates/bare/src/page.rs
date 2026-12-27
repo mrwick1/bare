@@ -1581,6 +1581,8 @@ impl Page {
                         inputs.push((n, j));
                     } else if matches!(input_kind(&doc, n), "checkbox" | "radio") {
                         ticked.push((n, b.input_checked(n)));
+                    } else if matches!(input_kind(&doc, n), "range" | "color") {
+                        files.push((n, b.input_value(n).unwrap_or_default()));
                     } else if let Some(t) = b.input_file_text(n) {
                         files.push((n, t));
                     }
