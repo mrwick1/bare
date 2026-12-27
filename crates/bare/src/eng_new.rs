@@ -444,6 +444,9 @@ impl Ops<New> for Realm {
     fn add_external(&mut self, n: usize) {
         self.raw_add_external(n);
     }
+    fn demand_collect(&mut self) {
+        self.raw_demand_collect();
+    }
     fn gc_due(&self) -> bool {
         self.raw_gc_due()
     }

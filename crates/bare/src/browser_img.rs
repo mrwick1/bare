@@ -42,6 +42,8 @@ pub(crate) struct Img<E: Eng> {
     blobs: RefCell<HashMap<NodeId, std::sync::Arc<[u8]>>>,
     /// Elements with a download on the way (asked for, not settled), so `complete` is false.
     pub(crate) pending: RefCell<std::collections::HashSet<NodeId>>,
+    /// The elements that asked for a picture, or that the page asked one for: a move in the tree does not ask again.
+    asked: RefCell<std::collections::HashSet<NodeId>>,
     /// The promises of `decode()` for each element.
     decodes: RefCell<HashMap<NodeId, Vec<bare_js_api::Persistent>>>,
 }
@@ -153,17 +155,43 @@ fn image_ctor<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'
 
 /// A script set the `src` of `n`: the page loads the picture.
 pub(crate) fn request<E: Eng>(d: &Dom<E>, n: NodeId) {
-    let src = attr_of(d, n, "src").filter(|s| !s.trim().is_empty());
-    let Some(src) = src else {
-        d.img.pending.borrow_mut().remove(&n);
-        return;
+    d.img.asked.borrow_mut().insert(n);
+    ask(d, n, false);
+}
+
+/// A new `<img>` that no script set a `src` on: from `innerHTML`, a clone or a template.
+pub(crate) fn added<E: Eng>(d: &Dom<E>, n: NodeId) {
+    if d.img.asked.borrow_mut().insert(n) {
+        ask(d, n, true);
+    }
+}
+
+/// `new`: the element never asked before, so it is not in `requests`.
+fn ask<E: Eng>(d: &Dom<E>, n: NodeId, new: bool) {
+    let blob = {
+        let doc = d.doc.borrow();
+        let get = |name| doc.find_atom(name).and_then(|a| doc.attr(n, a));
+        let src = get("src").unwrap_or_default();
+        // With no `src`, the picture comes from `srcset` or from the `<picture>`.
+        let other = || get("srcset").is_some_and(|s| !s.trim().is_empty()) || doc.parent(n).is_some_and(|p| doc.is_html(p, "picture"));
+        if src.trim().is_empty() && !other() {
+            d.img.pending.borrow_mut().remove(&n);
+            d.img.asked.borrow_mut().remove(&n);
+            return;
+        }
+        crate::browser_web::is_blob_url(src).then(|| src.to_string())
     };
-    match crate::browser_web::is_blob_url(&src).then(|| crate::browser_web::blob_url_bytes(d, &src)).flatten() {
-        Some(bytes) => d.img.blobs.borrow_mut().insert(n, bytes),
-        None => d.img.blobs.borrow_mut().remove(&n),
-    };
+    match blob.and_then(|src| crate::browser_web::blob_url_bytes(d, &src)) {
+        Some(bytes) => {
+            d.img.blobs.borrow_mut().insert(n, bytes);
+        }
+        None if new => {}
+        None => {
+            d.img.blobs.borrow_mut().remove(&n);
+        }
+    }
     let mut r = d.img.requests.borrow_mut();
-    if r.len() < MAX_REQUESTS && !r.contains(&n) {
+    if r.len() < MAX_REQUESTS && (new || !r.contains(&n)) {
         r.push(n);
         d.img.pending.borrow_mut().insert(n);
     }
@@ -223,6 +251,7 @@ impl<E: Eng> Browser<E> {
 
     /// The page starts to load the picture of `n`: `complete` is false until `img_settled`.
     pub(crate) fn img_started(&self, n: NodeId) {
+        self.dom.img.asked.borrow_mut().insert(n);
         self.dom.img.pending.borrow_mut().insert(n);
     }
 }
