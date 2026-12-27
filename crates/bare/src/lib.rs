@@ -356,6 +356,7 @@ mod browser_worker;
 mod browser_sw;
 mod sw_hub;
 mod cache_store;
+mod cache_log;
 mod browser_caches;
 pub use cache_store::{CacheEntry, SavedCache};
 mod browser_notification;
@@ -444,6 +445,8 @@ mod browser_idb_store_tests;
 mod profile_record_tests;
 #[cfg(test)]
 mod browser_idb_many_requests_tests;
+#[cfg(test)]
+mod browser_idb_commit_task_tests;
 #[cfg(test)]
 mod browser_idb_reread_tests;
 #[cfg(test)]
@@ -805,6 +808,12 @@ mod browser_sw_navigate_tests;
 mod browser_sw_fetchnav_tests;
 #[cfg(test)]
 mod browser_caches_store_tests;
+#[cfg(test)]
+mod cache_store_profile_tests;
+#[cfg(test)]
+mod cache_log_crash_tests;
+#[cfg(test)]
+mod cache_store_profile_random_tests;
 #[cfg(test)]
 mod browser_background_tests;
 #[cfg(test)]
