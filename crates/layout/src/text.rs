@@ -524,7 +524,13 @@ impl Pieces<'_> {
             }
         };
         self.pos = end;
-        let mut width = if ascii && self.plain { sum.min(Units::MAX as u64) as Units } else { self.width(start, end) };
+        let mut width = if ascii && self.plain {
+            sum.min(Units::MAX as u64) as Units
+        } else if ascii && self.even && matches!(self.transform, Transform::Upper) {
+            bytes[start..end].iter().map(|b| Units::from(self.table[b.to_ascii_uppercase() as usize] & !STOP)).fold(0, Units::saturating_add)
+        } else {
+            self.width(start, end)
+        };
         if part && let Some(chain) = self.face.chain() {
             // The rest of the word is most often on the same line: the two parts are kerned.
             let at = |c: Option<char>| c.and_then(|c| one(c, self.ws, self.transform, false));
@@ -573,10 +579,9 @@ impl Pieces<'_> {
         }
         match self.transform {
             Transform::None => return font::width(face, word),
-            // In Noto Sans Mono, all letters of ASCII have one width.
-            _ if face.is_mono() && word.is_ascii() && !matches!(self.transform, Transform::Caps(_)) => return font::width(face, word),
             Transform::Caps(caps) => return caps.width(face, word),
-            Transform::Upper if word.is_ascii() => return word.bytes().map(|b| Units::from(self.table[b.to_ascii_uppercase() as usize] & !STOP)).fold(0, Units::saturating_add),
+            // In Noto Sans Mono, all letters of ASCII have one width.
+            _ if face.is_mono() && word.is_ascii() => return font::width(face, word),
             _ => {}
         }
         let upper = |c: char| c.to_uppercase().fold(0, |sum: Units, u| sum + font::built_width_of(face, u));
