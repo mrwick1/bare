@@ -58,6 +58,8 @@ pub(crate) struct Images {
     now: Vec<(NodeId, Bitmap)>,
     /// The CSS pictures: the numbers that were asked for, the ones that wait for a worker, and the ones on their way.
     css_seen: std::collections::HashSet<u32>,
+    /// Of those, the ones that a `list-style-image` names: layout reads their size.
+    css_list: std::collections::HashSet<u32>,
     css_queue: VecDeque<(u32, String, std::time::Instant, Option<Arc<[u8]>>)>,
     css_jobs: Vec<(u32, Task<Option<Bitmap>>, String, std::time::Instant)>,
     /// The styles that were read last (the address of the `Styles` and its number of styles).
@@ -464,7 +466,7 @@ impl Page {
             }
         }
         let mut k = 0;
-        let mut css_arrived = false;
+        let (mut css_arrived, mut css_laid) = (false, false);
         while k < self.images.css_jobs.len() {
             if !self.images.css_jobs[k].1.done() {
                 k += 1;
@@ -477,12 +479,16 @@ impl Page {
                     b.document().borrow_mut().set_css_image(id, bitmap);
                     self.images.done += 1;
                     css_arrived = true;
+                    css_laid |= self.images.css_list.contains(&id);
                 }
                 _ => self.images.failed += 1,
             }
         }
         if css_arrived {
-            // Layout does not read a CSS picture: only the display list is made again.
+            // Layout reads the size of a `list-style-image` only: the other pictures make the display list again.
+            if css_laid {
+                self.relayout();
+            }
             self.relist();
         }
         let (font_moved, font_ended) = self.fonts_step();
@@ -499,6 +505,7 @@ impl Page {
         }
         self.images.css_read = read;
         let mut ids = Vec::new();
+        let mut list = Vec::new();
         for style in f.styles.each().filter(|s| s.has(bare_css::rare::groups::BOX | bare_css::rare::groups::LIST)) {
             let set = style.pictures();
             use bare_css::values::{Property as P, Value};
@@ -508,7 +515,11 @@ impl Page {
                     // Several layers, or the picture of a border or of a list marker.
                     Value::Grid(g) if matches!(p, P::BackgroundImage | P::MaskImage | P::BorderImageSource | P::ListStyleImage) => {
                         if let bare_css::grid::Grid::Rare(r) = f.styles.grid(g) {
+                            let from = ids.len();
                             ids.extend(r.0.iter().filter_map(|a| if let bare_css::rare::Atom::Url(x) = a { Some(*x) } else { None }));
+                            if p == P::ListStyleImage {
+                                list.extend_from_slice(&ids[from..]);
+                            }
                         }
                     }
                     _ => {}
@@ -517,6 +528,7 @@ impl Page {
         }
         ids.sort_unstable();
         ids.dedup();
+        self.images.css_list.extend(list);
         let Some(b) = self.source.browser() else { return };
         for id in ids {
             if self.images.css_seen.len() >= MAX_PICTURES || !self.images.css_seen.insert(id) {
