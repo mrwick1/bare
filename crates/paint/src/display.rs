@@ -720,7 +720,7 @@ impl<'a> Builder<'a> {
     /// `visibility: hidden`, and can be much larger than what shows.
     fn extent(&self, i: usize) -> IRect {
         let mut r = IRect { x0: i32::MAX, y0: i32::MAX, x1: i32::MIN, y1: i32::MIN };
-        let mut last = (0, 0);
+        let mut last = (0, [0; 4]);
         let (owner, end) = self.unit(i);
         let mut next = i;
         while next < end {
@@ -743,7 +743,7 @@ impl<'a> Builder<'a> {
                 if last.0 != style.picture_set() {
                     last = (style.picture_set(), self.spill(style));
                 }
-                (x0, y0, x1, y1) = (x0 - last.1, y0 - last.1, x1 + last.1, y1 + last.1);
+                (x0, y0, x1, y1) = (x0 - last.1[0], y0 - last.1[1], x1 + last.1[2], y1 + last.1[3]);
             }
             r = IRect { x0: r.x0.min(x0), y0: r.y0.min(y0), x1: r.x1.max(x1), y1: r.y1.max(y1) };
         }
@@ -1336,8 +1336,8 @@ impl<'a> Builder<'a> {
         // The properties that few elements use.
         let set = if self.page.layers && style.has(groups::BOX) { Some(style.pictures()) } else { None };
         // A box outside the canvas has nothing to draw: no shape, no dash, no text of its own. A shadow or an outline can reach in.
-        let by = if set.is_some() { self.spill(style) } else { 0 };
-        if (IRect { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by }).intersect(self.view).is_empty() {
+        let by = if set.is_some() { self.spill(style) } else { [0; 4] };
+        if (IRect { x0: b.x0 - by[0], y0: b.y0 - by[1], x1: b.x1 + by[2], y1: b.y1 + by[3] }).intersect(self.view).is_empty() {
             return;
         }
         let sliced = if f.end as usize == i + 1 && self.tree.kind(f.node) == Kind::Inline { self.slice(f, i, style, set.is_some()) } else { None };
@@ -1608,7 +1608,7 @@ impl<'a> Builder<'a> {
     fn box_shadows(&mut self, line: bool, f: &Fragment, i: u32, style: &ComputedStyle, b: IRect, round: Option<Shape>, inset: bool) {
         let Some((x0, x1)) = self.strip else { return self.shadows(line, i, style, b, round, inset) };
         let by = self.spill(style);
-        let clip = IRect { x0: if x0 < b.x0 { b.x0 } else { b.x0 - by }, y0: b.y0 - by, x1: if x1 > b.x1 { b.x1 } else { b.x1 + by }, y1: b.y1 + by };
+        let clip = IRect { x0: if x0 < b.x0 { b.x0 } else { b.x0 - by[0] }, y0: b.y0 - by[1], x1: if x1 > b.x1 { b.x1 } else { b.x1 + by[2] }, y1: b.y1 + by[3] };
         let (style, b) = (self.tree.style(f.node), IRect { x0, x1, ..b });
         self.push(line, Item::PushClip(clip));
         self.shadows(line, i, style, b, radii(self.tree.styles, style, f, b), inset);

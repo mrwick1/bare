@@ -22,7 +22,7 @@ fn place(on: &On<'_>, from: &[NodeId]) -> (f32, f32, f32, f32) {
 fn inner(on: &On<'_>, node: NodeId, area: (f32, f32, f32, f32), map: Map, opacity: f32, out: Out<'_>, buf: &mut Vec<(f32, f32)>) {
     if area.2 > 0.0 && area.3 > 0.0 {
         let view = super::view_box(on.doc, node).map_or((area.2, area.3), |v| (v.2, v.3));
-        walk(&On { view, ..*on }, node, map.then(root_map(on.doc, node, area).m), opacity, out, buf);
+        walk(&On { view, ..*on }, node, map.after(root_map(on.doc, node, area).own), opacity, out, buf);
     }
 }
 

@@ -1168,7 +1168,7 @@ fn upright(o: &mut Out, left: Fixed, rite: Fixed, y: Fixed, bottom: Fixed) {
 }
 
 /// The smallest box of whole pixels around all points: x0, y0, x1, y1.
-pub fn bounds(segs: &[Seg]) -> Option<[f32; 4]> {
+pub fn bounds(segs: impl IntoIterator<Item = Seg>) -> Option<[f32; 4]> {
     let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
     for s in segs {
         let (p, n) = s.points();
@@ -1180,14 +1180,27 @@ pub fn bounds(segs: &[Seg]) -> Option<[f32; 4]> {
     (b[0] < b[2] && b[1] < b[3]).then_some(b)
 }
 
-/// Fill `segs` into `mask` (`w` by `h` bytes, all 0). Every point is inside the mask.
+/// Fill `segs` into `mask` (`w` by `h` bytes, all 0). Every point is inside the mask. The mask is the clip.
 pub fn fill(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
-    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: is_convex(segs), evenodd: false, points: 0, ends: (false, false), soft: false, at: (0.0, 0.0), gap: (0, 0) });
+    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: is_convex(segs), evenodd: false, points: 0, ends: (true, true), soft: false, at: (0.0, 0.0), gap: (0, 0) });
 }
 
 /// Does Skia fill a mask of this size at once? A bigger one it fills row by row, with a little other rounding.
 pub fn is_small(w: usize, h: usize) -> bool {
     w <= 32 && w.next_multiple_of(4) * h <= 1024
+}
+
+/// The points of an outline as Skia counts them: with the start of each contour, and without the line that closes it.
+pub fn points(segs: &[Seg]) -> usize {
+    let (mut n, mut start, mut at) = (0, (f32::NAN, f32::NAN), (f32::NAN, f32::NAN));
+    for s in segs {
+        if s.start() != at {
+            start = s.start();
+        }
+        at = s.end();
+        n += s.points().1 - 1 + (at == start && !matches!(s, Seg::Line(..))) as usize;
+    }
+    n
 }
 
 /// What is known about a shape when its mask leaves out equal rows and columns.
@@ -1200,7 +1213,7 @@ pub struct Whole {
     pub convex: bool,
     /// The even-odd rule, and not the non-zero one.
     pub evenodd: bool,
-    /// The points of the outline when `segs` is a part of it that `clipper::cut` made else 0.
+    /// `points` of the outline when `segs` is not all of it or its conics are quads by now, else 0.
     pub points: usize,
     /// The clip, which is a raster tile most times, starts where the mask starts, and ends where the mask ends. The curves are not exact, and Skia
     /// stops them there and not at the box of the shape.
@@ -1242,9 +1255,7 @@ pub fn fill_layers(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Who
     }
     let mut list: Vec<Edge> = Vec::with_capacity(segs.len() * 2 + 2);
     let to = |p: Pt| (p.0 - at.0, p.1 - at.1);
-    let mut points = 0;
     for s in segs {
-        points += s.points().1 - 1;
         match *s {
             Seg::Line(a, b) => {
                 if let Some(e) = Edge::line(to(a), to(b)) {
@@ -1257,9 +1268,6 @@ pub fn fill_layers(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Who
             Seg::Cubic(a, b, c, d) => monotonic_cubic([a, b, c, d], |p| list.extend(Edge::cubic(p.map(to)))),
             Seg::Conic(..) => debug_assert!(false, "Seg::quads was not called"),
         }
-    }
-    if known > 0 {
-        points = known;
     }
     if list.is_empty() {
         return;
@@ -1280,6 +1288,7 @@ pub fn fill_layers(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Who
     if convex && n >= 4 {
         walk_convex(&mut walker, &mut o, h as i32, sides);
     } else {
+        let points = if known > 0 { known } else { points(segs) };
         walk(&mut walker, &mut o, h as i32, sides, points > rows * 2, evenodd, soft);
     }
     if !small {

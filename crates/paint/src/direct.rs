@@ -166,7 +166,7 @@ fn mapped(m: Mat, segs: &[Seg], how: How) -> (Vec<Seg>, How) {
                 return (outer.chain(ring((a.0 + x, a.1 + y), (b.0 - x, b.1 - y))).collect(), fill(true, false));
             }
             let b4 = around(&segs[..1]);
-            let mut out = vec![Seg::Quad((b4[0], b4[1]), (b4[2], b4[3]), (0.0, 0.0))];
+            let mut out = vec![svg::head((b4[0], b4[1]), (b4[2], b4[3]), (0.0, 0.0))];
             out.extend(ring(*a, *b));
             (out, How::Thin { width: (wide.0 + wide.1) / 2.0 })
         }
@@ -182,15 +182,16 @@ fn mapped(m: Mat, segs: &[Seg], how: How) -> (Vec<Seg>, How) {
             }));
             (out, how)
         }
-        (_, [Seg::Quad(a, b, by), rest @ ..]) if how.headed() => {
+        (_, [Seg::Cubic(a, b, by, _), rest @ ..]) if how.headed() => {
+            let by = at(*by);
             let b4 = transform::bounds(m, [a.0, a.1, b.0, b.1]);
-            let mut out = vec![Seg::Quad((b4[0], b4[1]), (b4[2], b4[3]), at(*by))];
+            let mut out = vec![svg::head((b4[0], b4[1]), (b4[2], b4[3]), (by.0.into(), by.1.into()))];
             out.extend(rest.iter().map(|s| {
                 let mut s = *s;
                 s.each(|p| *p = line(*p));
                 s
             }));
-            let how = turned(m, &out[1..], at(*by), how);
+            let how = turned(m, &out[1..], by, how);
             (out, how)
         }
         _ => {

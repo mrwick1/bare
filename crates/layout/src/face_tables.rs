@@ -264,6 +264,11 @@ impl FaceTables {
         self.upem
     }
 
+    /// `outline::draw` at the axes of the instance.
+    pub fn draw(&self, id: u16, size: f32, sink: &mut dyn crate::outline::PathSink) -> bool {
+        crate::outline::draw(&self.font, id, size, sink)
+    }
+
     /// The scale of FreeType for letters of `size` pixels.
     pub fn scale(&self, size: f32) -> Scale {
         let (fine, upem) = (i64::from(self.fine), i64::from(self.upem) / i64::from(self.fine));

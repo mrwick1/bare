@@ -23,7 +23,6 @@ mod direct;
 pub mod display;
 pub mod effect;
 mod emoji;
-mod glyf;
 pub mod glyphs;
 pub mod gradient;
 #[cfg(test)]
@@ -458,7 +457,8 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 st.rounds.push((r, sh, st.saved.len(), rim));
                 match rim {
                     Rim::Layer(nest) => canvas.nest = nest.layer(sh.r),
-                    _ => canvas.soft.extend(sh.corners(sh.r)),
+                    // Skia keeps the coverage of whole rows: the clip is soft in each raster tile that has a row of a corner.
+                    _ => canvas.soft.extend(sh.corners(sh.r).map(|c| IRect { x0: sh.r.x0, x1: sh.r.x1, ..c })),
                 }
                 for c in sh.corners(r) {
                     if rim.is_clear(c) { canvas.open(c, st.saved) } else { canvas.save(c, st.saved) }
