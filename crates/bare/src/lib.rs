@@ -271,9 +271,10 @@ mod browser_websocket_deflate_tests;
 mod browser_speech_tests;
 #[cfg(test)]
 mod browser_filereader_tests;
-mod browser_blob_collect_tests;
 #[cfg(test)]
 mod browser_cors_tests;
+#[cfg(test)]
+mod browser_blob_collect_tests;
 #[cfg(test)]
 mod browser_fetch_origin_tests;
 #[cfg(test)]
