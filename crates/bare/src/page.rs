@@ -166,6 +166,8 @@ pub struct Page {
     pub force_aria: bool,
     /// The hook of `wake_on_done`: a wake tells the loop that a job ended.
     woken: Option<bare_net::parallel::EndHook>,
+    /// `bare_net::parallel::ends` when the last `tick` began: a wait after the tick ends at once if a job ended since.
+    seen: u64,
     /// A window shows the page: a running animation makes a frame every `MOTION_TICK`. Else a frame shows the animations when one is asked for.
     pub(crate) moving: bool,
     /// Saves the cookies and `localStorage` of the session to a profile (`open_in_with`): in `tick`, and when the page drops.
@@ -404,6 +406,7 @@ impl Page {
             quiet: false,
             force_aria: false,
             woken: None,
+            seen: bare_net::parallel::ends(),
             moving: false,
             saver: None,
             started: bare_net::vclock::instant(),
@@ -723,6 +726,11 @@ impl Page {
         (self.listed, self.built, self.stale) = (false, false, true);
     }
 
+    /// The next frame is made from nothing: the key matches no frame, so `refresh` is not tried.
+    pub(crate) fn relayout(&mut self) {
+        self.key = (0, [0; 8]);
+    }
+
     /// The page changed outside the window events (a driver ran a script): the next frame checks the render key.
     pub fn touched(&mut self) {
         self.stale = true;
@@ -798,6 +806,8 @@ impl Page {
     }
 
     fn frame_pass(&mut self) {
+        // A script changed the faces (`document.fonts.add()`): the text needs a new layout.
+        self.stale |= self.fonts_moved();
         crate::force::frame(self.frame.is_none() || self.stale);
         let window = self.moving;
         if let Some(b) = self.browser() {
@@ -813,7 +823,7 @@ impl Page {
             }
             self.fonts_ready();
             // The version of the face set is part of the key: a face that loaded changes the width of text, so all is laid out again.
-            let doc = self.doc_id() + ((self.fonts.set.version as usize) << 32);
+            let doc = self.doc_id() + ((self.fonts.link.version() as usize) << 32);
             let key = self.browser().map(|b| (doc, b.render_key()));
             if self.frame.is_none() && key.is_some() && key == self.waiting_sheet {
                 return;
@@ -885,8 +895,14 @@ impl Page {
             let target = now.checked_add(cap).map_or(want, |limit| want.min(limit));
             bare_net::vclock::advance_to(bare_net::vclock::ms_of(target).max(bare_net::vclock::now() + 0.001));
         } else {
-            std::thread::sleep(next.map_or(default, |t| t.saturating_duration_since(Instant::now()).min(cap)));
+            self.pause(next.map_or(default, |t| t.saturating_duration_since(Instant::now()).min(cap)));
         }
+    }
+
+    /// Sleep for `span` in real time, or until a job ends after the last `tick` began (`bare_net::parallel::wait_end`). Gives true for an end.
+    pub fn pause(&self, span: Duration) -> bool {
+        let now = Instant::now();
+        bare_net::parallel::wait_end(self.seen, now.checked_add(span).unwrap_or(now + Duration::from_secs(86_400)))
     }
 
     /// Run the tasks that are due now (timers, animation frames, and the `fetch` calls and navigations that they start), as a browser
@@ -895,9 +911,15 @@ impl Page {
     /// A live page (a session) runs one slice of work in a tick, and a reply or a next document that is on its way is queued work: the
     /// tick asks to be called again in 4 ms (1 s when `wake_on_done` was called).
     pub fn tick(&mut self) -> (bool, Option<Instant>) {
+        // Before the look at the work: a job that ends after this point makes the wait that follows return at once.
+        self.seen = bare_net::parallel::ends();
         // A picture that arrived is a change of the page: the next call (a capture waits for the pictures) sees it.
         let (arrived, finished) = self.images_step();
         self.stale |= arrived;
+        // A script waits for the fonts (`document.fonts.ready`): the frame after a change asks for the next faces, and tells it that the text is laid out.
+        if self.fonts.link.owes_frame() {
+            self.frame_now();
+        }
         // A playing video: its newest frame is a change, and the next tick comes at the frame rate.
         let (frame, playing) = self.browser().map_or((false, false), |b| b.media_frames());
         self.stale |= frame;

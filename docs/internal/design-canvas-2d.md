@@ -25,7 +25,7 @@ Files (all verified on main at `ebb46712`):
 - `crates/html/src/dom.rs:557`: `Bitmap = (u32, u32, Pixels)`. `Pixels` is an `Arc` with a `OnceLock` and an optional maker: the
   pixels are made at the first read (`Pixels::lazy`).
 - `crates/bare/src/images.rs`: download and decode of pictures on worker threads. `BUDGET` is 64 MiB of decoded pixels per page.
-- `crates/image`: decoders only (PNG `png`, JPEG `zune-jpeg`, WebP `image-webp`, GIF `gif`) into `0xAARRGGBB`, not premultiplied.
+- `crates/image`: decoders only (PNG `png`, JPEG `jpeg.rs`, WebP `image-webp`, GIF `gif`) into `0xAARRGGBB`, not premultiplied.
 - `crates/paint/src/png.rs`: a PNG writer for page captures (RGB, no alpha, `Compression::Fast`).
 
 What works:
@@ -198,7 +198,7 @@ What the repo has (Cargo.lock, verified):
   RGBA, un-premultiplied. The writer gets a color type argument. No new dep.
 - WebP: `image-webp 0.2.4` has a `WebPEncoder` (lossless only). `image/webp` can use it with no new dep. Lossy WebP is not
   available; the quality argument is ignored, which the standard allows.
-- JPEG: no encoder. `zune-jpeg` only decodes.
+- JPEG: no encoder. `crates/image` only decodes.
 
 What to add for JPEG (owner decision, see open questions):
 

@@ -459,13 +459,14 @@ enum Op {
     Clear,
 }
 
-/// A CSS color as a canvas style: `#hex`, a name, or `rgb()`, `rgba()`, `hsl()`, `hsla()`. `None` for another value (a gradient object).
+/// A CSS color as a canvas style: `#hex`, a name, or a color function. `None` for another value (a gradient object).
 fn style_color(v: &str) -> Option<bare_css::color::Color> {
     use bare_css::tokenizer::Token;
     let mut t = bare_css::tokenizer::tokenize(v.trim());
     let c = match t.next()? {
         Token::Hash { value, .. } => bare_css::color::Color::hex(&value),
         Token::Ident(name) => bare_css::color::Color::named(&name.to_ascii_lowercase()),
+        Token::Function(name) if bare_css::modern_color::starts(&name, t.rest()) => bare_css::modern_color::read(&name, &mut t).map(|e| e.resolve(bare_css::color::Color::BLACK)),
         Token::Function(name) if bare_css::color::is_function(&name) => bare_css::color::parse_function(&name, &mut t),
         _ => None,
     };

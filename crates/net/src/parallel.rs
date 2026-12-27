@@ -194,7 +194,36 @@ pub fn wake() {
     ended();
 }
 
+/// How many times a job ended or `wake` was called, and the lock and condition variable that `wait_end` sleeps on.
+static ENDS: AtomicU64 = AtomicU64::new(0);
+static ENDS_LOCK: Mutex<()> = Mutex::new(());
+static ENDS_WAKE: Condvar = Condvar::new();
+
+/// The count that `wait_end` compares with. Read it before the look that finds the work: an end after it is not lost.
+pub fn ends() -> u64 {
+    ENDS.load(Ordering::SeqCst)
+}
+
+/// Sleep until `until`, or until a job ends or `wake` is called after the count was `seen` (`ends`). Gives false at `until`. A caller that
+/// polls the work of a page uses it as its sleep, so that a reply ends the sleep at once. Any end wakes it, also one of another page:
+/// the caller looks again, and sleeps again.
+pub fn wait_end(seen: u64, until: Instant) -> bool {
+    let mut g = ENDS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while ends() == seen {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        g = ENDS_WAKE.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
+}
+
 fn ended() {
+    // The lock orders the count before the wait of a caller that read the old count: it cannot sleep after this notify.
+    ENDS.fetch_add(1, Ordering::SeqCst);
+    drop(ENDS_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    ENDS_WAKE.notify_all();
     let hooks: Vec<Hook> = ON_END.lock().unwrap().iter().map(|(_, f)| f.clone()).collect();
     for f in hooks {
         f();

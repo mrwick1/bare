@@ -126,6 +126,9 @@ enum Host {
     Window(Remote),
 }
 
+/// The longest rest between two tries of a step when messages keep coming (`Host::sleep`).
+const MAX_REST: Duration = Duration::from_millis(50);
+
 /// A wake of a caller's loop (`Session::wake_on_done`).
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -172,13 +175,30 @@ impl Host {
         if let Host::Window(r) = self { r.work_count() } else { 0 }
     }
 
-    /// Sleep until `until`. In a window, also wake when its loop runs a task of the page after `seen`.
-    fn sleep(&mut self, seen: u64, until: Instant) {
+    /// Sleep until `until`. In a window, also wake when its loop runs a task of the page after `seen`. `last`: what the last try cost.
+    fn sleep(&mut self, seen: u64, until: Instant, last: Duration) {
         match self {
             // A window wakes at the next task or at `until`; with a token it also wakes every 100 ms to look at it.
             Host::Window(r) => r.wait_work(seen, if CANCEL.with(|c| c.borrow().is_some()) { until.min(Instant::now() + Duration::from_millis(100)) } else { until }),
             // On the benchmark clock the page moves the clock to its next event and nothing sleeps (`Page::nap`).
             Host::Local(p) if bare_net::vclock::on() => p.nap(Some(until), Duration::ZERO, Duration::MAX),
+            // A job that ends (a reply, a message) ends the sleep (`Page::pause`); a tick that runs nothing was the end of another page's
+            // job, so the sleep goes on. The next try comes at least 4 times `last` after this one: on a page that gets messages all the
+            // time, the tries take a fifth of the time and not all of it. With a token the sleep is in slices of 20 ms, so that a
+            // cancellation ends it.
+            Host::Local(p) => {
+                let (slice, rest) = (CANCEL.with(|c| c.borrow().is_some()).then_some(Duration::from_millis(20)), Instant::now() + (last * 4).min(MAX_REST));
+                let mut end = until;
+                while !cancelled() {
+                    let left = end.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    if p.pause(slice.map_or(left, |s| left.min(s))) && p.tick().0 {
+                        end = until.min(rest);
+                    }
+                }
+            }
             // The standalone driver has no token: preserve its single sleep instead of adding polling wakeups.
             _ if CANCEL.with(|c| c.borrow().is_none()) => std::thread::sleep(until.saturating_duration_since(Instant::now())),
             // In slices, so that a cancellation ends the sleep (the loop then ends the step).
@@ -1053,10 +1073,11 @@ impl Session {
                     }
                 };
                 // A navigation ends its wait by itself at the limit, with a note and not a failure.
-                if now >= deadline && !navigating {
+                let end = if f.message == FONTS { deadline + bare::fonts::WAIT } else { deadline };
+                if now >= end && !navigating {
                     break Err(Fail { message: format!("{} (time limit {} ms)", f.message, timeout.as_millis()), ..f });
                 }
-                host.sleep(seen, next.min(deadline).min(covered.map_or(deadline, |c| c + COVER_WAIT)));
+                host.sleep(seen, next.min(end).min(covered.map_or(end, |c| c + COVER_WAIT)), d);
                 waited += real.elapsed();
             }
         }
@@ -1245,6 +1266,10 @@ fn thread_cpu_ns() -> u64 {
     std::fs::read_to_string("/proc/thread-self/schedstat").ok().and_then(|s| s.split(' ').next()?.parse().ok()).unwrap_or(0)
 }
 
+/// The failure of a `shot` that waits for web fonts. A page that never rests asks for them at the first layout, which can be the end of the
+/// step. So this wait can go past the limit of the step, by `bare::fonts::WAIT` at most: `Page::fonts_pending` ends it.
+const FONTS: &str = "fonts are loading";
+
 /// How long an action waits for a cover to go (a spinner, a backdrop that fades) before it fails as `covered`. A cover that stays (a cookie
 /// banner) is for the caller to close, so it must not cost the whole time limit.
 const COVER_WAIT: Duration = Duration::from_secs(1);
@@ -1278,7 +1303,7 @@ fn crop(c: Canvas<'static>, b: (f32, f32, f32, f32)) -> Canvas<'static> {
     for y in y0..y1 {
         out.extend_from_slice(&src[(y * w + x0) as usize..(y * w + x1) as usize]);
     }
-    Canvas { width: (x1 - x0) as u32, height: (y1 - y0) as u32, pixels: bare_paint::canvas::Pixels::Own(out) }
+    Canvas { width: (x1 - x0) as u32, height: (y1 - y0) as u32, pixels: bare_paint::canvas::Pixels::Own(out), by: (0.0, 0.0) }
 }
 
 fn save(c: &Canvas, dir: &std::path::Path, name: &str) -> String {
@@ -1766,7 +1791,7 @@ fn attempt(p: &mut Page, m: &mut Memo, a: &Action, out: Option<&PathBuf>, red: &
                     return Err(Try::Again(fail("shot", "pictures are loading")));
                 }
                 if p.fonts_pending() {
-                    return Err(Try::Again(fail("shot", "fonts are loading")));
+                    return Err(Try::Again(fail("shot", FONTS)));
                 }
                 if !shown(p, red) {
                     return Ok(Some("withheld: a secret is on the page".into()));

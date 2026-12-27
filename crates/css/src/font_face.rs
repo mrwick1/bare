@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub enum Source {
     /// `url()`. The text is as written: the loader makes it absolute against the address of the sheet. `format` and `tech` are in lowercase.
     Url { url: Box<str>, format: Option<Box<str>>, tech: Option<Box<str>> },
-    /// `local()`. No system font is read, so this source never works.
+    /// `local()`: the full name or the PostScript name of an installed font.
     Local(Box<str>),
 }
 
@@ -64,36 +64,87 @@ const TECH: [&str; 11] = ["features-opentype", "features-aat", "features-graphit
 
 /// The face of a rule, if it has one. `sheet` is the place of its sheet.
 pub fn parse(decls: &[Declaration<'_>], sheet: u32) -> Option<FontFace> {
-    let mut f = FontFace { family: "".into(), style: Style::Normal, weight: (400.0, 400.0), stretch: (100.0, 100.0), ranges: Box::new([(0, 0x10FFFF)]), display: Display::Auto, ascent: None, descent: None, line_gap: None, size_adjust: 100.0, sources: Box::new([]), sheet };
+    let mut f = blank();
+    f.sheet = sheet;
     let (mut family, mut src) = (false, false);
     for d in decls.iter().filter(|d| !d.important) {
-        let v = d.value;
-        match &*d.name {
-            "font-family" => {
-                if let Some(n) = one_name(v) {
-                    f.family = n;
-                    family = true;
-                }
+        if set(&mut f, &d.name, d.value) {
+            match &*d.name {
+                "font-family" => family = true,
+                "src" => src = true,
+                _ => {}
             }
-            "src" => {
-                if let Some(s) = sources(v) {
-                    f.sources = s;
-                    src = true;
-                }
-            }
-            "font-weight" => f.weight = weight(v).unwrap_or(f.weight),
-            "font-style" => f.style = style(v).unwrap_or(f.style),
-            "font-stretch" | "font-width" => f.stretch = stretch(v).unwrap_or(f.stretch),
-            "unicode-range" => f.ranges = unicode_range(v).unwrap_or(f.ranges),
-            "font-display" => f.display = display(v).unwrap_or(f.display),
-            "ascent-override" => f.ascent = over(v).unwrap_or(f.ascent),
-            "descent-override" => f.descent = over(v).unwrap_or(f.descent),
-            "line-gap-override" => f.line_gap = over(v).unwrap_or(f.line_gap),
-            "size-adjust" => f.size_adjust = percent(v).unwrap_or(f.size_adjust),
-            _ => {}
         }
     }
     (family && src).then_some(f)
+}
+
+/// A face with the starting value of each descriptor, no family and no source.
+pub fn blank() -> FontFace {
+    FontFace { family: "".into(), style: Style::Normal, weight: (400.0, 400.0), stretch: (100.0, 100.0), ranges: Box::new([(0, 0x10FFFF)]), display: Display::Auto, ascent: None, descent: None, line_gap: None, size_adjust: 100.0, sources: Box::new([]), sheet: 0 }
+}
+
+/// Set one descriptor from its text: a rule does it for each declaration, and a script does it with the constructor and the setters of
+/// `FontFace`. Gives false, and changes nothing, when the name is not a descriptor of the face or the value is not good.
+pub fn set(f: &mut FontFace, name: &str, v: &str) -> bool {
+    match name {
+        "font-family" => one_name(v).map(|n| f.family = n).is_some(),
+        "src" => sources(v).map(|s| f.sources = s).is_some(),
+        "font-weight" => weight(v).map(|x| f.weight = x).is_some(),
+        "font-style" => style(v).map(|x| f.style = x).is_some(),
+        "font-stretch" | "font-width" => stretch(v).map(|x| f.stretch = x).is_some(),
+        "unicode-range" => unicode_range(v).map(|x| f.ranges = x).is_some(),
+        "font-display" => display(v).map(|x| f.display = x).is_some(),
+        "ascent-override" => over(v).map(|x| f.ascent = x).is_some(),
+        "descent-override" => over(v).map(|x| f.descent = x).is_some(),
+        "line-gap-override" => over(v).map(|x| f.line_gap = x).is_some(),
+        "size-adjust" => percent(v).map(|x| f.size_adjust = x).is_some(),
+        _ => false,
+    }
+}
+
+/// The family name that a script gives to `new FontFace(family, ...)`: Chrome does not check it. A name that is not good in a rule (a generic
+/// word, an empty one, a list) is used as the text.
+pub fn script_family(v: &str) -> Arc<str> {
+    one_name(v).unwrap_or_else(|| v.trim().trim_matches(['"', '\'']).into())
+}
+
+/// Do the values of `font-variant`, `font-feature-settings` or `font-variation-settings` parse? A face keeps their text and does not read them yet.
+pub fn extra_ok(name: &str, v: &str) -> bool {
+    let t = words(v);
+    let tag = |t: &Token| matches!(t, Token::String(s) if s.len() == 4 && s.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+    let normal = matches!(&t[..], [Token::Ident(w)] if w.eq_ignore_ascii_case("normal"));
+    match name {
+        "variant" => !t.is_empty() && t.iter().all(|t| matches!(t, Token::Ident(_) | Token::Function(_) | Token::CloseParen | Token::Comma | Token::Number { .. })),
+        "featureSettings" => normal || (!t.is_empty() && t.split(|t| matches!(t, Token::Comma)).all(|g| matches!(g, [a] | [a, Token::Ident(_) | Token::Number { .. }] if tag(a)))),
+        "variationSettings" => normal || (!t.is_empty() && t.split(|t| matches!(t, Token::Comma)).all(|g| matches!(g, [a, Token::Number { .. }] if tag(a)))),
+        _ => false,
+    }
+}
+
+/// The text of a descriptor as the getter of `FontFace` gives it (`weight`, `style`, `stretch`, `unicodeRange`, `display`, `ascentOverride`,
+/// `descentOverride`, `lineGapOverride`, `sizeAdjust`). Chrome keeps the written words (`bold`); this gives the value (`700`).
+pub fn describe(f: &FontFace, name: &str) -> String {
+    let num = |x: f32| format!("{x}");
+    let pair = |(a, b): (f32, f32), one: &dyn Fn(f32) -> String| if a == b { one(a) } else { format!("{} {}", one(a), one(b)) };
+    let over = |o: Option<f32>| o.map_or("normal".into(), |p| format!("{}%", num(p)));
+    match name {
+        "weight" => if f.weight == (400.0, 400.0) { "normal".into() } else { pair(f.weight, &num) },
+        "stretch" | "width" => if f.stretch == (100.0, 100.0) { "normal".into() } else { pair(f.stretch, &|p| format!("{}%", num(p))) },
+        "style" => match f.style {
+            Style::Normal => "normal".into(),
+            Style::Italic => "italic".into(),
+            Style::Oblique(a, b) if (a, b) == (14.0, 14.0) => "oblique".into(),
+            Style::Oblique(a, b) => format!("oblique {}", pair((a, b), &|d| format!("{}deg", num(d)))),
+        },
+        "unicodeRange" => f.ranges.iter().map(|&(a, b)| if a == b { format!("U+{a:X}") } else { format!("U+{a:X}-{b:X}") }).collect::<Vec<_>>().join(", "),
+        "display" => format!("{:?}", f.display).to_ascii_lowercase(),
+        "ascentOverride" => over(f.ascent),
+        "descentOverride" => over(f.descent),
+        "lineGapOverride" => over(f.line_gap),
+        "sizeAdjust" => format!("{}%", num(f.size_adjust)),
+        _ => String::new(),
+    }
 }
 
 /// The tokens of `v` with no white space.
