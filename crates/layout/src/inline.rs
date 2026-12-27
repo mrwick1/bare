@@ -359,8 +359,12 @@ struct Breaker<'c, 'a, const WRAPS: bool> {
     strut: (f32, f32),
     /// Quirks mode: the lines have no strut. Only what is on a line gives it a height.
     quirks: bool,
-    /// Text has to say how far it reaches (`reach_text`).
-    texts: bool,
+    /// Quirks mode: the last text that gave this line its height, the last text that is in no inline box with its reach, the reach of the block,
+    /// and the last inline box with its reach.
+    told: Option<NodeId>,
+    text: (Option<NodeId>, (f32, f32)),
+    base: Option<(f32, f32)>,
+    read: (Option<NodeId>, (f32, f32)),
     /// How far the line reached before the space at its end.
     before_space: (f32, f32),
     /// The top of the line, from the top of the first line.
@@ -577,7 +581,10 @@ fn lines_with<const WRAPS: bool>(cx: &mut Cx, block: NodeId, first: NodeId, last
         place: (0.0, NONE),
         strut,
         quirks,
-        texts: quirks || tree.contents || tree.split,
+        told: None,
+        text: (None, EMPTY),
+        base: None,
+        read: (None, EMPTY),
         before_space: EMPTY,
         y: 0.0,
         any: false,
@@ -1032,7 +1039,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             self.line.push(Item::Text { node, start, end, x: self.x, w });
             if self.quirks {
                 self.before_space = (self.above, self.below);
-                self.reach_quirk(node, false);
+                self.reach_letters(node);
             }
         }
         self.trail = Some((self.line.len() - 1, start, w));
@@ -1077,6 +1084,14 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
     fn open_box(&mut self, node: NodeId, x: f32) {
         let info = inline_box(self.cx, node, self.width);
         let al = if info.raised { align(self.cx, node, info.above, info.below) } else { Align::Shift(0.0) };
+        if self.quirks {
+            // Its text asks for this next. A culled box reaches as far as its parent.
+            if !info.culled {
+                self.read = (Some(node), (info.above, info.below));
+            } else if let Some(base) = self.base && self.cx.tree.box_parent(node) == Some(self.block) {
+                self.read = (Some(node), base);
+            }
+        }
         // In quirks mode only a box with an edge has a height of its own.
         let info = if self.quirks && info.edges == (0.0, 0.0) && info.margins == (0.0, 0.0) { Inline { above: EMPTY.0, below: EMPTY.1, ..info } } else { info };
         let (shift, root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root));
@@ -1126,6 +1141,22 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         }
     }
 
+    /// Quirks mode: the text `node` is on the line. Only its first word tells.
+    #[inline]
+    fn reach_letters(&mut self, node: NodeId) {
+        if self.told != Some(node) {
+            self.told = Some(node);
+            if self.text.0 == Some(node) {
+                (self.above, self.below) = (self.above.max(self.text.1.0), self.below.max(self.text.1.1));
+                return;
+            }
+            self.reach_quirk(node, false);
+            if let Some(base) = self.base && self.cx.tree.box_parent(node) == Some(self.block) {
+                self.text = (Some(node), base);
+            }
+        }
+    }
+
     /// Quirks mode: the text or the `<br>` `node` gives the line the height of the box that it is in. `end`: a `<br>` or a newline, which counts
     /// only on a line with nothing else.
     #[cold]
@@ -1136,7 +1167,14 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             return;
         }
         let Some(parent) = tree.box_parent(node) else { return };
-        let (above, below) = reach(self.cx, parent);
+        let (above, below) = if self.read.0 == Some(parent) {
+            self.read.1
+        } else if parent == self.block {
+            *self.base.get_or_insert_with(|| reach(self.cx, parent))
+        } else {
+            self.read = (Some(parent), reach(self.cx, parent));
+            self.read.1
+        };
         let (shift, root) = self.open.last().map_or((0.0, NONE), |o| (o.shift, o.root));
         self.reach_in(root, above, below, shift, true);
     }
@@ -1362,10 +1400,10 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             }
             if let Item::Text { node, start, end, .. } = item {
                 self.mark();
-                if self.texts {
-                    if self.quirks {
-                        self.reach_quirk(node, start == end);
-                    }
+                if self.quirks {
+                    if start == end { self.reach_quirk(node, true) } else { self.reach_letters(node) }
+                }
+                if self.cx.tree.contents || self.cx.tree.split {
                     self.reach_text(node, start);
                 }
             }
@@ -1488,6 +1526,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         }
         self.aligned.clear();
         self.place = (0.0, NONE);
+        self.told = None;
         if self.rooted == 0 {
             let (a, b) = self.open.last().map_or(self.strut, |o| (o.above, o.below));
             self.above = self.strut.0.max(a);
