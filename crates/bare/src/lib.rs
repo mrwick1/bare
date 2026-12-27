@@ -182,6 +182,8 @@ mod browser_controls_tests;
 #[cfg(test)]
 mod browser_click_layout_tests;
 #[cfg(test)]
+mod browser_layout_damage_tests;
+#[cfg(test)]
 mod browser_css_five_tests;
 #[cfg(test)]
 mod browser_idtab_tests;
@@ -703,6 +705,8 @@ mod browser_computed_line_clamp_tests;
 mod browser_rects_turn_tests;
 #[cfg(test)]
 mod browser_rects_warp_tests;
+#[cfg(test)]
+mod browser_rects_index_tests;
 #[cfg(test)]
 mod browser_computed_transform_origin_tests;
 #[cfg(test)]
