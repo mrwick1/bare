@@ -53,7 +53,8 @@ The workers of a client are shared by all its forks (`parallel.rs`). A worker is
 
 - Written to disk: only what `disk_allowed` and the existing rules allow. A public or immutable GET, with no caller header, no cookie sent and no `Set-Cookie`, no `Vary` other than the encoding. This did not change.
 - A reply is never read for a request that has a cookie line (`lookup`), so a profile with a login never gets a shared reply for a credentialed request.
-- New: all profiles of a user share one cache folder, across processes and across time. Before, the memory cache of `Host` was shared by all sessions of one process only. A page of profile A can now learn, by timing a cross-origin fetch of a public URL, that profile B (or an earlier process) loaded it. The cache is not partitioned by the top-level site. This is the same exposure that `bare --window` has since 2026-11-22. Chrome partitions its cache by site. Not done here (hypothesis: the effect is small for agent use; a partition key is a separate change).
+- All profiles of a user share one cache folder, across processes and across time. To stop a page from learning by timing that another site loaded a URL, the disk key now has the site of the page (`Client::set_site`, the top-level site for a frame). Chrome partitions its cache in the same way. `bare --run` and `bare --window` get the same key. Old entries stay unread until the eviction removes them. The cost: a font or a library of a shared CDN is fetched once for each site that uses it.
+- Two profiles that open the same site still share its public replies.
 - New: the CRL files go to `<cache>/crl` for a process that has a disk session. Public data, named by a hash of the CRL address (one per issuer, not per site).
 - A memory session reads what the disk session of its own process put in the shared memory cache (this was true before). It never reads or writes the disk itself.
 
@@ -65,7 +66,7 @@ A request with `cache: no-store` or a reload goes through the same decision as f
 
 ## Measurements
 
-archMachine, 16 cores, load average 18 (other agents build at the same time), Linux, release builds with symbols. Base: origin/main `36c58101` built the same way (`bare-mcp-main`). Change: this branch. A local Python server serves a page of N assets (one style sheet, scripts, and images of 70 bytes) with a pause on each reply. Each run starts a new empty cache and data folder, then runs three processes in a row. Each process starts `bare-mcp`, calls `open`, waits 0.3 s and closes stdin. 5 runs per cell, median and (min–max) of the `open` call in ms. "Requests" is the number that the server saw in the second process. `public, max-age=31536000, immutable` replies unless noted.
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds (load average 18). Release builds with symbols. Base: origin/main `36c58101` built the same way (`bare-mcp-main`). Change: this branch. A local Python server serves a page of N assets (one style sheet, scripts, and images of 70 bytes) with a pause on each reply. Each run starts a new empty cache and data folder, then runs three processes in a row. Each process starts `bare-mcp`, calls `open`, waits 0.3 s and closes stdin. 5 runs per cell, median and (min–max) of the `open` call in ms. "Requests" is the number that the server saw in the second process. `public, max-age=31536000, immutable` replies unless noted.
 
 | Assets, ms per reply | First visit, base | First visit, change | Second visit, base | Second visit, change | Requests 2nd, base → change |
 | --- | --- | --- | --- | --- | --- |

@@ -41,3 +41,24 @@ fn a_fork_with_memory_only_does_not_write_through_a_shared_worker() {
     assert_eq!(scan(&dir).unwrap().1.len(), 1);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Two pages of one site share a reply on disk. A page of another site asks the server.
+#[test]
+fn a_reply_on_disk_is_for_the_pages_of_one_site() {
+    let mut suffix = [0; 16];
+    bare_os::random::fill(&mut suffix).unwrap();
+    let dir = std::env::temp_dir().join(format!("bare-http-site-{:032x}", u128::from_ne_bytes(suffix)));
+    fs::create_dir(&dir).unwrap();
+    let url = once("lib.js");
+    // Each client has its own memory cache. The writes are on disk when the client drops.
+    let get = |site: &str| {
+        let mut c = Client::new().with_disk_cache(Some(dir.clone()));
+        c.set_site(Some(site.to_string()));
+        c.get(&url).map(|r| r.body.len()).ok()
+    };
+    assert_eq!(get("a.example"), Some(2));
+    // The server gave its only reply: this one comes from the disk.
+    assert_eq!(get("a.example"), Some(2));
+    assert_eq!(get("b.example"), None);
+    fs::remove_dir_all(&dir).unwrap();
+}

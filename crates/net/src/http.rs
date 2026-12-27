@@ -135,8 +135,13 @@ fn cache_key(url: &Url) -> CacheKey {
     (url.scheme, url.host.clone(), url.port, url.path.clone())
 }
 
-fn disk_key((scheme, host, port, path): &CacheKey) -> String {
-    format!("GET {scheme}://[{host}]:{port}{path}\n{}", accept_encoding(*scheme, host).unwrap_or(""))
+/// The disk key has the site of the page: a page of one site cannot learn from the time of a request that another site loaded the same URL.
+fn disk_key((scheme, host, port, path): &CacheKey, site: Option<&str>) -> String {
+    let encoding = accept_encoding(*scheme, host).unwrap_or("");
+    match site {
+        Some(site) => format!("GET {scheme}://[{host}]:{port}{path}\n{encoding}\n{site}"),
+        None => format!("GET {scheme}://[{host}]:{port}{path}\n{encoding}"),
+    }
 }
 
 enum Lookup {
@@ -862,7 +867,7 @@ impl Client {
         drop(cache);
         let Some((response, remaining)) = disk
             .filter(|_| self.cookie_line(url, plan).is_none())
-            .and_then(|disk| disk.get(&disk_key(&key)))
+            .and_then(|disk| disk.get(&disk_key(&key, self.site.as_deref())))
         else { return (Some(key), Lookup::Miss) };
         let mut cache = self.cache.lock().unwrap();
         let found = if let Some(cached) = cache.map.get(&key) {
@@ -884,7 +889,7 @@ impl Client {
 
     fn store(&self, key: CacheKey, response: Arc<Response>, fresh_for: Duration, anonymous: bool) {
         let owner = self.owner_of(&response);
-        let disk = self.disk().filter(|_| anonymous).map(|disk| (disk, disk_key(&key)));
+        let disk = self.disk().filter(|_| anonymous).map(|disk| (disk, disk_key(&key, self.site.as_deref())));
         let mut cache = self.cache.lock().unwrap();
         cache.put(key, response.clone(), fresh_for, owner);
         if let Some((disk, key)) = disk {
@@ -904,9 +909,9 @@ impl Client {
         let keep = freshness(&stored).is_some() && vary_ok(&stored);
         if let Some(disk) = self.disk() {
             if anonymous && keep && cached.owner == 0 && disk_allowed(&stored) {
-                disk.put(disk_key(key), stored.clone(), cached.fresh_for);
+                disk.put(disk_key(key, self.site.as_deref()), stored.clone(), cached.fresh_for);
             } else {
-                disk.forget(&disk_key(key));
+                disk.forget(&disk_key(key, self.site.as_deref()));
             }
         }
         if !keep {
@@ -919,7 +924,7 @@ impl Client {
         let mut cache = self.cache.lock().unwrap();
         cache.forget(key);
         if let Some(disk) = self.disk() {
-            disk.forget(&disk_key(key));
+            disk.forget(&disk_key(key, self.site.as_deref()));
         }
     }
 
