@@ -263,8 +263,12 @@ pub fn is_turn(m: Mat) -> bool {
     (straight && (a, d) != (1.0, 1.0)) || across
 }
 
-/// `m` with its move in whole pixels for a turn or a flip, so that each pixel goes to a pixel.
-pub fn snap(mut m: Mat) -> Mat {
+/// The matrix `m` of a box that has moved by (`x`, `y`) since. The move is in whole pixels for a turn or a flip, so that each pixel goes to a pixel.
+pub fn carried(mut m: Mat, x: f32, y: f32) -> Mat {
+    if (x, y) != (0.0, 0.0) {
+        let to = |x, y| [1.0, 0.0, 0.0, 1.0, x, y, 0.0, 0.0, 1.0];
+        m = mul_mat(&to(x, y), &mul_mat(&m, &to(-x, -y)));
+    }
     if is_turn(m) {
         (m[4], m[5]) = (m[4].round(), m[5].round());
     }

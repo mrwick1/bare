@@ -31,7 +31,7 @@ pub(crate) fn picture(font: &FontRef, id: u16, size: f32, dx: f32) -> Option<Pic
     }
     let level = if k < 1.0 { -k.log2() as u32 } else { 0 };
     let (src, (lw, lh)) = resize::halved(&src, (w, h), level);
-    let axis = |level: u32, whole: u32, from: f32, n: usize| Axis::placed(level, f64::from(level) / f64::from(whole) / f64::from(k), f64::from(from), n);
+    let axis = |level: u32, whole: u32, from: f32, n: usize| Axis::placed(level, 1.0 / k * (level as f32 / whole as f32), from, n);
     let (ax, ay) = (axis(lw, w, x - left, dw), axis(lh, h, y - top, dh));
     let mut px = Vec::with_capacity(dw * dh);
     let inside = |i: usize, from: f32, side: u32| (0.0..side as f32 * k).contains(&(i as f32 + 0.5 - from));

@@ -1127,7 +1127,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             *pw += w;
         } else {
             self.mark();
-            self.x = font::lu_up(self.x);
+            self.x = self.grid(self.x);
             self.line.push(Item::Text { node, start, end, x: self.x, w });
             if self.quirks {
                 self.before_space = (self.above, self.below);
@@ -1461,10 +1461,13 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
                 *pw += w;
                 continue;
             }
-            if let Item::Text { x, .. } | Item::Open { x, .. } | Item::Close { x, .. } = item {
-                dx = font::lu_up(x + dx) - x;
-            } else if let Item::Atomic(ref a) = item {
-                dx = font::lu_up(a.x + dx) - a.x;
+            let x = match item {
+                Item::Text { x, .. } | Item::Open { x, .. } | Item::Close { x, .. } => Some(x),
+                Item::Atomic(ref a) => Some(a.x),
+                _ => None,
+            };
+            if let Some(x) = x {
+                dx = self.grid(x + dx) - x;
             }
             item.shift(dx);
             match item {
@@ -1557,6 +1560,32 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         }
     }
 
+    /// `at` on the 1/64 px grid, where the last thing on the line ends.
+    #[inline(always)]
+    fn grid(&self, at: f32) -> f32 {
+        if crate::web::any() { self.web_grid(at) } else { font::lu_up(at) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn web_grid(&self, at: f32) -> f32 {
+        match self.line.last() {
+            Some(&Item::Text { node, start, end, x, w }) if (x + w - at).abs() < 0.01 => text::end_of(&self.cx.tree, node, (start, end), x, w),
+            _ => font::lu_up(at),
+        }
+    }
+
+    /// The end of the text item `i` of the line on the grid, with the space from the byte `space` on, `gap` wide, and without it. When no box and
+    /// nothing else ends after the space, nobody asks for the first.
+    #[cold]
+    #[inline(never)]
+    fn web_trail(&self, i: usize, space: u32, gap: f32) -> (f32, f32) {
+        let Item::Text { node, start, end, x, w } = self.line[i] else { unreachable!("the item is text") };
+        let to = |end, w| text::end_of(&self.cx.tree, node, (start, end), x, w);
+        let edge = to(space, w - gap);
+        (if self.segments.is_empty() && self.x == x + w { edge } else { to(end, w) }, edge)
+    }
+
     /// The width of the space at the end of the unit that waits, when it goes at the end of a line (`glued`).
     #[cold]
     fn glue(&self) -> f32 {
@@ -1568,6 +1597,7 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
 
     /// The line is done: find its height and baseline, write its fragments, and start the next line.
     fn finish(&mut self) {
+        let web = crate::web::any();
         if let (Some((node, start, end, w)), None) = (self.glued, self.trail)
             && let Some(i) = self.line.iter().rposition(|i| matches!(i, Item::Text { .. } | Item::Atomic(_)))
             && matches!(self.line[i], Item::Text { node: n, end: e, .. } if n == node && e == end)
@@ -1582,13 +1612,14 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             if self.quirks && matches!(self.line.get(i), Some(Item::Text { start: s, .. }) if *s == start) {
                 (self.above, self.below) = self.before_space;
             }
+            let ends = if web { Some(self.web_trail(i, start, w)) } else { None };
             let Some(Item::Text { end, w: tw, x, .. }) = self.line.get_mut(i) else { unreachable!("the item is text") };
             *end = start;
             *tw -= w;
             let x0 = *x + *tw;
-            let edge = font::lu_up(x0);
+            let edge = ends.map_or_else(|| font::lu_up(x0), |e| e.1);
             // The boxes that end after the space end before it, by as much as the text is shorter now.
-            let by = font::lu_up(x0 + w) - edge;
+            let by = ends.map_or_else(|| font::lu_up(x0 + w), |e| e.0) - edge;
             for seg in &mut self.segments {
                 if seg.3 >= x0 + w - FIT {
                     seg.3 -= by;
@@ -1597,10 +1628,10 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
             // The space is the last thing on the line, or edges of boxes come after it.
             self.x = if self.x == x0 + w { edge } else { self.x - by };
         } else {
-            self.x = font::lu_up(self.x);
+            self.x = if web { self.web_grid(self.x) } else { font::lu_up(self.x) };
         }
         if self.content {
-            if crate::web::any() {
+            if web {
                 self.reach_fonts();
             }
             self.write();

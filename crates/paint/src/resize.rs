@@ -85,11 +85,14 @@ impl Axis {
         }).collect())
     }
 
-    /// The `n` pixels of a place that starts `from` pixels after its first pixel, in a picture of `s`: `k` pixels of the picture for one.
-    pub fn placed(s: u32, k: f64, from: f64, n: usize) -> Axis {
+    /// The `n` pixels of a place that starts `from` pixels after its first pixel, in a picture of `s`: `k` pixels of the picture for one. The
+    /// rounding is the one of Skia: a start in 32 bits and equal steps.
+    pub fn placed(s: u32, k: f32, from: f32, n: usize) -> Axis {
         let max = i64::from(s) - 1;
-        Axis((0..n).map(|i| {
-            let f = (((i as f64 + 0.5 - from) * k * 65536.0).floor() as i64) - 0x8000;
+        let fixed = |v: f32| (f64::from(v) * 4_294_967_296.0) as i64;
+        let (start, step) = (fixed(0.5 * k - from * k) - (1 << 31), fixed(k));
+        Axis((0..n as i64).map(|i| {
+            let f = (start + step * i) >> 16;
             ((f >> 16).clamp(0, max) as u32, ((f >> 16) + 1).clamp(0, max) as u32, (f >> 12 & 15) as u64)
         }).collect())
     }

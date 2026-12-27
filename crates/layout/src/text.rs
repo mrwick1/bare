@@ -674,6 +674,17 @@ fn one(c: char, ws: WhiteSpace, transform: Transform, word_start: bool) -> Optio
     }
 }
 
+/// The end of the text `start..end` of `node` on the 1/64 px grid: it starts at `x`, and its words are `w` wide (`web::run_end`).
+#[cold]
+pub(crate) fn end_of(tree: &crate::boxes::Tree, node: bare_html::dom::NodeId, (start, end): (u32, u32), x: f32, w: f32) -> f32 {
+    let style = tree.style(node);
+    let (m, transform) = (Metrics::of(style), Transform::of(style));
+    let (Some(chain), Transform::None | Transform::Upper | Transform::Lower, false) = (m.face.chain(), transform, tree.split || font::spacing(tree.styles.spaced(), style) != (0.0, 0.0)) else { return font::lu_up(x + w) };
+    let bare_html::dom::NodeData::Text(span) = *tree.doc.data(node) else { return font::lu_up(x + w) };
+    let raw = &tree.doc.text(span)[start as usize..end as usize];
+    crate::web::run_end(chain, m.size, x, w, raw, || shown(raw, WhiteSpace::of(style), transform, false).into())
+}
+
 /// Apply `text-transform` to a piece of text, for paint. Collapsed spaces become one space. `word_start`: the text starts
 /// a new word (for `capitalize`).
 pub fn shown(text: &str, ws: WhiteSpace, transform: Transform, mut word_start: bool) -> String {

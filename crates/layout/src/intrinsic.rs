@@ -181,10 +181,10 @@ pub(crate) fn lines(cx: &mut Cx, first: NodeId, last: NodeId) -> (f32, f32) {
     if tree.styles.wrapping() && Events::new(&tree, first, last).any(|event| match event {
         Event::Text(node) => { let style = tree.style(node); Wrap::of(style, WhiteSpace::of(style)).min_content() }
         _ => false,
-    }) { lines_with::<true>(cx, first, last) } else { lines_with::<false>(cx, first, last) }
+    }) { lines_with::<true, true>(cx, first, last) } else if crate::web::any() { lines_with::<false, true>(cx, first, last) } else { lines_with::<false, false>(cx, first, last) }
 }
 
-fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (f32, f32) {
+fn lines_with<const BREAKS: bool, const WEB: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (f32, f32) {
     let tree = cx.tree;
     let (mut min, mut max) = (0.0f32, 0.0f32);
     // `tail`: the space at the end of `unit`, when it collapses and does not wrap. It goes at the end of a line, as `hang` does.
@@ -247,7 +247,29 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 }
                 opened = 0.0;
                 tied = !ws.wrap;
+                // With web fonts: where the text of the line and of the unit start (the byte and the place), and where they end, without and
+                // with the space at the end.
+                let web = WEB && crate::web::any() && m.face.chain().is_some();
+                let (mut lead, mut word, mut ends) = (Some((u32::MAX, line)), Some((u32::MAX, unit)), (0, 0));
                 for piece in text::pieces(text, ws, transform, m.face, &mut flow) {
+                    if web {
+                        let place = |at: &mut Option<(u32, f32)>, start: u32| if let Some(a) = at && a.0 == u32::MAX { a.0 = start };
+                        match piece {
+                            Piece::Word { start, end, .. } | Piece::Part { start, end, .. } => {
+                                place(&mut lead, start);
+                                place(&mut word, start);
+                                ends = (end, end);
+                                if let Piece::Part { .. } = piece { word = Some((u32::MAX, 0.0)) }
+                            }
+                            Piece::Space { start, end, .. } => {
+                                place(&mut lead, start);
+                                if ws.wrap { word = Some((u32::MAX, 0.0)) } else { place(&mut word, start) }
+                                ends = (start, end);
+                            }
+                            Piece::Tab { .. } => (lead, word) = (None, None),
+                            Piece::Newline { .. } => (lead, word) = (Some((u32::MAX, 0.0)), Some((u32::MAX, 0.0))),
+                        }
+                    }
                     match piece {
                         Piece::Word { start, end, width } | Piece::Part { start, end, width } => {
                             let w = px(width) + if spaced { font::extra(&text[start as usize..end as usize], sp) } else { 0.0 };
@@ -305,10 +327,14 @@ fn lines_with<const BREAKS: bool>(cx: &mut Cx, first: NodeId, last: NodeId) -> (
                 if spaced { joint.cut() } else { joint.after(text, &m, ws, transform, &flow) }
                 loose = (unit, line);
                 // Text ends on the 1/64 px grid.
-                (unit, line) = (font::lu_up(unit), font::lu_up(line));
+                let end = |from: Option<(u32, f32)>, to: u32, px: f32| match from {
+                    Some((start, x)) if web && start < to => text::end_of(&tree, node, (start, to), x, px - x),
+                    _ => font::lu_up(px),
+                };
+                (unit, line) = (end(word, ends.1, unit), end(lead, ends.1, line));
                 // Without the space at its end, the text ends on the grid too.
-                if hang != 0.0 { hang = line - font::lu_up(loose.1 - hang); }
-                if tail != 0.0 { tail = unit - font::lu_up(loose.0 - tail); }
+                if hang != 0.0 { hang = line - end(lead, ends.0, loose.1 - hang); }
+                if tail != 0.0 { tail = unit - end(word, ends.0, loose.0 - tail); }
             }
             Event::Open(node) | Event::Close(node) => {
                 let style = tree.style(node);
