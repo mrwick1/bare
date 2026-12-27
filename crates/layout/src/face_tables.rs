@@ -74,6 +74,8 @@ pub struct FaceTables {
     rows: Mutex<Rows>,
     /// One plan for each script and direction, made on the first word of the script.
     plans: Mutex<Vec<(Script, Direction, Arc<ShapePlan>)>>,
+    /// The common ligatures are off (`letter-spacing` is not 0, as in Chrome). Every word is shaped.
+    plain: bool,
 }
 
 #[derive(Default)]
@@ -126,6 +128,12 @@ impl FaceTables {
     /// Reads a font at the given coordinates. The table path is off (every word is shaped) for a face that loses too many letters
     /// to the analysis, and for a face with `FeatureVariations`.
     pub fn new(bytes: Arc<[u8]>, coords: Coords) -> Result<FaceTables, FontError> {
+        FaceTables::new_with(bytes, coords, false)
+    }
+
+    /// `new`, with the common ligatures off when `plain` is true. Chrome turns them off for text with `letter-spacing`. Every word of
+    /// such an instance is shaped, as the table path knows no ligature rule that is off.
+    pub fn new_with(bytes: Arc<[u8]>, coords: Coords, plain: bool) -> Result<FaceTables, FontError> {
         static NEXT_ID: AtomicU32 = AtomicU32::new(0);
         let tables = ttf_parser::Face::parse(&bytes, 0).map_err(|_| FontError("not a TrueType or OpenType file"))?;
         if tables.tables().cmap.is_none() || tables.tables().hmtx.is_none() {
@@ -145,7 +153,7 @@ impl FaceTables {
         let shaper = ShaperFont::new(&font);
         let advance = |g: ttf_parser::GlyphId| shaper.glyph_h_advance(harfrust::GlyphId::new(g.0 as u32)).clamp(0, u16::MAX as i32);
         let space_adv = tables.glyph_index(' ').map_or(0, advance);
-        let table = analysis.dropped_letters <= MAX_DROPPED_LETTERS && !analysis.varies;
+        let table = !plain && analysis.dropped_letters <= MAX_DROPPED_LETTERS && !analysis.varies;
         let all: Vec<char> = analysis.set.iter().map(|e| e.0).collect();
         let set = if table { analysis.set } else { Vec::new() };
         let mut ascii = [0u16; 128];
@@ -175,6 +183,7 @@ impl FaceTables {
             forb: forb.into(),
             rows: Mutex::new(vec![None; set.len()].into()),
             plans: Mutex::new(Vec::new()),
+            plain,
             font,
         };
         // `ttf-parser` does not read the variable values of a kerning pair (their `Device` tables), so a variable font can kern the
@@ -197,6 +206,16 @@ impl FaceTables {
     /// Units per em of the font.
     pub fn upem(&self) -> u32 {
         self.upem
+    }
+
+    /// Does the font have a glyph for `c`?
+    pub fn has(&self, c: char) -> bool {
+        self.index(c).is_some() || ShaperFont::new(&self.font).nominal_glyph(c as u32).is_some()
+    }
+
+    /// The advance of the space in 1/1000 em, or `None` when the font has no space.
+    pub fn space_units(&self) -> Option<Units> {
+        self.has(' ').then(|| self.units(self.space_adv))
     }
 
     /// The number of the instance in the word cache. Each `FaceTables` has its own.
@@ -315,7 +334,8 @@ impl FaceTables {
         if let Some((_, _, p)) = plans.iter().find(|(s, d, _)| *s == script && *d == direction) {
             return p.clone();
         }
-        let plan = Arc::new(ShapePlan::new(&self.font, direction, Some(script), None, &[]));
+        let off = [harfrust::Feature::new(harfrust::Tag::new(b"liga"), 0, ..), harfrust::Feature::new(harfrust::Tag::new(b"clig"), 0, ..)];
+        let plan = Arc::new(ShapePlan::new(&self.font, direction, Some(script), None, if self.plain { &off } else { &[] }));
         plans.push((script, direction, plan.clone()));
         plan
     }
@@ -395,6 +415,12 @@ impl FaceTables {
     /// Font units to 1/1000 em, rounded, never below 0.
     pub fn units(&self, w: i32) -> Units {
         ((w as i64 * 1000 + self.upem as i64 / 2) / self.upem as i64).max(0) as Units
+    }
+
+    /// The cluster (byte offset of its first character) and the advance, in font units, of each glyph of `text`, in the order of the
+    /// shaper. The advances add up to `shaped_width`. `false` when the shaper fails.
+    pub fn clusters(&self, text: &str, out: &mut Vec<(u32, i32)>) -> bool {
+        self.shape(text, |b| out.extend(b.glyph_infos().iter().zip(b.glyph_positions()).map(|(i, p)| (i.cluster, p.x_advance)))).is_some()
     }
 
     /// The glyphs of a run for paint, from the same shaper and plans as the widths. They go to the end of `out`, and the function gives

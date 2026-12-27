@@ -46,7 +46,7 @@ pub struct WebFace {
     pub state: State,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FontSet {
     faces: Vec<WebFace>,
     /// The face numbers of a family, by its lowercase name, in the order of the sheets.
