@@ -194,9 +194,10 @@ fn simple_matches(doc: &Document, el: NodeId, simple: &Simple) -> bool {
         Simple::LastChild => next_element(doc, el).is_none(),
         Simple::OnlyChild => prev_element(doc, el).is_none() && next_element(doc, el).is_none(),
         Simple::Nth(nth) => nth_matches(doc, el, *nth),
-        Simple::Root => doc.parent(el) == Some(doc.root()),
+        // Scripts make more documents (`DOMParser`).
+        Simple::Root => doc.parent(el).is_some_and(|p| matches!(doc.data(p), NodeData::Document)),
         Simple::Scope(scope) => match scope.as_ref().and_then(|s| s.get()) {
-            Some(n) if n != doc.root() => el == n,
+            Some(n) if n != doc.root() => el == n || matches!(doc.data(n), NodeData::Document) && doc.parent(el) == Some(n),
             _ => doc.parent(el) == Some(doc.root()),
         },
         Simple::Empty => doc.children(el).all(|c| match *doc.data(c) {
