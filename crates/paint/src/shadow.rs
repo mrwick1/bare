@@ -150,7 +150,9 @@ fn soft(c: &Cast) -> Option<(Axis, Axis, Soft)> {
     }
     let (w, h) = (w as usize, h as usize);
     let mut mask = vec![0u8; w * h];
-    analytic::fill_as(&segs, &mut mask, w, h, Whole { h, small: analytic::is_small(w, h), convex: !hole, evenodd: hole, points: 0, left: false });
+    // The round box is a clip with soft edges for a sharp shadow in it (`Canvas::soft`).
+    let soft = hole && sharp && !c.edge.is_square();
+    analytic::fill_as(&segs, &mut mask, w, h, Whole { h, small: !soft && analytic::is_small(w, h), convex: !hole, evenodd: hole, points: 0, left: false, soft });
     Some((ax, ay, Soft::Mask(blur.run(mask, w, h))))
 }
 
@@ -331,7 +333,7 @@ impl Canvas<'_> {
         if vis.is_empty() {
             return;
         }
-        let round = if c.edge.is_square() { None } else { Round::new(&c.edge, None) };
+        let round = if c.edge.is_square() { None } else { Round::placed(&c.edge, None, (0.0, 0.0), (0, 0), c.inset) };
         let (color, w) = (premul(c.color), self.width as usize);
         let (ml, mr) = ax.middle();
         let mut held = Vec::new();

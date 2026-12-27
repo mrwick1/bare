@@ -139,6 +139,8 @@ pub struct Canvas<'a> {
     pub by: (f32, f32),
     /// Where the items on the canvas now start on the page: not 0 only for the items of a picture (`crate::shapes`). The raster tiles are those of the page.
     pub(crate) nest: (i32, i32),
+    /// Where the edges of the clips that are open cut a pixel in part. Skia has another way to fill a small shape in a raster tile with such an edge.
+    pub(crate) soft: Vec<IRect>,
 }
 
 /// The memory of a canvas: its own buffer (a capture, a headless page), or a buffer of the window that paint draws into directly.
@@ -357,13 +359,14 @@ fn started(mut pts: Vec<Pt>, by: Pt) -> Vec<Pt> {
 
 /// The coverage of the outline `segs` (`start` is its `How::start`), a fill or a thin line, for each raster tile, for `Canvas::fill_curves`. `all`: the pixels of the canvas.
 #[allow(clippy::too_many_arguments)]
-fn curves((segs, start): (&[Seg], Pt), r: IRect, ((tx, ty), nest): ((i32, i32), (i32, i32)), how: How, clip: IRect, all: IRect, put: Put<'_>) {
+fn curves((segs, start): (&[Seg], Pt), r: IRect, ((tx, ty), nest): ((i32, i32), (i32, i32)), how: How, clip: IRect, (all, soft): (IRect, bool), put: Put<'_>) {
     let (evenodd, convex) = if let How::Fill { evenodd, convex, .. } = how { (evenodd, convex) } else { (false, false) };
     let thin = matches!(how, How::Thin { .. });
     // Where the page starts.
     let (px, py) = (tx - nest.0, ty - nest.1);
     use crate::gradient::raster_tile;
     let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
+    let small = !soft && is_small(w, h);
     let vis = r.intersect(clip).intersect(all);
     // The page goes on where the canvas ends.
     let open = |at: i32, end: i32, far: i32| if at == end { far } else { at };
@@ -403,7 +406,8 @@ fn curves((segs, start): (&[Seg], Pt), r: IRect, ((tx, ty), nest): ((i32, i32), 
                         return (mask, again);
                     }
                     own.iter_mut().for_each(|g| g.each(|p| place(p, r)));
-                    analytic::fill_layers(&own, &mut mask, w, h, Whole { h, small: is_small(w, h), convex, evenodd, points: 0, left: false }, Some(&mut again));
+                    analytic::fill_layers(&own, &mut mask, w, h, Whole { h, small, convex, evenodd, points: 0, left: false, soft }, Some(&mut again));
+                    again.iter_mut().for_each(|d| d.pair &= !soft);
                     (mask, again)
                 });
                 put((r.x0, r.y0), (w, h), &whole.0, &whole.1, shown);
@@ -421,12 +425,21 @@ fn curves((segs, start): (&[Seg], Pt), r: IRect, ((tx, ty), nest): ((i32, i32), 
                 put((q.x0, q.y0), (qw, qh), &mask, &again, shown);
                 continue;
             }
-            let mut own = crate::clipper::cut(&own, [side(tile.x0, zero.0), side(tile.y0, zero.1), side(tile.x1, zero.0), side(tile.y1, zero.1)], !convex);
+            let sides = [side(tile.x0, zero.0), side(tile.y0, zero.1), side(tile.x1, zero.0), side(tile.y1, zero.1)];
+            // A small upright rectangle is still one when it is cut (`try_blit_fat_anti_rect`).
+            let mut own = match analytic::as_rect(&own).filter(|_| qw >= 3 && small) {
+                Some([x0, y0, x1, y1]) => {
+                    let (a, b) = ((x0.max(sides[0]), y0.max(sides[1])), (x1.min(sides[2]), y1.min(sides[3])));
+                    let p = [a, (b.0, a.1), b, (a.0, b.1)];
+                    (0..4).map(|k| Seg::Line(p[k], p[(k + 1) % 4])).collect()
+                }
+                None => crate::clipper::cut(&own, sides, !convex),
+            };
             own.iter_mut().for_each(|g| g.each(|p| place(p, q)));
             let points = segs.iter().map(|s| s.points().1 - 1).sum();
-            analytic::fill_layers(&own, &mut mask, qw, qh, Whole { h: qh, small: is_small(w, h), convex, evenodd, points, left: q.x0 == tile.x0 }, Some(&mut again));
+            analytic::fill_layers(&own, &mut mask, qw, qh, Whole { h: qh, small, convex, evenodd, points, left: q.x0 == tile.x0, soft }, Some(&mut again));
             // Skia draws a shape that is cut at the left or the right through a blitter that knows no pairs (`SkScanClipper`).
-            if q.x0 != r.x0 || q.x1 != r.x1 {
+            if soft || q.x0 != r.x0 || q.x1 != r.x1 {
                 again.iter_mut().for_each(|d| d.pair = false);
             }
             put((q.x0, q.y0), (qw, qh), &mask, &again, shown);
@@ -438,13 +451,13 @@ fn curves((segs, start): (&[Seg], Pt), r: IRect, ((tx, ty), nest): ((i32, i32), 
 impl Canvas<'static> {
     /// A white canvas, the color of a page with no background.
     pub fn new(width: u32, height: u32) -> Canvas<'static> {
-        Canvas { width, height, pixels: Pixels::Own(vec![0xffff_ffff; width as usize * height as usize]), by: (0.0, 0.0), nest: (0, 0) }
+        Canvas { width, height, pixels: Pixels::Own(vec![0xffff_ffff; width as usize * height as usize]), by: (0.0, 0.0), nest: (0, 0), soft: Vec::new() }
     }
 
     /// A canvas that owns `pixels` (`width * height` of them).
     pub fn from_vec(width: u32, height: u32, pixels: Vec<u32>) -> Canvas<'static> {
         assert_eq!(pixels.len(), width as usize * height as usize, "a canvas of {width}x{height}");
-        Canvas { width, height, pixels: Pixels::Own(pixels), by: (0.0, 0.0), nest: (0, 0) }
+        Canvas { width, height, pixels: Pixels::Own(pixels), by: (0.0, 0.0), nest: (0, 0), soft: Vec::new() }
     }
 }
 
@@ -487,7 +500,7 @@ impl<'a> Canvas<'a> {
     /// A canvas that draws into `pixels` (`width * height` of them), the buffer of a window: no copy of the frame is made.
     pub fn over(width: u32, height: u32, pixels: &'a mut [u32]) -> Canvas<'a> {
         assert_eq!(pixels.len(), width as usize * height as usize, "a canvas of {width}x{height}");
-        Canvas { width, height, pixels: Pixels::Lent(pixels), by: (0.0, 0.0), nest: (0, 0) }
+        Canvas { width, height, pixels: Pixels::Lent(pixels), by: (0.0, 0.0), nest: (0, 0), soft: Vec::new() }
     }
 
     pub fn bounds(&self) -> IRect {
@@ -576,9 +589,10 @@ impl<'a> Canvas<'a> {
     }
 
     /// Fill `outer`, with `inner` clipped out: a `box-shadow` with no blur. Chrome multiplies the two coverages here, and draws a border as a line.
-    /// `inner` may go out of `outer` (`box-shadow: inset 0 -1px`).
+    /// `inner` may go out of `outer` (`box-shadow: inset 0 -1px`). For an `inset` shadow Chrome does it the other way: `outer` is the clip, and a square
+    /// with the hole `inner` is drawn in it.
     #[inline(never)]
-    pub fn fill_beside(&mut self, outer: &Shape, inner: &Shape, color: u32, clip: IRect) {
+    pub fn fill_beside(&mut self, outer: &Shape, inner: &Shape, color: u32, inset: bool, clip: IRect) {
         let vis = reach(outer.r, self.by).intersect(clip).intersect(self.bounds());
         if vis.is_empty() || color >> 24 == 0 {
             return;
@@ -595,17 +609,20 @@ impl<'a> Canvas<'a> {
             }
             return;
         }
-        let (Some(o), Some(i)) = (Round::slid(outer, None, self.by), Round::slid(inner, None, self.by)) else { return self.fill_round(outer, Some(inner), vis, color) };
+        // The clip has soft edges, so Skia fills the square through the buffer of a row.
+        let square = inset && hole == inner.r;
+        let i = if square { Round::placed(&Shape::square(outer.r), Some(inner), self.by, (0, 0), true) } else { Round::slid(inner, None, self.by) };
+        let (Some(o), Some(i)) = (Round::placed(outer, None, self.by, (0, 0), inset), i) else { return self.fill_round(outer, Some(inner), vis, color) };
         let (color, w) = (premul(color), self.width as usize);
         let (ml, mr) = i.middle();
         let (ml, mr) = (ml.clamp(vis.x0, vis.x1), mr.clamp(vis.x0, vis.x1));
         for y in vis.y0..vis.y1 {
             let (whole, cut) = (o.row(y), (i.r.y0..i.r.y1).contains(&y).then(|| i.row(y)));
             // The middle of the hole has nothing to fill.
-            let skip = ml < mr && cut.is_some_and(|c| c[i.col(ml)] == 255);
+            let skip = ml < mr && cut.is_some_and(|c| c[i.col(ml)] == if square { 0 } else { 255 });
             let (a, b) = if skip { (ml, mr) } else { (vis.x1, vis.x1) };
             for x in (vis.x0..a).chain(b..vis.x1) {
-                let out = cut.filter(|_| (i.r.x0..i.r.x1).contains(&x)).map_or(255, |c| 255 - u32::from(c[i.col(x)]));
+                let out = cut.filter(|_| (i.r.x0..i.r.x1).contains(&x)).map_or(255, |c| u32::from(if square { c[i.col(x)] } else { 255 - c[i.col(x)] }));
                 let cov = (u32::from(whole[o.col(x)]) * out + 127) / 255;
                 if cov != 0 {
                     let p = &mut self.pixels[y as usize * w + x as usize];
@@ -615,8 +632,20 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Does a clip with a soft edge cut a raster tile that `r` is in?
+    fn is_soft(&self, r: IRect) -> bool {
+        if self.soft.is_empty() {
+            return false;
+        }
+        let (tx, ty) = self.nest;
+        let tile = |v: i32, by: i32| crate::gradient::raster_tile(v + by) - by;
+        let all = IRect { x0: tile(r.x0, tx), y0: tile(r.y0, ty), x1: tile(r.x1 - 1, tx) + 256, y1: tile(r.y1 - 1, ty) + 256 };
+        self.soft.iter().any(|s| !s.intersect(all).is_empty())
+    }
+
     fn fill_round(&mut self, s: &Shape, hole: Option<&Shape>, vis: IRect, color: u32) {
-        let Some(mut round) = Round::placed(s, hole, self.by, self.nest) else {
+        let soft = self.is_soft(s.r);
+        let Some(mut round) = Round::placed(s, hole, self.by, self.nest, soft) else {
             // Corners of thousands of pixels: ask each pixel.
             for y in vis.y0..vis.y1 {
                 for x in vis.x0..vis.x1 {
@@ -655,7 +684,7 @@ impl<'a> Canvas<'a> {
         // A line of 1 px asks that for each of its parts (`hair.rs`): only the parts at the cut differ.
         let q = s.r;
         let thin = hole.is_some_and(|i| i.r == IRect { x0: q.x0 + 1, y0: q.y0 + 1, x1: q.x1 - 1, y1: q.y1 - 1 });
-        let in_clip = vis.x0 <= own.x0 && own.x1 <= vis.x1;
+        let in_clip = !soft && vis.x0 <= own.x0 && own.x1 <= vis.x1;
         let in_tile = |x: i32| {
             let tile = crate::gradient::raster_tile(x + self.nest.0) - self.nest.0;
             tile <= own.x0 && own.x1 <= tile + 256
@@ -836,7 +865,7 @@ impl<'a> Canvas<'a> {
     /// Fill the outline (its pieces and `How::start`), moved by `by`, whose box is `r`. Chrome draws the page in raster tiles. When the box reaches out of the clip
     /// or out of a tile, Skia cuts the outline there, and the curves then have other line segments (`clipper.rs`).
     fn fill_curves(&mut self, outline: (&[Seg], Pt), r: IRect, by: (i32, i32), how: How, color: u32, clip: IRect) {
-        curves(outline, r, (by, self.nest), how, clip, self.bounds(), &mut |at, size, mask, again, shown| {
+        curves(outline, r, (by, self.nest), how, clip, (self.bounds(), self.is_soft(r)), &mut |at, size, mask, again, shown| {
             self.mask(at, size, mask, color, shown);
             self.dots(at, size.0, again, color, shown);
         });
@@ -867,7 +896,7 @@ impl<'a> Canvas<'a> {
         let (rw, rh) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
         if rw > MAX_SIDE || rh > MAX_SIDE || rw * rh > 1 << 22 {
             // Too big for a mask.
-            let mut c = Canvas { width: w as u32, height: (vis.y1 - vis.y0) as u32, pixels: Pixels::Own(vec![0xff00_0000; n]), by: (0.0, 0.0), nest: (0, 0) };
+            let mut c = Canvas { width: w as u32, height: (vis.y1 - vis.y0) as u32, pixels: Pixels::Own(vec![0xff00_0000; n]), by: (0.0, 0.0), nest: (0, 0), soft: Vec::new() };
             let all = c.bounds();
             c.fill_poly_at(&started(crate::stroke::flat(segs, how, how.wide(segs)), start), (tx - vis.x0, ty - vis.y0), evenodd, 0xffff_ffff, all);
             return Some(Cover { r: vis, mask: c.pixels.into_vec().into_iter().map(|p| p as u8).collect(), again: Vec::new() });
@@ -899,7 +928,7 @@ impl<'a> Canvas<'a> {
             }
         };
         if matches!(how, How::Fill { .. } | How::Thin { .. }) {
-            curves((segs, start), r, ((tx, ty), self.nest), how, clip, self.bounds(), &mut put);
+            curves((segs, start), r, ((tx, ty), self.nest), how, clip, (self.bounds(), self.is_soft(r)), &mut put);
         } else {
             put((r.x0, r.y0), (rw, rh), &upright(how.shown(segs), how, (b[0], b[1]), how.wide(segs), r), &[], clip);
         }

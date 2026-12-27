@@ -109,7 +109,7 @@ pub struct Painter {
     /// The clips that are open now: the last one is the one that counts, and it is inside all the others.
     clips: Vec<IRect>,
     /// The layers that are open: the box, the alpha, where the kept backdrop starts in `saved`, and `Canvas::nest` around it.
-    layers: Vec<(IRect, u8, usize, (i32, i32))>,
+    layers: Vec<(IRect, u8, usize, (i32, i32), Vec<IRect>)>,
     saved: Vec<u32>,
     /// The round clips that are open: the pixels they keep, the shape in device pixels, and where the kept pixels start in `saved`.
     /// The last one: a picture comes first in the clip.
@@ -262,7 +262,7 @@ struct State<'a, 'v> {
     list: &'a DisplayList,
     /// The clips that are open now: the last one is the one that counts, and it is inside all the others.
     clips: &'a mut Vec<IRect>,
-    layers: &'a mut Vec<(IRect, u8, usize, (i32, i32))>,
+    layers: &'a mut Vec<(IRect, u8, usize, (i32, i32), Vec<IRect>)>,
     saved: &'a mut Vec<u32>,
     rounds: &'a mut Vec<(IRect, canvas::Shape, usize, Rim)>,
     offsets: &'a mut Vec<(i32, i32)>,
@@ -364,7 +364,7 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
             Item::Circle { r, color } => canvas.stroke_circle(at(r), color, clip),
             Item::Ring { shape: k, color } => canvas.fill_ring(&shape(k), &shape(k + 1), color, clip),
-            Item::Shadow { shape: k, color } => canvas.fill_beside(&shape(k), &shape(k + 1), color, clip),
+            Item::Shadow { shape: k, color, inset } => canvas.fill_beside(&shape(k), &shape(k + 1), color, inset, clip),
             Item::Cast(k) => {
                 let c = &list.casts[k as usize];
                 canvas.fill_cast(&c.at(moved(&dev_shape(&c.edge, s), off), s, off), clip);
@@ -413,7 +413,7 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             Item::PushLayer { r, alpha } => {
                 let whole = at(r);
                 let r = whole.intersect(clip).intersect(bounds);
-                st.layers.push((r, alpha, st.saved.len(), canvas.nest));
+                st.layers.push((r, alpha, st.saved.len(), canvas.nest, std::mem::take(&mut canvas.soft)));
                 // A surface (`Builder::surface`) has raster tiles of its own.
                 if alpha == 255 {
                     canvas.nest = (-whole.x0, -whole.y0);
@@ -423,8 +423,8 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 }
             }
             Item::PopLayer => {
-                let (r, alpha, from, nest) = st.layers.pop().expect("a layer is open");
-                canvas.nest = nest;
+                let (r, alpha, from, nest, soft) = st.layers.pop().expect("a layer is open");
+                (canvas.nest, canvas.soft) = (nest, soft);
                 if !r.is_empty() {
                     canvas.restore(r, &st.saved[from..], alpha);
                 }
@@ -436,12 +436,18 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 let r = round::reach(sh.r, canvas.by).intersect(clip).intersect(bounds);
                 let rim = if matches!(item, Item::PushEdge(_)) { Rim::Layer } else { first_picture(list, each.as_slice()).map_or(Rim::Each, |p| Rim::Picture(at(p))) };
                 st.rounds.push((r, sh, st.saved.len(), rim));
+                if !matches!(rim, Rim::Layer) {
+                    canvas.soft.extend(sh.corners(sh.r));
+                }
                 for c in sh.corners(r) {
                     if rim.is_clear(c) { canvas.open(c, st.saved) } else { canvas.save(c, st.saved) }
                 }
             }
             Item::PopRound => {
                 let (r, sh, from, rim) = st.rounds.pop().expect("a round clip is open");
+                if !matches!(rim, Rim::Layer) {
+                    canvas.soft.truncate(canvas.soft.len() - sh.corners(sh.r).count());
+                }
                 uncover(canvas, r, &st.saved[from..], &sh, rim);
                 st.saved.truncate(from);
             }
@@ -602,7 +608,7 @@ fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_
             }
         }
     }
-    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0), nest: (0, 0) };
+    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0), nest: (0, 0), soft: Vec::new() };
     st.clips.push(sub.bounds());
     items(st, &mut sub, body, (-r.x0, -r.y0));
     st.clips.pop();

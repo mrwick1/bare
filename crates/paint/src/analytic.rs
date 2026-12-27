@@ -571,7 +571,7 @@ pub fn is_convex(segs: &[Seg]) -> bool {
 }
 
 /// The box of an outline that is one upright rectangle: x0, y0, x1, y1.
-fn as_rect(segs: &[Seg]) -> Option<[f32; 4]> {
+pub fn as_rect(segs: &[Seg]) -> Option<[f32; 4]> {
     let mut p: [Pt; 4] = [(0.0, 0.0); 4];
     let mut n = 0;
     for s in segs {
@@ -917,7 +917,7 @@ impl Walk {
     }
 }
 
-fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool, evenodd: bool, clipped: bool) {
+fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool, evenodd: bool, (clipped, soft): (bool, bool)) {
     let tail = w.e.len() - 1;
     let mut alphas = Vec::new();
     (w.e[0].x, w.e[0].upper_x, w.e[tail].x, w.e[tail].upper_x) = (0, 0, right, right);
@@ -956,8 +956,8 @@ fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool
                 w.e[i].go_part(next_y, shift);
                 let e = w.e[i];
                 let left_x = w.e[left_e].x;
-                let mut shared = false;
-                if full == 255 {
+                let mut shared = soft;
+                if full == 255 && !soft {
                     let n = &w.e[e.next];
                     shared = prev_right > left >> 16 || prev_right > left_x >> 16
                         || (n.upper_y < next_y && e.x as i64 + ONE as i64 >= n.x as i64 - n.dx.abs() as i64);
@@ -1001,7 +1001,7 @@ fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool
         if inside {
             let e = &w.e[left_e];
             let near_clip = e.prev != 0 || clipped;
-            let shared = full == 255 && near_clip && e.upper_y < next_y && w.e[e.prev].x as i64 + ONE as i64 >= e.x as i64 - e.dx.abs() as i64;
+            let shared = soft || full == 255 && near_clip && e.upper_y < next_y && w.e[e.prev].x as i64 + ONE as i64 >= e.x as i64 - e.dx.abs() as i64;
             fill_row(o, &mut alphas, y >> 16, Side(left, e.x.max(0), left_dy), Side(right, right, 0), full, shared);
         }
         y = next_y;
@@ -1159,7 +1159,7 @@ pub fn bounds(segs: &[Seg]) -> Option<[f32; 4]> {
 
 /// Fill `segs` into `mask` (`w` by `h` bytes, all 0). Every point is inside the mask.
 pub fn fill(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
-    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: is_convex(segs), evenodd: false, points: 0, left: false });
+    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: is_convex(segs), evenodd: false, points: 0, left: false, soft: false });
 }
 
 /// Does Skia fill a mask of this size at once? A bigger one it fills row by row, with a little other rounding.
@@ -1181,6 +1181,8 @@ pub struct Whole {
     pub points: usize,
     /// A clip starts where the mask starts.
     pub left: bool,
+    /// The clip has soft edges (`Canvas::soft`). Skia then fills a shape that is not convex only through the buffer of a row (`forceRLE`).
+    pub soft: bool,
 }
 
 /// `fill`, with the numbers of the whole shape.
@@ -1201,7 +1203,7 @@ pub struct Dot {
 /// `fill_as` for a mask that is drawn once, in one color. Skia draws the edges of a big shape pixel by pixel on the page, and it can come back
 /// to a pixel in the same row. Each layer rounds the color, so `again` gets the later layers and the pairs, in order.
 pub fn fill_layers(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Whole, again: Option<&mut Vec<Dot>>) {
-    let Whole { h: rows, small, convex, evenodd, points: known, left } = whole;
+    let Whole { h: rows, small, convex, evenodd, points: known, left, soft } = whole;
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return;
     }
@@ -1247,7 +1249,7 @@ pub fn fill_layers(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Who
     if convex && n >= 4 {
         walk_convex(&mut walker, &mut o, h as i32, right);
     } else {
-        walk(&mut walker, &mut o, h as i32, right, points > rows * 2, evenodd, left);
+        walk(&mut walker, &mut o, h as i32, right, points > rows * 2, evenodd, (left, soft));
     }
     if !small {
         o.flush();

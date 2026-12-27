@@ -40,6 +40,10 @@ pub struct Effect {
     pub ops: Vec<Op>,
     /// The polygons in `DisplayList::points` (from, count) that the box is cut to, and whether the even-odd rule fills them.
     pub clip: Option<(u32, u32, bool)>,
+    /// An upright clip has its sides at the nearest whole pixels: the region of an SVG mask.
+    pub hard: bool,
+    /// Another box in `DisplayList::points` (from, count) that cuts what is in the effect, before the layer that `clip` cuts.
+    pub soft: Option<(u32, u32)>,
     /// The bottom one first.
     pub masks: Vec<Mask>,
     pub blend: Keyword,
@@ -49,7 +53,7 @@ pub struct Effect {
 
 impl Default for Effect {
     fn default() -> Effect {
-        Effect { ops: Vec::new(), clip: None, masks: Vec::new(), blend: Keyword::Normal, alpha: 255 }
+        Effect { ops: Vec::new(), clip: None, hard: false, soft: None, masks: Vec::new(), blend: Keyword::Normal, alpha: 255 }
     }
 }
 
@@ -66,7 +70,7 @@ pub fn reach(ops: &[Op]) -> f32 {
 /// `nest`: the one of the canvas (`Canvas::nest`).
 fn matte(st: &mut State, body: &[Item], r: IRect, off: (i32, i32), nest: (i32, i32)) -> Vec<u32> {
     let n = (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize;
-    let mut sub = Canvas { width: (r.x1 - r.x0) as u32, height: (r.y1 - r.y0) as u32, pixels: Pixels::Own(take(st, n, 0)), by: (0.0, 0.0), nest };
+    let mut sub = Canvas { width: (r.x1 - r.x0) as u32, height: (r.y1 - r.y0) as u32, pixels: Pixels::Own(take(st, n, 0)), by: (0.0, 0.0), nest, soft: Vec::new() };
     let rounds = std::mem::take(st.rounds);
     let base = st.base;
     st.base = (base.0 - r.x0, base.1 - r.y0);
@@ -88,7 +92,11 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
     let out = (reach(&e.ops) * s).ceil().min(4096.0) as i32;
     let dev = crate::dev(r, s);
     let own = IRect { x0: dev.x0 + off.0, y0: dev.y0 + off.1, x1: dev.x1 + off.0, y1: dev.y1 + off.1 };
-    let seen = grow(own, out).intersect(clip).intersect(canvas.bounds());
+    let mut seen = grow(own, out).intersect(clip).intersect(canvas.bounds());
+    let cut = e.clip.filter(|_| !e.hard).map(|(at, n, _)| (at, n)).or(e.soft).map(|at| clip_of(list, at, false, s, off));
+    if let Some((_, Some((to, _)))) = cut {
+        seen = seen.intersect(to);
+    }
     if seen.is_empty() {
         return;
     }
@@ -101,7 +109,16 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
         saved.clear();
         if layer { canvas.open(seen, &mut saved) } else { canvas.save(seen, &mut saved) }
         st.clips.push(seen);
+        let around = if layer { std::mem::take(&mut canvas.soft) } else { Vec::new() };
+        let open = canvas.soft.len();
+        if let Some((pts, _)) = cut.filter(|c| !c.1.is_some_and(|b| b.1)) {
+            soften(&mut canvas.soft, &pts);
+        }
         items(st, canvas, body, off);
+        canvas.soft.truncate(open);
+        if layer {
+            canvas.soft = around;
+        }
         st.clips.pop();
         let cov = coverage(st, e, seen, off, canvas.nest);
         for (y, (old, cov)) in (seen.y0..).zip(saved.chunks(w).zip(cov.chunks(w))) {
@@ -152,6 +169,54 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
     st.spare.push(map);
 }
 
+/// The clip at `(at, n)` of the points in canvas pixels, and what an upright one cuts to: the box, and whether its sides are whole pixels. Skia puts the sides there when each is
+/// less than 1/8 px from a whole pixel. If not, it cuts the top and the bottom to 1/4 px, and a row with nothing of the clip is out of the box.
+fn clip_of(list: &crate::DisplayList, (at, n): (u32, u32), hard: bool, s: f32, off: (i32, i32)) -> (Vec<(f32, f32)>, Option<(IRect, bool)>) {
+    let p: Vec<(f32, f32)> = list.points[at as usize..(at + n) as usize].iter().map(|&(x, y)| (x * s + off.0 as f32, y * s + off.1 as f32)).collect();
+    let Some(b) = upright(&p) else { return (p, None) };
+    if !hard && b.iter().any(|v| (v - v.round()).abs() >= 0.125) {
+        let cut = |v: f32| (v * 4.0).round() / 4.0;
+        return (p, Some((IRect { x0: b[0].floor() as i32, y0: cut(b[1]).floor() as i32, x1: b[2].ceil() as i32, y1: cut(b[3]).ceil() as i32 }, false)));
+    }
+    let [x0, y0, x1, y1] = b.map(|v| (v + 0.5).floor());
+    (vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)], Some((IRect { x0: x0 as i32, y0: y0 as i32, x1: x1 as i32, y1: y1 as i32 }, true)))
+}
+
+/// The sides of the outline `p` when it is an upright box.
+fn upright(p: &[(f32, f32)]) -> Option<[f32; 4]> {
+    let p = p.split_last().filter(|(l, _)| l.0.is_nan()).map_or(p, |(_, p)| p);
+    let p = if p.len() == 5 && p[0] == p[4] { &p[..4] } else { p };
+    let &[a, b, c, d] = p else { return None };
+    let (one, other) = (a.1 == b.1 && b.0 == c.0 && c.1 == d.1 && d.0 == a.0, a.0 == b.0 && b.1 == c.1 && c.0 == d.0 && d.1 == a.1);
+    (one || other).then(|| [a.0.min(c.0), a.1.min(c.1), a.0.max(c.0), a.1.max(c.1)])
+}
+
+/// The coverage of an upright box, in rows of `w` pixels: that of `Canvas::fill_poly_rule`, with no walk over its edges for each row.
+fn fill_box(out: &mut [u8], w: usize, [x0, y0, x1, y1]: [f32; 4]) {
+    let across: Vec<f32> = (0..w).map(|x| (x1.min((x + 1) as f32) - x0.max(x as f32)).max(0.0)).collect();
+    let (mut line, mut last) = (vec![0; w], 0);
+    for (y, row) in out.chunks_mut(w).enumerate() {
+        let n = (0..8).filter(|&k| (y0..y1).contains(&(y as f32 + (k as f32 + 0.5) / 8.0))).count();
+        if n != last {
+            last = n;
+            line.iter_mut().zip(&across).for_each(|(o, a)| *o = (255.0 * a * n as f32 / 8.0 + 0.5) as u8);
+        }
+        row.copy_from_slice(&line);
+    }
+}
+
+/// Add the edges of the clip `p` that cut a pixel in part.
+fn soften(soft: &mut Vec<IRect>, p: &[(f32, f32)]) {
+    let out = |[x0, y0, x1, y1]: [f32; 4]| IRect { x0: x0.floor() as i32, y0: y0.floor() as i32, x1: x1.ceil() as i32, y1: y1.ceil() as i32 };
+    let Some(b) = upright(p) else {
+        let b = p.iter().filter(|p| !p.0.is_nan()).fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |r, p| [r[0].min(p.0), r[1].min(p.1), r[2].max(p.0), r[3].max(p.1)]);
+        return soft.push(out(b));
+    };
+    let all = out(b);
+    let sides = [IRect { x1: all.x0 + 1, ..all }, IRect { y1: all.y0 + 1, ..all }, IRect { x0: all.x1 - 1, ..all }, IRect { y0: all.y1 - 1, ..all }];
+    soft.extend(sides.into_iter().zip(b).filter(|(_, v)| (v - v.round()).abs() >= 0.125).map(|(r, _)| r));
+}
+
 /// Filter what is drawn already inside `r` (canvas pixels), cut by the clip of the effect `k`: `backdrop-filter`.
 #[inline(never)]
 pub(crate) fn backdrop(st: &mut State, canvas: &mut Canvas, r: IRect, k: u32, off: (i32, i32), clip: IRect) {
@@ -185,15 +250,18 @@ fn coverage(st: &mut State, e: &Effect, r: IRect, off: (i32, i32), nest: (i32, i
     let (w, h) = ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32);
     let n = w as usize * h as usize;
     let mut out = vec![255u8; n];
-    if let Some((from, count, evenodd)) = e.clip {
-        let (tx, ty) = ((off.0 - r.x0) as f32, (off.1 - r.y0) as f32);
-        let pts: Vec<(f32, f32)> = list.points[from as usize..(from + count) as usize].iter().map(|&(x, y)| (x * s + tx, y * s + ty)).collect();
-        let mut c = Canvas { width: w, height: h, pixels: Pixels::Own(take(st, n, 0xff00_0000)), by: (0.0, 0.0), nest: (0, 0) };
-        let all = c.bounds();
-        c.fill_poly_rule(&pts, evenodd, 0xffff_ffff, all);
-        let px = c.pixels.into_vec();
-        out.iter_mut().zip(&px).for_each(|(o, &p)| *o = p as u8);
-        st.spare.push(px);
+    let all = IRect { x0: 0, y0: 0, x1: w as i32, y1: h as i32 };
+    let cut = e.clip.map(|(at, n, evenodd)| (clip_of(list, (at, n), e.hard, s, (off.0 - r.x0, off.1 - r.y0)), evenodd));
+    if let Some(((pts, _), evenodd)) = cut.filter(|((_, square), _)| !square.is_some_and(|(b, whole)| whole && b.intersect(all) == all)) {
+        if let Some(b) = upright(&pts) {
+            fill_box(&mut out, w as usize, b);
+        } else {
+            let mut c = Canvas { width: w, height: h, pixels: Pixels::Own(take(st, n, 0xff00_0000)), by: (0.0, 0.0), nest: (0, 0), soft: Vec::new() };
+            c.fill_poly_rule(&pts, evenodd, 0xffff_ffff, all);
+            let px = c.pixels.into_vec();
+            out.iter_mut().zip(&px).for_each(|(o, &p)| *o = p as u8);
+            st.spare.push(px);
+        }
     }
     if e.masks.is_empty() {
         return out;

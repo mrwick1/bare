@@ -182,7 +182,7 @@ impl Builder<'_> {
         self.list.points.extend(p);
         let shape = self.list.shapes.len() as u32;
         self.list.shapes.extend([outer, inner]);
-        self.push(line, Item::Shadow { shape, color });
+        self.push(line, Item::Shadow { shape, color, inset: false });
         self.through(line, at, b, Effect { clip: Some((from, 4, false)), ..Effect::default() });
     }
 

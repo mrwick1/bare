@@ -80,7 +80,7 @@ pub enum Item {
     /// A line of 1 px on the circle that fits in `r`: the marker of a list item.
     Circle { r: IRect, color: u32 },
     /// `shapes[shape]` outside `shapes[shape + 1]`: a shadow with no blur, or a part of a round border.
-    Shadow { shape: u32, color: u32 },
+    Shadow { shape: u32, color: u32, inset: bool },
     /// The shadow `DisplayList::casts[at]`.
     Cast(u32),
     /// A line of `width` pixels through `n` points from `DisplayList::points[at]`. One point is a dot.
@@ -1549,7 +1549,7 @@ impl<'a> Builder<'a> {
                 if !outer.r.is_empty() && !outer.r.intersect(self.view).is_empty() {
                     let at = self.list.shapes.len() as u32;
                     self.list.shapes.extend([outer, inner]);
-                    self.push(line, Item::Shadow { shape: at, color });
+                    self.push(line, Item::Shadow { shape: at, color, inset });
                 }
                 continue;
             }
