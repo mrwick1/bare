@@ -40,6 +40,18 @@ pub fn map(len: usize) -> io::Result<NonNull<u8>> {
     Ok(p)
 }
 
+/// The bytes of a file for the life of the process. On Unix the file is mapped: only the pages that are read take memory, and the OS shares
+/// them between processes and can drop them. Elsewhere the file is read. The file must not be cut short while the process lives: an
+/// installed font is replaced by a new file, not changed in place.
+pub fn file(path: &std::path::Path) -> io::Result<&'static [u8]> {
+    let f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len() as usize;
+    if len == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    os::file(f, len)
+}
+
 /// The unit of [`release`]. A region of [`map`] is aligned to it.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub const PAGE: usize = 16 * 1024;
@@ -80,6 +92,12 @@ pub unsafe fn unmap(p: NonNull<u8>, len: usize) -> io::Result<()> {
 mod os {
     use super::*;
     use std::alloc::{Layout, alloc_zeroed, dealloc};
+
+    pub fn file(mut f: std::fs::File, len: usize) -> io::Result<&'static [u8]> {
+        let mut v = Vec::with_capacity(len);
+        io::Read::read_to_end(&mut f, &mut v)?;
+        Ok(v.leak())
+    }
 
     pub fn map(len: usize) -> io::Result<NonNull<u8>> {
         let l = Layout::from_size_align(len, GRANULE).map_err(io::Error::other)?;
@@ -156,6 +174,17 @@ mod os {
         if len == 0 || unsafe { munmap(a as *mut c_void, len) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 
+    pub fn file(f: std::fs::File, len: usize) -> io::Result<&'static [u8]> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a new private read-only mapping of `len` bytes at an address that the kernel picks. It is never unmapped.
+        let p = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, f.as_raw_fd(), 0) };
+        if p as isize == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the mapping has `len` readable bytes for the life of the process, and nothing here writes to it.
+        Ok(unsafe { std::slice::from_raw_parts(p.cast(), len) })
+    }
+
     pub fn map(len: usize) -> io::Result<NonNull<u8>> {
         let total = len + GRANULE;
         // SAFETY: a new private anonymous mapping; no existing memory is touched.
@@ -193,6 +222,12 @@ mod os {
         fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
     }
 
+    pub fn file(mut f: std::fs::File, len: usize) -> io::Result<&'static [u8]> {
+        let mut v = Vec::with_capacity(len);
+        io::Read::read_to_end(&mut f, &mut v)?;
+        Ok(v.leak())
+    }
+
     pub fn map(len: usize) -> io::Result<NonNull<u8>> {
         // SAFETY: a new reservation; no existing memory is touched. The address is a multiple of the 64 KiB allocation granularity.
         let p = unsafe { VirtualAlloc(std::ptr::null_mut(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -219,6 +254,12 @@ mod os {
 #[cfg(not(any(unix, windows, miri)))]
 mod os {
     use super::*;
+
+    pub fn file(mut f: std::fs::File, len: usize) -> io::Result<&'static [u8]> {
+        let mut v = Vec::with_capacity(len);
+        io::Read::read_to_end(&mut f, &mut v)?;
+        Ok(v.leak())
+    }
 
     pub fn map(_len: usize) -> io::Result<NonNull<u8>> {
         Err(io::ErrorKind::Unsupported.into())

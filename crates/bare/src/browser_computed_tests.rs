@@ -965,7 +965,7 @@ fn thirty_restyles_of_a_page_with_a_long_tag_list_fit_the_step_budget() {
 fn font_shorthand_has_one_text() {
     let mut b = at("<!doctype html><body><div id=a style='font: italic 700 20px/30px monospace'></div><div id=d></div></body>");
     assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('a')).font"), "italic 700 20px / 30px monospace");
-    assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('d')).font"), "16px sans-serif");
+    assert_eq!(js(&mut b, "getComputedStyle(document.getElementById('d')).font"), "16px \"Times New Roman\"");
 }
 
 /// #656: Chrome writes `transition` as `property duration timing-function delay` for each name, and repeats the shorter lists.

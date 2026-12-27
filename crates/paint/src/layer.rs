@@ -8,7 +8,7 @@
 //! same icon again scales nothing. The cache holds at most `MAX_BYTES`; it is emptied when it is full.
 
 use crate::canvas::{Canvas, IRect, lay, part, premul};
-use crate::resize::{pre, resize};
+use crate::resize::{Axis, pre, resize};
 use bare_css::cascade::Pictures;
 use bare_css::values::{Keyword, Length, Property, Value};
 use bare_html::dom::Bitmap;
@@ -34,6 +34,61 @@ pub struct Layer {
     pub repeat: (bool, bool),
     /// 0: draw the picture. Else `0xAARRGGBB`: draw this color where the picture has alpha.
     pub color: u32,
+    /// One copy fills the rectangle of the item: the part of the picture that it shows. Then `tile`, `origin` and `repeat` have no use.
+    pub part: Option<Part>,
+}
+
+/// The part of a picture that fills a rectangle, for x and for y.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Part {
+    /// The pixels of the picture for one pixel of the place.
+    pub k: [f64; 2],
+    /// The place in the picture of the top left corner.
+    pub from: [f64; 2],
+}
+
+/// A length cut to 1/64 pixel, as the layout units of Chrome.
+fn cut(x: f64) -> f64 {
+    (x * 64.0 + 1e-6_f64.copysign(x)).trunc() / 64.0
+}
+
+/// The place where one copy of a picture is enough, and the part of the picture for it: Chrome draws such a picture with one call, from the
+/// part that the box has before its edges go to whole pixels. `None`: the picture repeats, or it is at its own size on whole pixels.
+/// `tile`: the size of a copy. `at`: the position of the copy on an axis, from the free space. `area`: the
+/// positioning area, and `loose`: the painted box, both `[x0, y0, x1, y1]` before the snap. `to`: the painted box in whole pixels.
+pub(crate) fn one(image: &Bitmap, tile: (f64, f64), at: impl Fn(usize, f32) -> f32, repeat: (bool, bool), area: [f64; 4], loose: [f64; 4], to: IRect) -> Option<(IRect, Part)> {
+    if image.2.is_vector() {
+        return None;
+    }
+    let (image, tile, repeat) = ([f64::from(image.0), f64::from(image.1)], [cut(tile.0), cut(tile.1)], [repeat.0, repeat.1]);
+    let (snapped, mut place, mut part) = ([to.x0, to.y0, to.x1, to.y1], [0; 4], Part { k: [1.0; 2], from: [0.0; 2] });
+    for i in 0..2 {
+        if tile[i] <= 0.0 {
+            return None;
+        }
+        let (a, b) = (loose[i], loose[i + 2]);
+        let mut start = area[i] + cut(f64::from(at(i, (area[i + 2] - area[i] - tile[i]) as f32)));
+        let (mut from, mut end) = (a, b);
+        (place[i], place[i + 2]) = (snapped[i], snapped[i + 2]);
+        if repeat[i] {
+            start -= ((start - a) / tile[i]).ceil() * tile[i];
+            if start + tile[i] < b {
+                return None;
+            }
+        } else {
+            if start > a {
+                (from, place[i]) = (start, start.round() as i32);
+            }
+            if start + tile[i] < b {
+                (end, place[i + 2]) = (start + tile[i], (start + tile[i]).round() as i32);
+            }
+        }
+        let k = image[i] / tile[i];
+        part.k[i] = (end - from) * k / f64::from((place[i + 2] - place[i]).max(1));
+        part.from[i] = (from - start) * k;
+    }
+    let own = part.k == [1.0; 2] && part.from.iter().all(|v| v.fract() == 0.0);
+    (!own).then_some((IRect { x0: place[0], y0: place[1], x1: place[2], y1: place[3] }, part))
 }
 
 /// The pictures that were scaled, by (the pixels of the picture, width, height).
@@ -103,10 +158,26 @@ pub type Tile = ((u32, u32), (i32, i32), (bool, bool));
 /// the style. `None` when the tile is empty or too large to draw.
 /// `natural`: the picture has a size of its own. A gradient does not: `image` is the area, and a side that is `auto` is the side of the area.
 pub fn geometry(set: &Pictures, p: Props, image: (u32, u32), area: IRect, natural: bool) -> Option<Tile> {
-    let (iw, ih) = (image.0 as f32, image.1 as f32);
+    let image = (image.0 as f32, image.1 as f32);
     let (aw, ah) = ((area.x1 - area.x0) as f32, (area.y1 - area.y0) as f32);
-    // A length against `base`; `None` for `auto`.
-    let len = |v: Value, base: f32| match v {
+    let (cover, sides) = size_of(set, p, (aw, ah), natural);
+    let (tw, th) = fit(cover, sides, image, (aw, ah), natural)?;
+    let at = |i: usize, free: f32| len(set.get(p.position[i]), free).unwrap_or(0.0).round() as i32;
+    Some(((tw as u32, th as u32), (area.x0 + at(0, aw - tw), area.y0 + at(1, ah - th)), repeat_of(set, p)))
+}
+
+/// `one` for the picture `image` of a style with one picture. `area` and `to` are the positioning area and the painted box in whole pixels,
+/// each with the same box before the snap.
+pub(crate) fn single(set: &Pictures, p: Props, image: &Bitmap, area: (IRect, [f64; 4]), to: (IRect, [f64; 4])) -> Option<(IRect, Part)> {
+    let size = ((area.0.x1 - area.0.x0) as f32, (area.0.y1 - area.0.y0) as f32);
+    let (cover, sides) = size_of(set, p, size, true);
+    let tile = exact(cover, sides, (image.0 as f32, image.1 as f32), size, true);
+    one(image, tile, |i, free| len(set.get(p.position[i]), free).unwrap_or(0.0), repeat_of(set, p), area.1, to.1, to.0)
+}
+
+/// A length against `base`; `None` for `auto`.
+fn len(v: Value, base: f32) -> Option<f32> {
+    match v {
         Value::Length(Length::Px(x)) => Some(x),
         Value::Length(Length::Percent(x)) => Some(x * base / 100.0),
         Value::Length(Length::Calc(i)) => {
@@ -114,24 +185,27 @@ pub fn geometry(set: &Pictures, p: Props, image: (u32, u32), area: IRect, natura
             Some(px + pct * base / 100.0)
         }
         _ => None,
-    };
-    let get = |p: Property| set.get(p);
-    let (sx, sy) = (get(p.size[0]), get(p.size[1]));
+    }
+}
+
+/// The size of a picture in an area of `a` pixels: `cover` (true) or `contain` (false), or the two sides.
+fn size_of(set: &Pictures, p: Props, a: (f32, f32), natural: bool) -> (Option<bool>, (Option<f32>, Option<f32>)) {
+    let (sx, sy) = (set.get(p.size[0]), set.get(p.size[1]));
     let cover = match sx {
         Value::Keyword(Keyword::Cover) if natural => Some(true),
         Value::Keyword(Keyword::Contain) if natural => Some(false),
         _ => None,
     };
-    let (tw, th) = fit(cover, (len(sx, aw), len(sy, ah)), (iw, ih), (aw, ah), natural)?;
-    let at = |v: Value, free: f32| len(v, free).unwrap_or(0.0).round() as i32;
-    let origin = (area.x0 + at(get(p.position[0]), aw - tw), area.y0 + at(get(p.position[1]), ah - th));
-    let repeat = match get(p.repeat) {
+    (cover, (len(sx, a.0), len(sy, a.1)))
+}
+
+fn repeat_of(set: &Pictures, p: Props) -> (bool, bool) {
+    match set.get(p.repeat) {
         Value::Keyword(Keyword::NoRepeat) => (false, false),
         Value::Keyword(Keyword::RepeatX) => (true, false),
         Value::Keyword(Keyword::RepeatY) => (false, true),
         _ => (true, true),
-    };
-    Some(((tw as u32, th as u32), origin, repeat))
+    }
 }
 
 /// The size of a tile, in whole pixels: `cover` (true) or `contain` (false), or the two `sides` (`None` for `auto`), of a picture of `image` pixels in
@@ -140,21 +214,25 @@ pub(crate) fn fit(cover: Option<bool>, sides: (Option<f32>, Option<f32>), (iw, i
     if iw < 1.0 || ih < 1.0 {
         return None;
     }
-    let (w, h) = match (cover, sides) {
-        (Some(cover), _) => {
-            let (kx, ky) = (aw / iw, ah / ih);
-            let s = if cover { kx.max(ky) } else { kx.min(ky) };
-            (iw * s, ih * s)
-        }
-        (_, (Some(w), Some(h))) => (w, h),
-        (_, (Some(w), None)) => (w, if natural { w * ih / iw } else { ih }),
-        (_, (None, Some(h))) => (if natural { h * iw / ih } else { iw }, h),
-        _ => (iw, ih),
-    };
+    let (w, h) = exact(cover, sides, (iw, ih), (aw, ah), natural);
+    let (w, h) = (w as f32, h as f32);
     // A gradient has no size limit of its own. The clamp keeps the pixel math inside `i32`.
     let (tw, th) = (w.round().clamp(0.0, MAX_SIDE), h.round().clamp(0.0, MAX_SIDE));
     let small = !natural || (tw as u64) * (th as u64) <= MAX_TILE && tw <= 65536.0 && th <= 65536.0;
     (tw >= 1.0 && th >= 1.0 && small).then_some((tw, th))
+}
+
+/// The size of a tile, as `fit`, before it goes to whole pixels.
+pub(crate) fn exact(cover: Option<bool>, sides: (Option<f32>, Option<f32>), (iw, ih): (f32, f32), (aw, ah): (f32, f32), natural: bool) -> (f64, f64) {
+    let (iw, ih, aw, ah) = (f64::from(iw), f64::from(ih), f64::from(aw), f64::from(ah));
+    match (cover, (sides.0.map(f64::from), sides.1.map(f64::from))) {
+        (Some(cover), _) if (aw * ih > ah * iw) == cover => (aw, aw * ih / iw),
+        (Some(_), _) => (ah * iw / ih, ah),
+        (_, (Some(w), Some(h))) => (w, h),
+        (_, (Some(w), None)) => (w, if natural { w * ih / iw } else { ih }),
+        (_, (None, Some(h))) => (if natural { h * iw / ih } else { iw }, h),
+        _ => (iw, ih),
+    }
 }
 
 impl Canvas<'_> {
@@ -162,7 +240,10 @@ impl Canvas<'_> {
     /// background image or mask never gets here.
     #[inline(never)]
     pub fn draw_layer(&mut self, r: IRect, clip: IRect, off: (i32, i32), l: &Layer, scaled: &mut Scaled) {
-        let vis = r.intersect(clip).intersect(self.bounds());
+        let vis = crate::round::reach(r, self.by).intersect(clip).intersect(self.bounds());
+        if let Some(p) = l.part {
+            return self.draw_part(r, vis, l, p, scaled);
+        }
         let (tw, th) = (l.tile.0 as i32, l.tile.1 as i32);
         let (ox, oy) = (l.origin.0 + off.0, l.origin.1 + off.1);
         // Without a repeat, the picture is the one tile.
@@ -189,6 +270,35 @@ impl Canvas<'_> {
             }
         }
     }
+
+    /// Fill the pixels `vis` of the place `r` with a part of the picture of `l`. The pixels come from the picture, or from a halved one that
+    /// `scaled` keeps: a big picture at a new size on each frame makes no copy.
+    fn draw_part(&mut self, r: IRect, vis: IRect, l: &Layer, p: Part, scaled: &mut Scaled) {
+        let size = (l.bitmap.0, l.bitmap.1);
+        let shapes = l.bitmap.2.is_vector();
+        if vis.is_empty() || !shapes && l.bitmap.2.len() != size.0 as usize * size.1 as usize {
+            return;
+        }
+        let side = |s: u32, k: f64| (f64::from(s) / k).round().max(1.0) as u32;
+        let to = (side(size.0, p.k[0]), side(size.1, p.k[1]));
+        let from = if shapes { to } else { crate::resize::level_size(size, to) };
+        let small = (shapes || from != size).then(|| scaled.get(&l.bitmap, from.0, from.1));
+        let axis = |s: u32, all: u32, i: usize, place: (f32, f32), vis: (i32, i32)| {
+            let part = f64::from(s) / f64::from(all);
+            let from = p.from[i] * part;
+            Axis::drawn(s, (from, from + p.k[i] * part * f64::from(place.1 - place.0)), place, vis, i == 0)
+        };
+        let by = self.by;
+        let ax = axis(from.0, size.0, 0, (r.x0 as f32 + by.0, r.x1 as f32 + by.0), (vis.x0, vis.x1));
+        let ay = axis(from.1, size.1, 1, (r.y0 as f32 + by.1, r.y1 as f32 + by.1), (vis.y0, vis.y1));
+        let (src, color, w) = (small.as_deref().unwrap_or(&l.bitmap.2[..]), premul(l.color), self.width as usize);
+        let rows = self.pixels[vis.y0 as usize * w..vis.y1 as usize * w].chunks_exact_mut(w).map(|row| &mut row[vis.x0 as usize..vis.x1 as usize]);
+        let pre = |q| if small.is_some() { q } else { pre(q) };
+        for (two, row) in ay.rows(src, from.0 as usize).zip(rows) {
+            let px = ax.row(two, pre);
+            if l.color == 0 { lay(row, px) } else { lay(row, px.map(|q| part(color, q >> 24))) }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -212,13 +322,13 @@ mod tests {
     fn tiles_repeat_and_a_mask_shows_the_color() {
         let mut cache = Scaled::default();
         let mut c = Canvas::new(8, 4);
-        let l = Layer { bitmap: bitmap(2, 2, 0xff00_ff00), tile: (2, 2), origin: (1, 1), repeat: (true, false), color: 0 };
+        let l = Layer { bitmap: bitmap(2, 2, 0xff00_ff00), tile: (2, 2), origin: (1, 1), repeat: (true, false), color: 0, part: None };
         c.draw_layer(IRect { x0: 0, y0: 0, x1: 8, y1: 4 }, c.bounds(), (0, 0), &l, &mut cache);
         // Repeats along x in both directions from x = 1, and stays on rows 1 and 2.
         assert_eq!([c.pixel(0, 1), c.pixel(1, 1), c.pixel(7, 2), c.pixel(1, 0), c.pixel(1, 3)], [0xff00_ff00, 0xff00_ff00, 0xff00_ff00, 0xffff_ffff, 0xffff_ffff]);
         // A mask: the color where the picture has alpha, nothing where it has none.
         let mut c = Canvas::new(4, 1);
-        let l = Layer { bitmap: (2, 1, vec![0xff00_0000, 0x0000_0000].into()), tile: (2, 1), origin: (0, 0), repeat: (false, false), color: 0xffff_0000 };
+        let l = Layer { bitmap: (2, 1, vec![0xff00_0000, 0x0000_0000].into()), tile: (2, 1), origin: (0, 0), repeat: (false, false), color: 0xffff_0000, part: None };
         c.draw_layer(IRect { x0: 0, y0: 0, x1: 4, y1: 1 }, c.bounds(), (0, 0), &l, &mut cache);
         assert_eq!([c.pixel(0, 0), c.pixel(1, 0), c.pixel(2, 0)], [0xffff_0000, 0xffff_ffff, 0xffff_ffff]);
     }
