@@ -29,7 +29,7 @@ macro_rules! shim {
 }
 
 /// `(names that ask for it, the global that the source defines first, source)`.
-const SHIMS: [(&[&str], &str, &str); 16] = [
+pub(crate) const SHIMS: [(&[&str], &str, &str); 16] = [
     (&["animate", "Animation", "getAnimations"], "Animation", shim!("shims/animation.js")),
     (&["Path2D"], "Path2D", shim!("shims/path2d.js")),
     (&["EventSource"], "EventSource", shim!("shims/eventsource.js")),

@@ -50,12 +50,12 @@ use std::rc::Rc;
 
 type V<E: Eng> = R<E, E::Raw>;
 
-const WINDOW: u8 = 0;
-const DOCUMENT: u8 = 1;
-const HTML: u8 = 2;
-const SVG: u8 = 3;
+pub(crate) const WINDOW: u8 = 0;
+pub(crate) const DOCUMENT: u8 = 1;
+pub(crate) const HTML: u8 = 2;
+pub(crate) const SVG: u8 = 3;
 const SIGNAL: u8 = 4;
-const BODY: u8 = 5;
+pub(crate) const BODY: u8 = 5;
 
 // The event types of the handlers (the name without `on`). Chrome 155 `Object.getOwnPropertyNames` of the prototypes.
 const ELEMENT: &str = "\
@@ -131,7 +131,7 @@ fn has(k: u8, n: &str) -> bool {
     }
 }
 
-fn names(k: u8) -> Vec<&'static str> {
+pub(crate) fn names(k: u8) -> Vec<&'static str> {
     let lists: &[&'static str] = match k {
         HTML | SVG => &[ELEMENT],
         DOCUMENT => &[DOC_EXTRA, ELEMENT],

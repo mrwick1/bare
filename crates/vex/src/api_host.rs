@@ -646,3 +646,7 @@ mod index_probe_tests;
 #[cfg(test)]
 #[path = "api_host_lazy_name_tests.rs"]
 mod lazy_name_tests;
+
+#[cfg(test)]
+#[path = "api_host_plain_miss_tests.rs"]
+mod plain_miss_tests;
