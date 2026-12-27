@@ -1015,7 +1015,7 @@ impl Session {
                     if let (Try::Again(_), Some(why)) = (&tried, p.load_error()) {
                         tried = Try::Stop(fail("page", format!("the document did not load: {why}")));
                     }
-                    // The page stopped for good (a fatal error, or too many tasks aborted by script budgets): say so in the failure. The
+                    // The page stopped for good (a fatal error): say so in the failure. The
                     // step still tries again: the frame of the page that stays can change (a picture, a layout) after the stop.
                     if let (Try::Again(f), Some(why)) = (&mut tried, p.stopped()) {
                         f.message = format!("{} (the page stopped: {why})", f.message);
@@ -1336,6 +1336,9 @@ const COVER_WAIT: Duration = Duration::from_secs(1);
 /// timer that always runs never gives two such looks; it was held to the time limit of the step.
 const IDLE_GRACE: Duration = Duration::from_millis(150);
 
+/// How long a `shot` waits for a page whose scripts keep changing it (an entrance animation ends in this time; a counter never does).
+const MOVING_GRACE: Duration = Duration::from_secs(1);
+
 /// How long a navigation waits after `load` for the requests that the page started after it. A page that is idle sooner ends sooner.
 const LOAD_GRACE: Duration = Duration::from_millis(50);
 
@@ -1567,6 +1570,9 @@ fn ready(p: &mut Page, at_end: bool) -> Look {
 /// in a row. Stops at `end`. Gives a `not ready` note when it stopped before, and the logs of the page that the looks took.
 fn settle(p: &mut Page, end: Instant) -> (Option<String>, Vec<Log>) {
     let (t0, mut calm, mut logs) = (Instant::now(), 0u8, Vec::new());
+    // When a look first found the page quiet, when its document last changed after that, and the revisions of that change. A page whose
+    // timers always run is ready `IDLE_GRACE` after the last change, and `MOVING_GRACE` after the first quiet look at the latest.
+    let mut quiet_since: Option<(Instant, Instant, (u64, u64))> = None;
     let note = loop {
         let at_end = bare_net::vclock::instant() >= end;
         let r = ready(p, at_end);
@@ -1582,18 +1588,19 @@ fn settle(p: &mut Page, end: Instant) -> (Option<String>, Vec<Log>) {
         let quiet = r.idle.is_ok() && !p.images_pending() && !p.fonts_pending();
         if quiet && !r.text.is_empty() {
             calm = if r.ran { 0 } else { calm + 1 };
-            if calm >= 2 {
-                break None;
+            let (now, seen) = (bare_net::vclock::instant(), (p.revision(), p.text_revision()));
+            let (first, last, rev) = quiet_since.get_or_insert((now, now, seen));
+            if *rev != seen {
+                (*last, *rev) = (now, seen);
             }
-            // A script that runs on every look (an animation frame loop) keeps `calm` at 0: the limit ends the wait.
-            if at_end {
-                break Some(format!("not ready: scripts still running after {ms} ms"));
+            if calm >= 2 || now >= *last + IDLE_GRACE || now >= *first + MOVING_GRACE {
+                break None;
             }
         } else if quiet && !r.ran && r.next.is_none() {
             // Empty and nothing can change it: no task, no request, no timer.
             break Some(format!("not ready: body empty after {ms} ms, 0 requests pending"));
         } else {
-            calm = 0;
+            (calm, quiet_since) = (0, None);
             if at_end {
                 break Some(format!("not ready: {} after {ms} ms, {}", if r.text.is_empty() { "body empty" } else { "still loading" }, if r.waits.is_empty() { waits(&p.pending()) } else { r.waits }));
             }
@@ -2096,7 +2103,7 @@ impl Report {
             .iter()
             .map(|(line, r)| {
                 format!(
-                    "{{\"line\":{line},\"url\":{},\"status\":{},\"bytes\":{},\"ms\":{:.1},\"at_ms\":{:.1},\"phases_ms\":[{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}],\"reused\":{},\"h2\":{}{}}}",
+                    "{{\"line\":{line},\"url\":{},\"status\":{},\"bytes\":{},\"ms\":{:.1},\"at_ms\":{:.1},\"phases_ms\":[{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}],\"reused\":{},\"h2\":{}{}{}}}",
                     s(&r.url),
                     r.status,
                     r.bytes,
@@ -2110,6 +2117,7 @@ impl Report {
                     r.body as f64 / 1000.0,
                     r.reused,
                     r.h2,
+                    if r.cached { ",\"cached\":true" } else { "" },
                     r.error.as_ref().map_or(String::new(), |e| format!(",\"error\":{}", s(e)))
                 )
             })

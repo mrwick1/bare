@@ -56,6 +56,7 @@ mod font_size_family_tests;
 mod rare_font_lists_tests;
 pub mod rule_cache;
 pub mod shapes;
+mod system;
 mod scan;
 mod has_names;
 #[cfg(test)]

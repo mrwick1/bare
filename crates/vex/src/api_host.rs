@@ -443,8 +443,9 @@ impl Realm {
             if p.is_none() && x.has_flag(F_LAZYM) && self.hs_lazy(x, Some(key))? {
                 p = self.hs_plain(x, key);
                 // The host may put the member on an object nearer in the chain (an interface prototype, asked from the end of the
-                // chain). Read the chain again, once: the objects before `x` were asked already, so they are not asked twice.
-                if p.is_none() && x != o && std::mem::take(&mut again) {
+                // chain). Read the chain again, once: the objects before `x` were asked already, so they are not asked twice. Also when
+                // `x` got the member too: the nearer one wins.
+                if x != o && std::mem::take(&mut again) {
                     open.clear();
                     c = Some(o);
                     continue;
@@ -646,3 +647,7 @@ mod index_probe_tests;
 #[cfg(test)]
 #[path = "api_host_lazy_name_tests.rs"]
 mod lazy_name_tests;
+
+#[cfg(test)]
+#[path = "api_host_plain_miss_tests.rs"]
+mod plain_miss_tests;

@@ -529,15 +529,22 @@ impl Plan {
                 let (_, padding) = block::border_padding(cx, style, 0.0);
                 let bp = cell.border.horizontal() + padding.horizontal();
                 let (min, max) = intrinsic::sizes(cx, n);
-                let (min, max) = (min + bp, max + bp);
                 let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
+                let limit = |p| match style.get(p) {
+                    // A percent does not count here.
+                    Value::Length(Length::Percent(_)) => None,
+                    v => block::resolve(cx, v, None).map(|w| if border_box { w.max(bp) } else { w + bp }),
+                };
+                // `max-width` cuts the longest word too, as in Chrome.
+                let (lo, hi) = (limit(Property::MinWidth).unwrap_or(0.0), limit(Property::MaxWidth).unwrap_or(f32::INFINITY));
+                let (min, max) = ((min + bp).min(hi).max(lo), (max + bp).min(hi).max(lo));
                 match style.get(Property::Width) {
                     Value::Length(Length::Percent(p)) => (min, max, p, None),
                     v => match block::resolve(cx, v, None) {
                         // A cell with a width is as wide as it asks for, or as its longest word needs. Its text on
                         // one line does not count (as in Chrome and Firefox).
                         Some(w) => {
-                            let w = if border_box { w.max(bp) } else { w + bp };
+                            let w = if border_box { w.max(bp) } else { w + bp }.min(hi).max(lo);
                             (min, w.max(min), 0.0, Some(w))
                         }
                         None => (min, max, 0.0, None),
@@ -914,8 +921,9 @@ struct Laid {
     frag: usize,
     from: usize,
     end: usize,
-    /// The height of the border box, and the baseline from its top.
+    /// The height of the border box, the part of it that the content needs with the border and the padding, and the baseline from its top.
     h: f32,
+    natural: f32,
     base: Option<f32>,
 }
 
@@ -990,12 +998,14 @@ fn layout_inner(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, plan: &Plan)
                         let done = block::sized_with(cx, cn, Space { width: space.width, height: None }, Some((content, 0.0, 0.0)), None, Pos::default(), Some((cell.border, padding)));
                         l.frag = done.fragment;
                         l.h = done.height;
+                        l.natural = done.content + cell.border.vertical() + padding.vertical();
                         l.base = done.baseline;
                     }
                     Src::Run { parent, first, last } => {
                         let (h, base) = run_layout(cx, parent, first, last, cw);
                         l.frag = usize::MAX;
                         l.h = h;
+                        l.natural = h;
                         l.base = base;
                     }
                 }
@@ -1114,7 +1124,8 @@ fn layout_inner(cx: &mut Cx, node: NodeId, space: Space, bp: Sides, plan: &Plan)
                 let l = laid[ci as usize];
                 let (r0, r1) = (cell.row as usize, (cell.row + cell.rows) as usize);
                 let h = height[r0..r1].iter().sum::<f32>() + (cell.rows - 1) as f32 * vs;
-                let natural = l.h.max(cell.min_h);
+                // The content moves, not the `height` of the cell (Chrome).
+                let natural = l.natural;
                 let dy = match align_of(cx, &cell) {
                     Align::Top => 0.0,
                     Align::Middle => crate::font::share(h - natural, 2.0),

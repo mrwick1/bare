@@ -44,7 +44,7 @@ pub use bare_css::path::GeometryMath;
 pub(crate) use bare_css::path::NativeMath;
 use bare_css::path::{Flat, Sub, path};
 use bare_css::values::{Length, Property, Value};
-use bare_html::dom::{Document, NodeData, NodeId};
+use bare_html::dom::{Document, NodeData, NodeId, Own};
 use bare_layout::font::{Face, Metrics};
 
 /// Where a user space is in pixels: the matrix `[a c e; b d f]`, so a point goes to `(a x + c y + e, b x + d y + f)`. `s` is the pixels for
@@ -1149,7 +1149,7 @@ const MAX_SIDE: f32 = 4096.0;
 
 /// The size of the picture that an `<svg>` element gives: `width` and `height`, else the `viewBox`, else 300 by 150 (SVG 2, "sizing"). One
 /// side with a `viewBox` gives the other by its ratio.
-fn file_size(doc: &Document, root: NodeId) -> Option<(u32, u32)> {
+fn file_size(doc: &Document, root: NodeId) -> Option<((u32, u32), Own)> {
     let view = attr(doc, root, "viewBox").and_then(|v| {
         let mut n = v.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(|t| t.parse::<f32>().ok());
         let (_, _, c, d) = (n.next()??, n.next()??, n.next()??, n.next()??);
@@ -1158,6 +1158,12 @@ fn file_size(doc: &Document, root: NodeId) -> Option<(u32, u32)> {
     // An `em` is the 16 pixels of a page with no style.
     let side = |v: &str| num(v).or_else(|| num(v.trim().strip_suffix("em")?.trim_end_matches('r')).map(|n| n * 16.0));
     let (w, h) = (attr(doc, root, "width").and_then(side), attr(doc, root, "height").and_then(side));
+    let own = match (w, h, view) {
+        (Some(w), Some(h), _) => Own { w, h, ratio: w / h },
+        (None, None, Some((c, d))) => Own { w: 0.0, h: 0.0, ratio: c / d },
+        (_, _, Some((c, d))) => Own { w: w.or(h.map(|h| h * c / d)).unwrap_or(0.0), h: h.or(w.map(|w| w * d / c)).unwrap_or(0.0), ratio: c / d },
+        _ => Own { w: w.unwrap_or(300.0), h: h.unwrap_or(150.0), ratio: 0.0 },
+    };
     let (w, h) = match (w, h, view) {
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some((c, d))) => (w, w * d / c),
@@ -1165,20 +1171,20 @@ fn file_size(doc: &Document, root: NodeId) -> Option<(u32, u32)> {
         (None, None, Some(v)) => v,
         _ => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
     };
-    ((1.0..=MAX_SIDE).contains(&w) && (1.0..=MAX_SIDE).contains(&h)).then_some((w.round() as u32, h.round() as u32))
+    ((1.0..=MAX_SIDE).contains(&w) && (1.0..=MAX_SIDE).contains(&h)).then_some(((w.round() as u32, h.round() as u32), own))
 }
 
 /// An SVG file as the pixels of an `<img>`: its width, its height and `0xAARRGGBB` pixels. The shapes are drawn by the painter of an inline
 /// `<svg>` (see above), at the size of the file. The file is put in a page and painted twice, on white and on black: the difference of
 /// the two gives the alpha of each pixel. `None` for a file that is too long, has no `<svg>` or has a side over `MAX_SIDE`.
 pub fn bitmap(text: &str) -> Option<(u32, u32, Vec<u32>)> {
-    let (_, (w, h), _) = parse_file(text)?;
+    let (_, (w, h), ..) = parse_file(text)?;
     Some((w, h, bitmap_at(text, (w, h))))
 }
 
 /// The pixels of `bitmap` at another size. A file with no `viewBox` stretches; one with a `viewBox` fits as its `preserveAspectRatio` says.
 pub fn bitmap_at(text: &str, (w, h): (u32, u32)) -> Vec<u32> {
-    let Some((mut doc, size, root)) = parse_file(text) else { return Vec::new() };
+    let Some((mut doc, size, root, _)) = parse_file(text) else { return Vec::new() };
     if (w, h) != size && view_box(&doc, root).is_none() {
         doc.set_attr(root, "viewBox", &format!("0 0 {} {}", size.0, size.1));
         doc.set_attr(root, "preserveAspectRatio", "none");
@@ -1189,12 +1195,12 @@ pub fn bitmap_at(text: &str, (w, h): (u32, u32)) -> Vec<u32> {
 }
 
 /// `bitmap` without its pixels: the size, and whether the file is one that `bitmap` accepts. The pixels come from `bitmap` when they are read.
-pub fn bitmap_size(text: &str) -> Option<(u32, u32)> {
-    parse_file(text).map(|(_, size, _)| size)
+pub fn bitmap_size(text: &str) -> Option<((u32, u32), Own)> {
+    parse_file(text).map(|(_, size, _, own)| (size, own))
 }
 
 /// The page of an SVG file, the size of its picture and its `<svg>`.
-fn parse_file(text: &str) -> Option<(Document, (u32, u32), NodeId)> {
+fn parse_file(text: &str) -> Option<(Document, (u32, u32), NodeId, Own)> {
     if text.len() > MAX_FILE {
         return None;
     }
@@ -1210,8 +1216,8 @@ fn parse_file(text: &str) -> Option<(Document, (u32, u32), NodeId)> {
         }
         stack.extend(doc.children(n));
     };
-    let size = file_size(&doc, root)?;
-    Some((doc, size, root))
+    let (size, own) = file_size(&doc, root)?;
+    Some((doc, size, root, own))
 }
 
 /// The pixels of the page of an SVG file. One page for both pictures: style, layout and display list are made once. Only the color under the shapes changes.
@@ -1266,7 +1272,7 @@ mod file_tests {
     #[test]
     fn the_size_alone_agrees_with_the_bitmap() {
         for t in ["<svg viewBox=\"0 0 20 10\"><rect width=\"20\" height=\"10\"/></svg>", "<svg width=\"5000\" height=\"5\"></svg>", "<p>no</p>", "<!-- <svg --><p>x</p>", "<svg width=\"3\" height=\"2\"></svg>"] {
-            assert_eq!(super::bitmap_size(t), bitmap(t).map(|b| (b.0, b.1)), "{t}");
+            assert_eq!(super::bitmap_size(t).map(|s| s.0), bitmap(t).map(|b| (b.0, b.1)), "{t}");
         }
         assert!(super::bitmap_size(&format!("<svg>{}</svg>", " ".repeat(super::MAX_FILE))).is_none());
     }

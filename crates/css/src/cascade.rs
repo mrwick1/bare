@@ -724,7 +724,7 @@ fn radio(doc: &Document, el: NodeId) -> bool {
     doc.is_html(el, "input") && doc.find_atom("type").and_then(|t| doc.attr(el, t)).is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
 }
 /// The attributes that presentational hints read (`hints.rs`). A cell reads the table above it, so they reach the subtree.
-const HINT_ATTRS: [&str; 13] = ["align", "border", "cellpadding", "cellspacing", "clear", "fill", "height", "nowrap", "overflow", "stroke", "valign", "viewBox", "width"];
+const HINT_ATTRS: [&str; 18] = ["align", "border", "bordercolor", "cellpadding", "cellspacing", "clear", "color", "fill", "frameborder", "height", "noshade", "nowrap", "overflow", "size", "stroke", "valign", "viewBox", "width"];
 
 /// Where a selector reads a state, seen from the element that it styles. The order is the cost of a change of the state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -988,7 +988,7 @@ impl RuleSet {
                 Mark::Link { parent, .. } | Mark::Unlink { parent, .. } => Some(parent),
                 Mark::Text { node } => doc.parent(node),
                 Mark::Attr { el, .. } | Mark::Ui { el } => doc.parent(el),
-                Mark::Image { .. } | Mark::Container { .. } => None,
+                Mark::Image { .. } | Mark::Pixels { .. } | Mark::Container { .. } => None,
             };
             out.extend(std::iter::successors(at, |&n| doc.parent_or_host(n)).filter(|&n| matches!(*doc.data(n), NodeData::Element { .. })).map(|n| (n, false)));
         }
@@ -1009,7 +1009,7 @@ impl RuleSet {
                     // Set to the value that it had: nothing changed.
                     return true;
                 }
-                let named = |list: &[&str]| list.iter().any(|&n| doc.find_atom(n) == Some(name));
+                let named = |list: &[&str]| list.contains(&doc.atom_str(name));
                 let r = self.reach();
                 let mut scope = r.attr.get(&name).copied().unwrap_or_default();
                 if sc.form != Scope::None {
@@ -1055,6 +1055,8 @@ impl RuleSet {
             Mark::Ui { .. } => {}
             // The size of the picture is in the hints of the element.
             Mark::Image { el } => Scopes::at(Scope::Own, el, doc, out),
+            // The same size: the hints of the element stay.
+            Mark::Pixels { .. } => {}
             // The conditions and the units of what is inside read it.
             Mark::Container { el } => out.push((el, true)),
         }
@@ -2818,7 +2820,8 @@ impl RuleSet {
         let Some(found) = out.iter().find(|d| d.property == property) else { return Value::Unset };
         let mut value = found.value;
         if let Value::Var(_) = value {
-            // No `var()` is left: the text has a `light-dark()`.
+            // No `var()` is left: the text has a `light-dark()` or a system color.
+            let text = crate::system::replace(&text).unwrap_or(text);
             let Some(text) = var::pick_scheme(&text, dark()) else { return Value::Unset };
             (side, out) = (Side::default(), Vec::new());
             parse_declaration(&decl.name, &text, false, &mut side, &mut out);
@@ -3675,11 +3678,13 @@ const _: () = assert!(std::mem::size_of::<ComputedStyle>() == 8 * Property::CORE
 /// (`medium`), which has another size for `monospace`. With no bit it is a multiple of an initial size (`em`, `%`).
 const ABSOLUTE: u32 = 1 << 31;
 const WORD: u32 = 1 << 30;
+/// Four bits, top side first: the border of the side has two tones (`inset`, `groove`), its color is `currentcolor` and the box is not a table or a cell.
+const PLAIN: u32 = 1 << 26;
 
 impl ComputedStyle {
     /// The number of the set of custom properties.
     fn custom(&self) -> u32 {
-        self.1 & !(ABSOLUTE | WORD)
+        self.1 & (PLAIN - 1)
     }
 
     /// The style of an element that has no rule at all, and whose parent has none.
@@ -3742,6 +3747,11 @@ impl ComputedStyle {
     /// The value of a property that is a length in pixels. 0 if it is not (a percent, or `auto`): ask `get` first for those.
     pub fn px(&self, property: Property) -> f32 {
         as_px(self.get(property))
+    }
+
+    /// The color that a border with two tones is drawn from. Chrome takes a light gray for `currentcolor`, whatever `color` is.
+    pub fn relief(&self, side: usize) -> Color {
+        if self.1 & PLAIN << side != 0 { Color { r: 238, g: 238, b: 238, a: 255 } } else { self.color(Property::ALL[Property::BorderTopColor as usize + side]) }
     }
 
     /// The value of a property that is a color. Black if it is not one.
@@ -4255,6 +4265,7 @@ fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &Co
             out[p as usize] = Value::Color(as_color(out[TextColor as usize]));
         }
     }
+    let mut plain = 0;
     // A border with no style has no width. Chrome gives the others a whole number of pixels: under 1 px is 1 px, and
     // above goes down (`StyleBuilderConverter::ConvertBorderWidth`). The computed value has that width, so layout and
     // paint both use it, and `0.4px` does not move the boxes under it.
@@ -4266,6 +4277,12 @@ fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &Co
             && x > 0.0
         {
             out[w] = Value::Length(Length::Px(if x < 1.0 { 1.0 } else { x.floor() }));
+            if matches!(out[BorderTopStyle as usize + side], Value::Keyword(Keyword::Inset | Keyword::Outset | Keyword::Groove | Keyword::Ridge))
+                && !matches!(out[Display as usize], Value::Keyword(Keyword::Table | Keyword::InlineTable | Keyword::TableCell))
+                && matches!(winners[BorderTopColor as usize + side], None | Some(Value::Keyword(Keyword::CurrentColor) | Value::Initial | Value::Unset))
+            {
+                plain |= PLAIN << side;
+            }
         }
     }
     // `visible` and `clip` do not scroll. With the other side a scroll container, they become `auto` and `hidden` (CSS
@@ -4281,7 +4298,7 @@ fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &Co
             };
         }
     }
-    ComputedStyle(out, kind, 0)
+    ComputedStyle(out, kind | plain, 0)
 }
 
 /// A `min()`, `max()` or `clamp()`: the units now, the percent at layout time (unless the property takes the percent now).
@@ -4782,7 +4799,9 @@ mod tests {
             let mut rules = RuleSet::new(VIEW);
             rules.add(&mut doc, UA_CSS, Origin::UserAgent);
             rules.add(&mut doc, sheet, Origin::Author);
-            assert_eq!(rules.user_flags(), if sheet.contains(":hover") { crate::selector::USES_HOVER } else { 0 });
+            // The built-in sheet reads the focus for its focus ring.
+            use crate::selector::{USES_FOCUS, USES_HOVER};
+            assert_eq!(rules.user_flags(), USES_FOCUS | if sheet.contains(":hover") { USES_HOVER } else { 0 });
             before.change(&rules.compute(&doc))
         };
         assert_eq!(change("#a:hover { color: red }", "b"), Change::Same);
