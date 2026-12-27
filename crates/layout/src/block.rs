@@ -175,7 +175,7 @@ fn scaled_width(cx: &Cx, node: NodeId, (w, h): (f32, f32), height: Option<f32>, 
         return w;
     }
     let style = cx.tree.style(node);
-    let ratio = if let Value::Number(r) = style.get(Property::AspectRatio) { r } else { w / h };
+    let ratio = if let Value::Number(r) = style.get(Property::AspectRatio) { r.abs() } else { w / h };
     let (border, padding) = border_padding(cx, style, cb.0.unwrap_or(0.0));
     let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
     let size = |p, base, bp: f32| resolve(cx, style.get(p), base).map(|v| if border_box { (v - bp).max(0.0) } else { v });
@@ -217,6 +217,14 @@ fn content_width(cx: &mut Cx, node: NodeId, k: Keyword, cb: f32) -> f32 {
         }
     };
     if style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox) { w + bp } else { w }
+}
+
+/// The content width of a `<button>` with `display: block` or `flex` and `width: auto`: it fits its content (HTML, 15.5.2).
+#[cold]
+#[inline(never)]
+fn button_width(cx: &mut Cx, node: NodeId, cb: f32, bp: f32) -> f32 {
+    let w = content_width(cx, node, Keyword::FitContent, cb);
+    if cx.tree.style(node).get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox) { w - bp } else { w }
 }
 
 /// The four sides of something: margins, borders or padding.
@@ -399,7 +407,10 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         Some(p) => p.widths(cx, forced, space.width, bp.horizontal()),
         None => match forced {
             Some(known) => known,
-            None => own_widths(cx, node, style, space, bp.horizontal(), natural_size),
+            None => {
+                let own = if control == Some(crate::controls::Control::Button) && style.get(Property::Width) == Value::Keyword(Keyword::Auto) { Some((button_width(cx, node, space.width, bp.horizontal()), 0.0)) } else { natural_size };
+                own_widths(cx, node, style, space, bp.horizontal(), own)
+            }
         },
     };
     if fits {
@@ -556,9 +567,9 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
             done.content
         }
     };
-    // Chrome centers the content of a `<button>` in its height.
-    if control == Some(crate::controls::Control::Button) && content_height > natural + gy {
-        let dy = (content_height - gy - natural) / 2.0;
+    // Chrome centers the content of a `<button>` in its height. The items of a grid or a flex button have that height for themselves.
+    if control == Some(crate::controls::Control::Button) && content_height > natural + gy && !matches!(style.get(Property::Display), Value::Keyword(Keyword::Grid | Keyword::InlineGrid | Keyword::Flex | Keyword::InlineFlex)) {
+        let dy = crate::font::share(content_height - gy - natural, 2.0);
         let mut j = fragment + 1;
         while j < cx.out.len() {
             cx.out[j].rect.y += dy;
@@ -687,12 +698,13 @@ pub fn out_of_flow(cx: &mut Cx, at: usize, pad: Rect, fixed: bool, abs: bool) {
     }
 }
 
-/// `aspect-ratio` with an `auto` height: the height comes from the width, for the content box or the border box (CSS Sizing 4).
+/// `aspect-ratio` with an `auto` height: the height comes from the width, for the content box or the border box (CSS Sizing 4). The ratio of
+/// a picture (`auto 3/2`, a negative number) is always of the content box.
 #[inline]
 fn ratio_height(style: &ComputedStyle, width: f32, bp: &Sides) -> Option<f32> {
     let Value::Number(r) = style.get(Property::AspectRatio) else { return None };
-    let border_box = style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
-    Some(if border_box { ((width + bp.horizontal()) / r - bp.vertical()).max(0.0) } else { width / r })
+    let border_box = r > 0.0 && style.get(Property::BoxSizing) == Value::Keyword(Keyword::BorderBox);
+    Some(if border_box { ((width + bp.horizontal()) / r - bp.vertical()).max(0.0) } else { width / r.abs() })
 }
 
 /// How thick the scrollbars of a box with this `overflow` are, 0 for none.
@@ -792,7 +804,10 @@ fn axis(cx: &mut Cx, cb: f32, start: Option<f32>, end: Option<f32>, size: Option
             // Nothing is `auto`: `auto` margins share what is left, else the end is ignored (left to right).
             let rest = cb - s - e - z - bp;
             match m {
-                (None, None) if rest >= 0.0 => (s, z, rest / 2.0, rest / 2.0),
+                (None, None) if rest >= 0.0 => {
+                    let half = crate::font::share(rest, 2.0);
+                    (s, z, half, rest - half)
+                },
                 (None, None) => (s, z, 0.0, rest),
                 (None, Some(b)) => (s, z, rest - b, b),
                 (Some(a), None) => (s, z, a, rest - a),
@@ -854,7 +869,10 @@ pub(crate) fn solve_margins(ml: Option<f32>, mr: Option<f32>, cb: f32, bp: f32, 
         Some(w) => {
             let rest = cb - bp - w;
             match (ml, mr) {
-                (None, None) if rest >= 0.0 => (w, rest / 2.0, rest / 2.0),
+                (None, None) if rest >= 0.0 => {
+                    let half = crate::font::share(rest, 2.0);
+                    (w, half, rest - half)
+                },
                 (None, None) => (w, 0.0, rest),
                 (None, Some(r)) if rest - r >= 0.0 => (w, rest - r, r),
                 (None, Some(_)) => (w, 0.0, rest),
@@ -877,9 +895,12 @@ pub(crate) fn ratio_width(cx: &Cx, style: &ComputedStyle, cb_height: Option<f32>
     let Value::Number(r) = style.get(Property::AspectRatio) else { return None };
     let h = resolve(cx, style.get(Property::Height), cb_height)?;
     if style.get(Property::BoxSizing) != Value::Keyword(Keyword::BorderBox) {
-        return Some(h * r);
+        return Some(h * r.abs());
     }
     let (border, padding) = border_padding(cx, style, cb_width);
+    if r < 0.0 {
+        return Some((h - border.vertical() - padding.vertical()).max(0.0) * -r);
+    }
     Some((h * r - border.horizontal() - padding.horizontal()).max(0.0))
 }
 
@@ -1153,7 +1174,7 @@ pub(crate) mod tests {
     /// The default font of the tests. Their expected numbers come from the box model and from a letter of 0.6 em wide (`font::LETTER`, Noto Sans
     /// Mono), so a page that sets no `font-family` gets `monospace`. The initial `font-family` is `sans-serif`: a test of proportional text
     /// uses `run_in` and `rect_in` with no default font (`font::tests`).
-    pub const MONO: &str = "html { font-family: monospace }";
+    pub const MONO: &str = "html { font-family: monospace; font-size: 16px }";
 
     pub fn run(html: &str, css: &str) -> (Document, crate::fragment::Layout) {
         run_in(html, css, MONO)
@@ -1566,7 +1587,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_very_deep_tree_stops_at_the_limit() {
-        let (_, layout) = run(&"<div>".repeat(50_000), "");
-        assert!(layout.fragments.len() <= super::MAX_DEPTH + 3, "{}", layout.fragments.len());
+        // A debug build needs more than the 2 MB stack of a test thread for `MAX_DEPTH` levels.
+        let fragments = std::thread::Builder::new().stack_size(64 << 20).spawn(|| run(&"<div>".repeat(50_000), "").1.fragments.len()).unwrap().join().unwrap();
+        assert!(fragments <= super::MAX_DEPTH + 3, "{fragments}");
     }
 }

@@ -12,11 +12,13 @@ mod analytic;
 #[cfg(test)]
 mod analytic_tests;
 pub mod bars;
+mod blur;
 pub mod canvas;
 #[cfg(test)]
 mod canvas_radius_tests;
 pub mod display;
 pub mod effect;
+mod emoji;
 mod glyf;
 pub mod glyphs;
 pub mod gradient;
@@ -36,6 +38,7 @@ mod round;
 #[cfg(test)]
 mod round_tests;
 mod shadow;
+mod slide;
 mod smooth;
 mod stroke;
 #[cfg(test)]
@@ -135,9 +138,17 @@ fn dev(r: IRect, s: f32) -> IRect {
     if s == 1.0 { r } else { IRect { x0: px(r.x0, s), y0: px(r.y0, s), x1: px(r.x1, s), y1: px(r.y1, s) } }
 }
 
+/// Give the pixels of `r` outside of `sh` their old colors back. `saved`: those of the corners.
+fn uncover(canvas: &mut Canvas, r: IRect, mut saved: &[u32], sh: &canvas::Shape) {
+    for c in sh.corners(r) {
+        canvas.restore_outside(c, saved, sh);
+        saved = &saved[c.area()..];
+    }
+}
+
 /// `sh` in device pixels.
 fn dev_shape(sh: &canvas::Shape, s: f32) -> canvas::Shape {
-    canvas::Shape { r: dev(sh.r, s), rad: sh.rad.map(|v| v * s) }
+    canvas::Shape { r: dev(sh.r, s), rad: sh.rad.map(|v| v * s), under: sh.under.map(|v| v * s) }
 }
 
 impl Painter {
@@ -195,7 +206,7 @@ impl Painter {
         clips.push(canvas.bounds());
         // The translation of what is drawn now: the scroll offsets of the page and of the containers around it.
         let off = view.map_or((0, 0), |v| (-((v.scroll.x * s).round() as i32), -((v.scroll.y * s).round() as i32)));
-        let mut st = State { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, view, scale: s, base: (0, 0) };
+        let mut st = State { glyphs, list, clips, layers, saved, rounds, offsets, scaled, row, spare, view, scale: s, base: (0, 0), slide: (0.0, 0.0) };
         items(&mut st, canvas, &list.items, off);
         st.saved.shrink_to(KEPT_BACKDROP);
         st.row.clear();
@@ -243,22 +254,39 @@ struct State<'a, 'v> {
     scale: f32,
     /// Where the corner of the window is on the canvas: not (0, 0) in the bitmap of an effect.
     base: (i32, i32),
+    /// The part of a pixel that a transform moves the items by, in device pixels (`Item::PushSlide`).
+    slide: (f32, f32),
 }
 
 /// Draw `items` into `canvas`, moved by `off` device pixels. The items are in CSS pixels, and go to device pixels at `st.scale`. The
 /// first clip of `st` is the one of `canvas`. A turned box calls it again for its own bitmap.
 fn items(st: &mut State, canvas: &mut Canvas, list: &[Item], off: (i32, i32)) {
-    if st.scale == 1.0 { items_at::<false>(st, canvas, list, off) } else { items_at::<true>(st, canvas, list, off) }
+    if st.slide != (0.0, 0.0) {
+        items_at::<true, true>(st, canvas, list, off)
+    } else if st.scale == 1.0 {
+        items_at::<false, false>(st, canvas, list, off)
+    } else {
+        items_at::<true, false>(st, canvas, list, off)
+    }
 }
 
-/// `items`. With `SCALED` false the scale is the constant 1, so each map to device pixels folds away.
-fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32)) {
+/// `items`. With `SCALED` false the scale is the constant 1, so each map to device pixels folds away. `SLID`: `st.slide` is not zero.
+fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32)) {
     let (list, view, s) = (st.list, st.view, if SCALED { st.scale } else { 1.0 });
     let bounds = canvas.bounds();
     let mut spacing = (0.0, 0.0);
     let mut each = items.iter();
+    if SLID {
+        canvas.by = st.slide;
+    }
     while let Some(&item) = each.next() {
         let clip = *st.clips.last().expect("the first clip is the canvas");
+        let item = if SLID {
+            let Some(item) = slide::draw(st, canvas, item, each.as_slice().first(), off, clip) else { continue };
+            item
+        } else {
+            item
+        };
         let (tx, ty) = off;
         let at = |r: IRect| {
             let r = dev(r, s);
@@ -270,10 +298,10 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
             Item::Circle { r, color } => canvas.stroke_circle(at(r), color, clip),
             Item::Ring { shape: k, color } => canvas.fill_ring(&shape(k), &shape(k + 1), color, clip),
-            Item::Shadow { shape: k, color, sigma: 0.0, .. } => canvas.fill_beside(&shape(k), &shape(k + 1), color, clip),
-            Item::Shadow { shape: k, color, sigma, inset } => {
-                let (soft, edge) = if inset { (k + 1, k) } else { (k, k + 1) };
-                canvas.fill_shadow(&shape(soft), &shape(edge), sigma * s, inset, color, clip);
+            Item::Shadow { shape: k, color } => canvas.fill_beside(&shape(k), &shape(k + 1), color, clip),
+            Item::Cast(k) => {
+                let c = &list.casts[k as usize];
+                canvas.fill_cast(&c.at(moved(&dev_shape(&c.edge, s), off), s, off), clip);
             }
             Item::Stroke { at: from, n, width, color } => {
                 if off == (0, 0) && s == 1.0 {
@@ -294,7 +322,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::Layer { r, at: k } => {
                 let l = &list.layers[k as usize];
                 let tile = (((l.tile.0 as f32 * s).round() as u32).max(1), ((l.tile.1 as f32 * s).round() as u32).max(1));
-                let l = layer::Layer { tile, origin: (px(l.origin.0, s), px(l.origin.1, s)), ..l.clone() };
+                let l = layer::Layer { tile, origin: (px(l.origin.0, s), px(l.origin.1, s)), part: l.part.map(|p| layer::Part { k: p.k.map(|k| k / f64::from(s)), ..p }), ..l.clone() };
                 canvas.draw_layer(at(r), clip, off, &l, st.scaled)
             }
             Item::Gradient { r, at: k } => {
@@ -318,19 +346,17 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 st.saved.truncate(from);
             }
             Item::PushRound(k) => {
-                // The pixels under the shape are kept; at `PopRound` the ones outside the curve get them back.
+                // The pixels under the corners are kept; at `PopRound` the ones outside the curve get them back.
                 let sh = shape(k);
-                let r = sh.r.intersect(clip).intersect(bounds);
+                let r = round::reach(sh.r, canvas.by).intersect(clip).intersect(bounds);
                 st.rounds.push((r, sh, st.saved.len()));
-                if !r.is_empty() {
-                    canvas.save(r, st.saved);
+                for c in sh.corners(r) {
+                    canvas.save(c, st.saved);
                 }
             }
             Item::PopRound => {
                 let (r, sh, from) = st.rounds.pop().expect("a round clip is open");
-                if !r.is_empty() {
-                    canvas.restore_outside(r, &st.saved[from..], &sh);
-                }
+                uncover(canvas, r, &st.saved[from..], &sh);
                 st.saved.truncate(from);
             }
             Item::PushClip(r) => st.clips.push(at(r).intersect(clip)),
@@ -362,9 +388,7 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::PushFixed => {
                 // A fixed box is cut by the window only, and does not move. The round clips that are open cut what they hold up to here.
                 for &(r, sh, from) in st.rounds.iter().rev() {
-                    if !r.is_empty() {
-                        canvas.restore_outside(r, &st.saved[from..], &sh);
-                    }
+                    uncover(canvas, r, &st.saved[from..], &sh);
                 }
                 st.offsets.push(off);
                 off = st.base;
@@ -372,9 +396,10 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             }
             Item::PopFixed => {
                 // The fixed box is now part of what the open round clips keep outside their curve.
-                for &(r, _, from) in st.rounds.iter() {
-                    if !r.is_empty() {
-                        canvas.save_over(r, &mut st.saved[from..]);
+                for &(r, sh, mut from) in st.rounds.iter() {
+                    for c in sh.corners(r) {
+                        canvas.save_over(c, &mut st.saved[from..]);
+                        from += c.area();
                     }
                 }
                 st.clips.pop();
@@ -403,9 +428,25 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
             Item::PushTransform { r, at: k, len } => {
                 let body = &each.as_slice()[..len as usize];
                 each.nth(len as usize);
-                turned(st, canvas, body, r, list.mats[k as usize], off, clip, bounds);
+                // The bitmap of the box has whole pixels: the matrix takes the part of a pixel.
+                let (mut m, by) = (list.mats[k as usize], std::mem::take(&mut st.slide));
+                if SLID && !bare_css::transform::is_turn(m) && bare_css::transform::is_flat(&m) {
+                    (m[4], m[5]) = (m[4] + by.0 / s, m[5] + by.1 / s);
+                }
+                canvas.by = (0.0, 0.0);
+                turned(st, canvas, body, r, m, off, clip, bounds);
+                (st.slide, canvas.by) = (by, by);
             }
-            Item::PopTransform | Item::PopEffect => {}
+            Item::PushSlide { x, y, len } => {
+                let body = &each.as_slice()[..len as usize];
+                each.nth(len as usize);
+                let by = st.slide;
+                st.slide = (by.0 + x * s, by.1 + y * s);
+                canvas.by = st.slide;
+                crate::items(st, canvas, body, off);
+                (st.slide, canvas.by) = (by, by);
+            }
+            Item::PopTransform | Item::PopSlide | Item::PopEffect => {}
             Item::PushEffect { r, at: k, len } => {
                 let body = &each.as_slice()[..len as usize];
                 each.nth(len as usize);
@@ -475,7 +516,7 @@ fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_
             }
         }
     }
-    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px) };
+    let mut sub = Canvas { width: w as u32, height: h as u32, pixels: canvas::Pixels::Own(px), by: (0.0, 0.0) };
     st.clips.push(sub.bounds());
     items(st, &mut sub, body, (-r.x0, -r.y0));
     st.clips.pop();
@@ -504,7 +545,7 @@ fn turned(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_
 
 /// `s` moved by `(dx, dy)` whole pixels.
 fn moved(s: &canvas::Shape, (dx, dy): (i32, i32)) -> canvas::Shape {
-    canvas::Shape { r: IRect { x0: s.r.x0 + dx, y0: s.r.y0 + dy, x1: s.r.x1 + dx, y1: s.r.y1 + dy }, rad: s.rad }
+    canvas::Shape { r: IRect { x0: s.r.x0 + dx, y0: s.r.y0 + dy, x1: s.r.x1 + dx, y1: s.r.y1 + dy }, rad: s.rad, under: s.under }
 }
 
 /// Draw one run of text. The letters are `font::width_of` apart, as layout placed them: whole units of 1/1000
@@ -530,7 +571,7 @@ fn letters<const SPACED: bool>(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: I
     if (baseline as f32 + size * 0.4) < clip.y0 as f32 || (baseline as f32 - size * 1.2) > clip.y1 as f32 {
         return;
     }
-    let px = font::lu(size) / 1000.0;
+    let px = font::cut(size) / 1000.0;
     let (mut units, mut extra): (Units, f32) = (0, 0.0);
     // The end of the Malayalam cluster that was drawn last: its other letters were drawn with it.
     let mut cluster = 0;
@@ -574,36 +615,35 @@ fn letters<const SPACED: bool>(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: I
     }
 }
 
-/// Draw a run of a style that names a web family. The run is cut where the face changes (`bare_layout::web::run_list`): a run of a web face is
-/// shaped again here, and drawn from its glyph list, with the kerning and the ligatures that layout measured. A run of the built-in face goes
-/// through `letters`. Only a run that reaches the clip is shaped.
-#[allow(clippy::too_many_arguments)]
-#[cold]
-fn web_text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (x, baseline): (f32, i32), size: f32, color: u32, chain: u16, spacing: (f32, f32), run: &str) {
+/// A part of a run of a style that names a web family (`web_parts`).
+enum WebPart<'t> {
+    /// Text of the built-in face.
+    Built(&'t str),
+    /// A glyph of an instance: the instance, the glyph, and its y in pixels.
+    Glyph(u16, u16, f32),
+}
+
+/// Give each part of the run to `f` with its x, until `f` gives false. The run is cut where the face changes (`bare_layout::web::run_list`): a
+/// run of a web face is shaped again here, with the kerning and the ligatures that layout measured.
+fn web_parts<'t>(chain: u16, run: &'t str, x: f32, size: f32, spacing: (f32, f32), mut f: impl FnMut(f32, WebPart<'t>) -> bool) {
     use bare_layout::web::{self, Pick};
-    if (baseline as f32 + size * 0.4) < clip.y0 as f32 || (baseline as f32 - size * 1.2) > clip.y1 as f32 {
-        return;
-    }
-    glyphs.web_faces();
-    let built = font::Face::web(chain).built_in();
     let (letter, word) = spacing;
+    let size = font::cut(size);
     let mut at = x;
     let mut shaped = Vec::new();
-    let was_slanted = glyphs.leaning();
     for (range, pick) in web::run_list(chain, run) {
-        if at > clip.x1 as f32 {
-            break;
-        }
         let part = &run[range.clone()];
-        let w = web::run_width(chain, run, range, pick) as f32 * size / 1000.0 + font::extra(part, spacing);
+        let w = web::run_width(chain, run, range, pick) as f32 * size / Face::web(chain).per_em() + font::extra(part, spacing);
         match pick {
-            Pick::Built => letters_from(canvas, glyphs, clip, at, baseline, size, color, built, spacing, part),
+            Pick::Built => {
+                if !f(at, WebPart::Built(part)) {
+                    return;
+                }
+            }
             Pick::Web(n) => {
                 shaped.clear();
-                let Some((upem, adjust, italic, bold)) = web::instance_of(n, |i, _| (i.tables.upem() as f32, i.adjust, i.synthetic_italic, i.synthetic_bold)) else { continue };
+                let Some((upem, adjust)) = web::instance_of(n, |i, _| (i.tables.upem() as f32, i.adjust)) else { continue };
                 if web::glyphs_of(n, part, &mut shaped) {
-                    glyphs.lean(was_slanted && italic);
-                    glyphs.embolden(bold);
                     let k = size * adjust / upem;
                     let (mut extra, mut last) = (0.0, usize::MAX);
                     for g in &shaped {
@@ -619,18 +659,52 @@ fn web_text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (x, baseline)
                                 extra += word;
                             }
                         }
-                        if c == ' ' || pen > clip.x1 as f32 {
-                            continue;
+                        if c != ' ' && !f(pen, WebPart::Glyph(n, g.id, g.y as f32 * k)) {
+                            return;
                         }
-                        glyph(canvas, glyphs, clip, (pen, baseline - (g.y as f32 * k).round() as i32), size, color, WEB + n, g.id);
                     }
-                    glyphs.lean(was_slanted);
-                    glyphs.embolden(false);
                 }
             }
         }
         at += w;
     }
+}
+
+/// Draw a run of a style that names a web family. A part of the built-in face goes through `letters`. Only a run that reaches the clip is shaped.
+#[allow(clippy::too_many_arguments)]
+#[cold]
+fn web_text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (x, baseline): (f32, i32), size: f32, color: u32, chain: u16, spacing: (f32, f32), run: &str) {
+    if (baseline as f32 + size * 0.4) < clip.y0 as f32 || (baseline as f32 - size * 1.2) > clip.y1 as f32 {
+        return;
+    }
+    glyphs.web_faces();
+    let built = Face::web(chain).built_in();
+    let was_slanted = glyphs.leaning();
+    let mut now = None;
+    web_parts(chain, run, x, size, spacing, |at, part| {
+        // The glyphs come from left to right.
+        if at > clip.x1 as f32 {
+            return false;
+        }
+        match part {
+            WebPart::Built(part) => {
+                (now, _) = (None, (glyphs.lean(was_slanted), glyphs.embolden(false)));
+                letters_from(canvas, glyphs, clip, at, baseline, size, color, built, spacing, part);
+            }
+            WebPart::Glyph(n, id, y) => {
+                if now != Some(n) {
+                    now = Some(n);
+                    let (italic, bold) = bare_layout::web::instance_of(n, |i, _| (i.synthetic_italic, i.synthetic_bold)).unwrap_or_default();
+                    glyphs.lean(was_slanted && italic);
+                    glyphs.embolden(bold);
+                }
+                glyph(canvas, glyphs, clip, (at, baseline - y.round() as i32), size, color, WEB + n, id);
+            }
+        }
+        true
+    });
+    glyphs.lean(was_slanted);
+    glyphs.embolden(false);
 }
 
 /// `text` for a run of a built-in face that starts at `x`.
@@ -652,6 +726,8 @@ fn glyph(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (at, baseline): 
     let e = glyphs.get(face_id, id, size, ((at - whole) * SUBPIXELS) as u8);
     if e.w > 0 {
         canvas.mask((whole as i32 + e.left as i32, baseline + e.top as i32), (e.w as usize, e.h as usize), glyphs.mask(e), color, clip);
+    } else if e.h > 0 {
+        canvas.color_glyph((whole as i32, baseline), glyphs.picture(e), color >> 24, clip);
     }
 }
 

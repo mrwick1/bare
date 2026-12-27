@@ -47,7 +47,7 @@ fn ink(c: &Canvas) -> Vec<(u32, u32)> {
 fn the_ink_of_a_web_face_ends_where_layout_puts_the_text() {
     let text = "AVATAR Wilfred";
     let t = FaceTables::new(Arc::from(LATO), &[]).unwrap();
-    let wide = t.unit_width(text, 0..text.len()) as f32 * 40.0 / 1000.0;
+    let wide = t.unit_width(text, 0..text.len()) as f32 * 40.0 / (1000 * bare_layout::font::FINE) as f32;
     let right = ink(&page(text, true)).iter().map(|p| p.0).max().unwrap() as f32;
     assert!((right - wide).abs() < 6.0, "the ink ends (the last letter has a side bearing) at {right}, layout says {wide}");
 }

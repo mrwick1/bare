@@ -18,7 +18,7 @@ pub struct Hints {
     shapes: [Option<Atom>; 9],
     /// The elements that hold what other elements use: like a `g`, they keep a style for what is in them.
     holders: [Option<Atom>; 6],
-    fonts: [Option<Atom>; 3],
+    plain: [Option<Atom>; 4],
     view_box: Option<Atom>,
     fill: Option<Atom>,
     stroke: Option<Atom>,
@@ -67,7 +67,7 @@ impl Hints {
             svg,
             shapes: ["g", "path", "line", "polyline", "polygon", "rect", "circle", "ellipse", "text"].map(|n| svg.and_then(|_| a(n))),
             holders: ["defs", "marker", "mask", "clipPath", "linearGradient", "radialGradient"].map(|n| svg.and_then(|_| a(n))),
-            fonts: ["font-size", "font-family", "font-weight"].map(|n| svg.and_then(|_| a(n))),
+            plain: ["font-size", "font-family", "font-weight", "overflow"].map(|n| svg.and_then(|_| a(n))),
             view_box: svg.and_then(|_| a("viewBox")),
             fill: svg.and_then(|_| a("fill")),
             stroke: svg.and_then(|_| a("stroke")),
@@ -193,7 +193,7 @@ impl Hints {
             size(&mut out, "height", attr(self.height, node));
             // A picture: its ratio sizes the missing side. Layout takes its own size when `width` is `auto`.
             if let Some(&(w, h, _)) = doc.image(node) {
-                out.push_str(&format!("aspect-ratio:{w}/{h};"));
+                out.push_str(&format!("aspect-ratio:auto {w}/{h};"));
             }
         } else if Some(name) == self.iframe {
             // A replaced element: 300 by 150 with no attribute (HTML, "Rendering", "Embedded content").
@@ -212,7 +212,7 @@ impl Hints {
             // ratio, so an author `width` keeps the shape.
             let side = |n, def| attr(n, node).and_then(number).unwrap_or(def);
             let (w, h) = (side(self.width, 300), side(self.height, 150));
-            out.push_str(&format!("width:{w}px;aspect-ratio:{w}/{h};"));
+            out.push_str(&format!("width:{w}px;aspect-ratio:auto {w}/{h};"));
         }
         if hidden {
             out.push_str("display:none;");
@@ -249,7 +249,7 @@ impl Hints {
             (w, h, _) => out.push_str(&format!("width:{};height:{};", w.as_deref().unwrap_or("300px"), h.as_deref().unwrap_or("150px"))),
         }
         if let Some((vw, vh)) = ratio {
-            out.push_str(&format!("aspect-ratio:{vw}/{vh};"));
+            out.push_str(&format!("aspect-ratio:auto {vw}/{vh};"));
         }
     }
 
@@ -260,8 +260,8 @@ impl Hints {
                 out.push_str(&format!("{property}:{v};"));
             }
         }
-        // The font of a `text`, also from the `svg` or a `g` above it. A bare number is in pixels.
-        for (name, property) in self.fonts.iter().zip(["font-size", "font-family", "font-weight"]) {
+        // The font of a `text`, also from the `svg` or a `g` above it, and the `overflow` of an `svg`. A bare number is in pixels.
+        for (name, property) in self.plain.iter().zip(["font-size", "font-family", "font-weight", "overflow"]) {
             if let Some(v) = name.and_then(|n| doc.attr(node, n)).filter(|v| !v.contains([';', '{', '}', '!'])) {
                 let px = property == "font-size" && v.trim().parse::<f32>().is_ok_and(f32::is_finite);
                 out.push_str(&format!("{property}:{}{};", v.trim(), if px { "px" } else { "" }));
@@ -385,21 +385,21 @@ mod tests {
         // No picture: only the attributes. The browser always hinted an `img`: its sheet made the `table` atom for every page.
         assert_eq!(h("<table></table><img width=5 height=6>", None), Some("width:5px;height:6px;".into()));
         assert_eq!(h("<img width=5 height=6>", None), Some("width:5px;height:6px;".into()));
-        assert_eq!(h("<img>", Some((20, 10))), Some("aspect-ratio:20/10;".into()));
-        assert_eq!(h("<img width=40>", Some((20, 10))), Some("width:40px;aspect-ratio:20/10;".into()));
-        assert_eq!(h("<img height=30>", Some((20, 10))), Some("height:30px;aspect-ratio:20/10;".into()));
-        assert_eq!(h("<img width=5 height=6>", Some((20, 10))), Some("width:5px;height:6px;aspect-ratio:20/10;".into()));
+        assert_eq!(h("<img>", Some((20, 10))), Some("aspect-ratio:auto 20/10;".into()));
+        assert_eq!(h("<img width=40>", Some((20, 10))), Some("width:40px;aspect-ratio:auto 20/10;".into()));
+        assert_eq!(h("<img height=30>", Some((20, 10))), Some("height:30px;aspect-ratio:auto 20/10;".into()));
+        assert_eq!(h("<img width=5 height=6>", Some((20, 10))), Some("width:5px;height:6px;aspect-ratio:auto 20/10;".into()));
     }
 
     #[test]
     fn an_svg_gets_its_size_and_paint_from_attributes() {
         let h = |html: &str| hint(html, "s").unwrap_or_default();
-        assert_eq!(h("<svg id=s width=24 height=24 viewBox='0 0 24 24' fill=none stroke=currentColor>"), "width:24px;height:24px;aspect-ratio:24/24;fill:none;stroke:currentColor;");
+        assert_eq!(h("<svg id=s width=24 height=24 viewBox='0 0 24 24' fill=none stroke=currentColor>"), "width:24px;height:24px;aspect-ratio:auto 24/24;fill:none;stroke:currentColor;");
         // No attribute: 300 by 150. A viewBox alone: the width of the box. One side and a viewBox: the other side follows the ratio.
         assert_eq!(h("<svg id=s>"), "width:300px;height:150px;");
-        assert_eq!(h("<svg id=s viewBox='0 0 20 10'>"), "--svg-fill:1;width:100%;aspect-ratio:20/10;");
-        assert_eq!(h("<svg id=s viewBox='0,0,20,10' width=40>"), "width:40px;aspect-ratio:20/10;");
-        assert_eq!(h("<svg id=s viewBox='0 0 20 10' height=40>"), "width:80px;height:40px;aspect-ratio:20/10;");
+        assert_eq!(h("<svg id=s viewBox='0 0 20 10'>"), "--svg-fill:1;width:100%;aspect-ratio:auto 20/10;");
+        assert_eq!(h("<svg id=s viewBox='0,0,20,10' width=40>"), "width:40px;aspect-ratio:auto 20/10;");
+        assert_eq!(h("<svg id=s viewBox='0 0 20 10' height=40>"), "width:80px;height:40px;aspect-ratio:auto 20/10;");
         // A view box with a zero side, or with text in it, is no ratio.
         assert_eq!(h("<svg id=s viewBox='0 0 0 10' width=60>"), "width:60px;height:150px;");
         assert_eq!(h("<svg id=s viewBox='0 0 x 10' width=60>"), "width:60px;height:150px;");
