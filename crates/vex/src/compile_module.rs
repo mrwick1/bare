@@ -96,11 +96,12 @@ pub fn compile_module(prog: &Program, facts: &Facts, atoms: &SharedAtoms) -> CR<
         info.imports.push(Imp { req: i.request, name: import_name(&i.name), slot });
     }
     let mut seen: HashMap<Cow<str>, ()> = HashMap::default();
-    let local = |vars: &mut Vec<LevelVar>, info: &mut ModInfo, name: &str, kind: VK, next: &mut u32| {
+    let mut props: HashMap<Box<str>, ()> = HashMap::default();
+    let mut local = |vars: &mut Vec<LevelVar>, info: &mut ModInfo, name: &str, kind: VK, next: &mut u32| {
         let (tdz, konst) = (matches!(kind, VK::Let | VK::Const | VK::Class), kind == VK::Const);
         if let Some(key) = keys.get(name) {
             vars.push(LevelVar { name: name.into(), slot: 0, tdz, konst, callee: false, env: Some(key.clone()) });
-            if !info.env_props.iter().any(|(k, _)| k == key) {
+            if props.insert(key.clone(), ()).is_none() {
                 info.env_props.push((key.clone(), tdz));
             }
             return;
