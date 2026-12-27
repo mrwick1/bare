@@ -11,6 +11,26 @@ pub mod turns;
 pub mod columns;
 pub mod containers;
 #[cfg(test)]
+mod align_clear_tests;
+#[cfg(test)]
+mod align_rest_tests;
+#[cfg(test)]
+mod chrome_sizes_tests;
+#[cfg(test)]
+mod hanging_space_tests;
+#[cfg(test)]
+mod button_width_tests;
+#[cfg(test)]
+mod select_room_tests;
+#[cfg(test)]
+mod shared_space_tests;
+#[cfg(test)]
+mod nowrap_atomic_tests;
+#[cfg(test)]
+mod static_place_tests;
+#[cfg(test)]
+mod picture_padding_tests;
+#[cfg(test)]
 mod boxes_contents_tests;
 mod breaks;
 #[cfg(test)]
@@ -25,6 +45,8 @@ mod text_css_tests;
 mod columns_tests;
 #[cfg(test)]
 mod turns_tests;
+#[cfg(test)]
+mod grid_math_tests;
 #[cfg(test)]
 mod grid_subgrid_tests;
 pub mod shape_outside;
@@ -42,6 +64,11 @@ pub mod grid;
 pub mod inline;
 pub mod intrinsic;
 pub mod keep;
+mod keep_items;
+#[cfg(test)]
+mod keep_items_tests;
+#[cfg(test)]
+mod list_number_tests;
 mod memo;
 pub mod scroll;
 pub mod flow;
@@ -54,6 +81,15 @@ mod flow_tests;
 pub mod shape;
 pub mod sticky;
 pub mod table;
+pub mod web;
+#[cfg(test)]
+mod web_tests;
+#[cfg(test)]
+mod keep_fonts_tests;
+#[cfg(test)]
+mod web_chrome_tests;
+#[cfg(test)]
+mod web_features_tests;
 pub mod text;
 
 use bare_css::cascade::Styles;
@@ -211,10 +247,11 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
         }
     }
     // The transforms: a plain move moves the box, and all that is inside it, in the same way. The layout of the others does not change.
-    let turned = turns::moves(&mut cx);
+    let (turned, slides) = turns::moves(&mut cx);
     fragment::absolute(&mut cx.out);
     let turns = turns::turns(&cx, turned);
-    Layout { fragments: cx.out, width: viewport.0, height, view: viewport, bars: cx.bars, work: cx.work, tracks: cx.tracks, kept, turns }
+    let font_requests = if web::active() { web::take_requests() } else { Vec::new() };
+    Layout { fragments: cx.out, width: viewport.0, height, view: viewport, bars: cx.bars, work: cx.work, tracks: cx.tracks, kept, turns, slides, font_requests, by_node: Default::default(), plain: Default::default() }
 }
 
 /// The fragments as text, one on each line, for tests and for `bare --layout`: the name (with `#id` if the element has

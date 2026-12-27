@@ -111,7 +111,7 @@ fn the_profile_keeps_the_caches() {
         s.run();
         drop(saver);
         drop(s);
-        assert!(dir.join("caches.bin").is_file());
+        assert!(dir.join("caches").is_dir() && !dir.join("caches.bin").exists());
         let st = Profile::open(&dir).unwrap().load().unwrap();
         assert_eq!(st.caches.len(), 1);
         assert_eq!(&*st.caches[0].2[0].body, b"kept");

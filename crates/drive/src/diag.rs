@@ -106,6 +106,7 @@ fn line(r: &Rec) -> String {
         (None, s) => s.to_string(),
     };
     let mock = if r.mock == 0 { String::new() } else { format!(" mock #{}", r.mock) };
+    let mock = if r.cached { format!("{mock} cached") } else { mock };
     format!("{what} {} {} {}B{mock} {:.0}ms #{}", kind(&r.url), crate::run::safe_url(&r.url), r.bytes, (r.ttfb + r.body) as f64 / 1000.0, r.id)
 }
 
