@@ -46,7 +46,7 @@ the display list, the offsets, the page bars and the field closure. The list rea
 | structure, text, attributes, style, sheets, form state that a rule reads, `:hover` `:active` `:focus` that a rule reads | `render_key` (`Browser::render_key`). A move bumps `Page::epoch` in `frame_now`. |
 | images (`<img>`, canvas, video, WebRTC frames) | `Document::set_image` moves `revision`, so `render_key` moves, `epoch` moves. |
 | CSS pictures (`background-image`, masks, markers), arrived late | `Page::relist` clears `listed`, the next pass builds the band again: `lists` moves. |
-| web fonts | Layout and paint do not read `Page::fonts` yet: `font_request` has no caller outside `fonts.rs` (to verify when layout starts to use it). When it does, a face that loads must move `render_key` or `epoch`. |
+| web fonts | The version of the face set is in the key of `frame_pass` (since #1484), so a face that loads moves `epoch`. Test: `page_still_font_tests.rs`. |
 | display list (band of the window) | `lists` counts each `build_band`. A scroll out of the band, a changed `select`, checkbox, radio or file text clears `built` or `listed`, so it builds and `lists` moves. |
 | page scroll, scroll of each inner scroller | `Shown.scroll` is a copy of `Browser::scroll()` (page x, y and the map of nodes). Compared with `==`. |
 | window size, dpr | `Shown.dev` and `Shown.scale`. A resize or a new scale also asks for a frame by itself. |
@@ -86,7 +86,7 @@ What reads the mark:
 
 ## Measurements
 
-Machine: this box (see `hostnamectl`), headless `cage` (pixman), `bare --window URL` (with the tab band), 5 s each, 3 runs per cell. Pages: `wgen.py`
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds, headless `cage` (pixman), `bare --window URL` (with the tab band), 5 s each, 3 runs per cell. Pages: `wgen.py`
 in `~/.cache/10wh/fix/still-window` (cards `height:30px`, `box-shadow: 0 1px 3px #0003` unless said, 1000 cards).
 Instructions: `perf stat -e instructions:u` on the process. Frames: `WAYLAND_DEBUG=client`, count of `wl_surface.commit()` (one extra run).
 rAF: callbacks in the first 4 s of the page, counted by the page itself. Spread: the three runs.
@@ -108,8 +108,9 @@ Frames are the `wl_surface.commit()` count in 5 s (one extra run). rAF is the ca
 
 Reading:
 
-- FIX 1 removes the frames that show the same picture: 35x to 48x fewer instructions on the no-change pages, 600 to 200,000 times less work
-  for a heavy shadow. The rAF rate stays at 241 in 4 s.
+- FIX 1 removes the frames that show the same picture: 48 times fewer instructions on the no-change page, 19 times on the clock and about 200 times
+  with a heavy shadow. The rAF rate stays at 241 in 4 s. A second measurement (2 runs, base and fix2 at the same time) gives the same: raf_noop
+  5,157-5,186 and 107, clock 5,337-5,338 and 274-275, canvas with 4000 plain cards 11,979-12,013 and 3,759-3,776, heavy shadow (1 run) 101,042 and 489.
 - A moving box still paints each frame (660 -> 657): the picture changes, so the key changes.
 - FIX 2 removes layout. What stays on the canvas pages is real paint work (`Canvas::fill`, `fill_shadow`, the shadow kernels), about
   11.6 M per frame for 4000 cards with shadows and 5.8 M for 4000 plain cards. The win is 2.08x with shadows and 3.17x without. The
@@ -132,10 +133,14 @@ Reading:
 - Also run: `page_tests`, `shell_modes_tests`, `shell_chrome_tests`, `shell_pages_tests`, `browser_canvas_images_tests`, `browser_canvas_tests`,
   `browser_click_layout_tests`, `bare-css` `cascade::` and `has_names_tests`.
 
+- `page_still_font_tests.rs`: a web font that arrives while a loop runs shows in the window, and the loop asks for no frames.
+- After the merge with main (36c58101): 14 tests of this change pass, 428 of `page_`, `shell_`, canvas, click, fonts, media and computed styles, 206 of `bare-html`
+  and 104 of `bare-css`. One fails: `browser_canvas_raster_tests::paint_shows_the_bitmap`. It fails the same way on main without this change
+  (a scaled canvas now has soft edges).
+
 ## Not tested
 
-- A real display, a real compositor with two buffers, dpr 2 on a real screen, a real video or a GIF, a web font arriving while a page
-  runs a loop, contenteditable typing, `<select>` popups, the chrome find bar with a running loop.
+- A real display, a real compositor with two buffers, dpr 2 on a real screen, a real video or a GIF, contenteditable typing, `<select>` popups, the chrome find bar with a running loop.
 - An iframe page (we argue that the parent picture does not read a child document).
 - Tests of the old code: the behavior tests were not run against the old binary (`changed` does not exist there). The cases compare the
   new frame with a frame made from nothing, which does not depend on this change.
