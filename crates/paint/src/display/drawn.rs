@@ -102,9 +102,11 @@ impl DisplayList {
 
     /// End the layer that `PushLayer` opened at `items[at]`, or the effect. A layer around one shape of one color is no layer: the color takes its strength, as
     /// in Chrome (but not for text). The two do not give the same pixels, and the color is cheaper.
+    /// A layer with all of its strength is a surface (`Builder::surface`), and stays.
     pub(super) fn close_layer(&mut self, at: usize) {
         let Item::PushLayer { alpha, .. } = self.items[at] else { return self.close_effect(at) };
-        if let [one] = &mut self.items[at + 1..]
+        if alpha < 255
+            && let [one] = &mut self.items[at + 1..]
             && let Item::Rect { color, .. } | Item::Fill { color, .. } | Item::Ring { color, .. } | Item::Path { color, .. } = one
         {
             let a = ((*color >> 24) * u32::from(alpha) + 127) / 255;

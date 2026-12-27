@@ -108,8 +108,8 @@ pub struct Painter {
     pub list: DisplayList,
     /// The clips that are open now: the last one is the one that counts, and it is inside all the others.
     clips: Vec<IRect>,
-    /// The layers that are open: the box, the alpha and where the kept backdrop starts in `saved`.
-    layers: Vec<(IRect, u8, usize)>,
+    /// The layers that are open: the box, the alpha, where the kept backdrop starts in `saved`, and `Canvas::nest` around it.
+    layers: Vec<(IRect, u8, usize, (i32, i32))>,
     saved: Vec<u32>,
     /// The round clips that are open: the pixels they keep, the shape in device pixels, and where the kept pixels start in `saved`.
     /// The last one: a picture comes first in the clip.
@@ -260,7 +260,7 @@ struct State<'a, 'v> {
     list: &'a DisplayList,
     /// The clips that are open now: the last one is the one that counts, and it is inside all the others.
     clips: &'a mut Vec<IRect>,
-    layers: &'a mut Vec<(IRect, u8, usize)>,
+    layers: &'a mut Vec<(IRect, u8, usize, (i32, i32))>,
     saved: &'a mut Vec<u32>,
     rounds: &'a mut Vec<(IRect, canvas::Shape, usize, Rim)>,
     offsets: &'a mut Vec<(i32, i32)>,
@@ -409,14 +409,20 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             }
             Item::Backdrop { r, sigma } => canvas.blur(at(r).intersect(clip), sigma * s),
             Item::PushLayer { r, alpha } => {
-                let r = at(r).intersect(clip).intersect(bounds);
-                st.layers.push((r, alpha, st.saved.len()));
+                let whole = at(r);
+                let r = whole.intersect(clip).intersect(bounds);
+                st.layers.push((r, alpha, st.saved.len(), canvas.nest));
+                // A surface (`Builder::surface`) has raster tiles of its own.
+                if alpha == 255 {
+                    canvas.nest = (-whole.x0, -whole.y0);
+                }
                 if !r.is_empty() {
                     canvas.open(r, st.saved);
                 }
             }
             Item::PopLayer => {
-                let (r, alpha, from) = st.layers.pop().expect("a layer is open");
+                let (r, alpha, from, nest) = st.layers.pop().expect("a layer is open");
+                canvas.nest = nest;
                 if !r.is_empty() {
                     canvas.restore(r, &st.saved[from..], alpha);
                 }
