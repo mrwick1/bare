@@ -29,6 +29,8 @@ pub mod gradient;
 #[cfg(test)]
 mod gradient_tests;
 #[cfg(test)]
+mod gradient_fine_tests;
+#[cfg(test)]
 mod gradient_webkit_tests;
 pub mod flow;
 #[cfg(test)]
