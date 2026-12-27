@@ -6,6 +6,7 @@
 //! - NIST SP 800-38D (GCM), SP 800-38A (CBC), RFC 5652 section 6.3 (PKCS #7 padding).
 //!
 //! The cipher uses S-box tables, so it is not constant-time. It is for page data, not for TLS.
+//! GCM and CTR use AES-NI and PCLMULQDQ (the `hw` module of `aes_gcm.rs`) when the CPU has them. The table code is the fallback.
 //! GCM takes a 96-bit IV only (the IV that the spec recommends).
 
 const SBOX: [u8; 256] = sbox();
@@ -172,6 +173,34 @@ pub enum Error {
     AuthFailed,
 }
 
+impl Aes {
+    /// XOR the CTR keystream into `buf`. The low 32 bits of `block` count up from their value and wrap. The other 96 bits stay.
+    pub fn ctr32_xor(&self, block: [u8; 16], buf: &mut [u8]) {
+        #[cfg(all(target_arch = "x86_64", not(feature = "force-portable")))]
+        if crate::aes_gcm::hw::available() {
+            let nonce: &[u8; 12] = block[..12].try_into().expect("12 bytes");
+            let ctr = u32::from_be_bytes([block[12], block[13], block[14], block[15]]);
+            // SAFETY: `available` checked the CPU features. Each slice has the length of its array type.
+            return unsafe {
+                use crate::aes_gcm::hw::ctr_xor;
+                match self.rounds {
+                    10 => ctr_xor::<11>(self.rk[..11].try_into().expect("11 keys"), nonce, ctr, buf),
+                    12 => ctr_xor::<13>(self.rk[..13].try_into().expect("13 keys"), nonce, ctr, buf),
+                    _ => ctr_xor::<15>(&self.rk, nonce, ctr, buf),
+                }
+            };
+        }
+        let mut cb = block;
+        for c in buf.chunks_mut(16) {
+            let mut k = cb;
+            self.encrypt_block(&mut k);
+            c.iter_mut().zip(k).for_each(|(x, y)| *x ^= y);
+            let n = u32::from_be_bytes([cb[12], cb[13], cb[14], cb[15]]).wrapping_add(1);
+            cb[12..].copy_from_slice(&n.to_be_bytes());
+        }
+    }
+}
+
 /// GF(2^128) multiply of SP 800-38D section 6.3 (bit 0 is the high bit of byte 0).
 fn gf_mul(x: u128, y: u128) -> u128 {
     let (mut z, mut v) = (0u128, y);
@@ -185,6 +214,11 @@ fn gf_mul(x: u128, y: u128) -> u128 {
 }
 
 fn ghash(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
+    #[cfg(all(target_arch = "x86_64", not(feature = "force-portable")))]
+    if crate::aes_gcm::hw::available() {
+        // SAFETY: `available` checked the CPU features.
+        return u128::from_be_bytes(unsafe { crate::aes_gcm::hw::ghash(&crate::aes_gcm::hw::powers(&h.to_be_bytes()), aad, ct) });
+    }
     let mut y = 0u128;
     for part in [aad, ct] {
         for c in part.chunks(16) {
@@ -198,17 +232,10 @@ fn ghash(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
 }
 
 /// CTR of GCM: the counter is the low 32 bits of the block, starting at `j0 + 1`.
-fn gctr(aes: &Aes, j0: [u8; 16], buf: &mut [u8]) {
-    let mut ctr = j0;
-    for c in buf.chunks_mut(16) {
-        let n = u32::from_be_bytes([ctr[12], ctr[13], ctr[14], ctr[15]]).wrapping_add(1);
-        ctr[12..].copy_from_slice(&n.to_be_bytes());
-        let mut k = ctr;
-        aes.encrypt_block(&mut k);
-        for (x, y) in c.iter_mut().zip(k) {
-            *x ^= y;
-        }
-    }
+fn gctr(aes: &Aes, mut ctr: [u8; 16], buf: &mut [u8]) {
+    let n = u32::from_be_bytes([ctr[12], ctr[13], ctr[14], ctr[15]]).wrapping_add(1);
+    ctr[12..].copy_from_slice(&n.to_be_bytes());
+    aes.ctr32_xor(ctr, buf);
 }
 
 fn gcm_parts(key: &[u8], iv: &[u8], tag_len: usize) -> Result<(Aes, u128, [u8; 16]), Error> {
@@ -299,3 +326,7 @@ pub fn cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, Error>
 #[cfg(test)]
 #[path = "aes_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "aes_hw_tests.rs"]
+mod hw_tests;

@@ -2494,8 +2494,9 @@ impl Realm {
         self.define_attrs(o, Key::Name(self.k_name), A_C, n.value())
     }
 
-    /// The code index and the context of a function cell; `None` when the value is not callable.
-    #[inline]
+    /// The code index and the context of a function cell; `None` when the value is not callable. Each call of a script function asks this, so
+    /// the usual shape is always read in the loop of the interpreter and the rest is out of line.
+    #[inline(always)]
     pub fn function(&self, v: Value) -> Option<(usize, Value)> {
         // SAFETY: by the invariant of `Realm::obj`.
         if let Some((o, shape)) = unsafe { Obj::from_value_shape(v) }
@@ -2505,6 +2506,12 @@ impl Realm {
             let (code, ctx) = unsafe { (o.read_inline(self.loc_code), o.read_inline(self.loc_ctx)) };
             return Some((code.as_int()? as usize, ctx));
         }
+        self.function_other(v)
+    }
+
+    /// [`Realm::function`] for a function of another shape (it has own properties), and for a value that is no function.
+    #[inline(never)]
+    fn function_other(&self, v: Value) -> Option<(usize, Value)> {
         let f = Realm::obj(v).filter(|o| o.is_callable() && !o.has_flag(F_CLASS | F_NATIVE))?;
         Some((f.slot(&self.shapes, 0).as_int()? as usize, f.slot(&self.shapes, 1)))
     }

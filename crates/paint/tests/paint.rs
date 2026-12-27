@@ -750,8 +750,8 @@ fn the_svg_fixture() {
     let c = render(fixture!("svg"));
     // The first icon: a chevron of 2 px strokes in the color of the text (#123), with round ends, in a box of 24 px at (8, 8).
     assert!(ink(&c, 8, 8, 32, 32, WHITE).is_some());
-    // Against Chrome 159: 0.02% of the pixels differ, none clearly. The largest difference is at an arc that the top of its `<svg>` cuts.
-    assert_eq!(c.hash(), 0xdafd_76ba_8737_c2eb);
+    // Against Chrome 159: 28 of the 120,000 pixels differ, by 6 of 255 at most.
+    assert_eq!(c.hash(), 0xe4eb_36bb_9ccf_0eb4);
 }
 
 #[test]

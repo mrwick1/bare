@@ -393,6 +393,9 @@ fn array_like_len(rt: &mut Realm, v: Value) -> R<usize> {
 }
 
 fn iterable(rt: &mut Realm, v: Value) -> R<Option<Vec<Value>>> {
+    if Realm::obj(v).is_some_and(|o| rt.plain_array_iterator(o)) {
+        return rt.iter_values(v).map(Some);
+    }
     let m = rt.get_prop(v, Key::Name(rt.wk[ITERATOR]))?;
     if m.is_undefined() || m.is_null() {
         return Ok(None);
@@ -679,8 +682,19 @@ fn fill(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     let start = relative(rt, arg(args, 1), len, 0)?;
     let end = relative(rt, arg(args, 2), len, len)?;
     let (_, len) = validated(rt, this)?;
-    for i in start..end.min(len) {
-        v.write(rt, i, n);
+    let end = end.min(len);
+    if start < end {
+        let elem = v.elem.expect("element");
+        let mut one = [0; 8];
+        let w = elem.width();
+        elem.write(&mut one[..w], n, cfg!(target_endian = "little"));
+        v.with_elems_mut(rt, start, end, |bytes| {
+            if w == 1 {
+                bytes.fill(one[0]);
+            } else {
+                bytes.chunks_exact_mut(w).for_each(|c| c.copy_from_slice(&one[..w]));
+            }
+        });
     }
     Ok(this)
 }
@@ -706,31 +720,35 @@ fn search<const REVERSE: bool>(rt: &mut Realm, this: Value, args: &[Value]) -> R
         (relative(rt, arg(args, 1), len, 0)?, len)
     };
     let elem = v.elem.expect("element");
-    let big = Realm::big_of(target);
-    for offset in start..end {
-        let i = if REVERSE { end - 1 - offset } else { offset };
-        let n = v.read(rt, i);
-        let found = if let Some(bits) = n {
-            if elem.is_big() {
+    let big = Realm::big_of(target).map(|b| {
+        let a = b.bigint();
+        (a.neg, a.mag.len() <= 1, a.mag.first().copied().unwrap_or(0))
+    });
+    // A slot past the bounds that the conversions left reads as `undefined`, which only `includes(undefined)` finds.
+    let cur = v.len(rt).unwrap_or(0);
+    if includes && target.is_undefined() && end > start.max(cur) {
+        return Ok(Value::TRUE);
+    }
+    let end = end.min(cur);
+    let (w, little, x) = (elem.width(), cfg!(target_endian = "little"), target.as_f64());
+    let found = v.with_elems(rt, 0, cur, |bytes| {
+        (start..end).find_map(|offset| {
+            let i = if REVERSE { end - 1 - offset } else { offset };
+            let bits = elem.read(&bytes[i * w..(i + 1) * w], little);
+            let hit = if elem.is_big() {
                 let (neg, mag) = elem.big_parts(bits);
-                big.is_some_and(|b| {
-                    let a = b.bigint();
-                    a.neg == neg && a.mag.len() <= 1 && a.mag.first().copied().unwrap_or(0) == mag
-                })
+                big.is_some_and(|(n, small, first)| n == neg && small && first == mag)
             } else {
                 let n = f64::from_bits(bits);
-                target
-                    .as_f64()
-                    .is_some_and(|x| n == x || (includes && n.is_nan() && x.is_nan()))
-            }
-        } else {
-            includes && target.is_undefined()
-        };
-        if found {
-            return Ok(if includes { Value::TRUE } else { Realm::num(i as f64) });
-        }
-    }
-    Ok(miss)
+                x.is_some_and(|x| n == x || (includes && n.is_nan() && x.is_nan()))
+            };
+            hit.then_some(i)
+        })
+    });
+    Ok(match found.flatten() {
+        Some(i) => if includes { Value::TRUE } else { Realm::num(i as f64) },
+        None => miss,
+    })
 }
 
 fn join(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
@@ -1073,6 +1091,10 @@ pub(crate) fn iterator_next(rt: &mut Realm, this: Value, _args: &[Value]) -> R<V
     };
     Ok(rt.iter_result(value, false))
 }
+
+#[cfg(test)]
+#[path = "bi_typed_fill_search_tests.rs"]
+mod fill_search_tests;
 
 #[cfg(test)]
 #[path = "bi_bigint_typed_tests.rs"]
