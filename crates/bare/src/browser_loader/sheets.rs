@@ -47,7 +47,7 @@ use super::{EvTarget, Fatal, Flow, Run, Stop, WS, fatal_of, label};
 use crate::browser_computed::{SheetPart, StyleAvailability, join_layer};
 use crate::resources::{self, Expect, LoadError};
 use bare_css::cascade;
-use bare_html::dom::{NodeData, NodeId};
+use bare_html::dom::{NodeData, NodeId, SheetNode};
 use bare_url::{Scheme, Url};
 use bare_net::parallel::MAX_WORKERS;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -101,9 +101,21 @@ pub(crate) struct Sheets {
     /// `tasks` of the run at the last pass: a pass is skipped when no task ran since.
     fed_tasks: usize,
     /// What a finished pass saw: the stamp that `still` compares. A task that leaves it as it is does not start another pass.
-    fed_stamp: Option<(u64, usize, (u32, u32, u64), String)>,
+    fed_stamp: Option<(Stamp, String)>,
     /// `(link, url)` pairs that got their `load` or `error`.
     notified: HashSet<(NodeId, String)>,
+}
+
+/// What a pass reads, apart from the page URL: the style sources of the tree (`Document::sheet_nodes` and `sheet_revision`), the CSSOM edits
+/// and supplied sheets (`sheet_gen`), the downloads, the viewport and the media features. A change of the document that touches none of
+/// them (a class, a text, a `data-` attribute, a plain node that comes in or goes out) leaves it as it is.
+#[derive(PartialEq)]
+pub(super) struct Stamp {
+    sources: Rc<[SheetNode]>,
+    rev: u64,
+    sheets: u64,
+    fetched: usize,
+    window: (u32, u32, u64),
 }
 
 pub(super) fn limit(what: &str) -> Stop {
@@ -155,13 +167,20 @@ impl<E: Eng> Run<'_, E> {
     /// The URL is read last: it costs a string, and most checks end before it.
     fn still(&self) -> bool {
         let s = self.dom.scripts.sheets.borrow();
-        let Some((rev, fetched, vp, url)) = &s.fed_stamp else { return false };
-        (*rev, *fetched, *vp) == self.stamp(&s) && self.b.document_url().as_ref() == Some(url)
+        let Some((was, url)) = &s.fed_stamp else { return false };
+        *was == self.stamp(&s) && self.b.document_url().as_ref() == Some(url)
     }
 
-    fn stamp(&self, s: &Sheets) -> (u64, usize, (u32, u32, u64)) {
+    fn stamp(&self, s: &Sheets) -> Stamp {
         let vp = self.dom.plat.s.borrow().viewport;
-        (self.dom.doc.borrow().revision(), s.fetched.len(), (vp.0.to_bits(), vp.1.to_bits(), bare_css::at_rules::prefs().key()))
+        let doc = self.dom.doc.borrow();
+        Stamp {
+            sources: doc.sheet_nodes(),
+            rev: doc.sheet_revision(),
+            sheets: self.dom.computed.sheet_gen.get(),
+            fetched: s.fetched.len(),
+            window: (vp.0.to_bits(), vp.1.to_bits(), bare_css::at_rules::prefs().key()),
+        }
     }
 
     /// One pass: supply every active sheet that the document needs. See the module comment.
@@ -202,8 +221,7 @@ impl<E: Eng> Run<'_, E> {
                     for (raw, url, ok) in known { self.tell_links(&raw, &url, ok)?; }
                     if fired || self.dom.scripts.sheets.borrow().notified.len() != before { continue; }
                     let mut s = self.dom.scripts.sheets.borrow_mut();
-                    let (rev, fetched, vp) = self.stamp(&s);
-                    s.fed_stamp = doc_url.map(|u| (rev, fetched, vp, u));
+                    s.fed_stamp = doc_url.map(|u| (self.stamp(&s), u));
                     return Ok(());
                 },
                 Ok(StyleAvailability::MissingExternal { hrefs, .. }) => hrefs,
