@@ -13,7 +13,7 @@
 //!    is late, we wait a short time for it (twice the first answer time, 50 to 500 ms) and then go on. If a server
 //!    is silent for 1 s, we ask the next one too and keep listening to the first. The order of the servers never
 //!    changes. A "no such host" of a later server waits until the earlier servers have answered, failed or timed out.
-//!    A server that sent nothing for a whole 5 s gets no 1 s head start for a minute.
+//!    A server that was silent (a whole 5 s, or while a later server answered) gets no 1 s head start for a minute.
 //! 5. If the answer is too big for one UDP message, the server says "truncated".
 //!    Then we ask again over TCP, which has no size limit.
 
@@ -299,7 +299,7 @@ fn round(health: &'static Mutex<Silent>, servers: &[SocketAddr], marked: &[bool]
                 match t.wait(left) {
                     Event::Answer(qtype, res) => {
                         heard[0] = true;
-                        drop(r.take(qtype, res))
+                        let _ = r.take(qtype, res);
                     }
                     Event::Silent => break,
                     Event::Broken(e) => {

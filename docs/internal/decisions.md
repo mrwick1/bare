@@ -2508,8 +2508,10 @@ Trigger: `snapshot`, `find`, `read` and `act` could not reach the content of a `
 
 ## A silent DNS server costs about a second once (2026-12-27)
 Trigger: with a dead first server in `resolv.conf`, each new name waited 10 s, and a server that drops AAAA made the whole lookup fail. Code: `dns.rs`. Progress: `progress/2026-12-27-dns-servers.md`.
-- One server: nothing changes (5 s for each try, two rounds). More servers: the first one gets 1 s alone, then each next server is asked too, and every server stays under its own 5 s. The first valid answer of each question wins. A slow server that is alive still answers.
+- One server: nothing changes (5 s for each try, two rounds). More servers: the first one gets 1 s alone, then each next server is asked too, and every server stays under its own 5 s. A slow server that is alive still answers.
+- The order of the servers never changes (as glibc and systemd-resolved do for a plain list). An address from any server wins at once. A "no such host" of a later server is held until all earlier servers have answered, failed or timed out. So a name that only server 1 knows (split DNS) is not lost when server 1 is slow. Reason: the old code asked server 2 only after server 1 failed, so an NXDOMAIN of server 2 never beat an answer of server 1.
 - A and AAAA go over one socket with two random IDs. The first server needs no thread. Threads only listen to servers that are late.
-- One family with addresses and the other late (50 ms, RFC 8305 section 3) or failed: the addresses are used and kept for 30 s at most. NXDOMAIN and alias answers keep their meaning.
-- A server that sent nothing for 1 s while another one answered goes last for 60 s. The list of servers is the key: a change drops the memory.
-- A wrong ID or a wrong question is never an answer and ends that try, as before. SERVFAIL or REFUSED now moves to the next server at once.
+- One family with addresses and the other late or failed: we wait twice the time of the first answer (at least 50 ms, at most 500 ms; RFC 8305 section 3 gives 50 ms as the default) and then use the addresses. Cached for 30 s at most. NXDOMAIN and alias answers keep their meaning.
+- A server that sent no packet for a whole 5 s, or sent nothing while a later server answered, is remembered for 60 s: the next server starts at once, with no 1 s wait. The server keeps its place in the order and is listened to. The list of servers is the key: a change drops the memory.
+- A wrong ID or a wrong question is never an answer and ends that try for both questions of the socket, as before. SERVFAIL or REFUSED now moves to the next server at once.
+- Known difference: server 1 is slower than 1 s and says "no such host", and server 2 is fast and has addresses. Now the addresses win. Before, the answer was "no such host", because server 2 was never asked. It needs two servers that disagree about one name and a slow first server.
