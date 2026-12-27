@@ -67,6 +67,7 @@ thread_local! {
 
 impl Round {
     /// The mask of `s`, or of what is in `s` and not in `hole`. `None`: the corners are too big for a mask.
+    #[cfg(test)]
     pub fn new(s: &Shape, hole: Option<&Shape>) -> Option<Round> {
         Round::slid(s, hole, (0.0, 0.0))
     }

@@ -11,9 +11,10 @@
 //! The picture of an `<img>` drawn smaller than its source is kept the same way (`Scaled::kept`, and `Scaled::nearest` for `sharp`), and so the
 //! source pixels are not needed after the first frame: a picture that is kept as its file (`Pixels::file`) lets them go (`Pixels::release`).
 
-use crate::canvas::{Canvas, IRect, lay, part, premul};
+use crate::canvas::{Canvas, IRect, lay, premul};
 use crate::gradient::Nest;
 use crate::resize::{Axis, pre, resize};
+use crate::smooth::scale;
 use bare_css::cascade::Pictures;
 use bare_css::values::{Keyword, Length, Property, Value};
 use bare_html::dom::Bitmap;
@@ -464,7 +465,7 @@ impl Canvas<'_> {
             match (l.color, own) {
                 (0, true) => lay(dst, src.map(pre)),
                 (0, false) => lay(dst, src),
-                _ => lay(dst, src.map(|p| part(color, p >> 24))),
+                _ => lay(dst, src.map(|p| scale(color, p >> 24))),
             }
         }
     }
@@ -500,7 +501,7 @@ impl Canvas<'_> {
         let pre = |q| if small.is_some() { q } else { pre(q) };
         for (two, row) in ay.rows(src, from.0 as usize).zip(rows) {
             let px = ax.row(two, pre);
-            if l.color == 0 { lay(row, px) } else { lay(row, px.map(|q| part(color, q >> 24))) }
+            if l.color == 0 { lay(row, px) } else { lay(row, px.map(|q| scale(color, q >> 24))) }
         }
     }
 }

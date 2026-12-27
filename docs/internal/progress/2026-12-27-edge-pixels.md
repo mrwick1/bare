@@ -2,7 +2,7 @@
 
 2026-12-27
 
-Four small causes of pixels that differ from Chrome on real pages, all in the painting code.
+Five small causes of pixels that differ from Chrome on real pages, all in the painting code.
 
 ## Causes and changes
 
@@ -16,6 +16,8 @@ Four small causes of pixels that differ from Chrome on real pages, all in the pa
   `text-decoration-thickness` goes to whole pixels.
 - **Raster tiles of a small surface.** Chrome draws a layer of up to 512 px in one tile. Bare always cut at 254 px, so the dither pattern of a
   gradient started again too early. `gradient::Nest` holds the distance of the tiles for each canvas.
+- **A mask on a plain colour.** Skia rounds the product of the colour and the mask to the nearest value. Bare cut it, so soft edges of icons were
+  1 level off. `Layer` now uses `smooth::scale`.
 
 `abbr[title]` now has its dotted underline (`ua.css`).
 
@@ -25,11 +27,12 @@ Pixels that differ from Chrome 159 at 1280x900:
 
 | Page | Before | After |
 | --- | --- | --- |
-| www.postgresql.org | 2,271 | 20 |
-| en.wikipedia.org | 734 | 324 |
+| www.postgresql.org | 2,271 | 33 |
+| en.wikipedia.org | 734 | 201 |
 | www.w3.org, CSS Grid | 212 | 169 |
 
-COST
+Cost, 180 rows of `bare-stress run` against 2642c5342: no row over +0.5% under glibc, mean +0.035%. Zero rows were measured under jemalloc,
+because the script measures them only for a row that is over the rule. No cost row covers painting.
 
 ## Not done
 
