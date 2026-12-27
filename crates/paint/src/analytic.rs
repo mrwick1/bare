@@ -37,8 +37,8 @@ impl Seg {
             Seg::Line(_, b) | Seg::Quad(_, _, b) | Seg::Cubic(_, _, _, b) => b,
         }
     }
-    pub fn shift(&mut self, dx: f32, dy: f32) {
-        let to = |p: &mut Pt| *p = (p.0 + dx, p.1 + dy);
+    /// Move each point.
+    pub fn each(&mut self, to: impl Fn(&mut Pt)) {
         match self {
             Seg::Line(a, b) => [a, b].into_iter().for_each(to),
             Seg::Quad(a, b, c) => [a, b, c].into_iter().for_each(to),
@@ -507,11 +507,24 @@ fn monotonic_cubic(p: [Pt; 4], mut add: impl FnMut([Pt; 4])) {
 }
 
 /// Is the outline one contour that turns only one way?
-fn is_convex(segs: &[Seg]) -> bool {
+pub fn is_convex(segs: &[Seg]) -> bool {
     if segs.windows(2).any(|s| s[0].end() != s[1].start()) {
         return false;
     }
     let Some(first) = segs.first().map(Seg::start) else { return false };
+    // An outline that changes its direction more than 3 times goes around more than once (`IsConcaveBySign`).
+    let (mut at, mut signs, mut changes) = (first, (2, 2), (0, 0));
+    for p in segs.iter().flat_map(|s| { let (p, n) = s.points(); p.into_iter().take(n).skip(1) }).chain([first]) {
+        if p != at {
+            let now = ((p.0 < at.0) as u8, (p.1 < at.1) as u8);
+            changes = (changes.0 + (now.0 != signs.0) as u32, changes.1 + (now.1 != signs.1) as u32);
+            signs = now;
+            at = p;
+        }
+    }
+    if changes.0 > 3 || changes.1 > 3 {
+        return false;
+    }
     let (mut last, mut last_vec, mut first_vec): (Pt, Option<Pt>, Pt) = (first, None, (0.0, 0.0));
     let (mut turn, mut reversals) = (0.0f32, 0);
     let mut step = |last_vec: &mut Option<Pt>, v: Pt| {
@@ -881,7 +894,7 @@ impl Walk {
     }
 }
 
-fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool) {
+fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool, evenodd: bool) {
     let tail = w.e.len() - 1;
     let mut alphas = Vec::new();
     (w.e[0].x, w.e[0].upper_x, w.e[tail].x, w.e[tail].upper_x) = (0, 0, right, right);
@@ -914,7 +927,7 @@ fn walk(w: &mut Walk, o: &mut Out, stop: i32, right: Fixed, skip_crossings: bool
         while w.e[i].upper_y <= y {
             wind += w.e[i].winding;
             let was = inside;
-            inside = wind != 0;
+            inside = if evenodd { wind & 1 != 0 } else { wind != 0 };
             if was && !inside {
                 let r = w.e[i].x.min(right);
                 w.e[i].go_part(next_y, shift);
@@ -1121,16 +1134,38 @@ pub fn bounds(segs: &[Seg]) -> Option<[f32; 4]> {
 
 /// Fill `segs` into `mask` (`w` by `h` bytes, all 0). Every point is inside the mask.
 pub fn fill(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
+    fill_as(segs, mask, w, h, Whole { h, small: is_small(w, h), convex: false, evenodd: false });
+}
+
+/// Does Skia fill a mask of this size at once? A bigger one it fills row by row, with a little other rounding.
+pub fn is_small(w: usize, h: usize) -> bool {
+    w <= 32 && w.next_multiple_of(4) * h <= 1024
+}
+
+/// What is known about a shape when its mask leaves out equal rows and columns.
+pub struct Whole {
+    /// The rows of the shape.
+    pub h: usize,
+    /// `is_small` of the shape.
+    pub small: bool,
+    /// The outline turns only one way.
+    pub convex: bool,
+    /// The even-odd rule, and not the non-zero one.
+    pub evenodd: bool,
+}
+
+/// `fill`, with the numbers of the whole shape.
+pub fn fill_as(segs: &[Seg], mask: &mut [u8], w: usize, h: usize, whole: Whole) {
+    let Whole { h: rows, small, convex, evenodd } = whole;
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return;
     }
-    let small = w <= 32 && w.next_multiple_of(4) * h <= 1024;
     if small && w >= 3 {
         if let Some(r) = as_rect(segs) {
             return fill_rect(r, mask, w, h);
         }
     }
-    let convex = is_convex(segs);
+    let convex = convex || is_convex(segs);
     let mut list: Vec<Edge> = Vec::with_capacity(segs.len() * 2 + 2);
     let mut points = 0;
     for s in segs {
@@ -1165,7 +1200,7 @@ pub fn fill(segs: &[Seg], mask: &mut [u8], w: usize, h: usize) {
     if convex && n >= 4 {
         walk_convex(&mut walker, &mut o, h as i32, right);
     } else {
-        walk(&mut walker, &mut o, h as i32, right, points > h * 2);
+        walk(&mut walker, &mut o, h as i32, right, points > rows * 2, evenodd);
     }
     if !small {
         o.flush();

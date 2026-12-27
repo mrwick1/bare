@@ -67,6 +67,8 @@ pub mod fonts;
 mod fonts_decode_tests;
 #[cfg(test)]
 mod fonts_load_tests;
+#[cfg(test)]
+mod fonts_page_tests;
 pub mod control;
 pub mod force;
 #[cfg(test)]
@@ -231,6 +233,8 @@ mod browser_streams_shim_tests;
 mod browser_streams_strategy_tests;
 #[cfg(test)]
 mod browser_streams_closed_tests;
+#[cfg(test)]
+mod browser_streams_tee_tests;
 #[cfg(test)]
 mod browser_datatransfer_tests;
 #[cfg(test)]
@@ -479,6 +483,8 @@ mod browser_routes_tests;
 mod browser_stream_tests;
 #[cfg(test)]
 mod browser_loader_feed_tests;
+#[cfg(test)]
+mod browser_loader_write_tests;
 #[cfg(test)]
 mod browser_loader_tests;
 #[cfg(test)]

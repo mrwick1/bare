@@ -31,8 +31,17 @@ pub mod layer;
 pub mod jpeg;
 pub mod png;
 pub mod raster2d;
+mod resize;
+#[cfg(test)]
+mod resize_tests;
+mod edges;
+mod hair;
+mod round;
+#[cfg(test)]
+mod round_tests;
 mod shadow;
 mod smooth;
+mod stroke;
 #[cfg(test)]
 mod raster2d_tests;
 pub mod svg;
@@ -47,7 +56,7 @@ use bare_layout::scroll::Areas;
 use std::collections::HashMap;
 use canvas::{Canvas, IRect};
 use display::{DisplayList, Item};
-use glyphs::{FaceId, Glyphs, SUBPIXELS};
+use glyphs::{FaceId, Glyphs, SUBPIXELS, WEB};
 
 /// How far the page and its scroll containers are scrolled, in CSS pixels (the offset of the top left corner of the content).
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -203,17 +212,18 @@ impl Painter {
         if let Some(v) = view {
             let (w, h) = (canvas.width as i32, canvas.height as i32);
             let all = canvas.bounds();
-            let bar = px(bars::WIDTH as i32, s);
+            let look = bars::Look::new(&v.areas.page_bar, s);
+            let bar = look.width;
             if v.bars.0 && v.bars.1 {
-                canvas.fill(IRect { x0: w - bar, y0: h - bar, x1: w, y1: h }, 0xfffc_fcfc);
+                canvas.fill(IRect { x0: w - bar, y0: h - bar, x1: w, y1: h }, look.track);
             }
             if v.bars.0 {
                 let strip = IRect { x0: w - bar, y0: 0, x1: w, y1: h - if v.bars.1 { bar } else { 0 } };
-                bars::draw(canvas, all, strip, true, (h - if v.bars.1 { bar } else { 0 }) as f32, v.areas.page.1.max((h - if v.bars.1 { bar } else { 0 }) as f32), v.scroll.y);
+                look.draw(canvas, all, strip, true, (h - if v.bars.1 { bar } else { 0 }) as f32, v.areas.page.1.max((h - if v.bars.1 { bar } else { 0 }) as f32), v.scroll.y);
             }
             if v.bars.1 {
                 let strip = IRect { x0: 0, y0: h - bar, x1: w - if v.bars.0 { bar } else { 0 }, y1: h };
-                bars::draw(canvas, all, strip, false, (w - if v.bars.0 { bar } else { 0 }) as f32, v.areas.page.0.max((w - if v.bars.0 { bar } else { 0 }) as f32), v.scroll.x);
+                look.draw(canvas, all, strip, false, (w - if v.bars.0 { bar } else { 0 }) as f32, v.areas.page.0.max((w - if v.bars.0 { bar } else { 0 }) as f32), v.scroll.x);
             }
         }
     }
@@ -262,7 +272,9 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
         match item {
             Item::Rect { r, color } => canvas.fill(at(r).intersect(clip), color),
             Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
+            Item::Circle { r, color } => canvas.stroke_circle(at(r), color, clip),
             Item::Ring { shape: k, color } => canvas.fill_ring(&shape(k), &shape(k + 1), color, clip),
+            Item::Shadow { shape: k, color, sigma: 0.0, .. } => canvas.fill_beside(&shape(k), &shape(k + 1), color, clip),
             Item::Shadow { shape: k, color, sigma, inset } => {
                 let (soft, edge) = if inset { (k + 1, k) } else { (k, k + 1) };
                 canvas.fill_shadow(&shape(soft), &shape(edge), sigma * s, inset, color, clip);
@@ -280,7 +292,8 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 let pts: Vec<(f32, f32)> = list.points[from as usize..(from + n) as usize].iter().map(|&(x, y)| (x * s + tx as f32, y * s + ty as f32)).collect();
                 canvas.fill_poly_rule(&pts, evenodd, color, clip);
             }
-            Item::Image { r, at: k } => canvas.draw_image(at(r), clip, &list.images[k as usize]),
+            Item::Path { at: from, n, color, how } => canvas.draw_path(&list.segs[from as usize..(from + n) as usize], how, color, off, s, clip),
+            Item::Image { r, at: k } => canvas.draw_image(at(r), clip, &list.images[k as usize], st.scaled),
             Item::Layer { r, at: k } if s == 1.0 => canvas.draw_layer(at(r), clip, off, &list.layers[k as usize], st.scaled),
             Item::Layer { r, at: k } => {
                 let l = &list.layers[k as usize];
@@ -375,18 +388,19 @@ fn items_at<const SCALED: bool>(st: &mut State, canvas: &mut Canvas, items: &[It
                 if let Some(a) = view.and_then(|v| v.areas.get(node).map(|a| (v, a))) {
                     let (v, a) = a;
                     let (client, (sx, sy)) = (a.client(), v.scroll.of(node));
-                    let (r, bw) = (at(r), px(bars::WIDTH as i32, s));
+                    let look = bars::Look::new(&a.bar, s);
+                    let (r, bw) = (at(r), look.width);
                     // The corner, when both bars show.
                     if a.bars.0 && a.bars.1 {
-                        canvas.fill(IRect { x0: r.x1 - bw, y0: r.y1 - bw, ..r }.intersect(clip), 0xfffc_fcfc);
+                        canvas.fill(IRect { x0: r.x1 - bw, y0: r.y1 - bw, ..r }.intersect(clip), look.track);
                     }
                     if a.bars.0 {
                         let strip = IRect { x0: r.x1 - bw, y1: r.y1 - if a.bars.1 { bw } else { 0 }, ..r };
-                        bars::draw(canvas, clip, strip, true, client.1, a.content.1, sy);
+                        look.draw(canvas, clip, strip, true, client.1, a.content.1, sy);
                     }
                     if a.bars.1 {
                         let strip = IRect { y0: r.y1 - bw, x1: r.x1 - if a.bars.0 { bw } else { 0 }, ..r };
-                        bars::draw(canvas, clip, strip, false, client.0, a.content.0, sx);
+                        look.draw(canvas, clip, strip, false, client.0, a.content.0, sx);
                     }
                 }
             }
@@ -502,6 +516,9 @@ fn moved(s: &canvas::Shape, (dx, dy): (i32, i32)) -> canvas::Shape {
 #[allow(clippy::too_many_arguments)]
 pub fn text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, x: f32, baseline: i32, size: f32, color: u32, face: Face, spacing: (f32, f32), run: &str) {
     glyphs.color(color);
+    if let Some(chain) = face.chain() {
+        return web_text(canvas, glyphs, clip, (x, baseline), size, color, chain, spacing, run);
+    }
     // A run with no spacing (nearly all of them) takes the loop that has no spacing in it.
     if spacing == (0.0, 0.0) {
         letters::<false>(canvas, glyphs, clip, x, baseline, size, color, face, spacing, run);
@@ -517,7 +534,7 @@ fn letters<const SPACED: bool>(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: I
     if (baseline as f32 + size * 0.4) < clip.y0 as f32 || (baseline as f32 - size * 1.2) > clip.y1 as f32 {
         return;
     }
-    let px = size / 1000.0;
+    let px = font::lu(size) / 1000.0;
     let (mut units, mut extra): (Units, f32) = (0, 0.0);
     // The end of the Malayalam cluster that was drawn last: its other letters were drawn with it.
     let mut cluster = 0;
@@ -559,6 +576,71 @@ fn letters<const SPACED: bool>(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: I
         let (face_id, id) = glyphs.glyph(face, c);
         glyph(canvas, glyphs, clip, (at, baseline), size, color, face_id, id);
     }
+}
+
+/// Draw a run of a style that names a web family. The run is cut where the face changes (`bare_layout::web::run_list`): a run of a web face is
+/// shaped again here, and drawn from its glyph list, with the kerning and the ligatures that layout measured. A run of the built-in face goes
+/// through `letters`. Only a run that reaches the clip is shaped.
+#[allow(clippy::too_many_arguments)]
+#[cold]
+fn web_text(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, (x, baseline): (f32, i32), size: f32, color: u32, chain: u16, spacing: (f32, f32), run: &str) {
+    use bare_layout::web::{self, Pick};
+    if (baseline as f32 + size * 0.4) < clip.y0 as f32 || (baseline as f32 - size * 1.2) > clip.y1 as f32 {
+        return;
+    }
+    glyphs.web_faces();
+    let built = font::Face::web(chain).built_in();
+    let (letter, word) = spacing;
+    let mut at = x;
+    let mut shaped = Vec::new();
+    let was_slanted = glyphs.leaning();
+    for (range, pick) in web::run_list(chain, run) {
+        if at > clip.x1 as f32 {
+            break;
+        }
+        let part = &run[range.clone()];
+        let w = web::run_width(chain, run, range, pick) as f32 * size / 1000.0 + font::extra(part, spacing);
+        match pick {
+            Pick::Built => letters_from(canvas, glyphs, clip, at, baseline, size, color, built, spacing, part),
+            Pick::Web(n) => {
+                shaped.clear();
+                let Some((upem, adjust, italic, bold)) = web::instance_of(n, |i, _| (i.tables.upem() as f32, i.adjust, i.synthetic_italic, i.synthetic_bold)) else { continue };
+                if web::glyphs_of(n, part, &mut shaped) {
+                    glyphs.lean(was_slanted && italic);
+                    glyphs.embolden(bold);
+                    let k = size * adjust / upem;
+                    let (mut extra, mut last) = (0.0, usize::MAX);
+                    for g in &shaped {
+                        let c = part[g.cluster as usize..].chars().next().unwrap_or(' ');
+                        if c < ' ' {
+                            continue;
+                        }
+                        let pen = at + g.x as f32 * k + extra;
+                        if g.cluster as usize != last {
+                            last = g.cluster as usize;
+                            extra += letter;
+                            if c == ' ' || c == '\u{a0}' {
+                                extra += word;
+                            }
+                        }
+                        if c == ' ' || pen > clip.x1 as f32 {
+                            continue;
+                        }
+                        glyph(canvas, glyphs, clip, (pen, baseline - (g.y as f32 * k).round() as i32), size, color, WEB + n, g.id);
+                    }
+                    glyphs.lean(was_slanted);
+                    glyphs.embolden(false);
+                }
+            }
+        }
+        at += w;
+    }
+}
+
+/// `text` for a run of a built-in face that starts at `x`.
+#[allow(clippy::too_many_arguments)]
+fn letters_from(canvas: &mut Canvas, glyphs: &mut Glyphs, clip: IRect, x: f32, baseline: i32, size: f32, color: u32, face: Face, spacing: (f32, f32), run: &str) {
+    text(canvas, glyphs, clip, x, baseline, size, color, face, spacing, run);
 }
 
 /// Draw one glyph with its pen at `at` (x) on the baseline (y).
