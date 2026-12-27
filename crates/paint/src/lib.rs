@@ -25,6 +25,8 @@ mod emoji;
 mod glyf;
 pub mod glyphs;
 pub mod gradient;
+#[cfg(test)]
+mod gradient_surface_tests;
 pub mod hit;
 #[cfg(test)]
 mod hit_generated_tests;
