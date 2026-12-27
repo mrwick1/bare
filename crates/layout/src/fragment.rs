@@ -69,6 +69,9 @@ pub struct Layout {
     /// The boxes that `transform` turns, flips, scales or skews (`turns.rs`), by `NodeId::index`. Empty on most pages. The fragments of such
     /// a box and of what it holds stay where they are without the transform; paint and the hit test apply the matrix.
     pub turns: Vec<Turn>,
+    /// The faces of the page's `@font-face` rules that text needed and that were not loaded: numbers of the face set. Empty on a page with no
+    /// web font. The page asks the loader for them (`Page::font_request`). Layout starts no download itself.
+    pub font_requests: Vec<u16>,
 }
 
 /// A box that a matrix warps. `m` maps a point of the page (as the fragments have it, before this transform and those around the box)

@@ -121,7 +121,7 @@ pub struct Page {
     moved: bool,
     /// The document and the render key that `frame` was made for, and whether the page may have changed since.
     key: (usize, [u64; 8]),
-    stale: bool,
+    pub(crate) stale: bool,
     /// The key at which the last render stopped for a style sheet that is not supplied yet: no frame, and no new try until the key moves
     /// (a supplied sheet, a changed document or window). A try with the same inputs gives the same answer.
     waiting_sheet: Option<(usize, [u64; 8])>,
@@ -717,6 +717,7 @@ impl Page {
     }
 
     pub fn browser(&mut self) -> Option<&mut AnyBrowser> {
+        self.fonts_here();
         self.source.browser()
     }
 
@@ -789,6 +790,17 @@ impl Page {
     #[track_caller]
     pub fn frame_now(&mut self) -> Option<&Frame> {
         let _caller = crate::force::tag_at(std::panic::Location::caller());
+        self.frame_pass();
+        // The first pass styled a document that has `@font-face` rules: the set is made now, so text is laid out again with its faces (and
+        // the faces that it needs are asked for).
+        if self.fonts_ready_after() {
+            self.frame_pass();
+        }
+        self.fonts_asked();
+        self.frame.as_ref()
+    }
+
+    fn frame_pass(&mut self) {
         crate::force::frame(self.frame.is_none() || self.stale);
         let window = self.moving;
         if let Some(b) = self.browser() {
@@ -802,10 +814,12 @@ impl Page {
             if let Some(b) = self.browser() {
                 let _ = b.active_element();
             }
-            let doc = self.doc_id();
+            self.fonts_ready();
+            // The version of the face set is part of the key: a face that loaded changes the width of text, so all is laid out again.
+            let doc = self.doc_id() + ((self.fonts.set.version as usize) << 32);
             let key = self.browser().map(|b| (doc, b.render_key()));
             if self.frame.is_none() && key.is_some() && key == self.waiting_sheet {
-                return None;
+                return;
             }
             if self.frame.is_none() || key != Some(self.key) {
                 self.epoch += 1;
@@ -838,7 +852,6 @@ impl Page {
                 }
             }
         }
-        self.frame.as_ref()
     }
 
     /// The loop of this page sleeps until `wake` is called from another thread. Then a reply or a next document in flight does not make
