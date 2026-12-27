@@ -79,7 +79,7 @@ pub(super) fn layered(styles: &Styles, set: Pictures) -> bool {
 }
 
 /// The box of a fragment for `border-box`, `padding-box` and `content-box`, with its round corners.
-fn named(word: &str, b: IRect, style: &ComputedStyle, round: Option<Shape>) -> Shape {
+pub(super) fn named(word: &str, b: IRect, style: &ComputedStyle, round: Option<Shape>) -> Shape {
     let border = round.unwrap_or(Shape::square(b));
     let w = |p| style.px(p).max(0.0).floor() as i32;
     let cut = |s: Shape, p: [Property; 4]| s.inset(w(p[0]), w(p[1]), w(p[2]), w(p[3]));
@@ -230,7 +230,7 @@ impl Builder<'_> {
                 let r = named("padding-box", x.b, x.style, None).r;
                 (IRect { x1: r.x0 + a.content.0.ceil() as i32, y1: r.y0 + a.content.1.ceil() as i32, ..r }, Some(Item::PushScroll(x.f.node)))
             }
-            None => (named(word(&origin, i), x.b, x.style, None).r, None),
+            None => (self.placed_in(word(&origin, i), x.f, x.b, x.style), None),
         };
         // The place that the tiles fill, where they are drawn.
         let to = match open {

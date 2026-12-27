@@ -3716,6 +3716,19 @@ impl ComputedStyle {
         self.0[property as usize]
     }
 
+    /// The style with no edge on the left, or on the right: no border, no padding and no round corners. For a piece of an inline box that goes on
+    /// on another line (`box-decoration-break: slice`).
+    pub fn sliced(&self, left: bool, right: bool) -> ComputedStyle {
+        use Property::*;
+        let mut s = self.clone();
+        for (cut, edge) in [(left, [BorderLeftWidth, PaddingLeft, BorderTopLeftRadius, BorderBottomLeftRadius]), (right, [BorderRightWidth, PaddingRight, BorderTopRightRadius, BorderBottomRightRadius])] {
+            if cut {
+                edge.map(|p| s.0[p as usize] = Value::Length(Length::Px(0.0)));
+            }
+        }
+        s
+    }
+
     /// The value of a picture property (`background-image`, `mask-size-x`, ...), read from the set of the style.
     #[inline(always)]
     pub fn picture(&self, property: Property) -> Value {
@@ -4735,7 +4748,7 @@ mod tests {
         assert_eq!([c.picture(BackgroundImage), c.picture(MaskImage)], [url("c.png"), Value::Keyword(Keyword::None)]);
         assert_eq!([d.picture(BackgroundRepeat), d.picture(BackgroundImage)], [Value::Keyword(Keyword::RepeatX), Value::Keyword(Keyword::None)]);
         // The same values give the same set, so two elements with one rule share one style.
-        let (doc, styles) = styles("<p id=x>x</p><p id=y>y</p>", &["p { mask-image: url(s.svg) }"]);
+        let (doc, styles) = styles("<!doctype html><p id=x>x</p><p id=y>y</p>", &["p { mask-image: url(s.svg) }"]);
         assert_eq!(styles.style(by_id(&doc, "x")), styles.style(by_id(&doc, "y")));
     }
 
@@ -5018,7 +5031,7 @@ mod tests {
 
     #[test]
     fn the_browser_style_sheet() {
-        let html = "<h1 id=h>x</h1><p id=p>y</p><b id=b>z</b><ul id=u><li id=l>w</ul>";
+        let html = "<!doctype html><h1 id=h>x</h1><p id=p>y</p><b id=b>z</b><ul id=u><li id=l>w</ul>";
         assert_eq!(get(html, &[], "h", Property::Display), Value::Keyword(Keyword::Block));
         assert_eq!(get(html, &[], "h", Property::FontSize), px(32.0));
         assert_eq!(get(html, &[], "h", Property::FontWeight), Value::Number(700.0));
@@ -5393,7 +5406,7 @@ mod tests {
 
     #[test]
     fn dump_shows_what_is_not_the_starting_value() {
-        let (doc, styles) = styles("<p id=p style='color: red'>x</p>", &[]);
+        let (doc, styles) = styles("<!doctype html><p id=p style='color: red'>x</p>", &[]);
         let dump = styles.dump(&doc);
         assert!(dump.contains("p  display: block; color: #ff0000; margin-top: 16px; margin-bottom: 16px"), "{dump}");
         assert!(dump.contains("head  display: none\n"), "{dump}");
