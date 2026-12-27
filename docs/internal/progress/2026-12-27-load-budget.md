@@ -36,7 +36,7 @@ Rejected: a shorter limit for calls. The limit stays 10 s.
 
 ## Measurements
 
-Machine: this box (30 GB RAM, other builds running), loopback server (`~/.cache/10wh/fix/agent-waits/keep/srv.py`), `bare-mcp` release build with symbols, one session for each run. Base: `0401de7d4`. Wall time of each MCP call. Runs: 6 (3 for the hung page). Format: median (min to max).
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Loopback server (`~/.cache/10wh/fix/agent-waits/keep/srv.py`), `bare-mcp` release build with symbols, one session for each run. Base: `0401de7d4`. Wall time of each MCP call. Runs: 6 (3 for the hung page). Format: median (min to max).
 
 Hung frame, open with the default limit (10 s), 3 runs:
 
@@ -54,7 +54,7 @@ First call is eval: eval 9002 before, 2 after. The later calls match the table a
 
 Hung frame, `open timeout_ms=1500`, 3 runs: first call snapshot 9305 before, 8303 after (the rest of the 10 s). Second and later calls: 9.3 s before, 0.3 s after.
 
-Small page, every call in 11 states (idle, slow image, slow iframe, slow fetch, busy Worker, slow Worker, dropped connection, animation loop, interval, hung image, hung fetch; 6 runs): no call changed by more than noise. See the full table in the report of this branch. Slow server (200 ms for each request), idle, slow iframe and slow fetch: open 217 to 233 ms, snapshot 0 to 2 ms before and after.
+Small page, every call in 11 states (idle, slow image, slow iframe, slow fetch, busy Worker, slow Worker, dropped connection, animation loop, interval, hung image, hung fetch; 6 runs): no call changed by more than noise. Slow server (200 ms for each request), idle, slow iframe and slow fetch: open 217 to 233 ms, snapshot 0 to 2 ms before and after.
 
 CPU of an idle page (10 s, 3 runs): idle 0 ms, loop with `requestAnimationFrame` 150 ms, page with a hung frame 0 ms. Same before and after.
 
