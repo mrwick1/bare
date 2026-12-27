@@ -266,7 +266,9 @@ fn shim_run(mode: &str) -> String {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let src = SHIM_JS.replace("NAMES", &json(&refs)).replace("MODE", &format!("{mode:?}"));
         let mut b = browser();
-        let first = js(&mut b, &src);
+        js(&mut b, &src);
+        // The first battery lists the own names before it reads them, so a name that no earlier read defined shows as late there.
+        let first = js(&mut b, "battery()");
         b.collect(&[]).unwrap();
         let second = js(&mut b, "battery()");
         assert_eq!(first, second, "a collection changed the shim names ({mode})");

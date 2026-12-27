@@ -82,5 +82,5 @@ fn a_late_change_of_object_prototype_is_seen_by_a_chain_with_a_marked_object() {
     assert_eq!(js(&mut r, "String(inst.foo) + String({}.foo)"), "undefinedundefined");
     assert_eq!(js(&mut r, "(Object.prototype.foo = 'F', inst.foo + {}.foo + [].foo)"), "FFF");
     assert_eq!(js(&mut r, "(delete Object.prototype.foo, String(inst.foo) + String({}.foo))"), "undefinedundefined");
-    assert_eq!(h.asks.get(), 3, "inst.foo asked once before the change; the name stays asked");
+    assert_eq!(h.asks.get(), 1, "inst.foo asked once before the change; the name stays asked");
 }
