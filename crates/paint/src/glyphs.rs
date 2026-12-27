@@ -285,7 +285,7 @@ impl Glyphs {
         let k = bare_layout::font::cut(size) / face.font.units_per_em().unwrap_or(1000.0);
         let lean = if self.slant == 0 { 0.0 } else { LEAN };
         let dx = sub as f32 / SUBPIXELS;
-        let mut segs = rounded(&outline.curves, (face.data, 0), id, k);
+        let mut segs = rounded(&outline.curves, (face.data, 0), id, k, false);
         // A slanted letter leans after the points are rounded: its points are not on the 1/64 grid.
         segs.iter_mut().for_each(|s| s.each(|p| p.0 += dx - p.1 * lean));
         let Some([x0, y0, x1, y1]) = analytic::bounds(&segs) else { return none };
@@ -331,7 +331,7 @@ impl Glyphs {
                 return Entry { at: pictures.len() as u32 - 1, w: 0, h: 1, left: 0, top: 0 };
             };
             let k = bare_layout::font::cut(size) * inst.adjust / upem;
-            let mut segs = rounded(&outline.curves, (bytes, inst.index), id, k);
+            let mut segs = rounded(&outline.curves, (bytes, inst.index), id, k, !inst.coords.is_empty());
             let lean = if slant { LEAN } else { 0.0 };
             let dx = sub as f32 / SUBPIXELS;
             segs.iter_mut().for_each(|s| s.each(|p| *p = (p.0 + dx - p.1 * lean, p.1)));
@@ -406,8 +406,9 @@ fn heavier(segs: &mut Vec<Seg>, size: f32) {
 
 /// The curves of a glyph at `k` pixels for a font unit, with y down. Chrome gets a point from FreeType in 1/64 pixel. The end of a curve that is
 /// halfway between two control points is not in the font file: it is halfway between the rounded ones. The file comes with the number of the
-/// face in it.
-fn rounded(curves: &[OutlineCurve], (file, face): (&[u8], u32), id: u16, k: f32) -> Vec<Seg> {
+/// face in it. `varied`: the axes of the font moved the points. FreeType then keeps them in 1/64 font unit, and rounds twice more when it scales them
+/// (`TT_Process_Simple_Glyph`).
+fn rounded(curves: &[OutlineCurve], (file, face): (&[u8], u32), id: u16, k: f32, varied: bool) -> Vec<Seg> {
     // `ab_glyph` ends each contour with a line, also when it is closed already. It would hide that the last curve meets the first one.
     let curves: Vec<OutlineCurve> = curves.iter().filter(|c| !matches!(c, OutlineCurve::Line(a, b) if a == b)).cloned().collect();
     let mut real = Vec::new();
@@ -425,8 +426,11 @@ fn rounded(curves: &[OutlineCurve], (file, face): (&[u8], u32), id: u16, k: f32)
             }
         }
     }
+    let scale = |v: f32| if varied { ((((v * 64.0).round() * k * 64.0).round() + 32.0) / 64.0).floor() } else { (v * k * 64.0).round() };
+    // The numbers of a point that was moved are not whole, so the middle of two is not exact.
+    let near = if varied { 1.0 / 64.0 } else { 0.0 };
     let to = |p: ab_glyph::Point, Part { at, moved }: Part| {
-        let (x, y) = (((p.x - at.0 as f32) * k * 64.0).round() + moved.0, ((p.y - at.1 as f32) * k * 64.0).round() + moved.1);
+        let (x, y) = (scale(p.x - at.0 as f32) + moved.0, scale(p.y - at.1 as f32) + moved.1);
         (x / 64.0, -y / 64.0)
     };
     let mut segs: Vec<Seg> = curves.iter().zip(&parts).map(|(c, &part)| {
@@ -445,7 +449,7 @@ fn rounded(curves: &[OutlineCurve], (file, face): (&[u8], u32), id: u16, k: f32)
             next = std::mem::replace(&mut first, next);
         }
         let (OutlineCurve::Quad(_, b, c), OutlineCurve::Quad(d, e, _)) = (&curves[i], &curves[next]) else { continue };
-        if c == d && b.x + e.x == 2.0 * c.x && b.y + e.y == 2.0 * c.y && is(*c).is_none() {
+        if c == d && (b.x + e.x - 2.0 * c.x).abs() <= near && (b.y + e.y - 2.0 * c.y).abs() <= near && is(*c).is_none() {
             let (p, q) = (to(*b, parts[i]), to(*e, parts[next]));
             let mid = (((p.0 + q.0) * 32.0).trunc() / 64.0, ((p.1 + q.1) * 32.0).trunc() / 64.0);
             if let Seg::Quad(.., end) = &mut segs[i] { *end = mid; }
@@ -733,3 +737,7 @@ mod tests {
         assert_ne!(g.glyph(F::MonoBold, '\u{2713}').1, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "glyphs_varied_tests.rs"]
+mod varied_tests;
