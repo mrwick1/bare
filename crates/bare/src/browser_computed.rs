@@ -441,6 +441,8 @@ impl Snap {
             Cv::Number(_) if let Some(t) = bare_css::rare::font_list(p, v) => t.to_string(),
             Cv::Number(n) if p == Property::GridAutoFlow => flow_text(n).to_string(),
             Cv::Number(n) if matches!(p, Property::BackgroundImage | Property::MaskImage) => bare_css::urls::get(n as u32).map_or("none".to_string(), |u| format!("url(\"{u}\")")),
+            // A negative ratio is `auto` with a ratio (see `values.rs`).
+            Cv::Number(n) if p == Property::AspectRatio => format!("{}{} / 1", if n < 0.0 { "auto " } else { "" }, num(n.abs())),
             Cv::Number(n) => num(n),
             Cv::Length(Length::Px(x)) if p == Property::BackdropFilter => format!("blur({}px)", num(x)),
             Cv::Length(Length::Px(x)) => format!("{}px", num(x)),
