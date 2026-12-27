@@ -811,6 +811,8 @@ pub struct Dom<E: Eng = New> {
     /// The service worker state of this page (`browser_sw.rs`).
     pub(crate) sw: crate::browser_sw::SwPage,
     pub(crate) perf_entries: RefCell<Vec<crate::browser_perf::Entry<E::Obj>>>,
+    /// The start time of the latest kept mark of each name. `measure` finds a mark by name. Made at the first lookup, dropped by `clearMarks`.
+    pub(crate) perf_marks: RefCell<Option<std::collections::HashMap<String, f64>>>,
     /// The times of the load of this document, for its navigation entry (`browser_perf.rs`).
     pub(crate) load_times: RefCell<crate::browser_perf::LoadTimes>,
     /// The prototype and constructor of each interface of `browser_html.rs`, once made.
@@ -2135,6 +2137,7 @@ impl<E: Eng> Browser<E> {
             kids: Default::default(),
             sw: Default::default(),
             perf_entries: Default::default(),
+            perf_marks: Default::default(),
             load_times: Default::default(),
             html_ifaces: Default::default(),
             html_on: Default::default(),

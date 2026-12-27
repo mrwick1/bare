@@ -200,6 +200,9 @@ fn make<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, name: String, measure: bool, 
     }
     let mut l = d.perf_entries.borrow_mut();
     if l.len() < MAX_ENTRIES {
+        if !measure && let Some(marks) = d.perf_marks.borrow_mut().as_mut() {
+            marks.insert(name.clone(), start);
+        }
         l.push(Entry { name, measure, start, obj });
     }
     Ok(v)
@@ -246,7 +249,11 @@ fn time<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, v: Local<'s>) -> Res<'s, Opti
     if TIMING.contains(&&*n) {
         return Ok(Some(0.0));
     }
-    let found = d.perf_entries.borrow().iter().rev().find(|e| !e.measure && e.name == n).map(|e| e.start);
+    let found = {
+        let mut marks = d.perf_marks.borrow_mut();
+        let marks = marks.get_or_insert_with(|| d.perf_entries.borrow().iter().filter(|e| !e.measure).map(|e| (e.name.clone(), e.start)).collect());
+        marks.get(&n).copied()
+    };
     match found {
         Some(t) => Ok(Some(t)),
         None => Err(d.dom_err_s(s, "SyntaxError", &format!("Failed to execute 'measure' on 'Performance': The mark '{n}' does not exist."))),
@@ -340,6 +347,9 @@ fn clear<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, a: Args<'s>, measure: bool) 
     let a0 = arg_s::<E>(s, a, 0);
     let name = if present::<E>(s, a0) { Some(d.string_arg_s(s, a0)?) } else { None };
     d.perf_entries.borrow_mut().retain(|e| e.measure != measure || name.as_ref().is_some_and(|n| *n != e.name));
+    if !measure {
+        *d.perf_marks.borrow_mut() = None;
+    }
     Ok(s.undefined())
 }
 
