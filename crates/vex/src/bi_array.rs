@@ -5,14 +5,14 @@
 //! with `get`, `has`, `set` and `delete`, so a method works on an array-like object, on holes that a prototype fills, and on a frozen
 //! object (it throws). The helpers [`get_at`], [`has_at`], [`set_at`] and [`del_at`] take the direct path for an array with plain
 //! elements, so a real array pays one flag test. An accessor property of an array-like is not read here (it needs a call): known gap.
-//! `shift` and `unshift` move all the elements: O(n) each.
+//! `shift`, `unshift` and `splice` move the elements that exist as one block ([`move_run`]): O(n) with a tiny constant.
 use crate::lazy::{Ent, data, m, script, sym_same};
 use crate::bi_object::{Desc, H_SEARCH};
 use crate::bi_symbol::{ITERATOR, SPECIES};
 use crate::builtins::{HIDDEN, NativeFn, arg};
 use crate::interp_rt::{ErrKind, Key, R, Realm};
 use crate::object::{F_ARGS, F_ELEMS_FIXED, F_ELEMS_RO, F_HOST, F_LAZYM, F_LEN_RO, F_NOEXT, F_SLOWIDX, Obj};
-use crate::string::Str;
+use crate::string::{Chars, Str};
 use crate::value::Value;
 
 /// The largest length of an array-like (2^53 - 1).
@@ -62,6 +62,18 @@ fn direct(v: Value) -> bool {
 /// An array whose elements the helpers may read and write directly.
 fn plain(o: Obj) -> bool {
     o.is_indexed() && !o.has_flag(PLAIN)
+}
+
+/// Do the moves of a loop of `shift`, `unshift` or `splice` as one `ptr::copy`: `cnt` elements from `src` to `dst` of `v`. It does so only
+/// for an array whose elements `lo..hi` are all present data, so each step of the loop would read and write an own element and call no
+/// script. Otherwise it does nothing and the loop runs.
+fn move_run(v: Value, lo: f64, hi: f64, src: f64, dst: f64, cnt: f64) -> bool {
+    Realm::obj(v).is_some_and(|o| {
+        o.is_indexed()
+            && !o.has_flag(PLAIN | F_ARGS | F_HOST | F_LAZYM)
+            && hi < u32::MAX as f64
+            && o.move_dense(src as usize, dst as usize, cnt as usize, lo as usize, hi as usize)
+    })
 }
 
 /// `ToLength(Get(v, "length"))`.
@@ -188,8 +200,34 @@ pub(crate) fn prelude_array_put(rt: &mut Realm, _this: Value, args: &[Value]) ->
     Ok(Value::UNDEFINED)
 }
 
-pub(crate) fn prelude_array_string(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
-    rt.to_str(arg(args, 0)).map(Str::value)
+/// The default sort of the first `n` elements of the list `vals` (the caller owns it, no hole, no `undefined`), in place and stable.
+/// Each value goes through `ToString` once, in index order; `keys` is an empty list that holds the strings (and so keeps them alive).
+/// Then the units of the strings decide, no script runs, and nothing is allocated.
+pub(crate) fn prelude_sort_default(rt: &mut Realm, _this: Value, args: &[Value]) -> R<Value> {
+    let vals = Realm::obj(arg(args, 0)).expect("list");
+    let keys = Realm::obj(arg(args, 1)).expect("list");
+    let n = arg(args, 2).as_f64().expect("length") as u32;
+    let mut units = 0;
+    for i in 0..n {
+        let s = rt.to_str(vals.get_element(i).expect("element"))?;
+        let s = rt.flat(s);
+        keys.set_element(&mut rt.heap, i, s.value()).expect("memory");
+        units += s.len() as u64;
+    }
+    // The compares below cannot stop, so the step budget pays for them first: one step for each compare and for each 64 units it can read.
+    let work = (u64::from(n) + units / 64) * u64::from(32 - n.leading_zeros());
+    rt.fuel = rt.fuel.checked_sub(work).ok_or(crate::interp::STOP)?;
+    let mut items: Vec<(Str, Value)> =
+        (0..n).map(|i| (Realm::str_of(keys.get_element(i).expect("key")).expect("string"), vals.get_element(i).expect("element"))).collect();
+    items.sort_by(|a, b| match (a.0.chars().expect("flat"), b.0.chars().expect("flat")) {
+        (Chars::One(x), Chars::One(y)) => x.cmp(y),
+        (Chars::Two(x), Chars::Two(y)) => x.cmp(y),
+        (x, y) => x.units().cmp(y.units()),
+    });
+    for (i, (_, v)) in items.into_iter().enumerate() {
+        vals.set_element(&mut rt.heap, i as u32, v).expect("memory");
+    }
+    Ok(Value::UNDEFINED)
 }
 
 fn array_species_get(_rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
@@ -422,7 +460,7 @@ fn shift(rt: &mut Realm, this: Value, _args: &[Value]) -> R<Value> {
         return Ok(Value::UNDEFINED);
     }
     let first = get_at(rt, o, 0.0)?;
-    let mut k = 1.0;
+    let mut k = if move_run(o, 0.0, len, 1.0, 0.0, len - 1.0) { len } else { 1.0 };
     while k < len {
         if has_at(rt, o, k)? {
             let v = get_at(rt, o, k)?;
@@ -445,8 +483,13 @@ fn unshift(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
         if len + n > MAX_LEN {
             return rt.type_error("the length of the array-like would be above 2^53 - 1");
         }
+        // The first `n` steps write new indexes (a script may see them). The rest move existing elements.
+        let low = if len > n { len - n } else { 0.0 };
         let mut k = len;
         while k > 0.0 {
+            if k == low && low > 0.0 && move_run(o, 0.0, len, 0.0, n, len - n) {
+                break;
+            }
             if has_at(rt, o, k - 1.0)? {
                 let v = get_at(rt, o, k - 1.0)?;
                 set_at(rt, o, k + n - 1.0, v)?;
@@ -507,6 +550,9 @@ fn splice(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     set_len(rt, a.value(), count)?;
     if n < count {
         let mut k = start;
+        if k < len - count && move_run(o, start + n, len, start + count, start + n, len - count - start) {
+            k = len - count;
+        }
         while k < len - count {
             if has_at(rt, o, k + count)? {
                 let v = get_at(rt, o, k + count)?;
@@ -522,8 +568,13 @@ fn splice(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
             k -= 1.0;
         }
     } else if n > count {
+        // The first `n - count` steps write new indexes. The rest move existing elements.
+        let low = (len - n).max(start);
         let mut k = len - count;
         while k > start {
+            if k == low && low > start && move_run(o, start + count, len, start + count, start + n, len - n - start) {
+                break;
+            }
             if has_at(rt, o, k + count - 1.0)? {
                 let v = get_at(rt, o, k + count - 1.0)?;
                 set_at(rt, o, k + n - 1.0, v)?;
@@ -850,3 +901,7 @@ fn with(rt: &mut Realm, this: Value, args: &[Value]) -> R<Value> {
     }
     Ok(rt.new_array(&v))
 }
+
+#[cfg(test)]
+#[path = "bi_array_sort_tests.rs"]
+mod sort_tests;
