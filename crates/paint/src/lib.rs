@@ -156,10 +156,12 @@ fn uncover(canvas: &mut Canvas, r: IRect, mut saved: &[u32], sh: &canvas::Shape,
     }
 }
 
-/// Is the first thing that `items` draws a picture? Chrome has another rounding for the edge of a round clip then.
-fn pictured(items: &[Item]) -> Rim {
-    let picture = items.iter().find(|i| !matches!(i, Item::PushClip(_))).is_some_and(|i| matches!(i, Item::Image { .. } | Item::Layer { .. }));
-    if picture { Rim::Picture } else { Rim::Each }
+/// The place of the bitmap `<img>` that `items` draw first.
+fn first_picture(list: &DisplayList, items: &[Item]) -> Option<IRect> {
+    match items.iter().find(|i| !matches!(i, Item::PushClip(_) | Item::PopClip | Item::PushScroll(_))) {
+        Some(&Item::Image { r, at }) if !list.images[at as usize].0.2.is_vector() => Some(r),
+        _ => None,
+    }
 }
 
 /// `sh` in device pixels.
@@ -426,9 +428,10 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 // The pixels under the corners are kept; at `PopRound` the ones outside the curve get them back.
                 let sh = shape(k);
                 let r = round::reach(sh.r, canvas.by).intersect(clip).intersect(bounds);
-                st.rounds.push((r, sh, st.saved.len(), if matches!(item, Item::PushEdge(_)) { Rim::Layer } else { pictured(each.as_slice()) }));
+                let rim = if matches!(item, Item::PushEdge(_)) { Rim::Layer } else { first_picture(list, each.as_slice()).map_or(Rim::Each, |p| Rim::Picture(at(p))) };
+                st.rounds.push((r, sh, st.saved.len(), rim));
                 for c in sh.corners(r) {
-                    canvas.save(c, st.saved);
+                    if rim.is_clear(c) { canvas.open(c, st.saved) } else { canvas.save(c, st.saved) }
                 }
             }
             Item::PopRound => {
