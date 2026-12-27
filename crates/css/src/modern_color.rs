@@ -261,6 +261,12 @@ impl Expression {
         &self.text
     }
     pub fn resolve(&self, current: Color) -> Color {
+        // Chrome cuts what is out of sRGB channel by channel. The mapping of CSS Color 4 (less chroma) gives other pixels.
+        let [r, g, b, a] = self.fine(current).map(|v| (v * 255.0).round() as u8);
+        Color { r, g, b, a }
+    }
+    /// The color in sRGB with its alpha, not rounded: 0 to 1, or more or less than that for a color that is out of sRGB.
+    pub fn fine(&self, current: Color) -> [f32; 4] {
         let mut values = Vec::<DynamicColor>::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let value = match node {
@@ -275,7 +281,7 @@ impl Expression {
             };
             values.push(value);
         }
-        paint(*values.last().expect("parsed color has a root"))
+        values.last().expect("parsed color has a root").convert(Space::Srgb).components
     }
 }
 
@@ -283,17 +289,11 @@ fn srgb(c: Color) -> DynamicColor {
     DynamicColor { cs: Space::Srgb, flags: Default::default(), components: [c.r, c.g, c.b, c.a].map(|v| f32::from(v) / 255.0) }
 }
 
-/// The colors between `a` and `b` in the space of a gradient, at equal steps, without `a` and `b`.
-pub fn between(a: Color, b: Color, mix: crate::gradient::Mix, steps: usize) -> impl Iterator<Item = Color> {
-    let line = srgb(a).interpolate(srgb(b), mix.0, mix.1);
-    (1..steps).map(move |i| paint(line.eval(i as f32 / steps as f32)))
-}
-
-/// Chrome cuts what is out of sRGB channel by channel. The mapping of CSS Color 4 (less chroma) gives other pixels.
-fn paint(color: DynamicColor) -> Color {
-    let rgb = color.convert(Space::Srgb);
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    Color { r: byte(rgb.components[0]), g: byte(rgb.components[1]), b: byte(rgb.components[2]), a: byte(rgb.components[3]) }
+/// The colors between `a` and `b` (sRGB and alpha, 0 to 1) in the space of a gradient, at equal steps, without `a` and `b`.
+pub fn between(a: [f32; 4], b: [f32; 4], mix: crate::gradient::Mix, steps: usize) -> impl Iterator<Item = [f32; 4]> {
+    let color = |components| DynamicColor { cs: Space::Srgb, flags: Default::default(), components };
+    let line = color(a).interpolate(color(b), mix.0, mix.1);
+    (1..steps).map(move |i| line.eval(i as f32 / steps as f32).convert(Space::Srgb).components)
 }
 
 #[cfg(test)]

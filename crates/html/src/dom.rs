@@ -439,6 +439,10 @@ pub struct Document {
     revision: u64,
     // Moves when an animation shows other values. See `style_revision`.
     animations: u64,
+    // The attribute changes counted in `revision` that layout reads only through the styles. See `layout_revision`.
+    quiet: u64,
+    // How many CSS pictures arrived (`set_css_image`): part of `layout_revision`.
+    pictures: u64,
     // Moves at every change that can alter a tree query: a node joins or leaves the tree, an attribute is set or removed, an
     // element gets a namespace. See `revision`.
     text_revision: u64,
@@ -1033,6 +1037,7 @@ impl Document {
             removed: Vec::new(),
             revision: 0,
             animations: 0,
+            quiet: 0,
             text_revision: 0,
             name_revision: 0,
             seen_names: HashSet::default(),
@@ -1051,6 +1056,7 @@ impl Document {
             ui_revision: 0,
             images: HashMap::default(),
             css_images: HashMap::default(),
+            pictures: 0,
             containers: None,
             animated: None,
             fitted: RefCell::new(None),
@@ -1086,6 +1092,25 @@ impl Document {
     /// sheet, so those keep to `revision`.
     pub fn style_revision(&self) -> u64 {
         self.revision + self.animations
+    }
+
+    /// `style_revision` without the attribute changes that layout reads only through the styles (`quiet_attr`): `data-*`, `aria-*`, `class`, `id`,
+    /// `style`, `title`, `role` and `tabindex` of an HTML element. A host that keeps a layout looks at the styles too: such a change moves a size only
+    /// when the styles say so. Any other change of the tree, an attribute or a text moves it as `style_revision` does.
+    pub fn layout_revision(&self) -> u64 {
+        self.revision - self.quiet - self.ui_revision + self.animations + self.pictures
+    }
+
+    /// Can layout read the attribute `name` of `el` only through the styles (never by itself, as it reads `width` of an `img`)? The list is short on
+    /// purpose: a name that is not in it moves `layout_revision`. `content: attr(x)` reads any attribute: a host that has one keeps to `style_revision`.
+    fn quiet_attr(&self, el: NodeId, name: Atom) -> bool {
+        if self.is_foreign(el) {
+            return false;
+        }
+        name == Atom::ID || name == Atom::CLASS || {
+            let n = self.atom_str(name);
+            matches!(n, "style" | "title" | "role" | "tabindex") || n.starts_with("data-") || n.starts_with("aria-")
+        }
     }
 
     /// An animation came to its end: what looks at the page after a change (an observer) looks again.
@@ -1337,10 +1362,11 @@ impl Document {
         self.images.get(&(el.index() as u32))
     }
 
-    /// Give the picture of address number `id` to the styles that name it. Layout does not read it, so the document logs no change: the host
-    /// builds the display list again.
+    /// Give the picture of address number `id` to the styles that name it. Paint reads it, and layout reads the size of a `list-style-image`
+    /// (`layout::boxes::marker_image`): it moves `layout_revision` only. The host builds the display list again.
     pub fn set_css_image(&mut self, id: u32, image: Bitmap) {
         self.css_images.insert(id, image);
+        self.pictures += 1;
     }
 
     /// The picture of address number `id`, see `set_css_image`.
@@ -2515,6 +2541,7 @@ impl Document {
         let NodeData::Element { name: tag, attrs } = self.nodes[el.index()].data else { return };
         let span = self.push_text(value);
         self.revision += 1;
+        self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.note_name(name, value);
         self.class_sets.get_mut().remove(&el.index());
@@ -2560,6 +2587,7 @@ impl Document {
         }
         let Some(at) = self.attrs[start..start + len].iter().position(|a| a.name == name) else { return false };
         self.revision += 1;
+        self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {

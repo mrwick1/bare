@@ -19,6 +19,8 @@ mod browser_idb;
 pub mod profile;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
+mod font_answers;
+pub mod sysfonts;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
@@ -179,6 +181,8 @@ mod browser_textarea;
 mod browser_controls_tests;
 #[cfg(test)]
 mod browser_click_layout_tests;
+#[cfg(test)]
+mod browser_layout_damage_tests;
 #[cfg(test)]
 mod browser_css_five_tests;
 #[cfg(test)]
@@ -595,6 +599,8 @@ mod browser_img_tests;
 #[cfg(test)]
 mod browser_img_added_tests;
 #[cfg(test)]
+mod browser_base_tests;
+#[cfg(test)]
 mod images_blob_url_tests;
 #[cfg(test)]
 mod browser_media_tests;
@@ -636,6 +642,8 @@ mod browser_baseline_tests;
 mod browser_valign_tests;
 #[cfg(test)]
 mod browser_aspect_tests;
+#[cfg(test)]
+mod browser_ratio_text_tests;
 #[cfg(test)]
 mod browser_ratio_width_tests;
 #[cfg(test)]
@@ -699,6 +707,8 @@ mod browser_computed_line_clamp_tests;
 mod browser_rects_turn_tests;
 #[cfg(test)]
 mod browser_rects_warp_tests;
+#[cfg(test)]
+mod browser_rects_index_tests;
 #[cfg(test)]
 mod browser_computed_transform_origin_tests;
 #[cfg(test)]

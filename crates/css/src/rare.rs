@@ -340,6 +340,20 @@ fn value(mut list: Vec<Atom>, side: &mut Side) -> Value {
     Value::Grid(side.grids.len() as u32 - 1)
 }
 
+/// Is the value of this property a list that a font reads? Layout picks the face of a letter from the style alone, with no table of lists, so
+/// such a list is a text of the process (`urls::intern`), and `font_list` gives it back.
+fn is_font_list(p: Property) -> bool {
+    matches!(p, Property::FontFeatureSettings | Property::FontVariationSettings | Property::FontVariantAlternates | Property::FontVariantLigatures | Property::FontVariantNumeric)
+}
+
+/// The text of the value `v` of `p`, when `p` is a property with a list for the font and `v` is a list and no keyword.
+pub fn font_list(p: Property, v: Value) -> Option<std::sync::Arc<str>> {
+    match v {
+        Value::Number(n) if is_font_list(p) => crate::urls::get(n as u32),
+        _ => None,
+    }
+}
+
 /// The value of `p`, a property of `SPECS`, from its atoms. `None` when they are not good.
 fn single(p: Property, mut list: Vec<Atom>, side: &mut Side) -> Option<Value> {
     let s = spec(p)?;
@@ -356,6 +370,9 @@ fn single(p: Property, mut list: Vec<Atom>, side: &mut Side) -> Option<Value> {
         }
         (G::Share, [a]) => return a.num().map(|n| Value::Number(n.clamp(0.0, 1.0))),
         _ => {}
+    }
+    if is_font_list(p) && !matches!(&list[..], [Atom::Word(w)] if Keyword::from_name(w).or_else(|| Keyword::from_rare_name(w)).is_some()) {
+        return Some(Value::Number(crate::urls::intern(&text(&list, None, &|_| String::new())) as f32));
     }
     Some(value(list, side))
 }
@@ -1665,11 +1682,12 @@ pub(crate) static SPECS: &[Spec] = {
         s(Resize, false, true, "none", W(&["none", "both", "horizontal", "vertical", "block", "inline"])),
         s(ScrollbarColor, true, true, "auto", F(&["auto"], color_pair)),
         s(WillChange, false, true, "auto", Names(&["auto"], true)),
-        s(Perspective, false, true, "none", L(&["none"], false, false)),
-        s(PerspectiveOrigin, false, true, "50% 50%", F(&[], position)),
-        s(BackfaceVisibility, false, true, "visible", W(&["visible", "hidden"])),
+        // The next four are read by the turns of layout (`turns.rs`): a change of them needs a new layout.
+        s(Perspective, false, false, "none", L(&["none"], false, false)),
+        s(PerspectiveOrigin, false, false, "50% 50%", F(&[], position)),
+        s(BackfaceVisibility, false, false, "visible", W(&["visible", "hidden"])),
         s(TransformBox, false, false, "view-box", W(&["content-box", "border-box", "fill-box", "stroke-box", "view-box"])),
-        s(TransformStyle, false, true, "flat", W(&["flat", "preserve-3d"])),
+        s(TransformStyle, false, false, "flat", W(&["flat", "preserve-3d"])),
         s(Translate, false, false, "none", F(&["none"], moves)),
         s(Rotate, false, false, "none", F(&["none"], rotation)),
         s(Scale, false, false, "none", F(&["none"], scales)),
@@ -1763,7 +1781,8 @@ pub const NO_EFFECT: &[(&str, &str)] = &[
     ("break-after, break-before, break-inside, page", "there are no pages; columns read `break-inside: avoid` and `break-before: column`"),
     ("color-interpolation, color-interpolation-filters, flood-color, flood-opacity, lighting-color", "SVG filters are not built"),
     ("content-visibility: auto", "all of the page is laid out"),
-    ("font-feature-settings, font-kerning, font-optical-sizing, font-palette, font-variant-alternates, font-variant-east-asian, font-variant-ligatures, font-variant-numeric, font-variant-position, font-variation-settings, font-stretch", "the built-in fonts have one width, no axis and no feature tables"),
+    ("font-palette, font-variant-alternates, font-variant-east-asian, font-variant-position", "the built-in fonts have no feature tables, and web fonts do not read them yet"),
+    ("font-feature-settings, font-kerning, font-optical-sizing, font-variant-ligatures, font-variant-numeric, font-variation-settings, font-stretch on a built-in font", "the built-in fonts have one width, no axis and no feature tables"),
     ("line-break", "the line breaker has one set of rules"),
     ("math-style", "MathML is not laid out"),
     ("overscroll-behavior, touch-action", "there is no overscroll effect and no touch panning to stop"),
@@ -1803,12 +1822,17 @@ pub fn initial_text(p: Property) -> Option<&'static str> {
     spec(p).map(|s| s.initial)
 }
 
-/// Does only paint read the picture property `p`?
-pub(crate) fn paint_only(p: Property) -> bool {
+/// Does only paint read the picture property `p`? The rule is closed: a property that is not named here and has no `paint` flag
+/// in `SPECS` makes a layout. An inline box that has no paint is left out of its line (`layout::inline::decorated`): on a `display: inline`
+/// element that gets or loses `p` (`inline`), the properties that make it count as painted also make a layout.
+pub(crate) fn paint_only(p: Property, inline: bool) -> bool {
+    use Property::*;
+    if inline && matches!(p, BoxShadow | OutlineStyle | BackgroundImage | MaskImage | Filter | BackdropFilter | ClipPath | MixBlendMode | Isolation | AnchorName) {
+        return false;
+    }
     match spec(p) {
         Some(s) => s.paint,
-        // A scrollbar takes room.
-        None => !matches!(p, Property::ScrollbarWidth | Property::LineClamp | Property::TransformOrigin),
+        None => matches!(p, BackgroundSizeX | BackgroundSizeY | BackgroundPositionX | BackgroundPositionY | BackgroundRepeat | BackgroundImage | MaskImage | MaskSizeX | MaskSizeY | MaskPositionX | MaskPositionY | MaskRepeat | BackdropFilter | BoxShadow | Isolation | StrokeDasharray | StrokeDashoffset),
     }
 }
 
@@ -1867,6 +1891,9 @@ pub fn text(list: &[Atom], current: Option<Color>, gradient: &dyn Fn(&Gradient) 
                     Length::Cqh(_) => "cqh",
                     Length::Cqmin(_) => "cqmin",
                     Length::Cqmax(_) => "cqmax",
+                    Length::Ex(_) => "ex",
+                    Length::Ch(_) => "ch",
+                    Length::Lh(_) => "lh",
                     Length::Calc(_) => "",
                 };
                 out.push_str(&n(crate::grid::len_value(*l)));

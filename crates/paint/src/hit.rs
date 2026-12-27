@@ -182,7 +182,7 @@ impl Hit<'_> {
         out.push(f.node);
         if self.svg.is_some() && matches!(self.doc.data(f.node), NodeData::Element { name, .. } if Some(*name) == self.svg) {
             let from = out.len();
-            crate::svg::hits::<crate::svg::NativeMath>(self.doc, self.tree.styles, f.node, crate::display::svg_area(f, style), p, out);
+            crate::svg::hits::<crate::svg::NativeMath>(self.doc, self.tree.styles, f.node, crate::display::svg_drawn(f, style), p, out);
             out[from..].reverse();
         }
     }
@@ -262,7 +262,7 @@ impl Hit<'_> {
         }
         let f = self.frags[i];
         let style = self.tree.style(f.node);
-        let sc = i == 0 || self.stack(&f, style, self.tree.kind(f.node), style.get(Property::Position)).is_some();
+        let sc = i == 0 || self.stack(&f, style, self.tree.kind(f.node), style.get(Property::Position)).is_some() || style.get(Property::Position) == Value::Keyword(Keyword::Fixed);
         let mut own = Vec::new();
         let hoist = if sc { &mut own } else { hoist };
         let mut live = live;

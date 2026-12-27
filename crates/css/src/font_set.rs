@@ -15,8 +15,10 @@
 //! its angles. A request of 14 or more prefers the greater slope first (ascending), then the lesser (descending). A smaller request prefers
 //! the lesser first. This gives the order of the standard, and it puts `italic` before `oblique 20deg` for `normal`, as Chrome does.
 
-use crate::families::Name;
+use crate::families::{self, Name};
 use crate::font_face::{FontFace, Style};
+use crate::parser::{AtBody, AtRule, Rule};
+use crate::tokenizer::tokenize;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -37,7 +39,25 @@ pub enum State {
     Loading,
     /// The decoded file (TrueType or OpenType). The bytes are held once.
     Loaded(Arc<[u8]>),
+    /// The file of an installed font: its bytes live as long as the process. The number is the place of the face in a collection.
+    Installed(&'static [u8], u32),
     Failed,
+}
+
+impl State {
+    /// The file of a face that is loaded, and the place of the face in it.
+    pub fn file(&self) -> Option<(&[u8], u32)> {
+        match self {
+            State::Loaded(b) => Some((b, 0)),
+            State::Installed(b, i) => Some((b, *i)),
+            _ => None,
+        }
+    }
+
+    /// Has the load ended, with a file or without one?
+    pub fn ended(&self) -> bool {
+        matches!(self, State::Loaded(_) | State::Installed(..) | State::Failed)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -53,10 +73,38 @@ pub struct FontSet {
     faces: Vec<WebFace>,
     /// The face numbers of a family, by its lowercase name, in the order of the sheets.
     by_family: HashMap<Box<str>, Vec<u16>>,
+    shapes: Box<[Shapes]>,
     /// Goes up when a face loads or fails, and when a script face joins or leaves the matching or changes its descriptors.
     pub version: u32,
     /// The faces `0..rules` are the faces of the rules. The ones after them were made by a script (`push_script`).
     rules: u16,
+}
+
+/// A line of `@font-feature-values`: the numbers of the shapes that a name stands for, for some families.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shapes {
+    /// In lowercase.
+    families: Box<[Box<str>]>,
+    /// `styleset`, `swash` and so on.
+    kind: Box<str>,
+    name: Box<str>,
+    numbers: Box<[u32]>,
+}
+
+/// The lines of an `@font-feature-values` rule. A line with a value that is not good is left out.
+pub(crate) fn shapes(prelude: &str, kinds: &[Rule<'_>]) -> Vec<Shapes> {
+    let families: Option<Box<[Box<str>]>> = families::list(tokenize(prelude)).map(|l| l.iter().map(|n| n.text.to_ascii_lowercase().into()).collect());
+    let (Some(families), mut out) = (families, Vec::new()) else { return Vec::new() };
+    for kind in kinds {
+        let Rule::At(AtRule { name: kind, body: AtBody::Declarations(ds), .. }) = kind else { continue };
+        for d in ds {
+            let numbers: Result<Box<[u32]>, _> = d.value.split_ascii_whitespace().map(str::parse).collect();
+            if let Ok(numbers) = numbers {
+                out.push(Shapes { families: families.clone(), kind: (&**kind).into(), name: (&*d.name).into(), numbers });
+            }
+        }
+    }
+    out
 }
 
 /// The most faces a set holds. A page with more has the first ones.
@@ -121,6 +169,42 @@ impl FontSet {
         }
         set.rules = set.faces.len() as u16;
         set
+    }
+
+    pub fn name_shapes(&mut self, shapes: &[Shapes]) {
+        self.shapes = shapes.into();
+    }
+
+    pub fn shapes(&self) -> &[Shapes] {
+        &self.shapes
+    }
+
+    /// The font features of a value of `font-variant-alternates` for a family: `styleset(a)` with `a: 2` gives `ss02`.
+    pub fn features_of(&self, alternates: &str, family: &str) -> Vec<([u8; 4], u32)> {
+        let mut out = Vec::new();
+        for item in alternates.split(')') {
+            let (words, names) = item.split_once('(').unwrap_or((item, ""));
+            let kind = words.split_ascii_whitespace().next_back().unwrap_or("");
+            if words.split_ascii_whitespace().any(|w| w.eq_ignore_ascii_case("historical-forms")) {
+                out.push((*b"hist", 1));
+            }
+            for name in names.split(',') {
+                // The parser gives the names of declarations in lowercase, so case does not count here.
+                let line = self.shapes.iter().rev().find(|s| s.kind.eq_ignore_ascii_case(kind) && s.name.eq_ignore_ascii_case(name.trim()) && s.families.iter().any(|f| f.eq_ignore_ascii_case(family)));
+                let Some(numbers) = line.map(|l| &*l.numbers) else { continue };
+                let pair = |a: u8, b: u8, n: u32| [a, b, b'0' + (n / 10) as u8, b'0' + (n % 10) as u8];
+                match (&*kind.to_ascii_lowercase(), numbers) {
+                    ("styleset", l) => out.extend(l.iter().filter(|n| (1..=20).contains(*n)).map(|&n| (pair(b's', b's', n), 1))),
+                    ("character-variant", &[n, ref v @ ..]) if (1..=99).contains(&n) && v.len() < 2 => out.push((pair(b'c', b'v', n), v.first().copied().unwrap_or(1))),
+                    ("stylistic", &[n]) => out.push((*b"salt", n)),
+                    ("swash", &[n]) => out.extend([(*b"swsh", n), (*b"cswh", n)]),
+                    ("ornaments", &[n]) => out.push((*b"ornm", n)),
+                    ("annotation", &[n]) => out.push((*b"nalt", n)),
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 
     /// How many faces come from rules. They are the first ones.
@@ -197,7 +281,7 @@ impl FontSet {
     /// Change the state of a face. `version` goes up when the face ends (loaded or failed).
     pub fn set_state(&mut self, i: u16, state: State) {
         if let Some(f) = self.faces.get_mut(i as usize) {
-            if matches!(state, State::Loaded(_) | State::Failed) && !matches!(f.state, State::Loaded(_) | State::Failed) {
+            if state.ended() && !f.state.ended() {
                 self.version = self.version.wrapping_add(1);
             }
             f.state = state;
