@@ -33,7 +33,7 @@ use std::ops::Range;
 #[derive(Clone, Copy)]
 pub(crate) enum Effect {
     Rel(u32, (f32, f32)),
-    Bars(u32, (bool, bool)),
+    Bars(u32, crate::fragment::Bars),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,7 +103,7 @@ impl Cx<'_> {
     }
 
     #[inline(always)]
-    pub(crate) fn set_bars(&mut self, node: NodeId, need: (bool, bool)) {
+    pub(crate) fn set_bars(&mut self, node: NodeId, need: crate::fragment::Bars) {
         self.bars.insert(node.index() as u32, need);
         self.sets += 1;
         if self.open > 0 {

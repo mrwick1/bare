@@ -789,7 +789,8 @@ fn sizes<E: Eng>(d: &Dom<E>, it: &mut E::Vm, el: NodeId) -> R<E, [f32; 6]> {
             }
             None => {
                 let (w, h) = ((b.w - l - r).max(0.0), (b.h - t - bt).max(0.0));
-                [round(w), round(h), round(w), round(h), round(t), round(l)]
+                let far = g.layout.of(el).next().map_or((0.0, 0.0), |(i, _)| bare_layout::scroll::reach(g.doc, g.styles, g.layout, i));
+                [round(w.max(far.0 - b.x - l)), round(h.max(far.1 - b.y - t)), round(w), round(h), round(t), round(l)]
             }
         };
         if let (Some(v), Some(st)) = (area.as_deref(), style) {

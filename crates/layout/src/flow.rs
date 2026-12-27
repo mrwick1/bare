@@ -261,8 +261,8 @@ fn turn(cx: &mut Cx, at: usize, from: Flow, to: Flow) {
             let r = from_page(to, to_page(from, Rect { x: dx, y: dy, w: 0.0, h: 0.0 }, zero), zero);
             cx.set_rel(f.node, (r.x, r.y));
         }
-        if from.vertical() != to.vertical() && let Some(&(right, bottom)) = cx.bars.get(&key) {
-            cx.set_bars(f.node, (bottom, right));
+        if from.vertical() != to.vertical() && let Some(&(right, bottom, _)) = cx.bars.get(&key) {
+            cx.set_bars(f.node, (bottom, right, 0.0));
         }
     }
 }

@@ -367,7 +367,11 @@ pub enum Context {
 }
 
 pub fn context(cx: &Cx, node: NodeId) -> Context {
-    match cx.tree.style(node).get(Property::Display) {
+    context_of(cx.tree.style(node))
+}
+
+pub(crate) fn context_of(style: &ComputedStyle) -> Context {
+    match style.get(Property::Display) {
         Value::Keyword(Keyword::Flex | Keyword::InlineFlex) => Context::Flex,
         Value::Keyword(Keyword::Grid | Keyword::InlineGrid) => Context::Grid,
         Value::Keyword(Keyword::Table | Keyword::InlineTable) => Context::Table,
@@ -531,7 +535,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     cx.scrolls += retry as u32;
     // In vertical text the known ones are for the page, not for this flow.
     if retry && cx.again > 0 && !cx.flow.vertical() && let Some(&known) = cx.bars.get(&(node.index() as u32)) {
-        bars = known;
+        bars = (known.0, known.1);
         retry = false;
     }
     let (number, waiting, mut again) = (cx.number, cx.waiting, false);
@@ -586,10 +590,10 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
             let used = floats_bottom.map_or(0.0f32, |b| b).max(kids.y + kids.bottom.sum());
             let stopped = kids.y > stop;
             // After a stop, the content on the right is not all there: the next pass looks at it.
-            let wide = !stopped && auto.1 && right_edge(cx, fragment) > bp.left + inner.width + 0.01;
-            let need = (bars.0 || (auto.0 && used > room + 0.01), bars.1 || wide);
+            let (over, wide) = if stopped { (false, false) } else { overflows(cx, fragment, (bp.left + inner.width + 0.01, bp.top + clamp(height.unwrap_or(used + gy)) - gy + 0.01), &padding) };
+            let need = (bars.0 || (auto.0 && (over || used > room + 0.01)), bars.1 || (auto.1 && wide));
             if !stopped {
-                cx.set_bars(node, need);
+                cx.set_bars(node, (need.0, need.1, 0.0));
             }
             if need != bars && cx.work <= cx.budget {
                 // The pass is thrown away: that is work (`Cx::work`).
@@ -677,6 +681,11 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         done.bottom = Strut::default();
     }
     done.height = content_height + bp.vertical();
+    let end = bp.top + kids.y + kids.bottom.sum();
+    if own && matches!(context, Context::Flow | Context::Grid) && end + bp.bottom > done.height + 0.01 && cx.tree.scrolls(node) {
+        let (right, bottom, _) = cx.bars.get(&(node.index() as u32)).copied().unwrap_or_default();
+        cx.set_bars(node, (right, bottom, end));
+    }
     let position = cx.tree.position(node);
     if position == Keyword::Relative {
         let offset = relative_offset(cx, style, space);
@@ -923,29 +932,35 @@ fn axis(cx: &mut Cx, cb: f32, start: Option<f32>, end: Option<f32>, size: Option
 /// The width of a scrollbar with `scrollbar-width: auto`: the classic ones of Chrome on Linux and Windows. The overlay scrollbars of macOS and phones take no room.
 pub const SCROLLBAR: f32 = 15.0;
 
-/// The right edge of the content inside the fragment `at`, from its left border edge. `at` is the last fragment that is
-/// still open, so its content is all of `cx.out` after it. A box that hides or scrolls its content counts only for its own border box.
-fn right_edge(cx: &Cx, at: usize) -> f32 {
-    let mut right = 0.0f32;
-    let mut open: Vec<(u32, f32)> = Vec::new();
+/// Does the content inside the fragment `at` go below its content box, or out of it on the right? `end`: the right and the bottom of that box, from
+/// the border edges. `at` is the last fragment that is still open, so its content is all of `cx.out` after it. The margins of its own children
+/// stay in the content box, and what is inside them can use the padding too. A box that hides or scrolls its content counts only for its border box.
+fn overflows(cx: &Cx, at: usize, end: (f32, f32), padding: &Sides) -> (bool, bool) {
+    let (mut own, mut right, mut bottom) = (0.0f32, 0.0f32, 0.0f32);
+    let mut open: Vec<(u32, f32, f32)> = Vec::new();
     let mut i = at + 1;
     while i < cx.out.len() {
-        while open.last().is_some_and(|&(end, _)| end as usize <= i) {
+        while open.last().is_some_and(|&(end, ..)| end as usize <= i) {
             open.pop();
         }
         let f = &cx.out[i];
-        let x = open.last().map_or(0.0, |&(_, x)| x) + f.rect.x;
-        right = right.max(x + f.rect.w);
+        let (x, y) = open.last().map_or((0.0, 0.0), |&(_, x, y)| (x, y));
+        let (x, y) = (x + f.rect.x, y + f.rect.y);
+        (right, bottom) = (right.max(x + f.rect.w), bottom.max(y + f.rect.h));
+        if open.is_empty() {
+            let block = f.kind == crate::fragment::Kind::Box && !cx.flow.vertical() && cx.tree.kind(f.node) != Kind::Inline;
+            own = own.max(x + f.rect.w + if block { cx.tree.style(f.node).px(Property::MarginRight) } else { 0.0 });
+        }
         if f.kind == crate::fragment::Kind::Box && cx.tree.kind(f.node) != Kind::Inline && cx.tree.scrolls(f.node) {
             i = f.end as usize;
             continue;
         }
         if f.end as usize > i + 1 {
-            open.push((f.end, x));
+            open.push((f.end, x, y));
         }
         i += 1;
     }
-    right
+    (bottom > end.1 + padding.bottom, own > end.0 || right > end.0 + padding.right)
 }
 
 /// The content width and the margins of a block, from its margins (`None` for `auto`) and its width (`None` for `auto`).
