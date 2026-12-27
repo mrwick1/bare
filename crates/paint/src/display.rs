@@ -52,6 +52,7 @@ mod drawn;
 mod effects;
 mod frames;
 mod ink;
+mod meters;
 mod vertical;
 
 use backgrounds::{Boxed, layered};
@@ -186,7 +187,8 @@ pub struct DisplayList {
     /// checked. An input that is not here is checked when it has the `checked` attribute. The host sets it before `build`.
     pub ticked: Vec<(NodeId, bool)>,
     /// The text after the button of a file input that holds files, when the host knows them: the input, and the name of its file or
-    /// the count of its files. An input that is not here shows "No file chosen". The host sets it before `build`.
+    /// the count of its files. An input that is not here shows "No file chosen". Also the value of a slider and of a color input, which is the
+    /// `value` attribute for one that is not here. The host sets it before `build`.
     pub files: Vec<(NodeId, String)>,
     // The scratch lists of `build`. They keep their memory from one frame to the next.
     lines: Vec<Item>,
@@ -359,7 +361,7 @@ impl DisplayList {
             // A translucent canvas color mixes with white. With alpha 255 the mix is the color itself.
             self.background = crate::canvas::blend(argb(canvas) | 0xff00_0000, 0xffff_ffff, canvas.a as u32);
         }
-        let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button].iter().any(Option::is_some), ..Page::default() };
+        let mut page = Page { stack: !layout.turns.is_empty(), controls: [tree.controls.input, tree.controls.select, tree.controls.textarea, tree.controls.button, tree.controls.progress, tree.controls.meter].iter().any(Option::is_some), ..Page::default() };
         let mut contained = false;
         for style in styles.each() {
             page.stack |= matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0) || matches!(style.get(Property::ZIndex), Value::Number(_)) || style.get(Property::Position) == Value::Keyword(Keyword::Sticky) || moved(style) || unit(styles, style);
@@ -1302,7 +1304,7 @@ impl<'a> Builder<'a> {
             }
         }
         if let Some(c) = control {
-            self.control(f, style, c);
+            self.control(f, style, c, native.is_some());
         }
         if sliced.is_some() {
             self.strip = None;
@@ -2027,9 +2029,9 @@ impl<'a> Builder<'a> {
                 self.rect(false, e[0], gray);
                 self.rect(false, e[1], gray);
             }
-            Control::Label | Control::Button => self.face(b, off),
-            // The button is drawn with the text (`file_input`), also when the page styles the box.
-            Control::File => {}
+            Control::Label | Control::Button | Control::Color => self.face(b, off),
+            // The button is drawn with the text (`file_input`), also when the page styles the box. The bars are in `meters.rs`.
+            Control::File | Control::Range | Control::Progress | Control::Meter => {}
             Control::Check { radio: false } => {
                 self.under(Shape::new(square, [2.2; 8]), 0.2, off, white);
                 if checked {
@@ -2100,9 +2102,11 @@ impl<'a> Builder<'a> {
     }
 
     /// The text of a control, then the mark of a field whose text the host draws.
-    fn control(&mut self, f: &Fragment, style: &ComputedStyle, c: Control) {
-        if c == Control::File {
-            return self.file_input(f, style);
+    fn control(&mut self, f: &Fragment, style: &ComputedStyle, c: Control, native: bool) {
+        match c {
+            Control::File => return self.file_input(f, style),
+            Control::Range | Control::Color | Control::Progress | Control::Meter => return self.bar(f, style, c, native),
+            _ => {}
         }
         if c == Control::Select && style.get(Property::Appearance) != Value::Keyword(Keyword::None) {
             self.arrow(border_box(f), style);
@@ -2677,6 +2681,10 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
     if style.get(Property::Appearance) == Value::Keyword(K::None) {
         return false;
     }
+    // Chrome draws no box for a slider.
+    if c == Control::Range {
+        return true;
+    }
     // A background image takes the native look away.
     if style.has(groups::BOX) && style.pictures().find(Property::BackgroundImage).is_some() {
         return false;
@@ -2686,12 +2694,13 @@ fn is_native(style: &ComputedStyle, c: Control) -> bool {
         Control::Label | Control::Button => (0xffef_efef, 2.0, K::Outset, 0xff00_0000),
         Control::TextArea => (0xffff_ffff, 1.0, K::Solid, 0xff76_7676),
         Control::Select => (0xffef_efef, 1.0, K::Solid, 0xff76_7676),
-        Control::Check { .. } | Control::File => (0, 0.0, K::None, 0),
+        Control::Color => (0xffef_efef, 1.0, K::Solid, 0xff00_0000),
+        Control::Check { .. } | Control::File | Control::Range | Control::Progress | Control::Meter => (0, 0.0, K::None, 0),
     };
     // The colors of a disabled control in the UA style sheet.
     let off = bg != 0 && argb(style.color(Property::BorderTopColor)) == 0x4d76_7676;
     let back = argb(style.color(Property::BackgroundColor));
-    if back != bg && !(off && back == 0x4def_efef) || bg != 0 && !matches!(style.get(Property::BorderTopLeftRadius), Value::Initial | Value::Length(Length::Px(0.0))) {
+    if back != bg && !(off && back == 0x4def_efef) || (bg != 0 || matches!(c, Control::Progress | Control::Meter)) && !matches!(style.get(Property::BorderTopLeftRadius), Value::Initial | Value::Length(Length::Px(0.0))) {
         return false;
     }
     let sides = [

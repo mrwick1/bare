@@ -23,7 +23,8 @@ tfoot { display: table-footer-group }
 tr { display: table-row; vertical-align: inherit; border-color: inherit }
 thead, tbody, tfoot { vertical-align: middle; border-color: inherit }
 td, th { display: table-cell; vertical-align: inherit; padding: 1px; border-color: inherit }
-button, input, select, textarea, img, video, canvas, iframe, svg { display: inline-block }
+button, input, select, textarea, img, video, canvas, iframe, svg, progress, meter { display: inline-block }
+progress, meter { box-sizing: border-box; vertical-align: -.2em; appearance: auto }
 svg { overflow: hidden }
 input[type=hidden i] { display: none }
 option, optgroup { display: none }
@@ -85,6 +86,8 @@ button, input, select, textarea {
   text-align: start; color: black; white-space: normal; box-sizing: content-box; vertical-align: baseline;
 }
 input { padding: 1px 2px; border: 2px inset #767676; background-color: white; appearance: textfield }
+input[type=range i] { margin: 2px; padding: 0; border: 0 none; color: #9d968e; appearance: auto }
+input[type=color i] { width: 50px; height: 27px; box-sizing: border-box; border: 1px solid #000; background-color: #efefef; appearance: auto }
 input:disabled { background-color: rgba(239,239,239,.3); border-color: rgba(118,118,118,.3); color: #545454 }
 input[type=search i] { box-sizing: border-box }
 input[type=button i], input[type=submit i], input[type=reset i], button {

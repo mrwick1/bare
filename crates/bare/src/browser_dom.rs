@@ -606,13 +606,18 @@ impl<E: Eng> Dom<E> {
         let doc = self.doc.borrow();
         let area = crate::browser_selection::text_control(&doc, n)?;
         let st = self.st.borrow();
-        if let Some(v) = st.inputs.get(&n).and_then(|i| i.value.as_deref()) {
+        let held = st.inputs.get(&n).and_then(|i| i.value.as_deref());
+        let kind = if area { "" } else { input_kind(&doc, n) };
+        if matches!(kind, "range" | "color") {
+            let get = |name: &str| doc.find_atom(name).and_then(|a| doc.attr(n, a));
+            return Some(f(&crate::browser_controls::sanitize_look(kind, held.or(get("value")).unwrap_or(""), get)));
+        }
+        if let Some(v) = held {
             return Some(f(v));
         }
         if area {
             return Some(f(&crate::browser_textarea::api_value(&crate::browser_textarea::default_text(&doc, n))));
         }
-        let kind = input_kind(&doc, n);
         let Some(attr) = doc.find_atom("value").and_then(|a| doc.attr(n, a)) else { return Some(f(if matches!(kind, "checkbox" | "radio") { "on" } else { "" })) };
         let multiple = kind == "email" && doc.find_atom("multiple").is_some_and(|a| doc.attr(n, a).is_some());
         Some(f(&crate::browser_controls::sanitize(kind, multiple, attr)))
@@ -1819,6 +1824,13 @@ pub(crate) fn set_input_value<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: L
         "checkbox" | "radio" | "submit" | "reset" | "button" | "image" | "hidden" => attr_set_s(d, s, n, "value", &text)?,
         "file" if !text.is_empty() => return Err(d.dom_err_s(s, "InvalidStateError", "This input element accepts a filename, which may only be programmatically set to the empty string.")),
         "file" => {}
+        "range" | "color" => {
+            let clean = {
+                let doc = d.doc.borrow();
+                crate::browser_controls::sanitize_look(kind, &text, |name| doc.find_atom(name).and_then(|a| doc.attr(n, a))).into_owned()
+            };
+            put_input_value_s(d, s, n, clean)?
+        }
         _ => {
             let multiple = kind == "email" && d.doc.borrow().find_atom("multiple").is_some_and(|a| d.doc.borrow().attr(n, a).is_some());
             let clean = match crate::browser_controls::sanitize(kind, multiple, &text) {

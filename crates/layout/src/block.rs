@@ -565,7 +565,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         // rest of the content is laid out in the next pass. A log of 20,000 lines in a box of 400px is laid out once, not twice.
         let room = clamp(height.unwrap_or(f32::INFINITY)) - gy;
         let stop = if retry && auto.0 && !bars.0 { room } else { f32::INFINITY };
-        let kids = if cx.depth < MAX_DEPTH {
+        let kids = if cx.depth < MAX_DEPTH && !matches!(control, Some(crate::controls::Control::Progress | crate::controls::Control::Meter)) {
             cx.depth += 1;
             // Flex, grid and table containers are their own BFC, so `top_open` is false for them.
             let kids = match context {
@@ -671,9 +671,11 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     if matches!(control, Some(crate::controls::Control::Field | crate::controls::Control::Label | crate::controls::Control::Select | crate::controls::Control::File)) {
         done.baseline = Some(bp.top + crate::controls::baseline(&cx.tree, node, content_height));
     }
-    // A checkbox or a radio sits on its bottom border edge; a button with no line in it, on the bottom of its content box.
+    // A checkbox, a radio or a slider sits on its bottom border edge; a button with no line in it, on the bottom of its content box.
     match control {
-        Some(crate::controls::Control::Check { .. }) => done.baseline = Some(bp.top + content_height + bp.bottom),
+        Some(crate::controls::Control::Check { .. } | crate::controls::Control::Range) => done.baseline = Some(bp.top + content_height + bp.bottom),
+        // The bottom of the color in the button (`meters.rs`).
+        Some(crate::controls::Control::Color) => done.baseline = Some(bp.top + crate::controls::swatch(content_height).1),
         Some(crate::controls::Control::Button) if done.baseline.is_none() => done.baseline = Some(bp.top + content_height),
         _ => {}
     }
