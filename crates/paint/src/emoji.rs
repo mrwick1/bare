@@ -1,5 +1,5 @@
 //! The color glyphs of a font of pictures (`CBDT` with PNG, Noto Color Emoji), with the same numbers as Chrome (Skia,
-//! `SkTypeface_fontations.cpp`). The picture is halved to the nearest mip level, then each pixel of the glyph takes the four pixels of that
+//! `SkTypeface_fontations.cpp`). The picture is halved while it stays at least as large as the glyph, then each pixel of the glyph takes the four pixels of that
 //! level around its middle. The caller keeps the result for each size and quarter pixel.
 
 use crate::resize::{self, Axis};
@@ -29,7 +29,7 @@ pub(crate) fn picture(font: &FontRef, id: u16, size: f32, dx: f32) -> Option<Pic
     if dw * dh > 1 << 20 {
         return None;
     }
-    let level = if k < 1.0 { (-k.log2()).round() as u32 } else { 0 };
+    let level = if k < 1.0 { -k.log2() as u32 } else { 0 };
     let (src, (lw, lh)) = resize::halved(&src, (w, h), level);
     let axis = |level: u32, whole: u32, from: f32, n: usize| Axis::placed(level, f64::from(level) / f64::from(whole) / f64::from(k), f64::from(from), n);
     let (ax, ay) = (axis(lw, w, x - left, dw), axis(lh, h, y - top, dh));
