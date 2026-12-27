@@ -275,14 +275,15 @@ impl<E: Eng> Dom<E> {
     /// The base URL of the document: the document URL, moved by the first `<base href>`.
     pub(crate) fn base_rec(&self) -> R<E, Rec> {
         let cur = self.cur_rec()?;
-        // Not for a `file:` page: its `<base>` could name another file.
-        if !cur.is_alt()
-            && let Some(href) = crate::resources::base_href(&self.doc.borrow())
-            && let Ok(base) = nu::parse(href, Some(&cur))
-        {
-            return Ok(base);
+        Ok(self.moved(&cur).unwrap_or(cur))
+    }
+
+    /// `cur` moved by the first `<base href>`. `None`: it stays. Not for a `file:` page: its `<base>` could name another file.
+    fn moved(&self, cur: &Rec) -> Option<Rec> {
+        if cur.is_alt() {
+            return None;
         }
-        Ok(cur)
+        nu::parse(crate::resources::base_href(&self.doc.borrow())?, Some(cur)).ok()
     }
 
     pub(crate) fn fire_window(&self, it: &mut E::Vm, ty: &str, props: &[(&str, E::Raw)]) -> R<E, ()> {
@@ -515,7 +516,7 @@ impl<E: Eng> Dom<E> {
         let rec = if action.is_empty() {
             cur.clone()
         } else {
-            match nu::parse_target(action, &self.base_rec()?) {
+            match nu::parse_target(action, self.moved(&cur).as_ref().unwrap_or(&cur)) {
                 Ok(r) => r,
                 Err(UErr::Gate(w)) => return Err(Fault::Unsupported(w)),
                 Err(_) => return Ok(()),
@@ -728,7 +729,7 @@ fn push_replace<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: A
     let cur = lift::<E, _>(s, d.cur_rec())?;
     let new = match &url {
         None => cur.clone(),
-        Some(text) => match nu::parse(text, Some(&lift::<E, _>(s, d.base_rec())?)) {
+        Some(text) => match nu::parse(text, Some(d.moved(&cur).as_ref().unwrap_or(&cur))) {
             Ok(r) => r,
             Err(UErr::Invalid | UErr::Scheme) => return Err(sec_err(d, s, name, text, &cur)),
             Err(UErr::Gate(w)) => return Err(lift_err::<E>(s, Fault::Unsupported::<E>(w))),
