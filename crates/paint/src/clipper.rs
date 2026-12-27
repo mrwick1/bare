@@ -173,6 +173,36 @@ impl Clipper {
     }
 }
 
+/// The part of a line in the box `clip`: `SkLineClipper::IntersectLine`.
+pub fn inside(p: [Pt; 2], [left, top, right, bottom]: [f32; 4]) -> Option<[Pt; 2]> {
+    let apart = |a: f32, b: f32, low: f32, high: f32| {
+        let (a, b) = (a.min(b), a.max(b));
+        b < low || high < a || (a < b && (b == low || high == a))
+    };
+    if apart(p[0].0, p[1].0, left, right) || apart(p[0].1, p[1].1, top, bottom) {
+        return None;
+    }
+    let mut t = p;
+    let (hi, lo) = if p[0].1 < p[1].1 { (0, 1) } else { (1, 0) };
+    if t[hi].1 < top {
+        t[hi] = (across(p.map(turn), top), top);
+    }
+    if t[lo].1 > bottom {
+        t[lo] = (across(p.map(turn), bottom), bottom);
+    }
+    let (a, b) = if t[0].0 < t[1].0 { (0, 1) } else { (1, 0) };
+    if (t[b].0 <= left || t[a].0 >= right) && (t[0].0 != t[1].0 || t[0].0 < left || t[0].0 > right) {
+        return None;
+    }
+    if t[a].0 < left {
+        t[a] = (left, across(t, left));
+    }
+    if t[b].0 > right {
+        t[b] = (right, across(t, right));
+    }
+    Some(t)
+}
+
 /// The y of the line `p` at `x`, between its ends.
 fn across([a, b]: [Pt; 2], x: f32) -> f32 {
     if (b.0 - a.0).abs() <= 1.0 / 4096.0 {

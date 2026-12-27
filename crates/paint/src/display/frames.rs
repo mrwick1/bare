@@ -216,12 +216,13 @@ impl Builder<'_> {
             let [x0, y0, x1, y1] = [r.x0 + 1, r.y0 + 1, r.x1 - 1, r.y1 - 1].map(|v| v as f32);
             let (qx, qy) = (((x1 - x0) / 2.0).min(3.0), ((y1 - y0) / 2.0).min(3.0));
             let at = self.list.segs.len() as u32;
+            self.list.segs.push(Seg::Quad((x0, y0), (x1, y1), (0.0, 0.0)));
             let mut pen = (x0 + qx, y1);
             for (a, c, b) in [((x0, y1 - qy), (x0, y1), (x0, y0 + qy)), ((x0 + qx, y0), (x0, y0), (x1 - qx, y0)), ((x1, y0 + qy), (x1, y0), (x1, y1 - qy)), ((x1 - qx, y1), (x1, y1), (x0 + qx, y1))] {
                 self.list.segs.extend([Seg::Quad(pen, c, a), Seg::Line(a, b)]);
                 pen = b;
             }
-            return self.push(false, Item::Path { at, n: 8, color, how: crate::svg::How::Thin { width: 2.0 } });
+            return self.push(false, Item::Path { at, n: 9, color, how: crate::svg::How::Thin { width: 2.0 } });
         }
         let style = if ring { Keyword::Solid } else { kind };
         self.frame(false, r, round, [Side { w, style, color }; 4]);

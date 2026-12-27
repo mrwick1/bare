@@ -3,7 +3,7 @@
 use super::{DisplayList, Item, snap};
 use crate::canvas::IRect;
 use crate::effect::{Effect, Mask};
-use crate::svg::{How, Shape};
+use crate::svg::Shape;
 use bare_css::values::Keyword;
 
 /// The box of points in page pixels, in `b`.
