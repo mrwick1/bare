@@ -51,7 +51,7 @@ use crate::browser_scoped::*;
 use bare_js_api::{Args, Local};
 use bare_css::cascade::Styles;
 use bare_css::values::{Keyword, Property, Value as Cv};
-use bare_html::dom::{Document, FlatChildren, NodeData, NodeId};
+use bare_html::dom::{Document, FlatChildren, Mark, NodeData, NodeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -100,12 +100,51 @@ pub(crate) struct Geometry {
     /// The counts of the last window walk.
     sums: RefCell<Sums>,
     /// The layout of the last read, with the inputs it came from (`Dom::layout_shared`).
-    pub(crate) shared: RefCell<Option<(SharedKey, Rc<Lay>)>>,
+    pub(crate) shared: RefCell<Option<Shared>>,
 }
 
-/// The inputs of a layout: the styles (by address), `revision`, `text_revision`, and length of the document, the window, and the web faces
-/// (`web::generation` and `web::version`).
-pub(crate) type SharedKey = (usize, u64, u64, usize, (u32, u32), (u32, u32));
+/// The inputs of a layout: the styles (by address), `style_revision`, `layout_revision`, `text_revision`, and length of the document, the window, and the web
+/// faces (`web::generation` and `web::version`).
+pub(crate) type SharedKey = (usize, u64, u64, u64, usize, (u32, u32), (u32, u32));
+
+/// The layout of the last read. `attrs`: a `content` of the styles reads an attribute, so the layout follows `style_revision`, not `layout_revision`.
+pub(crate) struct Shared {
+    pub(crate) key: SharedKey,
+    pub(crate) lay: Rc<Lay>,
+    pub(crate) attrs: bool,
+    /// `Document::css_pictures` at the layout: the marker of a list takes the size of one, and no mark names it.
+    pub(crate) pictures: u64,
+    /// `lay` is only good for its kept results now: a style that layout reads changed.
+    pub(crate) stale: bool,
+    /// What changed since `lay` was made, when the styles were updated in place. The next layout uses the results of `lay` where nothing changed.
+    pub(crate) log: Option<Log>,
+}
+
+/// The changes of the tree since a layout, and the elements with another style that layout reads.
+#[derive(Default)]
+pub(crate) struct Log {
+    pub(crate) marks: Vec<Mark>,
+    pub(crate) moved: Vec<NodeId>,
+}
+
+/// The most changes that a `Log` holds. Past it the next layout lays out the whole page, as the damage log of the document does.
+const MAX_LOG: usize = 4096;
+
+impl Shared {
+    /// The styles of `lay` were updated in place for `marks`: `moved` are the elements with another style that layout reads.
+    pub(crate) fn update(&mut self, marks: Vec<Mark>, moved: Vec<NodeId>) -> bool {
+        self.stale |= !moved.is_empty();
+        let log = self.log.get_or_insert_default();
+        log.marks.extend(marks);
+        log.moved.extend(moved);
+        log.marks.len() + log.moved.len() <= MAX_LOG
+    }
+
+    pub(crate) fn is(&self, k: &SharedKey) -> bool {
+        let (a, b) = (&self.key, k);
+        !self.stale && (a.0, a.2, a.3, a.4, a.5, a.6) == (b.0, b.2, b.3, b.4, b.5, b.6) && (!self.attrs || a.1 == b.1)
+    }
+}
 
 /// One layout of the page with its scroll containers and its bars (`Dom::layout_areas`).
 pub(crate) struct Lay {
@@ -383,7 +422,7 @@ impl<E: Eng> Dom<E> {
 /// The union of the border-box fragments of `el`: its border box (CSSOM View). `None` when layout made no box fragment for it.
 pub(crate) fn border_box(layout: &bare_layout::fragment::Layout, el: NodeId) -> Option<bare_layout::fragment::Rect> {
     let (mut x0, mut x1, mut y0, mut y1, mut any) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, false);
-    for f in layout.fragments.iter().filter(|f| f.node == el && f.kind == bare_layout::fragment::Kind::Box) {
+    for f in layout.of(el).map(|(_, f)| f).filter(|f| f.kind == bare_layout::fragment::Kind::Box) {
         any = true;
         x0 = x0.min(f.rect.x);
         x1 = x1.max(f.rect.x + f.rect.w);

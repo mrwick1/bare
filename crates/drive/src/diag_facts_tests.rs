@@ -23,6 +23,7 @@ fn serve() -> String {
                 }
                 "/reload" => "<!doctype html><p>hi</p><script>if(!sessionStorage.getItem('r')){sessionStorage.setItem('r','1');location.reload();}</script>",
                 "/late" => "<!doctype html><p>hi</p><script>var l=document.createElement('link');l.rel='stylesheet';l.media='screen';l.href='/never?k=1';document.head.appendChild(l)</script>",
+                "/sheet" => "<!doctype html><link rel=stylesheet href='/never?k=1'><p>hi</p>",
                 _ => "<!doctype html><title>t</title><p>x</p>",
             };
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
@@ -65,8 +66,15 @@ fn a_page_that_reloads_itself_is_two_documents() {
 }
 
 #[test]
-fn a_late_stylesheet_that_never_comes_shows_as_a_wait() {
-    let f = facts(format!("{}/late", serve()));
+fn a_stylesheet_that_never_comes_shows_as_a_wait() {
+    let f = facts(format!("{}/sheet", serve()));
     assert!(f.contains("render waiting for stylesheet"), "{f}");
     assert!(f.ends_with("stylesheet missing /never") && !f.contains("k=1"), "{f}");
+}
+
+/// A script added the sheet, so the page draws without it.
+#[test]
+fn a_late_stylesheet_that_never_comes_shows_as_missing() {
+    let f = facts(format!("{}/late", serve()));
+    assert!(f.contains("render ok") && f.contains("stylesheet missing /never\n") && !f.contains("k=1"), "{f}");
 }

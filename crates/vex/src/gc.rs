@@ -491,7 +491,7 @@ pub(crate) fn trace_cell<E: Edges>(e: &mut E, p: NonNull<u8>, h: CellHeader) {
     match h.layout() {
         // A leaf is marked and never pushed.
         Layout::OneByte | Layout::TwoByte | Layout::Blob => {}
-        Layout::Rope | Layout::Indirect => {
+        Layout::Rope | Layout::Indirect | Layout::View => {
             for c in Str::from_cell(p).children().into_iter().flatten() {
                 e.cell(c.cell());
             }
@@ -555,7 +555,7 @@ pub(crate) fn fix_cell(shapes: &Shapes, p: NonNull<u8>, h: CellHeader, fwd: impl
     };
     let (base, n): (*mut Value, usize) = match h.layout() {
         Layout::OneByte | Layout::TwoByte | Layout::Blob => return,
-        Layout::Rope | Layout::Indirect => return Str::from_cell(p).fix_children(fwd),
+        Layout::Rope | Layout::Indirect | Layout::View => return Str::from_cell(p).fix_children(fwd),
         Layout::Object | Layout::Indexed => (p.as_ptr().wrapping_add(CellHeader::SIZE).cast(), object::words(h.layout(), shapes.of(h).inline())),
         Layout::Elements => (p.as_ptr().wrapping_add(object::ELEMS_AT).cast(), h.cap() as usize),
         Layout::Slots => (p.as_ptr().wrapping_add(object::SLOTS_AT).cast(), h.cap() as usize),

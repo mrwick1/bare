@@ -491,6 +491,10 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
                 Context::Table => crate::table::layout(cx, node, Space { height: space.height, ..inner }, bp, plan.as_ref().expect("a table has a plan")),
             };
             cx.depth -= 1;
+            if context(cx, node) != Context::Flow {
+                // The items or cells wrote their list numbers. The marker of this box, or of a list item around it, still needs its own.
+                cx.number = number;
+            }
             if style.has(groups::LAYOUT) && crate::columns::size_contained(cx.tree.styles, style).1 { Kids { y: crate::columns::placeholder(cx.tree.styles, style, Property::ContainIntrinsicHeight), open: false, bottom: Strut::default(), baseline: None, ..kids } } else { kids }
         } else {
             Kids { y: 0.0, top: Strut::default(), bottom: Strut::default(), open: top_open, baseline: None, top_y: here.y }
@@ -1587,7 +1591,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_very_deep_tree_stops_at_the_limit() {
-        let (_, layout) = run(&"<div>".repeat(50_000), "");
-        assert!(layout.fragments.len() <= super::MAX_DEPTH + 3, "{}", layout.fragments.len());
+        // A debug build needs more than the 2 MB stack of a test thread for `MAX_DEPTH` levels.
+        let fragments = std::thread::Builder::new().stack_size(64 << 20).spawn(|| run(&"<div>".repeat(50_000), "").1.fragments.len()).unwrap().join().unwrap();
+        assert!(fragments <= super::MAX_DEPTH + 3, "{fragments}");
     }
 }
