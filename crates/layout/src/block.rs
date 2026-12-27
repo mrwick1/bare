@@ -433,7 +433,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
     let control = crate::controls::of(&cx.tree, node);
     let mut natural_size = control.and_then(|c| crate::controls::size(&cx.tree, node, c));
     let fits = control == Some(crate::controls::Control::TextArea) && crate::controls::fits(style);
-    let plan = (context(cx, node) == Context::Table).then(|| crate::table::Plan::new(cx, node, space.width));
+    let context = context(cx, node);
+    let plan = (context == Context::Table).then(|| crate::table::Plan::new(cx, node, space.width));
     let (border, padding) = match (&plan, sides) {
         (Some(p), _) => p.sides(),
         (None, Some(s)) => s,
@@ -527,7 +528,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
         let kids = if cx.depth < MAX_DEPTH {
             cx.depth += 1;
             // Flex, grid and table containers are their own BFC, so `top_open` is false for them.
-            let kids = match context(cx, node) {
+            let kids = match context {
                 Context::Flow if style.has(groups::LAYOUT) => crate::columns::flow(cx, node, inner, top_open, bp, here, stop, next, (inner.height, max.unwrap_or(f32::INFINITY))),
                 Context::Flow => children(cx, node, inner, top_open, bp.top, bp.left, here, stop, next),
                 Context::Flex => crate::flex::layout(cx, node, inner, bp, (min, max.unwrap_or(f32::INFINITY))),
@@ -536,7 +537,7 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
                 Context::Table => crate::table::layout(cx, node, Space { height: space.height, ..inner }, bp, plan.as_ref().expect("a table has a plan")),
             };
             cx.depth -= 1;
-            if context(cx, node) != Context::Flow {
+            if context != Context::Flow {
                 // The items or cells wrote their list numbers. The marker of this box, or of a list item around it, still needs its own.
                 cx.number = number;
             }
