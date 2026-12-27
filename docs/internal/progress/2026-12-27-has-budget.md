@@ -26,7 +26,7 @@ charged nothing for a candidate that did not match. A flat list of 30,000 `div:h
   real work is already small.
 
 ## Measurements
-Machine archMachine, loaded by other builds. `perf stat -e instructions:u`, 3 runs, spread under 0.1% (instructions are exact). Page: N rows
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. `perf stat -e instructions:u`, 3 runs, spread under 0.1% (instructions are exact). Page: N rows
 `<div class=r><a href=x>t</a></div>`, one script call. Whole process, so the page load is in every number. ABORT: the script ended by the budget, no result.
 Script `~/.cache/10wh/fix/has-motion/m.sh`, pages in `pages/`.
 
@@ -39,6 +39,7 @@ Script `~/.cache/10wh/fix/has-motion/m.sh`, pages in `pages/`.
 | 10,000 | 77.7 M ABORT | 114.6 M | 123.6 M ABORT | 171.8 M | 106.5 M ABORT | 148.3 M | 132.3 M | 132.8 M |
 
 The old numbers of an ABORT row are the work done until the script ended. New wall time at 10,000 rows: 0.02 to 0.05 s (old with 25% CPU: 0.07 s aborted; new 0.13 s with a full result).
+A second measurement of `qSA` (3 runs, without `/usr/bin/time` in the count): 1,000 rows 12.0 M (ended) and 16.0 M, 10,000 rows 75.5 M (ended) and 112.4 M.
 Other pages (old to new): ordinary page of 1,500 list items 81.2 M to 81.3 M (+0.1%); a stylesheet with four `:has()` rules on 3,000 rows and 5 restyles
 16,844 M to 4,976 M (the cascade also gains from the narrower search). Plain `qSA` control: +0.4% at 10,000 rows, +0.1% at 1,000 (hypothesis: code
 layout of `query_s`; the change adds only one `bool` test for a selector without `:has()`).
