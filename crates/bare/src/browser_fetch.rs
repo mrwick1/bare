@@ -1036,12 +1036,18 @@ impl<E: Eng> Dom<E> {
         Some(nav.entries.get(nav.cur).filter(|e| !e.url.is_alt()).map(|e| dup(&e.url.u)).unwrap_or(configured))
     }
 
+    /// What the URL of a request is joined to: the document URL, moved by `<base href>`.
+    pub(crate) fn request_base(&self) -> Option<Url> {
+        let page = self.fetch_base()?;
+        Some(crate::resources::document_base(&self.doc.borrow(), &page).unwrap_or(page))
+    }
+
     fn resolve_url(&self, it: &mut E::Vm, s: &str) -> R<E, Url> {
         if s.len() > self.fl().max_url_bytes {
             return Err(self.lim("fetch-url"));
         }
         let s = s.trim_matches(|c: char| c <= ' ');
-        let r = match &self.fetch_base() {
+        let r = match &self.request_base() {
             Some(b) => b.join(s),
             None => Url::parse(s),
         };
@@ -3295,7 +3301,7 @@ table!(defs = [
     gs(Stream, "locked", streams::locked),
     ms(Stream, "getReader", 0, streams::get_reader),
     ms(Stream, "cancel", 1, streams::cancel),
-    ms(Stream, "tee", 0, streams::gate),
+    ms(Stream, "tee", 0, streams::tee),
     ms(Stream, "pipeTo", 1, streams::pipe_to),
     ms(Stream, "pipeThrough", 1, streams::pipe_through),
     ms(Reader, "read", 0, streams::read),

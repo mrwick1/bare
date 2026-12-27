@@ -22,7 +22,6 @@ This file lists the third-party components that `bare` uses, adapts or ships as 
 | `psl` 2.1.253 and `psl-types` 2.0.11 | `crates/bare`: registrable-domain classification for fetch metadata. The list is pinned. There is no run-time download. | MIT OR Apache-2.0 | [psl](https://crates.io/crates/psl) |
 | `smithay-client-toolkit` 0.21, with `wayland-client`, `wayland-backend`, `wayland-protocols` (and its `-wlr`, `-misc`, `-experimental` siblings), `wayland-csd-frame`, `wayland-cursor`, `wayland-scanner`, `wayland-sys`, `xcursor`, `cursor-icon`, `quick-xml`, `downcast-rs`, `smallvec`, `thiserror`, `log`, `memchr`, `memmap2`, `xkeysym` | `crates/window`: Wayland window and `wl_shm` pools | MIT (`downcast-rs`, `smallvec`, `thiserror`, `log`, `memmap2`, `xkeysym`, `cursor-icon`: MIT OR Apache-2.0 OR Zlib; `memchr`: Unlicense OR MIT) | [client-toolkit](https://github.com/Smithay/client-toolkit) |
 | `rustix` 1.1 (with `errno`, `libc`, `linux-raw-sys`) | `crates/window`: `poll` on the Wayland socket and the wake pipe | Apache-2.0 WITH LLVM-exception, Apache-2.0 OR MIT | [rustix](https://github.com/bytecodealliance/rustix) |
-| `zune-jpeg` 0.5 | `crates/image`: JPEG decode | MIT OR Apache-2.0 OR Zlib | [zune-image](https://github.com/etemesi254/zune-image) |
 | `image-webp` 0.2 | `crates/image`: WebP decode | MIT OR Apache-2.0 | [image-webp](https://github.com/image-rs/image-webp) |
 | `gif` 0.14 | `crates/image`: GIF decode | MIT OR Apache-2.0 | [image-gif](https://github.com/image-rs/image-gif) |
 | `miniz_oxide` 0.9 and `crc32fast` 1 | `crates/net` and `crates/bare`: inflate, gzip CRC and the disk cache | MIT OR Zlib OR Apache-2.0 (`miniz_oxide`), MIT OR Apache-2.0 (`crc32fast`) | [miniz_oxide](https://github.com/Frommi/miniz_oxide) |
@@ -36,6 +35,7 @@ This file lists the third-party components that `bare` uses, adapts or ships as 
 
 | Component | Where it is used | License | Link |
 | --- | --- | --- | --- |
+| libjpeg-turbo `jidctint.c`, `jdsample.c`, `jdcolor.c`: the inverse DCT, the growth of the color planes and the way to RGB, written again in Rust with the same numbers | `crates/image/src/jpeg.rs` | IJG AND BSD-3-Clause. This software is based in part on the work of the Independent JPEG Group. | [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) |
 | Skia `SkScan_AAAPath.cpp`, `SkAnalyticEdge.cpp`, `SkEdgeBuilder.cpp`: the fill of an outline with smooth edges | `crates/paint/src/analytic.rs` | BSD-3-Clause (`data/licenses/skia.txt`) | [Skia](https://skia.googlesource.com/skia/) |
 | HPACK Huffman table (RFC 7541, appendix B, 257 entries) from the `h2` crate | `crates/net/src/hpack.rs`. The rest of HTTP/2 is our own code. | MIT | [hyperium/h2](https://github.com/hyperium/h2) |
 | Ladybird `Libraries/LibWeb/Editing/` (commit 2e2af354), in the shape of its code: `execCommand`, `queryCommand*` and the editing actions | `crates/bare/src/browser_editing.rs` | BSD-2-Clause (`crates/bare/LICENSE-LADYBIRD`) | [LadybirdBrowser/ladybird](https://github.com/LadybirdBrowser/ladybird) |

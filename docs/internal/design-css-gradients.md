@@ -117,3 +117,10 @@ The byte counts are estimates from the field types. Step 2 checks the sizes with
 - Two cascades can give one picture set number to two different lists. `Styles::change` then said `Same`, so a `:hover` that changed only a gradient was not drawn again. `box-shadow` had the same fault. `differ` now compares the lists too.
 - A color hint becomes seven entries of the ramp. The drawing loop then mixes two colors in a straight line only.
 - Option C alone took 15 to 51 ms for a 1920x1080 box that is not along x or y. These gradients now read a strip of colors along `t`, four for each device pixel, made for each draw (at most 256 KiB). A hard stop moves less than a quarter of a pixel. Gradients along x or y still take each pixel from the stops.
+
+## The numbers of Chrome (2026-12-27)
+
+- Chrome dithers each gradient with a cell of 8x8. The cell starts again at each raster tile of 254 px (256 px with a border of 1).
+- The matrix of a linear gradient is `pts_to_unit_matrix` of Skia, in 32-bit floats. A hard stop through the center of a pixel depends on the last bit.
+- When the painted box is larger than one tile of the gradient, Chrome draws one tile as a picture and repeats it. The cell then starts at the corner of the tile, and a translucent tile is rounded to 8 bits before it goes on the page. A translucent border is enough for this: the box is painted under the border, and the tile has the size of the padding box.
+- Chrome does not paint a background under a side of the border that is opaque and not dotted or dashed.
