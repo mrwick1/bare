@@ -64,6 +64,8 @@ pub(crate) use effects::{clip_shape, unit};
 pub enum Item {
     /// A rectangle of whole pixels. `color` is `0xAARRGGBB`.
     Rect { r: IRect, color: u32 },
+    /// A `Rect` that covers `cov / 255` of each of its pixels: the end of a line of text decoration.
+    Edge { r: IRect, color: u32, cov: u8 },
     /// A run of text: `len` bytes at `at` in `DisplayList::text`. `x` is the left edge of the first letter, in pixels, and
     /// `baseline` is a whole pixel row.
     Text { x: f32, baseline: i32, size: f32, color: u32, at: u32, len: u32, face: Face },
@@ -2233,8 +2235,9 @@ impl<'a> Builder<'a> {
         color = self.ink.unwrap_or(color);
         let len = self.list.text.len() - at;
         let mut top = f.rect.y;
-        if top.fract() != 0.0 && self.tree.box_parent(f.node).is_some_and(|p| self.tree.kind(p) == Kind::Inline) {
-            top += bare_layout::inline::snap_raised(&self.tree, f.node);
+        if !self.lay.lines.is_empty() || top.fract() != 0.0 && self.tree.box_parent(f.node).is_some_and(|p| self.tree.kind(p) == Kind::Inline) {
+            let line = if let FragmentKind::Text { start, .. } = f.kind { self.lay.lines.get(&(f.node.index() as u32, start)) } else { None };
+            top += bare_layout::inline::snap_raised(&self.tree, f.node, top, line);
         }
         let baseline = snap(top + m.ascent);
         let (x0, x1) = (f.rect.x, f.rect.x + f.rect.w);

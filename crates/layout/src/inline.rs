@@ -452,40 +452,80 @@ fn align(tree: &Tree, node: NodeId, above: f32, below: f32) -> Align {
     })
 }
 
-/// How far below its place in the layout a text is drawn. Chrome draws the text of a box with `vertical-align` a whole number of pixels from
-/// the box around it. The nearest such box counts, and the boxes around it keep their part of a pixel. A box with no such box around it is a
-/// whole number of pixels from the top of the line. When it is the highest box of the line, it is there already.
+/// Keep `Layout::lines` for the texts of a line.
 #[cold]
 #[inline(never)]
-pub fn snap_raised(tree: &Tree, text: NodeId) -> f32 {
-    let reach = |node| {
-        let style = tree.style(node);
-        let m = Metrics::of(style);
-        reach_of(&m, m.line_height(style))
-    };
-    // The move and the reach above the line of the nearest box that moves.
-    let mut near: Option<(f32, f32)> = None;
-    let mut at = tree.box_parent(text);
-    while let Some(node) = at {
-        let inline = tree.kind(node) == Kind::Inline;
-        if inline && !matches!(tree.style(node).get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) {
-            let (above, below) = reach(node);
-            match (align(tree, node, above, below), near) {
-                (Align::Shift(up), None) if up != 0.0 => near = Some((up, above)),
-                (Align::Shift(0.0), _) => {}
-                // Another box that moves is around it.
-                _ => break,
+fn note(lines: &mut crate::Lines, line: &[Item], baseline: f32) {
+    let part = baseline - font::floor(baseline);
+    for item in line {
+        if let Item::Text { node, start, .. } = *item {
+            let text = (node.index() as u32, start);
+            if part == 0.0 {
+                lines.remove(&text);
+            } else {
+                lines.insert(text, part);
             }
         }
-        if !inline {
-            if near.is_some_and(|(up, above)| up + above > reach(node).0) {
-                return 0.0;
-            }
+    }
+}
+
+/// How far below its place in the layout a text is drawn: `top` is that place. Chrome rounds the place of the box around the text, and keeps the
+/// text at its distance from that box (`TextFragmentPainter`). The box is the nearest inline box with a fragment in Chrome (`holds`), or the line.
+/// `line`: the entry of the text in `Layout::lines`.
+#[cold]
+#[inline(never)]
+pub fn snap_raised(tree: &Tree, text: NodeId, top: f32, line: Option<&f32>) -> f32 {
+    // From the box to the text, up to whole pixels.
+    let mut down = 0.0;
+    let (mut at, mut child) = (tree.box_parent(text), None);
+    while let Some(node) = at {
+        if tree.kind(node) != Kind::Inline {
+            down += line.copied().unwrap_or(0.0);
             break;
         }
-        at = tree.box_parent(node);
+        let style = tree.style(node);
+        if holds(tree, node, child) {
+            let px = |p| if let Value::Length(Length::Px(x)) = style.get(p) { x.max(0.0) } else { 0.0 };
+            down += px(Property::PaddingTop) + style.px(Property::BorderTopWidth);
+            break;
+        }
+        if !matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline)) {
+            let m = Metrics::of(style);
+            let (above, below) = reach_of(&m, m.line_height(style));
+            // A `top` or `bottom` box starts at a whole pixel of the line.
+            let Align::Shift(up) = align(tree, node, above, below) else { break };
+            down -= up;
+        }
+        (at, child) = (tree.box_parent(node), Some(node));
     }
-    near.map_or(0.0, |(up, _)| up + font::floor(0.5 - up))
+    let around = top - down;
+    font::floor(around + 0.5) - around
+}
+
+/// Has the inline box a fragment in Chrome? It has one when it draws something or has edges, and when a box in it has a margin, another font or
+/// a `vertical-align` (`InlineItemsBuilder`, `ShouldCreateBoxFragmentForChild`). `child`: a box in it that is looked at first.
+fn holds(tree: &Tree, node: NodeId, child: Option<NodeId>) -> bool {
+    let style = tree.style(node);
+    let some = |s: &bare_css::cascade::ComputedStyle, p: &Property| !matches!(s.get(*p), Value::Length(Length::Px(0.0)) | Value::Initial);
+    use Property::*;
+    let margins = [MarginTop, MarginRight, MarginBottom, MarginLeft];
+    if style.color(BackgroundColor).a != 0
+        || [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth].iter().any(|&p| style.px(p) != 0.0)
+        || margins.iter().chain(&[PaddingTop, PaddingRight, PaddingBottom, PaddingLeft]).any(|p| some(style, p))
+        || tree.position(node) != Keyword::Static
+        || style.has(groups::BOX) && decorated(style)
+        || matches!(style.get(Opacity), Value::Number(o) if o < 1.0)
+    {
+        return true;
+    }
+    let m = Metrics::of(style);
+    child.into_iter().chain(tree.box_children(node)).filter(|&c| tree.kind(c) == Kind::Inline).any(|c| {
+        let s = tree.style(c);
+        !matches!(s.get(VerticalAlign), Value::Keyword(Keyword::Baseline)) || margins.iter().any(|p| some(s, p)) || {
+            let own = Metrics::of(s);
+            (own.ascent, own.descent) != (m.ascent, m.descent)
+        }
+    })
 }
 
 /// Does a property that few elements use make the inline box draw something, or draw its content in another way?
@@ -1726,6 +1766,9 @@ impl<'a, const WRAPS: bool> Breaker<'_, 'a, WRAPS> {
         }
         let shifted = !self.cx.rel.is_empty();
         let mut line = std::mem::take(&mut self.line);
+        if baseline != baseline as i32 as f32 || !self.cx.lines.is_empty() {
+            note(&mut self.cx.lines, &line, baseline);
+        }
         for item in line.drain(..) {
             match item {
                 Item::Place { shift, root } => lift = at_root(root) - shift,

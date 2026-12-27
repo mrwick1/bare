@@ -88,6 +88,8 @@ pub struct Kept {
     /// The relative offsets and the scrollbars of the layout, by node.
     offsets: Fast<(f32, f32)>,
     bars: Fast<(bool, bool)>,
+    /// `Layout::lines`: the next layout adds to it.
+    pub(crate) lines: crate::Lines,
     /// The size of the window that the layout was made for.
     viewport: (f32, f32),
     /// The version of the web faces that the layout was made with (`web::version`): a face that loaded changes every width of its text.
@@ -185,6 +187,7 @@ impl<'a> Keep<'a> {
                 // No result of the last layout is used: start again, and keep the memory.
                 kept.recs.clear();
                 kept.slot.fill(NONE);
+                kept.lines.clear();
                 (None, rel)
             }
         };
@@ -197,13 +200,14 @@ impl<'a> Keep<'a> {
     }
 
     /// The end of the layout: keep the fragments before `absolute`, and the offsets and scrollbars.
-    pub(crate) fn finish(mut self, out: &[Fragment], rel: &Fast<(f32, f32)>, bars: &Fast<(bool, bool)>) -> Kept {
+    pub(crate) fn finish(mut self, out: &[Fragment], rel: &Fast<(f32, f32)>, bars: &Fast<(bool, bool)>, lines: &crate::Lines) -> Kept {
         let mut buf = self.old.take().map_or(std::mem::take(&mut self.spare), |o| o.0);
         buf.clear();
         buf.extend_from_slice(out);
         self.kept.rel = buf;
         self.kept.offsets.clone_from(rel);
         self.kept.bars.clone_from(bars);
+        self.kept.lines.clone_from(lines);
         self.kept.find_items();
         self.kept
     }

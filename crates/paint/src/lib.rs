@@ -357,6 +357,7 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
         let shape = |k: u32| moved(&dev_shape(&list.shapes[k as usize], s), off);
         match item {
             Item::Rect { r, color } => canvas.fill(at(r).intersect(clip), color),
+            Item::Edge { r, color, cov } => canvas.fill_part(at(r).intersect(clip), color, cov),
             Item::Fill { shape: k, color } => canvas.fill_shape(&shape(k), color, clip),
             Item::Circle { r, color } => canvas.stroke_circle(at(r), color, clip),
             Item::Ring { shape: k, color } => canvas.fill_ring(&shape(k), &shape(k + 1), color, clip),

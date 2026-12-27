@@ -21,6 +21,7 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, item: Item, next: Option
     };
     match item {
         Item::Rect { r, color } => canvas.fill_shape(&at(r), color, clip),
+        Item::Edge { r, color, cov } => canvas.fill_shape(&at(r), color & 0xff_ffff | ((color >> 24) * u32::from(cov) / 255) << 24, clip),
         Item::Text { x, baseline, size, color, at, len, face } => return Some(Item::Text { x: x + by.0 / s, baseline: baseline + (by.1 / s + 0.5).floor() as i32, size, color, at, len, face }),
         Item::Stroke { at, n, width, color } => canvas.stroke(&points(at, n), width * s, color, clip),
         Item::Poly { at, n, color, evenodd } => canvas.fill_poly_rule(&points(at, n), evenodd, color, clip),
