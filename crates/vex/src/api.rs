@@ -1026,6 +1026,10 @@ impl Engine for Realm {
         }
     }
 
+    fn steps_left(&self) -> u64 {
+        self.fuel
+    }
+
     fn bigint_limbs(&self, v: Local<'_>) -> usize {
         Realm::big_of(self.a_at(v)).map_or(0, |b| b.words().len())
     }
