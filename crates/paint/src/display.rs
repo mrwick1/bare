@@ -1928,8 +1928,8 @@ impl<'a> Builder<'a> {
         {
             ellipsize(&mut self.list.text, at, (limit - f.rect.x, m.size, m.face));
         }
-        if matches!(transform, Transform::Small | Transform::AllSmall) {
-            return self.small_caps(f, style, m, at, (raw, ws, transform));
+        if let Transform::Caps(caps) = transform {
+            return self.small_caps(f, style, m, at, (raw, ws, caps));
         }
         if !ws.collapse && raw.contains('\t') {
             return self.tabs(f, style, m, at);
@@ -1996,34 +1996,33 @@ impl<'a> Builder<'a> {
 
     /// The text at `at` in small capitals: a run for each part of one size. `raw` is the text as the page has it.
     #[cold]
-    fn small_caps(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize, (raw, ws, transform): (&str, WhiteSpace, Transform)) {
+    fn small_caps(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize, (raw, ws, caps): (&str, WhiteSpace, text::Caps)) {
         let shown = self.list.text.split_off(at);
         let spacing = font::spacing(self.tree.styles.spaced(), style);
         let mut part = *f;
         let (mut from, mut prev) = (0, false);
         // The letters of `raw`, with the end of each in `shown`.
-        let mut to = 0;
-        let mut ends = Vec::new();
+        let (mut ends, mut all) = (Vec::new(), String::with_capacity(shown.len()));
         for c in raw.chars() {
             let space = matches!(c, ' ' | '\t' | '\n');
             if ws.collapse && space && prev {
                 continue;
             }
             prev = space;
-            let is = bare_layout::text::is_small(c, transform);
-            to += if space && ws.collapse { 1 } else { c.to_uppercase().map(char::len_utf8).sum() };
-            ends.push((is, to));
+            let is = caps.part(c);
+            caps.show(if space && ws.collapse { ' ' } else { c }, &mut all);
+            ends.push((is, all.len()));
         }
         let mut k = 0;
         while k < ends.len() {
-            let small = ends[k].0;
-            while k < ends.len() && ends[k].0 == small {
+            let kind = ends[k].0;
+            while k < ends.len() && ends[k].0 == kind {
                 k += 1;
             }
             // An ellipsis can have cut the text.
             let end = ends[k - 1].1.min(shown.len());
             let Some(text) = shown.get(from..end).filter(|t| !t.is_empty()) else { break };
-            let m2 = if small { Metrics { size: m.size * text::SMALL as f32 / 10.0, ..m } } else { m };
+            let m2 = if kind.0 { Metrics { size: text::Caps::small(m.size), ..m } } else { m };
             part.rect.w = m2.px(font::width(m2.face, text)) + font::extra(text, spacing);
             let at = self.list.text.len();
             self.list.text.push_str(text);

@@ -542,6 +542,19 @@ fn shadows_text(list: &[bare_css::grid::Shadow], current: bare_css::color::Color
     list.iter().map(text).collect::<Vec<_>>().join(", ")
 }
 
+#[cfg(test)]
+impl<E: Eng> Dom<E> {
+    /// Forget the cascade and the layout of the reads: the next read makes both from nothing. For a test that compares a kept layout with a new one.
+    pub(crate) fn forget_reads(&self) {
+        self.geometry.shared.borrow_mut().take();
+        if let Some(b) = self.computed.cache.borrow_mut().as_mut() {
+            b.last = [None, None];
+            b.chain = None;
+            b.read = None;
+        }
+    }
+}
+
 impl<E: Eng> Dom<E> {
     pub(crate) fn gate(what: &'static str) -> Fault<E> {
         Fault::Unsupported(what)
@@ -1007,8 +1020,10 @@ impl<E: Eng> Dom<E> {
             let new = chains(&doc);
             if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new)? {
                 crate::force::style("restyle", t0, changed.len() as u64);
-                // The styles change in place and keep their address: a layout made from them stays only if no size changed.
-                if changed.iter().any(|&(n, was)| st.change_of(was, n) == Change::Layout) {
+                // The styles change in place and keep their address: a layout made from them stays only if no size changed. With a `::first-line` rule
+                // a color counts too (`Tree::line_style`).
+                let lines = built.rules.has_first_line();
+                if changed.iter().any(|&(n, was)| st.change_of(was, n) >= if lines { Change::Paint } else { Change::Layout }) {
                     self.geometry.shared.borrow_mut().take();
                 }
                 *k = key;

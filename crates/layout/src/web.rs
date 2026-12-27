@@ -883,6 +883,18 @@ pub fn kerning(chain: u16, a: char, b: char) -> i32 {
     width(chain, &both) as i32 - width_of(chain, a) as i32 - width_of(chain, b) as i32
 }
 
+/// `kerning` of a space and the letter `c` after it.
+pub fn after_space(chain: u16, c: char) -> i32 {
+    with(|r| match r.pick(chain, ' ') {
+        Pick::Web(n) if r.pick(chain, c) == Pick::Web(n) => {
+            let i = &r.insts.borrow()[n as usize];
+            (i.tables.after_space(c) as f32 * i.adjust).round() as i32
+        }
+        _ => 0,
+    })
+    .unwrap_or(0)
+}
+
 /// The width of a space. A tab and a run of spaces count in these.
 pub fn space(chain: u16) -> Units {
     with(|r| match r.pick(chain, ' ') {
