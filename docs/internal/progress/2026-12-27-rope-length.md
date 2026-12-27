@@ -30,7 +30,7 @@ Rejected: keep the flatten and cache the length in the call site. The flatten it
 
 ## Results
 
-Machine: archMachine (Ryzen 9 5900HX), other builds ran at the same time. Old: `~/.cache/10wh/bin/bare` (commit 2b0c4784). New: this branch on 36c58101 (release, symbols). `instructions:u` of `bare --run`, page `let s='';for(...){s+='lorem ipsum dolor sit amet ';if(s.length<0)break}`. 3 runs each, spread 0 in instructions. The old 100,000 read cell has 1 run. Wall time is an upper bound (the machine was shared).
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Old: `~/.cache/10wh/bin/bare` (commit 2b0c4784). New: this branch on 36c58101 (release, symbols). `instructions:u` of `bare --run`, page `let s='';for(...){s+='lorem ipsum dolor sit amet ';if(s.length<0)break}`. 3 runs each, spread 0 in instructions. The old 100,000 read cell has 1 run. Wall time is an upper bound (the machine was shared).
 
 | Appends | Read: old | Read: new | No read: old | No read: new |
 | --- | --- | --- | --- | --- |
