@@ -105,8 +105,9 @@ pub(crate) fn attr_ns_of(ns: Option<&str>) -> Result<Option<Ns>, ()> {
 
 pub(crate) fn namespace_uri<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let n = d.el_s(s, this)?;
-    let uri = d.doc.borrow().element_ns(n).uri();
-    d.js_str_s(s, uri)
+    let uri = d.doc.borrow().element_uri(n).to_string();
+    if uri.is_empty() { return Ok(s.null()); }
+    d.js_str_s(s, &uri)
 }
 
 pub(crate) fn prefix<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {

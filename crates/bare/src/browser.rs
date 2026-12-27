@@ -811,6 +811,8 @@ pub struct Dom<E: Eng = New> {
     /// The service worker state of this page (`browser_sw.rs`).
     pub(crate) sw: crate::browser_sw::SwPage,
     pub(crate) perf_entries: RefCell<Vec<crate::browser_perf::Entry<E::Obj>>>,
+    /// The start time of the latest kept mark of each name. `measure` finds a mark by name. Made at the first lookup, dropped by `clearMarks`.
+    pub(crate) perf_marks: RefCell<Option<std::collections::HashMap<String, f64>>>,
     /// The times of the load of this document, for its navigation entry (`browser_perf.rs`).
     pub(crate) load_times: RefCell<crate::browser_perf::LoadTimes>,
     /// The prototype and constructor of each interface of `browser_html.rs`, once made.
@@ -1171,6 +1173,8 @@ impl<'p, E: Eng> bare_js_api::Host<E::Vm> for Dom<E> {
     }
 
     fn lazy_member<'s>(&self, s: &mut bare_js_api::Scope<'s, E::Vm>, object: bare_js_api::Local<'s>, what: bare_js_api::Lazy<'_>) -> Result<(), bare_js_api::Error<'s>> {
+        #[cfg(test)]
+        LAZY_CALLS.with(|n| n.set(n.get() + 1));
         let it = s.engine();
         let Val::Object(owner) = E::kind(bare_js_api::Engine::raw(it, object)) else { return Ok(()) };
         match crate::browser_style::lazy(self, it, owner, what) {
@@ -1213,6 +1217,12 @@ impl<E: Eng> Dom<E> {
         crate::browser_console::push_text(self, s.engine(), crate::browser_console::ConsoleLevel::Error, &format!("bare: not supported: {what}"));
         self.dom_err_s(s, "NotSupportedError", what)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times the heap asked `Host::lazy_member` on this thread.
+    pub(crate) static LAZY_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn domexc_codes(name: &str) -> u32 {
@@ -2135,6 +2145,7 @@ impl<E: Eng> Browser<E> {
             kids: Default::default(),
             sw: Default::default(),
             perf_entries: Default::default(),
+            perf_marks: Default::default(),
             load_times: Default::default(),
             html_ifaces: Default::default(),
             html_on: Default::default(),

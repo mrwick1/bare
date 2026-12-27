@@ -122,7 +122,7 @@ impl Flow {
         for p in SIDES.iter().flatten().chain(AXES.iter().flatten()).copied().chain(CORNERS.iter().map(|c| c.0)).filter(|p| !p.is_picture()) {
             out.0[p as usize] = style.0[self.page(p) as usize];
         }
-        if let Value::Number(r) = style.get(AspectRatio) && r > 0.0 {
+        if let Value::Number(r) = style.get(AspectRatio) {
             out.0[AspectRatio as usize] = Value::Number(1.0 / r);
         }
         if self != Flow::Up && style.picture(TextOrientation) == Value::Keyword(Keyword::Upright) && matches!(Flow::of(style), Flow::Rl | Flow::Lr) {
