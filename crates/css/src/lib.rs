@@ -54,6 +54,8 @@ mod env_tests;
 #[cfg(test)]
 mod families_tests;
 #[cfg(test)]
+mod font_api_tests;
+#[cfg(test)]
 mod font_face_tests;
 #[cfg(test)]
 mod font_set_tests;
