@@ -2253,6 +2253,18 @@ impl RuleSet {
         id
     }
 
+    /// Does the browser's own sheet make the element an `inline-block`? A form control, a picture or a frame is one unit on its line, also when
+    /// a page says `display: inline` (Blink, `StyleAdjuster`).
+    #[cold]
+    #[inline(never)]
+    fn is_atomic(&self, matched: &[u32]) -> bool {
+        let decls = self.decls.borrow();
+        matched.iter().map(|&i| &self.entries[i as usize]).filter(|e| e.origin == Origin::UserAgent).any(|e| {
+            let (from, to) = self.bodies[e.body as usize].decls.get();
+            decls[from as usize..to as usize].iter().any(|d| d.property == Property::Display && d.value == Value::Keyword(Keyword::InlineBlock))
+        })
+    }
+
     /// The pass for an element that is `rtl`, or whose `float` is `inline-start`. The declarations of the inline axis go to the other side
     /// (`margin-inline-start` is `margin-right`), and `float: inline-start` goes to the side of the start of the container: the direction
     /// of the parent. This runs `cascade_as` again from the start: the first pass must not hold its style for a second look, because
@@ -2489,6 +2501,10 @@ impl RuleSet {
         }
         if cx.zoom.get() != (1.0, 1.0) {
             cx.zoom_winners(&mut winners, &mut set, parent);
+        }
+        let display = &mut winners[Property::Display as usize];
+        if *display == Some(Value::Keyword(Keyword::Inline)) && self.is_atomic(matched) {
+            *display = Some(Value::Keyword(Keyword::InlineBlock));
         }
         let mut style = compute(&winners, set, parent, cx);
         style.1 |= custom;
