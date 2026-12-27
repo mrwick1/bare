@@ -32,7 +32,7 @@ Also rejected: a `Vec<u8>` per growing node. It costs a heap block per node and 
 
 ## Measurements
 
-Machine archmachine (Ryzen 9 5900HX), instructions of user space, 3 runs per cell (spread under 0.2%, the table gives the median), page
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Instructions of user space, 3 runs per cell (spread under 0.2%, the table gives the median), page
 `~/.cache/10wh/fix/dom-growth/d.html`, base binary `~/.cache/10wh/bin/bare`.
 
 | Case | Before | After | |
