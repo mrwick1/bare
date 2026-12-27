@@ -43,7 +43,7 @@ A download streams to a file in 64 KiB pieces, so memory stays flat. It runs on 
 
 ## Disk cache
 
-A shared disk tier stores public replies, one file for each reply, named by the SHA-256 of the request key. Each file has a magic number, a version, lengths and a CRC. The cache keeps the decoded body, so a hit skips decompression. The size cap is 256 MiB, and the oldest entries leave first. An I/O failure is a cache miss. Replies marked private or `no-store`, replies that set cookies, and requests with caller headers are never written. `BARE_CACHE_DIR` with an empty value turns the cache off.
+A shared disk tier stores public replies, one file for each reply, named by the SHA-256 of the request key. Each file has a magic number, a version, lengths and a CRC. The cache keeps the decoded body, so a hit skips decompression. The size cap is 256 MiB, and the oldest entries leave first. An I/O failure is a cache miss. Replies marked private or `no-store`, replies that set cookies, and requests with caller headers are never written. `BARE_CACHE_DIR` with an empty value turns the cache off. `bare-mcp` and `bare-drive` use it for sessions that have a disk profile (see `docs/internal/progress/2026-12-27-agent-disk-cache.md`); a session in memory mode never reads or writes it.
 
 ## Record and replay
 

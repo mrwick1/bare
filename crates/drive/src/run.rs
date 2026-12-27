@@ -405,6 +405,12 @@ pub struct Session {
     pub rep: Report,
 }
 
+/// A network client with the shared HTTP disk cache (`BARE_CACHE_DIR` empty: none, as in a dev build with no `BARE_CACHE_DIR`).
+/// For a session that has a disk profile. A session that must repeat exactly uses `Client::new`.
+pub fn disk_client() -> bare_net::http::Client {
+    bare_net::http::Client::new().with_disk_cache(bare_os::agent_cache_dir().map(|d| d.join("http")))
+}
+
 impl Session {
     pub fn new(opt: &Options) -> Session {
         Session::with_client(opt, bare_net::http::Client::new())
@@ -1183,7 +1189,8 @@ pub fn run_in_with_bundle(
     profile: Option<Profile>,
     bundle: Option<(&std::path::Path, Option<&std::path::Path>)>,
 ) -> Report {
-    let mut s = Session::new(opt);
+    // A run with a disk profile keeps its logins between runs already: it shares the HTTP disk cache too. Other runs repeat exactly.
+    let mut s = Session::with_client(opt, if profile.is_some() { disk_client() } else { bare_net::http::Client::new() });
     s.track_step_events(steps, opt);
     if bundle.is_some() { s.enable_failure_bundle(); }
     if let Some(p) = profile {

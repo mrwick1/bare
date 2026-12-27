@@ -21,6 +21,7 @@ bare-css = { path = "../css" }
 bare-html = { path = "../html" }
 bare-vex = { path = "../vex" }
 bare-net = { path = "../net" }
+bare-os = { path = "../os" }
 bare-paint = { path = "../paint" }
 bare-url = { path = "../url" }
 bare-unicode = { path = "../unicode" }

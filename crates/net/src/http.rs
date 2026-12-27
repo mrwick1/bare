@@ -478,6 +478,12 @@ impl Client {
         self
     }
 
+    /// Gives the disk tier of this client to another client (a shared worker runs the jobs of each fork with its own tier).
+    pub(crate) fn disk_tier(&self) -> impl FnOnce(&mut Client) + Send + use<> {
+        let disk = self.disk.clone();
+        move |worker| worker.disk = disk
+    }
+
     fn disk(&self) -> Option<&disk_cache::Disk> {
         self.disk.as_deref().filter(|_| self.tape.is_none() && !self.roots.get().is_some_and(|r| matches!(r, Ok((_, false)))))
     }
