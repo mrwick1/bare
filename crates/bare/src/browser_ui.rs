@@ -1390,6 +1390,8 @@ impl<E: Eng> Browser<E> {
             // The boxes that layout must lay out again: the changed ones and all their ancestors.
             let mut dirty: Vec<bool> = Vec::new();
             let shadowed = doc.has_shadow_roots();
+            // Does a `content` read attributes? Asked once, and only when a quiet attribute changed.
+            let mut reads = None;
             let mut seed = |n: NodeId| {
                 if dirty.is_empty() {
                     dirty.resize(doc.len(), false);
@@ -1427,7 +1429,14 @@ impl<E: Eng> Browser<E> {
                     }
                     Mark::Unlink { parent, .. } => seed(parent),
                     Mark::Text { node } => seed(node),
-                    Mark::Attr { el, .. } => seed(el),
+                    // A quiet attribute (`Document::quiet_attr`) reaches layout only through the styles, and `change_of` below sees those. The
+                    // `id` of an element can name a target of an SVG reference. A `content: attr()` reads any attribute in the layout itself.
+                    Mark::Attr { el, name, .. } => {
+                        let quiet = doc.quiet_attr(el, name) && (name != bare_html::dom::Atom::ID || !doc.has_foreign());
+                        if !quiet || *reads.get_or_insert_with(|| bare_css::generated::reads_attrs(&f.styles)) {
+                            seed(el)
+                        }
+                    }
                     // Only selectors read the form state.
                     Mark::Ui { .. } | Mark::Container { .. } => {}
                     Mark::Image { el } => seed(el),

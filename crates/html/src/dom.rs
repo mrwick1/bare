@@ -1076,7 +1076,7 @@ impl Document {
 
     /// Can layout read the attribute `name` of `el` only through the styles (never by itself, as it reads `width` of an `img`)? The list is short on
     /// purpose: a name that is not in it moves `layout_revision`. `content: attr(x)` reads any attribute: a host that has one keeps to `style_revision`.
-    fn quiet_attr(&self, el: NodeId, name: Atom) -> bool {
+    pub fn quiet_attr(&self, el: NodeId, name: Atom) -> bool {
         if self.is_foreign(el) {
             return false;
         }
