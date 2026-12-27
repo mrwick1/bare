@@ -76,9 +76,10 @@ pub enum Item {
     Ring { shape: u32, color: u32 },
     /// A line of 1 px on the circle that fits in `r`: the marker of a list item.
     Circle { r: IRect, color: u32 },
-    /// The shadow of a box, or (with a `sigma` of 0 only) a part of a round border. Outside: the shadow is `shapes[shape]`, and nothing goes inside `shapes[shape + 1]`. `inset`: the box is
-    /// `shapes[shape]`, and the shadow is around the hole `shapes[shape + 1]`.
-    Shadow { shape: u32, color: u32, sigma: f32, inset: bool },
+    /// `shapes[shape]` outside `shapes[shape + 1]`: a shadow with no blur, or a part of a round border.
+    Shadow { shape: u32, color: u32 },
+    /// The shadow `DisplayList::casts[at]`.
+    Cast(u32),
     /// A line of `width` pixels through `n` points from `DisplayList::points[at]`. One point is a dot.
     Stroke { at: u32, n: u32, width: f32, color: u32 },
     /// The polygons in `DisplayList::points[at..at + n]` (contours apart by a NaN point), filled with the non-zero rule, or the even-odd rule
@@ -148,6 +149,8 @@ pub struct DisplayList {
     pub background: u32,
     /// The shapes of `Item::Fill` and `Item::Ring`.
     pub shapes: Vec<Shape>,
+    /// The shadows of `Item::Cast`.
+    pub casts: Vec<crate::shadow::Cast>,
     /// The points of `Item::Stroke`.
     pub points: Vec<(f32, f32)>,
     /// The curves of `Item::Path`.
@@ -312,6 +315,7 @@ impl DisplayList {
         self.taken.clear();
         self.hoist.clear();
         self.shapes.clear();
+        self.casts.clear();
         self.points.clear();
         self.segs.clear();
         self.images.clear();
@@ -1315,7 +1319,7 @@ impl<'a> Builder<'a> {
     }
 
     /// `box-shadow` (the list `Grid::Shadows` at `i`): the outer shadows under the background, outside the border box (`inset` false), or the
-    /// inset ones over the background, inside the padding box (`inset` true). A blur is one `Item::Shadow`.
+    /// inset ones over the background, inside the padding box (`inset` true).
     #[inline(never)]
     fn shadows(&mut self, line: bool, i: u32, style: &ComputedStyle, b: IRect, round: Option<Shape>, inset: bool) {
         let bare_css::grid::Grid::Shadows(list) = self.tree.styles.grid(i) else { return };
@@ -1324,28 +1328,59 @@ impl<'a> Builder<'a> {
         let border = round.unwrap_or(Shape { r: b, rad: [0.0; 8] });
         let edge = if inset { border.inset(w(Property::BorderTopWidth), w(Property::BorderRightWidth), w(Property::BorderBottomWidth), w(Property::BorderLeftWidth)) } else { border };
         let px = |l| if let Length::Px(x) = l { x } else { 0.0 };
+        let opaque = style.color(Property::BackgroundColor).a == 255;
         // The first shadow paints on top, so the last one goes first.
         for s in list.iter().rev().filter(|s| s.inset == inset) {
             let c = s.color.unwrap_or(style.color(Property::TextColor));
-            let (blur, spread, dx, dy) = (px(s.blur).max(0.0), px(s.spread), px(s.x).round() as i32, px(s.y).round() as i32);
+            let (blur, dx, dy) = (px(s.blur).max(0.0), px(s.x), px(s.y));
             let color = argb(c);
-            let e = if inset { -spread } else { spread }.round() as i32;
-            let r = edge.r;
-            let grown = IRect { x0: r.x0 - e + dx, y0: r.y0 - e + dy, x1: r.x1 + e + dx, y1: r.y1 + e + dy };
-            let rad = edge.rad.map(|q| if q > 0.0 { (q + e as f32).max(0.0) } else { 0.0 });
-            let shape = if grown.is_empty() { Shape { r: IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, rad: [0.0; 8] } } else { Shape::new(grown, rad) };
-            let (outer, inner) = if inset { (edge, shape) } else { (shape, edge) };
-            // The deviation of the blur is half of its length (CSS Backgrounds 3, 7.1.1).
-            let sigma = blur / 2.0;
-            let far = if inset { 0 } else { (sigma * crate::shadow::REACH).ceil() as i32 };
-            let seen = IRect { x0: outer.r.x0 - far, y0: outer.r.y0 - far, x1: outer.r.x1 + far, y1: outer.r.y1 + far };
-            if color >> 24 == 0 || outer.r.is_empty() || seen.intersect(self.view).is_empty() {
+            // How much the box grows.
+            let e = if inset { -px(s.spread) } else { px(s.spread) };
+            let r = [edge.r.x0, edge.r.y0, edge.r.x1, edge.r.y1].map(|v| v as f32);
+            if color >> 24 == 0 || edge.r.is_empty() {
                 continue;
             }
-            let at = self.list.shapes.len() as u32;
-            self.list.shapes.push(outer);
-            self.list.shapes.push(inner);
-            self.push(line, Item::Shadow { shape: at, color, sigma, inset });
+            let soft = [r[0] - e + dx, r[1] - e + dy, r[2] + e + dx, r[3] + e + dy];
+            // A corner that is sharper than the spread grows less, so it does not jump from square to round. A box that is nearly all corner
+            // keeps its form (CSS Backgrounds 4, "outset-adjusted border radius").
+            let (bw, bh) = (r[2] - r[0], r[3] - r[1]);
+            let grow = |i: usize| {
+                let (q, pair) = (edge.rad[i], &edge.rad[i & !1..][..2]);
+                let covers = 2.0 * (pair[0] / bw).min(pair[1] / bh);
+                match q {
+                    q if q <= 0.0 => 0.0,
+                    q if q < e && covers <= 1.0 => q + e * (1.0 - (1.0 - q / e).powi(3) * (1.0 - covers.powi(3))),
+                    q => (q + e).max(0.0),
+                }
+            };
+            let whole = soft.map(|v| v.round() as i32);
+            let whole = IRect { x0: whole[0], y0: whole[1], x1: whole[2], y1: whole[3] };
+            let rad = std::array::from_fn(grow);
+            let shape = if whole.is_empty() { Shape { r: IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, rad: [0.0; 8] } } else { Shape::new(whole, rad) };
+            // The deviation of the blur is half of its length (CSS Backgrounds 3, 7.1.1).
+            let sigma = blur / 2.0;
+            if sigma == 0.0 && soft.iter().all(|v| v.fract() == 0.0) {
+                let (outer, inner) = if inset { (edge, shape) } else { (shape, edge) };
+                if !outer.r.is_empty() && !outer.r.intersect(self.view).is_empty() {
+                    let at = self.list.shapes.len() as u32;
+                    self.list.shapes.extend([outer, inner]);
+                    self.push(line, Item::Shadow { shape: at, color });
+                }
+                continue;
+            }
+            let far = if inset { 0 } else { (sigma * crate::shadow::REACH).ceil() as i32 + 1 };
+            let seen = if inset { edge.r } else { IRect { x0: whole.x0 - far, y0: whole.y0 - far, x1: whole.x1 + far, y1: whole.y1 + far } };
+            if !inset && (soft[0] >= soft[2] || soft[1] >= soft[3]) || seen.intersect(self.view).is_empty() {
+                continue;
+            }
+            // Around the hole Chrome fills up to `blur` past the box, and as far as the shadow moves.
+            let f = blur + e.max(0.0);
+            let frame = [r[0] - f + dx - dx.max(0.0), r[1] - f + dy - dy.max(0.0), r[2] + f + dx - dx.min(0.0), r[3] + f + dy - dy.min(0.0)];
+            // An opaque background hides the shadow under a round edge better than a cut does: Chrome cuts one pixel further in, with the same corners.
+            let edge = if !inset && !edge.is_square() && opaque { Shape::new(edge.inset(1, 1, 1, 1).r, edge.rad) } else { edge };
+            let at = self.list.casts.len() as u32;
+            self.list.casts.push(crate::shadow::Cast { edge, soft, rad: shape.rad, frame, sigma, inset, color });
+            self.push(line, Item::Cast(at));
         }
     }
 
@@ -1605,17 +1640,18 @@ impl<'a> Builder<'a> {
         if cut { self.list.items.push(Item::PopClip); }
     }
 
-    /// The shapes of an `<svg>`, clipped to its content box.
+    /// The shapes of an `<svg>`, clipped to its content box unless `overflow` is `visible`.
     fn svg(&mut self, f: &Fragment, style: &ComputedStyle) {
-        let b = content_box(f, style);
+        let cut = style.get(Property::OverflowX) != Value::Keyword(Keyword::Visible);
+        let b = if cut { content_box(f, style) } else { self.view };
         if b.intersect(self.view).is_empty() {
             return;
         }
         let (doc, styles, used, list) = (self.doc, self.tree.styles, self.page.used, &mut *self.list);
-        list.items.push(Item::PushClip(b));
+        if cut { list.items.push(Item::PushClip(b)); }
         let mut open = Vec::new();
         crate::svg::draw(doc, styles, used, f.node, svg_drawn(f, style), &mut |shape| list.svg_shape(shape, b, &mut open));
-        list.items.push(Item::PopClip);
+        if cut { list.items.push(Item::PopClip); }
     }
 
     fn stroke(&mut self, points: &[(f32, f32)], width: f32, color: u32) {
@@ -1861,8 +1897,8 @@ impl<'a> Builder<'a> {
         {
             ellipsize(&mut self.list.text, at, (limit - f.rect.x, m.size, m.face));
         }
-        if matches!(transform, Transform::Small | Transform::AllSmall) {
-            return self.small_caps(f, style, m, at, (raw, ws, transform));
+        if let Transform::Caps(caps) = transform {
+            return self.small_caps(f, style, m, at, (raw, ws, caps));
         }
         if !ws.collapse && raw.contains('\t') {
             return self.tabs(f, style, m, at);
@@ -1929,34 +1965,33 @@ impl<'a> Builder<'a> {
 
     /// The text at `at` in small capitals: a run for each part of one size. `raw` is the text as the page has it.
     #[cold]
-    fn small_caps(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize, (raw, ws, transform): (&str, WhiteSpace, Transform)) {
+    fn small_caps(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize, (raw, ws, caps): (&str, WhiteSpace, text::Caps)) {
         let shown = self.list.text.split_off(at);
         let spacing = font::spacing(self.tree.styles.spaced(), style);
         let mut part = *f;
         let (mut from, mut prev) = (0, false);
         // The letters of `raw`, with the end of each in `shown`.
-        let mut to = 0;
-        let mut ends = Vec::new();
+        let (mut ends, mut all) = (Vec::new(), String::with_capacity(shown.len()));
         for c in raw.chars() {
             let space = matches!(c, ' ' | '\t' | '\n');
             if ws.collapse && space && prev {
                 continue;
             }
             prev = space;
-            let is = bare_layout::text::is_small(c, transform);
-            to += if space && ws.collapse { 1 } else { c.to_uppercase().map(char::len_utf8).sum() };
-            ends.push((is, to));
+            let is = caps.part(c);
+            caps.show(if space && ws.collapse { ' ' } else { c }, &mut all);
+            ends.push((is, all.len()));
         }
         let mut k = 0;
         while k < ends.len() {
-            let small = ends[k].0;
-            while k < ends.len() && ends[k].0 == small {
+            let kind = ends[k].0;
+            while k < ends.len() && ends[k].0 == kind {
                 k += 1;
             }
             // An ellipsis can have cut the text.
             let end = ends[k - 1].1.min(shown.len());
             let Some(text) = shown.get(from..end).filter(|t| !t.is_empty()) else { break };
-            let m2 = if small { Metrics { size: m.size * text::SMALL as f32 / 10.0, ..m } } else { m };
+            let m2 = if kind.0 { Metrics { size: text::Caps::small(m.size), ..m } } else { m };
             part.rect.w = m2.px(font::width(m2.face, text)) + font::extra(text, spacing);
             let at = self.list.text.len();
             self.list.text.push_str(text);

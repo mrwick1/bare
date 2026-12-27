@@ -46,6 +46,8 @@ mod columns_tests;
 #[cfg(test)]
 mod turns_tests;
 #[cfg(test)]
+mod grid_math_tests;
+#[cfg(test)]
 mod grid_subgrid_tests;
 pub mod shape_outside;
 #[cfg(test)]

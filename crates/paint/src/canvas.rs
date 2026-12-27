@@ -173,7 +173,7 @@ impl std::ops::DerefMut for Pixels<'_> {
 
 /// `x / 255`, rounded, for `x` up to 255 * 255. It is exact: a test checks all the values.
 #[inline]
-fn div255(x: u32) -> u32 {
+pub(crate) fn div255(x: u32) -> u32 {
     ((x + 128) * 257) >> 16
 }
 
@@ -222,13 +222,13 @@ pub(crate) fn lay(row: &mut [u32], src: impl Iterator<Item = u32>) {
 
 /// `cov` (1 to 255) of `color` (times its alpha) over the opaque pixel `d`.
 #[inline(always)]
-fn cover(color: u32, d: u32, cov: u32) -> u32 {
+pub(crate) fn cover(color: u32, d: u32, cov: u32) -> u32 {
     tint_one(part(color, cov), d)
 }
 
 /// `s` (times its alpha) over a row of pixels.
 #[inline]
-fn tint(row: &mut [u32], s: u32) {
+pub(crate) fn tint(row: &mut [u32], s: u32) {
     if s >> 24 == 255 {
         return row.fill(s);
     }
@@ -656,17 +656,16 @@ impl<'a> Canvas<'a> {
     /// The end of a round clip: each pixel of `r` outside the shape `s` gets back the pixel that `save` kept, and a pixel on the curve
     /// gets back the part of it that is outside. Only the corner boxes of each row are looked at.
     pub fn restore_outside(&mut self, r: IRect, saved: &[u32], s: &Shape) {
-        let w = self.width as usize;
-        let n = (r.x1 - r.x0) as usize;
+        let Some(round) = Round::new(s, None) else { return };
+        let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
+        let (l, m) = round.middle();
         for (k, y) in (r.y0..r.y1).enumerate() {
-            let (l, rr) = s.zone(y);
-            let (xl, xr) = (s.r.x0 + l, s.r.x1 - rr);
-            let row = &mut self.pixels[y as usize * w + r.x0 as usize..][..n];
-            for ((x, p), &old) in (r.x0..).zip(row.iter_mut()).zip(&saved[k * n..][..n]) {
-                if (xl..xr).contains(&x) {
-                    continue;
-                }
-                let a = (s.cov(x, y) * 255.0 + 0.5) as u32;
+            let (inside, row) = (y >= s.r.y0 && y < s.r.y1, &mut self.pixels[y as usize * w + r.x0 as usize..][..n]);
+            let mask = if inside { round.row(y) } else { &[] };
+            let ends = if inside && l < m && mask[round.col(l)] == 255 { (l, m) } else { (r.x1, r.x1) };
+            for x in (r.x0..ends.0.min(r.x1)).chain(ends.1.max(r.x0)..r.x1) {
+                let a = if inside && x >= s.r.x0 && x < s.r.x1 { u32::from(mask[round.col(x)]) } else { 0 };
+                let (p, old) = (&mut row[(x - r.x0) as usize], saved[k * n + (x - r.x0) as usize]);
                 if a < 255 && *p != old {
                     *p = blend(*p, old, a);
                 }

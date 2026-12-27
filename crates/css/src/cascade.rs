@@ -717,7 +717,7 @@ fn radio(doc: &Document, el: NodeId) -> bool {
     doc.is_html(el, "input") && doc.find_atom("type").and_then(|t| doc.attr(el, t)).is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
 }
 /// The attributes that presentational hints read (`hints.rs`). A cell reads the table above it, so they reach the subtree.
-const HINT_ATTRS: [&str; 12] = ["align", "border", "cellpadding", "cellspacing", "clear", "fill", "height", "nowrap", "stroke", "valign", "viewBox", "width"];
+const HINT_ATTRS: [&str; 13] = ["align", "border", "cellpadding", "cellspacing", "clear", "fill", "height", "nowrap", "overflow", "stroke", "valign", "viewBox", "width"];
 
 /// Where a selector reads a state, seen from the element that it styles. The order is the cost of a change of the state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -4308,6 +4308,10 @@ fn resolve(p: Property, v: Value, out: &[Value; Property::CORE], parent: &Comput
             let mut grid = cx.declared_grid(i);
             grid.map_lengths(&mut |l| match l {
                 Length::Percent(_) => l,
+                Length::Calc(i) => calc::compute_declared(i, &|l| {
+                    let l = zoom::sum(l, cx.zoom.get().0, 1.0);
+                    [l.to_px(fs, cx.root_font_size, cx.view.get()), l.pct()]
+                }),
                 l => Length::Px(length_to_px(zoom::scaled(l, cx.zoom.get().0), fs, cx)),
             });
             Value::Grid(cx.grids.borrow_mut().keep(grid))
