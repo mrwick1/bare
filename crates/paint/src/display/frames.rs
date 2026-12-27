@@ -326,7 +326,7 @@ impl Builder<'_> {
                         let (ax, ay) = ((x0 + x as f32 * dx).round(), (y0 + y as f32 * dy).round());
                         let tile = (((x0 + x as f32 * dx + tw).round() - ax).max(1.0) as u32, ((y0 + y as f32 * dy + th).round() - ay).max(1.0) as u32);
                         let at = self.list.layers.len() as u32;
-                        self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile, origin: (ax as i32, ay as i32), repeat: (false, false), color: 0 });
+                        self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile, origin: (ax as i32, ay as i32), repeat: (false, false), color: 0, part: None });
                         self.push(line, Item::Layer { r, at });
                     }
                 }

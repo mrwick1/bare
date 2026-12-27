@@ -33,14 +33,19 @@ const CQW: usize = 7;
 const CQH: usize = 8;
 const CQMIN: usize = 9;
 const CQMAX: usize = 10;
-const PCT: usize = 11;
+const EX: usize = 11;
+const CH: usize = 12;
+/// The line height.
+const LH: usize = 13;
+const PCT: usize = 14;
 /// The number of slots.
-pub const SLOTS: usize = 12;
+pub const SLOTS: usize = 15;
 
 /// What the window and the container units mean: the width and the height of the window, then those of the container (`container::units`).
-pub type View = (f32, f32, f32, f32);
+/// Then the font: the x-height and the width of the `0` and the line height, in em.
+pub type View = (f32, f32, f32, f32, f32, f32, f32);
 
-/// A sum of units: `{ px: 1, em: 2 }` is `1px + 2em`. 48 bytes.
+/// A sum of units: `{ px: 1, em: 2 }` is `1px + 2em`. 60 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Linear(pub [f32; SLOTS]);
 
@@ -55,10 +60,10 @@ impl Linear {
 
     /// The number of pixels of everything except the percent. `em` is `font_size` pixels, `rem` is `root` pixels,
     /// and `view` gives the window and the container.
-    pub fn to_px(self, font_size: f32, root: f32, (w, h, cw, ch): View) -> f32 {
+    pub fn to_px(self, font_size: f32, root: f32, (w, h, cw, ch, ex, zero, lh): View) -> f32 {
         let v = self.0;
         let boxed = v[CQW] * cw + v[CQH] * ch + v[CQMIN] * cw.min(ch) + v[CQMAX] * cw.max(ch);
-        v[PX] + v[EM] * font_size + v[REM] * root + v[VW] * w / 100.0 + v[VH] * h / 100.0 + v[VMIN] * w.min(h) / 100.0 + v[VMAX] * w.max(h) / 100.0 + boxed / 100.0
+        v[PX] + (v[EM] + v[EX] * ex + v[CH] * zero + v[LH] * lh) * font_size + v[REM] * root + v[VW] * w / 100.0 + v[VH] * h / 100.0 + v[VMIN] * w.min(h) / 100.0 + v[VMAX] * w.max(h) / 100.0 + boxed / 100.0
     }
 
     pub fn from_length(l: Length) -> Linear {
@@ -76,6 +81,9 @@ impl Linear {
             Length::Cqh(x) => v[CQH] = x,
             Length::Cqmin(x) => v[CQMIN] = x,
             Length::Cqmax(x) => v[CQMAX] = x,
+            Length::Ex(x) => v[EX] = x,
+            Length::Ch(x) => v[CH] = x,
+            Length::Lh(x) => v[LH] = x,
             Length::Calc(_) => {}
         }
         Linear(v)
@@ -89,7 +97,7 @@ impl Linear {
 
     /// The parts that are not 0, each with its unit.
     pub fn parts(self) -> impl Iterator<Item = Length> {
-        let make = [Length::Px, Length::Em, Length::Rem, Length::Vw, Length::Vh, Length::Vmin, Length::Vmax, Length::Cqw, Length::Cqh, Length::Cqmin, Length::Cqmax, Length::Percent];
+        let make = [Length::Px, Length::Em, Length::Rem, Length::Vw, Length::Vh, Length::Vmin, Length::Vmax, Length::Cqw, Length::Cqh, Length::Cqmin, Length::Cqmax, Length::Ex, Length::Ch, Length::Lh, Length::Percent];
         self.0.into_iter().zip(make).filter(|(x, _)| *x != 0.0).map(|(x, f)| f(x))
     }
 
@@ -99,7 +107,7 @@ impl Linear {
 
     /// The `Length` that this is, when it is one unit only. `None` for a mix.
     pub fn single(self) -> Option<Length> {
-        let make = [Length::Px, Length::Em, Length::Rem, Length::Vw, Length::Vh, Length::Vmin, Length::Vmax, Length::Cqw, Length::Cqh, Length::Cqmin, Length::Cqmax, Length::Percent];
+        let make = [Length::Px, Length::Em, Length::Rem, Length::Vw, Length::Vh, Length::Vmin, Length::Vmax, Length::Cqw, Length::Cqh, Length::Cqmin, Length::Cqmax, Length::Ex, Length::Ch, Length::Lh, Length::Percent];
         let mut used = self.0.iter().enumerate().filter(|&(_, &x)| x != 0.0);
         match (used.next(), used.next()) {
             (None, _) => Some(Length::Px(0.0)),
@@ -621,7 +629,7 @@ mod tests {
     }
 
     fn lin(px: f32, em: f32, pct: f32) -> Option<Calc> {
-        Some(Calc::Length(Linear([px, em, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, pct])))
+        Some(Calc::Length(Linear([px, em, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, pct])))
     }
 
     #[test]
@@ -647,7 +655,7 @@ mod tests {
     }
 
     fn leaf(px: f32, em: f32, pct: f32) -> Node<Linear> {
-        Node::Leaf(Linear([px, em, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, pct]))
+        Node::Leaf(Linear([px, em, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, pct]))
     }
 
     #[test]
@@ -672,13 +680,13 @@ mod tests {
         assert_eq!(node("min(300px, 50%)"), Node::Min(vec![leaf(300.0, 0.0, 0.0), leaf(0.0, 0.0, 50.0)]));
         assert_eq!(
             node("clamp(1px, 2vw + 1em, 9px)"),
-            Node::Clamp(Box::new([leaf(1.0, 0.0, 0.0), Node::Leaf(Linear([0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])), leaf(9.0, 0.0, 0.0)]))
+            Node::Clamp(Box::new([leaf(1.0, 0.0, 0.0), Node::Leaf(Linear([0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])), leaf(9.0, 0.0, 0.0)]))
         );
     }
 
     #[test]
     fn math_nests_in_calc_and_in_itself() {
-        let all = |n: &Node<Linear>, base: f32| n.eval(&|l: &Linear| l.to_px(10.0, 16.0, (1000.0, 500.0, 200.0, 100.0)) + base * l.pct() / 100.0);
+        let all = |n: &Node<Linear>, base: f32| n.eval(&|l: &Linear| l.to_px(10.0, 16.0, (1000.0, 500.0, 200.0, 100.0, 0.5, 0.5, 1.2)) + base * l.pct() / 100.0);
         assert_eq!(all(&node("min(max(1px, 2em), 50%)"), 100.0), 20.0);
         assert_eq!(all(&node("min(max(1px, 2em), 50%)"), 30.0), 15.0);
         assert_eq!(all(&node("min(300px, 80vw)"), 0.0), 300.0);
@@ -700,7 +708,7 @@ mod tests {
             let (back, next) = decode(&|i| list[i], 1);
             assert_eq!((back, next), (n, list.len() - 1), "{text}");
         }
-        assert!(!is_tree(Linear([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0])));
+        assert!(!is_tree(Linear([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0])));
     }
 
     #[test]
@@ -759,9 +767,9 @@ mod tests {
     #[test]
     fn single_unit() {
         assert_eq!(Linear([0.0; SLOTS]).single(), Some(Length::Px(0.0)));
-        assert_eq!(Linear([3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).single(), Some(Length::Px(3.0)));
-        assert_eq!(Linear([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7.0]).single(), Some(Length::Percent(7.0)));
-        assert_eq!(Linear([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7.0]).single(), None);
+        assert_eq!(Linear([3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).single(), Some(Length::Px(3.0)));
+        assert_eq!(Linear([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7.0]).single(), Some(Length::Percent(7.0)));
+        assert_eq!(Linear([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7.0]).single(), None);
     }
 
     #[test]
@@ -772,8 +780,8 @@ mod tests {
 
     #[test]
     fn to_px() {
-        let l = Linear([10.0, 2.0, 1.0, 10.0, 0.0, 0.0, 0.0, 10.0, 20.0, 0.0, 0.0, 50.0]);
-        assert_eq!(l.to_px(20.0, 16.0, (1000.0, 500.0, 200.0, 100.0)), 10.0 + 40.0 + 16.0 + 100.0 + 20.0 + 20.0);
+        let l = Linear([10.0, 2.0, 1.0, 10.0, 0.0, 0.0, 0.0, 10.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 50.0]);
+        assert_eq!(l.to_px(20.0, 16.0, (1000.0, 500.0, 200.0, 100.0, 0.5, 0.5, 1.2)), 10.0 + 40.0 + 16.0 + 100.0 + 20.0 + 20.0);
         assert_eq!(l.pct(), 50.0);
     }
 }

@@ -184,9 +184,18 @@ impl Builder<'_> {
         let from = self.list.hidden.len() as u32;
         let at = self.list.lines.len();
         let ink = self.ink.replace(0xff00_0000);
-        for j in i + 1..self.frags[i].end as usize {
+        let f = self.frags[i];
+        // The letters of an inline box are not inside its fragment: they come after the boxes of the line.
+        let inline = f.end as usize == i + 1;
+        let to = if inline { self.frags.len() } else { f.end as usize };
+        for j in i + 1..to {
             let g = self.frags[j];
-            if let FragmentKind::Text { start, end } = g.kind {
+            if inline && g.rect.y >= f.rect.y + f.rect.h {
+                break;
+            }
+            if let FragmentKind::Text { start, end } = g.kind
+                && (!inline || self.doc.in_chain(f.node, Some(g.node)))
+            {
                 self.text(&g, j, start as usize, end as usize);
             }
         }
@@ -224,7 +233,11 @@ impl Builder<'_> {
             None => (named(word(&origin, i), x.b, x.style, None).r, None),
         };
         // The place that the tiles fill, where they are drawn.
-        let to = if open.is_some() { area } else { s.r };
+        let to = match open {
+            Some(_) => area,
+            None if !mask && x.canvas.is_none() => s.r.intersect(in_view_of_border(x.style, x.b)),
+            None => s.r,
+        };
         let (aw, ah) = ((area.x1 - area.x0) as f32, (area.y1 - area.y0) as f32);
         let [sx, sy, px, py] = [p.size[0], p.size[1], p.position[0], p.position[1]].map(get);
         let at = |l: &List, base: f32| l[i % l.len()].first().and_then(|a| a.px(base));
@@ -260,6 +273,25 @@ impl Builder<'_> {
                 across = along(rx, w, x0, aw, x0 + start(&px, aw - w));
             }
         }
+        if let [Atom::Url(id)] = image
+            && !["round", "space"].iter().any(|w| rx == *w || ry == *w)
+            && let Some(bitmap) = self.doc.css_image(*id)
+        {
+            let size = crate::layer::exact(cover, sides, (nw, nh), (aw, ah), true);
+            let free = |r: IRect| if open.is_some() || x.canvas.is_some() { [r.x0, r.y0, r.x1, r.y1].map(f64::from) } else { loose(x.f, r) };
+            let one = crate::layer::one(bitmap, size, |i, free| at([&px, &py][i], free).unwrap_or(0.0), (rx == "repeat", ry == "repeat"), free(area), free(to), to);
+            if let Some((r, part)) = one {
+                let k = self.list.layers.len() as u32;
+                self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile: (1, 1), origin: (r.x0, r.y0), repeat: (false, false), color: 0, part: Some(part) });
+                self.cut(line, s);
+                if let Some(open) = open {
+                    self.push(line, open);
+                }
+                self.push(line, Item::Layer { r, at: k });
+                self.close(line, open);
+                return self.uncut(line, s);
+            }
+        }
         let tile = (across.size.ceil().max(1.0) as u32, down.size.ceil().max(1.0) as u32);
         // One item repeats the tiles that touch, with whole sizes. The others are drawn one by one.
         let joined = |r: Run| r.repeat && r.step == r.size && r.size.fract() == 0.0;
@@ -288,7 +320,7 @@ impl Builder<'_> {
                     [Atom::Url(id)] => {
                         let Some(bitmap) = self.doc.css_image(*id) else { continue };
                         let at = self.list.layers.len() as u32;
-                        self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile, origin: from, repeat, color: 0 });
+                        self.list.layers.push(crate::layer::Layer { bitmap: bitmap.clone(), tile, origin: from, repeat, color: 0, part: None });
                         self.push(line, Item::Layer { r: to, at });
                     }
                     [Atom::Image(g)] => {
@@ -302,12 +334,17 @@ impl Builder<'_> {
                 }
             }
         }
+        self.close(line, open);
+        self.uncut(line, s);
+    }
+
+    /// The end of what `open` started.
+    fn close(&mut self, line: bool, open: Option<Item>) {
         match open {
             Some(Item::PushAttach) => self.push(line, Item::PopAttach),
             Some(_) => self.push(line, Item::PopScroll),
             None => {}
         }
-        self.uncut(line, s);
     }
 
     /// The layers of `mask-*` of the box at the fragment `i`, the bottom one first. `url(#id)` is an SVG `<mask>`.

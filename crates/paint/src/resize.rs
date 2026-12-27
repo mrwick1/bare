@@ -41,6 +41,12 @@ fn up(side: u32, n: u32) -> u32 {
     side.div_ceil(1 << n).max(1)
 }
 
+/// The size of the halved picture that a place of `d` pixels takes its colors from: `s` itself when the picture is not halved.
+pub(crate) fn level_size(s: (u32, u32), d: (u32, u32)) -> (u32, u32) {
+    let n = level(s, d);
+    (up(s.0, n), up(s.1, n))
+}
+
 /// Half the size, rounded down. An even side takes 2 pixels for one, an odd side 3 (the middle one twice).
 fn halve(src: &[u32], (w, h): (usize, usize), pre: impl Fn(u32) -> u32) -> Vec<u32> {
     let taps = |side: usize| match side {
@@ -79,6 +85,36 @@ impl Axis {
         }).collect())
     }
 
+    /// The `n` pixels of a place that starts `from` pixels after its first pixel, in a picture of `s`: `k` pixels of the picture for one.
+    pub fn placed(s: u32, k: f64, from: f64, n: usize) -> Axis {
+        let max = i64::from(s) - 1;
+        Axis((0..n).map(|i| {
+            let f = (((i as f64 + 0.5 - from) * k * 65536.0).floor() as i64) - 0x8000;
+            ((f >> 16).clamp(0, max) as u32, ((f >> 16) + 1).clamp(0, max) as u32, (f >> 12 & 15) as u64)
+        }).collect())
+    }
+
+    /// The pixels `vis` of the canvas, where the part `from..to` of a picture of `s` fills the pixels `place`. The rounding is the one of Skia
+    /// in the tiles of Chrome: 32 bits, a tile for each 254 pixels, and a new start for each 127 pixels of a row (`run`). It decides the
+    /// places in the middle of two steps. No color comes from a pixel outside the part.
+    pub fn drawn(s: u32, (from, to): (f64, f64), place: (i32, i32), vis: (i32, i32), run: bool) -> Axis {
+        let (lo, hi) = (from.floor() as i64, (to - 1e-3).ceil() as i64 - 1);
+        let hi = hi.clamp(0, i64::from(s) - 1);
+        let lo = lo.clamp(0, hi);
+        let scale = (place.1 - place.0) as f32 / (to - from) as f32;
+        let start = place.0 as f32 - from as f32 * scale;
+        let back = 1.0 / scale;
+        let step = (f64::from(back) * 4_294_967_296.0) as i64;
+        Axis((vis.0..vis.1).map(|x| {
+            let tile = (x - 1).max(0) / 254 * 254;
+            let first = place.0.max(tile);
+            let head = if run { first + (x - first) / 127 * 127 } else { x };
+            let at = ((head - tile) as f32 + 0.5) * back + -(start - tile as f32) * back;
+            let f = ((f64::from(at) * 4_294_967_296.0) as i64 - (1 << 31) + step * i64::from(x - head)) >> 16;
+            ((f >> 16).clamp(lo, hi) as u32, ((f >> 16) + 1).clamp(lo, hi) as u32, (f >> 12 & 15) as u64)
+        }).collect())
+    }
+
     /// Each row of the place: the two rows of the picture `src`, `w` wide, and the parts of the second.
     pub fn rows<'a>(&'a self, src: &'a [u32], w: usize) -> impl Iterator<Item = (&'a [u32], &'a [u32], u64)> {
         self.0.iter().map(move |&(a, b, t)| (&src[a as usize * w..][..w], &src[b as usize * w..][..w], t))
@@ -104,6 +140,16 @@ fn stretch(src: &[u32], s: (u32, u32), d: (u32, u32), pre: impl Fn(u32) -> u32 +
         out.extend(ax.row(r, pre));
     }
     out
+}
+
+/// The picture `src` of `s` pixels, halved `n` times and premultiplied, and its size.
+pub(crate) fn halved(src: &[u32], s: (u32, u32), n: u32) -> (Vec<u32>, (u32, u32)) {
+    let (mut px, mut size) = (src.iter().map(|&p| pre(p)).collect::<Vec<_>>(), s);
+    for _ in 0..n {
+        px = halve(&px, (size.0 as usize, size.1 as usize), |p| p);
+        size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+    }
+    (px, size)
 }
 
 /// The picture `src` of `s` pixels at `d` pixels, premultiplied.
