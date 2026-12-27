@@ -2153,7 +2153,6 @@ fn longhand(property: Property, part: Part) -> Option<Value> {
             Length::Calc(_) => true,
         })
     };
-    let px = |v: f32| Some(Value::Length(Length::Px(v)));
     let one_of = |part: Part, list: &[Keyword]| match part {
         Part::Keyword(k) if list.contains(&k) => Some(Value::Keyword(k)),
         _ => Option::None,
