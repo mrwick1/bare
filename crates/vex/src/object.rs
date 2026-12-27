@@ -27,7 +27,7 @@
 //!   - sparse: `count` pairs of (index as a number, value), sorted by index, found by binary search.
 //!
 //!   A write more than [`DENSE_GAP`] above the capacity of a dense record makes it sparse. A sparse record that has at least one
-//!   element in four of the indexes up to its last goes back to dense. A plain `Object` has no elements word: its integer keys are
+//!   element in [`DENSE_RATIO`] of the indexes up to its last goes back to dense. A plain `Object` has no elements word: its integer keys are
 //!   properties of its shape (the sorted order of `ownKeys` is the business of the built-ins, S3).
 //! - A record is a cell with no shape (its shape word holds the capacity). Every value in it is valid at all times (holes and
 //!   `undefined` fill the unused room), so the collector can scan the whole record (`gc.rs`: it scans a long one in slices).
@@ -181,6 +181,8 @@ const F_SPARSE: u32 = 1;
 pub(crate) const F_SAVED_REGS: u32 = 1;
 /// A write at an index this far above the capacity of a dense record makes it sparse.
 pub const DENSE_GAP: usize = 1024;
+/// A sparse record goes dense when it has one element in this many of the indexes up to its last.
+const DENSE_RATIO: usize = 16;
 /// A dense record never has more values than this.
 pub const MAX_DENSE: usize = 1 << 27;
 /// Smallest capacities that growth allocates.
@@ -1006,11 +1008,12 @@ impl Obj {
                 r.set_len(r.len().max(i + 1));
             }
         }
-        // One element in four of the indexes up to the last: dense is smaller, and the lookup is a load.
+        // One element in `DENSE_RATIO` of the indexes up to the last: dense takes at most 8 times the memory of the pairs, and the
+        // lookup is a load. A sparse insert moves the later pairs, so a fill out of order is quadratic until this point.
         let n = r.count();
         let last = r.key(n - 1) as usize;
         if last < MAX_DENSE
-            && last < 4 * n
+            && last < DENSE_RATIO * n
             && let Some(d) = to_dense(heap, r, last + 1)
         {
             self.set_elems(d);
@@ -1173,3 +1176,7 @@ mod tests;
 #[cfg(test)]
 #[path = "object_large_elements_tests.rs"]
 mod large_elements_tests;
+
+#[cfg(test)]
+#[path = "object_sparse_fill_tests.rs"]
+mod sparse_fill_tests;
