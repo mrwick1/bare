@@ -24,9 +24,12 @@
 //! picture: the worker decodes it once and offers the pixels to the list of kept pixels. When the list is full, `bare_image::verify`
 //! does it: a baseline JPEG is proved from its tables, without a decode of its scan (a quarter of the time). `DECODING` bounds the buffers of
 //! the decodes that run at once.
+//!
+//! Elements with one URL share one download and one bitmap, also when they ask at different times (the "list of available images" of the HTML
+//! Standard): a script that builds the page again does not load its pictures again.
 
 use crate::page::{Page, Source};
-use bare_html::dom::{Bitmap, Document, NodeData, NodeId, Pixels};
+use bare_html::dom::{Bitmap, Document, NodeData, NodeId, Pixels, WeakPixels};
 use bare_net::http::{Client, Request};
 use bare_net::parallel::Task;
 use bare_url::Url;
@@ -54,13 +57,16 @@ pub(crate) struct Images {
     rescanned: bool,
     /// The elements that were asked for already.
     known: std::collections::HashSet<NodeId>,
-    /// The pictures that wait for a worker: the URL, the elements, when they were queued (the queue wait of the trace) and the bytes of a
-    /// `blob:` URL.
-    #[allow(clippy::type_complexity)] // A one-off tuple: a named alias would add nothing.
-    queue: VecDeque<(String, Vec<NodeId>, std::time::Instant, Option<Arc<[u8]>>)>,
-    /// The pictures on their way: the elements, the job, and the URL and the start (for `Page::pending`).
-    #[allow(clippy::type_complexity)] // A one-off tuple: a named alias would add nothing.
-    jobs: Vec<(Vec<NodeId>, Task<Option<Bitmap>>, String, std::time::Instant)>,
+    /// The pictures that wait for a worker: the URL, when they were queued (the queue wait of the trace) and the bytes of a `blob:` URL.
+    queue: VecDeque<(String, std::time::Instant, Option<Arc<[u8]>>)>,
+    /// The pictures on their way: the job, and the URL and the start (for `Page::pending`).
+    jobs: Vec<(Task<Option<Bitmap>>, String, std::time::Instant)>,
+    /// The elements that wait for each URL of `queue` and `jobs`.
+    by_url: HashMap<String, Vec<NodeId>>,
+    /// The pictures that some element had, by URL.
+    ready: HashMap<String, (u32, u32, WeakPixels)>,
+    /// Elements that asked for a picture of `ready`.
+    now: Vec<(NodeId, Bitmap)>,
     /// The CSS pictures: the numbers that were asked for, the ones that wait for a worker, and the ones on their way.
     css_seen: std::collections::HashSet<u32>,
     css_queue: VecDeque<(u32, String, std::time::Instant, Option<Arc<[u8]>>)>,
@@ -76,14 +82,14 @@ pub(crate) struct Images {
 impl Images {
     /// Add the pictures on their way to `out` (`Page::pending`). A picture never holds the page (`Page::idle`).
     pub(crate) fn waiting(&self, out: &mut Vec<crate::page::Waiting>) {
-        for (url, t) in self.jobs.iter().map(|j| (&j.2, j.3)).chain(self.css_jobs.iter().map(|j| (&j.2, j.3))) {
+        for (url, t) in self.jobs.iter().map(|j| (&j.1, j.2)).chain(self.css_jobs.iter().map(|j| (&j.2, j.3))) {
             out.push(crate::page::Waiting { kind: "image", method: "GET", url: url.clone(), age: t.elapsed(), holds: false, state: "" });
         }
     }
 
     /// Does the page still wait for a picture?
     pub(crate) fn pending(&self) -> bool {
-        !self.queue.is_empty() || !self.jobs.is_empty() || !self.css_queue.is_empty() || !self.css_jobs.is_empty()
+        !self.now.is_empty() || !self.queue.is_empty() || !self.jobs.is_empty() || !self.css_queue.is_empty() || !self.css_jobs.is_empty()
     }
 }
 
@@ -290,20 +296,22 @@ pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &A
 /// A driver that takes a capture waits this long for the pictures that are still on their way.
 const CAPTURE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Queue the picture of the `<img>` `n` (`by_url` joins elements with one URL). Gives false if it cannot be queued.
-fn want(images: &mut Images, b: &crate::browser_any::AnyBrowser, doc: &Document, n: NodeId, by_url: &mut HashMap<String, usize>) -> bool {
+/// Queue the picture of the `<img>` `n`. Gives false if it cannot be queued.
+fn want(images: &mut Images, b: &crate::browser_any::AnyBrowser, doc: &Document, n: NodeId) -> bool {
     let Some(src) = source_of(doc, n) else { return false };
     // A `blob:` URL is read now: the page can revoke it once the load has started.
     let blob = crate::browser_web::is_blob_url(&src).then(|| b.img_blob(n, &src));
     let url = if blob.is_some() || src.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) { Ok(src) } else { b.resolve_url(&src) };
     let (Ok(url), None | Some(Some(_))) = (url, &blob) else { return false };
-    match by_url.get(&url) {
-        Some(&k) => images.queue[k].1.push(n),
-        None if by_url.len() < MAX_PICTURES => {
-            by_url.insert(url.clone(), images.queue.len());
-            images.queue.push_back((url, vec![n], std::time::Instant::now(), blob.flatten()));
-        }
-        None => return false,
+    if let Some((w, h, px)) = images.ready.get(&url).and_then(|(w, h, px)| Some((*w, *h, px.get()?))) {
+        images.now.push((n, (w, h, px)));
+    } else if let Some(nodes) = images.by_url.get_mut(&url) {
+        nodes.push(n);
+    } else if images.by_url.len() < MAX_PICTURES {
+        images.by_url.insert(url.clone(), vec![n]);
+        images.queue.push_back((url, std::time::Instant::now(), blob.flatten()));
+    } else {
+        return false;
     }
     // A poster has no `complete` and no `load` event.
     if doc.element_name(n) == "img" {
@@ -407,12 +415,11 @@ impl Page {
             let Some(b) = self.source.browser() else { return (false, false) };
             let doc = b.document();
             let doc = doc.borrow();
-            let mut by_url: HashMap<String, usize> = HashMap::new();
             let mut stack = vec![doc.root()];
             while let Some(n) = stack.pop() {
                 if pictured(&doc, n) && self.images.known.insert(n) {
                     b.pin(n);
-                    want(&mut self.images, b, &doc, n, &mut by_url);
+                    want(&mut self.images, b, &doc, n);
                 }
                 let at = stack.len();
                 stack.extend(doc.children(n));
@@ -424,12 +431,14 @@ impl Page {
             let Some(b) = self.source.browser() else { return (false, false) };
             let doc = b.document();
             let doc = doc.borrow();
-            let mut by_url: HashMap<String, usize> = HashMap::new();
             for n in b.img_requests() {
-                self.images.known.insert(n);
+                if !self.images.known.insert(n) {
+                    // Its old picture may still be on its way: the element does not wait for it any more.
+                    self.images.by_url.values_mut().for_each(|nodes| nodes.retain(|&m| m != n));
+                }
                 b.pin(n);
                 // A request that cannot start has ended already.
-                if !want(&mut self.images, b, &doc, n, &mut by_url) {
+                if !want(&mut self.images, b, &doc, n) {
                     b.img_settled(n, false);
                 }
             }
@@ -439,7 +448,7 @@ impl Page {
         let doc = self.source.browser().and_then(|b| b.document_url());
         while self.images.jobs.len() + self.images.css_jobs.len() < INFLIGHT {
             // The pictures of the tree first, then the ones of the styles (`id` is 0 for the first kind).
-            let Some((url, nodes, id, queued, blob)) = self.images.queue.pop_front().map(|(u, n, t, b)| (u, n, 0, t, b)).or_else(|| self.images.css_queue.pop_front().map(|(i, u, t, b)| (u, Vec::new(), i, t, b))) else { break };
+            let Some((url, id, queued, blob)) = self.images.queue.pop_front().map(|(u, t, b)| (u, 0, t, b)).or_else(|| self.images.css_queue.pop_front().map(|(i, u, t, b)| (u, i, t, b))) else { break };
             let used = self.images.used.clone();
             let client = match &mut self.source {
                 Source::Session(s) => s.resource_client(),
@@ -452,21 +461,30 @@ impl Page {
                 load(c, &url, blob.as_deref(), &used, doc.as_deref().and_then(|d| crate::browser_doc_url::doc_url(d).ok()).as_ref())
             });
             if id == 0 {
-                self.images.jobs.push((nodes, task, shown, now));
+                self.images.jobs.push((task, shown, now));
             } else {
                 self.images.css_jobs.push((id, task, shown, now));
             }
         }
         let (mut arrived, mut finished) = (false, first);
+        let mut ended: Vec<(Vec<NodeId>, Option<Bitmap>)> = Vec::new();
         let mut k = 0;
         while k < self.images.jobs.len() {
-            if !self.images.jobs[k].1.done() {
+            if !self.images.jobs[k].0.done() {
                 k += 1;
                 continue;
             }
-            let (nodes, task, ..) = self.images.jobs.swap_remove(k);
-            finished = true;
+            let (task, url, _) = self.images.jobs.swap_remove(k);
+            let nodes = self.images.by_url.remove(&url).unwrap_or_default();
             let bitmap = task.wait().flatten();
+            if let Some((w, h, px)) = &bitmap {
+                self.images.ready.insert(url, (*w, *h, px.weak()));
+            }
+            ended.push((nodes, bitmap));
+        }
+        ended.extend(std::mem::take(&mut self.images.now).into_iter().map(|(n, bitmap)| (vec![n], Some(bitmap))));
+        for (nodes, bitmap) in ended {
+            finished = true;
             if let Some(b) = self.source.browser() {
                 let doc = b.document();
                 let mut imgs = Vec::with_capacity(nodes.len());
@@ -581,7 +599,7 @@ mod tests {
     #[test]
     fn an_svg_picture_has_its_size_and_no_raster_until_its_pixels_are_read() {
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"12\"><rect width=\"12\" height=\"12\" fill=\"#f00\"/></svg>";
-        let (w, h, px) = load(&mut Client::new(), &format!("data:image/svg+xml,{svg}"), None, &Arc::default(), None).expect("a picture");
+        let (w, h, px) = load(&mut Client::new(), &format!("data:image/svg+xml,{svg}"), None, &Arc::new(AtomicUsize::new(0)), None).expect("a picture");
         assert_eq!((w, h, px.is_ready()), (24, 12, false));
         let all = px.shared();
         assert_eq!((all.len(), all[5 * 24 + 3], all[5 * 24 + 20] >> 24, px.is_ready()), (288, 0xffff_0000, 0, true));
@@ -590,6 +608,6 @@ mod tests {
         assert!(load(&mut Client::new(), &format!("data:image/svg+xml,{svg}"), None, &used, None).is_some());
         assert_eq!(used.load(Ordering::Relaxed), BUDGET - 8);
         // A file that is not an SVG picture fails at once, as it did when the raster was made at the load.
-        assert!(load(&mut Client::new(), "data:image/svg+xml,<svg width=\"5000\" height=\"5\"></svg>", None, &Arc::default(), None).is_none());
+        assert!(load(&mut Client::new(), "data:image/svg+xml,<svg width=\"5000\" height=\"5\"></svg>", None, &Arc::new(AtomicUsize::new(0)), None).is_none());
     }
 }

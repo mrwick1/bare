@@ -1282,6 +1282,8 @@ impl Session {
                     let started = match Browser::<New>::make(dom, bl, ev, hp) {
                         Ok(mut b) => {
                             b.dom.popup.allowed.set(popup_allowed);
+                            // The page of a session loads faces: a script can ask for one before the first tick of the loader.
+                            b.font_link().attached.set(true);
                             if let Some(opener) = self.popup_opener.take() {
                                 b.dom.popup.attach(opener, &url);
                             }
