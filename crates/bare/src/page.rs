@@ -651,6 +651,16 @@ impl Page {
         }
     }
 
+    /// `wait_load` for a call of an agent. A document gets `limit` of waiting in all, counted from the time it came in, and not `limit` for each
+    /// call: a frame that never answers holds `load` for good, and each call waited the whole `limit` again. A document on its way gets all of `limit`.
+    pub fn wait_load_call(&mut self, limit: Duration) -> Result<(), String> {
+        let age = match &self.source {
+            Source::Session(s) if s.loading().is_none() => s.document_age().unwrap_or_default(),
+            _ => Duration::ZERO,
+        };
+        self.wait_load(limit.saturating_sub(age))
+    }
+
     /// Is a document on its way, or in but not shown yet? A live session loads it in the ticks after `open` and `navigate`.
     pub fn loading(&self) -> bool {
         matches!(&self.source, Source::Session(s) if s.loading().is_some())
