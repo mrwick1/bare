@@ -977,7 +977,7 @@ impl RuleSet {
                 return false;
             }
             // The state of a form element that is not below the ancestors of the change can move too (a `fieldset` above, the radio group).
-            if sc.has_user & crate::selector::USES_FORM != 0 {
+            if sc.has_user & (crate::selector::USES_FORM | crate::selector::USES_DISABLED) != 0 {
                 match mark {
                     Mark::Attr { el, name, .. } if matches!(form_reach(doc, el, doc.atom_str(name)), None | Some(Scope::Subtree)) => return !Self::connected(doc, el),
                     Mark::Ui { el } if radio(doc, el) => return !Self::connected(doc, el),
@@ -4813,9 +4813,9 @@ mod tests {
             let mut rules = RuleSet::new(VIEW);
             rules.add(&mut doc, UA_CSS, Origin::UserAgent);
             rules.add(&mut doc, sheet, Origin::Author);
-            // The built-in sheet reads the focus for its focus ring.
-            use crate::selector::{USES_FOCUS, USES_HOVER};
-            assert_eq!(rules.user_flags(), USES_FOCUS | if sheet.contains(":hover") { USES_HOVER } else { 0 });
+            // The built-in sheet reads the focus for its focus ring, and `:disabled` for the controls. It does not read the form state.
+            use crate::selector::{USES_DISABLED, USES_FOCUS, USES_HOVER};
+            assert_eq!(rules.user_flags(), USES_FOCUS | USES_DISABLED | if sheet.contains(":hover") { USES_HOVER } else { 0 });
             before.change(&rules.compute(&doc))
         };
         assert_eq!(change("#a:hover { color: red }", "b"), Change::Same);

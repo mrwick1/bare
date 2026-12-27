@@ -19,6 +19,8 @@ Form controls on docs.python.org and other pages did not look as in Chrome.
 - `Builder::arrow` draws the "v" as Skia strokes it: 8 by 4 px, 2 px wide, flat ends. It is at the left for text from right to left.
 - `controls::select_line` is the line height of a select.
 - `larger` and `smaller` use 64 bits.
+- `USES_DISABLED` is the flag of a rule with `:disabled` or `:enabled`. These read only attributes, so a click in a check box still keeps the
+  layout, although `ua.css` has such rules now.
 
 ## Result
 
