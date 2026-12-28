@@ -31,7 +31,7 @@ mod refs;
 mod uses;
 
 use crate::analytic::Seg;
-use crate::display::argb;
+use crate::display::ink;
 pub use curves::How;
 pub(crate) use curves::{head, round_box, round_shape, segs};
 pub(crate) use look::{id_of, id_of_number, order_of};
@@ -70,9 +70,20 @@ enum Ink {
     Server(u32),
 }
 
+/// `shape-rendering: crispEdges` of an upright box: its sides go to whole pixels. (A gap: other shapes keep their soft edges.)
+fn crisp(on: &On<'_>, node: NodeId, (mut segs, how): (Vec<Seg>, How)) -> (Vec<Seg>, How) {
+    if how == How::Box {
+        let v = on.nearest(node, "shape-rendering", Property::ShapeRendering);
+        if v.is_some_and(|v| ["crispedges", "optimizespeed"].iter().any(|w| v.word().eq_ignore_ascii_case(w))) {
+            segs[0].each(|p| *p = ((p.0 + 0.5).floor(), (p.1 + 0.5).floor()));
+        }
+    }
+    (segs, how)
+}
+
 fn paint_of(style: &ComputedStyle) -> Paint {
     let one = |p| match style.get(p) {
-        Value::Color(c) if c.a > 0 => Some(Ink::Color(argb(c))),
+        Value::Color(c) if c.a > 0 => Some(Ink::Color(ink(c))),
         Value::Number(id) => Some(Ink::Server(id as u32)),
         _ => None,
     };
@@ -454,7 +465,7 @@ fn inside(on: &On<'_>, child: NodeId, (style, name): (&ComputedStyle, &str), map
     for part in order {
         match (part, fill, stroke) {
             (0, Some(_), _) if plain => letters(out),
-            (0, Some(Ink::Color(c)), _) if let Some(path) = &path => curved(out, c, of("fill-opacity", Property::FillOpacity), curves::fill(path, name, map, rule)),
+            (0, Some(Ink::Color(c)), _) if let Some(path) = &path => curved(out, c, of("fill-opacity", Property::FillOpacity), crisp(on, child, curves::fill(path, name, map, rule))),
             (1, _, Some(Ink::Color(c))) if let Some(path) = &path => curved(out, c, of("stroke-opacity", Property::StrokeOpacity), curves::line(path, name, map, &Stroke::of(on, child, 1.0))),
             (0, Some(Ink::Server(id)), _) if let Some(path) = &path && shaded(out, id, of("fill-opacity", Property::FillOpacity), curves::fill(path, name, map, rule)) => {}
             (1, _, Some(Ink::Server(id))) if let Some(path) = &path && shaded(out, id, of("stroke-opacity", Property::StrokeOpacity), curves::line(path, name, map, &Stroke::of(on, child, 1.0))) => {}

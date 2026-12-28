@@ -466,6 +466,7 @@ impl Snap {
 }
 
 fn color_text(c: bare_css::color::Color) -> String {
+    let c = bare_css::wide::plain(c);
     if c.a == 255 { format!("rgb({}, {}, {})", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)) }
 }
 
@@ -517,7 +518,7 @@ fn gradient_text(g: &bare_css::gradient::Gradient, current: bare_css::color::Col
             return place.unwrap_or_default();
         }
         let c = s.color.unwrap_or(current);
-        let color = if c.a == 255 { format!("rgb({}, {}, {})", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)) };
+        let color = color_text(c);
         place.map_or(color.clone(), |p| format!("{color} {p}"))
     });
     let head = match g.mix {
@@ -536,7 +537,7 @@ fn shadows_text(list: &[bare_css::grid::Shadow], current: bare_css::color::Color
     };
     let text = |s: &bare_css::grid::Shadow| {
         let c = s.color.unwrap_or(current);
-        let color = if c.a == 255 { format!("rgb({}, {}, {})", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)) };
+        let color = color_text(c);
         format!("{color} {} {} {} {}{}", len(s.x), len(s.y), len(s.blur), len(s.spread), if s.inset { " inset" } else { "" })
     };
     list.iter().map(text).collect::<Vec<_>>().join(", ")

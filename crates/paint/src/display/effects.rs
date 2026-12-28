@@ -124,7 +124,7 @@ pub(super) fn ops(styles: &Styles, style: &ComputedStyle, v: Value) -> Vec<Op> {
 /// The color in a list of atoms, or the color of the element.
 pub(super) fn ink_of(list: &[Atom], style: &ComputedStyle) -> u32 {
     let c = list.iter().find_map(|a| if let Atom::Color(c) = a { *c } else { None });
-    argb(c.unwrap_or(style.color(Property::TextColor)))
+    ink(c.unwrap_or(style.color(Property::TextColor)))
 }
 
 pub(super) fn blend(style: &ComputedStyle) -> Keyword {

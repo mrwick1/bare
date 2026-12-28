@@ -3657,8 +3657,10 @@ impl Change {
 /// A computed value as text.
 fn show(v: Value, calcs: &[[f32; 2]], grids: &[Grid]) -> String {
     match v {
-        Value::Color(c) if c.a == 255 => format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b),
-        Value::Color(c) => format!("#{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a),
+        Value::Color(c) => {
+            let Color { r, g, b, a } = crate::wide::plain(c);
+            if a == 255 { format!("#{r:02x}{g:02x}{b:02x}") } else { format!("#{r:02x}{g:02x}{b:02x}{a:02x}") }
+        }
         Value::Length(Length::Px(x)) => format!("{x}px"),
         Value::Length(Length::Percent(x)) => format!("{x}%"),
         Value::Length(Length::Calc(i)) if calcs[i as usize][0].is_nan() => calc::flat_text(calcs, i as usize),

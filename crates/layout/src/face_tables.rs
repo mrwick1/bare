@@ -211,12 +211,12 @@ impl FaceTables {
         forb.sort_unstable();
         forb.dedup();
         let starts = set.iter().map(|&(_, g)| forb.binary_search_by(|f| f[0].cmp(&g.0)).is_ok()).collect();
-        // An em stays below 2^15 parts, so the kerning of a pair fits an `i16`.
+        // An em has 2^16 parts at most, so the kerning of a pair (half an em) fits an `i16`.
         let moved = variable && picture_adv.is_none() && font.normalized_coords().iter().any(|c| c.to_bits() != 0);
         // A font of pictures counts in 1/16 of a pixel of them, so that their advance is whole.
         let (upem, space_adv, fine) = match picture_adv {
             Some((w, em)) => (em, w as i32, 16),
-            None => (upem, space_adv, if moved { (32768 / upem as i32).clamp(1, 16) } else { 1 }),
+            None => (upem, space_adv, if moved { (65536 / upem as i32).clamp(1, 64) } else { 1 }),
         };
         let mut t = FaceTables {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),

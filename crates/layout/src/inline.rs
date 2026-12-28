@@ -545,7 +545,8 @@ fn inline_box(cx: &Cx, node: NodeId, width: f32) -> Inline {
     let edges = (border.left + padding.left, border.right + padding.right);
     let m = Metrics::of(style);
     let line_height = m.line_height(style);
-    let paint = style.color(Property::BackgroundColor).a != 0 || border.horizontal() + border.vertical() != 0.0 || style.has(groups::BOX) && decorated(style);
+    let paint = style.color(Property::BackgroundColor).a != 0 || border.horizontal() + border.vertical() != 0.0 || matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0)
+        || style.has(groups::BOX) && decorated(style);
     let parent = cx.tree.box_parent(node).expect("an inline box has a parent");
     let parent_style = cx.tree.style(parent);
     let parent_metrics = Metrics::of(parent_style);
@@ -555,7 +556,7 @@ fn inline_box(cx: &Cx, node: NodeId, width: f32) -> Inline {
     let positioned = cx.tree.position(node) != Keyword::Static;
     // A box with `vertical-align` moves its content: it stays in the line.
     let raised = !matches!(style.get(Property::VerticalAlign), Value::Keyword(Keyword::Baseline));
-    let culled = !paint && flat && same_font && !positioned && !raised && !cx.uncull && !matches!(style.get(Property::Opacity), Value::Number(o) if o < 1.0);
+    let culled = !paint && flat && same_font && !positioned && !raised && !cx.uncull;
     // A culled box has no use for the numbers.
     let (above, below) = if culled { (0.0, 0.0) } else { reach_of(&m, line_height) };
     Inline { margins, edges, above, below, paint, positioned, raised, culled }

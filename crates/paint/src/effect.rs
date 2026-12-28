@@ -135,7 +135,7 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
             if let Some((at, n, how)) = path {
                 let kept = canvas.cover_path(&list.segs[at as usize..(at + n) as usize], how, off, s, seen, true);
                 let path = kept.map_or((IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, Vec::new()), |c| (c.r, c.all()));
-                canvas.cut = Some(Box::new(crate::canvas::Cut { path: Some(path), corners: Vec::new() }));
+                canvas.cut = Some(Box::new(crate::canvas::Cut { path: Some(path), ..Default::default() }));
                 cut.iter().for_each(|c| soften(&mut canvas.soft, &c.0));
             }
             st.clips.push(seen);

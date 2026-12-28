@@ -484,7 +484,9 @@ pub fn ascii_width(face: Face, text: &[u8]) -> Units {
 
 /// `letter-spacing` and `word-spacing` of a style, in pixels. `spaced`: `Styles::spaced`, false for most pages.
 pub fn spacing(spaced: bool, style: &ComputedStyle) -> (f32, f32) {
-    if spaced { (style.px(Property::LetterSpacing), style.px(Property::WordSpacing)) } else { (0.0, 0.0) }
+    // Chrome cuts both to 1/65536 of a pixel (`TextRunLayoutUnit`).
+    let cut = |p| (style.px(p) * 65536.0).trunc() / 65536.0;
+    if spaced { (cut(Property::LetterSpacing), cut(Property::WordSpacing)) } else { (0.0, 0.0) }
 }
 
 /// The distance between two tab stops, in pixels (`tab-size`: 8 spaces, or a length).

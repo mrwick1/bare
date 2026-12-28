@@ -59,6 +59,8 @@ mod stroke;
 #[cfg(test)]
 mod raster2d_tests;
 pub mod svg;
+mod oklab;
+mod wide;
 
 use bare_css::cascade::Styles;
 use bare_html::dom::Document;
@@ -208,7 +210,7 @@ fn at_corner(st: &mut State, canvas: &mut Canvas, item: Item, off: (i32, i32), c
     }
     let corners = st.rounds[open..].iter().flat_map(|(r, sh, ..)| sh.corners(*r).map(move |c| ((c, *r), sh))).filter(|((c, _), _)| !c.is_empty());
     let corners = corners.map(|(c, sh)| (c.0, canvas.cover_shape(sh, None, c, round::Onto::Clip))).collect();
-    canvas.cut = Some(Box::new(canvas::Cut { path: None, corners }));
+    canvas.cut = Some(Box::new(canvas::Cut { corners, ..Default::default() }));
     items(st, canvas, &[item], off);
     canvas.cut = None;
     for (r, sh, from, _) in &st.rounds[open..] {
@@ -425,11 +427,21 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
     let (bounds, base) = (canvas.bounds(), st.rounds.len());
     let mut spacing = (0.0, 0.0);
     let mut each = items.iter();
+    let wide = bare_css::wide::any();
     if SLID {
         canvas.by = st.slide;
     }
     while let Some(&item) = each.next() {
         let clip = *st.clips.last().expect("the first clip is the canvas");
+        if !SLID && st.rounds.len() > base && at_corner(st, canvas, item, off, clip, base) {
+            continue;
+        }
+        let item = if wide {
+            let Some(item) = wide::draw(st, canvas, item, off, clip) else { continue };
+            item
+        } else {
+            item
+        };
         let item = if SLID {
             let Some(item) = slide::draw(st, canvas, item, each.as_slice().first(), off, clip) else { continue };
             item
@@ -441,9 +453,6 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             let r = dev(r, s);
             IRect { x0: r.x0 + tx, y0: r.y0 + ty, x1: r.x1 + tx, y1: r.y1 + ty }
         };
-        if !SLID && st.rounds.len() > base && at_corner(st, canvas, item, off, clip, base) {
-            continue;
-        }
         let shape = |k: u32| moved(&dev_shape(&list.shapes[k as usize], s), off);
         match item {
             Item::Rect { r, color } => canvas.fill(at(r).intersect(clip), color),
@@ -566,6 +575,11 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 let sp = std::mem::take(&mut spacing);
                 text(canvas, &mut *st.glyphs, clip, x * s + tx as f32, px(baseline, s) + ty, size * s, color, face, (sp.0 * s, sp.1 * s), &list.text[from as usize..(from + len) as usize]);
                 st.glyphs.lean(false);
+                if wide && canvas.cut.as_ref().is_some_and(|c| c.wide.is_some()) {
+                    // A cut that has the color only is for this text.
+                    canvas.cut = canvas.cut.take().filter(|c| c.path.is_some() || !c.corners.is_empty());
+                    canvas.cut.iter_mut().for_each(|c| c.wide = None);
+                }
             }
             Item::PushScroll(node) => {
                 st.offsets.push(off);

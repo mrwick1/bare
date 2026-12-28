@@ -90,7 +90,7 @@ impl<'a> On<'a> {
 
     fn ink(&self, v: Value) -> Option<Ink> {
         match v {
-            Value::Color(c) if c.a > 0 => Some(Ink::Color(crate::display::argb(c))),
+            Value::Color(c) if c.a > 0 => Some(Ink::Color(crate::display::ink(c))),
             Value::Number(id) => Some(Ink::Server(id as u32)),
             _ => None,
         }

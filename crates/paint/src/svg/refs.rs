@@ -61,7 +61,7 @@ impl<'a> On<'a> {
         for s in chain.iter().find(|&&n| self.kids(n).next().is_some()).into_iter().flat_map(|&n| self.kids(n)).filter(|&s| self.doc.element_name(s) == "stop") {
             let at = attr(self.doc, s, "offset").and_then(super::alpha).unwrap_or(0.0).max(stops.last().map_or(0.0, |l| l.0));
             let color = match self.own(s, "stop-color", Property::StopColor) {
-                Some(super::look::Given::Css(Value::Color(c))) => crate::display::argb(c),
+                Some(super::look::Given::Css(Value::Color(c))) => crate::display::ink(c),
                 Some(super::look::Given::Text(t)) => color(t).unwrap_or(0xff00_0000),
                 _ => 0xff00_0000,
             };
@@ -308,7 +308,7 @@ fn color(text: &str) -> Option<u32> {
     let mut out = Vec::new();
     bare_css::values::parse_declaration("fill", text, false, &mut Default::default(), &mut out);
     match out.first()?.value {
-        Value::Color(c) => Some(crate::display::argb(c)),
+        Value::Color(c) => Some(crate::display::ink(c)),
         _ => None,
     }
 }

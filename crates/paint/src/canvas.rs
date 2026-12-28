@@ -155,6 +155,8 @@ pub(crate) struct Cut {
     pub path: Option<(IRect, Vec<u8>)>,
     /// The coverage of the round clips in the boxes of their corners.
     pub corners: Vec<(IRect, Vec<u8>)>,
+    /// The color of the letters when it is out of sRGB (`wide.rs`).
+    pub wide: Option<crate::wide::Pen>,
 }
 
 /// The memory of a canvas: its own buffer (a capture, a headless page), or a buffer of the window that paint draws into directly.
@@ -752,13 +754,24 @@ impl<'a> Canvas<'a> {
         let far = |a: usize, b: usize| q[a].max(q[b]).ceil() as i32;
         // Four points: the side is a flat one (`straight`), drawn through the clip.
         let flat = p[12].1 == 4.0;
-        let r = match p[12].0 as i32 {
+        let r = match p[12].0 as i32 % 4 {
             _ if flat => IRect { x0: p[0].0.min(p[1].0) as i32, y0: p[0].1.min(p[3].1) as i32, x1: p[2].0.max(p[3].0) as i32, y1: p[1].1.max(p[2].1) as i32 },
             0 => IRect { y1: n.y0 + far(1, 3), ..o },
             1 => IRect { x0: n.x1 - far(2, 4), ..o },
             2 => IRect { y0: n.y1 - far(5, 7), ..o },
             _ => IRect { x1: n.x0 + far(0, 6), ..o },
         };
+        let mut r = r;
+        // The top side has the corners of the sides in one color, then the bottom side.
+        if !flat && p[12].0 >= 4.0 {
+            let i = p[12].0 as i32 - 4;
+            if i != 0 && n.y0 > o.y0 {
+                r.y0 = r.y0.max(n.y0 + far(1, 3));
+            }
+            if i % 2 == 1 && n.y1 < o.y1 {
+                r.y1 = r.y1.min(n.y1 - far(5, 7));
+            }
+        }
         let vis = reach(r.intersect(o), self.by).intersect(clip).intersect(self.bounds());
         if vis.is_empty() || color >> 24 == 0 {
             return;
@@ -1326,12 +1339,13 @@ impl<'a> Canvas<'a> {
         let (x0, y0) = (x, y);
         if self.cut.is_some() {
             std::hint::cold_path();
+            let wide = self.cut.as_ref().and_then(|c| c.wide);
             for (row, y) in (r.y0..r.y1).map(|y| ((y - y0) as usize * w, y)) {
                 for x in r.x0..r.x1 {
                     let cov = self.kept(x, y, mask[row + (x - x0) as usize]);
                     if cov > 0 {
                         let p = &mut self.pixels[y as usize * stride + x as usize];
-                        *p = cover(color, *p, u32::from(cov));
+                        *p = wide.map_or_else(|| cover(color, *p, u32::from(cov)), |w| w.mix(*p, u32::from(cov)));
                     }
                 }
             }

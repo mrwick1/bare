@@ -63,3 +63,9 @@ fn the_tables_give_the_sum_that_the_shaper_gives() {
     }
     assert!(told * 3 > lines, "{told} of {lines} lines come from the tables");
 }
+
+#[test]
+fn a_long_run_at_a_rounded_scale() {
+    assert_eq!(width("font-size: 13.5px", &"m".repeat(100)), 1110.40625);
+    assert_eq!(width("font-size: 13.5px; letter-spacing: -.35px", &"m".repeat(12)), 129.0625);
+}

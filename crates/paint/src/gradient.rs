@@ -4,9 +4,10 @@
 use crate::canvas::{Canvas, IRect, Shape, tint_one};
 use bare_css::calc::Linear;
 use bare_css::color::Color;
+use crate::oklab::Space;
 use bare_css::gradient::{Form, Gradient as Css, Mix, Stop};
 
-/// One place of the ramp: `t`, the color there (r, g, b and alpha of 0 to 1, the colors times the alpha), and the same color as `0xAARRGGBB`.
+/// One place of the ramp: `t`, the color there (r, g, b and alpha of 0 to 1, the colors times the alpha, or the numbers of `Paint::space`), and the same color as `0xAARRGGBB`.
 #[derive(Debug, Clone, Copy)]
 pub struct Entry {
     pos: f32,
@@ -50,6 +51,8 @@ pub struct Paint {
     /// The number of gaps when all are the same size, or 0.
     gaps: f32,
     opaque: bool,
+    /// Where the colors mix, when each pixel goes from there to sRGB.
+    space: Option<Space>,
 }
 
 impl Paint {
@@ -121,6 +124,7 @@ impl Paint {
             period: (server.repeat && last > first).then_some((0.0, 1.0)),
             gaps: 0.0,
             opaque: server.stops.iter().all(|s| s.2 >= 1.0),
+            space: None,
         }
     }
 }
@@ -166,7 +170,7 @@ fn unit_line(a: (f32, f32), b: (f32, f32)) -> Field {
 
 /// `a * b + c` with one rounding, as the processor does it for Skia. `WIDE`: the processor has it. The product of two `f32` is exact in `f64`.
 #[inline(always)]
-fn mad<const WIDE: bool>(a: f32, b: f32, c: f32) -> f32 {
+pub(crate) fn mad<const WIDE: bool>(a: f32, b: f32, c: f32) -> f32 {
     if WIDE { a.mul_add(b, c) } else { (f64::from(a) * f64::from(b) + f64::from(c)) as f32 }
 }
 
@@ -264,7 +268,7 @@ fn exp2(x: f32) -> f32 {
 }
 
 fn pre(c: Color) -> [f32; 4] {
-    let [r, g, b, a] = [c.r, c.g, c.b, c.a].map(|v| f32::from(v) / 255.0);
+    let [r, g, b, a] = bare_css::wide::find(c).map_or_else(|| [c.r, c.g, c.b, c.a].map(|v| f32::from(v) / 255.0), |w| w.fine);
     [r * a, g * a, b * a, a]
 }
 
@@ -344,6 +348,9 @@ fn resolve(stops: &[Stop], space: Option<Mix>, length: f32, current: Color, out:
             }
         }
     }
+    if let Some(space) = space.and_then(Space::of) {
+        return to_space(space, out, start);
+    }
     if let Some(space) = space {
         // Between two stops the colors are on a curve in sRGB. Short lines of a few pixels each stay on it.
         let color = |e: &Entry| {
@@ -365,6 +372,43 @@ fn resolve(stops: &[Stop], space: Option<Mix>, length: f32, current: Color, out:
     }
     for e in &mut out[start..] {
         e.packed = pack(e.pre);
+    }
+}
+
+/// Turn the colors of the entries from `start` on into the numbers of `space`.
+fn to_space(space: Space, out: &mut Vec<Entry>, start: usize) {
+    let list = out.split_off(start);
+    let mut colors: Vec<_> = list
+        .iter()
+        .map(|e| {
+            let [r, g, b, a] = e.pre;
+            let c = if a > 0.0 { [r / a, g / a, b / a, a] } else { [0.0; 4] };
+            let bytes = c[..3].iter().all(|v| (v * 255.0 - (v * 255.0).round()).abs() < 1e-3);
+            space.from_srgb(if bytes { bare_css::wide::there_and_back(c) } else { c })
+        })
+        .collect();
+    let hues: Vec<f32> = colors.iter().map(|c| c.0[0]).collect();
+    let mut last = None;
+    let mut add = |e: &Entry, mut c: [f32; 4], hue: f32| {
+        if space == Space::Oklch {
+            // The shorter way around: the hues go on past 360.
+            let near = last.map_or(hue, |l: f32| hue - ((hue - l) / 360.0).round() * 360.0);
+            (c[0], last) = (near, Some(near));
+        }
+        out.push(Entry { pos: e.pos, pre: space.times_alpha(c), packed: pack(e.pre) });
+    };
+    for (i, (e, (c, has_hue))) in list.iter().zip(&mut colors).enumerate() {
+        if *has_hue {
+            add(e, *c, hues[i]);
+            continue;
+        }
+        // A gray has no hue: it takes the one of the stop before it, and then the one of the stop after it.
+        if i > 0 {
+            add(e, *c, hues[i - 1]);
+        }
+        if i + 1 < list.len() {
+            add(e, *c, hues[i + 1]);
+        }
     }
 }
 
@@ -444,7 +488,7 @@ impl Paint {
             list.iter_mut().zip(0..).for_each(|(e, i)| e.pos = i as f32 / gaps);
         }
         let opaque = list.iter().all(|e| e.packed >> 24 == 255);
-        Paint { tile, origin, repeat, ends: (255, 255), shape: u32::MAX, tiled: false, path: None, field, ramp: (start as u32, ramp.len() as u32), period, gaps, opaque }
+        Paint { tile, origin, repeat, ends: (255, 255), shape: u32::MAX, tiled: false, path: None, field, ramp: (start as u32, ramp.len() as u32), period, gaps, opaque, space: css.mix.and_then(Space::of) }
     }
 }
 
@@ -476,8 +520,8 @@ fn radii(circle: bool, size: bare_css::gradient::Size, (cx, cy): (f32, f32), (w,
 
 /// The color at `t`. `k` is the entry of the last read: the next place is nearly always in the same segment.
 #[inline]
-fn color_at(ramp: &[Entry], period: Option<(f32, f32)>, mut t: f32, k: &mut usize) -> u32 {
-    if let Some((first, size)) = period {
+fn color_at(ramp: &[Entry], g: &Paint, mut t: f32, k: &mut usize) -> u32 {
+    if let Some((first, size)) = g.period {
         t = first + frac((t - first) / size) * size;
     }
     if t < ramp[*k].pos || ramp.get(*k + 1).is_some_and(|e| t >= e.pos) {
@@ -486,7 +530,10 @@ fn color_at(ramp: &[Entry], period: Option<(f32, f32)>, mut t: f32, k: &mut usiz
     }
     let a = &ramp[*k];
     match ramp.get(*k + 1) {
-        Some(b) if t > a.pos && a.packed != b.packed => pack(mix(a.pre, b.pre, (t - a.pos) / (b.pos - a.pos))),
+        Some(b) if t > a.pos && a.packed != b.packed => {
+            let c = mix(a.pre, b.pre, (t - a.pos) / (b.pos - a.pos));
+            pack(g.space.map_or(c, |s| s.to_srgb::<false, 1>(c.map(|v| [v])).map(|v| v[0].max(0.0))))
+        }
         _ => a.packed,
     }
 }
@@ -508,7 +555,7 @@ pub(crate) fn raster(css: &Css, size: (u32, u32), current: Color) -> Vec<u32> {
     for y in 0..size.1 {
         for x in 0..size.0 {
             let t = place::<false, 1>(kind, &m, x as f32 + 0.5, 1.0, y as f32 + 0.5)[0];
-            out.push(color_at(&ramp, g.period, t, &mut k));
+            out.push(color_at(&ramp, &g, t, &mut k));
         }
     }
     out
@@ -640,13 +687,13 @@ fn part_of(p: u32, c: usize) -> f32 {
 }
 
 /// `cov` of the color `s`, over the pixel `under`: a pixel on the edge of a shape.
-fn rim(s: [f32; 4], under: u32, cov: u8) -> u32 {
+pub(crate) fn rim(s: [f32; 4], under: u32, cov: u8) -> u32 {
     let cov = f32::from(cov) * (1.0 / 255.0);
     (0..4).fold(0, |out, c| {
         let u = part_of(under, c);
         // Skia has two ways: it blends with the coverage last when the color has no alpha.
         let v = if s[3] == 1.0 { fma(s[c] - u, cov, u) } else { fma(u, 1.0 - s[3] * cov, s[c] * cov) };
-        out | whole(v) << [16, 8, 0, 24][c]
+        out | whole(v.clamp(0.0, 1.0)) << [16, 8, 0, 24][c]
     })
 }
 
@@ -677,6 +724,7 @@ enum Way {
 struct Line<'a> {
     kind: Kind,
     way: Way,
+    space: Option<Space>,
     step: f32,
     y: f32,
     dither: &'a [f32; 8],
@@ -686,6 +734,9 @@ struct Line<'a> {
 #[inline(always)]
 fn colors<const WIDE: bool, const N: usize>(walk: &mut Walk, run: &Run, line: Line, i: usize) -> [[f32; N]; 4] {
     let mut p = walk.at::<WIDE, N>(place::<WIDE, N>(line.kind, &run.m, run.x + i as f32 * line.step, line.step, line.y));
+    if let Some(space) = line.space {
+        p = space.to_srgb::<WIDE, N>(p);
+    }
     let a = p[3];
     for p in &mut p[..3] {
         *p = std::array::from_fn(|k| within(mad::<WIDE>(line.dither[(run.column + i + k) & 7], 1.0 / 255.0, p[k]), a[k]));
@@ -833,7 +884,7 @@ impl Canvas<'_> {
                 runs.iter_mut().for_each(|r| r.m = g.field.numbers((r.tile as f32, tile as f32)));
             }
             let dither = &DITHER[pattern(y, off.1, (nest.y, nest.from.1), g.origin.1, g.tile.1)];
-            let line = Line { kind: g.field.kind(), way, step: xs.step, y: at, dither };
+            let line = Line { kind: g.field.kind(), way, space: g.space, step: xs.step, y: at, dither };
             let under = &self.pixels[y as usize * stride + vis.x0 as usize..][..row.len()];
             for run in &runs {
                 let part = (run.from - vis.x0) as usize..(run.to - vis.x0) as usize;

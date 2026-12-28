@@ -110,6 +110,7 @@ fn read(text: &str, depth: usize) -> Option<Vec<Part>> {
 }
 
 fn rgb(c: Color) -> Part {
+    let c = crate::wide::plain(c);
     Part::Rgb([c.r, c.g, c.b, c.a].map(f64::from))
 }
 
