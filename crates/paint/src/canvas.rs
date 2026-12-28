@@ -143,9 +143,18 @@ pub struct Canvas<'a> {
     /// Where the edges of the clips that are open cut a pixel in part. Skia has another way to fill a small shape in a raster tile with such an edge.
     pub(crate) soft: Vec<IRect>,
     /// How much of each pixel in a box the open clips keep. Only for shapes in a clip: Skia takes it times the coverage of each shape.
-    pub(crate) cut: Option<Box<(IRect, Vec<u8>)>>,
+    pub(crate) cut: Option<Box<Cut>>,
     /// The clip of the picture whose items are drawn now, also where it goes on past the canvas.
     pub(crate) far: IRect,
+}
+
+/// The clips of `Canvas::cut`.
+#[derive(Clone, Default)]
+pub(crate) struct Cut {
+    /// The coverage of a path in a box. Nothing shows out of the box.
+    pub path: Option<(IRect, Vec<u8>)>,
+    /// The coverage of the round clips in the boxes of their corners.
+    pub corners: Vec<(IRect, Vec<u8>)>,
 }
 
 /// The memory of a canvas: its own buffer (a capture, a headless page), or a buffer of the window that paint draws into directly.
@@ -420,8 +429,9 @@ fn moved((segs, start): (&[Seg], (f64, f64))) -> impl Fn(&mut Vec<Seg>, (i32, i3
 }
 
 /// The coverage of an outline, a fill or a thin line, for each raster tile, for `Canvas::fill_curves`. `outline` gives it, moved by whole pixels, and its `analytic::points`. `all`: the pixels of the canvas.
+/// `seen`: only the tiles with a pixel of this box are drawn. A box that is smaller than `clip` changes no pixel in it.
 #[allow(clippy::too_many_arguments)]
-fn curves(outline: &dyn Fn(&mut Vec<Seg>, (i32, i32)) -> usize, r: IRect, ((tx, ty), nest): ((i32, i32), Nest), how: How, clip: IRect, (all, far, into): (IRect, IRect, Onto), put: Put<'_>) {
+fn curves(outline: &dyn Fn(&mut Vec<Seg>, (i32, i32)) -> usize, r: IRect, ((tx, ty), nest): ((i32, i32), Nest), how: How, clip: IRect, (seen, all, far, into): (IRect, IRect, IRect, Onto), put: Put<'_>) {
     let (evenodd, convex) = if let How::Fill { evenodd, convex, .. } = how { (evenodd, convex) } else { (false, false) };
     let thin = matches!(how, How::Thin { .. });
     // Where the page starts.
@@ -439,7 +449,7 @@ fn curves(outline: &dyn Fn(&mut Vec<Seg>, (i32, i32)) -> usize, r: IRect, ((tx, 
         }
         None => (small, (r.y1 - zero.1).min(y.1).saturating_sub((r.y0 - zero.1).max(y.0)).max(0) as usize),
     };
-    let vis = r.intersect(clip).intersect(all);
+    let vis = r.intersect(clip).intersect(all).intersect(seen);
     let clip = opened(clip, all, far);
     let mut whole = None;
     let mut own: Vec<Seg> = Vec::new();
@@ -632,6 +642,15 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Does the edge of a raster tile or of `clip` cut a curve of `s`? Skia knows only the edges that are inside: it cuts a curve at the clip, and what goes out at a side
+    /// is straight there. So the mask is not the one of the whole shape.
+    pub(crate) fn cuts(&self, s: &Shape, clip: IRect) -> bool {
+        let (r, q) = (reach(s.r, self.by), s.rad.map(|v| v.ceil() as i32));
+        let c = opened(clip, self.bounds(), self.far);
+        let row = |y: i32| r.y0 < y && y < r.y0 + q[1].max(q[3]) || r.y1 - q[5].max(q[7]) < y && y < r.y1;
+        !s.is_square() && (r.x0 < c.x0 || r.x1 > c.x1 || row(c.y0) || row(c.y1)) || crate::round::is_cut(s, self.by, self.nest)
+    }
+
     /// Fill a shape with round corners with `color`, inside `clip`. The rows between the corners are plain `fill`s.
     pub fn fill_shape(&mut self, s: &Shape, color: u32, clip: IRect) {
         let vis = reach(s.r, self.by).intersect(clip).intersect(self.bounds());
@@ -641,7 +660,7 @@ impl<'a> Canvas<'a> {
         if s.is_square() && self.by == (0.0, 0.0) {
             return self.fill(vis, color);
         }
-        if crate::round::is_cut(s, self.by, self.nest) {
+        if self.cuts(s, clip) {
             let at = self.by;
             let outline = |out: &mut Vec<Seg>, by: (i32, i32)| crate::round::placed_outline(out, s, (at.0 + by.0 as f32, at.1 + by.1 as f32));
             return self.fill_curves(&outline, reach(s.r, at), (0, 0), How::Fill { evenodd: false, convex: true, hull: false }, color, clip);
@@ -657,7 +676,7 @@ impl<'a> Canvas<'a> {
             return;
         }
         let line = crate::round::line_width(outer, inner);
-        if line.is_none_or(|w| w > 1.0) && !inner.r.is_empty() && crate::round::is_cut(outer, self.by, self.nest) {
+        if line.is_none_or(|w| w > 1.0) && !inner.r.is_empty() && self.cuts(outer, clip) {
             let (at, nest) = (self.by, self.nest);
             let outline = |out: &mut Vec<Seg>, by: (i32, i32)| crate::round::placed_ring(out, outer, inner, at, by, nest);
             return self.fill_curves(&outline, reach(outer.r, at), (0, 0), How::Fill { evenodd: line.is_none(), convex: false, hull: false }, color, clip);
@@ -689,11 +708,13 @@ impl<'a> Canvas<'a> {
         // The clip has soft edges, so Skia fills the square through the buffer of a row.
         let square = inset;
         let onto = if inset { Onto::Clip } else { Onto::Soft };
-        // The box around the hole goes on as far as the hole is moved out of `outer`.
-        let around = IRect { x0: outer.r.x0.min(inner.r.x0), y0: outer.r.y0.min(inner.r.y0), x1: outer.r.x1.max(inner.r.x1), y1: outer.r.y1.max(inner.r.y1) };
-        if [outer, inner].iter().any(|s| crate::round::is_cut(s, self.by, self.nest)) {
-            let whole = self.cover_shape(outer, None, vis, onto);
-            let hole = if square { self.cover_shape(&Shape::square(around), Some(inner), vis, Onto::Clip) } else { self.cover_shape(inner, None, vis, Onto::Clip).iter().map(|a| 255 - a).collect() };
+        // The box around the hole goes on past the hole and `outer`.
+        let around = IRect { x0: outer.r.x0.min(inner.r.x0) - 1, y0: outer.r.y0.min(inner.r.y0) - 1, x1: outer.r.x1.max(inner.r.x1) + 1, y1: outer.r.y1.max(inner.r.y1) + 1 };
+        // `outer` is a clip, and it cuts the edges of a hole that goes out of it.
+        let inside = if square { clip.intersect(outer.r) } else { clip };
+        if self.cuts(outer, clip) || self.cuts(inner, inside) {
+            let whole = self.cover_shape(outer, None, (vis, clip), onto);
+            let hole = if square { self.cover_shape(&Shape::square(around), Some(inner), (vis, inside), Onto::Clip) } else { self.cover_shape(inner, None, (vis, clip), Onto::Clip).iter().map(|a| 255 - a).collect() };
             let (color, w) = (premul(color), (vis.x1 - vis.x0) as usize);
             for (y, (whole, hole)) in (vis.y0..).zip(whole.chunks(w).zip(hole.chunks(w))) {
                 let row = &mut self.pixels[y as usize * self.width as usize..][vis.x0 as usize..vis.x1 as usize];
@@ -742,7 +763,7 @@ impl<'a> Canvas<'a> {
         if vis.is_empty() || color >> 24 == 0 {
             return;
         }
-        let (whole, hole) = (self.cover_shape(outer, None, vis, Onto::Clip), self.cover_shape(inner, None, vis, Onto::Clip));
+        let (whole, hole) = (self.cover_shape(outer, None, (vis, clip), Onto::Clip), self.cover_shape(inner, None, (vis, clip), Onto::Clip));
         let (w, h) = ((vis.x1 - vis.x0) as usize, (vis.y1 - vis.y0) as usize);
         let cuts = [0, 1].map(|k| {
             let own: Vec<Pt> = p[k * 6..][..if flat { 4 } else { 6 }].iter().map(|p| (p.0 - vis.x0 as f32, p.1 - vis.y0 as f32)).collect();
@@ -762,21 +783,21 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// The coverage of `s` with the hole `hole`, drawn `into` a clip or through one, for the pixels `vis`.
-    pub(crate) fn cover_shape(&self, s: &Shape, hole: Option<&Shape>, vis: IRect, into: Onto) -> Vec<u8> {
+    /// The coverage of `s` with the hole `hole`, drawn `into` a clip or through one, for the pixels `vis`. `clip`: the clip around it.
+    pub(crate) fn cover_shape(&self, s: &Shape, hole: Option<&Shape>, (vis, clip): (IRect, IRect), into: Onto) -> Vec<u8> {
         let (w, r) = ((vis.x1 - vis.x0) as usize, reach(s.r, self.by));
         let mut out = vec![0; w * (vis.y1 - vis.y0) as usize];
         let mut row = |y: i32, x: std::ops::Range<i32>, from: &[u8]| {
             let at = (y - vis.y0) as usize * w;
             out[at + (x.start - vis.x0) as usize..at + (x.end - vis.x0) as usize].copy_from_slice(from);
         };
-        if hole.is_some() || crate::round::is_cut(s, self.by, self.nest) {
+        if hole.is_some() || self.cuts(s, clip) {
             let at = self.by;
             let outline = |out: &mut Vec<Seg>, by: (i32, i32)| {
                 let by = (at.0 + by.0 as f32, at.1 + by.1 as f32);
                 crate::round::placed_outline(out, s, by) + hole.map_or(0, |s| crate::round::placed_outline(out, s, by))
             };
-            curves(&outline, r, ((0, 0), self.nest), How::Fill { evenodd: hole.is_some(), convex: hole.is_none(), hull: false }, vis, (self.bounds(), self.far, into), &mut |at, size, mask, again, shown| {
+            curves(&outline, r, ((0, 0), self.nest), How::Fill { evenodd: hole.is_some(), convex: hole.is_none(), hull: false }, clip, (vis, self.bounds(), self.far, into), &mut |at, size, mask, again, shown| {
                 let mut mask = mask.to_vec();
                 again.iter().for_each(|d| mask[d.at] = analytic::layered(mask[d.at], d.cov));
                 let r = IRect { x0: at.0, y0: at.1, x1: at.0 + size.0 as i32, y1: at.1 + size.1 as i32 }.intersect(shown).intersect(vis);
@@ -803,7 +824,7 @@ impl<'a> Canvas<'a> {
         if self.soft.is_empty() {
             return false;
         }
-        let Nest { x: tx, y: ty, step } = self.nest;
+        let Nest { x: tx, y: ty, step, .. } = self.nest;
         let tile = |v: i32, by: i32| self.nest.tile(v + by) - by;
         let all = IRect { x0: tile(r.x0, tx), y0: tile(r.y0, ty), x1: tile(r.x1 - 1, tx) + step + 2, y1: tile(r.y1 - 1, ty) + step + 2 };
         self.soft.iter().any(|s| !s.intersect(all).is_empty())
@@ -829,8 +850,18 @@ impl<'a> Canvas<'a> {
         let w = self.width as usize;
         let (ml, mr) = round.middle();
         let (ml, mr) = (ml.clamp(vis.x0, vis.x1), mr.clamp(vis.x0, vis.x1));
+        let cut = self.cut.is_some();
         for y in vis.y0..vis.y1 {
             let mask = round.row(y);
+            if cut {
+                for x in vis.x0..vis.x1 {
+                    let (cov, p) = (self.kept(x, y, mask[round.col(x)]), y as usize * w + x as usize);
+                    if cov != 0 {
+                        self.pixels[p] = cover(color, self.pixels[p], u32::from(cov));
+                    }
+                }
+                continue;
+            }
             let row = &mut self.pixels[y as usize * w..][..w];
             for (a, b) in [(vis.x0, ml), (mr, vis.x1)] {
                 if a < b {
@@ -862,8 +893,9 @@ impl<'a> Canvas<'a> {
         for c in corners.iter() {
             let (x, y) = (i32::from(c.x) + if c.x < 0 { own.x1 } else { own.x0 }, i32::from(c.y) + if c.y < 0 { own.y1 } else { own.y0 });
             if (vis.x0..vis.x1).contains(&x) && (vis.y0..vis.y1).contains(&y) {
+                let cov = self.kept(x, y, c.cov);
                 let p = &mut self.pixels[y as usize * w + x as usize];
-                *p = dot(color, *p, c.cov, c.pair && (thin || in_clip && in_tile(x)));
+                *p = dot(color, *p, cov, c.pair && onto == Onto::Page && (thin || in_clip && in_tile(x)));
             }
         }
     }
@@ -1043,7 +1075,7 @@ impl<'a> Canvas<'a> {
     /// Fill the outline (as in `curves`), moved by `by`, whose box is `r`. Chrome draws the page in raster tiles. When the box reaches out of the clip
     /// or out of a tile, Skia cuts the outline there, and the curves then have other line segments (`clipper.rs`).
     fn fill_curves(&mut self, outline: &dyn Fn(&mut Vec<Seg>, (i32, i32)) -> usize, r: IRect, by: (i32, i32), how: How, color: u32, clip: IRect) {
-        curves(outline, r, (by, self.nest), how, clip, (self.bounds(), self.far, self.through(r)), &mut |at, size, mask, again, shown| {
+        curves(outline, r, (by, self.nest), how, clip, (clip, self.bounds(), self.far, self.through(r)), &mut |at, size, mask, again, shown| {
             self.mask(at, size, mask, color, shown);
             self.dots(at, size.0, again, color, shown);
         });
@@ -1106,7 +1138,7 @@ impl<'a> Canvas<'a> {
             }
         };
         if matches!(how, How::Fill { .. } | How::Thin { .. }) {
-            curves(&moved((segs, start)), r, ((tx, ty), self.nest), how, clip, (self.bounds(), self.far, if rle { Onto::Clip } else { self.through(r) }), &mut put);
+            curves(&moved((segs, start)), r, ((tx, ty), self.nest), how, clip, (clip, self.bounds(), self.far, if rle { Onto::Clip } else { self.through(r) }), &mut put);
         } else {
             put((r.x0, r.y0), (rw, rh), &upright(how.shown(segs), how, (b[0], b[1]), how.wide(segs), r), &[], clip);
         }
@@ -1236,8 +1268,10 @@ impl<'a> Canvas<'a> {
     }
 
     /// The end of a round clip: each pixel of `r` outside the shape `s` gets back the pixel that `save` kept, and a pixel on the curve
-    /// gets back the part of it that is outside. Only the corner boxes of each row are looked at.
-    pub(crate) fn restore_outside(&mut self, r: IRect, saved: &[u32], s: &Shape, rim: Rim) {
+    /// gets back the part of it that is outside. `clip`: the part of `s` in the clip around it. Only the corner boxes of each row are looked at.
+    pub(crate) fn restore_outside(&mut self, (r, clip): (IRect, IRect), saved: &[u32], s: &Shape, rim: Rim) {
+        // The corners that the edge of a raster tile or of the clip cuts have a mask of their own.
+        let tiled = self.cuts(s, clip).then(|| self.cover_shape(s, None, (r, clip), Onto::Clip));
         let Some(round) = Round::placed(s, None, self.by, self.nest, Onto::Clip) else { return };
         let own = round.r;
         let (w, n) = (self.width as usize, (r.x1 - r.x0) as usize);
@@ -1245,9 +1279,13 @@ impl<'a> Canvas<'a> {
         for (k, y) in (r.y0..r.y1).enumerate() {
             let (inside, row) = (y >= own.y0 && y < own.y1, &mut self.pixels[y as usize * w + r.x0 as usize..][..n]);
             let mask = if inside { round.row(y) } else { &[] };
-            let ends = if !clear && inside && l < m && mask[round.col(l)] == 255 { (l, m) } else { (r.x1, r.x1) };
+            let ends = if !clear && inside && tiled.is_none() && l < m && mask[round.col(l)] == 255 { (l, m) } else { (r.x1, r.x1) };
             for x in (r.x0..ends.0.min(r.x1)).chain(ends.1.max(r.x0)..r.x1) {
-                let a = if inside && x >= own.x0 && x < own.x1 { u32::from(mask[round.col(x)]) } else { 0 };
+                let a = match &tiled {
+                    Some(t) => u32::from(t[k * n + (x - r.x0) as usize]),
+                    None if inside && x >= own.x0 && x < own.x1 => u32::from(mask[round.col(x)]),
+                    None => 0,
+                };
                 let (p, old) = (&mut row[(x - r.x0) as usize], saved[k * n + (x - r.x0) as usize]);
                 if clear || a < 255 && *p != old {
                     *p = match rim {
@@ -1314,11 +1352,13 @@ impl<'a> Canvas<'a> {
 
     /// `cov` times what the open clips keep of the pixel.
     fn kept(&self, x: i32, y: i32, cov: u8) -> u8 {
-        let Some((r, mask)) = self.cut.as_deref() else { return cov };
-        if !(r.x0..r.x1).contains(&x) || !(r.y0..r.y1).contains(&y) {
+        let Some(cut) = self.cut.as_deref() else { return cov };
+        let has = |r: IRect| (r.x0..r.x1).contains(&x) && (r.y0..r.y1).contains(&y);
+        if cut.path.as_ref().is_some_and(|c| !has(c.0)) {
             return 0;
         }
-        div255(u32::from(cov) * u32::from(mask[(y - r.y0) as usize * (r.x1 - r.x0) as usize + (x - r.x0) as usize])) as u8
+        let clips = cut.path.iter().chain(&cut.corners).filter(|c| has(c.0));
+        clips.fold(cov, |cov, (r, mask)| div255(u32::from(cov) * u32::from(mask[(y - r.y0) as usize * (r.x1 - r.x0) as usize + (x - r.x0) as usize])) as u8)
     }
 
     /// Draw single pixels of a mask `w` wide with its top-left corner at `(x, y)`.
@@ -1329,7 +1369,7 @@ impl<'a> Canvas<'a> {
             if (r.x0..r.x1).contains(&x) && (r.y0..r.y1).contains(&y) {
                 let cov = self.kept(x, y, cov);
                 let p = &mut self.pixels[y as usize * self.width as usize + x as usize];
-                *p = dot(color, *p, cov, pair);
+                *p = dot(color, *p, cov, pair && self.cut.is_none());
             }
         }
     }

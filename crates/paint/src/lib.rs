@@ -157,7 +157,7 @@ fn dev(r: IRect, s: f32) -> IRect {
 /// Give the pixels of `r` outside of `sh` their old colors back. `saved`: those of the corners.
 fn uncover(canvas: &mut Canvas, r: IRect, mut saved: &[u32], sh: &canvas::Shape, rim: Rim) {
     for c in sh.corners(r) {
-        canvas.restore_outside(c, saved, sh, rim);
+        canvas.restore_outside((c, r), saved, sh, rim);
         saved = &saved[c.area()..];
     }
 }
@@ -168,6 +168,57 @@ fn first_picture(list: &DisplayList, items: &[Item]) -> Option<IRect> {
         Some(&Item::Image { r, at }) if !list.images[at as usize].0.2.is_vector() => Some(r),
         _ => None,
     }
+}
+
+/// Where `item` draws, if it is a shape or a picture of nothing but shapes. `Canvas::cut` cuts these.
+fn drawn_in(st: &mut State, item: Item, s: f32) -> Option<IRect> {
+    let list = st.list;
+    match item {
+        Item::Fill { shape, .. } | Item::Ring { shape, .. } if !list.shapes[shape as usize].is_square() => Some(dev(list.shapes[shape as usize].r, s)),
+        Item::Path { at, n, how, .. } => how.bounds(&list.segs[at as usize..(at + n) as usize]).map(|b| dev(display::out_box(b), s)),
+        Item::Image { r, at } if list.images[at as usize].0.2.is_vector() => {
+            let (bitmap, _, room) = &list.images[at as usize];
+            let r = dev(r, s);
+            let size = ((r.x1 - r.x0).max(0) as u32, (r.y1 - r.y0).max(0) as u32);
+            let small = u64::from(size.0) * u64::from(size.1) <= layer::MAX_TILE;
+            let flat = |i: &Item, l: &DisplayList| matches!(i, Item::Poly { .. } | Item::PushClip(_) | Item::PopClip) || effect::is_shape(l, i);
+            (small && st.scaled.list(&bitmap.2, size, (room.0 * s, room.1 * s)).is_some_and(|l| l.items.iter().all(|i| flat(i, &l)))).then_some(r)
+        }
+        _ => None,
+    }
+}
+
+/// Draw `item` when it is a shape at a corner of the round clips that are open since `base`. Skia multiplies the coverage of the shape and of the
+/// clip, and mixes the color once. So the clips end before the shape, and start again after it. False: nothing is drawn.
+#[inline(never)]
+fn at_corner(st: &mut State, canvas: &mut Canvas, item: Item, off: (i32, i32), clip: IRect, base: usize) -> bool {
+    let from = st.layers.last().map_or(0, |l| l.2);
+    let open = base + st.rounds[base..].iter().take_while(|r| r.2 < from).count();
+    if canvas.cut.is_some() || open == st.rounds.len() || st.rounds[open..].iter().any(|r| matches!(r.3, Rim::Layer(_))) {
+        return false;
+    }
+    let Some(b) = drawn_in(st, item, st.scale) else { return false };
+    let b = IRect { x0: b.x0 + off.0, y0: b.y0 + off.1, x1: b.x1 + off.0, y1: b.y1 + off.1 }.intersect(clip);
+    if !st.rounds[open..].iter().any(|(r, sh, ..)| sh.corners(*r).any(|c| !c.intersect(b).is_empty())) {
+        return false;
+    }
+    for (r, sh, from, rim) in st.rounds[open..].iter_mut().rev() {
+        uncover(canvas, *r, &st.saved[*from..], sh, *rim);
+        *rim = Rim::Each;
+    }
+    let corners = st.rounds[open..].iter().flat_map(|(r, sh, ..)| sh.corners(*r).map(move |c| ((c, *r), sh))).filter(|((c, _), _)| !c.is_empty());
+    let corners = corners.map(|(c, sh)| (c.0, canvas.cover_shape(sh, None, c, round::Onto::Clip))).collect();
+    canvas.cut = Some(Box::new(canvas::Cut { path: None, corners }));
+    items(st, canvas, &[item], off);
+    canvas.cut = None;
+    for (r, sh, from, _) in &st.rounds[open..] {
+        let mut from = *from;
+        for c in sh.corners(*r) {
+            canvas.save_over(c, &mut st.saved[from..]);
+            from += c.area();
+        }
+    }
+    true
 }
 
 /// `sh` in device pixels.
@@ -311,16 +362,17 @@ fn shapes(st: &mut State, canvas: &mut Canvas, px: &bare_html::dom::Pixels, r: I
         return true;
     }
     let outer = canvas.nest;
-    let nest = gradient::Nest { x: outer.x + r.x0 - off.0, y: outer.y + r.y0 - off.1, ..outer };
+    let nest = gradient::Nest { x: outer.x + r.x0 - off.0, y: outer.y + r.y0 - off.1, from: (outer.from.0 - r.x0 + off.0, outer.from.1 - r.y0 + off.1), ..outer };
     // The same pixels under it give the same pixels each time.
     let part = IRect { x0: vis.x0 - r.x0, y0: vis.y0 - r.y0, x1: vis.x1 - r.x0, y1: vis.y1 - r.y0 };
-    if let Some(done) = st.scaled.drawn(px, size, room, nest, part)
+    if canvas.cut.is_none()
+        && let Some(done) = st.scaled.drawn(px, size, room, nest, part)
         && canvas.has(vis, &done.before)
     {
         canvas.put(vis, &done.after);
         return true;
     }
-    let before = canvas.under(vis);
+    let before = canvas.cut.is_none().then(|| canvas.under(vis));
     let Some(list) = st.scaled.list(px, size, room) else { return false };
     let State { glyphs, layers, saved, rounds, offsets, scaled, row, spare, .. } = st;
     let mut own = State { glyphs, list: &list, clips: &mut vec![clip], layers, saved, rounds, offsets, scaled, row, spare, view: None, scale: 1.0, base: st.base, slide: (0.0, 0.0) };
@@ -328,11 +380,13 @@ fn shapes(st: &mut State, canvas: &mut Canvas, px: &bare_html::dom::Pixels, r: I
     let around = std::mem::replace(&mut canvas.far, far);
     items(&mut own, canvas, &list.items, (r.x0, r.y0));
     (canvas.nest, canvas.far) = (outer, around);
-    st.scaled.keep(px, size, room, nest, part, before, canvas.copy(vis));
+    if let Some(before) = before {
+        st.scaled.keep(px, size, room, nest, part, before, canvas.copy(vis));
+    }
     true
 }
 
-/// `shapes` for a layer that shows one copy of its picture. Chrome makes a bitmap only for a copy that repeats, and for a mask.
+/// `shapes` for a layer that shows one copy of its picture. Chrome makes a bitmap only for a copy that repeats.
 #[cold]
 #[inline(never)]
 fn single(st: &mut State, canvas: &mut Canvas, l: &layer::Layer, r: IRect, off: (i32, i32), clip: IRect) -> bool {
@@ -340,13 +394,35 @@ fn single(st: &mut State, canvas: &mut Canvas, l: &layer::Layer, r: IRect, off: 
     let tile = IRect { x0: x, y0: y, x1: x + l.tile.0 as i32, y1: y + l.tile.1 as i32 };
     let within = |a: i32, b: i32, c: i32, d: i32| a <= c && d <= b;
     let one = (!l.repeat.0 || within(tile.x0, tile.x1, r.x0, r.x1)) && (!l.repeat.1 || within(tile.y0, tile.y1, r.y0, r.y1));
-    st.scale == 1.0 && l.color == 0 && l.part.is_none() && one && shapes(st, canvas, &l.bitmap.2, tile, off, (l.tile.0 as f32, l.tile.1 as f32), clip.intersect(r))
+    if st.scale != 1.0 || l.part.is_some() || !one {
+        return false;
+    }
+    let (clip, room) = (clip.intersect(r), (l.tile.0 as f32, l.tile.1 as f32));
+    if l.color == 0 {
+        return shapes(st, canvas, &l.bitmap.2, tile, off, room, clip);
+    }
+    // A mask: the shapes on pixels of their own, at the same place of the page.
+    let vis = clip.intersect(tile).intersect(canvas.bounds());
+    if vis.is_empty() {
+        return true;
+    }
+    let by = |r: IRect| IRect { x0: r.x0 - vis.x0, y0: r.y0 - vis.y0, x1: r.x1 - vis.x0, y1: r.y1 - vis.y0 };
+    let (w, h) = ((vis.x1 - vis.x0) as usize, (vis.y1 - vis.y0) as usize);
+    let mut own = Canvas { nest: canvas.nest, far: by(canvas::opened(clip, canvas.bounds(), canvas.far).intersect(tile)), ..Canvas::from_vec(w as u32, h as u32, vec![0; w * h]) };
+    if !shapes(st, &mut own, &l.bitmap.2, by(tile), (off.0 - vis.x0, off.1 - vis.y0), room, by(clip)) {
+        return false;
+    }
+    let (color, width) = (canvas::premul(l.color), canvas.width as usize);
+    for (row, y) in own.pixels.chunks_exact(w).zip(vis.y0 as usize..) {
+        canvas::lay(&mut canvas.pixels[y * width + vis.x0 as usize..][..w], row.iter().map(|p| smooth::scale(color, p >> 24)));
+    }
+    true
 }
 
 /// `items`. With `SCALED` false the scale is the constant 1, so each map to device pixels folds away. `SLID`: `st.slide` is not zero.
 fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut Canvas, items: &[Item], mut off: (i32, i32)) {
     let (list, view, s) = (st.list, st.view, if SCALED { st.scale } else { 1.0 });
-    let bounds = canvas.bounds();
+    let (bounds, base) = (canvas.bounds(), st.rounds.len());
     let mut spacing = (0.0, 0.0);
     let mut each = items.iter();
     if SLID {
@@ -365,6 +441,9 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
             let r = dev(r, s);
             IRect { x0: r.x0 + tx, y0: r.y0 + ty, x1: r.x1 + tx, y1: r.y1 + ty }
         };
+        if !SLID && st.rounds.len() > base && at_corner(st, canvas, item, off, clip, base) {
+            continue;
+        }
         let shape = |k: u32| moved(&dev_shape(&list.shapes[k as usize], s), off);
         match item {
             Item::Rect { r, color } => canvas.fill(at(r).intersect(clip), color),
@@ -453,12 +532,16 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 // The pixels under the corners are kept; at `PopRound` the ones outside the curve get them back.
                 let sh = shape(k);
                 let r = round::reach(sh.r, canvas.by).intersect(clip).intersect(bounds);
-                let rim = if matches!(item, Item::PushEdge(_)) { Rim::Layer(canvas.nest) } else { first_picture(list, each.as_slice()).map_or(Rim::Each, |p| Rim::Picture(at(p))) };
+                let rim = match first_picture(list, each.as_slice()) {
+                    _ if matches!(item, Item::PushEdge(_)) => Rim::Layer(canvas.nest),
+                    Some(p) => Rim::Picture(at(p)),
+                    None => Rim::Each,
+                };
                 st.rounds.push((r, sh, st.saved.len(), rim));
                 match rim {
-                    Rim::Layer(nest) => canvas.nest = nest.layer(sh.r),
-                    // Skia keeps the coverage of whole rows: the clip is soft in each raster tile that has a row of a corner.
-                    _ => canvas.soft.extend(sh.corners(sh.r).map(|c| IRect { x0: sh.r.x0, x1: sh.r.x1, ..c })),
+                    Rim::Layer(nest) => canvas.nest = nest.layer(sh.r, off),
+                    // Skia keeps the coverage of whole rows: the clip is soft in each raster tile that has a row of a corner, or the first row.
+                    _ => canvas.soft.extend(sh.corners(sh.r).map(|c| IRect { x0: sh.r.x0, x1: sh.r.x1, ..c }).chain([IRect { y1: sh.r.y0 + 1, ..sh.r }])),
                 }
                 for c in sh.corners(r) {
                     if rim.is_clear(c) { canvas.open(c, st.saved) } else { canvas.save(c, st.saved) }
@@ -468,7 +551,7 @@ fn items_at<const SCALED: bool, const SLID: bool>(st: &mut State, canvas: &mut C
                 let (r, sh, from, rim) = st.rounds.pop().expect("a round clip is open");
                 match rim {
                     Rim::Layer(nest) => canvas.nest = nest,
-                    _ => canvas.soft.truncate(canvas.soft.len() - sh.corners(sh.r).count()),
+                    _ => canvas.soft.truncate(canvas.soft.len() - sh.corners(sh.r).count() - 1),
                 }
                 uncover(canvas, r, &st.saved[from..], &sh, rim);
                 st.saved.truncate(from);

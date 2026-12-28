@@ -7,7 +7,7 @@ use super::look::On;
 use super::{How, Map, NativeMath, Out, Shape, Span, attr, contour, extent, num, shape, transform, walk};
 use super::curves;
 use crate::analytic::Seg;
-use bare_css::path::{Sub, segments};
+use bare_css::path::{Sub, Verb, segments};
 use bare_css::values::{Property, Value};
 use bare_html::dom::{NodeData, NodeId};
 
@@ -149,6 +149,27 @@ impl<'a> On<'a> {
         (evenodd, path)
     }
 
+    /// Chrome cuts to the box around the one shape of a `<clipPath>` too, to whole user units, and then to the shape `pts` (in pixels). Where a side of the box
+    /// is in a pixel that the shape cuts, the pixel is cut two times. `None`: the box changes nothing, or the shape is a box or a round box.
+    fn around(&self, clip: NodeId, map: Map, pts: &[(f32, f32)], bounds: impl Fn() -> [f32; 4]) -> Option<[(f32, f32); 4]> {
+        let child = self.kids(clip).next()?;
+        if map.m[1] != 0.0 || map.m[2] != 0.0 || matches!(self.doc.element_name(child), "circle" | "ellipse" | "rect") || crate::effect::upright(pts).is_some() {
+            return None;
+        }
+        let mut own = Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        if attr(self.doc, clip, "clipPathUnits").is_some_and(|v| v.trim() == "objectBoundingBox") {
+            let [x0, y0, x1, y1] = bounds();
+            own = own.then([x1 - x0, 0.0, 0.0, y1 - y0, x0, y0]);
+        }
+        let mut span: Span = None;
+        extent::<NativeMath>(self, child, self.matrix::<NativeMath>(child, self.matrix::<NativeMath>(clip, own)), &mut span);
+        let [x0, y0, x1, y1] = span?;
+        let b = [(x0.floor(), y0.floor()), (x1.ceil(), y0.floor()), (x1.ceil(), y1.ceil()), (x0.floor(), y1.ceil())].map(|p| map.at(p));
+        let sides = |p: &[(f32, f32)]| p.iter().filter(|p| !p.0.is_nan()).fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |r, p| [r[0].min(p.0), r[1].min(p.1), r[2].max(p.0), r[3].max(p.1)]);
+        let (r, p) = (sides(&b), sides(pts));
+        (p[0].floor() < r[0] || p[1].floor() < r[1] || p[2].ceil() > r[2] || p[3].ceil() > r[3]).then_some(b)
+    }
+
     /// Draw the content of the `<mask>` `mask`. Gives whether its luminance counts, not only its alpha.
     pub fn mask(&self, mask: NodeId, bounds: impl Fn() -> [f32; 4], map: Map, out: Out<'_>) -> bool {
         let mut map = map;
@@ -190,6 +211,11 @@ impl<'a> On<'a> {
             let (evenodd, path) = self.clip(clip, || self.bounds(node), map, &mut buf);
             if buf.is_empty() {
                 return None;
+            }
+            if path.is_some() && let Some(b) = self.around(clip, map, &buf, || self.bounds(node)) {
+                let path = curves::clip(&[Verb::Move(b[0]), Verb::Line(b[1]), Verb::Line(b[2]), Verb::Line(b[3]), Verb::Close], "rect", Map::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), false);
+                out(Shape::Clip(&b, false, Some(path)));
+                n += 1;
             }
             out(Shape::Clip(&buf, evenodd, path));
             n += 1;

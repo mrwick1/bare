@@ -190,6 +190,23 @@ impl Blur {
         if let Blur::None = self {
             return mask;
         }
+        let (r, wide) = (self.reach() as usize, w + 2 * self.reach() as usize);
+        if let Blur::Curve(g) = self {
+            // Down the columns first, and to whole numbers after each pass (`small_blur`).
+            let tall = h + 2 * r;
+            let round = |v: &mut Vec<u32>| v.iter_mut().for_each(|v| *v = (*v + 128) >> 8 << 8);
+            let from: Vec<u32> = mask.iter().map(|&v| u32::from(v) << 8).collect();
+            let mut a = vec![0u32; w * tall];
+            fir(g, w, |y| &from[y * w..][..w], h, &mut a);
+            round(&mut a);
+            let mut turned = vec![0u32; w * tall];
+            turn(&a, w, &mut turned);
+            let mut b = vec![0u32; wide * tall];
+            fir(g, tall, |x| &turned[x * tall..][..tall], w, &mut b);
+            let mut out = vec![0u32; wide * tall];
+            turn(&b, tall, &mut out);
+            return out.iter().map(|v| ((v + 128) >> 8).min(255) as u8).collect();
+        }
         // Many rows are the same: each different one is blurred once.
         let mut rows: Vec<usize> = Vec::new();
         let mut of = Vec::with_capacity(h);
@@ -202,22 +219,8 @@ impl Blur {
         }
         let k = rows.len();
         // Both passes go down the columns, side by side. So the first one takes the columns as rows.
-        let (r, wide) = (self.reach() as usize, w + 2 * self.reach() as usize);
         match self {
-            Blur::None => mask,
-            Blur::Curve(g) => {
-                let mut turned = vec![0u32; w * k];
-                for (i, &y) in rows.iter().enumerate() {
-                    (0..w).for_each(|x| turned[x * k + i] = u32::from(mask[y * w + x]) << 8);
-                }
-                let mut a = vec![0u32; wide * k];
-                fir(g, k, |x| &turned[x * k..][..k], w, &mut a);
-                let mut b = vec![0u32; k * wide];
-                turn(&a, k, &mut b);
-                let mut out = vec![0u32; wide * (h + 2 * r)];
-                fir(g, wide, |y| &b[of[y] * wide..][..wide], h, &mut out);
-                out.iter().map(|v| ((v + 128) >> 8).min(255) as u8).collect()
-            }
+            Blur::None | Blur::Curve(_) => mask,
             &Blur::Sums(window) => {
                 let mut turned = vec![0u8; w * k];
                 for (i, &y) in rows.iter().enumerate() {
@@ -336,7 +339,7 @@ impl Canvas<'_> {
         let round = if c.edge.is_square() { None } else { Round::placed(&c.edge, None, (0.0, 0.0), crate::gradient::Nest::PAGE, round::Onto::Clip) };
         // The corners that the edge of a raster tile cuts have other pixels.
         let near = e.intersect(vis);
-        let own = (round.is_some() && !near.is_empty() && round::is_cut(&c.edge, (0.0, 0.0), self.nest)).then(|| self.cover_shape(&c.edge, None, near, crate::round::Onto::Clip));
+        let own = (round.is_some() && !near.is_empty() && self.cuts(&c.edge, clip)).then(|| self.cover_shape(&c.edge, None, (near, clip), crate::round::Onto::Clip));
         let (color, w) = (premul(c.color), self.width as usize);
         let (ml, mr) = ax.middle();
         let mut held = Vec::new();

@@ -118,6 +118,8 @@ mod page_child_collect_tests;
 #[cfg(test)]
 mod page_live_iframe_tests;
 #[cfg(test)]
+mod page_live_async_script_tests;
+#[cfg(test)]
 mod page_live_slow_script_tests;
 #[cfg(test)]
 mod shell_pages_tests;

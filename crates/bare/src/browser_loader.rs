@@ -15,8 +15,8 @@
 //!    one is fetched at its turn. A microtask checkpoint follows each script (and each `error`/`load` event listener).
 //! 2. `readyState` becomes `interactive` (`readystatechange`). Defer scripts run in document order.
 //! 3. `DOMContentLoaded` is dispatched at the document (bubbles to the window).
-//! 4. Async scripts run as separate tasks, in document order (a real browser runs them in arrival order, at any point
-//!    before `load`). Then rounds of tasks: queued scripts, `fetch` requests, timers, each category at most `batch` tasks per
+//! 4. Async scripts run as separate tasks, in document order. In a split document each one runs when it is in, also while the
+//!    parser waits for a script. Then rounds of tasks: queued scripts, `fetch` requests, timers, each category at most `batch` tasks per
 //!    round, so a zero-delay timer loop cannot starve the network or scripts. When no script is queued, `readyState`
 //!    becomes `complete` and `load` is dispatched at the window (it does not wait for timers or `fetch`).
 //! 5. The page is settled when nothing is queued and no task that blocks is within `quiet`. A quiet recurring timer or frame
@@ -29,8 +29,8 @@
 //!
 //!
 //! KNOWN LIMITATION (kept on purpose): scheduling follows a pre-parsed DOM, not the arrival times of a real browser.
-//! Blocking, then defer, then async scripts run in document order. A real browser runs async scripts in the order of
-//! arrival, and may run them before the parser ends. A page that depends on that order (a runtime chunk that must run
+//! Blocking, then defer, then async scripts run in document order (split documents: async scripts by arrival). A real browser runs
+//! async scripts in the order of arrival, and may run them before the parser ends. A page that depends on that order (a runtime chunk that must run
 //! before or after others) can behave differently here.
 //!
 //! Scripts
@@ -1813,6 +1813,9 @@ impl<E: Eng> Run<'_, E> {
                 return Err(Stop::Settled);
             }
             self.step = 1;
+            if self.split {
+                self.queue_async();
+            }
         }
         while self.step <= nb {
             let p = blocking[self.step - 1];
@@ -1864,9 +1867,21 @@ impl<E: Eng> Run<'_, E> {
             // The parser is done: show the target of the URL fragment. A failure (a layout limit) leaves the page at the top.
             let dom = self.dom.clone();
             let _ = self.b.it.host_scope_o(|it| dom.scroll_to_fragment(it));
-            self.async_queue.extend(items.iter().filter(|p| p.timing == Timing::Async));
+            if !self.split {
+                self.queue_async();
+            }
         }
         self.rounds()
+    }
+
+    fn queue_async(&mut self) {
+        self.async_queue.extend(self.items.iter().filter(|p| p.timing == Timing::Async));
+    }
+
+    /// The first async script of the document whose download is in.
+    fn next_async(&mut self) -> Option<Parsed> {
+        let i = (0..self.async_queue.len()).find(|&i| { let p = self.async_queue[i]; !self.pending(&p) })?;
+        self.async_queue.remove(i)
     }
 
     /// A parsed script is on its way: the parser waits for it, the event loop does not (the timers, the promise jobs, the replies and
@@ -1925,12 +1940,7 @@ impl<E: Eng> Run<'_, E> {
                 if self.sliced() {
                     break;
                 }
-                if let Some(p) = self.async_queue.front().copied() {
-                    self.waiting = self.pending(&p);
-                    if self.waiting {
-                        break;
-                    }
-                    self.async_queue.pop_front();
+                if let Some(p) = self.next_async() {
                     self.run_parsed(p)?;
                 } else if !self.run_dynamic()? {
                     break;

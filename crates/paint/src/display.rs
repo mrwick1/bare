@@ -1437,8 +1437,10 @@ impl<'a> Builder<'a> {
         let own = f.node != self.propagated;
         let n = pictures(self.tree.styles, set);
         let things = usize::from(bg >> 24 != 0) + n;
+        let inside = matches!(shadow, Value::Grid(i) if matches!(self.tree.styles.grid(i), bare_css::grid::Grid::Shadows(l) if l.iter().any(|s| s.inset)));
         let edge = match round {
-            Some(_) if own && !masked && things > 0 && set.find(Property::BorderImageSource).is_none() => match self.edge_of(f, style, things) {
+            // A clip to the padding and a shadow inside the box are one more thing each to do in the layer.
+            Some(_) if own && !masked && things > 0 && set.find(Property::BorderImageSource).is_none() => match self.edge_of(f, style, things + usize::from(set.find(Property::BackgroundClip).is_some()) + usize::from(inside)) {
                 // No border: the picture and what is under it are cut once.
                 Bleed::Own if things > 1 && borderless(style) => Bleed::Shared,
                 e => e,

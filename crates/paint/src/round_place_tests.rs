@@ -28,6 +28,6 @@ fn a_corner_on_the_edge_of_a_raster_tile_is_the_one_of_chrome() {
         (256, [255, 255, 255, 255, 199, 102, 61, 19, 255, 255, 247, 118, 3, 0, 0, 0, 255, 208, 39, 0, 0, 0, 0, 0]),
     ];
     for (x, want) in chrome {
-        assert_eq!(corner((5, 5), Nest { x: x - 5, y: 0, step: 254 })[..24], want, "{x}");
+        assert_eq!(corner((5, 5), Nest { x: x - 5, ..Nest::PAGE })[..24], want, "{x}");
     }
 }

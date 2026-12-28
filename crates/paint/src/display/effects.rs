@@ -64,10 +64,12 @@ fn unit_of(styles: &Styles, style: &ComputedStyle) -> bool {
     })
 }
 
-/// Does the style say that the box will move or fade (`will-change`)?
+/// Does the style say that the box will move or fade (`will-change`), or change what is behind it (`backdrop-filter`)?
 pub(super) fn lifted(styles: &Styles, style: &ComputedStyle) -> bool {
     let list = ["transform", "translate", "rotate", "scale", "opacity", "filter", "backdrop-filter"];
-    style.pictures().find(Property::WillChange).is_some_and(|v| atoms(styles, v).is_some_and(|l| l.iter().any(|a| list.contains(&a.word()))))
+    let set = style.pictures();
+    let behind = |v| matches!(v, Value::Length(_)) || atoms(styles, v).is_some_and(|l| !l.is_empty());
+    set.find(Property::BackdropFilter).is_some_and(behind) || set.find(Property::WillChange).is_some_and(|v| atoms(styles, v).is_some_and(|l| l.iter().any(|a| list.contains(&a.word()))))
 }
 
 /// Is the mask of the style one picture in its usual place, over a plain color?
