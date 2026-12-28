@@ -349,6 +349,11 @@ impl Builder<'_> {
             let last = |k: usize, r: &str, size, pos| crate::layer::last(at(size, (free[k + 2] - free[k]) as f32), r != "no-repeat", |room| at(pos, room).unwrap_or(0.0), (free[k], free[k + 2]), ([area.x0, area.y0][k], [area.x1, area.y1][k]));
             (last(0, rx, &sx, &px), last(1, ry, &sy, &py))
         });
+        // Chrome asks if the clip inside the border fits in the tile before it goes to whole pixels. So a part of a pixel asks for a second tile.
+        let past = natural.is_none() && !mask && matches!(word(&get(Property::BackgroundClip), i), "padding-box" | "content-box" | "fill-box") && {
+            let free = loose(x.f, to);
+            repeat.0 && free[2] - free[0] > f64::from(tile.0) || repeat.1 && free[3] - free[1] > f64::from(tile.1)
+        };
         for row in rows.0..rows.1 {
             for col in cols.0..cols.1 {
                 let edge = |r: Run, k: i64| (r.from + k as f32 * r.step).round() as i32;
@@ -363,6 +368,7 @@ impl Builder<'_> {
                     [Atom::Image(g)] => {
                         let mut one = *paint.get_or_insert_with(|| crate::gradient::Paint::new(g, tile, from, repeat, x.style.color(Property::TextColor), &mut self.list.ramp));
                         one.origin = from;
+                        one.tiled = past;
                         if let Some(ends) = ends {
                             one.end(ends);
                         }

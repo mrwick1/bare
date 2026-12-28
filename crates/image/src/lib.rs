@@ -235,7 +235,13 @@ pub fn decode(b: &[u8]) -> Result<Image, Error> {
             4
         }
     };
-    widen(bytes, n, channels, |p| if channels == 4 { argb(p[3], p[0], p[1], p[2]) } else { argb(255, p[0], p[1], p[2]) });
+    // Chrome lets libwebp multiply the colors by the alpha, and that cuts the result where the painter rounds it.
+    let cut = kind(b) == Some(Kind::Webp) && profile.is_none();
+    widen(bytes, n, channels, |p| match *p {
+        [r, g, b, a] if cut && a != 255 => argb(a, floor(r, a), floor(g, a), floor(b, a)),
+        [r, g, b, a] => argb(a, r, g, b),
+        _ => argb(255, p[0], p[1], p[2]),
+    });
     if let Some(p) = profile {
         p.apply(words_of(&mut pixels)?);
     }
@@ -258,6 +264,12 @@ pub fn decode_halved(b: &[u8], times: u32) -> Option<Arc<[u32]>> {
     Some(pixels)
 }
 
+/// The color that gives `c * a / 255` without its fraction when the painter multiplies it by the alpha `a` and rounds.
+fn floor(c: u8, a: u8) -> u8 {
+    let (c, a) = (u32::from(c), u32::from(a));
+    if a == 0 { 0 } else { ((c * a / 255 * 255 + a / 2) / a) as u8 }
+}
+
 fn words_of(pixels: &mut Arc<[u32]>) -> Result<&mut [u32], Error> {
     Arc::get_mut(pixels).ok_or(Error::Corrupt)
 }
@@ -276,6 +288,8 @@ fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
 
 #[cfg(test)]
 mod scan_tests;
+#[cfg(test)]
+mod webp_alpha_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

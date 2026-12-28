@@ -94,7 +94,7 @@ impl Effect {
 }
 
 /// Is the item a shape, or a clip around shapes? `Canvas::cut` cuts these.
-fn is_shape(list: &crate::DisplayList, item: &Item) -> bool {
+pub(crate) fn is_shape(list: &crate::DisplayList, item: &Item) -> bool {
     match item {
         Item::Path { .. } | Item::PopEffect => true,
         Item::Gradient { at, .. } => list.gradients[*at as usize].path.is_some(),
@@ -134,7 +134,8 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
             let (outer, open) = (canvas.cut.clone(), canvas.soft.len());
             if let Some((at, n, how)) = path {
                 let kept = canvas.cover_path(&list.segs[at as usize..(at + n) as usize], how, off, s, seen, true);
-                canvas.cut = Some(Box::new(kept.map_or((IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, Vec::new()), |c| (c.r, c.all()))));
+                let path = kept.map_or((IRect { x0: 0, y0: 0, x1: 0, y1: 0 }, Vec::new()), |c| (c.r, c.all()));
+                canvas.cut = Some(Box::new(crate::canvas::Cut { path: Some(path), corners: Vec::new() }));
                 cut.iter().for_each(|c| soften(&mut canvas.soft, &c.0));
             }
             st.clips.push(seen);
@@ -151,6 +152,10 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
         let mut saved = st.spare.pop().unwrap_or_default();
         saved.clear();
         if layer { canvas.open(seen, &mut saved) } else { canvas.save(seen, &mut saved) }
+        let nest = canvas.nest;
+        if layer {
+            canvas.nest = nest.layer(dev, (0, 0));
+        }
         st.clips.push(seen);
         let around = if layer { std::mem::take(&mut canvas.soft) } else { Vec::new() };
         let open = canvas.soft.len();
@@ -159,6 +164,7 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
         }
         items(st, canvas, body, off);
         canvas.soft.truncate(open);
+        canvas.nest = nest;
         if layer {
             canvas.soft = around;
         }
@@ -180,7 +186,7 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect,
     // What the filters read: past the edge of what shows, and past the edge of the box.
     let from = grow(seen, out).intersect(grow(own, out));
     // What is blurred comes from outside of the raster tile too, so the edges of the tile cut nothing.
-    let nest = if out > 0 { Nest { x: 0, y: 0, step: 1 << 20 } } else { canvas.nest };
+    let nest = if out > 0 { Nest { step: 1 << 20, ..Nest::PAGE } } else { canvas.nest };
     let mut map = matte(st, body, from, off, nest);
     let size = ((from.x1 - from.x0) as usize, (from.y1 - from.y0) as usize);
     for op in &e.ops {
@@ -228,7 +234,7 @@ fn clip_of(list: &crate::DisplayList, (at, n): (u32, u32), hard: bool, s: f32, o
 }
 
 /// The sides of the outline `p` when it is an upright box.
-fn upright(p: &[(f32, f32)]) -> Option<[f32; 4]> {
+pub(crate) fn upright(p: &[(f32, f32)]) -> Option<[f32; 4]> {
     let p = p.split_last().filter(|(l, _)| l.0.is_nan()).map_or(p, |(_, p)| p);
     let p = if p.len() == 5 && p[0] == p[4] { &p[..4] } else { p };
     let &[a, b, c, d] = p else { return None };
@@ -258,7 +264,8 @@ fn soften(soft: &mut Vec<IRect>, p: &[(f32, f32)]) {
         return soft.push(out(b));
     };
     let all = out(b);
-    let sides = [IRect { x1: all.x0 + 1, ..all }, IRect { y1: all.y0 + 1, ..all }, IRect { x0: all.x1 - 1, ..all }, IRect { y0: all.y1 - 1, ..all }];
+    // Skia keeps the coverage of whole rows: a side at the left or the right softens each tile that has a row of the box.
+    let sides = [all, IRect { y1: all.y0 + 1, ..all }, all, IRect { y0: all.y1 - 1, ..all }];
     soft.extend(sides.into_iter().zip(b).filter(|(_, v)| (v - v.round()).abs() >= 0.125).map(|(r, _)| r));
 }
 
@@ -282,8 +289,7 @@ pub(crate) fn backdrop(st: &mut State, canvas: &mut Canvas, r: IRect, k: u32, of
     for (i, y) in (seen.y0..seen.y1).enumerate() {
         let row = &mut canvas.pixels[y as usize * canvas.width as usize + seen.x0 as usize..][..size.0];
         for ((d, &p), &c) in row.iter_mut().zip(&map[i * size.0..]).zip(&cov[i * size.0..]) {
-            let p = scale(p, u32::from(c));
-            *d = tint_one(p, *d);
+            *d = if p >> 24 == 255 { blend(p, *d, u32::from(c)) } else { tint_one(scale(p, u32::from(c)), *d) };
         }
     }
     st.spare.push(map);

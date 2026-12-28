@@ -85,7 +85,7 @@ pub(crate) fn draw(st: &mut State, canvas: &mut Canvas, item: Item, next: Option
         Item::PopClip => {
             let (r, sh, from, _) = st.rounds.pop().expect("a clip is open");
             if !r.is_empty() {
-                canvas.restore_outside(r, &st.saved[from..], &sh, Rim::Each);
+                canvas.restore_outside((r, r), &st.saved[from..], &sh, Rim::Each);
             }
             st.saved.truncate(from);
             st.clips.pop();
@@ -106,6 +106,6 @@ fn cut(st: &mut State, canvas: &mut Canvas, shape: &Shape, clip: IRect, paint: i
     let from = st.saved.len();
     canvas.save(r, st.saved);
     paint(st, canvas);
-    canvas.restore_outside(r, &st.saved[from..], shape, Rim::Slid);
+    canvas.restore_outside((r, r), &st.saved[from..], shape, Rim::Slid);
     st.saved.truncate(from);
 }
