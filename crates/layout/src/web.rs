@@ -1010,20 +1010,20 @@ pub fn instance_of<R>(n: u16, f: impl FnOnce(&Instance, &[u8]) -> R) -> Option<R
 
 /// Where a run of text that starts at `x` ends on the 1/64 px grid. `w` is the sum of its word widths. Chrome adds up the advances of the
 /// letters, each one rounded to 1/65536 px, and then goes up to the grid. `w` tells the answer unless it ends close to a grid line: only then is
-/// the run measured again.
+/// the run measured again. `more`: the part of `w` from `letter-spacing` and `word-spacing`.
 #[cold]
 #[inline(never)]
-pub fn run_end<'t>(chain: u16, size: f32, x: f32, w: f32, raw: &str, text: impl FnOnce() -> std::borrow::Cow<'t, str>) -> f32 {
+pub fn run_end<'t>(chain: u16, size: f32, x: f32, (w, more): (f32, f32), raw: &str, text: impl FnOnce() -> std::borrow::Cow<'t, str>) -> f32 {
     let size = font::cut(size);
     let Some((wider, whole)) = with(|r| r.primary(chain).map(|n| r.instance(n, |i| i.tables.stretch(size * i.adjust)))).flatten() else { return font::lu_up(x + w) };
     // The rounded scale makes all letters a little wider or narrower.
-    let near = f64::from(x) * 64.0 + f64::from(w) * 64.0 * wider;
+    let near = f64::from(x + more) * 64.0 + f64::from(w - more) * 64.0 * wider;
     let slack = raw.len() as f64 * 0.5 / 1024.0 + 0.01;
     if (near - near.round()).abs() > slack {
         return (near.ceil() / 64.0) as f32;
     }
     // No advance has a part that rounds away: the run ends on the line.
-    if whole && (near - near.round()).abs() < 0.01 && raw.is_ascii() {
+    if whole && more == 0.0 && (near - near.round()).abs() < 0.01 && raw.is_ascii() {
         return (near.round() / 64.0) as f32;
     }
     let text = text();
@@ -1048,7 +1048,7 @@ pub fn run_end<'t>(chain: u16, size: f32, x: f32, w: f32, raw: &str, text: impl 
             }
         }
     }
-    let exact = f64::from(x) * 64.0 + pens as f64 / 1024.0 + f64::from(built) * 64.0;
+    let exact = f64::from(x + more) * 64.0 + pens as f64 / 1024.0 + f64::from(built) * 64.0;
     // The kerning with the text before it is not in `text`.
     if (exact - near).abs() > slack + 0.05 { font::lu_up(x + w) } else { ((exact - 1e-6).ceil() / 64.0) as f32 }
 }

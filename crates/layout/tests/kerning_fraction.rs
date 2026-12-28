@@ -10,12 +10,12 @@ fn inter(coords: &[([u8; 4], f32)]) -> FaceTables {
 #[test]
 fn the_kerning_of_a_moved_font_has_a_fraction_and_the_advances_do_not() {
     let f = inter(&[(*b"wght", 650.0), (*b"opsz", 18.0)]);
-    assert_eq!(f.upem(), 2048 * 16);
+    assert_eq!(f.upem(), 2048 * 32);
     for c in "AVToysgeh".chars() {
-        assert_eq!(f.shaped_width(&c.to_string()) % 16, 0, "{c}");
+        assert_eq!(f.shaped_width(&c.to_string()) % 32, 0, "{c}");
     }
     let pairs = ["AV", "To", "Te", "ys", "sh", "ge", "AT", "Yo"];
-    assert!(pairs.iter().any(|p| f.shaped_width(p) % 16 != 0));
+    assert!(pairs.iter().any(|p| f.shaped_width(p) % 32 != 0));
     for p in pairs {
         assert_eq!(f.table_width(p).unwrap_or(f.shaped_width(p)), f.shaped_width(p), "{p}");
     }

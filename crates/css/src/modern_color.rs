@@ -262,8 +262,9 @@ impl Expression {
     }
     pub fn resolve(&self, current: Color) -> Color {
         // Chrome cuts what is out of sRGB channel by channel. The mapping of CSS Color 4 (less chroma) gives other pixels.
-        let [r, g, b, a] = self.fine(current).map(|v| (v * 255.0).round() as u8);
-        Color { r, g, b, a }
+        let fine = self.fine(current);
+        let [r, g, b, a] = fine.map(|v| (v * 255.0).round() as u8);
+        crate::wide::keep(fine, Color { r, g, b, a })
     }
     /// The color in sRGB with its alpha, not rounded: 0 to 1, or more or less than that for a color that is out of sRGB.
     pub fn fine(&self, current: Color) -> [f32; 4] {
@@ -281,12 +282,13 @@ impl Expression {
             };
             values.push(value);
         }
-        values.last().expect("parsed color has a root").convert(Space::Srgb).components
+        crate::wide::srgb(*values.last().expect("parsed color has a root"))
     }
 }
 
 fn srgb(c: Color) -> DynamicColor {
-    DynamicColor { cs: Space::Srgb, flags: Default::default(), components: [c.r, c.g, c.b, c.a].map(|v| f32::from(v) / 255.0) }
+    let components = crate::wide::find(c).map_or_else(|| [c.r, c.g, c.b, c.a].map(|v| f32::from(v) / 255.0), |w| w.fine);
+    DynamicColor { cs: Space::Srgb, flags: Default::default(), components }
 }
 
 /// The colors between `a` and `b` (sRGB and alpha, 0 to 1) in the space of a gradient, at equal steps, without `a` and `b`.

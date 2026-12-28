@@ -74,7 +74,7 @@ impl Builder<'_> {
             // As in Chrome: a tenth of the font size, cut down to whole pixels. A wave keeps the fraction.
             let mut exact = (size / 10.0).max(1.0);
             let auto = exact as i32;
-            let (mut color, mut thick, mut kind, mut offset, mut below) = (argb(style.color(Property::TextColor)), auto, Keyword::Solid, None, false);
+            let (mut color, mut thick, mut kind, mut offset, mut below) = (ink(style.color(Property::TextColor)), auto, Keyword::Solid, None, false);
             if style.has(groups::TEXT) {
                 let set = style.pictures();
                 let px = |v: Value| match v {
@@ -87,7 +87,7 @@ impl Builder<'_> {
                     _ => None,
                 };
                 if let Value::Color(c) = set.get(Property::TextDecorationColor) {
-                    color = argb(c);
+                    color = ink(c);
                 }
                 if let Value::Keyword(k) = set.get(Property::TextDecorationStyle) {
                     kind = k;
@@ -357,8 +357,8 @@ impl Builder<'_> {
         let set = style.pictures();
         let w = width_of(set, Property::TextStrokeWidth);
         let color = match set.get(Property::TextStrokeColor) {
-            Value::Color(c) => argb(c),
-            _ => argb(style.color(Property::TextColor)),
+            Value::Color(c) => ink(c),
+            _ => ink(style.color(Property::TextColor)),
         };
         if w <= 0.0 || color >> 24 == 0 {
             return;
@@ -383,8 +383,8 @@ impl Builder<'_> {
             v => atoms(self.tree.styles, v).unwrap_or(&[]),
         };
         let color = match set.get(Property::TextEmphasisColor) {
-            Value::Color(c) => argb(c),
-            _ => argb(style.color(Property::TextColor)),
+            Value::Color(c) => ink(c),
+            _ => ink(style.color(Property::TextColor)),
         };
         if color >> 24 == 0 {
             return;

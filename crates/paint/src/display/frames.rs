@@ -174,7 +174,8 @@ impl Builder<'_> {
             if round.is_some() {
                 let seen = |j: usize| sides[j].w > 0 && sides[j].color >> 24 != 0;
                 let relief = |i: usize| matches!(sides[i].style, Keyword::Inset | Keyword::Outset | Keyword::Groove | Keyword::Ridge);
-                let one = (0..4).filter(|&j| seen(j)).all(|j| (0..4).all(|o| !seen(o) || sides[o].color == sides[j].color && sides[o].style == sides[j].style));
+                // A clear side that has a width is not like the others.
+                let one = (0..4).filter(|&j| sides[j].w > 0).all(|j| seen(j) && (0..4).all(|o| !seen(o) || sides[o].color == sides[j].color && sides[o].style == sides[j].style));
                 let inner = inset(Edge::In);
                 for (n, i) in [0, 2, 1, 3].into_iter().enumerate() {
                     // The light sides meet the dark ones at the top right and at the bottom left.
@@ -199,7 +200,9 @@ impl Builder<'_> {
                         // The outer band of a groove goes on under the inner one.
                         let to = if relief(i) { Edge::In } else { to };
                         let from = if from == Edge::Half { Edge::HalfRound } else { from };
-                        self.round_side(line, i, (inset(from), inset(to)), (shape, inset(Edge::In)), same, !one || relief(i), color);
+                        // Solid sides in one color meet without a seam: each pixel is of one of them only.
+                        let side = if one && sides[i].style == Keyword::Solid { i + 4 } else { i };
+                        self.round_side(line, side, (inset(from), inset(to)), (shape, inset(Edge::In)), same, !one || relief(i), color);
                     }
                 }
                 continue;
@@ -275,8 +278,8 @@ impl Builder<'_> {
         }
         let w = if w > 0.0 { w.floor().max(1.0) as i32 } else { return };
         let color = match set.get(Property::OutlineColor) {
-            Value::Color(c) => argb(c),
-            _ => argb(style.color(Property::TextColor)),
+            Value::Color(c) => ink(c),
+            _ => ink(style.color(Property::TextColor)),
         };
         let b = border_box(f);
         // An offset under zero goes in to the middle of the box at most.
@@ -294,8 +297,8 @@ impl Builder<'_> {
     fn focus_ring(&mut self, f: &Fragment, style: &ComputedStyle, offset: i32) {
         let dark = self.tree.styles.dark(style);
         let inner = match style.pictures().get(Property::OutlineColor) {
-            Value::Color(c) => argb(c),
-            _ => argb(style.color(Property::TextColor)),
+            Value::Color(c) => ink(c),
+            _ => ink(style.color(Property::TextColor)),
         };
         let (white, black) = (0xffff_ffff, 0xff10_1010);
         // `-webkit-focus-ring-color` is a light gray on a dark page.

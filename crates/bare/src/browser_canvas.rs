@@ -577,7 +577,7 @@ fn draw<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s>,
 fn solid<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, op: Op) -> Res<'s, Option<u32>> {
     let v = s.get_str(this, if matches!(op, Op::Fill) { "fillStyle" } else { "strokeStyle" })?;
     let text = if matches!(s.type_of(v), bare_js_api::Type::String) { d.string_arg_s(s, v)? } else { String::new() };
-    Ok(style_color(&text).map(|c| raster2d::premul((c.a as u32) << 24 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32)))
+    Ok(style_color(&text).map(bare_css::wide::plain).map(|c| raster2d::premul((c.a as u32) << 24 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32)))
 }
 
 /// Half of `lineWidth`. A value that is not a positive number gives half of 1.

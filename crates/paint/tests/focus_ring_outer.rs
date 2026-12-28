@@ -51,9 +51,9 @@ fn the_outer_line_is_dark_in_a_dark_scheme() {
 
 #[test]
 fn a_button_with_a_radius_has_the_css_border() {
-    let native = draw("background-color:#efefef", "button");
-    assert_eq!(native.pixel(85, 20), 0xff76_7676);
-    assert_eq!(native.pixel(85, 21), 0xffef_efef);
+    let plain = draw("background-color:#efefef", "button");
+    assert_eq!(plain.pixel(85, 20), 0xffa8_a8a8);
+    assert_eq!(plain.pixel(85, 21), 0xffa8_a8a8);
     // `outset` with the color black: light at the top, dark at the bottom.
     let own = draw("background-color:#efefef;border-radius:9px", "button");
     assert_eq!((own.pixel(85, 20), own.pixel(85, 21)), (0xffa8_a8a8, 0xffa8_a8a8));

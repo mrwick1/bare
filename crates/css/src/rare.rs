@@ -1102,10 +1102,10 @@ pub(crate) fn group(p: Property) -> u32 {
         Translate | Rotate | Scale | Perspective | OffsetPath => groups::TURN | groups::BOX,
         TransformOrigin | PerspectiveOrigin | TransformBox | TransformStyle | BackfaceVisibility | OffsetAnchor | OffsetDistance | OffsetPosition | OffsetRotate => groups::TURN,
         ClipRule | Cx | Cy | R | Rx | Ry | X | Y | DominantBaseline | FillOpacity | FillRule | MarkerStart | MarkerMid | MarkerEnd | PaintOrder | StopColor | StopOpacity | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit
-        | StrokeOpacity | StrokeWidth | Stroke | Fill | StrokeDasharray | StrokeDashoffset | TextAnchor | VectorEffect | MaskType => groups::SVG,
+        | StrokeOpacity | StrokeWidth | Stroke | Fill | StrokeDasharray | StrokeDashoffset | ShapeRendering | TextAnchor | VectorEffect | MaskType => groups::SVG,
         TextWrapMode | WhiteSpaceCollapse | TextCombineUpright | TextOrientation | TextRendering | UnicodeBidi | Hyphens | HyphenateCharacter | LineBreak | Quotes | FontFeatureSettings | FontKerning | FontOpticalSizing
         | FontPalette | FontStretch | FontSynthesisWeight | FontSynthesisStyle | FontSynthesisSmallCaps | FontVariantAlternates | FontVariantEastAsian | FontVariantLigatures | FontVariantNumeric | FontVariationSettings
-        | TextDecorationSkipInk | CaretColor | AccentColor | ColorScheme | MathStyle | ImageOrientation | ImageRendering | PrintColorAdjust | ScrollbarColor | Resize | TouchAction | ShapeRendering | ColorInterpolation
+        | TextDecorationSkipInk | CaretColor | AccentColor | ColorScheme | MathStyle | ImageOrientation | ImageRendering | PrintColorAdjust | ScrollbarColor | Resize | TouchAction | ColorInterpolation
         | AnimationTimingFunction | AnimationDirection | AnimationFillMode | AnimationPlayState | AnimationComposition | ColorInterpolationFilters | FloodColor | FloodOpacity | LightingColor | Page | BreakAfter | BreakBefore | BreakInside | ContainerName => 0,
         // The few places that read them look at the set of the style: an anchored box, a control, a first letter.
         PositionAnchor | FieldSizing | InitialLetter => 0,
@@ -1869,6 +1869,7 @@ fn n(x: f32) -> String {
 }
 
 fn color_text(c: Color) -> String {
+    let c = crate::wide::plain(c);
     if c.a == 255 { format!("rgb({}, {}, {})", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, n((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)) }
 }
 

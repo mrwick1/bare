@@ -13,6 +13,15 @@ use std::hash::{Hash, Hasher};
 /// `in oklch longer hue`.
 pub type Mix = (Space, HueDirection);
 
+/// Is it Oklab, or Oklch the shorter way (true)?
+pub fn is_oklab(mix: Mix) -> Option<bool> {
+    match mix {
+        (Space::Oklab, _) => Some(false),
+        (Space::Oklch, HueDirection::Shorter) => Some(true),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gradient {
     pub form: Form,
@@ -209,8 +218,8 @@ pub(crate) fn read(name: &str, tokens: &mut Tokens<'_>) -> Option<Gradient> {
                 if modern {
                     mix = Some((Space::Oklab, HueDirection::Shorter));
                 }
-                // `rgb()` has an alpha of one byte, except with an origin color.
-                let byte = color::is_rgb(&f) && !tokens.rest().trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("from"));
+                // `rgb()` with commas has an alpha of one byte.
+                let byte = color::is_rgb(&f) && color::has_commas(tokens);
                 // A color that needs the element (`color-mix()` with `currentcolor`) is `currentcolor` (a gap, as in `box-shadow`).
                 crate::modern_color::read(&f, tokens).map(|e| {
                     let mut c = e.fine(Color::BLACK);

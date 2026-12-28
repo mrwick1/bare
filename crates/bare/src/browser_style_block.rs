@@ -201,8 +201,10 @@ fn written(property: Property, value: &Value, side: &Side) -> Option<String> {
             Lh(x) => format!("{x}lh"),
             Calc(_) => return None,
         },
-        Value::Color(c) if c.a == 255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),
-        Value::Color(c) => format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, (c.a as f32 / 255.0 * 1000.0).round() / 1000.0),
+        Value::Color(c) => {
+            let bare_css::color::Color { r, g, b, a } = bare_css::wide::plain(c);
+            if a == 255 { format!("rgb({r}, {g}, {b})") } else { format!("rgba({r}, {g}, {b}, {})", (a as f32 / 255.0 * 1000.0).round() / 1000.0) }
+        }
         Value::Grid(i) => match side.grids.get(i as usize)? {
             bare_css::grid::Grid::Motion(m) => bare_css::motion::text(property, m),
             g => bare_css::grid::text(g)?,

@@ -28,15 +28,16 @@ fn a_function_keeps_its_fractions() {
 }
 
 #[test]
-fn the_alpha_of_rgb_is_a_byte_and_the_one_of_hsl_is_not() {
-    near("rgb(10.5 0 0 / 0.33)", [10.5 / 255.0, 0.0, 0.0, 84.0 / 255.0]);
+fn the_alpha_is_a_byte_only_with_commas() {
+    near("rgb(10.5, 0, 0, 0.33)", [10.5 / 255.0, 0.0, 0.0, 84.0 / 255.0]);
+    near("rgb(10.5 0 0 / 0.33)", [10.5 / 255.0, 0.0, 0.0, 0.33]);
     near("hsl(0 0% 0% / 0.33)", [0.0, 0.0, 0.0, 0.33]);
     near("rgb(from black r g b / 0.33)", [0.0, 0.0, 0.0, 0.33]);
 }
 
 #[test]
 fn whole_bytes_need_no_fractions() {
-    for color in ["#123456", "teal", "rgb(1, 2, 3)", "rgb(0 0 0 / 0.33)", "currentcolor"] {
+    for color in ["#123456", "teal", "rgb(1, 2, 3)", "rgb(0, 0, 0, 0.33)", "currentcolor"] {
         assert_eq!(first(color), None, "{color}");
     }
 }

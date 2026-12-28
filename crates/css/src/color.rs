@@ -80,11 +80,23 @@ pub fn parse_function(name: &str, tokens: &mut Tokens<'_>) -> Option<Color> {
     Some(Color { r: to_byte(r), g: to_byte(g), b: to_byte(b), a: to_byte(a * 255.0) })
 }
 
-/// `parse_function` for a color stop: sRGB and alpha, 0 to 1. Chrome keeps the fractions there, except the one of the alpha of `rgb()`.
+/// `parse_function` for a color stop: sRGB and alpha, 0 to 1. Chrome keeps the fractions there, except the one of the alpha of `rgb()` with
+/// commas.
 pub(crate) fn parse_fine(name: &str, tokens: &mut Tokens<'_>) -> Option<[f32; 4]> {
+    let old = has_commas(tokens);
     let (rgb, a) = channels(name, tokens)?;
     let [r, g, b] = rgb.map(|v| v.clamp(0.0, 255.0) / 255.0);
-    Some([r, g, b, if is_rgb(name) { f32::from(to_byte(a * 255.0)) / 255.0 } else { a.clamp(0.0, 1.0) }])
+    Some([r, g, b, if old && is_rgb(name) { f32::from(to_byte(a * 255.0)) / 255.0 } else { a.clamp(0.0, 1.0) }])
+}
+
+/// Are the arguments that come next in the old form: `1, 2, 3, .4)`?
+pub(crate) fn has_commas(tokens: &Tokens<'_>) -> bool {
+    let mut depth = 0;
+    let end = tokens.rest().bytes().find(|&b| {
+        depth += i32::from(b == b'(') - i32::from(b == b')');
+        depth < 0 || depth == 0 && matches!(b, b',' | b'/')
+    });
+    end == Some(b',')
 }
 
 /// Is `name` the function `rgb` or `rgba`?
@@ -357,7 +369,7 @@ mod modern_tests {
 
     #[test]
     fn modern_primary_and_neutral_colors_are_not_dropped() {
-        assert_eq!(parsed("oklch(100% 0 0)"), Some(Color { r:255, g:255, b:255, a:255 }));
+        assert_eq!(parsed("oklch(100% 0 0)").map(crate::wide::plain), Some(Color { r:255, g:255, b:255, a:255 }));
         assert_eq!(parsed("color(srgb 1 0 0 / .5)"), Some(Color { r:255, g:0, b:0, a:128 }));
         assert!(parsed("oklch(48.8% .217 264)").is_some());
     }

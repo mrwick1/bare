@@ -253,6 +253,11 @@ fn luminance(c: Color) -> f32 {
 
 /// `Color` as `0xAARRGGBB`.
 pub fn argb(c: Color) -> u32 {
+    ink(bare_css::wide::plain(c))
+}
+
+/// `argb` for an item: a color out of sRGB stays the key that `wide.rs` knows.
+pub(crate) fn ink(c: Color) -> u32 {
     (c.a as u32) << 24 | (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32
 }
 
@@ -1348,7 +1353,7 @@ impl<'a> Builder<'a> {
             self.native(f, b, c);
         } else {
             let round = radii(self.tree.styles, style, f, b);
-            let bg = argb(style.color(Property::BackgroundColor));
+            let bg = ink(style.color(Property::BackgroundColor));
             match set {
                 Some(set) => self.rare_decor(f, i, set, style, line, (b, round, bg)),
                 None => {
@@ -1481,8 +1486,8 @@ impl<'a> Builder<'a> {
         let Value::Keyword(kind) = set.get(Property::ColumnRuleStyle) else { return };
         let width = effects::width_of(set, Property::ColumnRuleWidth).round() as i32;
         let color = match set.find(Property::ColumnRuleColor) {
-            Some(Value::Color(c)) => argb(c),
-            _ => argb(style.color(Property::TextColor)),
+            Some(Value::Color(c)) => ink(c),
+            _ => ink(style.color(Property::TextColor)),
         };
         let area = content_box(f, style);
         let Some((_, w, gap)) = bare_layout::columns::used(&self.tree, style, (area.x1 - area.x0) as f32) else { return };
@@ -1534,7 +1539,7 @@ impl<'a> Builder<'a> {
     fn mask(&mut self, f: &Fragment, set: Pictures, line: bool, b: IRect, bg: u32) -> bool {
         let Value::Number(id) = set.get(Property::MaskImage) else { return false };
         if bg >> 24 != 0 && f.node != self.propagated {
-            self.box_layer(line, f, set, crate::layer::MASK, id, b, b, bg);
+            self.box_layer(line, f, set, crate::layer::MASK, id, b, b, crate::wide::plain(bg));
         }
         true
     }
@@ -1632,7 +1637,7 @@ impl<'a> Builder<'a> {
         for s in list.iter().rev().filter(|s| s.inset == inset) {
             let c = s.color.unwrap_or(style.color(Property::TextColor));
             let (blur, dx, dy) = (px(s.blur).max(0.0), px(s.x), px(s.y));
-            let color = argb(c);
+            let color = ink(c);
             // How much the box grows.
             let e = if inset { -px(s.spread) } else { px(s.spread) };
             let r = [edge.r.x0, edge.r.y0, edge.r.x1, edge.r.y1].map(|v| v as f32);
@@ -1698,10 +1703,10 @@ impl<'a> Builder<'a> {
                 Value::Keyword(Keyword::None | Keyword::Hidden) => (0, 0, Dash::Solid),
                 _ if w <= 0.0 => (0, 0, Dash::Solid),
                 // The computed width is a whole number already (`Styles` snaps it, as Chrome does).
-                Value::Keyword(Keyword::Dashed) => (w as i32, argb(style.color(c)), Dash::Dashed),
-                Value::Keyword(Keyword::Dotted) => (w as i32, argb(style.color(c)), Dash::Dotted),
-                Value::Keyword(Keyword::Double | Keyword::Groove | Keyword::Ridge | Keyword::Inset | Keyword::Outset) => (w as i32, argb(style.relief(c as usize - Property::BorderTopColor as usize)), Dash::Relief),
-                _ => (w as i32, argb(style.color(c)), Dash::Solid),
+                Value::Keyword(Keyword::Dashed) => (w as i32, ink(style.color(c)), Dash::Dashed),
+                Value::Keyword(Keyword::Dotted) => (w as i32, ink(style.color(c)), Dash::Dotted),
+                Value::Keyword(Keyword::Double | Keyword::Groove | Keyword::Ridge | Keyword::Inset | Keyword::Outset) => (w as i32, ink(style.relief(c as usize - Property::BorderTopColor as usize)), Dash::Relief),
+                _ => (w as i32, ink(style.color(c)), Dash::Solid),
             }
         };
         let (top, tc, td) = side(Property::BorderTopWidth, Property::BorderTopStyle, Property::BorderTopColor);
@@ -2082,7 +2087,7 @@ impl<'a> Builder<'a> {
             Some(Value::Keyword(Keyword::CurrentColor)) if checked => self.tree.style(f.node).color(Property::TextColor),
             _ => Color { r: 0, g: 0x75, b: 0xff, a: 255 },
         };
-        let (blue, light) = if off { (0x4d76_7676, white) } else { (argb(accent), if luminance(accent) <= 0.3 { 0xffff_ffff } else { 0xff3b_3b3b }) };
+        let (blue, light) = if off { (0x4d76_7676, white) } else { (ink(accent), if luminance(accent) <= 0.3 { 0xffff_ffff } else { 0xff3b_3b3b }) };
         // A check box and a radio button are the largest square in the middle of the box.
         let side = (b.x1 - b.x0).min(b.y1 - b.y0);
         let square = IRect { x0: b.x0 + (b.x1 - b.x0 - side) / 2, y0: b.y0 + (b.y1 - b.y0 - side) / 2, x1: 0, y1: 0 };
@@ -2177,7 +2182,7 @@ impl<'a> Builder<'a> {
             a = IRect { x0, y0, x1: x0 + w, y1: y0 + h };
         }
         let at = |x: i32, y: i32| (x as f32, y as f32);
-        self.pen(&[at(a.x0, a.y0), at(a.x0 + (a.x1 - a.x0) / 2, a.y1), at(a.x1, a.y0)], 2.0, argb(style.color(Property::TextColor)));
+        self.pen(&[at(a.x0, a.y0), at(a.x0 + (a.x1 - a.x0) / 2, a.y1), at(a.x1, a.y0)], 2.0, ink(style.color(Property::TextColor)));
     }
 
     /// The text of a control, then the mark of a field whose text the host draws.
@@ -2205,7 +2210,7 @@ impl<'a> Builder<'a> {
         let part = self.tree.styles.generated(f.node, bare_css::selector::PLACEHOLDER);
         let mut own = style;
         let faint = || match part {
-            Some(s) => (argb(s.color(Property::TextColor)), s.get(Property::Opacity)),
+            Some(s) => (ink(s.color(Property::TextColor)), s.get(Property::Opacity)),
             None => (0xff75_7575, Value::Number(1.0)),
         };
         let mut ghost = |text: &str| {
@@ -2227,18 +2232,18 @@ impl<'a> Builder<'a> {
                 if v.is_empty() {
                     ghost(get(a.placeholder))
                 } else if is_password {
-                    ("\u{2022}".repeat(v.chars().count()), argb(style.color(Property::TextColor)))
+                    ("\u{2022}".repeat(v.chars().count()), ink(style.color(Property::TextColor)))
                 } else {
-                    (v.to_string(), argb(style.color(Property::TextColor)))
+                    (v.to_string(), ink(style.color(Property::TextColor)))
                 }
             }
-            Control::Label => (controls::label(&self.tree, f.node).to_string(), argb(style.color(Property::TextColor))),
+            Control::Label => (controls::label(&self.tree, f.node).to_string(), ink(style.color(Property::TextColor))),
             Control::Select => {
                 let text = match self.list.chosen.iter().find(|c| c.0 == f.node) {
                     Some(&(_, o)) => o.map(|o| controls::option_text(&self.tree, o)).unwrap_or_default(),
                     None => controls::selected_text(&self.tree, f.node),
                 };
-                (text, argb(style.color(Property::TextColor)))
+                (text, ink(style.color(Property::TextColor)))
             }
             // The text of a textarea is its child, and layout places it. Only the placeholder is ours. A hosted textarea
             // has its text drawn by the host: the placeholder shows when that value is empty.
@@ -2306,7 +2311,7 @@ impl<'a> Builder<'a> {
         let face = IRect { x0: content.x0, y0: snap(top), x1: snap(x + button), y1: snap(top + tall) }.intersect(content);
         self.list.items.push(Item::PushClip(content));
         self.face(face, bare_css::form::disabled(self.doc, f.node) == Some(true));
-        let color = argb(style.color(Property::TextColor));
+        let color = ink(style.color(Property::TextColor));
         if color >> 24 != 0 {
             let baseline = snap(content.y0 as f32 + controls::baseline(&self.tree, f.node, h));
             let after = self.list.files.iter().find(|e| e.0 == f.node).map_or(controls::NO_FILE.to_string(), |e| e.1.clone());
@@ -2584,7 +2589,7 @@ impl<'a> Builder<'a> {
             Value::Color(c) => c,
             _ => style.color(Property::TextColor),
         };
-        let color = self.ink.unwrap_or(argb(color));
+        let color = self.ink.unwrap_or(ink(color));
         let (x, y, side) = symbol.ink(&Metrics::of(style));
         // The top of the marker goes to a whole pixel, as the top of a text.
         let (x, y) = (f.rect.x + x, snap(f.rect.y) as f32 + y);
@@ -2609,11 +2614,11 @@ impl<'a> Builder<'a> {
 
     /// The item for the text that was just added at `at`. It drops the text again if nothing of it is on the canvas.
     fn run(&mut self, f: &Fragment, style: &ComputedStyle, m: Metrics, at: usize) {
-        let mut color = argb(style.color(Property::TextColor));
+        let mut color = ink(style.color(Property::TextColor));
         let set = if self.page.layers && style.has(groups::TEXT) { Some(style.pictures()) } else { None };
         if let Some(set) = set {
             if let Value::Color(c) = set.get(Property::TextFillColor) {
-                color = argb(c);
+                color = ink(c);
             }
         }
         color = self.ink.unwrap_or(color);
