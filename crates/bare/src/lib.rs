@@ -593,6 +593,7 @@ mod emulation_touch_tests;
 mod browser_style;
 mod browser_style_block;
 pub mod browser_computed;
+mod sheet_pieces;
 mod browser_used;
 pub mod browser_geometry;
 pub mod browser_motion;
@@ -782,6 +783,10 @@ mod browser_computed_shared_tests;
 mod browser_computed_frame_tests;
 #[cfg(test)]
 mod browser_computed_sheet_tests;
+#[cfg(test)]
+mod browser_sheet_growth_tests;
+#[cfg(test)]
+mod sheet_pieces_tests;
 #[cfg(test)]
 mod browser_shared_shadow_tests;
 #[cfg(test)]

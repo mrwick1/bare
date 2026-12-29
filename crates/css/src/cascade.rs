@@ -1463,6 +1463,8 @@ impl RuleSet {
         // An element that does not match now can match later: keep each answer of a `:has()`, as the cascade does.
         let open = crate::has_answers::Open::new(std::mem::take(&mut k.has));
         let (mut elements, had) = (0, out.len());
+        // Only a rule that reads an ancestor asks the filter.
+        let climbs = changed.iter().any(|&s| self.sheets[s as usize].entries.clone().any(|i| self.entries[i as usize].ancestors[0] != 0));
         let mut filter = AncestorFilter::new(index.bigs(&self.entries).is_some());
         let mut candidates = Vec::new();
         let mut stack = vec![(doc.root(), false)];
@@ -1487,8 +1489,10 @@ impl RuleSet {
                 if candidates.iter().any(hit) {
                     out.push((node, false));
                 }
-                filter.add_element(doc, node);
-                stack.push((node, true));
+                if climbs && doc.last_child(node).is_some() {
+                    filter.add_element(doc, node);
+                    stack.push((node, true));
+                }
             }
             let mut child = doc.last_child(node);
             while let Some(c) = child {
