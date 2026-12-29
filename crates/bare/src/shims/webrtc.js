@@ -889,7 +889,12 @@
         return st(this).remote ? true : null;
       }
       get sctp() {
-        return st(this).sctp || null;
+        var s = st(this), application = /^m=application [1-9]\d* .*SCTP/m;
+        if (s.sctp) return s.sctp;
+        if (application.test(s.local?.sdp || "") || application.test(s.remote?.sdp || ""))
+          return s.pendingSctp || (s.pendingSctp = new RTCSctpTransport(MAKE));
+        s.pendingSctp = null;
+        return null;
       }
       getConfiguration() {
         return Object.assign({}, st(this).config);
@@ -1215,7 +1220,7 @@
         s.ice = "closed";
         s.conn = "closed";
         s.closed = true;
-        if (s.sctp) st(s.sctp).state = "closed";
+        if (this.sctp) st(this.sctp).state = "closed";
         rtc(6, s.id);
         delete PCS[s.id];
         for (var k in s.chans) {
@@ -1344,7 +1349,7 @@
           }),
         );
       } else if (kind === 9) {
-        var t = s.sctp || (s.sctp = new RTCSctpTransport(MAKE)),
+        var t = s.sctp || (s.sctp = s.pendingSctp || new RTCSctpTransport(MAKE)),
           q = st(t);
         q.size = b === null ? 0 : b;
         q.channels = c;

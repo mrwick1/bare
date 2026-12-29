@@ -102,9 +102,12 @@ fn a_negotiated_data_channel_reports_its_sctp_transport() {
             if (a.sctp !== null || b.sctp !== null) return 'premature SCTP transport';
             a.createDataChannel('chat');
             await a.setLocalDescription(await a.createOffer());
+            const offered = a.sctp;
+            if (offered?.state !== 'connecting') return 'missing SCTP transport after local offer';
             await b.setRemoteDescription(a.localDescription);
             await b.setLocalDescription(await b.createAnswer());
             await a.setRemoteDescription(b.localDescription);
+            if (a.sctp !== offered) return 'SCTP transport was replaced';
             const states = [a.sctp?.state, b.sctp?.state];
             a.close();
             b.close();
