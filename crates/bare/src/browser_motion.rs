@@ -46,7 +46,7 @@ use bare_css::cascade::{ComputedStyle, RuleSet, StyleMap, Styles};
 use bare_css::grid::Grid;
 use bare_css::motion::{INFINITE, Motion};
 use bare_css::values::{Keyword, Length, Property, Value as Cv, all_longhands};
-use bare_html::dom::{NodeData, NodeId};
+use bare_html::dom::{Document, NodeData, NodeId};
 use crate::browser_scheduler::Task;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -264,6 +264,23 @@ fn animation_items(styles: &Rc<Styles>, rules: &RuleSet, s: &ComputedStyle) -> V
     out
 }
 
+/// The next node in tree order that is not inside `n`.
+fn after(doc: &Document, mut n: NodeId) -> Option<NodeId> {
+    loop {
+        if let Some(next) = doc.next_sibling(n) {
+            return Some(next);
+        }
+        n = doc.parent(n)?;
+    }
+}
+
+/// Have two styles of two cascades the same values for all that a transition reads? A `calc()` or a list has a number that only its own cascade
+/// knows, so a style with one says no.
+fn unchanged(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    let known = |p: Property, v: Cv| discrete(p) || !matches!(v, Cv::Grid(_) | Cv::Length(Length::Calc(_)));
+    a == b && Property::ALL[..Property::CORE].iter().all(|&p| known(p, b.get(p))) && b.pictures().iter().all(|p| known(p.0, p.1))
+}
+
 fn hidden(s: &ComputedStyle) -> bool {
     s.get(Property::Display) == Cv::Keyword(Keyword::None)
 }
@@ -336,27 +353,23 @@ impl<E: Eng> Dom<E> {
         let mut seen_props: HashSet<(NodeId, String)> = HashSet::new();
         let mut starts: Vec<(NodeId, Item)> = Vec::new();
         let mut begins: Vec<(NodeId, Anim)> = Vec::new();
-        let mut stack = vec![doc.root()];
-        while let Some(n) = stack.pop() {
+        // The elements whose transitions can end here: the list of theirs is read at each change.
+        let moving: HashSet<NodeId> = self.motion.s.borrow().transitions.keys().map(|k| k.0).collect();
+        // Many elements share one style: the answer of `unchanged` for each pair of an old and a new one, by address.
+        let mut same: HashMap<(*const ComputedStyle, *const ComputedStyle), bool> = HashMap::new();
+        let mut next = Some(doc.root());
+        while let Some(n) = next {
             it.charge_o(1)?;
-            let kids: Vec<NodeId> = doc.children(n).collect();
-            stack.extend(kids.into_iter().rev());
-            if !matches!(doc.data(n), NodeData::Element { .. }) {
-                continue;
-            }
-            let Some(s) = styles.style(n) else {
-                // Not rendered: its children are not either, and there is nothing to start.
-                stack.truncate(stack.len() - doc.children(n).count());
-                continue;
-            };
-            if hidden(s) {
-                stack.truncate(stack.len() - doc.children(n).count());
-                continue;
-            }
+            let style = if matches!(doc.data(n), NodeData::Element { .. }) { styles.style(n).filter(|s| !hidden(s)).map(Some) } else { Some(None) };
+            // Not rendered: its children are not either, and there is nothing to start.
+            next = style.and_then(|_| doc.children(n).next()).or_else(|| after(&doc, n));
+            let Some(s) = style.flatten().filter(|s| has_motion(s)) else { continue };
             let new_calc = |i: u32| styles.calc(i);
             let new_grid = |i: u32| Some(styles.grid(i));
             let before = old.as_ref().and_then(|o| o.style(n));
-            for item in transition_items(styles, s, before) {
+            // Nearly all elements: they show what they showed, so nothing starts.
+            let items = if moving.contains(&n) || before.is_some_and(|b| !*same.entry((b, s)).or_insert_with(|| unchanged(b, s))) { transition_items(styles, s, before) } else { Vec::new() };
+            for item in items {
                 seen_props.insert((n, item.name.clone()));
                 let Some(before) = before else { continue };
                 // The same plain values: nothing changed.
