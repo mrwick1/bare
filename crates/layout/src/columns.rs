@@ -132,6 +132,9 @@ pub(crate) fn flow(cx: &mut Cx, node: NodeId, space: Space, top_open: bool, bp: 
         return Kids::of(bottom, kids.baseline());
     }
     let mut all = cx.out.split_off(from);
+    if let Some(k) = &mut cx.keep {
+        k.cut(&all);
+    }
     for f in &mut all {
         f.end -= from as u32;
     }

@@ -698,7 +698,8 @@ pub(crate) fn sized_with(cx: &mut Cx, node: NodeId, space: Space, forced: Option
             cx.set_rel(node, offset);
         }
     }
-    if position != Keyword::Static && cx.waiting > 0 {
+    // Only the ones inside it count: what waits before this block must not change its layout.
+    if position != Keyword::Static && cx.waiting > waiting {
         // The containing block of the absolute boxes inside: this padding box.
         // The scrollbars are not in it: absolute boxes measure from the client edge.
         let gx = if bars.0 { bar } else { 0.0 };
