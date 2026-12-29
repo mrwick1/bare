@@ -199,6 +199,8 @@ struct Bigs {
 /// One long list, split. A rule goes under the hash of its rarest ancestor (a tag, id or class that an ancestor of the element must have,
 /// see `ancestor_hashes`), or in `rest` when it has none. An element needs only `rest` and the groups for the hashes on its path.
 /// The three arrays are flat: group `i` is `list[starts[i]..starts[i + 1]]`, under the hash `keys[i]` (sorted, no repeats).
+/// A rule that names the parent (`.grid > *`) goes in `child` under a tag, id or class of the parent. An ancestor key would offer it to every
+/// element below `.grid`.
 struct Big {
     keys: Box<[u32]>,
     /// An open-addressing table of the groups, by key: `probe[at]` is the group plus one, or 0. Twice the keys, a power of two.
@@ -206,26 +208,42 @@ struct Big {
     starts: Box<[u32]>,
     list: Box<[u32]>,
     rest: Box<[u32]>,
+    /// The rules under a key of the parent. Its own `rest` and `child` are empty.
+    child: Option<Box<Big>>,
 }
 
 impl Big {
     /// Split `rules`, in their order. `None` when fewer than half of them have a key: the split would not remove much.
     fn split(rules: &[u32], entries: &[Entry]) -> Option<Big> {
+        let (mut above, mut child) = (Vec::new(), Vec::new());
+        for &r in rules {
+            let selector = &entries[r as usize].selector;
+            match parent_hashes(selector) {
+                [0, ..] => above.push((r, ancestor_hashes(selector))),
+                hashes => child.push((r, hashes)),
+            }
+        }
+        let mut big = Self::group(&above);
+        if (big.list.len() + child.len()) * 2 < rules.len() {
+            return None;
+        }
+        big.child = (!child.is_empty()).then(|| Box::new(Self::group(&child)));
+        Some(big)
+    }
+
+    /// Put each rule under the rarest of its hashes, or in `rest` when it has none (0 ends the hashes).
+    fn group(rules: &[(u32, [u32; 4])]) -> Big {
         // How many rules each hash could be the key of: the rarest one is the key.
-        let hashes: Vec<[u32; 4]> = rules.iter().map(|&r| ancestor_hashes(&entries[r as usize].selector)).collect();
         let mut seen: HashMap<u32, u32, BuildHasherDefault<Fnv>> = HashMap::default();
-        for h in hashes.iter().flatten().filter(|&&h| h != 0) {
+        for h in rules.iter().flat_map(|r| &r.1).filter(|&&h| h != 0) {
             *seen.entry(*h).or_default() += 1;
         }
         let (mut keyed, mut rest) = (Vec::new(), Vec::new());
-        for (&r, hashes) in rules.iter().zip(&hashes) {
+        for (r, hashes) in rules {
             match hashes.iter().take_while(|&&h| h != 0).min_by_key(|h| seen[h]) {
-                Some(&h) => keyed.push((h, r)),
-                None => rest.push(r),
+                Some(&h) => keyed.push((h, *r)),
+                None => rest.push(*r),
             }
-        }
-        if keyed.len() * 2 < rules.len() {
-            return None;
         }
         keyed.sort_unstable();
         let (mut keys, mut starts) = (Vec::new(), Vec::new());
@@ -236,7 +254,7 @@ impl Big {
             }
         }
         starts.push(keyed.len() as u32);
-        Some(Big { probe: Self::probe_of(&keys).into(), keys: keys.into(), starts: starts.into(), list: keyed.iter().map(|k| k.1).collect(), rest: rest.into() })
+        Big { probe: Self::probe_of(&keys).into(), keys: keys.into(), starts: starts.into(), list: keyed.iter().map(|k| k.1).collect(), rest: rest.into(), child: None }
     }
 
     /// The table of the groups of `keys` (sorted, no repeats).
@@ -275,8 +293,17 @@ impl Big {
     /// Add to `out` the rules that may match an element with this path: `rest`, and the groups of the hashes that the path may have.
     /// Gives the number of look-ups, as work for the step charge.
     #[inline]
-    fn collect(&self, filter: &AncestorFilter, out: &mut Vec<u32>) -> u64 {
+    fn collect(&self, doc: &Document, el: NodeId, filter: &AncestorFilter, out: &mut Vec<u32>) -> u64 {
         out.extend_from_slice(&self.rest);
+        let mut work = 0;
+        if let Some(child) = &self.child {
+            filter.with_parent(doc, el, |hashes| {
+                work = hashes.len() as u64;
+                for i in hashes.iter().filter_map(|&h| child.find(h)) {
+                    out.extend_from_slice(&child.list[child.starts[i] as usize..child.starts[i + 1] as usize]);
+                }
+            });
+        }
         let mut group = |i: usize| out.extend_from_slice(&self.list[self.starts[i] as usize..self.starts[i + 1] as usize]);
         // Look up the shorter of the two: the keys in the filter (it may say yes for a hash that is not on the path: the matcher decides),
         // or the hashes of the path in the keys (a binary search for each).
@@ -286,14 +313,14 @@ impl Big {
                     group(i);
                 }
             }
-            self.keys.len() as u64
+            work + self.keys.len() as u64
         } else {
             for &(h, _) in &filter.path {
                 if let Some(i) = self.find(h) {
                     group(i);
                 }
             }
-            filter.path.len() as u64
+            work + filter.path.len() as u64
         }
     }
 }
@@ -431,7 +458,7 @@ impl Index {
         // A list that is not over `split_from` has no split: no look-up in `bigs`.
         let mut put = |list: &Vec<u32>, big: &dyn Fn(&Bigs) -> Option<&Big>| {
             if SPLIT && list.len() > self.split_from && let Some(b) = bigs.and_then(big) {
-                work += b.collect(filter, out);
+                work += b.collect(doc, el, filter, out);
             } else {
                 out.extend_from_slice(list);
             }
@@ -1148,7 +1175,9 @@ impl RuleSet {
         }
         let index = &self.index;
         let bigs = index.big.get().and_then(|b| b.as_deref()).map_or(0, |b| {
-            let one = |big: &Big| (big.keys.len() + big.probe.len() + big.starts.len() + big.list.len() + big.rest.len()) * 4;
+            fn one(big: &Big) -> usize {
+                (big.keys.len() + big.probe.len() + big.starts.len() + big.list.len() + big.rest.len()) * 4 + big.child.as_ref().map_or(0, |c| size_of::<Big>() + one(c))
+            }
             slots(&b.by_id) + slots(&b.by_class) + slots(&b.by_tag) + slots(&b.by_attr)
                 + b.by_id.iter().map(|(k, v)| k.len() + one(v)).sum::<usize>()
                 + b.by_class.values().map(one).sum::<usize>()
@@ -1492,6 +1521,9 @@ impl RuleSet {
         selector.compounds[0].simples.extend(self.within.iter().cloned().map(Simple::Container));
         self.user |= crate::selector::user_flags(&selector);
         self.scopes.add(&selector);
+        if scope == 0 {
+            own_nearest(&mut selector);
+        }
         self.reach.take();
         let index = self.entries.len() as u32;
         if let Some(which) = generated {
@@ -4477,11 +4509,27 @@ struct AncestorFilter {
     track: bool,
     /// The distinct hashes on the path, each with how many elements of the path have it. The filter alone cannot give the hashes back.
     path: Vec<(u32, u32)>,
+    /// The hashes of one element: the parent of the last element that asked (`with_parent`). Siblings ask one after the other.
+    parent: RefCell<(Option<NodeId>, Vec<u32>)>,
 }
 
 impl AncestorFilter {
     fn new(track: bool) -> AncestorFilter {
-        AncestorFilter { counts: Box::new([0; 4096]), track, path: Vec::new() }
+        AncestorFilter { counts: Box::new([0; 4096]), track, path: Vec::new(), parent: RefCell::default() }
+    }
+
+    /// The hashes of the parent of `el` in its tree: what `>` reads. None for a parent that is no element.
+    #[inline]
+    fn with_parent(&self, doc: &Document, el: NodeId, f: impl FnOnce(&[u32])) {
+        let (parent, mut last) = (doc.parent(el), self.parent.borrow_mut());
+        if last.0 != parent {
+            last.0 = parent;
+            last.1.clear();
+            if let Some(p) = parent {
+                element_hashes(doc, p, &mut |h| last.1.push(h));
+            }
+        }
+        f(&last.1);
     }
 
     fn places(h: u32) -> [usize; 2] {
@@ -4623,6 +4671,52 @@ fn ancestor_hashes(selector: &Selector) -> [u32; 4] {
         }
     }
     out
+}
+
+/// The hashes of up to 4 ids and classes that the parent of a matching element must have, or of its tag when it needs no id or class. All 0 when
+/// the selector does not name the parent.
+fn parent_hashes(selector: &Selector) -> [u32; 4] {
+    let mut out = [0; 4];
+    let [first, parent, ..] = &selector.compounds[..] else { return out };
+    if first.combinator != Combinator::Child {
+        return out;
+    }
+    let names = parent.simples.iter().filter_map(|s| match s {
+        Simple::Id(id) => Some(name_hash(1, id)),
+        Simple::Class(class) => Some(class_hash(*class)),
+        _ => None,
+    });
+    for (o, h) in out.iter_mut().zip(names) {
+        *o = h;
+    }
+    if out[0] == 0 && let Some(Simple::Tag(t)) = parent.simples.iter().find(|s| matches!(s, Simple::Tag(_))) {
+        out[0] = tag_hash(*t);
+    }
+    out
+}
+
+/// `:lang(fr) p` asks: has an ancestor of the `p` a nearest `lang` that is `fr`? That nearest `lang` is on an ancestor of the `p` too, so the test of
+/// the own `lang` of each ancestor gives the same answer, with one walk up and not one from each ancestor. For the leftmost compound with nothing else
+/// in it, and a rule of the document (in a shadow tree the nearest `lang` can be outside the tree).
+fn own_nearest(selector: &mut Selector) {
+    let [.., right, left] = &mut selector.compounds[..] else { return };
+    fn nearest(s: &Simple) -> bool {
+        matches!(s, Simple::Complex(c) if c.nearest)
+    }
+    fn own(s: &mut Simple) {
+        if let Simple::Complex(c) = s {
+            let tests = c.args[0][1].simples.drain(1..).map(|t| vec![t]).collect();
+            *s = Simple::Is(tests);
+        }
+    }
+    if right.combinator != Combinator::Descendant {
+        return;
+    }
+    match &mut left.simples[..] {
+        [s] if nearest(s) => own(s),
+        [Simple::Is(args)] if args.iter().all(|a| matches!(&a[..], [s] if nearest(s))) => args.iter_mut().for_each(|a| own(&mut a[0])),
+        _ => {}
+    }
 }
 
 /// The addresses of the `@import` rules at the start of a style sheet that match the window (see `at_rules::imports`).
