@@ -410,8 +410,10 @@ fn share_texts(old: &[PlanPart], parts: &mut [PlanPart]) {
 /// trees with other sheets in `trees`. `None`: build the rules again.
 fn update_rules(doc: &mut bare_html::dom::Document, old: Built, parts: &[PlanPart], edits: &mut Vec<u32>, trees: &mut Vec<NodeId>) -> Option<RuleSet> {
     let root = doc.root();
-    let of_page = |all: &[PlanPart]| all.iter().filter(|p| p.0 == root).cloned().collect::<Vec<_>>();
-    let (was, now) = (of_page(&old.key), of_page(parts));
+    fn of_page(all: &[PlanPart], root: NodeId) -> Vec<&PlanPart> {
+        all.iter().filter(|p| p.0 == root).collect()
+    }
+    let (was, now) = (of_page(&old.key, root), of_page(parts, root));
     let start = was.iter().zip(&now).take_while(|(a, b)| a == b).count();
     let mut end = 0;
     if start < was.len() {
