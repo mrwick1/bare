@@ -58,9 +58,15 @@ pub fn reads_attrs(styles: &Styles) -> bool {
     styles.any_style(|s| matches!(s.picture(Property::Content), Value::Number(id) if crate::urls::get(id as u32).is_some_and(|t| t.contains("attr("))))
 }
 
-/// Can the text of a generated box change when nothing at its element changed (a counter, a quote, `attr(x)`, `::first-letter`)?
+/// Can a text get or lose its `::first-letter` when nothing at its element changed?
 pub fn reads_far(styles: &Styles) -> bool {
-    !styles.with_part(LETTER).is_empty() || styles.any_style(asks) || reads_attrs(styles)
+    !styles.with_part(LETTER).is_empty()
+}
+
+/// Can the text of a generated box change when nothing at its element changed (a counter, a quote, `attr(x)`)? After `sync`,
+/// `Document::pseudo_since` has these boxes.
+pub fn reads_text(styles: &Styles) -> bool {
+    styles.has_generated() && (styles.any_style(asks) || reads_attrs(styles))
 }
 
 /// Does the text of the box depend on the boxes before it?

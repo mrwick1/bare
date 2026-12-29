@@ -97,6 +97,8 @@ pub(crate) struct Geometry {
     pub(crate) probe: Cell<Option<NodeId>>,
     /// The next layout gives each inline box a fragment (`getClientRects` of an empty `span` and of a `br`, `browser_rects.rs`).
     pub(crate) uncull: Cell<bool>,
+    /// `moved_texts` made the `::before` and `::after` nodes for the layout that comes now.
+    pub(crate) synced: Cell<bool>,
     /// The counts of the last window walk.
     sums: RefCell<Sums>,
     /// The layout of the last read, with the inputs it came from (`Dom::layout_shared`).
@@ -346,9 +348,7 @@ impl<E: Eng> Dom<E> {
         let l = self.geometry.lim.get();
         let t0 = crate::force::start();
         // The `::before` and `::after` nodes of `styles` (no change record: scripts do not see them).
-        if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            bare_css::generated::sync(&mut doc, styles);
-        }
+        self.sync_generated(styles);
         self.fit_controls(styles);
         let doc = self.doc.borrow();
         it.charge_o(doc.len() as u64)?;
