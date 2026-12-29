@@ -58,6 +58,8 @@ mod ids_tests;
 mod reclaim;
 pub use reclaim::Free;
 mod slots;
+#[cfg(test)]
+mod slots_kept_tests;
 
 use crate::doctype::Mode;
 use std::borrow::Cow;
@@ -2395,6 +2397,7 @@ impl Document {
         if self.may_hold_sheet(node) {
             self.sheets_moved();
         }
+        self.slots_linked(node, parent);
         let before = before.filter(|&b| b != node && self.parent(b) == Some(parent));
         let prev = self.child_before(parent, before);
         let n = &mut self.nodes[node.index()];
@@ -2428,6 +2431,7 @@ impl Document {
         if self.may_hold_sheet(node) {
             self.sheets_moved();
         }
+        self.slots_linked(node, parent);
         match prev {
             Some(p) => self.nodes[p.index()].next = next,
             None => self.nodes[parent.index()].first_child = next,
@@ -2478,6 +2482,7 @@ impl Document {
         self.revision += 1;
         self.name_revision += 1;
         self.sheets_moved();
+        self.slots_moved();
         self.mark_full();
         cut
     }
@@ -2504,6 +2509,7 @@ impl Document {
         self.revision += 1;
         self.name_revision += 1;
         self.sheets_moved();
+        self.slots_moved();
         self.mark_full();
     }
 
@@ -2523,6 +2529,7 @@ impl Document {
         self.revision += 1;
         self.name_revision += 1;
         self.sheets_moved();
+        self.slots_moved();
         self.mark_full();
     }
 
@@ -2613,6 +2620,7 @@ impl Document {
             self.revision += 1;
             self.name_revision += 1;
             self.sheets_moved();
+            self.slots_moved();
             let prefix = prefix.map(|p| self.intern(p));
             let uri = (ns == Ns::Other && !uri.is_empty()).then(|| self.intern(uri));
             self.foreign.insert(id.index() as u32, Foreign { ns, prefix, uri });
@@ -2852,6 +2860,7 @@ impl Document {
         self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_name(tag));
+        self.slots_attr(tag, name);
         self.note_name(name, value);
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
@@ -2903,6 +2912,7 @@ impl Document {
         self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_name(tag));
+        self.slots_attr(tag, name);
         self.class_sets.get_mut().remove(&el.index());
         if name == Atom::CLASS {
             self.class_cache.get_mut().forget(el.index());
