@@ -126,6 +126,8 @@ mod page_live_frame_wait_tests;
 #[cfg(test)]
 mod page_live_module_graph_tests;
 #[cfg(test)]
+mod page_live_module_scripts_tests;
+#[cfg(test)]
 mod page_live_module_once_tests;
 #[cfg(test)]
 mod page_live_slow_script_tests;
