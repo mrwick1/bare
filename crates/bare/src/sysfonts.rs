@@ -1,4 +1,4 @@
-//! The installed fonts for layout and paint (`bare_layout::web::System`): `fontconfig` gives the file for a name or a letter, the file is mapped,
+//! The installed fonts for layout and paint (`bare_layout::web::System`): `bare_os::fonts` gives the file for a name or a letter, the file is mapped,
 //! and its tables are made once for the process. All pages share them, and nothing is dropped: a process sees few different fonts.
 //!
 //! A program calls `start` before its first page. The library and its tests do not, so their pixels do not depend on the machine.
@@ -9,7 +9,7 @@ use bare_css::font_face::{Display, FontFace, Style};
 use bare_css::font_set::{Request, State, WebFace};
 use bare_layout::face_tables::FaceTables;
 use bare_layout::web::{Installed, System};
-use bare_os::fontconfig::{self, Found, Want};
+use bare_os::fonts::{self, Found, Want};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -24,7 +24,7 @@ struct Host {
     chars: Mutex<HashMap<(char, bool), Answer>>,
     /// By file and place in the file.
     faces: Mutex<HashMap<(PathBuf, u32), Answer>>,
-    /// The answers of `fontconfig` to this process and to the ones before it.
+    /// The answers of the system to this process and to the ones before it.
     answers: Mutex<Answers>,
 }
 
@@ -51,22 +51,26 @@ fn once<K: std::hash::Hash + Eq>(map: &Mutex<HashMap<K, Answer>>, key: K, ask: i
 }
 
 impl Host {
-    /// The face for a question: the kept answer, or else the one of `fontconfig`.
+    /// The face for a question: the kept answer, or else the one of the system.
     fn ask(&self, question: &str, ask: impl FnOnce() -> Option<Found>) -> Answer {
-        let found = self.answers.lock().unwrap_or_else(|e| e.into_inner()).get(question, fontconfig::sources, ask)?;
+        let found = self.answers.lock().unwrap_or_else(|e| e.into_inner()).get(question, fonts::sources, ask)?;
         once(&self.faces, (found.path.clone(), found.index), |_| open(&found))
     }
 }
 
 impl System for Host {
+    fn generic(&self, name: &str) -> Option<&'static str> {
+        fonts::generic(name)
+    }
+
     fn find(&self, family: &str, want: &Request) -> Answer {
         let italic = !matches!(want.style, Style::Normal);
         let key = (family.to_lowercase().into(), want.weight.to_bits(), want.stretch.to_bits(), italic);
-        once(&self.names, key, |(name, ..)| self.ask(&format!("family {} {} {italic} {name}", want.weight, want.stretch), || fontconfig::find(family, Want { weight: want.weight, stretch: want.stretch, italic })))
+        once(&self.names, key, |(name, ..)| self.ask(&format!("family {} {} {italic} {name}", want.weight, want.stretch), || fonts::find(family, Want { weight: want.weight, stretch: want.stretch, italic })))
     }
 
     fn for_char(&self, c: char, color: bool) -> Answer {
-        once(&self.chars, (c, color), |_| self.ask(&format!("letter {:x} {color}", c as u32), || fontconfig::for_char(c, color)))
+        once(&self.chars, (c, color), |_| self.ask(&format!("letter {:x} {color}", c as u32), || fonts::for_char(c, color)))
     }
 }
 
@@ -101,6 +105,6 @@ fn open(found: &Found) -> Answer {
 
 /// The installed font with this full name or PostScript name, for `local()`.
 pub(crate) fn local(name: &str) -> Option<crate::fonts::Loaded> {
-    let i = HOST.ask(&format!("name {name}"), || fontconfig::by_name(name))?;
+    let i = HOST.ask(&format!("name {name}"), || fonts::by_name(name))?;
     Some((i.face.state.clone(), i.tables.clone()))
 }

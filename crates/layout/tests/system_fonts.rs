@@ -33,6 +33,15 @@ fn face(bytes: &'static [u8]) -> Option<Arc<Installed>> {
 }
 
 impl System for Host {
+    fn generic(&self, name: &str) -> Option<&'static str> {
+        match name {
+            "serif" => Some("Times New Roman"),
+            "sans-serif" => Some("Arial"),
+            "cursive" => Some("Comic Sans MS"),
+            _ => None,
+        }
+    }
+
     fn find(&self, family: &str, _: &Request) -> Option<Arc<Installed>> {
         self.asked.lock().unwrap().push(family.into());
         match family {

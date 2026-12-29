@@ -1,6 +1,6 @@
 //! The trust roots of the OS. `bare-tls` parses and checks them.
 //!
-//! Unix has PEM bundle files. Windows has the "ROOT" system certificate store.
+//! Linux has PEM bundle files. Windows has the "ROOT" system certificate store. macOS has the trust settings of the Security framework.
 
 use std::io;
 
@@ -19,12 +19,112 @@ pub enum Roots {
     Der(Vec<Vec<u8>>),
 }
 
-/// Label for roots that come from the Windows store.
-pub const WINDOWS_LABEL: &str = "Windows ROOT store";
+/// Label for roots that come from the store of the OS and not from a file.
+pub const STORE_LABEL: &str = if cfg!(windows) { "Windows ROOT store" } else { "macOS trust settings" };
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn roots() -> io::Result<Roots> {
     Ok(Roots::PemFiles(&UNIX_PEM_PATHS))
+}
+
+/// The roots of the user, of the machine and of the system, less the ones that the user or the machine distrusts for TLS.
+#[cfg(target_os = "macos")]
+pub fn roots() -> io::Result<Roots> {
+    keychain::roots().map(Roots::Der).ok_or_else(|| io::Error::other("the Security framework gave no roots"))
+}
+
+#[cfg(target_os = "macos")]
+mod keychain {
+    use crate::framework::{CoreFoundation, Owned, P, framework};
+    use std::ptr::null;
+
+    framework!(Security, "/System/Library/Frameworks/Security.framework/Security", {
+        fn SecTrustSettingsCopyCertificates(u32, *mut P) -> i32;
+        fn SecTrustSettingsCopyTrustSettings(P, u32, *mut P) -> i32;
+        fn SecCertificateCopyData(P) -> P;
+        fn SecPolicyCopyProperties(P) -> P;
+    } {
+        kSecPolicyOid;
+        kSecPolicyAppleSSL;
+    });
+
+    /// `kSecTrustSettingsDomainUser`, `Admin` and `System`: the settings of the user win over the ones of the machine, and those over the system.
+    const DOMAINS: [u32; 3] = [0, 1, 2];
+    /// `kSecTrustSettingsResultTrustRoot`, `TrustAsRoot` and `Deny`. With no result in a setting, it is `TrustRoot`.
+    const TRUST_ROOT: u32 = 1;
+    const TRUST_AS_ROOT: u32 = 2;
+    const DENY: u32 = 3;
+
+    pub fn roots() -> Option<Vec<Vec<u8>>> {
+        let (cf, sec) = (CoreFoundation::get()?, Security::get()?);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for domain in DOMAINS {
+            let mut list = null();
+            // SAFETY: the call gives a new array of certificates, or an error for a domain with none (`errSecNoTrustSettings`).
+            let list = unsafe { ((sec.SecTrustSettingsCopyCertificates)(domain, &mut list) == 0).then(|| Owned::new(list)).flatten() };
+            let Some(list) = list else { continue };
+            // SAFETY: the certificates live as long as the array.
+            for cert in unsafe { cf.items(list.get()) } {
+                // SAFETY: `cert` is a live certificate, and the data is a new object.
+                let Some(der) = (unsafe { Owned::new((sec.SecCertificateCopyData)(cert)).map(|d| cf.bytes(d.get())) }) else { continue };
+                if seen.contains(&der) {
+                    continue;
+                }
+                // SAFETY: as above.
+                match unsafe { result(cf, sec, cert, domain) } {
+                    // Nothing about TLS here: the next domain decides.
+                    None => continue,
+                    Some(TRUST_ROOT | TRUST_AS_ROOT) => out.push(der.clone()),
+                    Some(_) => {}
+                }
+                seen.insert(der);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// What the settings of a certificate in one domain say about TLS servers, or `None` when they say nothing about them.
+    ///
+    /// # Safety
+    /// `cert` is a live certificate.
+    unsafe fn result(cf: &CoreFoundation, sec: &Security, cert: P, domain: u32) -> Option<u32> {
+        // SAFETY: the settings are an array of dictionaries with these types, and they live as long as the array.
+        unsafe {
+            let mut list = null();
+            if (sec.SecTrustSettingsCopyTrustSettings)(cert, domain, &mut list) != 0 {
+                return None;
+            }
+            // An empty array says: trust this root for everything.
+            let Some(list) = Owned::new(list) else { return Some(TRUST_ROOT) };
+            let settings = cf.items(list.get());
+            if settings.is_empty() {
+                return Some(TRUST_ROOT);
+            }
+            let mut out = None;
+            for s in settings {
+                let value = |key: &str| cf.string(key).map_or(null(), |k| (cf.CFDictionaryGetValue)(s, k.get()));
+                let policy = value("kSecTrustSettingsPolicy");
+                if !policy.is_null() {
+                    let about = Owned::new((sec.SecPolicyCopyProperties)(policy));
+                    let oid = about.as_ref().map_or(null(), |a| (cf.CFDictionaryGetValue)(a.get(), sec.kSecPolicyOid));
+                    if oid.is_null() || (cf.CFEqual)(oid, sec.kSecPolicyAppleSSL) == 0 {
+                        continue;
+                    }
+                }
+                let result = cf.number(value("kSecTrustSettingsResult")).map_or(TRUST_ROOT, |r| r as u32);
+                if result == DENY {
+                    return Some(DENY);
+                }
+                // Trust for one host name or one program is not trust for all: `bare` cannot keep such a limit, so it does not take the root.
+                let limited = ["kSecTrustSettingsPolicyString", "kSecTrustSettingsApplication"].iter().any(|k| !value(k).is_null());
+                if !limited {
+                    out = out.or(Some(result));
+                }
+            }
+            out
+        }
+    }
 }
 
 #[cfg(windows)]

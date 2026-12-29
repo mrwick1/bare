@@ -280,7 +280,7 @@ pub fn from_der(certs: &[Vec<u8>]) -> Result<TrustStore, Error> {
 pub fn load_system() -> Result<(TrustStore, &'static str), Error> {
     match bare_os::trust::roots() {
         Ok(bare_os::trust::Roots::PemFiles(paths)) => load_first(paths),
-        Ok(bare_os::trust::Roots::Der(certs)) => from_der(&certs).map(|s| (s, bare_os::trust::WINDOWS_LABEL)),
+        Ok(bare_os::trust::Roots::Der(certs)) => from_der(&certs).map(|s| (s, bare_os::trust::STORE_LABEL)),
         Err(_) => Err(Error::NoSystemStore),
     }
 }

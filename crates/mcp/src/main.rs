@@ -226,6 +226,7 @@ fn main() {
         let _monitor = bare_observe::process::Process::from_env(false).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
         return metrics::stats(std::env::args().nth(2));
     }
+    bare_os::fs::raise_open_files();
     bare::sysfonts::start();
     // `--file-root DIR` turns on `file:` pages for the files under DIR. Only the user sets it, in the configuration of the server: no tool argument does.
     let mut args = std::env::args().skip(1);
