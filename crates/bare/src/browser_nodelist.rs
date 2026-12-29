@@ -10,7 +10,7 @@
 //!
 //! The native `Document` is the one source of truth. A list stores only its name; it never stores a node wrapper.
 //! - A list is a host-indexed heap object (`Heap::new_indexed`, like `NamedNodeMap`). `length` and each index are answered
-//!   by `Dom::indexed_len` / `indexed_item`, from a cache of native `NodeId`s that is valid for one `Document::revision`.
+//!   by `Dom::indexed_len` / `indexed_item`, from a cache of native `NodeId`s that is valid for one `Document::revision` (`tree_revision` for a list of children).
 //! - The revision moves at every public native change that can alter a tree query (link, detach, attribute set or removal,
 //!   a namespace). A change made by script, parser, import or a native host call therefore invalidates the cache the same way.
 //! - The heap callbacks have no `Interp` and cannot charge, so they never scan. When the revision is not the cached one
@@ -144,12 +144,22 @@ pub(crate) fn item<E: Eng>(d: &Dom<E>, owner: E::Obj, index: usize) -> Option<Re
 /// Does `prepare` have nothing to do for `l`?
 #[inline]
 fn is_fresh<E: Eng>(d: &Dom<E>, l: &List) -> bool {
-    l.rev == Some(d.doc.borrow().revision())
+    l.rev == Some(rev_of(&d.doc.borrow(), &l.src))
+}
+
+/// The number that moves when the members of a list over `src` can change.
+#[inline]
+fn rev_of(doc: &bare_html::dom::Document, src: &Src) -> u64 {
+    match src {
+        // The nodes in a list of children, by their names at most.
+        Src::Of(_, kind) if *kind != crate::browser_table::FORM => doc.tree_revision(),
+        _ => doc.revision(),
+    }
 }
 
 fn fresh<E: Eng>(d: &Dom<E>, l: &List) -> Result<bool, Pending> {
     let doc = d.doc.try_borrow().map_err(|_| Pending::Busy)?;
-    Ok(l.rev == Some(doc.revision()))
+    Ok(l.rev == Some(rev_of(&doc, &l.src)))
 }
 
 /// `Host::fill_indexed`: make the cache fresh and the wrapper of member `index`. `Ok(false)`: `owner` is not a list.
@@ -173,36 +183,32 @@ pub(crate) fn fill<E: Eng>(d: &Dom<E>, it: &mut E::Vm, owner: E::Obj, index: u32
 
 /// Make the cache of the list `owner` fresh. It is the only place that scans the document for a list.
 fn prepare<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, owner: E::Obj) -> Res<'s, ()> {
-    let (src, cached, base) = {
+    let (src, base) = {
         let t = d.nl.s.borrow();
-        let Some(l) = t.lists.get(&owner) else { return Ok(()) };
+        let Some(l) = t.lists.get(&owner).filter(|l| !is_fresh(d, l)) else { return Ok(()) };
         (match &l.src {
             Src::Name(n) => Ok(n.clone()),
             Src::Options(st) => Err((*st, 0)),
             Src::Selected(st) => Err((*st, 1)),
             Src::Labels(c) => Err((*c, 2)),
             Src::Of(n, k) => Err((*n, 3 + *k)),
-        }, l.rev, t.cached_ids - l.ids.len())
+        }, t.cached_ids - l.ids.len())
     };
     let name = match src {
         Ok(n) => n,
         Err((owner_node, mode)) => {
-            if cached == Some(d.doc.borrow().revision()) {
-                return Ok(());
-            }
             let ids = match mode {
                 0 | 1 => old::<E, _>(s, |it| crate::browser_select::list_ids(d, it, owner_node, mode == 1))?,
                 2 => old::<E, _>(s, |it| crate::browser_controls::label_ids(d, it, owner_node))?,
                 m if m >= 3 + CHILD_NODES => d.kids_s(s, owner_node, m == 3 + CHILDREN)?,
                 m => crate::browser_table::ids(d, s, owner_node, m - 3)?,
             };
-            let rev = d.doc.borrow().revision();
             let mut t = d.nl.s.borrow_mut();
             let t = &mut *t;
             if let Some(l) = t.lists.get_mut(&owner) {
                 t.cached_ids = base + ids.len();
                 l.ids = ids;
-                l.rev = Some(rev);
+                l.rev = Some(rev_of(&d.doc.borrow(), &l.src));
             }
             return Ok(());
         }
@@ -210,9 +216,6 @@ fn prepare<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, owner: E::Obj) -> Res<'s, 
     let (rev, ids) = {
         let doc = d.doc.borrow();
         let rev = doc.revision();
-        if cached == Some(rev) {
-            return Ok(());
-        }
         let mut out = Vec::new();
         s.charge(1)?;
         if let Some(atom) = doc.find_atom("name") {

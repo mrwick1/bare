@@ -786,6 +786,8 @@ mod browser_computed_sheet_tests;
 #[cfg(test)]
 mod browser_sheet_growth_tests;
 #[cfg(test)]
+mod browser_nodelist_tree_tests;
+#[cfg(test)]
 mod sheet_pieces_tests;
 #[cfg(test)]
 mod browser_shared_shadow_tests;

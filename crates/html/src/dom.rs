@@ -461,6 +461,8 @@ pub struct Document {
     // Moves at every change that can alter a tree query: a node joins or leaves the tree, an attribute is set or removed, an
     // element gets a namespace. See `revision`.
     text_revision: u64,
+    // The attribute changes counted in `revision`. See `tree_revision`.
+    attr_changes: u64,
     // Moves at every edit of the text of an existing node. See `text_revision`.
     name_revision: u64,
     // Moves at every attribute write on a `link`, `style` or `base`, and every child that joins or leaves one. See `sheet_revision`.
@@ -1269,6 +1271,7 @@ impl Document {
             quiet: 0,
             mode: Mode::Standards,
             text_revision: 0,
+            attr_changes: 0,
             name_revision: 0,
             sheet_revision: 0,
             sheet_read: Default::default(),
@@ -1329,6 +1332,12 @@ impl Document {
     /// sheet, so those keep to `revision`.
     pub fn style_revision(&self) -> u64 {
         self.revision + self.animations
+    }
+
+    /// `revision` without the changes of attributes and of form states: it moves when a node joins or leaves a list of children. Then a list that
+    /// reads only which node is where (`childNodes`, `children`, `table.rows`) is still right.
+    pub fn tree_revision(&self) -> u64 {
+        self.revision - self.attr_changes - self.ui_revision
     }
 
     /// `style_revision` without the attribute changes that layout reads only through the styles (`quiet_attr`): `data-*`, `aria-*`, `class`, `id`,
@@ -2836,6 +2845,7 @@ impl Document {
         }
         let span = self.push_text(value);
         self.revision += 1;
+        self.attr_changes += 1;
         self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_name(tag));
@@ -2886,6 +2896,7 @@ impl Document {
             self.id_set(el, None);
         }
         self.revision += 1;
+        self.attr_changes += 1;
         self.quiet += u64::from(self.quiet_attr(el, name));
         self.name_revision += u64::from(self.names_attr(name));
         self.sheet_revision += u64::from(self.sheet_read.get() && self.is_sheet_name(tag));
