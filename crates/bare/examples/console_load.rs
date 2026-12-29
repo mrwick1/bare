@@ -104,9 +104,12 @@ fn retain(b: &mut Browser, scale: usize) {
     }
     expect("sum", sum.to_string(), (0..n).sum::<usize>().to_string());
     let extra: Vec<Value> = recs.iter().take(10).map(|r| r.args[0]).collect();
-    collect(b, &extra);
+    // The other records are garbage now: an object and an array each. Their cells may not be read again, so count them.
+    let freed = b.collect(&extra).unwrap_or_else(|e| die(format!("collect {e:?}"))).objects;
     expect("held", b.it.get_str(extra[9], "k"), "9".into());
-    expect("freed", b.it.get_str(recs[n - 1].args[0], "k"), "?".into());
+    if freed < 2 * n - extra.len() {
+        die(format!("freed {freed} objects of {n} records"));
+    }
 }
 
 fn format(b: &mut Browser, scale: usize) {
