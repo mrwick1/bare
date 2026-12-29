@@ -2,14 +2,30 @@
 //!
 //! `in_frame` lends the running `Browser` of the child (`Kids::lend`) to a new `Page`, runs the driver's closure on it, and gives the
 //! `Browser` back. So every call of `Page` (`inspect`, `click`, `fill_text`, `query_all`) works on the child, with its own layout and
-//! its own viewport (the border box of the iframe), and the driver needs no second set of calls. The wrapper keeps nothing between two
-//! calls: the layout is made again, and a ref of the child is tied to the number of its document (`Kids::gen`), not to the wrapper.
+//! its own viewport (the border box of the iframe), and the driver needs no second set of calls. Between two
+//! calls the page keeps the frame of the child (`View`: styles and layout), and the next wrapper updates it for what changed. A ref of the child is tied to
+//! the number of its document (`Kids::gen`), not to the wrapper.
 //! The wrapper does not run the child's tasks: the tasks of a child run in the turns of the parent (`Browser::kids_turn`), so a driver
 //! ticks the top page. A frame is named `f1` for the first child page of a page (the slot number plus one, so the number 0 is free for the top page), and the path of a child of that child is `f1>f2`.
 
 use crate::browser_any::AnyBrowser;
 use crate::page::{Page, Source};
 use bare_html::dom::NodeId;
+
+/// The frame of a child page between two calls of `in_frame`.
+pub(crate) struct View {
+    id: u32,
+    /// The number of the document in the child page.
+    doc: u64,
+    /// `None`: a driver looked at the child pages of the child only.
+    frame: Option<crate::browser_ui::Frame>,
+    key: (usize, [u64; 8]),
+    /// The views of the child pages of the child.
+    views: Vec<View>,
+}
+
+/// The most child pages of one page that keep a frame: a frame is as big as the layout of its page.
+const VIEWS: usize = 4;
 
 impl Page {
     /// The frame of an iframe element of this document: its slot number, its state (`loading`, `loaded`, `failed`) and its path. `None`:
@@ -39,7 +55,21 @@ impl Page {
         let mut inner = Page::new(Source::Browser(Box::new(AnyBrowser::New(*b))), (w as u32, h as u32));
         inner.kid = (doc_no as usize, path);
         inner.quiet = true;
+        if let Some(i) = self.views.iter().position(|v| v.id == id) {
+            let v = self.views.remove(i);
+            if v.doc == doc_no {
+                // The tasks of the child ran since: its next frame looks at the key.
+                (inner.frame, inner.key, inner.views, inner.stale) = (v.frame, v.key, v.views, true);
+            }
+        }
         let r = f(&mut inner);
+        let (frame, views) = (inner.frame.take(), std::mem::take(&mut inner.views));
+        if frame.is_some() || !views.is_empty() {
+            if self.views.len() == VIEWS {
+                self.views.remove(0);
+            }
+            self.views.push(View { id, doc: doc_no, frame, key: inner.key, views });
+        }
         if let Source::Browser(b) = inner.source
             && let AnyBrowser::New(b) = *b
             && let Some(parent) = self.source.browser()
