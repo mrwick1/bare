@@ -170,6 +170,8 @@ struct Index {
     other: Vec<u32>,
     /// The rules with `:focus` or `:focus-visible` in the last part. Only the element with the focus reads them.
     focus: Vec<u32>,
+    /// The rules with `:root` in the last part. Only a root element reads them.
+    root: Vec<u32>,
     /// The long lists, split by an ancestor key. Made at the first look-up after a `push`.
     big: std::cell::OnceCell<Option<Box<Bigs>>>,
     /// A list over this length is split. A field so that a test can make small lists split, or never.
@@ -180,7 +182,7 @@ struct Index {
 
 impl Default for Index {
     fn default() -> Index {
-        Index { by_id: Buckets::default(), by_class: ClassBuckets::default(), by_tag: Buckets::default(), by_attr: Buckets::default(), other: Vec::new(), focus: Vec::new(), big: std::cell::OnceCell::new(), split_from: SPLIT_FROM, longest: 0 }
+        Index { by_id: Buckets::default(), by_class: ClassBuckets::default(), by_tag: Buckets::default(), by_attr: Buckets::default(), other: Vec::new(), focus: Vec::new(), root: Vec::new(), big: std::cell::OnceCell::new(), split_from: SPLIT_FROM, longest: 0 }
     }
 }
 
@@ -343,10 +345,14 @@ impl Index {
         let last = &selector.compounds[0].simples;
         let list = if last.iter().any(|s| matches!(s, Simple::User(crate::selector::User::Focus | crate::selector::User::FocusVisible))) {
             &mut self.focus
+        } else if last.iter().any(|s| matches!(s, Simple::Root)) {
+            &mut self.root
         } else if let Some(Simple::Id(id)) = last.iter().find(|s| matches!(s, Simple::Id(_))) {
             self.by_id.entry(id.clone()).or_default()
-        } else if let Some(&Simple::Class(class)) = last.iter().find(|s| matches!(s, Simple::Class(_))) {
+        } else if let Some(class) = self.by_class.rarest(last) {
             self.by_class.list(class)
+        } else if self.push_is(index, last) {
+            return;
         } else if let Some(&Simple::Attr { name, .. }) = last.iter().find(|s| matches!(s, Simple::Attr { .. })) {
             // Every attribute test needs the attribute: an element without it never matches.
             self.by_attr.entry(name).or_default()
@@ -357,6 +363,40 @@ impl Index {
         };
         list.push(index);
         self.longest = self.longest.max(list.len());
+    }
+
+    /// A last part with no id and no class of its own, but with an `:is()` or `:where()`: the rule goes under a key of each argument
+    /// (`:is(.a:hover, .a.b)`, `:is(h1, h2)`). An element with two of the keys gets the rule twice (`in_order`). Gives `false`, and adds nothing,
+    /// when an argument has no key, or when it has only a tag or an attribute and the last part has one too.
+    fn push_is(&mut self, index: u32, last: &[Simple]) -> bool {
+        let own = last.iter().any(|s| matches!(s, Simple::Tag(_) | Simple::Attr { .. }));
+        let keys: Option<Vec<&Simple>> = last.iter().find_map(|s| match s {
+            Simple::Is(args) => args.iter().map(|a| self.key(a, own)).collect(),
+            Simple::Complex(c) if !c.not && !c.nearest => c.args.iter().map(|a| self.key(&a[0].simples, own)).collect(),
+            _ => None,
+        });
+        for key in keys.iter().flatten() {
+            let list = match key {
+                Simple::Id(id) => self.by_id.entry(id.clone()).or_default(),
+                Simple::Class(class) => self.by_class.list(*class),
+                Simple::Attr { name, .. } => self.by_attr.entry(*name).or_default(),
+                Simple::Tag(tag) => self.by_tag.entry(*tag).or_default(),
+                _ => unreachable!("`key` gives no other"),
+            };
+            if list.last() != Some(&index) {
+                list.push(index);
+                self.longest = self.longest.max(list.len());
+            }
+        }
+        keys.is_some()
+    }
+
+    /// What an element must have to match the compound: an id, else its rarest class, else (not with `strong`) an attribute or a tag.
+    fn key<'a>(&self, compound: &'a [Simple], strong: bool) -> Option<&'a Simple> {
+        let find = |f: fn(&Simple) -> bool| compound.iter().find(|s| f(s));
+        find(|s| matches!(s, Simple::Id(_)))
+            .or_else(|| self.by_class.rarest(compound).and_then(|c| compound.iter().find(|s| **s == Simple::Class(c))))
+            .or_else(|| if strong { None } else { find(|s| matches!(s, Simple::Attr { .. })).or_else(|| find(|s| matches!(s, Simple::Tag(_)))) })
     }
 
     /// Add to `out` the rules that may match the element: the ones in the lists for its id, its classes, its attributes and its tag, and the "other" list.
@@ -400,6 +440,9 @@ impl Index {
         if !self.focus.is_empty() && doc.user().focus == Some(el) {
             put(&self.focus, &|_| None);
         }
+        if !self.root.is_empty() && crate::matching::is_root(doc, el) {
+            put(&self.root, &|_| None);
+        }
         if let NodeData::Element { name, attrs } = *doc.data(el) {
             if let Some(list) = self.by_tag.get(&name) {
                 put(list, &|b| b.by_tag.get(&name));
@@ -426,6 +469,13 @@ impl Index {
         });
         work
     }
+}
+
+/// The matched rules in their order, each one once: a rule can be under more than one key of an element (`Index::push_is`).
+#[inline(always)]
+fn in_order(rules: &mut Vec<u32>) {
+    rules.sort_unstable();
+    rules.dedup();
 }
 
 /// The rules of one shadow tree (the sheets of its `<style>` elements and of its adopted sheets).
@@ -463,6 +513,17 @@ impl ClassBuckets {
             Some(&n) if n != 0 => Some(&self.lists[n as usize - 1]),
             _ => None,
         }
+    }
+
+    /// The class of the compound with the shortest list so far. Atomic CSS puts one class in front of each rule (`.dir.a1`, `.dir.a2`): under
+    /// that class, each element that has it reads all the rules.
+    #[inline]
+    fn rarest(&self, compound: &[Simple]) -> Option<ClassId> {
+        let mut classes = compound.iter().filter_map(|s| if let &Simple::Class(c) = s { Some(c) } else { None });
+        let first = classes.next()?;
+        // Most compounds have one class: no look-up of its list.
+        let Some(second) = classes.next() else { return Some(first) };
+        [first, second].into_iter().chain(classes).min_by_key(|&c| self.get(c).map_or(0, Vec::len))
     }
 
     /// The list of the class, made when it is new.
@@ -928,7 +989,7 @@ impl RuleSet {
         }
         let (mut candidates, mut matched) = (Vec::new(), Vec::new());
         self.match_shadowed(doc, el, if doc.has_shadow_roots() { scope_of(doc, el) } else { 0 }, &filter, &mut (&mut candidates, &mut matched));
-        matched.sort_unstable();
+        in_order(&mut matched);
         let own = doc.find_atom("style").and_then(|a| doc.attr(el, a)).unwrap_or("");
         let hint = crate::hints::Hints::new(doc).and_then(|h| h.of(doc, el));
         let input = self.pending.as_ref().and_then(|all| all.get(&el)).map(Vec::as_slice);
@@ -1140,7 +1201,7 @@ impl RuleSet {
             + lists(&index.by_tag, |_| 0)
             + lists(&index.by_attr, |_| 0)
             + index.other.capacity() * 4
-            + index.focus.capacity() * 4
+            + (index.focus.capacity() + index.root.capacity()) * 4
             + bigs
             + slots(&self.shadows)
             + self.parts.capacity() * 4
@@ -1664,7 +1725,7 @@ impl RuleSet {
                             }
                         }
                     }
-                    matched.sort_unstable();
+                    in_order(&mut matched);
                     // The order of the rules is their place in the list, so the key of the cache and the result do not depend on the buckets.
                     let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
                     let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
@@ -1829,7 +1890,7 @@ impl RuleSet {
                         }
                     }
                 }
-                matched.sort_unstable();
+                in_order(&mut matched);
                 let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
                 let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
                 let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
@@ -1994,7 +2055,7 @@ impl RuleSet {
                     matched.push(i);
                 }
             }
-            matched.sort_unstable();
+            in_order(&mut matched);
             let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
             let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
@@ -2053,7 +2114,7 @@ impl RuleSet {
                     matched.push(i);
                 }
             }
-            matched.sort_unstable();
+            in_order(&mut matched);
             let animated = if doc.has_animated() { doc.own_style(node, style_atom) } else { None };
             let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
@@ -2230,7 +2291,7 @@ impl RuleSet {
                 out.push(i);
             }
         }
-        out.sort_unstable();
+        in_order(out);
         !out.is_empty()
     }
 

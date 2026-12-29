@@ -172,7 +172,10 @@ fn found(rules: &RuleSet, doc: &Document) -> Vec<(NodeId, Vec<u32>)> {
             continue;
         }
         rules.candidates(doc, node, &mut candidates, &filter);
-        // A rule is offered once, however many ancestors have its key (an element that repeats a class is the only way to get one twice).
+        // A rule is offered once, however many ancestors have its key. An element that repeats a class can get one twice, and so can an
+        // element with the keys of two arguments of an `:is()`.
+        candidates.sort_unstable();
+        candidates.dedup_by(|a, b| a == b && rules.entries[*a as usize].selector.compounds[0].simples.iter().any(|s| matches!(s, Simple::Is(_) | Simple::Complex(_))));
         let tokens: Vec<&str> = doc.attr(node, Atom::CLASS).unwrap_or("").split_ascii_whitespace().collect();
         let (mut once, mut distinct) = (candidates.clone(), tokens.clone());
         once.sort_unstable();

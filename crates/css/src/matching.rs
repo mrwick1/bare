@@ -255,8 +255,14 @@ fn root_matches(doc: &Document, el: NodeId, simple: &Simple) -> bool {
             Some(n) if n != doc.root() => el == n || up == n && matches!(doc.data(n), NodeData::Document),
             _ => up == doc.root(),
         },
-        _ => matches!(doc.data(up), NodeData::Document),
+        _ => is_root(doc, el),
     }
+}
+
+/// Is `el` the root element of a document (`:root`)?
+#[inline]
+pub(crate) fn is_root(doc: &Document, el: NodeId) -> bool {
+    doc.parent(el).is_some_and(|up| matches!(doc.data(up), NodeData::Document))
 }
 
 /// Inlined by hand: a call for each simple selector makes `querySelectorAll` 8% slower, and the compiler does not always see it.
