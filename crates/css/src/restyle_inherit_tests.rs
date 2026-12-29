@@ -1,6 +1,6 @@
 //! A new parent style goes down only as far as the children read it.
 
-use bare_html::{dom::{DAMAGE_FRAME, Document, NodeData, NodeId}, tree::parse};
+use bare_html::{dom::{ContainerBox, DAMAGE_FRAME, Document, NodeData, NodeId}, tree::parse};
 
 use crate::{cascade::{Origin, RuleSet, Styles, UA_CSS}, values::{Property, Value}};
 
@@ -69,12 +69,14 @@ fn random_styles_equal_a_full_cascade() {
         .a { opacity: inherit; margin-left: inherit } .b { background: inherit; color: var(--c, blue) } .c { width: var(--p); --p: inherit }\
         .d { transform: inherit; float: inline-start } .e { display: inherit } .f { font: inherit; height: 2em } .g { all: inherit } .h { all: unset; box-sizing: inherit }\
         .i { --c: inherit; border: 1px solid; outline-offset: inherit } .j { zoom: inherit; padding-left: inherit } .k::before { content: 'x'; opacity: inherit; color: inherit }\
-        .l { color: light-dark(red, blue); vertical-align: inherit } .m { background-color: revert; max-width: inherit; clip-path: inherit } .d .a { top: 1px }";
+        .l { color: light-dark(red, blue); vertical-align: inherit } .m { background-color: revert; max-width: inherit; clip-path: inherit } .d .a { top: 1px }\
+        .c { height: 3cqw } .f { letter-spacing: calc(1px + 1cqh) } @container (width > 200px) { .b { top: 4px } .e { --c: pink } } .l { padding-top: var(--w) } .m { --w: 2cqmin }";
     const STYLES: [&str; 30] = [
         "opacity:.5", "opacity:.7", "transform:translateX(4px)", "transform:rotate(9deg)", "color:red", "--c:green", "--c:red", "--p:9px", "margin-left:7px", "margin-left:3px", "background:#abc", "background:linear-gradient(red,blue)", "display:none",
         "display:block", "display:flex", "font-size:30px", "direction:rtl", "writing-mode:vertical-rl", "zoom:2", "zoom:1.5;padding-left:4px", "color-scheme:dark", "outline-offset:3px", "width:50px;max-width:60px", "clip-path:circle(5px)", "vertical-align:top",
         "box-sizing:border-box", "visibility:hidden", "white-space:pre", "", "padding-left:9px",
     ];
+    const ROUNDS: usize = 12;
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut rnd = |n: usize| {
         seed ^= seed << 13;
@@ -84,7 +86,7 @@ fn random_styles_equal_a_full_cascade() {
     };
     let class = |i: usize| ((b'a' + i as u8) as char).to_string();
     let mut restyled = 0;
-    for round in 0..std::env::var("RR").map_or(12, |v| v.parse().unwrap()) {
+    for round in 0..ROUNDS {
         let mut doc = parse("<!doctype html><body></body>");
         for _ in 0..40 {
             let els = elements(&doc);
@@ -104,7 +106,11 @@ fn random_styles_equal_a_full_cascade() {
             for _ in 0..1 + rnd(3) {
                 let els = elements(&doc);
                 let pick = els[2 + rnd(els.len() - 2)];
-                match rnd(8) {
+                match rnd(9) {
+                    8 if round % 2 == 0 => {
+                        let size = |w| ContainerBox { w, h: 100.0, em: 16.0, rem: 16.0, axes: 3, names: Box::default() };
+                        doc.set_containers((0..rnd(4)).map(|_| (els[2 + rnd(els.len() - 2)], size([100.0, 300.0][rnd(2)]))).collect());
+                    }
                     0 => doc.set_attr(pick, "class", &class(rnd(14))),
                     1 => drop(doc.insert_element(pick, None, "div", &[("class", &class(rnd(14)))])),
                     2 if doc.children(pick).count() < 3 && els.len() > 20 && pick != els[2] => doc.detach(pick),

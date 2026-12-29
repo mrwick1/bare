@@ -1044,8 +1044,8 @@ impl RuleSet {
         let hint = crate::hints::Hints::new(doc).and_then(|h| h.of(doc, el));
         let input = self.pending.as_ref().and_then(|all| all.get(&el)).map(Vec::as_slice);
         let mut k = styles.kept.take()?;
-        let cx = self.kept_cx(styles, &mut k);
-        cx.enter(doc, el);
+        let cx = self.kept_cx(doc, styles, &mut k);
+        cx.el.set(Some(el));
         let mut out = Vec::new();
         for text in texts {
             let inline = format!("{own}{ANIMATED}{text}");
@@ -1906,7 +1906,7 @@ impl RuleSet {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
         let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, used: 0, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
-        let mut cx = Cx { view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)), flow: Cell::default(), font: Cell::default(), own: Cell::default() };
+        let mut cx = Cx { doc, el: Cell::default(), view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)), flow: Cell::default(), font: Cell::default(), own: Cell::default() };
         let style_atom = doc.find_atom("style");
         let hints = crate::hints::Hints::new(doc);
         let mut filter = AncestorFilter::new(TRACK);
@@ -1949,7 +1949,7 @@ impl RuleSet {
                     let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
                     let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
                     let hint = hints.as_ref().and_then(|h| h.of(doc, node));
-                    cx.enter(doc, node);
+                    cx.el.set(Some(node));
                     let id = self.style_of::<PENDING>(&mut styles, &mut memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
                     styles.of_node[node.index()] = id;
                     let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
@@ -2026,7 +2026,7 @@ impl RuleSet {
         if styles.of_node.len() < doc.len() {
             styles.of_node.resize(doc.len(), NONE);
         }
-        let cx = self.kept_cx(styles, &mut k);
+        let cx = self.kept_cx(doc, styles, &mut k);
         let style_atom = doc.find_atom("style");
         let hints = crate::hints::Hints::new(doc);
         let mut ok = true;
@@ -2119,7 +2119,7 @@ impl RuleSet {
                 let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
                 let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
                 let hint = hints.as_ref().and_then(|h| h.of(doc, node));
-                cx.enter(doc, node);
+                cx.el.set(Some(node));
                 let id = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
                 if Some(node) == html && styles.styles[id as usize].px(Property::FontSize) != k.rem {
                     // `rem` changes: the cache of the cascade does not see it. The root element is the first root, so no node has a new style yet.
@@ -2211,12 +2211,14 @@ impl RuleSet {
     }
 
     /// A `Cx` that adds to the value lists of `styles` and to the indexes of `k`, so that equal values keep their numbers.
-    fn kept_cx(&self, styles: &mut Styles, k: &mut StyleKeep) -> Cx<'_> {
-        self.kept_cx_in(styles, k, self.layer_order())
+    fn kept_cx<'a>(&'a self, doc: &'a Document, styles: &mut Styles, k: &mut StyleKeep) -> Cx<'a> {
+        self.kept_cx_in(doc, styles, k, self.layer_order())
     }
 
-    fn kept_cx_in(&self, styles: &mut Styles, k: &mut StyleKeep, layer_order: Vec<u32>) -> Cx<'_> {
+    fn kept_cx_in<'a>(&'a self, doc: &'a Document, styles: &mut Styles, k: &mut StyleKeep, layer_order: Vec<u32>) -> Cx<'a> {
         Cx {
+            doc,
+            el: Cell::default(),
             view: self.view(),
             boxed: Cell::new(false),
             root_font_size: k.rem,
@@ -2287,7 +2289,7 @@ impl RuleSet {
             filter.add_element(doc, a);
             shadow |= in_shadow(a);
         }
-        let cx = self.kept_cx(styles, &mut k);
+        let cx = self.kept_cx(doc, styles, &mut k);
         let style_atom = doc.find_atom("style");
         let hints = crate::hints::Hints::new(doc);
         let (mut candidates, mut matched): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
@@ -2311,7 +2313,7 @@ impl RuleSet {
             let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
             let hint = hints.as_ref().and_then(|h| h.of(doc, node));
-            cx.enter(doc, node);
+            cx.el.set(Some(node));
             parent = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
             filter.add_element(doc, node);
         }
@@ -2351,7 +2353,7 @@ impl RuleSet {
             chain.filter.add_element(doc, a);
             chain.open.push(a);
         }
-        let mut cx = self.kept_cx_in(styles, &mut k, std::mem::take(&mut chain.layers));
+        let mut cx = self.kept_cx_in(doc, styles, &mut k, std::mem::take(&mut chain.layers));
         let (style_atom, hints) = (chain.style_atom, chain.hints.as_ref());
         let (mut candidates, mut matched) = (std::mem::take(&mut chain.candidates), std::mem::take(&mut chain.matched));
         let mut parent = if first == 0 { 0 } else { styles.of_node[path[first - 1].index()] };
@@ -2370,7 +2372,7 @@ impl RuleSet {
             let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
             let hint = hints.and_then(|h| h.of(doc, node));
-            cx.enter(doc, node);
+            cx.el.set(Some(node));
             parent = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
             styles.of_node[node.index()] = parent;
             if doc.parent(node) == Some(doc.root()) {
@@ -2566,8 +2568,8 @@ impl RuleSet {
             return None;
         }
         let mut k = styles.kept.take()?;
-        let cx = self.kept_cx(styles, &mut k);
-        cx.enter(doc, el);
+        let cx = self.kept_cx(doc, styles, &mut k);
+        cx.el.set(Some(el));
         let id = if self.pending.is_some() { self.style_of::<true>(styles, &mut k.memo, parent, &matched, (None, None), &cx, None) } else { self.style_of::<false>(styles, &mut k.memo, parent, &matched, (None, None), &cx, None) };
         Self::put_back(cx, styles, k);
         Some(styles.styles[id as usize].clone())
@@ -2578,7 +2580,7 @@ impl RuleSet {
     // Hot path: each argument is a separate register, a bundle struct would add indirection.
     #[allow(clippy::too_many_arguments)]
     fn style_of<const PENDING: bool>(&self, styles: &mut Styles, memo: &mut Memo, parent: u32, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>), cx: &Cx<'_>, input: Option<&[InputDeclaration]>) -> u32 {
-        let shared = inline.is_none() && !cx.boxed.get();
+        let shared = inline.is_none();
         let (mut heir, mut key) = (0, 0);
         if shared {
             // Parents that give a child the same values share the entry. When the rules read more of the parent (`inherit`), it says `NONE`
@@ -2594,6 +2596,7 @@ impl RuleSet {
             }
         }
         cx.own.set(false);
+        cx.boxed.set(false);
         self.ensure(matched);
         let around = &styles.styles[parent as usize];
         let style = loop {
@@ -2636,7 +2639,7 @@ impl RuleSet {
         if cx.own.get() {
             memo.own.insert(id);
         }
-        if shared {
+        if shared && !cx.boxed.get() {
             let mut keep = |key, parent, style| memo.cache.entry(key).or_default().push(CacheEntry { parent, rules: matched.into(), hint: hint.map(Into::into), style });
             if !cx.own.get() {
                 keep(key, heir, id);
@@ -3331,9 +3334,12 @@ pub(crate) fn hash_values(mut h: u64, values: &[Value]) -> u64 {
 type Merges = HashMap<(u32, Vec<u32>), u32, BuildHasherDefault<Fnv>>;
 
 struct Cx<'a> {
+    doc: &'a Document,
+    /// The element that is computed now, until its container is in `view`.
+    el: Cell<Option<NodeId>>,
     /// The window, and the container of the element that is computed now.
     view: Cell<calc::View>,
-    /// The document has containers: a style can depend on the place of the element, so it is not found by its rules (`style_of`).
+    /// The style that is made now has a unit of a container (`asks_box`).
     boxed: Cell<bool>,
     /// The font size of the `html` element, for `rem`. 16 until we know it.
     root_font_size: f32,
@@ -3386,6 +3392,9 @@ impl Cx<'_> {
         if l.reads_font() {
             self.asks_font();
         }
+        if l.reads_box() {
+            self.asks_box();
+        }
         l.to_px(font_size, self.root_font_size, self.view.get())
     }
 
@@ -3406,13 +3415,16 @@ impl Cx<'_> {
         self.view.set((w, h, cw, ch, ex, zero, lh));
     }
 
-    /// The next style is the one of `el`.
-    #[inline(always)]
-    fn enter(&self, doc: &Document, el: NodeId) {
-        if doc.has_containers() {
-            self.boxed.set(true);
+    /// The style has a `cqw` or the like: it depends on the place of the element, so its rules alone do not find it (`style_of`).
+    #[cold]
+    #[inline(never)]
+    fn asks_box(&self) {
+        self.boxed.set(true);
+        if let Some(el) = self.el.take()
+            && self.doc.has_containers()
+        {
             let (w, h, _, _, ex, zero, lh) = self.view.get();
-            let (cw, ch) = crate::container::units(doc, el, (w, h));
+            let (cw, ch) = crate::container::units(self.doc, el, (w, h));
             self.view.set((w, h, cw, ch, ex, zero, lh));
         }
     }
@@ -4630,6 +4642,9 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
 
 /// A length in pixels, for a length that is not a percent. `em` is a multiple of `font_size`.
 fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
+    if matches!(l, Length::Cqw(_) | Length::Cqh(_) | Length::Cqmin(_) | Length::Cqmax(_)) {
+        cx.asks_box();
+    }
     let (w, h, cw, ch, ex, zero, lh) = cx.view.get();
     match l {
         Length::Px(x) => x,
