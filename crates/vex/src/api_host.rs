@@ -10,8 +10,8 @@
 //! (`\0host`, slot 0, no attributes) that holds `kind << 32 | key`. The slow paths of property access ask the host through
 //! [`Realm::hs_walk`] (reads and `in`), [`Realm::get_own_h`], [`Realm::own_key_list_h`] and [`Realm::hs_write`] (the host's `named_write`).
 //! A read that stops with `Pending::Fill` or `Item::Missing` runs `Host::fill` and reads again (`Realm::hs_ask`). None of them costs
-//! anything while `HostState::active` is false. An inline cache never fills for a host object (`get_field_slow`, `set_field_slow`), and
-//! the shape of such an object has the hidden key, so no other object shares it.
+//! anything while `HostState::active` is false. A read cache fills for a host object only when the host answers
+//! after the chain ([`Realm::hs_first`]), a write cache never. The shape of such an object has the hidden key, so no other object shares it.
 //!
 //! **Lazy members.** `set_lazy` sets `F_LAZYM`. A property lookup that misses on a marked object asks `Host::lazy_member` once for each (object,
 //! name) until the next collection, and then reads again.

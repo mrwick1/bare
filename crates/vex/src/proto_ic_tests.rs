@@ -202,3 +202,27 @@ fn a_getter_is_found_from_an_entry_and_follows_each_change() {
     let all: Vec<(&str, &str)> = cases.iter().map(|c| c.as_str()).zip(want).chain([(own, "50"), (far, "50")]).collect();
     check(&all);
 }
+
+#[test]
+fn a_setter_is_found_from_an_entry_and_follows_each_change() {
+    let warm = "function w(x, v) { x.g = v; } var r = ''; function t(x, v) { for (var i = 0; i < 4; i++) w(x, v); r += ' '; }";
+    let own = "var r = 0, o = {set g(v) { r += v; }}; for (var i = 0; i < 50; i++) o.g = 1;";
+    let far = "class A { set g(v) { r += v; } } class B extends A {} var r = 0, o = new B(); for (var i = 0; i < 50; i++) o.g = 1;";
+    for src in [own, far] {
+        assert!(entries(src) > 0, "{src}");
+    }
+    // The texts are those of Chrome.
+    let cases = [
+        // Another setter, no setter, a value, a nearer setter, another prototype.
+        ("class A { set g(v) { r += 'a' + v; } } class B extends A {} var o = new B(); t(o, 1); Object.defineProperty(A.prototype, 'g', {set(v) { r += 'b' + v; }}); t(o, 2); Object.defineProperty(A.prototype, 'g', {set: undefined, get() { return 1; }}); t(o, 3); Object.defineProperty(A.prototype, 'g', {value: 3, writable: false}); t(o, 4); delete A.prototype.g; Object.defineProperty(B.prototype, 'g', {set(v) { r += 'c' + v; }, configurable: true}); t(o, 5); Object.setPrototypeOf(o, A.prototype); t(o, 6); r += o.g", "a1a1a1a1 b2b2b2b2   c5c5c5c5  6"),
+        // Own setters: objects of one shape have their own. Then a value.
+        ("function mk(n) { var x = {}; Object.defineProperty(x, 'g', {set: function (v) { r += n + v; }, get() { return 7; }, configurable: true}); return x; } var a = mk('x'), b = mk('y'); t(a, 1); t(b, 2); t(a, 3); Object.defineProperty(a, 'g', {value: 5, configurable: true, writable: true}); t(a, 4); r += a.g; t(b, 5); delete b.g; t(b, 6); r += b.g; t(mk('z'), 7)", "x1x1x1x1 y2y2y2y2 x3x3x3x3  4y5y5y5y5  6z7z7z7z7 "),
+        // The receiver is `this`. A throw. A read and a write at one place. An own value hides the setter.
+        ("class A { constructor(n) { this.n = n; } set g(v) { if (this.n === 99) throw 'E'; this.n += v; } get g() { return this.n; } } var a = new A(1), b = new A(99); t(a, 1); try { t(b, 1); } catch (e) { r += e; } for (var i = 0; i < 6; i++) { a.g += 1; a.g++; } r += a.n; var h = Object.create(a, {g: {value: 1, writable: true}}); t(h, 2); r += h.g + ' ' + a.g", " E24575 2 24575"),
+        // More shapes than a site holds, strict code with no setter, a function, a prototype that changes in the loop.
+        ("class A { set g(v) { r += this.k + v; } } for (var k = 0; k < 7; k++) { var o = new A(); o['p' + k] = 1; o.k = k; t(o, 'm'); } class R { get g() { return 1; } } (function () { 'use strict'; var x = new R(); for (var i = 0; i < 4; i++) try { x.g = 1; } catch (e) { r += e.name[0]; } })(); class F { static set g(v) { r += 'f' + v; } } class G extends F {} t(G, 1); var P = {set g(v) { r += '.'; }}, q = Object.create(P); for (var i = 0; i < 40; i++) { P['z' + i] = 1; w(q, i); }", "0m0m0m0m 1m1m1m1m 2m2m2m2m 3m3m3m3m 4m4m4m4m 5m5m5m5m 6m6m6m6m TTTTf1f1f1f1 ........................................"),
+    ];
+    let srcs: Vec<String> = cases.iter().map(|c| format!("{warm}{}", c.0)).collect();
+    let all: Vec<(&str, &str)> = srcs.iter().map(|s| s.as_str()).zip(cases.iter().map(|c| c.1)).chain([(own, "50"), (far, "50")]).collect();
+    check(&all);
+}

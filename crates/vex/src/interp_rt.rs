@@ -1995,7 +1995,7 @@ impl Realm {
             // SAFETY: the pool entry was made by `Obj::loc` for this shape id, and a cache holds tree shapes only.
             return Ok(Got::Val(unsafe { o.read_loc(loc) }));
         }
-        if let Some(got) = self.proto_probe(fb, site, id.raw(), name, Some(o)) {
+        if let Some(got) = self.proto_probe(fb, site, id.raw(), name, Some(o), false) {
             return Ok(got);
         }
         if fb.caches[site].state != MEGA
@@ -2013,7 +2013,7 @@ impl Realm {
         }
         let got = self.get_prop_g(recv, Key::Name(name))?;
         if was != FRESH && was != MEGA {
-            self.fill_proto(fb, site, o, name);
+            self.fill_proto(fb, site, o, name, false);
         }
         Ok(got)
     }
@@ -2029,14 +2029,14 @@ impl Realm {
         } else {
             return self.get_prop_g(recv, Key::Name(name));
         };
-        if let Some(got) = self.proto_probe(fb, site, key, name, Some(proto)) {
+        if let Some(got) = self.proto_probe(fb, site, key, name, Some(proto), false) {
             return Ok(got);
         }
         let was = fb.caches[site].state;
         if was == FRESH {
             fb.caches[site].state = SEEN;
         }
-        if was != FRESH && was != MEGA && let Some(hit) = self.proto_target(Some(proto), name) {
+        if was != FRESH && was != MEGA && let Some(hit) = self.proto_target(Some(proto), name, false) {
             fb.add_proto(site, key, hit);
             // SAFETY: `loc` was made by `Obj::loc_now` just now, and nothing ran in between.
             return Ok(hit.got(unsafe { hit.holder.read_loc(hit.loc) }));
@@ -2045,17 +2045,22 @@ impl Realm {
     }
 
     /// The property `name` that the chain from `start` gives: the entry for its value or its getter. It marks the objects that the
-    /// walk passed with `F_PROTO` (so a change of one of them bumps `Shapes::proto_epoch`). `None` when no object has the key.
-    fn proto_target(&mut self, start: Option<Obj>, name: Str) -> Option<ProtoHit> {
+    /// walk passed with `F_PROTO` (so a change of one of them bumps `Shapes::proto_epoch`). `None` when no object has the key. `set`: the entry for its
+    /// setter, and `None` when the first object that has the key holds a value.
+    fn proto_target(&mut self, start: Option<Obj>, name: Str, set: bool) -> Option<ProtoHit> {
         let start = start?;
         let mut o = start;
         let (holder, slot, acc) = loop {
-            if o.is_kind(K_PROXY) || o.has_flag(F_HOST) && self.hs_first(o) || name == self.k_length && (o.is_indexed() || o.is_kind(K_WRAP)) {
+            if o.is_kind(K_PROXY) || o.is_kind(crate::object::K_TYPED) || o.has_flag(F_HOST) && self.hs_first(o) || name == self.k_length && (o.is_indexed() || o.is_kind(K_WRAP)) {
                 return None;
             }
             self.lazy_prep(o, name);
             if let Some(e) = self.shapes.find(o.shape(&self.shapes), name) {
-                break (o, e.slot(), if e.attrs() & A_ACC != 0 { ACC } else { 0 });
+                let acc = e.attrs() & A_ACC != 0;
+                if set && !acc {
+                    return None;
+                }
+                break (o, e.slot() + set as u32, if acc { ACC } else { 0 });
             }
             o = self.proto_of(o)?;
         };
@@ -2075,7 +2080,7 @@ impl Realm {
     /// What the prototype entry of the site for the receiver key `key` gives, made again if its epoch is stale. `recv` is the receiver, or the
     /// prototype of a primitive. `None`: no entry, or the entry could not be made again (the site goes to `MEGA`).
     #[inline]
-    fn proto_probe(&mut self, fb: &mut Feedback, site: usize, key: u32, name: Str, recv: Option<Obj>) -> Option<Got> {
+    fn proto_probe(&mut self, fb: &mut Feedback, site: usize, key: u32, name: Str, recv: Option<Obj>, set: bool) -> Option<Got> {
         let i = fb.proto_idx(site, key)?;
         let h = fb.protos[i];
         let now = self.shapes.proto_epoch();
@@ -2089,7 +2094,7 @@ impl Realm {
         }
         let start = if key >= K_BOOL { recv } else { self.proto_of(recv?) };
         if h.refills < PROTO_REFILLS
-            && let Some(hit) = self.proto_target(start, name)
+            && let Some(hit) = self.proto_target(start, name, set)
         {
             fb.protos[i] = ProtoHit { refills: h.refills + 1, ..hit };
             // SAFETY: as above, for the entry just made.
@@ -2100,8 +2105,8 @@ impl Realm {
     }
 
     /// After a read of `o.name` that the own-property entries did not answer: make a prototype entry when the property comes from the
-    /// prototype chain of the receiver.
-    fn fill_proto(&mut self, fb: &mut Feedback, site: usize, o: Obj, name: Str) {
+    /// prototype chain of the receiver, or is an accessor. `set`: the same for a write, that found a setter.
+    fn fill_proto(&mut self, fb: &mut Feedback, site: usize, o: Obj, name: Str, set: bool) {
         // `prototype` of a function, `length` of an array and of a wrapper, and the indexes of a wrapper are not in the shape or the chain only.
         if name == self.k_prototype || o.is_kind(K_WRAP)
             || (o.is_kind(crate::object::K_TYPED) && crate::bi_typed::numeric_key(Key::Name(name)).is_some())
@@ -2115,14 +2120,14 @@ impl Realm {
         }
         if let Some(e) = self.shapes.find(id, name) {
             if e.attrs() & A_ACC != 0 {
-                fb.add_proto(site, id.raw(), ProtoHit { holder: o, loc: o.loc(&self.shapes, e.slot()), epoch: OWN_ACC, refills: 0 });
+                fb.add_proto(site, id.raw(), ProtoHit { holder: o, loc: o.loc(&self.shapes, e.slot() + set as u32), epoch: OWN_ACC, refills: 0 });
             }
             return;
         }
         if name == self.k_length && self.shapes.get(id).layout == Layout::Indexed {
             return;
         }
-        if let Some(hit) = self.proto_target(self.proto_of(o), name) {
+        if let Some(hit) = self.proto_target(self.proto_of(o), name, set) {
             fb.add_proto(site, id.raw(), hit);
         }
     }
@@ -2205,6 +2210,13 @@ impl Realm {
         self.fn_prep(o, name);
         self.fn_props(o);
         let id = o.shape(&self.shapes);
+        // The prototype entries of a write site hold setters only.
+        if let Some(got) = self.proto_probe(fb, site, id.raw(), name, Some(o), true) {
+            return Ok(match got {
+                Got::Get(f) => Put::Set(f),
+                Got::Val(_) => Put::Fail,
+            });
+        }
         if fb.caches[site].state == POLY
             && let Some((loc, to)) = fb.poly_find(site, id.raw())
         {
@@ -2219,7 +2231,10 @@ impl Realm {
         }
         let layout_ok = self.shapes.cacheable(id) && fb.caches[site].state != MEGA && self.shapes.get(id).layout == Layout::Object;
         match self.shapes.find(id, name) {
-            Some(e) if e.attrs() & A_ACC != 0 => Ok(Self::setter(o.slot(&self.shapes, e.slot() + 1))),
+            Some(e) if e.attrs() & A_ACC != 0 => {
+                let put = Self::setter(o.slot(&self.shapes, e.slot() + 1));
+                Ok(self.keep_setter(fb, site, o, name, put))
+            }
             Some(e) => {
                 if e.attrs() & A_W == 0 {
                     return Ok(Put::Fail);
@@ -2235,10 +2250,11 @@ impl Realm {
             }
             None => {
                 if o.has_flag(F_LAZYM) || (name == self.k_length && self.shapes.get(id).layout == Layout::Indexed) {
-                    return self.set_prop_g(recv, Key::Name(name), v);
+                    let put = self.set_prop_g(recv, Key::Name(name), v)?;
+                    return Ok(self.keep_setter(fb, site, o, name, put));
                 }
                 if let Some(p) = self.proto_setter(o, name, v)? {
-                    return Ok(p);
+                    return Ok(self.keep_setter(fb, site, o, name, p));
                 }
                 if !o.extensible() {
                     return Ok(Put::Fail);
@@ -2259,6 +2275,18 @@ impl Realm {
                 Ok(Put::Done)
             }
         }
+    }
+
+    /// A write of `o.name` gave `put`: make an entry when it is a setter.
+    fn keep_setter(&mut self, fb: &mut Feedback, site: usize, o: Obj, name: Str, put: Put) -> Put {
+        if matches!(put, Put::Set(_)) {
+            match fb.caches[site].state {
+                FRESH => fb.caches[site].state = SEEN,
+                MEGA => {}
+                _ => self.fill_proto(fb, site, o, name, true),
+            }
+        }
+        put
     }
 
     /// Define the own data property `key` of `o` (an object literal or a computed key): add it, or overwrite it.
