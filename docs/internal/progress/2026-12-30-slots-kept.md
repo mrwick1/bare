@@ -8,20 +8,20 @@ changes. The look for a `<slot>` in a subtree stops after 64 nodes, and then the
 
 ## Numbers
 
-Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Base bb6899bb7. Instructions of a whole run, 3 runs each, spread below 0.1%. The page has 1,000 components with two slots
+Machine: archMachine (Ryzen 9 5900HX), shared with other builds. Base a1140a515. Instructions of a whole run, 3 runs each, spread below 0.1%. The page has 1,000 components with two slots
 each, and makes 1,200 attribute changes with one read after each.
 
 | Read after the change | before | after |
 |---|---|---|
 | `assignedSlot` | 4,020 M | 114 M |
-| An event that bubbles through the shadow trees | 4,033 M | 132 M |
-| `offsetWidth` | 4,312 M | 401 M |
-| No read | 102 M | 103 M |
-| `offsetWidth`, page with no components | 83 M | 83 M |
+| An event that bubbles through the shadow trees | 4,033 M | 131 M |
+| `offsetWidth` | 4,302 M | 390 M |
+| No read | 102 M | 102 M |
+| `offsetWidth`, page with no components | 77 M | 77 M |
 
-Share of a page load in this table and its look-ups (`perf`, 2 loads each): github.com 5.3 to 5.9% before, 3.5 to 4.0% after; www.reddit.com 1.6 to 2.7% before, 1.2 to 1.7% after. A normal load gains 1 to 2%.
+Reddit and GitHub use shadow trees too. The gain on a normal load of them is small, and we did not measure it well enough to give a number.
 
-COST
+Cost rows a1140a515 to this change: 208 rows, mean +0.027%, none over +0.5%.
 
 ## Checks
 
