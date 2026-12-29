@@ -290,6 +290,11 @@ fn lookup(entries: &[(String, Option<String>)], key: &str) -> Option<Result<Stri
 }
 
 impl Modules {
+    /// Has the module at `url` been fetched, and was it good?
+    pub(super) fn fetched(&self, url: &str) -> Option<bool> {
+        if self.ids.contains_key(url) { Some(true) } else { self.failed.contains_key(url).then_some(false) }
+    }
+
     /// The URL for `spec` imported by the module at `referrer`, by the import map.
     fn resolve(&self, spec: &str, referrer: &Url) -> Result<Url, String> {
         let as_url = url_like(spec, referrer);
@@ -622,6 +627,7 @@ impl<E: Eng> Run<'_, E> {
         if reqs.is_empty() {
             return Ok(false);
         }
+        self.start_module_links();
         // The calls of one checkpoint ask for their files together: start every download first, as `load_deps` does for the imports of
         // one module. Each `load_graph` below then takes its file from a worker, and the page thread does not wait for one reply at a time.
         let mut todo: Vec<Url> = Vec::new();

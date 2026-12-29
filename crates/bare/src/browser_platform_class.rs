@@ -405,7 +405,7 @@ fn supports<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<
         let token = token.to_ascii_lowercase();
         // Report only link processing implemented by this browser. Navigation and
         // the other resource-hint lifecycles are not implemented.
-        let supported = d.doc.borrow().is_html(el.0, "link") && matches!(token.as_str(), "preload" | "stylesheet");
+        let supported = d.doc.borrow().is_html(el.0, "link") && matches!(token.as_str(), "modulepreload" | "preload" | "stylesheet");
         return Ok(s.boolean(supported));
     }
     if el.1 == "sandbox" {

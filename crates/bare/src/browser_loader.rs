@@ -1707,9 +1707,9 @@ impl<E: Eng> Run<'_, E> {
         if !self.split || self.cache[t].is_some() || self.dom.scripts.preloads.borrow().has_script(&self.disc.targets[t].url) {
             return false;
         }
-        let u = &self.disc.targets[t].url;
-        let url = Url { scheme: u.scheme, host: u.host.clone(), port: u.port, path: u.path.clone() };
-        self.on_the_way(Expect::Script, &url, usize::MAX)
+        let resources::Target { expect, url: u } = &self.disc.targets[t];
+        let (expect, url) = (*expect, Url { scheme: u.scheme, host: u.host.clone(), port: u.port, path: u.path.clone() });
+        self.on_the_way(expect, &url, usize::MAX)
     }
 
     /// The run ends: keep the downloads (live) and the place of a split document that has not loaded, and give the result.
@@ -1811,8 +1811,8 @@ impl<E: Eng> Run<'_, E> {
         // The modules that `<link rel=modulepreload>` names: the page imports them later, one level of the graph at a time. Each waits in
         // `started` until its import takes it (`Net::fetch`), and holds nothing until then (`Net::hints`).
         for u in &self.disc.hints {
-            if todo.len() < room && allowed(self.https_only, u) && !preloads.has_script(u) && !self.net.direct.contains(&Net::tag(Expect::Script, u)) && !self.net.started.contains_key(&Net::key(Expect::Script, u)) {
-                todo.push((Expect::Script, u, true));
+            if todo.len() < room && allowed(self.https_only, u) && !preloads.has_script(u) && !self.net.direct.contains(&Net::tag(Expect::Module, u)) && !self.net.started.contains_key(&Net::key(Expect::Module, u)) {
+                todo.push((Expect::Module, u, true));
             }
         }
         if !self.split && todo.len() + self.net.started.len() < 2 {
