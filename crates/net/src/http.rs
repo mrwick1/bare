@@ -73,6 +73,9 @@ mod cache_clear_tests;
 #[path = "http_vary_tests.rs"]
 mod vary_tests;
 #[cfg(test)]
+#[path = "http_cors_cache_tests.rs"]
+mod cors_cache_tests;
+#[cfg(test)]
 #[path = "http_private_cache_tests.rs"]
 mod private_cache_tests;
 
@@ -154,6 +157,17 @@ type CacheKey = (Scheme, String, u16, String);
 
 fn cache_key(url: &Url) -> CacheKey {
     (url.scheme, url.host.clone(), url.port, url.path.clone())
+}
+
+/// The key of the reply to `plan`. A CORS request has its own copy for each origin, with and without cookies: many servers name the one
+/// origin that may read the reply and send no `Vary`, and a reply to a request without CORS names none.
+fn key_of(url: &Url, plan: &Plan) -> CacheKey {
+    let mut key = cache_key(url);
+    if let Some(origin) = plan.origin() {
+        key.3 += if plan.cookies.on { "\ncors " } else { "\nanonymous " };
+        key.3 += origin;
+    }
+    key
 }
 
 /// The disk key has the site of the page: a page of one site cannot learn from the time of a request that another site loaded the same URL.
@@ -361,8 +375,14 @@ impl Plan<'_> {
     /// cache until the cache stores variants. A POST changes things on the server: never a cache.
     /// The Fetch Metadata (`Sec-Fetch-*`) and the `Referer` of a subresource are not such headers: the browser sets them, and a reply does not depend on them.
     /// The `Accept` of a picture is not one: a reply that depends on it says so with `Vary`, and `varies` compares it.
+    /// The `Origin` is in the key (`key_of`).
     fn cacheable(&self) -> bool {
-        self.method == Method::Get && self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || n.eq_ignore_ascii_case("referer") || n.eq_ignore_ascii_case("accept"))
+        self.method == Method::Get && self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || ["referer", "accept", "origin"].iter().any(|h| n.eq_ignore_ascii_case(h)))
+    }
+
+    /// The `Origin` of a CORS request.
+    fn origin(&self) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("origin")).map(|&(_, v)| v)
     }
 }
 
@@ -376,7 +396,7 @@ impl Plan<'_> {
             let is = |s: &str| n.eq_ignore_ascii_case(s);
             match n.len() {
                 5 => is("range"),
-                6 => is("pragma") || is("cookie") || is("origin"),
+                6 => is("pragma") || is("cookie"),
                 8 => is("if-match") || is("if-range"),
                 13 => is("authorization") || is("if-none-match") || is("cache-control"),
                 17 => is("if-modified-since"),
@@ -384,12 +404,13 @@ impl Plan<'_> {
                 _ => false,
             }
         };
-        self.cookies.on && self.method == Method::Get && !self.headers.iter().any(|(n, _)| own(n))
+        // Without cookies: only a CORS request, whose stored reply is kept apart (`key_of`).
+        (self.cookies.on || self.origin().is_some()) && self.method == Method::Get && !self.headers.iter().any(|(n, _)| own(n))
     }
 
     /// Did the author set a header that can say who asks (`X-Auth-Token`)? The reply then belongs to this profile, also when it says `public`.
     fn named(&self) -> bool {
-        !self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || ["accept", "accept-language", "referer"].iter().any(|h| n.eq_ignore_ascii_case(h)))
+        !self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || ["accept", "accept-language", "origin", "referer"].iter().any(|h| n.eq_ignore_ascii_case(h)))
     }
 }
 
@@ -710,6 +731,19 @@ impl Client {
         cached.owner == 0 || cached.owner == self.jar.lock().unwrap_or_else(|e| e.into_inner()).id()
     }
 
+    /// A request that is not safe went through: the stored replies of its URL are old (RFC 9111 section 4.4), also those of CORS requests
+    /// of the same origin.
+    fn forget_all(&self, url: &Url, plan: &Plan) {
+        self.forget(&cache_key(url));
+        if let Some(origin) = plan.origin() {
+            for kind in ["cors", "anonymous"] {
+                let mut key = cache_key(url);
+                key.3 += &format!("\n{kind} {origin}");
+                self.forget(&key);
+            }
+        }
+    }
+
     /// The cookie jar of this client and its forks.
     pub fn jar(&self) -> Arc<Mutex<Jar>> {
         self.jar.clone()
@@ -763,10 +797,10 @@ impl Client {
         self.send_once_mode(req, max_body, stream, CacheMode::NoStore)
     }
 
-    /// `send_once_or_stream` with the cache of `fetch` and XHR (`CacheMode`). Only a GET with credentials, and with no header that
+    /// `send_once_or_stream` with the cache of `fetch` and XHR (`CacheMode`). Only a GET with credentials or an `Origin`, and with no header that
     /// changes what the reply means (`Plan::cacheable_api`), reads or writes the cache; another request is sent as it is. Only a 200 is
     /// stored, as for scripts, and only after its whole body arrived: a cut body stores nothing. A request that a rule matches never
-    /// uses the cache. A reply that `stream` picks is not stored. The caller checks CORS: a request with an `Origin` never comes here.
+    /// uses the cache. A reply that `stream` picks is not stored. The caller checks CORS, also for a stored reply.
     pub fn send_once_mode(&mut self, req: &Request, max_body: usize, stream: impl FnOnce(&Response) -> bool, mode: CacheMode) -> Result<(Arc<Response>, Option<Body>), Error> {
         check_request(req)?;
         let plan = Plan { cookies: req.cookies, method: req.method, headers: Cow::Borrowed(req.headers), body: req.body, ident: self.identity.clone() };
@@ -777,7 +811,7 @@ impl Client {
         if cached && mode != CacheMode::Reload {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let found = (!cache.map.is_empty()).then(|| {
-                let k = cache_key(req.url);
+                let k = key_of(req.url, &plan);
                 let f = cache.map.get(&k).map(|c| self.memory_reply(c, req.url, &plan));
                 key = Some(k);
                 f
@@ -828,10 +862,10 @@ impl Client {
                         && (!fresh_for.is_zero() || has_validator(&response))
                         && let Some(vary) = varies(&response, req.url, &plan) =>
                 {
-                    self.store(key.unwrap_or_else(|| cache_key(req.url)), response.clone(), fresh_for, anonymous, plan.named(), vary);
+                    self.store(key.unwrap_or_else(|| key_of(req.url, &plan)), response.clone(), fresh_for, anonymous, plan.named(), vary);
                 }
                 // A reply that is not stored replaces the stored one. With nothing stored, there is nothing to remove (and no disk call).
-                _ if known => self.forget(&key.unwrap_or_else(|| cache_key(req.url))),
+                _ if known => self.forget(&key.unwrap_or_else(|| key_of(req.url, &plan))),
                 _ => {}
             }
         }
@@ -885,7 +919,7 @@ impl Client {
         let (response, body, cache) = self.hop_stream(req.url, &plan)?;
         self.check_embedder_response(req.url, &plan, &response)?;
         let cache = cache.filter(|_| response.status == 200 && (response.header("cache-control").is_some() || has_validator(&response)));
-        let cache = cache.and_then(|anonymous| Some((cache_key(req.url), anonymous, varies(&response, req.url, &plan)?)));
+        let cache = cache.and_then(|anonymous| Some((key_of(req.url, &plan), anonymous, varies(&response, req.url, &plan)?)));
         Ok(Streamed { response, body, cache })
     }
 
@@ -984,7 +1018,7 @@ impl Client {
             return Ok(Arc::new(self.fetch(url, plan, "")?.0));
         }
         let (key, found) = self.lookup(url, plan);
-        let key = key.unwrap_or_else(|| cache_key(url));
+        let key = key.unwrap_or_else(|| key_of(url, plan));
         let (ask, candidate) = match found {
             Lookup::Fresh(response) => return Ok(response),
             Lookup::Stale(response) => (questions(&response), Arc::downgrade(&response)),
@@ -1017,7 +1051,7 @@ impl Client {
         if disk.is_none() && cache.map.is_empty() {
             return (None, Lookup::Miss);
         }
-        let key = cache_key(url);
+        let key = key_of(url, plan);
         if let Some(cached) = cache.map.get(&key) {
             let found = self.memory_reply(cached, url, plan);
             return (Some(key), found);
@@ -1164,7 +1198,7 @@ impl Client {
             r.h2 = true;
         }
         if !plan.method.safe() && (200..400).contains(&head.status) {
-            self.forget(&cache_key(url));
+            self.forget_all(url, plan);
         }
         let response = Response { status: head.status, headers: head.headers, body: Vec::new(), close: false };
         if !self.big && body.declared.is_some_and(|n| n > MAX_REPLY) {
@@ -1332,7 +1366,7 @@ impl Client {
             return Err(error.into());
         }
         if !plan.method.safe() && (200..400).contains(&entry.status) {
-            self.forget(&cache_key(url));
+            self.forget_all(url, plan);
         }
         // The reply shows in the timing records (`BARE_NET_TRACE`, the `network` list of a driver report) with no time: nothing was waited for.
         if let Some(mut rec) = trace::begin(self.log.as_ref(), || format!("{}://{}:{}{}", url.scheme, url.host, url.port, url.path)) {
@@ -1522,7 +1556,7 @@ impl Client {
         }
         if !get && (200..400).contains(&head.response.status) {
             // RFC 9111 section 4.4: a successful unsafe request invalidates the cached target.
-            self.forget(&cache_key(url));
+            self.forget_all(url, plan);
         }
         if let Framing::Length(n) = head.framing
             && n > MAX_REPLY
