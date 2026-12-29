@@ -1044,8 +1044,8 @@ impl RuleSet {
         let hint = crate::hints::Hints::new(doc).and_then(|h| h.of(doc, el));
         let input = self.pending.as_ref().and_then(|all| all.get(&el)).map(Vec::as_slice);
         let mut k = styles.kept.take()?;
-        let cx = self.kept_cx(styles, &mut k);
-        cx.enter(doc, el);
+        let cx = self.kept_cx(doc, styles, &mut k);
+        cx.el.set(Some(el));
         let mut out = Vec::new();
         for text in texts {
             let inline = format!("{own}{ANIMATED}{text}");
@@ -1432,6 +1432,7 @@ impl RuleSet {
         }
         // The next look makes the style again. A list that is empty now is as good as none.
         k.memo.cache.values_mut().for_each(|list| list.retain(|c| !font.contains(&c.style)));
+        k.memo.last.clear();
         let nodes = styles.of_node.iter().enumerate().filter(|(_, s)| font.contains(s)).map(|(n, _)| n);
         let parts = styles.generated.iter().filter(|(_, pair)| pair.iter().any(|s| font.contains(s))).map(|(&n, _)| n as usize);
         out.extend(nodes.chain(parts).filter_map(|n| doc.node_at(n)).map(|n| (n, false)));
@@ -1906,7 +1907,7 @@ impl RuleSet {
         let mut way = Way { want, path: Vec::new(), sorted: Vec::new(), on: false, at: 0 };
         let mut styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: var::Sets::default(), spaced: false, wrapping: false, contents: false, used: 0, kept: None, partial: false, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         // Style 0 is the starting style. It is the parent style of the `html` element.
-        let mut cx = Cx { view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)), flow: Cell::default(), font: Cell::default() };
+        let mut cx = Cx { doc, el: Cell::default(), view: self.view(), boxed: Cell::new(false), root_font_size: 16.0, layer_order: self.layer_order(), declared: &self.side, inline: RefCell::default(), computed: RefCell::default(), grids: RefCell::default(), customs: RefCell::new(self.sets()), merges: RefCell::default(), zoom: std::cell::Cell::new((1.0, 1.0)), flow: Cell::default(), font: Cell::default(), own: Cell::default() };
         let style_atom = doc.find_atom("style");
         let hints = crate::hints::Hints::new(doc);
         let mut filter = AncestorFilter::new(TRACK);
@@ -1949,7 +1950,7 @@ impl RuleSet {
                     let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
                     let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
                     let hint = hints.as_ref().and_then(|h| h.of(doc, node));
-                    cx.enter(doc, node);
+                    cx.el.set(Some(node));
                     let id = self.style_of::<PENDING>(&mut styles, &mut memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
                     styles.of_node[node.index()] = id;
                     let hidden = styles.styles[id as usize].get(Property::Display) == Value::Keyword(Keyword::None);
@@ -1988,13 +1989,13 @@ impl RuleSet {
                 child = doc.prev_sibling(c);
             }
         }
-        let (computed, mut grids, customs) = (cx.computed.take(), cx.grids.take(), cx.customs.take());
+        let (computed, mut grids, customs, merges) = (cx.computed.take(), cx.grids.take(), cx.customs.take(), cx.merges.take());
         styles.calcs = computed.list;
         styles.grids = std::mem::take(&mut grids.list);
         styles.customs = customs;
         let has = open.map(crate::has_answers::Open::close).unwrap_or_default();
         if keep {
-            styles.kept = Some(Box::new(StyleKeep { memo, calcs: computed.index, grids, rem: cx.root_font_size, base: styles.styles.len(), has }));
+            styles.kept = Some(Box::new(StyleKeep { memo, calcs: computed.index, grids, merges, rem: cx.root_font_size, base: styles.styles.len(), has }));
         }
         styles
     }
@@ -2023,10 +2024,18 @@ impl RuleSet {
         if styles.styles.len() > 2 * k.base + 4096 {
             return false;
         }
+        // A `style=""` with a new text in each frame can give the same style each time.
+        if k.memo.seen.len() > MAX_TEXTS {
+            k.memo.seen.clear();
+            k.memo.cache.retain(|_, list| {
+                list.retain(|c| c.inline.is_none());
+                !list.is_empty()
+            });
+        }
         if styles.of_node.len() < doc.len() {
             styles.of_node.resize(doc.len(), NONE);
         }
-        let cx = self.kept_cx(styles, &mut k);
+        let cx = self.kept_cx(doc, styles, &mut k);
         let style_atom = doc.find_atom("style");
         let hints = crate::hints::Hints::new(doc);
         let mut ok = true;
@@ -2088,12 +2097,15 @@ impl RuleSet {
             }
             stack.clear();
             stack.push((root, false, if shadowed { scope_of(doc, root) } else { 0 }));
+            // The top of the subtree where each element is styled. Outside of one, only what a new parent style changes is.
+            let mut whole = subtree.then_some(root);
             while let Some((node, leaving, scope)) = stack.pop() {
                 if !matches!(doc.data(node), NodeData::Element { .. }) {
                     continue;
                 }
                 if leaving {
                     filter.remove_element(doc, node);
+                    whole = whole.filter(|&n| n != node);
                     continue;
                 }
                 let parent = doc.style_parent(node).map_or(0, |p| styles.of_node[p.index()]);
@@ -2116,7 +2128,7 @@ impl RuleSet {
                 let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
                 let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
                 let hint = hints.as_ref().and_then(|h| h.of(doc, node));
-                cx.enter(doc, node);
+                cx.el.set(Some(node));
                 let id = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
                 if Some(node) == html && styles.styles[id as usize].px(Property::FontSize) != k.rem {
                     // `rem` changes: the cache of the cascade does not see it. The root element is the first root, so no node has a new style yet.
@@ -2139,10 +2151,16 @@ impl RuleSet {
                     }
                     continue;
                 }
-                if node == root && !subtree && old == id {
+                if whole.is_none() && old == id {
                     continue;
                 }
-                filter.add_element(doc, node);
+                // What is inside had no style.
+                if whole.is_none() && (old == NONE || styles.styles[old as usize].get(Property::Display) == Value::Keyword(Keyword::None)) {
+                    whole = Some(node);
+                }
+                // The children inherit what they did: only a child with an `inherit` of its own can change.
+                let same = whole.is_none() && k.memo.heir(&styles.styles, old) == k.memo.heir(&styles.styles, id);
+                let from = stack.len();
                 stack.push((node, true, scope));
                 if shadowed {
                     // The light children of a host that no slot takes, and the fallback of a slot that takes nodes, are not in the tree of
@@ -2157,6 +2175,23 @@ impl RuleSet {
                         child = doc.prev_sibling(c);
                     }
                 }
+                if same {
+                    let mut end = from + 1;
+                    for i in end..stack.len() {
+                        let c = stack[i].0;
+                        let now = styles.of_node[c.index()];
+                        if matches!(doc.data(c), NodeData::Element { .. }) && (now == NONE || k.memo.own.contains(&now)) {
+                            stack[end] = stack[i];
+                            end += 1;
+                        }
+                    }
+                    stack.truncate(end);
+                    if stack.len() == from + 1 {
+                        stack.pop();
+                        continue;
+                    }
+                }
+                filter.add_element(doc, node);
             }
         }
         k.has = open.map(crate::has_answers::Open::close).unwrap_or_default();
@@ -2185,12 +2220,14 @@ impl RuleSet {
     }
 
     /// A `Cx` that adds to the value lists of `styles` and to the indexes of `k`, so that equal values keep their numbers.
-    fn kept_cx(&self, styles: &mut Styles, k: &mut StyleKeep) -> Cx<'_> {
-        self.kept_cx_in(styles, k, self.layer_order())
+    fn kept_cx<'a>(&'a self, doc: &'a Document, styles: &mut Styles, k: &mut StyleKeep) -> Cx<'a> {
+        self.kept_cx_in(doc, styles, k, self.layer_order())
     }
 
-    fn kept_cx_in(&self, styles: &mut Styles, k: &mut StyleKeep, layer_order: Vec<u32>) -> Cx<'_> {
+    fn kept_cx_in<'a>(&'a self, doc: &'a Document, styles: &mut Styles, k: &mut StyleKeep, layer_order: Vec<u32>) -> Cx<'a> {
         Cx {
+            doc,
+            el: Cell::default(),
             view: self.view(),
             boxed: Cell::new(false),
             root_font_size: k.rem,
@@ -2204,10 +2241,11 @@ impl RuleSet {
                 g
             }),
             customs: RefCell::new(std::mem::replace(&mut styles.customs, var::Sets::moved_out())),
-            merges: RefCell::default(),
+            merges: RefCell::new(std::mem::take(&mut k.merges)),
             zoom: std::cell::Cell::new((1.0, 1.0)),
             flow: Cell::default(),
             font: Cell::default(),
+            own: Cell::default(),
         }
     }
 
@@ -2219,6 +2257,7 @@ impl RuleSet {
         styles.grids = std::mem::take(&mut g.list);
         k.grids = g;
         styles.customs = cx.customs.into_inner();
+        k.merges = cx.merges.into_inner();
         styles.kept = Some(k);
     }
 
@@ -2259,7 +2298,7 @@ impl RuleSet {
             filter.add_element(doc, a);
             shadow |= in_shadow(a);
         }
-        let cx = self.kept_cx(styles, &mut k);
+        let cx = self.kept_cx(doc, styles, &mut k);
         let style_atom = doc.find_atom("style");
         let hints = crate::hints::Hints::new(doc);
         let (mut candidates, mut matched): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
@@ -2283,7 +2322,7 @@ impl RuleSet {
             let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
             let hint = hints.as_ref().and_then(|h| h.of(doc, node));
-            cx.enter(doc, node);
+            cx.el.set(Some(node));
             parent = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
             filter.add_element(doc, node);
         }
@@ -2323,7 +2362,7 @@ impl RuleSet {
             chain.filter.add_element(doc, a);
             chain.open.push(a);
         }
-        let mut cx = self.kept_cx_in(styles, &mut k, std::mem::take(&mut chain.layers));
+        let mut cx = self.kept_cx_in(doc, styles, &mut k, std::mem::take(&mut chain.layers));
         let (style_atom, hints) = (chain.style_atom, chain.hints.as_ref());
         let (mut candidates, mut matched) = (std::mem::take(&mut chain.candidates), std::mem::take(&mut chain.matched));
         let mut parent = if first == 0 { 0 } else { styles.of_node[path[first - 1].index()] };
@@ -2342,7 +2381,7 @@ impl RuleSet {
             let inline = animated.as_deref().or_else(|| style_atom.and_then(|a| doc.attr(node, a)));
             let input = if PENDING { self.pending.as_ref().and_then(|all| all.get(&node)).map(Vec::as_slice) } else { None };
             let hint = hints.and_then(|h| h.of(doc, node));
-            cx.enter(doc, node);
+            cx.el.set(Some(node));
             parent = self.style_of::<PENDING>(styles, &mut k.memo, parent, &matched, (inline, hint.as_deref()), &cx, input);
             styles.of_node[node.index()] = parent;
             if doc.parent(node) == Some(doc.root()) {
@@ -2538,8 +2577,8 @@ impl RuleSet {
             return None;
         }
         let mut k = styles.kept.take()?;
-        let cx = self.kept_cx(styles, &mut k);
-        cx.enter(doc, el);
+        let cx = self.kept_cx(doc, styles, &mut k);
+        cx.el.set(Some(el));
         let id = if self.pending.is_some() { self.style_of::<true>(styles, &mut k.memo, parent, &matched, (None, None), &cx, None) } else { self.style_of::<false>(styles, &mut k.memo, parent, &matched, (None, None), &cx, None) };
         Self::put_back(cx, styles, k);
         Some(styles.styles[id as usize].clone())
@@ -2550,16 +2589,43 @@ impl RuleSet {
     // Hot path: each argument is a separate register, a bundle struct would add indirection.
     #[allow(clippy::too_many_arguments)]
     fn style_of<const PENDING: bool>(&self, styles: &mut Styles, memo: &mut Memo, parent: u32, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>), cx: &Cx<'_>, input: Option<&[InputDeclaration]>) -> u32 {
-        let mut key = matched.iter().fold(u64::from(parent), |h, &i| (h ^ u64::from(i)).wrapping_mul(0x0100_0000_01b3));
-        // The hint is part of the key: the cells of one table share their hint, and so their style.
-        if let Some(h) = hint {
-            key = h.bytes().fold(key, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        let plain = inline.is_none() && hint.is_none() && input.is_none();
+        let slot = (parent ^ matched.last().copied().unwrap_or(0)) as usize % LAST;
+        if plain && let Some(l) = memo.last.get(slot).filter(|l| l.0 == parent && *l.2 == *matched) {
+            return l.1;
         }
-        let shared = inline.is_none() && !cx.boxed.get();
+        let id = self.style_found::<PENDING>(styles, memo, parent, matched, (inline, hint), cx, input);
+        if plain && !cx.boxed.get() {
+            memo.last.resize(LAST, (NONE, NONE, Vec::new()));
+            let l = &mut memo.last[slot];
+            (l.0, l.1) = (parent, id);
+            l.2.clear();
+            l.2.extend_from_slice(matched);
+        }
+        id
+    }
+
+    /// `style_of` past the last styles.
+    #[allow(clippy::too_many_arguments)]
+    fn style_found<const PENDING: bool>(&self, styles: &mut Styles, memo: &mut Memo, parent: u32, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>), cx: &Cx<'_>, input: Option<&[InputDeclaration]>) -> u32 {
+        cx.own.set(false);
+        cx.boxed.set(false);
+        // A long `style=""` (a picture as text) is rarely there twice.
+        let shared = inline.is_none_or(|t| t.len() <= 256) && input.is_none();
+        let texts = (inline, hint);
+        let (mut heir, mut key, mut marked) = (0, 0, false);
         if shared {
-            let found = memo.cache.get(&key).and_then(|list| list.iter().find(|c| c.parent == parent && *c.rules == *matched && c.hint.as_deref() == hint));
+            // Parents that give a child the same values share the entry. When the rules read more of the parent (`inherit`), it says `NONE`
+            // and the entry of the parent itself counts.
+            heir = memo.heir(&styles.styles, parent);
+            key = cache_key(heir, matched, texts);
+            let mut found = memo.find(key, heir, matched, texts);
+            marked = found == Some(NONE);
+            if marked {
+                found = memo.find(cache_key(!parent, matched, texts), !parent, matched, texts);
+            }
             if let Some(found) = found {
-                return found.style;
+                return found;
             }
         }
         self.ensure(matched);
@@ -2601,8 +2667,21 @@ impl RuleSet {
         if font {
             memo.font.insert(id);
         }
-        if shared {
-            memo.cache.entry(key).or_default().push(CacheEntry { parent, rules: matched.into(), hint: hint.map(Into::into), style: id });
+        if cx.own.get() {
+            memo.own.insert(id);
+        }
+        // Most texts are there once: only the second one makes an entry.
+        if shared && !cx.boxed.get() && (inline.is_none() || !memo.seen.insert(key)) {
+            let mut keep = |key, parent, style| memo.cache.entry(key).or_default().push(CacheEntry { parent, rules: matched.into(), inline: inline.map(Into::into), hint: hint.map(Into::into), style });
+            if !cx.own.get() {
+                keep(key, heir, id);
+            } else {
+                keep(cache_key(!parent, matched, texts), !parent, id);
+                if marked {
+                    return id;
+                }
+                keep(key, heir, NONE);
+            }
         }
         id
     }
@@ -2991,7 +3070,12 @@ impl RuleSet {
                 v = cx.zoom_value(v, 1.0);
             }
             let v = match v {
-                Value::Inherit => parent.picture(p),
+                Value::Inherit => {
+                    if !inherits(p) {
+                        cx.own.set(true);
+                    }
+                    parent.picture(p)
+                }
                 Value::Unset if inherits(p) => parent.picture(p),
                 Value::Initial | Value::Unset => initial(p),
                 // `currentcolor` stays a word where it is the starting value: a child that inherits it takes its own color.
@@ -3171,11 +3255,13 @@ fn dark_list(value: &Grid) -> bool {
     has("dark") && (!has("light") || crate::at_rules::color_scheme() == "dark")
 }
 
-/// What one element in the cache is. Two elements with the same parent style and the same rules have the same style.
+/// What one element in the cache is. Two elements with the same parent style, the same rules and the same `style=""` have the same style.
 #[derive(Clone)]
 struct CacheEntry {
+    /// The parent as its children see it (`Memo::heir`), or `!` of its number when the rules read more of it.
     parent: u32,
     rules: Box<[u32]>,
+    inline: Option<Box<str>>,
     hint: Option<Box<str>>,
     style: u32,
 }
@@ -3183,6 +3269,14 @@ struct CacheEntry {
 /// A map from a hash of (parent style, rules) to the entries with that hash. A list, because two different keys may have the same hash,
 /// and we compare the real keys before we take an entry.
 type Cache = HashMap<u64, Vec<CacheEntry>, BuildHasherDefault<Fnv>>;
+
+/// The hash of a `CacheEntry`. The `style=""` and the hint are part of it: the cells of one table share their hint, and so their style.
+#[inline]
+fn cache_key(parent: u32, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>)) -> u64 {
+    let key = matched.iter().fold(u64::from(parent), |h, &i| (h ^ u64::from(i)).wrapping_mul(0x0100_0000_01b3));
+    let text = |key: u64, t: Option<&str>| t.map_or(key, |t| t.bytes().fold(key, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)));
+    text(text(key, inline), hint)
+}
 
 /// What we remember while we compute the styles of one document.
 #[derive(Default, Clone)]
@@ -3193,6 +3287,74 @@ struct Memo {
     by_hash: HashMap<u64, Vec<u32>, BuildHasherDefault<Fnv>>,
     /// The styles that read the sizes of a font (`ex`, `ch`, `lh`): other faces give other styles (`RuleSet::font_roots`).
     font: std::collections::HashSet<u32, BuildHasherDefault<Fnv>>,
+    /// The styles that read a value of the parent that children do not inherit (`opacity: inherit`): a new parent style can change them.
+    own: std::collections::HashSet<u32, BuildHasherDefault<Fnv>>,
+    /// The `cache_key` of each element with a `style=""` since the last sweep.
+    seen: std::collections::HashSet<u64, BuildHasherDefault<Fnv>>,
+    /// The last styles, with their parent and their rules, for elements with no text of their own: a sibling often has the same.
+    last: Vec<(u32, u32, Vec<u32>)>,
+    /// For each style that was a parent, the first style that gives a child the same values. `NONE` when nobody asked.
+    heirs: Vec<u32>,
+    /// From the hash of these values to the first styles.
+    heir_at: HashMap<u64, Vec<u32>, BuildHasherDefault<Fnv>>,
+}
+
+#[cfg(test)]
+impl Styles {
+    /// How many texts of a `style=""` the cache knows.
+    pub(crate) fn kept_texts(&self) -> usize {
+        self.kept.as_ref().map_or(0, |k| k.memo.seen.len())
+    }
+}
+
+/// The length of `Memo::last`.
+const LAST: usize = 16;
+
+/// So many entries with a `style=""` stay from one restyle to the next.
+const MAX_TEXTS: usize = 4096;
+
+/// What a child reads of its parent with no `inherit` in a rule. `box-sizing` is in it for the many pages with `* { box-sizing: inherit }`.
+const HEIR: u128 = INHERITED | 1 << Property::BoxSizing as u32;
+
+impl Memo {
+    /// The first style that gives a child the same values as the style `id`: an `opacity` or a `transform` of its own makes no difference.
+    #[inline]
+    fn heir(&mut self, styles: &[ComputedStyle], id: u32) -> u32 {
+        match self.heirs.get(id as usize) {
+            Some(&h) if h != NONE => h,
+            _ => self.new_heir(styles, id),
+        }
+    }
+
+    #[inline(never)]
+    fn new_heir(&mut self, styles: &[ComputedStyle], id: u32) -> u32 {
+        const LIST: [u8; HEIR.count_ones() as usize] = {
+            let (mut list, mut rest, mut n) = ([0; HEIR.count_ones() as usize], HEIR, 0);
+            while rest != 0 {
+                list[n] = rest.trailing_zeros() as u8;
+                rest &= rest - 1;
+                n += 1;
+            }
+            list
+        };
+        let part = |s: &ComputedStyle| (LIST.map(|p| s.0[p as usize]), s.1 & (ABSOLUTE | WORD) | s.custom(), inherited_pictures(s.2));
+        let mine = part(&styles[id as usize]);
+        let list = self.heir_at.entry(hash_values(u64::from(mine.1) ^ u64::from(mine.2) << 32, &mine.0)).or_default();
+        let heir = list.iter().copied().find(|&h| part(&styles[h as usize]) == mine).unwrap_or_else(|| {
+            list.push(id);
+            id
+        });
+        if self.heirs.len() < styles.len() {
+            self.heirs.resize(styles.len(), NONE);
+        }
+        self.heirs[id as usize] = heir;
+        heir
+    }
+
+    #[inline]
+    fn find(&self, key: u64, parent: u32, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>)) -> Option<u32> {
+        self.cache.get(&key)?.iter().find(|c| c.parent == parent && *c.rules == *matched && c.inline.as_deref() == inline && c.hint.as_deref() == hint).map(|c| c.style)
+    }
 }
 
 /// A hash of the values of a style.
@@ -3225,9 +3387,12 @@ pub(crate) fn hash_values(mut h: u64, values: &[Value]) -> u64 {
 type Merges = HashMap<(u32, Vec<u32>), u32, BuildHasherDefault<Fnv>>;
 
 struct Cx<'a> {
+    doc: &'a Document,
+    /// The element that is computed now, until its container is in `view`.
+    el: Cell<Option<NodeId>>,
     /// The window, and the container of the element that is computed now.
     view: Cell<calc::View>,
-    /// The document has containers: a style can depend on the place of the element, so it is not found by its rules (`style_of`).
+    /// The style that is made now has a unit of a container (`asks_box`).
     boxed: Cell<bool>,
     /// The font size of the `html` element, for `rem`. 16 until we know it.
     root_font_size: f32,
@@ -3251,6 +3416,8 @@ struct Cx<'a> {
     /// The flow of the element when it has vertical text and is computed again for it (`RuleSet::turned`).
     flow: Cell<Flow>,
     font: Cell<Font>,
+    /// The style that is made now read a value of the parent that children do not inherit (`Memo::own`).
+    own: Cell<bool>,
 }
 
 /// Does the style that is made now know the sizes of its font (`ex`, `ch`, `lh`)? A look at the font costs much, and few styles need one.
@@ -3278,6 +3445,9 @@ impl Cx<'_> {
         if l.reads_font() {
             self.asks_font();
         }
+        if l.reads_box() {
+            self.asks_box();
+        }
         l.to_px(font_size, self.root_font_size, self.view.get())
     }
 
@@ -3298,13 +3468,16 @@ impl Cx<'_> {
         self.view.set((w, h, cw, ch, ex, zero, lh));
     }
 
-    /// The next style is the one of `el`.
-    #[inline(always)]
-    fn enter(&self, doc: &Document, el: NodeId) {
-        if doc.has_containers() {
-            self.boxed.set(true);
+    /// The style has a `cqw` or the like: it depends on the place of the element, so its rules alone do not find it (`style_of`).
+    #[cold]
+    #[inline(never)]
+    fn asks_box(&self) {
+        self.boxed.set(true);
+        if let Some(el) = self.el.take()
+            && self.doc.has_containers()
+        {
             let (w, h, _, _, ex, zero, lh) = self.view.get();
-            let (cw, ch) = crate::container::units(doc, el, (w, h));
+            let (cw, ch) = crate::container::units(self.doc, el, (w, h));
             self.view.set((w, h, cw, ch, ex, zero, lh));
         }
     }
@@ -3539,6 +3712,7 @@ struct StyleKeep {
     memo: Memo,
     calcs: HashMap<[u32; 2], u32, BuildHasherDefault<Fnv>>,
     grids: grid::Kept,
+    merges: Merges,
     /// The font size of the root element, for `rem`.
     rem: f32,
     /// How many styles the full cascade made.
@@ -3565,7 +3739,7 @@ pub struct StyleChain {
 impl StyleChain {
     /// No element has a style yet. It is the size of `doc`: the document must not change while the chain is used.
     pub fn new(rules: &RuleSet, doc: &Document) -> StyleChain {
-        let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), rem: 16.0, base: 1, has: crate::has_answers::Answers::lost() };
+        let kept = StyleKeep { memo: Memo::default(), calcs: HashMap::default(), grids: grid::Kept::default(), merges: Merges::default(), rem: 16.0, base: 1, has: crate::has_answers::Answers::lost() };
         let styles = Styles { styles: vec![ComputedStyle::initial()], of_node: vec![NONE; doc.len()], calcs: Vec::new(), grids: Vec::new(), customs: rules.sets(), spaced: false, wrapping: false, contents: false, used: 0, kept: Some(Box::new(kept)), partial: true, generated: HashMap::default(), pseudo_nodes: RefCell::default(), letters: RefCell::default() };
         StyleChain {
             styles: Rc::new(styles),
@@ -4521,6 +4695,9 @@ fn font_size(winner: Option<Value>, parent_size: f32, cx: &Cx<'_>) -> f32 {
 
 /// A length in pixels, for a length that is not a percent. `em` is a multiple of `font_size`.
 fn length_to_px(l: Length, font_size: f32, cx: &Cx<'_>) -> f32 {
+    if matches!(l, Length::Cqw(_) | Length::Cqh(_) | Length::Cqmin(_) | Length::Cqmax(_)) {
+        cx.asks_box();
+    }
     let (w, h, cw, ch, ex, zero, lh) = cx.view.get();
     match l {
         Length::Px(x) => x,
@@ -4637,6 +4814,9 @@ fn compute(winners: &[Option<Value>; Property::CORE], mut set: u128, parent: &Co
         let (p, Some(v)) = (Property::ALL[i], winners[i]) else { continue };
         if p == FontSize {
             continue;
+        }
+        if matches!(v, Value::Inherit) && HEIR >> i & 1 == 0 {
+            cx.own.set(true);
         }
         let raw = match v {
             // A grid list or a `calc()` of the parent is computed already: its number is from `Styles::grids` or `Styles::calcs`, not

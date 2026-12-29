@@ -77,6 +77,9 @@ impl Cx<'_> {
                 if let Value::Length(Length::Px(x)) = parent.0[i]
                     && own != 1.0
                 {
+                    if HEIR >> i & 1 == 0 {
+                        self.own.set(true);
+                    }
                     winners[i] = Some(Value::Length(Length::Px(x * own)));
                     *set |= 1 << i;
                 }
