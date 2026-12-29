@@ -37,6 +37,9 @@ Pictures of 10 sites with both builds: 7 are equal in every pixel (notion.com, c
 Arabic). nytimes.com shows one of three pictures, and both builds gave all three in 7 shots. stripe.com and booking.com differ as two runs of the old
 build do.
 
+Cost rows (`geometry_load`, `shadow_load`, `cssom_load` and `bare-stress`, 200 rows): all within 0.24% of main 888880c15. The largest growth is 0.06%.
+No row is over the rule.
+
 ## Tests
 
 `parent_key_tests.rs`: only the children of a grid test its rules, and they get the right style; `:lang()` above an element gives the same elements as
