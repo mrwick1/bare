@@ -325,10 +325,16 @@ fn img_set<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'
     Ok(s.undefined())
 }
 
-/// The `src` attribute resolved against the base URL; the attribute text when it does not parse; `""` without the attribute.
+/// The `src` attribute (`current`: the file that the element shows) resolved against the base URL; the attribute text when it does not parse; `""` without the attribute.
 fn img_url<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, current: bool) -> Res<'s, Local<'s>> {
     let n = image(d, s, this)?;
-    let Some(raw) = attr_text(d, n, "src") else { return d.js_str_s(s, "") };
+    let raw = if current {
+        let view = d.plat.s.borrow().viewport;
+        crate::images::source_of(&d.doc.borrow(), n, view).map(|f| f.0)
+    } else {
+        attr_text(d, n, "src")
+    };
+    let Some(raw) = raw else { return d.js_str_s(s, "") };
     s.charge(raw.len() as u64 / 32)?;
     let st = match parse(&raw, base(d).as_ref()) {
         Ok(r) => r.href(),
@@ -338,9 +344,9 @@ fn img_url<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, current: 
     d.js_str_s(s, &st)
 }
 
-/// The size of the decoded picture, `(0, 0)` while there is none.
+/// The size of the decoded picture in CSS pixels, `(0, 0)` while there is none.
 fn natural<E: Eng>(d: &Dom<E>, n: NodeId) -> (u32, u32) {
-    d.doc.borrow().image(n).map_or((0, 0), |i| (i.0, i.1))
+    d.doc.borrow().image(n).map_or((0, 0), |i| i.2.dense_size().map_or((i.0, i.1), |s| (s.0 as u32, s.1 as u32)))
 }
 
 /// `width` (`HEIGHT` false) or `height`: the attribute as an unsigned number, else the natural size.
@@ -367,6 +373,17 @@ macro_rules! img_attr {
     };
 }
 
+/// `img_attr`, and the element looks for its file again after a set.
+macro_rules! img_source {
+    ($d:expr, $it:expr, $o:expr, $name:literal) => {
+        $d.def_get_s($it, $o, $name, |d, s, t, _| img_str(d, s, t, $name), Some(|d, s, t, a| {
+            let r = img_set(d, s, t, a, $name);
+            crate::browser_img::src_changed(d, image(d, s, t)?);
+            r
+        }))?;
+    };
+}
+
 fn image_members<E: Eng>(d: &Dom<E>, it: &mut E::Vm, o: E::Obj) -> R<E, ()> {
     d.def_get_s(it, o, "src", |d, s, t, _| img_url(d, s, t, false), Some(|d, s, t, a| {
         let r = img_set(d, s, t, a, "src");
@@ -375,8 +392,8 @@ fn image_members<E: Eng>(d: &Dom<E>, it: &mut E::Vm, o: E::Obj) -> R<E, ()> {
     }))?;
     d.def_get_s(it, o, "currentSrc", |d, s, t, _| img_url(d, s, t, true), None)?;
     img_attr!(d, it, o, "alt");
-    img_attr!(d, it, o, "srcset");
-    img_attr!(d, it, o, "sizes");
+    img_source!(d, it, o, "srcset");
+    img_source!(d, it, o, "sizes");
     d.def_get_s(it, o, "loading", |d, s, t, _| img_str(d, s, t, "loading"), Some(|d, s, t, a| {
         let r = img_set(d, s, t, a, "loading");
         crate::browser_img::loading_changed(d, image(d, s, t)?);

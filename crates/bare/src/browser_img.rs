@@ -13,7 +13,8 @@
 //! - `complete` is true until a download starts, and true again when it ends (a failed picture too). Chrome says false for an `<img>` whose
 //!   `src` the parser has seen but whose request has not started; the page here starts the requests at `interactive`.
 //! - A picture that this engine cannot decode (GIF, AVIF, a file over the limits) fires `error`.
-//! - Only these attribute changes start a request: the `src` setter and `setAttribute('src')`. A `srcset` change does not.
+//! - Only these attribute changes start a request: the setters of `src`, `srcset` and `sizes`, and `setAttribute` of them. A change of a `<source>`
+//!   does not.
 
 use crate::eng::{Eng, Fault, Ops};
 use crate::browser_sources::Roots;

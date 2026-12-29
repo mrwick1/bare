@@ -4,8 +4,9 @@
 //! `Document::set_image`, which logs one `Mark::Image`. The frame then lays out that box and what depends on it, and paints it. A
 //! picture that fails (a status, a type that is not supported, a limit) leaves the element as it is.
 //!
-//! Source of an element: the first `<source srcset>` of its `<picture>` that has no `media` and a supported `type`, else `src`, else the
-//! first URL of its own `srcset`. A `srcset` gives its first URL (the density and width descriptors are not read). A `data:` URL is
+//! Source of an element: the first `<source srcset>` of its `<picture>` whose `media` matches and whose `type` is supported, else its own `srcset` and
+//! `src`. Of several files, the one for the width of the picture (`sizes`) and the density of the screen (`bare_css::source_size`), as Chrome chooses.
+//! It is chosen once: a new window size does not choose again. A `data:` URL is
 //! decoded here, and any other URL is resolved against the document and downloaded with the client of the session (cache, TLS, limits).
 //! A `blob:` URL is read from the blob URL store of the document when the load starts (for a `src` set by a script: when `src` was set), so
 //! the page can revoke it after that. The worker reads the shared bytes of the Blob, with no copy.
@@ -34,6 +35,7 @@
 
 use crate::browser_scroll::Geo;
 use crate::page::{Page, Source};
+use bare_css::source_size;
 use bare_html::dom::{Bitmap, Document, NodeData, NodeId, Pixels, WeakPixels};
 use bare_net::http::{Client, Request};
 use bare_net::parallel::Task;
@@ -69,8 +71,8 @@ pub(crate) struct Images {
     queue: VecDeque<(String, std::time::Instant, Option<Arc<[u8]>>)>,
     /// The pictures on their way: the job, and the URL and the start (for `Page::pending`).
     jobs: Vec<(Task<Option<Bitmap>>, String, std::time::Instant)>,
-    /// The elements that wait for each URL of `queue` and `jobs`.
-    by_url: HashMap<String, Vec<NodeId>>,
+    /// The elements that wait for each URL of `queue` and `jobs`, and the density that each one shows it at.
+    by_url: HashMap<String, Vec<(NodeId, f32)>>,
     /// The pictures that some element had, by URL.
     ready: HashMap<String, (u32, u32, WeakPixels)>,
     /// Elements that asked for a picture of `ready`.
@@ -120,11 +122,6 @@ fn supported(kind: &str) -> bool {
     matches!(kind.trim().to_ascii_lowercase().as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif")
 }
 
-/// The first URL of a `srcset`.
-fn first(srcset: &str) -> Option<&str> {
-    srcset.split_whitespace().next().map(|u| u.trim_end_matches(',')).filter(|u| !u.is_empty())
-}
-
 /// Is `n` an `<img>`, or a `<video>` with a `poster` (drawn while the video has no frame)?
 fn pictured(doc: &Document, n: NodeId) -> bool {
     matches!(doc.data(n), NodeData::Element { .. })
@@ -151,25 +148,33 @@ fn shown(doc: &Document, styles: &bare_css::cascade::Styles, n: NodeId) -> bool 
     }
 }
 
-/// The text that an `<img>` loads from, see the module comment. A `<video>` loads its `poster`.
-fn source_of(doc: &Document, img: NodeId) -> Option<String> {
+/// The URL that an `<img>` loads from (as its text), and the density of that file, see the module comment. A `<video>` loads its `poster`.
+/// `view` is the size of the window.
+pub(crate) fn source_of(doc: &Document, img: NodeId, view: (f32, f32)) -> Option<(String, f32)> {
     let attr = |n: NodeId, name: &str| doc.find_atom(name).and_then(|a| doc.attr(n, a));
     if doc.element_name(img) == "video" {
-        return attr(img, "poster").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        return attr(img, "poster").map(str::trim).filter(|s| !s.is_empty()).map(|s| (s.to_string(), 1.0));
     }
+    let pick = |n: NodeId, src: Option<&str>| {
+        let set = attr(n, "srcset").unwrap_or("");
+        if set.is_empty() {
+            return src.map(|s| (s.to_string(), 1.0));
+        }
+        source_size::pick(set, attr(n, "sizes"), src, view, bare_css::at_rules::prefs().dppx).map(|(u, d)| (u.to_string(), d))
+    };
     if let Some(p) = doc.parent(img).filter(|&p| doc.element_name(p) == "picture") {
         for s in doc.children(p).take_while(|&c| c != img) {
             if matches!(doc.data(s), NodeData::Element { .. })
                 && doc.element_name(s) == "source"
-                && attr(s, "media").is_none()
+                && attr(s, "media").is_none_or(|m| bare_css::at_rules::media_matches(m, view))
                 && attr(s, "type").is_none_or(supported)
-                && let Some(u) = attr(s, "srcset").and_then(first)
+                && let Some(found) = pick(s, None)
             {
-                return Some(u.to_string());
+                return Some(found);
             }
         }
     }
-    attr(img, "src").map(str::trim).filter(|s| !s.is_empty()).or_else(|| attr(img, "srcset").and_then(first)).map(str::to_string)
+    pick(img, attr(img, "src").map(str::trim).filter(|s| !s.is_empty()))
 }
 
 /// The bytes of a `data:` URL (base64 or percent-encoded).
@@ -340,8 +345,8 @@ pub(crate) fn load(client: &mut Client, url: &str, blob: Option<&[u8]>, used: &A
 const CAPTURE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Queue the picture of the `<img>` `n`, or keep it for later when it is lazy (`near`: it is near the window now). Gives false if it cannot be queued.
-fn want(images: &mut Images, b: &crate::browser_any::AnyBrowser, doc: &Document, n: NodeId, near: bool) -> bool {
-    let Some(src) = source_of(doc, n) else { return false };
+fn want(images: &mut Images, b: &crate::browser_any::AnyBrowser, doc: &Document, n: NodeId, view: (f32, f32), near: bool) -> bool {
+    let Some((src, density)) = source_of(doc, n, view) else { return false };
     // A `blob:` URL is read now: the page can revoke it once the load has started.
     let blob = crate::browser_web::is_blob_url(&src).then(|| b.img_blob(n, &src));
     let url = if blob.is_some() || src.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) { Ok(src) } else { b.resolve_url(&src) };
@@ -354,11 +359,11 @@ fn want(images: &mut Images, b: &crate::browser_any::AnyBrowser, doc: &Document,
         return true;
     }
     if let Some((w, h, px)) = images.ready.get(&url).and_then(|(w, h, px)| Some((*w, *h, px.get()?))) {
-        images.now.push((n, (w, h, px)));
+        images.now.push((n, (w, h, px.dense((w, h), density))));
     } else if let Some(nodes) = images.by_url.get_mut(&url) {
-        nodes.push(n);
+        nodes.push((n, density));
     } else if images.by_url.len() < MAX_PICTURES {
-        images.by_url.insert(url.clone(), vec![n]);
+        images.by_url.insert(url.clone(), vec![(n, density)]);
         images.queue.push_back((url, std::time::Instant::now(), blob.flatten()));
     } else {
         return false;
@@ -464,6 +469,7 @@ impl Page {
         if level == 0 {
             return (false, false);
         }
+        let view = (self.viewport().0 as f32, self.viewport().1 as f32);
         // The first look is a change for a caller that waits for it (`images_pending`), also when the page has no picture.
         let first = self.images.scanned.is_none();
         // The first look at the loaded document: the pictures in tree order, so that the first ones of the page download first.
@@ -477,7 +483,7 @@ impl Page {
             while let Some(n) = stack.pop() {
                 if pictured(&doc, n) && self.images.known.insert(n) {
                     b.pin(n);
-                    want(&mut self.images, b, &doc, n, false);
+                    want(&mut self.images, b, &doc, n, view, false);
                 }
                 let at = stack.len();
                 stack.extend(doc.children(n));
@@ -492,12 +498,12 @@ impl Page {
             for n in b.img_requests() {
                 if !self.images.known.insert(n) {
                     // Its old picture may still be on its way: the element does not wait for it any more.
-                    self.images.by_url.values_mut().for_each(|nodes| nodes.retain(|&m| m != n));
+                    self.images.by_url.values_mut().for_each(|nodes| nodes.retain(|m| m.0 != n));
                     self.images.lazy.retain(|&m| m != n);
                 }
                 b.pin(n);
                 // A request that cannot start has ended already.
-                if !want(&mut self.images, b, &doc, n, false) {
+                if !want(&mut self.images, b, &doc, n, view, false) {
                     b.img_settled(n, false);
                 }
             }
@@ -529,7 +535,7 @@ impl Page {
             }
         }
         let (mut arrived, mut finished) = (false, first);
-        let mut ended: Vec<(Vec<NodeId>, Option<Bitmap>)> = Vec::new();
+        let mut ended: Vec<(Vec<(NodeId, f32)>, Option<Bitmap>)> = Vec::new();
         let mut k = 0;
         while k < self.images.jobs.len() {
             if !self.images.jobs[k].0.done() {
@@ -544,13 +550,13 @@ impl Page {
             }
             ended.push((nodes, bitmap));
         }
-        ended.extend(std::mem::take(&mut self.images.now).into_iter().map(|(n, bitmap)| (vec![n], Some(bitmap))));
+        ended.extend(std::mem::take(&mut self.images.now).into_iter().map(|(n, bitmap)| (vec![(n, 1.0)], Some(bitmap))));
         for (nodes, bitmap) in ended {
             finished = true;
             if let Some(b) = self.source.browser() {
                 let doc = b.document();
                 let mut imgs = Vec::with_capacity(nodes.len());
-                for &n in &nodes {
+                for &(n, density) in &nodes {
                     let mut doc = doc.borrow_mut();
                     // A poster shows only until the video has a frame, and a poster that failed leaves the box as it is.
                     if doc.element_name(n) == "video" {
@@ -561,7 +567,7 @@ impl Page {
                     }
                     imgs.push(n);
                     match &bitmap {
-                        Some(bitmap) => doc.set_image(n, Some(bitmap.clone())),
+                        Some((w, h, px)) => doc.set_image(n, Some((*w, *h, px.clone().dense((*w, *h), density)))),
                         // The new `src` failed: the old picture goes.
                         None if doc.image(n).is_some() => doc.set_image(n, None),
                         None => {}
@@ -647,7 +653,7 @@ impl Page {
             if images.by_url.len() >= MAX_PICTURES {
                 images.lazy.push(n);
                 images.lazy_new = true;
-            } else if want(images, b, &doc, n, true) {
+            } else if want(images, b, &doc, n, (w, h), true) {
                 images.lazy_at = Some(bare_net::vclock::instant());
             } else {
                 b.img_settled(n, false);

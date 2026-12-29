@@ -629,9 +629,10 @@ type UpMap = HashMap<NodeId, (Option<NodeId>, HashSet<NodeId, BuildHasherDefault
 /// The pixels of a picture. A vector makes them at once. `lazy` makes them at the first read (`shared`): an SVG file gives its size
 /// without a raster, and a page that nobody paints or reads never pays for one. `file` keeps the file of a raster picture and decodes it at
 /// a read: the pixels stay in a bounded list (`KEPT`) and go when a read needs room, or when the painter has made its own copy at the size
-/// that it draws (`release`). The next read decodes again. Clones share the pixels.
+/// that it draws (`release`). The next read decodes again. Clones share the pixels. The second
+/// field is the size of a file with a density (`dense`).
 #[derive(Clone)]
-pub struct Pixels(std::sync::Arc<LazyPixels>);
+pub struct Pixels(std::sync::Arc<LazyPixels>, Option<Own>);
 
 struct LazyPixels {
     px: std::sync::OnceLock<std::sync::Arc<[u32]>>,
@@ -650,7 +651,7 @@ pub struct WeakPixels(std::sync::Weak<LazyPixels>);
 impl WeakPixels {
     /// The pixels, while any clone of them lives.
     pub fn get(&self) -> Option<Pixels> {
-        self.0.upgrade().map(Pixels)
+        self.0.upgrade().map(|px| Pixels(px, None))
     }
 }
 
@@ -760,7 +761,7 @@ type Draw = fn(&str, (u32, u32), (f32, f32)) -> Vec<u32>;
 impl Pixels {
     /// Pixels that `make` gives, called once, at the first read.
     pub fn lazy(make: impl Fn() -> Vec<u32> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), file: None, draw: None, own: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(make)), file: None, draw: None, own: None }), None)
     }
 
     /// A name for the pixels that does not keep them.
@@ -771,12 +772,33 @@ impl Pixels {
     /// `lazy` for a picture of shapes: `draw` gives the pixels of `text` at any size, and `(w, h)` is its own size.
     pub fn vector((w, h): (u32, u32), own: Own, text: std::sync::Arc<str>, draw: Draw) -> Pixels {
         let make = text.clone();
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || draw(&make, (w, h), (w as f32, h as f32)))), file: None, draw: Some((text, draw)), own: Some(own) }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: Some(Box::new(move || draw(&make, (w, h), (w as f32, h as f32)))), file: None, draw: Some((text, draw)), own: Some(own) }), None)
     }
 
-    /// The size that the file of a picture of shapes gives.
+    /// The size that the file of a picture of shapes gives, or the size of a picture with a density (`dense`).
     pub fn own(&self) -> Option<Own> {
-        self.0.own
+        self.1.or(self.0.own)
+    }
+
+    /// These pixels for an element that shows `density` of them on each CSS pixel (a file of a `srcset`): its own size is so many times smaller.
+    /// `(w, h)` is the size of the picture. Other handles of the pixels keep theirs.
+    pub fn dense(self, (w, h): (u32, u32), density: f32) -> Pixels {
+        if density == 1.0 || density.is_nan() {
+            return self;
+        }
+        // A picture of no width (`sizes="0"`): no side comes from the ratio.
+        if density.is_infinite() {
+            return Pixels(self.0, Some(Own { w: 0.0, h: 0.0, ratio: 0.0 }));
+        }
+        let own = self.0.own.unwrap_or(Own { w: w as f32, h: h as f32, ratio: w as f32 / h.max(1) as f32 });
+        // Times the inverse, not divided: the rounding of Chrome.
+        let k = 1.0 / density;
+        Pixels(self.0, Some(Own { w: own.w * k, h: own.h * k, ratio: own.ratio }))
+    }
+
+    /// The size in CSS pixels that `dense` gave.
+    pub fn dense_size(&self) -> Option<(f32, f32)> {
+        self.1.map(|o| (o.w, o.h))
     }
 
     /// The text of a picture of shapes.
@@ -797,7 +819,7 @@ impl Pixels {
     /// A picture that is kept as its file. `decode` makes the pixels at a read, and again after they went from the list. Its number is how many
     /// times the file makes the picture half as large (`halved`), 0 for the pixels as they are.
     pub fn file(decode: impl Fn(u32) -> std::sync::Arc<[u32]> + Send + Sync + 'static) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)), draw: None, own: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::new(), make: None, file: Some(Box::new(decode)), draw: None, own: None }), None)
     }
 
     /// Reserve room in the list of kept pixels for the `n` pixels of a decode that starts now, or `None` when there is no room. Decodes that run
@@ -881,7 +903,7 @@ impl Pixels {
 
 impl From<std::sync::Arc<[u32]>> for Pixels {
     fn from(px: std::sync::Arc<[u32]>) -> Pixels {
-        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None, draw: None, own: None }))
+        Pixels(std::sync::Arc::new(LazyPixels { px: std::sync::OnceLock::from(px), make: None, file: None, draw: None, own: None }), None)
     }
 }
 
@@ -1486,7 +1508,7 @@ impl Document {
     /// A picture of the size of the old one logs `Mark::Pixels`, not `Mark::Image`.
     pub fn set_image(&mut self, el: NodeId, image: Option<Bitmap>) {
         let key = el.index() as u32;
-        let same = matches!((&image, self.images.get(&key)), (Some(new), Some(old)) if (new.0, new.1) == (old.0, old.1));
+        let same = matches!((&image, self.images.get(&key)), (Some(new), Some(old)) if (new.0, new.1) == (old.0, old.1) && new.2.own() == old.2.own());
         match image {
             Some(i) => self.images.insert(key, i),
             None => self.images.remove(&key),
