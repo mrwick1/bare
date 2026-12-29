@@ -1175,7 +1175,9 @@ impl RuleSet {
         }
         let index = &self.index;
         let bigs = index.big.get().and_then(|b| b.as_deref()).map_or(0, |b| {
-            let one = |big: &Big| (big.keys.len() + big.probe.len() + big.starts.len() + big.list.len() + big.rest.len()) * 4;
+            fn one(big: &Big) -> usize {
+                (big.keys.len() + big.probe.len() + big.starts.len() + big.list.len() + big.rest.len()) * 4 + big.child.as_ref().map_or(0, |c| size_of::<Big>() + one(c))
+            }
             slots(&b.by_id) + slots(&b.by_class) + slots(&b.by_tag) + slots(&b.by_attr)
                 + b.by_id.iter().map(|(k, v)| k.len() + one(v)).sum::<usize>()
                 + b.by_class.values().map(one).sum::<usize>()
