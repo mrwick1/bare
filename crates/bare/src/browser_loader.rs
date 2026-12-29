@@ -2090,6 +2090,8 @@ impl<E: Eng> Run<'_, E> {
             // A child page: one pass, no wait. The page that holds it waits and moves the clock.
             if self.dom.kids.poll.get() {
                 self.dom.kids.did.set(did > 0);
+                // Live: only a download or a timer can change a frame that did nothing (as below).
+                self.waiting = did == 0 && !self.sliced();
                 if did == 0 && let Some(t) = self.dom.kids.poll_to.take() && self.b.uses_virtual_clock() {
                     let ran = match self.b.advance_to(t, 1) {
                         Ok(pump) => pump.ran,
