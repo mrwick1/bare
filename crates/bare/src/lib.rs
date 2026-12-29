@@ -713,6 +713,8 @@ mod browser_work_bound_tests;
 #[cfg(test)]
 mod browser_mutation_tests;
 #[cfg(test)]
+mod browser_mutation_delivery_tests;
+#[cfg(test)]
 mod browser_intersection_tests;
 #[cfg(test)]
 mod browser_vitals_tests;
