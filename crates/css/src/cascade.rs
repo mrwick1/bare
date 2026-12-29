@@ -2560,7 +2560,7 @@ impl RuleSet {
         }
         self.ensure(matched);
         let around = &styles.styles[parent as usize];
-        let make = || {
+        let style = loop {
             let mut style = self.cascade_as::<0, PENDING>(matched, inline, hint, around, cx, input);
             if style.2 != 0 {
                 self.picture_pass::<PENDING>(matched, (inline, hint), &mut style, around, cx, input);
@@ -2573,15 +2573,12 @@ impl RuleSet {
             if style.has(crate::rare::groups::ZOOM) {
                 style = self.zoomed::<PENDING>(matched, (inline, hint), style, around, cx, input);
             }
-            style
-        };
-        let mut style = make();
-        let font = cx.font.get() == Font::Asked;
-        if font {
+            if cx.font.get() != Font::Asked {
+                break style;
+            }
             cx.font.set(Font::Read);
-            style = make();
-            cx.font.set(Font::Unread);
-        }
+        };
+        let font = cx.font.replace(Font::Unread) == Font::Read;
         // Two different rule lists may give the same style (`div div` inside `div`). Then they share it, and the children of both
         // have the same parent style, so they find each other in the cache.
         let hash = style_hash(&style);
