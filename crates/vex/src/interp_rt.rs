@@ -1953,6 +1953,10 @@ impl Realm {
     pub fn get_field_slow(&mut self, fb: &mut Feedback, site: usize, name: Str, recv: Value) -> R<Got> {
         #[cfg(test)]
         SLOW_GETS.with(|n| n.set(n.get() + 1));
+        // The length of an array is in its elements, not in its shape.
+        if name == self.k_length && let Some(o) = Realm::obj(recv).filter(|o| self.is_array(*o)) {
+            return Ok(Got::Val(Realm::num(o.len() as f64)));
+        }
         let Some(o) = Realm::obj(recv) else {
             // The `length` of a string is no property of the prototype chain.
             return if name == self.k_length { self.get_prop_g(recv, Key::Name(name)) } else { self.get_prim_field(fb, site, name, recv) };

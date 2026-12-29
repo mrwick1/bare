@@ -236,10 +236,10 @@ function array_forEach(cb, thisArg = undefined) {
   var f = bound(cb, thisArg);
   for (var i = 0; i < n; i++) forEachStep(f, a, i);
 }
-function array_map(cb) {
+function array_map(cb, thisArg = undefined) {
   var a = obj(this), n = len(a);
   need(cb);
-  var r = arraySpecies(a, n), f = bound(cb, arguments[1]);
+  var r = arraySpecies(a, n), f = bound(cb, thisArg);
   for (var i = 0; i < n; i++) {
     if (i in a) arrayPut(r, i, f(a[i], i, a));
   }
@@ -267,10 +267,10 @@ async function array_fromAsync(items) {
   r.length = i;
   return r;
 }
-function array_filter(cb) {
+function array_filter(cb, thisArg = undefined) {
   var a = obj(this), n = len(a);
   need(cb);
-  var r = arraySpecies(a, 0), f = bound(cb, arguments[1]), k = 0;
+  var r = arraySpecies(a, 0), f = bound(cb, thisArg), k = 0;
   for (var i = 0; i < n; i++) {
     if (!(i in a)) continue;
     var v = a[i];
@@ -306,57 +306,57 @@ function array_reduceRight(cb) {
   }
   return acc;
 }
-function array_some(cb) {
+function array_some(cb, thisArg = undefined) {
   var a = obj(this), n = len(a);
   need(cb);
-  var f = bound(cb, arguments[1]);
+  var f = bound(cb, thisArg);
   for (var i = 0; i < n; i++) {
     if (i in a && f(a[i], i, a)) return true;
   }
   return false;
 }
-function array_every(cb) {
+function array_every(cb, thisArg = undefined) {
   var a = obj(this), n = len(a);
   need(cb);
-  var f = bound(cb, arguments[1]);
+  var f = bound(cb, thisArg);
   for (var i = 0; i < n; i++) {
     if (i in a && !f(a[i], i, a)) return false;
   }
   return true;
 }
-function array_find(cb) {
+function array_find(cb, thisArg = undefined) {
   var a = obj(this), n = len(a);
   need(cb);
-  var f = bound(cb, arguments[1]);
+  var f = bound(cb, thisArg);
   for (var i = 0; i < n; i++) {
     var v = a[i];
     if (f(v, i, a)) return v;
   }
   return undefined;
 }
-function array_findIndex(cb) {
+function array_findIndex(cb, thisArg = undefined) {
   var a = obj(this), n = len(a);
   need(cb);
-  var f = bound(cb, arguments[1]);
+  var f = bound(cb, thisArg);
   for (var i = 0; i < n; i++) {
     if (f(a[i], i, a)) return i;
   }
   return -1;
 }
-function array_findLast(cb) {
+function array_findLast(cb, thisArg = undefined) {
   var a = obj(this), n = len(a);
   need(cb);
-  var f = bound(cb, arguments[1]);
+  var f = bound(cb, thisArg);
   for (var i = n - 1; i >= 0; i--) {
     var v = a[i];
     if (f(v, i, a)) return v;
   }
   return undefined;
 }
-function array_findLastIndex(cb) {
+function array_findLastIndex(cb, thisArg = undefined) {
   var a = obj(this), n = len(a);
   need(cb);
-  var f = bound(cb, arguments[1]);
+  var f = bound(cb, thisArg);
   for (var i = n - 1; i >= 0; i--) {
     if (f(a[i], i, a)) return i;
   }
@@ -367,10 +367,10 @@ function array_flat() {
   flatten(r, a, n, d, 0);
   return r;
 }
-function array_flatMap(cb) {
+function array_flatMap(cb, thisArg = undefined) {
   var a = obj(this), n = len(a);
   need(cb);
-  var r = arraySpecies(a, 0), f = bound(cb, arguments[1]);
+  var r = arraySpecies(a, 0), f = bound(cb, thisArg);
   flatten(r, a, n, 1, 0, f);
   return r;
 }
