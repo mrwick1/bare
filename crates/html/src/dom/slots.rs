@@ -26,7 +26,16 @@ impl Document {
     }
 
     /// The slot assignment is out of date.
+    #[inline(always)]
     pub(super) fn slots_moved(&mut self) {
+        if self.slots.get_mut().is_some() {
+            self.slots_drop();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slots_drop(&mut self) {
         *self.slots.get_mut() = None;
     }
 
