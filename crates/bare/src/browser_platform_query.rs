@@ -18,9 +18,9 @@ use crate::eng::Eng;
 use crate::browser::*;
 use crate::browser_dom::next_in;
 use crate::browser_scoped::*;
-use bare_html::dom::NodeData;
+use bare_html::dom::{NodeData, NodeId};
 use bare_js_api::{Args, Local};
-use std::collections::HashSet;
+use std::{collections::HashSet, rc::Rc};
 
 pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> {
     let p = d.p();
@@ -36,8 +36,54 @@ pub(crate) fn install<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>) -> Res<'s, ()> 
     Ok(())
 }
 
+/// The last lists of the whole document, each with what it is a list of and the revision that it is right for. A page asks again and again
+/// (`document.scripts[i]` in a loop). The newest is at the end.
+pub(crate) type Finds = std::cell::RefCell<Vec<(Kind, Box<str>, u64, Rc<[NodeId]>)>>;
+
+const MAX_FINDS: usize = 16;
+
+/// What the text of a list in `Finds` is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// The name of `getElementsByTagName`.
+    Tag,
+    /// The tag of `document.scripts` and the like, and the attribute that its elements must have.
+    Html(&'static str),
+    /// The names of `getElementsByClassName`.
+    Class,
+}
+
+/// `make`, or the list that it gave for the same question when nothing that it reads changed since.
+fn found<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, root: NodeId, kind: Kind, text: &str, make: impl FnOnce(&mut Sc<'s, E>) -> Res<'s, Vec<NodeId>>) -> Res<'s, Rc<[NodeId]>> {
+    let (tree, all) = {
+        let doc = d.doc.borrow();
+        if root != doc.root() {
+            drop(doc);
+            return Ok(make(s)?.into());
+        }
+        (doc.tree_revision(), doc.revision())
+    };
+    // A tag list reads the tree only.
+    let rev = |kind| if matches!(kind, Kind::Tag | Kind::Html("")) { tree } else { all };
+    let at = d.finds.borrow().iter().position(|f| f.0 == kind && *f.1 == *text && f.2 == rev(kind));
+    let ids: Rc<[NodeId]> = match at {
+        Some(i) => d.finds.borrow_mut().remove(i).3,
+        None => {
+            d.finds.borrow_mut().retain(|f| f.2 == rev(f.0));
+            make(s)?.into()
+        }
+    };
+    s.charge(1 + ids.len() as u64)?;
+    let mut finds = d.finds.borrow_mut();
+    if finds.len() == MAX_FINDS {
+        finds.remove(0);
+    }
+    finds.push((kind, text.into(), rev(kind), ids.clone()));
+    Ok(ids)
+}
+
 /// The elements under `root` for which `keep` says yes, in tree order. `cost` is charged for each node.
-fn collect<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, root: bare_html::dom::NodeId, mut keep: impl FnMut(&bare_html::dom::Document, bare_html::dom::NodeId) -> (bool, u64)) -> Res<'s, Vec<bare_html::dom::NodeId>> {
+fn collect<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, root: NodeId, mut keep: impl FnMut(&bare_html::dom::Document, NodeId) -> (bool, u64)) -> Res<'s, Vec<NodeId>> {
     let doc = d.doc.borrow();
     let mut out = Vec::new();
     let (mut cur, mut depth) = (root, 0usize);
@@ -75,8 +121,8 @@ fn by_tag<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s
         return Err(s.type_error("Failed to execute 'getElementsByTagName': 1 argument required, but only 0 present."));
     }
     let name = d.arg_str_s(s, a, 0)?;
-    let ids = if name == "*" {
-        collect(d, s, root, |_, _| (true, 0))?
+    let ids = found(d, s, root, Kind::Tag, &name, |s| if name == "*" {
+        collect(d, s, root, |_, _| (true, 0))
     } else {
         // An HTML element is compared with the lowercase name. An SVG or MathML element is compared, with its prefix, with the name as given.
         let (atom, foreign) = {
@@ -84,7 +130,7 @@ fn by_tag<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s
             (doc.find_atom(&name.to_ascii_lowercase()), doc.has_foreign())
         };
         if atom.is_none() && !foreign {
-            Vec::new()
+            Ok(Vec::new())
         } else {
             collect(d, s, root, |doc, c| {
                 let NodeData::Element { name: local, .. } = *doc.data(c) else { return (false, 0) };
@@ -99,9 +145,9 @@ fn by_tag<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'s
                     },
                     0,
                 )
-            })?
+            })
         }
-    };
+    })?;
     wrap_coll_s(d, s, &ids)
 }
 
@@ -140,7 +186,7 @@ fn html_of_tag<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, tag: 
 
 /// The HTML elements of the document with one of `tags`, in tree order, that have the attribute `attr` (any, when it is empty).
 /// A snapshot array, as `getElementsByTagName` gives.
-fn html_with_attr<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, tags: &[&str], attr: &str) -> Res<'s, Local<'s>> {
+fn html_with_attr<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, tags: &[&str], attr: &'static str) -> Res<'s, Local<'s>> {
     let root = d.nd_s(s, this)?;
     if !matches!(d.data(root), NodeData::Document) {
         return Err(s.type_error("Illegal invocation"));
@@ -149,14 +195,14 @@ fn html_with_attr<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, ta
         let doc = d.doc.borrow();
         (tags.iter().filter_map(|t| doc.find_atom(t)).collect(), if attr.is_empty() { None } else { Some(doc.find_atom(attr)) })
     };
-    let ids = if atoms.is_empty() || want == Some(None) {
-        Vec::new()
+    let ids = found(d, s, root, Kind::Html(attr), tags[0], |s| if atoms.is_empty() || want == Some(None) {
+        Ok(Vec::new())
     } else {
         collect(d, s, root, |doc, c| {
             let hit = matches!(doc.data(c), NodeData::Element { name, .. } if atoms.contains(name)) && !doc.is_foreign(c) && want.is_none_or(|a| a.is_some_and(|a| doc.attr(c, a).is_some()));
             (hit, 0)
-        })?
-    };
+        })
+    })?;
     wrap_coll_s(d, s, &ids)
 }
 
@@ -171,13 +217,13 @@ fn by_class<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<
     if want.len() > d.pl_limits().max_class_tokens {
         return Err(d.lim_s(s, "class-tokens"));
     }
-    let ids = if want.is_empty() {
-        Vec::new()
+    let ids = found(d, s, root, Kind::Class, &text, |s| if want.is_empty() {
+        Ok(Vec::new())
     } else {
         collect(d, s, root, |doc, c| {
             let len = doc.attr(c, bare_html::dom::Atom::CLASS).map_or(0, str::len);
             (len > 0 && want.iter().all(|w| doc.has_class(c, w)), (want.len() + len / 16) as u64)
-        })?
-    };
+        })
+    })?;
     wrap_coll_s(d, s, &ids)
 }
