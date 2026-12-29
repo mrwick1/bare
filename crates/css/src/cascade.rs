@@ -3868,6 +3868,20 @@ impl Styles {
         }
     }
 
+    /// `change_of` for each node of a `RuleSet::restyle` with its old style. Many elements share one style, so a pair of an old and a new one is
+    /// compared again only when another pair took its place in a small table.
+    pub fn changes_of<'a>(&'a self, changed: &'a [(NodeId, u32)]) -> impl Iterator<Item = (NodeId, Change)> + 'a {
+        let mut seen = [(NONE, NONE, Change::Same); 64];
+        changed.iter().map(move |&(node, old)| {
+            let new = self.of_node.get(node.index()).copied().unwrap_or(NONE);
+            let slot = &mut seen[new as usize % 64];
+            if (slot.0, slot.1) != (old, new) {
+                *slot = (old, new, self.change_of(old, node));
+            }
+            (node, slot.2)
+        })
+    }
+
     /// How the style `b` of `new` differs from the style `a` of these styles.
     #[inline(always)]
     fn differ(&self, a: u32, new: &Styles, b: u32) -> Change {

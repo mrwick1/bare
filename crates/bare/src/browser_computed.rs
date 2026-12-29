@@ -1097,8 +1097,8 @@ impl<E: Eng> Dom<E> {
                 let lines = built.rules.has_first_line();
                 let least = if lines { Change::Paint } else { Change::Layout };
                 let (mut moved, mut turned) = (Vec::new(), false);
-                for &(n, was) in &changed {
-                    match st.change_of(was, n) {
+                for (n, change) in st.changes_of(&changed) {
+                    match change {
                         c if c >= least => moved.push(n),
                         c => turned |= c == Change::Move,
                     }
