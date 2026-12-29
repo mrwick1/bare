@@ -82,7 +82,8 @@ impl Default for StyleLimits {
     }
 }
 
-/// The most parsed blocks kept, and the longest text kept. Past the count the blocks are dropped all at once.
+/// The most parsed blocks kept, and the longest text of them. Past the count the blocks are dropped all at once. One block
+/// with a longer text is also kept (`SState::long`): a theme writes its variables to one element, one after the other.
 const KEEP_BLOCKS: usize = 1024;
 const KEEP_BYTES: usize = 1024;
 
@@ -127,6 +128,8 @@ struct SState<E: Eng> {
     by_el: HashMap<NodeId, <E as Eng>::Obj>,
     /// element -> the parse of its `style` attribute at the last call.
     blocks: HashMap<NodeId, Block>,
+    /// The last block with more than `KEEP_BYTES` of text.
+    long: Option<(NodeId, Block)>,
     // Boxed on purpose: the field is one pointer wide, and most documents have none.
     #[allow(clippy::box_collection)]
     pending: Option<Box<HashMap<NodeId, Pending>>>,
@@ -244,7 +247,11 @@ impl<E: Eng> Dom<E> {
                 }
             }
         }
-        if let Some(b) = self.style.s.borrow_mut().blocks.remove(&el)
+        let kept = {
+            let mut s = self.style.s.borrow_mut();
+            if text.len() > KEEP_BYTES { s.long.take_if(|(e, _)| *e == el).map(|(_, b)| b) } else { s.blocks.remove(&el) }
+        };
+        if let Some(b) = kept
             && b.text == text
         {
             it.charge_o(b.spent)?;
@@ -267,10 +274,11 @@ impl<E: Eng> Dom<E> {
             p.block = Some(b);
             return;
         }
+        let mut s = self.style.s.borrow_mut();
         if b.text.len() > KEEP_BYTES {
+            s.long = Some((el, b));
             return;
         }
-        let mut s = self.style.s.borrow_mut();
         if s.blocks.len() >= KEEP_BLOCKS {
             s.blocks.clear();
         }
@@ -864,6 +872,7 @@ pub(crate) fn prune_obj<E: Eng>(d: &Dom<E>, o: E::Obj) {
     {
         s.by_el.remove(&el);
         s.blocks.remove(&el);
+        s.long.take_if(|(e, _)| *e == el);
     }
 }
 
@@ -871,7 +880,9 @@ impl<E: Eng> Browser<E> {
     /// Replace the bounds of this module. Call it before scripts run.
     pub fn set_style_limits(&mut self, l: StyleLimits) {
         self.dom.style.lim.set(l);
-        self.dom.style.s.borrow_mut().blocks.clear();
+        let mut s = self.dom.style.s.borrow_mut();
+        s.blocks.clear();
+        s.long = None;
     }
 
     pub fn style_stats(&self) -> StyleStats {
@@ -888,6 +899,7 @@ pub(crate) fn held<E: Eng>(d: &Dom<E>, out: &mut Vec<NodeId>) {
     out.extend(s.objs.values().copied());
     out.extend(s.by_el.keys().copied());
     out.extend(s.blocks.keys().copied());
+    out.extend(s.long.as_ref().map(|(el, _)| *el));
     out.extend(s.pending.iter().flat_map(|m| m.keys().copied()));
 }
 
