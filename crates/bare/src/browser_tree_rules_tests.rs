@@ -3,6 +3,7 @@
 
 use crate::browser::*;
 use crate::browser_computed::NO_SHARING;
+use crate::eng_new::Peek;
 use crate::js_limits::{EvalLimits, HeapLimits};
 use bare_html::tree;
 
