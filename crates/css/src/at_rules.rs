@@ -246,7 +246,7 @@ fn px(text: &str, view: (f32, f32)) -> Option<f32> {
 
 /// `calc()`, `min()`, `max()` or `clamp()` in a media query: a length in pixels. The font is the initial one.
 #[cold]
-fn math(text: &str, (w, h): (f32, f32)) -> Option<f32> {
+pub(crate) fn math(text: &str, (w, h): (f32, f32)) -> Option<f32> {
     use crate::calc::{self, Calc};
     use crate::tokenizer::Token;
     let tokens: Vec<_> = crate::tokenizer::tokenize(text).collect();
@@ -465,7 +465,7 @@ fn paren_end(text: &str) -> usize {
 }
 
 /// Cut `text` at each `sep` that is not inside `( )`.
-fn split_top(text: &str, sep: char) -> Vec<&str> {
+pub(crate) fn split_top(text: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut depth, mut start) = (0usize, 0);
     for (i, c) in text.char_indices() {
@@ -484,7 +484,7 @@ fn split_top(text: &str, sep: char) -> Vec<&str> {
 }
 
 /// Cut `text` at the spaces that are not inside `( )`. `(a: b) and (c: d)` is three words.
-fn words(text: &str) -> Vec<&str> {
+pub(crate) fn words(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut depth, mut start) = (0usize, None);
     for (i, c) in text.char_indices() {

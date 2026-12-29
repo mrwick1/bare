@@ -1476,6 +1476,8 @@ pub(crate) fn set_attribute<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Loc
         script_src_changed_s(d, s, n)?;
         media_src_changed_s(d, s, n)?;
         crate::browser_img::src_changed(d, n);
+    } else if name == "srcset" || name == "sizes" {
+        crate::browser_img::src_changed(d, n);
     } else if name == "loading" {
         crate::browser_img::loading_changed(d, n);
     } else if name == "srcdoc" {
