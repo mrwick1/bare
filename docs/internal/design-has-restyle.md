@@ -1,6 +1,6 @@
 # Design: partial restyle on pages with `:has()`
 
-Status: the owner approved it on 2026-12-26. Option 1 is built (`crates/css/src/has_names.rs`). Option 2 is not needed now: see `progress/2026-12-26-has-names.md`.
+Status: the owner approved it on 2026-12-26. Option 1 is built (`crates/css/src/has_names.rs`). Option 2 is built too (`crates/css/src/has_answers.rs`): see `progress/2026-12-29-has-answers.md`.
 
 ## The problem
 
