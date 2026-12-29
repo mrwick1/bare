@@ -13,8 +13,8 @@
 //!
 //! A kept result is used only when all of these are true: the block and all that is inside it are not dirty (the caller marks
 //! the changed nodes and their ancestors), no float of the formatting context is open before or after it, no list marker waits
-//! for a line, no scrollbar pass of an ancestor runs again (`Cx::again`), and no static position of an absolute or fixed box is
-//! inside it (`Cx::statics`). Each later layout either writes the `Rec` of a block it lays out, or forgets it, so the kept
+//! for a line, and no scrollbar pass of an ancestor runs again (`Cx::again`). A static position of an absolute or fixed box is a fragment
+//! of the block (`Kind::Static`), so it is kept too: the containing block around finds it as in a new layout. Each later layout either writes the `Rec` of a block it lays out, or forgets it, so the kept
 //! results always match the fragments of the last layout.
 //!
 //! Flex and grid items (`keep_items.rs`) are roots of stable blocks too: the block children of an item that changed come from the last layout.
@@ -55,6 +55,10 @@ struct Rec {
     unknown: u32,
     scrolls: u32,
     items: u32,
+    statics: u32,
+    /// How many static positions inside wait for a containing block outside it, and is a box inside `fixed` (`Cx::fixed`)?
+    waits: u32,
+    fixed: bool,
     /// The offsets and scrollbars that the block and its subtree wrote by node (`Cx::set_rel`, `Cx::set_bars`).
     sets: u32,
     /// The layout that wrote this (`Kept::epoch`).
@@ -74,13 +78,14 @@ pub(crate) struct Entry {
     sets: u32,
     statics: u32,
     waiting: u32,
+    fixed: bool,
     clean: bool,
 }
 
 /// What a window layout keeps for the next one.
 #[derive(Default)]
 pub struct Kept {
-    /// The fragments after `drop_statics` and before the relative offsets and `absolute`.
+    /// The fragments before `drop_statics`, the relative offsets and `absolute`.
     rel: Vec<Fragment>,
     /// The `Rec` of each stable block: `slot` by `NodeId::index`, into `recs`.
     slot: Vec<u32>,
@@ -147,6 +152,7 @@ impl Kept {
     /// Put the result in `cx` as `block::block` leaves it for the root. Gives the height of the page.
     pub(crate) fn again(&self, cx: &mut Cx) -> f32 {
         cx.out.extend_from_slice(&self.rel);
+        crate::fragment::drop_statics(&mut cx.out);
         cx.rel.clone_from(&self.offsets);
         cx.bars.clone_from(&self.bars);
         cx.lines.clone_from(&self.lines);
@@ -360,6 +366,9 @@ impl Cx<'_> {
         self.unknown.set(self.unknown.get().wrapping_add(r.unknown));
         self.scrolls = self.scrolls.wrapping_add(r.scrolls);
         self.items = self.items.wrapping_add(r.items);
+        self.statics = self.statics.wrapping_add(r.statics);
+        self.waiting += r.waits;
+        self.fixed |= r.fixed;
         if r.sets > 0 {
             self.put_back(from as usize);
         }
@@ -387,7 +396,7 @@ impl Cx<'_> {
     }
 
     /// The counters at the start of a stable block.
-    pub(crate) fn entry(&self) -> Entry {
+    pub(crate) fn entry(&mut self) -> Entry {
         Entry {
             number: self.number,
             work: self.work,
@@ -397,13 +406,16 @@ impl Cx<'_> {
             sets: self.sets,
             statics: self.statics,
             waiting: self.waiting,
+            fixed: std::mem::take(&mut self.fixed),
             clean: self.floats.is_empty() && self.marker.is_none() && self.again == 0,
         }
     }
 
     /// The end of the layout of a stable block: keep its result, or forget it when it read state that the `Rec` does not hold.
     pub(crate) fn keep_result(&mut self, node: NodeId, space: Space, e: Entry, done: &Done) {
-        let ok = e.clean && self.floats.is_empty() && self.marker.is_none() && self.statics == e.statics && self.waiting == e.waiting;
+        let ok = e.clean && self.floats.is_empty() && self.marker.is_none() && self.waiting >= e.waiting;
+        let fixed = self.fixed;
+        self.fixed |= e.fixed;
         let unknown = self.unknown.get().wrapping_sub(e.unknown);
         let keep = self.keep.as_mut().expect("a stable block has a keep");
         // With no height given, each percent of it counts as unknown. A layout at a height does not count them: it takes the answer of the
@@ -426,6 +438,9 @@ impl Cx<'_> {
             unknown,
             scrolls: self.scrolls.wrapping_sub(e.scrolls),
             items: self.items.wrapping_sub(e.items),
+            statics: self.statics.wrapping_sub(e.statics),
+            waits: self.waiting.wrapping_sub(e.waiting),
+            fixed,
             sets: self.sets.wrapping_sub(e.sets),
         };
         if ok { keep.write(node, rec) } else { keep.forget(node) }
