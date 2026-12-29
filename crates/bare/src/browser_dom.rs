@@ -1901,8 +1901,9 @@ pub(crate) fn set_input_checked<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this:
     // A radio that gets checked unchecks the others of its group.
     if b && input_kind(&d.doc.borrow(), n) == "radio" {
         for o in radio_group_s(d, s, n)? {
-            d.st.borrow_mut().inputs.entry(o).or_default().checked = Some(false);
-            d.sync_ui(o);
+            if d.st.borrow_mut().inputs.entry(o).or_default().checked.replace(false) != Some(false) {
+                d.sync_ui(o);
+            }
         }
     }
     d.st.borrow_mut().inputs.entry(n).or_default().checked = Some(b);
