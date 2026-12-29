@@ -39,6 +39,9 @@ run of amazon.com after the change got an error page and is not in the table.
 Pictures of 10 sites (the 7 above, react.dev, bbc.com, wikipedia.org) with both builds: 8 are equal in every pixel. stripe.com and amazon.com differ
 less than two runs of the old build differ from each other.
 
+Cost rows (`geometry_load`, `shadow_load`, `cssom_load`, `style_load`, `preload_load style`, 30 rows): all within 0.11% of main 888880c15. No row is
+over the rule.
+
 ## Tests
 
 `browser_computed_frame_tests.rs`: a frame and reads in both orders make no second cascade and give the styles of a new one; a page that only
