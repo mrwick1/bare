@@ -239,6 +239,9 @@ pub(crate) struct Computed<E: Eng> {
     builds: Cell<u64>,
     computes: Cell<u64>,
     restyles: Cell<u64>,
+    /// Did a script or an agent read the styles of the whole document? Then the cascade of the reads (`Built::last`) is worth keeping beside the
+    /// one that a window frame updates. A page that only draws keeps one.
+    reads: Cell<bool>,
     chains: Cell<u64>,
     dropped: Cell<u64>,
 }
@@ -1015,7 +1018,11 @@ impl<E: Eng> Dom<E> {
             return Err(self.lim("computed-work"));
         }
         // A read after changes: restyle the cascade of the last read only where the changes reach, as a window frame does.
-        let read = want.is_none() && !keep;
+        // The first cascade of a window frame on a page with reads does the same.
+        if want.is_none() && !keep {
+            self.computed.reads.set(true);
+        }
+        let read = want.is_none() && self.computed.reads.get();
         let old = if slot == 0 { built.read.take() } else { None };
         let marks = old.as_ref().filter(|_| read).and_then(|_| doc.take_damage(DAMAGE_STYLE));
         drop(doc);
@@ -1026,7 +1033,8 @@ impl<E: Eng> Dom<E> {
             let alone = Rc::get_mut(styles).is_some();
             let st = Rc::make_mut(styles);
             let new = chains(&doc);
-            if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new)? {
+            // The plan above read the sheets of the document as they are now, and it gave the same rules.
+            if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new, true)? {
                 crate::force::style("restyle", t0, changed.len() as u64);
                 // The styles change in place and keep their address: a layout made from them stays only if no size changed. With a `::first-line` rule
                 // a color counts too (`Tree::line_style`).
@@ -1105,22 +1113,25 @@ impl<E: Eng> Dom<E> {
     /// Update `styles` (from `cascade_frame` of rule build `builds`) for the changes `marks` of the tree and for the user state that
     /// moved from the element chains `old` to `new` (`:hover`, `:active`, focus: each element and its ancestors). Gives the elements
     /// whose style changed, with their old style number (`RuleSet::restyle`). `None` when only a new cascade is right: the rules were
-    /// built again, `styles` is shared, or `restyle_marks` says so. Then `styles` is as it was, except for new styles at its end
+    /// built again, or `restyle_marks` says so. Then `styles` is as it was, except for new styles at its end
     /// that no node uses.
     pub(crate) fn restyle_frame(&self, it: &mut E::Vm, styles: &mut Rc<Styles>, builds: u64, marks: &[Mark], old: &[Vec<NodeId>; 3], new: &[Vec<NodeId>; 3]) -> R<E, Option<Vec<(NodeId, u32)>>> {
         let vp = self.plat.s.borrow().viewport;
         let mut cache = self.computed.cache.borrow_mut();
         let Some(built) = cache.as_mut().filter(|b| b.vp == vp && self.computed.builds.get() == builds) else { return Ok(None) };
-        // The kept last cascade is this one, from before the changes: it does not match the document now.
-        for last in &mut built.last {
-            if last.as_ref().is_some_and(|l| Rc::ptr_eq(&l.2, styles)) {
-                *last = None;
+        // The kept last cascade is this one, from before the changes: it does not match the document now. With no reads nobody asks for it.
+        if !self.computed.reads.get() {
+            for last in &mut built.last {
+                if last.as_ref().is_some_and(|l| Rc::ptr_eq(&l.2, styles)) {
+                    *last = None;
+                }
+            }
+            if built.last[0].is_none() {
+                built.read = None;
             }
         }
-        if built.last[0].is_none() {
-            built.read = None;
-        }
-        let Some(styles) = Rc::get_mut(styles) else { return Ok(None) };
+        // The next read updates its own: this frame takes a copy.
+        let styles = Rc::make_mut(styles);
         let doc = self.doc.borrow();
         if doc.live_len() > self.computed.lim.get().max_nodes {
             return Err(self.lim("computed-nodes"));
@@ -1128,10 +1139,14 @@ impl<E: Eng> Dom<E> {
         if self.style.has_pending.get() {
             // The next cascade gives this document rules of its own.
             if built.shared || Rc::get_mut(&mut built.rules).expect("own rules").set_inline_inputs(self.style_inputs(it, &doc)?) {
+                // The rules changed, or change then: the cascade of the reads is not theirs.
+                built.last = [None, None];
+                built.chain = None;
+                built.read = None;
                 return Ok(None);
             }
         }
-        restyle_marks::<E>(it, &built.rules, &doc, styles, marks, old, new)
+        restyle_marks::<E>(it, &built.rules, &doc, styles, marks, old, new, false)
     }
 
     /// `snapshot` of an element with no style in the cascade of the reads (it is inside `display: none`): the cascade of the reads,
@@ -1142,7 +1157,11 @@ impl<E: Eng> Dom<E> {
         let mut cache = self.computed.cache.borrow_mut();
         let Some(built) = cache.as_mut().filter(|b| b.read.is_some()) else { return Ok(None) };
         let Some((_, true, styles)) = built.last[0].as_mut() else { return Ok(None) };
-        let Some(st) = Rc::get_mut(styles) else { return Ok(None) };
+        if Rc::get_mut(styles).is_none() {
+            // A window frame holds them too: this read adds to a copy, and the layout of the reads is keyed by the old address.
+            self.geometry.shared.borrow_mut().take();
+        }
+        let st = Rc::make_mut(styles);
         let doc = self.doc.borrow();
         let Some(style) = built.rules.style_hidden(&doc, st, el) else { return Ok(None) };
         self.computed.restyles.set(self.computed.restyles.get() + 1);
@@ -1160,7 +1179,11 @@ impl<E: Eng> Dom<E> {
         let mut cache = self.computed.cache.borrow_mut();
         let Some(built) = cache.as_mut().filter(|b| b.read.is_some()) else { return Ok(None) };
         let Some((_, true, styles)) = built.last[0].as_mut() else { return Ok(None) };
-        let Some(st) = Rc::get_mut(styles) else { return Ok(None) };
+        if Rc::get_mut(styles).is_none() {
+            // A window frame holds them too: this read adds to a copy, and the layout of the reads is keyed by the old address.
+            self.geometry.shared.borrow_mut().take();
+        }
+        let st = Rc::make_mut(styles);
         let doc = self.doc.borrow();
         let Some(style) = built.rules.style_pseudo(&doc, st, el, which) else { return Ok(None) };
         let partial = st.partial();
@@ -1493,10 +1516,11 @@ impl<E: Eng> Dom<E> {
 
 /// Restyle `styles` (kept by `RuleSet::compute_kept` with `rules`) for the changes `marks` and the user state chains `old` to `new`.
 /// Gives the elements whose style changed, with their old style number. `None` when only a new cascade is right: a change touched
-/// a `<style>`, `<link>` or `<base>` element, the rules read what changed in a way that `RuleSet::roots` does not bound, or
+/// a `<style>`, `<link>` or `<base>` element (`planned`: only a `<base>`, as `rules` are of the sheets of the document now), the rules read what changed in a way that `RuleSet::roots` does not bound, or
 /// `RuleSet::restyle` cannot.
-fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::Document, styles: &mut Styles, marks: &[Mark], old: &[Vec<NodeId>; 3], new: &[Vec<NodeId>; 3]) -> R<E, Option<Vec<(NodeId, u32)>>> {
-    let sheets = ["style", "link", "base"].map(|n| doc.find_atom(n));
+fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::Document, styles: &mut Styles, marks: &[Mark], old: &[Vec<NodeId>; 3], new: &[Vec<NodeId>; 3], planned: bool) -> R<E, Option<Vec<(NodeId, u32)>>> {
+    let sheets = ["base", "style", "link"].map(|n| doc.find_atom(n));
+    let sheets = if planned { &sheets[..1] } else { &sheets[..] };
     let sheet = |n: NodeId| matches!(*doc.data(n), NodeData::Element { name, .. } if sheets.contains(&Some(name)));
     let scopes = rules.scopes();
     let mut roots = Vec::new();
