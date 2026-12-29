@@ -55,24 +55,30 @@ pub(crate) enum Kind {
 
 /// `make`, or the list that it gave for the same question when nothing that it reads changed since.
 fn found<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, root: NodeId, kind: Kind, text: &str, make: impl FnOnce(&mut Sc<'s, E>) -> Res<'s, Vec<NodeId>>) -> Res<'s, Rc<[NodeId]>> {
-    let rev = {
+    let (tree, all) = {
         let doc = d.doc.borrow();
-        // A tag list reads the tree only.
-        (root == doc.root()).then(|| if matches!(kind, Kind::Tag | Kind::Html("")) { doc.tree_revision() } else { doc.revision() })
+        if root != doc.root() {
+            drop(doc);
+            return Ok(make(s)?.into());
+        }
+        (doc.tree_revision(), doc.revision())
     };
-    let Some(rev) = rev else { return Ok(make(s)?.into()) };
-    let at = d.finds.borrow().iter().position(|f| f.0 == kind && *f.1 == *text);
-    let old = at.map(|i| d.finds.borrow_mut().remove(i)).filter(|f| f.2 == rev);
-    let ids: Rc<[NodeId]> = match old {
-        Some(f) => f.3,
-        None => make(s)?.into(),
+    // A tag list reads the tree only.
+    let rev = |kind| if matches!(kind, Kind::Tag | Kind::Html("")) { tree } else { all };
+    let at = d.finds.borrow().iter().position(|f| f.0 == kind && *f.1 == *text && f.2 == rev(kind));
+    let ids: Rc<[NodeId]> = match at {
+        Some(i) => d.finds.borrow_mut().remove(i).3,
+        None => {
+            d.finds.borrow_mut().retain(|f| f.2 == rev(f.0));
+            make(s)?.into()
+        }
     };
     s.charge(1 + ids.len() as u64)?;
     let mut finds = d.finds.borrow_mut();
     if finds.len() == MAX_FINDS {
         finds.remove(0);
     }
-    finds.push((kind, text.into(), rev, ids.clone()));
+    finds.push((kind, text.into(), rev(kind), ids.clone()));
     Ok(ids)
 }
 
