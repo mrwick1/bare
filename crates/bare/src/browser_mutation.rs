@@ -82,8 +82,14 @@ struct Rec {
 struct Obs<E: Eng> {
     cb: E::Raw,
     recs: Vec<Rec>,
-    /// Registrations, transient ones too.
-    regs: usize,
+    /// The place in the order of creation.
+    seq: u64,
+    /// The node of each registration.
+    nodes: Vec<NodeId>,
+    /// The node of each transient registration.
+    transient: Vec<NodeId>,
+    /// It is in `St::pending`.
+    pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -102,11 +108,12 @@ struct St<E: Eng> {
     watching: bool,
     notify: Option<<E as Eng>::Obj>,
     obs: IdMap<<E as Eng>::Obj, Obs<E>>,
-    order: Vec<<E as Eng>::Obj>,
+    next_seq: u64,
+    /// The observers that the next delivery visits: they have a record or a transient registration.
+    pending: Vec<<E as Eng>::Obj>,
     regs: HashMap<NodeId, Vec<Reg<E>>>,
     n_regs: usize,
     n_recs: usize,
-    transient: usize,
     grp: Option<Grp>,
     next_grp: u32,
     /// A record was queued and no delivery microtask is queued.
@@ -160,6 +167,16 @@ impl<E: Eng> St<E> {
         out
     }
 
+    /// The next delivery visits `o`.
+    fn pend(&mut self, o: E::Obj) {
+        self.want = true;
+        if let Some(ob) = self.obs.get_mut(&o)
+            && !std::mem::replace(&mut ob.pending, true)
+        {
+            self.pending.push(o);
+        }
+    }
+
     fn push(&mut self, o: E::Obj, mut rec: Rec) {
         if self.n_recs >= MAX_RECORDS {
             self.overflow = true;
@@ -187,7 +204,7 @@ impl<E: Eng> St<E> {
         if let Some(ob) = self.obs.get_mut(&o) {
             ob.recs.push(rec);
             self.n_recs += 1;
-            self.want = true;
+            self.pend(o);
         }
     }
 
@@ -218,15 +235,14 @@ impl<E: Eng> St<E> {
         if add.is_empty() || self.n_regs + add.len() > MAX_REGS {
             return;
         }
+        self.n_regs += add.len();
         for r in &add {
             if let Some(ob) = self.obs.get_mut(&r.obs) {
-                ob.regs += 1;
+                ob.transient.push(node);
             }
+            // As in Chrome, a transient registration queues a delivery too: it is the delivery that ends it.
+            self.pend(r.obs);
         }
-        self.n_regs += add.len();
-        self.transient += add.len();
-        // As in Chrome, a transient registration queues a delivery too: it is the delivery that ends it.
-        self.want = true;
         self.regs.entry(node).or_default().extend(add);
     }
 
@@ -268,23 +284,30 @@ impl<E: Eng> St<E> {
         }
     }
 
-    /// Remove every registration of `o` (`transient_only`: only the transient ones).
-    fn drop_regs(&mut self, o: E::Obj, transient_only: bool) {
-        let mut gone = 0;
-        self.regs.retain(|_, v| {
-            let before = v.len();
-            v.retain(|r| r.obs != o || (transient_only && r.source.is_none()));
-            gone += before - v.len();
-            !v.is_empty()
-        });
-        if let Some(ob) = self.obs.get_mut(&o) {
-            ob.regs -= gone;
+    /// Remove the transient registrations of `o`: all, or those that came from its registration on `source`.
+    fn drop_transient(&mut self, o: E::Obj, source: Option<NodeId>) {
+        let Some(ob) = self.obs.get_mut(&o) else { return };
+        let nodes = std::mem::take(&mut ob.transient);
+        let mut kept = Vec::new();
+        for n in nodes {
+            self.drop_regs(o, n, |r| r.source.is_some() && (source.is_none() || r.source == source));
+            if source.is_some() && self.regs.get(&n).is_some_and(|v| v.iter().any(|r| r.obs == o && r.source.is_some())) {
+                kept.push(n);
+            }
         }
-        self.n_regs -= gone;
-        if transient_only {
-            self.transient -= gone;
-        } else {
-            self.transient = self.regs.values().flatten().filter(|r| r.source.is_some()).count();
+        if let Some(ob) = self.obs.get_mut(&o) {
+            ob.transient = kept;
+        }
+    }
+
+    /// Remove the registrations of `o` on `node` that `gone` names.
+    fn drop_regs(&mut self, o: E::Obj, node: NodeId, gone: impl Fn(&Reg<E>) -> bool) {
+        let Some(v) = self.regs.get_mut(&node) else { return };
+        let before = v.len();
+        v.retain(|r| r.obs != o || !gone(r));
+        self.n_regs -= before - v.len();
+        if v.is_empty() {
+            self.regs.remove(&node);
         }
     }
 }
@@ -324,8 +347,9 @@ fn construct<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, a: Args<'s
     }
     let o = d.obj_s(s, proto)?;
     let mut s2 = st.borrow_mut();
-    s2.obs.insert(o, Obs { cb, recs: Vec::new(), regs: 0 });
-    s2.order.push(o);
+    let seq = s2.next_seq;
+    s2.next_seq += 1;
+    s2.obs.insert(o, Obs { cb, recs: Vec::new(), seq, nodes: Vec::new(), transient: Vec::new(), pending: false });
     drop(s2);
     d.own_obj(s.engine(), o, crate::browser::Owner::Mo(o));
     Ok(d.obj_local(s, o))
@@ -406,22 +430,14 @@ fn observe<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'
         if let Some(r) = m.regs.get_mut(&target).and_then(|v| v.iter_mut().find(|r| r.obs == o && r.source.is_none())) {
             // The standard replaces the options and drops the transient registrations that came from this one.
             r.o = opts;
-            let mut gone = 0;
-            for v in m.regs.values_mut() {
-                let n = v.len();
-                v.retain(|r| !(r.obs == o && r.source == Some(target)));
-                gone += n - v.len();
-            }
-            m.n_regs -= gone;
-            m.transient -= gone;
-            m.obs.get_mut(&o).expect("checked").regs -= gone;
+            m.drop_transient(o, Some(target));
         } else {
             if m.n_regs >= MAX_REGS {
                 return Err(d.lim_s(s, "mutation-registrations"));
             }
             m.regs.entry(target).or_default().push(Reg { obs: o, o: opts, source: None });
             m.n_regs += 1;
-            m.obs.get_mut(&o).expect("checked").regs += 1;
+            m.obs.get_mut(&o).expect("checked").nodes.push(target);
         }
         !std::mem::replace(&mut m.watching, true)
     };
@@ -436,10 +452,13 @@ fn observe<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, a: Args<'
 fn disconnect<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, this: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let o = observer_of(d, s, this)?;
     let mut m = state(d).borrow_mut();
-    m.drop_regs(o, false);
+    m.drop_transient(o, None);
     let ob = m.obs.get_mut(&o).expect("checked");
-    let n = std::mem::take(&mut ob.recs).len();
-    m.n_recs -= n;
+    let (recs, nodes) = (std::mem::take(&mut ob.recs), std::mem::take(&mut ob.nodes));
+    m.n_recs -= recs.len();
+    for n in nodes {
+        m.drop_regs(o, n, |_| true);
+    }
     drop(m);
     d.mo_unwatch_if_idle();
     Ok(s.undefined())
@@ -565,7 +584,7 @@ impl<E: Eng> Dom<E> {
         let Some(st) = self.mo.st.get() else { return };
         let s = st.borrow();
         out.extend([s.observer, s.record, s.notify, s.ctors.map(|c| c.0), s.ctors.map(|c| c.1)].into_iter().flatten().map(E::obj_raw));
-        out.extend(s.obs.iter().filter(|(_, o)| o.regs > 0 || !o.recs.is_empty()).map(|(&o, _)| E::obj_raw(o)));
+        out.extend(s.obs.iter().filter(|(_, o)| !o.nodes.is_empty() || !o.transient.is_empty() || !o.recs.is_empty()).map(|(&o, _)| E::obj_raw(o)));
     }
 
     pub(crate) fn mo_trace(&self, owner: E::Obj, t: &mut bare_js_api::Tracer<'_, E::Raw>) {
@@ -592,7 +611,7 @@ impl<E: Eng> Dom<E> {
                 s.obs.remove(o);
             }
             let obs = &s.obs;
-            s.order.retain(|o| obs.contains_key(o));
+            s.pending.retain(|o| obs.contains_key(o));
         }
     }
 }
@@ -601,8 +620,12 @@ impl<E: Eng> Dom<E> {
 fn notify<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) -> Res<'s, Local<'s>> {
     let order = {
         let mut m = state(d).borrow_mut();
+        let m = &mut *m;
         m.queued = false;
-        m.order.clone()
+        let mut order = std::mem::take(&mut m.pending);
+        order.retain(|o| m.obs.get_mut(o).is_some_and(|ob| std::mem::take(&mut ob.pending)));
+        order.sort_unstable_by_key(|o| m.obs[o].seq);
+        order
     };
     for o in order {
         let (cb, recs) = {
@@ -611,9 +634,7 @@ fn notify<'s, E: Eng>(d: &Dom<E>, s: &mut Sc<'s, E>, _: Local<'s>, _: Args<'s>) 
             let cb = ob.cb;
             let recs = std::mem::take(&mut ob.recs);
             m.n_recs -= recs.len();
-            if m.transient > 0 {
-                m.drop_regs(o, true);
-            }
+            m.drop_transient(o, None);
             if recs.is_empty() {
                 continue;
             }
