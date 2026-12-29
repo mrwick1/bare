@@ -1526,6 +1526,19 @@ impl<E: Eng> Run<'_, E> {
         }
     }
 
+    /// The text of the external script target `t`: a preload result, else its download.
+    fn script_text(&mut self, t: usize, module: bool) -> Result<String, String> {
+        let preloaded = if module && self.net.client.has_embedder_policy() { None }
+            else { self.dom.scripts.preloads.borrow_mut().take_script(&self.disc.targets[t].url) };
+        if let Some(r) = preloaded {
+            return r;
+        }
+        let kept = self.kept();
+        let r = download(&mut self.net, self.https_only, &self.lim, self.deadline, kept, &mut self.res, &self.disc.targets[t]);
+        self.prefetch();
+        r
+    }
+
     /// Run one script element that was in the page when it was parsed.
     fn run_parsed(&mut self, p: Parsed) -> Flow {
         self.budget()?;
@@ -1535,7 +1548,8 @@ impl<E: Eng> Run<'_, E> {
                 let text = resources::inline_source(&self.dom.doc.borrow(), p.node).into_owned();
                 if p.module {
                     let Some(base) = self.doc_base() else { return Ok(()) };
-                    self.finish_module(p.node, &format!("inline module #{}", p.n), &base, Ok(text), false)?;
+                    self.plan_scripts(p.node)?;
+                    self.finish_module(p.node, &modules::inline_label(p.n), &base, Ok(text), false)?;
                     return self.after_js();
                 }
                 self.run_one(p.node, &text, &format!("inline script #{}", p.n), None)?;
@@ -1555,19 +1569,7 @@ impl<E: Eng> Run<'_, E> {
                         Ok(text)
                     }
                     Some(Err(why)) => Err(why),
-                    None => {
-                        let preloaded = if p.module && self.net.client.has_embedder_policy() { None }
-                            else { self.dom.scripts.preloads.borrow_mut().take_script(&self.disc.targets[t].url) };
-                        match preloaded {
-                            Some(r) => r,
-                            None => {
-                                let kept = self.kept();
-                                let r = download(&mut self.net, self.https_only, &self.lim, self.deadline, kept, &mut self.res, &self.disc.targets[t]);
-                                self.prefetch();
-                                r
-                            }
-                        }
-                    }
+                    None => self.script_text(t, p.module),
                 };
                 self.refs[t] -= 1;
                 // Keep what a later element still needs: the text, or the reason (a failure is not retried).
@@ -1587,6 +1589,7 @@ impl<E: Eng> Run<'_, E> {
                 }
                 if p.module {
                     let url = Url { scheme: self.disc.targets[t].url.scheme, host: self.disc.targets[t].url.host.clone(), port: self.disc.targets[t].url.port, path: self.disc.targets[t].url.path.clone() };
+                    self.plan_scripts(p.node)?;
                     self.finish_module(p.node, &what, &url, text, true)?;
                     return self.after_js();
                 }
