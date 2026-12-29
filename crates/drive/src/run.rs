@@ -1566,16 +1566,62 @@ struct Look {
     doc: usize,
     status: u16,
     url: String,
+    /// Only read for an error status.
     title: String,
-    /// The text of the body (a mark for a control or a picture), up to about 200 characters. Only read when the page is idle or `at_end`.
+    /// The start of the text of the body (`body_text`): empty when the page shows nothing. Only read when the page is idle or `at_end`.
     text: String,
     /// What holds the page, as `waits` says it. Only read when the page is not idle at `at_end`.
     waits: String,
     logs: Vec<Log>,
 }
 
-/// The text of the page for a person: no script, no style, and the shadow trees of components. A control or a picture counts as content.
-const BODY_TEXT: &str = "(function(){var o=[],n=0;(function f(e){for(var c=e.firstChild;c&&n<200;c=c.nextSibling){if(c.nodeType==3){var t=c.data.replace(/\\s+/g,' ').trim();if(t){o.push(t);n+=t.length}}else if(c.nodeType==1){var g=c.localName;if(g=='script'||g=='style'||g=='noscript'||g=='template')continue;if(/^(img|input|textarea|select|button|canvas|svg|video|iframe)$/.test(g)){o.push('['+g+']');n+=5}f(c);if(c.shadowRoot)f(c.shadowRoot)}}})(document.body||document.documentElement);return o.join(' ')})()";
+/// The text of the page for a person, white space collapsed: no script, no style, and the shadow trees of components. A control or a picture counts as
+/// content. It stops after about `max` characters, so 1 asks only if the page shows anything. It reads the tree and runs no script: a page is asked at each look.
+pub(crate) fn body_text(p: &mut Page, max: usize) -> String {
+    use bare_html::dom::NodeData;
+    let Some(b) = p.browser() else { return String::new() };
+    let doc = b.document();
+    let doc = doc.borrow();
+    let html = doc.children(doc.root()).find(|&n| matches!(doc.data(n), NodeData::Element { .. }));
+    let Some(html) = html else { return String::new() };
+    let body = doc.children(html).find(|&n| doc.is_html(n, "body") || doc.is_html(n, "frameset")).unwrap_or(html);
+    fn add(out: &mut String, word: &str) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    let (mut out, mut open) = (String::new(), vec![doc.children(body)]);
+    while out.len() < max && let Some(nodes) = open.last_mut() {
+        let Some(n) = nodes.next() else {
+            open.pop();
+            continue;
+        };
+        match doc.data(n) {
+            // A byte order mark is white space too, as in script.
+            NodeData::Text(t) => {
+                for word in doc.text(*t).split(|c: char| c.is_whitespace() || c == '\u{feff}').filter(|w| !w.is_empty()) {
+                    add(&mut out, word);
+                    if out.len() >= max {
+                        break;
+                    }
+                }
+            }
+            NodeData::Element { .. } => match doc.element_name(n) {
+                "script" | "style" | "noscript" | "template" => {}
+                name => {
+                    if matches!(name, "img" | "input" | "textarea" | "select" | "button" | "canvas" | "svg" | "video" | "iframe") {
+                        add(&mut out, &format!("[{name}]"));
+                    }
+                    open.extend(doc.shadow_root(n).map(|r| doc.children(r)));
+                    open.push(doc.children(n));
+                }
+            },
+            _ => {}
+        }
+    }
+    out
+}
 
 /// One look: run the tasks that are due, then ask if the page is ready.
 fn ready(p: &mut Page, at_end: bool) -> Look {
@@ -1591,15 +1637,13 @@ fn ready(p: &mut Page, at_end: bool) -> Look {
     let (status, url) = (p.http_status(), p.url().unwrap_or_default());
     let (mut title, mut text) = (String::new(), String::new());
     if idle.is_ok() || loaded || at_end || stopped.is_some() {
-        title = locate::title(p).unwrap_or_default();
-        text = match p.browser().map(|b| b.script_text(BODY_TEXT).map(|(_, t)| t)) {
-            Some(Ok(t)) => locate::norm(&t),
-            _ => String::new(),
-        };
-        p.touched();
+        // Only the report of an error status shows them.
+        let report = status >= 400;
+        title = if report { p.title() } else { String::new() };
+        text = body_text(p, if report { 200 } else { 1 });
     }
     let waits = if at_end && idle.is_err() { waits(&p.pending()) } else { String::new() };
-    Look { ran, next, idle, loaded, fail, stopped, doc: p.generation(), status, url: safe_url(&url), title: locate::norm(&title), text, waits, logs: p.take_logs() }
+    Look { ran, next, idle, loaded, fail, stopped, doc: p.generation(), status, url: safe_url(&url), title, text, waits, logs: p.take_logs() }
 }
 
 /// Wait until the page is ready, by the rule of `ready`: the document is in, `load` ran, nothing waits and no picture loads, on two looks
