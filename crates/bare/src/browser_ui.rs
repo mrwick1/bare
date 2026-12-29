@@ -1496,8 +1496,8 @@ impl<E: Eng> Browser<E> {
             // A picture of the same size moved no box: only paint reads it.
             let mut out = if marks.iter().any(|m| matches!(m, Mark::Pixels { .. })) { Change::Paint } else { Change::Same };
             let mut moved = Vec::new();
-            for &(n, old) in &changed {
-                match f.styles.change_of(old, n) {
+            for (n, change) in f.styles.changes_of(&changed) {
+                match change {
                     Change::Layout => moved.push(n),
                     c => out = out.max(c),
                 }
