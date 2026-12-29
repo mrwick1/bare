@@ -170,6 +170,7 @@ dependencies = [
  "bare-html",
  "bare-net",
  "bare-observe",
+ "bare-os",
  "bare-paint",
  "bare-tls",
  "bare-unicode",

@@ -956,7 +956,10 @@ impl Server {
         }
         // One client for the server: a script or a style sheet that an earlier `open` loaded is in its reply cache, and its connections stay
         // open. `fresh` gives this open a clean client. Cookies and storage are the document's own either way.
-        let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { lock(&self.shared.host.net).fork() };
+        // The HTTP disk cache is for a session that has, or would have, a disk profile: not for `profile_mode=memory` or a saved state with no
+        // profile (a clean session that writes nothing), and not when profiles are off (`BARE_DATA_DIR` empty).
+        let disk = mode != Some("memory") && !(saved && named.is_none()) && (profile.is_some() || bare_os::data_dir().is_some());
+        let net = if args.get("fresh").and_then(Value::as_bool) == Some(true) { bare_net::http::Client::new() } else { self.shared.host.fork(disk) };
         let mut session = Session::with_client(&opt, net);
         session.ready_wait = true;
         session.set_emulation(Some(emu))?;
