@@ -35,6 +35,13 @@ Real sites, one load and one screenshot:
 
 amazon.com and nytimes.com are not measured: both began to answer with a page for robots after the runs of this day.
 
+Again on main 6dcf26542, which has the parent keys too: cnn.com 34.1, 33.9, 33.7 G before and 30.4, 29.5, 29.6 G after (whole cascades 9, 9, 9 and 4, 4, 4); the local
+page 4.0 and 1.0 G. notion.com (29.3, 28.0, 29.6 and 29.3, 28.9, 28.6 G) and theverge.com show no clear change. Peak memory of the local page 56 and
+50 MiB, of cnn.com 179 to 254 and 236 to 247 MiB.
+
+Cost rows (`geometry_load`, `shadow_load`, `cssom_load`, `style_load`, `preload_load style` and `bare-stress`, 210 rows): the largest growth is 0.23%
+(`boxes-list-items 200000`). No row is over the rule.
+
 ## Tests
 
 `browser_computed_sheet_tests.rs`: sheets that come, go and change between other sheets give the right styles with no second cascade; a rule that leaves
