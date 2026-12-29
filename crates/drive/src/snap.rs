@@ -961,22 +961,39 @@ thread_local! {
 /// Only the changed rows, each after the rows that hold it (the nearest row of each lower depth before it): the index of each row and its line.
 fn diff(rows: &[Row]) -> (Vec<usize>, Vec<String>) {
     let mut keep = vec![false; rows.len()];
-    for i in (0..rows.len()).filter(|&i| rows[i].changed) {
-        keep[i] = true;
-        let mut d = rows[i].depth;
-        for j in (0..i).rev() {
-            if d == 0 {
-                break;
-            }
-            if rows[j].depth < d {
-                keep[j] = true;
-                d = rows[j].depth;
-            }
+    // The rows that hold row `i`, the outermost first.
+    let mut above: Vec<usize> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        while above.last().is_some_and(|&a| rows[a].depth >= row.depth) {
+            above.pop();
+        }
+        above.push(i);
+        if row.changed {
+            // The rows that hold a kept row are kept.
+            above.iter().rev().take_while(|&&a| !std::mem::replace(&mut keep[a], true)).for_each(drop);
         }
     }
     let idx: Vec<usize> = (0..rows.len()).filter(|&i| keep[i]).collect();
     let lines = idx.iter().map(|&i| rows[i].render(true)).collect();
     (idx, lines)
+}
+
+/// The strings that `lines` show in quotes, as they are there (with their escapes). A quote in a string starts one too: `{t:?}` is in a line
+/// when, and only when, its part between the quotes is one of these.
+fn quoted(lines: &[String]) -> HashSet<&str> {
+    let mut out = HashSet::new();
+    for line in lines {
+        for (start, _) in line.match_indices('"') {
+            let (rest, mut escaped) = (&line[start + 1..], false);
+            let end = rest.bytes().position(|b| {
+                let end = b == b'"' && !escaped;
+                escaped = b == b'\\' && !escaped;
+                end
+            });
+            out.extend(end.map(|end| &rest[..end]));
+        }
+    }
+    out
 }
 
 /// The most rows of one run of new sibling elements with the same role that a diff lists. One line counts the others.
@@ -1175,7 +1192,11 @@ fn snapshot_inner(p: &mut Page, refs: &mut Refs, mode: Mode, root: Option<u32>, 
         let (idx, lines) = diff(&rows);
         let (groups, lines) = collapse(&rows, idx, lines, |r| r.changed && r.node.is_some_and(|n| prev.as_ref().is_some_and(|s| !s.els.contains_key(&n))));
         // A text that a changed line already shows as its name adds nothing.
-        new_text.retain(|t| !lines.iter().any(|l| l.contains(&format!("{t:?}"))));
+        let shown = quoted(&lines);
+        new_text.retain(|t| {
+            let t = format!("{t:?}");
+            !shown.contains(&t[1..t.len() - 1])
+        });
         // Nor does the name of a row that a summary line counts.
         let summed: HashSet<&str> = groups.iter().filter(|g| g.len() > 1).flatten().filter_map(|&i| rows[i].text.split_once(" \"").map(|(_, n)| n.split('"').next().unwrap_or(""))).collect();
         new_text.retain(|t| !summed.contains(t.as_str()));
@@ -1842,6 +1863,10 @@ pub fn size(p: &mut Page) -> Option<(usize, usize)> {
 #[cfg(test)]
 #[path = "snap_outline_tests.rs"]
 mod outline_tests;
+
+#[cfg(test)]
+#[path = "snap_diff_tests.rs"]
+mod diff_tests;
 
 #[cfg(test)]
 mod tests {
