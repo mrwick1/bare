@@ -497,6 +497,8 @@ impl<E: Eng> Run<'_, E> {
             return Ok(());
         }
         let (mut scripts, mut later) = (HashMap::new(), Vec::new());
+        // The inline scripts have one base, and often the same imports.
+        let (base, mut specs) = (self.doc_base(), HashSet::new());
         for p in self.items.clone() {
             match p.source {
                 Source::External(t) if p.module && p.node != node && self.cache[t].is_none() => {
@@ -506,11 +508,15 @@ impl<E: Eng> Run<'_, E> {
                     }
                 }
                 Source::Inline if p.module && p.node != node => {
-                    let Some(base) = self.doc_base() else { continue };
+                    let Some(base) = &base else { continue };
                     let text = resources::inline_source(&self.dom.doc.borrow(), p.node).into_owned();
                     let parsed = match self.parse_module(&text, &base.to_string()) {
                         Ok(id) => {
-                            later.extend(self.requests(id, &base).into_iter().map(|u| (u, 1)));
+                            for s in self.b.it.module_requests_o(id) {
+                                if specs.insert(s.clone()) {
+                                    later.extend(self.resolved(&[s], base).into_iter().map(|u| (u, 1)));
+                                }
+                            }
                             Ok(id)
                         }
                         Err(Load::Throw(v)) => Err(v),
@@ -529,9 +535,14 @@ impl<E: Eng> Run<'_, E> {
 
     /// The files that module `id` (at `url`) imports. One that does not resolve is not here: `load_deps` reports it.
     fn requests(&mut self, id: u32, url: &Url) -> Vec<Url> {
+        let specs = self.b.it.module_requests_o(id);
+        self.resolved(&specs, url)
+    }
+
+    fn resolved(&mut self, specs: &[String], url: &Url) -> Vec<Url> {
         self.ensure_map(url);
         let m = self.dom.scripts.modules.borrow();
-        self.b.it.module_requests_o(id).iter().filter(|s| !is_data(s)).filter_map(|s| m.resolve(s, url).ok()).collect()
+        specs.iter().filter(|s| !is_data(s)).filter_map(|s| m.resolve(s, url).ok()).collect()
     }
 
     /// The text of a file of `gather`. A script of the document keeps it for its turn.
