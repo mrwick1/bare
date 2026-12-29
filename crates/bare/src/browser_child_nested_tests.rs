@@ -3,16 +3,23 @@
 
 use crate::browser_loader::*;
 use crate::browser_session::*;
-use crate::resources::test_server::{Reply, serve};
+use crate::resources::test_server::{Reply, Server, serve};
 use std::time::Duration;
 
 /// Load `page` at `/` until it settles. `/mid` is a page with an iframe, `/leaf` tells the top page who it sees. Gives what the pages logged.
 fn log_of(page: &'static str) -> String {
+    load(page).0
+}
+
+fn load(page: &'static str) -> (String, Server) {
     std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
         let srv = serve(move |path| match path {
             "/" => Reply::new(200, Some("text/html"), format!("<!doctype html><script>localStorage.log = ''; var log = t => localStorage.log += t + ';'; onmessage = e => log(e.data); onload = () => log('load')</script>{page}")),
             "/mid" => Reply::new(200, Some("text/html"), "<iframe src=/leaf></iframe><script>localStorage.log += 'mid ' + (top === parent) + ' ' + (top !== window) + ';'</script>"),
             "/leaf" => Reply::new(200, Some("text/html"), "<script>localStorage.log += 'leaf ' + (top === parent) + ' ' + (top !== window) + ';'; top.postMessage('hi', '*')</script>"),
+            "/self" => Reply::new(200, Some("text/html"), "<iframe src=/self></iframe><iframe src='/self#x'></iframe>"),
+            "/ping" => Reply::new(200, Some("text/html"), "<iframe src=/pong></iframe>"),
+            "/pong" => Reply::new(200, Some("text/html"), "<iframe srcdoc='<iframe src=/ping></iframe>'></iframe>"),
             _ => Reply::new(404, Some("text/plain"), "no"),
         });
         let mut c = SessionConfig::new(&srv.url("/"));
@@ -21,7 +28,7 @@ fn log_of(page: &'static str) -> String {
         let mut s = Session::new(c);
         let r = s.run();
         assert_eq!(r.stop, SessionStop::Page(Stop::Settled), "{r:?}");
-        s.storage().get_item(false, &srv.url(""), "log").unwrap_or_default()
+        (s.storage().get_item(false, &srv.url(""), "log").unwrap_or_default(), srv)
     }).unwrap().join().unwrap()
 }
 
@@ -47,4 +54,13 @@ fn top_of_a_page_with_an_iframe_is_its_window_and_stays() {
 fn a_frame_that_only_holds_frames_loads() {
     let log = log_of("<iframe onload=\"log('frame')\" srcdoc=\"<iframe srcdoc='<iframe src=/leaf></iframe>'></iframe>\"></iframe>");
     assert_eq!(log, "leaf false true;hi;frame;load;");
+}
+
+#[test]
+fn a_page_holds_itself_once() {
+    // The counts of Chrome: the page, and each of its two frames of the same URL. Their frames stay empty.
+    let (log, srv) = load("<iframe src=/self></iframe>");
+    assert_eq!((log.as_str(), srv.hits("/self")), ("load;", 3));
+    let (log, srv) = load("<iframe src=/ping></iframe>");
+    assert_eq!((log.as_str(), srv.hits("/ping"), srv.hits("/pong")), ("load;", 2, 2));
 }

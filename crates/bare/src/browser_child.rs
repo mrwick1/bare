@@ -70,7 +70,7 @@
 //! hand moves the clock of that page only.
 //!
 //! Bounds (`BrowserLimits::max_child_pages` and `max_child_depth`): the child pages that are live in one top page, all depths, and the
-//! depth of the nesting. An iframe over a bound stays empty, and the console gets one warning. A budget of tasks and rounds applies to each
+//! depth of the nesting. An iframe over a bound stays empty, and the console gets one warning. A page that holds itself does so once (`Kids::request`). A budget of tasks and rounds applies to each
 //! child, and its tasks also count in the budget of the page that holds it.
 //!
 //! Diagnostics. The console records and the listener reports of a child, and the lines of its `PageResult`, go to the parent's console, reports
@@ -142,6 +142,8 @@ pub(crate) struct Cfg {
     /// The last input or navigation of the top page, for the idle collection of its children (`Kids::input`): 0 for none, else the
     /// milliseconds after `EPOCH` plus 1.
     input: Arc<AtomicU64>,
+    /// In a child page: the URLs of the pages above it and its own, with no fragment. A `srcdoc` page has none.
+    path: Vec<String>,
 }
 
 /// The start of the clock of `Cfg::input`.
@@ -152,8 +154,13 @@ impl Cfg {
         Self {
             env: self.env.clone(), client: self.client.fork(), page: self.page.clone(),
             fetch: self.fetch, browser: self.browser, total: self.total.clone(),
-            depth: self.depth, top_site: self.top_site.clone(), hub: self.hub.clone(), input: self.input.clone(),
+            depth: self.depth, top_site: self.top_site.clone(), hub: self.hub.clone(), input: self.input.clone(), path: self.path.clone(),
         }
+    }
+
+    /// The URLs of the page `d` and the pages above it.
+    fn path_of<E: Eng>(&self, d: &Dom<E>) -> Vec<String> {
+        if self.depth == 0 { vec![base_url(d)] } else { self.path.clone() }
     }
 
     fn release(&self, n: usize) {
@@ -610,7 +617,7 @@ impl<E: Eng> Kids<E> {
             return;
         }
         let env = self.env.borrow_mut().take().unwrap_or_default();
-        *self.cfg.borrow_mut() = Some(Rc::new(Cfg { env, client, page, fetch, browser: dom_lim, total: Arc::new(AtomicUsize::new(0)), depth: 0, top_site, hub: Arc::default(), input: Arc::default() }));
+        *self.cfg.borrow_mut() = Some(Rc::new(Cfg { env, client, page, fetch, browser: dom_lim, total: Arc::new(AtomicUsize::new(0)), depth: 0, top_site, hub: Arc::default(), input: Arc::default(), path: Vec::new() }));
     }
 
     pub(crate) fn set_env(&self, env: KidEnv) {
@@ -620,6 +627,10 @@ impl<E: Eng> Kids<E> {
     /// The iframe element `n` has `url` as its document (`None`: no child page: blank, or a `src` that is not http(s)).
     pub(crate) fn request(&self, d: &Dom<E>, it: &mut E::Vm, n: NodeId, url: Option<String>) {
         let Some(cfg) = self.cfg() else { return };
+        // A page can hold itself once, as in Chrome: the frame stays as it is when its URL is already on two pages of the way up.
+        if let Some(u) = url.as_deref().and_then(|u| u.split('#').next()) && cfg.path_of(d).iter().filter(|p| *p == u).count() > 1 {
+            return;
+        }
         let mut slots = self.slots.borrow_mut();
         let at = slots.iter().position(|s| s.as_ref().is_some_and(|s| s.of == Of::Frame(n)));
         match (at, url) {
@@ -853,7 +864,7 @@ impl<E: Eng> Browser<E> {
     }
 
     /// Make the child `Browser` for a document that came in.
-    fn child_browser(&self, cfg: &Cfg, of: Of<E::Obj>, url: &str, html: &str, inert: bool) -> Result<(Browser<E>, f64), String> {
+    fn child_browser(&self, cfg: &Cfg, of: Of<E::Obj>, url: &str, html: &str, inert: bool, srcdoc: bool) -> Result<(Browser<E>, f64), String> {
         let mut doc = tree::parse(html);
         if inert {
             strip_scripts(&mut doc);
@@ -879,6 +890,10 @@ impl<E: Eng> Browser<E> {
         let depth = cfg.depth + 1;
         let mut kid = cfg.fork();
         kid.depth = depth;
+        kid.path = cfg.path_of(&self.dom);
+        if let Some(u) = url.split('#').next().filter(|_| !srcdoc) {
+            kid.path.push(u.to_string());
+        }
         if kid.client.has_embedder_policy() && matches!(of, Of::Frame(_)) {
             let origin = crate::browser_doc_url::doc_url(url).map_err(|_| "the frame URL is invalid".to_string())?;
             kid.client.require_corp(origin);
@@ -1030,7 +1045,7 @@ impl<E: Eng> Browser<E> {
                         },
                     };
                     match got {
-                        Ok((url, html, text)) => match self.child_browser(&cfg, of, &url, &html, ch.inert) {
+                        Ok((url, html, text)) => match self.child_browser(&cfg, of, &url, &html, ch.inert, ch.label == SRCDOC) {
                             Ok((mut b, delta)) => {
                                 if let Some(text) = text {
                                     ch.ran = true;
