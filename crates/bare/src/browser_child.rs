@@ -38,7 +38,8 @@
 //! mode: `Kids::poll`, the round returns after one pass and never waits). Children run in slot order, a child's own children inside
 //! its turn. So the order is fixed: the iframe elements in the order that the driver met them (document order for the frames of the
 //! parsed page, then the order of insertion), depth first.
-//! A turn of a child that waits for a network reply blocks the parent in this turn (the same as the parent does when it is not live).
+//! A frame of a live page is live too: its turn waits for no script, sheet or reply, and a later turn goes on. The turn of a worker, and of
+//! any child of a page that is not live, waits for its replies and blocks the parent.
 //!
 //! Messages. `postMessage` on a `RemoteWindow` clones the message in the sender and puts it in the outbox of the sender's `Dom`
 //! (`Kids::outbox`: target side, target origin, sender origin, a heap-free `State`, the transfer list as data). The driver moves it, so
