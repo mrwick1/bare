@@ -80,6 +80,7 @@ impl Client {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "only the shared host has clients with their own folders, and it is Linux only")]
 fn two_clients_with_one_session_name_one_request_id_and_one_relative_path_do_not_meet() {
     let root = std::env::temp_dir().join(format!("bare-mcp-two-clients-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

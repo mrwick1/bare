@@ -1,4 +1,5 @@
 //! Section 8.2 and 8.5 of `design-shared-profiles.md` through real processes: `--host-status`, `--host-stop`, and `open` with low memory.
+#![cfg(target_os = "linux")] // The shared host is Linux only.
 #[path = "host_common/mod.rs"]
 mod common;
 use common::{Client, Env, alive, site};

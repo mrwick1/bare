@@ -1,4 +1,5 @@
 //! Sections 11.1 and 11.2 of `design-shared-profiles.md` through real processes: two agents (two `bare-mcp` processes) on one host.
+#![cfg(target_os = "linux")] // The shared host is Linux only.
 #[path = "host_common/mod.rs"]
 mod common;
 use common::{Env, alive, site};

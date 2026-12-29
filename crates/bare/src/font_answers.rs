@@ -5,7 +5,7 @@
 //! answers come from, with the time of its last change. Each other line is a question, and after a tab the answer (nothing: no font).
 //! When a time or the environment is not the same, a new file takes the place of the old one.
 
-use bare_os::fontconfig::Found;
+use bare_os::fonts::Found;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;

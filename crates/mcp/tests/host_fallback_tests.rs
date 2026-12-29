@@ -1,5 +1,6 @@
 //! Section 8.4 of `design-shared-profiles.md` through real processes: a client that the host cannot serve uses its own process and says
 //! why in the `open` receipt. The peer check with a second user is not tested here: one user cannot make a socket peer of another user.
+#![cfg(target_os = "linux")] // The shared host is Linux only.
 #[path = "host_common/mod.rs"]
 mod common;
 use common::{Client, Env};

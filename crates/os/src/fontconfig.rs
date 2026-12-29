@@ -3,30 +3,12 @@
 //!
 //! The answers name a file and the number of the face in it. The caller keeps them: a question costs about 0.1 ms, and the first one 5 ms.
 
+use super::{Found, Want, along};
 use crate::dl::Lib;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::{Mutex, OnceLock};
-
-/// An installed face.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Found {
-    pub path: PathBuf,
-    /// The number of the face in a collection.
-    pub index: u32,
-    /// The weight as in CSS.
-    pub weight: f32,
-    pub italic: bool,
-}
-
-/// What a style asks for: the weight and the width (in percent) as in CSS, and italic.
-#[derive(Clone, Copy, Debug)]
-pub struct Want {
-    pub weight: f32,
-    pub stretch: f32,
-    pub italic: bool,
-}
 
 type P = *mut c_void;
 
@@ -88,13 +70,6 @@ const POSTSCRIPT_NAME: &CStr = c"postscriptname";
 
 /// CSS weights and widths, and the numbers of `fontconfig` for them.
 const WEIGHTS: [(f32, f32); 12] = [(100.0, 0.0), (200.0, 40.0), (300.0, 50.0), (350.0, 55.0), (380.0, 75.0), (400.0, 80.0), (500.0, 100.0), (600.0, 180.0), (700.0, 200.0), (800.0, 205.0), (900.0, 210.0), (1000.0, 215.0)];
-
-fn along(v: f32, from: impl Fn(usize) -> f32, to: impl Fn(usize) -> f32, n: usize) -> f32 {
-    if v < from(0) {
-        return to(0);
-    }
-    (0..n - 1).find(|&i| v < from(i + 1)).map_or(to(n - 1), |i| to(i) + (v - from(i)) * (to(i + 1) - to(i)) / (from(i + 1) - from(i)))
-}
 
 fn load() -> Option<(Fc, Mutex<[Option<Order>; 2]>)> {
     let lib = Lib::open("libfontconfig.so.1")?;
@@ -176,6 +151,20 @@ impl Fc {
             })
         }
     }
+}
+
+/// The name that Chrome on Linux asks `fontconfig` for, for a generic family. The other ones have no font there, and the next name has its turn.
+pub fn generic(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "serif" => "Times New Roman",
+        "sans-serif" => "Arial",
+        "monospace" => "Monospace",
+        "system-ui" => "sans",
+        "cursive" => "Comic Sans MS",
+        "fantasy" => "Impact",
+        "emoji" => "Noto Color Emoji",
+        _ => return None,
+    })
 }
 
 /// Fonts with the same widths, which can stand for each other (the table of Skia).

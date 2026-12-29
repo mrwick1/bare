@@ -6,8 +6,8 @@
 #
 # 1. Source scan: OS code (`cfg(unix|windows|target_os)`, `/proc/`, `/etc/`, `/dev/`, `/usr/` paths, `extern "C"`,
 #    `std::os::*`) may be only in the OS layer. Unit test files (`*_tests.rs`) and `tests/` are not scanned.
-# 2. `cargo check --workspace --all-targets` for x86_64-pc-windows-msvc (through `cargo xwin`) and aarch64-apple-darwin (with clang
-#    for the C parts of `psm`; there is no macOS SDK here). A check proves that the code builds, not that it runs there.
+# 2. `cargo check --workspace --all-targets` for x86_64-pc-windows-msvc (through `cargo xwin`), and the same on the Mac
+#    (`tools/mac.sh`: `ring` needs the Apple SDK). A check proves that the code builds, not that it runs there.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,6 +33,5 @@ echo "portable_check: scan ok"
 
 cargo xwin check --quiet --target x86_64-pc-windows-msvc --workspace --all-targets
 echo "portable_check: windows ok"
-CC_aarch64_apple_darwin=clang CFLAGS_aarch64_apple_darwin=--target=aarch64-apple-darwin AR_aarch64_apple_darwin=llvm-ar \
-    cargo check --quiet --target aarch64-apple-darwin --workspace --all-targets
+tools/mac.sh 'cargo check --quiet --locked --workspace --all-targets'
 echo "portable_check: macos ok"

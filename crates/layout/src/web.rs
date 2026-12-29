@@ -132,6 +132,9 @@ pub fn system() -> bool {
 
 /// The installed fonts. The host answers (`bare::installed`), and keeps the answers: the same question gives the same `Arc`.
 pub trait System: Sync {
+    /// The name of the font for a generic family (`serif`), or `None` when the system has none for it. Then the next name has its turn.
+    /// The font of `serif` is also at the end of each list, as in Chrome.
+    fn generic(&self, name: &str) -> Option<&'static str>;
     /// The face for a family name, or `None` when no installed font stands for the name.
     fn find(&self, family: &str, want: &Request) -> Option<Arc<Installed>>;
     /// A face that has the letter, when no family of the list has it.
@@ -149,22 +152,6 @@ pub fn use_system(system: &'static dyn System) {
     }
 }
 
-/// The name that Chrome on Linux asks `fontconfig` for, for a generic family. The other ones have no font there, and the next name has its turn.
-fn installed_name(generic: &str) -> Option<&'static str> {
-    Some(match generic {
-        "serif" => STANDARD,
-        "sans-serif" => "Arial",
-        "monospace" => "Monospace",
-        "system-ui" => "sans",
-        "cursive" => "Comic Sans MS",
-        "fantasy" => "Impact",
-        "emoji" => "Noto Color Emoji",
-        _ => return None,
-    })
-}
-
-/// The font at the end of each list: the standard font of Chrome on Linux.
-const STANDARD: &str = "Times New Roman";
 /// The number of the first face of an installed font. The faces of the set have the numbers below it.
 const INSTALLED: u16 = 0x8000;
 
@@ -497,7 +484,7 @@ impl Registry {
         let installed = |name: &str| Fam::Installed { name: name.into(), slot: Cell::new(Slot::Todo) };
         let mut add = |text: &str, generic: bool| {
             if generic {
-                fams.extend(system().then(|| installed_name(text)).flatten().map(installed));
+                fams.extend(SYSTEM.get().and_then(|s| s.generic(text)).map(installed));
                 // With the built-in faces only, the face of the generic name ends the list.
                 return system();
             }
@@ -522,9 +509,7 @@ impl Registry {
                 }
             }
         }
-        if system() {
-            fams.push(installed(STANDARD));
-        }
+        fams.extend(SYSTEM.get().and_then(|s| s.generic("serif")).map(installed));
         (!fams.is_empty() && self.chains.borrow().len() < Face::MAX_CHAINS).then(|| Chain { builtin, fams, ascii: Cell::new(None), others: RefCell::default(), weight, slope, look, size, plain, primary: Cell::new(None) })
     }
 

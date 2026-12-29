@@ -1,4 +1,5 @@
 //! Section 11.5 of `design-shared-profiles.md`: the systemd scope of the agent that started the host stops. The host and the other agents go on.
+#![cfg(target_os = "linux")] // The shared host is Linux only.
 #[path = "host_common/mod.rs"]
 mod common;
 use common::{Client, Env, alive};

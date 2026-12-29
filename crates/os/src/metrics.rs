@@ -7,14 +7,18 @@
 //! Windows calls `K32GetProcessMemoryInfo` and `GetProcessTimes` on the current
 //! process. Each call costs O(1) in processes, threads and live allocations.
 //! The calls are separate, so a snapshot is not atomic.
+//!
+//! macOS calls `proc_pidinfo` and `getrusage` on the current process.
 
 /// A best-effort measurement of the current process, across all its threads.
 /// Missing, malformed, overflowing or unsupported measurements are `None`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Current resident memory in bytes (`VmRSS` on Linux, `WorkingSetSize` on Windows).
+    /// Current resident memory in bytes (`VmRSS` on Linux, `WorkingSetSize` on Windows,
+    /// `pti_resident_size` on macOS).
     pub rss_bytes: Option<u64>,
-    /// Peak resident memory in bytes (`VmHWM` on Linux, `PeakWorkingSetSize` on Windows).
+    /// Peak resident memory in bytes (`VmHWM` on Linux, `PeakWorkingSetSize` on Windows,
+    /// `ru_maxrss` on macOS).
     pub peak_rss_bytes: Option<u64>,
     /// Cumulative user CPU microseconds, including guest time, excluding children.
     /// Windows reads the `GetProcessTimes` user time. It has 100 ns units but
@@ -30,13 +34,41 @@ pub struct Snapshot {
     /// Includes allocator overhead and mmap blocks. Cached freed blocks can
     /// remain counted. Excludes other allocators and direct application mmap.
     /// This is allocator accounting, not RSS or engine/JS live-object bytes.
-    /// Always `None` on Windows. `HeapSummary` walks the heap, so it costs O(live
+    /// Always `None` on macOS and Windows. `HeapSummary` walks the heap, so it costs O(live
     /// allocations): 16 ms with 1,000,000 live allocations.
     pub allocator_live_bytes: Option<u64>,
 }
 
-/// Read available process counters. Platforms other than Linux and Windows
-/// return all `None`. Linux CPU time has clock-tick resolution, truncated to
+/// The memory that a program can take without swapping, in KiB, or 0 when the system does not say: `MemAvailable` on Linux, the free and the
+/// inactive pages on macOS.
+pub fn available_kib() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn mach_host_self() -> u32;
+            fn host_statistics64(host: u32, flavor: i32, out: *mut u32, count: *mut u32) -> i32;
+            fn getpagesize() -> i32;
+        }
+        const HOST_VM_INFO64: i32 = 4;
+        // `vm_statistics64` starts with the counts of the free, active and inactive pages. The kernel writes at most `count` numbers.
+        let mut out = [0u32; 128];
+        let mut count = out.len() as u32;
+        // SAFETY: `out` has room for `count` numbers.
+        let ok = unsafe { host_statistics64(mach_host_self(), HOST_VM_INFO64, out.as_mut_ptr(), &mut count) } == 0;
+        if !ok {
+            return 0;
+        }
+        (u64::from(out[0]) + u64::from(out[2])) * (unsafe { getpagesize() } as u64 >> 10)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse().ok()).unwrap_or(0)
+    }
+}
+
+/// Read available process counters. Platforms other than Linux, macOS and
+/// Windows return all `None`. Linux CPU time has clock-tick resolution, truncated to
 /// whole microseconds.
 #[cfg(target_os = "linux")]
 pub fn snapshot() -> Snapshot {
@@ -135,7 +167,62 @@ pub fn snapshot() -> Snapshot {
     result
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// Read available process counters. `allocator_live_bytes` is always `None`.
+#[cfg(target_os = "macos")]
+pub fn snapshot() -> Snapshot {
+    use std::ffi::c_void;
+    /// `struct proc_taskinfo` of `sys/proc_info.h`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct TaskInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        times: [u64; 4],
+        counts: [i32; 9],
+        threads: i32,
+        running: i32,
+        priority: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Time {
+        seconds: i64,
+        micros: i32,
+    }
+    /// `struct rusage`: two `struct timeval`, then 14 numbers. The first of them is the peak in bytes.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Usage {
+        user: Time,
+        system: Time,
+        peak: i64,
+        rest: [i64; 13],
+    }
+    unsafe extern "C" {
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, out: *mut c_void, size: i32) -> i32;
+        fn getrusage(who: i32, out: *mut Usage) -> i32;
+    }
+    const PROC_PIDTASKINFO: i32 = 4;
+    const RUSAGE_SELF: i32 = 0;
+    let mut result = Snapshot::default();
+    let (mut task, mut usage) = (TaskInfo::default(), Usage::default());
+    let size = size_of::<TaskInfo>() as i32;
+    // SAFETY: each call writes one struct of the type in the headers, and `proc_pidinfo` gets its size.
+    let (read, failed) = unsafe { (proc_pidinfo(std::process::id() as i32, PROC_PIDTASKINFO, 0, (&raw mut task).cast(), size), getrusage(RUSAGE_SELF, &mut usage)) };
+    if read == size {
+        result.rss_bytes = Some(task.resident_size);
+        result.thread_count = u64::try_from(task.threads).ok();
+    }
+    if failed == 0 {
+        let us = |t: Time| Some(u64::try_from(t.seconds).ok()? * 1_000_000 + u64::try_from(t.micros).ok()?);
+        result.peak_rss_bytes = u64::try_from(usage.peak).ok();
+        result.cpu_user_us = us(usage.user);
+        result.cpu_system_us = us(usage.system);
+    }
+    result
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn snapshot() -> Snapshot {
     Snapshot::default()
 }
@@ -320,7 +407,26 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(any(target_os = "linux", windows))))]
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    #[test]
+    fn the_counters_follow_the_process() {
+        let before = super::snapshot();
+        let block = std::hint::black_box(vec![1u8; 64 << 20]);
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(50) {}
+        let after = super::snapshot();
+        assert!(after.rss_bytes.unwrap() >= before.rss_bytes.unwrap() + (60 << 20), "{before:?} {after:?}");
+        assert!(after.peak_rss_bytes.unwrap() + (1 << 20) >= after.rss_bytes.unwrap(), "{after:?}");
+        assert!(after.cpu_user_us.unwrap() >= before.cpu_user_us.unwrap() + 20_000, "{before:?} {after:?}");
+        assert!(after.cpu_system_us.is_some() && after.thread_count.unwrap() >= 2);
+        let available = super::available_kib();
+        assert!(available > 1 << 10 && available < 1 << 30, "{available}");
+        drop(block);
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos", windows))))]
 mod tests {
     #[test]
     fn unsupported_platform_returns_unavailable() {
