@@ -17,6 +17,9 @@ fn a_store_holds_many_items() {
     }
     assert_eq!(s.item_count(true, A), 50_000);
     assert_eq!(s.get_item(true, A, "k49999").as_deref(), Some("v"));
+    let saved = WebStorage::default();
+    saved.import(&s.export()).unwrap();
+    assert_eq!(saved.item_count(true, A), 50_000);
     // A page that empties its store item by item.
     while let Some(k) = s.key_at(true, A, 0) {
         s.remove(true, A, &k);
