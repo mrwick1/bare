@@ -4,5 +4,11 @@
 #1593 also the two of the CORS requests of the origin. It made three keys for that, also when nothing was stored. Now a client with no stored
 reply returns before the first key.
 
-Counts: see the table. One run for each allocator; the counts of two runs differ by less than 0.05%.
+Instructions (glibc, one run for each commit), before (888880c15) and after:
 
+| Row | before | after | change |
+|---|---|---|---|
+| fetch_load post 1 | 25,335,434 | 24,590,384 | -2.9% |
+| fetch_load post 10 | 146,429,515 | 138,912,439 | -5.1% |
+
+The other 6 rows of `fetch_load` are within 0.04%.
