@@ -142,3 +142,21 @@ fn random_styles_equal_a_full_cascade() {
     }
     assert!(restyled > 1000, "{restyled}");
 }
+
+#[test]
+fn new_style_texts_do_not_pile_up() {
+    let mut doc = parse("<!doctype html><body><p>x</p></body>");
+    let rules = rules(&mut doc, "p { color: red }");
+    let mut st = rules.compute_kept(&doc);
+    doc.track_damage(DAMAGE_FRAME);
+    let p = elements(&doc)[3];
+    let mut most = 0;
+    for i in 0..10_000 {
+        doc.set_attr(p, "style", &format!("color:blue;nothing:{i}"));
+        restyle(&mut doc, &rules, &mut st).expect("kept");
+        if i % 50 == 0 {
+            most = most.max(st.kept_texts());
+        }
+    }
+    assert!((2..5000).contains(&most), "{most}");
+}

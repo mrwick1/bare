@@ -2023,6 +2023,14 @@ impl RuleSet {
         if styles.styles.len() > 2 * k.base + 4096 {
             return false;
         }
+        // A `style=""` with a new text in each frame can give the same style each time.
+        if k.memo.texts > MAX_TEXTS {
+            k.memo.texts = 0;
+            k.memo.cache.retain(|_, list| {
+                list.retain(|c| c.inline.is_none());
+                !list.is_empty()
+            });
+        }
         if styles.of_node.len() < doc.len() {
             styles.of_node.resize(doc.len(), NONE);
         }
@@ -2643,6 +2651,7 @@ impl RuleSet {
             memo.own.insert(id);
         }
         if shared && !cx.boxed.get() {
+            memo.texts += usize::from(inline.is_some());
             let mut keep = |key, parent, style| memo.cache.entry(key).or_default().push(CacheEntry { parent, rules: matched.into(), inline: inline.map(Into::into), hint: hint.map(Into::into), style });
             if !cx.own.get() {
                 keep(key, heir, id);
@@ -3260,11 +3269,24 @@ struct Memo {
     font: std::collections::HashSet<u32, BuildHasherDefault<Fnv>>,
     /// The styles that read a value of the parent that children do not inherit (`opacity: inherit`): a new parent style can change them.
     own: std::collections::HashSet<u32, BuildHasherDefault<Fnv>>,
+    /// The number of entries with a `style=""` since the last sweep.
+    texts: usize,
     /// For each style that was a parent, the first style that gives a child the same values. `NONE` when nobody asked.
     heirs: Vec<u32>,
     /// From the hash of these values to the first styles.
     heir_at: HashMap<u64, Vec<u32>, BuildHasherDefault<Fnv>>,
 }
+
+#[cfg(test)]
+impl Styles {
+    /// The number of entries with a `style=""` in the cache.
+    pub(crate) fn kept_texts(&self) -> usize {
+        self.kept.as_ref().map_or(0, |k| k.memo.cache.values().flatten().filter(|c| c.inline.is_some()).count())
+    }
+}
+
+/// So many entries with a `style=""` stay from one restyle to the next.
+const MAX_TEXTS: usize = 4096;
 
 /// What a child reads of its parent with no `inherit` in a rule. `box-sizing` is in it for the many pages with `* { box-sizing: inherit }`.
 const HEIR: u128 = INHERITED | 1 << Property::BoxSizing as u32;
