@@ -57,13 +57,15 @@ pub(crate) fn pick(doc: &Document, root: NodeId, mut candidates: Vec<NodeId>, wo
     if candidates.len() < 2 {
         return candidates;
     }
+    candidates.sort_unstable_by_key(|n| n.index());
+    candidates.dedup();
     // Walk only the branches that hold a hit.
     let branches: std::collections::HashSet<NodeId> = candidates.iter().flat_map(|&n| ups(n)).collect();
     let mut out = Vec::with_capacity(candidates.len());
     let mut next = doc.children(root).next();
     while let Some(n) = next {
         *work += 1;
-        if candidates.contains(&n) {
+        if candidates.binary_search_by_key(&n.index(), |c| c.index()).is_ok() {
             out.push(n);
             if out.len() == candidates.len() {
                 break;
@@ -131,7 +133,6 @@ pub(crate) fn next_composed(doc: &Document, root: NodeId, cur: NodeId, depth: us
     }
 }
 
-/// Conservative bound for each combinator search, including skipped non-element siblings.
 /// A class that each match of `sel` has.
 fn subject_class(sel: &Selector) -> Option<ClassId> {
     sel.compounds.first()?.simples.iter().find_map(|s| if let Simple::Class(c) = s { Some(*c) } else { None })
@@ -143,10 +144,6 @@ fn by_class_index(doc: &Document, scope: NodeId, base: usize, sels: &[Selector],
     for sel in sels {
         candidates.extend(doc.class_id_candidates(subject_class(sel)?, work)?);
     }
-    if sels.len() > 1 {
-        candidates.sort_unstable_by_key(|n| n.index());
-        candidates.dedup();
-    }
     Some(pick(doc, scope, candidates, work, |n, depth, work| {
         sels.iter().any(|sel| {
             subject_matches(doc, n, sel) && {
@@ -157,6 +154,7 @@ fn by_class_index(doc: &Document, scope: NodeId, base: usize, sels: &[Selector],
     }))
 }
 
+/// Conservative bound for each combinator search, including skipped non-element siblings.
 fn match_work(doc: &Document, depth: usize, sels: &[Selector]) -> u64 {
     sels.iter().fold(0u64, |total, s| total.saturating_add(chain_work(doc, depth, &s.compounds)))
 }
