@@ -1,6 +1,6 @@
 //! Another face changes the sizes `ex`, `ch` and `lh`: only the styles that have them are made again. And the `type` of a button.
 
-use crate::cascade::{ComputedStyle, Origin, RuleSet, Styles};
+use crate::cascade::{Change, ComputedStyle, Origin, RuleSet, Styles};
 use crate::values::{Property, Value, FONT_UNITS_OF};
 use bare_html::dom::{Document, NodeData, NodeId, DAMAGE_FRAME};
 use bare_html::tree::parse;
@@ -28,8 +28,9 @@ fn elements(doc: &Document) -> Vec<NodeId> {
 }
 
 fn same(doc: &Document, a: &Styles, b: &Styles) {
+    // A grid list is a number in its own table: `change` compares the lists.
+    assert!(a.change(b) == Change::Same);
     for n in elements(doc) {
-        assert!(a.style(n) == b.style(n), "{}", doc.element_name(n));
         for which in [crate::selector::BEFORE, crate::selector::AFTER] {
             assert!(a.generated(n, which) == b.generated(n, which));
         }
