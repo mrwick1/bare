@@ -16,6 +16,8 @@
 //!   changed), even in the task that inserts it.
 //! - `script`: fetched with `Expect::Script`. The text is kept by URL until the first script with that URL takes it
 //!   (`take_script`, used by parsed and dynamic scripts). Kept text counts in the total byte cap (`Run::kept`).
+//! - `rel=modulepreload` (no `as` needed): the same with `Expect::Module`, for the import that names the module. A module that an import
+//!   has taken already is not fetched again. An `import()` starts the links that are not handled yet (`start_module_links`).
 //! - any other destination of the Fetch Standard (`font`, `image`, `fetch`, `audio`, ...): fetched with `Expect::Opaque`. Status and
 //!   redirects are checked, the body is counted against the size cap and dropped. Nothing is decoded.
 //! - a missing or unknown `as`: no fetch and no event. An empty `href` or an unresolvable URL: the same.
@@ -37,7 +39,7 @@
 //! them 10% into the body). No event is fired for it. It sits in `Net::started` until an element with the same URL takes it, and holds
 //! nothing until then (`Net::hints`).
 //!
-//! Not done: `modulepreload`, `type`, `imagesrcset`, `integrity`, `crossorigin` (no CORS mode), `fetchpriority`, `Link:` headers,
+//! Not done: `type`, `imagesrcset`, `integrity`, `crossorigin` (no CORS mode), `fetchpriority`, `Link:` headers,
 //! `<link rel=prefetch>`, `disabled`. A script text that was taken is not kept: a second script with the same URL fetches again.
 
 use crate::eng::Eng;
@@ -65,6 +67,7 @@ pub struct PreloadStats {
 enum Kind {
     Style,
     Script,
+    Module,
     Opaque,
 }
 
@@ -118,7 +121,7 @@ fn probe(doc: &Document, n: NodeId, vp: (f32, f32), at: &[Option<Atom>; 4]) -> O
     }
     // `modulepreload` fetches a module script: its text waits for the `import` or `<script type=module>` that names it.
     if word("modulepreload") {
-        return Some((a(href)?.to_string(), Kind::Script));
+        return Some((a(href)?.to_string(), Kind::Module));
     }
     if !word("preload") {
         return None;
@@ -210,7 +213,7 @@ impl<E: Eng> Run<'_, E> {
                     self.dom.scripts.preloads.borrow_mut().stats.fetches += sent as usize;
                     ok
                 }
-                Kind::Script | Kind::Opaque => self.fetch_preload(&url, kind),
+                Kind::Script | Kind::Module | Kind::Opaque => self.fetch_preload(&url, kind),
             };
             if self.net.waits.len() != waits {
                 // Live: on its way. A later pass looks at this link again, and its event fires when the download is in.
@@ -231,17 +234,53 @@ impl<E: Eng> Run<'_, E> {
         Ok(fired)
     }
 
+    /// An `import()` is about to load its graph: start the `modulepreload` links that the page added since the last pass. A bundler (Vite)
+    /// adds a link for each file of the graph right before the call, so that the files of all its levels download together.
+    pub(super) fn start_module_links(&mut self) {
+        let Some(base) = self.doc_base() else { return };
+        let urls: Vec<Url> = {
+            let (doc, p, m) = (self.dom.doc.borrow(), self.dom.scripts.preloads.borrow(), self.dom.scripts.modules.borrow());
+            if !p.started || p.rev == Some(doc.revision()) {
+                return;
+            }
+            let atoms = [doc.find_atom("rel"), doc.find_atom("href"), doc.find_atom("as"), doc.find_atom("media")];
+            let vp = self.dom.plat.s.borrow().viewport;
+            let nodes = doc.sheet_nodes();
+            let links = nodes.iter().filter(|sn| sn.html && doc.is_html(sn.node, "link"));
+            let new = links.filter_map(|sn| probe(&doc, sn.node, vp, &atoms).filter(|(raw, kind)| *kind == Kind::Module && p.done.get(&sn.node) != Some(raw)));
+            let urls = new.filter_map(|(raw, _)| base.join(raw.trim_matches(WS)).ok());
+            urls.filter(|u| m.fetched(&u.to_string()).is_none() && !p.has_script(u) && !(self.https_only && u.scheme == bare_url::Scheme::Http)).collect()
+        };
+        if urls.len() < 2 && !self.net.client.parallel_pays() {
+            return;
+        }
+        let kept = self.kept();
+        for u in &urls {
+            if self.res.fetches + self.net.started.len() < self.lim.resources.max_fetches {
+                self.net.start(Expect::Module, u, &self.lim.resources, self.deadline, kept);
+            }
+        }
+    }
+
     /// Fetch a script or opaque preload once per URL. True when it is good. A failure is named in a diagnostic.
     fn fetch_preload(&mut self, url: &Url, kind: Kind) -> bool {
         let key = url.to_string();
         {
             let p = self.dom.scripts.preloads.borrow();
             match kind {
-                Kind::Script => if let Some(r) = p.scripts.get(&key) { return r.is_ok() },
+                Kind::Script | Kind::Module => if let Some(r) = p.scripts.get(&key) { return r.is_ok() },
                 _ => if let Some(r) = p.opaque.get(&key) { return r.is_ok() },
             }
         }
-        let expect = if kind == Kind::Script { Expect::Script } else { Expect::Opaque };
+        // A module that an import has taken already, from this download or before the page added the link: no second request.
+        if kind == Kind::Module && let Some(ok) = self.dom.scripts.modules.borrow().fetched(&key) {
+            return ok;
+        }
+        let expect = match kind {
+            Kind::Script => Expect::Script,
+            Kind::Module => Expect::Module,
+            _ => Expect::Opaque,
+        };
         if self.on_the_way(expect, url, usize::MAX) {
             return false;
         }
@@ -260,7 +299,7 @@ impl<E: Eng> Run<'_, E> {
             p = self.dom.scripts.preloads.borrow_mut();
         }
         match kind {
-            Kind::Script => {
+            Kind::Script | Kind::Module => {
                 if let Ok(t) = &r {
                     p.retained += t.len();
                 }

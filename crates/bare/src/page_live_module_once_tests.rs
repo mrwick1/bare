@@ -8,6 +8,12 @@ use std::time::{Duration, Instant};
 
 /// Open a page with `body` and wait for `load`. Gives `log`, and the requests for `/m.js`, `/dep.js` and `/c.js`.
 fn load(body: &str) -> (String, [usize; 3]) {
+    load_until(body, "log.includes('load')")
+}
+
+/// `load`, and wait for `until`.
+fn load_until(body: &str, until: &str) -> (String, [usize; 3]) {
+    let until = format!("String(!!({until}))");
     let html = format!("<!DOCTYPE html><title>t</title><script>var log = []; onload = () => log.push('load')</script>{body}");
     std::thread::Builder::new()
         .stack_size(64 << 20)
@@ -22,9 +28,9 @@ fn load(body: &str) -> (String, [usize; 3]) {
             let mut p = Page::open_cfg(SessionConfig::new(&server.url("/")), (800, 600)).unwrap();
             let end = Instant::now() + Duration::from_secs(20);
             loop {
-                let log = p.browser().map(|b| b.run_script("String(log)").map(|v| b.it.display(v)).unwrap_or_default()).unwrap_or_default();
-                if log.contains("load") || Instant::now() > end {
-                    return (log, ["/m.js", "/dep.js", "/c.js"].map(|p| server.hits(p)));
+                let mut js = |src: &str| p.browser().map(|b| b.run_script(src).map(|v| b.it.display(v)).unwrap_or_default()).unwrap_or_default();
+                if js(&until) == "true" || Instant::now() > end {
+                    return (js("String(log)"), ["/m.js", "/dep.js", "/c.js"].map(|p| server.hits(p)));
                 }
                 let (_, next) = p.tick();
                 p.nap(next, Duration::from_millis(5), Duration::from_millis(20));
@@ -70,4 +76,20 @@ fn a_module_that_a_link_names_is_downloaded_once() {
     let (log, n) = load(&format!("{link}<link rel=modulepreload href=/m.js><link rel=modulepreload href=/c.js>{later}"));
     assert!(log.contains("m1"), "{log}");
     assert_eq!(n, [1, 1, 1]);
+}
+
+#[test]
+fn a_module_that_a_script_links_and_imports_is_downloaded_once() {
+    // Vite adds a link for each file of the graph, and calls `import()` in the same task. Each link gets one `load`.
+    let vite = "<script>for (const h of ['/m.js', '/dep.js', '/c.js']) { const l = document.createElement('link'); l.rel = 'modulepreload'; l.href = h; l.onload = () => log.push('l'); document.head.append(l) }
+        import('/m.js').then(() => log.push('in'))</script>";
+    let (log, n) = load_until(vite, "log.filter(x => x == 'l').length == 3 && log.includes('in') && log.includes('load')");
+    assert_eq!((log.matches("m1").count(), log.matches('l').count(), n), (1, 4, [1, 1, 1]), "{log}");
+}
+
+#[test]
+fn a_link_for_a_module_that_ran_downloads_nothing() {
+    let body = "<script type=module src=/m.js></script><script type=module>const l = document.createElement('link'); l.rel = 'modulepreload'; l.href = '/dep.js'; l.onload = () => log.push('link'); document.head.append(l)</script>";
+    let (log, n) = load_until(body, "log.includes('link') && log.includes('load')");
+    assert_eq!((log.matches("link").count(), n), (1, [1, 1, 0]), "{log}");
 }
