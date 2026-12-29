@@ -123,6 +123,7 @@ mod page_live_async_script_tests;
 mod page_live_script_order_tests;
 #[cfg(test)]
 mod page_live_frame_wait_tests;
+mod page_live_module_once_tests;
 #[cfg(test)]
 mod page_live_slow_script_tests;
 #[cfg(test)]
@@ -877,6 +878,8 @@ mod browser_child_tests;
 mod browser_child_blob_tests;
 #[cfg(test)]
 mod browser_child_srcdoc_tests;
+#[cfg(test)]
+mod browser_child_nested_tests;
 #[cfg(test)]
 mod browser_child_sibling_tests;
 #[cfg(test)]

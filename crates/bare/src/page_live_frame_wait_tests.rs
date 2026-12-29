@@ -107,7 +107,7 @@ fn a_frame_in_a_frame_does_not_hold_the_page() {
 
 #[test]
 fn a_frame_that_goes_while_it_waits_ends() {
-    let body = "<iframe id=f src=/frame></iframe><script>var t = setInterval(() => { if (log.includes('go')) { clearInterval(t); f.remove(); setTimeout(() => log.push('end'), 60) } })</script>";
+    let body = "<iframe id=f src=/frame></iframe><script>var t = setInterval(() => { if (log.includes('go')) { clearInterval(t); document.getElementById('f').remove(); setTimeout(() => log.push('end'), 60) } })</script>";
     let (log, _) = page(body, "<script src=/slow.js></script>", "log.includes('end') && log.includes('load')");
     assert!(log.starts_with("go") && !log.contains("slow"), "{log}");
 }

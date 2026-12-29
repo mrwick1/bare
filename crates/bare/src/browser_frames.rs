@@ -300,7 +300,8 @@ pub(crate) fn activate<E: Eng>(d: &Dom<E>, it: &mut E::Vm) -> R<E, ()> {
         "src" => "src": Url, "srcdoc" => "srcdoc": Str, "allow" => "allow": Str, "width" => "width": Str, "height" => "height": Str,
         "loading" => "loading": Enum(&["lazy", "eager"], "eager"), "referrerPolicy" => "referrerpolicy": Str,
     });
-    for name in ["frames", "parent", "top", "length", "name", "screen"] {
+    // Not `top`: it cannot be redefined, and a child page sets its own after this (`browser_remote_window::install_up`). A read makes it.
+    for name in ["frames", "parent", "length", "name", "screen"] {
         crate::browser::define_window(d, it, name)?;
     }
     if let Some(s) = d.frames.state_mut().as_mut() {
