@@ -174,6 +174,7 @@ fn job(key: &str, body: &[u8]) -> Job {
             entry(body),
             SystemTime::now(),
             Duration::from_secs(60),
+            String::new(),
         )),
         charge: 0,
     }
@@ -217,7 +218,7 @@ fn concurrent_writers_keep_one_complete_file_and_replace_an_existing_file() {
         }
     });
     let disk = Disk::new(dir.0.clone(), true);
-    let (response, _) = disk.get("key").unwrap();
+    let (response, ..) = disk.get("key").unwrap();
     assert!([b"first".as_slice(), b"second".as_slice()].contains(&response.body.as_slice()));
     assert_eq!(scan(&dir.0).unwrap().1.len(), 1);
     assert!(!dir.0.join(".pending").exists());

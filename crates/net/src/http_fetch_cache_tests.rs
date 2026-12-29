@@ -100,7 +100,7 @@ fn no_store_and_no_cache_and_vary_and_age_keep_a_reply_off_the_wire_cache() {
         "Cache-Control: max-age=0\r\n",
         "Cache-Control: max-age=60\r\nVary: Cookie\r\n",
         "Cache-Control: max-age=60\r\nVary: *\r\n",
-        "Cache-Control: max-age=60\r\nVary: Accept\r\n",
+        "Cache-Control: max-age=60\r\nVary: Accept, Authorization\r\n",
         "Cache-Control: max-age=60\r\nAge: 60\r\n",
         "Cache-Control: max-age=60\r\nAge: 600\r\n",
     ];

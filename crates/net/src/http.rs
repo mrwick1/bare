@@ -70,6 +70,9 @@ mod quick_ack_tests;
 mod cache_clear_tests;
 
 #[cfg(test)]
+#[path = "http_vary_tests.rs"]
+mod vary_tests;
+#[cfg(test)]
 #[path = "http_private_cache_tests.rs"]
 mod private_cache_tests;
 
@@ -178,6 +181,8 @@ struct Cached {
     owner: u64,
     // 0: the reply says `public` or `immutable`, and answers every jar. Else the id of the jar that stored it (`Jar::id`): the reply
     // can depend on its cookies, and it answers that jar only without a request. One slot for each URL: a reply of another jar replaces it.
+    vary: String,
+    // The request headers that the `Vary` of the reply names (`varies`). The reply answers a request with the same ones only.
 }
 
 /// The stored replies and their size, counted with `cache_size`. A client and its forks share one: a script that a worker
@@ -197,7 +202,7 @@ impl Cache {
     }
 
     /// Store a reply. The cache is emptied when the reply does not fit. A reply over `MAX_CACHE` is not kept, and it leaves the rest.
-    fn put(&mut self, key: CacheKey, response: Arc<Response>, fresh_for: Duration, owner: u64) {
+    fn put(&mut self, key: CacheKey, response: Arc<Response>, fresh_for: Duration, owner: u64, vary: String) {
         self.forget(&key);
         let size = cache_size(&response);
         if size > MAX_CACHE {
@@ -208,7 +213,7 @@ impl Cache {
             self.bytes = 0;
         }
         self.bytes += size;
-        self.map.insert(key, Cached { response, stored: Instant::now(), fresh_for, owner });
+        self.map.insert(key, Cached { response, stored: Instant::now(), fresh_for, owner, vary });
     }
 
     /// The server answered 304 to a question about the stored reply: it is right. Its headers replace the stored ones of the same name
@@ -355,7 +360,7 @@ impl Plan<'_> {
     /// `Authorization` header must not answer a request without it (after a logout), so such a request bypasses the
     /// cache until the cache stores variants. A POST changes things on the server: never a cache.
     /// The Fetch Metadata (`Sec-Fetch-*`) and the `Referer` of a subresource are not such headers: the browser sets them, and a reply does not depend on them.
-    /// The `Accept` of a picture is not one: a reply that depends on it says so with `Vary`, and `vary_ok` keeps it out.
+    /// The `Accept` of a picture is not one: a reply that depends on it says so with `Vary`, and `varies` compares it.
     fn cacheable(&self) -> bool {
         self.method == Method::Get && self.headers.iter().all(|(n, _)| n.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-")) || n.eq_ignore_ascii_case("referer") || n.eq_ignore_ascii_case("accept"))
     }
@@ -364,7 +369,7 @@ impl Plan<'_> {
 impl Plan<'_> {
     /// A GET of `fetch` or XHR may use the cache with the headers of its author, unless a header changes what the reply means: credentials,
     /// a range, a condition or a cache directive of the request. The reply is then asked for on the wire and not stored. A reply that
-    /// depends on another header says so with `Vary`, and `vary_ok` keeps such a reply out of the cache.
+    /// depends on another header says so with `Vary`, and answers only a request with the same value (`varies`).
     fn cacheable_api(&self) -> bool {
         // By length first: a name of any other length is none of them, and most names are.
         let own = |n: &str| {
@@ -773,7 +778,7 @@ impl Client {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let found = (!cache.map.is_empty()).then(|| {
                 let k = cache_key(req.url);
-                let f = cache.map.get(&k).map(|c| self.memory_reply(c));
+                let f = cache.map.get(&k).map(|c| self.memory_reply(c, req.url, &plan));
                 key = Some(k);
                 f
             }).flatten();
@@ -818,8 +823,12 @@ impl Client {
         let response = Arc::new(response);
         if cached {
             match freshness(&response) {
-                Some(fresh_for) if response.status == 200 && vary_ok(&response) && (!fresh_for.is_zero() || has_validator(&response)) => {
-                    self.store(key.unwrap_or_else(|| cache_key(req.url)), response.clone(), fresh_for, anonymous, plan.named());
+                Some(fresh_for)
+                    if response.status == 200
+                        && (!fresh_for.is_zero() || has_validator(&response))
+                        && let Some(vary) = varies(&response, req.url, &plan) =>
+                {
+                    self.store(key.unwrap_or_else(|| cache_key(req.url)), response.clone(), fresh_for, anonymous, plan.named(), vary);
                 }
                 // A reply that is not stored replaces the stored one. With nothing stored, there is nothing to remove (and no disk call).
                 _ if known => self.forget(&key.unwrap_or_else(|| cache_key(req.url))),
@@ -876,23 +885,24 @@ impl Client {
         let (response, body, cache) = self.hop_stream(req.url, &plan)?;
         self.check_embedder_response(req.url, &plan, &response)?;
         let cache = cache.filter(|_| response.status == 200 && (response.header("cache-control").is_some() || has_validator(&response)));
-        Ok(Streamed { response, body, cache: cache.map(|anonymous| (cache_key(req.url), anonymous)) })
+        let cache = cache.and_then(|anonymous| Some((cache_key(req.url), anonymous, varies(&response, req.url, &plan)?)));
+        Ok(Streamed { response, body, cache })
     }
 
     /// Store a streamed reply that `send_stream_cached` gave, with its whole body as the caller read it. Only a 200 is kept, as `get` does:
-    /// no `no-store`, no `Vary` but `Accept-Encoding`, and fresh for a while or with an `ETag` or `Last-Modified` to ask about when it
+    /// no `no-store`, no `Vary` that `vary_ok` refuses, and fresh for a while or with an `ETag` or `Last-Modified` to ask about when it
     /// is stale. The body is copied only when it is kept. A reply that came from the cache is not stored again.
     pub fn keep(&mut self, streamed: &Streamed, body: &[u8]) {
-        let Some((key, anonymous)) = &streamed.cache else { return };
+        let Some((key, anonymous, vary)) = &streamed.cache else { return };
         let response = &streamed.response;
         let fresh_for = match freshness(response) {
-            Some(f) if vary_ok(response) && (!f.is_zero() || has_validator(response)) => f,
+            Some(f) if !f.is_zero() || has_validator(response) => f,
             _ => return,
         };
         if body.len() + 512 <= MAX_CACHE {
             let mut stored = Response::clone(response);
             stored.body = body.to_vec();
-            self.store(key.clone(), Arc::new(stored), fresh_for, *anonymous, false);
+            self.store(key.clone(), Arc::new(stored), fresh_for, *anonymous, false, vary.clone());
         }
     }
 
@@ -982,15 +992,19 @@ impl Client {
         };
         let (mut response, mut anonymous) = self.fetch(url, plan, &ask)?;
         if response.status == 304 && !ask.is_empty() {
-            if let Some(stored) = self.refresh(&key, &candidate, &response, anonymous) {
+            if let Some(stored) = self.refresh(&key, &candidate, &response, anonymous, url, plan) {
                 return Ok(stored);
             }
             (response, anonymous) = self.fetch(url, plan, "")?;
         }
         let response = Arc::new(response);
         match freshness(&response) {
-            Some(fresh_for) if response.status == 200 && vary_ok(&response) && (!fresh_for.is_zero() || has_validator(&response)) => {
-                self.store(key, response.clone(), fresh_for, anonymous, false);
+            Some(fresh_for)
+                if response.status == 200
+                    && (!fresh_for.is_zero() || has_validator(&response))
+                    && let Some(vary) = varies(&response, url, plan) =>
+            {
+                self.store(key, response.clone(), fresh_for, anonymous, false, vary);
             }
             _ => self.forget(&key),
         }
@@ -1005,55 +1019,61 @@ impl Client {
         }
         let key = cache_key(url);
         if let Some(cached) = cache.map.get(&key) {
-            let found = self.memory_reply(cached);
+            let found = self.memory_reply(cached, url, plan);
             return (Some(key), found);
         }
         drop(cache);
-        let Some((response, remaining)) = disk
+        let Some((response, remaining, vary)) = disk
             .filter(|_| self.cookie_line(url, plan).is_none())
             .and_then(|disk| disk.get(&disk_key(&key, self.site.as_deref())))
+            .filter(|(response, _, vary)| varies(response, url, plan).as_ref() == Some(vary))
         else { return (Some(key), Lookup::Miss) };
         let mut cache = self.cache.lock().unwrap();
         let found = if let Some(cached) = cache.map.get(&key) {
-            self.memory_reply(cached)
+            self.memory_reply(cached, url, plan)
         } else {
-            cache.put(key.clone(), response.clone(), remaining, 0);
+            cache.put(key.clone(), response.clone(), remaining, 0, vary);
             if remaining.is_zero() { Lookup::Stale(response) } else { Lookup::Fresh(response) }
         };
         (Some(key), found)
     }
 
-    fn memory_reply(&self, cached: &Cached) -> Lookup {
-        if cached.stored.elapsed() < cached.fresh_for && self.visible(cached) {
+    fn memory_reply(&self, cached: &Cached, url: &Url, plan: &Plan) -> Lookup {
+        // The `Vary` of most replies names no header, and then there is nothing to compare.
+        if !cached.vary.is_empty() && varies(&cached.response, url, plan).as_ref() != Some(&cached.vary) {
+            Lookup::Miss
+        } else if cached.stored.elapsed() < cached.fresh_for && self.visible(cached) {
             Lookup::Fresh(cached.response.clone())
         } else {
             Lookup::Stale(cached.response.clone())
         }
     }
 
-    fn store(&self, key: CacheKey, response: Arc<Response>, fresh_for: Duration, anonymous: bool, named: bool) {
+    fn store(&self, key: CacheKey, response: Arc<Response>, fresh_for: Duration, anonymous: bool, named: bool, vary: String) {
         let owner = if named { self.jar.lock().unwrap_or_else(|e| e.into_inner()).id() } else { self.owner_of(&response) };
         let disk = self.disk(&key.1).filter(|_| anonymous).map(|disk| (disk, disk_key(&key, self.site.as_deref())));
         let mut cache = self.cache.lock().unwrap();
-        cache.put(key, response.clone(), fresh_for, owner);
+        cache.put(key, response.clone(), fresh_for, owner, vary.clone());
         if let Some((disk, key)) = disk {
             if cache_size(&response) <= MAX_CACHE && owner == 0 && disk_allowed(&response) {
-                disk.put(key, response, fresh_for);
+                disk.put(key, response, fresh_for, vary);
             } else {
                 disk.forget(&key);
             }
         }
     }
 
-    fn refresh(&self, key: &CacheKey, candidate: &Weak<Response>, response: &Response, anonymous: bool) -> Option<Arc<Response>> {
+    fn refresh(&self, key: &CacheKey, candidate: &Weak<Response>, response: &Response, anonymous: bool, url: &Url, plan: &Plan) -> Option<Arc<Response>> {
         let mut cache = self.cache.lock().unwrap();
         let stored = cache.revalidated(key, candidate, response)?;
         let cached = cache.map.get_mut(key).unwrap();
         cached.owner = self.owner_of(&stored);
-        let keep = freshness(&stored).is_some() && vary_ok(&stored);
+        let vary = varies(&stored, url, plan).filter(|_| freshness(&stored).is_some());
+        let keep = vary.is_some();
+        cached.vary = vary.unwrap_or_default();
         if let Some(disk) = self.disk(&key.1) {
             if anonymous && keep && cached.owner == 0 && disk_allowed(&stored) {
-                disk.put(disk_key(key, self.site.as_deref()), stored.clone(), cached.fresh_for);
+                disk.put(disk_key(key, self.site.as_deref()), stored.clone(), cached.fresh_for, cached.vary.clone());
             } else {
                 disk.forget(&disk_key(key, self.site.as_deref()));
             }
@@ -1541,7 +1561,7 @@ impl Client {
             if response.status == 304 && !ask.is_empty() {
                 // Read the end of the 304 so the connection can go back to the pool.
                 let _ = io::copy(&mut body, &mut io::sink());
-                if let Some(stored) = self.refresh(key, &candidate, &response, anonymous) {
+                if let Some(stored) = self.refresh(key, &candidate, &response, anonymous, url, plan) {
                     return Ok(memory(stored));
                 }
                 // Another fork changed the copy meanwhile. Ask again without a validator.
@@ -1572,7 +1592,7 @@ pub struct Streamed {
     pub response: Arc<Response>,
     pub body: Body,
     // The key of the original GET, and whether it carried no credentials. Cache hits carry no key.
-    cache: Option<(CacheKey, bool)>,
+    cache: Option<(CacheKey, bool, String)>,
 }
 
 /// Open a new connection to the server of this URL. The only place that makes a `Stream`.
@@ -2011,9 +2031,41 @@ impl Response {
     }
 }
 
-/// The reply does not depend on a request header that can change: it has no `Vary`, or only `Accept-Encoding`, which this client sends the same for its whole life.
+/// The request headers that the reply depends on. Not `Accept-Encoding`: this client sends the same one for its whole life.
+fn vary_names(response: &Response) -> impl Iterator<Item = &str> {
+    response.headers.iter().filter(|(n, _)| n == "vary").flat_map(|(_, v)| v.split(',')).map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("accept-encoding"))
+}
+
+/// A reply that depends on who asks, or on something that is not in the request (`Vary: *`), is never stored.
 fn vary_ok(response: &Response) -> bool {
-    response.headers.iter().filter(|(n, _)| n == "vary").all(|(_, v)| v.split(',').all(|t| t.trim().eq_ignore_ascii_case("accept-encoding")))
+    vary_names(response).all(|n| !["*", "cookie", "authorization"].iter().any(|v| n.eq_ignore_ascii_case(v)))
+}
+
+/// The headers of the request that the `Vary` of its reply names, one line each. A stored reply answers a request with the same ones
+/// (RFC 9111 section 4.1). `None`: the reply cannot be stored (`vary_ok`).
+fn varies(response: &Response, url: &Url, plan: &Plan) -> Option<String> {
+    if !vary_ok(response) {
+        return None;
+    }
+    let mut out = String::new();
+    for name in vary_names(response) {
+        let is = |n: &str| n.eq_ignore_ascii_case(name);
+        out += &name.to_ascii_lowercase();
+        // The headers of the caller, else the one that `request_head` adds.
+        let own: Vec<&str> = plan.headers.iter().filter(|(n, _)| is(n)).map(|&(_, v)| v).collect();
+        let added = match () {
+            _ if !own.is_empty() => None,
+            _ if is("user-agent") => Some(plan.ident.as_deref().map_or(DEFAULT_USER_AGENT, |i| &*i.user_agent)),
+            _ if is("accept-language") => accept_language(url, plan),
+            _ => hints(url, plan).into_iter().find(|(n, _)| is(n)).map(|(_, v)| v),
+        };
+        for value in own.into_iter().chain(added) {
+            out += ": ";
+            out += value;
+        }
+        out.push('\n');
+    }
+    Some(out)
 }
 
 /// Commas inside quoted directive values do not start a new directive.
@@ -3263,7 +3315,7 @@ mod tests {
             let (port, wire) = untrusted();
             let mut client = Client::new();
             let plain = Arc::new(Response { status: 200, body: b"plain".to_vec(), ..Response::default() });
-            client.cache.lock().unwrap().map.insert((Scheme::Http, "localhost".to_string(), port, "/".to_string()), Cached { response: plain, stored: Instant::now(), fresh_for: Duration::from_secs(60), owner: 0 });
+            client.cache.lock().unwrap().map.insert((Scheme::Http, "localhost".to_string(), port, "/".to_string()), Cached { response: plain, stored: Instant::now(), fresh_for: Duration::from_secs(60), owner: 0, vary: String::new() });
             let url = tls_url(port, "/");
             assert!(if stream { client.get_stream(&url).is_err() } else { client.get(&url).is_err() });
             only_a_client_hello(&wire.recv().unwrap());
@@ -3485,19 +3537,19 @@ mod tests {
         let mut cache = Cache::default();
         let first = reply(MAX_CACHE / 2);
         let weak = Arc::downgrade(&first);
-        cache.put(key(1), first, Duration::from_secs(60), 0);
-        cache.put(key(2), reply(MAX_CACHE / 4), Duration::from_secs(60), 0);
+        cache.put(key(1), first, Duration::from_secs(60), 0, String::new());
+        cache.put(key(2), reply(MAX_CACHE / 4), Duration::from_secs(60), 0, String::new());
         assert!(cache.bytes <= MAX_CACHE && cache.map.len() == 2);
         assert!(weak.upgrade().is_some());
         // 1/2 + 1/4 + 1/2 does not fit: the cache empties and holds the new reply alone. Nothing else holds the first one.
-        cache.put(key(3), reply(MAX_CACHE / 2), Duration::from_secs(60), 0);
+        cache.put(key(3), reply(MAX_CACHE / 2), Duration::from_secs(60), 0, String::new());
         assert_eq!((cache.map.len(), cache.bytes), (1, MAX_CACHE / 2 + 512));
         assert!(weak.upgrade().is_none(), "the evicted reply is still in memory");
         // A reply over the cap is not kept, and it does not empty the cache.
-        cache.put(key(4), reply(MAX_CACHE), Duration::from_secs(60), 0);
+        cache.put(key(4), reply(MAX_CACHE), Duration::from_secs(60), 0, String::new());
         assert_eq!((cache.map.len(), cache.bytes), (1, MAX_CACHE / 2 + 512));
         // The same key twice counts once.
-        cache.put(key(3), reply(10), Duration::from_secs(60), 0);
+        cache.put(key(3), reply(10), Duration::from_secs(60), 0, String::new());
         assert_eq!((cache.map.len(), cache.bytes), (1, 10 + 512));
         cache.forget(&key(3));
         assert_eq!((cache.map.len(), cache.bytes), (0, 0));
@@ -3550,11 +3602,11 @@ mod tests {
 
     #[test]
     fn does_not_keep_pages_that_vary() {
-        let (port, _) = serve(vec![(vec![page("Cache-Control: max-age=60\r\nVary: Accept-Language\r\n", "a"), page("", "b")], false)]);
+        let (port, _) = serve(vec![(vec![page("Cache-Control: max-age=60\r\nVary: Cookie\r\n", "a"), page("", "b")], false)]);
         let mut client = Client::new();
         assert_eq!(client.get(&url(port)).unwrap().body, b"a");
         assert_eq!(client.get(&url(port)).unwrap().body, b"b");
-        // We cannot handle `Vary` yet, so we ask again every time.
+        // The reply depends on who asks, so we ask again every time.
     }
 
     #[test]
@@ -4078,7 +4130,7 @@ mod tests {
         let mut client = Client::new();
         let fake = Arc::new(Response { status: 200, body: b"tls".to_vec(), ..Response::default() });
         let key = |scheme| (scheme, "127.0.0.1".to_string(), port, "/".to_string());
-        client.cache.lock().unwrap().map.insert(key(Scheme::Https), Cached { response: fake, stored: Instant::now(), fresh_for: Duration::from_secs(60), owner: 0 });
+        client.cache.lock().unwrap().map.insert(key(Scheme::Https), Cached { response: fake, stored: Instant::now(), fresh_for: Duration::from_secs(60), owner: 0, vary: String::new() });
         assert_eq!(client.get(&url(port)).unwrap().body, b"plain");
         let mut text = String::new();
         client.get_stream(&url(port)).unwrap().body.read_to_string(&mut text).unwrap();

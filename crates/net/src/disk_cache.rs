@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"BAREHTTP";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: usize = 24;
 const MAX_META: usize = 2 * MAX_HEAD;
 const CAP: u64 = 256 << 20;
@@ -35,7 +35,8 @@ struct Pending {
 
 struct Job {
     id: Id,
-    write: Option<(String, Arc<Response>, SystemTime, Duration)>,
+    /// The key, the reply, when it came, how long it stays fresh, and the request headers that its `Vary` names.
+    write: Option<(String, Arc<Response>, SystemTime, Duration, String)>,
     charge: usize,
 }
 
@@ -50,7 +51,7 @@ impl Disk {
         }
     }
 
-    pub(super) fn get(&self, key: &str) -> Option<(Arc<Response>, Duration)> {
+    pub(super) fn get(&self, key: &str) -> Option<(Arc<Response>, Duration, String)> {
         let id = sha256(key.as_bytes());
         if self.pending.lock().unwrap().keys.contains_key(&id) {
             return None;
@@ -79,7 +80,7 @@ impl Disk {
         result.ok()
     }
 
-    pub(super) fn put(&self, key: String, response: Arc<Response>, fresh_for: Duration) {
+    pub(super) fn put(&self, key: String, response: Arc<Response>, fresh_for: Duration, vary: String) {
         // Bound the data retained after the memory cache evicts its own reference.
         let charge = response.body.len()
             + response
@@ -88,10 +89,11 @@ impl Disk {
                 .map(|(n, v)| n.len() + v.len() + 64)
                 .sum::<usize>()
             + key.len()
+            + vary.len()
             + 512;
         self.queue(Job {
             id: sha256(key.as_bytes()),
-            write: Some((key, response, SystemTime::now(), fresh_for)),
+            write: Some((key, response, SystemTime::now(), fresh_for, vary)),
             charge,
         });
     }
@@ -166,7 +168,7 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-fn read(path: &Path, key: &str) -> io::Result<(Arc<Response>, Duration)> {
+fn read(path: &Path, key: &str) -> io::Result<(Arc<Response>, Duration, String)> {
     let mut options = OpenOptions::new();
     options.read(true);
     // On Windows, updating the last-use time requires a handle with write access.
@@ -193,6 +195,7 @@ fn read(path: &Path, key: &str) -> io::Result<(Arc<Response>, Duration)> {
     if field(&mut rest)? != key {
         return Err(invalid());
     }
+    let vary = field(&mut rest)?.to_owned();
     let mut headers = Vec::new();
     while !rest.is_empty() {
         let (name, value) = (field(&mut rest)?, field(&mut rest)?);
@@ -228,7 +231,7 @@ fn read(path: &Path, key: &str) -> io::Result<(Arc<Response>, Duration)> {
             Duration::from_secs(lifetime).saturating_sub(age)
         });
     let _ = file.set_modified(now);
-    Ok((Arc::new(response), remaining))
+    Ok((Arc::new(response), remaining, vary))
 }
 
 fn field<'a>(rest: &mut &'a [u8]) -> io::Result<&'a str> {
@@ -260,7 +263,7 @@ fn open_size(dir: &Path) -> io::Result<File> {
 
 fn commit(dir: &Path, cap: u64, job: &Job) -> io::Result<()> {
     let path = dir.join(name(job.id));
-    let Some((key, response, stored, freshness)) = &job.write else {
+    let Some((key, response, stored, freshness, vary)) = &job.write else {
         let mut size = open_size(dir)?;
         size.lock()?;
         return remove(dir, &mut size, &path);
@@ -275,6 +278,7 @@ fn commit(dir: &Path, cap: u64, job: &Job) -> io::Result<()> {
     meta.extend_from_slice(&stamp.to_le_bytes());
     meta.extend_from_slice(&freshness.as_secs().to_le_bytes());
     add_field(&mut meta, key);
+    add_field(&mut meta, vary);
     for (name, value) in &response.headers {
         add_field(&mut meta, name);
         add_field(&mut meta, value);
