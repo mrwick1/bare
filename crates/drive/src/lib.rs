@@ -23,6 +23,8 @@ mod state_permissions_tests;
 #[cfg(test)]
 mod locate_names_tests;
 #[cfg(test)]
+mod snap_find_query_tests;
+#[cfg(test)]
 mod run_body_text_tests;
 #[cfg(test)]
 mod steps_notification_tests;

@@ -315,6 +315,10 @@ thread_local!(pub(crate) static WALKS: std::cell::Cell<usize> = const { std::cel
 #[cfg(test)]
 thread_local!(pub(crate) static FINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
+/// The elements whose text was read on this thread, each time it was read.
+#[cfg(test)]
+thread_local!(pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 pub(crate) struct Cx<'a> {
     pub(crate) doc: &'a Document,
     pub(crate) styles: &'a Styles,
@@ -586,6 +590,8 @@ impl<'a> Cx<'a> {
 
     /// `head`: `in_head(n)`.
     fn text_into(&self, n: NodeId, head: bool, out: &mut String, read: &mut Vec<NodeId>) {
+        #[cfg(test)]
+        READS.with(|r| r.set(r.get() + 1));
         // The parent of a child of the flat tree is another node when the child is in a slot or in a shadow tree.
         let in_head = |c| self.head_tag(c) || self.doc.parent(c).is_some_and(|p| if p == n { head } else { self.in_head(p) });
         for c in self.doc.flat_children(n) {
