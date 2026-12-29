@@ -1,7 +1,7 @@
 # The count before a layout does not walk the rows of a long list
 
 Before each layout, `browser_geometry::walk` counts the visible nodes, the text and the fragments for the limits of a page. It kept the counts of subtrees of 64 nodes or more. The rows of a long list
-are smaller, so a change of one text walked all of them: a third of the work of a frame on a page of 10,000 rows, and more than half of the work of a layout on 2,000 rows with 3 elements each.
+are smaller, so a change of one text walked all of them: a third of the work of a frame on a page of 10,000 rows, and almost half on 2,000 rows with 3 elements each.
 
 ## Design
 
