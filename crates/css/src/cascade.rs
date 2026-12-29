@@ -345,7 +345,7 @@ impl Index {
         let last = &selector.compounds[0].simples;
         let list = if last.iter().any(|s| matches!(s, Simple::User(crate::selector::User::Focus | crate::selector::User::FocusVisible))) {
             &mut self.focus
-        } else if last.contains(&Simple::Root) {
+        } else if last.iter().any(|s| matches!(s, Simple::Root)) {
             &mut self.root
         } else if let Some(Simple::Id(id)) = last.iter().find(|s| matches!(s, Simple::Id(_))) {
             self.by_id.entry(id.clone()).or_default()
@@ -519,7 +519,11 @@ impl ClassBuckets {
     /// that class, each element that has it reads all the rules.
     #[inline]
     fn rarest(&self, compound: &[Simple]) -> Option<ClassId> {
-        compound.iter().filter_map(|s| if let &Simple::Class(c) = s { Some(c) } else { None }).min_by_key(|&c| self.get(c).map_or(0, Vec::len))
+        let mut classes = compound.iter().filter_map(|s| if let &Simple::Class(c) = s { Some(c) } else { None });
+        let first = classes.next()?;
+        // Most compounds have one class: no look-up of its list.
+        let Some(second) = classes.next() else { return Some(first) };
+        [first, second].into_iter().chain(classes).min_by_key(|&c| self.get(c).map_or(0, Vec::len))
     }
 
     /// The list of the class, made when it is new.
