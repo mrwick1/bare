@@ -178,3 +178,27 @@ fn a_class_with_static_inheritance_and_super_reads_the_right_holder() {
         ("class A { m() { return 1; } } class B extends A { m() { return super.m() + 1; } } var o = new B(); var r = 0; for (var i = 0; i < 5; i++) r += o.m();", "10"),
     ]);
 }
+
+#[test]
+fn a_getter_is_found_from_an_entry_and_follows_each_change() {
+    let warm = "function rd(x) { return x.g; } var r = ''; function t(x) { for (var i = 0; i < 4; i++) rd(x); r += rd(x) + ' '; }";
+    let own = "var o = {n: 1, get g() { return this.n; }}; for (var r = 0, i = 0; i < 50; i++) r += o.g;";
+    let far = "class A { get g() { return 1; } } class B extends A {} class C extends B {} var o = new C(); for (var r = 0, i = 0; i < 50; i++) r += o.g;";
+    for src in [own, far] {
+        assert!(entries(src) > 0, "{src}");
+    }
+    let with = |s: &str| format!("{warm}{s}");
+    let cases = [
+        // Another getter, no getter, a data property, a deleted one, a nearer one.
+        with("class A { get g() { return 1; } } class B extends A {} var o = new B(); t(o); Object.defineProperty(A.prototype, 'g', {get() { return 2; }}); t(o); Object.defineProperty(A.prototype, 'g', {get: undefined, set(v) {}}); t(o); Object.defineProperty(A.prototype, 'g', {value: 3}); t(o); delete A.prototype.g; t(o); Object.defineProperty(B.prototype, 'g', {get() { return 4; }, configurable: true}); t(o); Object.setPrototypeOf(B.prototype, {}); t(o); Object.setPrototypeOf(o, null); t(o)"),
+        // Own accessors: two objects of one shape have their own getters.
+        with("function mk(v) { var x = {}; Object.defineProperty(x, 'g', {get: function () { return v; }, configurable: true}); return x; } var a = mk(1), b = mk(2); t(a); t(b); t(a); Object.defineProperty(a, 'g', {value: 5, configurable: true}); t(a); t(b); delete b.g; t(b); t(mk(6))"),
+        // The receiver is `this`, and a throw leaves the site right.
+        with("class A { constructor(n) { this.n = n; } get g() { if (this.n > 8) throw 'E'; return this.n; } } var a = new A(1), b = new A(9); t(a); try { t(b); } catch (e) { r += e + ' '; } t(a); t(Object.create(a))"),
+        // A primitive receiver, and more shapes than a site holds.
+        with("Object.defineProperty(Number.prototype, 'g', {get() { 'use strict'; return typeof this + this; }}); Object.defineProperty(String.prototype, 'g', {get() { 'use strict'; return this + '!'; }}); t(5); t('s'); class A { get g() { return this.k; } } for (var k = 0; k < 7; k++) { var o = new A(); o['p' + k] = 1; o.k = k; t(o); }"),
+    ];
+    let want = ["1 2 undefined 3 undefined 4 undefined undefined ", "1 2 1 5 2 undefined 6 ", "1 E 1 1 ", "number5 s! 0 1 2 3 4 5 6 "];
+    let all: Vec<(&str, &str)> = cases.iter().map(|c| c.as_str()).zip(want).chain([(own, "50"), (far, "50")]).collect();
+    check(&all);
+}

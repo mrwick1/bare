@@ -29,7 +29,8 @@
 //!
 //! **Prototype entries** (`docs/internal/design-js2-proto-ic.md`). A read that finds a data property on the prototype chain makes an entry too.
 //! The record keeps `shape` 0 (the own-property hit never matches), the shape of the receiver in `to` (a shape id is never 0), and the
-//! index of a [`ProtoHit`] in `Feedback::protos` in `loc`. The hit compares the shape of the receiver, then the entry's epoch with
+//! index of a [`ProtoHit`] in `Feedback::protos` in `loc`. An entry for an accessor (on the chain, or of the receiver itself) has the bit
+//! `ACC` in its epoch, so the hit in the loop fails and the slow path gives the getter. The hit compares the shape of the receiver, then the entry's epoch with
 //! `Shapes::proto_epoch`, then reads the slot of the holder. The shape of the receiver fixes its prototype, so the chain below the
 //! receiver changes only when an object on it changes: `fill_proto` marks the holder and each link with `F_PROTO`, and each shape
 //! change of a marked object bumps the epoch (`Obj::set_shape`). A read of a string, a number or a boolean uses the keys `K_STR`,
@@ -138,7 +139,13 @@ impl Cache {
     }
 }
 
-/// A prototype entry: the object that holds the data property, the place of its slot (`Obj::loc_now`) and the epoch of `Shapes` at which
+/// Added to the epoch of a prototype entry whose slot holds the getter of an accessor. No epoch gets so large, so the loop, which reads only data
+/// entries, leaves such an entry to the slow path.
+const ACC: u64 = 1 << 63;
+/// The epoch of an entry for an own accessor of the receiver: the shape of the receiver fixes it, so it is never stale. `holder` is not used.
+const OWN_ACC: u64 = u64::MAX;
+
+/// A prototype entry: the object that holds the property, the place of its slot (`Obj::loc_now`) and the epoch of `Shapes` at which
 /// the entry was made. It is valid while the epoch is the current one (see the module comment), and then the holder is alive.
 #[derive(Clone, Copy, Debug)]
 pub struct ProtoHit {
@@ -146,6 +153,20 @@ pub struct ProtoHit {
     pub loc: u32,
     pub epoch: u64,
     refills: u32,
+}
+
+impl ProtoHit {
+    /// The answer of a read that found `v` in the slot of the entry.
+    #[inline]
+    fn got(&self, v: Value) -> Got {
+        if self.epoch & ACC == 0 {
+            Got::Val(v)
+        } else if v.is_undefined() {
+            Got::Val(Value::UNDEFINED)
+        } else {
+            Got::Get(v)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1963,7 +1984,7 @@ impl Realm {
     /// `get_field_slow` for an object.
     #[inline(never)]
     fn get_obj_field(&mut self, fb: &mut Feedback, site: usize, name: Str, o: Obj, recv: Value) -> R<Got> {
-        if o.has_flag(F_HOST) || o.is_kind(K_PROXY) {
+        if o.is_kind(K_PROXY) || o.has_flag(F_HOST) && self.hs_first(o) {
             return self.get_prop_g(recv, Key::Name(name));
         }
         self.lazy_prep(o, name);
@@ -1974,8 +1995,8 @@ impl Realm {
             // SAFETY: the pool entry was made by `Obj::loc` for this shape id, and a cache holds tree shapes only.
             return Ok(Got::Val(unsafe { o.read_loc(loc) }));
         }
-        if let Some(v) = self.proto_probe(fb, site, id.raw(), name, self.proto_of(o)) {
-            return Ok(Got::Val(v));
+        if let Some(got) = self.proto_probe(fb, site, id.raw(), name, Some(o)) {
+            return Ok(got);
         }
         if fb.caches[site].state != MEGA
             && self.shapes.cacheable(id)
@@ -1991,7 +2012,7 @@ impl Realm {
             fb.caches[site].state = SEEN;
         }
         let got = self.get_prop_g(recv, Key::Name(name))?;
-        if was != FRESH && was != MEGA && matches!(got, Got::Val(_)) {
+        if was != FRESH && was != MEGA {
             self.fill_proto(fb, site, o, name);
         }
         Ok(got)
@@ -2008,38 +2029,33 @@ impl Realm {
         } else {
             return self.get_prop_g(recv, Key::Name(name));
         };
-        if let Some(v) = self.proto_probe(fb, site, key, name, Some(proto)) {
-            return Ok(Got::Val(v));
+        if let Some(got) = self.proto_probe(fb, site, key, name, Some(proto)) {
+            return Ok(got);
         }
         let was = fb.caches[site].state;
         if was == FRESH {
             fb.caches[site].state = SEEN;
         }
-        if was != FRESH && was != MEGA && let Some((holder, loc)) = self.proto_target(Some(proto), name) {
-            let hit = ProtoHit { holder, loc, epoch: self.shapes.proto_epoch(), refills: 0 };
+        if was != FRESH && was != MEGA && let Some(hit) = self.proto_target(Some(proto), name) {
             fb.add_proto(site, key, hit);
             // SAFETY: `loc` was made by `Obj::loc_now` just now, and nothing ran in between.
-            return Ok(Got::Val(unsafe { holder.read_loc(loc) }));
+            return Ok(hit.got(unsafe { hit.holder.read_loc(hit.loc) }));
         }
         self.get_prop_g(recv, Key::Name(name))
     }
 
-    /// The data property `name` that the chain from `start` gives: the holder and the place of the slot. It marks the objects that the
-    /// walk passed with `F_PROTO` (so a change of one of them bumps `Shapes::proto_epoch`). `None` when no object has the key, or the
-    /// first one that has it holds an accessor.
-    fn proto_target(&mut self, start: Option<Obj>, name: Str) -> Option<(Obj, u32)> {
+    /// The property `name` that the chain from `start` gives: the entry for its value or its getter. It marks the objects that the
+    /// walk passed with `F_PROTO` (so a change of one of them bumps `Shapes::proto_epoch`). `None` when no object has the key.
+    fn proto_target(&mut self, start: Option<Obj>, name: Str) -> Option<ProtoHit> {
         let start = start?;
         let mut o = start;
-        let (holder, slot) = loop {
-            if o.is_kind(K_PROXY) || name == self.k_length && (o.is_indexed() || o.is_kind(K_WRAP)) {
+        let (holder, slot, acc) = loop {
+            if o.is_kind(K_PROXY) || o.has_flag(F_HOST) && self.hs_first(o) || name == self.k_length && (o.is_indexed() || o.is_kind(K_WRAP)) {
                 return None;
             }
             self.lazy_prep(o, name);
             if let Some(e) = self.shapes.find(o.shape(&self.shapes), name) {
-                if e.attrs() & A_ACC != 0 {
-                    return None;
-                }
-                break (o, e.slot());
+                break (o, e.slot(), if e.attrs() & A_ACC != 0 { ACC } else { 0 });
             }
             o = self.proto_of(o)?;
         };
@@ -2053,26 +2069,31 @@ impl Realm {
             }
             p = self.proto_of(p)?;
         }
-        Some((holder, holder.loc_now(&self.shapes, slot)))
+        Some(ProtoHit { holder, loc: holder.loc_now(&self.shapes, slot), epoch: self.shapes.proto_epoch() | acc, refills: 0 })
     }
 
-    /// The value of the prototype entry of the site for the receiver key `key`, made again if its epoch is stale. `None`: no entry, or
-    /// the entry could not be made again (the site goes to `MEGA`).
+    /// What the prototype entry of the site for the receiver key `key` gives, made again if its epoch is stale. `recv` is the receiver, or the
+    /// prototype of a primitive. `None`: no entry, or the entry could not be made again (the site goes to `MEGA`).
     #[inline]
-    fn proto_probe(&mut self, fb: &mut Feedback, site: usize, key: u32, name: Str, start: Option<Obj>) -> Option<Value> {
+    fn proto_probe(&mut self, fb: &mut Feedback, site: usize, key: u32, name: Str, recv: Option<Obj>) -> Option<Got> {
         let i = fb.proto_idx(site, key)?;
         let h = fb.protos[i];
         let now = self.shapes.proto_epoch();
-        if h.epoch == now {
+        if h.epoch & !ACC == now {
             // SAFETY: the epoch is current, so no object changed and no collection ran since `loc` was made for `holder`.
-            return Some(unsafe { h.holder.read_loc(h.loc) });
+            return Some(h.got(unsafe { h.holder.read_loc(h.loc) }));
         }
+        if h.epoch == OWN_ACC {
+            // SAFETY: `loc` was made by `Obj::loc` for an object of the shape id `key`, which `recv` has.
+            return Some(h.got(unsafe { recv?.read_loc(h.loc) }));
+        }
+        let start = if key >= K_BOOL { recv } else { self.proto_of(recv?) };
         if h.refills < PROTO_REFILLS
-            && let Some((holder, loc)) = self.proto_target(start, name)
+            && let Some(hit) = self.proto_target(start, name)
         {
-            fb.protos[i] = ProtoHit { holder, loc, epoch: now, refills: h.refills + 1 };
+            fb.protos[i] = ProtoHit { refills: h.refills + 1, ..hit };
             // SAFETY: as above, for the entry just made.
-            return Some(unsafe { holder.read_loc(loc) });
+            return Some(hit.got(unsafe { hit.holder.read_loc(hit.loc) }));
         }
         fb.caches[site] = Cache { state: MEGA, ..Cache::default() };
         None
@@ -2089,11 +2110,20 @@ impl Realm {
         }
         // The shape after the read: the read may have given a function its own properties.
         let id = o.shape(&self.shapes);
-        if !self.shapes.cacheable(id) || self.shapes.find(id, name).is_some() || (name == self.k_length && self.shapes.get(id).layout == Layout::Indexed) {
+        if !self.shapes.cacheable(id) {
             return;
         }
-        if let Some((holder, loc)) = self.proto_target(self.proto_of(o), name) {
-            fb.add_proto(site, id.raw(), ProtoHit { holder, loc, epoch: self.shapes.proto_epoch(), refills: 0 });
+        if let Some(e) = self.shapes.find(id, name) {
+            if e.attrs() & A_ACC != 0 {
+                fb.add_proto(site, id.raw(), ProtoHit { holder: o, loc: o.loc(&self.shapes, e.slot()), epoch: OWN_ACC, refills: 0 });
+            }
+            return;
+        }
+        if (name == self.k_length && self.shapes.get(id).layout == Layout::Indexed) {
+            return;
+        }
+        if let Some(hit) = self.proto_target(self.proto_of(o), name) {
+            fb.add_proto(site, id.raw(), hit);
         }
     }
 

@@ -46,23 +46,22 @@ pub(crate) struct HostState {
     waiting: Vec<(NonNull<u8>, u32)>,
     /// A host-filled or lazy object was made: the slow paths of property access look at the flags of the chain.
     pub(crate) active: bool,
-    /// The name `\0host` (made at the first host-filled object).
-    k_host: Option<Str>,
+    /// The names `\0host` and `\0named` (made at the first object of the kind). A closed named object has its own, so it never has the shape of
+    /// another kind: a site cache may hold the shapes of the others (`hs_first`).
+    k_host: [Option<Str>; 2],
     /// The (object, kind, name) triples that `Host::lazy_member` answered since the last collection.
     asked: HashSet<(usize, u8, u64)>,
 }
 
 impl HostState {
     pub(crate) fn mark(&self, m: &mut Marker) {
-        if let Some(k) = self.k_host {
-            m.value(k.value());
-        }
+        self.k_host.iter().flatten().for_each(|k| m.value(k.value()));
     }
 
     /// Rewrite the name to its copy after an evacuation. The owners are pinned (`heap::PIN_OWNER`): the host keeps their addresses.
     pub(crate) fn fix(&mut self, m: &crate::heap::Moving) {
         use crate::heap::Fix;
-        self.k_host.fix(m);
+        self.k_host.iter_mut().for_each(|k| k.fix(m));
     }
 
     /// The keys of the owners that are marked now and were not at an earlier round of this collection. Round 0 lists every owner first.
@@ -191,6 +190,11 @@ impl Realm {
         Some((n >> 32, n as u32))
     }
 
+    /// Does the host answer for a name of the host-filled object `o` before its own properties and its chain?
+    pub(crate) fn hs_first(&self, o: Obj) -> bool {
+        self.hs_info(o).is_none_or(|(kind, _)| kind == NAMED)
+    }
+
     /// `Engine::host_key`.
     pub(crate) fn hs_key(&self, v: Value) -> Option<u32> {
         self.hs_info(Realm::obj(v)?).map(|i| i.1)
@@ -202,11 +206,12 @@ impl Realm {
             Some(p) => Some(self.a_obj(p)?),
             None => None,
         };
-        let k = match self.api.hs.k_host {
+        let named = kind == NAMED;
+        let k = match self.api.hs.k_host[named as usize] {
             Some(k) => k,
             None => {
-                let k = self.intern("\0host");
-                self.api.hs.k_host = Some(k);
+                let k = self.intern(if named { "\0named" } else { "\0host" });
+                self.api.hs.k_host[named as usize] = Some(k);
                 k
             }
         };
