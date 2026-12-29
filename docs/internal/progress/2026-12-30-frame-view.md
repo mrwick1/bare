@@ -33,4 +33,5 @@ A page with no iframe does no other work: `in_frame` is the only code that chang
 
 - `page_frame_view_tests.rs`: 600 random changes in 6 iframes (texts, classes, sheets, shadow trees, new nodes, other sizes of the iframe). After each one, the fragments must equal the ones of a new layout.
 - A look at an iframe that did not change makes no layout. A new document in the iframe gets a new one.
-TESTS
+- 543 page, frame, font and picture tests of `bare` and 280 tests of `bare-drive` pass. 374 tests of `bare-mcp` pass. `all_tools_fit_the_total_text_budget` fails, as it does on main.
+- After these runs, one commit was added: a frame in a frame keeps its layout too. The four frame view tests ran again after it.
