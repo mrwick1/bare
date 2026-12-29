@@ -20,6 +20,8 @@ type Id = [u8; 32];
 
 pub(super) struct Disk {
     dir: PathBuf,
+    /// Does it keep the replies of a server on this machine?
+    pub(super) local: bool,
     cap: u64,
     pending: Arc<Mutex<Pending>>,
     worker: OnceLock<Option<(mpsc::Sender<Job>, JoinHandle<()>)>>,
@@ -38,9 +40,10 @@ struct Job {
 }
 
 impl Disk {
-    pub(super) fn new(dir: PathBuf) -> Self {
+    pub(super) fn new(dir: PathBuf, local: bool) -> Self {
         Self {
             dir,
+            local,
             cap: CAP,
             pending: Arc::default(),
             worker: OnceLock::new(),
@@ -149,10 +152,12 @@ impl Drop for Disk {
 }
 
 fn name(id: Id) -> String {
+    // Each request of a session asks for this name: no formatter call for each byte.
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for b in id {
-        use std::fmt::Write;
-        let _ = write!(out, "{b:02x}");
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 15)] as char);
     }
     out
 }
@@ -423,3 +428,11 @@ fn scan(dir: &Path) -> io::Result<(u64, Vec<(SystemTime, PathBuf, u64)>)> {
 #[cfg(test)]
 #[path = "disk_cache_http_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "disk_cache_fork_tests.rs"]
+mod fork_tests;
+
+#[cfg(test)]
+#[path = "disk_cache_leftover_tests.rs"]
+mod leftover_tests;

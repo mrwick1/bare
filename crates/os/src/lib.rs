@@ -76,6 +76,20 @@ pub fn cache_dir() -> Option<std::path::PathBuf> {
     }
 }
 
+/// A debug build, or a binary in a cargo target directory (a test, or a binary that a test starts).
+fn dev_build() -> bool {
+    cfg!(debug_assertions) || std::env::current_exe().is_ok_and(|exe| exe.ancestors().skip(1).take(2).any(|d| d.join(".cargo-lock").exists()))
+}
+
+/// `cache_dir` for the test driver and the MCP server. A dev build with no `BARE_CACHE_DIR` has none, so that a test never fills the
+/// cache of the machine (as `data_dir` does for the profiles).
+pub fn agent_cache_dir() -> Option<std::path::PathBuf> {
+    if std::env::var_os("BARE_CACHE_DIR").is_none() && dev_build() {
+        return None;
+    }
+    cache_dir()
+}
+
 /// The root of the data that the browser keeps (the profiles). An empty BARE_DATA_DIR turns it off: no profile is saved.
 /// With no BARE_DATA_DIR, a debug build or a binary in a cargo target directory (a test in `target/<profile>/deps`, or a binary that
 /// a test starts in `target/<profile>`, where cargo keeps `.cargo-lock`) has no data directory. So a test never opens the profiles
@@ -86,8 +100,7 @@ pub fn data_dir() -> Option<std::path::PathBuf> {
     if let Some(dir) = env::var_os("BARE_DATA_DIR") {
         return (!dir.is_empty()).then(|| PathBuf::from(dir));
     }
-    let in_target = || env::current_exe().is_ok_and(|exe| exe.ancestors().skip(1).take(2).any(|d| d.join(".cargo-lock").exists()));
-    if cfg!(debug_assertions) || in_target() {
+    if dev_build() {
         return None;
     }
     let path = |name| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
