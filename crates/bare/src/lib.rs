@@ -116,6 +116,8 @@ mod page_live_events_tests;
 #[cfg(test)]
 mod page_child_collect_tests;
 #[cfg(test)]
+mod page_frame_view_tests;
+#[cfg(test)]
 mod page_live_iframe_tests;
 #[cfg(test)]
 mod page_live_async_script_tests;
