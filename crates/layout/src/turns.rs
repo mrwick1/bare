@@ -28,10 +28,14 @@ pub(crate) fn moves(cx: &mut Cx) -> (Turned, Vec<Slide>) {
     }
     for i in 0..cx.out.len() {
         let f = cx.out[i];
-        if f.kind != Frag::Box || matches!(cx.tree.kind(f.node), Kind::Inline) {
+        if f.kind != Frag::Box {
             continue;
         }
         let style = cx.tree.style(f.node);
+        // Most boxes have no transform: the style says so with less work than the kind of the box.
+        if !(plain(style) || style.has(groups::TURN)) || matches!(cx.tree.kind(f.node), Kind::Inline) {
+            continue;
+        }
         let (dx, dy) = if style.has(groups::TURN) || matches!(style.get(Property::TranslateX), Value::Grid(_)) {
             let Some(m) = matrix(cx, i, &f, style) else { continue };
             match tf::only_moves(&m) {
@@ -41,7 +45,7 @@ pub(crate) fn moves(cx: &mut Cx) -> (Turned, Vec<Slide>) {
                     continue;
                 }
             }
-        } else if plain(style) {
+        } else {
             // The move is not a layout length: nothing cuts it to 1/64 px.
             let of = |p, base| match style.get(p) {
                 Value::Length(Length::Px(x)) => x,
@@ -49,8 +53,6 @@ pub(crate) fn moves(cx: &mut Cx) -> (Turned, Vec<Slide>) {
                 v => block::resolve(cx, v, Some(base)).unwrap_or(0.0),
             };
             (of(Property::TranslateX, f.rect.w), of(Property::TranslateY, f.rect.h))
-        } else {
-            continue;
         };
         cx.out[i].rect.x += dx;
         cx.out[i].rect.y += dy;

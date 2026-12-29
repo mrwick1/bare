@@ -90,14 +90,17 @@ pub struct Kept {
     bars: Fast<crate::fragment::Bars>,
     /// `Layout::lines`: the next layout adds to it.
     pub(crate) lines: crate::Lines,
-    /// The size of the window that the layout was made for.
+    /// The size of the window that the layout was made for, and the height of its page.
     viewport: (f32, f32),
+    height: f32,
     /// The version of the web faces that the layout was made with (`web::version`): a face that loaded changes every width of its text.
     fonts: u32,
     /// How many fragments the layout copied from the last one.
     reused: usize,
     /// Memory for the fragments of the next layout (`recycle`).
     room: Vec<Fragment>,
+    /// `Layout::by_node` of the layout that made this (`Layout::take_kept`): the fragments of `layout_moved` are of the same nodes.
+    pub(crate) by_node: std::sync::OnceLock<crate::fragment::ByNode>,
     /// The number of the layout that made this.
     pub(crate) epoch: u32,
     /// The flex and grid items (`keep_items.rs`).
@@ -134,6 +137,20 @@ impl Kept {
     /// How many fragments the layout that made this copied from the one before it.
     pub fn reused(&self) -> usize {
         self.reused
+    }
+
+    /// Can `layout_moved` start from this in a window of `viewport`? The web faces are the ones of now too.
+    pub fn fits(&self, viewport: (f32, f32)) -> bool {
+        self.viewport == viewport && self.fonts == crate::web::version() && !self.rel.is_empty()
+    }
+
+    /// Put the result in `cx` as `block::block` leaves it for the root. Gives the height of the page.
+    pub(crate) fn again(&self, cx: &mut Cx) -> f32 {
+        cx.out.extend_from_slice(&self.rel);
+        cx.rel.clone_from(&self.offsets);
+        cx.bars.clone_from(&self.bars);
+        cx.lines.clone_from(&self.lines);
+        self.height
     }
 
     fn item(&self, node: NodeId) -> Item {
@@ -193,6 +210,7 @@ impl<'a> Keep<'a> {
         };
         kept.viewport = viewport;
         kept.fonts = fonts;
+        kept.by_node = Default::default();
         kept.reused = 0;
         kept.epoch = kept.epoch.wrapping_add(1);
         kept.items.start(old.as_ref().map(|o| o.1), kept.epoch);
@@ -200,7 +218,7 @@ impl<'a> Keep<'a> {
     }
 
     /// The end of the layout: keep the fragments before `absolute`, and the offsets and scrollbars.
-    pub(crate) fn finish(mut self, out: &[Fragment], rel: &Fast<(f32, f32)>, bars: &Fast<crate::fragment::Bars>, lines: &crate::Lines) -> Kept {
+    pub(crate) fn finish(mut self, out: &[Fragment], rel: &Fast<(f32, f32)>, bars: &Fast<crate::fragment::Bars>, lines: &crate::Lines, height: f32) -> Kept {
         let mut buf = self.old.take().map_or(std::mem::take(&mut self.spare), |o| o.0);
         buf.clear();
         buf.extend_from_slice(out);
@@ -208,6 +226,7 @@ impl<'a> Keep<'a> {
         self.kept.offsets.clone_from(rel);
         self.kept.bars.clone_from(bars);
         self.kept.lines.clone_from(lines);
+        self.kept.height = height;
         self.kept.find_items();
         self.kept
     }

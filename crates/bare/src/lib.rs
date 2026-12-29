@@ -206,6 +206,8 @@ mod browser_click_layout_tests;
 #[cfg(test)]
 mod browser_layout_damage_tests;
 #[cfg(test)]
+mod browser_transform_move_tests;
+#[cfg(test)]
 mod browser_kept_read_tests;
 #[cfg(test)]
 mod browser_frame_damage_tests;

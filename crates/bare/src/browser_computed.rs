@@ -238,7 +238,7 @@ pub(crate) struct Computed<E: Eng> {
     /// `CSS.registerProperty`: the name and the `@property` text of each call. They make a last sheet part (`plan`).
     pub(crate) registered: RefCell<Vec<(String, String)>>,
     pub(crate) cache: RefCell<Option<Built>>,
-    /// The last answer of `styled_work`, and its key (`revision`, length, builds of the rules).
+    /// The last answer of `styled_work`, and its key (`layout_revision`, length, builds of the rules).
     work: Cell<Option<((u64, usize, u64), u64)>>,
     builds: Cell<u64>,
     computes: Cell<u64>,
@@ -767,10 +767,10 @@ impl<E: Eng> Dom<E> {
     /// comments do not count. An element meets the rules of the document and the rules of its own shadow tree, not those of the other trees. A
     /// host and its light children meet the rules of the shadow tree too (`:host`, `::slotted()`). It walks the tree like the cascade does
     /// (the shadow tree of a host and its light children, which is more than the cascade reaches). The count is kept while the tree and the
-    /// rules do not change.
+    /// rules do not change: a new `style` or `class` does not count.
     #[cold]
     fn styled_work(&self, doc: &bare_html::dom::Document, rules: &RuleSet) -> u64 {
-        let key = (doc.revision(), doc.len(), self.computed.builds.get());
+        let key = (doc.layout_revision(), doc.len(), self.computed.builds.get());
         if let Some((k, n)) = self.computed.work.get()
             && k == key
         {
@@ -1086,10 +1086,16 @@ impl<E: Eng> Dom<E> {
                 // a color counts too (`Tree::line_style`).
                 let lines = built.rules.has_first_line();
                 let least = if lines { Change::Paint } else { Change::Layout };
-                let moved = changed.iter().filter(|&&(n, was)| st.change_of(was, n) >= least).map(|c| c.0).collect();
+                let (mut moved, mut turned) = (Vec::new(), false);
+                for &(n, was) in &changed {
+                    match st.change_of(was, n) {
+                        c if c >= least => moved.push(n),
+                        c => turned |= c == Change::Move,
+                    }
+                }
                 let mut shared = self.geometry.shared.borrow_mut();
                 // The layout is keyed by the address of its styles, and a copy has another one.
-                if !alone || shared.as_mut().is_some_and(|s| !s.update(marks, moved)) {
+                if !alone || shared.as_mut().is_some_and(|s| !s.update(marks, moved, turned)) {
                     *shared = None;
                 }
                 drop(shared);
@@ -1592,7 +1598,7 @@ fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::
             }
             Mark::Text { node } => doc.parent(node).is_some_and(sheet),
             Mark::Attr { el, .. } => sheet(el),
-            Mark::Ui { .. } | Mark::Image { .. } | Mark::Pixels { .. } | Mark::Container { .. } => false,
+            Mark::Ui { .. } | Mark::Image { .. } | Mark::Animated { .. } | Mark::Pixels { .. } | Mark::Container { .. } => false,
         };
         if touched || !rules.roots(doc, m, &mut roots) {
             return Ok(None);

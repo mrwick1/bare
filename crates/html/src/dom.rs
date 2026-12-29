@@ -450,6 +450,8 @@ pub struct Document {
     revision: u64,
     // Moves when an animation shows other values. See `style_revision`.
     animations: u64,
+    // The ones of them that layout reads only through the styles: all but those of a part of a drawing. See `layout_revision`.
+    quiet_animations: u64,
     // The attribute changes counted in `revision` that layout reads only through the styles. See `layout_revision`.
     quiet: u64,
     // The mode that the doctype asks for. See `mode`.
@@ -596,8 +598,10 @@ pub enum Mark {
     Text { node: NodeId },
     /// The form state of `el` changed (`set_ui`), or only the focus ring of it (`set_focus`).
     Ui { el: NodeId },
-    /// The picture of the `<img>` `el` came, went or changed its size (`set_image`), or what an animation shows on `el` moved (`set_animated`).
+    /// The picture of the `<img>` `el` came, went or changed its size (`set_image`).
     Image { el: NodeId },
+    /// What an animation shows on `el` moved (`set_animated`): only its style is new.
+    Animated { el: NodeId },
     /// The picture of `el` was replaced by one of the same size (`set_image`): layout and style read only the size, so only paint is new.
     Pixels { el: NodeId },
     /// The size of the container `el` moved, or it became one or is none now (`set_containers`).
@@ -1261,6 +1265,7 @@ impl Document {
             removed: Vec::new(),
             revision: 0,
             animations: 0,
+            quiet_animations: 0,
             quiet: 0,
             mode: Mode::Standards,
             text_revision: 0,
@@ -1328,9 +1333,9 @@ impl Document {
 
     /// `style_revision` without the attribute changes that layout reads only through the styles (`quiet_attr`): `data-*`, `aria-*`, `class`, `id`,
     /// `style`, `title`, `role` and `tabindex` of an HTML element. A host that keeps a layout looks at the styles too: such a change moves a size only
-    /// when the styles say so. Any other change of the tree, an attribute or a text moves it as `style_revision` does.
+    /// when the styles say so. What an animation shows is in the styles too. Any other change of the tree, an attribute or a text moves it as `style_revision` does.
     pub fn layout_revision(&self) -> u64 {
-        self.revision - self.quiet - self.ui_revision + self.animations + self.pictures
+        self.revision - self.quiet - self.ui_revision + self.animations - self.quiet_animations + self.pictures
     }
 
     /// How many CSS pictures arrived (`set_css_image`). The damage log does not name the boxes that use one.
@@ -1559,8 +1564,14 @@ impl Document {
             self.animated = None;
         }
         self.animations += 1;
-        // Only its own style changed, as with a picture. A mark of the attribute would say that the text is the same as before.
-        self.mark(Mark::Image { el });
+        // Only its own style changed. A mark of the attribute would say that the text is the same as before. A part of a drawing counts as a
+        // new picture, as its `style` attribute does (`quiet_attr`).
+        if self.is_foreign(el) {
+            self.mark(Mark::Image { el });
+        } else {
+            self.quiet_animations += 1;
+            self.mark(Mark::Animated { el });
+        }
         true
     }
 

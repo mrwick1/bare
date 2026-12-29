@@ -206,10 +206,27 @@ pub fn layout_kept(doc: &Document, styles: &Styles, viewport: (f32, f32), budget
     layout_with(doc, styles, viewport, budget, None, false, Some(keep::Keep::new(kept.unwrap_or_default(), dirty, viewport)))
 }
 
+/// The layout after a change of transforms only (`Change::Move`): `kept` is of the last layout, and it `fits` this window. No box has another
+/// size or another place in the flow, so nothing is laid out: the boxes get their moves and their turns again.
+pub fn layout_moved(doc: &Document, styles: &Styles, mut kept: keep::Kept) -> Layout {
+    let _observe = bare_observe::process::span("layout", "moved");
+    let viewport = kept.viewport();
+    let flows = flow::Flows::new(doc, styles, viewport);
+    let mut cx = context(doc, styles, kept.room(0), Lines::default(), flows.as_ref(), u64::MAX, None, false, None);
+    let height = kept.again(&mut cx);
+    let by_node = std::mem::take(&mut kept.by_node);
+    Layout { by_node, ..placed(cx, viewport, height, Some(kept)) }
+}
+
 /// `layout_within`, but no inline box is culled: each has a fragment on each line, even with nothing to paint, and each `br` has
 /// a text fragment of 0 width (`Kind::Text { start: 0, end: 1 }` on the `br`). `getClientRects` reads the place of an empty `span` and of a `br` there.
 pub fn layout_uncull(doc: &Document, styles: &Styles, viewport: (f32, f32), budget: u64) -> Layout {
     layout_with(doc, styles, viewport, budget, None, true, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn context<'a>(doc: &'a Document, styles: &'a Styles, out: Vec<fragment::Fragment>, lines: Lines, flows: Option<&'a flow::Flows<'a>>, budget: u64, probe: Option<NodeId>, uncull: bool, keep: Option<keep::Keep<'a>>) -> Cx<'a> {
+    Cx { lines, flows, flow: Default::default(), across: Fast::default(), tree: boxes::Tree::new(doc, styles), out, depth: 0, marker: None, number: 0, sizes: Fast::default(), measuring: 0, spare: Vec::new(), floats: Default::default(), bars: Fast::default(), again: 0, rel: Fast::default(), fixed: false, waiting: 0, unknown: Default::default(), work: 0, budget, scrolls: 0, items: 0, memo_from: if probe.is_some() { u64::MAX } else { memo::start().min(budget) }, open: 0, fx: Vec::new(), memo: Default::default(), probe, tracks: None, uncull, counting: false, keep, next: keep::Next::No, statics: 0, sets: 0, subs: Default::default() }
 }
 
 fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), budget: u64, probe: Option<NodeId>, uncull: bool, mut keep: Option<keep::Keep<'a>>) -> Layout {
@@ -217,7 +234,7 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
     let out = keep.as_mut().map_or_else(|| Vec::with_capacity(doc.len()), |k| k.kept.room(doc.len()));
     let flows = flow::Flows::new(doc, styles, viewport);
     let lines = keep.as_mut().map_or_else(Lines::default, |k| std::mem::take(&mut k.kept.lines));
-    let mut cx = Cx { lines, flows: flows.as_ref(), flow: Default::default(), across: Fast::default(), tree: boxes::Tree::new(doc, styles), out, depth: 0, marker: None, number: 0, sizes: Fast::default(), measuring: 0, spare: Vec::new(), floats: Default::default(), bars: Fast::default(), again: 0, rel: Fast::default(), fixed: false, waiting: 0, unknown: Default::default(), work: 0, budget, scrolls: 0, items: 0, memo_from: if probe.is_some() { u64::MAX } else { memo::start().min(budget) }, open: 0, fx: Vec::new(), memo: Default::default(), probe, tracks: None, uncull, counting: false, keep, next: keep::Next::No, statics: 0, sets: 0, subs: Default::default() };
+    let mut cx = context(doc, styles, out, lines, flows.as_ref(), budget, probe, uncull, keep);
     // Most pages make about one fragment for each DOM node: one for each element and each text on one line, none for
     // the `head` and for the spaces between blocks. Room for that many at once saves the copies of a `Vec` that grows.
     let mut height = 0.0;
@@ -244,7 +261,12 @@ fn layout_with<'a>(doc: &'a Document, styles: &'a Styles, viewport: (f32, f32), 
     if cx.statics > 0 {
         fragment::drop_statics(&mut cx.out);
     }
-    let kept = cx.keep.take().map(|k| k.finish(&cx.out, &cx.rel, &cx.bars, &cx.lines));
+    let kept = cx.keep.take().map(|k| k.finish(&cx.out, &cx.rel, &cx.bars, &cx.lines, height));
+    placed(cx, viewport, height, kept)
+}
+
+/// The end of a layout: the fragments of `cx`, relative to their parents, get their offsets, their transforms and their places on the page.
+fn placed(mut cx: Cx, viewport: (f32, f32), height: f32, kept: Option<keep::Kept>) -> Layout {
     // `position: relative` moves a block with all that is inside it. Inline boxes moved when their line was written.
     if !cx.rel.is_empty() {
         for f in &mut cx.out {

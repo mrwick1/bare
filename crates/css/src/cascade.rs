@@ -1128,7 +1128,7 @@ impl RuleSet {
             }
             Mark::Ui { .. } => {}
             // The size of the picture is in the hints of the element.
-            Mark::Image { el } => Scopes::at(Scope::Own, el, doc, out),
+            Mark::Image { el } | Mark::Animated { el } => Scopes::at(Scope::Own, el, doc, out),
             // The same size: the hints of the element stay.
             Mark::Pixels { .. } => {}
             // The conditions and the units of what is inside read it.
@@ -3846,8 +3846,7 @@ impl Styles {
             }
             match self.differ(a, new, b) {
                 Change::Layout => return Change::Layout,
-                Change::Paint => out = Change::Paint,
-                Change::Same => {}
+                c => out = out.max(c),
             }
             seen[a as usize] = b;
         }
@@ -3885,10 +3884,13 @@ impl Styles {
                 _ => u == v,
             };
             if !same {
-                if !Change::paint_only(p, u, v, y[Property::Display as usize]) {
+                out = out.max(if Change::paint_only(p, u, v, y[Property::Display as usize]) {
+                    Change::Paint
+                } else if matches!(p, Property::TranslateX | Property::TranslateY) {
+                    Change::Move
+                } else {
                     return Change::Layout;
-                }
-                out = Change::Paint;
+                });
             }
         }
         out
@@ -3908,10 +3910,13 @@ impl Styles {
             if !same {
                 // An inline box is in its line when the set has such a property, at any value: only a property that comes or goes counts.
                 let has = |set: &[(Property, Value)]| set.iter().any(|x| x.0 == property);
-                if !crate::rare::paint_only(property, inline && has(a.0) != has(b.0)) {
+                out = out.max(if crate::rare::paint_only(property, inline && has(a.0) != has(b.0)) {
+                    Change::Paint
+                } else if crate::rare::group(property) & crate::rare::groups::TURN != 0 {
+                    Change::Move
+                } else {
                     return Change::Layout;
-                }
-                out = Change::Paint;
+                });
             }
         }
         out
@@ -3962,6 +3967,8 @@ impl Styles {
 pub enum Change {
     Same,
     Paint,
+    /// Only a transform: each box keeps its size and its place in the flow (`layout::layout_moved`).
+    Move,
     Layout,
 }
 
