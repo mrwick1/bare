@@ -211,6 +211,8 @@ pub(crate) struct Built {
     stamp: (u64, u64, usize, u64),
     /// The face set (`web::generation`, `web::version`) that the cascades read for `ex` and `ch`.
     fonts: (u32, u32),
+    /// The sheets that came or went since `last[0]` (`RuleSet::edit`): the next read restyles what their rules match.
+    edits: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -867,6 +869,8 @@ impl<E: Eng> Dom<E> {
                 let share = !self.style.has_pending.get() && plan.inputs.is_none() && plan.parts.iter().all(|p| p.0 == root);
                 let parts: Vec<Part<'_>> = if share { plan.parts.iter().map(|p| (p.1.as_deref(), p.2.as_str())).collect() } else { Vec::new() };
                 let key = share.then(|| rule_cache::key(vp, &parts));
+                // The last cascade of the reads, its user state, the face set and the sheets that changed since: what the new rules can update.
+                let (mut kept_last, mut new_edits) = (None, Vec::new());
                 let rules = match key.and_then(|k| rule_cache::lookup_key(k, vp, &parts)) {
                     Some(rules) => {
                         *cache = None;
@@ -882,13 +886,34 @@ impl<E: Eng> Dom<E> {
                         if NO_SHARING.get() {
                             cache.take();
                         }
-                        let old = cache.take().filter(|b| {
-                            b.vp == vp && plan.parts.starts_with(&b.key) && b.inputs.is_none() && plan.inputs.is_none() && (!trees || {
+                        let mut old = cache.take().filter(|b| b.vp == vp);
+                        let mut edits = old.as_mut().filter(|b| b.read.is_some()).map(|b| std::mem::take(&mut b.edits));
+                        let start = old.as_ref().map_or(0, |b| b.key.iter().zip(&plan.parts).take_while(|(a, b)| a == b).count());
+                        if let Some(b) = &mut old {
+                            kept_last = b.read.take().zip(b.last[0].take()).map(|(read, last)| (read, last, b.fonts));
+                        }
+                        let mut edited = None;
+                        // Sheets that came, went or changed in the middle: put them in their place.
+                        if let Some(b) = old.take_if(|b| share && b.shared && start < b.key.len()) {
+                            let end = b.key[start..].iter().rev().zip(plan.parts[start..].iter().rev()).take_while(|(a, b)| a == b).count();
+                            let (out, put) = (start..b.key.len() - end, &plan.parts[start..plan.parts.len() - end]);
+                            if b.rules.sheets().0 == b.key.len() + 1 && put.iter().all(|p| p.1.is_none()) {
+                                let texts: Vec<&str> = put.iter().map(|p| p.2.as_str()).collect();
+                                let mut none = Vec::new();
+                                let changed = edits.as_mut().unwrap_or(&mut none);
+                                edited = rule_cache::unshare(b.rules).and_then(|r| r.edit(&mut doc, out, &texts, changed)).map(|r| (r, plan.parts.len()));
+                            }
+                        }
+                        let old = old.filter(|b| {
+                            start == b.key.len() && b.inputs.is_none() && plan.inputs.is_none() && (!trees || {
                                 let had: std::collections::HashSet<NodeId> = b.key.iter().map(|p| p.0).filter(|&t| t != root).collect();
                                 plan.parts[b.key.len()..].iter().all(|p| !had.contains(&p.0))
                             })
                         });
-                        let kept = old.and_then(|b| rule_cache::unshare(b.rules).map(|r| (r, b.key.len())));
+                        let kept = edited.or_else(|| old.and_then(|b| rule_cache::unshare(b.rules).map(|r| (r, b.key.len()))));
+                        if kept.is_none() {
+                            (kept_last, edits) = (None, None);
+                        }
                         let (mut rules, from) = match kept {
                             Some(kept) => kept,
                             None => {
@@ -913,9 +938,20 @@ impl<E: Eng> Dom<E> {
                             } else {
                                 rules.add_scoped(&mut doc, text, Origin::Author, layer.as_deref(), *scope);
                             }
+                            if let Some(edits) = &mut edits {
+                                edits.push(rules.sheets().1);
+                            }
+                        }
+                        if !same.is_empty() {
+                            kept_last = None;
                         }
                         for (scope, with) in same {
                             rules.share_scope(scope, with);
+                        }
+                        if let Some(((_, (key, ..), _), edits)) = kept_last.as_mut().zip(edits) {
+                            // The styles are of the rules before: no read may take them as they are.
+                            key.0 = u64::MAX;
+                            new_edits = edits;
                         }
                         let rules = Rc::new(rules);
                         // The check of the limits is below: a set that is over one is not kept for the next document.
@@ -929,7 +965,8 @@ impl<E: Eng> Dom<E> {
                 if rules.len() > l.max_rules {
                     return Err(self.lim("computed-rules"));
                 }
-                *cache = Some(Built { vp, key: plan.parts, inputs: plan.inputs, rules, shared: share, last: [None, None], chain: None, motion: Cell::new(None), read: None, odd: OnceCell::new(), stamp, fonts: (0, 0) });
+                let (read, last, fonts) = kept_last.map_or((None, None, (0, 0)), |(read, last, fonts)| (Some(read), Some(last), fonts));
+                *cache = Some(Built { vp, key: plan.parts, inputs: plan.inputs, rules, shared: share, last: [last, None], chain: None, motion: Cell::new(None), read, odd: OnceCell::new(), stamp, fonts, edits: new_edits });
                 if share {
                     rule_cache::settle();
                 }
@@ -1034,7 +1071,7 @@ impl<E: Eng> Dom<E> {
             let st = Rc::make_mut(styles);
             let new = chains(&doc);
             // The plan above read the sheets of the document as they are now, and it gave the same rules.
-            if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new, true)? {
+            if let Some(changed) = restyle_marks(it, &built.rules, &doc, st, &marks, &old, &new, Some(&built.edits))? {
                 crate::force::style("restyle", t0, changed.len() as u64);
                 // The styles change in place and keep their address: a layout made from them stays only if no size changed. With a `::first-line` rule
                 // a color counts too (`Tree::line_style`).
@@ -1049,6 +1086,7 @@ impl<E: Eng> Dom<E> {
                 drop(shared);
                 *k = key;
                 built.read = Some(new);
+                built.edits.clear();
                 self.computed.restyles.set(self.computed.restyles.get() + 1);
                 return Ok(styles.clone());
             }
@@ -1065,6 +1103,9 @@ impl<E: Eng> Dom<E> {
         built.last[slot] = Some((key, keep || read, styles.clone()));
         if t0.is_some() {
             crate::force::style("compute", t0, elements_under(&doc, doc.root(), u64::MAX));
+        }
+        if slot == 0 {
+            built.edits.clear();
         }
         if read {
             built.read = Some(chains(&doc));
@@ -1146,7 +1187,7 @@ impl<E: Eng> Dom<E> {
                 return Ok(None);
             }
         }
-        restyle_marks::<E>(it, &built.rules, &doc, styles, marks, old, new, false)
+        restyle_marks::<E>(it, &built.rules, &doc, styles, marks, old, new, None)
     }
 
     /// `snapshot` of an element with no style in the cascade of the reads (it is inside `display: none`): the cascade of the reads,
@@ -1516,11 +1557,11 @@ impl<E: Eng> Dom<E> {
 
 /// Restyle `styles` (kept by `RuleSet::compute_kept` with `rules`) for the changes `marks` and the user state chains `old` to `new`.
 /// Gives the elements whose style changed, with their old style number. `None` when only a new cascade is right: a change touched
-/// a `<style>`, `<link>` or `<base>` element (`planned`: only a `<base>`, as `rules` are of the sheets of the document now), the rules read what changed in a way that `RuleSet::roots` does not bound, or
+/// a `<style>`, `<link>` or `<base>` element (`edits`: only a `<base>`, as `rules` are of the sheets of the document now, and `edits` are the ones that came or went), the rules read what changed in a way that `RuleSet::roots` does not bound, or
 /// `RuleSet::restyle` cannot.
-fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::Document, styles: &mut Styles, marks: &[Mark], old: &[Vec<NodeId>; 3], new: &[Vec<NodeId>; 3], planned: bool) -> R<E, Option<Vec<(NodeId, u32)>>> {
+fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::Document, styles: &mut Styles, marks: &[Mark], old: &[Vec<NodeId>; 3], new: &[Vec<NodeId>; 3], edits: Option<&[u32]>) -> R<E, Option<Vec<(NodeId, u32)>>> {
     let sheets = ["base", "style", "link"].map(|n| doc.find_atom(n));
-    let sheets = if planned { &sheets[..1] } else { &sheets[..] };
+    let sheets = if edits.is_some() { &sheets[..1] } else { &sheets[..] };
     let sheet = |n: NodeId| matches!(*doc.data(n), NodeData::Element { name, .. } if sheets.contains(&Some(name)));
     let scopes = rules.scopes();
     let mut roots = Vec::new();
@@ -1554,9 +1595,15 @@ fn restyle_marks<E: Eng>(it: &mut E::Vm, rules: &RuleSet, doc: &bare_html::dom::
     Scopes::user_roots(scopes.hover, &old[0], &new[0], doc, &mut roots);
     Scopes::user_roots(scopes.active, &old[1], &new[1], doc, &mut roots);
     Scopes::user_roots(scopes.focus, &old[2], &new[2], doc, &mut roots);
-    it.charge_o(roots.len() as u64 + 1)?;
     let mut changed = Vec::new();
     let (tested, styled) = (rules.tested_candidates(), rules.styled_elements());
+    if let Some(edits) = edits.filter(|e| !e.is_empty()) {
+        it.charge_o(doc.len() as u64 / 4)?;
+        if !rules.sheet_roots(doc, styles, edits, &mut roots) {
+            return Ok(None);
+        }
+    }
+    it.charge_o(roots.len() as u64 + 1)?;
     if !rules.restyle(doc, styles, &roots, &mut changed) {
         return Ok(None);
     }
