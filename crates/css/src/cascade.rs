@@ -1489,7 +1489,7 @@ impl RuleSet {
                 if candidates.iter().any(hit) {
                     out.push((node, false));
                 }
-                if climbs && doc.first_child(node).is_some() {
+                if climbs && doc.last_child(node).is_some() {
                     filter.add_element(doc, node);
                     stack.push((node, true));
                 }
