@@ -202,6 +202,8 @@ mod browser_textarea;
 #[cfg(test)]
 mod browser_controls_tests;
 #[cfg(test)]
+mod browser_form_reads_tests;
+#[cfg(test)]
 mod browser_observer_caps_tests;
 #[cfg(test)]
 mod browser_click_layout_tests;
