@@ -890,7 +890,7 @@ impl Client {
     }
 
     /// Store a streamed reply that `send_stream_cached` gave, with its whole body as the caller read it. Only a 200 is kept, as `get` does:
-    /// no `no-store`, no `Vary` but `Accept-Encoding`, and fresh for a while or with an `ETag` or `Last-Modified` to ask about when it
+    /// no `no-store`, no `Vary` that `vary_ok` refuses, and fresh for a while or with an `ETag` or `Last-Modified` to ask about when it
     /// is stale. The body is copied only when it is kept. A reply that came from the cache is not stored again.
     pub fn keep(&mut self, streamed: &Streamed, body: &[u8]) {
         let Some((key, anonymous, vary)) = &streamed.cache else { return };
@@ -2031,7 +2031,7 @@ impl Response {
     }
 }
 
-/// The reply does not depend on a request header that can change: it has no `Vary`, or only `Accept-Encoding`, which this client sends the same for its whole life.
+/// The request headers that the reply depends on. Not `Accept-Encoding`: this client sends the same one for its whole life.
 fn vary_names(response: &Response) -> impl Iterator<Item = &str> {
     response.headers.iter().filter(|(n, _)| n == "vary").flat_map(|(_, v)| v.split(',')).map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("accept-encoding"))
 }
