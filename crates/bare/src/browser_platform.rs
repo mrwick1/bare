@@ -62,7 +62,7 @@ pub struct PlatformLimits {
 
 impl Default for PlatformLimits {
     fn default() -> Self {
-        PlatformLimits { max_media_lists: 1024, max_media_query_bytes: 1024, max_token_lists: 1 << 16, max_token_iters: 1 << 16, max_class_tokens: 4096 }
+        PlatformLimits { max_media_lists: 1 << 16, max_media_query_bytes: 1024, max_token_lists: 1 << 16, max_token_iters: 1 << 16, max_class_tokens: 4096 }
     }
 }
 
