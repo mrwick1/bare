@@ -1432,6 +1432,7 @@ impl RuleSet {
         }
         // The next look makes the style again. A list that is empty now is as good as none.
         k.memo.cache.values_mut().for_each(|list| list.retain(|c| !font.contains(&c.style)));
+        k.memo.last.clear();
         let nodes = styles.of_node.iter().enumerate().filter(|(_, s)| font.contains(s)).map(|(n, _)| n);
         let parts = styles.generated.iter().filter(|(_, pair)| pair.iter().any(|s| font.contains(s))).map(|(&n, _)| n as usize);
         out.extend(nodes.chain(parts).filter_map(|n| doc.node_at(n)).map(|n| (n, false)));
@@ -2024,8 +2025,8 @@ impl RuleSet {
             return false;
         }
         // A `style=""` with a new text in each frame can give the same style each time.
-        if k.memo.texts > MAX_TEXTS {
-            k.memo.texts = 0;
+        if k.memo.seen.len() > MAX_TEXTS {
+            k.memo.seen.clear();
             k.memo.cache.retain(|_, list| {
                 list.retain(|c| c.inline.is_none());
                 !list.is_empty()
@@ -2588,6 +2589,27 @@ impl RuleSet {
     // Hot path: each argument is a separate register, a bundle struct would add indirection.
     #[allow(clippy::too_many_arguments)]
     fn style_of<const PENDING: bool>(&self, styles: &mut Styles, memo: &mut Memo, parent: u32, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>), cx: &Cx<'_>, input: Option<&[InputDeclaration]>) -> u32 {
+        let plain = inline.is_none() && hint.is_none() && input.is_none();
+        let slot = (parent ^ matched.last().copied().unwrap_or(0)) as usize % LAST;
+        if plain && let Some(l) = memo.last.get(slot).filter(|l| l.0 == parent && *l.2 == *matched) {
+            return l.1;
+        }
+        let id = self.style_found::<PENDING>(styles, memo, parent, matched, (inline, hint), cx, input);
+        if plain && !cx.boxed.get() {
+            memo.last.resize(LAST, (NONE, NONE, Vec::new()));
+            let l = &mut memo.last[slot];
+            (l.0, l.1) = (parent, id);
+            l.2.clear();
+            l.2.extend_from_slice(matched);
+        }
+        id
+    }
+
+    /// `style_of` past the last styles.
+    #[allow(clippy::too_many_arguments)]
+    fn style_found<const PENDING: bool>(&self, styles: &mut Styles, memo: &mut Memo, parent: u32, matched: &[u32], (inline, hint): (Option<&str>, Option<&str>), cx: &Cx<'_>, input: Option<&[InputDeclaration]>) -> u32 {
+        cx.own.set(false);
+        cx.boxed.set(false);
         // A long `style=""` (a picture as text) is rarely there twice.
         let shared = inline.is_none_or(|t| t.len() <= 256) && input.is_none();
         let texts = (inline, hint);
@@ -2606,8 +2628,6 @@ impl RuleSet {
                 return found;
             }
         }
-        cx.own.set(false);
-        cx.boxed.set(false);
         self.ensure(matched);
         let around = &styles.styles[parent as usize];
         let style = loop {
@@ -2650,8 +2670,8 @@ impl RuleSet {
         if cx.own.get() {
             memo.own.insert(id);
         }
-        if shared && !cx.boxed.get() {
-            memo.texts += usize::from(inline.is_some());
+        // Most texts are there once: only the second one makes an entry.
+        if shared && !cx.boxed.get() && (inline.is_none() || !memo.seen.insert(key)) {
             let mut keep = |key, parent, style| memo.cache.entry(key).or_default().push(CacheEntry { parent, rules: matched.into(), inline: inline.map(Into::into), hint: hint.map(Into::into), style });
             if !cx.own.get() {
                 keep(key, heir, id);
@@ -3269,8 +3289,10 @@ struct Memo {
     font: std::collections::HashSet<u32, BuildHasherDefault<Fnv>>,
     /// The styles that read a value of the parent that children do not inherit (`opacity: inherit`): a new parent style can change them.
     own: std::collections::HashSet<u32, BuildHasherDefault<Fnv>>,
-    /// The number of entries with a `style=""` since the last sweep.
-    texts: usize,
+    /// The `cache_key` of each element with a `style=""` since the last sweep.
+    seen: std::collections::HashSet<u64, BuildHasherDefault<Fnv>>,
+    /// The last styles, with their parent and their rules, for elements with no text of their own: a sibling often has the same.
+    last: Vec<(u32, u32, Vec<u32>)>,
     /// For each style that was a parent, the first style that gives a child the same values. `NONE` when nobody asked.
     heirs: Vec<u32>,
     /// From the hash of these values to the first styles.
@@ -3279,11 +3301,14 @@ struct Memo {
 
 #[cfg(test)]
 impl Styles {
-    /// The number of entries with a `style=""` in the cache.
+    /// How many texts of a `style=""` the cache knows.
     pub(crate) fn kept_texts(&self) -> usize {
-        self.kept.as_ref().map_or(0, |k| k.memo.cache.values().flatten().filter(|c| c.inline.is_some()).count())
+        self.kept.as_ref().map_or(0, |k| k.memo.seen.len())
     }
 }
+
+/// The length of `Memo::last`.
+const LAST: usize = 16;
 
 /// So many entries with a `style=""` stay from one restyle to the next.
 const MAX_TEXTS: usize = 4096;
