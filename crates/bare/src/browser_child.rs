@@ -867,6 +867,11 @@ impl<E: Eng> Browser<E> {
         if self.uses_virtual_clock() {
             b.use_virtual_clock();
         }
+        // A frame of a live page waits for no download in its turn either: the page and the other frames go on.
+        if self.live() && matches!(of, Of::Frame(_)) {
+            b.dom.fetch.live.set(true);
+            b.dom.scripts.split.set(true);
+        }
         let delta = self.now() - b.now();
         b.attach_storage(self.dom.nav.s.borrow().store.clone());
         b.set_document_url(url).map_err(|_| "the document URL could not be configured".to_string())?;
