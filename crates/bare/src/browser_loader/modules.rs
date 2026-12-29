@@ -577,12 +577,9 @@ impl<E: Eng> Run<'_, E> {
         loop {
             while let Some((u, depth, wanted)) = todo.pop_front() {
                 let key = u.to_string();
-                if depth > MAX_DEPTH || wanted && !want.insert(key.clone()) {
-                    continue;
-                }
                 let ready = {
                     let m = self.dom.scripts.modules.borrow();
-                    if m.ids.contains_key(&key) || m.failed.contains_key(&key) {
+                    if depth > MAX_DEPTH || m.ids.contains_key(&key) || m.failed.contains_key(&key) || wanted && !want.insert(key.clone()) {
                         continue;
                     }
                     m.ready.get(&key).map(|r| r.as_ref().ok().copied())
