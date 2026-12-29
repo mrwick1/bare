@@ -68,6 +68,10 @@ A development server often sends `max-age` for a file that changes a minute late
 
 Tests: `crates/net/src/http_private_cache_tests.rs` (5): a token header, `private` and `no-store` replies, a profile with a login, `Vary: Cookie`, and a server of this machine.
 
+### Pictures did not use the cache (2026-12-29)
+
+`d221c3dce` gave the request for a picture an `Accept` header. `Plan::cacheable` allowed only the Fetch Metadata and `Referer`, so from then on no picture came from the memory cache or the disk. `Accept` is allowed now. A reply that depends on it says `Vary: Accept`, and `vary_ok` still keeps such a reply out. Test: `images_accept_tests::a_picture_comes_from_the_cache_the_second_time` (2 requests before, 1 after).
+
 ## Correctness
 
 Covered by the tests of `2026-11-22-http-disk-cache.md`: stale entries and revalidation with `ETag` and `Last-Modified`, a 304 that makes a reply private, `private` and `no-store`, a corrupt, truncated or old-version file, concurrent writers, the size cap and the order of eviction. New tests: a killed writer (a half-written `.pending` and a torn `.size`), a read-only folder, a file where the folder should be, the fork leak, and the MCP rules above. A full disk fails the write like a read-only folder: the writer ignores the error, and the request is not slower (the write is on the writer thread).
@@ -103,6 +107,20 @@ Machine: archMachine (Ryzen 9 5900HX), shared with other builds (load average 18
 - `CPUQuota=25%` (`systemd-run --user --scope -p CPUQuota=25%`): 21 assets 0 ms: 63 → 63 (first), 69 → 33 (second); 87 assets at 20 ms: 241 → 242 (first), 243 → 78 (second). The 87 assets page at 0 ms gains nothing on the third visit (146 against 147 ms): it is CPU bound.
 - `bare-drive` (the page of 6 assets, `drivecheck.py`): default profile 3 → 1 requests, `--profile-mode memory` 3 → 3, `BARE_CACHE_DIR=` empty 3 → 3, `BARE_DATA_DIR=` empty 3 → 3.
 
+### Again on main of 2026-12-29
+
+Base: main `7587957ac`. 5 runs per cell, load average about 15, `BARE_CACHE_DIR` set (loopback). Median (min–max) of the `open` call in ms.
+
+| Assets, ms per reply | First visit, base | First visit, change | Second visit, base | Second visit, change | Requests 2nd, base → change |
+| --- | --- | --- | --- | --- | --- |
+| 5, 20 | 76 (58–91) | 83 (78–184) | 55 (51–66) | 50 (44–51) | 6 → 1 |
+| 21, 20 | 92 (77–110) | 92 (77–104) | 73 (65–165) | 47 (39–52) | 22 → 1 |
+| 87, 20 | 149 (144–161) | 162 (142–168) | 138 (134–152) | 51 (47–99) | 73 → 17 |
+| 87, 100 | 549 (538–568) | 541 (540–567) | 536 (528–554) | 129 (125–760) | 33 → 13 |
+| 21, 20, private replies only | 94 (90–149) | 78 (77–151) | 77 (74–92) | 67 (63–86) | 22 → 22 |
+
+The same `open` of public sites over TLS, one series of three processes for each build: `react.dev/learn` third visit 934 → 669 ms, Wikipedia 969 → 657 ms, `docs.rs/serde` 646 → 467 ms. `github.com/rust-lang/rust` and the Guardian vary more between two visits than between the builds. The text of the pages was the same.
+
 Scripts and data: `~/.cache/10wh-notes/fix/agent-disk-cache/` (`srv.py`, `bench.py`, `ibench.py`, `bigfolder.py`, `drivecheck.py`).
 
 ## Tests
@@ -113,7 +131,7 @@ Scripts and data: `~/.cache/10wh-notes/fix/agent-disk-cache/` (`srv.py`, `bench.
 
 ## Not tested
 
-- Windows and macOS. A real public site over TLS. `--host` mode with the cache (the host reads `XDG_CACHE_HOME`; no test). A disk that is full (the failure path is the one of a read-only folder). Two agents that write the same cache from two processes at once (covered only by the library test for concurrent writers). The full cost matrix, and test262.
+- Windows and macOS. `--host` mode with the cache (the host reads `XDG_CACHE_HOME`; no test). A disk that is full (the failure path is the one of a read-only folder). Two agents that write the same cache from two processes at once (covered only by the library test for concurrent writers). The full cost matrix, and test262. A site with a login (the tests use a cookie on a loopback server).
 - The `bare` browser window and `--run`: unchanged.
 
 ## Cost debt
