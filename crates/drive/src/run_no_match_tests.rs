@@ -120,13 +120,15 @@ fn a_page_that_does_not_change_is_searched_once() {
 
 #[test]
 fn an_animation_that_shows_the_element_ends_the_wait() {
-    let html = "<!doctype html><style>@keyframes a { from { visibility: hidden } to { visibility: visible } } #a { animation: a 300ms step-end both }</style><p id=a>Ready</p>";
+    // It shows the element after 0.4 s and runs for 20 s: no event tells that the element is there.
+    let html = "<!doctype html><style>@keyframes a { 0%, 2% { visibility: hidden } 2.1%, 100% { visibility: visible } } #a { animation: a 20s linear both }</style><p id=a>Ready</p>";
     let (mut p, mut m) = (page(html), Memo::default());
     let loc = Locator::Text(Text::Is("Ready".into()));
-    let end = Instant::now() + Duration::from_secs(20);
+    let from = Instant::now();
+    assert!(m.find(&mut p, &loc).unwrap().shown.is_empty());
     while m.find(&mut p, &loc).unwrap().shown.is_empty() {
-        assert!(Instant::now() < end, "not seen");
-        p.tick();
+        assert!(from.elapsed() < Duration::from_secs(15), "not seen");
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
