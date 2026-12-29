@@ -280,7 +280,9 @@ enum Item {
 }
 
 fn intern(r: &str) -> &'static str {
-    CONTROLS.iter().chain(MARKS).chain(["paragraph", "listitem", "cell", "row", "columnheader", "rowheader", "group", "article"].iter()).find(|x| x.eq_ignore_ascii_case(r)).copied().unwrap_or("generic")
+    // The first letter rejects most of the names before the compare.
+    let Some(first) = r.bytes().next().map(|b| b.to_ascii_lowercase()) else { return "generic" };
+    CONTROLS.iter().chain(MARKS).chain(["paragraph", "listitem", "cell", "row", "columnheader", "rowheader", "group", "article"].iter()).find(|x| x.as_bytes()[0] == first && x.eq_ignore_ascii_case(r)).copied().unwrap_or("generic")
 }
 
 /// The DOM events that make an element clickable for a user.
@@ -483,14 +485,11 @@ fn walk(cx: &Cx, root: NodeId, mode: Mode, clicks: &HashSet<NodeId>, out: &mut V
             stack.push((n, inner, true));
         }
         // The flat tree: a shadow host shows its shadow tree, and a `<slot>` shows the light children that it takes.
-        let mut kids: Vec<NodeId> = cx.doc.flat_children(n).collect();
+        let first = stack.len();
         // A closed `<details>` shows its summary only.
-        if el && cx.tag(n) == "details" && cx.attr(n, "open").is_none() {
-            kids.retain(|&c| cx.tag(c) == "summary");
-        }
-        for &c in kids.iter().rev() {
-            stack.push((c, inner, false));
-        }
+        let closed = el && cx.tag(n) == "details" && cx.attr(n, "open").is_none();
+        stack.extend(cx.doc.flat_children(n).filter(|&c| !closed || cx.tag(c) == "summary").map(|c| (c, inner, false)));
+        stack[first..].reverse();
     }
     flush(&mut text, 0, out);
     rows(out);
@@ -519,19 +518,15 @@ fn walk(cx: &Cx, root: NodeId, mode: Mode, clicks: &HashSet<NodeId>, out: &mut V
         Item::El(l) => l.depth,
         Item::Text(d, _) => *d,
     };
-    let blank: Vec<bool> = (0..out.len()).map(|i| matches!(&out[i], Item::El(l) if l.role == "clickable" && l.name.is_empty() && l.flags.is_empty() && (i + 1 == out.len() || at(i + 1) <= l.depth))).collect();
+    let blank = |i: usize| matches!(&out[i], Item::El(l) if l.role == "clickable" && l.name.is_empty() && l.flags.is_empty() && (i + 1 == out.len() || at(i + 1) <= l.depth));
     // A text run that only repeats the name of the element next to it (the text of a `<label>`) adds nothing.
-    let names: Vec<Option<String>> = out.iter().map(|i| if let Item::El(l) = i { Some(l.name.clone()) } else { None }).collect();
-    let mut i = 0;
-    out.retain(|it| {
-        let k: usize = i;
-        i += 1;
-        if blank[k] {
-            return false;
-        }
-        let Item::Text(_, t) = it else { return true };
-        ![k.wrapping_sub(1), k + 1].iter().any(|&j| names.get(j).and_then(|n| n.as_deref()) == Some(t.as_str()))
-    });
+    let named = |i: usize, t: &str| matches!(out.get(i), Some(Item::El(l)) if l.name == t);
+    let keep: Vec<bool> = (0..out.len()).map(|i| match &out[i] {
+        Item::El(_) => !blank(i),
+        Item::Text(_, t) => !named(i.wrapping_sub(1), t) && !named(i + 1, t),
+    }).collect();
+    let mut keep = keep.into_iter();
+    out.retain(|_| keep.next() == Some(true));
 }
 
 /// Make each table row of plain cells one line: `row: 1 | [e3] | $3.99`. A cell shows its text and the refs of the elements in it;
@@ -723,15 +718,15 @@ fn budget(lines: Vec<String>, max: usize, page: Option<usize>) -> (String, Vec<b
     (out, shown)
 }
 
-/// The value, checked and focus states, which live in the page, not in attributes.
-fn live(p: &mut Page, h: Handle, role: &str, flags: &mut Vec<String>) -> Option<String> {
+/// The value, checked and focus states, which live in the page, not in attributes. `focus`: the focused element of the page.
+fn live(p: &mut Page, h: Handle, focus: Option<Handle>, role: &str, flags: &mut Vec<String>) -> Option<String> {
     if matches!(role, "checkbox" | "radio" | "switch" | "menuitemcheckbox" | "menuitemradio") && p.checked(h) {
         flags.push("checked".into());
     }
     if CONTROLS.contains(&role) && p.disabled(h) {
         flags.push("disabled".into());
     }
-    if p.focused(h) {
+    if focus == Some(h) {
         flags.push("focused".into());
     }
     if !matches!(role, "textbox" | "searchbox" | "combobox" | "spinbutton" | "slider" | "listbox") {
@@ -773,6 +768,7 @@ fn format(p: &mut Page, refs: &mut Refs, items: Vec<Item>, seen: Option<&Seen>) 
     let controls: Vec<NodeId> = items.iter().filter_map(|i| if let Item::El(l) = i { Some(l).filter(|l| CONTROLS.contains(&l.role) && l.role != "link").map(|l| l.node) } else { None }).collect();
     // A link below the fold needs no state: `act` scrolls to it, and a page has many such links (85 on github.com, 12 % of its outline).
     let off = p.offscreen(&controls);
+    let focus = p.active();
     let mut rows = Vec::with_capacity(items.len());
     for it in items {
         match it {
@@ -783,7 +779,7 @@ fn format(p: &mut Page, refs: &mut Refs, items: Vec<Item>, seen: Option<&Seen>) 
             }
             Item::El(mut l) => {
                 let h = Handle { doc, node: l.node };
-                let value = live(p, h, l.role, &mut l.flags);
+                let value = live(p, h, focus, l.role, &mut l.flags);
                 if l.role == "iframe" && let Some((_, state, path)) = p.frame_of(l.node) {
                     l.flags.push(format!("frame={path}"));
                     if state != "loaded" {
@@ -1732,10 +1728,9 @@ fn walk_text(cx: &Cx, root: NodeId, out: &mut Vec<String>) {
             NodeData::Document | NodeData::ShadowRoot => {}
             _ => continue,
         }
-        let kids: Vec<NodeId> = cx.doc.flat_children(n).collect();
-        for &c in kids.iter().rev() {
-            stack.push((c, false));
-        }
+        let first = stack.len();
+        stack.extend(cx.doc.flat_children(n).map(|c| (c, false)));
+        stack[first..].reverse();
     }
     flush(&mut text, out);
 }
