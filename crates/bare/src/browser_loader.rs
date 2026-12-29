@@ -1811,8 +1811,8 @@ impl<E: Eng> Run<'_, E> {
         // The modules that `<link rel=modulepreload>` names: the page imports them later, one level of the graph at a time. Each waits in
         // `started` until its import takes it (`Net::fetch`), and holds nothing until then (`Net::hints`).
         for u in &self.disc.hints {
-            if todo.len() < room && allowed(self.https_only, u) && !preloads.has_script(u) && !self.net.direct.contains(&Net::tag(Expect::Script, u)) && !self.net.started.contains_key(&Net::key(Expect::Script, u)) {
-                todo.push((Expect::Script, u, true));
+            if todo.len() < room && allowed(self.https_only, u) && !preloads.has_script(u) && !self.net.direct.contains(&Net::tag(Expect::Module, u)) && !self.net.started.contains_key(&Net::key(Expect::Module, u)) {
+                todo.push((Expect::Module, u, true));
             }
         }
         if !self.split && todo.len() + self.net.started.len() < 2 {

@@ -1,4 +1,4 @@
-//! A module script of the document is downloaded once.
+//! A module is downloaded once: a script of the document, and a module that a `<link rel=modulepreload>` names before it is imported.
 
 use crate::browser_session::SessionConfig;
 use crate::eng_new::Peek;
@@ -57,4 +57,17 @@ fn a_file_that_is_a_script_and_a_module_runs_as_both() {
     // Two requests, as in Chrome with no HTTP cache for the file: a module request is a CORS request.
     let (log, n) = load("<script type=module src=/c.js></script><script src=/c.js></script>");
     assert_eq!((log.as_str(), n), ("c,c,load", [0, 0, 2]));
+}
+
+#[test]
+fn a_module_that_a_link_names_is_downloaded_once() {
+    let link = "<link rel=modulepreload href=/dep.js>";
+    assert_eq!(load(&format!("{link}<script type=module src=/m.js></script>")), ("m1,load".into(), [1, 1, 0]));
+    // The page names the script itself too, as Vite does.
+    assert_eq!(load(&format!("<link rel=modulepreload href=/m.js>{link}<script type=module src=/m.js></script>")), ("m1,load".into(), [1, 1, 0]));
+    // A module that an `import()` asks for later, and one that nothing asks for.
+    let later = "<script type=module>import('/m.js').then(() => log.push('in'))</script>";
+    let (log, n) = load(&format!("{link}<link rel=modulepreload href=/m.js><link rel=modulepreload href=/c.js>{later}"));
+    assert!(log.contains("m1"), "{log}");
+    assert_eq!(n, [1, 1, 1]);
 }
