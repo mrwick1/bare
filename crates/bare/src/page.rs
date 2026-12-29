@@ -912,7 +912,7 @@ impl Page {
                         self.listed = false;
                         self.restyles += 1;
                     }
-                    Ok(Some(Change::Layout)) => {
+                    Ok(Some(Change::Move | Change::Layout)) => {
                         self.key = (doc, self.browser().expect("a browser").render_key());
                         (self.listed, self.ext.0, self.moved) = (false, false, true);
                         self.renders += 1;

@@ -147,6 +147,14 @@ pub struct Turn {
 }
 
 impl Layout {
+    /// What the next layout can use (`kept`), with the memory of the fragments. This layout is of no use then.
+    pub fn take_kept(&mut self) -> Option<crate::keep::Kept> {
+        let mut kept = self.kept.take()?;
+        kept.recycle(std::mem::take(&mut self.fragments));
+        kept.by_node = std::mem::take(&mut self.by_node);
+        Some(kept)
+    }
+
     /// The fragments of `node`, in layout order, with their places in `fragments`. The first call builds the index in O(fragments); each
     /// later call costs O(fragments of the node).
     pub fn of(&self, node: NodeId) -> impl Iterator<Item = (usize, &Fragment)> + '_ {

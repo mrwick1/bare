@@ -189,7 +189,7 @@ impl HasNames {
             Mark::Text { node } => doc.parent(node).is_some_and(|p| self.reads_text(doc, p)),
             Mark::Ui { .. } => self.form || self.ring,
             // No selector in an argument reads a picture or the size of a container.
-            Mark::Image { .. } | Mark::Pixels { .. } | Mark::Container { .. } => false,
+            Mark::Image { .. } | Mark::Animated { .. } | Mark::Pixels { .. } | Mark::Container { .. } => false,
             Mark::Attr { el, name, old } => {
                 let (old, new) = (old.map(|s| doc.text(s)), doc.attr(el, name));
                 if old == new {

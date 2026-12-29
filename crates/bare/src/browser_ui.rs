@@ -1376,8 +1376,8 @@ pub(crate) fn dirty_boxes(doc: &Document, styles: &bare_css::cascade::Styles, ma
                     seed(el)
                 }
             }
-            // Only selectors read the form state. A picture of the same size moved no box.
-            Mark::Ui { .. } | Mark::Container { .. } | Mark::Pixels { .. } => {}
+            // Only selectors read the form state. A picture of the same size moved no box. What an animation shows is in the styles.
+            Mark::Ui { .. } | Mark::Animated { .. } | Mark::Container { .. } | Mark::Pixels { .. } => {}
             Mark::Image { el } => seed(el),
         }
     }
@@ -1503,18 +1503,15 @@ impl<E: Eng> Browser<E> {
                 }
             }
             let dirty = dirty_boxes(&doc, &f.styles, &marks, &moved);
-            if dirty.is_empty() {
-                drop(doc);
+            drop(doc);
+            if dirty.is_empty() && out != Change::Move {
                 // The `::before` and `::after` styles can have new numbers, and no layout runs to give them to their nodes.
                 bare_css::generated::sync(&mut dom.doc.borrow_mut(), &f.styles);
                 return Ok(Some(out));
             }
-            drop(doc);
-            let mut kept = f.layout.kept.take();
-            if let Some(k) = &mut kept {
-                k.recycle(std::mem::take(&mut f.layout.fragments));
-            }
-            (f.layout, f.areas, f.bars) = dom.layout_areas(it, &f.styles, Some((kept, Some(&dirty))))?;
+            let kept = f.layout.take_kept();
+            // Only transforms changed when no box is dirty.
+            (f.layout, f.areas, f.bars) = if dirty.is_empty() { dom.layout_moved(it, &f.styles, kept)? } else { dom.layout_areas(it, &f.styles, Some((kept, Some(&dirty))))? };
             dom.clamp_scroll(&f.styles, &f.layout, &f.areas, f.bars);
             Ok(Some(Change::Layout))
         })

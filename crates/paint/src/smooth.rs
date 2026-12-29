@@ -37,6 +37,12 @@ pub(crate) fn take(st: &mut State, n: usize, fill: u32) -> Vec<u32> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRect, m: bare_css::transform::Mat, off: (i32, i32), clip: IRect, bounds: IRect) {
     let Some(inv) = bare_css::transform::invert(m) else { return };
+    // The pixels of the canvas that the box can reach.
+    let bx = out_box(bare_css::transform::bounds(m, [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32]));
+    let reach = IRect { x0: bx.x0 + off.0, y0: bx.y0 + off.1, x1: bx.x1 + off.0, y1: bx.y1 + off.1 }.intersect(clip).intersect(bounds);
+    if reach.is_empty() {
+        return;
+    }
     // The bitmap has one clear pixel all around.
     let (w, h) = ((r.x1 - r.x0) as usize + 2, (r.y1 - r.y0) as usize + 2);
     let inner = IRect { x0: 1, y0: 1, x1: w as i32 - 1, y1: h as i32 - 1 };
@@ -51,9 +57,6 @@ pub(crate) fn smooth(st: &mut State, canvas: &mut Canvas, body: &[Item], r: IRec
         row[0] = 0;
         row[w - 1] = 0;
     }
-    // The pixels of the canvas that the box can reach.
-    let bx = out_box(bare_css::transform::bounds(m, [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32]));
-    let reach = IRect { x0: bx.x0 + off.0, y0: bx.y0 + off.1, x1: bx.x1 + off.0, y1: bx.y1 + off.1 }.intersect(clip).intersect(bounds);
     let cw = canvas.width as usize;
     // The place in the bitmap of a point of the canvas: the middle of a pixel is a half off its corner.
     let (px, py) = (off.0 as f32, off.1 as f32);

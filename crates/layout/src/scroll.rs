@@ -258,6 +258,10 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
     let mut sticks: Vec<(u32, u32)> = Vec::new();
     let mut open: Vec<Open> = Vec::new();
     let mut last = None;
+    // `contain` and columns can cut a box that has `overflow: visible`.
+    let marked = styles.groups() & groups::LAYOUT != 0;
+    let visible = Value::Keyword(Keyword::Visible);
+    let plain = |s: &ComputedStyle| s.get(Property::OverflowX) == visible && s.get(Property::OverflowY) == visible && !matches!(s.get(Property::Position), Value::Keyword(Keyword::Fixed | Keyword::Sticky));
     let finish = |out: &mut Areas, o: Open| {
         if o.area == FIXED {
             return;
@@ -274,7 +278,9 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
         }
         let f = frags[i];
         let (right, bottom) = (f.rect.x + f.rect.w, f.rect.y + f.rect.h);
-        if f.kind == Kind::Box && i > 0 {
+        // Nearly all boxes: not fixed, not sticky, and they cut nothing. One look at the style says so.
+        let own = (f.kind == Kind::Box && i > 0).then(|| tree.style(f.node)).filter(|s| marked || !plain(s));
+        if own.is_some() {
             match tree.position(f.node) {
                 Keyword::Fixed if tree.kind(f.node) != crate::boxes::Kind::Inline => {
                     // Its content counts for no box around it, but a container inside it scrolls: walk it with a stand-in that takes the extents.
@@ -313,11 +319,10 @@ pub fn areas(doc: &Document, styles: &Styles, layout: &Layout) -> Areas {
                 out.page.1 = out.page.1.max(bottom);
             }
         }
-        if f.kind == Kind::Box && i > 0 {
+        if let Some(style) = own {
             let (ox, oy) = tree.overflow(f.node);
             let clips = |k| !matches!(k, Keyword::Visible);
             if clips(ox) || clips(oy) {
-                let style = tree.style(f.node);
                 let w = |p| style.px(p).max(0.0);
                 let (l, t, r, b) = (w(Property::BorderLeftWidth), w(Property::BorderTopWidth), w(Property::BorderRightWidth), w(Property::BorderBottomWidth));
                 let pad = Rect { x: f.rect.x + l, y: f.rect.y + t, w: (f.rect.w - l - r).max(0.0), h: (f.rect.h - t - b).max(0.0) };
