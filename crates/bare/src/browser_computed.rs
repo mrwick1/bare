@@ -211,6 +211,9 @@ pub(crate) struct Built {
     /// The inputs of the plan that `key` came from (`revision`, `text_revision`, length, `sheet_gen`). Equal inputs give the same plan, so the
     /// read skips the walk over the sources, the copy of the sheet text and the comparison with `key`.
     stamp: (u64, u64, usize, u64),
+    /// The sheet elements and their state (`sheet_nodes`, `sheet_revision`, `sheet_gen`) that `key` came from. A change of the page elsewhere makes
+    /// the same plan. `None`: the plan needs more than these.
+    sheets: Option<(Rc<[bare_html::dom::SheetNode]>, u64, u64)>,
     /// The face set (`web::generation`, `web::version`) that the cascades read for `ex` and `ch`.
     fonts: (u32, u32),
     /// The sheets that came or went since `last[0]` (`RuleSet::edit`): the next read restyles what their rules match.
@@ -316,6 +319,8 @@ struct Plan {
 
 #[cfg(test)]
 thread_local! {
+    /// How many times the sheets were the same though the page changed.
+    pub(crate) static SAME_SHEETS: Cell<u32> = const { Cell::new(0) };
     /// Tests: build a private tree for each scope, and all of them at each change, to compare with the shared build.
     pub(crate) static NO_SHARING: Cell<bool> = const { Cell::new(false) };
 }
@@ -858,7 +863,32 @@ impl<E: Eng> Dom<E> {
             }
         }
         // The same inputs as the plan of the rules in the cache: that plan was not strict, and its sheets are the rules' sheets.
-        let same = self.computed.cache.borrow().as_ref().is_some_and(|b| b.vp == vp && b.stamp == stamp);
+        let mut same = self.computed.cache.borrow().as_ref().is_some_and(|b| b.vp == vp && b.stamp == stamp);
+        // A page with shadow trees makes the list again when a node moves, as a `<style>` can go to another tree at the same place of the list.
+        let shadows = doc.has_shadow_roots();
+        let sheets = (!same && !self.style.has_pending.get()).then(|| (doc.sheet_nodes(), doc.sheet_revision(), stamp.3));
+        if let (Some(now), Some(b)) = (&sheets, &mut *self.computed.cache.borrow_mut())
+            && b.vp == vp
+            && let Some(was) = &b.sheets
+            && (was.1, was.2) == (now.1, now.2)
+            && (Rc::ptr_eq(&was.0, &now.0) || !shadows && was.0 == now.0)
+        {
+            (b.stamp, same) = (stamp, true);
+            #[cfg(test)]
+            {
+                // Each test of the crate checks that the plan is the one of the cache. A sheet in `key` can be in pieces.
+                let plan = self.plan(&mut doc, vp, false)?;
+                let texts = |of: &[PlanPart]| of.iter().fold(Vec::<(NodeId, Option<String>, String)>::new(), |mut all, p| {
+                    match all.last_mut() {
+                        Some(l) if (l.0, &l.1) == (p.0, &p.1) => l.2 += &p.2,
+                        _ => all.push((p.0, p.1.clone(), p.2.to_string())),
+                    }
+                    all
+                });
+                assert!(!plan.strict && plan.missing.is_empty() && plan.inputs.is_none() && texts(&plan.parts) == texts(&b.key), "the plan of the sheets changed");
+                SAME_SHEETS.set(SAME_SHEETS.get() + 1);
+            }
+        }
         if !same {
             it.charge_o(doc.len() as u64 / 4 + 1)?;
             let mut plan = self.plan(&mut doc, vp, false)?;
@@ -866,6 +896,8 @@ impl<E: Eng> Dom<E> {
                 return Err(Self::gate(MISSING));
             }
             it.charge_o(plan.bytes as u64 / 32)?;
+            // A sheet that is still loading has other inputs too: `pending_ok` and `bound`.
+            let sheets = sheets.filter(|_| plan.missing.is_empty() && plan.inputs.is_none());
             let mut cache = self.computed.cache.borrow_mut();
             let mut pieces = Vec::new();
             if let Some(b) = cache.as_ref().filter(|b| b.vp == vp && b.shared && b.key != plan.parts)
@@ -978,12 +1010,13 @@ impl<E: Eng> Dom<E> {
                     return Err(self.lim("computed-rules"));
                 }
                 let (read, last, (fonts, refont)) = kept_last.map_or((None, None, ((0, 0), false)), |(read, last, fonts)| (Some(read), Some(last), fonts));
-                *cache = Some(Built { vp, key: plan.parts, pieces, inputs: plan.inputs, rules, shared: share, last: [last, None], chain: None, motion: Cell::new(None), read, odd: OnceCell::new(), stamp, fonts, edits: new_edits, refont });
+                *cache = Some(Built { vp, key: plan.parts, pieces, inputs: plan.inputs, rules, shared: share, last: [last, None], chain: None, motion: Cell::new(None), read, odd: OnceCell::new(), stamp, sheets: None, fonts, edits: new_edits, refont });
                 if share {
                     rule_cache::settle();
                 }
             }
-            cache.as_mut().expect("built").stamp = stamp;
+            let built = cache.as_mut().expect("built");
+            (built.stamp, built.sheets) = (stamp, sheets);
             drop(cache);
             crate::force::style(if self.computed.builds.get() == builds { "plan" } else { "rules" }, t0, 0);
         }

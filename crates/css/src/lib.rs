@@ -18,6 +18,8 @@ mod shadow_generated_tests;
 #[cfg(test)]
 mod restyle_inherit_tests;
 #[cfg(test)]
+mod restyle_part_tests;
+#[cfg(test)]
 mod style_pairs_tests;
 #[cfg(test)]
 mod at_rules_calc_tests;
